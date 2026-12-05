@@ -2,7 +2,12 @@
 //!
 //! These tests never initialize Blender and never leave a process behind: the
 //! command transport is injected, except for one UnixStream::pair framing test
-//! and one lazy-client test that points at a missing socket.
+//! and one lazy-client test that points at a missing socket with autostart off.
+//!
+//! GPU policy: no test here starts a daemon, initializes a GPU backend, or
+//! renders. ImageContent tests use the pre-made 1x1 PNG fixture below. Any
+//! future test that needs a real render MUST be #[ignore = "needs GPU; run
+//! after training"] so the RTX 5090 stays free for model training.
 
 use ba_mcp::client::{
     BlenderClient, ClientError, RpcClient, SessionClient, SessionClientOptions,
