@@ -3,10 +3,9 @@
 > Audience: an AI agent (or the human supervising one) that needs to build, inspect,
 > animate and render a Blender scene through typed commands.
 >
-> Status: Milestone 1. Only the `session.*` commands are exercised by the tests in
-> this branch. Every other command in this guide is written against the contracts in
-> `WORKPACKAGES.md` and lands in parallel work packages. Treat `ba commands` and
-> `ba describe <command>` as the final source of truth for parameter names.
+> Status: Milestone 1 complete (56 typed commands merged and tested against Blender 5.3.0).
+> Treat `ba commands`, `ba describe <command>`, and the generated `docs/COMMANDS.md` as
+> the single source of truth for parameter names and schemas.
 
 ## 1. Mental model
 
@@ -172,10 +171,12 @@ ba rig.drive --json '{
   "index": 0,
   "expression": "jaw_open * -0.45",
   "variables": [
-    {"name": "jaw_open", "type": "SINGLE_PROP", "id": "CTRL_Hero", "data_path": "[\"jaw_open\"]"}
+    {"name": "jaw_open", "type": "SINGLE_PROP", "target": "CTRL_Hero", "data_path": "[\"jaw_open\"]"}
   ]
 }'
 ~~~
+
+Note that array data paths such as `rotation_euler`, `location`, or `scale` require an explicit `index` (e.g. `0` for X).
 
 **Driver guard:** `rig.drive` checks `driver.is_simple_expression` immediately. If the
 expression needs Python (comprehensions, imports, arbitrary calls), the driver is
@@ -191,8 +192,9 @@ expressions.
 
 `anim.keyframe` accepts a single object/track or a declarative batch. Use
 `stepped_on_2s: true` (or `frame_step: 2`) for stop-motion / on-2s timing; the
-handler adds the `STEPPED` F-modifier and Blender 5.x layered-action channelbag
-plumbing for you.
+handler adds a `STEPPED` F-modifier (`frame_step=2, frame_offset=1`, so poses
+change on odd frames 1, 3, 5, ...) and handles Blender 5.x layered-action
+channelbags automatically.
 
 ~~~bash
 ba anim.keyframe --json '{
@@ -266,7 +268,7 @@ Rules for escape hatches:
   a viewport or an active edit mode.
 - Use `schema.search` with `headless_only: true` before `ops.call`, and
   `schema.describe` to get the exact socket/property names.
-- `ops.call` returns `INVALID_STATE` when `poll()` fails; that is information, not a
+- `ops.call` takes `{"op": "category.operator", "args": {...}}` and returns `INVALID_STATE` when `poll()` fails; that is information, not a
   reason to force a context override blindly.
 - `script.exec` runs audited code inside the daemon. Snapshot before it, keep it
   deterministic, and return small JSON rather than printing huge dumps.
@@ -316,17 +318,13 @@ rebuild the scene from scratch.
   expression.
 - Treating a blank preview as a render bug before checking camera, lights and world.
 
-## 12. Verification status (read before trusting examples)
+## 12. Verification status
 
-- `session.ping`, `session.info`, `session.reset`, `session.open`, `session.save` and
-  `session.shutdown` are implemented in the skeleton and exercised by
-  `tests/test_skeleton.py` on this branch.
-- All other command names and field names in this guide come from the Milestone 1
-  contracts in `WORKPACKAGES.md`. They are being built in parallel packages, so a
-  command may be absent from your build. Check `ba commands` and
-  `ba describe <command>`.
-- `docs/COMMANDS.md` is generated from `SPEC_REGISTRY`; regenerate it after merging
-  packages with `uv run python scripts/generate_docs.py`.
-- Performance numbers quoted here (single-digit-ms snapshots, ~80 ms 540p preview,
-  ~200 ms daemon boot) are prototype measurements from `docs/RESEARCH.md` on an
-  RTX 5090. They are guidance, not guarantees.
+- All 56 commands across 18 categories are implemented, registered in
+  `blender_agent_spec.registry.SPEC_REGISTRY`, and covered by the integration test
+  suite against a real headless Blender 5.3.0 daemon.
+- `docs/COMMANDS.md` is generated deterministically from `SPEC_REGISTRY`. After
+  adding or changing any `CommandSpec`, regenerate it with
+  `uv run python scripts/generate_docs.py` (verified by `--check` in tests).
+- Render and snapshot timings depend on GPU hardware and scene complexity; measure on
+  your target host with `uv run python scripts/bench.py`.

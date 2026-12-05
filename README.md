@@ -8,10 +8,9 @@ materials, modifiers, geometry nodes, rigs and keyframes, render previews and co
 sheets, and branch or restore snapshots. The same commands are exposed over the
 protocol, the `ba` CLI and the MCP server.
 
-Status: Milestone 1 in progress across parallel work packages. `docs/COMMANDS.md` is
-generated from the live command registry and reflects whatever is merged in your
-checkout. If a command is missing from `ba commands`, it is not available in that
-build yet.
+Status: Milestone 1 complete — 56 typed commands across 18 categories, tested end-to-end
+against stock headless Blender 5.3.0 (Vulkan EEVEE). `docs/COMMANDS.md` is generated
+directly from the live command registry.
 
 ## Why a warm daemon
 
@@ -56,9 +55,6 @@ warm session explicit. Reuse the same `--session` for the whole task.
 
 ### 3. Build a small scene
 
-These are Milestone 1 commands. Check `uv run ba commands` first; only merged
-commands respond.
-
 ~~~bash
 uv run ba --session demo session.reset --json '{"width": 640, "height": 360, "samples": 8}'
 
@@ -66,7 +62,7 @@ uv run ba --session demo object.create --json '{
   "name": "Hero",
   "type": "ico_sphere",
   "location": [0, 0, 1],
-  "subdivisions": 3
+  "params": {"subdivisions": 3}
 }'
 
 uv run ba --session demo material.create --json '{
@@ -118,10 +114,7 @@ uv run ba --session demo snapshot.restore --json '{"name": "clay-blockout"}'
 uv run ba daemon stop --session demo
 ~~~
 
-### Python quickstart (works with the skeleton)
-
-If the CLI is still a stub in your checkout, the client and supervisor are already
-usable:
+### Python quickstart
 
 ~~~python
 from blender_agent.supervisor import DaemonSupervisor

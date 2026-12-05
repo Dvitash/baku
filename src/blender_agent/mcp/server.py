@@ -8,10 +8,7 @@ This module lives on the MIT side of the process boundary: it imports neither
 bpy nor blender_agent_daemon. Blender is reached only through BlenderClient
 over the Unix-domain-socket JSON-RPC protocol.
 
-The server prefers blender_agent.supervisor.SessionManager (WP-17) when that
-contract is available. Until it is merged, a small local
-_FallbackSessionManager wraps DaemonSupervisor so MCP works on this isolated
-branch; see the class docstring for the integration note.
+The server delegates daemon lifecycle to blender_agent.supervisor.SessionManager.
 """
 
 from __future__ import annotations
@@ -29,7 +26,7 @@ from blender_agent_spec.registry import SPEC_REGISTRY, SpecRegistry
 from blender_agent_spec.schema import CommandSpec
 
 from ..client import BlenderClient, BlenderRPCError
-from ..supervisor import DaemonSupervisor
+from ..supervisor import SessionManager
 
 SERVER_NAME = "blender-agent"
 SERVER_VERSION = "0.1.0"
@@ -69,143 +66,12 @@ class _RPCError(Exception):
 # ---------------------------------------------------------------------------
 
 
-def _safe_session_filename(session_id: str) -> str:
-    safe = "".join(ch if (ch.isalnum() or ch in "-_.") else "_" for ch in session_id)
-    return safe or "default"
-
-
-class _FallbackSessionManager:
-    """Minimal SessionManager fallback used until WP-17 lands.
-
-    This intentionally implements only the parts the MCP server needs. It
-    starts a daemon as a child of this process and stops it again on shutdown;
-    unlike the real SessionManager it cannot discover daemons started by other
-    processes because the reference DaemonSupervisor does not write a session
-    registry. Once WP-17 is merged, _create_session_manager uses the real
-    implementation automatically and this class is dead code.
-    """
-
-    def __init__(
-        self,
-        runtime_dir: str | Path | None = None,
-        blender_bin: str | None = None,
-    ) -> None:
-        self.runtime_dir = Path(
-            runtime_dir
-            or os.environ.get("XDG_RUNTIME_DIR")
-            or f"/tmp/blender-agent-{os.getuid()}"
-        ).expanduser()
-        self.blender_bin = blender_bin
-        self._supervisors: dict[str, DaemonSupervisor] = {}
-
-    def _socket_path(self, session_id: str) -> Path:
-        return self.runtime_dir / f"ba-{_safe_session_filename(session_id)}.sock"
-
-    def ensure_running(self, session_id: str = "default") -> BlenderClient:
-        supervisor = self._supervisors.get(session_id)
-        if (
-            supervisor is not None
-            and supervisor.proc is not None
-            and supervisor.proc.poll() is None
-        ):
-            return supervisor.client()
-
-        if supervisor is not None:
-            try:
-                supervisor.stop()
-            except Exception:
-                pass
-            self._supervisors.pop(session_id, None)
-
-        self.runtime_dir.mkdir(parents=True, exist_ok=True)
-        socket_path = self._socket_path(session_id)
-        supervisor = DaemonSupervisor(
-            session_id=session_id,
-            socket_path=str(socket_path),
-            blender_bin=self.blender_bin,
-            log_file=str(
-                self.runtime_dir / f"ba-{_safe_session_filename(session_id)}.log"
-            ),
-        )
-        client = supervisor.start()
-        self._supervisors[session_id] = supervisor
-        return client
-
-    def start(
-        self,
-        session_id: str = "default",
-        force_restart: bool = False,
-    ) -> dict[str, Any]:
-        if force_restart:
-            self.stop(session_id)
-        self.ensure_running(session_id)
-        return self.status(session_id)
-
-    def status(self, session_id: str = "default") -> dict[str, Any]:
-        supervisor = self._supervisors.get(session_id)
-        running = bool(
-            supervisor is not None
-            and supervisor.proc is not None
-            and supervisor.proc.poll() is None
-        )
-        pid = supervisor.proc.pid if running and supervisor and supervisor.proc else None
-        return {
-            "session_id": session_id,
-            "running": running,
-            "pid": pid,
-            "socket_path": str(self._socket_path(session_id)),
-        }
-
-    def stop(self, session_id: str = "default") -> bool:
-        supervisor = self._supervisors.pop(session_id, None)
-        if supervisor is None:
-            return False
-        supervisor.stop()
-        return True
-
-    def restart(self, session_id: str = "default") -> dict[str, Any]:
-        self.stop(session_id)
-        self.ensure_running(session_id)
-        return self.status(session_id)
-
-    def list_sessions(self) -> list[dict[str, Any]]:
-        return [self.status(session_id) for session_id in list(self._supervisors)]
-
-    def call(
-        self,
-        session_id: str,
-        cmd: str,
-        params: dict[str, Any] | None = None,
-        recover: bool = True,
-    ) -> dict[str, Any]:
-        client = self.ensure_running(session_id)
-        try:
-            return client.call(cmd, params)
-        except (ConnectionError, BrokenPipeError, OSError):
-            if not recover:
-                raise
-            self.stop(session_id)
-            return self.ensure_running(session_id).call(cmd, params)
-
-
 def _create_session_manager(
     runtime_dir: str | Path | None,
     blender_bin: str | None,
-) -> Any:
-    """Create WP-17's SessionManager when present, else the local fallback."""
-    from .. import supervisor as supervisor_module
-
-    manager_cls = getattr(supervisor_module, "SessionManager", None)
-    if manager_cls is not None:
-        try:
-            return manager_cls(runtime_dir=runtime_dir, blender_bin=blender_bin)
-        except TypeError:
-            # Tolerate a constructor that only accepts positional args.
-            try:
-                return manager_cls(runtime_dir, blender_bin)
-            except TypeError:
-                return manager_cls()
-    return _FallbackSessionManager(runtime_dir=runtime_dir, blender_bin=blender_bin)
+) -> SessionManager:
+    """Create the shared SessionManager."""
+    return SessionManager(runtime_dir=runtime_dir, blender_bin=blender_bin)
 
 
 class _ManagerBackend:
@@ -779,7 +645,7 @@ def run_mcp_stdio(
 
     With an explicit socket (argument or BLENDER_AGENT_SOCKET) the server
     attaches to an existing daemon. Otherwise it uses the shared
-    SessionManager (or the local fallback) to auto-start one and stops it on
+    SessionManager to auto-start one and stops it on
     EOF unless keep_daemon_alive / BLENDER_AGENT_KEEP_DAEMON is set.
     """
     _configure_std_streams()

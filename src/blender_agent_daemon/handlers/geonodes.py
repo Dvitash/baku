@@ -1035,10 +1035,12 @@ def _evaluated_geometry(obj: Any) -> dict[str, Any] | None:
     }
 
 
-def _find_modifier(obj: Any, name: str | None) -> Any:
+def _find_modifier(obj: Any, name: str | None, *, required: bool = True) -> Any:
     if name:
         modifier = obj.modifiers.get(name)
         if modifier is None:
+            if not required:
+                return None
             raise CommandError(
                 ErrorCode.NOT_FOUND,
                 f"Object '{obj.name}' has no modifier '{name}'",
@@ -1062,7 +1064,7 @@ def _find_modifier(obj: Any, name: str | None) -> Any:
 
 
 def _create_modifier(obj: Any, name: str | None) -> Any:
-    modifier = _find_modifier(obj, name)
+    modifier = _find_modifier(obj, name, required=False)
     if modifier is not None:
         return modifier
     modifier = obj.modifiers.new(name or "GeometryNodes", "NODES")

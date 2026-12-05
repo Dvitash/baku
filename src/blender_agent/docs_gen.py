@@ -175,6 +175,25 @@ def _flatten_rows(
         return []
     properties = schema.get("properties")
     if not isinstance(properties, dict):
+        for union_key in ("anyOf", "oneOf"):
+            branches = schema.get(union_key)
+            if isinstance(branches, list) and branches:
+                merged_props: dict[str, Any] = {}
+                req_sets: list[set[str]] = []
+                for branch in branches:
+                    if isinstance(branch, dict) and isinstance(branch.get("properties"), dict):
+                        for k, v in branch["properties"].items():
+                            if k not in merged_props:
+                                merged_props[k] = v
+                        req_sets.append(set(branch.get("required") or []))
+                if merged_props:
+                    common_req = sorted(set.intersection(*req_sets)) if req_sets else []
+                    return _flatten_rows(
+                        {"type": "object", "properties": merged_props, "required": common_req},
+                        prefix=prefix,
+                        inherited_required=inherited_required,
+                        depth=depth,
+                    )
         return []
 
     required = set(schema.get("required") or [])

@@ -16,40 +16,27 @@ Typical usage::
     ba mcp --session work
 
 The CLI auto-starts a persistent daemon through
-`blender_agent.supervisor.SessionManager` (WP-17) when available. On an
-isolated branch where WP-17 is not merged yet, a minimal compatible fallback
-implements the same `SessionManager` contract locally; the fallback is only
-for development/tests and is replaced automatically once WP-17 lands.
+`blender_agent.supervisor.SessionManager` and delegates MCP stdio serving to
+`blender_agent.mcp.server.run_mcp_stdio`.
 """
 
 from __future__ import annotations
 
 import contextlib
-import hashlib
-import inspect
 import json
 import math
 import os
 import re
-import secrets
-import signal
-import subprocess
 import sys
-import time
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any, Iterator, Sequence
+from typing import Any, Sequence
 
 from blender_agent.client import BlenderClient, BlenderRPCError
-from blender_agent.supervisor import find_blender_binary
+from blender_agent.supervisor import SessionManager
 from blender_agent_spec.protocol import ErrorCode
 from blender_agent_spec.registry import SPEC_REGISTRY
 from blender_agent_spec.schema import CommandSpec, validate_params
-
-try:  # WP-17 owns the real implementation.
-    from blender_agent.supervisor import SessionManager as _SessionManager
-except ImportError:  # pragma: no cover - exercised only before WP-17 merges
-    _SessionManager = None
 
 
 EXIT_RUNTIME = 1
@@ -96,456 +83,13 @@ class _RuntimeCLIError(Exception):
 
 
 # ---------------------------------------------------------------------------
-# Minimal SessionManager fallback (WP-17 contract)
-# ---------------------------------------------------------------------------
-
-
-def _runtime_root() -> Path:
-    xdg = os.environ.get("XDG_RUNTIME_DIR")
-    if xdg:
-        return Path(xdg).expanduser() / "blender-agent"
-    return Path(f"/tmp/blender-agent-{os.getuid()}")
-
-
-def _safe_session(session_id: str) -> str:
-    safe = re.sub(r"[^A-Za-z0-9_.-]", "_", session_id)
-    return safe or "default"
-
-
-def _pid_alive(pid: int | None) -> bool:
-    if not isinstance(pid, int) or pid <= 1:
-        return False
-    try:
-        os.kill(pid, 0)
-    except ProcessLookupError:
-        return False
-    except PermissionError:
-        return True
-    try:
-        stat = Path(f"/proc/{pid}/stat").read_text(encoding="utf-8", errors="replace")
-        if stat[stat.rfind(")") + 2 :][:1] == "Z":
-            return False  # Exited but not yet reaped by its parent.
-    except OSError:
-        pass
-    return True
-
-
-def _looks_like_daemon(pid: int, socket_path: str, session_id: str) -> bool:
-    """Best-effort guard against PID reuse before signalling a stale daemon."""
-    try:
-        raw = Path(f"/proc/{pid}/cmdline").read_bytes()
-    except OSError:
-        return True  # No /proc: trust the state file rather than leak a daemon.
-    parts = [p.decode("utf-8", "replace") for p in raw.split(b"\x00") if p]
-    if not parts:
-        return False
-    if "blender" not in Path(parts[0]).name.lower():
-        return False
-    return socket_path in parts or session_id in parts
-
-
-def _terminate_pid(pid: int | None, grace: float = 3.0) -> None:
-    if not _pid_alive(pid):
-        return
-    assert pid is not None
-    for sig, wait in ((signal.SIGTERM, grace), (signal.SIGKILL, 2.0)):
-        try:
-            os.kill(pid, sig)
-        except ProcessLookupError:
-            return
-        deadline = time.monotonic() + wait
-        while time.monotonic() < deadline:
-            if not _pid_alive(pid):
-                return
-            time.sleep(0.02)
-
-
-_DETACHED_PROCS: dict[str, subprocess.Popen[Any]] = {}
-
-
-def _tail(path: Path, limit: int = 2000) -> str:
-    try:
-        data = path.read_text(encoding="utf-8", errors="replace")
-    except OSError:
-        return ""
-    return data[-limit:]
-
-
-def _daemon_entry_script() -> str:
-    import blender_agent
-
-    script = Path(blender_agent.__file__).resolve().parents[1] / "blender_agent_daemon" / "main.py"
-    if not script.is_file():
-        raise FileNotFoundError(f"Daemon entry script not found: {script}")
-    return str(script)
-
-
-@contextlib.contextmanager
-def _file_lock(path: Path) -> Iterator[None]:
-    path.parent.mkdir(parents=True, exist_ok=True)
-    handle = path.open("a+")
-    try:
-        try:
-            import fcntl
-        except ImportError:  # pragma: no cover - Linux in practice
-            fcntl = None  # type: ignore[assignment]
-        if fcntl is not None:
-            fcntl.flock(handle.fileno(), fcntl.LOCK_EX)
-        yield
-    finally:
-        handle.close()
-
-
-class _FallbackSessionManager:
-    """Development fallback implementing the shared SessionManager contract.
-
-    Detached daemons persist under `$XDG_RUNTIME_DIR/blender-agent`, with a
-    `0600` JSON state file per session, health checks, stale cleanup, and
-    SIGTERM/SIGKILL escalation on stop. Replaced by WP-17's implementation when
-    that branch is merged.
-    """
-
-    boot_timeout = 30.0
-
-    def __init__(self, runtime_dir: str | Path | None = None, blender_bin: str | None = None) -> None:
-        self.runtime_dir = Path(runtime_dir).expanduser() if runtime_dir else _runtime_root()
-        self.blender_bin = blender_bin
-        self.sessions_dir = self.runtime_dir / "sessions"
-        self.logs_dir = self.runtime_dir / "logs"
-        self.locks_dir = self.runtime_dir / "locks"
-        for directory in (self.sessions_dir, self.logs_dir, self.locks_dir):
-            directory.mkdir(parents=True, exist_ok=True)
-            try:
-                os.chmod(directory, 0o700)
-            except OSError:
-                pass
-
-    # -- paths / state -----------------------------------------------------
-
-    def _socket_path(self, session_id: str) -> Path:
-        safe = _safe_session(session_id)
-        candidate = self.runtime_dir / f"ba-{safe}.sock"
-        # AF_UNIX paths are limited to ~108 bytes; fall back to a short hashed
-        # name under /tmp for long XDG_RUNTIME_DIR values (common under pytest).
-        if len(os.fsencode(str(candidate))) > 100:
-            digest = hashlib.sha256(f"{self.runtime_dir}|{safe}".encode()).hexdigest()[:16]
-            candidate = Path(f"/tmp/ba-{os.getuid()}-{digest}.sock")
-        return candidate
-
-    def _state_path(self, session_id: str) -> Path:
-        return self.sessions_dir / f"{_safe_session(session_id)}.json"
-
-    def _log_path(self, session_id: str) -> Path:
-        return self.logs_dir / f"{_safe_session(session_id)}.log"
-
-    def _lock_path(self, session_id: str) -> Path:
-        return self.locks_dir / f"{_safe_session(session_id)}.lock"
-
-    def _read_state(self, session_id: str) -> dict[str, Any] | None:
-        path = self._state_path(session_id)
-        try:
-            data = json.loads(path.read_text(encoding="utf-8"))
-        except (OSError, json.JSONDecodeError):
-            return None
-        return data if isinstance(data, dict) else None
-
-    def _write_state(self, state: dict[str, Any]) -> None:
-        path = self._state_path(str(state["session_id"]))
-        tmp = path.with_suffix(path.suffix + ".tmp")
-        tmp.write_text(json.dumps(state, indent=2, sort_keys=True) + "\n", encoding="utf-8")
-        os.chmod(tmp, 0o600)
-        os.replace(tmp, path)
-
-    def _remove_state(self, session_id: str) -> None:
-        with contextlib.suppress(OSError):
-            self._state_path(session_id).unlink()
-
-    def _reap(self, session_id: str) -> None:
-        process = _DETACHED_PROCS.pop(_safe_session(session_id), None)
-        if process is None:
-            return
-        try:
-            process.wait(timeout=3.0)
-        except Exception:
-            with contextlib.suppress(Exception):
-                process.kill()
-                process.wait(timeout=2.0)
-
-    # -- health ------------------------------------------------------------
-
-    @staticmethod
-    def _connect_checked(state: dict[str, Any]) -> tuple[BlenderClient | None, dict[str, Any] | None]:
-        sock = state.get("socket_path")
-        pid = state.get("pid")
-        if not isinstance(sock, str) or not _pid_alive(pid) or not os.path.exists(sock):
-            return None, None
-        client = BlenderClient(sock, token=state.get("token"), timeout=2.0)
-        try:
-            client.connect()
-            ping = client.call("session.ping", timeout=2.0)
-            return client, ping
-        except Exception:
-            client.close()
-            return None, None
-
-    def _cleanup(self, session_id: str, state: dict[str, Any] | None) -> None:
-        state = state or {}
-        sock = state.get("socket_path") or str(self._socket_path(session_id))
-        pid = state.get("pid")
-        if _pid_alive(pid) and _looks_like_daemon(int(pid), str(sock), str(state.get("session_id") or session_id)):
-            _terminate_pid(int(pid))
-        for path in (Path(str(sock)), self._state_path(session_id)):
-            with contextlib.suppress(OSError):
-                path.unlink()
-        self._reap(session_id)
-
-    # -- lifecycle ---------------------------------------------------------
-
-    def _spawn(self, session_id: str) -> tuple[dict[str, Any], dict[str, Any]]:
-        attr = _safe_session(session_id)
-        socket_path = self._socket_path(session_id)
-        log_file = self._log_path(session_id)
-        token = secrets.token_hex(16)
-        blender_bin = find_blender_binary(self.blender_bin)
-        entry = _daemon_entry_script()
-
-        if socket_path.exists():
-            with contextlib.suppress(OSError):
-                socket_path.unlink()
-
-        cmd = [
-            blender_bin,
-            "-b",
-            "--factory-startup",
-            "--python-exit-code",
-            "1",
-            "-P",
-            entry,
-            "--",
-            "--socket",
-            str(socket_path),
-            "--session-id",
-            attr,
-            "--log-file",
-            str(log_file),
-        ]
-        env = os.environ.copy()
-        env["BLENDER_AGENT_TOKEN"] = token
-        started_at = time.time()
-        t0 = time.perf_counter()
-        boot_log = self.logs_dir / f"{attr}.stderr.log"
-        with boot_log.open("wb") as stderr_handle:
-            proc = subprocess.Popen(
-                cmd,
-                stdin=subprocess.DEVNULL,
-                stdout=subprocess.DEVNULL,
-                stderr=stderr_handle,
-                env=env,
-                start_new_session=True,
-                close_fds=True,
-            )
-        _DETACHED_PROCS[attr] = proc
-
-        probe_state = {"socket_path": str(socket_path), "token": token, "pid": proc.pid}
-        ping: dict[str, Any] | None = None
-        deadline = time.monotonic() + self.boot_timeout
-        try:
-            while time.monotonic() < deadline:
-                if proc.poll() is not None:
-                    raise RuntimeError(
-                        f"Blender daemon exited early (rc={proc.returncode}). log: {_tail(log_file)!r}"
-                    )
-                client, result = self._connect_checked(probe_state)
-                if client is not None:
-                    client.close()
-                    ping = result
-                    break
-                time.sleep(0.05)
-            if ping is None:
-                raise TimeoutError(f"Blender daemon was not READY within {self.boot_timeout}s")
-        except Exception:
-            _terminate_pid(proc.pid, grace=1.0)
-            self._reap(session_id)
-            with contextlib.suppress(OSError):
-                socket_path.unlink()
-            raise
-
-        state = {
-            "session_id": attr,
-            "pid": proc.pid,
-            "socket_path": str(socket_path),
-            "token": token,
-            "blender_bin": blender_bin,
-            "started_at": started_at,
-            "log_file": str(log_file),
-        }
-        self._write_state(state)
-        state["boot_ms"] = round((time.perf_counter() - t0) * 1000.0, 2)
-        return state, ping or {}
-
-    def _status_dict(self, state: dict[str, Any], ping: dict[str, Any] | None) -> dict[str, Any]:
-        pid = state.get("pid")
-        alive = _pid_alive(pid)
-        started = state.get("started_at")
-        out: dict[str, Any] = {
-            "session_id": state.get("session_id"),
-            "running": ping is not None,
-            "pid": pid if alive else None,
-            "socket_path": state.get("socket_path"),
-            "started_at": started,
-            "uptime_s": round(time.time() - float(started), 3) if ping and started else None,
-            "blender_bin": state.get("blender_bin"),
-            "log_file": state.get("log_file"),
-            "blender_version": (ping or {}).get("blender_version") if ping else None,
-        }
-        if "boot_ms" in state:
-            out["boot_ms"] = state["boot_ms"]
-        return out
-
-    def start(self, session_id: str = "default", force_restart: bool = False) -> dict[str, Any]:
-        with _file_lock(self._lock_path(session_id)):
-            state = self._read_state(session_id)
-            if state is not None:
-                if not force_restart:
-                    client, ping = self._connect_checked(state)
-                    if client is not None:
-                        client.close()
-                        return self._status_dict(state, ping)
-                self._cleanup(session_id, state)
-            state, ping = self._spawn(session_id)
-            return self._status_dict(state, ping)
-
-    def ensure_running(self, session_id: str = "default") -> BlenderClient:
-        state = self._read_state(session_id)
-        if state is not None:
-            client, _ping = self._connect_checked(state)
-            if client is not None:
-                return client
-            self._cleanup(session_id, state)
-
-        with _file_lock(self._lock_path(session_id)):
-            state = self._read_state(session_id)
-            if state is not None:
-                client, _ping = self._connect_checked(state)
-                if client is not None:
-                    return client
-                self._cleanup(session_id, state)
-            self._spawn(session_id)
-
-        state = self._read_state(session_id)
-        if state is None:
-            raise RuntimeError(f"Daemon state for session {session_id!r} disappeared during start")
-        return BlenderClient(str(state["socket_path"]), token=state.get("token"))
-
-    def status(self, session_id: str = "default") -> dict[str, Any]:
-        state = self._read_state(session_id)
-        socket_path = str(self._socket_path(session_id))
-        if state is None:
-            return {
-                "session_id": session_id,
-                "running": False,
-                "pid": None,
-                "socket_path": socket_path,
-                "started_at": None,
-                "uptime_s": None,
-                "blender_bin": None,
-                "log_file": None,
-                "blender_version": None,
-            }
-        client, ping = self._connect_checked(state)
-        if client is not None:
-            client.close()
-        return self._status_dict(state, ping)
-
-    def stop(self, session_id: str = "default") -> bool:
-        state = self._read_state(session_id)
-        if state is None:
-            return False
-        pid = state.get("pid")
-        if _pid_alive(pid):
-            client, _ping = self._connect_checked(state)
-            if client is not None:
-                try:
-                    client.call("session.shutdown", timeout=5.0)
-                except Exception:
-                    pass
-                finally:
-                    client.close()
-            deadline = time.monotonic() + 5.0
-            while time.monotonic() < deadline and _pid_alive(pid):
-                time.sleep(0.02)
-            if _pid_alive(pid):
-                _terminate_pid(pid)
-        sock = state.get("socket_path") or str(self._socket_path(session_id))
-        for path in (Path(str(sock)), self._state_path(session_id)):
-            with contextlib.suppress(OSError):
-                path.unlink()
-        self._reap(session_id)
-        return True
-
-    def restart(self, session_id: str = "default") -> dict[str, Any]:
-        self.stop(session_id)
-        return self.start(session_id)
-
-    def list_sessions(self) -> list[dict[str, Any]]:
-        sessions: list[dict[str, Any]] = []
-        for path in sorted(self.sessions_dir.glob("*.json")):
-            try:
-                state = json.loads(path.read_text(encoding="utf-8"))
-            except (OSError, json.JSONDecodeError):
-                continue
-            if not isinstance(state, dict):
-                continue
-            session_id = str(state.get("session_id") or path.stem)
-            try:
-                sessions.append(self.status(session_id))
-            except Exception:
-                sessions.append(
-                    {
-                        "session_id": session_id,
-                        "running": False,
-                        "pid": state.get("pid"),
-                        "socket_path": state.get("socket_path"),
-                    }
-                )
-        return sessions
-
-    def call(
-        self,
-        session_id: str,
-        cmd: str,
-        params: dict[str, Any] | None = None,
-        recover: bool = True,
-    ) -> dict[str, Any]:
-        client = self.ensure_running(session_id)
-        try:
-            return client.call(cmd, params)
-        except BlenderRPCError:
-            raise
-        except (ConnectionError, OSError, TimeoutError):
-            client.close()
-            if not recover:
-                raise
-            state = self._read_state(session_id)
-            self._cleanup(session_id, state)
-            client = self.ensure_running(session_id)
-            try:
-                return client.call(cmd, params)
-            finally:
-                client.close()
-        finally:
-            with contextlib.suppress(Exception):
-                client.close()
-
-
-# ---------------------------------------------------------------------------
 # CLI option parsing
 # ---------------------------------------------------------------------------
 
 
 @dataclass
 class _Options:
-    session: str = "default"
+    session: str = ""
     socket: str | None = None
     token: str | None = None
     runtime_dir: str | None = None
@@ -586,7 +130,7 @@ def _take_option_value(args: Sequence[str], index: int, inline: str | None, flag
 
 
 def _parse_global(args: Sequence[str]) -> tuple[_Options, list[str], str | None]:
-    opts = _Options()
+    opts = _Options(session=os.environ.get("BLENDER_AGENT_SESSION") or "default")
     i = 0
     while i < len(args):
         arg = args[i]
@@ -678,22 +222,46 @@ def _deref_object_schema(schema: dict[str, Any] | None) -> dict[str, Any] | None
     return schema
 
 
+def _merged_object_properties(schema: dict[str, Any] | None) -> tuple[dict[str, dict[str, Any]], set[str]]:
+    """Collect properties across object schemas and anyOf/oneOf object unions."""
+    if not isinstance(schema, dict):
+        return {}, set()
+    if isinstance(schema.get("properties"), dict):
+        props = {k: v for k, v in schema["properties"].items() if isinstance(v, dict)}
+        req = set(schema.get("required") or [])
+        return props, req
+    for union_key in ("anyOf", "oneOf"):
+        branches = schema.get(union_key)
+        if isinstance(branches, list) and branches:
+            merged: dict[str, dict[str, Any]] = {}
+            req_sets: list[set[str]] = []
+            for branch in branches:
+                if isinstance(branch, dict) and isinstance(branch.get("properties"), dict):
+                    for k, v in branch["properties"].items():
+                        if isinstance(v, dict) and k not in merged:
+                            merged[k] = v
+                    req_sets.append(set(branch.get("required") or []))
+            common_req = set.intersection(*req_sets) if req_sets else set()
+            return merged, common_req
+    return {}, set()
+
+
 def _resolve_param_schema(root: dict[str, Any], parts: Sequence[str]) -> tuple[dict[str, Any] | None, bool]:
     """Return (schema, known) for a possibly-dotted parameter path."""
     current: dict[str, Any] | None = root
     for part in parts:
-        current = _deref_object_schema(current)
-        if current is None:
+        if not isinstance(current, dict):
             return None, False
-        properties = current.get("properties")
-        if isinstance(properties, dict) and part in properties:
+        properties, _ = _merged_object_properties(current)
+        if part in properties:
             current = properties[part]
             continue
-        additional = current.get("additionalProperties")
+        deref = _deref_object_schema(current)
+        additional = deref.get("additionalProperties") if isinstance(deref, dict) else None
         if isinstance(additional, dict):
             current = additional
             continue
-        if isinstance(properties, dict) and properties:
+        if properties:
             return None, False
         if additional is False:
             return None, False
@@ -856,18 +424,8 @@ def _version() -> str:
 # ---------------------------------------------------------------------------
 
 
-def _new_manager(opts: _Options) -> Any:
-    manager_cls = _SessionManager or _FallbackSessionManager
-    try:
-        parameters = inspect.signature(manager_cls).parameters
-    except (TypeError, ValueError):
-        parameters = {}
-    kwargs: dict[str, Any] = {}
-    if "runtime_dir" in parameters and opts.runtime_dir:
-        kwargs["runtime_dir"] = opts.runtime_dir
-    if "blender_bin" in parameters and opts.blender_bin:
-        kwargs["blender_bin"] = opts.blender_bin
-    return manager_cls(**kwargs)
+def _new_manager(opts: _Options) -> SessionManager:
+    return SessionManager(runtime_dir=opts.runtime_dir, blender_bin=opts.blender_bin)
 
 
 def _token_roots(opts: _Options) -> list[Path]:
@@ -920,23 +478,40 @@ def _run_remote(opts: _Options, cmd: str, params: dict[str, Any]) -> dict[str, A
 
     try:
         manager = _new_manager(opts)
-        client = manager.ensure_running(opts.session)
     except Exception as exc:
         raise _RuntimeCLIError(
             "DAEMON_START_FAILED",
-            f"Could not start Blender daemon for session '{opts.session}': {exc}",
+            f"Could not initialize session manager for '{opts.session}': {exc}",
             {"session_id": opts.session},
         ) from exc
 
+    if opts.token is not None:
+        try:
+            client = manager.ensure_running(opts.session)
+        except Exception as exc:
+            raise _RuntimeCLIError(
+                "DAEMON_START_FAILED",
+                f"Could not start Blender daemon for session '{opts.session}': {exc}",
+                {"session_id": opts.session},
+            ) from exc
+        socket_path = client.socket_path
+        client.close()
+        override_client = BlenderClient(socket_path, token=opts.token)
+        try:
+            return override_client.call(cmd, params)
+        except BlenderRPCError:
+            raise
+        except (ConnectionError, OSError, TimeoutError) as exc:
+            raise _RuntimeCLIError(
+                "CONNECTION_ERROR",
+                f"Lost connection to Blender daemon for session '{opts.session}': {exc}",
+                {"session_id": opts.session},
+            ) from exc
+        finally:
+            override_client.close()
+
     try:
-        if opts.token is not None and getattr(client, "token", None) != opts.token:
-            socket_path = getattr(client, "socket_path", None)
-            with contextlib.suppress(Exception):
-                client.close()
-            if not socket_path:
-                raise _RuntimeCLIError("CONNECTION_ERROR", "Session client has no socket path for token override")
-            client = BlenderClient(socket_path, token=opts.token)
-        return client.call(cmd, params)
+        return manager.call(opts.session, cmd, params, recover=True)
     except BlenderRPCError:
         raise
     except (ConnectionError, OSError, TimeoutError) as exc:
@@ -945,9 +520,12 @@ def _run_remote(opts: _Options, cmd: str, params: dict[str, Any]) -> dict[str, A
             f"Lost connection to Blender daemon for session '{opts.session}': {exc}",
             {"session_id": opts.session},
         ) from exc
-    finally:
-        with contextlib.suppress(Exception):
-            client.close()
+    except Exception as exc:
+        raise _RuntimeCLIError(
+            "DAEMON_START_FAILED",
+            f"Could not start Blender daemon for session '{opts.session}': {exc}",
+            {"session_id": opts.session},
+        ) from exc
 
 
 # ---------------------------------------------------------------------------
@@ -994,8 +572,7 @@ def _format_spec(spec: CommandSpec) -> str:
         "",
         "Parameters:",
     ]
-    properties = spec.params_schema.get("properties") or {}
-    required = set(spec.params_schema.get("required") or [])
+    properties, required = _merged_object_properties(spec.params_schema)
     if properties:
         for name, schema in properties.items():
             if isinstance(schema, dict):
@@ -1131,7 +708,7 @@ def _cmd_describe(opts: _Options, tail: Sequence[str]) -> int:
     if not name:
         raise _UsageError("Usage: ba describe <command> [--json]")
 
-    spec = SPEC_REGISTRY.get(name)
+    spec = SPEC_REGISTRY.get(name) or SPEC_REGISTRY.get_by_mcp_name(name)
     if spec is None:
         raise _UsageError(
             f"Unknown command: {name}",
@@ -1208,30 +785,24 @@ def _cmd_mcp(opts: _Options, tail: Sequence[str]) -> int:
     if tail:
         raise _UsageError(f"Unexpected argument for 'mcp': {tail[0]}")
 
-    import importlib
+    import blender_agent.mcp.server as mcp_server_mod
 
     os.environ["BLENDER_AGENT_SESSION"] = opts.session
     if opts.runtime_dir:
         os.environ["BLENDER_AGENT_RUNTIME_DIR"] = opts.runtime_dir
     try:
-        module = importlib.import_module("blender_agent.mcp.server")
-        run_mcp_stdio = getattr(module, "run_mcp_stdio")
-        try:
-            parameters = inspect.signature(run_mcp_stdio).parameters
-        except (TypeError, ValueError):
-            parameters = {}
-        kwargs: dict[str, Any] = {}
-        if "session_id" in parameters:
-            kwargs["session_id"] = opts.session
-        elif "session" in parameters:
-            kwargs["session"] = opts.session
-        if "runtime_dir" in parameters and opts.runtime_dir:
+        kwargs: dict[str, Any] = {"session_id": opts.session}
+        if opts.socket:
+            kwargs["socket_path"] = opts.socket
+        if opts.token is not None:
+            kwargs["token"] = opts.token
+        if opts.runtime_dir:
             kwargs["runtime_dir"] = opts.runtime_dir
-        result = run_mcp_stdio(**kwargs)
+        if opts.blender_bin:
+            kwargs["blender_bin"] = opts.blender_bin
+        result = mcp_server_mod.run_mcp_stdio(**kwargs)
     except NotImplementedError as exc:
         raise _RuntimeCLIError("NOT_IMPLEMENTED", str(exc)) from exc
-    except (ImportError, AttributeError) as exc:
-        raise _RuntimeCLIError("NOT_IMPLEMENTED", f"MCP server unavailable: {exc}") from exc
     return int(result) if isinstance(result, int) and not isinstance(result, bool) else 0
 
 
@@ -1282,7 +853,7 @@ def _run(args: Sequence[str]) -> int:
     if command == "mcp":
         return _cmd_mcp(opts, tail)
 
-    spec = SPEC_REGISTRY.get(command)
+    spec = SPEC_REGISTRY.get(command) or SPEC_REGISTRY.get_by_mcp_name(command)
     if spec is None:
         raise _UsageError(
             f"Unknown command: {command}",

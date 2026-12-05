@@ -23,6 +23,7 @@ Design notes
 
 from __future__ import annotations
 
+import contextlib
 import hashlib
 import json
 import os
@@ -58,6 +59,7 @@ _RECORD_FIELDS = (
     "blender_bin",
     "started_at",
     "log_file",
+    "last_snapshot_path",
 )
 
 
@@ -112,6 +114,10 @@ def _resolve_runtime_root(runtime_dir: str | Path | None = None) -> Path:
     if runtime_dir is not None:
         root = Path(runtime_dir).expanduser()
         return root if root.name == "blender-agent" else root / "blender-agent"
+    env_rt = os.environ.get("BLENDER_AGENT_RUNTIME_DIR")
+    if env_rt:
+        root = Path(env_rt).expanduser()
+        return root if root.name == "blender-agent" else root / "blender-agent"
     xdg = os.environ.get("XDG_RUNTIME_DIR")
     if xdg:
         return Path(xdg) / "blender-agent"
@@ -134,16 +140,43 @@ def _proc_state(pid: int) -> str | None:
         return None
 
 
-def _reap_pid(pid: int) -> None:
-    """Best-effort reap of a zombie child (raises nowhere)."""
+def _reap_pid(pid: int) -> bool:
+    """Best-effort reap of a zombie child.
+
+    Returns True when the child was reaped or is not our direct child
+    (ChildProcessError), and False when it is still tearing down (waitpid -> 0).
+    """
     try:
-        os.waitpid(pid, os.WNOHANG)
-    except (ChildProcessError, OSError):
-        pass
+        waited, _ = os.waitpid(pid, os.WNOHANG)
+        return waited == pid
+    except ChildProcessError:
+        return True
+    except OSError:
+        return True
+
+
+@contextlib.contextmanager
+def _session_lock(lock_path: Path):
+    """Cross-process exclusive file lock guarding daemon start/stop races."""
+    lock_path.parent.mkdir(parents=True, exist_ok=True)
+    handle = lock_path.open("a+")
+    try:
+        try:
+            import fcntl
+        except ImportError:  # pragma: no cover
+            fcntl = None  # type: ignore[assignment]
+        if fcntl is not None:
+            fcntl.flock(handle.fileno(), fcntl.LOCK_EX)
+        yield
+    finally:
+        try:
+            handle.close()
+        except OSError:
+            pass
 
 
 def pid_alive(pid: int | None) -> bool:
-    """Return True when *pid* exists and is not a zombie."""
+    """Return True when *pid* exists and is not an already-reaped zombie."""
     if not pid or int(pid) <= 0:
         return False
     pid = int(pid)
@@ -157,7 +190,10 @@ def pid_alive(pid: int | None) -> bool:
         return False
     state = _proc_state(pid)
     if state == "Z":
-        _reap_pid(pid)
+        if not _reap_pid(pid):
+            # Multi-threaded Blender child may briefly report Z before the
+            # thread group finishes exiting; keep waiting until waitpid reaps it.
+            return True
         return False
     return True
 
@@ -427,7 +463,8 @@ class SessionManager:
         self.sessions_dir = self.runtime_root / "sessions"
         self.sockets_dir = self.runtime_root / "sockets"
         self.logs_dir = self.runtime_root / "logs"
-        for directory in (self.runtime_root, self.sessions_dir, self.sockets_dir, self.logs_dir):
+        self.locks_dir = self.runtime_root / "locks"
+        for directory in (self.runtime_root, self.sessions_dir, self.sockets_dir, self.logs_dir, self.locks_dir):
             directory.mkdir(parents=True, exist_ok=True)
             try:
                 os.chmod(directory, 0o700)
@@ -475,6 +512,9 @@ class SessionManager:
     def _log_path(self, session_id: str) -> Path:
         return self.logs_dir / f"{session_id}.log"
 
+    def _lock_path(self, session_id: str) -> Path:
+        return self.locks_dir / f"{session_id}.lock"
+
     def socket_path(self, session_id: str = DEFAULT_SESSION) -> str:
         """Return the socket path that would be used for *session_id*."""
         return str(self._socket_path(self.validate_session_id(session_id)))
@@ -496,7 +536,8 @@ class SessionManager:
     def _write_record(self, record: dict[str, Any]) -> None:
         session_id = str(record["session_id"])
         path = self._record_path(session_id)
-        payload = json.dumps({key: record.get(key) for key in _RECORD_FIELDS}, ensure_ascii=False)
+        out_record = {key: record.get(key) for key in _RECORD_FIELDS if key != "last_snapshot_path" or record.get(key) is not None}
+        payload = json.dumps(out_record, ensure_ascii=False)
         tmp = self.sessions_dir / f".{session_id}.{os.getpid()}.tmp"
         fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
         try:
@@ -640,12 +681,21 @@ class SessionManager:
     ) -> tuple[BlenderClient, dict[str, Any] | None]:
         """Like :meth:`ensure_running`, but also report whether a dead session was replaced."""
         session_id = self.validate_session_id(session_id)
+        with _session_lock(self._lock_path(session_id)):
+            return self._ensure_running_unlocked(session_id)
+
+    def _ensure_running_unlocked(
+        self, session_id: str
+    ) -> tuple[BlenderClient, dict[str, Any] | None]:
         t0 = time.perf_counter()
         record = self._read_record(session_id)
         previous_pid = record.get("pid") if record is not None else None
         replaced = False
 
         if record is not None:
+            persisted_snap = record.get("last_snapshot_path")
+            if isinstance(persisted_snap, str) and persisted_snap and session_id not in self._last_snapshots:
+                self._last_snapshots[session_id] = persisted_snap
             pid = record.get("pid")
             if pid_alive(pid):
                 if self._probe(record, timeout=2.0, expect_session=session_id) is not None:
@@ -677,7 +727,7 @@ class SessionManager:
                 except OSError:
                     pass
 
-        self.start(session_id)
+        self._start_unlocked(session_id, force_restart=False)
         record = self._read_record(session_id)
         if record is None:
             raise RuntimeError(f"Session {session_id!r} failed to register after start")
@@ -722,9 +772,12 @@ class SessionManager:
     def start(self, session_id: str = DEFAULT_SESSION, force_restart: bool = False) -> dict[str, Any]:
         """Start (or reuse) the named session and return its status dict."""
         session_id = self.validate_session_id(session_id)
+        with _session_lock(self._lock_path(session_id)):
+            return self._start_unlocked(session_id, force_restart=force_restart)
 
+    def _start_unlocked(self, session_id: str, force_restart: bool = False) -> dict[str, Any]:
         if force_restart:
-            self.stop(session_id)
+            self._stop_unlocked(session_id)
         else:
             record = self._read_record(session_id)
             if record is not None:
@@ -786,6 +839,7 @@ class SessionManager:
             "blender_bin": self.blender_bin,
             "started_at": time.time(),
             "log_file": str(log_file),
+            "last_snapshot_path": self._last_snapshots.get(session_id),
         }
         try:
             self._write_record(record)
@@ -821,6 +875,10 @@ class SessionManager:
     def stop(self, session_id: str = DEFAULT_SESSION) -> bool:
         """Stop a session, remove its registry/socket, and return whether it ran."""
         session_id = self.validate_session_id(session_id)
+        with _session_lock(self._lock_path(session_id)):
+            return self._stop_unlocked(session_id)
+
+    def _stop_unlocked(self, session_id: str) -> bool:
         record = self._read_record(session_id)
         if record is None:
             return False
@@ -870,11 +928,18 @@ class SessionManager:
         return sessions
 
     def remember_snapshot(self, session_id: str, path: str | Path) -> None:
-        """Track a snapshot path to restore after a daemon crash."""
+        """Track a snapshot path to restore after a daemon crash (in-memory + registry)."""
         session_id = self.validate_session_id(session_id)
         resolved = os.path.abspath(os.path.expanduser(str(path)))
         self._last_snapshots[session_id] = resolved
         self.last_snapshot_path = resolved
+        record = self._read_record(session_id)
+        if record is not None:
+            record["last_snapshot_path"] = resolved
+            try:
+                self._write_record(record)
+            except OSError:
+                pass
 
     def _track_snapshot(
         self,

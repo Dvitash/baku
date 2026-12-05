@@ -260,14 +260,14 @@ def test_typed_param_coercion_unit() -> None:
 
 
 def test_long_runtime_path_uses_short_socket(tmp_path: Path) -> None:
-    from blender_agent.cli.main import _FallbackSessionManager
+    from blender_agent.supervisor import SessionManager
 
     deep = tmp_path / ("x" * 60) / ("y" * 60)
     deep.mkdir(parents=True)
-    manager = _FallbackSessionManager(runtime_dir=deep)
+    manager = SessionManager(runtime_dir=deep)
     socket_path = manager._socket_path("a-session-name")
     assert len(os.fsencode(str(socket_path))) <= 100
-    assert socket_path.parent == Path("/tmp")
+    assert str(socket_path).startswith("/tmp/")
 
 
 def test_auto_start_typed_params_and_stop(cli_env: Path, capsys: pytest.CaptureFixture[str]) -> None:
