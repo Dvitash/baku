@@ -1,0 +1,1049 @@
+//! RS-16 CLI tests: registry commands, typed flags, batch pipelining, daemon lifecycle.
+//!
+//! GPU POLICY: every test gets an isolated runtime dir and never touches a real
+//! Blender session or the GPU. Daemon lifecycle tests spawn a tiny rustc-built
+//! stub that speaks the length-prefixed JSON protocol, so no
+//! libblender_agent.so, no Vulkan/CUDA context and no render command is involved.
+//! The CLI never passes --init-gpu, so even a real auto-started daemon would
+//! initialise Blender without a GPU backend.
+
+use ba_protocol::{CommandError, ErrorCode, Request, Response, read_frame, write_frame};
+use serde_json::{Value, json};
+use std::io::Write;
+use std::os::unix::fs::PermissionsExt;
+use std::os::unix::net::UnixListener;
+use std::path::{Path, PathBuf};
+use std::process::{Command, Output, Stdio};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
+use std::thread::JoinHandle;
+use std::time::{Duration, Instant};
+
+static COUNTER: AtomicU64 = AtomicU64::new(0);
+
+struct TempDir(PathBuf);
+
+impl TempDir {
+    fn new(tag: &str) -> Self {
+        let path = PathBuf::from("/tmp").join(format!(
+            "ba-rs16-{tag}-{}-{}",
+            std::process::id(),
+            COUNTER.fetch_add(1, Ordering::SeqCst)
+        ));
+        let _ = std::fs::remove_dir_all(&path);
+        std::fs::create_dir_all(&path).expect("create temp dir");
+        Self(path)
+    }
+
+    fn path(&self) -> &Path {
+        &self.0
+    }
+}
+
+impl Drop for TempDir {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
+fn ba(runtime: &Path, args: &[&str]) -> Output {
+    Command::new(env!("CARGO_BIN_EXE_ba"))
+        .args(args)
+        .env_clear()
+        .env("PATH", "/usr/bin:/bin")
+        .env("BLENDER_AGENT_RUNTIME_DIR", runtime)
+        .stdin(Stdio::null())
+        .output()
+        .expect("run ba")
+}
+
+fn ba_with_stdin(runtime: &Path, args: &[&str], input: &str) -> Output {
+    let mut child = Command::new(env!("CARGO_BIN_EXE_ba"))
+        .args(args)
+        .env_clear()
+        .env("PATH", "/usr/bin:/bin")
+        .env("BLENDER_AGENT_RUNTIME_DIR", runtime)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("spawn ba");
+    child
+        .stdin
+        .as_mut()
+        .expect("stdin")
+        .write_all(input.as_bytes())
+        .expect("write stdin");
+    child.wait_with_output().expect("wait")
+}
+
+fn stdout_text(output: &Output) -> String {
+    String::from_utf8_lossy(&output.stdout).to_string()
+}
+
+fn stderr_text(output: &Output) -> String {
+    String::from_utf8_lossy(&output.stderr).to_string()
+}
+
+fn stdout_json(output: &Output) -> Value {
+    serde_json::from_slice(&output.stdout).unwrap_or_else(|error| {
+        panic!(
+            "stdout is not JSON ({error}):\n{}\nstderr:\n{}",
+            stdout_text(output),
+            stderr_text(output)
+        )
+    })
+}
+
+fn stderr_json(output: &Output) -> Value {
+    let text = stderr_text(output);
+    serde_json::from_str(text.trim()).unwrap_or_else(|error| {
+        panic!(
+            "stderr is not JSON ({error}):\n{text}\nstdout:\n{}",
+            stdout_text(output)
+        )
+    })
+}
+
+fn error_code(output: &Output) -> String {
+    stderr_json(output)["error"]["code"]
+        .as_str()
+        .unwrap_or_default()
+        .to_string()
+}
+
+fn wait_dead(pid: u32, timeout: Duration) -> bool {
+    let deadline = Instant::now() + timeout;
+    while Instant::now() < deadline {
+        let alive = std::fs::read_to_string(format!("/proc/{pid}/stat"))
+            .map(|stat| {
+                stat.rsplit_once(')')
+                    .map(|(_, rest)| !rest.trim_start().starts_with('Z'))
+                    .unwrap_or(true)
+            })
+            .unwrap_or(false);
+        if !alive {
+            return true;
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    false
+}
+
+// ---------------------------------------------------------------------------
+// In-process fake daemon
+// ---------------------------------------------------------------------------
+
+#[derive(Clone, Copy)]
+enum Behaviour {
+    /// Reply immediately to every request.
+    Echo,
+    /// Wait for N requests on a connection before replying to any of them.
+    HoldReplies(usize),
+}
+
+struct FakeDaemon {
+    socket: PathBuf,
+    stop: Arc<AtomicBool>,
+    connections: Arc<AtomicUsize>,
+    requests: Arc<Mutex<Vec<Value>>>,
+    handle: Option<JoinHandle<()>>,
+}
+
+impl FakeDaemon {
+    fn start(dir: &Path, behaviour: Behaviour) -> Self {
+        let socket = dir.join("fake.sock");
+        let listener = UnixListener::bind(&socket).expect("bind fake daemon");
+        listener
+            .set_nonblocking(true)
+            .expect("nonblocking listener");
+        let stop = Arc::new(AtomicBool::new(false));
+        let connections = Arc::new(AtomicUsize::new(0));
+        let requests = Arc::new(Mutex::new(Vec::new()));
+
+        let thread_stop = Arc::clone(&stop);
+        let thread_connections = Arc::clone(&connections);
+        let thread_requests = Arc::clone(&requests);
+        let handle = std::thread::spawn(move || {
+            while !thread_stop.load(Ordering::SeqCst) {
+                match listener.accept() {
+                    Ok((stream, _)) => {
+                        thread_connections.fetch_add(1, Ordering::SeqCst);
+                        handle_connection(stream, behaviour, &thread_stop, &thread_requests);
+                    }
+                    Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
+                        std::thread::sleep(Duration::from_millis(2));
+                    }
+                    Err(_) => break,
+                }
+            }
+        });
+
+        Self {
+            socket,
+            stop,
+            connections,
+            requests,
+            handle: Some(handle),
+        }
+    }
+
+    fn socket_arg(&self) -> String {
+        self.socket.display().to_string()
+    }
+
+    fn connections(&self) -> usize {
+        self.connections.load(Ordering::SeqCst)
+    }
+
+    fn requests(&self) -> Vec<Value> {
+        self.requests.lock().expect("requests lock").clone()
+    }
+}
+
+impl Drop for FakeDaemon {
+    fn drop(&mut self) {
+        self.stop.store(true, Ordering::SeqCst);
+        let _ = std::net::TcpStream::connect("127.0.0.1:1");
+        if let Some(handle) = self.handle.take() {
+            let _ = handle.join();
+        }
+        let _ = std::fs::remove_file(&self.socket);
+    }
+}
+
+fn handle_connection(
+    mut stream: std::os::unix::net::UnixStream,
+    behaviour: Behaviour,
+    stop: &AtomicBool,
+    requests: &Mutex<Vec<Value>>,
+) {
+    let _ = stream.set_read_timeout(Some(Duration::from_millis(100)));
+    let mut held: Vec<Request> = Vec::new();
+    loop {
+        match read_frame::<_, Request>(&mut stream) {
+            Ok(Some(request)) => {
+                requests.lock().expect("requests lock").push(json!({
+                    "cmd": request.cmd,
+                    "params": request.params,
+                }));
+                match behaviour {
+                    Behaviour::Echo => {
+                        if !reply(&mut stream, &request) {
+                            break;
+                        }
+                    }
+                    Behaviour::HoldReplies(count) => {
+                        held.push(request);
+                        if held.len() >= count {
+                            for pending in std::mem::take(&mut held) {
+                                if !reply(&mut stream, &pending) {
+                                    return;
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            Ok(None) => {
+                // Flush anything still held so a short pipelined batch is answered.
+                for pending in std::mem::take(&mut held) {
+                    if !reply(&mut stream, &pending) {
+                        break;
+                    }
+                }
+                break;
+            }
+            Err(error)
+                if error.kind() == std::io::ErrorKind::WouldBlock
+                    || error.kind() == std::io::ErrorKind::TimedOut =>
+            {
+                if stop.load(Ordering::SeqCst) {
+                    break;
+                }
+            }
+            Err(_) => break,
+        }
+    }
+}
+
+fn reply(stream: &mut std::os::unix::net::UnixStream, request: &Request) -> bool {
+    let response = match request.cmd.as_str() {
+        "session.open" => Response::err(
+            request.id.clone(),
+            CommandError::new(ErrorCode::NotFound, "file not found: /missing.blend").to_body(),
+            0.01,
+        ),
+        "session.shutdown" => Response::ok(request.id.clone(), json!({ "bye": true }), 0.01),
+        _ => Response::ok(
+            request.id.clone(),
+            json!({
+                "echo": request.params,
+                "cmd": request.cmd,
+                "pong": true,
+                "session_id": "fake",
+            }),
+            0.01,
+        ),
+    };
+    write_frame(stream, &response).is_ok()
+}
+
+// ---------------------------------------------------------------------------
+// Registry, help, docs
+// ---------------------------------------------------------------------------
+
+#[test]
+fn help_and_registry_commands() {
+    let runtime = TempDir::new("help");
+
+    let help = ba(runtime.path(), &["--help"]);
+    assert_eq!(
+        help.status.code(),
+        Some(0),
+        "stderr: {}",
+        stderr_text(&help)
+    );
+    let text = stdout_text(&help);
+    assert!(text.contains("blender-agent CLI"), "{text}");
+    assert!(text.contains("session.ping"), "{text}");
+    assert!(text.contains("Global flags:"), "{text}");
+
+    let commands = ba(runtime.path(), &["commands", "--json"]);
+    assert_eq!(
+        commands.status.code(),
+        Some(0),
+        "stderr: {}",
+        stderr_text(&commands)
+    );
+    let payload = stdout_json(&commands);
+    assert_eq!(
+        payload["count"].as_u64(),
+        Some(payload["names"].as_array().unwrap().len() as u64)
+    );
+    assert!(
+        payload["names"]
+            .as_array()
+            .unwrap()
+            .contains(&json!("session.ping"))
+    );
+    let ping = payload["commands"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|item| item["name"] == "session.ping")
+        .expect("session.ping present")
+        .clone();
+    assert!(ping["params_schema"].is_object());
+    assert!(ping["result_schema"].is_object());
+    assert!(!ping["examples"].as_array().unwrap().is_empty());
+
+    let tsv = ba(runtime.path(), &["commands", "--category", "session"]);
+    assert_eq!(tsv.status.code(), Some(0));
+    let tsv_text = stdout_text(&tsv);
+    assert!(!tsv_text.is_empty());
+    for line in tsv_text.lines().filter(|line| !line.is_empty()) {
+        assert_eq!(line.split('\t').nth(1), Some("session"), "line: {line}");
+    }
+
+    let pretty = ba(runtime.path(), &["--pretty", "commands", "--json"]);
+    assert_eq!(pretty.status.code(), Some(0));
+    assert!(stdout_text(&pretty).contains("\n  "));
+
+    let filtered = ba(
+        runtime.path(),
+        &["commands", "--category", "session", "--json"],
+    );
+    let filtered_payload = stdout_json(&filtered);
+    assert!(filtered_payload["count"].as_u64().unwrap() > 0);
+    for item in filtered_payload["commands"].as_array().unwrap() {
+        assert_eq!(item["category"], "session");
+    }
+}
+
+#[test]
+fn describe_search_and_unknown_command() {
+    let runtime = TempDir::new("describe");
+
+    let described = ba(runtime.path(), &["describe", "session.ping", "--json"]);
+    assert_eq!(
+        described.status.code(),
+        Some(0),
+        "stderr: {}",
+        stderr_text(&described)
+    );
+    let spec = stdout_json(&described);
+    assert_eq!(spec["name"], "session.ping");
+    assert_eq!(spec["mcp_name"], "session_ping");
+    assert!(spec["params_schema"]["properties"]["init_gpu"].is_object());
+    assert!(!spec["examples"].as_array().unwrap().is_empty());
+
+    let human = ba(runtime.path(), &["describe", "session.ping"]);
+    assert_eq!(human.status.code(), Some(0));
+    let text = stdout_text(&human);
+    assert!(text.contains("session.ping"));
+    assert!(text.contains("Parameters:"));
+    assert!(text.contains("init_gpu"));
+    assert!(text.contains("Examples:"));
+
+    let help_cmd = ba(runtime.path(), &["help", "session.ping"]);
+    assert_eq!(help_cmd.status.code(), Some(0));
+    assert!(stdout_text(&help_cmd).contains("Parameters:"));
+
+    let missing = ba(runtime.path(), &["describe", "no.such.command"]);
+    assert_eq!(missing.status.code(), Some(2));
+    assert_eq!(error_code(&missing), "UNKNOWN_COMMAND");
+
+    let search = ba(runtime.path(), &["search", "ping", "--json"]);
+    assert_eq!(search.status.code(), Some(0));
+    let found = stdout_json(&search);
+    assert!(found["count"].as_u64().unwrap() >= 1);
+    assert!(
+        found["matches"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|item| item["name"] == "session.ping")
+    );
+
+    let search_text = ba(runtime.path(), &["search", "session"]);
+    assert_eq!(search_text.status.code(), Some(0));
+    assert!(stdout_text(&search_text).contains("session.ping"));
+}
+
+#[test]
+fn docs_generate_and_check() {
+    let runtime = TempDir::new("docs");
+    let target = runtime.path().join("COMMANDS.md");
+    let target_arg = target.display().to_string();
+
+    let generate = ba(runtime.path(), &["docs", "--path", &target_arg]);
+    assert_eq!(
+        generate.status.code(),
+        Some(0),
+        "stderr: {}",
+        stderr_text(&generate)
+    );
+    assert!(target.is_file());
+    let written = std::fs::read_to_string(&target).unwrap();
+    assert!(written.contains("session.ping"));
+
+    let check = ba(runtime.path(), &["docs", "--check", "--path", &target_arg]);
+    assert_eq!(
+        check.status.code(),
+        Some(0),
+        "stderr: {}",
+        stderr_text(&check)
+    );
+    assert_eq!(stdout_json(&check)["up_to_date"], true);
+
+    let mut file = std::fs::OpenOptions::new()
+        .append(true)
+        .open(&target)
+        .unwrap();
+    file.write_all(b"\nstale\n").unwrap();
+    drop(file);
+    let stale = ba(runtime.path(), &["docs", "--check", "--path", &target_arg]);
+    assert_eq!(stale.status.code(), Some(1));
+    assert_eq!(error_code(&stale), "INVALID_STATE");
+
+    let printed = ba(runtime.path(), &["docs", "--stdout"]);
+    assert_eq!(printed.status.code(), Some(0));
+    assert!(stdout_text(&printed).contains("session.ping"));
+}
+
+// ---------------------------------------------------------------------------
+// Local validation never touches a daemon
+// ---------------------------------------------------------------------------
+
+#[test]
+fn local_validation_never_starts_a_daemon() {
+    let runtime = TempDir::new("validate");
+    let env_bin = runtime.path().join("does-not-exist").display().to_string();
+
+    let run = |args: &[&str]| {
+        Command::new(env!("CARGO_BIN_EXE_ba"))
+            .args(args)
+            .env_clear()
+            .env("PATH", "/usr/bin:/bin")
+            .env("BLENDER_AGENT_RUNTIME_DIR", runtime.path())
+            .env("BA_DAEMON_BIN", &env_bin)
+            .stdin(Stdio::null())
+            .output()
+            .expect("run ba")
+    };
+
+    let bad_type = run(&["--session", "iso", "session.reset", "--samples", "nope"]);
+    assert_eq!(bad_type.status.code(), Some(2));
+    assert_eq!(error_code(&bad_type), "VALIDATION_ERROR");
+    assert!(
+        stderr_json(&bad_type)["error"]["message"]
+            .as_str()
+            .unwrap()
+            .contains("samples")
+    );
+
+    let bad_flag = run(&["--session", "iso", "session.reset", "--bogus", "1"]);
+    assert_eq!(bad_flag.status.code(), Some(2));
+    assert_eq!(error_code(&bad_flag), "VALIDATION_ERROR");
+
+    let unknown = run(&["--session", "iso", "not.a.command"]);
+    assert_eq!(unknown.status.code(), Some(2));
+    assert_eq!(error_code(&unknown), "UNKNOWN_COMMAND");
+
+    let bad_stdin = ba_with_stdin(
+        runtime.path(),
+        &["--session", "iso", "session.reset", "--json", "-"],
+        "{not-json",
+    );
+    assert_eq!(bad_stdin.status.code(), Some(2));
+    assert_eq!(error_code(&bad_stdin), "VALIDATION_ERROR");
+
+    assert!(
+        !runtime.path().join("sessions").exists(),
+        "validation must not create session state"
+    );
+}
+
+// ---------------------------------------------------------------------------
+// Typed flags end to end against a fake daemon
+// ---------------------------------------------------------------------------
+
+#[test]
+fn typed_flags_json_stdin_and_rpc_errors() {
+    let runtime = TempDir::new("typed");
+    let daemon = FakeDaemon::start(runtime.path(), Behaviour::Echo);
+    let socket = daemon.socket_arg();
+
+    let ping = ba(runtime.path(), &["--socket", &socket, "session.ping"]);
+    assert_eq!(
+        ping.status.code(),
+        Some(0),
+        "stderr: {}",
+        stderr_text(&ping)
+    );
+    assert_eq!(stdout_json(&ping)["pong"], true);
+
+    let reset = ba(
+        runtime.path(),
+        &[
+            "--socket",
+            &socket,
+            "session.reset",
+            "--width",
+            "320",
+            "--height",
+            "180",
+            "--samples",
+            "4",
+            "--clear_snapshots",
+        ],
+    );
+    assert_eq!(
+        reset.status.code(),
+        Some(0),
+        "stderr: {}",
+        stderr_text(&reset)
+    );
+    let echoed = &stdout_json(&reset)["echo"];
+    assert_eq!(echoed["width"], 320);
+    assert_eq!(echoed["height"], 180);
+    assert_eq!(echoed["samples"], 4);
+    assert_eq!(echoed["clear_snapshots"], true);
+
+    let stdin_json = ba_with_stdin(
+        runtime.path(),
+        &[
+            "--socket",
+            &socket,
+            "session.reset",
+            "--json",
+            "-",
+            "--samples",
+            "8",
+        ],
+        "{\"width\": 640, \"height\": 360}",
+    );
+    assert_eq!(
+        stdin_json.status.code(),
+        Some(0),
+        "stderr: {}",
+        stderr_text(&stdin_json)
+    );
+    let echoed = &stdout_json(&stdin_json)["echo"];
+    assert_eq!(echoed["width"], 640);
+    assert_eq!(echoed["height"], 360);
+    assert_eq!(echoed["samples"], 8);
+
+    let pretty = ba(
+        runtime.path(),
+        &["--pretty", "--socket", &socket, "session.ping"],
+    );
+    assert_eq!(pretty.status.code(), Some(0));
+    assert!(stdout_text(&pretty).contains("\n  "));
+
+    let rpc_error = ba(
+        runtime.path(),
+        &[
+            "--socket",
+            &socket,
+            "session.open",
+            "--path",
+            "/missing.blend",
+        ],
+    );
+    assert_eq!(rpc_error.status.code(), Some(1));
+    assert_eq!(error_code(&rpc_error), "NOT_FOUND");
+
+    let before = daemon.requests().len();
+    let invalid = ba_with_stdin(
+        runtime.path(),
+        &["--socket", &socket, "session.reset", "--json", "-"],
+        "{not-json",
+    );
+    assert_eq!(invalid.status.code(), Some(2));
+    assert_eq!(
+        daemon.requests().len(),
+        before,
+        "invalid params must not reach the daemon"
+    );
+
+    let absent = ba(
+        runtime.path(),
+        &["--socket", "/tmp/ba-rs16-absent.sock", "session.ping"],
+    );
+    assert_eq!(absent.status.code(), Some(1));
+    assert_eq!(error_code(&absent), "CONNECTION_ERROR");
+
+    let no_start = ba(
+        runtime.path(),
+        &["--no-start", "--session", "cold", "session.ping"],
+    );
+    assert_eq!(no_start.status.code(), Some(1));
+    assert_eq!(error_code(&no_start), "CONNECTION_ERROR");
+}
+
+// ---------------------------------------------------------------------------
+// Batch pipelining
+// ---------------------------------------------------------------------------
+
+#[test]
+fn batch_pipelines_over_one_connection() {
+    let runtime = TempDir::new("batch-pipe");
+    let daemon = FakeDaemon::start(runtime.path(), Behaviour::HoldReplies(3));
+    let socket = daemon.socket_arg();
+
+    let batch_file = runtime.path().join("requests.jsonl");
+    std::fs::write(
+        &batch_file,
+        "{\"cmd\":\"session.ping\"}\n\"session.info\"\nsession.reset\n",
+    )
+    .unwrap();
+
+    let started = Instant::now();
+    let output = ba(
+        runtime.path(),
+        &[
+            "--socket",
+            &socket,
+            "batch",
+            "--file",
+            &batch_file.display().to_string(),
+        ],
+    );
+    let elapsed = started.elapsed();
+    assert_eq!(
+        output.status.code(),
+        Some(0),
+        "stderr: {}",
+        stderr_text(&output)
+    );
+    assert_eq!(
+        daemon.connections(),
+        1,
+        "batch must reuse one socket connection"
+    );
+    assert_eq!(daemon.requests().len(), 3);
+    assert!(elapsed < Duration::from_secs(10), "batch took {elapsed:?}");
+
+    let batch_stdout = stdout_text(&output);
+    let lines: Vec<&str> = batch_stdout
+        .lines()
+        .map(str::trim)
+        .filter(|l| !l.is_empty())
+        .collect();
+    assert_eq!(lines.len(), 3, "stdout: {batch_stdout}");
+    for (index, line) in lines.iter().enumerate() {
+        let value: Value = serde_json::from_str(line).expect("response line");
+        assert_eq!(value["ok"], true);
+        assert_eq!(value["id"], format!("b{index}"));
+    }
+
+    // stdin path, one shot with ids preserved
+    let via_stdin = ba_with_stdin(
+        runtime.path(),
+        &["--socket", &socket, "batch"],
+        "{\"cmd\":\"session.ping\",\"id\":\"a\"}\n{\"cmd\":\"session.info\",\"id\":\"b\"}\n",
+    );
+    assert_eq!(
+        via_stdin.status.code(),
+        Some(0),
+        "stderr: {}",
+        stderr_text(&via_stdin)
+    );
+    let ids: Vec<String> = stdout_text(&via_stdin)
+        .lines()
+        .filter(|line| !line.trim().is_empty())
+        .map(|line| {
+            serde_json::from_str::<Value>(line).unwrap()["id"]
+                .as_str()
+                .unwrap()
+                .to_string()
+        })
+        .collect();
+    assert_eq!(ids, vec!["a", "b"]);
+}
+
+#[test]
+fn batch_reports_malformed_lines() {
+    let runtime = TempDir::new("batch-bad");
+    let daemon = FakeDaemon::start(runtime.path(), Behaviour::Echo);
+    let socket = daemon.socket_arg();
+
+    let output = ba_with_stdin(
+        runtime.path(),
+        &["--socket", &socket, "batch"],
+        "{\"cmd\":\"session.ping\"}\n{not json\n{\"params\":{}}\n{\"cmd\":\"session.info\"}\n",
+    );
+    assert_eq!(
+        output.status.code(),
+        Some(2),
+        "stderr: {}",
+        stderr_text(&output)
+    );
+    let lines: Vec<Value> = stdout_text(&output)
+        .lines()
+        .filter(|line| !line.trim().is_empty())
+        .map(|line| serde_json::from_str(line).expect("response line"))
+        .collect();
+    assert_eq!(lines.len(), 4, "stdout: {}", stdout_text(&output));
+    let parse_errors = lines
+        .iter()
+        .filter(|line| line["error"]["code"] == "PARSE_ERROR")
+        .count();
+    assert_eq!(parse_errors, 2);
+    let ok = lines.iter().filter(|line| line["ok"] == true).count();
+    assert_eq!(ok, 2);
+
+    let empty = ba_with_stdin(
+        runtime.path(),
+        &["--socket", &socket, "batch"],
+        "\n# comment\n",
+    );
+    assert_eq!(empty.status.code(), Some(0));
+    assert!(stdout_text(&empty).trim().is_empty());
+}
+
+// ---------------------------------------------------------------------------
+// Daemon lifecycle against a compiled stub daemon
+// ---------------------------------------------------------------------------
+
+const STUB_SOURCE: &str = r##"
+use std::io::{Read, Write};
+use std::os::unix::net::{UnixListener, UnixStream};
+use std::path::PathBuf;
+
+fn read_frame(stream: &mut UnixStream) -> Option<String> {
+    let mut len = [0u8; 4];
+    stream.read_exact(&mut len).ok()?;
+    let size = u32::from_be_bytes(len) as usize;
+    let mut buffer = vec![0u8; size];
+    stream.read_exact(&mut buffer).ok()?;
+    String::from_utf8(buffer).ok()
+}
+
+fn field(json: &str, key: &str) -> Option<String> {
+    let needle = format!(""{}":"", key);
+    let start = json.find(&needle)? + needle.len();
+    let rest = &json[start..];
+    let end = rest.find('"')?;
+    Some(rest[..end].to_string())
+}
+
+fn respond(stream: &mut UnixStream, id: &Option<String>, result: &str) {
+    let id_field = match id {
+        Some(value) => format!(""id":"{}",", value),
+        None => String::new(),
+    };
+    let body = format!("{{{}"ok":true,"ms":0.1,"result":{}}}", id_field, result);
+    let len = (body.len() as u32).to_be_bytes();
+    let _ = stream.write_all(&len);
+    let _ = stream.write_all(body.as_bytes());
+    let _ = stream.flush();
+}
+
+fn main() {
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    let mut socket = PathBuf::from("/tmp/ba-stub.sock");
+    let mut session = String::from("stub");
+    let mut index = 0;
+    while index < args.len() {
+        match args[index].as_str() {
+            "--socket" if index + 1 < args.len() => {
+                socket = PathBuf::from(&args[index + 1]);
+                index += 2;
+            }
+            "--session" if index + 1 < args.len() => {
+                session = args[index + 1].clone();
+                index += 2;
+            }
+            _ => index += 1,
+        }
+    }
+    let _ = std::fs::remove_file(&socket);
+    let listener = UnixListener::bind(&socket).expect("bind stub daemon");
+    println!("READY {}", socket.display());
+    let pid = std::process::id();
+    for stream in listener.incoming() {
+        let mut stream = match stream {
+            Ok(stream) => stream,
+            Err(_) => continue,
+        };
+        loop {
+            let Some(frame) = read_frame(&mut stream) else {
+                break;
+            };
+            let id = field(&frame, "id");
+            let cmd = field(&frame, "cmd").unwrap_or_default();
+            match cmd.as_str() {
+                "session.shutdown" => {
+                    respond(&mut stream, &id, "{"bye":true}");
+                    let _ = std::fs::remove_file(&socket);
+                    std::process::exit(0);
+                }
+                "session.ping" => respond(
+                    &mut stream,
+                    &id,
+                    &format!(
+                        "{{"pong":true,"session_id":"{}","blender_version":"stub","uptime_s":0.1}}",
+                        session
+                    ),
+                ),
+                "session.info" => respond(
+                    &mut stream,
+                    &id,
+                    &format!("{{"session_id":"{}","pid":{},"blender_version":"stub"}}", session, pid),
+                ),
+                _ => respond(&mut stream, &id, "{"stub":true}"),
+            }
+        }
+    }
+}
+"##;
+
+fn compile_stub(dir: &Path) -> Option<PathBuf> {
+    let source = dir.join("stub_daemon.rs");
+    std::fs::write(&source, STUB_SOURCE).expect("write stub source");
+    let output = dir.join("ba-daemon");
+    let rustc = std::env::var_os("RUSTC")
+        .map(PathBuf::from)
+        .or_else(|| {
+            let cargo = PathBuf::from(env!("CARGO"));
+            let candidate = cargo.with_file_name("rustc");
+            if candidate.is_file() {
+                Some(candidate)
+            } else {
+                None
+            }
+        })
+        .unwrap_or_else(|| PathBuf::from("rustc"));
+    let status = Command::new(&rustc)
+        .args(["--edition", "2021", "-O", "-o"])
+        .arg(&output)
+        .arg(&source)
+        .stdout(Stdio::null())
+        .stderr(Stdio::piped())
+        .output();
+    match status {
+        Ok(result) if result.status.success() => Some(output),
+        Ok(result) => {
+            eprintln!(
+                "stub daemon compile failed: {}",
+                String::from_utf8_lossy(&result.stderr)
+            );
+            None
+        }
+        Err(error) => {
+            eprintln!("rustc unavailable: {error}");
+            None
+        }
+    }
+}
+
+#[test]
+fn daemon_lifecycle_with_stub_daemon() {
+    let runtime = TempDir::new("lifecycle");
+    let Some(stub) = compile_stub(runtime.path()) else {
+        eprintln!("skipping daemon lifecycle test: rustc unavailable");
+        return;
+    };
+    let stub_arg = stub.display().to_string();
+
+    let run = |args: &[&str]| {
+        Command::new(env!("CARGO_BIN_EXE_ba"))
+            .args(args)
+            .env_clear()
+            .env("PATH", "/usr/bin:/bin")
+            .env("BLENDER_AGENT_RUNTIME_DIR", runtime.path())
+            .env("BA_DAEMON_BIN", &stub_arg)
+            .env("BA_DAEMON_BOOT_TIMEOUT_MS", "15000")
+            .stdin(Stdio::null())
+            .output()
+            .expect("run ba")
+    };
+
+    let start = run(&["--session", "life", "daemon", "start"]);
+    assert_eq!(
+        start.status.code(),
+        Some(0),
+        "stderr: {}",
+        stderr_text(&start)
+    );
+    let started = stdout_json(&start);
+    assert_eq!(started["session_id"], "life");
+    assert_eq!(started["running"], true);
+    assert_eq!(started["healthy"], true);
+    assert_eq!(started["status"], "running");
+    let pid = started["pid"].as_u64().expect("pid") as u32;
+    assert!(pid > 0);
+    assert!(started.get("token").is_none());
+
+    let record_path = runtime.path().join("sessions").join("life.json");
+    assert!(
+        record_path.is_file(),
+        "record missing at {}",
+        record_path.display()
+    );
+    let mode = std::fs::metadata(&record_path)
+        .unwrap()
+        .permissions()
+        .mode()
+        & 0o777;
+    assert_eq!(mode, 0o600);
+    let record: Value = serde_json::from_slice(&std::fs::read(&record_path).unwrap()).unwrap();
+    for field in [
+        "session_id",
+        "pid",
+        "socket_path",
+        "token",
+        "blender_bin",
+        "started_at",
+        "log_file",
+    ] {
+        assert!(record.get(field).is_some(), "record missing field {field}");
+    }
+    assert_eq!(record["session_id"], "life");
+
+    let ping = run(&["--session", "life", "session.ping"]);
+    assert_eq!(
+        ping.status.code(),
+        Some(0),
+        "stderr: {}",
+        stderr_text(&ping)
+    );
+    assert_eq!(stdout_json(&ping)["pong"], true);
+
+    let socket = record["socket_path"].as_str().unwrap().to_string();
+    let via_socket = run(&["--socket", &socket, "session.ping"]);
+    assert_eq!(
+        via_socket.status.code(),
+        Some(0),
+        "stderr: {}",
+        stderr_text(&via_socket)
+    );
+    assert_eq!(stdout_json(&via_socket)["pong"], true);
+
+    let list = run(&["daemon", "list"]);
+    assert_eq!(
+        list.status.code(),
+        Some(0),
+        "stderr: {}",
+        stderr_text(&list)
+    );
+    let listed = stdout_json(&list);
+    assert_eq!(listed["count"], 1);
+    assert_eq!(listed["sessions"][0]["session_id"], "life");
+    assert_eq!(listed["sessions"][0]["running"], true);
+
+    let status = run(&["--session", "life", "daemon", "status"]);
+    assert_eq!(status.status.code(), Some(0));
+    let status_value = stdout_json(&status);
+    assert_eq!(status_value["running"], true);
+    assert_eq!(status_value["pid"], pid);
+    assert!(status_value.get("token").is_none());
+
+    let restart = run(&["--session", "life", "daemon", "restart"]);
+    assert_eq!(
+        restart.status.code(),
+        Some(0),
+        "stderr: {}",
+        stderr_text(&restart)
+    );
+    let restarted = stdout_json(&restart);
+    let new_pid = restarted["pid"].as_u64().expect("new pid") as u32;
+    assert_ne!(new_pid, pid);
+    assert_eq!(restarted["running"], true);
+    assert!(
+        wait_dead(pid, Duration::from_secs(5)),
+        "old daemon still alive"
+    );
+
+    // auto-start a second session from a plain command
+    let auto = run(&["--session", "auto", "session.ping"]);
+    assert_eq!(
+        auto.status.code(),
+        Some(0),
+        "stderr: {}",
+        stderr_text(&auto)
+    );
+    assert_eq!(stdout_json(&auto)["pong"], true);
+
+    let stop = run(&["--session", "life", "daemon", "stop"]);
+    assert_eq!(
+        stop.status.code(),
+        Some(0),
+        "stderr: {}",
+        stderr_text(&stop)
+    );
+    assert_eq!(stdout_json(&stop)["stopped"], true);
+    assert!(!record_path.exists(), "record must be removed");
+    assert!(!Path::new(&socket).exists(), "socket must be removed");
+    assert!(
+        wait_dead(new_pid, Duration::from_secs(5)),
+        "daemon still alive after stop"
+    );
+
+    let after = run(&["--session", "life", "daemon", "status"]);
+    assert_eq!(after.status.code(), Some(0));
+    let after_value = stdout_json(&after);
+    assert_eq!(after_value["running"], false);
+    assert_eq!(after_value["status"], "not_found");
+    assert!(after_value["pid"].is_null());
+
+    let stop_auto = run(&["--session", "auto", "daemon", "stop"]);
+    assert_eq!(stop_auto.status.code(), Some(0));
+    assert_eq!(stdout_json(&stop_auto)["stopped"], true);
+}
+
+#[test]
+fn mcp_handoff_exits_cleanly() {
+    let runtime = TempDir::new("mcp");
+    let output = ba(runtime.path(), &["--session", "mcp-demo", "mcp"]);
+    assert_eq!(
+        output.status.code(),
+        Some(0),
+        "stderr: {}",
+        stderr_text(&output)
+    );
+    assert!(stdout_text(&output).is_empty(), "mcp must own stdout");
+}
