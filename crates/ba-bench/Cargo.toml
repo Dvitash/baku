@@ -1,0 +1,11 @@
+[package]
+name = "ba-bench"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+blender-sys = { path = "../blender-sys" }
+ba-protocol = { path = "../ba-protocol" }
+ba-imaging = { path = "../ba-imaging" }
+serde_json = { workspace = true }

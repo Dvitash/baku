@@ -1,0 +1,18 @@
+[package]
+name = "ba-daemon"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[[bin]]
+name = "ba-daemon"
+path = "src/main.rs"
+
+[dependencies]
+blender-sys = { path = "../blender-sys" }
+ba-protocol = { path = "../ba-protocol" }
+ba-spec = { path = "../ba-spec" }
+ba-commands = { path = "../ba-commands" }
+ba-supervisor = { path = "../ba-supervisor" }
+serde = { workspace = true }
+serde_json = { workspace = true }

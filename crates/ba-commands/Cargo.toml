@@ -1,0 +1,15 @@
+[package]
+name = "ba-commands"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+blender-sys = { path = "../blender-sys" }
+ba-protocol = { path = "../ba-protocol" }
+ba-spec = { path = "../ba-spec" }
+ba-imaging = { path = "../ba-imaging" }
+ba-supervisor = { path = "../ba-supervisor" }
+serde = { workspace = true }
+serde_json = { workspace = true }
+libc = { workspace = true }

@@ -1,0 +1,10 @@
+//! Single source of truth for all blender-agent commands, schemas, docs, and validation.
+
+pub mod registry;
+pub mod schema;
+pub mod specs;
+pub mod validator;
+
+pub use registry::SpecRegistry;
+pub use schema::{CommandExample, CommandSpec};
+pub use validator::validate_params;

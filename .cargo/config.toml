@@ -1,0 +1,5 @@
+[target.x86_64-unknown-linux-gnu]
+rustflags = [
+    "-C", "link-arg=-Wl,-rpath,/home/kmdr/opt/blender-agent-lib",
+    "-C", "link-arg=-Wl,-rpath,/home/kmdr/opt/blender-agent-lib/lib",
+]

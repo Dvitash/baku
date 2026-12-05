@@ -1,0 +1,18 @@
+[package]
+name = "ba-cli"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[[bin]]
+name = "ba"
+path = "src/main.rs"
+
+[dependencies]
+ba-protocol = { path = "../ba-protocol" }
+ba-spec = { path = "../ba-spec" }
+ba-supervisor = { path = "../ba-supervisor" }
+ba-mcp = { path = "../ba-mcp" }
+ba-docs = { path = "../ba-docs" }
+serde = { workspace = true }
+serde_json = { workspace = true }

@@ -1,0 +1,2163 @@
+diff --git a/CMakeLists.txt b/CMakeLists.txt
+index 99491051..a766dfa6 100644
+--- a/CMakeLists.txt
++++ b/CMakeLists.txt
+@@ -220,6 +220,7 @@ Enable internal API error checking to track invalid data to prevent a crash on a
+   OFF
+ )
+ mark_as_advanced(WITH_PYTHON_SAFETY)
++option(WITH_BLENDER_AGENT_LIB "Build Blender as a shared library (libblender_agent.so) with C ABI shim" OFF)
+ option(WITH_PYTHON_MODULE "\
+ Enable building as a Python module which runs without a user interface, \
+ like running regular Blender in background mode. \
+diff --git a/source/creator/CMakeLists.txt b/source/creator/CMakeLists.txt
+index 75b66379..678c16a2 100644
+--- a/source/creator/CMakeLists.txt
++++ b/source/creator/CMakeLists.txt
+@@ -11,10 +11,14 @@ set(INC
+   ../blender/editors/include
+   ../blender/io/usd
+   ../blender/makesrna
++  ../blender/blenloader
++  ../blender/animrig
+ )
+ 
+ set(LIB
+   PRIVATE bf::blenkernel
++  PRIVATE bf::blenloader
++  PRIVATE bf::animrig
+   PRIVATE bf::blenlib
+   PRIVATE bf::bmesh
+   bf_compositor
+@@ -298,7 +302,18 @@ endif()
+ add_c_and_cxx_flags_custom_test(blender)
+ 
+ # message(STATUS "Configuring blender")
+-if(WITH_PYTHON_MODULE)
++if(WITH_BLENDER_AGENT_LIB)
++  add_definitions(-DWITH_BLENDER_AGENT_LIB)
++  list(APPEND SRC ba_shim.cc ba_shim.h)
++  add_library(blender SHARED ${SRC})
++  set_target_properties(
++    blender
++    PROPERTIES
++      OUTPUT_NAME blender_agent
++      INSTALL_RPATH "$ORIGIN:$ORIGIN/lib"
++      BUILD_WITH_INSTALL_RPATH FALSE
++  )
++elseif(WITH_PYTHON_MODULE)
+   add_definitions(-DWITH_PYTHON_MODULE)
+ 
+   # Creates `./bpy/__init__.so` which can be imported as a Python module.
+@@ -854,6 +869,10 @@ if(UNIX AND NOT APPLE)
+       DESTINATION "."
+     )
+ 
++    if(WITH_BLENDER_AGENT_LIB)
++      install(FILES ${CMAKE_CURRENT_SOURCE_DIR}/ba_shim.h DESTINATION "include")
++    endif()
++
+     if(WITH_CPU_CHECK)
+       install(
+         TARGETS blender_cpu_check
+diff --git a/source/creator/ba_shim.cc b/source/creator/ba_shim.cc
+new file mode 100644
+index 00000000..0ab6afb5
+--- /dev/null
++++ b/source/creator/ba_shim.cc
+@@ -0,0 +1,1729 @@
++/* SPDX-FileCopyrightText: 2026 blender-agent contributors
++ * SPDX-License-Identifier: GPL-3.0-or-later
++ */
++
++#include "ba_shim.h"
++
++#include <chrono>
++#include <cmath>
++#include <cstdio>
++#include <cstdlib>
++#include <cstring>
++#include <fstream>
++#include <sstream>
++#include <string>
++#include <sys/stat.h>
++
++#include "MEM_guardedalloc.h"
++
++#include "BLI_listbase.hh"
++#include "BLI_path_utils.hh"
++#include "BLI_string.hh"
++
++#include "DNA_action_types.h"
++#include "DNA_anim_types.h"
++#include "DNA_camera_types.h"
++#include "DNA_constraint_types.h"
++#include "DNA_material_types.h"
++#include "DNA_mesh_types.h"
++#include "DNA_modifier_types.h"
++#include "DNA_node_types.h"
++#include "DNA_object_types.h"
++#include "DNA_scene_types.h"
++#include "DNA_userdef_types.h"
++
++#include "ANIM_action.hh"
++
++#include "BKE_attribute.hh"
++#include "BKE_blender_version.h"
++#include "BKE_blendfile.hh"
++#include "BKE_callbacks.hh"
++#include "BKE_context.hh"
++#include "BKE_fcurve_driver.h"
++#include "BKE_global.hh"
++#include "BKE_idprop.hh"
++#include "BKE_image.hh"
++#include "BKE_lib_id.hh"
++#include "BKE_main.hh"
++#include "BKE_mesh.h"
++#include "BKE_mesh.hh"
++#include "BKE_object.hh"
++#include "BKE_report.hh"
++#include "BKE_scene.hh"
++
++#include "BLO_writefile.hh"
++
++#include "DEG_depsgraph.hh"
++#include "DEG_depsgraph_build.hh"
++#include "DEG_depsgraph_query.hh"
++
++#include "ED_render.hh"
++#include "ED_screen.hh"
++
++#include "GPU_context.hh"
++#include "GPU_platform.hh"
++
++#include "RNA_access.hh"
++#include "RNA_path.hh"
++#include "RNA_types.hh"
++
++#include "RE_pipeline.h"
++
++#include "WM_api.hh"
++#include "WM_types.hh"
++
++#ifdef WITH_PYTHON
++#  include "BPY_extern_run.hh"
++#endif
++
++namespace blender {
++int ba_creator_enter(int argc, const char **argv);
++bContext *ba_creator_context();
++void ba_creator_exit();
++}  // namespace blender
++
++using namespace blender;
++
++namespace {
++
++using Clock = std::chrono::steady_clock;
++
++static std::string g_last_error;
++static bool g_initialized = false;
++static bool g_gpu_initialized = false;
++
++static void set_error(const std::string &msg)
++{
++  g_last_error = msg;
++}
++
++static char *dup_cstr(const std::string &s)
++{
++  char *buf = static_cast<char *>(std::malloc(s.size() + 1));
++  if (buf) {
++    std::memcpy(buf, s.data(), s.size());
++    buf[s.size()] = '\0';
++  }
++  return buf;
++}
++
++static std::string json_escape(const char *raw)
++{
++  if (!raw) {
++    return "null";
++  }
++  std::string out;
++  out.reserve(std::strlen(raw) + 8);
++  out.push_back('"');
++  for (const unsigned char *p = reinterpret_cast<const unsigned char *>(raw); *p; ++p) {
++    switch (*p) {
++      case '"':
++        out += "\\\"";
++        break;
++      case '\\':
++        out += "\\\\";
++        break;
++      case '\b':
++        out += "\\b";
++        break;
++      case '\f':
++        out += "\\f";
++        break;
++      case '\n':
++        out += "\\n";
++        break;
++      case '\r':
++        out += "\\r";
++        break;
++      case '\t':
++        out += "\\t";
++        break;
++      default:
++        if (*p < 0x20) {
++          char hex[8];
++          std::snprintf(hex, sizeof(hex), "\\u%04x", *p);
++          out += hex;
++        }
++        else {
++          out.push_back(static_cast<char>(*p));
++        }
++    }
++  }
++  out.push_back('"');
++  return out;
++}
++
++static uint64_t file_size_bytes(const char *path)
++{
++  struct stat st;
++  if (path && stat(path, &st) == 0) {
++    return static_cast<uint64_t>(st.st_size);
++  }
++  return 0;
++}
++
++static bool dir_exists(const std::string &path)
++{
++  struct stat st;
++  return stat(path.c_str(), &st) == 0 && S_ISDIR(st.st_mode);
++}
++
++static void maybe_set_system_resources(const char *program_path)
++{
++  if (std::getenv("BLENDER_SYSTEM_RESOURCES") != nullptr) {
++    return;
++  }
++  if (!program_path || !program_path[0]) {
++    return;
++  }
++  std::string p(program_path);
++  size_t slash = p.find_last_of('/');
++  std::string dir = (slash == std::string::npos) ? "." : p.substr(0, slash);
++  std::string ver = std::to_string(BLENDER_VERSION / 100) + "." + std::to_string(BLENDER_VERSION % 100);
++  std::string cand = dir + "/" + ver;
++  if (dir_exists(cand)) {
++    setenv("BLENDER_SYSTEM_RESOURCES", cand.c_str(), 0);
++  }
++}
++
++static bContext *require_ctx()
++{
++  if (!g_initialized) {
++    set_error("Blender library not initialized (call ba_init first)");
++    return nullptr;
++  }
++  bContext *C = ba_creator_context();
++  if (!C) {
++    set_error("Blender context is null");
++  }
++  return C;
++}
++
++static Object *find_object(Main *bmain, const char *name)
++{
++  if (!bmain || !name) {
++    return nullptr;
++  }
++  for (Object &ob : bmain->objects) {
++    if (std::strcmp(ob.id.name + 2, name) == 0) {
++      return &ob;
++    }
++  }
++  return nullptr;
++}
++
++static const char *object_type_name(short type)
++{
++  switch (type) {
++    case OB_MESH:
++      return "MESH";
++    case OB_CURVES_LEGACY:
++      return "CURVE";
++    case OB_SURF:
++      return "SURFACE";
++    case OB_FONT:
++      return "FONT";
++    case OB_MBALL:
++      return "META";
++    case OB_LAMP:
++      return "LIGHT";
++    case OB_CAMERA:
++      return "CAMERA";
++    case OB_EMPTY:
++      return "EMPTY";
++    case OB_ARMATURE:
++      return "ARMATURE";
++    case OB_LATTICE:
++      return "LATTICE";
++    case OB_VOLUME:
++      return "VOLUME";
++    case OB_GREASE_PENCIL:
++      return "GREASEPENCIL";
++    case OB_CURVES:
++      return "CURVES";
++    case OB_POINTCLOUD:
++      return "POINTCLOUD";
++    default:
++      return "OTHER";
++  }
++}
++
++static bool parse_object_type(const char *s, ObjectType *out)
++{
++  if (!s) {
++    return false;
++  }
++  if (std::strcmp(s, "MESH") == 0) {
++    *out = OB_MESH;
++    return true;
++  }
++  if (std::strcmp(s, "EMPTY") == 0) {
++    *out = OB_EMPTY;
++    return true;
++  }
++  if (std::strcmp(s, "CAMERA") == 0) {
++    *out = OB_CAMERA;
++    return true;
++  }
++  if (std::strcmp(s, "LIGHT") == 0) {
++    *out = OB_LAMP;
++    return true;
++  }
++  if (std::strcmp(s, "CURVE") == 0) {
++    *out = OB_CURVES_LEGACY;
++    return true;
++  }
++  if (std::strcmp(s, "FONT") == 0) {
++    *out = OB_FONT;
++    return true;
++  }
++  if (std::strcmp(s, "ARMATURE") == 0) {
++    *out = OB_ARMATURE;
++    return true;
++  }
++  return false;
++}
++
++struct RenderSettingsGuard {
++  Scene *scene;
++  char engine[64];
++  int x, y, pct;
++  int cfra, sfra, efra, frame_step;
++  int eevee_samples;
++  int use_simplify;
++  int simplify_subdiv_render;
++  char imtype;
++  char compress;
++  char filepath[FILE_MAX];
++
++  explicit RenderSettingsGuard(Scene *s) : scene(s)
++  {
++    STRNCPY(engine, s->r.engine);
++    x = s->r.xsch;
++    y = s->r.ysch;
++    pct = s->r.size;
++    cfra = s->r.cfra;
++    sfra = s->r.sfra;
++    efra = s->r.efra;
++    frame_step = s->r.frame_step;
++    eevee_samples = s->eevee.taa_render_samples;
++    use_simplify = (s->r.mode & R_SIMPLIFY) != 0;
++    simplify_subdiv_render = s->r.simplify_subsurf_render;
++    imtype = s->r.im_format.imtype;
++    compress = s->r.im_format.compress;
++    STRNCPY(filepath, s->r.pic);
++  }
++
++  ~RenderSettingsGuard()
++  {
++    if (!scene) {
++      return;
++    }
++    STRNCPY(scene->r.engine, engine);
++    scene->r.xsch = x;
++    scene->r.ysch = y;
++    scene->r.size = pct;
++    scene->r.cfra = cfra;
++    scene->r.sfra = sfra;
++    scene->r.efra = efra;
++    scene->r.frame_step = frame_step;
++    scene->eevee.taa_render_samples = eevee_samples;
++    if (use_simplify) {
++      scene->r.mode |= R_SIMPLIFY;
++    }
++    else {
++      scene->r.mode &= ~R_SIMPLIFY;
++    }
++    scene->r.simplify_subsurf_render = simplify_subdiv_render;
++    scene->r.im_format.imtype = imtype;
++    scene->r.im_format.compress = compress;
++    STRNCPY(scene->r.pic, filepath);
++  }
++};
++
++static bool render_break_cb(void * /*arg*/)
++{
++  return G.is_break;
++}
++
++struct AnimProgressState {
++  ba_progress_cb cb;
++  void *user_data;
++  int32_t total_frames;
++  int32_t frames_done;
++  Scene *scene;
++};
++
++static void on_render_write_cb(Main * /*bmain*/,
++                               PointerRNA ** /*pointers*/,
++                               int /*pointers_num*/,
++                               void *arg)
++{
++  auto *st = static_cast<AnimProgressState *>(arg);
++  if (!st || !st->cb) {
++    return;
++  }
++  st->frames_done += 1;
++  const int32_t frame = st->scene ? st->scene->r.cfra : st->frames_done;
++  const float pct = st->total_frames > 0
++                        ? static_cast<float>(st->frames_done) / static_cast<float>(st->total_frames)
++                        : 1.0f;
++  st->cb(frame, st->frames_done, st->total_frames, pct, st->user_data);
++}
++
++static bool resolve_rna_root_and_path(bContext *C,
++                                      const char *full_path,
++                                      PointerRNA *r_ptr,
++                                      PropertyRNA **r_prop,
++                                      int *r_index)
++{
++  Main *bmain = CTX_data_main(C);
++  Scene *scene = CTX_data_scene(C);
++  PointerRNA root{};
++  const char *subpath = full_path;
++
++  if (std::strncmp(full_path, "scene.", 6) == 0) {
++    root = RNA_id_pointer_create(&scene->id);
++    subpath = full_path + 6;
++  }
++  else if (std::strncmp(full_path, "data.", 5) == 0) {
++    root = RNA_main_pointer_create(bmain);
++    subpath = full_path + 5;
++  }
++  else {
++    root = RNA_main_pointer_create(bmain);
++  }
++
++  *r_index = -1;
++  return RNA_path_resolve_property_full(&root, subpath, r_ptr, r_prop, r_index);
++}
++
++static void append_idprop_json(std::ostringstream &ss, const IDProperty *prop)
++{
++  if (!prop) {
++    ss << "null";
++    return;
++  }
++  switch (prop->type) {
++    case IDP_INT:
++      ss << IDP_int_get(prop);
++      break;
++    case IDP_FLOAT: {
++      double v = static_cast<double>(IDP_float_get(prop));
++      if (std::isfinite(v)) {
++        ss << v;
++      }
++      else {
++        ss << "null";
++      }
++      break;
++    }
++    case IDP_DOUBLE: {
++      double v = IDP_double_get(prop);
++      if (std::isfinite(v)) {
++        ss << v;
++      }
++      else {
++        ss << "null";
++      }
++      break;
++    }
++    case IDP_BOOLEAN:
++      ss << (IDP_bool_get(prop) ? "true" : "false");
++      break;
++    case IDP_STRING:
++      ss << json_escape(IDP_string_get(prop));
++      break;
++    default:
++      ss << "null";
++      break;
++  }
++}
++
++static uint64_t fnv1a_f32(uint64_t h, float v)
++{
++  uint32_t bits = 0;
++  std::memcpy(&bits, &v, sizeof(bits));
++  h ^= bits;
++  h *= 1099511628211ULL;
++  return h;
++}
++
++static uint64_t fcurve_digest(const FCurve *fcu)
++{
++  uint64_t h = 14695981039346656037ULL;
++  if (!fcu) {
++    return h;
++  }
++  for (unsigned int i = 0; i < fcu->totvert; ++i) {
++    const BezTriple &b = fcu->bezt[i];
++    h = fnv1a_f32(h, b.vec[1][0]);
++    h = fnv1a_f32(h, b.vec[1][1]);
++    h ^= static_cast<uint64_t>(b.ipo);
++    h *= 1099511628211ULL;
++  }
++  for (const FModifier &fm : fcu->modifiers) {
++    h ^= static_cast<uint64_t>(fm.type);
++    h *= 1099511628211ULL;
++  }
++  return h;
++}
++
++}  // namespace
++
++extern "C" {
++
++BA_API int32_t ba_init(const char *program_path, int32_t init_gpu)
++{
++  if (g_initialized) {
++    return BA_OK;
++  }
++  maybe_set_system_resources(program_path);
++  const char *prog = (program_path && program_path[0]) ? program_path : "blender";
++  const char *argv[2] = {prog, nullptr};
++  int rc = ba_creator_enter(1, argv);
++  if (rc != 0 || !ba_creator_context()) {
++    set_error("ba_creator_enter failed");
++    return BA_ERR_INTERNAL;
++  }
++  g_initialized = true;
++  if (init_gpu && !g_gpu_initialized) {
++    WM_init_gpu_offscreen();
++    g_gpu_initialized = true;
++  }
++  return BA_OK;
++}
++
++BA_API void ba_shutdown(void)
++{
++  if (!g_initialized) {
++    return;
++  }
++  ba_creator_exit();
++  g_initialized = false;
++  g_gpu_initialized = false;
++}
++
++BA_API const char *ba_version(void)
++{
++  return BKE_blender_version_string();
++}
++
++BA_API const char *ba_last_error(void)
++{
++  return g_last_error.c_str();
++}
++
++BA_API void ba_free_string(char *s)
++{
++  std::free(s);
++}
++
++BA_API int32_t ba_gpu_info_json(char **out_json)
++{
++  if (!out_json) {
++    set_error("out_json is null");
++    return BA_ERR_INVALID_ARG;
++  }
++  if (!require_ctx()) {
++    return BA_ERR_NOT_INIT;
++  }
++  if (!g_gpu_initialized) {
++    WM_init_gpu_offscreen();
++    g_gpu_initialized = true;
++  }
++  const char *backend = "UNKNOWN";
++  switch (GPU_backend_get_type()) {
++    case GPU_BACKEND_VULKAN:
++      backend = "VULKAN";
++      break;
++    case GPU_BACKEND_OPENGL:
++      backend = "OPENGL";
++      break;
++    case GPU_BACKEND_METAL:
++      backend = "METAL";
++      break;
++    default:
++      backend = "NONE";
++      break;
++  }
++  std::ostringstream ss;
++  ss << "{"
++     << "\"backend\":" << json_escape(backend) << ","
++     << "\"vendor\":" << json_escape(GPU_platform_vendor()) << ","
++     << "\"renderer\":" << json_escape(GPU_platform_renderer()) << ","
++     << "\"version\":" << json_escape(GPU_platform_version()) << ","
++     << "\"blender_version\":" << json_escape(BKE_blender_version_string())
++     << "}";
++  *out_json = dup_cstr(ss.str());
++  return BA_OK;
++}
++
++BA_API int32_t ba_file_reset(int32_t width, int32_t height, int32_t samples, int32_t fps)
++{
++  bContext *C = require_ctx();
++  if (!C) {
++    return BA_ERR_NOT_INIT;
++  }
++  BKE_blendfile_read_make_empty(C);
++  Scene *scene = CTX_data_scene(C);
++  if (scene) {
++    STRNCPY(scene->r.engine, "BLENDER_EEVEE");
++    if (width > 0) {
++      scene->r.xsch = width;
++    }
++    if (height > 0) {
++      scene->r.ysch = height;
++    }
++    scene->r.size = 100;
++    if (samples > 0) {
++      scene->eevee.taa_render_samples = samples;
++    }
++    if (fps > 0) {
++      scene->r.frs_sec = fps;
++    }
++  }
++  return BA_OK;
++}
++
++BA_API int32_t ba_file_open(const char *filepath, int32_t allow_scripts, int32_t *out_object_count)
++{
++  bContext *C = require_ctx();
++  if (!C) {
++    return BA_ERR_NOT_INIT;
++  }
++  if (!filepath || !filepath[0]) {
++    set_error("filepath is empty");
++    return BA_ERR_INVALID_ARG;
++  }
++  struct stat st;
++  if (stat(filepath, &st) != 0) {
++    set_error(std::string("Blend file not found: ") + filepath);
++    return BA_ERR_NOT_FOUND;
++  }
++  ReportList reports;
++  BKE_reports_init(&reports, RPT_STORE);
++  const bool ok = WM_file_read(C, filepath, allow_scripts == 0, &reports);
++  if (!ok) {
++    char *msg = BKE_reports_string(&reports, RPT_ERROR);
++    set_error(msg ? std::string(msg) : std::string("WM_file_read failed"));
++    if (msg) {
++      MEM_delete(msg);
++    }
++    BKE_reports_free(&reports);
++    return BA_ERR_IO;
++  }
++  BKE_reports_free(&reports);
++  if (out_object_count) {
++    Main *bmain = CTX_data_main(C);
++    *out_object_count = bmain ? BLI_listbase_count(&bmain->objects) : 0;
++  }
++  return BA_OK;
++}
++
++BA_API int32_t ba_file_save(const char *filepath,
++                            int32_t copy,
++                            int32_t compress,
++                            uint64_t *out_bytes)
++{
++  bContext *C = require_ctx();
++  if (!C) {
++    return BA_ERR_NOT_INIT;
++  }
++  if (!filepath || !filepath[0]) {
++    set_error("filepath is empty");
++    return BA_ERR_INVALID_ARG;
++  }
++  Main *bmain = CTX_data_main(C);
++  BlendFileWriteParams params{};
++  params.use_save_as_copy = (copy != 0);
++  int write_flags = 0;
++  if (compress != 0) {
++    write_flags |= G_FILE_COMPRESS;
++  }
++  ReportList reports;
++  BKE_reports_init(&reports, RPT_STORE);
++  const bool ok = BLO_write_file(bmain, filepath, write_flags, &params, &reports);
++  if (!ok) {
++    char *msg = BKE_reports_string(&reports, RPT_ERROR);
++    set_error(msg ? std::string(msg) : std::string("BLO_write_file failed"));
++    if (msg) {
++      MEM_delete(msg);
++    }
++    BKE_reports_free(&reports);
++    return BA_ERR_IO;
++  }
++  BKE_reports_free(&reports);
++  if (out_bytes) {
++    *out_bytes = file_size_bytes(filepath);
++  }
++  return BA_OK;
++}
++
++BA_API int32_t ba_custom_prop_get_f64(const char *obj_name,
++                                      const char *prop_name,
++                                      double *out_value)
++{
++  bContext *C = require_ctx();
++  if (!C) {
++    return BA_ERR_NOT_INIT;
++  }
++  if (!obj_name || !prop_name || !out_value) {
++    set_error("Null argument to ba_custom_prop_get_f64");
++    return BA_ERR_INVALID_ARG;
++  }
++  Object *ob = find_object(CTX_data_main(C), obj_name);
++  if (!ob) {
++    set_error(std::string("Object not found: ") + obj_name);
++    return BA_ERR_NOT_FOUND;
++  }
++  const IDProperty *group = IDP_GetProperties(&ob->id);
++  const IDProperty *prop = IDP_GetPropertyFromGroup_null(group, prop_name);
++  if (!prop) {
++    set_error(std::string("Custom property not found: ") + obj_name + "[" + prop_name + "]");
++    return BA_ERR_NOT_FOUND;
++  }
++  switch (prop->type) {
++    case IDP_DOUBLE:
++      *out_value = IDP_double_get(prop);
++      return BA_OK;
++    case IDP_FLOAT:
++      *out_value = static_cast<double>(IDP_float_get(prop));
++      return BA_OK;
++    case IDP_INT:
++      *out_value = static_cast<double>(IDP_int_get(prop));
++      return BA_OK;
++    case IDP_BOOLEAN:
++      *out_value = IDP_bool_get(prop) ? 1.0 : 0.0;
++      return BA_OK;
++    default:
++      set_error("Custom property is not numeric");
++      return BA_ERR_INVALID_STATE;
++  }
++}
++
++BA_API int32_t ba_custom_prop_set_f64(const char *obj_name, const char *prop_name, double value)
++{
++  bContext *C = require_ctx();
++  if (!C) {
++    return BA_ERR_NOT_INIT;
++  }
++  if (!obj_name || !prop_name) {
++    set_error("Null argument to ba_custom_prop_set_f64");
++    return BA_ERR_INVALID_ARG;
++  }
++  Object *ob = find_object(CTX_data_main(C), obj_name);
++  if (!ob) {
++    set_error(std::string("Object not found: ") + obj_name);
++    return BA_ERR_NOT_FOUND;
++  }
++  IDProperty *group = IDP_EnsureProperties(&ob->id);
++  IDProperty *prop = IDP_GetPropertyFromGroup_null(group, prop_name);
++  if (!prop) {
++    IDPropertyTemplate val = {0};
++    val.d = value;
++    prop = IDP_New(IDP_DOUBLE, &val, prop_name);
++    IDP_AddToGroup(group, prop);
++  }
++  else {
++    switch (prop->type) {
++      case IDP_DOUBLE:
++        IDP_double_set(prop, value);
++        break;
++      case IDP_FLOAT:
++        IDP_float_set(prop, static_cast<float>(value));
++        break;
++      case IDP_INT:
++        IDP_int_set(prop, static_cast<int>(std::llround(value)));
++        break;
++      case IDP_BOOLEAN:
++        IDP_bool_set(prop, value != 0.0);
++        break;
++      default:
++        set_error("Existing custom property is not numeric");
++        return BA_ERR_INVALID_STATE;
++    }
++  }
++  DEG_id_tag_update(&ob->id, ID_RECALC_PARAMETERS);
++  return BA_OK;
++}
++
++BA_API int32_t ba_object_create(const char *type_name, const char *name, char **out_name)
++{
++  bContext *C = require_ctx();
++  if (!C) {
++    return BA_ERR_NOT_INIT;
++  }
++  ObjectType otype = OB_EMPTY;
++  if (!parse_object_type(type_name, &otype)) {
++    set_error(std::string("Unsupported object type: ") + (type_name ? type_name : ""));
++    return BA_ERR_INVALID_ARG;
++  }
++  Main *bmain = CTX_data_main(C);
++  Scene *scene = CTX_data_scene(C);
++  ViewLayer *vl = CTX_data_view_layer(C);
++  Object *ob = BKE_object_add(bmain, scene, vl, otype, (name && name[0]) ? name : nullptr);
++  if (!ob) {
++    set_error("BKE_object_add failed");
++    return BA_ERR_BLENDER;
++  }
++  if (otype == OB_CAMERA && scene && !scene->camera) {
++    scene->camera = ob;
++  }
++  DEG_relations_tag_update(bmain);
++  if (out_name) {
++    *out_name = dup_cstr(std::string(ob->id.name + 2));
++  }
++  return BA_OK;
++}
++
++BA_API int32_t ba_object_delete(const char *name, int32_t purge_orphans)
++{
++  bContext *C = require_ctx();
++  if (!C) {
++    return BA_ERR_NOT_INIT;
++  }
++  Main *bmain = CTX_data_main(C);
++  Object *ob = find_object(bmain, name);
++  if (!ob) {
++    set_error(std::string("Object not found: ") + (name ? name : ""));
++    return BA_ERR_NOT_FOUND;
++  }
++  BKE_id_delete(bmain, &ob->id);
++  (void)purge_orphans;
++  DEG_relations_tag_update(bmain);
++  return BA_OK;
++}
++
++BA_API int32_t ba_object_transform(const char *name,
++                                   const float *loc3,
++                                   const float *rot3,
++                                   const float *scale3,
++                                   int32_t delta)
++{
++  bContext *C = require_ctx();
++  if (!C) {
++    return BA_ERR_NOT_INIT;
++  }
++  Object *ob = find_object(CTX_data_main(C), name);
++  if (!ob) {
++    set_error(std::string("Object not found: ") + (name ? name : ""));
++    return BA_ERR_NOT_FOUND;
++  }
++  if (loc3) {
++    for (int i = 0; i < 3; ++i) {
++      ob->loc[i] = delta ? (ob->loc[i] + loc3[i]) : loc3[i];
++    }
++  }
++  if (rot3) {
++    for (int i = 0; i < 3; ++i) {
++      ob->rot[i] = delta ? (ob->rot[i] + rot3[i]) : rot3[i];
++    }
++  }
++  if (scale3) {
++    for (int i = 0; i < 3; ++i) {
++      ob->scale[i] = delta ? (ob->scale[i] * scale3[i]) : scale3[i];
++    }
++  }
++  DEG_id_tag_update(&ob->id, ID_RECALC_TRANSFORM);
++  return BA_OK;
++}
++
++BA_API int32_t ba_object_set_parent(const char *child_name, const char *parent_name)
++{
++  bContext *C = require_ctx();
++  if (!C) {
++    return BA_ERR_NOT_INIT;
++  }
++  Main *bmain = CTX_data_main(C);
++  Object *child = find_object(bmain, child_name);
++  if (!child) {
++    set_error(std::string("Child object not found: ") + (child_name ? child_name : ""));
++    return BA_ERR_NOT_FOUND;
++  }
++  if (!parent_name || !parent_name[0]) {
++    child->parent = nullptr;
++  }
++  else {
++    Object *parent = find_object(bmain, parent_name);
++    if (!parent) {
++      set_error(std::string("Parent object not found: ") + parent_name);
++      return BA_ERR_NOT_FOUND;
++    }
++    child->parent = parent;
++  }
++  DEG_relations_tag_update(bmain);
++  DEG_id_tag_update(&child->id, ID_RECALC_TRANSFORM);
++  return BA_OK;
++}
++
++BA_API int32_t ba_mesh_upload(const char *obj_name,
++                              const float *verts_xyz,
++                              uint32_t num_verts,
++                              const int32_t *face_verts,
++                              uint32_t num_face_verts,
++                              const int32_t *face_sizes,
++                              uint32_t num_faces,
++                              int32_t smooth)
++{
++  bContext *C = require_ctx();
++  if (!C) {
++    return BA_ERR_NOT_INIT;
++  }
++  if (!obj_name || (!verts_xyz && num_verts > 0)) {
++    set_error("Invalid mesh upload arguments");
++    return BA_ERR_INVALID_ARG;
++  }
++  Main *bmain = CTX_data_main(C);
++  Object *ob = find_object(bmain, obj_name);
++  if (!ob) {
++    Scene *scene = CTX_data_scene(C);
++    ViewLayer *vl = CTX_data_view_layer(C);
++    ob = BKE_object_add(bmain, scene, vl, OB_MESH, obj_name);
++  }
++  if (ob->type != OB_MESH || !ob->data) {
++    set_error(std::string("Object is not a MESH: ") + obj_name);
++    return BA_ERR_INVALID_STATE;
++  }
++
++  Mesh *tmp = BKE_mesh_new_nomain(
++      static_cast<int>(num_verts), 0, static_cast<int>(num_faces), static_cast<int>(num_face_verts));
++  MutableSpan<float3> positions = tmp->vert_positions_for_write();
++  for (uint32_t i = 0; i < num_verts; ++i) {
++    positions[i] = float3(verts_xyz[i * 3], verts_xyz[i * 3 + 1], verts_xyz[i * 3 + 2]);
++  }
++  if (num_faces > 0 && face_sizes && face_verts) {
++    MutableSpan<int> offsets = tmp->face_offsets_for_write();
++    int acc = 0;
++    for (uint32_t f = 0; f < num_faces; ++f) {
++      offsets[f] = acc;
++      acc += face_sizes[f];
++    }
++    offsets[num_faces] = acc;
++    MutableSpan<int> corner_verts = tmp->corner_verts_for_write();
++    for (uint32_t c = 0; c < num_face_verts; ++c) {
++      corner_verts[c] = face_verts[c];
++    }
++    bke::mesh_calc_edges(*tmp, false, false);
++    if (smooth) {
++      bke::MutableAttributeAccessor attrs = tmp->attributes_for_write();
++      bke::SpanAttributeWriter<bool> sharp = attrs.lookup_or_add_for_write_span<bool>(
++          "sharp_face", bke::AttrDomain::Face);
++      if (sharp) {
++        sharp.span.fill(false);
++        sharp.finish();
++      }
++    }
++  }
++
++  Mesh *dst = reinterpret_cast<Mesh *>(ob->data);
++  BKE_mesh_nomain_to_mesh(tmp, dst, ob);
++  DEG_id_tag_update(&dst->id, ID_RECALC_GEOMETRY);
++  DEG_id_tag_update(&ob->id, ID_RECALC_GEOMETRY);
++  return BA_OK;
++}
++
++BA_API int32_t ba_rna_get_json(const char *path, char **out_json)
++{
++  bContext *C = require_ctx();
++  if (!C) {
++    return BA_ERR_NOT_INIT;
++  }
++  if (!path || !out_json) {
++    set_error("Null argument to ba_rna_get_json");
++    return BA_ERR_INVALID_ARG;
++  }
++  PointerRNA ptr{};
++  PropertyRNA *prop = nullptr;
++  int index = -1;
++  if (!resolve_rna_root_and_path(C, path, &ptr, &prop, &index) || !prop) {
++    set_error(std::string("RNA path not found: ") + path);
++    return BA_ERR_NOT_FOUND;
++  }
++
++  std::ostringstream ss;
++  const PropertyType ptype = RNA_property_type(prop);
++  const int arr_len = RNA_property_array_length(&ptr, prop);
++
++  if (arr_len > 0 && index < 0) {
++    ss << "[";
++    for (int i = 0; i < arr_len; ++i) {
++      if (i > 0) {
++        ss << ",";
++      }
++      if (ptype == PROP_FLOAT) {
++        ss << RNA_property_float_get_index(&ptr, prop, i);
++      }
++      else if (ptype == PROP_INT) {
++        ss << RNA_property_int_get_index(&ptr, prop, i);
++      }
++      else if (ptype == PROP_BOOLEAN) {
++        ss << (RNA_property_boolean_get_index(&ptr, prop, i) ? "true" : "false");
++      }
++    }
++    ss << "]";
++  }
++  else {
++    switch (ptype) {
++      case PROP_BOOLEAN:
++        ss << ((index >= 0 ? RNA_property_boolean_get_index(&ptr, prop, index)
++                           : RNA_property_boolean_get(&ptr, prop))
++                   ? "true"
++                   : "false");
++        break;
++      case PROP_INT:
++        ss << (index >= 0 ? RNA_property_int_get_index(&ptr, prop, index)
++                          : RNA_property_int_get(&ptr, prop));
++        break;
++      case PROP_FLOAT:
++        ss << (index >= 0 ? RNA_property_float_get_index(&ptr, prop, index)
++                          : RNA_property_float_get(&ptr, prop));
++        break;
++      case PROP_STRING: {
++        std::string s = RNA_property_string_get(&ptr, prop);
++        ss << json_escape(s.c_str());
++        break;
++      }
++      case PROP_ENUM: {
++        const int eval = RNA_property_enum_get(&ptr, prop);
++        const char *ident = nullptr;
++        if (RNA_property_enum_identifier(C, &ptr, prop, eval, &ident) && ident) {
++          ss << json_escape(ident);
++        }
++        else {
++          ss << eval;
++        }
++        break;
++      }
++      case PROP_POINTER: {
++        PointerRNA pval = RNA_property_pointer_get(&ptr, prop);
++        if (!pval.data) {
++          ss << "null";
++        }
++        else if (pval.owner_id) {
++          ss << json_escape(pval.owner_id->name + 2);
++        }
++        else {
++          ss << json_escape(RNA_struct_identifier(pval.type));
++        }
++        break;
++      }
++      default:
++        ss << "null";
++        break;
++    }
++  }
++  *out_json = dup_cstr(ss.str());
++  return BA_OK;
++}
++
++BA_API int32_t ba_rna_set_f64(const char *path, double value)
++{
++  bContext *C = require_ctx();
++  if (!C) {
++    return BA_ERR_NOT_INIT;
++  }
++  PointerRNA ptr{};
++  PropertyRNA *prop = nullptr;
++  int index = -1;
++  if (!resolve_rna_root_and_path(C, path, &ptr, &prop, &index) || !prop) {
++    set_error(std::string("RNA path not found: ") + (path ? path : ""));
++    return BA_ERR_NOT_FOUND;
++  }
++  if (!RNA_property_editable(&ptr, prop)) {
++    set_error(std::string("RNA property is read-only: ") + path);
++    return BA_ERR_INVALID_STATE;
++  }
++  const PropertyType ptype = RNA_property_type(prop);
++  if (ptype == PROP_FLOAT) {
++    if (index >= 0) {
++      RNA_property_float_set_index(&ptr, prop, index, static_cast<float>(value));
++    }
++    else {
++      RNA_property_float_set(&ptr, prop, static_cast<float>(value));
++    }
++  }
++  else if (ptype == PROP_INT) {
++    if (index >= 0) {
++      RNA_property_int_set_index(&ptr, prop, index, static_cast<int>(value));
++    }
++    else {
++      RNA_property_int_set(&ptr, prop, static_cast<int>(value));
++    }
++  }
++  else {
++    set_error(std::string("RNA property is not numeric: ") + path);
++    return BA_ERR_INVALID_ARG;
++  }
++  RNA_property_update(C, &ptr, prop);
++  if (ptr.owner_id) {
++    DEG_id_tag_update(ptr.owner_id, ID_RECALC_PARAMETERS);
++  }
++  return BA_OK;
++}
++
++BA_API int32_t ba_rna_set_i32(const char *path, int32_t value)
++{
++  return ba_rna_set_f64(path, static_cast<double>(value));
++}
++
++BA_API int32_t ba_rna_set_bool(const char *path, int32_t value)
++{
++  bContext *C = require_ctx();
++  if (!C) {
++    return BA_ERR_NOT_INIT;
++  }
++  PointerRNA ptr{};
++  PropertyRNA *prop = nullptr;
++  int index = -1;
++  if (!resolve_rna_root_and_path(C, path, &ptr, &prop, &index) || !prop) {
++    set_error(std::string("RNA path not found: ") + (path ? path : ""));
++    return BA_ERR_NOT_FOUND;
++  }
++  if (RNA_property_type(prop) != PROP_BOOLEAN) {
++    set_error(std::string("RNA property is not boolean: ") + path);
++    return BA_ERR_INVALID_ARG;
++  }
++  if (index >= 0) {
++    RNA_property_boolean_set_index(&ptr, prop, index, value != 0);
++  }
++  else {
++    RNA_property_boolean_set(&ptr, prop, value != 0);
++  }
++  RNA_property_update(C, &ptr, prop);
++  return BA_OK;
++}
++
++BA_API int32_t ba_rna_set_str(const char *path, const char *value)
++{
++  bContext *C = require_ctx();
++  if (!C) {
++    return BA_ERR_NOT_INIT;
++  }
++  PointerRNA ptr{};
++  PropertyRNA *prop = nullptr;
++  int index = -1;
++  if (!resolve_rna_root_and_path(C, path, &ptr, &prop, &index) || !prop) {
++    set_error(std::string("RNA path not found: ") + (path ? path : ""));
++    return BA_ERR_NOT_FOUND;
++  }
++  const PropertyType ptype = RNA_property_type(prop);
++  if (ptype == PROP_STRING) {
++    RNA_property_string_set(&ptr, prop, value ? value : "");
++  }
++  else if (ptype == PROP_ENUM) {
++    int eval = 0;
++    if (!RNA_property_enum_value(C, &ptr, prop, value ? value : "", &eval)) {
++      set_error(std::string("Invalid enum value '") + (value ? value : "") + "' for " + path);
++      return BA_ERR_INVALID_ARG;
++    }
++    RNA_property_enum_set(&ptr, prop, eval);
++  }
++  else {
++    set_error(std::string("RNA property is neither string nor enum: ") + path);
++    return BA_ERR_INVALID_ARG;
++  }
++  RNA_property_update(C, &ptr, prop);
++  return BA_OK;
++}
++
++BA_API int32_t ba_rna_set_f32_array(const char *path, const float *values, uint32_t len)
++{
++  bContext *C = require_ctx();
++  if (!C) {
++    return BA_ERR_NOT_INIT;
++  }
++  if (!path || !values) {
++    set_error("Null path or values");
++    return BA_ERR_INVALID_ARG;
++  }
++  PointerRNA ptr{};
++  PropertyRNA *prop = nullptr;
++  int index = -1;
++  if (!resolve_rna_root_and_path(C, path, &ptr, &prop, &index) || !prop) {
++    set_error(std::string("RNA path not found: ") + path);
++    return BA_ERR_NOT_FOUND;
++  }
++  const int arr_len = RNA_property_array_length(&ptr, prop);
++  if (RNA_property_type(prop) != PROP_FLOAT || arr_len <= 0 || static_cast<uint32_t>(arr_len) != len) {
++    set_error(std::string("RNA float array length mismatch for ") + path);
++    return BA_ERR_INVALID_ARG;
++  }
++  RNA_property_float_set_array(&ptr, prop, values);
++  RNA_property_update(C, &ptr, prop);
++  if (ptr.owner_id) {
++    DEG_id_tag_update(ptr.owner_id, ID_RECALC_PARAMETERS);
++  }
++  return BA_OK;
++}
++
++BA_API int32_t ba_scene_set_frame(int32_t frame)
++{
++  bContext *C = require_ctx();
++  if (!C) {
++    return BA_ERR_NOT_INIT;
++  }
++  Scene *scene = CTX_data_scene(C);
++  if (!scene) {
++    set_error("No active scene");
++    return BA_ERR_INVALID_STATE;
++  }
++  scene->r.cfra = frame;
++  scene->r.subframe = 0.0f;
++  Depsgraph *depsgraph = CTX_data_ensure_evaluated_depsgraph(C);
++  BKE_scene_graph_update_for_newframe(depsgraph);
++  return BA_OK;
++}
++
++BA_API int32_t ba_depsgraph_update(void)
++{
++  bContext *C = require_ctx();
++  if (!C) {
++    return BA_ERR_NOT_INIT;
++  }
++  Main *bmain = CTX_data_main(C);
++  Depsgraph *depsgraph = CTX_data_ensure_evaluated_depsgraph(C);
++  BKE_scene_graph_update_tagged(depsgraph, bmain);
++  return BA_OK;
++}
++
++BA_API int32_t ba_scene_inspect_json(char **out_json)
++{
++  bContext *C = require_ctx();
++  if (!C) {
++    return BA_ERR_NOT_INIT;
++  }
++  if (!out_json) {
++    return BA_ERR_INVALID_ARG;
++  }
++  Main *bmain = CTX_data_main(C);
++  Scene *scene = CTX_data_scene(C);
++  if (!scene) {
++    set_error("No active scene");
++    return BA_ERR_INVALID_STATE;
++  }
++
++  std::ostringstream ss;
++  ss << "{"
++     << "\"scene_name\":" << json_escape(scene->id.name + 2) << ","
++     << "\"engine\":" << json_escape(scene->r.engine) << ","
++     << "\"frame_current\":" << scene->r.cfra << ","
++     << "\"frame_start\":" << scene->r.sfra << ","
++     << "\"frame_end\":" << scene->r.efra << ","
++     << "\"fps\":" << scene->r.frs_sec << ","
++     << "\"resolution\":[" << scene->r.xsch << "," << scene->r.ysch << "," << scene->r.size << "],"
++     << "\"camera\":" << (scene->camera ? json_escape(scene->camera->id.name + 2) : "null") << ","
++     << "\"objects_total\":" << BLI_listbase_count(&bmain->objects) << ","
++     << "\"materials_total\":" << BLI_listbase_count(&bmain->materials) << ","
++     << "\"objects\":[";
++
++  bool first_obj = true;
++  for (Object &ob_ref : bmain->objects) {
++    Object *ob = &ob_ref;
++    if (!first_obj) {
++      ss << ",";
++    }
++    first_obj = false;
++    ss << "{"
++       << "\"name\":" << json_escape(ob->id.name + 2) << ","
++       << "\"type\":" << json_escape(object_type_name(ob->type)) << ","
++       << "\"location\":[" << ob->loc[0] << "," << ob->loc[1] << "," << ob->loc[2] << "],"
++       << "\"rotation_euler\":[" << ob->rot[0] << "," << ob->rot[1] << "," << ob->rot[2] << "],"
++       << "\"scale\":[" << ob->scale[0] << "," << ob->scale[1] << "," << ob->scale[2] << "],"
++       << "\"parent\":" << (ob->parent ? json_escape(ob->parent->id.name + 2) : "null") << ","
++       << "\"modifiers_count\":" << BLI_listbase_count(&ob->modifiers) << ","
++       << "\"drivers_count\":" << (ob->adt ? BLI_listbase_count(&ob->adt->drivers) : 0) << ","
++       << "\"custom_props\":{";
++
++    const IDProperty *group = IDP_GetProperties(&ob->id);
++    bool first_cp = true;
++    if (group) {
++      for (const IDProperty &p_ref : group->data.group) {
++        const IDProperty *p = &p_ref;
++        if (std::strcmp(p->name, "_RNA_UI") == 0) {
++          continue;
++        }
++        if (p->type != IDP_INT && p->type != IDP_FLOAT &&
++            p->type != IDP_DOUBLE && p->type != IDP_BOOLEAN &&
++            p->type != IDP_STRING)
++        {
++          continue;
++        }
++        if (!first_cp) {
++          ss << ",";
++        }
++        first_cp = false;
++        ss << json_escape(p->name) << ":";
++        append_idprop_json(ss, p);
++      }
++    }
++    ss << "}}";
++  }
++  ss << "]}";
++  *out_json = dup_cstr(ss.str());
++  return BA_OK;
++}
++
++BA_API int32_t ba_scene_state_digest_json(char **out_json)
++{
++  bContext *C = require_ctx();
++  if (!C) {
++    return BA_ERR_NOT_INIT;
++  }
++  if (!out_json) {
++    return BA_ERR_INVALID_ARG;
++  }
++  Main *bmain = CTX_data_main(C);
++  Scene *scene = CTX_data_scene(C);
++  if (!scene) {
++    set_error("No active scene");
++    return BA_ERR_INVALID_STATE;
++  }
++
++  std::ostringstream ss;
++  ss << "{"
++     << "\"scene_name\":" << json_escape(scene->id.name + 2) << ","
++     << "\"frame_range\":[" << scene->r.sfra << "," << scene->r.efra << "],"
++     << "\"objects\":{";
++
++  bool first_obj = true;
++  for (Object &ob_ref : bmain->objects) {
++    Object *ob = &ob_ref;
++    if (!first_obj) {
++      ss << ",";
++    }
++    first_obj = false;
++    ss << json_escape(ob->id.name + 2) << ":{"
++       << "\"type\":" << json_escape(object_type_name(ob->type)) << ","
++       << "\"location\":[" << ob->loc[0] << "," << ob->loc[1] << "," << ob->loc[2] << "],"
++       << "\"rotation_euler\":[" << ob->rot[0] << "," << ob->rot[1] << "," << ob->rot[2] << "],"
++       << "\"scale\":[" << ob->scale[0] << "," << ob->scale[1] << "," << ob->scale[2] << "],"
++       << "\"parent\":" << (ob->parent ? json_escape(ob->parent->id.name + 2) : "null") << ","
++       << "\"modifiers\":[";
++    bool fm = true;
++    for (const ModifierData &md : ob->modifiers) {
++      if (!fm) {
++        ss << ",";
++      }
++      fm = false;
++      ss << json_escape(md.name);
++    }
++    ss << "],\"constraints\":[";
++    bool fc_c = true;
++    for (const bConstraint &con : ob->constraints) {
++      if (!fc_c) {
++        ss << ",";
++      }
++      fc_c = false;
++      ss << json_escape(con.name);
++    }
++    ss << "],\"custom_props\":{";
++    const IDProperty *group = IDP_GetProperties(&ob->id);
++    bool fcp = true;
++    if (group) {
++      for (const IDProperty &p_ref : group->data.group) {
++        const IDProperty *p = &p_ref;
++        if (std::strcmp(p->name, "_RNA_UI") == 0) {
++          continue;
++        }
++        if (p->type != IDP_INT && p->type != IDP_FLOAT && p->type != IDP_DOUBLE &&
++            p->type != IDP_BOOLEAN && p->type != IDP_STRING)
++        {
++          continue;
++        }
++        if (!fcp) {
++          ss << ",";
++        }
++        fcp = false;
++        ss << json_escape(p->name) << ":";
++        append_idprop_json(ss, p);
++      }
++    }
++    ss << "},\"drivers\":[";
++    bool fdrv = true;
++    if (ob->adt) {
++      for (const FCurve &dfcu : ob->adt->drivers) {
++        if (!dfcu.driver) {
++          continue;
++        }
++        if (!fdrv) {
++          ss << ",";
++        }
++        fdrv = false;
++        const bool is_simple = BKE_driver_has_simple_expression(dfcu.driver);
++        const bool is_valid = (dfcu.driver->flag & DRIVER_FLAG_INVALID) == 0;
++        ss << "{"
++           << "\"data_path\":" << json_escape(dfcu.rna_path().c_str()) << ","
++           << "\"index\":" << dfcu.array_index << ","
++           << "\"expression\":" << json_escape(dfcu.driver->expression) << ","
++           << "\"is_simple\":" << (is_simple ? "true" : "false") << ","
++           << "\"is_valid\":" << (is_valid ? "true" : "false")
++           << "}";
++      }
++    }
++    ss << "],\"fcurves\":[";
++    bool ffcu = true;
++    if (ob->adt && ob->adt->action) {
++      const animrig::Action &act = ob->adt->action->wrap();
++      Span<const FCurve *> fcurves = animrig::fcurves_for_action_slot(act, ob->adt->slot_handle);
++      for (const FCurve *fcu : fcurves) {
++        if (!fcu) {
++          continue;
++        }
++        if (!ffcu) {
++          ss << ",";
++        }
++        ffcu = false;
++        ss << "{"
++           << "\"data_path\":" << json_escape(fcu->rna_path().c_str()) << ","
++           << "\"index\":" << fcu->array_index << ","
++           << "\"keys\":" << fcu->totvert << ","
++           << "\"digest\":" << fcurve_digest(fcu)
++           << "}";
++      }
++    }
++    ss << "]}";
++  }
++
++  ss << "},\"materials\":{";
++  bool fmat = true;
++  for (Material &mat_ref : bmain->materials) {
++    Material *mat = &mat_ref;
++    if (!fmat) {
++      ss << ",";
++    }
++    fmat = false;
++    int node_count = 0;
++    int link_count = 0;
++    if (mat->nodetree) {
++      node_count = BLI_listbase_count(&mat->nodetree->nodes);
++      link_count = BLI_listbase_count(&mat->nodetree->links);
++    }
++    ss << json_escape(mat->id.name + 2) << ":{"
++       << "\"nodes\":" << node_count << ","
++       << "\"links\":" << link_count
++       << "}";
++  }
++  ss << "}}";
++  *out_json = dup_cstr(ss.str());
++  return BA_OK;
++}
++
++BA_API int32_t ba_render_frame(const BaRenderOpts *opts, BaRenderResult *out_res)
++{
++  bContext *C = require_ctx();
++  if (!C) {
++    return BA_ERR_NOT_INIT;
++  }
++  if (!opts || !out_res) {
++    set_error("Null opts or out_res");
++    return BA_ERR_INVALID_ARG;
++  }
++  Main *bmain = CTX_data_main(C);
++  Scene *scene = CTX_data_scene(C);
++  if (!scene || !scene->camera) {
++    set_error("No active camera in scene");
++    return BA_ERR_INVALID_STATE;
++  }
++  if (opts->write_still && (!opts->filepath || !opts->filepath[0])) {
++    set_error("filepath required when write_still != 0");
++    return BA_ERR_INVALID_ARG;
++  }
++
++  RenderSettingsGuard guard(scene);
++
++  if (opts->engine && opts->engine[0]) {
++    STRNCPY(scene->r.engine, opts->engine);
++  }
++  if (opts->width > 0) {
++    scene->r.xsch = opts->width;
++  }
++  if (opts->height > 0) {
++    scene->r.ysch = opts->height;
++  }
++  if (opts->percentage > 0) {
++    scene->r.size = opts->percentage;
++  }
++  if (opts->samples > 0) {
++    scene->eevee.taa_render_samples = opts->samples;
++  }
++  if (opts->simplify_subdiv >= 0) {
++    scene->r.mode |= R_SIMPLIFY;
++    scene->r.simplify_subsurf_render = opts->simplify_subdiv;
++  }
++  if (opts->png_compression >= 0) {
++    scene->r.im_format.imtype = R_IMF_IMTYPE_PNG;
++    scene->r.im_format.compress = static_cast<char>(opts->png_compression);
++  }
++  if (opts->filepath && opts->filepath[0]) {
++    STRNCPY(scene->r.pic, opts->filepath);
++  }
++
++  const int target_frame = opts->use_frame ? opts->frame : scene->r.cfra;
++  scene->r.cfra = target_frame;
++  scene->r.subframe = 0.0f;
++
++  Render *re = RE_NewSceneRender(scene);
++  G.is_break = false;
++  RE_draw_lock_cb(re, nullptr, nullptr);
++  RE_test_break_cb(re, nullptr, render_break_cb);
++
++  ReportList reports;
++  BKE_reports_init(&reports, RPT_STORE);
++  RE_SetReports(re, &reports);
++
++  const auto t0 = Clock::now();
++  RE_RenderFrame(re, bmain, scene, nullptr, nullptr, target_frame, 0.0f, opts->write_still != 0);
++  const auto t1 = Clock::now();
++
++  RE_SetReports(re, nullptr);
++  const bool cancelled = G.is_break;
++  char *err_str = BKE_reports_string(&reports, RPT_ERROR);
++  BKE_reports_free(&reports);
++
++  if (cancelled || err_str) {
++    set_error(err_str ? std::string(err_str) : std::string("Render failed or cancelled"));
++    if (err_str) {
++      MEM_delete(err_str);
++    }
++    return BA_ERR_BLENDER;
++  }
++
++  out_res->frame = target_frame;
++  out_res->width = (scene->r.xsch * scene->r.size) / 100;
++  out_res->height = (scene->r.ysch * scene->r.size) / 100;
++  out_res->render_ms = std::chrono::duration<double, std::milli>(t1 - t0).count();
++  out_res->bytes = opts->write_still ? file_size_bytes(opts->filepath) : 0;
++  return BA_OK;
++}
++
++BA_API int32_t ba_render_anim(const BaAnimOpts *opts,
++                              ba_progress_cb cb,
++                              void *user_data,
++                              BaAnimResult *out_res)
++{
++  bContext *C = require_ctx();
++  if (!C) {
++    return BA_ERR_NOT_INIT;
++  }
++  if (!opts || !out_res || !opts->filepath_pattern || !opts->filepath_pattern[0]) {
++    set_error("Invalid arguments to ba_render_anim");
++    return BA_ERR_INVALID_ARG;
++  }
++  Main *bmain = CTX_data_main(C);
++  Scene *scene = CTX_data_scene(C);
++  if (!scene || !scene->camera) {
++    set_error("No active camera in scene");
++    return BA_ERR_INVALID_STATE;
++  }
++  if (opts->frame_end < opts->frame_start) {
++    set_error("frame_end < frame_start");
++    return BA_ERR_INVALID_ARG;
++  }
++
++  RenderSettingsGuard guard(scene);
++
++  if (opts->engine && opts->engine[0]) {
++    STRNCPY(scene->r.engine, opts->engine);
++  }
++  if (opts->width > 0) {
++    scene->r.xsch = opts->width;
++  }
++  if (opts->height > 0) {
++    scene->r.ysch = opts->height;
++  }
++  if (opts->percentage > 0) {
++    scene->r.size = opts->percentage;
++  }
++  if (opts->samples > 0) {
++    scene->eevee.taa_render_samples = opts->samples;
++  }
++  if (opts->simplify_subdiv >= 0) {
++    scene->r.mode |= R_SIMPLIFY;
++    scene->r.simplify_subsurf_render = opts->simplify_subdiv;
++  }
++  if (opts->png_compression >= 0) {
++    scene->r.im_format.imtype = R_IMF_IMTYPE_PNG;
++    scene->r.im_format.compress = static_cast<char>(opts->png_compression);
++  }
++  STRNCPY(scene->r.pic, opts->filepath_pattern);
++
++  const int step = opts->frame_step > 0 ? opts->frame_step : 1;
++  const int total_frames = ((opts->frame_end - opts->frame_start) / step) + 1;
++  scene->r.sfra = opts->frame_start;
++  scene->r.efra = opts->frame_end;
++  scene->r.frame_step = step;
++
++  Render *re = RE_NewSceneRender(scene);
++  G.is_break = false;
++  RE_draw_lock_cb(re, nullptr, nullptr);
++  RE_test_break_cb(re, nullptr, render_break_cb);
++
++  AnimProgressState prog_state{cb, user_data, total_frames, 0, scene};
++  bCallbackFuncStore cb_store{};
++  if (cb) {
++    cb_store.func = on_render_write_cb;
++    cb_store.arg = &prog_state;
++    cb_store.alloc = 0;
++    BKE_callback_add(&cb_store, BKE_CB_EVT_RENDER_WRITE);
++  }
++
++  ReportList reports;
++  BKE_reports_init(&reports, RPT_STORE);
++  RE_SetReports(re, &reports);
++
++  const auto t0 = Clock::now();
++  RE_RenderAnim(re, bmain, scene, nullptr, nullptr, opts->frame_start, opts->frame_end, step);
++  const auto t1 = Clock::now();
++
++  if (cb) {
++    BKE_callback_remove(&cb_store, BKE_CB_EVT_RENDER_WRITE);
++  }
++  RE_SetReports(re, nullptr);
++  const bool cancelled = G.is_break;
++  char *err_str = BKE_reports_string(&reports, RPT_ERROR);
++  BKE_reports_free(&reports);
++
++  if (cancelled || err_str) {
++    set_error(err_str ? std::string(err_str) : std::string("Animation render failed or cancelled"));
++    if (err_str) {
++      MEM_delete(err_str);
++    }
++    return BA_ERR_BLENDER;
++  }
++
++  out_res->frame_start = opts->frame_start;
++  out_res->frame_end = opts->frame_end;
++  out_res->frame_step = step;
++  out_res->frames_rendered = total_frames;
++  out_res->total_ms = std::chrono::duration<double, std::milli>(t1 - t0).count();
++  return BA_OK;
++}
++
++BA_API void ba_render_cancel(void)
++{
++  G.is_break = true;
++}
++
++BA_API int32_t ba_cycles_set_device(const char *device_type, char **out_json)
++{
++  bContext *C = require_ctx();
++  if (!C) {
++    return BA_ERR_NOT_INIT;
++  }
++#ifdef WITH_PYTHON
++  if (!device_type || !device_type[0]) {
++    set_error("device_type is required (CPU, CUDA, OPTIX)");
++    return BA_ERR_INVALID_ARG;
++  }
++  std::string code =
++      "import bpy, json\n"
++      "prefs = bpy.context.preferences.addons['cycles'].preferences\n"
++      "prefs.compute_device_type = " +
++      json_escape(device_type) +
++      "\n"
++      "prefs.get_devices()\n"
++      "devs = []\n"
++      "for d in prefs.devices:\n"
++      "    d.use = (d.type == " +
++      json_escape(device_type) +
++      " or " + json_escape(device_type) +
++      " == 'CPU')\n"
++      "    devs.append({'name': d.name, 'type': d.type, 'use': bool(d.use)})\n"
++      "bpy.context.scene.cycles.device = 'CPU' if " +
++      json_escape(device_type) +
++      " == 'CPU' else 'GPU'\n"
++      "result = {'device_type': prefs.compute_device_type, 'scene_device': bpy.context.scene.cycles.device, 'devices': devs}\n";
++  return ba_python_exec(code.c_str(), out_json);
++#else
++  (void)device_type;
++  (void)out_json;
++  set_error("Cycles requires WITH_PYTHON=ON");
++  return BA_ERR_INVALID_STATE;
++#endif
++}
++
++BA_API int32_t ba_op_poll(const char *op_idname, int32_t *out_can_run)
++{
++  bContext *C = require_ctx();
++  if (!C) {
++    return BA_ERR_NOT_INIT;
++  }
++  if (!op_idname || !out_can_run) {
++    set_error("Null arg to ba_op_poll");
++    return BA_ERR_INVALID_ARG;
++  }
++  wmOperatorType *ot = WM_operatortype_find(op_idname, false);
++  if (!ot) {
++    set_error(std::string("Operator not found: ") + op_idname);
++    return BA_ERR_NOT_FOUND;
++  }
++  *out_can_run = WM_operator_poll(C, ot) ? 1 : 0;
++  return BA_OK;
++}
++
++BA_API int32_t ba_python_exec(const char *code, char **out_json)
++{
++  bContext *C = require_ctx();
++  if (!C) {
++    return BA_ERR_NOT_INIT;
++  }
++#ifdef WITH_PYTHON
++  if (!code) {
++    set_error("code is null");
++    return BA_ERR_INVALID_ARG;
++  }
++  std::string wrapped =
++      "import io, json, contextlib, traceback\n"
++      "_ba_out, _ba_err = io.StringIO(), io.StringIO()\n"
++      "_ba_ns = {'__name__': '__ba_exec__', 'result': None}\n"
++      "_ba_ok = True\n"
++      "_ba_tb = ''\n"
++      "with contextlib.redirect_stdout(_ba_out), contextlib.redirect_stderr(_ba_err):\n"
++      "    try:\n"
++      "        exec(" +
++      json_escape(code) +
++      ", _ba_ns, _ba_ns)\n"
++      "    except BaseException:\n"
++      "        _ba_ok = False\n"
++      "        _ba_tb = traceback.format_exc()[-2000:]\n"
++      "_ba_payload = json.dumps({'ok': _ba_ok, 'stdout': _ba_out.getvalue(), 'stderr': _ba_err.getvalue(), 'result': _ba_ns.get('result'), 'traceback': _ba_tb}, default=str)\n";
++  const char *imports[2] = {"bpy", nullptr};
++  BPy_RunErrInfo err_info{};
++  char *res_str = nullptr;
++  std::string expr = "(lambda: (exec(" + json_escape(wrapped.c_str()) + ", globals()), globals()['_ba_payload'])[1])()";
++  const bool ok = BPY_run_string_as_string(C, imports, expr.c_str(), &err_info, &res_str);
++  if (!ok || !res_str) {
++    set_error("BPY_run_string_as_string failed");
++    return BA_ERR_BLENDER;
++  }
++  if (out_json) {
++    *out_json = dup_cstr(std::string(res_str));
++  }
++  MEM_delete(res_str);
++  return BA_OK;
++#else
++  (void)code;
++  (void)out_json;
++  set_error("Blender was built with WITH_PYTHON=OFF");
++  return BA_ERR_INVALID_STATE;
++#endif
++}
++
++BA_API int32_t ba_python_run_file(const char *filepath, char **out_json)
++{
++  if (!filepath || !filepath[0]) {
++    set_error("filepath is empty");
++    return BA_ERR_INVALID_ARG;
++  }
++  std::ifstream ifs(filepath);
++  if (!ifs.is_open()) {
++    set_error(std::string("Python file not found: ") + filepath);
++    return BA_ERR_NOT_FOUND;
++  }
++  std::ostringstream buf;
++  buf << ifs.rdbuf();
++  return ba_python_exec(buf.str().c_str(), out_json);
++}
++
++}  // extern "C"
+diff --git a/source/creator/ba_shim.h b/source/creator/ba_shim.h
+new file mode 100644
+index 00000000..a097ba0c
+--- /dev/null
++++ b/source/creator/ba_shim.h
+@@ -0,0 +1,152 @@
++/* SPDX-FileCopyrightText: 2026 blender-agent contributors
++ * SPDX-License-Identifier: GPL-3.0-or-later
++ *
++ * Thin C ABI shim compiled directly into libblender_agent.so.
++ * Rust crates link this library in-process via blender-sys (FFI).
++ */
++
++#ifndef BA_SHIM_H
++#define BA_SHIM_H
++
++#include <stdint.h>
++
++#ifdef __cplusplus
++extern "C" {
++#endif
++
++#if defined(_WIN32)
++#  define BA_API __declspec(dllexport)
++#else
++#  define BA_API __attribute__((visibility("default")))
++#endif
++
++typedef enum BaStatus {
++  BA_OK = 0,
++  BA_ERR_NOT_INIT = 1,
++  BA_ERR_INVALID_ARG = 2,
++  BA_ERR_NOT_FOUND = 3,
++  BA_ERR_INVALID_STATE = 4,
++  BA_ERR_BLENDER = 5,
++  BA_ERR_DRIVER_UNSAFE = 6,
++  BA_ERR_IO = 7,
++  BA_ERR_INTERNAL = 8,
++} BaStatus;
++
++typedef struct BaRenderOpts {
++  const char *filepath;            /* Required if write_still != 0 */
++  const char *engine;              /* Optional: "BLENDER_EEVEE", "BLENDER_WORKBENCH", "CYCLES" */
++  int32_t frame;                   /* Target frame (used when use_frame != 0) */
++  int32_t use_frame;
++  int32_t width;                   /* <= 0 keeps scene resolution_x */
++  int32_t height;                  /* <= 0 keeps scene resolution_y */
++  int32_t percentage;              /* <= 0 keeps scene resolution_percentage */
++  int32_t samples;                 /* <= 0 keeps scene samples */
++  int32_t simplify_subdiv;         /* >= 0 enables use_simplify + simplify_subdivision_render; < 0 keeps scene */
++  int32_t png_compression;         /* 0..100, or < 0 keeps scene */
++  int32_t write_still;             /* 1 = write to filepath, 0 = render in memory only */
++} BaRenderOpts;
++
++typedef struct BaRenderResult {
++  int32_t frame;
++  int32_t width;
++  int32_t height;
++  double render_ms;
++  uint64_t bytes;
++} BaRenderResult;
++
++typedef struct BaAnimOpts {
++  const char *filepath_pattern;    /* e.g. "/tmp/out/frame_####" or "/tmp/out/frame_" */
++  const char *engine;              /* Optional override */
++  int32_t frame_start;
++  int32_t frame_end;
++  int32_t frame_step;              /* <= 0 defaults to 1 */
++  int32_t width;                   /* <= 0 keeps scene */
++  int32_t height;                  /* <= 0 keeps scene */
++  int32_t percentage;              /* <= 0 keeps scene */
++  int32_t samples;                 /* <= 0 keeps scene */
++  int32_t simplify_subdiv;         /* >= 0 enables simplify; < 0 keeps scene */
++  int32_t png_compression;         /* 0..100, or < 0 keeps scene */
++} BaAnimOpts;
++
++typedef struct BaAnimResult {
++  int32_t frame_start;
++  int32_t frame_end;
++  int32_t frame_step;
++  int32_t frames_rendered;
++  double total_ms;
++} BaAnimResult;
++
++typedef void (*ba_progress_cb)(int32_t frame, int32_t frames_done, int32_t total_frames, float progress, void *user_data);
++
++/* Lifecycle & diagnostics */
++BA_API int32_t ba_init(const char *program_path, int32_t init_gpu);
++BA_API void ba_shutdown(void);
++BA_API const char *ba_version(void);
++BA_API const char *ba_last_error(void);
++BA_API void ba_free_string(char *s);
++BA_API int32_t ba_gpu_info_json(char **out_json);
++
++/* Blend file I/O */
++BA_API int32_t ba_file_reset(int32_t width, int32_t height, int32_t samples, int32_t fps);
++BA_API int32_t ba_file_open(const char *filepath, int32_t allow_scripts, int32_t *out_object_count);
++BA_API int32_t ba_file_save(const char *filepath, int32_t copy, int32_t compress, uint64_t *out_bytes);
++
++/* Direct custom properties (zero-overhead hot path) */
++BA_API int32_t ba_custom_prop_get_f64(const char *obj_name, const char *prop_name, double *out_value);
++BA_API int32_t ba_custom_prop_set_f64(const char *obj_name, const char *prop_name, double value);
++
++/* Direct object & bulk mesh C++ primitives */
++BA_API int32_t ba_object_create(const char *type_name, const char *name, char **out_name);
++BA_API int32_t ba_object_delete(const char *name, int32_t purge_orphans);
++BA_API int32_t ba_object_transform(const char *name,
++                                   const float *loc3,
++                                   const float *rot3,
++                                   const float *scale3,
++                                   int32_t delta);
++BA_API int32_t ba_object_set_parent(const char *child_name, const char *parent_name);
++BA_API int32_t ba_mesh_upload(const char *obj_name,
++                              const float *verts_xyz,
++                              uint32_t num_verts,
++                              const int32_t *face_verts,
++                              uint32_t num_face_verts,
++                              const int32_t *face_sizes,
++                              uint32_t num_faces,
++                              int32_t smooth);
++
++/* Generic RNA path access (scene.* or data.*) */
++BA_API int32_t ba_rna_get_json(const char *path, char **out_json);
++BA_API int32_t ba_rna_set_f64(const char *path, double value);
++BA_API int32_t ba_rna_set_i32(const char *path, int32_t value);
++BA_API int32_t ba_rna_set_bool(const char *path, int32_t value);
++BA_API int32_t ba_rna_set_str(const char *path, const char *value);
++BA_API int32_t ba_rna_set_f32_array(const char *path, const float *values, uint32_t len);
++
++/* Frame & depsgraph evaluation */
++BA_API int32_t ba_scene_set_frame(int32_t frame);
++BA_API int32_t ba_depsgraph_update(void);
++
++/* Compact scene inspection & rich state digest (for Rust snapshot.diff & validation) */
++BA_API int32_t ba_scene_inspect_json(char **out_json);
++BA_API int32_t ba_scene_state_digest_json(char **out_json);
++
++/* Rendering (single frame, animation range via RE_RenderAnim with per-frame progress, cancel) */
++BA_API int32_t ba_render_frame(const BaRenderOpts *opts, BaRenderResult *out_res);
++BA_API int32_t ba_render_anim(const BaAnimOpts *opts,
++                              ba_progress_cb cb,
++                              void *user_data,
++                              BaAnimResult *out_res);
++BA_API void ba_render_cancel(void);
++
++/* Cycles device configuration (CUDA / OPTIX / CPU) */
++BA_API int32_t ba_cycles_set_device(const char *device_type, char **out_json);
++
++/* C operator poll + agent-facing embedded Python capability (python.*) */
++BA_API int32_t ba_op_poll(const char *op_idname, int32_t *out_can_run);
++BA_API int32_t ba_python_exec(const char *code, char **out_json);
++BA_API int32_t ba_python_run_file(const char *filepath, char **out_json);
++
++#ifdef __cplusplus
++}
++#endif
++
++#endif /* BA_SHIM_H */
+diff --git a/source/creator/creator.cc b/source/creator/creator.cc
+index 4257fd0a..cf1c8bf0 100644
+--- a/source/creator/creator.cc
++++ b/source/creator/creator.cc
+@@ -58,7 +58,7 @@
+ #include "BKE_vfont.hh"
+ #include "BKE_volume.hh"
+ 
+-#ifndef WITH_PYTHON_MODULE
++#if !(defined(WITH_PYTHON_MODULE) || defined(WITH_BLENDER_AGENT_LIB)) && !defined(WITH_BLENDER_AGENT_LIB)
+ #  include "BLI_args.hh"
+ #endif
+ 
+@@ -109,7 +109,7 @@
+ #  include "CCL_api.h"
+ #endif
+ 
+-#if defined(WITH_PYTHON_MODULE) && defined(__APPLE__)
++#if (defined(WITH_PYTHON_MODULE) || defined(WITH_BLENDER_AGENT_LIB)) && defined(__APPLE__)
+ /* Environment is not available in macOS shared libraries. */
+ #  include <crt_externs.h>
+ char **environ = nullptr;
+@@ -165,7 +165,7 @@ void gmp_blender_init_allocator()
+ 
+ /* When building as a Python module, don't use special argument handling
+  * so the module loading logic can control the `argv` & `argc`. */
+-#if defined(WIN32) && !defined(WITH_PYTHON_MODULE)
++#if defined(WIN32) && !(defined(WITH_PYTHON_MODULE) || defined(WITH_BLENDER_AGENT_LIB))
+ #  define USE_WIN32_UNICODE_ARGS
+ #endif
+ 
+@@ -215,7 +215,7 @@ struct CreatorAtExitData_EarlyExit {
+ 
+ /** Free data on early exit (if Python calls `sys.exit()` while parsing args for eg). */
+ struct CreatorAtExitData {
+-#ifndef WITH_PYTHON_MODULE
++#if !(defined(WITH_PYTHON_MODULE) || defined(WITH_BLENDER_AGENT_LIB)) && !defined(WITH_BLENDER_AGENT_LIB)
+   bArgs *ba;
+ #endif
+ 
+@@ -235,7 +235,7 @@ static void callback_main_atexit(void *user_data)
+ {
+   CreatorAtExitData *app_init_data = static_cast<CreatorAtExitData *>(user_data);
+ 
+-#ifndef WITH_PYTHON_MODULE
++#if !(defined(WITH_PYTHON_MODULE) || defined(WITH_BLENDER_AGENT_LIB)) && !defined(WITH_BLENDER_AGENT_LIB)
+   if (app_init_data->ba) {
+     BLI_args_destroy(app_init_data->ba);
+     app_init_data->ba = nullptr;
+@@ -294,7 +294,26 @@ static void restore_ld_preload()
+  * See: https://developer.blender.org/docs/handbook/building_blender/python_module/
+  * \{ */
+ 
+-#ifdef WITH_PYTHON_MODULE
++#if defined(WITH_BLENDER_AGENT_LIB)
++static bContext *g_ba_context = nullptr;
++
++int ba_creator_enter(int argc, const char **argv);
++
++bContext *ba_creator_context()
++{
++  return g_ba_context;
++}
++
++void ba_creator_exit()
++{
++  if (g_ba_context) {
++    WM_exit_ex(g_ba_context, true, false);
++    g_ba_context = nullptr;
++  }
++}
++
++#  define main blender::ba_creator_enter
++#elif defined(WITH_PYTHON_MODULE)
+ static void *main_python_evil_C = nullptr;
+ 
+ /* Called in `bpy_interface.cc` when building as a Python module. */
+@@ -308,7 +327,7 @@ void main_python_exit()
+ 
+ /* Rename the `main(..)` function, allowing Python initialization to call it. */
+ #  define main blender::main_python_enter
+-#endif /* WITH_PYTHON_MODULE */
++#endif /* WITH_BLENDER_AGENT_LIB / WITH_PYTHON_MODULE */
+ 
+ /** \} */
+ 
+@@ -340,7 +359,7 @@ int main(int argc,
+   using namespace blender;
+ 
+   bContext *C;
+-#ifndef WITH_PYTHON_MODULE
++#if !(defined(WITH_PYTHON_MODULE) || defined(WITH_BLENDER_AGENT_LIB)) && !defined(WITH_BLENDER_AGENT_LIB)
+   bArgs *ba;
+ #endif
+ 
+@@ -447,7 +466,10 @@ int main(int argc,
+ 
+   app_init_data_early_exit.C = C;
+ 
+-#ifdef WITH_PYTHON_MODULE
++#if defined(WITH_BLENDER_AGENT_LIB)
++#  undef main
++  g_ba_context = C;
++#elif defined(WITH_PYTHON_MODULE)
+ #  ifdef __APPLE__
+   environ = *_NSGetEnviron();
+ #  endif
+@@ -470,7 +492,7 @@ int main(int argc,
+ 
+   main_callback_setup();
+ 
+-#if defined(__APPLE__) && !defined(WITH_PYTHON_MODULE) && !defined(WITH_HEADLESS)
++#if defined(__APPLE__) && !(defined(WITH_PYTHON_MODULE) || defined(WITH_BLENDER_AGENT_LIB)) && !defined(WITH_HEADLESS)
+   /* Patch to ignore argument finder gives us (PID?). */
+   if (argc == 2 && STRPREFIX(argv[1], "-psn_")) {
+     static char firstfilebuf[512];
+@@ -508,7 +530,7 @@ int main(int argc,
+   BKE_callback_global_init();
+ 
+ /* First test for background-mode (#Global.background). */
+-#ifndef WITH_PYTHON_MODULE
++#if !(defined(WITH_PYTHON_MODULE) || defined(WITH_BLENDER_AGENT_LIB)) && !defined(WITH_BLENDER_AGENT_LIB)
+   ba = BLI_args_create(argc, argv); /* Skip binary path. */
+ 
+   /* Ensure we free on early exit. */
+@@ -532,7 +554,7 @@ int main(int argc,
+    *
+    * Denormal handling is not enabled for the Python module because just writing `import bpy`
+    * should not change the result of unrelated computations. */
+-#ifdef WITH_PYTHON_MODULE
++#if defined(WITH_PYTHON_MODULE) || defined(WITH_BLENDER_AGENT_LIB)
+   const bool use_flush_denormals_to_zero = false;
+ #else
+   const bool use_flush_denormals_to_zero = true;
+@@ -542,7 +564,7 @@ int main(int argc,
+   /* Initialize FFTW threading support. */
+   fftw::initialize_float();
+ 
+-#ifndef WITH_PYTHON_MODULE
++#if !(defined(WITH_PYTHON_MODULE) || defined(WITH_BLENDER_AGENT_LIB)) && !defined(WITH_BLENDER_AGENT_LIB)
+   /* The settings pass includes:
+    * - Background-mode assignment (#Global.background), checked by other subsystems
+    *   which may be skipped in background mode.
+@@ -585,7 +607,7 @@ int main(int argc,
+   BKE_particle_init_rng();
+   /* End second initialization. */
+ 
+-#if defined(WITH_PYTHON_MODULE) || defined(WITH_HEADLESS)
++#if (defined(WITH_PYTHON_MODULE) || defined(WITH_BLENDER_AGENT_LIB)) || defined(WITH_HEADLESS)
+   /* Python module mode ALWAYS runs in background-mode (for now). */
+   G.background = true;
+   /* Manually using `--background` also forces the audio device. */
+@@ -605,7 +627,7 @@ int main(int argc,
+ 
+   BKE_materials_init();
+ 
+-#ifndef WITH_PYTHON_MODULE
++#if !(defined(WITH_PYTHON_MODULE) || defined(WITH_BLENDER_AGENT_LIB)) && !defined(WITH_BLENDER_AGENT_LIB)
+   if (G.background == 0) {
+     BLI_args_parse(ba, ARG_PASS_SETTINGS_GUI, nullptr, nullptr);
+   }
+@@ -629,7 +651,7 @@ int main(int argc,
+ #endif
+ 
+ /* OK we are ready for it. */
+-#ifndef WITH_PYTHON_MODULE
++#if !(defined(WITH_PYTHON_MODULE) || defined(WITH_BLENDER_AGENT_LIB)) && !defined(WITH_BLENDER_AGENT_LIB)
+   /* Handles #ARG_PASS_FINAL. */
+   BLI_args_parse(ba, ARG_PASS_FINAL, main_args_handle_load_file, C);
+ #endif
+@@ -642,7 +664,7 @@ int main(int argc,
+   BKE_blender_atexit_unregister(callback_main_atexit, &app_init_data);
+ 
+ /* Paranoid, avoid accidental re-use. */
+-#ifndef WITH_PYTHON_MODULE
++#if !(defined(WITH_PYTHON_MODULE) || defined(WITH_BLENDER_AGENT_LIB)) && !defined(WITH_BLENDER_AGENT_LIB)
+   ba = nullptr;
+   (void)ba;
+ #endif
+@@ -652,7 +674,7 @@ int main(int argc,
+   (void)argv;
+ #endif
+ 
+-#ifndef WITH_PYTHON_MODULE
++#if !(defined(WITH_PYTHON_MODULE) || defined(WITH_BLENDER_AGENT_LIB)) && !defined(WITH_BLENDER_AGENT_LIB)
+   if (G.background) {
+     int exit_code;
+     if (app_state.main_arg_deferred != nullptr) {
+@@ -683,4 +705,4 @@ int main(int argc,
+ 
+ } /* End of `int main(...)` function. */
+ 
+-/** \} */
++/** \} */
+\ No newline at end of file
+diff --git a/source/creator/symbols_unix.map b/source/creator/symbols_unix.map
+index 6621a9b9..bb2ad18e 100644
+--- a/source/creator/symbols_unix.map
++++ b/source/creator/symbols_unix.map
+@@ -7,6 +7,8 @@ global:
+   /* Essential symbols for the program to start and exit. */
+   _fini;
+   _init;
++  /* Exported C ABI shim for blender-agent Rust FFI. */
++  ba_*;
+   /* Needed for Python modules to work. */
+   Py*;
+   _Py*;

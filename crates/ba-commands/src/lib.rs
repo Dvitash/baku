@@ -1,0 +1,108 @@
+//! In-process Rust command handlers for blender-agent.
+//! Every handler executes on Blender main thread with direct FFI access to BlenderEngine.
+
+pub mod diff;
+pub mod handlers;
+pub mod state;
+
+use ba_protocol::{BaConfig, CommandError, ErrorCode};
+use ba_spec::{SpecRegistry, validate_params};
+use blender_sys::BlenderEngine;
+use serde_json::Value;
+use std::collections::BTreeMap;
+
+pub use state::SessionState;
+
+pub struct CommandContext<'a> {
+    pub engine: &'a BlenderEngine,
+    pub state: &'a mut SessionState,
+    pub config: &'a mut BaConfig,
+    pub registry: &'a SpecRegistry,
+    pub registered_commands: &'a [String],
+}
+
+pub type HandlerFn = fn(&mut CommandContext<'_>, &Value) -> Result<Value, CommandError>;
+
+pub struct HandlerRegistry {
+    handlers: BTreeMap<String, HandlerFn>,
+}
+
+impl HandlerRegistry {
+    pub fn new() -> Self {
+        let mut reg = Self {
+            handlers: BTreeMap::new(),
+        };
+        handlers::register_all(&mut reg);
+        reg
+    }
+
+    pub fn register(&mut self, name: &str, f: HandlerFn) {
+        self.handlers.insert(name.to_string(), f);
+    }
+
+    pub fn names(&self) -> Vec<String> {
+        self.handlers.keys().cloned().collect()
+    }
+
+    pub fn dispatch(
+        &self,
+        cmd: &str,
+        params: &Value,
+        engine: &BlenderEngine,
+        state: &mut SessionState,
+        config: &mut BaConfig,
+        specs: &SpecRegistry,
+    ) -> Result<Value, CommandError> {
+        let spec = specs.get(cmd).ok_or_else(|| {
+            CommandError::new(ErrorCode::UnknownCommand, format!("Unknown command '{}'", cmd))
+                .with_hint("Run `ba commands` or `ba search <term>` to list available commands.")
+        })?;
+        let handler = self.handlers.get(cmd).ok_or_else(|| {
+            CommandError::new(ErrorCode::UnknownCommand, format!("Handler not registered for '{}'", cmd))
+        })?;
+
+        let clean_params = if params.is_null() {
+            serde_json::json!({})
+        } else {
+            params.clone()
+        };
+        let errs = validate_params(&clean_params, &spec.params_schema);
+        if !errs.is_empty() {
+            return Err(CommandError::new(
+                ErrorCode::ValidationError,
+                format!("Invalid parameters for '{}': {}", cmd, errs.join("; ")),
+            )
+            .with_hint(format!("Run `ba describe {}` to inspect required fields and types.", cmd))
+            .with_details(serde_json::json!({"command": cmd, "errors": errs})));
+        }
+
+        let cmd_names = self.names();
+        let prev_dirty = state.dirty;
+        if spec.mutating {
+            state.dirty = true;
+        }
+        let mut ctx = CommandContext {
+            engine,
+            state,
+            config,
+            registry: specs,
+            registered_commands: &cmd_names,
+        };
+        match handler(&mut ctx, &clean_params) {
+            Ok(val) => {
+                ctx.state.command_count += 1;
+                Ok(val)
+            }
+            Err(e) => {
+                ctx.state.dirty = prev_dirty;
+                Err(e)
+            }
+        }
+    }
+}
+
+impl Default for HandlerRegistry {
+    fn default() -> Self {
+        Self::new()
+    }
+}

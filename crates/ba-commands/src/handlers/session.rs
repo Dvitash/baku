@@ -1,0 +1,107 @@
+use crate::{CommandContext, HandlerRegistry};
+use ba_protocol::{CommandError, ErrorCode};
+use blender_sys::{BA_ERR_NOT_FOUND, ShimError};
+use serde_json::{Value, json};
+use std::path::Path;
+
+pub fn map_shim_err(e: ShimError) -> CommandError {
+    let code = match e.code {
+        BA_ERR_NOT_FOUND => ErrorCode::NotFound,
+        2 => ErrorCode::ValidationError,
+        4 => ErrorCode::InvalidState,
+        6 => ErrorCode::DriverUnsafe,
+        _ => ErrorCode::BlenderError,
+    };
+    CommandError::new(code, e.message)
+}
+
+fn handle_ping(ctx: &mut CommandContext<'_>, params: &Value) -> Result<Value, CommandError> {
+    let init_gpu = params.get("init_gpu").and_then(|v| v.as_bool()).unwrap_or(false);
+    let gpu: Value = if init_gpu {
+        let raw = ctx.engine.gpu_info_json().map_err(map_shim_err)?;
+        serde_json::from_str(&raw).unwrap_or(json!({}))
+    } else {
+        json!({"backend": "lazy"})
+    };
+    Ok(json!({
+        "pong": true,
+        "session_id": ctx.state.session_id,
+        "blender_version": ctx.engine.version(),
+        "uptime_s": (ctx.state.started_at.elapsed().as_secs_f64() * 1000.0).round() / 1000.0,
+        "gpu": gpu,
+    }))
+}
+
+fn handle_info(ctx: &mut CommandContext<'_>, _params: &Value) -> Result<Value, CommandError> {
+    Ok(json!({
+        "session_id": ctx.state.session_id,
+        "pid": std::process::id(),
+        "blender_version": ctx.engine.version(),
+        "uptime_s": (ctx.state.started_at.elapsed().as_secs_f64() * 1000.0).round() / 1000.0,
+        "command_count": ctx.state.command_count,
+        "registered_commands": ctx.registered_commands.len(),
+        "commands": ctx.registered_commands,
+        "dirty": ctx.state.dirty,
+        "filepath": ctx.state.filepath,
+        "current_branch": ctx.state.current_branch,
+        "current_snapshot": ctx.state.current_snapshot,
+        "snapshots_count": ctx.state.snapshots.len(),
+    }))
+}
+
+fn handle_reset(ctx: &mut CommandContext<'_>, params: &Value) -> Result<Value, CommandError> {
+    let w = params.get("width").and_then(|v| v.as_i64()).unwrap_or(1920) as i32;
+    let h = params.get("height").and_then(|v| v.as_i64()).unwrap_or(1080) as i32;
+    let samples = params.get("samples").and_then(|v| v.as_i64()).unwrap_or(16) as i32;
+    let fps = params.get("fps").and_then(|v| v.as_i64()).unwrap_or(24) as i32;
+    ctx.engine.file_reset(w, h, samples, fps).map_err(map_shim_err)?;
+    if params.get("clear_snapshots").and_then(|v| v.as_bool()).unwrap_or(false) {
+        ctx.state.clear_snapshots();
+    }
+    ctx.state.filepath.clear();
+    ctx.state.dirty = false;
+    Ok(json!({
+        "objects": 0,
+        "engine": "BLENDER_EEVEE",
+        "resolution": [w, h, 100],
+        "fps": fps,
+    }))
+}
+
+fn handle_open(ctx: &mut CommandContext<'_>, params: &Value) -> Result<Value, CommandError> {
+    let path = params.get("path").and_then(|v| v.as_str()).unwrap_or("");
+    let allow_scripts = params.get("allow_scripts").and_then(|v| v.as_bool()).unwrap_or(false);
+    let objects = ctx.engine.file_open(Path::new(path), allow_scripts).map_err(map_shim_err)?;
+    ctx.state.filepath = path.to_string();
+    ctx.state.dirty = false;
+    Ok(json!({"path": path, "objects": objects}))
+}
+
+fn handle_save(ctx: &mut CommandContext<'_>, params: &Value) -> Result<Value, CommandError> {
+    let path = params.get("path").and_then(|v| v.as_str()).unwrap_or("");
+    let copy = params.get("copy").and_then(|v| v.as_bool()).unwrap_or(false);
+    let compress = params.get("compress").and_then(|v| v.as_bool()).unwrap_or(false);
+    if let Some(parent) = Path::new(path).parent() {
+        let _ = std::fs::create_dir_all(parent);
+    }
+    let bytes = ctx.engine.file_save(Path::new(path), copy, compress).map_err(map_shim_err)?;
+    if !copy {
+        ctx.state.filepath = path.to_string();
+        ctx.state.dirty = false;
+    }
+    Ok(json!({"path": path, "bytes": bytes}))
+}
+
+fn handle_shutdown(ctx: &mut CommandContext<'_>, _params: &Value) -> Result<Value, CommandError> {
+    ctx.state.shutdown_requested = true;
+    Ok(json!({"bye": true, "session_id": ctx.state.session_id}))
+}
+
+pub fn register(reg: &mut HandlerRegistry) {
+    reg.register("session.ping", handle_ping);
+    reg.register("session.info", handle_info);
+    reg.register("session.reset", handle_reset);
+    reg.register("session.open", handle_open);
+    reg.register("session.save", handle_save);
+    reg.register("session.shutdown", handle_shutdown);
+}

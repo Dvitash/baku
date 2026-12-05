@@ -1,0 +1,53 @@
+pub mod session;
+pub mod snapshot;
+pub mod scene;
+pub mod objects;
+pub mod mesh;
+pub mod material;
+pub mod nodegraph;
+pub mod geonodes;
+pub mod compositor;
+pub mod modifier;
+pub mod constraint;
+pub mod camera_light_world;
+pub mod rig;
+pub mod anim;
+pub mod render;
+pub mod bake;
+pub mod asset;
+pub mod schema;
+pub mod python;
+pub mod addon;
+pub mod escape;
+pub mod config;
+pub mod jobs;
+pub mod pool;
+
+use crate::HandlerRegistry;
+
+pub fn register_all(reg: &mut HandlerRegistry) {
+    session::register(reg);
+    snapshot::register(reg);
+    scene::register(reg);
+    objects::register(reg);
+    mesh::register(reg);
+    material::register(reg);
+    nodegraph::register(reg);
+    geonodes::register(reg);
+    compositor::register(reg);
+    modifier::register(reg);
+    constraint::register(reg);
+    camera_light_world::register(reg);
+    rig::register(reg);
+    anim::register(reg);
+    render::register(reg);
+    bake::register(reg);
+    asset::register(reg);
+    schema::register(reg);
+    python::register(reg);
+    addon::register(reg);
+    escape::register(reg);
+    config::register(reg);
+    jobs::register(reg);
+    pool::register(reg);
+}
