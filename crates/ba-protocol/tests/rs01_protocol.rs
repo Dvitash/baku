@@ -211,6 +211,22 @@ fn config_json_roundtrip_defaults_and_env_overrides() {
         })
         .unwrap();
     assert_eq!(config.default_engine, "BLENDER_EEVEE_NEXT");
+    // Deprecated BA_INIT_GPU alias still maps to gpu when BLENDER_AGENT_GPU is unset.
+    let mut legacy_gpu_cfg = BaConfig::default();
+    legacy_gpu_cfg
+        .apply_env_overrides_with(|name| (name == "BA_INIT_GPU").then(|| "1".to_string()))
+        .unwrap();
+    assert!(legacy_gpu_cfg.gpu);
+    // Canonical BLENDER_AGENT_GPU takes precedence over deprecated BA_INIT_GPU.
+    let mut prec_cfg = BaConfig::default();
+    prec_cfg
+        .apply_env_overrides_with(|name| match name {
+            "BLENDER_AGENT_GPU" => Some("0".to_string()),
+            "BA_INIT_GPU" => Some("1".to_string()),
+            _ => None,
+        })
+        .unwrap();
+    assert!(!prec_cfg.gpu);
     assert_eq!(config.cycles_device, "OPTIX");
     assert_eq!(config.pool_size, 8);
     assert!(config.prewarm_shaders);

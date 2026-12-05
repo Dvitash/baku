@@ -394,10 +394,23 @@ fn parse_timeout(raw: &str) -> Result<u64, CliError> {
 }
 
 fn env_timeout_ms() -> u64 {
-    std::env::var("BA_TIMEOUT_MS")
+    let parse_pos = |s: String| s.trim().parse::<u64>().ok().filter(|v| *v > 0);
+    std::env::var("BLENDER_AGENT_TIMEOUT_MS")
         .ok()
-        .and_then(|v| v.trim().parse::<u64>().ok())
-        .filter(|v| *v > 0)
+        .and_then(parse_pos)
+        .or_else(|| {
+            std::env::var("BLENDER_AGENT_DEFAULT_TIMEOUT_MS")
+                .ok()
+                .and_then(parse_pos)
+        })
+        .or_else(|| {
+            let legacy = std::env::var("BA_TIMEOUT_MS").ok()?;
+            let val = parse_pos(legacy)?;
+            eprintln!(
+                "[ba] warning: BA_TIMEOUT_MS is deprecated; use BLENDER_AGENT_TIMEOUT_MS instead"
+            );
+            Some(val)
+        })
         .unwrap_or(DEFAULT_TIMEOUT_MS)
 }
 

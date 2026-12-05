@@ -104,7 +104,25 @@ pub struct SessionStatus {
     pub idle_timeout_secs: Option<u64>,
 }
 
-/// How to launch ba-daemon. Defaults are resolved from BA_DAEMON_BIN, the
+fn env_boot_timeout() -> Option<Duration> {
+    let raw = std::env::var("BLENDER_AGENT_BOOT_TIMEOUT_MS")
+        .ok()
+        .filter(|s| !s.trim().is_empty())
+        .or_else(|| {
+            let legacy = std::env::var("BA_DAEMON_BOOT_TIMEOUT_MS")
+                .ok()
+                .filter(|s| !s.trim().is_empty())?;
+            eprintln!("[ba-supervisor] warning: BA_DAEMON_BOOT_TIMEOUT_MS is deprecated; use BLENDER_AGENT_BOOT_TIMEOUT_MS instead");
+            Some(legacy)
+        })?;
+    raw.trim()
+        .parse::<u64>()
+        .ok()
+        .filter(|ms| *ms > 0)
+        .map(Duration::from_millis)
+}
+
+/// How to launch ba-daemon. Defaults are resolved from BLENDER_AGENT_DAEMON_BIN, the
 /// sibling of the current executable and PATH. Embedders/tests may replace it.
 #[derive(Debug, Clone, Default)]
 pub struct DaemonLauncher {
@@ -246,6 +264,8 @@ impl SessionManager {
     fn assemble(runtime_dir: Option<PathBuf>, config: BaConfig) -> Self {
         let runtime_root = resolve_runtime_root(runtime_dir.as_deref());
         let shader_cache = ShaderCache::resolve(&config);
+        let init_gpu = config.gpu;
+        let boot_timeout = env_boot_timeout().unwrap_or(DEFAULT_BOOT_TIMEOUT);
         Self {
             sessions_dir: runtime_root.join("sessions"),
             sockets_dir: runtime_root.join("sockets"),
@@ -253,10 +273,10 @@ impl SessionManager {
             locks_dir: runtime_root.join("locks"),
             runtime_root,
             config,
-            boot_timeout: DEFAULT_BOOT_TIMEOUT,
+            boot_timeout,
             call_timeout: DEFAULT_CALL_TIMEOUT,
             daemon: DaemonLauncher::default(),
-            init_gpu: false,
+            init_gpu,
             init_error: None,
             shader_cache,
             snapshots: Arc::new(Mutex::new(HashMap::new())),
@@ -540,7 +560,12 @@ impl SessionManager {
             }
             return Err(SupervisorError::DaemonNotFound { searched });
         }
-        if let Some(value) = std::env::var_os("BA_DAEMON_BIN") {
+        let env_daemon = std::env::var_os("BLENDER_AGENT_DAEMON_BIN").or_else(|| {
+            let legacy = std::env::var_os("BA_DAEMON_BIN")?;
+            eprintln!("[ba-supervisor] warning: BA_DAEMON_BIN is deprecated; use BLENDER_AGENT_DAEMON_BIN instead");
+            Some(legacy)
+        });
+        if let Some(value) = env_daemon {
             let program = PathBuf::from(value);
             searched.push(program.display().to_string());
             if is_executable(&program) {
@@ -581,7 +606,7 @@ impl SessionManager {
     ///             [--idle-timeout SECS] [--prewarm] [--init-gpu]
     ///
     /// env: BLENDER_AGENT_TOKEN, XDG_CACHE_HOME (one shared shader cache),
-    /// BLENDER_AGENT_RUNTIME_DIR, BA_IDLE_SHUTDOWN_SECS, BA_SESSION_ID.
+    /// BLENDER_AGENT_RUNTIME_DIR, BLENDER_AGENT_GPU, BLENDER_AGENT_IDLE_SHUTDOWN_SECS, BLENDER_AGENT_SESSION.
     ///
     /// The daemon must bind PATH with mode 0600, answer session.ping with
     /// pong/session_id, implement session.info/session.shutdown, and use the
@@ -639,17 +664,18 @@ impl SessionManager {
             command.arg("--prewarm");
         }
         if self.init_gpu {
-            command.arg("--init-gpu");
+            command.arg("--gpu");
         }
         command
             .env("BLENDER_AGENT_TOKEN", token)
+            .env("BLENDER_AGENT_GPU", if self.init_gpu { "1" } else { "0" })
             .env("XDG_CACHE_HOME", &self.shader_cache.root)
             .env("BLENDER_AGENT_RUNTIME_DIR", &self.runtime_root)
             .env(
-                "BA_IDLE_SHUTDOWN_SECS",
+                "BLENDER_AGENT_IDLE_SHUTDOWN_SECS",
                 self.config.idle_shutdown_secs.to_string(),
             )
-            .env("BA_SESSION_ID", session_id);
+            .env("BLENDER_AGENT_SESSION", session_id);
         for (key, value) in &self.daemon.env {
             command.env(key, value);
         }

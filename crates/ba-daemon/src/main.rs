@@ -50,6 +50,9 @@ fn main() {
     };
     if let Ok(raw) = std::env::var("BLENDER_AGENT_GPU") {
         opts.gpu = parse_bool(&raw);
+    } else if let Ok(raw) = std::env::var("BA_INIT_GPU") {
+        eprintln!("[ba-daemon] warning: BA_INIT_GPU is deprecated; use BLENDER_AGENT_GPU instead");
+        opts.gpu = parse_bool(&raw);
     }
     if let Ok(raw) = std::env::var("BLENDER_AGENT_IDLE_SHUTDOWN_SECS")
         && let Ok(secs) = raw.trim().parse::<u64>()

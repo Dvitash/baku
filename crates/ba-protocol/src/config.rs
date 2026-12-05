@@ -238,6 +238,11 @@ impl BaConfig {
     {
         if let Some(value) = clean(&mut get, "BLENDER_AGENT_GPU") {
             self.gpu = parse_bool("BLENDER_AGENT_GPU", &value)?;
+        } else if let Some(value) = clean(&mut get, "BA_INIT_GPU") {
+            eprintln!(
+                "[blender-agent] warning: BA_INIT_GPU is deprecated; use BLENDER_AGENT_GPU instead"
+            );
+            self.gpu = parse_bool("BA_INIT_GPU", &value)?;
         }
         if let Some(value) = clean(&mut get, "BLENDER_AGENT_DEFAULT_ENGINE") {
             self.default_engine = require_non_empty("BLENDER_AGENT_DEFAULT_ENGINE", value)?;

@@ -52,11 +52,11 @@ fn fake_daemon_entry() {
             "idle_timeout": idle,
             "xdg_cache_home": std::env::var("XDG_CACHE_HOME").ok(),
             "runtime_dir": std::env::var("BLENDER_AGENT_RUNTIME_DIR").ok(),
-            "idle_env": std::env::var("BA_IDLE_SHUTDOWN_SECS").ok(),
+            "idle_env": std::env::var("BLENDER_AGENT_IDLE_SHUTDOWN_SECS").ok(),
             "token_env": std::env::var("BLENDER_AGENT_TOKEN").ok(),
-            "session_env": std::env::var("BA_SESSION_ID").ok(),
-            "pool_gpu": std::env::var("BA_POOL_GPU").ok(),
-            "max_vram_mb": std::env::var("BA_MAX_VRAM_MB").ok(),
+            "session_env": std::env::var("BLENDER_AGENT_SESSION").ok(),
+            "pool_gpu": std::env::var("BLENDER_AGENT_GPU").ok(),
+            "max_vram_mb": std::env::var("BLENDER_AGENT_MAX_VRAM_MB").ok(),
         });
         let _ = fs::write(path, serde_json::to_vec_pretty(&payload).unwrap());
     }
@@ -938,7 +938,7 @@ fn missing_daemon_reports_actionable_error() {
         }
         other => panic!("unexpected error: {other}"),
     }
-    assert!(error.hint().contains("BA_DAEMON_BIN"));
+    assert!(error.hint().contains("BLENDER_AGENT_DAEMON_BIN"));
     assert!(!manager.record_path("nodmn").unwrap().exists());
 }
 

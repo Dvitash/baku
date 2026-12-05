@@ -38,11 +38,17 @@ pub fn help(globals: &Globals) -> i32 {
     text.push_str("  --no-start          never auto-start a daemon\n");
     text.push_str("  -h, --help          show this help; --version prints the version\n\n");
     text.push_str("Environment:\n");
-    text.push_str("  BA_DAEMON_BIN             daemon binary to spawn (default: sibling of ba)\n");
-    text.push_str("  BA_DAEMON_BOOT_TIMEOUT_MS daemon readiness budget (default 60000)\n");
+    text.push_str("  BLENDER_AGENT_GPU=1              spawn the daemon with a GPU backend (default: 0 / no GPU)\n");
     text.push_str(
-        "  BA_INIT_GPU=1             spawn the daemon with a GPU backend (default: no GPU)\n\n",
+        "  BLENDER_AGENT_DAEMON_BIN         daemon binary to spawn (default: sibling of ba)\n",
     );
+    text.push_str(
+        "  BLENDER_AGENT_BOOT_TIMEOUT_MS    daemon readiness budget in ms (default: 60000)\n",
+    );
+    text.push_str(
+        "  BLENDER_AGENT_TIMEOUT_MS         default CLI request timeout in ms (default: 600000)\n",
+    );
+    text.push_str("  BLENDER_AGENT_CONFIG             config file path override\n\n");
     text.push_str("Examples:\n");
     text.push_str("  ba session.ping\n");
     text.push_str("  ba --session hero session.reset --width 320 --height 180\n");
@@ -269,7 +275,14 @@ pub fn docs(globals: &Globals, args: &[String]) -> i32 {
         return 0;
     }
     let path = target
-        .or_else(|| std::env::var_os("BA_DOCS_PATH").map(PathBuf::from))
+        .or_else(|| std::env::var_os("BLENDER_AGENT_DOCS_PATH").map(PathBuf::from))
+        .or_else(|| {
+            let legacy = std::env::var_os("BA_DOCS_PATH")?;
+            eprintln!(
+                "[ba] warning: BA_DOCS_PATH is deprecated; use BLENDER_AGENT_DOCS_PATH instead"
+            );
+            Some(PathBuf::from(legacy))
+        })
         .unwrap_or_else(default_docs_path);
 
     if check {

@@ -56,7 +56,7 @@ impl SupervisorError {
             Self::Io { .. } => "Check that the runtime directory exists and is writable (0700).",
             Self::Remote(_) => "The daemon rejected the command; inspect the error details.",
             Self::DaemonNotFound { .. } => {
-                "Build the workspace (cargo build -p ba-daemon) or set BA_DAEMON_BIN to the ba-daemon binary."
+                "Build the workspace (cargo build -p ba-daemon) or set BLENDER_AGENT_DAEMON_BIN to the ba-daemon binary."
             }
             Self::DaemonExited { .. } => {
                 "Read the daemon log tail; usually a missing libblender_agent.so or an early Blender init failure."

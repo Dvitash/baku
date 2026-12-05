@@ -513,22 +513,21 @@ impl WorkerPool {
 }
 
 /// Tell each spawned worker whether it may touch the GPU and what VRAM budget
-/// the caller allows. RS-15's daemon should honour BA_POOL_GPU=0 by refusing
-/// render/prewarm commands and never calling ba_init_gpu.
+/// the caller allows.
 fn apply_gpu_env(manager: &mut SessionManager, gpu: bool, max_vram_mb: Option<u64>) {
     manager
         .daemon
         .env
-        .retain(|(key, _)| key != "BA_POOL_GPU" && key != "BA_MAX_VRAM_MB");
+        .retain(|(key, _)| key != "BLENDER_AGENT_GPU" && key != "BLENDER_AGENT_MAX_VRAM_MB");
     manager.daemon.env.push((
-        "BA_POOL_GPU".into(),
+        "BLENDER_AGENT_GPU".into(),
         if gpu { "1".into() } else { "0".into() },
     ));
     if let Some(max) = max_vram_mb {
         manager
             .daemon
             .env
-            .push(("BA_MAX_VRAM_MB".into(), max.to_string().into()));
+            .push(("BLENDER_AGENT_MAX_VRAM_MB".into(), max.to_string().into()));
     }
 }
 
