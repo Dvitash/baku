@@ -1,0 +1,1093 @@
+//! Measurement runners for the toy scene, the production `clay.blend` scene,
+//! init probes, and optional Cycles checks.
+//!
+//! Every timing is a median of `repeat` runs unless the metric name says
+//! otherwise. Previews are rendered twice and the warm (second) call is reported;
+//! the first call's cost is attached as a note. Renders use the same preview
+//! modes the agent-facing commands use: Workbench, EEVEE with `simplify_subdiv
+//! = 0`, and full-fidelity EEVEE.
+
+use crate::report::{Comparison, Metric, Report, round3};
+use crate::scene;
+use ba_imaging::compute_image_stats;
+use ba_protocol::{Request, Response, read_frame, write_frame};
+use blender_sys::BlenderEngine;
+use serde_json::{Value, json};
+use std::ffi::c_void;
+use std::os::unix::net::UnixStream;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::time::Instant;
+
+pub const EEVEE: &str = "BLENDER_EEVEE";
+pub const WORKBENCH: &str = "BLENDER_WORKBENCH";
+pub const CYCLES: &str = "CYCLES";
+
+const PREVIEW_W: i32 = 320;
+const PREVIEW_H: i32 = 180;
+const PREVIEW_SAMPLES: i32 = 4;
+const TOY_ANIM_FRAMES: i32 = 16;
+const CLAY_ANIM_FRAMES: i32 = 16;
+
+/// Init a fresh process (only used by the `--init-probe` child mode) and report
+/// how long `ba_init` took. Blender may only be initialized once per process,
+/// which is why the parent runs each probe in a child process.
+pub fn probe_init(gpu: bool) -> Result<Value, String> {
+    let t = Instant::now();
+    let eng = BlenderEngine::init_default(gpu).map_err(|e| e.to_string())?;
+    let init_ms = elapsed_ms(t);
+    let version = eng.version();
+    let gpu_info = eng
+        .gpu_info_json()
+        .ok()
+        .and_then(|s| serde_json::from_str::<Value>(&s).ok())
+        .unwrap_or(Value::Null);
+    drop(eng);
+    Ok(json!({
+        "init_ms": round3(init_ms),
+        "init_gpu": gpu,
+        "blender_version": version,
+        "gpu": gpu_info,
+    }))
+}
+
+pub fn measure_toy(
+    eng: &BlenderEngine,
+    out_dir: &Path,
+    repeat: usize,
+    gpu: bool,
+    report: &mut Report,
+) {
+    let build = match scene::build_toy_scene(eng) {
+        Ok(b) => b,
+        Err(e) => {
+            report.add(Metric::skipped(
+                "toy",
+                "build",
+                format!("toy scene build failed: {e}"),
+            ));
+            return;
+        }
+    };
+    report.add(Metric::ms("toy", "file_reset", round3(build.reset_ms)).at_most(30.0));
+    report.add(Metric::ms(
+        "toy",
+        "build_24_objects",
+        round3(build.build_ms),
+    ));
+    report.add(
+        Metric::ms(
+            "toy",
+            "object_create_upload_transform",
+            round3(build.per_object_ms),
+        )
+        .with_note("object_create + mesh_upload + transform, per object"),
+    );
+    report.add(Metric::ms(
+        "toy",
+        "camera_lights_setup",
+        round3(build.setup_ms),
+    ));
+    report.add(Metric::count("toy", "objects", build.object_count as f64));
+    for note in &build.notes {
+        report.note(format!("toy: {note}"));
+    }
+
+    // Custom property hot path (the CTRL_* jaw/eye controls agents drive).
+    let prop_runs = (repeat.max(5) * 20).max(50);
+    let mut prop_us = Vec::with_capacity(prop_runs);
+    for i in 0..prop_runs {
+        let value = (i % 100) as f64 / 100.0;
+        let t = Instant::now();
+        if let Err(e) = eng.custom_prop_set_f64("CTRL_Toy", "jaw_open", value) {
+            report.add(Metric::skipped("toy", "custom_prop_set", e.to_string()));
+            return;
+        }
+        prop_us.push(t.elapsed().as_secs_f64() * 1_000_000.0);
+    }
+    report.add(Metric::us("toy", "custom_prop_set", round3(median(prop_us))).at_most(1.0));
+
+    match median_ms(repeat, || eng.depsgraph_update().map(|_| ())) {
+        Ok(ms) => report.add(Metric::ms("toy", "depsgraph_update", round3(ms)).at_most(1.0)),
+        Err(e) => report.add(Metric::skipped("toy", "depsgraph_update", e)),
+    }
+
+    let mut inspect_bytes = 0usize;
+    match median_ms(repeat, || {
+        eng.scene_inspect_json().map(|s| {
+            inspect_bytes = s.len();
+        })
+    }) {
+        Ok(ms) => {
+            report.add(Metric::ms("toy", "scene_inspect", round3(ms)).at_most(0.5));
+            report.add(Metric::bytes(
+                "toy",
+                "scene_inspect_bytes",
+                inspect_bytes as f64,
+            ));
+        }
+        Err(e) => report.add(Metric::skipped("toy", "scene_inspect", e)),
+    }
+
+    let mut digest_bytes = 0usize;
+    match median_ms(repeat, || {
+        eng.scene_state_digest_json().map(|s| {
+            digest_bytes = s.len();
+        })
+    }) {
+        Ok(ms) => report.add(
+            Metric::ms("toy", "state_digest", round3(ms))
+                .with_note("C++ state digest consumed by pure-Rust snapshot.diff"),
+        ),
+        Err(e) => report.add(Metric::skipped("toy", "state_digest", e)),
+    }
+    if digest_bytes > 0 {
+        report.add(Metric::bytes(
+            "toy",
+            "state_digest_bytes",
+            digest_bytes as f64,
+        ));
+    }
+
+    measure_diff_input(eng, "toy", "CTRL_Toy", "jaw_open", 2.0, repeat, report);
+    measure_snapshots(eng, out_dir, "toy", report);
+
+    if gpu {
+        if warm_up(eng, out_dir, report, "toy") {
+            measure_previews(eng, out_dir, "toy", report);
+            measure_animation(eng, out_dir, "toy", TOY_ANIM_FRAMES, report);
+            measure_contact_sheets(eng, out_dir, "toy", report);
+        }
+    } else {
+        report.add(Metric::skipped(
+            "toy",
+            "gpu_renders",
+            "GPU benchmarks disabled (default); pass --gpu when the GPU is free",
+        ));
+    }
+}
+
+pub fn measure_clay(
+    eng: &BlenderEngine,
+    clay: &Path,
+    out_dir: &Path,
+    repeat: usize,
+    gpu: bool,
+    heavy: bool,
+    report: &mut Report,
+) {
+    let t = Instant::now();
+    let first_open = eng.file_open(clay, false);
+    let first_open_ms = elapsed_ms(t);
+    let mut count = match first_open {
+        Ok(count) => count,
+        Err(e) => {
+            report.add(Metric::skipped(
+                "clay",
+                "open_clay",
+                format!("could not open {}: {e}", clay.display()),
+            ));
+            return;
+        }
+    };
+    // A warm daemon opens production scenes from page cache; report the first
+    // open separately and the median of repeat warm opens against the target.
+    let mut open_samples = vec![first_open_ms];
+    for _ in 1..repeat.max(2) {
+        let t = Instant::now();
+        match eng.file_open(clay, false) {
+            Ok(n) => {
+                count = n;
+                open_samples.push(elapsed_ms(t));
+            }
+            Err(e) => {
+                report.note(format!("warm reopen failed: {e}"));
+                break;
+            }
+        }
+    }
+    report.add(
+        Metric::ms("clay", "open_clay", round3(median(open_samples.clone())))
+            .at_most(25.0)
+            .with_note(format!(
+                "warm median of {} opens; first open {:.1} ms (page-cache dependent)",
+                open_samples.len(),
+                first_open_ms
+            )),
+    );
+    report.add(Metric::ms("clay", "open_clay_first", round3(first_open_ms)));
+    report.add(Metric::count("clay", "objects", count as f64).with_note(
+        "REWRITE.md baseline scene: 122 objects, 58 materials, 210 modifiers, 78 drivers",
+    ));
+    if count != 122 {
+        report.note(format!(
+            "clay object count was {count}, expected 122 (scene changed?)"
+        ));
+    }
+
+    let mut prop_us = Vec::with_capacity(200);
+    let mut prop_error = None;
+    for i in 0..200 {
+        let value = (i % 100) as f64 / 100.0;
+        let t = Instant::now();
+        match eng.custom_prop_set_f64("CTRL_worker", "jaw_open", value) {
+            Ok(()) => prop_us.push(t.elapsed().as_secs_f64() * 1_000_000.0),
+            Err(e) => {
+                prop_error = Some(e.to_string());
+                break;
+            }
+        }
+    }
+    match prop_error {
+        None if !prop_us.is_empty() => {
+            report.add(Metric::us("clay", "custom_prop_set", round3(median(prop_us))).at_most(1.0))
+        }
+        _ => report.add(Metric::skipped(
+            "clay",
+            "custom_prop_set",
+            prop_error.unwrap_or_else(|| "CTRL_worker.jaw_open not found".into()),
+        )),
+    }
+
+    match median_ms(repeat, || eng.depsgraph_update().map(|_| ())) {
+        Ok(ms) => report.add(Metric::ms("clay", "depsgraph_update", round3(ms)).at_most(1.0)),
+        Err(e) => report.add(Metric::skipped("clay", "depsgraph_update", e)),
+    }
+
+    let mut inspect_bytes = 0usize;
+    match median_ms(repeat, || {
+        eng.scene_inspect_json().map(|s| {
+            inspect_bytes = s.len();
+        })
+    }) {
+        Ok(ms) => {
+            report.add(Metric::ms("clay", "scene_inspect", round3(ms)).at_most(0.5));
+            report.add(Metric::bytes(
+                "clay",
+                "scene_inspect_bytes",
+                inspect_bytes as f64,
+            ));
+        }
+        Err(e) => report.add(Metric::skipped("clay", "scene_inspect", e)),
+    }
+
+    let mut digest_bytes = 0usize;
+    match median_ms(repeat, || {
+        eng.scene_state_digest_json().map(|s| {
+            digest_bytes = s.len();
+        })
+    }) {
+        Ok(ms) => report.add(
+            Metric::ms("clay", "state_digest", round3(ms))
+                .at_most(2.0)
+                .with_note("snapshot.diff input (drivers, layered fcurves, materials)"),
+        ),
+        Err(e) => report.add(Metric::skipped("clay", "state_digest", e)),
+    }
+    if digest_bytes > 0 {
+        report.add(Metric::bytes(
+            "clay",
+            "state_digest_bytes",
+            digest_bytes as f64,
+        ));
+    }
+
+    measure_diff_input(eng, "clay", "CTRL_worker", "jaw_open", 2.0, repeat, report);
+    measure_snapshots(eng, out_dir, "clay", report);
+
+    if !gpu {
+        report.add(Metric::skipped(
+            "clay",
+            "gpu_renders",
+            "GPU benchmarks disabled (default); pass --gpu when the GPU is free",
+        ));
+        return;
+    }
+
+    if warm_up(eng, out_dir, report, "clay") {
+        measure_previews(eng, out_dir, "clay", report);
+        measure_animation(eng, out_dir, "clay", CLAY_ANIM_FRAMES, report);
+        measure_contact_sheets(eng, out_dir, "clay", report);
+        if heavy {
+            measure_heavy_sequence(eng, out_dir, report);
+        } else {
+            report.add(Metric::skipped(
+                "clay",
+                "anim_16f_1080p_12spp",
+                "pass --heavy to render the 16-frame 1080p 12spp sequence",
+            ));
+        }
+    }
+}
+
+pub fn measure_cycles(eng: &BlenderEngine, out_dir: &Path, report: &mut Report) {
+    for device in ["OPTIX", "CUDA"] {
+        let device_json = match eng.cycles_set_device(device) {
+            Ok(v) => v,
+            Err(e) => {
+                report.add(Metric::skipped(
+                    "cycles",
+                    if device == "OPTIX" {
+                        "optix_render"
+                    } else {
+                        "cuda_render"
+                    },
+                    format!("{device} device setup failed: {e}"),
+                ));
+                continue;
+            }
+        };
+        let path = out_dir.join(format!("cycles_{}.png", device.to_ascii_lowercase()));
+        match eng.render_frame(
+            path.to_str().unwrap_or("cycles.png"),
+            Some(CYCLES),
+            Some(1),
+            PREVIEW_W,
+            PREVIEW_H,
+            8,
+            0,
+        ) {
+            Ok(result) => {
+                let stats = compute_image_stats(&path)
+                    .map(|s| format!("mean_luma={:.3} is_blank={}", s.mean_luma, s.is_blank))
+                    .unwrap_or_else(|e| format!("stats unavailable: {e}"));
+                report.add(
+                    Metric::ms(
+                        "cycles",
+                        if device == "OPTIX" {
+                            "optix_render"
+                        } else {
+                            "cuda_render"
+                        },
+                        round3(result.render_ms),
+                    )
+                    .with_note(format!(
+                        "{}; device={}",
+                        stats,
+                        summarize_device(&device_json)
+                    )),
+                );
+                if result.bytes == 0 {
+                    report.note(format!("cycles {device}: render produced no PNG bytes"));
+                }
+            }
+            Err(e) => report.add(Metric::skipped(
+                "cycles",
+                if device == "OPTIX" {
+                    "optix_render"
+                } else {
+                    "cuda_render"
+                },
+                format!("{device} render failed: {e}"),
+            )),
+        }
+    }
+}
+
+/// CPU-only transport cost: a full JSON request/response round trip over a Unix
+/// socket, exactly the framing the `ba` CLI and `ba-daemon` use. Process
+/// startup is measured by the RS-16 CLI tests.
+pub fn measure_ipc(repeat: usize, report: &mut Report) {
+    let iterations = (repeat.max(5) * 20).max(100);
+    let request = Request {
+        id: Some("bench".into()),
+        cmd: "scene.inspect".into(),
+        params: json!({"limit": 20, "include_bounds": true}),
+        token: None,
+    };
+    let small = Response::ok(
+        Some("bench".into()),
+        json!({"objects": 30, "truncated": false}),
+        0.05,
+    );
+    match ipc_samples(&request, &small, iterations) {
+        Ok(samples) => report.add(
+            Metric::us("ipc", "cli_daemon_round_trip", round3(median(samples)))
+                .at_most(1500.0)
+                .with_note(format!(
+                    "{iterations} length-prefixed request/response frames over a Unix socketpair"
+                )),
+        ),
+        Err(e) => report.add(Metric::skipped("ipc", "cli_daemon_round_trip", e)),
+    }
+
+    // ~22 KB response: the measured size of scene.inspect on clay.blend.
+    let objects: Vec<Value> = (0..122)
+        .map(|i| {
+            json!({
+                "name": format!("Obj_{i:03}"),
+                "type": "MESH",
+                "loc": [i as f64 * 0.01, 0.0, 0.5],
+                "rot": [0.0, 0.0, 0.0],
+                "scale": [1.0, 1.0, 1.0],
+                "parent": Value::Null,
+                "materials": ["Clay", "Detail"],
+                "modifiers": ["SUBSURF", "DISPLACE"],
+                "custom_props": {"jaw_open": 0.5},
+                "bounds": [-1.0, -1.0, -1.0, 1.0, 1.0, 1.0]
+            })
+        })
+        .collect();
+    let large = Response::ok(
+        Some("bench".into()),
+        json!({"objects": objects, "materials": 58, "world": "haze"}),
+        0.25,
+    );
+    let bytes = serde_json::to_vec(&large).map(|v| v.len()).unwrap_or(0);
+    match ipc_samples(&request, &large, iterations.min(100)) {
+        Ok(samples) => report.add(
+            Metric::us("ipc", "cli_daemon_round_trip_22kb", round3(median(samples))).with_note(
+                format!(
+                    "122-object response, {} bytes; no target (the 1.5 ms target is for session.ping)",
+                    crate::report::format_bytes(bytes as f64)
+                ),
+            ),
+        ),
+        Err(e) => report.add(Metric::skipped("ipc", "cli_daemon_round_trip_22kb", e)),
+    }
+}
+
+fn ipc_samples(
+    request: &Request,
+    response: &Response,
+    iterations: usize,
+) -> Result<Vec<f64>, String> {
+    let (mut cli, mut daemon) = UnixStream::pair().map_err(|e| e.to_string())?;
+    let mut samples = Vec::with_capacity(iterations);
+    for _ in 0..iterations {
+        let t = Instant::now();
+        write_frame(&mut cli, request).map_err(|e| e.to_string())?;
+        let got: Option<Request> = read_frame(&mut daemon).map_err(|e| e.to_string())?;
+        if got.is_none() {
+            return Err("daemon read EOF mid-round-trip".into());
+        }
+        write_frame(&mut daemon, response).map_err(|e| e.to_string())?;
+        let got: Option<Response> = read_frame(&mut cli).map_err(|e| e.to_string())?;
+        if got.is_none() {
+            return Err("cli read EOF mid-round-trip".into());
+        }
+        samples.push(t.elapsed().as_secs_f64() * 1_000_000.0);
+    }
+    Ok(samples)
+}
+
+/// Parse two state digests and count differing leaves: the CPU cost model for
+/// snapshot.diff. The canonical diff (drivers, layered fcurves, materials) lives in
+/// ba-commands/src/diff.rs (RS-10); this measures the digest the diff consumes.
+fn measure_diff_input(
+    eng: &BlenderEngine,
+    scene_name: &'static str,
+    control: &str,
+    prop: &str,
+    target_ms: f64,
+    repeat: usize,
+    report: &mut Report,
+) {
+    let before = match eng.scene_state_digest_json() {
+        Ok(s) => s,
+        Err(e) => {
+            report.add(Metric::skipped(
+                scene_name,
+                "snapshot_diff_estimate",
+                format!("digest before change failed: {e}"),
+            ));
+            return;
+        }
+    };
+    let current = match eng.custom_prop_get_f64(control, prop) {
+        Ok(v) => v,
+        Err(e) => {
+            report.add(Metric::skipped(
+                scene_name,
+                "snapshot_diff_estimate",
+                format!("{control}.{prop} unavailable: {e}"),
+            ));
+            return;
+        }
+    };
+    let bumped = if current >= 0.5 { 0.1 } else { 0.9 };
+    if let Err(e) = eng.custom_prop_set_f64(control, prop, bumped) {
+        report.add(Metric::skipped(
+            scene_name,
+            "snapshot_diff_estimate",
+            format!("changing {control}.{prop} failed: {e}"),
+        ));
+        return;
+    }
+    let after = match eng.scene_state_digest_json() {
+        Ok(s) => s,
+        Err(e) => {
+            report.add(Metric::skipped(
+                scene_name,
+                "snapshot_diff_estimate",
+                format!("digest after change failed: {e}"),
+            ));
+            return;
+        }
+    };
+
+    let runs = repeat.max(1);
+    let mut samples = Vec::with_capacity(runs);
+    let mut changed = 0usize;
+    for _ in 0..runs {
+        let t = Instant::now();
+        let a: Value = match serde_json::from_str(&before) {
+            Ok(v) => v,
+            Err(e) => {
+                report.add(Metric::skipped(
+                    scene_name,
+                    "snapshot_diff_estimate",
+                    format!("digest parse failed: {e}"),
+                ));
+                return;
+            }
+        };
+        let b: Value = match serde_json::from_str(&after) {
+            Ok(v) => v,
+            Err(e) => {
+                report.add(Metric::skipped(
+                    scene_name,
+                    "snapshot_diff_estimate",
+                    format!("digest parse failed: {e}"),
+                ));
+                return;
+            }
+        };
+        changed = json_diff_leaves(&a, &b);
+        samples.push(elapsed_ms(t));
+    }
+    // Leave the scene as it was found so later measurements (renders) use the
+    // original control value.
+    let _ = eng.custom_prop_set_f64(control, prop, current);
+    report.add(
+        Metric::ms(
+            scene_name,
+            "snapshot_diff_estimate",
+            round3(median(samples)),
+        )
+        .at_most(target_ms)
+        .with_note(format!(
+            "parse + walk of two state digests; {changed} changed leaves; canonical diff in RS-10"
+        )),
+    );
+}
+
+/// Count differing leaves between two JSON values (objects by key, arrays by
+/// index, scalars by value).
+pub fn json_diff_leaves(a: &Value, b: &Value) -> usize {
+    match (a, b) {
+        (Value::Object(x), Value::Object(y)) => {
+            let mut changed = 0;
+            for (key, left) in x {
+                match y.get(key) {
+                    Some(right) => changed += json_diff_leaves(left, right),
+                    None => changed += 1,
+                }
+            }
+            changed + y.keys().filter(|k| !x.contains_key(*k)).count()
+        }
+        (Value::Array(x), Value::Array(y)) => {
+            let mut changed = 0;
+            for i in 0..x.len().max(y.len()) {
+                match (x.get(i), y.get(i)) {
+                    (Some(left), Some(right)) => changed += json_diff_leaves(left, right),
+                    _ => changed += 1,
+                }
+            }
+            changed
+        }
+        _ => usize::from(a != b),
+    }
+}
+
+fn summarize_device(raw: &str) -> String {
+    let mut s = raw.replace('\n', " ");
+    if s.len() > 120 {
+        s.truncate(120);
+        s.push_str("...");
+    }
+    s
+}
+
+fn measure_previews(
+    eng: &BlenderEngine,
+    out_dir: &Path,
+    scene_name: &'static str,
+    report: &mut Report,
+) {
+    let modes: [(&'static str, &'static str, i32, f64); 3] = [
+        ("preview_workbench", WORKBENCH, 0, 35.0),
+        ("preview_eevee_fast", EEVEE, 0, 300.0),
+        ("preview_eevee_full", EEVEE, -1, 1000.0),
+    ];
+    for (metric, engine, simplify, target) in modes {
+        let path = out_dir.join(format!("{scene_name}_{metric}.png"));
+        let mut runs = Vec::with_capacity(2);
+        let mut note = String::new();
+        let mut failed = None;
+        for _ in 0..2 {
+            match eng.render_frame(
+                path.to_str().unwrap_or("preview.png"),
+                Some(engine),
+                Some(1),
+                PREVIEW_W,
+                PREVIEW_H,
+                PREVIEW_SAMPLES,
+                simplify,
+            ) {
+                Ok(result) => {
+                    runs.push(result.render_ms);
+                    match compute_image_stats(&path) {
+                        Ok(stats) => {
+                            note = format!(
+                                "mean_luma={:.3} clipped={:.2}% is_blank={}",
+                                stats.mean_luma, stats.clipped_pct, stats.is_blank
+                            );
+                        }
+                        Err(e) => note = format!("stats unavailable: {e}"),
+                    }
+                }
+                Err(e) => {
+                    failed = Some(e.to_string());
+                    break;
+                }
+            }
+        }
+        match (failed, runs.as_slice()) {
+            (None, [first, warm, ..]) => {
+                report.add(
+                    Metric::ms(scene_name, metric, round3(*warm))
+                        .at_most(target)
+                        .with_note(format!("first={first:.1} ms; {note}")),
+                );
+            }
+            (None, [only]) => {
+                report.add(
+                    Metric::ms(scene_name, metric, round3(*only))
+                        .at_most(target)
+                        .with_note(note),
+                );
+            }
+            (Some(e), _) => report.add(Metric::skipped(
+                scene_name,
+                metric,
+                format!("{engine} preview failed: {e}"),
+            )),
+            _ => report.add(Metric::skipped(
+                scene_name,
+                metric,
+                "no render result returned",
+            )),
+        }
+    }
+}
+
+fn measure_animation(
+    eng: &BlenderEngine,
+    out_dir: &Path,
+    scene_name: &'static str,
+    frames: i32,
+    report: &mut Report,
+) {
+    let dir = out_dir.join(format!("{scene_name}_anim"));
+    if let Err(e) = std::fs::create_dir_all(&dir) {
+        report.add(Metric::skipped(
+            scene_name,
+            "anim_16f_320x180",
+            format!("mkdir {} failed: {e}", dir.display()),
+        ));
+        return;
+    }
+    let pattern = dir.join("f_####");
+    let counter = AtomicUsize::new(0);
+    let t = Instant::now();
+    let result = eng.render_anim(
+        pattern.to_str().unwrap_or("f_####"),
+        Some(EEVEE),
+        1,
+        frames * 2 - 1,
+        2,
+        PREVIEW_W,
+        PREVIEW_H,
+        PREVIEW_SAMPLES,
+        -1,
+        Some(count_progress),
+        &counter as *const AtomicUsize as *mut c_void,
+    );
+    let wall_ms = elapsed_ms(t);
+    match result {
+        Ok(anim) if anim.frames_rendered > 0 => {
+            let per_frame = anim.total_ms / anim.frames_rendered as f64;
+            report.add(
+                Metric::ms(scene_name, "anim_16f_320x180", round3(per_frame))
+                    .at_most(400.0)
+                    .with_note(format!(
+                        "{} frames via one RE_RenderAnim; total {:.1} ms, wall {:.1} ms",
+                        anim.frames_rendered, anim.total_ms, wall_ms
+                    )),
+            );
+            report.add(
+                Metric::count(
+                    scene_name,
+                    "anim_progress_events",
+                    counter.load(Ordering::Relaxed) as f64,
+                )
+                .target(anim.frames_rendered as f64, Comparison::AtLeast)
+                .with_note("per-frame progress callbacks delivered"),
+            );
+        }
+        Ok(anim) => report.add(Metric::skipped(
+            scene_name,
+            "anim_16f_320x180",
+            format!("render_anim rendered {} frames", anim.frames_rendered),
+        )),
+        Err(e) => report.add(Metric::skipped(
+            scene_name,
+            "anim_16f_320x180",
+            format!("render_anim failed: {e}"),
+        )),
+    }
+}
+
+fn measure_contact_sheets(
+    eng: &BlenderEngine,
+    out_dir: &Path,
+    scene_name: &'static str,
+    report: &mut Report,
+) {
+    // 6 tiles (frames 1,3,5,7,9,11) rendered through ONE RE_RenderAnim each.
+    // Compositing itself is ba-imaging's job (RS-02 target: < 25 ms).
+    for (metric, engine, simplify, target) in [
+        ("contact_sheet_6f_workbench", WORKBENCH, 0, 200.0),
+        ("contact_sheet_6f_eevee_fast", EEVEE, 0, 1600.0),
+        ("contact_sheet_6f_eevee_full", EEVEE, -1, 2500.0),
+    ] {
+        let dir = out_dir.join(format!("{scene_name}_{metric}"));
+        if let Err(e) = std::fs::create_dir_all(&dir) {
+            report.add(Metric::skipped(
+                scene_name,
+                metric,
+                format!("mkdir {} failed: {e}", dir.display()),
+            ));
+            continue;
+        }
+        let pattern = dir.join("f_####");
+        match eng.render_anim(
+            pattern.to_str().unwrap_or("f_####"),
+            Some(engine),
+            1,
+            11,
+            2,
+            PREVIEW_W,
+            PREVIEW_H,
+            PREVIEW_SAMPLES,
+            simplify,
+            None,
+            std::ptr::null_mut(),
+        ) {
+            Ok(anim) => report.add(
+                Metric::ms(scene_name, metric, round3(anim.total_ms))
+                    .at_most(target)
+                    .with_note(format!(
+                        "{} tiles, render only; add ba-imaging compositing (<25 ms)",
+                        anim.frames_rendered
+                    )),
+            ),
+            Err(e) => report.add(Metric::skipped(
+                scene_name,
+                metric,
+                format!("{engine} contact-sheet render failed: {e}"),
+            )),
+        }
+    }
+}
+
+fn measure_heavy_sequence(eng: &BlenderEngine, out_dir: &Path, report: &mut Report) {
+    let dir = out_dir.join("clay_anim_1080p");
+    if let Err(e) = std::fs::create_dir_all(&dir) {
+        report.add(Metric::skipped(
+            "clay",
+            "anim_16f_1080p_12spp",
+            format!("mkdir {} failed: {e}", dir.display()),
+        ));
+        return;
+    }
+    let pattern = dir.join("f_####");
+    match eng.render_anim(
+        pattern.to_str().unwrap_or("f_####"),
+        Some(EEVEE),
+        1,
+        31,
+        2,
+        1920,
+        1080,
+        12,
+        -1,
+        None,
+        std::ptr::null_mut(),
+    ) {
+        Ok(anim) if anim.frames_rendered > 0 => report.add(
+            Metric::ms(
+                "clay",
+                "anim_16f_1080p_12spp",
+                round3(anim.total_ms / anim.frames_rendered as f64),
+            )
+            .at_most(600.0)
+            .with_note(format!(
+                "{} frames via one RE_RenderAnim; total {:.0} ms",
+                anim.frames_rendered, anim.total_ms
+            )),
+        ),
+        Ok(anim) => report.add(Metric::skipped(
+            "clay",
+            "anim_16f_1080p_12spp",
+            format!("rendered {} frames", anim.frames_rendered),
+        )),
+        Err(e) => report.add(Metric::skipped(
+            "clay",
+            "anim_16f_1080p_12spp",
+            format!("render failed: {e}"),
+        )),
+    }
+}
+
+fn measure_snapshots(
+    eng: &BlenderEngine,
+    out_dir: &Path,
+    scene_name: &'static str,
+    report: &mut Report,
+) {
+    let dir = snapshot_dir(out_dir);
+    if let Err(e) = std::fs::create_dir_all(&dir) {
+        report.add(Metric::skipped(
+            scene_name,
+            "snapshot_save",
+            format!("snapshot dir {} unavailable: {e}", dir.display()),
+        ));
+        return;
+    }
+    let name = if scene_name == "clay" { "clay" } else { "toy" };
+    let path = dir.join(format!("{name}.blend"));
+
+    let t = Instant::now();
+    match eng.file_save(&path, true, false) {
+        Ok(bytes) => {
+            let save_ms = elapsed_ms(t);
+            report.add(
+                Metric::ms(scene_name, "snapshot_save", round3(save_ms)).with_note(format!(
+                    "{name}.blend via BLO_write_file (~/dev/shm), {} bytes",
+                    bytes
+                )),
+            );
+            let t = Instant::now();
+            match eng.file_open(&path, false) {
+                Ok(count) => report.add(
+                    Metric::ms(scene_name, "snapshot_restore", round3(elapsed_ms(t)))
+                        .with_note(format!("reopened snapshot with {count} objects")),
+                ),
+                Err(e) => report.add(Metric::skipped(
+                    scene_name,
+                    "snapshot_restore",
+                    format!("reopening snapshot failed: {e}"),
+                )),
+            }
+        }
+        Err(e) => report.add(Metric::skipped(
+            scene_name,
+            "snapshot_save",
+            format!("save to {} failed: {e}", path.display()),
+        )),
+    }
+
+    let _ = std::fs::remove_file(&path);
+    let _ = std::fs::remove_dir(&dir);
+}
+
+fn snapshot_dir(out_dir: &Path) -> PathBuf {
+    let shm = Path::new("/dev/shm");
+    if shm.is_dir() {
+        shm.join(format!("ba-bench-{}", std::process::id()))
+    } else {
+        out_dir.join("snapshots")
+    }
+}
+
+fn warm_up(
+    eng: &BlenderEngine,
+    out_dir: &Path,
+    report: &mut Report,
+    scene_name: &'static str,
+) -> bool {
+    let mut ok = true;
+    for engine in [WORKBENCH, EEVEE] {
+        let slug = if engine == WORKBENCH {
+            "workbench"
+        } else {
+            "eevee"
+        };
+        let path = out_dir.join(format!("{scene_name}_warm_{slug}.png"));
+        if let Err(e) = eng.render_frame(
+            path.to_str().unwrap_or("warm.png"),
+            Some(engine),
+            Some(1),
+            160,
+            90,
+            1,
+            0,
+        ) {
+            report.add(Metric::skipped(
+                scene_name,
+                if engine == WORKBENCH {
+                    "warmup_workbench"
+                } else {
+                    "warmup_eevee"
+                },
+                format!("{engine} warm-up failed: {e}"),
+            ));
+            ok = false;
+        }
+    }
+    ok
+}
+
+unsafe extern "C" fn count_progress(
+    _frame: i32,
+    _frames_done: i32,
+    _total_frames: i32,
+    _progress: f32,
+    user_data: *mut c_void,
+) {
+    if !user_data.is_null() {
+        let counter = unsafe { &*(user_data as *const AtomicUsize) };
+        counter.fetch_add(1, Ordering::Relaxed);
+    }
+}
+
+fn median_ms<F>(repeat: usize, mut f: F) -> Result<f64, String>
+where
+    F: FnMut() -> Result<(), blender_sys::ShimError>,
+{
+    let runs = repeat.max(1);
+    let mut samples = Vec::with_capacity(runs);
+    for _ in 0..runs {
+        let t = Instant::now();
+        f().map_err(|e| e.to_string())?;
+        samples.push(elapsed_ms(t));
+    }
+    Ok(median(samples))
+}
+
+pub fn median(mut samples: Vec<f64>) -> f64 {
+    if samples.is_empty() {
+        return 0.0;
+    }
+    samples.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
+    let mid = samples.len() / 2;
+    if samples.len() % 2 == 0 {
+        (samples[mid - 1] + samples[mid]) / 2.0
+    } else {
+        samples[mid]
+    }
+}
+
+fn elapsed_ms(t: Instant) -> f64 {
+    t.elapsed().as_secs_f64() * 1000.0
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn median_handles_odd_even_and_empty() {
+        assert_eq!(median(vec![]), 0.0);
+        assert_eq!(median(vec![3.0, 1.0, 2.0]), 2.0);
+        assert_eq!(median(vec![4.0, 1.0, 3.0, 2.0]), 2.5);
+    }
+
+    #[test]
+    fn progress_callback_counts_events() {
+        let counter = AtomicUsize::new(0);
+        unsafe {
+            count_progress(1, 1, 4, 0.25, &counter as *const AtomicUsize as *mut c_void);
+            count_progress(2, 2, 4, 0.5, &counter as *const AtomicUsize as *mut c_void);
+        }
+        assert_eq!(counter.load(Ordering::Relaxed), 2);
+        // A null user data pointer must be ignored, not crash.
+        unsafe { count_progress(3, 3, 4, 0.75, std::ptr::null_mut()) };
+    }
+
+    #[test]
+    fn median_ms_propagates_errors() {
+        let mut calls = 0;
+        let result = median_ms(2, || {
+            calls += 1;
+            Err(blender_sys::ShimError {
+                code: blender_sys::BA_ERR_BLENDER,
+                message: "boom".into(),
+            })
+        });
+        assert!(result.is_err());
+        assert_eq!(calls, 1);
+    }
+
+    #[test]
+    fn ipc_round_trip_is_clean_and_measured() {
+        let mut report = Report::default();
+        measure_ipc(1, &mut report);
+        let small = report
+            .metrics
+            .iter()
+            .find(|m| m.name == "cli_daemon_round_trip")
+            .expect("small round-trip metric");
+        assert!(small.value.unwrap() > 0.0);
+        assert_eq!(small.status(), crate::report::Status::Pass);
+        let large = report
+            .metrics
+            .iter()
+            .find(|m| m.name == "cli_daemon_round_trip_22kb")
+            .expect("large round-trip metric");
+        assert!(large.value.unwrap() >= small.value.unwrap());
+    }
+
+    #[test]
+    fn json_diff_counts_leaves() {
+        let a = json!({"objects": {"A": {"loc": [0.0, 1.0]}, "B": {"loc": [2.0]}}});
+        let b = json!({"objects": {"A": {"loc": [0.0, 3.0]}, "C": {"loc": [2.0]}}});
+        // A.loc[1] changed, B removed, C added.
+        assert_eq!(json_diff_leaves(&a, &b), 3);
+        assert_eq!(json_diff_leaves(&a, &a), 0);
+        assert_eq!(json_diff_leaves(&json!(1), &json!(2)), 1);
+        assert_eq!(json_diff_leaves(&json!([1, 2]), &json!([1])), 1);
+    }
+
+    /// GPU smoke test. Ignored by default so a busy RTX 5090 is never touched by
+    /// `cargo test`; run it after training with:
+    /// `cargo test -p ba-bench -- --ignored`.
+    #[test]
+    #[ignore = "needs GPU; run after training"]
+    fn gpu_toy_benchmark_smoke() {
+        let eng = BlenderEngine::init_default(true).expect("Vulkan GPU init failed");
+        let out = std::env::temp_dir().join(format!("ba_bench_gpu_smoke_{}", std::process::id()));
+        std::fs::create_dir_all(&out).expect("temp dir");
+        let build = scene::build_toy_scene(&eng).expect("toy scene build");
+        assert!(build.object_count >= 24);
+        let path = out.join("gpu_smoke.png");
+        let result = eng
+            .render_frame(
+                path.to_str().unwrap(),
+                Some(WORKBENCH),
+                Some(1),
+                160,
+                90,
+                2,
+                0,
+            )
+            .expect("workbench render");
+        assert!(result.bytes > 0);
+        let stats = compute_image_stats(&path).expect("decode rendered PNG");
+        assert_eq!((stats.width, stats.height), (160, 90));
+        drop(eng);
+        let _ = std::fs::remove_dir_all(&out);
+    }
+}
