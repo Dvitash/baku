@@ -1,0 +1,32 @@
+[build-system]
+requires = ["hatchling"]
+build-backend = "hatchling.build"
+
+[project]
+name = "blender-agent"
+version = "0.1.0"
+description = "Agent-first headless Blender daemon, CLI, and MCP server"
+readme = "README.md"
+requires-python = ">=3.11"
+license = { text = "MIT (client/spec/CLI/MCP); GPL-3.0-or-later (blender_agent_daemon)" }
+dependencies = []
+
+[project.optional-dependencies]
+dev = [
+    "pytest>=8.0",
+    "pillow>=10.0",
+]
+
+[project.scripts]
+ba = "blender_agent.cli.main:main"
+
+[tool.hatch.build.targets.wheel]
+packages = [
+    "src/blender_agent_spec",
+    "src/blender_agent",
+    "src/blender_agent_daemon",
+]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+addopts = "-ra -q"
