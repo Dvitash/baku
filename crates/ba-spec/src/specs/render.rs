@@ -1,5 +1,454 @@
-use crate::schema::CommandSpec;
+//! Render command specs: configure, fast preview modes, stills, contact sheets and
+//! frame sequences.
+//!
+//! Handler contract (RS-11): previews use `ba_render_frame`; contact sheets and
+//! sequences use ONE `ba_render_anim` call per chunk (never one render per frame) and
+//! tile/label pixels with pure-Rust `ba-imaging`. Temporary render overrides are always
+//! restored. `eevee_fast` must only toggle `use_simplify`/`simplify_subdiv` and must
+//! never touch `use_shadows` or `use_raytracing` (that forces a shader recompile).
+
+use crate::schema::{CommandExample, CommandSpec};
+use serde_json::{Value, json};
+
+/// Pixel luminance statistics computed by `ba-imaging`.
+fn stats_schema() -> Value {
+    json!({
+        "type": "object",
+        "description": "Pixel luminance statistics computed in pure Rust from the written image.",
+        "properties": {
+            "width": {"type": "integer"},
+            "height": {"type": "integer"},
+            "mean_luma": {"type": "number", "description": "Mean luminance in 0..1."},
+            "min_luma": {"type": "number", "description": "Minimum luminance in 0..1."},
+            "max_luma": {"type": "number", "description": "Maximum luminance in 0..1."},
+            "std_luma": {"type": "number", "description": "Luminance standard deviation."},
+            "clipped_pct": {"type": "number", "description": "Percentage of pixels at or above full white."},
+            "is_blank": {
+                "type": "boolean",
+                "description": "True when the frame is essentially black or uniform (likely a failed render or bad framing)."
+            }
+        },
+        "required": ["width", "height", "mean_luma", "min_luma", "max_luma", "std_luma", "clipped_pct", "is_blank"],
+        "additionalProperties": false
+    })
+}
+
+/// Result schema shared by render.preview and render.frame.
+fn still_result_schema(has_preview_mode: bool, thumbnail: bool) -> Value {
+    let mut props = serde_json::Map::new();
+    props.insert(
+        "path".into(),
+        json!({"type": "string", "description": "Absolute path of the written image file."}),
+    );
+    props.insert("frame".into(), json!({"type": "integer"}));
+    props.insert("width".into(), json!({"type": "integer", "description": "Actual pixel width after resolution percentage."}));
+    props.insert("height".into(), json!({"type": "integer", "description": "Actual pixel height after resolution percentage."}));
+    props.insert("bytes".into(), json!({"type": "integer"}));
+    props.insert(
+        "render_ms".into(),
+        json!({"type": "number", "description": "Render plus encode time in milliseconds."}),
+    );
+    props.insert("stats".into(), stats_schema());
+    if has_preview_mode {
+        props.insert(
+            "preview_mode".into(),
+            json!({"type": "string", "enum": ["workbench", "eevee_fast", "eevee_full"]}),
+        );
+    }
+    if thumbnail {
+        props.insert("thumbnail_base64".into(), json!({"type": ["string", "null"], "description": "Base64 PNG thumbnail when inline_thumbnail=true, else null."}));
+        props.insert(
+            "thumbnail_width".into(),
+            json!({"type": ["integer", "null"]}),
+        );
+        props.insert(
+            "thumbnail_height".into(),
+            json!({"type": ["integer", "null"]}),
+        );
+    }
+    json!({
+        "type": "object",
+        "properties": Value::Object(props),
+        "required": ["path", "frame", "width", "height", "bytes", "render_ms", "stats"],
+        "additionalProperties": false
+    })
+}
+
+/// Param describing the fast-preview strategy.
+fn preview_mode_schema() -> Value {
+    json!({
+        "type": "string",
+        "enum": ["workbench", "eevee_fast", "eevee_full"],
+        "default": "eevee_fast",
+        "description": "Render strategy. workbench = Blender Workbench solid/studio shading (~20 ms at 320x180 on clay.blend); no materials, lights, shadows or raytracing, and samples are ignored. Best for silhouette, framing and layout checks. eevee_fast = EEVEE with scene simplify on and simplify_subdiv=0 (~280 ms, 3.6x faster than full); materials and lighting intact; does not toggle shadows/raytracing, so no shader recompile. The default for agent observe-act loops. eevee_full = production fidelity with simplify disabled and full subdivision (~1 s+); use for final look checks."
+    })
+}
+
+fn inline_thumbnail_schema() -> Value {
+    json!({
+        "type": "boolean",
+        "default": false,
+        "description": "Embed a base64 PNG thumbnail of the result (longest side capped by config.inline_thumbnail_max_dim, default 320) in thumbnail_base64 so MCP clients can show it inline without reading the file. Costs roughly 1-5 ms and a few KB per call."
+    })
+}
 
 pub fn specs() -> Vec<CommandSpec> {
-    Vec::new()
+    vec![
+        CommandSpec {
+            name: "render.configure".into(),
+            category: "render".into(),
+            summary: "Configure render engine, resolution, samples, frame range, color management and output format.".into(),
+            description: "Updates the active scene's render settings in place; only supplied parameters change, so incremental calls are safe. engine selects BLENDER_EEVEE, BLENDER_WORKBENCH or CYCLES, and cycles_device selects the Cycles compute backend (CPU, CUDA or OptiX) through the in-process C ABI. samples sets both EEVEE taa_render_samples and Cycles samples so switching engines keeps the same budget. width/height are pixels and percentage is applied on top. Color management follows Blender 5.x AgX defaults: view_transform, look, exposure (stops) and gamma. The full resulting configuration is returned. Use render.preview to temporarily override quality without changing these settings.".into(),
+            when_to_use: "Use to establish persistent scene render defaults before stills or sequences. Use render.preview for throwaway fast look-dev renders, and render.frame for a single still with per-call overrides.".into(),
+            side_effects: "Mutates persistent scene.render and scene.view_settings/display_settings values and switches the active engine/device. Marks the scene dirty. Switching EEVEE shadow/raytracing settings may trigger a shader recompile; this command only changes what was explicitly requested.".into(),
+            cost_hint: "< 1 ms for EEVEE settings; switching Cycles devices may take tens of ms".into(),
+            params_schema: json!({
+                "type": "object",
+                "properties": {
+                    "engine": {
+                        "type": "string",
+                        "enum": ["BLENDER_EEVEE", "BLENDER_WORKBENCH", "CYCLES"],
+                        "description": "Render engine to activate."
+                    },
+                    "cycles_device": {
+                        "type": "string",
+                        "enum": ["CPU", "CUDA", "OPTIX"],
+                        "description": "Cycles compute backend; applied via ba_cycles_set_device. Requires engine=CYCLES to affect rendering."
+                    },
+                    "width": {"type": "integer", "minimum": 16, "maximum": 16384, "description": "Render width in pixels."},
+                    "height": {"type": "integer", "minimum": 16, "maximum": 16384, "description": "Render height in pixels."},
+                    "percentage": {"type": "integer", "minimum": 1, "maximum": 200, "description": "Resolution percentage applied on top of width/height."},
+                    "samples": {"type": "integer", "minimum": 1, "maximum": 4096, "description": "Render samples for EEVEE (taa_render_samples) and Cycles."},
+                    "fps": {"type": "integer", "minimum": 1, "maximum": 240, "description": "Scene frames per second."},
+                    "frame_start": {"type": "integer", "minimum": -10000, "maximum": 100000, "description": "Scene frame range start."},
+                    "frame_end": {"type": "integer", "minimum": -10000, "maximum": 100000, "description": "Scene frame range end."},
+                    "frame_step": {"type": "integer", "minimum": 1, "maximum": 1000, "description": "Scene frame step."},
+                    "file_format": {"type": "string", "enum": ["PNG", "JPEG", "OPEN_EXR"], "description": "Still-image output format."},
+                    "color_mode": {"type": "string", "enum": ["BW", "RGB", "RGBA"], "description": "Output color channels."},
+                    "film_transparent": {"type": "boolean", "description": "Render transparent film (alpha background)."},
+                    "view_transform": {"type": "string", "enum": ["AgX", "Standard", "Filmic"], "description": "Color-management view transform."},
+                    "look": {"type": "string", "description": "Color-management look, for example 'AgX - Medium High Contrast' or 'None'."},
+                    "exposure": {"type": "number", "minimum": -20.0, "maximum": 20.0, "description": "Color-management exposure in stops."},
+                    "gamma": {"type": "number", "minimum": 0.01, "maximum": 10.0, "description": "Color-management gamma."},
+                    "use_shadows": {"type": "boolean", "description": "Enable EEVEE shadows (ignored by Cycles/Workbench). Changing it can trigger an EEVEE shader recompile."}
+                },
+                "additionalProperties": false
+            }),
+            result_schema: json!({
+                "type": "object",
+                "properties": {
+                    "engine": {"type": "string"},
+                    "cycles_device": {"type": ["string", "null"], "description": "Cycles backend currently configured, or null when the engine is not CYCLES."},
+                    "resolution": {
+                        "type": "array",
+                        "items": {"type": "integer"},
+                        "minItems": 3,
+                        "maxItems": 3,
+                        "description": "[width, height, percentage]."
+                    },
+                    "samples": {"type": "integer"},
+                    "fps": {"type": "integer"},
+                    "frame_start": {"type": "integer"},
+                    "frame_end": {"type": "integer"},
+                    "frame_step": {"type": "integer"},
+                    "file_format": {"type": "string"},
+                    "color_mode": {"type": "string"},
+                    "film_transparent": {"type": "boolean"},
+                    "view_transform": {"type": "string"},
+                    "look": {"type": "string"},
+                    "exposure": {"type": "number"},
+                    "gamma": {"type": "number"},
+                    "use_shadows": {"type": "boolean"}
+                },
+                "required": ["engine", "resolution", "samples", "fps", "frame_start", "frame_end", "frame_step", "file_format", "color_mode", "film_transparent", "view_transform", "look", "exposure", "gamma", "use_shadows"],
+                "additionalProperties": false
+            }),
+            examples: vec![
+                CommandExample {
+                    params: json!({
+                        "engine": "BLENDER_EEVEE",
+                        "width": 1920,
+                        "height": 1080,
+                        "samples": 16,
+                        "view_transform": "AgX",
+                        "film_transparent": false
+                    }),
+                    note: "Production-quality EEVEE still with AgX color management".into()
+                },
+                CommandExample {
+                    params: json!({
+                        "engine": "CYCLES",
+                        "cycles_device": "OPTIX",
+                        "width": 1280,
+                        "height": 720,
+                        "samples": 64,
+                        "file_format": "OPEN_EXR",
+                        "color_mode": "RGBA"
+                    }),
+                    note: "Cycles OptiX EXR output for compositing".into()
+                },
+                CommandExample {
+                    params: json!({"width": 320, "height": 180, "percentage": 100, "samples": 4}),
+                    note: "Fast draft resolution for agent observe loops".into()
+                }
+            ],
+            mutating: true,
+            returns_image: false,
+        },
+        CommandSpec {
+            name: "render.preview".into(),
+            category: "render".into(),
+            summary: "Render a fast preview still using workbench, eevee_fast or eevee_full, with pixel stats and optional inline thumbnail.".into(),
+            description: "Temporarily overrides the scene at the requested small resolution (default 320x180) and sample count (default 4), renders the requested frame (default: scene.frame_current) to a PNG through the warm in-process session, then restores every original render setting. preview_mode picks the cost/fidelity point: workbench (~20 ms, solid shading, no materials/lights, ignores samples), eevee_fast (~280 ms, EEVEE with simplify on and subdivision disabled; materials and lighting intact; never toggles shadows/raytracing so no shader recompile), or eevee_full (production fidelity, ~1 s+, simplify disabled). Returns the path, actual pixel size, render time, luminance statistics (check is_blank), and an optional base64 PNG thumbnail for inline MCP display. This is the primary observe-act-loop command: render, inspect stats, adjust, render again in the same warm session.".into(),
+            when_to_use: "Use for fast look-dev and framing checks during iteration. Use render.frame for one final-quality still with persistent scene settings; use render.contact_sheet for several frames of motion; use render.sequence for full animation output.".into(),
+            side_effects: "Temporarily mutates render engine, resolution, samples, simplify and possibly film/format settings, then restores them and the previous frame in a finally block. Writes one PNG to disk (default: /dev/shm session scratch). Does not change persistent scene settings.".into(),
+            cost_hint: "workbench ~20 ms, eevee_fast ~280 ms, eevee_full ~1 s+ at 320x180 on clay.blend; inline thumbnail adds ~1-5 ms".into(),
+            params_schema: json!({
+                "type": "object",
+                "properties": {
+                    "frame": {"type": "integer", "description": "Frame to render (defaults to scene.frame_current)."},
+                    "preview_mode": preview_mode_schema(),
+                    "width": {"type": "integer", "minimum": 16, "maximum": 16384, "default": 320, "description": "Preview width in pixels."},
+                    "height": {"type": "integer", "minimum": 16, "maximum": 16384, "default": 180, "description": "Preview height in pixels."},
+                    "samples": {"type": "integer", "minimum": 1, "maximum": 4096, "default": 4, "description": "Render samples; ignored by workbench."},
+                    "out": {
+                        "type": "string",
+                        "minLength": 1,
+                        "description": "Output PNG file or directory. Defaults to an auto-named file in the session's /dev/shm scratch directory."
+                    },
+                    "inline_thumbnail": inline_thumbnail_schema()
+                },
+                "additionalProperties": false
+            }),
+            result_schema: still_result_schema(true, true),
+            examples: vec![
+                CommandExample {
+                    params: json!({"width": 320, "height": 180, "samples": 4}),
+                    note: "Default fast eevee_fast preview of the current frame".into()
+                },
+                CommandExample {
+                    params: json!({"preview_mode": "workbench", "frame": 1, "width": 320, "height": 180}),
+                    note: "~20 ms Workbench layout check".into()
+                },
+                CommandExample {
+                    params: json!({"frame": 12, "width": 160, "height": 90, "samples": 2, "out": "/tmp/preview.png", "inline_thumbnail": true}),
+                    note: "Tiny preview of frame 12 with an inline thumbnail".into()
+                }
+            ],
+            mutating: false,
+            returns_image: true,
+        },
+        CommandSpec {
+            name: "render.frame".into(),
+            category: "render".into(),
+            summary: "Render one frame with the scene's render settings, or per-call overrides.".into(),
+            description: "Renders a single still using the current scene configuration, or with optional per-call overrides (width, height, percentage, samples, engine, file_format, film_transparent) that apply only to this render and are restored afterwards, as is the previous current frame. Unlike render.preview it does not force a small size, a preview mode or scene simplify, so this is the final-quality still path. Returns the image path, actual dimensions, bytes, render time, luminance stats, and an optional base64 thumbnail.".into(),
+            when_to_use: "Use for final-quality stills and hero frames. Use render.preview for cheap iteration, render.contact_sheet for several frames of motion, and render.sequence for animation output.".into(),
+            side_effects: "Temporarily applies per-call overrides and the requested frame, then restores them. Writes one image file to disk. Does not change persistent scene settings.".into(),
+            cost_hint: "full-subdiv EEVEE ~1 s at 320x180 on clay.blend; scales with resolution and samples".into(),
+            params_schema: json!({
+                "type": "object",
+                "properties": {
+                    "frame": {"type": "integer", "description": "Frame to render (defaults to scene.frame_current)."},
+                    "out": {
+                        "type": "string",
+                        "minLength": 1,
+                        "description": "Output image file or directory. Defaults to an auto-named file in the session's /dev/shm scratch directory."
+                    },
+                    "width": {"type": "integer", "minimum": 16, "maximum": 16384, "description": "Optional width override in pixels."},
+                    "height": {"type": "integer", "minimum": 16, "maximum": 16384, "description": "Optional height override in pixels."},
+                    "percentage": {"type": "integer", "minimum": 1, "maximum": 200, "description": "Optional resolution percentage override."},
+                    "samples": {"type": "integer", "minimum": 1, "maximum": 4096, "description": "Optional render-samples override."},
+                    "engine": {"type": "string", "enum": ["BLENDER_EEVEE", "BLENDER_WORKBENCH", "CYCLES"], "description": "Optional engine override."},
+                    "file_format": {"type": "string", "enum": ["PNG", "JPEG", "OPEN_EXR"], "description": "Optional output format override."},
+                    "film_transparent": {"type": "boolean", "description": "Optional transparent-film override."},
+                    "inline_thumbnail": inline_thumbnail_schema()
+                },
+                "additionalProperties": false
+            }),
+            result_schema: still_result_schema(false, true),
+            examples: vec![
+                CommandExample {
+                    params: json!({"frame": 1}),
+                    note: "Render frame 1 with the scene's configured resolution and samples".into()
+                },
+                CommandExample {
+                    params: json!({
+                        "frame": 24,
+                        "out": "/tmp/shots/hero_0024.png",
+                        "width": 1920,
+                        "height": 1080,
+                        "samples": 64
+                    }),
+                    note: "Full-resolution still with a temporary quality override".into()
+                }
+            ],
+            mutating: false,
+            returns_image: true,
+        },
+        CommandSpec {
+            name: "render.contact_sheet".into(),
+            category: "render".into(),
+            summary: "Render a grid contact sheet of sampled frames with pixel-font frame labels.".into(),
+            description: "Renders a list of frames (or an evenly sampled count across the scene frame range) as lightweight tiles, composites them into a cols x rows grid with dark borders, stamps a crisp 5x7 bitmap label (F001, F012, ...) on every tile, writes one PNG, and restores the scene render settings and current frame afterwards. Tiles are rendered with as few ba_render_anim calls as possible: each contiguous/stepped frame run builds the render dependency graph once instead of once per tile, and tiling plus labels are composed in pure Rust. preview_mode chooses tile quality: workbench is best for motion/layout review, eevee_fast for lit material checks, eevee_full for fidelity. Use this instead of many render.preview calls when you need to see motion.".into(),
+            when_to_use: "Use to review animation timing or multiple angles in one image. Use render.preview for a single still, render.frame for final stills, and render.sequence when you need every frame on disk or a video.".into(),
+            side_effects: "Temporarily overrides resolution, samples, engine and simplify, renders a contiguous stepped range through ba_render_anim (writing temporary per-frame tiles), and restores settings and the current frame. Writes the final contact-sheet PNG plus temporary tile files. Does not change persistent scene settings.".into(),
+            cost_hint: "6 tiles at 320x180: ~2.2 s eevee_full, ~1.6 s eevee_fast, ~0.2 s workbench on clay.blend; tiling itself <25 ms".into(),
+            params_schema: json!({
+                "type": "object",
+                "properties": {
+                    "frames": {
+                        "type": "array",
+                        "items": {"type": "integer"},
+                        "minItems": 1,
+                        "maxItems": 256,
+                        "description": "Explicit frame numbers to render, in grid order. Ignored when count is supplied."
+                    },
+                    "count": {
+                        "type": "integer",
+                        "minimum": 1,
+                        "maximum": 256,
+                        "description": "Number of evenly sampled frames across frame_start..frame_end."
+                    },
+                    "frame_start": {"type": "integer", "description": "Sampling range start (defaults to scene.frame_start)."},
+                    "frame_end": {"type": "integer", "description": "Sampling range end (defaults to scene.frame_end)."},
+                    "cols": {"type": "integer", "minimum": 1, "maximum": 32, "description": "Grid columns; defaults to ceil(sqrt(frame_count))."},
+                    "tile_width": {"type": "integer", "minimum": 16, "maximum": 2048, "default": 320, "description": "Per-frame tile width in pixels."},
+                    "tile_height": {"type": "integer", "minimum": 16, "maximum": 2048, "default": 180, "description": "Per-frame tile height in pixels."},
+                    "samples": {"type": "integer", "minimum": 1, "maximum": 256, "default": 4, "description": "Render samples per tile; ignored by workbench."},
+                    "preview_mode": preview_mode_schema(),
+                    "border": {"type": "integer", "minimum": 0, "maximum": 32, "default": 2, "description": "Dark gutter/border thickness in pixels."},
+                    "label_scale": {"type": "integer", "minimum": 0, "maximum": 16, "description": "Pixel-font scale; 0 auto-sizes from tile dimensions."},
+                    "out": {
+                        "type": "string",
+                        "minLength": 1,
+                        "description": "Output PNG path (defaults to a temp path in the session shm dir)."
+                    },
+                    "inline_thumbnail": inline_thumbnail_schema()
+                },
+                "additionalProperties": false
+            }),
+            result_schema: json!({
+                "type": "object",
+                "properties": {
+                    "path": {"type": "string"},
+                    "width": {"type": "integer"},
+                    "height": {"type": "integer"},
+                    "cols": {"type": "integer"},
+                    "rows": {"type": "integer"},
+                    "frames": {"type": "array", "items": {"type": "integer"}},
+                    "preview_mode": {"type": "string", "enum": ["workbench", "eevee_fast", "eevee_full"]},
+                    "frame_ms": {"type": "number", "description": "Average per-frame render time in milliseconds."},
+                    "frame_times_ms": {"type": "array", "items": {"type": "number"}, "description": "Per-frame render times in milliseconds, in grid order."},
+                    "total_ms": {"type": "number"},
+                    "bytes": {"type": "integer"},
+                    "thumbnail_base64": {"type": ["string", "null"], "description": "Base64 PNG thumbnail when inline_thumbnail=true, else null."},
+                    "thumbnail_width": {"type": ["integer", "null"]},
+                    "thumbnail_height": {"type": ["integer", "null"]}
+                },
+                "required": ["path", "width", "height", "cols", "rows", "frames", "preview_mode", "frame_ms", "total_ms", "bytes"],
+                "additionalProperties": false
+            }),
+            examples: vec![
+                CommandExample {
+                    params: json!({
+                        "frames": [1, 12, 24, 36],
+                        "tile_width": 320,
+                        "tile_height": 180,
+                        "samples": 4,
+                        "preview_mode": "workbench"
+                    }),
+                    note: "Fast 2x2 Workbench review sheet of four key frames".into()
+                },
+                CommandExample {
+                    params: json!({"count": 9, "frame_start": 1, "frame_end": 48, "cols": 3}),
+                    note: "Nine frames sampled evenly across the scene range at eevee_fast quality".into()
+                }
+            ],
+            mutating: false,
+            returns_image: true,
+        },
+        CommandSpec {
+            name: "render.sequence".into(),
+            category: "render".into(),
+            summary: "Render a frame range to frame_####.png files, optionally chunked across warm workers and encoded to MP4.".into(),
+            description: "Renders frame_start..frame_end (with step) into out_dir as frame_####.png. Work is split into contiguous chunks; each chunk is rendered by ONE ba_render_anim call so the render dependency graph and shaders are reused across frames, and per-chunk timings are reported. workers=1 uses the warm in-process daemon; workers>1 fans chunks out to the warm ba-daemon worker pool (configure it with pool.scale/pool.prewarm) and verifies every expected frame file exists. Optional encode_mp4 assembles the frames with ffmpeg (H.264, yuv420p, scene fps unless fps is given). Render overrides are restored afterwards; the persistent scene settings are untouched. Returns the output directory, frame file list, chunk timings and optional video path.".into(),
+            when_to_use: "Use for full animation output to disk or a review MP4. Use render.contact_sheet for quick motion review, render.frame for one final still, and render.preview for look-dev. Prefer workers>1 only when the scene has multiple parallel-safe chunks and the pool is warm.".into(),
+            side_effects: "Writes one PNG per rendered frame into out_dir (and may overwrite existing frame_####.png files) and optionally an MP4. Temporarily overrides resolution/samples/engine and restores them. Spawns/uses warm worker daemons when workers>1 and runs ffmpeg when encode_mp4 is set.".into(),
+            cost_hint: "~370 ms/frame for 320x180 eevee_fast via one ba_render_anim (2.9x faster than per-frame calls); ~560 ms/frame at 1080p/12 spp; Workbench several ms/frame".into(),
+            params_schema: json!({
+                "type": "object",
+                "properties": {
+                    "frame_start": {"type": "integer", "description": "First frame (defaults to scene.frame_start)."},
+                    "frame_end": {"type": "integer", "description": "Last frame (defaults to scene.frame_end)."},
+                    "step": {"type": "integer", "minimum": 1, "maximum": 1000, "description": "Frame step (default 1)."},
+                    "out_dir": {
+                        "type": "string",
+                        "minLength": 1,
+                        "description": "Directory that receives frame_####.png files; it is created when missing."
+                    },
+                    "chunk_size": {"type": "integer", "minimum": 1, "maximum": 10000, "description": "Frames per chunk (default 10)."},
+                    "workers": {"type": "integer", "minimum": 1, "maximum": 16, "description": "Parallel warm daemon workers (default 1 = current warm session)."},
+                    "width": {"type": "integer", "minimum": 16, "maximum": 16384, "description": "Optional render width override in pixels."},
+                    "height": {"type": "integer", "minimum": 16, "maximum": 16384, "description": "Optional render height override in pixels."},
+                    "percentage": {"type": "integer", "minimum": 1, "maximum": 200, "description": "Optional resolution percentage override."},
+                    "samples": {"type": "integer", "minimum": 1, "maximum": 4096, "description": "Optional render-samples override."},
+                    "fps": {"type": "integer", "minimum": 1, "maximum": 240, "description": "FPS used when encoding MP4 (defaults to scene.render.fps)."},
+                    "encode_mp4": {
+                        "type": "string",
+                        "minLength": 1,
+                        "description": "Optional MP4 output path (relative paths resolve inside out_dir). Requires ffmpeg on PATH."
+                    }
+                },
+                "required": ["out_dir"],
+                "additionalProperties": false
+            }),
+            result_schema: json!({
+                "type": "object",
+                "properties": {
+                    "out_dir": {"type": "string"},
+                    "frames_rendered": {"type": "integer"},
+                    "frame_files": {"type": "array", "items": {"type": "string"}},
+                    "chunks": {
+                        "type": "array",
+                        "items": {
+                            "type": "object",
+                            "properties": {
+                                "start": {"type": "integer"},
+                                "end": {"type": "integer"},
+                                "ms": {"type": "number"},
+                                "worker": {"type": "integer", "description": "Worker index that rendered the chunk, when workers>1."}
+                            },
+                            "required": ["start", "end", "ms"],
+                            "additionalProperties": false
+                        }
+                    },
+                    "total_ms": {"type": "number"},
+                    "video_path": {"type": ["string", "null"]},
+                    "workers": {"type": "integer"}
+                },
+                "required": ["out_dir", "frames_rendered", "frame_files", "chunks", "total_ms", "video_path", "workers"],
+                "additionalProperties": false
+            }),
+            examples: vec![
+                CommandExample {
+                    params: json!({"frame_start": 1, "frame_end": 48, "out_dir": "/tmp/shot", "chunk_size": 8}),
+                    note: "Warm-daemon chunked sequence render".into()
+                },
+                CommandExample {
+                    params: json!({
+                        "frame_start": 1,
+                        "frame_end": 96,
+                        "out_dir": "/tmp/shot",
+                        "chunk_size": 12,
+                        "workers": 4,
+                        "encode_mp4": "/tmp/shot/sequence.mp4"
+                    }),
+                    note: "Parallel warm-worker chunks plus MP4 encode".into()
+                }
+            ],
+            mutating: false,
+            returns_image: false,
+        },
+    ]
 }
