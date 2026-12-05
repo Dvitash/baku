@@ -1,0 +1,315 @@
+//! RS-02 imaging acceptance tests: stats, thumbnails, contact sheets, and the
+//! 6-tile compositor benchmark. Pure Rust; no Blender initialization needed.
+
+use ba_imaging::{
+    ContactSheetOptions, ContactSheetTile, auto_cols, compose_contact_sheet,
+    compose_contact_sheet_with, compute_image_stats, frame_label, make_thumbnail_base64,
+    make_thumbnail_png, make_thumbnail_rgb8, thumbnail_dimensions,
+};
+use base64::Engine as _;
+use image::{GrayImage, Luma, Rgb, RgbImage};
+use std::path::{Path, PathBuf};
+use std::time::Instant;
+
+struct TempDir(PathBuf);
+
+impl TempDir {
+    fn new(tag: &str) -> Self {
+        let dir =
+            std::env::temp_dir().join(format!("ba-imaging-rs02-{}-{tag}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("create temp dir");
+        Self(dir)
+    }
+
+    fn path(&self) -> &Path {
+        &self.0
+    }
+}
+
+impl Drop for TempDir {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
+fn save(img: &RgbImage, path: &Path) {
+    img.save(path).expect("save test png");
+}
+
+fn solid(width: u32, height: u32, color: [u8; 3]) -> RgbImage {
+    RgbImage::from_pixel(width, height, Rgb(color))
+}
+
+fn gradient(width: u32, height: u32, seed: u8) -> RgbImage {
+    RgbImage::from_fn(width, height, |x, y| {
+        Rgb([
+            ((x * 255) / width.max(1)) as u8,
+            ((y * 255) / height.max(1)) as u8,
+            seed,
+        ])
+    })
+}
+
+#[test]
+fn stats_match_known_pixels_and_rounding() {
+    let dir = TempDir::new("stats");
+    let path = dir.path().join("checker.png");
+    let mut img = RgbImage::new(2, 2);
+    img.put_pixel(0, 0, Rgb([0, 0, 0]));
+    img.put_pixel(1, 0, Rgb([255, 255, 255]));
+    img.put_pixel(0, 1, Rgb([255, 255, 255]));
+    img.put_pixel(1, 1, Rgb([0, 0, 0]));
+    save(&img, &path);
+
+    let s = compute_image_stats(&path).expect("stats");
+    assert_eq!((s.width, s.height), (2, 2));
+    assert!((s.mean_luma - 0.5).abs() < 1e-4, "mean {}", s.mean_luma);
+    assert!((s.min_luma - 0.0).abs() < 1e-4);
+    assert!((s.max_luma - 1.0).abs() < 1e-4);
+    assert!((s.std_luma - 0.5).abs() < 1e-4, "std {}", s.std_luma);
+    assert!((s.clipped_pct - 50.0).abs() < 1e-4);
+    assert!(!s.is_blank);
+}
+
+#[test]
+fn stats_flag_blank_black_and_white_frames() {
+    let dir = TempDir::new("blank");
+
+    let black_path = dir.path().join("black.png");
+    save(&solid(8, 4, [0, 0, 0]), &black_path);
+    let black = compute_image_stats(&black_path).expect("black stats");
+    assert_eq!(black.mean_luma, 0.0);
+    assert_eq!(black.max_luma, 0.0);
+    assert!(black.is_blank);
+
+    let white_path = dir.path().join("white.png");
+    save(&solid(8, 4, [255, 255, 255]), &white_path);
+    let white = compute_image_stats(&white_path).expect("white stats");
+    assert!((white.mean_luma - 1.0).abs() < 1e-4);
+    assert_eq!(white.clipped_pct, 100.0);
+    assert!(white.is_blank, "uniform white has no variance");
+
+    let gray_path = dir.path().join("gray.png");
+    let mut gray = GrayImage::new(4, 4);
+    for px in gray.pixels_mut() {
+        *px = Luma([128]);
+    }
+    gray.save(&gray_path).expect("save gray");
+    let g = compute_image_stats(&gray_path).expect("gray stats");
+    assert_eq!((g.width, g.height), (4, 4));
+    let expected = (0.2126 + 0.7152 + 0.0722) * (128.0 / 255.0);
+    assert!((g.mean_luma - expected as f32).abs() < 1e-4);
+}
+
+#[test]
+fn stats_error_for_missing_file() {
+    let err = compute_image_stats(Path::new("/definitely/not/here.png")).unwrap_err();
+    assert!(err.contains("failed to open image"), "{err}");
+}
+
+#[test]
+fn thumbnail_dimensions_preserve_aspect_and_never_upscale() {
+    assert_eq!(thumbnail_dimensions(320, 180, 64).unwrap(), (64, 36));
+    assert_eq!(thumbnail_dimensions(180, 320, 64).unwrap(), (36, 64));
+    assert_eq!(thumbnail_dimensions(32, 18, 100).unwrap(), (32, 18));
+    assert_eq!(thumbnail_dimensions(1000, 3, 10).unwrap(), (10, 1));
+    assert!(thumbnail_dimensions(10, 10, 0).is_err());
+}
+
+#[test]
+fn thumbnail_is_lanczos_png_base64_with_expected_size() {
+    let dir = TempDir::new("thumb");
+    let path = dir.path().join("frame.png");
+    save(&gradient(320, 180, 40), &path);
+
+    let png = make_thumbnail_png(&path, 64).expect("thumbnail png");
+    let decoded = image::load_from_memory(&png).expect("decode png").to_rgb8();
+    assert_eq!(decoded.dimensions(), (64, 36));
+
+    let b64 = make_thumbnail_base64(&path, 64).expect("base64");
+    assert!(!b64.starts_with("data:"));
+    let bytes = base64::engine::general_purpose::STANDARD
+        .decode(b64)
+        .expect("decode base64");
+    assert_eq!(bytes, png, "base64 must be the raw PNG bytes");
+
+    let original = make_thumbnail_rgb8(&path, 1000).expect("no upscale");
+    assert_eq!(original.dimensions(), (320, 180));
+}
+
+#[test]
+fn contact_sheet_layout_colors_and_labels() {
+    let dir = TempDir::new("sheet");
+    let colors = [
+        [220, 30, 30],
+        [30, 220, 30],
+        [30, 30, 220],
+        [210, 210, 30],
+        [30, 210, 210],
+        [210, 30, 210],
+    ];
+    let mut tiles = Vec::new();
+    for (i, color) in colors.iter().enumerate() {
+        let path = dir.path().join(format!("tile_{i:02}.png"));
+        save(&solid(320, 180, *color), &path);
+        tiles.push(ContactSheetTile::new(path, i as i64 + 1));
+    }
+
+    let out = dir.path().join("sheet.png");
+    let info = compose_contact_sheet(&tiles, 3, 2, 1, &out).expect("compose");
+    assert_eq!(info.width, 968);
+    assert_eq!(info.height, 366);
+    assert_eq!((info.cols, info.rows, info.tiles), (3, 2, 6));
+    assert_eq!(info.bytes, std::fs::metadata(&out).unwrap().len());
+
+    let sheet = image::open(&out).expect("open sheet").to_rgb8();
+    assert_eq!(sheet.dimensions(), (968, 366));
+    assert_eq!(sheet.get_pixel(0, 0).0, [12, 12, 14]);
+    assert_eq!(sheet.get_pixel(967, 365).0, [12, 12, 14]);
+
+    // Tile centres keep the source colours (labels never reach the centre).
+    for (i, color) in colors.iter().enumerate() {
+        let col = (i % 3) as u32;
+        let row = (i / 3) as u32;
+        let cx = 2 + col * 322 + 160;
+        let cy = 2 + row * 182 + 90;
+        assert_eq!(sheet.get_pixel(cx, cy).0, *color, "tile {i} centre");
+    }
+
+    // Every cell has a crisp label: plate corner plus warm glyph pixels.
+    let label = [255u8, 237, 140];
+    for i in 0..6u32 {
+        let x0 = 2 + (i % 3) * 322;
+        let y0 = 2 + (i / 3) * 182;
+        assert_eq!(sheet.get_pixel(x0 + 1, y0 + 1).0, [5, 5, 6], "plate {i}");
+        let mut glyph_pixels = 0;
+        for y in y0..y0 + 14 {
+            for x in x0..x0 + 40 {
+                if sheet.get_pixel(x, y).0 == label {
+                    glyph_pixels += 1;
+                }
+            }
+        }
+        assert!(
+            glyph_pixels >= 10,
+            "cell {i} has {glyph_pixels} glyph pixels"
+        );
+    }
+}
+
+#[test]
+fn contact_sheet_auto_scale_is_readable() {
+    let dir = TempDir::new("autoscale");
+    let path = dir.path().join("tile.png");
+    save(&gradient(320, 180, 7), &path);
+    let tiles = vec![ContactSheetTile::new(path, 1)];
+    let out = dir.path().join("auto.png");
+    let info = compose_contact_sheet(&tiles, 0, 2, 0, &out).expect("compose auto");
+    assert_eq!(
+        (info.width, info.height, info.cols, info.rows),
+        (324, 184, 1, 1)
+    );
+
+    let sheet = image::open(&out).expect("open").to_rgb8();
+    let label = [255u8, 237, 140];
+    let mut glyph_pixels = 0;
+    for y in 2..2 + 40 {
+        for x in 2..2 + 160 {
+            if sheet.get_pixel(x, y).0 == label {
+                glyph_pixels += 1;
+            }
+        }
+    }
+    assert!(
+        glyph_pixels >= 200,
+        "auto label scale should be 4, got {glyph_pixels} pixels"
+    );
+}
+
+#[test]
+fn contact_sheet_labels_and_auto_cols() {
+    assert_eq!(auto_cols(0), 1);
+    assert_eq!(auto_cols(1), 1);
+    assert_eq!(auto_cols(2), 2);
+    assert_eq!(auto_cols(4), 2);
+    assert_eq!(auto_cols(5), 3);
+    assert_eq!(auto_cols(6), 3);
+    assert_eq!(auto_cols(9), 3);
+    assert_eq!(auto_cols(10), 4);
+    assert_eq!(frame_label(1), "F001");
+    assert_eq!(frame_label(12), "F012");
+    assert_eq!(frame_label(1234), "F1234");
+    assert_eq!(frame_label(-1), "F-01");
+}
+
+#[test]
+fn contact_sheet_errors_are_actionable() {
+    let dir = TempDir::new("errors");
+    let path = dir.path().join("tile.png");
+    save(&solid(64, 36, [10, 20, 30]), &path);
+    let tiles = vec![ContactSheetTile::new(path.clone(), 1)];
+    let out = dir.path().join("out.png");
+
+    assert!(
+        compose_contact_sheet(&[], 0, 2, 0, &out)
+            .unwrap_err()
+            .contains("at least one tile")
+    );
+
+    let missing = vec![ContactSheetTile::new(dir.path().join("missing.png"), 1)];
+    assert!(
+        compose_contact_sheet(&missing, 0, 2, 0, &out)
+            .unwrap_err()
+            .contains("failed to open tile")
+    );
+
+    let opts = ContactSheetOptions {
+        max_pixels: 1024,
+        ..ContactSheetOptions::default()
+    };
+    let err = compose_contact_sheet_with(&tiles, &opts, &out).unwrap_err();
+    assert!(err.contains("safety limit"), "{err}");
+
+    let opts = ContactSheetOptions {
+        cell: Some((32, 32)),
+        ..ContactSheetOptions::default()
+    };
+    let err = compose_contact_sheet_with(&tiles, &opts, &out).unwrap_err();
+    assert!(err.contains("contact sheet cell"), "{err}");
+}
+
+#[test]
+fn six_tile_320x180_contact_sheet_benchmark() {
+    let dir = TempDir::new("bench");
+    let mut tiles = Vec::new();
+    for i in 0..6u8 {
+        let path = dir.path().join(format!("bench_{i}.png"));
+        save(&gradient(320, 180, i * 30), &path);
+        tiles.push(ContactSheetTile::new(path, i as i64 + 1));
+    }
+    let out = dir.path().join("bench_sheet.png");
+
+    // Warm the OS cache and code paths once.
+    compose_contact_sheet(&tiles, 3, 2, 0, &out).expect("warmup");
+
+    let mut best = f64::MAX;
+    for run in 0..5 {
+        let started = Instant::now();
+        compose_contact_sheet(&tiles, 3, 2, 0, &out).expect("bench compose");
+        let ms = started.elapsed().as_secs_f64() * 1000.0;
+        eprintln!("six-tile contact sheet run {run}: {ms:.2} ms");
+        best = best.min(ms);
+    }
+    eprintln!("six-tile contact sheet best: {best:.2} ms");
+
+    if cfg!(debug_assertions) {
+        // Dev builds are unoptimised; keep a generous guard against pathology.
+        assert!(best < 5000.0, "debug compose too slow: {best:.2} ms");
+    } else {
+        assert!(
+            best < 25.0,
+            "contact sheet target is <25 ms, got {best:.2} ms"
+        );
+    }
+}
