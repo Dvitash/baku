@@ -1,19 +1,58 @@
-use serde::{Deserialize, Serialize};
-use std::path::PathBuf;
+//! Persistent daemon configuration.
+//!
+//! BaConfig is loaded from JSON, then environment variables are layered on top
+//! so containers and tests can override a user's file without rewriting it.
+//! Every field has a default, therefore a missing file (or a missing field in an
+//! existing file) is valid.
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+use serde::{Deserialize, Serialize};
+use std::io::Write;
+use std::os::unix::fs::OpenOptionsExt;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
+
+/// Environment variable selecting an explicit config file.
+pub const ENV_CONFIG_PATH: &str = "BLENDER_AGENT_CONFIG";
+
+/// All supported environment overrides, in documentation order.
+pub const ENV_OVERRIDES: &[&str] = &[
+    "BLENDER_AGENT_DEFAULT_ENGINE",
+    "BLENDER_AGENT_CYCLES_DEVICE",
+    "BLENDER_AGENT_POOL_SIZE",
+    "BLENDER_AGENT_PREWARM_SHADERS",
+    "BLENDER_AGENT_CACHE_DIR",
+    "BLENDER_AGENT_DEFAULT_TIMEOUT_MS",
+    "BLENDER_AGENT_PYTHON_TIMEOUT_MS",
+    "BLENDER_AGENT_IDLE_SHUTDOWN_SECS",
+    "BLENDER_AGENT_LOG_LEVEL",
+    "BLENDER_AGENT_PREVIEW_MODE",
+    "BLENDER_AGENT_INLINE_THUMBNAIL_MAX_DIM",
+];
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct BaConfig {
+    /// Default render engine name passed to Blender (BLENDER_EEVEE or CYCLES).
     pub default_engine: String,
+    /// Cycles compute device preference: OPTIX, CUDA or CPU.
     pub cycles_device: String,
+    /// Number of warm daemon workers the supervisor may keep alive.
     pub pool_size: usize,
+    /// Compile Vulkan/Cycles shaders during worker startup instead of first use.
     pub prewarm_shaders: bool,
+    /// Shared XDG cache root for Vulkan/Cycles shader caches.
     pub cache_dir: Option<PathBuf>,
+    /// Default command timeout in milliseconds (0 means no client timeout).
     pub default_timeout_ms: u64,
+    /// Default timeout for agent-supplied Python in milliseconds.
     pub python_timeout_ms: u64,
+    /// Stop an idle daemon after this many seconds (0 disables idle shutdown).
     pub idle_shutdown_secs: u64,
+    /// Daemon log filter (error, warn, info, debug, trace).
     pub log_level: String,
+    /// Default preview fidelity: workbench, eevee_fast or eevee_full.
     pub preview_mode: String,
+    /// Maximum edge length for inline base64 PNG thumbnails.
     pub inline_thumbnail_max_dim: u32,
 }
 
@@ -32,5 +71,265 @@ impl Default for BaConfig {
             preview_mode: "eevee_fast".to_string(),
             inline_thumbnail_max_dim: 320,
         }
+    }
+}
+
+#[derive(Debug, thiserror::Error)]
+pub enum ConfigError {
+    #[error("could not read config file {path}: {source}")]
+    Read {
+        path: PathBuf,
+        #[source]
+        source: std::io::Error,
+    },
+    #[error("could not write config file {path}: {source}")]
+    Write {
+        path: PathBuf,
+        #[source]
+        source: std::io::Error,
+    },
+    #[error("invalid JSON in config file {path}: {source}")]
+    Parse {
+        path: PathBuf,
+        #[source]
+        source: serde_json::Error,
+    },
+    #[error("could not serialize config: {source}")]
+    Serialize {
+        #[source]
+        source: serde_json::Error,
+    },
+    #[error("invalid environment override {var}={value:?}: {reason}")]
+    InvalidEnv {
+        var: &'static str,
+        value: String,
+        reason: String,
+    },
+}
+
+impl BaConfig {
+    /// Resolve the config file path.
+    ///
+    /// Order: BLENDER_AGENT_CONFIG, $XDG_CONFIG_HOME/blender-agent/config.json,
+    /// $HOME/.config/blender-agent/config.json, then a temp-dir fallback.
+    pub fn config_path() -> PathBuf {
+        if let Some(path) = non_empty_os(std::env::var_os(ENV_CONFIG_PATH)) {
+            return PathBuf::from(path);
+        }
+        if let Some(dir) = non_empty_os(std::env::var_os("XDG_CONFIG_HOME")) {
+            return PathBuf::from(dir).join("blender-agent").join("config.json");
+        }
+        if let Some(home) = non_empty_os(std::env::var_os("HOME")) {
+            return PathBuf::from(home)
+                .join(".config")
+                .join("blender-agent")
+                .join("config.json");
+        }
+        std::env::temp_dir()
+            .join("blender-agent")
+            .join("config.json")
+    }
+
+    /// Load the default config file and apply environment overrides.
+    pub fn load() -> Result<Self, ConfigError> {
+        Self::load_from(Self::config_path())
+    }
+
+    /// Load the given path and apply environment overrides.
+    pub fn load_from(path: impl AsRef<Path>) -> Result<Self, ConfigError> {
+        let mut config = Self::load_file(path)?;
+        config.apply_env_overrides()?;
+        Ok(config)
+    }
+
+    /// Load only the JSON file, without environment overrides.
+    ///
+    /// A missing or whitespace-only file yields defaults. Unknown fields are
+    /// ignored so a newer config remains readable by an older daemon.
+    pub fn load_file(path: impl AsRef<Path>) -> Result<Self, ConfigError> {
+        let path = path.as_ref();
+        let text = match std::fs::read_to_string(path) {
+            Ok(text) => text,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Self::default()),
+            Err(source) => {
+                return Err(ConfigError::Read {
+                    path: path.to_path_buf(),
+                    source,
+                });
+            }
+        };
+        if text.trim().is_empty() {
+            return Ok(Self::default());
+        }
+        serde_json::from_str(&text).map_err(|source| ConfigError::Parse {
+            path: path.to_path_buf(),
+            source,
+        })
+    }
+
+    /// Save to the resolved default config path, returning the path written.
+    pub fn save(&self) -> Result<PathBuf, ConfigError> {
+        let path = Self::config_path();
+        self.save_to(&path)?;
+        Ok(path)
+    }
+
+    /// Atomically write pretty JSON with a trailing newline.
+    pub fn save_to(&self, path: impl AsRef<Path>) -> Result<(), ConfigError> {
+        let path = path.as_ref();
+        let parent = path
+            .parent()
+            .filter(|p| !p.as_os_str().is_empty())
+            .unwrap_or_else(|| Path::new("."));
+        std::fs::create_dir_all(parent).map_err(|source| ConfigError::Write {
+            path: path.to_path_buf(),
+            source,
+        })?;
+
+        let mut json = serde_json::to_string_pretty(self)
+            .map_err(|source| ConfigError::Serialize { source })?;
+        json.push('\n');
+
+        static SEQ: AtomicU64 = AtomicU64::new(0);
+        let nonce = SEQ.fetch_add(1, Ordering::Relaxed);
+        let file_name = path
+            .file_name()
+            .map(|s| s.to_string_lossy().into_owned())
+            .unwrap_or_else(|| "config.json".to_string());
+        let tmp = parent.join(format!(".{file_name}.tmp-{}-{nonce}", std::process::id()));
+
+        let result = (|| {
+            let mut f = std::fs::OpenOptions::new()
+                .create_new(true)
+                .write(true)
+                .mode(0o600)
+                .open(&tmp)?;
+            f.write_all(json.as_bytes())?;
+            f.sync_all()?;
+            drop(f);
+            std::fs::rename(&tmp, path)?;
+            Ok::<(), std::io::Error>(())
+        })();
+        if let Err(source) = result {
+            let _ = std::fs::remove_file(&tmp);
+            return Err(ConfigError::Write {
+                path: path.to_path_buf(),
+                source,
+            });
+        }
+        restrict_permissions(path);
+        Ok(())
+    }
+
+    /// Apply all BLENDER_AGENT_* overrides to this config.
+    pub fn apply_env_overrides(&mut self) -> Result<(), ConfigError> {
+        self.apply_env_overrides_with(|name| std::env::var(name).ok())
+    }
+
+    /// Apply overrides from a lookup function. Useful for tests and for callers
+    /// that already hold a sanitized environment snapshot.
+    pub fn apply_env_overrides_with<F>(&mut self, mut get: F) -> Result<(), ConfigError>
+    where
+        F: FnMut(&str) -> Option<String>,
+    {
+        if let Some(value) = clean(&mut get, "BLENDER_AGENT_DEFAULT_ENGINE") {
+            self.default_engine = require_non_empty("BLENDER_AGENT_DEFAULT_ENGINE", value)?;
+        }
+        if let Some(value) = clean(&mut get, "BLENDER_AGENT_CYCLES_DEVICE") {
+            self.cycles_device = require_non_empty("BLENDER_AGENT_CYCLES_DEVICE", value)?;
+        }
+        if let Some(value) = clean(&mut get, "BLENDER_AGENT_POOL_SIZE") {
+            self.pool_size = parse_env("BLENDER_AGENT_POOL_SIZE", &value)?;
+        }
+        if let Some(value) = clean(&mut get, "BLENDER_AGENT_PREWARM_SHADERS") {
+            self.prewarm_shaders = parse_bool("BLENDER_AGENT_PREWARM_SHADERS", &value)?;
+        }
+        if let Some(value) = clean(&mut get, "BLENDER_AGENT_CACHE_DIR") {
+            self.cache_dir = if value.is_empty() {
+                None
+            } else {
+                Some(PathBuf::from(value))
+            };
+        }
+        if let Some(value) = clean(&mut get, "BLENDER_AGENT_DEFAULT_TIMEOUT_MS") {
+            self.default_timeout_ms = parse_env("BLENDER_AGENT_DEFAULT_TIMEOUT_MS", &value)?;
+        }
+        if let Some(value) = clean(&mut get, "BLENDER_AGENT_PYTHON_TIMEOUT_MS") {
+            self.python_timeout_ms = parse_env("BLENDER_AGENT_PYTHON_TIMEOUT_MS", &value)?;
+        }
+        if let Some(value) = clean(&mut get, "BLENDER_AGENT_IDLE_SHUTDOWN_SECS") {
+            self.idle_shutdown_secs = parse_env("BLENDER_AGENT_IDLE_SHUTDOWN_SECS", &value)?;
+        }
+        if let Some(value) = clean(&mut get, "BLENDER_AGENT_LOG_LEVEL") {
+            self.log_level = require_non_empty("BLENDER_AGENT_LOG_LEVEL", value)?;
+        }
+        if let Some(value) = clean(&mut get, "BLENDER_AGENT_PREVIEW_MODE") {
+            self.preview_mode = require_non_empty("BLENDER_AGENT_PREVIEW_MODE", value)?;
+        }
+        if let Some(value) = clean(&mut get, "BLENDER_AGENT_INLINE_THUMBNAIL_MAX_DIM") {
+            self.inline_thumbnail_max_dim =
+                parse_env("BLENDER_AGENT_INLINE_THUMBNAIL_MAX_DIM", &value)?;
+        }
+        Ok(())
+    }
+
+    /// Consuming variant of apply_env_overrides.
+    pub fn with_env_overrides(mut self) -> Result<Self, ConfigError> {
+        self.apply_env_overrides()?;
+        Ok(self)
+    }
+}
+
+fn clean<F>(get: &mut F, name: &str) -> Option<String>
+where
+    F: FnMut(&str) -> Option<String>,
+{
+    get(name).map(|value| value.trim().to_string())
+}
+
+fn require_non_empty(var: &'static str, value: String) -> Result<String, ConfigError> {
+    if value.is_empty() {
+        Err(ConfigError::InvalidEnv {
+            var,
+            value,
+            reason: "must not be empty".to_string(),
+        })
+    } else {
+        Ok(value)
+    }
+}
+
+fn parse_env<T>(var: &'static str, value: &str) -> Result<T, ConfigError>
+where
+    T: std::str::FromStr,
+{
+    value.parse().map_err(|_| ConfigError::InvalidEnv {
+        var,
+        value: value.to_string(),
+        reason: format!("expected a {}", std::any::type_name::<T>()),
+    })
+}
+
+fn parse_bool(var: &'static str, value: &str) -> Result<bool, ConfigError> {
+    match value.to_ascii_lowercase().as_str() {
+        "1" | "true" | "yes" | "on" => Ok(true),
+        "0" | "false" | "no" | "off" => Ok(false),
+        _ => Err(ConfigError::InvalidEnv {
+            var,
+            value: value.to_string(),
+            reason: "expected one of true/false, 1/0, yes/no, on/off".to_string(),
+        }),
+    }
+}
+
+fn non_empty_os(value: Option<std::ffi::OsString>) -> Option<std::ffi::OsString> {
+    value.filter(|v| !v.is_empty())
+}
+
+fn restrict_permissions(path: &Path) {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600));
     }
 }

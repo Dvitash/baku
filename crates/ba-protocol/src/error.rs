@@ -1,7 +1,13 @@
+//! Stable error codes and agent-friendly error payloads.
+//!
+//! Every error crossing the wire carries a code, a human-readable message and
+//! (unless the caller supplied a more specific one) a default fix hint telling
+//! the agent what to try next.
+
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "SCREAMING_SNAKE_CASE")]
 pub enum ErrorCode {
     AuthError,
@@ -17,7 +23,77 @@ pub enum ErrorCode {
     InternalError,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+impl ErrorCode {
+    /// Wire representation (matches the serde rename).
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::AuthError => "AUTH_ERROR",
+            Self::ParseError => "PARSE_ERROR",
+            Self::UnknownCommand => "UNKNOWN_COMMAND",
+            Self::ValidationError => "VALIDATION_ERROR",
+            Self::NotFound => "NOT_FOUND",
+            Self::InvalidState => "INVALID_STATE",
+            Self::DriverUnsafe => "DRIVER_UNSAFE",
+            Self::BlenderError => "BLENDER_ERROR",
+            Self::JobCancelled => "JOB_CANCELLED",
+            Self::Timeout => "TIMEOUT",
+            Self::InternalError => "INTERNAL_ERROR",
+        }
+    }
+
+    /// A concise, actionable default hint for this error class.
+    pub fn fix_hint(self) -> &'static str {
+        match self {
+            Self::AuthError => {
+                "Set BLENDER_AGENT_TOKEN to the daemon token, or start a daemon without a token."
+            }
+            Self::ParseError => {
+                "Send exactly one 4-byte big-endian length-prefixed UTF-8 JSON frame (at most 32 MiB)."
+            }
+            Self::UnknownCommand => {
+                "Run 'ba commands' to list commands or 'ba search <term>' to find one by description."
+            }
+            Self::ValidationError => {
+                "Run 'ba describe <command>' to inspect required fields, types and examples."
+            }
+            Self::NotFound => {
+                "Check the name or path with 'ba scene.inspect' or 'ba session.info', then retry."
+            }
+            Self::InvalidState => {
+                "Reset the session with 'ba session.reset' or satisfy the command's stated preconditions."
+            }
+            Self::DriverUnsafe => {
+                "Use a simple-expression driver, or pass allow_python_expr=true to permit Python."
+            }
+            Self::BlenderError => {
+                "Inspect the daemon log and retry; simplify the scene if Blender reports a crash or OOM."
+            }
+            Self::JobCancelled => "Start a new job; a cancelled job cannot be resumed.",
+            Self::Timeout => {
+                "Increase timeout_ms, or split the work into smaller frame ranges or batches."
+            }
+            Self::InternalError => {
+                "Retry once; if it persists, report the command name and daemon log excerpt."
+            }
+        }
+    }
+
+    /// Whether retrying the same request may succeed without changing inputs.
+    pub fn is_retryable(self) -> bool {
+        matches!(
+            self,
+            Self::Timeout | Self::InternalError | Self::BlenderError
+        )
+    }
+}
+
+impl std::fmt::Display for ErrorCode {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct ErrorBody {
     pub code: ErrorCode,
     pub message: String,
@@ -25,6 +101,34 @@ pub struct ErrorBody {
     pub fix_hint: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub details: Option<Value>,
+}
+
+impl ErrorBody {
+    pub fn new(code: ErrorCode, message: impl Into<String>) -> Self {
+        Self {
+            code,
+            message: message.into(),
+            fix_hint: None,
+            details: None,
+        }
+    }
+
+    pub fn with_hint(mut self, hint: impl Into<String>) -> Self {
+        self.fix_hint = Some(hint.into());
+        self
+    }
+
+    pub fn with_details(mut self, details: Value) -> Self {
+        self.details = Some(details);
+        self
+    }
+
+    /// The explicit hint if present, otherwise the code's default hint.
+    pub fn effective_fix_hint(&self) -> &str {
+        self.fix_hint
+            .as_deref()
+            .unwrap_or_else(|| self.code.fix_hint())
+    }
 }
 
 #[derive(Debug, Clone, thiserror::Error)]
@@ -51,16 +155,27 @@ impl CommandError {
         self
     }
 
+    /// Alias for with_hint, named after the wire field.
+    pub fn with_fix_hint(self, hint: impl Into<String>) -> Self {
+        self.with_hint(hint)
+    }
+
     pub fn with_details(mut self, details: Value) -> Self {
         self.details = Some(details);
         self
     }
 
+    /// Convert to the wire body, filling in the code's default hint when the
+    /// handler did not provide a more specific one.
     pub fn to_body(&self) -> ErrorBody {
         ErrorBody {
             code: self.code,
             message: self.message.clone(),
-            fix_hint: self.fix_hint.clone(),
+            fix_hint: Some(
+                self.fix_hint
+                    .clone()
+                    .unwrap_or_else(|| self.code.fix_hint().to_string()),
+            ),
             details: self.details.clone(),
         }
     }

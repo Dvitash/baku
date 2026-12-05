@@ -1,0 +1,517 @@
+//! RS-01 acceptance tests: framing, config, /dev/shm mesh codec and envelopes.
+
+use ba_protocol::*;
+use serde_json::{Value, json};
+use std::fs;
+use std::io::Write;
+use std::os::unix::net::UnixStream;
+use std::path::PathBuf;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::{Duration, Instant};
+
+static NEXT_ID: AtomicU64 = AtomicU64::new(0);
+
+fn temp_dir(tag: &str) -> PathBuf {
+    let path = std::env::temp_dir().join(format!(
+        "ba-rs01-{tag}-{}-{}",
+        std::process::id(),
+        NEXT_ID.fetch_add(1, Ordering::Relaxed)
+    ));
+    fs::create_dir_all(&path).unwrap();
+    path
+}
+
+#[test]
+fn framing_roundtrip_eof_and_limits() {
+    let (mut a, mut b) = UnixStream::pair().unwrap();
+    let req = Request::new("object.create", json!({"name": "Cube", "type": "MESH"}))
+        .with_id("req-1")
+        .with_token("secret");
+    write_frame(&mut a, &req).unwrap();
+    let got: Request = read_frame(&mut b).unwrap().expect("one frame");
+    assert_eq!(got.id.as_deref(), Some("req-1"));
+    assert_eq!(got.cmd, "object.create");
+    assert_eq!(got.params["name"], "Cube");
+    assert_eq!(got.token.as_deref(), Some("secret"));
+
+    let resp = Response::ok(Some("req-1".into()), json!({"ok": true}), 1.23456);
+    write_frame(&mut b, &resp).unwrap();
+    let got: Response = read_frame(&mut a).unwrap().unwrap();
+    assert!(got.is_ok());
+    assert_eq!(got.ms, 1.235);
+    assert!(got.error_code().is_none());
+
+    // Clean EOF on a frame boundary is None.
+    drop(a);
+    assert!(read_frame::<_, Request>(&mut b).unwrap().is_none());
+
+    // A partial length prefix is truncation, not EOF.
+    let (mut a, mut b) = UnixStream::pair().unwrap();
+    a.write_all(&[0, 0]).unwrap();
+    a.shutdown(std::net::Shutdown::Write).unwrap();
+    let err = read_frame::<_, Request>(&mut b).unwrap_err();
+    assert_eq!(err.kind(), std::io::ErrorKind::UnexpectedEof);
+    assert!(err.to_string().contains("length prefix"));
+
+    // Zero length is rejected.
+    let (mut a, mut b) = UnixStream::pair().unwrap();
+    a.write_all(&0u32.to_be_bytes()).unwrap();
+    let err = read_frame::<_, Request>(&mut b).unwrap_err();
+    assert_eq!(err.kind(), std::io::ErrorKind::InvalidData);
+    assert!(err.to_string().contains("length 0"));
+
+    // Declared size above the 32 MiB cap is rejected before allocating.
+    let (mut a, mut b) = UnixStream::pair().unwrap();
+    a.write_all(&((MAX_FRAME_BYTES + 1) as u32).to_be_bytes())
+        .unwrap();
+    let err = read_frame::<_, Request>(&mut b).unwrap_err();
+    assert_eq!(err.kind(), std::io::ErrorKind::InvalidData);
+    assert!(err.to_string().contains("exceeds"));
+
+    // A short payload is truncation.
+    let (mut a, mut b) = UnixStream::pair().unwrap();
+    a.write_all(&10u32.to_be_bytes()).unwrap();
+    a.write_all(b"abc").unwrap();
+    a.shutdown(std::net::Shutdown::Write).unwrap();
+    let err = read_frame::<_, Request>(&mut b).unwrap_err();
+    assert_eq!(err.kind(), std::io::ErrorKind::UnexpectedEof);
+    assert!(err.to_string().contains("JSON payload"));
+
+    // Write-side limit failures leave the output untouched.
+    let mut out = Vec::new();
+    let err = write_frame_with_limit(&mut out, &"x".repeat(128), 32).unwrap_err();
+    assert_eq!(err.kind(), std::io::ErrorKind::InvalidInput);
+    assert!(out.is_empty());
+
+    // encode_frame produces the same prefix + payload framing.
+    let encoded = encode_frame(&Request::new("session.ping", json!({}))).unwrap();
+    assert_eq!(
+        u32::from_be_bytes(encoded[..4].try_into().unwrap()) as usize,
+        encoded.len() - 4
+    );
+    let decoded: Request = serde_json::from_slice(&encoded[4..]).unwrap();
+    assert_eq!(decoded.cmd, "session.ping");
+
+    // Invalid JSON with a valid prefix is a parse error.
+    let (mut a, mut b) = UnixStream::pair().unwrap();
+    a.write_all(&3u32.to_be_bytes()).unwrap();
+    a.write_all(b"{x}").unwrap();
+    let err = read_frame::<_, Request>(&mut b).unwrap_err();
+    assert_eq!(err.kind(), std::io::ErrorKind::InvalidData);
+    assert!(err.to_string().contains("invalid JSON frame"));
+}
+
+#[test]
+fn framing_socketpair_latency_under_50us() {
+    let (mut a, mut b) = UnixStream::pair().unwrap();
+    let req = Request::new("session.ping", json!({"id": 1}));
+    for _ in 0..16 {
+        write_frame(&mut a, &req).unwrap();
+        let _: Request = read_frame(&mut b).unwrap().unwrap();
+    }
+
+    const ITERS: u32 = 256;
+    let started = Instant::now();
+    for _ in 0..ITERS {
+        write_frame(&mut a, &req).unwrap();
+        let got: Request = read_frame(&mut b).unwrap().unwrap();
+        assert_eq!(got.cmd, "session.ping");
+    }
+    let elapsed = started.elapsed();
+    let avg = elapsed / ITERS;
+    println!(
+        "frame round-trip: avg {:.2} us over {} frames (total {:?})",
+        avg.as_secs_f64() * 1_000_000.0,
+        ITERS,
+        elapsed
+    );
+    assert!(
+        avg < Duration::from_micros(50),
+        "average frame round-trip {:?} exceeded the 50 us target",
+        avg
+    );
+}
+
+#[test]
+fn config_json_roundtrip_defaults_and_env_overrides() {
+    let dir = temp_dir("config");
+    let path = dir.join("nested").join("config.json");
+
+    let custom = BaConfig {
+        default_engine: "CYCLES".into(),
+        cycles_device: "CUDA".into(),
+        pool_size: 4,
+        prewarm_shaders: true,
+        cache_dir: Some(dir.join("cache")),
+        default_timeout_ms: 1234,
+        python_timeout_ms: 5678,
+        idle_shutdown_secs: 42,
+        log_level: "debug".into(),
+        preview_mode: "workbench".into(),
+        inline_thumbnail_max_dim: 640,
+    };
+    custom.save_to(&path).unwrap();
+
+    let text = fs::read_to_string(&path).unwrap();
+    assert!(text.ends_with('\n'));
+    assert!(text.contains("\"pool_size\": 4"));
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let mode = fs::metadata(&path).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode, 0o600, "config should be private");
+    }
+
+    assert_eq!(BaConfig::load_file(&path).unwrap(), custom);
+
+    // Missing fields fall back to defaults through #[serde(default)].
+    let partial = dir.join("partial.json");
+    fs::write(&partial, "{\"pool_size\": 7}").unwrap();
+    let loaded = BaConfig::load_file(&partial).unwrap();
+    assert_eq!(loaded.pool_size, 7);
+    assert_eq!(loaded.default_engine, BaConfig::default().default_engine);
+
+    // A missing or blank file is valid and yields defaults.
+    assert_eq!(
+        BaConfig::load_file(dir.join("does-not-exist.json")).unwrap(),
+        BaConfig::default()
+    );
+    let blank = dir.join("blank.json");
+    fs::write(&blank, "  \n\t").unwrap();
+    assert_eq!(BaConfig::load_file(&blank).unwrap(), BaConfig::default());
+
+    let bad = dir.join("bad.json");
+    fs::write(&bad, "{not json").unwrap();
+    assert!(matches!(
+        BaConfig::load_file(&bad),
+        Err(ConfigError::Parse { .. })
+    ));
+
+    let values = [
+        ("BLENDER_AGENT_DEFAULT_ENGINE", "BLENDER_EEVEE_NEXT"),
+        ("BLENDER_AGENT_CYCLES_DEVICE", "OPTIX"),
+        ("BLENDER_AGENT_POOL_SIZE", "8"),
+        ("BLENDER_AGENT_PREWARM_SHADERS", "YES"),
+        ("BLENDER_AGENT_CACHE_DIR", "/tmp/ba-cache"),
+        ("BLENDER_AGENT_DEFAULT_TIMEOUT_MS", "9000"),
+        ("BLENDER_AGENT_PYTHON_TIMEOUT_MS", "12000"),
+        ("BLENDER_AGENT_IDLE_SHUTDOWN_SECS", "0"),
+        ("BLENDER_AGENT_LOG_LEVEL", "trace"),
+        ("BLENDER_AGENT_PREVIEW_MODE", "eevee_full"),
+        ("BLENDER_AGENT_INLINE_THUMBNAIL_MAX_DIM", "512"),
+    ];
+    let mut config = BaConfig::default();
+    config
+        .apply_env_overrides_with(|name| {
+            values
+                .iter()
+                .find(|(key, _)| *key == name)
+                .map(|(_, value)| (*value).to_string())
+        })
+        .unwrap();
+    assert_eq!(config.default_engine, "BLENDER_EEVEE_NEXT");
+    assert_eq!(config.cycles_device, "OPTIX");
+    assert_eq!(config.pool_size, 8);
+    assert!(config.prewarm_shaders);
+    assert_eq!(
+        config.cache_dir.as_deref(),
+        Some(std::path::Path::new("/tmp/ba-cache"))
+    );
+    assert_eq!(config.default_timeout_ms, 9000);
+    assert_eq!(config.python_timeout_ms, 12000);
+    assert_eq!(config.idle_shutdown_secs, 0);
+    assert_eq!(config.log_level, "trace");
+    assert_eq!(config.preview_mode, "eevee_full");
+    assert_eq!(config.inline_thumbnail_max_dim, 512);
+
+    // An empty cache dir disables the cache; whitespace is trimmed.
+    let mut config = BaConfig::default();
+    config
+        .apply_env_overrides_with(|name| {
+            (name == "BLENDER_AGENT_CACHE_DIR").then(|| "   ".to_string())
+        })
+        .unwrap();
+    assert_eq!(config.cache_dir, None);
+
+    // Bad values are reported with the variable name.
+    let mut config = BaConfig::default();
+    let err = config
+        .apply_env_overrides_with(|name| {
+            (name == "BLENDER_AGENT_POOL_SIZE").then(|| "many".to_string())
+        })
+        .unwrap_err();
+    assert!(matches!(err, ConfigError::InvalidEnv { var, .. } if var == "BLENDER_AGENT_POOL_SIZE"));
+    assert!(err.to_string().contains("expected a"));
+
+    let err = config
+        .apply_env_overrides_with(|name| {
+            (name == "BLENDER_AGENT_PREWARM_SHADERS").then(|| "sometimes".to_string())
+        })
+        .unwrap_err();
+    assert!(
+        matches!(err, ConfigError::InvalidEnv { var, .. } if var == "BLENDER_AGENT_PREWARM_SHADERS")
+    );
+
+    assert_eq!(ENV_OVERRIDES.len(), 11);
+    assert!(BaConfig::config_path().ends_with("config.json"));
+
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn shm_mesh_codec_roundtrip_and_validation() {
+    let mesh = MeshBuffers::new(
+        vec![
+            0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 1.0, 1.0, 0.0, 0.0, 1.0, 0.0, 0.5, 0.5, 1.0,
+        ],
+        vec![0, 1, 2, 3, 0, 3, 4],
+        vec![4, 3],
+    );
+    mesh.validate().unwrap();
+    assert_eq!(mesh.vertex_count(), 5);
+    assert_eq!(mesh.face_count(), 2);
+    let expected_len = mesh.encoded_len().unwrap();
+    assert_eq!(expected_len, 44 + 5 * 3 * 4 + 7 * 4 + 2 * 4);
+
+    let dir = temp_dir("shm");
+    let path = dir.join("mesh-cube.bin");
+    write_mesh_shm_to(&path, &mesh).unwrap();
+    assert_eq!(fs::metadata(&path).unwrap().len(), expected_len);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let mode = fs::metadata(&path).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode, 0o600, "mesh buffers should be private");
+    }
+    let bytes = fs::read(&path).unwrap();
+    assert_eq!(&bytes[..8], b"BAMESH01");
+    assert_eq!(u32::from_le_bytes(bytes[8..12].try_into().unwrap()), 1);
+    assert_eq!(u64::from_le_bytes(bytes[12..20].try_into().unwrap()), 5);
+
+    let loaded = read_mesh_shm(&path).unwrap();
+    assert_eq!(loaded, mesh);
+
+    // Triangle convenience constructor.
+    let triangles = MeshBuffers::from_triangles(
+        vec![0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0, 0.0],
+        vec![0, 1, 2],
+    );
+    triangles.validate().unwrap();
+    assert_eq!(triangles.face_sizes, vec![3]);
+    assert_eq!(triangles.encoded_len().unwrap(), 44 + 9 * 4 + 3 * 4 + 4);
+
+    // Named buffers land in the shared-memory base dir with a sanitized name.
+    let named = write_mesh_shm("rs01/test mesh", &triangles).unwrap();
+    assert!(named.starts_with(shm_base_dir()));
+    let name = named.file_name().unwrap().to_string_lossy();
+    assert!(name.starts_with("mesh-rs01_test_mesh-"));
+    assert!(name.ends_with(".bin"));
+    assert_eq!(read_mesh_shm(&named).unwrap(), triangles);
+    remove_mesh_shm(&named).unwrap();
+    assert!(read_mesh_shm(&named).is_err());
+
+    // Structural validation.
+    assert!(
+        MeshBuffers::new(vec![0.0; 4], vec![], vec![])
+            .validate()
+            .is_err()
+    );
+    assert!(
+        MeshBuffers::new(vec![0.0; 9], vec![0, 1, 2], vec![0])
+            .validate()
+            .is_err()
+    );
+    assert!(
+        MeshBuffers::new(vec![0.0; 9], vec![0, 1, 9], vec![3])
+            .validate()
+            .is_err()
+    );
+    assert!(
+        MeshBuffers::new(vec![0.0; 9], vec![0, 1, 2], vec![2, 2])
+            .validate()
+            .is_err()
+    );
+    assert!(
+        MeshBuffers::new(vec![0.0; 9], vec![0, 1, 2], vec![])
+            .validate()
+            .is_err()
+    );
+
+    // Corrupt payload detected by checksum.
+    let corrupt = dir.join("corrupt.bin");
+    let mut corrupted = bytes.clone();
+    let last = corrupted.len() - 1;
+    corrupted[last] ^= 0xff;
+    fs::write(&corrupt, &corrupted).unwrap();
+    assert!(matches!(
+        read_mesh_shm(&corrupt),
+        Err(ShmError::Checksum { .. })
+    ));
+
+    // Bad magic.
+    let magic = dir.join("magic.bin");
+    let mut bad_magic = bytes.clone();
+    bad_magic[0] = b'X';
+    fs::write(&magic, &bad_magic).unwrap();
+    assert!(matches!(read_mesh_shm(&magic), Err(ShmError::BadMagic)));
+
+    // Unsupported version is rejected before payload parsing.
+    let version = dir.join("version.bin");
+    let mut bad_version = bytes.clone();
+    bad_version[8..12].copy_from_slice(&2u32.to_le_bytes());
+    fs::write(&version, &bad_version).unwrap();
+    assert!(matches!(
+        read_mesh_shm(&version),
+        Err(ShmError::UnsupportedVersion(2))
+    ));
+
+    // Truncated, trailing and header-only inputs.
+    let truncated = dir.join("truncated.bin");
+    fs::write(&truncated, &bytes[..bytes.len() - 1]).unwrap();
+    assert!(matches!(
+        read_mesh_shm(&truncated),
+        Err(ShmError::Truncated { .. })
+    ));
+    let trailing = dir.join("trailing.bin");
+    let mut extra = bytes.clone();
+    extra.push(0);
+    fs::write(&trailing, &extra).unwrap();
+    assert!(matches!(
+        read_mesh_shm(&trailing),
+        Err(ShmError::Trailing { .. })
+    ));
+    let short = dir.join("short.bin");
+    fs::write(&short, &bytes[..20]).unwrap();
+    assert!(matches!(
+        read_mesh_shm(&short),
+        Err(ShmError::Truncated { expected: 44, .. })
+    ));
+
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn error_codes_and_fix_hints() {
+    let codes = [
+        ErrorCode::AuthError,
+        ErrorCode::ParseError,
+        ErrorCode::UnknownCommand,
+        ErrorCode::ValidationError,
+        ErrorCode::NotFound,
+        ErrorCode::InvalidState,
+        ErrorCode::DriverUnsafe,
+        ErrorCode::BlenderError,
+        ErrorCode::JobCancelled,
+        ErrorCode::Timeout,
+        ErrorCode::InternalError,
+    ];
+    for code in codes {
+        assert!(!code.fix_hint().is_empty(), "{code:?} needs a fix hint");
+        assert_eq!(
+            serde_json::to_value(code).unwrap(),
+            Value::String(code.as_str().to_string())
+        );
+        assert_eq!(code.to_string(), code.as_str());
+
+        let err = CommandError::new(code, "boom").to_body();
+        assert_eq!(err.code, code);
+        assert_eq!(err.fix_hint.as_deref(), Some(code.fix_hint()));
+        assert_eq!(err.effective_fix_hint(), code.fix_hint());
+        assert_eq!(err.message, "boom");
+    }
+
+    assert!(ErrorCode::Timeout.is_retryable());
+    assert!(ErrorCode::InternalError.is_retryable());
+    assert!(!ErrorCode::ValidationError.is_retryable());
+
+    let err = CommandError::new(ErrorCode::NotFound, "no such object")
+        .with_fix_hint("Call scene.inspect first.")
+        .with_details(json!({"name": "Ghost"}));
+    let body = err.to_body();
+    assert_eq!(body.fix_hint.as_deref(), Some("Call scene.inspect first."));
+    assert_eq!(body.effective_fix_hint(), "Call scene.inspect first.");
+    assert_eq!(body.details.unwrap()["name"], "Ghost");
+
+    let body = ErrorBody::new(ErrorCode::ValidationError, "bad")
+        .with_details(json!({"errors": ["params.name"]}));
+    assert_eq!(
+        body.effective_fix_hint(),
+        ErrorCode::ValidationError.fix_hint()
+    );
+
+    // Wire round-trip includes the hint and omits empty details.
+    let encoded = serde_json::to_value(err.to_body()).unwrap();
+    assert_eq!(encoded["code"], "NOT_FOUND");
+    assert_eq!(encoded["fix_hint"], "Call scene.inspect first.");
+    assert!(encoded.get("details").is_some());
+}
+
+#[test]
+fn status_and_progress_envelopes() {
+    let statuses = [
+        (JobStatus::Queued, "queued"),
+        (JobStatus::Running, "running"),
+        (JobStatus::Succeeded, "succeeded"),
+        (JobStatus::Failed, "failed"),
+        (JobStatus::Cancelled, "cancelled"),
+        (JobStatus::TimedOut, "timed_out"),
+    ];
+    for (status, wire) in statuses {
+        assert_eq!(
+            serde_json::to_value(status).unwrap(),
+            Value::String(wire.into())
+        );
+        assert_eq!(
+            serde_json::from_value::<JobStatus>(Value::String(wire.into())).unwrap(),
+            status
+        );
+        assert_eq!(status.as_str(), wire);
+        assert_eq!(status.to_string(), wire);
+    }
+    assert_eq!(JobStatus::default(), JobStatus::Queued);
+    assert!(JobStatus::Queued.is_active());
+    assert!(JobStatus::Running.is_active());
+    assert!(!JobStatus::Running.is_terminal());
+    assert!(JobStatus::Succeeded.is_terminal());
+    assert!(JobStatus::Failed.is_terminal());
+    assert!(JobStatus::Cancelled.is_terminal());
+    assert!(JobStatus::TimedOut.is_terminal());
+    assert_eq!(
+        serde_json::from_value::<JobStatus>(json!("completed")).unwrap(),
+        JobStatus::Succeeded
+    );
+
+    let event = ProgressEvent::new("job-1", 4, 3, 10, "render");
+    assert!((event.progress - 0.3).abs() < 1e-6);
+    assert!((event.percent() - 30.0).abs() < 1e-4);
+    assert!(!event.is_complete());
+    assert_eq!(event.frame, 4);
+    assert_eq!(event.stage, "render");
+
+    let done = ProgressEvent::new("job-1", 10, 10, 10, "done");
+    assert_eq!(done.progress, 1.0);
+    assert!(done.is_complete());
+
+    let over = ProgressEvent::new("job-1", 99, 20, 10, "done");
+    assert_eq!(over.progress, 1.0);
+    assert_eq!(over.percent(), 100.0);
+
+    let under = ProgressEvent::new("job-1", 1, -5, 10, "starting");
+    assert_eq!(under.progress, 0.0);
+
+    let zero = ProgressEvent::new("job-1", 0, 0, 0, "idle");
+    assert_eq!(zero.progress, 0.0);
+    assert!(!zero.is_complete());
+
+    let encoded = serde_json::to_value(&event).unwrap();
+    assert_eq!(encoded["job_id"], "job-1");
+    let decoded: ProgressEvent = serde_json::from_value(encoded).unwrap();
+    assert_eq!(decoded, event);
+
+    let err = ErrorBody::new(ErrorCode::JobCancelled, "cancelled by user");
+    let resp = Response::err(Some("job-1".into()), err, f64::NAN);
+    assert!(!resp.is_ok());
+    assert_eq!(resp.error_code(), Some(ErrorCode::JobCancelled));
+    assert_eq!(resp.ms, 0.0);
+    assert!(resp.result.is_none());
+}
