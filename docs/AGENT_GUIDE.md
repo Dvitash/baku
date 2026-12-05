@@ -1,170 +1,201 @@
-# Agent Guide: Driving blender-agent
+# Agent Guide: driving blender-agent
 
-> Audience: an AI agent (or the human supervising one) that needs to build, inspect,
-> animate and render a Blender scene through typed commands.
+> Audience: an AI agent (or the human supervising one) building, inspecting,
+> animating and rendering a Blender scene through typed commands.
 >
-> Status: Milestone 1 complete (56 typed commands merged and tested against Blender 5.3.0).
-> Treat `ba commands`, `ba describe <command>`, and the generated `docs/COMMANDS.md` as
-> the single source of truth for parameter names and schemas.
+> The Rust rewrite keeps Blender in-process. `ba` is a thin client; a warm
+> `ba-daemon` owns the scene, GPU context and shader caches. Treat
+> `ba commands`, `ba describe <command>`, `ba search <text>` and the generated
+> `docs/COMMANDS.md` as the single source of truth for parameters.
 
 ## 1. Mental model
 
-- One long-lived `blender -b --factory-startup` daemon owns the scene, the Vulkan
-  device and the warm EEVEE shader cache. Commands are cheap; process restarts are not.
-- Every action is a typed command in one registry. The same command is reachable over
-  the Unix-socket JSON-RPC protocol, the `ba` CLI, and MCP. MCP tool names replace
-  dots with underscores (`scene.inspect` becomes `scene_inspect`).
-- The daemon is single-threaded on Blender's main thread. Long renders block other
-  commands, so keep interactive look-dev small and offload final sequences.
-- State persists between calls. There is no interactive undo stack in background
-  Blender; snapshots are your undo and branch mechanism.
+- **Two binaries, one engine.** `ba` (CLI/MCP client, links only libc) talks over a
+  0600 Unix socket to `ba-daemon`, which links Blender 5.3.0 in-process through
+  `libblender_agent.so`. There is no `blender -b` subprocess and no per-call
+  startup or shader compile.
+- **Warm state.** The scene, depsgraph, Vulkan device and EEVEE pipeline cache persist
+  between commands. Use one named session (`--session NAME`) for a whole task.
+- **One main-thread actor.** Commands execute on Blender's main thread, in order.
+  Cheap edits and small previews are milliseconds; long renders are queued as
+  background jobs (section 6).
+- **Everything is a registered command.** The same `CommandSpec` drives JSON Schema
+  validation, CLI help, MCP tool schemas and `docs/COMMANDS.md`. MCP tool names
+  replace dots with underscores (`scene.inspect` -> `scene_inspect`).
+- **State persists; snapshots are undo.** Background Blender has no interactive undo
+  stack. Snapshot before destructive work and restore or branch instead of rebuilding.
+- **The GPU is shared.** Renders are opt-in and small until asked otherwise. Do not
+  leave daemons, workers or renders running; `ba-daemon` releases VRAM on its idle
+  timeout, and `ba daemon stop` releases it immediately.
 
-## 2. The observe-act loop
+## 2. Find the right command
 
-Use this loop for every meaningful change:
+```bash
+ba commands                         # names, grouped by category
+ba search "contact sheet"           # filter by name, summary, description, category
+ba describe render.preview          # full schema, cost, side effects, example
+ba docs --check                     # is docs/COMMANDS.md current?
+```
 
-~~~text
-inspect -> snapshot (if risky) -> act -> preview or contact sheet -> inspect/validate
-   ^                                                                      |
-   +-------------------------- restore on failure <----------------------+
-~~~
+Inside a scene you can also ask Blender itself:
 
-1. **Inspect before touching anything.** `scene.inspect` for the object map,
-   `scene.object_inspect` for one object's evaluated bounds, mesh stats, modifiers,
-   drivers and fcurves.
+- `schema.search` - search RNA properties, operators and node sockets; cheaper than
+  guessing a name.
+- `schema.describe` - exact type, enum values and socket names for one match.
+- `nodegraph.inspect` / `geonodes.inspect` - live socket names before patching.
 
-   ~~~bash
+## 3. The observe-act loop
+
+```text
+inspect -> snapshot (if risky) -> act -> preview / contact sheet -> inspect + validate
+   ^                                                                    |
+   +-------------------------- restore on failure <---------------------+
+```
+
+1. **Inspect before touching anything.**
+
+   ```bash
    ba scene.inspect --json '{"limit": 30, "include_bounds": true}'
    ba scene.object_inspect --json '{"name": "Hero", "frame": 12}'
-   ~~~
+   ```
 
 2. **Snapshot before a risky step.** Risky means destructive or hard to reverse:
    `modifier.apply`, `mesh.bmesh_ops`, `object.join`, `nodegraph.apply` with
-   `mode: "replace"`, bulk `object.delete`, `script.exec`, or a long `ops.call` recipe.
+   `mode: "replace"`, bulk `object.delete`, or any long `ops.call` recipe.
 
-   ~~~bash
+   ```bash
    ba snapshot.save --json '{"name": "before-rig", "note": "working clay blockout"}'
-   ~~~
+   ```
 
 3. **Act in small, coherent batches.** One feature at a time (a material, a rig, a
-   pose) so a failure has an obvious cause. Prefer curated commands over escape
-   hatches.
+   pose). A failure then has an obvious cause.
 
-4. **Look at the result.** `render.preview` writes a small PNG and returns pixel stats.
-   Use it for stills. For motion, render a `render.contact_sheet` instead of many
-   individual frames.
+4. **Look at the result.** Previews write a small PNG and return pixel stats. For
+   motion, render a contact sheet instead of many separate previews.
 
-   ~~~bash
-   ba render.preview --json '{"width": 320, "height": 180, "samples": 4, "frame": 1}'
+   ```bash
+   ba render.preview --json '{"width": 320, "height": 180, "samples": 4, "preview_mode": "eevee_fast"}'
    ba render.contact_sheet --json '{"frames": [1, 6, 12, 18], "tile_width": 320, "tile_height": 180, "samples": 4}'
-   ~~~
+   ```
 
-5. **Inspect and validate again.** `scene.inspect` / `scene.object_inspect` for the
-   structural change, `scene.validate` before calling a milestone done. Check the
-   preview's `is_blank`, `mean_luma` and `clipped_pct` fields rather than assuming.
+5. **Inspect and validate again.** `scene.inspect` or `scene.object_inspect` for
+   structure, `snapshot.diff` for a precise change list, `scene.validate` before
+   calling a milestone done. Read `is_blank`, `mean_luma` and `clipped_pct` rather
+   than assuming a render worked.
 
-6. **Keep or restore.** If the change is wrong, `snapshot.restore` the previous
-   snapshot and try a different branch. Do not stack speculative changes on a broken
-   scene.
+6. **Keep or restore.** If wrong, `snapshot.restore` and try a different branch.
+   Do not stack speculative changes on a broken scene.
 
 A good first contact sequence:
 
-~~~bash
+```bash
 ba session.ping --json '{}'
 ba session.info --json '{}'
 ba scene.inspect --json '{"limit": 20}'
 ba snapshot.save --json '{"name": "start"}'
-~~~
+```
 
-## 3. Snapshots: undo and branching
+## 4. Preview modes and the render budget
 
-Snapshots are `.blend` copies in `/dev/shm`, so they are fast (single-digit
-milliseconds in the prototype) and restoring one does not recompile EEVEE shaders.
-They survive command crashes as long as the daemon process is alive; they are not a
-substitute for `session.save` when you need a file on disk.
+`render.preview` accepts `preview_mode`. Pick the cheapest mode that answers the
+question:
+
+| `preview_mode` | Cost on clay.blend, 320x180 | What it shows |
+| --- | ---: | --- |
+| `workbench` | ~20 ms | Layout, silhouette, framing, object placement. No materials or lighting. |
+| `eevee_fast` | ~280 ms | Materials and lights with `simplify_subdiv = 0`. The default look-dev choice. |
+| `eevee_full` | ~1 s | Production fidelity, including all 58 SUBSURF and 146 DISPLACE modifiers. Use only to judge final detail. |
+
+- `workbench` and `eevee_fast` never toggle shadows or raytracing; changing those
+  settings forces EEVEE to recompile shaders (measured 3.3 s).
+- `render.preview` restores the scene's render settings after the call, so a cheap
+  preview does not silently downgrade the final render.
+- `render.frame` renders one final still at scene resolution/samples.
+- `render.contact_sheet` renders a frame range with **one** `RE_RenderAnim` call
+  (builds the render depsgraph once), then tiles and labels it in pure Rust. Cheaper
+  than N separate previews.
+- `render.sequence` chunks a sequence across the warm worker pool and can encode MP4.
+  Use it only after the look and timing are approved.
+- `inline_thumbnail` returns a base64 PNG in the result for MCP clients. Keep it small.
+
+**GPU hygiene.** Renders need a Vulkan GPU (or Cycles CPU, which is slower). Before a
+render-heavy task, check `session.ping` / `session.info` for the GPU backend. When
+the GPU is needed elsewhere, stay GPU-free: scene edits, inspection, validation,
+snapshots, diffs, drivers and keyframes all work without rendering. Never retry a
+render in a tight loop; fix the scene and render once.
+
+## 5. Snapshots: undo, branching and diff
+
+Snapshots are `.blend` files in `/dev/shm` written through the in-process C ABI, so
+they are fast and restoring one does not recompile shaders. They survive command
+crashes while the daemon lives; they are not a substitute for `session.save`.
 
 | Goal | Command | Notes |
 | --- | --- | --- |
-| Checkpoint | `snapshot.save` | Name it; add a note. Omit `name` for auto `snap-0001`. |
-| Undo one step | `snapshot.restore` with `{"name": "-1"}`, `{"steps": -1}`, or `{"name": "undo"}` | Restores the parent/previous snapshot. |
-| Restore a named state | `snapshot.restore` with `{"name": "before-rig"}` | Use `snapshot.list` to see names and branches. |
-| List history | `snapshot.list` | Returns current branch, current snapshot, branches and metadata. |
-| Branch an experiment | `snapshot.branch` | `action: "create"`, `"switch"` or `"delete"`; optional `from_snapshot`. |
-| Compare live scene to a snapshot | `snapshot.diff` | Returns added, removed and modified objects/fields. |
+| Checkpoint | `snapshot.save` | Name it and add a note. Auto-name if omitted. |
+| Undo one step | `snapshot.restore` with `{"name": "-1"}` or `{"steps": -1}` | Restores the previous snapshot. |
+| Restore a named state | `snapshot.restore` with `{"name": "before-rig"}` | See `snapshot.list` for names. |
+| List history | `snapshot.list` | Current branch, current snapshot, branches, metadata. |
+| Branch an experiment | `snapshot.branch` | `action: "create"`, `"switch"` or `"delete"`. |
+| Compare live scene to a snapshot | `snapshot.diff` | Added/removed objects, transforms, custom props, drivers, layered fcurves/keyframes and materials. |
 
-Habits:
+`snapshot.diff` is a pure-Rust comparison of two rich scene digests and runs in a few
+milliseconds. Read it after an edit instead of re-inspecting the whole scene.
 
-- Save before every destructive command, and before any experiment you might keep.
-- Name snapshots for the decision they represent (`before-rig`, `clay-pass-2`), not
-  just for the time.
-- Use a branch for an alternative look or rig; switch back rather than rebuilding.
-- After a failed escape hatch, restore immediately, then inspect the error before
-  retrying.
+Habits: name snapshots for the decision (`before-rig`, `clay-pass-2`), branch for
+alternative looks, and restore immediately after a failed escape hatch before retrying.
 
-## 4. Render budget
+## 6. Jobs and the worker pool
 
-The warm daemon makes renders cheap, but full-resolution frames still cost time and
-GPU memory. Spend resolution and samples only when they answer a question.
+Long operations (sequences, bakes, physics, big Python scripts) must not block
+interactive look-dev:
 
-| Stage | Habit | Typical settings |
+- `job.list`, `job.status`, `job.wait`, `job.cancel` manage background work. Jobs
+  report per-frame progress and can be cancelled mid-render through the C ABI.
+- `pool.status`, `pool.scale`, `pool.prewarm` manage warm `ba-daemon` workers for
+  parallel chunked rendering. All workers share one `XDG_CACHE_HOME`, so Vulkan and
+  Cycles shader caches are compiled once (63 s cold -> 1.55 s warm in measurements).
+- The daemon shuts down idle workers to release VRAM. Do not keep a large pool alive
+  between tasks; scale it back down when the sequence is done.
+- Use small previews while iterating; submit the final sequence as one job rather than
+  many synchronous calls.
+- Always stop what you started: `ba daemon stop --session NAME` (and `pool.scale 0`
+  for extra workers). Never leave a daemon or render holding VRAM for the next task.
+
+## 7. Embedded Python is an agent capability
+
+Blender includes Python 3.13, and that is deliberate: agents can use the ecosystem
+without our implementation depending on it.
+
+| Command | Use it for | Avoid it for |
 | --- | --- | --- |
-| Look-dev / staging | `render.preview` after a coherent batch of edits | 320x180, 4 samples |
-| Motion review | `render.contact_sheet` with 6-12 evenly spaced frames | 320x180 tiles, 4 samples |
-| Hero still | `render.frame` once the look is locked | Scene resolution, final samples |
-| Final sequence | `render.sequence` only after contact-sheet approval | Chunked workers, then encode MP4 |
+| `python.exec` | A one-off procedural recipe, a batch inspection, a bridge between typed commands. Returns stdout/stderr and a JSON result. | Persistent project logic or anything another agent must repeat reliably. |
+| `python.run_file` | Running a trusted script supplied by the user, with a configurable timeout (no 60 s cap). | Untrusted code, or work a typed command already covers. |
+| `addon.list` / `addon.enable` / `addon.disable` / `addon.install` | Enabling extension-provided operators, importers/exporters, Cycles preferences. | Bypassing a safety check you do not understand. |
 
-- Start at `320x180` and 4 samples. Raise resolution only to judge silhouette or
-  detail; raise samples only to judge noise.
-- Read the returned stats. `is_blank: true` usually means a missing camera, zero
-  light energy, a black world, or geometry outside the frame. Fix that before
-  rendering again.
-- `clipped_pct` near 100 means blown highlights; reduce light energy or exposure.
-- `render.preview` restores the scene's original render settings after the call, so
-  a cheap preview does not silently downgrade the final render.
-- Keep one warm session for iteration. A cold `blender -b` render pays shader compile
-  every time.
-- Offload long sequences with `render.sequence` (`workers`, `chunk_size`) only after
-  the look and timing are approved. Do not use it as a preview loop.
+Rules:
 
-## 5. Build order that avoids rework
+- Snapshot before `python.exec` or a long script; keep scripts deterministic and
+  return small JSON instead of printing large dumps.
+- Loading a `.blend` with `session.open` disables auto-exec by default
+  (`allow_scripts: false`). Drivers that need Python will not evaluate unless you
+  deliberately opt in; prefer simple-expression drivers (section 8).
+- Python is a capability, never our implementation layer. The CLI, daemon, pool,
+  validation, diffing, imaging, MCP and docs are 100% Rust.
 
-1. `session.reset` to a deterministic empty scene.
-2. Materials and world first (`material.create`, `world.configure`), so previews
-   show the intended light response.
-3. Objects and layout (`object.create`, `object.transform`), then mesh edits
-   (`mesh.bmesh_ops`, `mesh.from_data`).
-4. Modifiers (`modifier.add`, `modifier.apply`) before rigging and animation.
-5. Node graphs (`nodegraph.apply`, `geonodes.apply`) after the base mesh exists.
-6. Camera, lights, render settings (`camera.configure`, `light.configure`,
-   `render.configure`).
-7. `scene.validate`, then a preview.
-8. Rig controls, drivers, keyframes and F-modifiers.
-9. Contact sheets, then final render.
+## 8. Controls, drivers and animation
 
-Use `scene.validate` after each milestone. It reports missing cameras, unsafe or
-invalid drivers, zero-energy lights and empty meshes before they waste a render.
+Put animator-facing controls on an empty named `CTRL_*` with typed metadata:
 
-## 6. Controls, drivers and animation
-
-### Custom-property controls
-
-Put animator-facing controls on an empty, conventionally named `CTRL_*`, with typed
-UI metadata so the values are discoverable:
-
-~~~bash
+```bash
 ba rig.define_controls --json '{
   "object": "CTRL_Hero",
   "create_empty_if_missing": true,
   "controls": [
-    {"name": "jaw_open", "default": 0.0, "min": 0.0, "max": 1.0, "description": "Jaw opening 0-1"},
-    {"name": "blink", "default": 0.0, "min": 0.0, "max": 1.0}
+    {"name": "jaw_open", "default": 0.0, "min": 0.0, "max": 1.0, "description": "Jaw opening 0-1"}
   ]
 }'
-~~~
 
-Then drive the real property from the control:
-
-~~~bash
 ba rig.drive --json '{
   "object": "Hero",
   "data_path": "rotation_euler",
@@ -174,29 +205,20 @@ ba rig.drive --json '{
     {"name": "jaw_open", "type": "SINGLE_PROP", "target": "CTRL_Hero", "data_path": "[\"jaw_open\"]"}
   ]
 }'
-~~~
+```
 
-Note that array data paths such as `rotation_euler`, `location`, or `scale` require an explicit `index` (e.g. `0` for X).
+Array paths (`rotation_euler`, `location`, `scale`) need an explicit `index`.
 
-**Driver guard:** `rig.drive` checks `driver.is_simple_expression` immediately. If the
-expression needs Python (comprehensions, imports, arbitrary calls), the driver is
-removed and the command raises `DRIVER_UNSAFE` unless you explicitly pass
-`allow_python_expr: true`. Rewrite the expression in simple arithmetic first. Only
-opt in for trusted, local work, because a saved `.blend` that needs Python will not
-evaluate correctly with auto-exec disabled.
+**Driver guard:** `rig.drive` checks Blender's `is_simple_expression`. Expressions
+that need Python (comprehensions, imports, arbitrary calls) are rejected with
+`DRIVER_UNSAFE` unless `allow_python_expr: true` is passed. Rewrite the arithmetic
+first; opt in only for trusted local work, and expect the driver not to evaluate in a
+`.blend` opened with auto-exec disabled. `scene.validate` flags unsafe drivers.
 
-Check `scene.validate` after adding drivers. It flags invalid drivers and non-simple
-expressions.
+Keyframes use Blender 5.x layered actions. `stepped_on_2s` adds a `STEPPED`
+F-modifier (poses on odd frames 1, 3, 5, ...):
 
-### Keyframes and stepped-on-2s
-
-`anim.keyframe` accepts a single object/track or a declarative batch. Use
-`stepped_on_2s: true` (or `frame_step: 2`) for stop-motion / on-2s timing; the
-handler adds a `STEPPED` F-modifier (`frame_step=2, frame_offset=1`, so poses
-change on odd frames 1, 3, 5, ...) and handles Blender 5.x layered-action
-channelbags automatically.
-
-~~~bash
+```bash
 ba anim.keyframe --json '{
   "object": "Hero",
   "data_path": "location",
@@ -204,29 +226,23 @@ ba anim.keyframe --json '{
   "interpolation": "BEZIER",
   "stepped_on_2s": true
 }'
-~~~
 
-Verify motion numerically with `anim.pose_eval` instead of guessing from a render:
-it returns evaluated world transforms, bounds and custom properties at a frame,
-restoring the previous frame unless `keep_frame: true`.
-
-~~~bash
 ba anim.pose_eval --json '{"frame": 12, "objects": ["Hero"]}'
-~~~
+ba anim.fmodifier --json '{"object": "Hero", "data_path": "location", "index": 2, "modifier_type": "NOISE"}'
+```
 
-Use `anim.fmodifier` for procedural movement (`NOISE` for boil, `CYCLES` for loops,
-`STEPPED` for holds). Clear or replace F-modifiers when their effect is no longer
-needed.
+`anim.pose_eval` evaluates transforms, bounds and custom properties numerically and
+restores the previous frame unless `keep_frame: true`. Trust it over a render when
+checking motion.
 
-## 7. Node graphs and geometry nodes
+## 9. Node graphs, geometry nodes and materials
 
-`nodegraph.apply` is declarative and idempotent. `mode: "replace"` rebuilds the graph
-cleanly; `mode: "patch"` creates or updates named nodes and links. Links accept
-`"Node.Socket"` strings or explicit `from_node`/`from_socket`/`to_node`/`to_socket`
-dicts. If a socket name is wrong, the error lists the live socket names; read it
-instead of guessing again.
+`nodegraph.apply` is declarative and idempotent. `mode: "replace"` rebuilds,
+`mode: "patch"` creates or updates named nodes and links. Links accept
+`"Node.Socket"` strings or explicit node/socket objects. A wrong socket name returns
+an error listing the live names; read it instead of guessing again.
 
-~~~bash
+```bash
 ba nodegraph.apply --json '{
   "target_type": "material",
   "target": "Clay",
@@ -243,88 +259,105 @@ ba nodegraph.apply --json '{
     {"from": "bsdf.BSDF", "to": "out.Surface"}
   ]
 }'
-~~~
+```
 
-`geonodes.apply` does the same for a geometry-nodes modifier, including declarative
-group interface sockets and `input_values` keyed by human-readable socket name.
-Inspect with `geonodes.inspect` or `nodegraph.inspect` before patching an unfamiliar
-group.
+`geonodes.apply` does the same for a geometry-nodes modifier, including interface
+sockets and `input_values` keyed by socket name. Inspect an unfamiliar group first.
 
-## 8. Escape hatches, and when not to use them
+## 10. Escape hatches, in order
 
-The curated command set covers the common film-making path. When it does not, climb
-this ladder in order, and snapshot first.
+Climb this ladder only when the curated command set does not cover the need. Snapshot
+first.
 
 | Need | Tool | Use it when | Avoid it when |
 | --- | --- | --- | --- |
-| Discover an RNA property, operator or node socket | `schema.search`, `schema.describe` | You do not know the exact name/type; search is cheaper than guessing. Filter with `category` and `headless_only`. | The curated command already exists. |
-| Read or write one property | `rna.get`, `rna.set` | A typed command does not expose the knob you need; path is simple. | Bulk scene edits or animation data. |
-| Call a Blender operator | `ops.call` | No data-API equivalent exists (imports, some exporters), and `op.poll()` passes headless. | Anything a curated command covers; edit-mode operators. About 73% of `bpy.ops` fail `poll()` without a UI. |
-| Run a one-off Python recipe | `script.exec` | Bespoke procedural math, a batch inspection, or a tiny bridge between commands. It returns stdout, stderr and a JSON `result`. | Persistent project logic, orchestration, or anything an agent should repeat reliably. Move repeatable logic into typed commands. |
+| Discover a property/operator/socket | `schema.search`, `schema.describe` | You do not know the exact name or type. | A curated command exists. |
+| Read/write one property | `rna.get`, `rna.set` | A typed command does not expose that knob. | Bulk scene edits or animation data. |
+| Call a Blender operator | `ops.call` | No data-API equivalent exists and `op_poll` passes headless. | Anything a curated command covers; edit-mode operators. About 73% of operators fail poll without a UI. |
+| Run a Python recipe | `python.exec` | Bespoke math, batch inspection, a tiny bridge. | Persistent logic; move it into typed commands. |
 
-Rules for escape hatches:
+`ops.call` takes `{"op": "category.operator", "args": {...}}` and fails with
+`INVALID_STATE` when the operator's poll fails. That is information, not a reason to
+force a context override blindly.
 
-- Prefer data over operators. `bpy.data` / `bmesh` work in `-b`; most `bpy.ops` assume
-  a viewport or an active edit mode.
-- Use `schema.search` with `headless_only: true` before `ops.call`, and
-  `schema.describe` to get the exact socket/property names.
-- `ops.call` takes `{"op": "category.operator", "args": {...}}` and returns `INVALID_STATE` when `poll()` fails; that is information, not a
-  reason to force a context override blindly.
-- `script.exec` runs audited code inside the daemon. Snapshot before it, keep it
-  deterministic, and return small JSON rather than printing huge dumps.
-- Never use `allow_python_expr`, `ops.call` or `script.exec` to bypass a safety check
-  whose purpose you do not understand.
+## 11. Build order that avoids rework
 
-## 9. Errors and recovery
+1. `session.reset` to a deterministic empty scene.
+2. World and materials first (`world.configure`, `material.create`), so previews
+   show the intended light response.
+3. Objects and layout (`object.create`, `object.transform`), then mesh edits
+   (`mesh.from_data`, `mesh.bmesh_ops`).
+4. Modifiers (`modifier.add`, `modifier.apply`) before rigging and animation.
+5. Node graphs (`nodegraph.apply`, `geonodes.apply`) once the base mesh exists.
+6. Camera, lights, render settings (`camera.configure`, `light.configure`,
+   `render.configure`).
+7. `scene.validate`, then a preview.
+8. Controls, drivers, keyframes and F-modifiers.
+9. Contact sheets, then the final sequence.
 
-Every error has a stable code. Read the code and details; do not retry the same call
-unchanged.
+`scene.validate` reports missing cameras, unsafe/invalid drivers, zero-energy lights
+and empty meshes before they waste a render.
+
+## 12. Errors and recovery
+
+Every error has a stable code and, usually, a `fix_hint`. Read both; do not retry the
+same call unchanged.
 
 | Code | Meaning | Next move |
 | --- | --- | --- |
-| `VALIDATION_ERROR` | Params failed the command's JSON Schema. | Run `ba describe <command>`, fix the field, retry. |
-| `NOT_FOUND` | Object/material/snapshot/file does not exist. | Inspect the live names (`scene.inspect`, `material.list`, `snapshot.list`). |
-| `INVALID_STATE` | Wrong object type, missing camera, failed `poll()`, etc. | Inspect the scene; fix prerequisites before retrying. |
-| `DRIVER_UNSAFE` | Driver needs Python and `allow_python_expr` was not set. | Rewrite as a simple expression; only opt in deliberately. |
-| `UNKNOWN_COMMAND` | Command is not in this build's registry. | `ba commands`; the package may not be merged yet. |
-| `BLENDER_ERROR` / `INTERNAL_ERROR` | Blender or daemon bug. | Restore the last good snapshot, keep the traceback, report it. |
-| `AUTH_ERROR` / `PARSE_ERROR` | Token or malformed request. | Fix the client/session wiring, not the scene. |
+| `VALIDATION_ERROR` | Params failed the command's JSON Schema. | `ba describe <command>`, fix the field. |
+| `NOT_FOUND` | Object/material/snapshot/file does not exist. | Inspect live names (`scene.inspect`, `material.list`, `snapshot.list`). |
+| `INVALID_STATE` | Wrong object type, missing camera, failed poll. | Fix prerequisites before retrying. |
+| `DRIVER_UNSAFE` | Driver needs Python but `allow_python_expr` is false. | Rewrite as simple arithmetic. |
+| `UNKNOWN_COMMAND` | Not in this build's registry. | `ba commands`; the package may not be merged. |
+| `BLENDER_ERROR` / `INTERNAL_ERROR` | Blender or daemon bug. | Restore the last snapshot, keep details, report it. |
+| `AUTH_ERROR` / `PARSE_ERROR` | Session token or malformed request. | Fix client/session wiring, not the scene. |
+| `TIMEOUT` / `JOB_CANCELLED` | Job exceeded its deadline or was cancelled. | Check `job.status`, restore a snapshot, retry smaller. |
 
-If the daemon dies, the supervisor (WP-17) is designed to detect EOF, respawn a warm
-worker and recover the last tracked snapshot. After recovery, call `session.info`,
-`scene.inspect` and `snapshot.list` before continuing. A crash is not a reason to
-rebuild the scene from scratch.
+If the daemon dies, the supervisor detects EOF, respawns a warm worker and recovers
+the last tracked snapshot. After recovery call `session.info`, `scene.inspect` and
+`snapshot.list` before continuing. A crash is not a reason to rebuild from scratch.
 
-## 10. Context and token budget
+## 13. Context and token budget
 
-- Ask for less: `scene.inspect` supports `type_filter`, `name_prefix` and `limit`.
+- Ask for less: `scene.inspect` supports type filters, name prefixes and limits.
   Inspect one object with `scene.object_inspect` instead of dumping the scene.
-- `schema.search` defaults to 20 results (max 100). Search narrowly, then
-  `schema.describe` the one match you need.
-- Do not echo base64 images or entire PNG paths repeatedly. The render commands
-  return a path and compact stats; open the image once.
-- Prefer `render.contact_sheet` over N separate preview calls for motion review.
-- Keep command output in the conversation small; write large reports to files.
+- `schema.search` is narrow; then `schema.describe` the one match.
+- Do not echo base64 thumbnails or whole PNGs repeatedly. Open an image once, or rely
+  on the returned stats.
+- Prefer `render.contact_sheet` over N preview calls for motion review.
+- Keep large reports in files; put only decisions and numbers in the conversation.
 
-## 11. Anti-patterns
+## 14. Anti-patterns
 
-- Rendering at final resolution to check a layout.
-- Making ten edits before the first preview and then guessing which one broke it.
-- Using `script.exec` as the primary scene API.
+- Rendering at final resolution to check layout.
+- Ten edits before the first preview, then guessing which one broke it.
+- Using `python.exec` as the primary scene API.
 - Calling `ops.call` for edit-mode mesh work when `mesh.bmesh_ops` exists.
-- Forgetting `snapshot.save` before `modifier.apply`, `object.join`, or a replace-mode
-  node graph.
-- Enabling `allow_python_expr` to silence `DRIVER_UNSAFE` without rewriting the
-  expression.
+- Forgetting `snapshot.save` before `modifier.apply`, `object.join` or a
+  replace-mode node graph.
+- Enabling `allow_python_expr` to silence `DRIVER_UNSAFE` without rewriting.
 - Treating a blank preview as a render bug before checking camera, lights and world.
+- Leaving a daemon, worker pool or background job holding VRAM.
+- Starting a heavy render while the GPU is busy with training.
 
-## 12. Verification status
+## 15. Verification and benchmarks
 
-- All 56 commands across 18 categories are implemented, registered in
-  `blender_agent_spec.registry.SPEC_REGISTRY`, and covered by the integration test
-  suite against a real headless Blender 5.3.0 daemon.
-- `docs/COMMANDS.md` is generated deterministically from `SPEC_REGISTRY`. After
-  adding or changing any `CommandSpec`, regenerate it with
-  `uv run python scripts/generate_docs.py` (verified by `--check` in tests).
-- Render and snapshot timings depend on GPU hardware and scene complexity; measure on
-  your target host with `uv run python scripts/bench.py`.
+- All commands are registered in the Rust `ba-spec` registry and covered by the
+  integration suites. Run `cargo test --workspace -- --test-threads=1` (in-process
+  Blender needs one test thread).
+- `docs/COMMANDS.md` is generated by `ba-docs`; `ba docs --check` fails when it is
+  stale. Regenerate with `ba docs` after changing a spec.
+- `ba-bench` reproduces the REWRITE.md table. It is **GPU-free by default**:
+
+  ```bash
+  cargo run --release -p ba-bench                 # no Vulkan, no renders
+  cargo run --release -p ba-bench -- --json       # machine-readable
+  cargo run --release -p ba-bench -- --gpu        # only when the GPU is free
+  cargo test -p ba-bench -- --ignored             # GPU smoke test, after training
+  ```
+
+  The GPU-free table covers no-GPU init, CLI/daemon socket round trip, scene build,
+  custom properties, depsgraph, `scene.inspect`, state digest plus diff walking, and
+  `/dev/shm` snapshot save/restore. `--gpu` adds previews, sequences, contact-sheet
+  tiles and optional Cycles. Targets assume an idle host.

@@ -1,201 +1,292 @@
 # blender-agent
 
-Agent-first headless Blender. Stock Blender 5.3 runs as a long-lived daemon behind a
-Unix-domain-socket JSON-RPC boundary, keeping the scene, Vulkan GPU context and EEVEE
-shader pipelines warm across commands. Agents drive it through typed, discoverable
-commands instead of UI clicks or ad-hoc Python: build and inspect scenes, set up
-materials, modifiers, geometry nodes, rigs and keyframes, render previews and contact
-sheets, and branch or restore snapshots. The same commands are exposed over the
-protocol, the `ba` CLI and the MCP server.
+Agent-first headless Blender, rewritten in pure Rust. Blender 5.3.0 runs **in the same
+process** as the session daemon through a small C ABI shim (`libblender_agent.so`,
+`ba_*` functions), so the scene, drivers, Vulkan device and shader caches stay warm
+across commands.
 
-Status: Milestone 1 complete — 56 typed commands across 18 categories, tested end-to-end
-against stock headless Blender 5.3.0 (Vulkan EEVEE). `docs/COMMANDS.md` is generated
-directly from the live command registry.
+- **100% pure Rust implementation.** CLI, daemon, supervisor, worker pool, command
+  registry, validation, diffing, imaging, MCP server, docs generator and benchmarks.
+- **Two native binaries, one in-process engine.** `ba` (about 760 KB, links only libc)
+  talks over a 0600 Unix socket to `ba-daemon` (about 848 KB), which links Blender
+  directly. A warm `session.ping` round trip measured **0.31 ms** end to end.
+- **GPL-3.0-or-later.** Linking Blender in-process makes the combined work GPL. There
+  is no MIT/GPL split any more; see [Licensing](#licensing).
+- **Agent-first command registry.** Every command documents what it does, when to use
+  it instead of an alternative, its side effects, its cost, exact units and an example.
+  The same `ba-spec` registry drives validation, CLI help, MCP tool schemas and the
+  generated command reference.
+- **Embedded Python is an agent capability, not our implementation.** Blender is built
+  with `WITH_PYTHON=ON` so agents can use add-ons and `python.exec` /
+  `python.run_file`. No Python file or Python call exists in our own code.
 
-## Why a warm daemon
+Status: Milestone 2, the Rust rewrite. The Milestone 1 Python implementation is
+preserved at tag `python-m1` for reference and is removed from `main` once all 18
+Rust work packages integrate.
 
-- **Fast feedback.** The prototype boots in ~200 ms, snapshots to `/dev/shm` in single
-  digits of milliseconds, and renders a warm 540p EEVEE preview in ~80 ms on an RTX
-  5090. Cold `blender -b` pays ~1 s plus shader compilation per render.
-- **Typed, not guessed.** Every command has a JSON Schema, an example and result
-  fields. The same registry feeds daemon validation, CLI help, MCP tools and these
-  docs.
-- **Safe headless edits.** Curated handlers use `bpy.data` and `bmesh` rather than
-  `bpy.ops`, because ~73% of operators fail `poll()` without a viewport.
-- **Clean licensing boundary.** The client, spec, CLI and MCP packages are MIT; only
-  the in-Blender daemon is GPL-3.0-or-later. They communicate over a documented
-  socket protocol, never by importing each other.
+## Why in-process
+
+A cold `blender -b` pays process start plus EEVEE shader compilation for every call.
+Measured on an RTX 5090 / Ryzen 9 9950X3D:
+
+| Metric | Python M1 | Rust in-process | Target |
+|---|---:|---:|---:|
+| `session.ping` wall time | 26.9-33.0 ms | **0.31 ms** | <= 1.5 ms |
+| Daemon init, no GPU / Vulkan | 247 ms / n/a | **138 ms / 589 ms** | <= 250 / 700 ms |
+| Open 11 MB `clay.blend` (122 objects) | 17.9 ms | **19.4 ms** | <= 25 ms |
+| Custom property set (in-process) | ~0.5 ms (IPC) | **0.43 us** | <= 1 us |
+| Depsgraph update (122 objs, 78 drivers) | 0.53 ms | **0.39 ms** | <= 1 ms |
+| `scene.inspect` (122 objects) | 1.90 ms / 41.9 KB | **0.25 ms / 22.1 KB** | <= 0.5 ms |
+| `snapshot.diff` after keyframes | broken | drivers + layered fcurves + materials | accurate, <= 2 ms |
+| 320x180 Workbench preview | n/a | **19.8 ms** | <= 35 ms |
+| 320x180 EEVEE preview, `simplify=0` | n/a | **283 ms** | <= 300 ms |
+| 320x180 EEVEE preview, full subdiv | 1013 ms | **1024 ms** | <= 1000 ms |
+| 16-frame 320x180 EEVEE sequence | 1070 ms/frame | **370 ms/frame** (one `RE_RenderAnim`) | <= 400 ms/frame |
+| 16-frame 1080p 12spp EEVEE sequence | ~21 s | **559 ms/frame** | <= 600 ms/frame |
+
+The full table, methodology and findings are in `REWRITE.md` section 3. Targets
+assume an idle host.
+
+## Architecture
+
+```text
+  Agent / human / script
+        |  MCP stdio (JSON-RPC 2.0)          |  CLI (ba, ~0.3-1.5 ms overhead)
+        v                                    v
+  +------------------------------------------------------------------+
+  | ba        pure Rust client, MCP server, supervisor, docs         |
+  |           ba batch (JSONL), commands/describe/search, daemon,    |
+  |           job, pool, config, docs, mcp                            |
+  +----------------------------------+-------------------------------+
+                                     | 0600 Unix socket
+                                     | 4-byte u32 BE length + JSON
+                                     v
+  +------------------------------------------------------------------+
+  | ba-daemon   pure Rust session daemon                             |
+  |  * main-thread Blender actor (one init per process)              |
+  |  * priority job queue, per-frame progress, cancellation          |
+  |  * /dev/shm snapshots + rich Rust snapshot.diff                  |
+  |  * warm worker pool, shared Vulkan/Cycles cache, idle VRAM drop  |
+  +----------------------------------+-------------------------------+
+                                     | direct in-process C ABI (ba_*)
+                                     v
+  +------------------------------------------------------------------+
+  | libblender_agent.so (Blender 5.3.0 + thin ba_shim.cc, GPL-3.0)   |
+  | Vulkan EEVEE, Cycles CUDA/OptiX, embedded Python 3.13            |
+  +------------------------------------------------------------------+
+```
+
+Splitting `ba` from `ba-daemon` matters: linking Blender into the CLI made Linux
+`ld.so` spend 45 ms relocating the 227 MB library before `main()`. The two-binary
+split made the CLI 106x faster than the old `uv run ba` path.
 
 ## Requirements
 
-- Linux (the measured target), a working Vulkan/EEVEE GPU recommended.
-- Blender 5.3, either on `PATH`, at `~/opt/blender/blender`, or set `BLENDER_BIN`.
-- Python 3.11+ and `uv`.
+- Linux x86_64 (the measured target).
+- Rust 1.85+ (edition 2024).
+- Blender 5.3.0 built with the bundled recipe: `WITH_HEADLESS=ON`,
+  `WITH_VULKAN_BACKEND=ON`, `WITH_CYCLES=ON` (CUDA + OptiX), `WITH_PYTHON=ON`.
+- A Vulkan GPU for EEVEE/Workbench renders. Cycles CPU works without a GPU; Cycles
+  OptiX/CUDA needs a matching NVIDIA driver. The benchmark and most tests are
+  GPU-free by default.
+
+## Build
+
+```bash
+git clone <your-checkout-url> blender-agent
+cd blender-agent
+
+# 1. Build the in-process library from pinned Blender v5.3.0 (02f0899d78e3).
+#    Clean build: ~6 min 27 s on 28 cores with ld.lld; installs to
+#    ~/opt/blender-agent-lib.
+tools/build-blender.sh
+
+# 2. Build the Rust workspace.
+cargo build --release
+```
+
+`.cargo/config.toml` adds an rpath for ~/opt/blender-agent-lib so no environment
+variables are needed. Override the install location with `BLENDER_AGENT_LIB_DIR`.
+The Rust binaries are small; almost all of the 1.2 GB bundle is Blender data and
+`libblender_agent.so` (227 MB).
+
+Upgrading Blender means rebasing the ~60-line patch in
+`patches/blender-5.3-ba-lib.patch` onto the new tag, fixing any renamed internal
+headers in `ba_shim.cc`, rebuilding, and running `cargo test --workspace`. The
+`ba_*` ABI and the Rust crates do not change.
 
 ## Quickstart
 
-### 1. Install
+```bash
+export PATH="$PWD/target/release:$PATH"
 
-~~~bash
-git clone <your-checkout-url> blender-agent
-cd blender-agent
-uv sync --extra dev --python 3.13
-export BLENDER_BIN="$HOME/opt/blender/blender"   # if not already on PATH
-~~~
+# Start a named warm session (or let the first command auto-start it).
+ba daemon start --session demo
+ba --session demo --pretty session.ping
+ba --session demo --pretty session.info
 
-### 2. Start a warm session and ping it
-
-~~~bash
-uv run ba daemon start --session demo
-uv run ba --session demo --pretty session.ping
-~~~
-
-The daemon starts on demand for normal commands too; `ba daemon start` just makes the
-warm session explicit. Reuse the same `--session` for the whole task.
-
-### 3. Build a small scene
-
-~~~bash
-uv run ba --session demo session.reset --json '{"width": 640, "height": 360, "samples": 8}'
-
-uv run ba --session demo object.create --json '{
+# Build a small scene.
+ba --session demo session.reset --json '{"width": 640, "height": 360, "samples": 8}'
+ba --session demo object.create --json '{
   "name": "Hero",
   "type": "ico_sphere",
   "location": [0, 0, 1],
   "params": {"subdivisions": 3}
 }'
-
-uv run ba --session demo material.create --json '{
+ba --session demo material.create --json '{
   "name": "Clay",
   "base_color": [0.8, 0.35, 0.2, 1.0],
   "roughness": 0.6,
   "clay_preset": true,
   "assign_to": ["Hero"]
 }'
-
-uv run ba --session demo camera.configure --json '{
+ba --session demo camera.configure --json '{
   "name": "Cam",
   "location": [4, -4, 3],
   "look_at": [0, 0, 1],
   "set_active": true
 }'
-
-uv run ba --session demo light.configure --json '{
+ba --session demo light.configure --json '{
   "name": "Key",
   "light_type": "AREA",
   "location": [3, -2, 4],
   "energy": 500,
   "look_at": [0, 0, 1]
 }'
-~~~
 
-### 4. Look at it, then iterate
-
-~~~bash
-uv run ba --session demo render.preview --json '{
+# Look at it, then iterate. preview_mode picks the cost/fidelity trade-off.
+ba --session demo render.preview --json '{
   "width": 320,
   "height": 180,
   "samples": 4,
-  "frame": 1
+  "preview_mode": "eevee_fast"
 }'
-~~~
 
-The result contains the PNG `path` plus `mean_luma`, `clipped_pct` and `is_blank`.
-Snapshot before the next risky edit and restore if the preview is wrong:
+# Checkpoint and undo.
+ba --session demo snapshot.save --json '{"name": "clay-blockout"}'
+ba --session demo snapshot.restore --json '{"name": "clay-blockout"}'
 
-~~~bash
-uv run ba --session demo snapshot.save --json '{"name": "clay-blockout"}'
-uv run ba --session demo snapshot.restore --json '{"name": "clay-blockout"}'
-~~~
+ba daemon stop --session demo
+```
 
-### 5. Stop the session
+Previews return the PNG path plus `mean_luma`, `clipped_pct` and `is_blank` so an
+agent can judge the image without loading it. `preview_mode` is
+`workbench` (~20 ms), `eevee_fast` (~280 ms, `simplify_subdiv = 0`) or
+`eevee_full` (production fidelity). See `docs/AGENT_GUIDE.md` for the observe-act
+loop, snapshots, jobs and pool habits.
 
-~~~bash
-uv run ba daemon stop --session demo
-~~~
+### Batch and MCP
 
-### Python quickstart
+```bash
+# One socket connection, one JSON result per line.
+printf '%s\n' \
+  '{"cmd":"session.ping","params":{}}' \
+  '{"cmd":"scene.inspect","params":{"limit":10}}' |
+  ba --session demo batch
 
-~~~python
-from blender_agent.supervisor import DaemonSupervisor
+# Expose every registered command as an MCP tool (scene.inspect -> scene_inspect).
+ba mcp --session agent
+```
 
-with DaemonSupervisor(session_id="demo") as client:
-    client.call("session.reset", {"width": 320, "height": 180, "samples": 4})
-    ping = client.call("session.ping")
-    print(ping["blender_version"], ping["gpu_backend"])
-~~~
-
-## MCP server
-
-The MCP server speaks stdio and exposes every registered command as a tool
-(`scene.inspect` becomes `scene_inspect`). Point an MCP client at `ba mcp`:
-
-~~~json
+```json
 {
   "mcpServers": {
     "blender-agent": {
-      "command": "ba",
-      "args": ["mcp", "--session", "agent"],
-      "env": {"BLENDER_BIN": "/home/you/opt/blender/blender"}
+      "command": "/path/to/blender-agent/target/release/ba",
+      "args": ["mcp", "--session", "agent"]
     }
   }
 }
-~~~
+```
 
-Preview and contact-sheet tools return an inline PNG image when the command's result
-has a `path`. The server starts or reuses the named daemon session and cleans up only
-what it owns.
+Preview and contact-sheet tools return inline PNG `ImageContent` when the command's
+result includes a path.
+
+## Benchmarks
+
+`ba-bench` links Blender in-process and reproduces the REWRITE.md table. It is
+**GPU-free by default** because the GPU may be training or otherwise busy:
+
+```bash
+# Default: no Vulkan context, no renders. Safe while the GPU is in use.
+cargo run --release -p ba-bench
+
+# Machine-readable or Markdown output.
+cargo run --release -p ba-bench -- --json
+cargo run --release -p ba-bench -- --md
+
+# Render benchmarks, only when the GPU is free.
+cargo run --release -p ba-bench -- --gpu
+cargo run --release -p ba-bench -- --gpu --heavy    # 16-frame 1080p 12spp
+cargo run --release -p ba-bench -- --gpu --cycles   # OptiX + CUDA
+
+# Non-zero exit when a target is missed (CI).
+cargo run --release -p ba-bench -- --strict
+```
+
+The GPU-free run measures no-GPU init (child process), the CLI/daemon socket round
+trip, the toy scene build, custom-property and depsgraph costs, `scene.inspect`,
+state digest plus diff walking, and `/dev/shm` snapshot save/restore on both the toy
+scene and `clay.blend`. `--gpu` adds Workbench/EEVEE previews, 16-frame sequences,
+contact-sheet tile rendering and optional Cycles. The GPU smoke test is ignored:
+
+```bash
+cargo test -p ba-bench -- --ignored   # needs GPU; run after training
+```
+
+The benchmark never starts a daemon and exits before returning, so it holds no VRAM
+afterwards. If you ran a manual session, stop it with `ba daemon stop`.
 
 ## Documentation
 
-- `docs/ARCHITECTURE.md` - process topology, warm daemon, licensing boundary.
-- `docs/PROTOCOL.md` - socket framing, request/response envelopes, error codes.
+- `docs/AGENT_GUIDE.md` - how an agent should drive the tool: observe-act loop,
+  preview modes, snapshots, jobs and pool, Python escape hatches, errors.
 - `docs/COMMANDS.md` - generated reference for every registered command.
-- `docs/AGENT_GUIDE.md` - the observe-act loop, snapshots, render budget, escape
-  hatches and animation habits for agents.
-- `docs/RESEARCH.md` - landscape analysis, measurements and design rationale.
-- `WORKPACKAGES.md` - Milestone 1 package contracts (the implementation map).
-
-## Architecture at a glance
-
-~~~text
-Agent / CLI / MCP
-        │  newline-delimited JSON-RPC over a 0600 Unix socket
-        ▼
-MIT process: transport, supervisor, CLI, MCP, docs generator
-        │  token-authenticated, validated against SPEC_REGISTRY
-        ▼
-GPL-3.0 process: stock blender -b --factory-startup
-  selectors loop on Blender's main thread
-  curated bpy.data / bmesh handlers
-  /dev/shm snapshots, RNA + node-socket oracle, render pipeline
-~~~
-
-The registry in `src/blender_agent_spec/specs/` is the single source of truth. Adding
-a command spec and a matching daemon handler makes it available to the protocol, CLI,
-MCP, validation and docs with no separate registration list to edit.
+  `ba docs --check` fails when it is stale; `ba docs` regenerates it.
+- `docs/ARCHITECTURE.md`, `docs/PROTOCOL.md` - process topology and socket framing.
+- `REWRITE.md`, `WORKPACKAGES.md` - measured baseline and the 18-package map.
+- `crates/ba-spec/src/specs/` - the single source of truth for commands.
 
 ## Development
 
-~~~bash
-uv sync --extra dev --python 3.13
-uv run pytest
-uv run python scripts/generate_docs.py          # rewrite docs/COMMANDS.md
-uv run python scripts/generate_docs.py --check  # fail if it is stale
-~~~
+```bash
+cargo test --workspace -- --test-threads=1   # in-process Blender tests need one thread
+cargo run --release -p ba-bench              # GPU-free by default
+```
 
-Tests start a real headless Blender daemon and use tiny frames (typically 320x180,
-4 samples). Leave no daemons running after a test or a manual session.
+Tests that render use tiny frames (160x90 or 320x180, 2-4 samples) and prefer
+Workbench or `eevee_fast`. GPU-dependent tests are marked
+`#[ignore = "needs GPU; run after training"]`. Leave no `ba-daemon` or Blender
+process running after a test or a manual session.
+
+Adding a command means adding a `CommandSpec` in `ba-spec` and a handler in
+`ba-commands`; validation, CLI help, MCP tools and the docs generator pick it up
+automatically.
 
 ## Licensing
 
-| Path | License | Runs inside Blender? |
-| --- | --- | --- |
-| `src/blender_agent_spec/`, `src/blender_agent/` | MIT | No |
-| `src/blender_agent_daemon/` | GPL-3.0-or-later | Yes |
+blender-agent is **GPL-3.0-or-later**. It links Blender 5.3.0 in-process through
+`libblender_agent.so`, so the binaries and the library form one combined work.
+Blender itself is GPL-3.0-or-later. See `LICENSE` and `LICENSE-GPL-3.0`.
 
-Blender and `bpy` are GPL-3.0-or-later. The daemon runs in a separate OS process and
-communicates over the documented socket protocol; the MIT client side never imports
-`bpy` or the daemon package. Rendered frames, movies and `.blend` scenes you create
-are your output and are not covered by the GPL. See `LICENSE`, `LICENSE-GPL-3.0` and
-`docs/RESEARCH.md` for the full reasoning.
+Images, movies and `.blend` files you create with the tools are your output and are
+not covered by the GPL.
+
+## Repository layout
+
+```text
+crates/
+  blender-sys/     raw + safe RAII FFI for all ba_* C ABI functions
+  ba-protocol/     length-prefixed JSON framing, errors, config, /dev/shm meshes
+  ba-spec/         CommandSpec registry + JSON Schema validator
+  ba-imaging/      luminance stats, thumbnails, contact sheets
+  ba-supervisor/   sessions, auto-start, crash recovery, worker pool
+  ba-commands/     command handlers, snapshot diff, scene validation
+  ba-daemon/       multi-client socket server + main-thread actor + job queue
+  ba-mcp/          stdio MCP server
+  ba-docs/         deterministic docs/COMMANDS.md generator + --check
+  ba-cli/          the ba binary
+  ba-bench/        toy + clay.blend benchmark harness
+  ba-proof/        end-to-end in-process proof binary
+tools/build-blender.sh, patches/, docs/, REWRITE.md, WORKPACKAGES.md
+```
