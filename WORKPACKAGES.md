@@ -207,3 +207,48 @@ All 20 packages branch from `main` (the verified skeleton commit) in separate gi
 - `docs/AGENT_GUIDE.md`: concise, high-signal SKILL-style guide teaching AI agents how to drive `blender-agent` effectively: the observe-act loop (`scene.inspect` -> mutate -> `render.preview` -> inspect), `/dev/shm` snapshots as undo & branching, contact sheets for animation review, custom-property controls + simple-expression driver guards, Blender 5.x stepped-on-2s animation, and falling back to `schema.search` / `schema.describe` + `rna.set` / `ops.call` / `script.exec`.
 - `README.md`: crisp quickstart (install with `uv`, `ba` CLI examples, MCP server config snippet, architecture summary, licensing boundary MIT vs GPL-3.0, links to `docs/ARCHITECTURE.md`, `docs/PROTOCOL.md`, `docs/COMMANDS.md`, `docs/AGENT_GUIDE.md`, `docs/RESEARCH.md`).
 - **Tests:** verify `generate_commands_markdown()` covers every command in `SPEC_REGISTRY`, verify `scripts/generate_docs.py` runs cleanly and `--check` passes, verify `docs/AGENT_GUIDE.md` and `README.md` exist and contain key sections.
+---
+
+## Dispatch Ready: Pre-Created Worktrees & Contracts
+
+All 20 git worktrees are already created on `linux` at `~/workspace/ba-wp01` .. `~/workspace/ba-wp20` on branches `wp/01-snapshot` .. `wp/20-docs`.
+
+### Shared `SessionManager` Contract (WP-17 implements; WP-18 & WP-19 consume)
+
+```python
+class SessionManager:
+    def __init__(self, runtime_dir: str | Path | None = None, blender_bin: str | None = None) -> None: ...
+    def ensure_running(self, session_id: str = "default") -> BlenderClient: ...
+    def start(self, session_id: str = "default", force_restart: bool = False) -> dict[str, Any]: ...
+    def status(self, session_id: str = "default") -> dict[str, Any]: ...
+    def stop(self, session_id: str = "default") -> bool: ...
+    def restart(self, session_id: str = "default") -> dict[str, Any]: ...
+    def list_sessions(self) -> list[dict[str, Any]]: ...
+    def call(self, session_id: str, cmd: str, params: dict[str, Any] | None = None, recover: bool = True) -> dict[str, Any]: ...
+```
+
+WP-18 and WP-19 should import `SessionManager` from `blender_agent.supervisor` when available and fall back gracefully to `DaemonSupervisor` while running on their isolated branch before WP-17 merges.
+
+### Isolated Branch Test Fixture Pattern
+
+Because each worker branch only has `session.*` plus its own commands until integration, tests that need pre-existing objects/cameras/lights can create a tiny fixture `.blend` file in `tmp_path` and open it in the warm daemon:
+
+```python
+import subprocess
+from pathlib import Path
+from blender_agent.supervisor import find_blender_binary
+
+def make_fixture_blend(tmp_path: Path, py_body: str, name: str = "fixture.blend") -> Path:
+    out = tmp_path / name
+    code = f"import bpy\nbpy.ops.wm.read_factory_settings(use_empty=True)\n{py_body}\nbpy.ops.wm.save_as_mainfile(filepath={str(out)!r})\n"
+    subprocess.run([find_blender_binary(), "-b", "--factory-startup", "--python-expr", code], check=True, capture_output=True)
+    return out
+```
+
+Then load it in the test via `client.call("session.open", {"path": str(blend_path)})`.
+
+### Worker Verification Command
+
+```bash
+uv sync --extra dev --python 3.13 && uv run pytest tests/test_skeleton.py tests/test_wpXX_*.py -v
+```
