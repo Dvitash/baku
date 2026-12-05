@@ -1,0 +1,311 @@
+//! Main-thread actor: the only thread allowed to touch Blender (RS-15).
+//!
+//! Blender may be initialised and used from exactly one OS thread, so the daemon
+//! initialises it on its main thread and this loop is the only caller of command
+//! handlers. Client threads deliver `ActorMsg::Dispatch` and wait for a reply.
+//!
+//! Jobs: between commands the actor takes the highest-priority queued job and runs
+//! it to completion with a `JobScope` installed, which fans progress events out to
+//! `job.wait` subscribers and lets cancel requests interrupt a render.
+//!
+//! Idle: with no client connections and no jobs, after `idle_shutdown_secs` the loop
+//! returns, the engine is dropped (`ba_shutdown`) and VRAM is released; the socket
+//! file is removed by `serve_session_with`.
+
+use crate::ServerOptions;
+use crate::jobs::{JobKind, JobOutcome, JobQueue, JobRecord};
+use crate::server::{ActorMsg, Shared};
+use ba_commands::handlers::{self, jobs as cmd_jobs};
+use ba_commands::{CommandContext, HandlerRegistry, SessionState};
+use ba_protocol::{BaConfig, CommandError, ErrorCode, Request, Response};
+use ba_spec::SpecRegistry;
+use blender_sys::BlenderEngine;
+use serde_json::{Value, json};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::mpsc::{Receiver, RecvTimeoutError};
+use std::time::{Duration, Instant};
+
+struct Actor {
+    engine: BlenderEngine,
+    handlers: HandlerRegistry,
+    specs: SpecRegistry,
+    state: SessionState,
+    config: BaConfig,
+    queue: Arc<JobQueue>,
+    opts: ServerOptions,
+}
+
+static LOG_QUIET: AtomicBool = AtomicBool::new(false);
+
+fn log(label: &str) {
+    if !LOG_QUIET.load(Ordering::Relaxed) {
+        eprintln!("[ba-daemon] {}", label);
+    }
+}
+
+fn round3(value: f64) -> f64 {
+    (value * 1000.0).round() / 1000.0
+}
+
+impl Actor {
+    fn idle_limit(&self) -> Duration {
+        match self.opts.idle_shutdown {
+            Some(limit) => limit,
+            None => Duration::from_secs(self.config.idle_shutdown_secs),
+        }
+    }
+
+    fn should_idle_shutdown(&self, shared: &Shared) -> bool {
+        let limit = self.idle_limit();
+        if limit.is_zero() {
+            return false;
+        }
+        if shared.connections.load(Ordering::SeqCst) > 0 {
+            return false;
+        }
+        if self.queue.pending() > 0 || self.queue.running() > 0 {
+            return false;
+        }
+        shared.idle_for() >= limit
+    }
+
+    fn dispatch(&mut self, req: &Request) -> Response {
+        let started = Instant::now();
+        let params = if req.params.is_null() {
+            json!({})
+        } else {
+            req.params.clone()
+        };
+        let result =
+            if handlers::config::is_control(&req.cmd) || handlers::pool::is_control(&req.cmd) {
+                let names = self.handlers.names();
+                let mut ctx = CommandContext {
+                    engine: &self.engine,
+                    state: &mut self.state,
+                    config: &mut self.config,
+                    registry: &self.specs,
+                    registered_commands: &names,
+                };
+                handlers::config::control(&req.cmd, &mut ctx, &params)
+                    .or_else(|| handlers::pool::control(&req.cmd, &mut ctx, &params))
+                    .unwrap_or_else(|| {
+                        Err(CommandError::new(
+                            ErrorCode::InternalError,
+                            format!("No control handler for '{}'", req.cmd),
+                        ))
+                    })
+            } else {
+                self.handlers.dispatch(
+                    &req.cmd,
+                    &params,
+                    &self.engine,
+                    &mut self.state,
+                    &mut self.config,
+                    &self.specs,
+                )
+            };
+        let elapsed = started.elapsed().as_secs_f64() * 1000.0;
+        match result {
+            Ok(value) => Response::ok(req.id.clone(), value, elapsed),
+            Err(error) => Response::err(req.id.clone(), error.to_body(), elapsed),
+        }
+    }
+
+    fn execute_kind(&mut self, job: &JobRecord) -> Result<Value, CommandError> {
+        match &job.kind {
+            JobKind::Command => self.handlers.dispatch(
+                &job.cmd,
+                &job.params,
+                &self.engine,
+                &mut self.state,
+                &mut self.config,
+                &self.specs,
+            ),
+            JobKind::Prewarm => handlers::pool::run_prewarm(&self.engine, &job.params),
+            JobKind::SelfTest { steps, step_ms } => self.selftest(*steps, *step_ms),
+        }
+    }
+
+    /// GPU-free job used by diagnostics/tests to exercise progress and cancel.
+    fn selftest(&mut self, steps: i32, step_ms: u64) -> Result<Value, CommandError> {
+        let total = steps.max(1);
+        let step_sleep = Duration::from_millis(step_ms.min(2000));
+        let started = Instant::now();
+        for step in 1..=total {
+            if cmd_jobs::is_cancelled() {
+                return Err(CommandError::new(
+                    ErrorCode::JobCancelled,
+                    "daemon.selftest cancelled",
+                ));
+            }
+            std::thread::sleep(step_sleep);
+            if let Some(scope) = cmd_jobs::current_scope() {
+                scope.record_progress(step, total, step as f32 / total as f32, "step");
+            }
+        }
+        Ok(json!({
+            "steps": total,
+            "step_ms": step_ms,
+            "total_ms": round3(started.elapsed().as_secs_f64() * 1000.0),
+            "gpu": false,
+        }))
+    }
+
+    fn run_job(&mut self, job: JobRecord) {
+        let job_id = job.id.clone();
+        let cancel = self
+            .queue
+            .cancel_flag(&job_id)
+            .unwrap_or_else(|| Arc::new(AtomicBool::new(false)));
+        let queue = Arc::clone(&self.queue);
+        let scope = Arc::new(
+            cmd_jobs::JobScope::new(job_id.clone(), Arc::clone(&cancel), move |event| {
+                queue.progress_event(event)
+            })
+            .with_total_frames(job.total_frames),
+        );
+        log(&format!(
+            "job {} started: {} ({}, priority {})",
+            job_id, job.cmd, job.priority_label, job.priority
+        ));
+        let started = Instant::now();
+        let outcome = cmd_jobs::with_job_scope(Arc::clone(&scope), || self.execute_kind(&job));
+        let elapsed = started.elapsed().as_secs_f64() * 1000.0;
+        let cancelled = cancel.load(Ordering::Relaxed) || self.queue.is_cancel_requested(&job_id);
+        // A cancel that loses the race against a command that already finished is
+        // reported honestly: the work succeeded, and cancel_requested stays true
+        // on the record. Cancelled renders/scripts return an error instead.
+        let outcome = match outcome {
+            Ok(value) => JobOutcome::Succeeded(value),
+            Err(error) => {
+                if cancelled || error.code == ErrorCode::JobCancelled {
+                    JobOutcome::Cancelled(error.message)
+                } else {
+                    JobOutcome::Failed(error.to_body())
+                }
+            }
+        };
+        let label = match &outcome {
+            JobOutcome::Succeeded(_) => "succeeded",
+            JobOutcome::Failed(_) => "failed",
+            JobOutcome::Cancelled(_) => "cancelled",
+        };
+        self.queue.finish(&job_id, outcome);
+        log(&format!("job {} {} in {:.1} ms", job_id, label, elapsed));
+    }
+
+    fn submit_startup_prewarm(&self) {
+        let job = self.queue.submit(crate::jobs::NewJob {
+            cmd: "pool.prewarm".to_string(),
+            name: Some("startup prewarm".to_string()),
+            params: json!({"mode": "workbench", "frames": 1, "force": true}),
+            kind: JobKind::Prewarm,
+            priority: 0,
+            priority_label: "low".to_string(),
+            session_id: self.state.session_id.clone(),
+            total_frames: 1,
+        });
+        log(&format!("queued startup prewarm as {}", job.id));
+    }
+}
+
+fn handle_msg(actor: &mut Actor, msg: ActorMsg) {
+    match msg {
+        ActorMsg::Dispatch { req, reply } => {
+            let resp = actor.dispatch(&req);
+            let _ = reply.send(resp);
+        }
+        ActorMsg::Wake => {}
+    }
+}
+
+/// Run the actor loop until shutdown, idle timeout or channel close.
+pub(crate) fn run(
+    engine: BlenderEngine,
+    opts: ServerOptions,
+    shared: Arc<Shared>,
+    rx: Receiver<ActorMsg>,
+) -> Result<(), String> {
+    let (mut config, status) = handlers::config::load_config();
+    if let Some(level) = &opts.log_level {
+        if let Ok(value) = serde_json::to_value(level) {
+            let _ = handlers::config::apply_update(&mut config, "log_level", &value);
+        }
+    }
+    LOG_QUIET.store(config.log_level == "error", Ordering::Relaxed);
+    if let Some(error) = &status.parse_error {
+        log(&format!(
+            "config {} is not valid JSON ({}); using defaults",
+            status.path.display(),
+            error
+        ));
+    }
+    handlers::pool::set_worker_index(opts.pool_index);
+    handlers::pool::set_gpu_enabled(opts.gpu);
+    cmd_jobs::set_engine_ready(true);
+
+    let mut actor = Actor {
+        engine,
+        handlers: HandlerRegistry::new(),
+        specs: SpecRegistry::load_all(),
+        state: SessionState::new(&opts.session_id),
+        config,
+        queue: Arc::clone(&shared.queue),
+        opts: opts.clone(),
+    };
+    log(&format!(
+        "session '{}' ready (gpu={}, idle_shutdown={:?}, pool_index={:?}, config={})",
+        opts.session_id,
+        opts.gpu,
+        actor.idle_limit(),
+        opts.pool_index,
+        status.path.display()
+    ));
+    if opts.prewarm_on_start && opts.gpu {
+        actor.submit_startup_prewarm();
+    }
+
+    let reason: &str = loop {
+        match rx.recv_timeout(Duration::from_millis(200)) {
+            Ok(msg) => handle_msg(&mut actor, msg),
+            Err(RecvTimeoutError::Timeout) => {}
+            Err(RecvTimeoutError::Disconnected) => break "all clients closed",
+        }
+        while let Ok(msg) = rx.try_recv() {
+            handle_msg(&mut actor, msg);
+        }
+        if actor.state.shutdown_requested {
+            break "session.shutdown";
+        }
+        if shared.shutdown.load(Ordering::SeqCst) {
+            break "server shutdown";
+        }
+
+        while let Some(job) = actor.queue.take_next() {
+            actor.run_job(job);
+            if actor.state.shutdown_requested || shared.shutdown.load(Ordering::SeqCst) {
+                break;
+            }
+        }
+        if actor.state.shutdown_requested {
+            break "session.shutdown";
+        }
+        if actor.should_idle_shutdown(&shared) {
+            break "idle timeout";
+        }
+    };
+    while let Some(job) = actor.queue.take_next() {
+        actor.queue.finish(
+            &job.id,
+            JobOutcome::Cancelled("Daemon shut down before the job could run".to_string()),
+        );
+    }
+    // Stop honouring cross-thread cancel before the engine is dropped below.
+    cmd_jobs::set_engine_ready(false);
+    log(&format!(
+        "shutting down ({}) - dropping Blender to release VRAM",
+        reason
+    ));
+    Ok(())
+}

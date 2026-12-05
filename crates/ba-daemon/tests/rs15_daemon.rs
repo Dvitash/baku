@@ -1,0 +1,641 @@
+//! RS-15 daemon end-to-end test: multi-client socket server, auth, config.*,
+//! pool.*, async jobs, priority ordering, live progress streaming, cancellation,
+//! job.wait timeouts and idle shutdown.
+//!
+//! GPU-free by design: Blender is initialised with init_gpu = false and every job
+//! here is either a normal data command or daemon.selftest (a CPU-only job that
+//! publishes progress exactly like a render). Real render tests live in
+//! rs15_gpu_prewarm.rs and are #[ignore]d.
+//!
+//! Blender can be initialised only once per OS process, so the daemon runs on the
+//! test's main thread and all clients are driven from one helper thread. That is
+//! also how production runs it (ba-daemon main thread == actor thread).
+
+use ba_daemon::ServerOptions;
+use ba_protocol::{ErrorCode, ProgressEvent, Request, Response, read_frame, write_frame};
+use serde_json::{Value, json};
+use std::fs;
+use std::io;
+use std::os::unix::fs::PermissionsExt;
+use std::os::unix::net::UnixStream;
+use std::path::{Path, PathBuf};
+use std::thread;
+use std::time::{Duration, Instant};
+
+const TOKEN: &str = "rs15-secret-token";
+
+fn temp_root() -> PathBuf {
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    let dir = std::env::temp_dir().join(format!("ba-rs15-e2e-{}-{}", std::process::id(), nanos));
+    fs::create_dir_all(&dir).expect("create temp root");
+    dir
+}
+
+struct Client {
+    stream: UnixStream,
+    token: Option<String>,
+    next_id: u64,
+}
+
+impl Client {
+    fn connect(socket: &Path, token: Option<&str>) -> io::Result<Self> {
+        let stream = UnixStream::connect(socket)?;
+        stream.set_read_timeout(Some(Duration::from_secs(20)))?;
+        stream.set_write_timeout(Some(Duration::from_secs(20)))?;
+        Ok(Self {
+            stream,
+            token: token.map(str::to_string),
+            next_id: 0,
+        })
+    }
+
+    fn connect_retry(socket: &Path, token: Option<&str>) -> Self {
+        let deadline = Instant::now() + Duration::from_secs(15);
+        loop {
+            match Self::connect(socket, token) {
+                Ok(client) => return client,
+                Err(error) => {
+                    if Instant::now() >= deadline {
+                        panic!(
+                            "daemon never accepted a connection on {:?}: {}",
+                            socket, error
+                        );
+                    }
+                    thread::sleep(Duration::from_millis(25));
+                }
+            }
+        }
+    }
+
+    fn call(&mut self, cmd: &str, params: Value) -> Response {
+        let token = self.token.clone();
+        self.call_as(token, cmd, params)
+    }
+
+    fn call_as(&mut self, token: Option<String>, cmd: &str, params: Value) -> Response {
+        self.next_id += 1;
+        let request = Request {
+            id: Some(format!("req-{}", self.next_id)),
+            cmd: cmd.to_string(),
+            params,
+            token,
+        };
+        write_frame(&mut self.stream, &request).expect("write request");
+        let value: Value = read_frame(&mut self.stream)
+            .expect("read response frame")
+            .expect("daemon closed the connection");
+        assert!(
+            value.get("ok").is_some(),
+            "{}: expected a Response frame, got {}",
+            cmd,
+            value
+        );
+        serde_json::from_value(value).expect("response decodes")
+    }
+
+    /// job.wait with stream_progress: ProgressEvent frames, then the Response.
+    fn call_stream(&mut self, cmd: &str, params: Value) -> (Vec<ProgressEvent>, Response) {
+        self.next_id += 1;
+        let request = Request {
+            id: Some(format!("req-{}", self.next_id)),
+            cmd: cmd.to_string(),
+            params,
+            token: self.token.clone(),
+        };
+        write_frame(&mut self.stream, &request).expect("write stream request");
+        let mut events = Vec::new();
+        loop {
+            let value: Value = read_frame(&mut self.stream)
+                .expect("read stream frame")
+                .expect("daemon closed the stream");
+            if value.get("ok").is_some() {
+                let response: Response = serde_json::from_value(value).expect("response decodes");
+                return (events, response);
+            }
+            let event: ProgressEvent = serde_json::from_value(value.clone())
+                .unwrap_or_else(|e| panic!("bad progress event {}: {}", value, e));
+            events.push(event);
+        }
+    }
+}
+
+fn ok(response: Response, what: &str) -> Value {
+    if !response.ok {
+        panic!("{} failed: {:?}", what, response.error);
+    }
+    response.result.unwrap_or(Value::Null)
+}
+
+fn err_code(response: Response) -> ErrorCode {
+    match response.error {
+        Some(error) => error.code,
+        None => panic!("expected an error body, got a successful response"),
+    }
+}
+
+fn job_id_from(value: &Value) -> String {
+    value["job_id"]
+        .as_str()
+        .unwrap_or_else(|| panic!("no job_id in {}", value))
+        .to_string()
+}
+
+fn wait_until_running(client: &mut Client, job_id: &str) {
+    let deadline = Instant::now() + Duration::from_secs(10);
+    loop {
+        let view = ok(
+            client.call("job.status", json!({ "job_id": job_id })),
+            "job.status",
+        );
+        match view["state"].as_str() {
+            Some("running") => return,
+            Some("succeeded") | Some("failed") | Some("cancelled") => {
+                panic!(
+                    "job {} finished while we waited for it to run: {}",
+                    job_id, view
+                )
+            }
+            _ => {}
+        }
+        assert!(Instant::now() < deadline, "job {} never started", job_id);
+        thread::sleep(Duration::from_millis(10));
+    }
+}
+
+fn client_scenario(socket: &Path, config_path: &Path) {
+    let cold_start = Instant::now();
+    let mut keeper = Client::connect_retry(socket, Some(TOKEN));
+    let first_ping = ok(
+        keeper.call("session.ping", json!({})),
+        "session.ping (cold)",
+    );
+    let cold_ms = cold_start.elapsed().as_secs_f64() * 1000.0;
+    eprintln!(
+        "RS15 cold start -> first ping: {:.1} ms (gpu={})",
+        cold_ms, first_ping["gpu"]["backend"]
+    );
+
+    // --- auth ------------------------------------------------------------
+    let denied = keeper.call_as(Some("wrong".to_string()), "session.ping", json!({}));
+    assert!(!denied.ok, "wrong token must be rejected");
+    assert_eq!(err_code(denied), ErrorCode::AuthError);
+    let missing = keeper.call_as(None, "session.ping", json!({}));
+    assert_eq!(err_code(missing), ErrorCode::AuthError);
+
+    // --- session basics ---------------------------------------------------
+    let ping_rounds = 50;
+    let ping_started = Instant::now();
+    for _ in 0..ping_rounds {
+        ok(
+            keeper.call("session.ping", json!({})),
+            "session.ping (timed)",
+        );
+    }
+    eprintln!(
+        "RS15 ping round-trip over one socket: {:.3} ms/req ({} reqs)",
+        ping_started.elapsed().as_secs_f64() * 1000.0 / ping_rounds as f64,
+        ping_rounds
+    );
+    let ping = ok(keeper.call("session.ping", json!({})), "session.ping");
+    assert_eq!(ping["pong"], true);
+    assert_eq!(ping["session_id"], "rs15-test");
+    assert!(
+        ping["blender_version"]
+            .as_str()
+            .unwrap_or("")
+            .starts_with("5.3")
+    );
+    assert_eq!(
+        ping["gpu"]["backend"], "lazy",
+        "GPU must stay uninitialised"
+    );
+
+    // --- config.get / set / reset ----------------------------------------
+    let config = ok(keeper.call("config.get", json!({})), "config.get");
+    assert_eq!(config["path"], config_path.to_string_lossy().as_ref());
+    assert_eq!(config["config"]["pool_size"], 2);
+    assert_eq!(config["config"]["idle_shutdown_secs"], 600);
+    assert_eq!(config["exists"], false);
+
+    let set = ok(
+        keeper.call("config.set", json!({ "key": "pool_size", "value": 3 })),
+        "config.set pool_size",
+    );
+    assert_eq!(set["config"]["pool_size"], 3);
+    assert_eq!(set["persisted"], true);
+    assert_eq!(set["path"], config_path.to_string_lossy().as_ref());
+    let on_disk: Value =
+        serde_json::from_str(&fs::read_to_string(config_path).expect("config written"))
+            .expect("config JSON");
+    assert_eq!(on_disk["pool_size"], 3);
+    let mode = fs::metadata(config_path).unwrap().permissions().mode() & 0o777;
+    assert_eq!(mode, 0o600, "config file must be 0600");
+
+    let flat = ok(
+        keeper.call(
+            "config.set",
+            json!({ "default_engine": "BLENDER_WORKBENCH" }),
+        ),
+        "config.set flat",
+    );
+    assert_eq!(flat["config"]["default_engine"], "BLENDER_WORKBENCH");
+
+    let invalid = keeper.call("config.set", json!({ "pool_size": 999 }));
+    assert_eq!(err_code(invalid), ErrorCode::ValidationError);
+    let unknown_key = keeper.call("config.set", json!({ "nope": 1 }));
+    assert_eq!(err_code(unknown_key), ErrorCode::ValidationError);
+    let unknown_config = keeper.call("config.set", json!({ "key": "nope", "value": 1 }));
+    assert_eq!(err_code(unknown_config), ErrorCode::ValidationError);
+
+    let reset = ok(
+        keeper.call(
+            "config.reset",
+            json!({ "keys": ["pool_size"], "persist": false }),
+        ),
+        "config.reset",
+    );
+    assert_eq!(reset["config"]["pool_size"], 2);
+    assert_eq!(reset["config"]["default_engine"], "BLENDER_WORKBENCH");
+    assert_eq!(reset["persisted"], false);
+
+    // --- pool -------------------------------------------------------------
+    let pool = ok(keeper.call("pool.status", json!({})), "pool.status");
+    assert_eq!(pool["gpu"], false, "daemon must honour gpu = false");
+    assert_eq!(pool["worker_index"], 1);
+    assert_eq!(pool["role"], "worker");
+    assert_eq!(pool["pool_size"], 2);
+    assert_eq!(pool["prewarmed"], false);
+
+    let scaled = ok(
+        keeper.call("pool.scale", json!({ "size": 4 })),
+        "pool.scale",
+    );
+    assert_eq!(scaled["pool_size"], 4);
+    assert_eq!(scaled["persisted"], true);
+    let too_big = keeper.call("pool.scale", json!({ "size": 65 }));
+    assert_eq!(err_code(too_big), ErrorCode::ValidationError);
+    ok(
+        keeper.call("pool.scale", json!({ "size": 2 })),
+        "pool.scale back",
+    );
+
+    // Prewarm must refuse to touch the GPU in a gpu = false daemon.
+    let prewarm = ok(
+        keeper.call("pool.prewarm", json!({ "frames": 1 })),
+        "pool.prewarm (gpu disabled)",
+    );
+    assert_eq!(prewarm["prewarmed"], false);
+    assert_eq!(prewarm["reason"], "gpu_disabled");
+
+    // --- jobs: empty queue ------------------------------------------------
+    let empty = ok(keeper.call("job.list", json!({})), "job.list");
+    assert_eq!(empty["count"], 0);
+    assert_eq!(empty["backend"], "ba-daemon");
+    let missing = keeper.call("job.status", json!({ "job_id": "job-999999" }));
+    assert_eq!(err_code(missing), ErrorCode::NotFound);
+
+    // --- async job with live per-step progress ---------------------------
+    let submitted = ok(
+        keeper.call(
+            "daemon.selftest",
+            json!({
+                "steps": 6,
+                "step_ms": 40,
+                "background": true,
+                "priority": "high",
+                "job": { "name": "progress-smoke" }
+            }),
+        ),
+        "submit selftest",
+    );
+    assert_eq!(submitted["accepted"], true);
+    assert_eq!(submitted["background"], true);
+    assert_eq!(submitted["state"], "queued");
+    assert_eq!(submitted["priority_label"], "high");
+    let progress_job = job_id_from(&submitted);
+
+    let progress_started = Instant::now();
+    let mut watcher = Client::connect_retry(socket, Some(TOKEN));
+    let (events, finished) = watcher.call_stream(
+        "job.wait",
+        json!({
+            "job_id": progress_job,
+            "stream_progress": true,
+            "timeout_ms": 10_000
+        }),
+    );
+    let finished = ok(finished, "job.wait stream");
+    assert_eq!(finished["state"], "succeeded");
+    assert_eq!(finished["progress"], 1.0);
+    assert_eq!(finished["result"]["steps"], 6);
+    assert_eq!(finished["name"], "progress-smoke");
+    assert!(finished["timed_out"].is_null());
+
+    assert!(
+        events.len() >= 5,
+        "expected live progress, got {:?}",
+        events
+    );
+    assert!(events.iter().all(|event| event.job_id == progress_job));
+    assert!(
+        events.iter().any(|event| event.stage == "queued"),
+        "queued event missing"
+    );
+    assert!(events.iter().any(|event| event.stage == "running"));
+    let step_events: Vec<&ProgressEvent> = events.iter().filter(|e| e.stage == "step").collect();
+    assert!(step_events.len() >= 3, "per-step events: {:?}", events);
+    assert_eq!(step_events[0].total_frames, 6);
+    assert_eq!(step_events.last().unwrap().frames_done, 6);
+    assert!(
+        step_events
+            .windows(2)
+            .all(|pair| pair[0].frames_done <= pair[1].frames_done),
+        "progress must be monotonic: {:?}",
+        step_events
+    );
+    assert!((step_events.last().unwrap().progress - 1.0).abs() < 1e-3);
+    assert!(events.iter().any(|event| event.stage == "succeeded"));
+    eprintln!(
+        "RS15 async job: {} steps in {:.1} ms, {} live events",
+        finished["result"]["steps"],
+        progress_started.elapsed().as_secs_f64() * 1000.0,
+        events.len()
+    );
+
+    // --- priority ordering + queue positions ------------------------------
+    let blocker = job_id_from(&ok(
+        keeper.call(
+            "daemon.selftest",
+            json!({ "steps": 100, "step_ms": 20, "background": true }),
+        ),
+        "submit blocker",
+    ));
+    wait_until_running(&mut keeper, &blocker);
+
+    let low = job_id_from(&ok(
+        keeper.call(
+            "daemon.selftest",
+            json!({ "steps": 8, "step_ms": 10, "background": true, "priority": "low" }),
+        ),
+        "submit low",
+    ));
+    let high = job_id_from(&ok(
+        keeper.call(
+            "daemon.selftest",
+            json!({ "steps": 8, "step_ms": 10, "background": true, "priority": "high" }),
+        ),
+        "submit high",
+    ));
+    let queued = ok(
+        keeper.call("job.list", json!({ "state": "queued" })),
+        "job.list queued",
+    );
+    let queued_jobs = queued["jobs"].as_array().expect("jobs array");
+    assert_eq!(queued_jobs.len(), 2, "blocker is running: {:?}", queued);
+    let high_view = queued_jobs
+        .iter()
+        .find(|job| job["job_id"] == high.as_str())
+        .expect("high queued");
+    let low_view = queued_jobs
+        .iter()
+        .find(|job| job["job_id"] == low.as_str())
+        .expect("low queued");
+    assert_eq!(high_view["queue_position"], 0, "high priority runs first");
+    assert_eq!(low_view["queue_position"], 1);
+    assert_eq!(high_view["priority_label"], "high");
+
+    // Cancel a job while it is still queued: it must never start.
+    let doomed = job_id_from(&ok(
+        keeper.call(
+            "daemon.selftest",
+            json!({ "steps": 50, "step_ms": 10, "background": true }),
+        ),
+        "submit doomed",
+    ));
+    let cancelled = ok(
+        keeper.call("job.cancel", json!({ "job_id": doomed })),
+        "job.cancel queued",
+    );
+    assert_eq!(cancelled["state"], "cancelled");
+    assert_eq!(cancelled["cancel_requested"], true);
+    assert!(cancelled["started_at"].is_null());
+    assert_eq!(cancelled["error"]["code"], "JOB_CANCELLED");
+
+    // Multi-client while one client waits: status/list answer from any thread.
+    let (_, blocker_done) = watcher.call_stream(
+        "job.wait",
+        json!({ "job_id": blocker, "stream_progress": true, "timeout_ms": 15 }),
+    );
+    assert!(blocker_done.ok, "short wait must not error");
+    assert_eq!(blocker_done.result.as_ref().unwrap()["timed_out"], true);
+    let status_when_busy = ok(
+        keeper.call("job.status", json!({ "job_id": blocker })),
+        "job.status while blocking",
+    );
+    assert_eq!(status_when_busy["state"], "running");
+    let list_when_busy = ok(
+        keeper.call("job.list", json!({})),
+        "job.list while blocking",
+    );
+    assert!(list_when_busy["running"].as_u64().unwrap() >= 1);
+
+    // Cancel the running blocker; it must stop quickly and be marked cancelled.
+    let cancelled_blocker = ok(
+        keeper.call("job.cancel", json!({ "job_id": blocker })),
+        "job.cancel running",
+    );
+    assert_eq!(cancelled_blocker["state"], "running");
+    assert_eq!(cancelled_blocker["cancel_requested"], true);
+    let blocker_final = ok(
+        keeper.call(
+            "job.wait",
+            json!({ "job_id": blocker, "timeout_ms": 10_000 }),
+        ),
+        "job.wait cancelled blocker",
+    );
+    assert_eq!(blocker_final["state"], "cancelled");
+    assert!(blocker_final["progress"].as_f64().unwrap() < 1.0);
+
+    // High priority job ran before the low priority one.
+    let high_final = ok(
+        keeper.call("job.wait", json!({ "job_id": high, "timeout_ms": 10_000 })),
+        "job.wait high",
+    );
+    let low_final = ok(
+        keeper.call("job.wait", json!({ "job_id": low, "timeout_ms": 10_000 })),
+        "job.wait low",
+    );
+    assert_eq!(high_final["state"], "succeeded");
+    assert_eq!(low_final["state"], "succeeded");
+    assert!(
+        high_final["started_at"].as_f64().unwrap() <= low_final["started_at"].as_f64().unwrap(),
+        "high ({}) must start before low ({})",
+        high_final["started_at"],
+        low_final["started_at"]
+    );
+
+    // --- cancel a running job --------------------------------------------
+    let long = job_id_from(&ok(
+        keeper.call(
+            "daemon.selftest",
+            json!({ "steps": 200, "step_ms": 10, "background": true, "priority": "high" }),
+        ),
+        "submit long",
+    ));
+    wait_until_running(&mut keeper, &long);
+    let cancel_long = ok(
+        keeper.call("job.cancel", json!({ "job_id": long })),
+        "job.cancel long",
+    );
+    assert_eq!(cancel_long["cancel_requested"], true);
+    let long_final = ok(
+        keeper.call("job.wait", json!({ "job_id": long, "timeout_ms": 10_000 })),
+        "job.wait long",
+    );
+    assert_eq!(long_final["state"], "cancelled");
+    assert_eq!(long_final["error"]["code"], "JOB_CANCELLED");
+    assert!(long_final["frames_done"].as_i64().unwrap() < 200);
+
+    // --- wait timeout leaves the job running ------------------------------
+    let sleeper = job_id_from(&ok(
+        keeper.call(
+            "daemon.selftest",
+            json!({ "steps": 100, "step_ms": 20, "background": true }),
+        ),
+        "submit sleeper",
+    ));
+    wait_until_running(&mut keeper, &sleeper);
+    let timed = ok(
+        keeper.call("job.wait", json!({ "job_id": sleeper, "timeout_ms": 120 })),
+        "job.wait timeout",
+    );
+    assert_eq!(timed["state"], "running");
+    assert_eq!(timed["timed_out"], true);
+    assert!(timed["hint"].as_str().unwrap_or("").contains("job.status"));
+    ok(
+        keeper.call("job.cancel", json!({ "job_id": sleeper })),
+        "cancel sleeper",
+    );
+    let sleeper_final = ok(
+        keeper.call(
+            "job.wait",
+            json!({ "job_id": sleeper, "timeout_ms": 10_000 }),
+        ),
+        "wait sleeper",
+    );
+    assert_eq!(sleeper_final["state"], "cancelled");
+
+    // --- list filters and limits -----------------------------------------
+    let succeeded = ok(
+        keeper.call("job.list", json!({ "state": "done" })),
+        "job.list done",
+    );
+    assert!(succeeded["count"].as_u64().unwrap() >= 2);
+    assert!(
+        succeeded["jobs"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|job| job["state"] == "succeeded")
+    );
+    let limited = ok(
+        keeper.call("job.list", json!({ "limit": 1 })),
+        "job.list limit",
+    );
+    assert_eq!(limited["count"], 1);
+    assert!(limited["matched"].as_u64().unwrap() > 1);
+    let by_cmd = ok(
+        keeper.call("job.list", json!({ "cmd": "daemon.selftest" })),
+        "job.list cmd",
+    );
+    assert_eq!(by_cmd["count"], by_cmd["matched"]);
+    assert!(by_cmd["count"].as_u64().unwrap() >= 4);
+
+    // A synchronous scene command still works alongside the job machinery.
+    let reset = ok(
+        keeper.call(
+            "session.reset",
+            json!({ "width": 160, "height": 90, "samples": 2 }),
+        ),
+        "session.reset",
+    );
+    assert_eq!(reset["objects"], 0);
+    let info = ok(keeper.call("session.info", json!({})), "session.info");
+    // session.info reports the count before its own increment: ping + reset.
+    assert!(info["command_count"].as_u64().unwrap() >= 2);
+    assert!(
+        info["registered_commands"].as_u64().unwrap() >= 10,
+        "session handlers + config/job/pool handlers must be registered"
+    );
+
+    // --- idle shutdown ----------------------------------------------------
+    // Every client (including the keeper) closes; the daemon must exit and
+    // release Blender/VRAM after idle_shutdown (2 s) with no jobs left.
+    let final_list = ok(
+        keeper.call("job.list", json!({ "state": "running" })),
+        "job.list running",
+    );
+    assert_eq!(final_list["count"], 0, "no job may still be running");
+    drop(watcher);
+    drop(keeper);
+
+    let idle_started = Instant::now();
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while Instant::now() < deadline {
+        if !socket.exists() {
+            break;
+        }
+        thread::sleep(Duration::from_millis(20));
+    }
+    eprintln!(
+        "RS15 idle shutdown after {:.2} s (configured 2 s)",
+        idle_started.elapsed().as_secs_f64()
+    );
+    assert!(
+        !socket.exists(),
+        "idle daemon must remove its socket after shutting down"
+    );
+    assert!(
+        Client::connect(socket, Some(TOKEN)).is_err(),
+        "no daemon may still be listening after idle shutdown"
+    );
+}
+
+#[test]
+fn rs15_daemon_end_to_end_without_gpu() {
+    let root = temp_root();
+    let socket = root.join("ba-rs15.sock");
+    let config_path = root.join("config.json");
+
+    let client_socket = socket.clone();
+    let client_config = config_path.clone();
+    let clients = thread::spawn(move || client_scenario(&client_socket, &client_config));
+
+    // Blender init (init_gpu = false) happens on this thread, exactly once.
+    let served = ba_daemon::serve_session_with(ServerOptions {
+        socket_path: socket.clone(),
+        session_id: "rs15-test".to_string(),
+        token: Some(TOKEN.to_string()),
+        gpu: false,
+        idle_shutdown: Some(Duration::from_secs(2)),
+        pool_index: Some(1),
+        config_path: Some(config_path),
+        prewarm_on_start: false,
+        max_jobs_retained: 64,
+        log_level: Some("error".to_string()),
+    });
+
+    let client_result = clients.join();
+    assert!(
+        served.is_ok(),
+        "daemon returned an error: {:?}",
+        served.err()
+    );
+    client_result.expect("client scenario failed");
+    assert!(!socket.exists(), "socket file must not survive shutdown");
+
+    let _ = fs::remove_dir_all(&root);
+}
