@@ -1,7 +1,23 @@
 //! Global flag parsing and command dispatch table.
 //!
-//! Global flags must precede the command (so command flags never collide with
-//! them), e.g. "ba --session hero --pretty session.ping".
+//! Global flags (`--session`, `--socket`, `--token`, `--runtime-dir`,
+//! `--timeout`, `--pretty`/`-p`, `--no-start`) may appear **anywhere** on the
+//! command line before `--`, for example:
+//!   * `ba --session hero session.ping`
+//!   * `ba session.ping --session hero`
+//!   * `ba daemon stop --session hero`
+//!   * `ba --session hero daemon stop`
+//!
+//! Precedence & conflict rules:
+//!   * Tokens after `--` are passed verbatim to the command and are never
+//!     interpreted as global flags.
+//!   * Values immediately following `--json`, `--params`, `--file`, or `-f`
+//!     are consumed verbatim as that flag's value.
+//!   * Repeating a single-valued global flag with conflicting values (e.g.
+//!     `--session a daemon stop --session b`) fails with `PARSE_ERROR`.
+//!   * None of the 77 registered commands declare a top-level parameter named
+//!     after a global flag; if a command ever needs a literal parameter with a
+//!     matching name, pass it via `--json '{...}'` or after `--`.
 
 use crate::error::CliError;
 use std::path::PathBuf;
@@ -18,6 +34,8 @@ pub struct Globals {
     pub pretty: bool,
     pub no_start: bool,
     pub timeout_ms: u64,
+    /// Tracks whether `--timeout` was explicitly passed (for conflict checks).
+    timeout_explicit: bool,
 }
 
 impl Default for Globals {
@@ -30,6 +48,7 @@ impl Default for Globals {
             pretty: false,
             no_start: false,
             timeout_ms: env_timeout_ms(),
+            timeout_explicit: false,
         }
     }
 }
@@ -45,6 +64,15 @@ impl Globals {
                     .filter(|s| !s.is_empty())
             })
             .unwrap_or_else(|| "default".to_string())
+    }
+
+    /// True when the caller explicitly selected a session via `--session` or
+    /// `$BLENDER_AGENT_SESSION`.
+    pub fn has_explicit_session(&self) -> bool {
+        self.session.is_some()
+            || std::env::var("BLENDER_AGENT_SESSION")
+                .ok()
+                .is_some_and(|s| !s.is_empty())
     }
 
     #[allow(dead_code)]
@@ -83,17 +111,35 @@ pub struct Parsed {
     pub invocation: Invocation,
 }
 
+const VALUE_GLOBALS: &[&str] = &["session", "socket", "token", "runtime-dir", "timeout"];
+const BOOL_GLOBALS: &[&str] = &["pretty", "no-start"];
+
+fn is_global_name(name: &str) -> bool {
+    VALUE_GLOBALS.contains(&name) || BOOL_GLOBALS.contains(&name)
+}
+
 pub fn parse(argv: &[String]) -> Result<Parsed, CliError> {
     let mut globals = Globals::default();
-    let mut i = 0;
     let mut command: Option<String> = None;
+    let mut rest: Vec<String> = Vec::new();
+    let mut i = 0;
 
     while i < argv.len() {
-        let arg = argv[i].clone();
+        let arg = &argv[i];
+
+        // Everything after "--" goes verbatim to the command.
         if arg == "--" {
-            i += 1;
+            if command.is_some() {
+                rest.push("--".to_string());
+                rest.extend(argv[i + 1..].iter().cloned());
+            } else if let Some(cmd) = argv.get(i + 1) {
+                command = Some(cmd.clone());
+                rest.extend(argv[i + 2..].iter().cloned());
+            }
             break;
         }
+
+        // Before the command, -h/--help and -V/--version short-circuit.
         if command.is_none() && (arg == "-h" || arg == "--help") {
             return Ok(Parsed {
                 globals,
@@ -106,41 +152,72 @@ pub fn parse(argv: &[String]) -> Result<Parsed, CliError> {
                 invocation: Invocation::Version,
             });
         }
-        if let Some((name, value)) = split_global(&arg) {
-            apply_global(&mut globals, name, Some(value))?;
+
+        // Handle --name=value global flags anywhere before "--".
+        if let Some((name, value)) = split_global(arg) {
+            if is_global_name(name) {
+                apply_global(&mut globals, name, Some(value))?;
+                i += 1;
+                continue;
+            }
+            if command.is_none() {
+                return Err(CliError::parse(format!("unknown global flag '--{name}'"))
+                    .with_hint("See ba --help for supported global flags."));
+            }
+            rest.push(arg.clone());
             i += 1;
             continue;
         }
-        if arg.starts_with('-') && arg != "-" {
-            match arg.as_str() {
-                "--pretty" | "-p" => {
-                    globals.pretty = true;
-                    i += 1;
-                    continue;
-                }
-                "--no-start" => {
-                    globals.no_start = true;
-                    i += 1;
-                    continue;
-                }
-                "--session" | "--socket" | "--token" | "--runtime-dir" | "--timeout" => {
-                    let value = argv.get(i + 1).ok_or_else(|| {
-                        CliError::parse(format!("{arg} expects a value"))
-                            .with_hint("Example: ba --session hero session.ping")
-                    })?;
-                    apply_global(&mut globals, &arg[2..], Some(value.clone()))?;
-                    i += 2;
-                    continue;
-                }
-                other => {
-                    return Err(CliError::parse(format!("unknown global flag '{other}'"))
-                        .with_hint("Global flags go before the command; see ba --help."));
-                }
+
+        // Handle standalone global flags anywhere before "--".
+        match arg.as_str() {
+            "--pretty" | "-p" => {
+                globals.pretty = true;
+                i += 1;
+                continue;
             }
+            "--no-start" => {
+                globals.no_start = true;
+                i += 1;
+                continue;
+            }
+            "--session" | "--socket" | "--token" | "--runtime-dir" | "--timeout" => {
+                let value = argv.get(i + 1).ok_or_else(|| {
+                    CliError::parse(format!("{arg} expects a value"))
+                        .with_hint("Example: ba --session hero session.ping")
+                })?;
+                apply_global(&mut globals, &arg[2..], Some(value.clone()))?;
+                i += 2;
+                continue;
+            }
+            _ => {}
         }
-        command = Some(arg);
+
+        if command.is_none() {
+            if arg.starts_with('-') && arg != "-" {
+                return Err(CliError::parse(format!("unknown global flag '{arg}'"))
+                    .with_hint("See ba --help for supported global flags."));
+            }
+            command = Some(arg.clone());
+            i += 1;
+            continue;
+        }
+
+        // Keep payload-bearing command flags paired with their value so a raw
+        // JSON payload or path is never scanned as a global flag.
+        if matches!(arg.as_str(), "--json" | "--params" | "--file" | "-f") {
+            rest.push(arg.clone());
+            if let Some(next) = argv.get(i + 1) {
+                rest.push(next.clone());
+                i += 2;
+            } else {
+                i += 1;
+            }
+            continue;
+        }
+
+        rest.push(arg.clone());
         i += 1;
-        break;
     }
 
     let Some(command) = command else {
@@ -149,7 +226,6 @@ pub fn parse(argv: &[String]) -> Result<Parsed, CliError> {
             invocation: Invocation::Help,
         });
     };
-    let rest: Vec<String> = argv[i..].to_vec();
 
     let invocation = match command.as_str() {
         "commands" => Invocation::Commands(rest),
@@ -158,7 +234,15 @@ pub fn parse(argv: &[String]) -> Result<Parsed, CliError> {
         "docs" => Invocation::Docs(rest),
         "daemon" => Invocation::Daemon(rest),
         "batch" => Invocation::Batch(rest),
-        "mcp" => Invocation::Mcp,
+        "mcp" => {
+            if let Some(unexpected) = rest.first() {
+                return Err(
+                    CliError::parse(format!("unexpected argument '{unexpected}' for mcp"))
+                        .with_hint("Usage: ba mcp [--session NAME] [--runtime-dir PATH]"),
+                );
+            }
+            Invocation::Mcp
+        }
         "version" => Invocation::Version,
         "job" | "pool" | "config" => {
             let (sub, tail) = rest.split_first().ok_or_else(|| {
@@ -200,18 +284,69 @@ fn split_global(arg: &str) -> Option<(&str, String)> {
     Some((name, value.to_string()))
 }
 
+fn check_conflict(flag: &str, existing: Option<&str>, incoming: &str) -> Result<(), CliError> {
+    if let Some(prev) = existing
+        && prev != incoming
+    {
+        return Err(CliError::parse(format!(
+            "conflicting --{flag} values: '{prev}' vs '{incoming}'"
+        ))
+        .with_hint(format!("Pass --{flag} only once.")));
+    }
+    Ok(())
+}
+
 fn apply_global(globals: &mut Globals, name: &str, value: Option<String>) -> Result<(), CliError> {
     let value = value.unwrap_or_default();
     match name {
-        "session" => globals.session = Some(non_empty(name, value)?),
-        "socket" => globals.socket = Some(PathBuf::from(non_empty(name, value)?)),
-        "token" => globals.token = Some(value),
-        "runtime-dir" => globals.runtime_dir = Some(PathBuf::from(non_empty(name, value)?)),
-        "timeout" => globals.timeout_ms = parse_timeout(&value)?,
+        "session" => {
+            let clean = non_empty(name, value)?;
+            check_conflict("session", globals.session.as_deref(), &clean)?;
+            globals.session = Some(clean);
+        }
+        "socket" => {
+            let clean = non_empty(name, value)?;
+            let existing = globals
+                .socket
+                .as_ref()
+                .map(|p| p.to_string_lossy().into_owned());
+            check_conflict("socket", existing.as_deref(), &clean)?;
+            globals.socket = Some(PathBuf::from(clean));
+        }
+        "token" => {
+            check_conflict("token", globals.token.as_deref(), &value)?;
+            globals.token = Some(value);
+        }
+        "runtime-dir" => {
+            let clean = non_empty(name, value)?;
+            let existing = globals
+                .runtime_dir
+                .as_ref()
+                .map(|p| p.to_string_lossy().into_owned());
+            check_conflict("runtime-dir", existing.as_deref(), &clean)?;
+            globals.runtime_dir = Some(PathBuf::from(clean));
+        }
+        "timeout" => {
+            let parsed = parse_timeout(&value)?;
+            if globals.timeout_explicit && globals.timeout_ms != parsed {
+                return Err(CliError::parse(format!(
+                    "conflicting --timeout values: {}ms vs {}ms",
+                    globals.timeout_ms, parsed
+                ))
+                .with_hint("Pass --timeout only once."));
+            }
+            globals.timeout_ms = parsed;
+            globals.timeout_explicit = true;
+        }
         "pretty" => {
             globals.pretty = parse_bool(&value).ok_or_else(|| {
                 CliError::parse(format!("--pretty expects true/false, got '{value}'"))
-            })?
+            })?;
+        }
+        "no-start" => {
+            globals.no_start = parse_bool(&value).ok_or_else(|| {
+                CliError::parse(format!("--no-start expects true/false, got '{value}'"))
+            })?;
         }
         other => {
             return Err(CliError::parse(format!("unknown global flag '--{other}'"))
@@ -275,6 +410,11 @@ mod tests {
         parse(&argv).expect("parse")
     }
 
+    fn err_for(argv: &[&str]) -> CliError {
+        let argv: Vec<String> = argv.iter().map(|s| s.to_string()).collect();
+        parse(&argv).expect_err("expected parse error")
+    }
+
     #[test]
     fn parses_globals_before_command() {
         let parsed = parsed_for(&[
@@ -301,6 +441,87 @@ mod tests {
             }
             other => panic!("unexpected invocation: {other:?}"),
         }
+    }
+
+    #[test]
+    fn parses_globals_after_subcommands_and_commands() {
+        // daemon stop --session v
+        let p = parsed_for(&["daemon", "stop", "--session", "v", "--pretty"]);
+        assert_eq!(p.globals.session.as_deref(), Some("v"));
+        assert!(p.globals.pretty);
+        match p.invocation {
+            Invocation::Daemon(args) => assert_eq!(args, vec!["stop"]),
+            other => panic!("unexpected: {other:?}"),
+        }
+
+        // daemon --session v stop
+        let p2 = parsed_for(&["daemon", "--session", "v", "stop"]);
+        assert_eq!(p2.globals.session.as_deref(), Some("v"));
+        match p2.invocation {
+            Invocation::Daemon(args) => assert_eq!(args, vec!["stop"]),
+            other => panic!("unexpected: {other:?}"),
+        }
+
+        // normal command with globals interspersed after command flags
+        let p3 = parsed_for(&[
+            "object.create",
+            "--type",
+            "cube",
+            "--session",
+            "clay",
+            "--no-start",
+            "--timeout=5s",
+        ]);
+        assert_eq!(p3.globals.session.as_deref(), Some("clay"));
+        assert!(p3.globals.no_start);
+        assert_eq!(p3.globals.timeout_ms, 5000);
+        match p3.invocation {
+            Invocation::Run { cmd, args } => {
+                assert_eq!(cmd, "object.create");
+                assert_eq!(args, vec!["--type", "cube"]);
+            }
+            other => panic!("unexpected: {other:?}"),
+        }
+
+        // job / pool / config / batch / mcp with trailing globals
+        let pj = parsed_for(&["job", "list", "--session", "s1"]);
+        assert_eq!(pj.globals.session.as_deref(), Some("s1"));
+        assert!(matches!(pj.invocation, Invocation::Run { ref cmd, .. } if cmd == "job.list"));
+
+        let pb = parsed_for(&["batch", "--file", "in.jsonl", "--socket", "/tmp/b.sock"]);
+        assert_eq!(
+            pb.globals.socket.as_deref(),
+            Some(std::path::Path::new("/tmp/b.sock"))
+        );
+        assert!(matches!(pb.invocation, Invocation::Batch(ref a) if a == &["--file", "in.jsonl"]));
+
+        let pm = parsed_for(&["mcp", "--session", "m1", "--runtime-dir", "/tmp/rt"]);
+        assert_eq!(pm.globals.session.as_deref(), Some("m1"));
+        assert!(matches!(pm.invocation, Invocation::Mcp));
+    }
+
+    #[test]
+    fn double_dash_stops_global_extraction() {
+        let p = parsed_for(&["session.ping", "--", "--session", "literal"]);
+        assert_eq!(p.globals.session, None);
+        match p.invocation {
+            Invocation::Run { cmd, args } => {
+                assert_eq!(cmd, "session.ping");
+                assert_eq!(args, vec!["--", "--session", "literal"]);
+            }
+            other => panic!("unexpected: {other:?}"),
+        }
+    }
+
+    #[test]
+    fn rejects_conflicting_global_flags() {
+        let err = err_for(&["--session", "a", "daemon", "stop", "--session", "b"]);
+        assert_eq!(err.code, "PARSE_ERROR");
+        assert!(err.message.contains("conflicting --session"));
+
+        // Identical duplicate is allowed.
+        let ok = parsed_for(&["--session", "a", "daemon", "stop", "--session", "a"]);
+        assert_eq!(ok.globals.session.as_deref(), Some("a"));
     }
 
     #[test]

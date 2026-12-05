@@ -1036,6 +1036,133 @@ fn daemon_lifecycle_with_stub_daemon() {
 }
 
 #[test]
+fn global_flags_in_any_position_and_daemon_stop_all() {
+    let runtime = TempDir::new("flagpos");
+    let Some(stub) = compile_stub(runtime.path()) else {
+        eprintln!("skipping flag-position test: rustc unavailable");
+        return;
+    };
+    let stub_arg = stub.display().to_string();
+
+    let run = |args: &[&str]| {
+        Command::new(env!("CARGO_BIN_EXE_ba"))
+            .args(args)
+            .env_clear()
+            .env("PATH", "/usr/bin:/bin")
+            .env("BLENDER_AGENT_RUNTIME_DIR", runtime.path())
+            .env("BA_DAEMON_BIN", &stub_arg)
+            .env("BA_DAEMON_BOOT_TIMEOUT_MS", "15000")
+            .stdin(Stdio::null())
+            .output()
+            .expect("run ba")
+    };
+
+    // Start using trailing --session (after subcommand).
+    let start_v = run(&["daemon", "start", "--session", "v"]);
+    assert_eq!(
+        start_v.status.code(),
+        Some(0),
+        "stderr: {}",
+        stderr_text(&start_v)
+    );
+    assert_eq!(stdout_json(&start_v)["session_id"], "v");
+    assert_eq!(stdout_json(&start_v)["running"], true);
+
+    // Ping with trailing --session AND with leading --session.
+    let ping_after = run(&["session.ping", "--session", "v", "--pretty"]);
+    assert_eq!(
+        ping_after.status.code(),
+        Some(0),
+        "stderr: {}",
+        stderr_text(&ping_after)
+    );
+    assert_eq!(stdout_json(&ping_after)["pong"], true);
+
+    let ping_before = run(&["--session", "v", "session.ping"]);
+    assert_eq!(
+        ping_before.status.code(),
+        Some(0),
+        "stderr: {}",
+        stderr_text(&ping_before)
+    );
+    assert_eq!(stdout_json(&ping_before)["pong"], true);
+
+    // Status with --session between daemon and subcommand.
+    let st_mid = run(&["daemon", "--session", "v", "status"]);
+    assert_eq!(
+        st_mid.status.code(),
+        Some(0),
+        "stderr: {}",
+        stderr_text(&st_mid)
+    );
+    assert_eq!(stdout_json(&st_mid)["running"], true);
+
+    // Calling `ba daemon stop` without a session name when only 'v' is running
+    // must report the still-running sessions with a clear hint.
+    let stop_default = run(&["daemon", "stop"]);
+    assert_eq!(
+        stop_default.status.code(),
+        Some(0),
+        "stderr: {}",
+        stderr_text(&stop_default)
+    );
+    let stop_def_val = stdout_json(&stop_default);
+    assert_eq!(stop_def_val["stopped"], false);
+    assert_eq!(stop_def_val["running_sessions"], json!(["v"]));
+    assert!(
+        stop_def_val["hint"]
+            .as_str()
+            .unwrap_or("")
+            .contains("--all")
+    );
+
+    // Conflicting positional vs --session must fail cleanly with PARSE_ERROR.
+    let conflict = run(&["daemon", "stop", "v", "--session", "other"]);
+    assert_eq!(conflict.status.code(), Some(2));
+    assert_eq!(error_code(&conflict), "PARSE_ERROR");
+
+    // Conflicting --all + --session must fail cleanly with PARSE_ERROR.
+    let conflict_all = run(&["daemon", "stop", "--all", "--session", "v"]);
+    assert_eq!(conflict_all.status.code(), Some(2));
+    assert_eq!(error_code(&conflict_all), "PARSE_ERROR");
+
+    // Stop 'v' using trailing --session (the exact ergonomics bug!).
+    let stop_v = run(&["daemon", "stop", "--session", "v"]);
+    assert_eq!(
+        stop_v.status.code(),
+        Some(0),
+        "stderr: {}",
+        stderr_text(&stop_v)
+    );
+    assert_eq!(stdout_json(&stop_v)["session_id"], "v");
+    assert_eq!(stdout_json(&stop_v)["stopped"], true);
+
+    // Start two sessions and verify `ba daemon stop --all` stops both.
+    assert_eq!(
+        run(&["daemon", "start", "--session", "s1"]).status.code(),
+        Some(0)
+    );
+    assert_eq!(
+        run(&["--session", "s2", "daemon", "start"]).status.code(),
+        Some(0)
+    );
+
+    let stop_all = run(&["daemon", "stop", "--all"]);
+    assert_eq!(
+        stop_all.status.code(),
+        Some(0),
+        "stderr: {}",
+        stderr_text(&stop_all)
+    );
+    let stop_all_val = stdout_json(&stop_all);
+    assert_eq!(stop_all_val["all"], true);
+    assert_eq!(stop_all_val["stopped_count"], 2);
+
+    let list_after = run(&["daemon", "list"]);
+    assert_eq!(stdout_json(&list_after)["count"], 0);
+}
+
+#[test]
 fn mcp_handoff_exits_cleanly() {
     let runtime = TempDir::new("mcp");
     let output = ba(runtime.path(), &["--session", "mcp-demo", "mcp"]);

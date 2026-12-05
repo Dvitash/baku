@@ -166,12 +166,19 @@ fn run_daemon(globals: &Globals, args: &[String]) -> i32 {
     let paths = session::Paths::resolve(globals.runtime_dir.as_deref());
     let mut operation: Option<String> = None;
     let mut name: Option<String> = None;
+    let mut all = false;
     for arg in args {
         if arg == "--json" {
             continue;
         }
+        if arg == "--all" {
+            all = true;
+            continue;
+        }
         if arg.starts_with('-') {
-            let error = CliError::parse(format!("unknown flag '{arg}' for daemon"));
+            let error = CliError::parse(format!("unknown flag '{arg}' for daemon")).with_hint(
+                "Usage: ba daemon <start|stop|status|restart|list> [NAME] [--session NAME] [--all]",
+            );
             out::print_error(&error, globals.pretty);
             return error.exit;
         }
@@ -187,10 +194,39 @@ fn run_daemon(globals: &Globals, args: &[String]) -> i32 {
     }
     let Some(operation) = operation else {
         let error = CliError::parse("ba daemon needs one of start, stop, status, restart, list")
-            .with_hint("Example: ba --session hero daemon start");
+            .with_hint("Example: ba daemon start --session hero");
         out::print_error(&error, globals.pretty);
         return error.exit;
     };
+
+    if let (Some(pos), Some(flag)) = (&name, &globals.session)
+        && pos != flag
+    {
+        let error = CliError::parse(format!(
+            "conflicting session names: positional '{pos}' vs --session '{flag}'"
+        ))
+        .with_hint("Specify the session name once (either positional or via --session).");
+        out::print_error(&error, globals.pretty);
+        return error.exit;
+    }
+
+    if all {
+        if operation != "stop" {
+            let error = CliError::parse(format!(
+                "--all is only supported for 'ba daemon stop', not '{operation}'"
+            ));
+            out::print_error(&error, globals.pretty);
+            return error.exit;
+        }
+        if name.is_some() || globals.session.is_some() {
+            let error = CliError::parse("cannot combine --all with a specific session name")
+                .with_hint("Use 'ba daemon stop --all' to stop every running session.");
+            out::print_error(&error, globals.pretty);
+            return error.exit;
+        }
+    }
+
+    let explicit_session = name.is_some() || globals.has_explicit_session();
     let name = name.unwrap_or_else(|| globals.session_name());
 
     let result: Result<Value, CliError> = match operation.as_str() {
@@ -198,6 +234,8 @@ fn run_daemon(globals: &Globals, args: &[String]) -> i32 {
         "start" => session::ensure_session(&paths, &name, true)
             .and_then(|_| session::session_status(&paths, &name)),
         "status" => session::session_status(&paths, &name),
+        "stop" if all => session::stop_all_sessions(&paths),
+        "stop" if !explicit_session => session::stop_default_or_hint(&paths),
         "stop" => session::stop_session(&paths, &name),
         "restart" => session::stop_session(&paths, &name).and_then(|_| {
             session::ensure_session(&paths, &name, true)

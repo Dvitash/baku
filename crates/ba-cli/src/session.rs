@@ -143,6 +143,60 @@ pub fn stop_session(paths: &Paths, name: &str) -> Result<Value, CliError> {
     }))
 }
 
+pub fn stop_default_or_hint(paths: &Paths) -> Result<Value, CliError> {
+    let mgr = paths.manager();
+    let stopped = mgr.stop("default").map_err(map_sup_err)?;
+    if stopped {
+        return Ok(json!({
+            "session_id": "default",
+            "stopped": true,
+        }));
+    }
+    let running: Vec<String> = mgr
+        .list_sessions()
+        .into_iter()
+        .filter(|st| st.running)
+        .map(|st| st.session_id)
+        .collect();
+    if running.is_empty() {
+        return Ok(json!({
+            "session_id": "default",
+            "stopped": false,
+            "running_sessions": [],
+        }));
+    }
+    let list_str = running.join(", ");
+    Ok(json!({
+        "session_id": "default",
+        "stopped": false,
+        "running_sessions": running,
+        "hint": format!(
+            "Session 'default' is not running, but other sessions are active: [{list_str}]. Stop one with 'ba daemon stop --session <name>' or stop all with 'ba daemon stop --all'."
+        ),
+    }))
+}
+
+pub fn stop_all_sessions(paths: &Paths) -> Result<Value, CliError> {
+    let mgr = paths.manager();
+    let mut results = Vec::new();
+    let mut stopped_count = 0usize;
+    for rec in mgr.list_records() {
+        let stopped = mgr.stop(&rec.session_id).map_err(map_sup_err)?;
+        if stopped {
+            stopped_count += 1;
+        }
+        results.push(json!({
+            "session_id": rec.session_id,
+            "stopped": stopped,
+        }));
+    }
+    Ok(json!({
+        "all": true,
+        "stopped_count": stopped_count,
+        "sessions": results,
+    }))
+}
+
 pub fn session_status(paths: &Paths, name: &str) -> Result<Value, CliError> {
     let mgr = paths.manager();
     let st = mgr.status(name).map_err(map_sup_err)?;
