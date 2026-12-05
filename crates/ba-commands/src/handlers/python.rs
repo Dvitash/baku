@@ -1,3 +1,424 @@
-use crate::HandlerRegistry;
+//! Agent-facing embedded-Python capability (`python.exec`, `python.run_file`).
+//!
+//! Blender's embedded CPython is exposed to agents on purpose; our orchestration,
+//! validation, timeout accounting and result shaping stay in Rust. The C ABI has a
+//! single-shot `ba_python_exec` / `ba_python_run_file` with no timeout argument, so
+//! Rust supplies a small execution driver (stdout/stderr capture + wall-clock alarm)
+//! and accounts for the timeout itself.
+//!
+//! SHIM_TODO(ba_python_exec_timeout): add
+//! `int32_t ba_python_exec_timeout(const char *code, int32_t timeout_ms, char **out_json)`
+//! (and `ba_python_run_file_timeout`) in ba_shim.cc so the main-thread SIGALRM driver
+//! can be replaced by a C-level watchdog. The Rust handler API stays unchanged.
+//! SHIM_TODO(ba_python_exec_interrupt): expose a cooperative interrupt flag so runaway
+//! C-extension calls can be cancelled from another thread instead of only between
+//! Python bytecodes.
 
-pub fn register(_reg: &mut HandlerRegistry) {}
+use crate::{CommandContext, HandlerRegistry};
+use ba_protocol::{CommandError, ErrorCode};
+use blender_sys::BlenderEngine;
+use serde_json::{Value, json};
+use std::path::Path;
+use std::time::Instant;
+
+pub(crate) const DEFAULT_TIMEOUT_MS: i64 = 10_000;
+/// Deliberately no 60 s cap: agents can run long bakes/conversions. 24 h guards overflow.
+pub(crate) const MAX_TIMEOUT_MS: i64 = 86_400_000;
+const MAX_SCRIPT_BYTES: u64 = 8 * 1024 * 1024;
+
+/// Result of one `ba_python_exec` round-trip.
+pub(crate) struct ShimRun {
+    pub ok: bool,
+    pub timed_out: bool,
+    pub stdout: String,
+    pub stderr: String,
+    pub result: Value,
+    pub serializable: bool,
+    pub traceback: String,
+    pub exec_ms: f64,
+}
+
+impl ShimRun {
+    /// Convert a failed shim run into the matching command error.
+    pub(crate) fn ensure_ok(self, what: &str, timeout_ms: i64) -> Result<Self, CommandError> {
+        if self.timed_out {
+            return Err(CommandError::new(
+                ErrorCode::Timeout,
+                format!("{} timed out after {} ms", what, timeout_ms),
+            )
+            .with_hint(
+                "Raise timeout_ms (no 60 s cap, maximum 86400000 ms) or split the work into smaller steps.",
+            )
+            .with_details(json!({
+                "stdout": self.stdout,
+                "stderr": self.stderr,
+                "exec_ms": self.exec_ms,
+                "timeout_ms": timeout_ms,
+            })));
+        }
+        if !self.ok {
+            let summary = traceback_summary(&self.traceback);
+            return Err(CommandError::new(
+                ErrorCode::BlenderError,
+                format!("{} failed: {}", what, summary),
+            )
+            .with_hint("Blender's Python raised an exception; the session is still alive. Fix the traceback and retry.")
+            .with_details(json!({
+                "stdout": self.stdout,
+                "stderr": self.stderr,
+                "traceback": tail(&self.traceback, 2000),
+                "exec_ms": self.exec_ms,
+            })));
+        }
+        Ok(self)
+    }
+}
+
+fn tail(s: &str, max: usize) -> String {
+    if s.len() <= max {
+        return s.to_string();
+    }
+    let mut start = s.len() - max;
+    while !s.is_char_boundary(start) {
+        start += 1;
+    }
+    s[start..].to_string()
+}
+
+fn traceback_summary(traceback: &str) -> String {
+    let line = traceback
+        .lines()
+        .rev()
+        .map(str::trim)
+        .find(|line| !line.is_empty())
+        .unwrap_or("unknown Python error");
+    tail(line, 300)
+}
+
+/// JSON string literal is also a valid Python string literal.
+fn py_lit(s: &str) -> String {
+    serde_json::to_string(s).unwrap_or_else(|_| "\"\"".to_string())
+}
+
+fn json_py_literal(value: &Value) -> String {
+    py_lit(&serde_json::to_string(value).unwrap_or_else(|_| "null".to_string()))
+}
+
+const DRIVER_TEMPLATE: &str = r#"import json as _ba_json, signal as _ba_signal, sys as _ba_sys, threading as _ba_threading, time as _ba_time
+import bpy as _ba_bpy, bmesh as _ba_bmesh, mathutils as _ba_mu, math as _ba_math
+
+class _BaScriptTimeout(BaseException):
+    pass
+
+def _ba_timeout_handler(_signum, _frame):
+    raise _BaScriptTimeout('python execution timed out')
+
+_ba_ns = {'__name__': '__ba_python_exec__', '__file__': @@FILENAME@@, 'params': _ba_json.loads(@@PARAMS@@), 'argv': _ba_json.loads(@@ARGV@@), 'bpy': _ba_bpy, 'bmesh': _ba_bmesh, 'mathutils': _ba_mu, 'math': _ba_math, 'result': None}
+_ba_timeout_s = @@TIMEOUT@@
+_ba_use_alarm = hasattr(_ba_signal, 'SIGALRM') and _ba_threading.current_thread() is _ba_threading.main_thread()
+_ba_old_handler = None
+_ba_old_trace = None
+_ba_timed_out = False
+_ba_start = _ba_time.monotonic()
+if _ba_use_alarm:
+    _ba_old_handler = _ba_signal.getsignal(_ba_signal.SIGALRM)
+    _ba_signal.signal(_ba_signal.SIGALRM, _ba_timeout_handler)
+    _ba_signal.setitimer(_ba_signal.ITIMER_REAL, _ba_timeout_s)
+else:
+    _ba_deadline = _ba_start + _ba_timeout_s
+    def _ba_trace(_ba_frame, _ba_event, _ba_arg):
+        if _ba_time.monotonic() > _ba_deadline:
+            raise _BaScriptTimeout('python execution timed out')
+        return _ba_trace
+    _ba_old_trace = _ba_sys.gettrace()
+    _ba_sys.settrace(_ba_trace)
+try:
+    try:
+        exec(compile(_ba_json.loads(@@CODE@@), @@FILENAME@@, 'exec'), _ba_ns, _ba_ns)
+    except _BaScriptTimeout:
+        _ba_timed_out = True
+finally:
+    if _ba_use_alarm:
+        _ba_signal.setitimer(_ba_signal.ITIMER_REAL, 0.0)
+        _ba_signal.signal(_ba_signal.SIGALRM, _ba_old_handler)
+    else:
+        _ba_sys.settrace(_ba_old_trace)
+_ba_value = _ba_ns.get('result')
+_ba_serializable = True
+if not _ba_timed_out:
+    try:
+        _ba_json.dumps(_ba_value, allow_nan=False)
+    except Exception:
+        _ba_serializable = False
+        _ba_value = repr(_ba_value)[:4000]
+else:
+    _ba_value = None
+result = {'__ba_python_exec__': True, 'timed_out': _ba_timed_out, 'value': _ba_value, 'serializable': _ba_serializable, 'exec_ms': round((_ba_time.monotonic() - _ba_start) * 1000.0, 3)}
+"#;
+
+/// Execute agent or shim Python through `ba_python_exec`, enforcing `timeout_ms` in Rust.
+pub(crate) fn run_shim(
+    engine: &BlenderEngine,
+    code: &str,
+    params: &Value,
+    argv: &Value,
+    filename: &str,
+    timeout_ms: i64,
+) -> Result<ShimRun, CommandError> {
+    let timeout_ms = timeout_ms.clamp(1, MAX_TIMEOUT_MS);
+    let filename_literal = json_py_literal(&Value::String(filename.to_string()));
+    let driver = DRIVER_TEMPLATE
+        .replace("@@FILENAME@@", &filename_literal)
+        .replace("@@PARAMS@@", &json_py_literal(params))
+        .replace("@@ARGV@@", &json_py_literal(argv))
+        .replace(
+            "@@CODE@@",
+            &json_py_literal(&Value::String(code.to_string())),
+        )
+        .replace("@@TIMEOUT@@", &format!("{:.3}", timeout_ms as f64 / 1000.0));
+
+    let started = Instant::now();
+    let raw = engine.python_exec(&driver).map_err(|e| {
+        CommandError::new(
+            if e.code == blender_sys::BA_ERR_INVALID_STATE {
+                ErrorCode::InvalidState
+            } else {
+                ErrorCode::BlenderError
+            },
+            format!("Embedded Python unavailable: {}", e.message),
+        )
+        .with_hint("Blender must be built WITH_PYTHON=ON; check session.info and the build recipe.")
+    })?;
+    let total_ms = started.elapsed().as_secs_f64() * 1000.0;
+
+    let outer: Value = serde_json::from_str(&raw).map_err(|e| {
+        CommandError::new(
+            ErrorCode::InternalError,
+            format!("ba_python_exec returned invalid JSON: {}", e),
+        )
+        .with_details(json!({"raw": tail(&raw, 2000)}))
+    })?;
+    let ok = outer.get("ok").and_then(Value::as_bool).unwrap_or(false);
+    let stdout = outer
+        .get("stdout")
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .to_string();
+    let stderr = outer
+        .get("stderr")
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .to_string();
+    let traceback = outer
+        .get("traceback")
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .to_string();
+
+    let envelope = outer
+        .get("result")
+        .and_then(Value::as_object)
+        .filter(|o| o.get("__ba_python_exec__").and_then(Value::as_bool) == Some(true));
+    let Some(envelope) = envelope else {
+        // The C wrapper caught an exception before/while our driver produced its envelope.
+        return Ok(ShimRun {
+            ok: false,
+            timed_out: !ok && traceback.contains("_BaScriptTimeout"),
+            stdout,
+            stderr,
+            result: Value::Null,
+            serializable: false,
+            traceback,
+            exec_ms: total_ms,
+        });
+    };
+    let timed_out = envelope
+        .get("timed_out")
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
+    Ok(ShimRun {
+        ok: ok && !timed_out,
+        timed_out,
+        stdout,
+        stderr,
+        result: envelope.get("value").cloned().unwrap_or(Value::Null),
+        serializable: envelope
+            .get("serializable")
+            .and_then(Value::as_bool)
+            .unwrap_or(true),
+        traceback,
+        exec_ms: envelope
+            .get("exec_ms")
+            .and_then(Value::as_f64)
+            .unwrap_or(total_ms),
+    })
+}
+
+/// Run an internal shim; fail with a command error unless it completed successfully.
+pub(crate) fn shim_value(
+    engine: &BlenderEngine,
+    code: &str,
+    params: Value,
+    filename: &str,
+    what: &str,
+    timeout_ms: i64,
+) -> Result<Value, CommandError> {
+    let run = run_shim(engine, code, &params, &json!([]), filename, timeout_ms)?;
+    let run = run.ensure_ok(what, timeout_ms)?;
+    Ok(run.result)
+}
+
+fn param_timeout(params: &Value, default: i64) -> Result<i64, CommandError> {
+    let Some(value) = params.get("timeout_ms") else {
+        return Ok(default);
+    };
+    let Some(ms) = value.as_i64() else {
+        return Err(CommandError::new(
+            ErrorCode::ValidationError,
+            "timeout_ms must be an integer number of milliseconds",
+        )
+        .with_hint("Example: {\"timeout_ms\": 120000} for a two-minute bake."));
+    };
+    if ms < 1 || ms > MAX_TIMEOUT_MS {
+        return Err(CommandError::new(
+            ErrorCode::ValidationError,
+            format!(
+                "timeout_ms must be between 1 and {} (24 hours)",
+                MAX_TIMEOUT_MS
+            ),
+        )
+        .with_hint("There is no 60 s cap: pass anything up to 86400000 ms."));
+    }
+    Ok(ms)
+}
+
+fn param_object(params: &Value, key: &str) -> Result<Value, CommandError> {
+    match params.get(key) {
+        None | Some(Value::Null) => Ok(json!({})),
+        Some(v @ Value::Object(_)) => Ok(v.clone()),
+        Some(_) => Err(CommandError::new(
+            ErrorCode::ValidationError,
+            format!("{} must be a JSON object", key),
+        )
+        .with_hint(format!("Pass {} as an object, e.g. {{\"a\": 1}}.", key))),
+    }
+}
+
+fn param_argv(params: &Value) -> Result<Value, CommandError> {
+    match params.get("argv") {
+        None | Some(Value::Null) => Ok(json!([])),
+        Some(v @ Value::Array(_)) => {
+            if let Some(arr) = v.as_array() {
+                if arr.iter().any(|item| !item.is_string()) {
+                    return Err(CommandError::new(
+                        ErrorCode::ValidationError,
+                        "argv entries must be strings",
+                    ));
+                }
+            }
+            Ok(v.clone())
+        }
+        Some(_) => Err(CommandError::new(
+            ErrorCode::ValidationError,
+            "argv must be an array of strings",
+        )),
+    }
+}
+
+fn finish(
+    run: ShimRun,
+    timeout_ms: i64,
+    extra: Option<(&str, Value)>,
+) -> Result<Value, CommandError> {
+    let run = run.ensure_ok("python execution", timeout_ms)?;
+    let mut out = json!({
+        "stdout": run.stdout,
+        "stderr": run.stderr,
+        "result": run.result,
+        "serializable": run.serializable,
+        "exec_ms": run.exec_ms,
+    });
+    if let Some((key, value)) = extra {
+        out[key] = value;
+    }
+    Ok(out)
+}
+
+pub fn handle_exec(ctx: &mut CommandContext<'_>, params: &Value) -> Result<Value, CommandError> {
+    let code = params.get("code").and_then(Value::as_str).unwrap_or("");
+    if code.trim().is_empty() {
+        return Err(CommandError::new(
+            ErrorCode::ValidationError,
+            "code must be a non-empty Python source string",
+        )
+        .with_hint("Pass e.g. {\"code\": \"result = len(bpy.data.objects)\"}."));
+    }
+    let script_params = param_object(params, "params")?;
+    let timeout_ms = param_timeout(params, DEFAULT_TIMEOUT_MS)?;
+    let run = run_shim(
+        ctx.engine,
+        code,
+        &script_params,
+        &json!([]),
+        "<python.exec>",
+        timeout_ms,
+    )?;
+    finish(run, timeout_ms, None)
+}
+
+pub fn handle_run_file(
+    ctx: &mut CommandContext<'_>,
+    params: &Value,
+) -> Result<Value, CommandError> {
+    let path = params.get("path").and_then(Value::as_str).unwrap_or("");
+    if path.trim().is_empty() {
+        return Err(CommandError::new(
+            ErrorCode::ValidationError,
+            "path must be a non-empty .py file path",
+        )
+        .with_hint("Pass an absolute or worktree-relative path, e.g. \"/tmp/recipe.py\"."));
+    }
+    let meta = std::fs::metadata(Path::new(path)).map_err(|e| {
+        let code = if e.kind() == std::io::ErrorKind::NotFound {
+            ErrorCode::NotFound
+        } else {
+            ErrorCode::InternalError
+        };
+        CommandError::new(code, format!("Cannot read Python file '{}': {}", path, e))
+            .with_hint("Use an existing readable .py file; create it with your shell/editor first.")
+    })?;
+    if !meta.is_file() {
+        return Err(CommandError::new(
+            ErrorCode::ValidationError,
+            format!("'{}' is not a regular file", path),
+        ));
+    }
+    if meta.len() > MAX_SCRIPT_BYTES {
+        return Err(CommandError::new(
+            ErrorCode::ValidationError,
+            format!(
+                "Python file is {} bytes; the limit is {} bytes",
+                meta.len(),
+                MAX_SCRIPT_BYTES
+            ),
+        )
+        .with_hint("Split large generated scripts into smaller files."));
+    }
+    let code = std::fs::read_to_string(path).map_err(|e| {
+        CommandError::new(
+            ErrorCode::ValidationError,
+            format!("Cannot read Python file '{}' as UTF-8: {}", path, e),
+        )
+        .with_hint("Python source must be valid UTF-8.")
+    })?;
+    let script_params = param_object(params, "params")?;
+    let argv = param_argv(params)?;
+    let timeout_ms = param_timeout(params, DEFAULT_TIMEOUT_MS)?;
+    let run = run_shim(ctx.engine, &code, &script_params, &argv, path, timeout_ms)?;
+    finish(run, timeout_ms, Some(("path", json!(path))))
+}
+
+pub fn register(reg: &mut HandlerRegistry) {
+    reg.register("python.exec", handle_exec);
+    reg.register("python.run_file", handle_run_file);
+}
