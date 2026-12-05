@@ -1,4 +1,27 @@
-//! Pure-Rust MCP stdio JSON-RPC 2.0 server (expanded by RS-17).
+//! Pure-Rust MCP stdio JSON-RPC 2.0 server.
+//!
+//! Exposes every ba-spec command as an MCP tool with a generated inputSchema,
+//! forwards calls to the in-process Blender daemon over its Unix socket, and
+//! attaches inline base64 image content for commands that render previews.
+
+pub mod client;
+pub mod image;
+pub mod jsonrpc;
+pub mod server;
+pub mod stdio;
+pub mod tools;
+
+pub use client::{
+    BlenderClient, ClientError, RpcClient, SessionClient, SessionClientOptions, SessionTarget,
+    resolve_session_target,
+};
+pub use image::{image_content, sniff_mime};
+pub use server::{
+    DEFAULT_PROTOCOL_VERSION, MCP_INSTRUCTIONS, McpServer, SERVER_NAME, SERVER_VERSION,
+    SUPPORTED_PROTOCOL_VERSIONS,
+};
+pub use stdio::run_mcp_stdio;
+pub use tools::{ToolEntry, ToolIndex};
 
 use ba_spec::SpecRegistry;
 
@@ -6,7 +29,10 @@ pub fn tool_count() -> usize {
     SpecRegistry::load_all().all().len()
 }
 
-pub fn run_mcp_stdio(_session_id: &str) -> i32 {
-    eprintln!("MCP stdio server skeleton — full implementation in RS-17");
-    0
+/// All MCP tool definitions generated from the global registry.
+pub fn tool_definitions() -> Vec<serde_json::Value> {
+    let registry = SpecRegistry::load_all();
+    ToolIndex::from_registry(&registry)
+        .expect("ba-spec registry contains duplicate or invalid MCP tool names")
+        .definitions()
 }
