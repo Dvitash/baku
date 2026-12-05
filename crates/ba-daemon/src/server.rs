@@ -87,23 +87,22 @@ fn respond(id: Option<String>, result: Result<Value, CommandError>, started: Ins
     }
 }
 
-/// Accept connections until shutdown, then join every connection thread.
+/// Accept connections until shutdown using blocking `accept()` (zero poll latency),
+/// then join every connection thread. Shutdown wakes `accept()` via a self-connect.
 pub(crate) fn accept_loop(
     listener: UnixListener,
     shared: Arc<Shared>,
     tx: Sender<ActorMsg>,
     opts: Arc<ServerOptions>,
 ) {
-    if let Err(e) = listener.set_nonblocking(true) {
-        eprintln!(
-            "[ba-daemon] warning: cannot set listener nonblocking: {}",
-            e
-        );
-    }
     let mut handles: Vec<JoinHandle<()>> = Vec::new();
     while !shared.shutdown.load(Ordering::SeqCst) {
         match listener.accept() {
             Ok((stream, _addr)) => {
+                if shared.shutdown.load(Ordering::SeqCst) {
+                    drop(stream);
+                    break;
+                }
                 handles.retain(|handle| !handle.is_finished());
                 let shared = Arc::clone(&shared);
                 let tx = tx.clone();
@@ -112,10 +111,13 @@ pub(crate) fn accept_loop(
                     connection_loop(stream, shared, tx, opts)
                 }));
             }
-            Err(ref e) if e.kind() == io::ErrorKind::WouldBlock => {
-                thread::sleep(Duration::from_millis(15));
+            Err(ref e) if e.kind() == io::ErrorKind::Interrupted => continue,
+            Err(_) => {
+                if shared.shutdown.load(Ordering::SeqCst) {
+                    break;
+                }
+                thread::sleep(Duration::from_millis(5));
             }
-            Err(_) => thread::sleep(Duration::from_millis(25)),
         }
     }
     for handle in handles {

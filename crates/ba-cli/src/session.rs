@@ -73,17 +73,48 @@ fn status_json(st: &SessionStatus) -> Value {
     })
 }
 
+fn pid_is_alive(pid: u32) -> bool {
+    pid > 0 && Path::new("/proc").join(pid.to_string()).exists()
+}
+
+/// Fast-path lookup from the session record on disk without a pre-flight socket ping.
+/// The caller falls back to `ensure_session_slow` only if connecting fails.
+fn fast_record_session(mgr: &SessionManager, name: &str) -> Option<Session> {
+    let rec = mgr.read_record(name)?;
+    if !pid_is_alive(rec.pid) {
+        return None;
+    }
+    let sock = PathBuf::from(&rec.socket_path);
+    if !sock.exists() {
+        return None;
+    }
+    Some(Session {
+        session_id: name.to_string(),
+        socket_path: sock,
+        token: Some(rec.token),
+        pid: Some(rec.pid),
+    })
+}
+
+pub fn ensure_session_slow(paths: &Paths, name: &str) -> Result<Session, CliError> {
+    let mgr = paths.manager();
+    let client = mgr.ensure_running(name).map_err(map_sup_err)?;
+    let rec = mgr.read_record(name);
+    Ok(Session {
+        session_id: name.to_string(),
+        socket_path: client.socket_path().to_path_buf(),
+        token: Some(client.token().to_string()),
+        pid: rec.map(|r| r.pid),
+    })
+}
+
 pub fn ensure_session(paths: &Paths, name: &str, allow_start: bool) -> Result<Session, CliError> {
     let mgr = paths.manager();
+    if let Some(fast) = fast_record_session(&mgr, name) {
+        return Ok(fast);
+    }
     if allow_start {
-        let client = mgr.ensure_running(name).map_err(map_sup_err)?;
-        let rec = mgr.read_record(name);
-        return Ok(Session {
-            session_id: name.to_string(),
-            socket_path: client.socket_path().to_path_buf(),
-            token: Some(client.token().to_string()),
-            pid: rec.map(|r| r.pid),
-        });
+        return ensure_session_slow(paths, name);
     }
     let st = mgr.status(name).map_err(map_sup_err)?;
     if !st.running {
@@ -130,11 +161,10 @@ pub fn list_sessions(paths: &Paths) -> Value {
 pub fn token_for_socket(paths: &Paths, socket: &Path) -> Option<String> {
     let mgr = paths.manager();
     let target = std::fs::canonicalize(socket).unwrap_or_else(|_| socket.to_path_buf());
-    for st in mgr.list_sessions() {
-        let cand = std::fs::canonicalize(&st.socket_path).unwrap_or(st.socket_path);
-        if cand == target
-            && let Some(rec) = mgr.read_record(&st.session_id)
-        {
+    for rec in mgr.list_records() {
+        let rec_path = PathBuf::from(&rec.socket_path);
+        let cand = std::fs::canonicalize(&rec_path).unwrap_or(rec_path);
+        if cand == target {
             return Some(rec.token);
         }
     }

@@ -25,6 +25,40 @@ pub mod snapshot;
 
 use crate::schema::CommandSpec;
 
+/// Fast single-command lookup that constructs only the matching module's specs
+/// instead of allocating all 77 command schemas on every CLI invocation.
+pub fn find_spec(name: &str) -> Option<CommandSpec> {
+    let prefix = name.split('.').next()?;
+    let candidates: Vec<CommandSpec> = match prefix {
+        "session" => session::specs(),
+        "snapshot" => snapshot::specs(),
+        "scene" => scene::specs(),
+        "config" => config::specs(),
+        "job" => jobs::specs(),
+        "pool" => pool::specs(),
+        "object" => objects::specs(),
+        "mesh" => mesh::specs(),
+        "material" => material::specs(),
+        "nodegraph" => nodegraph::specs(),
+        "modifier" => modifier::specs(),
+        "geonodes" => geonodes::specs(),
+        "constraint" => constraint::specs(),
+        "camera" | "light" | "world" => camera_light_world::specs(),
+        "rig" => rig::specs(),
+        "anim" => anim::specs(),
+        "render" => render::specs(),
+        "bake" => bake::specs(),
+        "compositor" => compositor::specs(),
+        "asset" => asset::specs(),
+        "schema" => schema::specs(),
+        "python" => python::specs(),
+        "addon" => addon::specs(),
+        "rna" | "ops" => escape::specs(),
+        _ => return None,
+    };
+    candidates.into_iter().find(|s| s.name == name)
+}
+
 pub fn all_specs() -> Vec<CommandSpec> {
     let mut out = Vec::new();
     out.extend(session::specs());

@@ -64,8 +64,8 @@ fn run_command(globals: &Globals, command: &str, tokens: &[String]) -> i32 {
         return registry_cmds::describe(globals, &[command.to_string()]);
     }
 
-    let registry = ba_spec::SpecRegistry::load_all();
-    let Some(spec) = registry.get(command) else {
+    let Some(spec) = ba_spec::SpecRegistry::find_command(command) else {
+        let registry = ba_spec::SpecRegistry::load_all();
         let suggestions: Vec<String> = registry
             .search(command.split('.').next().unwrap_or(command))
             .iter()
@@ -84,7 +84,7 @@ fn run_command(globals: &Globals, command: &str, tokens: &[String]) -> i32 {
         return error.exit;
     };
 
-    let params = match params::coerce_params(spec, tokens) {
+    let params = match params::coerce_params(&spec, tokens) {
         Ok(params) => params,
         Err(error) => {
             out::print_error(&error, globals.pretty);
@@ -92,7 +92,7 @@ fn run_command(globals: &Globals, command: &str, tokens: &[String]) -> i32 {
         }
     };
 
-    let resolved = match session::resolve_for_call(globals) {
+    let mut resolved = match session::resolve_for_call(globals) {
         Ok(resolved) => resolved,
         Err(error) => {
             out::print_error(&error, globals.pretty);
@@ -102,6 +102,34 @@ fn run_command(globals: &Globals, command: &str, tokens: &[String]) -> i32 {
 
     let mut connection = match client::Client::connect(&resolved.socket_path, globals.timeout()) {
         Ok(connection) => connection,
+        Err(_first_err) if globals.socket.is_none() && !globals.no_start => {
+            let paths = session::Paths::resolve(globals.runtime_dir.as_deref());
+            let name = globals.session_name();
+            match session::ensure_session_slow(&paths, &name) {
+                Ok(mut fresh) => {
+                    if let Some(tok) = &globals.token {
+                        fresh.token = Some(tok.clone());
+                    }
+                    resolved = fresh;
+                    match client::Client::connect(&resolved.socket_path, globals.timeout()) {
+                        Ok(conn) => conn,
+                        Err(error) => {
+                            let error = error.with_details(serde_json::json!({
+                                "session": resolved.session_id,
+                                "socket": resolved.socket_path.display().to_string(),
+                                "pid": resolved.pid,
+                            }));
+                            out::print_error(&error, globals.pretty);
+                            return error.exit;
+                        }
+                    }
+                }
+                Err(error) => {
+                    out::print_error(&error, globals.pretty);
+                    return error.exit;
+                }
+            }
+        }
         Err(error) => {
             let error = error.with_details(serde_json::json!({
                 "session": resolved.session_id,

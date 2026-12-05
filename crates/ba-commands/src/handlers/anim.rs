@@ -514,6 +514,7 @@ pub fn handle_keyframe(
     let default_interpolation =
         parse_interpolation(params.get("interpolation"), "BEZIER", "Parameter")?;
     let stepped_param = optional_bool(params, "stepped_on_2s", false);
+    let include_all_fcurves = optional_bool(params, "include_all_fcurves", false);
     let frame_step = match params.get("frame_step") {
         None | Some(Value::Null) => 2.0,
         Some(value) => {
@@ -646,14 +647,39 @@ pub fn handle_keyframe(
         .and_then(Value::as_object)
         .cloned()
         .unwrap_or_default();
+    let mut touched_by_obj: BTreeMap<String, BTreeSet<(String, i64)>> = BTreeMap::new();
+    for job in &resolved {
+        let set = touched_by_obj.entry(job.object.clone()).or_default();
+        for &idx in &job.touched {
+            set.insert((job.data_path.clone(), idx));
+        }
+    }
     let mut objects = Vec::new();
     for (name, count) in &counts {
         let info = report.get(name).cloned().unwrap_or_else(|| json!({}));
+        let all_fcurves = info
+            .get("fcurves")
+            .and_then(Value::as_array)
+            .cloned()
+            .unwrap_or_default();
+        let fcurves = if include_all_fcurves {
+            all_fcurves
+        } else {
+            let touched = touched_by_obj.get(name);
+            all_fcurves
+                .into_iter()
+                .filter(|fc| {
+                    let dp = fc.get("data_path").and_then(Value::as_str).unwrap_or("");
+                    let idx = fc.get("index").and_then(Value::as_i64).unwrap_or(0);
+                    touched.is_some_and(|set| set.contains(&(dp.to_string(), idx)))
+                })
+                .collect()
+        };
         objects.push(json!({
             "name": name,
             "keys_inserted": count,
             "layered_action": info.get("layered_action").cloned().unwrap_or(Value::Bool(false)),
-            "fcurves": info.get("fcurves").cloned().unwrap_or_else(|| json!([])),
+            "fcurves": fcurves,
         }));
     }
     let frame_range = if frames.is_empty() {

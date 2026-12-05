@@ -978,6 +978,31 @@ impl SessionManager {
         self.start(session_id)
     }
 
+    /// Read session records from disk without probing or pinging any socket.
+    pub fn list_records(&self) -> Vec<SessionRecord> {
+        let Ok(entries) = std::fs::read_dir(&self.sessions_dir) else {
+            return Vec::new();
+        };
+        let mut records = Vec::new();
+        for entry in entries.flatten() {
+            let path = entry.path();
+            if path.extension().and_then(|ext| ext.to_str()) != Some("json") {
+                continue;
+            }
+            let Some(stem) = path.file_stem().and_then(|stem| stem.to_str()) else {
+                continue;
+            };
+            if validate_session_id(stem).is_err() {
+                continue;
+            }
+            if let Some(rec) = self.read_record(stem) {
+                records.push(rec);
+            }
+        }
+        records.sort_by(|a, b| a.session_id.cmp(&b.session_id));
+        records
+    }
+
     pub fn list_sessions(&self) -> Vec<SessionStatus> {
         let Ok(entries) = std::fs::read_dir(&self.sessions_dir) else {
             return Vec::new();

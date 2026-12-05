@@ -447,6 +447,179 @@ pub fn measure_ipc(repeat: usize, report: &mut Report) {
     }
 }
 
+/// Measure full end-to-end fresh-connection and full CLI process invocation
+/// (spawn `ba`, connect, `session.ping`, exit) against a real warm GPU-free `ba-daemon`.
+pub fn measure_cli_e2e(repeat: usize, report: &mut Report) {
+    let Ok(exe) = std::env::current_exe() else {
+        report.add(Metric::skipped(
+            "ipc",
+            "cli_process_ping",
+            "current_exe unavailable",
+        ));
+        return;
+    };
+    let Some(bin_dir) = exe.parent() else {
+        report.add(Metric::skipped(
+            "ipc",
+            "cli_process_ping",
+            "binary directory unavailable",
+        ));
+        return;
+    };
+    let ba_bin = bin_dir.join("ba");
+    let daemon_bin = bin_dir.join("ba-daemon");
+    if !ba_bin.is_file() || !daemon_bin.is_file() {
+        report.add(Metric::skipped(
+            "ipc",
+            "cli_process_ping",
+            format!(
+                "sibling ba / ba-daemon binaries not found in {}",
+                bin_dir.display()
+            ),
+        ));
+        return;
+    }
+
+    let rt_base = std::env::temp_dir().join(format!("ba-bench-cli-{}", std::process::id()));
+    let rt_dir = rt_base.join("blender-agent");
+    let _ = std::fs::remove_dir_all(&rt_base);
+    if let Err(e) = std::fs::create_dir_all(&rt_dir) {
+        report.add(Metric::skipped(
+            "ipc",
+            "cli_process_ping",
+            format!("mkdir: {e}"),
+        ));
+        return;
+    }
+
+    let start = std::process::Command::new(&ba_bin)
+        .args(["--session", "bench", "daemon", "start"])
+        .env("BLENDER_AGENT_RUNTIME_DIR", &rt_dir)
+        .env("BLENDER_AGENT_DAEMON_BIN", &daemon_bin)
+        .env("BLENDER_AGENT_GPU", "0")
+        .output();
+    let start_ok = matches!(&start, Ok(o) if o.status.success());
+    if !start_ok {
+        let _ = std::fs::remove_dir_all(&rt_dir);
+        report.add(Metric::skipped(
+            "ipc",
+            "cli_process_ping",
+            "failed to start warm ba-daemon",
+        ));
+        return;
+    }
+
+    // Read session record for socket path + token so we can time fresh raw socket connects too.
+    let rec_path = rt_dir.join("sessions").join("bench.json");
+    let rec: Option<Value> = std::fs::read_to_string(&rec_path)
+        .ok()
+        .and_then(|s| serde_json::from_str(&s).ok());
+    let sock_path = rec
+        .as_ref()
+        .and_then(|v| v.get("socket_path").and_then(Value::as_str))
+        .map(PathBuf::from);
+    let token = rec
+        .as_ref()
+        .and_then(|v| v.get("token").and_then(Value::as_str))
+        .map(str::to_string);
+
+    let runs = repeat.clamp(10, 30);
+
+    // 1. Fresh Unix socket connect + session.ping + close against the real warm daemon.
+    if let Some(sock) = &sock_path {
+        let mut conn_samples = Vec::with_capacity(runs);
+        let req = Request {
+            id: Some("bench-conn".into()),
+            cmd: "session.ping".into(),
+            params: json!({}),
+            token: token.clone(),
+        };
+        let mut ok_all = true;
+        for _ in 0..2 {
+            if let Ok(mut s) = UnixStream::connect(sock) {
+                let _ = write_frame(&mut s, &req);
+                let _ = read_frame::<_, Response>(&mut s);
+            }
+        }
+        for _ in 0..runs {
+            let t = Instant::now();
+            match UnixStream::connect(sock) {
+                Ok(mut s) => {
+                    if write_frame(&mut s, &req).is_err() {
+                        ok_all = false;
+                        break;
+                    }
+                    match read_frame::<_, Response>(&mut s) {
+                        Ok(Some(r)) if r.ok => conn_samples.push(elapsed_ms(t)),
+                        _ => {
+                            ok_all = false;
+                            break;
+                        }
+                    }
+                }
+                Err(_) => {
+                    ok_all = false;
+                    break;
+                }
+            }
+        }
+        if ok_all && !conn_samples.is_empty() {
+            report.add(
+                Metric::ms("ipc", "fresh_conn_ping", round3(median(conn_samples)))
+                    .at_most(1.0)
+                    .with_note(format!(
+                        "{runs} fresh connect + session.ping + close against warm ba-daemon"
+                    )),
+            );
+        }
+    }
+
+    // 2. Full CLI process path: spawn `ba --session bench session.ping`, connect, reply, exit.
+    for _ in 0..2 {
+        let _ = std::process::Command::new(&ba_bin)
+            .args(["--session", "bench", "session.ping"])
+            .env("BLENDER_AGENT_RUNTIME_DIR", &rt_dir)
+            .output();
+    }
+    let mut cli_samples = Vec::with_capacity(runs);
+    let mut cli_ok = true;
+    for _ in 0..runs {
+        let t = Instant::now();
+        let out = std::process::Command::new(&ba_bin)
+            .args(["--session", "bench", "session.ping"])
+            .env("BLENDER_AGENT_RUNTIME_DIR", &rt_dir)
+            .output();
+        match out {
+            Ok(o) if o.status.success() => cli_samples.push(elapsed_ms(t)),
+            _ => {
+                cli_ok = false;
+                break;
+            }
+        }
+    }
+    if cli_ok && !cli_samples.is_empty() {
+        report.add(
+            Metric::ms("ipc", "cli_process_ping", round3(median(cli_samples)))
+                .at_most(1.5)
+                .with_note(format!(
+                    "{runs} full `ba --session bench session.ping` process spawns against warm ba-daemon"
+                )),
+        );
+    } else {
+        report.add(Metric::skipped(
+            "ipc",
+            "cli_process_ping",
+            "CLI ping failed",
+        ));
+    }
+
+    let _ = std::process::Command::new(&ba_bin)
+        .args(["--session", "bench", "daemon", "stop"])
+        .env("BLENDER_AGENT_RUNTIME_DIR", &rt_dir)
+        .output();
+    let _ = std::fs::remove_dir_all(&rt_base);
+}
+
 fn ipc_samples(
     request: &Request,
     response: &Response,

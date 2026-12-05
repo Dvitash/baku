@@ -877,14 +877,34 @@ fn rs09_rig_and_anim_in_process() {
         &mut cfg,
     );
     assert_eq!(custom_kf["keys_inserted"], 2);
+    // Default returns ONLY the fcurves touched by this call (not prior 'location' fcurves).
+    let touched_fcs = custom_kf["objects"][0]["fcurves"].as_array().unwrap();
+    assert_eq!(
+        touched_fcs.len(),
+        1,
+        "anim.keyframe must return only touched fcurves by default: {touched_fcs:?}"
+    );
+    assert_eq!(touched_fcs[0]["data_path"], "[\"jaw_open\"]");
+
+    // Opt-in include_all_fcurves=true returns every fcurve on the object's action.
+    let all_kf = ok(
+        "anim.keyframe",
+        json!({
+            "object": "Cube",
+            "data_path": "[\"jaw_open\"]",
+            "keys": [[1, 0.0, "LINEAR"], [11, 1.0, "LINEAR"]],
+            "include_all_fcurves": true
+        }),
+        &engine,
+        &mut state,
+        &mut cfg,
+    );
+    let all_fcs = all_kf["objects"][0]["fcurves"].as_array().unwrap();
     assert!(
-        custom_kf["objects"][0]["fcurves"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .any(|fc| fc["data_path"] == "[\"jaw_open\"]"),
-        "{}",
-        custom_kf["objects"][0]["fcurves"]
+        all_fcs.len() >= 2
+            && all_fcs.iter().any(|fc| fc["data_path"] == "location")
+            && all_fcs.iter().any(|fc| fc["data_path"] == "[\"jaw_open\"]"),
+        "include_all_fcurves=true must return all fcurves on the object: {all_fcs:?}"
     );
 
     let mid = pose(&engine, &mut state, &mut cfg, 6.0, &["Cube"], false);

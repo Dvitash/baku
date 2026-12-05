@@ -104,8 +104,12 @@ fn run(args: &cli::Args, out: &mut impl Write) -> i32 {
         report.note("--heavy only affects GPU sequences; pass --gpu to use it.");
     }
 
-    // CPU-only transport cost: a CLI<->daemon round trip over a Unix socket.
+    // CPU-only transport cost: a CLI<->daemon round trip over a Unix socket,
+    // plus full end-to-end fresh connection + CLI process invocation against a warm daemon.
     measure::measure_ipc(args.repeat, &mut report);
+    if !args.no_probe {
+        measure::measure_cli_e2e(args.repeat, &mut report);
+    }
 
     if !args.no_probe {
         probe("init", "init_no_gpu", false, 250.0, &mut report);

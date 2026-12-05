@@ -15,6 +15,11 @@ impl SpecRegistry {
         Self { specs }
     }
 
+    /// Fast single-command lookup without building the full 77-command registry.
+    pub fn find_command(name: &str) -> Option<CommandSpec> {
+        specs::find_spec(name)
+    }
+
     pub fn get(&self, name: &str) -> Option<&CommandSpec> {
         self.specs.get(name)
     }

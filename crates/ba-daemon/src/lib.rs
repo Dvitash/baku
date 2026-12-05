@@ -183,6 +183,8 @@ pub fn serve_session_with(opts: ServerOptions) -> Result<(), String> {
     let result = actor::run(engine, opts, Arc::clone(&shared), rx);
 
     shared.shutdown.store(true, Ordering::SeqCst);
+    // Wake the blocking accept() loop immediately without polling.
+    let _ = UnixStream::connect(&socket_path);
     server::shutdown_streams(&shared);
     let _ = accept_handle.join();
     ba_commands::handlers::jobs::set_engine_ready(false);
