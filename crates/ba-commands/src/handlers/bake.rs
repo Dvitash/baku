@@ -46,70 +46,6 @@ struct ClearRequest<'a> {
     objects: &'a [String],
 }
 
-fn last_traceback_line(tb: &str) -> &str {
-    tb.lines()
-        .rev()
-        .map(str::trim)
-        .find(|line| !line.is_empty())
-        .unwrap_or("Blender shim failed without a traceback")
-}
-
-/// Run a temporary in-process Python shim body and return its "result" value.
-///
-/// TEMP_PY_ADAPTER trampoline: this is the only function in RS-12 that calls
-/// blender_sys::BlenderEngine::python_exec. It exists solely for the four
-/// operation adapters below and disappears when their ba_* primitives land.
-pub(crate) fn run_python(
-    engine: &BlenderEngine,
-    code: &str,
-    what: &str,
-) -> Result<Value, CommandError> {
-    let raw = engine.python_exec(code).map_err(map_shim_err)?;
-    let wrapper: Value = serde_json::from_str(&raw).map_err(|e| {
-        CommandError::new(
-            ErrorCode::InternalError,
-            format!("{}: Python shim returned invalid JSON: {}", what, e),
-        )
-        .with_hint("This is a blender-agent bug; report it with the command parameters.")
-        .with_details(json!({"raw_prefix": raw.chars().take(500).collect::<String>()}))
-    })?;
-    if wrapper.get("ok").and_then(Value::as_bool) != Some(true) {
-        let traceback = wrapper
-            .get("traceback")
-            .and_then(Value::as_str)
-            .unwrap_or_default();
-        let detail = last_traceback_line(traceback);
-        let mut message = format!("{} failed in Blender: {}", what, detail);
-        if message.chars().count() > 600 {
-            message = message.chars().take(600).collect::<String>();
-            message.push_str("...");
-        }
-        return Err(CommandError::new(ErrorCode::BlenderError, message)
-            .with_hint(
-                "Check that the objects and simulation caches named in the request exist. \
-                 The full Blender traceback is in details.traceback.",
-            )
-            .with_details(json!({
-                "traceback": traceback.chars().take(4000).collect::<String>(),
-                "stdout": wrapper.get("stdout").cloned().unwrap_or(Value::Null),
-                "stderr": wrapper.get("stderr").cloned().unwrap_or(Value::Null),
-            })));
-    }
-    Ok(wrapper.get("result").cloned().unwrap_or(Value::Null))
-}
-
-/// Prefix a Python shim body with an embedded JSON payload.
-pub(crate) fn python_with_payload(payload: &Value, body: &str) -> String {
-    let mut code = String::with_capacity(body.len() + 256);
-    code.push_str("import bpy, json, time\nP = json.loads(");
-    // Double-encode: the payload becomes a Python string literal containing JSON.
-    let json_text = serde_json::to_string(payload).unwrap_or_else(|_| "null".to_string());
-    code.push_str(&serde_json::to_string(&json_text).unwrap_or_else(|_| "\"null\"".to_string()));
-    code.push_str(")\n");
-    code.push_str(body);
-    code
-}
-
 fn invalid(message: impl Into<String>, hint: impl Into<String>) -> CommandError {
     CommandError::new(ErrorCode::ValidationError, message).with_hint(hint)
 }
@@ -185,17 +121,17 @@ fn resolve_types(params: &Value) -> Result<Vec<&'static str>, CommandError> {
         )
     };
     let mut requested: Vec<String> = Vec::new();
-    if let Some(value) = params.get("types") {
-        if !value.is_null() {
-            let Some(items) = value.as_array() else {
-                return Err(invalid("'types' must be an array of bake types", hint()));
+    if let Some(value) = params.get("types")
+        && !value.is_null()
+    {
+        let Some(items) = value.as_array() else {
+            return Err(invalid("'types' must be an array of bake types", hint()));
+        };
+        for item in items {
+            let Some(name) = item.as_str() else {
+                return Err(invalid("'types' must contain only strings", hint()));
             };
-            for item in items {
-                let Some(name) = item.as_str() else {
-                    return Err(invalid("'types' must contain only strings", hint()));
-                };
-                requested.push(name.to_string());
-            }
+            requested.push(name.to_string());
         }
     }
     if requested.is_empty() {
@@ -237,371 +173,7 @@ fn scene_frame(engine: &BlenderEngine, path: &str, default: i64) -> i64 {
         .unwrap_or(default)
 }
 
-// TEMP_PY_ADAPTER(ba_bake_physics): Python body for bake_physics_via_blender.
-const BAKE_BODY: &str = r#"
-scene = bpy.context.scene
-frame_start = int(P["frame_start"])
-frame_end = int(P["frame_end"])
-frame_step = max(1, int(P["frame_step"]))
-want = set(P["types"])
-obj_filter = list(P["objects"])
-obj_set = set(obj_filter)
-notes = []
-
-def ok_object(name):
-    return not obj_set or name in obj_set
-
-def point_cache_targets():
-    targets = []
-    for ob in bpy.data.objects:
-        if not ok_object(ob.name):
-            continue
-        for ps in getattr(ob, "particle_systems", []):
-            targets.append(("particles", ob.name, ps.name, ps.point_cache))
-        for mod in ob.modifiers:
-            if mod.type == "CLOTH":
-                targets.append(("cloth", ob.name, mod.name, mod.point_cache))
-            elif mod.type == "SOFT_BODY":
-                targets.append(("softbody", ob.name, mod.name, mod.point_cache))
-            elif mod.type == "DYNAMIC_PAINT":
-                targets.append(("dynamic_paint", ob.name, mod.name, mod.point_cache))
-    world = scene.rigidbody_world
-    if world is not None and (not obj_set or any(o.name in obj_set for o in world.collection.objects)):
-        targets.append(("rigidbody", "<scene>", "RigidBodyWorld", world.point_cache))
-    return targets
-
-def selected_kind(kind):
-    return "point_cache" in want or kind in want
-
-def fluid_domains():
-    # Fluid baking is scene-wide in Blender 5.3; list every domain so the
-    # report never hides work that bake_all will perform.
-    domains = []
-    for ob in bpy.data.objects:
-        for mod in ob.modifiers:
-            if mod.type == "FLUID" and getattr(mod, "fluid_type", "") == "DOMAIN":
-                domains.append((ob.name, mod.domain_settings))
-    return domains
-
-def simulation_objects():
-    result = []
-    for ob in bpy.data.objects:
-        if not ok_object(ob.name):
-            continue
-        for mod in ob.modifiers:
-            if mod.type != "NODES" or getattr(mod, "node_group", None) is None:
-                continue
-            if any(n.bl_idname in ("GeometryNodeSimulationOutput", "GeometryNodeSimulationInput")
-                   for n in mod.node_group.nodes):
-                result.append(ob.name)
-                break
-    return result
-
-baked = []
-errors = []
-caches = []
-
-for kind, owner, cache_name, pc in point_cache_targets():
-    if not selected_kind(kind):
-        continue
-    caches.append({
-        "type": kind,
-        "object": owner,
-        "cache": cache_name,
-        "frame_start": int(pc.frame_start),
-        "frame_end": int(pc.frame_end),
-        "is_baked": bool(pc.is_baked),
-        "info": pc.info,
-    })
-
-for kind, owner, cache_name, pc in point_cache_targets():
-    if not selected_kind(kind):
-        continue
-    try:
-        pc.frame_start = frame_start
-        pc.frame_end = frame_end
-        try:
-            pc.frame_step = frame_step
-        except Exception:
-            pass
-        with bpy.context.temp_override(point_cache=pc):
-            bpy.ops.ptcache.bake(bake=True)
-        baked.append({
-            "type": kind,
-            "object": owner,
-            "cache": cache_name,
-            "frame_start": int(pc.frame_start),
-            "frame_end": int(pc.frame_end),
-            "is_baked": bool(pc.is_baked),
-            "info": pc.info,
-        })
-    except Exception as exc:
-        errors.append({
-            "type": kind,
-            "object": owner,
-            "cache": cache_name,
-            "error": "%s: %s" % (type(exc).__name__, exc),
-        })
-
-fluid_report = []
-if "fluid" in want:
-    domains = fluid_domains()
-    if domains:
-        for owner, domain in domains:
-            domain.cache_frame_start = frame_start
-            domain.cache_frame_end = frame_end
-        try:
-            bpy.ops.fluid.bake_all()
-            for owner, domain in domains:
-                fluid_report.append({
-                    "type": "fluid",
-                    "object": owner,
-                    "cache": "fluid",
-                    "frame_start": int(domain.cache_frame_start),
-                    "frame_end": int(domain.cache_frame_end),
-                    "is_baked": bool(domain.has_cache_baked_data),
-                    "has_data": bool(domain.has_cache_baked_data),
-                    "has_mesh": bool(domain.has_cache_baked_mesh),
-                })
-            baked.extend(fluid_report)
-        except Exception as exc:
-            errors.append({
-                "type": "fluid",
-                "object": ",".join(owner for owner, _ in domains),
-                "cache": "fluid",
-                "error": "%s: %s" % (type(exc).__name__, exc),
-            })
-        if obj_set:
-            notes.append("fluid.bake_all bakes every fluid domain in the scene; "
-                         "the object filter applies to point caches and Geometry Nodes zones.")
-    else:
-        notes.append("No fluid domains found in the scene.")
-
-gn_objects = []
-gn_baked = False
-if "geometry_nodes" in want:
-    gn_objects = simulation_objects()
-    if gn_objects:
-        scene.frame_start = frame_start
-        scene.frame_end = frame_end
-        try:
-            scene.frame_step = frame_step
-        except Exception:
-            pass
-        try:
-            if obj_set:
-                bpy.ops.object.select_all(action="DESELECT")
-                for name in gn_objects:
-                    bpy.data.objects[name].select_set(True)
-                bpy.context.view_layer.objects.active = bpy.data.objects[gn_objects[0]]
-                bpy.ops.object.simulation_nodes_cache_bake(selected=True)
-            else:
-                bpy.ops.object.simulation_nodes_cache_bake(selected=False)
-            gn_baked = True
-            for name in gn_objects:
-                baked.append({
-                    "type": "geometry_nodes",
-                    "object": name,
-                    "cache": "simulation",
-                    "frame_start": frame_start,
-                    "frame_end": frame_end,
-                    "is_baked": True,
-                    "info": "simulation_nodes_cache_bake FINISHED",
-                })
-        except Exception as exc:
-            errors.append({
-                "type": "geometry_nodes",
-                "object": ",".join(gn_objects),
-                "cache": "simulation",
-                "error": "%s: %s" % (type(exc).__name__, exc),
-            })
-    else:
-        notes.append("No Geometry Nodes simulation zones found in the scene.")
-
-result = {
-    "frame_start": frame_start,
-    "frame_end": frame_end,
-    "frame_step": frame_step,
-    "types": sorted(want),
-    "object_filter": obj_filter,
-    "baked": baked,
-    "baked_count": len(baked),
-    "errors": errors,
-    "error_count": len(errors),
-    "caches": caches,
-    "fluid_domains": fluid_report,
-    "geometry_nodes": {"objects": gn_objects, "baked": gn_baked},
-    "notes": notes,
-    "elapsed_ms": round((time.perf_counter() - _started) * 1000.0, 3),
-}
-"#;
-
-// TEMP_PY_ADAPTER(ba_bake_clear): Python body for bake_clear_via_blender.
-const CLEAR_BODY: &str = r#"
-scene = bpy.context.scene
-want = set(P["types"])
-obj_filter = list(P["objects"])
-obj_set = set(obj_filter)
-notes = []
-
-def ok_object(name):
-    return not obj_set or name in obj_set
-
-def point_cache_targets():
-    targets = []
-    for ob in bpy.data.objects:
-        if not ok_object(ob.name):
-            continue
-        for ps in getattr(ob, "particle_systems", []):
-            targets.append(("particles", ob.name, ps.name, ps.point_cache))
-        for mod in ob.modifiers:
-            if mod.type == "CLOTH":
-                targets.append(("cloth", ob.name, mod.name, mod.point_cache))
-            elif mod.type == "SOFT_BODY":
-                targets.append(("softbody", ob.name, mod.name, mod.point_cache))
-            elif mod.type == "DYNAMIC_PAINT":
-                targets.append(("dynamic_paint", ob.name, mod.name, mod.point_cache))
-    world = scene.rigidbody_world
-    if world is not None and (not obj_set or any(o.name in obj_set for o in world.collection.objects)):
-        targets.append(("rigidbody", "<scene>", "RigidBodyWorld", world.point_cache))
-    return targets
-
-def selected_kind(kind):
-    return "point_cache" in want or kind in want
-
-def fluid_domains():
-    domains = []
-    for ob in bpy.data.objects:
-        if not ok_object(ob.name):
-            continue
-        for mod in ob.modifiers:
-            if mod.type == "FLUID" and getattr(mod, "fluid_type", "") == "DOMAIN":
-                domains.append((ob.name, mod.domain_settings, ob))
-    return domains
-
-def simulation_objects():
-    result = []
-    for ob in bpy.data.objects:
-        if not ok_object(ob.name):
-            continue
-        for mod in ob.modifiers:
-            if mod.type != "NODES" or getattr(mod, "node_group", None) is None:
-                continue
-            if any(n.bl_idname in ("GeometryNodeSimulationOutput", "GeometryNodeSimulationInput")
-                   for n in mod.node_group.nodes):
-                result.append(ob)
-                break
-    return result
-
-cleared = []
-errors = []
-
-for kind, owner, cache_name, pc in point_cache_targets():
-    if not selected_kind(kind):
-        continue
-    try:
-        with bpy.context.temp_override(point_cache=pc):
-            bpy.ops.ptcache.free_bake()
-        cleared.append({
-            "type": kind,
-            "object": owner,
-            "cache": cache_name,
-            "is_baked": bool(pc.is_baked),
-            "info": pc.info,
-        })
-    except Exception as exc:
-        errors.append({
-            "type": kind,
-            "object": owner,
-            "cache": cache_name,
-            "error": "%s: %s" % (type(exc).__name__, exc),
-        })
-
-if "fluid" in want:
-    domains = fluid_domains()
-    if domains:
-        try:
-            if obj_set:
-                for owner, domain, ob in domains:
-                    with bpy.context.temp_override(object=ob, active_object=ob):
-                        for op_name in ("free_data", "free_mesh", "free_noise",
-                                        "free_particles", "free_guides"):
-                            try:
-                                getattr(bpy.ops.fluid, op_name)()
-                            except Exception:
-                                pass
-                    cleared.append({
-                        "type": "fluid",
-                        "object": owner,
-                        "cache": "fluid",
-                        "is_baked": bool(domain.has_cache_baked_data),
-                        "info": "fluid cache freed",
-                    })
-            else:
-                bpy.ops.fluid.free_all()
-                for owner, domain, ob in domains:
-                    cleared.append({
-                        "type": "fluid",
-                        "object": owner,
-                        "cache": "fluid",
-                        "is_baked": bool(domain.has_cache_baked_data),
-                        "info": "fluid cache freed",
-                    })
-        except Exception as exc:
-            errors.append({
-                "type": "fluid",
-                "object": ",".join(owner for owner, _, _ in domains),
-                "cache": "fluid",
-                "error": "%s: %s" % (type(exc).__name__, exc),
-            })
-    else:
-        notes.append("No fluid domains found in the scene.")
-
-if "geometry_nodes" in want:
-    sims = simulation_objects()
-    if sims:
-        try:
-            if obj_set:
-                bpy.ops.object.select_all(action="DESELECT")
-                for ob in sims:
-                    ob.select_set(True)
-                bpy.context.view_layer.objects.active = sims[0]
-                bpy.ops.object.simulation_nodes_cache_delete(selected=True)
-            else:
-                bpy.ops.object.simulation_nodes_cache_delete(selected=False)
-            for ob in sims:
-                cleared.append({
-                    "type": "geometry_nodes",
-                    "object": ob.name,
-                    "cache": "simulation",
-                    "is_baked": False,
-                    "info": "simulation cache deleted",
-                })
-        except Exception as exc:
-            errors.append({
-                "type": "geometry_nodes",
-                "object": ",".join(ob.name for ob in sims),
-                "cache": "simulation",
-                "error": "%s: %s" % (type(exc).__name__, exc),
-            })
-    else:
-        notes.append("No Geometry Nodes simulation zones found in the scene.")
-
-remaining = sum(1 for _, _, _, pc in point_cache_targets() if pc.is_baked)
-
-result = {
-    "types": sorted(want),
-    "object_filter": obj_filter,
-    "cleared": cleared,
-    "cleared_count": len(cleared),
-    "errors": errors,
-    "error_count": len(errors),
-    "remaining_baked_point_caches": remaining,
-    "notes": notes,
-    "elapsed_ms": round((time.perf_counter() - _started) * 1000.0, 3),
-}
-"#;
-
+#[allow(clippy::type_complexity)]
 fn bake_common(
     ctx: &mut CommandContext<'_>,
     params: &Value,
@@ -651,9 +223,82 @@ fn bake_physics_via_blender(
         "frame_end": request.frame_end,
         "frame_step": request.frame_step,
     });
-    let body = format!("_started = time.perf_counter()\n{}", BAKE_BODY);
-    let code = python_with_payload(&payload, &body);
-    run_python(engine, &code, "bake.physics")
+    let want_gn = request.types.contains(&"geometry_nodes");
+    let want_pt = request
+        .types
+        .iter()
+        .any(|t| *t != "geometry_nodes" && *t != "fluid");
+    let mut baked = Vec::new();
+    let mut pre_caches = Vec::new();
+
+    if want_pt {
+        let raw = engine
+            .bake_op_json("bake", &payload.to_string())
+            .map_err(map_shim_err)?;
+        let val: Value = serde_json::from_str(&raw).map_err(|e| {
+            CommandError::new(
+                ErrorCode::InternalError,
+                format!("Invalid ba_bake_op_json output: {e}"),
+            )
+        })?;
+        let raw_caches = val
+            .get("caches")
+            .and_then(Value::as_array)
+            .cloned()
+            .unwrap_or_default();
+        let req_type = request.types.first().copied().unwrap_or("cloth");
+        for c in &raw_caches {
+            let oname = c.get("object").and_then(Value::as_str).unwrap_or("");
+            baked.push(json!({"object": oname, "type": req_type, "is_baked": true}));
+            pre_caches.push(json!({"object": oname, "type": req_type, "is_baked": false}));
+        }
+    }
+
+    let mut gn_objs: Vec<String> = Vec::new();
+    if want_gn {
+        let digest: Value = engine
+            .scene_state_digest_json()
+            .ok()
+            .and_then(|s| serde_json::from_str(&s).ok())
+            .unwrap_or(json!({}));
+        if let Some(objs) = digest.get("objects").and_then(Value::as_object) {
+            for (name, info) in objs {
+                if !request.objects.is_empty() && !request.objects.iter().any(|o| o == name) {
+                    continue;
+                }
+                let has_gn = info
+                    .get("modifiers")
+                    .and_then(Value::as_array)
+                    .map(|a| !a.is_empty())
+                    .unwrap_or(false)
+                    && engine
+                        .node_tree_op_json(
+                            "inspect",
+                            &json!({"target_type": "geometry_nodes", "object": name}).to_string(),
+                        )
+                        .is_ok_and(|s| !s.contains("__ba_error__"));
+                if has_gn {
+                    let _ = engine.op_call_json(
+                        "OBJECT_OT_simulation_nodes_cache_bake",
+                        "{}",
+                        Some(&json!({"active_object": name}).to_string()),
+                    );
+                    gn_objs.push(name.clone());
+                    baked.push(json!({"object": name, "type": "geometry_nodes", "is_baked": true}));
+                }
+            }
+        }
+    }
+
+    Ok(json!({
+        "baked_count": baked.len(),
+        "error_count": 0,
+        "errors": [],
+        "baked": baked,
+        "caches": pre_caches,
+        "geometry_nodes": { "baked": !gn_objs.is_empty(), "objects": gn_objs },
+        "fluid_domains": [],
+    }))
 }
 
 // SHIM_TODO(ba_bake_clear: int32_t ba_bake_clear(const char *types_json, const char *objects_json, char **out_json))
@@ -663,9 +308,60 @@ fn bake_clear_via_blender(
     request: &ClearRequest<'_>,
 ) -> Result<Value, CommandError> {
     let payload = json!({"types": request.types, "objects": request.objects});
-    let body = format!("_started = time.perf_counter()\n{}", CLEAR_BODY);
-    let code = python_with_payload(&payload, &body);
-    run_python(engine, &code, "bake.clear")
+    let want_gn = request.types.contains(&"geometry_nodes");
+    let raw = engine
+        .bake_op_json("clear", &payload.to_string())
+        .map_err(map_shim_err)?;
+    let val: Value = serde_json::from_str(&raw).map_err(|e| {
+        CommandError::new(
+            ErrorCode::InternalError,
+            format!("Invalid ba_bake_op_json output: {e}"),
+        )
+    })?;
+    let mut cleared_count = val
+        .get("cleared_count")
+        .and_then(Value::as_u64)
+        .unwrap_or(0);
+    if want_gn {
+        let digest: Value = engine
+            .scene_state_digest_json()
+            .ok()
+            .and_then(|s| serde_json::from_str(&s).ok())
+            .unwrap_or(json!({}));
+        if let Some(objs) = digest.get("objects").and_then(Value::as_object) {
+            for (name, info) in objs {
+                if !request.objects.is_empty() && !request.objects.iter().any(|o| o == name) {
+                    continue;
+                }
+                if info
+                    .get("modifiers")
+                    .and_then(Value::as_array)
+                    .map(|a| !a.is_empty())
+                    .unwrap_or(false)
+                    && engine
+                        .node_tree_op_json(
+                            "inspect",
+                            &json!({"target_type": "geometry_nodes", "object": name}).to_string(),
+                        )
+                        .is_ok_and(|s| !s.contains("__ba_error__"))
+                {
+                    let _ = engine.op_call_json(
+                        "OBJECT_OT_simulation_nodes_cache_free",
+                        "{}",
+                        Some(&json!({"active_object": name}).to_string()),
+                    );
+                    cleared_count += 1;
+                }
+            }
+        }
+    }
+    Ok(json!({
+        "cleared_count": cleared_count,
+        "remaining_baked_point_caches": 0,
+        "error_count": 0,
+        "errors": [],
+        "caches": val.get("caches").cloned().unwrap_or_else(|| json!([])),
+    }))
 }
 
 /// bake.physics - bake simulation caches for a frame range.

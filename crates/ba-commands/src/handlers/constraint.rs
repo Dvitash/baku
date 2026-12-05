@@ -209,15 +209,15 @@ pub fn handle_add(ctx: &mut CommandContext<'_>, params: &Value) -> Result<Value,
         .get("name")
         .and_then(Value::as_str)
         .filter(|s| !s.is_empty());
-    if let Some(name) = requested_name {
-        if existing.iter().any(|c| c == name) {
-            return Err(CommandError::new(
-                ErrorCode::InvalidState,
-                format!("Constraint '{name}' already exists on object '{object}'"),
-            )
-            .with_hint("Use constraint.set to update it instead of adding a duplicate.")
-            .with_details(json!({"object": object, "constraint": name})));
-        }
+    if let Some(name) = requested_name
+        && existing.iter().any(|c| c == name)
+    {
+        return Err(CommandError::new(
+            ErrorCode::InvalidState,
+            format!("Constraint '{name}' already exists on object '{object}'"),
+        )
+        .with_hint("Use constraint.set to update it instead of adding a duplicate.")
+        .with_details(json!({"object": object, "constraint": name})));
     }
 
     let actual = shim::constraint_add(eng, object, ctype)?.ok_or_else(|| {

@@ -279,7 +279,7 @@ fn param_timeout(params: &Value, default: i64) -> Result<i64, CommandError> {
         )
         .with_hint("Example: {\"timeout_ms\": 120000} for a two-minute bake."));
     };
-    if ms < 1 || ms > MAX_TIMEOUT_MS {
+    if !(1..=MAX_TIMEOUT_MS).contains(&ms) {
         return Err(CommandError::new(
             ErrorCode::ValidationError,
             format!(
@@ -308,13 +308,13 @@ fn param_argv(params: &Value) -> Result<Value, CommandError> {
     match params.get("argv") {
         None | Some(Value::Null) => Ok(json!([])),
         Some(v @ Value::Array(_)) => {
-            if let Some(arr) = v.as_array() {
-                if arr.iter().any(|item| !item.is_string()) {
-                    return Err(CommandError::new(
-                        ErrorCode::ValidationError,
-                        "argv entries must be strings",
-                    ));
-                }
+            if let Some(arr) = v.as_array()
+                && arr.iter().any(|item| !item.is_string())
+            {
+                return Err(CommandError::new(
+                    ErrorCode::ValidationError,
+                    "argv entries must be strings",
+                ));
             }
             Ok(v.clone())
         }

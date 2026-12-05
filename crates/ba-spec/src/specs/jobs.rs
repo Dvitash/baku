@@ -1,7 +1,7 @@
 use crate::schema::{CommandExample, CommandSpec};
 use serde_json::{Value, json};
 
-const JOB_STATUSES: [&str; 5] = ["queued", "running", "completed", "failed", "cancelled"];
+const JOB_STATUSES: [&str; 5] = ["queued", "running", "succeeded", "failed", "cancelled"];
 
 const JOB_REQUIRED: [&str; 12] = [
     "job_id",
@@ -115,6 +115,7 @@ pub fn specs() -> Vec<CommandSpec> {
                 "type": "object",
                 "properties": {
                     "status": status_filter_schema(),
+                    "state": status_filter_schema(),
                     "limit": {"type": "integer", "minimum": 1, "maximum": 1000, "default": 50, "description": "Maximum jobs to return (newest first)."}
                 },
                 "additionalProperties": false
@@ -170,7 +171,9 @@ pub fn specs() -> Vec<CommandSpec> {
                 "type": "object",
                 "properties": {
                     "job_id": {"type": "string", "minLength": 1, "description": "Job id to wait for."},
-                    "timeout_s": {"type": "number", "minimum": 0, "maximum": 86400, "default": 600, "description": "Maximum seconds to wait (0 returns immediately)."}
+                    "timeout_s": {"type": "number", "minimum": 0, "maximum": 86400, "default": 600, "description": "Maximum seconds to wait (0 returns immediately)."},
+                    "timeout_ms": {"type": "integer", "minimum": 0, "maximum": 86400000, "description": "Maximum milliseconds to wait (alias for timeout_s)."},
+                    "stream_progress": {"type": "boolean", "default": false, "description": "Stream ProgressEvent frames while waiting."}
                 },
                 "required": ["job_id"],
                 "additionalProperties": false

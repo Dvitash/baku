@@ -47,6 +47,7 @@ impl Globals {
             .unwrap_or_else(|| "default".to_string())
     }
 
+    #[allow(dead_code)]
     pub fn token_from_env(&self) -> Option<String> {
         std::env::var("BLENDER_AGENT_TOKEN")
             .ok()

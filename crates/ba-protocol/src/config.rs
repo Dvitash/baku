@@ -16,6 +16,7 @@ pub const ENV_CONFIG_PATH: &str = "BLENDER_AGENT_CONFIG";
 
 /// All supported environment overrides, in documentation order.
 pub const ENV_OVERRIDES: &[&str] = &[
+    "BLENDER_AGENT_GPU",
     "BLENDER_AGENT_DEFAULT_ENGINE",
     "BLENDER_AGENT_CYCLES_DEVICE",
     "BLENDER_AGENT_POOL_SIZE",
@@ -32,6 +33,8 @@ pub const ENV_OVERRIDES: &[&str] = &[
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct BaConfig {
+    /// Whether GPU rendering / Vulkan offscreen context initialization is enabled (false = GPU-free mode).
+    pub gpu: bool,
     /// Default render engine name passed to Blender (BLENDER_EEVEE or CYCLES).
     pub default_engine: String,
     /// Cycles compute device preference: OPTIX, CUDA or CPU.
@@ -59,9 +62,10 @@ pub struct BaConfig {
 impl Default for BaConfig {
     fn default() -> Self {
         Self {
+            gpu: false,
             default_engine: "BLENDER_EEVEE".to_string(),
             cycles_device: "OPTIX".to_string(),
-            pool_size: 2,
+            pool_size: 0,
             prewarm_shaders: false,
             cache_dir: None,
             default_timeout_ms: 600_000,
@@ -232,6 +236,9 @@ impl BaConfig {
     where
         F: FnMut(&str) -> Option<String>,
     {
+        if let Some(value) = clean(&mut get, "BLENDER_AGENT_GPU") {
+            self.gpu = parse_bool("BLENDER_AGENT_GPU", &value)?;
+        }
         if let Some(value) = clean(&mut get, "BLENDER_AGENT_DEFAULT_ENGINE") {
             self.default_engine = require_non_empty("BLENDER_AGENT_DEFAULT_ENGINE", value)?;
         }

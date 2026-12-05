@@ -26,506 +26,115 @@ const INTERPOLATIONS: [&str; 13] = [
 const EASINGS: [&str; 4] = ["AUTO", "EASE_IN", "EASE_OUT", "EASE_IN_OUT"];
 const FMODIFIER_TYPES: [&str; 5] = ["STEPPED", "NOISE", "CYCLES", "LIMITS", "GENERATOR"];
 
-const PY_PRELUDE: &str = r#"
-import bpy, json, math
-from mathutils import Color, Euler, Matrix, Quaternion, Vector
-
-P = json.loads(__BA_PARAMS__)
-
-def fail(kind, message, **details):
-    return {"ok": False, "error": {"kind": kind, "message": str(message), "details": details}}
-
-def ok(value):
-    return {"ok": True, "value": value}
-
-def missing(name):
-    return fail("not_found", "Object '%s' not found" % name, object=name,
-                available=sorted(o.name for o in bpy.data.objects)[:50])
-
-def jsonable(value, digits=5):
-    if value is None or isinstance(value, bool) or isinstance(value, str):
-        return value
-    if isinstance(value, float):
-        if not math.isfinite(value):
-            return None
-        return round(value, digits)
-    if isinstance(value, int):
-        return value
-    if isinstance(value, (Vector, Euler, Color, Quaternion)):
-        return [round(float(v), digits) for v in value]
-    if isinstance(value, Matrix):
-        return [[round(float(c), digits) for c in row] for row in value]
-    if isinstance(value, (list, tuple)):
-        return [jsonable(v, digits) for v in value]
-    if hasattr(value, "__iter__") and not isinstance(value, (str, bytes, bytearray, dict)):
-        try:
-            return [jsonable(v, digits) for v in value]
-        except Exception:
-            return str(value)
-    return str(value)
-
-def custom_prop_key(path):
-    if len(path) < 3 or not path.startswith("[") or not path.endswith("]"):
-        return None
-    inner = path[1:-1].strip()
-    if len(inner) >= 2 and inner[0] == inner[-1] and inner[0] in "\"'":
-        return inner[1:-1]
-    return None
-
-def is_array_like(value):
-    return hasattr(value, "__len__") and not isinstance(value, (str, bytes, bytearray, dict))
-
-def action_fcurves(action, slot):
-    if action is None:
-        return []
-    if bool(getattr(action, "is_action_layered", False)):
-        out = []
-        handle = getattr(slot, "handle", None) if slot is not None else None
-        for layer in action.layers:
-            for strip in layer.strips:
-                for bag in getattr(strip, "channelbags", ()):
-                    if handle is not None and bag.slot_handle != handle:
-                        continue
-                    out.extend(bag.fcurves)
-        return out
-    return list(getattr(action, "fcurves", ()))
-
-def object_fcurves(obj):
-    ad = getattr(obj, "animation_data", None)
-    if ad is None or ad.action is None:
-        return []
-    return action_fcurves(ad.action, getattr(ad, "action_slot", None))
-
-def modifier_props(mod):
-    skip = {"rna_type", "name", "type", "mute", "influence", "active",
-            "show_expanded", "is_valid", "bl_rna"}
-    props = {}
-    for prop in mod.bl_rna.properties:
-        if prop.identifier in skip or prop.is_readonly or bool(getattr(prop, "is_array", False)):
-            continue
-        if prop.type not in {"BOOLEAN", "INT", "FLOAT", "ENUM", "STRING"}:
-            continue
-        try:
-            value = getattr(mod, prop.identifier)
-        except (AttributeError, TypeError):
-            continue
-        if prop.type == "ENUM":
-            props[prop.identifier] = str(value)
-        elif prop.type == "INT":
-            props[prop.identifier] = int(value)
-        elif prop.type == "FLOAT":
-            number = float(value)
-            props[prop.identifier] = round(number, 6) if math.isfinite(number) else None
-        elif prop.type == "BOOLEAN":
-            props[prop.identifier] = bool(value)
-        else:
-            props[prop.identifier] = str(value)
-    return props
-
-def modifier_info(mod):
-    return {"name": mod.name, "type": mod.type, "mute": bool(mod.mute),
-            "influence": round(float(mod.influence), 6), "props": modifier_props(mod)}
-
-def fcurve_info(fc, modifiers=None):
-    selected = list(fc.modifiers) if modifiers is None else list(modifiers)
-    return {"data_path": fc.data_path, "index": int(fc.array_index),
-            "keyframe_count": len(fc.keyframe_points),
-            "modifiers": [modifier_info(m) for m in selected]}
-
-def set_path_value(obj, path, index, value):
-    key = custom_prop_key(path)
-    if key is not None:
-        if index is not None and index >= 0:
-            current = obj.get(key)
-            values = list(current)
-            values[index] = value
-            obj[key] = values
-        else:
-            obj[key] = value
-        return
-    current = obj.path_resolve(path)
-    if is_array_like(current):
-        if index is None:
-            raise ValueError("property is an array")
-        current[index] = value
-        return
-    parts = path.split(".")
-    target = obj
-    for part in parts[:-1]:
-        target = getattr(target, part)
-    setattr(target, parts[-1], value)
-
-def ensure_stepped(fc, frame_step, frame_offset):
-    existing = [m for m in fc.modifiers if m.type == "STEPPED"]
-    mod = existing[0] if existing else fc.modifiers.new(type="STEPPED")
-    mod.frame_step = float(frame_step)
-    mod.frame_offset = float(frame_offset)
-    mod.mute = False
-    mod.influence = 1.0
-
-def configure_fcurves(obj, job):
-    by_frame = {round(float(k["frame"]), 6): k for k in job["keys"]}
-    touched = {int(i) for i in job["touched_indices"]}
-    for fc in object_fcurves(obj):
-        if fc.data_path != job["data_path"] or fc.array_index not in touched:
-            continue
-        for point in fc.keyframe_points:
-            key = by_frame.get(round(float(point.co[0]), 6))
-            if key is None:
-                continue
-            try:
-                point.interpolation = key["interpolation"]
-                if key["easing"]:
-                    point.easing = key["easing"]
-            except TypeError as exc:
-                return fail("validation",
-                            "Invalid interpolation/easing for '%s' on '%s': %s"
-                            % (job["data_path"], obj.name, exc),
-                            object=obj.name, data_path=job["data_path"])
-        fc.update()
-        if job["stepped"]:
-            ensure_stepped(fc, job["frame_step"], job["frame_offset"])
-    return None
-
-def apply_modifier_props(mod, props):
-    for key, value in props.items():
-        prop = mod.bl_rna.properties.get(key)
-        if prop is None:
-            available = sorted(p.identifier for p in mod.bl_rna.properties
-                               if not p.is_readonly and p.identifier not in {"rna_type"})
-            return fail("validation",
-                        "Unknown property '%s' for %s F-curve modifier" % (key, mod.type),
-                        property=key, type=mod.type, available=available)
-        if prop.is_readonly:
-            return fail("validation",
-                        "Property '%s' on %s F-curve modifier is read-only" % (key, mod.type),
-                        property=key, type=mod.type)
-        try:
-            if prop.type == "BOOLEAN":
-                coerced = bool(value)
-            elif prop.type == "INT":
-                coerced = int(value)
-            elif prop.type == "FLOAT":
-                coerced = float(value)
-            elif prop.type == "STRING":
-                coerced = str(value)
-            else:
-                coerced = value
-            setattr(mod, key, coerced)
-        except (TypeError, ValueError, AttributeError) as exc:
-            details = {"property": key, "type": mod.type, "value": value}
-            if prop.type == "ENUM":
-                details["allowed"] = [item.identifier for item in prop.enum_items]
-            return fail("validation",
-                        "Invalid value for '%s' on %s F-curve modifier: %s" % (key, mod.type, exc),
-                        **details)
-    return None
-
-def world_bbox_corners(obj):
-    try:
-        corners = [obj.matrix_world @ Vector(corner) for corner in obj.bound_box]
-    except (AttributeError, TypeError, ValueError):
-        return None
-    if not corners:
-        return None
-    return [[round(float(c[axis]), 5) for axis in range(3)] for c in corners]
-
-def custom_props(obj):
-    skip = {"_RNA_UI", "cycles", "cycles_visibility"}
-    props = {}
-    for key in obj.keys():
-        if key in skip or key.startswith("_"):
-            continue
-        try:
-            props[key] = jsonable(obj[key])
-        except Exception:
-            props[key] = str(obj[key])
-    return props
-"#;
-
-/// Inspect object existence, scene linkage and animatable path shapes.
-const PY_INSPECT_PATHS: &str = r#"
-def _op():
-    scene = bpy.context.scene
-    linked = {o.name for o in scene.objects}
-    out = []
-    for item in P["items"]:
-        name = item["object"]
-        path = item["path"]
-        obj = bpy.data.objects.get(name)
-        entry = {"object": name, "path": path, "exists": obj is not None}
-        if obj is None:
-            out.append(entry)
-            continue
-        entry["linked"] = name in linked
-        entry["object_type"] = obj.type
-        key = custom_prop_key(path)
-        entry["custom"] = key is not None
-        try:
-            if key is not None:
-                entry["custom_exists"] = key in obj
-                current = obj.get(key)
-            else:
-                current = obj.path_resolve(path)
-        except Exception as exc:
-            entry["path_ok"] = False
-            entry["message"] = ("Invalid animatable path '%s' on object '%s': %s"
-                                % (path, obj.name, exc))
-            out.append(entry)
-            continue
-        entry["path_ok"] = True
-        entry["is_array"] = is_array_like(current)
-        entry["length"] = len(current) if entry["is_array"] else 0
-        out.append(entry)
-    return ok({"scene": scene.name, "paths": out})
-"#;
-
-/// Insert the fully-resolved key plan and configure interpolation/stepped modifiers.
-const PY_KEYFRAME_APPLY: &str = r#"
-def _op():
-    scene = bpy.context.scene
-    previous = float(scene.frame_current) + float(getattr(scene, "frame_subframe", 0.0))
-    paths_by_object = {}
-    for job in P["jobs"]:
-        paths = paths_by_object.setdefault(job["object"], [])
-        if job["data_path"] not in paths:
-            paths.append(job["data_path"])
-    try:
-        for job in P["jobs"]:
-            obj = bpy.data.objects.get(job["object"])
-            if obj is None:
-                return missing(job["object"])
-            for key in job["keys"]:
-                try:
-                    set_path_value(obj, job["data_path"], key["index"], key["value"])
-                    kwargs = {"data_path": job["data_path"], "frame": key["frame"]}
-                    if key["index"] is not None:
-                        kwargs["index"] = key["index"]
-                    obj.keyframe_insert(**kwargs)
-                except Exception as exc:
-                    return fail("validation",
-                                "Cannot keyframe '%s' on '%s' at frame %s: %s"
-                                % (job["data_path"], obj.name, key["frame"], exc),
-                                object=obj.name, data_path=job["data_path"], frame=key["frame"])
-            err = configure_fcurves(obj, job)
-            if err is not None:
-                return err
-        report = {}
-        for name, paths in paths_by_object.items():
-            obj = bpy.data.objects.get(name)
-            if obj is None:
-                continue
-            fcurves = [fcurve_info(fc) for fc in object_fcurves(obj) if fc.data_path in paths]
-            ad = getattr(obj, "animation_data", None)
-            action = getattr(ad, "action", None) if ad is not None else None
-            report[name] = {"layered_action": bool(getattr(action, "is_action_layered", False)),
-                            "fcurves": fcurves}
-    finally:
-        whole = int(math.floor(previous))
-        scene.frame_set(whole, subframe=previous - whole)
-    return ok({"previous_frame": previous, "objects": report})
-"#;
-
-/// Add/list/clear F-curve modifiers on an object's animated channels.
-const PY_FMODIFIER_APPLY: &str = r#"
-def _op():
-    obj = bpy.data.objects.get(P["object"])
-    if obj is None:
-        return missing(P["object"])
-    action = P["action"]
-    name = P["name"]
-    mod_type = P["type"]
-    index = P["index"]
-    fcurves = [fc for fc in object_fcurves(obj)
-               if (P["data_path"] is None or fc.data_path == P["data_path"])
-               and (index is None or index < 0 or fc.array_index == index)]
-    removed = 0
-
-    if action == "add":
-        if not fcurves:
-            return fail("not_found",
-                        "No fcurves on '%s' match the requested filter" % obj.name,
-                        object=obj.name, data_path=P["data_path"], index=index,
-                        fcurves=sorted("%s[%d]" % (fc.data_path, fc.array_index)
-                                       for fc in object_fcurves(obj)))
-        for fc in fcurves:
-            mod = None
-            if name:
-                mod = next((m for m in fc.modifiers if m.name == name), None)
-                if mod is not None and mod.type != mod_type:
-                    fc.modifiers.remove(mod)
-                    mod = None
-            if mod is None:
-                mod = fc.modifiers.new(type=mod_type)
-            if name:
-                mod.name = name
-            err = apply_modifier_props(mod, P["props"])
-            if err is not None:
-                return err
-    elif action == "clear":
-        for fc in fcurves:
-            for mod in list(fc.modifiers):
-                if name and mod.name != name:
-                    continue
-                if mod_type and mod.type != mod_type:
-                    continue
-                fc.modifiers.remove(mod)
-                removed += 1
-
-    reported = []
-    for fc in fcurves:
-        selected = [m for m in fc.modifiers
-                    if (not name or m.name == name) and (not mod_type or m.type == mod_type)]
-        reported.append(fcurve_info(fc, selected))
-    return ok({"count": removed if action == "clear" else len(fcurves),
-               "removed": removed, "fcurves": reported})
-"#;
-
-/// Evaluate the depsgraph at a (sub)frame and report world/local poses.
-const PY_POSE_EVAL: &str = r#"
-def _op():
-    scene = bpy.context.scene
-    names = P["objects"]
-    if names:
-        objects = []
-        for name in names:
-            obj = bpy.data.objects.get(name)
-            if obj is None:
-                return missing(name)
-            objects.append(obj)
-    else:
-        objects = sorted(scene.objects, key=lambda o: o.name)
-    previous = float(scene.frame_current) + float(getattr(scene, "frame_subframe", 0.0))
-    whole = int(P["frame_whole"])
-    subframe = float(P["frame_subframe"])
-    evaluated = {}
-    try:
-        scene.frame_set(whole, subframe=subframe)
-        depsgraph = bpy.context.evaluated_depsgraph_get()
-        for obj in objects:
-            ev = obj.evaluated_get(depsgraph)
-            matrix = ev.matrix_world
-            evaluated[obj.name] = {
-                "type": ev.type,
-                "location": jsonable(matrix.translation),
-                "rotation_euler": jsonable(matrix.to_euler()),
-                "scale": jsonable(matrix.to_scale()),
-                "local_location": jsonable(ev.location),
-                "local_rotation_euler": jsonable(ev.rotation_euler),
-                "local_scale": jsonable(ev.scale),
-                "matrix_world": [[round(float(c), 5) for c in row] for row in matrix],
-                "world_bbox_corners": world_bbox_corners(ev),
-                "custom_props": custom_props(ev),
-            }
-    finally:
-        if not P["keep_frame"]:
-            whole = int(math.floor(previous))
-            scene.frame_set(whole, subframe=previous - whole)
-    return ok({"previous_frame": previous, "objects": evaluated})
-"#;
-
-// TEMP_PY_ADAPTER: the single `ba_python_exec` call site shared by every `exec_*`
-// adapter in this file. Delete together with the adapters once their SHIM_TODOs land.
-fn run_temp_python(
-    engine: &BlenderEngine,
-    body: &str,
-    payload: &Value,
-) -> Result<Value, CommandError> {
-    let text = serde_json::to_string(payload).map_err(|e| {
-        CommandError::new(
-            ErrorCode::InternalError,
-            format!("Cannot serialize shim payload: {e}"),
-        )
-    })?;
-    let literal = serde_json::to_string(&text).map_err(|e| {
-        CommandError::new(
-            ErrorCode::InternalError,
-            format!("Cannot encode shim payload: {e}"),
-        )
-    })?;
-    let program = format!(
-        "{}\n{}\nresult = _op()\n",
-        PY_PRELUDE.replace("__BA_PARAMS__", &literal),
-        body
-    );
-    let raw = engine.python_exec(&program).map_err(map_shim_err)?;
-    let outer: Value = serde_json::from_str(&raw).map_err(|e| {
-        CommandError::new(
-            ErrorCode::BlenderError,
-            format!("Malformed reply from Blender python shim: {e}"),
-        )
-    })?;
-    if outer.get("ok").and_then(Value::as_bool) != Some(true) {
-        let tb = outer.get("traceback").and_then(Value::as_str).unwrap_or("");
-        return Err(CommandError::new(
-            ErrorCode::BlenderError,
-            format!("Blender python shim raised: {}", tb.trim()),
-        )
-        .with_details(json!({"traceback": tb})));
-    }
-    let res = outer.get("result").cloned().unwrap_or(Value::Null);
-    if res.get("ok").and_then(Value::as_bool) == Some(true) {
-        Ok(res.get("value").cloned().unwrap_or(Value::Null))
-    } else {
-        Err(py_error(&res))
-    }
-}
-
-/// Execution step for `anim.keyframe`: report object existence/scene linkage and the
-/// shape of each requested animatable path. Component/index decisions stay in Rust.
-// SHIM_TODO(ba_anim_path_inspect_json: int32_t ba_anim_path_inspect_json(const char *payload_json, char **out_json));
-// TEMP_PY_ADAPTER
 fn exec_path_inspect(engine: &BlenderEngine, payload: &Value) -> Result<Value, CommandError> {
-    run_temp_python(engine, PY_INSPECT_PATHS, payload)
+    let items = payload
+        .get("items")
+        .and_then(Value::as_array)
+        .cloned()
+        .unwrap_or_default();
+    let mut paths = Vec::with_capacity(items.len());
+    let mut scene_name = "Scene".to_string();
+    for item in &items {
+        let obj = item.get("object").and_then(Value::as_str).unwrap_or("");
+        let dp = item.get("path").and_then(Value::as_str).unwrap_or("");
+        let raw = engine
+            .anim_op_json(
+                "path_inspect",
+                &json!({"object": obj, "data_path": dp}).to_string(),
+            )
+            .map_err(map_shim_err)?;
+        let val: Value = serde_json::from_str(&raw).map_err(|e| {
+            CommandError::new(
+                ErrorCode::InternalError,
+                format!("Invalid path_inspect JSON: {e}"),
+            )
+        })?;
+        if let Some(s) = val.get("scene").and_then(Value::as_str) {
+            scene_name = s.to_string();
+        }
+        paths.push(val);
+    }
+    Ok(json!({"scene": scene_name, "paths": paths}))
 }
 
-/// Execution step for `anim.keyframe`: write an already-resolved key plan through
-/// Blender's layered 5.x action API and configure interpolation/stepped modifiers.
-// SHIM_TODO(ba_anim_keyframe_json: int32_t ba_anim_keyframe_json(const char *payload_json, char **out_json));
-// TEMP_PY_ADAPTER
 fn exec_keyframe(engine: &BlenderEngine, payload: &Value) -> Result<Value, CommandError> {
-    run_temp_python(engine, PY_KEYFRAME_APPLY, payload)
+    let jobs = payload
+        .get("jobs")
+        .and_then(Value::as_array)
+        .cloned()
+        .unwrap_or_default();
+    let mut tracks = Vec::new();
+    for job in &jobs {
+        let obj = job.get("object").and_then(Value::as_str).unwrap_or("");
+        let dp = job.get("data_path").and_then(Value::as_str).unwrap_or("");
+        let stepped = job.get("stepped").and_then(Value::as_bool).unwrap_or(false);
+        let frame_step = job.get("frame_step").and_then(Value::as_f64);
+        let frame_offset = job.get("frame_offset").and_then(Value::as_f64);
+        let keys = job
+            .get("keys")
+            .and_then(Value::as_array)
+            .cloned()
+            .unwrap_or_default();
+        // Group keys by index
+        let mut by_idx: BTreeMap<i64, Vec<Value>> = BTreeMap::new();
+        for k in keys {
+            let idx = k.get("index").and_then(Value::as_i64).unwrap_or(0);
+            by_idx.entry(idx).or_default().push(k);
+        }
+        for (idx, idx_keys) in by_idx {
+            let mut tr = json!({
+                "object": obj,
+                "data_path": dp,
+                "index": idx,
+                "keys": idx_keys,
+            });
+            if stepped {
+                if let Some(fs) = frame_step {
+                    tr["stepped_frame_step"] = json!(fs);
+                }
+                if let Some(fo) = frame_offset {
+                    tr["stepped_frame_offset"] = json!(fo);
+                }
+            }
+            tracks.push(tr);
+        }
+    }
+    let raw = engine
+        .anim_op_json("keyframe", &json!({"tracks": tracks}).to_string())
+        .map_err(map_shim_err)?;
+    serde_json::from_str(&raw).map_err(|e| {
+        CommandError::new(
+            ErrorCode::InternalError,
+            format!("Invalid keyframe JSON: {e}"),
+        )
+    })
 }
 
-/// Execution step for `anim.fmodifier`: add/list/clear F-curve modifiers and apply
-/// already-validated RNA properties. Filtering/validation decisions stay in Rust.
-// SHIM_TODO(ba_anim_fmodifier_json: int32_t ba_anim_fmodifier_json(const char *payload_json, char **out_json));
-// TEMP_PY_ADAPTER
 fn exec_fmodifier(engine: &BlenderEngine, payload: &Value) -> Result<Value, CommandError> {
-    run_temp_python(engine, PY_FMODIFIER_APPLY, payload)
+    let raw = engine
+        .anim_op_json("fmodifier", &payload.to_string())
+        .map_err(|e| {
+            map_shim_err(e)
+                .with_hint("Check object names and F-modifier properties with scene.inspect.")
+        })?;
+    serde_json::from_str(&raw).map_err(|e| {
+        CommandError::new(
+            ErrorCode::InternalError,
+            format!("Invalid fmodifier JSON: {e}"),
+        )
+    })
 }
 
-/// Execution step for `anim.pose_eval`: evaluate the depsgraph at a (sub)frame and
-/// read world/local poses, bounds and custom properties. Frame restore logic is passed
-/// in by Rust; arithmetic/shaping of the result happens in Rust.
-// SHIM_TODO(ba_anim_pose_eval_json: int32_t ba_anim_pose_eval_json(const char *payload_json, char **out_json));
-// TEMP_PY_ADAPTER
 fn exec_pose_eval(engine: &BlenderEngine, payload: &Value) -> Result<Value, CommandError> {
-    run_temp_python(engine, PY_POSE_EVAL, payload)
-}
-
-fn py_error(res: &Value) -> CommandError {
-    let err = res.get("error").cloned().unwrap_or(Value::Null);
-    let kind = err.get("kind").and_then(Value::as_str).unwrap_or("");
-    let code = match kind {
-        "not_found" => ErrorCode::NotFound,
-        "validation" => ErrorCode::ValidationError,
-        "invalid_state" => ErrorCode::InvalidState,
-        _ => ErrorCode::BlenderError,
-    };
-    let message = err
-        .get("message")
-        .and_then(Value::as_str)
-        .unwrap_or("Blender operation failed")
-        .to_string();
-    let details = err.get("details").cloned().unwrap_or_else(|| json!({}));
-    CommandError::new(code, message)
-        .with_details(details)
-        .with_hint(match kind {
-            "not_found" => "Check the object name with `scene.inspect`; F-curve modifiers need existing keyframes.",
-            "invalid_state" => "Object animations only apply once the object is linked into the current scene.",
-            _ => "Run `ba describe <command>` to check paths, key formats and allowed values.",
-        })
+    let raw = engine
+        .anim_op_json("pose_eval", &payload.to_string())
+        .map_err(|e| map_shim_err(e).with_hint("Check object names with scene.inspect."))?;
+    serde_json::from_str(&raw).map_err(|e| {
+        CommandError::new(
+            ErrorCode::InternalError,
+            format!("Invalid pose_eval JSON: {e}"),
+        )
+    })
 }
 
 fn validation(message: impl Into<String>) -> CommandError {
@@ -1043,7 +652,7 @@ pub fn handle_keyframe(
         objects.push(json!({
             "name": name,
             "keys_inserted": count,
-            "layered_action": info.get("layered_action").cloned().unwrap_or_else(|| json!(false)),
+            "layered_action": info.get("layered_action").cloned().unwrap_or(Value::Bool(false)),
             "fcurves": info.get("fcurves").cloned().unwrap_or_else(|| json!([])),
         }));
     }
@@ -1099,13 +708,13 @@ pub fn handle_fmodifier(
                     .with_details(json!({"available": FMODIFIER_TYPES})),
             );
         }
-    } else if let Some(kind) = &modifier_type {
-        if !FMODIFIER_TYPES.contains(&kind.as_str()) {
-            return Err(
-                validation(format!("Invalid F-curve modifier type '{kind}'"))
-                    .with_details(json!({"available": FMODIFIER_TYPES})),
-            );
-        }
+    } else if let Some(kind) = &modifier_type
+        && !FMODIFIER_TYPES.contains(&kind.as_str())
+    {
+        return Err(
+            validation(format!("Invalid F-curve modifier type '{kind}'"))
+                .with_details(json!({"available": FMODIFIER_TYPES})),
+        );
     }
     let props = match params.get("props") {
         None | Some(Value::Null) => json!({}),

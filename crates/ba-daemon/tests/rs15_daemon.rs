@@ -216,7 +216,8 @@ fn client_scenario(socket: &Path, config_path: &Path) {
     // --- config.get / set / reset ----------------------------------------
     let config = ok(keeper.call("config.get", json!({})), "config.get");
     assert_eq!(config["path"], config_path.to_string_lossy().as_ref());
-    assert_eq!(config["config"]["pool_size"], 2);
+    assert_eq!(config["config"]["pool_size"], 0);
+    assert_eq!(config["config"]["gpu"], false);
     assert_eq!(config["config"]["idle_shutdown_secs"], 600);
     assert_eq!(config["exists"], false);
 
@@ -257,7 +258,7 @@ fn client_scenario(socket: &Path, config_path: &Path) {
         ),
         "config.reset",
     );
-    assert_eq!(reset["config"]["pool_size"], 2);
+    assert_eq!(reset["config"]["pool_size"], 0);
     assert_eq!(reset["config"]["default_engine"], "BLENDER_WORKBENCH");
     assert_eq!(reset["persisted"], false);
 
@@ -266,7 +267,7 @@ fn client_scenario(socket: &Path, config_path: &Path) {
     assert_eq!(pool["gpu"], false, "daemon must honour gpu = false");
     assert_eq!(pool["worker_index"], 1);
     assert_eq!(pool["role"], "worker");
-    assert_eq!(pool["pool_size"], 2);
+    assert_eq!(pool["pool_size"], 0);
     assert_eq!(pool["prewarmed"], false);
 
     let scaled = ok(

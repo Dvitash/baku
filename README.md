@@ -20,9 +20,17 @@ across commands.
   with `WITH_PYTHON=ON` so agents can use add-ons and `python.exec` /
   `python.run_file`. No Python file or Python call exists in our own code.
 
-Status: Milestone 2, the Rust rewrite. The Milestone 1 Python implementation is
-preserved at tag `python-m1` for reference and is removed from `main` once all 18
-Rust work packages integrate.
+Status: Milestone 2, the pure-Rust in-process rewrite, integrated on `main`
+(all 77 commands backed by direct C++ C ABI primitives; embedded Python is used
+only by `python.*` and `addon.*`). The Milestone 1 Python implementation is
+archived at tag `python-m1`.
+
+### GPU-free mode (default)
+
+By default `BaConfig` starts with `gpu: false` and `pool_size: 0` so sessions,
+tests, and `ba-bench` allocate **0 MiB of VRAM** on shared GPU hosts. Opt in to
+Vulkan / Cycles GPU rendering with `BLENDER_AGENT_GPU=1`, `ba-daemon --gpu`,
+`config.set {"gpu": true}`, or `ba-bench --gpu`.
 
 ## Why in-process
 

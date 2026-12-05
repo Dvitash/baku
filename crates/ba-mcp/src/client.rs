@@ -320,10 +320,10 @@ impl SessionClient {
             .append(true)
             .open(&log_path)
             .ok();
-        let log_stdout = log.as_ref().and_then(|file| file.try_clone().ok());
-        let log_stderr = log.as_ref().and_then(|file| file.try_clone().ok());
+        let _log_stdout = log.as_ref().and_then(|file| file.try_clone().ok());
+        let _log_stderr = log.as_ref().and_then(|file| file.try_clone().ok());
 
-        let mut launched = false;
+        let launched = false;
         let mut launch_errors = Vec::new();
 
         // An explicitly requested socket must be honored, so spawn the daemon
@@ -331,67 +331,58 @@ impl SessionClient {
         let explicit_socket = self.options.socket_path.is_some()
             || (self.options.respect_env && std::env::var_os("BLENDER_AGENT_SOCKET").is_some());
 
-        // Preferred: let the supervisor start the session so its registry,
-        // locks and shader cache are used.
+        // Preferred: delegate directly to the shared ba_supervisor::SessionManager.
         if !explicit_socket {
-            if let Some(cli) = self.options.cli_bin.clone().or_else(find_cli_binary) {
-                let mut command = Command::new(&cli);
-                command
-                    .arg("daemon")
-                    .arg("start")
-                    .arg("--session")
-                    .arg(&self.options.session_id)
-                    .env("BLENDER_AGENT_RUNTIME_DIR", &self.runtime_root)
-                    .stdin(Stdio::null())
-                    .stdout(Stdio::null())
-                    .stderr(Stdio::null());
-                if let Some(file) = log_stdout {
-                    command.stdout(Stdio::from(file));
+            let mut mgr = SessionManager::new(Some(self.runtime_root.clone()), BaConfig::default());
+            if let Some(ref daemon_bin) = self.options.daemon_bin {
+                mgr.set_daemon_program(daemon_bin.clone());
+            }
+            match mgr.ensure_running(&self.options.session_id) {
+                Ok(client) => {
+                    let conn = BlenderClient::connect(
+                        client.socket_path().to_path_buf(),
+                        Some(client.token().to_string()),
+                        self.options.timeout,
+                    )?;
+                    self.conn = Some(conn);
+                    self.started_by_us = true;
+                    return Ok(());
                 }
-                if let Some(file) = log_stderr {
-                    command.stderr(Stdio::from(file));
-                }
-                match command.spawn() {
-                    Ok(child) => {
-                        self.spawned = Some(child);
-                        launched = true;
-                    }
-                    Err(error) => launch_errors.push(format!("{}: {error}", cli.display())),
-                }
+                Err(error) => launch_errors.push(format!("SessionManager: {error}")),
             }
         }
 
         // Fallback: spawn the daemon binary directly. The daemon accepts the
         // same --socket/--session-id/--log-file flags as the M1 daemon.
-        if !launched {
-            if let Some(daemon) = self.options.daemon_bin.clone().or_else(find_daemon_binary) {
-                if let Some(parent) = target.socket_path.parent() {
-                    let _ = std::fs::create_dir_all(parent);
+        if !launched
+            && let Some(daemon) = self.options.daemon_bin.clone().or_else(find_daemon_binary)
+        {
+            if let Some(parent) = target.socket_path.parent() {
+                let _ = std::fs::create_dir_all(parent);
+            }
+            let token = target.token.clone().unwrap_or_else(random_token);
+            let mut command = Command::new(&daemon);
+            command
+                .arg("--socket")
+                .arg(&target.socket_path)
+                .arg("--session-id")
+                .arg(&self.options.session_id)
+                .arg("--log-file")
+                .arg(&log_path)
+                .env("BLENDER_AGENT_RUNTIME_DIR", &self.runtime_root)
+                .env("BLENDER_AGENT_TOKEN", &token)
+                .stdin(Stdio::null())
+                .stdout(Stdio::null())
+                .stderr(Stdio::null());
+            if let Some(file) = log.as_ref().and_then(|f| f.try_clone().ok()) {
+                command.stderr(Stdio::from(file));
+            }
+            match command.spawn() {
+                Ok(child) => {
+                    self.spawned = Some(child);
+                    self.options.token = Some(token);
                 }
-                let token = target.token.clone().unwrap_or_else(random_token);
-                let mut command = Command::new(&daemon);
-                command
-                    .arg("--socket")
-                    .arg(&target.socket_path)
-                    .arg("--session-id")
-                    .arg(&self.options.session_id)
-                    .arg("--log-file")
-                    .arg(&log_path)
-                    .env("BLENDER_AGENT_RUNTIME_DIR", &self.runtime_root)
-                    .env("BLENDER_AGENT_TOKEN", &token)
-                    .stdin(Stdio::null())
-                    .stdout(Stdio::null())
-                    .stderr(Stdio::null());
-                if let Some(file) = log.as_ref().and_then(|f| f.try_clone().ok()) {
-                    command.stderr(Stdio::from(file));
-                }
-                match command.spawn() {
-                    Ok(child) => {
-                        self.spawned = Some(child);
-                        self.options.token = Some(token);
-                    }
-                    Err(error) => launch_errors.push(format!("{}: {error}", daemon.display())),
-                }
+                Err(error) => launch_errors.push(format!("{}: {error}", daemon.display())),
             }
         }
 
@@ -414,39 +405,39 @@ impl SessionClient {
 
         let deadline = Instant::now() + self.options.startup_timeout;
         loop {
-            if let Some(child) = self.spawned.as_mut() {
-                if let Ok(Some(status)) = child.try_wait() {
-                    if !status.success() {
-                        let tail = tail_file(&log_path);
-                        return Err(ClientError::new(
-                            CODE_DAEMON_ERROR,
-                            format!(
-                                "daemon launcher exited with status {status} for session '{}'",
-                                self.options.session_id
-                            ),
-                        )
-                        .with_hint("Inspect the daemon log, then start a session manually with 'ba daemon start'.")
-                        .with_details(json!({
-                            "session_id": self.options.session_id,
-                            "log_file": log_path,
-                            "log_tail": tail,
-                        })));
-                    }
-                }
+            if let Some(child) = self.spawned.as_mut()
+                && let Ok(Some(status)) = child.try_wait()
+                && !status.success()
+            {
+                let tail = tail_file(&log_path);
+                return Err(ClientError::new(
+                    CODE_DAEMON_ERROR,
+                    format!(
+                        "daemon launcher exited with status {status} for session '{}'",
+                        self.options.session_id
+                    ),
+                )
+                .with_hint(
+                    "Inspect the daemon log, then start a session manually with 'ba daemon start'.",
+                )
+                .with_details(json!({
+                    "session_id": self.options.session_id,
+                    "log_file": log_path,
+                    "log_tail": tail,
+                })));
             }
 
-            if let Ok(current) = resolve_session_target(&self.options, &self.runtime_root) {
-                if current.socket_path.exists() {
-                    if let Ok(conn) = BlenderClient::connect(
-                        current.socket_path.clone(),
-                        current.token.clone(),
-                        self.options.timeout,
-                    ) {
-                        self.conn = Some(conn);
-                        self.started_by_us = true;
-                        return Ok(());
-                    }
-                }
+            if let Ok(current) = resolve_session_target(&self.options, &self.runtime_root)
+                && current.socket_path.exists()
+                && let Ok(conn) = BlenderClient::connect(
+                    current.socket_path.clone(),
+                    current.token.clone(),
+                    self.options.timeout,
+                )
+            {
+                self.conn = Some(conn);
+                self.started_by_us = true;
+                return Ok(());
             }
 
             if Instant::now() >= deadline {
@@ -500,19 +491,19 @@ impl RpcClient for SessionClient {
             Some(conn) => conn.call(cmd, params),
             None => Err(ClientError::connection("daemon connection is not open")),
         };
-        if let Err(error) = &result {
-            if error.code == CODE_CONNECTION_ERROR || error.code == CODE_TIMEOUT {
-                self.conn = None;
-            }
+        if let Err(error) = &result
+            && (error.code == CODE_CONNECTION_ERROR || error.code == CODE_TIMEOUT)
+        {
+            self.conn = None;
         }
         result
     }
 
     fn close(&mut self) {
-        if self.started_by_us {
-            if let Some(conn) = self.conn.as_mut() {
-                let _ = conn.call("session.shutdown", json!({}));
-            }
+        if self.started_by_us
+            && let Some(conn) = self.conn.as_mut()
+        {
+            let _ = conn.call("session.shutdown", json!({}));
         }
         self.conn = None;
         self.stop_spawned();
@@ -647,16 +638,6 @@ fn pid_alive(pid: u32) -> bool {
     Path::new("/proc").join(pid.to_string()).exists()
 }
 
-fn find_cli_binary() -> Option<PathBuf> {
-    if let Some(path) = std::env::var_os("BLENDER_AGENT_CLI_BIN") {
-        let path = PathBuf::from(path);
-        if is_executable(&path) {
-            return Some(path);
-        }
-    }
-    find_binary("ba")
-}
-
 fn find_daemon_binary() -> Option<PathBuf> {
     if let Some(path) = std::env::var_os("BLENDER_AGENT_DAEMON_BIN") {
         let path = PathBuf::from(path);
@@ -672,11 +653,11 @@ fn find_daemon_binary() -> Option<PathBuf> {
 
 fn find_binary(name: &str) -> Option<PathBuf> {
     let mut candidates = Vec::new();
-    if let Ok(exe) = std::env::current_exe() {
-        if let Some(dir) = exe.parent() {
-            candidates.push(dir.join(name));
-            candidates.push(dir.join("deps").join(name));
-        }
+    if let Ok(exe) = std::env::current_exe()
+        && let Some(dir) = exe.parent()
+    {
+        candidates.push(dir.join(name));
+        candidates.push(dir.join("deps").join(name));
     }
     for profile in ["debug", "release"] {
         candidates.push(PathBuf::from("target").join(profile).join(name));

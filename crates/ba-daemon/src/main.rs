@@ -42,22 +42,24 @@ fn usage() {
 
 fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
-    let mut opts = ServerOptions::default();
-    opts.token = std::env::var("BLENDER_AGENT_TOKEN")
-        .ok()
-        .filter(|token| !token.is_empty());
+    let mut opts = ServerOptions {
+        token: std::env::var("BLENDER_AGENT_TOKEN")
+            .ok()
+            .filter(|token| !token.is_empty()),
+        ..ServerOptions::default()
+    };
     if let Ok(raw) = std::env::var("BLENDER_AGENT_GPU") {
         opts.gpu = parse_bool(&raw);
     }
-    if let Ok(raw) = std::env::var("BLENDER_AGENT_IDLE_SHUTDOWN_SECS") {
-        if let Ok(secs) = raw.trim().parse::<u64>() {
-            opts.idle_shutdown = Some(Duration::from_secs(secs));
-        }
+    if let Ok(raw) = std::env::var("BLENDER_AGENT_IDLE_SHUTDOWN_SECS")
+        && let Ok(secs) = raw.trim().parse::<u64>()
+    {
+        opts.idle_shutdown = Some(Duration::from_secs(secs));
     }
-    if let Ok(raw) = std::env::var("BLENDER_AGENT_CONFIG") {
-        if !raw.trim().is_empty() {
-            opts.config_path = Some(PathBuf::from(raw));
-        }
+    if let Ok(raw) = std::env::var("BLENDER_AGENT_CONFIG")
+        && !raw.trim().is_empty()
+    {
+        opts.config_path = Some(PathBuf::from(raw));
     }
 
     let mut index = 0;
@@ -83,7 +85,9 @@ fn main() {
                 opts.gpu = false;
                 index += 1;
             }
-            "--idle-shutdown" | "--idle-shutdown-secs" if index + 1 < args.len() => {
+            "--idle-shutdown" | "--idle-shutdown-secs" | "--idle-timeout"
+                if index + 1 < args.len() =>
+            {
                 match args[index + 1].trim().parse::<u64>() {
                     Ok(secs) => opts.idle_shutdown = Some(Duration::from_secs(secs)),
                     Err(_) => {
@@ -117,7 +121,7 @@ fn main() {
                 opts.config_path = Some(PathBuf::from(&args[index + 1]));
                 index += 2;
             }
-            "--warm" => {
+            "--warm" | "--prewarm" => {
                 opts.prewarm_on_start = true;
                 index += 1;
             }

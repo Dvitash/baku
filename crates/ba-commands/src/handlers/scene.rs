@@ -27,84 +27,6 @@ pub(crate) fn shim_err(e: blender_sys::ShimError) -> CommandError {
     map_shim_err(e)
 }
 
-/// Quote a Rust string as a Python string literal (JSON string literals are valid Python).
-pub(crate) fn py_lit(s: &str) -> String {
-    serde_json::to_string(s).unwrap_or_else(|_| "\"\"".to_string())
-}
-
-/// Run an embedded-Python shim snippet and return its `result` value.
-///
-/// The shim is a temporary stand-in for missing C ABI calls; see the SHIM_TODO
-/// markers in the handlers. Python is only used to touch Blender data, never to
-/// implement command semantics.
-pub(crate) fn run_py(engine: &BlenderEngine, code: &str) -> Result<Value, CommandError> {
-    let raw = engine.python_exec(code).map_err(shim_err)?;
-    let payload: Value = serde_json::from_str(&raw).map_err(|e| {
-        CommandError::new(
-            ErrorCode::InternalError,
-            format!("embedded Blender shim returned invalid JSON: {e}"),
-        )
-        .with_hint(
-            "This is an internal bridge error; re-run the command and report it if it persists.",
-        )
-    })?;
-    if payload.get("ok").and_then(Value::as_bool) != Some(true) {
-        let traceback = payload
-            .get("traceback")
-            .and_then(Value::as_str)
-            .unwrap_or("");
-        let stderr = payload.get("stderr").and_then(Value::as_str).unwrap_or("");
-        let summary = traceback
-            .lines()
-            .rev()
-            .find(|l| !l.trim().is_empty())
-            .map(str::trim)
-            .filter(|l| !l.is_empty())
-            .or_else(|| {
-                let s = stderr.trim();
-                if s.is_empty() { None } else { Some(s) }
-            })
-            .unwrap_or("Blender operation failed");
-        return Err(CommandError::new(
-            ErrorCode::BlenderError,
-            format!("Blender operation failed: {summary}"),
-        )
-        .with_hint("Inspect the object and parameters with `scene.inspect`, fix them, and retry.")
-        .with_details(json!({"traceback": traceback})));
-    }
-    let result = payload.get("result").cloned().unwrap_or(Value::Null);
-    if let Some(err) = result.get("ba_error") {
-        let code = err
-            .get("code")
-            .and_then(Value::as_str)
-            .unwrap_or("INVALID_STATE");
-        let kind = match code {
-            "NOT_FOUND" => ErrorCode::NotFound,
-            "VALIDATION_ERROR" => ErrorCode::ValidationError,
-            "INVALID_STATE" => ErrorCode::InvalidState,
-            "DRIVER_UNSAFE" => ErrorCode::DriverUnsafe,
-            _ => ErrorCode::BlenderError,
-        };
-        let mut out = CommandError::new(
-            kind,
-            err.get("message")
-                .and_then(Value::as_str)
-                .unwrap_or("Blender operation failed"),
-        );
-        if let Some(hint) = err.get("hint").and_then(Value::as_str) {
-            out = out.with_hint(hint);
-        }
-        if let Some(details) = err.get("details")
-            && !details.is_null()
-        {
-            out = out.with_details(details.clone());
-        }
-        return Err(out);
-    }
-    Ok(result)
-}
-
-/// RNA key syntax (`objects["Name"]`), escaping quotes and backslashes in the name.
 pub(crate) fn rna_key(name: &str) -> String {
     let escaped = name.replace('\\', "\\\\").replace('"', "\\\"");
     format!("objects[\"{escaped}\"]")
@@ -293,16 +215,17 @@ pub(crate) fn invert4(m: [[f64; 4]; 4]) -> Option<[[f64; 4]; 4]> {
         }
         a.swap(col, pivot);
         let d = a[col][col];
-        for c in 0..8 {
-            a[col][c] /= d;
+        for cell in &mut a[col] {
+            *cell /= d;
         }
-        for r in 0..4 {
+        let pivot_row = a[col];
+        for (r, row) in a.iter_mut().enumerate() {
             if r == col {
                 continue;
             }
-            let f = a[r][col];
-            for c in 0..8 {
-                a[r][c] -= f * a[col][c];
+            let f = row[col];
+            for (cell, &p) in row.iter_mut().zip(pivot_row.iter()) {
+                *cell -= f * p;
             }
         }
     }
@@ -364,51 +287,56 @@ pub(crate) fn set_parent_inverse(
 
 /// Compact per-object summary returned by mutating object commands.
 ///
-/// SHIM_TODO(ba_object_summary_json: int32_t ba_object_summary_json(const char *name,
-///           char **out_json))
-// TEMP_PY_ADAPTER
 pub(crate) fn object_summary(engine: &BlenderEngine, name: &str) -> Result<Value, CommandError> {
-    let code = [
-        "import bpy, json, math\n",
-        "def _jv(v):\n",
-        "    if v is None or isinstance(v, (bool, int, str)): return v\n",
-        "    if isinstance(v, float): return v if math.isfinite(v) else None\n",
-        "    if hasattr(v, 'to_dict'): return {k: _jv(x) for k, x in v.to_dict().items()}\n",
-        "    try: return [_jv(x) for x in v]\n",
-        "    except Exception: return str(v)\n",
-        "name = ", &py_lit(name), "\n",
-        "ob = bpy.data.objects.get(name)\n",
-        "if ob is None:\n",
-        "    result = {'ba_error': {'code': 'NOT_FOUND', 'message': \"Object '\" + name + \"' not found\"}}\n",
-        "else:\n",
-        "    row = {\n",
-        "        'name': ob.name,\n",
-        "        'type': ob.type,\n",
-        "        'data': ob.data.name if ob.data is not None else None,\n",
-        "        'location': [float(x) for x in ob.location],\n",
-        "        'rotation_euler': [float(x) for x in ob.rotation_euler],\n",
-        "        'rotation_mode': ob.rotation_mode,\n",
-        "        'scale': [float(x) for x in ob.scale],\n",
-        "        'parent': ob.parent.name if ob.parent is not None else None,\n",
-        "        'collections': [c.name for c in ob.users_collection],\n",
-        "        'hide_viewport': bool(ob.hide_viewport),\n",
-        "        'hide_render': bool(ob.hide_render),\n",
-        "        'custom_props': {k: _jv(ob[k]) for k in ob.keys() if not k.startswith('_')},\n",
-        "    }\n",
-        "    if ob.type == 'MESH' and ob.data is not None:\n",
-        "        mesh = ob.data\n",
-        "        row['vertices'] = len(mesh.vertices)\n",
-        "        row['edges'] = len(mesh.edges)\n",
-        "        row['polygons'] = len(mesh.polygons)\n",
-        "        row['materials'] = [m.name if m is not None else None for m in mesh.materials]\n",
-        "        row['smooth'] = all(p.use_smooth for p in mesh.polygons) if len(mesh.polygons) else False\n",
-        "    result = row\n",
-    ]
-    .concat();
-    run_py(engine, &code)
+    let raw = engine
+        .inspect_op_json("object_detail", &json!({"name": name}).to_string())
+        .map_err(shim_err)?;
+    let detail: Value = serde_json::from_str(&raw).map_err(|e| {
+        CommandError::new(
+            ErrorCode::InternalError,
+            format!("Invalid object_detail JSON: {e}"),
+        )
+    })?;
+    let tr = detail.get("transform").cloned().unwrap_or(json!({}));
+    let loc = tr
+        .get("location")
+        .cloned()
+        .unwrap_or(json!([0.0, 0.0, 0.0]));
+    let rot = tr
+        .get("rotation_euler")
+        .cloned()
+        .unwrap_or(json!([0.0, 0.0, 0.0]));
+    let sc = tr.get("scale").cloned().unwrap_or(json!([1.0, 1.0, 1.0]));
+    let mut out = json!({
+        "name": detail.get("name").cloned().unwrap_or(json!(name)),
+        "type": detail.get("type").cloned().unwrap_or(json!("EMPTY")),
+        "location": loc,
+        "rotation_euler": rot,
+        "scale": sc,
+        "rotation_mode": rna_opt(engine, &format!("{}.rotation_mode", rna_key(name))).unwrap_or(json!("XYZ")),
+        "parent": detail.get("parent").cloned().unwrap_or(Value::Null),
+        "hide_viewport": detail.get("hide_viewport").cloned().unwrap_or(json!(false)),
+        "hide_render": detail.get("hide_render").cloned().unwrap_or(json!(false)),
+        "materials": detail.get("materials").cloned().unwrap_or(json!([])),
+        "custom_props": detail.get("custom_props").cloned().unwrap_or(json!({})),
+        "collections": detail.get("collections").cloned().unwrap_or(json!(["Scene Collection"])),
+        "collection": detail
+            .get("collections")
+            .and_then(Value::as_array)
+            .and_then(|a| a.first())
+            .cloned()
+            .unwrap_or(json!("Scene Collection")),
+        "data": rna_opt(engine, &format!("{}.data", rna_key(name))).unwrap_or(Value::Null),
+    });
+    if let Some(m) = detail.get("mesh").and_then(Value::as_object) {
+        out["vertices"] = m.get("vertices").cloned().unwrap_or(json!(0));
+        out["edges"] = m.get("edges").cloned().unwrap_or(json!(0));
+        out["polygons"] = m.get("polygons").cloned().unwrap_or(json!(0));
+        out["smooth"] = m.get("smooth").cloned().unwrap_or(json!(false));
+    }
+    Ok(out)
 }
 
-/// Convert a raw summary row into the public JSON shape (rounding + rotation degrees).
 pub(crate) fn shape_object_summary(mut row: Value, primitive: Option<&str>) -> Value {
     if let Some(obj) = row.as_object_mut() {
         for key in ["location", "rotation_euler", "scale"] {
@@ -479,134 +407,6 @@ fn corners_from_json(value: &Value) -> Option<Vec<[f64; 3]>> {
 }
 
 /// Shared Python prelude: imports and data-extraction helpers (no command logic).
-const PY_PRELUDE: &str = r##"import bpy, json, math
-from mathutils import Vector
-
-def _jv(v):
-    if v is None or isinstance(v, (bool, int, str)): return v
-    if isinstance(v, float): return v if math.isfinite(v) else None
-    if hasattr(v, 'to_dict'): return {k: _jv(x) for k, x in v.to_dict().items()}
-    try: return [_jv(x) for x in v]
-    except Exception: return str(v)
-
-def _vec(v): return [float(x) for x in v]
-
-def _bbox_corners(ob, dg):
-    try:
-        ev = ob.evaluated_get(dg)
-        m = ev.matrix_world.copy()
-        cs = [Vector(c) for c in ev.bound_box]
-    except Exception:
-        m = ob.matrix_world.copy()
-        cs = [Vector(c) for c in ob.bound_box]
-    if len(cs) != 8: cs = [Vector((0.0, 0.0, 0.0))] * 8
-    return [_vec(m @ c) for c in cs]
-
-def _mods(ob, detailed):
-    out = []
-    for m in ob.modifiers:
-        row = {'name': m.name, 'type': m.type}
-        if detailed:
-            row['show_viewport'] = bool(m.show_viewport)
-            row['show_render'] = bool(m.show_render)
-        out.append(row)
-    return out
-
-def _cons(ob, detailed):
-    out = []
-    for c in ob.constraints:
-        row = {'name': c.name, 'type': c.type}
-        if detailed:
-            t = getattr(c, 'target', None)
-            row['target'] = t.name if t is not None else None
-            st = getattr(c, 'subtarget', '') or ''
-            row['subtarget'] = st or None
-            row['influence'] = float(getattr(c, 'influence', 1.0))
-            row['mute'] = bool(getattr(c, 'mute', False))
-        out.append(row)
-    return out
-
-def _custom_props(ob, detailed):
-    out = {}
-    for k in ob.keys():
-        if k.startswith('_'): continue
-        if not detailed:
-            out[k] = _jv(ob[k])
-            continue
-        entry = {'value': _jv(ob[k])}
-        try: ui = ob.id_properties_ui(k).as_dict()
-        except Exception: ui = {}
-        for f in ('min', 'max', 'soft_min', 'soft_max', 'description', 'subtype', 'step', 'precision'):
-            if ui.get(f) is not None: entry[f] = ui[f]
-        if ui.get('default') is not None: entry['default'] = _jv(ui['default'])
-        out[k] = entry
-    return out
-"##;
-
-const PY_DRIVERS_AND_FCURVES: &str = r##"
-def _drivers(ob):
-    out = []
-    sources = [(ob, 'object')]
-    data = getattr(ob, 'data', None)
-    if data is not None:
-        sources.append((data, 'data'))
-        shape_keys = getattr(data, 'shape_keys', None)
-        if shape_keys is not None:
-            sources.append((shape_keys, 'shape_keys'))
-    for id_data, source in sources:
-        ad = getattr(id_data, 'animation_data', None)
-        if ad is None: continue
-        for fcu in ad.drivers:
-            drv = fcu.driver
-            variables = []
-            for var in drv.variables:
-                targets = []
-                for target in var.targets:
-                    tid = getattr(target, 'id', None)
-                    targets.append({'id_type': getattr(target, 'id_type', None),
-                                    'id': tid.name if tid is not None else None,
-                                    'data_path': getattr(target, 'data_path', None)})
-                variables.append({'name': var.name, 'type': var.type, 'targets': targets})
-            try: simple = bool(drv.is_simple_expression)
-            except Exception: simple = False
-            try: valid = bool(drv.is_valid)
-            except Exception: valid = False
-            out.append({'source': source,
-                        'data_path': fcu.data_path or drv.data_path,
-                        'index': int(fcu.array_index),
-                        'expression': drv.expression or '',
-                        'is_simple_expression': simple,
-                        'is_valid': valid,
-                        'variables': variables})
-    return out
-
-def _fcurves(ob):
-    out = []
-    ad = getattr(ob, 'animation_data', None)
-    if not ad or not ad.action: return out
-    action = ad.action
-    fcurves = []
-    if getattr(action, 'is_action_layered', False):
-        slot = getattr(ad, 'action_slot', None)
-        for layer in action.layers:
-            for strip in layer.strips:
-                for bag in getattr(strip, 'channelbags', ()):
-                    if slot is None or bag.slot_handle == slot.handle:
-                        fcurves.extend(bag.fcurves)
-    else:
-        fcurves = list(getattr(action, 'fcurves', ()))
-    for fcu in fcurves:
-        modifiers = []
-        for m in fcu.modifiers:
-            entry = {'type': m.type, 'mute': bool(getattr(m, 'mute', False))}
-            for attr in ('frame_step', 'frame_offset', 'strength', 'scale', 'phase'):
-                if hasattr(m, attr): entry[attr] = float(getattr(m, attr))
-            modifiers.append(entry)
-        out.append({'data_path': fcu.data_path, 'index': int(fcu.array_index),
-                    'keyframe_count': len(fcu.keyframe_points), 'modifiers': modifiers})
-    return out
-"##;
-
 fn scene_samples(engine: &BlenderEngine, engine_id: &str) -> Option<i64> {
     let path = if engine_id == "CYCLES" {
         "scene.cycles.samples"
@@ -661,81 +461,42 @@ fn filter_object_rows(rows: &mut Vec<Value>, params: &Value) {
 
 /// Rich gather: scene-level facts plus one summary row per scene object.
 ///
-/// SHIM_TODO(ba_scene_inspect_json_v2: int32_t ba_scene_inspect_json_v2(char **out_json)) -
-/// replaces this data gather with a direct C++ scene walk.
-// TEMP_PY_ADAPTER
 fn gather_scene_full(engine: &BlenderEngine) -> Result<Value, CommandError> {
-    let code = [
-        PY_PRELUDE,
-        "\nscene = bpy.context.scene\n",
-        "objects = []\n",
-        "for ob in scene.objects:\n",
-        "    row = {'name': ob.name, 'type': ob.type,\n",
-        "           'location': _vec(ob.location), 'rotation_euler': _vec(ob.rotation_euler),\n",
-        "           'scale': _vec(ob.scale), 'parent': ob.parent.name if ob.parent is not None else None,\n",
-        "           'hide_render': bool(ob.hide_render),\n",
-        "           'modifiers': _mods(ob, False), 'constraints': _cons(ob, False),\n",
-        "           'materials': [s.material.name if s.material is not None else None for s in ob.material_slots],\n",
-        "           'custom_props': _custom_props(ob, False)}\n",
-        "    objects.append(row)\n",
-        "def _walk(coll, parent, out):\n",
-        "    out.append({'name': coll.name, 'parent': parent, 'objects': [o.name for o in coll.objects]})\n",
-        "    for child in coll.children: _walk(child, coll.name, out)\n",
-        "collections = []\n",
-        "_walk(scene.collection, None, collections)\n",
-        "result = {'scene_name': scene.name,\n",
-        "          'frame_current': int(scene.frame_current), 'frame_start': int(scene.frame_start),\n",
-        "          'frame_end': int(scene.frame_end), 'fps': int(scene.render.fps),\n",
-        "          'engine': scene.render.engine,\n",
-        "          'resolution': [int(scene.render.resolution_x), int(scene.render.resolution_y),\n",
-        "                          int(scene.render.resolution_percentage)],\n",
-        "          'samples': int(scene.cycles.samples) if scene.render.engine == 'CYCLES' else int(scene.eevee.taa_render_samples),\n",
-        "          'camera': scene.camera.name if scene.camera is not None else None,\n",
-        "          'world': scene.world.name if scene.world is not None else None,\n",
-        "          'collections': collections,\n",
-        "          'materials': [m.name for m in bpy.data.materials],\n",
-        "          'objects_total': len(scene.objects),\n",
-        "          'objects': objects}\n",
-    ]
-    .concat();
-    run_py(engine, &code)
+    let raw = engine
+        .inspect_op_json("scene_full", &json!({"include_bounds": false}).to_string())
+        .map_err(shim_err)?;
+    serde_json::from_str(&raw).map_err(|e| {
+        CommandError::new(
+            ErrorCode::InternalError,
+            format!("Invalid scene_full JSON: {e}"),
+        )
+    })
 }
 
-/// Bounds-only gather for the selected objects.
-///
-/// SHIM_TODO(ba_scene_bounds_json: int32_t ba_scene_bounds_json(const char *names_json,
-///           char **out_json)) - one depsgraph pass returning evaluated world bound-box
-/// corners for the named objects.
-// TEMP_PY_ADAPTER
 fn gather_scene_bounds(engine: &BlenderEngine, names: &[String]) -> Result<Value, CommandError> {
-    let names_json = json!(names).to_string();
-    let code = [
-        "import bpy, json\n",
-        "from mathutils import Vector\n",
-        "names = json.loads(",
-        &py_lit(&names_json),
-        ")\n",
-        "dg = bpy.context.evaluated_depsgraph_get()\n",
-        "out = {}\n",
-        "for name in names:\n",
-        "    ob = bpy.data.objects.get(name)\n",
-        "    if ob is None: continue\n",
-        "    try:\n",
-        "        ev = ob.evaluated_get(dg)\n",
-        "        m = ev.matrix_world.copy()\n",
-        "        cs = [Vector(c) for c in ev.bound_box]\n",
-        "    except Exception:\n",
-        "        m = ob.matrix_world.copy()\n",
-        "        cs = [Vector(c) for c in ob.bound_box]\n",
-        "    if len(cs) != 8: cs = [Vector((0.0, 0.0, 0.0))] * 8\n",
-        "    out[ob.name] = [[float(x) for x in (m @ c)] for c in cs]\n",
-        "result = out\n",
-    ]
-    .concat();
-    run_py(engine, &code)
+    let raw = engine
+        .inspect_op_json("scene_full", &json!({"include_bounds": true}).to_string())
+        .map_err(shim_err)?;
+    let full: Value = serde_json::from_str(&raw).map_err(|e| {
+        CommandError::new(
+            ErrorCode::InternalError,
+            format!("Invalid scene_full bounds JSON: {e}"),
+        )
+    })?;
+    let mut map = Map::new();
+    if let Some(objs) = full.get("objects").and_then(Value::as_array) {
+        for o in objs {
+            if let Some(n) = o.get("name").and_then(Value::as_str)
+                && (names.is_empty() || names.iter().any(|x| x == n))
+                && let Some(bb) = o.get("world_bbox")
+            {
+                map.insert(n.to_string(), bb.clone());
+            }
+        }
+    }
+    Ok(Value::Object(map))
 }
 
-/// Attach evaluated world bounding boxes to rows that already passed Rust-side filters.
 fn attach_bounds(engine: &BlenderEngine, rows: &mut [Value]) -> Result<(), CommandError> {
     let names: Vec<String> = rows
         .iter()
@@ -754,8 +515,12 @@ fn attach_bounds(engine: &BlenderEngine, rows: &mut [Value]) -> Result<(), Comma
             .and_then(Value::as_str)
             .unwrap_or("")
             .to_string();
-        if let Some(corners) = bounds.get(&name).and_then(corners_from_json) {
-            obj.insert("world_bbox".into(), bbox_payload(&corners));
+        if let Some(b) = bounds.get(&name) {
+            if b.is_object() {
+                obj.insert("world_bbox".into(), b.clone());
+            } else if let Some(corners) = corners_from_json(b) {
+                obj.insert("world_bbox".into(), bbox_payload(&corners));
+            }
         }
     }
     Ok(())
@@ -988,13 +753,27 @@ pub fn handle_object_inspect(
     let mut out = gathered?;
 
     if let Some(obj) = out.as_object_mut() {
-        let location = obj.get("location").and_then(as_vec3).unwrap_or([0.0; 3]);
-        let rotation = obj
-            .get("rotation_euler")
+        let tr = obj.get("transform").cloned().unwrap_or(Value::Null);
+        let location = obj
+            .get("location")
+            .or_else(|| tr.get("location"))
             .and_then(as_vec3)
             .unwrap_or([0.0; 3]);
-        let scale = obj.get("scale").and_then(as_vec3).unwrap_or([1.0; 3]);
-        let rotation_mode = obj.get("rotation_mode").cloned().unwrap_or(Value::Null);
+        let rotation = obj
+            .get("rotation_euler")
+            .or_else(|| tr.get("rotation_euler"))
+            .and_then(as_vec3)
+            .unwrap_or([0.0; 3]);
+        let scale = obj
+            .get("scale")
+            .or_else(|| tr.get("scale"))
+            .and_then(as_vec3)
+            .unwrap_or([1.0; 3]);
+        let rotation_mode = obj
+            .get("rotation_mode")
+            .or_else(|| tr.get("rotation_mode"))
+            .cloned()
+            .unwrap_or(json!("XYZ"));
         obj.insert(
             "transform".into(),
             json!({
@@ -1031,86 +810,73 @@ pub fn handle_object_inspect(
 
 /// Deep object facts (transform, bounds, mesh stats, custom-prop metadata, drivers, fcurves).
 ///
-/// SHIM_TODO(ba_object_inspect_json: int32_t ba_object_inspect_json(const char *name,
-///           char **out_json))
-// TEMP_PY_ADAPTER
 fn object_inspect_facts(engine: &BlenderEngine, name: &str) -> Result<Value, CommandError> {
-    let code = [
-        PY_PRELUDE,
-        PY_DRIVERS_AND_FCURVES,
-        "\nname = ", &py_lit(name), "\n",
-        "scene = bpy.context.scene\n",
-        "ob = bpy.data.objects.get(name)\n",
-        "if ob is None:\n",
-        "    result = {'ba_error': {'code': 'NOT_FOUND', 'message': \"Object '\" + name + \"' not found\"}}\n",
-        "else:\n",
-        "    dg = bpy.context.evaluated_depsgraph_get()\n",
-        "    try: dg.update()\n",
-        "    except Exception: pass\n",
-        "    try:\n",
-        "        ev = ob.evaluated_get(dg)\n",
-        "        wm = [_vec(r) for r in ev.matrix_world]\n",
-        "    except Exception:\n",
-        "        wm = [_vec(r) for r in ob.matrix_world]\n",
-        "    mesh = None\n",
-        "    if ob.type == 'MESH' and ob.data is not None:\n",
-        "        mesh = {'verts': len(ob.data.vertices), 'edges': len(ob.data.edges),\n",
-        "                'polys': len(ob.data.polygons), 'has_uv': len(ob.data.uv_layers) > 0}\n",
-        "    result = {'name': ob.name, 'type': ob.type, 'frame': int(scene.frame_current),\n",
-        "              'parent': ob.parent.name if ob.parent is not None else None,\n",
-        "              'hide_render': bool(ob.hide_render), 'hide_viewport': bool(ob.hide_viewport),\n",
-        "              'location': _vec(ob.location), 'rotation_euler': _vec(ob.rotation_euler),\n",
-        "              'rotation_mode': ob.rotation_mode, 'scale': _vec(ob.scale),\n",
-        "              'world_matrix': wm, 'world_bbox': _bbox_corners(ob, dg), 'mesh': mesh,\n",
-        "              'custom_props': _custom_props(ob, True),\n",
-        "              'modifiers': _mods(ob, True), 'constraints': _cons(ob, True),\n",
-        "              'materials': [s.material.name if s.material is not None else None for s in ob.material_slots],\n",
-        "              'drivers': _drivers(ob), 'fcurves': _fcurves(ob)}\n",
-    ]
-    .concat();
-    run_py(engine, &code)
+    let raw = engine
+        .inspect_op_json("object_detail", &json!({"name": name}).to_string())
+        .map_err(shim_err)?;
+    let mut val: Value = serde_json::from_str(&raw).map_err(|e| {
+        CommandError::new(
+            ErrorCode::InternalError,
+            format!("Invalid object_detail JSON: {e}"),
+        )
+    })?;
+    if let Ok(cp_raw) = engine.custom_props_op_json("inspect", name, "{}")
+        && let Ok(cp_val) = serde_json::from_str::<Value>(&cp_raw)
+        && let Some(obj) = val.as_object_mut()
+    {
+        obj.insert("custom_props".to_string(), cp_val);
+    }
+    Ok(val)
 }
 
-// ---------------------------------------------------------------------------
-// scene.validate (pure-Rust rules)
-// ---------------------------------------------------------------------------
-
-///
-/// SHIM_TODO(ba_scene_validate_facts_json: int32_t ba_scene_validate_facts_json(char **out_json))
-/// C++ fact gather for images, light energy, mesh element counts and render samples.
-// TEMP_PY_ADAPTER
 fn validate_facts(engine: &BlenderEngine) -> Result<Value, CommandError> {
-    let code = [
-        "import bpy, os\n",
-        "scene = bpy.context.scene\n",
-        "images = []\n",
-        "for im in bpy.data.images:\n",
-        "    if getattr(im, 'packed_file', None) is not None: continue\n",
-        "    if im.source not in {'FILE', 'MOVIE', 'SEQUENCE', 'TILED'}: continue\n",
-        "    fp = getattr(im, 'filepath', '') or ''\n",
-        "    if not fp: continue\n",
-        "    ap = os.path.abspath(bpy.path.abspath(fp))\n",
-        "    images.append({'name': im.name, 'path': ap, 'exists': os.path.isfile(ap)})\n",
-        "lights = {}\n",
-        "meshes = {}\n",
-        "for ob in scene.objects:\n",
-        "    if ob.type == 'LIGHT' and ob.data is not None:\n",
-        "        lights[ob.name] = float(getattr(ob.data, 'energy', 0.0))\n",
-        "    elif ob.type == 'MESH' and ob.data is not None:\n",
-        "        meshes[ob.name] = [len(ob.data.vertices), len(ob.data.polygons)]\n",
-        "engine = scene.render.engine\n",
-        "try:\n",
-        "    samples = int(scene.cycles.samples) if engine == 'CYCLES' else int(scene.eevee.taa_render_samples)\n",
-        "except Exception:\n",
-        "    samples = 0\n",
-        "result = {'engine': engine, 'samples': samples,\n",
-        "          'resolution': [int(scene.render.resolution_x), int(scene.render.resolution_y),\n",
-        "                          int(scene.render.resolution_percentage)],\n",
-        "          'camera': scene.camera.name if scene.camera is not None else None,\n",
-        "          'images': images, 'lights': lights, 'meshes': meshes}\n",
-    ]
-    .concat();
-    run_py(engine, &code)
+    let raw = engine
+        .inspect_op_json("validate_facts", "{}")
+        .map_err(shim_err)?;
+    let v: Value = serde_json::from_str(&raw).map_err(|e| {
+        CommandError::new(
+            ErrorCode::InternalError,
+            format!("Invalid validate_facts JSON: {e}"),
+        )
+    })?;
+    let inspect_raw = engine.scene_inspect_json().map_err(shim_err)?;
+    let inspect: Value = serde_json::from_str(&inspect_raw).unwrap_or(json!({}));
+    let mut lights = Map::new();
+    if let Some(arr) = v.get("zero_energy_lights").and_then(Value::as_array) {
+        for x in arr {
+            if let Some(n) = x.as_str() {
+                lights.insert(n.to_string(), json!(0.0));
+            }
+        }
+    }
+    let mut meshes = Map::new();
+    if let Some(arr) = v.get("empty_meshes").and_then(Value::as_array) {
+        for x in arr {
+            if let Some(n) = x.as_str() {
+                meshes.insert(n.to_string(), json!([0, 0]));
+            }
+        }
+    }
+    let mut images = Vec::new();
+    if let Some(arr) = v.get("missing_images").and_then(Value::as_array) {
+        for item in arr {
+            images.push(json!({
+                "name": item.get("name").cloned().unwrap_or(json!("")),
+                "filepath": item.get("filepath").cloned().unwrap_or(json!("")),
+                "exists": false,
+                "packed": false,
+            }));
+        }
+    }
+    Ok(json!({
+        "camera": inspect.get("camera").cloned().unwrap_or(Value::Null),
+        "lights": Value::Object(lights),
+        "meshes": Value::Object(meshes),
+        "images": images,
+        "resolution": inspect.get("resolution").cloned().unwrap_or(json!([1920, 1080, 100])),
+        "samples": v.get("samples").cloned().unwrap_or(json!(16)),
+        "engine": v.get("engine").cloned().unwrap_or(json!("BLENDER_EEVEE")),
+    }))
 }
 
 fn push_issue(

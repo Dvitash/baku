@@ -871,8 +871,11 @@ fn daemon_receives_idle_timeout_cache_env_and_prewarm_flag() {
             .copied()
     };
     assert_eq!(value_after("--session"), Some("configured"));
-    assert!(value_after("--token").is_some());
-    assert_eq!(value_after("--idle-timeout"), Some("321"));
+    assert!(
+        value_after("--token").is_none(),
+        "token must pass via env, not argv"
+    );
+    assert_eq!(value_after("--idle-shutdown"), Some("321"));
     assert!(args.contains(&"--prewarm"));
     assert_eq!(
         payload["xdg_cache_home"].as_str(),

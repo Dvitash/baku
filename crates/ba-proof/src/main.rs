@@ -26,7 +26,9 @@ unsafe extern "C" fn on_progress(
 }
 
 fn check_png_stats(path: &std::path::Path) -> (u32, u32, f32, bool) {
-    let img = image::open(path).expect("failed to decode rendered PNG").to_rgb8();
+    let img = image::open(path)
+        .expect("failed to decode rendered PNG")
+        .to_rgb8();
     let (w, h) = img.dimensions();
     let mut sum = 0.0f64;
     let mut max_l = 0.0f32;
@@ -48,7 +50,9 @@ fn main() {
         .unwrap_or_else(|_| PathBuf::from(&home).join("opt").join("blender-agent-lib"));
     let clay_path = env::var("CLAY_BLEND")
         .map(PathBuf::from)
-        .unwrap_or_else(|_| PathBuf::from(&home).join("workspace/creator-blender/blender-kit/out/clay/clay.blend"));
+        .unwrap_or_else(|_| {
+            PathBuf::from(&home).join("workspace/creator-blender/blender-kit/out/clay/clay.blend")
+        });
     let out_dir = env::var("PROOF_OUT_DIR")
         .map(PathBuf::from)
         .unwrap_or_else(|_| PathBuf::from(&home).join("workspace/blender-agent/proof_out"));
@@ -56,30 +60,36 @@ fn main() {
 
     // 1. In-process init
     let t_init = Instant::now();
-    let eng = BlenderEngine::init(lib_dir.join("libblender_agent.so"), true)
-        .expect("ba_init failed");
+    let eng =
+        BlenderEngine::init(lib_dir.join("libblender_agent.so"), true).expect("ba_init failed");
     let init_ms = t_init.elapsed().as_secs_f64() * 1000.0;
 
     let gpu_info: serde_json::Value = serde_json::from_str(&eng.gpu_info_json().unwrap()).unwrap();
 
     // 2. Open real clay.blend
     let t_open = Instant::now();
-    let obj_count = eng.file_open(&clay_path, false).expect("file_open clay.blend failed");
+    let obj_count = eng
+        .file_open(&clay_path, false)
+        .expect("file_open clay.blend failed");
     let open_ms = t_open.elapsed().as_secs_f64() * 1000.0;
 
     // 3. Measure CTRL_worker["jaw_open"] property set latency (median of 100)
-    let jaw_before = eng.custom_prop_get_f64("CTRL_worker", "jaw_open").expect("get jaw_open");
+    let jaw_before = eng
+        .custom_prop_get_f64("CTRL_worker", "jaw_open")
+        .expect("get jaw_open");
     let mut set_us = Vec::with_capacity(100);
     for i in 0..100 {
         let v = (i as f64) / 100.0;
         let t0 = Instant::now();
-        eng.custom_prop_set_f64("CTRL_worker", "jaw_open", v).expect("set jaw_open");
+        eng.custom_prop_set_f64("CTRL_worker", "jaw_open", v)
+            .expect("set jaw_open");
         set_us.push(t0.elapsed().as_secs_f64() * 1_000_000.0);
     }
     set_us.sort_by(|a, b| a.partial_cmp(b).unwrap());
     let prop_set_median_us = set_us[50];
 
-    eng.custom_prop_set_f64("CTRL_worker", "jaw_open", 0.92).unwrap();
+    eng.custom_prop_set_f64("CTRL_worker", "jaw_open", 0.92)
+        .unwrap();
     let t_dg = Instant::now();
     eng.depsgraph_update().unwrap();
     let dg_update_ms = t_dg.elapsed().as_secs_f64() * 1000.0;
@@ -94,35 +104,83 @@ fn main() {
     // 5. Render 1080p EEVEE frame (Vulkan) — 1st compile + 2nd warm
     let f1080_1 = out_dir.join("clay_1080p_1st.png");
     let r1080_1 = eng
-        .render_frame(f1080_1.to_str().unwrap(), Some("BLENDER_EEVEE"), Some(15), 1920, 1080, 12, -1)
+        .render_frame(
+            f1080_1.to_str().unwrap(),
+            Some("BLENDER_EEVEE"),
+            Some(15),
+            1920,
+            1080,
+            12,
+            -1,
+        )
         .expect("render 1080p 1st failed");
     let (w1, h1, luma1, blank1) = check_png_stats(&f1080_1);
 
     let f1080_2 = out_dir.join("clay_1080p_warm.png");
     let r1080_2 = eng
-        .render_frame(f1080_2.to_str().unwrap(), Some("BLENDER_EEVEE"), Some(17), 1920, 1080, 12, -1)
+        .render_frame(
+            f1080_2.to_str().unwrap(),
+            Some("BLENDER_EEVEE"),
+            Some(17),
+            1920,
+            1080,
+            12,
+            -1,
+        )
         .expect("render 1080p warm failed");
 
     // 6. Fast 320x180 previews: EEVEE full vs EEVEE simplify=0 vs Workbench simplify=0
     let p_full = eng
-        .render_frame(out_dir.join("prev_eevee_full.png").to_str().unwrap(), Some("BLENDER_EEVEE"), Some(15), 320, 180, 4, -1)
+        .render_frame(
+            out_dir.join("prev_eevee_full.png").to_str().unwrap(),
+            Some("BLENDER_EEVEE"),
+            Some(15),
+            320,
+            180,
+            4,
+            -1,
+        )
         .unwrap();
     let p_simp0 = eng
-        .render_frame(out_dir.join("prev_eevee_simp0.png").to_str().unwrap(), Some("BLENDER_EEVEE"), Some(15), 320, 180, 4, 0)
+        .render_frame(
+            out_dir.join("prev_eevee_simp0.png").to_str().unwrap(),
+            Some("BLENDER_EEVEE"),
+            Some(15),
+            320,
+            180,
+            4,
+            0,
+        )
         .unwrap();
     let p_wb1 = eng
-        .render_frame(out_dir.join("prev_wb_1.png").to_str().unwrap(), Some("BLENDER_WORKBENCH"), Some(15), 320, 180, 4, 0)
+        .render_frame(
+            out_dir.join("prev_wb_1.png").to_str().unwrap(),
+            Some("BLENDER_WORKBENCH"),
+            Some(15),
+            320,
+            180,
+            4,
+            0,
+        )
         .unwrap();
     let p_wb2 = eng
-        .render_frame(out_dir.join("prev_wb_2.png").to_str().unwrap(), Some("BLENDER_WORKBENCH"), Some(17), 320, 180, 4, 0)
+        .render_frame(
+            out_dir.join("prev_wb_2.png").to_str().unwrap(),
+            Some("BLENDER_WORKBENCH"),
+            Some(17),
+            320,
+            180,
+            4,
+            0,
+        )
         .unwrap();
 
     // 7. 16-frame animation range via ONE RE_RenderAnim call (frames 1..31 step 2 = 16 frames, 320x180 4spp)
     let anim_dir = out_dir.join("anim16");
     std::fs::create_dir_all(&anim_dir).unwrap();
     let progress_ticks = AtomicUsize::new(0);
-    let anim16_full = eng
-        .render_anim(
+    let anim16_full = unsafe {
+        eng.render_anim(
             anim_dir.join("f_####").to_str().unwrap(),
             Some("BLENDER_EEVEE"),
             1,
@@ -135,13 +193,14 @@ fn main() {
             Some(on_progress),
             (&progress_ticks as *const AtomicUsize) as *mut libc::c_void,
         )
-        .expect("render_anim 16 frames failed");
+    }
+    .expect("render_anim 16 frames failed");
 
     // 8. 16-frame animation at 1080p 12spp (matching clay.blend production settings!)
     let anim1080_dir = out_dir.join("anim16_1080p");
     std::fs::create_dir_all(&anim1080_dir).unwrap();
-    let anim16_1080 = eng
-        .render_anim(
+    let anim16_1080 = unsafe {
+        eng.render_anim(
             anim1080_dir.join("f_####").to_str().unwrap(),
             Some("BLENDER_EEVEE"),
             1,
@@ -154,16 +213,37 @@ fn main() {
             None,
             std::ptr::null_mut(),
         )
-        .expect("render_anim 16 frames 1080p failed");
+    }
+    .expect("render_anim 16 frames 1080p failed");
 
     // 9. Prove Cycles OptiX & CUDA in-process on RTX 5090 (tiny 320x180 8spp)
-    let optix_dev = eng.cycles_set_device("OPTIX").unwrap_or_else(|e| format!(r#"{{"err":"{}"}}"#, e));
+    let optix_dev = eng
+        .cycles_set_device("OPTIX")
+        .unwrap_or_else(|e| format!(r#"{{"err":"{}"}}"#, e));
     let f_optix = out_dir.join("clay_cycles_optix.png");
-    let r_optix = eng.render_frame(f_optix.to_str().unwrap(), Some("CYCLES"), Some(15), 320, 180, 8, -1);
+    let r_optix = eng.render_frame(
+        f_optix.to_str().unwrap(),
+        Some("CYCLES"),
+        Some(15),
+        320,
+        180,
+        8,
+        -1,
+    );
 
-    let cuda_dev = eng.cycles_set_device("CUDA").unwrap_or_else(|e| format!(r#"{{"err":"{}"}}"#, e));
+    let cuda_dev = eng
+        .cycles_set_device("CUDA")
+        .unwrap_or_else(|e| format!(r#"{{"err":"{}"}}"#, e));
     let f_cuda = out_dir.join("clay_cycles_cuda.png");
-    let r_cuda = eng.render_frame(f_cuda.to_str().unwrap(), Some("CYCLES"), Some(15), 320, 180, 8, -1);
+    let r_cuda = eng.render_frame(
+        f_cuda.to_str().unwrap(),
+        Some("CYCLES"),
+        Some(15),
+        320,
+        180,
+        8,
+        -1,
+    );
 
     // 10. Prove embedded Python agent capability (ba_python_exec)
     let py_res = eng.python_exec("import bpy; print('hello from embedded python'); result = {'objects': len(bpy.data.objects)}").unwrap();

@@ -139,10 +139,10 @@ fn run(args: &cli::Args, out: &mut impl Write) -> i32 {
     };
 
     report.blender_version = eng.version();
-    if let Ok(raw_gpu) = eng.gpu_info_json() {
-        if let Ok(parsed) = serde_json::from_str::<Value>(&raw_gpu) {
-            report.gpu = parsed;
-        }
+    if let Ok(raw_gpu) = eng.gpu_info_json()
+        && let Ok(parsed) = serde_json::from_str::<Value>(&raw_gpu)
+    {
+        report.gpu = parsed;
     }
     let gpu_ok = report
         .gpu
@@ -334,15 +334,15 @@ fn probe(scene: &'static str, metric: &'static str, gpu: bool, target: f64, repo
                     .at_most(target)
                     .with_note(note),
             );
-            if report.blender_version.is_empty() {
-                if let Some(v) = value.get("blender_version").and_then(Value::as_str) {
-                    report.blender_version = v.to_string();
-                }
+            if report.blender_version.is_empty()
+                && let Some(v) = value.get("blender_version").and_then(Value::as_str)
+            {
+                report.blender_version = v.to_string();
             }
-            if report.gpu.is_null() {
-                if let Some(g) = value.get("gpu") {
-                    report.gpu = g.clone();
-                }
+            if report.gpu.is_null()
+                && let Some(g) = value.get("gpu")
+            {
+                report.gpu = g.clone();
             }
         }
         Err(e) => report.add(Metric::skipped(
@@ -380,10 +380,10 @@ fn resolve_clay(args: &cli::Args) -> PathBuf {
     if let Some(path) = &args.clay {
         return path.clone();
     }
-    if let Ok(path) = std::env::var("CLAY_BLEND") {
-        if !path.is_empty() {
-            return PathBuf::from(path);
-        }
+    if let Ok(path) = std::env::var("CLAY_BLEND")
+        && !path.is_empty()
+    {
+        return PathBuf::from(path);
     }
     let home = std::env::var("HOME").unwrap_or_else(|_| ".".to_string());
     Path::new(&home).join("workspace/creator-blender/blender-kit/out/clay/clay.blend")

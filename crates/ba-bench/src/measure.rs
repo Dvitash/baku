@@ -701,19 +701,21 @@ fn measure_animation(
     let pattern = dir.join("f_####");
     let counter = AtomicUsize::new(0);
     let t = Instant::now();
-    let result = eng.render_anim(
-        pattern.to_str().unwrap_or("f_####"),
-        Some(EEVEE),
-        1,
-        frames * 2 - 1,
-        2,
-        PREVIEW_W,
-        PREVIEW_H,
-        PREVIEW_SAMPLES,
-        -1,
-        Some(count_progress),
-        &counter as *const AtomicUsize as *mut c_void,
-    );
+    let result = unsafe {
+        eng.render_anim(
+            pattern.to_str().unwrap_or("f_####"),
+            Some(EEVEE),
+            1,
+            frames * 2 - 1,
+            2,
+            PREVIEW_W,
+            PREVIEW_H,
+            PREVIEW_SAMPLES,
+            -1,
+            Some(count_progress),
+            &counter as *const AtomicUsize as *mut c_void,
+        )
+    };
     let wall_ms = elapsed_ms(t);
     match result {
         Ok(anim) if anim.frames_rendered > 0 => {
@@ -772,19 +774,21 @@ fn measure_contact_sheets(
             continue;
         }
         let pattern = dir.join("f_####");
-        match eng.render_anim(
-            pattern.to_str().unwrap_or("f_####"),
-            Some(engine),
-            1,
-            11,
-            2,
-            PREVIEW_W,
-            PREVIEW_H,
-            PREVIEW_SAMPLES,
-            simplify,
-            None,
-            std::ptr::null_mut(),
-        ) {
+        match unsafe {
+            eng.render_anim(
+                pattern.to_str().unwrap_or("f_####"),
+                Some(engine),
+                1,
+                11,
+                2,
+                PREVIEW_W,
+                PREVIEW_H,
+                PREVIEW_SAMPLES,
+                simplify,
+                None,
+                std::ptr::null_mut(),
+            )
+        } {
             Ok(anim) => report.add(
                 Metric::ms(scene_name, metric, round3(anim.total_ms))
                     .at_most(target)
@@ -813,19 +817,21 @@ fn measure_heavy_sequence(eng: &BlenderEngine, out_dir: &Path, report: &mut Repo
         return;
     }
     let pattern = dir.join("f_####");
-    match eng.render_anim(
-        pattern.to_str().unwrap_or("f_####"),
-        Some(EEVEE),
-        1,
-        31,
-        2,
-        1920,
-        1080,
-        12,
-        -1,
-        None,
-        std::ptr::null_mut(),
-    ) {
+    match unsafe {
+        eng.render_anim(
+            pattern.to_str().unwrap_or("f_####"),
+            Some(EEVEE),
+            1,
+            31,
+            2,
+            1920,
+            1080,
+            12,
+            -1,
+            None,
+            std::ptr::null_mut(),
+        )
+    } {
         Ok(anim) if anim.frames_rendered > 0 => report.add(
             Metric::ms(
                 "clay",
@@ -983,7 +989,7 @@ pub fn median(mut samples: Vec<f64>) -> f64 {
     }
     samples.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
     let mid = samples.len() / 2;
-    if samples.len() % 2 == 0 {
+    if samples.len().is_multiple_of(2) {
         (samples[mid - 1] + samples[mid]) / 2.0
     } else {
         samples[mid]

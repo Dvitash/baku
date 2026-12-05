@@ -190,19 +190,21 @@ pub fn run_prewarm(engine: &BlenderEngine, params: &Value) -> Result<Value, Comm
     })?;
     let pattern = dir.join("f_####").to_string_lossy().into_owned();
     let started = Instant::now();
-    let result = engine.render_anim(
-        &pattern,
-        Some(params.engine),
-        1,
-        params.frames,
-        1,
-        params.width,
-        params.height,
-        params.samples,
-        params.simplify_subdiv,
-        crate::handlers::jobs::render_progress_cb(),
-        std::ptr::null_mut(),
-    );
+    let result = unsafe {
+        engine.render_anim(
+            &pattern,
+            Some(params.engine),
+            1,
+            params.frames,
+            1,
+            params.width,
+            params.height,
+            params.samples,
+            params.simplify_subdiv,
+            crate::handlers::jobs::render_progress_cb(),
+            std::ptr::null_mut(),
+        )
+    };
     let total_ms = started.elapsed().as_secs_f64() * 1000.0;
     let _ = std::fs::remove_dir_all(&dir);
 

@@ -102,9 +102,16 @@ fn generated_markdown_is_deterministic_and_covers_registry() {
     }
     let count = registry.all().len();
     assert!(first.contains(&format!("covers **{count} ")));
-    let category = registry.all()[0].category.clone();
+    let by_cat = registry.by_category();
+    let (category, specs) = by_cat.iter().next().unwrap();
+    let cat_count = specs.len();
+    let noun = if cat_count == 1 {
+        "command"
+    } else {
+        "commands"
+    };
     assert!(
-        first.contains(&format!("## {category} ({count} commands)")),
+        first.contains(&format!("## {category} ({cat_count} {noun})")),
         "category heading carries its command count"
     );
     assert!(!first.contains("NaN"));

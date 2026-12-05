@@ -138,6 +138,7 @@ fn config_json_roundtrip_defaults_and_env_overrides() {
     let path = dir.join("nested").join("config.json");
 
     let custom = BaConfig {
+        gpu: false,
         default_engine: "CYCLES".into(),
         cycles_device: "CUDA".into(),
         pool_size: 4,
@@ -252,7 +253,7 @@ fn config_json_roundtrip_defaults_and_env_overrides() {
         matches!(err, ConfigError::InvalidEnv { var, .. } if var == "BLENDER_AGENT_PREWARM_SHADERS")
     );
 
-    assert_eq!(ENV_OVERRIDES.len(), 11);
+    assert_eq!(ENV_OVERRIDES.len(), 12);
     assert!(BaConfig::config_path().ends_with("config.json"));
 
     let _ = fs::remove_dir_all(&dir);

@@ -93,7 +93,14 @@ pub fn specs() -> Vec<CommandSpec> {
                 "type": "object",
                 "properties": {
                     "workers": {"type": "integer", "minimum": 1, "maximum": 64, "description": "Prewarm only the first N workers (default: all idle workers)."},
-                    "timeout_s": {"type": "number", "minimum": 1, "maximum": 3600, "default": 120, "description": "Maximum seconds to wait for prewarming."}
+                    "timeout_s": {"type": "number", "minimum": 1, "maximum": 3600, "default": 120, "description": "Maximum seconds to wait for prewarming."},
+                    "mode": {"type": "string", "enum": ["workbench", "eevee_fast", "eevee_full"], "description": "Prewarm render mode."},
+                    "preview_mode": {"type": "string", "enum": ["workbench", "eevee_fast", "eevee_full"], "description": "Alias for mode."},
+                    "frames": {"type": "integer", "minimum": 1, "maximum": 64, "description": "Tiny prewarm frame count (default 1)."},
+                    "width": {"type": "integer", "minimum": 16, "maximum": 1024, "description": "Prewarm width in pixels."},
+                    "height": {"type": "integer", "minimum": 16, "maximum": 1024, "description": "Prewarm height in pixels."},
+                    "samples": {"type": "integer", "minimum": 1, "maximum": 64, "description": "Prewarm sample count."},
+                    "force": {"type": "boolean", "description": "Force re-prewarm even if already warmed."}
                 },
                 "additionalProperties": false
             }),

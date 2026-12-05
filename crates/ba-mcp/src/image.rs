@@ -22,26 +22,35 @@ pub fn image_content(result: &Value) -> Option<Value> {
     let object = result.as_object()?;
 
     for field in BASE64_FIELDS {
-        if let Some(text) = object.get(*field).and_then(Value::as_str) {
-            if let Some(content) = from_base64(text) {
-                return Some(content);
-            }
+        if let Some(text) = object.get(*field).and_then(Value::as_str)
+            && let Some(content) = from_base64(text)
+        {
+            return Some(content);
         }
     }
 
+    if let Some(text) = object
+        .get("inline_thumbnail")
+        .and_then(|v| v.get("base64"))
+        .and_then(Value::as_str)
+        && let Some(content) = from_base64(text)
+    {
+        return Some(content);
+    }
+
     for field in PATH_FIELDS {
-        if let Some(path) = object.get(*field).and_then(Value::as_str) {
-            if let Some(content) = from_path(path) {
-                return Some(content);
-            }
+        if let Some(path) = object.get(*field).and_then(Value::as_str)
+            && let Some(content) = from_path(path)
+        {
+            return Some(content);
         }
     }
 
     for field in STRING_FIELDS {
-        if let Some(text) = object.get(*field).and_then(Value::as_str) {
-            if let Some(content) = from_path(text).or_else(|| from_base64(text)) {
-                return Some(content);
-            }
+        if let Some(text) = object.get(*field).and_then(Value::as_str)
+            && let Some(content) = from_path(text).or_else(|| from_base64(text))
+        {
+            return Some(content);
         }
     }
 
@@ -100,10 +109,10 @@ pub fn sniff_mime(bytes: &[u8]) -> Option<&'static str> {
 }
 
 fn expand_home(path: &str) -> PathBuf {
-    if let Some(rest) = path.strip_prefix("~/") {
-        if let Some(home) = std::env::var_os("HOME") {
-            return Path::new(&home).join(rest);
-        }
+    if let Some(rest) = path.strip_prefix("~/")
+        && let Some(home) = std::env::var_os("HOME")
+    {
+        return Path::new(&home).join(rest);
     }
     PathBuf::from(path)
 }

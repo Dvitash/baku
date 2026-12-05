@@ -46,30 +46,35 @@ fn node_schema() -> Value {
     })
 }
 
-fn link_schema() -> Value {
+fn endpoint_schema(role: &str) -> Value {
     json!({
-        "type": "object",
-        "properties": {
-            "from": {
+        "anyOf": [
+            {"type": "string", "minLength": 3, "description": format!("{role} endpoint as 'Node.Socket'.")},
+            {"type": "array", "minItems": 2, "maxItems": 2, "items": [{"type": "string"}, {"type": ["string", "integer"]}]},
+            {
                 "type": "object",
                 "properties": {
-                    "node": {"type": "string", "minLength": 1, "description": "Source node id or name."},
-                    "socket": {"type": "string", "minLength": 1, "description": "Source output socket name or identifier."}
-                },
-                "required": ["node", "socket"],
-                "additionalProperties": false
-            },
-            "to": {
-                "type": "object",
-                "properties": {
-                    "node": {"type": "string", "minLength": 1, "description": "Destination node id or name."},
-                    "socket": {"type": "string", "minLength": 1, "description": "Destination input socket name or identifier."}
+                    "node": {"type": "string", "minLength": 1},
+                    "socket": {"type": ["string", "integer"]}
                 },
                 "required": ["node", "socket"],
                 "additionalProperties": false
             }
+        ]
+    })
+}
+
+fn link_schema() -> Value {
+    json!({
+        "type": "object",
+        "properties": {
+            "from": endpoint_schema("Source"),
+            "to": endpoint_schema("Destination"),
+            "from_node": {"type": "string", "minLength": 1},
+            "from_socket": {"type": ["string", "integer"]},
+            "to_node": {"type": "string", "minLength": 1},
+            "to_socket": {"type": ["string", "integer"]}
         },
-        "required": ["from", "to"],
         "additionalProperties": false
     })
 }
@@ -87,14 +92,18 @@ pub fn specs() -> Vec<CommandSpec> {
             params_schema: json!({
                 "type": "object",
                 "properties": {
-                    "enabled": {
-                        "type": "boolean",
-                        "description": "Run the compositor after rendering (scene.render.use_compositing)."
-                    },
-                    "use_nodes": {
-                        "type": "boolean",
-                        "description": "Ensure scene.use_nodes is on; creates an empty compositor node tree when missing. Implied true when enabled=true."
-                    }
+                    "enabled": {"type": "boolean", "description": "Run the compositor after rendering (scene.render.use_compositing)."},
+                    "use_compositing": {"type": "boolean", "description": "Alias for enabled."},
+                    "use_nodes": {"type": "boolean", "description": "Legacy alias for create."},
+                    "film_transparent": {"type": "boolean", "description": "Enable transparent background (film_transparent)."},
+                    "use_transparent_film": {"type": "boolean", "description": "Alias for film_transparent."},
+                    "device": {"type": "string", "enum": ["CPU", "GPU"], "description": "Compositor execution device (CPU or GPU)."},
+                    "compositor_device": {"type": "string", "enum": ["CPU", "GPU"], "description": "Alias for device."},
+                    "precision": {"type": "string", "enum": ["AUTO", "FULL"], "description": "Compositor precision (AUTO or FULL)."},
+                    "compositor_precision": {"type": "string", "enum": ["AUTO", "FULL"], "description": "Alias for precision."},
+                    "node_group": {"type": "string", "minLength": 1, "description": "Compositor node-group name to bind to the scene."},
+                    "group_name": {"type": "string", "minLength": 1, "description": "Alias for node_group."},
+                    "create": {"type": "boolean", "default": true, "description": "Create the compositor node group if missing."}
                 },
                 "additionalProperties": false
             }),
@@ -134,6 +143,9 @@ pub fn specs() -> Vec<CommandSpec> {
             params_schema: json!({
                 "type": "object",
                 "properties": {
+                    "target": {"type": "string", "minLength": 1, "description": "Compositor node-group name (defaults to the active scene compositor group)."},
+                    "group_name": {"type": "string", "minLength": 1, "description": "Alias for target."},
+                    "enabled": {"type": "boolean", "description": "Optionally enable/disable compositing when applying."},
                     "mode": {
                         "type": "string",
                         "enum": ["replace", "patch"],
@@ -149,6 +161,10 @@ pub fn specs() -> Vec<CommandSpec> {
                         "type": "array",
                         "items": link_schema(),
                         "description": "Socket connections to create; endpoints reference node ids, names or existing nodes."
+                    },
+                    "interface": {
+                        "type": "array",
+                        "description": "Optional compositor node-group interface sockets."
                     }
                 },
                 "additionalProperties": false

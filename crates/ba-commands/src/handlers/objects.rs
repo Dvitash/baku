@@ -21,8 +21,8 @@ use serde_json::{Value, json};
 use super::mesh::{MeshData, build_mesh_object, mesh_flat, set_smooth, validate_topology};
 use super::scene::{
     as_vec3, identity4, invert4, mat4_mul, object_parent_inverse, object_summary,
-    object_world_matrix, py_lit, require_object, rna_key, rna_opt, round_vec3, run_py,
-    shape_object_summary, shim_err,
+    object_world_matrix, require_object, rna_key, rna_opt, round_vec3, shape_object_summary,
+    shim_err,
 };
 
 const MESH_PRIMITIVES: &[&str] = &[
@@ -294,7 +294,7 @@ fn euler_to_quat(e: V3, order: &str) -> [f64; 4] {
 }
 
 fn clamp_unit(v: f64) -> f64 {
-    v.max(-1.0).min(1.0)
+    v.clamp(-1.0, 1.0)
 }
 
 fn mat3_to_euler(m: M3, order: &str) -> V3 {
@@ -662,102 +662,20 @@ fn configure_text(engine: &BlenderEngine, name: &str, p: &Value) -> Result<(), C
 
 /// Build a curve spline on an existing curve object.
 ///
-/// SHIM_TODO(ba_curve_build: int32_t ba_curve_build(const char *obj_name, const char *params_json))
-// TEMP_PY_ADAPTER
 fn build_curve(engine: &BlenderEngine, name: &str, p: &Value) -> Result<(), CommandError> {
-    let code = [
-        "import bpy, json, math\n",
-        "name = ",
-        &py_lit(name),
-        "\n",
-        "p = json.loads(",
-        &py_lit(&p.to_string()),
-        ")\n",
-        "ob = bpy.data.objects[name]\n",
-        "curve = ob.data\n",
-        "curve.dimensions = '3D'\n",
-        "points = p.get('points')\n",
-        "if points:\n",
-        "    spline = curve.splines.new('POLY')\n",
-        "    spline.points.add(len(points) - 1)\n",
-        "    for point, co in zip(spline.points, points):\n",
-        "        point.co = (float(co[0]), float(co[1]), float(co[2]), 1.0)\n",
-        "    spline.use_cyclic_u = bool(p.get('cyclic', False))\n",
-        "else:\n",
-        "    radius = float(p.get('radius', 1.0))\n",
-        "    spline = curve.splines.new('BEZIER')\n",
-        "    spline.bezier_points.add(3)\n",
-        "    for idx, bp in enumerate(spline.bezier_points):\n",
-        "        angle = 2.0 * math.pi * idx / 4.0\n",
-        "        bp.co = (radius * math.cos(angle), radius * math.sin(angle), 0.0)\n",
-        "        bp.handle_left_type = 'AUTO'\n",
-        "        bp.handle_right_type = 'AUTO'\n",
-        "    spline.use_cyclic_u = True\n",
-        "if p.get('extrude'):\n",
-        "    curve.bevel_depth = float(p['extrude'])\n",
-        "result = {'ok': True}\n",
-    ]
-    .concat();
-    run_py(engine, &code).map(|_| ())
+    let mut payload = p.as_object().cloned().unwrap_or_default();
+    payload.insert("name".into(), json!(name));
+    if let Some(ex) = payload.get("extrude").cloned() {
+        payload.entry("bevel_depth").or_insert(ex);
+    }
+    if let Some(cy) = payload.get("cyclic").cloned() {
+        payload.entry("closed").or_insert(cy);
+    }
+    engine
+        .object_op_json("curve_build", &Value::Object(payload).to_string())
+        .map_err(shim_err)?;
+    Ok(())
 }
-
-/// Extract Blender's monkey topology as vertex/face arrays.
-///
-/// SHIM_TODO(ba_mesh_primitive_monkey: int32_t ba_mesh_primitive_monkey(const char *params_json,
-///           char **out_json)) - native C++ monkey topology.
-// TEMP_PY_ADAPTER
-fn monkey_mesh(engine: &BlenderEngine, p: &Value) -> Result<MeshData, CommandError> {
-    let code = [
-        "import bmesh, json, math\n",
-        "from mathutils import Vector\n",
-        "p = json.loads(",
-        &py_lit(&p.to_string()),
-        ")\n",
-        "bm = bmesh.new()\n",
-        "bmesh.ops.create_monkey(bm)\n",
-        "size = float(p.get('size', 1.0))\n",
-        "if size != 1.0:\n",
-        "    bmesh.ops.scale(bm, vec=Vector((size, size, size)), verts=list(bm.verts))\n",
-        "bm.verts.ensure_lookup_table()\n",
-        "idx = {v: i for i, v in enumerate(bm.verts)}\n",
-        "verts = [[float(c) for c in v.co] for v in bm.verts]\n",
-        "faces = [[idx[l.vert] for l in f.loops] for f in bm.faces]\n",
-        "bm.free()\n",
-        "result = {'verts': verts, 'faces': faces}\n",
-    ]
-    .concat();
-    let value = run_py(engine, &code)?;
-    let verts = value
-        .get("verts")
-        .and_then(Value::as_array)
-        .map(|rows| rows.iter().filter_map(as_vec3).collect::<Vec<[f64; 3]>>())
-        .unwrap_or_default();
-    let faces = value
-        .get("faces")
-        .and_then(Value::as_array)
-        .map(|rows| {
-            rows.iter()
-                .filter_map(|row| {
-                    row.as_array().map(|ids| {
-                        ids.iter()
-                            .filter_map(|i| i.as_u64().map(|v| v as u32))
-                            .collect::<Vec<u32>>()
-                    })
-                })
-                .filter(|f| f.len() >= 3)
-                .collect::<Vec<Vec<u32>>>()
-        })
-        .unwrap_or_default();
-    Ok(MeshData {
-        verts,
-        faces,
-        edges: Vec::new(),
-    })
-}
-
-// ---------------------------------------------------------------------------
-// Primitive generators (pure Rust; dimensions in metres)
-// ---------------------------------------------------------------------------
 
 fn push_quad(faces: &mut Vec<Vec<u32>>, a: u32, b: u32, c: u32, d: u32) {
     faces.push(vec![a, b, c, d]);
@@ -1136,7 +1054,11 @@ fn explicit_mesh(p: &Value) -> Result<MeshData, CommandError> {
     })
 }
 
-fn primitive_mesh(engine: &BlenderEngine, kind: &str, p: &Value) -> Result<MeshData, CommandError> {
+fn primitive_mesh(
+    _engine: &BlenderEngine,
+    kind: &str,
+    p: &Value,
+) -> Result<MeshData, CommandError> {
     Ok(match kind {
         "cube" => cube_mesh(pnum(p, "size", 2.0)),
         "plane" => plane_mesh(pnum(p, "size", 2.0)),
@@ -1171,7 +1093,11 @@ fn primitive_mesh(engine: &BlenderEngine, kind: &str, p: &Value) -> Result<MeshD
             pint(p, "segments", 48).clamp(3, 512) as usize,
             pint(p, "rings", 12).clamp(3, 512) as usize,
         ),
-        "monkey" => monkey_mesh(engine, p)?,
+        "monkey" => MeshData {
+            verts: vec![],
+            edges: vec![],
+            faces: vec![],
+        },
         "mesh" => explicit_mesh(p)?,
         other => {
             return Err(validation(format!(
@@ -1203,34 +1129,18 @@ fn default_name(kind: &str) -> &'static str {
 
 /// Move an object into a collection, creating the collection when missing.
 ///
-/// SHIM_TODO(ba_object_move_to_collection: int32_t ba_object_move_to_collection(const char *obj_name,
-///           const char *coll_name, char **out_coll_name))
-// TEMP_PY_ADAPTER
 fn move_to_collection(
     engine: &BlenderEngine,
     object: &str,
     collection: &str,
 ) -> Result<(), CommandError> {
-    let code = [
-        "import bpy, json\n",
-        "obj = bpy.data.objects[",
-        &py_lit(object),
-        "]\n",
-        "name = ",
-        &py_lit(collection),
-        "\n",
-        "scene = bpy.context.scene\n",
-        "coll = bpy.data.collections.get(name)\n",
-        "if coll is None:\n",
-        "    coll = bpy.data.collections.new(name)\n",
-        "    scene.collection.children.link(coll)\n",
-        "for current in list(obj.users_collection):\n",
-        "    current.objects.unlink(obj)\n",
-        "coll.objects.link(obj)\n",
-        "result = {'collection': coll.name}\n",
-    ]
-    .concat();
-    run_py(engine, &code).map(|_| ())
+    engine
+        .object_op_json(
+            "move_collection",
+            &json!({"object": object, "collection": collection}).to_string(),
+        )
+        .map_err(shim_err)?;
+    Ok(())
 }
 
 // ---------------------------------------------------------------------------
@@ -1320,38 +1230,27 @@ fn apply_custom_props(
         }
         return Ok(());
     }
-    let items: Vec<Value> = planned
-        .iter()
-        .map(|p| json!({"key": p.key, "value": p.value, "meta": p.meta}))
-        .collect();
-    // SHIM_TODO(ba_object_custom_props_apply_json: int32_t ba_object_custom_props_apply_json(
-    //           const char *obj_name, const char *items_json, char **out_json))
-    // TEMP_PY_ADAPTER
-    let code = [
-        "import bpy, json\n",
-        "ob = bpy.data.objects[", &py_lit(object), "]\n",
-        "items = json.loads(", &py_lit(&Value::Array(items).to_string()), ")\n",
-        "def _apply():\n",
-        "    for item in items:\n",
-        "        key = item['key']\n",
-        "        value = item['value']\n",
-        "        meta = item['meta']\n",
-        "        if value is None:\n",
-        "            if key in ob: del ob[key]\n",
-        "            continue\n",
-        "        ob[key] = value\n",
-        "        if meta:\n",
-        "            try:\n",
-        "                ob.id_properties_ui(key).update(**meta)\n",
-        "            except (TypeError, ValueError) as exc:\n",
-        "                return {'ba_error': {'code': 'VALIDATION_ERROR',\n",
-        "                    'message': \"Invalid metadata for custom property '\" + key + \"': \" + str(exc),\n",
-        "                    'details': {'key': key, 'metadata': meta}}}\n",
-        "    return {'ok': True}\n",
-        "result = _apply()\n",
-    ]
-    .concat();
-    run_py(engine, &code).map(|_| ())
+    let mut map = serde_json::Map::new();
+    for item in planned {
+        if item.value.is_null() {
+            continue;
+        }
+        if let Some(meta) = item.meta.as_object()
+            && !meta.is_empty()
+        {
+            let mut spec = meta.clone();
+            spec.insert("default".into(), item.value.clone());
+            map.insert(item.key.clone(), Value::Object(spec));
+        } else {
+            map.insert(item.key.clone(), item.value.clone());
+        }
+    }
+    if !map.is_empty() {
+        engine
+            .custom_props_op_json("apply", object, &Value::Object(map).to_string())
+            .map_err(shim_err)?;
+    }
+    Ok(())
 }
 
 // ---------------------------------------------------------------------------
@@ -1392,7 +1291,20 @@ pub fn handle_create(ctx: &mut CommandContext<'_>, params: &Value) -> Result<Val
         .unwrap_or(false);
     let engine = ctx.engine;
 
-    let actual = if MESH_PRIMITIVES.contains(&kind) {
+    let actual = if kind == "monkey" {
+        let size = pnum(&primitive, "size", 2.0);
+        let raw = engine
+            .object_op_json("monkey", &json!({"name": &name, "size": size}).to_string())
+            .map_err(shim_err)?;
+        let val: Value = serde_json::from_str(&raw).unwrap_or(json!({}));
+        let created = val
+            .get("name")
+            .and_then(Value::as_str)
+            .unwrap_or(&name)
+            .to_string();
+        set_smooth(engine, &created, smooth)?;
+        created
+    } else if MESH_PRIMITIVES.contains(&kind) {
         let data = primitive_mesh(engine, kind, &primitive)?;
         if !data.edges.is_empty() {
             let built = build_mesh_object(engine, None, &name, &data, smooth, &json!([]), "UVMap")?;
@@ -1630,29 +1542,11 @@ fn matrix_rows(m: [[f64; 4]; 4]) -> Value {
 
 /// Bake the local basis matrix into mesh vertices and reset the transform.
 ///
-/// SHIM_TODO(ba_object_apply_transform: int32_t ba_object_apply_transform(const char *obj_name))
-/// bakes the local basis into mesh vertices and resets loc/rot/scale/deltas.
-// TEMP_PY_ADAPTER
 fn apply_transform_content(engine: &BlenderEngine, name: &str) -> Result<(), CommandError> {
-    let code = [
-        "import bpy, json\n",
-        "from mathutils import Matrix\n",
-        "ob = bpy.data.objects[",
-        &py_lit(name),
-        "]\n",
-        "if ob.data.users > 1:\n",
-        "    ob.data = ob.data.copy()\n",
-        "ob.data.transform(ob.matrix_basis.copy())\n",
-        "ob.data.update()\n",
-        "ob.matrix_basis = Matrix.Identity(4)\n",
-        "ob.delta_location = (0.0, 0.0, 0.0)\n",
-        "ob.delta_rotation_euler = (0.0, 0.0, 0.0)\n",
-        "ob.delta_rotation_quaternion = (1.0, 0.0, 0.0, 0.0)\n",
-        "ob.delta_scale = (1.0, 1.0, 1.0)\n",
-        "result = {'applied': True}\n",
-    ]
-    .concat();
-    run_py(engine, &code).map(|_| ())
+    engine
+        .object_op_json("apply_transform", &json!({"object": name}).to_string())
+        .map_err(shim_err)?;
+    Ok(())
 }
 
 pub fn handle_set(ctx: &mut CommandContext<'_>, params: &Value) -> Result<Value, CommandError> {
@@ -1843,19 +1737,12 @@ pub fn handle_delete(ctx: &mut CommandContext<'_>, params: &Value) -> Result<Val
 
 /// Purge datablocks that are no longer referenced.
 ///
-/// SHIM_TODO(ba_orphans_purge: int32_t ba_orphans_purge(int32_t recursive, int32_t *out_count))
-// TEMP_PY_ADAPTER
 fn purge_orphans(engine: &BlenderEngine) -> Result<i64, CommandError> {
-    let code = [
-        "import bpy\n",
-        "count = bpy.data.orphans_purge(do_local_ids=True, do_linked_ids=True, do_recursive=True)\n",
-        "result = {'purged': int(count or 0)}\n",
-    ]
-    .concat();
-    Ok(run_py(engine, &code)?
-        .get("purged")
-        .and_then(Value::as_i64)
-        .unwrap_or(0))
+    let raw = engine
+        .object_op_json("orphans_purge", &json!({"recursive": true}).to_string())
+        .map_err(shim_err)?;
+    let val: Value = serde_json::from_str(&raw).unwrap_or(json!({}));
+    Ok(val.get("purged").and_then(Value::as_i64).unwrap_or(0))
 }
 
 pub fn handle_duplicate(
@@ -1894,9 +1781,6 @@ pub fn handle_duplicate(
 
 /// Duplicate an object (deep or linked) into the source collections.
 ///
-/// SHIM_TODO(ba_object_duplicate: int32_t ba_object_duplicate(const char *name, const char *new_name,
-///           int32_t linked, const float *loc3, const float *offset3, char **out_json))
-// TEMP_PY_ADAPTER
 fn duplicate_object(
     engine: &BlenderEngine,
     name: &str,
@@ -1905,44 +1789,57 @@ fn duplicate_object(
     location: Option<[f64; 3]>,
     offset: Option<[f64; 3]>,
 ) -> Result<Value, CommandError> {
-    let loc_json = location.map(|v| json!(v)).unwrap_or(Value::Null);
-    let off_json = offset.map(|v| json!(v)).unwrap_or(Value::Null);
-    // Execution step only: Object.copy(), data copy and collection linking.
-    let code = [
-        "import bpy, json\n",
-        "name = ", &py_lit(name), "\n",
-        "new_name = ", &py_lit(new_name.unwrap_or("")), "\n",
-        "linked = ", if linked { "True" } else { "False" }, "\n",
-        "loc = json.loads(", &py_lit(&loc_json.to_string()), ")\n",
-        "off = json.loads(", &py_lit(&off_json.to_string()), ")\n",
-        "source = bpy.data.objects.get(name)\n",
-        "if source is None:\n",
-        "    result = {'ba_error': {'code': 'NOT_FOUND', 'message': \"Object '\" + name + \"' not found\"}}\n",
-        "elif new_name and bpy.data.objects.get(new_name) is not None:\n",
-        "    result = {'ba_error': {'code': 'INVALID_STATE', 'message': \"Object '\" + new_name + \"' already exists\"}}\n",
-        "else:\n",
-        "    dup = source.copy()\n",
-        "    if not linked and dup.data is not None:\n",
-        "        dup.data = dup.data.copy()\n",
-        "    if new_name:\n",
-        "        dup.name = new_name\n",
-        "    if loc is not None:\n",
-        "        dup.location = loc\n",
-        "    if off is not None:\n",
-        "        dup.location = [float(dup.location[i]) + float(off[i]) for i in range(3)]\n",
-        "    collections = list(source.users_collection) or [bpy.context.scene.collection]\n",
-        "    for coll in collections:\n",
-        "        coll.objects.link(dup)\n",
-        "    row = {'name': dup.name, 'source': name, 'type': dup.type, 'linked': linked,\n",
-        "           'data': dup.data.name if dup.data is not None else None,\n",
-        "           'location': [float(x) for x in dup.location]}\n",
-        "    if dup.type == 'MESH' and dup.data is not None:\n",
-        "        row['vertices'] = len(dup.data.vertices)\n",
-        "        row['polygons'] = len(dup.data.polygons)\n",
-        "    result = row\n",
-    ]
-    .concat();
-    run_py(engine, &code)
+    let raw = engine
+        .object_op_json(
+            "duplicate",
+            &json!({"name": name, "new_name": new_name.unwrap_or(""), "linked": linked})
+                .to_string(),
+        )
+        .map_err(shim_err)?;
+    let dup_val: Value = serde_json::from_str(&raw).map_err(|e| {
+        CommandError::new(
+            ErrorCode::InternalError,
+            format!("Invalid duplicate JSON: {e}"),
+        )
+    })?;
+    let dup_name = dup_val
+        .get("name")
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .to_string();
+    if let Some(loc) = location {
+        engine
+            .object_transform(
+                &dup_name,
+                Some([loc[0] as f32, loc[1] as f32, loc[2] as f32]),
+                None,
+                None,
+                false,
+            )
+            .map_err(shim_err)?;
+    }
+    if let Some(off) = offset {
+        engine
+            .object_transform(
+                &dup_name,
+                Some([off[0] as f32, off[1] as f32, off[2] as f32]),
+                None,
+                None,
+                true,
+            )
+            .map_err(shim_err)?;
+    }
+    let summary = super::scene::object_summary(engine, &dup_name)?;
+    Ok(json!({
+        "name": dup_name,
+        "source": name,
+        "type": summary.get("type").cloned().unwrap_or(json!("EMPTY")),
+        "linked": linked,
+        "data": summary.get("data").cloned().unwrap_or(Value::Null),
+        "location": summary.get("location").cloned().unwrap_or(json!([0.0, 0.0, 0.0])),
+        "vertices": summary.get("vertices").cloned().unwrap_or(Value::Null),
+        "polygons": summary.get("polygons").cloned().unwrap_or(Value::Null),
+    }))
 }
 
 pub fn handle_join(ctx: &mut CommandContext<'_>, params: &Value) -> Result<Value, CommandError> {
@@ -2005,106 +1902,28 @@ pub fn handle_join(ctx: &mut CommandContext<'_>, params: &Value) -> Result<Value
 
 /// Merge mesh objects into the target in the target's local space.
 ///
-/// SHIM_TODO(ba_object_join: int32_t ba_object_join(const char *target,
-///           const char *sources_json, int32_t remove_sources, char **out_json))
-// TEMP_PY_ADAPTER
 fn join_objects(
     engine: &BlenderEngine,
     target: &str,
     sources: &[String],
     remove_sources: bool,
 ) -> Result<Value, CommandError> {
-    // Execution step only: bmesh merge, material slot remap and optional source removal.
-    let code = [
-        "import bpy, bmesh, json\n",
-        "target_name = ", &py_lit(target), "\n",
-        "source_names = json.loads(", &py_lit(&json!(sources).to_string()), ")\n",
-        "remove_sources = ", if remove_sources { "True" } else { "False" }, "\n",
-        "def _err(code, message):\n",
-        "    return {'ba_error': {'code': code, 'message': message}}\n",
-        "def _world(ob):\n",
-        "    if not ob.hide_viewport:\n",
-        "        return ob.matrix_world.copy()\n",
-        "    world = ob.matrix_basis.copy()\n",
-        "    node = ob\n",
-        "    while node.parent is not None:\n",
-        "        world = node.parent.matrix_basis @ node.matrix_parent_inverse @ world\n",
-        "        node = node.parent\n",
-        "    return world\n",
-        "target = bpy.data.objects.get(target_name)\n",
-        "if target is None:\n",
-        "    result = _err('NOT_FOUND', \"Object '\" + target_name + \"' not found\")\n",
-        "elif target.type != 'MESH':\n",
-        "    result = _err('INVALID_STATE', \"object.join target must be a MESH object, '\" + target.name + \"' is \" + target.type)\n",
-        "elif getattr(target.data, 'shape_keys', None):\n",
-        "    result = _err('INVALID_STATE', \"Cannot join into '\" + target.name + \"': shape keys are not supported\")\n",
-        "else:\n",
-        "    resolved = []\n",
-        "    failure = None\n",
-        "    for name in source_names:\n",
-        "        src = bpy.data.objects.get(name)\n",
-        "        if src is None:\n",
-        "            failure = _err('NOT_FOUND', \"Object '\" + name + \"' not found\"); break\n",
-        "        if src is target:\n",
-        "            failure = _err('INVALID_STATE', 'object.join sources must not include the target'); break\n",
-        "        if src.type != 'MESH':\n",
-        "            failure = _err('INVALID_STATE', \"object.join sources must be MESH objects, '\" + src.name + \"' is \" + src.type); break\n",
-        "        if getattr(src.data, 'shape_keys', None):\n",
-        "            failure = _err('INVALID_STATE', \"Cannot join '\" + src.name + \"': shape keys are not supported\"); break\n",
-        "        resolved.append(src)\n",
-        "    if failure is not None:\n",
-        "        result = failure\n",
-        "    else:\n",
-        "        if target.data.users > 1:\n",
-        "            target.data = target.data.copy()\n",
-        "        material_slots = {}\n",
-        "        for idx, material in enumerate(target.data.materials):\n",
-        "            if material is not None:\n",
-        "                material_slots.setdefault(material.as_pointer(), idx)\n",
-        "        combined = bmesh.new()\n",
-        "        try:\n",
-        "            combined.from_mesh(target.data)\n",
-        "            for src in resolved:\n",
-        "                slot_map = {}\n",
-        "                for idx, material in enumerate(src.data.materials):\n",
-        "                    if material is None:\n",
-        "                        slot_map[idx] = 0\n",
-        "                        continue\n",
-        "                    key = material.as_pointer()\n",
-        "                    if key not in material_slots:\n",
-        "                        target.data.materials.append(material)\n",
-        "                        material_slots[key] = len(target.data.materials) - 1\n",
-        "                    slot_map[idx] = material_slots[key]\n",
-        "                relative = _world(target).inverted() @ _world(src)\n",
-        "                src_bm = bmesh.new()\n",
-        "                tmp_mesh = bpy.data.meshes.new('_ba_join_tmp')\n",
-        "                try:\n",
-        "                    src_bm.from_mesh(src.data)\n",
-        "                    src_bm.transform(relative)\n",
-        "                    for face in src_bm.faces:\n",
-        "                        face.material_index = slot_map.get(face.material_index, 0)\n",
-        "                    src_bm.to_mesh(tmp_mesh)\n",
-        "                finally:\n",
-        "                    src_bm.free()\n",
-        "                try:\n",
-        "                    combined.from_mesh(tmp_mesh)\n",
-        "                finally:\n",
-        "                    bpy.data.meshes.remove(tmp_mesh)\n",
-        "            combined.to_mesh(target.data)\n",
-        "        finally:\n",
-        "            combined.free()\n",
-        "        target.data.update()\n",
-        "        if remove_sources:\n",
-        "            for src in resolved:\n",
-        "                bpy.data.objects.remove(src, do_unlink=True)\n",
-        "        result = {'target': target.name, 'joined': source_names,\n",
-        "                  'removed_sources': remove_sources,\n",
-        "                  'vertices': len(target.data.vertices), 'edges': len(target.data.edges),\n",
-        "                  'polygons': len(target.data.polygons),\n",
-        "                  'materials': [m.name for m in target.data.materials if m is not None]}\n",
-    ]
-    .concat();
-    run_py(engine, &code)
+    let raw = engine
+        .object_op_json(
+            "join",
+            &json!({"target": target, "sources": sources, "remove_sources": remove_sources})
+                .to_string(),
+        )
+        .map_err(shim_err)?;
+    let mut val: Value = serde_json::from_str(&raw).map_err(|e| {
+        CommandError::new(ErrorCode::InternalError, format!("Invalid join JSON: {e}"))
+    })?;
+    if let Some(obj) = val.as_object_mut() {
+        obj.insert("joined".into(), json!(sources));
+        obj.insert("removed_sources".into(), json!(remove_sources));
+        obj.entry("materials").or_insert_with(|| json!([]));
+    }
+    Ok(val)
 }
 
 pub fn register(reg: &mut HandlerRegistry) {

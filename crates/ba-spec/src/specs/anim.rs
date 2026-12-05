@@ -145,7 +145,7 @@ pub fn specs() -> Vec<CommandSpec> {
             when_to_use: "Use to author motion over time, including stepped/on-twos timing. Use rna.set or object.transform to pose the scene at a single moment with no animation; use rig.drive for a continuous procedural relationship instead of baked keys.".into(),
             side_effects: "Creates or extends an action on each object, inserts keyframes, may attach a STEPPED F-curve modifier, and re-evaluates the dependency graph. Marks the scene dirty; does not change the scene frame.".into(),
             cost_hint: "< 1 ms per object for a handful of keys".into(),
-            params_schema: json!({ "anyOf": keyframe_variants() }),
+            params_schema: json!({ "type": "object", "anyOf": keyframe_variants() }),
             result_schema: json!({
                 "type": "object",
                 "properties": {

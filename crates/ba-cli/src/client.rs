@@ -59,11 +59,13 @@ fn io_error(error: io::Error) -> CliError {
 }
 
 /// True when something is listening on the socket right now.
+#[allow(dead_code)]
 pub fn probe(path: &Path) -> bool {
     UnixStream::connect(path).is_ok()
 }
 
 /// One short-lived health probe. Returns true only for an ok response.
+#[allow(dead_code)]
 pub fn ping_once(socket: &Path, token: Option<&str>, timeout: Duration) -> bool {
     let Ok(stream) = UnixStream::connect(socket) else {
         return false;
@@ -81,6 +83,7 @@ pub fn ping_once(socket: &Path, token: Option<&str>, timeout: Duration) -> bool 
 }
 
 /// Connect, send one request, read one response, disconnect.
+#[allow(dead_code)]
 pub fn call_once(
     socket: &Path,
     token: Option<&str>,

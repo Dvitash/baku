@@ -24,6 +24,7 @@ use std::sync::RwLock;
 
 /// Every key accepted by `config.set` / `config.reset`.
 pub const KEYS: &[&str] = &[
+    "gpu",
     "default_engine",
     "cycles_device",
     "pool_size",
@@ -39,6 +40,7 @@ pub const KEYS: &[&str] = &[
 
 /// Environment variable -> config key overrides, applied on top of the file.
 pub const ENV_KEYS: &[(&str, &str)] = &[
+    ("BLENDER_AGENT_GPU", "gpu"),
     ("BLENDER_AGENT_DEFAULT_ENGINE", "default_engine"),
     ("BLENDER_AGENT_CYCLES_DEVICE", "cycles_device"),
     ("BLENDER_AGENT_POOL_SIZE", "pool_size"),
@@ -72,15 +74,15 @@ pub fn config_path() -> PathBuf {
     {
         return path;
     }
-    if let Ok(raw) = std::env::var("BLENDER_AGENT_CONFIG") {
-        if !raw.trim().is_empty() {
-            return PathBuf::from(raw);
-        }
+    if let Ok(raw) = std::env::var("BLENDER_AGENT_CONFIG")
+        && !raw.trim().is_empty()
+    {
+        return PathBuf::from(raw);
     }
-    if let Ok(xdg) = std::env::var("XDG_CONFIG_HOME") {
-        if !xdg.trim().is_empty() {
-            return PathBuf::from(xdg).join("blender-agent").join("config.json");
-        }
+    if let Ok(xdg) = std::env::var("XDG_CONFIG_HOME")
+        && !xdg.trim().is_empty()
+    {
+        return PathBuf::from(xdg).join("blender-agent").join("config.json");
     }
     let home = std::env::var("HOME").unwrap_or_else(|_| ".".to_string());
     PathBuf::from(home)
@@ -328,11 +330,11 @@ pub fn parse_updates(params: &Value) -> Result<BTreeMap<String, Value>, CommandE
 
 /// Write `cfg` to `path` atomically (0600, same-directory temp file + rename).
 pub fn persist_config_to(path: &Path, cfg: &BaConfig) -> Result<u64, String> {
-    if let Some(parent) = path.parent() {
-        if !parent.as_os_str().is_empty() {
-            fs::create_dir_all(parent).map_err(|e| e.to_string())?;
-            let _ = fs::set_permissions(parent, fs::Permissions::from_mode(0o700));
-        }
+    if let Some(parent) = path.parent()
+        && !parent.as_os_str().is_empty()
+    {
+        fs::create_dir_all(parent).map_err(|e| e.to_string())?;
+        let _ = fs::set_permissions(parent, fs::Permissions::from_mode(0o700));
     }
     let mut text = serde_json::to_string_pretty(cfg).map_err(|e| e.to_string())?;
     text.push('\n');
@@ -672,9 +674,11 @@ mod tests {
 
     #[test]
     fn reset_keys_restores_selected_defaults() {
-        let mut cfg = BaConfig::default();
-        cfg.pool_size = 12;
-        cfg.preview_mode = "workbench".into();
+        let mut cfg = BaConfig {
+            pool_size: 12,
+            preview_mode: "workbench".into(),
+            ..BaConfig::default()
+        };
         reset_keys(&mut cfg, Some(&["pool_size".to_string()])).unwrap();
         assert_eq!(cfg.pool_size, BaConfig::default().pool_size);
         assert_eq!(cfg.preview_mode, "workbench");

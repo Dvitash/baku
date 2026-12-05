@@ -144,10 +144,10 @@ impl McpServer {
         let mut handled = 0usize;
         let mut buffer = Vec::new();
         loop {
-            if let Some(limit) = max_messages {
-                if handled >= limit {
-                    break;
-                }
+            if let Some(limit) = max_messages
+                && handled >= limit
+            {
+                break;
             }
             buffer.clear();
             let read = input.read_until(b'\n', &mut buffer)?;
@@ -198,13 +198,13 @@ impl McpServer {
         };
         let error_id = response_id(&object);
 
-        if let Some(version) = object.get("jsonrpc") {
-            if version.as_str() != Some("2.0") {
-                return Some(error_response(
-                    error_id,
-                    &ProtocolError::new(INVALID_REQUEST, "Unsupported JSON-RPC version"),
-                ));
-            }
+        if let Some(version) = object.get("jsonrpc")
+            && version.as_str() != Some("2.0")
+        {
+            return Some(error_response(
+                error_id,
+                &ProtocolError::new(INVALID_REQUEST, "Unsupported JSON-RPC version"),
+            ));
         }
 
         let method = match object.get("method") {
@@ -230,10 +230,8 @@ impl McpServer {
     }
 
     fn handle_notification(&mut self, method: &str) {
-        match method {
-            "notifications/initialized" => self.initialized = true,
-            // Unknown notifications are ignored, as JSON-RPC requires.
-            _ => {}
+        if method == "notifications/initialized" {
+            self.initialized = true;
         }
     }
 
@@ -282,10 +280,11 @@ impl McpServer {
 
     fn list_tools(&mut self, params: Value) -> Result<Value, ProtocolError> {
         let object = optional_object(params, "tools/list params")?;
-        if let Some(cursor) = object.get("cursor") {
-            if !cursor.is_null() && !cursor.is_string() {
-                return Err(ProtocolError::invalid_params("'cursor' must be a string"));
-            }
+        if let Some(cursor) = object.get("cursor")
+            && !cursor.is_null()
+            && !cursor.is_string()
+        {
+            return Err(ProtocolError::invalid_params("'cursor' must be a string"));
         }
         Ok(json!({"tools": self.tools.definitions()}))
     }
@@ -353,10 +352,10 @@ fn optional_object(params: Value, label: &str) -> Result<Map<String, Value>, Pro
 fn tool_result(spec: &CommandSpec, result: &Value) -> Value {
     let text = serde_json::to_string(result).unwrap_or_else(|_| "null".to_string());
     let mut content = vec![json!({"type": "text", "text": text})];
-    if spec.returns_image {
-        if let Some(image) = image_content(result) {
-            content.push(image);
-        }
+    if spec.returns_image
+        && let Some(image) = image_content(result)
+    {
+        content.push(image);
     }
     json!({"content": content, "isError": false})
 }

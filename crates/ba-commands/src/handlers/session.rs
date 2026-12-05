@@ -16,7 +16,10 @@ pub fn map_shim_err(e: ShimError) -> CommandError {
 }
 
 fn handle_ping(ctx: &mut CommandContext<'_>, params: &Value) -> Result<Value, CommandError> {
-    let init_gpu = params.get("init_gpu").and_then(|v| v.as_bool()).unwrap_or(false);
+    let init_gpu = params
+        .get("init_gpu")
+        .and_then(|v| v.as_bool())
+        .unwrap_or(false);
     let gpu: Value = if init_gpu {
         let raw = ctx.engine.gpu_info_json().map_err(map_shim_err)?;
         serde_json::from_str(&raw).unwrap_or(json!({}))
@@ -51,11 +54,20 @@ fn handle_info(ctx: &mut CommandContext<'_>, _params: &Value) -> Result<Value, C
 
 fn handle_reset(ctx: &mut CommandContext<'_>, params: &Value) -> Result<Value, CommandError> {
     let w = params.get("width").and_then(|v| v.as_i64()).unwrap_or(1920) as i32;
-    let h = params.get("height").and_then(|v| v.as_i64()).unwrap_or(1080) as i32;
+    let h = params
+        .get("height")
+        .and_then(|v| v.as_i64())
+        .unwrap_or(1080) as i32;
     let samples = params.get("samples").and_then(|v| v.as_i64()).unwrap_or(16) as i32;
     let fps = params.get("fps").and_then(|v| v.as_i64()).unwrap_or(24) as i32;
-    ctx.engine.file_reset(w, h, samples, fps).map_err(map_shim_err)?;
-    if params.get("clear_snapshots").and_then(|v| v.as_bool()).unwrap_or(false) {
+    ctx.engine
+        .file_reset(w, h, samples, fps)
+        .map_err(map_shim_err)?;
+    if params
+        .get("clear_snapshots")
+        .and_then(|v| v.as_bool())
+        .unwrap_or(false)
+    {
         ctx.state.clear_snapshots();
     }
     ctx.state.filepath.clear();
@@ -70,8 +82,14 @@ fn handle_reset(ctx: &mut CommandContext<'_>, params: &Value) -> Result<Value, C
 
 fn handle_open(ctx: &mut CommandContext<'_>, params: &Value) -> Result<Value, CommandError> {
     let path = params.get("path").and_then(|v| v.as_str()).unwrap_or("");
-    let allow_scripts = params.get("allow_scripts").and_then(|v| v.as_bool()).unwrap_or(false);
-    let objects = ctx.engine.file_open(Path::new(path), allow_scripts).map_err(map_shim_err)?;
+    let allow_scripts = params
+        .get("allow_scripts")
+        .and_then(|v| v.as_bool())
+        .unwrap_or(false);
+    let objects = ctx
+        .engine
+        .file_open(Path::new(path), allow_scripts)
+        .map_err(map_shim_err)?;
     ctx.state.filepath = path.to_string();
     ctx.state.dirty = false;
     Ok(json!({"path": path, "objects": objects}))
@@ -79,12 +97,21 @@ fn handle_open(ctx: &mut CommandContext<'_>, params: &Value) -> Result<Value, Co
 
 fn handle_save(ctx: &mut CommandContext<'_>, params: &Value) -> Result<Value, CommandError> {
     let path = params.get("path").and_then(|v| v.as_str()).unwrap_or("");
-    let copy = params.get("copy").and_then(|v| v.as_bool()).unwrap_or(false);
-    let compress = params.get("compress").and_then(|v| v.as_bool()).unwrap_or(false);
+    let copy = params
+        .get("copy")
+        .and_then(|v| v.as_bool())
+        .unwrap_or(false);
+    let compress = params
+        .get("compress")
+        .and_then(|v| v.as_bool())
+        .unwrap_or(false);
     if let Some(parent) = Path::new(path).parent() {
         let _ = std::fs::create_dir_all(parent);
     }
-    let bytes = ctx.engine.file_save(Path::new(path), copy, compress).map_err(map_shim_err)?;
+    let bytes = ctx
+        .engine
+        .file_save(Path::new(path), copy, compress)
+        .map_err(map_shim_err)?;
     if !copy {
         ctx.state.filepath = path.to_string();
         ctx.state.dirty = false;

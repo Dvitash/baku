@@ -519,21 +519,21 @@ impl JobQueue {
             let Some(job) = g.jobs.get(id) else {
                 continue;
             };
-            if let Some(state) = wanted_state.as_deref() {
-                if job.state.as_str() != state {
-                    continue;
-                }
+            if let Some(state) = wanted_state.as_deref()
+                && job.state.as_str() != state
+            {
+                continue;
             }
-            if let Some(cmd) = filter.cmd.as_deref() {
-                if job.cmd != cmd {
-                    continue;
-                }
+            if let Some(cmd) = filter.cmd.as_deref()
+                && job.cmd != cmd
+            {
+                continue;
             }
             matched += 1;
-            if let Some(limit) = filter.limit {
-                if jobs.len() >= limit {
-                    continue;
-                }
+            if let Some(limit) = filter.limit
+                && jobs.len() >= limit
+            {
+                continue;
             }
             jobs.push(job_view(job, false, queue_position(&g, job)));
         }
@@ -687,21 +687,19 @@ fn job_view(job: &JobRecord, detailed: bool, position: Option<usize>) -> Value {
         "duration_ms": duration_ms,
         "queued_ms": queued_ms,
     });
-    if detailed {
-        if let Some(obj) = view.as_object_mut() {
-            obj.insert("params".to_string(), job.params.clone());
-            obj.insert(
-                "result".to_string(),
-                job.result.clone().unwrap_or(Value::Null),
-            );
-            obj.insert(
-                "error".to_string(),
-                match &job.error {
-                    Some(error) => json!(error),
-                    None => Value::Null,
-                },
-            );
-        }
+    if detailed && let Some(obj) = view.as_object_mut() {
+        obj.insert("params".to_string(), job.params.clone());
+        obj.insert(
+            "result".to_string(),
+            job.result.clone().unwrap_or(Value::Null),
+        );
+        obj.insert(
+            "error".to_string(),
+            match &job.error {
+                Some(error) => json!(error),
+                None => Value::Null,
+            },
+        );
     }
     view
 }

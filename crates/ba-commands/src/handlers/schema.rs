@@ -9,9 +9,8 @@
 //! walks the RNA struct registry, operator registry and node registration directly in
 //! ba_shim.cc and returns the same raw facts, removing the temporary Python adapter.
 //! TEMP_PY_ADAPTER: adapter_introspect is the only call site of the temporary
-//! ba_python_exec introspection shim in this module.
+//! C++ C ABI introspection shim in this module.
 
-use crate::handlers::python::shim_value;
 use crate::{CommandContext, HandlerRegistry};
 use ba_protocol::{CommandError, ErrorCode};
 use blender_sys::BlenderEngine;
@@ -52,21 +51,20 @@ const SOCKET_PREVIEW: usize = 8;
 const INDEX_TIMEOUT_MS: i64 = 180_000;
 const DESCRIBE_TIMEOUT_MS: i64 = 120_000;
 
-// SHIM_TODO(ba_schema_introspect_json: int32_t ba_schema_introspect_json(const char *request_json, char **out_json))
-// TEMP_PY_ADAPTER
 fn adapter_introspect(
     engine: &BlenderEngine,
     request: Value,
-    timeout_ms: i64,
+    _timeout_ms: i64,
 ) -> Result<Value, CommandError> {
-    shim_value(
-        engine,
-        SCHEMA_ADAPTER_SHIM,
-        request,
-        "<schema.adapter>",
-        "schema introspection",
-        timeout_ms,
-    )
+    let raw = engine
+        .oracle_introspect_json(&request.to_string())
+        .map_err(crate::handlers::session::map_shim_err)?;
+    serde_json::from_str(&raw).map_err(|e| {
+        CommandError::new(
+            ErrorCode::InternalError,
+            format!("Invalid JSON from ba_oracle_introspect_json: {e}"),
+        )
+    })
 }
 
 fn is_node_kind(kind: &str) -> bool {
@@ -683,10 +681,10 @@ fn assemble_property(raw: &Value) -> Value {
             out[key] = value.clone();
         }
     }
-    if let Some(length) = raw.get("array_length").and_then(Value::as_u64) {
-        if length > 1 {
-            out["array_length"] = json!(length);
-        }
+    if let Some(length) = raw.get("array_length").and_then(Value::as_u64)
+        && length > 1
+    {
+        out["array_length"] = json!(length);
     }
     out
 }
@@ -865,275 +863,3 @@ pub fn register(reg: &mut HandlerRegistry) {
     reg.register("schema.search", handle_search);
     reg.register("schema.describe", handle_describe);
 }
-
-const SCHEMA_ADAPTER_SHIM: &str = r#"import bpy
-
-_op = params['op']
-
-def _ba_ser(value):
-    if value is None or isinstance(value, (bool, int, str)):
-        return value
-    if isinstance(value, float):
-        if value != value or value in (float('inf'), float('-inf')):
-            return None
-        return round(value, 5)
-    if isinstance(value, (list, tuple)):
-        return [_ba_ser(item) for item in value]
-    if isinstance(value, dict):
-        return {str(key): _ba_ser(item) for key, item in value.items()}
-    if hasattr(value, '__iter__') and not isinstance(value, (bytes, bytearray)):
-        try:
-            return [_ba_ser(item) for item in value]
-        except Exception:
-            return str(value)
-    return str(value)
-
-def _ba_number(value):
-    try:
-        if value is None or isinstance(value, bool):
-            return None
-        if isinstance(value, (int, float)):
-            return value
-    except Exception:
-        pass
-    return None
-
-def _ba_find_rna(identifier):
-    for type_name in dir(bpy.types):
-        cls = getattr(bpy.types, type_name, None)
-        rna = getattr(cls, 'bl_rna', None)
-        if rna is not None and rna.identifier == identifier:
-            return rna
-    return None
-
-def _ba_owner(rna, identifier):
-    owner = rna
-    base = getattr(rna, 'base', None)
-    while base is not None:
-        try:
-            if identifier in set(base.properties.keys()):
-                owner = base
-        except Exception:
-            break
-        base = getattr(base, 'base', None)
-    return owner.identifier
-
-def _ba_property(prop, rna, owner_id):
-    entry = {
-        'name': prop.identifier,
-        'type': prop.type,
-        'subtype': prop.subtype,
-        'description': prop.description or '',
-        'readonly': bool(getattr(prop, 'is_readonly', False)),
-        'animatable': bool(getattr(prop, 'is_animatable', False)),
-        'required': bool(getattr(prop, 'is_required', False)),
-        'inherited_from': None,
-    }
-    if rna is not None:
-        inherited = _ba_owner(rna, prop.identifier)
-        entry['inherited_from'] = inherited if inherited != owner_id else None
-    if prop.type in ('INT', 'FLOAT'):
-        entry['min'] = _ba_number(getattr(prop, 'soft_min', None))
-        entry['max'] = _ba_number(getattr(prop, 'soft_max', None))
-        entry['hard_min'] = _ba_number(getattr(prop, 'hard_min', None))
-        entry['hard_max'] = _ba_number(getattr(prop, 'hard_max', None))
-    entry['array_length'] = int(getattr(prop, 'array_length', 0) or 0)
-    if prop.type == 'ENUM':
-        try:
-            entry['enum'] = [item.identifier for item in prop.enum_items]
-        except Exception:
-            entry['enum'] = []
-        try:
-            entry['default'] = _ba_ser(prop.default)
-        except Exception:
-            pass
-    elif prop.type in ('POINTER', 'COLLECTION'):
-        fixed_type = getattr(prop, 'fixed_type', None)
-        entry['fixed_type'] = fixed_type.identifier if fixed_type is not None else None
-    if prop.type in ('BOOLEAN', 'INT', 'FLOAT', 'STRING') and 'default' not in entry:
-        try:
-            if getattr(prop, 'array_length', 0) > 1:
-                entry['default'] = _ba_ser(list(prop.default_array))
-            else:
-                entry['default'] = _ba_ser(prop.default)
-        except Exception:
-            pass
-    return entry
-
-def _ba_props(rna, owner_id):
-    if rna is None:
-        return []
-    return [_ba_property(prop, rna, owner_id) for prop in rna.properties if prop.identifier != 'rna_type']
-
-def _ba_functions(rna):
-    if rna is None:
-        return []
-    out = []
-    for function in rna.functions:
-        out.append({
-            'name': function.identifier,
-            'description': function.description or '',
-            'parameters': [{'name': parameter.identifier, 'type': parameter.type, 'required': bool(parameter.is_required), 'output': bool(parameter.is_output)} for parameter in function.parameters],
-        })
-    return out
-
-def _ba_socket(socket, detail):
-    if not detail:
-        return str(getattr(socket, 'name', ''))
-    entry = {'name': str(getattr(socket, 'name', '')), 'identifier': str(getattr(socket, 'identifier', '')), 'type': str(getattr(socket, 'type', ''))}
-    try:
-        default = getattr(socket, 'default_value', None)
-        if default is not None:
-            entry['default_value'] = _ba_ser(default)
-    except Exception:
-        pass
-    for attr in ('is_multi_input', 'enabled', 'is_unavailable'):
-        try:
-            value = getattr(socket, attr, None)
-            if value is not None:
-                entry[attr] = bool(value)
-        except Exception:
-            pass
-    return entry
-
-def _ba_probe_nodes(detail):
-    out = {}
-    material = bpy.data.materials.new('__ba_schema_probe_shader__')
-    if getattr(material, 'node_tree', None) is None and hasattr(material, 'use_nodes'):
-        material.use_nodes = True
-    shader_tree = getattr(material, 'node_tree', None)
-    geo_tree = bpy.data.node_groups.new('__ba_schema_probe_geo__', 'GeometryNodeTree')
-    comp_tree = bpy.data.node_groups.new('__ba_schema_probe_comp__', 'CompositorNodeTree')
-    tree_for = {'ShaderNode': shader_tree, 'GeometryNode': geo_tree, 'CompositorNode': comp_tree, 'FunctionNode': geo_tree}
-    kind_for = {'ShaderNode': 'shader_node', 'GeometryNode': 'geometry_node', 'CompositorNode': 'compositor_node', 'FunctionNode': 'function_node'}
-    try:
-        for cls in sorted(dir(bpy.types)):
-            kind = None
-            tree = None
-            for prefix, candidate_kind in kind_for.items():
-                if cls.startswith(prefix):
-                    kind = candidate_kind
-                    tree = tree_for[prefix]
-                    break
-            if kind is None or tree is None:
-                continue
-            try:
-                node = tree.nodes.new(cls)
-            except Exception:
-                node = None
-                if kind == 'function_node' and shader_tree is not None:
-                    try:
-                        node = shader_tree.nodes.new(cls)
-                    except Exception:
-                        node = None
-                if node is None:
-                    continue
-            try:
-                rna = node.bl_rna
-                out[cls] = {'kind': kind, 'name': rna.name or cls, 'description': rna.description or '', 'inputs': [_ba_socket(socket, detail) for socket in node.inputs], 'outputs': [_ba_socket(socket, detail) for socket in node.outputs]}
-            except Exception:
-                out.pop(cls, None)
-            finally:
-                try:
-                    node.id_data.nodes.remove(node)
-                except Exception:
-                    pass
-    finally:
-        for tree in (geo_tree, comp_tree):
-            try:
-                bpy.data.node_groups.remove(tree)
-            except Exception:
-                pass
-        try:
-            bpy.data.materials.remove(material)
-        except Exception:
-            pass
-    return out
-
-def _ba_structs():
-    out = {}
-    for type_name in dir(bpy.types):
-        cls = getattr(bpy.types, type_name, None)
-        rna = getattr(cls, 'bl_rna', None)
-        if rna is None:
-            continue
-        ident = rna.identifier
-        if ident in out:
-            continue
-        out[ident] = {'name': rna.name, 'description': rna.description or '', 'base': rna.base.identifier if rna.base else None}
-    return out
-
-def _ba_ops_index():
-    out = {}
-    for category in dir(bpy.ops):
-        if category.startswith('_'):
-            continue
-        cat = getattr(bpy.ops, category, None)
-        if cat is None:
-            continue
-        for name in dir(cat):
-            if name.startswith('_'):
-                continue
-            op = getattr(cat, name, None)
-            if op is None:
-                continue
-            try:
-                rna = op.get_rna_type()
-            except Exception:
-                continue
-            try:
-                safe = bool(op.poll())
-            except Exception:
-                safe = False
-            out[category + '.' + name] = {'name': rna.name, 'description': rna.description or '', 'headless_safe': safe}
-    return out
-
-def _ba_index():
-    structs = _ba_structs()
-    return {
-        'blender_version': bpy.app.version_string,
-        'structs': structs,
-        'operators': _ba_ops_index(),
-        'nodes': _ba_probe_nodes(False),
-        'modifiers': [ident for ident in structs if ident.endswith('Modifier') and ident != 'Modifier'],
-        'constraints': [ident for ident in structs if ident.endswith('Constraint') and ident != 'Constraint'],
-    }
-
-def _ba_describe_struct(identifier):
-    rna = _ba_find_rna(identifier)
-    if rna is None:
-        return {'id': identifier, 'name': identifier, 'description': '', 'blender_version': bpy.app.version_string, 'base': None, 'properties': [], 'functions': []}
-    return {'id': identifier, 'name': rna.name, 'description': rna.description or '', 'blender_version': bpy.app.version_string, 'base': rna.base.identifier if rna.base else None, 'properties': _ba_props(rna, identifier), 'functions': _ba_functions(rna)}
-
-def _ba_describe_operator(identifier):
-    category, op_name = identifier.split('.', 1)
-    operator = getattr(getattr(bpy.ops, category), op_name)
-    rna = operator.get_rna_type()
-    try:
-        safe = bool(operator.poll())
-        poll_error = None
-    except Exception as exc:
-        safe = False
-        poll_error = (type(exc).__name__ + ': ' + str(exc))[:300]
-    return {'id': identifier, 'name': rna.name, 'description': rna.description or '', 'blender_version': bpy.app.version_string, 'headless_safe': safe, 'poll_error': poll_error, 'parameters': _ba_props(rna, identifier)}
-
-def _ba_describe_node(identifier, kind):
-    detail = _ba_probe_nodes(True)
-    node = detail.get(identifier)
-    if node is None:
-        return {'id': identifier, 'name': identifier, 'description': '', 'blender_version': bpy.app.version_string, 'base': None, 'inputs': [], 'outputs': [], 'properties': []}
-    rna = _ba_find_rna(identifier)
-    return {'id': identifier, 'name': node['name'], 'description': node['description'], 'blender_version': bpy.app.version_string, 'base': rna.base.identifier if rna is not None and rna.base else None, 'inputs': node['inputs'], 'outputs': node['outputs'], 'properties': _ba_props(rna, identifier)}
-
-if _op == 'index':
-    result = _ba_index()
-elif _op == 'describe':
-    if params['kind'] == 'operator':
-        result = _ba_describe_operator(params['id'])
-    elif params['kind'] in ('shader_node', 'geometry_node', 'compositor_node', 'function_node'):
-        result = _ba_describe_node(params['id'], params['kind'])
-    else:
-        result = _ba_describe_struct(params['id'])
-else:
-    result = {'error': 'unknown adapter request'}
-"#;

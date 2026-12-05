@@ -24,9 +24,12 @@
   replace dots with underscores (`scene.inspect` -> `scene_inspect`).
 - **State persists; snapshots are undo.** Background Blender has no interactive undo
   stack. Snapshot before destructive work and restore or branch instead of rebuilding.
-- **The GPU is shared.** Renders are opt-in and small until asked otherwise. Do not
-  leave daemons, workers or renders running; `ba-daemon` releases VRAM on its idle
-  timeout, and `ba daemon stop` releases it immediately.
+- **The GPU is shared (GPU-free by default).** `BaConfig` defaults to
+  `gpu: false` and `pool_size: 0`, so headless scene authoring, inspection,
+  validation, rigging, animation, and `ba-bench` hold 0 MiB of VRAM. Opt in to
+  GPU rendering only when the GPU is free (`BLENDER_AGENT_GPU=1`,
+  `ba-daemon --gpu`, or `config.set {"gpu": true}`). Never leave daemons,
+  workers or renders running; `ba daemon stop` releases resources immediately.
 
 ## 2. Find the right command
 

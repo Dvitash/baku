@@ -43,7 +43,9 @@ fn call(
 }
 
 fn num(value: &Value) -> f64 {
-    value.as_f64().unwrap_or_else(|| panic!("expected number, got {value}"))
+    value
+        .as_f64()
+        .unwrap_or_else(|| panic!("expected number, got {value}"))
 }
 
 fn floats(value: &Value) -> Vec<f64> {
@@ -51,7 +53,7 @@ fn floats(value: &Value) -> Vec<f64> {
         .as_array()
         .unwrap_or_else(|| panic!("expected array, got {value}"))
         .iter()
-        .map(|v| num(v))
+        .map(num)
         .collect()
 }
 
@@ -66,7 +68,10 @@ fn close_arr(value: &Value, expected: &[f64]) {
     let actual = floats(value);
     assert_eq!(actual.len(), expected.len(), "array length for {value}");
     for (a, e) in actual.iter().zip(expected) {
-        assert!((a - e).abs() < 1e-3, "expected {expected:?}, got {actual:?}");
+        assert!(
+            (a - e).abs() < 1e-3,
+            "expected {expected:?}, got {actual:?}"
+        );
     }
 }
 
@@ -118,17 +123,16 @@ fn rs07_materials_nodes_geonodes_compositor() {
     let specs = SpecRegistry::load_all();
     let mut state = SessionState::new("rs07-test");
     let mut cfg = BaConfig::default();
-    let mut call = |name: &str, params: Value| {
-        call(name, params, &eng, &mut state, &mut cfg, &specs)
-    };
+    let mut call =
+        |name: &str, params: Value| call(name, params, &eng, &mut state, &mut cfg, &specs);
 
     // ------------------------------------------------------------------
     // Scene fixtures: Cube, Sphere, Camera (no subprocess Blender).
     // ------------------------------------------------------------------
     eng.file_reset(320, 180, 2, 24).expect("file_reset");
     let verts = [
-        -1.0f32, -1.0, -1.0, 1.0, -1.0, -1.0, 1.0, 1.0, -1.0, -1.0, 1.0, -1.0,
-        -1.0, -1.0, 1.0, 1.0, -1.0, 1.0, 1.0, 1.0, 1.0, -1.0, 1.0, 1.0,
+        -1.0f32, -1.0, -1.0, 1.0, -1.0, -1.0, 1.0, 1.0, -1.0, -1.0, 1.0, -1.0, -1.0, -1.0, 1.0,
+        1.0, -1.0, 1.0, 1.0, 1.0, 1.0, -1.0, 1.0, 1.0,
     ];
     let faces = [
         0, 3, 2, 1, // -Z
@@ -233,11 +237,14 @@ fn rs07_materials_nodes_geonodes_compositor() {
     assert_eq!(twin_second["principled"], twin_first["principled"]);
     assert_eq!(twin_second["bump"], twin_first["bump"]);
 
-    let updated = call("material.create", json!({"name": "Twin", "roughness": 0.9}))
-        .expect("Twin update");
+    let updated =
+        call("material.create", json!({"name": "Twin", "roughness": 0.9})).expect("Twin update");
     assert_eq!(updated["created"], false);
     close(num(&updated["principled"]["roughness"]), 0.9);
-    close_arr(&updated["principled"]["base_color"], &[0.72, 0.58, 0.48, 1.0]);
+    close_arr(
+        &updated["principled"]["base_color"],
+        &[0.72, 0.58, 0.48, 1.0],
+    );
     assert_eq!(updated["bump"]["enabled"], true);
     assert_eq!(updated["node_count"], twin_first["node_count"]);
 
@@ -325,7 +332,10 @@ fn rs07_materials_nodes_geonodes_compositor() {
     // ==================================================================
     call("material.create", json!({"name": "Unused"})).expect("Unused");
     let listing = call("material.list", json!({})).expect("material.list");
-    assert_eq!(listing["count"], listing["materials"].as_array().unwrap().len());
+    assert_eq!(
+        listing["count"],
+        listing["materials"].as_array().unwrap().len()
+    );
     let by_name: std::collections::BTreeMap<String, Value> = listing["materials"]
         .as_array()
         .unwrap()
@@ -338,7 +348,10 @@ fn rs07_materials_nodes_geonodes_compositor() {
     assert!(body["users"].as_u64().unwrap() >= 1);
     assert!(body["node_count"].as_u64().unwrap() >= 2);
     assert_eq!(body["assigned_objects"], json!(["Cube"]));
-    assert_eq!(body["assigned_slots"], json!([{"object": "Cube", "slot": 0}]));
+    assert_eq!(
+        body["assigned_slots"],
+        json!([{"object": "Cube", "slot": 0}])
+    );
     assert_eq!(by_name["Unused"]["users"], 0);
     assert_eq!(by_name["Unused"]["assigned_objects"], json!([]));
     assert_eq!(by_name["Unused"]["assigned_slots"], json!([]));
@@ -404,12 +417,13 @@ fn rs07_materials_nodes_geonodes_compositor() {
     )
     .unwrap_err();
     assert_eq!(err.code, ba_protocol::ErrorCode::NotFound);
-    let names: Vec<String> = call("material.list", json!({})).expect("list after error")["materials"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .map(|m| m["name"].as_str().unwrap().to_string())
-        .collect();
+    let names: Vec<String> =
+        call("material.list", json!({})).expect("list after error")["materials"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|m| m["name"].as_str().unwrap().to_string())
+            .collect();
     assert!(names.contains(&"Body".to_string()));
     assert!(!names.contains(&"GhostMat".to_string()));
 
@@ -471,12 +485,29 @@ fn rs07_materials_nodes_geonodes_compositor() {
     assert_eq!(noise["props"]["noise_dimensions"], "3D");
     assert_eq!(node(&graph, "Mix")["props"]["blend_type"], "MULTIPLY");
     assert_eq!(node(&graph, "TexCoord")["location"], json!([-900.0, 200.0]));
-    assert!(socket(noise, "inputs", "Vector")["linked"].as_bool().unwrap());
-    assert_eq!(socket(noise, "inputs", "Vector")["type"], "NodeSocketVector");
-    close(num(&socket(noise, "inputs", "Scale")["default_value"]), 12.0);
+    assert!(
+        socket(noise, "inputs", "Vector")["linked"]
+            .as_bool()
+            .unwrap()
+    );
+    assert_eq!(
+        socket(noise, "inputs", "Vector")["type"],
+        "NodeSocketVector"
+    );
+    close(
+        num(&socket(noise, "inputs", "Scale")["default_value"]),
+        12.0,
+    );
     let principled = node(&graph, "Principled");
-    close_arr(&socket(principled, "inputs", "Base Color")["default_value"], &[0.78, 0.42, 0.24, 1.0]);
-    assert!(socket(principled, "inputs", "Normal")["linked"].as_bool().unwrap());
+    close_arr(
+        &socket(principled, "inputs", "Base Color")["default_value"],
+        &[0.78, 0.42, 0.24, 1.0],
+    );
+    assert!(
+        socket(principled, "inputs", "Normal")["linked"]
+            .as_bool()
+            .unwrap()
+    );
     let links = link_set(&graph);
     for expected in [
         ("TexCoord", "Generated", "Noise", "Vector"),
@@ -526,7 +557,10 @@ fn rs07_materials_nodes_geonodes_compositor() {
     )
     .expect("inspect patched ClayMat");
     let noise = node(&graph, "Noise");
-    close(num(&socket(noise, "inputs", "Scale")["default_value"]), 28.5);
+    close(
+        num(&socket(noise, "inputs", "Scale")["default_value"]),
+        28.5,
+    );
     assert_eq!(noise["label"], "Clay Noise");
     let principled = node(&graph, "Principled");
     close_arr(
@@ -605,11 +639,13 @@ fn rs07_materials_nodes_geonodes_compositor() {
     .unwrap_err();
     assert_eq!(err.code, ba_protocol::ErrorCode::ValidationError);
     assert!(err.message.contains("Roughness"));
-    assert!(details(&err)["available"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .any(|v| v == "Roughness"));
+    assert!(
+        details(&err)["available"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|v| v == "Roughness")
+    );
     assert_eq!(details(&err)["direction"], "input");
 
     let err = call(
@@ -619,11 +655,13 @@ fn rs07_materials_nodes_geonodes_compositor() {
     )
     .unwrap_err();
     assert_eq!(err.code, ba_protocol::ErrorCode::ValidationError);
-    assert!(details(&err)["suggestions"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .any(|v| v.as_str().unwrap().contains("Principled")));
+    assert!(
+        details(&err)["suggestions"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|v| v.as_str().unwrap().contains("Principled"))
+    );
 
     // Link to an unknown output socket reports the live output names.
     call(
@@ -640,11 +678,13 @@ fn rs07_materials_nodes_geonodes_compositor() {
     )
     .unwrap_err();
     assert_eq!(err.code, ba_protocol::ErrorCode::ValidationError);
-    assert!(details(&err)["available"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .any(|v| v == "Factor"));
+    assert!(
+        details(&err)["available"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|v| v == "Factor")
+    );
     assert_eq!(details(&err)["direction"], "output");
 
     // ==================================================================
@@ -681,7 +721,10 @@ fn rs07_materials_nodes_geonodes_compositor() {
         &socket(background, "inputs", "Color")["default_value"],
         &[0.05, 0.2, 0.6, 1.0],
     );
-    close(num(&socket(background, "inputs", "Strength")["default_value"]), 2.5);
+    close(
+        num(&socket(background, "inputs", "Strength")["default_value"]),
+        2.5,
+    );
 
     let group = call(
         "nodegraph.apply",
@@ -711,7 +754,9 @@ fn rs07_materials_nodes_geonodes_compositor() {
         .collect();
     assert_eq!(
         interface_names,
-        ["Scale".to_string(), "Shader".to_string()].into_iter().collect()
+        ["Scale".to_string(), "Shader".to_string()]
+            .into_iter()
+            .collect()
     );
 
     let group_graph = call(
@@ -730,14 +775,8 @@ fn rs07_materials_nodes_geonodes_compositor() {
     close(num(&scale["min_value"]), 0.0);
     assert_eq!(scale["description"], "Clay noise scale");
     assert!(!scale["identifier"].as_str().unwrap().is_empty());
-    assert!(
-        socket(node(&group_graph, "Group Input"), "outputs", "Scale")
-            .is_object()
-    );
-    assert!(
-        socket(node(&group_graph, "Group Output"), "inputs", "Shader")
-            .is_object()
-    );
+    assert!(socket(node(&group_graph, "Group Input"), "outputs", "Scale").is_object());
+    assert!(socket(node(&group_graph, "Group Output"), "inputs", "Shader").is_object());
 
     let comp = call(
         "nodegraph.apply",
@@ -760,8 +799,8 @@ fn rs07_materials_nodes_geonodes_compositor() {
     assert_eq!(comp["node_tree_type"], "CompositorNodeTree");
     assert_eq!(comp["node_count"], 3);
     assert_eq!(comp["link_count"], 2);
-    let comp_graph =
-        call("nodegraph.inspect", json!({"target_type": "compositor"})).expect("compositor inspect");
+    let comp_graph = call("nodegraph.inspect", json!({"target_type": "compositor"}))
+        .expect("compositor inspect");
     assert_eq!(comp_graph["target"], "Comp");
     assert_eq!(comp_graph["node_tree_type"], "CompositorNodeTree");
     assert_eq!(comp_graph["node_count"], 3);
@@ -862,7 +901,12 @@ fn rs07_materials_nodes_geonodes_compositor() {
         .iter()
         .find(|s| s["name"] == "Amount")
         .expect("Amount interface");
-    assert!(amount["identifier"].as_str().unwrap().starts_with("Socket_"));
+    assert!(
+        amount["identifier"]
+            .as_str()
+            .unwrap()
+            .starts_with("Socket_")
+    );
     close(num(&amount["default"]), 0.0);
     close(num(&amount["min"]), -4.0);
     close(num(&amount["max"]), 4.0);
@@ -877,8 +921,14 @@ fn rs07_materials_nodes_geonodes_compositor() {
     assert_eq!(set_position["type"], "GeometryNodeSetPosition");
     let offset = socket(set_position, "inputs", "Offset");
     assert_eq!(offset["linked"], true);
-    assert_eq!(offset["link_from"], json!({"node": "Combine", "socket": "Vector"}));
-    assert_eq!(socket(node(&inspected, "Subdivide"), "inputs", "Level")["default"], 2);
+    assert_eq!(
+        offset["link_from"],
+        json!({"node": "Combine", "socket": "Vector"})
+    );
+    assert_eq!(
+        socket(node(&inspected, "Subdivide"), "inputs", "Level")["default"],
+        2
+    );
     assert_eq!(inspected["links"].as_array().unwrap().len(), 5);
     let topo: std::collections::BTreeSet<(String, String)> = inspected["links"]
         .as_array()
@@ -947,8 +997,7 @@ fn rs07_materials_nodes_geonodes_compositor() {
         .map(|s| s["name"].as_str().unwrap().to_string())
         .collect();
     assert_eq!(inputs, vec!["Geometry"]);
-    let auto_inspect =
-        call("geonodes.inspect", json!({"object": "Cube"})).expect("auto inspect");
+    let auto_inspect = call("geonodes.inspect", json!({"object": "Cube"})).expect("auto inspect");
     let types: std::collections::BTreeSet<String> = auto_inspect["nodes"]
         .as_array()
         .unwrap()
@@ -965,7 +1014,10 @@ fn rs07_materials_nodes_geonodes_compositor() {
         .into_iter()
         .collect()
     );
-    close(num(&auto_inspect["evaluated"]["world_bbox"]["min"][2]), -0.5);
+    close(
+        num(&auto_inspect["evaluated"]["world_bbox"]["min"][2]),
+        -0.5,
+    );
     close(num(&auto_inspect["evaluated"]["world_bbox"]["max"][2]), 1.5);
 
     let auto2 = call(
@@ -988,8 +1040,7 @@ fn rs07_materials_nodes_geonodes_compositor() {
     .expect("geo auto2");
     assert_eq!(auto2["nodes"], 4);
     assert_eq!(auto2["links"], 3);
-    let auto2_inspect =
-        call("geonodes.inspect", json!({"object": "Cube"})).expect("auto2 inspect");
+    let auto2_inspect = call("geonodes.inspect", json!({"object": "Cube"})).expect("auto2 inspect");
     let names: std::collections::BTreeMap<String, String> = auto2_inspect["nodes"]
         .as_array()
         .unwrap()
@@ -1035,7 +1086,12 @@ fn rs07_materials_nodes_geonodes_compositor() {
         .iter()
         .map(|s| (s["name"].as_str().unwrap().to_string(), s.clone()))
         .collect();
-    assert!(by_name["Count"]["identifier"].as_str().unwrap().starts_with("Socket_"));
+    assert!(
+        by_name["Count"]["identifier"]
+            .as_str()
+            .unwrap()
+            .starts_with("Socket_")
+    );
     assert_eq!(by_name["Count"]["min"], 1);
     assert_eq!(by_name["Count"]["max"], 8);
     close_arr(&by_name["Offset"]["default"], &[0.0, 0.0, 0.25]);
@@ -1093,12 +1149,12 @@ fn rs07_materials_nodes_geonodes_compositor() {
     let patch = call(
         "geonodes.apply",
         json!({"object": "Cube", "group_name": "WP08_Patch", "mode": "patch",
-               "nodes": [
-                   {"name": "Smooth", "type": "GeometryNodeSetShadeSmooth",
-                    "props": {"domain": "EDGE"}, "inputs": {"Shade Smooth": false}},
-                   {"name": "Delete", "type": "GeometryNodeDeleteGeometry",
-                    "props": {"domain": "POINT", "mode": "ALL"}},
-               ]}),
+        "nodes": [
+            {"name": "Smooth", "type": "GeometryNodeSetShadeSmooth",
+             "props": {"domain": "EDGE"}, "inputs": {"Shade Smooth": false}},
+            {"name": "Delete", "type": "GeometryNodeDeleteGeometry",
+             "props": {"domain": "POINT", "mode": "ALL"}},
+        ]}),
     )
     .expect("geo patch");
     assert_eq!(patch["links"], 2);
@@ -1319,7 +1375,10 @@ fn rs07_materials_nodes_geonodes_compositor() {
 
 fn assert_evaluated_conversion(inspected: &Value) {
     let evaluated = &inspected["evaluated"];
-    assert!(evaluated.is_object(), "evaluated geometry missing: {evaluated}");
+    assert!(
+        evaluated.is_object(),
+        "evaluated geometry missing: {evaluated}"
+    );
 }
 
 #[test]
@@ -1337,6 +1396,9 @@ fn rs07_handlers_registered() {
         "compositor.configure",
         "compositor.apply",
     ] {
-        assert!(names.iter().any(|n| n == expected), "missing handler {expected}");
+        assert!(
+            names.iter().any(|n| n == expected),
+            "missing handler {expected}"
+        );
     }
 }

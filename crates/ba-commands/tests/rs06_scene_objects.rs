@@ -163,8 +163,9 @@ fn rs06_scene_objects_mesh() {
     );
     assert_eq!(cam["type"], "CAMERA");
     assert_eq!(
-        h.eng.rna_get_json("objects[\"Cam\"].data.lens").unwrap(),
-        "85"
+        serde_json::from_str::<f64>(&h.eng.rna_get_json("objects[\"Cam\"].data.lens").unwrap())
+            .unwrap(),
+        85.0
     );
     assert_eq!(
         h.eng.rna_get_json("scene.camera").unwrap(),
@@ -184,8 +185,9 @@ fn rs06_scene_objects_mesh() {
         "\"AREA\""
     );
     assert_eq!(
-        h.eng.rna_get_json("objects[\"Key\"].data.energy").unwrap(),
-        "500"
+        serde_json::from_str::<f64>(&h.eng.rna_get_json("objects[\"Key\"].data.energy").unwrap())
+            .unwrap(),
+        500.0
     );
 
     let empty = h.ok(
@@ -811,7 +813,7 @@ fn rs06_scene_objects_mesh() {
         assert_eq!(full["objects"].as_array().unwrap().len(), 122);
         assert_eq!(full["objects_total"], 122);
         assert!(full["materials"].as_array().unwrap().len() >= 50);
-        assert!(full["collections"].as_array().unwrap().len() >= 1);
+        assert!(!full["collections"].as_array().unwrap().is_empty());
 
         let t = Instant::now();
         let mut bounded = Value::Null;

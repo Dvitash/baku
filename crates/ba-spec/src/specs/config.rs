@@ -1,7 +1,8 @@
 use crate::schema::{CommandExample, CommandSpec};
 use serde_json::{Value, json};
 
-const CONFIG_KEYS: [&str; 11] = [
+const CONFIG_KEYS: [&str; 12] = [
+    "gpu",
     "default_engine",
     "cycles_device",
     "pool_size",
@@ -17,9 +18,14 @@ const CONFIG_KEYS: [&str; 11] = [
 
 fn config_properties() -> Value {
     json!({
+        "gpu": {
+            "type": "boolean",
+            "default": false,
+            "description": "Enable GPU/Vulkan offscreen context initialization (false = GPU-free mode)."
+        },
         "default_engine": {
             "type": "string",
-            "enum": ["BLENDER_EEVEE", "CYCLES"],
+            "enum": ["BLENDER_EEVEE", "CYCLES", "BLENDER_WORKBENCH"],
             "description": "Engine used when a new scene is reset or no explicit engine is given."
         },
         "cycles_device": {
@@ -131,20 +137,40 @@ pub fn specs() -> Vec<CommandSpec> {
             when_to_use: "Use to tune the environment once (for example preview_mode=workbench, python_timeout_ms=1800000) rather than repeating per-command parameters. Use render.configure for the active scene's engine/resolution/samples; use pool.scale to change pool size right now; use config.reset to undo overrides.".into(),
             side_effects: "Writes the user config file (for example ~/.config/blender-agent/config.json) and mutates the live config. Persisted settings outlive this daemon. Some changes (pool size, prewarm, cache dir) trigger supervisor work or only affect future daemons; none of them alter scene data.".into(),
             cost_hint: "< 1 ms to apply; persisting the JSON file adds ~1-5 ms. Supervisor-triggered worker changes can take 150-700 ms per worker.".into(),
-            params_schema: json!({
-                "type": "object",
-                "properties": {
-                    "values": {
+            params_schema: {
+                let mut props = match config_properties() {
+                    Value::Object(map) => map,
+                    _ => unreachable!(),
+                };
+                props.insert(
+                    "values".into(),
+                    json!({
                         "type": "object",
-                        "description": "Partial config map: key -> new value. At least one key is required; unlisted keys stay unchanged.",
+                        "description": "Partial config map: key -> new value. Unlisted keys stay unchanged.",
                         "properties": config_properties(),
                         "minProperties": 1,
                         "additionalProperties": false
-                    }
-                },
-                "required": ["values"],
-                "additionalProperties": false
-            }),
+                    }),
+                );
+                props.insert(
+                    "key".into(),
+                    json!({"type": "string", "enum": key_enum.clone(), "description": "Single configuration key to update (paired with value)."}),
+                );
+                props.insert(
+                    "value".into(),
+                    json!({"description": "New value for the specified single key."}),
+                );
+                props.insert(
+                    "persist".into(),
+                    json!({"type": "boolean", "default": true, "description": "Persist changes to the user config file."}),
+                );
+                json!({
+                    "type": "object",
+                    "properties": Value::Object(props),
+                    "minProperties": 1,
+                    "additionalProperties": false
+                })
+            },
             result_schema: json!({
                 "type": "object",
                 "properties": {
@@ -177,7 +203,8 @@ pub fn specs() -> Vec<CommandSpec> {
                         "items": {"type": "string", "enum": key_enum.clone()},
                         "minItems": 1,
                         "uniqueItems": true
-                    }
+                    },
+                    "persist": {"type": "boolean", "default": true, "description": "Persist reset to the config file."}
                 },
                 "additionalProperties": false
             }),

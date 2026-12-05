@@ -18,7 +18,6 @@
 //! SHIM_TODO(ba_ops_call: int32_t ba_ops_call(const char *idname, const char *args_json, const char *override_json, char **out_json))
 //! so @BT@ops.call@BT@ can execute without touching Python.
 
-use crate::handlers::python::shim_value;
 use crate::handlers::session::map_shim_err;
 use crate::{CommandContext, HandlerRegistry};
 use ba_protocol::{CommandError, ErrorCode};
@@ -27,13 +26,12 @@ use serde_json::{Value, json};
 use std::time::Instant;
 
 const MAX_PATH: usize = 2048;
-const RNA_TIMEOUT_MS: i64 = 60_000;
 const OPS_TIMEOUT_MS: i64 = 3_600_000;
 
 #[derive(Debug, Clone)]
 enum RnaSeg {
     Attr(String),
-    Index(i64),
+    Index(#[allow(dead_code)] i64),
     Key(String),
 }
 
@@ -208,6 +206,7 @@ fn parse_rna_path(path: &str) -> Result<Vec<RnaSeg>, CommandError> {
     Ok(segments)
 }
 
+#[allow(dead_code)]
 fn tokens_json(segments: &[RnaSeg]) -> Value {
     Value::Array(
         segments
@@ -224,14 +223,36 @@ fn tokens_json(segments: &[RnaSeg]) -> Value {
 fn fetch_info(
     ctx: &CommandContext<'_>,
     path: &str,
-    segments: &[RnaSeg],
+    _segments: &[RnaSeg],
 ) -> Result<Value, CommandError> {
-    adapter_missing_primitive(
-        ctx.engine,
-        json!({"op": "rna_info", "tokens": tokens_json(segments)}),
-        RNA_TIMEOUT_MS,
-    )
-    .map_err(|e| e.with_details(json!({"path": path})))
+    match ctx.engine.rna_prop_info_json(path) {
+        Ok(raw) => {
+            let mut val: Value = serde_json::from_str(&raw).map_err(|e| {
+                CommandError::new(
+                    ErrorCode::InternalError,
+                    format!("Invalid RNA info JSON: {e}"),
+                )
+            })?;
+            if let Some(obj) = val.as_object_mut() {
+                let py_type = match obj.get("value") {
+                    Some(Value::Bool(_)) => "bool",
+                    Some(Value::Number(n)) if n.is_i64() || n.is_u64() => "int",
+                    Some(Value::Number(_)) => "float",
+                    Some(Value::String(_)) => "str",
+                    Some(Value::Array(_)) => "list",
+                    Some(Value::Object(_)) => "dict",
+                    _ => "NoneType",
+                };
+                obj.insert("type".to_string(), json!(py_type));
+            }
+            Ok(val)
+        }
+        Err(e) => Ok(json!({
+            "ok": false,
+            "error": if e.code == blender_sys::BA_ERR_NOT_FOUND { "not_found" } else { "invalid" },
+            "message": e.message
+        })),
+    }
 }
 
 fn info_error(path: &str, info: &Value) -> CommandError {
@@ -299,10 +320,10 @@ fn shaped_result(path: &str, value: Value, info: Option<&Value>) -> Value {
             out["array_length"] = json!(length);
         }
         for key in ["enum", "min", "max"] {
-            if let Some(field) = info.get(key) {
-                if !field.is_null() {
-                    out[key] = field.clone();
-                }
+            if let Some(field) = info.get(key)
+                && !field.is_null()
+            {
+                out[key] = field.clone();
             }
         }
     }
@@ -452,11 +473,59 @@ fn shim_set(
     segments: &[RnaSeg],
     value: &Value,
 ) -> Result<(Value, Value, Option<String>, String, bool), CommandError> {
-    let result = adapter_missing_primitive(
-        ctx.engine,
-        json!({"op": "rna_set", "tokens": tokens_json(segments), "value": value}),
-        RNA_TIMEOUT_MS,
-    )?;
+    // Handle creating/updating custom properties on objects["Name"]["prop"] directly via C ABI
+    if segments.len() >= 3 {
+        let offset = if matches!(&segments[0], RnaSeg::Attr(a) if a == "data") {
+            1
+        } else {
+            0
+        };
+        if segments.len() == offset + 3
+            && let (RnaSeg::Attr(col), RnaSeg::Key(obj_name), RnaSeg::Key(prop_name)) = (
+                &segments[offset],
+                &segments[offset + 1],
+                &segments[offset + 2],
+            )
+            && col == "objects"
+        {
+            let prev = ctx
+                .engine
+                .custom_props_op_json("inspect", obj_name, "{}")
+                .ok()
+                .and_then(|s| serde_json::from_str::<Value>(&s).ok())
+                .and_then(|v| v.get(prop_name).and_then(|p| p.get("value")).cloned())
+                .unwrap_or(Value::Null);
+            let payload = json!({ prop_name: value });
+            ctx.engine
+                .custom_props_op_json("apply", obj_name, &payload.to_string())
+                .map_err(crate::handlers::session::map_shim_err)?;
+            let ty = match value {
+                Value::Bool(_) => "bool",
+                Value::Number(n) if n.is_i64() || n.is_u64() => "int",
+                Value::Number(_) => "float",
+                Value::String(_) => "str",
+                _ => "object",
+            };
+            let changed = prev != *value;
+            return Ok((prev, value.clone(), None, ty.to_string(), changed));
+        }
+    }
+    let result = match ctx.engine.rna_set_any_json(path, &value.to_string()) {
+        Ok(raw) => serde_json::from_str::<Value>(&raw).map_err(|e| {
+            CommandError::new(
+                ErrorCode::InternalError,
+                format!("Invalid rna_set JSON: {e}"),
+            )
+        })?,
+        Err(e) => {
+            let err_kind = match e.code {
+                blender_sys::BA_ERR_NOT_FOUND => "not_found",
+                blender_sys::BA_ERR_INVALID_STATE => "readonly",
+                _ => "invalid",
+            };
+            json!({"ok": false, "error": err_kind, "message": e.message})
+        }
+    };
     if result.get("ok").and_then(Value::as_bool) != Some(true) {
         return Err(info_error(path, &result));
     }
@@ -755,35 +824,46 @@ pub fn handle_ops_call(
     }))
 }
 
-// SHIM_TODO(ba_rna_info_json: int32_t ba_rna_info_json(const char *path, char **out_json))
-// SHIM_TODO(ba_rna_set_any_json: int32_t ba_rna_set_any_json(const char *path, const char *value_json, char **out_json))
-// SHIM_TODO(ba_ops_call: int32_t ba_ops_call(const char *idname, const char *args_json, const char *override_json, char **out_json))
-// TEMP_PY_ADAPTER
 fn adapter_missing_primitive(
     engine: &BlenderEngine,
     request: Value,
-    timeout_ms: i64,
+    _timeout_ms: i64,
 ) -> Result<Value, CommandError> {
     let op = request.get("op").and_then(Value::as_str).unwrap_or("");
-    let code = match op {
-        "rna_info" => RNA_INFO_SHIM,
-        "rna_set" => RNA_SET_SHIM,
-        "ops_call" => OPS_SHIM,
-        _ => {
-            return Err(CommandError::new(
-                ErrorCode::InternalError,
-                format!("unknown escape adapter request '{}'", op),
-            ));
+    if op == "ops_call" {
+        let idname = request.get("idname").and_then(Value::as_str).unwrap_or("");
+        let args = request.get("args").cloned().unwrap_or_else(|| json!({}));
+        let ov = request
+            .get("context_override")
+            .cloned()
+            .unwrap_or_else(|| json!({}));
+        let ov_str = ov.to_string();
+        match engine.op_call_json(idname, &args.to_string(), Some(&ov_str)) {
+            Ok(raw) => serde_json::from_str(&raw).map_err(|e| {
+                CommandError::new(
+                    ErrorCode::InternalError,
+                    format!("Invalid op_call JSON: {e}"),
+                )
+            }),
+            Err(e) => {
+                let kind = if e.code == blender_sys::BA_ERR_NOT_FOUND {
+                    if e.message.contains("object") {
+                        "object_not_found"
+                    } else {
+                        "operator_not_found"
+                    }
+                } else {
+                    "operator_failed"
+                };
+                Ok(json!({"ok": false, "error": kind, "message": e.message}))
+            }
         }
-    };
-    shim_value(
-        engine,
-        code,
-        request,
-        "<escape.adapter>",
-        "escape-hatch adapter",
-        timeout_ms,
-    )
+    } else {
+        Err(CommandError::new(
+            ErrorCode::InternalError,
+            format!("unknown escape op '{}'", op),
+        ))
+    }
 }
 
 pub fn register(reg: &mut HandlerRegistry) {
@@ -791,295 +871,3 @@ pub fn register(reg: &mut HandlerRegistry) {
     reg.register("rna.set", handle_set);
     reg.register("ops.call", handle_ops_call);
 }
-
-const RNA_INFO_SHIM: &str = r#"import bpy
-
-_tokens = params['tokens']
-
-def _ba_names(obj):
-    try:
-        rna = getattr(obj, 'bl_rna', None)
-        if rna is not None:
-            return sorted(prop.identifier for prop in rna.properties)[:40]
-        keys = getattr(obj, 'keys', None)
-        if callable(keys):
-            return sorted(str(key) for key in keys())[:40]
-    except Exception:
-        pass
-    return []
-
-def _ba_json_value(value):
-    if value is None or isinstance(value, (bool, int, str)):
-        return value
-    if isinstance(value, float):
-        return value
-    if isinstance(value, (list, tuple)):
-        return [_ba_json_value(item) for item in value]
-    if hasattr(value, '__iter__') and not isinstance(value, (bytes, bytearray)):
-        try:
-            return [_ba_json_value(item) for item in value]
-        except Exception:
-            pass
-    name = getattr(value, 'name', None)
-    if isinstance(name, str):
-        return name
-    return str(value)
-
-def _ba_resolve(tokens):
-    scene = bpy.context.scene
-    first = tokens[0][1]
-    if first == 'scene':
-        current = scene
-        rest = tokens[1:]
-    elif first == 'data':
-        current = bpy.data
-        rest = tokens[1:]
-    elif hasattr(bpy.data, first):
-        current = bpy.data
-        rest = tokens
-    elif scene is not None and hasattr(scene, first):
-        current = scene
-        rest = tokens
-    else:
-        return None, None, {'ok': False, 'error': 'not_found', 'message': "RNA path root '%s' not found on bpy.data or bpy.context.scene" % first, 'segment': first, 'available': _ba_names(bpy.data)}
-    prop = None
-    for seg in rest:
-        try:
-            if seg[0] == 'a':
-                rna = getattr(current, 'bl_rna', None)
-                prop = rna.properties.get(seg[1]) if rna is not None else None
-                current = getattr(current, seg[1])
-            else:
-                prop = None
-                current = current[seg[1]]
-        except Exception as exc:
-            return None, None, {'ok': False, 'error': 'not_found', 'message': "Cannot resolve segment '%s': %s: %s" % (str(seg[1]), type(exc).__name__, str(exc)), 'segment': seg[1], 'available': _ba_names(current)}
-    return current, prop, None
-
-_value, _prop, _error = _ba_resolve(_tokens)
-if _error is not None:
-    result = _error
-else:
-    _info = {
-        'ok': True,
-        'value': _ba_json_value(_value),
-        'type': type(_value).__name__,
-        'rna_type': _prop.type if _prop is not None else None,
-        'readonly': bool(getattr(_prop, 'is_readonly', False)) if _prop is not None else None,
-        'array_length': int(getattr(_prop, 'array_length', 0) or 0) if _prop is not None else 0,
-    }
-    if _prop is not None and _prop.type == 'ENUM':
-        try:
-            _info['enum'] = [item.identifier for item in _prop.enum_items]
-        except Exception:
-            _info['enum'] = []
-    if _prop is not None and _prop.type in ('INT', 'FLOAT'):
-        for _bound, _key in (('hard_min', 'min'), ('hard_max', 'max')):
-            try:
-                _number = float(getattr(_prop, _bound))
-                if _number == _number and _number not in (float('inf'), float('-inf')):
-                    _info[_key] = _number
-            except Exception:
-                pass
-    if _prop is not None and _prop.type in ('POINTER', 'COLLECTION') and getattr(_prop, 'fixed_type', None) is not None:
-        _info['fixed_type'] = _prop.fixed_type.identifier
-    result = _info
-"#;
-
-const RNA_SET_SHIM: &str = r#"import bpy
-
-_tokens = params['tokens']
-_value = params['value']
-
-def _ba_names(obj):
-    try:
-        rna = getattr(obj, 'bl_rna', None)
-        if rna is not None:
-            return sorted(prop.identifier for prop in rna.properties)[:40]
-        keys = getattr(obj, 'keys', None)
-        if callable(keys):
-            return sorted(str(key) for key in keys())[:40]
-    except Exception:
-        pass
-    return []
-
-def _ba_json_value(value):
-    if value is None or isinstance(value, (bool, int, str)):
-        return value
-    if isinstance(value, float):
-        return value
-    if isinstance(value, (list, tuple)):
-        return [_ba_json_value(item) for item in value]
-    if hasattr(value, '__iter__') and not isinstance(value, (bytes, bytearray)):
-        try:
-            return [_ba_json_value(item) for item in value]
-        except Exception:
-            pass
-    name = getattr(value, 'name', None)
-    if isinstance(name, str):
-        return name
-    return str(value)
-
-_BA_COLLECTIONS = {'Action': 'actions', 'Armature': 'armatures', 'Camera': 'cameras', 'Collection': 'collections', 'Curve': 'curves', 'Image': 'images', 'Lattice': 'lattices', 'Light': 'lights', 'LightProbe': 'lightprobes', 'Material': 'materials', 'Mesh': 'meshes', 'NodeTree': 'node_groups', 'Object': 'objects', 'Scene': 'scenes', 'Sound': 'sounds', 'Speaker': 'speakers', 'Text': 'texts', 'Texture': 'textures', 'World': 'worlds'}
-
-def _ba_find_datablock(name, type_name):
-    collection = getattr(bpy.data, _BA_COLLECTIONS.get(type_name or ''), None)
-    if collection is not None:
-        item = collection.get(name)
-        if item is not None:
-            return item
-    fallback = None
-    rna = getattr(bpy.data, 'bl_rna', None)
-    if rna is None:
-        return fallback
-    for prop in rna.properties:
-        if prop.type != 'COLLECTION':
-            continue
-        try:
-            collection = getattr(bpy.data, prop.identifier)
-            item = collection.get(name)
-        except Exception:
-            continue
-        if item is None:
-            continue
-        if type_name is None or type(item).__name__ == type_name:
-            return item
-        if fallback is None:
-            fallback = item
-    return fallback
-
-def _ba_resolve(tokens):
-    scene = bpy.context.scene
-    first = tokens[0][1]
-    if first == 'scene':
-        current = scene
-        rest = tokens[1:]
-    elif first == 'data':
-        current = bpy.data
-        rest = tokens[1:]
-    elif hasattr(bpy.data, first):
-        current = bpy.data
-        rest = tokens
-    elif scene is not None and hasattr(scene, first):
-        current = scene
-        rest = tokens
-    else:
-        return None, None, {'ok': False, 'error': 'not_found', 'message': "RNA path root '%s' not found" % first, 'segment': first, 'available': _ba_names(bpy.data)}
-    for seg in rest[:-1]:
-        try:
-            if seg[0] == 'a':
-                current = getattr(current, seg[1])
-            else:
-                current = current[seg[1]]
-        except Exception as exc:
-            return None, None, {'ok': False, 'error': 'not_found', 'message': "Cannot resolve segment '%s': %s: %s" % (str(seg[1]), type(exc).__name__, str(exc)), 'segment': seg[1], 'available': _ba_names(current)}
-    return current, rest[-1], None
-
-_parent, _leaf, _error = _ba_resolve(_tokens)
-if _error is not None:
-    result = _error
-elif _leaf[0] == 'a':
-    _name = _leaf[1]
-    _rna = getattr(_parent, 'bl_rna', None)
-    _prop = _rna.properties.get(_name) if _rna is not None else None
-    if _prop is not None and bool(getattr(_prop, 'is_readonly', False)):
-        result = {'ok': False, 'error': 'readonly', 'message': "Property '%s' is read-only" % _name}
-    else:
-        try:
-            _previous = getattr(_parent, _name)
-        except Exception:
-            _previous = None
-        _value_to_set = _value
-        _pointer_error = None
-        if _prop is not None and _prop.type == 'POINTER' and isinstance(_value, str):
-            _fixed = getattr(_prop, 'fixed_type', None)
-            _target = _ba_find_datablock(_value, _fixed.identifier if _fixed is not None else None)
-            if _target is None:
-                _pointer_error = "Target data-block '%s' not found for pointer '%s'" % (_value, _name)
-            else:
-                _value_to_set = _target
-        if _pointer_error is not None:
-            result = {'ok': False, 'error': 'not_found', 'message': _pointer_error}
-        else:
-            try:
-                setattr(_parent, _name, _value_to_set)
-                _new = getattr(_parent, _name)
-                result = {'ok': True, 'previous': _ba_json_value(_previous), 'value': _ba_json_value(_new), 'type': type(_new).__name__, 'rna_type': _prop.type if _prop is not None else None, 'changed': _ba_json_value(_previous) != _ba_json_value(_new)}
-            except Exception as exc:
-                result = {'ok': False, 'error': 'invalid', 'message': "Could not set '%s': %s: %s" % (_name, type(exc).__name__, str(exc))}
-else:
-    _key = _leaf[1]
-    try:
-        _previous = _parent[_key]
-        _existed = True
-    except Exception:
-        _previous = None
-        _existed = False
-    try:
-        _parent[_key] = _value
-        _new = _parent[_key]
-        result = {'ok': True, 'previous': _ba_json_value(_previous), 'value': _ba_json_value(_new), 'type': type(_new).__name__, 'rna_type': None, 'changed': (not _existed) or _ba_json_value(_previous) != _ba_json_value(_new)}
-    except Exception as exc:
-        result = {'ok': False, 'error': 'invalid', 'message': "Could not set key '%s': %s: %s" % (str(_key), type(exc).__name__, str(exc))}
-"#;
-
-const OPS_SHIM: &str = r#"import bpy, contextlib, traceback
-
-_op = params['idname']
-_args = params.get('args') or {}
-_override = params.get('context_override') or {}
-
-def _ba_resolve_override(override):
-    kwargs = {}
-    active_name = override.get('active_object')
-    if active_name is not None:
-        active = bpy.data.objects.get(active_name)
-        if active is None:
-            return None, ('object_not_found', "active_object '%s' not found" % active_name, active_name)
-        kwargs['active_object'] = active
-        kwargs['object'] = active
-    selected = []
-    for name in (override.get('selected_objects') or []):
-        obj = bpy.data.objects.get(name)
-        if obj is None:
-            return None, ('object_not_found', "selected object '%s' not found" % name, name)
-        selected.append(obj)
-    if selected:
-        kwargs['selected_objects'] = selected
-        kwargs['selected_editable_objects'] = selected
-    if override.get('mode') is not None:
-        kwargs['mode'] = str(override['mode'])
-    return kwargs, None
-
-if '.' not in _op:
-    result = {'ok': False, 'error': 'invalid_op', 'message': "Operator must be 'category.name'"}
-else:
-    category_name, operator_name = _op.rsplit('.', 1)
-    category = getattr(bpy.ops, category_name, None)
-    operator = getattr(category, operator_name, None) if category is not None else None
-    if operator is None:
-        result = {'ok': False, 'error': 'operator_not_found', 'message': "Operator '%s' not found" % _op}
-    else:
-        kwargs, error = _ba_resolve_override(_override)
-        if error is not None:
-            result = {'ok': False, 'error': error[0], 'message': error[1], 'object': error[2]}
-        else:
-            manager = bpy.context.temp_override(**kwargs) if kwargs else contextlib.nullcontext()
-            with manager:
-                poll_error = None
-                try:
-                    polled = bool(operator.poll())
-                except Exception as exc:
-                    polled = False
-                    poll_error = (type(exc).__name__ + ': ' + str(exc))[:500]
-                active = bpy.context.active_object
-                active_name = active.name if active is not None else None
-                if not polled:
-                    result = {'ok': True, 'polled': False, 'poll_error': poll_error, 'status': [], 'active_object': active_name}
-                else:
-                    try:
-                        status = operator(**_args)
-                        result = {'ok': True, 'polled': True, 'poll_error': None, 'status': sorted(str(item) for item in (status or [])), 'active_object': active_name}
-                    except Exception as exc:
-                        result = {'ok': False, 'error': 'operator_failed', 'message': (type(exc).__name__ + ': ' + str(exc))[:500], 'traceback': traceback.format_exc()[-2000:]}
-"#;

@@ -104,16 +104,38 @@ unsafe extern "C" {
     pub fn ba_version() -> *const c_char;
     pub fn ba_last_error() -> *const c_char;
     pub fn ba_free_string(s: *mut c_char);
+    pub fn ba_free_bytes(buf: *mut u8);
     pub fn ba_gpu_info_json(out_json: *mut *mut c_char) -> c_int;
 
     pub fn ba_file_reset(width: i32, height: i32, samples: i32, fps: i32) -> c_int;
-    pub fn ba_file_open(filepath: *const c_char, allow_scripts: i32, out_object_count: *mut i32) -> c_int;
-    pub fn ba_file_save(filepath: *const c_char, copy: i32, compress: i32, out_bytes: *mut u64) -> c_int;
+    pub fn ba_file_open(
+        filepath: *const c_char,
+        allow_scripts: i32,
+        out_object_count: *mut i32,
+    ) -> c_int;
+    pub fn ba_file_save(
+        filepath: *const c_char,
+        copy: i32,
+        compress: i32,
+        out_bytes: *mut u64,
+    ) -> c_int;
 
-    pub fn ba_custom_prop_get_f64(obj_name: *const c_char, prop_name: *const c_char, out_value: *mut c_double) -> c_int;
-    pub fn ba_custom_prop_set_f64(obj_name: *const c_char, prop_name: *const c_char, value: c_double) -> c_int;
+    pub fn ba_custom_prop_get_f64(
+        obj_name: *const c_char,
+        prop_name: *const c_char,
+        out_value: *mut c_double,
+    ) -> c_int;
+    pub fn ba_custom_prop_set_f64(
+        obj_name: *const c_char,
+        prop_name: *const c_char,
+        value: c_double,
+    ) -> c_int;
 
-    pub fn ba_object_create(type_name: *const c_char, name: *const c_char, out_name: *mut *mut c_char) -> c_int;
+    pub fn ba_object_create(
+        type_name: *const c_char,
+        name: *const c_char,
+        out_name: *mut *mut c_char,
+    ) -> c_int;
     pub fn ba_object_delete(name: *const c_char, purge_orphans: i32) -> c_int;
     pub fn ba_object_transform(
         name: *const c_char,
@@ -159,6 +181,104 @@ unsafe extern "C" {
     pub fn ba_op_poll(op_idname: *const c_char, out_can_run: *mut i32) -> c_int;
     pub fn ba_python_exec(code: *const c_char, out_json: *mut *mut c_char) -> c_int;
     pub fn ba_python_run_file(filepath: *const c_char, out_json: *mut *mut c_char) -> c_int;
+
+    pub fn ba_custom_props_op_json(
+        op: *const c_char,
+        obj_name: *const c_char,
+        payload_json: *const c_char,
+        out_json: *mut *mut c_char,
+    ) -> c_int;
+    pub fn ba_rna_prop_info_json(path: *const c_char, out_json: *mut *mut c_char) -> c_int;
+    pub fn ba_rna_set_any_json(
+        path: *const c_char,
+        value_json: *const c_char,
+        out_json: *mut *mut c_char,
+    ) -> c_int;
+    pub fn ba_object_op_json(
+        op: *const c_char,
+        payload_json: *const c_char,
+        out_json: *mut *mut c_char,
+    ) -> c_int;
+    pub fn ba_mesh_build_json(
+        obj_name: *const c_char,
+        data_json: *const c_char,
+        out_json: *mut *mut c_char,
+    ) -> c_int;
+    pub fn ba_mesh_set_smooth(obj_name: *const c_char, smooth: i32) -> c_int;
+    pub fn ba_bmesh_ops_json(
+        obj_name: *const c_char,
+        ops_json: *const c_char,
+        out_json: *mut *mut c_char,
+    ) -> c_int;
+    pub fn ba_modifier_op_json(
+        op: *const c_char,
+        payload_json: *const c_char,
+        out_json: *mut *mut c_char,
+    ) -> c_int;
+    pub fn ba_constraint_op_json(
+        op: *const c_char,
+        payload_json: *const c_char,
+        out_json: *mut *mut c_char,
+    ) -> c_int;
+    pub fn ba_datablock_op_json(
+        op: *const c_char,
+        payload_json: *const c_char,
+        out_json: *mut *mut c_char,
+    ) -> c_int;
+    pub fn ba_node_tree_op_json(
+        op: *const c_char,
+        payload_json: *const c_char,
+        out_json: *mut *mut c_char,
+    ) -> c_int;
+    pub fn ba_driver_op_json(
+        op: *const c_char,
+        payload_json: *const c_char,
+        out_json: *mut *mut c_char,
+    ) -> c_int;
+    pub fn ba_anim_op_json(
+        op: *const c_char,
+        payload_json: *const c_char,
+        out_json: *mut *mut c_char,
+    ) -> c_int;
+    pub fn ba_inspect_op_json(
+        op: *const c_char,
+        payload_json: *const c_char,
+        out_json: *mut *mut c_char,
+    ) -> c_int;
+    pub fn ba_oracle_introspect_json(
+        request_json: *const c_char,
+        out_json: *mut *mut c_char,
+    ) -> c_int;
+    pub fn ba_render_frames(
+        opts: *const BaAnimOpts,
+        frames: *const i32,
+        frames_len: u32,
+        cb: BaProgressCb,
+        user_data: *mut c_void,
+        out_res: *mut BaAnimResult,
+    ) -> c_int;
+    pub fn ba_render_result_pixels(
+        opts: *const BaRenderOpts,
+        out_rgba: *mut *mut u8,
+        out_len: *mut u32,
+        out_res: *mut BaRenderResult,
+    ) -> c_int;
+    pub fn ba_op_call_json(
+        op_idname: *const c_char,
+        args_json: *const c_char,
+        override_json: *const c_char,
+        out_json: *mut *mut c_char,
+    ) -> c_int;
+    pub fn ba_bake_op_json(
+        op: *const c_char,
+        payload_json: *const c_char,
+        out_json: *mut *mut c_char,
+    ) -> c_int;
+    pub fn ba_asset_io_json(
+        op: *const c_char,
+        payload_json: *const c_char,
+        out_json: *mut *mut c_char,
+    ) -> c_int;
 }
 
 #[derive(Debug, Clone)]
@@ -256,7 +376,13 @@ impl BlenderEngine {
     pub fn file_open(&self, path: impl AsRef<Path>, allow_scripts: bool) -> Result<i32> {
         let c_path = cstr(&path.as_ref().to_string_lossy())?;
         let mut count: i32 = 0;
-        check(unsafe { ba_file_open(c_path.as_ptr(), if allow_scripts { 1 } else { 0 }, &mut count) })?;
+        check(unsafe {
+            ba_file_open(
+                c_path.as_ptr(),
+                if allow_scripts { 1 } else { 0 },
+                &mut count,
+            )
+        })?;
         Ok(count)
     }
 
@@ -314,7 +440,13 @@ impl BlenderEngine {
         let p_rot = rot.as_ref().map_or(std::ptr::null(), |v| v.as_ptr());
         let p_scale = scale.as_ref().map_or(std::ptr::null(), |v| v.as_ptr());
         check(unsafe {
-            ba_object_transform(c_name.as_ptr(), p_loc, p_rot, p_scale, if delta { 1 } else { 0 })
+            ba_object_transform(
+                c_name.as_ptr(),
+                p_loc,
+                p_rot,
+                p_scale,
+                if delta { 1 } else { 0 },
+            )
         })
     }
 
@@ -340,7 +472,7 @@ impl BlenderEngine {
         face_sizes: &[i32],
         smooth: bool,
     ) -> Result<()> {
-        if verts_xyz.len() % 3 != 0 {
+        if !verts_xyz.len().is_multiple_of(3) {
             return Err(ShimError {
                 code: BA_ERR_INVALID_ARG,
                 message: "verts_xyz length must be a multiple of 3".to_string(),
@@ -391,7 +523,9 @@ impl BlenderEngine {
 
     pub fn rna_set_f32_array(&self, path: &str, values: &[f32]) -> Result<()> {
         let c_path = cstr(path)?;
-        check(unsafe { ba_rna_set_f32_array(c_path.as_ptr(), values.as_ptr(), values.len() as u32) })
+        check(unsafe {
+            ba_rna_set_f32_array(c_path.as_ptr(), values.as_ptr(), values.len() as u32)
+        })
     }
 
     pub fn scene_set_frame(&self, frame: i32) -> Result<()> {
@@ -414,6 +548,7 @@ impl BlenderEngine {
         Ok(unsafe { take_owned_string(out) })
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub fn render_frame(
         &self,
         filepath: &str,
@@ -447,7 +582,10 @@ impl BlenderEngine {
         Ok(res)
     }
 
-    pub fn render_anim(
+    /// # Safety
+    /// `user_data` must remain valid for the duration of the render if `cb` is `Some`.
+    #[allow(clippy::too_many_arguments)]
+    pub unsafe fn render_anim(
         &self,
         filepath_pattern: &str,
         engine: Option<&str>,
@@ -513,6 +651,253 @@ impl BlenderEngine {
         let c_path = cstr(&path.as_ref().to_string_lossy())?;
         let mut out: *mut c_char = std::ptr::null_mut();
         check(unsafe { ba_python_run_file(c_path.as_ptr(), &mut out) })?;
+        Ok(unsafe { take_owned_string(out) })
+    }
+
+    pub fn custom_props_op_json(&self, op: &str, obj: &str, payload: &str) -> Result<String> {
+        let c_op = cstr(op)?;
+        let c_obj = cstr(obj)?;
+        let c_p = cstr(payload)?;
+        let mut out: *mut c_char = std::ptr::null_mut();
+        check(unsafe {
+            ba_custom_props_op_json(c_op.as_ptr(), c_obj.as_ptr(), c_p.as_ptr(), &mut out)
+        })?;
+        Ok(unsafe { take_owned_string(out) })
+    }
+
+    pub fn rna_prop_info_json(&self, path: &str) -> Result<String> {
+        let c_path = cstr(path)?;
+        let mut out: *mut c_char = std::ptr::null_mut();
+        check(unsafe { ba_rna_prop_info_json(c_path.as_ptr(), &mut out) })?;
+        Ok(unsafe { take_owned_string(out) })
+    }
+
+    pub fn rna_set_any_json(&self, path: &str, value_json: &str) -> Result<String> {
+        let c_path = cstr(path)?;
+        let c_val = cstr(value_json)?;
+        let mut out: *mut c_char = std::ptr::null_mut();
+        check(unsafe { ba_rna_set_any_json(c_path.as_ptr(), c_val.as_ptr(), &mut out) })?;
+        Ok(unsafe { take_owned_string(out) })
+    }
+
+    pub fn object_op_json(&self, op: &str, payload: &str) -> Result<String> {
+        let c_op = cstr(op)?;
+        let c_p = cstr(payload)?;
+        let mut out: *mut c_char = std::ptr::null_mut();
+        check(unsafe { ba_object_op_json(c_op.as_ptr(), c_p.as_ptr(), &mut out) })?;
+        Ok(unsafe { take_owned_string(out) })
+    }
+
+    pub fn mesh_build_json(&self, obj: &str, data_json: &str) -> Result<String> {
+        let c_obj = cstr(obj)?;
+        let c_d = cstr(data_json)?;
+        let mut out: *mut c_char = std::ptr::null_mut();
+        check(unsafe { ba_mesh_build_json(c_obj.as_ptr(), c_d.as_ptr(), &mut out) })?;
+        Ok(unsafe { take_owned_string(out) })
+    }
+
+    pub fn mesh_set_smooth(&self, obj: &str, smooth: bool) -> Result<()> {
+        let c_obj = cstr(obj)?;
+        check(unsafe { ba_mesh_set_smooth(c_obj.as_ptr(), if smooth { 1 } else { 0 }) })
+    }
+
+    pub fn bmesh_ops_json(&self, obj: &str, ops_json: &str) -> Result<String> {
+        let c_obj = cstr(obj)?;
+        let c_ops = cstr(ops_json)?;
+        let mut out: *mut c_char = std::ptr::null_mut();
+        check(unsafe { ba_bmesh_ops_json(c_obj.as_ptr(), c_ops.as_ptr(), &mut out) })?;
+        Ok(unsafe { take_owned_string(out) })
+    }
+
+    pub fn modifier_op_json(&self, op: &str, payload: &str) -> Result<String> {
+        let c_op = cstr(op)?;
+        let c_p = cstr(payload)?;
+        let mut out: *mut c_char = std::ptr::null_mut();
+        check(unsafe { ba_modifier_op_json(c_op.as_ptr(), c_p.as_ptr(), &mut out) })?;
+        Ok(unsafe { take_owned_string(out) })
+    }
+
+    pub fn constraint_op_json(&self, op: &str, payload: &str) -> Result<String> {
+        let c_op = cstr(op)?;
+        let c_p = cstr(payload)?;
+        let mut out: *mut c_char = std::ptr::null_mut();
+        check(unsafe { ba_constraint_op_json(c_op.as_ptr(), c_p.as_ptr(), &mut out) })?;
+        Ok(unsafe { take_owned_string(out) })
+    }
+
+    pub fn datablock_op_json(&self, op: &str, payload: &str) -> Result<String> {
+        let c_op = cstr(op)?;
+        let c_p = cstr(payload)?;
+        let mut out: *mut c_char = std::ptr::null_mut();
+        check(unsafe { ba_datablock_op_json(c_op.as_ptr(), c_p.as_ptr(), &mut out) })?;
+        Ok(unsafe { take_owned_string(out) })
+    }
+
+    pub fn node_tree_op_json(&self, op: &str, payload: &str) -> Result<String> {
+        let c_op = cstr(op)?;
+        let c_p = cstr(payload)?;
+        let mut out: *mut c_char = std::ptr::null_mut();
+        check(unsafe { ba_node_tree_op_json(c_op.as_ptr(), c_p.as_ptr(), &mut out) })?;
+        Ok(unsafe { take_owned_string(out) })
+    }
+
+    pub fn driver_op_json(&self, op: &str, payload: &str) -> Result<String> {
+        let c_op = cstr(op)?;
+        let c_p = cstr(payload)?;
+        let mut out: *mut c_char = std::ptr::null_mut();
+        check(unsafe { ba_driver_op_json(c_op.as_ptr(), c_p.as_ptr(), &mut out) })?;
+        Ok(unsafe { take_owned_string(out) })
+    }
+
+    pub fn anim_op_json(&self, op: &str, payload: &str) -> Result<String> {
+        let c_op = cstr(op)?;
+        let c_p = cstr(payload)?;
+        let mut out: *mut c_char = std::ptr::null_mut();
+        check(unsafe { ba_anim_op_json(c_op.as_ptr(), c_p.as_ptr(), &mut out) })?;
+        Ok(unsafe { take_owned_string(out) })
+    }
+
+    pub fn inspect_op_json(&self, op: &str, payload: &str) -> Result<String> {
+        let c_op = cstr(op)?;
+        let c_p = cstr(payload)?;
+        let mut out: *mut c_char = std::ptr::null_mut();
+        check(unsafe { ba_inspect_op_json(c_op.as_ptr(), c_p.as_ptr(), &mut out) })?;
+        Ok(unsafe { take_owned_string(out) })
+    }
+
+    pub fn oracle_introspect_json(&self, request: &str) -> Result<String> {
+        let c_req = cstr(request)?;
+        let mut out: *mut c_char = std::ptr::null_mut();
+        check(unsafe { ba_oracle_introspect_json(c_req.as_ptr(), &mut out) })?;
+        Ok(unsafe { take_owned_string(out) })
+    }
+
+    /// # Safety
+    /// `user_data` must remain valid for the duration of the render if `cb` is `Some`.
+    #[allow(clippy::too_many_arguments)]
+    pub unsafe fn render_frames(
+        &self,
+        filepath_pattern: &str,
+        engine: Option<&str>,
+        frames: &[i32],
+        width: i32,
+        height: i32,
+        samples: i32,
+        simplify_subdiv: i32,
+        cb: BaProgressCb,
+        user_data: *mut c_void,
+    ) -> Result<BaAnimResult> {
+        let c_fp = cstr(filepath_pattern)?;
+        let c_eng = match engine {
+            Some(e) => Some(cstr(e)?),
+            None => None,
+        };
+        let opts = BaAnimOpts {
+            filepath_pattern: c_fp.as_ptr(),
+            engine: c_eng.as_ref().map_or(std::ptr::null(), |s| s.as_ptr()),
+            frame_start: *frames.first().unwrap_or(&1),
+            frame_end: *frames.last().unwrap_or(&1),
+            frame_step: 1,
+            width,
+            height,
+            percentage: 100,
+            samples,
+            simplify_subdiv,
+            png_compression: 15,
+        };
+        let mut res = BaAnimResult::default();
+        check(unsafe {
+            ba_render_frames(
+                &opts,
+                frames.as_ptr(),
+                frames.len() as u32,
+                cb,
+                user_data,
+                &mut res,
+            )
+        })?;
+        Ok(res)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn render_result_pixels(
+        &self,
+        engine: Option<&str>,
+        frame: Option<i32>,
+        width: i32,
+        height: i32,
+        samples: i32,
+        simplify_subdiv: i32,
+    ) -> Result<(Vec<u8>, BaRenderResult)> {
+        let c_eng = match engine {
+            Some(e) => Some(cstr(e)?),
+            None => None,
+        };
+        let opts = BaRenderOpts {
+            filepath: std::ptr::null(),
+            engine: c_eng.as_ref().map_or(std::ptr::null(), |s| s.as_ptr()),
+            frame: frame.unwrap_or(1),
+            use_frame: if frame.is_some() { 1 } else { 0 },
+            width,
+            height,
+            percentage: 100,
+            samples,
+            simplify_subdiv,
+            png_compression: 0,
+            write_still: 0,
+        };
+        let mut ptr: *mut u8 = std::ptr::null_mut();
+        let mut len: u32 = 0;
+        let mut res = BaRenderResult::default();
+        check(unsafe { ba_render_result_pixels(&opts, &mut ptr, &mut len, &mut res) })?;
+        let data = if ptr.is_null() || len == 0 {
+            Vec::new()
+        } else {
+            let slice = unsafe { std::slice::from_raw_parts(ptr, len as usize) };
+            let vec = slice.to_vec();
+            unsafe { ba_free_bytes(ptr) };
+            vec
+        };
+        Ok((data, res))
+    }
+
+    pub fn op_call_json(
+        &self,
+        op: &str,
+        args: &str,
+        override_json: Option<&str>,
+    ) -> Result<String> {
+        let c_op = cstr(op)?;
+        let c_args = cstr(args)?;
+        let c_ov = match override_json {
+            Some(s) => Some(cstr(s)?),
+            None => None,
+        };
+        let mut out: *mut c_char = std::ptr::null_mut();
+        check(unsafe {
+            ba_op_call_json(
+                c_op.as_ptr(),
+                c_args.as_ptr(),
+                c_ov.as_ref().map_or(std::ptr::null(), |s| s.as_ptr()),
+                &mut out,
+            )
+        })?;
+        Ok(unsafe { take_owned_string(out) })
+    }
+
+    pub fn bake_op_json(&self, op: &str, payload: &str) -> Result<String> {
+        let c_op = cstr(op)?;
+        let c_p = cstr(payload)?;
+        let mut out: *mut c_char = std::ptr::null_mut();
+        check(unsafe { ba_bake_op_json(c_op.as_ptr(), c_p.as_ptr(), &mut out) })?;
+        Ok(unsafe { take_owned_string(out) })
+    }
+
+    pub fn asset_io_json(&self, op: &str, payload: &str) -> Result<String> {
+        let c_op = cstr(op)?;
+        let c_p = cstr(payload)?;
+        let mut out: *mut c_char = std::ptr::null_mut();
+        check(unsafe { ba_asset_io_json(c_op.as_ptr(), c_p.as_ptr(), &mut out) })?;
         Ok(unsafe { take_owned_string(out) })
     }
 }

@@ -52,403 +52,217 @@ const ROTATION_MODES: [&str; 8] = [
     "QUATERNION",
 ];
 
-/// Shared Python prelude for the rig snippets. Params arrive as a JSON document so
-/// no user-controlled text is ever interpolated into Python source.
-const PY_PRELUDE: &str = r#"
-import bpy, json, math
-
-P = json.loads(__BA_PARAMS__)
-
-def fail(kind, message, **details):
-    return {"ok": False, "error": {"kind": kind, "message": str(message), "details": details}}
-
-def ok(value):
-    return {"ok": True, "value": value}
-
-def missing(name):
-    return fail("not_found", "Object '%s' not found" % name, object=name,
-                available=sorted(o.name for o in bpy.data.objects)[:50])
-
-def number(value):
-    if isinstance(value, bool) or not isinstance(value, (int, float)):
-        return None
-    f = float(value)
-    if not math.isfinite(f) or abs(f) > 1e38:
-        return None
-    return f
-
-def jsonable(value, digits=5):
-    if value is None or isinstance(value, bool) or isinstance(value, str):
-        return value
-    if isinstance(value, float):
-        if not math.isfinite(value):
-            return None
-        return round(value, digits)
-    if isinstance(value, int):
-        return value
-    if hasattr(value, "__len__") and not isinstance(value, (str, bytes, bytearray)):
-        try:
-            return [jsonable(v, digits) for v in value]
-        except Exception:
-            return str(value)
-    return str(value)
-
-def remove_drivers_at(obj, data_path, index):
-    ad = getattr(obj, "animation_data", None)
-    if ad is None:
-        return 0
-    matches = [(fc.data_path, int(fc.array_index)) for fc in ad.drivers
-               if fc.data_path == data_path and (index < 0 or fc.array_index == index)]
-    for path, array_index in matches:
-        obj.driver_remove(path, array_index)
-    return len(matches)
-
-def configure_variable(driver, spec, seen):
-    name = str(spec["name"])
-    if name in seen:
-        return fail("validation", "Duplicate driver variable name '%s'" % name, variable=name)
-    seen.add(name)
-    var = driver.variables.new()
-    var.name = name
-    if not var.is_name_valid:
-        return fail("validation", "Invalid driver variable name '%s'" % name, variable=name)
-    var_type = str(spec.get("type") or "SINGLE_PROP")
-    var.type = var_type
-    target = bpy.data.objects.get(str(spec["target"]))
-    if target is None:
-        return missing(str(spec["target"]))
-    first = var.targets[0]
-    first.id = target
-    if spec.get("bone_target"):
-        first.bone_target = str(spec["bone_target"])
-    if var_type == "SINGLE_PROP":
-        data_path = spec.get("data_path")
-        if not data_path:
-            return fail("validation", "SINGLE_PROP variable '%s' requires a data_path" % name,
-                        variable=name)
-        first.data_path = str(data_path)
-    elif var_type == "TRANSFORMS":
-        first.transform_type = str(spec.get("transform_type") or "LOC_X")
-        first.transform_space = str(spec.get("transform_space") or "WORLD_SPACE")
-    else:
-        target2_name = spec.get("target2")
-        if not target2_name:
-            return fail("validation", "%s variable '%s' requires target2 (a second object)" % (var_type, name),
-                        variable=name, type=var_type)
-        second = var.targets[1]
-        second.id = bpy.data.objects.get(str(target2_name))
-        if second.id is None:
-            return missing(str(target2_name))
-        if spec.get("bone_target2"):
-            second.bone_target = str(spec["bone_target2"])
-        space = str(spec.get("transform_space") or "WORLD_SPACE")
-        first.transform_space = space
-        second.transform_space = space
-        if var_type == "ROTATION_DIFF" and spec.get("rotation_mode"):
-            mode = str(spec["rotation_mode"])
-            first.rotation_mode = mode
-            second.rotation_mode = mode
-    if spec.get("fallback") is not None:
-        first.use_fallback_value = True
-        first.fallback_value = float(spec["fallback"])
-    return None
-
-def control_snapshot(obj, name):
-    data = obj.id_properties_ui(name).as_dict()
-    return {
-        "name": name,
-        "value": jsonable(obj.get(name)),
-        "default": jsonable(data.get("default")),
-        "min": number(data.get("min")),
-        "max": number(data.get("max")),
-        "soft_min": number(data.get("soft_min")),
-        "soft_max": number(data.get("soft_max")),
-        "description": data.get("description"),
-        "subtype": data.get("subtype"),
-    }
-"#;
-
-/// Report which objects exist and which controls are already present.
-const PY_CONTROLS_INSPECT: &str = r#"
-def _op():
-    obj = bpy.data.objects.get(P["object"])
-    if obj is None:
-        return ok({"exists": False, "object_type": None, "controls": {},
-                   "available": sorted(o.name for o in bpy.data.objects)[:50]})
-    controls = {}
-    for name in P["names"]:
-        is_new = name not in obj
-        controls[name] = {"is_new": is_new,
-                          "value": None if is_new else jsonable(obj.get(name))}
-    return ok({"exists": True, "object_type": obj.type, "controls": controls,
-               "available": sorted(o.name for o in bpy.data.objects)[:50]})
-"#;
-
-/// Apply an already-validated control plan (create object/props, set UI metadata).
-const PY_CONTROLS_APPLY: &str = r#"
-def _op():
-    scene = bpy.context.scene
-    obj = bpy.data.objects.get(P["object"])
-    created_object = False
-    if obj is None:
-        if not P["create_empty_if_missing"]:
-            return missing(P["object"])
-        obj = bpy.data.objects.new(P["object"], None)
-        obj.empty_display_type = "PLAIN_AXES"
-        obj.empty_display_size = 0.5
-        scene.collection.objects.link(obj)
-        created_object = True
-
-    for control in P["controls"]:
-        name = control["name"]
-        is_new = bool(control["is_new"])
-        value = control["value"]
-        if control.get("set_value", True):
-            try:
-                obj[name] = value
-            except Exception as exc:
-                return fail("validation", "Cannot set control '%s' on '%s': %s" % (name, obj.name, exc),
-                            control=name, object=obj.name)
-
-        ui_kwargs = {}
-        if control.get("has_description"):
-            ui_kwargs["description"] = control["description"]
-        if control.get("has_subtype"):
-            ui_kwargs["subtype"] = control["subtype"]
-        if control.get("has_default") or is_new:
-            ui_kwargs["default"] = value
-        for key in ("min", "max", "soft_min", "soft_max", "step", "precision"):
-            if control.get(key) is not None:
-                ui_kwargs[key] = control[key]
-        if ui_kwargs:
-            try:
-                obj.id_properties_ui(name).update(**ui_kwargs)
-            except (TypeError, ValueError) as exc:
-                if is_new:
-                    try:
-                        del obj[name]
-                    except Exception:
-                        pass
-                return fail("validation",
-                            "Invalid UI metadata for control '%s': %s" % (name, exc),
-                            control=name, fields=sorted(ui_kwargs.keys()))
-
-    obj.update_tag()
-    snapshots = [control_snapshot(obj, control["name"]) for control in P["controls"]]
-    return ok({"object": obj.name, "object_type": obj.type,
-               "created_object": created_object, "controls": snapshots})
-"#;
-
-/// Pre-flight existence checks for the driven object and all variable targets.
-const PY_DRIVE_CHECK: &str = r#"
-def _op():
-    driven = bpy.data.objects.get(P["object"])
-    missing_targets = []
-    for var in P["variables"]:
-        if bpy.data.objects.get(str(var["target"])) is None:
-            missing_targets.append({"variable": var["name"], "field": "target",
-                                    "object": var["target"]})
-        if var.get("target2") is not None and bpy.data.objects.get(str(var["target2"])) is None:
-            missing_targets.append({"variable": var["name"], "field": "target2",
-                                    "object": var["target2"]})
-    return ok({"object_exists": driven is not None,
-               "missing": missing_targets,
-               "available": sorted(o.name for o in bpy.data.objects)[:50]})
-"#;
-
-/// Add/replace a driver and report the simple-expression guard outcome.
-const PY_DRIVE_APPLY: &str = r#"
-def _op():
-    obj = bpy.data.objects.get(P["object"])
-    if obj is None:
-        return missing(P["object"])
-    path = P["data_path"]
-    index = int(P["index"])
-    expression = P["expression"]
-    context = {"object": obj.name, "data_path": path, "index": index}
-
-    remove_drivers_at(obj, path, index)
-    try:
-        created = obj.driver_add(path, index) if index >= 0 else obj.driver_add(path)
-    except (TypeError, ValueError) as exc:
-        return fail("validation",
-                    "Cannot add a driver at '%s' (index %d): %s" % (path, index, exc),
-                    **context)
-
-    if isinstance(created, list):
-        array_length = len(created)
-        remove_drivers_at(obj, path, -1)
-        return fail("validation",
-                    "'%s' is an array property; pass an explicit index from 0 to %d (got index %d)"
-                    % (path, array_length - 1, index),
-                    array_length=array_length, **context)
-
-    driver = created.driver
-    try:
-        driver.type = "SCRIPTED"
-        driver.expression = expression
-        seen = set()
-        for var_spec in P["variables"]:
-            err = configure_variable(driver, var_spec, seen)
-            if err is not None:
-                remove_drivers_at(obj, path, index)
-                return err
-        is_simple = bool(driver.is_simple_expression)
-        is_valid = bool(driver.is_valid)
-        if not is_simple and not P["allow_python_expr"]:
-            remove_drivers_at(obj, path, index)
-            return fail("unsafe",
-                        "Driver expression for '%s.%s[%d]' is not a simple expression and was removed. %s"
-                        % (obj.name, path, index, P["unsafe_hint"]),
-                        expression=expression, is_simple_expression=is_simple,
-                        is_valid=is_valid, **context)
-    except Exception as exc:
-        remove_drivers_at(obj, path, index)
-        return fail("blender",
-                    "Failed to configure driver on '%s.%s[%d]': %s" % (obj.name, path, index, exc),
-                    expression=expression, **context)
-
-    obj.update_tag()
-    return ok({"is_simple_expression": is_simple, "is_valid": is_valid,
-               "variables_count": len(driver.variables)})
-"#;
-
-/// Remove drivers matching path/index, or every driver on the object.
-const PY_UNDRIVE_APPLY: &str = r#"
-def _op():
-    obj = bpy.data.objects.get(P["object"])
-    if obj is None:
-        return missing(P["object"])
-    ad = getattr(obj, "animation_data", None)
-    fcurves = list(ad.drivers) if ad is not None else []
-    if P["all"]:
-        matches = list(fcurves)
-    else:
-        matches = [fc for fc in fcurves
-                   if fc.data_path == P["data_path"]
-                   and (int(P["index"]) < 0 or fc.array_index == int(P["index"]))]
-    removed = [{"data_path": fc.data_path, "index": int(fc.array_index)} for fc in matches]
-    for fc in matches:
-        obj.driver_remove(fc.data_path, fc.array_index)
-    obj.update_tag()
-    remaining = len(obj.animation_data.drivers) if obj.animation_data is not None else 0
-    return ok({"removed": removed, "remaining_count": remaining})
-"#;
-
-// TEMP_PY_ADAPTER: the single `ba_python_exec` call site shared by every `exec_*`
-// adapter in this file. Delete together with the adapters once their SHIM_TODOs land.
-fn run_temp_python(
-    engine: &BlenderEngine,
-    body: &str,
-    payload: &Value,
-) -> Result<Value, CommandError> {
-    let text = serde_json::to_string(payload).map_err(|e| {
-        CommandError::new(
-            ErrorCode::InternalError,
-            format!("Cannot serialize shim payload: {e}"),
-        )
-    })?;
-    let literal = serde_json::to_string(&text).map_err(|e| {
-        CommandError::new(
-            ErrorCode::InternalError,
-            format!("Cannot encode shim payload: {e}"),
-        )
-    })?;
-    let program = format!(
-        "{}\n{}\nresult = _op()\n",
-        PY_PRELUDE.replace("__BA_PARAMS__", &literal),
-        body
-    );
-    let raw = engine.python_exec(&program).map_err(map_shim_err)?;
-    let outer: Value = serde_json::from_str(&raw).map_err(|e| {
-        CommandError::new(
-            ErrorCode::BlenderError,
-            format!("Malformed reply from Blender python shim: {e}"),
-        )
-    })?;
-    if outer.get("ok").and_then(Value::as_bool) != Some(true) {
-        let tb = outer.get("traceback").and_then(Value::as_str).unwrap_or("");
-        return Err(CommandError::new(
-            ErrorCode::BlenderError,
-            format!("Blender python shim raised: {}", tb.trim()),
-        )
-        .with_details(json!({"traceback": tb})));
-    }
-    let res = outer.get("result").cloned().unwrap_or(Value::Null);
-    if res.get("ok").and_then(Value::as_bool) == Some(true) {
-        Ok(res.get("value").cloned().unwrap_or(Value::Null))
-    } else {
-        Err(py_error(&res))
-    }
+fn scene_objects_list(engine: &BlenderEngine) -> Result<Vec<String>, CommandError> {
+    let raw = engine.scene_state_digest_json().map_err(map_shim_err)?;
+    let val: Value = serde_json::from_str(&raw).unwrap_or(json!({}));
+    let mut names: Vec<String> = val
+        .get("objects")
+        .and_then(Value::as_object)
+        .map(|m| m.keys().cloned().collect())
+        .unwrap_or_default();
+    names.sort();
+    Ok(names)
 }
 
-/// Execution step for `rig.define_controls`: read object type and which requested
-/// controls already exist plus their current values. Selection/bounds decisions stay
-/// in Rust; this adapter only reads Blender state.
-// SHIM_TODO(ba_rig_control_inspect_json: int32_t ba_rig_control_inspect_json(const char *payload_json, char **out_json));
-// TEMP_PY_ADAPTER
 fn exec_control_inspect(engine: &BlenderEngine, payload: &Value) -> Result<Value, CommandError> {
-    run_temp_python(engine, PY_CONTROLS_INSPECT, payload)
-}
-
-/// Execution step for `rig.define_controls`: create the control empty when needed and
-/// apply an already-validated plan (values, UI metadata), returning control snapshots.
-// SHIM_TODO(ba_rig_control_define_json: int32_t ba_rig_control_define_json(const char *payload_json, char **out_json));
-// TEMP_PY_ADAPTER
-fn exec_control_define(engine: &BlenderEngine, payload: &Value) -> Result<Value, CommandError> {
-    run_temp_python(engine, PY_CONTROLS_APPLY, payload)
-}
-
-/// Execution step for `rig.drive`: confirm the driven object and every variable
-/// target exist before any driver state is touched.
-// SHIM_TODO(ba_rig_driver_check_json: int32_t ba_rig_driver_check_json(const char *payload_json, char **out_json));
-// TEMP_PY_ADAPTER
-fn exec_driver_check(engine: &BlenderEngine, payload: &Value) -> Result<Value, CommandError> {
-    run_temp_python(engine, PY_DRIVE_CHECK, payload)
-}
-
-/// Execution step for `rig.drive`: replace the driver on one channel, attach variables
-/// and report Blender's simple-expression/valid flags (guard decision stays in Rust).
-// SHIM_TODO(ba_rig_driver_set_json: int32_t ba_rig_driver_set_json(const char *payload_json, char **out_json));
-// TEMP_PY_ADAPTER
-fn exec_driver_set(engine: &BlenderEngine, payload: &Value) -> Result<Value, CommandError> {
-    run_temp_python(engine, PY_DRIVE_APPLY, payload)
-}
-
-/// Execution step for `rig.undrive`: remove matching driver F-curves, report what was
-/// removed and how many remain. Matching rules are decided in Rust.
-// SHIM_TODO(ba_rig_driver_remove_json: int32_t ba_rig_driver_remove_json(const char *payload_json, char **out_json));
-// TEMP_PY_ADAPTER
-fn exec_driver_remove(engine: &BlenderEngine, payload: &Value) -> Result<Value, CommandError> {
-    run_temp_python(engine, PY_UNDRIVE_APPLY, payload)
-}
-
-fn py_error(res: &Value) -> CommandError {
-    let err = res.get("error").cloned().unwrap_or(Value::Null);
-    let kind = err.get("kind").and_then(Value::as_str).unwrap_or("");
-    let code = match kind {
-        "not_found" => ErrorCode::NotFound,
-        "validation" => ErrorCode::ValidationError,
-        "invalid_state" => ErrorCode::InvalidState,
-        "unsafe" => ErrorCode::DriverUnsafe,
-        _ => ErrorCode::BlenderError,
-    };
-    let message = err
-        .get("message")
-        .and_then(Value::as_str)
-        .unwrap_or("Blender operation failed")
-        .to_string();
-    let details = err.get("details").cloned().unwrap_or_else(|| json!({}));
-    CommandError::new(code, message)
-        .with_details(details)
-        .with_hint(match kind {
-            "not_found" => {
-                "Check names with `scene.inspect`; objects can be created with `object.create`."
-            }
-            "unsafe" => DRIVER_UNSAFE_HINT,
-            "invalid_state" => "Link the object into the current scene before rigging it.",
-            _ => "Run `ba describe <command>` to check paths, indices and types.",
+    let object = payload.get("object").and_then(Value::as_str).unwrap_or("");
+    let names: Vec<String> = payload
+        .get("names")
+        .and_then(Value::as_array)
+        .map(|a| {
+            a.iter()
+                .filter_map(|v| v.as_str().map(str::to_string))
+                .collect()
         })
+        .unwrap_or_default();
+    let available = scene_objects_list(engine)?;
+    if !available.iter().any(|n| n == object) {
+        return Ok(json!({
+            "exists": false,
+            "available": available.into_iter().take(50).collect::<Vec<_>>(),
+            "controls": {},
+        }));
+    }
+    let raw = engine
+        .custom_props_op_json("inspect", object, "{}")
+        .map_err(map_shim_err)?;
+    let existing: Value = serde_json::from_str(&raw).unwrap_or(json!({}));
+    let mut controls = Map::new();
+    for name in &names {
+        if let Some(info) = existing.get(name) {
+            controls.insert(
+                name.clone(),
+                json!({
+                    "is_new": false,
+                    "value": info.get("value").cloned().unwrap_or(Value::Null),
+                }),
+            );
+        } else {
+            controls.insert(name.clone(), json!({"is_new": true, "value": Value::Null}));
+        }
+    }
+    Ok(json!({
+        "exists": true,
+        "available": available.into_iter().take(50).collect::<Vec<_>>(),
+        "controls": Value::Object(controls),
+    }))
+}
+
+fn exec_control_define(engine: &BlenderEngine, payload: &Value) -> Result<Value, CommandError> {
+    let object = payload.get("object").and_then(Value::as_str).unwrap_or("");
+    let create_empty = payload
+        .get("create_empty_if_missing")
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
+    let available = scene_objects_list(engine)?;
+    let mut created_object = false;
+    let mut actual_name = object.to_string();
+    if !available.iter().any(|n| n == object) {
+        if !create_empty {
+            return Err(object_not_found(
+                object,
+                &json!(available),
+                "Pass create_empty_if_missing=true.",
+            ));
+        }
+        actual_name = engine
+            .object_create("EMPTY", object)
+            .map_err(map_shim_err)?;
+        created_object = true;
+    }
+    let plan = payload
+        .get("controls")
+        .and_then(Value::as_array)
+        .cloned()
+        .unwrap_or_default();
+    let mut apply_map = Map::new();
+    for item in &plan {
+        let Some(name) = item.get("name").and_then(Value::as_str) else {
+            continue;
+        };
+        let mut spec = Map::new();
+        if item
+            .get("set_value")
+            .and_then(Value::as_bool)
+            .unwrap_or(false)
+        {
+            spec.insert(
+                "default".into(),
+                item.get("value").cloned().unwrap_or(json!(0.0)),
+            );
+        } else if let Some(v) = item.get("value")
+            && !v.is_null()
+        {
+            spec.insert("default".into(), v.clone());
+        }
+        for key in [
+            "min",
+            "max",
+            "soft_min",
+            "soft_max",
+            "step",
+            "precision",
+            "description",
+            "subtype",
+        ] {
+            if let Some(v) = item.get(key) {
+                spec.insert(key.into(), v.clone());
+            }
+        }
+        apply_map.insert(name.to_string(), Value::Object(spec));
+    }
+    engine
+        .custom_props_op_json("apply", &actual_name, &Value::Object(apply_map).to_string())
+        .map_err(map_shim_err)?;
+
+    let raw = engine
+        .custom_props_op_json("inspect", &actual_name, "{}")
+        .map_err(map_shim_err)?;
+    let inspected: Value = serde_json::from_str(&raw).unwrap_or(json!({}));
+    let obj_type = engine
+        .rna_get_json(&format!("objects[\"{actual_name}\"].type"))
+        .ok()
+        .and_then(|s| serde_json::from_str::<String>(&s).ok())
+        .unwrap_or_else(|| "EMPTY".to_string());
+    let mut snapshots = Vec::new();
+    for item in &plan {
+        let Some(name) = item.get("name").and_then(Value::as_str) else {
+            continue;
+        };
+        let info = inspected.get(name).cloned().unwrap_or(json!({}));
+        let mut snap = info.as_object().cloned().unwrap_or_default();
+        snap.insert("name".into(), json!(name));
+        snapshots.push(Value::Object(snap));
+    }
+    Ok(json!({
+        "object": actual_name,
+        "object_type": obj_type,
+        "created_object": created_object,
+        "controls": snapshots,
+    }))
+}
+
+fn exec_driver_check(engine: &BlenderEngine, payload: &Value) -> Result<Value, CommandError> {
+    let object = payload.get("object").and_then(Value::as_str).unwrap_or("");
+    let available = scene_objects_list(engine)?;
+    let object_exists = available.iter().any(|n| n == object);
+    let mut missing = Vec::new();
+    if let Some(vars) = payload.get("variables").and_then(Value::as_array) {
+        for v in vars {
+            let vname = v.get("name").and_then(Value::as_str).unwrap_or("?");
+            if let Some(t) = v.get("target").and_then(Value::as_str)
+                && !available.iter().any(|n| n == t)
+            {
+                missing.push(json!({"variable": vname, "field": "target", "object": t}));
+            }
+            if let Some(t2) = v.get("target2").and_then(Value::as_str)
+                && !available.iter().any(|n| n == t2)
+            {
+                missing.push(json!({"variable": vname, "field": "target2", "object": t2}));
+            }
+        }
+    }
+    Ok(json!({
+        "object_exists": object_exists,
+        "missing": missing,
+        "available": available.into_iter().take(50).collect::<Vec<_>>(),
+    }))
+}
+
+fn exec_driver_set(engine: &BlenderEngine, payload: &Value) -> Result<Value, CommandError> {
+    match engine.driver_op_json("set", &payload.to_string()) {
+        Ok(raw) => serde_json::from_str(&raw).map_err(|e| {
+            CommandError::new(
+                ErrorCode::InternalError,
+                format!("Invalid driver set JSON: {e}"),
+            )
+        }),
+        Err(e) if e.code == blender_sys::BA_ERR_DRIVER_UNSAFE => Err(CommandError::new(
+            ErrorCode::DriverUnsafe,
+            format!("{} (pass allow_python_expr=true to opt in)", e.message),
+        )
+        .with_hint(DRIVER_UNSAFE_HINT)
+        .with_details(json!({
+            "object": payload.get("object"),
+            "data_path": payload.get("data_path"),
+            "expression": payload.get("expression"),
+            "is_simple_expression": false,
+        }))),
+        Err(e) => Err(map_shim_err(e)
+            .with_hint("Check object name, data_path, index, and expression syntax.")),
+    }
+}
+
+fn exec_driver_remove(engine: &BlenderEngine, payload: &Value) -> Result<Value, CommandError> {
+    let raw = engine
+        .driver_op_json("remove", &payload.to_string())
+        .map_err(|e| map_shim_err(e).with_hint("Check object names with scene.inspect."))?;
+    serde_json::from_str(&raw).map_err(|e| {
+        CommandError::new(
+            ErrorCode::InternalError,
+            format!("Invalid driver remove JSON: {e}"),
+        )
+    })
 }
 
 fn validation(message: impl Into<String>) -> CommandError {
@@ -511,13 +325,13 @@ fn check_control_fields(name: &str, control: &Value) -> Result<(), CommandError>
         }
     }
     for key in ["min", "max", "soft_min", "soft_max", "step"] {
-        if let Some(value) = control.get(key) {
-            if finite_number(value).is_none() {
-                return Err(
-                    validation(format!("Control '{name}' {key} must be a finite number"))
-                        .with_details(json!({"control": name, key: value})),
-                );
-            }
+        if let Some(value) = control.get(key)
+            && finite_number(value).is_none()
+        {
+            return Err(
+                validation(format!("Control '{name}' {key} must be a finite number"))
+                    .with_details(json!({"control": name, key: value})),
+            );
         }
     }
     if let Some(value) = control.get("precision") {
@@ -529,19 +343,19 @@ fn check_control_fields(name: &str, control: &Value) -> Result<(), CommandError>
             .with_details(json!({"control": name, "precision": value})));
         }
     }
-    if let Some(value) = control.get("description") {
-        if !value.is_string() {
-            return Err(validation(format!(
-                "Control '{name}' description must be a string"
-            )));
-        }
+    if let Some(value) = control.get("description")
+        && !value.is_string()
+    {
+        return Err(validation(format!(
+            "Control '{name}' description must be a string"
+        )));
     }
-    if let Some(value) = control.get("subtype") {
-        if !value.is_string() {
-            return Err(validation(format!(
-                "Control '{name}' subtype must be a string"
-            )));
-        }
+    if let Some(value) = control.get("subtype")
+        && !value.is_string()
+    {
+        return Err(validation(format!(
+            "Control '{name}' subtype must be a string"
+        )));
     }
     Ok(())
 }
@@ -563,40 +377,40 @@ fn validate_bounds(name: &str, control: &Value, value: &Value) -> Result<(), Com
     let value = numeric.unwrap();
     let min = control.get("min").and_then(finite_number);
     let max = control.get("max").and_then(finite_number);
-    if let (Some(lo), Some(hi)) = (min, max) {
-        if lo > hi {
-            return Err(
-                validation(format!("Control '{name}' has min > max ({lo} > {hi})"))
-                    .with_details(json!({"control": name, "min": lo, "max": hi})),
-            );
-        }
+    if let (Some(lo), Some(hi)) = (min, max)
+        && lo > hi
+    {
+        return Err(
+            validation(format!("Control '{name}' has min > max ({lo} > {hi})"))
+                .with_details(json!({"control": name, "min": lo, "max": hi})),
+        );
     }
     let soft_min = control.get("soft_min").and_then(finite_number);
     let soft_max = control.get("soft_max").and_then(finite_number);
-    if let (Some(lo), Some(hi)) = (soft_min, soft_max) {
-        if lo > hi {
-            return Err(validation(format!(
-                "Control '{name}' has soft_min > soft_max ({lo} > {hi})"
-            ))
-            .with_details(json!({"control": name, "soft_min": lo, "soft_max": hi})));
-        }
+    if let (Some(lo), Some(hi)) = (soft_min, soft_max)
+        && lo > hi
+    {
+        return Err(validation(format!(
+            "Control '{name}' has soft_min > soft_max ({lo} > {hi})"
+        ))
+        .with_details(json!({"control": name, "soft_min": lo, "soft_max": hi})));
     }
     if control.get("default").is_some() {
-        if let Some(lo) = min {
-            if value < lo {
-                return Err(validation(format!(
-                    "Control '{name}' default {value} is below min {lo}"
-                ))
-                .with_details(json!({"control": name, "default": value, "min": lo})));
-            }
+        if let Some(lo) = min
+            && value < lo
+        {
+            return Err(validation(format!(
+                "Control '{name}' default {value} is below min {lo}"
+            ))
+            .with_details(json!({"control": name, "default": value, "min": lo})));
         }
-        if let Some(hi) = max {
-            if value > hi {
-                return Err(validation(format!(
-                    "Control '{name}' default {value} is above max {hi}"
-                ))
-                .with_details(json!({"control": name, "default": value, "max": hi})));
-            }
+        if let Some(hi) = max
+            && value > hi
+        {
+            return Err(validation(format!(
+                "Control '{name}' default {value} is above max {hi}"
+            ))
+            .with_details(json!({"control": name, "default": value, "max": hi})));
         }
     }
     Ok(())
@@ -750,7 +564,7 @@ pub fn handle_define_controls(
     Ok(json!({
         "object": applied.get("object").cloned().unwrap_or_else(|| json!(object)),
         "object_type": applied.get("object_type").cloned().unwrap_or(Value::Null),
-        "created_object": applied.get("created_object").cloned().unwrap_or_else(|| json!(false)),
+        "created_object": applied.get("created_object").cloned().unwrap_or(Value::Bool(false)),
         "created": created,
         "updated": updated,
         "controls": snapshots,
@@ -853,16 +667,16 @@ fn parse_variables(params: &Value) -> Result<Vec<Value>, CommandError> {
                 .with_details(json!({"variable": name, "type": var_type})));
             };
             entry.insert("target2".into(), json!(t2));
-            if var_type == "ROTATION_DIFF" {
-                if let Some(mode) = optional_str(spec, "rotation_mode") {
-                    if !ROTATION_MODES.contains(&mode) {
-                        return Err(validation(format!(
-                            "Invalid rotation_mode '{mode}' for variable '{name}'"
-                        ))
-                        .with_details(json!({"variable": name, "allowed": ROTATION_MODES})));
-                    }
-                    entry.insert("rotation_mode".into(), json!(mode));
+            if var_type == "ROTATION_DIFF"
+                && let Some(mode) = optional_str(spec, "rotation_mode")
+            {
+                if !ROTATION_MODES.contains(&mode) {
+                    return Err(validation(format!(
+                        "Invalid rotation_mode '{mode}' for variable '{name}'"
+                    ))
+                    .with_details(json!({"variable": name, "allowed": ROTATION_MODES})));
                 }
+                entry.insert("rotation_mode".into(), json!(mode));
             }
         }
         if let Some(fallback) = spec.get("fallback") {
@@ -911,21 +725,21 @@ pub fn handle_drive(ctx: &mut CommandContext<'_>, params: &Value) -> Result<Valu
             "Check the object name with `scene.inspect` before driving its properties.",
         ));
     }
-    if let Some(missing) = check.get("missing").and_then(Value::as_array) {
-        if let Some(first) = missing.first() {
-            let var = first.get("variable").and_then(Value::as_str).unwrap_or("?");
-            let field = first
-                .get("field")
-                .and_then(Value::as_str)
-                .unwrap_or("target");
-            let target = first.get("object").and_then(Value::as_str).unwrap_or("?");
-            return Err(CommandError::new(
+    if let Some(missing) = check.get("missing").and_then(Value::as_array)
+        && let Some(first) = missing.first()
+    {
+        let var = first.get("variable").and_then(Value::as_str).unwrap_or("?");
+        let field = first
+            .get("field")
+            .and_then(Value::as_str)
+            .unwrap_or("target");
+        let target = first.get("object").and_then(Value::as_str).unwrap_or("?");
+        return Err(CommandError::new(
                 ErrorCode::NotFound,
                 format!("Driver variable '{var}' {field} object '{target}' not found"),
             )
             .with_hint("Create the target object first (e.g. `rig.define_controls` with create_empty_if_missing=true).")
             .with_details(json!({"missing": missing, "available": available})));
-        }
     }
 
     let applied = exec_driver_set(
@@ -945,8 +759,8 @@ pub fn handle_drive(ctx: &mut CommandContext<'_>, params: &Value) -> Result<Valu
         "data_path": data_path,
         "index": index,
         "expression": expression,
-        "is_simple_expression": applied.get("is_simple_expression").cloned().unwrap_or_else(|| json!(false)),
-        "is_valid": applied.get("is_valid").cloned().unwrap_or_else(|| json!(false)),
+        "is_simple_expression": applied.get("is_simple_expression").cloned().unwrap_or(Value::Bool(false)),
+        "is_valid": applied.get("is_valid").cloned().unwrap_or(Value::Bool(false)),
         "variables_count": applied.get("variables_count").cloned().unwrap_or_else(|| json!(0)),
     }))
 }

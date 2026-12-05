@@ -238,10 +238,10 @@ fn resolve_camera(
             None => Ok((None, name.to_string())),
         };
     }
-    if let Some(camera) = &view.camera {
-        if let Some(obj) = view.get(camera) {
-            return Ok((Some(obj.clone()), camera.clone()));
-        }
+    if let Some(camera) = &view.camera
+        && let Some(obj) = view.get(camera)
+    {
+        return Ok((Some(obj.clone()), camera.clone()));
     }
     let cameras = view.of_type("CAMERA");
     if cameras.len() == 1 {
@@ -684,37 +684,37 @@ pub fn handle_light_configure(
         }
     };
     let spot_size_degrees = positive_param(params, "spot_size_degrees")?;
-    if let Some(value) = spot_size_degrees {
-        if value > 180.0 {
-            return Err(CommandError::new(
-                ErrorCode::ValidationError,
-                "'spot_size_degrees' must be at most 180",
-            )
-            .with_hint("Spot cone angles are in degrees, up to 180.")
-            .with_details(json!({"spot_size_degrees": value})));
-        }
+    if let Some(value) = spot_size_degrees
+        && value > 180.0
+    {
+        return Err(CommandError::new(
+            ErrorCode::ValidationError,
+            "'spot_size_degrees' must be at most 180",
+        )
+        .with_hint("Spot cone angles are in degrees, up to 180.")
+        .with_details(json!({"spot_size_degrees": value})));
     }
     let spot_blend = number_param(params, "spot_blend")?;
-    if let Some(value) = spot_blend {
-        if !(0.0..=1.0).contains(&value) {
-            return Err(CommandError::new(
-                ErrorCode::ValidationError,
-                "'spot_blend' must be between 0 and 1",
-            )
-            .with_hint("0 is a hard cone edge, 1 is fully blended.")
-            .with_details(json!({"spot_blend": value})));
-        }
+    if let Some(value) = spot_blend
+        && !(0.0..=1.0).contains(&value)
+    {
+        return Err(CommandError::new(
+            ErrorCode::ValidationError,
+            "'spot_blend' must be between 0 and 1",
+        )
+        .with_hint("0 is a hard cone edge, 1 is fully blended.")
+        .with_details(json!({"spot_blend": value})));
     }
     let angle_degrees = positive_param(params, "angle_degrees")?;
-    if let Some(value) = angle_degrees {
-        if value > 180.0 {
-            return Err(CommandError::new(
-                ErrorCode::ValidationError,
-                "'angle_degrees' must be at most 180",
-            )
-            .with_hint("Sun angular diameters are in degrees, up to 180.")
-            .with_details(json!({"angle_degrees": value})));
-        }
+    if let Some(value) = angle_degrees
+        && value > 180.0
+    {
+        return Err(CommandError::new(
+            ErrorCode::ValidationError,
+            "'angle_degrees' must be at most 180",
+        )
+        .with_hint("Sun angular diameters are in degrees, up to 180.")
+        .with_details(json!({"angle_degrees": value})));
     }
 
     let location = match vec3_param(params, "location")? {
@@ -872,10 +872,10 @@ fn expand_home(path: &str) -> String {
     if path == "~" {
         return std::env::var("HOME").unwrap_or_else(|_| path.to_string());
     }
-    if let Some(rest) = path.strip_prefix("~/") {
-        if let Ok(home) = std::env::var("HOME") {
-            return format!("{home}/{rest}");
-        }
+    if let Some(rest) = path.strip_prefix("~/")
+        && let Ok(home) = std::env::var("HOME")
+    {
+        return format!("{home}/{rest}");
     }
     path.to_string()
 }
@@ -941,18 +941,16 @@ pub fn handle_world_configure(
             Some(expand_home(text))
         }
     };
-    if let Some(path) = &hdri_path {
-        if !std::fs::metadata(path)
+    if let Some(path) = &hdri_path
+        && !std::fs::metadata(path)
             .map(|m| m.is_file())
             .unwrap_or(false)
-        {
-            return Err(CommandError::new(
-                ErrorCode::NotFound,
-                format!("HDRI file not found: {path}"),
-            )
-            .with_hint("Check the path, or omit hdri_path to keep the current environment.")
-            .with_details(json!({"path": path})));
-        }
+    {
+        return Err(
+            CommandError::new(ErrorCode::NotFound, format!("HDRI file not found: {path}"))
+                .with_hint("Check the path, or omit hdri_path to keep the current environment.")
+                .with_details(json!({"path": path})),
+        );
     }
 
     let ambient_occlusion = match params.get("use_ambient_occlusion") {

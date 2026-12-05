@@ -105,12 +105,12 @@ fn assert_schema_quality(spec: &str, node: &Value, path: &str, errors: &mut Vec<
                 obj.get("required").and_then(|v| v.as_array()),
             ) {
                 for r in required {
-                    if let Some(name) = r.as_str() {
-                        if !props.contains_key(name) {
-                            errors.push(format!(
-                                "{spec}: {path}: required '{name}' missing from properties"
-                            ));
-                        }
+                    if let Some(name) = r.as_str()
+                        && !props.contains_key(name)
+                    {
+                        errors.push(format!(
+                            "{spec}: {path}: required '{name}' missing from properties"
+                        ));
                     }
                 }
             }

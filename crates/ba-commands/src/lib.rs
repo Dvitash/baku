@@ -54,11 +54,17 @@ impl HandlerRegistry {
         specs: &SpecRegistry,
     ) -> Result<Value, CommandError> {
         let spec = specs.get(cmd).ok_or_else(|| {
-            CommandError::new(ErrorCode::UnknownCommand, format!("Unknown command '{}'", cmd))
-                .with_hint("Run `ba commands` or `ba search <term>` to list available commands.")
+            CommandError::new(
+                ErrorCode::UnknownCommand,
+                format!("Unknown command '{}'", cmd),
+            )
+            .with_hint("Run `ba commands` or `ba search <term>` to list available commands.")
         })?;
         let handler = self.handlers.get(cmd).ok_or_else(|| {
-            CommandError::new(ErrorCode::UnknownCommand, format!("Handler not registered for '{}'", cmd))
+            CommandError::new(
+                ErrorCode::UnknownCommand,
+                format!("Handler not registered for '{}'", cmd),
+            )
         })?;
 
         let clean_params = if params.is_null() {
@@ -72,7 +78,10 @@ impl HandlerRegistry {
                 ErrorCode::ValidationError,
                 format!("Invalid parameters for '{}': {}", cmd, errs.join("; ")),
             )
-            .with_hint(format!("Run `ba describe {}` to inspect required fields and types.", cmd))
+            .with_hint(format!(
+                "Run `ba describe {}` to inspect required fields and types.",
+                cmd
+            ))
             .with_details(serde_json::json!({"command": cmd, "errors": errs})));
         }
 

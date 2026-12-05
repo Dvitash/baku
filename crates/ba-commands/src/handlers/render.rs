@@ -447,7 +447,58 @@ fn render_anim_raw(
         png_compression,
     };
     let mut res = BaAnimResult::default();
-    let rc = unsafe { blender_sys::ba_render_anim(&opts, None, std::ptr::null_mut(), &mut res) };
+    let cb = super::jobs::render_progress_cb();
+    let rc = unsafe { blender_sys::ba_render_anim(&opts, cb, std::ptr::null_mut(), &mut res) };
+    if rc != blender_sys::BA_OK {
+        return Err(render_err(last_shim_error(rc)));
+    }
+    Ok(res)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn render_frames_raw(
+    engine: Option<&str>,
+    frames: &[i32],
+    width: i32,
+    height: i32,
+    percentage: i32,
+    samples: i32,
+    simplify_subdiv: i32,
+    png_compression: i32,
+    pattern: &Path,
+) -> Result<BaAnimResult, CommandError> {
+    let c_pattern = cpath(pattern)?;
+    let c_engine = engine.map(CString::new).transpose().map_err(|_| {
+        invalid(
+            format!("Render engine name contains a NUL byte: {:?}", engine),
+            "Use BLENDER_EEVEE, BLENDER_WORKBENCH or CYCLES.",
+        )
+    })?;
+    let opts = BaAnimOpts {
+        filepath_pattern: c_pattern.as_ptr(),
+        engine: c_engine.as_ref().map_or(std::ptr::null(), |c| c.as_ptr()),
+        frame_start: frames.first().copied().unwrap_or(1),
+        frame_end: frames.last().copied().unwrap_or(1),
+        frame_step: 1,
+        width,
+        height,
+        percentage,
+        samples,
+        simplify_subdiv,
+        png_compression,
+    };
+    let mut res = BaAnimResult::default();
+    let cb = super::jobs::render_progress_cb();
+    let rc = unsafe {
+        blender_sys::ba_render_frames(
+            &opts,
+            frames.as_ptr(),
+            frames.len() as u32,
+            cb,
+            std::ptr::null_mut(),
+            &mut res,
+        )
+    };
     if rc != blender_sys::BA_OK {
         return Err(render_err(last_shim_error(rc)));
     }
@@ -459,15 +510,15 @@ fn render_anim_raw(
 // --------------------------------------------------------------------------- //
 
 fn expand_tilde(raw: &str) -> PathBuf {
-    if let Some(rest) = raw.strip_prefix("~/") {
-        if let Ok(home) = std::env::var("HOME") {
-            return PathBuf::from(home).join(rest);
-        }
+    if let Some(rest) = raw.strip_prefix("~/")
+        && let Ok(home) = std::env::var("HOME")
+    {
+        return PathBuf::from(home).join(rest);
     }
-    if raw == "~" {
-        if let Ok(home) = std::env::var("HOME") {
-            return PathBuf::from(home);
-        }
+    if raw == "~"
+        && let Ok(home) = std::env::var("HOME")
+    {
+        return PathBuf::from(home);
     }
     PathBuf::from(raw)
 }
@@ -482,19 +533,19 @@ fn abs_path(raw: &str) -> PathBuf {
 }
 
 fn ensure_parent(path: &Path) -> Result<(), CommandError> {
-    if let Some(parent) = path.parent() {
-        if !parent.as_os_str().is_empty() {
-            std::fs::create_dir_all(parent).map_err(|e| {
-                io_err(
-                    format!(
-                        "Could not create output directory {}: {}",
-                        parent.display(),
-                        e
-                    ),
-                    "Check that the path is writable and the disk has space.",
-                )
-            })?;
-        }
+    if let Some(parent) = path.parent()
+        && !parent.as_os_str().is_empty()
+    {
+        std::fs::create_dir_all(parent).map_err(|e| {
+            io_err(
+                format!(
+                    "Could not create output directory {}: {}",
+                    parent.display(),
+                    e
+                ),
+                "Check that the path is writable and the disk has space.",
+            )
+        })?;
     }
     Ok(())
 }
@@ -528,8 +579,7 @@ fn resolve_output(
     let ext = extension_for(format);
     let generated = default_name(stem, frame, format);
     match out {
-        None => default_dir.join(generated),
-        Some(raw) if raw.is_empty() => default_dir.join(generated),
+        None | Some("") => default_dir.join(generated),
         Some(raw) => {
             let path = abs_path(raw);
             let is_dir_hint = raw.ends_with('/') || raw.ends_with('\\');
@@ -831,7 +881,8 @@ fn encode_png(img: &RgbaImage, with_alpha: bool) -> Vec<u8> {
         if with_alpha {
             raw.extend_from_slice(row);
         } else {
-            for px in row.chunks_exact(4) {
+            let (chunks, _) = row.as_chunks::<4>();
+            for px in chunks {
                 raw.extend_from_slice(&px[..3]);
             }
         }
@@ -851,7 +902,7 @@ fn encode_png(img: &RgbaImage, with_alpha: bool) -> Vec<u8> {
 
 fn base64_encode(bytes: &[u8]) -> String {
     const ALPHABET: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
-    let mut out = String::with_capacity((bytes.len() + 2) / 3 * 4);
+    let mut out = String::with_capacity(bytes.len().div_ceil(3) * 4);
     for chunk in bytes.chunks(3) {
         let b0 = chunk[0] as u32;
         let b1 = *chunk.get(1).unwrap_or(&0) as u32;
@@ -1359,6 +1410,23 @@ fn render_frame_rgba(
     set_use_file_extension(eng, false)?;
 
     let temp = TempFile(unique_path(temp_dir, "ba-render"));
+    if percentage == 100
+        && let Ok((rgba, res)) =
+            eng.render_result_pixels(engine, Some(frame), width, height, samples, simplify_subdiv)
+        && res.width > 0
+        && res.height > 0
+        && rgba.len() == (res.width as usize) * (res.height as usize) * 4
+    {
+        drop(guard);
+        return Ok((
+            RgbaImage {
+                width: res.width as u32,
+                height: res.height as u32,
+                data: rgba,
+            },
+            res,
+        ));
+    }
     let res = render_frame_raw(
         eng,
         engine,
@@ -1396,10 +1464,10 @@ fn find_anim_file(dir: &Path, prefix: &str, frame: i32) -> Option<PathBuf> {
     for entry in std::fs::read_dir(dir).ok()?.flatten() {
         let name = entry.file_name();
         let name = name.to_string_lossy();
-        if let Some(suffix) = name.strip_prefix(prefix) {
-            if suffix.parse::<i64>().ok() == Some(frame as i64) {
-                return Some(entry.path());
-            }
+        if let Some(suffix) = name.strip_prefix(prefix)
+            && suffix.parse::<i64>().ok() == Some(frame as i64)
+        {
+            return Some(entry.path());
         }
     }
     None
@@ -1759,6 +1827,7 @@ pub fn handle_preview(ctx: &mut CommandContext<'_>, params: &Value) -> Result<Va
         "simplify_subdiv": if simplify >= 0 { json!(simplify) } else { Value::Null },
         "stats": stats,
         "inline_thumbnail": inline_thumbnail,
+        "thumbnail_base64": inline_thumbnail.get("base64").cloned().unwrap_or(Value::Null),
     }))
 }
 
@@ -1774,13 +1843,13 @@ pub fn handle_frame(ctx: &mut CommandContext<'_>, params: &Value) -> Result<Valu
 
     let frame = get_i32(params, "frame")?.unwrap_or_else(|| current_frame(eng));
     let engine = get_str(params, "engine")?;
-    if let Some(e) = engine {
-        if !ALLOWED_ENGINES.contains(&e) {
-            return Err(invalid(
-                format!("Unknown render engine '{}'", e),
-                format!("Use one of: {}.", ALLOWED_ENGINES.join(", ")),
-            ));
-        }
+    if let Some(e) = engine
+        && !ALLOWED_ENGINES.contains(&e)
+    {
+        return Err(invalid(
+            format!("Unknown render engine '{}'", e),
+            format!("Use one of: {}.", ALLOWED_ENGINES.join(", ")),
+        ));
     }
     let simplify = get_i32(params, "simplify_subdiv")?.unwrap_or(-1);
     check_range("simplify_subdiv", simplify, -1, 12)?;
@@ -1917,6 +1986,7 @@ pub fn handle_frame(ctx: &mut CommandContext<'_>, params: &Value) -> Result<Valu
         "file_format": format,
         "stats": stats,
         "inline_thumbnail": thumbnail,
+        "thumbnail_base64": thumbnail.get("base64").cloned().unwrap_or(Value::Null),
         "warnings": warnings,
     }))
 }
@@ -2055,24 +2125,22 @@ pub fn handle_contact_sheet(
                 rendered_count = res.frames_rendered.max(0) as usize;
             }
             TilePlanMode::PerFrame => {
-                for frame in &frames {
-                    let res = render_anim_raw(
-                        engine.as_deref(),
-                        *frame,
-                        *frame,
-                        1,
-                        tile_width as i32,
-                        tile_height as i32,
-                        100,
-                        samples,
-                        simplify,
-                        -1,
-                        &pattern,
-                    )?;
-                    anim_total_ms += res.total_ms;
-                    anim_frames += res.frames_rendered;
-                    per_frame_times.push(res.total_ms);
-                    rendered_count += res.frames_rendered.max(0) as usize;
+                let res = render_frames_raw(
+                    engine.as_deref(),
+                    &frames,
+                    tile_width as i32,
+                    tile_height as i32,
+                    100,
+                    samples,
+                    simplify,
+                    -1,
+                    &pattern,
+                )?;
+                anim_total_ms = res.total_ms;
+                anim_frames = res.frames_rendered;
+                rendered_count = res.frames_rendered.max(0) as usize;
+                if anim_frames > 0 {
+                    per_frame_times.push(res.total_ms / anim_frames as f64);
                 }
             }
         }

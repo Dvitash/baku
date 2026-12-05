@@ -245,15 +245,15 @@ pub fn write_commands_markdown(
 ) -> io::Result<WriteOutcome> {
     let path = path.as_ref();
     let rendered = generate_commands_markdown(registry);
-    if let Ok(existing) = fs::read_to_string(path) {
-        if existing == rendered {
-            return Ok(WriteOutcome::Unchanged);
-        }
+    if let Ok(existing) = fs::read_to_string(path)
+        && existing == rendered
+    {
+        return Ok(WriteOutcome::Unchanged);
     }
-    if let Some(parent) = path.parent() {
-        if !parent.as_os_str().is_empty() {
-            fs::create_dir_all(parent)?;
-        }
+    if let Some(parent) = path.parent()
+        && !parent.as_os_str().is_empty()
+    {
+        fs::create_dir_all(parent)?;
     }
     fs::write(path, &rendered)?;
     Ok(WriteOutcome::Written {
@@ -370,21 +370,21 @@ fn flatten_properties(
                 .map(|a| a.iter().filter_map(Value::as_str).collect())
                 .unwrap_or_default();
             flatten_properties(&name, nested, &nested_required, depth_left - 1, rows);
-        } else if let Some(items) = value.get("items") {
-            if let Some(nested) = items.get("properties").and_then(Value::as_object) {
-                let nested_required: Vec<&str> = items
-                    .get("required")
-                    .and_then(Value::as_array)
-                    .map(|a| a.iter().filter_map(Value::as_str).collect())
-                    .unwrap_or_default();
-                flatten_properties(
-                    &format!("{name}[]"),
-                    nested,
-                    &nested_required,
-                    depth_left - 1,
-                    rows,
-                );
-            }
+        } else if let Some(items) = value.get("items")
+            && let Some(nested) = items.get("properties").and_then(Value::as_object)
+        {
+            let nested_required: Vec<&str> = items
+                .get("required")
+                .and_then(Value::as_array)
+                .map(|a| a.iter().filter_map(Value::as_str).collect())
+                .unwrap_or_default();
+            flatten_properties(
+                &format!("{name}[]"),
+                nested,
+                &nested_required,
+                depth_left - 1,
+                rows,
+            );
         }
     }
 }

@@ -629,12 +629,10 @@ impl SessionManager {
             .arg("--socket")
             .arg(socket_path)
             .arg("--session")
-            .arg(session_id)
-            .arg("--token")
-            .arg(token);
+            .arg(session_id);
         if self.config.idle_shutdown_secs > 0 {
             command
-                .arg("--idle-timeout")
+                .arg("--idle-shutdown")
                 .arg(self.config.idle_shutdown_secs.to_string());
         }
         if prewarm {

@@ -164,14 +164,12 @@ fn live_object_count(engine: &BlenderEngine) -> Result<usize, CommandError> {
 }
 
 fn find_previous(state: &SessionState, current: Option<&str>) -> Option<String> {
-    if let Some(current) = current {
-        if let Some(meta) = state.snapshots.get(current) {
-            if let Some(parent) = meta.parent.as_deref() {
-                if state.snapshots.contains_key(parent) {
-                    return Some(parent.to_string());
-                }
-            }
-        }
+    if let Some(current) = current
+        && let Some(meta) = state.snapshots.get(current)
+        && let Some(parent) = meta.parent.as_deref()
+        && state.snapshots.contains_key(parent)
+    {
+        return Some(parent.to_string());
     }
     let order = &state.snapshot_order;
     let start = current.and_then(|c| order.iter().position(|n| n == c));
@@ -316,12 +314,11 @@ pub fn save(
     state.branches.insert(branch.clone(), Some(name.clone()));
     state.current_snapshot = Some(name.clone());
 
-    if auto_named {
-        if let Some((_, suffix)) = name.rsplit_once('-') {
-            if let Ok(seq) = suffix.parse::<u64>() {
-                state.snapshot_seq = state.snapshot_seq.max(seq);
-            }
-        }
+    if auto_named
+        && let Some((_, suffix)) = name.rsplit_once('-')
+        && let Ok(seq) = suffix.parse::<u64>()
+    {
+        state.snapshot_seq = state.snapshot_seq.max(seq);
     }
 
     Ok(json!({
@@ -480,18 +477,18 @@ fn switch_branch(
         .with_details(json!({"branch": branch, "available": available})));
     }
     let head = state.branches.get(branch).cloned().flatten();
-    if let Some(head_name) = head.as_deref() {
-        if !state.snapshots.contains_key(head_name) {
-            return Err(CommandError::new(
-                ErrorCode::InvalidState,
-                format!(
-                    "Branch '{}' points at missing snapshot '{}'",
-                    branch, head_name
-                ),
-            )
-            .with_hint("Delete the broken branch or create a new snapshot on it.")
-            .with_details(json!({"branch": branch, "snapshot": head_name})));
-        }
+    if let Some(head_name) = head.as_deref()
+        && !state.snapshots.contains_key(head_name)
+    {
+        return Err(CommandError::new(
+            ErrorCode::InvalidState,
+            format!(
+                "Branch '{}' points at missing snapshot '{}'",
+                branch, head_name
+            ),
+        )
+        .with_hint("Delete the broken branch or create a new snapshot on it.")
+        .with_details(json!({"branch": branch, "snapshot": head_name})));
     }
 
     state.current_branch = branch.to_string();
@@ -595,11 +592,11 @@ pub fn branch(
                 if was_current {
                     state.current_snapshot =
                         state.branches.get(&state.current_branch).cloned().flatten();
-                    if let Some(head) = state.current_snapshot.clone() {
-                        if state.snapshots.contains_key(&head) {
-                            restore_to(engine, state, &head)?;
-                            restored = true;
-                        }
+                    if let Some(head) = state.current_snapshot.clone()
+                        && state.snapshots.contains_key(&head)
+                    {
+                        restore_to(engine, state, &head)?;
+                        restored = true;
                     }
                 }
                 return Ok(json!({

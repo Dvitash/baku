@@ -20,7 +20,6 @@
 //!   asset.export: {path: string (required), format: enum(auto|...), objects: [string],
 //!                  apply_modifiers: bool, compress: bool (.blend only)}
 
-use super::bake::{python_with_payload, run_python};
 use crate::handlers::session::map_shim_err;
 use crate::{CommandContext, HandlerRegistry};
 use ba_protocol::{CommandError, ErrorCode};
@@ -174,12 +173,12 @@ fn string_list(params: &Value, keys: &[&str]) -> Result<Vec<String>, CommandErro
     let mut key = None;
     let mut value = None;
     for candidate in keys {
-        if let Some(found) = params.get(*candidate) {
-            if !found.is_null() {
-                key = Some(*candidate);
-                value = Some(found);
-                break;
-            }
+        if let Some(found) = params.get(*candidate)
+            && !found.is_null()
+        {
+            key = Some(*candidate);
+            value = Some(found);
+            break;
         }
     }
     let (Some(key), Some(value)) = (key, value) else {
@@ -254,206 +253,24 @@ fn scene_object_names(engine: &blender_sys::BlenderEngine) -> Vec<String> {
         .unwrap_or_default()
 }
 
-// TEMP_PY_ADAPTER(ba_asset_import): Python bodies for import_asset_via_blender.
-const IMPORT_BLEND_BODY: &str = r#"
-scene = bpy.context.scene
-before_objects = {o.name for o in bpy.data.objects}
-before_collections = {c.name for c in bpy.data.collections}
-link = P["mode"] == "link"
-requested = list(P["objects"])
-
-with bpy.data.libraries.load(P["path"], link=link) as (src, dst):
-    src_objects = list(src.objects)
-    src_collections = list(src.collections)
-    if requested:
-        missing = [name for name in requested
-                   if name not in src_objects and name not in src_collections]
-        if missing:
-            raise ValueError("Names not found in %s: %s (available: %s)"
-                             % (P["path"], missing, sorted(src_objects + src_collections)))
-        keep = set(requested)
-        dst.objects = [name for name in src_objects if name in keep]
-        dst.collections = [name for name in src_collections if name in keep]
-    else:
-        dst.objects = list(src_objects)
-        dst.collections = list(src_collections)
-
-nested_collections = set()
-for collection in dst.collections:
-    if collection is None:
-        continue
-    for child in collection.children:
-        nested_collections.add(child.name)
-
-for collection in dst.collections:
-    if collection is None or collection.name in nested_collections:
-        continue
-    try:
-        scene.collection.children.link(collection)
-    except Exception:
-        pass
-
-member_objects = set()
-for collection in dst.collections:
-    if collection is None:
-        continue
-    for ob in collection.all_objects:
-        member_objects.add(ob.name)
-
-for ob in dst.objects:
-    if ob is None or ob.name in member_objects:
-        continue
-    try:
-        scene.collection.objects.link(ob)
-    except Exception:
-        pass
-
-imported_objects = sorted(o.name for o in bpy.data.objects if o.name not in before_objects)
-imported_collections = sorted(c.name for c in bpy.data.collections if c.name not in before_collections)
-result = {
-    "mode": P["mode"],
-    "imported_objects": imported_objects,
-    "imported_collections": imported_collections,
-    "imported_count": len(imported_objects),
-    "object_count": len(bpy.data.objects),
-}
-"#;
-
-const IMPORT_COMMON_BEFORE: &str = r#"
-before_objects = {o.name for o in bpy.data.objects}
-before_collections = {c.name for c in bpy.data.collections}
-"#;
-
-const IMPORT_COMMON_AFTER: &str = r#"
-imported_objects = sorted(o.name for o in bpy.data.objects if o.name not in before_objects)
-imported_collections = sorted(c.name for c in bpy.data.collections if c.name not in before_collections)
-result = {
-    "imported_objects": imported_objects,
-    "imported_collections": imported_collections,
-    "imported_count": len(imported_objects),
-    "object_count": len(bpy.data.objects),
-}
-"#;
-
-fn import_call(format: AssetFormat) -> &'static str {
-    match format {
-        AssetFormat::Blend => "",
-        AssetFormat::Glb | AssetFormat::Gltf => {
-            "bpy.ops.import_scene.gltf(filepath=P[\"path\"], import_pack_images=P[\"pack_images\"], merge_vertices=P[\"merge_vertices\"])\n"
-        }
-        AssetFormat::Usd | AssetFormat::Usdz => {
-            "bpy.ops.wm.usd_import(filepath=P[\"path\"], scale=P[\"scale\"])\n"
-        }
-        AssetFormat::Abc => "bpy.ops.wm.alembic_import(filepath=P[\"path\"], scale=P[\"scale\"])\n",
-        AssetFormat::Obj => {
-            "bpy.ops.wm.obj_import(filepath=P[\"path\"], global_scale=P[\"scale\"])\n"
-        }
-        AssetFormat::Stl => {
-            "bpy.ops.wm.stl_import(filepath=P[\"path\"], global_scale=P[\"scale\"])\n"
-        }
-        AssetFormat::Fbx => {
-            "if hasattr(bpy.ops.wm, \"fbx_import\"):\n    bpy.ops.wm.fbx_import(filepath=P[\"path\"], global_scale=P[\"scale\"])\nelse:\n    bpy.ops.import_scene.fbx(filepath=P[\"path\"], global_scale=P[\"scale\"])\n"
-        }
-    }
-}
-
-fn import_body(format: AssetFormat) -> String {
-    if format == AssetFormat::Blend {
-        return IMPORT_BLEND_BODY.to_string();
-    }
-    let mut body = String::new();
-    body.push_str(IMPORT_COMMON_BEFORE);
-    body.push_str(import_call(format));
-    body.push_str(IMPORT_COMMON_AFTER);
-    body
-}
-
-// TEMP_PY_ADAPTER(ba_asset_export): Python bodies for export_asset_via_blender.
-const EXPORT_COMMON: &str = r#"
-previous_selected = [o.name for o in bpy.context.selected_objects]
-previous_active = bpy.context.view_layer.objects.active.name if bpy.context.view_layer.objects.active else None
-objs = list(P["objects"])
-if objs:
-    missing = [name for name in objs if bpy.data.objects.get(name) is None]
-    if missing:
-        raise ValueError("Objects not found: %s (available: %s)"
-                         % (missing, sorted(o.name for o in bpy.data.objects)))
-    bpy.ops.object.select_all(action="DESELECT")
-    for name in objs:
-        bpy.data.objects[name].select_set(True)
-    bpy.context.view_layer.objects.active = bpy.data.objects[objs[0]]
-selected = bool(objs)
-"#;
-
-const EXPORT_COMMON_AFTER: &str = r#"
-for name in previous_selected:
-    ob = bpy.data.objects.get(name)
-    if ob is not None:
-        ob.select_set(True)
-previous = bpy.data.objects.get(previous_active) if previous_active else None
-if previous is not None:
-    bpy.context.view_layer.objects.active = previous
-
-import os
-try:
-    size = os.path.getsize(P["path"])
-except OSError:
-    size = 0
-exported = objs if objs else [o.name for o in bpy.context.scene.objects]
-result = {
-    "bytes": size,
-    "objects_exported": sorted(exported),
-    "object_count": len(exported),
-}
-"#;
-
-fn export_call(format: AssetFormat) -> &'static str {
-    match format {
-        AssetFormat::Blend => "",
-        AssetFormat::Glb | AssetFormat::Gltf => {
-            "bpy.ops.export_scene.gltf(filepath=P[\"path\"], export_format=P[\"gltf_format\"], use_selection=selected, export_apply=P[\"apply_modifiers\"])\n"
-        }
-        AssetFormat::Usd | AssetFormat::Usdz => {
-            "bpy.ops.wm.usd_export(filepath=P[\"path\"], selected_objects_only=selected)\n"
-        }
-        AssetFormat::Abc => "bpy.ops.wm.alembic_export(filepath=P[\"path\"], selected=selected)\n",
-        AssetFormat::Obj => {
-            "bpy.ops.wm.obj_export(filepath=P[\"path\"], export_selected_objects=selected, apply_modifiers=P[\"apply_modifiers\"], export_materials=True)\n"
-        }
-        AssetFormat::Stl => {
-            "bpy.ops.wm.stl_export(filepath=P[\"path\"], export_selected_objects=selected, apply_modifiers=P[\"apply_modifiers\"])\n"
-        }
-        AssetFormat::Fbx => {
-            "bpy.ops.export_scene.fbx(filepath=P[\"path\"], use_selection=selected, use_mesh_modifiers=P[\"apply_modifiers\"])\n"
-        }
-    }
-}
-
-fn export_body(format: AssetFormat) -> String {
-    let mut body = String::new();
-    body.push_str(EXPORT_COMMON);
-    body.push_str(export_call(format));
-    body.push_str(EXPORT_COMMON_AFTER);
-    body
-}
-
 fn ensure_export_parent(path: &Path) -> Result<(), CommandError> {
-    if let Some(parent) = path.parent() {
-        if !parent.as_os_str().is_empty() && !parent.exists() {
-            std::fs::create_dir_all(parent).map_err(|e| {
-                CommandError::new(
-                    ErrorCode::BlenderError,
-                    format!(
-                        "Could not create output directory '{}': {}",
-                        parent.display(),
-                        e
-                    ),
-                )
-                .with_hint(
-                    "Check that the destination is writable, or export to an existing directory.",
-                )
-            })?;
-        }
+    if let Some(parent) = path.parent()
+        && !parent.as_os_str().is_empty()
+        && !parent.exists()
+    {
+        std::fs::create_dir_all(parent).map_err(|e| {
+            CommandError::new(
+                ErrorCode::BlenderError,
+                format!(
+                    "Could not create output directory '{}': {}",
+                    parent.display(),
+                    e
+                ),
+            )
+            .with_hint(
+                "Check that the destination is writable, or export to an existing directory.",
+            )
+        })?;
     }
     Ok(())
 }
@@ -467,19 +284,33 @@ fn import_asset_via_blender(
 ) -> Result<Value, CommandError> {
     let payload = json!({
         "path": request.path,
+        "format": request.format.name(),
         "objects": request.objects,
         "scale": request.scale,
         "pack_images": request.pack_images,
         "merge_vertices": request.merge_vertices,
         "mode": request.mode,
     });
-    let body = import_body(request.format);
-    let code = python_with_payload(&payload, &body);
-    run_python(
-        engine,
-        &code,
-        &format!("asset.import ({})", request.format.name()),
-    )
+    let raw = engine
+        .asset_io_json("import", &payload.to_string())
+        .map_err(map_shim_err)?;
+    let mut val: Value = serde_json::from_str(&raw).map_err(|e| {
+        CommandError::new(
+            ErrorCode::InternalError,
+            format!("Invalid ba_asset_io_json output: {e}"),
+        )
+    })?;
+    let imported_count = val
+        .get("imported_objects")
+        .and_then(Value::as_array)
+        .map(|a| a.len())
+        .unwrap_or(0);
+    let total_objs = scene_object_names(engine).len();
+    if let Some(obj) = val.as_object_mut() {
+        obj.insert("imported_count".to_string(), json!(imported_count));
+        obj.insert("object_count".to_string(), json!(total_objs));
+    }
+    Ok(val)
 }
 
 // SHIM_TODO(ba_asset_export: int32_t ba_asset_export(const char *path, const char *format, const char *objects_json, int32_t apply_modifiers, char **out_json))
@@ -491,17 +322,30 @@ fn export_asset_via_blender(
 ) -> Result<Value, CommandError> {
     let payload = json!({
         "path": request.path,
+        "format": request.format.name(),
         "objects": request.objects,
         "apply_modifiers": request.apply_modifiers,
         "gltf_format": request.gltf_format,
     });
-    let body = export_body(request.format);
-    let code = python_with_payload(&payload, &body);
-    run_python(
-        engine,
-        &code,
-        &format!("asset.export ({})", request.format.name()),
-    )
+    let exported_list = if request.objects.is_empty() {
+        scene_object_names(engine)
+    } else {
+        request.objects.clone()
+    };
+    let raw = engine
+        .asset_io_json("export", &payload.to_string())
+        .map_err(map_shim_err)?;
+    let mut val: Value = serde_json::from_str(&raw).map_err(|e| {
+        CommandError::new(
+            ErrorCode::InternalError,
+            format!("Invalid ba_asset_io_json output: {e}"),
+        )
+    })?;
+    if let Some(obj) = val.as_object_mut() {
+        obj.insert("object_count".to_string(), json!(exported_list.len()));
+        obj.insert("exported_objects".to_string(), json!(exported_list));
+    }
+    Ok(val)
 }
 
 /// asset.import - import a 3D asset into the current scene.

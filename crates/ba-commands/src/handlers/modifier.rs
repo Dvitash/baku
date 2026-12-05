@@ -212,58 +212,12 @@ pub(crate) mod shim {
     }
 
     // ---------------------------------------------------------------------
-    // TEMP_PY_ADAPTER runner: only the isolated adapters below may use it.
-    // ---------------------------------------------------------------------
-    const TEMP_PRELUDE: &str = r#"import bpy, json, math
-from mathutils import Vector, Matrix, Euler, Color
-
-def _ser(v, d=5):
-    if v is None or isinstance(v, (bool, int, str)):
-        return v
-    if isinstance(v, float):
-        return None if (math.isnan(v) or math.isinf(v)) else round(v, d)
-    if isinstance(v, (Vector, Euler, Color)):
-        return [round(float(x), d) for x in v]
-    if isinstance(v, Matrix):
-        return [[round(float(c), d) for c in row] for row in v]
-    if isinstance(v, bpy.types.ID):
-        return v.name
-    if hasattr(v, "__iter__") and not isinstance(v, (bytes, bytearray)):
-        try:
-            return [_ser(x, d) for x in v]
-        except Exception:
-            return str(v)
-    return str(v)
-"#;
-
-    /// TEMP_PY_ADAPTER helper used only by the isolated adapters below.
-    fn temp_run(eng: &BlenderEngine, body: &str, args: &Value) -> Result<Value, CommandError> {
-        let literal =
-            serde_json::to_string(&args.to_string()).map_err(|e| internal(e.to_string()))?;
-        let code = format!("{}\n_a = json.loads({})\n{}\n", TEMP_PRELUDE, literal, body);
-        let raw = eng.python_exec(&code).map_err(map_shim_err)?;
-        let payload: Value = serde_json::from_str(&raw)
-            .map_err(|e| internal(format!("temporary adapter returned non-JSON: {e}")))?;
-        if payload.get("ok").and_then(Value::as_bool) != Some(true) {
-            let traceback = payload
-                .get("traceback")
-                .and_then(Value::as_str)
-                .unwrap_or_default();
-            let last = traceback
-                .trim()
-                .lines()
-                .last()
-                .unwrap_or("unknown adapter error")
-                .trim()
-                .to_string();
-            return Err(CommandError::new(
-                ErrorCode::BlenderError,
-                format!("missing Blender primitive failed: {last}"),
-            )
-            .with_hint("This operation still runs through a temporary adapter; report the failure with its parameters.")
-            .with_details(json!({"traceback": traceback})));
-        }
-        Ok(payload.get("result").cloned().unwrap_or(Value::Null))
+    fn owner_to_rna_prefix(owner_py: &str) -> String {
+        owner_py
+            .strip_prefix("bpy.context.")
+            .or_else(|| owner_py.strip_prefix("bpy."))
+            .unwrap_or(owner_py)
+            .to_string()
     }
 
     #[derive(Debug, Clone)]
@@ -276,82 +230,65 @@ def _ser(v, d=5):
         pub fixed_type: String,
     }
 
-    /// TEMP_PY_ADAPTER (read-only introspection).
-    ///
-    /// SHIM_TODO(ba_rna_prop_info: int32_t ba_rna_prop_info(const char *rna_path, char **out_json);)
-    /// Returns `{type,is_array,array_length,readonly,enum,fixed_type}` for an RNA property.
     pub(crate) fn prop_info(
         eng: &BlenderEngine,
         owner_py: &str,
         keys: &[&str],
     ) -> Result<BTreeMap<String, Option<PropMeta>>, CommandError> {
-        let body = r#"_t = eval(_a["owner"], {"bpy": bpy})
-_r = {}
-for _k in _a["keys"]:
-    _p = _t.bl_rna.properties.get(_k)
-    if _p is None:
-        _r[_k] = None
-    else:
-        _r[_k] = {
-            "type": _p.type,
-            "is_array": bool(getattr(_p, "is_array", False)),
-            "array_length": int(getattr(_p, "array_length", 0) or 0),
-            "readonly": bool(getattr(_p, "is_readonly", False)),
-            "enum": [e.identifier for e in _p.enum_items] if _p.type == "ENUM" else [],
-            "fixed_type": (_p.fixed_type.identifier if _p.type == "POINTER" and _p.fixed_type else ""),
-        }
-result = _r"#;
-        let out = temp_run(eng, body, &json!({"owner": owner_py, "keys": keys}))?;
-        let obj = out
-            .as_object()
-            .ok_or_else(|| internal("property info adapter returned a non-object"))?;
+        let base = owner_to_rna_prefix(owner_py);
         let mut metas = BTreeMap::new();
-        for (key, value) in obj {
-            let meta = if value.is_null() {
-                None
-            } else {
-                Some(PropMeta {
-                    ty: value
-                        .get("type")
-                        .and_then(Value::as_str)
-                        .unwrap_or_default()
-                        .to_string(),
-                    is_array: value
-                        .get("is_array")
-                        .and_then(Value::as_bool)
-                        .unwrap_or(false),
-                    array_length: value
-                        .get("array_length")
-                        .and_then(Value::as_u64)
-                        .unwrap_or(0) as usize,
-                    readonly: value
-                        .get("readonly")
-                        .and_then(Value::as_bool)
-                        .unwrap_or(false),
-                    enum_items: value
-                        .get("enum")
-                        .and_then(Value::as_array)
-                        .map(|a| {
-                            a.iter()
-                                .filter_map(|v| v.as_str().map(str::to_string))
-                                .collect()
-                        })
-                        .unwrap_or_default(),
-                    fixed_type: value
-                        .get("fixed_type")
-                        .and_then(Value::as_str)
-                        .unwrap_or_default()
-                        .to_string(),
-                })
-            };
-            metas.insert(key.clone(), meta);
+        for &key in keys {
+            let path = format!("{base}.{key}");
+            match eng.rna_prop_info_json(&path) {
+                Ok(raw) => {
+                    let value: Value = serde_json::from_str(&raw)
+                        .map_err(|e| internal(format!("invalid rna_prop_info JSON: {e}")))?;
+                    metas.insert(
+                        key.to_string(),
+                        Some(PropMeta {
+                            ty: value
+                                .get("type")
+                                .and_then(Value::as_str)
+                                .unwrap_or_default()
+                                .to_string(),
+                            is_array: value
+                                .get("is_array")
+                                .and_then(Value::as_bool)
+                                .unwrap_or(false),
+                            array_length: value
+                                .get("array_length")
+                                .and_then(Value::as_u64)
+                                .unwrap_or(0) as usize,
+                            readonly: value
+                                .get("readonly")
+                                .and_then(Value::as_bool)
+                                .unwrap_or(false),
+                            enum_items: value
+                                .get("enum")
+                                .and_then(Value::as_array)
+                                .map(|a| {
+                                    a.iter()
+                                        .filter_map(|v| v.as_str().map(str::to_string))
+                                        .collect()
+                                })
+                                .unwrap_or_default(),
+                            fixed_type: value
+                                .get("fixed_type")
+                                .and_then(Value::as_str)
+                                .unwrap_or_default()
+                                .to_string(),
+                        }),
+                    );
+                }
+                Err(err) if err.code == blender_sys::BA_ERR_NOT_FOUND => {
+                    metas.insert(key.to_string(), None);
+                }
+                Err(err) => return Err(map_shim_err(err)),
+            }
         }
         Ok(metas)
     }
 
-    /// TEMP_PY_ADAPTER.
-    ///
-    /// SHIM_TODO(ba_rna_set_pointer_id: int32_t ba_rna_set_pointer_id(const char *rna_path, const char *id_kind, const char *id_name, int32_t clear);)
     pub(crate) fn set_pointer(
         eng: &BlenderEngine,
         owner_py: &str,
@@ -359,29 +296,24 @@ result = _r"#;
         kind: &str,
         name: Option<&str>,
     ) -> Result<(), CommandError> {
-        let body = r#"_t = eval(_a["owner"], {"bpy": bpy})
-_n = _a["name"]
-if _n is None:
-    _v = None
-elif _a["kind"] == "texture":
-    _v = bpy.data.textures[_n]
-elif _a["kind"] == "image":
-    _v = bpy.data.images[_n]
-else:
-    _v = bpy.data.objects[_n]
-setattr(_t, _a["key"], _v)
-result = True"#;
-        temp_run(
-            eng,
-            body,
-            &json!({"owner": owner_py, "key": key, "kind": kind, "name": name}),
-        )?;
+        let base = owner_to_rna_prefix(owner_py);
+        let path = format!("{base}.{key}");
+        let val = match name {
+            None => Value::Null,
+            Some(n) => {
+                let id_kind = match kind {
+                    "texture" => "Texture",
+                    "image" => "Image",
+                    _ => "Object",
+                };
+                json!({"id_kind": id_kind, "name": n})
+            }
+        };
+        eng.rna_set_any_json(&path, &val.to_string())
+            .map_err(|e| rna_error(e, &path))?;
         Ok(())
     }
 
-    /// TEMP_PY_ADAPTER.
-    ///
-    /// SHIM_TODO(ba_modifier_types: int32_t ba_modifier_types(char **out_json);)
     pub(crate) fn modifier_types(
         eng: &BlenderEngine,
     ) -> Result<&'static Vec<String>, CommandError> {
@@ -389,9 +321,10 @@ result = True"#;
         if let Some(types) = TYPES.get() {
             return Ok(types);
         }
-        let body = r#"result = sorted(e.identifier for e in bpy.types.Modifier.bl_rna.properties["type"].enum_items)"#;
-        let out = temp_run(eng, body, &json!({}))?;
-        let types: Vec<String> = out
+        let raw = eng.modifier_op_json("types", "{}").map_err(map_shim_err)?;
+        let out: Value = serde_json::from_str(&raw)
+            .map_err(|e| internal(format!("invalid modifier types JSON: {e}")))?;
+        let mut types: Vec<String> = out
             .as_array()
             .map(|a| {
                 a.iter()
@@ -399,6 +332,7 @@ result = True"#;
                     .collect()
             })
             .unwrap_or_default();
+        types.sort();
         if types.is_empty() {
             return Err(internal("could not enumerate Blender modifier types"));
         }
@@ -427,146 +361,90 @@ result = True"#;
             .unwrap_or_default())
     }
 
-    /// TEMP_PY_ADAPTER.
-    ///
-    /// SHIM_TODO(ba_modifier_add: int32_t ba_modifier_add(const char *obj_name, const char *type, const char *name, char **out_name);)
     pub(crate) fn modifier_add(
         eng: &BlenderEngine,
         object: &str,
         type_id: &str,
         name: &str,
     ) -> Result<Option<String>, CommandError> {
-        let body = r#"_ob = bpy.data.objects[_a["object"]]
-_m = _ob.modifiers.new(name=_a["name"], type=_a["type"])
-result = None if _m is None else _m.name"#;
-        let out = temp_run(
-            eng,
-            body,
-            &json!({"object": object, "type": type_id, "name": name}),
-        )?;
-        Ok(out.as_str().map(str::to_string))
+        let raw = eng
+            .modifier_op_json(
+                "add",
+                &json!({"object": object, "type": type_id, "name": name}).to_string(),
+            )
+            .map_err(map_shim_err)?;
+        let out: Value = serde_json::from_str(&raw).unwrap_or(Value::Null);
+        Ok(out.get("name").and_then(Value::as_str).map(str::to_string))
     }
 
-    /// TEMP_PY_ADAPTER.
-    ///
-    /// SHIM_TODO(ba_modifier_remove: int32_t ba_modifier_remove(const char *obj_name, const char *mod_name);)
     pub(crate) fn modifier_remove(
         eng: &BlenderEngine,
         object: &str,
         name: &str,
     ) -> Result<bool, CommandError> {
-        let body = r#"_m = bpy.data.objects[_a["object"]].modifiers.get(_a["name"])
-if _m is None:
-    result = False
-else:
-    bpy.data.objects[_a["object"]].modifiers.remove(_m)
-    result = True"#;
-        let out = temp_run(eng, body, &json!({"object": object, "name": name}))?;
-        Ok(out.as_bool().unwrap_or(false))
+        match eng.modifier_op_json(
+            "remove",
+            &json!({"object": object, "name": name}).to_string(),
+        ) {
+            Ok(_) => Ok(true),
+            Err(e) if e.code == blender_sys::BA_ERR_NOT_FOUND => Ok(false),
+            Err(e) => Err(map_shim_err(e)),
+        }
     }
 
-    /// TEMP_PY_ADAPTER.
-    ///
-    /// SHIM_TODO(ba_modifier_move: int32_t ba_modifier_move(const char *obj_name, int32_t from_index, int32_t to_index);)
     pub(crate) fn modifier_move(
         eng: &BlenderEngine,
         object: &str,
         from: usize,
         to: usize,
     ) -> Result<(), CommandError> {
-        let body = r#"_ob = bpy.data.objects[_a["object"]]
-_ob.modifiers.move(int(_a["from"]), int(_a["to"]))
-result = True"#;
-        temp_run(
-            eng,
-            body,
-            &json!({"object": object, "from": from, "to": to}),
-        )?;
+        eng.modifier_op_json(
+            "move",
+            &json!({"object": object, "from_index": from, "to_index": to}).to_string(),
+        )
+        .map_err(map_shim_err)?;
         Ok(())
     }
 
-    /// TEMP_PY_ADAPTER.
-    ///
-    /// SHIM_TODO(ba_modifier_apply:
-    ///   int32_t ba_modifier_apply(const char *obj_name, const char *mod_name, int32_t all, char **out_json);)
     pub(crate) fn modifier_apply(
         eng: &BlenderEngine,
         object: &str,
         name: Option<&str>,
         all: bool,
     ) -> Result<Value, CommandError> {
-        let body = r#"_ob = bpy.data.objects[_a["object"]]
-_mods = _ob.modifiers
-if _a["all"]:
-    _target = len(_mods) - 1
-else:
-    _target = _mods.find(_a["name"])
-_applied = [m for m in list(_mods)[:_target + 1] if m.show_viewport]
-_later = list(_mods)[_target + 1:]
-_saved = [(m, m.show_viewport) for m in _later]
-for _m, _f in _saved:
-    _m.show_viewport = False
-try:
-    bpy.context.view_layer.update()
-    _dg = bpy.context.evaluated_depsgraph_get()
-    _dg.update()
-    _ev = _ob.evaluated_get(_dg)
-    _nm = bpy.data.meshes.new_from_object(_ev, preserve_all_data_layers=True, depsgraph=_dg)
-finally:
-    for _m, _f in _saved:
-        _m.show_viewport = _f
-_old = _ob.data
-_oldname = _old.name
-_nm.name = _oldname + "_applied"
-_ob.data = _nm
-_nm.update()
-_applied_names = [m.name for m in _applied]
-for _m in _applied:
-    _mods.remove(_m)
-if _old.users == 0:
-    bpy.data.meshes.remove(_old)
-    _nm.name = _oldname
-bpy.context.view_layer.update()
-result = {"applied": _applied_names, "remaining": [m.name for m in _mods],
-          "verts": len(_nm.vertices), "edges": len(_nm.edges), "polys": len(_nm.polygons)}"#;
-        temp_run(
-            eng,
-            body,
-            &json!({"object": object, "name": name, "all": all}),
-        )
+        let raw = eng
+            .modifier_op_json(
+                "apply",
+                &json!({"object": object, "name": name.unwrap_or(""), "all": all}).to_string(),
+            )
+            .map_err(map_shim_err)?;
+        serde_json::from_str(&raw)
+            .map_err(|e| internal(format!("invalid modifier apply JSON: {e}")))
     }
 
-    /// TEMP_PY_ADAPTER.
-    ///
-    /// SHIM_TODO(ba_texture_create: int32_t ba_texture_create(const char *name, const char *type, char **out_name);)
     pub(crate) fn texture_create(
         eng: &BlenderEngine,
         name: &str,
         type_id: &str,
     ) -> Result<Option<String>, CommandError> {
-        let body = r#"_t = bpy.data.textures.new(name=_a["name"], type=_a["type"])
-result = None if _t is None else _t.name"#;
-        let out = temp_run(eng, body, &json!({"name": name, "type": type_id}))?;
-        Ok(out.as_str().map(str::to_string))
+        let raw = eng
+            .datablock_op_json(
+                "texture_create",
+                &json!({"name": name, "type": type_id}).to_string(),
+            )
+            .map_err(map_shim_err)?;
+        let out: Value = serde_json::from_str(&raw).unwrap_or(Value::Null);
+        Ok(out.get("name").and_then(Value::as_str).map(str::to_string))
     }
 
-    /// TEMP_PY_ADAPTER.
-    ///
-    /// SHIM_TODO(ba_texture_remove: int32_t ba_texture_remove(const char *name);)
     pub(crate) fn texture_remove(eng: &BlenderEngine, name: &str) -> Result<bool, CommandError> {
-        let body = r#"_t = bpy.data.textures.get(_a["name"])
-if _t is None:
-    result = False
-else:
-    bpy.data.textures.remove(_t)
-    result = True"#;
-        let out = temp_run(eng, body, &json!({"name": name}))?;
-        Ok(out.as_bool().unwrap_or(false))
+        match eng.datablock_op_json("texture_remove", &json!({"name": name}).to_string()) {
+            Ok(_) => Ok(true),
+            Err(e) if e.code == blender_sys::BA_ERR_NOT_FOUND => Ok(false),
+            Err(e) => Err(map_shim_err(e)),
+        }
     }
 
-    /// TEMP_PY_ADAPTER.
-    ///
-    /// SHIM_TODO(ba_constraint_types: int32_t ba_constraint_types(char **out_json);)
     pub(crate) fn constraint_types(
         eng: &BlenderEngine,
     ) -> Result<&'static Vec<String>, CommandError> {
@@ -574,8 +452,11 @@ else:
         if let Some(types) = TYPES.get() {
             return Ok(types);
         }
-        let body = r#"result = [e.identifier for e in bpy.types.Constraint.bl_rna.properties["type"].enum_items]"#;
-        let out = temp_run(eng, body, &json!({}))?;
+        let raw = eng
+            .constraint_op_json("types", "{}")
+            .map_err(map_shim_err)?;
+        let out: Value = serde_json::from_str(&raw)
+            .map_err(|e| internal(format!("invalid constraint types JSON: {e}")))?;
         let types: Vec<String> = out
             .as_array()
             .map(|a| {
@@ -591,169 +472,91 @@ else:
         Ok(TYPES.get().expect("constraint types cached"))
     }
 
-    /// TEMP_PY_ADAPTER.
-    ///
-    /// SHIM_TODO(ba_constraint_list: int32_t ba_constraint_list(const char *obj_name, char **out_json);)
     pub(crate) fn constraint_names(
         eng: &BlenderEngine,
         object: &str,
     ) -> Result<Vec<String>, CommandError> {
-        let body = r#"result = [c.name for c in bpy.data.objects[_a["object"]].constraints]"#;
-        let out = temp_run(eng, body, &json!({"object": object}))?;
+        let raw = eng
+            .constraint_op_json("list", &json!({"object": object}).to_string())
+            .map_err(map_shim_err)?;
+        let out: Value = serde_json::from_str(&raw).unwrap_or(json!([]));
         Ok(out
             .as_array()
             .map(|a| {
                 a.iter()
-                    .filter_map(|v| v.as_str().map(str::to_string))
+                    .filter_map(|v| v.get("name").and_then(Value::as_str).map(str::to_string))
                     .collect()
             })
             .unwrap_or_default())
     }
 
-    /// TEMP_PY_ADAPTER.
-    ///
-    /// SHIM_TODO(ba_constraint_add: int32_t ba_constraint_add(const char *obj_name, const char *type, char **out_name);)
     pub(crate) fn constraint_add(
         eng: &BlenderEngine,
         object: &str,
         type_id: &str,
     ) -> Result<Option<String>, CommandError> {
-        let body = r#"_c = bpy.data.objects[_a["object"]].constraints.new(type=_a["type"])
-result = None if _c is None else _c.name"#;
-        let out = temp_run(eng, body, &json!({"object": object, "type": type_id}))?;
-        Ok(out.as_str().map(str::to_string))
+        let raw = eng
+            .constraint_op_json(
+                "add",
+                &json!({"object": object, "type": type_id}).to_string(),
+            )
+            .map_err(map_shim_err)?;
+        let out: Value = serde_json::from_str(&raw).unwrap_or(Value::Null);
+        Ok(out.get("name").and_then(Value::as_str).map(str::to_string))
     }
 
-    /// TEMP_PY_ADAPTER.
-    ///
-    /// SHIM_TODO(ba_constraint_remove: int32_t ba_constraint_remove(const char *obj_name, const char *con_name);)
     pub(crate) fn constraint_remove(
         eng: &BlenderEngine,
         object: &str,
         name: &str,
     ) -> Result<bool, CommandError> {
-        let body = r#"_ob = bpy.data.objects[_a["object"]]
-_c = _ob.constraints.get(_a["name"])
-if _c is None:
-    result = False
-else:
-    _ob.constraints.remove(_c)
-    result = True"#;
-        let out = temp_run(eng, body, &json!({"object": object, "name": name}))?;
-        Ok(out.as_bool().unwrap_or(false))
+        match eng.constraint_op_json(
+            "remove",
+            &json!({"object": object, "name": name}).to_string(),
+        ) {
+            Ok(_) => Ok(true),
+            Err(e) if e.code == blender_sys::BA_ERR_NOT_FOUND => Ok(false),
+            Err(e) => Err(map_shim_err(e)),
+        }
     }
 
-    /// TEMP_PY_ADAPTER.
-    ///
-    /// SHIM_TODO(ba_object_evaluated_transform:
-    ///   int32_t ba_object_evaluated_transform(const char *obj_name, char **out_json);)
     pub(crate) fn evaluated_transform(
         eng: &BlenderEngine,
         object: &str,
     ) -> Result<Value, CommandError> {
-        let body = r#"bpy.context.view_layer.update()
-_dg = bpy.context.evaluated_depsgraph_get()
-_dg.update()
-_m = bpy.data.objects[_a["object"]].evaluated_get(_dg).matrix_world
-_loc, _rot, _scl = _m.decompose()
-result = {"location": list(_loc), "rotation_euler": list(_m.to_euler()), "matrix_world": [list(r) for r in _m]}"#;
-        temp_run(eng, body, &json!({"object": object}))
+        let raw = eng
+            .object_op_json("evaluated_transform", &json!({"name": object}).to_string())
+            .map_err(map_shim_err)?;
+        serde_json::from_str(&raw)
+            .map_err(|e| internal(format!("invalid evaluated_transform JSON: {e}")))
     }
 
-    /// TEMP_PY_ADAPTER.
-    ///
-    /// SHIM_TODO(ba_world_ensure: int32_t ba_world_ensure(char **out_json);)
     pub(crate) fn world_ensure(eng: &BlenderEngine) -> Result<Value, CommandError> {
-        let body = r#"_s = bpy.context.scene
-_w = _s.world
-_created = False
-if _w is None:
-    _w = bpy.data.worlds.new("World")
-    _s.world = _w
-    _created = True
-if getattr(_w, "node_tree", None) is None and hasattr(_w, "use_nodes"):
-    _w.use_nodes = True
-_nt = _w.node_tree
-_bg = next((n for n in _nt.nodes if n.bl_idname == "ShaderNodeBackground"), None)
-if _bg is None:
-    _bg = _nt.nodes.new("ShaderNodeBackground")
-    _bg.name = "Background"
-    _bg.label = "Background"
-    _bg.location = (-200.0, 300.0)
-_out = next((n for n in _nt.nodes if n.bl_idname == "ShaderNodeOutputWorld"), None)
-if _out is None:
-    _out = _nt.nodes.new("ShaderNodeOutputWorld")
-    _out.name = "World Output"
-    _out.location = (0.0, 300.0)
-for _l in list(_nt.links):
-    if _l.to_socket == _out.inputs["Surface"]:
-        _nt.links.remove(_l)
-_nt.links.new(_bg.outputs["Background"], _out.inputs["Surface"])
-result = {"world": _w.name, "created": _created, "background": _bg.name, "output": _out.name}"#;
-        temp_run(eng, body, &json!({}))
+        let raw = eng
+            .datablock_op_json("world_ensure", "{}")
+            .map_err(map_shim_err)?;
+        serde_json::from_str(&raw).map_err(|e| internal(format!("invalid world_ensure JSON: {e}")))
     }
 
-    /// TEMP_PY_ADAPTER.
-    ///
-    /// SHIM_TODO(ba_world_ensure_env: int32_t ba_world_ensure_env(const char *world_name, char **out_json);)
     pub(crate) fn world_ensure_env(
         eng: &BlenderEngine,
         world: &str,
     ) -> Result<Value, CommandError> {
-        let body = r#"_w = bpy.data.worlds[_a["world"]]
-_nt = _w.node_tree
-
-def _ensure(_name, _idname, _loc, _reuse):
-    _n = _nt.nodes.get(_name)
-    if _n is not None and _n.bl_idname == _idname:
-        return _n
-    if _reuse:
-        for _c in _nt.nodes:
-            if _c.bl_idname == _idname:
-                return _c
-    _n = _nt.nodes.new(_idname)
-    _n.name = _name
-    _n.label = _name
-    _n.location = _loc
-    return _n
-
-def _set(_to, _from):
-    for _l in list(_nt.links):
-        if _l.to_socket == _to:
-            _nt.links.remove(_l)
-    _nt.links.new(_from, _to)
-
-_tc = _ensure("BA HDRI Coordinates", "ShaderNodeTexCoord", (-900.0, 300.0), False)
-_mp = _ensure("BA HDRI Mapping", "ShaderNodeMapping", (-700.0, 300.0), False)
-_ev = _ensure("BA HDRI Environment", "ShaderNodeTexEnvironment", (-450.0, 300.0), True)
-_set(_mp.inputs["Vector"], _tc.outputs["Generated"])
-_set(_ev.inputs["Vector"], _mp.outputs["Vector"])
-_bg = next((n for n in _nt.nodes if n.bl_idname == "ShaderNodeBackground"), None)
-if _bg is not None:
-    _set(_bg.inputs["Color"], _ev.outputs["Color"])
-result = {"environment": _ev.name, "mapping": _mp.name, "texcoord": _tc.name,
-          "background": None if _bg is None else _bg.name}"#;
-        temp_run(eng, body, &json!({"world": world}))
+        let raw = eng
+            .datablock_op_json("world_ensure_env", &json!({"world": world}).to_string())
+            .map_err(map_shim_err)?;
+        serde_json::from_str(&raw)
+            .map_err(|e| internal(format!("invalid world_ensure_env JSON: {e}")))
     }
 
-    /// TEMP_PY_ADAPTER (read-only enumeration).
-    ///
-    /// SHIM_TODO(ba_world_env_state: int32_t ba_world_env_state(const char *world_name, char **out_json);)
     pub(crate) fn world_env_state(
         eng: &BlenderEngine,
         world: &str,
     ) -> Result<(Option<String>, Option<String>), CommandError> {
-        let body = r#"_nt = bpy.data.worlds[_a["world"]].node_tree
-_ev = next((n for n in _nt.nodes if n.bl_idname == "ShaderNodeTexEnvironment"), None)
-_mp = None
-if _ev is not None:
-    for _l in _nt.links:
-        if _l.to_socket == _ev.inputs["Vector"] and _l.from_node.bl_idname == "ShaderNodeMapping":
-            _mp = _l.from_node
-            break
-result = {"environment": None if _ev is None else _ev.name,
-          "mapping": None if _mp is None else _mp.name}"#;
-        let out = temp_run(eng, body, &json!({"world": world}))?;
+        let raw = eng
+            .datablock_op_json("world_env_state", &json!({"world": world}).to_string())
+            .map_err(map_shim_err)?;
+        let out: Value = serde_json::from_str(&raw).unwrap_or(Value::Null);
         Ok((
             out.get("environment")
                 .and_then(Value::as_str)
@@ -764,14 +567,13 @@ result = {"environment": None if _ev is None else _ev.name,
         ))
     }
 
-    /// TEMP_PY_ADAPTER.
-    ///
-    /// SHIM_TODO(ba_image_load: int32_t ba_image_load(const char *path, char **out_name);)
     pub(crate) fn image_load(eng: &BlenderEngine, path: &str) -> Result<String, CommandError> {
-        let body = r#"_img = bpy.data.images.load(_a["path"], check_existing=True)
-result = _img.name"#;
-        let out = temp_run(eng, body, &json!({"path": path}))?;
-        out.as_str()
+        let raw = eng
+            .datablock_op_json("image_load", &json!({"path": path}).to_string())
+            .map_err(map_shim_err)?;
+        let out: Value = serde_json::from_str(&raw).unwrap_or(Value::Null);
+        out.get("name")
+            .and_then(Value::as_str)
             .map(str::to_string)
             .ok_or_else(|| internal("image load returned no name"))
     }
@@ -1146,6 +948,7 @@ fn assign_prop(
 }
 
 /// Validate `props` against `owner` and assign them; returns the number written.
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn apply_props(
     eng: &BlenderEngine,
     view: &shim::SceneView,
@@ -1287,6 +1090,7 @@ pub fn handle_add(ctx: &mut CommandContext<'_>, params: &Value) -> Result<Value,
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn configure_added(
     eng: &BlenderEngine,
     view: &shim::SceneView,

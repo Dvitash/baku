@@ -159,21 +159,18 @@ fn connection_loop(
         let started = Instant::now();
         let request_id = req.id.clone();
 
-        if let Some(expected) = opts.token.as_deref() {
-            if req.token.as_deref() != Some(expected) {
-                let error = CommandError::new(
-                    ErrorCode::AuthError,
-                    "Invalid or missing session token",
-                )
+        if let Some(expected) = opts.token.as_deref()
+            && req.token.as_deref() != Some(expected)
+        {
+            let error = CommandError::new(ErrorCode::AuthError, "Invalid or missing session token")
                 .with_hint(
                     "Pass the token the daemon was started with (--token or BLENDER_AGENT_TOKEN).",
                 );
-                let resp = Response::err(request_id.clone(), error.to_body(), ms(started));
-                if write_frame(&mut writer, &resp).is_err() {
-                    break;
-                }
-                continue;
+            let resp = Response::err(request_id.clone(), error.to_body(), ms(started));
+            if write_frame(&mut writer, &resp).is_err() {
+                break;
             }
+            continue;
         }
 
         if req.cmd == "job.wait" {
@@ -419,14 +416,12 @@ fn handle_job_wait(stream: &mut UnixStream, req: &Request, started: Instant) -> 
     let mut view = backend
         .status(&job_id)
         .unwrap_or_else(|_| json!({"job_id": job_id.clone()}));
-    if timed_out {
-        if let Some(object) = view.as_object_mut() {
-            object.insert("timed_out".to_string(), json!(true));
-            object.insert(
-                "hint".to_string(),
-                json!("Job still running; call job.wait again or poll job.status."),
-            );
-        }
+    if timed_out && let Some(object) = view.as_object_mut() {
+        object.insert("timed_out".to_string(), json!(true));
+        object.insert(
+            "hint".to_string(),
+            json!("Job still running; call job.wait again or poll job.status."),
+        );
     }
     write_frame(stream, &Response::ok(req.id.clone(), view, ms(started)))
 }

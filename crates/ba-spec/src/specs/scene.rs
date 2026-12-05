@@ -188,6 +188,11 @@ pub fn specs() -> Vec<CommandSpec> {
     let inspect_schema = json!({
         "type": "object",
         "properties": {
+            "compact": {
+                "type": "boolean",
+                "default": false,
+                "description": "Return a lightweight summary (counts instead of full modifier/constraint arrays)."
+            },
             "type_filter": {
                 "anyOf": [
                     {"type": "string"},

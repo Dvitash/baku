@@ -228,10 +228,10 @@ pub(crate) fn run(
     rx: Receiver<ActorMsg>,
 ) -> Result<(), String> {
     let (mut config, status) = handlers::config::load_config();
-    if let Some(level) = &opts.log_level {
-        if let Ok(value) = serde_json::to_value(level) {
-            let _ = handlers::config::apply_update(&mut config, "log_level", &value);
-        }
+    if let Some(level) = &opts.log_level
+        && let Ok(value) = serde_json::to_value(level)
+    {
+        let _ = handlers::config::apply_update(&mut config, "log_level", &value);
     }
     LOG_QUIET.store(config.log_level == "error", Ordering::Relaxed);
     if let Some(error) = &status.parse_error {
