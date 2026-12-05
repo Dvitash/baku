@@ -1,5 +1,200 @@
-use crate::schema::CommandSpec;
+use crate::schema::{CommandExample, CommandSpec};
+use serde_json::{Value, json};
+
+const CONFIG_KEYS: [&str; 11] = [
+    "default_engine",
+    "cycles_device",
+    "pool_size",
+    "prewarm_shaders",
+    "cache_dir",
+    "default_timeout_ms",
+    "python_timeout_ms",
+    "idle_shutdown_secs",
+    "log_level",
+    "preview_mode",
+    "inline_thumbnail_max_dim",
+];
+
+fn config_properties() -> Value {
+    json!({
+        "default_engine": {
+            "type": "string",
+            "enum": ["BLENDER_EEVEE", "CYCLES"],
+            "description": "Engine used when a new scene is reset or no explicit engine is given."
+        },
+        "cycles_device": {
+            "type": "string",
+            "enum": ["OPTIX", "CUDA", "CPU"],
+            "description": "Cycles device preference. OPTIX is fastest on NVIDIA RTX; CPU is the fallback when no GPU is available."
+        },
+        "pool_size": {
+            "type": "integer",
+            "minimum": 0,
+            "maximum": 64,
+            "description": "Number of warm worker daemons kept by the supervisor (0 disables the pool)."
+        },
+        "prewarm_shaders": {
+            "type": "boolean",
+            "description": "Compile Vulkan/Cycles shaders when a worker starts instead of on the first render."
+        },
+        "cache_dir": {
+            "type": ["string", "null"],
+            "minLength": 1,
+            "description": "Shared XDG_CACHE_HOME for Vulkan pipeline and Cycles kernel caches. null uses the default user cache. Absolute path."
+        },
+        "default_timeout_ms": {
+            "type": "integer",
+            "minimum": 1,
+            "maximum": 86400000,
+            "description": "Default client/job timeout in milliseconds (max 24 h)."
+        },
+        "python_timeout_ms": {
+            "type": "integer",
+            "minimum": 1,
+            "maximum": 86400000,
+            "description": "Timeout for python.exec / python.run_file in milliseconds. There is no 60 s cap; raise it for long simulations."
+        },
+        "idle_shutdown_secs": {
+            "type": "integer",
+            "minimum": 0,
+            "maximum": 604800,
+            "description": "Seconds without requests before the daemon shuts itself down and releases VRAM. 0 disables idle shutdown."
+        },
+        "log_level": {
+            "type": "string",
+            "enum": ["error", "warn", "info", "debug", "trace"],
+            "description": "Daemon log verbosity."
+        },
+        "preview_mode": {
+            "type": "string",
+            "enum": ["workbench", "eevee_fast", "eevee_full"],
+            "description": "Default render.preview mode: workbench ~20 ms, eevee_fast ~280 ms (simplify_subdiv=0), eevee_full production fidelity."
+        },
+        "inline_thumbnail_max_dim": {
+            "type": "integer",
+            "minimum": 16,
+            "maximum": 2048,
+            "description": "Maximum pixel dimension of inline base64 thumbnails returned by render commands."
+        }
+    })
+}
+
+fn config_object() -> Value {
+    let required: Vec<Value> = CONFIG_KEYS
+        .iter()
+        .map(|key| Value::String((*key).to_string()))
+        .collect();
+    json!({
+        "type": "object",
+        "description": "Effective daemon configuration (file values plus environment overrides).",
+        "properties": config_properties(),
+        "required": required,
+        "additionalProperties": false
+    })
+}
 
 pub fn specs() -> Vec<CommandSpec> {
-    Vec::new()
+    let key_enum: Vec<Value> = CONFIG_KEYS
+        .iter()
+        .map(|key| Value::String((*key).to_string()))
+        .collect();
+
+    vec![
+        CommandSpec {
+            name: "config.get".into(),
+            category: "config".into(),
+            summary: "Return the effective daemon configuration and the built-in defaults.".into(),
+            description: "Reports the live configuration: engine/device defaults, worker pool size, shader prewarm and cache directory, client and Python timeouts, idle shutdown, log level, preview mode, and inline thumbnail size. 'config' is the effective value after the config file and environment overrides; 'defaults' is the built-in baseline useful for deciding what to reset.".into(),
+            when_to_use: "Use before changing settings, to explain runtime behavior (for example why previews are using a particular mode), or to compare against defaults. Use config.set to change values, config.reset to return to defaults, and pool.status for live worker-pool state rather than configured pool_size.".into(),
+            side_effects: "None.".into(),
+            cost_hint: "< 1 ms.".into(),
+            params_schema: json!({"type": "object", "properties": {}, "additionalProperties": false}),
+            result_schema: json!({
+                "type": "object",
+                "properties": {
+                    "config": config_object(),
+                    "defaults": config_object()
+                },
+                "required": ["config", "defaults"]
+            }),
+            examples: vec![
+                CommandExample { params: json!({}), note: "Read the effective config and defaults.".into() },
+            ],
+            mutating: false,
+            returns_image: false,
+        },
+        CommandSpec {
+            name: "config.set".into(),
+            category: "config".into(),
+            summary: "Update one or more configuration values and persist them for future daemons.".into(),
+            description: "Applies a partial map of configuration keys to the running daemon and saves the values to the user config file so newly spawned daemons inherit them. Unlisted keys are unchanged; values are validated against the documented types and ranges. Runtime effects depend on the key: timeouts/log level/preview mode/thumbnail size apply immediately, pool_size and prewarm_shaders affect the supervisor's warm pool, and cache_dir/idle_shutdown_secs/default engine/device apply to new daemons. Changing default_engine does NOT retarget the currently open scene's render engine.".into(),
+            when_to_use: "Use to tune the environment once (for example preview_mode=workbench, python_timeout_ms=1800000) rather than repeating per-command parameters. Use render.configure for the active scene's engine/resolution/samples; use pool.scale to change pool size right now; use config.reset to undo overrides.".into(),
+            side_effects: "Writes the user config file (for example ~/.config/blender-agent/config.json) and mutates the live config. Persisted settings outlive this daemon. Some changes (pool size, prewarm, cache dir) trigger supervisor work or only affect future daemons; none of them alter scene data.".into(),
+            cost_hint: "< 1 ms to apply; persisting the JSON file adds ~1-5 ms. Supervisor-triggered worker changes can take 150-700 ms per worker.".into(),
+            params_schema: json!({
+                "type": "object",
+                "properties": {
+                    "values": {
+                        "type": "object",
+                        "description": "Partial config map: key -> new value. At least one key is required; unlisted keys stay unchanged.",
+                        "properties": config_properties(),
+                        "minProperties": 1,
+                        "additionalProperties": false
+                    }
+                },
+                "required": ["values"],
+                "additionalProperties": false
+            }),
+            result_schema: json!({
+                "type": "object",
+                "properties": {
+                    "updated": {"type": "array", "items": {"type": "string", "enum": key_enum.clone()}, "description": "Keys that were changed."},
+                    "config": config_object()
+                },
+                "required": ["updated", "config"]
+            }),
+            examples: vec![
+                CommandExample { params: json!({"values": {"preview_mode": "workbench", "inline_thumbnail_max_dim": 512}}), note: "Faster previews and larger inline thumbnails.".into() },
+                CommandExample { params: json!({"values": {"python_timeout_ms": 1800000, "idle_shutdown_secs": 0}}), note: "Allow 30-minute Python jobs and keep the daemon alive.".into() },
+            ],
+            mutating: true,
+            returns_image: false,
+        },
+        CommandSpec {
+            name: "config.reset".into(),
+            category: "config".into(),
+            summary: "Reset selected configuration keys (or all keys) to built-in defaults.".into(),
+            description: "Removes persisted overrides for the listed keys and restores their built-in defaults, or resets every key when 'keys' is omitted. Returns the keys that changed and the resulting effective configuration. Environment overrides still win over the file, so a key can remain at its environment value after a reset; that is reported through the effective config.".into(),
+            when_to_use: "Use to undo a tuning experiment, recover from a bad persisted value, or return a machine to known defaults. Use config.set to set explicit values; use config.get to see effective values and defaults without changing anything.".into(),
+            side_effects: "Rewrites the user config file and mutates the live config. Does not touch scene data, snapshots, or running jobs. A pool or timeout change takes effect as described for config.set.".into(),
+            cost_hint: "< 1 ms to apply; ~1-5 ms to persist the config file.".into(),
+            params_schema: json!({
+                "type": "object",
+                "properties": {
+                    "keys": {
+                        "type": "array",
+                        "description": "Config keys to reset. Omit to reset every key.",
+                        "items": {"type": "string", "enum": key_enum.clone()},
+                        "minItems": 1,
+                        "uniqueItems": true
+                    }
+                },
+                "additionalProperties": false
+            }),
+            result_schema: json!({
+                "type": "object",
+                "properties": {
+                    "reset": {"type": "array", "items": {"type": "string", "enum": key_enum.clone()}, "description": "Keys that were reset."},
+                    "config": config_object()
+                },
+                "required": ["reset", "config"]
+            }),
+            examples: vec![
+                CommandExample { params: json!({}), note: "Reset every configuration key to defaults.".into() },
+                CommandExample { params: json!({"keys": ["preview_mode", "python_timeout_ms"]}), note: "Reset only the preview mode and Python timeout.".into() },
+            ],
+            mutating: true,
+            returns_image: false,
+        },
+    ]
 }

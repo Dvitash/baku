@@ -1,5 +1,216 @@
-use crate::schema::CommandSpec;
+use crate::schema::{CommandExample, CommandSpec};
+use serde_json::{Value, json};
+
+fn snapshot_meta_schema() -> Value {
+    json!({
+        "type": "object",
+        "description": "Metadata for one saved snapshot.",
+        "properties": {
+            "name": {"type": "string"},
+            "path": {"type": "string", "description": "Absolute path of the .blend copy in the session's /dev/shm directory."},
+            "branch": {"type": "string", "description": "Branch the snapshot was saved on."},
+            "parent": {"type": ["string", "null"], "description": "Previous snapshot on the branch, or null for the first snapshot."},
+            "note": {"type": ["string", "null"]},
+            "created_at": {"type": "string", "description": "Creation time as an ISO-8601 UTC string."},
+            "bytes": {"type": "integer", "minimum": 0, "description": "Size of the snapshot .blend in bytes."},
+            "objects": {"type": "integer", "minimum": 0, "description": "Object count recorded when saved."},
+            "object_names": {"type": "array", "items": {"type": "string"}, "description": "Sorted object names recorded when saved."}
+        },
+        "required": ["name", "path", "branch", "parent", "note", "created_at", "bytes", "objects", "object_names"]
+    })
+}
+
+fn diff_field_schema() -> Value {
+    json!({
+        "type": "object",
+        "properties": {
+            "before": {"description": "Value recorded in the snapshot (any JSON value)."},
+            "after": {"description": "Current value in the live scene (any JSON value)."}
+        },
+        "required": ["before", "after"]
+    })
+}
 
 pub fn specs() -> Vec<CommandSpec> {
-    Vec::new()
+    vec![
+        CommandSpec {
+            name: "snapshot.save".into(),
+            category: "snapshot".into(),
+            summary: "Save a RAM-backed snapshot of the scene for fast undo, diffing, and branching.".into(),
+            description: "Writes a copy of the live scene to a .blend file in the session's /dev/shm directory without changing the active filepath, then records a compact scene digest (objects, transforms, visibility, materials, modifiers, vertex counts, custom properties, drivers, fcurves, materials). The snapshot becomes the current branch's head and the current snapshot; the previous head becomes its parent, which is what snapshot.restore steps back through. If name is omitted an auto-generated name such as 'snap-0001' is used. Re-using an existing name overwrites that snapshot in place, keeping its parent.".into(),
+            when_to_use: "Use before any risky batch of edits, at the end of a good-looking stage, or whenever you want a cheap checkpoint to compare against or return to. Prefer this over session.save inside an exploratory session: it is RAM-backed, ~3-6 ms, and does not touch the working .blend. Use session.save for durable files and asset.export for interchange formats.".into(),
+            side_effects: "Creates or overwrites a .blend file under /dev/shm and updates the current branch head. Does not change the active scene or filepath. Consumes RAM roughly equal to the scene size. Re-using a name destroys the previous contents of that snapshot.".into(),
+            cost_hint: "~3-6 ms for an 11 MB scene; grows with scene size. The first call also writes the scene digest.".into(),
+            params_schema: json!({
+                "type": "object",
+                "properties": {
+                    "name": {"type": "string", "minLength": 1, "maxLength": 128, "description": "Snapshot name (letters, digits, '.', '_' and '-' are kept; other characters become '_'). Auto-generated as snap-NNNN when omitted."},
+                    "note": {"type": "string", "maxLength": 1024, "description": "Optional human-readable note stored with the snapshot."}
+                },
+                "additionalProperties": false
+            }),
+            result_schema: json!({
+                "type": "object",
+                "properties": {
+                    "name": {"type": "string"},
+                    "path": {"type": "string"},
+                    "branch": {"type": "string"},
+                    "parent": {"type": ["string", "null"]},
+                    "created_at": {"type": "string"},
+                    "bytes": {"type": "integer", "minimum": 0},
+                    "objects": {"type": "integer", "minimum": 0},
+                    "ms": {"type": "number", "description": "Wall time spent saving, in milliseconds."}
+                },
+                "required": ["name", "path", "branch", "parent", "created_at", "bytes", "objects", "ms"]
+            }),
+            examples: vec![
+                CommandExample { params: json!({}), note: "Auto-named checkpoint (snap-0001) of the current scene.".into() },
+                CommandExample { params: json!({"name": "base", "note": "Clean blockout before detail pass"}), note: "Named checkpoint with a note, later restorable via snapshot.restore name='base'.".into() },
+            ],
+            mutating: true,
+            returns_image: false,
+        },
+        CommandSpec {
+            name: "snapshot.restore".into(),
+            category: "snapshot".into(),
+            summary: "Restore the live scene from a snapshot, an undo alias, or N steps back.".into(),
+            description: "Opens the snapshot's .blend in the daemon and moves the current branch head to it (a branch reset, not a branch switch). Provide name for a specific snapshot, or name '-1'/'undo'/'previous' to move one step back, or steps=-1..-100 to walk N snapshots back along parents then creation order. With neither name nor steps, the current snapshot is reloaded. Raises NOT_FOUND when the target (or a further undo step) does not exist.".into(),
+            when_to_use: "Use to undo a batch of edits, A/B a look against a checkpoint, or return to a branch head. Use snapshot.list first if unsure what exists. Use snapshot.branch to switch branches without moving the current branch's head; use session.open to load an unrelated file.".into(),
+            side_effects: "Replaces all in-memory scene data with the snapshot contents, moves the current branch head, clears the dirty flag. Unsaved changes made since the snapshot are lost. The snapshot files themselves are not modified.".into(),
+            cost_hint: "~3-20 ms (opens the RAM-backed .blend); reported as restore_ms.".into(),
+            params_schema: json!({
+                "type": "object",
+                "properties": {
+                    "name": {"type": "string", "minLength": 1, "description": "Snapshot name. '-1', 'undo' and 'previous' mean one step back (same as steps=-1)."},
+                    "steps": {"type": "integer", "minimum": -100, "maximum": -1, "description": "Walk back this many snapshots from the current one (negative integer, -1 = previous)."}
+                },
+                "additionalProperties": false
+            }),
+            result_schema: json!({
+                "type": "object",
+                "properties": {
+                    "name": {"type": "string", "description": "Snapshot that was restored."},
+                    "branch": {"type": "string", "description": "Current branch; unchanged by a restore."},
+                    "objects": {"type": "integer", "minimum": 0},
+                    "restore_ms": {"type": "number", "description": "Wall time spent loading, in milliseconds."}
+                },
+                "required": ["name", "branch", "objects", "restore_ms"]
+            }),
+            examples: vec![
+                CommandExample { params: json!({"name": "base"}), note: "Return to the named 'base' checkpoint.".into() },
+                CommandExample { params: json!({"steps": -1}), note: "Undo one snapshot.".into() },
+                CommandExample { params: json!({"name": "-1"}), note: "Undo shorthand equivalent to steps=-1.".into() },
+            ],
+            mutating: true,
+            returns_image: false,
+        },
+        CommandSpec {
+            name: "snapshot.list".into(),
+            category: "snapshot".into(),
+            summary: "List snapshots, branches, and the current branch/snapshot head.".into(),
+            description: "Returns the current branch and snapshot, the branch->head map, and every snapshot in creation order with path, parent, note, creation time, size, object count and sorted object names. Use it to understand the undo history before restoring, switching, diffing, or deleting.".into(),
+            when_to_use: "Use before snapshot.restore, snapshot.branch, or snapshot.diff when the exact snapshot or branch name is unknown, and after crash recovery to see what history survived. Use session.info for a one-line snapshot summary; use snapshot.diff to see actual scene differences.".into(),
+            side_effects: "None.".into(),
+            cost_hint: "< 1 ms (in-memory metadata only).".into(),
+            params_schema: json!({"type": "object", "properties": {}, "additionalProperties": false}),
+            result_schema: json!({
+                "type": "object",
+                "properties": {
+                    "current_branch": {"type": "string"},
+                    "current_snapshot": {"type": ["string", "null"]},
+                    "branches": {
+                        "type": "object",
+                        "description": "Branch name -> head snapshot name (null for an empty branch).",
+                        "additionalProperties": {"type": ["string", "null"]}
+                    },
+                    "snapshots": {"type": "array", "items": snapshot_meta_schema()}
+                },
+                "required": ["current_branch", "current_snapshot", "branches", "snapshots"]
+            }),
+            examples: vec![CommandExample { params: json!({}), note: "Inspect undo history and branch heads.".into() }],
+            mutating: false,
+            returns_image: false,
+        },
+        CommandSpec {
+            name: "snapshot.branch".into(),
+            category: "snapshot".into(),
+            summary: "Create, switch, or delete a snapshot branch (or delete a single snapshot).".into(),
+            description: "Manages named snapshot branches. action='create' creates the branch at from_snapshot (default: current snapshot), switches to it, and makes it current. action='switch' makes an existing branch current and restores its head snapshot when it differs from the live snapshot. action='delete' removes a branch reference, or, when snapshot is given, deletes that snapshot and repoints branch heads at its parent. The default action is create for an unknown branch and switch for an existing one. The current branch and 'main' cannot be deleted.".into(),
+            when_to_use: "Use to explore alternatives from a checkpoint without disturbing the main undo line, then switch back. Use snapshot.save for linear checkpoints, snapshot.restore for undo on the current branch, and snapshot.diff to compare a branch head against the live scene.".into(),
+            side_effects: "create/switch may replace the live scene by restoring the target head and clear dirty. delete removes branch metadata or a snapshotted .blend file; snapshots only referenced by that branch become unreachable. The current branch and 'main' are protected from deletion.".into(),
+            cost_hint: "create/delete < 1 ms; switch restores a snapshot (~3-20 ms) only when the head differs from the live snapshot.".into(),
+            params_schema: json!({
+                "type": "object",
+                "properties": {
+                    "action": {"type": "string", "enum": ["create", "switch", "delete"], "description": "Branch operation. Defaults to create for an unknown branch, switch for an existing one."},
+                    "name": {"type": "string", "minLength": 1, "maxLength": 128, "description": "Branch name."},
+                    "branch": {"type": "string", "minLength": 1, "maxLength": 128, "description": "Alias for name; use either, not both."},
+                    "from_snapshot": {"type": "string", "minLength": 1, "description": "Snapshot to branch from for action=create (default: current snapshot)."},
+                    "snapshot": {"type": "string", "minLength": 1, "description": "With action=delete, delete this snapshot instead of a branch."}
+                },
+                "additionalProperties": false
+            }),
+            result_schema: json!({
+                "type": "object",
+                "properties": {
+                    "action": {"type": "string", "enum": ["create", "switch", "delete"]},
+                    "branch": {"type": "string", "description": "Current branch after the operation."},
+                    "snapshot": {"type": ["string", "null"], "description": "Current snapshot/head after the operation."},
+                    "objects": {"type": "integer", "minimum": 0, "description": "Object count in the live scene after the operation."},
+                    "restored": {"type": "boolean", "description": "True when the live scene was reloaded from a snapshot."},
+                    "branches": {"type": "object", "additionalProperties": {"type": ["string", "null"]}}
+                },
+                "required": ["action", "branch", "snapshot", "objects", "restored", "branches"]
+            }),
+            examples: vec![
+                CommandExample { params: json!({"action": "create", "name": "detail-pass", "from_snapshot": "base"}), note: "Fork a new branch at 'base' and switch to it.".into() },
+                CommandExample { params: json!({"action": "switch", "name": "main"}), note: "Return to main and restore its head.".into() },
+                CommandExample { params: json!({"action": "delete", "name": "detail-pass"}), note: "Remove a branch reference.".into() },
+                CommandExample { params: json!({"action": "delete", "snapshot": "snap-0007"}), note: "Delete one snapshot and repoint branches at its parent.".into() },
+            ],
+            mutating: true,
+            returns_image: false,
+        },
+        CommandSpec {
+            name: "snapshot.diff".into(),
+            category: "snapshot".into(),
+            summary: "Diff the live scene against a snapshot's recorded scene digest.".into(),
+            description: "Compares the live scene against the digest stored when the snapshot was saved, without loading any file. Returns added object names (live only), removed object names (snapshot only), per-object modified fields as {before, after}, and a count of unchanged objects. Compared fields include location, rotation, scale, parent, visibility, materials, modifier list, mesh vertex/polygon counts, custom properties, drivers (expressions/validity), fcurves/keyframe digests and material node/link changes.".into(),
+            when_to_use: "Use to verify what an edit actually changed, to report a delta to a human, or to decide whether a checkpoint is still current. Use snapshot.list to inspect metadata only; use scene.inspect to read the live scene without a baseline; use snapshot.restore when you want to revert rather than inspect.".into(),
+            side_effects: "None; the live scene and snapshots are untouched. Bounding boxes and research-only data are not part of the digest.".into(),
+            cost_hint: "~0.5-3 ms for a 122-object scene; grows with object, driver, fcurve and material counts.".into(),
+            params_schema: json!({
+                "type": "object",
+                "properties": {
+                    "name": {"type": "string", "minLength": 1, "description": "Snapshot to compare against (default: the current snapshot)."}
+                },
+                "additionalProperties": false
+            }),
+            result_schema: json!({
+                "type": "object",
+                "properties": {
+                    "snapshot": {"type": "string"},
+                    "branch": {"type": ["string", "null"], "description": "Branch the snapshot belongs to."},
+                    "added": {"type": "array", "items": {"type": "string"}, "description": "Objects present only in the live scene."},
+                    "removed": {"type": "array", "items": {"type": "string"}, "description": "Objects present only in the snapshot."},
+                    "modified": {
+                        "type": "object",
+                        "description": "Object name -> field name -> {before: snapshot value, after: live value}.",
+                        "additionalProperties": {
+                            "type": "object",
+                            "additionalProperties": diff_field_schema()
+                        }
+                    },
+                    "unchanged": {"type": "integer", "minimum": 0, "description": "Objects whose digest is identical."}
+                },
+                "required": ["snapshot", "branch", "added", "removed", "modified", "unchanged"]
+            }),
+            examples: vec![
+                CommandExample { params: json!({}), note: "Compare the live scene to the current snapshot.".into() },
+                CommandExample { params: json!({"name": "base"}), note: "Compare against the named 'base' checkpoint.".into() },
+            ],
+            mutating: false,
+            returns_image: false,
+        },
+    ]
 }

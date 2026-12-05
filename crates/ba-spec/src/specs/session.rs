@@ -1,141 +1,211 @@
 use crate::schema::{CommandExample, CommandSpec};
 use serde_json::json;
 
+const GPU_INFO: &str = r#"{
+    "type": "object",
+    "description": "GPU module status. backend is 'lazy' until the GPU module is initialized.",
+    "properties": {
+        "backend": {"type": "string", "description": "VULKAN, OPENGL, METAL, NONE or 'lazy'."},
+        "vendor": {"type": "string"},
+        "renderer": {"type": "string"}
+    },
+    "required": ["backend"]
+}"#;
+
 pub fn specs() -> Vec<CommandSpec> {
+    let gpu_info: serde_json::Value = serde_json::from_str(GPU_INFO).expect("valid GPU schema");
     vec![
         CommandSpec {
             name: "session.ping".into(),
             category: "session".into(),
-            summary: "Health-check the in-process Blender daemon and query GPU status.".into(),
-            description: "Lightweight liveness probe returning Blender version, uptime, and Vulkan GPU backend info.".into(),
-            when_to_use: "Use to verify a session is alive or inspect GPU readiness before rendering.".into(),
-            side_effects: "None (optionally initializes Vulkan offscreen context if init_gpu=true).".into(),
-            cost_hint: "< 1 ms".into(),
+            summary: "Health-check the daemon and return Blender version, uptime, and GPU status.".into(),
+            description: "Cheap liveness probe that never touches scene data. Returns the session id, the Blender version string (for example \"5.3.0\"), seconds since the daemon started, and the GPU module status. With init_gpu=true it first initializes Blender's GPU module and reports backend, vendor and renderer; the call then costs several hundred milliseconds and binds VRAM.".into(),
+            when_to_use: "Use as the first call of a workflow, after a transport timeout or reconnect, or before rendering to confirm the GPU is ready. Use session.info instead when you also need scene, file, snapshot, or command-metadata details; use scene.inspect or scene.validate when the question is about scene content rather than daemon health.".into(),
+            side_effects: "None with init_gpu=false. init_gpu=true initializes the GPU/offscreen render context in the daemon (VRAM stays allocated until shutdown) and is a no-op if already initialized.".into(),
+            cost_hint: "< 1 ms; init_gpu=true costs ~0.3-2 s on the first call (shader/driver setup) and < 1 ms afterwards.".into(),
             params_schema: json!({
                 "type": "object",
                 "properties": {
-                    "init_gpu": {"type": "boolean", "description": "Initialize Vulkan GPU backend if not yet active."}
+                    "init_gpu": {
+                        "type": "boolean",
+                        "default": false,
+                        "description": "Initialize Blender's GPU module before reporting status. Use when a render is next; otherwise leave false to stay lazy."
+                    }
                 },
                 "additionalProperties": false
             }),
             result_schema: json!({
                 "type": "object",
                 "properties": {
-                    "pong": {"type": "boolean"},
+                    "pong": {"type": "boolean", "description": "Always true when the daemon answers."},
                     "session_id": {"type": "string"},
-                    "blender_version": {"type": "string"},
-                    "uptime_s": {"type": "number"},
-                    "gpu": {"type": "object"}
+                    "blender_version": {"type": "string", "description": "Blender version, for example '5.3.0'."},
+                    "uptime_s": {"type": "number", "description": "Seconds since daemon start."},
+                    "gpu": gpu_info
                 },
-                "required": ["pong", "session_id", "blender_version"]
+                "required": ["pong", "session_id", "blender_version", "uptime_s", "gpu"]
             }),
-            examples: vec![CommandExample { params: json!({}), note: "Basic ping".into() }],
+            examples: vec![
+                CommandExample { params: json!({}), note: "Liveness check without touching the GPU.".into() },
+                CommandExample { params: json!({"init_gpu": true}), note: "Confirm Vulkan/CUDA readiness before a render batch.".into() },
+            ],
             mutating: false,
             returns_image: false,
         },
         CommandSpec {
             name: "session.info".into(),
             category: "session".into(),
-            summary: "Return daemon metadata, registered commands, GPU info, and snapshot counts.".into(),
-            description: "Inspects the live in-process Blender session state including PID, uptime, dirty flag, active snapshot branch, and registered command list.".into(),
-            when_to_use: "Use at the start of a workflow or after crash recovery to inspect session state.".into(),
+            summary: "Return daemon metadata: PID, uptime, open file, dirty flag, snapshots, and command list.".into(),
+            description: "Inspects the warm in-process session without modifying it. Reports process id, uptime, how many commands have been executed, the registered command names, whether the scene has unsaved edits, the .blend path last opened or saved (empty string for an unsaved scene), the current snapshot branch and snapshot, and how many snapshots exist.".into(),
+            when_to_use: "Use at workflow start, after crash recovery, or before saving/restoring to learn which file and snapshot branch are active. Use session.ping for a minimal health check; use snapshot.list to inspect the full undo history; use scene.inspect for scene contents.".into(),
             side_effects: "None.".into(),
-            cost_hint: "< 1 ms".into(),
+            cost_hint: "< 1 ms.".into(),
             params_schema: json!({"type": "object", "properties": {}, "additionalProperties": false}),
             result_schema: json!({
                 "type": "object",
                 "properties": {
                     "session_id": {"type": "string"},
-                    "pid": {"type": "integer"},
+                    "pid": {"type": "integer", "description": "OS process id of the daemon."},
                     "blender_version": {"type": "string"},
+                    "uptime_s": {"type": "number", "description": "Seconds since daemon start."},
+                    "command_count": {"type": "integer", "description": "Commands successfully executed in this session."},
                     "registered_commands": {"type": "integer"},
-                    "commands": {"type": "array", "items": {"type": "string"}}
-                }
+                    "commands": {"type": "array", "items": {"type": "string"}, "description": "Registered command names."},
+                    "dirty": {"type": "boolean", "description": "True when the scene has unsaved changes."},
+                    "filepath": {"type": "string", "description": "Active .blend path, or an empty string when the scene was never opened/saved."},
+                    "current_branch": {"type": "string"},
+                    "current_snapshot": {"type": ["string", "null"]},
+                    "snapshots_count": {"type": "integer"}
+                },
+                "required": [
+                    "session_id", "pid", "blender_version", "uptime_s", "command_count",
+                    "registered_commands", "commands", "dirty", "filepath",
+                    "current_branch", "current_snapshot", "snapshots_count"
+                ]
             }),
-            examples: vec![CommandExample { params: json!({}), note: "Inspect session".into() }],
+            examples: vec![CommandExample { params: json!({}), note: "Inspect the warm daemon before starting work.".into() }],
             mutating: false,
             returns_image: false,
         },
         CommandSpec {
             name: "session.reset".into(),
             category: "session".into(),
-            summary: "Reset Blender to a clean empty scene with EEVEE defaults.".into(),
-            description: "Loads an empty startup scene and configures resolution, samples, and FPS.".into(),
-            when_to_use: "Use before building a new scene from scratch.".into(),
-            side_effects: "Replaces the active scene in memory; optionally clears /dev/shm snapshots.".into(),
-            cost_hint: "~15-30 ms".into(),
+            summary: "Replace the scene with a clean empty EEVEE scene and set render defaults.".into(),
+            description: "Loads Blender factory settings with an empty scene and configures render resolution, EEVEE samples and scene FPS. This discards every object and datablock in memory, including unsaved edits, and clears the active filepath. Snapshots on disk survive unless clear_snapshots=true.".into(),
+            when_to_use: "Use to start a brand-new scene deterministically. Use session.open to load an existing .blend instead; use snapshot.restore to undo back to a checkpoint instead; use render.configure to change render settings without discarding the scene.".into(),
+            side_effects: "Destroys all in-memory objects/datablocks and the undo history inside Blender; resets the active filepath and dirty flag. clear_snapshots=true also deletes this session's /dev/shm snapshots and branches.".into(),
+            cost_hint: "~15-30 ms (factory settings reload); independent of scene size.".into(),
             params_schema: json!({
                 "type": "object",
                 "properties": {
-                    "width": {"type": "integer", "minimum": 16, "maximum": 16384},
-                    "height": {"type": "integer", "minimum": 16, "maximum": 16384},
-                    "samples": {"type": "integer", "minimum": 1, "maximum": 4096},
-                    "fps": {"type": "integer", "minimum": 1, "maximum": 240},
-                    "clear_snapshots": {"type": "boolean"}
+                    "width": {"type": "integer", "minimum": 16, "maximum": 16384, "default": 1920, "description": "Render width in pixels."},
+                    "height": {"type": "integer", "minimum": 16, "maximum": 16384, "default": 1080, "description": "Render height in pixels."},
+                    "samples": {"type": "integer", "minimum": 1, "maximum": 4096, "default": 16, "description": "EEVEE render samples. 4 is enough for layout previews; 16-64 for production."},
+                    "fps": {"type": "integer", "minimum": 1, "maximum": 240, "default": 24, "description": "Scene frames per second."},
+                    "clear_snapshots": {"type": "boolean", "default": false, "description": "Also delete all RAM-backed snapshots and branches for this session."}
                 },
                 "additionalProperties": false
             }),
-            result_schema: json!({"type": "object", "properties": {"objects": {"type": "integer"}}}),
-            examples: vec![CommandExample { params: json!({"width": 1920, "height": 1080, "samples": 16}), note: "Clean 1080p scene".into() }],
+            result_schema: json!({
+                "type": "object",
+                "properties": {
+                    "objects": {"type": "integer", "description": "Object count after reset (always 0)."},
+                    "engine": {"type": "string", "description": "Active render engine id, for example BLENDER_EEVEE."},
+                    "resolution": {"type": "array", "items": {"type": "integer"}, "minItems": 3, "maxItems": 3, "description": "[width, height, percentage]."},
+                    "fps": {"type": "integer"}
+                },
+                "required": ["objects", "engine", "resolution", "fps"]
+            }),
+            examples: vec![
+                CommandExample { params: json!({}), note: "Clean 1920x1080, 16-sample EEVEE scene.".into() },
+                CommandExample { params: json!({"width": 640, "height": 360, "samples": 4, "fps": 24}), note: "Fast 360p preview scene.".into() },
+            ],
             mutating: true,
             returns_image: false,
         },
         CommandSpec {
             name: "session.open".into(),
             category: "session".into(),
-            summary: "Open an existing .blend file directly in-process.".into(),
-            description: "Reads a .blend file via WM_file_read (auto-exec disabled by default).".into(),
-            when_to_use: "Use to load a production scene such as clay.blend into the warm daemon.".into(),
-            side_effects: "Replaces current scene in memory.".into(),
-            cost_hint: "~20 ms for 11 MB scene".into(),
+            summary: "Open an existing .blend file into the warm daemon, replacing the current scene.".into(),
+            description: "Reads a .blend file from disk in-process (no subprocess) and makes it the active file. Returns the object count. Embedded Python scripts are NOT executed unless allow_scripts=true. The active filepath and dirty flag are updated; in-memory changes not saved or snapshotted are lost.".into(),
+            when_to_use: "Use to load a production scene such as clay.blend, or to jump back to a saved file. Use snapshot.restore for fast RAM-backed undo within this session; use session.reset for an empty scene; use asset.import for glTF/USD/FBX content into the current scene.".into(),
+            side_effects: "Replaces all scene data and the active filepath. allow_scripts=true can execute arbitrary Python embedded in the file, so keep it false for untrusted files.".into(),
+            cost_hint: "~20 ms for an 11 MB scene with 122 objects; scales with file size and datablock count.".into(),
             params_schema: json!({
                 "type": "object",
                 "properties": {
-                    "path": {"type": "string", "minLength": 1},
-                    "allow_scripts": {"type": "boolean"}
+                    "path": {"type": "string", "minLength": 1, "description": "Absolute path to a .blend file. Relative paths resolve against the daemon's working directory."},
+                    "allow_scripts": {"type": "boolean", "default": false, "description": "Execute Python scripts registered in the file. Leave false unless the file is trusted."}
                 },
                 "required": ["path"],
                 "additionalProperties": false
             }),
-            result_schema: json!({"type": "object", "properties": {"path": {"type": "string"}, "objects": {"type": "integer"}}}),
-            examples: vec![CommandExample { params: json!({"path": "/tmp/scene.blend"}), note: "Open .blend".into() }],
+            result_schema: json!({
+                "type": "object",
+                "properties": {
+                    "path": {"type": "string", "description": "Path that was opened."},
+                    "objects": {"type": "integer", "description": "Number of objects in the opened scene."}
+                },
+                "required": ["path", "objects"]
+            }),
+            examples: vec![
+                CommandExample { params: json!({"path": "/data/clay.blend"}), note: "Load a production scene without running embedded scripts.".into() },
+                CommandExample { params: json!({"path": "/tmp/trusted.blend", "allow_scripts": true}), note: "Load a trusted file that needs its registered Python drivers/scripts.".into() },
+            ],
             mutating: true,
             returns_image: false,
         },
         CommandSpec {
             name: "session.save".into(),
             category: "session".into(),
-            summary: "Save the current scene to a .blend file on disk.".into(),
-            description: "Writes the current Main datablocks via BLO_write_file.".into(),
-            when_to_use: "Use to persist finished scenes to disk (use snapshot.save for fast /dev/shm undo).".into(),
-            side_effects: "Writes file to disk.".into(),
-            cost_hint: "~5-30 ms".into(),
+            summary: "Write the current scene to a .blend file on disk.".into(),
+            description: "Saves the live scene to a .blend file, creating parent directories when needed. copy=true writes the file without changing the active filepath; copy=false (default) makes path the active file and clears the dirty flag. Optional compression trades CPU for a smaller file.".into(),
+            when_to_use: "Use for durable hand-off to another tool or person. Use snapshot.save for fast ~3-6 ms RAM-backed checkpoints that power undo and branching; use asset.export for glTF/USD/FBX exchange formats.".into(),
+            side_effects: "Writes or overwrites the target file. copy=false also changes the session filepath and clears dirty.".into(),
+            cost_hint: "~5-30 ms depending on scene size and compression.".into(),
             params_schema: json!({
                 "type": "object",
                 "properties": {
-                    "path": {"type": "string", "minLength": 1},
-                    "copy": {"type": "boolean"},
-                    "compress": {"type": "boolean"}
+                    "path": {"type": "string", "minLength": 1, "description": "Destination .blend file path."},
+                    "copy": {"type": "boolean", "default": false, "description": "Write a copy without changing the active filepath."},
+                    "compress": {"type": "boolean", "default": false, "description": "Compress the .blend with zstd."}
                 },
                 "required": ["path"],
                 "additionalProperties": false
             }),
-            result_schema: json!({"type": "object", "properties": {"path": {"type": "string"}, "bytes": {"type": "integer"}}}),
-            examples: vec![CommandExample { params: json!({"path": "/tmp/out.blend", "copy": true}), note: "Save copy".into() }],
+            result_schema: json!({
+                "type": "object",
+                "properties": {
+                    "path": {"type": "string"},
+                    "bytes": {"type": "integer", "description": "Size of the written file in bytes."}
+                },
+                "required": ["path", "bytes"]
+            }),
+            examples: vec![
+                CommandExample { params: json!({"path": "/tmp/out.blend"}), note: "Save and make /tmp/out.blend the active file.".into() },
+                CommandExample { params: json!({"path": "/tmp/backup.blend", "copy": true, "compress": true}), note: "Write a compressed backup without changing the active file.".into() },
+            ],
             mutating: true,
             returns_image: false,
         },
         CommandSpec {
             name: "session.shutdown".into(),
             category: "session".into(),
-            summary: "Gracefully shut down the in-process Blender daemon and release VRAM.".into(),
-            description: "Stops the socket server, cleans up /dev/shm snapshots, and shuts down Blender cleanly.".into(),
-            when_to_use: "Use when finished with a session to free GPU memory on shared hosts.".into(),
-            side_effects: "Terminates the session daemon.".into(),
-            cost_hint: "~50 ms".into(),
+            summary: "Gracefully stop the daemon, release VRAM, and delete this session's snapshots.".into(),
+            description: "Answers first, then stops the socket server, cleans /dev/shm snapshot files and the Unix socket, and shuts Blender down. The response carries bye=true and the session id; the connection closes immediately afterwards. Unsaved changes are lost.".into(),
+            when_to_use: "Use when finished with a session on a shared GPU host, or before upgrading/restarting. To keep work, call session.save or snapshot.save first. Use pool.scale to only reclaim warm worker daemons while keeping this session; use session.reset to clear the scene without stopping the process.".into(),
+            side_effects: "Terminates the daemon process and deletes its /dev/shm snapshots. IRREVERSIBLE for unsaved scene changes.".into(),
+            cost_hint: "~50 ms to answer and begin shutdown; the process exits shortly after.".into(),
             params_schema: json!({"type": "object", "properties": {}, "additionalProperties": false}),
-            result_schema: json!({"type": "object", "properties": {"bye": {"type": "boolean"}}}),
-            examples: vec![CommandExample { params: json!({}), note: "Stop daemon".into() }],
+            result_schema: json!({
+                "type": "object",
+                "properties": {
+                    "bye": {"type": "boolean"},
+                    "session_id": {"type": "string"}
+                },
+                "required": ["bye", "session_id"]
+            }),
+            examples: vec![CommandExample { params: json!({}), note: "Stop the daemon after saving work.".into() }],
             mutating: true,
             returns_image: false,
         },
