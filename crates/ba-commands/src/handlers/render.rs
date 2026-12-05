@@ -1,3 +1,2903 @@
-use crate::HandlerRegistry;
+//! Fast in-process render handlers (RS-11): configure, preview, frame, contact sheet, sequence.
+//!
+//! Design notes (measured on the 122-object clay.blend):
+//! - Ranges and stepped contact sheets go through **one** `ba_render_anim` call per range
+//!   (`RE_RenderAnim` builds the render depsgraph once instead of once per frame).
+//! - `render.preview` modes: `workbench` (~20 ms), `eevee_fast` (`simplify_subdiv = 0`,
+//!   ~283 ms) and `eevee_full` (scene settings, 100% fidelity). Preview modes never touch
+//!   `use_shadows` / `use_raytracing`; toggling those on a warm EEVEE scene forces a ~3.3 s
+//!   shader recompile.
+//! - Raw pixels for stats, thumbnails and contact-sheet tiling are obtained by rendering an
+//!   uncompressed `TARGA_RAW` still/sequence (the shim can write any Blender image format via
+//!   RNA when `png_compression < 0`) and decoding it in pure Rust. The final PNG is written by
+//!   the small pure-Rust encoder below, so no Python and no extra crates are involved.
+//! - `render.sequence` renders chunk-by-chunk with `ba_render_anim`; `workers > 1` is accepted
+//!   but executed serially in-process (parallel workers belong to the supervisor pool).
+//!
+// SHIM_TODO(ba_render_result_pixels: int32_t ba_render_result_pixels(const char *filepath,
+//   uint8_t **out_rgba, int32_t *out_width, int32_t *out_height, uint64_t *out_bytes)):
+//   Returning the in-memory RenderResult RGBA directly would remove the TARGA_RAW file
+//   round-trip used for stats, thumbnails and contact-sheet tiles. Not blocking: the current
+//   path is pure Rust and uses only ba_render_frame/ba_render_anim + a Rust TGA decoder.
+// SHIM_TODO(ba_render_frames: int32_t ba_render_frames(const BaAnimOpts *opts,
+//   const int32_t *frames, int32_t frame_count, ba_progress_cb cb, void *user_data,
+//   BaAnimResult *out_res)):
+//   `ba_render_anim` only accepts a contiguous stepped range. Arbitrary contact-sheet lists
+//   currently use a gcd step or one call per frame (see `plan_tiles`); a frame-list primitive
+//   would make every selection exactly one RE_RenderAnim call.
+// There is no TEMP_PY_ADAPTER in this file: every operation is implemented with ba_* C
+// primitives (render/RNA/cycles device) plus pure-Rust imaging.
 
-pub fn register(_reg: &mut HandlerRegistry) {}
+use crate::{CommandContext, HandlerRegistry};
+use ba_protocol::{CommandError, ErrorCode};
+use blender_sys::{
+    BaAnimOpts, BaAnimResult, BaRenderOpts, BaRenderResult, BlenderEngine, ShimError,
+};
+use serde_json::{Value, json};
+use std::ffi::{CStr, CString};
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::Instant;
+
+// --------------------------------------------------------------------------- //
+// Constants
+// --------------------------------------------------------------------------- //
+
+/// `ba_render_frame` / `ba_render_anim` write PNG (and override the scene image format) when
+/// this is >= 0. `-1` keeps the format configured through RNA, which we use for TARGA_RAW.
+const PNG_COMPRESSION: i32 = 15;
+const TGA_FORMAT: &str = "TARGA_RAW";
+const MAX_CONTACT_PIXELS: u64 = 64_000_000;
+const MAX_CONTACT_FRAMES: usize = 512;
+const MAX_SEQUENCE_FRAMES: usize = 100_000;
+
+const BORDER_COLOR: [u8; 4] = [11, 11, 14, 255];
+const LABEL_PLATE: [u8; 4] = [5, 5, 6, 255];
+const LABEL_COLOR: [u8; 4] = [255, 237, 140, 255];
+
+const ALLOWED_ENGINES: &[&str] = &["BLENDER_EEVEE", "BLENDER_WORKBENCH", "CYCLES"];
+const ALLOWED_FORMATS: &[&str] = &[
+    "PNG",
+    "JPEG",
+    "OPEN_EXR",
+    "TIFF",
+    "BMP",
+    "TARGA",
+    "TARGA_RAW",
+    "WEBP",
+    "HDR",
+    "AVIF",
+];
+const ALLOWED_COLOR_MODES: &[&str] = &["BW", "RGB", "RGBA"];
+const PREVIEW_MODES: &[&str] = &["workbench", "eevee_fast", "eevee_full"];
+
+static TEMP_SEQ: AtomicU64 = AtomicU64::new(0);
+
+// --------------------------------------------------------------------------- //
+// Errors
+// --------------------------------------------------------------------------- //
+
+fn map_err(e: ShimError) -> CommandError {
+    crate::handlers::session::map_shim_err(e)
+}
+
+fn err_hint(e: ShimError, hint: impl Into<String>) -> CommandError {
+    map_err(e).with_hint(hint)
+}
+
+fn invalid(message: impl Into<String>, hint: impl Into<String>) -> CommandError {
+    CommandError::new(ErrorCode::ValidationError, message).with_hint(hint)
+}
+
+fn io_err(message: impl Into<String>, hint: impl Into<String>) -> CommandError {
+    CommandError::new(ErrorCode::InternalError, message).with_hint(hint)
+}
+
+/// Map a render failure, adding an actionable hint for the common "no camera" case.
+fn render_err(e: ShimError) -> CommandError {
+    let no_camera = e.message.to_lowercase().contains("no active camera");
+    let mut err = map_err(e);
+    if no_camera {
+        err = err.with_hint(
+            "The scene has no active camera. Open a .blend with a scene camera or configure \
+             one first (camera.configure), then render again.",
+        );
+    }
+    err
+}
+
+// --------------------------------------------------------------------------- //
+// Parameter helpers
+// --------------------------------------------------------------------------- //
+
+fn get_i32(params: &Value, key: &str) -> Result<Option<i32>, CommandError> {
+    match params.get(key) {
+        None | Some(Value::Null) => Ok(None),
+        Some(v) => v
+            .as_i64()
+            .and_then(|n| i32::try_from(n).ok())
+            .map(Some)
+            .ok_or_else(|| {
+                invalid(
+                    format!("Parameter '{}' must be an integer in the i32 range", key),
+                    format!(
+                        "Pass '{}' as a JSON integer, e.g. {{\"{}\": 24}}.",
+                        key, key
+                    ),
+                )
+            }),
+    }
+}
+
+fn get_f64(params: &Value, key: &str) -> Result<Option<f64>, CommandError> {
+    match params.get(key) {
+        None | Some(Value::Null) => Ok(None),
+        Some(v) => v.as_f64().map(Some).ok_or_else(|| {
+            invalid(
+                format!("Parameter '{}' must be a number", key),
+                format!(
+                    "Pass '{}' as a JSON number, e.g. {{\"{}\": 1.0}}.",
+                    key, key
+                ),
+            )
+        }),
+    }
+}
+
+fn get_bool(params: &Value, key: &str) -> Result<Option<bool>, CommandError> {
+    match params.get(key) {
+        None | Some(Value::Null) => Ok(None),
+        Some(v) => v.as_bool().map(Some).ok_or_else(|| {
+            invalid(
+                format!("Parameter '{}' must be a boolean", key),
+                format!("Pass '{}' as true or false.", key),
+            )
+        }),
+    }
+}
+
+fn get_str<'a>(params: &'a Value, key: &str) -> Result<Option<&'a str>, CommandError> {
+    match params.get(key) {
+        None | Some(Value::Null) => Ok(None),
+        Some(v) => v.as_str().map(Some).ok_or_else(|| {
+            invalid(
+                format!("Parameter '{}' must be a string", key),
+                format!("Pass '{}' as a JSON string.", key),
+            )
+        }),
+    }
+}
+
+fn check_range(name: &str, value: i32, min: i32, max: i32) -> Result<i32, CommandError> {
+    if value < min || value > max {
+        return Err(invalid(
+            format!(
+                "Parameter '{}' must be between {} and {}, got {}",
+                name, min, max, value
+            ),
+            format!("Use a value in the inclusive range {}..={}.", min, max),
+        ));
+    }
+    Ok(value)
+}
+
+fn check_frange(name: &str, value: f64, min: f64, max: f64) -> Result<f64, CommandError> {
+    if !value.is_finite() || value < min || value > max {
+        return Err(invalid(
+            format!(
+                "Parameter '{}' must be between {} and {}, got {}",
+                name, min, max, value
+            ),
+            format!(
+                "Use a finite value in the inclusive range {}..={}.",
+                min, max
+            ),
+        ));
+    }
+    Ok(value)
+}
+
+fn round2(v: f64) -> f64 {
+    (v * 100.0).round() / 100.0
+}
+
+fn ms_since(start: Instant) -> f64 {
+    round2(start.elapsed().as_secs_f64() * 1000.0)
+}
+
+// --------------------------------------------------------------------------- //
+// RNA helpers (all state access goes through the C ABI, no Python)
+// --------------------------------------------------------------------------- //
+
+fn rna_i32(eng: &BlenderEngine, path: &str) -> Option<i32> {
+    eng.rna_get_json(path)
+        .ok()
+        .and_then(|s| serde_json::from_str::<i64>(&s).ok())
+        .and_then(|v| i32::try_from(v).ok())
+}
+
+fn rna_f64(eng: &BlenderEngine, path: &str) -> Option<f64> {
+    eng.rna_get_json(path)
+        .ok()
+        .and_then(|s| serde_json::from_str::<f64>(&s).ok())
+}
+
+fn rna_bool(eng: &BlenderEngine, path: &str) -> Option<bool> {
+    eng.rna_get_json(path)
+        .ok()
+        .and_then(|s| serde_json::from_str::<bool>(&s).ok())
+}
+
+fn rna_str(eng: &BlenderEngine, path: &str) -> Option<String> {
+    eng.rna_get_json(path)
+        .ok()
+        .and_then(|s| serde_json::from_str::<String>(&s).ok())
+}
+
+fn set_format(eng: &BlenderEngine, format: &str) -> Result<(), CommandError> {
+    eng.rna_set_str("scene.render.image_settings.file_format", format)
+        .map_err(|e| {
+            err_hint(
+                e,
+                format!(
+                    "Allowed image formats: {}. Use 'PNG' for observations.",
+                    ALLOWED_FORMATS.join(", ")
+                ),
+            )
+        })
+}
+
+fn set_color_mode(eng: &BlenderEngine, mode: &str) -> Result<(), CommandError> {
+    eng.rna_set_str("scene.render.image_settings.color_mode", mode)
+        .map_err(|e| err_hint(e, "Allowed color modes: BW, RGB, RGBA."))
+}
+
+fn set_use_file_extension(eng: &BlenderEngine, enabled: bool) -> Result<(), CommandError> {
+    eng.rna_set_bool("scene.render.use_file_extension", enabled)
+        .map_err(|e| err_hint(e, "Could not update scene.render.use_file_extension."))
+}
+
+fn current_frame(eng: &BlenderEngine) -> i32 {
+    rna_i32(eng, "scene.frame_current").unwrap_or(1)
+}
+
+fn film_transparent(eng: &BlenderEngine) -> bool {
+    rna_bool(eng, "scene.render.film_transparent").unwrap_or(false)
+}
+
+/// Snapshot of the render-related scene state, returned by `render.configure`.
+fn scene_config(eng: &BlenderEngine) -> Value {
+    let engine = rna_str(eng, "scene.render.engine").unwrap_or_else(|| "BLENDER_EEVEE".into());
+    let eevee_samples = rna_i32(eng, "scene.eevee.taa_render_samples");
+    let cycles_samples = rna_i32(eng, "scene.cycles.samples");
+    let samples = if engine == "CYCLES" {
+        cycles_samples.or(eevee_samples)
+    } else {
+        eevee_samples.or(cycles_samples)
+    };
+    json!({
+        "engine": engine,
+        "resolution": [
+            rna_i32(eng, "scene.render.resolution_x").unwrap_or(1920),
+            rna_i32(eng, "scene.render.resolution_y").unwrap_or(1080),
+            rna_i32(eng, "scene.render.resolution_percentage").unwrap_or(100),
+        ],
+        "samples": samples.unwrap_or(0),
+        "eevee_samples": eevee_samples,
+        "cycles_samples": cycles_samples,
+        "fps": rna_i32(eng, "scene.render.fps").unwrap_or(24),
+        "fps_base": rna_f64(eng, "scene.render.fps_base").unwrap_or(1.0),
+        "frame_start": rna_i32(eng, "scene.frame_start").unwrap_or(1),
+        "frame_end": rna_i32(eng, "scene.frame_end").unwrap_or(250),
+        "frame_step": rna_i32(eng, "scene.frame_step").unwrap_or(1),
+        "file_format": rna_str(eng, "scene.render.image_settings.file_format").unwrap_or_else(|| "PNG".into()),
+        "color_mode": rna_str(eng, "scene.render.image_settings.color_mode").unwrap_or_else(|| "RGBA".into()),
+        "file_extension": rna_bool(eng, "scene.render.use_file_extension").unwrap_or(true),
+        "film_transparent": rna_bool(eng, "scene.render.film_transparent").unwrap_or(false),
+        "view_transform": rna_str(eng, "scene.view_settings.view_transform").unwrap_or_else(|| "AgX".into()),
+        "look": rna_str(eng, "scene.view_settings.look").unwrap_or_else(|| "None".into()),
+        "exposure": rna_f64(eng, "scene.view_settings.exposure").unwrap_or(0.0),
+        "gamma": rna_f64(eng, "scene.view_settings.gamma").unwrap_or(1.0),
+        "use_shadows": rna_bool(eng, "scene.eevee.use_shadows").unwrap_or(false),
+        "use_raytracing": rna_bool(eng, "scene.eevee.use_raytracing").unwrap_or(false),
+        "use_simplify": rna_bool(eng, "scene.render.use_simplify").unwrap_or(false),
+        "simplify_subdiv": rna_i32(eng, "scene.render.simplify_subdivision_render").unwrap_or(0),
+    })
+}
+
+/// Restores the scene image format / color mode / extension behaviour after a raw render.
+///
+/// The C shim's own `RenderSettingsGuard` restores engine, resolution, samples, simplify,
+/// frame range, imtype and compression, but not `color_mode` or `use_file_extension`.
+struct SceneFormatGuard<'a> {
+    eng: &'a BlenderEngine,
+    file_format: Option<String>,
+    color_mode: Option<String>,
+    use_file_extension: Option<bool>,
+}
+
+impl<'a> SceneFormatGuard<'a> {
+    fn capture(eng: &'a BlenderEngine) -> Self {
+        Self {
+            eng,
+            file_format: rna_str(eng, "scene.render.image_settings.file_format"),
+            color_mode: rna_str(eng, "scene.render.image_settings.color_mode"),
+            use_file_extension: rna_bool(eng, "scene.render.use_file_extension"),
+        }
+    }
+}
+
+impl Drop for SceneFormatGuard<'_> {
+    fn drop(&mut self) {
+        if let Some(v) = &self.file_format {
+            let _ = self
+                .eng
+                .rna_set_str("scene.render.image_settings.file_format", v);
+        }
+        if let Some(v) = &self.color_mode {
+            let _ = self
+                .eng
+                .rna_set_str("scene.render.image_settings.color_mode", v);
+        }
+        if let Some(v) = self.use_file_extension {
+            let _ = self.eng.rna_set_bool("scene.render.use_file_extension", v);
+        }
+    }
+}
+
+// --------------------------------------------------------------------------- //
+// Raw render calls through the C ABI
+// --------------------------------------------------------------------------- //
+
+fn cpath(path: &Path) -> Result<CString, CommandError> {
+    CString::new(path.to_string_lossy().as_bytes()).map_err(|_| {
+        invalid(
+            format!("Path contains an embedded NUL byte: {}", path.display()),
+            "Use a filesystem path without NUL bytes.",
+        )
+    })
+}
+
+fn last_shim_error(code: i32) -> ShimError {
+    let ptr = unsafe { blender_sys::ba_last_error() };
+    let message = if ptr.is_null() {
+        "unknown Blender error".to_string()
+    } else {
+        unsafe { CStr::from_ptr(ptr) }
+            .to_string_lossy()
+            .into_owned()
+    };
+    ShimError { code, message }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn render_frame_raw(
+    eng: &BlenderEngine,
+    engine: Option<&str>,
+    frame: i32,
+    width: i32,
+    height: i32,
+    percentage: i32,
+    samples: i32,
+    simplify_subdiv: i32,
+    png_compression: i32,
+    path: &Path,
+) -> Result<BaRenderResult, CommandError> {
+    let _ = eng; // rendering is driven by the process-wide Blender context
+    let c_path = cpath(path)?;
+    let c_engine = engine.map(CString::new).transpose().map_err(|_| {
+        invalid(
+            format!("Render engine name contains a NUL byte: {:?}", engine),
+            "Use BLENDER_EEVEE, BLENDER_WORKBENCH or CYCLES.",
+        )
+    })?;
+    let opts = BaRenderOpts {
+        filepath: c_path.as_ptr(),
+        engine: c_engine.as_ref().map_or(std::ptr::null(), |c| c.as_ptr()),
+        frame,
+        use_frame: 1,
+        width,
+        height,
+        percentage,
+        samples,
+        simplify_subdiv,
+        png_compression,
+        write_still: 1,
+    };
+    let mut res = BaRenderResult::default();
+    let rc = unsafe { blender_sys::ba_render_frame(&opts, &mut res) };
+    if rc != blender_sys::BA_OK {
+        return Err(render_err(last_shim_error(rc)));
+    }
+    Ok(res)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn render_anim_raw(
+    engine: Option<&str>,
+    frame_start: i32,
+    frame_end: i32,
+    frame_step: i32,
+    width: i32,
+    height: i32,
+    percentage: i32,
+    samples: i32,
+    simplify_subdiv: i32,
+    png_compression: i32,
+    pattern: &Path,
+) -> Result<BaAnimResult, CommandError> {
+    let c_pattern = cpath(pattern)?;
+    let c_engine = engine.map(CString::new).transpose().map_err(|_| {
+        invalid(
+            format!("Render engine name contains a NUL byte: {:?}", engine),
+            "Use BLENDER_EEVEE, BLENDER_WORKBENCH or CYCLES.",
+        )
+    })?;
+    let opts = BaAnimOpts {
+        filepath_pattern: c_pattern.as_ptr(),
+        engine: c_engine.as_ref().map_or(std::ptr::null(), |c| c.as_ptr()),
+        frame_start,
+        frame_end,
+        frame_step,
+        width,
+        height,
+        percentage,
+        samples,
+        simplify_subdiv,
+        png_compression,
+    };
+    let mut res = BaAnimResult::default();
+    let rc = unsafe { blender_sys::ba_render_anim(&opts, None, std::ptr::null_mut(), &mut res) };
+    if rc != blender_sys::BA_OK {
+        return Err(render_err(last_shim_error(rc)));
+    }
+    Ok(res)
+}
+
+// --------------------------------------------------------------------------- //
+// Paths & temp files
+// --------------------------------------------------------------------------- //
+
+fn expand_tilde(raw: &str) -> PathBuf {
+    if let Some(rest) = raw.strip_prefix("~/") {
+        if let Ok(home) = std::env::var("HOME") {
+            return PathBuf::from(home).join(rest);
+        }
+    }
+    if raw == "~" {
+        if let Ok(home) = std::env::var("HOME") {
+            return PathBuf::from(home);
+        }
+    }
+    PathBuf::from(raw)
+}
+
+fn abs_path(raw: &str) -> PathBuf {
+    let p = expand_tilde(raw);
+    if p.is_absolute() {
+        p
+    } else {
+        std::path::absolute(&p).unwrap_or(p)
+    }
+}
+
+fn ensure_parent(path: &Path) -> Result<(), CommandError> {
+    if let Some(parent) = path.parent() {
+        if !parent.as_os_str().is_empty() {
+            std::fs::create_dir_all(parent).map_err(|e| {
+                io_err(
+                    format!(
+                        "Could not create output directory {}: {}",
+                        parent.display(),
+                        e
+                    ),
+                    "Check that the path is writable and the disk has space.",
+                )
+            })?;
+        }
+    }
+    Ok(())
+}
+
+fn extension_for(format: &str) -> &'static str {
+    match format {
+        "JPEG" => ".jpg",
+        "OPEN_EXR" => ".exr",
+        "TIFF" => ".tif",
+        "BMP" => ".bmp",
+        "TARGA" | "TARGA_RAW" => ".tga",
+        "WEBP" => ".webp",
+        "HDR" => ".hdr",
+        "AVIF" => ".avif",
+        _ => ".png",
+    }
+}
+
+fn default_name(stem: &str, frame: i32, format: &str) -> String {
+    format!("{}_{:04}{}", stem, frame, extension_for(format))
+}
+
+/// Resolve `out` (file or directory, optional extension) to an absolute output file path.
+fn resolve_output(
+    out: Option<&str>,
+    stem: &str,
+    frame: i32,
+    format: &str,
+    default_dir: &Path,
+) -> PathBuf {
+    let ext = extension_for(format);
+    let generated = default_name(stem, frame, format);
+    match out {
+        None => default_dir.join(generated),
+        Some(raw) if raw.is_empty() => default_dir.join(generated),
+        Some(raw) => {
+            let path = abs_path(raw);
+            let is_dir_hint = raw.ends_with('/') || raw.ends_with('\\');
+            if is_dir_hint || path.is_dir() {
+                path.join(generated)
+            } else if path.extension().is_none() {
+                path.with_extension(ext.trim_start_matches('.'))
+            } else {
+                path
+            }
+        }
+    }
+}
+
+fn unique_path(dir: &Path, stem: &str) -> PathBuf {
+    let n = TEMP_SEQ.fetch_add(1, Ordering::Relaxed);
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    dir.join(format!("{}-{}-{}-{}", stem, std::process::id(), nanos, n))
+}
+
+struct TempFile(PathBuf);
+
+impl Drop for TempFile {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_file(&self.0);
+    }
+}
+
+struct TempDir(PathBuf);
+
+impl TempDir {
+    fn path(&self) -> &Path {
+        &self.0
+    }
+}
+
+impl Drop for TempDir {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
+fn write_bytes(path: &Path, data: &[u8]) -> Result<(), CommandError> {
+    ensure_parent(path)?;
+    std::fs::write(path, data).map_err(|e| {
+        io_err(
+            format!("Could not write {}: {}", path.display(), e),
+            "Check that the output directory is writable and has free space.",
+        )
+    })
+}
+
+// --------------------------------------------------------------------------- //
+// TGA decoding (TARGA_RAW: 24/32-bit uncompressed; RLE supported as a fallback)
+// --------------------------------------------------------------------------- //
+
+#[derive(Clone, Debug)]
+struct RgbaImage {
+    width: u32,
+    height: u32,
+    /// Row-major RGBA8, top-down.
+    data: Vec<u8>,
+}
+
+impl RgbaImage {
+    fn filled(width: u32, height: u32, color: [u8; 4]) -> Self {
+        let mut data = Vec::with_capacity((width as usize) * (height as usize) * 4);
+        for _ in 0..(width as usize) * (height as usize) {
+            data.extend_from_slice(&color);
+        }
+        Self {
+            width,
+            height,
+            data,
+        }
+    }
+
+    fn pixel(&self, x: u32, y: u32) -> [u8; 4] {
+        let i = ((y as usize) * (self.width as usize) + (x as usize)) * 4;
+        [
+            self.data[i],
+            self.data[i + 1],
+            self.data[i + 2],
+            self.data[i + 3],
+        ]
+    }
+
+    fn set_pixel(&mut self, x: u32, y: u32, color: [u8; 4]) {
+        let i = ((y as usize) * (self.width as usize) + (x as usize)) * 4;
+        self.data[i..i + 4].copy_from_slice(&color);
+    }
+}
+
+fn u16_le(bytes: &[u8], at: usize) -> u16 {
+    u16::from_le_bytes([bytes[at], bytes[at + 1]])
+}
+
+/// Decode a Blender TARGA/TARGA_RAW file into top-down RGBA8.
+fn decode_tga(bytes: &[u8]) -> Result<RgbaImage, String> {
+    if bytes.len() < 18 {
+        return Err("TGA file is shorter than its 18-byte header".to_string());
+    }
+    let id_len = bytes[0] as usize;
+    let color_map_type = bytes[1];
+    let image_type = bytes[2];
+    if color_map_type != 0 {
+        return Err("TGA color-mapped images are not supported".to_string());
+    }
+    let width = u16_le(bytes, 12) as u32;
+    let height = u16_le(bytes, 14) as u32;
+    let bpp = bytes[16];
+    let descriptor = bytes[17];
+    if width == 0 || height == 0 {
+        return Err("TGA image has zero width or height".to_string());
+    }
+    if bpp != 24 && bpp != 32 {
+        return Err(format!(
+            "Unsupported TGA bit depth {} (expected 24 or 32)",
+            bpp
+        ));
+    }
+    let bytes_pp = (bpp / 8) as usize;
+    let mut offset = 18 + id_len;
+    let total = (width as usize) * (height as usize);
+    let mut pixels = vec![0u8; total * bytes_pp];
+
+    match image_type {
+        2 => {
+            let needed = total * bytes_pp;
+            if bytes.len() < offset + needed {
+                return Err(format!(
+                    "TGA pixel data truncated: need {} bytes, have {}",
+                    needed,
+                    bytes.len().saturating_sub(offset)
+                ));
+            }
+            pixels.copy_from_slice(&bytes[offset..offset + needed]);
+            offset += needed;
+            let _ = offset;
+        }
+        10 => {
+            let mut written = 0usize;
+            while written < total {
+                if offset >= bytes.len() {
+                    return Err("TGA RLE stream ended early".to_string());
+                }
+                let packet = bytes[offset];
+                offset += 1;
+                let count = (packet & 0x7F) as usize + 1;
+                let run = packet & 0x80 != 0;
+                if written + count > total {
+                    return Err("TGA RLE packet overruns the image".to_string());
+                }
+                if run {
+                    if offset + bytes_pp > bytes.len() {
+                        return Err("TGA RLE run is truncated".to_string());
+                    }
+                    let value = &bytes[offset..offset + bytes_pp];
+                    for _ in 0..count {
+                        pixels[written * bytes_pp..(written + 1) * bytes_pp].copy_from_slice(value);
+                        written += 1;
+                    }
+                    offset += bytes_pp;
+                } else {
+                    let needed = count * bytes_pp;
+                    if offset + needed > bytes.len() {
+                        return Err("TGA RLE literal packet is truncated".to_string());
+                    }
+                    pixels[written * bytes_pp..written * bytes_pp + needed]
+                        .copy_from_slice(&bytes[offset..offset + needed]);
+                    offset += needed;
+                    written += count;
+                }
+            }
+        }
+        other => {
+            return Err(format!(
+                "Unsupported TGA image type {} (expected 2 or 10)",
+                other
+            ));
+        }
+    }
+
+    let top_origin = descriptor & 0x20 != 0;
+    let right_origin = descriptor & 0x10 != 0;
+    let mut out = vec![0u8; total * 4];
+    for y in 0..height {
+        let src_y = if top_origin { y } else { height - 1 - y };
+        for x in 0..width {
+            let src_x = if right_origin { width - 1 - x } else { x };
+            let si = ((src_y as usize) * (width as usize) + (src_x as usize)) * bytes_pp;
+            let di = ((y as usize) * (width as usize) + (x as usize)) * 4;
+            out[di] = pixels[si + 2];
+            out[di + 1] = pixels[si + 1];
+            out[di + 2] = pixels[si];
+            out[di + 3] = if bytes_pp == 4 { pixels[si + 3] } else { 255 };
+        }
+    }
+    Ok(RgbaImage {
+        width,
+        height,
+        data: out,
+    })
+}
+
+// --------------------------------------------------------------------------- //
+// Pure-Rust PNG encoder (8-bit RGB/RGBA, stored DEFLATE blocks, CRC32/Adler32)
+// --------------------------------------------------------------------------- //
+
+const CRC_TABLE: [u32; 256] = build_crc_table();
+
+const fn build_crc_table() -> [u32; 256] {
+    let mut table = [0u32; 256];
+    let mut n = 0usize;
+    while n < 256 {
+        let mut c = n as u32;
+        let mut k = 0;
+        while k < 8 {
+            c = if c & 1 != 0 {
+                0xEDB8_8320 ^ (c >> 1)
+            } else {
+                c >> 1
+            };
+            k += 1;
+        }
+        table[n] = c;
+        n += 1;
+    }
+    table
+}
+
+fn crc32(bytes: &[u8]) -> u32 {
+    let mut c = 0xFFFF_FFFFu32;
+    for &b in bytes {
+        c = CRC_TABLE[((c ^ b as u32) & 0xFF) as usize] ^ (c >> 8);
+    }
+    c ^ 0xFFFF_FFFF
+}
+
+fn adler32(bytes: &[u8]) -> u32 {
+    let mut a: u32 = 1;
+    let mut b: u32 = 0;
+    for &byte in bytes {
+        a = (a + byte as u32) % 65521;
+        b = (b + a) % 65521;
+    }
+    (b << 16) | a
+}
+
+fn push_be_u32(out: &mut Vec<u8>, v: u32) {
+    out.extend_from_slice(&v.to_be_bytes());
+}
+
+fn push_chunk(out: &mut Vec<u8>, kind: &[u8; 4], data: &[u8]) {
+    push_be_u32(out, data.len() as u32);
+    let mut crc_data = Vec::with_capacity(4 + data.len());
+    crc_data.extend_from_slice(kind);
+    crc_data.extend_from_slice(data);
+    out.extend_from_slice(&crc_data);
+    push_be_u32(out, crc32(&crc_data));
+}
+
+fn zlib_stored(raw: &[u8]) -> Vec<u8> {
+    let mut out = Vec::with_capacity(raw.len() + raw.len() / 65535 * 5 + 16);
+    out.push(0x78); // CMF: deflate, 32K window
+    out.push(0x01); // FLG: no dict, fastest, valid FCHECK
+    let mut offset = 0usize;
+    while offset < raw.len() {
+        let chunk = (raw.len() - offset).min(65535);
+        let final_block = offset + chunk == raw.len();
+        out.push(if final_block { 1 } else { 0 });
+        let len = chunk as u16;
+        out.extend_from_slice(&len.to_le_bytes());
+        out.extend_from_slice(&(!len).to_le_bytes());
+        out.extend_from_slice(&raw[offset..offset + chunk]);
+        offset += chunk;
+    }
+    if raw.is_empty() {
+        out.push(1);
+        out.extend_from_slice(&0u16.to_le_bytes());
+        out.extend_from_slice(&0xFFFFu16.to_le_bytes());
+    }
+    out.extend_from_slice(&adler32(raw).to_be_bytes());
+    out
+}
+
+/// Encode an RGBA8 image as PNG (color type 6 with alpha, or 2 without).
+fn encode_png(img: &RgbaImage, with_alpha: bool) -> Vec<u8> {
+    let color_type: u8 = if with_alpha { 6 } else { 2 };
+    let channels = if with_alpha { 4 } else { 3 };
+    let row_bytes = img.width as usize * channels;
+    let mut raw = Vec::with_capacity((row_bytes + 1) * img.height as usize);
+    for y in 0..img.height as usize {
+        raw.push(0); // filter: None
+        let row = &img.data[y * img.width as usize * 4..(y + 1) * img.width as usize * 4];
+        if with_alpha {
+            raw.extend_from_slice(row);
+        } else {
+            for px in row.chunks_exact(4) {
+                raw.extend_from_slice(&px[..3]);
+            }
+        }
+    }
+
+    let mut out = Vec::with_capacity(raw.len() + 1024);
+    out.extend_from_slice(&[0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A]);
+    let mut ihdr = Vec::with_capacity(13);
+    push_be_u32(&mut ihdr, img.width);
+    push_be_u32(&mut ihdr, img.height);
+    ihdr.extend_from_slice(&[8, color_type, 0, 0, 0]);
+    push_chunk(&mut out, b"IHDR", &ihdr);
+    push_chunk(&mut out, b"IDAT", &zlib_stored(&raw));
+    push_chunk(&mut out, b"IEND", &[]);
+    out
+}
+
+fn base64_encode(bytes: &[u8]) -> String {
+    const ALPHABET: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let mut out = String::with_capacity((bytes.len() + 2) / 3 * 4);
+    for chunk in bytes.chunks(3) {
+        let b0 = chunk[0] as u32;
+        let b1 = *chunk.get(1).unwrap_or(&0) as u32;
+        let b2 = *chunk.get(2).unwrap_or(&0) as u32;
+        let n = (b0 << 16) | (b1 << 8) | b2;
+        out.push(ALPHABET[((n >> 18) & 63) as usize] as char);
+        out.push(ALPHABET[((n >> 12) & 63) as usize] as char);
+        if chunk.len() > 1 {
+            out.push(ALPHABET[((n >> 6) & 63) as usize] as char);
+        } else {
+            out.push('=');
+        }
+        if chunk.len() > 2 {
+            out.push(ALPHABET[(n & 63) as usize] as char);
+        } else {
+            out.push('=');
+        }
+    }
+    out
+}
+
+/// Box-filter downscale preserving aspect ratio; upscaling is a no-op.
+///
+/// Cross-package (RS-02): `ba_imaging::make_thumbnail_base64(path, max_dim)` can replace the
+/// downscale + PNG encode + base64 sequence once it lands; this path works directly on the
+/// decoded TARGA pixels and therefore needs no PNG decoder in ba-commands.
+fn downscale(img: &RgbaImage, max_dim: u32) -> RgbaImage {
+    let (w, h) = (img.width, img.height);
+    if w.max(h) <= max_dim || max_dim == 0 {
+        return img.clone();
+    }
+    let scale = max_dim as f64 / w.max(h) as f64;
+    let nw = ((w as f64 * scale).round() as u32).max(1);
+    let nh = ((h as f64 * scale).round() as u32).max(1);
+    let mut out = RgbaImage {
+        width: nw,
+        height: nh,
+        data: vec![0u8; (nw as usize) * (nh as usize) * 4],
+    };
+    for dy in 0..nh {
+        let sy0 = (dy as u64 * h as u64 / nh as u64) as u32;
+        let sy1 = (((dy as u64 + 1) * h as u64 / nh as u64) as u32)
+            .max(sy0 + 1)
+            .min(h);
+        for dx in 0..nw {
+            let sx0 = (dx as u64 * w as u64 / nw as u64) as u32;
+            let sx1 = (((dx as u64 + 1) * w as u64 / nw as u64) as u32)
+                .max(sx0 + 1)
+                .min(w);
+            let mut acc = [0u64; 4];
+            let mut count = 0u64;
+            for sy in sy0..sy1 {
+                for sx in sx0..sx1 {
+                    let p = img.pixel(sx, sy);
+                    for c in 0..4 {
+                        acc[c] += p[c] as u64;
+                    }
+                    count += 1;
+                }
+            }
+            let count = count.max(1);
+            out.set_pixel(
+                dx,
+                dy,
+                [
+                    (acc[0] / count) as u8,
+                    (acc[1] / count) as u8,
+                    (acc[2] / count) as u8,
+                    (acc[3] / count) as u8,
+                ],
+            );
+        }
+    }
+    out
+}
+
+fn thumb_dims(w: u32, h: u32, max_dim: u32) -> (u32, u32) {
+    if w.max(h) <= max_dim {
+        (w, h)
+    } else {
+        let scale = max_dim as f64 / w.max(h) as f64;
+        (
+            ((w as f64 * scale).round() as u32).max(1),
+            ((h as f64 * scale).round() as u32).max(1),
+        )
+    }
+}
+
+// --------------------------------------------------------------------------- //
+// Contact-sheet composition (5x7 pixel font, dark plate, Rust tiling)
+// --------------------------------------------------------------------------- //
+
+fn glyph(c: char) -> Option<[&'static str; 7]> {
+    Some(match c {
+        'F' => [
+            "11111", "10000", "10000", "11110", "10000", "10000", "10000",
+        ],
+        '0' => [
+            "01110", "10001", "10011", "10101", "11001", "10001", "01110",
+        ],
+        '1' => [
+            "00100", "01100", "00100", "00100", "00100", "00100", "01110",
+        ],
+        '2' => [
+            "01110", "10001", "00001", "00010", "00100", "01000", "11111",
+        ],
+        '3' => [
+            "11110", "00001", "00001", "01110", "00001", "00001", "11110",
+        ],
+        '4' => [
+            "00010", "00110", "01010", "10010", "11111", "00010", "00010",
+        ],
+        '5' => [
+            "11111", "10000", "11110", "00001", "00001", "10001", "01110",
+        ],
+        '6' => [
+            "00110", "01000", "10000", "11110", "10001", "10001", "01110",
+        ],
+        '7' => [
+            "11111", "00001", "00010", "00100", "01000", "01000", "01000",
+        ],
+        '8' => [
+            "01110", "10001", "10001", "01110", "10001", "10001", "01110",
+        ],
+        '9' => [
+            "01110", "10001", "10001", "01111", "00001", "00010", "01100",
+        ],
+        '-' => [
+            "00000", "00000", "00000", "11111", "00000", "00000", "00000",
+        ],
+        _ => return None,
+    })
+}
+
+fn label_text(frame: i32) -> String {
+    if frame < 0 {
+        format!("F{:03}", frame)
+    } else if frame > 999 {
+        format!("F{:04}", frame)
+    } else {
+        format!("F{:03}", frame)
+    }
+}
+
+fn fill_rect(img: &mut RgbaImage, x0: i32, y0: i32, x1: i32, y1: i32, color: [u8; 4]) {
+    let x0 = x0.max(0).min(img.width as i32);
+    let x1 = x1.max(0).min(img.width as i32);
+    let y0 = y0.max(0).min(img.height as i32);
+    let y1 = y1.max(0).min(img.height as i32);
+    if x1 <= x0 || y1 <= y0 {
+        return;
+    }
+    for y in y0..y1 {
+        for x in x0..x1 {
+            img.set_pixel(x as u32, y as u32, color);
+        }
+    }
+}
+
+fn draw_label(
+    canvas: &mut RgbaImage,
+    tile_x: u32,
+    tile_y: u32,
+    tile_w: u32,
+    tile_h: u32,
+    frame: i32,
+    scale: u32,
+) {
+    let text = label_text(frame);
+    let scale = scale.max(1);
+    let pad = (2 * scale).max(2);
+    let left = tile_x + pad;
+    let top = tile_y + pad;
+    let glyph_h = 7 * scale;
+    let advance = 6 * scale;
+    let text_w = (text.chars().count() as u32 * advance).saturating_sub(scale);
+
+    // Dark plate for legibility over bright frames.
+    fill_rect(
+        canvas,
+        left.saturating_sub(scale) as i32,
+        top.saturating_sub(scale) as i32,
+        (left + text_w + scale).min(tile_x + tile_w) as i32,
+        (top + glyph_h + scale).min(tile_y + tile_h) as i32,
+        LABEL_PLATE,
+    );
+
+    for (ci, ch) in text.chars().enumerate() {
+        let Some(rows) = glyph(ch) else { continue };
+        let gx = left + ci as u32 * advance;
+        for (row_idx, row) in rows.iter().enumerate() {
+            for (col_idx, bit) in row.bytes().enumerate() {
+                if bit != b'1' {
+                    continue;
+                }
+                let px = gx + col_idx as u32 * scale;
+                let py = top + row_idx as u32 * scale;
+                fill_rect(
+                    canvas,
+                    px as i32,
+                    py as i32,
+                    (px + scale).min(tile_x + tile_w) as i32,
+                    (py + scale).min(tile_y + tile_h) as i32,
+                    LABEL_COLOR,
+                );
+            }
+        }
+    }
+}
+
+/// Compose contact-sheet tiles (top-down RGBA) into a single image.
+///
+/// Cross-package (RS-02): when `ba_imaging::compose_contact_sheet(tiles: &[PathBuf], cols,
+/// border, label_scale, out_path)` lands, this tiling/label loop can delegate to it. It stays
+/// self-contained here because ba-imaging on this branch only exposes `compute_image_stats`.
+fn compose_tiles(
+    tiles: &[(i32, RgbaImage)],
+    tile_width: u32,
+    tile_height: u32,
+    cols: u32,
+    border: u32,
+    label_scale: u32,
+) -> Result<RgbaImage, CommandError> {
+    if tiles.is_empty() {
+        return Err(invalid(
+            "No tiles to compose",
+            "Select at least one frame for the contact sheet.",
+        ));
+    }
+    if cols == 0 {
+        return Err(invalid(
+            "The contact sheet has zero columns",
+            "Pass cols >= 1 (or omit it to auto-fit a square grid).",
+        ));
+    }
+    let rows = (tiles.len() as u32).div_ceil(cols).max(1);
+    let width = cols * tile_width + (cols + 1) * border;
+    let height = rows * tile_height + (rows + 1) * border;
+    let mut canvas = RgbaImage::filled(width, height, BORDER_COLOR);
+
+    for (index, (frame, tile)) in tiles.iter().enumerate() {
+        if tile.width != tile_width || tile.height != tile_height {
+            return Err(CommandError::new(
+                ErrorCode::BlenderError,
+                format!(
+                    "Rendered tile {} has size {}x{}, expected {}x{}",
+                    frame, tile.width, tile.height, tile_width, tile_height
+                ),
+            )
+            .with_hint("Keep tile_width/tile_height fixed for every frame in one contact sheet."));
+        }
+        let row = index as u32 / cols;
+        let col = index as u32 % cols;
+        let x0 = border + col * (tile_width + border);
+        let y0 = border + row * (tile_height + border);
+        for y in 0..tile_height {
+            for x in 0..tile_width {
+                canvas.set_pixel(x0 + x, y0 + y, tile.pixel(x, y));
+            }
+        }
+        draw_label(
+            &mut canvas,
+            x0,
+            y0,
+            tile_width,
+            tile_height,
+            *frame,
+            label_scale,
+        );
+    }
+    Ok(canvas)
+}
+
+fn gcd(a: i32, b: i32) -> i32 {
+    let (mut a, mut b) = (a.abs(), b.abs());
+    while b != 0 {
+        let t = a % b;
+        a = b;
+        b = t;
+    }
+    a
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum TilePlanMode {
+    /// One `ba_render_anim` call over a contiguous stepped range.
+    Anim,
+    /// One `ba_render_anim` call per requested frame (non-uniform lists).
+    PerFrame,
+}
+
+#[derive(Debug, Clone)]
+struct TilePlan {
+    mode: TilePlanMode,
+    start: i32,
+    end: i32,
+    step: i32,
+    /// Frames actually rendered by the animation call (Anim) or the requested list (PerFrame).
+    rendered: Vec<i32>,
+}
+
+/// Plan how to render a contact-sheet frame list with as few `RE_RenderAnim` calls as possible.
+///
+/// Uniform lists map exactly to one stepped range. Non-uniform lists use the gcd of the gaps
+/// when the number of extra frames stays small (<= 4x requested), otherwise one call per frame.
+/// SHIM_TODO(ba_render_frames) would make every list a single call.
+fn plan_tiles(frames: &[i32]) -> TilePlan {
+    let mut sorted = frames.to_vec();
+    sorted.sort_unstable();
+    sorted.dedup();
+    if sorted.len() <= 1 {
+        let f = frames.first().copied().unwrap_or(1);
+        return TilePlan {
+            mode: TilePlanMode::Anim,
+            start: f,
+            end: f,
+            step: 1,
+            rendered: vec![f],
+        };
+    }
+    let base_step = sorted[1] - sorted[0];
+    let uniform = base_step > 0 && sorted.windows(2).all(|w| w[1] - w[0] == base_step);
+    if uniform {
+        return TilePlan {
+            mode: TilePlanMode::Anim,
+            start: sorted[0],
+            end: *sorted.last().unwrap(),
+            step: base_step,
+            rendered: sorted,
+        };
+    }
+
+    let mut g = 0;
+    for pair in sorted.windows(2) {
+        g = gcd(g, pair[1] - pair[0]);
+    }
+    let span = *sorted.last().unwrap() - sorted[0];
+    if g > 0 {
+        let rendered_count = span / g + 1;
+        if rendered_count as usize <= sorted.len() * 4 {
+            let mut rendered = Vec::with_capacity(rendered_count as usize);
+            let mut f = sorted[0];
+            while f <= *sorted.last().unwrap() {
+                rendered.push(f);
+                f += g;
+            }
+            return TilePlan {
+                mode: TilePlanMode::Anim,
+                start: sorted[0],
+                end: *sorted.last().unwrap(),
+                step: g,
+                rendered,
+            };
+        }
+    }
+
+    TilePlan {
+        mode: TilePlanMode::PerFrame,
+        start: frames[0],
+        end: frames[0],
+        step: 1,
+        rendered: frames.to_vec(),
+    }
+}
+
+// --------------------------------------------------------------------------- //
+// Engine / preview-mode selection
+// --------------------------------------------------------------------------- //
+
+fn mode_engine(mode: &str, simplify_override: Option<i32>) -> Result<(String, i32), CommandError> {
+    let (engine, simplify) = match mode {
+        "workbench" => ("BLENDER_WORKBENCH", 0),
+        "eevee_fast" => ("BLENDER_EEVEE", 0),
+        "eevee_full" => ("BLENDER_EEVEE", -1),
+        other => {
+            return Err(invalid(
+                format!("Unknown preview_mode '{}'", other),
+                format!("Use one of: {}.", PREVIEW_MODES.join(", ")),
+            ));
+        }
+    };
+    Ok((engine.to_string(), simplify_override.unwrap_or(simplify)))
+}
+
+/// Pick engine/simplify from an explicit `engine`, an explicit `preview_mode`, or a
+/// package default. `default_mode = None` keeps the scene's engine and simplify settings.
+fn choose_engine(
+    params: &Value,
+    default_mode: Option<&str>,
+) -> Result<(Option<String>, i32), CommandError> {
+    let simplify_override = get_i32(params, "simplify_subdiv")?;
+    if let Some(simplify) = simplify_override {
+        check_range("simplify_subdiv", simplify, -1, 12)?;
+    }
+    if let Some(engine) = get_str(params, "engine")? {
+        if !ALLOWED_ENGINES.contains(&engine) {
+            return Err(invalid(
+                format!("Unknown render engine '{}'", engine),
+                format!("Use one of: {}.", ALLOWED_ENGINES.join(", ")),
+            ));
+        }
+        return Ok((Some(engine.to_string()), simplify_override.unwrap_or(-1)));
+    }
+    if let Some(mode) = get_str(params, "preview_mode")? {
+        let (engine, simplify) = mode_engine(mode, simplify_override)?;
+        return Ok((Some(engine), simplify));
+    }
+    if let Some(mode) = default_mode {
+        let (engine, simplify) = mode_engine(mode, simplify_override)?;
+        return Ok((Some(engine), simplify));
+    }
+    Ok((None, simplify_override.unwrap_or(-1)))
+}
+
+// --------------------------------------------------------------------------- //
+// Frame sampling
+// --------------------------------------------------------------------------- //
+
+/// Resolve `frames`, or `count` evenly sampled frames across `frame_start..frame_end`.
+fn resolve_frames(
+    params: &Value,
+    default_start: i32,
+    default_end: i32,
+) -> Result<Vec<i32>, CommandError> {
+    if let Some(value) = params.get("frames") {
+        let Some(array) = value.as_array() else {
+            return Err(invalid(
+                "'frames' must be an array of integers",
+                "Pass e.g. {\"frames\": [1, 12, 24, 36]}.",
+            ));
+        };
+        if array.is_empty() {
+            return Err(invalid(
+                "'frames' must contain at least one frame",
+                "Pass at least one integer frame number.",
+            ));
+        }
+        if array.len() > MAX_CONTACT_FRAMES {
+            return Err(invalid(
+                format!(
+                    "At most {} frames are allowed per contact sheet",
+                    MAX_CONTACT_FRAMES
+                ),
+                "Limit the sheet to a key-frame selection or split it into several sheets.",
+            ));
+        }
+        let mut frames = Vec::with_capacity(array.len());
+        for (i, item) in array.iter().enumerate() {
+            let Some(n) = item.as_i64().and_then(|n| i32::try_from(n).ok()) else {
+                return Err(invalid(
+                    format!("frames[{}] is not an integer", i),
+                    "Every entry in 'frames' must be a JSON integer.",
+                ));
+            };
+            frames.push(n);
+        }
+        return Ok(frames);
+    }
+
+    let count = get_i32(params, "count")?.unwrap_or(1);
+    check_range("count", count, 1, 256)?;
+    let start = get_i32(params, "frame_start")?.unwrap_or(default_start);
+    let end = get_i32(params, "frame_end")?.unwrap_or(default_end);
+    if end < start {
+        return Err(invalid(
+            format!("frame_end ({}) must be >= frame_start ({})", end, start),
+            "Swap the range bounds or leave them unset to use the scene range.",
+        ));
+    }
+    if count == 1 {
+        return Ok(vec![start]);
+    }
+    let span = end - start;
+    let mut frames = Vec::with_capacity(count as usize);
+    for i in 0..count {
+        let frame = start + (i as i64 * span as i64 + (count as i64 - 1) / 2) as i32 / (count - 1);
+        if frames.last() != Some(&frame) {
+            frames.push(frame);
+        }
+    }
+    Ok(frames)
+}
+
+// --------------------------------------------------------------------------- //
+// Rendering helpers
+// --------------------------------------------------------------------------- //
+
+/// Render one frame to uncompressed TARGA_RAW and decode it into top-down RGBA8.
+#[allow(clippy::too_many_arguments)]
+fn render_frame_rgba(
+    eng: &BlenderEngine,
+    engine: Option<&str>,
+    frame: i32,
+    width: i32,
+    height: i32,
+    percentage: i32,
+    samples: i32,
+    simplify_subdiv: i32,
+    temp_dir: &Path,
+    alpha: bool,
+) -> Result<(RgbaImage, BaRenderResult), CommandError> {
+    let guard = SceneFormatGuard::capture(eng);
+    set_format(eng, TGA_FORMAT)?;
+    set_color_mode(eng, if alpha { "RGBA" } else { "RGB" })?;
+    set_use_file_extension(eng, false)?;
+
+    let temp = TempFile(unique_path(temp_dir, "ba-render"));
+    let res = render_frame_raw(
+        eng,
+        engine,
+        frame,
+        width,
+        height,
+        percentage,
+        samples,
+        simplify_subdiv,
+        -1,
+        &temp.0,
+    )?;
+    let bytes = std::fs::read(&temp.0).map_err(|e| {
+        io_err(
+            format!(
+                "Blender did not write the expected raster at {}: {}",
+                temp.0.display(),
+                e
+            ),
+            "Check that the session scratch directory exists and is writable.",
+        )
+    })?;
+    drop(guard);
+    let image = decode_tga(&bytes).map_err(|e| {
+        CommandError::new(
+            ErrorCode::BlenderError,
+            format!("Could not decode the rendered TARGA image: {}", e),
+        )
+        .with_hint("This is an internal raster-format mismatch; please report the Blender build.")
+    })?;
+    Ok((image, res))
+}
+
+fn find_anim_file(dir: &Path, prefix: &str, frame: i32) -> Option<PathBuf> {
+    for entry in std::fs::read_dir(dir).ok()?.flatten() {
+        let name = entry.file_name();
+        let name = name.to_string_lossy();
+        if let Some(suffix) = name.strip_prefix(prefix) {
+            if suffix.parse::<i64>().ok() == Some(frame as i64) {
+                return Some(entry.path());
+            }
+        }
+    }
+    None
+}
+
+fn anim_file(dir: &Path, prefix: &str, frame: i32) -> Result<PathBuf, CommandError> {
+    let exact = dir.join(format!("{}{:04}", prefix, frame));
+    if exact.is_file() {
+        return Ok(exact);
+    }
+    find_anim_file(dir, prefix, frame).ok_or_else(|| {
+        CommandError::new(
+            ErrorCode::BlenderError,
+            format!(
+                "Render finished but frame {} is missing in {}",
+                frame,
+                dir.display()
+            ),
+        )
+        .with_hint("Check the Blender console for render errors and retry the command.")
+    })
+}
+
+fn image_stats_json(path: &Path) -> Result<Value, CommandError> {
+    let stats = ba_imaging::compute_image_stats(path).map_err(|e| {
+        CommandError::new(
+            ErrorCode::BlenderError,
+            format!("Could not decode rendered image {}: {}", path.display(), e),
+        )
+        .with_hint("Keep observations as PNG or JPEG so luminance statistics are available.")
+    })?;
+    serde_json::to_value(stats).map_err(|e| {
+        CommandError::new(
+            ErrorCode::InternalError,
+            format!("Could not serialise image statistics: {}", e),
+        )
+    })
+}
+
+fn thumbnail_object(png: &[u8], width: u32, height: u32, max_dim: u32) -> Value {
+    json!({
+        "mime": "image/png",
+        "encoding": "base64",
+        "max_dim": max_dim,
+        "width": width,
+        "height": height,
+        "bytes": png.len(),
+        "base64": base64_encode(png),
+    })
+}
+
+/// Render a thumbnail-sized PNG of `frame` (used for non-PNG still outputs).
+#[allow(clippy::too_many_arguments)]
+fn render_thumb_png(
+    eng: &BlenderEngine,
+    engine: Option<&str>,
+    frame: i32,
+    src_w: u32,
+    src_h: u32,
+    max_dim: u32,
+    samples: i32,
+    simplify_subdiv: i32,
+    temp_dir: &Path,
+) -> Result<(Vec<u8>, u32, u32), CommandError> {
+    let (tw, th) = thumb_dims(src_w, src_h, max_dim);
+    let alpha = film_transparent(eng);
+    let (img, _) = render_frame_rgba(
+        eng,
+        engine,
+        frame,
+        tw as i32,
+        th as i32,
+        100,
+        samples,
+        simplify_subdiv,
+        temp_dir,
+        alpha,
+    )?;
+    let png = encode_png(&img, alpha);
+    Ok((png, img.width, img.height))
+}
+
+// --------------------------------------------------------------------------- //
+// render.configure
+// --------------------------------------------------------------------------- //
+
+/// Configure engine, Cycles device, resolution, samples, color management and output format.
+///
+/// Public so tests and direct callers can invoke it without the spec registry (render specs
+/// are owned by RS-05); the registry registers the same function pointer.
+pub fn handle_configure(
+    ctx: &mut CommandContext<'_>,
+    params: &Value,
+) -> Result<Value, CommandError> {
+    let eng = ctx.engine;
+    let mut warnings: Vec<String> = Vec::new();
+    let mut shader_recompile_risk = false;
+    let mut cycles_info: Option<Value> = None;
+
+    if let Some(engine) = get_str(params, "engine")? {
+        if !ALLOWED_ENGINES.contains(&engine) {
+            return Err(invalid(
+                format!("Unknown render engine '{}'", engine),
+                format!(
+                    "Use one of: {}. EEVEE is fastest for look-dev; CYCLES for final path tracing.",
+                    ALLOWED_ENGINES.join(", ")
+                ),
+            ));
+        }
+        eng.rna_set_str("scene.render.engine", engine)
+            .map_err(|e| {
+                err_hint(
+                    e,
+                    "Could not activate the requested engine in this Blender build.",
+                )
+            })?;
+    }
+
+    let requested_device = get_str(params, "cycles_device")?;
+    let engine_now = rna_str(eng, "scene.render.engine").unwrap_or_default();
+    if requested_device.is_some() || engine_now == "CYCLES" {
+        let device = match requested_device {
+            Some(d) => Some(d.to_string()),
+            None if engine_now == "CYCLES" => Some(ctx.config.cycles_device.clone()),
+            None => None,
+        };
+        if let Some(device) = device {
+            let upper = device.to_uppercase();
+            if !["CPU", "CUDA", "OPTIX", "HIP", "METAL", "ONEAPI"].contains(&upper.as_str()) {
+                return Err(invalid(
+                    format!("Unknown Cycles device '{}'", device),
+                    "Use CPU, CUDA or OPTIX (OptiX/CUDA need an NVIDIA GPU with the Cycles add-on).",
+                ));
+            }
+            match eng.cycles_set_device(&upper) {
+                Ok(raw) => {
+                    cycles_info = Some(serde_json::from_str(&raw).unwrap_or_else(|_| json!(raw)));
+                }
+                Err(e) if requested_device.is_some() => {
+                    return Err(err_hint(
+                        e,
+                        "Pick CPU for machines without a supported GPU, or install the Cycles \
+                         add-on and a matching GPU driver for OPTIX/CUDA.",
+                    ));
+                }
+                Err(e) => warnings.push(format!(
+                    "Could not activate the configured Cycles device '{}': {}",
+                    upper, e
+                )),
+            }
+        }
+    }
+
+    if let Some(width) = get_i32(params, "width")? {
+        check_range("width", width, 16, 16384)?;
+        eng.rna_set_i32("scene.render.resolution_x", width)
+            .map_err(|e| err_hint(e, "Resolution width must be between 16 and 16384 pixels."))?;
+    }
+    if let Some(height) = get_i32(params, "height")? {
+        check_range("height", height, 16, 16384)?;
+        eng.rna_set_i32("scene.render.resolution_y", height)
+            .map_err(|e| err_hint(e, "Resolution height must be between 16 and 16384 pixels."))?;
+    }
+    if let Some(percentage) = get_i32(params, "percentage")? {
+        check_range("percentage", percentage, 1, 200)?;
+        eng.rna_set_i32("scene.render.resolution_percentage", percentage)
+            .map_err(|e| err_hint(e, "Resolution percentage must be between 1 and 200."))?;
+    }
+    if let Some(samples) = get_i32(params, "samples")? {
+        check_range("samples", samples, 1, 4096)?;
+        if let Err(e) = eng.rna_set_i32("scene.eevee.taa_render_samples", samples) {
+            warnings.push(format!("Could not set EEVEE samples: {}", e));
+        }
+        if let Err(e) = eng.rna_set_i32("scene.cycles.samples", samples) {
+            warnings.push(format!("Could not set Cycles samples: {}", e));
+        }
+    }
+    if let Some(fps) = get_i32(params, "fps")? {
+        check_range("fps", fps, 1, 240)?;
+        eng.rna_set_i32("scene.render.fps", fps)
+            .map_err(|e| err_hint(e, "FPS must be between 1 and 240."))?;
+        eng.rna_set_f64("scene.render.fps_base", 1.0)
+            .map_err(|e| err_hint(e, "Could not reset the fps base."))?;
+    }
+    if let Some(v) = get_i32(params, "frame_start")? {
+        check_range("frame_start", v, -10000, 100000)?;
+        eng.rna_set_i32("scene.frame_start", v)
+            .map_err(|e| err_hint(e, "Frame numbers must be between -10000 and 100000."))?;
+    }
+    if let Some(v) = get_i32(params, "frame_end")? {
+        check_range("frame_end", v, -10000, 100000)?;
+        eng.rna_set_i32("scene.frame_end", v)
+            .map_err(|e| err_hint(e, "Frame numbers must be between -10000 and 100000."))?;
+    }
+    if let Some(v) = get_i32(params, "frame_step")? {
+        check_range("frame_step", v, 1, 1000)?;
+        eng.rna_set_i32("scene.frame_step", v)
+            .map_err(|e| err_hint(e, "Frame step must be between 1 and 1000."))?;
+    }
+    if let Some(format) = get_str(params, "file_format")? {
+        set_format(eng, format)?;
+    }
+    if let Some(mode) = get_str(params, "color_mode")? {
+        if !ALLOWED_COLOR_MODES.contains(&mode) {
+            return Err(invalid(
+                format!("Unknown color mode '{}'", mode),
+                "Use BW, RGB or RGBA.",
+            ));
+        }
+        set_color_mode(eng, mode)?;
+    }
+    if let Some(v) = get_bool(params, "film_transparent")? {
+        eng.rna_set_bool("scene.render.film_transparent", v)
+            .map_err(|e| err_hint(e, "Could not change film_transparent."))?;
+    }
+    if let Some(v) = get_str(params, "view_transform")? {
+        eng.rna_set_str("scene.view_settings.view_transform", v)
+            .map_err(|e| err_hint(e, "Could not set the view transform."))?;
+    }
+    if let Some(v) = get_str(params, "look")? {
+        eng.rna_set_str("scene.view_settings.look", v)
+            .map_err(|e| err_hint(e, "Unknown look for the active view transform; try 'None'."))?;
+    }
+    if let Some(v) = get_f64(params, "exposure")? {
+        check_frange("exposure", v, -20.0, 20.0)?;
+        eng.rna_set_f64("scene.view_settings.exposure", v)
+            .map_err(|e| err_hint(e, "Exposure must be between -20 and 20."))?;
+    }
+    if let Some(v) = get_f64(params, "gamma")? {
+        check_frange("gamma", v, 0.01, 10.0)?;
+        eng.rna_set_f64("scene.view_settings.gamma", v)
+            .map_err(|e| err_hint(e, "Gamma must be between 0.01 and 10."))?;
+    }
+    if let Some(v) = get_bool(params, "use_shadows")? {
+        let previous = rna_bool(eng, "scene.eevee.use_shadows");
+        if previous != Some(v) {
+            eng.rna_set_bool("scene.eevee.use_shadows", v)
+                .map_err(|e| err_hint(e, "Could not change EEVEE shadows."))?;
+            shader_recompile_risk = true;
+        }
+    }
+    if let Some(v) = get_bool(params, "use_raytracing")? {
+        let previous = rna_bool(eng, "scene.eevee.use_raytracing");
+        if previous != Some(v) {
+            eng.rna_set_bool("scene.eevee.use_raytracing", v)
+                .map_err(|e| err_hint(e, "Could not change EEVEE ray tracing."))?;
+            shader_recompile_risk = true;
+        }
+    }
+    if let Some(v) = get_i32(params, "simplify_subdiv")? {
+        check_range("simplify_subdiv", v, -1, 12)?;
+        let enabled = v >= 0;
+        eng.rna_set_bool("scene.render.use_simplify", enabled)
+            .map_err(|e| err_hint(e, "Could not change render simplification."))?;
+        if enabled {
+            eng.rna_set_i32("scene.render.simplify_subdivision_render", v)
+                .map_err(|e| err_hint(e, "simplify_subdiv must be between 0 and 12."))?;
+        }
+    }
+
+    if shader_recompile_risk {
+        warnings.push(
+            "Changing use_shadows/use_raytracing on a warm EEVEE scene can force a ~3.3 s \
+             shader recompile. Preview modes intentionally never touch these switches."
+                .to_string(),
+        );
+    }
+
+    let mut out = scene_config(eng);
+    out["warnings"] = json!(warnings);
+    out["shader_recompile_risk"] = json!(shader_recompile_risk);
+    if let Some(info) = cycles_info {
+        out["cycles"] = info;
+    }
+    Ok(out)
+}
+
+// --------------------------------------------------------------------------- //
+// render.preview
+// --------------------------------------------------------------------------- //
+
+/// Render a fast preview PNG, return luminance stats and an optional inline base64 thumbnail.
+pub fn handle_preview(ctx: &mut CommandContext<'_>, params: &Value) -> Result<Value, CommandError> {
+    let started = Instant::now();
+    let eng = ctx.engine;
+
+    let mode = get_str(params, "preview_mode")?.unwrap_or(ctx.config.preview_mode.as_str());
+    let simplify_override = get_i32(params, "simplify_subdiv")?;
+    if let Some(v) = simplify_override {
+        check_range("simplify_subdiv", v, -1, 12)?;
+    }
+    let (engine, simplify) = mode_engine(mode, simplify_override)?;
+
+    let frame = get_i32(params, "frame")?.unwrap_or_else(|| current_frame(eng));
+    let width = check_range("width", get_i32(params, "width")?.unwrap_or(320), 16, 16384)?;
+    let height = check_range(
+        "height",
+        get_i32(params, "height")?.unwrap_or(180),
+        16,
+        16384,
+    )?;
+    let samples = check_range("samples", get_i32(params, "samples")?.unwrap_or(4), 1, 4096)?;
+
+    let out = resolve_output(
+        get_str(params, "out")?,
+        "preview",
+        frame,
+        "PNG",
+        &ctx.state.shm_dir,
+    );
+    ensure_parent(&out)?;
+
+    let alpha = film_transparent(eng);
+    let (image, res) = render_frame_rgba(
+        eng,
+        Some(&engine),
+        frame,
+        width,
+        height,
+        100,
+        samples,
+        simplify,
+        &ctx.state.shm_dir,
+        alpha,
+    )?;
+    let png = encode_png(&image, alpha);
+    write_bytes(&out, &png)?;
+    let stats = image_stats_json(&out)?;
+    let bytes = png.len() as u64;
+
+    let inline_thumbnail = if get_bool(params, "inline_thumbnail")?.unwrap_or(false) {
+        let max_dim = check_range(
+            "thumbnail_max_dim",
+            get_i32(params, "thumbnail_max_dim")?
+                .unwrap_or(ctx.config.inline_thumbnail_max_dim as i32),
+            16,
+            4096,
+        )? as u32;
+        let thumb = downscale(&image, max_dim);
+        let thumb_png = encode_png(&thumb, alpha);
+        thumbnail_object(&thumb_png, thumb.width, thumb.height, max_dim)
+    } else {
+        Value::Null
+    };
+
+    Ok(json!({
+        "path": out.to_string_lossy(),
+        "frame": frame,
+        "width": image.width,
+        "height": image.height,
+        "bytes": bytes,
+        "render_ms": round2(res.render_ms),
+        "total_ms": ms_since(started),
+        "preview_mode": mode,
+        "engine": engine,
+        "samples": samples,
+        "simplify_subdiv": if simplify >= 0 { json!(simplify) } else { Value::Null },
+        "stats": stats,
+        "inline_thumbnail": inline_thumbnail,
+    }))
+}
+
+// --------------------------------------------------------------------------- //
+// render.frame
+// --------------------------------------------------------------------------- //
+
+/// Render one frame at scene or per-call settings. PNG outputs are re-encoded from raw pixels
+/// so thumbnails and stats need no extra render; other formats are written by Blender directly.
+pub fn handle_frame(ctx: &mut CommandContext<'_>, params: &Value) -> Result<Value, CommandError> {
+    let started = Instant::now();
+    let eng = ctx.engine;
+
+    let frame = get_i32(params, "frame")?.unwrap_or_else(|| current_frame(eng));
+    let engine = get_str(params, "engine")?;
+    if let Some(e) = engine {
+        if !ALLOWED_ENGINES.contains(&e) {
+            return Err(invalid(
+                format!("Unknown render engine '{}'", e),
+                format!("Use one of: {}.", ALLOWED_ENGINES.join(", ")),
+            ));
+        }
+    }
+    let simplify = get_i32(params, "simplify_subdiv")?.unwrap_or(-1);
+    check_range("simplify_subdiv", simplify, -1, 12)?;
+    let samples = get_i32(params, "samples")?.unwrap_or(0);
+    if samples != 0 {
+        check_range("samples", samples, 1, 4096)?;
+    }
+
+    let scene_w = rna_i32(eng, "scene.render.resolution_x").unwrap_or(1920);
+    let scene_h = rna_i32(eng, "scene.render.resolution_y").unwrap_or(1080);
+    let scene_pct = rna_i32(eng, "scene.render.resolution_percentage").unwrap_or(100);
+    let width = get_i32(params, "width")?.unwrap_or(scene_w);
+    let height = get_i32(params, "height")?.unwrap_or(scene_h);
+    check_range("width", width, 16, 16384)?;
+    check_range("height", height, 16, 16384)?;
+    let override_size = params.get("width").is_some() || params.get("height").is_some();
+    let percentage =
+        get_i32(params, "percentage")?.unwrap_or(if override_size { 100 } else { scene_pct });
+    check_range("percentage", percentage, 1, 200)?;
+
+    let format = get_str(params, "file_format")?
+        .map(str::to_string)
+        .or_else(|| rna_str(eng, "scene.render.image_settings.file_format"))
+        .unwrap_or_else(|| "PNG".to_string());
+    if !ALLOWED_FORMATS.contains(&format.as_str()) {
+        return Err(invalid(
+            format!("Unsupported file_format '{}'", format),
+            format!("Use one of: {}.", ALLOWED_FORMATS.join(", ")),
+        ));
+    }
+
+    let out = resolve_output(
+        get_str(params, "out")?,
+        "frame",
+        frame,
+        &format,
+        &ctx.state.shm_dir,
+    );
+    ensure_parent(&out)?;
+    let inline_thumbnail = get_bool(params, "inline_thumbnail")?.unwrap_or(false);
+    let max_dim = check_range(
+        "thumbnail_max_dim",
+        get_i32(params, "thumbnail_max_dim")?.unwrap_or(ctx.config.inline_thumbnail_max_dim as i32),
+        16,
+        4096,
+    )? as u32;
+
+    let alpha = film_transparent(eng);
+    let mut warnings: Vec<String> = Vec::new();
+
+    let (width_px, height_px, render_ms, bytes, stats, thumbnail) = if format == "PNG" {
+        let (image, res) = render_frame_rgba(
+            eng,
+            engine,
+            frame,
+            width,
+            height,
+            percentage,
+            samples,
+            simplify,
+            &ctx.state.shm_dir,
+            alpha,
+        )?;
+        let png = encode_png(&image, alpha);
+        write_bytes(&out, &png)?;
+        let stats = image_stats_json(&out)?;
+        let thumb = if inline_thumbnail {
+            let t = downscale(&image, max_dim);
+            let tp = encode_png(&t, alpha);
+            thumbnail_object(&tp, t.width, t.height, max_dim)
+        } else {
+            Value::Null
+        };
+        (
+            image.width as i32,
+            image.height as i32,
+            res.render_ms,
+            png.len() as u64,
+            stats,
+            thumb,
+        )
+    } else {
+        let guard = SceneFormatGuard::capture(eng);
+        set_format(eng, &format)?;
+        set_use_file_extension(eng, false)?;
+        let res = render_frame_raw(
+            eng, engine, frame, width, height, percentage, samples, simplify, -1, &out,
+        )?;
+        drop(guard);
+        let bytes = std::fs::metadata(&out)
+            .map_err(|e| {
+                io_err(
+                    format!("Blender did not write {}: {}", out.display(), e),
+                    "Check that the output directory is writable.",
+                )
+            })?
+            .len();
+        let stats = if matches!(format.as_str(), "PNG" | "JPEG") {
+            image_stats_json(&out)?
+        } else {
+            warnings.push(format!(
+                "Luminance stats are only decoded for PNG/JPEG; '{}' was written but not measured.",
+                format
+            ));
+            Value::Null
+        };
+        let thumb = if inline_thumbnail {
+            let (tp, tw, th) = render_thumb_png(
+                eng,
+                engine,
+                frame,
+                res.width.max(1) as u32,
+                res.height.max(1) as u32,
+                max_dim,
+                if samples > 0 { samples } else { 4 },
+                simplify,
+                &ctx.state.shm_dir,
+            )?;
+            thumbnail_object(&tp, tw, th, max_dim)
+        } else {
+            Value::Null
+        };
+        (res.width, res.height, res.render_ms, bytes, stats, thumb)
+    };
+
+    Ok(json!({
+        "path": out.to_string_lossy(),
+        "frame": frame,
+        "width": width_px,
+        "height": height_px,
+        "bytes": bytes,
+        "render_ms": round2(render_ms),
+        "total_ms": ms_since(started),
+        "file_format": format,
+        "stats": stats,
+        "inline_thumbnail": thumbnail,
+        "warnings": warnings,
+    }))
+}
+
+// --------------------------------------------------------------------------- //
+// render.contact_sheet
+// --------------------------------------------------------------------------- //
+
+/// Render a frame selection into one PNG grid with pixel-font frame labels.
+///
+/// Uniform and gcd-steppable selections are rendered by ONE `ba_render_anim` call; other
+/// selections fall back to one call per frame. Tiles are TARGA_RAW rasters decoded and tiled
+/// entirely in Rust.
+pub fn handle_contact_sheet(
+    ctx: &mut CommandContext<'_>,
+    params: &Value,
+) -> Result<Value, CommandError> {
+    let started = Instant::now();
+    let eng = ctx.engine;
+
+    let scene_start = rna_i32(eng, "scene.frame_start").unwrap_or(1);
+    let scene_end = rna_i32(eng, "scene.frame_end").unwrap_or(250);
+    let frames = resolve_frames(params, scene_start, scene_end)?;
+
+    let tile_width = check_range(
+        "tile_width",
+        get_i32(params, "tile_width")?.unwrap_or(320),
+        16,
+        2048,
+    )? as u32;
+    let tile_height = check_range(
+        "tile_height",
+        get_i32(params, "tile_height")?.unwrap_or(180),
+        16,
+        2048,
+    )? as u32;
+    let samples = check_range("samples", get_i32(params, "samples")?.unwrap_or(4), 1, 256)?;
+    let border = check_range("border", get_i32(params, "border")?.unwrap_or(2), 0, 32)? as u32;
+
+    let requested_cols = get_i32(params, "cols")?.unwrap_or(0);
+    let auto_cols = (frames.len() as f64).sqrt().ceil() as i32;
+    let cols = if requested_cols > 0 {
+        requested_cols
+    } else {
+        auto_cols
+    };
+    let cols = check_range("cols", cols, 1, 32)? as u32;
+    let cols = cols.min(frames.len() as u32).max(1);
+    let rows = (frames.len() as u32).div_ceil(cols).max(1);
+
+    let sheet_w = cols * tile_width + (cols + 1) * border;
+    let sheet_h = rows * tile_height + (rows + 1) * border;
+    if sheet_w as u64 * sheet_h as u64 > MAX_CONTACT_PIXELS {
+        return Err(invalid(
+            format!(
+                "Contact sheet would be {}x{} ({:.1} MP), above the 64 MP safety limit",
+                sheet_w,
+                sheet_h,
+                sheet_w as f64 * sheet_h as f64 / 1_000_000.0
+            ),
+            "Reduce tile_width/tile_height or the number of frames.",
+        ));
+    }
+
+    let label_override = check_range(
+        "label_scale",
+        get_i32(params, "label_scale")?.unwrap_or(0),
+        0,
+        16,
+    )? as u32;
+    let label_scale = if label_override > 0 {
+        label_override
+    } else {
+        (tile_width / 80).min(tile_height / 45).max(1)
+    };
+
+    let out = match get_str(params, "out")? {
+        None => unique_path(&ctx.state.shm_dir, "contact").with_extension("png"),
+        Some(raw) if raw.ends_with('/') || raw.ends_with('\\') => {
+            abs_path(raw).join("contact_sheet.png")
+        }
+        Some(raw) => {
+            let p = abs_path(raw);
+            if p.is_dir() {
+                p.join("contact_sheet.png")
+            } else if p.extension().is_none() {
+                p.with_extension("png")
+            } else {
+                p
+            }
+        }
+    };
+    ensure_parent(&out)?;
+
+    // Contact sheets default to the configured fast preview mode (eevee_fast/workbench).
+    let (engine, simplify) = choose_engine(params, Some(ctx.config.preview_mode.as_str()))?;
+
+    let plan = plan_tiles(&frames);
+    let tile_dir = TempDir(unique_path(&ctx.state.shm_dir, "ba-contact"));
+    std::fs::create_dir_all(tile_dir.path()).map_err(|e| {
+        io_err(
+            format!("Could not create contact-sheet scratch directory: {}", e),
+            "Check free space in the session scratch directory.",
+        )
+    })?;
+
+    let guard = SceneFormatGuard::capture(eng);
+    set_format(eng, TGA_FORMAT)?;
+    set_color_mode(eng, "RGB")?;
+    set_use_file_extension(eng, false)?;
+
+    let pattern = tile_dir.path().join("tile_####");
+    let mut anim_total_ms = 0.0f64;
+    let mut anim_frames = 0i32;
+    let mut per_frame_times: Vec<f64> = Vec::new();
+    let mut rendered_count = 0usize;
+
+    let render_result: Result<(), CommandError> = (|| {
+        match plan.mode {
+            TilePlanMode::Anim => {
+                let res = render_anim_raw(
+                    engine.as_deref(),
+                    plan.start,
+                    plan.end,
+                    plan.step,
+                    tile_width as i32,
+                    tile_height as i32,
+                    100,
+                    samples,
+                    simplify,
+                    -1,
+                    &pattern,
+                )?;
+                anim_total_ms = res.total_ms;
+                anim_frames = res.frames_rendered;
+                rendered_count = res.frames_rendered.max(0) as usize;
+            }
+            TilePlanMode::PerFrame => {
+                for frame in &frames {
+                    let res = render_anim_raw(
+                        engine.as_deref(),
+                        *frame,
+                        *frame,
+                        1,
+                        tile_width as i32,
+                        tile_height as i32,
+                        100,
+                        samples,
+                        simplify,
+                        -1,
+                        &pattern,
+                    )?;
+                    anim_total_ms += res.total_ms;
+                    anim_frames += res.frames_rendered;
+                    per_frame_times.push(res.total_ms);
+                    rendered_count += res.frames_rendered.max(0) as usize;
+                }
+            }
+        }
+        Ok(())
+    })();
+    drop(guard);
+    render_result?;
+
+    let mut tiles = Vec::with_capacity(frames.len());
+    for frame in &frames {
+        let path = anim_file(tile_dir.path(), "tile_", *frame)?;
+        let bytes = std::fs::read(&path).map_err(|e| {
+            io_err(
+                format!("Could not read rendered tile {}: {}", path.display(), e),
+                "Check the session scratch directory for free space.",
+            )
+        })?;
+        let image = decode_tga(&bytes).map_err(|e| {
+            CommandError::new(
+                ErrorCode::BlenderError,
+                format!(
+                    "Could not decode contact-sheet tile {}: {}",
+                    path.display(),
+                    e
+                ),
+            )
+            .with_hint(
+                "This is an internal raster-format mismatch; please report the Blender build.",
+            )
+        })?;
+        tiles.push((*frame, image));
+    }
+
+    let compose_start = Instant::now();
+    let sheet = compose_tiles(&tiles, tile_width, tile_height, cols, border, label_scale)?;
+    let png = encode_png(&sheet, false);
+    write_bytes(&out, &png)?;
+    let compose_ms = ms_since(compose_start);
+    let stats = image_stats_json(&out)?;
+
+    let requested = frames.len() as f64;
+    let frame_ms = if plan.mode == TilePlanMode::PerFrame && !per_frame_times.is_empty() {
+        per_frame_times.iter().sum::<f64>() / per_frame_times.len() as f64
+    } else if anim_frames > 0 {
+        anim_total_ms / anim_frames as f64
+    } else {
+        0.0
+    };
+    let frame_times: Vec<f64> =
+        if plan.mode == TilePlanMode::PerFrame && !per_frame_times.is_empty() {
+            per_frame_times.iter().map(|v| round2(*v)).collect()
+        } else {
+            vec![round2(frame_ms); frames.len()]
+        };
+    let render_mode = match plan.mode {
+        TilePlanMode::Anim => "anim",
+        TilePlanMode::PerFrame => "anim_per_frame",
+    };
+
+    Ok(json!({
+        "path": out.to_string_lossy(),
+        "width": sheet.width,
+        "height": sheet.height,
+        "cols": cols,
+        "rows": rows,
+        "frames": frames,
+        "frame_ms": round2(frame_ms),
+        "frame_times_ms": frame_times,
+        "total_ms": ms_since(started),
+        "compose_ms": compose_ms,
+        "bytes": png.len() as u64,
+        "tile_width": tile_width,
+        "tile_height": tile_height,
+        "label_scale": label_scale,
+        "render_mode": render_mode,
+        "anim_frames_rendered": rendered_count,
+        "planned_frames": plan.rendered.len(),
+        "engine": engine.clone().unwrap_or_else(|| rna_str(eng, "scene.render.engine").unwrap_or_default()),
+        "stats": stats,
+        "requested_frames": requested,
+    }))
+}
+
+// --------------------------------------------------------------------------- //
+// render.sequence
+// --------------------------------------------------------------------------- //
+
+fn frame_png_path(out_dir: &Path, frame: i32) -> PathBuf {
+    out_dir.join(format!("frame_{:04}.png", frame))
+}
+
+/// Split a frame list into contiguous render chunks, returning (first, last) per chunk.
+///
+/// Each chunk is rendered by exactly one `ba_render_anim` call with the sequence step.
+fn chunk_ranges(frames: &[i32], chunk_size: usize) -> Vec<(i32, i32)> {
+    frames
+        .chunks(chunk_size.max(1))
+        .map(|chunk| (chunk[0], *chunk.last().unwrap_or(&chunk[0])))
+        .collect()
+}
+
+fn encode_mp4(out_dir: &Path, frames: &[i32], fps: i32, video: &Path) -> Result<(), CommandError> {
+    ensure_parent(video)?;
+    let list_path = out_dir.join(format!(
+        ".frames-{}-{}.txt",
+        std::process::id(),
+        TEMP_SEQ.fetch_add(1, Ordering::Relaxed)
+    ));
+    let mut body = String::new();
+    for frame in frames {
+        let p = frame_png_path(out_dir, *frame);
+        let escaped = p.to_string_lossy().replace('\'', "'\\''");
+        body.push_str(&format!("file '{}'\n", escaped));
+    }
+    std::fs::write(&list_path, body).map_err(|e| {
+        io_err(
+            format!(
+                "Could not write ffmpeg concat list {}: {}",
+                list_path.display(),
+                e
+            ),
+            "Check that the output directory is writable.",
+        )
+    })?;
+
+    let output = std::process::Command::new("ffmpeg")
+        .arg("-y")
+        .arg("-loglevel")
+        .arg("error")
+        .arg("-f")
+        .arg("concat")
+        .arg("-safe")
+        .arg("0")
+        .arg("-r")
+        .arg(fps.to_string())
+        .arg("-i")
+        .arg(&list_path)
+        .arg("-vf")
+        .arg("scale=trunc(iw/2)*2:trunc(ih/2)*2")
+        .arg("-c:v")
+        .arg("libx264")
+        .arg("-pix_fmt")
+        .arg("yuv420p")
+        .arg("-crf")
+        .arg("20")
+        .arg("-r")
+        .arg(fps.to_string())
+        .arg(video)
+        .output();
+    let _ = std::fs::remove_file(&list_path);
+    let output = output.map_err(|e| {
+        if e.kind() == std::io::ErrorKind::NotFound {
+            CommandError::new(
+                ErrorCode::InvalidState,
+                "encode_mp4 requested but ffmpeg is not installed on PATH",
+            )
+            .with_hint("Install ffmpeg (e.g. 'sudo apt install ffmpeg') or omit encode_mp4.")
+        } else {
+            io_err(
+                format!("Could not run ffmpeg: {}", e),
+                "Check that ffmpeg is installed and executable.",
+            )
+        }
+    })?;
+    if !output.status.success() {
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        let tail: String = stderr
+            .chars()
+            .rev()
+            .take(1500)
+            .collect::<String>()
+            .chars()
+            .rev()
+            .collect();
+        return Err(CommandError::new(
+            ErrorCode::BlenderError,
+            format!("ffmpeg failed with status {}", output.status),
+        )
+        .with_hint("Check that the frames exist and ffmpeg supports libx264.")
+        .with_details(json!({"stderr_tail": tail})));
+    }
+    let size = std::fs::metadata(video).map(|m| m.len()).unwrap_or(0);
+    if size == 0 {
+        return Err(CommandError::new(
+            ErrorCode::BlenderError,
+            format!(
+                "ffmpeg reported success but wrote no data to {}",
+                video.display()
+            ),
+        )
+        .with_hint("Check disk space and the ffmpeg output path."));
+    }
+    Ok(())
+}
+
+/// Render a frame range to `frame_####.png`, chunked through `ba_render_anim`, optional MP4.
+pub fn handle_sequence(
+    ctx: &mut CommandContext<'_>,
+    params: &Value,
+) -> Result<Value, CommandError> {
+    let started = Instant::now();
+    let eng = ctx.engine;
+
+    let scene_start = rna_i32(eng, "scene.frame_start").unwrap_or(1);
+    let scene_end = rna_i32(eng, "scene.frame_end").unwrap_or(250);
+    let frame_start = get_i32(params, "frame_start")?.unwrap_or(scene_start);
+    let frame_end = get_i32(params, "frame_end")?.unwrap_or(scene_end);
+    check_range("frame_start", frame_start, -10000, 100000)?;
+    check_range("frame_end", frame_end, -10000, 100000)?;
+    if frame_end < frame_start {
+        return Err(invalid(
+            format!(
+                "frame_end ({}) must be >= frame_start ({})",
+                frame_end, frame_start
+            ),
+            "Swap the range bounds or leave them unset to use the scene range.",
+        ));
+    }
+    let step = check_range("step", get_i32(params, "step")?.unwrap_or(1), 1, 1000)?;
+    let count = ((frame_end - frame_start) / step + 1) as usize;
+    if count == 0 {
+        return Err(invalid(
+            "The frame range selects no frames",
+            "Widen frame_start..frame_end or lower step.",
+        ));
+    }
+    if count > MAX_SEQUENCE_FRAMES {
+        return Err(invalid(
+            format!(
+                "Sequence selects {} frames, above the {} frame limit",
+                count, MAX_SEQUENCE_FRAMES
+            ),
+            "Split the shot into smaller ranges or increase step.",
+        ));
+    }
+    let frames: Vec<i32> = (0..count).map(|i| frame_start + i as i32 * step).collect();
+
+    let out_dir_raw = get_str(params, "out_dir")?.unwrap_or("");
+    if out_dir_raw.is_empty() {
+        return Err(invalid(
+            "'out_dir' is required for render.sequence",
+            "Pass e.g. {\"out_dir\": \"/tmp/shot\"} to receive frame_####.png files.",
+        ));
+    }
+    let out_dir = abs_path(out_dir_raw);
+    std::fs::create_dir_all(&out_dir).map_err(|e| {
+        io_err(
+            format!(
+                "Could not create output directory {}: {}",
+                out_dir.display(),
+                e
+            ),
+            "Check that the path is writable.",
+        )
+    })?;
+
+    let chunk_size = check_range(
+        "chunk_size",
+        get_i32(params, "chunk_size")?.unwrap_or(10),
+        1,
+        10000,
+    )? as usize;
+    let workers = check_range("workers", get_i32(params, "workers")?.unwrap_or(1), 1, 16)?;
+    let mut warnings = Vec::new();
+    if workers > 1 {
+        warnings.push(
+            "render.sequence runs inside one in-process Blender session and renders chunks \
+             serially; use pool.scale/parallel sessions for multi-worker throughput."
+                .to_string(),
+        );
+    }
+
+    let width = get_i32(params, "width")?.unwrap_or(0);
+    let height = get_i32(params, "height")?.unwrap_or(0);
+    let percentage = get_i32(params, "percentage")?.unwrap_or(0);
+    let samples = get_i32(params, "samples")?.unwrap_or(0);
+    if width != 0 {
+        check_range("width", width, 16, 16384)?;
+    }
+    if height != 0 {
+        check_range("height", height, 16, 16384)?;
+    }
+    if percentage != 0 {
+        check_range("percentage", percentage, 1, 200)?;
+    }
+    if samples != 0 {
+        check_range("samples", samples, 1, 4096)?;
+    }
+    // Sequences use the scene's own engine/samples unless an override is supplied.
+    let (engine, simplify) = choose_engine(params, None)?;
+
+    let guard = SceneFormatGuard::capture(eng);
+    set_use_file_extension(eng, true)?;
+    let pattern = out_dir.join("frame_####");
+    let mut chunks = Vec::new();
+    let mut total_frames = 0i32;
+
+    let render_result: Result<(), CommandError> = (|| {
+        for (chunk_start, chunk_end) in chunk_ranges(&frames, chunk_size) {
+            let t0 = Instant::now();
+            let res = render_anim_raw(
+                engine.as_deref(),
+                chunk_start,
+                chunk_end,
+                step,
+                width,
+                height,
+                percentage,
+                samples,
+                simplify,
+                PNG_COMPRESSION,
+                &pattern,
+            )?;
+            chunks.push(json!({
+                "start": chunk_start,
+                "end": chunk_end,
+                "frames": res.frames_rendered,
+                "ms": ms_since(t0),
+            }));
+            total_frames += res.frames_rendered;
+        }
+        Ok(())
+    })();
+    drop(guard);
+    render_result?;
+
+    let mut frame_files = Vec::with_capacity(frames.len());
+    let mut missing = Vec::new();
+    for frame in &frames {
+        let path = frame_png_path(&out_dir, *frame);
+        if !path.is_file() {
+            missing.push(path.to_string_lossy().into_owned());
+        }
+        frame_files.push(path.to_string_lossy().into_owned());
+    }
+    if !missing.is_empty() {
+        return Err(CommandError::new(
+            ErrorCode::BlenderError,
+            format!(
+                "Sequence render finished with {} missing frame file(s)",
+                missing.len()
+            ),
+        )
+        .with_hint("Check the Blender render log; a frame may have failed to write.")
+        .with_details(json!({"missing": missing, "out_dir": out_dir.to_string_lossy()})));
+    }
+
+    let video_path = match get_str(params, "encode_mp4")? {
+        None => Value::Null,
+        Some(raw) => {
+            if raw.is_empty() {
+                Value::Null
+            } else {
+                let requested = expand_tilde(raw);
+                let video = if requested.is_absolute() {
+                    requested
+                } else {
+                    out_dir.join(requested)
+                };
+                let fps = check_range(
+                    "fps",
+                    get_i32(params, "fps")?
+                        .unwrap_or_else(|| rna_i32(eng, "scene.render.fps").unwrap_or(24)),
+                    1,
+                    240,
+                )?;
+                encode_mp4(&out_dir, &frames, fps, &video)?;
+                json!(video.to_string_lossy())
+            }
+        }
+    };
+
+    Ok(json!({
+        "out_dir": out_dir.to_string_lossy(),
+        "frames_rendered": total_frames,
+        "frame_count": frames.len(),
+        "frame_files": frame_files,
+        "chunks": chunks,
+        "chunk_size": chunk_size,
+        "workers": 1,
+        "total_ms": ms_since(started),
+        "video_path": video_path,
+        "warnings": warnings,
+    }))
+}
+
+// --------------------------------------------------------------------------- //
+// Registration
+// --------------------------------------------------------------------------- //
+
+pub fn register(reg: &mut HandlerRegistry) {
+    reg.register("render.configure", handle_configure);
+    reg.register("render.preview", handle_preview);
+    reg.register("render.frame", handle_frame);
+    reg.register("render.contact_sheet", handle_contact_sheet);
+    reg.register("render.sequence", handle_sequence);
+}
+
+// --------------------------------------------------------------------------- //
+// Unit tests (pure helpers only; Blender-backed tests live in tests/rs11_render_fast.rs)
+// --------------------------------------------------------------------------- //
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn temp_dir(name: &str) -> PathBuf {
+        let dir =
+            std::env::temp_dir().join(format!("ba-rs11-unit-{}-{}", std::process::id(), name));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    #[test]
+    fn tga_24bit_bottom_up_decodes_flipped_and_converted() {
+        // 2x2, bottom-up origin (descriptor 0), BGR order.
+        let mut bytes = vec![0u8; 18];
+        bytes[2] = 2;
+        bytes[12] = 2;
+        bytes[14] = 2;
+        bytes[16] = 24;
+        bytes[17] = 0;
+        // bottom row: blue, green ; top row: red, white
+        bytes.extend_from_slice(&[255, 0, 0, 0, 255, 0]);
+        bytes.extend_from_slice(&[0, 0, 255, 255, 255, 255]);
+        let img = decode_tga(&bytes).unwrap();
+        assert_eq!((img.width, img.height), (2, 2));
+        assert_eq!(img.pixel(0, 0), [255, 0, 0, 255]);
+        assert_eq!(img.pixel(1, 0), [255, 255, 255, 255]);
+        assert_eq!(img.pixel(0, 1), [0, 0, 255, 255]);
+    }
+
+    #[test]
+    fn tga_32bit_top_down_rle() {
+        let mut bytes = vec![0u8; 18];
+        bytes[2] = 10;
+        bytes[12] = 2;
+        bytes[14] = 2;
+        bytes[16] = 32;
+        bytes[17] = 0x28; // top-down + 8 alpha bits
+        bytes.extend_from_slice(&[0x81, 0, 0, 255, 128]);
+        bytes.extend_from_slice(&[0x01, 255, 0, 0, 255, 0, 255, 0, 200]);
+        let img = decode_tga(&bytes).unwrap();
+        assert_eq!((img.width, img.height), (2, 2));
+        assert_eq!(img.pixel(0, 0), [255, 0, 0, 128]);
+        assert_eq!(img.pixel(1, 0), [255, 0, 0, 128]);
+        assert_eq!(img.pixel(0, 1), [0, 0, 255, 255]);
+        assert_eq!(img.pixel(1, 1), [0, 255, 0, 200]);
+    }
+
+    #[test]
+    fn png_encoder_is_readable_by_ba_imaging() {
+        let dir = temp_dir("png");
+        let mut img = RgbaImage::filled(7, 5, [0, 0, 0, 255]);
+        img.set_pixel(3, 2, [255, 128, 0, 255]);
+        let png = encode_png(&img, false);
+        assert_eq!(&png[..8], &[0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A]);
+        let path = dir.join("test.png");
+        std::fs::write(&path, &png).unwrap();
+        let stats = ba_imaging::compute_image_stats(&path).unwrap();
+        assert_eq!((stats.width, stats.height), (7, 5));
+        assert!(!stats.is_blank);
+        assert!(stats.mean_luma > 0.0);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn png_encoder_rgba_roundtrip() {
+        let dir = temp_dir("png_rgba");
+        let mut img = RgbaImage::filled(3, 2, [10, 20, 30, 128]);
+        img.set_pixel(1, 1, [200, 100, 50, 255]);
+        let png = encode_png(&img, true);
+        let path = dir.join("rgba.png");
+        std::fs::write(&path, &png).unwrap();
+        let stats = ba_imaging::compute_image_stats(&path).unwrap();
+        assert_eq!((stats.width, stats.height), (3, 2));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn base64_matches_known_vector() {
+        assert_eq!(base64_encode(b"Man"), "TWFu");
+        assert_eq!(base64_encode(b"Ma"), "TWE=");
+        assert_eq!(base64_encode(b"M"), "TQ==");
+        assert_eq!(base64_encode(b""), "");
+    }
+
+    #[test]
+    fn frame_sampling_is_evenly_spaced_and_deduplicated() {
+        let params = json!({"count": 4, "frame_start": 1, "frame_end": 7});
+        let frames = resolve_frames(&params, 1, 250).unwrap();
+        assert_eq!(frames, vec![1, 3, 5, 7]);
+
+        let params = json!({"count": 3, "frame_start": 1, "frame_end": 2});
+        let frames = resolve_frames(&params, 1, 250).unwrap();
+        assert_eq!(frames, vec![1, 2]);
+
+        let params = json!({"frames": [9, 3, 6]});
+        assert_eq!(resolve_frames(&params, 1, 250).unwrap(), vec![9, 3, 6]);
+
+        assert!(resolve_frames(&json!({"frame_start": 8, "frame_end": 2}), 1, 250).is_err());
+        assert!(resolve_frames(&json!({"frames": []}), 1, 250).is_err());
+    }
+
+    #[test]
+    fn tile_planning_uses_one_anim_call_for_uniform_and_gcd_lists() {
+        let uniform = plan_tiles(&[1, 3, 5, 7]);
+        assert_eq!(uniform.mode, TilePlanMode::Anim);
+        assert_eq!((uniform.start, uniform.end, uniform.step), (1, 7, 2));
+
+        let gcd_plan = plan_tiles(&[1, 2, 4]);
+        assert_eq!(gcd_plan.mode, TilePlanMode::Anim);
+        assert_eq!((gcd_plan.start, gcd_plan.end, gcd_plan.step), (1, 4, 1));
+        assert_eq!(gcd_plan.rendered, vec![1, 2, 3, 4]);
+
+        // gcd 99 makes [1, 100] a single two-frame stepped range.
+        let two = plan_tiles(&[1, 100]);
+        assert_eq!(two.mode, TilePlanMode::Anim);
+        assert_eq!((two.start, two.end, two.step), (1, 100, 99));
+
+        // gcd 1 over a wide sparse list would render 101 frames; fall back to per-frame.
+        let sparse = plan_tiles(&[1, 100, 101]);
+        assert_eq!(sparse.mode, TilePlanMode::PerFrame);
+
+        let single = plan_tiles(&[42]);
+        assert_eq!(single.mode, TilePlanMode::Anim);
+        assert_eq!((single.start, single.end), (42, 42));
+    }
+
+    #[test]
+    fn contact_sheet_layout_and_labels() {
+        let mut a = RgbaImage::filled(8, 6, [40, 50, 60, 255]);
+        a.set_pixel(0, 0, [200, 10, 10, 255]);
+        let b = RgbaImage::filled(8, 6, [70, 80, 90, 255]);
+        let sheet = compose_tiles(&[(1, a), (12, b)], 8, 6, 2, 1, 1).unwrap();
+        assert_eq!((sheet.width, sheet.height), (19, 8));
+        assert_eq!(sheet.pixel(0, 0), BORDER_COLOR);
+        assert_eq!(sheet.pixel(1, 1), [200, 10, 10, 255]);
+        assert_eq!(sheet.pixel(10, 1), [70, 80, 90, 255]);
+        let has_label = (1..9).any(|y| (1..9).any(|x| sheet.pixel(x, y) == LABEL_COLOR));
+        assert!(has_label);
+    }
+
+    #[test]
+    fn downscale_preserves_aspect_and_never_upscales() {
+        let img = RgbaImage::filled(320, 180, [1, 2, 3, 255]);
+        let small = downscale(&img, 64);
+        assert_eq!((small.width, small.height), (64, 36));
+        let same = downscale(&img, 400);
+        assert_eq!((same.width, same.height), (320, 180));
+        assert_eq!(thumb_dims(1920, 1080, 320), (320, 180));
+    }
+
+    #[test]
+    fn output_path_resolution_handles_dirs_and_extensions() {
+        let dir = Path::new("/tmp/opencode/ba-rs11-out");
+        assert_eq!(
+            resolve_output(None, "preview", 7, "PNG", dir),
+            dir.join("preview_0007.png")
+        );
+        assert_eq!(
+            resolve_output(Some("/tmp/opencode/x/"), "frame", 3, "PNG", dir),
+            PathBuf::from("/tmp/opencode/x/frame_0003.png")
+        );
+        assert_eq!(
+            resolve_output(Some("/tmp/opencode/hero"), "frame", 3, "JPEG", dir),
+            PathBuf::from("/tmp/opencode/hero.jpg")
+        );
+        assert_eq!(
+            resolve_output(Some("/tmp/opencode/hero.png"), "frame", 3, "PNG", dir),
+            PathBuf::from("/tmp/opencode/hero.png")
+        );
+    }
+
+    #[test]
+    fn preview_mode_mapping_matches_measured_fast_paths() {
+        assert_eq!(
+            mode_engine("workbench", None).unwrap(),
+            ("BLENDER_WORKBENCH".into(), 0)
+        );
+        assert_eq!(
+            mode_engine("eevee_fast", None).unwrap(),
+            ("BLENDER_EEVEE".into(), 0)
+        );
+        assert_eq!(
+            mode_engine("eevee_full", None).unwrap(),
+            ("BLENDER_EEVEE".into(), -1)
+        );
+        assert!(mode_engine("beauty", None).is_err());
+    }
+
+    #[test]
+    fn sequence_chunks_carry_range_and_step() {
+        let frames: Vec<i32> = (1..=7).step_by(2).collect();
+        assert_eq!(frames, vec![1, 3, 5, 7]);
+        assert_eq!(chunk_ranges(&frames, 3), vec![(1, 5), (7, 7)]);
+        assert_eq!(chunk_ranges(&frames, 10), vec![(1, 7)]);
+        assert_eq!(chunk_ranges(&[1], 10), vec![(1, 1)]);
+    }
+
+    fn gradient_tile(width: u32, height: u32, tint: u8) -> RgbaImage {
+        let mut img = RgbaImage::filled(width, height, [0, 0, 0, 255]);
+        for y in 0..height {
+            for x in 0..width {
+                img.set_pixel(
+                    x,
+                    y,
+                    [
+                        (x * 255 / width.max(1)) as u8,
+                        (y * 255 / height.max(1)) as u8,
+                        tint,
+                        255,
+                    ],
+                );
+            }
+        }
+        img
+    }
+
+    /// RS-11 target: six 320x180 tiles composited in under 25 ms (release build).
+    /// No Blender/GPU is involved: this exercises the exact Rust tiling path used by
+    /// render.contact_sheet and validates the produced PNG through ba-imaging.
+    #[test]
+    fn six_tile_320x180_contact_sheet_composes_fast() {
+        let tiles: Vec<(i32, RgbaImage)> = (0..6)
+            .map(|i| (1 + i * 2, gradient_tile(320, 180, (i * 40) as u8)))
+            .collect();
+        let started = Instant::now();
+        let sheet = compose_tiles(&tiles, 320, 180, 3, 2, 4).unwrap();
+        let png = encode_png(&sheet, false);
+        let elapsed_ms = started.elapsed().as_secs_f64() * 1000.0;
+
+        assert_eq!((sheet.width, sheet.height), (968, 366));
+        let dir = temp_dir("sheet_bench");
+        let path = dir.join("sheet.png");
+        std::fs::write(&path, &png).unwrap();
+        let stats = image_stats_json(&path).unwrap();
+        assert_eq!(stats["width"], 968);
+        assert_eq!(stats["height"], 366);
+        assert_eq!(stats["is_blank"], false);
+        eprintln!(
+            "RS11_BENCH contact_sheet_6x320x180 compose+encode_ms={:.2} png_bytes={}",
+            elapsed_ms,
+            png.len()
+        );
+        let budget = if cfg!(debug_assertions) { 150.0 } else { 25.0 };
+        assert!(
+            elapsed_ms < budget,
+            "6-tile 320x180 composition took {:.2} ms (budget {:.0} ms; debug={})",
+            elapsed_ms,
+            budget,
+            cfg!(debug_assertions)
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Thumbnail downscale + PNG encode + base64 (used by inline_thumbnail), no render needed.
+    #[test]
+    fn thumbnail_encoding_is_decodable_and_base64_wrapped() {
+        let img = gradient_tile(640, 360, 90);
+        let thumb = downscale(&img, 320);
+        assert_eq!((thumb.width, thumb.height), (320, 180));
+        let png = encode_png(&thumb, false);
+        let obj = thumbnail_object(&png, thumb.width, thumb.height, 320);
+        assert_eq!(obj["mime"], "image/png");
+        assert_eq!(obj["encoding"], "base64");
+        assert_eq!(obj["width"], 320);
+        let b64 = obj["base64"].as_str().unwrap();
+        assert!(
+            b64.starts_with("iVBORw0KGgo"),
+            "thumbnail is not a base64 PNG"
+        );
+
+        let dir = temp_dir("thumb");
+        let path = dir.join("thumb.png");
+        std::fs::write(&path, &png).unwrap();
+        let stats = ba_imaging::compute_image_stats(&path).unwrap();
+        assert_eq!((stats.width, stats.height), (320, 180));
+        assert!(!stats.is_blank);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// CPU-only in-process checks: parameter validation, RNA configure round-trip and the
+    /// scene-format guard. Deliberately performs NO render (the GPU is reserved for training).
+    #[test]
+    fn configuration_validation_and_format_guard_without_rendering() {
+        use crate::SessionState;
+        use ba_protocol::BaConfig;
+        use ba_spec::SpecRegistry;
+
+        let eng = BlenderEngine::init_default(false).expect("Blender CPU init failed");
+        eng.file_reset(320, 180, 4, 24).expect("file_reset failed");
+        let specs = SpecRegistry::load_all();
+        let mut state = SessionState::new("rs11-cpu-config");
+        let mut cfg = BaConfig::default();
+        let no_cmds: &[String] = &[];
+        let mut ctx = CommandContext {
+            engine: &eng,
+            state: &mut state,
+            config: &mut cfg,
+            registry: &specs,
+            registered_commands: no_cmds,
+        };
+
+        let out = handle_configure(
+            &mut ctx,
+            &json!({
+                "engine": "BLENDER_EEVEE",
+                "width": 160,
+                "height": 90,
+                "percentage": 100,
+                "samples": 2,
+                "fps": 24,
+                "frame_start": 1,
+                "frame_end": 12,
+                "frame_step": 2,
+                "file_format": "PNG",
+                "color_mode": "RGB",
+                "film_transparent": false,
+                "view_transform": "AgX",
+                "exposure": 0.0,
+                "gamma": 1.0,
+            }),
+        )
+        .expect("configure failed");
+        assert_eq!(out["engine"], "BLENDER_EEVEE");
+        assert_eq!(out["resolution"][0], 160);
+        assert_eq!(out["resolution"][1], 90);
+        assert_eq!(out["samples"], 2);
+        assert_eq!(out["frame_end"], 12);
+        assert_eq!(out["frame_step"], 2);
+        assert_eq!(out["file_format"], "PNG");
+        assert_eq!(out["color_mode"], "RGB");
+        assert_eq!(out["shader_recompile_risk"], false);
+
+        let err = handle_configure(&mut ctx, &json!({"engine": "NOT_AN_ENGINE"})).unwrap_err();
+        assert_eq!(err.code, ErrorCode::ValidationError);
+        assert!(err.fix_hint.is_some());
+        let err = handle_configure(&mut ctx, &json!({"width": 4})).unwrap_err();
+        assert_eq!(err.code, ErrorCode::ValidationError);
+        let err = handle_configure(&mut ctx, &json!({"file_format": "GIF"})).unwrap_err();
+        assert_eq!(err.code, ErrorCode::ValidationError);
+        let err = handle_configure(&mut ctx, &json!({"color_mode": "CMYK"})).unwrap_err();
+        assert_eq!(err.code, ErrorCode::ValidationError);
+
+        // The scene format guard must restore format/color-mode/extension bookkeeping.
+        assert_eq!(
+            rna_str(&eng, "scene.render.image_settings.file_format").as_deref(),
+            Some("PNG")
+        );
+        {
+            let guard = SceneFormatGuard::capture(&eng);
+            set_format(&eng, TGA_FORMAT).unwrap();
+            set_color_mode(&eng, "RGB").unwrap();
+            set_use_file_extension(&eng, false).unwrap();
+            assert_eq!(
+                rna_str(&eng, "scene.render.image_settings.file_format").as_deref(),
+                Some("TARGA_RAW")
+            );
+            assert_eq!(
+                rna_bool(&eng, "scene.render.use_file_extension"),
+                Some(false)
+            );
+            drop(guard);
+        }
+        assert_eq!(
+            rna_str(&eng, "scene.render.image_settings.file_format").as_deref(),
+            Some("PNG")
+        );
+        assert_eq!(
+            rna_str(&eng, "scene.render.image_settings.color_mode").as_deref(),
+            Some("RGB")
+        );
+        assert_eq!(
+            rna_bool(&eng, "scene.render.use_file_extension"),
+            Some(true)
+        );
+
+        // Validation rejects bad input before any render call is reached.
+        assert_eq!(
+            handle_preview(&mut ctx, &json!({"preview_mode": "cinematic"}))
+                .unwrap_err()
+                .code,
+            ErrorCode::ValidationError
+        );
+        assert_eq!(
+            handle_frame(&mut ctx, &json!({"file_format": "GIF"}))
+                .unwrap_err()
+                .code,
+            ErrorCode::ValidationError
+        );
+        assert_eq!(
+            handle_contact_sheet(&mut ctx, &json!({"tile_width": 4}))
+                .unwrap_err()
+                .code,
+            ErrorCode::ValidationError
+        );
+        assert_eq!(
+            handle_contact_sheet(&mut ctx, &json!({"frames": [1, 2], "cols": 99}))
+                .unwrap_err()
+                .code,
+            ErrorCode::ValidationError
+        );
+        assert_eq!(
+            handle_sequence(
+                &mut ctx,
+                &json!({"frame_start": 9, "frame_end": 2, "out_dir": "/tmp/opencode/never"})
+            )
+            .unwrap_err()
+            .code,
+            ErrorCode::ValidationError
+        );
+        assert_eq!(
+            handle_sequence(&mut ctx, &json!({"frame_start": 1, "frame_end": 2}))
+                .unwrap_err()
+                .code,
+            ErrorCode::ValidationError
+        );
+
+        // No render was performed: the scene's current frame and format are untouched.
+        assert_eq!(rna_i32(&eng, "scene.frame_current"), Some(1));
+        assert_eq!(
+            rna_str(&eng, "scene.render.image_settings.file_format").as_deref(),
+            Some("PNG")
+        );
+    }
+}
