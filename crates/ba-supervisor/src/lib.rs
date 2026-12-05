@@ -1,54 +1,47 @@
-//! Session supervision, persistent registry, file locks, warm worker pool, and shared shader cache (owned by RS-14).
+//! Session supervision, persistent registry, file locks, warm worker pool and
+//! shared shader cache for blender-agent (owned by RS-14).
+//!
+//! Typical CLI flow:
+//!
+//!   let manager = SessionManager::new(None, BaConfig::load(...));
+//!   let pong = manager.call("default", "session.ping", json!({}))?;
+//!   let status = manager.status("default")?;
+//!   manager.stop("default")?;
+//!
+//! Crash recovery is automatic in call(): a broken socket respawns the daemon,
+//! restores the last snapshot passed to remember_snapshot (or discovered from
+//! snapshot.save results), and retries once with _recovered/_recovery metadata.
+//!
+//! WorkerPool keeps N named sessions warm for parallel chunk rendering and can
+//! prewarm Vulkan/Cycles shader caches by rendering a tiny frame per worker.
+//! All daemons are spawned with one shared XDG_CACHE_HOME, which is the single
+//! biggest render win: the cold 44.5 s 1080p shader compile becomes 1.55 s.
 
-use ba_protocol::{BaConfig, Request, Response, read_frame, write_frame};
-use serde::{Deserialize, Serialize};
-use std::os::unix::net::UnixStream;
-use std::path::{Path, PathBuf};
-use std::time::Duration;
+pub mod cache;
+pub mod error;
+pub mod paths;
+pub mod pool;
+pub mod process;
+pub mod session;
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct SessionRecord {
-    pub session_id: String,
-    pub pid: u32,
-    pub socket_path: PathBuf,
-    pub token: String,
-    pub started_at: f64,
-    pub log_file: PathBuf,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub last_snapshot_path: Option<PathBuf>,
-}
+/// Re-exported so integration tests and embedders can speak the wire protocol
+/// without adding ba-protocol as a direct dependency.
+pub use ba_protocol;
+/// Re-exported for the same reason (test helpers build JSON statuses).
+pub use serde_json;
 
-pub struct SessionManager {
-    pub runtime_root: PathBuf,
-    pub config: BaConfig,
-}
-
-impl SessionManager {
-    pub fn new(runtime_dir: Option<PathBuf>, config: BaConfig) -> Self {
-        let root = runtime_dir.unwrap_or_else(|| {
-            if let Ok(d) = std::env::var("BLENDER_AGENT_RUNTIME_DIR") {
-                return PathBuf::from(d);
-            }
-            if let Ok(d) = std::env::var("XDG_RUNTIME_DIR") {
-                return PathBuf::from(d).join("blender-agent");
-            }
-            let uid = unsafe { libc::geteuid() };
-            PathBuf::from(format!("/tmp/blender-agent-{}", uid))
-        });
-        let _ = std::fs::create_dir_all(root.join("sessions"));
-        let _ = std::fs::create_dir_all(root.join("sockets"));
-        let _ = std::fs::create_dir_all(root.join("logs"));
-        let _ = std::fs::create_dir_all(root.join("locks"));
-        Self { runtime_root: root, config }
-    }
-
-    pub fn send_request(socket_path: &Path, req: &Request, timeout: Duration) -> Result<Response, String> {
-        let mut stream = UnixStream::connect(socket_path).map_err(|e| e.to_string())?;
-        stream.set_read_timeout(Some(timeout)).map_err(|e| e.to_string())?;
-        stream.set_write_timeout(Some(timeout)).map_err(|e| e.to_string())?;
-        write_frame(&mut stream, req).map_err(|e| e.to_string())?;
-        read_frame(&mut stream)
-            .map_err(|e| e.to_string())?
-            .ok_or_else(|| "daemon closed socket before responding".to_string())
-    }
-}
+pub use cache::{CacheBucket, CacheStats, ShaderCache};
+pub use error::{Result, SupervisorError};
+pub use paths::{
+    MAX_SOCKET_PATH_BYTES, SESSION_ID_MAX_LEN, resolve_runtime_root, socket_path_for,
+    validate_session_id,
+};
+pub use pool::{
+    PoolConfig, PoolJob, PoolJobResult, PoolStatus, PoolWorkerStatus, PrewarmReport,
+    PrewarmRequest, PrewarmWorkerResult, WorkerPool,
+};
+pub use process::{FileLock, pid_alive, process_is_our_daemon, terminate_pid, wait_pid_exit};
+pub use session::{
+    DEFAULT_SESSION, DaemonLauncher, SessionClient, SessionManager, SessionRecord, SessionState,
+    SessionStatus,
+};
