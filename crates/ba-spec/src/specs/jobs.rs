@@ -1,5 +1,230 @@
-use crate::schema::CommandSpec;
+use crate::schema::{CommandExample, CommandSpec};
+use serde_json::{Value, json};
+
+const JOB_STATUSES: [&str; 5] = ["queued", "running", "completed", "failed", "cancelled"];
+
+const JOB_REQUIRED: [&str; 12] = [
+    "job_id",
+    "command",
+    "status",
+    "priority",
+    "submitted_at",
+    "started_at",
+    "finished_at",
+    "progress",
+    "frames_done",
+    "total_frames",
+    "current_frame",
+    "stage",
+];
+
+fn job_fields() -> serde_json::Map<String, Value> {
+    match json!({
+        "job_id": {"type": "string", "minLength": 1, "description": "Opaque job id returned by the command that enqueued it."},
+        "command": {"type": "string", "description": "Command name that is running, for example render.sequence."},
+        "status": {"type": "string", "enum": JOB_STATUSES, "description": "queued -> running -> completed | failed | cancelled."},
+        "priority": {"type": "integer", "description": "Queue priority; 0 is highest. Jobs run ascending by priority, then submission order."},
+        "submitted_at": {"type": "number", "description": "Unix epoch seconds when the job was enqueued."},
+        "started_at": {"type": ["number", "null"], "description": "Unix epoch seconds when execution began, or null while queued."},
+        "finished_at": {"type": ["number", "null"], "description": "Unix epoch seconds when the job reached a terminal state, or null."},
+        "progress": {"type": "number", "minimum": 0, "maximum": 1, "description": "Fraction complete, 0..1 (frame-based for renders)."},
+        "frames_done": {"type": "integer", "minimum": 0},
+        "total_frames": {"type": "integer", "minimum": 0, "description": "0 when the job is not frame-based."},
+        "current_frame": {"type": ["integer", "null"], "description": "Frame currently rendering, or null outside a frame loop."},
+        "stage": {"type": ["string", "null"], "description": "Current stage label, for example render, bake, save, encode, done."}
+    }) {
+        Value::Object(map) => map,
+        _ => unreachable!("job_fields always builds an object"),
+    }
+}
+
+fn required_fields(extra: &[&str]) -> Vec<Value> {
+    JOB_REQUIRED
+        .iter()
+        .chain(extra.iter())
+        .map(|key| Value::String((*key).to_string()))
+        .collect()
+}
+
+fn job_summary_schema() -> Value {
+    json!({
+        "type": "object",
+        "description": "One queued/running/finished job.",
+        "properties": Value::Object(job_fields()),
+        "required": required_fields(&[])
+    })
+}
+
+fn job_error_schema() -> Value {
+    json!({
+        "type": "object",
+        "properties": {
+            "code": {"type": "string", "description": "Stable error code such as BLENDER_ERROR or TIMEOUT."},
+            "message": {"type": "string"},
+            "fix_hint": {"type": ["string", "null"], "description": "Actionable recovery hint when one is known."},
+            "details": {"type": "object", "description": "Optional structured details."}
+        },
+        "required": ["code", "message"]
+    })
+}
+
+fn job_detail_schema() -> Value {
+    let mut props = job_fields();
+    props.insert(
+        "result".into(),
+        json!({"description": "Command result on success (any JSON value); null otherwise."}),
+    );
+    props.insert(
+        "error".into(),
+        json!({"anyOf": [job_error_schema(), {"type": "null"}], "description": "Error body when status is failed or cancelled."}),
+    );
+    let required = required_fields(&["result", "error"]);
+    json!({
+        "type": "object",
+        "description": "Full job record including result or error.",
+        "properties": Value::Object(props),
+        "required": required
+    })
+}
+
+fn status_filter_schema() -> Value {
+    let statuses: Vec<Value> = JOB_STATUSES
+        .iter()
+        .map(|status| Value::String((*status).to_string()))
+        .collect();
+    json!({
+        "anyOf": [
+            {"type": "string", "enum": statuses.clone()},
+            {"type": "array", "items": {"type": "string", "enum": statuses}, "minItems": 1}
+        ],
+        "description": "Only return jobs in these states; accepts one status or a list."
+    })
+}
 
 pub fn specs() -> Vec<CommandSpec> {
-    Vec::new()
+    vec![
+        CommandSpec {
+            name: "job.list".into(),
+            category: "job".into(),
+            summary: "List background jobs with status, progress, priority, and timing.".into(),
+            description: "Returns the daemon's job queue newest-submitted first: each job's id, command, state (queued/running/completed/failed/cancelled), priority (0 highest, ties FIFO), submission/start/finish times, 0..1 progress, frame counters and stage label. Optional status filtering and a result limit keep lists small. Long renders, bakes, contact sheets and scripts run as jobs so the daemon stays responsive to other clients.".into(),
+            when_to_use: "Use to discover job ids, check what is queued or running before submitting more work, or see why a previous job ended. Use job.status for one job including its result/error; job.wait to block until it finishes; job.cancel to stop it. Use pool.status for warm worker health rather than job state.".into(),
+            side_effects: "None; read-only. Terminal jobs stay listed until the daemon restarts or its job history is trimmed.".into(),
+            cost_hint: "< 1 ms (in-memory queue snapshot).".into(),
+            params_schema: json!({
+                "type": "object",
+                "properties": {
+                    "status": status_filter_schema(),
+                    "limit": {"type": "integer", "minimum": 1, "maximum": 1000, "default": 50, "description": "Maximum jobs to return (newest first)."}
+                },
+                "additionalProperties": false
+            }),
+            result_schema: json!({
+                "type": "object",
+                "properties": {
+                    "jobs": {"type": "array", "items": job_summary_schema()},
+                    "count": {"type": "integer", "minimum": 0, "description": "Number of jobs returned (after filtering and limit)."}
+                },
+                "required": ["jobs", "count"]
+            }),
+            examples: vec![
+                CommandExample { params: json!({}), note: "List the newest 50 jobs.".into() },
+                CommandExample { params: json!({"status": "running", "limit": 10}), note: "Show only currently running jobs.".into() },
+                CommandExample { params: json!({"status": ["queued", "failed"]}), note: "Find queued work and recent failures.".into() },
+            ],
+            mutating: false,
+            returns_image: false,
+        },
+        CommandSpec {
+            name: "job.status".into(),
+            category: "job".into(),
+            summary: "Return one job's full record, including its result or error.".into(),
+            description: "Looks up a job by id and returns its state, progress, frame counters, stage, priority and timing, plus the command's result JSON when it completed or the structured error when it failed or was cancelled. Raises NOT_FOUND for an unknown job id (for example after a daemon restart).".into(),
+            when_to_use: "Use when you already know the job id and want its result/error or detailed progress. Use job.list to find ids; job.wait to block for completion and avoid polling; job.cancel to stop it.".into(),
+            side_effects: "None; read-only.".into(),
+            cost_hint: "< 1 ms.".into(),
+            params_schema: json!({
+                "type": "object",
+                "properties": {
+                    "job_id": {"type": "string", "minLength": 1, "description": "Job id to inspect."}
+                },
+                "required": ["job_id"],
+                "additionalProperties": false
+            }),
+            result_schema: job_detail_schema(),
+            examples: vec![
+                CommandExample { params: json!({"job_id": "job-0007"}), note: "Read a job's progress or final result.".into() },
+            ],
+            mutating: false,
+            returns_image: false,
+        },
+        CommandSpec {
+            name: "job.wait".into(),
+            category: "job".into(),
+            summary: "Block until a job reaches a terminal state or the timeout expires.".into(),
+            description: "Waits for a job to finish and then returns the same full record as job.status. The daemon keeps serving other clients while this connection blocks. If the job is still queued/running at timeout_s, the call returns the current record with timed_out=true and does not cancel the job; call job.wait again or job.status later. Raises NOT_FOUND for an unknown job id.".into(),
+            when_to_use: "Use instead of polling job.status after submitting a long render, bake, or script when you need the result before continuing. Use job.status for a non-blocking check; use job.cancel to stop long work. Keep timeout_s just above the expected duration and retry on timeout.".into(),
+            side_effects: "None on the job; blocks this client connection and its thread until completion or timeout. Other clients are unaffected.".into(),
+            cost_hint: "Does not consume CPU while waiting. Returns as soon as the job is terminal; worst case waits timeout_s seconds.".into(),
+            params_schema: json!({
+                "type": "object",
+                "properties": {
+                    "job_id": {"type": "string", "minLength": 1, "description": "Job id to wait for."},
+                    "timeout_s": {"type": "number", "minimum": 0, "maximum": 86400, "default": 600, "description": "Maximum seconds to wait (0 returns immediately)."}
+                },
+                "required": ["job_id"],
+                "additionalProperties": false
+            }),
+            result_schema: {
+                let mut schema = job_detail_schema();
+                if let Value::Object(map) = &mut schema {
+                    if let Some(Value::Object(props)) = map.get_mut("properties") {
+                        props.insert(
+                            "timed_out".into(),
+                            json!({"type": "boolean", "description": "True when the deadline passed before the job reached a terminal state."}),
+                        );
+                    }
+                    map.insert("required".into(), Value::Array(required_fields(&["result", "error", "timed_out"])));
+                }
+                schema
+            },
+            examples: vec![
+                CommandExample { params: json!({"job_id": "job-0007", "timeout_s": 120}), note: "Wait up to two minutes for a render job.".into() },
+                CommandExample { params: json!({"job_id": "job-0007", "timeout_s": 0}), note: "Non-blocking poll equivalent to job.status plus timed_out.".into() },
+            ],
+            mutating: false,
+            returns_image: false,
+        },
+        CommandSpec {
+            name: "job.cancel".into(),
+            category: "job".into(),
+            summary: "Request cooperative cancellation of a queued or running job.".into(),
+            description: "Marks a queued job cancelled immediately, or asks a running job to stop at the next safe point (the in-flight frame/finish callback, or Blender's render cancel for renders). Returns whether cancellation was requested and the job's current status. Terminal jobs are left untouched: cancelled=false and the existing status is returned. Cancelling never rolls back scene edits already applied by the job.".into(),
+            when_to_use: "Use to stop a long render, bake, or script that is no longer needed, or to clear queued work before a higher-priority task. Use job.wait when you want the result; job.list to find the id. For a hung daemon rather than a job, use session.shutdown.".into(),
+            side_effects: "Changes job state; a running job may still write partial output files before stopping. Does not undo scene changes the job already made. Does not kill worker daemons.".into(),
+            cost_hint: "< 1 ms to request; a running render stops within roughly one frame (~0.3-1.1 s) after the request.".into(),
+            params_schema: json!({
+                "type": "object",
+                "properties": {
+                    "job_id": {"type": "string", "minLength": 1, "description": "Job id to cancel."}
+                },
+                "required": ["job_id"],
+                "additionalProperties": false
+            }),
+            result_schema: json!({
+                "type": "object",
+                "properties": {
+                    "job_id": {"type": "string"},
+                    "cancelled": {"type": "boolean", "description": "True when cancellation was newly requested (false for already-terminal jobs)."},
+                    "status": {"type": "string", "enum": JOB_STATUSES, "description": "Job status immediately after the request."}
+                },
+                "required": ["job_id", "cancelled", "status"]
+            }),
+            examples: vec![
+                CommandExample { params: json!({"job_id": "job-0007"}), note: "Stop an unneeded render.".into() },
+            ],
+            mutating: true,
+            returns_image: false,
+        },
+    ]
 }
