@@ -21,7 +21,8 @@ pub fn help(globals: &Globals) -> i32 {
     text.push_str("  ba daemon <start|stop|status|restart|list> [NAME | --all]\n");
     text.push_str("  ba job <list|status|wait|cancel> | pool <status|scale|prewarm> | config <get|set|reset>\n");
     text.push_str("  ba mcp\n\n");
-    text.push_str("Global flags (may appear anywhere before '--'):\n");
+    text.push_str("Global flags:\n");
+    text.push_str("  (May appear anywhere on the command line before '--'.)\n");
     text.push_str(
         "  --session NAME      named session (default: $BLENDER_AGENT_SESSION or \"default\")\n",
     );
