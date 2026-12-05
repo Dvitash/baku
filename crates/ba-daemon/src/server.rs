@@ -1,0 +1,440 @@
+//! Unix-socket server: multi-client connections, auth, job control fast-path and
+//! `job.wait` progress streaming (RS-15).
+//!
+//! Each connection runs on its own thread; it can only *ask* the main-thread actor
+//! to execute Blender work. Job control (`job.list`/`job.status`/`job.wait`/`job.cancel`)
+//! is answered here directly from the thread-safe queue, so it stays responsive
+//! while a long render occupies the actor.
+
+use crate::ServerOptions;
+use crate::jobs::{JobKind, NewJob};
+use ba_commands::handlers::jobs as cmd_jobs;
+use ba_protocol::{CommandError, ErrorCode, Request, Response, read_frame, write_frame};
+use serde_json::{Value, json};
+use std::collections::BTreeMap;
+use std::io;
+use std::net::Shutdown;
+use std::os::unix::net::{UnixListener, UnixStream};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+use std::sync::mpsc::{self, RecvTimeoutError, Sender};
+use std::sync::{Arc, Mutex};
+use std::thread::{self, JoinHandle};
+use std::time::{Duration, Instant};
+
+/// Messages the main-thread actor understands.
+pub(crate) enum ActorMsg {
+    /// Run a command on the actor thread and answer on `reply`.
+    Dispatch {
+        req: Request,
+        reply: Sender<Response>,
+    },
+    /// A job was queued (or a worker woke up); re-check the queue.
+    Wake,
+}
+
+/// State shared between the accept loop, connection threads and the actor.
+pub(crate) struct Shared {
+    pub queue: Arc<crate::jobs::JobQueue>,
+    pub shutdown: AtomicBool,
+    pub connections: AtomicUsize,
+    pub last_activity: Mutex<Instant>,
+    pub streams: Mutex<BTreeMap<u64, UnixStream>>,
+    pub next_conn: AtomicU64,
+    pub session_id: String,
+}
+
+impl Shared {
+    pub fn new(session_id: String, queue: Arc<crate::jobs::JobQueue>) -> Self {
+        Self {
+            queue,
+            shutdown: AtomicBool::new(false),
+            connections: AtomicUsize::new(0),
+            last_activity: Mutex::new(Instant::now()),
+            streams: Mutex::new(BTreeMap::new()),
+            next_conn: AtomicU64::new(0),
+            session_id,
+        }
+    }
+
+    pub fn touch(&self) {
+        *self.last_activity.lock().unwrap_or_else(|e| e.into_inner()) = Instant::now();
+    }
+
+    pub fn idle_for(&self) -> Duration {
+        self.last_activity
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .elapsed()
+    }
+}
+
+fn ms(started: Instant) -> f64 {
+    started.elapsed().as_secs_f64() * 1000.0
+}
+
+fn normalized(params: &Value) -> Value {
+    if params.is_null() {
+        json!({})
+    } else {
+        params.clone()
+    }
+}
+
+fn respond(id: Option<String>, result: Result<Value, CommandError>, started: Instant) -> Response {
+    match result {
+        Ok(value) => Response::ok(id, value, ms(started)),
+        Err(error) => Response::err(id, error.to_body(), ms(started)),
+    }
+}
+
+/// Accept connections until shutdown, then join every connection thread.
+pub(crate) fn accept_loop(
+    listener: UnixListener,
+    shared: Arc<Shared>,
+    tx: Sender<ActorMsg>,
+    opts: Arc<ServerOptions>,
+) {
+    if let Err(e) = listener.set_nonblocking(true) {
+        eprintln!(
+            "[ba-daemon] warning: cannot set listener nonblocking: {}",
+            e
+        );
+    }
+    let mut handles: Vec<JoinHandle<()>> = Vec::new();
+    while !shared.shutdown.load(Ordering::SeqCst) {
+        match listener.accept() {
+            Ok((stream, _addr)) => {
+                handles.retain(|handle| !handle.is_finished());
+                let shared = Arc::clone(&shared);
+                let tx = tx.clone();
+                let opts = Arc::clone(&opts);
+                handles.push(thread::spawn(move || {
+                    connection_loop(stream, shared, tx, opts)
+                }));
+            }
+            Err(ref e) if e.kind() == io::ErrorKind::WouldBlock => {
+                thread::sleep(Duration::from_millis(15));
+            }
+            Err(_) => thread::sleep(Duration::from_millis(25)),
+        }
+    }
+    for handle in handles {
+        let _ = handle.join();
+    }
+}
+
+fn connection_loop(
+    mut writer: UnixStream,
+    shared: Arc<Shared>,
+    tx: Sender<ActorMsg>,
+    opts: Arc<ServerOptions>,
+) {
+    shared.connections.fetch_add(1, Ordering::SeqCst);
+    shared.touch();
+    let _ = writer.set_write_timeout(Some(Duration::from_secs(30)));
+
+    let mut reader = match writer.try_clone() {
+        Ok(reader) => reader,
+        Err(_) => {
+            shared.connections.fetch_sub(1, Ordering::SeqCst);
+            return;
+        }
+    };
+    let conn_id = shared.next_conn.fetch_add(1, Ordering::SeqCst);
+    if let Ok(registry_clone) = writer.try_clone() {
+        shared
+            .streams
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert(conn_id, registry_clone);
+    }
+
+    while !shared.shutdown.load(Ordering::SeqCst) {
+        let req: Request = match read_frame(&mut reader) {
+            Ok(Some(req)) => req,
+            Ok(None) => break,
+            Err(_) => break,
+        };
+        shared.touch();
+        let started = Instant::now();
+        let request_id = req.id.clone();
+
+        if let Some(expected) = opts.token.as_deref() {
+            if req.token.as_deref() != Some(expected) {
+                let error = CommandError::new(
+                    ErrorCode::AuthError,
+                    "Invalid or missing session token",
+                )
+                .with_hint(
+                    "Pass the token the daemon was started with (--token or BLENDER_AGENT_TOKEN).",
+                );
+                let resp = Response::err(request_id.clone(), error.to_body(), ms(started));
+                if write_frame(&mut writer, &resp).is_err() {
+                    break;
+                }
+                continue;
+            }
+        }
+
+        if req.cmd == "job.wait" {
+            if handle_job_wait(&mut writer, &req, started).is_err() {
+                break;
+            }
+            continue;
+        }
+
+        if req.cmd.starts_with("job.") {
+            let resp = job_control(&req, started);
+            if write_frame(&mut writer, &resp).is_err() {
+                break;
+            }
+            continue;
+        }
+
+        let (job_options, cleaned_params) = cmd_jobs::extract_job_options(&req.params);
+        if job_options.background {
+            let resp = submit_job(&shared, &tx, &req, &job_options, cleaned_params, started);
+            if write_frame(&mut writer, &resp).is_err() {
+                break;
+            }
+            continue;
+        }
+
+        let (reply_tx, reply_rx) = mpsc::channel();
+        if tx
+            .send(ActorMsg::Dispatch {
+                req,
+                reply: reply_tx,
+            })
+            .is_err()
+        {
+            let error = CommandError::new(ErrorCode::InternalError, "daemon actor is not running");
+            let resp = Response::err(request_id, error.to_body(), ms(started));
+            let _ = write_frame(&mut writer, &resp);
+            break;
+        }
+        match reply_rx.recv() {
+            Ok(resp) => {
+                if write_frame(&mut writer, &resp).is_err() {
+                    break;
+                }
+            }
+            Err(_) => {
+                let error = CommandError::new(
+                    ErrorCode::InternalError,
+                    "daemon actor stopped before replying",
+                )
+                .with_hint(
+                    "The session may have shut down; start it again with 'ba daemon start'.",
+                );
+                let resp = Response::err(request_id, error.to_body(), ms(started));
+                let _ = write_frame(&mut writer, &resp);
+                break;
+            }
+        }
+    }
+
+    shared
+        .streams
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .remove(&conn_id);
+    shared.connections.fetch_sub(1, Ordering::SeqCst);
+    shared.touch();
+}
+
+fn job_control(req: &Request, started: Instant) -> Response {
+    let params = normalized(&req.params);
+    let result = match req.cmd.as_str() {
+        "job.list" => cmd_jobs::list_jobs(&params),
+        "job.status" => cmd_jobs::status_job(&params),
+        "job.cancel" => cmd_jobs::cancel_job(&params),
+        "job.wait" => cmd_jobs::wait_job(&params, cmd_jobs::DEFAULT_WAIT_MS),
+        other => Err(CommandError::new(
+            ErrorCode::UnknownCommand,
+            format!("Unknown job command '{}'", other),
+        )
+        .with_hint("Available job commands: job.list, job.status, job.wait, job.cancel.")),
+    };
+    respond(req.id.clone(), result, started)
+}
+
+/// Submit a background job from any command's params.
+fn submit_job(
+    shared: &Shared,
+    tx: &Sender<ActorMsg>,
+    req: &Request,
+    options: &cmd_jobs::JobOptions,
+    params: Value,
+    started: Instant,
+) -> Response {
+    let (priority, priority_label) = match cmd_jobs::parse_priority(options.priority.as_ref()) {
+        Ok(parsed) => parsed,
+        Err(error) => return Response::err(req.id.clone(), error.to_body(), ms(started)),
+    };
+    let cmd = req.cmd.clone();
+    let kind = match cmd.as_str() {
+        "pool.prewarm" => JobKind::Prewarm,
+        "daemon.selftest" => {
+            let steps = params
+                .get("steps")
+                .and_then(|v| v.as_i64())
+                .unwrap_or(20)
+                .clamp(1, 5000) as i32;
+            let step_ms = params
+                .get("step_ms")
+                .and_then(|v| v.as_u64())
+                .unwrap_or(25)
+                .min(2000);
+            JobKind::SelfTest { steps, step_ms }
+        }
+        _ => JobKind::Command,
+    };
+    let total_frames = match &kind {
+        JobKind::Prewarm => params.get("frames").and_then(|v| v.as_i64()).unwrap_or(2) as i32,
+        JobKind::SelfTest { steps, .. } => *steps,
+        JobKind::Command => 0,
+    };
+    let record = shared.queue.submit(NewJob {
+        cmd: cmd.clone(),
+        name: options.name.clone(),
+        params,
+        kind,
+        priority,
+        priority_label: priority_label.clone(),
+        session_id: shared.session_id.clone(),
+        total_frames,
+    });
+    shared.touch();
+    let wake_failed = tx.send(ActorMsg::Wake).is_err();
+    if wake_failed {
+        return Response::err(
+            req.id.clone(),
+            CommandError::new(
+                ErrorCode::InternalError,
+                "daemon actor is not running; job was queued but cannot start",
+            )
+            .with_details(json!({"job_id": record.id}))
+            .to_body(),
+            ms(started),
+        );
+    }
+    Response::ok(
+        req.id.clone(),
+        json!({
+            "accepted": true,
+            "background": true,
+            "job_id": record.id,
+            "cmd": record.cmd,
+            "state": record.state.as_str(),
+            "priority": priority,
+            "priority_label": priority_label,
+            "hint": "Poll with job.status, or call job.wait with stream_progress: true for per-frame ProgressEvent frames followed by the final response.",
+        }),
+        ms(started),
+    )
+}
+
+/// `job.wait`: optionally stream ProgressEvent frames, then the final response.
+fn handle_job_wait(stream: &mut UnixStream, req: &Request, started: Instant) -> io::Result<()> {
+    let params = normalized(&req.params);
+    let job_id = match cmd_jobs::job_id_param(&params) {
+        Ok(job_id) => job_id,
+        Err(error) => {
+            return write_frame(
+                stream,
+                &Response::err(req.id.clone(), error.to_body(), ms(started)),
+            );
+        }
+    };
+    let timeout = cmd_jobs::wait_timeout_from_params(&params, cmd_jobs::DEFAULT_WAIT_MS);
+    let stream_progress = params
+        .get("stream_progress")
+        .or_else(|| params.get("progress"))
+        .and_then(|v| v.as_bool())
+        .unwrap_or(false);
+    let Some(backend) = cmd_jobs::backend() else {
+        let error = CommandError::new(ErrorCode::NotFound, "No job backend is running")
+            .with_hint("Jobs only exist inside ba-daemon.");
+        return write_frame(
+            stream,
+            &Response::err(req.id.clone(), error.to_body(), ms(started)),
+        );
+    };
+    if let Err(error) = backend.status(&job_id) {
+        return write_frame(
+            stream,
+            &Response::err(req.id.clone(), error.to_body(), ms(started)),
+        );
+    }
+    if !stream_progress {
+        let result = backend.wait(&job_id, timeout);
+        return write_frame(stream, &respond(req.id.clone(), result, started));
+    }
+
+    let Some((backlog, rx)) = backend.subscribe(&job_id) else {
+        let result = backend.wait(&job_id, timeout);
+        return write_frame(stream, &respond(req.id.clone(), result, started));
+    };
+    for event in backlog {
+        write_frame(stream, &event)?;
+    }
+    let deadline = Instant::now()
+        .checked_add(timeout)
+        .unwrap_or_else(|| Instant::now() + Duration::from_secs(3600));
+    let mut timed_out = false;
+    loop {
+        let state = backend.status(&job_id).ok().and_then(|view| {
+            view.get("state")
+                .and_then(|s| s.as_str())
+                .map(str::to_string)
+        });
+        if state
+            .as_deref()
+            .map(cmd_jobs::is_terminal_state)
+            .unwrap_or(true)
+        {
+            break;
+        }
+        let now = Instant::now();
+        if now >= deadline {
+            timed_out = true;
+            break;
+        }
+        match rx.recv_timeout(
+            deadline
+                .saturating_duration_since(now)
+                .min(Duration::from_millis(100)),
+        ) {
+            Ok(event) => {
+                write_frame(stream, &event)?;
+            }
+            Err(RecvTimeoutError::Timeout) => {}
+            Err(RecvTimeoutError::Disconnected) => break,
+        }
+    }
+    while let Ok(event) = rx.try_recv() {
+        write_frame(stream, &event)?;
+    }
+    let mut view = backend
+        .status(&job_id)
+        .unwrap_or_else(|_| json!({"job_id": job_id.clone()}));
+    if timed_out {
+        if let Some(object) = view.as_object_mut() {
+            object.insert("timed_out".to_string(), json!(true));
+            object.insert(
+                "hint".to_string(),
+                json!("Job still running; call job.wait again or poll job.status."),
+            );
+        }
+    }
+    write_frame(stream, &Response::ok(req.id.clone(), view, ms(started)))
+}
+
+/// Force every client stream closed so reader threads unblock during shutdown.
+pub(crate) fn shutdown_streams(shared: &Shared) {
+    let streams = shared.streams.lock().unwrap_or_else(|e| e.into_inner());
+    for stream in streams.values() {
+        let _ = stream.shutdown(Shutdown::Both);
+    }
+}

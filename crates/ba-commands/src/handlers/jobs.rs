@@ -1,3 +1,663 @@
-use crate::HandlerRegistry;
+//! Job control plane shared by the daemon and in-process callers (RS-15).
+//!
+//! Long-running Blender work (animation renders, bakes, agent scripts) is executed
+//! by the `ba-daemon` main-thread actor, which owns the only Blender context in the
+//! process. This module is the process-wide bridge to that actor:
+//!
+//! * the daemon installs a [`JobBackend`] implementation (backed by its priority
+//!   queue) at startup via [`install_backend`];
+//! * `job.list`, `job.status`, `job.wait` and `job.cancel` handlers read through
+//!   that backend, so they stay responsive while a render is in flight;
+//! * async jobs get live per-frame `ProgressEvent`s and cooperative cancellation
+//!   through a thread-local [`JobScope`] that the daemon installs around the job's
+//!   command execution.
+//!
+//! Command handlers that do long work should call [`render_progress_cb`] (pass it
+//! straight to `BlenderEngine::render_anim`) and poll [`is_cancelled`] at natural
+//! checkpoints. Jobs that emit no progress events still report queued / running /
+//! succeeded|failed|cancelled transitions.
 
-pub fn register(_reg: &mut HandlerRegistry) {}
+use crate::{CommandContext, HandlerRegistry};
+use ba_protocol::{CommandError, ErrorCode, ProgressEvent};
+use blender_sys::BaProgressCb;
+use serde_json::{Map, Value, json};
+use std::cell::RefCell;
+use std::ffi::c_void;
+use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU32, Ordering};
+use std::sync::mpsc::Receiver;
+use std::sync::{Arc, Mutex, RwLock};
+use std::time::Duration;
+
+/// Default `job.wait` timeout when the caller does not pass one.
+pub const DEFAULT_WAIT_MS: u64 = 60_000;
+/// Hard cap on `job.wait` (one hour) so a request can never pin a socket forever.
+pub const MAX_WAIT_MS: u64 = 3_600_000;
+
+/// Filtering for `job.list`.
+#[derive(Debug, Clone, Default)]
+pub struct JobFilter {
+    pub state: Option<String>,
+    pub cmd: Option<String>,
+    pub limit: Option<usize>,
+}
+
+impl JobFilter {
+    pub fn from_params(params: &Value) -> Self {
+        let state = params
+            .get("state")
+            .and_then(|v| v.as_str())
+            .map(|s| s.trim().to_ascii_lowercase())
+            .filter(|s| !s.is_empty() && s != "all" && s != "any");
+        let cmd = params
+            .get("cmd")
+            .and_then(|v| v.as_str())
+            .map(str::to_string)
+            .filter(|s| !s.is_empty());
+        let limit = params
+            .get("limit")
+            .and_then(|v| v.as_u64())
+            .map(|n| (n as usize).min(1000));
+        Self { state, cmd, limit }
+    }
+}
+
+/// Thread-safe read/cancel side of the daemon's job queue.
+///
+/// The daemon installs exactly one backend per process; without one (plain
+/// in-process library use) `job.*` degrades to an empty list / NOT_FOUND with a
+/// hint instead of panicking.
+pub trait JobBackend: Send + Sync {
+    fn list(&self, filter: &JobFilter) -> Result<Value, CommandError>;
+    fn status(&self, job_id: &str) -> Result<Value, CommandError>;
+    fn wait(&self, job_id: &str, timeout: Duration) -> Result<Value, CommandError>;
+    fn cancel(&self, job_id: &str) -> Result<Value, CommandError>;
+
+    /// Live progress subscription used by `job.wait` streaming. Returns the
+    /// events already recorded for the job plus a receiver for new ones.
+    fn subscribe(&self, _job_id: &str) -> Option<(Vec<ProgressEvent>, Receiver<ProgressEvent>)> {
+        None
+    }
+}
+
+static BACKEND: RwLock<Option<Arc<dyn JobBackend>>> = RwLock::new(None);
+
+/// Install (or replace) the process-wide job backend. Called by `ba-daemon`.
+pub fn install_backend(backend: Arc<dyn JobBackend>) {
+    *BACKEND.write().unwrap_or_else(|e| e.into_inner()) = Some(backend);
+}
+
+/// The currently installed backend, if any.
+pub fn backend() -> Option<Arc<dyn JobBackend>> {
+    BACKEND
+        .read()
+        .unwrap_or_else(|e| e.into_inner())
+        .as_ref()
+        .map(Arc::clone)
+}
+
+/// Normalise a job state string; `done`/`error` are accepted as agent-friendly
+/// aliases for `succeeded`/`failed`.
+pub fn normalize_state(state: &str) -> String {
+    match state.trim().to_ascii_lowercase().as_str() {
+        "done" | "complete" | "completed" | "ok" | "success" | "succeeded" => "succeeded".into(),
+        "error" | "errored" | "failed" | "failure" => "failed".into(),
+        other => other.to_string(),
+    }
+}
+
+/// True for the three terminal job states.
+pub fn is_terminal_state(state: &str) -> bool {
+    matches!(state, "succeeded" | "failed" | "cancelled")
+}
+
+/// Extract and validate the `job_id` parameter (also accepts `id`).
+pub fn job_id_param(params: &Value) -> Result<String, CommandError> {
+    let id = params
+        .get("job_id")
+        .or_else(|| params.get("id"))
+        .and_then(|v| v.as_str())
+        .unwrap_or("")
+        .trim();
+    if id.is_empty() {
+        return Err(
+            CommandError::new(ErrorCode::ValidationError, "job.job_id is required").with_hint(
+                "Use the job_id returned when the background job was submitted (see job.list).",
+            ),
+        );
+    }
+    Ok(id.to_string())
+}
+
+/// `job.wait` timeout in milliseconds, clamped to a sane range.
+pub fn wait_timeout_from_params(params: &Value, default_ms: u64) -> Duration {
+    let ms = params
+        .get("timeout_ms")
+        .and_then(|v| v.as_u64())
+        .unwrap_or(default_ms)
+        .min(MAX_WAIT_MS);
+    Duration::from_millis(ms)
+}
+
+fn no_backend_error(job_id: &str) -> CommandError {
+    CommandError::new(
+        ErrorCode::NotFound,
+        format!("Job '{}' does not exist in this process", job_id),
+    )
+    .with_hint("Background jobs live inside ba-daemon: start one with 'ba daemon start', submit with \"background\": true, then use 'ba job list'.")
+}
+
+/// `job.list` implementation (backend-agnostic).
+pub fn list_jobs(params: &Value) -> Result<Value, CommandError> {
+    match backend() {
+        Some(b) => b.list(&JobFilter::from_params(params)),
+        None => Ok(json!({
+            "jobs": [],
+            "count": 0,
+            "backend": "none",
+            "hint": "No ba-daemon job backend is active in this process; background jobs require a running ba-daemon.",
+        })),
+    }
+}
+
+/// `job.status` implementation.
+pub fn status_job(params: &Value) -> Result<Value, CommandError> {
+    let id = job_id_param(params)?;
+    match backend() {
+        Some(b) => b.status(&id),
+        None => Err(no_backend_error(&id)),
+    }
+}
+
+/// `job.wait` implementation (blocking poll; the daemon streams progress instead).
+pub fn wait_job(params: &Value, default_timeout_ms: u64) -> Result<Value, CommandError> {
+    let id = job_id_param(params)?;
+    let timeout = wait_timeout_from_params(params, default_timeout_ms);
+    match backend() {
+        Some(b) => b.wait(&id, timeout),
+        None => Err(no_backend_error(&id)),
+    }
+}
+
+/// `job.cancel` implementation. Cancelling a finished job is a no-op success.
+pub fn cancel_job(params: &Value) -> Result<Value, CommandError> {
+    let id = job_id_param(params)?;
+    match backend() {
+        Some(b) => b.cancel(&id),
+        None => Err(no_backend_error(&id)),
+    }
+}
+
+/// Priority as a numeric rank plus its agent-facing label.
+///
+/// Higher runs first. Labels: `critical` 20, `high` 10, `normal` 5, `low` 0.
+/// Integers are clamped to -100..=100 so a caller can express relative ordering.
+pub fn parse_priority(value: Option<&Value>) -> Result<(i32, String), CommandError> {
+    let Some(v) = value else {
+        return Ok((5, "normal".to_string()));
+    };
+    if let Some(n) = v.as_i64() {
+        let rank = n.clamp(-100, 100) as i32;
+        return Ok((rank, priority_label(rank).to_string()));
+    }
+    let label = v.as_str().unwrap_or("").trim().to_ascii_lowercase();
+    let rank = match label.as_str() {
+        "critical" | "urgent" | "now" => 20,
+        "high" | "interactive" => 10,
+        "normal" | "default" | "" => 5,
+        "low" | "batch" | "background" | "idle" => 0,
+        other => {
+            if let Ok(n) = other.parse::<i64>() {
+                let rank = n.clamp(-100, 100) as i32;
+                return Ok((rank, priority_label(rank).to_string()));
+            }
+            return Err(CommandError::new(
+                ErrorCode::ValidationError,
+                format!("Unknown job priority '{}'", other),
+            )
+            .with_hint(
+                "Use \"critical\", \"high\", \"normal\", \"low\" or an integer -100..=100.",
+            ));
+        }
+    };
+    Ok((rank, priority_label(rank).to_string()))
+}
+
+fn priority_label(rank: i32) -> &'static str {
+    match rank {
+        r if r >= 15 => "critical",
+        r if r >= 8 => "high",
+        r if r >= 3 => "normal",
+        _ => "low",
+    }
+}
+
+/// Job-control keys an agent may add to any command's params to run it in the
+/// background. They are stripped before the command's own handler sees them.
+#[derive(Debug, Clone, Default)]
+pub struct JobOptions {
+    pub background: bool,
+    pub priority: Option<Value>,
+    pub name: Option<String>,
+}
+
+/// Split job-control keys out of a command's params.
+///
+/// Recognised forms (all optional):
+///
+/// ```json
+/// {"background": true, "priority": "high", "job": {"name": "shot03", "priority": 10}}
+/// ```
+///
+/// The returned params never contain the control keys when a job is created, so
+/// command schemas (which reject unknown fields) keep validating.
+pub fn extract_job_options(params: &Value) -> (JobOptions, Value) {
+    let Some(obj) = params.as_object() else {
+        return (JobOptions::default(), params.clone());
+    };
+    let job_obj = obj.get("job").and_then(|v| v.as_object());
+    let background = obj
+        .get("background")
+        .and_then(|v| v.as_bool())
+        .unwrap_or(false)
+        || obj.get("async").and_then(|v| v.as_bool()).unwrap_or(false)
+        || job_obj
+            .and_then(|j| j.get("background"))
+            .and_then(|v| v.as_bool())
+            .unwrap_or(false);
+    let priority = job_obj
+        .and_then(|j| j.get("priority"))
+        .or_else(|| obj.get("priority"))
+        .cloned();
+    let name = job_obj
+        .and_then(|j| j.get("name"))
+        .or_else(|| obj.get("job_name"))
+        .and_then(|v| v.as_str())
+        .map(str::to_string);
+
+    let opts = JobOptions {
+        background,
+        priority,
+        name,
+    };
+    if !background {
+        return (opts, params.clone());
+    }
+    let mut stripped: Map<String, Value> = obj.clone();
+    for key in ["background", "async", "priority", "job", "job_name"] {
+        stripped.remove(key);
+    }
+    (opts, Value::Object(stripped))
+}
+
+/// Validate control-plane params against the command's spec when one is
+/// registered (the daemon answers `config.*`/`pool.*` without going through
+/// `HandlerRegistry::dispatch`, so it calls this first).
+pub fn validate_control(
+    ctx: &CommandContext<'_>,
+    cmd: &str,
+    params: &Value,
+) -> Option<CommandError> {
+    let spec = ctx.registry.get(cmd)?;
+    let errs = ba_spec::validate_params(params, &spec.params_schema);
+    if errs.is_empty() {
+        return None;
+    }
+    Some(
+        CommandError::new(
+            ErrorCode::ValidationError,
+            format!("Invalid parameters for '{}': {}", cmd, errs.join("; ")),
+        )
+        .with_hint(format!(
+            "Run 'ba describe {}' for the accepted fields.",
+            cmd
+        )),
+    )
+}
+
+// ---------------------------------------------------------------------------
+// Job scope: progress + cancellation context installed around a running job
+// ---------------------------------------------------------------------------
+
+/// Per-job context visible to the handler running inside a background job.
+pub struct JobScope {
+    pub job_id: String,
+    pub cancel: Arc<AtomicBool>,
+    emit: Arc<dyn Fn(ProgressEvent) + Send + Sync>,
+    frames_done: AtomicI32,
+    total_frames: AtomicI32,
+    last_frame: AtomicI32,
+    progress_pct: AtomicU32,
+    stage: Mutex<String>,
+}
+
+impl JobScope {
+    pub fn new(
+        job_id: impl Into<String>,
+        cancel: Arc<AtomicBool>,
+        emit: impl Fn(ProgressEvent) + Send + Sync + 'static,
+    ) -> Self {
+        Self {
+            job_id: job_id.into(),
+            cancel,
+            emit: Arc::new(emit),
+            frames_done: AtomicI32::new(0),
+            total_frames: AtomicI32::new(0),
+            last_frame: AtomicI32::new(0),
+            progress_pct: AtomicU32::new(0),
+            stage: Mutex::new("running".to_string()),
+        }
+    }
+
+    pub fn with_total_frames(self, total: i32) -> Self {
+        self.total_frames.store(total.max(0), Ordering::Relaxed);
+        self
+    }
+
+    pub fn set_total_frames(&self, total: i32) {
+        self.total_frames.store(total.max(0), Ordering::Relaxed);
+    }
+
+    pub fn cancel_flag(&self) -> bool {
+        self.cancel.load(Ordering::Relaxed)
+    }
+
+    /// Record one rendered frame and publish it.
+    pub fn record_frame(&self, frame: i32, frames_done: i32, total_frames: i32, progress: f32) {
+        self.last_frame.store(frame, Ordering::Relaxed);
+        self.record_progress(frames_done, total_frames, progress, "render");
+    }
+
+    /// Record arbitrary unit-of-work progress (render frames, bake steps, ...).
+    ///
+    /// `frames_done`/`total_frames` are reused as a generic done/total counter so
+    /// non-render jobs (bakes, scripts, diagnostics) publish the same event shape.
+    pub fn record_progress(&self, done: i32, total: i32, progress: f32, stage: &str) {
+        self.frames_done.store(done.max(0), Ordering::Relaxed);
+        if total > 0 {
+            self.total_frames.store(total, Ordering::Relaxed);
+        }
+        self.progress_pct.store(
+            (progress.clamp(0.0, 1.0) * 10_000.0) as u32,
+            Ordering::Relaxed,
+        );
+        self.emit_now(stage);
+    }
+
+    /// Publish a coarse lifecycle stage (`running`, `warming`, `cancelling`, ...).
+    pub fn emit_stage(&self, stage: &str) {
+        *self.stage.lock().unwrap_or_else(|e| e.into_inner()) = stage.to_string();
+        self.emit_now(stage);
+    }
+
+    pub fn progress(&self) -> f32 {
+        self.progress_pct.load(Ordering::Relaxed) as f32 / 10_000.0
+    }
+
+    fn emit_now(&self, stage: &str) {
+        let event = ProgressEvent {
+            job_id: self.job_id.clone(),
+            frame: self.last_frame.load(Ordering::Relaxed),
+            frames_done: self.frames_done.load(Ordering::Relaxed),
+            total_frames: self.total_frames.load(Ordering::Relaxed),
+            progress: self.progress(),
+            stage: stage.to_string(),
+        };
+        (self.emit)(event);
+    }
+}
+
+thread_local! {
+    static SCOPES: RefCell<Vec<Arc<JobScope>>> = const { RefCell::new(Vec::new()) };
+}
+
+struct ScopePop;
+
+impl Drop for ScopePop {
+    fn drop(&mut self) {
+        SCOPES.with(|s| {
+            s.borrow_mut().pop();
+        });
+    }
+}
+
+/// Run `f` with `scope` installed as the active job context on this thread.
+///
+/// The scope is popped even if `f` panics, so a failed job cannot leak progress
+/// events into the next one.
+pub fn with_job_scope<T>(scope: Arc<JobScope>, f: impl FnOnce() -> T) -> T {
+    SCOPES.with(|s| s.borrow_mut().push(scope));
+    let _pop = ScopePop;
+    f()
+}
+
+/// The active job scope, if this thread is currently executing a job.
+pub fn current_scope() -> Option<Arc<JobScope>> {
+    SCOPES.with(|s| s.borrow().last().cloned())
+}
+
+/// Id of the job running on this thread, if any.
+pub fn current_job_id() -> Option<String> {
+    current_scope().map(|s| s.job_id.clone())
+}
+
+/// True once the client asked to cancel the currently running job.
+pub fn is_cancelled() -> bool {
+    current_scope().map(|s| s.cancel_flag()).unwrap_or(false)
+}
+
+/// Publish an extra lifecycle stage for the current job (no-op outside a job).
+pub fn stage(name: &str) {
+    if let Some(scope) = current_scope() {
+        scope.emit_stage(name);
+    }
+}
+
+static ENGINE_READY: AtomicBool = AtomicBool::new(false);
+
+/// The daemon flips this on after `ba_init` and off just before `ba_shutdown`, so
+/// cancel requests that arrive after shutdown never poke Blender globals.
+pub fn set_engine_ready(ready: bool) {
+    ENGINE_READY.store(ready, Ordering::SeqCst);
+}
+
+pub fn engine_ready() -> bool {
+    ENGINE_READY.load(Ordering::SeqCst)
+}
+
+/// Ask Blender's render loop to stop at its next break check (safe to call from a
+/// cancelling client thread; every render resets the flag when it starts).
+pub fn render_cancel_if_ready() {
+    if engine_ready() {
+        blender_sys::BlenderEngine::render_cancel();
+    }
+}
+
+/// Progress callback for `BlenderEngine::render_anim`: forwards each written frame
+/// to the active job, and re-arms cancellation from the render thread.
+///
+/// Returns `None` outside a background job so Blender installs no callback at all.
+pub fn render_progress_cb() -> BaProgressCb {
+    if current_scope().is_some() {
+        Some(on_render_frame)
+    } else {
+        None
+    }
+}
+
+unsafe extern "C" fn on_render_frame(
+    frame: i32,
+    frames_done: i32,
+    total_frames: i32,
+    progress: f32,
+    _user_data: *mut c_void,
+) {
+    if let Some(scope) = current_scope() {
+        scope.record_frame(frame, frames_done, total_frames, progress);
+        if scope.cancel_flag() {
+            render_cancel_if_ready();
+            scope.emit_stage("cancelling");
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Handlers
+// ---------------------------------------------------------------------------
+
+fn handle_list(_ctx: &mut CommandContext<'_>, params: &Value) -> Result<Value, CommandError> {
+    list_jobs(params)
+}
+
+fn handle_status(_ctx: &mut CommandContext<'_>, params: &Value) -> Result<Value, CommandError> {
+    status_job(params)
+}
+
+fn handle_wait(ctx: &mut CommandContext<'_>, params: &Value) -> Result<Value, CommandError> {
+    wait_job(params, ctx.config.default_timeout_ms)
+}
+
+fn handle_cancel(_ctx: &mut CommandContext<'_>, params: &Value) -> Result<Value, CommandError> {
+    cancel_job(params)
+}
+
+pub fn register(reg: &mut HandlerRegistry) {
+    reg.register("job.list", handle_list);
+    reg.register("job.status", handle_status);
+    reg.register("job.wait", handle_wait);
+    reg.register("job.cancel", handle_cancel);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn priority_parses_labels_and_integers() {
+        assert_eq!(
+            parse_priority(Some(&json!("high"))).unwrap(),
+            (10, "high".into())
+        );
+        assert_eq!(
+            parse_priority(Some(&json!("URGENT"))).unwrap(),
+            (20, "critical".into())
+        );
+        assert_eq!(
+            parse_priority(Some(&json!("batch"))).unwrap(),
+            (0, "low".into())
+        );
+        assert_eq!(
+            parse_priority(Some(&json!(7))).unwrap(),
+            (7, "normal".into())
+        );
+        assert_eq!(
+            parse_priority(Some(&json!(-400))).unwrap(),
+            (-100, "low".into())
+        );
+        assert_eq!(parse_priority(None).unwrap(), (5, "normal".into()));
+        assert_eq!(parse_priority(Some(&json!("7"))).unwrap().0, 7);
+        assert!(parse_priority(Some(&json!("sideways"))).is_err());
+    }
+
+    #[test]
+    fn job_options_are_split_and_stripped() {
+        let (opts, cleaned) = extract_job_options(&json!({
+            "frames": [1, 4],
+            "background": true,
+            "priority": "high",
+            "job": {"name": "shot03"}
+        }));
+        assert!(opts.background);
+        assert_eq!(opts.priority, Some(json!("high")));
+        assert_eq!(opts.name.as_deref(), Some("shot03"));
+        assert_eq!(cleaned, json!({"frames": [1, 4]}));
+
+        let (opts, cleaned) = extract_job_options(&json!({"priority": "low", "x": 1}));
+        assert!(!opts.background);
+        // A bare priority on a synchronous command is not job control: untouched.
+        assert_eq!(cleaned, json!({"priority": "low", "x": 1}));
+
+        let (opts, _) = extract_job_options(&json!({"job": {"background": true, "priority": 1}}));
+        assert!(opts.background);
+        assert_eq!(opts.priority, Some(json!(1)));
+    }
+
+    #[test]
+    fn job_scope_publishes_frames_and_cancellation() {
+        let events = Arc::new(Mutex::new(Vec::new()));
+        let sink = Arc::clone(&events);
+        let scope = Arc::new(JobScope::new(
+            "job-000001",
+            Arc::new(AtomicBool::new(false)),
+            move |ev| sink.lock().unwrap().push(ev),
+        ));
+        with_job_scope(Arc::clone(&scope), || {
+            assert_eq!(current_job_id().as_deref(), Some("job-000001"));
+            let cb = render_progress_cb().expect("callback inside a job");
+            unsafe { cb(7, 3, 8, 3.0 / 8.0, std::ptr::null_mut()) };
+            assert!(!is_cancelled());
+            scope.cancel.store(true, Ordering::Relaxed);
+            unsafe { cb(8, 4, 8, 0.5, std::ptr::null_mut()) };
+            assert!(is_cancelled());
+        });
+        assert!(current_scope().is_none());
+        assert!(render_progress_cb().is_none());
+
+        let events = events.lock().unwrap();
+        assert_eq!(events.len(), 3, "one render event per frame + cancelling");
+        assert_eq!(events[0].job_id, "job-000001");
+        assert_eq!(events[0].frame, 7);
+        assert_eq!(events[0].frames_done, 3);
+        assert_eq!(events[0].total_frames, 8);
+        assert!((events[0].progress - 0.375).abs() < 1e-4);
+        assert_eq!(events[1].stage, "render");
+        assert_eq!(events[2].stage, "cancelling");
+    }
+
+    #[test]
+    fn scope_is_popped_after_a_panic() {
+        let scope = Arc::new(JobScope::new(
+            "job-000009",
+            Arc::new(AtomicBool::new(false)),
+            |_| {},
+        ));
+        let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            with_job_scope(scope, || panic!("job exploded"));
+        }));
+        assert!(res.is_err());
+        assert!(current_scope().is_none());
+    }
+
+    #[test]
+    fn no_backend_degrades_gracefully() {
+        // Unit tests for this crate never install a backend.
+        let list = list_jobs(&json!({})).unwrap();
+        assert_eq!(list["count"], 0);
+        assert_eq!(list["backend"], "none");
+
+        let err = status_job(&json!({})).unwrap_err();
+        assert_eq!(err.code, ErrorCode::ValidationError);
+        let err = status_job(&json!({"job_id": "job-000001"})).unwrap_err();
+        assert_eq!(err.code, ErrorCode::NotFound);
+        assert!(err.fix_hint.unwrap().contains("ba-daemon"));
+    }
+
+    #[test]
+    fn filter_and_state_helpers() {
+        let f =
+            JobFilter::from_params(&json!({"state": "Done", "cmd": "render.sequence", "limit": 5}));
+        assert_eq!(f.state.as_deref(), Some("done"));
+        assert_eq!(f.cmd.as_deref(), Some("render.sequence"));
+        assert_eq!(f.limit, Some(5));
+        assert_eq!(normalize_state("Done"), "succeeded");
+        assert!(is_terminal_state("cancelled"));
+        assert!(!is_terminal_state("queued"));
+        let d = wait_timeout_from_params(&json!({"timeout_ms": 9_999_999}), 10);
+        assert_eq!(d, Duration::from_millis(MAX_WAIT_MS));
+        assert_eq!(
+            wait_timeout_from_params(&json!({}), 10),
+            Duration::from_millis(10)
+        );
+        assert!(job_id_param(&json!({"id": "job-1"})).is_ok());
+    }
+}

@@ -1,3 +1,693 @@
-use crate::HandlerRegistry;
+//! `config.get` / `config.set` / `config.reset`: inspect and persist BaConfig (RS-15).
+//!
+//! The daemon owns one live `BaConfig` for the whole session, so these handlers are
+//! the only supported way to change session defaults (cycles_device, timeouts,
+//! idle shutdown, preview mode, ...) at runtime. Changes are applied immediately
+//! and, unless `persist` is false, written to the user config file:
+//!
+//!   $BLENDER_AGENT_CONFIG
+//!   $XDG_CONFIG_HOME/blender-agent/config.json
+//!   ~/.config/blender-agent/config.json   (default)
+//!
+//! The file is created atomically with mode 0600. Environment overrides
+//! (`BLENDER_AGENT_*`) win over the file and are listed by `config.get`.
 
-pub fn register(_reg: &mut HandlerRegistry) {}
+use crate::{CommandContext, HandlerRegistry};
+use ba_protocol::{BaConfig, CommandError, ErrorCode};
+use serde_json::{Map, Value, json};
+use std::collections::BTreeMap;
+use std::fs;
+use std::io::Write;
+use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+use std::path::{Path, PathBuf};
+use std::sync::RwLock;
+
+/// Every key accepted by `config.set` / `config.reset`.
+pub const KEYS: &[&str] = &[
+    "default_engine",
+    "cycles_device",
+    "pool_size",
+    "prewarm_shaders",
+    "cache_dir",
+    "default_timeout_ms",
+    "python_timeout_ms",
+    "idle_shutdown_secs",
+    "log_level",
+    "preview_mode",
+    "inline_thumbnail_max_dim",
+];
+
+/// Environment variable -> config key overrides, applied on top of the file.
+pub const ENV_KEYS: &[(&str, &str)] = &[
+    ("BLENDER_AGENT_DEFAULT_ENGINE", "default_engine"),
+    ("BLENDER_AGENT_CYCLES_DEVICE", "cycles_device"),
+    ("BLENDER_AGENT_POOL_SIZE", "pool_size"),
+    ("BLENDER_AGENT_PREWARM_SHADERS", "prewarm_shaders"),
+    ("BLENDER_AGENT_CACHE_DIR", "cache_dir"),
+    ("BLENDER_AGENT_DEFAULT_TIMEOUT_MS", "default_timeout_ms"),
+    ("BLENDER_AGENT_PYTHON_TIMEOUT_MS", "python_timeout_ms"),
+    ("BLENDER_AGENT_IDLE_SHUTDOWN_SECS", "idle_shutdown_secs"),
+    ("BLENDER_AGENT_LOG_LEVEL", "log_level"),
+    ("BLENDER_AGENT_PREVIEW_MODE", "preview_mode"),
+    (
+        "BLENDER_AGENT_INLINE_THUMBNAIL_MAX_DIM",
+        "inline_thumbnail_max_dim",
+    ),
+];
+
+static PATH_OVERRIDE: RwLock<Option<PathBuf>> = RwLock::new(None);
+
+/// Point config loading/saving at `path` instead of the user default (used by
+/// `ba-daemon --config` and by tests; `None` restores the default lookup).
+pub fn set_config_path_override(path: Option<PathBuf>) {
+    *PATH_OVERRIDE.write().unwrap_or_else(|e| e.into_inner()) = path;
+}
+
+/// Config file currently in use.
+pub fn config_path() -> PathBuf {
+    if let Some(path) = PATH_OVERRIDE
+        .read()
+        .unwrap_or_else(|e| e.into_inner())
+        .clone()
+    {
+        return path;
+    }
+    if let Ok(raw) = std::env::var("BLENDER_AGENT_CONFIG") {
+        if !raw.trim().is_empty() {
+            return PathBuf::from(raw);
+        }
+    }
+    if let Ok(xdg) = std::env::var("XDG_CONFIG_HOME") {
+        if !xdg.trim().is_empty() {
+            return PathBuf::from(xdg).join("blender-agent").join("config.json");
+        }
+    }
+    let home = std::env::var("HOME").unwrap_or_else(|_| ".".to_string());
+    PathBuf::from(home)
+        .join(".config")
+        .join("blender-agent")
+        .join("config.json")
+}
+
+/// Where the effective config came from.
+#[derive(Debug, Clone)]
+pub struct ConfigStatus {
+    pub path: PathBuf,
+    pub exists: bool,
+    pub parse_error: Option<String>,
+    pub env_overrides: BTreeMap<String, String>,
+}
+
+/// Load the config file, then apply `BLENDER_AGENT_*` environment overrides.
+///
+/// A missing file is normal (defaults). A malformed file is reported in the
+/// status but never fails daemon startup: a broken config must not brick a
+/// session the agent could otherwise fix with `config.set`.
+pub fn load_config() -> (BaConfig, ConfigStatus) {
+    let path = config_path();
+    let mut cfg = BaConfig::default();
+    let mut exists = false;
+    let mut parse_error = None;
+    match fs::read_to_string(&path) {
+        Ok(text) => {
+            exists = true;
+            match serde_json::from_str::<BaConfig>(&text) {
+                Ok(parsed) => cfg = parsed,
+                Err(e) => parse_error = Some(e.to_string()),
+            }
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+        Err(e) => parse_error = Some(e.to_string()),
+    }
+    let env_overrides = apply_env_overrides(&mut cfg, |key| std::env::var(key).ok());
+    (
+        cfg,
+        ConfigStatus {
+            path,
+            exists,
+            parse_error,
+            env_overrides,
+        },
+    )
+}
+
+/// Apply `BLENDER_AGENT_*` overrides, returning the whole env names that were
+/// recognised and applied.
+pub fn apply_env_overrides(
+    cfg: &mut BaConfig,
+    lookup: impl Fn(&str) -> Option<String>,
+) -> BTreeMap<String, String> {
+    let mut applied = BTreeMap::new();
+    for (env_name, key) in ENV_KEYS {
+        let Some(raw) = lookup(env_name) else {
+            continue;
+        };
+        let Some(value) = parse_env_value(key, &raw) else {
+            continue;
+        };
+        if apply_update(cfg, key, &value).is_ok() {
+            applied.insert((*env_name).to_string(), raw);
+        }
+    }
+    applied
+}
+
+fn parse_env_value(key: &str, raw: &str) -> Option<Value> {
+    match key {
+        "pool_size"
+        | "default_timeout_ms"
+        | "python_timeout_ms"
+        | "idle_shutdown_secs"
+        | "inline_thumbnail_max_dim" => raw.trim().parse::<u64>().ok().map(|n| json!(n)),
+        "prewarm_shaders" => match raw.trim().to_ascii_lowercase().as_str() {
+            "1" | "true" | "yes" | "on" => Some(json!(true)),
+            "0" | "false" | "no" | "off" => Some(json!(false)),
+            _ => None,
+        },
+        "cache_dir" => {
+            if raw.trim().is_empty() {
+                Some(Value::Null)
+            } else {
+                Some(json!(raw))
+            }
+        }
+        _ => Some(json!(raw)),
+    }
+}
+
+fn invalid(key: &str, reason: impl Into<String>) -> CommandError {
+    CommandError::new(
+        ErrorCode::ValidationError,
+        format!("Invalid value for config.{}: {}", key, reason.into()),
+    )
+    .with_hint(format!(
+        "config.set accepts {}; see 'ba describe config.set'.",
+        KEYS.join(", ")
+    ))
+}
+
+fn as_string(key: &str, value: &Value) -> Result<String, CommandError> {
+    value
+        .as_str()
+        .map(|s| s.trim().to_string())
+        .ok_or_else(|| invalid(key, "expected a string"))
+}
+
+fn as_number(key: &str, value: &Value, min: u64, max: u64) -> Result<u64, CommandError> {
+    let n = value
+        .as_u64()
+        .ok_or_else(|| invalid(key, "expected a non-negative integer"))?;
+    if n < min || n > max {
+        return Err(invalid(key, format!("expected {}..={}", min, max)));
+    }
+    Ok(n)
+}
+
+fn as_boolean(key: &str, value: &Value) -> Result<bool, CommandError> {
+    value
+        .as_bool()
+        .ok_or_else(|| invalid(key, "expected a boolean"))
+}
+
+fn as_choice(key: &str, value: &Value, choices: &[&str]) -> Result<String, CommandError> {
+    let raw = as_string(key, value)?;
+    if let Some(choice) = choices.iter().find(|c| c.eq_ignore_ascii_case(&raw)) {
+        return Ok((*choice).to_string());
+    }
+    Err(invalid(
+        key,
+        format!("expected one of {} (got '{}')", choices.join(", "), raw),
+    ))
+}
+
+/// Validate and apply a single config key to `cfg` in memory.
+pub fn apply_update(cfg: &mut BaConfig, key: &str, value: &Value) -> Result<(), CommandError> {
+    match key {
+        "default_engine" => {
+            cfg.default_engine = as_choice(
+                key,
+                value,
+                &["BLENDER_EEVEE", "CYCLES", "BLENDER_WORKBENCH"],
+            )?
+        }
+        "cycles_device" => {
+            cfg.cycles_device = as_choice(
+                key,
+                value,
+                &["CPU", "CUDA", "OPTIX", "HIP", "ONEAPI", "METAL"],
+            )?
+        }
+        "pool_size" => cfg.pool_size = as_number(key, value, 0, 64)? as usize,
+        "prewarm_shaders" => cfg.prewarm_shaders = as_boolean(key, value)?,
+        "cache_dir" => {
+            if value.is_null() {
+                cfg.cache_dir = None;
+            } else {
+                cfg.cache_dir = Some(PathBuf::from(as_string(key, value)?));
+            }
+        }
+        "default_timeout_ms" => cfg.default_timeout_ms = as_number(key, value, 1, 86_400_000)?,
+        "python_timeout_ms" => cfg.python_timeout_ms = as_number(key, value, 1, 86_400_000)?,
+        "idle_shutdown_secs" => cfg.idle_shutdown_secs = as_number(key, value, 0, 86_400)?,
+        "log_level" => {
+            cfg.log_level = as_choice(key, value, &["trace", "debug", "info", "warn", "error"])?
+        }
+        "preview_mode" => {
+            cfg.preview_mode = as_choice(key, value, &["workbench", "eevee_fast", "eevee_full"])?
+        }
+        "inline_thumbnail_max_dim" => {
+            cfg.inline_thumbnail_max_dim = as_number(key, value, 16, 2048)? as u32
+        }
+        other => {
+            return Err(CommandError::new(
+                ErrorCode::ValidationError,
+                format!("Unknown config key '{}'", other),
+            )
+            .with_hint(format!("Valid keys: {}", KEYS.join(", ")))
+            .with_details(json!({ "valid_keys": KEYS })));
+        }
+    }
+    Ok(())
+}
+
+/// Collect the requested updates from `config.set` params.
+///
+/// Three equivalent forms are accepted:
+///
+/// ```json
+/// {"key": "pool_size", "value": 4}
+/// {"config": {"pool_size": 4}}
+/// {"pool_size": 4}
+/// ```
+pub fn parse_updates(params: &Value) -> Result<BTreeMap<String, Value>, CommandError> {
+    let mut updates = BTreeMap::new();
+    if let Some(nested) = params.get("config") {
+        let obj = nested
+            .as_object()
+            .ok_or_else(|| invalid("config", "expected an object of config keys"))?;
+        for (key, value) in obj {
+            updates.insert(key.clone(), value.clone());
+        }
+    }
+    if let Some(key) = params.get("key").and_then(|v| v.as_str()) {
+        let key = key.trim();
+        if key.is_empty() {
+            return Err(invalid("key", "config.key must not be empty"));
+        }
+        let value = params.get("value").cloned().ok_or_else(|| {
+            CommandError::new(
+                ErrorCode::ValidationError,
+                "config.value is required when config.key is set",
+            )
+            .with_hint("Example: {\"key\": \"pool_size\", \"value\": 4}")
+        })?;
+        updates.insert(key.to_string(), value);
+    }
+    if updates.is_empty() {
+        for (key, value) in params.as_object().into_iter().flatten() {
+            match key.as_str() {
+                "key" | "value" | "config" | "persist" | "apply_engine" | "delete_file" => {}
+                _ => {
+                    updates.insert(key.clone(), value.clone());
+                }
+            }
+        }
+    }
+    for key in updates.keys() {
+        if !KEYS.contains(&key.as_str()) {
+            return Err(CommandError::new(
+                ErrorCode::ValidationError,
+                format!("Unknown config key '{}'", key),
+            )
+            .with_hint(format!("Valid keys: {}", KEYS.join(", ")))
+            .with_details(json!({ "valid_keys": KEYS })));
+        }
+    }
+    Ok(updates)
+}
+
+/// Write `cfg` to `path` atomically (0600, same-directory temp file + rename).
+pub fn persist_config_to(path: &Path, cfg: &BaConfig) -> Result<u64, String> {
+    if let Some(parent) = path.parent() {
+        if !parent.as_os_str().is_empty() {
+            fs::create_dir_all(parent).map_err(|e| e.to_string())?;
+            let _ = fs::set_permissions(parent, fs::Permissions::from_mode(0o700));
+        }
+    }
+    let mut text = serde_json::to_string_pretty(cfg).map_err(|e| e.to_string())?;
+    text.push('\n');
+    let file_name = path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("config.json");
+    let tmp = path.with_file_name(format!(".{}.tmp.{}", file_name, std::process::id()));
+    {
+        let mut file = fs::OpenOptions::new()
+            .write(true)
+            .create(true)
+            .truncate(true)
+            .mode(0o600)
+            .open(&tmp)
+            .map_err(|e| e.to_string())?;
+        file.write_all(text.as_bytes()).map_err(|e| e.to_string())?;
+        file.sync_all().map_err(|e| e.to_string())?;
+    }
+    fs::rename(&tmp, path).map_err(|e| {
+        let _ = fs::remove_file(&tmp);
+        e.to_string()
+    })?;
+    let _ = fs::set_permissions(path, fs::Permissions::from_mode(0o600));
+    Ok(text.len() as u64)
+}
+
+/// Persist to the active config path.
+pub fn persist_config(cfg: &BaConfig) -> Result<(PathBuf, u64), String> {
+    let path = config_path();
+    let bytes = persist_config_to(&path, cfg)?;
+    Ok((path, bytes))
+}
+
+fn reset_keys(cfg: &mut BaConfig, keys: Option<&[String]>) -> Result<(), CommandError> {
+    let Some(keys) = keys else {
+        *cfg = BaConfig::default();
+        return Ok(());
+    };
+    for key in keys {
+        if !KEYS.contains(&key.as_str()) {
+            return Err(CommandError::new(
+                ErrorCode::ValidationError,
+                format!("Unknown config key '{}'", key),
+            )
+            .with_hint(format!("Valid keys: {}", KEYS.join(", "))));
+        }
+    }
+    let defaults = serde_json::to_value(BaConfig::default())
+        .map_err(|e| CommandError::new(ErrorCode::InternalError, e.to_string()))?;
+    let mut current = serde_json::to_value(&*cfg)
+        .map_err(|e| CommandError::new(ErrorCode::InternalError, e.to_string()))?;
+    if let (Some(current_obj), Some(default_obj)) = (current.as_object_mut(), defaults.as_object())
+    {
+        for key in keys {
+            if let Some(value) = default_obj.get(key) {
+                current_obj.insert(key.clone(), value.clone());
+            }
+        }
+    }
+    *cfg = serde_json::from_value(current)
+        .map_err(|e| CommandError::new(ErrorCode::InternalError, e.to_string()))?;
+    Ok(())
+}
+
+fn params_without(extra_keys: &[&str], params: &Value) -> Value {
+    let Some(obj) = params.as_object() else {
+        return params.clone();
+    };
+    let mut filtered: Map<String, Value> = obj.clone();
+    for key in extra_keys {
+        filtered.remove(*key);
+    }
+    Value::Object(filtered)
+}
+
+fn persist_outcome(
+    cfg: &BaConfig,
+    persist: bool,
+) -> (bool, Option<PathBuf>, Option<u64>, Option<String>) {
+    if !persist {
+        return (false, None, None, None);
+    }
+    match persist_config(cfg) {
+        Ok((path, bytes)) => (true, Some(path), Some(bytes), None),
+        Err(err) => (false, None, None, Some(err)),
+    }
+}
+
+fn handle_get(ctx: &mut CommandContext<'_>, _params: &Value) -> Result<Value, CommandError> {
+    let (file_cfg, status) = load_config();
+    Ok(json!({
+        "config": ctx.config,
+        "effective": ctx.config,
+        "path": status.path,
+        "exists": status.exists,
+        "parse_error": status.parse_error,
+        "env_overrides": status.env_overrides,
+        "file_config": if status.exists { json!(file_cfg) } else { Value::Null },
+        "keys": KEYS,
+        "hint": "Change values with config.set; idle_shutdown_secs = 0 disables idle shutdown.",
+    }))
+}
+
+fn handle_set(ctx: &mut CommandContext<'_>, params: &Value) -> Result<Value, CommandError> {
+    let updates = parse_updates(params)?;
+    if updates.is_empty() {
+        return Err(
+            CommandError::new(ErrorCode::ValidationError, "config.set received no keys")
+                .with_hint(format!(
+                    "Pass {{\"key\": \"pool_size\", \"value\": 4}}, a \"config\" object, or flat keys among: {}",
+                    KEYS.join(", ")
+                )),
+        );
+    }
+    let persist = params
+        .get("persist")
+        .and_then(|v| v.as_bool())
+        .unwrap_or(true);
+    let apply_engine = params
+        .get("apply_engine")
+        .and_then(|v| v.as_bool())
+        .unwrap_or(true);
+
+    let mut next = ctx.config.clone();
+    for (key, value) in &updates {
+        apply_update(&mut next, key, value)?;
+    }
+    if apply_engine && next.cycles_device != ctx.config.cycles_device {
+        ctx.engine.cycles_set_device(&next.cycles_device).map_err(|e| {
+            CommandError::new(
+                ErrorCode::BlenderError,
+                format!(
+                    "Cycles device '{}' was rejected: {}",
+                    next.cycles_device, e.message
+                ),
+            )
+            .with_hint("Use CPU when no CUDA/OptiX GPU is present, or pass apply_engine: false to store the preference without touching this session.")
+        })?;
+    }
+    *ctx.config = next;
+    let (persisted, path, bytes, persist_error) = persist_outcome(ctx.config, persist);
+    Ok(json!({
+        "config": ctx.config,
+        "updated": updates.keys().collect::<Vec<_>>(),
+        "persisted": persisted,
+        "path": path,
+        "bytes": bytes,
+        "persist_error": persist_error,
+    }))
+}
+
+fn handle_reset(ctx: &mut CommandContext<'_>, params: &Value) -> Result<Value, CommandError> {
+    let keys: Option<Vec<String>> = params.get("keys").and_then(|v| v.as_array()).map(|list| {
+        list.iter()
+            .filter_map(|v| v.as_str().map(str::to_string))
+            .collect()
+    });
+    let mut next = ctx.config.clone();
+    reset_keys(&mut next, keys.as_deref())?;
+    *ctx.config = next;
+
+    let delete_file = params
+        .get("delete_file")
+        .and_then(|v| v.as_bool())
+        .unwrap_or(false);
+    let mut deleted = false;
+    if delete_file {
+        let path = config_path();
+        if path.exists() {
+            fs::remove_file(&path).map_err(|e| {
+                CommandError::new(
+                    ErrorCode::InternalError,
+                    format!("Failed to delete {}: {}", path.display(), e),
+                )
+            })?;
+            deleted = true;
+        }
+    }
+    let persist = params
+        .get("persist")
+        .and_then(|v| v.as_bool())
+        .unwrap_or(!delete_file);
+    let (persisted, path, bytes, persist_error) = persist_outcome(ctx.config, persist);
+    Ok(json!({
+        "config": ctx.config,
+        "reset": keys.map(|k| json!(k)).unwrap_or_else(|| json!("all")),
+        "deleted": deleted,
+        "persisted": persisted,
+        "path": path,
+        "bytes": bytes,
+        "persist_error": persist_error,
+    }))
+}
+
+/// True for the commands this module owns.
+pub fn is_control(cmd: &str) -> bool {
+    matches!(cmd, "config.get" | "config.set" | "config.reset")
+}
+
+/// Daemon-side entry point: validates against the spec when one is registered,
+/// then runs the handler without going through `HandlerRegistry::dispatch`.
+pub fn control(
+    cmd: &str,
+    ctx: &mut CommandContext<'_>,
+    params: &Value,
+) -> Option<Result<Value, CommandError>> {
+    if !is_control(cmd) {
+        return None;
+    }
+    let validated = params_without(&["persist", "apply_engine", "delete_file"], params);
+    if let Some(err) = crate::handlers::jobs::validate_control(ctx, cmd, &validated) {
+        return Some(Err(err));
+    }
+    Some(match cmd {
+        "config.get" => handle_get(ctx, params),
+        "config.set" => handle_set(ctx, params),
+        "config.reset" => handle_reset(ctx, params),
+        _ => unreachable!(),
+    })
+}
+
+pub fn register(reg: &mut HandlerRegistry) {
+    reg.register("config.get", handle_get);
+    reg.register("config.set", handle_set);
+    reg.register("config.reset", handle_reset);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn temp_dir(tag: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!(
+            "ba-rs15-config-{}-{}-{}",
+            tag,
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    #[test]
+    fn persist_and_load_roundtrip_with_0600() {
+        let dir = temp_dir("roundtrip");
+        let path = dir.join("config.json");
+        set_config_path_override(Some(path.clone()));
+
+        let mut cfg = BaConfig::default();
+        apply_update(&mut cfg, "pool_size", &json!(7)).unwrap();
+        apply_update(&mut cfg, "default_engine", &json!("cycles")).unwrap();
+        assert_eq!(cfg.pool_size, 7);
+        assert_eq!(cfg.default_engine, "CYCLES");
+
+        let bytes = persist_config_to(&path, &cfg).unwrap();
+        assert!(bytes > 10);
+        let mode = fs::metadata(&path).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode, 0o600, "config file must not be group/world readable");
+
+        let (loaded, status) = load_config();
+        assert!(status.exists);
+        assert_eq!(status.path, path);
+        assert_eq!(loaded.pool_size, 7);
+        assert_eq!(loaded.default_engine, "CYCLES");
+        assert!(status.parse_error.is_none());
+
+        set_config_path_override(None);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn malformed_file_falls_back_to_defaults() {
+        let dir = temp_dir("malformed");
+        let path = dir.join("config.json");
+        fs::write(&path, b"{not json").unwrap();
+        set_config_path_override(Some(path));
+        let (cfg, status) = load_config();
+        assert_eq!(cfg.pool_size, BaConfig::default().pool_size);
+        assert!(status.exists);
+        assert!(status.parse_error.is_some());
+        set_config_path_override(None);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn env_overrides_apply_and_are_reported() {
+        let mut cfg = BaConfig::default();
+        let applied = apply_env_overrides(&mut cfg, |key| match key {
+            "BLENDER_AGENT_POOL_SIZE" => Some("9".to_string()),
+            "BLENDER_AGENT_IDLE_SHUTDOWN_SECS" => Some("0".to_string()),
+            "BLENDER_AGENT_PREWARM_SHADERS" => Some("yes".to_string()),
+            "BLENDER_AGENT_PREVIEW_MODE" => Some("workbench".to_string()),
+            _ => None,
+        });
+        assert_eq!(cfg.pool_size, 9);
+        assert_eq!(cfg.idle_shutdown_secs, 0);
+        assert!(cfg.prewarm_shaders);
+        assert_eq!(cfg.preview_mode, "workbench");
+        assert_eq!(applied["BLENDER_AGENT_POOL_SIZE"], "9");
+        assert_eq!(applied.len(), 4);
+    }
+
+    #[test]
+    fn updates_parse_all_three_forms() {
+        let nested = parse_updates(&json!({"config": {"pool_size": 3}})).unwrap();
+        assert_eq!(nested["pool_size"], json!(3));
+        let pair = parse_updates(&json!({"key": "pool_size", "value": 3})).unwrap();
+        assert_eq!(pair["pool_size"], json!(3));
+        let flat = parse_updates(&json!({"pool_size": 3, "persist": false})).unwrap();
+        assert_eq!(flat["pool_size"], json!(3));
+        assert_eq!(flat.len(), 1);
+        assert!(parse_updates(&json!({"nonsense": 1})).is_err());
+        assert!(parse_updates(&json!({"key": "pool_size"})).is_err());
+    }
+
+    #[test]
+    fn apply_update_validates_ranges_and_enums() {
+        let mut cfg = BaConfig::default();
+        apply_update(&mut cfg, "pool_size", &json!(4)).unwrap();
+        assert_eq!(cfg.pool_size, 4);
+        assert!(apply_update(&mut cfg, "pool_size", &json!(65)).is_err());
+        assert!(apply_update(&mut cfg, "pool_size", &json!(-1)).is_err());
+        assert!(apply_update(&mut cfg, "default_engine", &json!("vulkan")).is_err());
+        apply_update(&mut cfg, "default_engine", &json!("blender_workbench")).unwrap();
+        assert_eq!(cfg.default_engine, "BLENDER_WORKBENCH");
+        assert!(apply_update(&mut cfg, "log_level", &json!("loud")).is_err());
+        apply_update(&mut cfg, "cache_dir", &json!(null)).unwrap();
+        assert!(cfg.cache_dir.is_none());
+        apply_update(&mut cfg, "cache_dir", &json!("/tmp/cache")).unwrap();
+        assert_eq!(cfg.cache_dir.as_deref(), Some(Path::new("/tmp/cache")));
+        assert!(apply_update(&mut cfg, "unknown", &json!(1)).is_err());
+    }
+
+    #[test]
+    fn reset_keys_restores_selected_defaults() {
+        let mut cfg = BaConfig::default();
+        cfg.pool_size = 12;
+        cfg.preview_mode = "workbench".into();
+        reset_keys(&mut cfg, Some(&["pool_size".to_string()])).unwrap();
+        assert_eq!(cfg.pool_size, BaConfig::default().pool_size);
+        assert_eq!(cfg.preview_mode, "workbench");
+        reset_keys(&mut cfg, None).unwrap();
+        assert_eq!(cfg.preview_mode, BaConfig::default().preview_mode);
+        assert!(reset_keys(&mut cfg, Some(&["bogus".to_string()])).is_err());
+    }
+
+    #[test]
+    fn control_names_are_exact() {
+        assert!(is_control("config.get"));
+        assert!(is_control("config.reset"));
+        assert!(!is_control("config"));
+        assert!(!is_control("job.list"));
+    }
+}
