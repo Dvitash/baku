@@ -1,0 +1,162 @@
+{
+  "daemon_boot_ms": 202.93,
+  "gpu_info": {
+    "pong": true,
+    "blender_version": "5.3.0",
+    "gpu_backend": "uninitialized",
+    "gpu_renderer": "uninitialized",
+    "gpu_vendor": "uninitialized"
+  },
+  "ping_median_ms": 0.019,
+  "command_timings": {
+    "ping": {
+      "server_ms": 0.031,
+      "wall_ms": 0.104
+    },
+    "scene.reset": {
+      "server_ms": 26.966,
+      "wall_ms": 27.063
+    },
+    "create.plane": {
+      "server_ms": 0.687,
+      "wall_ms": 0.766
+    },
+    "create.hero": {
+      "server_ms": 0.954,
+      "wall_ms": 0.997
+    },
+    "mod.displace": {
+      "server_ms": 0.096,
+      "wall_ms": 0.127
+    },
+    "mod.subsurf": {
+      "server_ms": 0.026,
+      "wall_ms": 0.049
+    },
+    "mat.clay": {
+      "server_ms": 1.193,
+      "wall_ms": 1.243
+    },
+    "mat.floor": {
+      "server_ms": 0.77,
+      "wall_ms": 0.828
+    },
+    "create.ctrl": {
+      "server_ms": 0.031,
+      "wall_ms": 0.049
+    },
+    "set.ctrl_props": {
+      "server_ms": 0.402,
+      "wall_ms": 0.444
+    },
+    "driver.scale_z": {
+      "server_ms": 0.115,
+      "wall_ms": 0.156
+    },
+    "driver.loc_z": {
+      "server_ms": 0.031,
+      "wall_ms": 0.059
+    },
+    "keyframe.squash": {
+      "server_ms": 0.143,
+      "wall_ms": 0.175
+    },
+    "keyframe.bounce": {
+      "server_ms": 0.045,
+      "wall_ms": 0.073
+    },
+    "create.key_light": {
+      "server_ms": 0.096,
+      "wall_ms": 0.125
+    },
+    "aim.key_light": {
+      "server_ms": 0.461,
+      "wall_ms": 0.499
+    },
+    "create.rim_light": {
+      "server_ms": 0.076,
+      "wall_ms": 0.113
+    },
+    "aim.rim_light": {
+      "server_ms": 0.257,
+      "wall_ms": 0.29
+    },
+    "create.cam": {
+      "server_ms": 0.052,
+      "wall_ms": 0.084
+    },
+    "aim.cam": {
+      "server_ms": 0.215,
+      "wall_ms": 0.246
+    },
+    "scene.info": {
+      "server_ms": 0.085,
+      "wall_ms": 0.14
+    },
+    "snapshot.save_shm": {
+      "server_ms": 25.12,
+      "wall_ms": 25.2
+    },
+    "snapshot.save_disk": {
+      "server_ms": 2.901,
+      "wall_ms": 2.962
+    },
+    "snapshot.restore_shm": {
+      "server_ms": 3.653,
+      "wall_ms": 3.704
+    },
+    "render_1080p_first_cold_shader": {
+      "server_ms": 1890.42,
+      "wall_ms": 1890.714
+    },
+    "mat.edit_hero": {
+      "server_ms": 0.879,
+      "wall_ms": 0.97
+    },
+    "render_1080p_after_mat_edit": {
+      "server_ms": 199.581,
+      "wall_ms": 199.72
+    }
+  },
+  "warm_1080p_first_ms": 1890.714,
+  "warm_1080p_steady_ms": [
+    584.378,
+    166.683,
+    169.099,
+    169.116,
+    173.08
+  ],
+  "warm_1080p_steady_median_ms": 169.12,
+  "warm_540p_steady_ms": [
+    81.6,
+    86.377,
+    78.088,
+    79.28,
+    74.831
+  ],
+  "warm_540p_steady_median_ms": 79.28,
+  "warm_1080p_after_mat_edit_ms": 199.72,
+  "snapshot_shm_bytes": 104733,
+  "first_png_bytes": 1796572,
+  "gpu_info_after_render": {
+    "pong": true,
+    "blender_version": "5.3.0",
+    "gpu_backend": "VULKAN",
+    "gpu_renderer": "NVIDIA GeForce RTX 5090",
+    "gpu_vendor": "NVIDIA Corporation"
+  },
+  "cold_load_1080p_ms": [
+    1223.99,
+    1133.88,
+    1229.12
+  ],
+  "cold_load_1080p_median_ms": 1223.99,
+  "cold_load_540p_ms": [
+    1061.76,
+    1056.84,
+    1094.85
+  ],
+  "cold_load_540p_median_ms": 1061.76,
+  "speedup_1080p_warm_vs_cold": 7.24,
+  "speedup_540p_warm_vs_cold": 13.39
+}

@@ -1,0 +1,428 @@
+{
+  "blender_version": "5.3.0",
+  "introspect_seconds": 0.132,
+  "struct_count": 4102,
+  "direct_property_count": 10285,
+  "direct_function_count": 2310,
+  "enum_items_total": 14438,
+  "operator_count": 2559,
+  "operator_categories_count": 78,
+  "top_operator_categories": [
+    [
+      "object",
+      250
+    ],
+    [
+      "node",
+      189
+    ],
+    [
+      "mesh",
+      171
+    ],
+    [
+      "grease_pencil",
+      124
+    ],
+    [
+      "wm",
+      122
+    ],
+    [
+      "sequencer",
+      116
+    ],
+    [
+      "clip",
+      92
+    ],
+    [
+      "outliner",
+      74
+    ],
+    [
+      "view3d",
+      70
+    ],
+    [
+      "anim",
+      68
+    ],
+    [
+      "graph",
+      67
+    ],
+    [
+      "paint",
+      55
+    ],
+    [
+      "uv",
+      55
+    ],
+    [
+      "curve",
+      51
+    ],
+    [
+      "pose",
+      51
+    ]
+  ],
+  "operator_param_count": 6523,
+  "operators_poll_ok_in_headless_default": 693,
+  "operators_poll_false_in_headless_default": 1866,
+  "operators_poll_error": 0,
+  "shader_nodes_count": 108,
+  "geometry_nodes_count": 292,
+  "compositor_nodes_count": 92,
+  "function_nodes_count": 57,
+  "modifiers_count": 97,
+  "constraints_count": 87,
+  "full_json_bytes": 4011908,
+  "full_json_mb": 3.83,
+  "full_json_gz_kb": 532.5,
+  "compact_index_kb": 206.0,
+  "sample": {
+    "operator_sample": {
+      "name": "Add Ico Sphere",
+      "desc": "Construct a spherical mesh that consists of equally sized triangles",
+      "params": {
+        "subdivisions": {
+          "type": "INT",
+          "subtype": "NONE",
+          "desc": ""
+        },
+        "radius": {
+          "type": "FLOAT",
+          "subtype": "DISTANCE",
+          "desc": ""
+        },
+        "calc_uvs": {
+          "type": "BOOLEAN",
+          "subtype": "NONE",
+          "desc": "Generate a default UV map"
+        },
+        "enter_editmode": {
+          "type": "BOOLEAN",
+          "subtype": "NONE",
+          "desc": "Enter edit mode when adding this object"
+        },
+        "align": {
+          "type": "ENUM",
+          "subtype": "NONE",
+          "desc": "The alignment of the new object",
+          "enum": [
+            "WORLD",
+            "VIEW",
+            "CURSOR"
+          ]
+        },
+        "location": {
+          "type": "FLOAT",
+          "subtype": "XYZ_LENGTH",
+          "desc": "Location for the newly added object",
+          "array_length": 3
+        },
+        "rotation": {
+          "type": "FLOAT",
+          "subtype": "EULER",
+          "desc": "Rotation for the newly added object",
+          "array_length": 3
+        },
+        "scale": {
+          "type": "FLOAT",
+          "subtype": "XYZ_LENGTH",
+          "desc": "Scale for the newly added object",
+          "array_length": 3
+        }
+      }
+    },
+    "modifier_sample": {
+      "name": "Solidify Modifier",
+      "base": "Modifier",
+      "desc": "Create a solid skin, compensating for sharp angles",
+      "properties": {
+        "solidify_mode": {
+          "type": "ENUM",
+          "subtype": "NONE",
+          "readonly": false,
+          "animatable": true,
+          "desc": "Selects the used algorithm",
+          "enum": [
+            "EXTRUDE",
+            "NON_MANIFOLD"
+          ]
+        },
+        "thickness": {
+          "type": "FLOAT",
+          "subtype": "DISTANCE",
+          "readonly": false,
+          "animatable": true,
+          "desc": "Thickness of the shell",
+          "min": -10.0,
+          "max": 10.0
+        },
+        "thickness_clamp": {
+          "type": "FLOAT",
+          "subtype": "FACTOR",
+          "readonly": false,
+          "animatable": true,
+          "desc": "Offset clamp based on geometry scale",
+          "min": 0.0,
+          "max": 2.0
+        },
+        "use_thickness_angle_clamp": {
+          "type": "BOOLEAN",
+          "subtype": "NONE",
+          "readonly": false,
+          "animatable": true,
+          "desc": "Clamp thickness based on angles"
+        },
+        "thickness_vertex_group": {
+          "type": "FLOAT",
+          "subtype": "FACTOR",
+          "readonly": false,
+          "animatable": true,
+          "desc": "Thickness factor to use for zero vertex group influence",
+          "min": 0.0,
+          "max": 1.0
+        },
+        "offset": {
+          "type": "FLOAT",
+          "subtype": "FACTOR",
+          "readonly": false,
+          "animatable": true,
+          "desc": "Offset the thickness from the center",
+          "min": -1.0,
+          "max": 1.0
+        },
+        "edge_crease_inner": {
+          "type": "FLOAT",
+          "subtype": "FACTOR",
+          "readonly": false,
+          "animatable": true,
+          "desc": "Assign a crease to inner edges",
+          "min": 0.0,
+          "max": 1.0
+        },
+        "edge_crease_outer": {
+          "type": "FLOAT",
+          "subtype": "FACTOR",
+          "readonly": false,
+          "animatable": true,
+          "desc": "Assign a crease to outer edges",
+          "min": 0.0,
+          "max": 1.0
+        },
+        "edge_crease_rim": {
+          "type": "FLOAT",
+          "subtype": "FACTOR",
+          "readonly": false,
+          "animatable": true,
+          "desc": "Assign a crease to the edges making up the rim",
+          "min": 0.0,
+          "max": 1.0
+        },
+        "material_offset": {
+          "type": "INT",
+          "subtype": "NONE",
+          "readonly": false,
+          "animatable": true,
+          "desc": "Offset material index of generated faces",
+          "min": -32768,
+          "max": 32767
+        },
+        "material_offset_rim": {
+          "type": "INT",
+          "subtype": "NONE",
+          "readonly": false,
+          "animatable": true,
+          "desc": "Offset material index of generated rim faces",
+          "min": -32768,
+          "max": 32767
+        },
+        "vertex_group": {
+          "type": "STRING",
+          "subtype": "NONE",
+          "readonly": false,
+          "animatable": false,
+          "desc": "Vertex group name"
+        },
+        "shell_vertex_group": {
+          "type": "STRING",
+          "subtype": "NONE",
+          "readonly": false,
+          "animatable": false,
+          "desc": "Vertex group that the generated shell geometry will be weighted to"
+        },
+        "rim_vertex_group": {
+          "type": "STRING",
+          "subtype": "NONE",
+          "readonly": false,
+          "animatable": false,
+          "desc": "Vertex group that the generated rim geometry will be weighted to"
+        },
+        "use_rim": {
+          "type": "BOOLEAN",
+          "subtype": "NONE",
+          "readonly": false,
+          "animatable": true,
+          "desc": "Create edge loops between the inner and outer surfaces on face edges (slow, disable when not needed)"
+        },
+        "use_even_offset": {
+          "type": "BOOLEAN",
+          "subtype": "NONE",
+          "readonly": false,
+          "animatable": true,
+          "desc": "Maintain thickness by adjusting for sharp corners (slow, disable when not needed)"
+        },
+        "use_quality_normals": {
+          "type": "BOOLEAN",
+          "subtype": "NONE",
+          "readonly": false,
+          "animatable": true,
+          "desc": "Calculate normals which result in more even thickness (slow, disable when not needed)"
+        },
+        "invert_vertex_group": {
+          "type": "BOOLEAN",
+          "subtype": "NONE",
+          "readonly": false,
+          "animatable": true,
+          "desc": "Invert the vertex group influence"
+        },
+        "use_flat_faces": {
+          "type": "BOOLEAN",
+          "subtype": "NONE",
+          "readonly": false,
+          "animatable": true,
+          "desc": "Make faces use the minimal vertex weight assigned to their vertices (ensures new faces remain parallel to their original ones, slow, disable when not needed)"
+        },
+        "use_flip_normals": {
+          "type": "BOOLEAN",
+          "subtype": "NONE",
+          "readonly": false,
+          "animatable": true,
+          "desc": "Invert the face direction"
+        },
+        "use_rim_only": {
+          "type": "BOOLEAN",
+          "subtype": "NONE",
+          "readonly": false,
+          "animatable": true,
+          "desc": "Only add the rim to the original data"
+        },
+        "nonmanifold_thickness_mode": {
+          "type": "ENUM",
+          "subtype": "NONE",
+          "readonly": false,
+          "animatable": true,
+          "desc": "Selects the used thickness algorithm",
+          "enum": [
+            "FIXED",
+            "EVEN",
+            "CONSTRAINTS"
+          ]
+        },
+        "nonmanifold_boundary_mode": {
+          "type": "ENUM",
+          "subtype": "NONE",
+          "readonly": false,
+          "animatable": true,
+          "desc": "Selects the boundary adjustment algorithm",
+          "enum": [
+            "NONE",
+            "ROUND",
+            "FLAT"
+          ]
+        },
+        "nonmanifold_merge_threshold": {
+          "type": "FLOAT",
+          "subtype": "DISTANCE",
+          "readonly": false,
+          "animatable": true,
+          "desc": "Distance within which degenerated geometry is merged",
+          "min": 0.0,
+          "max": 1.0
+        },
+        "bevel_convex": {
+          "type": "FLOAT",
+          "subtype": "NONE",
+          "readonly": false,
+          "animatable": true,
+          "desc": "Edge bevel weight to be added to outside edges",
+          "min": -1.0,
+          "max": 1.0
+        }
+      },
+      "functions": {}
+    },
+    "node_sample": {
+      "name": "Principled BSDF",
+      "base": "ShaderNode",
+      "desc": "Physically-based, easy-to-use shader for rendering surface materials, based on the OpenPBR model",
+      "properties": {
+        "distribution": {
+          "type": "ENUM",
+          "subtype": "NONE",
+          "readonly": false,
+          "animatable": true,
+          "desc": "Light scattering distribution on rough surface",
+          "enum": [
+            "GGX",
+            "MULTI_GGX"
+          ]
+        },
+        "subsurface_method": {
+          "type": "ENUM",
+          "subtype": "NONE",
+          "readonly": false,
+          "animatable": true,
+          "desc": "Method for rendering subsurface scattering",
+          "enum": [
+            "BURLEY",
+            "RANDOM_WALK",
+            "RANDOM_WALK_SKIN",
+            "RANDOM_WALK_LEGACY"
+          ]
+        }
+      },
+      "functions": {
+        "input_template": {
+          "desc": "Input socket template",
+          "params": [
+            {
+              "name": "index",
+              "type": "INT",
+              "required": true,
+              "output": false
+            },
+            {
+              "name": "result",
+              "type": "POINTER",
+              "required": false,
+              "output": true
+            }
+          ]
+        },
+        "output_template": {
+          "desc": "Output socket template",
+          "params": [
+            {
+              "name": "index",
+              "type": "INT",
+              "required": true,
+              "output": false
+            },
+            {
+              "name": "result",
+              "type": "POINTER",
+              "required": false,
+              "output": true
+            }
+          ]
+        }
+      }
+    }
+  }
+}
