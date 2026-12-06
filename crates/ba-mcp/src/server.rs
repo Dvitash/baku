@@ -8,7 +8,7 @@ use crate::jsonrpc::{
 use crate::result::{error_value, tool_error_result, tool_result, tool_text, validation_error};
 use crate::tools::{
     DESCRIBE_TOOL, MAX_TOOL_NAME_LEN, SESSION_TOOL, ToolIndex, check_session_name, describe_value,
-    session_tool_definition,
+    server_tool_describe, session_tool_definition,
 };
 use ba_protocol::ErrorCode;
 use ba_spec::{CommandSpec, SpecRegistry};
@@ -482,11 +482,16 @@ impl McpServer {
             .and_then(|arguments| arguments.get("command"))
             .and_then(Value::as_str)
             .unwrap_or_default();
-        match self.tools.resolve(command) {
-            Some(entry) => {
-                let value = describe_value(&entry.spec);
-                tool_text(&value)
-            }
+        // Command (x.y) or tool (x_y) names, the server's own tools, and names with a client's
+        // "ba_" server prefix (ba_scene_inspect).
+        let lookup = |name: &str| {
+            self.tools
+                .resolve(name)
+                .map(|entry| describe_value(&entry.spec))
+                .or_else(|| server_tool_describe(&name.replace('.', "_")))
+        };
+        match lookup(command).or_else(|| command.strip_prefix("ba_").and_then(lookup)) {
+            Some(value) => tool_text(&value),
             None => tool_error_result(&self.unknown_command(command), None),
         }
     }

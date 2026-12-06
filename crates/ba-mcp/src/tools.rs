@@ -494,6 +494,36 @@ pub fn session_tool_definition() -> Value {
     })
 }
 
+/// [`DESCRIBE_TOOL`]'s answer for a tool the MCP server answers itself ([`DESCRIBE_TOOL`],
+/// [`SESSION_TOOL`]), in the shape of a command's.
+pub fn server_tool_describe(name: &str) -> Option<Value> {
+    let (tool, examples) = match name {
+        DESCRIBE_TOOL => (
+            describe_tool_definition(),
+            json!([{"params": {"command": "camera.fit"}, "note": "Full spec of camera.fit."}]),
+        ),
+        SESSION_TOOL => (
+            session_tool_definition(),
+            json!([
+                {"params": {}, "note": "Which session this connection drives."},
+                {"params": {"name": "shot-b"}, "note": "Drive session shot-b from now on."}
+            ]),
+        ),
+        _ => return None,
+    };
+    Some(json!({
+        "name": name,
+        "mcp_name": name,
+        "summary": tool["description"],
+        "description": tool["description"],
+        "params_schema": tool["inputSchema"],
+        "result_schema": tool["outputSchema"],
+        "examples": examples,
+        "mutating": tool["annotations"]["readOnlyHint"] == false,
+        "answered_by": "mcp_server",
+    }))
+}
+
 /// Session names as ba-supervisor accepts them.
 pub(crate) fn check_session_name(name: &str) -> Result<(), crate::client::ClientError> {
     ba_supervisor::validate_session_id(name).map_err(|_| {

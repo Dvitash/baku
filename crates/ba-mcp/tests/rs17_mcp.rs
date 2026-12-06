@@ -780,6 +780,44 @@ fn ba_describe_serves_the_full_spec_without_the_daemon() {
     );
 }
 
+/// ba_describe also describes the server's own tools, and takes names with a client's "ba_"
+/// prefix as agents see them in their tool list.
+#[test]
+fn ba_describe_serves_server_tools_and_prefixed_names() {
+    let fake = FakeClient::ok(json!({}));
+    let mut mcp = McpServer::try_new(Box::new(fake.clone()), SpecRegistry::load_all()).unwrap();
+    let describe = |id: i64, command: &str| json!({"jsonrpc": "2.0", "id": id, "method": "tools/call", "params": {"name": DESCRIBE_TOOL, "arguments": {"command": command}}});
+    let names = [
+        "ba_session_use",
+        "ba.session_use",
+        "ba_ba_session_use",
+        "ba_describe",
+        "ba_render_frame",
+    ];
+    let messages: Vec<Value> = names
+        .iter()
+        .enumerate()
+        .map(|(i, name)| describe(i as i64, name))
+        .collect();
+    let responses = roundtrip(&mut mcp, &messages);
+    let schema = ba_mcp::tools::describe_output_schema();
+    for (name, response) in names.iter().zip(&responses) {
+        assert_eq!(response["result"]["isError"], false, "{name}: {response}");
+        let described = text_payload(response);
+        assert!(validate_params(&described, &schema).is_empty(), "{name}");
+    }
+    let session = text_payload(&responses[0]);
+    assert_eq!(session["name"], "ba_session_use");
+    assert_eq!(session["answered_by"], "mcp_server");
+    assert_eq!(session["mutating"], true);
+    assert!(session["params_schema"]["properties"]["name"].is_object());
+    assert_eq!(text_payload(&responses[1]), session);
+    assert_eq!(text_payload(&responses[2]), session);
+    assert_eq!(text_payload(&responses[3])["mutating"], false);
+    assert_eq!(text_payload(&responses[4])["name"], "render.frame");
+    assert!(fake.calls().is_empty());
+}
+
 #[test]
 fn job_options_are_listed_on_long_running_tools_and_pass_through_everywhere() {
     let fake = FakeClient::ok(json!({"job_id": "job-000001", "state": "queued"}));
