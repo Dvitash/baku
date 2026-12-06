@@ -717,10 +717,10 @@ index 75b66379..4d5aa553 100644
          TARGETS blender_cpu_check
 diff --git a/source/creator/ba_shim.cc b/source/creator/ba_shim.cc
 new file mode 100644
-index 00000000..bd884c37
+index 00000000..cf84d194
 --- /dev/null
 +++ b/source/creator/ba_shim.cc
-@@ -0,0 +1,2820 @@
+@@ -0,0 +1,2870 @@
 +/* SPDX-FileCopyrightText: 2026 blender-agent contributors
 + * SPDX-License-Identifier: GPL-3.0-or-later
 + */
@@ -728,6 +728,7 @@ index 00000000..bd884c37
 +#include "ba_shim_internal.hh"
 +
 +#include <algorithm>
++#include <set>
 +#include <chrono>
 +#include <cmath>
 +#include <cstdio>
@@ -767,6 +768,7 @@ index 00000000..bd884c37
 +#include "ANIM_action.hh"
 +
 +#include "BKE_attribute.hh"
++#include "BKE_constraint.h"
 +#include "BKE_blender_version.h"
 +#include "BKE_blendfile.hh"
 +#include "BKE_callbacks.hh"
@@ -1613,6 +1615,54 @@ index 00000000..bd884c37
 +    }
 +    default:
 +      return std::make_shared<NullValue>();
++  }
++}
++
++static void set_hide_viewport(bContext *C, Object *ob, bool hide)
++{
++  PointerRNA ptr = RNA_id_pointer_create(&ob->id);
++  PropertyRNA *prop = RNA_struct_find_property(&ptr, "hide_viewport");
++  if (!prop) {
++    return;
++  }
++  RNA_property_boolean_set(&ptr, prop, hide);
++  RNA_property_update(C, &ptr, prop);
++}
++
++HiddenObjectsEvalScope::HiddenObjectsEvalScope(bContext *C, const std::vector<Object *> &objects)
++    : C_(C)
++{
++  std::vector<Object *> stack(objects.begin(), objects.end());
++  std::set<Object *> seen;
++  while (!stack.empty()) {
++    Object *ob = stack.back();
++    stack.pop_back();
++    if (!ob || !seen.insert(ob).second) {
++      continue;
++    }
++    if (ob->visibility_flag & OB_HIDE_VIEWPORT) {
++      enabled_.push_back(ob);
++    }
++    stack.push_back(ob->parent);
++    for (bConstraint &con : ob->constraints) {
++      ListBaseT<bConstraintTarget> targets{};
++      if (BKE_constraint_targets_get(&con, &targets)) {
++        for (bConstraintTarget &ct : targets) {
++          stack.push_back(ct.tar);
++        }
++        BKE_constraint_targets_flush(&con, &targets, true);
++      }
++    }
++  }
++  for (Object *ob : enabled_) {
++    set_hide_viewport(C_, ob, false);
++  }
++}
++
++HiddenObjectsEvalScope::~HiddenObjectsEvalScope()
++{
++  for (Object *ob : enabled_) {
++    set_hide_viewport(C_, ob, true);
 +  }
 +}
 +
@@ -3739,10 +3789,10 @@ index 00000000..29d672aa
 +#endif /* BA_SHIM_H */
 diff --git a/source/creator/ba_shim_anim.cc b/source/creator/ba_shim_anim.cc
 new file mode 100644
-index 00000000..348113fb
+index 00000000..7e2d7071
 --- /dev/null
 +++ b/source/creator/ba_shim_anim.cc
-@@ -0,0 +1,880 @@
+@@ -0,0 +1,883 @@
 +/* SPDX-FileCopyrightText: 2026 blender-agent contributors
 + * SPDX-License-Identifier: GPL-3.0-or-later
 + *
@@ -4533,6 +4583,9 @@ index 00000000..348113fb
 +    if (targets.empty()) {
 +      for (Object &ob : bmain->objects) targets.push_back(&ob);
 +    }
++    /* Viewport-hidden targets (and their parents / constraint targets) are evaluated too. */
++    HiddenObjectsEvalScope hidden_scope(C, targets);
++    BKE_scene_graph_update_tagged(dg, bmain);
 +
 +    auto out = std::make_shared<DictionaryValue>();
 +    out->append_int("frame", frame);
@@ -4625,10 +4678,10 @@ index 00000000..348113fb
 +}  // extern "C"
 diff --git a/source/creator/ba_shim_extra.cc b/source/creator/ba_shim_extra.cc
 new file mode 100644
-index 00000000..a4f7c57a
+index 00000000..4927536c
 --- /dev/null
 +++ b/source/creator/ba_shim_extra.cc
-@@ -0,0 +1,1006 @@
+@@ -0,0 +1,1011 @@
 +/* SPDX-FileCopyrightText: 2026 blender-agent contributors
 + * SPDX-License-Identifier: GPL-3.0-or-later
 + *
@@ -4857,7 +4910,11 @@ index 00000000..a4f7c57a
 +
 +    bool include_bounds = d ? d->lookup_bool("include_bounds").value_or(false) : false;
 +    Depsgraph *dg = nullptr;
++    std::optional<HiddenObjectsEvalScope> hidden_scope;
 +    if (include_bounds) {
++      std::vector<Object *> all;
++      for (Object &ob : bmain->objects) all.push_back(&ob);
++      hidden_scope.emplace(C, all);
 +      dg = CTX_data_ensure_evaluated_depsgraph(C);
 +      BKE_scene_graph_update_tagged(dg, bmain);
 +    }
@@ -4920,6 +4977,7 @@ index 00000000..a4f7c57a
 +      scene->r.cfra = static_cast<int>(*f);
 +      changed_frame = true;
 +    }
++    HiddenObjectsEvalScope hidden_scope(C, {ob});
 +    Depsgraph *dg = CTX_data_ensure_evaluated_depsgraph(C);
 +    if (changed_frame) BKE_scene_graph_update_for_newframe(dg);
 +    else BKE_scene_graph_update_tagged(dg, bmain);
@@ -5637,10 +5695,10 @@ index 00000000..a4f7c57a
 +}  // extern "C"
 diff --git a/source/creator/ba_shim_internal.hh b/source/creator/ba_shim_internal.hh
 new file mode 100644
-index 00000000..3d602c7e
+index 00000000..f94412fe
 --- /dev/null
 +++ b/source/creator/ba_shim_internal.hh
-@@ -0,0 +1,66 @@
+@@ -0,0 +1,86 @@
 +/* SPDX-FileCopyrightText: 2026 blender-agent contributors
 + * SPDX-License-Identifier: GPL-3.0-or-later
 + */
@@ -5706,13 +5764,33 @@ index 00000000..3d602c7e
 +                            std::string &err_out);
 +ID *find_id_by_name(Main *bmain, const char *kind, const char *name);
 +
++/**
++ * Objects disabled in viewports (hide_viewport) are not evaluated by the viewport depsgraph, so
++ * their evaluated transform, world matrix and geometry go stale. While alive, this enables the
++ * given objects and what their world matrix depends on (parent chain, constraint targets), so the
++ * next evaluation brings them up to date; the destructor disables them again. Toggling goes
++ * through RNA (Blender's own visibility update) and does not mark the scene mutated for the
++ * persistent render: the net state is unchanged.
++ */
++class HiddenObjectsEvalScope {
++ public:
++  HiddenObjectsEvalScope(bContext *C, const std::vector<Object *> &objects);
++  ~HiddenObjectsEvalScope();
++  HiddenObjectsEvalScope(const HiddenObjectsEvalScope &) = delete;
++  HiddenObjectsEvalScope &operator=(const HiddenObjectsEvalScope &) = delete;
++
++ private:
++  bContext *C_;
++  std::vector<Object *> enabled_;
++};
++
 +}  // namespace blender::ba_internal
 diff --git a/source/creator/ba_shim_nodes.cc b/source/creator/ba_shim_nodes.cc
 new file mode 100644
-index 00000000..8dd8c3c6
+index 00000000..4a1bb79e
 --- /dev/null
 +++ b/source/creator/ba_shim_nodes.cc
-@@ -0,0 +1,1932 @@
+@@ -0,0 +1,1933 @@
 +/* SPDX-FileCopyrightText: 2026 blender-agent contributors
 + * SPDX-License-Identifier: GPL-3.0-or-later
 + *
@@ -6932,6 +7010,7 @@ index 00000000..8dd8c3c6
 +
 +  if (evaluate) {
 +    Main *bmain = CTX_data_main(C);
++    HiddenObjectsEvalScope hidden_scope(C, {ob});
 +    DEG_id_tag_update(&ob->id, ID_RECALC_GEOMETRY);
 +    Depsgraph *dg = CTX_data_ensure_evaluated_depsgraph(C);
 +    BKE_scene_graph_update_tagged(dg, bmain);
@@ -7647,10 +7726,10 @@ index 00000000..8dd8c3c6
 +}  // extern "C"
 diff --git a/source/creator/ba_shim_scene.cc b/source/creator/ba_shim_scene.cc
 new file mode 100644
-index 00000000..51f790bc
+index 00000000..ebf49ca7
 --- /dev/null
 +++ b/source/creator/ba_shim_scene.cc
-@@ -0,0 +1,1495 @@
+@@ -0,0 +1,1491 @@
 +/* SPDX-FileCopyrightText: 2026 blender-agent contributors
 + * SPDX-License-Identifier: GPL-3.0-or-later
 + *
@@ -7976,13 +8055,9 @@ index 00000000..51f790bc
 +    }
 +  }
 +
++  /* Replace the geometry in place, also when linked duplicates share the mesh (as
++   * ba_mesh_upload does): they see the new geometry and its material slots stay. */
 +  Mesh *dst = reinterpret_cast<Mesh *>(ob->data);
-+  if (dst->id.us > 1) {
-+    Mesh *fresh = BKE_mesh_add(bmain, ob->id.name + 2);
-+    id_us_min(&dst->id);
-+    ob->data = &fresh->id;
-+    dst = fresh;
-+  }
 +  BKE_mesh_nomain_to_mesh(tmp, dst, ob);
 +
 +  float loc[3];

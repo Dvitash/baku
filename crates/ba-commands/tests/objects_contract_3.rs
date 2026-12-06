@@ -8,12 +8,12 @@
 //! - mesh.from_data replacing a mesh that a linked duplicate shares rewrites the shared
 //!   datablock in place.
 //!
-//! `shim_contracts` (ignored) covers the shim part: the same in-place replace when UVs or
+//! `shim_contracts` covers the shim part: the same in-place replace when UVs or
 //! wire edges send mesh.from_data through ba_mesh_build_json.
 //!
 //! Blender is initialised once without the GPU; nothing is rendered.
 
-use ba_commands::handlers::{constraint, mesh, objects};
+use ba_commands::handlers::{constraint, material, mesh, objects};
 use ba_commands::{CommandContext, HandlerFn, SessionState};
 use ba_protocol::{BaConfig, CommandError};
 use ba_spec::SpecRegistry;
@@ -210,15 +210,23 @@ fn objects_contract_3() {
             .is_err(),
         "linked copy kept the cube"
     );
+
+    shim_contracts(&mut h);
 }
 
-/// Needs the C++ shim change (ba_mesh_build_json keeps a shared mesh instead of giving the
-/// object a fresh one). Un-ignore once the installed libblender_agent.so has it.
-#[test]
-#[ignore = "needs shim: mesh_build replaces shared mesh data in place"]
-fn shim_contracts() {
-    let mut h = Harness::new();
+/// The C++ shim part (ba_mesh_build_json keeps a shared mesh instead of giving the object a
+/// fresh one). Runs on a fresh file inside `objects_contract_3` (Blender initialises once per
+/// process).
+fn shim_contracts(h: &mut Harness) {
+    h.eng
+        .file_reset(320, 180, 4, 24)
+        .expect("file_reset failed");
     h.ok(objects::handle_create, json!({"type": "cube", "name": "A"}));
+    h.ok(material::handle_create, json!({"name": "SharedMat"}));
+    h.ok(
+        material::handle_assign,
+        json!({"material": "SharedMat", "object": "A"}),
+    );
     h.ok(
         objects::handle_duplicate,
         json!({"name": "A", "new_name": "B", "linked": true}),
@@ -238,4 +246,12 @@ fn shim_contracts() {
             .rna_get_json("objects[\"B\"].data.vertices[4]")
             .is_err()
     );
+    // The shared mesh keeps its material slots.
+    for obj in ["A", "B"] {
+        assert_eq!(
+            h.rna(&format!("objects[\"{obj}\"].data.materials[0].name")),
+            json!("SharedMat"),
+            "{obj} lost its material slot"
+        );
+    }
 }
