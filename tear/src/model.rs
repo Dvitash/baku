@@ -498,12 +498,23 @@ impl Scene {
                     v.insert("modifiers".into(), json!(o.modifiers.iter().map(|m| json!({"name": m.name, "show_viewport": m.show_viewport, "show_render": m.show_render})).collect::<Vec<_>>()));
                     v.insert(
                         "modifier_names".into(),
-                        json!(o.modifiers.iter().map(|m| &m.name).collect::<Vec<_>>()),
+                        // scene.inspect lists modifiers as {name, type} (8ff3a66, its result schema).
+                        json!(
+                            o.modifiers
+                                .iter()
+                                .map(|m| json!({"name": m.name, "type": m.kind}))
+                                .collect::<Vec<_>>()
+                        ),
                     );
                     v.insert("constraints".into(), json!(o.constraints.iter().map(|c| json!({"name": c.name, "influence": c.influence, "mute": c.mute})).collect::<Vec<_>>()));
                     v.insert(
                         "constraint_names".into(),
-                        json!(o.constraints.iter().map(|c| &c.name).collect::<Vec<_>>()),
+                        json!(
+                            o.constraints
+                                .iter()
+                                .map(|c| json!({"name": c.name, "type": c.kind}))
+                                .collect::<Vec<_>>()
+                        ),
                     );
                     v.insert(
                         "fcurves".into(),
