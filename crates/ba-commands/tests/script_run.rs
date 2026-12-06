@@ -145,8 +145,16 @@ fn script_run_calls_commands_reports_calls_and_errors() {
         "return await ba.job.list({})",
     ] {
         let err = s.script(code).expect_err(code);
-        assert!(err.message.contains("No command ba."), "{code}: {err:?}");
+        assert_eq!(err.code.as_str(), "SCRIPT_ERROR", "{code}: {err:?}");
     }
+    let out = s
+        .script("return [typeof ba.object.nope, typeof ba.script, typeof ba.job, typeof ba.object.create]")
+        .expect("typeof ba");
+    assert_eq!(
+        out["result"],
+        json!(["undefined", "undefined", "undefined", "function"]),
+        "{out}"
+    );
     let out = s
         .script("return [typeof fetch, typeof setTimeout, typeof process, Object.keys(ba).includes('object')]")
         .expect("typeof");

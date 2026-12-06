@@ -42,7 +42,7 @@ supported, limits.
 | | |
 |---|---|
 | Toolchain | psychoscript: edition 2024, `rust-version = 1.99.1` (enforced by cargo). blender-agent: edition 2024, no toolchain file or MSRV; linux's default stable is 1.99.1. No change needed there; any other builder needs rustc >= 1.99.1. Adding `rust-version = "1.99.1"` to the workspace would make that explicit. |
-| Dependency | `psychoscript = "=0.2.1"` from crates.io, `default-features = false` (drops the ICU4X locale tables, ~5 MB). |
+| Dependency | git dependency on anomalyco/psychoscript#258 (rev cd054fc), `default-features = false`: no ICU4X locale tables (~5 MB) and no serde_json `preserve_order` (the PR's default-on `preserve-order` feature). Switch to the released crate once #258 is in a release. |
 | Dependency tree | 99 crates (normal + build) without `locale`, 121 with. oxc 0.159 parser stack, regress, num-bigint, url/idna, tz-rs, icu_locale_core, unicode-normalization, serde_json (`preserve_order`, `float_roundtrip`), libc. No C, no cc/cmake/bindgen, no `-sys` crates; build scripts are pure Rust. `#![deny(unsafe_code)]` except one module of OS clock calls. |
 | Licenses | MIT, Apache-2.0, Unicode-3.0, Zlib, Unlicense; `self_cell` is Apache-2.0 OR GPL-2.0-only (Apache applies). All GPL-3.0-compatible. |
 | Binary | ba-daemon +11.7 MB (9.18 to 20.89 MB; libm was already linked through Blender). Linked into `ba` it would cost +11.3 MB, 2.9k to 16.9k relocations, a libm.so.6 NEEDED and about +110 us on `ba --version` (369-382 to 481-526 us medians under load) even with lazy construction, which is why it lives in the daemon only. |
@@ -160,33 +160,23 @@ script.run deliberately cannot do; the rest are scene reads and edits that comma
 (often `camera.project`, `rna.get/set`, `scene.object_inspect`) cover once a loop around
 them is cheap.
 
-## serde_json key order (undecided)
+## serde_json key order (resolved by anomalyco/psychoscript#258)
 
-psychoscript enables serde_json's `preserve_order` (and `float_roundtrip`). Cargo
-unifies features per build, so in any build that includes psychoscript every crate's
-`serde_json::Map` becomes an `IndexMap` (insertion order) instead of a `BTreeMap`
-(sorted). What that changes:
+psychoscript 0.2.1 turned on serde_json's `preserve_order`; cargo unifies features per
+build, so every crate's `serde_json::Map` became an `IndexMap` in builds with the
+feature. That changed output order in one-build workspaces (`ba describe --json`),
+failed 3 key-order tests (ba-docs array alternatives, generated command reference,
+MCP error JSON) and grew `Value` from 24 to 72 bytes, so clippy reported 587
+`result_large_err`.
 
-- **Separate builds (`cargo build -p ba-cli`, then `cargo build -p ba-daemon --features
-  script`):** `ba` keeps sorted output. The daemon emits insertion order on the wire, and
-  `ba` and `ba mcp` re-parse and print sorted, so CLI and MCP output is byte-identical
-  to a default build.
-- **One build with the feature (`cargo build --workspace --features ba-daemon/script`, or
-  `cargo test --workspace --features ...`):** `ba` gets insertion order too:
-  `ba describe --json` starts with `name` instead of `category`.
-- **Clippy:** `Value` grows (the map is 72 bytes instead of 24), so every
-  `Result<_, E>` whose error holds a `Value` trips `clippy::result_large_err`. With the
-  feature on, `cargo clippy --workspace --all-targets -- -D warnings` reports 587 of
-  them (ba-commands 474, ba-supervisor 55, ba-cli 33, ba-mcp 14, ba-daemon 11) and
-  nothing else. Boxing `ErrorBody` only moves the problem to `ClientError` and onwards.
-- **Tests with the feature on:** see "Test results" below.
-
-Options for the user: (1) accept insertion order everywhere (put `preserve_order` on the
-workspace serde_json so every build agrees, re-baseline tests that compare key order, and
-allow or fix `result_large_err`), or (2) ask upstream to make `preserve_order` /
-`float_roundtrip` opt-in features of psychoscript (it uses them for snapshot round trips
-and ordered JSON results; script.run uses neither snapshots nor key order). (2) keeps
-blender-agent as it is; no upstream PR has been opened.
+#258 moves `preserve_order` behind a default-on `preserve-order` feature; with
+`default-features = false` psychoscript keeps program key order in its own `Data`
+type. With that commit: no `preserve_order` in the tree (only `float_roundtrip`, which
+changes number parsing precision, not types); workspace tests with the feature pass
+(439 passed, 0 failed); clippy `-D warnings` with the feature is clean; and `ba
+describe scene.inspect --json`, `ba describe script.run --json`, `ba commands --json` and
+`ba describe --errors --json` are byte-identical between a default `ba` and one from a
+single `cargo build --workspace --features ba-daemon/script,ba-commands/script`.
 
 ## Staged path to optional Python
 
@@ -208,7 +198,7 @@ blender-agent as it is; no upstream PR has been opened.
 - psychoscript is young (months old, 0.x, weekly API additions). Pin an exact version
   and budget for API updates; the surface used here is small (`Runtime`, `Limits`,
   `HostFunction`, `Namespace`, `HostValue`, `TypedArray`, `Outcome`).
-- serde_json feature unification (above) until decided.
+- The git pin until #258 is released.
 - +11.7 MB ba-daemon, +99 crates to build (about 15 s of extra release build on linux).
 - Agents' JavaScript habits: `#private` fields and `.then` chains on non-promises; `ba.*`
   calls return values directly (synchronous host calls), so `await` and `Promise.all`
@@ -219,8 +209,8 @@ blender-agent as it is; no upstream PR has been opened.
 
 ## Recommendation
 
-Go, in stages: keep script.run behind the feature until the serde_json order question is
-settled, then turn it on by default in ba-daemon. It costs nothing on the CLI, about
+Go, in stages: land behind the feature with the #258 pin, then switch to the released
+crate and turn it on by default in ba-daemon. It costs nothing on the CLI, about
 100 us per command in the daemon, and is the one front door that gives plain-MCP and CLI
 agents code mode's single round trip with structured errors. Next: wire `job.cancel` to
 stop a background script, add the read side of bulk data (shim ops for positions and

@@ -446,14 +446,19 @@ fn subcommand_help(command: &str, first: Option<&String>) -> Option<&'static str
 fn script_invocation(rest: Vec<String>) -> Result<Invocation, CliError> {
     let mut args = Vec::with_capacity(rest.len() + 1);
     let mut source = None;
-    let mut tokens = rest.into_iter();
+    let mut tokens = rest.into_iter().peekable();
     while let Some(token) = tokens.next() {
         if source.is_none() && (token == "-" || !token.starts_with('-')) {
             source = Some(token);
         } else {
+            // A flag takes the next token as its value, unless that is the program
+            // (a bare boolean flag before the file or -).
+            let program_next = |next: &String| {
+                source.is_none() && (next == "-" || std::path::Path::new(next).is_file())
+            };
             let pairs = token.starts_with("--") && !token.contains('=');
             args.push(token);
-            if pairs && let Some(value) = tokens.next() {
+            if pairs && let Some(value) = tokens.next_if(|next| !program_next(next)) {
                 args.push(value);
             }
         }
@@ -887,7 +892,14 @@ mod tests {
         std::fs::write(&path, "return 1 + 1 // a=b").unwrap();
         let file = path.to_string_lossy().to_string();
         let parsed = parsed_for(&["script", &file, "--timeout_ms", "50"]);
+        let flag_first = parsed_for(&["script", "--background", &file]);
         std::fs::remove_file(&path).ok();
+        match flag_first.invocation {
+            Invocation::Run { args, .. } => {
+                assert_eq!(args, vec!["--code=return 1 + 1 // a=b", "--background"]);
+            }
+            other => panic!("expected script.run, got {other:?}"),
+        }
         match parsed.invocation {
             Invocation::Run { cmd, args } => {
                 assert_eq!(cmd, "script.run");

@@ -59,8 +59,7 @@ fn run(ctx: &mut CommandContext<'_>, params: &Value) -> Result<Value, CommandErr
 mod vm {
     use super::*;
     use psychoscript::{
-        DiagnosticKind, Failure, HostError, HostFunction, HostValue, Limits, Namespace, Outcome,
-        Resolved, Runtime, TypedKind,
+        DiagnosticKind, HostError, HostFunction, HostValue, Limits, Outcome, Runtime, TypedKind,
     };
     use serde_json::{Map, json};
     use std::collections::BTreeMap;
@@ -317,12 +316,12 @@ mod vm {
         tx: Sender<Msg>,
     ) -> Outcome {
         let bulk = bulk(tx.clone());
-        let ba = namespace(commands, tx);
+        let ba = namespace("", &commands, &tx);
         let data = HostValue::from_json(&data);
         Runtime::make()
             .globals(move |_| {
                 [
-                    ("ba", HostValue::from(ba.clone())),
+                    ("ba", ba.clone()),
                     ("bulk", bulk.clone()),
                     ("params", data.clone()),
                 ]
@@ -332,38 +331,26 @@ mod vm {
             .execute(code)
     }
 
-    /// The `ba` global: `ba.<category>.<command>(params)` for every callable command.
-    fn namespace(commands: Arc<Vec<String>>, tx: Sender<Msg>) -> Namespace {
-        let listed = Arc::clone(&commands);
-        Namespace::new(
-            move |path| {
-                let prefix: Vec<String> = path.iter().map(|key| key.to_string()).collect();
-                let mut keys: Vec<String> = listed
-                    .iter()
-                    .filter_map(|name| {
-                        let parts: Vec<&str> = name.split('.').collect();
-                        (parts.len() > prefix.len() && parts[..prefix.len()] == prefix[..])
-                            .then(|| parts[prefix.len()].to_string())
-                    })
-                    .collect();
-                keys.dedup();
-                Ok(keys.into_iter().map(Into::into).collect())
-            },
-            move |path| -> Resolved {
-                let name = path
-                    .iter()
-                    .map(|key| key.to_string())
-                    .collect::<Vec<_>>()
-                    .join(".");
-                if commands.contains(&name) {
-                    command_fn(name, tx.clone()).into()
-                } else {
-                    Failure::missing(format!(
-                        "No command ba.{name}: script.run calls a command as ba.<category>.<command>(params); run `ba commands` to list them."
-                    ))
-                    .into()
-                }
-            },
+    /// The `ba` global: `ba.<category>.<command>(params)` for every callable command, as plain
+    /// objects, so a name that is not a command reads as undefined.
+    fn namespace(prefix: &str, commands: &[String], tx: &Sender<Msg>) -> HostValue {
+        let mut keys: Vec<&str> = commands
+            .iter()
+            .filter_map(|name| name.strip_prefix(prefix)?.split('.').next())
+            .collect();
+        keys.dedup();
+        HostValue::Object(
+            keys.into_iter()
+                .map(|key| {
+                    let name = format!("{prefix}{key}");
+                    let value = if commands.contains(&name) {
+                        HostValue::Function(command_fn(name, tx.clone()))
+                    } else {
+                        namespace(&format!("{name}."), commands, tx)
+                    };
+                    (key.into(), value)
+                })
+                .collect(),
         )
     }
 
