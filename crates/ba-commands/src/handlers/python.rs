@@ -22,7 +22,6 @@ use serde_json::{Value, json};
 use std::path::Path;
 use std::time::Instant;
 
-pub(crate) const DEFAULT_TIMEOUT_MS: i64 = 10_000;
 /// Deliberately no 60 s cap: agents can run long bakes/conversions. 24 h guards overflow.
 pub(crate) const MAX_TIMEOUT_MS: i64 = 86_400_000;
 const MAX_SCRIPT_BYTES: u64 = 8 * 1024 * 1024;
@@ -360,6 +359,12 @@ pub(crate) fn shim_value(
     Ok(run.result)
 }
 
+/// Without `timeout_ms` a call gets the session's effective `config.python_timeout_ms`
+/// (built-in default, config file, env or `config.set`), as the spec documents.
+fn default_timeout(ctx: &CommandContext<'_>) -> i64 {
+    (ctx.config.python_timeout_ms.min(MAX_TIMEOUT_MS as u64) as i64).max(1)
+}
+
 fn param_timeout(params: &Value, default: i64) -> Result<i64, CommandError> {
     let Some(value) = params.get("timeout_ms") else {
         return Ok(default);
@@ -449,7 +454,7 @@ pub fn handle_exec(ctx: &mut CommandContext<'_>, params: &Value) -> Result<Value
         .with_hint("Pass e.g. {\"code\": \"result = len(bpy.data.objects)\"}."));
     }
     let script_params = param_object(params, "params")?;
-    let timeout_ms = param_timeout(params, DEFAULT_TIMEOUT_MS)?;
+    let timeout_ms = param_timeout(params, default_timeout(ctx))?;
     let with_health = health::wanted(ctx, params)?;
     if with_health {
         health::prepare(ctx.engine, ctx.state);
@@ -517,7 +522,7 @@ pub fn handle_run_file(
     })?;
     let script_params = param_object(params, "params")?;
     let argv = param_argv(params)?;
-    let timeout_ms = param_timeout(params, DEFAULT_TIMEOUT_MS)?;
+    let timeout_ms = param_timeout(params, default_timeout(ctx))?;
     let fresh_modules = match params.get("fresh_modules") {
         None | Some(Value::Null) => true,
         Some(Value::Bool(b)) => *b,
