@@ -14,6 +14,7 @@
 mod authoring;
 mod frontdoors;
 mod harness;
+mod jobs;
 mod model;
 mod render;
 mod snapshots;
@@ -25,6 +26,7 @@ fn tests() -> Vec<Box<dyn tear_host::ErasedTest>> {
     tests.extend(frontdoors::tests());
     tests.extend(render::tests());
     tests.extend(snapshots::tests());
+    tests.extend(jobs::tests());
     tests
 }
 
