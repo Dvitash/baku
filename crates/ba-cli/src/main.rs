@@ -39,6 +39,10 @@ fn run() -> i32 {
     let globals = parsed.globals;
     match parsed.invocation {
         Invocation::Help => registry_cmds::help(&globals),
+        Invocation::SubHelp(text) => {
+            out::print_text(text);
+            0
+        }
         Invocation::Version => {
             out::print_text(&format!("ba {}\n", env!("CARGO_PKG_VERSION")));
             0

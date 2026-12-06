@@ -116,6 +116,8 @@ impl Globals {
 #[derive(Debug, Clone)]
 pub enum Invocation {
     Help,
+    /// "ba <subcommand> --help": that subcommand's usage.
+    SubHelp(&'static str),
     Version,
     /// "ba describe" / "ba help" (no argument means help).
     Describe(Vec<String>),
@@ -321,6 +323,17 @@ pub fn parse(argv: &[String]) -> Result<Parsed, CliError> {
         });
     };
 
+    let wants_help = rest
+        .iter()
+        .take_while(|arg| *arg != "--")
+        .any(|arg| arg == "-h" || arg == "--help");
+    if wants_help && let Some(text) = subcommand_help(&command, rest.first()) {
+        return Ok(Parsed {
+            globals,
+            invocation: Invocation::SubHelp(text),
+        });
+    }
+
     let invocation = match command.as_str() {
         "commands" => Invocation::Commands(rest),
         "describe" | "help" => Invocation::Describe(rest),
@@ -350,6 +363,60 @@ pub fn parse(argv: &[String]) -> Result<Parsed, CliError> {
     Ok(Parsed {
         globals,
         invocation,
+    })
+}
+
+/// Usage of the CLI's own subcommands for --help. Registry commands (including
+/// "ba job list --help") print their describe text instead, so they return None.
+fn subcommand_help(command: &str, first: Option<&String>) -> Option<&'static str> {
+    let bare = first.is_none_or(|arg| arg.starts_with('-'));
+    Some(match command {
+        "mcp" => concat!(
+            "Usage: ba mcp [--session NAME] [--runtime-dir PATH] [--listen ADDR [--token-file PATH] [--allow-remote]]\n\n",
+            "Serve the command registry as MCP tools: over stdio by default, or over\n",
+            "Streamable HTTP on ADDR with --listen (loopback unless --allow-remote; the\n",
+            "token comes from --token-file). The session's daemon starts on first use.\n"
+        ),
+        "daemon" => concat!(
+            "Usage: ba daemon <start|stop|status|restart|list> [NAME] [--session NAME] [--all]\n\n",
+            "Manage session daemons: start, stop, restart or report one session (NAME or\n",
+            "--session, default \"default\"), list every session, or stop them all with --all.\n"
+        ),
+        "batch" => concat!(
+            "Usage: ba batch [--file PATH] < requests.jsonl\n\n",
+            "Run one request per input line ({\"cmd\": ..., \"params\": {...}, \"id\": ...}, a\n",
+            "JSON command string, or a bare command name) and print one JSON reply per line.\n"
+        ),
+        "commands" => {
+            "Usage: ba commands [--json] [--category NAME]\n\nList every command with its category and summary.\n"
+        }
+        "describe" | "help" => {
+            "Usage: ba describe <command> [--json]\n\nPrint a command's description, parameters, result and examples.\n"
+        }
+        "search" => {
+            "Usage: ba search <term> [--json]\n\nFind commands whose name, summary or description matches.\n"
+        }
+        "docs" => concat!(
+            "Usage: ba docs [--check] [--stdout] [--path FILE]\n\n",
+            "Regenerate docs/COMMANDS.md from the registry, check that it is current, or\n",
+            "print it.\n"
+        ),
+        "job" if bare => concat!(
+            "Usage: ba job <list|status|wait|cancel> [--param value ...]\n\n",
+            "Shorthand for job.list, job.status, job.wait and job.cancel; ba describe job.wait\n",
+            "shows a subcommand's parameters.\n"
+        ),
+        "pool" if bare => concat!(
+            "Usage: ba pool <status|scale|prewarm> [--param value ...]\n\n",
+            "Shorthand for pool.status, pool.scale and pool.prewarm; ba describe pool.scale\n",
+            "shows a subcommand's parameters.\n"
+        ),
+        "config" if bare => concat!(
+            "Usage: ba config <get|set|reset> [--param value ...]\n\n",
+            "Shorthand for config.get, config.set and config.reset; ba describe config.set\n",
+            "shows a subcommand's parameters.\n"
+        ),
+        _ => return None,
     })
 }
 

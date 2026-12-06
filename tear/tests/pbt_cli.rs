@@ -1008,6 +1008,7 @@ enum RefInv {
     Daemon(Vec<String>),
     Batch(Vec<String>),
     Mcp,
+    SubHelp,
     Run { cmd: String, args: Vec<String> },
 }
 
@@ -1022,6 +1023,7 @@ fn inv_of(invocation: &Invocation) -> RefInv {
         Invocation::Daemon(v) => RefInv::Daemon(v.clone()),
         Invocation::Batch(v) => RefInv::Batch(v.clone()),
         Invocation::Mcp(_) => RefInv::Mcp,
+        Invocation::SubHelp(_) => RefInv::SubHelp,
         Invocation::Run { cmd, args } => RefInv::Run {
             cmd: cmd.clone(),
             args: args.clone(),

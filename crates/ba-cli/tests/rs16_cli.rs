@@ -1482,3 +1482,34 @@ fn mcp_handoff_exits_cleanly() {
     );
     assert!(stdout_text(&output).is_empty(), "mcp must own stdout");
 }
+
+#[test]
+fn subcommand_help_prints_usage_and_exits_zero() {
+    let runtime = TempDir::new("subhelp");
+    for (args, usage) in [
+        (&["mcp", "--help"][..], "Usage: ba mcp "),
+        (&["daemon", "-h"], "Usage: ba daemon "),
+        (&["daemon", "start", "--help"], "Usage: ba daemon "),
+        (&["batch", "--help"], "Usage: ba batch "),
+        (&["job", "--help"], "Usage: ba job "),
+        (&["pool", "-h"], "Usage: ba pool "),
+        (&["config", "--help"], "Usage: ba config "),
+        (&["commands", "--help"], "Usage: ba commands"),
+        (&["describe", "--help"], "Usage: ba describe "),
+        (&["search", "-h"], "Usage: ba search "),
+        (&["docs", "--help"], "Usage: ba docs"),
+        (&["--session", "x", "mcp", "--help"], "Usage: ba mcp "),
+    ] {
+        let output = ba(runtime.path(), args);
+        assert_eq!(output.status.code(), Some(0), "ba {args:?}: {output:?}");
+        assert!(
+            stdout_text(&output).starts_with(usage),
+            "ba {args:?} printed {:?}",
+            stdout_text(&output)
+        );
+    }
+    // A registry command under job/pool/config prints its describe text instead.
+    let output = ba(runtime.path(), &["job", "list", "--help"]);
+    assert_eq!(output.status.code(), Some(0), "{output:?}");
+    assert!(stdout_text(&output).starts_with("job.list"), "{output:?}");
+}
