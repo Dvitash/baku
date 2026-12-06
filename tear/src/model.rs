@@ -248,6 +248,9 @@ pub struct Obj {
     /// Drivers sorted by (data_path, index), one per channel.
     pub drivers: Vec<Driver>,
     pub fcurves: Vec<FCurve>,
+    /// The action holding the F-curves (None: not animated). Objects with the same id share one
+    /// action (linked duplicates), so keys on one show on all of them.
+    pub action: Option<u32>,
 }
 
 impl Obj {
@@ -269,6 +272,7 @@ impl Obj {
             custom_props: BTreeMap::new(),
             drivers: Vec::new(),
             fcurves: Vec::new(),
+            action: None,
         }
     }
 
@@ -301,6 +305,22 @@ pub struct Scene {
     pub datas: BTreeMap<u32, Data>,
     pub materials: BTreeSet<String>,
     pub next_data: u32,
+    /// Material node trees whose content the model knows (set by a nodegraph.apply replace).
+    pub graphs: BTreeMap<String, Graph>,
+}
+
+/// A material's node tree: node names and links as ("Node.socket_identifier", "Node.socket_identifier").
+#[derive(Clone, Debug, Default, Serialize, PartialEq)]
+pub struct Graph {
+    pub nodes: BTreeSet<String>,
+    pub links: BTreeSet<(String, String)>,
+}
+
+impl Graph {
+    /// The shape graph oracles report: sorted node names and sorted "from->to" link strings.
+    pub fn view(&self) -> Value {
+        json!({"nodes": self.nodes, "links": self.links.iter().map(|(a, b)| format!("{a}->{b}")).collect::<Vec<_>>()})
+    }
 }
 
 impl Scene {
