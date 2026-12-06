@@ -97,7 +97,18 @@ fn diff_samples_and_frame_camera() {
             json!({"type": "camera", "name": name, "location": [x, -10.0, 2.0]}),
         );
     }
-    ok("rna.set", json!({"path": "scene.camera", "value": "CamA"}));
+    // A pointer write reports the property's type and target struct, as rna.get does.
+    let set = ok("rna.set", json!({"path": "scene.camera", "value": "CamA"}));
+    assert_eq!(
+        (&set["type"], &set["rna_type"], &set["fixed_type"]),
+        (&json!("POINTER"), &json!("POINTER"), &json!("Object")),
+        "{set}"
+    );
+    let get = ok("rna.get", json!({"path": "scene.camera"}));
+    assert_eq!(
+        (&get["rna_type"], &get["fixed_type"]),
+        (&json!("POINTER"), &json!("Object"))
+    );
     ok(
         "marker.add",
         json!({"name": "a", "frame": 1, "camera": "CamA"}),

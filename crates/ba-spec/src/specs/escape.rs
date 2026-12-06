@@ -40,7 +40,8 @@ pub fn specs() -> Vec<CommandSpec> {
                     "array_length": {"type": "integer"},
                     "enum": {"type": "array", "items": {"type": "string"}},
                     "min": {"type": ["number", "null"]},
-                    "max": {"type": ["number", "null"]}
+                    "max": {"type": ["number", "null"]},
+                    "fixed_type": {"type": "string", "description": "POINTER and COLLECTION properties: the struct they hold (Object, Material, ...)."}
                 },
                 "required": ["path", "value", "type"],
                 "additionalProperties": false
@@ -94,6 +95,7 @@ pub fn specs() -> Vec<CommandSpec> {
                     "value": {},
                     "type": {"type": "string"},
                     "rna_type": {"type": ["string", "null"]},
+                    "fixed_type": {"type": "string", "description": "POINTER properties: the struct they point to (Object, Material, ...)."},
                     "changed": {"type": "boolean"},
                     "driver": {
                         "type": "object",

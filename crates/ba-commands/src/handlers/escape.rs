@@ -415,7 +415,7 @@ fn shaped_result(path: &str, value: Value, info: Option<&Value>) -> Value {
         if let Some(length) = info.get("array_length").and_then(Value::as_u64) {
             out["array_length"] = json!(length);
         }
-        for key in ["enum", "min", "max"] {
+        for key in ["enum", "min", "max", "fixed_type"] {
             if let Some(field) = info.get(key)
                 && !field.is_null()
             {
@@ -1087,15 +1087,22 @@ fn set_value(ctx: &mut CommandContext<'_>, params: &Value) -> Result<Value, Comm
         SetMode::Shim => {
             let (_, new_value, shim_type, type_name, changed) =
                 shim_set(ctx, path, &segments, &value)?;
+            // The shim's set reply carries no type for pointers: report the property's as
+            // rna.get does (POINTER, plus the struct it points to).
+            let shim_type = shim_type.or(rna_type);
             let type_out = shim_type.clone().unwrap_or(type_name);
-            return Ok(finish(json!({
+            let mut out = json!({
                 "path": path,
                 "previous": previous,
                 "value": new_value,
                 "type": type_out,
                 "rna_type": shim_type,
                 "changed": changed,
-            })));
+            });
+            if let Some(fixed_type) = info.get("fixed_type").filter(|t| !t.is_null()) {
+                out["fixed_type"] = fixed_type.clone();
+            }
+            return Ok(finish(out));
         }
     }
 
