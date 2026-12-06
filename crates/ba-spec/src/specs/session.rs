@@ -198,7 +198,7 @@ pub fn specs() -> Vec<CommandSpec> {
             category: "session".into(),
             summary: "Gracefully stop the daemon, release VRAM, and delete this session's snapshots.".into(),
             description: "Answers first, then stops the socket server, cleans /dev/shm snapshot files and the Unix socket, and shuts Blender down. It is a control-plane command: it answers at once, does not wait for jobs, asks a running job to stop at its next safe point and cancels queued jobs. The response carries bye=true and the session id; the connection closes immediately afterwards. Unsaved changes are lost.".into(),
-            when_to_use: "Use when finished with a session on a shared GPU host, or before upgrading/restarting. To keep work, call session.save or snapshot.save first. Use pool.scale to only reclaim warm worker daemons while keeping this session; use session.reset to clear the scene without stopping the process.".into(),
+            when_to_use: "Use when finished with a session on a shared GPU host, or before upgrading/restarting. To keep work, call session.save or snapshot.save first. Use pool.scale size=0 to record that no warm workers are wanted while keeping this session; use session.reset to clear the scene without stopping the process.".into(),
             side_effects: "Terminates the daemon process and deletes its /dev/shm snapshots. IRREVERSIBLE for unsaved scene changes.".into(),
             cost_hint: "~50 ms to answer and begin shutdown; the process exits shortly after.".into(),
             params_schema: json!({"type": "object", "properties": {}, "additionalProperties": false}),

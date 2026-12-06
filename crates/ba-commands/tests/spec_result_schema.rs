@@ -13,7 +13,8 @@
 //! dispatched with each documented example. Commands whose examples reference
 //! the guide's demo scene (HeroHead, Head, CameraRig, ...) are retried on a
 //! small generated fixture, so each safe command produces at least one real
-//! result to validate.
+//! result to validate. The side-effecting pool and bake commands are validated
+//! by `spec_result_schema_effects.rs` (and `spec_result_schema_gpu.rs`).
 
 use ba_commands::handlers::config::set_config_path_override;
 use ba_commands::{HandlerRegistry, SessionState};
@@ -54,23 +55,6 @@ const SIDE_EFFECTING: &[&str] = &[
     "snapshot.list",
     "snapshot.restore",
     "snapshot.save",
-];
-
-/// Commands whose real result still violates its published schema. They are
-/// product gaps, not schema-text drift, so this test records them instead of
-/// rewriting their contract. Keep the list exact: fixing one must also remove
-/// it here, and a new violation fails the test.
-const KNOWN_RESULT_SCHEMA_DRIFT: &[(&str, &str)] = &[
-    (
-        "addon.list",
-        "real rows are {name,enabled,loaded,is_extension,version,description,author,category,location,support,filepath} \
-         plus top-level total/enabled_count/disabled_count/addon_paths/refresh; the schema promises count and \
-         module/name/source rows",
-    ),
-    (
-        "scene.inspect",
-        "real collections rows are {name,objects}; the schema also requires parent, which the scene_full shim does not emit",
-    ),
 ];
 
 /// Objects and materials documented examples expect to exist (the AGENT_GUIDE
@@ -287,23 +271,16 @@ fn every_safe_command_result_matches_its_result_schema() {
     set_config_path_override(None);
     let _ = fs::remove_dir_all(&dir);
 
-    let expected: std::collections::BTreeSet<&str> = KNOWN_RESULT_SCHEMA_DRIFT
-        .iter()
-        .map(|(name, _)| *name)
-        .collect();
-    let actual: std::collections::BTreeSet<&str> = drift.keys().map(String::as_str).collect();
-    let unexpected: Vec<&str> = actual.difference(&expected).copied().collect();
-    let fixed: Vec<&str> = expected.difference(&actual).copied().collect();
     let details: Vec<String> = drift
         .iter()
         .flat_map(|(name, rows)| rows.iter().map(move |row| format!("{name} {row}")))
         .collect();
 
     assert!(
-        unexpected.is_empty() && fixed.is_empty(),
+        drift.is_empty(),
         "{checked} examples dispatched, {results} results validated, {skipped} side-effecting examples skipped; \
-         result-schema drift changed. New/unexpected: {unexpected:?}; known drift that no longer reproduces \
-         (remove it from KNOWN_RESULT_SCHEMA_DRIFT): {fixed:?}\n{}",
+         these results do not match their result_schema: {:?}\n{}",
+        drift.keys().collect::<Vec<_>>(),
         details.join("\n")
     );
     assert!(

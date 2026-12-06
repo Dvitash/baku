@@ -92,7 +92,7 @@ impl PrewarmParams {
         let frames = int_param(params, &["frames", "frame_count"], 2, 1, 64)?;
         let width = int_param(params, &["width"], 160, 16, 1920)?;
         let height = int_param(params, &["height"], 90, 16, 1080)?;
-        let samples = int_param(params, &["samples"], 2, 1, 32)?;
+        let samples = int_param(params, &["samples"], 2, 1, 64)?;
         Ok(Self {
             mode,
             engine,
@@ -313,20 +313,25 @@ fn handle_scale(ctx: &mut CommandContext<'_>, params: &Value) -> Result<Value, C
         )
         .with_hint("Each warm worker is a full Blender process; 0-8 is typical."));
     }
+    let previous_size = ctx.config.pool_size;
     ctx.config.pool_size = size as usize;
     let (persisted, path, persist_error) = match crate::handlers::config::persist_config(ctx.config)
     {
         Ok((path, _bytes)) => (true, Some(path), None),
         Err(err) => (false, None, Some(err)),
     };
+    // The daemon records the desired size; it never spawns or stops worker
+    // processes itself, so started/stopped are always 0 here.
     Ok(json!({
-        "requested": size,
+        "previous_size": previous_size,
+        "size": size,
+        "started": 0,
+        "stopped": 0,
         "pool_size": ctx.config.pool_size,
         "persisted": persisted,
         "path": path,
         "persist_error": persist_error,
-        "note": "The desired pool size is stored in BaConfig.pool_size; ba-supervisor starts or stops warm worker daemons to match it.",
-        "hint": "Run 'ba pool status' to inspect live workers.",
+        "note": "The desired pool size is stored in BaConfig.pool_size; this daemon does not start or stop worker processes itself (ba-supervisor's WorkerPool owns them).",
     }))
 }
 

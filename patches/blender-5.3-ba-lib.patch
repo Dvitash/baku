@@ -4693,10 +4693,10 @@ index 00000000..7e2d7071
 +}  // extern "C"
 diff --git a/source/creator/ba_shim_extra.cc b/source/creator/ba_shim_extra.cc
 new file mode 100644
-index 00000000..4927536c
+index 00000000..1759a34f
 --- /dev/null
 +++ b/source/creator/ba_shim_extra.cc
-@@ -0,0 +1,1011 @@
+@@ -0,0 +1,1098 @@
 +/* SPDX-FileCopyrightText: 2026 blender-agent contributors
 + * SPDX-License-Identifier: GPL-3.0-or-later
 + *
@@ -4707,6 +4707,7 @@ index 00000000..4927536c
 +#include "ba_shim_internal.hh"
 +
 +#include <algorithm>
++#include <chrono>
 +#include <cmath>
 +#include <cstring>
 +#include <set>
@@ -4742,6 +4743,7 @@ index 00000000..4927536c
 +
 +#include "BKE_blender_version.h"
 +#include "BKE_collection.hh"
++#include "BKE_constraint.h"
 +#include "BKE_fcurve_driver.h"
 +#include "BKE_idprop.hh"
 +#include "BKE_image.hh"
@@ -4761,6 +4763,7 @@ index 00000000..4927536c
 +#include "DEG_depsgraph_query.hh"
 +
 +#include "RNA_access.hh"
++#include "RNA_enum_types.hh"
 +#include "RNA_prototypes.hh"
 +#include "intern/rna_internal_types.hh"
 +#include "RNA_types.hh"
@@ -4908,9 +4911,27 @@ index 00000000..4927536c
 +    else out->append("world", std::make_shared<NullValue>());
 +
 +    auto cols = out->append_array("collections");
++    /* First collection (scene master first, then bmain order) that links col_ptr
++     * as a child; nullptr for the master collection and orphans. */
++    auto parent_name = [&](Collection *col_ptr) -> const char * {
++      auto has_child = [&](Collection *parent) {
++        for (CollectionChild &child : parent->children) {
++          if (child.collection == col_ptr) return true;
++        }
++        return false;
++      };
++      if (col_ptr == scene->master_collection) return nullptr;
++      if (has_child(scene->master_collection)) return "Scene Collection";
++      for (Collection &col : bmain->collections) {
++        if (&col != col_ptr && has_child(&col)) return col.id.name + 2;
++      }
++      return nullptr;
++    };
 +    auto add_col = [&](const char *cname, Collection *col_ptr) {
 +      auto cd = cols->append_dict();
 +      cd->append_str("name", cname);
++      if (const char *pname = parent_name(col_ptr)) cd->append_str("parent", pname);
++      else cd->append("parent", std::make_shared<NullValue>());
 +      auto cobjs = cd->append_array("objects");
 +      for (Object &ob : bmain->objects) {
 +        if (BKE_collection_has_object(col_ptr, &ob)) cobjs->append_str(ob.id.name + 2);
@@ -4952,9 +4973,21 @@ index 00000000..4927536c
 +      od->append_bool("hide_viewport", (ob.visibility_flag & OB_HIDE_VIEWPORT) != 0);
 +      od->append_bool("hide_render", (ob.visibility_flag & OB_HIDE_RENDER) != 0);
 +      auto mods = od->append_array("modifiers");
-+      for (const ModifierData &md : ob.modifiers) mods->append_str(md.name);
++      for (const ModifierData &md : ob.modifiers) {
++        const char *ident = "";
++        RNA_enum_identifier(rna_enum_object_modifier_type_items, md.type, &ident);
++        auto m = mods->append_dict();
++        m->append_str("name", md.name);
++        m->append_str("type", ident);
++      }
 +      auto cons = od->append_array("constraints");
-+      for (const bConstraint &con : ob.constraints) cons->append_str(con.name);
++      for (const bConstraint &con : ob.constraints) {
++        const char *ident = "";
++        RNA_enum_identifier(rna_enum_constraint_type_items, con.type, &ident);
++        auto c = cons->append_dict();
++        c->append_str("name", con.name);
++        c->append_str("type", ident);
++      }
 +      auto omats = od->append_array("materials");
 +      for (int s = 0; s < ob.totcol; ++s) {
 +        Material *m = BKE_object_material_get(&ob, s + 1);
@@ -5076,7 +5109,10 @@ index 00000000..4927536c
 +    auto mods = out->append_array("modifiers");
 +    for (const ModifierData &md : ob->modifiers) {
 +      auto m = mods->append_dict();
++      const char *ident = "";
++      RNA_enum_identifier(rna_enum_object_modifier_type_items, md.type, &ident);
 +      m->append_str("name", md.name);
++      m->append_str("type", ident);
 +      m->append_int("type_int", md.type);
 +      m->append_bool("show_viewport", (md.mode & eModifierMode_Realtime) != 0);
 +      m->append_bool("show_render", (md.mode & eModifierMode_Render) != 0);
@@ -5084,7 +5120,27 @@ index 00000000..4927536c
 +    auto cons = out->append_array("constraints");
 +    for (const bConstraint &con : ob->constraints) {
 +      auto c = cons->append_dict();
++      const char *ident = "";
++      RNA_enum_identifier(rna_enum_constraint_type_items, con.type, &ident);
 +      c->append_str("name", con.name);
++      c->append_str("type", ident);
++      /* First target (most constraints have exactly one); null when unset. */
++      Object *target = nullptr;
++      std::string subtarget;
++      ListBaseT<bConstraintTarget> targets{};
++      bConstraint *con_mut = const_cast<bConstraint *>(&con);
++      if (BKE_constraint_targets_get(con_mut, &targets)) {
++        for (bConstraintTarget &ct : targets) {
++          target = ct.tar;
++          subtarget = ct.subtarget;
++          break;
++        }
++        BKE_constraint_targets_flush(con_mut, &targets, true);
++      }
++      if (target) c->append_str("target", target->id.name + 2);
++      else c->append("target", std::make_shared<NullValue>());
++      if (!subtarget.empty()) c->append_str("subtarget", subtarget);
++      else c->append("subtarget", std::make_shared<NullValue>());
 +      c->append_double("influence", con.enforce);
 +      c->append_bool("mute", (con.flag & CONSTRAINT_OFF) != 0);
 +    }
@@ -5526,9 +5582,22 @@ index 00000000..4927536c
 +    }
 +  }
 +
++  /* Optional PTCACHE_TYPE_* filter; absent means every point-cache type. */
++  std::set<int> filter_types;
++  bool has_type_filter = false;
++  if (const auto *pt_l = d->lookup("pt_types")) {
++    if (const auto *pa = (*pt_l)->as_array_value()) {
++      has_type_filter = true;
++      for (const auto &el : pa->elements()) {
++        if (auto *iv = el->as_int_value()) filter_types.insert(static_cast<int>(iv->value()));
++      }
++    }
++  }
++
 +  int fstart = static_cast<int>(d->lookup_int("frame_start").value_or(scene->r.sfra));
 +  int fend = static_cast<int>(d->lookup_int("frame_end").value_or(scene->r.efra));
 +  int fstep = static_cast<int>(d->lookup_int("frame_step").value_or(1));
++  bool overwrite = d->lookup_bool("overwrite").value_or(true);
 +
 +  auto out = std::make_shared<DictionaryValue>();
 +  auto caches_arr = out->append_array("caches");
@@ -5539,8 +5608,23 @@ index 00000000..4927536c
 +    ListBaseT<PTCacheID> pidlist{};
 +    BKE_ptcache_ids_from_object(&pidlist, &ob, scene, 0);
 +    for (PTCacheID &pid : pidlist) {
++      if (has_type_filter && !filter_types.count(int(pid.type))) continue;
 +      if (pid.cache) {
 +        if (std::strcmp(op, "bake") == 0) {
++          if (pid.cache->flag & PTCACHE_BAKED) {
++            if (!overwrite) {
++              auto cd = caches_arr->append_dict();
++              cd->append_str("object", ob.id.name + 2);
++              cd->append_int("type", pid.type);
++              cd->append_bool("baked", false);
++              cd->append_bool("skipped", true);
++              continue;
++            }
++            /* overwrite: drop the stale bake, otherwise BKE_ptcache_bake keeps it. */
++            BKE_ptcache_id_clear(&pid, PTCACHE_CLEAR_ALL, 0);
++            pid.cache->flag &= ~PTCACHE_BAKED;
++          }
++          const auto t0 = std::chrono::steady_clock::now();
 +          pid.cache->startframe = fstart;
 +          pid.cache->endframe = fend;
 +          pid.cache->step = std::max(1, fstep);
@@ -5554,10 +5638,13 @@ index 00000000..4927536c
 +          baker.anim_init = false;
 +          baker.quick_step = std::max(1, fstep);
 +          BKE_ptcache_bake(&baker);
++          const double ms =
++              std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
 +          auto cd = caches_arr->append_dict();
 +          cd->append_str("object", ob.id.name + 2);
 +          cd->append_int("type", pid.type);
-+          cd->append_bool("baked", true);
++          cd->append_bool("baked", (pid.cache->flag & PTCACHE_BAKED) != 0);
++          cd->append_double("ms", ms);
 +          processed++;
 +        }
 +        else if (std::strcmp(op, "clear") == 0) {

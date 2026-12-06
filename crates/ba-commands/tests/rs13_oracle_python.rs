@@ -784,7 +784,10 @@ result = [list(sys.argv), list(sys.path)]"}),
             json!({"refresh": true, "query": "rs13_demo_addon"}),
         )
         .expect("addon.list");
-    assert_eq!(listed["total"], 1, "listed: {listed}");
+    assert_eq!(listed["count"], 1, "listed: {listed}");
+    assert_eq!(listed["addons"][0]["module"], "rs13_demo_addon");
+    assert_eq!(listed["addons"][0]["name"], "RS13 Demo Addon");
+    assert_eq!(listed["addons"][0]["source"], "USER");
     assert_eq!(listed["addons"][0]["enabled"], true);
     assert_eq!(listed["addons"][0]["author"], "RS13");
     assert_eq!(listed["addons"][0]["version"], "1.2.3");

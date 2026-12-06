@@ -36,7 +36,7 @@ fn baked_item_schema() -> Value {
             "kind": {"type": "string", "enum": BAKE_KINDS},
             "frame_start": {"type": "integer"},
             "frame_end": {"type": "integer"},
-            "frames": {"type": "integer"},
+            "frames": {"type": "integer", "description": "Cached frames (frame_end - frame_start) / step + 1."},
             "ms": {"type": "number", "description": "Bake wall time for this object/cache in milliseconds."}
         },
         "required": ["object", "kind", "frame_start", "frame_end", "frames", "ms"],
@@ -77,19 +77,37 @@ pub fn specs() -> Vec<CommandSpec> {
             result_schema: json!({
                 "type": "object",
                 "properties": {
-                    "count": {"type": "integer"},
-                    "baked": {"type": "array", "items": baked_item_schema()},
+                    "count": {"type": "integer", "minimum": 0, "description": "Caches baked by this call (rows in baked)."},
+                    "baked": {"type": "array", "items": baked_item_schema(), "description": "One row per baked point cache or geometry-nodes simulation. Geometry-nodes rows use the scene frame range, which is what Blender's simulation bake uses."},
+                    "skipped": {
+                        "type": "array",
+                        "description": "Caches left as they were: already baked and overwrite=false.",
+                        "items": {
+                            "type": "object",
+                            "properties": {
+                                "object": {"type": "string"},
+                                "kind": {"type": "string", "enum": BAKE_KINDS},
+                                "reason": {"type": "string", "enum": ["already_baked"]}
+                            },
+                            "required": ["object", "kind", "reason"],
+                            "additionalProperties": false
+                        }
+                    },
+                    "errors": {"type": "array", "items": {"type": "string"}, "description": "Caches that matched but did not bake."},
                     "frame_range": {
                         "type": "array",
                         "items": {"type": "integer"},
                         "minItems": 2,
                         "maxItems": 2,
-                        "description": "Inclusive [frame_start, frame_end] that was baked."
+                        "description": "Inclusive [frame_start, frame_end] that was requested."
                     },
-                    "total_frames": {"type": "integer"},
-                    "total_ms": {"type": "number"}
+                    "step": {"type": "integer", "minimum": 1, "description": "Cache sampling step that was used."},
+                    "total_frames": {"type": "integer", "minimum": 0, "description": "Sum of frames over baked rows."},
+                    "total_ms": {"type": "number", "minimum": 0},
+                    "types": {"type": "array", "items": {"type": "string"}, "description": "Simulation families the kind selected (lowercase internal names)."},
+                    "requested_objects": {"type": "array", "items": {"type": "string"}, "description": "Object filter from the request; empty means every object."}
                 },
-                "required": ["count", "baked", "frame_range", "total_frames", "total_ms"],
+                "required": ["count", "baked", "skipped", "errors", "frame_range", "step", "total_frames", "total_ms", "types", "requested_objects"],
                 "additionalProperties": false
             }),
             examples: vec![

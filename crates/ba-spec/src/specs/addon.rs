@@ -40,25 +40,36 @@ pub fn specs() -> Vec<CommandSpec> {
             result_schema: json!({
                 "type": "object",
                 "properties": {
-                    "count": {"type": "integer"},
+                    "count": {"type": "integer", "minimum": 0, "description": "Rows in addons (after enabled_only)."},
+                    "enabled_count": {"type": "integer", "minimum": 0},
+                    "disabled_count": {"type": "integer", "minimum": 0},
                     "addons": {
                         "type": "array",
+                        "description": "One row per add-on or extension, sorted by module.",
                         "items": {
                             "type": "object",
                             "properties": {
-                                "module": {"type": "string", "description": "Add-on module or extension package id."},
-                                "name": {"type": "string"},
+                                "module": {"type": "string", "description": "Add-on module or extension package id: pass it as module to addon.enable/disable."},
+                                "name": {"type": "string", "description": "Human name from bl_info/manifest (the module id when it has none)."},
                                 "version": {"type": ["string", "null"]},
                                 "enabled": {"type": "boolean"},
-                                "source": {"type": "string", "description": "BUILTIN, USER, EXTENSION or SYSTEM."},
-                                "description": {"type": "string"}
+                                "loaded": {"type": "boolean", "description": "True when the module is imported in this session."},
+                                "source": {"type": "string", "enum": ["BUILTIN", "USER", "EXTENSION", "SYSTEM"], "description": "BUILTIN ships with Blender, USER is in the user scripts directory, EXTENSION is a Blender 5.x extension package, SYSTEM is any other scripts directory."},
+                                "description": {"type": "string"},
+                                "author": {"type": "string"},
+                                "category": {"type": "string"},
+                                "location": {"type": "string"},
+                                "support": {"type": "string"},
+                                "filepath": {"type": ["string", "null"], "description": "Module file on disk."}
                             },
-                            "required": ["module", "name", "enabled", "source"],
+                            "required": ["module", "name", "version", "enabled", "loaded", "source", "description", "author", "category", "location", "support", "filepath"],
                             "additionalProperties": false
                         }
-                    }
+                    },
+                    "addon_paths": {"type": "array", "items": {"type": "string"}, "description": "Directories Blender scans for add-ons."},
+                    "refresh": {"type": "boolean", "description": "True when the module list was rescanned from disk."}
                 },
-                "required": ["count", "addons"],
+                "required": ["count", "enabled_count", "disabled_count", "addons", "addon_paths", "refresh"],
                 "additionalProperties": false
             }),
             examples: vec![

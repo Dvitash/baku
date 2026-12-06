@@ -480,18 +480,15 @@ fn bake_and_assets_in_process() {
         &specs,
         &names,
         bake::handle_physics,
-        json!({"type": "cloth", "objects": ["ClothA"], "frame_start": 1, "frame_end": 3}),
+        json!({"kind": "CLOTH", "objects": ["ClothA"], "frame_start": 1, "frame_end": 3}),
     )
     .expect("cloth bake");
-    assert_eq!(baked["baked_count"], 1, "cloth bake: {}", baked);
-    assert_eq!(baked["error_count"], 0);
+    assert_eq!(baked["count"], 1, "cloth bake: {}", baked);
+    assert_eq!(baked["errors"].as_array().unwrap().len(), 0);
     assert_eq!(baked["baked"][0]["object"], "ClothA");
-    assert_eq!(baked["baked"][0]["type"], "cloth");
-    assert_eq!(baked["baked"][0]["is_baked"], true);
-    let caches = baked["caches"].as_array().unwrap();
-    assert_eq!(caches.len(), 1, "filtered inventory: {}", baked);
-    assert_eq!(caches[0]["object"], "ClothA");
-    assert_eq!(caches[0]["is_baked"], false);
+    assert_eq!(baked["baked"][0]["kind"], "CLOTH");
+    assert_eq!(baked["baked"][0]["frames"], 3);
+    assert_eq!(baked["frame_range"], json!([1, 3]));
 
     let cleared = call(
         &eng,
@@ -514,10 +511,10 @@ fn bake_and_assets_in_process() {
         &specs,
         &names,
         bake::handle_physics,
-        json!({"type": "cloth", "frame_start": 1, "frame_end": 2}),
+        json!({"kind": "CLOTH", "frame_start": 1, "frame_end": 2}),
     )
     .expect("cloth bake all");
-    assert_eq!(baked["baked_count"], 2, "cloth bake all: {}", baked);
+    assert_eq!(baked["count"], 2, "cloth bake all: {}", baked);
     let cleared = call(
         &eng,
         &mut state,
@@ -549,12 +546,11 @@ fn bake_and_assets_in_process() {
         &specs,
         &names,
         bake::handle_physics,
-        json!({"type": "rigidbody", "frame_start": 1, "frame_end": 2}),
+        json!({"kind": "RIGIDBODY", "frame_start": 1, "frame_end": 2}),
     )
     .expect("rigidbody bake");
-    assert_eq!(baked["baked_count"], 1, "rigidbody bake: {}", baked);
-    assert_eq!(baked["baked"][0]["type"], "rigidbody");
-    assert_eq!(baked["baked"][0]["is_baked"], true);
+    assert_eq!(baked["count"], 1, "rigidbody bake: {}", baked);
+    assert_eq!(baked["baked"][0]["kind"], "RIGIDBODY");
 
     // Geometry Nodes simulation cache.
     reset(&eng);
@@ -583,13 +579,18 @@ fn bake_and_assets_in_process() {
         &specs,
         &names,
         bake::handle_physics,
-        json!({"type": "geometry_nodes", "frame_start": 1, "frame_end": 3}),
+        json!({"kind": "GEONODES", "frame_start": 1, "frame_end": 3}),
     )
     .expect("geonodes bake");
-    assert_eq!(baked["error_count"], 0, "geonodes bake: {}", baked);
-    assert_eq!(baked["geometry_nodes"]["baked"], true);
-    assert_eq!(baked["geometry_nodes"]["objects"][0], "GNPlane");
-    assert_eq!(baked["baked_count"], 1, "geonodes bake: {}", baked);
+    assert_eq!(
+        baked["errors"].as_array().unwrap().len(),
+        0,
+        "geonodes bake: {}",
+        baked
+    );
+    assert_eq!(baked["baked"][0]["object"], "GNPlane");
+    assert_eq!(baked["baked"][0]["kind"], "GEONODES");
+    assert_eq!(baked["count"], 1, "geonodes bake: {}", baked);
 
     let cleared = call(
         &eng,
@@ -611,11 +612,10 @@ fn bake_and_assets_in_process() {
         &specs,
         &names,
         bake::handle_physics,
-        json!({"type": "fluid", "frame_start": 1, "frame_end": 2}),
+        json!({"kind": "FLUID", "frame_start": 1, "frame_end": 2}),
     )
     .expect("fluid no-op");
-    assert_eq!(fluid["baked_count"], 0);
-    assert_eq!(fluid["fluid_domains"].as_array().unwrap().len(), 0);
+    assert_eq!(fluid["count"], 0);
 
     // Bake validation errors.
     let bad_type = expect_err(

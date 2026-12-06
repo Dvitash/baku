@@ -43,11 +43,11 @@ pub fn specs() -> Vec<CommandSpec> {
         CommandSpec {
             name: "pool.scale".into(),
             category: "pool".into(),
-            summary: "Grow or shrink the warm worker pool to an exact size.".into(),
-            description: "Starts or stops warm ba-daemon workers so the pool has exactly 'size' members. New workers pre-load Blender and share the persistent Vulkan/Cycles shader cache; stopped workers are asked to shut down and release VRAM. Busy workers are allowed to finish their current job before stopping, so the reported size may briefly exceed the request while draining. size=0 shuts the pool down while leaving the main session daemon running.".into(),
-            when_to_use: "Use to add capacity before heavy parallel renders/contact sheets, or shrink to free VRAM on a shared GPU. Use pool.prewarm to compile shaders on existing workers; use config.set pool_size to make the size persistent across daemon restarts; use session.shutdown to stop the session daemon itself.".into(),
-            side_effects: "Spawns or stops OS processes and allocates/frees their VRAM and memory. Changes are not persisted unless config.set pool_size is also used. Does not modify scene data or jobs running on the main daemon.".into(),
-            cost_hint: "~150-700 ms per started worker (cold start; shader cache only helps the first render, not process startup); stopping is fast but busy workers drain first. No cost when the size already matches.".into(),
+            summary: "Set the desired warm worker pool size (config pool_size).".into(),
+            description: "Records 'size' as this daemon's desired warm-pool size: it updates config pool_size and writes it to the config file, and reports the previous size. The daemon does not start or stop worker processes itself: warm ba-daemon workers are spawned and stopped by the ba-supervisor WorkerPool, so started and stopped are always 0 here. size=0 records that no extra workers are wanted; the main session daemon keeps running.".into(),
+            when_to_use: "Use to record how many warm workers a parallel render should use, or set it back to 0 when done. Use pool.status to read the size back and pool.prewarm to warm this daemon's shaders; use session.shutdown to stop the session daemon itself.".into(),
+            side_effects: "Writes pool_size to the config file (reported as persisted/path, or persist_error). Spawns and stops no processes and does not touch VRAM, scene data or jobs.".into(),
+            cost_hint: "< 5 ms (one small config file write).".into(),
             params_schema: json!({
                 "type": "object",
                 "properties": {
@@ -59,12 +59,18 @@ pub fn specs() -> Vec<CommandSpec> {
             result_schema: json!({
                 "type": "object",
                 "properties": {
-                    "previous_size": {"type": "integer", "minimum": 0},
+                    "previous_size": {"type": "integer", "minimum": 0, "description": "Configured pool size before this call."},
                     "size": {"type": "integer", "minimum": 0, "description": "Size requested."},
-                    "started": {"type": "integer", "minimum": 0, "description": "Workers started by this call."},
-                    "stopped": {"type": "integer", "minimum": 0, "description": "Workers asked to stop by this call."}
+                    "started": {"type": "integer", "minimum": 0, "description": "Worker processes started by this call (always 0: the daemon only records the size)."},
+                    "stopped": {"type": "integer", "minimum": 0, "description": "Worker processes stopped by this call (always 0: the daemon only records the size)."},
+                    "pool_size": {"type": "integer", "minimum": 0, "description": "Configured pool size after this call."},
+                    "persisted": {"type": "boolean", "description": "True when the config file was written."},
+                    "path": {"type": ["string", "null"], "description": "Config file that was written, or null when persisting failed."},
+                    "persist_error": {"type": ["string", "null"], "description": "Why the config file could not be written, or null."},
+                    "note": {"type": "string"}
                 },
-                "required": ["previous_size", "size", "started", "stopped"]
+                "required": ["previous_size", "size", "started", "stopped", "pool_size", "persisted", "path", "persist_error", "note"],
+                "additionalProperties": false
             }),
             examples: vec![
                 CommandExample { params: json!({"size": 4}), note: "Have four warm workers for parallel 320p sequence chunks.".into() },
@@ -77,19 +83,19 @@ pub fn specs() -> Vec<CommandSpec> {
         CommandSpec {
             name: "pool.prewarm".into(),
             category: "pool".into(),
-            summary: "Compile and cache GPU shaders on warm workers before rendering.".into(),
-            description: "Asks the pool's warm workers to load the shared Vulkan pipeline cache and Cycles kernels (optionally only the first N workers) so the next render skips cold shader compilation. Waits until prewarming finishes or timeout_s expires and reports how many workers succeeded, how many failed, elapsed seconds, and the shared cache directory. Idempotent: workers already warm return quickly.".into(),
-            when_to_use: "Use after pool.scale or a cold boot on a new machine, before a latency-sensitive render sequence, to turn a 40-65 s cold compile into a ~1.5 s warm-cache hit. Use pool.status to inspect warmth, and pool.scale if no workers exist yet. Do not use it to change cache location; that is config.set cache_dir.".into(),
-            side_effects: "Runs GPU work on idle workers and writes to the shared shader cache directory. Busy workers are skipped rather than interrupted. Prewarming holds VRAM while it runs; no scene data changes.".into(),
-            cost_hint: "~1.5 s when the shared disk cache is warm; up to ~45-65 s for a cold cache. Returns timeouts with failed counts instead of blocking forever.".into(),
+            summary: "Compile and cache this daemon's GPU shaders before rendering.".into(),
+            description: "Renders a tiny frame range (default 2 frames at 160x90, Workbench) through this daemon's real render path so Vulkan pipelines and Cycles kernels land in the shared disk shader cache and the next render skips cold compilation. It warms this daemon only; ba-supervisor prewarms each pool worker by sending it this command. Three results: prewarmed=true with the frames and timings it rendered; prewarmed=true, skipped=true, reason=already_warm when this daemon was already warmed (force=true re-renders); or prewarmed=false with reason gpu_disabled (the daemon was started without GPU init, so it refuses to allocate VRAM) or no_active_camera (open a scene with a camera first). Submit with background=true to run it as a job with per-frame progress that job.cancel can stop.".into(),
+            when_to_use: "Use after a cold boot on a new machine, before a latency-sensitive render sequence, to turn a 40-65 s cold compile into a ~1.5 s warm-cache hit. Use pool.status to inspect warmth and the cache directory. Do not use it to change cache location; that is config.set cache_dir.".into(),
+            side_effects: "Runs GPU work in this daemon (only when it was started with GPU init) and writes to the shared shader cache directory; the rendered frames go to a temp directory that is removed afterwards. Holds VRAM while it runs; no scene data changes.".into(),
+            cost_hint: "~1.5 s when the shared disk cache is warm; up to ~45-65 s for a cold cache. Instant when GPU init is disabled or the daemon is already warm.".into(),
             params_schema: json!({
                 "type": "object",
                 "properties": {
-                    "workers": {"type": "integer", "minimum": 1, "maximum": 64, "description": "Prewarm only the first N workers (default: all idle workers)."},
-                    "timeout_s": {"type": "number", "minimum": 1, "maximum": 3600, "default": 120, "description": "Maximum seconds to wait for prewarming."},
+                    "workers": {"type": "integer", "minimum": 1, "maximum": 64, "description": "Accepted for compatibility and ignored: a daemon warms only itself."},
+                    "timeout_s": {"type": "number", "minimum": 1, "maximum": 3600, "description": "Accepted for compatibility and ignored; use background=true plus job.wait/job.cancel to bound the wait."},
                     "mode": {"type": "string", "enum": ["workbench", "eevee_fast", "eevee_full"], "description": "Prewarm render mode."},
                     "preview_mode": {"type": "string", "enum": ["workbench", "eevee_fast", "eevee_full"], "description": "Alias for mode."},
-                    "frames": {"type": "integer", "minimum": 1, "maximum": 64, "description": "Tiny prewarm frame count (default 1)."},
+                    "frames": {"type": "integer", "minimum": 1, "maximum": 64, "description": "Tiny prewarm frame count (default 2)."},
                     "width": {"type": "integer", "minimum": 16, "maximum": 1024, "description": "Prewarm width in pixels."},
                     "height": {"type": "integer", "minimum": 16, "maximum": 1024, "description": "Prewarm height in pixels."},
                     "samples": {"type": "integer", "minimum": 1, "maximum": 64, "description": "Prewarm sample count."},
@@ -99,17 +105,57 @@ pub fn specs() -> Vec<CommandSpec> {
             }),
             result_schema: json!({
                 "type": "object",
-                "properties": {
-                    "prewarmed": {"type": "integer", "minimum": 0, "description": "Workers that finished prewarming successfully."},
-                    "failed": {"type": "integer", "minimum": 0, "description": "Workers that failed or did not finish before the timeout."},
-                    "elapsed_s": {"type": "number", "minimum": 0},
-                    "cache_dir": {"type": ["string", "null"], "description": "Shared cache directory that was warmed."}
-                },
-                "required": ["prewarmed", "failed", "elapsed_s", "cache_dir"]
+                "required": ["prewarmed", "mode"],
+                "oneOf": [
+                    {
+                        "type": "object",
+                        "description": "This call warmed the daemon.",
+                        "properties": {
+                            "prewarmed": {"const": true},
+                            "mode": {"type": "string", "enum": ["workbench", "eevee_fast", "eevee_full"]},
+                            "engine": {"type": "string", "description": "Render engine id used (BLENDER_WORKBENCH or BLENDER_EEVEE)."},
+                            "frames": {"type": "integer", "minimum": 0, "description": "Frames rendered."},
+                            "width": {"type": "integer"},
+                            "height": {"type": "integer"},
+                            "samples": {"type": "integer"},
+                            "simplify_subdiv": {"type": "integer", "description": "Simplify subdivision level used (-1 = scene setting)."},
+                            "total_ms": {"type": "number", "minimum": 0},
+                            "per_frame_ms": {"type": "number", "minimum": 0}
+                        },
+                        "required": ["prewarmed", "mode", "engine", "frames", "width", "height", "samples", "simplify_subdiv", "total_ms", "per_frame_ms"],
+                        "additionalProperties": false
+                    },
+                    {
+                        "type": "object",
+                        "description": "Already warm; nothing rendered (pass force=true to re-render).",
+                        "properties": {
+                            "prewarmed": {"const": true},
+                            "skipped": {"const": true},
+                            "reason": {"const": "already_warm"},
+                            "mode": {"type": "string", "enum": ["workbench", "eevee_fast", "eevee_full"]},
+                            "frames_total": {"type": "integer", "minimum": 0, "description": "Frames rendered by earlier prewarms in this daemon."}
+                        },
+                        "required": ["prewarmed", "skipped", "reason", "mode", "frames_total"],
+                        "additionalProperties": false
+                    },
+                    {
+                        "type": "object",
+                        "description": "Not warmed: the daemon has no GPU init or the scene has no active camera.",
+                        "properties": {
+                            "prewarmed": {"const": false},
+                            "reason": {"type": "string", "enum": ["gpu_disabled", "no_active_camera"]},
+                            "mode": {"type": "string", "enum": ["workbench", "eevee_fast", "eevee_full"]},
+                            "engine": {"type": "string"},
+                            "hint": {"type": "string"}
+                        },
+                        "required": ["prewarmed", "reason", "mode", "engine", "hint"],
+                        "additionalProperties": false
+                    }
+                ]
             }),
             examples: vec![
-                CommandExample { params: json!({}), note: "Prewarm every idle worker with the default 120 s budget.".into() },
-                CommandExample { params: json!({"workers": 2, "timeout_s": 300}), note: "Prewarm two workers on a cold cache with a longer budget.".into() },
+                CommandExample { params: json!({}), note: "Warm this daemon with two tiny Workbench frames.".into() },
+                CommandExample { params: json!({"mode": "eevee_fast", "frames": 1, "force": true}), note: "Re-warm the EEVEE pipelines even if this daemon is already warm.".into() },
             ],
             mutating: true,
             returns_image: false,

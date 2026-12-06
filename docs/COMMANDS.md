@@ -295,14 +295,24 @@ List installed Blender add-ons and extensions with enabled state and source.
 
 | Field | Type | Description |
 | --- | --- | --- |
-| `addons` | array<object> | — |
+| `addon_paths` | array<string> | Directories Blender scans for add-ons. |
+| `addons` | array<object> | One row per add-on or extension, sorted by module. |
+| `addons[].author` | string | — |
+| `addons[].category` | string | — |
 | `addons[].description` | string | — |
 | `addons[].enabled` | boolean | — |
-| `addons[].module` | string | Add-on module or extension package id. |
-| `addons[].name` | string | — |
-| `addons[].source` | string | BUILTIN, USER, EXTENSION or SYSTEM. |
+| `addons[].filepath` | null | string | Module file on disk. |
+| `addons[].loaded` | boolean | True when the module is imported in this session. |
+| `addons[].location` | string | — |
+| `addons[].module` | string | Add-on module or extension package id: pass it as module to addon.enable/disable. |
+| `addons[].name` | string | Human name from bl_info/manifest (the module id when it has none). |
+| `addons[].source` | enum("BUILTIN" | "USER" | "EXTENSION" | "SYSTEM") | BUILTIN ships with Blender, USER is in the user scripts directory, EXTENSION is a Blender 5.x extension package, SYSTEM is any other scripts directory. |
+| `addons[].support` | string | — |
 | `addons[].version` | null | string | — |
-| `count` | integer | — |
+| `count` | integer (min 0) | Rows in addons (after enabled_only). |
+| `disabled_count` | integer (min 0) | — |
+| `enabled_count` | integer (min 0) | — |
+| `refresh` | boolean | True when the module list was rescanned from disk. |
 
 #### Examples
 
@@ -852,17 +862,25 @@ Bake physics or geometry-nodes simulations for a frame range into the point cach
 
 | Field | Type | Description |
 | --- | --- | --- |
-| `baked` | array<object> | — |
+| `baked` | array<object> | One row per baked point cache or geometry-nodes simulation. Geometry-nodes rows use the scene frame range, which is what Blender's simulation bake uses. |
 | `baked[].frame_end` | integer | — |
 | `baked[].frame_start` | integer | — |
-| `baked[].frames` | integer | — |
+| `baked[].frames` | integer | Cached frames (frame_end - frame_start) / step + 1. |
 | `baked[].kind` | enum("AUTO" | "POINT_CACHE" | "RIGIDBODY" | "CLOTH" | "FLUID" | "PARTICLE" | "GEONODES") | — |
 | `baked[].ms` | number | Bake wall time for this object/cache in milliseconds. |
 | `baked[].object` | string | — |
-| `count` | integer | — |
-| `frame_range` | array<integer> (items >= 2, items <= 2) | Inclusive [frame_start, frame_end] that was baked. |
-| `total_frames` | integer | — |
-| `total_ms` | number | — |
+| `count` | integer (min 0) | Caches baked by this call (rows in baked). |
+| `errors` | array<string> | Caches that matched but did not bake. |
+| `frame_range` | array<integer> (items >= 2, items <= 2) | Inclusive [frame_start, frame_end] that was requested. |
+| `requested_objects` | array<string> | Object filter from the request; empty means every object. |
+| `skipped` | array<object> | Caches left as they were: already baked and overwrite=false. |
+| `skipped[].kind` | enum("AUTO" | "POINT_CACHE" | "RIGIDBODY" | "CLOTH" | "FLUID" | "PARTICLE" | "GEONODES") | — |
+| `skipped[].object` | string | — |
+| `skipped[].reason` | enum("already_baked") | — |
+| `step` | integer (min 1) | Cache sampling step that was used. |
+| `total_frames` | integer (min 0) | Sum of frames over baked rows. |
+| `total_ms` | number (min 0) | — |
+| `types` | array<string> | Simulation families the kind selected (lowercase internal names). |
 
 #### Examples
 
@@ -4124,15 +4142,15 @@ Set, offset, look at or bake an object's location, rotation and scale.
 <a id="cmd-pool.prewarm"></a>
 ### `pool.prewarm`
 
-Compile and cache GPU shaders on warm workers before rendering.
+Compile and cache this daemon's GPU shaders before rendering.
 
-**Description:** Asks the pool's warm workers to load the shared Vulkan pipeline cache and Cycles kernels (optionally only the first N workers) so the next render skips cold shader compilation. Waits until prewarming finishes or timeout_s expires and reports how many workers succeeded, how many failed, elapsed seconds, and the shared cache directory. Idempotent: workers already warm return quickly.
+**Description:** Renders a tiny frame range (default 2 frames at 160x90, Workbench) through this daemon's real render path so Vulkan pipelines and Cycles kernels land in the shared disk shader cache and the next render skips cold compilation. It warms this daemon only; ba-supervisor prewarms each pool worker by sending it this command. Three results: prewarmed=true with the frames and timings it rendered; prewarmed=true, skipped=true, reason=already_warm when this daemon was already warmed (force=true re-renders); or prewarmed=false with reason gpu_disabled (the daemon was started without GPU init, so it refuses to allocate VRAM) or no_active_camera (open a scene with a camera first). Submit with background=true to run it as a job with per-frame progress that job.cancel can stop.
 
-**When to use:** Use after pool.scale or a cold boot on a new machine, before a latency-sensitive render sequence, to turn a 40-65 s cold compile into a ~1.5 s warm-cache hit. Use pool.status to inspect warmth, and pool.scale if no workers exist yet. Do not use it to change cache location; that is config.set cache_dir.
+**When to use:** Use after a cold boot on a new machine, before a latency-sensitive render sequence, to turn a 40-65 s cold compile into a ~1.5 s warm-cache hit. Use pool.status to inspect warmth and the cache directory. Do not use it to change cache location; that is config.set cache_dir.
 
-**Side effects:** Runs GPU work on idle workers and writes to the shared shader cache directory. Busy workers are skipped rather than interrupted. Prewarming holds VRAM while it runs; no scene data changes.
+**Side effects:** Runs GPU work in this daemon (only when it was started with GPU init) and writes to the shared shader cache directory; the rendered frames go to a temp directory that is removed afterwards. Holds VRAM while it runs; no scene data changes.
 
-**Cost:** ~1.5 s when the shared disk cache is warm; up to ~45-65 s for a cold cache. Returns timeouts with failed counts instead of blocking forever.  
+**Cost:** ~1.5 s when the shared disk cache is warm; up to ~45-65 s for a cold cache. Instant when GPU init is disabled or the daemon is already warm.  
 **Mutating:** yes  
 **Returns image:** no  
 **Plane:** scene (runs after the jobs queued before it)
@@ -4142,53 +4160,49 @@ Compile and cache GPU shaders on warm workers before rendering.
 | Parameter | Type | Required | Description |
 | --- | --- | --- | --- |
 | `force` | boolean | no | Force re-prewarm even if already warmed. |
-| `frames` | integer (min 1, max 64) | no | Tiny prewarm frame count (default 1). |
+| `frames` | integer (min 1, max 64) | no | Tiny prewarm frame count (default 2). |
 | `height` | integer (min 16, max 1024) | no | Prewarm height in pixels. |
 | `mode` | enum("workbench" | "eevee_fast" | "eevee_full") | no | Prewarm render mode. |
 | `preview_mode` | enum("workbench" | "eevee_fast" | "eevee_full") | no | Alias for mode. |
 | `samples` | integer (min 1, max 64) | no | Prewarm sample count. |
-| `timeout_s` | number (min 1, max 3600) | no | Maximum seconds to wait for prewarming.; default: 120 |
+| `timeout_s` | number (min 1, max 3600) | no | Accepted for compatibility and ignored; use background=true plus job.wait/job.cancel to bound the wait. |
 | `width` | integer (min 16, max 1024) | no | Prewarm width in pixels. |
-| `workers` | integer (min 1, max 64) | no | Prewarm only the first N workers (default: all idle workers). |
+| `workers` | integer (min 1, max 64) | no | Accepted for compatibility and ignored: a daemon warms only itself. |
 
 #### Result
 
-| Field | Type | Description |
-| --- | --- | --- |
-| `cache_dir` | null | string | Shared cache directory that was warmed. |
-| `elapsed_s` | number (min 0) | — |
-| `failed` | integer (min 0) | Workers that failed or did not finish before the timeout. |
-| `prewarmed` | integer (min 0) | Workers that finished prewarming successfully. |
+Command-specific JSON object; see the examples.
 
 #### Examples
 
-**Example 1:** (Prewarm every idle worker with the default 120 s budget.)
+**Example 1:** (Warm this daemon with two tiny Workbench frames.)
 
 ```json
 {}
 ```
 
-**Example 2:** (Prewarm two workers on a cold cache with a longer budget.)
+**Example 2:** (Re-warm the EEVEE pipelines even if this daemon is already warm.)
 
 ```json
 {
-  "timeout_s": 300,
-  "workers": 2
+  "force": true,
+  "frames": 1,
+  "mode": "eevee_fast"
 }
 ```
 
 <a id="cmd-pool.scale"></a>
 ### `pool.scale`
 
-Grow or shrink the warm worker pool to an exact size.
+Set the desired warm worker pool size (config pool_size).
 
-**Description:** Starts or stops warm ba-daemon workers so the pool has exactly 'size' members. New workers pre-load Blender and share the persistent Vulkan/Cycles shader cache; stopped workers are asked to shut down and release VRAM. Busy workers are allowed to finish their current job before stopping, so the reported size may briefly exceed the request while draining. size=0 shuts the pool down while leaving the main session daemon running.
+**Description:** Records 'size' as this daemon's desired warm-pool size: it updates config pool_size and writes it to the config file, and reports the previous size. The daemon does not start or stop worker processes itself: warm ba-daemon workers are spawned and stopped by the ba-supervisor WorkerPool, so started and stopped are always 0 here. size=0 records that no extra workers are wanted; the main session daemon keeps running.
 
-**When to use:** Use to add capacity before heavy parallel renders/contact sheets, or shrink to free VRAM on a shared GPU. Use pool.prewarm to compile shaders on existing workers; use config.set pool_size to make the size persistent across daemon restarts; use session.shutdown to stop the session daemon itself.
+**When to use:** Use to record how many warm workers a parallel render should use, or set it back to 0 when done. Use pool.status to read the size back and pool.prewarm to warm this daemon's shaders; use session.shutdown to stop the session daemon itself.
 
-**Side effects:** Spawns or stops OS processes and allocates/frees their VRAM and memory. Changes are not persisted unless config.set pool_size is also used. Does not modify scene data or jobs running on the main daemon.
+**Side effects:** Writes pool_size to the config file (reported as persisted/path, or persist_error). Spawns and stops no processes and does not touch VRAM, scene data or jobs.
 
-**Cost:** ~150-700 ms per started worker (cold start; shader cache only helps the first render, not process startup); stopping is fast but busy workers drain first. No cost when the size already matches.  
+**Cost:** < 5 ms (one small config file write).  
 **Mutating:** yes  
 **Returns image:** no  
 **Plane:** scene (runs after the jobs queued before it)
@@ -4203,10 +4217,15 @@ Grow or shrink the warm worker pool to an exact size.
 
 | Field | Type | Description |
 | --- | --- | --- |
-| `previous_size` | integer (min 0) | — |
+| `note` | string | — |
+| `path` | null | string | Config file that was written, or null when persisting failed. |
+| `persist_error` | null | string | Why the config file could not be written, or null. |
+| `persisted` | boolean | True when the config file was written. |
+| `pool_size` | integer (min 0) | Configured pool size after this call. |
+| `previous_size` | integer (min 0) | Configured pool size before this call. |
 | `size` | integer (min 0) | Size requested. |
-| `started` | integer (min 0) | Workers started by this call. |
-| `stopped` | integer (min 0) | Workers asked to stop by this call. |
+| `started` | integer (min 0) | Worker processes started by this call (always 0: the daemon only records the size). |
+| `stopped` | integer (min 0) | Worker processes stopped by this call (always 0: the daemon only records the size). |
 
 #### Examples
 
@@ -5854,7 +5873,7 @@ Gracefully stop the daemon, release VRAM, and delete this session's snapshots.
 
 **Description:** Answers first, then stops the socket server, cleans /dev/shm snapshot files and the Unix socket, and shuts Blender down. It is a control-plane command: it answers at once, does not wait for jobs, asks a running job to stop at its next safe point and cancels queued jobs. The response carries bye=true and the session id; the connection closes immediately afterwards. Unsaved changes are lost.
 
-**When to use:** Use when finished with a session on a shared GPU host, or before upgrading/restarting. To keep work, call session.save or snapshot.save first. Use pool.scale to only reclaim warm worker daemons while keeping this session; use session.reset to clear the scene without stopping the process.
+**When to use:** Use when finished with a session on a shared GPU host, or before upgrading/restarting. To keep work, call session.save or snapshot.save first. Use pool.scale size=0 to record that no warm workers are wanted while keeping this session; use session.reset to clear the scene without stopping the process.
 
 **Side effects:** Terminates the daemon process and deletes its /dev/shm snapshots. IRREVERSIBLE for unsaved scene changes.
 

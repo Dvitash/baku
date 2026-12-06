@@ -85,29 +85,29 @@ pub fn handle_list(ctx: &mut CommandContext<'_>, params: &Value) -> Result<Value
     }
     if !query.is_empty() {
         addons.retain(|addon| {
-            ["name", "description", "author", "category"]
+            ["module", "name", "description", "author", "category"]
                 .iter()
                 .filter_map(|key| addon.get(*key).and_then(Value::as_str))
                 .any(|text| text.to_lowercase().contains(&query))
         });
     }
     addons.sort_by(|a, b| {
-        a.get("name")
+        a.get("module")
             .and_then(Value::as_str)
             .unwrap_or("")
-            .cmp(b.get("name").and_then(Value::as_str).unwrap_or(""))
+            .cmp(b.get("module").and_then(Value::as_str).unwrap_or(""))
     });
     let enabled_count = addons
         .iter()
         .filter(|addon| addon.get("enabled").and_then(Value::as_bool) == Some(true))
         .count();
-    let total = addons.len();
+    let count = addons.len();
     let paths = outcome.get("paths").cloned().unwrap_or_else(|| json!([]));
     Ok(json!({
         "addons": addons,
-        "total": total,
+        "count": count,
         "enabled_count": enabled_count,
-        "disabled_count": total - enabled_count,
+        "disabled_count": count - enabled_count,
         "addon_paths": paths,
         "refresh": refresh,
     }))
@@ -317,9 +317,19 @@ pub fn register(reg: &mut HandlerRegistry) {
     reg.register("addon.install", handle_install);
 }
 
-const ADDON_LIST_SHIM: &str = r#"import bpy, addon_utils
+const ADDON_LIST_SHIM: &str = r#"import bpy, addon_utils, os
 
 _refresh = bool(params.get('refresh', True))
+
+def _ba_under(_path, _root):
+    if not _path or not _root:
+        return False
+    _path = os.path.realpath(_path)
+    _root = os.path.realpath(_root)
+    return _path == _root or _path.startswith(_root + os.sep)
+
+_system_scripts = bpy.utils.system_resource('SCRIPTS')
+_user_scripts = bpy.utils.user_resource('SCRIPTS', create=False)
 _items = []
 for _module in list(addon_utils.modules(refresh=_refresh)):
     _name = _module.__name__
@@ -337,19 +347,29 @@ for _module in list(addon_utils.modules(refresh=_refresh)):
     try:
         _is_extension = bool(addon_utils.check_extension(_name))
     except Exception:
-        _is_extension = False
+        _is_extension = _name.startswith('bl_ext.')
+    _file = getattr(_module, '__file__', None)
+    if _is_extension:
+        _source = 'EXTENSION'
+    elif _ba_under(_file, _system_scripts):
+        _source = 'BUILTIN'
+    elif _ba_under(_file, _user_scripts):
+        _source = 'USER'
+    else:
+        _source = 'SYSTEM'
     _items.append({
-        'name': _name,
+        'module': _name,
+        'name': _info.get('name') or _name,
         'enabled': bool(_enabled),
         'loaded': bool(_loaded),
-        'is_extension': _is_extension,
+        'source': _source,
         'version': _version,
         'description': _info.get('description', ''),
         'author': _info.get('author', ''),
         'category': _info.get('category', ''),
         'location': _info.get('location', ''),
         'support': _info.get('support', ''),
-        'filepath': getattr(_module, '__file__', None),
+        'filepath': _file,
     })
 result = {'ok': True, 'addons': _items, 'paths': addon_utils.paths()}
 "#;

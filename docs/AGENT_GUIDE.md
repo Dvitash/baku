@@ -232,9 +232,13 @@ interactive look-dev:
     use only `session.ping` and `session.shutdown`.
   - `session.shutdown` (`ba daemon stop`) asks a running job to stop and cancels
     queued jobs.
-- `pool.status`, `pool.scale`, `pool.prewarm` manage warm `ba-daemon` workers for
-  parallel chunked rendering. All workers share one `XDG_CACHE_HOME`, so Vulkan and
-  Cycles shader caches are compiled once (63 s cold -> 1.55 s warm in measurements).
+- `pool.status`, `pool.scale`, `pool.prewarm` describe and warm `ba-daemon` workers for
+  parallel chunked rendering. Each daemon answers for itself: `pool.scale` records the
+  desired size (config `pool_size`) but spawns no processes (the ba-supervisor
+  `WorkerPool` does), and `pool.prewarm` warms the daemon it is sent to (it answers
+  `prewarmed: false, reason: gpu_disabled` without GPU init). All workers share one
+  `XDG_CACHE_HOME`, so Vulkan and Cycles shader caches are compiled once (63 s cold ->
+  1.55 s warm in measurements).
 - The daemon shuts down idle workers to release VRAM. Do not keep a large pool alive
   between tasks; scale it back down when the sequence is done.
 - Use small previews while iterating; submit the final sequence as one job rather than

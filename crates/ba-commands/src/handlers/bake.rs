@@ -10,11 +10,13 @@
 //! Both adapters would walk BKE_ptcache_* / BKE_fluid_* / simulation caches
 //! directly; today they are TEMP_PY_ADAPTER-backed.
 //!
-//! Parameter contract assumed for the RS-05 specs:
-//!   bake.physics: {type: enum(all|point_cache|cloth|rigidbody|fluid|geometry_nodes),
-//!                  types: [string] (alternative to type), objects: [string],
-//!                  frame_start: int, frame_end: int, frame_step: int >= 1}
-//!   bake.clear:   {type: enum(all|...), types: [string], objects: [string]}
+//! Parameter contract (ba-spec bake.physics / bake.clear):
+//!   bake.physics: {kind: AUTO|POINT_CACHE|RIGIDBODY|CLOTH|FLUID|PARTICLE|GEONODES,
+//!                  objects: [string], frame_start: int, frame_end: int, step: int >= 1,
+//!                  overwrite: bool}
+//!   bake.clear:   {kind, objects: [string], all: bool}
+//! Older direct-handler aliases are still read: type/types (lowercase families) and
+//! frame_step.
 //! Point caches and Geometry Nodes simulation zones honour objects; fluid.bake_all
 //! is scene-wide (reported in result.notes when an object filter is given).
 
@@ -25,13 +27,42 @@ use blender_sys::BlenderEngine;
 use serde_json::{Value, json};
 use std::time::Instant;
 
-const BAKE_TYPES: [&str; 5] = [
+const BAKE_TYPES: [&str; 6] = [
     "point_cache",
     "cloth",
     "rigidbody",
     "fluid",
+    "particle",
     "geometry_nodes",
 ];
+
+/// Blender PTCACHE_TYPE_* ids each bake family selects; None = every point cache.
+fn pt_types(types: &[&str]) -> Option<Vec<i64>> {
+    if types.contains(&"point_cache") {
+        return None;
+    }
+    let mut ids = Vec::new();
+    for ty in types {
+        ids.extend_from_slice(match *ty {
+            "cloth" => &[2][..],
+            "rigidbody" => &[6],
+            "particle" => &[1, 7],
+            _ => &[],
+        });
+    }
+    Some(ids)
+}
+
+/// The spec's kind (BAKE_KINDS) for a Blender PTCACHE_TYPE_* id.
+fn kind_of_pt_type(pt_type: i64) -> &'static str {
+    match pt_type {
+        1 | 7 => "PARTICLE",
+        2 => "CLOTH",
+        3 | 4 => "FLUID",
+        6 => "RIGIDBODY",
+        _ => "POINT_CACHE",
+    }
+}
 
 struct BakeRequest<'a> {
     types: &'a [&'static str],
@@ -39,6 +70,7 @@ struct BakeRequest<'a> {
     frame_start: i64,
     frame_end: i64,
     frame_step: i64,
+    overwrite: bool,
 }
 
 struct ClearRequest<'a> {
@@ -100,15 +132,16 @@ fn int_param(params: &Value, key: &str, default: i64) -> Result<i64, CommandErro
 fn canonical_bake_type(raw: &str) -> Option<&'static str> {
     let normalized = raw.trim().to_ascii_lowercase().replace('-', "_");
     match normalized.as_str() {
-        "point_cache" | "pointcache" | "cache" | "caches" | "particles" | "particle"
-        | "softbody" | "soft_body" | "dynamic_paint" => Some("point_cache"),
+        "point_cache" | "pointcache" | "cache" | "caches" | "softbody" | "soft_body"
+        | "dynamic_paint" => Some("point_cache"),
+        "particle" | "particles" => Some("particle"),
         "cloth" => Some("cloth"),
         "rigidbody" | "rigid_body" | "rb" => Some("rigidbody"),
         "fluid" | "liquid" | "smoke" | "gas" => Some("fluid"),
         "geometry_nodes" | "geonodes" | "geometry_node" | "simulation" | "simulation_zone" => {
             Some("geometry_nodes")
         }
-        "all" | "everything" => Some("all"),
+        "all" | "everything" | "auto" => Some("all"),
         _ => None,
     }
 }
@@ -116,12 +149,24 @@ fn canonical_bake_type(raw: &str) -> Option<&'static str> {
 fn resolve_types(params: &Value) -> Result<Vec<&'static str>, CommandError> {
     let hint = || {
         format!(
-            "Use type: \"all\" or one of {:?} (aliases such as \"geonodes\" and \"softbody\" are accepted).",
+            "Use kind: \"AUTO\" or one of POINT_CACHE, RIGIDBODY, CLOTH, FLUID, PARTICLE, GEONODES (older aliases {:?} are accepted).",
             BAKE_TYPES
         )
     };
     let mut requested: Vec<String> = Vec::new();
+    // `kind` is the documented parameter; `types`/`type` are older aliases.
+    if params.get("all").and_then(Value::as_bool) == Some(true) {
+        requested.push("all".to_string());
+    } else if let Some(value) = params.get("kind")
+        && !value.is_null()
+    {
+        let Some(name) = value.as_str() else {
+            return Err(invalid("'kind' must be a string", hint()));
+        };
+        requested.push(name.to_string());
+    }
     if let Some(value) = params.get("types")
+        && requested.is_empty()
         && !value.is_null()
     {
         let Some(items) = value.as_array() else {
@@ -190,7 +235,10 @@ fn bake_common(
         "frame_end",
         scene_frame(ctx.engine, "scene.frame_end", 250),
     )?;
-    let frame_step = int_param(params, "frame_step", 1)?;
+    let frame_step = match params.get("step") {
+        Some(value) if !value.is_null() => int_param(params, "step", 1)?,
+        _ => int_param(params, "frame_step", 1)?,
+    };
     if frame_end < frame_start {
         return Err(invalid(
             format!(
@@ -216,20 +264,26 @@ fn bake_physics_via_blender(
     engine: &BlenderEngine,
     request: &BakeRequest<'_>,
 ) -> Result<Value, CommandError> {
-    let payload = json!({
+    let mut payload = json!({
         "types": request.types,
         "objects": request.objects,
         "frame_start": request.frame_start,
         "frame_end": request.frame_end,
         "frame_step": request.frame_step,
+        "overwrite": request.overwrite,
     });
+    if let Some(ids) = pt_types(request.types) {
+        payload["pt_types"] = json!(ids);
+    }
     let want_gn = request.types.contains(&"geometry_nodes");
     let want_pt = request
         .types
         .iter()
         .any(|t| *t != "geometry_nodes" && *t != "fluid");
+    let frames = (request.frame_end - request.frame_start) / request.frame_step + 1;
     let mut baked = Vec::new();
-    let mut pre_caches = Vec::new();
+    let mut skipped = Vec::new();
+    let mut errors: Vec<String> = Vec::new();
 
     if want_pt {
         let raw = engine
@@ -241,21 +295,37 @@ fn bake_physics_via_blender(
                 format!("Invalid ba_bake_op_json output: {e}"),
             )
         })?;
-        let raw_caches = val
+        for c in val
             .get("caches")
             .and_then(Value::as_array)
-            .cloned()
-            .unwrap_or_default();
-        let req_type = request.types.first().copied().unwrap_or("cloth");
-        for c in &raw_caches {
-            let oname = c.get("object").and_then(Value::as_str).unwrap_or("");
-            baked.push(json!({"object": oname, "type": req_type, "is_baked": true}));
-            pre_caches.push(json!({"object": oname, "type": req_type, "is_baked": false}));
+            .into_iter()
+            .flatten()
+        {
+            let object = c.get("object").and_then(Value::as_str).unwrap_or("");
+            let kind = kind_of_pt_type(c.get("type").and_then(Value::as_i64).unwrap_or(-1));
+            if c.get("skipped").and_then(Value::as_bool) == Some(true) {
+                skipped.push(json!({"object": object, "kind": kind, "reason": "already_baked"}));
+                continue;
+            }
+            if c.get("baked").and_then(Value::as_bool) == Some(false) {
+                errors.push(format!("{object}: {kind} cache did not bake"));
+                continue;
+            }
+            baked.push(json!({
+                "object": object,
+                "kind": kind,
+                "frame_start": request.frame_start,
+                "frame_end": request.frame_end,
+                "frames": frames,
+                "ms": round_ms(c.get("ms").and_then(Value::as_f64).unwrap_or(0.0)),
+            }));
         }
     }
 
-    let mut gn_objs: Vec<String> = Vec::new();
     if want_gn {
+        // The simulation-zone bake operator uses the scene frame range.
+        let gn_start = scene_frame(engine, "scene.frame_start", 1);
+        let gn_end = scene_frame(engine, "scene.frame_end", 250);
         let digest: Value = engine
             .scene_state_digest_json()
             .ok()
@@ -278,27 +348,46 @@ fn bake_physics_via_blender(
                         )
                         .is_ok_and(|s| !s.contains("__ba_error__"));
                 if has_gn {
-                    let _ = engine.op_call_json(
+                    let started = Instant::now();
+                    match engine.op_call_json(
                         "OBJECT_OT_simulation_nodes_cache_bake",
                         "{}",
                         Some(&json!({"active_object": name}).to_string()),
-                    );
-                    gn_objs.push(name.clone());
-                    baked.push(json!({"object": name, "type": "geometry_nodes", "is_baked": true}));
+                    ) {
+                        Ok(_) => baked.push(json!({
+                            "object": name,
+                            "kind": "GEONODES",
+                            "frame_start": gn_start,
+                            "frame_end": gn_end,
+                            "frames": (gn_end - gn_start + 1).max(0),
+                            "ms": round_ms(started.elapsed().as_secs_f64() * 1000.0),
+                        })),
+                        Err(error) => {
+                            errors.push(format!("{name}: GEONODES bake failed: {error:?}"))
+                        }
+                    }
                 }
             }
         }
     }
 
+    let total_frames: i64 = baked
+        .iter()
+        .filter_map(|row| row.get("frames").and_then(Value::as_i64))
+        .sum();
     Ok(json!({
-        "baked_count": baked.len(),
-        "error_count": 0,
-        "errors": [],
+        "count": baked.len(),
         "baked": baked,
-        "caches": pre_caches,
-        "geometry_nodes": { "baked": !gn_objs.is_empty(), "objects": gn_objs },
-        "fluid_domains": [],
+        "skipped": skipped,
+        "errors": errors,
+        "frame_range": [request.frame_start, request.frame_end],
+        "step": request.frame_step,
+        "total_frames": total_frames,
     }))
+}
+
+fn round_ms(ms: f64) -> f64 {
+    (ms * 1000.0).round() / 1000.0
 }
 
 // SHIM_TODO(ba_bake_clear: int32_t ba_bake_clear(const char *types_json, const char *objects_json, char **out_json))
@@ -307,7 +396,10 @@ fn bake_clear_via_blender(
     engine: &BlenderEngine,
     request: &ClearRequest<'_>,
 ) -> Result<Value, CommandError> {
-    let payload = json!({"types": request.types, "objects": request.objects});
+    let mut payload = json!({"types": request.types, "objects": request.objects});
+    if let Some(ids) = pt_types(request.types) {
+        payload["pt_types"] = json!(ids);
+    }
     let want_gn = request.types.contains(&"geometry_nodes");
     let raw = engine
         .bake_op_json("clear", &payload.to_string())
@@ -374,17 +466,18 @@ pub fn handle_physics(ctx: &mut CommandContext<'_>, params: &Value) -> Result<Va
         frame_start,
         frame_end,
         frame_step,
+        overwrite: params
+            .get("overwrite")
+            .and_then(Value::as_bool)
+            .unwrap_or(true),
     };
     let mut result = bake_physics_via_blender(ctx.engine, &request)?;
     if let Some(obj) = result.as_object_mut() {
-        obj.insert("frame_start".to_string(), json!(frame_start));
-        obj.insert("frame_end".to_string(), json!(frame_end));
-        obj.insert("frame_step".to_string(), json!(frame_step));
         obj.insert("types".to_string(), json!(types));
         obj.insert("requested_objects".to_string(), json!(objects));
         obj.insert(
-            "elapsed_ms".to_string(),
-            json!((started.elapsed().as_secs_f64() * 1000.0 * 1000.0).round() / 1000.0),
+            "total_ms".to_string(),
+            json!(round_ms(started.elapsed().as_secs_f64() * 1000.0)),
         );
     }
     Ok(result)
@@ -394,7 +487,11 @@ pub fn handle_physics(ctx: &mut CommandContext<'_>, params: &Value) -> Result<Va
 pub fn handle_clear(ctx: &mut CommandContext<'_>, params: &Value) -> Result<Value, CommandError> {
     let started = Instant::now();
     let types = resolve_types(params)?;
-    let objects = string_list(params, "objects")?;
+    let objects = if params.get("all").and_then(Value::as_bool) == Some(true) {
+        Vec::new()
+    } else {
+        string_list(params, "objects")?
+    };
     let request = ClearRequest {
         types: &types,
         objects: &objects,
