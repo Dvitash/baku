@@ -333,7 +333,7 @@ fn client_scenario(socket: &Path, config_path: &Path) {
     assert_eq!(finished["progress"], 1.0);
     assert_eq!(finished["result"]["steps"], 6);
     assert_eq!(finished["name"], "progress-smoke");
-    assert!(finished["timed_out"].is_null());
+    assert_eq!(finished["timed_out"], false);
 
     assert!(
         events.len() >= 5,
@@ -420,10 +420,15 @@ fn client_scenario(socket: &Path, config_path: &Path) {
         keeper.call("job.cancel", json!({ "job_id": doomed })),
         "job.cancel queued",
     );
-    assert_eq!(cancelled["state"], "cancelled");
-    assert_eq!(cancelled["cancel_requested"], true);
-    assert!(cancelled["started_at"].is_null());
-    assert_eq!(cancelled["error"]["code"], "JOB_CANCELLED");
+    assert_eq!(cancelled["job_id"], doomed);
+    assert_eq!(cancelled["cancelled"], true);
+    assert_eq!(cancelled["status"], "cancelled");
+    let doomed_view = ok(
+        keeper.call("job.status", json!({ "job_id": doomed })),
+        "job.status doomed",
+    );
+    assert!(doomed_view["started_at"].is_null());
+    assert_eq!(doomed_view["error"]["code"], "JOB_CANCELLED");
 
     // Multi-client while one client waits: status/list answer from any thread.
     let (_, blocker_done) = watcher.call_stream(
@@ -448,8 +453,8 @@ fn client_scenario(socket: &Path, config_path: &Path) {
         keeper.call("job.cancel", json!({ "job_id": blocker })),
         "job.cancel running",
     );
-    assert_eq!(cancelled_blocker["state"], "running");
-    assert_eq!(cancelled_blocker["cancel_requested"], true);
+    assert_eq!(cancelled_blocker["cancelled"], true);
+    assert_eq!(cancelled_blocker["status"], "running");
     let blocker_final = ok(
         keeper.call(
             "job.wait",
@@ -491,7 +496,8 @@ fn client_scenario(socket: &Path, config_path: &Path) {
         keeper.call("job.cancel", json!({ "job_id": long })),
         "job.cancel long",
     );
-    assert_eq!(cancel_long["cancel_requested"], true);
+    assert_eq!(cancel_long["cancelled"], true);
+    assert_eq!(cancel_long["status"], "running");
     let long_final = ok(
         keeper.call("job.wait", json!({ "job_id": long, "timeout_ms": 10_000 })),
         "job.wait long",

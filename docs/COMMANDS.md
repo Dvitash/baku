@@ -2029,7 +2029,7 @@ Inspect a Geometry Nodes modifier, its interface, nodes, links and evaluated geo
 
 Request cooperative cancellation of a queued or running job.
 
-**Description:** Marks a queued job cancelled immediately, or asks a running job to stop at the next safe point (the in-flight frame/finish callback, or Blender's render cancel for renders). Returns whether cancellation was requested and the job's current status. Terminal jobs are left untouched: cancelled=false and the existing status is returned. Cancelling never rolls back scene edits already applied by the job.
+**Description:** Marks a queued job cancelled immediately, or asks a running job to stop at its next safe point (the in-flight frame/finish callback, or Blender's render cancel for renders). Cancellation is cooperative: renders, sequences and other frame/step loops check at their checkpoints, but a running python.exec, object.* or other command with no checkpoint has no safe point and runs to completion (reporting succeeded). Returns {job_id, cancelled, status}: whether a stop was newly requested and the job's status immediately after the request. Terminal jobs are left untouched: cancelled=false and the existing status is returned. Cancelling never rolls back scene edits already applied by the job.
 
 **When to use:** Use to stop a long render, bake, or script that is no longer needed, or to clear queued work before a higher-priority task. Use job.wait when you want the result; job.list to find the id. For a hung daemon rather than a job, use session.shutdown.
 
@@ -2051,7 +2051,7 @@ Request cooperative cancellation of a queued or running job.
 | --- | --- | --- |
 | `cancelled` | boolean | True when cancellation was newly requested (false for already-terminal jobs). |
 | `job_id` | string | — |
-| `status` | enum("queued" | "running" | "succeeded" | "failed" | "cancelled") | Job status immediately after the request. |
+| `status` | enum("queued" | "running" | "succeeded" | "failed" | "cancelled") | Job status immediately after the request (a running job stays running until it reaches its safe point). |
 
 #### Examples
 
@@ -2068,7 +2068,7 @@ Request cooperative cancellation of a queued or running job.
 
 List background jobs with status, progress, priority, and timing.
 
-**Description:** Returns the daemon's job queue newest-submitted first: each job's id, command, state (queued/running/completed/failed/cancelled), priority (0 highest, ties FIFO), submission/start/finish times, 0..1 progress, frame counters and stage label. Optional status filtering and a result limit keep lists small. Long renders, bakes, contact sheets and scripts run as jobs so the daemon stays responsive to other clients.
+**Description:** Returns the daemon's job queue newest-submitted first: each job's id, command name and kind, state (queued/running/succeeded/failed/cancelled), priority (higher runs first: critical 20, high 10, normal 5, low 0; ties FIFO), created/started/finished times, 0..1 progress, frame counters and stage label. Optional status filtering and a result limit keep lists small. Long renders, bakes, contact sheets and scripts run as jobs so the daemon keeps serving other clients while they run. Between synchronous requests the actor drains the queue: every queued job (including one submitted while it is working) runs back to back, so a synchronous command sent while jobs are queued only runs after all of them finish.
 
 **When to use:** Use to discover job ids, check what is queued or running before submitting more work, or see why a previous job ended. Use job.status for one job including its result/error; job.wait to block until it finishes; job.cancel to stop it. Use pool.status for warm worker health rather than job state.
 
@@ -2091,20 +2091,34 @@ List background jobs with status, progress, priority, and timing.
 
 | Field | Type | Description |
 | --- | --- | --- |
+| `backend` | string | Job backend: "ba-daemon", or "none" outside a daemon. |
 | `count` | integer (min 0) | Number of jobs returned (after filtering and limit). |
 | `jobs` | array<object> | — |
-| `jobs[].command` | string | Command name that is running, for example render.sequence. |
-| `jobs[].current_frame` | integer | null | Frame currently rendering, or null outside a frame loop. |
+| `jobs[].cancel_requested` | boolean | True once a cancel request was accepted (a running job may still be finishing it). |
+| `jobs[].cmd` | string | Command name that the job runs, for example render.sequence. |
+| `jobs[].created_at` | number | Unix epoch seconds when the job was enqueued. |
+| `jobs[].duration_ms` | number (min 0) | Execution time in milliseconds (elapsed so far while running). |
 | `jobs[].finished_at` | null | number | Unix epoch seconds when the job reached a terminal state, or null. |
-| `jobs[].frames_done` | integer (min 0) | — |
+| `jobs[].frame` | integer | Last frame (or step) recorded in progress, 0 before the first event. |
+| `jobs[].frames_done` | integer (min 0) | Frames (or steps for non-render jobs) completed so far. |
+| `jobs[].id` | string | Alias of job_id (same value); the daemon's internal record id. |
 | `jobs[].job_id` | string (len >= 1) | Opaque job id returned by the command that enqueued it. |
-| `jobs[].priority` | integer | Queue priority; 0 is highest. Jobs run ascending by priority, then submission order. |
-| `jobs[].progress` | number (min 0, max 1) | Fraction complete, 0..1 (frame-based for renders). |
-| `jobs[].stage` | null | string | Current stage label, for example render, bake, save, encode, done. |
+| `jobs[].kind` | enum("command" | "prewarm" | "selftest") | Job flavour: a normal command, pool.prewarm, or daemon.selftest. |
+| `jobs[].name` | string | Caller-supplied job name from "job": {"name": ...} on submit, or "" when unnamed. |
+| `jobs[].priority` | integer | Queue priority; higher runs first (critical 20, high 10, normal 5, low 0). Ties run in submission order. |
+| `jobs[].priority_label` | enum("critical" | "high" | "normal" | "low") | Agent-facing label for priority. |
+| `jobs[].progress` | number (min 0, max 1) | Fraction complete, 0..1 (frame- or step-based). |
+| `jobs[].queue_position` | integer | null (min 0) | 0 when the job is next to run, or null once it is running or finished. |
+| `jobs[].queued_ms` | number (min 0) | Time spent queued before starting, in milliseconds. |
+| `jobs[].session_id` | string | Daemon session that owns the job. |
+| `jobs[].stage` | string | Current stage label: queued, running, step, render, cancelling, succeeded, failed, cancelled. |
 | `jobs[].started_at` | null | number | Unix epoch seconds when execution began, or null while queued. |
-| `jobs[].status` | enum("queued" | "running" | "succeeded" | "failed" | "cancelled") | queued -> running -> completed \| failed \| cancelled. |
-| `jobs[].submitted_at` | number | Unix epoch seconds when the job was enqueued. |
+| `jobs[].state` | enum("queued" | "running" | "succeeded" | "failed" | "cancelled") | Job state: queued -> running -> succeeded \| failed \| cancelled. Terminal states are sticky. |
 | `jobs[].total_frames` | integer (min 0) | 0 when the job is not frame-based. |
+| `matched` | integer (min 0) | Jobs matching the filter before limit was applied. |
+| `queued` | integer (min 0) | Jobs currently queued. |
+| `running` | integer (min 0) | Jobs currently running. |
+| `total` | integer (min 0) | Jobs retained by the daemon. |
 
 #### Examples
 
@@ -2159,19 +2173,29 @@ Return one job's full record, including its result or error.
 
 | Field | Type | Description |
 | --- | --- | --- |
-| `command` | string | Command name that is running, for example render.sequence. |
-| `current_frame` | integer | null | Frame currently rendering, or null outside a frame loop. |
+| `cancel_requested` | boolean | True once a cancel request was accepted (a running job may still be finishing it). |
+| `cmd` | string | Command name that the job runs, for example render.sequence. |
+| `created_at` | number | Unix epoch seconds when the job was enqueued. |
+| `duration_ms` | number (min 0) | Execution time in milliseconds (elapsed so far while running). |
 | `error` | null | object | Error body when status is failed or cancelled. |
 | `finished_at` | null | number | Unix epoch seconds when the job reached a terminal state, or null. |
-| `frames_done` | integer (min 0) | — |
+| `frame` | integer | Last frame (or step) recorded in progress, 0 before the first event. |
+| `frames_done` | integer (min 0) | Frames (or steps for non-render jobs) completed so far. |
+| `id` | string | Alias of job_id (same value); the daemon's internal record id. |
 | `job_id` | string (len >= 1) | Opaque job id returned by the command that enqueued it. |
-| `priority` | integer | Queue priority; 0 is highest. Jobs run ascending by priority, then submission order. |
-| `progress` | number (min 0, max 1) | Fraction complete, 0..1 (frame-based for renders). |
+| `kind` | enum("command" | "prewarm" | "selftest") | Job flavour: a normal command, pool.prewarm, or daemon.selftest. |
+| `name` | string | Caller-supplied job name from "job": {"name": ...} on submit, or "" when unnamed. |
+| `params` | any | The params the job was submitted with (job-control keys such as background and priority are stripped). |
+| `priority` | integer | Queue priority; higher runs first (critical 20, high 10, normal 5, low 0). Ties run in submission order. |
+| `priority_label` | enum("critical" | "high" | "normal" | "low") | Agent-facing label for priority. |
+| `progress` | number (min 0, max 1) | Fraction complete, 0..1 (frame- or step-based). |
+| `queue_position` | integer | null (min 0) | 0 when the job is next to run, or null once it is running or finished. |
+| `queued_ms` | number (min 0) | Time spent queued before starting, in milliseconds. |
 | `result` | any | Command result on success (any JSON value); null otherwise. |
-| `stage` | null | string | Current stage label, for example render, bake, save, encode, done. |
+| `session_id` | string | Daemon session that owns the job. |
+| `stage` | string | Current stage label: queued, running, step, render, cancelling, succeeded, failed, cancelled. |
 | `started_at` | null | number | Unix epoch seconds when execution began, or null while queued. |
-| `status` | enum("queued" | "running" | "succeeded" | "failed" | "cancelled") | queued -> running -> completed \| failed \| cancelled. |
-| `submitted_at` | number | Unix epoch seconds when the job was enqueued. |
+| `state` | enum("queued" | "running" | "succeeded" | "failed" | "cancelled") | Job state: queued -> running -> succeeded \| failed \| cancelled. Terminal states are sticky. |
 | `total_frames` | integer (min 0) | 0 when the job is not frame-based. |
 
 #### Examples
@@ -2189,7 +2213,7 @@ Return one job's full record, including its result or error.
 
 Block until a job reaches a terminal state or the timeout expires.
 
-**Description:** Waits for a job to finish and then returns the same full record as job.status. The daemon keeps serving other clients while this connection blocks. If the job is still queued/running at timeout_s, the call returns the current record with timed_out=true and does not cancel the job; call job.wait again or job.status later. Raises NOT_FOUND for an unknown job id.
+**Description:** Waits for a job to finish and then returns the same full record as job.status plus timed_out. The daemon keeps serving other clients while this connection blocks. timeout_s is in seconds (default 600; sub-second values such as 0.2 are allowed) and takes precedence over the timeout_ms alias; 0 returns immediately. If the job is still queued/running at the deadline, the call returns the current record with timed_out=true and does not cancel the job; when the job finished, timed_out is false. Call job.wait again or job.status later. Raises NOT_FOUND for an unknown job id.
 
 **When to use:** Use instead of polling job.status after submitting a long render, bake, or script when you need the result before continuing. Use job.status for a non-blocking check; use job.cancel to stop long work. Keep timeout_s just above the expected duration and retry on timeout.
 
@@ -2205,26 +2229,36 @@ Block until a job reaches a terminal state or the timeout expires.
 | --- | --- | --- | --- |
 | `job_id` | string (len >= 1) | yes | Job id to wait for. |
 | `stream_progress` | boolean | no | Stream ProgressEvent frames while waiting.; default: false |
-| `timeout_ms` | integer (min 0, max 86400000) | no | Maximum milliseconds to wait (alias for timeout_s). |
-| `timeout_s` | number (min 0, max 86400) | no | Maximum seconds to wait (0 returns immediately).; default: 600 |
+| `timeout_ms` | integer (min 0, max 86400000) | no | Maximum milliseconds to wait (alias for timeout_s; ignored when timeout_s is present). |
+| `timeout_s` | number (min 0, max 86400) | no | Maximum seconds to wait (0 returns immediately; takes precedence over timeout_ms).; default: 600 |
 
 #### Result
 
 | Field | Type | Description |
 | --- | --- | --- |
-| `command` | string | Command name that is running, for example render.sequence. |
-| `current_frame` | integer | null | Frame currently rendering, or null outside a frame loop. |
+| `cancel_requested` | boolean | True once a cancel request was accepted (a running job may still be finishing it). |
+| `cmd` | string | Command name that the job runs, for example render.sequence. |
+| `created_at` | number | Unix epoch seconds when the job was enqueued. |
+| `duration_ms` | number (min 0) | Execution time in milliseconds (elapsed so far while running). |
 | `error` | null | object | Error body when status is failed or cancelled. |
 | `finished_at` | null | number | Unix epoch seconds when the job reached a terminal state, or null. |
-| `frames_done` | integer (min 0) | — |
+| `frame` | integer | Last frame (or step) recorded in progress, 0 before the first event. |
+| `frames_done` | integer (min 0) | Frames (or steps for non-render jobs) completed so far. |
+| `id` | string | Alias of job_id (same value); the daemon's internal record id. |
 | `job_id` | string (len >= 1) | Opaque job id returned by the command that enqueued it. |
-| `priority` | integer | Queue priority; 0 is highest. Jobs run ascending by priority, then submission order. |
-| `progress` | number (min 0, max 1) | Fraction complete, 0..1 (frame-based for renders). |
+| `kind` | enum("command" | "prewarm" | "selftest") | Job flavour: a normal command, pool.prewarm, or daemon.selftest. |
+| `name` | string | Caller-supplied job name from "job": {"name": ...} on submit, or "" when unnamed. |
+| `params` | any | The params the job was submitted with (job-control keys such as background and priority are stripped). |
+| `priority` | integer | Queue priority; higher runs first (critical 20, high 10, normal 5, low 0). Ties run in submission order. |
+| `priority_label` | enum("critical" | "high" | "normal" | "low") | Agent-facing label for priority. |
+| `progress` | number (min 0, max 1) | Fraction complete, 0..1 (frame- or step-based). |
+| `queue_position` | integer | null (min 0) | 0 when the job is next to run, or null once it is running or finished. |
+| `queued_ms` | number (min 0) | Time spent queued before starting, in milliseconds. |
 | `result` | any | Command result on success (any JSON value); null otherwise. |
-| `stage` | null | string | Current stage label, for example render, bake, save, encode, done. |
+| `session_id` | string | Daemon session that owns the job. |
+| `stage` | string | Current stage label: queued, running, step, render, cancelling, succeeded, failed, cancelled. |
 | `started_at` | null | number | Unix epoch seconds when execution began, or null while queued. |
-| `status` | enum("queued" | "running" | "succeeded" | "failed" | "cancelled") | queued -> running -> completed \| failed \| cancelled. |
-| `submitted_at` | number | Unix epoch seconds when the job was enqueued. |
+| `state` | enum("queued" | "running" | "succeeded" | "failed" | "cancelled") | Job state: queued -> running -> succeeded \| failed \| cancelled. Terminal states are sticky. |
 | `timed_out` | boolean | True when the deadline passed before the job reached a terminal state. |
 | `total_frames` | integer (min 0) | 0 when the job is not frame-based. |
 

@@ -578,7 +578,11 @@ impl JobQueue {
                 return Err(not_found(job_id));
             };
             if job.state.is_terminal() {
-                return Ok(job_view(job, true, None));
+                let mut view = job_view(job, true, None);
+                if let Some(obj) = view.as_object_mut() {
+                    obj.insert("timed_out".to_string(), json!(false));
+                }
+                return Ok(view);
             }
             let now = Instant::now();
             if now >= deadline {
@@ -744,7 +748,14 @@ impl cmd_jobs::JobBackend for DaemonBackend {
             // Cross-thread break flag; the render callback re-arms it each frame.
             cmd_jobs::render_cancel_if_ready();
         }
-        Ok(view)
+        // The documented job.cancel result: whether a stop was requested now and
+        // the status immediately after the request. Terminal jobs report
+        // cancelled=false and keep their existing status.
+        Ok(json!({
+            "job_id": job_id,
+            "cancelled": info.was_queued || info.was_running,
+            "status": view.get("state").cloned().unwrap_or(Value::Null),
+        }))
     }
 
     fn subscribe(&self, job_id: &str) -> Option<(Vec<ProgressEvent>, Receiver<ProgressEvent>)> {

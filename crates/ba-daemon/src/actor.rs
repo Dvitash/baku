@@ -4,9 +4,11 @@
 //! initialises it on its main thread and this loop is the only caller of command
 //! handlers. Client threads deliver `ActorMsg::Dispatch` and wait for a reply.
 //!
-//! Jobs: between commands the actor takes the highest-priority queued job and runs
-//! it to completion with a `JobScope` installed, which fans progress events out to
-//! `job.wait` subscribers and lets cancel requests interrupt a render.
+//! Jobs: between synchronous requests the actor drains the queue, running each
+//! queued job (highest priority first) to completion with a `JobScope` installed.
+//! The scope fans progress events out to `job.wait` subscribers and lets cancel
+//! requests interrupt a render. A synchronous request that arrives while jobs are
+//! queued is only served after the queue is empty.
 //!
 //! Idle: with no client connections and no jobs, after `idle_shutdown_secs` the loop
 //! returns, the engine is dropped (`ba_shutdown`) and VRAM is released; the socket

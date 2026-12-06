@@ -88,6 +88,29 @@ impl Globals {
     pub fn timeout(&self) -> Duration {
         Duration::from_millis(self.timeout_ms.max(1))
     }
+
+    /// Socket timeout for one request.
+    ///
+    /// `job.wait` legitimately blocks for its own `timeout_s` (default 600 s,
+    /// maximum 24 h) and only then replies with `timed_out: true`, so the
+    /// client must outlast that deadline instead of cutting the call short at
+    /// the generic request timeout. The extra grace covers the reply round trip.
+    pub fn timeout_for(&self, command: &str, params: &serde_json::Value) -> Duration {
+        let base = self.timeout();
+        if command != "job.wait" {
+            return base;
+        }
+        // Mirrors ba-commands' wait_timeout_from_params: timeout_s (seconds,
+        // float) wins over the timeout_ms alias; default is 600 s.
+        let wait_ms = params
+            .get("timeout_s")
+            .and_then(serde_json::Value::as_f64)
+            .map(|secs| secs * 1000.0)
+            .or_else(|| params.get("timeout_ms").and_then(serde_json::Value::as_f64))
+            .unwrap_or(DEFAULT_TIMEOUT_MS as f64)
+            .clamp(0.0, 86_400_000.0) as u64;
+        base.max(Duration::from_millis(wait_ms) + Duration::from_secs(5))
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -592,5 +615,35 @@ mod tests {
     fn rejects_unknown_global_flag() {
         let err = parse(&["--nope".to_string(), "session.ping".to_string()]).expect_err("unknown");
         assert_eq!(err.exit, 2);
+    }
+
+    #[test]
+    fn job_wait_client_timeout_covers_its_deadline() {
+        let globals = Globals::default();
+        assert_eq!(globals.timeout(), Duration::from_millis(DEFAULT_TIMEOUT_MS));
+        // Ordinary commands keep the request timeout.
+        assert_eq!(
+            globals.timeout_for("job.list", &serde_json::json!({})),
+            globals.timeout()
+        );
+        // A wait longer than the request timeout gets its own deadline + grace.
+        assert_eq!(
+            globals.timeout_for("job.wait", &serde_json::json!({"timeout_s": 1200})),
+            Duration::from_secs(1205)
+        );
+        assert_eq!(
+            globals.timeout_for("job.wait", &serde_json::json!({"timeout_ms": 900_000})),
+            Duration::from_millis(900_000) + Duration::from_secs(5)
+        );
+        // The documented default (600 s) is covered as well.
+        assert_eq!(
+            globals.timeout_for("job.wait", &serde_json::json!({})),
+            Duration::from_secs(605)
+        );
+        // Shorter waits never shrink the user's request timeout.
+        assert_eq!(
+            globals.timeout_for("job.wait", &serde_json::json!({"timeout_s": 0})),
+            globals.timeout()
+        );
     }
 }

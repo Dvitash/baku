@@ -449,12 +449,14 @@ fn handle_job_wait(stream: &mut UnixStream, req: &Request, started: Instant) -> 
     let mut view = backend
         .status(&job_id)
         .unwrap_or_else(|_| json!({"job_id": job_id.clone()}));
-    if timed_out && let Some(object) = view.as_object_mut() {
-        object.insert("timed_out".to_string(), json!(true));
-        object.insert(
-            "hint".to_string(),
-            json!("Job still running; call job.wait again or poll job.status."),
-        );
+    if let Some(object) = view.as_object_mut() {
+        object.insert("timed_out".to_string(), json!(timed_out));
+        if timed_out {
+            object.insert(
+                "hint".to_string(),
+                json!("Job still running; call job.wait again or poll job.status."),
+            );
+        }
     }
     write_frame(stream, &Response::ok(req.id.clone(), view, ms(started)))
 }

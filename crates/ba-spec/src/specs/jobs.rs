@@ -3,35 +3,53 @@ use serde_json::{Value, json};
 
 const JOB_STATUSES: [&str; 5] = ["queued", "running", "succeeded", "failed", "cancelled"];
 
-const JOB_REQUIRED: [&str; 12] = [
+const JOB_REQUIRED: [&str; 21] = [
     "job_id",
-    "command",
-    "status",
+    "id",
+    "name",
+    "cmd",
+    "kind",
+    "state",
     "priority",
-    "submitted_at",
-    "started_at",
-    "finished_at",
+    "priority_label",
+    "queue_position",
     "progress",
     "frames_done",
     "total_frames",
-    "current_frame",
+    "frame",
     "stage",
+    "cancel_requested",
+    "session_id",
+    "created_at",
+    "started_at",
+    "finished_at",
+    "duration_ms",
+    "queued_ms",
 ];
 
 fn job_fields() -> serde_json::Map<String, Value> {
     match json!({
         "job_id": {"type": "string", "minLength": 1, "description": "Opaque job id returned by the command that enqueued it."},
-        "command": {"type": "string", "description": "Command name that is running, for example render.sequence."},
-        "status": {"type": "string", "enum": JOB_STATUSES, "description": "queued -> running -> completed | failed | cancelled."},
-        "priority": {"type": "integer", "description": "Queue priority; 0 is highest. Jobs run ascending by priority, then submission order."},
-        "submitted_at": {"type": "number", "description": "Unix epoch seconds when the job was enqueued."},
+        "id": {"type": "string", "description": "Alias of job_id (same value); the daemon's internal record id."},
+        "name": {"type": "string", "description": "Caller-supplied job name from \"job\": {\"name\": ...} on submit, or \"\" when unnamed."},
+        "cmd": {"type": "string", "description": "Command name that the job runs, for example render.sequence."},
+        "kind": {"type": "string", "enum": ["command", "prewarm", "selftest"], "description": "Job flavour: a normal command, pool.prewarm, or daemon.selftest."},
+        "state": {"type": "string", "enum": JOB_STATUSES, "description": "Job state: queued -> running -> succeeded | failed | cancelled. Terminal states are sticky."},
+        "priority": {"type": "integer", "description": "Queue priority; higher runs first (critical 20, high 10, normal 5, low 0). Ties run in submission order."},
+        "priority_label": {"type": "string", "enum": ["critical", "high", "normal", "low"], "description": "Agent-facing label for priority."},
+        "queue_position": {"type": ["integer", "null"], "minimum": 0, "description": "0 when the job is next to run, or null once it is running or finished."},
+        "progress": {"type": "number", "minimum": 0, "maximum": 1, "description": "Fraction complete, 0..1 (frame- or step-based)."},
+        "frames_done": {"type": "integer", "minimum": 0, "description": "Frames (or steps for non-render jobs) completed so far."},
+        "total_frames": {"type": "integer", "minimum": 0, "description": "0 when the job is not frame-based."},
+        "frame": {"type": "integer", "description": "Last frame (or step) recorded in progress, 0 before the first event."},
+        "stage": {"type": "string", "description": "Current stage label: queued, running, step, render, cancelling, succeeded, failed, cancelled."},
+        "cancel_requested": {"type": "boolean", "description": "True once a cancel request was accepted (a running job may still be finishing it)."},
+        "session_id": {"type": "string", "description": "Daemon session that owns the job."},
+        "created_at": {"type": "number", "description": "Unix epoch seconds when the job was enqueued."},
         "started_at": {"type": ["number", "null"], "description": "Unix epoch seconds when execution began, or null while queued."},
         "finished_at": {"type": ["number", "null"], "description": "Unix epoch seconds when the job reached a terminal state, or null."},
-        "progress": {"type": "number", "minimum": 0, "maximum": 1, "description": "Fraction complete, 0..1 (frame-based for renders)."},
-        "frames_done": {"type": "integer", "minimum": 0},
-        "total_frames": {"type": "integer", "minimum": 0, "description": "0 when the job is not frame-based."},
-        "current_frame": {"type": ["integer", "null"], "description": "Frame currently rendering, or null outside a frame loop."},
-        "stage": {"type": ["string", "null"], "description": "Current stage label, for example render, bake, save, encode, done."}
+        "duration_ms": {"type": "number", "minimum": 0, "description": "Execution time in milliseconds (elapsed so far while running)."},
+        "queued_ms": {"type": "number", "minimum": 0, "description": "Time spent queued before starting, in milliseconds."}
     }) {
         Value::Object(map) => map,
         _ => unreachable!("job_fields always builds an object"),
@@ -71,6 +89,10 @@ fn job_error_schema() -> Value {
 fn job_detail_schema() -> Value {
     let mut props = job_fields();
     props.insert(
+        "params".into(),
+        json!({"description": "The params the job was submitted with (job-control keys such as background and priority are stripped)."}),
+    );
+    props.insert(
         "result".into(),
         json!({"description": "Command result on success (any JSON value); null otherwise."}),
     );
@@ -78,7 +100,7 @@ fn job_detail_schema() -> Value {
         "error".into(),
         json!({"anyOf": [job_error_schema(), {"type": "null"}], "description": "Error body when status is failed or cancelled."}),
     );
-    let required = required_fields(&["result", "error"]);
+    let required = required_fields(&["params", "result", "error"]);
     json!({
         "type": "object",
         "description": "Full job record including result or error.",
@@ -111,7 +133,7 @@ pub fn specs() -> Vec<CommandSpec> {
             name: "job.list".into(),
             category: "job".into(),
             summary: "List background jobs with status, progress, priority, and timing.".into(),
-            description: "Returns the daemon's job queue newest-submitted first: each job's id, command, state (queued/running/completed/failed/cancelled), priority (0 highest, ties FIFO), submission/start/finish times, 0..1 progress, frame counters and stage label. Optional status filtering and a result limit keep lists small. Long renders, bakes, contact sheets and scripts run as jobs so the daemon stays responsive to other clients.".into(),
+            description: "Returns the daemon's job queue newest-submitted first: each job's id, command name and kind, state (queued/running/succeeded/failed/cancelled), priority (higher runs first: critical 20, high 10, normal 5, low 0; ties FIFO), created/started/finished times, 0..1 progress, frame counters and stage label. Optional status filtering and a result limit keep lists small. Long renders, bakes, contact sheets and scripts run as jobs so the daemon keeps serving other clients while they run. Between synchronous requests the actor drains the queue: every queued job (including one submitted while it is working) runs back to back, so a synchronous command sent while jobs are queued only runs after all of them finish.".into(),
             when_to_use: "Use to discover job ids, check what is queued or running before submitting more work, or see why a previous job ended. Use job.status for one job including its result/error; job.wait to block until it finishes; job.cancel to stop it. Use pool.status for warm worker health rather than job state.".into(),
             side_effects: "None; read-only. Terminal jobs stay listed until the daemon restarts or its job history is trimmed.".into(),
             cost_hint: "< 1 ms (in-memory queue snapshot).".into(),
@@ -129,7 +151,12 @@ pub fn specs() -> Vec<CommandSpec> {
                 "type": "object",
                 "properties": {
                     "jobs": {"type": "array", "items": job_summary_schema()},
-                    "count": {"type": "integer", "minimum": 0, "description": "Number of jobs returned (after filtering and limit)."}
+                    "count": {"type": "integer", "minimum": 0, "description": "Number of jobs returned (after filtering and limit)."},
+                    "matched": {"type": "integer", "minimum": 0, "description": "Jobs matching the filter before limit was applied."},
+                    "total": {"type": "integer", "minimum": 0, "description": "Jobs retained by the daemon."},
+                    "queued": {"type": "integer", "minimum": 0, "description": "Jobs currently queued."},
+                    "running": {"type": "integer", "minimum": 0, "description": "Jobs currently running."},
+                    "backend": {"type": "string", "description": "Job backend: \"ba-daemon\", or \"none\" outside a daemon."}
                 },
                 "required": ["jobs", "count"]
             }),
@@ -168,7 +195,7 @@ pub fn specs() -> Vec<CommandSpec> {
             name: "job.wait".into(),
             category: "job".into(),
             summary: "Block until a job reaches a terminal state or the timeout expires.".into(),
-            description: "Waits for a job to finish and then returns the same full record as job.status. The daemon keeps serving other clients while this connection blocks. If the job is still queued/running at timeout_s, the call returns the current record with timed_out=true and does not cancel the job; call job.wait again or job.status later. Raises NOT_FOUND for an unknown job id.".into(),
+            description: "Waits for a job to finish and then returns the same full record as job.status plus timed_out. The daemon keeps serving other clients while this connection blocks. timeout_s is in seconds (default 600; sub-second values such as 0.2 are allowed) and takes precedence over the timeout_ms alias; 0 returns immediately. If the job is still queued/running at the deadline, the call returns the current record with timed_out=true and does not cancel the job; when the job finished, timed_out is false. Call job.wait again or job.status later. Raises NOT_FOUND for an unknown job id.".into(),
             when_to_use: "Use instead of polling job.status after submitting a long render, bake, or script when you need the result before continuing. Use job.status for a non-blocking check; use job.cancel to stop long work. Keep timeout_s just above the expected duration and retry on timeout.".into(),
             side_effects: "None on the job; blocks this client connection and its thread until completion or timeout. Other clients are unaffected.".into(),
             cost_hint: "Does not consume CPU while waiting. Returns as soon as the job is terminal; worst case waits timeout_s seconds.".into(),
@@ -176,8 +203,8 @@ pub fn specs() -> Vec<CommandSpec> {
                 "type": "object",
                 "properties": {
                     "job_id": {"type": "string", "minLength": 1, "description": "Job id to wait for."},
-                    "timeout_s": {"type": "number", "minimum": 0, "maximum": 86400, "default": 600, "description": "Maximum seconds to wait (0 returns immediately)."},
-                    "timeout_ms": {"type": "integer", "minimum": 0, "maximum": 86400000, "description": "Maximum milliseconds to wait (alias for timeout_s)."},
+                    "timeout_s": {"type": "number", "minimum": 0, "maximum": 86400, "default": 600, "description": "Maximum seconds to wait (0 returns immediately; takes precedence over timeout_ms)."},
+                    "timeout_ms": {"type": "integer", "minimum": 0, "maximum": 86400000, "description": "Maximum milliseconds to wait (alias for timeout_s; ignored when timeout_s is present)."},
                     "stream_progress": {"type": "boolean", "default": false, "description": "Stream ProgressEvent frames while waiting."}
                 },
                 "required": ["job_id"],
@@ -207,7 +234,7 @@ pub fn specs() -> Vec<CommandSpec> {
             name: "job.cancel".into(),
             category: "job".into(),
             summary: "Request cooperative cancellation of a queued or running job.".into(),
-            description: "Marks a queued job cancelled immediately, or asks a running job to stop at the next safe point (the in-flight frame/finish callback, or Blender's render cancel for renders). Returns whether cancellation was requested and the job's current status. Terminal jobs are left untouched: cancelled=false and the existing status is returned. Cancelling never rolls back scene edits already applied by the job.".into(),
+            description: "Marks a queued job cancelled immediately, or asks a running job to stop at its next safe point (the in-flight frame/finish callback, or Blender's render cancel for renders). Cancellation is cooperative: renders, sequences and other frame/step loops check at their checkpoints, but a running python.exec, object.* or other command with no checkpoint has no safe point and runs to completion (reporting succeeded). Returns {job_id, cancelled, status}: whether a stop was newly requested and the job's status immediately after the request. Terminal jobs are left untouched: cancelled=false and the existing status is returned. Cancelling never rolls back scene edits already applied by the job.".into(),
             when_to_use: "Use to stop a long render, bake, or script that is no longer needed, or to clear queued work before a higher-priority task. Use job.wait when you want the result; job.list to find the id. For a hung daemon rather than a job, use session.shutdown.".into(),
             side_effects: "Changes job state; a running job may still write partial output files before stopping. Does not undo scene changes the job already made. Does not kill worker daemons.".into(),
             cost_hint: "< 1 ms to request; a running render stops within roughly one frame (~0.3-1.1 s) after the request.".into(),
@@ -224,7 +251,7 @@ pub fn specs() -> Vec<CommandSpec> {
                 "properties": {
                     "job_id": {"type": "string"},
                     "cancelled": {"type": "boolean", "description": "True when cancellation was newly requested (false for already-terminal jobs)."},
-                    "status": {"type": "string", "enum": JOB_STATUSES, "description": "Job status immediately after the request."}
+                    "status": {"type": "string", "enum": JOB_STATUSES, "description": "Job status immediately after the request (a running job stays running until it reaches its safe point)."}
                 },
                 "required": ["job_id", "cancelled", "status"]
             }),

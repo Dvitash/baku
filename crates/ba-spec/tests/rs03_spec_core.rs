@@ -571,10 +571,29 @@ fn result_schemas_expose_documented_fields() {
     let wait = registry().get("job.wait").unwrap();
     assert!(wait.result_schema["properties"]["timed_out"].is_object());
     assert!(wait.result_schema["properties"]["error"].is_object());
-    let statuses = wait.result_schema["properties"]["status"]["enum"]
+    // Job records expose the daemon's real field names: state/cmd/created_at/frame.
+    let statuses = wait.result_schema["properties"]["state"]["enum"]
         .as_array()
         .unwrap();
     assert!(statuses.iter().any(|value| value == "cancelled"));
+    assert!(statuses.iter().any(|value| value == "succeeded"));
+    assert!(
+        wait.result_schema["required"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|value| value == "timed_out")
+    );
+    for field in ["cmd", "created_at", "frame"] {
+        assert!(
+            wait.result_schema["properties"][field].is_object(),
+            "job.wait must document the real record field {field}"
+        );
+    }
+    assert!(
+        wait.result_schema["properties"].get("command").is_none(),
+        "job.wait must not document a non-existent command field"
+    );
 
     let pool_status = registry().get("pool.status").unwrap();
     let worker = &pool_status.result_schema["properties"]["workers"]["items"];

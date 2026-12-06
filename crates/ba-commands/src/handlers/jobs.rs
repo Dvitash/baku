@@ -28,10 +28,12 @@ use std::sync::mpsc::Receiver;
 use std::sync::{Arc, Mutex, RwLock};
 use std::time::Duration;
 
-/// Default `job.wait` timeout when the caller does not pass one.
-pub const DEFAULT_WAIT_MS: u64 = 60_000;
-/// Hard cap on `job.wait` (one hour) so a request can never pin a socket forever.
-pub const MAX_WAIT_MS: u64 = 3_600_000;
+/// Default `job.wait` timeout when the caller does not pass one: 600 s, the
+/// spec's `timeout_s` default.
+pub const DEFAULT_WAIT_MS: u64 = 600_000;
+/// Hard cap on `job.wait`, matching the spec's `timeout_ms` maximum (24 h), so a
+/// request can never pin a socket forever.
+pub const MAX_WAIT_MS: u64 = 86_400_000;
 
 /// Filtering for `job.list`.
 ///
@@ -147,6 +149,10 @@ pub fn is_terminal_state(state: &str) -> bool {
 }
 
 /// Extract and validate the `job_id` parameter (also accepts `id`).
+///
+/// Spec-validated callers already reject a missing id with the same
+/// `params.job_id` path; this keeps the message consistent on paths that reach
+/// the handler without going through `ba_spec::validate_params`.
 pub fn job_id_param(params: &Value) -> Result<String, CommandError> {
     let id = params
         .get("job_id")
@@ -155,22 +161,36 @@ pub fn job_id_param(params: &Value) -> Result<String, CommandError> {
         .unwrap_or("")
         .trim();
     if id.is_empty() {
-        return Err(
-            CommandError::new(ErrorCode::ValidationError, "job.job_id is required").with_hint(
-                "Use the job_id returned when the background job was submitted (see job.list).",
-            ),
-        );
+        return Err(CommandError::new(
+            ErrorCode::ValidationError,
+            "params.job_id: missing required parameter",
+        )
+        .with_hint(
+            "Use the job_id returned when the background job was submitted (see job.list).",
+        ));
     }
     Ok(id.to_string())
 }
 
-/// `job.wait` timeout in milliseconds, clamped to a sane range.
+/// `job.wait` timeout, clamped to the spec's 0..=86400 s range.
+///
+/// `timeout_s` is the canonical field (a number, so sub-second waits such as
+/// `0.2` work) and takes precedence; `timeout_ms` is its documented alias. A
+/// timeout of zero returns immediately (a non-blocking poll).
 pub fn wait_timeout_from_params(params: &Value, default_ms: u64) -> Duration {
-    let ms = params
-        .get("timeout_ms")
-        .and_then(|v| v.as_u64())
-        .unwrap_or(default_ms)
-        .min(MAX_WAIT_MS);
+    let from_secs = params
+        .get("timeout_s")
+        .and_then(Value::as_f64)
+        .filter(|secs| secs.is_finite());
+    let ms = match from_secs {
+        Some(secs) => secs * 1000.0,
+        None => params
+            .get("timeout_ms")
+            .and_then(Value::as_f64)
+            .filter(|ms| ms.is_finite())
+            .unwrap_or(default_ms as f64),
+    };
+    let ms = ms.clamp(0.0, MAX_WAIT_MS as f64).round() as u64;
     Duration::from_millis(ms)
 }
 
@@ -548,8 +568,10 @@ fn handle_status(_ctx: &mut CommandContext<'_>, params: &Value) -> Result<Value,
     status_job(params)
 }
 
-fn handle_wait(ctx: &mut CommandContext<'_>, params: &Value) -> Result<Value, CommandError> {
-    wait_job(params, ctx.config.default_timeout_ms)
+fn handle_wait(_ctx: &mut CommandContext<'_>, params: &Value) -> Result<Value, CommandError> {
+    // The documented default is fixed at 600 s (spec default) on every path, so
+    // in-process callers and the daemon's job-control fast path agree.
+    wait_job(params, DEFAULT_WAIT_MS)
 }
 
 fn handle_cancel(_ctx: &mut CommandContext<'_>, params: &Value) -> Result<Value, CommandError> {
@@ -702,12 +724,68 @@ mod tests {
         assert_eq!(normalize_state("Done"), "succeeded");
         assert!(is_terminal_state("cancelled"));
         assert!(!is_terminal_state("queued"));
-        let d = wait_timeout_from_params(&json!({"timeout_ms": 9_999_999}), 10);
+        let d = wait_timeout_from_params(&json!({"timeout_ms": 999_999_999}), 10);
         assert_eq!(d, Duration::from_millis(MAX_WAIT_MS));
         assert_eq!(
             wait_timeout_from_params(&json!({}), 10),
             Duration::from_millis(10)
         );
         assert!(job_id_param(&json!({"id": "job-1"})).is_ok());
+        let missing = job_id_param(&json!({})).unwrap_err();
+        assert_eq!(missing.code, ErrorCode::ValidationError);
+        assert!(
+            missing.message.contains("params.job_id"),
+            "a missing job id must name its params path: {}",
+            missing.message
+        );
+    }
+
+    #[test]
+    fn wait_timeout_honours_timeout_s_and_alias() {
+        // Documented default is 600 s, not the old 60 s.
+        assert_eq!(DEFAULT_WAIT_MS, 600_000);
+        assert_eq!(
+            wait_timeout_from_params(&json!({}), DEFAULT_WAIT_MS),
+            Duration::from_secs(600)
+        );
+        // timeout_s is seconds, floats included, and zero means "poll now".
+        assert_eq!(
+            wait_timeout_from_params(&json!({"timeout_s": 120}), DEFAULT_WAIT_MS),
+            Duration::from_secs(120)
+        );
+        assert_eq!(
+            wait_timeout_from_params(&json!({"timeout_s": 0.2}), DEFAULT_WAIT_MS),
+            Duration::from_millis(200)
+        );
+        assert_eq!(
+            wait_timeout_from_params(&json!({"timeout_s": 0}), DEFAULT_WAIT_MS),
+            Duration::ZERO
+        );
+        // timeout_ms stays a working alias.
+        assert_eq!(
+            wait_timeout_from_params(&json!({"timeout_ms": 250}), DEFAULT_WAIT_MS),
+            Duration::from_millis(250)
+        );
+        // timeout_s wins when both are present.
+        assert_eq!(
+            wait_timeout_from_params(
+                &json!({"timeout_s": 2, "timeout_ms": 90_000}),
+                DEFAULT_WAIT_MS
+            ),
+            Duration::from_secs(2)
+        );
+        // Values are clamped to the spec range (0..=86400 s).
+        assert_eq!(
+            wait_timeout_from_params(&json!({"timeout_s": 90_000}), DEFAULT_WAIT_MS),
+            Duration::from_millis(MAX_WAIT_MS)
+        );
+        assert_eq!(
+            wait_timeout_from_params(&json!({"timeout_ms": -5}), DEFAULT_WAIT_MS),
+            Duration::ZERO
+        );
+        assert_eq!(
+            wait_timeout_from_params(&json!({"timeout_s": "soon"}), 10),
+            Duration::from_millis(10)
+        );
     }
 }

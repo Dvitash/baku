@@ -144,7 +144,7 @@ fn run_command(globals: &Globals, command: &str, tokens: &[String]) -> i32 {
         params,
         token: resolved.token.clone(),
     };
-    match connection.call(&request, globals.timeout()) {
+    match connection.call(&request, globals.timeout_for(command, &request.params)) {
         Ok(response) if response.ok => {
             out::print_json(&response.result.unwrap_or(Value::Null), globals.pretty);
             0

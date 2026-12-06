@@ -209,7 +209,15 @@ Long operations (sequences, bakes, physics, big Python scripts) must not block
 interactive look-dev:
 
 - `job.list`, `job.status`, `job.wait`, `job.cancel` manage background work. Jobs
-  report per-frame progress and can be cancelled mid-render through the C ABI.
+  report per-frame progress and renders can be cancelled mid-flight through the C ABI.
+- `job.wait` takes `timeout_s` in seconds (default 600; `0` polls once and returns
+  the current record with `timed_out`), with `timeout_ms` as its alias. A
+  `timed_out: true` result does not cancel the job.
+- Cancellation is cooperative: a running render or sequence stops at its next
+  frame/checkpoint, but a running `python.exec`, `object.*` or other command with no
+  checkpoint has no safe point and runs to completion (it reports `succeeded`).
+- The actor drains the queue: queued jobs run back to back, so a synchronous
+  command sent while jobs are queued only runs after all of them finish.
 - `pool.status`, `pool.scale`, `pool.prewarm` manage warm `ba-daemon` workers for
   parallel chunked rendering. All workers share one `XDG_CACHE_HOME`, so Vulkan and
   Cycles shader caches are compiled once (63 s cold -> 1.55 s warm in measurements).
