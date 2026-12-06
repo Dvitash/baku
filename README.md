@@ -289,6 +289,18 @@ Adding a command means adding a `CommandSpec` in `ba-spec` and a handler in
 `ba-commands`; validation, CLI help, MCP tools and the docs generator pick it up
 automatically.
 
+Property-based and model-based tests live in `tear/` (its own Cargo workspace;
+the properties are listed in `tear/PROPERTIES.md`):
+
+```bash
+tear/check.sh                                  # the gate: every property + a short run of each model-based test (~3 min)
+tear/run.sh --test render --runs 100 --time 8m # one model-based test; --gpu for render_gpu
+tear/run.sh --test authoring --replay tpbt1_…  # replay a failure from its token
+cargo test --manifest-path tear/Cargo.toml     # properties only (PBT_PROFILE=nightly for 1000 cases)
+```
+
+Run `tear/check.sh` before pushing any change to a command's behaviour or result shape.
+
 ## Licensing
 
 blender-agent is **GPL-3.0-or-later**. It links Blender 5.3.0 in-process through
