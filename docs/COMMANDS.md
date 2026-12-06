@@ -4379,8 +4379,9 @@ Render a grid contact sheet of sampled frames with pixel-font frame or custom la
 | `frame_start` | integer | no | Sampling range start (defaults to scene.frame_start). |
 | `frames` | array<integer> (items >= 1, items <= 256) | no | Explicit frame numbers to render, in grid order. Ignored when count is supplied. |
 | `inline_thumbnail` | boolean | no | Embed a base64 PNG thumbnail of the result (longest side capped by config.inline_thumbnail_max_dim, default 320) in thumbnail_base64 so MCP clients can show it inline without reading the file. Costs roughly 1-5 ms and a few KB per call.; default: false |
+| `label_position` | enum("over" | "above" | "none") | no | Where tile labels go: "over" draws them on a dark strip/plate over the top of each tile (covers ~11 x label_scale px of the render), "above" draws them in a band above each tile so the render stays fully visible (sheet height grows by 11 x label_scale px per row), "none" draws no tile labels ('labels' in the result is still reported).; default: "over" |
 | `label_scale` | integer (min 0, max 16) | no | Pixel-font scale; 0 auto-sizes from tile dimensions. Custom labels shrink (down to half) and then clip with '..' to fit the tile width. |
-| `labels` | array<string (len <= 200)> (items >= 1, items <= 512) | no | One label per rendered frame, same length and order as 'frames' (or the frames sampled by 'count'); a length mismatch is a VALIDATION_ERROR. Drawn instead of the frame number on a dark strip across the tile top; an empty string keeps the frame number. 5x7 font covers A-Z, a-z, 0-9 and common punctuation (e.g. "35mm f/2.8 h=0.9m 30°"). |
+| `labels` | array<string (len <= 200)> (items >= 1, items <= 512) | no | One label per rendered frame, same length and order as 'frames' (or the frames sampled by 'count'); a length mismatch is a VALIDATION_ERROR. Drawn instead of the frame number on a dark strip across the tile top (or above it, see label_position); an empty string keeps the frame number. 5x7 font covers A-Z, a-z, 0-9 and common punctuation (e.g. "35mm f/2.8 h=0.9m 30°"). |
 | `labels_from_markers` | boolean | no | When true and 'labels' is not given, label each tile with the name of the timeline marker at or before its frame (frame number before the first marker or for unnamed markers).; default: false |
 | `out` | string (len >= 1) | no | Output PNG path (defaults to a temp path in the session shm dir). |
 | `path` | string (len >= 1) | no | Alias for 'out' (matches session.open/session.save naming). |
@@ -4400,6 +4401,7 @@ Render a grid contact sheet of sampled frames with pixel-font frame or custom la
 | `frame_times_ms` | array<number> | Per-frame render times in milliseconds, in grid order. |
 | `frames` | array<integer> | — |
 | `height` | integer | — |
+| `label_position` | enum("over" | "above" | "none") | Resolved label placement. |
 | `labels` | array<string> | Label drawn on each tile, in grid order (custom text or the F001-style frame label). |
 | `path` | string | — |
 | `preview_mode` | enum("workbench" | "eevee_fast" | "eevee_full") | — |

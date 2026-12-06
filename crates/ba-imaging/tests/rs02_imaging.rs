@@ -2,9 +2,9 @@
 //! 6-tile compositor benchmark. Pure Rust; no Blender initialization needed.
 
 use ba_imaging::{
-    ContactSheetOptions, ContactSheetTile, RgbTile, auto_cols, auto_label_scale,
+    ContactSheetOptions, ContactSheetTile, LabelPosition, RgbTile, auto_cols, auto_label_scale,
     compose_contact_sheet, compose_contact_sheet_rgb8, compose_contact_sheet_with,
-    compute_image_stats, frame_label, make_thumbnail_base64, make_thumbnail_png,
+    compute_image_stats, frame_label, label_band_height, make_thumbnail_base64, make_thumbnail_png,
     make_thumbnail_rgb8, thumbnail_dimensions, title_strip_height,
 };
 use base64::Engine as _;
@@ -395,4 +395,98 @@ fn contact_sheet_rgb8_rejects_bad_buffers() {
     }];
     let err = compose_contact_sheet_rgb8(bad, &ContactSheetOptions::default(), &out).unwrap_err();
     assert!(err.contains("pixel buffer"), "{err}");
+}
+
+/// A gradient tile whose every pixel is distinct per tile, so any overdraw shows.
+fn gradient_tile(w: u32, h: u32, frame: i64, label: &str) -> (RgbImage, RgbTile) {
+    let img = RgbImage::from_fn(w, h, |x, y| {
+        Rgb([(x % 251) as u8, (y % 241) as u8, frame as u8 * 50])
+    });
+    let tile = RgbTile {
+        width: w,
+        height: h,
+        rgb: img.as_raw().clone(),
+        frame,
+        label: Some(label.to_string()),
+    };
+    (img, tile)
+}
+
+#[test]
+fn contact_sheet_label_position_above_keeps_tiles_intact() {
+    let (w, h, scale, border) = (320u32, 180u32, 2u32, 2u32);
+    let labels = ["a", "", "a long custom label", "d"];
+    let (images, tiles): (Vec<RgbImage>, Vec<RgbTile>) = labels
+        .iter()
+        .enumerate()
+        .map(|(i, l)| gradient_tile(w, h, i as i64 + 1, l))
+        .unzip();
+    let dir = TempDir::new("labelpos");
+    let label_color = [255u8, 237, 140];
+
+    let compose = |position: LabelPosition, title: Option<&str>| {
+        let out = dir.path().join(format!("{}.png", position.as_str()));
+        let opts = ContactSheetOptions {
+            cols: 2,
+            border,
+            label_scale: scale,
+            title: title.map(str::to_string),
+            label_position: position,
+            ..ContactSheetOptions::default()
+        };
+        let info = compose_contact_sheet_rgb8(tiles.clone(), &opts, &out).expect("compose");
+        (info, image::open(&out).expect("open").to_rgb8())
+    };
+    let tile_matches = |sheet: &RgbImage, img: &RgbImage, x0: u32, y0: u32| {
+        (0..h).all(|y| (0..w).all(|x| sheet.get_pixel(x0 + x, y0 + y) == img.get_pixel(x, y)))
+    };
+
+    // Over (default): label strips cover the top of the tile.
+    let (info, over) = compose(LabelPosition::Over, None);
+    assert_eq!(
+        (info.width, info.height),
+        (2 * w + 3 * border, 2 * h + 3 * border)
+    );
+    assert!(!tile_matches(&over, &images[0], border, border));
+
+    // Above: each row grows by the band; the tile area equals the rendered tile.
+    let band = label_band_height(LabelPosition::Above, scale);
+    assert_eq!(band, 22);
+    let header = title_strip_height(Some("T"), scale);
+    let (info, above) = compose(LabelPosition::Above, Some("T"));
+    assert_eq!(
+        (info.width, info.height),
+        (2 * w + 3 * border, header + 2 * (band + h) + 3 * border)
+    );
+    for (i, img) in images.iter().enumerate() {
+        let (row, col) = (i as u32 / 2, i as u32 % 2);
+        let x0 = border + col * (w + border);
+        let band_y = header + border + row * (band + h + border);
+        assert!(
+            tile_matches(&above, img, x0, band_y + band),
+            "tile {i} overdrawn with label_position=above"
+        );
+        let glyphs = (band_y..band_y + band)
+            .flat_map(|y| (x0..x0 + w).map(move |x| (x, y)))
+            .filter(|&(x, y)| above.get_pixel(x, y).0 == label_color)
+            .count();
+        assert!(glyphs > 20, "tile {i} label missing from its band");
+    }
+
+    // None: no labels, tiles untouched, no extra height.
+    let (info, none) = compose(LabelPosition::None, None);
+    assert_eq!(
+        (info.width, info.height),
+        (2 * w + 3 * border, 2 * h + 3 * border)
+    );
+    for (i, img) in images.iter().enumerate() {
+        let (row, col) = (i as u32 / 2, i as u32 % 2);
+        assert!(tile_matches(
+            &none,
+            img,
+            border + col * (w + border),
+            border + row * (h + border)
+        ));
+    }
+    assert!(!none.pixels().any(|p| p.0 == label_color));
 }

@@ -102,6 +102,36 @@ fn contact_sheet_tiles_follow_camera_markers_and_label_from_markers() {
         assert_eq!(got, *want, "tile {i} pixel {:?}", [r, g, b]);
     }
 
+    // label_position "above": labels get their own band, the tile's top rows stay visible.
+    let above_out = out_dir.join("above.png");
+    let above = handle_contact_sheet(
+        &mut ctx,
+        &json!({
+            "frames": [1, 2], "cols": 2, "tile_width": 160, "tile_height": 90,
+            "border": 2, "preview_mode": "workbench", "samples": 1,
+            "labels": ["a", "b"], "label_scale": 2, "label_position": "above",
+            "out": above_out.to_string_lossy()
+        }),
+    )
+    .expect("label_position above failed");
+    assert_eq!(above["label_position"], "above");
+    assert_eq!(above["labels"], json!(["a", "b"]));
+    let band = ba_imaging::label_band_height(ba_imaging::LabelPosition::Above, 2);
+    assert_eq!(above["height"], band + 90 + 2 * 2);
+    let img = image::open(&above_out).expect("open above sheet").to_rgb8();
+    for (i, want_red) in [true, false].into_iter().enumerate() {
+        // First tile row, left edge: covered by the strip with "over", visible here.
+        let [r, _, b] = img.get_pixel(2 + i as u32 * 162 + 1, 2 + band).0;
+        assert_eq!(r > 150 && b < 80, want_red, "tile {i} top row");
+        assert_eq!(b > 150 && r < 80, !want_red, "tile {i} top row");
+    }
+    let bad = handle_contact_sheet(
+        &mut ctx,
+        &json!({"frames": [1], "label_position": "below", "preview_mode": "workbench"}),
+    )
+    .unwrap_err();
+    assert_eq!(bad.code, ba_protocol::ErrorCode::ValidationError);
+
     // Explicit labels override markers; camera switching is unchanged.
     let explicit = handle_contact_sheet(
         &mut ctx,

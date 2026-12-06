@@ -74,6 +74,39 @@ enum TileText {
     Custom(String),
 }
 
+/// Where tile labels are drawn.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum LabelPosition {
+    /// On a dark strip/plate over the top of the tile (covers tile pixels).
+    #[default]
+    Over,
+    /// In a dedicated band above each tile; the tile stays fully visible and
+    /// every row grows by label_band_height.
+    Above,
+    /// No tile labels.
+    None,
+}
+
+impl LabelPosition {
+    /// Parse "over" | "above" | "none".
+    pub fn parse(value: &str) -> Option<Self> {
+        match value {
+            "over" => Some(Self::Over),
+            "above" => Some(Self::Above),
+            "none" => Some(Self::None),
+            _ => None,
+        }
+    }
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Over => "over",
+            Self::Above => "above",
+            Self::None => "none",
+        }
+    }
+}
+
 /// Result of compositing a contact sheet.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ContactSheetInfo {
@@ -104,6 +137,8 @@ pub struct ContactSheetOptions {
     pub max_pixels: u64,
     /// Optional title drawn in a dark header strip across the top of the sheet.
     pub title: Option<String>,
+    /// Where tile labels go; Above adds a label band per row.
+    pub label_position: LabelPosition,
 }
 
 impl Default for ContactSheetOptions {
@@ -119,6 +154,7 @@ impl Default for ContactSheetOptions {
             draw_labels: true,
             max_pixels: DEFAULT_MAX_PIXELS,
             title: None,
+            label_position: LabelPosition::Over,
         }
     }
 }
@@ -155,6 +191,15 @@ pub fn title_strip_height(title: Option<&str>, label_scale: u32) -> u32 {
     match title {
         Some(t) if !t.trim().is_empty() => 11 * label_scale.max(1),
         _ => 0,
+    }
+}
+
+/// Height of the per-row label band for LabelPosition::Above at a resolved
+/// label scale (0 for the other positions). Matches the custom-label strip.
+pub fn label_band_height(position: LabelPosition, label_scale: u32) -> u32 {
+    match position {
+        LabelPosition::Above => 11 * label_scale.max(1),
+        LabelPosition::Over | LabelPosition::None => 0,
     }
 }
 
@@ -288,10 +333,16 @@ fn compose_frames(
     };
     let title = options.title.as_deref().map(str::trim).unwrap_or("");
     let header = title_strip_height(Some(title), label_scale) as u64;
+    let draw_labels = options.draw_labels && options.label_position != LabelPosition::None;
+    let band = if draw_labels {
+        label_band_height(options.label_position, label_scale)
+    } else {
+        0
+    };
 
     let border = options.border as u64;
     let width = cols as u64 * cell_w as u64 + (cols as u64 + 1) * border;
-    let height = header + rows as u64 * cell_h as u64 + (rows as u64 + 1) * border;
+    let height = header + rows as u64 * (band as u64 + cell_h as u64) + (rows as u64 + 1) * border;
     if width == 0 || height == 0 {
         return Err("contact sheet has an empty size".to_string());
     }
@@ -321,17 +372,24 @@ fn compose_frames(
         let row = index / cols;
         let col = index % cols;
         let cell_x = border as u32 + col as u32 * (cell_w + border as u32);
-        let cell_y = header + border as u32 + row as u32 * (cell_h + border as u32);
+        let band_y = header + border as u32 + row as u32 * (band + cell_h + border as u32);
+        let cell_y = band_y + band;
 
         // Centre tiles inside their cells; uniform tiles land exactly.
         let px = cell_x + (cell_w - frame.width()) / 2;
         let py = cell_y + (cell_h - frame.height()) / 2;
         image::imageops::replace(&mut canvas, frame, px as i64, py as i64);
 
-        if options.draw_labels {
+        if draw_labels {
+            // Above: the label is drawn and clipped inside its own band.
+            let label_cell = if band > 0 {
+                (cell_x, band_y, cell_w, band)
+            } else {
+                (cell_x, cell_y, cell_w, cell_h)
+            };
             draw_label(
                 &mut canvas,
-                (cell_x, cell_y, cell_w, cell_h),
+                label_cell,
                 text,
                 label_scale,
                 options.label_color,

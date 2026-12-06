@@ -334,8 +334,9 @@ pub fn specs() -> Vec<CommandSpec> {
                         "items": {"type": "string", "maxLength": 200},
                         "minItems": 1,
                         "maxItems": 512,
-                        "description": "One label per rendered frame, same length and order as 'frames' (or the frames sampled by 'count'); a length mismatch is a VALIDATION_ERROR. Drawn instead of the frame number on a dark strip across the tile top; an empty string keeps the frame number. 5x7 font covers A-Z, a-z, 0-9 and common punctuation (e.g. \"35mm f/2.8 h=0.9m 30°\")."
+                        "description": "One label per rendered frame, same length and order as 'frames' (or the frames sampled by 'count'); a length mismatch is a VALIDATION_ERROR. Drawn instead of the frame number on a dark strip across the tile top (or above it, see label_position); an empty string keeps the frame number. 5x7 font covers A-Z, a-z, 0-9 and common punctuation (e.g. \"35mm f/2.8 h=0.9m 30°\")."
                     },
+                    "label_position": {"type": "string", "enum": ["over", "above", "none"], "default": "over", "description": "Where tile labels go: \"over\" draws them on a dark strip/plate over the top of each tile (covers ~11 x label_scale px of the render), \"above\" draws them in a band above each tile so the render stays fully visible (sheet height grows by 11 x label_scale px per row), \"none\" draws no tile labels ('labels' in the result is still reported)."},
                     "labels_from_markers": {"type": "boolean", "default": false, "description": "When true and 'labels' is not given, label each tile with the name of the timeline marker at or before its frame (frame number before the first marker or for unnamed markers)."},
                     "title": {"type": "string", "maxLength": 200, "description": "Optional title drawn centred in a dark header strip across the top of the sheet (adds 11 x label_scale pixels of height)."},
                     "out": {
@@ -363,6 +364,7 @@ pub fn specs() -> Vec<CommandSpec> {
                     "frames": {"type": "array", "items": {"type": "integer"}},
                     "labels": {"type": "array", "items": {"type": "string"}, "description": "Label drawn on each tile, in grid order (custom text or the F001-style frame label)."},
                     "title": {"type": ["string", "null"], "description": "Header title, or null."},
+                    "label_position": {"type": "string", "enum": ["over", "above", "none"], "description": "Resolved label placement."},
                     "preview_mode": {"type": "string", "enum": ["workbench", "eevee_fast", "eevee_full"]},
                     "frame_ms": {"type": "number", "description": "Average per-frame render time in milliseconds."},
                     "frame_times_ms": {"type": "array", "items": {"type": "number"}, "description": "Per-frame render times in milliseconds, in grid order."},
