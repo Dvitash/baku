@@ -1,5 +1,5 @@
 //! Contract test: verifies 100% 1:1 parity between ba-spec and ba-commands
-//! HandlerRegistry (all 89 commands), spec metadata hygiene, and GPU-free
+//! HandlerRegistry (all 90 commands), spec metadata hygiene, and GPU-free
 //! in-process dispatch across command families against the real Blender 5.3 engine.
 
 use ba_commands::handlers::config::set_config_path_override;
@@ -11,7 +11,7 @@ use serde_json::{Value, json};
 use std::collections::BTreeSet;
 
 #[test]
-fn all_89_specs_match_handlers_and_dispatch_gpu_free() {
+fn all_90_specs_match_handlers_and_dispatch_gpu_free() {
     let specs = SpecRegistry::load_all();
     let handlers = HandlerRegistry::new();
 
@@ -22,8 +22,8 @@ fn all_89_specs_match_handlers_and_dispatch_gpu_free() {
         .map(|s| s.to_string())
         .collect();
 
-    assert_eq!(spec_names.len(), 89, "expected 89 specs");
-    assert_eq!(handler_names.len(), 89, "expected 89 registered handlers");
+    assert_eq!(spec_names.len(), 90, "expected 90 specs");
+    assert_eq!(handler_names.len(), 90, "expected 90 registered handlers");
 
     let missing_handlers: Vec<_> = spec_names.difference(&handler_names).collect();
     let extra_handlers: Vec<_> = handler_names.difference(&spec_names).collect();

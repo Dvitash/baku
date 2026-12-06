@@ -6,7 +6,7 @@
 //! itself uses with the parameter left out; config.set's documented defaults are checked
 //! against `BaConfig::default()`.
 
-use super::{jobs, python, schema};
+use super::{jobs, python, schema, script};
 use ba_protocol::BaConfig;
 use ba_spec::specs::all_specs;
 use serde_json::{Value, json};
@@ -24,6 +24,9 @@ fn effective_default(command: &str, param: &str, config: &BaConfig) -> Option<Va
             json!(python::param_timeout(&none, python::default_timeout(config)).unwrap())
         }
         ("schema.search", "limit") => json!(schema::search_limit(&none).unwrap()),
+        ("script.run", "timeout_ms") => json!(script::timeout_ms(&none, config)),
+        ("script.run", "max_heap_mb") => json!(script::max_heap_mb(&none)),
+        ("script.run", "max_output_bytes") => json!(script::max_output_bytes(&none)),
         _ => return None,
     })
 }

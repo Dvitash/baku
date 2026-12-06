@@ -43,7 +43,7 @@ throws it as the Error message); follow fix_hint and retry unchanged only when r
 Values are typed JSON: a text that looks like JSON stays a string (the driver path [\"lift\"] \
 is the string \"[\\\"lift\\\"]\"). Long work: any tool except job_* takes background: true \
 (plus priority, job_name) and returns {background: true, job_id}; then job_wait blocks until \
-it ends (never sleep or poll job_status). Ask ba before Python: scene_object_inspect, \
+it ends (never sleep or poll job_status). script_run runs a JavaScript program that calls the commands as await ba.<category>.<command>(params) inside the daemon: loops and dependent steps in one call (no Python there; ba_describe script.run). Ask ba before Python: scene_object_inspect, \
 camera_project, marker_shots, scene_validate; place with object_drop and frame with \
 camera_fit (one framing for a frame range); python_exec results carry a health block. \
 Sessions are GPU-free by default (Cycles on the CPU; EEVEE and Workbench need a GPU \

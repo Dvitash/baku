@@ -4,6 +4,7 @@
 pub mod blend_digest;
 pub mod diff;
 pub mod handlers;
+pub mod python_calls;
 pub mod shots;
 pub mod state;
 

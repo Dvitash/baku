@@ -55,6 +55,7 @@ fn handle_info(ctx: &mut CommandContext<'_>, _params: &Value) -> Result<Value, C
         "current_branch": ctx.state.current_branch,
         "current_snapshot": ctx.state.current_snapshot,
         "snapshots_count": ctx.state.snapshots.len(),
+        "python": ctx.state.python_calls.summary(),
     }))
 }
 

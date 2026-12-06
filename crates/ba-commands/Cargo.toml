@@ -13,6 +13,12 @@ ba-supervisor = { path = "../ba-supervisor" }
 serde = { workspace = true }
 serde_json = { workspace = true }
 libc = { workspace = true }
+# anomalyco/psychoscript#258: serde_json's preserve_order behind a default feature.
+psychoscript = { git = "https://github.com/anomalyco/psychoscript", rev = "cd054fc3303edc63f4a75b57b9afc611da1ff10c", default-features = false, optional = true }
+
+[features]
+# script.run's JavaScript VM; ba-daemon's "script" feature turns it on.
+script = ["dep:psychoscript"]
 
 [dev-dependencies]
 ba-mcp = { path = "../ba-mcp" }

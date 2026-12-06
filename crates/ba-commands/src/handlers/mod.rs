@@ -24,6 +24,7 @@ pub mod render_console;
 pub mod rig;
 pub mod scene;
 pub mod schema;
+pub mod script;
 pub mod session;
 pub mod snapshot;
 pub mod spatial;
@@ -73,6 +74,7 @@ pub fn register_all(reg: &mut HandlerRegistry) {
     asset::register(reg);
     schema::register(reg);
     python::register(reg);
+    script::register(reg);
     addon::register(reg);
     escape::register(reg);
     config::register(reg);

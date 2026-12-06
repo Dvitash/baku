@@ -1,0 +1,122 @@
+//! script.run: a confined JavaScript program (psychoscript) that calls ba commands in-process.
+//!
+//! Handler contract: the program runs in a bytecode VM inside the daemon with no file,
+//! network, process or timer access. Its only reach is the `ba` namespace (one function
+//! per command, the same validation and errors as the socket), `params` and `console`.
+
+use crate::schema::{CommandExample, CommandPlane, CommandSpec};
+use serde_json::json;
+
+/// 24 hours: a protocol-level guard against accidental infinite budgets, not a policy cap.
+const MAX_TIMEOUT_MS: u64 = 86_400_000;
+
+pub fn specs() -> Vec<CommandSpec> {
+    vec![CommandSpec {
+        name: "script.run".into(),
+        category: "script".into(),
+        summary: "Run a JavaScript program in the daemon that calls ba commands as functions (await ba.scene.inspect({...})) and returns one result. Use it to chain many commands with loops and logic in one round trip; ba batch sends a fixed list, python.exec reaches bpy directly.".into(),
+        description: "Runs code as an async JavaScript function body in a confined VM (psychoscript) inside the daemon, next to the session: each ba call runs in-process without a socket round trip. Needs a ba-daemon built with the cargo feature script; otherwise the call returns INVALID_STATE saying how to rebuild. Globals: ba, with one function per command named like the command (ba.object.create(params), ba.scene.object_inspect(params), ba.rna.get(params)); each takes the command's params object, validates it as the socket does (deprecated names accepted), runs it and returns a promise of its result object. Calls run in the order they are made, awaited or not; await them (or use .then / Promise.all) to use results. A failing command rejects with an Error whose message starts with the command name and that carries code, retryable, fix_hint, details and command, so try/catch can branch on e.code; a failure nobody awaits does not stop the program but is reported in first_error. No Python inside scripts: python.exec, python.run_file and ops.call of Python-running operators fail with INVALID_STATE, because scripts replace Python and needing it means a command is missing; use existing commands (ba search), or python.exec outside the script; each attempt is counted in session.info python. Every other command is callable, renders and saves included; job.* and script.run itself are not (the script holds the session). params is the params object passed here. bulk.mesh_upload({object, positions, face_vertices, face_sizes, smooth}) replaces an existing mesh object's geometry from a Float32Array (x, y, z per vertex) and Int32Arrays (face vertex indices, vertices per face) without converting them to JSON, for large generated meshes. console.log/info/warn/error lines are returned in logs. return value (or the last expression) is the result; it must be JSON data. Supported: let/const, destructuring, arrow and async functions, classes (no #private fields), closures, generators, for...of, try/catch, template strings, optional chaining, Map/Set, JSON, Math, RegExp, typed arrays. Not available: import of files, fetch, timers, eval/Function, the file system, bpy. Every call is counted and timed in calls; the first failing call (caught or not) is reported in first_error with its line and column. Limits: timeout_ms is wall-clock and includes the commands' own time (a running command is not interrupted; the program stops at its next step), max_heap_mb caps the program's own memory, max_output_bytes caps logs and result. With background: true it runs as a job; job.cancel stops it at its next step or call. An uncaught error fails the call: with the failing command's code when a ba call threw it, TIMEOUT for the time limit, VALIDATION_ERROR for syntax the VM does not accept, SCRIPT_ERROR for anything else the program threw; details carry logs, calls, first_error and the line and column.".into(),
+        when_to_use: "Use for multi-step work that needs control flow or many dependent calls (inspect, decide, act, verify) in one call. Use a single command when one suffices, ba batch for a fixed independent list, python.exec only for bpy features no command covers.".into(),
+        side_effects: "Whatever the called commands do; nothing else. Commands that ran before an error are not rolled back, so snapshot.save first when the change is risky.".into(),
+        cost_hint: "The commands' own time plus a few microseconds of VM time per call; starting the VM costs well under a millisecond.".into(),
+        params_schema: json!({
+            "type": "object",
+            "properties": {
+                "code": {
+                    "type": "string",
+                    "minLength": 1,
+                    "description": "JavaScript source, run as the body of an async function: use await and return."
+                },
+                "params": {
+                    "type": "object",
+                    "additionalProperties": true,
+                    "description": "Data exposed to the program as the global params."
+                },
+                "timeout_ms": {
+                    "type": "integer",
+                    "minimum": 1,
+                    "maximum": MAX_TIMEOUT_MS,
+                    "description": "Wall-clock budget in milliseconds, including the commands' time; defaults to config.default_timeout_ms."
+                },
+                "max_heap_mb": {
+                    "type": "integer",
+                    "minimum": 1,
+                    "maximum": 65536,
+                    "default": 1024,
+                    "description": "Cap on the program's reachable memory in MiB; over it the program stops."
+                },
+                "max_output_bytes": {
+                    "type": "integer",
+                    "minimum": 1,
+                    "default": 4194304,
+                    "description": "Cap on the bytes of logs and result kept; the rest is cut and truncated is true."
+                }
+            },
+            "required": ["code"],
+            "additionalProperties": false
+        }),
+        result_schema: json!({
+            "type": "object",
+            "properties": {
+                "result": {"description": "The program's return value (or last expression) as JSON; null when it returns nothing."},
+                "logs": {"type": "array", "items": {"type": "string"}, "description": "console lines in order; console.error/warn lines are prefixed [error]/[warn]."},
+                "truncated": {"type": "boolean", "description": "Whether max_output_bytes cut the logs or result."},
+                "calls": {
+                    "type": "object",
+                    "description": "ba calls the program made.",
+                    "properties": {
+                        "count": {"type": "integer", "minimum": 0},
+                        "elapsed_ms": {"type": "number", "description": "Time spent in commands."},
+                        "commands": {
+                            "type": "object",
+                            "description": "Per command name: count, errors and elapsed_ms.",
+                            "additionalProperties": {
+                                "type": "object",
+                                "properties": {
+                                    "count": {"type": "integer", "minimum": 0},
+                                    "errors": {"type": "integer", "minimum": 0},
+                                    "elapsed_ms": {"type": "number"}
+                                },
+                                "required": ["count", "errors", "elapsed_ms"]
+                            }
+                        }
+                    },
+                    "required": ["count", "elapsed_ms", "commands"]
+                },
+                "first_error": {
+                    "type": "object",
+                    "description": "The first ba call that failed, even when the program caught it.",
+                    "properties": {
+                        "command": {"type": "string"},
+                        "code": {"type": "string"},
+                        "message": {"type": "string"},
+                        "fix_hint": {"type": "string"},
+                        "line": {"type": "integer"},
+                        "column": {"type": "integer"}
+                    },
+                    "required": ["command", "code", "message"]
+                },
+                "elapsed_ms": {"type": "number", "description": "Wall time of the whole program."}
+            },
+            "required": ["result", "logs", "truncated", "calls", "elapsed_ms"],
+            "additionalProperties": false
+        }),
+        examples: vec![
+            CommandExample {
+                params: json!({"code": "const s = await ba.scene.inspect({type_filter: ['MESH']});\nreturn s.objects.map(o => o.name);"}),
+                note: "Read the scene and return the mesh names".into(),
+            },
+            CommandExample {
+                params: json!({"code": "for (const [i, name] of params.names.entries()) {\n  await ba.object.create({type: 'cube', name, location: [i * 2, 0, 0]});\n}\nreturn (await ba.scene.inspect({})).objects.length;", "params": {"names": ["A", "B", "C"]}}),
+                note: "Create objects in a loop from caller data".into(),
+            },
+            CommandExample {
+                params: json!({"code": "try {\n  await ba.scene.object_inspect({name: 'Missing'});\n} catch (e) {\n  return {code: e.code, hint: e.fix_hint};\n}"}),
+                note: "Branch on a command's error code".into(),
+            },
+        ],
+        mutating: true,
+        returns_image: false,
+        plane: CommandPlane::Scene,
+    }]
+}

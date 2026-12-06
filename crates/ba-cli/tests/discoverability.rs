@@ -251,6 +251,27 @@ const RULES: &[(&str, Place, &str)] = &[
         "--stop-on-error",
     ),
     (
+        "loops and dependent steps: script.run, no Python inside",
+        Help,
+        "ba script
+  FILE for loops and dependent steps",
+    ),
+    (
+        "loops and dependent steps: script.run, no Python inside",
+        Mcp,
+        "script_run runs a JavaScript program that calls the commands",
+    ),
+    (
+        "loops and dependent steps: script.run, no Python inside",
+        Spec("script.run"),
+        "scripts replace Python and needing it means a command is missing",
+    ),
+    (
+        "loops and dependent steps: script.run, no Python inside",
+        Output(&["script", "--help"]),
+        "Run a JavaScript file (or stdin) with script.run",
+    ),
+    (
         "health block after python",
         Help,
         "results carry a health block",

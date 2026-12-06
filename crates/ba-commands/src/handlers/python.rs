@@ -446,6 +446,10 @@ fn finish(
 
 pub fn handle_exec(ctx: &mut CommandContext<'_>, params: &Value) -> Result<Value, CommandError> {
     let code = params.get("code").and_then(Value::as_str).unwrap_or("");
+    let fingerprint = crate::python_calls::fingerprint(code);
+    ctx.state
+        .python_calls
+        .record(&ctx.state.session_id, "python.exec", &fingerprint, false);
     if code.trim().is_empty() {
         return Err(CommandError::new(
             ErrorCode::ValidationError,
@@ -519,11 +523,30 @@ fn null_result_hint(code: &str) -> Option<String> {
     })
 }
 
+/// "file <name>: <fingerprint of its code>", or just the name when it cannot be read.
+pub(crate) fn run_file_fingerprint(path: &str) -> String {
+    let name = Path::new(path)
+        .file_name()
+        .map(|name| name.to_string_lossy().into_owned())
+        .unwrap_or_else(|| path.to_string());
+    match std::fs::read_to_string(path) {
+        Ok(code) => format!("file {name}: {}", crate::python_calls::fingerprint(&code)),
+        Err(_) => format!("file {name}"),
+    }
+}
+
 pub fn handle_run_file(
     ctx: &mut CommandContext<'_>,
     params: &Value,
 ) -> Result<Value, CommandError> {
     let path = params.get("path").and_then(Value::as_str).unwrap_or("");
+    let fingerprint = run_file_fingerprint(path);
+    ctx.state.python_calls.record(
+        &ctx.state.session_id,
+        "python.run_file",
+        &fingerprint,
+        false,
+    );
     if path.trim().is_empty() {
         return Err(CommandError::new(
             ErrorCode::ValidationError,

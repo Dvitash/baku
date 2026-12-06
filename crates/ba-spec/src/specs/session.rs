@@ -58,7 +58,7 @@ pub fn specs() -> Vec<CommandSpec> {
             name: "session.info".into(),
             category: "session".into(),
             summary: "Return this session's metadata: PID, uptime, open file, dirty flag, snapshot head and command list. Use session.ping for a minimal health check.".into(),
-            description: "Inspects the warm in-process session without modifying it. Reports process id, uptime, how many commands have been executed, the registered command names, whether the scene has unsaved edits, the .blend path last opened or saved (empty string for an unsaved scene), the current snapshot branch and snapshot, and how many snapshots exist.".into(),
+            description: "Inspects the warm in-process session without modifying it. Reports process id, uptime, how many commands have been executed, the registered command names, whether the scene has unsaved edits, the .blend path last opened or saved (empty string for an unsaved scene), the current snapshot branch and snapshot, how many snapshots exist, and python: this session's python.exec/python.run_file calls and refused python attempts from script.run, with the most frequent code fingerprints (first code line that is not an import or comment, plus a hash) and the local JSONL log that records each one (the commands scripts still lack, ranked).".into(),
             when_to_use: "Use at workflow start, after crash recovery, or before saving/restoring to learn which file and snapshot branch are active. Use session.ping for a minimal health check; use snapshot.list to inspect the full undo history; use scene.inspect for scene contents.".into(),
             side_effects: "None.".into(),
             cost_hint: "Cheap.".into(),
@@ -77,12 +77,34 @@ pub fn specs() -> Vec<CommandSpec> {
                     "filepath": {"type": "string", "description": "Active .blend path, or an empty string when the scene was never opened/saved."},
                     "current_branch": {"type": "string"},
                     "current_snapshot": {"type": ["string", "null"]},
-                    "snapshots_count": {"type": "integer"}
+                    "snapshots_count": {"type": "integer"},
+                    "python": {
+                        "type": "object",
+                        "description": "python.* calls of this session: total, script_attempts (refused inside script.run), top fingerprints, and log (python-calls.jsonl in the runtime dir; one JSON line per call, rotated at 1 MiB, never sent anywhere).",
+                        "properties": {
+                            "total": {"type": "integer", "minimum": 0},
+                            "script_attempts": {"type": "integer", "minimum": 0},
+                            "top": {
+                                "type": "array",
+                                "items": {
+                                    "type": "object",
+                                    "properties": {
+                                        "fingerprint": {"type": "string"},
+                                        "command": {"type": "string"},
+                                        "count": {"type": "integer", "minimum": 1}
+                                    },
+                                    "required": ["fingerprint", "command", "count"]
+                                }
+                            },
+                            "log": {"type": "string"}
+                        },
+                        "required": ["total", "script_attempts", "top", "log"]
+                    }
                 },
                 "required": [
                     "session_id", "pid", "blender_version", "uptime_s", "command_count",
                     "registered_commands", "commands", "dirty", "filepath",
-                    "current_branch", "current_snapshot", "snapshots_count"
+                    "current_branch", "current_snapshot", "snapshots_count", "python"
                 ]
             }),
             examples: vec![CommandExample { params: json!({}), note: "Inspect the warm daemon before starting work.".into() }],

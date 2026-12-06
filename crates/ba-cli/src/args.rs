@@ -97,6 +97,12 @@ impl Globals {
     /// the generic request timeout. The extra grace covers the reply round trip.
     pub fn timeout_for(&self, command: &str, params: &serde_json::Value) -> Duration {
         let base = self.timeout();
+        // script.run bounds itself by its own timeout_ms.
+        if command == "script.run"
+            && let Some(ms) = params.get("timeout_ms").and_then(serde_json::Value::as_u64)
+        {
+            return base.max(Duration::from_millis(ms.min(86_400_000)) + Duration::from_secs(5));
+        }
         if command != "job.wait" {
             return base;
         }
@@ -339,6 +345,7 @@ pub fn parse(argv: &[String]) -> Result<Parsed, CliError> {
         "search" => Invocation::Search(rest),
         "daemon" => Invocation::Daemon(rest),
         "batch" => Invocation::Batch(rest),
+        "script" => script_invocation(rest)?,
         "mcp" => Invocation::Mcp(parse_mcp_args(&rest)?),
         "version" => Invocation::Version,
         "job" | "pool" | "config" => {
@@ -401,6 +408,11 @@ fn subcommand_help(command: &str, first: Option<&String>) -> Option<&'static str
             "failure unless --stop-on-error, which sends one at a time and skips the rest\n",
             "after the first failure. Exit 2 if a line was rejected locally, 1 if any failed.\n"
         ),
+        "script" => concat!(
+            "Usage: ba script <FILE | -> [--params OBJ] [--timeout_ms N]\n\n",
+            "Run a JavaScript file (or stdin) with script.run in the session's daemon and\n",
+            "print its result; ba describe script.run shows the program's globals.\n"
+        ),
         "commands" => {
             "Usage: ba commands [--json] [--category NAME]\n\nList every command with its category and summary.\n"
         }
@@ -426,6 +438,50 @@ fn subcommand_help(command: &str, first: Option<&String>) -> Option<&'static str
             "shows a subcommand's parameters.\n"
         ),
         _ => return None,
+    })
+}
+
+/// "ba script FILE|-": script.run with the program read from FILE or stdin; other flags
+/// pass through (--params, --timeout_ms, ...). Without a positional it is plain script.run.
+fn script_invocation(rest: Vec<String>) -> Result<Invocation, CliError> {
+    let mut args = Vec::with_capacity(rest.len() + 1);
+    let mut source = None;
+    let mut tokens = rest.into_iter().peekable();
+    while let Some(token) = tokens.next() {
+        if source.is_none() && (token == "-" || !token.starts_with('-')) {
+            source = Some(token);
+        } else {
+            // A flag takes the next token as its value, unless that is the program
+            // (a bare boolean flag before the file or -).
+            let program_next = |next: &String| {
+                source.is_none() && (next == "-" || std::path::Path::new(next).is_file())
+            };
+            let pairs = token.starts_with("--") && !token.contains('=');
+            args.push(token);
+            if pairs && let Some(value) = tokens.next_if(|next| !program_next(next)) {
+                args.push(value);
+            }
+        }
+    }
+    if let Some(source) = source {
+        let code = if source == "-" {
+            let mut text = String::new();
+            std::io::Read::read_to_string(&mut std::io::stdin(), &mut text)
+                .map_err(|error| {
+                    CliError::validation(format!("failed to read the script from stdin: {error}"))
+                })
+                .map(|_| text)?
+        } else {
+            std::fs::read_to_string(&source).map_err(|error| {
+                CliError::validation(format!("failed to read script '{source}': {error}"))
+                    .with_hint("Pass a readable .js file, or - to read the program from stdin.")
+            })?
+        };
+        args.insert(0, format!("--code={code}"));
+    }
+    Ok(Invocation::Run {
+        cmd: "script.run".to_string(),
+        args,
     })
 }
 
@@ -828,5 +884,38 @@ mod tests {
             globals.timeout_for("job.wait", &serde_json::json!({"timeout_ms": 0})),
             globals.timeout()
         );
+    }
+
+    #[test]
+    fn script_reads_the_program_from_a_file_and_passes_flags() {
+        let path = std::env::temp_dir().join(format!("ba-script-args-{}.js", std::process::id()));
+        std::fs::write(&path, "return 1 + 1 // a=b").unwrap();
+        let file = path.to_string_lossy().to_string();
+        let parsed = parsed_for(&["script", &file, "--timeout_ms", "50"]);
+        let flag_first = parsed_for(&["script", "--background", &file]);
+        std::fs::remove_file(&path).ok();
+        match flag_first.invocation {
+            Invocation::Run { args, .. } => {
+                assert_eq!(args, vec!["--code=return 1 + 1 // a=b", "--background"]);
+            }
+            other => panic!("expected script.run, got {other:?}"),
+        }
+        match parsed.invocation {
+            Invocation::Run { cmd, args } => {
+                assert_eq!(cmd, "script.run");
+                assert_eq!(
+                    args,
+                    vec!["--code=return 1 + 1 // a=b", "--timeout_ms", "50"]
+                );
+            }
+            other => panic!("expected script.run, got {other:?}"),
+        }
+        match parsed_for(&["script", "--code", "return 2"]).invocation {
+            Invocation::Run { cmd, args } => {
+                assert_eq!(cmd, "script.run");
+                assert_eq!(args, vec!["--code", "return 2"]);
+            }
+            other => panic!("expected script.run, got {other:?}"),
+        }
     }
 }

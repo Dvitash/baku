@@ -46,6 +46,8 @@ pub struct SessionState {
     pub health_baseline: Option<HealthBaseline>,
     /// Per-shot contact-sheet tiles (render.contact_sheet shots=true).
     pub shot_tiles: crate::shots::TileCache,
+    /// python.* calls of this session, reported by session.info.
+    pub python_calls: crate::python_calls::PythonCalls,
 }
 
 impl SessionState {
@@ -73,6 +75,7 @@ impl SessionState {
             oracle_cache: None,
             health_baseline: None,
             shot_tiles: Default::default(),
+            python_calls: crate::python_calls::PythonCalls::new(crate::python_calls::default_log()),
         }
     }
 
