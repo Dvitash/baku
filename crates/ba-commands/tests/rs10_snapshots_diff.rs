@@ -500,6 +500,31 @@ fn rs10_snapshots_and_rich_diff() {
     assert_eq!(diff["materials"]["unchanged"], 57);
     assert!(diff["summary"]["total_changes"].as_u64().unwrap() >= 2);
 
+    // Renaming a node keeps the node/link counts but changes the node-graph
+    // digest; snapshot.diff must still report the material.
+    snap::save(&engine, &mut state, &json!({"name": "clay-rename"})).unwrap();
+    let rename_script = "import bpy\nnode = bpy.data.materials['ash'].node_tree.nodes['Group']\nnode.name = 'GroupRenamed'\nprint(node.name)\n";
+    let py = engine.python_exec(rename_script).unwrap();
+    let py: Value = serde_json::from_str(&py).unwrap();
+    assert_eq!(py["ok"], true, "material rename fixture failed: {}", py);
+    let diff = snap::diff(&engine, &state, &json!({"name": "clay-rename"})).unwrap();
+    let ash = diff["materials"]["modified"]["ash"].as_object().unwrap();
+    assert!(
+        !ash.contains_key("nodes") && !ash.contains_key("links"),
+        "rename must not report unchanged counts: {:?}",
+        ash
+    );
+    let digest = ash.get("digest").expect("node digest change not reported");
+    assert_ne!(
+        digest["before"], digest["after"],
+        "node rename left the digest unchanged: {:?}",
+        digest
+    );
+    assert_eq!(diff["summary"]["materials_modified"], 1);
+    assert_eq!(diff["summary"]["material_field_changes"], 1);
+    assert_eq!(diff["summary"]["total_changes"], 1);
+    assert_eq!(diff["unchanged"], 122);
+
     // Restoring clay-base brings back every piece of state in one open.
     let restored = snap::restore(&engine, &mut state, &json!({"name": "clay-base"})).unwrap();
     assert_eq!(restored["objects"], 122);

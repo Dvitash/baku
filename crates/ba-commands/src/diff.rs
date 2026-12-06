@@ -4,7 +4,7 @@
 //! added/removed objects, transform changes, modifier/constraint list changes,
 //! per-property custom-property changes, driver expression/validity/simplicity
 //! changes, 5.x layered-action fcurve/keyframe changes (key count + curve digest),
-//! plus material node/link graph changes.
+//! plus material node/link counts and node-graph digest changes.
 //!
 //! Everything here is pure Rust over the compact JSON digest: no .blend is
 //! loaded, no Python is evaluated, and no Blender datablock is mutated.
@@ -23,6 +23,11 @@ const WHOLE_FIELDS: [&str; 7] = [
     "modifiers",
     "constraints",
 ];
+
+/// Material fields compared as a whole. `digest` is an FNV-1a hash over the
+/// material's node names: it changes when a node is renamed or swapped while
+/// `nodes`/`links` counts stay equal.
+const MATERIAL_WHOLE_FIELDS: [&str; 3] = ["nodes", "links", "digest"];
 
 /// Compute a rich diff between two scene-state digests.
 ///
@@ -288,7 +293,7 @@ fn diff_materials(before: &Value, after: &Value) -> Value {
         let old = &before_mats[*name];
         let new = &after_mats[*name];
         let mut fields = Map::new();
-        for field in ["nodes", "links"] {
+        for field in MATERIAL_WHOLE_FIELDS {
             let a = old.get(field);
             let b = new.get(field);
             if !json_equal(a, b) {
@@ -298,6 +303,32 @@ fn diff_materials(before: &Value, after: &Value) -> Value {
                 );
             }
         }
+
+        // Future-proofing (mirrors the object diff): report any material digest
+        // field this version does not know about, so producer additions are not
+        // silently ignored.
+        let known: BTreeSet<&str> = MATERIAL_WHOLE_FIELDS.iter().copied().collect();
+        let mut extra_fields: BTreeSet<&String> = old
+            .as_object()
+            .map(|m| m.keys().collect())
+            .unwrap_or_default();
+        if let Some(m) = new.as_object() {
+            extra_fields.extend(m.keys());
+        }
+        for field in extra_fields {
+            if known.contains(field.as_str()) {
+                continue;
+            }
+            let a = old.get(field);
+            let b = new.get(field);
+            if !json_equal(a, b) {
+                fields.insert(
+                    field.clone(),
+                    json!({"before": a.cloned().unwrap_or(Value::Null), "after": b.cloned().unwrap_or(Value::Null)}),
+                );
+            }
+        }
+
         if fields.is_empty() {
             unchanged += 1;
         } else {
@@ -356,5 +387,75 @@ fn values_equal(a: &Value, b: &Value) -> bool {
                     .all(|(key, xv)| y.get(key).is_some_and(|yv| values_equal(xv, yv)))
         }
         _ => false,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::compute_digest_diff;
+    use serde_json::{Value, json};
+
+    fn scene_with_ash(nodes: u64, links: u64, digest: u64) -> Value {
+        json!({
+            "scene_name": "Scene",
+            "frame_range": [0, 1],
+            "objects": {},
+            "materials": {"ash": {"nodes": nodes, "links": links, "digest": digest}},
+        })
+    }
+
+    #[test]
+    fn material_digest_change_is_reported() {
+        // Node rename/swap: counts stay equal, only the digest differs.
+        let before = scene_with_ash(0, 0, 0);
+        let after = scene_with_ash(0, 0, 1);
+        let diff = compute_digest_diff(&before, &after);
+
+        assert_eq!(
+            diff["materials"]["modified"]["ash"]["digest"],
+            json!({"before": 0, "after": 1}),
+            "material digest change must be reported: {diff}"
+        );
+        assert_eq!(
+            diff["materials"]["modified"]["ash"]
+                .as_object()
+                .unwrap()
+                .len(),
+            1,
+            "unchanged nodes/links must not be reported: {diff}"
+        );
+        assert_eq!(diff["materials"]["unchanged"], 0);
+        assert_eq!(diff["materials"]["added"], json!([]));
+        assert_eq!(diff["materials"]["removed"], json!([]));
+        assert_eq!(diff["summary"]["materials_modified"], 1);
+        assert_eq!(diff["summary"]["material_field_changes"], 1);
+        assert_eq!(diff["summary"]["total_changes"], 1);
+    }
+
+    #[test]
+    fn equal_material_digest_is_unchanged() {
+        let before = scene_with_ash(2, 1, 42);
+        let after = scene_with_ash(2, 1, 42);
+        let diff = compute_digest_diff(&before, &after);
+
+        assert_eq!(diff["materials"]["modified"], json!({}));
+        assert_eq!(diff["materials"]["unchanged"], 1);
+        assert_eq!(diff["summary"]["total_changes"], 0);
+    }
+
+    #[test]
+    fn unknown_material_field_is_reported() {
+        // Catch-all: a future producer field must not be silently ignored.
+        let before = json!({"materials": {"ash": {"nodes": 1, "links": 0, "digest": 7}}});
+        let after =
+            json!({"materials": {"ash": {"nodes": 1, "links": 0, "digest": 7, "groups": 3}}});
+        let diff = compute_digest_diff(&before, &after);
+
+        assert_eq!(
+            diff["materials"]["modified"]["ash"]["groups"],
+            json!({"before": null, "after": 3})
+        );
+        assert_eq!(diff["summary"]["material_field_changes"], 1);
+        assert_eq!(diff["summary"]["total_changes"], 1);
     }
 }
