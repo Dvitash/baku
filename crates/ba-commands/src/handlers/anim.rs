@@ -811,10 +811,20 @@ pub fn handle_pose_eval(
     ctx: &mut CommandContext<'_>,
     params: &Value,
 ) -> Result<Value, CommandError> {
-    let frame_value = params
-        .get("frame")
-        .ok_or_else(|| validation("Parameter 'frame' is required"))?;
-    let frame = finite_number(frame_value).ok_or_else(|| {
+    // Like scene.object_inspect, no frame means the scene's current frame.
+    let frame_value = match params.get("frame") {
+        Some(value) => value.clone(),
+        None => {
+            let frame = crate::handlers::scene::rna_opt(ctx.engine, "scene.frame_current")
+                .and_then(|v| v.as_f64())
+                .unwrap_or(0.0);
+            let subframe = crate::handlers::scene::rna_opt(ctx.engine, "scene.frame_subframe")
+                .and_then(|v| v.as_f64())
+                .unwrap_or(0.0);
+            json!(round5(frame + subframe))
+        }
+    };
+    let frame = finite_number(&frame_value).ok_or_else(|| {
         validation("frame must be a finite number").with_details(json!({"frame": frame_value}))
     })?;
     let names: Option<Vec<String>> = match params.get("objects") {

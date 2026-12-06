@@ -580,6 +580,41 @@ fn spatial_queries_match_analytic_geometry_and_blender() {
     );
     assert_eq!(o["overlap_count"], 0);
 
+    // --- A floor crossing the near plane: camera 2 m above a 200 m plane, looking along it.
+    // Bounds and exact agree (the near-plane crossings of the mesh edges count), the floor
+    // covers the frame below its far edge, and visible_fraction is taken over view angles.
+    t.ok(
+        "camera.configure",
+        json!({"name": "FloorCam", "location": [0.0, 0.0, 2.0], "look_at": [0.0, 100.0, 2.0], "lens": 50.0, "set_active": false})
+    );
+    t.ok(
+        "object.create",
+        json!({"type": "plane", "name": "Floor", "params": {"size": 200.0}}),
+    );
+    let hy = 0.36 * 540.0 / 960.0;
+    let v1 = 0.5 - 0.02 / (2.0 * hy);
+    let across = f64::atan(0.36) / f64::atan(1000.0);
+    let up = (f64::atan(-0.02) - f64::atan(-hy)) / (f64::atan(-0.02) - f64::atan(-20.0));
+    for exact in [false, true] {
+        let p = t.ok(
+            "camera.project",
+            json!({"camera": "FloorCam", "objects": ["Floor"], "exact": exact}),
+        );
+        let f = &p["objects"][0];
+        let what = if exact { "exact" } else { "bounds" };
+        assert_eq!(f["clipped"], json!(["near"]), "{what}");
+        assert_eq!(f["in_frame"], true, "{what}");
+        close(&f["bounds"][3], v1, 1e-5, &format!("{what} far edge"));
+        close(&f["frame_coverage"], v1, 1e-5, &format!("{what} coverage"));
+        close(
+            &f["visible_fraction"],
+            across * up,
+            1e-5,
+            &format!("{what} visible"),
+        );
+    }
+    t.ok("object.delete", json!({"names": ["Floor", "FloorCam"]}));
+
     // --- Latency (warm, median of 25 runs).
     let objects = vis_names(&t.eng);
     t.lat("camera.project", json!({"objects": ["Box", "Edge"]}));

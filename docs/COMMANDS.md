@@ -128,7 +128,7 @@ Every command is reachable over the Unix-socket JSON-RPC protocol, the `ba` CLI,
 <a id="job-options"></a>
 ## Job options
 
-Every command except `job.*` also accepts these keys in its params. With `background` (or `async`, or `job.background`) true the daemon queues the command and answers `{job_id, state}` at once; follow up with `job.wait`, `job.status` or `job.cancel`. The keys are removed before the command runs.
+Every command except `job.*` also accepts these keys in its params. With `background` (or `async`, or `job.background`) true the daemon queues the command and answers `{job_id, state}` at once; call `job.wait` with the `job_id` when you need the result (`job.status` only for a one-off peek, `job.cancel` to stop it). The keys are removed before the command runs.
 
 | Parameter | Type | Description |
 | --- | --- | --- |
@@ -634,7 +634,7 @@ Also accepts the [job options](#job-options) to run as a background job.
 
 Evaluate the scene at a frame and return world transform, bounds and custom properties for many objects at once. Use scene.object_inspect for one object's full detail (mesh stats, drivers, F-curves).
 
-**Description:** Temporarily sets the scene frame, evaluates the dependency graph, and returns for the requested objects (or every scene object when 'objects' is omitted): evaluated world location, world rotation as Euler XYZ (radians), world scale, local transform, world-space bounding box, and custom properties. The previous frame is restored unless keep_frame=true, so this is safe for inspecting animation without disturbing the session. Use it to verify stepped timing, driver or constraint effects, physics results, or procedural deformation at any frame. It does not write keyframes or change any property other than the transient frame.
+**Description:** Temporarily sets the scene frame (default: the current frame), evaluates the dependency graph, and returns for the requested objects (or every scene object when 'objects' is omitted): evaluated world location, world rotation as Euler XYZ (radians), world scale, local transform, world-space bounding box, and custom properties. The previous frame is restored unless keep_frame=true, so this is safe for inspecting animation without disturbing the session. Use it to verify stepped timing, driver or constraint effects, physics results, or procedural deformation at any frame. It does not write keyframes or change any property other than the transient frame.
 
 **When to use:** Use to sample evaluated transforms and bounds at a specific frame. Use scene.inspect for a frame-independent object map, scene.object_inspect for static mesh/modifier detail, and render.preview when you need pixels rather than numbers.
 
@@ -649,7 +649,7 @@ Evaluate the scene at a frame and return world transform, bounds and custom prop
 
 | Parameter | Type | Required | Description |
 | --- | --- | --- | --- |
-| `frame` | number | yes | Frame to evaluate (subframes allowed). |
+| `frame` | number | no | Frame to evaluate (subframes allowed; defaults to scene.frame_current). |
 | `keep_frame` | boolean | no | Leave the scene on 'frame' instead of restoring the previous frame.; default: false |
 | `objects` | array<string (len >= 1)> | no | Object names to evaluate; omit for every object in the scene. |
 
@@ -660,7 +660,7 @@ Also accepts the [job options](#job-options) to run as a background job.
 | Field | Type | Description |
 | --- | --- | --- |
 | `count` | integer | — |
-| `frame` | number | — |
+| `frame` | number | Frame evaluated. |
 | `keep_frame` | boolean | — |
 | `objects` | object | — |
 | `previous_frame` | number | — |
@@ -1169,7 +1169,7 @@ Also accepts the [job options](#job-options) to run as a background job.
 
 Report where given objects land in a camera's frame (screen bounds, coverage, cropping, behind the camera) at one frame or across a range, without rendering. Use camera.visible to list everything in shot.
 
-**Description:** Projects objects through a camera using Blender's view plane (resolution and pixel aspect, sensor fit, lens shift, perspective or orthographic) and reports per object the frame-space and pixel bounds, the share of its projected extent inside the frame, the share of the frame it covers, which frame edges crop it, its distance and depth, and whether it is behind the camera or crosses the clip range. Frame coordinates follow bpy_extras.object_utils.world_to_camera_view (0..1, bottom-left origin); pixels use the image's top-left origin. By default the eight world bounding-box corners are projected (parts behind the camera are clipped at the near plane); exact=true projects every evaluated mesh vertex. frame evaluates one frame; frame_start/frame_end/frame_step evaluate a range and return one min/max summary row per object, plus per-frame rows with per_frame=true. Geometry is evaluated with viewport settings; occlusion is not considered.
+**Description:** Projects objects through a camera using Blender's view plane (resolution and pixel aspect, sensor fit, lens shift, perspective or orthographic) and reports per object the frame-space and pixel bounds, the share of its projected extent inside the frame, the share of the frame it covers, which frame edges crop it, its distance and depth, and whether it is behind the camera or crosses the clip range. Frame coordinates follow bpy_extras.object_utils.world_to_camera_view (0..1, bottom-left origin); pixels use the image's top-left origin. By default the eight world bounding-box corners are projected (parts behind the camera are clipped at the near plane); exact=true projects every evaluated mesh vertex, plus where mesh edges cross the near plane. frame evaluates one frame; frame_start/frame_end/frame_step evaluate a range and return one min/max summary row per object, plus per-frame rows with per_frame=true. Geometry is evaluated with viewport settings; occlusion is not considered.
 
 **When to use:** Use to check framing without rendering: is the subject in shot, cropped, too small, or behind the camera across a shot. Use camera.visible to list what a camera sees, camera.fit to compute a framing, and scene.object_inspect for raw world bounds.
 
@@ -1218,7 +1218,7 @@ Also accepts the [job options](#job-options) to run as a background job.
 | `objects[].pixels` | array<number> (items >= 4, items <= 4) | null | The same extent in render pixels [x_min, y_min, x_max, y_max] with the image's top-left origin (resolution times percentage). |
 | `objects[].source` | enum("bounds" | "mesh" | "origin") | What was projected: bounding-box corners, evaluated mesh vertices (exact), or the origin of an object without bounds. |
 | `objects[].type` | string | — |
-| `objects[].visible_fraction` | null | number | object | Share of the object's projected extent that lies inside the frame (1 = fully in frame, 0 = out or behind). |
+| `objects[].visible_fraction` | null | number | object | Share of the object's projected extent that lies inside the frame (1 = fully in frame, 0 = out or behind). For an object crossing a perspective camera's near plane (clipped has near) the share is taken over view angles, since its projected extent grows without bound near the camera. |
 | `per_frame` | array<object> | Present with per_frame=true. |
 | `per_frame[].frame` | integer | — |
 | `per_frame[].objects` | array<object> | — |
@@ -1300,7 +1300,7 @@ Also accepts the [job options](#job-options) to run as a background job.
 | `objects[].pixels` | array<number> (items >= 4, items <= 4) | null | The same extent in render pixels [x_min, y_min, x_max, y_max] with the image's top-left origin (resolution times percentage). |
 | `objects[].source` | enum("bounds" | "mesh" | "origin") | What was projected: bounding-box corners, evaluated mesh vertices (exact), or the origin of an object without bounds. |
 | `objects[].type` | string | — |
-| `objects[].visible_fraction` | null | number | object | Share of the object's projected extent that lies inside the frame (1 = fully in frame, 0 = out or behind). |
+| `objects[].visible_fraction` | null | number | object | Share of the object's projected extent that lies inside the frame (1 = fully in frame, 0 = out or behind). For an object crossing a perspective camera's near plane (clipped has near) the share is taken over view angles, since its projected extent grows without bound near the camera. |
 | `resolution` | array<integer> (items >= 2, items <= 2) | — |
 | `visible_count` | integer | Objects in frame (before limit). |
 
@@ -2688,7 +2688,7 @@ Return one job's record, including its result or error, without waiting. Use job
 
 Block until a job finishes, or timeout_s passes, and return its record with the result or error. Use this instead of sleep loops or polling job.status.
 
-**Description:** Waits for a job to finish and then returns the same full record as job.status plus timed_out. The daemon keeps serving other clients while this connection blocks. timeout_s is in seconds (default 600; sub-second values such as 0.2 are allowed) and takes precedence over the timeout_ms alias; 0 returns immediately. If the job is still queued/running at the deadline, the call returns the current record with timed_out=true and does not cancel the job; when the job finished, timed_out is false. Call job.wait again or job.status later. Raises NOT_FOUND for an unknown job id.
+**Description:** Waits for a job to finish and then returns the same full record as job.status plus timed_out. The daemon keeps serving other clients while this connection blocks. timeout_s is in seconds (default 600; sub-second values such as 0.2 are allowed) and takes precedence over the timeout_ms alias; 0 returns immediately. If the job is still queued/running at the deadline, the call returns the current record with timed_out=true and does not cancel the job; when the job finished, timed_out is false. Call job.wait again to keep waiting. Raises NOT_FOUND for an unknown job id.
 
 **When to use:** Use instead of polling job.status after submitting a long render, bake, or script when you need the result before continuing. Use job.status for a non-blocking check; use job.cancel to stop long work. Keep timeout_s just above the expected duration and retry on timeout.
 
@@ -3138,9 +3138,9 @@ Also accepts the [job options](#job-options) to run as a background job.
 <a id="cmd-marker.shots"></a>
 ### `marker.shots`
 
-List the shots that camera-bound markers define: marker, frame range and camera of each. Use it before render.contact_sheet shots:true; marker.list shows every marker.
+List the shots that camera-bound markers define: marker, frame range and camera of each, exactly the camera Blender uses at each frame in playback and render. Use it before render.contact_sheet shots:true; marker.list shows every marker.
 
-**Description:** Resolves the camera Blender renders each frame of the range (default: the scene range) from, exactly as its camera switching does (BKE_scene_camera_switch_find), and groups consecutive frames by the marker that selects the camera. Rules: only markers with a bound camera that is not hidden for render switch cameras; at a frame the marker with the highest frame at or before it wins; of several markers on the same frame the first in scene.timeline_markers order wins and the others never do; before the first camera-bound marker its camera is used, so the first shot starts at frame_start; a marker before frame_start still opens the first shot when no later marker precedes frame_start; markers after frame_end are not shots; marker frames compare with the scene time, so time remapping (frame_map_old/new) applies. Markers that start no shot are listed in 'skipped' with the reason.
+**Description:** Resolves the camera Blender renders each frame of the range (default: the scene range) from, exactly as its camera switching does (BKE_scene_camera_switch_find), and groups consecutive frames by the marker that selects the camera. Rules: only markers with a bound camera that is not hidden for render switch cameras; at a frame the marker with the highest frame at or before it wins; of several markers on the same frame the first in scene.timeline_markers order wins and the others never do; before the first camera-bound marker its camera is used, so the first shot starts at frame_start; a marker before frame_start still opens the first shot when no later marker precedes frame_start; markers after frame_end are not shots; marker frames compare with the scene time, so time remapping (frame_map_old/new) applies. Markers that start no shot are listed in 'skipped' with the reason. No frame stepping is needed to check it: the shots are the cameras playback and renders use.
 
 **When to use:** Use to read a sequence's shot breakdown, and before render.contact_sheet with shots=true. Use marker.list for every marker regardless of cameras.
 
@@ -5318,9 +5318,9 @@ Also accepts the [job options](#job-options) to run as a background job.
 <a id="cmd-render.configure"></a>
 ### `render.configure`
 
-Set the scene's persistent render settings: engine, resolution, samples, frame range, colour management and output format. Use the overrides on render.frame or render.preview for a single render.
+Set the scene's persistent render settings: engine, resolution, samples, frame range, colour management and output format. Use the overrides on render.frame or render.preview for a single render; no params reads the current settings.
 
-**Description:** Updates the active scene's render settings in place; only supplied parameters change, so incremental calls are safe. engine selects BLENDER_EEVEE, BLENDER_WORKBENCH or CYCLES, and cycles_device selects the Cycles compute backend (AUTO, CPU, CUDA, OPTIX, HIP, METAL or ONEAPI) through the in-process C ABI. Switching the engine to CYCLES without cycles_device applies the configured default device (config cycles_device); later calls that do not pass cycles_device keep the current device. The compute backend is a Blender preference, not scene data: a .blend does not store it (it keeps only scene.cycles.device CPU/GPU), so this daemon chooses it. render.configure cycles_device sets it, and switching the engine to CYCLES through render.configure applies the config cycles_device default (AUTO). In a GPU session a Cycles render with no device chosen yet (e.g. a .blend that opened already on Cycles) applies that default first, so it never silently renders on the CPU; a device chosen earlier, CPU included, is kept. GPU denoising (denoising_use_gpu) runs on the chosen device. In a GPU-free session (gpu = false, the default) Cycles always runs on the CPU (AUTO resolves to CPU) and a GPU backend request fails with INVALID_STATE. samples sets both EEVEE taa_render_samples and Cycles samples so switching engines keeps the same budget. width/height are pixels and percentage is applied on top. Color management follows Blender 5.x AgX defaults: view_transform, look, exposure (stops) and gamma. The full resulting configuration is returned. Use render.preview to temporarily override quality without changing these settings.
+**Description:** Updates the active scene's render settings in place; only supplied parameters change, so incremental calls are safe, and a call without params changes nothing and reports the current settings. engine selects BLENDER_EEVEE, BLENDER_WORKBENCH or CYCLES, and cycles_device selects the Cycles compute backend (AUTO, CPU, CUDA, OPTIX, HIP, METAL or ONEAPI) through the in-process C ABI. Switching the engine to CYCLES without cycles_device applies the configured default device (config cycles_device); later calls that do not pass cycles_device keep the current device. The compute backend is a Blender preference, not scene data: a .blend does not store it (it keeps only scene.cycles.device CPU/GPU), so this daemon chooses it. render.configure cycles_device sets it, and switching the engine to CYCLES through render.configure applies the config cycles_device default (AUTO). In a GPU session a Cycles render with no device chosen yet (e.g. a .blend that opened already on Cycles) applies that default first, so it never silently renders on the CPU; a device chosen earlier, CPU included, is kept. GPU denoising (denoising_use_gpu) runs on the chosen device. In a GPU-free session (gpu = false, the default) Cycles always runs on the CPU (AUTO resolves to CPU) and a GPU backend request fails with INVALID_STATE. samples sets both EEVEE taa_render_samples and Cycles samples so switching engines keeps the same budget. width/height are pixels and percentage is applied on top. Color management follows Blender 5.x AgX defaults: view_transform, look, exposure (stops) and gamma. The full resulting configuration is returned. Use render.preview to temporarily override quality without changing these settings.
 
 **When to use:** Use to establish persistent scene render defaults before stills or sequences. Use render.preview for throwaway fast look-dev renders, and render.frame for a single still with per-call overrides.
 
@@ -5630,11 +5630,11 @@ Also accepts the [job options](#job-options) to run as a background job.
 
 Render one frame with the scene's render settings, or per-call overrides, to a file. Use render.preview for cheap checks while iterating.
 
-**Description:** Renders a single still using the current scene configuration, or with optional per-call overrides (width, height, percentage, samples, engine, file_format, film_transparent) that apply only to this render and are restored afterwards, as is the previous current frame. Unlike render.preview it does not force a small size, a preview mode or scene simplify, so this is the final-quality still path. Returns the image path, actual dimensions, bytes, render time, luminance stats, and an optional base64 thumbnail.
+**Description:** Renders a single still using the current scene configuration, or with optional per-call overrides (width, height, percentage, samples, engine, camera, file_format, film_transparent) that apply only to this render and are restored afterwards, as is the previous current frame. Unlike render.preview it does not force a small size, a preview mode or scene simplify, so this is the final-quality still path. Returns the image path, actual dimensions, bytes, render time, luminance stats, and an optional base64 thumbnail.
 
 **When to use:** Use for final-quality stills and hero frames. Use render.preview for cheap iteration, render.contact_sheet for several frames of motion, and render.sequence for animation output.
 
-**Side effects:** Temporarily applies per-call overrides and the requested frame, then restores them. Writes one image file to disk. Does not change persistent scene settings.
+**Side effects:** Temporarily applies per-call overrides (camera included) and the requested frame, then restores them. Writes one image file to disk. Does not change persistent scene settings.
 
 **Cost:** Full render: grows with resolution, samples and scene complexity.  
 **Mutating:** no  
@@ -5645,6 +5645,7 @@ Render one frame with the scene's render settings, or per-call overrides, to a f
 
 | Parameter | Type | Required | Description |
 | --- | --- | --- | --- |
+| `camera` | string (len >= 1) | no | Render through this camera object for this call only; scene.camera and camera-bound markers are restored afterwards. |
 | `engine` | enum("BLENDER_EEVEE" | "BLENDER_WORKBENCH" | "CYCLES") | no | Optional engine override. |
 | `file_format` | enum("PNG" | "JPEG" | "OPEN_EXR") | no | Optional output format override. |
 | `film_transparent` | boolean | no | Optional transparent-film override. |
@@ -5664,6 +5665,7 @@ Also accepts the [job options](#job-options) to run as a background job.
 | Field | Type | Description |
 | --- | --- | --- |
 | `bytes` | integer | — |
+| `camera` | null | string | The camera override, or null when the scene camera (and its markers) chose the camera. |
 | `file_format` | string | File format written (file_format param, else the scene's). |
 | `first_render_in_session` | boolean | True when this was the first render with this engine in this daemon process, so its time includes one-off EEVEE shader compilation / Cycles kernel loading (served from the on-disk shader caches when they are warm). Later renders reuse compiled shaders, except for new or changed materials. |
 | `frame` | integer | — |
@@ -5732,7 +5734,7 @@ Also accepts the [job options](#job-options) to run as a background job.
 
 Render a small, fast still (workbench, eevee_fast or eevee_full) with pixel stats and an optional inline thumbnail. Use it for framing and look checks; render.frame for final quality.
 
-**Description:** Temporarily overrides the scene at the requested small resolution (default 320x180) and sample count (default 4), renders the requested frame (default: scene.frame_current) to a PNG through the warm in-process session, then restores every original render setting. preview_mode picks the cost/fidelity point: workbench (fastest; solid shading, no materials/lights, ignores samples), eevee_fast (EEVEE with simplify on and subdivision disabled; materials and lighting intact; never toggles shadows/raytracing so no shader recompile), or eevee_full (production fidelity, simplify disabled). Returns the path, actual pixel size, render time, luminance statistics (check is_blank), and an optional base64 PNG thumbnail for inline MCP display. This is the primary observe-act-loop command: render, inspect stats, adjust, render again in the same warm session.
+**Description:** Temporarily overrides the scene at the requested small resolution (default 320x180) and sample count (default 4), renders the requested frame (default: scene.frame_current), through the camera param's camera when given, to a PNG through the warm in-process session, then restores every original render setting. preview_mode picks the cost/fidelity point: workbench (fastest; solid shading, no materials/lights, ignores samples), eevee_fast (EEVEE with simplify on and subdivision disabled; materials and lighting intact; never toggles shadows/raytracing so no shader recompile), or eevee_full (production fidelity, simplify disabled). Returns the path, actual pixel size, render time, luminance statistics (check is_blank), and an optional base64 PNG thumbnail for inline MCP display. This is the primary observe-act-loop command: render, inspect stats, adjust, render again in the same warm session.
 
 **When to use:** Use for fast look-dev and framing checks during iteration. Use render.frame for one final-quality still with persistent scene settings; use render.contact_sheet for several frames of motion; use render.sequence for full animation output.
 
@@ -5747,6 +5749,7 @@ Render a small, fast still (workbench, eevee_fast or eevee_full) with pixel stat
 
 | Parameter | Type | Required | Description |
 | --- | --- | --- | --- |
+| `camera` | string (len >= 1) | no | Render through this camera object for this call only; scene.camera and camera-bound markers are restored afterwards. |
 | `frame` | integer | no | Frame to render (defaults to scene.frame_current). |
 | `height` | integer (min 4, max 65536) | no | Preview height in pixels.; default: 180 |
 | `inline_thumbnail` | boolean | no | Embed a base64 PNG thumbnail (longest side config.inline_thumbnail_max_dim) in thumbnail_base64 so MCP clients can show it inline without reading the file.; default: false |
@@ -5763,6 +5766,7 @@ Also accepts the [job options](#job-options) to run as a background job.
 | Field | Type | Description |
 | --- | --- | --- |
 | `bytes` | integer | — |
+| `camera` | null | string | The camera override, or null when the scene camera (and its markers) chose the camera. |
 | `engine` | string | Render engine the preview mode used. |
 | `first_render_in_session` | boolean | True when this was the first render with this engine in this daemon process, so its time includes one-off EEVEE shader compilation / Cycles kernel loading (served from the on-disk shader caches when they are warm). Later renders reuse compiled shaders, except for new or changed materials. |
 | `frame` | integer | — |
@@ -5848,7 +5852,7 @@ Also accepts the [job options](#job-options) to run as a background job.
 
 Render a frame range to numbered PNG files, optionally split across warm workers and encoded to MP4. Use render.contact_sheet for a quick motion review.
 
-**Description:** Renders frame_start..frame_end (with step) into out_dir as frame_####.png. Work is split into contiguous chunks; each chunk is rendered by ONE ba_render_anim call so the render dependency graph and shaders are reused across frames, and per-chunk timings are reported. workers=1 renders in this session daemon. workers>1 (default: the pool size from pool.scale, 1 without a pool) splits the frames into that many contiguous slices across this session's warm worker daemons: the pool grows to that size if needed (clamped by max_workers and, in GPU sessions, the VRAM guard; see pool_warnings), each worker opens a copy of the session's current state and renders its slice with the same parameters, and the frames are identical to a workers=1 render (same scene, same seeds). Progress is the sum of the workers' frames; job.cancel cancels every worker's slice. frame_stats are computed here over the merged sequence in frame order; fewer than two available workers falls back to rendering here, with a warning. Every expected frame file is verified to exist. Optional encode_mp4 assembles the frames with ffmpeg (H.264, yuv420p, scene fps unless fps is given). Render overrides are restored afterwards; the persistent scene settings are untouched. Returns the output directory, frame file list, chunk timings and optional video path.
+**Description:** Renders frame_start..frame_end (with step) into out_dir as frame_####.png. Work is split into contiguous chunks; each chunk is rendered by ONE ba_render_anim call so the render dependency graph and shaders are reused across frames, and per-chunk timings are reported. workers=1 renders in this session daemon. workers>1 (default: the pool size from pool.scale, 1 without a pool) splits the frames into that many contiguous slices across this session's warm worker daemons: the pool grows to that size if needed (clamped by max_workers and, in GPU sessions, the VRAM guard; see pool_warnings), each worker opens a copy of the session's current state and renders its slice with the same parameters, and the frames are identical to a workers=1 render (same scene, same seeds). Progress is the sum of the workers' frames; job.cancel cancels every worker's slice. frame_stats are computed here over the merged sequence in frame order; fewer than two available workers falls back to rendering here, with a warning. Every expected frame file is verified to exist. Optional encode_mp4 assembles the frames with ffmpeg (H.264, yuv420p, scene fps unless fps is given). Render overrides are restored afterwards; the persistent scene settings are untouched. Returns the output directory, frame file list, chunk timings, the engine, samples, resolution and device the frames rendered with, and optional video path.
 
 **When to use:** Use for full animation output to disk or a review MP4. Use render.contact_sheet for quick motion review, render.frame for one final still, and render.preview for look-dev. Prefer workers>1 only when the scene has multiple parallel-safe chunks and the pool is warm.
 
@@ -5891,6 +5895,8 @@ Also accepts the [job options](#job-options) to run as a background job.
 | `chunks[].ms` | number | — |
 | `chunks[].start` | integer | — |
 | `chunks[].worker` | integer | Worker index that rendered the chunk, when workers>1. |
+| `device` | string | Where the frames rendered: Cycles' compute backend (CPU, CUDA, OPTIX, ...), or GPU for EEVEE and Workbench. |
+| `engine` | string | Render engine the frames used. |
 | `first_frame_ms` | null | number | Wall time of the first frame, measured from the render call start to its file write: includes render setup (depsgraph sync) and any shader compilation. |
 | `first_render_in_session` | boolean | True when this was the first render with this engine in this daemon process. |
 | `frame_count` | integer (min 1) | Frames the range selects. |
@@ -5914,6 +5920,8 @@ Also accepts the [job options](#job-options) to run as a background job.
 | `gpu_wait_ms` | number | Present when the call took a machine-wide GPU slot (GPU sessions, config.gpu_slots > 0): milliseconds it queued for the slot and for free VRAM before rendering. |
 | `out_dir` | string | — |
 | `pool_warnings` | array<object> | Structured reasons fewer workers than requested rendered (MAX_WORKERS, VRAM_LIMIT, VRAM_UNKNOWN; see pool.scale); their messages are also in warnings. |
+| `resolution` | array<integer> (items >= 3, items <= 3) | [width, height, percentage] the frames rendered at (overrides, else the scene's). |
+| `samples` | integer | null | Samples per frame (override, else the scene's); null for Workbench. |
 | `steady_frame_ms` | null | number | Mean wall time of the frames that were not first in their chunk; null when every chunk has one frame. |
 | `total_ms` | number | — |
 | `video_path` | null | string | — |

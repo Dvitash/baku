@@ -360,6 +360,11 @@ fn client_scenario(socket: &Path, config_path: &Path) {
     assert_eq!(submitted["state"], "queued");
     assert_eq!(submitted["priority_label"], "high");
     let progress_job = job_id_from(&submitted);
+    let accept_hint = submitted["hint"].as_str().unwrap_or("");
+    assert!(
+        accept_hint.starts_with(&format!("Call job.wait {{\"job_id\": \"{progress_job}\"}}")),
+        "the accept hint names job.wait for this job first: {accept_hint}"
+    );
 
     let progress_started = Instant::now();
     let mut watcher = Client::connect_retry(socket, Some(TOKEN));
@@ -564,7 +569,12 @@ fn client_scenario(socket: &Path, config_path: &Path) {
     );
     assert_eq!(timed["state"], "running");
     assert_eq!(timed["timed_out"], true);
-    assert!(timed["hint"].as_str().unwrap_or("").contains("job.status"));
+    assert!(
+        timed["hint"]
+            .as_str()
+            .unwrap_or("")
+            .starts_with("Job still running; call job.wait again")
+    );
     ok(
         keeper.call("job.cancel", json!({ "job_id": sleeper })),
         "cancel sleeper",

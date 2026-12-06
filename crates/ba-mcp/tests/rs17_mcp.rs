@@ -10,7 +10,7 @@
 //! after training"] so the RTX 5090 stays free for model training.
 
 use ba_mcp::client::{
-    BlenderClient, ClientError, RpcClient, SessionClient, SessionClientOptions,
+    BlenderClient, ClientError, RpcClient, SessionClient, SessionClientOptions, launch_config,
     resolve_session_target,
 };
 use ba_mcp::tools::{DESCRIBE_TOOL, input_schema, json_types};
@@ -1089,6 +1089,28 @@ fn session_target_reads_supervisor_record() {
     assert_eq!(target.token.as_deref(), Some("explicit-token"));
 
     let _ = std::fs::remove_dir_all(root);
+}
+
+#[test]
+fn autostarted_daemon_honours_blender_agent_gpu() {
+    let env = |name: &str| (name == "BLENDER_AGENT_GPU").then(|| "1".to_string());
+    let config = launch_config(true, env);
+    assert!(
+        config.gpu,
+        "ba mcp must read BLENDER_AGENT_GPU like the ba CLI"
+    );
+    let root = temp_dir("gpu-env");
+    let manager = ba_supervisor::SessionManager::new(Some(root.clone()), config);
+    assert!(
+        manager.init_gpu,
+        "the supervisor spawns the daemon with --gpu"
+    );
+    let _ = std::fs::remove_dir_all(root);
+    assert!(
+        !launch_config(false, env).gpu,
+        "respect_env false ignores the environment"
+    );
+    assert!(!launch_config(true, |_: &str| None).gpu, "GPU stays opt-in");
 }
 
 #[test]

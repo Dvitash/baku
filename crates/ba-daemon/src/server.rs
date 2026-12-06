@@ -464,7 +464,7 @@ fn submit_job(
             "state": record.state.as_str(),
             "priority": priority,
             "priority_label": priority_label,
-            "hint": "Poll with job.status, or call job.wait with stream_progress: true for per-frame ProgressEvent frames followed by the final response.",
+            "hint": format!("Call job.wait {{\"job_id\": \"{}\"}} when you need the result (stream_progress: true adds per-frame ProgressEvent frames); job.status only for a one-off peek.", record.id),
         }),
         ms(started),
     )
@@ -564,7 +564,9 @@ fn handle_job_wait(stream: &mut Stream, req: &Request, started: Instant) -> io::
         if timed_out {
             object.insert(
                 "hint".to_string(),
-                json!("Job still running; call job.wait again or poll job.status."),
+                json!(
+                    "Job still running; call job.wait again (job.status only for a one-off peek)."
+                ),
             );
         }
     }

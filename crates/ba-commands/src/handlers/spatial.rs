@@ -534,6 +534,8 @@ fn gather(engine: &BlenderEngine, payload: Value) -> Result<Gathered, CommandErr
 struct Projection {
     /// u0, v0, u1, v1 in frame units; None when nothing is in front of the near plane.
     bounds: Option<[f64; 4]>,
+    /// The camera's view plane (see `Camera::plane`) when it is a perspective one.
+    persp_plane: Option<[f64; 4]>,
     depth: Option<(f64, f64)>,
     behind: bool,
     near_clipped: bool,
@@ -545,6 +547,7 @@ impl Projection {
     fn behind_camera() -> Self {
         Projection {
             bounds: None,
+            persp_plane: None,
             depth: None,
             behind: true,
             near_clipped: false,
@@ -554,10 +557,17 @@ impl Projection {
     }
 
     /// Share of the projected extent inside the frame (0 when behind or past clip_end).
+    ///
+    /// Geometry crossing a perspective camera's near plane projects to an extent that grows
+    /// without bound near the camera, so its share is taken over view angles instead
+    /// (`angular_fraction`).
     fn visible_fraction(&self) -> f64 {
         let Some([u0, v0, u1, v1]) = self.bounds.filter(|_| !self.beyond_far) else {
             return 0.0;
         };
+        if let Some(plane) = self.persp_plane.filter(|_| self.near_clipped) {
+            return angular_fraction([u0, v0, u1, v1], plane);
+        }
         let iu = (u1.min(1.0) - u0.max(0.0)).max(0.0);
         let iv = (v1.min(1.0) - v0.max(0.0)).max(0.0);
         let (w, h) = (u1 - u0, v1 - v0);
@@ -617,6 +627,25 @@ impl Projection {
     }
 }
 
+/// Share of the view-angle extent of `bounds` (frame units) inside the frame of a perspective
+/// view plane: each axis maps through atan(x / depth), which stays finite up to the near plane.
+fn angular_fraction(bounds: [f64; 4], plane: [f64; 4]) -> f64 {
+    let [x0, x1, y0, y1] = plane;
+    let angle = |t: f64, lo: f64, hi: f64| (lo + t * (hi - lo)).atan();
+    let axis = |a0: f64, a1: f64, lo: f64, hi: f64| {
+        let (f0, f1) = (lo.atan(), hi.atan());
+        let inside = (a1.min(f1) - a0.max(f0)).max(0.0);
+        if a1 - a0 > EPS {
+            Some(inside / (a1 - a0))
+        } else {
+            (a0 >= f0 && a0 <= f1).then_some(1.0)
+        }
+    };
+    let h = axis(angle(bounds[0], x0, x1), angle(bounds[2], x0, x1), x0, x1);
+    let v = axis(angle(bounds[1], y0, y1), angle(bounds[3], y0, y1), y0, y1);
+    h.zip(v).map_or(0.0, |(h, v)| h * v)
+}
+
 /// Project world points; `edges` (index pairs) are clipped against the near plane so a box
 /// crossing it keeps its in-front part instead of projecting through the camera.
 fn project_points(cam: &Camera, world: &[V3], edges: &[(usize, usize)]) -> Projection {
@@ -661,6 +690,7 @@ fn project_points(cam: &Camera, world: &[V3], edges: &[(usize, usize)]) -> Proje
     }
     Projection {
         bounds: Some(b),
+        persp_plane: cam.perspective().then_some(cam.plane),
         depth: Some((dmin, dmax)),
         behind: false,
         near_clipped: behind_count > 0,
@@ -678,6 +708,7 @@ fn project_exact(cam: &Camera, e: &Exact) -> Projection {
     let (u1, v1) = cam.to_frame(e.max[0], e.max[1]);
     Projection {
         bounds: Some([u0, v0, u1, v1]),
+        persp_plane: cam.perspective().then_some(cam.plane),
         depth: Some((e.min[2], e.max[2])),
         behind: false,
         near_clipped: e.behind > 0,
@@ -1498,6 +1529,41 @@ mod tests {
         assert!((p.coverage() - 1.0).abs() < 1e-12);
         let p = project_points(&cam, &[[0.0, 0.0, 5.0]], &[]);
         assert!(p.behind && p.bounds.is_none() && p.visible_fraction() == 0.0);
+    }
+
+    #[test]
+    fn ground_plane_crossing_the_near_plane() {
+        // Camera 2 m above a 200 m floor, looking along it: the floor's far edge (depth 100)
+        // sits just below the horizon, its near part is clipped at clip_start 0.1.
+        let cam = persp_camera(50.0, (1920.0, 1080.0), "AUTO", (0.0, 0.0));
+        let corners = box_corners([-100.0, -2.0, -100.0], [100.0, -2.0, 100.0]);
+        let p = project_points(&cam, &corners, &box_edges());
+        let [u0, v0, u1, v1] = p.bounds.unwrap();
+        let (hx, hy) = (0.36, 0.36 * 1080.0 / 1920.0);
+        assert!(
+            (v1 - (0.5 - 0.02 / (2.0 * hy))).abs() < 1e-9,
+            "horizon edge v {v1}"
+        );
+        assert!(u0 < 0.0 && u1 > 1.0 && v0 < 0.0);
+        assert!(
+            (p.coverage() - v1).abs() < 1e-9,
+            "covers the frame below the far edge"
+        );
+        // Over view angles: the floor spans atan(+-1000) across and atan(-20)..atan(-0.02) up.
+        let across = (2.0 * f64::atan(hx)) / (2.0 * f64::atan(1000.0));
+        let up = (f64::atan(-0.02) - f64::atan(-hy)) / (f64::atan(-0.02) - f64::atan(-20.0));
+        assert!((p.visible_fraction() - across * up).abs() < 1e-9);
+        assert!(p.visible_fraction() > 0.01, "{}", p.visible_fraction());
+        // The exact path agrees once the shim adds the near-plane crossings to the extent.
+        let e = Exact {
+            front: 2,
+            behind: 2,
+            min: [-1000.0, -20.0, 0.1],
+            max: [1000.0, -0.02, 100.0],
+        };
+        let x = project_exact(&cam, &e);
+        assert!((x.coverage() - p.coverage()).abs() < 1e-9);
+        assert!((x.visible_fraction() - p.visible_fraction()).abs() < 1e-9);
     }
 
     #[test]

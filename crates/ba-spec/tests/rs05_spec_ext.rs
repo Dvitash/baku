@@ -494,16 +494,21 @@ fn rs05_unknown_params_and_missing_required_are_rejected() {
         errs.iter().any(|e| e.contains("unexpected parameter")),
         "unknown render.preview param must be rejected: {errs:?}"
     );
+    let inspect = registry
+        .get("scene.object_inspect")
+        .expect("scene.object_inspect");
+    let errs = validate_params(&serde_json::json!({"frame": 1}), &inspect.params_schema);
+    assert!(
+        errs.iter()
+            .any(|e| e.contains("missing required parameter") && e.contains("name")),
+        "scene.object_inspect without name must fail: {errs:?}"
+    );
     let pose = registry.get("anim.pose_eval").expect("anim.pose_eval");
     let errs = validate_params(
         &serde_json::json!({"objects": ["Cube"]}),
         &pose.params_schema,
     );
-    assert!(
-        errs.iter()
-            .any(|e| e.contains("missing required parameter") && e.contains("frame")),
-        "anim.pose_eval without frame must fail: {errs:?}"
-    );
+    assert!(errs.is_empty(), "anim.pose_eval defaults frame: {errs:?}");
     let export = registry.get("asset.export").expect("asset.export");
     let errs = validate_params(&serde_json::json!({}), &export.params_schema);
     assert!(

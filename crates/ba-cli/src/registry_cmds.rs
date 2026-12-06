@@ -67,7 +67,7 @@ pub fn help(globals: &Globals) -> i32 {
     text.push_str("  --no-start          never auto-start a daemon\n");
     text.push_str("  -h, --help          show this help; --version prints the version\n\n");
     text.push_str("Environment:\n");
-    text.push_str("  BLENDER_AGENT_GPU=1              spawn the daemon with a GPU backend (default: 0 / no GPU)\n");
+    text.push_str("  BLENDER_AGENT_GPU=1              spawn the daemon with a GPU backend, also from ba mcp (default: 0 / no GPU)\n");
     text.push_str(
         "  BLENDER_AGENT_DAEMON_BIN         daemon binary to spawn (default: sibling of ba)\n",
     );

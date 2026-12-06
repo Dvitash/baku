@@ -1527,6 +1527,21 @@ fn rs09_rig_and_anim_in_process() {
         1e-4,
         "ball x after restore",
     );
+    // No frame: the scene's current frame (6, kept above), like scene.object_inspect.
+    let current = ok(
+        "anim.pose_eval",
+        json!({"objects": ["Ball"]}),
+        &engine,
+        &mut state,
+        &mut cfg,
+    );
+    approx(num(&current["frame"]), 6.0, 1e-9, "default frame");
+    approx(
+        num(&current["objects"]["Ball"]["local_location"][0]),
+        2.5,
+        1e-4,
+        "ball x at the current frame",
+    );
 
     expect_err(
         "anim.pose_eval",

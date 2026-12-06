@@ -9923,10 +9923,10 @@ index 00000000..ebf49ca7
 +}  // extern "C"
 diff --git a/source/creator/ba_shim_spatial.cc b/source/creator/ba_shim_spatial.cc
 new file mode 100644
-index 00000000..be3be80d
+index 00000000..533a7dc8
 --- /dev/null
 +++ b/source/creator/ba_shim_spatial.cc
-@@ -0,0 +1,608 @@
+@@ -0,0 +1,622 @@
 +/* SPDX-FileCopyrightText: 2026 blender-agent contributors
 + * SPDX-License-Identifier: GPL-3.0-or-later
 + *
@@ -10125,7 +10125,8 @@ index 00000000..be3be80d
 +};
 +
 +/** Camera-space extent of an evaluated mesh: vertices in front of the near plane are divided by
-+ * their depth (perspective) or kept as is (orthographic). */
++ * their depth (perspective) or kept as is (orthographic), plus where edges cross the near plane
++ * so geometry passing under or beside the camera keeps its in-front extent. */
 +void append_exact_extent(DictionaryValue &od,
 +                         const Object *ev,
 +                         const float4x4 &view,
@@ -10152,6 +10153,19 @@ index 00000000..be3be80d
 +    lo = math::min(lo, q);
 +    hi = math::max(hi, q);
 +    front++;
++  }
++  if (perspective && front > 0 && behind > 0) {
++    const Span<float3> positions = me->vert_positions();
++    for (const int2 &edge : me->edges()) {
++      const float3 a = math::transform_point(m, positions[edge[0]]);
++      const float3 b = math::transform_point(m, positions[edge[1]]);
++      const float da = -a.z, db = -b.z;
++      if ((da < near) == (db < near)) continue;
++      const float3 c = math::interpolate(a, b, (near - da) / (db - da));
++      const float3 q(c.x / near, c.y / near, near);
++      lo = math::min(lo, q);
++      hi = math::max(hi, q);
++    }
 +  }
 +  auto e = od.append_dict("exact");
 +  e->append_int("front", front);

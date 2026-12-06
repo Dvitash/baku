@@ -367,14 +367,14 @@ pub fn specs() -> Vec<CommandSpec> {
             name: "anim.pose_eval".into(),
             category: "animation".into(),
             summary: "Evaluate the scene at a frame and return world transform, bounds and custom properties for many objects at once. Use scene.object_inspect for one object's full detail (mesh stats, drivers, F-curves).".into(),
-            description: "Temporarily sets the scene frame, evaluates the dependency graph, and returns for the requested objects (or every scene object when 'objects' is omitted): evaluated world location, world rotation as Euler XYZ (radians), world scale, local transform, world-space bounding box, and custom properties. The previous frame is restored unless keep_frame=true, so this is safe for inspecting animation without disturbing the session. Use it to verify stepped timing, driver or constraint effects, physics results, or procedural deformation at any frame. It does not write keyframes or change any property other than the transient frame.".into(),
+            description: "Temporarily sets the scene frame (default: the current frame), evaluates the dependency graph, and returns for the requested objects (or every scene object when 'objects' is omitted): evaluated world location, world rotation as Euler XYZ (radians), world scale, local transform, world-space bounding box, and custom properties. The previous frame is restored unless keep_frame=true, so this is safe for inspecting animation without disturbing the session. Use it to verify stepped timing, driver or constraint effects, physics results, or procedural deformation at any frame. It does not write keyframes or change any property other than the transient frame.".into(),
             when_to_use: "Use to sample evaluated transforms and bounds at a specific frame. Use scene.inspect for a frame-independent object map, scene.object_inspect for static mesh/modifier detail, and render.preview when you need pixels rather than numbers.".into(),
             side_effects: "Sets the scene frame during evaluation, then restores the previous frame unless keep_frame=true. Re-evaluates the dependency graph. No persistent scene data is changed.".into(),
             cost_hint: "One scene evaluation; grows with the number of objects.".into(),
             params_schema: json!({
                 "type": "object",
                 "properties": {
-                    "frame": {"type": "number", "description": "Frame to evaluate (subframes allowed)."},
+                    "frame": {"type": "number", "description": "Frame to evaluate (subframes allowed; defaults to scene.frame_current)."},
                     "objects": {
                         "type": "array",
                         "items": {"type": "string", "minLength": 1},
@@ -386,13 +386,12 @@ pub fn specs() -> Vec<CommandSpec> {
                         "description": "Leave the scene on 'frame' instead of restoring the previous frame."
                     }
                 },
-                "required": ["frame"],
                 "additionalProperties": false
             }),
             result_schema: json!({
                 "type": "object",
                 "properties": {
-                    "frame": {"type": "number"},
+                    "frame": {"type": "number", "description": "Frame evaluated."},
                     "previous_frame": {"type": "number"},
                     "restored_frame": {"type": ["number", "null"]},
                     "keep_frame": {"type": "boolean"},

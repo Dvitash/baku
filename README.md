@@ -233,6 +233,10 @@ ba mcp --session agent
 }
 ```
 
+Like the CLI, `ba mcp` auto-starts its session daemon with the GPU when its environment
+sets `BLENDER_AGENT_GPU=1` (add `"env": {"BLENDER_AGENT_GPU": "1"}` above); EEVEE and
+Cycles GPU renders need it.
+
 Preview and contact-sheet tools return inline PNG `ImageContent` when the command's
 result includes a path. Tool schemas are a compact projection of the specs (about 20k
 tokens for the whole list); the `ba_describe` tool returns a command's full spec, and

@@ -171,8 +171,8 @@ pub fn specs() -> Vec<CommandSpec> {
         CommandSpec {
             name: "render.configure".into(),
             category: "render".into(),
-            summary: "Set the scene's persistent render settings: engine, resolution, samples, frame range, colour management and output format. Use the overrides on render.frame or render.preview for a single render.".into(),
-            description: "Updates the active scene's render settings in place; only supplied parameters change, so incremental calls are safe. engine selects BLENDER_EEVEE, BLENDER_WORKBENCH or CYCLES, and cycles_device selects the Cycles compute backend (AUTO, CPU, CUDA, OPTIX, HIP, METAL or ONEAPI) through the in-process C ABI. Switching the engine to CYCLES without cycles_device applies the configured default device (config cycles_device); later calls that do not pass cycles_device keep the current device. The compute backend is a Blender preference, not scene data: a .blend does not store it (it keeps only scene.cycles.device CPU/GPU), so this daemon chooses it. render.configure cycles_device sets it, and switching the engine to CYCLES through render.configure applies the config cycles_device default (AUTO). In a GPU session a Cycles render with no device chosen yet (e.g. a .blend that opened already on Cycles) applies that default first, so it never silently renders on the CPU; a device chosen earlier, CPU included, is kept. GPU denoising (denoising_use_gpu) runs on the chosen device. In a GPU-free session (gpu = false, the default) Cycles always runs on the CPU (AUTO resolves to CPU) and a GPU backend request fails with INVALID_STATE. samples sets both EEVEE taa_render_samples and Cycles samples so switching engines keeps the same budget. width/height are pixels and percentage is applied on top. Color management follows Blender 5.x AgX defaults: view_transform, look, exposure (stops) and gamma. The full resulting configuration is returned. Use render.preview to temporarily override quality without changing these settings.".into(),
+            summary: "Set the scene's persistent render settings: engine, resolution, samples, frame range, colour management and output format. Use the overrides on render.frame or render.preview for a single render; no params reads the current settings.".into(),
+            description: "Updates the active scene's render settings in place; only supplied parameters change, so incremental calls are safe, and a call without params changes nothing and reports the current settings. engine selects BLENDER_EEVEE, BLENDER_WORKBENCH or CYCLES, and cycles_device selects the Cycles compute backend (AUTO, CPU, CUDA, OPTIX, HIP, METAL or ONEAPI) through the in-process C ABI. Switching the engine to CYCLES without cycles_device applies the configured default device (config cycles_device); later calls that do not pass cycles_device keep the current device. The compute backend is a Blender preference, not scene data: a .blend does not store it (it keeps only scene.cycles.device CPU/GPU), so this daemon chooses it. render.configure cycles_device sets it, and switching the engine to CYCLES through render.configure applies the config cycles_device default (AUTO). In a GPU session a Cycles render with no device chosen yet (e.g. a .blend that opened already on Cycles) applies that default first, so it never silently renders on the CPU; a device chosen earlier, CPU included, is kept. GPU denoising (denoising_use_gpu) runs on the chosen device. In a GPU-free session (gpu = false, the default) Cycles always runs on the CPU (AUTO resolves to CPU) and a GPU backend request fails with INVALID_STATE. samples sets both EEVEE taa_render_samples and Cycles samples so switching engines keeps the same budget. width/height are pixels and percentage is applied on top. Color management follows Blender 5.x AgX defaults: view_transform, look, exposure (stops) and gamma. The full resulting configuration is returned. Use render.preview to temporarily override quality without changing these settings.".into(),
             when_to_use: "Use to establish persistent scene render defaults before stills or sequences. Use render.preview for throwaway fast look-dev renders, and render.frame for a single still with per-call overrides.".into(),
             side_effects: "Mutates persistent scene.render and scene.view_settings/display_settings values and switches the active engine/device. Marks the scene dirty. Switching EEVEE shadow/raytracing settings may trigger a shader recompile; this command only changes what was explicitly requested.".into(),
             cost_hint: "Cheap; switching the Cycles device can take longer.".into(),
@@ -283,7 +283,7 @@ pub fn specs() -> Vec<CommandSpec> {
             name: "render.preview".into(),
             category: "render".into(),
             summary: "Render a small, fast still (workbench, eevee_fast or eevee_full) with pixel stats and an optional inline thumbnail. Use it for framing and look checks; render.frame for final quality.".into(),
-            description: "Temporarily overrides the scene at the requested small resolution (default 320x180) and sample count (default 4), renders the requested frame (default: scene.frame_current) to a PNG through the warm in-process session, then restores every original render setting. preview_mode picks the cost/fidelity point: workbench (fastest; solid shading, no materials/lights, ignores samples), eevee_fast (EEVEE with simplify on and subdivision disabled; materials and lighting intact; never toggles shadows/raytracing so no shader recompile), or eevee_full (production fidelity, simplify disabled). Returns the path, actual pixel size, render time, luminance statistics (check is_blank), and an optional base64 PNG thumbnail for inline MCP display. This is the primary observe-act-loop command: render, inspect stats, adjust, render again in the same warm session.".into(),
+            description: "Temporarily overrides the scene at the requested small resolution (default 320x180) and sample count (default 4), renders the requested frame (default: scene.frame_current), through the camera param's camera when given, to a PNG through the warm in-process session, then restores every original render setting. preview_mode picks the cost/fidelity point: workbench (fastest; solid shading, no materials/lights, ignores samples), eevee_fast (EEVEE with simplify on and subdivision disabled; materials and lighting intact; never toggles shadows/raytracing so no shader recompile), or eevee_full (production fidelity, simplify disabled). Returns the path, actual pixel size, render time, luminance statistics (check is_blank), and an optional base64 PNG thumbnail for inline MCP display. This is the primary observe-act-loop command: render, inspect stats, adjust, render again in the same warm session.".into(),
             when_to_use: "Use for fast look-dev and framing checks during iteration. Use render.frame for one final-quality still with persistent scene settings; use render.contact_sheet for several frames of motion; use render.sequence for full animation output.".into(),
             side_effects: "Temporarily mutates render engine, resolution, samples, simplify and possibly film/format settings, then restores them and the previous frame in a finally block. Writes one PNG to disk (default: the session's RAM-backed scratch directory). Does not change persistent scene settings.".into(),
             cost_hint: "Cheapest render; workbench is fastest, eevee_full slowest.".into(),
@@ -291,6 +291,7 @@ pub fn specs() -> Vec<CommandSpec> {
                 "type": "object",
                 "properties": {
                     "frame": {"type": "integer", "description": "Frame to render (defaults to scene.frame_current)."},
+                    "camera": {"type": "string", "minLength": 1, "description": "Render through this camera object for this call only; scene.camera and camera-bound markers are restored afterwards."},
                     "preview_mode": preview_mode_schema(),
                     "width": {"type": "integer", "minimum": 4, "maximum": 65536, "default": 320, "description": "Preview width in pixels."},
                     "height": {"type": "integer", "minimum": 4, "maximum": 65536, "default": 180, "description": "Preview height in pixels."},
@@ -315,7 +316,8 @@ pub fn specs() -> Vec<CommandSpec> {
                 json!({
                     "engine": {"type": "string", "description": "Render engine the preview mode used."},
                     "samples": {"type": "integer", "description": "Samples the preview rendered with."},
-                    "simplify_subdiv": {"type": ["integer", "null"], "description": "Simplify subdivision level forced for this call, or null when the preview mode turned Simplify off or kept the scene's."}
+                    "simplify_subdiv": {"type": ["integer", "null"], "description": "Simplify subdivision level forced for this call, or null when the preview mode turned Simplify off or kept the scene's."},
+                    "camera": {"type": ["string", "null"], "description": "The camera override, or null when the scene camera (and its markers) chose the camera."},
                 }),
             ),
             examples: vec![
@@ -340,9 +342,9 @@ pub fn specs() -> Vec<CommandSpec> {
             name: "render.frame".into(),
             category: "render".into(),
             summary: "Render one frame with the scene's render settings, or per-call overrides, to a file. Use render.preview for cheap checks while iterating.".into(),
-            description: "Renders a single still using the current scene configuration, or with optional per-call overrides (width, height, percentage, samples, engine, file_format, film_transparent) that apply only to this render and are restored afterwards, as is the previous current frame. Unlike render.preview it does not force a small size, a preview mode or scene simplify, so this is the final-quality still path. Returns the image path, actual dimensions, bytes, render time, luminance stats, and an optional base64 thumbnail.".into(),
+            description: "Renders a single still using the current scene configuration, or with optional per-call overrides (width, height, percentage, samples, engine, camera, file_format, film_transparent) that apply only to this render and are restored afterwards, as is the previous current frame. Unlike render.preview it does not force a small size, a preview mode or scene simplify, so this is the final-quality still path. Returns the image path, actual dimensions, bytes, render time, luminance stats, and an optional base64 thumbnail.".into(),
             when_to_use: "Use for final-quality stills and hero frames. Use render.preview for cheap iteration, render.contact_sheet for several frames of motion, and render.sequence for animation output.".into(),
-            side_effects: "Temporarily applies per-call overrides and the requested frame, then restores them. Writes one image file to disk. Does not change persistent scene settings.".into(),
+            side_effects: "Temporarily applies per-call overrides (camera included) and the requested frame, then restores them. Writes one image file to disk. Does not change persistent scene settings.".into(),
             cost_hint: "Full render: grows with resolution, samples and scene complexity.".into(),
             params_schema: json!({
                 "type": "object",
@@ -363,6 +365,7 @@ pub fn specs() -> Vec<CommandSpec> {
                     "percentage": {"type": "integer", "minimum": 1, "maximum": 32767, "description": "Optional resolution percentage override."},
                     "samples": {"type": "integer", "minimum": 1, "maximum": 16777216, "description": "Optional render-samples override."},
                     "engine": {"type": "string", "enum": ["BLENDER_EEVEE", "BLENDER_WORKBENCH", "CYCLES"], "description": "Optional engine override."},
+                    "camera": {"type": "string", "minLength": 1, "description": "Render through this camera object for this call only; scene.camera and camera-bound markers are restored afterwards."},
                     "file_format": {"type": "string", "enum": ["PNG", "JPEG", "OPEN_EXR"], "description": "Optional output format override."},
                     "film_transparent": {"type": "boolean", "description": "Optional transparent-film override."},
                     "inline_thumbnail": inline_thumbnail_schema()
@@ -373,7 +376,8 @@ pub fn specs() -> Vec<CommandSpec> {
                 false,
                 true,
                 json!({
-                    "file_format": {"type": "string", "description": "File format written (file_format param, else the scene's)."}
+                    "file_format": {"type": "string", "description": "File format written (file_format param, else the scene's)."},
+                    "camera": {"type": ["string", "null"], "description": "The camera override, or null when the scene camera (and its markers) chose the camera."},
                 }),
             ),
             examples: vec![
@@ -551,7 +555,7 @@ pub fn specs() -> Vec<CommandSpec> {
             name: "render.sequence".into(),
             category: "render".into(),
             summary: "Render a frame range to numbered PNG files, optionally split across warm workers and encoded to MP4. Use render.contact_sheet for a quick motion review.".into(),
-            description: "Renders frame_start..frame_end (with step) into out_dir as frame_####.png. Work is split into contiguous chunks; each chunk is rendered by ONE ba_render_anim call so the render dependency graph and shaders are reused across frames, and per-chunk timings are reported. workers=1 renders in this session daemon. workers>1 (default: the pool size from pool.scale, 1 without a pool) splits the frames into that many contiguous slices across this session's warm worker daemons: the pool grows to that size if needed (clamped by max_workers and, in GPU sessions, the VRAM guard; see pool_warnings), each worker opens a copy of the session's current state and renders its slice with the same parameters, and the frames are identical to a workers=1 render (same scene, same seeds). Progress is the sum of the workers' frames; job.cancel cancels every worker's slice. frame_stats are computed here over the merged sequence in frame order; fewer than two available workers falls back to rendering here, with a warning. Every expected frame file is verified to exist. Optional encode_mp4 assembles the frames with ffmpeg (H.264, yuv420p, scene fps unless fps is given). Render overrides are restored afterwards; the persistent scene settings are untouched. Returns the output directory, frame file list, chunk timings and optional video path.".into(),
+            description: "Renders frame_start..frame_end (with step) into out_dir as frame_####.png. Work is split into contiguous chunks; each chunk is rendered by ONE ba_render_anim call so the render dependency graph and shaders are reused across frames, and per-chunk timings are reported. workers=1 renders in this session daemon. workers>1 (default: the pool size from pool.scale, 1 without a pool) splits the frames into that many contiguous slices across this session's warm worker daemons: the pool grows to that size if needed (clamped by max_workers and, in GPU sessions, the VRAM guard; see pool_warnings), each worker opens a copy of the session's current state and renders its slice with the same parameters, and the frames are identical to a workers=1 render (same scene, same seeds). Progress is the sum of the workers' frames; job.cancel cancels every worker's slice. frame_stats are computed here over the merged sequence in frame order; fewer than two available workers falls back to rendering here, with a warning. Every expected frame file is verified to exist. Optional encode_mp4 assembles the frames with ffmpeg (H.264, yuv420p, scene fps unless fps is given). Render overrides are restored afterwards; the persistent scene settings are untouched. Returns the output directory, frame file list, chunk timings, the engine, samples, resolution and device the frames rendered with, and optional video path.".into(),
             when_to_use: "Use for full animation output to disk or a review MP4. Use render.contact_sheet for quick motion review, render.frame for one final still, and render.preview for look-dev. Prefer workers>1 only when the scene has multiple parallel-safe chunks and the pool is warm.".into(),
             side_effects: "Writes one PNG per rendered frame into out_dir (and may overwrite existing frame_####.png files) and optionally an MP4. Temporarily overrides resolution/samples/engine and restores them. With workers>1, may start pool workers (see pool.scale) and saves a temporary copy of the scene for them (removed afterwards). Runs ffmpeg when encode_mp4 is set.".into(),
             cost_hint: "One full render per frame; consider background:true and job.wait.".into(),
@@ -614,6 +618,10 @@ pub fn specs() -> Vec<CommandSpec> {
                     "total_ms": {"type": "number"},
                     "video_path": {"type": ["string", "null"]},
                     "workers": {"type": "integer", "minimum": 1, "description": "Daemons that rendered the frames (1 = this session daemon)."},
+                    "engine": {"type": "string", "description": "Render engine the frames used."},
+                    "samples": {"type": ["integer", "null"], "description": "Samples per frame (override, else the scene's); null for Workbench."},
+                    "resolution": {"type": "array", "items": {"type": "integer"}, "minItems": 3, "maxItems": 3, "description": "[width, height, percentage] the frames rendered at (overrides, else the scene's)."},
+                    "device": {"type": "string", "description": "Where the frames rendered: Cycles' compute backend (CPU, CUDA, OPTIX, ...), or GPU for EEVEE and Workbench."},
                     "pool_warnings": {
                         "type": "array",
                         "description": "Structured reasons fewer workers than requested rendered (MAX_WORKERS, VRAM_LIMIT, VRAM_UNKNOWN; see pool.scale); their messages are also in warnings.",
@@ -636,7 +644,7 @@ pub fn specs() -> Vec<CommandSpec> {
                     },
                     "warnings": render_warnings_schema()
                 },
-                "required": ["out_dir", "frames_rendered", "frame_files", "chunks", "total_ms", "video_path", "workers"],
+                "required": ["out_dir", "frames_rendered", "frame_files", "chunks", "total_ms", "video_path", "workers", "engine", "samples", "resolution", "device"],
                 "additionalProperties": false
             }),
             examples: vec![

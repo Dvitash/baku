@@ -252,7 +252,7 @@ pub fn render_command_section(spec: &CommandSpec) -> String {
 fn render_job_options_section() -> String {
     let schema = serde_json::json!({"type": "object", "properties": job_options::properties()});
     let mut out = String::from("<a id=\"job-options\"></a>\n## Job options\n\n");
-    out.push_str("Every command except `job.*` also accepts these keys in its params. With `background` (or `async`, or `job.background`) true the daemon queues the command and answers `{job_id, state}` at once; follow up with `job.wait`, `job.status` or `job.cancel`. The keys are removed before the command runs.\n\n");
+    out.push_str("Every command except `job.*` also accepts these keys in its params. With `background` (or `async`, or `job.background`) true the daemon queues the command and answers `{job_id, state}` at once; call `job.wait` with the `job_id` when you need the result (`job.status` only for a one-off peek, `job.cancel` to stop it). The keys are removed before the command runs.\n\n");
     out.push_str("| Parameter | Type | Description |\n");
     out.push_str("| --- | --- | --- |\n");
     for row in schema_rows(&schema, 2) {

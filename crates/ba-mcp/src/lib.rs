@@ -13,7 +13,7 @@ pub mod tools;
 
 pub use client::{
     BlenderClient, ClientError, RpcClient, SessionClient, SessionClientOptions, SessionTarget,
-    resolve_session_target,
+    launch_config, resolve_session_target,
 };
 pub use image::{image_content, sniff_mime};
 pub use server::{

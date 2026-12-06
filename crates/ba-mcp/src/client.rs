@@ -334,7 +334,8 @@ impl SessionClient {
 
         // Preferred: delegate directly to the shared ba_supervisor::SessionManager.
         if !explicit_socket {
-            let mut mgr = SessionManager::new(Some(self.runtime_root.clone()), BaConfig::default());
+            let config = launch_config(self.options.respect_env, |name| std::env::var(name).ok());
+            let mut mgr = SessionManager::new(Some(self.runtime_root.clone()), config);
             if let Some(ref daemon_bin) = self.options.daemon_bin {
                 mgr.set_daemon_program(daemon_bin.clone());
             }
@@ -516,6 +517,19 @@ impl Drop for SessionClient {
     fn drop(&mut self) {
         self.close();
     }
+}
+
+/// Config for an auto-started daemon: like the ba CLI, BLENDER_AGENT_GPU and the
+/// other BLENDER_AGENT_* overrides apply when the environment is respected.
+pub fn launch_config<F>(respect_env: bool, get: F) -> BaConfig
+where
+    F: FnMut(&str) -> Option<String>,
+{
+    let mut config = BaConfig::default();
+    if respect_env {
+        let _ = config.apply_env_overrides_with(get);
+    }
+    config
 }
 
 /// Compute the runtime root exactly like ba-supervisor does.

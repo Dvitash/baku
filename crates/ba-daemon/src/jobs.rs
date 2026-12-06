@@ -596,7 +596,7 @@ impl JobQueue {
                     obj.insert("timed_out".to_string(), json!(true));
                     obj.insert(
                         "hint".to_string(),
-                        json!("Job still running; call job.wait again or poll job.status."),
+                        json!("Job still running; call job.wait again (job.status only for a one-off peek)."),
                     );
                 }
                 return Ok(view);

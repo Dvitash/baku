@@ -59,7 +59,7 @@ fn call(stream: &mut UnixStream, cmd: &str, params: Value) -> Response {
     serde_json::from_value(value).expect("response decodes")
 }
 
-fn expect_gpu_free_error(stream: &mut UnixStream, cmd: &str, params: Value) {
+fn expect_gpu_free_error(stream: &mut UnixStream, cmd: &str, params: Value) -> String {
     let response = call(stream, cmd, params.clone());
     assert!(
         !response.ok,
@@ -83,6 +83,7 @@ fn expect_gpu_free_error(stream: &mut UnixStream, cmd: &str, params: Value) {
         hint.contains("BLENDER_AGENT_GPU=1") && hint.contains("daemon restart"),
         "{cmd}: hint must say how to opt in to the GPU: {hint}"
     );
+    hint
 }
 
 fn ok(stream: &mut UnixStream, cmd: &str, params: Value) -> Value {
@@ -142,10 +143,14 @@ fn client_scenario(socket: &Path, root: &Path) {
 
     // Workbench / EEVEE need Vulkan: refused, never lazily initialised.
     for mode in ["workbench", "eevee_fast", "eevee_full"] {
-        expect_gpu_free_error(
+        let hint = expect_gpu_free_error(
             &mut stream,
             "render.preview",
             json!({"preview_mode": mode, "width": 32, "height": 18}),
+        );
+        assert!(
+            hint.starts_with("This command has no GPU-free override; render.frame"),
+            "the per-call alternative comes before the restart: {hint}"
         );
     }
     expect_gpu_free_error(
@@ -158,11 +163,27 @@ fn client_scenario(socket: &Path, root: &Path) {
         "render.configure",
         json!({"engine": "BLENDER_EEVEE"}),
     );
-    expect_gpu_free_error(
+    let hint = expect_gpu_free_error(
         &mut stream,
         "render.frame",
         json!({"out": out, "width": 32, "height": 18}),
     );
+    assert!(
+        hint.starts_with("Retry this call with {\"engine\": \"CYCLES\"}"),
+        "render.frame leads with its own GPU-free retry: {hint}"
+    );
+    // The retry the hint names renders here and leaves the scene's engine alone.
+    ok(
+        &mut stream,
+        "render.frame",
+        json!({"out": out, "width": 32, "height": 18, "samples": 1, "engine": "CYCLES"}),
+    );
+    let engine = ok(
+        &mut stream,
+        "rna.get",
+        json!({"path": "scene.render.engine"}),
+    );
+    assert_eq!(engine["value"], "BLENDER_EEVEE");
     expect_gpu_free_error(
         &mut stream,
         "render.contact_sheet",

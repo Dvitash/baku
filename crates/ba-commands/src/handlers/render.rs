@@ -129,6 +129,23 @@ pub(crate) const GPU_OPT_IN_HINT: &str = "This session runs GPU-free (gpu = fals
      restart (ba-daemon --gpu when launching the daemon directly). GPU-free sessions can still \
      render with Cycles on the CPU (engine CYCLES).";
 
+/// The GPU-free refusal of `ensure_render_device` for `cmd`, its hint led by the per-call
+/// retry that renders in this session without changing the scene's engine.
+fn with_gpu_free_retry(err: CommandError, cmd: &str) -> CommandError {
+    if err.code != ErrorCode::InvalidState || err.fix_hint.as_deref() != Some(GPU_OPT_IN_HINT) {
+        return err;
+    }
+    let retry = if cmd == "render.frame" {
+        "Retry this call with {\"engine\": \"CYCLES\"}: it renders on the CPU in this session and \
+         leaves the scene's engine as it is."
+    } else {
+        "This command has no GPU-free override; render.frame {\"frame\": <n>, \"engine\": \"CYCLES\"} \
+         renders a still on the CPU in this session and leaves the scene's engine as it is \
+         (render.configure would change it persistently)."
+    };
+    err.with_hint(format!("{retry} Or: {GPU_OPT_IN_HINT}"))
+}
+
 /// Gate in front of every `ba_render_*` / `render_result_pixels` call: a GPU-free process
 /// never opens a GPU device.
 ///
@@ -587,6 +604,80 @@ impl Drop for SceneFormatGuard<'_> {
             let _ = self.eng.rna_set_bool("scene.render.use_file_extension", v);
         }
     }
+}
+
+/// Renders one call through the `camera` param: scene.camera is set to it and camera-bound
+/// timeline markers (which switch the camera per frame at render time, see `crate::shots`)
+/// are unbound, then both are restored on drop.
+struct CameraOverride<'a> {
+    eng: &'a BlenderEngine,
+    scene_camera: Option<String>,
+    markers: Vec<(usize, String)>,
+}
+
+impl<'a> CameraOverride<'a> {
+    fn apply(eng: &'a BlenderEngine, params: &Value) -> Result<Option<Self>, CommandError> {
+        let Some(camera) = get_str(params, "camera")? else {
+            return Ok(None);
+        };
+        let hint = "Pass a camera object in 'camera' (scene.inspect lists objects), or omit it to \
+                    render through the scene camera.";
+        match super::scene::object_type(eng, camera).as_deref() {
+            Some("CAMERA") => {}
+            Some(kind) => {
+                return Err(invalid(
+                    format!("Object '{camera}' is a {kind}, not a camera"),
+                    hint,
+                ));
+            }
+            None => {
+                return Err(CommandError::new(
+                    ErrorCode::NotFound,
+                    format!("Camera '{camera}' not found"),
+                )
+                .with_hint(hint)
+                .with_details(json!({"camera": camera})));
+            }
+        }
+        let guard = Self {
+            eng,
+            scene_camera: rna_str(eng, "scene.camera"),
+            markers: crate::shots::read_markers(eng)
+                .into_iter()
+                .filter_map(|m| Some((m.index, m.camera?)))
+                .collect(),
+        };
+        for (index, _) in &guard.markers {
+            set_camera_pointer(
+                eng,
+                &format!("scene.timeline_markers[{index}].camera"),
+                None,
+            )?;
+        }
+        set_camera_pointer(eng, "scene.camera", Some(camera))?;
+        Ok(Some(guard))
+    }
+}
+
+impl Drop for CameraOverride<'_> {
+    fn drop(&mut self) {
+        for (index, camera) in &self.markers {
+            let path = format!("scene.timeline_markers[{index}].camera");
+            let _ = set_camera_pointer(self.eng, &path, Some(camera));
+        }
+        let _ = set_camera_pointer(self.eng, "scene.camera", self.scene_camera.as_deref());
+    }
+}
+
+fn set_camera_pointer(
+    eng: &BlenderEngine,
+    path: &str,
+    camera: Option<&str>,
+) -> Result<(), CommandError> {
+    let value = camera.map_or(Value::Null, |c| Value::String(c.to_string()));
+    eng.rna_set_any_json(path, &value.to_string())
+        .map(|_| ())
+        .map_err(map_err)
 }
 
 // --------------------------------------------------------------------------- //
@@ -2055,6 +2146,7 @@ pub fn handle_preview(ctx: &mut CommandContext<'_>, params: &Value) -> Result<Va
     );
     ensure_parent(&out)?;
 
+    let camera = CameraOverride::apply(eng, params)?;
     let alpha = film_transparent(eng);
     let (image, res) = render_frame_rgba(
         eng,
@@ -2068,6 +2160,7 @@ pub fn handle_preview(ctx: &mut CommandContext<'_>, params: &Value) -> Result<Va
         &ctx.state.shm_dir,
         alpha,
     )?;
+    drop(camera);
     let first_render_in_session = note_engine_render(&engine);
     let png = encode_png(&image, alpha);
     write_bytes(&out, &png)?;
@@ -2102,6 +2195,7 @@ pub fn handle_preview(ctx: &mut CommandContext<'_>, params: &Value) -> Result<Va
         "engine": engine,
         "samples": samples,
         "simplify_subdiv": if simplify >= 0 { json!(simplify) } else { Value::Null },
+        "camera": get_str(params, "camera")?,
         "stats": stats,
         "inline_thumbnail": inline_thumbnail,
         "thumbnail_base64": inline_thumbnail.get("base64").cloned().unwrap_or(Value::Null),
@@ -2177,6 +2271,7 @@ pub fn handle_frame(ctx: &mut CommandContext<'_>, params: &Value) -> Result<Valu
     )? as u32;
 
     ensure_cycles_default_device(ctx, engine)?;
+    let camera = CameraOverride::apply(eng, params)?;
     let alpha = film_transparent(eng);
     let mut warnings: Vec<String> = Vec::new();
 
@@ -2254,6 +2349,7 @@ pub fn handle_frame(ctx: &mut CommandContext<'_>, params: &Value) -> Result<Valu
         };
         (res.width, res.height, res.render_ms, bytes, stats, thumb)
     };
+    drop(camera);
     let engine_name = engine
         .map(str::to_string)
         .unwrap_or_else(|| rna_str(eng, "scene.render.engine").unwrap_or_default());
@@ -2269,6 +2365,7 @@ pub fn handle_frame(ctx: &mut CommandContext<'_>, params: &Value) -> Result<Valu
         "first_render_in_session": first_render_in_session,
         "total_ms": ms_since(started),
         "file_format": format,
+        "camera": get_str(params, "camera")?,
         "stats": stats,
         "inline_thumbnail": thumbnail,
         "thumbnail_base64": thumbnail.get("base64").cloned().unwrap_or(Value::Null),
@@ -3213,6 +3310,26 @@ fn render_chunks(
     render_result
 }
 
+/// Device a render with `engine` ran on: Cycles' compute backend (CPU in a GPU-free session or
+/// when the scene asks for the CPU), GPU for EEVEE and Workbench.
+fn render_device(eng: &BlenderEngine, engine: &str) -> String {
+    if engine != "CYCLES" {
+        return "GPU".into();
+    }
+    if !eng.gpu_enabled() || rna_str(eng, "scene.cycles.device").as_deref() == Some("CPU") {
+        return "CPU".into();
+    }
+    let chosen: Value = eng
+        .cycles_get_device()
+        .ok()
+        .and_then(|raw| serde_json::from_str(&raw).ok())
+        .unwrap_or(Value::Null);
+    match chosen["compute_device_type"].as_str() {
+        Some(device) if device != "NONE" => device.to_string(),
+        _ => "CPU".into(),
+    }
+}
+
 /// Render a frame range to `frame_####.png`, chunked through `ba_render_anim`, optional MP4.
 pub fn handle_sequence(
     ctx: &mut CommandContext<'_>,
@@ -3376,6 +3493,25 @@ pub fn handle_sequence(
         ),
     };
     let (first_frame_ms, steady_frame_ms, warmup_ms) = timing_fields(timing);
+    // The settings the frames rendered with: overrides, else the scene's own.
+    let or_scene = |value: i32, path: &str, default: i32| {
+        if value != 0 {
+            value
+        } else {
+            rna_i32(eng, path).unwrap_or(default)
+        }
+    };
+    let resolution = [
+        or_scene(width, "scene.render.resolution_x", 1920),
+        or_scene(height, "scene.render.resolution_y", 1080),
+        or_scene(percentage, "scene.render.resolution_percentage", 100),
+    ];
+    let effective_samples = match engine_name.as_str() {
+        "CYCLES" => Some(or_scene(samples, "scene.cycles.samples", 0)),
+        "BLENDER_EEVEE" => Some(or_scene(samples, "scene.eevee.taa_render_samples", 0)),
+        _ => None,
+    };
+    let device = render_device(eng, &engine_name);
 
     let mut frame_files = Vec::with_capacity(frames.len());
     let mut missing = Vec::new();
@@ -3452,6 +3588,10 @@ pub fn handle_sequence(
         "chunks": chunks,
         "chunk_size": chunk_size,
         "workers": parallel.as_ref().map_or(1, |p| p.workers),
+        "engine": engine_name,
+        "samples": effective_samples,
+        "resolution": resolution,
+        "device": device,
         "pool_warnings": pool_warnings,
         "first_frame_ms": first_frame_ms,
         "steady_frame_ms": steady_frame_ms,
@@ -3472,15 +3612,18 @@ pub fn register(reg: &mut HandlerRegistry) {
     reg.register("render.configure", handle_configure);
     reg.register("render.preview", |ctx, p| {
         run_captured(|| handle_preview(ctx, p))
+            .map_err(|e| with_gpu_free_retry(e, "render.preview"))
     });
     reg.register("render.frame", |ctx, p| {
-        run_captured(|| handle_frame(ctx, p))
+        run_captured(|| handle_frame(ctx, p)).map_err(|e| with_gpu_free_retry(e, "render.frame"))
     });
     reg.register("render.contact_sheet", |ctx, p| {
         run_captured(|| handle_contact_sheet(ctx, p))
+            .map_err(|e| with_gpu_free_retry(e, "render.contact_sheet"))
     });
     reg.register("render.sequence", |ctx, p| {
         run_captured(|| handle_sequence(ctx, p))
+            .map_err(|e| with_gpu_free_retry(e, "render.sequence"))
     });
 }
 
