@@ -240,7 +240,7 @@ pub fn handle_install(ctx: &mut CommandContext<'_>, params: &Value) -> Result<Va
         return Err(CommandError::new(
             ErrorCode::ValidationError,
             format!(
-                "'{}' is a directory; addon.install takes a .zip archive",
+                "'{}' is a directory; addon.install takes a .py file or .zip archive",
                 path
             ),
         )
@@ -253,14 +253,17 @@ pub fn handle_install(ctx: &mut CommandContext<'_>, params: &Value) -> Result<Va
             ErrorCode::NotFound,
             format!("Add-on archive '{}' does not exist", path),
         )
-        .with_hint("Use an absolute path to a local .zip file."));
+        .with_hint("Use an absolute path to a local .py or .zip file."));
     }
-    if !path.to_ascii_lowercase().ends_with(".zip") {
+    let lower = path.to_ascii_lowercase();
+    if !lower.ends_with(".zip") && !lower.ends_with(".py") {
         return Err(CommandError::new(
             ErrorCode::ValidationError,
-            format!("'{}' is not a .zip archive", path),
+            format!("'{}' is neither a .py add-on nor a .zip archive", path),
         )
-        .with_hint("Blender installs add-ons/extensions from .zip archives."));
+        .with_hint(
+            "Blender installs add-ons from a .py file and add-ons/extensions from .zip archives.",
+        ));
     }
     let enable = params
         .get("enable")
@@ -299,16 +302,23 @@ pub fn handle_install(ctx: &mut CommandContext<'_>, params: &Value) -> Result<Va
         .with_hint("Check that the zip contains a top-level add-on folder with __init__.py and valid bl_info.")
         .with_details(json!({"path": path, "reason": outcome})));
     }
-    let installed = outcome
-        .get("installed")
-        .cloned()
-        .unwrap_or_else(|| json!([]));
+    let Some(module) = outcome.get("module").and_then(Value::as_str) else {
+        return Err(CommandError::new(
+            ErrorCode::BlenderError,
+            format!("Installing '{}' added no add-on module", path),
+        )
+        .with_hint("Check that the zip contains a top-level add-on folder with __init__.py and valid bl_info, or pass overwrite=true to replace an existing installation.")
+        .with_details(json!({"path": path, "reason": outcome})));
+    };
     Ok(json!({
-        "path": path,
-        "installed": installed,
-        "addons": outcome.get("addons").cloned().unwrap_or_else(|| json!([])),
-        "enable": enable,
-        "overwrite": overwrite,
+        "module": module,
+        "name": outcome.get("label").cloned().unwrap_or(Value::Null),
+        "version": outcome.get("version").cloned().unwrap_or(Value::Null),
+        "installed": outcome.get("installed").and_then(Value::as_bool).unwrap_or(false),
+        "enabled": outcome.get("enabled").and_then(Value::as_bool).unwrap_or(false),
+        "source": "path",
+        "path": outcome.get("file").cloned().unwrap_or(Value::Null),
+        "warnings": warnings(&outcome),
     }))
 }
 
@@ -432,7 +442,7 @@ def _ba_set():
 result = _ba_set()
 "#;
 
-const ADDON_INSTALL_SHIM: &str = r#"import bpy, addon_utils
+const ADDON_INSTALL_SHIM: &str = r#"import bpy, addon_utils, os, zipfile
 
 _path = params['path']
 _enable = bool(params.get('enable', True))
@@ -451,24 +461,52 @@ def _ba_install():
         except Exception as exc2:
             _errors.append('package_install_files: ' + type(exc2).__name__ + ': ' + str(exc2))
             return {'ok': False, 'error': 'install_failed', 'message': '; '.join(_errors)}
-    _modules = list(addon_utils.modules(refresh=True))
-    _new = sorted({module.__name__ for module in _modules} - _before)
+    _modules = {module.__name__: module for module in addon_utils.modules(refresh=True)}
+    _new = sorted(set(_modules) - _before)
     if _name:
         _new = sorted(set(_new) | {_name})
+    if not _new:
+        # Reinstalled over an existing module (overwrite): name it from the file.
+        if _path.lower().endswith('.py'):
+            _candidates = {os.path.splitext(os.path.basename(_path))[0]}
+        else:
+            with zipfile.ZipFile(_path) as _zip:
+                _candidates = {entry.split('/')[0] for entry in _zip.namelist()}
+                _candidates |= {os.path.splitext(name)[0] for name in _candidates}
+        _new = sorted(_candidates & set(_modules))
+    if not _new:
+        return {'ok': True, 'module': None, 'warnings': _errors}
     if _enable:
         for _module_name in _new:
             try:
                 addon_utils.enable(_module_name, default_set=True, persistent=True)
-            except Exception:
-                pass
-    _status = []
-    for _module_name in _new:
-        try:
-            _enabled, _loaded = addon_utils.check(_module_name)
-        except Exception:
-            _enabled, _loaded = False, False
-        _status.append({'name': _module_name, 'enabled': bool(_enabled), 'loaded': bool(_loaded)})
-    return {'ok': True, 'installed': _new, 'addons': _status}
+            except Exception as exc:
+                _errors.append(_module_name + ': ' + type(exc).__name__ + ': ' + str(exc))
+    _module_name = _new[0]
+    if len(_new) > 1:
+        _errors.append('also installed: ' + ', '.join(_new[1:]))
+    _module = _modules.get(_module_name)
+    try:
+        _info = (addon_utils.module_bl_info(_module) or {}) if _module else {}
+    except Exception:
+        _info = {}
+    _version = _info.get('version')
+    if isinstance(_version, (list, tuple)):
+        _version = '.'.join(str(part) for part in _version)
+    try:
+        _enabled = bool(addon_utils.check(_module_name)[0])
+    except Exception:
+        _enabled = False
+    return {
+        'ok': True,
+        'module': _module_name,
+        'label': _info.get('name') or None,
+        'version': str(_version) if _version not in (None, '') else None,
+        'installed': _module is not None,
+        'enabled': _enabled,
+        'file': getattr(_module, '__file__', None),
+        'warnings': _errors,
+    }
 
 result = _ba_install()
 "#;

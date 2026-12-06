@@ -14,7 +14,8 @@
 //! the guide's demo scene (HeroHead, Head, CameraRig, ...) are retried on a
 //! small generated fixture, so each safe command produces at least one real
 //! result to validate. The side-effecting pool and bake commands are validated
-//! by `spec_result_schema_effects.rs` (and `spec_result_schema_gpu.rs`).
+//! by `spec_result_schema_effects.rs` (and `spec_result_schema_gpu.rs`); job.*,
+//! session.shutdown and addon.install by ba-daemon's `result_schema_socket.rs`.
 //!
 //! Each result is also wrapped as the MCP server returns it, and its
 //! `structuredContent` must validate against the tool's projected outputSchema

@@ -769,14 +769,12 @@ result = [list(sys.argv), list(sys.path)]"}),
             json!({"path": zip_path.to_str().unwrap(), "enable": true}),
         )
         .expect("addon.install");
-    assert!(
-        installed["installed"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .any(|name| name == "rs13_demo_addon"),
+    assert_eq!(
+        installed["module"], "rs13_demo_addon",
         "installed: {installed}"
     );
+    assert_eq!(installed["installed"], true, "installed: {installed}");
+    assert_eq!(installed["enabled"], true, "installed: {installed}");
 
     let listed = harness
         .call(

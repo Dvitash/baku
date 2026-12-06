@@ -59,6 +59,7 @@ version = "0.2.0"
 dependencies = [
  "ba-commands",
  "ba-imaging",
+ "ba-mcp",
  "ba-protocol",
  "ba-spec",
  "ba-supervisor",
