@@ -1,31 +1,35 @@
 //! authoring: scene authoring through the socket against the scene model (tear/PROPERTIES.md).
 //!
-//! **M-AUTH-1** after every op, scene.inspect + scene.object_inspect agree with the model
-//! (objects, types, local transforms, parents, collections, visibility, material slots,
-//! modifiers, constraints, custom props, drivers, keyframes, mesh counts). **M-AUTH-2** the
-//! independent bpy.data probe (python.exec) agrees with the model. **M-AUTH-3** an op the model
-//! knows is invalid fails with the documented code and leaves the scene unchanged (both oracles).
-//! M-ALL-1/2/3 come from the harness.
+//! **M-AUTH-1** after every op, scene.inspect + scene.object_inspect (and nodegraph.inspect for
+//! node trees) agree with the model (objects, types, local transforms, parents, collections,
+//! visibility, material slots, modifiers, constraints, custom props incl. arrays, drivers,
+//! keyframes, mesh counts, material node graphs). **M-AUTH-2** the independent bpy.data probe
+//! (python.exec) agrees with the model. **M-AUTH-3** an op the model knows is invalid fails with
+//! the documented code and leaves the scene unchanged (both oracles). M-ALL-1/2/3 come from the
+//! harness. Every check is enforced: there are no known-bug masks.
 //!
-//! The model follows the commands' documentation (ba describe). Where blender-agent is known to
-//! contradict its documentation (see ~/work/ba-tear-bugs/mbt-harness.md), the divergence is
-//! reported as a known bug (masked by default, failing under --masks run) instead of being
-//! modelled: deleting a parent moves its children, join drops source materials, scene.inspect
-//! drops array custom props, object_inspect drops empty material slots.
+//! The model follows the commands' documentation (ba describe). Values are generated on tear's
+//! tape (names, indices, tenths) so they shrink; an index picks the object at that position
+//! modulo the object count.
 //!
-//! Values are generated on tear's tape (names, indices, tenths) so they shrink; an index picks
-//! the object at that position modulo the object count.
+//! World matrices: commands that read an object's world matrix (keep_transform reparenting,
+//! parenting on create, deleting a parent, look_at) read Blender's *evaluated* matrix_world,
+//! which includes constraint effects. The model doesn't evaluate constraints, so such an op is
+//! skipped when an active constraint (unmuted, influence > 0, with a target) sits on an object
+//! whose world matrix it reads.
 //!
-//! Not modelled: object.transform look_at (aim maths), apply_transform on objects with children
-//! (the docs don't say what happens to them), delta rotation on an object whose Euler triple came
-//! from a matrix decomposition (several triples are equal, the next delta depends on which one
-//! Blender holds), mesh.from_data on a name that belongs to a non-mesh object (undocumented),
-//! applying a disabled modifier by name (undocumented), material.create's shader values (not part
-//! of the scene oracles), nodegraph.apply.
+//! Not modelled (undocumented): apply_transform on an object with children, delta rotation on an
+//! object whose Euler triple came from a matrix decomposition (several triples are equal; which
+//! one Blender holds isn't documented), mesh.from_data on a name that belongs to a non-mesh
+//! object, applying a disabled modifier by name, which modifier types curve/text objects accept
+//! (the reply decides; a refusal must leave the scene unchanged), look_at straight up/down (the
+//! up-axis fallback) or at the object's own origin, the node tree of a material made by
+//! material.create or a nodegraph patch on a new material (Blender's default nodes),
+//! material.create's shader values.
 
 use crate::harness::client::check_error;
 use crate::harness::{self, AppTest, Choice, Client, Ctx, Daemon, DaemonOpts};
-use crate::model::{self, Constraint, FCurve, MeshCounts, Modifier, Obj, Scene, Source};
+use crate::model::{self, Constraint, FCurve, Graph, MeshCounts, Modifier, Obj, Scene, Source, V3};
 use ba_protocol::ErrorCode;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -60,7 +64,19 @@ const KINDS: [&str; 9] = [
 const MOD_KINDS: [&str; 3] = ["SUBSURF", "SMOOTH", "DISPLACE"];
 const CON_KINDS: [&str; 4] = ["COPY_LOCATION", "LIMIT_LOCATION", "TRACK_TO", "COPY_SCALE"];
 const PROP_KEYS: [&str; 3] = ["p", "q", "r"];
-const TRANSFORM_FIELDS: &[&str] = &["location", "rotation_matrix", "rotation_euler", "scale"];
+/// (track_axis, up_axis) pairs look_at is driven with.
+const LOOK_AXES: [(&str, &str); 4] = [("-Z", "Y"), ("Y", "Z"), ("X", "Z"), ("-Y", "Z")];
+/// Shader nodes nodegraph.apply builds: (name, type).
+const GNODES: [(&str, &str); 3] = [
+    ("Output", "ShaderNodeOutputMaterial"),
+    ("Principled", "ShaderNodeBsdfPrincipled"),
+    ("Noise", "ShaderNodeTexNoise"),
+];
+/// Links between them: (from node, from socket identifier, to node, to socket identifier).
+const GLINKS: [(&str, &str, &str, &str); 2] = [
+    ("Principled", "BSDF", "Output", "Surface"),
+    ("Noise", "Fac", "Principled", "Roughness"),
+];
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct PropVal {
@@ -104,6 +120,11 @@ pub enum Op {
         rot: Option<[i64; 3]>,
         scale: Option<i64>,
         delta: bool,
+    },
+    LookAt {
+        obj: i64,
+        target: [i64; 3],
+        axes: i64,
     },
     Bake {
         obj: i64,
@@ -149,6 +170,12 @@ pub enum Op {
         obj: i64,
         mat: i64,
         slot: i64,
+    },
+    NodeGraph {
+        mat: String,
+        nodes: [bool; 3],
+        links: bool,
+        patch: bool,
     },
     ModAdd {
         obj: i64,
@@ -216,17 +243,9 @@ pub enum Op {
     },
 }
 
-/// A documented divergence the next comparison may show, masked as a known bug.
-struct Suspect {
-    bug: &'static str,
-    object: String,
-    fields: &'static [&'static str],
-}
-
 pub struct App {
     d: Daemon,
     c: Client,
-    suspects: Vec<Suspect>,
     planted: Option<PathBuf>,
 }
 
@@ -365,7 +384,7 @@ fn shape(i: i64) -> Shape {
         [1.0, 1.0, 0.0],
         [-1.0, 1.0, 0.0],
     ];
-    match i.rem_euclid(4) {
+    match i.rem_euclid(5) {
         0 => (quad, vec![vec![0, 1, 2, 3]], vec![]),
         1 => (quad[..3].to_vec(), vec![vec![0, 1, 2]], vec![]),
         2 => {
@@ -383,7 +402,9 @@ fn shape(i: i64) -> Shape {
                 vec![],
             )
         }
-        _ => (quad, vec![vec![0, 1, 2]], vec![[2, 3]]),
+        3 => (quad, vec![vec![0, 1, 2]], vec![[2, 3]]),
+        // Wire-only: edges and no faces.
+        _ => (quad, vec![], vec![[0, 1], [1, 2], [2, 3]]),
     }
 }
 
@@ -437,53 +458,231 @@ fn unshare(s: &mut Scene, n: &str) {
     s.objects.get_mut(n).unwrap().data = Some(id);
 }
 
-/// The known divergence a mismatch shows, if any.
-fn known(
-    app: &App,
-    src: Source,
-    m: &model::Mismatch,
-    exp: &Value,
-    obs: &Value,
-) -> Option<&'static str> {
-    // Scene-level suspects have an empty object name.
-    if let Some(s) = app
-        .suspects
+/// Copies `name`'s F-curves to every object sharing its action.
+fn share_action(s: &mut Scene, name: &str) {
+    let (act, fc) = (s.objects[name].action, s.objects[name].fcurves.clone());
+    for o in s.objects.values_mut() {
+        if act.is_some() && o.action == act {
+            o.fcurves = fc.clone();
+        }
+    }
+}
+
+/// True when `name` or one of its ancestors has a constraint that changes its evaluated world
+/// matrix (unmuted, influence > 0, and a target for the types that need one).
+fn constrained(s: &Scene, name: &str) -> bool {
+    let mut cur = Some(name.to_string());
+    while let Some(c) = cur {
+        let Some(o) = s.objects.get(&c) else {
+            return false;
+        };
+        if o.constraints.iter().any(|k| {
+            !k.mute && k.influence > 0.0 && (k.target.is_some() || !con_has_target(&k.kind))
+        }) {
+            return true;
+        }
+        cur = o.parent.clone();
+    }
+    false
+}
+
+fn cross(a: V3, b: V3) -> V3 {
+    [
+        a[1] * b[2] - a[2] * b[1],
+        a[2] * b[0] - a[0] * b[2],
+        a[0] * b[1] - a[1] * b[0],
+    ]
+}
+
+fn axis(a: &str) -> (usize, f64) {
+    let sign = if a.starts_with('-') { -1.0 } else { 1.0 };
+    let i = match a.trim_start_matches('-') {
+        "X" => 0,
+        "Y" => 1,
+        _ => 2,
+    };
+    (i, sign)
+}
+
+/// The local Euler rotation look_at gives `name` as documented: the local track axis points at
+/// the world-space target and the up axis at world +Z projected off the aim direction (the camera
+/// convention), relative to the parent's rotation. None when the case isn't modelled (target at
+/// the origin or straight above/below it).
+fn look_rotation(s: &Scene, name: &str, target: V3, track: &str, up: &str) -> Option<V3> {
+    let w = s.world(name);
+    let d = [
+        target[0] - w[0][3],
+        target[1] - w[1][3],
+        target[2] - w[2][3],
+    ];
+    let len = (d[0] * d[0] + d[1] * d[1] + d[2] * d[2]).sqrt();
+    if len < 1e-3 {
+        return None;
+    }
+    let dn = [d[0] / len, d[1] / len, d[2] / len];
+    if dn[2].abs() > 0.999 {
+        return None;
+    }
+    let up_raw = [-dn[2] * dn[0], -dn[2] * dn[1], 1.0 - dn[2] * dn[2]];
+    let ul = (up_raw[0] * up_raw[0] + up_raw[1] * up_raw[1] + up_raw[2] * up_raw[2]).sqrt();
+    let upv = [up_raw[0] / ul, up_raw[1] / ul, up_raw[2] / ul];
+    let (t, ts) = axis(track);
+    let (u, _) = axis(up);
+    let mut cols = [[0.0; 3]; 3];
+    cols[t] = [ts * dn[0], ts * dn[1], ts * dn[2]];
+    cols[u] = upv;
+    let k = 3 - t - u;
+    cols[k] = cross(cols[(k + 1) % 3], cols[(k + 2) % 3]);
+    let mut rw = [[0.0; 3]; 3];
+    for (i, row) in rw.iter_mut().enumerate() {
+        for (j, x) in row.iter_mut().enumerate() {
+            *x = cols[j][i];
+        }
+    }
+    let o = &s.objects[name];
+    let rl = match o.parent.as_deref().filter(|p| s.objects.contains_key(*p)) {
+        Some(p) => {
+            let base = model::mul(&s.world(p), &o.parent_inverse);
+            let (_, e, _) = model::decompose(&base);
+            let b = model::euler_m3(e);
+            let mut m = [[0.0; 3]; 3];
+            for (i, row) in m.iter_mut().enumerate() {
+                for (j, x) in row.iter_mut().enumerate() {
+                    *x = (0..3).map(|q| b[q][i] * rw[q][j]).sum();
+                }
+            }
+            m
+        }
+        None => rw,
+    };
+    let mut m4 = model::ident();
+    for i in 0..3 {
+        m4[i][..3].copy_from_slice(&rl[i]);
+    }
+    Some(model::decompose(&m4).1)
+}
+
+/// The node-graph request for `nodes`/`links` and the graph it leaves, given the known graph
+/// before (None: unknown). Links are requested only when both ends surely exist afterwards.
+fn graph_request(
+    before: Option<&Graph>,
+    nodes: [bool; 3],
+    links: bool,
+    patch: bool,
+) -> (Value, Value, Option<Graph>) {
+    let picked: Vec<&str> = GNODES
         .iter()
-        .find(|s| s.object.is_empty() && s.fields.contains(&m.field.as_str()))
-    {
-        return Some(s.bug);
-    }
-    let obj = m.object.as_ref()?;
-    for s in &app.suspects {
-        if &s.object == obj && s.fields.iter().any(|f| m.field == format!("objects.{f}")) {
-            return Some(s.bug);
-        }
-    }
-    if src == Source::Inspect {
-        let e = &exp["objects"][obj];
-        let o = &obs["objects"][obj];
-        if m.field == "objects.custom_props" {
-            let mut scalar = e["custom_props"].clone();
-            if let Some(map) = scalar.as_object_mut() {
-                map.retain(|_, v| !v.is_array());
-            }
-            if model::compare(&scalar, &o["custom_props"]).is_ok() {
-                return Some("inspect-drops-array-custom-props");
-            }
-        }
-        if m.field == "objects.materials" {
-            let filled: Vec<&Value> = e["materials"]
-                .as_array()
-                .into_iter()
-                .flatten()
-                .filter(|v| !v.is_null())
-                .collect();
-            if json!(filled) == o["materials"] {
-                return Some("object-inspect-drops-empty-slots");
+        .zip(nodes)
+        .filter(|(_, on)| *on)
+        .map(|((n, _), _)| *n)
+        .collect();
+    let specs: Vec<Value> = GNODES
+        .iter()
+        .zip(nodes)
+        .filter(|(_, on)| *on)
+        .map(|((n, t), _)| json!({"name": n, "type": t}))
+        .collect();
+    let mut after = match (patch, before) {
+        (false, _) => Some(Graph::default()),
+        (true, Some(b)) => Some(b.clone()),
+        (true, None) => None,
+    };
+    let exists = |n: &str, after: &Option<Graph>| {
+        picked.contains(&n) || after.as_ref().is_some_and(|g| g.nodes.contains(n))
+    };
+    let mut req_links = Vec::new();
+    if links {
+        for (fnode, fs, tnode, ts) in GLINKS {
+            if exists(fnode, &after) && exists(tnode, &after) {
+                req_links.push((format!("{fnode}.{fs}"), format!("{tnode}.{ts}")));
             }
         }
     }
-    None
+    if let Some(g) = after.as_mut() {
+        g.nodes.extend(picked.iter().map(|n| n.to_string()));
+        for (f, t) in &req_links {
+            // An input socket takes one link: a new link replaces the old one.
+            g.links.retain(|(_, to)| to != t);
+            g.links.insert((f.clone(), t.clone()));
+        }
+    }
+    let lj: Vec<Value> = req_links
+        .iter()
+        .map(|(f, t)| json!({"from": f, "to": t}))
+        .collect();
+    (json!(specs), json!(lj), after)
+}
+
+const GRAPH_PROBE: &str = r#"
+import bpy
+result = {}
+for name in params['materials']:
+    m = bpy.data.materials.get(name)
+    t = m.node_tree if m else None
+    result[name] = None if t is None else {
+        'nodes': sorted(n.name for n in t.nodes),
+        'links': sorted(f'{l.from_node.name}.{l.from_socket.identifier}->{l.to_node.name}.{l.to_socket.identifier}' for l in t.links)}
+"#;
+
+/// Compares the known node graphs: nodegraph.inspect (M-AUTH-1) and a bpy probe (M-AUTH-2).
+fn verify_graphs(app: &mut App, s: &Scene, prop: Option<&str>) -> Result<(), Failure> {
+    if s.graphs.is_empty() {
+        return Ok(());
+    }
+    let names: Vec<&String> = s.graphs.keys().collect();
+    let probe = app
+        .c
+        .call(
+            "python.exec",
+            json!({"code": GRAPH_PROBE, "params": {"materials": names}}),
+        )?
+        .expect_ok("probe")?;
+    for (name, g) in &s.graphs {
+        let ins = app.c.ok(
+            "nodegraph.inspect",
+            json!({"target_type": "material", "target": name}),
+        )?;
+        let mut nodes: Vec<&str> = ins["nodes"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(|n| n["name"].as_str())
+            .collect();
+        nodes.sort();
+        let mut links: Vec<String> = ins["links"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .map(|l| {
+                format!(
+                    "{}.{}->{}.{}",
+                    l["from_node"].as_str().unwrap_or(""),
+                    l["from_identifier"].as_str().unwrap_or(""),
+                    l["to_node"].as_str().unwrap_or(""),
+                    l["to_identifier"].as_str().unwrap_or("")
+                )
+            })
+            .collect();
+        links.sort();
+        let exp = g.view();
+        let obs = json!({"nodes": nodes, "links": links});
+        if exp != obs {
+            return Err(Failure::mismatch(
+                format!("{}@graphs", prop.unwrap_or("M-AUTH-1")),
+                json!({name: exp}),
+                json!({name: obs}),
+            ));
+        }
+        let pv = &probe["result"][name];
+        if *pv != exp {
+            return Err(Failure::mismatch(
+                format!("{}@graphs", prop.unwrap_or("M-AUTH-2")),
+                json!({name: exp}),
+                json!({name: pv}),
+            ));
+        }
+    }
+    Ok(())
 }
 
 /// Compares the model with both oracles; prop names the failure for each (M-AUTH-1 for inspect
@@ -512,14 +711,10 @@ fn verify(app: &mut App, s: &Scene, prop: Option<&str>) -> Result<(), Failure> {
         let exp = s.view(src);
         model::align_rotations(&exp, &mut obs);
         if let Err(m) = model::compare(&exp, &obs) {
-            if let Some(bug) = known(app, src, &m, &exp, &obs) {
-                return Err(Failure::known_bug(bug));
-            }
             return Err(Failure::assert(format!("{p}@{}", m.field), m.message()));
         }
     }
-    app.suspects.clear();
-    Ok(())
+    verify_graphs(app, s, prop)
 }
 
 /// Runs a call the model expects to fail (code None: any structured error) and checks M-AUTH-3.
@@ -530,14 +725,8 @@ fn expect_failure(
     params: &Value,
     code: Option<ErrorCode>,
     drop_hint: bool,
-    known_if_ok: Option<&'static str>,
 ) -> Result<Value, Failure> {
     let r = app.c.call(cmd, params.clone())?;
-    if let Some(bug) = known_if_ok
-        && r.is_ok()
-    {
-        return Err(Failure::known_bug(bug));
-    }
     if drop_hint && let Some(mut e) = r.raw.get("error").cloned() {
         if let Some(o) = e.as_object_mut() {
             o.remove("fix_hint");
@@ -578,6 +767,7 @@ impl AuthoringTest {
         let meshes = filt(&|o| o.kind == "MESH");
         let nonmesh = filt(&|o| o.kind != "MESH");
         let with_con = filt(&|o| !o.constraints.is_empty());
+        let with_mod = filt(&|o| !o.modifiers.is_empty());
         let no_slots = filt(&|o| !supports_materials(&o.kind));
         let no_fc = filt(&|o| o.fcurves.is_empty());
         let a = (!names.is_empty()).then(|| at(&names, b.a));
@@ -589,7 +779,7 @@ impl AuthoringTest {
         };
         // (cmd, params, expected code; None = some structured error, the code isn't documented)
         let (cmd, params, code): (&str, Value, Option<ErrorCode>) = match (
-            b.kind.rem_euclid(16),
+            b.kind.rem_euclid(18),
             &a,
             &bb,
         ) {
@@ -678,16 +868,30 @@ impl AuthoringTest {
                 (
                     "material.assign",
                     json!({"object": at(&no_slots, b.a), "material": m}),
-                    None,
+                    Some(ErrorCode::InvalidState),
                 )
             }
+            (16, _, _) if !with_mod.is_empty() => {
+                let o = at(&with_mod, b.a);
+                let m = s.objects[&o].modifiers[0].name.clone();
+                (
+                    "modifier.add",
+                    json!({"object": o, "type": "SMOOTH", "name": m}),
+                    Some(ErrorCode::InvalidState),
+                )
+            }
+            (17, Some(a), _) => (
+                "constraint.remove",
+                json!({"object": a, "name": gone}),
+                Some(ErrorCode::NotFound),
+            ),
             _ => (
                 "object.create",
                 json!({"type": "empty", "bogus": b.name}),
                 Some(ErrorCode::ValidationError),
             ),
         };
-        expect_failure(app, &s, cmd, &params, code, ctx.bug(BUG_HINT), None)
+        expect_failure(app, &s, cmd, &params, code, ctx.bug(BUG_HINT))
     }
 }
 
@@ -714,7 +918,6 @@ impl AppTest for AuthoringTest {
         let mut app = App {
             d,
             c,
-            suspects: Vec::new(),
             planted: None,
         };
         ctx.state = Scene::default();
@@ -746,7 +949,7 @@ impl AppTest for AuthoringTest {
                     "FromData",
                     vec![
                         ("name", g::option(name_gen())),
-                        ("shape", g::int(0, 3)),
+                        ("shape", g::int(0, 4)),
                         ("replace", g::option(idx())),
                         ("loc", tup(-30, 30)),
                     ],
@@ -763,7 +966,7 @@ impl AppTest for AuthoringTest {
                 op(
                     "Invalid",
                     vec![
-                        ("kind", g::int(0, 15)),
+                        ("kind", g::int(0, 17)),
                         ("a", idx()),
                         ("b", idx()),
                         ("name", name_gen()),
@@ -771,6 +974,22 @@ impl AppTest for AuthoringTest {
                 ),
             )
             .weight(3),
+            Choice::generated(
+                "nodegraph",
+                op(
+                    "NodeGraph",
+                    vec![
+                        ("mat", strs(&MATERIALS)),
+                        (
+                            "nodes",
+                            g::tuple([g::boolean(), g::boolean(), g::boolean()]),
+                        ),
+                        ("links", g::boolean()),
+                        ("patch", g::boolean()),
+                    ],
+                ),
+            )
+            .weight(2),
         ];
         if n == 0 {
             return c;
@@ -790,6 +1009,17 @@ impl AppTest for AuthoringTest {
                 ),
             )
             .weight(3),
+            Choice::generated(
+                "look_at",
+                op(
+                    "LookAt",
+                    vec![
+                        ("obj", idx()),
+                        ("target", tup(-50, 50)),
+                        ("axes", g::int(0, LOOK_AXES.len() as i64 - 1)),
+                    ],
+                ),
+            ),
             Choice::generated("bake", op("Bake", vec![("obj", idx())])),
             Choice::generated(
                 "rename",
@@ -1016,29 +1246,14 @@ impl AppTest for AuthoringTest {
         let s = &before;
         let names = names_of(s);
         let get = |i: i64| at(&names, i);
-        // The request, whether the model expects it to fail (Some(code), None = any code), or a
-        // reason to skip it (undocumented behaviour).
+        // The model expects the request to fail (Some(code), None = any code), or skips it
+        // (undocumented behaviour), or lets the reply decide (`either`: a refusal must leave
+        // the scene unchanged).
         let mut expect: Option<Option<ErrorCode>> = None;
         let mut skip: Option<&str> = None;
-        // Undocumented either way: the reply decides (an error must leave the scene unchanged).
         let mut either = false;
-        // A documented refusal blender-agent is known to answer with success instead.
-        let mut known_if_ok: Option<&'static str> = None;
-        // A deep duplicate shares its source's action (known bug): keys and F-modifiers on one show
-        // on objects that hold identical F-curves.
-        if let Op::Key { obj, .. } | Op::FMod { obj, .. } = &action {
-            let n = get(*obj);
-            let fc = &s.objects[&n].fcurves;
-            for (o, x) in &s.objects {
-                if *o != n && !fc.is_empty() && x.fcurves == *fc {
-                    app.suspects.push(Suspect {
-                        bug: "deep-duplicate-shares-action",
-                        object: o.clone(),
-                        fields: &["fcurves"],
-                    });
-                }
-            }
-        }
+        const WORLD: &str =
+            "the op reads an evaluated world matrix that an active constraint changes";
         let (cmd, params): (&str, Value) = match &action {
             Op::Create {
                 kind,
@@ -1058,6 +1273,9 @@ impl AppTest for AuthoringTest {
                     }
                 }
                 if let Some(i) = parent.filter(|_| !names.is_empty()) {
+                    if constrained(s, &get(i)) {
+                        skip = Some(WORLD);
+                    }
                     p["parent"] = json!(get(i));
                 }
                 if let Some(cn) = collection {
@@ -1073,8 +1291,7 @@ impl AppTest for AuthoringTest {
             } => {
                 let (v, f, e) = shape(*sh);
                 let mut p = json!({"vertices": v, "faces": f, "location": v3(*loc)});
-                let wire = !e.is_empty();
-                if wire {
+                if !e.is_empty() {
                     p["edges"] = json!(e);
                 }
                 let target = replace
@@ -1083,43 +1300,13 @@ impl AppTest for AuthoringTest {
                     .filter(|t| s.objects[t].kind == "MESH");
                 if let Some(t) = &target {
                     p["object"] = json!(t);
-                    if v3(*loc) != s.objects[t].location {
-                        app.suspects.push(Suspect {
-                            bug: "from-data-replace-moves-object",
-                            object: t.clone(),
-                            fields: &["location"],
-                        });
-                    }
                 } else {
                     let nm = name.clone().unwrap_or("Mesh".into());
-                    match s.objects.get(&nm) {
-                        Some(o) if o.kind != "MESH" => {
-                            skip =
-                                Some("mesh.from_data on a non-mesh object's name is undocumented")
-                        }
-                        Some(o) if o.location != v3(*loc) => app.suspects.push(Suspect {
-                            bug: "from-data-replace-moves-object",
-                            object: nm.clone(),
-                            fields: &["location"],
-                        }),
-                        _ => {}
+                    if s.objects.get(&nm).is_some_and(|o| o.kind != "MESH") {
+                        skip = Some("mesh.from_data on a non-mesh object's name is undocumented");
                     }
                     if name.is_some() {
                         p["name"] = json!(nm);
-                    }
-                }
-                if wire {
-                    let o = target
-                        .clone()
-                        .unwrap_or(name.clone().unwrap_or("Mesh".into()));
-                    for x in std::iter::once(o.clone())
-                        .chain(s.objects.get(&o).map(|_| s.sharers(&o)).unwrap_or_default())
-                    {
-                        app.suspects.push(Suspect {
-                            bug: "from-data-drops-wire-edges",
-                            object: x,
-                            fields: &["mesh"],
-                        });
                     }
                 }
                 ("mesh.from_data", p)
@@ -1127,19 +1314,6 @@ impl AppTest for AuthoringTest {
             Op::MatCreate { name } => ("material.create", json!({"name": name})),
             Op::Reset => ("session.reset", json!({})),
             Op::SaveOpen => {
-                let used: Vec<String> = s
-                    .objects
-                    .keys()
-                    .flat_map(|n| s.slots(n))
-                    .flatten()
-                    .collect();
-                if s.materials.iter().any(|m| !used.contains(m)) {
-                    app.suspects.push(Suspect {
-                        bug: "save-open-drops-unassigned-materials",
-                        object: String::new(),
-                        fields: &["materials"],
-                    });
-                }
                 let path = app.d.dir().join("scene.blend");
                 app.c.ok("session.save", json!({"path": path}))?;
                 ("session.open", json!({"path": path}))
@@ -1164,25 +1338,25 @@ impl AppTest for AuthoringTest {
                 }
                 ("object.transform", p)
             }
+            Op::LookAt { obj, target, axes } => {
+                let n = get(*obj);
+                let (t, u) = LOOK_AXES[axes.rem_euclid(LOOK_AXES.len() as i64) as usize];
+                if constrained(s, &n) {
+                    skip = Some(WORLD);
+                } else if look_rotation(s, &n, v3(*target), t, u).is_none() {
+                    skip = Some("look_at at the origin or straight up/down isn't modelled");
+                }
+                (
+                    "object.transform",
+                    json!({"name": n, "look_at": v3(*target), "track_axis": t, "up_axis": u}),
+                )
+            }
             Op::Bake { obj } => {
                 let n = get(*obj);
                 if s.objects[&n].kind != "MESH" {
                     expect = Some(None);
                 } else if !s.children(&n).is_empty() {
                     skip = Some("apply_transform on an object with children is undocumented");
-                } else if !s.sharers(&n).is_empty() {
-                    app.suspects.push(Suspect {
-                        bug: "apply-transform-keeps-mesh-shared",
-                        object: n.clone(),
-                        fields: &["shares_data"],
-                    });
-                    for o in s.sharers(&n) {
-                        app.suspects.push(Suspect {
-                            bug: "apply-transform-keeps-mesh-shared",
-                            object: o,
-                            fields: &["shares_data"],
-                        });
-                    }
                 }
                 (
                     "object.transform",
@@ -1203,30 +1377,10 @@ impl AppTest for AuthoringTest {
                     && s.is_ancestor(&n, p)
                 {
                     expect = Some(Some(ErrorCode::InvalidState));
-                }
-                let hidden_chain = |x: &str| {
-                    let mut cur = Some(x.to_string());
-                    while let Some(c) = cur {
-                        if s.objects[&c].hide_viewport {
-                            return true;
-                        }
-                        cur = s.objects[&c].parent.clone();
-                    }
-                    false
-                };
-                if *keep && (hidden_chain(&n) || p.as_deref().is_some_and(hidden_chain)) {
-                    app.suspects.push(Suspect {
-                        bug: "hidden-object-stale-matrix-world",
-                        object: n.clone(),
-                        fields: TRANSFORM_FIELDS,
-                    });
-                }
-                if *keep {
-                    app.suspects.push(Suspect {
-                        bug: "decompose-euler-order",
-                        object: n.clone(),
-                        fields: &["rotation_matrix", "rotation_euler"],
-                    });
+                } else if *keep
+                    && (constrained(s, &n) || p.as_deref().is_some_and(|p| constrained(s, p)))
+                {
+                    skip = Some(WORLD);
                 }
                 (
                     "object.set",
@@ -1247,39 +1401,22 @@ impl AppTest for AuthoringTest {
                 }
                 ("object.set", p)
             }
-            Op::Prop { obj, key, val } => {
-                let n = get(*obj);
-                if val.kind.rem_euclid(4) == 3 && s.objects[&n].custom_props.contains_key(key) {
-                    app.suspects.push(Suspect {
-                        bug: "custom-prop-null-does-not-delete",
-                        object: n.clone(),
-                        fields: &["custom_props", "custom_props_deep"],
-                    });
-                }
-                (
-                    "object.set",
-                    json!({"name": n, "custom_props": {key.as_str(): prop_json(val)}}),
-                )
-            }
+            Op::Prop { obj, key, val } => (
+                "object.set",
+                json!({"name": get(*obj), "custom_props": {key.as_str(): prop_json(val)}}),
+            ),
             Op::MoveCollection { obj, collection } => (
                 "object.set",
                 json!({"name": get(*obj), "collection": collection}),
             ),
             Op::Delete { objs } => {
                 let v = dedup(&names, objs);
-                for n in &v {
-                    for c in s.children(n) {
-                        if !v.contains(&c)
-                            && model::compare(&json!(s.world(&c)), &json!(s.objects[&c].basis()))
-                                .is_err()
-                        {
-                            app.suspects.push(Suspect {
-                                bug: "delete-moves-children",
-                                object: c,
-                                fields: TRANSFORM_FIELDS,
-                            });
-                        }
-                    }
+                if v.iter().any(|n| {
+                    s.children(n)
+                        .iter()
+                        .any(|c| !v.contains(c) && constrained(s, c))
+                }) {
+                    skip = Some(WORLD);
                 }
                 ("object.delete", json!({"names": v}))
             }
@@ -1291,18 +1428,6 @@ impl AppTest for AuthoringTest {
             } => {
                 let n = get(*obj);
                 let mut p = json!({"name": n, "linked": linked, "offset": v3(*offset)});
-                if !linked && !matches!(s.objects[&n].kind.as_str(), "MESH" | "EMPTY") {
-                    let copy = new_name
-                        .clone()
-                        .unwrap_or_else(|| unique(&n, &|x| s.objects.contains_key(x)));
-                    for o in [n.clone(), copy] {
-                        app.suspects.push(Suspect {
-                            bug: "deep-duplicate-shares-non-mesh-data",
-                            object: o,
-                            fields: &["shares_data"],
-                        });
-                    }
-                }
                 if let Some(nn) = new_name {
                     p["new_name"] = json!(nn);
                     if s.objects.contains_key(nn) {
@@ -1323,39 +1448,14 @@ impl AppTest for AuthoringTest {
                     || src.iter().any(|x| s.objects[x].kind != "MESH")
                 {
                     expect = Some(Some(ErrorCode::InvalidState));
-                } else {
-                    let tslots = s.slots(&t);
-                    if src.iter().any(|x| {
-                        s.slots(x)
+                } else if !keep
+                    && src.iter().any(|x| {
+                        s.children(x)
                             .iter()
-                            .flatten()
-                            .any(|m| !tslots.contains(&Some(m.clone())))
-                    }) {
-                        app.suspects.push(Suspect {
-                            bug: "join-drops-source-materials",
-                            object: t.clone(),
-                            fields: &["materials"],
-                        });
-                    }
-                    if !keep {
-                        for x in &src {
-                            for c in s.children(x) {
-                                if !src.contains(&c)
-                                    && model::compare(
-                                        &json!(s.world(&c)),
-                                        &json!(s.objects[&c].basis()),
-                                    )
-                                    .is_err()
-                                {
-                                    app.suspects.push(Suspect {
-                                        bug: "delete-moves-children",
-                                        object: c,
-                                        fields: TRANSFORM_FIELDS,
-                                    });
-                                }
-                            }
-                        }
-                    }
+                            .any(|c| !src.contains(c) && constrained(s, c))
+                    })
+                {
+                    skip = Some(WORLD);
                 }
                 (
                     "object.join",
@@ -1370,13 +1470,25 @@ impl AppTest for AuthoringTest {
                     ("material.list", json!({}))
                 } else {
                     if !supports_materials(&s.objects[&n].kind) {
-                        expect = Some(None);
+                        expect = Some(Some(ErrorCode::InvalidState));
                     }
                     (
                         "material.assign",
                         json!({"object": n, "material": mats[mat.rem_euclid(mats.len() as i64) as usize], "slot_index": slot}),
                     )
                 }
+            }
+            Op::NodeGraph {
+                mat,
+                nodes,
+                links,
+                patch,
+            } => {
+                let (specs, lj, _) = graph_request(s.graphs.get(mat), *nodes, *links, *patch);
+                (
+                    "nodegraph.apply",
+                    json!({"target_type": "material", "target": mat, "mode": if *patch { "patch" } else { "replace" }, "nodes": specs, "links": lj}),
+                )
             }
             Op::ModAdd {
                 obj,
@@ -1389,20 +1501,19 @@ impl AppTest for AuthoringTest {
                 if kind == "SUBSURF" {
                     p["props"] = json!({"levels": levels, "render_levels": levels});
                 }
-                if let Some(nm) = name {
-                    p["name"] = json!(nm);
-                    if s.objects[&n].modifiers.iter().any(|m| &m.name == nm) {
-                        expect = Some(None);
-                        known_if_ok = Some("modifier-add-duplicate-name-renamed");
-                    }
-                }
-                // "Modifiers only apply to geometry objects (mesh, curve, lattice, ...), not
-                // cameras/lights/empties."
                 match s.objects[&n].kind.as_str() {
                     "MESH" => {}
                     // Which modifier types a curve or text object takes is Blender's call.
                     "CURVE" | "FONT" => either = true,
                     _ => expect = Some(None),
+                }
+                if let Some(nm) = name {
+                    p["name"] = json!(nm);
+                    if s.objects[&n].modifiers.iter().any(|m| &m.name == nm) {
+                        // "Must be unique on the object."
+                        expect = Some(Some(ErrorCode::InvalidState));
+                        either = false;
+                    }
                 }
                 ("modifier.add", p)
             }
@@ -1447,7 +1558,7 @@ impl AppTest for AuthoringTest {
             Op::ModApply { obj, m } => {
                 let n = get(*obj);
                 let o = &s.objects[&n];
-                // Applying when no modifier is enabled has nothing to bake; the docs don't say whether
+                // Applying with nothing enabled has nothing to bake; the docs don't say whether
                 // that's an error (it is: INVALID_STATE "has no modifiers to apply").
                 if o.kind != "MESH" || !o.modifiers.iter().any(|m| m.show_viewport) {
                     expect = Some(None);
@@ -1571,36 +1682,20 @@ impl AppTest for AuthoringTest {
                 )
             }
         };
-        if let Some(why) = skip {
-            app.suspects.clear();
+        if let Some(why) = skip
+            && expect.is_none()
+        {
             return Ok(json!({"skipped": why}));
         }
         if let Some(code) = expect {
-            app.suspects.clear();
-            return expect_failure(app, &before, cmd, &params, code, false, known_if_ok);
+            return expect_failure(app, &before, cmd, &params, code, false);
         }
         let r = app.c.call(cmd, params.clone())?;
         if either && !r.is_ok() {
-            app.suspects.clear();
             verify(app, &before, Some("M-AUTH-3"))?;
             return Ok(json!({"refused": cmd, "code": r.code().map(|c| c.as_str())}));
         }
-        if cmd == "constraint.add"
-            && let Some(e) = &r.error
-            && e.message.contains(".subtarget")
-        {
-            return Err(Failure::known_bug("constraint-add-targetless-type-fails"));
-        }
         let res = r.expect_ok("M-AUTH-1")?;
-        if let Op::Create {
-            kind, name: None, ..
-        } = &action
-            && kind == "monkey"
-            && s.objects.contains_key("Monkey")
-            && res["name"] == json!("Monkey")
-        {
-            return Err(Failure::known_bug("monkey-create-reuses-existing"));
-        }
         let s = &mut ctx.state;
         match action {
             Op::Create {
@@ -1643,6 +1738,7 @@ impl AppTest for AuthoringTest {
                     .map(get)
                     .filter(|t| s.objects[t].kind == "MESH");
                 let nm = target.unwrap_or(name.unwrap_or("Mesh".into()));
+                // Replacing keeps the object's transform; location only places a new object.
                 if let Some(d) = s.objects.get(&nm).and_then(|o| o.data) {
                     s.datas.get_mut(&d).unwrap().mesh = Some(counts);
                 } else {
@@ -1653,6 +1749,9 @@ impl AppTest for AuthoringTest {
                 }
             }
             Op::MatCreate { name } => {
+                // material.create drives a Principled BSDF in the tree; what that does to a custom
+                // graph isn't documented, so the model stops tracking it.
+                s.graphs.remove(&name);
                 s.materials.insert(name);
             }
             Op::Reset => *s = Scene::default(),
@@ -1667,19 +1766,17 @@ impl AppTest for AuthoringTest {
                 let o = s.objects.get_mut(&get(obj)).unwrap();
                 let rot = rot.filter(|_| !(delta && !o.rot_exact));
                 if delta {
-                    let l = v3(loc);
-                    for (x, d) in o.location.iter_mut().zip(l) {
+                    for (x, d) in o.location.iter_mut().zip(v3(loc)) {
                         *x += d;
                     }
                     if let Some(r) = rot {
-                        let r = v3(r);
-                        for (x, d) in o.rotation.iter_mut().zip(r) {
+                        for (x, d) in o.rotation.iter_mut().zip(v3(r)) {
                             *x += d;
                         }
                     }
                     if let Some(k) = scale {
-                        for i in 0..3 {
-                            o.scale[i] *= tenth(k);
+                        for x in o.scale.iter_mut() {
+                            *x *= tenth(k);
                         }
                     }
                 } else {
@@ -1692,6 +1789,14 @@ impl AppTest for AuthoringTest {
                         o.scale = [tenth(k); 3];
                     }
                 }
+            }
+            Op::LookAt { obj, target, axes } => {
+                let n = get(obj);
+                let (t, u) = LOOK_AXES[axes.rem_euclid(LOOK_AXES.len() as i64) as usize];
+                let r = look_rotation(s, &n, v3(target), t, u).unwrap();
+                let o = s.objects.get_mut(&n).unwrap();
+                o.rotation = r;
+                o.rot_exact = false;
             }
             Op::Bake { obj } => {
                 let n = get(obj);
@@ -1772,17 +1877,23 @@ impl AppTest for AuthoringTest {
             } => {
                 let n = get(obj);
                 let nm = new_name.unwrap_or_else(|| unique(&n, &|x| s.objects.contains_key(x)));
+                // A deep copy copies the data-block of every type and the animation (its own
+                // F-curves); a linked copy shares the data-block.
+                // A linked copy shares the data-block and, like Blender's Alt+D, the action.
                 let mut o = s.objects[&n].clone();
-                if (!linked || bug_linked)
-                    && let Some(d) = o.data
-                {
-                    let copy = s.datas[&d].clone();
-                    s.next_data += 1;
-                    s.datas.insert(s.next_data, copy);
-                    o.data = Some(s.next_data);
+                if !linked || bug_linked {
+                    if let Some(d) = o.data {
+                        let copy = s.datas[&d].clone();
+                        s.next_data += 1;
+                        s.datas.insert(s.next_data, copy);
+                        o.data = Some(s.next_data);
+                    }
+                    if o.action.is_some() {
+                        s.next_data += 1;
+                        o.action = Some(s.next_data);
+                    }
                 }
-                let off = v3(offset);
-                for (x, d) in o.location.iter_mut().zip(off) {
+                for (x, d) in o.location.iter_mut().zip(v3(offset)) {
                     *x += d;
                 }
                 s.objects.insert(nm, o);
@@ -1810,6 +1921,13 @@ impl AppTest for AuthoringTest {
                 data.materials = slots;
                 if !keep {
                     s.delete(&src);
+                    for o in s.objects.values_mut() {
+                        for c in &mut o.constraints {
+                            if c.target.as_ref().is_some_and(|x| src.contains(x)) {
+                                c.target = None;
+                            }
+                        }
+                    }
                 }
             }
             Op::MatAssign { obj, mat, slot } => {
@@ -1823,6 +1941,19 @@ impl AppTest for AuthoringTest {
                     slots.push(None);
                 }
                 slots[slot] = Some(m);
+            }
+            Op::NodeGraph {
+                mat,
+                nodes,
+                links,
+                patch,
+            } => {
+                let (_, _, after) = graph_request(s.graphs.get(&mat), nodes, links, patch);
+                match after {
+                    Some(g) => s.graphs.insert(mat.clone(), g),
+                    None => s.graphs.remove(&mat),
+                };
+                s.materials.insert(mat);
             }
             Op::ModAdd {
                 obj,
@@ -1981,7 +2112,13 @@ impl AppTest for AuthoringTest {
                 frames,
                 stepped,
             } => {
-                let o = s.objects.get_mut(&get(obj)).unwrap();
+                let n = get(obj);
+                if s.objects[&n].action.is_none() {
+                    s.next_data += 1;
+                    let id = s.next_data;
+                    s.objects.get_mut(&n).unwrap().action = Some(id);
+                }
+                let o = s.objects.get_mut(&n).unwrap();
                 let i = match o
                     .fcurves
                     .iter()
@@ -1999,14 +2136,19 @@ impl AppTest for AuthoringTest {
                     }
                 };
                 o.fcurves[i].frames.extend(frames);
-                if stepped {
+                // stepped_on_2s configures the channel's STEPPED modifier, adding one only when
+                // the channel has none.
+                if stepped && !o.fcurves[i].modifiers.iter().any(|m| m == "STEPPED") {
                     o.fcurves[i].modifiers.push("STEPPED".into());
                 }
+                share_action(s, &n);
             }
             Op::FMod { obj, kind } => {
-                for f in &mut s.objects.get_mut(&get(obj)).unwrap().fcurves {
+                let n = get(obj);
+                for f in &mut s.objects.get_mut(&n).unwrap().fcurves {
                     f.modifiers.push(kind.clone());
                 }
+                share_action(s, &n);
             }
         }
         s.gc_datas();
