@@ -10,6 +10,11 @@
 #   tear/run.sh --runs 1000 > tear-long.log 2>&1 &   # the long run: in the background
 # --gpu serves the GPU group (render_gpu) and lets its daemons start with BLENDER_AGENT_GPU=1;
 # without it the host serves only GPU-free tests and every daemon it starts holds no VRAM.
+# The GPU is shared: with --gpu the whole tear run (its GPU daemons and the stock-Blender renders
+# of M-REN-5) holds a slot of the machine's GPU gate for its duration. BA_TEAR_GPU_WRAP names the
+# gate (default ~/work/gpu-slot.sh when it exists; BA_TEAR_GPU_WRAP= runs without one), and its
+# defaults GPU_SLOT_PREFIX=/tmp/tear-gpu-slot CSK_GPU_SLOTS=2 CSK_MIN_FREE_MIB=4000 can be
+# overridden from the environment.
 # --progress (always on here) prints "tear: <test>: N/total runs, F failures, Ts" to stderr once a
 # second. --time stops starting trials once the budget is spent, so a run ends inside a tool
 # timeout; one it cut short says "(time budget reached)" and hasn't run the full count.
@@ -37,5 +42,14 @@ export BA_TEAR_GPU=$gpu
 if [ "$("$CARGO_TARGET_DIR/release/ba-tear" --count)" = 0 ]; then
   echo "tear/run.sh: the host serves no model-based tests (BA_TEAR_GPU=$gpu); nothing to run" >&2
   exit 0
+fi
+if [ "$gpu" = 1 ]; then
+  wrap=${BA_TEAR_GPU_WRAP-$HOME/work/gpu-slot.sh}
+  if [ -n "$wrap" ] && [ -x "$wrap" ]; then
+    export GPU_SLOT_PREFIX=${GPU_SLOT_PREFIX:-/tmp/tear-gpu-slot}
+    export CSK_GPU_SLOTS=${CSK_GPU_SLOTS:-2}
+    export CSK_MIN_FREE_MIB=${CSK_MIN_FREE_MIB:-4000}
+    exec "$wrap" "$tear" test --host "$CARGO_TARGET_DIR/release/ba-tear" --progress ${args[@]+"${args[@]}"}
+  fi
 fi
 exec "$tear" test --host "$CARGO_TARGET_DIR/release/ba-tear" --progress ${args[@]+"${args[@]}"}
