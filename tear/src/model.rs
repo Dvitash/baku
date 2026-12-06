@@ -136,6 +136,28 @@ pub struct Constraint {
 }
 
 #[derive(Clone, Debug, Serialize, PartialEq)]
+pub struct Driver {
+    pub data_path: String,
+    pub index: i64,
+    pub expression: String,
+}
+
+impl Obj {
+    /// Adds or replaces the driver on (data_path, index), keeping the list sorted.
+    pub fn set_driver(&mut self, data_path: &str, index: i64, expression: &str) {
+        self.drivers
+            .retain(|d| !(d.data_path == data_path && d.index == index));
+        self.drivers.push(Driver {
+            data_path: data_path.into(),
+            index,
+            expression: expression.into(),
+        });
+        self.drivers
+            .sort_by(|a, b| (&a.data_path, a.index).cmp(&(&b.data_path, b.index)));
+    }
+}
+
+#[derive(Clone, Debug, Serialize, PartialEq)]
 pub struct FCurve {
     pub data_path: String,
     pub index: i64,
@@ -223,8 +245,8 @@ pub struct Obj {
     pub modifiers: Vec<Modifier>,
     pub constraints: Vec<Constraint>,
     pub custom_props: BTreeMap<String, Value>,
-    /// (data_path, index) -> expression.
-    pub drivers: BTreeMap<(String, i64), String>,
+    /// Drivers sorted by (data_path, index), one per channel.
+    pub drivers: Vec<Driver>,
     pub fcurves: Vec<FCurve>,
 }
 
@@ -245,7 +267,7 @@ impl Obj {
             modifiers: Vec::new(),
             constraints: Vec::new(),
             custom_props: BTreeMap::new(),
-            drivers: BTreeMap::new(),
+            drivers: Vec::new(),
             fcurves: Vec::new(),
         }
     }
@@ -421,7 +443,7 @@ impl Scene {
                 json!(
                     o.drivers
                         .iter()
-                        .map(|((p, i), e)| json!([p, i, e]))
+                        .map(|d| json!([d.data_path, d.index, d.expression]))
                         .collect::<Vec<_>>()
                 ),
             );

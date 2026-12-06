@@ -174,7 +174,25 @@ fn finish<T: AppTest>(t: &T, trial: &mut Trial<T>) -> Result<Value, Failure> {
 }
 
 fn to_value<R: Serialize>(r: R) -> Result<Value, Failure> {
-    serde_json::to_value(r).map_err(|e| Failure::assert("reply-json", e.to_string()))
+    let mut v =
+        serde_json::to_value(r).map_err(|e| Failure::assert("reply-json", e.to_string()))?;
+    no_negative_zero(&mut v);
+    Ok(v)
+}
+
+/// tear refuses -0.0 in frames (JSON can't carry the sign), and Blender and matrix maths produce
+/// it freely; replies and states go out with 0.0 instead.
+pub fn no_negative_zero(v: &mut Value) {
+    match v {
+        Value::Number(n)
+            if n.as_f64() == Some(0.0) && n.as_f64().is_some_and(|x| x.is_sign_negative()) =>
+        {
+            *v = json!(0.0)
+        }
+        Value::Array(a) => a.iter_mut().for_each(no_negative_zero),
+        Value::Object(o) => o.values_mut().for_each(no_negative_zero),
+        _ => {}
+    }
 }
 
 impl<T: AppTest> Host for SingleHost<T> {
@@ -300,8 +318,9 @@ impl<T: AppTest> Test for Single<T> {
     }
 
     fn reply(&self, w: &mut World<'_, Value>, _sent: &Sent, _reply: Value) -> Result<(), Failure> {
-        let state = serde_json::to_value(&w.app::<Trial<T>>(HOST).ctx.state)
+        let mut state = serde_json::to_value(&w.app::<Trial<T>>(HOST).ctx.state)
             .map_err(|e| Failure::assert("state", e.to_string()))?;
+        no_negative_zero(&mut state);
         *w.state = state;
         Ok(())
     }
