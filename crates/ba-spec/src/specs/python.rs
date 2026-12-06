@@ -40,12 +40,23 @@ fn health_diff_section(what: &str) -> Value {
         "properties": {
             "added": {"type": "integer", "minimum": 0},
             "removed": {"type": "integer", "minimum": 0},
+            "renamed": {"type": "integer", "minimum": 0, "description": "Present under a new name (same rule as snapshot.diff renamed); not counted in added or removed."},
             "changed": {"type": "integer", "minimum": 0, "description": "Present before and after with a different transform, visibility, parent, mesh size, material slots, modifier/constraint list, custom props, drivers or keyframes (objects), or node/link counts or node names (materials)."},
             "added_names": names,
             "removed_names": names,
+            "renamed_names": {
+                "type": "array",
+                "maxItems": 10,
+                "items": {
+                    "type": "object",
+                    "properties": {"before": {"type": "string"}, "after": {"type": "string"}},
+                    "required": ["before", "after"],
+                    "additionalProperties": false
+                }
+            },
             "changed_names": names
         },
-        "required": ["added", "removed", "changed"],
+        "required": ["added", "removed", "renamed", "changed"],
         "additionalProperties": false
     })
 }

@@ -209,9 +209,19 @@ fn python_results_carry_health_and_scene_validate_agrees() {
     let diff = &unchanged["health"]["diff"];
     assert_eq!(
         diff["objects"],
-        json!({"added": 0, "removed": 0, "changed": 0})
+        json!({"added": 0, "removed": 0, "renamed": 0, "changed": 0})
     );
     assert!(diff.get("counts").is_none(), "{diff}");
+
+    // A rename is reported as one, the same way snapshot.diff does.
+    let renamed = h.exec("bpy.data.objects['Key'].name = 'Fill'");
+    let diff = &renamed["health"]["diff"]["objects"];
+    assert_eq!(
+        diff,
+        &json!({"added": 0, "removed": 0, "renamed": 1, "changed": 0,
+                "renamed_names": [{"before": "Key", "after": "Fill"}]}),
+        "{renamed}"
+    );
 
     // Off per call, off by config, and the param wins over the config.
     let off = h.ok(

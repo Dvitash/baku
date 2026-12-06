@@ -7188,9 +7188,9 @@ Also accepts the [job options](#job-options) to run as a background job.
 <a id="cmd-snapshot.diff"></a>
 ### `snapshot.diff`
 
-List what changed in the live scene since a snapshot: added, removed and modified objects with before and after values. Use it to verify an edit; snapshot.restore reverts.
+List what changed in the live scene since a snapshot: added, removed, renamed and modified objects with before and after values. Use it to verify an edit; snapshot.restore reverts.
 
-**Description:** Compares the live scene against the digest stored when the snapshot was saved, without loading any file. Returns added object names (live only), removed object names (snapshot only), per-object modified fields as {before, after}, and a count of unchanged objects. Compared fields include location, rotation, scale, parent, visibility, materials, modifier list, mesh vertex/polygon counts, custom properties, drivers (expressions/validity), fcurves/keyframe digests and material node/link changes.
+**Description:** Compares the live scene against the digest stored when the snapshot was saved, without loading any file. Returns added object names (live only), removed object names (snapshot only), renamed objects as {before, after} names, per-object modified fields as {before, after}, and a count of unchanged objects. Compared fields include location, rotation, scale, parent, visibility, materials, modifier list, mesh vertex/polygon counts, custom properties, drivers (expressions/validity), fcurves/keyframe digests and material node/link changes. A rename is reported only in renamed (never as removed + added) when exactly one removed and one added object share type, object data, parent and material slots; objects without data (empties) are never paired. A renamed object's other changes appear in modified under its new name. Ambiguous pairs stay removed + added. materials uses the same shape, matching renamed materials by identical node/link counts and node digest.
 
 **When to use:** Use to verify what an edit actually changed, to report a delta to a human, or to decide whether a checkpoint is still current. Use snapshot.list to inspect metadata only; use scene.inspect to read the live scene without a baseline; use snapshot.restore when you want to revert rather than inspect.
 
@@ -7217,6 +7217,9 @@ Also accepts the [job options](#job-options) to run as a background job.
 | `branch` | null | string | Branch the snapshot belongs to. |
 | `modified` | object | Object name -> field name -> {before: snapshot value, after: live value}. |
 | `removed` | array<string> | Objects present only in the snapshot. |
+| `renamed` | array<object> | Objects present under a new name: before is the snapshot name, after the live name. |
+| `renamed[].after` | string | — |
+| `renamed[].before` | string | — |
 | `snapshot` | string | — |
 | `unchanged` | integer (min 0) | Objects whose digest is identical. |
 

@@ -1,7 +1,7 @@
 //! Rich scene-state diff engine (owned by RS-10).
 //!
 //! Compares two `ba_scene_state_digest_json` documents (before/after) and reports:
-//! added/removed objects, transform, visibility, material slot and mesh
+//! added/removed/renamed objects, transform, visibility, material slot and mesh
 //! vertex/polygon count changes, modifier/constraint list changes,
 //! per-property custom-property changes, driver expression/validity/simplicity
 //! changes, 5.x layered-action fcurve/keyframe changes (key count + curve digest),
@@ -31,6 +31,10 @@ const WHOLE_FIELDS: [&str; 12] = [
     "constraints",
 ];
 
+/// Compared only when both digests carry it: snapshots saved before the digest
+/// listed object data would otherwise report every object as modified.
+const DATA_FIELD: &str = "data";
+
 /// Material fields compared as a whole. `digest` is an FNV-1a hash over the
 /// material's node names: it changes when a node is renamed or swapped while
 /// `nodes`/`links` counts stay equal.
@@ -40,8 +44,10 @@ const MATERIAL_WHOLE_FIELDS: [&str; 3] = ["nodes", "links", "digest"];
 ///
 /// The returned object is shaped for agents (and mirrors the long-standing
 /// `snapshot.diff` contract):
-/// `{ added, removed, modified, unchanged, materials, scene?, summary }`
-/// where `modified[obj][field] = { before, after }`.
+/// `{ added, removed, renamed, modified, unchanged, materials, scene?, summary }`
+/// where `modified[obj][field] = { before, after }` and `renamed` lists
+/// `{ before, after }` names (see `match_renames`); a renamed object that also
+/// changed appears in `modified` under its new name.
 pub fn compute_digest_diff(before: &Value, after: &Value) -> Value {
     let empty = Map::new();
     let before_objects = before
@@ -56,14 +62,21 @@ pub fn compute_digest_diff(before: &Value, after: &Value) -> Value {
     let before_names: BTreeSet<&String> = before_objects.keys().collect();
     let after_names: BTreeSet<&String> = after_objects.keys().collect();
 
-    let added: Vec<String> = after_names
+    let mut added: Vec<String> = after_names
         .difference(&before_names)
         .map(|name| (*name).clone())
         .collect();
-    let removed: Vec<String> = before_names
+    let mut removed: Vec<String> = before_names
         .difference(&after_names)
         .map(|name| (*name).clone())
         .collect();
+    let renames = match_renames(
+        &mut removed,
+        &mut added,
+        before_objects,
+        after_objects,
+        same_object,
+    );
 
     let mut modified = Map::new();
     let mut unchanged: u64 = 0;
@@ -75,6 +88,12 @@ pub fn compute_digest_diff(before: &Value, after: &Value) -> Value {
             unchanged += 1;
         } else {
             modified.insert((*name).clone(), Value::Object(fields));
+        }
+    }
+    for (old_name, new_name) in &renames {
+        let fields = diff_object(&before_objects[old_name], &after_objects[new_name]);
+        if !fields.is_empty() {
+            modified.insert(new_name.clone(), Value::Object(fields));
         }
     }
 
@@ -109,12 +128,19 @@ pub fn compute_digest_diff(before: &Value, after: &Value) -> Value {
         .and_then(Value::as_array)
         .map(|a| a.len())
         .unwrap_or(0);
+    let materials_renamed = material_diff
+        .get("renamed")
+        .and_then(Value::as_array)
+        .map(|a| a.len())
+        .unwrap_or(0);
     let scene_field_changes = scene_changes.len();
     let total_changes = added.len()
         + removed.len()
+        + renames.len()
         + field_changes
         + materials_added
         + materials_removed
+        + materials_renamed
         + material_field_changes
         + scene_field_changes;
     let objects_modified = modified.len();
@@ -122,6 +148,7 @@ pub fn compute_digest_diff(before: &Value, after: &Value) -> Value {
     let mut out = Map::new();
     out.insert("added".to_string(), json!(added));
     out.insert("removed".to_string(), json!(removed));
+    out.insert("renamed".to_string(), renames_json(&renames));
     out.insert("modified".to_string(), Value::Object(modified));
     out.insert("unchanged".to_string(), json!(unchanged));
     out.insert("materials".to_string(), material_diff);
@@ -135,9 +162,11 @@ pub fn compute_digest_diff(before: &Value, after: &Value) -> Value {
             "objects_after": after_objects.len(),
             "objects_added": added.len(),
             "objects_removed": removed.len(),
+            "objects_renamed": renames.len(),
             "objects_modified": objects_modified,
             "materials_added": materials_added,
             "materials_removed": materials_removed,
+            "materials_renamed": materials_renamed,
             "materials_modified": materials_modified,
             "field_changes": field_changes,
             "material_field_changes": material_field_changes,
@@ -145,6 +174,76 @@ pub fn compute_digest_diff(before: &Value, after: &Value) -> Value {
         }),
     );
     Value::Object(out)
+}
+
+/// Pair removed and added names that are one datablock under a new name and
+/// take them out of `removed`/`added`. Digests carry no identity that
+/// survives snapshot.restore's file reload, so a pair is accepted only when
+/// `same` holds for exactly one added candidate of the removed name and for
+/// exactly one removed candidate of the added name; anything ambiguous stays
+/// removed + added.
+fn match_renames(
+    removed: &mut Vec<String>,
+    added: &mut Vec<String>,
+    before: &Map<String, Value>,
+    after: &Map<String, Value>,
+    same: fn(&Value, &Value) -> bool,
+) -> Vec<(String, String)> {
+    let candidates: Vec<Vec<usize>> = removed
+        .iter()
+        .map(|old| {
+            (0..added.len())
+                .filter(|&j| same(&before[old], &after[&added[j]]))
+                .collect()
+        })
+        .collect();
+    let mut pairs = Vec::new();
+    for (i, cands) in candidates.iter().enumerate() {
+        if let [j] = cands[..]
+            && candidates.iter().filter(|c| c.contains(&j)).count() == 1
+        {
+            pairs.push((i, j));
+        }
+    }
+    let renames: Vec<(String, String)> = pairs
+        .iter()
+        .map(|&(i, j)| (removed[i].clone(), added[j].clone()))
+        .collect();
+    removed.retain(|name| !renames.iter().any(|(old, _)| old == name));
+    added.retain(|name| !renames.iter().any(|(_, new)| new == name));
+    renames
+}
+
+fn renames_json(renames: &[(String, String)]) -> Value {
+    Value::Array(
+        renames
+            .iter()
+            .map(|(old, new)| json!({"before": old, "after": new}))
+            .collect(),
+    )
+}
+
+/// Same object under another name: the same type and object data (mesh,
+/// light, ...) with the same parent and material slots, so a rename may come
+/// with a transform or other edit. Objects without data (empties) or digests
+/// without `data` never match: a deleted empty and a freshly created one have
+/// identical digests.
+fn same_object(old: &Value, new: &Value) -> bool {
+    let data = |v: &Value| {
+        v.get(DATA_FIELD)
+            .and_then(Value::as_str)
+            .map(str::to_string)
+    };
+    matches!((data(old), data(new)), (Some(a), Some(b)) if a == b)
+        && json_equal(old.get("type"), new.get("type"))
+        && json_equal(old.get("parent"), new.get("parent"))
+        && json_equal(old.get("materials"), new.get("materials"))
+}
+
+/// Same material under another name: materials carry no data link, so every
+/// digest field must match.
+fn same_material(old: &Value, new: &Value) -> bool {
+    values_equal(old, new)
 }
 
 fn diff_object(old: &Value, new: &Value) -> Map<String, Value> {
@@ -159,6 +258,12 @@ fn diff_object(old: &Value, new: &Value) -> Map<String, Value> {
                 json!({"before": a.cloned().unwrap_or(Value::Null), "after": b.cloned().unwrap_or(Value::Null)}),
             );
         }
+    }
+
+    if let (Some(a), Some(b)) = (old.get(DATA_FIELD), new.get(DATA_FIELD))
+        && !values_equal(a, b)
+    {
+        fields.insert(DATA_FIELD.to_string(), json!({"before": a, "after": b}));
     }
 
     diff_custom_props(old, new, &mut fields);
@@ -179,7 +284,7 @@ fn diff_object(old: &Value, new: &Value) -> Map<String, Value> {
     let known: BTreeSet<&str> = WHOLE_FIELDS
         .iter()
         .copied()
-        .chain(["custom_props", "drivers", "fcurves"])
+        .chain([DATA_FIELD, "custom_props", "drivers", "fcurves"])
         .collect();
     let mut extra_fields: BTreeSet<&String> = old
         .as_object()
@@ -284,14 +389,21 @@ fn diff_materials(before: &Value, after: &Value) -> Value {
 
     let before_names: BTreeSet<&String> = before_mats.keys().collect();
     let after_names: BTreeSet<&String> = after_mats.keys().collect();
-    let added: Vec<String> = after_names
+    let mut added: Vec<String> = after_names
         .difference(&before_names)
         .map(|name| (*name).clone())
         .collect();
-    let removed: Vec<String> = before_names
+    let mut removed: Vec<String> = before_names
         .difference(&after_names)
         .map(|name| (*name).clone())
         .collect();
+    let renames = match_renames(
+        &mut removed,
+        &mut added,
+        before_mats,
+        after_mats,
+        same_material,
+    );
 
     let mut modified = Map::new();
     let mut unchanged: u64 = 0;
@@ -345,6 +457,7 @@ fn diff_materials(before: &Value, after: &Value) -> Value {
     json!({
         "added": added,
         "removed": removed,
+        "renamed": renames_json(&renames),
         "modified": modified,
         "unchanged": unchanged,
     })
@@ -472,6 +585,138 @@ mod tests {
         assert_eq!(diff["summary"]["field_changes"], 4);
         assert_eq!(diff["summary"]["total_changes"], 4);
         assert_eq!(compute_digest_diff(&before, &before)["unchanged"], 1);
+    }
+
+    fn mesh(data: &str, x: f64) -> Value {
+        json!({"type": "MESH", "data": data, "location": [x, 0, 0], "parent": null,
+               "materials": ["Wood"], "modifiers": [], "custom_props": {}})
+    }
+
+    #[test]
+    fn rename_is_reported_once() {
+        let before = json!({"objects": {"Box": mesh("Cube", 0.0)}});
+        let after = json!({"objects": {"Crate": mesh("Cube", 0.0)}});
+        let diff = compute_digest_diff(&before, &after);
+        assert_eq!(
+            diff["renamed"],
+            json!([{"before": "Box", "after": "Crate"}])
+        );
+        assert_eq!(diff["added"], json!([]));
+        assert_eq!(diff["removed"], json!([]));
+        assert_eq!(diff["modified"], json!({}));
+        assert_eq!(diff["summary"]["objects_renamed"], 1);
+        assert_eq!(diff["summary"]["total_changes"], 1);
+    }
+
+    #[test]
+    fn rename_with_move_reports_fields_under_new_name() {
+        let before = json!({"objects": {"Box": mesh("Cube", 0.0)}});
+        let after = json!({"objects": {"Crate": mesh("Cube", 2.0)}});
+        let diff = compute_digest_diff(&before, &after);
+        assert_eq!(
+            diff["renamed"],
+            json!([{"before": "Box", "after": "Crate"}])
+        );
+        assert_eq!(
+            diff["modified"]["Crate"]["location"],
+            json!({"before": [0.0, 0, 0], "after": [2.0, 0, 0]})
+        );
+        assert_eq!(diff["summary"]["total_changes"], 2);
+    }
+
+    #[test]
+    fn ambiguous_renames_stay_removed_and_added() {
+        // Two linked duplicates, both renamed: no way to pair them.
+        let before = json!({"objects": {"A": mesh("Cube", 0.0), "B": mesh("Cube", 0.0)}});
+        let after = json!({"objects": {"C": mesh("Cube", 0.0), "D": mesh("Cube", 0.0)}});
+        let diff = compute_digest_diff(&before, &after);
+        assert_eq!(diff["renamed"], json!([]));
+        assert_eq!(diff["removed"], json!(["A", "B"]));
+        assert_eq!(diff["added"], json!(["C", "D"]));
+
+        // Empties carry no data: a deleted and a fresh one look the same.
+        let empty = json!({"type": "EMPTY", "data": null, "location": [0, 0, 0]});
+        let diff = compute_digest_diff(
+            &json!({"objects": {"Beta": empty}}),
+            &json!({"objects": {"Gamma": empty}}),
+        );
+        assert_eq!(diff["renamed"], json!([]));
+        assert_eq!(diff["removed"], json!(["Beta"]));
+
+        // Two linked duplicates (one mesh), one renamed: the twin keeps its name,
+        // so the remaining pair is unambiguous.
+        let before = json!({"objects": {"A": mesh("Cube", 0.0), "B": mesh("Cube", 0.0)}});
+        let after = json!({"objects": {"A": mesh("Cube", 0.0), "C": mesh("Cube", 0.0)}});
+        let diff = compute_digest_diff(&before, &after);
+        assert_eq!(diff["renamed"], json!([{"before": "B", "after": "C"}]));
+        assert_eq!(diff["unchanged"], 1);
+    }
+
+    #[test]
+    fn delete_and_create_is_not_a_rename() {
+        // A new primitive gets its own mesh datablock.
+        let before = json!({"objects": {"Box": mesh("Cube", 0.0)}});
+        let after = json!({"objects": {"Crate": mesh("Cube.001", 0.0)}});
+        let diff = compute_digest_diff(&before, &after);
+        assert_eq!(diff["renamed"], json!([]));
+        assert_eq!(diff["removed"], json!(["Box"]));
+        assert_eq!(diff["added"], json!(["Crate"]));
+
+        // Without data in the digest (older snapshots) nothing pairs.
+        let mut old = mesh("Cube", 0.0);
+        old.as_object_mut().unwrap().remove("data");
+        let diff = compute_digest_diff(
+            &json!({"objects": {"Box": old}}),
+            &json!({"objects": {"Crate": mesh("Cube", 0.0)}}),
+        );
+        assert_eq!(diff["renamed"], json!([]));
+        assert_eq!(diff["added"], json!(["Crate"]));
+    }
+
+    #[test]
+    fn data_only_compared_when_both_digests_have_it() {
+        let mut old = mesh("Cube", 0.0);
+        old.as_object_mut().unwrap().remove("data");
+        let diff = compute_digest_diff(
+            &json!({"objects": {"Box": old}}),
+            &json!({"objects": {"Box": mesh("Cube", 0.0)}}),
+        );
+        assert_eq!(diff["unchanged"], 1);
+        let diff = compute_digest_diff(
+            &json!({"objects": {"Box": mesh("Cube", 0.0)}}),
+            &json!({"objects": {"Box": mesh("Sphere", 0.0)}}),
+        );
+        assert_eq!(
+            diff["modified"]["Box"]["data"],
+            json!({"before": "Cube", "after": "Sphere"})
+        );
+    }
+
+    #[test]
+    fn material_rename_is_reported_once() {
+        let before = scene_with_ash(3, 2, 9);
+        let mut after = scene_with_ash(3, 2, 9);
+        let mat = after["materials"]
+            .as_object_mut()
+            .unwrap()
+            .remove("ash")
+            .unwrap();
+        after["materials"]["soot"] = mat;
+        let diff = compute_digest_diff(&before, &after);
+        assert_eq!(
+            diff["materials"]["renamed"],
+            json!([{"before": "ash", "after": "soot"}])
+        );
+        assert_eq!(diff["materials"]["added"], json!([]));
+        assert_eq!(diff["materials"]["removed"], json!([]));
+        assert_eq!(diff["summary"]["materials_renamed"], 1);
+
+        // A different node graph under the new name is a new material.
+        let mut after = scene_with_ash(3, 2, 9);
+        after["materials"] = json!({"soot": {"nodes": 3, "links": 2, "digest": 10}});
+        let diff = compute_digest_diff(&before, &after);
+        assert_eq!(diff["materials"]["renamed"], json!([]));
+        assert_eq!(diff["materials"]["added"], json!(["soot"]));
     }
 
     #[test]

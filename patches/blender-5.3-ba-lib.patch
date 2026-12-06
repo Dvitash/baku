@@ -752,10 +752,10 @@ index 75b66379..ac47a192 100644
          TARGETS blender_cpu_check
 diff --git a/source/creator/ba_shim.cc b/source/creator/ba_shim.cc
 new file mode 100644
-index 00000000..de51f411
+index 00000000..cae5d53c
 --- /dev/null
 +++ b/source/creator/ba_shim.cc
-@@ -0,0 +1,2892 @@
+@@ -0,0 +1,2894 @@
 +/* SPDX-FileCopyrightText: 2026 blender-agent contributors
 + * SPDX-License-Identifier: GPL-3.0-or-later
 + */
@@ -3013,6 +3013,8 @@ index 00000000..de51f411
 +    first_obj = false;
 +    ss << json_escape(ob->id.name + 2) << ":{"
 +       << "\"type\":" << json_escape(object_type_name(ob->type)) << ","
++       << "\"data\":"
++       << (ob->data ? json_escape(static_cast<const ID *>(ob->data)->name + 2) : "null") << ","
 +       << "\"location\":[" << ob->loc[0] << "," << ob->loc[1] << "," << ob->loc[2] << "],"
 +       << "\"rotation_euler\":[" << ob->rot[0] << "," << ob->rot[1] << "," << ob->rot[2] << "],"
 +       << "\"scale\":[" << ob->scale[0] << "," << ob->scale[1] << "," << ob->scale[2] << "],"

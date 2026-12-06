@@ -329,7 +329,7 @@ crashes while the daemon lives; they are not a substitute for `session.save`.
 | Restore a named state | `snapshot.restore` with `{"name": "before-rig"}` | See `snapshot.list` for names. |
 | List history | `snapshot.list` | Current branch, current snapshot, branches, metadata. |
 | Branch an experiment | `snapshot.branch` | `action: "create"`, `"switch"` or `"delete"`. |
-| Compare live scene to a snapshot | `snapshot.diff` | Added/removed objects, transforms, custom props, drivers, layered fcurves/keyframes and materials. |
+| Compare live scene to a snapshot | `snapshot.diff` | Added/removed/renamed objects, transforms, custom props, drivers, layered fcurves/keyframes and materials. |
 
 `snapshot.diff` is a pure-Rust comparison of two rich scene digests and runs in a few
 milliseconds. Read it after an edit instead of re-inspecting the whole scene.

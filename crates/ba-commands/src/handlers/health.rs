@@ -140,17 +140,31 @@ fn cap_names(names: impl IntoIterator<Item = String>) -> Vec<String> {
     names.into_iter().take(HEALTH_LIST_CAP as usize).collect()
 }
 
-fn compact_section(added: &[Value], removed: &[Value], changed: Vec<String>) -> Value {
+fn compact_section(
+    added: &[Value],
+    removed: &[Value],
+    renamed: &[Value],
+    changed: Vec<String>,
+) -> Value {
     let names = |v: &[Value]| cap_names(v.iter().filter_map(|x| x.as_str().map(String::from)));
     let mut out = Map::new();
     out.insert("added".into(), json!(added.len()));
     out.insert("removed".into(), json!(removed.len()));
+    out.insert("renamed".into(), json!(renamed.len()));
     out.insert("changed".into(), json!(changed.len()));
     if !added.is_empty() {
         out.insert("added_names".into(), json!(names(added)));
     }
     if !removed.is_empty() {
         out.insert("removed_names".into(), json!(names(removed)));
+    }
+    if !renamed.is_empty() {
+        let pairs: Vec<Value> = renamed
+            .iter()
+            .take(HEALTH_LIST_CAP as usize)
+            .cloned()
+            .collect();
+        out.insert("renamed_names".into(), json!(pairs));
     }
     if !changed.is_empty() {
         out.insert("changed_names".into(), json!(cap_names(changed)));
@@ -173,6 +187,7 @@ fn compact_diff(full: &Value) -> Map<String, Value> {
         compact_section(
             &arr(full.get("added")),
             &arr(full.get("removed")),
+            &arr(full.get("renamed")),
             keys(full.get("modified")),
         ),
     );
@@ -181,6 +196,7 @@ fn compact_diff(full: &Value) -> Map<String, Value> {
         compact_section(
             &arr(materials.and_then(|m| m.get("added"))),
             &arr(materials.and_then(|m| m.get("removed"))),
+            &arr(materials.and_then(|m| m.get("renamed"))),
             keys(materials.and_then(|m| m.get("modified"))),
         ),
     );
@@ -238,5 +254,27 @@ mod tests {
         assert_eq!(d["objects"]["changed_names"], json!(["Cube"]));
         assert!(d["objects"].get("removed_names").is_none());
         assert_eq!(d["materials"]["added"], 1);
+        assert_eq!(d["objects"]["renamed"], 0);
+        assert!(d["objects"].get("renamed_names").is_none());
+    }
+
+    #[test]
+    fn compact_diff_reports_renames_like_snapshot_diff() {
+        let obj = json!({"type": "MESH", "data": "Cube", "location": [0, 0, 0], "materials": []});
+        let full = compute_digest_diff(
+            &json!({"objects": {"Box": obj}, "materials": {"ash": {"nodes": 1}}}),
+            &json!({"objects": {"Crate": obj}, "materials": {"soot": {"nodes": 1}}}),
+        );
+        let d = Value::Object(compact_diff(&full));
+        let pair = json!({"before": "Box", "after": "Crate"});
+        assert_eq!(full["renamed"], json!([pair]));
+        assert_eq!(d["objects"]["renamed"], 1);
+        assert_eq!(d["objects"]["renamed_names"], json!([pair]));
+        assert_eq!(d["objects"]["added"], 0);
+        assert_eq!(d["objects"]["removed"], 0);
+        assert_eq!(
+            d["materials"]["renamed_names"],
+            json!([{"before": "ash", "after": "soot"}])
+        );
     }
 }

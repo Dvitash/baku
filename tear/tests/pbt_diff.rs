@@ -3,7 +3,7 @@
 //!
 //! The documents here are shaped exactly like the ones the C producer
 //! ba_scene_state_digest_json writes: scene_name, frame_range, objects and
-//! materials; every object carries type, location/rotation_euler/scale,
+//! materials; every object carries type, object data, location/rotation_euler/scale,
 //! parent, modifiers, constraints, material slots, custom props, drivers and
 //! fcurves; every material carries nodes, links and digest. A generator covers
 //! all of it, and a second generator edits exactly one field of one object,
@@ -36,6 +36,8 @@ const OBJECT_NAMES: [&str; 9] = [
     "Gamma",
 ];
 const MATERIAL_NAMES: [&str; 5] = ["ash", "steel", "matte", "skin", "glossy"];
+/// Few object data names, so independent documents share data and renames occur.
+const DATA_NAMES: [&str; 3] = ["Cube", "Mesh", "Light"];
 const MODIFIER_NAMES: [&str; 5] = ["Subdivision", "Bevel", "Armature", "Displace", "Solidify"];
 const CONSTRAINT_NAMES: [&str; 4] = ["Copy Location", "Track To", "Limit Rotation", "Child Of"];
 const PROP_NAMES: [&str; 6] = ["jaw_open", "blink", "count", "tag", "twist", "glow"];
@@ -202,9 +204,22 @@ fn fcurves_gen() -> Gen<Value> {
     r#gen::vec(fcurve_gen(), 0..=3).map(dedupe_curves)
 }
 
+fn data_gen() -> Gen<Value> {
+    r#gen::frequency([
+        (3, r#gen::constant_from(DATA_NAMES).map(|name| json!(name))),
+        (1, r#gen::constant(Value::Null)),
+    ])
+}
+
 fn object_gen() -> Gen<Value> {
     r#gen::tuple((
-        r#gen::tuple((object_type_gen(), vec3_gen(), vec3_gen(), vec3_gen())),
+        r#gen::tuple((
+            object_type_gen(),
+            data_gen(),
+            vec3_gen(),
+            vec3_gen(),
+            vec3_gen(),
+        )),
         r#gen::tuple((
             parent_gen(),
             name_list_gen(&MODIFIER_NAMES, 3),
@@ -215,12 +230,13 @@ fn object_gen() -> Gen<Value> {
     ))
     .map(
         |(
-            (ty, location, rotation_euler, scale),
+            (ty, data, location, rotation_euler, scale),
             (parent, modifiers, constraints, materials),
             (custom_props, drivers, fcurves),
         )| {
             let mut object = Map::new();
             object.insert("type".to_string(), Value::String(ty));
+            object.insert("data".to_string(), data);
             object.insert("location".to_string(), location);
             object.insert("rotation_euler".to_string(), rotation_euler);
             object.insert("scale".to_string(), scale);
@@ -1428,11 +1444,81 @@ fn edit_gen(before: &Value) -> Gen<Edit> {
 // Assertions
 // ---------------------------------------------------------------------------
 
+/// Renames the diff must report: a before-only and an after-only name pair up
+/// when each is the other's single candidate under `same`.
+fn expected_renames(
+    before: &Map<String, Value>,
+    after: &Map<String, Value>,
+    same: fn(&Value, &Value) -> bool,
+) -> BTreeSet<(String, String)> {
+    let gone: Vec<&String> = before.keys().filter(|n| !after.contains_key(*n)).collect();
+    let new: Vec<&String> = after.keys().filter(|n| !before.contains_key(*n)).collect();
+    let mut pairs = BTreeSet::new();
+    for old in &gone {
+        let matches: Vec<&&String> = new
+            .iter()
+            .filter(|n| same(&before[*old], &after[**n]))
+            .collect();
+        if let [only] = matches[..] {
+            let claims = gone
+                .iter()
+                .filter(|o| same(&before[**o], &after[*only]))
+                .count();
+            if claims == 1 {
+                pairs.insert(((*old).clone(), (*only).clone()));
+            }
+        }
+    }
+    pairs
+}
+
+/// Objects are the same datablock when they share non-null data, type, parent
+/// and material slots.
+fn same_object(old: &Value, new: &Value) -> bool {
+    old["data"].is_string()
+        && old["data"] == new["data"]
+        && old["type"] == new["type"]
+        && old["parent"] == new["parent"]
+        && old["materials"] == new["materials"]
+}
+
+/// Materials are the same datablock only when identical.
+fn same_material(old: &Value, new: &Value) -> bool {
+    old == new
+}
+
+fn rename_set(value: &Value) -> BTreeSet<(String, String)> {
+    value
+        .as_array()
+        .expect("renamed is an array")
+        .iter()
+        .map(|pair| {
+            (
+                pair["before"].as_str().expect("before name").to_string(),
+                pair["after"].as_str().expect("after name").to_string(),
+            )
+        })
+        .collect()
+}
+
 fn check_summary(diff: &Value, before: &Value, after: &Value) {
     let before_objects = objects(before);
     let after_objects = objects(after);
     let before_materials = materials(before);
     let after_materials = materials(after);
+
+    let renamed = rename_set(&diff["renamed"]);
+    assert_eq!(
+        renamed,
+        expected_renames(before_objects, after_objects, same_object),
+        "renamed objects disagree with the documents; diff={diff}"
+    );
+    let materials_renamed = rename_set(&diff["materials"]["renamed"]);
+    assert_eq!(
+        materials_renamed,
+        expected_renames(before_materials, after_materials, same_material),
+        "renamed materials disagree with the documents; diff={diff}"
+    );
 
     let added: BTreeSet<&str> = diff["added"]
         .as_array()
@@ -1449,11 +1535,13 @@ fn check_summary(diff: &Value, before: &Value, after: &Value) {
     let expected_added: BTreeSet<&str> = after_objects
         .keys()
         .filter(|name| !before_objects.contains_key(*name))
+        .filter(|name| !renamed.iter().any(|(_, new)| new == *name))
         .map(String::as_str)
         .collect();
     let expected_removed: BTreeSet<&str> = before_objects
         .keys()
         .filter(|name| !after_objects.contains_key(*name))
+        .filter(|name| !renamed.iter().any(|(old, _)| old == *name))
         .map(String::as_str)
         .collect();
     assert_eq!(
@@ -1468,14 +1556,20 @@ fn check_summary(diff: &Value, before: &Value, after: &Value) {
     let modified = diff["modified"].as_object().expect("modified is an object");
     for name in modified.keys() {
         assert!(
-            before_objects.contains_key(name) && after_objects.contains_key(name),
-            "modified object {name} is not present in both documents; diff={diff}"
+            (before_objects.contains_key(name) && after_objects.contains_key(name))
+                || renamed.iter().any(|(_, new)| new == name),
+            "modified object {name} is neither present in both documents nor renamed; diff={diff}"
         );
     }
+    let renamed_modified = renamed
+        .iter()
+        .filter(|(_, new)| modified.contains_key(new))
+        .count();
     let unchanged = before_objects
         .keys()
         .filter(|name| after_objects.contains_key(*name) && !modified.contains_key(*name))
         .count();
+    assert!(renamed_modified <= modified.len());
     assert_eq!(
         diff["unchanged"].as_u64().expect("unchanged count") as usize,
         unchanged,
@@ -1505,11 +1599,13 @@ fn check_summary(diff: &Value, before: &Value, after: &Value) {
     let expected_materials_added: BTreeSet<&str> = after_materials
         .keys()
         .filter(|name| !before_materials.contains_key(*name))
+        .filter(|name| !materials_renamed.iter().any(|(_, new)| new == *name))
         .map(String::as_str)
         .collect();
     let expected_materials_removed: BTreeSet<&str> = before_materials
         .keys()
         .filter(|name| !after_materials.contains_key(*name))
+        .filter(|name| !materials_renamed.iter().any(|(old, _)| old == *name))
         .map(String::as_str)
         .collect();
     assert_eq!(
@@ -1558,17 +1654,21 @@ fn check_summary(diff: &Value, before: &Value, after: &Value) {
         "objects_after": after_objects.len(),
         "objects_added": added.len(),
         "objects_removed": removed.len(),
+        "objects_renamed": renamed.len(),
         "objects_modified": modified.len(),
         "materials_added": materials_added.len(),
         "materials_removed": materials_removed.len(),
+        "materials_renamed": materials_renamed.len(),
         "materials_modified": materials_modified.len(),
         "field_changes": field_changes,
         "material_field_changes": material_field_changes,
         "total_changes": added.len()
             + removed.len()
+            + renamed.len()
             + field_changes
             + materials_added.len()
             + materials_removed.len()
+            + materials_renamed.len()
             + material_field_changes
             + scene_field_changes,
     });
@@ -1891,13 +1991,35 @@ fn check_inverse(before: &Value, after: &Value) {
         "removed must be the inverse added; forward={forward} backward={backward}"
     );
     assert_eq!(forward["unchanged"], backward["unchanged"]);
+    let forward_renamed = rename_set(&forward["renamed"]);
+    let swapped: BTreeSet<(String, String)> = rename_set(&backward["renamed"])
+        .into_iter()
+        .map(|(old, new)| (new, old))
+        .collect();
+    assert_eq!(
+        forward_renamed, swapped,
+        "renamed must be the inverse renamed; forward={forward} backward={backward}"
+    );
+    assert_eq!(
+        rename_set(&forward["materials"]["renamed"]),
+        rename_set(&backward["materials"]["renamed"])
+            .into_iter()
+            .map(|(old, new)| (new, old))
+            .collect(),
+        "material renamed must be the inverse renamed; forward={forward} backward={backward}"
+    );
 
     let forward_modified = forward["modified"].as_object().expect("modified");
     let backward_modified = backward["modified"].as_object().expect("modified");
     assert_eq!(forward_modified.len(), backward_modified.len());
     for (object, fields) in forward_modified {
+        // A renamed object is listed under its live name in each direction.
+        let reverse_name = forward_renamed
+            .iter()
+            .find(|(_, new)| new == object)
+            .map_or(object, |(old, _)| old);
         let reverse_fields = backward_modified
-            .get(object)
+            .get(reverse_name)
             .and_then(Value::as_object)
             .unwrap_or_else(|| {
                 panic!(
@@ -2023,6 +2145,8 @@ fn check_inverse(before: &Value, after: &Value) {
         backward_summary["materials_added"]
     );
     for key in [
+        "objects_renamed",
+        "materials_renamed",
         "objects_modified",
         "materials_modified",
         "field_changes",
