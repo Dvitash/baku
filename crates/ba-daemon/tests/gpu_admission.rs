@@ -2,7 +2,8 @@
 //! (config gpu_slots = 1, gpu_slots_for_cpu_renders so their Cycles CPU renders take slots like
 //! GPU renders do). A render queues while another process holds the slot, reports gpu_wait_ms,
 //! a queued background render is cancellable with job.cancel, a synchronous one gives up at
-//! config.default_timeout_ms, and the slot is free again as soon as a render returns.
+//! config.gpu_wait_timeout_ms (or a shorter default_timeout_ms) with GPU_BUSY details while
+//! session.ping still answers, and the slot is free again as soon as a render returns.
 
 use ba_spec::SpecRegistry;
 use ba_supervisor::gpu_slot;
@@ -202,6 +203,55 @@ fn two_daemons_share_one_gpu_slot() {
         "config.set",
         json!({"values": {"default_timeout_ms": 600000}, "persist": false}),
     );
+
+    // config.gpu_wait_timeout_ms bounds the wait well below default_timeout_ms; the session
+    // still answers session.ping on the control plane meanwhile.
+    call(
+        &b,
+        "config.set",
+        json!({"values": {"gpu_wait_timeout_ms": 1500}, "persist": false}),
+    );
+    let pinger = {
+        let b = b.clone();
+        std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(500));
+            let started = Instant::now();
+            b.call("session.ping", json!({}))
+                .expect("ping during the wait");
+            started.elapsed()
+        })
+    };
+    let started = Instant::now();
+    let error = remote_error(b.call("render.frame", json!({"out": out("busy.png")})));
+    let waited = started.elapsed();
+    assert_eq!(
+        error.code,
+        ba_supervisor::ba_protocol::ErrorCode::Timeout,
+        "{error:?}"
+    );
+    assert!(error.message.starts_with("GPU busy"), "{}", error.message);
+    assert!(
+        error.message.contains("gpu_wait_timeout_ms"),
+        "{}",
+        error.message
+    );
+    let details = error.details.clone().expect("details");
+    assert_eq!(details["reason"], "GPU_BUSY", "{details}");
+    assert_eq!(details["slots_taken"], 1, "{details}");
+    assert!(
+        error
+            .fix_hint
+            .as_deref()
+            .unwrap_or("")
+            .contains("background: true"),
+        "{error:?}"
+    );
+    assert!(
+        waited >= Duration::from_millis(1490) && waited < Duration::from_secs(30),
+        "{waited:?}"
+    );
+    let ping = pinger.join().unwrap();
+    assert!(ping < Duration::from_millis(500), "ping waited {ping:?}");
     drop(held);
 
     // Two daemons: a's slow sequence holds the slot; b's render queues until a's is done.

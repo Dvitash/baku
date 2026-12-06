@@ -358,10 +358,16 @@ fn handle_scale(ctx: &mut CommandContext<'_>, params: &Value) -> Result<Value, C
     }
     let outcome = scale_pool(ctx, size as usize, ScaleMode::Exact, VramProbe::default())?;
     ctx.config.pool_size = outcome.size;
-    let (persisted, path, persist_error) = match crate::handlers::config::persist_config(ctx.config)
-    {
-        Ok((path, _bytes)) => (true, Some(path), None),
-        Err(err) => (false, None, Some(err)),
+    // pool_size is informational (nothing spawns workers from it), so the config file is only
+    // written on request.
+    let persist = params.get("persist").and_then(Value::as_bool) == Some(true);
+    let (persisted, path, persist_error) = if !persist {
+        (false, None, None)
+    } else {
+        match crate::handlers::config::persist_config(ctx.config) {
+            Ok((path, _bytes)) => (true, Some(path), None),
+            Err(err) => (false, None, Some(err)),
+        }
     };
     let status = status_result(ctx.config, &ctx.state.session_id);
     Ok(json!({

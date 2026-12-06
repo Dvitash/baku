@@ -18,8 +18,10 @@
 //! does not inherit the variable, so its later unwrapped calls queue for slots as usual.
 //!
 //! Waiting honours job.cancel (background jobs), daemon shutdown ([`interrupt_waits`]) and, for
-//! synchronous requests, config.default_timeout_ms. Results of commands that took a slot get
-//! `gpu_wait_ms` and a `gpu_slot` object.
+//! synchronous requests, config.gpu_wait_timeout_ms (capped by default_timeout_ms): they fail
+//! with TIMEOUT, details.reason GPU_BUSY, instead of holding the session's actor (config.set
+//! and scene commands queue behind it; session.ping and config.get still answer). Results of
+//! commands that took a slot get `gpu_wait_ms` and a `gpu_slot` object.
 
 use super::jobs as cmd_jobs;
 use ba_protocol::{BaConfig, CommandError, ErrorCode};
@@ -36,10 +38,12 @@ pub struct Settings {
     slots: usize,
     min_free_mib: u64,
     prefix: PathBuf,
-    /// Longest wait of a synchronous request (None = no limit).
-    timeout: Option<Duration>,
+    /// Longest wait of a synchronous request (None = no limit) and the config key that set it.
+    timeout: Option<(Duration, &'static str)>,
     /// An external scheduler admitted this call: take no slot.
     external: bool,
+    /// Free VRAM probe (MiB).
+    probe: fn() -> Option<u64>,
 }
 
 /// Admission settings for a command in this daemon, or None when its renders take no slot.
@@ -87,10 +91,22 @@ pub fn settings_for(config: &BaConfig, gpu_engine: bool, pool_worker: bool) -> O
         slots: config.gpu_slots,
         min_free_mib: config.gpu_min_free_mib,
         prefix,
-        timeout: (config.default_timeout_ms > 0)
-            .then(|| Duration::from_millis(config.default_timeout_ms)),
+        timeout: sync_wait_bound(config),
         external: false,
+        probe: gpu_slot::system_free_mib,
     })
+}
+
+/// The shorter of config.gpu_wait_timeout_ms and config.default_timeout_ms (0 = unset).
+fn sync_wait_bound(config: &BaConfig) -> Option<(Duration, &'static str)> {
+    [
+        (config.gpu_wait_timeout_ms, "gpu_wait_timeout_ms"),
+        (config.default_timeout_ms, "default_timeout_ms"),
+    ]
+    .into_iter()
+    .filter(|(ms, _)| *ms > 0)
+    .min_by_key(|(ms, _)| *ms)
+    .map(|(ms, key)| (Duration::from_millis(ms), key))
 }
 
 struct Scope {
@@ -190,9 +206,9 @@ pub fn acquire() -> Result<(), CommandError> {
     let mut request = SlotRequest::new(settings.slots, settings.min_free_mib, &settings.prefix);
     // Background jobs wait until cancelled; a synchronous request gives up at its timeout.
     if cmd_jobs::current_scope().is_none() {
-        request.deadline = settings.timeout.map(|t| Instant::now() + t);
+        request.deadline = settings.timeout.map(|(t, _)| Instant::now() + t);
     }
-    let mut probe = gpu_slot::system_free_mib;
+    let mut probe = settings.probe;
     let result = gpu_slot::acquire(
         &request,
         &mut probe,
@@ -261,31 +277,43 @@ fn acquire_error(error: AcquireError, settings: &Settings) -> CommandError {
             waiting_for,
             free_mib,
         } => {
-            let why = match (waiting_for, free_mib) {
-                (gpu_slot::WaitReason::Vram, Some(free)) => format!(
-                    "free VRAM stayed at {free} MiB, below gpu_min_free_mib {} MiB",
+            let vram = waiting_for == gpu_slot::WaitReason::Vram;
+            let why = match free_mib {
+                Some(free) if vram => format!(
+                    "free VRAM stayed at {free} MiB, below the required {} MiB (config.gpu_min_free_mib)",
                     settings.min_free_mib
                 ),
                 _ => format!(
-                    "all {} GPU slots ({prefix}-<n>.lock) stayed taken",
+                    "all {} GPU slots ({prefix}-<n>.lock) stayed taken by other renders",
                     settings.slots
                 ),
+            };
+            let key = settings
+                .timeout
+                .map_or("default_timeout_ms", |(_, key)| key);
+            let lower = if vram {
+                " Lower config.gpu_min_free_mib (persist: false) if this render needs less VRAM."
+            } else {
+                ""
             };
             CommandError::new(
                 ErrorCode::Timeout,
                 format!(
-                    "No GPU slot within {} ms (config.default_timeout_ms): {why}",
+                    "GPU busy: no GPU admission within {} ms (config.{key}): {why}",
                     waited.as_millis()
                 ),
             )
-            .with_hint("Other renders on this machine hold the GPU. Submit the render with background: true and job.wait (queued jobs wait without a timeout and stay cancellable with job.cancel), or raise config.default_timeout_ms. Do not stop or restart daemons to free a slot.")
+            .with_hint(format!("Other processes hold the GPU. Retry later, or resend with background: true and job.wait (a job waits in stage gpu_wait until admitted or job.cancel) and keep working in another session.{lower} A GPU-free session (gpu false) renders Cycles on the CPU without admission. Do not kill daemons to free the GPU."))
             .with_details(json!({
+                "reason": "GPU_BUSY",
                 "gpu_wait_ms": waited.as_millis() as u64,
                 "waiting_for": waiting_for.as_str(),
                 "slots": settings.slots,
+                "slots_taken": if vram { Value::Null } else { json!(settings.slots) },
                 "lock_prefix": settings.prefix,
                 "min_free_mib": settings.min_free_mib,
                 "free_vram_mib": free_mib,
+                "timeout_key": key,
             }))
         }
         AcquireError::Io(error) => CommandError::new(
@@ -310,8 +338,9 @@ mod tests {
             slots,
             min_free_mib: 0,
             prefix: dir.join("slot"),
-            timeout: Some(Duration::from_millis(timeout_ms)),
+            timeout: Some((Duration::from_millis(timeout_ms), "gpu_wait_timeout_ms")),
             external: false,
+            probe: || None,
         }
     }
 
@@ -427,10 +456,73 @@ mod tests {
         .unwrap_err();
         assert!(started.elapsed() >= Duration::from_millis(140));
         assert_eq!(error.code, ErrorCode::Timeout, "{}", error.message);
-        assert!(error.message.contains("GPU slot"), "{}", error.message);
+        assert!(error.message.starts_with("GPU busy"), "{}", error.message);
+        assert!(
+            error.message.contains("gpu_wait_timeout_ms"),
+            "{}",
+            error.message
+        );
         let details = error.details.expect("details");
+        assert_eq!(details["reason"], "GPU_BUSY");
         assert_eq!(details["waiting_for"], "slot");
-        assert_eq!(details["slots"], 1);
+        assert_eq!(
+            (details["slots"].clone(), details["slots_taken"].clone()),
+            (json!(1), json!(1))
+        );
+    }
+
+    #[test]
+    fn vram_wait_is_bounded_and_names_free_vs_required() {
+        let s = Settings {
+            min_free_mib: 4000,
+            probe: || Some(1500),
+            ..test_settings("vram", 2, 300)
+        };
+        let started = Instant::now();
+        let error = run_command(Some(s), || {
+            acquire()?;
+            Ok(json!({}))
+        })
+        .unwrap_err();
+        assert!(
+            started.elapsed() < Duration::from_secs(3),
+            "bounded by the 300 ms wait"
+        );
+        assert_eq!(error.code, ErrorCode::Timeout);
+        assert!(error.message.contains("1500 MiB"), "{}", error.message);
+        assert!(error.message.contains("4000 MiB"), "{}", error.message);
+        let hint = error.fix_hint.clone().unwrap_or_default();
+        assert!(hint.contains("background: true"), "{hint}");
+        assert!(hint.contains("gpu_min_free_mib"), "{hint}");
+        let details = error.details.unwrap();
+        assert_eq!(details["reason"], "GPU_BUSY");
+        assert_eq!(details["waiting_for"], "vram");
+        assert_eq!(details["free_vram_mib"], 1500);
+        assert_eq!(details["min_free_mib"], 4000);
+    }
+
+    #[test]
+    fn sync_wait_bound_is_the_shorter_configured_timeout() {
+        let bound = |gpu_wait_timeout_ms, default_timeout_ms| {
+            sync_wait_bound(&BaConfig {
+                gpu_wait_timeout_ms,
+                default_timeout_ms,
+                ..BaConfig::default()
+            })
+        };
+        assert_eq!(
+            sync_wait_bound(&BaConfig::default()),
+            Some((Duration::from_millis(60_000), "gpu_wait_timeout_ms"))
+        );
+        assert_eq!(
+            bound(60_000, 5_000),
+            Some((Duration::from_millis(5_000), "default_timeout_ms"))
+        );
+        assert_eq!(
+            bound(0, 600_000),
+            Some((Duration::from_millis(600_000), "default_timeout_ms"))
+        );
+        assert_eq!(bound(0, 0), None);
     }
 
     #[test]

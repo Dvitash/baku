@@ -265,9 +265,13 @@ result reports `gpu_wait_ms` and `gpu_slot` (slot, what it waited for, free VRAM
 - **Don't wrap ba renders** in GPU-slot scripts (such as `gpu-slot.sh`), and don't start
   and stop daemons per render. Keep one warm GPU session and send renders to it; ba admits
   each render itself, and an idle session holds no slot.
-- A synchronous render gives up after `config.default_timeout_ms` with `TIMEOUT`. A
-  background render (`background: true`) waits in `job.status` stage `gpu_wait` until it
-  gets a slot, and `job.cancel` stops it. Stopping the session also ends the wait.
+- A synchronous render gives up after `config.gpu_wait_timeout_ms` (default 60 s, capped by
+  `default_timeout_ms`) with `TIMEOUT`, `details.reason: "GPU_BUSY"`, free vs required VRAM
+  and what to do. While it waits it holds the session: `session.ping`, `config.get` and
+  `job.*` answer, `config.set` and scene commands queue behind it. A background render
+  (`background: true`) waits in `job.status` stage `gpu_wait` until it gets a slot, and
+  `job.cancel` stops it; it also holds the session, so do other scene work in another
+  session. Stopping the session also ends the wait.
 - A session's worker pool counts as one GPU job: the session holds its slot while its
   workers render. The pool's VRAM check decides how many workers start.
 - Renders run from `python.exec` / `python.run_file` (`bpy.ops.render.render`) take no

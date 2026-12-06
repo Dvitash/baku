@@ -393,6 +393,34 @@ fn spatial_queries_match_analytic_geometry_and_blender() {
         (fill - 0.3).abs() < 1e-4,
         "projected fill after lens fit {fill}"
     );
+    // fill_axis width: fill is the share of the frame width, in both modes.
+    for mode in ["distance", "lens"] {
+        let fit = t.ok(
+            "camera.fit",
+            json!({"objects": ["Box"], "fill": 0.6, "fill_axis": "width", "mode": mode}),
+        );
+        assert_eq!(fit["fill_axis"], "width");
+        let b = &fit["after"]["bounds"];
+        close(
+            &json!(b[2].as_f64().unwrap() - b[0].as_f64().unwrap()),
+            0.6,
+            1e-4,
+            "width share after a width fit",
+        );
+        close(
+            &fit["after"]["fill"],
+            0.6,
+            1e-4,
+            "fill reports the width share",
+        );
+    }
+    let e = t
+        .call(
+            "camera.fit",
+            json!({"objects": ["Box"], "fill_axis": "diagonal"}),
+        )
+        .unwrap_err();
+    assert_eq!(e.code, ba_protocol::ErrorCode::ValidationError);
 
     // --- scene.raycast: Box top face at z=1, Ground plane at z=-3.
     t.ok("object.create", json!({"type": "plane", "name": "Ground", "location": [0.0, 0.0, -3.0], "scale": [20.0, 20.0, 1.0]}));

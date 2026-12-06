@@ -7,7 +7,9 @@
 //! that the shim never reads. Such a render still returns success with a wrong image (missing
 //! lights, shadows or geometry). Render handlers therefore run with fds 1 and 2 redirected to a
 //! memfd; afterwards the text is copied to the daemon log unchanged and the known lines become
-//! result warnings, or a BLENDER_ERROR when GPU memory ran out.
+//! result warnings, or a BLENDER_ERROR when GPU memory ran out. A render that failed because
+//! the GPU ran out of memory (Cycles: "Out of memory in CUDA queue enqueue ...") gets the same
+//! out-of-memory hint and details instead of the generic BLENDER_ERROR hint.
 
 use ba_protocol::{CommandError, ErrorCode};
 use serde_json::{Value, json};
@@ -28,6 +30,7 @@ const OUT_OF_MEMORY_MARKERS: &[&str] = &[
     "allocation failed",
     "texture could not be created",
     "Not enough memory",
+    "Out of memory",
 ];
 
 /// EEVEE errors that degrade the frame without an allocation failure.
@@ -45,6 +48,40 @@ const DEGRADED_MARKERS: &[&str] = &[
 const MAX_MESSAGES: usize = 20;
 
 const OUT_OF_MEMORY_HINT: &str = "The GPU ran out of memory during the render, so lights, shadows or geometry may be missing. Check free VRAM (nvidia-smi on NVIDIA, the vendor tool elsewhere), wait for other GPU jobs to finish or lower resolution, samples, shadow resolution or volume quality, then render again. Do not use this image.";
+
+const FAILED_OUT_OF_MEMORY_HINT: &str = "The GPU ran out of memory (details.free_vram_mib; other processes count). Wait for other GPU jobs to finish, render with fewer parallel workers (render.sequence workers: 1), lower resolution or samples, or render Cycles on the CPU (render.configure cycles_device CPU).";
+
+/// A failed render's message names a memory failure (Cycles also says "Error: out of memory"
+/// or "System is out of GPU memory").
+fn is_out_of_memory(text: &str) -> bool {
+    OUT_OF_MEMORY_MARKERS.iter().any(|m| text.contains(m))
+        || text.to_ascii_lowercase().contains("out of memory")
+}
+
+/// A render that failed because the GPU ran out of memory: the specific hint, the console
+/// lines and the card's current memory replace the generic BLENDER_ERROR hint.
+fn failed_out_of_memory(error: CommandError, report: &ConsoleReport) -> CommandError {
+    let mut details = match error.details.clone() {
+        Some(Value::Object(map)) => map,
+        _ => serde_json::Map::new(),
+    };
+    if error.code != ErrorCode::BlenderError
+        || details.contains_key("gpu_out_of_memory")
+        || !(is_out_of_memory(&error.message) || !report.out_of_memory.is_empty())
+    {
+        return error;
+    }
+    let memory = ba_supervisor::vram::query_gpu_memory();
+    details.insert("gpu_out_of_memory".into(), json!(true));
+    details.insert("gpu_messages".into(), json!(report.out_of_memory));
+    details.insert("free_vram_mib".into(), json!(memory.map(|m| m.free_mib)));
+    details.insert("total_vram_mib".into(), json!(memory.map(|m| m.total_mib)));
+    CommandError {
+        fix_hint: Some(FAILED_OUT_OF_MEMORY_HINT.into()),
+        details: Some(Value::Object(details)),
+        ..error
+    }
+}
 
 /// GPU / EEVEE problems found in the console output of one render command.
 #[derive(Debug, Default, PartialEq)]
@@ -83,6 +120,7 @@ pub(crate) fn apply(
     result: Result<Value, CommandError>,
     report: ConsoleReport,
 ) -> Result<Value, CommandError> {
+    let result = result.map_err(|error| failed_out_of_memory(error, &report));
     if report.is_empty() {
         return result;
     }
@@ -238,6 +276,44 @@ mod tests {
         assert_eq!(details["gpu_out_of_memory"], true);
         assert_eq!(details["result"]["path"], "/tmp/f.png");
         assert_eq!(details["result"]["warnings"].as_array().unwrap().len(), 2);
+    }
+
+    #[test]
+    fn failed_gpu_out_of_memory_gets_a_specific_hint() {
+        let failed = Err(CommandError::new(
+            ErrorCode::BlenderError,
+            "Error: Out of memory in CUDA queue enqueue (integrator_shade_surface)\n",
+        ));
+        let err = apply(failed, ConsoleReport::default()).unwrap_err();
+        assert_eq!(err.code, ErrorCode::BlenderError);
+        let hint = err.fix_hint.unwrap();
+        assert!(hint.contains("workers: 1"), "{hint}");
+        assert!(hint.contains("cycles_device CPU"), "{hint}");
+        let details = err.details.unwrap();
+        assert_eq!(details["gpu_out_of_memory"], true);
+        assert!(details.get("free_vram_mib").is_some(), "{details}");
+        let lower = apply(
+            Err(CommandError::new(
+                ErrorCode::BlenderError,
+                "Error: out of memory",
+            )),
+            ConsoleReport::default(),
+        )
+        .unwrap_err();
+        assert!(lower.fix_hint.unwrap().contains("workers: 1"));
+
+        // Other failures and already-classified ones keep their hint.
+        let other = apply(
+            Err(CommandError::new(ErrorCode::BlenderError, "No camera")),
+            ConsoleReport::default(),
+        )
+        .unwrap_err();
+        assert!(other.fix_hint.is_none());
+        let forwarded = CommandError::new(ErrorCode::BlenderError, "Out of memory")
+            .with_hint("worker hint")
+            .with_details(json!({"gpu_out_of_memory": true, "worker": 1}));
+        let kept = apply(Err(forwarded), ConsoleReport::default()).unwrap_err();
+        assert_eq!(kept.fix_hint.as_deref(), Some("worker hint"));
     }
 
     #[test]

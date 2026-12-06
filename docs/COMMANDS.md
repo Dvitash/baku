@@ -128,7 +128,7 @@ Every command is reachable over the Unix-socket JSON-RPC protocol, the `ba` CLI,
 <a id="job-options"></a>
 ## Job options
 
-Every command except `job.*` also accepts these keys in its params. With `background` (or `async`, or `job.background`) true the daemon queues the command and answers `{job_id, state}` at once; call `job.wait` with the `job_id` when you need the result (`job.status` only for a one-off peek, `job.cancel` to stop it). The keys are removed before the command runs.
+Every command except `job.*` also accepts these keys in its params. With `background` (or `async`, or `job.background`) true the daemon queues the command and answers `{job_id, state}` at once; call `job.wait` with the `job_id` when you need the result (`job.status` only for a one-off peek, `job.cancel` to stop it). Jobs run one at a time on the session's actor, so the session's later scene commands wait for them (`job.*`, `session.ping`, `config.get` and `pool.status` still answer); do other scene work in another session. The keys are removed before the command runs.
 
 | Parameter | Type | Description |
 | --- | --- | --- |
@@ -1085,7 +1085,7 @@ Also accepts the [job options](#job-options) to run as a background job.
 
 Compute the camera distance or focal length that frames given objects at a target fill; writes it only with apply:true. Use camera.project to check a framing without changing anything.
 
-**Description:** Frames the objects' combined bounding boxes so their larger side spans fill of the frame (fill 0.8 = 80% of the frame width or height, whichever binds), keeping the camera's direction. mode distance (default, perspective only) moves the camera along its own axes: sideways to centre the group in the frame (center=true, default) and along the view axis to reach the fill; center=false only dollies along the current view axis. mode lens keeps the camera where it is and scales the focal length (or ortho_scale for orthographic cameras), which zooms around the principal point and needs the group entirely in front of the camera. Dry run by default: the result reports the framing before and after; apply=true writes the new camera world matrix (distance) or lens/ortho_scale (lens). Animated camera properties are overwritten by their F-curves on the next frame change.
+**Description:** Frames the objects' combined bounding boxes so they span fill of the frame along fill_axis: max (default) = whichever of the width share (group width / frame width) and height share binds, width or height = that share only (fill 0.6 with fill_axis width = 60% of the frame width). Keeps the camera's direction. mode distance (default, perspective only) moves the camera along its own axes: sideways to centre the group in the frame (center=true, default) and along the view axis to reach the fill; center=false only dollies along the current view axis. mode lens keeps the camera where it is and scales the focal length (or ortho_scale for orthographic cameras), which zooms around the principal point and needs the group entirely in front of the camera. Dry run by default: the result reports the framing before and after; apply=true writes the new camera world matrix (distance) or lens/ortho_scale (lens). Animated camera properties are overwritten by their F-curves on the next frame change.
 
 **When to use:** Use to set up or correct a shot around a subject instead of guessing camera values and re-rendering. Use camera.project to check an existing framing, camera.configure to set explicit camera values or aim with look_at, and object.transform to move the camera freely.
 
@@ -1103,7 +1103,8 @@ Compute the camera distance or focal length that frames given objects at a targe
 | `apply` | boolean | no | Write the result to the camera. Default false: report only.; default: false |
 | `camera` | string (len >= 1) | no | Camera object name. Defaults to the scene's active camera. |
 | `center` | boolean | no | distance mode: also move sideways so the group is centred in the frame. false dollies along the current view axis only.; default: true |
-| `fill` | number (max 10) | no | Target share of the frame for the group's larger side (width share or height share, whichever is larger).; default: 0.8 |
+| `fill` | number (max 10) | no | Target share of the frame along fill_axis.; default: 0.8 |
+| `fill_axis` | enum("max" | "width" | "height") | no | What fill measures: width share, height share, or the larger of the two.; default: "max" |
 | `frame` | integer | no | Evaluate objects and camera at this frame (default: the current frame). |
 | `mode` | enum("distance" | "lens") | no | distance moves the camera (perspective only); lens changes the focal length, or ortho_scale for orthographic cameras.; default: "distance" |
 | `objects` | array<string (len >= 1)> | yes | Objects to frame (their world bounding boxes together). |
@@ -1117,7 +1118,7 @@ Also accepts the [job options](#job-options) to run as a background job.
 | `after` | object | — |
 | `after.bounds` | array<number> (items >= 4, items <= 4) | null | Group extent [u_min, v_min, u_max, v_max] in frame coordinates. |
 | `after.cropped` | array<enum("left" | "right" | "bottom" | "top")> | Frame edges cutting the group. |
-| `after.fill` | null | number | Larger of the group's width and height as a share of the frame width and height. |
+| `after.fill` | null | number | The group's share of the frame along fill_axis (max: the larger of its width share and height share). |
 | `after.lens` | number | — |
 | `after.location` | array<number> (items >= 3, items <= 3) | Camera world location. |
 | `after.near_clipped` | boolean | Part of the group is behind the camera. |
@@ -1126,13 +1127,14 @@ Also accepts the [job options](#job-options) to run as a background job.
 | `before` | object | — |
 | `before.bounds` | array<number> (items >= 4, items <= 4) | null | Group extent [u_min, v_min, u_max, v_max] in frame coordinates. |
 | `before.cropped` | array<enum("left" | "right" | "bottom" | "top")> | Frame edges cutting the group. |
-| `before.fill` | null | number | Larger of the group's width and height as a share of the frame width and height. |
+| `before.fill` | null | number | The group's share of the frame along fill_axis (max: the larger of its width share and height share). |
 | `before.lens` | number | — |
 | `before.location` | array<number> (items >= 3, items <= 3) | Camera world location. |
 | `before.near_clipped` | boolean | Part of the group is behind the camera. |
 | `before.ortho_scale` | number | — |
 | `camera` | string | — |
 | `converged` | boolean | The distance solve reached the target fill (and centring); always true for lens. |
+| `fill_axis` | enum("max" | "width" | "height") | — |
 | `fill_target` | number | — |
 | `frame` | integer | — |
 | `mode` | enum("distance" | "lens") | — |
@@ -1610,11 +1612,12 @@ Also accepts the [job options](#job-options) to run as a background job.
 | `config.gpu_slot_prefix` | null | string (len >= 1) | Lock file prefix of the GPU slots: slot n is an flock on '<prefix>-<n>.lock'. null = per-user default (/tmp/ba-<uid>/gpu-slot). Point it at a shared path to share slots across users, or at a flock wrapper script's prefix (same slot count) so both count against one budget. Env BLENDER_AGENT_GPU_SLOT_PREFIX. |
 | `config.gpu_slots` | integer (min 0, max 64) | Machine-wide GPU slots, shared by every process with the same gpu_slot_prefix. A GPU session holds one only while a command renders (its pool workers render under it); when all are taken, renders queue and report gpu_wait_ms. 0 turns admission off. Env BLENDER_AGENT_GPU_SLOTS.; default: 2 |
 | `config.gpu_slots_for_cpu_renders` | boolean | Renders in GPU-free daemons (Cycles on the CPU) take GPU slots too: for tests, or to throttle CPU renders the same way. Env BLENDER_AGENT_GPU_SLOTS_FOR_CPU_RENDERS.; default: false |
+| `config.gpu_wait_timeout_ms` | integer (min 0, max 86400000) | Longest a synchronous render waits for a GPU slot or gpu_min_free_mib before failing with TIMEOUT (details.reason GPU_BUSY, free vs required MiB). Background jobs keep waiting (stage gpu_wait) until job.cancel. 0 = only default_timeout_ms. Env BLENDER_AGENT_GPU_WAIT_TIMEOUT_MS.; default: 60000 |
 | `config.idle_shutdown_secs` | integer (min 0, max 604800) | Seconds without requests before the daemon shuts itself down and releases VRAM. 0 disables idle shutdown. |
 | `config.inline_thumbnail_max_dim` | integer (min 16, max 2048) | Maximum pixel dimension of inline base64 thumbnails returned by render commands. |
 | `config.log_level` | enum("error" | "warn" | "info" | "debug" | "trace") | Daemon log verbosity. |
 | `config.max_workers` | integer (min 1, max 64) | Cap on warm worker daemons one session may run: pool.scale, pool.prewarm workers and render.sequence workers are clamped to it (with a warning). Env BLENDER_AGENT_MAX_WORKERS.; default: 8 |
-| `config.pool_size` | integer (min 0, max 64) | Pool size last set by pool.scale (written to the config file). Informational: no daemon spawns workers from this value at start, so a config file never allocates VRAM; call pool.scale. |
+| `config.pool_size` | integer (min 0, max 64) | Pool size last set by pool.scale (written to the config file only with its persist true). Informational: no daemon spawns workers from this value at start, so a config file never allocates VRAM; call pool.scale. |
 | `config.preview_mode` | enum("workbench" | "eevee_fast" | "eevee_full") | Default render.preview mode: workbench (solid shading, fastest), eevee_fast (EEVEE, subdivision simplified), eevee_full (production fidelity). |
 | `config.prewarm_shaders` | boolean | Compile GPU and Cycles shaders when a worker starts instead of on the first render. |
 | `config.python_health` | boolean | Add the health summary (invalid drivers, dependency cycles, missing images, objects without materials, zero scale, datablock counts and a diff against the previous run) to python.exec / python.run_file results. Their health param overrides it per call. Env BLENDER_AGENT_PYTHON_HEALTH.; default: true |
@@ -1630,11 +1633,12 @@ Also accepts the [job options](#job-options) to run as a background job.
 | `defaults.gpu_slot_prefix` | null | string (len >= 1) | Lock file prefix of the GPU slots: slot n is an flock on '<prefix>-<n>.lock'. null = per-user default (/tmp/ba-<uid>/gpu-slot). Point it at a shared path to share slots across users, or at a flock wrapper script's prefix (same slot count) so both count against one budget. Env BLENDER_AGENT_GPU_SLOT_PREFIX. |
 | `defaults.gpu_slots` | integer (min 0, max 64) | Machine-wide GPU slots, shared by every process with the same gpu_slot_prefix. A GPU session holds one only while a command renders (its pool workers render under it); when all are taken, renders queue and report gpu_wait_ms. 0 turns admission off. Env BLENDER_AGENT_GPU_SLOTS.; default: 2 |
 | `defaults.gpu_slots_for_cpu_renders` | boolean | Renders in GPU-free daemons (Cycles on the CPU) take GPU slots too: for tests, or to throttle CPU renders the same way. Env BLENDER_AGENT_GPU_SLOTS_FOR_CPU_RENDERS.; default: false |
+| `defaults.gpu_wait_timeout_ms` | integer (min 0, max 86400000) | Longest a synchronous render waits for a GPU slot or gpu_min_free_mib before failing with TIMEOUT (details.reason GPU_BUSY, free vs required MiB). Background jobs keep waiting (stage gpu_wait) until job.cancel. 0 = only default_timeout_ms. Env BLENDER_AGENT_GPU_WAIT_TIMEOUT_MS.; default: 60000 |
 | `defaults.idle_shutdown_secs` | integer (min 0, max 604800) | Seconds without requests before the daemon shuts itself down and releases VRAM. 0 disables idle shutdown. |
 | `defaults.inline_thumbnail_max_dim` | integer (min 16, max 2048) | Maximum pixel dimension of inline base64 thumbnails returned by render commands. |
 | `defaults.log_level` | enum("error" | "warn" | "info" | "debug" | "trace") | Daemon log verbosity. |
 | `defaults.max_workers` | integer (min 1, max 64) | Cap on warm worker daemons one session may run: pool.scale, pool.prewarm workers and render.sequence workers are clamped to it (with a warning). Env BLENDER_AGENT_MAX_WORKERS.; default: 8 |
-| `defaults.pool_size` | integer (min 0, max 64) | Pool size last set by pool.scale (written to the config file). Informational: no daemon spawns workers from this value at start, so a config file never allocates VRAM; call pool.scale. |
+| `defaults.pool_size` | integer (min 0, max 64) | Pool size last set by pool.scale (written to the config file only with its persist true). Informational: no daemon spawns workers from this value at start, so a config file never allocates VRAM; call pool.scale. |
 | `defaults.preview_mode` | enum("workbench" | "eevee_fast" | "eevee_full") | Default render.preview mode: workbench (solid shading, fastest), eevee_fast (EEVEE, subdivision simplified), eevee_full (production fidelity). |
 | `defaults.prewarm_shaders` | boolean | Compile GPU and Cycles shaders when a worker starts instead of on the first render. |
 | `defaults.python_health` | boolean | Add the health summary (invalid drivers, dependency cycles, missing images, objects without materials, zero scale, datablock counts and a diff against the previous run) to python.exec / python.run_file results. Their health param overrides it per call. Env BLENDER_AGENT_PYTHON_HEALTH.; default: true |
@@ -1669,7 +1673,7 @@ Reset given configuration keys, or all of them, to the built-in defaults. Use co
 | Parameter | Type | Required | Description |
 | --- | --- | --- | --- |
 | `delete_file` | boolean | no | Delete the user config file instead of rewriting it.; default: false |
-| `keys` | array<enum("gpu" | "default_engine" | "cycles_device" | "pool_size" | "max_workers" | "prewarm_shaders" | "cache_dir" | "default_timeout_ms" | "python_timeout_ms" | "idle_shutdown_secs" | "log_level" | "preview_mode" | "inline_thumbnail_max_dim" | "gl_shader_cache_size" | "python_health" | "gpu_slots" | "gpu_min_free_mib" | "gpu_slot_prefix" | "gpu_slots_for_cpu_renders")> (items >= 1) | no | Config keys to reset. Omit to reset every key. |
+| `keys` | array<enum("gpu" | "default_engine" | "cycles_device" | "pool_size" | "max_workers" | "prewarm_shaders" | "cache_dir" | "default_timeout_ms" | "python_timeout_ms" | "idle_shutdown_secs" | "log_level" | "preview_mode" | "inline_thumbnail_max_dim" | "gl_shader_cache_size" | "python_health" | "gpu_slots" | "gpu_min_free_mib" | "gpu_slot_prefix" | "gpu_slots_for_cpu_renders" | "gpu_wait_timeout_ms")> (items >= 1) | no | Config keys to reset. Omit to reset every key. |
 | `persist` | boolean | no | Persist reset to the config file. Defaults to true, or false when delete_file is true. |
 
 Also accepts the [job options](#job-options) to run as a background job.
@@ -1689,16 +1693,17 @@ Also accepts the [job options](#job-options) to run as a background job.
 | `config.gpu_slot_prefix` | null | string (len >= 1) | Lock file prefix of the GPU slots: slot n is an flock on '<prefix>-<n>.lock'. null = per-user default (/tmp/ba-<uid>/gpu-slot). Point it at a shared path to share slots across users, or at a flock wrapper script's prefix (same slot count) so both count against one budget. Env BLENDER_AGENT_GPU_SLOT_PREFIX. |
 | `config.gpu_slots` | integer (min 0, max 64) | Machine-wide GPU slots, shared by every process with the same gpu_slot_prefix. A GPU session holds one only while a command renders (its pool workers render under it); when all are taken, renders queue and report gpu_wait_ms. 0 turns admission off. Env BLENDER_AGENT_GPU_SLOTS.; default: 2 |
 | `config.gpu_slots_for_cpu_renders` | boolean | Renders in GPU-free daemons (Cycles on the CPU) take GPU slots too: for tests, or to throttle CPU renders the same way. Env BLENDER_AGENT_GPU_SLOTS_FOR_CPU_RENDERS.; default: false |
+| `config.gpu_wait_timeout_ms` | integer (min 0, max 86400000) | Longest a synchronous render waits for a GPU slot or gpu_min_free_mib before failing with TIMEOUT (details.reason GPU_BUSY, free vs required MiB). Background jobs keep waiting (stage gpu_wait) until job.cancel. 0 = only default_timeout_ms. Env BLENDER_AGENT_GPU_WAIT_TIMEOUT_MS.; default: 60000 |
 | `config.idle_shutdown_secs` | integer (min 0, max 604800) | Seconds without requests before the daemon shuts itself down and releases VRAM. 0 disables idle shutdown. |
 | `config.inline_thumbnail_max_dim` | integer (min 16, max 2048) | Maximum pixel dimension of inline base64 thumbnails returned by render commands. |
 | `config.log_level` | enum("error" | "warn" | "info" | "debug" | "trace") | Daemon log verbosity. |
 | `config.max_workers` | integer (min 1, max 64) | Cap on warm worker daemons one session may run: pool.scale, pool.prewarm workers and render.sequence workers are clamped to it (with a warning). Env BLENDER_AGENT_MAX_WORKERS.; default: 8 |
-| `config.pool_size` | integer (min 0, max 64) | Pool size last set by pool.scale (written to the config file). Informational: no daemon spawns workers from this value at start, so a config file never allocates VRAM; call pool.scale. |
+| `config.pool_size` | integer (min 0, max 64) | Pool size last set by pool.scale (written to the config file only with its persist true). Informational: no daemon spawns workers from this value at start, so a config file never allocates VRAM; call pool.scale. |
 | `config.preview_mode` | enum("workbench" | "eevee_fast" | "eevee_full") | Default render.preview mode: workbench (solid shading, fastest), eevee_fast (EEVEE, subdivision simplified), eevee_full (production fidelity). |
 | `config.prewarm_shaders` | boolean | Compile GPU and Cycles shaders when a worker starts instead of on the first render. |
 | `config.python_health` | boolean | Add the health summary (invalid drivers, dependency cycles, missing images, objects without materials, zero scale, datablock counts and a diff against the previous run) to python.exec / python.run_file results. Their health param overrides it per call. Env BLENDER_AGENT_PYTHON_HEALTH.; default: true |
 | `config.python_timeout_ms` | integer (min 1, max 86400000) | Timeout for python.exec / python.run_file in milliseconds. There is no 60 s cap; raise it for long simulations. |
-| `reset` | array<enum("gpu" | "default_engine" | "cycles_device" | "pool_size" | "max_workers" | "prewarm_shaders" | "cache_dir" | "default_timeout_ms" | "python_timeout_ms" | "idle_shutdown_secs" | "log_level" | "preview_mode" | "inline_thumbnail_max_dim" | "gl_shader_cache_size" | "python_health" | "gpu_slots" | "gpu_min_free_mib" | "gpu_slot_prefix" | "gpu_slots_for_cpu_renders")> | Keys that were reset. |
+| `reset` | array<enum("gpu" | "default_engine" | "cycles_device" | "pool_size" | "max_workers" | "prewarm_shaders" | "cache_dir" | "default_timeout_ms" | "python_timeout_ms" | "idle_shutdown_secs" | "log_level" | "preview_mode" | "inline_thumbnail_max_dim" | "gl_shader_cache_size" | "python_health" | "gpu_slots" | "gpu_min_free_mib" | "gpu_slot_prefix" | "gpu_slots_for_cpu_renders" | "gpu_wait_timeout_ms")> | Keys that were reset. |
 
 #### Examples
 
@@ -1750,13 +1755,14 @@ Set daemon configuration values (preview mode, timeouts, GPU slots, pool size, .
 | `gpu_slot_prefix` | null | string (len >= 1) | no | Lock file prefix of the GPU slots: slot n is an flock on '<prefix>-<n>.lock'. null = per-user default (/tmp/ba-<uid>/gpu-slot). Point it at a shared path to share slots across users, or at a flock wrapper script's prefix (same slot count) so both count against one budget. Env BLENDER_AGENT_GPU_SLOT_PREFIX. |
 | `gpu_slots` | integer (min 0, max 64) | no | Machine-wide GPU slots, shared by every process with the same gpu_slot_prefix. A GPU session holds one only while a command renders (its pool workers render under it); when all are taken, renders queue and report gpu_wait_ms. 0 turns admission off. Env BLENDER_AGENT_GPU_SLOTS.; default: 2 |
 | `gpu_slots_for_cpu_renders` | boolean | no | Renders in GPU-free daemons (Cycles on the CPU) take GPU slots too: for tests, or to throttle CPU renders the same way. Env BLENDER_AGENT_GPU_SLOTS_FOR_CPU_RENDERS.; default: false |
+| `gpu_wait_timeout_ms` | integer (min 0, max 86400000) | no | Longest a synchronous render waits for a GPU slot or gpu_min_free_mib before failing with TIMEOUT (details.reason GPU_BUSY, free vs required MiB). Background jobs keep waiting (stage gpu_wait) until job.cancel. 0 = only default_timeout_ms. Env BLENDER_AGENT_GPU_WAIT_TIMEOUT_MS.; default: 60000 |
 | `idle_shutdown_secs` | integer (min 0, max 604800) | no | Seconds without requests before the daemon shuts itself down and releases VRAM. 0 disables idle shutdown. |
 | `inline_thumbnail_max_dim` | integer (min 16, max 2048) | no | Maximum pixel dimension of inline base64 thumbnails returned by render commands. |
-| `key` | enum("gpu" | "default_engine" | "cycles_device" | "pool_size" | "max_workers" | "prewarm_shaders" | "cache_dir" | "default_timeout_ms" | "python_timeout_ms" | "idle_shutdown_secs" | "log_level" | "preview_mode" | "inline_thumbnail_max_dim" | "gl_shader_cache_size" | "python_health" | "gpu_slots" | "gpu_min_free_mib" | "gpu_slot_prefix" | "gpu_slots_for_cpu_renders") | no | Single configuration key to update (paired with value). |
+| `key` | enum("gpu" | "default_engine" | "cycles_device" | "pool_size" | "max_workers" | "prewarm_shaders" | "cache_dir" | "default_timeout_ms" | "python_timeout_ms" | "idle_shutdown_secs" | "log_level" | "preview_mode" | "inline_thumbnail_max_dim" | "gl_shader_cache_size" | "python_health" | "gpu_slots" | "gpu_min_free_mib" | "gpu_slot_prefix" | "gpu_slots_for_cpu_renders" | "gpu_wait_timeout_ms") | no | Single configuration key to update (paired with value). |
 | `log_level` | enum("error" | "warn" | "info" | "debug" | "trace") | no | Daemon log verbosity. |
 | `max_workers` | integer (min 1, max 64) | no | Cap on warm worker daemons one session may run: pool.scale, pool.prewarm workers and render.sequence workers are clamped to it (with a warning). Env BLENDER_AGENT_MAX_WORKERS.; default: 8 |
 | `persist` | boolean | no | Persist changes to the user config file.; default: true |
-| `pool_size` | integer (min 0, max 64) | no | Pool size last set by pool.scale (written to the config file). Informational: no daemon spawns workers from this value at start, so a config file never allocates VRAM; call pool.scale. |
+| `pool_size` | integer (min 0, max 64) | no | Pool size last set by pool.scale (written to the config file only with its persist true). Informational: no daemon spawns workers from this value at start, so a config file never allocates VRAM; call pool.scale. |
 | `preview_mode` | enum("workbench" | "eevee_fast" | "eevee_full") | no | Default render.preview mode: workbench (solid shading, fastest), eevee_fast (EEVEE, subdivision simplified), eevee_full (production fidelity). |
 | `prewarm_shaders` | boolean | no | Compile GPU and Cycles shaders when a worker starts instead of on the first render. |
 | `python_health` | boolean | no | Add the health summary (invalid drivers, dependency cycles, missing images, objects without materials, zero scale, datablock counts and a diff against the previous run) to python.exec / python.run_file results. Their health param overrides it per call. Env BLENDER_AGENT_PYTHON_HEALTH.; default: true |
@@ -1773,11 +1779,12 @@ Set daemon configuration values (preview mode, timeouts, GPU slots, pool size, .
 | `values.gpu_slot_prefix` | null | string (len >= 1) | no | Lock file prefix of the GPU slots: slot n is an flock on '<prefix>-<n>.lock'. null = per-user default (/tmp/ba-<uid>/gpu-slot). Point it at a shared path to share slots across users, or at a flock wrapper script's prefix (same slot count) so both count against one budget. Env BLENDER_AGENT_GPU_SLOT_PREFIX. |
 | `values.gpu_slots` | integer (min 0, max 64) | no | Machine-wide GPU slots, shared by every process with the same gpu_slot_prefix. A GPU session holds one only while a command renders (its pool workers render under it); when all are taken, renders queue and report gpu_wait_ms. 0 turns admission off. Env BLENDER_AGENT_GPU_SLOTS.; default: 2 |
 | `values.gpu_slots_for_cpu_renders` | boolean | no | Renders in GPU-free daemons (Cycles on the CPU) take GPU slots too: for tests, or to throttle CPU renders the same way. Env BLENDER_AGENT_GPU_SLOTS_FOR_CPU_RENDERS.; default: false |
+| `values.gpu_wait_timeout_ms` | integer (min 0, max 86400000) | no | Longest a synchronous render waits for a GPU slot or gpu_min_free_mib before failing with TIMEOUT (details.reason GPU_BUSY, free vs required MiB). Background jobs keep waiting (stage gpu_wait) until job.cancel. 0 = only default_timeout_ms. Env BLENDER_AGENT_GPU_WAIT_TIMEOUT_MS.; default: 60000 |
 | `values.idle_shutdown_secs` | integer (min 0, max 604800) | no | Seconds without requests before the daemon shuts itself down and releases VRAM. 0 disables idle shutdown. |
 | `values.inline_thumbnail_max_dim` | integer (min 16, max 2048) | no | Maximum pixel dimension of inline base64 thumbnails returned by render commands. |
 | `values.log_level` | enum("error" | "warn" | "info" | "debug" | "trace") | no | Daemon log verbosity. |
 | `values.max_workers` | integer (min 1, max 64) | no | Cap on warm worker daemons one session may run: pool.scale, pool.prewarm workers and render.sequence workers are clamped to it (with a warning). Env BLENDER_AGENT_MAX_WORKERS.; default: 8 |
-| `values.pool_size` | integer (min 0, max 64) | no | Pool size last set by pool.scale (written to the config file). Informational: no daemon spawns workers from this value at start, so a config file never allocates VRAM; call pool.scale. |
+| `values.pool_size` | integer (min 0, max 64) | no | Pool size last set by pool.scale (written to the config file only with its persist true). Informational: no daemon spawns workers from this value at start, so a config file never allocates VRAM; call pool.scale. |
 | `values.preview_mode` | enum("workbench" | "eevee_fast" | "eevee_full") | no | Default render.preview mode: workbench (solid shading, fastest), eevee_fast (EEVEE, subdivision simplified), eevee_full (production fidelity). |
 | `values.prewarm_shaders` | boolean | no | Compile GPU and Cycles shaders when a worker starts instead of on the first render. |
 | `values.python_health` | boolean | no | Add the health summary (invalid drivers, dependency cycles, missing images, objects without materials, zero scale, datablock counts and a diff against the previous run) to python.exec / python.run_file results. Their health param overrides it per call. Env BLENDER_AGENT_PYTHON_HEALTH.; default: true |
@@ -1800,16 +1807,17 @@ Also accepts the [job options](#job-options) to run as a background job.
 | `config.gpu_slot_prefix` | null | string (len >= 1) | Lock file prefix of the GPU slots: slot n is an flock on '<prefix>-<n>.lock'. null = per-user default (/tmp/ba-<uid>/gpu-slot). Point it at a shared path to share slots across users, or at a flock wrapper script's prefix (same slot count) so both count against one budget. Env BLENDER_AGENT_GPU_SLOT_PREFIX. |
 | `config.gpu_slots` | integer (min 0, max 64) | Machine-wide GPU slots, shared by every process with the same gpu_slot_prefix. A GPU session holds one only while a command renders (its pool workers render under it); when all are taken, renders queue and report gpu_wait_ms. 0 turns admission off. Env BLENDER_AGENT_GPU_SLOTS.; default: 2 |
 | `config.gpu_slots_for_cpu_renders` | boolean | Renders in GPU-free daemons (Cycles on the CPU) take GPU slots too: for tests, or to throttle CPU renders the same way. Env BLENDER_AGENT_GPU_SLOTS_FOR_CPU_RENDERS.; default: false |
+| `config.gpu_wait_timeout_ms` | integer (min 0, max 86400000) | Longest a synchronous render waits for a GPU slot or gpu_min_free_mib before failing with TIMEOUT (details.reason GPU_BUSY, free vs required MiB). Background jobs keep waiting (stage gpu_wait) until job.cancel. 0 = only default_timeout_ms. Env BLENDER_AGENT_GPU_WAIT_TIMEOUT_MS.; default: 60000 |
 | `config.idle_shutdown_secs` | integer (min 0, max 604800) | Seconds without requests before the daemon shuts itself down and releases VRAM. 0 disables idle shutdown. |
 | `config.inline_thumbnail_max_dim` | integer (min 16, max 2048) | Maximum pixel dimension of inline base64 thumbnails returned by render commands. |
 | `config.log_level` | enum("error" | "warn" | "info" | "debug" | "trace") | Daemon log verbosity. |
 | `config.max_workers` | integer (min 1, max 64) | Cap on warm worker daemons one session may run: pool.scale, pool.prewarm workers and render.sequence workers are clamped to it (with a warning). Env BLENDER_AGENT_MAX_WORKERS.; default: 8 |
-| `config.pool_size` | integer (min 0, max 64) | Pool size last set by pool.scale (written to the config file). Informational: no daemon spawns workers from this value at start, so a config file never allocates VRAM; call pool.scale. |
+| `config.pool_size` | integer (min 0, max 64) | Pool size last set by pool.scale (written to the config file only with its persist true). Informational: no daemon spawns workers from this value at start, so a config file never allocates VRAM; call pool.scale. |
 | `config.preview_mode` | enum("workbench" | "eevee_fast" | "eevee_full") | Default render.preview mode: workbench (solid shading, fastest), eevee_fast (EEVEE, subdivision simplified), eevee_full (production fidelity). |
 | `config.prewarm_shaders` | boolean | Compile GPU and Cycles shaders when a worker starts instead of on the first render. |
 | `config.python_health` | boolean | Add the health summary (invalid drivers, dependency cycles, missing images, objects without materials, zero scale, datablock counts and a diff against the previous run) to python.exec / python.run_file results. Their health param overrides it per call. Env BLENDER_AGENT_PYTHON_HEALTH.; default: true |
 | `config.python_timeout_ms` | integer (min 1, max 86400000) | Timeout for python.exec / python.run_file in milliseconds. There is no 60 s cap; raise it for long simulations. |
-| `updated` | array<enum("gpu" | "default_engine" | "cycles_device" | "pool_size" | "max_workers" | "prewarm_shaders" | "cache_dir" | "default_timeout_ms" | "python_timeout_ms" | "idle_shutdown_secs" | "log_level" | "preview_mode" | "inline_thumbnail_max_dim" | "gl_shader_cache_size" | "python_health" | "gpu_slots" | "gpu_min_free_mib" | "gpu_slot_prefix" | "gpu_slots_for_cpu_renders")> | Keys that were changed. |
+| `updated` | array<enum("gpu" | "default_engine" | "cycles_device" | "pool_size" | "max_workers" | "prewarm_shaders" | "cache_dir" | "default_timeout_ms" | "python_timeout_ms" | "idle_shutdown_secs" | "log_level" | "preview_mode" | "inline_thumbnail_max_dim" | "gl_shader_cache_size" | "python_health" | "gpu_slots" | "gpu_min_free_mib" | "gpu_slot_prefix" | "gpu_slots_for_cpu_renders" | "gpu_wait_timeout_ms")> | Keys that were changed. |
 
 #### Examples
 
@@ -5008,11 +5016,11 @@ Command-specific JSON object; see the examples.
 
 Start or stop this session's warm worker daemons so exactly size of them run (0 stops all). Use it before a parallel render.sequence; pool.status shows the workers.
 
-**Description:** Makes this session daemon run exactly 'size' warm ba-daemon workers: it starts missing ones (in parallel; also restarting workers that idled out) and stops the highest slots beyond size. Workers are sessions <session>.pool-N with their own sockets and tokens, the session's config file, GPU mode (GPU only when this session was started with GPU init) and shared shader cache; each new worker opens a copy of the session's current state. They stop with the session: session.shutdown, idle shutdown and 'ba daemon stop --session NAME' stop them, a crashed session's workers stop themselves within a second, and they idle out after idle_shutdown_secs like any daemon. size is clamped to config max_workers. In a GPU session the first worker renders one frame of the scene while its peak VRAM is measured (at least the session daemon's own VRAM); more workers start only while free VRAM (nvidia-smi, minus what running workers may still grow to that estimate) fits the estimate per worker plus 1024 MiB of headroom, so fewer may start, with a VRAM_LIMIT warning. The granted size is also written to config pool_size (informational; nothing spawns from it at start). A pool worker refuses this command (INVALID_STATE).
+**Description:** Makes this session daemon run exactly 'size' warm ba-daemon workers: it starts missing ones (in parallel; also restarting workers that idled out) and stops the highest slots beyond size. Workers are sessions <session>.pool-N with their own sockets and tokens, the session's config file, GPU mode (GPU only when this session was started with GPU init) and shared shader cache; each new worker opens a copy of the session's current state. They stop with the session: session.shutdown, idle shutdown and 'ba daemon stop --session NAME' stop them, a crashed session's workers stop themselves within a second, and they idle out after idle_shutdown_secs like any daemon. size is clamped to config max_workers. In a GPU session the first worker renders one frame of the scene while its peak VRAM is measured (at least the session daemon's own VRAM); more workers start only while free VRAM (nvidia-smi, minus what running workers may still grow to that estimate) fits the estimate per worker plus 1024 MiB of headroom, so fewer may start, with a VRAM_LIMIT warning. The granted size becomes the live config pool_size; persist true also writes it to the config file (informational; nothing spawns from it at start). A pool worker refuses this command (INVALID_STATE).
 
 **When to use:** Use before a parallel render.sequence (whose workers default to the pool size) or pool.prewarm, and with size 0 to release the workers' memory and VRAM when done. Use pool.status to watch them; session.shutdown stops the session and its workers.
 
-**Side effects:** Starts or stops ba-daemon worker processes (each a full Blender holding RAM, and VRAM in GPU sessions), saves a temporary copy of the scene for new workers to open (removed afterwards), and writes pool_size to the config file. Does not change this session's scene.
+**Side effects:** Starts or stops ba-daemon worker processes (each a full Blender holding RAM, and VRAM in GPU sessions), saves a temporary copy of the scene for new workers to open (removed afterwards), and with persist true writes pool_size to the config file. Does not change this session's scene.
 
 **Cost:** Starting workers boots and loads the scene in each; stopping is quick.  
 **Mutating:** yes  
@@ -5023,6 +5031,7 @@ Start or stop this session's warm worker daemons so exactly size of them run (0 
 
 | Parameter | Type | Required | Description |
 | --- | --- | --- | --- |
+| `persist` | boolean | no | Also write pool_size to the config file (informational only).; default: false |
 | `size` | integer (min 0, max 64) | yes | Exact number of warm workers to run (0 stops them all); clamped to config max_workers. |
 
 Also accepts the [job options](#job-options) to run as a background job.
@@ -5043,9 +5052,9 @@ Also accepts the [job options](#job-options) to run as a background job.
 | `gpu_slot.waited_for` | enum("slot" | "vram" | null) | What it queued for last: 'slot' (all slots taken), 'vram' (free VRAM below gpu_min_free_mib), or null (granted at once). |
 | `gpu_slot.warnings` | array<object> | VRAM_UNKNOWN once per daemon when gpu_min_free_mib is set but VRAM cannot be measured. |
 | `gpu_wait_ms` | number | Present when the call took a machine-wide GPU slot (GPU sessions, config.gpu_slots > 0): milliseconds it queued for the slot and for free VRAM before rendering. |
-| `path` | null | string | Config file that was written, or null when persisting failed. |
+| `path` | null | string | Config file that was written, or null when not persisted. |
 | `persist_error` | null | string | Why the config file could not be written, or null. |
-| `persisted` | boolean | True when the config file was written. |
+| `persisted` | boolean | True when the config file was written (persist true). |
 | `pool_size` | integer (min 0) | Config pool_size after this call (= size). |
 | `previous_size` | integer (min 0) | Worker slots before this call. |
 | `requested` | integer (min 0) | Size asked for. |
@@ -5852,7 +5861,7 @@ Also accepts the [job options](#job-options) to run as a background job.
 
 Render a frame range to numbered PNG files, optionally split across warm workers and encoded to MP4. Use render.contact_sheet for a quick motion review.
 
-**Description:** Renders frame_start..frame_end (with step) into out_dir as frame_####.png. Work is split into contiguous chunks; each chunk is rendered by ONE ba_render_anim call so the render dependency graph and shaders are reused across frames, and per-chunk timings are reported. workers=1 renders in this session daemon. workers>1 (default: the pool size from pool.scale, 1 without a pool) splits the frames into that many contiguous slices across this session's warm worker daemons: the pool grows to that size if needed (clamped by max_workers and, in GPU sessions, the VRAM guard; see pool_warnings), each worker opens a copy of the session's current state and renders its slice with the same parameters, and the frames are identical to a workers=1 render (same scene, same seeds). Progress is the sum of the workers' frames; job.cancel cancels every worker's slice. frame_stats are computed here over the merged sequence in frame order; fewer than two available workers falls back to rendering here, with a warning. Every expected frame file is verified to exist. Optional encode_mp4 assembles the frames with ffmpeg (H.264, yuv420p, scene fps unless fps is given). Render overrides are restored afterwards; the persistent scene settings are untouched. Returns the output directory, frame file list, chunk timings, the engine, samples, resolution and device the frames rendered with, and optional video path.
+**Description:** Renders frame_start..frame_end (with step) into out_dir as frame_####.png. Work is split into contiguous chunks; each chunk is rendered by ONE ba_render_anim call so the render dependency graph and shaders are reused across frames, and per-chunk timings are reported. workers=1 renders in this session daemon. workers>1 (default: the pool size from pool.scale, 1 without a pool) splits the frames into that many contiguous slices across this session's warm worker daemons: the pool grows to that size if needed (clamped by max_workers and, in GPU sessions, the VRAM guard; see pool_warnings), each worker opens a copy of the session's current state and renders its slice with the same parameters, and the frames are identical to a workers=1 render (same scene, same seeds). Progress is the sum of the workers' frames; job.cancel cancels every worker's slice. frame_stats are computed here over the merged sequence in frame order; fewer than two available workers falls back to rendering here, with a warning. As a background job it still occupies this session (workers or not): later scene commands in the session wait for it, so use another session for other scene work meanwhile. Every expected frame file is verified to exist. Optional encode_mp4 assembles the frames with ffmpeg (H.264, yuv420p, scene fps unless fps is given). Render overrides are restored afterwards; the persistent scene settings are untouched. Returns the output directory, frame file list, chunk timings, the engine, samples, resolution and device the frames rendered with, and optional video path.
 
 **When to use:** Use for full animation output to disk or a review MP4. Use render.contact_sheet for quick motion review, render.frame for one final still, and render.preview for look-dev. Prefer workers>1 only when the scene has multiple parallel-safe chunks and the pool is warm.
 

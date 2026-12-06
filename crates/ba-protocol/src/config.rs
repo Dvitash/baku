@@ -35,10 +35,14 @@ pub const ENV_OVERRIDES: &[&str] = &[
     "BLENDER_AGENT_GPU_MIN_FREE_MIB",
     "BLENDER_AGENT_GPU_SLOT_PREFIX",
     "BLENDER_AGENT_GPU_SLOTS_FOR_CPU_RENDERS",
+    "BLENDER_AGENT_GPU_WAIT_TIMEOUT_MS",
 ];
 
 /// Default number of machine-wide GPU slots (config gpu_slots).
 pub const DEFAULT_GPU_SLOTS: usize = 2;
+
+/// Default bound on a synchronous request's GPU admission wait (config gpu_wait_timeout_ms).
+pub const DEFAULT_GPU_WAIT_TIMEOUT_MS: u64 = 60_000;
 
 /// Default cap on warm worker daemons per session (config max_workers).
 pub const DEFAULT_MAX_WORKERS: usize = 8;
@@ -99,6 +103,9 @@ pub struct BaConfig {
     /// Renders in GPU-free daemons (Cycles on the CPU) take GPU slots too (tests, or throttling
     /// CPU renders).
     pub gpu_slots_for_cpu_renders: bool,
+    /// A synchronous request gives up waiting for a GPU slot / free VRAM after this many
+    /// milliseconds (0 = only default_timeout_ms applies); background jobs keep waiting.
+    pub gpu_wait_timeout_ms: u64,
 }
 
 impl Default for BaConfig {
@@ -123,6 +130,7 @@ impl Default for BaConfig {
             gpu_min_free_mib: 0,
             gpu_slot_prefix: None,
             gpu_slots_for_cpu_renders: false,
+            gpu_wait_timeout_ms: DEFAULT_GPU_WAIT_TIMEOUT_MS,
         }
     }
 }
@@ -346,6 +354,9 @@ impl BaConfig {
         if let Some(value) = clean(&mut get, "BLENDER_AGENT_GPU_SLOTS_FOR_CPU_RENDERS") {
             self.gpu_slots_for_cpu_renders =
                 parse_bool("BLENDER_AGENT_GPU_SLOTS_FOR_CPU_RENDERS", &value)?;
+        }
+        if let Some(value) = clean(&mut get, "BLENDER_AGENT_GPU_WAIT_TIMEOUT_MS") {
+            self.gpu_wait_timeout_ms = parse_env("BLENDER_AGENT_GPU_WAIT_TIMEOUT_MS", &value)?;
         }
         Ok(())
     }

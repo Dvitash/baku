@@ -107,7 +107,7 @@ fn fit_state() -> Value {
             "location": vec3("Camera world location."),
             "lens": {"type": "number"},
             "ortho_scale": {"type": "number"},
-            "fill": {"type": ["number", "null"], "description": "Larger of the group's width and height as a share of the frame width and height."},
+            "fill": {"type": ["number", "null"], "description": "The group's share of the frame along fill_axis (max: the larger of its width share and height share)."},
             "bounds": rect("Group extent [u_min, v_min, u_max, v_max] in frame coordinates."),
             "cropped": edges("Frame edges cutting the group."),
             "near_clipped": {"type": "boolean", "description": "Part of the group is behind the camera."}
@@ -240,7 +240,7 @@ pub fn specs() -> Vec<CommandSpec> {
             name: "camera.fit".into(),
             category: "camera".into(),
             summary: "Compute the camera distance or focal length that frames given objects at a target fill; writes it only with apply:true. Use camera.project to check a framing without changing anything.".into(),
-            description: "Frames the objects' combined bounding boxes so their larger side spans fill of the frame (fill 0.8 = 80% of the frame width or height, whichever binds), keeping the camera's direction. mode distance (default, perspective only) moves the camera along its own axes: sideways to centre the group in the frame (center=true, default) and along the view axis to reach the fill; center=false only dollies along the current view axis. mode lens keeps the camera where it is and scales the focal length (or ortho_scale for orthographic cameras), which zooms around the principal point and needs the group entirely in front of the camera. Dry run by default: the result reports the framing before and after; apply=true writes the new camera world matrix (distance) or lens/ortho_scale (lens). Animated camera properties are overwritten by their F-curves on the next frame change.".into(),
+            description: "Frames the objects' combined bounding boxes so they span fill of the frame along fill_axis: max (default) = whichever of the width share (group width / frame width) and height share binds, width or height = that share only (fill 0.6 with fill_axis width = 60% of the frame width). Keeps the camera's direction. mode distance (default, perspective only) moves the camera along its own axes: sideways to centre the group in the frame (center=true, default) and along the view axis to reach the fill; center=false only dollies along the current view axis. mode lens keeps the camera where it is and scales the focal length (or ortho_scale for orthographic cameras), which zooms around the principal point and needs the group entirely in front of the camera. Dry run by default: the result reports the framing before and after; apply=true writes the new camera world matrix (distance) or lens/ortho_scale (lens). Animated camera properties are overwritten by their F-curves on the next frame change.".into(),
             when_to_use: "Use to set up or correct a shot around a subject instead of guessing camera values and re-rendering. Use camera.project to check an existing framing, camera.configure to set explicit camera values or aim with look_at, and object.transform to move the camera freely.".into(),
             side_effects: "None unless apply=true; then the camera object's world transform (distance) or its camera data's lens/ortho_scale (lens) changes.".into(),
             cost_hint: "Cheap; one scene evaluation.".into(),
@@ -249,7 +249,8 @@ pub fn specs() -> Vec<CommandSpec> {
                 "properties": {
                     "camera": camera_param(),
                     "objects": names("Objects to frame (their world bounding boxes together)."),
-                    "fill": {"type": "number", "exclusiveMinimum": 0.0, "maximum": 10.0, "default": 0.8, "description": "Target share of the frame for the group's larger side (width share or height share, whichever is larger)."},
+                    "fill": {"type": "number", "exclusiveMinimum": 0.0, "maximum": 10.0, "default": 0.8, "description": "Target share of the frame along fill_axis."},
+                    "fill_axis": {"type": "string", "enum": ["max", "width", "height"], "default": "max", "description": "What fill measures: width share, height share, or the larger of the two."},
                     "mode": {"type": "string", "enum": ["distance", "lens"], "default": "distance", "description": "distance moves the camera (perspective only); lens changes the focal length, or ortho_scale for orthographic cameras."},
                     "center": {"type": "boolean", "default": true, "description": "distance mode: also move sideways so the group is centred in the frame. false dollies along the current view axis only."},
                     "frame": {"type": "integer", "description": "Evaluate objects and camera at this frame (default: the current frame)."},
@@ -265,12 +266,13 @@ pub fn specs() -> Vec<CommandSpec> {
                     "mode": {"type": "string", "enum": ["distance", "lens"]},
                     "frame": {"type": "integer"},
                     "fill_target": {"type": "number"},
+                    "fill_axis": {"type": "string", "enum": ["max", "width", "height"]},
                     "applied": {"type": "boolean"},
                     "converged": {"type": "boolean", "description": "The distance solve reached the target fill (and centring); always true for lens."},
                     "before": fit_state(),
                     "after": fit_state()
                 },
-                "required": ["camera", "mode", "frame", "fill_target", "applied", "converged", "before", "after"]
+                "required": ["camera", "mode", "frame", "fill_target", "fill_axis", "applied", "converged", "before", "after"]
             }),
             examples: vec![
                 CommandExample { params: json!({"objects": ["Cube"]}), note: "Dry run: where the active camera would move to frame the cube at 80%.".into() },

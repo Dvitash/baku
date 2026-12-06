@@ -622,6 +622,7 @@ impl Projection {
         out
     }
 
+    #[cfg(test)]
     fn fill(&self) -> Option<f64> {
         self.bounds.map(|[u0, v0, u1, v1]| (u1 - u0).max(v1 - v0))
     }
@@ -1004,12 +1005,50 @@ pub fn handle_visible(ctx: &mut CommandContext<'_>, params: &Value) -> Result<Va
 // camera.fit
 // ---------------------------------------------------------------------------
 
-fn fit_state(cam: &Camera, p: &Projection) -> Value {
+/// What camera.fit's fill measures: the group's share of the frame width, of its height, or
+/// the larger of the two.
+#[derive(Clone, Copy, PartialEq, Debug)]
+enum FillAxis {
+    Width,
+    Height,
+    Max,
+}
+
+impl FillAxis {
+    fn parse(params: &Value) -> Result<Self, CommandError> {
+        match params.get("fill_axis").and_then(Value::as_str) {
+            None | Some("max") => Ok(Self::Max),
+            Some("width") => Ok(Self::Width),
+            Some("height") => Ok(Self::Height),
+            Some(other) => Err(validation(format!(
+                "fill_axis must be width, height or max (got '{other}')"
+            ))),
+        }
+    }
+
+    fn extent(self, [u0, v0, u1, v1]: [f64; 4]) -> f64 {
+        match self {
+            Self::Width => u1 - u0,
+            Self::Height => v1 - v0,
+            Self::Max => (u1 - u0).max(v1 - v0),
+        }
+    }
+
+    fn name(self) -> &'static str {
+        match self {
+            Self::Width => "width",
+            Self::Height => "height",
+            Self::Max => "max",
+        }
+    }
+}
+
+fn fit_state(cam: &Camera, p: &Projection, axis: FillAxis) -> Value {
     json!({
         "location": round_vec3(cam.location()),
         "lens": r5(cam.lens),
         "ortho_scale": r5(cam.ortho_scale),
-        "fill": p.fill().map(r5),
+        "fill": p.bounds.map(|b| r5(axis.extent(b))),
         "bounds": p.bounds.map(round_vec3),
         "cropped": p.cropped(),
         "near_clipped": p.near_clipped,
@@ -1024,6 +1063,7 @@ pub fn handle_fit(ctx: &mut CommandContext<'_>, params: &Value) -> Result<Value,
         ));
     }
     let fill = params.get("fill").and_then(Value::as_f64).unwrap_or(0.8);
+    let axis = FillAxis::parse(params)?;
     let lens_mode = params.get("mode").and_then(Value::as_str) == Some("lens");
     let center = params
         .get("center")
@@ -1053,7 +1093,8 @@ pub fn handle_fit(ctx: &mut CommandContext<'_>, params: &Value) -> Result<Value,
 
     let (fitted, converged) = if lens_mode {
         let current = before
-            .fill()
+            .bounds
+            .map(|b| axis.extent(b))
             .filter(|e| *e > EPS && !before.near_clipped && !before.behind);
         let Some(current) = current else {
             return Err(CommandError::new(
@@ -1071,7 +1112,7 @@ pub fn handle_fit(ctx: &mut CommandContext<'_>, params: &Value) -> Result<Value,
             )
             .with_hint("Use mode \"lens\", which sets ortho_scale for orthographic cameras."));
         }
-        fit_distance(cam, &points, &edges, fill, center)
+        fit_distance(cam, &points, &edges, fill, axis, center)
     };
     let after = project_points(&fitted, &points, &edges);
 
@@ -1101,21 +1142,23 @@ pub fn handle_fit(ctx: &mut CommandContext<'_>, params: &Value) -> Result<Value,
         "mode": if lens_mode { "lens" } else { "distance" },
         "frame": frame.frame,
         "fill_target": r5(fill),
+        "fill_axis": axis.name(),
         "applied": apply,
         "converged": converged,
-        "before": fit_state(cam, &before),
-        "after": fit_state(&fitted, &after),
+        "before": fit_state(cam, &before, axis),
+        "after": fit_state(&fitted, &after, axis),
     }))
 }
 
 /// Move a perspective camera along its own axes (direction unchanged) until the group's
-/// projected bounds span `fill` of the frame on their binding side, centred when `center`.
+/// projected bounds span `fill` of the frame along `axis`, centred when `center`.
 /// Fixed-point iteration on the depth of the group centre; each step projects every corner.
 fn fit_distance(
     cam: &Camera,
     points: &[V3],
     edges: &[(usize, usize)],
     fill: f64,
+    axis: FillAxis,
     center: bool,
 ) -> (Camera, bool) {
     let (lo, hi) = aabb_of(points);
@@ -1140,7 +1183,7 @@ fn fit_distance(
             loc = sub(loc, scale(forward, radius));
             continue;
         };
-        let e = (u1 - u0).max(v1 - v0);
+        let e = axis.extent([u0, v0, u1, v1]);
         let (du, dv) = ((u0 + u1) * 0.5 - 0.5, (v0 + v1) * 0.5 - 0.5);
         if (e - fill).abs() < 1e-7 && (!center || (du.abs() < 1e-7 && dv.abs() < 1e-7)) {
             return (cam.moved_to(loc), true);
@@ -1580,16 +1623,38 @@ mod tests {
     fn fit_distance_converges_and_centres() {
         let cam = persp_camera(35.0, (1920.0, 1080.0), "AUTO", (0.1, 0.0));
         let pts = box_corners([2.0, 1.0, -30.0], [3.0, 4.0, -28.0]);
-        let (fitted, converged) = fit_distance(&cam, &pts, &box_edges(), 0.6, true);
+        let (fitted, converged) = fit_distance(&cam, &pts, &box_edges(), 0.6, FillAxis::Max, true);
         assert!(converged);
         let [u0, v0, u1, v1] = project_points(&fitted, &pts, &box_edges()).bounds.unwrap();
         assert!(((u1 - u0).max(v1 - v0) - 0.6).abs() < 1e-5);
         assert!(((u0 + u1) * 0.5 - 0.5).abs() < 1e-5 && ((v0 + v1) * 0.5 - 0.5).abs() < 1e-5);
         // Dolly only: the camera stays on its own view axis.
-        let (dolly, converged) = fit_distance(&cam, &pts, &box_edges(), 0.3, false);
+        let (dolly, converged) = fit_distance(&cam, &pts, &box_edges(), 0.3, FillAxis::Max, false);
         assert!(converged);
         let moved = dolly.location();
         assert!(moved[0].abs() < 1e-9 && moved[1].abs() < 1e-9);
+    }
+
+    #[test]
+    fn fill_axis_picks_the_measured_share() {
+        // A tall box in a 16:9 frame: max binds on its height, width measures the width.
+        let cam = persp_camera(35.0, (1920.0, 1080.0), "AUTO", (0.0, 0.0));
+        let pts = box_corners([-1.0, -2.0, -30.0], [1.0, 2.0, -28.0]);
+        for (axis, share) in [
+            (FillAxis::Width, 0.6),
+            (FillAxis::Height, 0.6),
+            (FillAxis::Max, 0.6),
+        ] {
+            let (fitted, converged) = fit_distance(&cam, &pts, &box_edges(), share, axis, true);
+            assert!(converged, "{axis:?}");
+            let bounds = project_points(&fitted, &pts, &box_edges()).bounds.unwrap();
+            assert!((axis.extent(bounds) - share).abs() < 1e-5, "{axis:?}");
+        }
+        let [u0, v0, u1, v1] = [0.2, 0.1, 0.4, 0.9];
+        assert_eq!(FillAxis::Max.extent([u0, v0, u1, v1]), v1 - v0);
+        assert_eq!(FillAxis::Width.extent([u0, v0, u1, v1]), u1 - u0);
+        assert!(FillAxis::parse(&json!({"fill_axis": "diagonal"})).is_err());
+        assert_eq!(FillAxis::parse(&json!({})).unwrap(), FillAxis::Max);
     }
 
     #[test]

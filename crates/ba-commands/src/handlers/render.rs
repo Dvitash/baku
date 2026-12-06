@@ -3608,6 +3608,21 @@ pub fn handle_sequence(
 // Registration
 // --------------------------------------------------------------------------- //
 
+/// A render.sequence that ran out of GPU memory reports how many workers it asked for and
+/// how many the pool had.
+fn with_workers_on_out_of_memory(mut error: CommandError, params: &Value) -> CommandError {
+    if let Some(details) = error.details.as_mut().and_then(Value::as_object_mut)
+        && details.get("gpu_out_of_memory") == Some(&json!(true))
+    {
+        details.insert(
+            "workers_requested".into(),
+            params.get("workers").cloned().unwrap_or(Value::Null),
+        );
+        details.insert("pool_size".into(), json!(super::pool::pool_size()));
+    }
+    error
+}
+
 pub fn register(reg: &mut HandlerRegistry) {
     reg.register("render.configure", handle_configure);
     reg.register("render.preview", |ctx, p| {
@@ -3623,6 +3638,7 @@ pub fn register(reg: &mut HandlerRegistry) {
     });
     reg.register("render.sequence", |ctx, p| {
         run_captured(|| handle_sequence(ctx, p))
+            .map_err(|e| with_workers_on_out_of_memory(e, p))
             .map_err(|e| with_gpu_free_retry(e, "render.sequence"))
     });
 }

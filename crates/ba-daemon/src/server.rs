@@ -464,7 +464,7 @@ fn submit_job(
             "state": record.state.as_str(),
             "priority": priority,
             "priority_label": priority_label,
-            "hint": format!("Call job.wait {{\"job_id\": \"{}\"}} when you need the result (stream_progress: true adds per-frame ProgressEvent frames); job.status only for a one-off peek.", record.id),
+            "hint": format!("Call job.wait {{\"job_id\": \"{}\"}} when you need the result (stream_progress: true adds per-frame ProgressEvent frames); job.status only for a one-off peek. Jobs run on this session's actor: its later scene commands wait until the job is done (job.*, session.ping, config.get and pool.status still answer), so do other scene work in another session.", record.id),
         }),
         ms(started),
     )

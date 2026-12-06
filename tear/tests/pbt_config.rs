@@ -5,11 +5,11 @@
 //! - BaConfig is JSON with every field defaulted: save_to then load_file round-trips any config,
 //!   the file is pretty JSON with a trailing newline, a missing/blank file is the default, a
 //!   missing field takes its default and an unknown field is ignored.
-//! - ENV_OVERRIDES lists, in order, the 19 canonical BLENDER_AGENT_* variables mapped by name to
+//! - ENV_OVERRIDES lists, in order, the 20 canonical BLENDER_AGENT_* variables mapped by name to
 //!   gpu, default_engine, cycles_device, pool_size, max_workers, prewarm_shaders, cache_dir,
 //!   default_timeout_ms, python_timeout_ms, idle_shutdown_secs, log_level, preview_mode,
 //!   inline_thumbnail_max_dim, gl_shader_cache_size, python_health, gpu_slots,
-//!   gpu_min_free_mib, gpu_slot_prefix and gpu_slots_for_cpu_renders.
+//!   gpu_min_free_mib, gpu_slot_prefix, gpu_slots_for_cpu_renders and gpu_wait_timeout_ms.
 //! - Precedence is environment over file over default. Values are trimmed first. Booleans accept
 //!   1/true/yes/on and 0/false/no/off case-insensitively; integer fields parse as integers of
 //!   their field type (Rust's FromStr: decimal digits, optional '+'); text fields reject an
@@ -136,6 +136,11 @@ const KEYS: &[KeySpec] = &[
         "gpu_slots_for_cpu_renders",
         Kind::Bool,
     ),
+    key(
+        "BLENDER_AGENT_GPU_WAIT_TIMEOUT_MS",
+        "gpu_wait_timeout_ms",
+        Kind::U64,
+    ),
 ];
 
 #[derive(Clone, Debug, PartialEq)]
@@ -179,6 +184,7 @@ fn reference_default(env: &str) -> RefValue {
         "BLENDER_AGENT_GPU_MIN_FREE_MIB" => RefValue::UInt(0),
         "BLENDER_AGENT_GPU_SLOT_PREFIX" => RefValue::CacheDir(None),
         "BLENDER_AGENT_GPU_SLOTS_FOR_CPU_RENDERS" => RefValue::Bool(false),
+        "BLENDER_AGENT_GPU_WAIT_TIMEOUT_MS" => RefValue::UInt(60_000),
         other => panic!("unknown reference key {other}"),
     }
 }
@@ -208,6 +214,7 @@ fn field(config: &BaConfig, env: &str) -> RefValue {
         "BLENDER_AGENT_GPU_SLOTS_FOR_CPU_RENDERS" => {
             RefValue::Bool(config.gpu_slots_for_cpu_renders)
         }
+        "BLENDER_AGENT_GPU_WAIT_TIMEOUT_MS" => RefValue::UInt(config.gpu_wait_timeout_ms),
         other => panic!("unknown reference key {other}"),
     }
 }
@@ -387,7 +394,11 @@ fn config_gen() -> Gen<BaConfig> {
             text(),
             r#gen::u32_range(0..=u32::MAX),
         )),
-        r#gen::tuple((r#gen::u64_range(0..=u64::MAX), r#gen::bool())),
+        r#gen::tuple((
+            r#gen::u64_range(0..=u64::MAX),
+            r#gen::bool(),
+            r#gen::u64_range(0..=u64::MAX),
+        )),
         r#gen::tuple((
             r#gen::u64_range(0..=u64::MAX).map(|n| n as usize),
             r#gen::u64_range(0..=u64::MAX),
@@ -400,7 +411,7 @@ fn config_gen() -> Gen<BaConfig> {
             (gpu, default_engine, cycles_device, pool_size, max_workers),
             (prewarm_shaders, cache_dir, default_timeout_ms, python_timeout_ms),
             (idle_shutdown_secs, log_level, preview_mode, inline_thumbnail_max_dim),
-            (gl_shader_cache_size, python_health),
+            (gl_shader_cache_size, python_health, gpu_wait_timeout_ms),
             (gpu_slots, gpu_min_free_mib, gpu_slot_prefix, gpu_slots_for_cpu_renders),
         )| BaConfig {
             gpu,
@@ -422,6 +433,7 @@ fn config_gen() -> Gen<BaConfig> {
             gpu_min_free_mib,
             gpu_slot_prefix,
             gpu_slots_for_cpu_renders,
+            gpu_wait_timeout_ms,
         },
     )
 }

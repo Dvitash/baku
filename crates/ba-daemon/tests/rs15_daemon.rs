@@ -365,6 +365,11 @@ fn client_scenario(socket: &Path, config_path: &Path) {
         accept_hint.starts_with(&format!("Call job.wait {{\"job_id\": \"{progress_job}\"}}")),
         "the accept hint names job.wait for this job first: {accept_hint}"
     );
+    assert!(
+        accept_hint.contains("later scene commands wait")
+            && accept_hint.contains("another session"),
+        "the accept hint says the job occupies the session: {accept_hint}"
+    );
 
     let progress_started = Instant::now();
     let mut watcher = Client::connect_retry(socket, Some(TOKEN));

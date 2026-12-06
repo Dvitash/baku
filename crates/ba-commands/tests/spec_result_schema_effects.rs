@@ -119,6 +119,12 @@ fn side_effecting_results_match_their_result_schema() {
         (down["size"].as_u64(), down["started"].as_u64()),
         (Some(0), Some(0))
     );
+    assert_eq!(down["persisted"], false, "not persisted by default: {down}");
+    assert!(
+        !config_file.exists(),
+        "pool.scale wrote the config file without persist"
+    );
+    let down = h.checked("pool.scale", json!({"size": 0, "persist": true}));
     assert_eq!(down["persisted"], true, "{down}");
     let written: Value = serde_json::from_str(&fs::read_to_string(&config_file).unwrap()).unwrap();
     assert_eq!(written["pool_size"], 0, "config file: {written}");

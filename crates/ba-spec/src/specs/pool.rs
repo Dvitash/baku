@@ -118,14 +118,15 @@ pub fn specs() -> Vec<CommandSpec> {
             name: "pool.scale".into(),
             category: "pool".into(),
             summary: "Start or stop this session's warm worker daemons so exactly size of them run (0 stops all). Use it before a parallel render.sequence; pool.status shows the workers.".into(),
-            description: "Makes this session daemon run exactly 'size' warm ba-daemon workers: it starts missing ones (in parallel; also restarting workers that idled out) and stops the highest slots beyond size. Workers are sessions <session>.pool-N with their own sockets and tokens, the session's config file, GPU mode (GPU only when this session was started with GPU init) and shared shader cache; each new worker opens a copy of the session's current state. They stop with the session: session.shutdown, idle shutdown and 'ba daemon stop --session NAME' stop them, a crashed session's workers stop themselves within a second, and they idle out after idle_shutdown_secs like any daemon. size is clamped to config max_workers. In a GPU session the first worker renders one frame of the scene while its peak VRAM is measured (at least the session daemon's own VRAM); more workers start only while free VRAM (nvidia-smi, minus what running workers may still grow to that estimate) fits the estimate per worker plus 1024 MiB of headroom, so fewer may start, with a VRAM_LIMIT warning. The granted size is also written to config pool_size (informational; nothing spawns from it at start). A pool worker refuses this command (INVALID_STATE).".into(),
+            description: "Makes this session daemon run exactly 'size' warm ba-daemon workers: it starts missing ones (in parallel; also restarting workers that idled out) and stops the highest slots beyond size. Workers are sessions <session>.pool-N with their own sockets and tokens, the session's config file, GPU mode (GPU only when this session was started with GPU init) and shared shader cache; each new worker opens a copy of the session's current state. They stop with the session: session.shutdown, idle shutdown and 'ba daemon stop --session NAME' stop them, a crashed session's workers stop themselves within a second, and they idle out after idle_shutdown_secs like any daemon. size is clamped to config max_workers. In a GPU session the first worker renders one frame of the scene while its peak VRAM is measured (at least the session daemon's own VRAM); more workers start only while free VRAM (nvidia-smi, minus what running workers may still grow to that estimate) fits the estimate per worker plus 1024 MiB of headroom, so fewer may start, with a VRAM_LIMIT warning. The granted size becomes the live config pool_size; persist true also writes it to the config file (informational; nothing spawns from it at start). A pool worker refuses this command (INVALID_STATE).".into(),
             when_to_use: "Use before a parallel render.sequence (whose workers default to the pool size) or pool.prewarm, and with size 0 to release the workers' memory and VRAM when done. Use pool.status to watch them; session.shutdown stops the session and its workers.".into(),
-            side_effects: "Starts or stops ba-daemon worker processes (each a full Blender holding RAM, and VRAM in GPU sessions), saves a temporary copy of the scene for new workers to open (removed afterwards), and writes pool_size to the config file. Does not change this session's scene.".into(),
+            side_effects: "Starts or stops ba-daemon worker processes (each a full Blender holding RAM, and VRAM in GPU sessions), saves a temporary copy of the scene for new workers to open (removed afterwards), and with persist true writes pool_size to the config file. Does not change this session's scene.".into(),
             cost_hint: "Starting workers boots and loads the scene in each; stopping is quick.".into(),
             params_schema: json!({
                 "type": "object",
                 "properties": {
-                    "size": {"type": "integer", "minimum": 0, "maximum": 64, "description": "Exact number of warm workers to run (0 stops them all); clamped to config max_workers."}
+                    "size": {"type": "integer", "minimum": 0, "maximum": 64, "description": "Exact number of warm workers to run (0 stops them all); clamped to config max_workers."},
+                    "persist": {"type": "boolean", "default": false, "description": "Also write pool_size to the config file (informational only)."}
                 },
                 "required": ["size"],
                 "additionalProperties": false
@@ -142,8 +143,8 @@ pub fn specs() -> Vec<CommandSpec> {
                     "workers": worker_rows_schema(),
                     "warnings": pool_warnings_schema(),
                     "pool_size": {"type": "integer", "minimum": 0, "description": "Config pool_size after this call (= size)."},
-                    "persisted": {"type": "boolean", "description": "True when the config file was written."},
-                    "path": {"type": ["string", "null"], "description": "Config file that was written, or null when persisting failed."},
+                    "persisted": {"type": "boolean", "description": "True when the config file was written (persist true)."},
+                    "path": {"type": ["string", "null"], "description": "Config file that was written, or null when not persisted."},
                     "persist_error": {"type": ["string", "null"], "description": "Why the config file could not be written, or null."}
                 },
                 "required": ["previous_size", "requested", "size", "started", "stopped", "gpu", "workers", "warnings", "pool_size", "persisted", "path", "persist_error"],
