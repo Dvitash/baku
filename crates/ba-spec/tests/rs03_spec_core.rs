@@ -256,7 +256,7 @@ fn catalog_has_expected_core_commands() {
     for (prefix, expected) in [
         ("session.", 6usize),
         ("snapshot.", 5),
-        ("scene.", 3),
+        ("scene.", 5),
         ("config.", 3),
         ("job.", 4),
         ("pool.", 3),

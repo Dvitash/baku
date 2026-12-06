@@ -21,7 +21,7 @@ across commands.
   `python.run_file`. No Python file or Python call exists in our own code.
 
 Status: Milestone 2, the pure-Rust in-process rewrite, integrated on `main`
-(all 77 commands backed by direct C++ C ABI primitives; embedded Python is used
+(all 83 commands backed by direct C++ C ABI primitives; embedded Python is used
 only by `python.*` and `addon.*`). The Milestone 1 Python implementation is
 archived at tag `python-m1`.
 

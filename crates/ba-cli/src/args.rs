@@ -15,7 +15,7 @@
 //!     are consumed verbatim as that flag's value.
 //!   * Repeating a single-valued global flag with conflicting values (e.g.
 //!     `--session a daemon stop --session b`) fails with `PARSE_ERROR`.
-//!   * None of the 77 registered commands declare a top-level parameter named
+//!   * None of the 83 registered commands declare a top-level parameter named
 //!     after a global flag; if a command ever needs a literal parameter with a
 //!     matching name, pass it via `--json '{...}'` or after `--`.
 //!   * `--params` is an alias of `--json` except on commands that declare a

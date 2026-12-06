@@ -688,7 +688,7 @@ index 293f1cd3..63f229f2 100644
  {
    /* Ensure within GPU render boundary. */
 diff --git a/source/creator/CMakeLists.txt b/source/creator/CMakeLists.txt
-index 75b66379..7c154355 100644
+index 75b66379..ac47a192 100644
 --- a/source/creator/CMakeLists.txt
 +++ b/source/creator/CMakeLists.txt
 @@ -11,10 +11,17 @@ set(INC
@@ -709,7 +709,7 @@ index 75b66379..7c154355 100644
    PRIVATE bf::blenlib
    PRIVATE bf::bmesh
    bf_compositor
-@@ -298,7 +305,27 @@ endif()
+@@ -298,7 +305,28 @@ endif()
  add_c_and_cxx_flags_custom_test(blender)
  
  # message(STATUS "Configuring blender")
@@ -722,6 +722,7 @@ index 75b66379..7c154355 100644
 +    ba_shim_nodes.cc
 +    ba_shim_anim.cc
 +    ba_shim_extra.cc
++    ba_shim_spatial.cc
 +    ba_shim_health.cc
 +    ba_shim.h
 +    ba_shim_internal.hh
@@ -738,7 +739,7 @@ index 75b66379..7c154355 100644
    add_definitions(-DWITH_PYTHON_MODULE)
  
    # Creates `./bpy/__init__.so` which can be imported as a Python module.
-@@ -854,6 +881,10 @@ if(UNIX AND NOT APPLE)
+@@ -854,6 +882,10 @@ if(UNIX AND NOT APPLE)
        DESTINATION "."
      )
  
@@ -4737,10 +4738,10 @@ index 00000000..7e2d7071
 +}  // extern "C"
 diff --git a/source/creator/ba_shim_extra.cc b/source/creator/ba_shim_extra.cc
 new file mode 100644
-index 00000000..a4aeb275
+index 00000000..23952d0c
 --- /dev/null
 +++ b/source/creator/ba_shim_extra.cc
-@@ -0,0 +1,1064 @@
+@@ -0,0 +1,1068 @@
 +/* SPDX-FileCopyrightText: 2026 blender-agent contributors
 + * SPDX-License-Identifier: GPL-3.0-or-later
 + *
@@ -5289,6 +5290,10 @@ index 00000000..a4aeb275
 +
 +    *out_json = dup_cstr(serialize_json_val(*out));
 +    return BA_OK;
++  }
++
++  if (std::strncmp(op, "spatial_", 8) == 0) {
++    return spatial_op_json(C, op, d, out_json);
 +  }
 +
 +  set_error(std::string("Unknown inspect op: ") + (op ? op : ""));
@@ -6182,10 +6187,10 @@ index 00000000..11edc826
 +}  // namespace blender::ba_internal
 diff --git a/source/creator/ba_shim_internal.hh b/source/creator/ba_shim_internal.hh
 new file mode 100644
-index 00000000..00907c5f
+index 00000000..e617195c
 --- /dev/null
 +++ b/source/creator/ba_shim_internal.hh
-@@ -0,0 +1,90 @@
+@@ -0,0 +1,95 @@
 +/* SPDX-FileCopyrightText: 2026 blender-agent contributors
 + * SPDX-License-Identifier: GPL-3.0-or-later
 + */
@@ -6254,6 +6259,11 @@ index 00000000..00907c5f
 +                            const io::serialize::Value &val,
 +                            std::string &err_out);
 +ID *find_id_by_name(Main *bmain, const char *kind, const char *name);
++/** The spatial_* ops of ba_inspect_op_json (ba_shim_spatial.cc). */
++int32_t spatial_op_json(bContext *C,
++                        const char *op,
++                        const io::serialize::DictionaryValue *d,
++                        char **out_json);
 +
 +/**
 + * Objects disabled in viewports (hide_viewport) are not evaluated by the viewport depsgraph, so
@@ -9700,6 +9710,620 @@ index 00000000..ebf49ca7
 +}
 +
 +}  // extern "C"
+diff --git a/source/creator/ba_shim_spatial.cc b/source/creator/ba_shim_spatial.cc
+new file mode 100644
+index 00000000..be3be80d
+--- /dev/null
++++ b/source/creator/ba_shim_spatial.cc
+@@ -0,0 +1,608 @@
++/* SPDX-FileCopyrightText: 2026 blender-agent contributors
++ * SPDX-License-Identifier: GPL-3.0-or-later
++ *
++ * Spatial query facts: per-frame camera data and object world bounds, camera-space extents of
++ * evaluated mesh vertices, ray casts against evaluated meshes and mesh-mesh intersection tests.
++ * Projection, framing and overlap logic live in Rust; this file only gathers evaluated data and
++ * runs the BVH queries.
++ */
++
++#include "ba_shim_internal.hh"
++
++#include <algorithm>
++#include <cfloat>
++#include <cmath>
++#include <cstring>
++#include <map>
++#include <set>
++#include <string>
++#include <vector>
++
++#include "BLI_kdopbvh.hh"
++#include "BLI_math_geom_c.hh"
++#include "BLI_math_matrix.hh"
++#include "BLI_math_vector.hh"
++
++#include "DNA_camera_types.h"
++#include "DNA_layer_types.h"
++#include "DNA_mesh_types.h"
++#include "DNA_object_types.h"
++#include "DNA_scene_types.h"
++
++#include "BKE_bvh.hh"
++#include "BKE_layer.hh"
++#include "BKE_mesh.hh"
++#include "BKE_object.hh"
++#include "BKE_scene.hh"
++
++#include "DEG_depsgraph.hh"
++#include "DEG_depsgraph_query.hh"
++
++using namespace blender;
++using namespace blender::io::serialize;
++using namespace blender::ba_internal;
++
++namespace {
++
++const Value *get(const DictionaryValue *d, const char *key)
++{
++  const std::shared_ptr<Value> *v = d ? d->lookup(key) : nullptr;
++  return v ? v->get() : nullptr;
++}
++
++const ArrayValue *get_array(const DictionaryValue *d, const char *key)
++{
++  const Value *v = get(d, key);
++  return v ? v->as_array_value() : nullptr;
++}
++
++double num(const Value *v, double fallback)
++{
++  if (!v) return fallback;
++  if (const auto *i = v->as_int_value()) return double(i->value());
++  if (const auto *f = v->as_double_value()) return f->value();
++  return fallback;
++}
++
++bool vec3_of(const Value *v, float3 &r)
++{
++  const auto *a = v ? v->as_array_value() : nullptr;
++  if (!a || a->elements().size() != 3) return false;
++  for (int i = 0; i < 3; ++i) r[i] = float(num(a->elements()[i].get(), 0.0));
++  return true;
++}
++
++std::vector<std::string> names_of(const DictionaryValue *d, const char *key, bool *r_present)
++{
++  std::vector<std::string> out;
++  const Value *v = get(d, key);
++  if (r_present) *r_present = v && v->as_array_value();
++  if (const auto *a = v ? v->as_array_value() : nullptr) {
++    for (const auto &e : a->elements()) {
++      if (const auto *s = e->as_string_value()) out.push_back(s->value());
++    }
++  }
++  return out;
++}
++
++bool is_geometry_type(short type)
++{
++  switch (type) {
++    case OB_MESH:
++    case OB_CURVES_LEGACY:
++    case OB_SURF:
++    case OB_FONT:
++    case OB_MBALL:
++    case OB_VOLUME:
++    case OB_POINTCLOUD:
++    case OB_CURVES:
++    case OB_GREASE_PENCIL:
++      return true;
++    default:
++      return false;
++  }
++}
++
++/** Geometry objects of the active view layer that render: base enabled for render (collection
++ * not excluded or render-disabled) and the object's own hide_render off. */
++std::vector<Object *> renderable_objects(Main *bmain, Scene *scene, ViewLayer *vl)
++{
++  std::vector<Object *> out;
++  BKE_view_layer_synced_ensure(*bmain, scene, vl);
++  for (Base &base : *BKE_view_layer_object_bases_get(vl)) {
++    Object *ob = base.object;
++    if (!ob || !is_geometry_type(ob->type)) continue;
++    if ((base.flag & BASE_ENABLED_RENDER) == 0) continue;
++    if (ob->visibility_flag & OB_HIDE_RENDER) continue;
++    out.push_back(ob);
++  }
++  return out;
++}
++
++/** Resolve the requested object names (or every renderable geometry object when absent). */
++std::vector<Object *> resolve_objects(Main *bmain,
++                                      Scene *scene,
++                                      ViewLayer *vl,
++                                      const DictionaryValue *d,
++                                      const char *key,
++                                      std::vector<std::string> &r_missing)
++{
++  bool present = false;
++  std::vector<std::string> names = names_of(d, key, &present);
++  if (!present) return renderable_objects(bmain, scene, vl);
++  std::vector<Object *> out;
++  for (const std::string &n : names) {
++    if (Object *ob = find_object(bmain, n.c_str())) out.push_back(ob);
++    else r_missing.push_back(n);
++  }
++  return out;
++}
++
++void append_matrix(DictionaryValue &d, const char *key, const float4x4 &m)
++{
++  auto a = d.append_array(key);
++  for (int r = 0; r < 4; ++r) {
++    for (int c = 0; c < 4; ++c) a->append_double(m[c][r]);
++  }
++}
++
++void append_v3(DictionaryValue &d, const char *key, const float3 &v)
++{
++  auto a = d.append_array(key);
++  for (int i = 0; i < 3; ++i) a->append_double(v[i]);
++}
++
++const char *sensor_fit_name(char fit)
++{
++  switch (fit) {
++    case CAMERA_SENSOR_FIT_HOR: return "HORIZONTAL";
++    case CAMERA_SENSOR_FIT_VERT: return "VERTICAL";
++    default: return "AUTO";
++  }
++}
++
++const char *camera_type_name(char type)
++{
++  switch (type) {
++    case CAM_ORTHO: return "ORTHO";
++    case CAM_PANO: return "PANO";
++    case CAM_CUSTOM: return "CUSTOM";
++    default: return "PERSP";
++  }
++}
++
++/** Evaluate the scene at frame (when it differs from the current one) for the lifetime of the
++ * scope, restoring the current frame afterwards. */
++struct FrameScope {
++  Scene *scene;
++  Depsgraph *dg;
++  int prev;
++  bool changed = false;
++  FrameScope(Scene *scene, Depsgraph *dg) : scene(scene), dg(dg), prev(scene->r.cfra) {}
++  void go(int frame)
++  {
++    if (frame == scene->r.cfra) return;
++    scene->r.cfra = frame;
++    BKE_scene_graph_update_for_newframe(dg);
++    changed = true;
++  }
++  ~FrameScope()
++  {
++    if (changed) {
++      scene->r.cfra = prev;
++      BKE_scene_graph_update_for_newframe(dg);
++    }
++  }
++};
++
++/** Camera-space extent of an evaluated mesh: vertices in front of the near plane are divided by
++ * their depth (perspective) or kept as is (orthographic). */
++void append_exact_extent(DictionaryValue &od,
++                         const Object *ev,
++                         const float4x4 &view,
++                         bool perspective,
++                         float near)
++{
++  const Mesh *me = BKE_object_get_evaluated_mesh(ev);
++  if (!me || me->verts_num == 0) {
++    od.append("exact", std::make_shared<NullValue>());
++    return;
++  }
++  const float4x4 m = view * ev->object_to_world();
++  float3 lo(FLT_MAX), hi(-FLT_MAX);
++  int front = 0, behind = 0;
++  for (const float3 &p : me->vert_positions()) {
++    const float3 c = math::transform_point(m, p);
++    const float depth = -c.z;
++    if (perspective && depth < near) {
++      behind++;
++      continue;
++    }
++    const float3 q = perspective ? float3(c.x / depth, c.y / depth, depth) :
++                                   float3(c.x, c.y, depth);
++    lo = math::min(lo, q);
++    hi = math::max(hi, q);
++    front++;
++  }
++  auto e = od.append_dict("exact");
++  e->append_int("front", front);
++  e->append_int("behind", behind);
++  if (front > 0) {
++    append_v3(*e, "min", lo);
++    append_v3(*e, "max", hi);
++  }
++}
++
++bool has_ancestor_in(const Object *ob, const std::set<const Object *> &set)
++{
++  for (const Object *p = ob->parent; p; p = p->parent) {
++    if (set.count(p)) return true;
++  }
++  return false;
++}
++
++/** World-space triangles of an evaluated mesh in a kd-op BVH for overlap tests. */
++struct WorldTris {
++  std::string name;
++  std::vector<float3> verts;
++  Span<int3> tris;
++  BVHTree *tree = nullptr;
++  float3 min = float3(FLT_MAX), max = float3(-FLT_MAX);
++  const Mesh *mesh = nullptr;
++  float4x4 world_to_object;
++  ~WorldTris()
++  {
++    if (tree) BLI_bvhtree_free(tree);
++  }
++};
++
++std::unique_ptr<WorldTris> build_world_tris(const Object *ev)
++{
++  const Mesh *me = BKE_object_get_evaluated_mesh(ev);
++  if (!me || me->faces_num == 0) return nullptr;
++  auto wt = std::make_unique<WorldTris>();
++  wt->name = ev->id.name + 2;
++  wt->mesh = me;
++  wt->world_to_object = ev->world_to_object();
++  const float4x4 &m = ev->object_to_world();
++  const Span<float3> pos = me->vert_positions();
++  wt->verts.resize(pos.size());
++  for (const int i : pos.index_range()) {
++    wt->verts[i] = math::transform_point(m, pos[i]);
++    wt->min = math::min(wt->min, wt->verts[i]);
++    wt->max = math::max(wt->max, wt->verts[i]);
++  }
++  const Span<int> corner_verts = me->corner_verts();
++  const Span<int3> corner_tris = me->corner_tris();
++  wt->tris = corner_tris;
++  wt->tree = BLI_bvhtree_new(int(corner_tris.size()), 0.0f, 4, 6);
++  for (const int t : corner_tris.index_range()) {
++    float co[3][3];
++    for (int k = 0; k < 3; ++k) copy_v3_v3(co[k], wt->verts[corner_verts[corner_tris[t][k]]]);
++    BLI_bvhtree_insert(wt->tree, t, &co[0][0], 3);
++  }
++  BLI_bvhtree_balance(wt->tree);
++  return wt;
++}
++
++struct OverlapData {
++  const WorldTris *a;
++  const WorldTris *b;
++  Span<int> cv_a;
++  Span<int> cv_b;
++  int count = 0;
++  float3 min = float3(FLT_MAX), max = float3(-FLT_MAX);
++};
++
++/** The point lies inside the triangle, away from its edges. */
++bool strictly_inside(const float3 &p, const float3 &v0, const float3 &v1, const float3 &v2)
++{
++  float w[3];
++  interp_weights_tri_v3(w, v0, v1, v2, p);
++  const float eps = 1e-5f;
++  return w[0] > eps && w[1] > eps && w[2] > eps;
++}
++
++/** Counts triangle pairs whose surfaces cross. Surfaces that only touch (an edge or vertex on
++ * the other triangle, as for an object resting on a floor) put the intersection segment on a
++ * triangle boundary and are not counted; coplanar overlaps are not detected at all. */
++bool overlap_cb(void *userdata, int ia, int ib, int /*thread*/)
++{
++  OverlapData &od = *static_cast<OverlapData *>(userdata);
++  const int3 ta = od.a->tris[ia];
++  const int3 tb = od.b->tris[ib];
++  const float3 &a0 = od.a->verts[od.cv_a[ta[0]]];
++  const float3 &a1 = od.a->verts[od.cv_a[ta[1]]];
++  const float3 &a2 = od.a->verts[od.cv_a[ta[2]]];
++  const float3 &b0 = od.b->verts[od.cv_b[tb[0]]];
++  const float3 &b1 = od.b->verts[od.cv_b[tb[1]]];
++  const float3 &b2 = od.b->verts[od.cv_b[tb[2]]];
++  float i1[3], i2[3];
++  if (isect_tri_tri_v3(a0, a1, a2, b0, b1, b2, i1, i2)) {
++    const float3 mid = (float3(i1) + float3(i2)) * 0.5f;
++    if (!strictly_inside(mid, a0, a1, a2) || !strictly_inside(mid, b0, b1, b2)) {
++      return false;
++    }
++    od.count++;
++    od.min = math::min(od.min, math::min(float3(i1), float3(i2)));
++    od.max = math::max(od.max, math::max(float3(i1), float3(i2)));
++  }
++  return false;
++}
++
++/** Point-in-mesh by ray parity against the mesh's own triangle BVH (local space). A skewed ray
++ * direction avoids grazing axis-aligned edges. */
++bool point_inside(const WorldTris &wt, const float3 &world_point)
++{
++  const float3 p = math::transform_point(wt.world_to_object, world_point);
++  const float3 dir = math::normalize(float3(0.8187f, 0.4927f, 0.2945f));
++  int hits = 0;
++  wt.mesh->bvh_tris().ray_intersect_all(bke::bvh::Ray(p, dir),
++                                        [&](const bke::bvh::RayHit & /*hit*/) { hits++; });
++  return (hits % 2) == 1;
++}
++
++}  // namespace
++
++namespace blender::ba_internal {
++
++int32_t spatial_op_json(bContext *C, const char *op, const DictionaryValue *d, char **out_json)
++{
++  Main *bmain = CTX_data_main(C);
++  Scene *scene = CTX_data_scene(C);
++  ViewLayer *vl = CTX_data_view_layer(C);
++
++  if (std::strcmp(op, "spatial_gather") == 0) {
++    std::vector<std::string> missing;
++    std::vector<Object *> objects = resolve_objects(bmain, scene, vl, d, "objects", missing);
++    const bool exact = d && d->lookup_bool("exact").value_or(false);
++    const bool want_camera = d && d->lookup_bool("camera_required").value_or(false);
++    Object *cam_ob = scene->camera;
++    if (d) {
++      if (auto cn = d->lookup_str("camera")) {
++        cam_ob = find_object(bmain, std::string(*cn).c_str());
++        if (!cam_ob) {
++          set_error("Camera object not found: " + std::string(*cn));
++          return BA_ERR_NOT_FOUND;
++        }
++      }
++    }
++    if (want_camera && (!cam_ob || cam_ob->type != OB_CAMERA)) {
++      set_error(cam_ob ? std::string("Not a camera object: ") + (cam_ob->id.name + 2) :
++                         std::string("Scene has no active camera"));
++      return cam_ob ? BA_ERR_INVALID_ARG : BA_ERR_NOT_FOUND;
++    }
++    std::vector<int> frames;
++    if (const ArrayValue *fa = get_array(d, "frames")) {
++      for (const auto &e : fa->elements()) frames.push_back(int(num(e.get(), scene->r.cfra)));
++    }
++    if (frames.empty()) frames.push_back(scene->r.cfra);
++
++    std::vector<Object *> scope_objects(objects.begin(), objects.end());
++    if (cam_ob) scope_objects.push_back(cam_ob);
++    HiddenObjectsEvalScope hidden_scope(C, scope_objects);
++    Depsgraph *dg = CTX_data_ensure_evaluated_depsgraph(C);
++    BKE_scene_graph_update_tagged(dg, bmain);
++
++    auto out = std::make_shared<DictionaryValue>();
++    out->append_int("res_x", scene->r.xsch);
++    out->append_int("res_y", scene->r.ysch);
++    out->append_int("res_pct", scene->r.size);
++    out->append_double("pixel_aspect_x", scene->r.xasp);
++    out->append_double("pixel_aspect_y", scene->r.yasp);
++    out->append_int("frame_current", scene->r.cfra);
++    if (cam_ob) out->append_str("camera", cam_ob->id.name + 2);
++    else out->append("camera", std::make_shared<NullValue>());
++    auto miss = out->append_array("missing");
++    for (const std::string &n : missing) miss->append_str(n);
++
++    FrameScope frame_scope(scene, dg);
++    auto fa = out->append_array("frames");
++    for (const int frame : frames) {
++      frame_scope.go(frame);
++      auto fd = fa->append_dict();
++      fd->append_int("frame", frame);
++      float4x4 view = float4x4::identity();
++      bool perspective = true;
++      float near = 0.1f;
++      if (cam_ob && cam_ob->type == OB_CAMERA) {
++        const Object *cev = DEG_get_evaluated(dg, cam_ob);
++        const Camera *cam = reinterpret_cast<const Camera *>(cev->data);
++        auto cd = fd->append_dict("camera");
++        append_matrix(*cd, "matrix_world", cev->object_to_world());
++        cd->append_str("type", camera_type_name(cam->type));
++        cd->append_double("lens", cam->lens);
++        cd->append_double("ortho_scale", cam->ortho_scale);
++        cd->append_double("sensor_width", cam->sensor_x);
++        cd->append_double("sensor_height", cam->sensor_y);
++        cd->append_str("sensor_fit", sensor_fit_name(cam->sensor_fit));
++        cd->append_double("shift_x", cam->shiftx);
++        cd->append_double("shift_y", cam->shifty);
++        cd->append_double("clip_start", cam->clip_start);
++        cd->append_double("clip_end", cam->clip_end);
++        view = math::invert(math::normalize(cev->object_to_world()));
++        perspective = cam->type != CAM_ORTHO;
++        near = cam->clip_start;
++      }
++      else {
++        fd->append("camera", std::make_shared<NullValue>());
++      }
++      auto oa = fd->append_array("objects");
++      for (Object *ob : objects) {
++        const Object *ev = DEG_get_evaluated(dg, ob);
++        auto od = oa->append_dict();
++        od->append_str("name", ob->id.name + 2);
++        od->append_str("type", object_type_name(ob->type));
++        append_matrix(*od, "matrix_world", ev->object_to_world());
++        const std::optional<Bounds<float3>> b = BKE_object_boundbox_get(const_cast<Object *>(ev));
++        if (b) {
++          append_v3(*od, "bbox_min", b->min);
++          append_v3(*od, "bbox_max", b->max);
++        }
++        if (exact) append_exact_extent(*od, ev, view, perspective, near);
++      }
++    }
++    *out_json = dup_cstr(serialize_json_val(*out));
++    return BA_OK;
++  }
++
++  if (std::strcmp(op, "spatial_raycast") == 0) {
++    std::vector<std::string> missing;
++    std::vector<Object *> candidates = resolve_objects(bmain, scene, vl, d, "objects", missing);
++    std::set<const Object *> exclude;
++    for (const std::string &n : names_of(d, "exclude", nullptr)) {
++      if (Object *ob = find_object(bmain, n.c_str())) exclude.insert(ob);
++    }
++    const bool exclude_children = d && d->lookup_bool("exclude_children").value_or(false);
++    std::vector<Object *> objects;
++    for (Object *ob : candidates) {
++      if (exclude.count(ob) || (exclude_children && has_ancestor_in(ob, exclude))) continue;
++      objects.push_back(ob);
++    }
++    HiddenObjectsEvalScope hidden_scope(C, objects);
++    Depsgraph *dg = CTX_data_ensure_evaluated_depsgraph(C);
++    BKE_scene_graph_update_tagged(dg, bmain);
++
++    auto out = std::make_shared<DictionaryValue>();
++    auto miss = out->append_array("missing");
++    for (const std::string &n : missing) miss->append_str(n);
++    auto hits = out->append_array("hits");
++    const ArrayValue *rays = get_array(d, "rays");
++    if (!rays) {
++      set_error("spatial_raycast needs rays");
++      return BA_ERR_INVALID_ARG;
++    }
++    for (const auto &rv : rays->elements()) {
++      const auto *rd = rv->as_dictionary_value();
++      float3 origin, direction;
++      if (!rd || !vec3_of(get(rd, "origin"), origin) ||
++          !vec3_of(get(rd, "direction"), direction) || math::length(direction) == 0.0f)
++      {
++        set_error("each ray needs origin and a non-zero direction");
++        return BA_ERR_INVALID_ARG;
++      }
++      direction = math::normalize(direction);
++      const float max_dist = float(num(get(rd, "max_distance"), double(FLT_MAX)));
++      float best = max_dist;
++      const Object *best_ob = nullptr;
++      float3 best_co, best_no;
++      int best_face = -1;
++      for (Object *ob : objects) {
++        const Object *ev = DEG_get_evaluated(dg, ob);
++        const Mesh *me = BKE_object_get_evaluated_mesh(ev);
++        if (!me || me->faces_num == 0) continue;
++        /* Local ray with an unnormalized direction: the hit parameter is the world distance. */
++        const float4x4 &imat = ev->world_to_object();
++        const float3 lo = math::transform_point(imat, origin);
++        const float3 ld = math::transform_direction(imat, direction);
++        const std::optional<Bounds<float3>> bounds = me->bounds_min_max();
++        if (!bounds) continue;
++        float tmin = 0.0f;
++        if (!isect_ray_aabb_v3_simple(lo, ld, bounds->min, bounds->max, &tmin, nullptr) ||
++            tmin > best)
++        {
++          continue;
++        }
++        const bke::bvh::Ray ray(lo, ld, best);
++        const std::optional<bke::bvh::RayHit> hit = me->bvh_tris().ray_intersect(ray);
++        if (!hit || hit->distance > best) continue;
++        best = hit->distance;
++        best_ob = ob;
++        best_co = math::transform_point(ev->object_to_world(), hit->position(ray));
++        const float3x3 nmat = math::transpose(float3x3(imat));
++        best_no = math::normalize(nmat * hit->normal);
++        best_face = me->corner_tri_faces()[hit->index];
++      }
++      auto hd = hits->append_dict();
++      hd->append_bool("hit", best_ob != nullptr);
++      if (best_ob) {
++        hd->append_str("object", best_ob->id.name + 2);
++        append_v3(*hd, "location", best_co);
++        append_v3(*hd, "normal", best_no);
++        hd->append_int("face_index", best_face);
++        hd->append_double("distance", best);
++      }
++    }
++    *out_json = dup_cstr(serialize_json_val(*out));
++    return BA_OK;
++  }
++
++  if (std::strcmp(op, "spatial_overlap") == 0) {
++    const ArrayValue *pairs = get_array(d, "pairs");
++    if (!pairs) {
++      set_error("spatial_overlap needs pairs");
++      return BA_ERR_INVALID_ARG;
++    }
++    std::vector<std::pair<Object *, Object *>> todo;
++    std::vector<Object *> involved;
++    for (const auto &pv : pairs->elements()) {
++      const auto *pa = pv->as_array_value();
++      if (!pa || pa->elements().size() != 2) continue;
++      const auto *sa = pa->elements()[0]->as_string_value();
++      const auto *sb = pa->elements()[1]->as_string_value();
++      Object *a = sa ? find_object(bmain, sa->value().c_str()) : nullptr;
++      Object *b = sb ? find_object(bmain, sb->value().c_str()) : nullptr;
++      if (!a || !b) {
++        set_error("Object not found: " + std::string(!a ? (sa ? sa->value() : "") : sb->value()));
++        return BA_ERR_NOT_FOUND;
++      }
++      todo.emplace_back(a, b);
++      involved.push_back(a);
++      involved.push_back(b);
++    }
++    HiddenObjectsEvalScope hidden_scope(C, involved);
++    Depsgraph *dg = CTX_data_ensure_evaluated_depsgraph(C);
++    BKE_scene_graph_update_tagged(dg, bmain);
++    FrameScope frame_scope(scene, dg);
++    if (const Value *fv = get(d, "frame")) frame_scope.go(int(num(fv, scene->r.cfra)));
++
++    std::map<const Object *, std::unique_ptr<WorldTris>> cache;
++    auto tris_of = [&](Object *ob) -> const WorldTris * {
++      auto it = cache.find(ob);
++      if (it == cache.end()) {
++        it = cache.emplace(ob, build_world_tris(DEG_get_evaluated(dg, ob))).first;
++      }
++      return it->second.get();
++    };
++    auto out = std::make_shared<DictionaryValue>();
++    auto rows = out->append_array("pairs");
++    for (auto &[a, b] : todo) {
++      auto row = rows->append_dict();
++      row->append_str("a", a->id.name + 2);
++      row->append_str("b", b->id.name + 2);
++      const WorldTris *ta = tris_of(a);
++      const WorldTris *tb = tris_of(b);
++      if (!ta || !tb) {
++        row->append_bool("has_surface", false);
++        continue;
++      }
++      row->append_bool("has_surface", true);
++      OverlapData od{ta, tb, ta->mesh->corner_verts(), tb->mesh->corner_verts()};
++      /* Without BVH_OVERLAP_RETURN_PAIRS nothing is collected; the callback counts. */
++      BLI_bvhtree_overlap_ex(ta->tree, tb->tree, nullptr, overlap_cb, &od, 0, 0);
++      row->append_int("intersecting_tris", od.count);
++      if (od.count > 0) {
++        append_v3(*row, "intersection_min", od.min);
++        append_v3(*row, "intersection_max", od.max);
++      }
++      const char *contained = nullptr;
++      if (od.count == 0) {
++        auto inside_box = [](const WorldTris &x, const WorldTris &y) {
++          return x.min.x >= y.min.x && x.min.y >= y.min.y && x.min.z >= y.min.z &&
++                 x.max.x <= y.max.x && x.max.y <= y.max.y && x.max.z <= y.max.z;
++        };
++        if (inside_box(*ta, *tb) && point_inside(*tb, ta->verts[0])) contained = "a_in_b";
++        else if (inside_box(*tb, *ta) && point_inside(*ta, tb->verts[0])) contained = "b_in_a";
++      }
++      if (contained) row->append_str("contained", contained);
++      else row->append("contained", std::make_shared<NullValue>());
++    }
++    *out_json = dup_cstr(serialize_json_val(*out));
++    return BA_OK;
++  }
++
++  set_error(std::string("Unknown spatial op: ") + op);
++  return BA_ERR_INVALID_ARG;
++}
++
++}  // namespace blender::ba_internal
 diff --git a/source/creator/creator.cc b/source/creator/creator.cc
 index 4257fd0a..cf1c8bf0 100644
 --- a/source/creator/creator.cc

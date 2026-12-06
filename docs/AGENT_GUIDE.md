@@ -115,6 +115,17 @@ inspect -> snapshot (if risky) -> act -> preview / contact sheet -> inspect + va
    ba render.contact_sheet --json '{"frames": [1, 6, 12, 18], "tile_width": 320, "tile_height": 180, "samples": 4}'
    ```
 
+   Framing and placement can be checked with numbers before any render:
+   `camera.project` (where objects land in a camera's frame, also over a frame
+   range), `camera.visible` (what a camera sees), `camera.fit` (a framing as a dry
+   run; `apply: true` writes it), `scene.raycast` and `object.drop` (surfaces, and
+   resting an object on one) and `scene.overlaps` (interpenetrating objects).
+
+   ```bash
+   ba camera.project --json '{"objects": ["Hero"], "frame_start": 1, "frame_end": 48}'
+   ba object.drop --json '{"name": "Crate"}'
+   ```
+
 5. **Inspect and validate again.** `scene.inspect` or `scene.object_inspect` for
    structure, `snapshot.diff` for a precise change list, `scene.validate` before
    calling a milestone done. Read `is_blank`, `mean_luma` and `clipped_pct` rather

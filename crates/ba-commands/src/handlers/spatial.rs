@@ -1,0 +1,1518 @@
+//! Spatial queries: camera projection, visibility and framing, ray casts, dropping objects onto
+//! surfaces and object overlaps.
+//!
+//! The shim gathers evaluated facts in one call per query (per-frame camera data, object world
+//! matrices and local bounds, camera-space extents of evaluated mesh vertices) and runs the BVH
+//! queries (ray casts, triangle intersection). Projection follows Blender's camera view plane
+//! (sensor fit, pixel aspect, lens shift, perspective/orthographic) and, like
+//! `bpy_extras.object_utils.world_to_camera_view`, maps the frame to 0..1 with (0, 0) at the
+//! bottom-left. Framing, overlap and placement logic is Rust.
+
+use crate::{CommandContext, HandlerRegistry};
+use ba_protocol::{CommandError, ErrorCode};
+use blender_sys::BlenderEngine;
+use serde_json::{Map, Value, json};
+
+use super::scene::{
+    identity4, invert4, mat4_mul, matrix_to_rna, object_world_matrix, r5, require_object, rna_key,
+    round_vec3, shim_err,
+};
+
+type V3 = [f64; 3];
+type M4 = [[f64; 4]; 4];
+
+/// Frame counts above this are rejected: every frame is a full scene evaluation.
+const MAX_FRAMES: usize = 10_000;
+const EPS: f64 = 1e-9;
+
+// ---------------------------------------------------------------------------
+// Small math
+// ---------------------------------------------------------------------------
+
+fn sub(a: V3, b: V3) -> V3 {
+    [a[0] - b[0], a[1] - b[1], a[2] - b[2]]
+}
+
+fn add(a: V3, b: V3) -> V3 {
+    [a[0] + b[0], a[1] + b[1], a[2] + b[2]]
+}
+
+fn scale(a: V3, s: f64) -> V3 {
+    [a[0] * s, a[1] * s, a[2] * s]
+}
+
+fn dot(a: V3, b: V3) -> f64 {
+    a[0] * b[0] + a[1] * b[1] + a[2] * b[2]
+}
+
+fn cross(a: V3, b: V3) -> V3 {
+    [
+        a[1] * b[2] - a[2] * b[1],
+        a[2] * b[0] - a[0] * b[2],
+        a[0] * b[1] - a[1] * b[0],
+    ]
+}
+
+fn length(a: V3) -> f64 {
+    dot(a, a).sqrt()
+}
+
+fn normalize(a: V3) -> V3 {
+    let l = length(a);
+    if l > EPS { scale(a, 1.0 / l) } else { a }
+}
+
+fn transform_point(m: &M4, p: V3) -> V3 {
+    let mut out = [0.0; 3];
+    for (r, o) in out.iter_mut().enumerate() {
+        *o = m[r][0] * p[0] + m[r][1] * p[1] + m[r][2] * p[2] + m[r][3];
+    }
+    out
+}
+
+fn column(m: &M4, c: usize) -> V3 {
+    [m[0][c], m[1][c], m[2][c]]
+}
+
+fn translation(m: &M4) -> V3 {
+    column(m, 3)
+}
+
+/// The world matrix with unit-length axes (Blender's `matrix_world.normalized()`).
+fn normalized_axes(m: &M4) -> M4 {
+    let mut out = *m;
+    for c in 0..3 {
+        let axis = normalize(column(m, c));
+        for (r, row) in out.iter_mut().enumerate().take(3) {
+            row[c] = axis[r];
+        }
+    }
+    out
+}
+
+fn with_translation(m: &M4, t: V3) -> M4 {
+    let mut out = *m;
+    for (r, row) in out.iter_mut().enumerate().take(3) {
+        row[3] = t[r];
+    }
+    out
+}
+
+fn translation_matrix(t: V3) -> M4 {
+    with_translation(&identity4(), t)
+}
+
+/// Rotation taking unit vector `from` onto unit vector `to` (Rodrigues).
+fn rotation_between(from: V3, to: V3) -> M4 {
+    let v = cross(from, to);
+    let c = dot(from, to);
+    let mut m = identity4();
+    if c < -1.0 + 1e-9 {
+        // Opposite: half turn around an axis perpendicular to from.
+        let axis = normalize(if from[0].abs() < 0.9 {
+            cross(from, [1.0, 0.0, 0.0])
+        } else {
+            cross(from, [0.0, 1.0, 0.0])
+        });
+        for (r, row) in m.iter_mut().enumerate().take(3) {
+            for (col, x) in row.iter_mut().enumerate().take(3) {
+                *x = 2.0 * axis[r] * axis[col] - if r == col { 1.0 } else { 0.0 };
+            }
+        }
+        return m;
+    }
+    let k = 1.0 / (1.0 + c);
+    let vx = [[0.0, -v[2], v[1]], [v[2], 0.0, -v[0]], [-v[1], v[0], 0.0]];
+    for r in 0..3 {
+        for col in 0..3 {
+            let vx2: f64 = (0..3).map(|i| vx[r][i] * vx[i][col]).sum();
+            m[r][col] += vx[r][col] + vx2 * k;
+        }
+    }
+    m
+}
+
+fn box_corners(min: V3, max: V3) -> [V3; 8] {
+    let mut out = [[0.0; 3]; 8];
+    for (i, c) in out.iter_mut().enumerate() {
+        *c = [
+            if i & 4 != 0 { max[0] } else { min[0] },
+            if i & 2 != 0 { max[1] } else { min[1] },
+            if i & 1 != 0 { max[2] } else { min[2] },
+        ];
+    }
+    out
+}
+
+/// The 12 edges of a box from `box_corners` (corner indices differing in one bit).
+fn box_edges() -> Vec<(usize, usize)> {
+    let mut out = Vec::new();
+    for i in 0..8usize {
+        for bit in [1usize, 2, 4] {
+            if i & bit == 0 {
+                out.push((i, i | bit));
+            }
+        }
+    }
+    out
+}
+
+fn aabb_of(points: &[V3]) -> (V3, V3) {
+    let mut lo = [f64::INFINITY; 3];
+    let mut hi = [f64::NEG_INFINITY; 3];
+    for p in points {
+        for i in 0..3 {
+            lo[i] = lo[i].min(p[i]);
+            hi[i] = hi[i].max(p[i]);
+        }
+    }
+    (lo, hi)
+}
+
+// ---------------------------------------------------------------------------
+// Params
+// ---------------------------------------------------------------------------
+
+fn validation(msg: impl Into<String>) -> CommandError {
+    CommandError::new(ErrorCode::ValidationError, msg)
+}
+
+fn vec3_param(params: &Value, key: &str) -> Result<Option<V3>, CommandError> {
+    match params.get(key) {
+        None | Some(Value::Null) => Ok(None),
+        Some(v) => super::scene::as_vec3(v)
+            .map(Some)
+            .ok_or_else(|| validation(format!("'{key}' must be [x, y, z]"))),
+    }
+}
+
+fn str_list(params: &Value, key: &str) -> Option<Vec<String>> {
+    params.get(key).and_then(Value::as_array).map(|a| {
+        a.iter()
+            .filter_map(Value::as_str)
+            .map(str::to_string)
+            .collect()
+    })
+}
+
+fn bool_param(params: &Value, key: &str) -> bool {
+    params.get(key).and_then(Value::as_bool).unwrap_or(false)
+}
+
+/// Frames to evaluate: `frame`, a `frame_start`..`frame_end` range (a missing end defaults to the
+/// scene range) every `frame_step` frames, or None for the current frame.
+fn frames_param(engine: &BlenderEngine, params: &Value) -> Result<Option<Vec<i64>>, CommandError> {
+    let frame = params.get("frame").and_then(Value::as_i64);
+    let start = params.get("frame_start").and_then(Value::as_i64);
+    let end = params.get("frame_end").and_then(Value::as_i64);
+    if frame.is_some() && (start.is_some() || end.is_some()) {
+        return Err(validation(
+            "pass either 'frame' or 'frame_start'/'frame_end', not both",
+        ));
+    }
+    if let Some(f) = frame {
+        return Ok(Some(vec![f]));
+    }
+    if start.is_none() && end.is_none() {
+        return Ok(None);
+    }
+    let scene: Value = engine
+        .scene_inspect_json()
+        .ok()
+        .and_then(|raw| serde_json::from_str(&raw).ok())
+        .unwrap_or(Value::Null);
+    let start = start
+        .or_else(|| scene.get("frame_start").and_then(Value::as_i64))
+        .unwrap_or(1);
+    let end = end
+        .or_else(|| scene.get("frame_end").and_then(Value::as_i64))
+        .unwrap_or(start);
+    let step = params
+        .get("frame_step")
+        .and_then(Value::as_i64)
+        .unwrap_or(1)
+        .max(1);
+    if end < start {
+        return Err(validation(format!(
+            "frame_end ({end}) is before frame_start ({start})"
+        )));
+    }
+    let count = ((end - start) / step + 1) as usize;
+    if count > MAX_FRAMES {
+        return Err(
+            validation(format!("{count} frames requested; at most {MAX_FRAMES}"))
+                .with_hint("Use a larger frame_step or a shorter range."),
+        );
+    }
+    Ok(Some((start..=end).step_by(step as usize).collect()))
+}
+
+// ---------------------------------------------------------------------------
+// Gathered facts
+// ---------------------------------------------------------------------------
+
+#[derive(Clone)]
+struct Camera {
+    matrix: M4,
+    view: M4,
+    kind: String,
+    lens: f64,
+    ortho_scale: f64,
+    clip_start: f64,
+    clip_end: f64,
+    /// View plane at depth 1 (perspective) or in scene units (orthographic): xmin, xmax,
+    /// ymin, ymax.
+    plane: [f64; 4],
+}
+
+impl Camera {
+    fn perspective(&self) -> bool {
+        self.kind != "ORTHO"
+    }
+
+    fn location(&self) -> V3 {
+        translation(&self.matrix)
+    }
+
+    fn forward(&self) -> V3 {
+        scale(normalize(column(&self.matrix, 2)), -1.0)
+    }
+
+    /// Frame coordinates (0..1, bottom-left origin) of a camera-space ratio: x/depth and
+    /// y/depth for perspective cameras, x and y for orthographic ones.
+    fn to_frame(&self, rx: f64, ry: f64) -> (f64, f64) {
+        let [x0, x1, y0, y1] = self.plane;
+        ((rx - x0) / (x1 - x0), (ry - y0) / (y1 - y0))
+    }
+
+    /// The same camera moved to `location` (rotation and scale unchanged).
+    fn moved_to(&self, location: V3) -> Camera {
+        let matrix = with_translation(&self.matrix, location);
+        Camera {
+            view: invert4(normalized_axes(&matrix)).unwrap_or_else(identity4),
+            matrix,
+            ..self.clone()
+        }
+    }
+
+    /// The same camera with every projected offset from the principal point scaled by `k`:
+    /// focal length times k (perspective) or ortho_scale divided by k (orthographic).
+    fn zoomed(&self, k: f64) -> Camera {
+        let persp = self.perspective();
+        Camera {
+            plane: self.plane.map(|x| x / k),
+            lens: if persp { self.lens * k } else { self.lens },
+            ortho_scale: if persp {
+                self.ortho_scale
+            } else {
+                self.ortho_scale / k
+            },
+            ..self.clone()
+        }
+    }
+}
+
+struct Exact {
+    front: u64,
+    behind: u64,
+    min: V3,
+    max: V3,
+}
+
+struct Obj {
+    name: String,
+    kind: String,
+    matrix: M4,
+    bbox: Option<(V3, V3)>,
+    exact: Option<Exact>,
+}
+
+impl Obj {
+    /// World-space bounding-box corners, or the origin for objects without bounds.
+    fn corners(&self) -> Vec<V3> {
+        match self.bbox {
+            Some((lo, hi)) => box_corners(lo, hi)
+                .iter()
+                .map(|c| transform_point(&self.matrix, *c))
+                .collect(),
+            None => vec![translation(&self.matrix)],
+        }
+    }
+
+    fn world_aabb(&self) -> Option<(V3, V3)> {
+        self.bbox.map(|_| aabb_of(&self.corners()))
+    }
+}
+
+struct Frame {
+    frame: i64,
+    camera: Option<Camera>,
+    objects: Vec<Obj>,
+}
+
+struct Gathered {
+    camera: Option<String>,
+    /// Render size in pixels (resolution times percentage).
+    width: i64,
+    height: i64,
+    frames: Vec<Frame>,
+}
+
+fn num(v: &Value, key: &str) -> f64 {
+    v.get(key).and_then(Value::as_f64).unwrap_or(0.0)
+}
+
+fn v3_of(v: Option<&Value>) -> Option<V3> {
+    v.and_then(super::scene::as_vec3)
+}
+
+fn m4_of(v: Option<&Value>) -> Option<M4> {
+    let flat: Vec<f64> = v?.as_array()?.iter().filter_map(Value::as_f64).collect();
+    if flat.len() != 16 {
+        return None;
+    }
+    let mut m = [[0.0; 4]; 4];
+    for (r, row) in m.iter_mut().enumerate() {
+        row.copy_from_slice(&flat[r * 4..r * 4 + 4]);
+    }
+    Some(m)
+}
+
+/// Blender's camera view plane (BKE_camera_params_compute_viewplane, Camera.view_frame): AUTO
+/// sensor fit follows the wider side of the pixel-aspect-corrected frame, the sensor size is
+/// sensor_height only for VERTICAL fit, and lens shift is in units of the fitted side.
+fn view_plane(cam: &Value, kind: &str, aspect_x: f64, aspect_y: f64) -> [f64; 4] {
+    let fit = cam
+        .get("sensor_fit")
+        .and_then(Value::as_str)
+        .unwrap_or("AUTO");
+    let horizontal = match fit {
+        "HORIZONTAL" => true,
+        "VERTICAL" => false,
+        _ => aspect_x >= aspect_y,
+    };
+    let sensor = if fit == "VERTICAL" {
+        num(cam, "sensor_height")
+    } else {
+        num(cam, "sensor_width")
+    };
+    // Full size of the fitted side at depth 1 (perspective) or in scene units (orthographic).
+    let size = if kind == "ORTHO" {
+        num(cam, "ortho_scale")
+    } else {
+        sensor / num(cam, "lens").max(EPS)
+    };
+    let (half_x, half_y) = if horizontal {
+        (0.5 * size, 0.5 * size * aspect_y / aspect_x)
+    } else {
+        (0.5 * size * aspect_x / aspect_y, 0.5 * size)
+    };
+    let (sx, sy) = (num(cam, "shift_x") * size, num(cam, "shift_y") * size);
+    [sx - half_x, sx + half_x, sy - half_y, sy + half_y]
+}
+
+fn parse_shim(raw: &str, op: &str) -> Result<Value, CommandError> {
+    serde_json::from_str(raw)
+        .map_err(|e| CommandError::new(ErrorCode::InternalError, format!("Invalid {op} JSON: {e}")))
+}
+
+fn check_missing(v: &Value) -> Result<(), CommandError> {
+    match v.get("missing").and_then(Value::as_array) {
+        Some(missing) if !missing.is_empty() => Err(CommandError::new(
+            ErrorCode::NotFound,
+            format!("Objects not found: {}", Value::Array(missing.clone())),
+        )
+        .with_hint("Run `scene.inspect` to list object names.")
+        .with_details(json!({"missing": missing}))),
+        _ => Ok(()),
+    }
+}
+
+fn parse_camera(c: &Value, aspect_x: f64, aspect_y: f64) -> Camera {
+    let kind = c
+        .get("type")
+        .and_then(Value::as_str)
+        .unwrap_or("PERSP")
+        .to_string();
+    let matrix = m4_of(c.get("matrix_world")).unwrap_or_else(identity4);
+    Camera {
+        view: invert4(normalized_axes(&matrix)).unwrap_or_else(identity4),
+        matrix,
+        plane: view_plane(c, &kind, aspect_x, aspect_y),
+        lens: num(c, "lens"),
+        ortho_scale: num(c, "ortho_scale"),
+        clip_start: num(c, "clip_start"),
+        clip_end: num(c, "clip_end"),
+        kind,
+    }
+}
+
+fn parse_object(o: &Value) -> Obj {
+    let text = |k: &str| o.get(k).and_then(Value::as_str).unwrap_or("").to_string();
+    Obj {
+        name: text("name"),
+        kind: text("type"),
+        matrix: m4_of(o.get("matrix_world")).unwrap_or_else(identity4),
+        bbox: v3_of(o.get("bbox_min")).zip(v3_of(o.get("bbox_max"))),
+        exact: o.get("exact").filter(|e| e.is_object()).map(|e| Exact {
+            front: e.get("front").and_then(Value::as_u64).unwrap_or(0),
+            behind: e.get("behind").and_then(Value::as_u64).unwrap_or(0),
+            min: v3_of(e.get("min")).unwrap_or([0.0; 3]),
+            max: v3_of(e.get("max")).unwrap_or([0.0; 3]),
+        }),
+    }
+}
+
+/// One shim call: per frame the camera and every object's world matrix and local bounds
+/// (plus camera-space mesh extents with exact=true).
+fn gather(engine: &BlenderEngine, payload: Value) -> Result<Gathered, CommandError> {
+    let raw = engine
+        .inspect_op_json("spatial_gather", &payload.to_string())
+        .map_err(shim_err)?;
+    let v = parse_shim(&raw, "spatial_gather")?;
+    check_missing(&v)?;
+    let (res_x, res_y) = (num(&v, "res_x"), num(&v, "res_y"));
+    let pct = v.get("res_pct").and_then(Value::as_i64).unwrap_or(100);
+    let aspect_x = res_x * num(&v, "pixel_aspect_x");
+    let aspect_y = res_y * num(&v, "pixel_aspect_y");
+    let frames = v
+        .get("frames")
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+        .map(|fr| Frame {
+            frame: fr.get("frame").and_then(Value::as_i64).unwrap_or(0),
+            camera: fr
+                .get("camera")
+                .filter(|c| c.is_object())
+                .map(|c| parse_camera(c, aspect_x, aspect_y)),
+            objects: fr
+                .get("objects")
+                .and_then(Value::as_array)
+                .into_iter()
+                .flatten()
+                .map(parse_object)
+                .collect(),
+        })
+        .collect();
+    Ok(Gathered {
+        camera: v.get("camera").and_then(Value::as_str).map(str::to_string),
+        width: res_x as i64 * pct / 100,
+        height: res_y as i64 * pct / 100,
+        frames,
+    })
+}
+
+// ---------------------------------------------------------------------------
+// Projection
+// ---------------------------------------------------------------------------
+
+/// Where a set of world points lands in a camera frame.
+struct Projection {
+    /// u0, v0, u1, v1 in frame units; None when nothing is in front of the near plane.
+    bounds: Option<[f64; 4]>,
+    depth: Option<(f64, f64)>,
+    behind: bool,
+    near_clipped: bool,
+    far_clipped: bool,
+    beyond_far: bool,
+}
+
+impl Projection {
+    fn behind_camera() -> Self {
+        Projection {
+            bounds: None,
+            depth: None,
+            behind: true,
+            near_clipped: false,
+            far_clipped: false,
+            beyond_far: false,
+        }
+    }
+
+    /// Share of the projected extent inside the frame (0 when behind or past clip_end).
+    fn visible_fraction(&self) -> f64 {
+        let Some([u0, v0, u1, v1]) = self.bounds.filter(|_| !self.beyond_far) else {
+            return 0.0;
+        };
+        let iu = (u1.min(1.0) - u0.max(0.0)).max(0.0);
+        let iv = (v1.min(1.0) - v0.max(0.0)).max(0.0);
+        let (w, h) = (u1 - u0, v1 - v0);
+        let inside_u = u0 <= 1.0 && u1 >= 0.0;
+        let inside_v = v0 <= 1.0 && v1 >= 0.0;
+        match (w > EPS, h > EPS) {
+            (true, true) => iu * iv / (w * h),
+            (true, false) if inside_v => iu / w,
+            (false, true) if inside_u => iv / h,
+            (false, false) if inside_u && inside_v => 1.0,
+            _ => 0.0,
+        }
+    }
+
+    /// Share of the frame area the projected extent covers.
+    fn coverage(&self) -> f64 {
+        match self.bounds {
+            Some([u0, v0, u1, v1]) if !self.beyond_far => {
+                (u1.min(1.0) - u0.max(0.0)).max(0.0) * (v1.min(1.0) - v0.max(0.0)).max(0.0)
+            }
+            _ => 0.0,
+        }
+    }
+
+    fn cropped(&self) -> Vec<&'static str> {
+        let mut out = Vec::new();
+        if let Some([u0, v0, u1, v1]) = self.bounds
+            && self.visible_fraction() > 0.0
+        {
+            for (cut, edge) in [
+                (u0 < -EPS, "left"),
+                (u1 > 1.0 + EPS, "right"),
+                (v0 < -EPS, "bottom"),
+                (v1 > 1.0 + EPS, "top"),
+            ] {
+                if cut {
+                    out.push(edge);
+                }
+            }
+        }
+        out
+    }
+
+    fn clipped(&self) -> Vec<&'static str> {
+        let mut out = Vec::new();
+        if self.near_clipped {
+            out.push("near");
+        }
+        if self.far_clipped {
+            out.push("far");
+        }
+        out
+    }
+
+    fn fill(&self) -> Option<f64> {
+        self.bounds.map(|[u0, v0, u1, v1]| (u1 - u0).max(v1 - v0))
+    }
+}
+
+/// Project world points; `edges` (index pairs) are clipped against the near plane so a box
+/// crossing it keeps its in-front part instead of projecting through the camera.
+fn project_points(cam: &Camera, world: &[V3], edges: &[(usize, usize)]) -> Projection {
+    let near = cam.clip_start;
+    let local: Vec<V3> = world
+        .iter()
+        .map(|p| transform_point(&cam.view, *p))
+        .collect();
+    let mut front: Vec<V3> = local.iter().copied().filter(|c| -c[2] >= near).collect();
+    let behind_count = local.len() - front.len();
+    if front.is_empty() {
+        return Projection::behind_camera();
+    }
+    if behind_count > 0 {
+        for &(a, b) in edges {
+            let (pa, pb) = (local[a], local[b]);
+            let (da, db) = (-pa[2], -pb[2]);
+            if (da >= near) != (db >= near) {
+                let t = (near - da) / (db - da);
+                front.push(add(pa, scale(sub(pb, pa), t)));
+            }
+        }
+    }
+    let mut b = [
+        f64::INFINITY,
+        f64::INFINITY,
+        f64::NEG_INFINITY,
+        f64::NEG_INFINITY,
+    ];
+    let (mut dmin, mut dmax) = (f64::INFINITY, f64::NEG_INFINITY);
+    for c in &front {
+        let d = -c[2];
+        let (rx, ry) = if cam.perspective() {
+            (c[0] / d, c[1] / d)
+        } else {
+            (c[0], c[1])
+        };
+        let (u, v) = cam.to_frame(rx, ry);
+        b = [b[0].min(u), b[1].min(v), b[2].max(u), b[3].max(v)];
+        dmin = dmin.min(d);
+        dmax = dmax.max(d);
+    }
+    Projection {
+        bounds: Some(b),
+        depth: Some((dmin, dmax)),
+        behind: false,
+        near_clipped: behind_count > 0,
+        far_clipped: dmax > cam.clip_end,
+        beyond_far: dmin > cam.clip_end,
+    }
+}
+
+/// Projection of evaluated mesh vertices from the shim's camera-space extent.
+fn project_exact(cam: &Camera, e: &Exact) -> Projection {
+    if e.front == 0 {
+        return Projection::behind_camera();
+    }
+    let (u0, v0) = cam.to_frame(e.min[0], e.min[1]);
+    let (u1, v1) = cam.to_frame(e.max[0], e.max[1]);
+    Projection {
+        bounds: Some([u0, v0, u1, v1]),
+        depth: Some((e.min[2], e.max[2])),
+        behind: false,
+        near_clipped: e.behind > 0,
+        far_clipped: e.max[2] > cam.clip_end,
+        beyond_far: e.min[2] > cam.clip_end,
+    }
+}
+
+struct Row {
+    name: String,
+    kind: String,
+    proj: Projection,
+    distance: f64,
+    source: &'static str,
+}
+
+impl Row {
+    fn in_frame(&self) -> bool {
+        self.proj.visible_fraction() > 0.0
+    }
+}
+
+fn project_object(cam: &Camera, obj: &Obj) -> Row {
+    let corners = obj.corners();
+    let center = scale(
+        corners.iter().fold([0.0; 3], |acc, c| add(acc, *c)),
+        1.0 / corners.len() as f64,
+    );
+    let (proj, source) = match &obj.exact {
+        Some(e) => (project_exact(cam, e), "mesh"),
+        None if corners.len() == 8 => (project_points(cam, &corners, &box_edges()), "bounds"),
+        None => (project_points(cam, &corners, &[]), "origin"),
+    };
+    Row {
+        name: obj.name.clone(),
+        kind: obj.kind.clone(),
+        proj,
+        distance: length(sub(center, cam.location())),
+        source,
+    }
+}
+
+/// Pixel rectangle [x0, y0, x1, y1] with the image's top-left origin.
+fn pixels(b: [f64; 4], width: i64, height: i64) -> Value {
+    let (w, h) = (width as f64, height as f64);
+    json!([
+        r5(b[0] * w),
+        r5((1.0 - b[3]) * h),
+        r5(b[2] * w),
+        r5((1.0 - b[1]) * h)
+    ])
+}
+
+fn row_json(row: &Row, width: i64, height: i64) -> Value {
+    let p = &row.proj;
+    json!({
+        "name": row.name,
+        "type": row.kind,
+        "in_frame": row.in_frame(),
+        "visible_fraction": r5(p.visible_fraction()),
+        "frame_coverage": r5(p.coverage()),
+        "bounds": p.bounds.map(round_vec3),
+        "pixels": p.bounds.map(|b| pixels(b, width, height)),
+        "cropped": p.cropped(),
+        "distance": r5(row.distance),
+        "depth": p.depth.map(|(a, b)| json!([r5(a), r5(b)])),
+        "behind_camera": p.behind,
+        "clipped": p.clipped(),
+        "source": row.source,
+    })
+}
+
+/// Min/max summary of one object's rows over a frame range.
+#[derive(Default)]
+struct Summary {
+    kind: String,
+    source: &'static str,
+    frames_in_frame: u64,
+    frames_behind: u64,
+    visible: Option<(f64, f64)>,
+    coverage: Option<(f64, f64)>,
+    distance: Option<(f64, f64)>,
+    depth: Option<(f64, f64)>,
+    bounds: Option<[f64; 4]>,
+    cropped: Vec<&'static str>,
+    clipped: Vec<&'static str>,
+}
+
+fn widen(range: &mut Option<(f64, f64)>, lo: f64, hi: f64) {
+    *range = Some(match *range {
+        Some((a, b)) => (a.min(lo), b.max(hi)),
+        None => (lo, hi),
+    });
+}
+
+fn union(into: &mut Vec<&'static str>, items: Vec<&'static str>) {
+    for item in items {
+        if !into.contains(&item) {
+            into.push(item);
+        }
+    }
+}
+
+impl Summary {
+    fn add(&mut self, row: &Row) {
+        let p = &row.proj;
+        self.kind = row.kind.clone();
+        self.source = row.source;
+        self.frames_in_frame += u64::from(row.in_frame());
+        self.frames_behind += u64::from(p.behind);
+        widen(
+            &mut self.visible,
+            p.visible_fraction(),
+            p.visible_fraction(),
+        );
+        widen(&mut self.coverage, p.coverage(), p.coverage());
+        widen(&mut self.distance, row.distance, row.distance);
+        if let Some((a, b)) = p.depth {
+            widen(&mut self.depth, a, b);
+        }
+        if let Some(b) = p.bounds {
+            self.bounds = Some(match self.bounds {
+                Some(u) => [
+                    u[0].min(b[0]),
+                    u[1].min(b[1]),
+                    u[2].max(b[2]),
+                    u[3].max(b[3]),
+                ],
+                None => b,
+            });
+        }
+        union(&mut self.cropped, p.cropped());
+        union(&mut self.clipped, p.clipped());
+    }
+
+    fn json(&self, name: &str, width: i64, height: i64) -> Value {
+        let range = |r: Option<(f64, f64)>| {
+            r.map(|(a, b)| json!({"min": r5(a), "max": r5(b)}))
+                .unwrap_or(Value::Null)
+        };
+        json!({
+            "name": name,
+            "type": self.kind,
+            "in_frame": self.frames_in_frame > 0,
+            "frames_in_frame": self.frames_in_frame,
+            "frames_behind": self.frames_behind,
+            "visible_fraction": range(self.visible),
+            "frame_coverage": range(self.coverage),
+            "bounds": self.bounds.map(round_vec3),
+            "pixels": self.bounds.map(|b| pixels(b, width, height)),
+            "cropped": self.cropped,
+            "distance": range(self.distance),
+            "depth": self.depth.map(|(a, b)| json!([r5(a), r5(b)])),
+            "clipped": self.clipped,
+            "source": self.source,
+        })
+    }
+}
+
+/// The frame's camera, which must be a perspective or orthographic camera.
+fn frame_camera<'a>(frame: &'a Frame, name: &str) -> Result<&'a Camera, CommandError> {
+    let cam = frame.camera.as_ref().ok_or_else(|| {
+        CommandError::new(ErrorCode::NotFound, "Scene has no active camera")
+            .with_hint("Pass 'camera', or set one with camera.configure set_active=true.")
+    })?;
+    if cam.kind != "PERSP" && cam.kind != "ORTHO" {
+        return Err(CommandError::new(
+            ErrorCode::InvalidState,
+            format!(
+                "Camera '{name}' is {}; only PERSP and ORTHO cameras project to a flat frame",
+                cam.kind
+            ),
+        )
+        .with_hint("Switch the camera type with camera.configure, or use another camera."));
+    }
+    Ok(cam)
+}
+
+fn camera_payload(params: &Value) -> Map<String, Value> {
+    let mut payload = Map::new();
+    payload.insert("camera_required".into(), json!(true));
+    if let Some(c) = params.get("camera").and_then(Value::as_str) {
+        payload.insert("camera".into(), json!(c));
+    }
+    payload.insert("exact".into(), json!(bool_param(params, "exact")));
+    if let Some(frame) = params.get("frame").and_then(Value::as_i64) {
+        payload.insert("frames".into(), json!([frame]));
+    }
+    payload
+}
+
+// ---------------------------------------------------------------------------
+// camera.project
+// ---------------------------------------------------------------------------
+
+pub fn handle_project(ctx: &mut CommandContext<'_>, params: &Value) -> Result<Value, CommandError> {
+    let mut payload = camera_payload(params);
+    if let Some(objects) = str_list(params, "objects") {
+        payload.insert("objects".into(), json!(objects));
+    }
+    if let Some(frames) = frames_param(ctx.engine, params)? {
+        payload.insert("frames".into(), json!(frames));
+    }
+    let g = gather(ctx.engine, Value::Object(payload))?;
+    let camera = g.camera.clone().unwrap_or_default();
+    let per_frame = bool_param(params, "per_frame");
+    let range = g.frames.len() > 1;
+    let mut summaries: Vec<(String, Summary)> = Vec::new();
+    let mut objects = Vec::new();
+    let mut frame_rows = Vec::new();
+    for frame in &g.frames {
+        let cam = frame_camera(frame, &camera)?;
+        let mut rows = Vec::new();
+        for (i, obj) in frame.objects.iter().enumerate() {
+            let row = project_object(cam, obj);
+            if range {
+                if summaries.len() <= i {
+                    summaries.push((obj.name.clone(), Summary::default()));
+                }
+                summaries[i].1.add(&row);
+            }
+            if per_frame || !range {
+                rows.push(row_json(&row, g.width, g.height));
+            }
+        }
+        if per_frame {
+            frame_rows.push(json!({"frame": frame.frame, "objects": rows.clone()}));
+        }
+        if !range {
+            objects = rows;
+        }
+    }
+    if range {
+        objects = summaries
+            .iter()
+            .map(|(name, s)| s.json(name, g.width, g.height))
+            .collect();
+    }
+    let mut out = json!({
+        "camera": camera,
+        "resolution": [g.width, g.height],
+        "frame_start": g.frames.first().map(|f| f.frame).unwrap_or(0),
+        "frame_end": g.frames.last().map(|f| f.frame).unwrap_or(0),
+        "frame_count": g.frames.len(),
+        "objects": objects,
+    });
+    if per_frame {
+        out["per_frame"] = Value::Array(frame_rows);
+    }
+    Ok(out)
+}
+
+// ---------------------------------------------------------------------------
+// camera.visible
+// ---------------------------------------------------------------------------
+
+pub fn handle_visible(ctx: &mut CommandContext<'_>, params: &Value) -> Result<Value, CommandError> {
+    let g = gather(ctx.engine, Value::Object(camera_payload(params)))?;
+    let camera = g.camera.clone().unwrap_or_default();
+    let frame = &g.frames[0];
+    let cam = frame_camera(frame, &camera)?;
+    let min_coverage = params
+        .get("min_coverage")
+        .and_then(Value::as_f64)
+        .unwrap_or(0.0);
+    let mut rows: Vec<Row> = frame
+        .objects
+        .iter()
+        .map(|o| project_object(cam, o))
+        .filter(|r| r.in_frame() && r.proj.coverage() >= min_coverage)
+        .collect();
+    rows.sort_by(|a, b| {
+        b.proj
+            .coverage()
+            .total_cmp(&a.proj.coverage())
+            .then_with(|| a.distance.total_cmp(&b.distance))
+    });
+    let visible = rows.len();
+    if let Some(limit) = params.get("limit").and_then(Value::as_u64) {
+        rows.truncate(limit as usize);
+    }
+    Ok(json!({
+        "camera": camera,
+        "frame": frame.frame,
+        "resolution": [g.width, g.height],
+        "candidates": frame.objects.len(),
+        "visible_count": visible,
+        "objects": rows.iter().map(|r| row_json(r, g.width, g.height)).collect::<Vec<_>>(),
+    }))
+}
+
+// ---------------------------------------------------------------------------
+// camera.fit
+// ---------------------------------------------------------------------------
+
+fn fit_state(cam: &Camera, p: &Projection) -> Value {
+    json!({
+        "location": round_vec3(cam.location()),
+        "lens": r5(cam.lens),
+        "ortho_scale": r5(cam.ortho_scale),
+        "fill": p.fill().map(r5),
+        "bounds": p.bounds.map(round_vec3),
+        "cropped": p.cropped(),
+        "near_clipped": p.near_clipped,
+    })
+}
+
+pub fn handle_fit(ctx: &mut CommandContext<'_>, params: &Value) -> Result<Value, CommandError> {
+    let objects = str_list(params, "objects").unwrap_or_default();
+    if objects.is_empty() {
+        return Err(validation(
+            "camera.fit needs at least one name in 'objects'",
+        ));
+    }
+    let fill = params.get("fill").and_then(Value::as_f64).unwrap_or(0.8);
+    let lens_mode = params.get("mode").and_then(Value::as_str) == Some("lens");
+    let center = params
+        .get("center")
+        .and_then(Value::as_bool)
+        .unwrap_or(true);
+    let apply = bool_param(params, "apply");
+    let mut payload = camera_payload(params);
+    payload.insert("exact".into(), json!(false));
+    payload.insert("objects".into(), json!(objects));
+    let g = gather(ctx.engine, Value::Object(payload))?;
+    let camera = g.camera.clone().unwrap_or_default();
+    let frame = &g.frames[0];
+    let cam = frame_camera(frame, &camera)?;
+
+    // One point cloud for the group; box edges are offset per object for near-plane clipping.
+    let mut points = Vec::new();
+    let mut edges = Vec::new();
+    for obj in &frame.objects {
+        let base = points.len();
+        let corners = obj.corners();
+        if corners.len() == 8 {
+            edges.extend(box_edges().into_iter().map(|(a, b)| (a + base, b + base)));
+        }
+        points.extend(corners);
+    }
+    let before = project_points(cam, &points, &edges);
+
+    let (fitted, converged) = if lens_mode {
+        let current = before
+            .fill()
+            .filter(|e| *e > EPS && !before.near_clipped && !before.behind);
+        let Some(current) = current else {
+            return Err(CommandError::new(
+                ErrorCode::InvalidState,
+                "The objects are not entirely in front of the camera, so a lens change cannot frame them",
+            )
+            .with_hint("Use mode \"distance\" (moves the camera along its view axis) or aim the camera at the objects first."));
+        };
+        (cam.zoomed(fill / current), true)
+    } else {
+        if !cam.perspective() {
+            return Err(CommandError::new(
+                ErrorCode::InvalidState,
+                format!("Camera '{camera}' is orthographic; distance does not change its framing"),
+            )
+            .with_hint("Use mode \"lens\", which sets ortho_scale for orthographic cameras."));
+        }
+        fit_distance(cam, &points, &edges, fill, center)
+    };
+    let after = project_points(&fitted, &points, &edges);
+
+    if apply {
+        let key = rna_key(&camera);
+        if lens_mode {
+            let (prop, value) = if cam.perspective() {
+                ("lens", fitted.lens)
+            } else {
+                ("ortho_scale", fitted.ortho_scale)
+            };
+            ctx.engine
+                .rna_set_f64(&format!("{key}.data.{prop}"), value)
+                .map_err(shim_err)?;
+        } else {
+            ctx.engine
+                .rna_set_f32_array(
+                    &format!("{key}.matrix_world"),
+                    &matrix_to_rna(fitted.matrix),
+                )
+                .map_err(shim_err)?;
+        }
+        ctx.engine.depsgraph_update().map_err(shim_err)?;
+    }
+    Ok(json!({
+        "camera": camera,
+        "mode": if lens_mode { "lens" } else { "distance" },
+        "frame": frame.frame,
+        "fill_target": r5(fill),
+        "applied": apply,
+        "converged": converged,
+        "before": fit_state(cam, &before),
+        "after": fit_state(&fitted, &after),
+    }))
+}
+
+/// Move a perspective camera along its own axes (direction unchanged) until the group's
+/// projected bounds span `fill` of the frame on their binding side, centred when `center`.
+/// Fixed-point iteration on the depth of the group centre; each step projects every corner.
+fn fit_distance(
+    cam: &Camera,
+    points: &[V3],
+    edges: &[(usize, usize)],
+    fill: f64,
+    center: bool,
+) -> (Camera, bool) {
+    let (lo, hi) = aabb_of(points);
+    let c = scale(add(lo, hi), 0.5);
+    let radius = (length(sub(hi, lo)) * 0.5).max(1e-6);
+    let forward = cam.forward();
+    let right = normalize(column(&cam.matrix, 0));
+    let up = normalize(column(&cam.matrix, 1));
+    let [x0, x1, y0, y1] = cam.plane;
+    let (pw, ph) = (x1 - x0, y1 - y0);
+    let mut loc = if center {
+        // Start on the view axis through the group centre, far enough to see all of it.
+        let d0 = radius / (fill * 0.5 * pw.min(ph)).max(EPS) + radius + cam.clip_start;
+        sub(c, scale(forward, d0))
+    } else {
+        cam.location()
+    };
+    let min_depth = cam.clip_start + radius * 1e-3;
+    for _ in 0..200 {
+        let p = project_points(&cam.moved_to(loc), points, edges);
+        let Some([u0, v0, u1, v1]) = p.bounds.filter(|_| !p.near_clipped) else {
+            loc = sub(loc, scale(forward, radius));
+            continue;
+        };
+        let e = (u1 - u0).max(v1 - v0);
+        let (du, dv) = ((u0 + u1) * 0.5 - 0.5, (v0 + v1) * 0.5 - 0.5);
+        if (e - fill).abs() < 1e-7 && (!center || (du.abs() < 1e-7 && dv.abs() < 1e-7)) {
+            return (cam.moved_to(loc), true);
+        }
+        let depth = dot(sub(c, loc), forward).max(min_depth);
+        if center {
+            loc = add(
+                loc,
+                add(scale(right, du * pw * depth), scale(up, dv * ph * depth)),
+            );
+        }
+        let target = (depth * e / fill).max(min_depth);
+        loc = add(loc, scale(forward, depth - target));
+    }
+    (cam.moved_to(loc), false)
+}
+
+// ---------------------------------------------------------------------------
+// scene.raycast and object.drop
+// ---------------------------------------------------------------------------
+
+fn raycast(engine: &BlenderEngine, payload: Value) -> Result<Vec<Value>, CommandError> {
+    let raw = engine
+        .inspect_op_json("spatial_raycast", &payload.to_string())
+        .map_err(shim_err)?;
+    let v = parse_shim(&raw, "spatial_raycast")?;
+    check_missing(&v)?;
+    Ok(v.get("hits")
+        .and_then(Value::as_array)
+        .cloned()
+        .unwrap_or_default())
+}
+
+fn hit_json(hit: &Value) -> Value {
+    if hit.get("hit").and_then(Value::as_bool) != Some(true) {
+        return json!({"hit": false, "object": null, "location": null, "normal": null, "face_index": null, "distance": null});
+    }
+    let v = |k: &str| v3_of(hit.get(k)).map(round_vec3).unwrap_or(Value::Null);
+    json!({
+        "hit": true,
+        "object": hit.get("object").cloned().unwrap_or(Value::Null),
+        "location": v("location"),
+        "normal": v("normal"),
+        "face_index": hit.get("face_index").cloned().unwrap_or(Value::Null),
+        "distance": r5(num(hit, "distance")),
+    })
+}
+
+fn surface_payload(params: &Value, rays: Vec<Value>) -> Map<String, Value> {
+    let mut payload = Map::new();
+    payload.insert("rays".into(), Value::Array(rays));
+    if let Some(objects) = str_list(params, "objects") {
+        payload.insert("objects".into(), json!(objects));
+    }
+    payload.insert(
+        "exclude".into(),
+        json!(str_list(params, "exclude").unwrap_or_default()),
+    );
+    payload
+}
+
+pub fn handle_raycast(ctx: &mut CommandContext<'_>, params: &Value) -> Result<Value, CommandError> {
+    let origin = vec3_param(params, "origin")?
+        .ok_or_else(|| validation("scene.raycast requires 'origin'"))?;
+    let direction = vec3_param(params, "direction")?
+        .ok_or_else(|| validation("scene.raycast requires 'direction'"))?;
+    if length(direction) < EPS {
+        return Err(validation("'direction' must be non-zero"));
+    }
+    let mut ray = json!({"origin": origin, "direction": direction});
+    if let Some(d) = params.get("max_distance").and_then(Value::as_f64) {
+        ray["max_distance"] = json!(d);
+    }
+    let hits = raycast(
+        ctx.engine,
+        Value::Object(surface_payload(params, vec![ray])),
+    )?;
+    Ok(hit_json(hits.first().unwrap_or(&Value::Null)))
+}
+
+pub fn handle_drop(ctx: &mut CommandContext<'_>, params: &Value) -> Result<Value, CommandError> {
+    let name = params
+        .get("name")
+        .and_then(Value::as_str)
+        .ok_or_else(|| validation("object.drop requires 'name'"))?;
+    require_object(ctx.engine, name)?;
+    let align = bool_param(params, "align_to_normal");
+    let offset = params.get("offset").and_then(Value::as_f64).unwrap_or(0.0);
+    let g = gather(ctx.engine, json!({"objects": [name]}))?;
+    let obj = &g.frames[0].objects[0];
+    let before = translation(&obj.matrix);
+    let (lo, hi) = aabb_of(&obj.corners());
+    // Rays start just above the lowest point, at the bottom-face centre and its four corners
+    // (pulled in slightly so they do not graze the object's own silhouette).
+    let lift = length(sub(hi, lo)).max(1e-3) * 1e-4;
+    let inset = [(hi[0] - lo[0]) * 1e-4, (hi[1] - lo[1]) * 1e-4];
+    let z = lo[2] + lift;
+    let mid = [(lo[0] + hi[0]) * 0.5, (lo[1] + hi[1]) * 0.5];
+    let (xa, xb, ya, yb) = (
+        lo[0] + inset[0],
+        hi[0] - inset[0],
+        lo[1] + inset[1],
+        hi[1] - inset[1],
+    );
+    let rays = [mid, [xa, ya], [xb, ya], [xa, yb], [xb, yb]]
+        .iter()
+        .map(|s| {
+            let mut ray = json!({"origin": [s[0], s[1], z], "direction": [0.0, 0.0, -1.0]});
+            if let Some(d) = params.get("max_distance").and_then(Value::as_f64) {
+                ray["max_distance"] = json!(d + lift);
+            }
+            ray
+        })
+        .collect();
+    let mut payload = surface_payload(params, rays);
+    payload.insert("exclude_children".into(), json!(true));
+    if let Some(Value::Array(exclude)) = payload.get_mut("exclude") {
+        exclude.push(json!(name));
+    }
+    let hits = raycast(ctx.engine, Value::Object(payload))?;
+    let best = hits
+        .iter()
+        .filter(|h| h.get("hit").and_then(Value::as_bool) == Some(true))
+        .min_by(|a, b| num(a, "distance").total_cmp(&num(b, "distance")));
+    let Some(best) = best else {
+        return Ok(json!({
+            "name": name,
+            "moved": false,
+            "reason": "no surface below the object",
+            "hit": hit_json(&Value::Null),
+            "delta": [0.0, 0.0, 0.0],
+            "location_before": round_vec3(before),
+            "location_after": round_vec3(before),
+            "aligned": false,
+        }));
+    };
+    let drop = num(best, "distance") - lift - offset;
+    let mut world = mat4_mul(translation_matrix([0.0, 0.0, -drop]), obj.matrix);
+    let mut aligned = false;
+    if align && let Some(normal) = v3_of(best.get("normal")) {
+        // Tilt local +Z onto the surface normal, pivoting on the contact point.
+        let contact = v3_of(best.get("location")).unwrap_or(before);
+        let rot = rotation_between([0.0, 0.0, 1.0], normalize(normal));
+        world = mat4_mul(
+            translation_matrix(contact),
+            mat4_mul(
+                rot,
+                mat4_mul(translation_matrix(scale(contact, -1.0)), world),
+            ),
+        );
+        aligned = true;
+    }
+    ctx.engine
+        .rna_set_f32_array(
+            &format!("{}.matrix_world", rna_key(name)),
+            &matrix_to_rna(world),
+        )
+        .map_err(shim_err)?;
+    ctx.engine.depsgraph_update().map_err(shim_err)?;
+    let after = translation(&object_world_matrix(ctx.engine, name)?);
+    Ok(json!({
+        "name": name,
+        "moved": true,
+        "reason": null,
+        "hit": hit_json(best),
+        "delta": round_vec3(sub(after, before)),
+        "location_before": round_vec3(before),
+        "location_after": round_vec3(after),
+        "aligned": aligned,
+    }))
+}
+
+// ---------------------------------------------------------------------------
+// scene.overlaps
+// ---------------------------------------------------------------------------
+
+struct Candidate {
+    a: usize,
+    b: usize,
+    lo: V3,
+    hi: V3,
+    volume: f64,
+    fraction: f64,
+}
+
+fn box_volume(lo: V3, hi: V3) -> f64 {
+    (hi[0] - lo[0]) * (hi[1] - lo[1]) * (hi[2] - lo[2])
+}
+
+fn aabb_row(objs: &[Obj], c: &Candidate) -> Map<String, Value> {
+    let row = json!({
+        "a": objs[c.a].name,
+        "b": objs[c.b].name,
+        "aabb_overlap": {"min": round_vec3(c.lo), "max": round_vec3(c.hi)},
+        "aabb_overlap_volume": r5(c.volume),
+        "aabb_overlap_fraction": r5(c.fraction),
+    });
+    match row {
+        Value::Object(map) => map,
+        _ => Map::new(),
+    }
+}
+
+pub fn handle_overlaps(
+    ctx: &mut CommandContext<'_>,
+    params: &Value,
+) -> Result<Value, CommandError> {
+    let exact = bool_param(params, "exact");
+    let objects = str_list(params, "objects");
+    let against = str_list(params, "against");
+    let mut payload = Map::new();
+    // Gather the union of both sets; without 'objects' the shim lists every renderable object.
+    if let Some(objects) = &objects {
+        let mut all = objects.clone();
+        for a in against.iter().flatten() {
+            if !all.contains(a) {
+                all.push(a.clone());
+            }
+        }
+        payload.insert("objects".into(), json!(all));
+    }
+    let frame = params.get("frame").and_then(Value::as_i64);
+    if let Some(frame) = frame {
+        payload.insert("frames".into(), json!([frame]));
+    }
+    let mut g = gather(ctx.engine, Value::Object(payload))?;
+    if objects.is_none()
+        && let Some(against) = &against
+    {
+        let listed: Vec<String> = g.frames[0].objects.iter().map(|o| o.name.clone()).collect();
+        let extra: Vec<&String> = against.iter().filter(|a| !listed.contains(a)).collect();
+        if !extra.is_empty() {
+            let mut more = json!({"objects": extra});
+            if let Some(frame) = frame {
+                more["frames"] = json!([frame]);
+            }
+            let extra_objs = gather(ctx.engine, more)?.frames.remove(0).objects;
+            g.frames[0].objects.extend(extra_objs);
+        }
+    }
+    let objs = &g.frames[0].objects;
+    let boxes: Vec<Option<(V3, V3)>> = objs.iter().map(Obj::world_aabb).collect();
+    let in_objects = |n: &str| objects.as_ref().is_none_or(|s| s.iter().any(|x| x == n));
+    let in_against = |n: &str| against.as_ref().is_some_and(|s| s.iter().any(|x| x == n));
+    let mut candidates = Vec::new();
+    for i in 0..objs.len() {
+        for j in (i + 1)..objs.len() {
+            let (a, b) = (objs[i].name.as_str(), objs[j].name.as_str());
+            let wanted = if against.is_some() {
+                (in_objects(a) && in_against(b)) || (in_against(a) && in_objects(b))
+            } else {
+                true
+            };
+            let (Some((alo, ahi)), Some((blo, bhi))) = (boxes[i], boxes[j]) else {
+                continue;
+            };
+            if !wanted {
+                continue;
+            }
+            let lo = [alo[0].max(blo[0]), alo[1].max(blo[1]), alo[2].max(blo[2])];
+            let hi = [ahi[0].min(bhi[0]), ahi[1].min(bhi[1]), ahi[2].min(bhi[2])];
+            if (0..3).any(|k| hi[k] < lo[k]) {
+                continue;
+            }
+            let volume = box_volume(lo, hi);
+            let smaller = box_volume(alo, ahi).min(box_volume(blo, bhi));
+            candidates.push(Candidate {
+                a: i,
+                b: j,
+                lo,
+                hi,
+                volume,
+                fraction: if smaller > EPS { volume / smaller } else { 1.0 },
+            });
+        }
+    }
+    let mut rows = Vec::new();
+    if !exact {
+        rows = candidates
+            .iter()
+            .map(|c| Value::Object(aabb_row(objs, c)))
+            .collect();
+    } else if !candidates.is_empty() {
+        let pairs: Vec<Value> = candidates
+            .iter()
+            .map(|c| json!([objs[c.a].name, objs[c.b].name]))
+            .collect();
+        let mut req = json!({"pairs": pairs});
+        if let Some(frame) = frame {
+            req["frame"] = json!(frame);
+        }
+        let raw = ctx
+            .engine
+            .inspect_op_json("spatial_overlap", &req.to_string())
+            .map_err(shim_err)?;
+        let v = parse_shim(&raw, "spatial_overlap")?;
+        let results = v
+            .get("pairs")
+            .and_then(Value::as_array)
+            .cloned()
+            .unwrap_or_default();
+        for (c, res) in candidates.iter().zip(results.iter()) {
+            let tris = res
+                .get("intersecting_tris")
+                .and_then(Value::as_u64)
+                .unwrap_or(0);
+            let contained = res.get("contained").cloned().unwrap_or(Value::Null);
+            if tris == 0 && contained.is_null() {
+                continue;
+            }
+            let mut row = aabb_row(objs, c);
+            row.insert("intersecting_tris".into(), json!(tris));
+            row.insert(
+                "intersection".into(),
+                v3_of(res.get("intersection_min"))
+                    .zip(v3_of(res.get("intersection_max")))
+                    .map(|(a, b)| json!({"min": round_vec3(a), "max": round_vec3(b)}))
+                    .unwrap_or(Value::Null),
+            );
+            row.insert("contained".into(), contained);
+            rows.push(Value::Object(row));
+        }
+    }
+    let overlap_count = rows.len();
+    if let Some(limit) = params.get("limit").and_then(Value::as_u64) {
+        rows.truncate(limit as usize);
+    }
+    Ok(json!({
+        "mode": if exact { "exact" } else { "aabb" },
+        "frame": g.frames[0].frame,
+        "objects_checked": objs.len(),
+        "aabb_candidates": candidates.len(),
+        "overlap_count": overlap_count,
+        "pairs": rows,
+    }))
+}
+
+pub fn register(reg: &mut HandlerRegistry) {
+    reg.register("camera.project", handle_project);
+    reg.register("camera.visible", handle_visible);
+    reg.register("camera.fit", handle_fit);
+    reg.register("scene.raycast", handle_raycast);
+    reg.register("object.drop", handle_drop);
+    reg.register("scene.overlaps", handle_overlaps);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn persp_camera(lens: f64, aspect: (f64, f64), fit: &str, shift: (f64, f64)) -> Camera {
+        let c = json!({"type": "PERSP", "lens": lens, "sensor_width": 36.0, "sensor_height": 24.0,
+            "sensor_fit": fit, "shift_x": shift.0, "shift_y": shift.1, "clip_start": 0.1,
+            "clip_end": 100.0, "ortho_scale": 7.0});
+        parse_camera(&c, aspect.0, aspect.1)
+    }
+
+    #[test]
+    fn view_plane_follows_blender_sensor_fit_rules() {
+        // 50 mm on a 36 mm sensor, 16:9 AUTO: horizontal half extent 0.36 at depth 1.
+        let cam = persp_camera(50.0, (1920.0, 1080.0), "AUTO", (0.0, 0.0));
+        assert!((cam.plane[1] - 0.36).abs() < 1e-12);
+        assert!((cam.plane[3] - 0.36 * 1080.0 / 1920.0).abs() < 1e-12);
+        // Portrait AUTO: sensor_width spans the height.
+        let cam = persp_camera(50.0, (1080.0, 1920.0), "AUTO", (0.0, 0.0));
+        assert!((cam.plane[3] - 0.36).abs() < 1e-12);
+        // VERTICAL fit uses sensor_height.
+        let cam = persp_camera(50.0, (1920.0, 1080.0), "VERTICAL", (0.0, 0.0));
+        assert!((cam.plane[3] - 0.24).abs() < 1e-12);
+        // Shift moves the frame by a fraction of the fitted side.
+        let cam = persp_camera(50.0, (1920.0, 1080.0), "AUTO", (0.25, 0.0));
+        assert!((cam.plane[0] - (0.18 - 0.36)).abs() < 1e-12);
+    }
+
+    #[test]
+    fn projection_centre_near_clipping_and_behind() {
+        let cam = persp_camera(50.0, (1920.0, 1080.0), "AUTO", (0.0, 0.0));
+        let p = project_points(&cam, &[[0.0, 0.0, -5.0]], &[]);
+        let b = p.bounds.unwrap();
+        assert!((b[0] - 0.5).abs() < 1e-12 && (b[1] - 0.5).abs() < 1e-12);
+        // A 2 m cube around the camera: half is behind; the clipped part overfills the frame.
+        let corners = box_corners([-1.0, -1.0, -1.0], [1.0, 1.0, 1.0]);
+        let p = project_points(&cam, &corners, &box_edges());
+        assert!(p.near_clipped && !p.behind);
+        assert_eq!(p.cropped(), vec!["left", "right", "bottom", "top"]);
+        assert!((p.coverage() - 1.0).abs() < 1e-12);
+        let p = project_points(&cam, &[[0.0, 0.0, 5.0]], &[]);
+        assert!(p.behind && p.bounds.is_none() && p.visible_fraction() == 0.0);
+    }
+
+    #[test]
+    fn zoom_scales_fill_exactly() {
+        let cam = persp_camera(50.0, (1000.0, 1000.0), "AUTO", (0.0, 0.0));
+        let pts = box_corners([-0.5, -0.5, -10.5], [0.5, 0.5, -9.5]);
+        let before = project_points(&cam, &pts, &box_edges());
+        let k = 0.5 / before.fill().unwrap();
+        let after = project_points(&cam.zoomed(k), &pts, &box_edges());
+        assert!((after.fill().unwrap() - 0.5).abs() < 1e-9);
+    }
+
+    #[test]
+    fn fit_distance_converges_and_centres() {
+        let cam = persp_camera(35.0, (1920.0, 1080.0), "AUTO", (0.1, 0.0));
+        let pts = box_corners([2.0, 1.0, -30.0], [3.0, 4.0, -28.0]);
+        let (fitted, converged) = fit_distance(&cam, &pts, &box_edges(), 0.6, true);
+        assert!(converged);
+        let [u0, v0, u1, v1] = project_points(&fitted, &pts, &box_edges()).bounds.unwrap();
+        assert!(((u1 - u0).max(v1 - v0) - 0.6).abs() < 1e-5);
+        assert!(((u0 + u1) * 0.5 - 0.5).abs() < 1e-5 && ((v0 + v1) * 0.5 - 0.5).abs() < 1e-5);
+        // Dolly only: the camera stays on its own view axis.
+        let (dolly, converged) = fit_distance(&cam, &pts, &box_edges(), 0.3, false);
+        assert!(converged);
+        let moved = dolly.location();
+        assert!(moved[0].abs() < 1e-9 && moved[1].abs() < 1e-9);
+    }
+
+    #[test]
+    fn rotation_between_maps_from_onto_to() {
+        for to in [
+            [0.0, 0.0, 1.0],
+            [0.0, 0.0, -1.0],
+            normalize([1.0, 2.0, 3.0]),
+        ] {
+            let m = rotation_between([0.0, 0.0, 1.0], to);
+            let r = transform_point(&m, [0.0, 0.0, 1.0]);
+            assert!(length(sub(r, to)) < 1e-9, "{r:?} != {to:?}");
+        }
+    }
+}

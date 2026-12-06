@@ -22,11 +22,12 @@ pub mod scene;
 pub mod schema;
 pub mod session;
 pub mod snapshot;
+pub mod spatial;
 
 use crate::schema::CommandSpec;
 
 /// Fast single-command lookup that constructs only the matching module's specs
-/// instead of allocating all 77 command schemas on every CLI invocation.
+/// instead of allocating all 83 command schemas on every CLI invocation.
 pub fn find_spec(name: &str) -> Option<CommandSpec> {
     let prefix = name.split('.').next()?;
     let candidates: Vec<CommandSpec> = match prefix {
@@ -59,6 +60,7 @@ pub fn find_spec(name: &str) -> Option<CommandSpec> {
     candidates
         .into_iter()
         .find(|s| s.name == name)
+        .or_else(|| spatial::specs().into_iter().find(|s| s.name == name))
         .map(with_gpu_admission)
 }
 
@@ -88,6 +90,7 @@ pub fn all_specs() -> Vec<CommandSpec> {
     out.extend(python::specs());
     out.extend(addon::specs());
     out.extend(escape::specs());
+    out.extend(spatial::specs());
     out.into_iter().map(with_gpu_admission).collect()
 }
 

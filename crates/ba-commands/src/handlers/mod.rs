@@ -25,6 +25,7 @@ pub mod scene;
 pub mod schema;
 pub mod session;
 pub mod snapshot;
+pub mod spatial;
 
 use crate::HandlerRegistry;
 
@@ -53,4 +54,5 @@ pub fn register_all(reg: &mut HandlerRegistry) {
     config::register(reg);
     jobs::register(reg);
     pool::register(reg);
+    spatial::register(reg);
 }
