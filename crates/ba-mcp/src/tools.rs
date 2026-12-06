@@ -2,17 +2,46 @@
 //!
 //! The registry is the single source of truth: every command becomes one MCP
 //! tool, its description is the registry summary verbatim (what it does and
-//! which neighbour to use instead; the long description stays in `ba describe`
-//! and docs/COMMANDS.md so tools/list stays small), and its inputSchema is the
-//! registry parameter schema. Agent-first metadata that has no direct MCP field
-//! (when_to_use, side effects, cost, examples) is carried in _meta so it never
-//! drifts and never gets rewritten.
+//! which neighbour to use instead), and its inputSchema is a compact projection
+//! of the registry parameter schema (see [`input_schema`]). The full spec (long
+//! description, per-parameter text, examples, result schema) stays one call away
+//! in the server-answered [`DESCRIBE_TOOL`], the MCP equivalent of
+//! `ba describe --json`, so tools/list stays small. The daemon still validates
+//! every call against the full schema.
 
+use ba_spec::job_options::{JOB_OPTION_KEYS, LONG_RUNNING_COMMANDS, accepts_job_options};
 use ba_spec::{CommandSpec, SpecRegistry};
-use serde_json::{Value, json};
-use std::collections::BTreeMap;
+use serde_json::{Map, Value, json};
+use std::collections::{BTreeMap, BTreeSet};
 
 pub const MAX_TOOL_NAME_LEN: usize = 128;
+
+/// Tool answered by the MCP server from the registry: a command's full spec.
+pub const DESCRIBE_TOOL: &str = "ba_describe";
+
+/// A parameter keeps its description in the MCP schema only when the first
+/// sentence fits in this many bytes; longer text stays in [`DESCRIBE_TOOL`].
+const MAX_PARAM_PHRASE: usize = 45;
+/// Defaults longer than this (compact JSON) are left to [`DESCRIBE_TOOL`].
+const MAX_DEFAULT_BYTES: usize = 24;
+/// A nested subschema at least this long (compact JSON) that repeats one already
+/// emitted in the same tool collapses to its type.
+const MIN_DEDUP_BYTES: usize = 100;
+/// Schema keywords copied as they are. Everything else that only narrows what is
+/// valid (additionalProperties: false, minLength, pattern, ...) is left to the
+/// daemon, so the projection never rejects a call the daemon accepts.
+const KEPT_KEYWORDS: [&str; 10] = [
+    "type",
+    "enum",
+    "const",
+    "required",
+    "minimum",
+    "maximum",
+    "exclusiveMinimum",
+    "exclusiveMaximum",
+    "minItems",
+    "maxItems",
+];
 
 #[derive(Debug, Clone)]
 pub struct ToolEntry {
@@ -86,8 +115,11 @@ impl ToolIndex {
             .and_then(|&index| self.entries.get(index))
     }
 
+    /// Every command's tool, then [`DESCRIBE_TOOL`].
     pub fn definitions(&self) -> Vec<Value> {
-        self.entries.iter().map(tool_definition).collect()
+        let mut tools: Vec<Value> = self.entries.iter().map(tool_definition).collect();
+        tools.push(describe_tool_definition());
+        tools
     }
 }
 
@@ -109,19 +141,221 @@ pub fn validate_tool_name(name: &str) -> Result<(), String> {
     Ok(())
 }
 
-/// The registry parameter schema, copied exactly. A malformed or missing schema
-/// degrades to an object schema so the tool stays callable.
+/// The MCP inputSchema of a command: every parameter of the registry schema with
+/// its type, kept no stricter than the registry schema so any call the daemon
+/// accepts stays valid.
+///
+/// - A root `anyOf`/`oneOf` of alternative shapes is merged into one object
+///   (MCP clients reject combinators at the root); only keys every shape requires
+///   stay required.
+/// - Kept: type, enum, const, required, numeric and item-count bounds, short
+///   defaults, and a top-level parameter's first sentence when it is short.
+///   Nested descriptions, string length and pattern limits and closed objects are
+///   left to the daemon; `oneOf` becomes `anyOf`.
+/// - A long nested subschema repeated within the tool collapses to its type after
+///   its first occurrence.
+/// - The result is plain JSON Schema 2020-12 (a tuple `items` list becomes the
+///   union of its element types).
+/// - Job options (background/priority/job_name) are listed only on
+///   [`LONG_RUNNING_COMMANDS`]; the daemon accepts them on every non-`job.*` tool.
 pub fn input_schema(spec: &CommandSpec) -> Value {
-    match &spec.params_schema {
-        Value::Object(_) => {
-            let mut schema = spec.params_schema.clone();
-            if schema.get("type").is_none() {
-                schema["type"] = json!("object");
-            }
-            schema
+    let mut root = match &spec.params_schema {
+        Value::Object(object) => object.clone(),
+        _ => Map::new(),
+    };
+    merge_root_alternatives(&mut root);
+    if let Some(Value::Object(props)) = root.get_mut("properties") {
+        for key in JOB_OPTION_KEYS {
+            props.remove(key);
         }
-        _ => json!({"type": "object", "properties": {}}),
     }
+    let mut schema = slim(&Value::Object(root), 0, &mut BTreeSet::new());
+    schema["type"] = json!("object");
+    if !schema.get("properties").is_some_and(Value::is_object) {
+        schema["properties"] = json!({});
+    }
+    if accepts_job_options(&spec.name) && LONG_RUNNING_COMMANDS.contains(&spec.name.as_str()) {
+        let props = schema["properties"].as_object_mut().expect("object");
+        props.insert(
+            "background".into(),
+            json!({"type": "boolean", "description": "Run as a job: returns job_id; then job_wait"}),
+        );
+        props.insert(
+            "priority".into(),
+            json!({"type": ["integer", "string"], "description": "Job priority: high, normal, low or -100..100"}),
+        );
+        props.insert("job_name".into(), json!({"type": "string"}));
+    }
+    schema
+}
+
+/// Fold root `anyOf`/`oneOf` branches into the root `properties` (first definition
+/// wins) and keep as required only what the root or every branch requires.
+fn merge_root_alternatives(root: &mut Map<String, Value>) {
+    for combinator in ["anyOf", "oneOf"] {
+        let Some(Value::Array(branches)) = root.remove(combinator) else {
+            continue;
+        };
+        let mut props = match root.remove("properties") {
+            Some(Value::Object(props)) => props,
+            _ => Map::new(),
+        };
+        let mut shared: Option<BTreeSet<String>> = None;
+        for branch in &branches {
+            if let Some(Value::Object(branch_props)) = branch.get("properties") {
+                for (key, value) in branch_props {
+                    props.entry(key.clone()).or_insert_with(|| value.clone());
+                }
+            }
+            let required: BTreeSet<String> = string_set(branch.get("required"));
+            shared = Some(match shared {
+                Some(prev) => prev.intersection(&required).cloned().collect(),
+                None => required,
+            });
+        }
+        let mut required = string_set(root.get("required"));
+        required.extend(shared.unwrap_or_default());
+        root.insert("properties".into(), Value::Object(props));
+        if required.is_empty() {
+            root.remove("required");
+        } else {
+            root.insert("required".into(), json!(required));
+        }
+    }
+}
+
+fn string_set(value: Option<&Value>) -> BTreeSet<String> {
+    value
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+        .filter_map(|item| item.as_str().map(str::to_string))
+        .collect()
+}
+
+/// Compact copy of one schema node; `depth` counts property nesting (1 = a
+/// top-level parameter).
+fn slim(node: &Value, depth: usize, seen: &mut BTreeSet<String>) -> Value {
+    let Value::Object(object) = node else {
+        return node.clone();
+    };
+    if depth > 1 {
+        let key = node.to_string();
+        if key.len() >= MIN_DEDUP_BYTES && !seen.insert(key) {
+            return collapsed(node);
+        }
+    }
+    let mut out = Map::new();
+    for (key, value) in object {
+        match key.as_str() {
+            "description" if depth == 1 => {
+                if let Some(phrase) = value.as_str().and_then(short_phrase) {
+                    out.insert(key.clone(), json!(phrase));
+                }
+            }
+            "default" if value.to_string().len() <= MAX_DEFAULT_BYTES => {
+                out.insert(key.clone(), value.clone());
+            }
+            "properties" => {
+                let props = value
+                    .as_object()
+                    .into_iter()
+                    .flatten()
+                    .map(|(name, prop)| (name.clone(), slim(prop, depth + 1, seen)))
+                    .collect();
+                out.insert(key.clone(), Value::Object(props));
+            }
+            // A tuple `items: [...]` (draft 4, still accepted by the daemon) is not
+            // JSON Schema 2020-12, which strict providers enforce: list the union of
+            // its element types instead and keep minItems/maxItems.
+            "items" if value.is_array() => {
+                let tuple = Value::Array(value.as_array().cloned().unwrap_or_default());
+                out.insert(key.clone(), collapsed(&json!({"anyOf": tuple})));
+            }
+            "items" | "additionalProperties" if value.is_object() => {
+                out.insert(key.clone(), slim(value, depth, seen));
+            }
+            "anyOf" | "oneOf" => {
+                let branches = value
+                    .as_array()
+                    .into_iter()
+                    .flatten()
+                    .map(|branch| slim(branch, depth, seen))
+                    .collect();
+                out.insert("anyOf".into(), Value::Array(branches));
+            }
+            _ if KEPT_KEYWORDS.contains(&key.as_str()) => {
+                out.insert(key.clone(), value.clone());
+            }
+            _ => {}
+        }
+    }
+    Value::Object(out)
+}
+
+/// The first sentence of a description when it is short enough, without its
+/// final stop.
+fn short_phrase(text: &str) -> Option<&str> {
+    let end = text
+        .match_indices(['.', ';'])
+        .map(|(at, _)| at)
+        .find(|&at| text[at + 1..].starts_with(char::is_whitespace))
+        .unwrap_or(text.len());
+    let phrase = text[..end].trim_end_matches(['.', ';']).trim();
+    (!phrase.is_empty() && phrase.len() <= MAX_PARAM_PHRASE).then_some(phrase)
+}
+
+/// A repeated subschema reduced to its JSON type(s).
+fn collapsed(node: &Value) -> Value {
+    match json_types(node).as_slice() {
+        [] => json!({}),
+        [single] => json!({"type": single}),
+        many => json!({"type": many}),
+    }
+}
+
+/// JSON types a schema node admits: its `type`, else the union of its
+/// `anyOf`/`oneOf` branches, else the types of its `enum` values.
+pub fn json_types(node: &Value) -> Vec<String> {
+    let mut types: Vec<String> = Vec::new();
+    let mut add = |name: &str| {
+        if !types.iter().any(|t| t == name) {
+            types.push(name.to_string());
+        }
+    };
+    match node.get("type") {
+        Some(Value::String(name)) => add(name),
+        Some(Value::Array(names)) => names.iter().filter_map(Value::as_str).for_each(&mut add),
+        _ => {
+            for combinator in ["anyOf", "oneOf"] {
+                for branch in node
+                    .get(combinator)
+                    .and_then(Value::as_array)
+                    .into_iter()
+                    .flatten()
+                {
+                    json_types(branch).iter().for_each(|name| add(name));
+                }
+            }
+            for value in node
+                .get("enum")
+                .and_then(Value::as_array)
+                .into_iter()
+                .flatten()
+            {
+                add(match value {
+                    Value::Null => "null",
+                    Value::Bool(_) => "boolean",
+                    Value::Number(n) if n.is_i64() || n.is_u64() => "integer",
+                    Value::Number(_) => "number",
+                    Value::String(_) => "string",
+                    Value::Array(_) => "array",
+                    Value::Object(_) => "object",
+                });
+            }
+        }
+    }
+    types
 }
 
 pub fn tool_definition(entry: &ToolEntry) -> Value {
@@ -132,19 +366,31 @@ pub fn tool_definition(entry: &ToolEntry) -> Value {
         "description": spec.summary,
         "inputSchema": input_schema(spec),
         "annotations": {
-            "title": spec.name,
             "readOnlyHint": !spec.mutating,
             "openWorldHint": false
-        },
-        "_meta": {
-            "blender-agent/command": spec.name,
-            "blender-agent/category": spec.category,
-            "blender-agent/when_to_use": spec.when_to_use,
-            "blender-agent/side_effects": spec.side_effects,
-            "blender-agent/cost_hint": spec.cost_hint,
-            "blender-agent/mutating": spec.mutating,
-            "blender-agent/returns_image": spec.returns_image,
-            "blender-agent/examples": spec.examples
         }
     })
+}
+
+fn describe_tool_definition() -> Value {
+    json!({
+        "name": DESCRIBE_TOOL,
+        "title": "ba describe",
+        "description": "Full spec of one command: description, every parameter's text, defaults and limits, examples, result schema. Use it when a tool's schema leaves a parameter unclear or a call fails validation.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {"command": {"type": "string", "description": "Command or tool name, e.g. render.frame"}},
+            "required": ["command"]
+        },
+        "annotations": {"readOnlyHint": true, "openWorldHint": false}
+    })
+}
+
+/// [`DESCRIBE_TOOL`]'s answer: the command's spec as `ba describe --json` prints it.
+pub fn describe_value(spec: &CommandSpec) -> Value {
+    let mut value = serde_json::to_value(spec).unwrap_or(Value::Null);
+    if let Value::Object(object) = &mut value {
+        object.insert("mcp_name".into(), json!(spec.mcp_tool_name()));
+    }
+    value
 }

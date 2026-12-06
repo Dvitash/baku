@@ -58,7 +58,8 @@ ba snapshot.restore --name before-light
   background jobs (section 6).
 - **Everything is a registered command.** The same `CommandSpec` drives JSON Schema
   validation, CLI help, MCP tool schemas and `docs/COMMANDS.md`. MCP tool names
-  replace dots with underscores (`scene.inspect` -> `scene_inspect`).
+  replace dots with underscores (`scene.inspect` -> `scene_inspect`); see section 13
+  for what the MCP tool schemas leave out.
 - **State persists; snapshots are undo.** Background Blender has no interactive undo
   stack. Snapshot before destructive work and restore or branch instead of rebuilding.
 - **The GPU is shared (GPU-free by default).** `BaConfig` defaults to
@@ -629,6 +630,15 @@ discards its snapshots, crashed daemons' included.
   on the returned stats.
 - Prefer `render.contact_sheet` over N preview calls for motion review.
 - Keep large reports in files; put only decisions and numbers in the conversation.
+- MCP: the tool list is a compact projection of the specs (about 20k tokens for every
+  tool). Each tool keeps its summary and every parameter with its type, enum, bounds,
+  required keys, short defaults and a short phrase; long parameter text, examples, side
+  effects and cost stay in the `ba_describe` tool (`{"command": "render.frame"}`,
+  the same JSON as `ba describe --json`), and a validation error names it. The job
+  options (`background`, `priority`, `job_name`) are listed only on long-running
+  tools (renders, bakes, python.*, asset import/export, session open/save, pool.prewarm,
+  ops.call), but every tool except `job_*` accepts them. The daemon validates each
+  call against the full spec, exactly as for the CLI.
 
 ## 14. Anti-patterns
 

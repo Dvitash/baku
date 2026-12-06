@@ -106,7 +106,8 @@ Two layers (tear's PRINCIPLES.md):
   worker session ids are distinct valid ids.
 
 ### P-MCP MCP surface (`ba-mcp`)
-- **P-MCP-1** Tools ↔ commands is a bijection (dots → underscores), every name valid.
+- **P-MCP-1** Tools ↔ commands is a bijection (dots → underscores) plus the server-answered
+  `ba_describe`, every name valid.
 - **P-MCP-2** `handle_line` never panics on arbitrary lines and answers malformed input with the
   right JSON-RPC error code.
 

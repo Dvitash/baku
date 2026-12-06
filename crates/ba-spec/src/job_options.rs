@@ -30,6 +30,26 @@ pub const PRIORITY_LABELS: [(&str, i32); 11] = [
 /// Integer priorities are clamped to this range.
 pub const PRIORITY_RANGE: (i64, i64) = (-100, 100);
 
+/// Commands whose run time grows with frames, samples, file size, operator or user
+/// code, so they are the ones worth submitting as background jobs. The daemon takes
+/// the job options on every non-`job.*` command; the MCP tool list advertises them
+/// only on these to keep tools/list small.
+pub const LONG_RUNNING_COMMANDS: &[&str] = &[
+    "render.preview",
+    "render.frame",
+    "render.contact_sheet",
+    "render.sequence",
+    "bake.physics",
+    "python.exec",
+    "python.run_file",
+    "asset.import",
+    "asset.export",
+    "session.open",
+    "session.save",
+    "pool.prewarm",
+    "ops.call",
+];
+
 /// Whether `cmd` can be submitted as a background job.
 pub fn accepts_job_options(cmd: &str) -> bool {
     !cmd.starts_with("job.")
@@ -185,6 +205,14 @@ mod tests {
         assert!(schema["properties"]["background"].is_object());
         assert!(validate_params(&json!({"a": "x", "background": true}), &schema).is_empty());
         assert!(schema["anyOf"][1].get("properties").is_none());
+    }
+
+    #[test]
+    fn long_running_commands_exist_and_accept_job_options() {
+        for name in LONG_RUNNING_COMMANDS {
+            let spec = crate::SpecRegistry::find_command(name).expect(name);
+            assert!(accepts_job_options(&spec.name), "{name}");
+        }
     }
 
     #[test]

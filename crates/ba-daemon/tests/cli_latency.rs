@@ -406,7 +406,8 @@ fn cli_and_mcp_submit_background_jobs() {
         error.message
     );
 
-    // MCP: tools/list advertises the job keys and a background tools/call queues a job.
+    // MCP: tools/list advertises the job keys on long-running tools, and a background
+    // tools/call queues a job on any tool (the daemon validates the full job options).
     let mut mcp = Command::new(&ba_bin)
         .args(["--session", "lat-test", "--no-start", "mcp"])
         .env("BLENDER_AGENT_RUNTIME_DIR", daemon.runtime_dir())
@@ -446,7 +447,7 @@ fn cli_and_mcp_submit_background_jobs() {
             .map(|t| t["inputSchema"].clone())
             .unwrap_or_else(|| panic!("tool {name} missing"))
     };
-    for key in ba_spec::job_options::JOB_OPTION_KEYS {
+    for key in ["background", "priority", "job_name"] {
         assert!(
             schema_of("render_sequence")["properties"][key].is_object(),
             "render_sequence inputSchema lacks {key}"

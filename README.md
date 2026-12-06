@@ -234,7 +234,9 @@ ba mcp --session agent
 ```
 
 Preview and contact-sheet tools return inline PNG `ImageContent` when the command's
-result includes a path.
+result includes a path. Tool schemas are a compact projection of the specs (about 20k
+tokens for the whole list); the `ba_describe` tool returns a command's full spec, and
+the daemon validates every call against it (docs/AGENT_GUIDE.md, section 13).
 
 ## Benchmarks
 

@@ -8,7 +8,7 @@ mod support;
 
 use ba_mcp::client::{ClientError, RpcClient};
 use ba_mcp::jsonrpc::{INVALID_PARAMS, INVALID_REQUEST, METHOD_NOT_FOUND, PARSE_ERROR};
-use ba_mcp::tools::{MAX_TOOL_NAME_LEN, validate_tool_name};
+use ba_mcp::tools::{DESCRIBE_TOOL, MAX_TOOL_NAME_LEN, input_schema, validate_tool_name};
 use ba_mcp::{McpServer, ToolIndex};
 use ba_spec::{SpecRegistry, validate_params};
 use serde_json::{Map, Value, json};
@@ -68,12 +68,14 @@ fn server() -> (McpServer, FakeDaemon) {
     (server, fake)
 }
 
-/// P-MCP-1: tools and commands are in bijection (dots become underscores), every name valid, and
-/// each tool carries its command's schema and maps back to it.
+/// P-MCP-1: tools and commands are in bijection (dots become underscores) besides the
+/// server-answered ba_describe, every name valid, and each tool carries its command's MCP
+/// projection of the schema and maps back to it.
 #[test]
 fn p_mcp_1_tools_commands_bijection() {
     let reg = registry();
-    let defs = ba_mcp::tool_definitions();
+    let mut defs = ba_mcp::tool_definitions();
+    assert_eq!(defs.pop().expect("ba_describe")["name"], DESCRIBE_TOOL);
     assert_eq!(defs.len(), reg.all().len());
     assert_eq!(ba_mcp::tool_count(), reg.all().len());
     let (server, _) = server();
@@ -89,13 +91,10 @@ fn p_mcp_1_tools_commands_bijection() {
                 .all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-'),
             "{name}: tool names should not keep dots"
         );
-        let command = def["_meta"]["blender-agent/command"]
-            .as_str()
-            .expect("_meta command")
-            .to_string();
+        let command = def["title"].as_str().expect("title = command").to_string();
         assert_eq!(name, command.replace('.', "_"));
         let spec = reg.get(&command).expect("tool maps back to a command");
-        assert_eq!(def["inputSchema"], spec.params_schema, "{name} inputSchema");
+        assert_eq!(def["inputSchema"], input_schema(spec), "{name} inputSchema");
         for lookup in [&name, &command] {
             let entry = index().resolve(lookup).expect("resolve finds the tool");
             assert_eq!(entry.spec.name, command);

@@ -13,9 +13,12 @@ use ba_mcp::client::{
     BlenderClient, ClientError, RpcClient, SessionClient, SessionClientOptions,
     resolve_session_target,
 };
+use ba_mcp::tools::{DESCRIBE_TOOL, input_schema, json_types};
 use ba_mcp::{McpServer, SERVER_NAME, SERVER_VERSION, tool_count};
 use ba_protocol::error::{ErrorBody, ErrorCode};
 use ba_protocol::{Request, Response, read_frame, write_frame};
+use ba_spec::job_options::{JOB_OPTION_KEYS, LONG_RUNNING_COMMANDS};
+use ba_spec::validate_params;
 use ba_spec::{CommandExample, CommandPlane, CommandSpec, SpecRegistry};
 use base64::Engine;
 use base64::engine::general_purpose::STANDARD;
@@ -217,7 +220,7 @@ fn initialize_ping_and_protocol_negotiation() {
 }
 
 #[test]
-fn tools_list_is_generated_verbatim_from_registry() {
+fn tools_list_is_generated_from_registry() {
     let registry = SpecRegistry::load_all();
     let specs: Vec<CommandSpec> = registry.all().into_iter().cloned().collect();
     assert_eq!(tool_count(), specs.len());
@@ -234,7 +237,13 @@ fn tools_list_is_generated_verbatim_from_registry() {
     );
     assert_eq!(responses.len(), 1);
     let tools = responses[0]["result"]["tools"].as_array().unwrap();
-    assert_eq!(tools.len(), specs.len());
+    assert_eq!(
+        tools.len(),
+        specs.len() + 1,
+        "one tool per command plus ba_describe"
+    );
+    assert_eq!(tools.last().unwrap()["name"], DESCRIBE_TOOL);
+    let tools = &tools[..specs.len()];
     assert!(
         !tools.is_empty(),
         "the registry always exposes session.* commands"
@@ -261,29 +270,347 @@ fn tools_list_is_generated_verbatim_from_registry() {
         let spec = by_mcp.get(name).expect("tool maps back to a spec");
         assert_eq!(tool["title"], spec.name);
         assert_eq!(tool["description"], spec.summary);
-        assert_eq!(tool["inputSchema"], spec.params_schema);
+        assert_eq!(tool["inputSchema"], input_schema(spec));
         assert_eq!(tool["inputSchema"]["type"], "object");
         assert_eq!(tool["annotations"]["readOnlyHint"], !spec.mutating);
-        assert_eq!(tool["annotations"]["title"], spec.name);
         assert_eq!(tool["annotations"]["openWorldHint"], false);
-        assert_eq!(tool["_meta"]["blender-agent/command"], spec.name);
-        assert_eq!(tool["_meta"]["blender-agent/category"], spec.category);
-        assert_eq!(tool["_meta"]["blender-agent/when_to_use"], spec.when_to_use);
-        assert_eq!(
-            tool["_meta"]["blender-agent/side_effects"],
-            spec.side_effects
-        );
-        assert_eq!(tool["_meta"]["blender-agent/cost_hint"], spec.cost_hint);
-        assert_eq!(tool["_meta"]["blender-agent/mutating"], spec.mutating);
-        assert_eq!(
-            tool["_meta"]["blender-agent/returns_image"],
-            spec.returns_image
+        assert!(
+            tool.get("_meta").is_none(),
+            "long metadata lives in ba_describe"
         );
     }
 }
 
+/// Compact JSON of the whole tools/list result. o200k_base counts about one token
+/// per 4.1 bytes of it, so 84 000 bytes is about 20k tokens.
 #[test]
-fn input_schemas_carry_job_options_and_background_calls_pass_through() {
+fn tools_list_stays_within_its_token_budget() {
+    const MAX_TOTAL_BYTES: usize = 84_000;
+    const MAX_TOOL_BYTES: usize = 6_000;
+    let tools = ba_mcp::tool_definitions();
+    let total = serde_json::to_string(&json!({"tools": tools}))
+        .unwrap()
+        .len();
+    assert!(
+        total <= MAX_TOTAL_BYTES,
+        "tools/list is {total} bytes (budget {MAX_TOTAL_BYTES}): keep long text in the spec's description, which ba_describe serves"
+    );
+    for tool in &tools {
+        let bytes = tool.to_string().len();
+        assert!(bytes <= MAX_TOOL_BYTES, "{}: {bytes} bytes", tool["name"]);
+    }
+}
+
+/// The spec's root properties, with root anyOf/oneOf branch properties folded in.
+fn spec_root_properties(schema: &Value) -> BTreeMap<String, Value> {
+    let mut props: BTreeMap<String, Value> = BTreeMap::new();
+    let mut add = |node: &Value| {
+        for (key, value) in node["properties"].as_object().into_iter().flatten() {
+            props.entry(key.clone()).or_insert_with(|| value.clone());
+        }
+    };
+    add(schema);
+    for combinator in ["anyOf", "oneOf"] {
+        schema[combinator]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .for_each(&mut add);
+    }
+    props
+}
+
+fn types_cover(spec: &Value, mcp: &Value) -> bool {
+    let wanted = json_types(spec);
+    let offered = json_types(mcp);
+    offered.is_empty()
+        || wanted.iter().all(|t| {
+            offered.contains(t) || (t == "integer" && offered.iter().any(|o| o == "number"))
+        })
+}
+
+/// Every property of `spec` is in `mcp` with a type at least as wide, unless
+/// `mcp` collapsed this repeated subschema (or tuple) to its type.
+fn check_coverage(spec: &Value, mcp: &Value, path: &str, errs: &mut Vec<String>) {
+    if !types_cover(spec, mcp) {
+        errs.push(format!(
+            "{path}: type {:?} not covered by {:?}",
+            json_types(spec),
+            json_types(mcp)
+        ));
+    }
+    let collapsed = ["properties", "items", "anyOf", "additionalProperties"]
+        .iter()
+        .all(|key| mcp.get(key).is_none());
+    if collapsed {
+        return;
+    }
+    for (key, value) in spec["properties"].as_object().into_iter().flatten() {
+        match mcp["properties"].get(key) {
+            Some(found) => check_coverage(value, found, &format!("{path}.{key}"), errs),
+            None => errs.push(format!("{path}.{key}: missing")),
+        }
+    }
+    for key in ["items", "additionalProperties"] {
+        if spec[key].is_object() {
+            check_coverage(&spec[key], &mcp[key], &format!("{path}[{key}]"), errs);
+        }
+    }
+    let branches = |node: &Value| -> Vec<Value> {
+        ["anyOf", "oneOf"]
+            .iter()
+            .flat_map(|c| node[*c].as_array().cloned().unwrap_or_default())
+            .collect()
+    };
+    let (spec_branches, mcp_branches) = (branches(spec), branches(mcp));
+    if spec_branches.len() != mcp_branches.len() {
+        errs.push(format!(
+            "{path}: {} branches, MCP has {}",
+            spec_branches.len(),
+            mcp_branches.len()
+        ));
+    }
+    for (index, (s, m)) in spec_branches.iter().zip(&mcp_branches).enumerate() {
+        check_coverage(s, m, &format!("{path}|{index}"), errs);
+    }
+}
+
+#[test]
+fn every_spec_param_is_in_the_mcp_schema_with_a_compatible_type() {
+    let mut errs = Vec::new();
+    for spec in SpecRegistry::load_all().all() {
+        let schema = input_schema(spec);
+        let props = &schema["properties"];
+        for (key, value) in spec_root_properties(&spec.params_schema) {
+            if JOB_OPTION_KEYS.contains(&key.as_str()) {
+                continue;
+            }
+            match props.get(&key) {
+                Some(found) => {
+                    check_coverage(&value, found, &format!("{}.{key}", spec.name), &mut errs)
+                }
+                None => errs.push(format!("{}.{key}: missing", spec.name)),
+            }
+        }
+        let long = LONG_RUNNING_COMMANDS.contains(&spec.name.as_str());
+        for key in ["background", "priority", "job_name"] {
+            assert_eq!(props[key].is_object(), long, "{}.{key}", spec.name);
+        }
+    }
+    assert!(errs.is_empty(), "{errs:#?}");
+}
+
+#[test]
+fn mcp_schemas_accept_every_documented_example() {
+    for spec in SpecRegistry::load_all().all() {
+        let schema = input_schema(spec);
+        for example in &spec.examples {
+            let errs = validate_params(&example.params, &schema);
+            assert!(
+                errs.is_empty(),
+                "{}: {} rejected: {errs:?}",
+                spec.name,
+                example.params
+            );
+        }
+    }
+}
+
+/// A value the MCP schema allows, using every listed property.
+fn sample(schema: &Value) -> Value {
+    if let Some(value) = schema.get("const") {
+        return value.clone();
+    }
+    if let Some(value) = schema["enum"].as_array().and_then(|values| values.first()) {
+        return value.clone();
+    }
+    if let Some(first) = schema["anyOf"]
+        .as_array()
+        .and_then(|branches| branches.first())
+    {
+        return sample(first);
+    }
+    let kind = json_types(schema)
+        .into_iter()
+        .find(|t| t != "null")
+        .unwrap_or_default();
+    let low = |key: &str| schema[key].as_f64();
+    match kind.as_str() {
+        "boolean" => json!(true),
+        "integer" => json!(
+            low("minimum")
+                .or(low("exclusiveMinimum").map(|x| x + 1.0))
+                .unwrap_or(1.0) as i64
+        ),
+        "number" => json!(
+            low("minimum")
+                .or(low("exclusiveMinimum").map(|x| x + 0.5))
+                .unwrap_or(1.0)
+        ),
+        "string" => json!("x"),
+        "array" => {
+            let count = schema["minItems"].as_u64().unwrap_or(1).max(1);
+            Value::Array((0..count).map(|_| sample(&schema["items"])).collect())
+        }
+        "object" => Value::Object(
+            schema["properties"]
+                .as_object()
+                .into_iter()
+                .flatten()
+                .map(|(key, value)| (key.clone(), sample(value)))
+                .collect(),
+        ),
+        _ => json!(1),
+    }
+}
+
+#[test]
+fn all_param_calls_built_from_mcp_schemas_pass_daemon_validation() {
+    let registry = SpecRegistry::load_all();
+    for name in [
+        "render.frame",
+        "render.sequence",
+        "bake.physics",
+        "object.create",
+        "camera.configure",
+        "python.exec",
+    ] {
+        let spec = registry.get(name).unwrap();
+        let schema = input_schema(spec);
+        let params = sample(&schema);
+        assert_eq!(
+            params.as_object().unwrap().len(),
+            schema["properties"].as_object().unwrap().len()
+        );
+        let errs = validate_params(&params, &spec.params_schema);
+        assert!(
+            errs.is_empty(),
+            "{name}: {params} rejected by the daemon schema: {errs:?}"
+        );
+    }
+}
+
+/// Checks a projected schema node against the JSON Schema 2020-12 meta-schema for
+/// the keywords the projection emits, and rejects any other keyword (draft-4 tuple
+/// `items`, boolean `exclusiveMinimum`, `definitions`, ...).
+fn check_2020_12(node: &Value, path: &str, errs: &mut Vec<String>) {
+    const TYPES: [&str; 7] = [
+        "null", "boolean", "object", "array", "number", "integer", "string",
+    ];
+    let Some(object) = node.as_object() else {
+        errs.push(format!("{path}: schema must be an object, got {node}"));
+        return;
+    };
+    for (key, value) in object {
+        let at = format!("{path}.{key}");
+        let ok = match key.as_str() {
+            "type" => match value {
+                Value::String(t) => TYPES.contains(&t.as_str()),
+                Value::Array(ts) => {
+                    !ts.is_empty()
+                        && ts
+                            .iter()
+                            .all(|t| t.as_str().is_some_and(|t| TYPES.contains(&t)))
+                }
+                _ => false,
+            },
+            "enum" => value.as_array().is_some_and(|v| !v.is_empty()),
+            "required" => value
+                .as_array()
+                .is_some_and(|v| v.iter().all(Value::is_string)),
+            "minimum" | "maximum" | "exclusiveMinimum" | "exclusiveMaximum" => value.is_number(),
+            "minItems" | "maxItems" => value.is_u64(),
+            "description" => value.is_string(),
+            "const" | "default" => true,
+            "properties" => {
+                for (name, prop) in value.as_object().into_iter().flatten() {
+                    check_2020_12(prop, &format!("{at}.{name}"), errs);
+                }
+                value.is_object()
+            }
+            "items" | "additionalProperties" => {
+                check_2020_12(value, &at, errs);
+                true
+            }
+            "anyOf" => {
+                for (index, branch) in value.as_array().into_iter().flatten().enumerate() {
+                    check_2020_12(branch, &format!("{at}[{index}]"), errs);
+                }
+                value.as_array().is_some_and(|v| !v.is_empty())
+            }
+            _ => false,
+        };
+        if !ok {
+            errs.push(format!("{at}: not valid JSON Schema 2020-12 here: {value}"));
+        }
+    }
+}
+
+#[test]
+fn every_input_schema_is_plain_json_schema_2020_12() {
+    let mut errs = Vec::new();
+    for tool in ba_mcp::tool_definitions() {
+        let schema = &tool["inputSchema"];
+        assert_eq!(schema["type"], "object", "{}", tool["name"]);
+        for combinator in ["anyOf", "oneOf", "allOf"] {
+            assert!(
+                schema.get(combinator).is_none(),
+                "{}: root {combinator}",
+                tool["name"]
+            );
+        }
+        check_2020_12(schema, tool["name"].as_str().unwrap(), &mut errs);
+    }
+    assert!(errs.is_empty(), "{errs:#?}");
+    // The registry's tuple (compositor link endpoints) becomes a plain array.
+    let spec = SpecRegistry::find_command("compositor.apply").unwrap();
+    let from = &input_schema(&spec)["properties"]["links"]["items"]["properties"]["from"];
+    assert_eq!(
+        from["anyOf"][1]["items"],
+        json!({"type": ["string", "integer"]})
+    );
+    assert_eq!(from["anyOf"][1]["minItems"], 2);
+}
+
+#[test]
+fn ba_describe_serves_the_full_spec_without_the_daemon() {
+    let fake = FakeClient::ok(json!({}));
+    let mut mcp = McpServer::try_new(Box::new(fake.clone()), SpecRegistry::load_all()).unwrap();
+    let describe = |id: i64, command: &str| json!({"jsonrpc": "2.0", "id": id, "method": "tools/call", "params": {"name": DESCRIBE_TOOL, "arguments": {"command": command}}});
+    let responses = roundtrip(
+        &mut mcp,
+        &[
+            describe(1, "render.frame"),
+            describe(2, "render_frame"),
+            describe(3, "render.nope"),
+        ],
+    );
+    let spec = SpecRegistry::find_command("render.frame").unwrap();
+    for response in &responses[..2] {
+        assert_eq!(response["result"]["isError"], false);
+        let described = text_payload(response);
+        assert_eq!(described["name"], "render.frame");
+        assert_eq!(described["mcp_name"], "render_frame");
+        assert_eq!(described["params_schema"], spec.params_schema);
+        assert_eq!(described["description"], spec.description);
+    }
+    assert_eq!(responses[2]["result"]["isError"], true);
+    let error = text_payload(&responses[2]);
+    assert_eq!(error["code"], "UNKNOWN_COMMAND");
+    assert!(
+        error["details"]["suggestions"]
+            .as_array()
+            .unwrap()
+            .contains(&json!("render.frame"))
+    );
+    assert!(
+        fake.calls().is_empty(),
+        "ba_describe never reaches the daemon"
+    );
+}
+
+#[test]
+fn job_options_are_listed_on_long_running_tools_and_pass_through_everywhere() {
     let fake = FakeClient::ok(json!({"job_id": "job-000001", "state": "queued"}));
     let mut mcp = McpServer::try_new(Box::new(fake.clone()), SpecRegistry::load_all()).unwrap();
     let responses = roundtrip(
@@ -291,24 +618,35 @@ fn input_schemas_carry_job_options_and_background_calls_pass_through() {
         &[
             json!({"jsonrpc": "2.0", "id": 1, "method": "tools/list"}),
             json!({"jsonrpc": "2.0", "id": 2, "method": "tools/call", "params": {"name": "render_sequence", "arguments": {"background": true, "priority": "high", "job_name": "seq"}}}),
+            json!({"jsonrpc": "2.0", "id": 3, "method": "tools/call", "params": {"name": "scene_inspect", "arguments": {"async": true, "job": {"name": "x"}}}}),
         ],
     );
     let tools = responses[0]["result"]["tools"].as_array().unwrap();
-    for tool in tools {
-        let name = tool["name"].as_str().unwrap();
-        let props = &tool["inputSchema"]["properties"];
-        let expected = !name.starts_with("job_");
-        for key in ba_spec::job_options::JOB_OPTION_KEYS {
-            assert_eq!(props[key].is_object(), expected, "{name}.{key}");
-        }
+    let props = |name: &str| {
+        tools.iter().find(|t| t["name"] == name).unwrap()["inputSchema"]["properties"].clone()
+    };
+    for key in ["background", "priority", "job_name"] {
+        assert!(props("render_sequence")[key].is_object(), "{key}");
+        assert!(props("scene_inspect")[key].is_null(), "{key}");
+        assert!(props("job_wait")[key].is_null(), "{key}");
     }
+    assert!(
+        props("render_sequence")["async"].is_null(),
+        "aliases stay out of tools/list"
+    );
     assert_eq!(text_payload(&responses[1])["job_id"], "job-000001");
     assert_eq!(
         fake.calls(),
-        vec![(
-            "render.sequence".to_string(),
-            json!({"background": true, "priority": "high", "job_name": "seq"})
-        )]
+        vec![
+            (
+                "render.sequence".to_string(),
+                json!({"background": true, "priority": "high", "job_name": "seq"})
+            ),
+            (
+                "scene.inspect".to_string(),
+                json!({"async": true, "job": {"name": "x"}})
+            ),
+        ]
     );
 }
 
@@ -485,6 +823,10 @@ fn tool_errors_are_iserror_with_hint_and_server_survives() {
         "Pass an integer width such as 320."
     );
     assert_eq!(payload["error"]["details"]["field"], "width");
+    assert_eq!(
+        payload["describe"],
+        "Call ba_describe {\"command\": \"session.reset\"} for the full parameter schema."
+    );
 
     fake.set_result(json!({"pong": true}));
     assert_eq!(

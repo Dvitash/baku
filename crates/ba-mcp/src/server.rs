@@ -6,7 +6,7 @@ use crate::jsonrpc::{
     INVALID_REQUEST, METHOD_NOT_FOUND, PARSE_ERROR, ProtocolError, error_response, response_id,
     result_response, valid_request_id,
 };
-use crate::tools::{MAX_TOOL_NAME_LEN, ToolIndex};
+use crate::tools::{DESCRIBE_TOOL, MAX_TOOL_NAME_LEN, ToolIndex, describe_value};
 use ba_spec::{CommandSpec, SpecRegistry};
 use serde_json::{Map, Value, json};
 use std::io::{self, BufRead, Write};
@@ -21,11 +21,13 @@ pub const DEFAULT_PROTOCOL_VERSION: &str = "2025-11-25";
 pub const SUPPORTED_PROTOCOL_VERSIONS: &[&str] =
     &["2024-11-05", "2025-03-26", "2025-06-18", "2025-11-25"];
 
-pub const MCP_INSTRUCTIONS: &str = "blender-agent exposes one tool per blender-agent command. \
-Every tool returns a JSON document in a text content block; commands that render \
-attach an inline PNG image content block as well. Prefer scene.inspect before mutating, \
-use snapshot.save before risky edits, and read each tool's _meta.when_to_use, \
-_meta.side_effects and _meta.cost_hint before calling it.";
+pub const MCP_INSTRUCTIONS: &str = "blender-agent exposes one tool per blender-agent command \
+(title = command name). Every tool returns a JSON document in a text content block; commands \
+that render attach an inline PNG image content block as well. Tool schemas are compact: call \
+ba_describe {\"command\": \"<name>\"} for a command's full parameter text, examples, side \
+effects and cost. Any tool except job_* also accepts background: true (plus priority, job_name) \
+to run as a job; follow with job_wait or job_status. Prefer scene_inspect before mutating and \
+snapshot_save before risky edits.";
 
 const MAX_MESSAGE_BYTES: usize = 32 * 1024 * 1024;
 
@@ -326,6 +328,9 @@ impl McpServer {
             )));
         }
 
+        if name == DESCRIBE_TOOL {
+            return Ok(self.describe(object.get("arguments")));
+        }
         let entry = self.tools.resolve(name).ok_or_else(|| {
             ProtocolError::invalid_params(format!("Unknown tool: {name}"))
                 .with_data(json!({"name": name}))
@@ -344,7 +349,41 @@ impl McpServer {
 
         match self.client.call(&spec.name, arguments) {
             Ok(result) => Ok(tool_result(&spec, &result)),
-            Err(error) => Ok(tool_error_result(&error)),
+            Err(error) => Ok(tool_error_result(&error, Some(&spec.name))),
+        }
+    }
+
+    /// Answer [`DESCRIBE_TOOL`] from the registry, without the daemon.
+    fn describe(&self, arguments: Option<&Value>) -> Value {
+        let command = arguments
+            .and_then(|arguments| arguments.get("command"))
+            .and_then(Value::as_str)
+            .unwrap_or_default();
+        match self.tools.resolve(command) {
+            Some(entry) => {
+                let text = serde_json::to_string(&describe_value(&entry.spec))
+                    .unwrap_or_else(|_| "null".to_string());
+                json!({"content": [{"type": "text", "text": text}], "isError": false})
+            }
+            None => {
+                let prefix = command.split(['.', '_']).next().unwrap_or_default();
+                let suggestions: Vec<&str> = self
+                    .tools
+                    .entries()
+                    .iter()
+                    .filter(|entry| !prefix.is_empty() && entry.spec.name.starts_with(prefix))
+                    .map(|entry| entry.spec.name.as_str())
+                    .collect();
+                let error = ClientError::new(
+                    "UNKNOWN_COMMAND",
+                    format!("Unknown command '{command}'"),
+                )
+                .with_hint(
+                    "Pass a command or tool name from tools/list, e.g. {\"command\": \"render.frame\"}.",
+                )
+                .with_details(json!({"command": command, "suggestions": suggestions}));
+                tool_error_result(&error, None)
+            }
         }
     }
 }
@@ -370,7 +409,9 @@ fn tool_result(spec: &CommandSpec, result: &Value) -> Value {
     json!({"content": content, "isError": false})
 }
 
-fn tool_error_result(error: &ClientError) -> Value {
+/// `command` is the called command; a validation error then points at
+/// [`DESCRIBE_TOOL`] for the full schema the compact inputSchema leaves out.
+fn tool_error_result(error: &ClientError, command: Option<&str>) -> Value {
     let mut nested = json!({
         "code": error.code,
         "message": error.message,
@@ -393,6 +434,13 @@ fn tool_error_result(error: &ClientError) -> Value {
     }
     if let Some(details) = &error.details {
         payload["details"] = details.clone();
+    }
+    if let Some(command) = command
+        && error.code == "VALIDATION_ERROR"
+    {
+        payload["describe"] = json!(format!(
+            "Call {DESCRIBE_TOOL} {{\"command\": \"{command}\"}} for the full parameter schema."
+        ));
     }
 
     let text = serde_json::to_string(&payload).unwrap_or_else(|_| {
