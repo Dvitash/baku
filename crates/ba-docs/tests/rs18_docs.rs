@@ -230,14 +230,16 @@ fn diff_line_is_one_based() {
 #[test]
 fn committed_reference_is_current_when_rust_generated() {
     let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../docs/COMMANDS.md");
-    let Ok(text) = std::fs::read_to_string(&path) else {
-        return;
-    };
-    if !is_generated(&text) {
-        // Pre-Rust or hand-maintained reference: the integrator regenerates it with
-        // `ba docs --write`. Nothing to assert on this branch.
-        return;
-    }
+    let text = std::fs::read_to_string(&path).unwrap_or_else(|e| {
+        panic!(
+            "docs/COMMANDS.md must be committed ({}): {e}",
+            path.display()
+        )
+    });
+    assert!(
+        is_generated(&text),
+        "docs/COMMANDS.md must be the generated reference; regenerate it with `ba docs --write`"
+    );
     let registry = SpecRegistry::load_all();
     let outcome = check_commands_markdown(&registry, &path).unwrap();
     assert!(outcome.is_up_to_date(), "{}", outcome.message(&path));
