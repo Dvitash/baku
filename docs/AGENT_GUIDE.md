@@ -238,6 +238,7 @@ ba scene.object_inspect --name Hero --frame 24
 ba marker.add --name sh010 --frame 1 --camera CamA
 ba marker.shots
 ba render.contact_sheet --shots --path /tmp/shots.png
+ba render.contact_sheet --images '/tmp/seq/frame_*.png' --count 12   # frames on disk, no render
 
 # Spatial questions without rendering.
 ba camera.project --objects '["Hero"]' --frame_start 1 --frame_end 48   # in frame? cropped?
@@ -262,6 +263,8 @@ ba snapshot.restore --name before-light
   `gpu_wait_ms`), so don't wrap ba in a GPU lock script and don't stop and restart
   sessions around renders.
 - Not sure a command exists? `ba search <words>` before writing Python.
+- Nested params or Python code: write them to a file and pass `--json @params.json` (or
+  pipe them in with `--json -`) instead of quoting JSON or code in the shell.
 
 ## 1. Mental model
 

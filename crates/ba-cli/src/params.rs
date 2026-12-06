@@ -33,6 +33,9 @@ enum Slot<'a> {
     Open,
 }
 
+/// Hint for errors that shell quoting most often causes.
+const QUOTING_HINT: &str = "If the shell mangled the quoting, put the params in a file and pass --json @params.json, or pipe them in with --json -.";
+
 pub fn coerce_params(spec: &CommandSpec, tokens: &[String]) -> Result<Value, CliError> {
     coerce_params_with_stdin(spec, tokens, &mut std::io::stdin())
 }
@@ -87,8 +90,13 @@ pub fn coerce_params_with_stdin(
             };
             let text = read_json_source(&key, &raw, stdin)?;
             let parsed: Value = serde_json::from_str(&text).map_err(|error| {
-                CliError::validation(format!("--{key}: invalid JSON: {error}"))
-                    .with_hint("Pass a JSON object, e.g. --json '{\"width\": 320}'.")
+                // Inline text that is not JSON is most often mangled by shell quoting.
+                let hint = if raw == "-" || raw.starts_with('@') {
+                    "Pass a JSON object, e.g. {\"width\": 320}.".to_string()
+                } else {
+                    format!("Pass a JSON object, e.g. --json '{{\"width\": 320}}'. {QUOTING_HINT}")
+                };
+                CliError::validation(format!("--{key}: invalid JSON: {error}")).with_hint(hint)
             })?;
             let Value::Object(object) = parsed else {
                 return Err(CliError::validation(format!(
@@ -675,9 +683,14 @@ fn coerce_known(raw: &str, schema: &Value, key: &str) -> Result<Value, CliError>
     }
     let expected = types.join(" or ");
     let hints: Vec<String> = types.iter().map(|name| type_example(name, key)).collect();
+    let mut hint = hints.join(" Or: ");
+    // A JSON array/object flag that does not parse is most often mangled by shell quoting.
+    if types.iter().any(|name| matches!(*name, "array" | "object")) {
+        hint = format!("{hint} {QUOTING_HINT}");
+    }
     Err(
         CliError::validation(format!("params.{key}: expected {expected}, got '{raw}'"))
-            .with_hint(hints.join(" Or: ")),
+            .with_hint(hint),
     )
 }
 
@@ -938,6 +951,30 @@ mod tests {
         let err = coerce_params(&demo_spec(), &tokens(&["--unknown", "1"])).expect_err("unknown");
         assert_eq!(err.code, "VALIDATION_ERROR");
         assert!(err.message.contains("unknown"));
+        // Scalar type errors are not quoting problems.
+        assert!(!err.fix_hint.unwrap_or_default().contains("@params.json"));
+    }
+
+    #[test]
+    fn json_parse_failures_point_at_json_files() {
+        let quoting = |err: CliError| {
+            err.fix_hint
+                .unwrap_or_default()
+                .contains("--json @params.json")
+        };
+        // Shell-stripped quotes in a JSON flag or --json text.
+        let err = coerce_params(&demo_spec(), &tokens(&["--location", "[a, b]"])).unwrap_err();
+        assert!(quoting(err));
+        let err = coerce_params(&demo_spec(), &tokens(&["--json", "{width: 320}"])).unwrap_err();
+        assert!(err.message.contains("invalid JSON"), "{err:?}");
+        assert!(quoting(err));
+        // A malformed file or stdin is not a quoting problem.
+        let mut stdin = std::io::Cursor::new(b"{width: 320}".to_vec());
+        let err = coerce_params_with_stdin(&demo_spec(), &tokens(&["--json", "-"]), &mut stdin)
+            .unwrap_err();
+        assert!(!quoting(err));
+        let err = coerce_params(&demo_spec(), &tokens(&["--count", "x"])).unwrap_err();
+        assert!(!quoting(err));
     }
 
     #[test]
