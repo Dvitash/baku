@@ -20,7 +20,7 @@ fn node_schema() -> Value {
             "type": {
                 "type": "string",
                 "minLength": 1,
-                "description": "Blender compositor node idname, for example 'CompositorNodeRLayers', 'CompositorNodeGlare', 'CompositorNodeComposite' or 'CompositorNodeViewer'."
+                "description": "Blender compositor node idname, for example 'CompositorNodeRLayers', 'CompositorNodeGlare', 'NodeGroupOutput' (the 5.x composite output) or 'CompositorNodeViewer'."
             },
             "name": {"type": "string", "description": "Optional node name shown in Blender."},
             "location": {
@@ -38,7 +38,7 @@ fn node_schema() -> Value {
             "props": {
                 "type": "object",
                 "additionalProperties": true,
-                "description": "Node RNA properties to set by name, for example {'glare_type': 'BLOOM'}."
+                "description": "Node RNA properties to set by name, for example {'mute': true}. Node settings that Blender 5.x exposes as sockets (such as a Glare node's Type and Quality) belong in 'inputs'."
             }
         },
         "required": ["type"],
@@ -188,17 +188,21 @@ pub fn specs() -> Vec<CommandSpec> {
                 CommandExample {
                     params: json!({
                         "mode": "replace",
+                        "interface": [
+                            {"name": "Image", "socket_type": "NodeSocketColor", "in_out": "INPUT"},
+                            {"name": "Image", "socket_type": "NodeSocketColor", "in_out": "OUTPUT"}
+                        ],
                         "nodes": [
                             {"id": "rl", "type": "CompositorNodeRLayers"},
-                            {"id": "glare", "type": "CompositorNodeGlare", "props": {"glare_type": "BLOOM", "quality": "HIGH"}},
-                            {"id": "out", "type": "CompositorNodeComposite"}
+                            {"id": "glare", "type": "CompositorNodeGlare", "inputs": {"Type": 0, "Quality": 0}},
+                            {"id": "out", "type": "NodeGroupOutput"}
                         ],
                         "links": [
                             {"from": {"node": "rl", "socket": "Image"}, "to": {"node": "glare", "socket": "Image"}},
                             {"from": {"node": "glare", "socket": "Image"}, "to": {"node": "out", "socket": "Image"}}
                         ]
                     }),
-                    note: "Replace the comp with Render Layers -> Bloom -> Composite".into()
+                    note: "Replace the comp with Render Layers -> Bloom -> Group Output".into()
                 },
                 CommandExample {
                     params: json!({

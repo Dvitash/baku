@@ -264,7 +264,7 @@ pub fn apply_update(cfg: &mut BaConfig, key: &str, value: &Value) -> Result<(), 
         }
         "default_timeout_ms" => cfg.default_timeout_ms = as_number(key, value, 1, 86_400_000)?,
         "python_timeout_ms" => cfg.python_timeout_ms = as_number(key, value, 1, 86_400_000)?,
-        "idle_shutdown_secs" => cfg.idle_shutdown_secs = as_number(key, value, 0, 86_400)?,
+        "idle_shutdown_secs" => cfg.idle_shutdown_secs = as_number(key, value, 0, 604_800)?,
         "log_level" => {
             cfg.log_level = as_choice(key, value, &["trace", "debug", "info", "warn", "error"])?
         }
@@ -291,19 +291,25 @@ pub fn apply_update(cfg: &mut BaConfig, key: &str, value: &Value) -> Result<(), 
 
 /// Collect the requested updates from `config.set` params.
 ///
-/// Three equivalent forms are accepted:
+/// Every documented form is accepted:
 ///
 /// ```json
+/// {"values": {"pool_size": 4}}
 /// {"key": "pool_size", "value": 4}
-/// {"config": {"pool_size": 4}}
 /// {"pool_size": 4}
 /// ```
+///
+/// `{"config": {"pool_size": 4}}` is an undocumented alias of `values` kept
+/// for backwards compatibility.
 pub fn parse_updates(params: &Value) -> Result<BTreeMap<String, Value>, CommandError> {
     let mut updates = BTreeMap::new();
-    if let Some(nested) = params.get("config") {
+    for field in ["config", "values"] {
+        let Some(nested) = params.get(field) else {
+            continue;
+        };
         let obj = nested
             .as_object()
-            .ok_or_else(|| invalid("config", "expected an object of config keys"))?;
+            .ok_or_else(|| invalid(field, "expected an object of config keys"))?;
         for (key, value) in obj {
             updates.insert(key.clone(), value.clone());
         }
@@ -325,7 +331,8 @@ pub fn parse_updates(params: &Value) -> Result<BTreeMap<String, Value>, CommandE
     if updates.is_empty() {
         for (key, value) in params.as_object().into_iter().flatten() {
             match key.as_str() {
-                "key" | "value" | "config" | "persist" | "apply_engine" | "delete_file" => {}
+                "key" | "value" | "values" | "config" | "persist" | "apply_engine"
+                | "delete_file" => {}
                 _ => {
                     updates.insert(key.clone(), value.clone());
                 }
@@ -434,6 +441,7 @@ fn handle_get(ctx: &mut CommandContext<'_>, _params: &Value) -> Result<Value, Co
     let (file_cfg, status) = load_config();
     Ok(json!({
         "config": ctx.config,
+        "defaults": BaConfig::default(),
         "effective": ctx.config,
         "path": status.path,
         "exists": status.exists,
@@ -528,9 +536,13 @@ fn handle_reset(ctx: &mut CommandContext<'_>, params: &Value) -> Result<Value, C
         .and_then(|v| v.as_bool())
         .unwrap_or(!delete_file);
     let (persisted, path, bytes, persist_error) = persist_outcome(ctx.config, persist);
+    let reset: Vec<&str> = match &keys {
+        Some(keys) => keys.iter().map(String::as_str).collect(),
+        None => KEYS.to_vec(),
+    };
     Ok(json!({
         "config": ctx.config,
-        "reset": keys.map(|k| json!(k)).unwrap_or_else(|| json!("all")),
+        "reset": reset,
         "deleted": deleted,
         "persisted": persisted,
         "path": path,
@@ -700,7 +712,16 @@ mod tests {
     }
 
     #[test]
-    fn updates_parse_all_three_forms() {
+    fn updates_parse_all_documented_forms() {
+        // The documented multi-key form ("values") is the one the daemon used to reject.
+        let values = parse_updates(&json!({
+            "values": {"preview_mode": "workbench", "inline_thumbnail_max_dim": 512}
+        }))
+        .unwrap();
+        assert_eq!(values["preview_mode"], json!("workbench"));
+        assert_eq!(values["inline_thumbnail_max_dim"], json!(512));
+        assert_eq!(values.len(), 2);
+
         let nested = parse_updates(&json!({"config": {"pool_size": 3}})).unwrap();
         assert_eq!(nested["pool_size"], json!(3));
         let pair = parse_updates(&json!({"key": "pool_size", "value": 3})).unwrap();
@@ -708,6 +729,17 @@ mod tests {
         let flat = parse_updates(&json!({"pool_size": 3, "persist": false})).unwrap();
         assert_eq!(flat["pool_size"], json!(3));
         assert_eq!(flat.len(), 1);
+
+        // "values" is control metadata, never a config key name.
+        let with_flags = parse_updates(&json!({
+            "values": {"pool_size": 2}, "persist": false
+        }))
+        .unwrap();
+        assert_eq!(with_flags.len(), 1);
+        assert_eq!(with_flags["pool_size"], json!(2));
+
+        assert!(parse_updates(&json!({"values": []})).is_err());
+        assert!(parse_updates(&json!({"values": {"nonsense": 1}})).is_err());
         assert!(parse_updates(&json!({"nonsense": 1})).is_err());
         assert!(parse_updates(&json!({"key": "pool_size"})).is_err());
     }
@@ -723,6 +755,10 @@ mod tests {
         apply_update(&mut cfg, "default_engine", &json!("blender_workbench")).unwrap();
         assert_eq!(cfg.default_engine, "BLENDER_WORKBENCH");
         assert!(apply_update(&mut cfg, "log_level", &json!("loud")).is_err());
+        // The documented range is 0..=604800 seconds (7 days).
+        apply_update(&mut cfg, "idle_shutdown_secs", &json!(604_800)).unwrap();
+        assert_eq!(cfg.idle_shutdown_secs, 604_800);
+        assert!(apply_update(&mut cfg, "idle_shutdown_secs", &json!(604_801)).is_err());
         apply_update(&mut cfg, "cache_dir", &json!(null)).unwrap();
         assert!(cfg.cache_dir.is_none());
         apply_update(&mut cfg, "cache_dir", &json!("/tmp/cache")).unwrap();

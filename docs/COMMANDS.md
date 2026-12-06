@@ -1024,8 +1024,8 @@ Apply a declarative compositor node graph (replace or patch) to the scene.
 | `nodes[].inputs` | object | no | Input socket values by socket name or identifier. Scalar values set default_value; strings/numbers for menu sockets select enum items. |
 | `nodes[].location` | array<number> (items >= 2, items <= 2) | no | Editor [x, y] position; cosmetic only. |
 | `nodes[].name` | string | no | Optional node name shown in Blender. |
-| `nodes[].props` | object | no | Node RNA properties to set by name, for example {'glare_type': 'BLOOM'}. |
-| `nodes[].type` | string (len >= 1) | yes | Blender compositor node idname, for example 'CompositorNodeRLayers', 'CompositorNodeGlare', 'CompositorNodeComposite' or 'CompositorNodeViewer'. |
+| `nodes[].props` | object | no | Node RNA properties to set by name, for example {'mute': true}. Node settings that Blender 5.x exposes as sockets (such as a Glare node's Type and Quality) belong in 'inputs'. |
+| `nodes[].type` | string (len >= 1) | yes | Blender compositor node idname, for example 'CompositorNodeRLayers', 'CompositorNodeGlare', 'NodeGroupOutput' (the 5.x composite output) or 'CompositorNodeViewer'. |
 | `target` | string (len >= 1) | no | Compositor node-group name (defaults to the active scene compositor group). |
 
 #### Result
@@ -1043,10 +1043,22 @@ Apply a declarative compositor node graph (replace or patch) to the scene.
 
 #### Examples
 
-**Example 1:** (Replace the comp with Render Layers -> Bloom -> Composite)
+**Example 1:** (Replace the comp with Render Layers -> Bloom -> Group Output)
 
 ```json
 {
+  "interface": [
+    {
+      "in_out": "INPUT",
+      "name": "Image",
+      "socket_type": "NodeSocketColor"
+    },
+    {
+      "in_out": "OUTPUT",
+      "name": "Image",
+      "socket_type": "NodeSocketColor"
+    }
+  ],
   "links": [
     {
       "from": {
@@ -1077,15 +1089,15 @@ Apply a declarative compositor node graph (replace or patch) to the scene.
     },
     {
       "id": "glare",
-      "props": {
-        "glare_type": "BLOOM",
-        "quality": "HIGH"
+      "inputs": {
+        "Quality": 0,
+        "Type": 0
       },
       "type": "CompositorNodeGlare"
     },
     {
       "id": "out",
-      "type": "CompositorNodeComposite"
+      "type": "NodeGroupOutput"
     }
   ]
 }

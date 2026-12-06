@@ -262,6 +262,53 @@ fn client_scenario(socket: &Path, config_path: &Path) {
     assert_eq!(reset["config"]["default_engine"], "BLENDER_WORKBENCH");
     assert_eq!(reset["persisted"], false);
 
+    // Every documented config.set / config.reset example must work through the
+    // real daemon front door. Regression: config.set documents a "values" object
+    // of several keys at once, which used to be rejected as Unknown config key.
+    let specs = ba_spec::SpecRegistry::load_all();
+    for cmd in ["config.set", "config.reset"] {
+        let spec = specs
+            .get(cmd)
+            .unwrap_or_else(|| panic!("missing spec for {cmd}"));
+        for (index, example) in spec.examples.iter().enumerate() {
+            let what = format!("{cmd} documented example {index}: {}", example.params);
+            let result = ok(keeper.call(cmd, example.params.clone()), &what);
+            if cmd == "config.set" {
+                let updated = result["updated"]
+                    .as_array()
+                    .unwrap_or_else(|| panic!("{what}: 'updated' must be an array: {result}"));
+                let documented = example
+                    .params
+                    .get("values")
+                    .and_then(Value::as_object)
+                    .or_else(|| example.params.get("config").and_then(Value::as_object));
+                if let Some(values) = documented {
+                    let mut expected: Vec<&str> = values.keys().map(String::as_str).collect();
+                    let mut got: Vec<&str> = updated.iter().filter_map(Value::as_str).collect();
+                    expected.sort_unstable();
+                    got.sort_unstable();
+                    assert_eq!(got, expected, "{what}: 'updated' must list the keys set");
+                }
+            } else {
+                let reset = result["reset"]
+                    .as_array()
+                    .unwrap_or_else(|| panic!("{what}: 'reset' must be an array: {result}"));
+                match example.params.get("keys").and_then(Value::as_array) {
+                    Some(keys) => {
+                        let expected: Vec<&str> = keys.iter().filter_map(Value::as_str).collect();
+                        let got: Vec<&str> = reset.iter().filter_map(Value::as_str).collect();
+                        assert_eq!(got, expected, "{what}: 'reset' must list the keys reset");
+                    }
+                    None => assert_eq!(
+                        reset.len(),
+                        ba_commands::handlers::config::KEYS.len(),
+                        "{what}: resetting every key must list every key"
+                    ),
+                }
+            }
+        }
+    }
+
     // --- pool -------------------------------------------------------------
     let pool = ok(keeper.call("pool.status", json!({})), "pool.status");
     assert_eq!(pool["gpu"], false, "daemon must honour gpu = false");
