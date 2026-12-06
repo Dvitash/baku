@@ -1,7 +1,8 @@
 //! Rich scene-state diff engine (owned by RS-10).
 //!
 //! Compares two `ba_scene_state_digest_json` documents (before/after) and reports:
-//! added/removed objects, transform changes, modifier/constraint list changes,
+//! added/removed objects, transform, visibility, material slot and mesh
+//! vertex/polygon count changes, modifier/constraint list changes,
 //! per-property custom-property changes, driver expression/validity/simplicity
 //! changes, 5.x layered-action fcurve/keyframe changes (key count + curve digest),
 //! plus material node/link counts and node-graph digest changes.
@@ -14,12 +15,18 @@ use std::collections::{BTreeMap, BTreeSet};
 
 /// Object fields that are plain scalars or string arrays and are compared as a
 /// whole. `custom_props`, `drivers` and `fcurves` are diffed structurally.
-const WHOLE_FIELDS: [&str; 7] = [
+/// `vertex_count`/`polygon_count` are present for mesh objects only.
+const WHOLE_FIELDS: [&str; 12] = [
     "type",
     "location",
     "rotation_euler",
     "scale",
     "parent",
+    "hide_viewport",
+    "hide_render",
+    "vertex_count",
+    "polygon_count",
+    "materials",
     "modifiers",
     "constraints",
 ];
@@ -168,8 +175,7 @@ fn diff_object(old: &Value, new: &Value) -> Map<String, Value> {
         &mut fields,
     );
 
-    // Future-proofing: report any digest field this version does not know about
-    // (for example new visibility/material-slot fields added to the C digest).
+    // Future-proofing: report any digest field this version does not know about.
     let known: BTreeSet<&str> = WHOLE_FIELDS
         .iter()
         .copied()
@@ -441,6 +447,31 @@ mod tests {
         assert_eq!(diff["materials"]["modified"], json!({}));
         assert_eq!(diff["materials"]["unchanged"], 1);
         assert_eq!(diff["summary"]["total_changes"], 0);
+    }
+
+    #[test]
+    fn visibility_mesh_counts_and_array_props_are_reported() {
+        let obj = |hide: bool, verts: u64, v: Value| {
+            json!({"objects": {"A": {
+                "type": "MESH", "hide_viewport": false, "hide_render": hide,
+                "vertex_count": verts, "polygon_count": verts - 2,
+                "custom_props": {"v": v}
+            }}})
+        };
+        let before = obj(false, 8, json!([1, 2, 3]));
+        let after = obj(true, 3, json!([1, 2, 4]));
+        let diff = compute_digest_diff(&before, &after);
+        let a = &diff["modified"]["A"];
+        assert_eq!(a["hide_render"], json!({"before": false, "after": true}));
+        assert_eq!(a["vertex_count"], json!({"before": 8, "after": 3}));
+        assert_eq!(a["polygon_count"], json!({"before": 6, "after": 1}));
+        assert_eq!(
+            a["custom_props.v"],
+            json!({"before": [1, 2, 3], "after": [1, 2, 4]})
+        );
+        assert_eq!(diff["summary"]["field_changes"], 4);
+        assert_eq!(diff["summary"]["total_changes"], 4);
+        assert_eq!(compute_digest_diff(&before, &before)["unchanged"], 1);
     }
 
     #[test]

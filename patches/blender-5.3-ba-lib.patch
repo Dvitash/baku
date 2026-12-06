@@ -714,10 +714,10 @@ index 75b66379..4d5aa553 100644
          TARGETS blender_cpu_check
 diff --git a/source/creator/ba_shim.cc b/source/creator/ba_shim.cc
 new file mode 100644
-index 00000000..c25dafcc
+index 00000000..5371248a
 --- /dev/null
 +++ b/source/creator/ba_shim.cc
-@@ -0,0 +1,2650 @@
+@@ -0,0 +1,2747 @@
 +/* SPDX-FileCopyrightText: 2026 blender-agent contributors
 + * SPDX-License-Identifier: GPL-3.0-or-later
 + */
@@ -1313,9 +1313,101 @@ index 00000000..c25dafcc
 +    case IDP_STRING:
 +      ss << json_escape(IDP_string_get(prop));
 +      break;
++    case IDP_ARRAY: {
++      if (!idprop_is_json_value(prop)) {
++        ss << "null";
++        break;
++      }
++      ss << "[";
++      const void *data = IDP_array_voidp_get(prop);
++      for (int i = 0; i < prop->len; ++i) {
++        if (i) ss << ",";
++        double v = 0.0;
++        switch (prop->subtype) {
++          case IDP_INT:
++            ss << static_cast<const int *>(data)[i];
++            continue;
++          case IDP_BOOLEAN:
++            ss << (static_cast<const int8_t *>(data)[i] ? "true" : "false");
++            continue;
++          case IDP_FLOAT:
++            v = static_cast<const float *>(data)[i];
++            break;
++          default:
++            v = static_cast<const double *>(data)[i];
++            break;
++        }
++        if (std::isfinite(v)) {
++          ss << v;
++        }
++        else {
++          ss << "null";
++        }
++      }
++      ss << "]";
++      break;
++    }
 +    default:
 +      ss << "null";
 +      break;
++  }
++}
++
++bool idprop_is_json_value(const IDProperty *prop)
++{
++  switch (prop->type) {
++    case IDP_INT:
++    case IDP_FLOAT:
++    case IDP_DOUBLE:
++    case IDP_BOOLEAN:
++    case IDP_STRING:
++      return true;
++    case IDP_ARRAY:
++      return ELEM(prop->subtype, IDP_INT, IDP_FLOAT, IDP_DOUBLE, IDP_BOOLEAN);
++    default:
++      return false;
++  }
++}
++
++std::shared_ptr<io::serialize::Value> idprop_to_value(const IDProperty *prop)
++{
++  switch (prop->type) {
++    case IDP_INT:
++      return std::make_shared<io::serialize::IntValue>(IDP_int_get(prop));
++    case IDP_FLOAT:
++      return std::make_shared<io::serialize::DoubleValue>(IDP_float_get(prop));
++    case IDP_DOUBLE:
++      return std::make_shared<io::serialize::DoubleValue>(IDP_double_get(prop));
++    case IDP_BOOLEAN:
++      return std::make_shared<io::serialize::BooleanValue>(IDP_bool_get(prop));
++    case IDP_STRING:
++      return std::make_shared<io::serialize::StringValue>(IDP_string_get(prop));
++    case IDP_ARRAY: {
++      if (!idprop_is_json_value(prop)) {
++        return nullptr;
++      }
++      auto arr = std::make_shared<io::serialize::ArrayValue>();
++      const void *data = IDP_array_voidp_get(prop);
++      for (int i = 0; i < prop->len; ++i) {
++        switch (prop->subtype) {
++          case IDP_INT:
++            arr->append_int(static_cast<const int *>(data)[i]);
++            break;
++          case IDP_BOOLEAN:
++            arr->append_bool(static_cast<const int8_t *>(data)[i] != 0);
++            break;
++          case IDP_FLOAT:
++            arr->append_double(static_cast<const float *>(data)[i]);
++            break;
++          default:
++            arr->append_double(static_cast<const double *>(data)[i]);
++            break;
++        }
++      }
++      return arr;
++    }
++    default:
++      return nullptr;
 +  }
 +}
 +
@@ -2715,8 +2807,7 @@ index 00000000..c25dafcc
 +      for (const IDProperty &p_ref : group->data.group) {
 +        const IDProperty *p = &p_ref;
 +        if (std::strcmp(p->name, "_RNA_UI") == 0) continue;
-+        if (p->type != IDP_INT && p->type != IDP_FLOAT && p->type != IDP_DOUBLE &&
-+            p->type != IDP_BOOLEAN && p->type != IDP_STRING) continue;
++        if (!idprop_is_json_value(p)) continue;
 +        if (!first_cp) ss << ",";
 +        first_cp = false;
 +        ss << json_escape(p->name) << ":";
@@ -2759,7 +2850,14 @@ index 00000000..c25dafcc
 +       << "\"rotation_euler\":[" << ob->rot[0] << "," << ob->rot[1] << "," << ob->rot[2] << "],"
 +       << "\"scale\":[" << ob->scale[0] << "," << ob->scale[1] << "," << ob->scale[2] << "],"
 +       << "\"parent\":" << (ob->parent ? json_escape(ob->parent->id.name + 2) : "null") << ","
-+       << "\"modifiers\":[";
++       << "\"hide_viewport\":" << ((ob->visibility_flag & OB_HIDE_VIEWPORT) ? "true" : "false") << ","
++       << "\"hide_render\":" << ((ob->visibility_flag & OB_HIDE_RENDER) ? "true" : "false") << ",";
++    if (ob->type == OB_MESH && ob->data) {
++      const Mesh *me = reinterpret_cast<const Mesh *>(ob->data);
++      ss << "\"vertex_count\":" << me->verts_num << ","
++         << "\"polygon_count\":" << me->faces_num << ",";
++    }
++    ss << "\"modifiers\":[";
 +    bool fm = true;
 +    for (const ModifierData &md : ob->modifiers) {
 +      if (!fm) ss << ",";
@@ -2788,8 +2886,7 @@ index 00000000..c25dafcc
 +      for (const IDProperty &p_ref : group->data.group) {
 +        const IDProperty *p = &p_ref;
 +        if (std::strcmp(p->name, "_RNA_UI") == 0) continue;
-+        if (p->type != IDP_INT && p->type != IDP_FLOAT && p->type != IDP_DOUBLE &&
-+            p->type != IDP_BOOLEAN && p->type != IDP_STRING) continue;
++        if (!idprop_is_json_value(p)) continue;
 +        if (!fcp) ss << ",";
 +        fcp = false;
 +        ss << json_escape(p->name) << ":";
@@ -4452,10 +4549,10 @@ index 00000000..348113fb
 +}  // extern "C"
 diff --git a/source/creator/ba_shim_extra.cc b/source/creator/ba_shim_extra.cc
 new file mode 100644
-index 00000000..7e013da1
+index 00000000..e3e3439d
 --- /dev/null
 +++ b/source/creator/ba_shim_extra.cc
-@@ -0,0 +1,1012 @@
+@@ -0,0 +1,1004 @@
 +/* SPDX-FileCopyrightText: 2026 blender-agent contributors
 + * SPDX-License-Identifier: GPL-3.0-or-later
 + *
@@ -4719,11 +4816,7 @@ index 00000000..7e013da1
 +      if (const IDProperty *grp = IDP_GetProperties(&ob.id)) {
 +        for (const IDProperty &p : grp->data.group) {
 +          if (std::strcmp(p.name, "_RNA_UI") == 0) continue;
-+          if (p.type == IDP_DOUBLE) cpd->append_double(p.name, IDP_double_get(&p));
-+          else if (p.type == IDP_FLOAT) cpd->append_double(p.name, IDP_float_get(&p));
-+          else if (p.type == IDP_INT) cpd->append_int(p.name, IDP_int_get(&p));
-+          else if (p.type == IDP_BOOLEAN) cpd->append_bool(p.name, IDP_bool_get(&p));
-+          else if (p.type == IDP_STRING) cpd->append_str(p.name, IDP_string_get(&p));
++          if (auto v = idprop_to_value(&p)) cpd->append(p.name, v);
 +        }
 +      }
 +      if (include_bounds && dg) {
@@ -4854,11 +4947,7 @@ index 00000000..7e013da1
 +    if (const IDProperty *grp = IDP_GetProperties(&ob->id)) {
 +      for (const IDProperty &p : grp->data.group) {
 +        if (std::strcmp(p.name, "_RNA_UI") == 0) continue;
-+        if (p.type == IDP_DOUBLE) cpd->append_double(p.name, IDP_double_get(&p));
-+        else if (p.type == IDP_FLOAT) cpd->append_double(p.name, IDP_float_get(&p));
-+        else if (p.type == IDP_INT) cpd->append_int(p.name, IDP_int_get(&p));
-+        else if (p.type == IDP_BOOLEAN) cpd->append_bool(p.name, IDP_bool_get(&p));
-+        else if (p.type == IDP_STRING) cpd->append_str(p.name, IDP_string_get(&p));
++        if (auto v = idprop_to_value(&p)) cpd->append(p.name, v);
 +      }
 +    }
 +    auto drvs = out->append_array("drivers");
@@ -5470,10 +5559,10 @@ index 00000000..7e013da1
 +}  // extern "C"
 diff --git a/source/creator/ba_shim_internal.hh b/source/creator/ba_shim_internal.hh
 new file mode 100644
-index 00000000..d6d89546
+index 00000000..3d602c7e
 --- /dev/null
 +++ b/source/creator/ba_shim_internal.hh
-@@ -0,0 +1,62 @@
+@@ -0,0 +1,66 @@
 +/* SPDX-FileCopyrightText: 2026 blender-agent contributors
 + * SPDX-License-Identifier: GPL-3.0-or-later
 + */
@@ -5520,6 +5609,10 @@ index 00000000..d6d89546
 +                               PropertyRNA **r_prop,
 +                               int *r_index);
 +void append_idprop_json(std::ostringstream &ss, const IDProperty *prop);
++/** Scalar ID properties and INT/FLOAT/DOUBLE/BOOLEAN arrays: what the digest and inspect report. */
++bool idprop_is_json_value(const IDProperty *prop);
++/** JSON value of an ID property accepted by #idprop_is_json_value, otherwise null. */
++std::shared_ptr<io::serialize::Value> idprop_to_value(const IDProperty *prop);
 +std::shared_ptr<io::serialize::Value> parse_json_str(const char *json_str);
 +std::string serialize_json_val(const io::serialize::Value &val);
 +std::shared_ptr<io::serialize::Value> rna_prop_to_json(bContext *C,
