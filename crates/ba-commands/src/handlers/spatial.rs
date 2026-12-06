@@ -1524,8 +1524,26 @@ pub fn handle_fit(ctx: &mut CommandContext<'_>, params: &Value) -> Result<Value,
         }
     };
 
+    // Animation re-evaluates fitted channels on the next frame change, replacing the fit.
+    let key = rna_key(&camera);
+    let fitted_prop = match (lens_mode, cam.perspective()) {
+        (false, _) => "location",
+        (true, true) => "lens",
+        (true, false) => "ortho_scale",
+    };
+    let mut animated = animated_channels(
+        ctx.engine,
+        &key,
+        &[fitted_prop, &format!("data.{fitted_prop}")],
+    );
+    if lens_mode {
+        animated.extend(animated_channels(
+            ctx.engine,
+            &format!("{key}.data"),
+            &[fitted_prop],
+        ));
+    }
     if apply {
-        let key = rna_key(&camera);
         if lens_mode {
             let (prop, value) = if cam.perspective() {
                 ("lens", fitted.lens)
@@ -1558,6 +1576,12 @@ pub fn handle_fit(ctx: &mut CommandContext<'_>, params: &Value) -> Result<Value,
         "before": fit_state(&cam, &before, axis),
         "after": fit_state(&fitted, &after, axis),
     });
+    if !animated.is_empty() {
+        out["warnings"] = json!([format!(
+            "Camera '{camera}' {fitted_prop} is animated ({}): the next frame change re-evaluates it and loses the fit. Key the fitted value at the frames you need, or remove the animation.",
+            animated.join(", ")
+        )]);
+    }
     if g.frames.len() > 1 {
         out["per_frame"] = g
             .frames
@@ -1574,6 +1598,53 @@ pub fn handle_fit(ctx: &mut CommandContext<'_>, params: &Value) -> Result<Value,
             .collect();
     }
     Ok(out)
+}
+
+/// Channels of the datablock at `id_path` among `props` that animation sets on every frame
+/// change: F-curves in its action slot (layered actions) and drivers, as "path[index] F-curve"
+/// or "path[index] driver".
+fn animated_channels(engine: &BlenderEngine, id_path: &str, props: &[&str]) -> Vec<String> {
+    let get = |path: &str| shots::rna_value(engine, path);
+    let mut out = Vec::new();
+    let mut check = |curve: &str, kind: &str| -> bool {
+        let Some(path) = get(&format!("{curve}.data_path")) else {
+            return false;
+        };
+        if let Some(path) = path.as_str().filter(|p| props.contains(p)) {
+            let index = get(&format!("{curve}.array_index")).and_then(|v| v.as_i64());
+            out.push(format!("{path}[{}] {kind}", index.unwrap_or(0)));
+        }
+        true
+    };
+    let adt = format!("{id_path}.animation_data");
+    let slot = get(&format!("{adt}.action_slot_handle"));
+    for l in 0.. {
+        let layer = format!("{adt}.action.layers[{l}]");
+        if get(&format!("{layer}.name")).is_none() {
+            break;
+        }
+        for s in 0.. {
+            let strip = format!("{layer}.strips[{s}]");
+            if get(&format!("{strip}.type")).is_none() {
+                break;
+            }
+            for c in 0.. {
+                let bag = format!("{strip}.channelbags[{c}]");
+                let Some(handle) = get(&format!("{bag}.slot_handle")) else {
+                    break;
+                };
+                if Some(&handle) == slot.as_ref() {
+                    (0..)
+                        .take_while(|f| check(&format!("{bag}.fcurves[{f}]"), "F-curve"))
+                        .count();
+                }
+            }
+        }
+    }
+    (0..)
+        .take_while(|d| check(&format!("{adt}.drivers[{d}]"), "driver"))
+        .count();
+    out
 }
 
 /// Where the distance solve starts: on the view axis through the group centre, far enough to

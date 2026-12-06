@@ -1,7 +1,7 @@
 //! Eval round 3 regressions: snapshot.diff ignores float sign/noise after object.transform +
 //! object.drop (which keeps the rotation it does not change), scene.inspect reports the active
 //! engine's samples, and rna.set scene.frame_current is a frame change that switches the
-//! marker-bound camera.
+//! marker-bound camera; camera.fit warns when F-curves or drivers set the channel it fits.
 //! GPU-free.
 
 use ba_commands::{HandlerRegistry, SessionState};
@@ -125,6 +125,66 @@ fn diff_samples_and_frame_camera() {
     );
     assert_eq!(set["camera"], "CamA", "{set}");
     assert_eq!(ok("scene.inspect", json!({}))["camera"], "CamA");
+    // camera.fit warns when animation sets the channel it fits, on a dry run and when applied.
+    ok(
+        "object.create",
+        json!({"type": "cube", "name": "Target", "location": [0.0, 20.0, 0.0]}),
+    );
+    ok(
+        "object.create",
+        json!({"type": "camera", "name": "FitCam", "location": [0.0, 0.0, 0.0], "rotation_degrees": [90.0, 0.0, 0.0]}),
+    );
+    let mut fit = |mode: &str, apply: bool| {
+        let out = ok(
+            "camera.fit",
+            json!({"camera": "FitCam", "objects": ["Target"], "mode": mode, "apply": apply}),
+        );
+        out.get("warnings").cloned()
+    };
+    assert_eq!(fit("distance", false), None);
+    assert_eq!(fit("lens", false), None);
+    let setup = eng
+        .python_exec(
+            "import bpy\ncam = bpy.data.objects['FitCam']\ncam.keyframe_insert('location', frame=1)\nresult = True",
+        )
+        .expect("key location");
+    assert!(!setup.contains("Traceback"), "{setup}");
+    for apply in [false, true] {
+        let warnings = fit("distance", apply)
+            .expect("animated location warns")
+            .to_string();
+        assert!(
+            warnings.contains("location[0] F-curve") && warnings.contains("location[2] F-curve"),
+            "{warnings}"
+        );
+        assert!(warnings.contains("Key the fitted value"), "{warnings}");
+    }
+    assert_eq!(
+        fit("lens", false),
+        None,
+        "location keys do not affect a lens fit"
+    );
+    let setup = eng
+        .python_exec(
+            "import bpy\nbpy.data.objects['FitCam'].data.keyframe_insert('lens', frame=1)\nresult = True",
+        )
+        .expect("key lens");
+    assert!(!setup.contains("Traceback"), "{setup}");
+    let warnings = fit("lens", true).expect("animated lens warns").to_string();
+    assert!(warnings.contains("lens[0] F-curve"), "{warnings}");
+    let setup = eng
+        .python_exec(
+            "import bpy\ncam = bpy.data.objects['FitCam']\ncam.data.animation_data.action = None\n\
+             cam.data.driver_add('lens').driver.expression = '50'\nresult = True",
+        )
+        .expect("drive lens");
+    assert!(!setup.contains("Traceback"), "{setup}");
+    let warnings = fit("lens", false).expect("driven lens warns").to_string();
+    assert!(
+        warnings.contains("lens[0] driver") && !warnings.contains("F-curve"),
+        "{warnings}"
+    );
+
     // Other paths are plain writes.
     assert!(
         ok("rna.set", json!({"path": "scene.frame_end", "value": 40}))
