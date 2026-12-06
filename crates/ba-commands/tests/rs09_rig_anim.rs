@@ -30,7 +30,10 @@ fn call(
         registry: &specs,
         registered_commands: &names,
     };
-    match name {
+    // Old parameter names are rewritten and reported as the daemon does.
+    let mut params = params;
+    let warnings = ba_spec::deprecated::canonicalize(name, &mut params).expect("parameter names");
+    let mut result = match name {
         "rig.define_controls" => rig::handle_define_controls(&mut ctx, &params),
         "rig.drive" => rig::handle_drive(&mut ctx, &params),
         "rig.undrive" => rig::handle_undrive(&mut ctx, &params),
@@ -40,7 +43,11 @@ fn call(
         "python.exec" => python::handle_exec(&mut ctx, &params),
         "scene.validate" => scene::handle_validate(&mut ctx, &params),
         other => panic!("unexpected command in test: {other}"),
+    };
+    if let Ok(value) = result.as_mut() {
+        ba_spec::deprecated::attach_warnings(value, &warnings);
     }
+    result
 }
 
 fn ok(
@@ -88,6 +95,15 @@ fn approx(actual: f64, expected: f64, eps: f64, what: &str) {
     );
 }
 
+/// The row of `name` in an anim.pose_eval objects list.
+fn obj<'a>(pose: &'a Value, name: &str) -> &'a Value {
+    pose["objects"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|row| row["name"] == name)
+        .unwrap_or_else(|| panic!("{name} not evaluated: {pose}"))
+}
 fn num(value: &Value) -> f64 {
     value
         .as_f64()
@@ -135,11 +151,11 @@ fn pose(
 }
 
 fn local_rot_z(pose: &Value, object: &str) -> f64 {
-    num(&pose["objects"][object]["local_rotation_euler"][2])
+    num(&obj(pose, object)["local_rotation_euler"][2])
 }
 
 fn local_loc_z(pose: &Value, object: &str) -> f64 {
-    num(&pose["objects"][object]["local_location"][2])
+    num(&obj(pose, object)["local_location"][2])
 }
 
 #[test]
@@ -449,7 +465,7 @@ fn rs09_rig_and_anim_in_process() {
     engine.depsgraph_update().unwrap();
     let jaw_pose = pose(&engine, &mut state, &mut cfg, 1.0, &["Jaw"], false);
     approx(
-        num(&jaw_pose["objects"]["Jaw"]["local_rotation_euler"][0]),
+        num(&obj(&jaw_pose, "Jaw")["local_rotation_euler"][0]),
         -0.45,
         1e-3,
         "driven jaw",
@@ -830,7 +846,7 @@ fn rs09_rig_and_anim_in_process() {
     assert_eq!(rot_diff["is_valid"], true);
 
     let t_pose = pose(&engine, &mut state, &mut cfg, 1.0, &["T"], false);
-    let t_rot = nums(&t_pose["objects"]["T"]["local_rotation_euler"]);
+    let t_rot = nums(&obj(&t_pose, "T")["local_rotation_euler"]);
     approx(t_rot[0], 0.5, 1e-3, "TRANSFORMS LOC_X");
     approx(t_rot[1].abs(), 0.5, 1e-3, "LOC_DIFF");
     approx(t_rot[2].abs(), 0.3, 1e-3, "ROTATION_DIFF");
@@ -974,7 +990,7 @@ fn rs09_rig_and_anim_in_process() {
         false,
     );
     approx(
-        num(&prop_pose["objects"]["Driver_On_Prop"]["custom_props"]["placeholder"]),
+        num(&obj(&prop_pose, "Driver_On_Prop")["custom_props"]["placeholder"]),
         1.5,
         1e-3,
         "driven custom property",
@@ -996,7 +1012,10 @@ fn rs09_rig_and_anim_in_process() {
     );
     let keyframe_ms = t0.elapsed();
     assert_eq!(kf["keys_inserted"], 2);
-    assert_eq!(nums(&kf["frame_range"]), vec![1.0, 11.0]);
+    assert_eq!(
+        (num(&kf["frame_start"]), num(&kf["frame_end"])),
+        (1.0, 11.0)
+    );
     assert_eq!(kf["stepped"], false);
     assert_eq!(kf["objects"][0]["name"], "Cube");
     assert_eq!(kf["objects"][0]["layered_action"], true);
@@ -1055,7 +1074,7 @@ fn rs09_rig_and_anim_in_process() {
     );
 
     let mid = pose(&engine, &mut state, &mut cfg, 6.0, &["Cube"], false);
-    let cube = &mid["objects"]["Cube"];
+    let cube = &obj(&mid, "Cube");
     approx(num(&cube["location"][2]), 1.0, 1e-4, "cube world z at 6");
     approx(
         num(&cube["local_location"][2]),
@@ -1078,13 +1097,13 @@ fn rs09_rig_and_anim_in_process() {
 
     let start = pose(&engine, &mut state, &mut cfg, 1.0, &["Cube"], false);
     approx(
-        num(&start["objects"]["Cube"]["location"][2]),
+        num(&obj(&start, "Cube")["location"][2]),
         0.0,
         1e-5,
         "cube z at 1",
     );
     approx(
-        num(&start["objects"]["Cube"]["custom_props"]["jaw_open"]),
+        num(&obj(&start, "Cube")["custom_props"]["jaw_open"]),
         0.0,
         1e-5,
         "cube jaw at 1",
@@ -1136,7 +1155,7 @@ fn rs09_rig_and_anim_in_process() {
         1e-9,
         "default frame offset",
     );
-    assert_eq!(stepped["warnings"], json!([]));
+    assert!(stepped.get("warnings").is_none(), "{stepped}");
     let stepped_fc = stepped["objects"][0]["fcurves"]
         .as_array()
         .unwrap()
@@ -1435,7 +1454,10 @@ fn rs09_rig_and_anim_in_process() {
     );
     let batch_ms = t0.elapsed();
     assert_eq!(batch["keys_inserted"], 16);
-    assert_eq!(nums(&batch["frame_range"]), vec![1.0, 11.0]);
+    assert_eq!(
+        (num(&batch["frame_start"]), num(&batch["frame_end"])),
+        (1.0, 11.0)
+    );
     let batch_names: BTreeSet<&str> = batch["objects"]
         .as_array()
         .unwrap()
@@ -1447,13 +1469,13 @@ fn rs09_rig_and_anim_in_process() {
     let batch_pose = pose(&engine, &mut state, &mut cfg, 6.0, &["Cube", "Ball"], false);
     assert_eq!(batch_pose["count"], 2);
     approx(
-        num(&batch_pose["objects"]["Cube"]["local_location"][2]),
+        num(&obj(&batch_pose, "Cube")["local_location"][2]),
         1.5,
         1e-4,
         "batch cube z",
     );
     approx(
-        num(&batch_pose["objects"]["Cube"]["custom_props"]["jaw_open"]),
+        num(&obj(&batch_pose, "Cube")["custom_props"]["jaw_open"]),
         0.5,
         1e-4,
         "batch jaw",
@@ -1465,7 +1487,7 @@ fn rs09_rig_and_anim_in_process() {
         "batch ball rot",
     );
     approx(
-        num(&batch_pose["objects"]["Ball"]["local_location"][2]),
+        num(&obj(&batch_pose, "Ball")["local_location"][2]),
         5.0,
         1e-4,
         "batch ball z",
@@ -1488,7 +1510,7 @@ fn rs09_rig_and_anim_in_process() {
     assert_eq!(kept["keep_frame"], true);
     assert_eq!(kept["restored_frame"], Value::Null);
     approx(
-        num(&kept["objects"]["Ball"]["local_location"][0]),
+        num(&obj(&kept, "Ball")["local_location"][0]),
         2.5,
         1e-4,
         "kept ball x",
@@ -1507,7 +1529,7 @@ fn rs09_rig_and_anim_in_process() {
         "keep_frame previous",
     );
     approx(
-        num(&again["objects"]["Ball"]["local_location"][0]),
+        num(&obj(&again, "Ball")["local_location"][0]),
         2.5,
         1e-4,
         "kept ball x again",
@@ -1522,7 +1544,7 @@ fn rs09_rig_and_anim_in_process() {
     );
     let at_six = pose(&engine, &mut state, &mut cfg, 6.0, &["Ball"], false);
     approx(
-        num(&at_six["objects"]["Ball"]["local_location"][0]),
+        num(&obj(&at_six, "Ball")["local_location"][0]),
         2.5,
         1e-4,
         "ball x after restore",
@@ -1537,7 +1559,7 @@ fn rs09_rig_and_anim_in_process() {
     );
     approx(num(&current["frame"]), 6.0, 1e-9, "default frame");
     approx(
-        num(&current["objects"]["Ball"]["local_location"][0]),
+        num(&obj(&current, "Ball")["local_location"][0]),
         2.5,
         1e-4,
         "ball x at the current frame",

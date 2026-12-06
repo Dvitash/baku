@@ -54,6 +54,13 @@ pub const DEPRECATED_PARAMS: &[DeprecatedParam] = &[
     rename("object.join", "sources", "objects"),
     rename("material.create", "assign_to", "objects"),
     rename("snapshot.branch", "branch", "name"),
+    DeprecatedParam {
+        command: "anim.keyframe",
+        items_of: None,
+        old: "stepped_on_2s",
+        canonical: "frame_step",
+        convert: Convert::IfTrue(2),
+    },
 ];
 
 /// The deprecated names of `command`.

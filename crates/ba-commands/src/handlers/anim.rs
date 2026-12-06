@@ -532,15 +532,6 @@ pub fn handle_keyframe(
 ) -> Result<Value, CommandError> {
     let default_interpolation =
         parse_interpolation(params.get("interpolation"), "BEZIER", "Parameter")?;
-    let mut warnings: Vec<String> = Vec::new();
-    // Deprecated alias for frame_step: 2.
-    let stepped_param = optional_bool(params, "stepped_on_2s", false);
-    if params.get("stepped_on_2s").is_some() {
-        warnings.push(
-            "stepped_on_2s is deprecated; pass frame_step (for example frame_step: 2) instead."
-                .to_string(),
-        );
-    }
     let include_all_fcurves = optional_bool(params, "include_all_fcurves", false);
     let frame_step = match params.get("frame_step") {
         None | Some(Value::Null) => 2.0,
@@ -557,7 +548,7 @@ pub fn handle_keyframe(
         }
     };
     let frame_step_present = matches!(params.get("frame_step"), Some(value) if !value.is_null());
-    let stepped = stepped_param || frame_step_present;
+    let stepped = frame_step_present;
     let frame_offset = match params.get("frame_offset") {
         None | Some(Value::Null) => 1.0,
         Some(value) => finite_number(value)
@@ -709,12 +700,12 @@ pub fn handle_keyframe(
             "fcurves": fcurves,
         }));
     }
-    let frame_range = if frames.is_empty() {
-        Value::Null
+    let (frame_start, frame_end) = if frames.is_empty() {
+        (Value::Null, Value::Null)
     } else {
         let lo = frames.iter().cloned().fold(f64::INFINITY, f64::min);
         let hi = frames.iter().cloned().fold(f64::NEG_INFINITY, f64::max);
-        json!([round5(lo), round5(hi)])
+        (json!(round5(lo)), json!(round5(hi)))
     };
     let previous = applied
         .get("previous_frame")
@@ -723,12 +714,12 @@ pub fn handle_keyframe(
     Ok(json!({
         "keys_inserted": resolved.iter().map(|j| j.keys.len()).sum::<usize>(),
         "objects": objects,
-        "frame_range": frame_range,
+        "frame_start": frame_start,
+        "frame_end": frame_end,
         "stepped": stepped,
         "frame_step": if stepped { json!(frame_step) } else { Value::Null },
         "frame_offset": if stepped { json!(frame_offset) } else { Value::Null },
         "previous_frame": round5(previous),
-        "warnings": warnings,
     }))
 }
 
@@ -863,15 +854,22 @@ pub fn handle_pose_eval(
         .get("previous_frame")
         .and_then(Value::as_f64)
         .unwrap_or(0.0);
-    let mut objects = result
+    let by_name = result
         .get("objects")
         .and_then(Value::as_object)
         .cloned()
         .unwrap_or_default();
     // Bounding-box arithmetic is pure Rust: the adapter only returns world corners.
-    for entry in objects.values_mut() {
-        shape_world_bbox(entry);
-    }
+    let objects: Vec<Value> = by_name
+        .into_iter()
+        .map(|(name, mut entry)| {
+            shape_world_bbox(&mut entry);
+            if let Some(entry) = entry.as_object_mut() {
+                entry.insert("name".into(), json!(name));
+            }
+            entry
+        })
+        .collect();
     let count = objects.len();
     Ok(json!({
         "frame": frame_value,

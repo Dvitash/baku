@@ -486,8 +486,9 @@ Also accepts the [job options](#job-options) to run as a background job.
 
 | Field | Type | Description |
 | --- | --- | --- |
+| `frame_end` | null | number | Last keyed frame, or null when nothing was keyed. |
 | `frame_offset` | null | number | STEPPED frame offset applied, or null without stepping. |
-| `frame_range` | array | null | Inclusive [first, last] keyed frame, or null when nothing was keyed. |
+| `frame_start` | null | number | First keyed frame, or null when nothing was keyed. |
 | `frame_step` | null | number | STEPPED frame step applied, or null without stepping. |
 | `keys_inserted` | integer | Total keyframes written (vector components counted individually). |
 | `objects` | array<object> | — |
@@ -497,7 +498,7 @@ Also accepts the [job options](#job-options) to run as a background job.
 | `objects[].name` | string | — |
 | `previous_frame` | number | — |
 | `stepped` | boolean | True when a STEPPED modifier was applied (frame_step given). |
-| `warnings` | array<string> | Non-fatal notes, for example use of a deprecated parameter. |
+| `warnings` | array<string> | Non-fatal notes, such as a deprecated parameter name and the one to pass instead. |
 
 #### Examples
 
@@ -662,7 +663,18 @@ Also accepts the [job options](#job-options) to run as a background job.
 | `count` | integer | — |
 | `frame` | number | Frame evaluated. |
 | `keep_frame` | boolean | — |
-| `objects` | object | — |
+| `objects` | array<object> | One row per evaluated object, in name order. |
+| `objects[].custom_props` | object | — |
+| `objects[].local_location` | array<number> | — |
+| `objects[].local_rotation_euler` | array<number> | — |
+| `objects[].local_scale` | array<number> | — |
+| `objects[].location` | array<number> | World-space translation in meters. |
+| `objects[].matrix_world` | array<array<any>> | — |
+| `objects[].name` | string | — |
+| `objects[].rotation_euler` | array<number> | World-space rotation as Euler XYZ in radians. |
+| `objects[].scale` | array<number> | World-space scale. |
+| `objects[].type` | string | — |
+| `objects[].world_bbox` | null | object | — |
 | `previous_frame` | number | — |
 | `restored_frame` | null | number | — |
 

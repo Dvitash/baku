@@ -81,11 +81,6 @@ fn timing_props() -> Value {
             "type": "number",
             "description": "STEPPED modifier frame offset, the frame the holds are aligned to (default 1). Only used with frame_step."
         },
-        "stepped_on_2s": {
-            "type": "boolean",
-            "deprecated": true,
-            "description": "Deprecated alias for frame_step: 2 (kept for old callers; the result carries a warning). Use frame_step."
-        },
         "include_all_fcurves": {
             "type": "boolean",
             "default": false,
@@ -113,7 +108,6 @@ fn keyframe_variants() -> Value {
                 "interpolation": timing_props()["interpolation"].clone(),
                 "frame_step": timing_props()["frame_step"].clone(),
                 "frame_offset": timing_props()["frame_offset"].clone(),
-                "stepped_on_2s": timing_props()["stepped_on_2s"].clone(),
                 "include_all_fcurves": timing_props()["include_all_fcurves"].clone()
             },
             "required": ["object", "data_path", "keys"],
@@ -133,7 +127,6 @@ fn keyframe_variants() -> Value {
                 "interpolation": timing_props()["interpolation"].clone(),
                 "frame_step": timing_props()["frame_step"].clone(),
                 "frame_offset": timing_props()["frame_offset"].clone(),
-                "stepped_on_2s": timing_props()["stepped_on_2s"].clone(),
                 "include_all_fcurves": timing_props()["include_all_fcurves"].clone()
             },
             "required": ["batch"],
@@ -198,18 +191,14 @@ pub fn specs() -> Vec<CommandSpec> {
                             "additionalProperties": false
                         }
                     },
-                    "frame_range": {
-                        "type": ["array", "null"],
-                        "items": {"type": "number"},
-                        "description": "Inclusive [first, last] keyed frame, or null when nothing was keyed."
-                    },
+                    "frame_start": {"type": ["number", "null"], "description": "First keyed frame, or null when nothing was keyed."},
+                    "frame_end": {"type": ["number", "null"], "description": "Last keyed frame, or null when nothing was keyed."},
                     "stepped": {"type": "boolean", "description": "True when a STEPPED modifier was applied (frame_step given)."},
                     "frame_step": {"type": ["number", "null"], "description": "STEPPED frame step applied, or null without stepping."},
                     "frame_offset": {"type": ["number", "null"], "description": "STEPPED frame offset applied, or null without stepping."},
                     "previous_frame": {"type": "number"},
-                    "warnings": {"type": "array", "items": {"type": "string"}, "description": "Non-fatal notes, for example use of a deprecated parameter."}
                 },
-                "required": ["keys_inserted", "objects", "frame_range", "stepped", "previous_frame"],
+                "required": ["keys_inserted", "objects", "frame_start", "frame_end", "stepped", "previous_frame"],
                 "additionalProperties": false
             }),
             examples: vec![
@@ -397,10 +386,12 @@ pub fn specs() -> Vec<CommandSpec> {
                     "keep_frame": {"type": "boolean"},
                     "count": {"type": "integer"},
                     "objects": {
-                        "type": "object",
-                        "additionalProperties": {
+                        "type": "array",
+                        "description": "One row per evaluated object, in name order.",
+                        "items": {
                             "type": "object",
                             "properties": {
+                                "name": {"type": "string"},
                                 "type": {"type": "string"},
                                 "location": {"type": "array", "items": {"type": "number"}, "description": "World-space translation in meters."},
                                 "rotation_euler": {"type": "array", "items": {"type": "number"}, "description": "World-space rotation as Euler XYZ in radians."},
@@ -422,7 +413,7 @@ pub fn specs() -> Vec<CommandSpec> {
                                 },
                                 "custom_props": {"type": "object"}
                             },
-                            "required": ["type", "location", "rotation_euler", "scale", "custom_props"],
+                            "required": ["name", "type", "location", "rotation_euler", "scale", "custom_props"],
                             "additionalProperties": false
                         }
                     }

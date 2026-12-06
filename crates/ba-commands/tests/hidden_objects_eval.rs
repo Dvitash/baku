@@ -131,13 +131,18 @@ fn hidden_objects_report_current_world_state() {
         "anim.pose_eval",
         json!({"frame": 1, "objects": ["H", "K", "K2"]}),
     );
-    close(&pose["objects"]["H"]["world_location"][0], 3.0, "pose H x");
-    close(&pose["objects"]["K"]["world_location"][2], 5.0, "pose K z");
-    close(
-        &pose["objects"]["K2"]["world_location"][0],
-        -4.0,
-        "pose K2 x",
-    );
+    let row = |name: &str| {
+        pose["objects"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|row| row["name"] == name)
+            .unwrap_or_else(|| panic!("{name} not evaluated: {pose}"))
+            .clone()
+    };
+    close(&row("H")["world_location"][0], 3.0, "pose H x");
+    close(&row("K")["world_location"][2], 5.0, "pose K z");
+    close(&row("K2")["world_location"][0], -4.0, "pose K2 x");
 
     // Inspecting hidden objects leaves warm renders correct: render, inspect, render again.
     ok(
