@@ -280,6 +280,26 @@ result = [list(sys.argv), list(sys.path)]"}),
         )
         .expect("python.exec sys.argv after");
     assert_eq!(argv_after["result"], argv_before["result"]);
+    let exec_file = harness
+        .call(python::handle_exec, json!({"code": "result = __file__"}))
+        .expect("python.exec __file__");
+    assert_eq!(exec_file["result"], "<python.exec>");
+    let failing = script_dir.join("fails.py");
+    std::fs::write(&failing, "x = 1\nraise ValueError('boom')\n").unwrap();
+    let failing_err = harness
+        .call(
+            python::handle_run_file,
+            json!({"path": failing.to_str().unwrap()}),
+        )
+        .unwrap_err();
+    let traceback = failing_err.details.as_ref().unwrap()["traceback"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    assert!(
+        traceback.contains(&format!("File \"{}\", line 2", failing.display())),
+        "traceback must name the real file: {traceback}"
+    );
     let missing_file = harness
         .call(
             python::handle_run_file,
