@@ -714,10 +714,10 @@ index 75b66379..4d5aa553 100644
          TARGETS blender_cpu_check
 diff --git a/source/creator/ba_shim.cc b/source/creator/ba_shim.cc
 new file mode 100644
-index 00000000..ddf54d32
+index 00000000..cd93c8a3
 --- /dev/null
 +++ b/source/creator/ba_shim.cc
-@@ -0,0 +1,2777 @@
+@@ -0,0 +1,2785 @@
 +/* SPDX-FileCopyrightText: 2026 blender-agent contributors
 + * SPDX-License-Identifier: GPL-3.0-or-later
 + */
@@ -795,6 +795,7 @@ index 00000000..ddf54d32
 +#include "GPU_platform.hh"
 +
 +#include "IMB_colormanagement.hh"
++#include "IMB_imbuf.hh"
 +#include "IMB_imbuf_types.hh"
 +
 +#include "RNA_access.hh"
@@ -3112,15 +3113,22 @@ index 00000000..ddf54d32
 +  const uint8_t *bbuf = ibuf->byte_buffer.data;
 +  if (fbuf) {
 +    /* Apply Blender's full color management (AgX / Filmic / Exposure / Look / sRGB OETF)
-+     * before flipping Y to top-down RGBA8 so pixels match write_still PNGs identically. */
++     * and the scene's dither before flipping Y to top-down RGBA8, so pixels match write_still
++     * PNGs identically (IMB_colormanagement_scene_linear_to_display_buffer never dithers; the
++     * render writer dithers by dither_intensity with noise keyed on the bottom-up pixel). */
 +    std::vector<uint8_t> cm_buf(total);
-+    IMB_colormanagement_scene_linear_to_display_buffer(
-+        cm_buf.data(),
-+        fbuf,
-+        static_cast<int>(w),
-+        static_cast<int>(h),
-+        &scene->view_settings,
-+        &scene->display_settings);
++    std::vector<float> display(fbuf, fbuf + total);
++    ColormanageProcessor processor = ColormanageProcessor::display_processor_new(
++        &scene->view_settings, &scene->display_settings);
++    processor.apply(display.data(), static_cast<int>(w), static_cast<int>(h), 4, true);
++    IMB_buffer_byte_from_float(cm_buf.data(),
++                               display.data(),
++                               4,
++                               scene->r.dither_intensity,
++                               false,
++                               static_cast<int>(w),
++                               static_cast<int>(h),
++                               static_cast<int>(w));
 +    for (uint32_t y = 0; y < h; ++y) {
 +      const uint32_t src_y = h - 1 - y;
 +      std::memcpy(buf + static_cast<size_t>(y) * w * 4,
