@@ -6486,7 +6486,7 @@ Also accepts the [job options](#job-options) to run as a background job.
 
 Find pairs of objects that overlap, by world bounding boxes or, with exact:true, by mesh intersection. Use scene.raycast for point and line-of-sight queries.
 
-**Description:** Tests pairs of objects for overlap. Without against, every pair within objects (default: every renderable geometry object of the view layer) is tested; with against, only pairs between objects and against. The default mode compares world axis-aligned bounding boxes and reports the overlap box, its volume and its share of the smaller box. exact=true then tests the evaluated mesh triangles of each box-overlapping pair (BVH overlap plus triangle-triangle intersection) and keeps only pairs whose surfaces intersect or where one mesh lies entirely inside the other (contained, by ray parity; meshes should be closed), reporting the intersecting triangle count and the bounds of the intersection. Surfaces that only touch (an object resting on a floor, faces meeting along an edge) are not counted, and neither are overlaps confined to coplanar faces. include_children=true replaces each name in objects and against by its members (itself when it has geometry plus every descendant with geometry, render-hidden descendants skipped), so objects [figure rig] against [desk] tests the figure's meshes against the desk. ignore_same_hierarchy=true skips pairs from one hierarchy: with include_children, objects that came from the same listed object (the nearest listed ancestor-or-self); otherwise objects with the same top-level ancestor (one is the other's ancestor, or they share one), so a scene parented under one set empty counts as a single hierarchy unless include_children lists its parts. frame evaluates another frame.
+**Description:** Tests pairs of objects for overlap. Without against, every pair within objects (default: every renderable geometry object of the view layer) is tested; with against, only pairs between objects and against. The default mode compares world axis-aligned bounding boxes and reports the overlap box, its volume and its share of the smaller box. exact=true then tests the evaluated mesh triangles of each box-overlapping pair (BVH overlap plus triangle-triangle intersection) and keeps only pairs whose surfaces intersect or where one mesh lies entirely inside the other (contained, by ray parity; meshes should be closed), reporting the intersecting triangle count and the bounds of the intersection. Surfaces that only touch (an object resting on a floor, faces meeting along an edge) are not counted, and neither are overlaps confined to coplanar faces. include_children=true replaces each name in objects and against by its members (itself when it has geometry plus every descendant with geometry, render-hidden descendants skipped), so objects [figure rig] against [desk] tests the figure's meshes against the desk. ignore_same_hierarchy=true skips pairs from one hierarchy: with include_children, objects that came from the same listed object (the nearest listed ancestor-or-self); otherwise objects with the same top-level ancestor (one is the other's ancestor, or they share one), so a scene parented under one set empty counts as a single hierarchy unless include_children lists its parts. gap=true also lists the checked pairs that do not overlap with the distance between their bounding boxes (not the nearest-surface distance, which can be larger). frame evaluates another frame.
 
 **When to use:** Use to find interpenetrating props, characters clipping through sets, or objects stacked by mistake. Use scene.raycast for placement queries and object.drop to rest an object on a surface.
 
@@ -6504,9 +6504,10 @@ Find pairs of objects that overlap, by world bounding boxes or, with exact:true,
 | `against` | array<string (len >= 1)> | no | Test objects only against these (pairs between the two sets). |
 | `exact` | boolean | no | Confirm bounding-box overlaps with evaluated mesh triangle intersection and containment.; default: false |
 | `frame` | integer | no | Evaluate at this frame (default: the current frame). |
+| `gap` | boolean | no | Also list each checked pair that does not overlap, with the distance between their bounding boxes (gaps).; default: false |
 | `ignore_same_hierarchy` | boolean | no | Skip pairs within one hierarchy. With include_children: from the same listed object; otherwise: the same top-level ancestor.; default: false |
 | `include_children` | boolean | no | Treat each listed object as itself plus its descendants: objects and against expand to their members. Members are those with geometry (descendants hidden from render skipped), so an armature or empty stands for its meshes.; default: false |
-| `limit` | integer (min 0) | no | Return at most this many pairs (overlap_count still counts all). |
+| `limit` | integer (min 0) | no | Return at most this many pairs (overlap_count still counts all), and gaps. |
 | `objects` | array<string (len >= 1)> | no | Objects to test. Defaults to every renderable geometry object of the view layer. |
 
 Also accepts the [job options](#job-options) to run as a background job.
@@ -6517,6 +6518,10 @@ Also accepts the [job options](#job-options) to run as a background job.
 | --- | --- | --- |
 | `aabb_candidates` | integer | Pairs whose world bounding boxes overlap. |
 | `frame` | integer | — |
+| `gaps` | array<object> | gap: checked pairs that do not overlap, nearest first. |
+| `gaps[].a` | string | — |
+| `gaps[].b` | string | — |
+| `gaps[].distance` | number | Distance between the world bounding boxes: a lower bound on the surface clearance, 0 when the boxes overlap but the meshes do not (exact). |
 | `mode` | enum("aabb" | "exact") | — |
 | `objects_checked` | integer | — |
 | `overlap_count` | integer | Pairs reported (before limit). |

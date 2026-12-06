@@ -388,7 +388,7 @@ pub fn specs() -> Vec<CommandSpec> {
             name: "scene.overlaps".into(),
             category: "scene".into(),
             summary: "Find pairs of objects that overlap, by world bounding boxes or, with exact:true, by mesh intersection. Use scene.raycast for point and line-of-sight queries.".into(),
-            description: "Tests pairs of objects for overlap. Without against, every pair within objects (default: every renderable geometry object of the view layer) is tested; with against, only pairs between objects and against. The default mode compares world axis-aligned bounding boxes and reports the overlap box, its volume and its share of the smaller box. exact=true then tests the evaluated mesh triangles of each box-overlapping pair (BVH overlap plus triangle-triangle intersection) and keeps only pairs whose surfaces intersect or where one mesh lies entirely inside the other (contained, by ray parity; meshes should be closed), reporting the intersecting triangle count and the bounds of the intersection. Surfaces that only touch (an object resting on a floor, faces meeting along an edge) are not counted, and neither are overlaps confined to coplanar faces. include_children=true replaces each name in objects and against by its members (itself when it has geometry plus every descendant with geometry, render-hidden descendants skipped), so objects [figure rig] against [desk] tests the figure's meshes against the desk. ignore_same_hierarchy=true skips pairs from one hierarchy: with include_children, objects that came from the same listed object (the nearest listed ancestor-or-self); otherwise objects with the same top-level ancestor (one is the other's ancestor, or they share one), so a scene parented under one set empty counts as a single hierarchy unless include_children lists its parts. frame evaluates another frame.".into(),
+            description: "Tests pairs of objects for overlap. Without against, every pair within objects (default: every renderable geometry object of the view layer) is tested; with against, only pairs between objects and against. The default mode compares world axis-aligned bounding boxes and reports the overlap box, its volume and its share of the smaller box. exact=true then tests the evaluated mesh triangles of each box-overlapping pair (BVH overlap plus triangle-triangle intersection) and keeps only pairs whose surfaces intersect or where one mesh lies entirely inside the other (contained, by ray parity; meshes should be closed), reporting the intersecting triangle count and the bounds of the intersection. Surfaces that only touch (an object resting on a floor, faces meeting along an edge) are not counted, and neither are overlaps confined to coplanar faces. include_children=true replaces each name in objects and against by its members (itself when it has geometry plus every descendant with geometry, render-hidden descendants skipped), so objects [figure rig] against [desk] tests the figure's meshes against the desk. ignore_same_hierarchy=true skips pairs from one hierarchy: with include_children, objects that came from the same listed object (the nearest listed ancestor-or-self); otherwise objects with the same top-level ancestor (one is the other's ancestor, or they share one), so a scene parented under one set empty counts as a single hierarchy unless include_children lists its parts. gap=true also lists the checked pairs that do not overlap with the distance between their bounding boxes (not the nearest-surface distance, which can be larger). frame evaluates another frame.".into(),
             when_to_use: "Use to find interpenetrating props, characters clipping through sets, or objects stacked by mistake. Use scene.raycast for placement queries and object.drop to rest an object on a surface.".into(),
             side_effects: "None. frame temporarily changes the scene frame and restores it.".into(),
             cost_hint: "Cheap with bounding boxes; exact:true grows with triangle counts.".into(),
@@ -401,7 +401,8 @@ pub fn specs() -> Vec<CommandSpec> {
                     "include_children": include_children_param("objects and against expand to their members"),
                     "ignore_same_hierarchy": {"type": "boolean", "default": false, "description": "Skip pairs within one hierarchy. With include_children: from the same listed object; otherwise: the same top-level ancestor."},
                     "frame": {"type": "integer", "description": "Evaluate at this frame (default: the current frame)."},
-                    "limit": {"type": "integer", "minimum": 0, "description": "Return at most this many pairs (overlap_count still counts all)."}
+                    "limit": {"type": "integer", "minimum": 0, "description": "Return at most this many pairs (overlap_count still counts all), and gaps."},
+                    "gap": {"type": "boolean", "default": false, "description": "Also list each checked pair that does not overlap, with the distance between their bounding boxes (gaps)."}
                 },
                 "additionalProperties": false
             }),
@@ -414,6 +415,19 @@ pub fn specs() -> Vec<CommandSpec> {
                     "aabb_candidates": {"type": "integer", "description": "Pairs whose world bounding boxes overlap."},
                     "overlap_count": {"type": "integer", "description": "Pairs reported (before limit)."},
                     "skipped_same_hierarchy": {"type": "integer", "description": "ignore_same_hierarchy: bounding-box-overlapping pairs skipped."},
+                    "gaps": {
+                        "type": "array",
+                        "description": "gap: checked pairs that do not overlap, nearest first.",
+                        "items": {
+                            "type": "object",
+                            "properties": {
+                                "a": {"type": "string"},
+                                "b": {"type": "string"},
+                                "distance": {"type": "number", "description": "Distance between the world bounding boxes: a lower bound on the surface clearance, 0 when the boxes overlap but the meshes do not (exact)."}
+                            },
+                            "required": ["a", "b", "distance"]
+                        }
+                    },
                     "pairs": {
                         "type": "array",
                         "items": {

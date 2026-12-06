@@ -607,6 +607,46 @@ fn spatial_queries_match_analytic_geometry_and_blender() {
         json!({"objects": ["Box", "Touch"], "frame": 11, "exact": true}),
     );
     assert_eq!(o["overlap_count"], 0);
+    assert!(o.get("gaps").is_none());
+    // gap: non-overlapping checked pairs with their bounding-box distance, nearest first; in
+    // exact mode a box-overlapping pair whose meshes do not intersect is at 0.
+    t.ok(
+        "object.create",
+        json!({"type": "cube", "name": "GapA", "location": [20.0, 0.0, 0.0]}),
+    );
+    t.ok(
+        "object.create",
+        json!({"type": "cube", "name": "GapB", "location": [23.0, 4.0, 0.0]}),
+    );
+    let o = t.ok(
+        "scene.overlaps",
+        json!({"objects": ["GapA", "GapB", "Touch"], "gap": true}),
+    );
+    assert_eq!(o["overlap_count"], 0);
+    let gaps = o["gaps"].as_array().unwrap();
+    assert_eq!(gaps.len(), 3, "{o}");
+    assert_eq!(
+        (gaps[0]["a"].as_str(), gaps[0]["b"].as_str()),
+        (Some("GapA"), Some("GapB"))
+    );
+    close(
+        &gaps[0]["distance"],
+        5f64.sqrt(),
+        1e-5,
+        "GapA/GapB box distance",
+    );
+    assert!(gaps[1]["distance"].as_f64() <= gaps[2]["distance"].as_f64());
+    let o = t.ok(
+        "scene.overlaps",
+        json!({"objects": ["Box", "Diag", "GapA"], "gap": true, "exact": true, "limit": 1}),
+    );
+    assert_eq!(o["overlap_count"], 0, "{o}");
+    assert_eq!(
+        o["gaps"],
+        json!([{"a": "Box", "b": "Diag", "distance": 0.0}]),
+        "{o}"
+    );
+    t.ok("object.delete", json!({"objects": ["GapA", "GapB"]}));
 
     // --- A floor crossing the near plane: camera 2 m above a 200 m plane, looking along it.
     // Bounds and exact agree (the near-plane crossings of the mesh edges count), the floor

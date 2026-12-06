@@ -2067,6 +2067,7 @@ pub fn handle_overlaps(
     let mut against = str_list(params, "against");
     let include_children = bool_param(params, "include_children");
     let ignore_same = bool_param(params, "ignore_same_hierarchy");
+    let gap = bool_param(params, "gap");
     let hierarchy = if include_children || ignore_same {
         Some(Hierarchy::gather(ctx.engine)?)
     } else {
@@ -2116,6 +2117,8 @@ pub fn handle_overlaps(
     let in_objects = |n: &str| objects.as_ref().is_none_or(|s| s.iter().any(|x| x == n));
     let in_against = |n: &str| against.as_ref().is_some_and(|s| s.iter().any(|x| x == n));
     let mut candidates = Vec::new();
+    // gap: checked pairs whose boxes do not overlap, with the distance between the boxes.
+    let mut gaps: Vec<(usize, usize, f64)> = Vec::new();
     let mut skipped_same = 0;
     for i in 0..objs.len() {
         for j in (i + 1)..objs.len() {
@@ -2133,13 +2136,18 @@ pub fn handle_overlaps(
             }
             let lo = [alo[0].max(blo[0]), alo[1].max(blo[1]), alo[2].max(blo[2])];
             let hi = [ahi[0].min(bhi[0]), ahi[1].min(bhi[1]), ahi[2].min(bhi[2])];
-            if (0..3).any(|k| hi[k] < lo[k]) {
+            let apart = (0..3).any(|k| hi[k] < lo[k]);
+            if apart && !gap {
                 continue;
             }
             if let Some(h) = hierarchy.as_ref().filter(|_| ignore_same)
                 && h.unit(a, listed.as_deref()) == h.unit(b, listed.as_deref())
             {
-                skipped_same += 1;
+                skipped_same += u64::from(!apart);
+                continue;
+            }
+            if apart {
+                gaps.push((i, j, length(sub(lo, hi).map(|d| d.max(0.0)))));
                 continue;
             }
             let volume = box_volume(lo, hi);
@@ -2186,6 +2194,7 @@ pub fn handle_overlaps(
                 .unwrap_or(0);
             let contained = res.get("contained").cloned().unwrap_or(Value::Null);
             if tris == 0 && contained.is_null() {
+                gaps.push((c.a, c.b, 0.0));
                 continue;
             }
             let mut row = aabb_row(objs, c);
@@ -2215,6 +2224,16 @@ pub fn handle_overlaps(
     });
     if ignore_same {
         out["skipped_same_hierarchy"] = json!(skipped_same);
+    }
+    if gap {
+        gaps.sort_by(|x, y| x.2.total_cmp(&y.2));
+        if let Some(limit) = params.get("limit").and_then(Value::as_u64) {
+            gaps.truncate(limit as usize);
+        }
+        out["gaps"] = gaps
+            .iter()
+            .map(|(a, b, d)| json!({"a": objs[*a].name, "b": objs[*b].name, "distance": r5(*d)}))
+            .collect();
     }
     Ok(out)
 }
