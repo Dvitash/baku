@@ -1,6 +1,6 @@
 # Architecture — blender-agent
 
-> **Historical record.** This is the Milestone 1 (Python, `blender -b` subprocess) architecture. It mentions the scenes, hardware and paths used at the time (for example a clay-style production scene and an RTX 5090 on Linux); those are examples, not requirements. The current interface is scene-, style- and platform-neutral: see [AGENT_GUIDE](AGENT_GUIDE.md), [COMMANDS](COMMANDS.md) and [PLATFORMS](PLATFORMS.md).
+> **Historical record.** This is the Milestone 1 (Python, `blender -b` subprocess) architecture. It mentions the scenes, hardware and paths used at the time (for example a stylized production scene and an RTX 5090 on Linux); those are examples, not requirements. The current interface is scene-, style- and platform-neutral: see [AGENT_GUIDE](AGENT_GUIDE.md), [COMMANDS](COMMANDS.md) and [PLATFORMS](PLATFORMS.md).
 
 `blender-agent` is an agent-first headless Blender system inspired by FilmCraft's unified command-bus model. Stock `blender -b --factory-startup` runs as a long-lived headless daemon behind a Unix-domain-socket JSON-RPC boundary, keeping the scene, Vulkan GPU context, and EEVEE shader pipelines warm across commands.
 

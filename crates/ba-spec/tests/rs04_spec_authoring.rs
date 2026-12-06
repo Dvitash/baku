@@ -397,9 +397,9 @@ fn material_contracts_are_stable() {
     assert_eq!(p["roughness"]["minimum"], 0.0);
     assert_eq!(p["roughness"]["maximum"], 1.0);
     assert!(p["base_color"]["anyOf"].is_array());
-    assert!(
-        !p.contains_key("clay_preset"),
-        "material.create has no look presets"
+    assert_eq!(
+        create.params_schema["additionalProperties"], false,
+        "unknown material.create parameters get the generic validation error"
     );
     assert!(p.contains_key("assign_to"));
     assert!(

@@ -164,16 +164,6 @@ pub fn handle_create(ctx: &mut CommandContext<'_>, params: &Value) -> Result<Val
         return Err(validation("params.name must be at most 255 bytes")
             .with_hint("Use a shorter material name."));
     }
-    if params.get("clay_preset").is_some() {
-        return Err(validation(
-            "params.clay_preset was removed: material.create has no look presets",
-        )
-        .with_hint(
-            "Pass the values explicitly. The old preset was base_color [0.72, 0.58, 0.48, 1], \
-                 roughness 0.65, metallic 0, subsurface_weight 0.06, subsurface_scale 0.05, \
-                 emission_strength 0, bump_strength 0.18, noise_scale 9, noise_detail 3.",
-        ));
-    }
 
     let base_color = match params.get("base_color") {
         None => None,
@@ -249,7 +239,6 @@ pub fn handle_create(ctx: &mut CommandContext<'_>, params: &Value) -> Result<Val
                 "strength": v,
                 "scale": voronoi_scale.or(noise_scale),
                 "detail": noise_detail,
-                "preset": false,
             })
         }
     };
@@ -260,12 +249,7 @@ pub fn handle_create(ctx: &mut CommandContext<'_>, params: &Value) -> Result<Val
         "bump": bump,
         "assign_to": assign_to,
     });
-    let mut result = call_node_op(ctx.engine, "material_create", &payload)?;
-    // SHIM_TODO(material_create): the shim still echoes a legacy `clay_preset: false`; drop it.
-    if let Some(object) = result.as_object_mut() {
-        object.remove("clay_preset");
-    }
-    Ok(result)
+    call_node_op(ctx.engine, "material_create", &payload)
 }
 
 pub fn handle_assign(ctx: &mut CommandContext<'_>, params: &Value) -> Result<Value, CommandError> {

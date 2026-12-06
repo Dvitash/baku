@@ -69,7 +69,8 @@ Every location can be overridden: `BLENDER_AGENT_SHM_DIR`, `BLENDER_AGENT_RUNTIM
 3. **Cycles** (S). `METAL` is accepted by `render.configure` / `config.set`, and `AUTO`
    picks it. Check MetalRT on M3+ (`use_metalrt` preference) and kernel compile times
    (first render compiles Metal kernels; the shared cache dir matters less because the
-   OS caches Metal pipelines).
+   OS caches Metal pipelines). Cycles' `kernel_optimization_level` preference is read
+   only by the Metal device; ba leaves it at Blender's default (`FULL`), as stock does.
 4. **Rust portability** (M). The transport (Unix sockets) and process code are POSIX and
    should compile. Port `render_console.rs` from `memfd_create` to an unlinked temp file,
    prefer `$TMPDIR` for the runtime dir, and keep socket paths under 104 bytes. Verify

@@ -43,6 +43,17 @@ fn call(
     }
 }
 
+/// The shim must not echo keys the command's result schema does not document.
+fn assert_only_result_keys(specs: &SpecRegistry, name: &str, result: &Value) {
+    let schema = &specs.get(name).unwrap().result_schema["properties"];
+    for key in result.as_object().unwrap().keys() {
+        assert!(
+            schema.get(key).is_some(),
+            "{name} result has undocumented key {key}: {result}"
+        );
+    }
+}
+
 fn num(value: &Value) -> f64 {
     value
         .as_f64()
@@ -177,7 +188,7 @@ fn rs07_materials_nodes_geonodes_compositor() {
     .expect("material.create Copper");
     assert_eq!(copper["created"], true);
     assert_eq!(copper["name"], "Copper");
-    assert!(copper.get("clay_preset").is_none());
+    assert_only_result_keys(&specs, "material.create", &copper);
     assert!(copper["node_count"].as_u64().unwrap() >= 2);
     assert_eq!(copper["assigned_to"], json!(["Cube"]));
     assert_eq!(copper["bump"]["enabled"], false);
@@ -217,7 +228,7 @@ fn rs07_materials_nodes_geonodes_compositor() {
     });
     let stone = call("material.create", stone_params.clone()).expect("material.create Stone");
     assert_eq!(stone["created"], true);
-    assert!(stone.get("clay_preset").is_none());
+    assert_only_result_keys(&specs, "material.create", &stone);
     assert!(stone["node_count"].as_u64().unwrap() >= 4);
     close_arr(&stone["principled"]["base_color"], &[0.72, 0.58, 0.48, 1.0]);
     close(num(&stone["principled"]["roughness"]), 0.65);
@@ -228,13 +239,12 @@ fn rs07_materials_nodes_geonodes_compositor() {
     close(num(&stone["bump"]["scale"]), 9.0);
     close(num(&stone["bump"]["detail"]), 3.0);
 
-    // The removed look preset fails with the explicit equivalent in its hint.
-    let removed = call(
-        "material.create",
-        json!({"name": "Old", "clay_preset": true}),
-    )
-    .expect_err("clay_preset is no longer a parameter");
-    assert_eq!(removed.code, ba_protocol::ErrorCode::ValidationError);
+    // Unknown parameters get the generic schema error, like any other command.
+    let unknown = ba_spec::validate_params(
+        &json!({"name": "Old", "look": true}),
+        &specs.get("material.create").unwrap().params_schema,
+    );
+    assert_eq!(unknown, vec!["params.look: unexpected parameter"]);
 
     // Idempotency: same values twice, partial update, then bump removal.
     let mut twin_params = stone_params.clone();

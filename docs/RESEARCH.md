@@ -1,6 +1,6 @@
 # Agent-First Headless Blender — Feasibility Report & Prototype Benchmarks
 
-> **Historical record.** This is the original feasibility study. It mentions the scenes, hardware and paths used at the time (for example a clay-style production scene and an RTX 5090 on Linux); those are examples, not requirements. The current interface is scene-, style- and platform-neutral: see [AGENT_GUIDE](AGENT_GUIDE.md), [COMMANDS](COMMANDS.md) and [PLATFORMS](PLATFORMS.md).
+> **Historical record.** This is the original feasibility study. It mentions the scenes, hardware and paths used at the time (for example a stylized production scene and an RTX 5090 on Linux); those are examples, not requirements. The current interface is scene-, style- and platform-neutral: see [AGENT_GUIDE](AGENT_GUIDE.md), [COMMANDS](COMMANDS.md) and [PLATFORMS](PLATFORMS.md).
 
 **Date:** 2026-12-05  
 **Target host:** `linux` (32 CPU cores, NVIDIA GeForce RTX 5090 32 GB shared, portable Blender 5.3.0 at `~/opt/blender/blender`)  
@@ -174,7 +174,7 @@ Inspired directly by **FilmCraft's** unified command-bus model (`CLI + MCP + JSO
 
 ### Curated Command Set (~38 Typed Commands in 9 Namespaces)
 
-Designed specifically around our real animation production patterns (`blender-kit/styles/{clay,paper,toon}`) plus full Blender generality:
+Designed specifically around our real animation production patterns (a kit of per-style build scripts) plus full Blender generality:
 
 1. **`session.*` (Lifecycle & Snapshots)**
    - `session.info` (Blender version, GPU backend/device, VRAM, dirty state, snapshot stack)
@@ -197,12 +197,12 @@ Designed specifically around our real animation production patterns (`blender-ki
    - `constraint.add` / `constraint.set` / `constraint.remove` (all 87 constraints, e.g. `STRETCH_TO`, `COPY_LOCATION`, `TRACK_TO`)
 5. **`nodegraph.*` (Unified Shader, Geometry Nodes & Compositor)**
    - `nodegraph.inspect` (dump nodes, socket defaults, links of a Material, World, NodeGroup, GeoNodes modifier, or Compositor)
-   - `nodegraph.apply` (**declarative graph patch/spec**: list of typed nodes + socket values + links, validated against live socket names; idempotent create-or-update, handles reusable NodeGroups like `ClaySurface` or `ToonMat`)
+   - `nodegraph.apply` (**declarative graph patch/spec**: list of typed nodes + socket values + links, validated against live socket names; idempotent create-or-update, handles reusable shader NodeGroups)
    - `material.assign` (assign material to object/slot/faces)
 6. **`rig.*` & `anim.*` (Our Production Animation Core)**
    - `rig.define_controls` (bulk-create typed custom properties on a `CTRL_*` empty with default/min/max/desc)
    - `rig.drive` (attach driver to any RNA data path; enforces & reports `is_simple_expression` so `.blend` renders without Python auto-exec)
-   - `anim.keyframe_batch` (declarative gag DSL: `{object: {prop: [[frame, val, interp, easing], ...]}}`, natively supports Blender 5.x layered action channelbags)
+   - `anim.keyframe_batch` (declarative keyframe DSL: `{object: {prop: [[frame, val, interp, easing], ...]}}`, natively supports Blender 5.x layered action channelbags)
    - `anim.fmodifier` (apply `STEPPED` on 2s, `NOISE` boil, `CYCLES`, etc. across selected curves)
    - `anim.pose_eval` (evaluate scene at frame `F` and return evaluated world transforms/bounds/control values)
 7. **`render.*` (Fast Observe Loop & Production Output)**
@@ -228,7 +228,7 @@ Designed specifically around our real animation production patterns (`blender-ki
 | Milestone | Scope | Effort | Exit Criteria |
 |---|---|---:|---|
 | **M0: Daemon Core & Supervisor** | Package `blenderd_worker.py` + `blenderctl` supervisor (Unix socket, auth token, auto-restart on crash, `session.*`, `/dev/shm` snapshots, `scene.inspect`, `render.preview`, `render.contact_sheet`). | 2–3 days | Agent launches session, builds simple scene, snapshots/restores in <10 ms, gets 80 ms 540p preview & 6-frame contact sheet in <0.7 s. |
-| **M1: NodeGraph + Rig/Anim Layer** | Implement `nodegraph.apply`, `modifier.*`, `constraint.*`, `rig.define_controls`, `rig.drive` (simple-expression guard), `anim.keyframe_batch` (Blender 5.x layered actions + `STEPPED`/`NOISE` F-modifiers), `scene.validate`. | 4–5 days | Recreate one full existing style gag (e.g. `styles/clay/gag_office.py` or `styles/toon/`) purely via typed JSON commands (zero bespoke `build.py` edits for gag/look-dev iterations). |
+| **M1: NodeGraph + Rig/Anim Layer** | Implement `nodegraph.apply`, `modifier.*`, `constraint.*`, `rig.define_controls`, `rig.drive` (simple-expression guard), `anim.keyframe_batch` (Blender 5.x layered actions + `STEPPED`/`NOISE` F-modifiers), `scene.validate`. | 4–5 days | Recreate one full existing production shot purely via typed JSON commands (zero bespoke `build.py` edits for animation/look-dev iterations). |
 | **M2: MCP Server + RNA Oracle** | Add `blenderctl mcp` (stdio MCP returning inline `ImageContent` on previews/contact sheets), `schema.search`/`schema.describe` (185 ms startup index of RNA + 2,308 node sockets), `rna.get/set`, `ops.call`, and audited `script.exec`. | 3–4 days | OpenCode/Claude agent can discover an unfamiliar Geometry Node or modifier via `schema.search`, apply it, visually verify via `render.contact_sheet`, and roll back via `session.restore`. |
 | **M3: Production Sequence & Multi-Engine** | Add `render.sequence` (chunked parallel worker fan-out + `ffmpeg` MP4/strip), Cycles/Compositor/Physics presets, asset import/export (GLB/USD/HDRI), and regression test suite against Blender 5.3. | 3–4 days | End-to-end short film rendered with parity against current `render.sh` throughput, with structured timing + validation report. |
 
@@ -243,7 +243,7 @@ Designed specifically around our real animation production patterns (`blender-ki
 3. **72.9% of `bpy.ops` require UI context:** Agents falling back to `ops.call` on UI-dependent operators (e.g. `mesh.subdivide` in Edit Mode) will hit `poll() == False`. **Mitigation:** Prefer `bpy.data` / `bmesh` in all Layer 1 curated commands; have `schema.search` tag every operator with `headless_safe: true|false` and suggest the data-API command instead.
 4. **Crashes / segfaults in native C/Vulkan (e.g. corrupt mesh, heavy GeoNodes, OOM):** A single bad modifier can crash the Blender process. **Mitigation:** Supervisor auto-snapshots before destructive ops (or on an interval) to `/dev/shm`, detects socket EOF / non-zero exit, respawns a fresh `blender -b` worker in ~200 ms, reloads the last clean snapshot, and returns a structured crash error to the agent.
 5. **Single-threaded main loop blocking during long renders:** `bpy` is strictly single-threaded; a 30-second Cycles render blocks the socket. **Mitigation:** Keep interactive previews fast (EEVEE 540p ~80 ms) on the warm session worker, and offload multi-frame sequences or heavy Cycles renders to forked batch worker(s) reading a saved `.blend` snapshot (just like `render.sh` does today).
-6. **Bespoke procedural geometry (`bmesh` math sculpts):** Some hero characters (like `styles/clay/worker.py`'s Gaussian jowl sculpts) are still cleaner to express in 30 lines of Python math than 200 JSON commands. **Mitigation:** Keep a first-class, reusable `geometry.script` / `script.exec` primitive (or Geometry Nodes groups) alongside the typed command set so procedural rigs stay concise while staging, lighting, shaders, controls, animation, inspection, snapshots, and rendering are 100% typed commands.
+6. **Bespoke procedural geometry (`bmesh` math sculpts):** Some hero characters (for example Gaussian-falloff face sculpts) are still cleaner to express in 30 lines of Python math than 200 JSON commands. **Mitigation:** Keep a first-class, reusable `geometry.script` / `script.exec` primitive (or Geometry Nodes groups) alongside the typed command set so procedural rigs stay concise while staging, lighting, shaders, controls, animation, inspection, snapshots, and rendering are 100% typed commands.
 
 ---
 

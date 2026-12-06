@@ -732,10 +732,10 @@ index 75b66379..4d5aa553 100644
          TARGETS blender_cpu_check
 diff --git a/source/creator/ba_shim.cc b/source/creator/ba_shim.cc
 new file mode 100644
-index 00000000..cf84d194
+index 00000000..f2a231ad
 --- /dev/null
 +++ b/source/creator/ba_shim.cc
-@@ -0,0 +1,2870 @@
+@@ -0,0 +1,2859 @@
 +/* SPDX-FileCopyrightText: 2026 blender-agent contributors
 + * SPDX-License-Identifier: GPL-3.0-or-later
 + */
@@ -3487,17 +3487,6 @@ index 00000000..cf84d194
 +      RNA_property_update(C, &aptr, aprop);
 +    }
 +  }
-+  /* Use the precompiled universal kernel by default (avoids 60-80s per-scene OptiX PTX JIT stalls). */
-+  std::string kopt_path = "addons[\"cycles\"].preferences.kernel_optimization_level";
-+  PointerRNA kptr{};
-+  PropertyRNA *kprop = nullptr;
-+  if (RNA_path_resolve_property_full(&uptr, kopt_path.c_str(), &kptr, &kprop, &idx) && kprop) {
-+    int eval = 0;
-+    if (RNA_property_enum_value(C, &kptr, kprop, "OFF", &eval)) {
-+      RNA_property_enum_set(&kptr, kprop, eval);
-+      RNA_property_update(C, &kptr, kprop);
-+    }
-+  }
 +  if (g_last_cycles_device != device_type) {
 +    RE_FreePersistentData(nullptr);
 +    g_last_cycles_device = device_type;
@@ -5889,10 +5878,10 @@ index 00000000..f94412fe
 +}  // namespace blender::ba_internal
 diff --git a/source/creator/ba_shim_nodes.cc b/source/creator/ba_shim_nodes.cc
 new file mode 100644
-index 00000000..4a1bb79e
+index 00000000..311a54f7
 --- /dev/null
 +++ b/source/creator/ba_shim_nodes.cc
-@@ -0,0 +1,1933 @@
+@@ -0,0 +1,1921 @@
 +/* SPDX-FileCopyrightText: 2026 blender-agent contributors
 + * SPDX-License-Identifier: GPL-3.0-or-later
 + *
@@ -7209,7 +7198,6 @@ index 00000000..4a1bb79e
 +
 +  if (std::strcmp(op, "material_create") == 0) {
 +    std::string name = std::string(d->lookup_str("name").value_or("Material"));
-+    bool clay_preset = d->lookup_bool("clay_preset").value_or(false);
 +
 +    /* Pre-validate assign_to objects before mutating */
 +    std::vector<Object *> assign_objs;
@@ -7348,23 +7336,13 @@ index 00000000..4a1bb79e
 +            DoubleValue dv(*str);
 +            set_sock(bump_nd, "Strength", dv);
 +          }
-+          double scale_def = bd->lookup_bool("preset").value_or(false) ? 9.0 : 5.0;
-+          double detail_def = bd->lookup_bool("preset").value_or(false) ? 3.0 : 2.0;
 +          if (auto sc = bd->lookup_double("scale")) {
 +            DoubleValue dv(*sc);
-+            set_sock(tex_nd, "Scale", dv);
-+          }
-+          else if (bd->lookup_bool("preset").value_or(false)) {
-+            DoubleValue dv(scale_def);
 +            set_sock(tex_nd, "Scale", dv);
 +          }
 +          if (!is_voronoi) {
 +            if (auto dt = bd->lookup_double("detail")) {
 +              DoubleValue dv(*dt);
-+              set_sock(tex_nd, "Detail", dv);
-+            }
-+            else if (bd->lookup_bool("preset").value_or(false)) {
-+              DoubleValue dv(detail_def);
 +              set_sock(tex_nd, "Detail", dv);
 +            }
 +          }
@@ -7416,7 +7394,6 @@ index 00000000..4a1bb79e
 +    auto out = std::make_shared<DictionaryValue>();
 +    out->append_str("name", mat->id.name + 2);
 +    out->append_bool("created", created);
-+    out->append_bool("clay_preset", clay_preset);
 +    out->append_int("node_count", BLI_listbase_count(&nt->nodes));
 +    out->append("assigned_to", assigned);
 +
