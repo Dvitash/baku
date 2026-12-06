@@ -189,6 +189,16 @@ fn client_scenario(socket: &Path, root: &Path) {
         "render.contact_sheet",
         json!({"frames": [1, 2], "path": out}),
     );
+    // Tiling frames already on disk renders nothing, so it works here and takes no GPU slot.
+    let sheet_path = root.join("sheet.png");
+    let sheet = ok(
+        &mut stream,
+        "render.contact_sheet",
+        json!({"images": [{"path": out, "frame": 7}, {"path": out, "frame": 8}], "path": sheet_path}),
+    );
+    assert!(sheet_path.exists(), "{sheet}");
+    assert_eq!(sheet["frames"], json!([7, 8]));
+    assert!(sheet.get("gpu_slot").is_none(), "{sheet}");
     expect_gpu_free_error(
         &mut stream,
         "render.sequence",

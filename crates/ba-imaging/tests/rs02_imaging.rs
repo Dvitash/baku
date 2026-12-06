@@ -4,8 +4,8 @@
 use ba_imaging::{
     ContactSheetOptions, ContactSheetTile, LabelPosition, RgbTile, auto_cols, auto_label_scale,
     compose_contact_sheet, compose_contact_sheet_rgb8, compose_contact_sheet_with,
-    compute_image_stats, frame_label, label_band_height, make_thumbnail_base64, make_thumbnail_png,
-    make_thumbnail_rgb8, thumbnail_dimensions, title_strip_height,
+    compute_image_stats, fit_image_rgb8, frame_label, label_band_height, make_thumbnail_base64,
+    make_thumbnail_png, make_thumbnail_rgb8, thumbnail_dimensions, title_strip_height,
 };
 use base64::Engine as _;
 use image::{GrayImage, Luma, Rgb, RgbImage};
@@ -101,6 +101,29 @@ fn stats_flag_blank_black_and_white_frames() {
     assert_eq!((g.width, g.height), (4, 4));
     let expected = (0.2126 + 0.7152 + 0.0722) * (128.0 / 255.0);
     assert!((g.mean_luma - expected as f32).abs() < 1e-4);
+}
+
+#[test]
+fn fit_keeps_aspect_inside_the_box() {
+    let dir = TempDir::new("fit");
+    let wide = dir.path().join("wide.png");
+    save(&solid(400, 100, [200, 10, 10]), &wide);
+    // Down: limited by width.
+    assert_eq!(
+        fit_image_rgb8(&wide, 200, 200).unwrap().dimensions(),
+        (200, 50)
+    );
+    // Up: limited by height.
+    assert_eq!(
+        fit_image_rgb8(&wide, 2000, 200).unwrap().dimensions(),
+        (800, 200)
+    );
+    assert_eq!(
+        fit_image_rgb8(&wide, 400, 100).unwrap().dimensions(),
+        (400, 100)
+    );
+    assert!(fit_image_rgb8(&dir.path().join("missing.png"), 10, 10).is_err());
+    assert!(fit_image_rgb8(&wide, 0, 10).is_err());
 }
 
 #[test]

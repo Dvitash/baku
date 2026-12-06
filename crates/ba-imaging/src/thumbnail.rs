@@ -57,6 +57,39 @@ pub fn make_thumbnail_rgb8(path: &Path, max_dim: u32) -> Result<RgbImage, String
     Ok(image::imageops::resize(&img, tw, th, THUMBNAIL_FILTER))
 }
 
+/// Width and height of an image file, read from its header.
+pub fn image_dimensions(path: &Path) -> Result<(u32, u32), String> {
+    image::image_dimensions(path)
+        .map_err(|e| format!("failed to read image {}: {e}", path.display()))
+}
+
+/// Load an image and scale it to fit inside max_w x max_h, keeping its aspect
+/// ratio (up or down; a contact-sheet cell centres the result).
+pub fn fit_image_rgb8(path: &Path, max_w: u32, max_h: u32) -> Result<RgbImage, String> {
+    if max_w == 0 || max_h == 0 {
+        return Err("fit size must be greater than 0".to_string());
+    }
+    let img = image::open(path)
+        .map_err(|e| format!("failed to open image {}: {e}", path.display()))?
+        .to_rgb8();
+    let (w, h) = img.dimensions();
+    if w == 0 || h == 0 {
+        return Err(format!("image {} has an empty size", path.display()));
+    }
+    let scale = (max_w as f64 / w as f64).min(max_h as f64 / h as f64);
+    let tw = ((w as f64 * scale).round() as u32).clamp(1, max_w);
+    let th = ((h as f64 * scale).round() as u32).clamp(1, max_h);
+    if (tw, th) == (w, h) {
+        return Ok(img);
+    }
+    Ok(image::imageops::resize(
+        &img,
+        tw,
+        th,
+        image::imageops::FilterType::Triangle,
+    ))
+}
+
 /// Decode an encoded image (PNG, ...) into (width, height, top-down RGBA8).
 pub fn decode_rgba8(bytes: &[u8]) -> Result<(u32, u32, Vec<u8>), String> {
     let img = image::load_from_memory(bytes)

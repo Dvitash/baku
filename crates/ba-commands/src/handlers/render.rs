@@ -2404,6 +2404,9 @@ pub fn handle_contact_sheet(
     params: &Value,
 ) -> Result<Value, CommandError> {
     let started = Instant::now();
+    if params.get("images").is_some_and(|v| !v.is_null()) {
+        return contact_sheet_from_images(ctx, params, started);
+    }
     let eng = ctx.engine;
 
     let scene_start = rna_i32(eng, "scene.frame_start").unwrap_or(1);
@@ -2419,15 +2422,7 @@ pub fn handle_contact_sheet(
     };
     let warmup = get_bool(params, "warmup")?.unwrap_or(false);
     let inline_thumbnail = get_bool(params, "inline_thumbnail")?.unwrap_or(false);
-    let title = get_str(params, "title")?
-        .map(str::trim)
-        .filter(|t| !t.is_empty());
-    if title.is_some_and(|t| t.chars().count() > MAX_LABEL_CHARS) {
-        return Err(invalid(
-            format!("'title' is longer than {} characters", MAX_LABEL_CHARS),
-            "Shorten the title; it is clipped to the sheet width anyway.",
-        ));
-    }
+    let title = sheet_title(params)?;
 
     let tile_width = check_range(
         "tile_width",
@@ -2482,61 +2477,18 @@ pub fn handle_contact_sheet(
     let cols = cols.min(frames.len() as u32).max(1);
     let rows = (frames.len() as u32).div_ceil(cols).max(1);
 
-    let label_override = check_range(
-        "label_scale",
-        get_i32(params, "label_scale")?.unwrap_or(0),
-        0,
-        16,
-    )? as u32;
-    let label_scale = if label_override > 0 {
-        label_override
-    } else {
-        ba_imaging::auto_label_scale(tile_width, tile_height)
-    };
-
-    let label_position = match get_str(params, "label_position")? {
-        None => ba_imaging::LabelPosition::Over,
-        Some(raw) => ba_imaging::LabelPosition::parse(raw).ok_or_else(|| {
-            invalid(
-                format!("Unknown label_position '{raw}'"),
-                "Use \"over\" (default), \"above\" (labels in a band above each tile) or \"none\".",
-            )
-        })?,
-    };
-
-    let sheet_w = cols * tile_width + (cols + 1) * border;
-    let sheet_h = ba_imaging::title_strip_height(title, label_scale)
-        + rows * (ba_imaging::label_band_height(label_position, label_scale) + tile_height)
-        + (rows + 1) * border;
-    if sheet_w as u64 * sheet_h as u64 > MAX_CONTACT_PIXELS {
-        return Err(invalid(
-            format!(
-                "Contact sheet would be {}x{} ({:.1} MP), above the 64 MP safety limit",
-                sheet_w,
-                sheet_h,
-                sheet_w as f64 * sheet_h as f64 / 1_000_000.0
-            ),
-            "Reduce tile_width/tile_height or the number of frames.",
-        ));
-    }
-
-    let out = match get_out_param(params)? {
-        None => unique_path(&ctx.state.shm_dir, "contact").with_extension("png"),
-        Some(raw) if raw.ends_with('/') || raw.ends_with('\\') => {
-            abs_path(raw).join("contact_sheet.png")
-        }
-        Some(raw) => {
-            let p = abs_path(raw);
-            if p.is_dir() {
-                p.join("contact_sheet.png")
-            } else if p.extension().is_none() {
-                p.with_extension("png")
-            } else {
-                p
-            }
-        }
-    };
-    ensure_parent(&out)?;
+    let label_scale = sheet_label_scale(params, tile_width, tile_height)?;
+    let label_position = sheet_label_position(params)?;
+    check_sheet_pixels(
+        cols,
+        rows,
+        (tile_width, tile_height),
+        border,
+        title,
+        label_scale,
+        label_position,
+    )?;
+    let out = sheet_out_path(ctx, params)?;
 
     ensure_cycles_default_device(ctx, engine.as_deref())?;
     // With shots, cached tiles are reused and only the others rendered.
@@ -2727,25 +2679,7 @@ pub fn handle_contact_sheet(
     };
     let compose_ms = ms_since(compose_start);
     let stats = image_stats_json(&out)?;
-    let thumbnail = if inline_thumbnail {
-        let thumb_err = |e: String| {
-            CommandError::new(
-                ErrorCode::InternalError,
-                format!("Could not make the contact-sheet thumbnail: {e}"),
-            )
-        };
-        let thumb = ba_imaging::make_thumbnail_rgb8(&out, ctx.config.inline_thumbnail_max_dim)
-            .map_err(thumb_err)?;
-        let png = ba_imaging::encode_png_rgb8(&thumb).map_err(thumb_err)?;
-        thumbnail_object(
-            &png,
-            thumb.width(),
-            thumb.height(),
-            ctx.config.inline_thumbnail_max_dim,
-        )
-    } else {
-        Value::Null
-    };
+    let thumbnail = sheet_thumbnail(ctx, &out, inline_thumbnail)?;
 
     let requested = frames.len() as f64;
     // Per-frame times come from the frame-write callbacks; fall back to the call average if
@@ -2815,6 +2749,569 @@ pub fn handle_contact_sheet(
     if let (Some(plan), Some(sr)) = (&shot_plan, &shot_render) {
         result["shots"] = shot_report(plan, sr);
         result["cache"] = cache_report(sr, &ctx.state.shot_tiles);
+    }
+    Ok(result)
+}
+
+/// The optional sheet title, trimmed (None when empty).
+fn sheet_title(params: &Value) -> Result<Option<&str>, CommandError> {
+    let title = get_str(params, "title")?
+        .map(str::trim)
+        .filter(|t| !t.is_empty());
+    if title.is_some_and(|t| t.chars().count() > MAX_LABEL_CHARS) {
+        return Err(invalid(
+            format!("'title' is longer than {} characters", MAX_LABEL_CHARS),
+            "Shorten the title; it is clipped to the sheet width anyway.",
+        ));
+    }
+    Ok(title)
+}
+
+/// label_scale, or the auto scale for the tile size when it is 0 or absent.
+fn sheet_label_scale(
+    params: &Value,
+    tile_width: u32,
+    tile_height: u32,
+) -> Result<u32, CommandError> {
+    let label_override = check_range(
+        "label_scale",
+        get_i32(params, "label_scale")?.unwrap_or(0),
+        0,
+        16,
+    )? as u32;
+    Ok(if label_override > 0 {
+        label_override
+    } else {
+        ba_imaging::auto_label_scale(tile_width, tile_height)
+    })
+}
+
+fn sheet_label_position(params: &Value) -> Result<ba_imaging::LabelPosition, CommandError> {
+    match get_str(params, "label_position")? {
+        None => Ok(ba_imaging::LabelPosition::Over),
+        Some(raw) => ba_imaging::LabelPosition::parse(raw).ok_or_else(|| {
+            invalid(
+                format!("Unknown label_position '{raw}'"),
+                "Use \"over\" (default), \"above\" (labels in a band above each tile) or \"none\".",
+            )
+        }),
+    }
+}
+
+/// Reject sheets above the pixel safety limit before any work is done.
+fn check_sheet_pixels(
+    cols: u32,
+    rows: u32,
+    (tile_width, tile_height): (u32, u32),
+    border: u32,
+    title: Option<&str>,
+    label_scale: u32,
+    label_position: ba_imaging::LabelPosition,
+) -> Result<(), CommandError> {
+    let sheet_w = cols * tile_width + (cols + 1) * border;
+    let sheet_h = ba_imaging::title_strip_height(title, label_scale)
+        + rows * (ba_imaging::label_band_height(label_position, label_scale) + tile_height)
+        + (rows + 1) * border;
+    if sheet_w as u64 * sheet_h as u64 > MAX_CONTACT_PIXELS {
+        return Err(invalid(
+            format!(
+                "Contact sheet would be {}x{} ({:.1} MP), above the 64 MP safety limit",
+                sheet_w,
+                sheet_h,
+                sheet_w as f64 * sheet_h as f64 / 1_000_000.0
+            ),
+            "Reduce tile_width/tile_height or the number of frames.",
+        ));
+    }
+    Ok(())
+}
+
+/// The sheet's output PNG path (parent directories created).
+fn sheet_out_path(ctx: &CommandContext<'_>, params: &Value) -> Result<PathBuf, CommandError> {
+    let out = match get_out_param(params)? {
+        None => unique_path(&ctx.state.shm_dir, "contact").with_extension("png"),
+        Some(raw) if raw.ends_with('/') || raw.ends_with('\\') => {
+            abs_path(raw).join("contact_sheet.png")
+        }
+        Some(raw) => {
+            let p = abs_path(raw);
+            if p.is_dir() {
+                p.join("contact_sheet.png")
+            } else if p.extension().is_none() {
+                p.with_extension("png")
+            } else {
+                p
+            }
+        }
+    };
+    ensure_parent(&out)?;
+    Ok(out)
+}
+
+fn sheet_thumbnail(
+    ctx: &CommandContext<'_>,
+    out: &Path,
+    inline_thumbnail: bool,
+) -> Result<Value, CommandError> {
+    if !inline_thumbnail {
+        return Ok(Value::Null);
+    }
+    let thumb_err = |e: String| {
+        CommandError::new(
+            ErrorCode::InternalError,
+            format!("Could not make the contact-sheet thumbnail: {e}"),
+        )
+    };
+    let thumb = ba_imaging::make_thumbnail_rgb8(out, ctx.config.inline_thumbnail_max_dim)
+        .map_err(thumb_err)?;
+    let png = ba_imaging::encode_png_rgb8(&thumb).map_err(thumb_err)?;
+    Ok(thumbnail_object(
+        &png,
+        thumb.width(),
+        thumb.height(),
+        ctx.config.inline_thumbnail_max_dim,
+    ))
+}
+
+// --------------------------------------------------------------------------- //
+// Contact sheets from images on disk
+// --------------------------------------------------------------------------- //
+
+/// File extensions a directory or pattern source picks up (the formats ba-imaging decodes).
+const SHEET_IMAGE_EXTENSIONS: [&str; 3] = ["png", "jpg", "jpeg"];
+
+/// Params that only steer rendering, so they have no meaning with 'images'.
+const RENDER_ONLY_SHEET_PARAMS: [&str; 4] = ["preview_mode", "samples", "warmup", "cache"];
+
+/// One existing image to tile.
+#[derive(Debug, Clone)]
+struct SheetImage {
+    path: PathBuf,
+    frame: i32,
+}
+
+/// Frame number in a file name: the last run of digits in its stem (frame_0012.png -> 12).
+fn frame_from_file_name(path: &Path) -> Option<i32> {
+    let stem = path.file_stem()?.to_str()?;
+    let end = stem.rfind(|c: char| c.is_ascii_digit())? + 1;
+    let start = stem[..end]
+        .rfind(|c: char| !c.is_ascii_digit())
+        .map_or(0, |i| i + 1);
+    stem[start..end].parse().ok()
+}
+
+/// Shell-style match of a file name against a pattern with '*' and '?'.
+fn wildcard_match(pattern: &str, name: &str) -> bool {
+    let (p, n): (Vec<char>, Vec<char>) = (pattern.chars().collect(), name.chars().collect());
+    let (mut pi, mut ni) = (0, 0);
+    let mut star: Option<(usize, usize)> = None;
+    while ni < n.len() {
+        if pi < p.len() && (p[pi] == '?' || p[pi] == n[ni]) {
+            pi += 1;
+            ni += 1;
+        } else if pi < p.len() && p[pi] == '*' {
+            star = Some((pi, ni));
+            pi += 1;
+        } else if let Some((sp, sn)) = star {
+            pi = sp + 1;
+            ni = sn + 1;
+            star = Some((sp, sn + 1));
+        } else {
+            return false;
+        }
+    }
+    p[pi..].iter().all(|c| *c == '*')
+}
+
+/// The images 'images' names: a directory or file-name pattern (ordered by frame number,
+/// files without one skipped) or a list of paths / {path, frame} rows (kept in order).
+fn resolve_sheet_images(value: &Value) -> Result<Vec<SheetImage>, CommandError> {
+    let usage = "Pass a directory, a pattern such as \"/renders/frame_*.png\", or a list of paths or {\"path\", \"frame\"} rows (render.sequence frames rows work as-is).";
+    match value {
+        Value::String(raw) => {
+            let path = abs_path(raw);
+            let name = path.file_name().and_then(|n| n.to_str()).unwrap_or("");
+            let (dir, pattern) = if name.contains(['*', '?']) {
+                (
+                    path.parent().map(Path::to_path_buf).unwrap_or_default(),
+                    Some(name.to_string()),
+                )
+            } else if path.is_file() {
+                let frame = frame_from_file_name(&path).unwrap_or(1);
+                return Ok(vec![SheetImage { path, frame }]);
+            } else {
+                (path.clone(), None)
+            };
+            let entries = std::fs::read_dir(&dir).map_err(|e| {
+                CommandError::new(
+                    ErrorCode::NotFound,
+                    format!("Could not read image directory {}: {e}", dir.display()),
+                )
+                .with_hint(usage)
+            })?;
+            let mut images: Vec<SheetImage> = entries
+                .filter_map(|entry| entry.ok().map(|e| e.path()))
+                .filter(|p| p.is_file())
+                .filter(|p| match &pattern {
+                    Some(pattern) => p
+                        .file_name()
+                        .and_then(|n| n.to_str())
+                        .is_some_and(|n| wildcard_match(pattern, n)),
+                    None => p.extension().and_then(|e| e.to_str()).is_some_and(|e| {
+                        SHEET_IMAGE_EXTENSIONS.contains(&e.to_ascii_lowercase().as_str())
+                    }),
+                })
+                .filter_map(|path| {
+                    frame_from_file_name(&path).map(|frame| SheetImage { path, frame })
+                })
+                .collect();
+            images.sort_by(|a, b| a.frame.cmp(&b.frame).then_with(|| a.path.cmp(&b.path)));
+            if images.is_empty() {
+                return Err(invalid(
+                    format!(
+                        "No numbered PNG/JPEG files match '{}'",
+                        pattern.map_or_else(
+                            || dir.display().to_string(),
+                            |p| dir.join(p).display().to_string()
+                        )
+                    ),
+                    "Frame numbers come from the last digits in each file name (frame_0012.png); pass a list of {\"path\", \"frame\"} rows for other names.",
+                ));
+            }
+            Ok(images)
+        }
+        Value::Array(items) => {
+            if items.is_empty() || items.len() > MAX_CONTACT_FRAMES {
+                return Err(invalid(
+                    format!("'images' must list 1 to {MAX_CONTACT_FRAMES} images"),
+                    usage,
+                ));
+            }
+            let mut images = Vec::with_capacity(items.len());
+            for (i, item) in items.iter().enumerate() {
+                let (raw, frame) = match item {
+                    Value::String(s) => (s.as_str(), None),
+                    Value::Object(row) => (
+                        row.get("path").and_then(Value::as_str).ok_or_else(|| {
+                            invalid(format!("images[{i}] has no string 'path'"), usage)
+                        })?,
+                        match row.get("frame") {
+                            None | Some(Value::Null) => None,
+                            Some(f) => {
+                                Some(f.as_i64().and_then(|f| i32::try_from(f).ok()).ok_or_else(
+                                    || {
+                                        invalid(
+                                            format!("images[{i}].frame is not an integer"),
+                                            usage,
+                                        )
+                                    },
+                                )?)
+                            }
+                        },
+                    ),
+                    _ => {
+                        return Err(invalid(
+                            format!("images[{i}] is not a path or {{path, frame}} row"),
+                            usage,
+                        ));
+                    }
+                };
+                let path = abs_path(raw);
+                if !path.is_file() {
+                    return Err(CommandError::new(
+                        ErrorCode::NotFound,
+                        format!("images[{i}]: no file at {}", path.display()),
+                    )
+                    .with_hint(
+                        "Check the path; render.sequence frames rows name the files it wrote.",
+                    ));
+                }
+                let Some(frame) = frame.or_else(|| frame_from_file_name(&path)) else {
+                    return Err(invalid(
+                        format!(
+                            "images[{i}]: no frame number in the file name {}",
+                            path.display()
+                        ),
+                        "Pass {\"path\", \"frame\"} for files whose names carry no frame number.",
+                    ));
+                };
+                images.push(SheetImage { path, frame });
+            }
+            Ok(images)
+        }
+        _ => Err(invalid("'images' must be a string or an array", usage)),
+    }
+}
+
+/// Pick the images to tile: those of 'frames' (in that order), 'count' evenly spaced, or
+/// all of them, after limiting to frame_start..frame_end when given.
+fn select_sheet_images(
+    params: &Value,
+    images: Vec<SheetImage>,
+) -> Result<Vec<SheetImage>, CommandError> {
+    let start = get_i32(params, "frame_start")?;
+    let end = get_i32(params, "frame_end")?;
+    let images: Vec<SheetImage> = images
+        .into_iter()
+        .filter(|im| start.is_none_or(|s| im.frame >= s) && end.is_none_or(|e| im.frame <= e))
+        .collect();
+    if images.is_empty() {
+        return Err(invalid(
+            "No image falls in frame_start..frame_end",
+            "Widen the range or leave it unset.",
+        ));
+    }
+    if params.get("frames").is_some_and(|v| !v.is_null()) {
+        let frames = resolve_frames(params, 0, 0)?;
+        let missing: Vec<i32> = frames
+            .iter()
+            .copied()
+            .filter(|f| !images.iter().any(|im| im.frame == *f))
+            .collect();
+        if !missing.is_empty() {
+            return Err(invalid(
+                format!(
+                    "No image for frames {missing:?} (images cover frames {}..{})",
+                    images[0].frame,
+                    images[images.len() - 1].frame
+                ),
+                "Pick frames the images have, or use count to sample them evenly.",
+            ));
+        }
+        return Ok(frames
+            .iter()
+            .filter_map(|f| images.iter().find(|im| im.frame == *f).cloned())
+            .collect());
+    }
+    if let Some(count) = get_i32(params, "count")? {
+        let count = check_range("count", count, 1, 256)? as usize;
+        if count >= images.len() {
+            return Ok(images);
+        }
+        let n = images.len();
+        let mut picked: Vec<usize> = Vec::with_capacity(count);
+        for i in 0..count {
+            let index = if count == 1 {
+                0
+            } else {
+                (i * (n - 1) + (count - 1) / 2) / (count - 1)
+            };
+            if picked.last() != Some(&index) {
+                picked.push(index);
+            }
+        }
+        return Ok(picked.into_iter().map(|i| images[i].clone()).collect());
+    }
+    if images.len() > MAX_CONTACT_FRAMES {
+        return Err(invalid(
+            format!(
+                "{} images is above the {} tile limit",
+                images.len(),
+                MAX_CONTACT_FRAMES
+            ),
+            "Pass count to sample them evenly, or frames / frame_start..frame_end to pick some.",
+        ));
+    }
+    Ok(images)
+}
+
+/// Tile size for existing images: tile_width x tile_height, a missing side following the
+/// first image's aspect ratio (tile_width defaults to 320).
+fn sheet_image_tile_size(params: &Value, first: &Path) -> Result<(u32, u32), CommandError> {
+    let width = get_i32(params, "tile_width")?;
+    let height = get_i32(params, "tile_height")?;
+    let (iw, ih) = ba_imaging::image_dimensions(first).map_err(|e| {
+        invalid(
+            format!("Could not read an image: {e}"),
+            "Pass PNG or JPEG files.",
+        )
+    })?;
+    let aspect = iw.max(1) as f64 / ih.max(1) as f64;
+    let derived = |v: f64| (v.round() as i32).clamp(16, 2048);
+    let (w, h) = match (width, height) {
+        (Some(w), Some(h)) => (w, h),
+        (None, Some(h)) => (derived(h as f64 * aspect), h),
+        (w, None) => {
+            let w = w.unwrap_or(320);
+            (w, derived(w as f64 / aspect))
+        }
+    };
+    Ok((
+        check_range("tile_width", w, 16, 2048)? as u32,
+        check_range("tile_height", h, 16, 2048)? as u32,
+    ))
+}
+
+/// render.contact_sheet with 'images': tile existing files without rendering, so it takes no
+/// GPU slot and works in GPU-free sessions.
+fn contact_sheet_from_images(
+    ctx: &mut CommandContext<'_>,
+    params: &Value,
+    started: Instant,
+) -> Result<Value, CommandError> {
+    for key in RENDER_ONLY_SHEET_PARAMS {
+        if params.get(key).is_some_and(|v| !v.is_null()) {
+            return Err(invalid(
+                format!(
+                    "'{key}' only applies when the sheet renders; it has no effect with 'images'"
+                ),
+                format!("Drop '{key}', or drop 'images' to render the frames."),
+            ));
+        }
+    }
+    let eng = ctx.engine;
+    let all = resolve_sheet_images(&params["images"])?;
+    let mut warnings: Vec<String> = Vec::new();
+    // With shots, each shot tile shows the image nearest its frame within the shot.
+    let scene_start = rna_i32(eng, "scene.frame_start").unwrap_or(1);
+    let scene_end = rna_i32(eng, "scene.frame_end").unwrap_or(250);
+    let (images, shot_labels) = match plan_shot_tiles(eng, params, scene_start, scene_end)? {
+        Some(plan) => {
+            let mut picked = Vec::new();
+            let mut labels = Vec::new();
+            for (tile, label) in plan.tiles.iter().zip(plan.labels()) {
+                let shot = &plan.shots[tile.shot];
+                let nearest = all
+                    .iter()
+                    .filter(|im| im.frame >= shot.start && im.frame <= shot.end)
+                    .min_by_key(|im| (im.frame - tile.frame).abs());
+                match nearest {
+                    Some(im) if picked.last().is_none_or(|p: &SheetImage| p.path != im.path) => {
+                        picked.push(im.clone());
+                        labels.push(label);
+                    }
+                    Some(_) => {}
+                    None => warnings.push(format!(
+                        "No image in shot '{}' (frames {}..{}); it has no tile.",
+                        shot.name, shot.start, shot.end
+                    )),
+                }
+            }
+            if picked.is_empty() {
+                return Err(invalid(
+                    "No image falls in any shot",
+                    "Check the shots with marker.shots and the frame numbers of the images.",
+                ));
+            }
+            (picked, Some(labels))
+        }
+        None => (select_sheet_images(params, all)?, None),
+    };
+    let frames: Vec<i32> = images.iter().map(|im| im.frame).collect();
+    let labels = match shot_labels {
+        Some(labels) if params.get("labels").is_none_or(Value::is_null) => labels,
+        _ => resolve_labels(params, &frames, || timeline_markers(eng))?,
+    };
+    let inline_thumbnail = get_bool(params, "inline_thumbnail")?.unwrap_or(false);
+    let title = sheet_title(params)?;
+    let (tile_width, tile_height) = sheet_image_tile_size(params, &images[0].path)?;
+    let border = check_range("border", get_i32(params, "border")?.unwrap_or(2), 0, 32)? as u32;
+    let auto_cols = (frames.len() as f64).sqrt().ceil() as i32;
+    let cols = match get_i32(params, "cols")?.unwrap_or(0) {
+        n if n > 0 => n,
+        _ => auto_cols,
+    };
+    let cols = (check_range("cols", cols, 1, 32)? as u32)
+        .min(frames.len() as u32)
+        .max(1);
+    let rows = (frames.len() as u32).div_ceil(cols).max(1);
+    let label_scale = sheet_label_scale(params, tile_width, tile_height)?;
+    let label_position = sheet_label_position(params)?;
+    check_sheet_pixels(
+        cols,
+        rows,
+        (tile_width, tile_height),
+        border,
+        title,
+        label_scale,
+        label_position,
+    )?;
+    let out = sheet_out_path(ctx, params)?;
+
+    let compose_start = Instant::now();
+    // Decoding dominates; spread it over the cores.
+    let threads = std::thread::available_parallelism()
+        .map_or(1, |n| n.get())
+        .min(images.len());
+    let chunk = images.len().div_ceil(threads);
+    let decoded: Vec<Result<_, String>> = std::thread::scope(|scope| {
+        let handles: Vec<_> = images
+            .chunks(chunk)
+            .map(|part| {
+                scope.spawn(move || {
+                    part.iter()
+                        .map(|im| ba_imaging::fit_image_rgb8(&im.path, tile_width, tile_height))
+                        .collect::<Vec<_>>()
+                })
+            })
+            .collect();
+        handles
+            .into_iter()
+            .flat_map(|h| h.join().unwrap_or_default())
+            .collect()
+    });
+    let mut tiles = Vec::with_capacity(images.len());
+    for ((image, label), frame) in decoded.into_iter().zip(&labels).zip(&frames) {
+        let image = image.map_err(|e| {
+            invalid(
+                format!("Could not read an image: {e}"),
+                "Pass PNG or JPEG files.",
+            )
+        })?;
+        tiles.push(ba_imaging::RgbTile {
+            width: image.width(),
+            height: image.height(),
+            rgb: image.into_raw(),
+            frame: *frame as i64,
+            label: label.clone(),
+        });
+    }
+    let options = ba_imaging::ContactSheetOptions {
+        cols: cols as usize,
+        border,
+        label_scale,
+        cell: Some((tile_width, tile_height)),
+        max_pixels: MAX_CONTACT_PIXELS,
+        title: title.map(str::to_string),
+        label_position,
+        ..ba_imaging::ContactSheetOptions::default()
+    };
+    let info = ba_imaging::compose_contact_sheet_rgb8(tiles, &options, &out).map_err(|e| {
+        io_err(
+            format!("Could not compose contact sheet: {e}"),
+            "Check that the output directory is writable.",
+        )
+    })?;
+    let compose_ms = ms_since(compose_start);
+    let stats = image_stats_json(&out)?;
+    let thumbnail = sheet_thumbnail(ctx, &out, inline_thumbnail)?;
+    let mut result = json!({
+        "path": out.to_string_lossy(),
+        "width": info.width,
+        "height": info.height,
+        "cols": cols,
+        "rows": rows,
+        "frames": frames,
+        "images": images.iter().map(|im| im.path.to_string_lossy()).collect::<Vec<_>>(),
+        "elapsed_ms": ms_since(started),
+        "compose_ms": compose_ms,
+        "bytes": info.bytes,
+        "tile_width": tile_width,
+        "tile_height": tile_height,
+        "label_scale": label_scale,
+        "label_position": label_position.as_str(),
+        "labels": labels
+            .iter()
+            .zip(&frames)
+            .map(|(l, f)| l.clone().unwrap_or_else(|| ba_imaging::frame_label(*f as i64)))
+            .collect::<Vec<_>>(),
+        "title": title,
+        "requested_frames": frames.len() as f64,
+        "stats": stats,
+        "inline_thumbnail": thumbnail,
+    });
+    if !warnings.is_empty() {
+        result["warnings"] = json!(warnings);
     }
     Ok(result)
 }
@@ -3876,6 +4373,20 @@ mod tests {
         // The frame-number tile keeps its compact plate.
         assert_eq!(sheet.get_pixel(484 + 470, 66 + 2 + 3).0, [200, 200, 200]);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn sheet_image_frame_numbers_and_patterns() {
+        let frame = |name: &str| frame_from_file_name(Path::new(name));
+        assert_eq!(frame("/r/frame_0012.png"), Some(12));
+        assert_eq!(frame("shot2_f0007.jpg"), Some(7));
+        assert_eq!(frame("0003.png"), Some(3));
+        assert_eq!(frame("cover.png"), None);
+        assert!(wildcard_match("frame_*.png", "frame_0001.png"));
+        assert!(wildcard_match("f?_*", "f1_x"));
+        assert!(wildcard_match("*", ""));
+        assert!(!wildcard_match("frame_*.png", "frame_0001.jpg"));
+        assert!(!wildcard_match("a*b*c", "a_b_d"));
     }
 
     #[test]

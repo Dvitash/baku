@@ -27,6 +27,7 @@ pub use contact_sheet::{
 };
 pub use stats::{ImageStats, compute_image_stats, compute_image_stats_from_rgb8};
 pub use thumbnail::{
-    THUMBNAIL_FILTER, decode_rgba8, encode_base64, encode_png_rgb8, make_thumbnail_base64,
-    make_thumbnail_png, make_thumbnail_rgb8, thumbnail_dimensions,
+    THUMBNAIL_FILTER, decode_rgba8, encode_base64, encode_png_rgb8, fit_image_rgb8,
+    image_dimensions, make_thumbnail_base64, make_thumbnail_png, make_thumbnail_rgb8,
+    thumbnail_dimensions,
 };
