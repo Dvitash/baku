@@ -134,3 +134,48 @@ Tool calls the agent spent on T10, ba commands it issued for it (including insid
 - **Params guard:** `spec_params_read` cannot see params that Rust reads and the shim then ignores.
 - **`camera.fit` on animated cameras:** warns but has no `keyframe` option.
 - **Agent habits ba cannot fix:** deepseek re-verifies with Python, prefers `job.status`, and sometimes computes placements by hand instead of using `object.drop`.
+
+## Round 6: full code mode, MCP vs CLI via shell, no guide
+
+From now on, full code mode is the assumed default. That is OpenCode's `experimental.full_codemode`: the model calls only `execute`, with `search` inside it, and every tool runs from code. **The CLI and MCP-direct front doors in rounds 1–5 ran with code mode off.** With code mode off, OpenCode loads every connector tool (Linear, GitHub, Slack, Cloudflare, …) as a direct tool, about 71k tokens unrelated to blender-agent. So their prompt-token numbers above are not representative. Measured on deepseek with a one-word prompt: 75.9k first-step tokens with everything denied, 4.9k in full code mode. Future evals use full code mode only, unless another client is being tested on purpose.
+
+Round 6 ran after the docs were removed (agent-first). The agents got only the README path, plus whatever ba shows itself: `--help`, `commands`, `search`, `describe`, tool descriptions, errors and hints. There was no guide. Two arms, three models each, tasks T1–T10, same harness and the same prompt apart from one sentence:
+
+- **MCP:** `tools.ba.*`, found with `search`. The shell is denied.
+- **CLI via shell:** `tools.shell` running `ba`, including `ba batch`. No MCP is configured.
+
+Deepseek floor for this config (one-word prompt, no tool calls): **4,880** first-step tokens.
+
+| Arm | Model | Tasks | Model turns | Tool calls | ba calls (≈) | ba calls / tool call | Python | Misuse (ba) | First-step prompt | Avg prompt / step | Wall time |
+|---|---|---|---|---|---|---|---|---|---|---|---|
+| MCP | claude-opus-5-5 | 10/10 | 16 | 15 | 119 | 7.9 | 0 | 1 (1) | 13.0k | 56k | 94 s |
+| MCP | claude-fable-5-2 | 10/10 | 17 | 16 | 107 | 6.7 | 0 | 2 (1) | 13.4k | 52k | 105 s |
+| MCP | deepseek-v4.1-flash | 10/10 | 34 | 36 | 113 | 3.1 | 0 | 3 (0) | 6.8k | 49k | 183 s |
+| CLI via shell | claude-opus-5-5 | 10/10 | 13 | 12 | 96 | 8.0 | 0 | 2 (0) | 12.2k | 59k | 85 s |
+| CLI via shell | claude-fable-5-2 | 10/10 | 17 | 16 | 103 | 6.4 | 0 | 2 (1) | 12.7k | 54k | 96 s |
+| CLI via shell | deepseek-v4.1-flash | 10/10 | 36 | 35 | 105 | 3.0 | 0 | 4 (2) | 6.2k | 41k | 211 s |
+| *Round 5 code mode (MCP, earlier docs state)* | claude-opus-5-5 | 10/10 | 18 | 17 | 74 | 4.4 | 0 | 1 (0) | 11.7k | 38k | 92 s |
+| *Round 5* | claude-fable-5-2 | 10/10 | 15 | 14 | 69 | 4.9 | 1 | 2 (0) | 11.0k | 47k | 93 s |
+| *Round 5* | deepseek-v4.1-flash | 10/10 | 45 | 44 | 103 | 2.3 | 19 | 10 (0) | 6.3k | 40k | 307 s |
+
+*ba calls* is the judge's estimate of ba invocations, including those inside loops and batches. Model turns are harness round trips. No run caught a ba error in code and recovered without a new model turn; the judge counted 0 for every run. The agents checked results and branched, but nothing they called failed in a way that needed a retry. Every run used `camera.fit` over each shot's frame range for T10, composed in code, with no Python fallback.
+
+**Findings:**
+- **Agent-first works:** with no guide at all, all 60 tasks were done.
+  - Python calls dropped to zero across both arms. In round 5, deepseek made 19 with the guide-era docs.
+  - The help and hints carry the rules: deepseek used `job.wait` in the MCP arm and no sleep loops anywhere.
+- **The two arms are equivalent within noise:** tasks, model turns, tokens and wall time. The shell arm needed no MCP setup and batched many commands per shell call; Opus wrote 7 `ba batch` calls, Fable 10. The MCP arm gets typed signatures from `search`, and Fable wrapped calls in try/catch more often.
+- **Composition is up:** ba calls per tool call rose from about 4.5 to about 7–8 for Opus and Fable, as agents put whole tasks into one script.
+
+**Verdict:**
+- **Recommend full code mode by default.**
+- **Use MCP (`tools.ba.*`)** where the agent's harness can reach a `ba mcp` server (same machine, or `ba mcp --listen` behind a port forward). It gives typed returns and structured errors with no shell parsing.
+- **Use CLI via `tools.shell`** where ba is only reachable through the harness's shell on the render machine, which is the setup here today, or where no MCP config is possible. Results matched MCP, and `ba batch` keeps round trips down.
+- Both routes stay first-class. Direct MCP and plain shell use are for other clients.
+
+**New small issues seen in round 6** (not fixed in this round):
+- `rna.set` on a pointer property reports `type: NoneType`.
+- `render.preview` reports `camera: null` when no override is given, instead of the scene camera.
+- The text form of `ba describe` doesn't expand nested `params` keys (`object.create`); `--json` does.
+- `camera.project` gives no hint that `exact` gives tighter bounds after an exact `camera.fit`.
+- Near-plane `visible_fraction` (already known).
