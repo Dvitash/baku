@@ -297,12 +297,13 @@ fn clamp_unit(v: f64) -> f64 {
     v.clamp(-1.0, 1.0)
 }
 
+/// Inverse of `euler_to_quat`: Blender's order "ABC" is R = Rc * Rb * Ra.
 fn mat3_to_euler(m: M3, order: &str) -> V3 {
     let (m11, m12, m13) = (m[0][0], m[0][1], m[0][2]);
     let (m21, m22, m23) = (m[1][0], m[1][1], m[1][2]);
     let (m31, m32, m33) = (m[2][0], m[2][1], m[2][2]);
     match order {
-        "XZY" => {
+        "YZX" => {
             let z = clamp_unit(-m12).asin();
             if m12.abs() < 0.999_999_9 {
                 [m32.atan2(m22), m13.atan2(m11), z]
@@ -310,7 +311,7 @@ fn mat3_to_euler(m: M3, order: &str) -> V3 {
                 [0.0, (-m31).atan2(m33), z]
             }
         }
-        "YXZ" => {
+        "ZXY" => {
             let x = clamp_unit(-m23).asin();
             if m23.abs() < 0.999_999_9 {
                 [x, m13.atan2(m33), m21.atan2(m22)]
@@ -318,36 +319,37 @@ fn mat3_to_euler(m: M3, order: &str) -> V3 {
                 [x, (-m31).atan2(m11), 0.0]
             }
         }
-        "YZX" => {
+        "XZY" => {
             let z = clamp_unit(m21).asin();
             if m21.abs() < 0.999_999_9 {
-                [(-m31).atan2(m11), (-m23).atan2(m22), z]
+                [(-m23).atan2(m22), (-m31).atan2(m11), z]
             } else {
-                [0.0, m32.atan2(m33), z]
+                [0.0, m13.atan2(m33), z]
             }
         }
-        "ZXY" => {
+        "YXZ" => {
             let x = clamp_unit(m32).asin();
             if m32.abs() < 0.999_999_9 {
                 [x, (-m31).atan2(m33), (-m12).atan2(m22)]
             } else {
-                [x, 0.0, m13.atan2(m11)]
+                [x, 0.0, m21.atan2(m11)]
             }
         }
         "ZYX" => {
-            let y = clamp_unit(-m31).asin();
-            if m31.abs() < 0.999_999_9 {
-                [m32.atan2(m33), y, m21.atan2(m11)]
-            } else {
-                [(-m23).atan2(m22), y, 0.0]
-            }
-        }
-        _ => {
             let y = clamp_unit(m13).asin();
             if m13.abs() < 0.999_999_9 {
                 [(-m23).atan2(m33), y, (-m12).atan2(m11)]
             } else {
                 [m32.atan2(m22), y, 0.0]
+            }
+        }
+        // "XYZ": R = Rz * Ry * Rx.
+        _ => {
+            let y = clamp_unit(-m31).asin();
+            if m31.abs() < 0.999_999_9 {
+                [m32.atan2(m33), y, m21.atan2(m11)]
+            } else {
+                [(-m23).atan2(m22), y, 0.0]
             }
         }
     }
@@ -533,6 +535,88 @@ fn apply_decomposed(
         .object_transform(name, Some(f32v(t)), None, Some(f32v(s)), false)
         .map_err(shim_err)?;
     set_rotation_quat(engine, name, mode, q)
+}
+
+fn rna_floats(engine: &BlenderEngine, name: &str, prop: &str, len: usize) -> Option<Vec<f64>> {
+    rna_opt(engine, &format!("{}.{prop}", rna_key(name)))
+        .and_then(|v| {
+            v.as_array()
+                .map(|a| a.iter().filter_map(Value::as_f64).collect::<Vec<_>>())
+        })
+        .filter(|v| v.len() == len)
+}
+
+/// Local matrix as Blender's `BKE_object_to_mat4` builds it: (loc + dloc) * (drot * rot) *
+/// (scale * dscale).
+fn basis_matrix(engine: &BlenderEngine, name: &str) -> Result<[[f64; 4]; 4], CommandError> {
+    let v3 = |prop: &str, default: f64| -> V3 {
+        rna_floats(engine, name, prop, 3)
+            .map(|v| [v[0], v[1], v[2]])
+            .unwrap_or([default; 3])
+    };
+    let v4 = |prop: &str, default: [f64; 4]| -> [f64; 4] {
+        rna_floats(engine, name, prop, 4)
+            .map(|v| [v[0], v[1], v[2], v[3]])
+            .unwrap_or(default)
+    };
+    let mode = rotation_mode(engine, name)?;
+    let (mut rot, mut drot) = match mode.as_str() {
+        "QUATERNION" => (
+            v4("rotation_quaternion", [1.0, 0.0, 0.0, 0.0]),
+            v4("delta_rotation_quaternion", [1.0, 0.0, 0.0, 0.0]),
+        ),
+        "AXIS_ANGLE" => (
+            quat_from_axis_angle(v4("rotation_axis_angle", [0.0, 0.0, 1.0, 0.0])),
+            [1.0, 0.0, 0.0, 0.0],
+        ),
+        order => (
+            euler_to_quat(v3("rotation_euler", 0.0), order),
+            euler_to_quat(v3("delta_rotation_euler", 0.0), order),
+        ),
+    };
+    quat_normalize(&mut rot);
+    quat_normalize(&mut drot);
+    let r = mat3_mul(mat3_from_quat(drot), mat3_from_quat(rot));
+    let (loc, dloc) = (v3("location", 0.0), v3("delta_location", 0.0));
+    let (scale, dscale) = (v3("scale", 1.0), v3("delta_scale", 1.0));
+    let mut m = identity4();
+    for row in 0..3 {
+        for col in 0..3 {
+            m[row][col] = r[row][col] * scale[col] * dscale[col];
+        }
+        m[row][3] = loc[row] + dloc[row];
+    }
+    Ok(m)
+}
+
+/// World matrix from the object's own transform and its parent chain, so it is current even
+/// for objects the depsgraph skips (hide_viewport) and whose matrix_world is stale. Falls
+/// back to the evaluated matrix_world when constraints, non-object parenting or a curve
+/// parent (path follow) take part.
+fn current_world_matrix(engine: &BlenderEngine, name: &str) -> Result<[[f64; 4]; 4], CommandError> {
+    let parent = rna_opt(engine, &format!("{}.parent", rna_key(name)))
+        .and_then(|v| v.as_str().map(str::to_string));
+    let parent_type = rna_opt(engine, &format!("{}.parent_type", rna_key(name)))
+        .and_then(|v| v.as_str().map(str::to_string))
+        .unwrap_or_else(|| "OBJECT".to_string());
+    let constrained = !super::modifier::shim::constraint_names(engine, name)?.is_empty();
+    let curve_parent = parent
+        .as_deref()
+        .is_some_and(|p| super::scene::object_type(engine, p).as_deref() == Some("CURVE"));
+    if constrained || curve_parent || (parent.is_some() && parent_type != "OBJECT") {
+        return object_world_matrix(engine, name);
+    }
+    let basis = basis_matrix(engine, name)?;
+    match parent {
+        None => Ok(basis),
+        Some(parent) => Ok(mat4_mul(
+            mat4_mul(
+                current_world_matrix(engine, &parent)?,
+                object_parent_inverse(engine, name)?,
+            ),
+            basis,
+        )),
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -1402,7 +1486,7 @@ pub fn handle_create(ctx: &mut CommandContext<'_>, params: &Value) -> Result<Val
         engine
             .object_set_parent(&actual, Some(parent))
             .map_err(shim_err)?;
-        let parent_world = object_world_matrix(engine, parent)?;
+        let parent_world = current_world_matrix(engine, parent)?;
         let inverse = invert4(parent_world).ok_or_else(|| {
             CommandError::new(
                 ErrorCode::InvalidState,
@@ -1478,7 +1562,7 @@ pub fn handle_transform(
 
     if let Some(target) = opt_vec3(params, "look_at")? {
         engine.depsgraph_update().map_err(shim_err)?;
-        let world = object_world_matrix(engine, name)?;
+        let world = current_world_matrix(engine, name)?;
         let origin = [world[0][3], world[1][3], world[2][3]];
         let direction = v_sub(target, origin);
         if v_len(direction) < 1e-9 {
@@ -1504,7 +1588,7 @@ pub fn handle_transform(
         let local_q = match parent {
             Some(parent) => {
                 let base = mat4_mul(
-                    object_world_matrix(engine, &parent)?,
+                    current_world_matrix(engine, &parent)?,
                     object_parent_inverse(engine, name)?,
                 );
                 let (_, base_q, _) = decompose(base);
@@ -1540,7 +1624,7 @@ pub fn handle_transform(
     let rotation_euler = super::scene::object_vec3(engine, name, "rotation_euler")?;
     let rotation_mode = rotation_mode(engine, name)?;
     let scale = super::scene::object_vec3(engine, name, "scale")?;
-    let world = object_world_matrix(engine, name)?;
+    let world = current_world_matrix(engine, name)?;
     Ok(json!({
         "name": name,
         "type": kind,
@@ -1558,9 +1642,52 @@ fn matrix_rows(m: [[f64; 4]; 4]) -> Value {
     Value::Array((0..4).map(|r| round_vec3(m[r])).collect())
 }
 
+/// Give `name` its own copy of a mesh other objects share, like the single-user step of
+/// Blender's Apply Transform: deep-duplicate the object, take over the copy's mesh and drop
+/// the temporary object.
+fn make_mesh_single_user(engine: &BlenderEngine, name: &str) -> Result<(), CommandError> {
+    let users = rna_opt(engine, &format!("{}.data.users", rna_key(name)))
+        .and_then(|v| v.as_u64())
+        .unwrap_or(1);
+    if users <= 1 {
+        return Ok(());
+    }
+    let raw = engine
+        .object_op_json(
+            "duplicate",
+            &json!({"name": name, "new_name": "", "linked": false}).to_string(),
+        )
+        .map_err(shim_err)?;
+    let dup: Value = serde_json::from_str(&raw).map_err(|e| {
+        CommandError::new(
+            ErrorCode::InternalError,
+            format!("Invalid duplicate JSON: {e}"),
+        )
+    })?;
+    let dup = dup.get("name").and_then(Value::as_str).unwrap_or("");
+    let mesh = rna_opt(engine, &format!("{}.data.name", rna_key(dup)))
+        .and_then(|v| v.as_str().map(str::to_string));
+    let swapped = match mesh {
+        Some(mesh) => engine
+            .rna_set_any_json(
+                &format!("{}.data", rna_key(name)),
+                &json!({"id_kind": "Mesh", "name": mesh}).to_string(),
+            )
+            .map(|_| ())
+            .map_err(shim_err),
+        None => Err(CommandError::new(
+            ErrorCode::BlenderError,
+            format!("Copying the mesh shared by '{name}' failed"),
+        )),
+    };
+    engine.object_delete(dup, false).map_err(shim_err)?;
+    swapped
+}
+
 /// Bake the local basis matrix into mesh vertices and reset the transform.
 ///
 fn apply_transform_content(engine: &BlenderEngine, name: &str) -> Result<(), CommandError> {
+    make_mesh_single_user(engine, name)?;
     engine
         .object_op_json("apply_transform", &json!({"object": name}).to_string())
         .map_err(shim_err)?;
@@ -1597,7 +1724,7 @@ pub fn handle_set(ctx: &mut CommandContext<'_>, params: &Value) -> Result<Value,
             .and_then(Value::as_bool)
             .unwrap_or(true);
         let world = if keep {
-            Some(object_world_matrix(engine, &current)?)
+            Some(current_world_matrix(engine, &current)?)
         } else {
             None
         };
@@ -1634,7 +1761,7 @@ pub fn handle_set(ctx: &mut CommandContext<'_>, params: &Value) -> Result<Value,
                     .object_set_parent(&current, Some(parent))
                     .map_err(shim_err)?;
                 let inverse = if keep {
-                    let parent_world = object_world_matrix(engine, parent)?;
+                    let parent_world = current_world_matrix(engine, parent)?;
                     invert4(parent_world).ok_or_else(|| {
                         CommandError::new(
                             ErrorCode::InvalidState,
@@ -1760,7 +1887,7 @@ pub fn handle_delete(ctx: &mut CommandContext<'_>, params: &Value) -> Result<Val
             continue;
         };
         if unique.iter().any(|n| n == parent) && !unique.iter().any(|n| n == object) {
-            let world = object_world_matrix(engine, object)?;
+            let world = current_world_matrix(engine, object)?;
             orphaned.push((object.to_string(), world));
         }
     }
@@ -1980,4 +2107,56 @@ pub fn register(reg: &mut HandlerRegistry) {
     reg.register("object.delete", handle_delete);
     reg.register("object.duplicate", handle_duplicate);
     reg.register("object.join", handle_join);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn quat_close(a: [f64; 4], b: [f64; 4]) -> bool {
+        let dot: f64 = (0..4).map(|i| a[i] * b[i]).sum();
+        dot.abs() > 1.0 - 1e-9
+    }
+
+    #[test]
+    fn mat3_to_euler_inverts_euler_to_quat_for_every_order() {
+        let samples = [
+            [0.0, 0.1, 0.1],
+            [0.3, -0.7, 1.2],
+            [-2.0, 0.4, -0.9],
+            [0.5, std::f64::consts::FRAC_PI_2, 0.25],
+            [0.5, -std::f64::consts::FRAC_PI_2, -0.25],
+        ];
+        for order in ["XYZ", "XZY", "YXZ", "YZX", "ZXY", "ZYX"] {
+            for e in samples {
+                // Put the gimbal-lock angle on the middle axis of this order.
+                let mid = order.chars().nth(1).unwrap();
+                let mut e = e;
+                if e[1].abs() == std::f64::consts::FRAC_PI_2 {
+                    let idx = match mid {
+                        'X' => 0,
+                        'Y' => 1,
+                        _ => 2,
+                    };
+                    e.swap(1, idx);
+                }
+                let q = euler_to_quat(e, order);
+                let back = mat3_to_euler(mat3_from_quat(q), order);
+                assert!(
+                    quat_close(q, euler_to_quat(back, order)),
+                    "{order} {e:?} -> {back:?}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn euler_to_quat_xyz_matches_blender_rz_ry_rx() {
+        let e = [0.3, -0.7, 1.2];
+        let m = mat3_mul(
+            rot_axis('Z', e[2]),
+            mat3_mul(rot_axis('Y', e[1]), rot_axis('X', e[0])),
+        );
+        assert!(quat_close(euler_to_quat(e, "XYZ"), quat_from_mat3(m)));
+    }
 }

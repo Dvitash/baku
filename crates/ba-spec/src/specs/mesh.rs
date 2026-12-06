@@ -396,7 +396,7 @@ pub fn specs() -> Vec<CommandSpec> {
                         "type": "boolean",
                         "description": "Smooth-shade every face (default false = flat)."
                     },
-                    "location": vec3("Object location in metres for a newly created object (default [0, 0, 0]).")
+                    "location": vec3("Object location in metres for a newly created object (default [0, 0, 0]). Ignored when replacing an existing mesh's geometry, which keeps the object transform.")
                 },
                 "required": ["vertices"],
                 "additionalProperties": false

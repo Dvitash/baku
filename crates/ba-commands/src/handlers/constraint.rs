@@ -170,7 +170,8 @@ fn constraint_result(eng: &BlenderEngine, object: &str, name: &str) -> Result<Va
         "name": name,
         "type": shim::text(eng, &owner.prop("type"))?,
         "target": shim::opt_text(eng, &owner.prop("target"))?,
-        "subtarget": shim::text(eng, &owner.prop("subtarget"))?,
+        // Target-less types (LIMIT_LOCATION, ...) have no subtarget property.
+        "subtarget": shim::opt_text(eng, &owner.prop("subtarget"))?.unwrap_or_default(),
         "influence": round5(shim::num(eng, &owner.prop("influence"))?),
         "mute": shim::flag(eng, &owner.prop("mute"))?,
         "index": index,

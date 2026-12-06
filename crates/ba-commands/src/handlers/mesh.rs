@@ -454,7 +454,8 @@ pub fn handle_from_data(
         )
     };
 
-    if let Some(location) = location {
+    // 'location' places a newly created object; replacing geometry keeps the transform.
+    if let Some(location) = location.filter(|_| created) {
         engine
             .object_transform(
                 &object_name,

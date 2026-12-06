@@ -2739,7 +2739,7 @@ Create a mesh object, or replace an existing mesh's geometry, from explicit vert
 | --- | --- | --- | --- |
 | `edges` | array<array<integer (min 0)> (items >= 2, items <= 2)> | no | Explicit edges as [a, b] vertex-index pairs. Faces create their own edges, so this is only needed for wire edges. |
 | `faces` | array<array<integer (min 0)> (items >= 3)> | no | Faces as ordered lists of 3+ vertex indices; winding determines the normal. |
-| `location` | array<number> (items >= 3, items <= 3) | no | Object location in metres for a newly created object (default [0, 0, 0]). |
+| `location` | array<number> (items >= 3, items <= 3) | no | Object location in metres for a newly created object (default [0, 0, 0]). Ignored when replacing an existing mesh's geometry, which keeps the object transform. |
 | `name` | string (len >= 1) | no | Object name for a new mesh object (default 'Mesh'); an existing mesh with this name is replaced. |
 | `object` | string (len >= 1) | no | Existing mesh object whose geometry should be replaced. Takes precedence over 'name'. |
 | `smooth` | boolean | no | Smooth-shade every face (default false = flat). |
