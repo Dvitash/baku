@@ -38,6 +38,11 @@
 //!   of the step's scene edits (every permutation is modelled), and an invalid request on one
 //!   client gets its documented error without disturbing the others' calls.
 //!
+//! - The documented drain (job.list's description, actor.rs): a synchronous request sent while
+//!   jobs are queued runs only after all of them. Checked by `SyncProbe` and when a step's
+//!   scene read precedes a poll that finds every job done. Masked known bug
+//!   `sync_request_overtakes_queued_job` (~/work/ba-tear-bugs/mbt-jobs.md BUG-4).
+//!
 //! Nondeterminism: concurrent steps run on real threads and jobs run in real time, so the
 //! interleaving (which serial order happened, whether a cancel finds a job queued or running,
 //! whether a job.wait times out) differs between runs and a replay token may not reproduce a
@@ -72,6 +77,9 @@ const PLANT: &str = "priority_inverted";
 const LIST_DEFAULT_LIMIT: usize = 50;
 /// The limit the observer's job.list asks for (above any trial's job count).
 const LIST_ALL: usize = 1000;
+/// Known bug (~/work/ba-tear-bugs/mbt-jobs.md BUG-4): a synchronous request sent while a job
+/// is queued can run before the job, against the documented drain.
+const BUG_DRAIN: &str = "sync_request_overtakes_queued_job";
 /// job.wait budget for the Drain action and Finish: far above any trial's queued work.
 const DRAIN_WAIT_MS: u64 = 60_000;
 /// job.status polls CancelRunning makes at most before it cancels anyway.
@@ -163,6 +171,10 @@ pub enum Op {
     WaitTimeoutS {
         client: usize,
     },
+    /// The documented drain: while a synchronous request keeps the actor busy, submit a property
+    /// job (job.status: queued), then send a synchronous probe of J0 from another client; the
+    /// probe must run after the job, so it sees the property.
+    SyncProbe,
     /// Submits a selftest, polls job.status until it has done `at` steps, then cancels it.
     CancelRunning {
         client: usize,
@@ -356,6 +368,7 @@ enum Plan {
     Drain,
     WaitTimeoutS(SubmitPlan),
     CancelRunning(SubmitPlan, i64),
+    SyncProbe(SubmitPlan),
     Nothing,
 }
 
@@ -603,7 +616,7 @@ fn execute(c: &mut Client, plan: &Plan) -> Result<Out, Failure> {
             out.replies
                 .push(call(c, "job.status", json!({ "job_id": id }))?);
         }
-        Plan::Drain | Plan::Nothing => {}
+        Plan::Drain | Plan::SyncProbe(_) | Plan::Nothing => {}
     }
     Ok(out)
 }
@@ -1096,7 +1109,7 @@ fn client_of(op: &Op) -> usize {
         | Op::Invalid { client, .. }
         | Op::WaitTimeoutS { client }
         | Op::CancelRunning { client, .. } => *client % CLIENTS,
-        Op::Status { .. } | Op::List { .. } | Op::Drain => 0,
+        Op::Status { .. } | Op::List { .. } | Op::Drain | Op::SyncProbe => 0,
     }
 }
 
@@ -1164,6 +1177,7 @@ impl Jobs {
                 };
                 Plan::CancelRunning(submit(&spec, &Some(json!("critical")), false), *at)
             }
+            Op::SyncProbe => Plan::SyncProbe(submit(&Spec::Prop { value: 1 }, &None, true)),
             Op::Status { job } => match resolve(*job) {
                 Some((job, id)) => Plan::Status { job, id },
                 None => Plan::Nothing,
@@ -1367,6 +1381,7 @@ impl Jobs {
                 self.drain(app, m)?;
                 Ok(json!("drained"))
             }
+            Plan::SyncProbe(s) => self.sync_probe(app, m, s),
             Plan::Nothing => Ok(Value::Null),
         }
     }
@@ -1439,6 +1454,18 @@ impl Jobs {
             }
         }
         let (perm, (id, msg)) = first_err.expect("a candidate");
+        if quiet && id == "M-JOB-2@scene" {
+            // The scene was read before the poll that found every job done. By the documented
+            // drain no job can run after that read, but BUG_DRAIN lets one: read again (now
+            // nothing can run) and if some order matches, the first read was overtaken.
+            let again = read_scene(&mut app.obs)?;
+            if candidates
+                .iter()
+                .any(|(_, sc)| compare_scene(sc, holder.as_ref(), &again).is_ok())
+            {
+                return Err(Failure::known_bug(BUG_DRAIN));
+            }
+        }
         let id = if id.starts_with("M-JOB-2") {
             id
         } else {
@@ -1451,6 +1478,65 @@ impl Jobs {
                 edits.len()
             ),
         ))
+    }
+
+    /// [`Op::SyncProbe`]. A failure needs job.status to show the job queued before the probe
+    /// was sent and the probe not to see its property; the busy request's length only decides
+    /// how often the check has a chance (the probe has to reach the actor while it's busy).
+    fn sync_probe(&self, app: &mut App, m: &mut Model, s: &SubmitPlan) -> Result<Value, Failure> {
+        let mut busy = app.d.client()?;
+        let mut prober = app.d.client()?;
+        let key = s.key.clone().unwrap_or_default();
+        let (i, state, saw) = std::thread::scope(|sc| -> Result<_, Failure> {
+            let h = sc.spawn(move || {
+                busy.call(
+                    "python.exec",
+                    json!({"code": "import time\ntime.sleep(0.3)"}),
+                )
+            });
+            // Give the busy request a head start to reach the actor (timing only affects
+            // whether the check gets a chance, never its verdict).
+            std::thread::sleep(std::time::Duration::from_millis(50));
+            let (cmd, params) = s.request();
+            let r = app.obs.call(&cmd, params)?;
+            let i = self.record_submit(m, s, &r)?;
+            let st = app
+                .obs
+                .call("job.status", json!({ "job_id": m.jobs[i].id }))?
+                .expect_ok("M-JOB-1")?;
+            observe(m, i, &st)?;
+            let state = st["state"].as_str().unwrap_or_default().to_string();
+            let code =
+                format!("import bpy\nresult = {key:?} in bpy.data.objects[{HOLDER:?}].keys()");
+            let pr = prober
+                .call("python.exec", json!({ "code": code }))?
+                .expect_ok("probe")?;
+            h.join()
+                .map_err(|_| fail("round", "the busy client thread panicked"))??
+                .expect_ok("M-JOB-4")?;
+            Ok((i, state, pr["result"].as_bool()))
+        })?;
+        let id = m.jobs[i].id.clone();
+        let r = app
+            .obs
+            .call(
+                "job.wait",
+                json!({ "job_id": id, "timeout_ms": DRAIN_WAIT_MS }),
+            )?
+            .expect_ok("M-JOB-1")?;
+        observe(m, i, &r)?;
+        if saw != Some(true) {
+            if state == "queued" {
+                return Err(Failure::known_bug(BUG_DRAIN));
+            }
+            // Seen running or done before the probe was sent: the probe runs after it.
+            return Err(fail(
+                "M-JOB-2@scene",
+                format!("{id} was {state} before a synchronous probe that didn't see {key}"),
+            ));
+        }
+        m.dirty = true;
+        Ok(json!({ "state_before_probe": state }))
     }
 
     /// One unfiltered job.list on the observer; true when every job is terminal.
@@ -1713,6 +1799,11 @@ impl AppTest for Jobs {
             )
             .weight(6),
         ];
+        // SyncProbe hits a known bug nearly every time (the trial stops masked): offer it in one
+        // trial of 4 (by seed) so the others explore the rest.
+        if ctx.seed.is_multiple_of(4) {
+            out.push(Choice::exact(Op::SyncProbe));
+        }
         // Each one queues 2 s of selftest: keep it rare.
         out.push(
             Choice::generated(
@@ -1801,7 +1892,7 @@ impl AppTest for Jobs {
         let mut idx: Vec<usize> = (0..plans.len()).collect();
         idx.sort_by_key(|&i| match plans[i] {
             Plan::Submit(_) | Plan::WaitTimeoutS(_) | Plan::CancelRunning(..) => 0,
-            Plan::Drain => 2,
+            Plan::Drain | Plan::SyncProbe(_) => 2,
             _ => 1,
         });
         let mut replies = vec![Value::Null; plans.len()];
@@ -1810,7 +1901,7 @@ impl AppTest for Jobs {
         for &i in &idx {
             let out = outs[i].take().expect("one reply set per action");
             match &plans[i] {
-                Plan::Drain => continue,
+                Plan::Drain | Plan::SyncProbe(_) => continue,
                 Plan::Edit(e) => edits.push((e.clone(), out.replies[0].clone())),
                 _ => {}
             }
@@ -1821,7 +1912,7 @@ impl AppTest for Jobs {
             self.apply_edits(app, &edits, ctx)?;
         }
         for &i in &idx {
-            if matches!(plans[i], Plan::Drain) {
+            if matches!(plans[i], Plan::Drain | Plan::SyncProbe(_)) {
                 replies[i] = self.apply(app, &plans[i], Out::default(), false, ctx)?;
             }
         }
