@@ -4,7 +4,7 @@
 //! `obj.id_properties_ui()`; `rig.drive` must reject non-simple expressions with
 //! `DriverUnsafe` unless `allow_python_expr: true`; `rig.undrive` is idempotent.
 
-use crate::schema::{CommandExample, CommandSpec};
+use crate::schema::{CommandExample, CommandPlane, CommandSpec};
 use serde_json::{Value, json};
 
 /// Property subtypes accepted by `IDPropertyUIManager.update(subtype=...)` in Blender 5.x.
@@ -254,6 +254,7 @@ pub fn specs() -> Vec<CommandSpec> {
             ],
             mutating: true,
             returns_image: false,
+            plane: CommandPlane::Scene,
         },
         CommandSpec {
             name: "rig.drive".into(),
@@ -355,6 +356,7 @@ pub fn specs() -> Vec<CommandSpec> {
             ],
             mutating: true,
             returns_image: false,
+            plane: CommandPlane::Scene,
         },
         CommandSpec {
             name: "rig.undrive".into(),
@@ -426,6 +428,7 @@ pub fn specs() -> Vec<CommandSpec> {
             ],
             mutating: true,
             returns_image: false,
+            plane: CommandPlane::Scene,
         },
     ]
 }

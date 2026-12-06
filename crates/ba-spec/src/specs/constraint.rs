@@ -1,4 +1,4 @@
-use crate::schema::{CommandExample, CommandSpec};
+use crate::schema::{CommandExample, CommandPlane, CommandSpec};
 use serde_json::{Map, Value, json};
 
 fn evaluated_schema() -> Value {
@@ -150,7 +150,8 @@ pub fn specs() -> Vec<CommandSpec> {
                 note: "Aim the rig at the hero's head with a full-strength Track To constraint".into()
             }],
             mutating: true,
-            returns_image: false
+            returns_image: false,
+            plane: CommandPlane::Scene
         },
         CommandSpec {
             name: "constraint.set".into(),
@@ -194,7 +195,8 @@ pub fn specs() -> Vec<CommandSpec> {
                 note: "Retarget the constraint and soften it to 50% influence".into()
             }],
             mutating: true,
-            returns_image: false
+            returns_image: false,
+            plane: CommandPlane::Scene
         },
         CommandSpec {
             name: "constraint.remove".into(),
@@ -239,7 +241,8 @@ pub fn specs() -> Vec<CommandSpec> {
                 note: "Remove the aiming constraint".into()
             }],
             mutating: true,
-            returns_image: false
+            returns_image: false,
+            plane: CommandPlane::Scene
         }
     ]
 }

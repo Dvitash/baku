@@ -17,7 +17,7 @@
 //!   spinning up Vulkan.
 
 use crate::{CommandContext, HandlerRegistry};
-use ba_protocol::{CommandError, ErrorCode};
+use ba_protocol::{BaConfig, CommandError, ErrorCode};
 use blender_sys::BlenderEngine;
 use serde_json::{Value, json};
 use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU64, Ordering};
@@ -252,10 +252,9 @@ pub fn run_prewarm(engine: &BlenderEngine, params: &Value) -> Result<Value, Comm
     }
 }
 
-fn cache_location(ctx: &CommandContext<'_>) -> (Option<String>, Option<String>) {
+fn cache_location(config: &BaConfig) -> (Option<String>, Option<String>) {
     let xdg = std::env::var("XDG_CACHE_HOME").ok();
-    let configured = ctx
-        .config
+    let configured = config
         .cache_dir
         .as_ref()
         .map(|p| p.to_string_lossy().into_owned());
@@ -267,25 +266,31 @@ fn cache_location(ctx: &CommandContext<'_>) -> (Option<String>, Option<String>) 
 }
 
 fn handle_status(ctx: &mut CommandContext<'_>, _params: &Value) -> Result<Value, CommandError> {
+    Ok(status_result(ctx.config, &ctx.state.session_id))
+}
+
+/// pool.status's result. The daemon also calls it off the actor (control plane),
+/// so it must not touch Blender.
+pub fn status_result(config: &BaConfig, session_id: &str) -> Value {
     let index = worker_index();
-    let (cache_dir, xdg) = cache_location(ctx);
-    Ok(json!({
-        "pool_size": ctx.config.pool_size,
-        "session_id": ctx.state.session_id,
+    let (cache_dir, xdg) = cache_location(config);
+    json!({
+        "pool_size": config.pool_size,
+        "session_id": session_id,
         "worker_index": match index { Some(i) => json!(i), None => Value::Null },
         "role": if index.is_some() { "worker" } else { "primary" },
         "gpu": gpu_enabled(),
-        "prewarm_shaders": ctx.config.prewarm_shaders,
+        "prewarm_shaders": config.prewarm_shaders,
         "prewarmed": is_prewarmed(),
         "prewarm_frames": PREWARM_FRAMES.load(Ordering::Relaxed),
         "last_prewarm_ms": PREWARM_MS.load(Ordering::Relaxed),
         "cache_dir": cache_dir,
         "xdg_cache_home": xdg,
-        "idle_shutdown_secs": ctx.config.idle_shutdown_secs,
-        "default_engine": ctx.config.default_engine,
-        "cycles_device": ctx.config.cycles_device,
+        "idle_shutdown_secs": config.idle_shutdown_secs,
+        "default_engine": config.default_engine,
+        "cycles_device": config.cycles_device,
         "note": "Warm worker processes are spawned, scaled and health-checked by the ba-supervisor WorkerPool; each daemon reports its own slot, GPU state, shader cache and prewarm state.",
-    }))
+    })
 }
 
 fn handle_scale(ctx: &mut CommandContext<'_>, params: &Value) -> Result<Value, CommandError> {

@@ -4,7 +4,7 @@
 //! cached call must not rebuild it (index_build_ms = 0, index_cached = true). Matches are
 //! ranked exact id > id prefix > name prefix > substring > description.
 
-use crate::schema::{CommandExample, CommandSpec};
+use crate::schema::{CommandExample, CommandPlane, CommandSpec};
 use serde_json::{Value, json};
 
 /// Kinds returned by the oracle. "struct" covers plain bpy.types RNA structs.
@@ -186,6 +186,7 @@ pub fn specs() -> Vec<CommandSpec> {
             ],
             mutating: false,
             returns_image: false,
+            plane: CommandPlane::Scene,
         },
         CommandSpec {
             name: "schema.describe".into(),
@@ -248,6 +249,7 @@ pub fn specs() -> Vec<CommandSpec> {
             ],
             mutating: false,
             returns_image: false,
+            plane: CommandPlane::Scene,
         },
     ]
 }

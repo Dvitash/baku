@@ -1,4 +1,4 @@
-use crate::schema::{CommandExample, CommandSpec};
+use crate::schema::{CommandExample, CommandPlane, CommandSpec};
 use serde_json::{Value, json};
 
 /// Object kinds accepted by object.create.
@@ -392,7 +392,8 @@ pub fn specs() -> Vec<CommandSpec> {
                 }
             ],
             mutating: true,
-            returns_image: false
+            returns_image: false,
+            plane: CommandPlane::Scene
         },
         CommandSpec {
             name: "object.transform".into(),
@@ -493,7 +494,8 @@ pub fn specs() -> Vec<CommandSpec> {
                 }
             ],
             mutating: true,
-            returns_image: false
+            returns_image: false,
+            plane: CommandPlane::Scene
         },
         CommandSpec {
             name: "object.set".into(),
@@ -572,7 +574,8 @@ pub fn specs() -> Vec<CommandSpec> {
                 }
             ],
             mutating: true,
-            returns_image: false
+            returns_image: false,
+            plane: CommandPlane::Scene
         },
         CommandSpec {
             name: "object.delete".into(),
@@ -632,7 +635,8 @@ pub fn specs() -> Vec<CommandSpec> {
                 }
             ],
             mutating: true,
-            returns_image: false
+            returns_image: false,
+            plane: CommandPlane::Scene
         },
         CommandSpec {
             name: "object.duplicate".into(),
@@ -699,7 +703,8 @@ pub fn specs() -> Vec<CommandSpec> {
                 }
             ],
             mutating: true,
-            returns_image: false
+            returns_image: false,
+            plane: CommandPlane::Scene
         },
         CommandSpec {
             name: "object.join".into(),
@@ -768,7 +773,8 @@ pub fn specs() -> Vec<CommandSpec> {
                 }
             ],
             mutating: true,
-            returns_image: false
+            returns_image: false,
+            plane: CommandPlane::Scene
         }
     ]
 }

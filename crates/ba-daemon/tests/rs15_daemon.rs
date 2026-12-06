@@ -654,8 +654,9 @@ fn client_scenario(socket: &Path, config_path: &Path) {
     );
     assert_eq!(reset["objects"], 0);
     let info = ok(keeper.call("session.info", json!({})), "session.info");
-    // session.info reports the count before its own increment: ping + reset.
-    assert!(info["command_count"].as_u64().unwrap() >= 2);
+    // session.info reports the count before its own increment: reset (pings are
+    // control plane and answered off the actor, so they are not counted).
+    assert!(info["command_count"].as_u64().unwrap() >= 1);
     assert!(
         info["registered_commands"].as_u64().unwrap() >= 10,
         "session handlers + config/job/pool handlers must be registered"

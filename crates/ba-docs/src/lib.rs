@@ -8,7 +8,7 @@
 //! diffed: specs are grouped by category (sorted), commands are sorted by name,
 //! schema properties are sorted, and no timestamps or host paths are embedded.
 
-use ba_spec::{CommandSpec, SpecRegistry};
+use ba_spec::{CommandPlane, CommandSpec, SpecRegistry};
 use serde_json::Value;
 use std::collections::BTreeMap;
 use std::fs;
@@ -170,10 +170,11 @@ pub fn render_command_section(spec: &CommandSpec) -> String {
         inline(&spec.side_effects)
     ));
     out.push_str(&format!(
-        "**Cost:** {}  \n**Mutating:** {}  \n**Returns image:** {}\n\n",
+        "**Cost:** {}  \n**Mutating:** {}  \n**Returns image:** {}  \n**Plane:** {}\n\n",
         inline(&spec.cost_hint),
         yes_no(spec.mutating),
         yes_no(spec.returns_image),
+        plane_label(spec.plane),
     ));
 
     out.push_str("#### Parameters\n\n");
@@ -535,4 +536,11 @@ fn plural<'a>(n: usize, one: &'a str, many: &'a str) -> &'a str {
 
 fn yes_no(v: bool) -> &'static str {
     if v { "yes" } else { "no" }
+}
+
+fn plane_label(plane: CommandPlane) -> &'static str {
+    match plane {
+        CommandPlane::Scene => "scene (runs after the jobs queued before it)",
+        CommandPlane::Control => "control (answered while jobs run)",
+    }
 }

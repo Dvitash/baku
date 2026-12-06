@@ -4,11 +4,13 @@
 //! initialises it on its main thread and this loop is the only caller of command
 //! handlers. Client threads deliver `ActorMsg::Dispatch` and wait for a reply.
 //!
-//! Jobs: between synchronous requests the actor drains the queue, running each
-//! queued job (highest priority first) to completion with a `JobScope` installed.
-//! The scope fans progress events out to `job.wait` subscribers and lets cancel
-//! requests interrupt a render. A synchronous request that arrives while jobs are
-//! queued is only served after the queue is empty.
+//! Jobs: the actor drains the queue, running each queued job (highest priority
+//! first) to completion with a `JobScope` installed. The scope fans progress events
+//! out to `job.wait` subscribers and lets cancel requests interrupt a render.
+//! Before each synchronous (scene-plane) request the queue is drained, so the
+//! request runs after every job queued before it, even when that job's `Wake` is
+//! still behind it in the channel. Control-plane commands never get here; the
+//! connection threads answer them (see `server.rs`).
 //!
 //! Idle: with no client connections and no jobs, after `idle_shutdown_secs` the loop
 //! returns, the engine is dropped (`ba_shutdown`) and VRAM is released; the socket
@@ -212,10 +214,31 @@ impl Actor {
     }
 }
 
-fn handle_msg(actor: &mut Actor, msg: ActorMsg) {
+fn stopping(actor: &Actor, shared: &Shared) -> bool {
+    actor.state.shutdown_requested
+        || shared.stop_requested.load(Ordering::SeqCst)
+        || shared.shutdown.load(Ordering::SeqCst)
+}
+
+/// Run queued jobs back to back until the queue is empty or shutdown is requested.
+fn drain_jobs(actor: &mut Actor, shared: &Shared) {
+    while !stopping(actor, shared) {
+        let Some(job) = actor.queue.take_next() else {
+            break;
+        };
+        actor.run_job(job);
+        shared.publish_config(&actor.config);
+    }
+}
+
+fn handle_msg(actor: &mut Actor, shared: &Shared, msg: ActorMsg) {
     match msg {
         ActorMsg::Dispatch { req, reply } => {
+            // Jobs queued before this request was accepted run first (documented order),
+            // even when their Wake is still behind other messages in the channel.
+            drain_jobs(actor, shared);
             let resp = actor.dispatch(&req);
+            shared.publish_config(&actor.config);
             let _ = reply.send(resp);
         }
         ActorMsg::Wake => {}
@@ -264,33 +287,29 @@ pub(crate) fn run(
         opts.pool_index,
         status.path.display()
     ));
+    shared.publish_config(&actor.config);
     if opts.prewarm_on_start && opts.gpu {
         actor.submit_startup_prewarm();
     }
 
     let reason: &str = loop {
         match rx.recv_timeout(Duration::from_millis(200)) {
-            Ok(msg) => handle_msg(&mut actor, msg),
+            Ok(msg) => handle_msg(&mut actor, &shared, msg),
             Err(RecvTimeoutError::Timeout) => {}
             Err(RecvTimeoutError::Disconnected) => break "all clients closed",
         }
         while let Ok(msg) = rx.try_recv() {
-            handle_msg(&mut actor, msg);
+            handle_msg(&mut actor, &shared, msg);
         }
-        if actor.state.shutdown_requested {
+        if actor.state.shutdown_requested || shared.stop_requested.load(Ordering::SeqCst) {
             break "session.shutdown";
         }
         if shared.shutdown.load(Ordering::SeqCst) {
             break "server shutdown";
         }
 
-        while let Some(job) = actor.queue.take_next() {
-            actor.run_job(job);
-            if actor.state.shutdown_requested || shared.shutdown.load(Ordering::SeqCst) {
-                break;
-            }
-        }
-        if actor.state.shutdown_requested {
+        drain_jobs(&mut actor, &shared);
+        if actor.state.shutdown_requested || shared.stop_requested.load(Ordering::SeqCst) {
             break "session.shutdown";
         }
         if actor.should_idle_shutdown(&shared) {

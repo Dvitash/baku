@@ -6,5 +6,5 @@ pub mod specs;
 pub mod validator;
 
 pub use registry::SpecRegistry;
-pub use schema::{CommandExample, CommandSpec};
+pub use schema::{CommandExample, CommandPlane, CommandSpec};
 pub use validator::validate_params;

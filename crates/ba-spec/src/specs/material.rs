@@ -1,4 +1,4 @@
-use crate::schema::{CommandExample, CommandSpec};
+use crate::schema::{CommandExample, CommandPlane, CommandSpec};
 use serde_json::{Value, json};
 
 fn color_schema(description: &str) -> Value {
@@ -160,7 +160,8 @@ pub fn specs() -> Vec<CommandSpec> {
                 }
             ],
             mutating: true,
-            returns_image: false
+            returns_image: false,
+            plane: CommandPlane::Scene
         },
         CommandSpec {
             name: "material.assign".into(),
@@ -230,7 +231,8 @@ pub fn specs() -> Vec<CommandSpec> {
                 }
             ],
             mutating: true,
-            returns_image: false
+            returns_image: false,
+            plane: CommandPlane::Scene
         },
         CommandSpec {
             name: "material.list".into(),
@@ -289,7 +291,8 @@ pub fn specs() -> Vec<CommandSpec> {
                 note: "List all materials in the file".into()
             }],
             mutating: false,
-            returns_image: false
+            returns_image: false,
+            plane: CommandPlane::Scene
         }
     ]
 }

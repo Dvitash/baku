@@ -191,7 +191,11 @@ pub fn serve_session_with(opts: ServerOptions) -> Result<(), String> {
     println!("READY {}", socket_path.display());
 
     let queue = Arc::new(JobQueue::new(opts.max_jobs_retained));
-    let shared = Arc::new(Shared::new(opts.session_id.clone(), queue.clone()));
+    let shared = Arc::new(Shared::new(
+        opts.session_id.clone(),
+        queue.clone(),
+        engine.version(),
+    ));
     ba_commands::handlers::jobs::install_backend(Arc::new(DaemonBackend::new(queue)));
 
     let (tx, rx) = mpsc::channel::<ActorMsg>();

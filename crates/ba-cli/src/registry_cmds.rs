@@ -401,9 +401,10 @@ fn describe_text(spec: &CommandSpec) -> String {
     text.push_str(&format!("Side effects: {}\n", spec.side_effects));
     text.push_str(&format!("Cost: {}\n", spec.cost_hint));
     text.push_str(&format!(
-        "Mutating: {}   Returns image: {}\n\n",
+        "Mutating: {}   Returns image: {}   Plane: {}\n\n",
         if spec.mutating { "yes" } else { "no" },
-        if spec.returns_image { "yes" } else { "no" }
+        if spec.returns_image { "yes" } else { "no" },
+        spec.plane.as_str()
     ));
 
     text.push_str("Parameters:\n");

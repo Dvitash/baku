@@ -1,4 +1,4 @@
-use crate::schema::{CommandExample, CommandSpec};
+use crate::schema::{CommandExample, CommandPlane, CommandSpec};
 use serde_json::{Value, json};
 
 fn object_schema() -> Value {
@@ -127,7 +127,8 @@ pub fn specs() -> Vec<CommandSpec> {
                 }
             ],
             mutating: true,
-            returns_image: false
+            returns_image: false,
+            plane: CommandPlane::Scene
         },
         CommandSpec {
             name: "modifier.set".into(),
@@ -190,7 +191,8 @@ pub fn specs() -> Vec<CommandSpec> {
                 }
             ],
             mutating: true,
-            returns_image: false
+            returns_image: false,
+            plane: CommandPlane::Scene
         },
         CommandSpec {
             name: "modifier.remove".into(),
@@ -236,7 +238,8 @@ pub fn specs() -> Vec<CommandSpec> {
                 note: "Remove the bevel modifier".into()
             }],
             mutating: true,
-            returns_image: false
+            returns_image: false,
+            plane: CommandPlane::Scene
         },
         CommandSpec {
             name: "modifier.apply".into(),
@@ -304,7 +307,8 @@ pub fn specs() -> Vec<CommandSpec> {
                 }
             ],
             mutating: true,
-            returns_image: false
+            returns_image: false,
+            plane: CommandPlane::Scene
         }
     ]
 }

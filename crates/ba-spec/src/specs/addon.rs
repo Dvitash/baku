@@ -5,7 +5,7 @@
 //! file path or by extension package id; enable/disable are idempotent and must not fail
 //! when the requested state already holds.
 
-use crate::schema::{CommandExample, CommandSpec};
+use crate::schema::{CommandExample, CommandPlane, CommandSpec};
 use serde_json::{Value, json};
 
 fn warnings_schema() -> Value {
@@ -73,6 +73,7 @@ pub fn specs() -> Vec<CommandSpec> {
             ],
             mutating: false,
             returns_image: false,
+            plane: CommandPlane::Scene,
         },
         CommandSpec {
             name: "addon.enable".into(),
@@ -123,6 +124,7 @@ pub fn specs() -> Vec<CommandSpec> {
             ],
             mutating: true,
             returns_image: false,
+            plane: CommandPlane::Scene,
         },
         CommandSpec {
             name: "addon.disable".into(),
@@ -168,6 +170,7 @@ pub fn specs() -> Vec<CommandSpec> {
             ],
             mutating: true,
             returns_image: false,
+            plane: CommandPlane::Scene,
         },
         CommandSpec {
             name: "addon.install".into(),
@@ -238,6 +241,7 @@ pub fn specs() -> Vec<CommandSpec> {
             ],
             mutating: true,
             returns_image: false,
+            plane: CommandPlane::Scene,
         },
     ]
 }

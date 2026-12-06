@@ -1,4 +1,4 @@
-use crate::schema::{CommandExample, CommandSpec};
+use crate::schema::{CommandExample, CommandPlane, CommandSpec};
 use serde_json::{Value, json};
 
 fn snapshot_meta_schema() -> Value {
@@ -69,6 +69,7 @@ pub fn specs() -> Vec<CommandSpec> {
             ],
             mutating: true,
             returns_image: false,
+            plane: CommandPlane::Scene,
         },
         CommandSpec {
             name: "snapshot.restore".into(),
@@ -103,6 +104,7 @@ pub fn specs() -> Vec<CommandSpec> {
             ],
             mutating: true,
             returns_image: false,
+            plane: CommandPlane::Scene,
         },
         CommandSpec {
             name: "snapshot.list".into(),
@@ -130,6 +132,7 @@ pub fn specs() -> Vec<CommandSpec> {
             examples: vec![CommandExample { params: json!({}), note: "Inspect undo history and branch heads.".into() }],
             mutating: false,
             returns_image: false,
+            plane: CommandPlane::Scene,
         },
         CommandSpec {
             name: "snapshot.branch".into(),
@@ -170,6 +173,7 @@ pub fn specs() -> Vec<CommandSpec> {
             ],
             mutating: true,
             returns_image: false,
+            plane: CommandPlane::Scene,
         },
         CommandSpec {
             name: "snapshot.diff".into(),
@@ -211,6 +215,7 @@ pub fn specs() -> Vec<CommandSpec> {
             ],
             mutating: false,
             returns_image: false,
+            plane: CommandPlane::Scene,
         },
     ]
 }

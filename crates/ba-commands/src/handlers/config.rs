@@ -438,11 +438,17 @@ fn persist_outcome(
 }
 
 fn handle_get(ctx: &mut CommandContext<'_>, _params: &Value) -> Result<Value, CommandError> {
+    Ok(get_result(ctx.config))
+}
+
+/// config.get's result for the session's in-memory config. The daemon also calls it
+/// off the actor (control plane), so it must not touch Blender.
+pub fn get_result(config: &BaConfig) -> Value {
     let (file_cfg, status) = load_config();
-    Ok(json!({
-        "config": ctx.config,
+    json!({
+        "config": config,
         "defaults": BaConfig::default(),
-        "effective": ctx.config,
+        "effective": config,
         "path": status.path,
         "exists": status.exists,
         "parse_error": status.parse_error,
@@ -450,7 +456,7 @@ fn handle_get(ctx: &mut CommandContext<'_>, _params: &Value) -> Result<Value, Co
         "file_config": if status.exists { json!(file_cfg) } else { Value::Null },
         "keys": KEYS,
         "hint": "Change values with config.set; idle_shutdown_secs = 0 disables idle shutdown.",
-    }))
+    })
 }
 
 fn handle_set(ctx: &mut CommandContext<'_>, params: &Value) -> Result<Value, CommandError> {

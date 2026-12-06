@@ -128,7 +128,8 @@ Disable an enabled add-on or extension by module id.
 
 **Cost:** ~1-20 ms  
 **Mutating:** yes  
-**Returns image:** no
+**Returns image:** no  
+**Plane:** scene (runs after the jobs queued before it)
 
 #### Parameters
 
@@ -169,7 +170,8 @@ Enable an installed add-on or extension by module id.
 
 **Cost:** ~1-50 ms depending on the add-on's registration work  
 **Mutating:** yes  
-**Returns image:** no
+**Returns image:** no  
+**Plane:** scene (runs after the jobs queued before it)
 
 #### Parameters
 
@@ -220,7 +222,8 @@ Install an add-on/extension from a file, or an extension package from a reposito
 
 **Cost:** ~10 ms for a small local .py; seconds for a downloaded extension bundle  
 **Mutating:** yes  
-**Returns image:** no
+**Returns image:** no  
+**Plane:** scene (runs after the jobs queued before it)
 
 #### Parameters
 
@@ -279,7 +282,8 @@ List installed Blender add-ons and extensions with enabled state and source.
 
 **Cost:** < 5 ms  
 **Mutating:** no  
-**Returns image:** no
+**Returns image:** no  
+**Plane:** scene (runs after the jobs queued before it)
 
 #### Parameters
 
@@ -332,7 +336,8 @@ Add, list or clear F-curve modifiers on an object's animated channels.
 
 **Cost:** < 1 ms  
 **Mutating:** yes  
-**Returns image:** no
+**Returns image:** no  
+**Plane:** scene (runs after the jobs queued before it)
 
 #### Parameters
 
@@ -415,7 +420,8 @@ Insert keyframes on one or many objects, with layered actions and optional stepp
 
 **Cost:** < 1 ms per object for a handful of keys  
 **Mutating:** yes  
-**Returns image:** no
+**Returns image:** no  
+**Plane:** scene (runs after the jobs queued before it)
 
 #### Parameters
 
@@ -579,7 +585,8 @@ Evaluate the scene at a frame and return world pose, bounds and custom propertie
 
 **Cost:** ~0.5-1 ms for a full 122-object scene  
 **Mutating:** no  
-**Returns image:** no
+**Returns image:** no  
+**Plane:** scene (runs after the jobs queued before it)
 
 #### Parameters
 
@@ -638,7 +645,8 @@ Export scene objects to glTF/GLB, USD, Alembic, OBJ, STL, FBX or a .blend copy.
 
 **Cost:** ~10 ms for small meshes to seconds for multi-million-poly scenes  
 **Mutating:** no  
-**Returns image:** no
+**Returns image:** no  
+**Plane:** scene (runs after the jobs queued before it)
 
 #### Parameters
 
@@ -701,7 +709,8 @@ Import glTF/GLB, USD, Alembic, OBJ, STL, FBX or .blend data into the current sce
 
 **Cost:** ~10-500 ms depending on file size and format; large USD/Alembic files can take seconds  
 **Mutating:** yes  
-**Returns image:** no
+**Returns image:** no  
+**Plane:** scene (runs after the jobs queued before it)
 
 #### Parameters
 
@@ -764,7 +773,8 @@ Free baked simulation caches for objects, or for the whole scene.
 
 **Cost:** < 1 ms per object plus filesystem deletion time  
 **Mutating:** yes  
-**Returns image:** no
+**Returns image:** no  
+**Plane:** scene (runs after the jobs queued before it)
 
 #### Parameters
 
@@ -819,7 +829,8 @@ Bake physics or geometry-nodes simulations for a frame range into the point cach
 
 **Cost:** Rigid body: ~10-100 ms per 100 frames for simple scenes; cloth/fluid/particles/geonoes can take seconds to minutes per object and scale with frame count, step and substeps  
 **Mutating:** yes  
-**Returns image:** no
+**Returns image:** no  
+**Plane:** scene (runs after the jobs queued before it)
 
 #### Parameters
 
@@ -901,7 +912,8 @@ Create or update a camera object and its lens, clipping, shift and depth-of-fiel
 
 **Cost:** ~0.1-0.5 ms; value-independent and allocation-light.  
 **Mutating:** yes  
-**Returns image:** no
+**Returns image:** no  
+**Plane:** scene (runs after the jobs queued before it)
 
 #### Parameters
 
@@ -1002,7 +1014,8 @@ Apply a declarative compositor node graph (replace or patch) to the scene.
 
 **Cost:** < 1 ms to build; compositing itself runs at render time and adds per-frame cost  
 **Mutating:** yes  
-**Returns image:** no
+**Returns image:** no  
+**Plane:** scene (runs after the jobs queued before it)
 
 #### Parameters
 
@@ -1142,7 +1155,8 @@ Enable or disable the scene compositor and ensure its node tree exists.
 
 **Cost:** < 1 ms  
 **Mutating:** yes  
-**Returns image:** no
+**Returns image:** no  
+**Plane:** scene (runs after the jobs queued before it)
 
 #### Parameters
 
@@ -1206,7 +1220,8 @@ Return the effective daemon configuration and the built-in defaults.
 
 **Cost:** < 1 ms.  
 **Mutating:** no  
-**Returns image:** no
+**Returns image:** no  
+**Plane:** control (answered while jobs run)
 
 #### Parameters
 
@@ -1266,7 +1281,8 @@ Reset selected configuration keys (or all keys) to built-in defaults.
 
 **Cost:** < 1 ms to apply; ~1-5 ms to persist the config file.  
 **Mutating:** yes  
-**Returns image:** no
+**Returns image:** no  
+**Plane:** scene (runs after the jobs queued before it)
 
 #### Parameters
 
@@ -1328,7 +1344,8 @@ Update one or more configuration values and persist them for future daemons.
 
 **Cost:** < 1 ms to apply; persisting the JSON file adds ~1-5 ms. Supervisor-triggered worker changes can take 150-700 ms per worker.  
 **Mutating:** yes  
-**Returns image:** no
+**Returns image:** no  
+**Plane:** scene (runs after the jobs queued before it)
 
 #### Parameters
 
@@ -1426,7 +1443,8 @@ Add an object constraint and optionally point it at a target.
 
 **Cost:** ~0.1-0.5 ms plus one depsgraph evaluation; cost grows with scene depth and constraint count.  
 **Mutating:** yes  
-**Returns image:** no
+**Returns image:** no  
+**Plane:** scene (runs after the jobs queued before it)
 
 #### Parameters
 
@@ -1490,7 +1508,8 @@ Remove a named constraint from an object's constraint stack.
 
 **Cost:** < 0.1 ms plus one depsgraph evaluation.  
 **Mutating:** yes  
-**Returns image:** no
+**Returns image:** no  
+**Plane:** scene (runs after the jobs queued before it)
 
 #### Parameters
 
@@ -1532,7 +1551,8 @@ Update an existing constraint's target, influence, mute or type-specific propert
 
 **Cost:** ~0.1-0.5 ms plus one depsgraph evaluation.  
 **Mutating:** yes  
-**Returns image:** no
+**Returns image:** no  
+**Plane:** scene (runs after the jobs queued before it)
 
 #### Parameters
 
@@ -1594,7 +1614,8 @@ Invoke a Blender operator with a pre-flight poll check and optional context over
 
 **Cost:** < 1 ms for simple operators; mesh/boolean operators scale with data size  
 **Mutating:** yes  
-**Returns image:** no
+**Returns image:** no  
+**Plane:** scene (runs after the jobs queued before it)
 
 #### Parameters
 
@@ -1660,7 +1681,8 @@ Read any Blender RNA value through a safe dot/bracket path.
 
 **Cost:** < 0.2 ms  
 **Mutating:** no  
-**Returns image:** no
+**Returns image:** no  
+**Plane:** scene (runs after the jobs queued before it)
 
 #### Parameters
 
@@ -1721,7 +1743,8 @@ Set any writable Blender RNA property by path, with validation.
 
 **Cost:** < 0.2 ms  
 **Mutating:** yes  
-**Returns image:** no
+**Returns image:** no  
+**Plane:** scene (runs after the jobs queued before it)
 
 #### Parameters
 
@@ -1790,7 +1813,8 @@ Create or update a Geometry Nodes modifier and its node tree.
 
 **Cost:** ~0.5-5 ms to build the graph; the next depsgraph evaluation can be much heavier for scatter/simulation nodes.  
 **Mutating:** yes  
-**Returns image:** no
+**Returns image:** no  
+**Plane:** scene (runs after the jobs queued before it)
 
 #### Parameters
 
@@ -1951,7 +1975,8 @@ Inspect a Geometry Nodes modifier, its interface, nodes, links and evaluated geo
 
 **Cost:** ~0.2-1 ms with evaluate=false; ~0.5-5 ms with evaluate=true on moderate meshes, more for heavy graphs.  
 **Mutating:** no  
-**Returns image:** no
+**Returns image:** no  
+**Plane:** scene (runs after the jobs queued before it)
 
 #### Parameters
 
@@ -2049,7 +2074,8 @@ Request cooperative cancellation of a queued or running job.
 
 **Cost:** < 1 ms to request; a running render stops within roughly one frame (~0.3-1.1 s) after the request.  
 **Mutating:** yes  
-**Returns image:** no
+**Returns image:** no  
+**Plane:** control (answered while jobs run)
 
 #### Parameters
 
@@ -2080,7 +2106,7 @@ Request cooperative cancellation of a queued or running job.
 
 List background jobs with status, progress, priority, and timing.
 
-**Description:** Returns the daemon's job queue newest-submitted first: each job's id, command name and kind, state (queued/running/succeeded/failed/cancelled), priority (higher runs first: critical 20, high 10, normal 5, low 0; ties FIFO), created/started/finished times, 0..1 progress, frame counters and stage label. Optional status filtering and a result limit keep lists small. Long renders, bakes, contact sheets and scripts run as jobs so the daemon keeps serving other clients while they run. Between synchronous requests the actor drains the queue: every queued job (including one submitted while it is working) runs back to back, so a synchronous command sent while jobs are queued only runs after all of them finish.
+**Description:** Returns the daemon's job queue newest-submitted first: each job's id, command name and kind, state (queued/running/succeeded/failed/cancelled), priority (higher runs first: critical 20, high 10, normal 5, low 0; ties FIFO), created/started/finished times, 0..1 progress, frame counters and stage label. Optional status filtering and a result limit keep lists small. Long renders, bakes, contact sheets and scripts run as jobs so the daemon keeps serving other clients while they run. Ordering: a synchronous scene-plane command (anything that reads or writes Blender or scene state) runs only after every job queued before it, so a read sent after a background write sees that write. Control-plane commands (job.list/status/wait/cancel, session.ping, session.shutdown, config.get, pool.status) are answered at once, even while a job runs or others are queued. `ba describe <cmd>` shows each command's plane.
 
 **When to use:** Use to discover job ids, check what is queued or running before submitting more work, or see why a previous job ended. Use job.status for one job including its result/error; job.wait to block until it finishes; job.cancel to stop it. Use pool.status for warm worker health rather than job state.
 
@@ -2088,7 +2114,8 @@ List background jobs with status, progress, priority, and timing.
 
 **Cost:** < 1 ms (in-memory queue snapshot).  
 **Mutating:** no  
-**Returns image:** no
+**Returns image:** no  
+**Plane:** control (answered while jobs run)
 
 #### Parameters
 
@@ -2173,7 +2200,8 @@ Return one job's full record, including its result or error.
 
 **Cost:** < 1 ms.  
 **Mutating:** no  
-**Returns image:** no
+**Returns image:** no  
+**Plane:** control (answered while jobs run)
 
 #### Parameters
 
@@ -2233,7 +2261,8 @@ Block until a job reaches a terminal state or the timeout expires.
 
 **Cost:** Does not consume CPU while waiting. Returns as soon as the job is terminal; worst case waits timeout_s seconds.  
 **Mutating:** no  
-**Returns image:** no
+**Returns image:** no  
+**Plane:** control (answered while jobs run)
 
 #### Parameters
 
@@ -2310,7 +2339,8 @@ Create or update a light object with type-specific shape, size, energy and spot/
 
 **Cost:** ~0.1-0.5 ms; additional lights increase render-time shadow and sampling cost.  
 **Mutating:** yes  
-**Returns image:** no
+**Returns image:** no  
+**Plane:** scene (runs after the jobs queued before it)
 
 #### Parameters
 
@@ -2421,7 +2451,8 @@ Assign a material to an object's material slot, optionally on specific faces onl
 
 **Cost:** < 0.1 ms; face assignment is O(number of supplied face indices).  
 **Mutating:** yes  
-**Returns image:** no
+**Returns image:** no  
+**Plane:** scene (runs after the jobs queued before it)
 
 #### Parameters
 
@@ -2482,7 +2513,8 @@ Create or update an idempotent Principled BSDF material from shader shorthand.
 
 **Cost:** ~0.2 ms for a Principled-only material; < 1 ms including the procedural bump chain; assign_to is O(objects).  
 **Mutating:** yes  
-**Returns image:** no
+**Returns image:** no  
+**Plane:** scene (runs after the jobs queued before it)
 
 #### Parameters
 
@@ -2588,7 +2620,8 @@ List every material with user counts, node counts and the slots that reference i
 
 **Cost:** ~0.2-1 ms; O(materials + total material slots).  
 **Mutating:** no  
-**Returns image:** no
+**Returns image:** no  
+**Plane:** scene (runs after the jobs queued before it)
 
 #### Parameters
 
@@ -2630,7 +2663,8 @@ Run an ordered pipeline of headless-safe bmesh operations on a mesh object.
 
 **Cost:** 0.1-20 ms for typical pipelines; cost is O(vertices x operations) and noise_displace/gaussian_deform multiply by octaves.  
 **Mutating:** yes  
-**Returns image:** no
+**Returns image:** no  
+**Plane:** scene (runs after the jobs queued before it)
 
 #### Parameters
 
@@ -2743,7 +2777,8 @@ Create a mesh object, or replace an existing mesh's geometry, from explicit vert
 
 **Cost:** ~0.2-5 ms for typical meshes; cost is O(vertices + faces + UV loops) and allocation-bound for very large meshes.  
 **Mutating:** yes  
-**Returns image:** no
+**Returns image:** no  
+**Plane:** scene (runs after the jobs queued before it)
 
 #### Parameters
 
@@ -2913,7 +2948,8 @@ Add a modifier to an object and configure its RNA properties.
 
 **Cost:** ~0.1-1 ms to add; evaluating the modifier is extra (SUBSURF level 2 on 100k polygons can add 10-100 ms per depsgraph update).  
 **Mutating:** yes  
-**Returns image:** no
+**Returns image:** no  
+**Plane:** scene (runs after the jobs queued before it)
 
 #### Parameters
 
@@ -3009,7 +3045,8 @@ Bake a modifier (and everything before it) into the mesh, headlessly.
 
 **Cost:** Depsgraph bake: ~1-20 ms for simple stacks, 10-100+ ms for heavy SUBSURF/DISPLACE stacks on dense meshes.  
 **Mutating:** yes  
-**Returns image:** no
+**Returns image:** no  
+**Plane:** scene (runs after the jobs queued before it)
 
 #### Parameters
 
@@ -3063,7 +3100,8 @@ Remove a modifier from an object's stack.
 
 **Cost:** < 0.1 ms.  
 **Mutating:** yes  
-**Returns image:** no
+**Returns image:** no  
+**Plane:** scene (runs after the jobs queued before it)
 
 #### Parameters
 
@@ -3105,7 +3143,8 @@ Update, toggle or reorder an existing modifier.
 
 **Cost:** < 0.2 ms; the next depsgraph evaluation dominates the visible cost.  
 **Mutating:** yes  
-**Returns image:** no
+**Returns image:** no  
+**Plane:** scene (runs after the jobs queued before it)
 
 #### Parameters
 
@@ -3170,7 +3209,8 @@ Declaratively build or patch a shader, world, group, compositor or geometry-node
 
 **Cost:** ~0.3-5 ms; O(nodes + links) for tree construction, plus depsgraph evaluation on the next update.  
 **Mutating:** yes  
-**Returns image:** no
+**Returns image:** no  
+**Plane:** scene (runs after the jobs queued before it)
 
 #### Parameters
 
@@ -3357,7 +3397,8 @@ Dump nodes, sockets, properties, interface sockets and links of a node tree.
 
 **Cost:** ~0.1-2 ms depending on tree size; O(nodes + links + sockets).  
 **Mutating:** no  
-**Returns image:** no
+**Returns image:** no  
+**Plane:** scene (runs after the jobs queued before it)
 
 #### Parameters
 
@@ -3452,7 +3493,8 @@ Create a primitive, empty, camera, light, curve, text or explicit mesh object.
 
 **Cost:** 0.05 ms for empties/cameras/lights; 0.2-3 ms for mesh primitives (cost grows with segments/subdivisions); explicit meshes scale with vertex count.  
 **Mutating:** yes  
-**Returns image:** no
+**Returns image:** no  
+**Plane:** scene (runs after the jobs queued before it)
 
 #### Parameters
 
@@ -3659,7 +3701,8 @@ Delete one or more objects, optionally purging orphaned datablocks.
 
 **Cost:** < 1 ms per object deletion; purge_orphans adds a full datablock sweep (~1-5 ms on a large file).  
 **Mutating:** yes  
-**Returns image:** no
+**Returns image:** no  
+**Plane:** scene (runs after the jobs queued before it)
 
 #### Parameters
 
@@ -3712,7 +3755,8 @@ Duplicate an object as an independent deep copy or a linked duplicate.
 
 **Cost:** ~0.1 ms per object plus O(vertices) when deep-copying mesh data.  
 **Mutating:** yes  
-**Returns image:** no
+**Returns image:** no  
+**Plane:** scene (runs after the jobs queued before it)
 
 #### Parameters
 
@@ -3776,7 +3820,8 @@ Merge mesh objects into a target mesh, remapping materials and UVs.
 
 **Cost:** ~0.5 ms plus O(total vertices + faces) merge cost; hundreds of thousands of vertices can take tens of ms.  
 **Mutating:** yes  
-**Returns image:** no
+**Returns image:** no  
+**Plane:** scene (runs after the jobs queued before it)
 
 #### Parameters
 
@@ -3837,7 +3882,8 @@ Rename, reparent, relocate between collections, hide, shade and set custom prope
 
 **Cost:** < 0.5 ms for renames/parenting/flags; custom properties cost O(properties) plus a datablock reallocation.  
 **Mutating:** yes  
-**Returns image:** no
+**Returns image:** no  
+**Plane:** scene (runs after the jobs queued before it)
 
 #### Parameters
 
@@ -3935,7 +3981,8 @@ Set, offset, look at or bake an object's location, rotation and scale.
 
 **Cost:** < 0.2 ms normally; apply_transform is O(vertices) on the mesh (a few ms for 100k vertices).  
 **Mutating:** yes  
-**Returns image:** no
+**Returns image:** no  
+**Plane:** scene (runs after the jobs queued before it)
 
 #### Parameters
 
@@ -4038,7 +4085,8 @@ Compile and cache GPU shaders on warm workers before rendering.
 
 **Cost:** ~1.5 s when the shared disk cache is warm; up to ~45-65 s for a cold cache. Returns timeouts with failed counts instead of blocking forever.  
 **Mutating:** yes  
-**Returns image:** no
+**Returns image:** no  
+**Plane:** scene (runs after the jobs queued before it)
 
 #### Parameters
 
@@ -4093,7 +4141,8 @@ Grow or shrink the warm worker pool to an exact size.
 
 **Cost:** ~150-700 ms per started worker (cold start; shader cache only helps the first render, not process startup); stopping is fast but busy workers drain first. No cost when the size already matches.  
 **Mutating:** yes  
-**Returns image:** no
+**Returns image:** no  
+**Plane:** scene (runs after the jobs queued before it)
 
 #### Parameters
 
@@ -4141,7 +4190,8 @@ Report the warm worker pool: size, idle/busy counts, and per-worker state.
 
 **Cost:** < 1 ms (in-memory worker registry; no process probing).  
 **Mutating:** no  
-**Returns image:** no
+**Returns image:** no  
+**Plane:** control (answered while jobs run)
 
 #### Parameters
 
@@ -4190,7 +4240,8 @@ Execute a Python snippet inside Blender's embedded interpreter (trusted escape h
 
 **Cost:** Process startup is 0 ms (in-process); cost is entirely the script's work. Simple probes are < 1 ms.  
 **Mutating:** yes  
-**Returns image:** no
+**Returns image:** no  
+**Plane:** scene (runs after the jobs queued before it)
 
 #### Parameters
 
@@ -4255,7 +4306,8 @@ Run a Python file inside Blender's embedded interpreter (trusted escape hatch).
 
 **Cost:** Cost is the script's work; file read plus interpreter entry is < 1 ms  
 **Mutating:** yes  
-**Returns image:** no
+**Returns image:** no  
+**Plane:** scene (runs after the jobs queued before it)
 
 #### Parameters
 
@@ -4322,7 +4374,8 @@ Configure render engine, resolution, samples, frame range, color management and 
 
 **Cost:** < 1 ms for EEVEE settings; switching Cycles devices may take tens of ms  
 **Mutating:** yes  
-**Returns image:** no
+**Returns image:** no  
+**Plane:** scene (runs after the jobs queued before it)
 
 #### Parameters
 
@@ -4421,7 +4474,8 @@ Render a grid contact sheet of sampled frames with pixel-font frame or custom la
 
 **Cost:** 6 tiles at 320x180: ~2.2 s eevee_full, ~1.6 s eevee_fast, ~0.2 s workbench on clay.blend; tiling itself <25 ms  
 **Mutating:** no  
-**Returns image:** yes
+**Returns image:** yes  
+**Plane:** scene (runs after the jobs queued before it)
 
 #### Parameters
 
@@ -4556,7 +4610,8 @@ Render one frame with the scene's render settings, or per-call overrides.
 
 **Cost:** full-subdiv EEVEE ~1 s at 320x180 on clay.blend; scales with resolution and samples  
 **Mutating:** no  
-**Returns image:** yes
+**Returns image:** yes  
+**Plane:** scene (runs after the jobs queued before it)
 
 #### Parameters
 
@@ -4634,7 +4689,8 @@ Render a fast preview still using workbench, eevee_fast or eevee_full, with pixe
 
 **Cost:** workbench ~20 ms, eevee_fast ~280 ms, eevee_full ~1 s+ at 320x180 on clay.blend; inline thumbnail adds ~1-5 ms  
 **Mutating:** no  
-**Returns image:** yes
+**Returns image:** yes  
+**Plane:** scene (runs after the jobs queued before it)
 
 #### Parameters
 
@@ -4724,7 +4780,8 @@ Render a frame range to frame_####.png files, optionally chunked across warm wor
 
 **Cost:** ~370 ms/frame for 320x180 eevee_fast via one ba_render_anim (2.9x faster than per-frame calls); ~560 ms/frame at 1080p/12 spp; Workbench several ms/frame  
 **Mutating:** no  
-**Returns image:** no
+**Returns image:** no  
+**Plane:** scene (runs after the jobs queued before it)
 
 #### Parameters
 
@@ -4813,7 +4870,8 @@ Create or update typed custom-property controls on an object.
 
 **Cost:** < 1 ms for a typical 2-10 control rig  
 **Mutating:** yes  
-**Returns image:** no
+**Returns image:** no  
+**Plane:** scene (runs after the jobs queued before it)
 
 #### Parameters
 
@@ -4910,7 +4968,8 @@ Attach a guarded driver (simple expression enforced) to an object property.
 
 **Cost:** < 1 ms per driver; driver evaluation is ~0.4 ms for 122 objects / 78 drivers  
 **Mutating:** yes  
-**Returns image:** no
+**Returns image:** no  
+**Plane:** scene (runs after the jobs queued before it)
 
 #### Parameters
 
@@ -5001,7 +5060,8 @@ Remove drivers from an object property, or every driver on the object.
 
 **Cost:** < 1 ms  
 **Mutating:** yes  
-**Returns image:** no
+**Returns image:** no  
+**Plane:** scene (runs after the jobs queued before it)
 
 #### Parameters
 
@@ -5060,7 +5120,8 @@ Return a compact, agent-friendly overview of the current scene and its objects.
 
 **Cost:** ~0.25 ms for 122 objects without bounds; add ~0.4-1 ms when include_bounds=true. Filters reduce serialization time, not the scene walk.  
 **Mutating:** no  
-**Returns image:** no
+**Returns image:** no  
+**Plane:** scene (runs after the jobs queued before it)
 
 #### Parameters
 
@@ -5147,7 +5208,8 @@ Deep-inspect one object: world matrix, bounds, mesh stats, properties, drivers a
 
 **Cost:** < 1 ms for one object; ~0.5-1 ms extra when bounds are evaluated.  
 **Mutating:** no  
-**Returns image:** no
+**Returns image:** no  
+**Plane:** scene (runs after the jobs queued before it)
 
 #### Parameters
 
@@ -5240,7 +5302,8 @@ Run deterministic scene health checks and return structured errors and warnings.
 
 **Cost:** ~1-2 ms for a 122-object scene; grows with drivers, fcurves and objects.  
 **Mutating:** no  
-**Returns image:** no
+**Returns image:** no  
+**Plane:** scene (runs after the jobs queued before it)
 
 #### Parameters
 
@@ -5283,7 +5346,8 @@ Describe one RNA struct, operator, node type, modifier or constraint in detail.
 
 **Cost:** < 1 ms cached  
 **Mutating:** no  
-**Returns image:** no
+**Returns image:** no  
+**Plane:** scene (runs after the jobs queued before it)
 
 #### Parameters
 
@@ -5399,7 +5463,8 @@ Search all RNA structs, operators, node types, modifiers and constraints.
 
 **Cost:** first call ~50-300 ms (index build); cached calls < 0.5 ms  
 **Mutating:** no  
-**Returns image:** no
+**Returns image:** no  
+**Plane:** scene (runs after the jobs queued before it)
 
 #### Parameters
 
@@ -5481,7 +5546,8 @@ Return daemon metadata: PID, uptime, open file, dirty flag, snapshots, and comma
 
 **Cost:** < 1 ms.  
 **Mutating:** no  
-**Returns image:** no
+**Returns image:** no  
+**Plane:** scene (runs after the jobs queued before it)
 
 #### Parameters
 
@@ -5492,7 +5558,7 @@ No parameters.
 | Field | Type | Description |
 | --- | --- | --- |
 | `blender_version` | string | — |
-| `command_count` | integer | Commands successfully executed in this session. |
+| `command_count` | integer | Commands successfully executed in this session; session.ping, job.*, config.* and pool.* are not counted. |
 | `commands` | array<string> | Registered command names. |
 | `current_branch` | string | — |
 | `current_snapshot` | null | string | — |
@@ -5525,7 +5591,8 @@ Open an existing .blend file into the warm daemon, replacing the current scene.
 
 **Cost:** ~20 ms for an 11 MB scene with 122 objects; scales with file size and datablock count.  
 **Mutating:** yes  
-**Returns image:** no
+**Returns image:** no  
+**Plane:** scene (runs after the jobs queued before it)
 
 #### Parameters
 
@@ -5565,7 +5632,7 @@ Open an existing .blend file into the warm daemon, replacing the current scene.
 
 Health-check the daemon and return Blender version, uptime, and GPU status.
 
-**Description:** Cheap liveness probe that never touches scene data. Returns the session id, the Blender version string (for example "5.3.0"), seconds since the daemon started, and the GPU module status. With init_gpu=true it first initializes Blender's GPU module and reports backend, vendor and renderer; the call then costs several hundred milliseconds and binds VRAM.
+**Description:** Cheap liveness probe that never touches scene data. Without init_gpu it is a control-plane command: the daemon answers it at once, even while a job runs or others are queued. Returns the session id, the Blender version string (for example "5.3.0"), seconds since the daemon started, and the GPU module status. With init_gpu=true it first initializes Blender's GPU module and reports backend, vendor and renderer; the call then costs several hundred milliseconds, binds VRAM and, like scene commands, runs after the jobs queued before it.
 
 **When to use:** Use as the first call of a workflow, after a transport timeout or reconnect, or before rendering to confirm the GPU is ready. Use session.info instead when you also need scene, file, snapshot, or command-metadata details; use scene.inspect or scene.validate when the question is about scene content rather than daemon health.
 
@@ -5573,7 +5640,8 @@ Health-check the daemon and return Blender version, uptime, and GPU status.
 
 **Cost:** < 1 ms; init_gpu=true costs ~0.3-2 s on the first call (shader/driver setup) and < 1 ms afterwards.  
 **Mutating:** no  
-**Returns image:** no
+**Returns image:** no  
+**Plane:** control (answered while jobs run)
 
 #### Parameters
 
@@ -5623,7 +5691,8 @@ Replace the scene with a clean empty EEVEE scene and set render defaults.
 
 **Cost:** ~15-30 ms (factory settings reload); independent of scene size.  
 **Mutating:** yes  
-**Returns image:** no
+**Returns image:** no  
+**Plane:** scene (runs after the jobs queued before it)
 
 #### Parameters
 
@@ -5676,7 +5745,8 @@ Write the current scene to a .blend file on disk.
 
 **Cost:** ~5-30 ms depending on scene size and compression.  
 **Mutating:** yes  
-**Returns image:** no
+**Returns image:** no  
+**Plane:** scene (runs after the jobs queued before it)
 
 #### Parameters
 
@@ -5718,7 +5788,7 @@ Write the current scene to a .blend file on disk.
 
 Gracefully stop the daemon, release VRAM, and delete this session's snapshots.
 
-**Description:** Answers first, then stops the socket server, cleans /dev/shm snapshot files and the Unix socket, and shuts Blender down. The response carries bye=true and the session id; the connection closes immediately afterwards. Unsaved changes are lost.
+**Description:** Answers first, then stops the socket server, cleans /dev/shm snapshot files and the Unix socket, and shuts Blender down. It is a control-plane command: it answers at once, does not wait for jobs, asks a running job to stop at its next safe point and cancels queued jobs. The response carries bye=true and the session id; the connection closes immediately afterwards. Unsaved changes are lost.
 
 **When to use:** Use when finished with a session on a shared GPU host, or before upgrading/restarting. To keep work, call session.save or snapshot.save first. Use pool.scale to only reclaim warm worker daemons while keeping this session; use session.reset to clear the scene without stopping the process.
 
@@ -5726,7 +5796,8 @@ Gracefully stop the daemon, release VRAM, and delete this session's snapshots.
 
 **Cost:** ~50 ms to answer and begin shutdown; the process exits shortly after.  
 **Mutating:** yes  
-**Returns image:** no
+**Returns image:** no  
+**Plane:** control (answered while jobs run)
 
 #### Parameters
 
@@ -5763,7 +5834,8 @@ Create, switch, or delete a snapshot branch (or delete a single snapshot).
 
 **Cost:** create/delete < 1 ms; switch restores a snapshot (~3-20 ms) only when the head differs from the live snapshot.  
 **Mutating:** yes  
-**Returns image:** no
+**Returns image:** no  
+**Plane:** scene (runs after the jobs queued before it)
 
 #### Parameters
 
@@ -5838,7 +5910,8 @@ Diff the live scene against a snapshot's recorded scene digest.
 
 **Cost:** ~0.5-3 ms for a 122-object scene; grows with object, driver, fcurve and material counts.  
 **Mutating:** no  
-**Returns image:** no
+**Returns image:** no  
+**Plane:** scene (runs after the jobs queued before it)
 
 #### Parameters
 
@@ -5886,7 +5959,8 @@ List snapshots, branches, and the current branch/snapshot head.
 
 **Cost:** < 1 ms (in-memory metadata only).  
 **Mutating:** no  
-**Returns image:** no
+**Returns image:** no  
+**Plane:** scene (runs after the jobs queued before it)
 
 #### Parameters
 
@@ -5931,7 +6005,8 @@ Restore the live scene from a snapshot, an undo alias, or N steps back.
 
 **Cost:** ~3-20 ms (opens the RAM-backed .blend); reported as restore_ms.  
 **Mutating:** yes  
-**Returns image:** no
+**Returns image:** no  
+**Plane:** scene (runs after the jobs queued before it)
 
 #### Parameters
 
@@ -5988,7 +6063,8 @@ Save a RAM-backed snapshot of the scene for fast undo, diffing, and branching.
 
 **Cost:** ~3-6 ms for an 11 MB scene; grows with scene size. The first call also writes the scene digest.  
 **Mutating:** yes  
-**Returns image:** no
+**Returns image:** no  
+**Plane:** scene (runs after the jobs queued before it)
 
 #### Parameters
 
@@ -6043,7 +6119,8 @@ Configure the active scene world's background colour, strength, HDRI environment
 
 **Cost:** ~0.1-0.5 ms for colour/strength; HDRI loading adds 5-200 ms and memory depending on image size.  
 **Mutating:** yes  
-**Returns image:** no
+**Returns image:** no  
+**Plane:** scene (runs after the jobs queued before it)
 
 #### Parameters
 

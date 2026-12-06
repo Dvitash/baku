@@ -1,4 +1,4 @@
-use crate::schema::{CommandExample, CommandSpec};
+use crate::schema::{CommandExample, CommandPlane, CommandSpec};
 use serde_json::{Value, json};
 
 const CONFIG_KEYS: [&str; 13] = [
@@ -136,6 +136,7 @@ pub fn specs() -> Vec<CommandSpec> {
             ],
             mutating: false,
             returns_image: false,
+            plane: CommandPlane::Control,
         },
         CommandSpec {
             name: "config.set".into(),
@@ -197,6 +198,7 @@ pub fn specs() -> Vec<CommandSpec> {
             ],
             mutating: true,
             returns_image: false,
+            plane: CommandPlane::Scene,
         },
         CommandSpec {
             name: "config.reset".into(),
@@ -235,6 +237,7 @@ pub fn specs() -> Vec<CommandSpec> {
             ],
             mutating: true,
             returns_image: false,
+            plane: CommandPlane::Scene,
         },
     ]
 }

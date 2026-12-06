@@ -4,7 +4,7 @@
 //! format support errors name the extension and the supported formats. Imports must
 //! report added objects by name and fail with NotFound for a missing path.
 
-use crate::schema::{CommandExample, CommandSpec};
+use crate::schema::{CommandExample, CommandPlane, CommandSpec};
 use serde_json::{Value, json};
 
 const IMPORT_FORMATS: &[&str] = &[
@@ -89,6 +89,7 @@ pub fn specs() -> Vec<CommandSpec> {
             ],
             mutating: true,
             returns_image: false,
+            plane: CommandPlane::Scene,
         },
         CommandSpec {
             name: "asset.export".into(),
@@ -158,6 +159,7 @@ pub fn specs() -> Vec<CommandSpec> {
             ],
             mutating: false,
             returns_image: false,
+            plane: CommandPlane::Scene,
         },
     ]
 }

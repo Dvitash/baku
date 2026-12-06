@@ -5,7 +5,7 @@
 //! not the removed legacy `action.fcurves` API; every returned fcurve reports
 //! `data_path`, `index`, `keyframe_count` and any modifiers.
 
-use crate::schema::{CommandExample, CommandSpec};
+use crate::schema::{CommandExample, CommandPlane, CommandSpec};
 use serde_json::{Value, json};
 
 /// Interpolation identifiers accepted per keyframe in Blender 5.x.
@@ -246,6 +246,7 @@ pub fn specs() -> Vec<CommandSpec> {
             ],
             mutating: true,
             returns_image: false,
+            plane: CommandPlane::Scene,
         },
         CommandSpec {
             name: "anim.fmodifier".into(),
@@ -358,6 +359,7 @@ pub fn specs() -> Vec<CommandSpec> {
             ],
             mutating: true,
             returns_image: false,
+            plane: CommandPlane::Scene,
         },
         CommandSpec {
             name: "anim.pose_eval".into(),
@@ -439,6 +441,7 @@ pub fn specs() -> Vec<CommandSpec> {
             ],
             mutating: false,
             returns_image: false,
+            plane: CommandPlane::Scene,
         },
     ]
 }

@@ -2,15 +2,16 @@
 //! `job.wait` progress streaming (RS-15).
 //!
 //! Each connection runs on its own thread; it can only *ask* the main-thread actor
-//! to execute Blender work. Job control (`job.list`/`job.status`/`job.wait`/`job.cancel`)
-//! is answered here directly from the thread-safe queue, so it stays responsive
-//! while a long render occupies the actor.
+//! to execute Blender work. Control-plane commands (`CommandPlane::Control` in the
+//! spec: job control, `session.ping`, `session.shutdown`, `config.get`,
+//! `pool.status`) are answered here from shared state, so they stay responsive
+//! while a long render occupies the actor or jobs are queued.
 
 use crate::ServerOptions;
 use crate::jobs::{JobKind, NewJob};
-use ba_commands::handlers::jobs as cmd_jobs;
-use ba_protocol::{CommandError, ErrorCode, Request, Response, read_frame, write_frame};
-use ba_spec::SpecRegistry;
+use ba_commands::handlers::{self, jobs as cmd_jobs};
+use ba_protocol::{BaConfig, CommandError, ErrorCode, Request, Response, read_frame, write_frame};
+use ba_spec::{CommandPlane, SpecRegistry};
 use serde_json::{Value, json};
 use std::collections::BTreeMap;
 use std::io;
@@ -42,10 +43,22 @@ pub(crate) struct Shared {
     pub streams: Mutex<BTreeMap<u64, UnixStream>>,
     pub next_conn: AtomicU64,
     pub session_id: String,
+    /// session.shutdown was answered on the control plane; the actor stops at its
+    /// next check.
+    pub stop_requested: AtomicBool,
+    pub started: Instant,
+    pub blender_version: String,
+    /// The actor's config, published for control-plane reads. `None` until the
+    /// actor has loaded it; those reads then go through the actor.
+    pub config: Mutex<Option<BaConfig>>,
 }
 
 impl Shared {
-    pub fn new(session_id: String, queue: Arc<crate::jobs::JobQueue>) -> Self {
+    pub fn new(
+        session_id: String,
+        queue: Arc<crate::jobs::JobQueue>,
+        blender_version: String,
+    ) -> Self {
         Self {
             queue,
             shutdown: AtomicBool::new(false),
@@ -54,7 +67,22 @@ impl Shared {
             streams: Mutex::new(BTreeMap::new()),
             next_conn: AtomicU64::new(0),
             session_id,
+            stop_requested: AtomicBool::new(false),
+            started: Instant::now(),
+            blender_version,
+            config: Mutex::new(None),
         }
+    }
+
+    pub fn publish_config(&self, config: &BaConfig) {
+        *self.config.lock().unwrap_or_else(|e| e.into_inner()) = Some(config.clone());
+    }
+
+    fn config_snapshot(&self) -> Option<BaConfig> {
+        self.config
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()
     }
 
     pub fn touch(&self) {
@@ -209,6 +237,14 @@ fn connection_loop(
         }
 
         let (job_options, cleaned_params) = cmd_jobs::extract_job_options(&req.params);
+        if !job_options.background
+            && let Some(resp) = control_plane(&shared, &tx, &req, started)
+        {
+            if write_frame(&mut writer, &resp).is_err() {
+                break;
+            }
+            continue;
+        }
         if job_options.background {
             let resp = submit_job(&shared, &tx, &req, &job_options, cleaned_params, started);
             if write_frame(&mut writer, &resp).is_err() {
@@ -260,11 +296,15 @@ fn connection_loop(
     shared.touch();
 }
 
-/// Validate job control params against the command's spec. Job control never
-/// reaches `HandlerRegistry::dispatch`, so it is checked here the same way.
-fn validate_job_params(cmd: &str, params: &Value) -> Result<(), CommandError> {
+fn specs() -> &'static SpecRegistry {
     static SPECS: OnceLock<SpecRegistry> = OnceLock::new();
-    let Some(spec) = SPECS.get_or_init(SpecRegistry::load_all).get(cmd) else {
+    SPECS.get_or_init(SpecRegistry::load_all)
+}
+
+/// Validate control-plane params against the command's spec. These commands never
+/// reach `HandlerRegistry::dispatch`, so they are checked here the same way.
+fn validate_job_params(cmd: &str, params: &Value) -> Result<(), CommandError> {
+    let Some(spec) = specs().get(cmd) else {
         return Ok(());
     };
     let errs = ba_spec::validate_params(params, &spec.params_schema);
@@ -299,6 +339,54 @@ fn job_control(req: &Request, started: Instant) -> Response {
         .with_hint("Available job commands: job.list, job.status, job.wait, job.cancel.")),
     };
     respond(req.id.clone(), result, started)
+}
+
+/// Answer a control-plane command without the actor, or `None` when it has to run
+/// on the actor (scene plane, `session.ping` with `init_gpu`, config not loaded yet).
+fn control_plane(
+    shared: &Shared,
+    tx: &Sender<ActorMsg>,
+    req: &Request,
+    started: Instant,
+) -> Option<Response> {
+    if specs().get(&req.cmd)?.plane != CommandPlane::Control {
+        return None;
+    }
+    let params = normalized(&req.params);
+    let wants_gpu = params.get("init_gpu").and_then(Value::as_bool) == Some(true);
+    if req.cmd == "session.ping" && wants_gpu {
+        return None;
+    }
+    let config = match req.cmd.as_str() {
+        "config.get" | "pool.status" => Some(shared.config_snapshot()?),
+        _ => None,
+    };
+    if let Err(error) = validate_job_params(&req.cmd, &params) {
+        return Some(Response::err(req.id.clone(), error.to_body(), ms(started)));
+    }
+    let result = match (req.cmd.as_str(), config) {
+        ("session.ping", _) => Ok(json!({
+            "pong": true,
+            "session_id": shared.session_id,
+            "blender_version": shared.blender_version,
+            "uptime_s": (shared.started.elapsed().as_secs_f64() * 1000.0).round() / 1000.0,
+            "gpu": {"backend": "lazy"},
+        })),
+        ("session.shutdown", _) => {
+            // Queued jobs are cancelled when the actor exits; the running one is
+            // asked to stop so the daemon does not wait for a long render.
+            shared.stop_requested.store(true, Ordering::SeqCst);
+            shared.queue.cancel_running();
+            let _ = tx.send(ActorMsg::Wake);
+            Ok(json!({"bye": true, "session_id": shared.session_id}))
+        }
+        ("config.get", Some(config)) => Ok(handlers::config::get_result(&config)),
+        ("pool.status", Some(config)) => {
+            Ok(handlers::pool::status_result(&config, &shared.session_id))
+        }
+        _ => return None,
+    };
+    Some(respond(req.id.clone(), result, started))
 }
 
 /// Submit a background job from any command's params.

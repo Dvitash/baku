@@ -5,7 +5,7 @@
 //! ensures the node tree exists. Temporary in-process Python shims are acceptable until
 //! `ba_compositor_*` C ABI helpers are promoted; logic and validation stay in Rust.
 
-use crate::schema::{CommandExample, CommandSpec};
+use crate::schema::{CommandExample, CommandPlane, CommandSpec};
 use serde_json::{Value, json};
 
 fn node_schema() -> Value {
@@ -131,6 +131,7 @@ pub fn specs() -> Vec<CommandSpec> {
             ],
             mutating: true,
             returns_image: false,
+            plane: CommandPlane::Scene,
         },
         CommandSpec {
             name: "compositor.apply".into(),
@@ -215,6 +216,7 @@ pub fn specs() -> Vec<CommandSpec> {
             ],
             mutating: true,
             returns_image: false,
+            plane: CommandPlane::Scene,
         },
     ]
 }

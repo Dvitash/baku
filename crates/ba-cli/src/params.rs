@@ -700,7 +700,7 @@ fn set_path(root: &mut Value, path: &[String], value: Value, key: &str) -> Resul
 #[cfg(test)]
 mod tests {
     use super::*;
-    use ba_spec::schema::CommandExample;
+    use ba_spec::schema::{CommandExample, CommandPlane};
 
     fn demo_spec() -> CommandSpec {
         CommandSpec {
@@ -738,6 +738,7 @@ mod tests {
             }],
             mutating: false,
             returns_image: false,
+            plane: CommandPlane::Scene,
         }
     }
 

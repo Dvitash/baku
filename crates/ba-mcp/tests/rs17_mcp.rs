@@ -16,7 +16,7 @@ use ba_mcp::client::{
 use ba_mcp::{McpServer, SERVER_NAME, SERVER_VERSION, tool_count};
 use ba_protocol::error::{ErrorBody, ErrorCode};
 use ba_protocol::{Request, Response, read_frame, write_frame};
-use ba_spec::{CommandExample, CommandSpec, SpecRegistry};
+use ba_spec::{CommandExample, CommandPlane, CommandSpec, SpecRegistry};
 use base64::Engine;
 use base64::engine::general_purpose::STANDARD;
 use serde_json::{Value, json};
@@ -67,6 +67,7 @@ fn test_spec(name: &str, returns_image: bool, mutating: bool) -> CommandSpec {
         }],
         mutating,
         returns_image,
+        plane: CommandPlane::Scene,
     }
 }
 

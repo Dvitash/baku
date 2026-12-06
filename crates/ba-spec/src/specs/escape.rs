@@ -4,7 +4,7 @@
 //! array values and resolve dot/bracket paths without eval. ops.call must poll first and
 //! reject non-runnable operators with InvalidState plus the poll error.
 
-use crate::schema::{CommandExample, CommandSpec};
+use crate::schema::{CommandExample, CommandPlane, CommandSpec};
 use serde_json::json;
 
 pub fn specs() -> Vec<CommandSpec> {
@@ -61,6 +61,7 @@ pub fn specs() -> Vec<CommandSpec> {
             ],
             mutating: false,
             returns_image: false,
+            plane: CommandPlane::Scene,
         },
         CommandSpec {
             name: "rna.set".into(),
@@ -114,6 +115,7 @@ pub fn specs() -> Vec<CommandSpec> {
             ],
             mutating: true,
             returns_image: false,
+            plane: CommandPlane::Scene,
         },
         CommandSpec {
             name: "ops.call".into(),
@@ -182,6 +184,7 @@ pub fn specs() -> Vec<CommandSpec> {
             ],
             mutating: true,
             returns_image: false,
+            plane: CommandPlane::Scene,
         },
     ]
 }

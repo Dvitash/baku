@@ -615,6 +615,20 @@ impl JobQueue {
         Some((backlog, rx))
     }
 
+    /// Request cancellation of every running job (session.shutdown).
+    pub fn cancel_running(&self) {
+        let running: Vec<String> = self
+            .lock()
+            .jobs
+            .values()
+            .filter(|job| job.state == JobState::Running)
+            .map(|job| job.id.clone())
+            .collect();
+        for job_id in running {
+            let _ = self.cancel(&job_id);
+        }
+    }
+
     pub fn pending(&self) -> usize {
         self.lock()
             .jobs

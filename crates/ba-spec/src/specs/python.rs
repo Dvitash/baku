@@ -5,7 +5,7 @@
 //! scope. A wall-clock timeout is enforced in Rust/Python and returns Timeout with any
 //! captured output, leaving the daemon alive. There is deliberately no 60 s cap.
 
-use crate::schema::{CommandExample, CommandSpec};
+use crate::schema::{CommandExample, CommandPlane, CommandSpec};
 use serde_json::{Value, json};
 
 /// 24 hours: a protocol-level guard against accidental infinite budgets, not a policy cap.
@@ -78,6 +78,7 @@ pub fn specs() -> Vec<CommandSpec> {
             ],
             mutating: true,
             returns_image: false,
+            plane: CommandPlane::Scene,
         },
         CommandSpec {
             name: "python.run_file".into(),
@@ -146,6 +147,7 @@ pub fn specs() -> Vec<CommandSpec> {
             ],
             mutating: true,
             returns_image: false,
+            plane: CommandPlane::Scene,
         },
     ]
 }

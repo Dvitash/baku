@@ -5,7 +5,7 @@
 //! per-object timings. A future `ba_bake_*` C ABI helper should replace the temporary
 //! in-process Python shim; all orchestration and validation stays in Rust.
 
-use crate::schema::{CommandExample, CommandSpec};
+use crate::schema::{CommandExample, CommandPlane, CommandSpec};
 use serde_json::{Value, json};
 
 /// Simulation families that own a bakeable cache.
@@ -108,6 +108,7 @@ pub fn specs() -> Vec<CommandSpec> {
             ],
             mutating: true,
             returns_image: false,
+            plane: CommandPlane::Scene,
         },
         CommandSpec {
             name: "bake.clear".into(),
@@ -168,6 +169,7 @@ pub fn specs() -> Vec<CommandSpec> {
             ],
             mutating: true,
             returns_image: false,
+            plane: CommandPlane::Scene,
         },
     ]
 }

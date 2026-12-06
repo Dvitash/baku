@@ -221,8 +221,17 @@ interactive look-dev:
 - Cancellation is cooperative: a running render or sequence stops at its next
   frame/checkpoint, but a running `python.exec`, `object.*` or other command with no
   checkpoint has no safe point and runs to completion (it reports `succeeded`).
-- The actor drains the queue: queued jobs run back to back, so a synchronous
-  command sent while jobs are queued only runs after all of them finish.
+- Ordering follows each command's plane (`ba describe <cmd>` shows it):
+  - **Scene** commands read or write Blender/scene state. A synchronous scene
+    command runs only after every job queued before it, so a read sent after a
+    background write sees that write. Queued jobs run back to back.
+  - **Control** commands never wait behind jobs, so you can watch and stop a long
+    job: `job.list`, `job.status`, `job.wait`, `job.cancel`, `session.ping`
+    (without `init_gpu`), `session.shutdown`, `config.get` and `pool.status`.
+    `ba describe`/`ba help` read the specs locally, and `ba daemon status`/`stop`
+    use only `session.ping` and `session.shutdown`.
+  - `session.shutdown` (`ba daemon stop`) asks a running job to stop and cancels
+    queued jobs.
 - `pool.status`, `pool.scale`, `pool.prewarm` manage warm `ba-daemon` workers for
   parallel chunked rendering. All workers share one `XDG_CACHE_HOME`, so Vulkan and
   Cycles shader caches are compiled once (63 s cold -> 1.55 s warm in measurements).

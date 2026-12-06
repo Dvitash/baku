@@ -6,7 +6,7 @@ use ba_docs::{
     generate_commands_markdown, generate_commands_markdown_from, is_generated,
     write_commands_markdown,
 };
-use ba_spec::{CommandExample, CommandSpec, SpecRegistry};
+use ba_spec::{CommandExample, CommandPlane, CommandSpec, SpecRegistry};
 use serde_json::json;
 use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -77,6 +77,7 @@ fn demo_spec() -> CommandSpec {
         ],
         mutating: true,
         returns_image: false,
+        plane: CommandPlane::Scene,
     }
 }
 
@@ -177,6 +178,7 @@ fn examples_are_rendered_as_stable_json_blocks() {
     assert!(md.contains("**Cost:** < 1 ms"));
     assert!(md.contains("**Mutating:** yes"));
     assert!(md.contains("**Returns image:** no"));
+    assert!(md.contains("**Plane:** scene"));
 }
 
 #[test]

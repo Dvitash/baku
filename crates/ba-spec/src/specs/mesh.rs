@@ -1,4 +1,4 @@
-use crate::schema::{CommandExample, CommandSpec};
+use crate::schema::{CommandExample, CommandPlane, CommandSpec};
 use serde_json::{Map, Value, json};
 
 fn vec3(description: &str) -> Value {
@@ -311,7 +311,8 @@ pub fn specs() -> Vec<CommandSpec> {
                 }
             ],
             mutating: true,
-            returns_image: false
+            returns_image: false,
+            plane: CommandPlane::Scene
         },
         CommandSpec {
             name: "mesh.from_data".into(),
@@ -435,7 +436,8 @@ pub fn specs() -> Vec<CommandSpec> {
                 }
             ],
             mutating: true,
-            returns_image: false
+            returns_image: false,
+            plane: CommandPlane::Scene
         }
     ]
 }

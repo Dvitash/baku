@@ -7,7 +7,7 @@
 //! restored. `eevee_fast` must only toggle `use_simplify`/`simplify_subdiv` and must
 //! never touch `use_shadows` or `use_raytracing` (that forces a shader recompile).
 
-use crate::schema::{CommandExample, CommandSpec};
+use crate::schema::{CommandExample, CommandPlane, CommandSpec};
 use serde_json::{Value, json};
 
 /// Pixel luminance statistics computed by `ba-imaging`.
@@ -204,6 +204,7 @@ pub fn specs() -> Vec<CommandSpec> {
             ],
             mutating: true,
             returns_image: false,
+            plane: CommandPlane::Scene,
         },
         CommandSpec {
             name: "render.preview".into(),
@@ -252,6 +253,7 @@ pub fn specs() -> Vec<CommandSpec> {
             ],
             mutating: false,
             returns_image: true,
+            plane: CommandPlane::Scene,
         },
         CommandSpec {
             name: "render.frame".into(),
@@ -305,6 +307,7 @@ pub fn specs() -> Vec<CommandSpec> {
             ],
             mutating: false,
             returns_image: true,
+            plane: CommandPlane::Scene,
         },
         CommandSpec {
             name: "render.contact_sheet".into(),
@@ -427,6 +430,7 @@ pub fn specs() -> Vec<CommandSpec> {
             ],
             mutating: false,
             returns_image: true,
+            plane: CommandPlane::Scene,
         },
         CommandSpec {
             name: "render.sequence".into(),
@@ -531,6 +535,7 @@ pub fn specs() -> Vec<CommandSpec> {
             ],
             mutating: false,
             returns_image: false,
+            plane: CommandPlane::Scene,
         },
     ]
 }

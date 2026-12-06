@@ -6,7 +6,7 @@
 use ba_cli::args;
 use ba_cli::error::CliError;
 use ba_cli::params::coerce_params_with_stdin;
-use ba_spec::{CommandExample, CommandSpec, SpecRegistry};
+use ba_spec::{CommandExample, CommandPlane, CommandSpec, SpecRegistry};
 use serde_json::{Value, json};
 
 fn spec(name: &str) -> CommandSpec {
@@ -55,6 +55,7 @@ fn synthetic(params_schema: Value) -> CommandSpec {
         }],
         mutating: false,
         returns_image: false,
+        plane: CommandPlane::Scene,
     }
 }
 

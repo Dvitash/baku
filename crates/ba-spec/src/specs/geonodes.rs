@@ -1,4 +1,4 @@
-use crate::schema::{CommandExample, CommandSpec};
+use crate::schema::{CommandExample, CommandPlane, CommandSpec};
 use serde_json::{Value, json};
 
 fn interface_input_schema() -> Value {
@@ -318,7 +318,8 @@ pub fn specs() -> Vec<CommandSpec> {
                 }
             ],
             mutating: true,
-            returns_image: false
+            returns_image: false,
+            plane: CommandPlane::Scene
         },
         CommandSpec {
             name: "geonodes.inspect".into(),
@@ -385,7 +386,8 @@ pub fn specs() -> Vec<CommandSpec> {
                 }
             ],
             mutating: false,
-            returns_image: false
+            returns_image: false,
+            plane: CommandPlane::Scene
         }
     ]
 }
