@@ -22,7 +22,10 @@ pub use framing::{
     LENGTH_PREFIX_BYTES, MAX_FRAME_BYTES, encode_frame, read_frame, read_frame_with_limit,
     write_frame, write_frame_with_limit,
 };
-pub use messages::{JobStatus, PROTOCOL_VERSION, ProgressEvent, Request, Response};
+pub use messages::{
+    ENV_GPU_ADMITTED, JobStatus, PROTOCOL_VERSION, ProgressEvent, Request, Response,
+    env_gpu_admitted,
+};
 pub use shm::{
     MeshBuffers, ShmError, mesh_shm_path, read_mesh_shm, remove_mesh_shm, shm_base_dir,
     write_mesh_shm, write_mesh_shm_to,

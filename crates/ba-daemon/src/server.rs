@@ -435,6 +435,7 @@ fn submit_job(
         priority_label: priority_label.clone(),
         session_id: shared.session_id.clone(),
         total_frames,
+        gpu_admitted: req.gpu_admitted,
     });
     shared.touch();
     let wake_failed = tx.send(ActorMsg::Wake).is_err();

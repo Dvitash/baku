@@ -470,6 +470,7 @@ impl Daemon {
             cmd: cmd.to_string(),
             params,
             token: None,
+            gpu_admitted: false,
         };
         write_frame(stream, &request).expect("write request");
         loop {

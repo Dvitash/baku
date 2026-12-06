@@ -139,6 +139,7 @@ impl BlenderClient {
             cmd: cmd.to_string(),
             params,
             token: self.token.clone(),
+            gpu_admitted: ba_protocol::env_gpu_admitted(),
         };
         write_frame(&mut self.stream, &request)
             .map_err(|e| ClientError::connection(format!("cannot write request to daemon: {e}")))?;

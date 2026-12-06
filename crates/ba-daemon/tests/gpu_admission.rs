@@ -47,8 +47,22 @@ fn manager_with(root: &Path, config: Value, gpu: bool) -> SessionManager {
         ..Default::default()
     };
     let mut manager = SessionManager::new(Some(root.join("rt")), base);
+    // The test's own slots: environment overrides (such as a machine-wide GPU test budget)
+    // would win over the config file.
     let launcher = ba_supervisor::DaemonLauncher::new(env!("CARGO_BIN_EXE_ba-daemon"))
-        .env("BLENDER_AGENT_CONFIG", config_file.as_os_str());
+        .env("BLENDER_AGENT_CONFIG", config_file.as_os_str())
+        .env(
+            "BLENDER_AGENT_GPU_SLOTS",
+            config["gpu_slots"].as_u64().unwrap_or(2).to_string(),
+        )
+        .env(
+            "BLENDER_AGENT_GPU_MIN_FREE_MIB",
+            config["gpu_min_free_mib"].as_u64().unwrap_or(0).to_string(),
+        )
+        .env(
+            "BLENDER_AGENT_GPU_SLOT_PREFIX",
+            config["gpu_slot_prefix"].as_str().unwrap_or_default(),
+        );
     manager.set_daemon_launcher(if gpu {
         launcher
     } else {
@@ -280,7 +294,7 @@ fn pool_workers_render_under_their_sessions_slot() {
 /// Two GPU daemons, one slot, the machine's real VRAM probe: a GPU render queues behind the
 /// other daemon's, and the uncontended acquire cost (with and without the VRAM check) is printed.
 #[test]
-#[ignore = "needs the GPU; run through the machine's GPU gate"]
+#[ignore = "needs the GPU"]
 fn gpu_daemons_queue_for_one_slot() {
     let root = std::env::temp_dir().join(format!("ba-gpu-admission-gpu-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&root);
@@ -373,6 +387,171 @@ sc.render.resolution_x, sc.render.resolution_y = 320, 180"}),
         queued["gpu_wait_ms"],
         call(&a, "job.wait", json!({"job_id": a_id}))["result"]["total_ms"]
     );
+}
+
+/// One request with `gpu_admitted` set, over the raw protocol.
+fn call_admitted(client: &SessionClient, cmd: &str, params: Value) -> Value {
+    let mut stream = client.open_stream().expect("connect");
+    let request = ba_supervisor::ba_protocol::Request::new(cmd, params)
+        .with_token(client.token())
+        .with_gpu_admitted(true);
+    ba_supervisor::ba_protocol::write_frame(&mut stream, &request).unwrap();
+    let response: ba_supervisor::ba_protocol::Response =
+        ba_supervisor::ba_protocol::read_frame(&mut stream)
+            .unwrap()
+            .expect("response");
+    assert!(response.ok, "{cmd}: {:?}", response.error);
+    response.result.unwrap()
+}
+
+/// External schedulers: a call that says it is already admitted (Request::gpu_admitted, or
+/// BLENDER_AGENT_GPU_ADMITTED in the daemon's own environment) renders while another process
+/// holds the only slot and reports mode "external"; the same daemon's unflagged calls still
+/// queue. A daemon the CLI auto-starts with the variable set does not inherit it.
+#[test]
+fn external_admission_is_per_call() {
+    let root = std::env::temp_dir().join(format!("ba-gpu-admission-ext-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&root);
+    std::fs::create_dir_all(&root).unwrap();
+    let tmp = Tmp(root);
+    let prefix = tmp.0.join("slots").join("gpu-slot");
+    let config = json!({
+        "gpu_slots": 1,
+        "gpu_slots_for_cpu_renders": true,
+        "gpu_slot_prefix": prefix,
+    });
+    let manager = manager(&tmp.0, config.clone());
+    let _cleanup = Cleanup(manager.clone());
+    let out = |name: &str| tmp.0.join(name).to_string_lossy().into_owned();
+    let a = manager
+        .ensure_running(&format!("{PREFIX}-ext"))
+        .expect("daemon");
+    call(&a, "python.exec", json!({"code": scene(1)}));
+    let _held = gpu_slot::try_acquire(&prefix, 1)
+        .unwrap()
+        .expect("slot free");
+
+    let admitted = call_admitted(&a, "render.frame", json!({"out": out("ext.png")}));
+    assert_eq!(admitted["gpu_slot"]["mode"], "external", "{admitted}");
+    assert_eq!(admitted["gpu_slot"]["slot"], Value::Null);
+    assert_eq!(admitted["gpu_wait_ms"], 0.0);
+    let errors = ba_spec::validate_params(
+        &admitted,
+        &SpecRegistry::load_all()
+            .get("render.frame")
+            .unwrap()
+            .result_schema,
+    );
+    assert!(errors.is_empty(), "{errors:?}");
+    // A background job keeps its request's flag.
+    let job = call_admitted(
+        &a,
+        "render.frame",
+        json!({"out": out("ext-job.png"), "background": true}),
+    );
+    let done = call(
+        &a,
+        "job.wait",
+        json!({"job_id": job["job_id"], "timeout_s": 30}),
+    );
+    assert_eq!(done["state"], "succeeded", "{done}");
+    assert_eq!(done["result"]["gpu_slot"]["mode"], "external", "{done}");
+    // Admission is per call: the next unflagged call queues for the held slot.
+    call(
+        &a,
+        "config.set",
+        json!({"values": {"default_timeout_ms": 300}, "persist": false}),
+    );
+    let error = remote_error(a.call("render.frame", json!({"out": out("plain.png")})));
+    assert_eq!(
+        error.code,
+        ba_supervisor::ba_protocol::ErrorCode::Timeout,
+        "{error:?}"
+    );
+
+    // The variable in the daemon's own environment admits every call of that daemon.
+    let config_file = tmp.0.join("config.json");
+    let mut env_manager = manager.clone();
+    env_manager.set_daemon_launcher(
+        ba_supervisor::DaemonLauncher::new(env!("CARGO_BIN_EXE_ba-daemon"))
+            .env("BLENDER_AGENT_CONFIG", config_file.as_os_str())
+            .env("BLENDER_AGENT_GPU_MEMORY_PROBE", "none")
+            .env(ba_supervisor::ba_protocol::ENV_GPU_ADMITTED, "1"),
+    );
+    let b = env_manager
+        .ensure_running(&format!("{PREFIX}-ext-env"))
+        .expect("daemon");
+    call(&b, "python.exec", json!({"code": scene(1)}));
+    let env_admitted = call(&b, "render.frame", json!({"out": out("env.png")}));
+    assert_eq!(
+        env_admitted["gpu_slot"]["mode"], "external",
+        "{env_admitted}"
+    );
+
+    // The CLI copies the variable into each request; the daemon it auto-starts does not inherit
+    // it, so a later call without the variable queues.
+    let daemon_bin = PathBuf::from(env!("CARGO_BIN_EXE_ba-daemon"));
+    let Some(ba) = daemon_bin
+        .parent()
+        .map(|d| d.join("ba"))
+        .filter(|p| p.is_file())
+    else {
+        eprintln!("ba CLI not built next to ba-daemon; skipping the CLI part");
+        return;
+    };
+    let cli_rt = tmp.0.join("cli-rt");
+    let ba_cmd = |admitted: bool, args: &[&str]| {
+        let mut cmd = std::process::Command::new(&ba);
+        cmd.arg("--runtime-dir")
+            .arg(&cli_rt)
+            .args(["--session", &format!("{PREFIX}-ext-cli")])
+            .args(args)
+            .env("BLENDER_AGENT_DAEMON_BIN", &daemon_bin)
+            .env("BLENDER_AGENT_CONFIG", &config_file)
+            .env("BLENDER_AGENT_GPU_MEMORY_PROBE", "none")
+            .env("BLENDER_AGENT_IDLE_SHUTDOWN_SECS", "120")
+            .env("BLENDER_AGENT_GPU_SLOTS", "1")
+            .env("BLENDER_AGENT_GPU_MIN_FREE_MIB", "0")
+            .env("BLENDER_AGENT_GPU_SLOT_PREFIX", &prefix);
+        if admitted {
+            cmd.env(ba_supervisor::ba_protocol::ENV_GPU_ADMITTED, "1");
+        } else {
+            cmd.env_remove(ba_supervisor::ba_protocol::ENV_GPU_ADMITTED);
+        }
+        let output = cmd.output().expect("run ba");
+        let text = if output.status.success() {
+            &output.stdout
+        } else {
+            &output.stderr
+        };
+        let value: Value =
+            serde_json::from_slice(text).unwrap_or_else(|e| panic!("ba {args:?}: {e}: {output:?}"));
+        (output.status.success(), value)
+    };
+    let code = scene(1);
+    let (ok, value) = ba_cmd(true, &["python.exec", "--code", &code]);
+    assert!(ok, "{value}");
+    let render_out = out("cli.png");
+    let (ok, value) = ba_cmd(true, &["render.frame", "--out", &render_out]);
+    assert!(ok, "{value}");
+    assert_eq!(value["gpu_slot"]["mode"], "external", "{value}");
+    let (ok, _) = ba_cmd(
+        false,
+        &[
+            "config.set",
+            "--json",
+            r#"{"values": {"default_timeout_ms": 300}, "persist": false}"#,
+        ],
+    );
+    assert!(ok);
+    let plain_out = out("cli-plain.png");
+    let (ok, value) = ba_cmd(false, &["render.frame", "--out", &plain_out]);
+    assert!(
+        !ok,
+        "an unflagged call must queue for the held slot: {value}"
+    );
+    assert_eq!(value["error"]["code"], "TIMEOUT", "{value}");
+    let _ = ba_cmd(false, &["daemon", "stop"]);
 }
 
 fn ba_commands_terminal(view: &Value) -> bool {

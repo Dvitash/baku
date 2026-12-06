@@ -139,18 +139,19 @@ fn with_gpu_admission(mut spec: CommandSpec) -> CommandSpec {
             "gpu_slot".into(),
             serde_json::json!({
                 "type": "object",
-                "description": "Present with gpu_wait_ms: the GPU slot the call held while it rendered (released when the call returned).",
+                "description": "Present with gpu_wait_ms: the GPU slot the call held while it rendered (released when the call returned), or mode 'external' when an external scheduler had admitted the call.",
                 "properties": {
-                    "slot": {"type": "integer", "minimum": 1, "description": "Slot number (1-based)."},
+                    "mode": {"type": "string", "enum": ["slot", "external"], "description": "slot: the call took a blender-agent GPU slot. external: the request carried gpu_admitted (BLENDER_AGENT_GPU_ADMITTED=1 in the client's or daemon's environment, set by an external scheduler that already holds GPU admission), so no slot was taken."},
+                    "slot": {"type": ["integer", "null"], "minimum": 1, "description": "Slot number (1-based); null in external mode."},
                     "slots": {"type": "integer", "minimum": 1, "description": "config.gpu_slots."},
-                    "lock": {"type": "string", "description": "Lock file of the slot ('<gpu_slot_prefix>-<slot>.lock')."},
+                    "lock": {"type": ["string", "null"], "description": "Lock file of the slot ('<gpu_slot_prefix>-<slot>.lock'); null in external mode."},
                     "waited_for": {"type": ["string", "null"], "enum": ["slot", "vram", null], "description": "What it queued for last: 'slot' (all slots taken), 'vram' (free VRAM below gpu_min_free_mib), or null (granted at once)."},
                     "min_free_mib": {"type": "integer", "description": "config.gpu_min_free_mib."},
                     "free_vram_mib": {"type": ["integer", "null"], "description": "Free VRAM of the card when the slot was granted, or null when not checked."},
                     "vram_check": {"type": "string", "enum": ["off", "ok", "unknown"], "description": "off: gpu_min_free_mib is 0; ok: free VRAM reached it; unknown: VRAM cannot be measured on this machine, so it was not checked."},
                     "warnings": {"type": "array", "items": {"type": "object"}, "description": "VRAM_UNKNOWN once per daemon when gpu_min_free_mib is set but VRAM cannot be measured."}
                 },
-                "required": ["slot", "slots", "lock", "waited_for", "min_free_mib", "free_vram_mib", "vram_check", "warnings"],
+                "required": ["mode", "slot", "slots", "lock", "waited_for", "min_free_mib", "free_vram_mib", "vram_check", "warnings"],
                 "additionalProperties": false
             }),
         );

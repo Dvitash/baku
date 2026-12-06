@@ -104,6 +104,8 @@ pub struct NewJob {
     pub session_id: String,
     /// Optional total for progress views before the first event arrives.
     pub total_frames: i32,
+    /// The submitting request held external GPU admission (`Request::gpu_admitted`).
+    pub gpu_admitted: bool,
 }
 
 #[derive(Debug, Clone)]
@@ -131,6 +133,8 @@ pub struct JobRecord {
     pub result: Option<Value>,
     pub error: Option<ErrorBody>,
     pub events: Vec<ProgressEvent>,
+    /// Copied from [`NewJob::gpu_admitted`].
+    pub gpu_admitted: bool,
 }
 
 impl JobRecord {
@@ -275,6 +279,7 @@ impl JobQueue {
             result: None,
             error: None,
             events: Vec::new(),
+            gpu_admitted: job.gpu_admitted,
         };
         g.jobs.insert(id.clone(), record.clone());
         g.order.push(id.clone());
@@ -794,6 +799,7 @@ mod tests {
             priority_label: "test".to_string(),
             session_id: "test".to_string(),
             total_frames: 3,
+            gpu_admitted: false,
         }
     }
 

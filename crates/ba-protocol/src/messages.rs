@@ -7,12 +7,32 @@ use serde_json::Value;
 
 pub const PROTOCOL_VERSION: &str = "2.0";
 
+/// Environment variable an external scheduler sets while it holds GPU admission for the
+/// command it runs (for example a flock-based GPU slot wrapper). Clients copy it into each
+/// request's `gpu_admitted`; a daemon whose own environment has it treats every call as
+/// admitted.
+pub const ENV_GPU_ADMITTED: &str = "BLENDER_AGENT_GPU_ADMITTED";
+
+/// True when [`ENV_GPU_ADMITTED`] is set to 1/true/yes/on in this process.
+pub fn env_gpu_admitted() -> bool {
+    std::env::var(ENV_GPU_ADMITTED).is_ok_and(|v| {
+        matches!(
+            v.trim().to_ascii_lowercase().as_str(),
+            "1" | "true" | "yes" | "on"
+        )
+    })
+}
+
 #[derive(Debug, Clone, Serialize)]
 pub struct Request {
     pub id: Option<String>,
     pub cmd: String,
     pub params: Value,
     pub token: Option<String>,
+    /// The caller already holds GPU admission from an external scheduler: renders of this call
+    /// take no blender-agent GPU slot. Omitted from the wire when false.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub gpu_admitted: bool,
 }
 
 /// Mirror of `Request` used to derive field parsing; `Deserialize` below only
@@ -26,6 +46,8 @@ struct RequestRepr {
     params: Value,
     #[serde(default)]
     token: Option<String>,
+    #[serde(default)]
+    gpu_admitted: bool,
 }
 
 impl From<RequestRepr> for Request {
@@ -35,6 +57,7 @@ impl From<RequestRepr> for Request {
             cmd: repr.cmd,
             params: repr.params,
             token: repr.token,
+            gpu_admitted: repr.gpu_admitted,
         }
     }
 }
@@ -52,6 +75,7 @@ impl Request {
             cmd: cmd.into(),
             params,
             token: None,
+            gpu_admitted: false,
         }
     }
 
@@ -62,6 +86,11 @@ impl Request {
 
     pub fn with_token(mut self, token: impl Into<String>) -> Self {
         self.token = Some(token.into());
+        self
+    }
+
+    pub fn with_gpu_admitted(mut self, admitted: bool) -> Self {
+        self.gpu_admitted = admitted;
         self
     }
 }

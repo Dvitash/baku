@@ -1978,11 +1978,12 @@ Invoke a Blender operator with a pre-flight poll check and optional context over
 | Field | Type | Description |
 | --- | --- | --- |
 | `active_object` | null | string | — |
-| `gpu_slot` | object | Present with gpu_wait_ms: the GPU slot the call held while it rendered (released when the call returned). |
+| `gpu_slot` | object | Present with gpu_wait_ms: the GPU slot the call held while it rendered (released when the call returned), or mode 'external' when an external scheduler had admitted the call. |
 | `gpu_slot.free_vram_mib` | integer | null | Free VRAM of the card when the slot was granted, or null when not checked. |
-| `gpu_slot.lock` | string | Lock file of the slot ('<gpu_slot_prefix>-<slot>.lock'). |
+| `gpu_slot.lock` | null | string | Lock file of the slot ('<gpu_slot_prefix>-<slot>.lock'); null in external mode. |
 | `gpu_slot.min_free_mib` | integer | config.gpu_min_free_mib. |
-| `gpu_slot.slot` | integer (min 1) | Slot number (1-based). |
+| `gpu_slot.mode` | enum("slot" | "external") | slot: the call took a blender-agent GPU slot. external: the request carried gpu_admitted (BLENDER_AGENT_GPU_ADMITTED=1 in the client's or daemon's environment, set by an external scheduler that already holds GPU admission), so no slot was taken. |
+| `gpu_slot.slot` | integer | null (min 1) | Slot number (1-based); null in external mode. |
 | `gpu_slot.slots` | integer (min 1) | config.gpu_slots. |
 | `gpu_slot.vram_check` | enum("off" | "ok" | "unknown") | off: gpu_min_free_mib is 0; ok: free VRAM reached it; unknown: VRAM cannot be measured on this machine, so it was not checked. |
 | `gpu_slot.waited_for` | enum("slot" | "vram" | null) | What it queued for last: 'slot' (all slots taken), 'vram' (free VRAM below gpu_min_free_mib), or null (granted at once). |
@@ -4583,11 +4584,12 @@ Start or stop this session's warm worker daemons (exactly size of them).
 | Field | Type | Description |
 | --- | --- | --- |
 | `gpu` | boolean | Workers have GPU init (same as this session). |
-| `gpu_slot` | object | Present with gpu_wait_ms: the GPU slot the call held while it rendered (released when the call returned). |
+| `gpu_slot` | object | Present with gpu_wait_ms: the GPU slot the call held while it rendered (released when the call returned), or mode 'external' when an external scheduler had admitted the call. |
 | `gpu_slot.free_vram_mib` | integer | null | Free VRAM of the card when the slot was granted, or null when not checked. |
-| `gpu_slot.lock` | string | Lock file of the slot ('<gpu_slot_prefix>-<slot>.lock'). |
+| `gpu_slot.lock` | null | string | Lock file of the slot ('<gpu_slot_prefix>-<slot>.lock'); null in external mode. |
 | `gpu_slot.min_free_mib` | integer | config.gpu_min_free_mib. |
-| `gpu_slot.slot` | integer (min 1) | Slot number (1-based). |
+| `gpu_slot.mode` | enum("slot" | "external") | slot: the call took a blender-agent GPU slot. external: the request carried gpu_admitted (BLENDER_AGENT_GPU_ADMITTED=1 in the client's or daemon's environment, set by an external scheduler that already holds GPU admission), so no slot was taken. |
+| `gpu_slot.slot` | integer | null (min 1) | Slot number (1-based); null in external mode. |
 | `gpu_slot.slots` | integer (min 1) | config.gpu_slots. |
 | `gpu_slot.vram_check` | enum("off" | "ok" | "unknown") | off: gpu_min_free_mib is 0; ok: free VRAM reached it; unknown: VRAM cannot be measured on this machine, so it was not checked. |
 | `gpu_slot.waited_for` | enum("slot" | "vram" | null) | What it queued for last: 'slot' (all slots taken), 'vram' (free VRAM below gpu_min_free_mib), or null (granted at once). |
@@ -5022,11 +5024,12 @@ Render a grid contact sheet of sampled frames with pixel-font frame or custom la
 | `frame_ms` | number | Average per-frame render time in milliseconds. |
 | `frame_times_ms` | array<number> | Per-frame wall times in milliseconds, in grid order, from each tile's file write (the first also holds render setup and shader compilation; see first_frame_ms / warmup_ms). Falls back to the average when Blender reports a different frame count. |
 | `frames` | array<integer> | — |
-| `gpu_slot` | object | Present with gpu_wait_ms: the GPU slot the call held while it rendered (released when the call returned). |
+| `gpu_slot` | object | Present with gpu_wait_ms: the GPU slot the call held while it rendered (released when the call returned), or mode 'external' when an external scheduler had admitted the call. |
 | `gpu_slot.free_vram_mib` | integer | null | Free VRAM of the card when the slot was granted, or null when not checked. |
-| `gpu_slot.lock` | string | Lock file of the slot ('<gpu_slot_prefix>-<slot>.lock'). |
+| `gpu_slot.lock` | null | string | Lock file of the slot ('<gpu_slot_prefix>-<slot>.lock'); null in external mode. |
 | `gpu_slot.min_free_mib` | integer | config.gpu_min_free_mib. |
-| `gpu_slot.slot` | integer (min 1) | Slot number (1-based). |
+| `gpu_slot.mode` | enum("slot" | "external") | slot: the call took a blender-agent GPU slot. external: the request carried gpu_admitted (BLENDER_AGENT_GPU_ADMITTED=1 in the client's or daemon's environment, set by an external scheduler that already holds GPU admission), so no slot was taken. |
+| `gpu_slot.slot` | integer | null (min 1) | Slot number (1-based); null in external mode. |
 | `gpu_slot.slots` | integer (min 1) | config.gpu_slots. |
 | `gpu_slot.vram_check` | enum("off" | "ok" | "unknown") | off: gpu_min_free_mib is 0; ok: free VRAM reached it; unknown: VRAM cannot be measured on this machine, so it was not checked. |
 | `gpu_slot.waited_for` | enum("slot" | "vram" | null) | What it queued for last: 'slot' (all slots taken), 'vram' (free VRAM below gpu_min_free_mib), or null (granted at once). |
@@ -5172,11 +5175,12 @@ Render one frame with the scene's render settings, or per-call overrides.
 | `file_format` | string | File format written (file_format param, else the scene's). |
 | `first_render_in_session` | boolean | True when this was the first render with this engine in this daemon process, so its time includes one-off EEVEE shader compilation / Cycles kernel loading (served from the on-disk shader caches when they are warm). Later renders reuse compiled shaders, except for new or changed materials. |
 | `frame` | integer | — |
-| `gpu_slot` | object | Present with gpu_wait_ms: the GPU slot the call held while it rendered (released when the call returned). |
+| `gpu_slot` | object | Present with gpu_wait_ms: the GPU slot the call held while it rendered (released when the call returned), or mode 'external' when an external scheduler had admitted the call. |
 | `gpu_slot.free_vram_mib` | integer | null | Free VRAM of the card when the slot was granted, or null when not checked. |
-| `gpu_slot.lock` | string | Lock file of the slot ('<gpu_slot_prefix>-<slot>.lock'). |
+| `gpu_slot.lock` | null | string | Lock file of the slot ('<gpu_slot_prefix>-<slot>.lock'); null in external mode. |
 | `gpu_slot.min_free_mib` | integer | config.gpu_min_free_mib. |
-| `gpu_slot.slot` | integer (min 1) | Slot number (1-based). |
+| `gpu_slot.mode` | enum("slot" | "external") | slot: the call took a blender-agent GPU slot. external: the request carried gpu_admitted (BLENDER_AGENT_GPU_ADMITTED=1 in the client's or daemon's environment, set by an external scheduler that already holds GPU admission), so no slot was taken. |
+| `gpu_slot.slot` | integer | null (min 1) | Slot number (1-based); null in external mode. |
 | `gpu_slot.slots` | integer (min 1) | config.gpu_slots. |
 | `gpu_slot.vram_check` | enum("off" | "ok" | "unknown") | off: gpu_min_free_mib is 0; ok: free VRAM reached it; unknown: VRAM cannot be measured on this machine, so it was not checked. |
 | `gpu_slot.waited_for` | enum("slot" | "vram" | null) | What it queued for last: 'slot' (all slots taken), 'vram' (free VRAM below gpu_min_free_mib), or null (granted at once). |
@@ -5268,11 +5272,12 @@ Render a fast preview still using workbench, eevee_fast or eevee_full, with pixe
 | `engine` | string | Render engine the preview mode used. |
 | `first_render_in_session` | boolean | True when this was the first render with this engine in this daemon process, so its time includes one-off EEVEE shader compilation / Cycles kernel loading (served from the on-disk shader caches when they are warm). Later renders reuse compiled shaders, except for new or changed materials. |
 | `frame` | integer | — |
-| `gpu_slot` | object | Present with gpu_wait_ms: the GPU slot the call held while it rendered (released when the call returned). |
+| `gpu_slot` | object | Present with gpu_wait_ms: the GPU slot the call held while it rendered (released when the call returned), or mode 'external' when an external scheduler had admitted the call. |
 | `gpu_slot.free_vram_mib` | integer | null | Free VRAM of the card when the slot was granted, or null when not checked. |
-| `gpu_slot.lock` | string | Lock file of the slot ('<gpu_slot_prefix>-<slot>.lock'). |
+| `gpu_slot.lock` | null | string | Lock file of the slot ('<gpu_slot_prefix>-<slot>.lock'); null in external mode. |
 | `gpu_slot.min_free_mib` | integer | config.gpu_min_free_mib. |
-| `gpu_slot.slot` | integer (min 1) | Slot number (1-based). |
+| `gpu_slot.mode` | enum("slot" | "external") | slot: the call took a blender-agent GPU slot. external: the request carried gpu_admitted (BLENDER_AGENT_GPU_ADMITTED=1 in the client's or daemon's environment, set by an external scheduler that already holds GPU admission), so no slot was taken. |
+| `gpu_slot.slot` | integer | null (min 1) | Slot number (1-based); null in external mode. |
 | `gpu_slot.slots` | integer (min 1) | config.gpu_slots. |
 | `gpu_slot.vram_check` | enum("off" | "ok" | "unknown") | off: gpu_min_free_mib is 0; ok: free VRAM reached it; unknown: VRAM cannot be measured on this machine, so it was not checked. |
 | `gpu_slot.waited_for` | enum("slot" | "vram" | null) | What it queued for last: 'slot' (all slots taken), 'vram' (free VRAM below gpu_min_free_mib), or null (granted at once). |
@@ -5399,11 +5404,12 @@ Render a frame range to frame_####.png files, optionally chunked across warm wor
 | `frame_stats[].is_blank` | boolean | — |
 | `frame_stats[].mean_luma` | number | — |
 | `frames_rendered` | integer | — |
-| `gpu_slot` | object | Present with gpu_wait_ms: the GPU slot the call held while it rendered (released when the call returned). |
+| `gpu_slot` | object | Present with gpu_wait_ms: the GPU slot the call held while it rendered (released when the call returned), or mode 'external' when an external scheduler had admitted the call. |
 | `gpu_slot.free_vram_mib` | integer | null | Free VRAM of the card when the slot was granted, or null when not checked. |
-| `gpu_slot.lock` | string | Lock file of the slot ('<gpu_slot_prefix>-<slot>.lock'). |
+| `gpu_slot.lock` | null | string | Lock file of the slot ('<gpu_slot_prefix>-<slot>.lock'); null in external mode. |
 | `gpu_slot.min_free_mib` | integer | config.gpu_min_free_mib. |
-| `gpu_slot.slot` | integer (min 1) | Slot number (1-based). |
+| `gpu_slot.mode` | enum("slot" | "external") | slot: the call took a blender-agent GPU slot. external: the request carried gpu_admitted (BLENDER_AGENT_GPU_ADMITTED=1 in the client's or daemon's environment, set by an external scheduler that already holds GPU admission), so no slot was taken. |
+| `gpu_slot.slot` | integer | null (min 1) | Slot number (1-based); null in external mode. |
 | `gpu_slot.slots` | integer (min 1) | config.gpu_slots. |
 | `gpu_slot.vram_check` | enum("off" | "ok" | "unknown") | off: gpu_min_free_mib is 0; ok: free VRAM reached it; unknown: VRAM cannot be measured on this machine, so it was not checked. |
 | `gpu_slot.waited_for` | enum("slot" | "vram" | null) | What it queued for last: 'slot' (all slots taken), 'vram' (free VRAM below gpu_min_free_mib), or null (granted at once). |

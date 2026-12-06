@@ -39,6 +39,7 @@ When the daemon is launched with `BLENDER_AGENT_TOKEN` (or `--token-file`), ever
 | `cmd` | string | **Yes** | Dot-namespaced command name from `SPEC_REGISTRY`; an unknown or empty name is answered with `UNKNOWN_COMMAND`. |
 | `params` | object | Optional | Command arguments validated against `CommandSpec.params_schema` (defaults to `{}`). |
 | `token` | string | Conditional | Required whenever the daemon was started with an auth token. |
+| `gpu_admitted` | boolean | Optional | `true` when an external scheduler already holds GPU admission for this call (clients copy `BLENDER_AGENT_GPU_ADMITTED=1` from their environment): its renders take no blender-agent GPU slot and report `gpu_slot.mode: "external"`. Background jobs keep the flag of the request that submitted them. Omitted (false) by default. |
 
 A request body **must** be a JSON object. Arrays (including serde's positional
 struct form, e.g. `[null, ""]`), strings, numbers, booleans and `null` are

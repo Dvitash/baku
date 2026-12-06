@@ -11,6 +11,12 @@
 //! render (render.sequence slices, pool.prewarm, the pool's VRAM probe frame), and workers take
 //! no slot of their own. How many workers start is limited by the pool's VRAM guard.
 //!
+//! External schedulers: a call made while an outside scheduler already holds GPU admission for
+//! it (`Request::gpu_admitted`, which clients copy from BLENDER_AGENT_GPU_ADMITTED, or that
+//! variable in the daemon's own environment) takes no slot; its result reports
+//! `gpu_slot.mode = "external"`. Admission is per call: a daemon auto-started by such a client
+//! does not inherit the variable, so its later unwrapped calls queue for slots as usual.
+//!
 //! Waiting honours job.cancel (background jobs), daemon shutdown ([`interrupt_waits`]) and, for
 //! synchronous requests, config.default_timeout_ms. Results of commands that took a slot get
 //! `gpu_wait_ms` and a `gpu_slot` object.
@@ -32,11 +38,39 @@ pub struct Settings {
     prefix: PathBuf,
     /// Longest wait of a synchronous request (None = no limit).
     timeout: Option<Duration>,
+    /// An external scheduler admitted this call: take no slot.
+    external: bool,
 }
 
 /// Admission settings for a command in this daemon, or None when its renders take no slot.
 pub fn settings(config: &BaConfig, gpu_engine: bool) -> Option<Settings> {
-    settings_for(config, gpu_engine, super::pool::worker_index().is_some())
+    settings_for(config, gpu_engine, super::pool::worker_index().is_some()).map(|mut s| {
+        s.external = externally_admitted();
+        s
+    })
+}
+
+thread_local! {
+    static CALL_ADMITTED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Whether the current call was admitted by an external scheduler: the request said so
+/// ([`with_admitted`]) or this daemon's own environment sets BLENDER_AGENT_GPU_ADMITTED.
+fn externally_admitted() -> bool {
+    static DAEMON_ENV: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    CALL_ADMITTED.with(|c| c.get()) || *DAEMON_ENV.get_or_init(ba_protocol::env_gpu_admitted)
+}
+
+/// Run `f` (one request or job) with its `Request::gpu_admitted` flag.
+pub fn with_admitted<T>(admitted: bool, f: impl FnOnce() -> T) -> T {
+    struct Restore(bool);
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            CALL_ADMITTED.with(|c| c.set(self.0));
+        }
+    }
+    let _restore = Restore(CALL_ADMITTED.with(|c| c.replace(admitted)));
+    f()
 }
 
 /// [`settings`] for a daemon that is (`pool_worker`) or is not a pool worker: workers render
@@ -55,6 +89,7 @@ pub fn settings_for(config: &BaConfig, gpu_engine: bool, pool_worker: bool) -> O
         prefix,
         timeout: (config.default_timeout_ms > 0)
             .then(|| Duration::from_millis(config.default_timeout_ms)),
+        external: false,
     })
 }
 
@@ -127,12 +162,31 @@ pub fn run_command(
 /// Take a GPU slot for the rest of the current command, queueing until one is free.
 pub fn acquire() -> Result<(), CommandError> {
     let pending = SCOPE.with(|s| match s.borrow().as_ref() {
-        Some(scope) if scope.held.is_none() => scope.settings.clone(),
+        Some(scope) if scope.held.is_none() && scope.report.is_none() => scope.settings.clone(),
         _ => None,
     });
     let Some(settings) = pending else {
         return Ok(());
     };
+    if settings.external {
+        let report = json!({
+            "mode": "external",
+            "slot": null,
+            "slots": settings.slots,
+            "lock": null,
+            "waited_for": null,
+            "min_free_mib": settings.min_free_mib,
+            "free_vram_mib": null,
+            "vram_check": "off",
+            "warnings": [],
+        });
+        SCOPE.with(|s| {
+            if let (Some(scope), Value::Object(report)) = (s.borrow_mut().as_mut(), report) {
+                scope.report = Some(report);
+            }
+        });
+        return Ok(());
+    }
     let mut request = SlotRequest::new(settings.slots, settings.min_free_mib, &settings.prefix);
     // Background jobs wait until cancelled; a synchronous request gives up at its timeout.
     if cmd_jobs::current_scope().is_none() {
@@ -162,6 +216,7 @@ pub fn acquire() -> Result<(), CommandError> {
         warnings.push(json!({"code": "VRAM_UNKNOWN", "message": message}));
     }
     let report = json!({
+        "mode": "slot",
         "slot": admission.slot.index,
         "slots": admission.slots,
         "lock": admission.slot.path,
@@ -256,7 +311,38 @@ mod tests {
             min_free_mib: 0,
             prefix: dir.join("slot"),
             timeout: Some(Duration::from_millis(timeout_ms)),
+            external: false,
         }
+    }
+
+    #[test]
+    fn externally_admitted_calls_take_no_slot() {
+        let s = Settings {
+            external: true,
+            ..test_settings("external", 1, 100)
+        };
+        let prefix = s.prefix.clone();
+        let _other = gpu_slot::try_acquire(&prefix, 1).unwrap().unwrap();
+        let result = run_command(Some(s), || {
+            acquire()?;
+            acquire()?;
+            Ok(json!({}))
+        })
+        .unwrap();
+        assert_eq!(result["gpu_slot"]["mode"], "external", "{result}");
+        assert_eq!(result["gpu_slot"]["slot"], Value::Null);
+        assert_eq!(result["gpu_wait_ms"], 0.0);
+    }
+
+    #[test]
+    fn with_admitted_scopes_the_request_flag() {
+        assert!(!CALL_ADMITTED.with(|c| c.get()));
+        with_admitted(true, || {
+            assert!(externally_admitted());
+            with_admitted(false, || assert!(!CALL_ADMITTED.with(|c| c.get())));
+            assert!(CALL_ADMITTED.with(|c| c.get()));
+        });
+        assert!(!CALL_ADMITTED.with(|c| c.get()));
     }
 
     #[test]
@@ -310,6 +396,7 @@ mod tests {
         })
         .unwrap();
         assert_eq!(result["path"], "/x.png");
+        assert_eq!(result["gpu_slot"]["mode"], "slot");
         assert_eq!(result["gpu_slot"]["slot"], 1);
         assert_eq!(result["gpu_slot"]["slots"], 1);
         assert_eq!(result["gpu_slot"]["vram_check"], "off");

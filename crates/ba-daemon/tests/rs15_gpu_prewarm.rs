@@ -49,6 +49,7 @@ impl Client {
             cmd: cmd.to_string(),
             params,
             token: None,
+            gpu_admitted: false,
         };
         write_frame(&mut self.stream, &request).expect("write request");
         let value: Value = read_frame(&mut self.stream)
@@ -69,6 +70,7 @@ impl Client {
             cmd: cmd.to_string(),
             params,
             token: None,
+            gpu_admitted: false,
         };
         write_frame(&mut self.stream, &request).expect("write request");
         let mut events = Vec::new();

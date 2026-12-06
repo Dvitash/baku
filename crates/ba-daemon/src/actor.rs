@@ -75,6 +75,10 @@ impl Actor {
     }
 
     fn dispatch(&mut self, req: &Request) -> Response {
+        handlers::gpu::with_admitted(req.gpu_admitted, || self.dispatch_admitted(req))
+    }
+
+    fn dispatch_admitted(&mut self, req: &Request) -> Response {
         let started = Instant::now();
         let params = if req.params.is_null() {
             json!({})
@@ -185,7 +189,9 @@ impl Actor {
             job_id, job.cmd, job.priority_label, job.priority
         ));
         let started = Instant::now();
-        let outcome = cmd_jobs::with_job_scope(Arc::clone(&scope), || self.execute_kind(&job));
+        let outcome = cmd_jobs::with_job_scope(Arc::clone(&scope), || {
+            handlers::gpu::with_admitted(job.gpu_admitted, || self.execute_kind(&job))
+        });
         let elapsed = started.elapsed().as_secs_f64() * 1000.0;
         let cancelled = cancel.load(Ordering::Relaxed) || self.queue.is_cancel_requested(&job_id);
         // A cancel that loses the race against a command that already finished is
@@ -220,6 +226,7 @@ impl Actor {
             priority_label: "low".to_string(),
             session_id: self.state.session_id.clone(),
             total_frames: 1,
+            gpu_admitted: false,
         });
         log(&format!("queued startup prewarm as {}", job.id));
     }

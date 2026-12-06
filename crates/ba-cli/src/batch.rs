@@ -176,6 +176,7 @@ fn parse_line(line: &str, index: usize) -> Result<Request, (Value, String)> {
                 cmd: command,
                 params,
                 token: None,
+                gpu_admitted: ba_protocol::env_gpu_admitted(),
             })
         }
         Ok(Value::String(command)) => Ok(Request {
@@ -183,6 +184,7 @@ fn parse_line(line: &str, index: usize) -> Result<Request, (Value, String)> {
             cmd: command,
             params: json!({}),
             token: None,
+            gpu_admitted: ba_protocol::env_gpu_admitted(),
         }),
         Ok(_) => Err((
             fallback_id,
@@ -195,6 +197,7 @@ fn parse_line(line: &str, index: usize) -> Result<Request, (Value, String)> {
                     cmd: line.to_string(),
                     params: json!({}),
                     token: None,
+                    gpu_admitted: ba_protocol::env_gpu_admitted(),
                 })
             } else {
                 Err((fallback_id, format!("invalid JSON: {error}")))

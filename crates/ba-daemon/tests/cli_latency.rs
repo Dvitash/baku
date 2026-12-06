@@ -164,6 +164,7 @@ fn fresh_connection_and_cli_process_ping_have_no_poll_delay() {
         cmd: "session.ping".into(),
         params: json!({}),
         token: Some(token.clone()),
+        gpu_admitted: false,
     };
     // Warm up 2 connections.
     for _ in 0..2 {
@@ -266,6 +267,7 @@ fn fresh_connection_and_cli_process_ping_have_no_poll_delay() {
         cmd: "session.shutdown".into(),
         params: json!({}),
         token: Some(token),
+        gpu_admitted: false,
     };
     if let Ok(mut s) = UnixStream::connect(&sock_path) {
         let _ = write_frame(&mut s, &shut);

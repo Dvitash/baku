@@ -717,3 +717,23 @@ fn status_and_progress_envelopes() {
     assert_eq!(resp.ms, 0.0);
     assert!(resp.result.is_none());
 }
+
+#[test]
+fn gpu_admitted_is_optional_on_the_wire() {
+    let plain = serde_json::to_value(Request::new("render.frame", json!({}))).unwrap();
+    assert!(
+        plain.get("gpu_admitted").is_none(),
+        "omitted when false: {plain}"
+    );
+    let admitted =
+        serde_json::to_value(Request::new("render.frame", json!({})).with_gpu_admitted(true))
+            .unwrap();
+    assert_eq!(admitted["gpu_admitted"], true);
+    let old: Request = serde_json::from_value(json!({"cmd": "render.frame"})).unwrap();
+    assert!(
+        !old.gpu_admitted,
+        "requests from older clients are not admitted"
+    );
+    let back: Request = serde_json::from_value(admitted).unwrap();
+    assert!(back.gpu_admitted);
+}

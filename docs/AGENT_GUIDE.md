@@ -196,8 +196,9 @@ only while a command renders (`render.preview`, `render.frame`, `render.contact_
 when the command returns. When every slot is taken the render waits in the daemon, and its
 result reports `gpu_wait_ms` and `gpu_slot` (slot, what it waited for, free VRAM). So:
 
-- Keep one warm GPU session and send renders to it. Don't wrap renders in slot scripts and
-  don't start and stop daemons per render; an idle session holds no slot.
+- **Don't wrap ba renders** in GPU-slot scripts (such as `gpu-slot.sh`), and don't start
+  and stop daemons per render. Keep one warm GPU session and send renders to it; ba admits
+  each render itself, and an idle session holds no slot.
 - A synchronous render gives up after `config.default_timeout_ms` with `TIMEOUT`. A
   background render (`background: true`) waits in `job.status` stage `gpu_wait` until it
   gets a slot, and `job.cancel` stops it. Stopping the session also ends the wait.
@@ -216,6 +217,16 @@ count against one budget. The free-VRAM reading is the whole card's (`nvidia-smi
 that idle warm daemons and pool workers hold counts as used. Where VRAM cannot be measured
 (non-NVIDIA GPUs today) the check is skipped, the first render reports a `VRAM_UNKNOWN`
 warning, and the slots still apply.
+
+For external schedulers: a scheduler that already holds GPU admission for the command it
+runs sets `BLENDER_AGENT_GPU_ADMITTED=1` in that command's environment. ba then takes no
+slot for those calls and reports `gpu_slot.mode: "external"` (otherwise `"slot"`).
+Admission is per call: the `ba` CLI and the MCP server copy the variable into each request
+(`gpu_admitted` in the request envelope), so it also applies when they talk to a daemon
+started earlier without it. A daemon the CLI auto-starts does not inherit the variable,
+because it outlives the scheduler's admission, so its later calls without the variable queue
+for slots as usual. A `ba-daemon` started with the variable in its own environment treats
+all its calls as admitted.
 
 **Shader compilation vs render time.** A fresh daemon compiles EEVEE shaders on its
 first render unless the on-disk caches still hold them. On machines with an NVIDIA driver, daemons set the NVIDIA cache
@@ -340,6 +351,8 @@ interactive look-dev:
   sessions.
 - Use small previews while iterating; submit the final sequence as one job rather than
   many synchronous calls.
+- Don't wrap ba renders, sequences or pool work in GPU-slot scripts or start a daemon per
+  render: renders queue for a GPU slot inside ba (section 4).
 - Always stop what you started: `ba daemon stop --session NAME` (it stops the session's
   workers too). Never leave a daemon or render holding VRAM for the next task.
 
