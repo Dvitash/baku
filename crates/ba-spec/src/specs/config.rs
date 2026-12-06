@@ -1,11 +1,12 @@
 use crate::schema::{CommandExample, CommandPlane, CommandSpec};
 use serde_json::{Value, json};
 
-const CONFIG_KEYS: [&str; 13] = [
+const CONFIG_KEYS: [&str; 14] = [
     "gpu",
     "default_engine",
     "cycles_device",
     "pool_size",
+    "max_workers",
     "prewarm_shaders",
     "cache_dir",
     "default_timeout_ms",
@@ -38,7 +39,14 @@ fn config_properties() -> Value {
             "type": "integer",
             "minimum": 0,
             "maximum": 64,
-            "description": "Number of warm worker daemons kept by the supervisor (0 disables the pool)."
+            "description": "Pool size last set by pool.scale (written to the config file). Informational: no daemon spawns workers from this value at start, so a config file never allocates VRAM; call pool.scale."
+        },
+        "max_workers": {
+            "type": "integer",
+            "minimum": 1,
+            "maximum": 64,
+            "default": 8,
+            "description": "Cap on warm worker daemons one session may run: pool.scale, pool.prewarm workers and render.sequence workers are clamped to it (with a warning). Env BLENDER_AGENT_MAX_WORKERS."
         },
         "prewarm_shaders": {
             "type": "boolean",

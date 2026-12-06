@@ -445,9 +445,9 @@ pub fn specs() -> Vec<CommandSpec> {
             name: "render.sequence".into(),
             category: "render".into(),
             summary: "Render a frame range to frame_####.png files, optionally chunked across warm workers and encoded to MP4.".into(),
-            description: "Renders frame_start..frame_end (with step) into out_dir as frame_####.png. Work is split into contiguous chunks; each chunk is rendered by ONE ba_render_anim call so the render dependency graph and shaders are reused across frames, and per-chunk timings are reported. workers=1 uses the warm in-process daemon; workers>1 fans chunks out to the warm ba-daemon worker pool (configure it with pool.scale/pool.prewarm) and verifies every expected frame file exists. Optional encode_mp4 assembles the frames with ffmpeg (H.264, yuv420p, scene fps unless fps is given). Render overrides are restored afterwards; the persistent scene settings are untouched. Returns the output directory, frame file list, chunk timings and optional video path.".into(),
+            description: "Renders frame_start..frame_end (with step) into out_dir as frame_####.png. Work is split into contiguous chunks; each chunk is rendered by ONE ba_render_anim call so the render dependency graph and shaders are reused across frames, and per-chunk timings are reported. workers=1 renders in this session daemon. workers>1 (default: the pool size from pool.scale, 1 without a pool) splits the frames into that many contiguous slices across this session's warm worker daemons: the pool grows to that size if needed (clamped by max_workers and, in GPU sessions, the VRAM guard; see pool_warnings), each worker opens a copy of the session's current state and renders its slice with the same parameters, and the frames are identical to a workers=1 render (same scene, same seeds). Progress is the sum of the workers' frames; job.cancel cancels every worker's slice. frame_stats, suspect_frames and warnings are computed here over the merged sequence in frame order; fewer than two available workers falls back to rendering here, with a warning. Every expected frame file is verified to exist. Optional encode_mp4 assembles the frames with ffmpeg (H.264, yuv420p, scene fps unless fps is given). Render overrides are restored afterwards; the persistent scene settings are untouched. Returns the output directory, frame file list, chunk timings and optional video path.".into(),
             when_to_use: "Use for full animation output to disk or a review MP4. Use render.contact_sheet for quick motion review, render.frame for one final still, and render.preview for look-dev. Prefer workers>1 only when the scene has multiple parallel-safe chunks and the pool is warm.".into(),
-            side_effects: "Writes one PNG per rendered frame into out_dir (and may overwrite existing frame_####.png files) and optionally an MP4. Temporarily overrides resolution/samples/engine and restores them. Spawns/uses warm worker daemons when workers>1 and runs ffmpeg when encode_mp4 is set.".into(),
+            side_effects: "Writes one PNG per rendered frame into out_dir (and may overwrite existing frame_####.png files) and optionally an MP4. Temporarily overrides resolution/samples/engine and restores them. With workers>1, may start pool workers (see pool.scale) and saves a temporary copy of the scene for them (removed afterwards). Runs ffmpeg when encode_mp4 is set.".into(),
             cost_hint: "~370 ms/frame for 320x180 eevee_fast via one ba_render_anim (2.9x faster than per-frame calls); ~560 ms/frame at 1080p/12 spp; Workbench several ms/frame".into(),
             params_schema: json!({
                 "type": "object",
@@ -461,7 +461,7 @@ pub fn specs() -> Vec<CommandSpec> {
                         "description": "Directory that receives frame_####.png files; it is created when missing."
                     },
                     "chunk_size": {"type": "integer", "minimum": 1, "maximum": 10000, "description": "Frames per chunk (default 10)."},
-                    "workers": {"type": "integer", "minimum": 1, "maximum": 16, "description": "Parallel warm daemon workers (default 1 = current warm session)."},
+                    "workers": {"type": "integer", "minimum": 1, "maximum": 16, "description": "Pool workers to split the frames across (default: the current pool size, or 1 without a pool; 1 renders in this session daemon)."},
                     "width": {"type": "integer", "minimum": 16, "maximum": 16384, "description": "Optional render width override in pixels."},
                     "height": {"type": "integer", "minimum": 16, "maximum": 16384, "description": "Optional render height override in pixels."},
                     "percentage": {"type": "integer", "minimum": 1, "maximum": 200, "description": "Optional resolution percentage override."},
@@ -481,6 +481,8 @@ pub fn specs() -> Vec<CommandSpec> {
                 "properties": {
                     "out_dir": {"type": "string"},
                     "frames_rendered": {"type": "integer"},
+                    "frame_count": {"type": "integer", "minimum": 1, "description": "Frames the range selects."},
+                    "chunk_size": {"type": "integer", "minimum": 1, "description": "Frames per ba_render_anim call (per worker when workers > 1)."},
                     "frame_files": {"type": "array", "items": {"type": "string"}},
                     "chunks": {
                         "type": "array",
@@ -504,7 +506,12 @@ pub fn specs() -> Vec<CommandSpec> {
                     "first_render_in_session": {"type": "boolean", "description": "True when this was the first render with this engine in this daemon process."},
                     "total_ms": {"type": "number"},
                     "video_path": {"type": ["string", "null"]},
-                    "workers": {"type": "integer"},
+                    "workers": {"type": "integer", "minimum": 1, "description": "Daemons that rendered the frames (1 = this session daemon)."},
+                    "pool_warnings": {
+                        "type": "array",
+                        "description": "Structured reasons fewer workers than requested rendered (MAX_WORKERS, VRAM_LIMIT, VRAM_UNKNOWN; see pool.scale); their messages are also in warnings.",
+                        "items": {"type": "object", "required": ["code", "requested", "granted", "message"]}
+                    },
                     "frame_stats": {
                         "type": "array",
                         "description": "Luminance of every written frame, in frame order.",

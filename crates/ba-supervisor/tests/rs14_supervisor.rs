@@ -435,6 +435,7 @@ fn stale_state_is_cleaned_and_reused_pid_is_never_killed() {
             started_at: 1.0,
             log_file: manager.log_path("stale").unwrap(),
             last_snapshot_path: None,
+            owner: None,
         },
     );
 
@@ -464,6 +465,7 @@ fn stale_state_is_cleaned_and_reused_pid_is_never_killed() {
             started_at: 1.0,
             log_file: manager.log_path("reused").unwrap(),
             last_snapshot_path: None,
+            owner: None,
         },
     );
     let client = manager
@@ -1342,4 +1344,69 @@ fn zero_size_pool_is_safe_and_jobs_are_rejected() {
         .run_parallel(vec![PoolJob::new("session.ping", json!({}))])
         .expect_err("no workers");
     assert!(matches!(error, SupervisorError::InvalidArgument(_)));
+}
+
+#[test]
+fn stopping_an_owner_stops_its_workers_and_nobody_elses() {
+    let tmp = TempDir::new("poolowner");
+    let argv_file = tmp.path().join("argv.json");
+    let manager = test_manager(tmp.path());
+    let _guard = SessionCleanup {
+        manager: manager.clone(),
+    };
+    manager.start("boss").expect("owner session");
+    manager.start("bystander").expect("unrelated session");
+
+    let mut owned = manager.clone();
+    owned.owner = Some("boss".to_string());
+    owned.set_daemon_launcher(fake_launcher(Some(&argv_file)));
+    let mut pool = WorkerPool::new(owned, 2).with_prefix("boss.pool");
+    let status = pool.ensure().expect("workers");
+    assert_eq!(status.ready, 2);
+    let worker_pids: Vec<u32> = status
+        .workers
+        .iter()
+        .map(|w| w.status.pid.expect("worker pid"))
+        .collect();
+    assert_eq!(
+        manager.read_record("boss.pool-0").unwrap().owner.as_deref(),
+        Some("boss")
+    );
+    // Workers learn their slot from --pool-index (the last spawned one wrote argv.json).
+    let payload: Value = serde_json::from_slice(&fs::read(&argv_file).unwrap()).unwrap();
+    let args: Vec<String> = serde_json::from_value(payload["args"].clone()).unwrap();
+    let slot = arg_value(&args, "--pool-index").expect("--pool-index");
+    assert!(slot == "0" || slot == "1", "{args:?}");
+
+    // A worker of another owner, and a session whose name only looks like a worker.
+    let mut other = manager.clone();
+    other.owner = Some("bystander".to_string());
+    other.start("bystander.pool-0").expect("foreign worker");
+    manager
+        .start("boss.pool-9")
+        .expect("lookalike without owner");
+
+    assert!(manager.stop("boss").unwrap());
+    for pid in &worker_pids {
+        wait_dead(*pid);
+    }
+    assert!(manager.read_record("boss.pool-0").is_none());
+    assert!(manager.read_record("boss.pool-1").is_none());
+    for survivor in ["bystander", "bystander.pool-0", "boss.pool-9"] {
+        assert!(
+            manager.status(survivor).unwrap().healthy,
+            "{survivor} must keep running"
+        );
+    }
+
+    // Stopping an owner that is not running (crashed, or already gone) still stops its
+    // leftover workers.
+    let mut ghost = manager.clone();
+    ghost.owner = Some("ghost".to_string());
+    ghost.start("ghost.pool-0").expect("orphaned worker");
+    let orphan = manager.read_record("ghost.pool-0").unwrap().pid;
+    assert!(!manager.stop("ghost").unwrap());
+    wait_dead(orphan);
+    assert!(manager.status("bystander.pool-0").unwrap().healthy);
+    assert!(manager.status("boss.pool-9").unwrap().healthy);
 }

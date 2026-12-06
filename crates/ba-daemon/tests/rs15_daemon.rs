@@ -317,18 +317,12 @@ fn client_scenario(socket: &Path, config_path: &Path) {
     assert_eq!(pool["pool_size"], 0);
     assert_eq!(pool["prewarmed"], false);
 
-    let scaled = ok(
-        keeper.call("pool.scale", json!({ "size": 4 })),
-        "pool.scale",
-    );
-    assert_eq!(scaled["pool_size"], 4);
-    assert_eq!(scaled["persisted"], true);
+    // This daemon is pool slot 1: workers run no pools of their own (pool_workers.rs
+    // covers a session daemon's real workers).
+    let refused = keeper.call("pool.scale", json!({ "size": 4 }));
+    assert_eq!(err_code(refused), ErrorCode::InvalidState);
     let too_big = keeper.call("pool.scale", json!({ "size": 65 }));
     assert_eq!(err_code(too_big), ErrorCode::ValidationError);
-    ok(
-        keeper.call("pool.scale", json!({ "size": 2 })),
-        "pool.scale back",
-    );
 
     // Prewarm must refuse to touch the GPU in a gpu = false daemon.
     let prewarm = ok(
@@ -713,6 +707,7 @@ fn rs15_daemon_end_to_end_without_gpu() {
         gpu: false,
         idle_shutdown: Some(Duration::from_secs(2)),
         pool_index: Some(1),
+        owner_pid: None,
         config_path: Some(config_path),
         prewarm_on_start: false,
         max_jobs_retained: 64,

@@ -23,6 +23,7 @@ pub mod paths;
 pub mod pool;
 pub mod process;
 pub mod session;
+pub mod vram;
 
 /// Re-exported so integration tests and embedders can speak the wire protocol
 /// without adding ba-protocol as a direct dependency.
@@ -45,3 +46,4 @@ pub use session::{
     DEFAULT_SESSION, DaemonLauncher, SessionClient, SessionManager, SessionRecord, SessionState,
     SessionStatus,
 };
+pub use vram::{GpuMemory, MIN_WORKER_VRAM_MIB, VRAM_HEADROOM_MIB};

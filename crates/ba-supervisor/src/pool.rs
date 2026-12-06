@@ -226,15 +226,25 @@ impl WorkerPool {
         format!("{}-{}", self.prefix, index)
     }
 
+    /// The manager that starts worker `index`: it adds `--pool-index index` so the
+    /// worker reports its slot (pool.status worker_index / role).
+    fn manager_for(&self, index: usize) -> SessionManager {
+        let mut manager = self.manager.clone();
+        manager.daemon.args.push("--pool-index".into());
+        manager.daemon.args.push(index.to_string().into());
+        manager
+    }
+
     /// Spawn every missing worker concurrently and return the resulting status.
     /// Already-warm workers are reused, so this is cheap after the first call.
     pub fn ensure(&mut self) -> Result<PoolStatus> {
-        let ids: Vec<String> = (0..self.size).map(|index| self.session_id(index)).collect();
-        let manager = &self.manager;
+        let workers: Vec<(String, SessionManager)> = (0..self.size)
+            .map(|index| (self.session_id(index), self.manager_for(index)))
+            .collect();
         let results: Vec<Result<(String, bool, f64)>> = std::thread::scope(|scope| {
-            let handles: Vec<_> = ids
+            let handles: Vec<_> = workers
                 .into_iter()
-                .map(|session_id| {
+                .map(|(session_id, manager)| {
                     scope.spawn(move || {
                         let started = Instant::now();
                         let outcome = manager.ensure_running_outcome(&session_id)?;
@@ -284,16 +294,45 @@ impl WorkerPool {
     pub fn scale(&mut self, size: usize) -> Result<PoolStatus> {
         let previous = self.size;
         if size < previous {
-            for index in size..previous {
-                let session_id = self.session_id(index);
-                self.manager.stop(&session_id)?;
-                if let Ok(mut boot) = self.boot_ms.lock() {
-                    boot.remove(&session_id);
-                }
-            }
+            self.stop_range(size..previous)?;
         }
         self.size = size;
         self.ensure()
+    }
+
+    /// Stop the workers in `range` concurrently (each one tears down its own Blender).
+    /// Returns how many were running.
+    fn stop_range(&self, range: std::ops::Range<usize>) -> Result<usize> {
+        let ids: Vec<String> = range.map(|index| self.session_id(index)).collect();
+        let manager = &self.manager;
+        let results: Vec<Result<bool>> = std::thread::scope(|scope| {
+            let handles: Vec<_> = ids
+                .iter()
+                .map(|session_id| scope.spawn(move || manager.stop(session_id)))
+                .collect();
+            handles
+                .into_iter()
+                .map(|handle| {
+                    handle.join().unwrap_or_else(|_| {
+                        Err(SupervisorError::Internal(
+                            "pool worker stop thread panicked".into(),
+                        ))
+                    })
+                })
+                .collect()
+        });
+        if let Ok(mut boot) = self.boot_ms.lock() {
+            for session_id in &ids {
+                boot.remove(session_id);
+            }
+        }
+        let mut stopped = 0;
+        for result in results {
+            if result? {
+                stopped += 1;
+            }
+        }
+        Ok(stopped)
     }
 
     pub fn status(&self) -> PoolStatus {
@@ -338,7 +377,8 @@ impl WorkerPool {
                 self.size
             )));
         }
-        self.manager.ensure_running(&self.session_id(index))
+        self.manager_for(index)
+            .ensure_running(&self.session_id(index))
     }
 
     /// Ensure the pool then render the configured tiny prewarm frame on every
@@ -366,7 +406,7 @@ impl WorkerPool {
             });
         }
         let clients: Vec<SessionClient> = (0..self.size)
-            .map(|index| self.manager.ensure_running(&self.session_id(index)))
+            .map(|index| self.worker(index))
             .collect::<Result<_>>()?;
         let started = Instant::now();
         let results: Vec<PrewarmWorkerResult> = std::thread::scope(|scope| {
@@ -430,7 +470,7 @@ impl WorkerPool {
         }
         self.ensure()?;
         let clients: Vec<SessionClient> = (0..self.size)
-            .map(|index| self.manager.ensure_running(&self.session_id(index)))
+            .map(|index| self.worker(index))
             .collect::<Result<_>>()?;
         let results: Vec<PoolJobResult> = std::thread::scope(|scope| {
             let handles: Vec<_> = jobs
@@ -499,12 +539,7 @@ impl WorkerPool {
 
     /// Stop every worker and clear boot timings. Returns how many were running.
     pub fn shutdown(&self) -> Result<usize> {
-        let mut stopped = 0;
-        for index in 0..self.size {
-            if self.manager.stop(&self.session_id(index))? {
-                stopped += 1;
-            }
-        }
+        let stopped = self.stop_range(0..self.size)?;
         if let Ok(mut boot) = self.boot_ms.lock() {
             boot.clear();
         }
@@ -515,6 +550,8 @@ impl WorkerPool {
 /// Tell each spawned worker whether it may touch the GPU and what VRAM budget
 /// the caller allows.
 fn apply_gpu_env(manager: &mut SessionManager, gpu: bool, max_vram_mb: Option<u64>) {
+    // init_gpu decides --gpu, which the daemon applies after BLENDER_AGENT_GPU.
+    manager.set_init_gpu(gpu);
     manager
         .daemon
         .env

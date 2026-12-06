@@ -274,6 +274,14 @@ thread_local! {
     static FRAME_MARKS: RefCell<Vec<Instant>> = const { RefCell::new(Vec::new()) };
 }
 
+/// Cycles device last activated by render.configure (a preference, not saved in the .blend;
+/// pool workers get it after they open the session's state).
+static LAST_CYCLES_DEVICE: Mutex<Option<String>> = Mutex::new(None);
+
+pub(crate) fn last_cycles_device() -> Option<String> {
+    LAST_CYCLES_DEVICE.lock().ok()?.clone()
+}
+
 /// Engines that already rendered once in this daemon process.
 static RENDERED_ENGINES: Mutex<BTreeSet<String>> = Mutex::new(BTreeSet::new());
 
@@ -1886,6 +1894,9 @@ pub fn handle_configure(
         let upper = device.to_uppercase();
         match eng.cycles_set_device(&upper) {
             Ok(raw) => {
+                if let Ok(mut last) = LAST_CYCLES_DEVICE.lock() {
+                    *last = Some(upper.clone());
+                }
                 cycles_info = Some(serde_json::from_str(&raw).unwrap_or_else(|_| json!(raw)));
             }
             Err(e) if requested_device.is_some() => {
@@ -2612,6 +2623,15 @@ pub fn handle_contact_sheet(
 // render.sequence
 // --------------------------------------------------------------------------- //
 
+const BLANK_WARNING: &str = "frame(s) are blank (essentially black or uniform):";
+const DIP_WARNING: &str = "frame(s) are far darker than the frame before them in the same shot:";
+
+/// The suspect-frame warnings of render.sequence. A pool worker judges only its own
+/// slice; the session judges the merged sequence and drops the workers' verdicts.
+fn is_suspect_warning(text: &str) -> bool {
+    text.contains(BLANK_WARNING) || text.contains(DIP_WARNING)
+}
+
 fn frame_png_path(out_dir: &Path, frame: i32) -> PathBuf {
     out_dir.join(format!("frame_{:04}.png", frame))
 }
@@ -2720,6 +2740,56 @@ fn encode_mp4(out_dir: &Path, frames: &[i32], fps: i32, video: &Path) -> Result<
     Ok(())
 }
 
+/// The in-process render of render.sequence: one ba_render_anim call per chunk.
+#[allow(clippy::too_many_arguments)]
+fn render_chunks(
+    eng: &BlenderEngine,
+    engine: &Option<String>,
+    frames: &[i32],
+    chunk_size: usize,
+    step: i32,
+    [width, height, percentage, samples, simplify]: [i32; 5],
+    out_dir: &Path,
+    chunks: &mut Vec<Value>,
+    chunk_intervals: &mut Vec<Vec<f64>>,
+    total_frames: &mut i32,
+) -> Result<(), CommandError> {
+    let guard = SceneFormatGuard::capture(eng);
+    let pattern = out_dir.join("frame_####");
+    let render_result: Result<(), CommandError> = (|| {
+        set_use_file_extension(eng, true)?;
+        for (chunk_start, chunk_end) in chunk_ranges(frames, chunk_size) {
+            let t0 = Instant::now();
+            let (res, intervals) = render_anim_raw(
+                eng,
+                engine.as_deref(),
+                chunk_start,
+                chunk_end,
+                step,
+                width,
+                height,
+                percentage,
+                samples,
+                simplify,
+                PNG_COMPRESSION,
+                &pattern,
+            )?;
+            chunks.push(json!({
+                "start": chunk_start,
+                "end": chunk_end,
+                "frames": res.frames_rendered,
+                "ms": ms_since(t0),
+                "first_frame_ms": intervals.first().map(|v| round2(*v)),
+            }));
+            chunk_intervals.push(intervals);
+            *total_frames += res.frames_rendered;
+        }
+        Ok(())
+    })();
+    drop(guard);
+    render_result
+}
+
 /// Render a frame range to `frame_####.png`, chunked through `ba_render_anim`, optional MP4.
 pub fn handle_sequence(
     ctx: &mut CommandContext<'_>,
@@ -2787,15 +2857,12 @@ pub fn handle_sequence(
         1,
         10000,
     )? as usize;
-    let workers = check_range("workers", get_i32(params, "workers")?.unwrap_or(1), 1, 16)?;
+    // Default: the live pool size (pool.scale), 1 without a pool.
+    let workers = match get_i32(params, "workers")? {
+        Some(w) => check_range("workers", w, 1, 16)? as usize,
+        None => super::pool::pool_size().clamp(1, 16),
+    };
     let mut warnings = Vec::new();
-    if workers > 1 {
-        warnings.push(
-            "render.sequence runs inside one in-process Blender session and renders chunks \
-             serially; use pool.scale/parallel sessions for multi-worker throughput."
-                .to_string(),
-        );
-    }
 
     let width = get_i32(params, "width")?.unwrap_or(0);
     let height = get_i32(params, "height")?.unwrap_or(0);
@@ -2816,51 +2883,77 @@ pub fn handle_sequence(
     // Sequences use the scene's own engine/samples unless an override is supplied.
     let (engine, simplify) = choose_engine(params, None)?;
 
-    let guard = SceneFormatGuard::capture(eng);
-    set_use_file_extension(eng, true)?;
-    let pattern = out_dir.join("frame_####");
+    let mut pool_warnings = Vec::new();
+    let mut parallel = None;
+    if workers > 1 && frames.len() > 1 {
+        let probe = super::pool::VramProbe {
+            frame: Some(frames[0]),
+            width,
+            height,
+        };
+        let (rendered, structured) = super::pool::render_sequence_parallel(
+            ctx,
+            params,
+            &frames,
+            step,
+            &out_dir,
+            workers,
+            probe,
+            is_suspect_warning,
+        )?;
+        for w in &structured {
+            if let Some(message) = w["message"].as_str() {
+                warnings.push(message.to_string());
+            }
+        }
+        if rendered.is_none() {
+            warnings.push(format!(
+                "{workers} workers requested but fewer than two pool workers are available; rendered in this session."
+            ));
+        }
+        pool_warnings = structured;
+        parallel = rendered;
+    }
+
     let mut chunks = Vec::new();
     let mut chunk_intervals: Vec<Vec<f64>> = Vec::new();
     let mut total_frames = 0i32;
-
-    let render_result: Result<(), CommandError> = (|| {
-        for (chunk_start, chunk_end) in chunk_ranges(&frames, chunk_size) {
-            let t0 = Instant::now();
-            let (res, intervals) = render_anim_raw(
-                eng,
-                engine.as_deref(),
-                chunk_start,
-                chunk_end,
-                step,
-                width,
-                height,
-                percentage,
-                samples,
-                simplify,
-                PNG_COMPRESSION,
-                &pattern,
-            )?;
-            chunks.push(json!({
-                "start": chunk_start,
-                "end": chunk_end,
-                "frames": res.frames_rendered,
-                "ms": ms_since(t0),
-                "first_frame_ms": intervals.first().map(|v| round2(*v)),
-            }));
-            chunk_intervals.push(intervals);
-            total_frames += res.frames_rendered;
-        }
-        Ok(())
-    })();
-    drop(guard);
-    render_result?;
-
-    let (first_frame_ms, steady_frame_ms, warmup_ms) =
-        timing_fields(frame_timing(&chunk_intervals));
+    if let Some(par) = &parallel {
+        chunks = par.chunks.clone();
+        total_frames = par.frames_rendered;
+        warnings.extend(par.warnings.iter().cloned());
+    } else {
+        render_chunks(
+            eng,
+            &engine,
+            &frames,
+            chunk_size,
+            step,
+            [width, height, percentage, samples, simplify],
+            &out_dir,
+            &mut chunks,
+            &mut chunk_intervals,
+            &mut total_frames,
+        )?;
+    }
     let engine_name = engine
         .clone()
         .unwrap_or_else(|| rna_str(eng, "scene.render.engine").unwrap_or_default());
-    let first_render_in_session = note_engine_render(&engine_name);
+    let (timing, first_render_in_session) = match &parallel {
+        Some(par) => (
+            par.first_frame_ms.map(|first| FrameTiming {
+                first_frame_ms: first,
+                steady_frame_ms: par.steady_frame_ms,
+                warmup_ms: par.steady_frame_ms.map(|s| (first - s).max(0.0)),
+            }),
+            par.first_render_in_session,
+        ),
+        None => (
+            frame_timing(&chunk_intervals),
+            note_engine_render(&engine_name),
+        ),
+    };
+    let (first_frame_ms, steady_frame_ms, warmup_ms) = timing_fields(timing);
 
     let mut frame_files = Vec::with_capacity(frames.len());
     let mut missing = Vec::new();
@@ -2920,7 +3013,7 @@ pub fn handle_sequence(
         .collect();
     if !blank.is_empty() {
         warnings.push(format!(
-            "{} frame(s) are blank (essentially black or uniform): {}. Check the camera, lights and framing, inspect them and re-render them.",
+            "{} {BLANK_WARNING} {}. Check the camera, lights and framing, inspect them and re-render them.",
             blank.len(),
             blank.join(", ")
         ));
@@ -2936,7 +3029,7 @@ pub fn handle_sequence(
         .collect();
     if !dips.is_empty() {
         warnings.push(format!(
-            "{} frame(s) are far darker than the frame before them in the same shot: {}. Lights, shadows or geometry may have been dropped (GPU memory pressure): inspect them and re-render them with render.frame, unless the shot fades to dark.",
+            "{} {DIP_WARNING} {}. Lights, shadows or geometry may have been dropped (GPU memory pressure): inspect them and re-render them with render.frame, unless the shot fades to dark.",
             dips.len(),
             dips.join(", ")
         ));
@@ -2974,7 +3067,8 @@ pub fn handle_sequence(
         "frame_files": frame_files,
         "chunks": chunks,
         "chunk_size": chunk_size,
-        "workers": 1,
+        "workers": parallel.as_ref().map_or(1, |p| p.workers),
+        "pool_warnings": pool_warnings,
         "first_frame_ms": first_frame_ms,
         "steady_frame_ms": steady_frame_ms,
         "warmup_ms": warmup_ms,

@@ -126,7 +126,15 @@ impl Actor {
                 &mut self.config,
                 &self.specs,
             ),
-            JobKind::Prewarm => handlers::pool::run_prewarm(&self.engine, &job.params),
+            // Through the handler, so a background prewarm warms the pool's workers too.
+            JobKind::Prewarm => self.handlers.dispatch(
+                "pool.prewarm",
+                &job.params,
+                &self.engine,
+                &mut self.state,
+                &mut self.config,
+                &self.specs,
+            ),
             JobKind::SelfTest { steps, step_ms } => self.selftest(*steps, *step_ms),
         }
     }
@@ -322,6 +330,8 @@ pub(crate) fn run(
             JobOutcome::Cancelled("Daemon shut down before the job could run".to_string()),
         );
     }
+    // Workers stop with their session (the engine is still alive: nothing here renders).
+    handlers::pool::shutdown_workers();
     // Stop honouring cross-thread cancel before the engine is dropped below.
     cmd_jobs::set_engine_ready(false);
     log(&format!(

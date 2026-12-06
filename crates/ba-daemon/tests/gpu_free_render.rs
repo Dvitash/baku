@@ -269,6 +269,7 @@ fn gpu_free_daemon_never_touches_the_gpu() {
         gpu: false,
         idle_shutdown: Some(Duration::from_secs(1)),
         pool_index: None,
+        owner_pid: None,
         config_path: Some(config_path),
         prewarm_on_start: false,
         max_jobs_retained: 16,

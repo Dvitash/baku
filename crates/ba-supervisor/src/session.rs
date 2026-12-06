@@ -46,7 +46,8 @@ static UNIQUE: AtomicU64 = AtomicU64::new(1);
 /// On-disk registry entry returned by the daemon supervisor.
 ///
 /// The field set matches the M1 contract: exactly session_id, pid, socket_path,
-/// token, started_at and log_file, plus last_snapshot_path only when known.
+/// token, started_at and log_file, plus last_snapshot_path only when known and
+/// owner only for pool workers (the session whose daemon spawned them).
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct SessionRecord {
     pub session_id: String,
@@ -57,6 +58,9 @@ pub struct SessionRecord {
     pub log_file: PathBuf,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub last_snapshot_path: Option<PathBuf>,
+    /// Session that owns this worker: stopping the owner stops it too.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub owner: Option<String>,
 }
 
 /// Lifecycle state reported by SessionManager::status.
@@ -235,6 +239,8 @@ pub struct SessionManager {
     pub daemon: DaemonLauncher,
     pub init_gpu: bool,
     pub init_error: Option<String>,
+    /// Recorded as the owner of every session this manager starts (pool workers).
+    pub owner: Option<String>,
     shader_cache: ShaderCache,
     snapshots: Arc<Mutex<HashMap<String, PathBuf>>>,
 }
@@ -279,6 +285,7 @@ impl SessionManager {
             daemon: DaemonLauncher::default(),
             init_gpu,
             init_error: None,
+            owner: None,
             shader_cache,
             snapshots: Arc::new(Mutex::new(HashMap::new())),
         }
@@ -804,6 +811,7 @@ impl SessionManager {
                 .lock()
                 .ok()
                 .and_then(|map| map.get(session_id).cloned()),
+            owner: self.owner.clone(),
         };
         if let Err(e) = self.write_record(&record) {
             terminate_pid(pid, Duration::from_secs(2));
@@ -1014,6 +1022,7 @@ impl SessionManager {
         }
         let Some(record) = self.read_record(session_id) else {
             self.remove_dead_shm_dirs(session_id);
+            self.stop_owned_by(session_id);
             return Ok(false);
         };
         let alive = pid_alive(record.pid);
@@ -1041,7 +1050,19 @@ impl SessionManager {
         }
         self.cleanup_files(&record, false);
         self.remove_dead_shm_dirs(session_id);
+        self.stop_owned_by(session_id);
         Ok(was_running)
+    }
+
+    /// Stop every pool worker whose record names `owner`, and only those. The owner's
+    /// daemon stops its workers itself when it shuts down; this also covers an owner that
+    /// was killed or did not finish in time. Returns how many workers were running.
+    pub fn stop_owned_by(&self, owner: &str) -> usize {
+        self.list_records()
+            .into_iter()
+            .filter(|record| record.owner.as_deref() == Some(owner) && record.session_id != owner)
+            .filter(|record| self.stop(&record.session_id).unwrap_or(false))
+            .count()
     }
 
     pub fn restart(&self, session_id: &str) -> Result<SessionStatus> {

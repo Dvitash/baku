@@ -20,6 +20,7 @@ pub const ENV_OVERRIDES: &[&str] = &[
     "BLENDER_AGENT_DEFAULT_ENGINE",
     "BLENDER_AGENT_CYCLES_DEVICE",
     "BLENDER_AGENT_POOL_SIZE",
+    "BLENDER_AGENT_MAX_WORKERS",
     "BLENDER_AGENT_PREWARM_SHADERS",
     "BLENDER_AGENT_CACHE_DIR",
     "BLENDER_AGENT_DEFAULT_TIMEOUT_MS",
@@ -30,6 +31,9 @@ pub const ENV_OVERRIDES: &[&str] = &[
     "BLENDER_AGENT_INLINE_THUMBNAIL_MAX_DIM",
     "BLENDER_AGENT_GL_SHADER_CACHE_SIZE",
 ];
+
+/// Default cap on warm worker daemons per session (config max_workers).
+pub const DEFAULT_MAX_WORKERS: usize = 8;
 
 /// Default NVIDIA shader disk cache budget daemons request (4 GiB; the driver default is 1 GiB).
 pub const DEFAULT_GL_SHADER_CACHE_SIZE: u64 = 4 * 1024 * 1024 * 1024;
@@ -45,6 +49,8 @@ pub struct BaConfig {
     pub cycles_device: String,
     /// Number of warm daemon workers the supervisor may keep alive.
     pub pool_size: usize,
+    /// Cap on warm worker daemons one session may run (pool.scale, render.sequence workers).
+    pub max_workers: usize,
     /// Compile Vulkan/Cycles shaders during worker startup instead of first use.
     pub prewarm_shaders: bool,
     /// Shared XDG cache root for Vulkan/Cycles shader caches.
@@ -72,6 +78,7 @@ impl Default for BaConfig {
             default_engine: "BLENDER_EEVEE".to_string(),
             cycles_device: "OPTIX".to_string(),
             pool_size: 0,
+            max_workers: DEFAULT_MAX_WORKERS,
             prewarm_shaders: false,
             cache_dir: None,
             default_timeout_ms: 600_000,
@@ -259,6 +266,9 @@ impl BaConfig {
         }
         if let Some(value) = clean(&mut get, "BLENDER_AGENT_POOL_SIZE") {
             self.pool_size = parse_env("BLENDER_AGENT_POOL_SIZE", &value)?;
+        }
+        if let Some(value) = clean(&mut get, "BLENDER_AGENT_MAX_WORKERS") {
+            self.max_workers = parse_env("BLENDER_AGENT_MAX_WORKERS", &value)?;
         }
         if let Some(value) = clean(&mut get, "BLENDER_AGENT_PREWARM_SHADERS") {
             self.prewarm_shaders = parse_bool("BLENDER_AGENT_PREWARM_SHADERS", &value)?;

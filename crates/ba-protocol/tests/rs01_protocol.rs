@@ -224,6 +224,7 @@ fn config_json_roundtrip_defaults_and_env_overrides() {
         default_engine: "CYCLES".into(),
         cycles_device: "CUDA".into(),
         pool_size: 4,
+        max_workers: 3,
         prewarm_shaders: true,
         cache_dir: Some(dir.join("cache")),
         default_timeout_ms: 1234,
@@ -361,7 +362,16 @@ fn config_json_roundtrip_defaults_and_env_overrides() {
         .unwrap();
     assert_eq!(config.gl_shader_cache_size, 0);
 
-    assert_eq!(ENV_OVERRIDES.len(), 13);
+    let mut config = BaConfig::default();
+    assert_eq!(config.max_workers, 8);
+    config
+        .apply_env_overrides_with(|name| {
+            (name == "BLENDER_AGENT_MAX_WORKERS").then(|| "2".to_string())
+        })
+        .unwrap();
+    assert_eq!(config.max_workers, 2);
+
+    assert_eq!(ENV_OVERRIDES.len(), 14);
     assert!(BaConfig::config_path().ends_with("config.json"));
 
     let _ = fs::remove_dir_all(&dir);

@@ -155,8 +155,10 @@ question:
 - `render.contact_sheet` renders a frame range with **one** `RE_RenderAnim` call
   (builds the render depsgraph once), then tiles and labels it in pure Rust. Cheaper
   than N separate previews.
-- `render.sequence` chunks a sequence across the warm worker pool and can encode MP4.
-  Use it only after the look and timing are approved.
+- `render.sequence` renders a frame range in chunks (one `RE_RenderAnim` per chunk) and
+  can encode MP4. With `workers: N` (default: the pool size) it splits the frames across
+  the session's warm workers (section 6). Use it only after the look and timing are
+  approved.
 - `inline_thumbnail` returns a base64 PNG in the result for MCP clients. Keep it small.
 
 **GPU hygiene.** Renders need a Vulkan GPU (or Cycles CPU, which is slower). Before a
@@ -232,19 +234,66 @@ interactive look-dev:
     use only `session.ping` and `session.shutdown`.
   - `session.shutdown` (`ba daemon stop`) asks a running job to stop and cancels
     queued jobs.
-- `pool.status`, `pool.scale`, `pool.prewarm` describe and warm `ba-daemon` workers for
-  parallel chunked rendering. Each daemon answers for itself: `pool.scale` records the
-  desired size (config `pool_size`) but spawns no processes (the ba-supervisor
-  `WorkerPool` does), and `pool.prewarm` warms the daemon it is sent to (it answers
-  `prewarmed: false, reason: gpu_disabled` without GPU init). All workers share one
-  `XDG_CACHE_HOME`, so Vulkan and Cycles shader caches are compiled once (63 s cold ->
-  1.55 s warm in measurements).
-- The daemon shuts down idle workers to release VRAM. Do not keep a large pool alive
-  between tasks; scale it back down when the sequence is done.
+- **Worker pool.** A session daemon owns its warm workers:
+  - `pool.scale {"size": N}` starts or stops warm `ba-daemon` workers. They are
+    sessions `<session>.pool-0..N-1`, each with its own socket and token, and they use
+    the session's config file and GPU mode. They also share its `XDG_CACHE_HOME`, so
+    Vulkan and Cycles shaders compile once (63 s cold -> 1.55 s warm). Each new worker
+    opens a copy of the session's current state. `pool.status` lists them (pid, state,
+    GPU, current job, uptime, last VRAM).
+  - `render.sequence {"workers": N}` (default: the pool size, 1 without a pool) grows the
+    pool if needed. It saves the session's state, has each worker open it, and gives each
+    worker a contiguous slice of the frames. It then merges the results in frame order:
+    the same frame files, `frame_stats`, suspect frames (judged over the whole merged
+    sequence) and optional MP4 as a single-daemon render. The frames are pixel-identical
+    (tested with Cycles CPU, EEVEE and Workbench). Progress sums the workers' frames, and
+    `job.cancel` cancels every slice.
+  - `pool.prewarm` warms this daemon and every worker (`workers: N` grows the pool first).
+  - Limits: `max_workers` (config, default 8, env `BLENDER_AGENT_MAX_WORKERS`) caps the
+    pool. In a GPU session the first worker renders one frame while its peak VRAM is
+    measured (at least the session daemon's own VRAM; later pool renders raise the
+    estimate to the highest peak). More workers
+    start only while the card's free VRAM (`nvidia-smi`, minus what running workers may
+    still grow by) fits that estimate per worker plus 1024 MiB. Fewer workers than asked come with a structured
+    `MAX_WORKERS` / `VRAM_LIMIT` warning (`warnings` of `pool.scale`, `pool_warnings`
+    of `render.sequence` and `pool.prewarm`), never an out-of-memory render.
+  - Lifetime: workers stop with their session (`session.shutdown`, idle shutdown,
+    `ba daemon stop --session NAME`, which never touches another session's workers). A
+    crashed session's workers stop themselves within a second (they watch the owner's
+    pid). They also idle out after `idle_shutdown_secs`, and the next render or
+    `pool.prewarm` starts them again. A worker refuses `pool.scale`.
+  - Run `pool.prewarm` after growing the pool. A fresh worker compiles the scene's EEVEE
+    shaders on its first render. For the clay demo that took ~30 s per process when the
+    shaders were new, and up to 80 s when 8 fresh workers compiled at once. Once they are
+    in the shared disk cache it takes ~1.5 s.
+  - Measured on the clay demo (creator-base c9bfdd8, `styles/clay/build.py --pct 50`).
+    225 frames at 960x540, EEVEE with volumes and the GPU compositor, `chunk_size` 10,
+    every daemon prewarmed, RTX 5090 shared with other jobs, two runs:
+
+    | workers | wall time | frames/s | speedup | peak VRAM (session + workers) |
+    |---:|---:|---:|---:|---:|
+    | 1 | 65.6 / 67.3 s | 3.43 / 3.34 | 1.0x | 1677 MiB |
+    | 2 | 37.2 / 44.4 s | 6.05 / 5.07 | 1.76x / 1.52x | 3719 MiB |
+    | 4 | 22.8 / 23.8 s | 9.88 / 9.47 | 2.88x / 2.83x | 7345 MiB |
+
+    Each worker peaked at ~1.65 GiB while rendering. `pool.scale 2` plus `pool.prewarm`
+    took 6.0 s with warm shaders, and growing from 2 to 4 took 2.7 s. With 15153 MiB free,
+    `pool.scale 16` (`max_workers` 16) started 8 and returned `VRAM_LIMIT` ("Started 8 of
+    16 GPU workers: 12341 MiB VRAM free, about 1419 MiB per worker and 1024 MiB kept
+    free"); those 8 rendered without running out of memory.
+  - Pixels: pool renders equal single-daemon renders exactly for Cycles CPU, EEVEE and
+    Workbench (`crates/ba-daemon/tests/pool_workers.rs`, tear M-REN-1). This holds where
+    Blender itself is reproducible across processes. The clay frames differ by up to
+    12/255 between pool and single-daemon renders, but two fresh single daemons already
+    differ by up to 5/255 on the same file. EEVEE lighting of volumes with shadows varies
+    between processes (bit-exact with either one off). A repeat render in the same daemon
+    is exact.
+- Scale the pool back to 0 when the sequence is done. Workers hold RAM, and VRAM in GPU
+  sessions.
 - Use small previews while iterating; submit the final sequence as one job rather than
   many synchronous calls.
-- Always stop what you started: `ba daemon stop --session NAME` (and `pool.scale 0`
-  for extra workers). Never leave a daemon or render holding VRAM for the next task.
+- Always stop what you started: `ba daemon stop --session NAME` (it stops the session's
+  workers too). Never leave a daemon or render holding VRAM for the next task.
 
 ## 7. Embedded Python is an agent capability
 

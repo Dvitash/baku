@@ -43,7 +43,10 @@ unset, before the GPU driver loads. The NVIDIA default of 1 GiB is shared by all
 daemons, and on a busy host other scenes' shaders evict yours, so each fresh daemon
 recompiles them (clay contact sheet: ~9 s/frame cold vs ~0.3 s warm). An existing value
 always wins; `config.gl_shader_cache_size` (or `BLENDER_AGENT_GL_SHADER_CACHE_SIZE`)
-changes the budget, and `0` keeps the driver default. Render results report
+changes the budget, and `0` keeps the driver default. A session's warm workers
+(`pool.scale`, `render.sequence {"workers": N}`) inherit its GPU mode, are capped by
+`max_workers` (`BLENDER_AGENT_MAX_WORKERS`, default 8) and, with the GPU, by a free-VRAM
+check; they stop with the session. Render results report
 `first_frame_ms` / `steady_frame_ms` / `warmup_ms` and `first_render_in_session`, so
 shader compilation is not confused with render time.
 

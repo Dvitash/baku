@@ -28,6 +28,7 @@ pub const KEYS: &[&str] = &[
     "default_engine",
     "cycles_device",
     "pool_size",
+    "max_workers",
     "prewarm_shaders",
     "cache_dir",
     "default_timeout_ms",
@@ -45,6 +46,7 @@ pub const ENV_KEYS: &[(&str, &str)] = &[
     ("BLENDER_AGENT_DEFAULT_ENGINE", "default_engine"),
     ("BLENDER_AGENT_CYCLES_DEVICE", "cycles_device"),
     ("BLENDER_AGENT_POOL_SIZE", "pool_size"),
+    ("BLENDER_AGENT_MAX_WORKERS", "max_workers"),
     ("BLENDER_AGENT_PREWARM_SHADERS", "prewarm_shaders"),
     ("BLENDER_AGENT_CACHE_DIR", "cache_dir"),
     ("BLENDER_AGENT_DEFAULT_TIMEOUT_MS", "default_timeout_ms"),
@@ -170,6 +172,7 @@ pub fn apply_env_overrides(
 fn parse_env_value(key: &str, raw: &str) -> Option<Value> {
     match key {
         "pool_size"
+        | "max_workers"
         | "default_timeout_ms"
         | "python_timeout_ms"
         | "idle_shutdown_secs"
@@ -254,6 +257,7 @@ pub fn apply_update(cfg: &mut BaConfig, key: &str, value: &Value) -> Result<(), 
             )?
         }
         "pool_size" => cfg.pool_size = as_number(key, value, 0, 64)? as usize,
+        "max_workers" => cfg.max_workers = as_number(key, value, 1, 64)? as usize,
         "prewarm_shaders" => cfg.prewarm_shaders = as_boolean(key, value)?,
         "cache_dir" => {
             if value.is_null() {

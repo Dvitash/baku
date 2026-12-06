@@ -135,4 +135,4 @@ Every M test opens fresh daemons per trial in the trial's own runtime directory 
 
 Filled in as the suite lands; see the list at the end of this file.
 
-- `render.sequence` runs with one worker only (`workers` > 1 needs the supervisor's pool); each frame is compared with a cold `render.frame` (M-REN-1). EEVEE runs through `render.frame` (scene settings, i.e. eevee_full fidelity) and `render.preview` / contact sheets (all three preview modes).
+- `render.sequence` runs with 1 or 2 `workers` (2 splits the frames across daemon A's pool workers, which open A's saved state); each frame is compared with a cold `render.frame` in B (M-REN-1), and `workers` must report 2 when two or more frames were asked of 2 workers, unless `pool_warnings` explains fewer. EEVEE runs through `render.frame` (scene settings, i.e. eevee_full fidelity) and `render.preview` / contact sheets (all three preview modes).

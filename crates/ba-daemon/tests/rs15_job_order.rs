@@ -299,6 +299,7 @@ fn scene_requests_follow_queued_jobs_and_control_does_not_wait() {
         gpu: false,
         idle_shutdown: Some(Duration::from_secs(2)),
         pool_index: Some(1),
+        owner_pid: None,
         config_path: Some(config_path),
         prewarm_on_start: false,
         max_jobs_retained: 64,

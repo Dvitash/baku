@@ -2,8 +2,9 @@
 //! they have side effects: pool.scale, pool.prewarm, bake.physics, bake.clear,
 //! addon.enable and addon.disable.
 //!
-//! Each runs here in a way that is safe in-process: pool.scale only writes the
-//! config file (redirected to a temp dir), pool.prewarm is refused in this
+//! Each runs here in a way that is safe in-process: pool.scale to 0 starts no
+//! worker and only writes the config file (redirected to a temp dir; real workers
+//! are covered by ba-daemon's pool_workers.rs), pool.prewarm is refused in this
 //! GPU-free process (its GPU result is checked by `spec_result_schema_gpu.rs`),
 //! the bakes run on tiny cloth/rigid-body/fluid/geometry-nodes scenes for a few
 //! frames, and the add-on calls toggle a bundled add-on with Blender's user
@@ -110,14 +111,15 @@ fn side_effecting_results_match_their_result_schema() {
     assert!(!h.cfg.gpu, "this test must stay GPU-free");
 
     // ------------------------------------------------------------ pool.scale
-    let up = h.checked("pool.scale", json!({"size": 1}));
-    assert_eq!(up["previous_size"], 0, "{up}");
-    assert_eq!(up["size"], 1);
-    assert_eq!(up["started"], 0, "the daemon spawns no workers: {up}");
-    assert_eq!(up["persisted"], true, "{up}");
+    // Size 0 without a pool starts nothing; real workers are covered by ba-daemon's
+    // pool_workers.rs (it needs the ba-daemon binary).
     let down = h.checked("pool.scale", json!({"size": 0}));
-    assert_eq!(down["previous_size"], 1, "{down}");
-    assert_eq!(down["size"], 0);
+    assert_eq!(down["previous_size"], 0, "{down}");
+    assert_eq!(
+        (down["size"].as_u64(), down["started"].as_u64()),
+        (Some(0), Some(0))
+    );
+    assert_eq!(down["persisted"], true, "{down}");
     let written: Value = serde_json::from_str(&fs::read_to_string(&config_file).unwrap()).unwrap();
     assert_eq!(written["pool_size"], 0, "config file: {written}");
 

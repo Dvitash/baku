@@ -5,8 +5,8 @@
 //! - BaConfig is JSON with every field defaulted: save_to then load_file round-trips any config,
 //!   the file is pretty JSON with a trailing newline, a missing/blank file is the default, a
 //!   missing field takes its default and an unknown field is ignored.
-//! - ENV_OVERRIDES lists, in order, the 13 canonical BLENDER_AGENT_* variables mapped by name to
-//!   gpu, default_engine, cycles_device, pool_size, prewarm_shaders, cache_dir,
+//! - ENV_OVERRIDES lists, in order, the 14 canonical BLENDER_AGENT_* variables mapped by name to
+//!   gpu, default_engine, cycles_device, pool_size, max_workers, prewarm_shaders, cache_dir,
 //!   default_timeout_ms, python_timeout_ms, idle_shutdown_secs, log_level, preview_mode,
 //!   inline_thumbnail_max_dim and gl_shader_cache_size.
 //! - Precedence is environment over file over default. Values are trimmed first. Booleans accept
@@ -83,6 +83,7 @@ const KEYS: &[KeySpec] = &[
     key("BLENDER_AGENT_DEFAULT_ENGINE", "default_engine", Kind::Text),
     key("BLENDER_AGENT_CYCLES_DEVICE", "cycles_device", Kind::Text),
     key("BLENDER_AGENT_POOL_SIZE", "pool_size", Kind::Usize),
+    key("BLENDER_AGENT_MAX_WORKERS", "max_workers", Kind::Usize),
     key(
         "BLENDER_AGENT_PREWARM_SHADERS",
         "prewarm_shaders",
@@ -145,6 +146,7 @@ fn reference_default(env: &str) -> RefValue {
         "BLENDER_AGENT_DEFAULT_ENGINE" => RefValue::Text("BLENDER_EEVEE".to_string()),
         "BLENDER_AGENT_CYCLES_DEVICE" => RefValue::Text("OPTIX".to_string()),
         "BLENDER_AGENT_POOL_SIZE" => RefValue::UInt(0),
+        "BLENDER_AGENT_MAX_WORKERS" => RefValue::UInt(8),
         "BLENDER_AGENT_CACHE_DIR" => RefValue::CacheDir(None),
         "BLENDER_AGENT_DEFAULT_TIMEOUT_MS" => RefValue::UInt(600_000),
         "BLENDER_AGENT_PYTHON_TIMEOUT_MS" => RefValue::UInt(300_000),
@@ -163,6 +165,7 @@ fn field(config: &BaConfig, env: &str) -> RefValue {
         "BLENDER_AGENT_DEFAULT_ENGINE" => RefValue::Text(config.default_engine.clone()),
         "BLENDER_AGENT_CYCLES_DEVICE" => RefValue::Text(config.cycles_device.clone()),
         "BLENDER_AGENT_POOL_SIZE" => RefValue::UInt(config.pool_size as u64),
+        "BLENDER_AGENT_MAX_WORKERS" => RefValue::UInt(config.max_workers as u64),
         "BLENDER_AGENT_PREWARM_SHADERS" => RefValue::Bool(config.prewarm_shaders),
         "BLENDER_AGENT_CACHE_DIR" => RefValue::CacheDir(config.cache_dir.clone()),
         "BLENDER_AGENT_DEFAULT_TIMEOUT_MS" => RefValue::UInt(config.default_timeout_ms),
@@ -318,7 +321,7 @@ fn layers_with(valid_only: bool) -> Gen<Layers> {
             r#gen::option(env_raw(spec.kind, valid_only)),
         )));
     }
-    // Draw the 13 keys in order: fold the per-key generators into one Vec generator.
+    // Draw the 14 keys in order: fold the per-key generators into one Vec generator.
     per_key
         .into_iter()
         .fold(r#gen::constant(Vec::new()), |acc, one| {
@@ -339,6 +342,7 @@ fn config_gen() -> Gen<BaConfig> {
             text(),
             text(),
             r#gen::u64_range(0..=u64::MAX).map(|n| n as usize),
+            r#gen::u64_range(0..=u64::MAX).map(|n| n as usize),
         )),
         r#gen::tuple((
             r#gen::bool(),
@@ -356,7 +360,7 @@ fn config_gen() -> Gen<BaConfig> {
     ))
     .map(
         |(
-            (gpu, default_engine, cycles_device, pool_size),
+            (gpu, default_engine, cycles_device, pool_size, max_workers),
             (prewarm_shaders, cache_dir, default_timeout_ms, python_timeout_ms),
             (idle_shutdown_secs, log_level, preview_mode, inline_thumbnail_max_dim),
             gl_shader_cache_size,
@@ -365,6 +369,7 @@ fn config_gen() -> Gen<BaConfig> {
             default_engine,
             cycles_device,
             pool_size,
+            max_workers,
             prewarm_shaders,
             cache_dir,
             default_timeout_ms,
@@ -576,7 +581,11 @@ fn p_cfg_2_invalid_env_names_the_variable() {
         }
     }
     // u32::MAX + 1 overflows only the u32 field.
-    cases.push((11, "4294967296".to_string()));
+    let u32_key = KEYS
+        .iter()
+        .position(|spec| spec.env == "BLENDER_AGENT_INLINE_THUMBNAIL_MAX_DIM")
+        .expect("inline_thumbnail_max_dim");
+    cases.push((u32_key, "4294967296".to_string()));
 
     property(r#gen::constant_from(cases), |cx, (index, raw)| {
         let spec = KEYS[index];

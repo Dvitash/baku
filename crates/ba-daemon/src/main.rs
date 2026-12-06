@@ -30,7 +30,8 @@ fn usage() {
            --no-gpu                 Force GPU init off\n\
            --idle-shutdown SECS     Exit after SECS idle with no clients/jobs (0 disables)\n\
            --no-idle                Disable idle shutdown\n\
-           --pool-index N           Warm worker slot in the supervisor's pool\n\
+           --pool-index N           Warm worker slot in the session's pool\n\
+           --owner-pid PID          Pool worker: shut down when process PID is gone\n\
            --config PATH            Config file to load/persist (default $XDG_CONFIG_HOME)\n\
            --warm                   Queue a small shader prewarm job after startup (needs --gpu)\n\
            --max-jobs N             Finished jobs kept for job.list (default 256)\n\
@@ -120,6 +121,16 @@ fn main() {
                 }
                 index += 2;
             }
+            "--owner-pid" if index + 1 < args.len() => {
+                match args[index + 1].trim().parse::<u32>() {
+                    Ok(pid) => opts.owner_pid = Some(pid),
+                    Err(_) => {
+                        eprintln!("ba-daemon: invalid --owner-pid value '{}'", args[index + 1]);
+                        std::process::exit(2);
+                    }
+                }
+                index += 2;
+            }
             "--config" if index + 1 < args.len() => {
                 opts.config_path = Some(PathBuf::from(&args[index + 1]));
                 index += 2;
@@ -166,6 +177,12 @@ fn main() {
         // SAFETY: no other threads exist yet, so nothing reads the environment concurrently.
         unsafe { std::env::set_var(ba_daemon::GL_SHADER_CACHE_SIZE_ENV, size) };
     }
+
+    // Pool workers are this same binary.
+    ba_commands::handlers::pool::configure_owner(ba_commands::handlers::pool::PoolOwner {
+        daemon_program: std::env::current_exe().ok(),
+        idle_shutdown_secs: opts.idle_shutdown.map(|d| d.as_secs()),
+    });
 
     match ba_daemon::serve_session_with(opts) {
         Ok(()) => {}

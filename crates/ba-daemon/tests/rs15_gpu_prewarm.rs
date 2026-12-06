@@ -181,6 +181,7 @@ fn rs15_gpu_prewarm_streams_render_progress() {
         gpu: true,
         idle_shutdown: Some(Duration::from_secs(5)),
         pool_index: None,
+        owner_pid: None,
         config_path: Some(root.join("config.json")),
         prewarm_on_start: false,
         max_jobs_retained: 32,

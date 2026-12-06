@@ -1305,7 +1305,8 @@ No parameters.
 | `config.idle_shutdown_secs` | integer (min 0, max 604800) | Seconds without requests before the daemon shuts itself down and releases VRAM. 0 disables idle shutdown. |
 | `config.inline_thumbnail_max_dim` | integer (min 16, max 2048) | Maximum pixel dimension of inline base64 thumbnails returned by render commands. |
 | `config.log_level` | enum("error" | "warn" | "info" | "debug" | "trace") | Daemon log verbosity. |
-| `config.pool_size` | integer (min 0, max 64) | Number of warm worker daemons kept by the supervisor (0 disables the pool). |
+| `config.max_workers` | integer (min 1, max 64) | Cap on warm worker daemons one session may run: pool.scale, pool.prewarm workers and render.sequence workers are clamped to it (with a warning). Env BLENDER_AGENT_MAX_WORKERS.; default: 8 |
+| `config.pool_size` | integer (min 0, max 64) | Pool size last set by pool.scale (written to the config file). Informational: no daemon spawns workers from this value at start, so a config file never allocates VRAM; call pool.scale. |
 | `config.preview_mode` | enum("workbench" | "eevee_fast" | "eevee_full") | Default render.preview mode: workbench ~20 ms, eevee_fast ~280 ms (simplify_subdiv=0), eevee_full production fidelity. |
 | `config.prewarm_shaders` | boolean | Compile Vulkan/Cycles shaders when a worker starts instead of on the first render. |
 | `config.python_timeout_ms` | integer (min 1, max 86400000) | Timeout for python.exec / python.run_file in milliseconds. There is no 60 s cap; raise it for long simulations. |
@@ -1319,7 +1320,8 @@ No parameters.
 | `defaults.idle_shutdown_secs` | integer (min 0, max 604800) | Seconds without requests before the daemon shuts itself down and releases VRAM. 0 disables idle shutdown. |
 | `defaults.inline_thumbnail_max_dim` | integer (min 16, max 2048) | Maximum pixel dimension of inline base64 thumbnails returned by render commands. |
 | `defaults.log_level` | enum("error" | "warn" | "info" | "debug" | "trace") | Daemon log verbosity. |
-| `defaults.pool_size` | integer (min 0, max 64) | Number of warm worker daemons kept by the supervisor (0 disables the pool). |
+| `defaults.max_workers` | integer (min 1, max 64) | Cap on warm worker daemons one session may run: pool.scale, pool.prewarm workers and render.sequence workers are clamped to it (with a warning). Env BLENDER_AGENT_MAX_WORKERS.; default: 8 |
+| `defaults.pool_size` | integer (min 0, max 64) | Pool size last set by pool.scale (written to the config file). Informational: no daemon spawns workers from this value at start, so a config file never allocates VRAM; call pool.scale. |
 | `defaults.preview_mode` | enum("workbench" | "eevee_fast" | "eevee_full") | Default render.preview mode: workbench ~20 ms, eevee_fast ~280 ms (simplify_subdiv=0), eevee_full production fidelity. |
 | `defaults.prewarm_shaders` | boolean | Compile Vulkan/Cycles shaders when a worker starts instead of on the first render. |
 | `defaults.python_timeout_ms` | integer (min 1, max 86400000) | Timeout for python.exec / python.run_file in milliseconds. There is no 60 s cap; raise it for long simulations. |
@@ -1353,7 +1355,7 @@ Reset selected configuration keys (or all keys) to built-in defaults.
 | Parameter | Type | Required | Description |
 | --- | --- | --- | --- |
 | `delete_file` | boolean | no | Delete the user config file instead of rewriting it.; default: false |
-| `keys` | array<enum("gpu" | "default_engine" | "cycles_device" | "pool_size" | "prewarm_shaders" | "cache_dir" | "default_timeout_ms" | "python_timeout_ms" | "idle_shutdown_secs" | "log_level" | "preview_mode" | "inline_thumbnail_max_dim" | "gl_shader_cache_size")> (items >= 1) | no | Config keys to reset. Omit to reset every key. |
+| `keys` | array<enum("gpu" | "default_engine" | "cycles_device" | "pool_size" | "max_workers" | "prewarm_shaders" | "cache_dir" | "default_timeout_ms" | "python_timeout_ms" | "idle_shutdown_secs" | "log_level" | "preview_mode" | "inline_thumbnail_max_dim" | "gl_shader_cache_size")> (items >= 1) | no | Config keys to reset. Omit to reset every key. |
 | `persist` | boolean | no | Persist reset to the config file. Defaults to true, or false when delete_file is true. |
 
 #### Result
@@ -1370,11 +1372,12 @@ Reset selected configuration keys (or all keys) to built-in defaults.
 | `config.idle_shutdown_secs` | integer (min 0, max 604800) | Seconds without requests before the daemon shuts itself down and releases VRAM. 0 disables idle shutdown. |
 | `config.inline_thumbnail_max_dim` | integer (min 16, max 2048) | Maximum pixel dimension of inline base64 thumbnails returned by render commands. |
 | `config.log_level` | enum("error" | "warn" | "info" | "debug" | "trace") | Daemon log verbosity. |
-| `config.pool_size` | integer (min 0, max 64) | Number of warm worker daemons kept by the supervisor (0 disables the pool). |
+| `config.max_workers` | integer (min 1, max 64) | Cap on warm worker daemons one session may run: pool.scale, pool.prewarm workers and render.sequence workers are clamped to it (with a warning). Env BLENDER_AGENT_MAX_WORKERS.; default: 8 |
+| `config.pool_size` | integer (min 0, max 64) | Pool size last set by pool.scale (written to the config file). Informational: no daemon spawns workers from this value at start, so a config file never allocates VRAM; call pool.scale. |
 | `config.preview_mode` | enum("workbench" | "eevee_fast" | "eevee_full") | Default render.preview mode: workbench ~20 ms, eevee_fast ~280 ms (simplify_subdiv=0), eevee_full production fidelity. |
 | `config.prewarm_shaders` | boolean | Compile Vulkan/Cycles shaders when a worker starts instead of on the first render. |
 | `config.python_timeout_ms` | integer (min 1, max 86400000) | Timeout for python.exec / python.run_file in milliseconds. There is no 60 s cap; raise it for long simulations. |
-| `reset` | array<enum("gpu" | "default_engine" | "cycles_device" | "pool_size" | "prewarm_shaders" | "cache_dir" | "default_timeout_ms" | "python_timeout_ms" | "idle_shutdown_secs" | "log_level" | "preview_mode" | "inline_thumbnail_max_dim" | "gl_shader_cache_size")> | Keys that were reset. |
+| `reset` | array<enum("gpu" | "default_engine" | "cycles_device" | "pool_size" | "max_workers" | "prewarm_shaders" | "cache_dir" | "default_timeout_ms" | "python_timeout_ms" | "idle_shutdown_secs" | "log_level" | "preview_mode" | "inline_thumbnail_max_dim" | "gl_shader_cache_size")> | Keys that were reset. |
 
 #### Examples
 
@@ -1424,10 +1427,11 @@ Update one or more configuration values and persist them for future daemons.
 | `gpu` | boolean | no | Enable GPU/Vulkan offscreen context initialization (false = GPU-free mode).; default: false |
 | `idle_shutdown_secs` | integer (min 0, max 604800) | no | Seconds without requests before the daemon shuts itself down and releases VRAM. 0 disables idle shutdown. |
 | `inline_thumbnail_max_dim` | integer (min 16, max 2048) | no | Maximum pixel dimension of inline base64 thumbnails returned by render commands. |
-| `key` | enum("gpu" | "default_engine" | "cycles_device" | "pool_size" | "prewarm_shaders" | "cache_dir" | "default_timeout_ms" | "python_timeout_ms" | "idle_shutdown_secs" | "log_level" | "preview_mode" | "inline_thumbnail_max_dim" | "gl_shader_cache_size") | no | Single configuration key to update (paired with value). |
+| `key` | enum("gpu" | "default_engine" | "cycles_device" | "pool_size" | "max_workers" | "prewarm_shaders" | "cache_dir" | "default_timeout_ms" | "python_timeout_ms" | "idle_shutdown_secs" | "log_level" | "preview_mode" | "inline_thumbnail_max_dim" | "gl_shader_cache_size") | no | Single configuration key to update (paired with value). |
 | `log_level` | enum("error" | "warn" | "info" | "debug" | "trace") | no | Daemon log verbosity. |
+| `max_workers` | integer (min 1, max 64) | no | Cap on warm worker daemons one session may run: pool.scale, pool.prewarm workers and render.sequence workers are clamped to it (with a warning). Env BLENDER_AGENT_MAX_WORKERS.; default: 8 |
 | `persist` | boolean | no | Persist changes to the user config file.; default: true |
-| `pool_size` | integer (min 0, max 64) | no | Number of warm worker daemons kept by the supervisor (0 disables the pool). |
+| `pool_size` | integer (min 0, max 64) | no | Pool size last set by pool.scale (written to the config file). Informational: no daemon spawns workers from this value at start, so a config file never allocates VRAM; call pool.scale. |
 | `preview_mode` | enum("workbench" | "eevee_fast" | "eevee_full") | no | Default render.preview mode: workbench ~20 ms, eevee_fast ~280 ms (simplify_subdiv=0), eevee_full production fidelity. |
 | `prewarm_shaders` | boolean | no | Compile Vulkan/Cycles shaders when a worker starts instead of on the first render. |
 | `python_timeout_ms` | integer (min 1, max 86400000) | no | Timeout for python.exec / python.run_file in milliseconds. There is no 60 s cap; raise it for long simulations. |
@@ -1442,7 +1446,8 @@ Update one or more configuration values and persist them for future daemons.
 | `values.idle_shutdown_secs` | integer (min 0, max 604800) | no | Seconds without requests before the daemon shuts itself down and releases VRAM. 0 disables idle shutdown. |
 | `values.inline_thumbnail_max_dim` | integer (min 16, max 2048) | no | Maximum pixel dimension of inline base64 thumbnails returned by render commands. |
 | `values.log_level` | enum("error" | "warn" | "info" | "debug" | "trace") | no | Daemon log verbosity. |
-| `values.pool_size` | integer (min 0, max 64) | no | Number of warm worker daemons kept by the supervisor (0 disables the pool). |
+| `values.max_workers` | integer (min 1, max 64) | no | Cap on warm worker daemons one session may run: pool.scale, pool.prewarm workers and render.sequence workers are clamped to it (with a warning). Env BLENDER_AGENT_MAX_WORKERS.; default: 8 |
+| `values.pool_size` | integer (min 0, max 64) | no | Pool size last set by pool.scale (written to the config file). Informational: no daemon spawns workers from this value at start, so a config file never allocates VRAM; call pool.scale. |
 | `values.preview_mode` | enum("workbench" | "eevee_fast" | "eevee_full") | no | Default render.preview mode: workbench ~20 ms, eevee_fast ~280 ms (simplify_subdiv=0), eevee_full production fidelity. |
 | `values.prewarm_shaders` | boolean | no | Compile Vulkan/Cycles shaders when a worker starts instead of on the first render. |
 | `values.python_timeout_ms` | integer (min 1, max 86400000) | no | Timeout for python.exec / python.run_file in milliseconds. There is no 60 s cap; raise it for long simulations. |
@@ -1461,11 +1466,12 @@ Update one or more configuration values and persist them for future daemons.
 | `config.idle_shutdown_secs` | integer (min 0, max 604800) | Seconds without requests before the daemon shuts itself down and releases VRAM. 0 disables idle shutdown. |
 | `config.inline_thumbnail_max_dim` | integer (min 16, max 2048) | Maximum pixel dimension of inline base64 thumbnails returned by render commands. |
 | `config.log_level` | enum("error" | "warn" | "info" | "debug" | "trace") | Daemon log verbosity. |
-| `config.pool_size` | integer (min 0, max 64) | Number of warm worker daemons kept by the supervisor (0 disables the pool). |
+| `config.max_workers` | integer (min 1, max 64) | Cap on warm worker daemons one session may run: pool.scale, pool.prewarm workers and render.sequence workers are clamped to it (with a warning). Env BLENDER_AGENT_MAX_WORKERS.; default: 8 |
+| `config.pool_size` | integer (min 0, max 64) | Pool size last set by pool.scale (written to the config file). Informational: no daemon spawns workers from this value at start, so a config file never allocates VRAM; call pool.scale. |
 | `config.preview_mode` | enum("workbench" | "eevee_fast" | "eevee_full") | Default render.preview mode: workbench ~20 ms, eevee_fast ~280 ms (simplify_subdiv=0), eevee_full production fidelity. |
 | `config.prewarm_shaders` | boolean | Compile Vulkan/Cycles shaders when a worker starts instead of on the first render. |
 | `config.python_timeout_ms` | integer (min 1, max 86400000) | Timeout for python.exec / python.run_file in milliseconds. There is no 60 s cap; raise it for long simulations. |
-| `updated` | array<enum("gpu" | "default_engine" | "cycles_device" | "pool_size" | "prewarm_shaders" | "cache_dir" | "default_timeout_ms" | "python_timeout_ms" | "idle_shutdown_secs" | "log_level" | "preview_mode" | "inline_thumbnail_max_dim" | "gl_shader_cache_size")> | Keys that were changed. |
+| `updated` | array<enum("gpu" | "default_engine" | "cycles_device" | "pool_size" | "max_workers" | "prewarm_shaders" | "cache_dir" | "default_timeout_ms" | "python_timeout_ms" | "idle_shutdown_secs" | "log_level" | "preview_mode" | "inline_thumbnail_max_dim" | "gl_shader_cache_size")> | Keys that were changed. |
 
 #### Examples
 
@@ -4146,15 +4152,15 @@ Set, offset, look at or bake an object's location, rotation and scale.
 <a id="cmd-pool.prewarm"></a>
 ### `pool.prewarm`
 
-Compile and cache this daemon's GPU shaders before rendering.
+Compile and cache GPU shaders in this daemon and its warm workers before rendering.
 
-**Description:** Renders a tiny frame range (default 2 frames at 160x90, Workbench) through this daemon's real render path so Vulkan pipelines and Cycles kernels land in the shared disk shader cache and the next render skips cold compilation. It warms this daemon only; ba-supervisor prewarms each pool worker by sending it this command. Three results: prewarmed=true with the frames and timings it rendered; prewarmed=true, skipped=true, reason=already_warm when this daemon was already warmed (force=true re-renders); or prewarmed=false with reason gpu_disabled (the daemon was started without GPU init, so it refuses to allocate VRAM) or no_active_camera (open a scene with a camera first). Submit with background=true to run it as a job with per-frame progress that job.cancel can stop.
+**Description:** Renders a tiny frame range (default 2 frames at 160x90, Workbench) through this daemon's real render path so Vulkan pipelines and Cycles kernels land in the shared disk shader cache and the next render skips cold compilation; then does the same in every pool worker (after loading the session's current state into them), reported in workers. Pass workers to grow the pool to that size first (like pool.scale, clamped by max_workers and the VRAM guard; see pool_warnings). Three results for this daemon: prewarmed=true with the frames and timings it rendered; prewarmed=true, skipped=true, reason=already_warm when it was already warmed (force=true re-renders); or prewarmed=false with reason gpu_disabled (started without GPU init: neither it nor its workers warm, workers is empty) or no_active_camera (open a scene with a camera first). Submit with background=true to run it as a job with per-frame progress that job.cancel can stop.
 
-**When to use:** Use after a cold boot on a new machine, before a latency-sensitive render sequence, to turn a 40-65 s cold compile into a ~1.5 s warm-cache hit. Use pool.status to inspect warmth and the cache directory. Do not use it to change cache location; that is config.set cache_dir.
+**When to use:** Use after a cold boot or pool.scale, before a latency-sensitive render sequence, to turn a 40-65 s cold compile into a ~1.5 s warm-cache hit. Use pool.status to inspect warmth and the cache directory. Do not use it to change cache location; that is config.set cache_dir.
 
-**Side effects:** Runs GPU work in this daemon (only when it was started with GPU init) and writes to the shared shader cache directory; the rendered frames go to a temp directory that is removed afterwards. Holds VRAM while it runs; no scene data changes.
+**Side effects:** Runs GPU work in this daemon and its workers (only with GPU init) and writes to the shared shader cache directory; rendered frames go to a temp directory that is removed afterwards. With workers, may start worker processes. Holds VRAM while it runs; no scene data changes.
 
-**Cost:** ~1.5 s when the shared disk cache is warm; up to ~45-65 s for a cold cache. Instant when GPU init is disabled or the daemon is already warm.  
+**Cost:** ~1.5 s when the shared disk cache is warm (workers warm in parallel); up to ~45-65 s for a cold cache. Instant when GPU init is disabled or everything is already warm.  
 **Mutating:** yes  
 **Returns image:** no  
 **Plane:** scene (runs after the jobs queued before it)
@@ -4171,7 +4177,7 @@ Compile and cache this daemon's GPU shaders before rendering.
 | `samples` | integer (min 1, max 64) | no | Prewarm sample count. |
 | `timeout_s` | number (min 1, max 3600) | no | Accepted for compatibility and ignored; use background=true plus job.wait/job.cancel to bound the wait. |
 | `width` | integer (min 16, max 1024) | no | Prewarm width in pixels. |
-| `workers` | integer (min 1, max 64) | no | Accepted for compatibility and ignored: a daemon warms only itself. |
+| `workers` | integer (min 1, max 64) | no | Grow the pool to at least this many workers before warming (clamped by max_workers and the VRAM guard). Default: warm the workers that exist. |
 
 #### Result
 
@@ -4179,34 +4185,34 @@ Command-specific JSON object; see the examples.
 
 #### Examples
 
-**Example 1:** (Warm this daemon with two tiny Workbench frames.)
+**Example 1:** (Warm this daemon and its workers with two tiny Workbench frames.)
 
 ```json
 {}
 ```
 
-**Example 2:** (Re-warm the EEVEE pipelines even if this daemon is already warm.)
+**Example 2:** (Grow the pool to two workers and warm the EEVEE pipelines everywhere.)
 
 ```json
 {
-  "force": true,
   "frames": 1,
-  "mode": "eevee_fast"
+  "mode": "eevee_fast",
+  "workers": 2
 }
 ```
 
 <a id="cmd-pool.scale"></a>
 ### `pool.scale`
 
-Set the desired warm worker pool size (config pool_size).
+Start or stop this session's warm worker daemons (exactly size of them).
 
-**Description:** Records 'size' as this daemon's desired warm-pool size: it updates config pool_size and writes it to the config file, and reports the previous size. The daemon does not start or stop worker processes itself: warm ba-daemon workers are spawned and stopped by the ba-supervisor WorkerPool, so started and stopped are always 0 here. size=0 records that no extra workers are wanted; the main session daemon keeps running.
+**Description:** Makes this session daemon run exactly 'size' warm ba-daemon workers: it starts missing ones (in parallel; also restarting workers that idled out) and stops the highest slots beyond size. Workers are sessions <session>.pool-N with their own sockets and tokens, the session's config file, GPU mode (GPU only when this session was started with GPU init) and shared shader cache; each new worker opens a copy of the session's current state. They stop with the session: session.shutdown, idle shutdown and 'ba daemon stop --session NAME' stop them, a crashed session's workers stop themselves within a second, and they idle out after idle_shutdown_secs like any daemon. size is clamped to config max_workers. In a GPU session the first worker renders one frame of the scene while its peak VRAM is measured (at least the session daemon's own VRAM); more workers start only while free VRAM (nvidia-smi, minus what running workers may still grow to that estimate) fits the estimate per worker plus 1024 MiB of headroom, so fewer may start, with a VRAM_LIMIT warning. The granted size is also written to config pool_size (informational; nothing spawns from it at start). A pool worker refuses this command (INVALID_STATE).
 
-**When to use:** Use to record how many warm workers a parallel render should use, or set it back to 0 when done. Use pool.status to read the size back and pool.prewarm to warm this daemon's shaders; use session.shutdown to stop the session daemon itself.
+**When to use:** Use before a parallel render.sequence (whose workers default to the pool size) or pool.prewarm, and with size 0 to release the workers' memory and VRAM when done. Use pool.status to watch them; session.shutdown stops the session and its workers.
 
-**Side effects:** Writes pool_size to the config file (reported as persisted/path, or persist_error). Spawns and stops no processes and does not touch VRAM, scene data or jobs.
+**Side effects:** Starts or stops ba-daemon worker processes (each a full Blender holding RAM, and VRAM in GPU sessions), saves a temporary copy of the scene for new workers to open (removed afterwards), and writes pool_size to the config file. Does not change this session's scene.
 
-**Cost:** < 5 ms (one small config file write).  
+**Cost:** ~1-3 s per batch of new workers (they boot in parallel; plus opening the scene), plus one probe frame for the first GPU worker. Stopping is ~0.5 s.  
 **Mutating:** yes  
 **Returns image:** no  
 **Plane:** scene (runs after the jobs queued before it)
@@ -4215,25 +4221,45 @@ Set the desired warm worker pool size (config pool_size).
 
 | Parameter | Type | Required | Description |
 | --- | --- | --- | --- |
-| `size` | integer (min 0, max 64) | yes | Exact number of warm workers to keep (0 disables the pool). |
+| `size` | integer (min 0, max 64) | yes | Exact number of warm workers to run (0 stops them all); clamped to config max_workers. |
 
 #### Result
 
 | Field | Type | Description |
 | --- | --- | --- |
-| `note` | string | — |
+| `gpu` | boolean | Workers have GPU init (same as this session). |
 | `path` | null | string | Config file that was written, or null when persisting failed. |
 | `persist_error` | null | string | Why the config file could not be written, or null. |
 | `persisted` | boolean | True when the config file was written. |
-| `pool_size` | integer (min 0) | Configured pool size after this call. |
-| `previous_size` | integer (min 0) | Configured pool size before this call. |
-| `size` | integer (min 0) | Size requested. |
-| `started` | integer (min 0) | Worker processes started by this call (always 0: the daemon only records the size). |
-| `stopped` | integer (min 0) | Worker processes stopped by this call (always 0: the daemon only records the size). |
+| `pool_size` | integer (min 0) | Config pool_size after this call (= size). |
+| `previous_size` | integer (min 0) | Worker slots before this call. |
+| `requested` | integer (min 0) | Size asked for. |
+| `size` | integer (min 0) | Worker slots after this call (less than requested when max_workers or VRAM limited it; see warnings). |
+| `started` | integer (min 0) | Worker processes started by this call. |
+| `stopped` | integer (min 0) | Worker processes stopped by this call. |
+| `warnings` | array<object> | Why fewer workers than requested were started: MAX_WORKERS (config max_workers cap), VRAM_LIMIT (free VRAM fits fewer GPU workers; free_mib, per_worker_mib and headroom_mib say why) or VRAM_UNKNOWN (nvidia-smi unavailable, nothing was checked). |
+| `warnings[].code` | enum("MAX_WORKERS" | "VRAM_LIMIT" | "VRAM_UNKNOWN") | — |
+| `warnings[].free_mib` | integer (min 0) | — |
+| `warnings[].granted` | integer (min 0) | — |
+| `warnings[].headroom_mib` | integer (min 0) | — |
+| `warnings[].max_workers` | integer (min 1) | — |
+| `warnings[].message` | string | — |
+| `warnings[].per_worker_mib` | integer (min 0) | — |
+| `warnings[].requested` | integer (min 0) | — |
+| `workers` | array<object> | This session daemon's warm workers, by slot. |
+| `workers[].current_job` | null | string | What the worker is doing for its session, e.g. "render.sequence frames 1-56". |
+| `workers[].gpu` | boolean | Worker GPU init (same as its session). |
+| `workers[].index` | integer (min 0) | Pool slot (the worker's --pool-index). |
+| `workers[].pid` | integer | null | Worker process id. |
+| `workers[].session_id` | string | Worker session id, <session>.pool-<index>. |
+| `workers[].socket_path` | null | string | The worker's own Unix socket. |
+| `workers[].state` | enum("idle" | "syncing" | "busy" | "exited") | idle (warm, waiting), syncing (opening the session's state), busy (rendering, see current_job), exited (idled out or died; the next render or pool.prewarm starts it again). |
+| `workers[].uptime_s` | null | number | Seconds since the worker started; null when exited. |
+| `workers[].vram_mib` | integer | null | Peak VRAM the worker reached during its last pool render or VRAM probe (GPU pools, nvidia-smi), or null. |
 
 #### Examples
 
-**Example 1:** (Have four warm workers for parallel 320p sequence chunks.)
+**Example 1:** (Run four warm workers for a parallel render.sequence.)
 
 ```json
 {
@@ -4241,7 +4267,7 @@ Set the desired warm worker pool size (config pool_size).
 }
 ```
 
-**Example 2:** (Release all worker VRAM when done.)
+**Example 2:** (Stop all workers and release their memory and VRAM.)
 
 ```json
 {
@@ -4252,15 +4278,15 @@ Set the desired warm worker pool size (config pool_size).
 <a id="cmd-pool.status"></a>
 ### `pool.status`
 
-Report this daemon's warm-pool slot, GPU state, shader-cache location and prewarm state.
+Report this session's warm worker daemons and this daemon's GPU, shader-cache and prewarm state.
 
-**Description:** Describes this ba-daemon's view of the warm worker pool. A pool is a set of ba-daemon worker processes started and stopped by the ba-supervisor; each daemon reports its own slot (worker_index and role), the configured pool size, whether its GPU backend is enabled, its prewarm state and timing, the effective shared shader-cache directory and the render defaults it inherited from config. It does not probe or aggregate the other workers: use config.get for configured pool_size/prewarm_shaders and job.list for job state. This is per-daemon state, not the supervisor's multi-process registry.
+**Description:** Lists the warm worker daemons this session daemon runs (pool.scale starts them): per worker its slot, session id, pid, state (idle, syncing, busy, exited), GPU mode, current job, uptime and last measured VRAM. Also reports this daemon's own slot (worker_index and role: a session daemon is primary, a pool worker reports its --pool-index), max_workers, the per-worker VRAM estimate of the GPU guard, whether its GPU backend is enabled, its prewarm state and timing, the effective shared shader-cache directory and the render defaults it inherited from config. Answered from in-memory state without contacting the workers: a worker that idled out or died shows state exited.
 
-**When to use:** Use after pool.scale or a cold boot to inspect this worker's slot, GPU mode and shader-cache warmth, and after pool.prewarm to confirm it warmed. Use config.get for configured pool_size/prewarm_shaders and job.list for job state. The supervisor owns the live multi-process pool; this command is the per-daemon slot report.
+**When to use:** Use after pool.scale to see which workers run and what they do, before a parallel render.sequence, and after pool.prewarm to confirm the warm state. Use job.list for job state and config.get for configured values.
 
 **Side effects:** None; read-only.
 
-**Cost:** < 1 ms (in-memory daemon state; no process probing, answered while jobs run).  
+**Cost:** < 1 ms (in-memory state; answered while jobs and renders run).  
 **Mutating:** no  
 **Returns image:** no  
 **Plane:** control (answered while jobs run)
@@ -4276,22 +4302,34 @@ No parameters.
 | `cache_dir` | null | string | Effective shared shader-cache directory (config cache_dir, or XDG_CACHE_HOME/blender-agent), or null when neither is set. |
 | `cycles_device` | string | Configured Cycles compute device. |
 | `default_engine` | string | Configured default render engine. |
-| `gpu` | boolean | True when this daemon initialised its GPU backend (--gpu); false keeps VRAM free. |
+| `gpu` | boolean | True when this daemon initialised its GPU backend (--gpu); false keeps VRAM free. Its workers use the same mode. |
 | `idle_shutdown_secs` | integer (min 0) | Idle shutdown timeout in seconds (0 disables it). |
 | `last_prewarm_ms` | integer (min 0) | Wall time of the last successful prewarm in milliseconds. |
-| `note` | string | Reminder that the supervisor owns the multi-process pool; each daemon reports its own slot. |
-| `pool_size` | integer (min 0) | Configured number of warm workers (config pool_size). |
+| `max_workers` | integer (min 1) | Config max_workers cap. |
+| `note` | string | How workers relate to this session. |
+| `per_worker_vram_mib` | integer | null | VRAM estimate per GPU worker: the first worker's peak during a probe render of one frame (at least the session daemon's own VRAM), raised to the highest peak a worker reaches in later pool renders; null until measured or in GPU-free sessions. |
+| `pool_size` | integer (min 0) | Worker slots this session daemon runs (0 without a pool). |
 | `prewarm_frames` | integer (min 0) | Frames rendered by successful pool.prewarm calls in this daemon. |
 | `prewarm_shaders` | boolean | Configured prewarm_shaders setting. |
 | `prewarmed` | boolean | True when pool.prewarm has warmed this daemon since it started. |
 | `role` | enum("primary" | "worker") | primary for the session daemon, worker for a pool slot. |
 | `session_id` | string | Session id served by this daemon. |
-| `worker_index` | integer | null | This daemon's pool slot (--pool-index), or null for the primary session. |
-| `xdg_cache_home` | null | string | XDG_CACHE_HOME as seen by this daemon, or null when unset. |
+| `worker_index` | integer | null | This daemon's pool slot (--pool-index), or null for a session daemon. |
+| `workers` | array<object> | This session daemon's warm workers, by slot. |
+| `workers[].current_job` | null | string | What the worker is doing for its session, e.g. "render.sequence frames 1-56". |
+| `workers[].gpu` | boolean | Worker GPU init (same as its session). |
+| `workers[].index` | integer (min 0) | Pool slot (the worker's --pool-index). |
+| `workers[].pid` | integer | null | Worker process id. |
+| `workers[].session_id` | string | Worker session id, <session>.pool-<index>. |
+| `workers[].socket_path` | null | string | The worker's own Unix socket. |
+| `workers[].state` | enum("idle" | "syncing" | "busy" | "exited") | idle (warm, waiting), syncing (opening the session's state), busy (rendering, see current_job), exited (idled out or died; the next render or pool.prewarm starts it again). |
+| `workers[].uptime_s` | null | number | Seconds since the worker started; null when exited. |
+| `workers[].vram_mib` | integer | null | Peak VRAM the worker reached during its last pool render or VRAM probe (GPU pools, nvidia-smi), or null. |
+| `xdg_cache_home` | null | string | XDG_CACHE_HOME as seen by this daemon (workers get the same), or null when unset. |
 
 #### Examples
 
-**Example:** (Check warm-pool capacity before a parallel render.)
+**Example:** (Check the warm workers before a parallel render.)
 
 ```json
 {}
@@ -4854,11 +4892,11 @@ Render a fast preview still using workbench, eevee_fast or eevee_full, with pixe
 
 Render a frame range to frame_####.png files, optionally chunked across warm workers and encoded to MP4.
 
-**Description:** Renders frame_start..frame_end (with step) into out_dir as frame_####.png. Work is split into contiguous chunks; each chunk is rendered by ONE ba_render_anim call so the render dependency graph and shaders are reused across frames, and per-chunk timings are reported. workers=1 uses the warm in-process daemon; workers>1 fans chunks out to the warm ba-daemon worker pool (configure it with pool.scale/pool.prewarm) and verifies every expected frame file exists. Optional encode_mp4 assembles the frames with ffmpeg (H.264, yuv420p, scene fps unless fps is given). Render overrides are restored afterwards; the persistent scene settings are untouched. Returns the output directory, frame file list, chunk timings and optional video path.
+**Description:** Renders frame_start..frame_end (with step) into out_dir as frame_####.png. Work is split into contiguous chunks; each chunk is rendered by ONE ba_render_anim call so the render dependency graph and shaders are reused across frames, and per-chunk timings are reported. workers=1 renders in this session daemon. workers>1 (default: the pool size from pool.scale, 1 without a pool) splits the frames into that many contiguous slices across this session's warm worker daemons: the pool grows to that size if needed (clamped by max_workers and, in GPU sessions, the VRAM guard; see pool_warnings), each worker opens a copy of the session's current state and renders its slice with the same parameters, and the frames are identical to a workers=1 render (same scene, same seeds). Progress is the sum of the workers' frames; job.cancel cancels every worker's slice. frame_stats, suspect_frames and warnings are computed here over the merged sequence in frame order; fewer than two available workers falls back to rendering here, with a warning. Every expected frame file is verified to exist. Optional encode_mp4 assembles the frames with ffmpeg (H.264, yuv420p, scene fps unless fps is given). Render overrides are restored afterwards; the persistent scene settings are untouched. Returns the output directory, frame file list, chunk timings and optional video path.
 
 **When to use:** Use for full animation output to disk or a review MP4. Use render.contact_sheet for quick motion review, render.frame for one final still, and render.preview for look-dev. Prefer workers>1 only when the scene has multiple parallel-safe chunks and the pool is warm.
 
-**Side effects:** Writes one PNG per rendered frame into out_dir (and may overwrite existing frame_####.png files) and optionally an MP4. Temporarily overrides resolution/samples/engine and restores them. Spawns/uses warm worker daemons when workers>1 and runs ffmpeg when encode_mp4 is set.
+**Side effects:** Writes one PNG per rendered frame into out_dir (and may overwrite existing frame_####.png files) and optionally an MP4. Temporarily overrides resolution/samples/engine and restores them. With workers>1, may start pool workers (see pool.scale) and saves a temporary copy of the scene for them (removed afterwards). Runs ffmpeg when encode_mp4 is set.
 
 **Cost:** ~370 ms/frame for 320x180 eevee_fast via one ba_render_anim (2.9x faster than per-frame calls); ~560 ms/frame at 1080p/12 spp; Workbench several ms/frame  
 **Mutating:** no  
@@ -4880,12 +4918,13 @@ Render a frame range to frame_####.png files, optionally chunked across warm wor
 | `samples` | integer (min 1, max 4096) | no | Optional render-samples override. |
 | `step` | integer (min 1, max 1000) | no | Frame step (default 1). |
 | `width` | integer (min 16, max 16384) | no | Optional render width override in pixels. |
-| `workers` | integer (min 1, max 16) | no | Parallel warm daemon workers (default 1 = current warm session). |
+| `workers` | integer (min 1, max 16) | no | Pool workers to split the frames across (default: the current pool size, or 1 without a pool; 1 renders in this session daemon). |
 
 #### Result
 
 | Field | Type | Description |
 | --- | --- | --- |
+| `chunk_size` | integer (min 1) | Frames per ba_render_anim call (per worker when workers > 1). |
 | `chunks` | array<object> | — |
 | `chunks[].end` | integer | — |
 | `chunks[].first_frame_ms` | null | number | First frame of the chunk including its render setup / shader compilation. |
@@ -4895,6 +4934,7 @@ Render a frame range to frame_####.png files, optionally chunked across warm wor
 | `chunks[].worker` | integer | Worker index that rendered the chunk, when workers>1. |
 | `first_frame_ms` | null | number | Wall time of the first frame, measured from the render call start to its file write: includes render setup (depsgraph sync) and any shader compilation. |
 | `first_render_in_session` | boolean | True when this was the first render with this engine in this daemon process. |
+| `frame_count` | integer (min 1) | Frames the range selects. |
 | `frame_files` | array<string> | — |
 | `frame_stats` | array<object> | Luminance of every written frame, in frame order. |
 | `frame_stats[].frame` | integer | — |
@@ -4902,13 +4942,14 @@ Render a frame range to frame_####.png files, optionally chunked across warm wor
 | `frame_stats[].mean_luma` | number | — |
 | `frames_rendered` | integer | — |
 | `out_dir` | string | — |
+| `pool_warnings` | array<object> | Structured reasons fewer workers than requested rendered (MAX_WORKERS, VRAM_LIMIT, VRAM_UNKNOWN; see pool.scale); their messages are also in warnings. |
 | `steady_frame_ms` | null | number | Mean wall time of the frames that were not first in their chunk; null when every chunk has one frame. |
 | `suspect_frames` | array<integer> | Frames flagged by the luminance checks over the whole sequence (across chunks): is_blank, or every frame of a run whose mean_luma is below 0.85x the frame just before the run in the same shot (a single dark frame is a run of one; a run may last to the end of the shot or sequence, as when a chunk's later frames come out near-black). A camera change (camera-bound timeline markers) starts a new shot whose baseline is its own first frame, so a cut to a darker shot, and the first frame of a shot or of the sequence, are not flagged unless blank. Frames that are not far darker become the new baseline, so fade-ins and gradual fades are not flagged, but a fade-out with a step of 15% or more (e.g. to black at the end of a shot) is flagged from that step on. See warnings. Inspect and re-render them unless the shot is meant to darken. |
 | `total_ms` | number | — |
 | `video_path` | null | string | — |
 | `warmup_ms` | null | number | first_frame_ms - steady_frame_ms (>= 0): the one-off warm-up the first frame paid, mostly shader compilation on a cold daemon. An estimate, not a direct compile-time measurement. |
 | `warnings` | array<string> | Problems that leave a written image suspect: EEVEE errors Blender printed during the render (e.g. 'Shadow buffer full', 'Too many lights'), and luminance sanity checks (render.frame: mean_luma far below the previous render of the same frame and settings; render.sequence: a blank frame, or a run of frames far darker than the frame just before the run in the same shot, where a camera change from camera-bound timeline markers starts a new shot). GPU allocation failures (e.g. 'Could not allocate shadow atlas. Most likely out of GPU memory.') instead fail the call with BLENDER_ERROR, details.gpu_out_of_memory=true, details.gpu_messages and the would-be result in details.result. |
-| `workers` | integer | — |
+| `workers` | integer (min 1) | Daemons that rendered the frames (1 = this session daemon). |
 
 #### Examples
 

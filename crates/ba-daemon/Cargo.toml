@@ -16,3 +16,6 @@ ba-commands = { path = "../ba-commands" }
 ba-supervisor = { path = "../ba-supervisor" }
 serde = { workspace = true }
 serde_json = { workspace = true }
+
+[dev-dependencies]
+image = { workspace = true }

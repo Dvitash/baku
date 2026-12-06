@@ -38,10 +38,12 @@
 //! No known bugs are masked: every comparison is exact (all four channels with a transparent film).
 //!
 //! - **M-REN-1** `Sequence` too: A sets the scene's engine and renders a short range with
-//!   `render.sequence` (random start, length, step and chunk size, one worker); B opens a saved
+//!   `render.sequence` (random start, length, step, chunk size, and 1 or 2 workers: with 2 the
+//!   frames are split across A's pool workers, which open A's saved state); B opens a saved
 //!   copy and renders each frame alone with `render.frame`. Every frame file must equal its cold
-//!   single render, and `frame_files` / `frames_rendered` / `frame_stats` must list exactly the
-//!   requested frames.
+//!   single render, `frame_files` / `frames_rendered` / `frame_stats` must list exactly the
+//!   requested frames, and `workers` must report the daemons that rendered (2 when two or more
+//!   frames were asked of 2 workers, unless `pool_warnings` says why fewer ran).
 //!
 //! - **M-REN-6** (`render` only) `GpuFree`: a GPU-only request (Workbench/EEVEE preview, frame or
 //!   contact sheet, `session.ping init_gpu`, a CUDA/OPTIX Cycles device) fails with INVALID_STATE
@@ -202,6 +204,10 @@ const TOL_CYCLES_GPU: Tol = Tol::EXACT;
 const TOL_EEVEE: Tol = Tol::EXACT;
 const TOL_WORKBENCH: Tol = Tol::EXACT;
 
+fn one_worker() -> i64 {
+    1
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub enum Op {
     Create {
@@ -325,6 +331,9 @@ pub enum Op {
         len: i64,
         step: i64,
         chunk: i64,
+        /// render.sequence workers: 2 splits the frames across the session's pool.
+        #[serde(default = "one_worker")]
+        workers: i64,
     },
     Preview {
         mode: usize,
@@ -1098,6 +1107,7 @@ impl Render {
         len: i64,
         step: i64,
         chunk: i64,
+        workers: i64,
     ) -> Result<Value, Failure> {
         let e = self.engine(engine);
         let plant_seq = ctx.bug(BUG_SEQ);
@@ -1117,7 +1127,7 @@ impl Render {
         let r = app.ca.call(
             "render.sequence",
             json!({ "frame_start": start, "frame_end": end, "step": step, "chunk_size": chunk,
-                    "workers": 1, "out_dir": dir }),
+                    "workers": workers, "out_dir": dir }),
         )?;
         if gpu_oom_error(&r) {
             return Ok(json!(NO_VERDICT));
@@ -1141,6 +1151,15 @@ impl Render {
                 json!({ "frames": frames }),
                 json!({ "frame_files": files, "frames_rendered": r["frames_rendered"],
                         "frame_stats": stats.len() }),
+            ));
+        }
+        let expect_workers = if workers > 1 && len > 1 { 2 } else { 1 };
+        let limited = r["pool_warnings"].as_array().is_some_and(|w| !w.is_empty());
+        if r["workers"] != json!(expect_workers) && !limited {
+            return Err(mismatch(
+                "M-REN-1@sequence-workers",
+                json!({ "workers": expect_workers }),
+                json!({ "workers": r["workers"], "pool_warnings": r["pool_warnings"] }),
             ));
         }
         m.colds += 1;
@@ -1674,6 +1693,7 @@ impl AppTest for Render {
                         ("len", g::int(1, 3)),
                         ("step", g::int(1, 2)),
                         ("chunk", g::int(1, 3)),
+                        ("workers", g::int(1, 2)),
                     ],
                 ),
             )
@@ -1747,7 +1767,8 @@ impl AppTest for Render {
                 len,
                 step,
                 chunk,
-            } => return self.sequence(app, ctx, engine, start, len, step, chunk),
+                workers,
+            } => return self.sequence(app, ctx, engine, start, len, step, chunk, workers),
             Op::Preview {
                 mode,
                 size,

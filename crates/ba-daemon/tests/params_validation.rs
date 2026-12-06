@@ -183,6 +183,7 @@ fn job_and_config_params_are_validated_on_the_socket() {
         gpu: false,
         idle_shutdown: Some(Duration::from_secs(1)),
         pool_index: Some(1),
+        owner_pid: None,
         config_path: Some(config_path),
         prewarm_on_start: false,
         max_jobs_retained: 16,

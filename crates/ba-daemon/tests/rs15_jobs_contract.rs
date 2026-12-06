@@ -336,6 +336,7 @@ fn job_contract_matches_docs_without_gpu() {
         gpu: false,
         idle_shutdown: Some(Duration::from_secs(2)),
         pool_index: Some(1),
+        owner_pid: None,
         config_path: Some(config_path),
         prewarm_on_start: false,
         max_jobs_retained: 64,
