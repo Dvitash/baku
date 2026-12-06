@@ -4518,7 +4518,7 @@ Also accepts the [job options](#job-options) to run as a background job.
 
 Delete objects by name, optionally purging orphaned data. Run snapshot.save first if you may want them back.
 
-**Description:** Removes objects by name, via a single 'name' or a 'names' list. Every name is validated before anything is deleted: one missing name raises NOT_FOUND and leaves the scene untouched. With purge_orphans=true, datablocks left with zero users (meshes, materials, textures, images, node groups, ...) are purged afterwards and the purged count is returned. Deleting an object with children leaves them unparented but in place.
+**Description:** Removes objects by name, via a single 'name' or an 'objects' list. Every name is validated before anything is deleted: one missing name raises NOT_FOUND and leaves the scene untouched. With purge_orphans=true, datablocks left with zero users (meshes, materials, textures, images, node groups, ...) are purged afterwards and the purged count is returned. Deleting an object with children leaves them unparented but in place.
 
 **When to use:** Use to remove objects you created or no longer need. Use modifier.remove / constraint.remove to remove just part of an object; use session.reset to clear the whole scene; snapshot first because deletion cannot be undone.
 
@@ -4534,8 +4534,7 @@ Delete objects by name, optionally purging orphaned data. Run snapshot.save firs
 | Parameter | Type | Required | Description |
 | --- | --- | --- | --- |
 | `name` | string (len >= 1) | no | Single object name to delete. |
-| `names` | array<string (len >= 1)> (items >= 1) | no | List of object names to delete (alternative to 'name'). |
-| `objects` | array<string (len >= 1)> (items >= 1) | no | Alias of names (the name other commands use for object lists). |
+| `objects` | array<string (len >= 1)> (items >= 1) | no | List of object names to delete (alternative to 'name'). |
 | `purge_orphans` | boolean | no | After deletion, purge every datablock with zero users (default false). |
 
 Also accepts the [job options](#job-options) to run as a background job.
@@ -4547,6 +4546,7 @@ Also accepts the [job options](#job-options) to run as a background job.
 | `count` | integer (min 0) | Number of objects removed. |
 | `deleted` | array<string> | Names actually removed, in request order. |
 | `purged` | integer (min 0) | Number of orphan datablocks purged. |
+| `warnings` | array<string> | Non-fatal notes, such as a deprecated parameter name and the one to pass instead. |
 
 #### Examples
 
@@ -4562,7 +4562,7 @@ Also accepts the [job options](#job-options) to run as a background job.
 
 ```json
 {
-  "names": [
+  "objects": [
     "Cube",
     "Light"
   ],
@@ -5882,7 +5882,7 @@ Also accepts the [job options](#job-options) to run as a background job.
 
 Render a frame range to numbered PNG files, optionally split across warm workers and encoded to MP4. Use render.contact_sheet for a quick motion review.
 
-**Description:** Renders frame_start..frame_end (with step) into out_dir as frame_####.png. Work is split into contiguous chunks; each chunk is rendered by ONE ba_render_anim call so the render dependency graph and shaders are reused across frames, and per-chunk timings are reported. workers=1 renders in this session daemon. workers>1 (default: the pool size from pool.scale, 1 without a pool) splits the frames into that many contiguous slices across this session's warm worker daemons: the pool grows to that size if needed (clamped by max_workers and, in GPU sessions, the VRAM guard; see pool_warnings), each worker opens a copy of the session's current state and renders its slice with the same parameters, and the frames are identical to a workers=1 render (same scene, same seeds). Progress is the sum of the workers' frames; job.cancel cancels every worker's slice. frame_stats are computed here over the merged sequence in frame order; fewer than two available workers falls back to rendering here, with a warning. As a background job it still occupies this session (workers or not): later scene commands in the session wait for it, so use another session for other scene work meanwhile. Every expected frame file is verified to exist. Optional encode_mp4 assembles the frames with ffmpeg (H.264, yuv420p, scene fps unless fps is given). Render overrides are restored afterwards; the persistent scene settings are untouched. Returns the output directory, frame file list, chunk timings, the engine, samples, resolution and device the frames rendered with, and optional video path.
+**Description:** Renders frame_start..frame_end (with frame_step) into out_dir as frame_####.png. Work is split into contiguous chunks; each chunk is rendered by ONE ba_render_anim call so the render dependency graph and shaders are reused across frames, and per-chunk timings are reported. workers=1 renders in this session daemon. workers>1 (default: the pool size from pool.scale, 1 without a pool) splits the frames into that many contiguous slices across this session's warm worker daemons: the pool grows to that size if needed (clamped by max_workers and, in GPU sessions, the VRAM guard; see pool_warnings), each worker opens a copy of the session's current state and renders its slice with the same parameters, and the frames are identical to a workers=1 render (same scene, same seeds). Progress is the sum of the workers' frames; job.cancel cancels every worker's slice. frame_stats are computed here over the merged sequence in frame order; fewer than two available workers falls back to rendering here, with a warning. As a background job it still occupies this session (workers or not): later scene commands in the session wait for it, so use another session for other scene work meanwhile. Every expected frame file is verified to exist. Optional encode_mp4 assembles the frames with ffmpeg (H.264, yuv420p, scene fps unless fps is given). Render overrides are restored afterwards; the persistent scene settings are untouched. Returns the output directory, frame file list, chunk timings, the engine, samples, resolution and device the frames rendered with, and optional video path.
 
 **When to use:** Use for full animation output to disk or a review MP4. Use render.contact_sheet for quick motion review, render.frame for one final still, and render.preview for look-dev. Prefer workers>1 only when the scene has multiple parallel-safe chunks and the pool is warm.
 
@@ -5902,12 +5902,11 @@ Render a frame range to numbered PNG files, optionally split across warm workers
 | `fps` | integer (min 1, max 32767) | no | FPS used when encoding MP4 (defaults to scene.render.fps). |
 | `frame_end` | integer | no | Last frame (defaults to scene.frame_end). |
 | `frame_start` | integer | no | First frame (defaults to scene.frame_start). |
-| `frame_step` | integer (min 1, max 1048574) | no | Alias of step (the name render.configure and camera.project use); step wins when both are given. |
+| `frame_step` | integer (min 1, max 1048574) | no | Frame step (default 1). |
 | `height` | integer (min 4, max 65536) | no | Optional render height override in pixels. |
 | `out_dir` | string (len >= 1) | yes | Directory that receives frame_####.png files; it is created when missing. |
 | `percentage` | integer (min 1, max 32767) | no | Optional resolution percentage override. |
 | `samples` | integer (min 1, max 16777216) | no | Optional render-samples override. |
-| `step` | integer (min 1, max 1048574) | no | Frame step (default 1). |
 | `width` | integer (min 4, max 65536) | no | Optional render width override in pixels. |
 | `workers` | integer (min 1, max 64) | no | Pool workers to split the frames across (default: the current pool size, or 1 without a pool; 1 renders in this session daemon). |
 

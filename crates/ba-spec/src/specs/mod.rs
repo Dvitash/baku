@@ -65,6 +65,7 @@ pub fn find_spec(name: &str) -> Option<CommandSpec> {
         .find(|s| s.name == name)
         .or_else(|| spatial::specs().into_iter().find(|s| s.name == name))
         .map(with_gpu_admission)
+        .map(with_deprecation_warnings)
         .map(job_options::merge_into)
 }
 
@@ -98,8 +99,41 @@ pub fn all_specs() -> Vec<CommandSpec> {
     out.extend(spatial::specs());
     out.into_iter()
         .map(with_gpu_admission)
+        .map(with_deprecation_warnings)
         .map(job_options::merge_into)
         .collect()
+}
+
+/// Declare the result's `warnings` on commands that accept deprecated parameter names (see
+/// [`crate::deprecated`]); the daemon reports each old name used there.
+fn with_deprecation_warnings(mut spec: CommandSpec) -> CommandSpec {
+    if crate::deprecated::for_command(&spec.name).next().is_none() {
+        return spec;
+    }
+    let schema = &mut spec.result_schema;
+    let branches: Vec<&mut serde_json::Value> = match schema.get("oneOf") {
+        Some(_) => schema["oneOf"]
+            .as_array_mut()
+            .into_iter()
+            .flatten()
+            .collect(),
+        None => vec![schema],
+    };
+    for branch in branches {
+        if let Some(props) = branch
+            .get_mut("properties")
+            .and_then(serde_json::Value::as_object_mut)
+        {
+            props.entry("warnings").or_insert_with(|| {
+                serde_json::json!({
+                    "type": "array",
+                    "items": {"type": "string"},
+                    "description": "Non-fatal notes, such as a deprecated parameter name and the one to pass instead."
+                })
+            });
+        }
+    }
+    spec
 }
 
 /// Commands that can render on the GPU, and so take a GPU slot in GPU sessions (see

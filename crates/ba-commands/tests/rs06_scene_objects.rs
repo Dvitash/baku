@@ -805,7 +805,7 @@ fn rs06_scene_objects_mesh() {
     // --- delete -----------------------------------------------------------
     let deleted = h.ok(
         objects::handle_delete,
-        json!({"names": ["Suz", "Txt"], "objects": ["Txt"]}),
+        json!({"name": "Suz", "objects": ["Suz", "Txt"]}),
     );
     assert_eq!(deleted["count"], 2);
     assert_eq!(deleted["purged"], 0);

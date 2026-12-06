@@ -1030,7 +1030,7 @@ pub fn render_sequence_parallel(
         base.remove(key);
     }
     base.insert("out_dir".into(), json!(out_dir));
-    base.insert("step".into(), json!(step));
+    base.insert("frame_step".into(), json!(step));
     base.insert("workers".into(), json!(1));
     base.insert("background".into(), json!(true));
     let (per, extra) = (frames.len() / n, frames.len() % n);

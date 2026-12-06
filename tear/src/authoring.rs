@@ -790,7 +790,7 @@ impl AuthoringTest {
             ),
             (1, Some(a), _) => (
                 "object.delete",
-                json!({"names": [a, gone]}),
+                json!({"objects": [a, gone]}),
                 Some(ErrorCode::NotFound),
             ),
             (2, Some(a), _) => (
@@ -1418,7 +1418,7 @@ impl AppTest for AuthoringTest {
                 }) {
                     skip = Some(WORLD);
                 }
-                ("object.delete", json!({"names": v}))
+                ("object.delete", json!({"objects": v}))
             }
             Op::Duplicate {
                 obj,

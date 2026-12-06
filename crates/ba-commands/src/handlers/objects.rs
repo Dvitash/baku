@@ -1834,19 +1834,16 @@ pub fn handle_delete(ctx: &mut CommandContext<'_>, params: &Value) -> Result<Val
     if let Some(name) = params.get("name").and_then(Value::as_str) {
         names.push(name.to_string());
     }
-    // 'objects' is an alias of 'names'.
-    for key in ["names", "objects"] {
-        if let Some(list) = params.get(key).and_then(Value::as_array) {
-            for name in list {
-                if let Some(name) = name.as_str() {
-                    names.push(name.to_string());
-                }
+    if let Some(list) = params.get("objects").and_then(Value::as_array) {
+        for name in list {
+            if let Some(name) = name.as_str() {
+                names.push(name.to_string());
             }
         }
     }
     if names.is_empty() {
-        return Err(validation("object.delete requires 'name' or 'names'")
-            .with_hint("Pass a single 'name' or a non-empty 'names' (or 'objects') list.")
+        return Err(validation("object.delete requires 'name' or 'objects'")
+            .with_hint("Pass a single 'name' or a non-empty 'objects' list.")
             .with_details(json!({"params": params})));
     }
     let mut unique: Vec<String> = Vec::new();

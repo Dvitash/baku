@@ -191,7 +191,7 @@ fn rs11_gpu_render_suite() {
     let seq = handle_sequence(
         &mut ctx,
         &json!({
-            "frame_start": 1, "frame_end": 7, "step": 2,
+            "frame_start": 1, "frame_end": 7, "frame_step": 2,
             "out_dir": p("seq"), "chunk_size": 4,
             "width": 160, "height": 90, "samples": 2, "engine": "BLENDER_WORKBENCH"
         }),
@@ -211,7 +211,7 @@ fn rs11_gpu_render_suite() {
         let seq_mp4 = handle_sequence(
             &mut ctx,
             &json!({
-                "frame_start": 1, "frame_end": 5, "step": 2,
+                "frame_start": 1, "frame_end": 5, "frame_step": 2,
                 "out_dir": p("seq_mp4"), "chunk_size": 3,
                 "width": 160, "height": 90, "samples": 1, "engine": "BLENDER_WORKBENCH",
                 "encode_mp4": "sequence.mp4", "fps": 12

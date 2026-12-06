@@ -1087,7 +1087,7 @@ impl Render {
         let dir = app.a.dir().join(format!("seq-{n}"));
         let r = app.ca.call(
             "render.sequence",
-            json!({ "frame_start": start, "frame_end": end, "step": step, "chunk_size": chunk,
+            json!({ "frame_start": start, "frame_end": end, "frame_step": step, "chunk_size": chunk,
                     "workers": workers, "out_dir": dir }),
         )?;
         if gpu_oom_error(&r) {

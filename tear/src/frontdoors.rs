@@ -255,7 +255,7 @@ impl Mut {
             ),
             Mut::Delete { slot } => (
                 "object.delete".into(),
-                json!({"names": [object_name(*slot)]}),
+                json!({"objects": [object_name(*slot)]}),
             ),
             Mut::Material { mi } => (
                 "material.create".into(),

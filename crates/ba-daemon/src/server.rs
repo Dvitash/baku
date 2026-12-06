@@ -109,6 +109,14 @@ fn normalized(params: &Value) -> Value {
     }
 }
 
+/// Add the deprecated-parameter warnings of the request to a successful result.
+fn with_deprecations(mut resp: Response, warnings: &[String]) -> Response {
+    if let Some(result) = resp.result.as_mut() {
+        ba_spec::deprecated::attach_warnings(result, warnings);
+    }
+    resp
+}
+
 fn respond(id: Option<String>, result: Result<Value, CommandError>, started: Instant) -> Response {
     match result {
         Ok(value) => Response::ok(id, value, ms(started)),
@@ -181,7 +189,7 @@ fn connection_loop(
     }
 
     while !shared.shutdown.load(Ordering::SeqCst) {
-        let req: Request = match read_frame(&mut reader) {
+        let mut req: Request = match read_frame(&mut reader) {
             Ok(Some(req)) => req,
             Ok(None) => break,
             // A frame that is not a valid request envelope (malformed JSON,
@@ -221,15 +229,36 @@ fn connection_loop(
             continue;
         }
 
+        // Old parameter names become canonical before anything reads them; each one used
+        // is reported in the result's warnings.
+        let deprecations = match ba_spec::deprecated::canonicalize(&req.cmd, &mut req.params) {
+            Ok(warnings) => warnings,
+            Err(message) => {
+                let error = CommandError::new(
+                    ErrorCode::ValidationError,
+                    format!("Invalid parameters for '{}': {message}", req.cmd),
+                )
+                .with_hint(format!(
+                    "Run `ba describe {}` to see the parameter names.",
+                    req.cmd
+                ));
+                let resp = Response::err(request_id.clone(), error.to_body(), ms(started));
+                if write_frame(&mut writer, &resp).is_err() {
+                    break;
+                }
+                continue;
+            }
+        };
+
         if req.cmd == "job.wait" {
-            if handle_job_wait(&mut writer, &req, started).is_err() {
+            if handle_job_wait(&mut writer, &req, &deprecations, started).is_err() {
                 break;
             }
             continue;
         }
 
         if req.cmd.starts_with("job.") {
-            let resp = job_control(&req, started);
+            let resp = with_deprecations(job_control(&req, started), &deprecations);
             if write_frame(&mut writer, &resp).is_err() {
                 break;
             }
@@ -240,6 +269,7 @@ fn connection_loop(
         if !job_options.background
             && let Some(resp) = control_plane(&shared, &tx, &req, started)
         {
+            let resp = with_deprecations(resp, &deprecations);
             if write_frame(&mut writer, &resp).is_err() {
                 break;
             }
@@ -247,6 +277,7 @@ fn connection_loop(
         }
         if job_options.background {
             let resp = submit_job(&shared, &tx, &req, &job_options, cleaned_params, started);
+            let resp = with_deprecations(resp, &deprecations);
             if write_frame(&mut writer, &resp).is_err() {
                 break;
             }
@@ -268,6 +299,7 @@ fn connection_loop(
         }
         match reply_rx.recv() {
             Ok(resp) => {
+                let resp = with_deprecations(resp, &deprecations);
                 if write_frame(&mut writer, &resp).is_err() {
                     break;
                 }
@@ -471,7 +503,12 @@ fn submit_job(
 }
 
 /// `job.wait`: optionally stream ProgressEvent frames, then the final response.
-fn handle_job_wait(stream: &mut Stream, req: &Request, started: Instant) -> io::Result<()> {
+fn handle_job_wait(
+    stream: &mut Stream,
+    req: &Request,
+    deprecations: &[String],
+    started: Instant,
+) -> io::Result<()> {
     let params = normalized(&req.params);
     if let Err(error) = validate_job_params(&req.cmd, &params) {
         return write_frame(
@@ -509,12 +546,14 @@ fn handle_job_wait(stream: &mut Stream, req: &Request, started: Instant) -> io::
     }
     if !stream_progress {
         let result = backend.wait(&job_id, timeout);
-        return write_frame(stream, &respond(req.id.clone(), result, started));
+        let resp = with_deprecations(respond(req.id.clone(), result, started), deprecations);
+        return write_frame(stream, &resp);
     }
 
     let Some((backlog, rx)) = backend.subscribe(&job_id) else {
         let result = backend.wait(&job_id, timeout);
-        return write_frame(stream, &respond(req.id.clone(), result, started));
+        let resp = with_deprecations(respond(req.id.clone(), result, started), deprecations);
+        return write_frame(stream, &resp);
     };
     for event in backlog {
         write_frame(stream, &event)?;
@@ -570,7 +609,8 @@ fn handle_job_wait(stream: &mut Stream, req: &Request, started: Instant) -> io::
             );
         }
     }
-    write_frame(stream, &Response::ok(req.id.clone(), view, ms(started)))
+    let resp = Response::ok(req.id.clone(), view, ms(started));
+    write_frame(stream, &with_deprecations(resp, deprecations))
 }
 
 /// Force every client stream closed so reader threads unblock during shutdown.

@@ -105,7 +105,9 @@ pub fn coerce_params_with_stdin(
         }
 
         let path: Vec<String> = key.split('.').map(|segment| segment.to_string()).collect();
-        let Some(slot) = resolve_slot(&spec.params_schema, &path) else {
+        let Some(slot) =
+            resolve_slot(&spec.params_schema, &path).or_else(|| deprecated_slot(spec, &path))
+        else {
             return Err(unknown_parameter(spec, &key));
         };
 
@@ -141,14 +143,27 @@ pub fn coerce_params_with_stdin(
         set_path(&mut root, &path, value, &key)?;
     }
     assign_positionals(spec, &mut root, positionals)?;
-    let mut errors = ba_spec::validate_params(&root, &spec.params_schema);
+    // Deprecated names are validated as their canonical keys but sent unchanged, so the
+    // daemon rewrites them and warns exactly as for MCP or direct calls.
+    let mut checked = root.clone();
+    if let Err(message) = ba_spec::deprecated::canonicalize(&spec.name, &mut checked) {
+        return Err(CliError::validation(format!(
+            "Invalid parameters for '{}': {message}",
+            spec.name
+        ))
+        .with_hint(format!(
+            "Run \"ba describe {}\" to see the parameter names.",
+            spec.name
+        )));
+    }
+    let mut errors = ba_spec::validate_params(&checked, &spec.params_schema);
     if errors.is_empty() {
         return Ok(root);
     }
     // A failed root anyOf/oneOf only says "no variant matched": add the problems of the
     // alternative that came closest, so the message and hint name the offending flag.
     let closest = if errors.iter().any(|error| error.starts_with("params: ")) {
-        closest_alternative(&root, &spec.params_schema)
+        closest_alternative(&checked, &spec.params_schema)
     } else {
         Vec::new()
     };
@@ -273,6 +288,18 @@ fn branches(schema: &Value) -> impl Iterator<Item = &Value> {
         .into_iter()
         .filter_map(|key| schema.get(key).and_then(|value| value.as_array()))
         .flatten()
+}
+
+/// The slot of a deprecated parameter name: the canonical key's, or the old value's own type
+/// when the old name converts its value (see [`ba_spec::deprecated`]).
+fn deprecated_slot<'a>(spec: &'a CommandSpec, path: &[String]) -> Option<Slot<'a>> {
+    let entry = ba_spec::deprecated::lookup(&spec.name, path.first()?)?;
+    if let Some(schema) = ba_spec::deprecated::old_value_schema(entry) {
+        return (path.len() == 1).then_some(Slot::Known(schema));
+    }
+    let mut canonical = path.to_vec();
+    canonical[0] = entry.canonical.to_string();
+    resolve_slot(&spec.params_schema, &canonical)
 }
 
 fn resolve_slot<'a>(root: &'a Value, path: &[String]) -> Option<Slot<'a>> {
@@ -773,6 +800,34 @@ mod tests {
             returns_image: false,
             plane: CommandPlane::Scene,
         }
+    }
+
+    #[test]
+    fn deprecated_names_validate_as_canonical_and_pass_through() {
+        let spec = ba_spec::SpecRegistry::find_command("object.delete").unwrap();
+        let params = coerce_params(&spec, &tokens(&["--names", r#"["A"]"#])).unwrap();
+        assert_eq!(
+            params,
+            json!({"names": ["A"]}),
+            "the daemon rewrites and warns"
+        );
+        let both = coerce_params(
+            &spec,
+            &tokens(&["--names", r#"["A"]"#, "--objects", r#"["A"]"#]),
+        )
+        .unwrap_err();
+        assert!(
+            both.message.contains("pass only 'objects'"),
+            "{}",
+            both.message
+        );
+        let wrong_type =
+            coerce_params(&spec, &tokens(&["--json", r#"{"names": "A"}"#])).unwrap_err();
+        assert!(
+            wrong_type.message.contains("params.objects"),
+            "{}",
+            wrong_type.message
+        );
     }
 
     fn tokens(list: &[&str]) -> Vec<String> {

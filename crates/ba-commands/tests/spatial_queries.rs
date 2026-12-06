@@ -641,7 +641,7 @@ fn spatial_queries_match_analytic_geometry_and_blender() {
             &format!("{what} visible"),
         );
     }
-    t.ok("object.delete", json!({"names": ["Floor", "FloorCam"]}));
+    t.ok("object.delete", json!({"objects": ["Floor", "FloorCam"]}));
 
     // --- Latency (warm, median of 25 runs).
     let objects = vis_names(&t.eng);

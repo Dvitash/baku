@@ -582,7 +582,7 @@ pub fn specs() -> Vec<CommandSpec> {
             category: "object".into(),
             summary: "Delete objects by name, optionally purging orphaned data. Run snapshot.save first if you may want them back.".into(),
             description: (
-                "Removes objects by name, via a single 'name' or a 'names' list. Every name is validated \
+                "Removes objects by name, via a single 'name' or an 'objects' list. Every name is validated \
                  before anything is deleted: one missing name raises NOT_FOUND and leaves the scene \
                  untouched. With purge_orphans=true, datablocks left with zero users (meshes, materials, \
                  textures, images, node groups, ...) are purged afterwards and the purged count is \
@@ -602,17 +602,11 @@ pub fn specs() -> Vec<CommandSpec> {
                 "type": "object",
                 "properties": {
                     "name": {"type": "string", "minLength": 1, "description": "Single object name to delete."},
-                    "names": {
-                        "type": "array",
-                        "items": {"type": "string", "minLength": 1},
-                        "minItems": 1,
-                        "description": "List of object names to delete (alternative to 'name')."
-                    },
                     "objects": {
                         "type": "array",
                         "items": {"type": "string", "minLength": 1},
                         "minItems": 1,
-                        "description": "Alias of names (the name other commands use for object lists)."
+                        "description": "List of object names to delete (alternative to 'name')."
                     },
                     "purge_orphans": {
                         "type": "boolean",
@@ -636,7 +630,7 @@ pub fn specs() -> Vec<CommandSpec> {
                     note: "Delete one object".into()
                 },
                 CommandExample {
-                    params: json!({"names": ["Cube", "Light"], "purge_orphans": true}),
+                    params: json!({"objects": ["Cube", "Light"], "purge_orphans": true}),
                     note: "Delete several objects and free their unused data".into()
                 }
             ],
