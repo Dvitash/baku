@@ -693,12 +693,23 @@ pub fn model_diff(before: &Live, after: &Live, bug: Option<&str>) -> ModelDiff {
                 );
             }
         }
-        let dk: BTreeSet<&(String, i64)> = ob.drivers.keys().chain(oa.drivers.keys()).collect();
-        for k in dk {
+        let expr = |o: &model::Obj, k: &(String, i64)| {
+            o.drivers
+                .iter()
+                .find(|d| d.data_path == k.0 && d.index == k.1)
+                .map(|d| d.expression.clone())
+        };
+        let dk: BTreeSet<(String, i64)> = ob
+            .drivers
+            .iter()
+            .chain(oa.drivers.iter())
+            .map(|d| (d.data_path.clone(), d.index))
+            .collect();
+        for k in &dk {
             put(
                 &format!("drivers.{}[{}]", k.0, k.1),
-                opt(ob.drivers.get(k)),
-                opt(oa.drivers.get(k)),
+                opt(expr(ob, k).as_ref()),
+                opt(expr(oa, k).as_ref()),
             );
         }
         let none = BTreeMap::new();
@@ -1139,8 +1150,7 @@ impl SnapshotsTest {
                         .objects
                         .get_mut(name)
                         .unwrap()
-                        .drivers
-                        .insert((DRIVEN.into(), *index), expr.clone());
+                        .set_driver(DRIVEN, *index, expr);
                 }
                 Ok(v)
             }

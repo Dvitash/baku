@@ -13,9 +13,9 @@
 
 mod authoring;
 mod frontdoors;
-mod snapshots;
 mod harness;
 mod model;
+mod snapshots;
 
 fn tests() -> Vec<Box<dyn tear_host::ErasedTest>> {
     let mut tests: Vec<Box<dyn tear_host::ErasedTest>> = Vec::new();
