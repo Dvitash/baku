@@ -201,11 +201,14 @@ pub fn specs() -> Vec<CommandSpec> {
                             "properties": {
                                 "name": {"type": "string"},
                                 "value": {},
+                                "type": {"type": "string", "enum": ["FLOAT", "INT", "BOOL", "STRING", "FLOAT_ARRAY", "INT_ARRAY"], "description": "Blender custom-property storage type."},
                                 "default": {},
                                 "min": {"type": ["number", "null"]},
                                 "max": {"type": ["number", "null"]},
                                 "soft_min": {"type": ["number", "null"]},
                                 "soft_max": {"type": ["number", "null"]},
+                                "step": {"type": "number", "description": "UI drag step."},
+                                "precision": {"type": "integer", "minimum": 0, "maximum": 6, "description": "Decimal digits shown in the UI for float controls."},
                                 "description": {"type": ["string", "null"]},
                                 "subtype": {"type": ["string", "null"]}
                             },

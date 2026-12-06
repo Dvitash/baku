@@ -110,13 +110,15 @@ pub fn specs() -> Vec<CommandSpec> {
             result_schema: json!({
                 "type": "object",
                 "properties": {
-                    "enabled": {"type": "boolean"},
-                    "use_nodes": {"type": "boolean"},
-                    "node_count": {"type": "integer"},
-                    "output_node": {"type": ["string", "null"], "description": "Name of the Composite output node, or null when absent."},
-                    "viewer_node": {"type": ["string", "null"], "description": "Name of the Viewer node, or null when absent."}
+                    "enabled": {"type": "boolean", "description": "Render-time compositing (scene.render.use_compositing)."},
+                    "use_compositing": {"type": "boolean", "description": "Alias of enabled; both reflect scene.render.use_compositing."},
+                    "film_transparent": {"type": "boolean"},
+                    "device": {"type": "string", "enum": ["CPU", "GPU"]},
+                    "precision": {"type": "string", "enum": ["AUTO", "FULL"]},
+                    "node_group": {"type": ["string", "null"], "description": "Compositor node-group bound to the scene, or null."},
+                    "node_tree": {"type": ["string", "null"], "description": "Alias of node_group (the compositor node tree name), or null."}
                 },
-                "required": ["enabled", "use_nodes", "node_count"],
+                "required": ["enabled", "use_compositing", "film_transparent", "device", "precision", "node_group", "node_tree"],
                 "additionalProperties": false
             }),
             examples: vec![
@@ -137,7 +139,7 @@ pub fn specs() -> Vec<CommandSpec> {
             name: "compositor.apply".into(),
             category: "compositor".into(),
             summary: "Apply a declarative compositor node graph (replace or patch) to the scene.".into(),
-            description: "Builds compositor nodes and links from a declarative description on the scene's compositor node tree. mode='replace' clears the existing tree first (the usual authoring path), while mode='patch' adds to the existing graph and rewires the listed sockets. Nodes are identified by caller-chosen id (defaulting to type), and links reference those ids or node names plus socket names/identifiers. Input socket values and node RNA properties can be set in the same call, so a complete comp (Render Layers -> Glare/Bloom -> Color Balance -> Composite) is one atomic request. The call ensures scene.use_nodes and render.use_compositing are on. Returns created node/link counts and the resolved output/viewer node names; a live socket error names the node and available sockets.".into(),
+            description: "Builds compositor nodes and links from a declarative description on the scene's compositor node tree. mode='replace' clears the existing tree first (the usual authoring path), while mode='patch' adds to the existing graph and rewires the listed sockets. Nodes are identified by caller-chosen id (defaulting to type), and links reference those ids or node names plus socket names/identifiers. Input socket values and node RNA properties can be set in the same call, so a complete comp (Render Layers -> Glare/Bloom -> Color Balance -> Composite) is one atomic request. The call ensures scene.use_nodes and render.use_compositing are on. Returns the resulting graph: nodes, links, interface sockets, node/link counts, created/updated/removed node names and mode; a live socket error names the node and available sockets.".into(),
             when_to_use: "Use to author post-processing (glare, bloom, color grading, lens distortion, overlays, compositing passes) declaratively. Use nodegraph.apply for shader or geometry node trees, and compositor.configure alone when you only need to bypass or enable compositing.".into(),
             side_effects: "With mode='replace' deletes existing compositor nodes and links; always adds/removes nodes and links, enables scene.use_nodes and scene.render.use_compositing, and marks the scene dirty. Recommend snapshot.save before a replace of a hand-authored comp.".into(),
             cost_hint: "< 1 ms to build; compositing itself runs at render time and adds per-frame cost".into(),
@@ -170,21 +172,7 @@ pub fn specs() -> Vec<CommandSpec> {
                 },
                 "additionalProperties": false
             }),
-            result_schema: json!({
-                "type": "object",
-                "properties": {
-                    "mode": {"type": "string", "enum": ["replace", "patch"]},
-                    "nodes_created": {"type": "integer"},
-                    "nodes_removed": {"type": "integer"},
-                    "links_created": {"type": "integer"},
-                    "node_count": {"type": "integer"},
-                    "output_node": {"type": ["string", "null"]},
-                    "viewer_node": {"type": ["string", "null"]},
-                    "ms": {"type": "number"}
-                },
-                "required": ["mode", "nodes_created", "nodes_removed", "links_created", "node_count", "ms"],
-                "additionalProperties": false
-            }),
+            result_schema: crate::specs::nodegraph::apply_result_schema(),
             examples: vec![
                 CommandExample {
                     params: json!({

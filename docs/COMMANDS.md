@@ -788,12 +788,17 @@ Free baked simulation caches for objects, or for the whole scene.
 
 | Field | Type | Description |
 | --- | --- | --- |
-| `cleared` | array<object> | — |
-| `cleared[].frames_freed` | integer | Cached frame count released, when known. |
-| `cleared[].kind` | enum("AUTO" | "POINT_CACHE" | "RIGIDBODY" | "CLOTH" | "FLUID" | "PARTICLE" | "GEONODES") | — |
-| `cleared[].object` | string | — |
-| `count` | integer | — |
-| `total_ms` | number | — |
+| `caches` | array<object> | One row per point cache that was cleared. |
+| `caches[].cleared` | boolean | — |
+| `caches[].object` | string | — |
+| `caches[].type` | integer | Blender PTCacheID type id. |
+| `cleared_count` | integer (min 0) | Point caches cleared, including geometry-nodes simulation caches. |
+| `elapsed_ms` | number (min 0) | — |
+| `error_count` | integer (min 0) | — |
+| `errors` | array<string> | — |
+| `remaining_baked_point_caches` | integer (min 0) | Baked point caches left after the call (0 for a complete clear). |
+| `requested_objects` | array<string> | Object filter from the request; empty means every object. |
+| `types` | array<string> | Simulation families that were cleared. |
 
 #### Examples
 
@@ -1006,7 +1011,7 @@ Create or update a camera object and its lens, clipping, shift and depth-of-fiel
 
 Apply a declarative compositor node graph (replace or patch) to the scene.
 
-**Description:** Builds compositor nodes and links from a declarative description on the scene's compositor node tree. mode='replace' clears the existing tree first (the usual authoring path), while mode='patch' adds to the existing graph and rewires the listed sockets. Nodes are identified by caller-chosen id (defaulting to type), and links reference those ids or node names plus socket names/identifiers. Input socket values and node RNA properties can be set in the same call, so a complete comp (Render Layers -> Glare/Bloom -> Color Balance -> Composite) is one atomic request. The call ensures scene.use_nodes and render.use_compositing are on. Returns created node/link counts and the resolved output/viewer node names; a live socket error names the node and available sockets.
+**Description:** Builds compositor nodes and links from a declarative description on the scene's compositor node tree. mode='replace' clears the existing tree first (the usual authoring path), while mode='patch' adds to the existing graph and rewires the listed sockets. Nodes are identified by caller-chosen id (defaulting to type), and links reference those ids or node names plus socket names/identifiers. Input socket values and node RNA properties can be set in the same call, so a complete comp (Render Layers -> Glare/Bloom -> Color Balance -> Composite) is one atomic request. The call ensures scene.use_nodes and render.use_compositing are on. Returns the resulting graph: nodes, links, interface sockets, node/link counts, created/updated/removed node names and mode; a live socket error names the node and available sockets.
 
 **When to use:** Use to author post-processing (glare, bloom, color grading, lens distortion, overlays, compositing passes) declaratively. Use nodegraph.apply for shader or geometry node trees, and compositor.configure alone when you only need to bypass or enable compositing.
 
@@ -1045,14 +1050,49 @@ Apply a declarative compositor node graph (replace or patch) to the scene.
 
 | Field | Type | Description |
 | --- | --- | --- |
-| `links_created` | integer | — |
+| `created_nodes` | array<string> | Nodes created by this call. |
+| `enabled` | boolean | Compositor apply: render-time compositing state after the call. |
+| `interface` | array<object> | — |
+| `interface[].default` | any | Current default value of the interface socket. |
+| `interface[].default_value` | any | Alias of default, kept for callers that read the older field name. |
+| `interface[].description` | string | — |
+| `interface[].identifier` | string | Stable Blender identifier, usually Socket_N. |
+| `interface[].in_out` | enum("INPUT" | "OUTPUT") | Interface direction. |
+| `interface[].max` | number | Maximum value for numeric sockets. |
+| `interface[].max_value` | any | Alias of max for numeric sockets, or null. |
+| `interface[].min` | number | Minimum value for numeric sockets. |
+| `interface[].min_value` | any | Alias of min for numeric sockets, or null. |
+| `interface[].name` | string | Display name shown to the user and used by input_values. |
+| `interface[].socket_type` | string | NodeSocket type such as NodeSocketFloat or NodeSocketGeometry. |
+| `link_count` | integer (min 0) | — |
+| `links` | array<object> | — |
+| `links[].from` | string | Convenience form 'NodeName.SocketName'. |
+| `links[].from_identifier` | string | Source socket identifier. |
+| `links[].from_node` | string | — |
+| `links[].from_socket` | string | Source socket name. |
+| `links[].to` | string | Convenience form 'NodeName.SocketName'. |
+| `links[].to_identifier` | string | Destination socket identifier. |
+| `links[].to_node` | string | — |
+| `links[].to_socket` | string | Destination socket name. |
 | `mode` | enum("replace" | "patch") | — |
-| `ms` | number | — |
-| `node_count` | integer | — |
-| `nodes_created` | integer | — |
-| `nodes_removed` | integer | — |
-| `output_node` | null | string | — |
-| `viewer_node` | null | string | — |
+| `modifier` | string | NODES modifier name for geometry_nodes targets (empty otherwise). |
+| `node_count` | integer (min 0) | — |
+| `node_tree` | string | Name of the node tree that was inspected or edited. |
+| `node_tree_type` | string | NodeTree bl_idname, e.g. ShaderNodeTree or GeometryNodeTree. |
+| `nodes` | array<object> | — |
+| `nodes[].inputs` | array<object> | — |
+| `nodes[].label` | string | — |
+| `nodes[].location` | array<number> (items >= 2, items <= 2) | Node canvas position in node-editor units. |
+| `nodes[].mute` | boolean | — |
+| `nodes[].name` | string | — |
+| `nodes[].outputs` | array<object> | — |
+| `nodes[].props` | object | Non-UI RNA properties that define node behaviour (operation, blend_type, data_type, ...). |
+| `nodes[].type` | string | Blender node bl_idname, e.g. ShaderNodeTexNoise. |
+| `object` | string | Object name for geometry_nodes targets (empty otherwise). |
+| `removed_nodes` | integer (min 0) | Number of nodes removed in replace mode. |
+| `target` | string | Resolved datablock or object name. |
+| `target_type` | enum("material" | "world" | "node_group" | "compositor" | "geometry_nodes") | — |
+| `updated_nodes` | array<string> | Existing nodes updated by this call. |
 
 #### Examples
 
@@ -1179,11 +1219,13 @@ Enable or disable the scene compositor and ensure its node tree exists.
 
 | Field | Type | Description |
 | --- | --- | --- |
-| `enabled` | boolean | — |
-| `node_count` | integer | — |
-| `output_node` | null | string | Name of the Composite output node, or null when absent. |
-| `use_nodes` | boolean | — |
-| `viewer_node` | null | string | Name of the Viewer node, or null when absent. |
+| `device` | enum("CPU" | "GPU") | — |
+| `enabled` | boolean | Render-time compositing (scene.render.use_compositing). |
+| `film_transparent` | boolean | — |
+| `node_group` | null | string | Compositor node-group bound to the scene, or null. |
+| `node_tree` | null | string | Alias of node_group (the compositor node tree name), or null. |
+| `precision` | enum("AUTO" | "FULL") | — |
+| `use_compositing` | boolean | Alias of enabled; both reflect scene.render.use_compositing. |
 
 #### Examples
 
@@ -3251,13 +3293,17 @@ Declaratively build or patch a shader, world, group, compositor or geometry-node
 | Field | Type | Description |
 | --- | --- | --- |
 | `created_nodes` | array<string> | Nodes created by this call. |
+| `enabled` | boolean | Compositor apply: render-time compositing state after the call. |
 | `interface` | array<object> | — |
-| `interface[].default_value` | any | Current default value of the interface socket. |
+| `interface[].default` | any | Current default value of the interface socket. |
+| `interface[].default_value` | any | Alias of default, kept for callers that read the older field name. |
 | `interface[].description` | string | — |
 | `interface[].identifier` | string | Stable Blender identifier, usually Socket_N. |
 | `interface[].in_out` | enum("INPUT" | "OUTPUT") | Interface direction. |
-| `interface[].max_value` | any | Maximum value for numeric sockets, or null. |
-| `interface[].min_value` | any | Minimum value for numeric sockets, or null. |
+| `interface[].max` | number | Maximum value for numeric sockets. |
+| `interface[].max_value` | any | Alias of max for numeric sockets, or null. |
+| `interface[].min` | number | Minimum value for numeric sockets. |
+| `interface[].min_value` | any | Alias of min for numeric sockets, or null. |
 | `interface[].name` | string | Display name shown to the user and used by input_values. |
 | `interface[].socket_type` | string | NodeSocket type such as NodeSocketFloat or NodeSocketGeometry. |
 | `link_count` | integer (min 0) | — |
@@ -3413,12 +3459,15 @@ Dump nodes, sockets, properties, interface sockets and links of a node tree.
 | Field | Type | Description |
 | --- | --- | --- |
 | `interface` | array<object> | — |
-| `interface[].default_value` | any | Current default value of the interface socket. |
+| `interface[].default` | any | Current default value of the interface socket. |
+| `interface[].default_value` | any | Alias of default, kept for callers that read the older field name. |
 | `interface[].description` | string | — |
 | `interface[].identifier` | string | Stable Blender identifier, usually Socket_N. |
 | `interface[].in_out` | enum("INPUT" | "OUTPUT") | Interface direction. |
-| `interface[].max_value` | any | Maximum value for numeric sockets, or null. |
-| `interface[].min_value` | any | Minimum value for numeric sockets, or null. |
+| `interface[].max` | number | Maximum value for numeric sockets. |
+| `interface[].max_value` | any | Alias of max for numeric sockets, or null. |
+| `interface[].min` | number | Minimum value for numeric sockets. |
+| `interface[].min_value` | any | Alias of min for numeric sockets, or null. |
 | `interface[].name` | string | Display name shown to the user and used by input_values. |
 | `interface[].socket_type` | string | NodeSocket type such as NodeSocketFloat or NodeSocketGeometry. |
 | `link_count` | integer (min 0) | — |
@@ -4180,15 +4229,15 @@ Grow or shrink the warm worker pool to an exact size.
 <a id="cmd-pool.status"></a>
 ### `pool.status`
 
-Report the warm worker pool: size, idle/busy counts, and per-worker state.
+Report this daemon's warm-pool slot, GPU state, shader-cache location and prewarm state.
 
-**Description:** Describes the supervisor's pool of pre-started ba-daemon workers used for parallel chunked rendering and baking. Returns the configured pool size, how many workers are busy and idle, one row per worker (worker id, pid, session, status, current job, GPU backend, uptime, shader-cache warmth), and the shared cache directory and prewarm setting.
+**Description:** Describes this ba-daemon's view of the warm worker pool. A pool is a set of ba-daemon worker processes started and stopped by the ba-supervisor; each daemon reports its own slot (worker_index and role), the configured pool size, whether its GPU backend is enabled, its prewarm state and timing, the effective shared shader-cache directory and the render defaults it inherited from config. It does not probe or aggregate the other workers: use config.get for configured pool_size/prewarm_shaders and job.list for job state. This is per-daemon state, not the supervisor's multi-process registry.
 
-**When to use:** Use before submitting parallel renders to confirm capacity, after pool.scale to verify workers came up, or when renders are unexpectedly slow or serialized. Use job.list for job state and config.get for configured pool_size/prewarm_shaders. This reports the live pool, not the config file.
+**When to use:** Use after pool.scale or a cold boot to inspect this worker's slot, GPU mode and shader-cache warmth, and after pool.prewarm to confirm it warmed. Use config.get for configured pool_size/prewarm_shaders and job.list for job state. The supervisor owns the live multi-process pool; this command is the per-daemon slot report.
 
 **Side effects:** None; read-only.
 
-**Cost:** < 1 ms (in-memory worker registry; no process probing).  
+**Cost:** < 1 ms (in-memory daemon state; no process probing, answered while jobs run).  
 **Mutating:** no  
 **Returns image:** no  
 **Plane:** control (answered while jobs run)
@@ -4201,20 +4250,21 @@ No parameters.
 
 | Field | Type | Description |
 | --- | --- | --- |
-| `cache_dir` | null | string | Shared XDG_CACHE_HOME used for Vulkan and Cycles shader caches. |
-| `idle` | integer (min 0) | Warm workers ready to accept a job. |
-| `prewarm_shaders` | boolean | — |
-| `running` | integer (min 0) | Workers currently executing a job. |
-| `size` | integer (min 0) | Total workers in the pool. |
-| `workers` | array<object> | — |
-| `workers[].current_job` | null | string | Job id currently executing, or null when idle. |
-| `workers[].gpu_backend` | null | string | VULKAN/OPENGL/METAL/NONE once initialized, null while lazy. |
-| `workers[].pid` | integer | OS process id. |
-| `workers[].session_id` | string | Session id served by this worker. |
-| `workers[].shader_cache_warm` | boolean | True when the shared shader caches are populated for this worker. |
-| `workers[].status` | enum("starting" | "idle" | "busy" | "stopped") | — |
-| `workers[].uptime_s` | number | Seconds since this worker started. |
-| `workers[].worker_id` | string | — |
+| `cache_dir` | null | string | Effective shared shader-cache directory (config cache_dir, or XDG_CACHE_HOME/blender-agent), or null when neither is set. |
+| `cycles_device` | string | Configured Cycles compute device. |
+| `default_engine` | string | Configured default render engine. |
+| `gpu` | boolean | True when this daemon initialised its GPU backend (--gpu); false keeps VRAM free. |
+| `idle_shutdown_secs` | integer (min 0) | Idle shutdown timeout in seconds (0 disables it). |
+| `last_prewarm_ms` | integer (min 0) | Wall time of the last successful prewarm in milliseconds. |
+| `note` | string | Reminder that the supervisor owns the multi-process pool; each daemon reports its own slot. |
+| `pool_size` | integer (min 0) | Configured number of warm workers (config pool_size). |
+| `prewarm_frames` | integer (min 0) | Frames rendered by successful pool.prewarm calls in this daemon. |
+| `prewarm_shaders` | boolean | Configured prewarm_shaders setting. |
+| `prewarmed` | boolean | True when pool.prewarm has warmed this daemon since it started. |
+| `role` | enum("primary" | "worker") | primary for the session daemon, worker for a pool slot. |
+| `session_id` | string | Session id served by this daemon. |
+| `worker_index` | integer | null | This daemon's pool slot (--pool-index), or null for the primary session. |
+| `xdg_cache_home` | null | string | XDG_CACHE_HOME as seen by this daemon, or null when unset. |
 
 #### Examples
 
@@ -4405,21 +4455,30 @@ Configure render engine, resolution, samples, frame range, color management and 
 | Field | Type | Description |
 | --- | --- | --- |
 | `color_mode` | string | — |
-| `cycles_device` | null | string | Cycles backend currently configured, or null when the engine is not CYCLES. |
+| `cycles` | object | Raw ba_cycles_set_device info, present only when this call configured a Cycles device. |
+| `cycles_samples` | integer | null | — |
+| `eevee_samples` | integer | null | — |
 | `engine` | string | — |
 | `exposure` | number | — |
+| `file_extension` | boolean | Whether the output path gets the format extension. |
 | `file_format` | string | — |
 | `film_transparent` | boolean | — |
 | `fps` | integer | — |
+| `fps_base` | number | FPS multiplier; normally 1.0. |
 | `frame_end` | integer | — |
 | `frame_start` | integer | — |
 | `frame_step` | integer | — |
 | `gamma` | number | — |
 | `look` | string | — |
 | `resolution` | array<integer> (items >= 3, items <= 3) | [width, height, percentage]. |
-| `samples` | integer | — |
+| `samples` | integer | Active-engine sample count (eevee_samples for EEVEE, cycles_samples for Cycles). |
+| `shader_recompile_risk` | boolean | True when this call changed an EEVEE switch that can trigger a shader recompile. |
+| `simplify_subdiv` | integer | Render subdivision level used when use_simplify is on. |
+| `use_raytracing` | boolean | — |
 | `use_shadows` | boolean | — |
+| `use_simplify` | boolean | — |
 | `view_transform` | string | — |
+| `warnings` | array<string> | Non-fatal problems such as a Cycles device that could not be activated. |
 
 #### Examples
 
@@ -4901,9 +4960,12 @@ Create or update typed custom-property controls on an object.
 | `controls[].max` | null | number | — |
 | `controls[].min` | null | number | — |
 | `controls[].name` | string | — |
+| `controls[].precision` | integer (min 0, max 6) | Decimal digits shown in the UI for float controls. |
 | `controls[].soft_max` | null | number | — |
 | `controls[].soft_min` | null | number | — |
+| `controls[].step` | number | UI drag step. |
 | `controls[].subtype` | null | string | — |
+| `controls[].type` | enum("FLOAT" | "INT" | "BOOL" | "STRING" | "FLOAT_ARRAY" | "INT_ARRAY") | Blender custom-property storage type. |
 | `controls[].value` | any | — |
 | `created` | array<string> | Control names newly created. |
 | `created_object` | boolean | — |
@@ -5479,6 +5541,8 @@ Search all RNA structs, operators, node types, modifiers and constraints.
 
 | Field | Type | Description |
 | --- | --- | --- |
+| `blender_version` | string | Blender version whose API was indexed. |
+| `category` | string | Category filter used for this search ('all' when unrestricted). |
 | `index_build_ms` | number | Milliseconds spent building the index during this call (0 when cached). |
 | `index_cached` | boolean | — |
 | `items` | array<object> | — |

@@ -148,7 +148,6 @@ pub fn specs() -> Vec<CommandSpec> {
                 "type": "object",
                 "properties": {
                     "engine": {"type": "string"},
-                    "cycles_device": {"type": ["string", "null"], "description": "Cycles backend currently configured, or null when the engine is not CYCLES."},
                     "resolution": {
                         "type": "array",
                         "items": {"type": "integer"},
@@ -156,21 +155,31 @@ pub fn specs() -> Vec<CommandSpec> {
                         "maxItems": 3,
                         "description": "[width, height, percentage]."
                     },
-                    "samples": {"type": "integer"},
+                    "samples": {"type": "integer", "description": "Active-engine sample count (eevee_samples for EEVEE, cycles_samples for Cycles)."},
+                    "eevee_samples": {"type": ["integer", "null"]},
+                    "cycles_samples": {"type": ["integer", "null"]},
                     "fps": {"type": "integer"},
+                    "fps_base": {"type": "number", "description": "FPS multiplier; normally 1.0."},
                     "frame_start": {"type": "integer"},
                     "frame_end": {"type": "integer"},
                     "frame_step": {"type": "integer"},
                     "file_format": {"type": "string"},
                     "color_mode": {"type": "string"},
+                    "file_extension": {"type": "boolean", "description": "Whether the output path gets the format extension."},
                     "film_transparent": {"type": "boolean"},
                     "view_transform": {"type": "string"},
                     "look": {"type": "string"},
                     "exposure": {"type": "number"},
                     "gamma": {"type": "number"},
-                    "use_shadows": {"type": "boolean"}
+                    "use_shadows": {"type": "boolean"},
+                    "use_raytracing": {"type": "boolean"},
+                    "use_simplify": {"type": "boolean"},
+                    "simplify_subdiv": {"type": "integer", "description": "Render subdivision level used when use_simplify is on."},
+                    "warnings": {"type": "array", "items": {"type": "string"}, "description": "Non-fatal problems such as a Cycles device that could not be activated."},
+                    "shader_recompile_risk": {"type": "boolean", "description": "True when this call changed an EEVEE switch that can trigger a shader recompile."},
+                    "cycles": {"type": "object", "description": "Raw ba_cycles_set_device info, present only when this call configured a Cycles device."}
                 },
-                "required": ["engine", "resolution", "samples", "fps", "frame_start", "frame_end", "frame_step", "file_format", "color_mode", "film_transparent", "view_transform", "look", "exposure", "gamma", "use_shadows"],
+                "required": ["engine", "resolution", "samples", "eevee_samples", "cycles_samples", "fps", "fps_base", "frame_start", "frame_end", "frame_step", "file_format", "color_mode", "file_extension", "film_transparent", "view_transform", "look", "exposure", "gamma", "use_shadows", "use_raytracing", "use_simplify", "simplify_subdiv", "warnings", "shader_recompile_risk"],
                 "additionalProperties": false
             }),
             examples: vec![

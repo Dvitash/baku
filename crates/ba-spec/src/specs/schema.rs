@@ -158,12 +158,14 @@ pub fn specs() -> Vec<CommandSpec> {
                 "type": "object",
                 "properties": {
                     "query": {"type": "string"},
+                    "category": {"type": "string", "description": "Category filter used for this search ('all' when unrestricted)."},
                     "total_matches": {"type": "integer", "description": "Matches before limit is applied."},
                     "index_build_ms": {"type": "number", "description": "Milliseconds spent building the index during this call (0 when cached)."},
                     "index_cached": {"type": "boolean"},
+                    "blender_version": {"type": "string", "description": "Blender version whose API was indexed."},
                     "items": {"type": "array", "items": search_item_schema()}
                 },
-                "required": ["query", "total_matches", "index_build_ms", "index_cached", "items"],
+                "required": ["query", "category", "total_matches", "index_build_ms", "index_cached", "blender_version", "items"],
                 "additionalProperties": false
             }),
             examples: vec![

@@ -138,23 +138,29 @@ pub fn specs() -> Vec<CommandSpec> {
             result_schema: json!({
                 "type": "object",
                 "properties": {
-                    "count": {"type": "integer"},
-                    "cleared": {
+                    "caches": {
                         "type": "array",
+                        "description": "One row per point cache that was cleared.",
                         "items": {
                             "type": "object",
                             "properties": {
                                 "object": {"type": "string"},
-                                "kind": {"type": "string", "enum": BAKE_KINDS},
-                                "frames_freed": {"type": "integer", "description": "Cached frame count released, when known."}
+                                "type": {"type": "integer", "description": "Blender PTCacheID type id."},
+                                "cleared": {"type": "boolean"}
                             },
-                            "required": ["object", "kind"],
+                            "required": ["object", "type", "cleared"],
                             "additionalProperties": false
                         }
                     },
-                    "total_ms": {"type": "number"}
+                    "cleared_count": {"type": "integer", "minimum": 0, "description": "Point caches cleared, including geometry-nodes simulation caches."},
+                    "remaining_baked_point_caches": {"type": "integer", "minimum": 0, "description": "Baked point caches left after the call (0 for a complete clear)."},
+                    "error_count": {"type": "integer", "minimum": 0},
+                    "errors": {"type": "array", "items": {"type": "string"}},
+                    "types": {"type": "array", "items": {"type": "string"}, "description": "Simulation families that were cleared."},
+                    "requested_objects": {"type": "array", "items": {"type": "string"}, "description": "Object filter from the request; empty means every object."},
+                    "elapsed_ms": {"type": "number", "minimum": 0}
                 },
-                "required": ["count", "cleared", "total_ms"],
+                "required": ["caches", "cleared_count", "remaining_baked_point_caches", "error_count", "errors", "types", "requested_objects", "elapsed_ms"],
                 "additionalProperties": false
             }),
             examples: vec![

@@ -595,14 +595,22 @@ fn result_schemas_expose_documented_fields() {
         "job.wait must not document a non-existent command field"
     );
 
+    // pool.status is the daemon's own slot report (83cc59d answers it on the
+    // control plane), not the supervisor's multi-process registry.
     let pool_status = registry().get("pool.status").unwrap();
-    let worker = &pool_status.result_schema["properties"]["workers"]["items"];
     assert!(
-        worker["properties"]["current_job"]["type"]
+        pool_status.result_schema["properties"]["worker_index"]["type"]
             .as_array()
             .unwrap()
             .iter()
             .any(|value| value == "null")
+    );
+    assert!(
+        pool_status.result_schema["required"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|value| value == "session_id")
     );
 
     let scene_inspect = registry().get("scene.inspect").unwrap();

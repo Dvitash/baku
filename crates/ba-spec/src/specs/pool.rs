@@ -1,46 +1,37 @@
 use crate::schema::{CommandExample, CommandPlane, CommandSpec};
-use serde_json::{Value, json};
-
-fn worker_schema() -> Value {
-    json!({
-        "type": "object",
-        "description": "One warm ba-daemon worker process.",
-        "properties": {
-            "worker_id": {"type": "string"},
-            "pid": {"type": "integer", "description": "OS process id."},
-            "session_id": {"type": "string", "description": "Session id served by this worker."},
-            "status": {"type": "string", "enum": ["starting", "idle", "busy", "stopped"]},
-            "current_job": {"type": ["string", "null"], "description": "Job id currently executing, or null when idle."},
-            "gpu_backend": {"type": ["string", "null"], "description": "VULKAN/OPENGL/METAL/NONE once initialized, null while lazy."},
-            "uptime_s": {"type": "number", "description": "Seconds since this worker started."},
-            "shader_cache_warm": {"type": "boolean", "description": "True when the shared shader caches are populated for this worker."}
-        },
-        "required": ["worker_id", "pid", "session_id", "status", "current_job", "gpu_backend", "uptime_s", "shader_cache_warm"]
-    })
-}
+use serde_json::json;
 
 pub fn specs() -> Vec<CommandSpec> {
     vec![
         CommandSpec {
             name: "pool.status".into(),
             category: "pool".into(),
-            summary: "Report the warm worker pool: size, idle/busy counts, and per-worker state.".into(),
-            description: "Describes the supervisor's pool of pre-started ba-daemon workers used for parallel chunked rendering and baking. Returns the configured pool size, how many workers are busy and idle, one row per worker (worker id, pid, session, status, current job, GPU backend, uptime, shader-cache warmth), and the shared cache directory and prewarm setting.".into(),
-            when_to_use: "Use before submitting parallel renders to confirm capacity, after pool.scale to verify workers came up, or when renders are unexpectedly slow or serialized. Use job.list for job state and config.get for configured pool_size/prewarm_shaders. This reports the live pool, not the config file.".into(),
+            summary: "Report this daemon's warm-pool slot, GPU state, shader-cache location and prewarm state.".into(),
+            description: "Describes this ba-daemon's view of the warm worker pool. A pool is a set of ba-daemon worker processes started and stopped by the ba-supervisor; each daemon reports its own slot (worker_index and role), the configured pool size, whether its GPU backend is enabled, its prewarm state and timing, the effective shared shader-cache directory and the render defaults it inherited from config. It does not probe or aggregate the other workers: use config.get for configured pool_size/prewarm_shaders and job.list for job state. This is per-daemon state, not the supervisor's multi-process registry.".into(),
+            when_to_use: "Use after pool.scale or a cold boot to inspect this worker's slot, GPU mode and shader-cache warmth, and after pool.prewarm to confirm it warmed. Use config.get for configured pool_size/prewarm_shaders and job.list for job state. The supervisor owns the live multi-process pool; this command is the per-daemon slot report.".into(),
             side_effects: "None; read-only.".into(),
-            cost_hint: "< 1 ms (in-memory worker registry; no process probing).".into(),
+            cost_hint: "< 1 ms (in-memory daemon state; no process probing, answered while jobs run).".into(),
             params_schema: json!({"type": "object", "properties": {}, "additionalProperties": false}),
             result_schema: json!({
                 "type": "object",
                 "properties": {
-                    "size": {"type": "integer", "minimum": 0, "description": "Total workers in the pool."},
-                    "running": {"type": "integer", "minimum": 0, "description": "Workers currently executing a job."},
-                    "idle": {"type": "integer", "minimum": 0, "description": "Warm workers ready to accept a job."},
-                    "workers": {"type": "array", "items": worker_schema()},
-                    "prewarm_shaders": {"type": "boolean"},
-                    "cache_dir": {"type": ["string", "null"], "description": "Shared XDG_CACHE_HOME used for Vulkan and Cycles shader caches."}
+                    "pool_size": {"type": "integer", "minimum": 0, "description": "Configured number of warm workers (config pool_size)."},
+                    "session_id": {"type": "string", "description": "Session id served by this daemon."},
+                    "worker_index": {"type": ["integer", "null"], "description": "This daemon's pool slot (--pool-index), or null for the primary session."},
+                    "role": {"type": "string", "enum": ["primary", "worker"], "description": "primary for the session daemon, worker for a pool slot."},
+                    "gpu": {"type": "boolean", "description": "True when this daemon initialised its GPU backend (--gpu); false keeps VRAM free."},
+                    "prewarm_shaders": {"type": "boolean", "description": "Configured prewarm_shaders setting."},
+                    "prewarmed": {"type": "boolean", "description": "True when pool.prewarm has warmed this daemon since it started."},
+                    "prewarm_frames": {"type": "integer", "minimum": 0, "description": "Frames rendered by successful pool.prewarm calls in this daemon."},
+                    "last_prewarm_ms": {"type": "integer", "minimum": 0, "description": "Wall time of the last successful prewarm in milliseconds."},
+                    "cache_dir": {"type": ["string", "null"], "description": "Effective shared shader-cache directory (config cache_dir, or XDG_CACHE_HOME/blender-agent), or null when neither is set."},
+                    "xdg_cache_home": {"type": ["string", "null"], "description": "XDG_CACHE_HOME as seen by this daemon, or null when unset."},
+                    "idle_shutdown_secs": {"type": "integer", "minimum": 0, "description": "Idle shutdown timeout in seconds (0 disables it)."},
+                    "default_engine": {"type": "string", "description": "Configured default render engine."},
+                    "cycles_device": {"type": "string", "description": "Configured Cycles compute device."},
+                    "note": {"type": "string", "description": "Reminder that the supervisor owns the multi-process pool; each daemon reports its own slot."}
                 },
-                "required": ["size", "running", "idle", "workers", "prewarm_shaders", "cache_dir"]
+                "required": ["pool_size", "session_id", "worker_index", "role", "gpu", "prewarm_shaders", "prewarmed", "prewarm_frames", "last_prewarm_ms", "cache_dir", "xdg_cache_home", "idle_shutdown_secs", "default_engine", "cycles_device", "note"]
             }),
             examples: vec![
                 CommandExample { params: json!({}), note: "Check warm-pool capacity before a parallel render.".into() },

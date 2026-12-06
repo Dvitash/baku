@@ -252,6 +252,7 @@ fn client_scenario(socket: &Path) {
     validate_result(&registry, "config.get", &config);
     let pool = timed(&mut client, "pool.status", json!({}));
     assert_eq!(pool["session_id"], SESSION);
+    validate_result(&registry, "pool.status", &pool);
     let cancelled = timed(&mut client, "job.cancel", json!({"job_id": long}));
     assert_eq!(cancelled["cancelled"], true, "{}", cancelled);
     let long_done = ok(

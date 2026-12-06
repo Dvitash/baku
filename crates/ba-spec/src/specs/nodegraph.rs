@@ -53,9 +53,21 @@ fn result_socket_schema() -> Value {
             "linked": {"type": "boolean", "description": "True when an incoming or outgoing link is attached."},
             "enabled": {"type": "boolean", "description": "False for sockets disabled by node settings."},
             "is_multi_input": {"type": "boolean"},
-            "default_value": {"description": "Current default value when the socket is unlinked (scalar, array or null)."}
+            "default": {"description": "Current default value when the socket is unlinked (scalar, array or null)."},
+            "default_value": {"description": "Alias of default, kept for callers that read the older field name."},
+            "link_from": {
+                "type": ["object", "null"],
+                "description": "Source endpoint when this socket is linked, otherwise null.",
+                "properties": {
+                    "node": {"type": "string"},
+                    "socket": {"type": "string"}
+                },
+                "required": ["node", "socket"],
+                "additionalProperties": false
+            }
         },
-        "required": ["name", "identifier", "type", "linked", "enabled"]
+        "required": ["name", "identifier", "type", "linked", "enabled"],
+        "additionalProperties": false
     })
 }
 
@@ -68,11 +80,12 @@ fn result_node_schema() -> Value {
             "label": {"type": "string"},
             "location": vec2("Node canvas position in node-editor units."),
             "mute": {"type": "boolean"},
-            "props": {"type": "object", "description": "Non-UI RNA properties that define node behaviour (operation, blend_type, data_type, ...)."},
+            "props": {"type": "object", "additionalProperties": true, "description": "Non-UI RNA properties that define node behaviour (operation, blend_type, data_type, ...)."},
             "inputs": {"type": "array", "items": result_socket_schema()},
             "outputs": {"type": "array", "items": result_socket_schema()}
         },
-        "required": ["name", "type", "label", "location", "mute", "props", "inputs", "outputs"]
+        "required": ["name", "type", "label", "location", "mute", "props", "inputs", "outputs"],
+        "additionalProperties": false
     })
 }
 
@@ -89,7 +102,8 @@ fn result_link_schema() -> Value {
             "to_socket": {"type": "string", "description": "Destination socket name."},
             "to_identifier": {"type": "string", "description": "Destination socket identifier."}
         },
-        "required": ["from_node", "from_socket", "to_node", "to_socket"]
+        "required": ["from_node", "from_socket", "to_node", "to_socket"],
+        "additionalProperties": false
     })
 }
 
@@ -102,12 +116,16 @@ fn interface_socket_schema() -> Value {
             "identifier": {"type": "string", "description": "Stable Blender identifier, usually Socket_N."},
             "in_out": {"type": "string", "enum": ["INPUT", "OUTPUT"], "description": "Interface direction."},
             "socket_type": {"type": "string", "description": "NodeSocket type such as NodeSocketFloat or NodeSocketGeometry."},
-            "default_value": {"description": "Current default value of the interface socket."},
-            "min_value": {"description": "Minimum value for numeric sockets, or null."},
-            "max_value": {"description": "Maximum value for numeric sockets, or null."},
+            "default": {"description": "Current default value of the interface socket."},
+            "default_value": {"description": "Alias of default, kept for callers that read the older field name."},
+            "min": {"type": "number", "description": "Minimum value for numeric sockets."},
+            "max": {"type": "number", "description": "Maximum value for numeric sockets."},
+            "min_value": {"description": "Alias of min for numeric sockets, or null."},
+            "max_value": {"description": "Alias of max for numeric sockets, or null."},
             "description": {"type": "string"}
         },
-        "required": ["name", "identifier", "in_out", "socket_type"]
+        "required": ["name", "identifier", "in_out", "socket_type"],
+        "additionalProperties": false
     })
 }
 
@@ -209,11 +227,12 @@ fn graph_result_schema() -> Value {
         "required": [
             "target_type", "target", "node_tree", "node_tree_type",
             "nodes", "links", "interface", "node_count", "link_count"
-        ]
+        ],
+        "additionalProperties": false
     })
 }
 
-fn apply_result_schema() -> Value {
+pub(crate) fn apply_result_schema() -> Value {
     let mut props = match graph_result_props() {
         Value::Object(map) => map,
         _ => Map::new(),
@@ -225,6 +244,7 @@ fn apply_result_schema() -> Value {
     props.insert("created_nodes".into(), json!({"type": "array", "items": {"type": "string"}, "description": "Nodes created by this call."}));
     props.insert("updated_nodes".into(), json!({"type": "array", "items": {"type": "string"}, "description": "Existing nodes updated by this call."}));
     props.insert("removed_nodes".into(), json!({"type": "integer", "minimum": 0, "description": "Number of nodes removed in replace mode."}));
+    props.insert("enabled".into(), json!({"type": "boolean", "description": "Compositor apply: render-time compositing state after the call."}));
     json!({
         "type": "object",
         "properties": Value::Object(props),
@@ -232,7 +252,8 @@ fn apply_result_schema() -> Value {
             "target_type", "target", "node_tree", "node_tree_type", "mode",
             "nodes", "links", "interface", "node_count", "link_count",
             "created_nodes", "updated_nodes", "removed_nodes"
-        ]
+        ],
+        "additionalProperties": false
     })
 }
 
