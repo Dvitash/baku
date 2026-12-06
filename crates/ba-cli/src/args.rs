@@ -137,9 +137,11 @@ pub struct McpArgs {
     pub listen: Option<String>,
     pub token_file: Option<PathBuf>,
     pub allow_remote: bool,
+    pub session_per_client: bool,
+    pub max_sessions: Option<usize>,
 }
 
-const MCP_USAGE: &str = "Usage: ba mcp [--session NAME] [--runtime-dir PATH] [--listen ADDR [--token-file PATH] [--allow-remote]]";
+const MCP_USAGE: &str = "Usage: ba mcp [--session NAME] [--runtime-dir PATH] [--listen ADDR [--token-file PATH] [--session-per-client] [--max-sessions N] [--allow-remote]]";
 
 fn parse_mcp_args(rest: &[String]) -> Result<McpArgs, CliError> {
     let mut args = McpArgs::default();
@@ -161,6 +163,17 @@ fn parse_mcp_args(rest: &[String]) -> Result<McpArgs, CliError> {
             "--listen" => args.listen = Some(value()?),
             "--token-file" => args.token_file = Some(PathBuf::from(value()?)),
             "--allow-remote" if inline.is_none() => args.allow_remote = true,
+            "--session-per-client" if inline.is_none() => args.session_per_client = true,
+            "--max-sessions" => {
+                let raw = value()?;
+                let max = raw.parse::<usize>().ok().filter(|max| *max > 0);
+                args.max_sessions = Some(max.ok_or_else(|| {
+                    CliError::parse(format!(
+                        "--max-sessions needs a positive integer, got '{raw}'"
+                    ))
+                    .with_hint(MCP_USAGE)
+                })?);
+            }
             _ => {
                 return Err(
                     CliError::parse(format!("unexpected argument '{arg}' for mcp"))
@@ -169,10 +182,16 @@ fn parse_mcp_args(rest: &[String]) -> Result<McpArgs, CliError> {
             }
         }
     }
-    if args.listen.is_none() && (args.token_file.is_some() || args.allow_remote) {
-        return Err(
-            CliError::parse("--token-file and --allow-remote need --listen").with_hint(MCP_USAGE),
-        );
+    if args.listen.is_none()
+        && (args.token_file.is_some()
+            || args.allow_remote
+            || args.session_per_client
+            || args.max_sessions.is_some())
+    {
+        return Err(CliError::parse(
+            "--token-file, --session-per-client, --max-sessions and --allow-remote need --listen",
+        )
+        .with_hint(MCP_USAGE));
     }
     Ok(args)
 }
@@ -609,6 +628,24 @@ mod tests {
             other => panic!("unexpected: {other:?}"),
         }
         assert!(parse_mcp_args(&["--allow-remote".to_string()]).is_err());
+        let per_client: Vec<String> = [
+            "--listen",
+            "127.0.0.1:0",
+            "--session-per-client",
+            "--max-sessions=3",
+        ]
+        .iter()
+        .map(|s| s.to_string())
+        .collect();
+        let per_client = parse_mcp_args(&per_client).unwrap();
+        assert!(per_client.session_per_client);
+        assert_eq!(per_client.max_sessions, Some(3));
+        let zero: Vec<String> = ["--listen", "x:1", "--max-sessions", "0"]
+            .iter()
+            .map(|s| s.to_string())
+            .collect();
+        assert!(parse_mcp_args(&zero).is_err());
+        assert!(parse_mcp_args(&["--session-per-client".to_string()]).is_err());
         assert!(parse_mcp_args(&["--listen".to_string()]).is_err());
         assert!(parse_mcp_args(&["--bogus".to_string()]).is_err());
     }

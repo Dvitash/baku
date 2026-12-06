@@ -17,7 +17,7 @@ pub use client::{
     BlenderClient, ClientError, RpcClient, SessionClient, SessionClientOptions, SessionTarget,
     launch_config, resolve_session_target,
 };
-pub use http::{HttpOptions, run_mcp_http};
+pub use http::{DEFAULT_MAX_SESSIONS, HttpOptions, run_mcp_http};
 pub use image::{image_content, sniff_mime};
 pub use server::{
     DEFAULT_PROTOCOL_VERSION, MCP_INSTRUCTIONS, McpServer, SERVER_NAME, SERVER_VERSION,

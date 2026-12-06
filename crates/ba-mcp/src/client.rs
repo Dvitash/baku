@@ -304,6 +304,16 @@ impl SessionClient {
         &self.runtime_root
     }
 
+    /// Whether a daemon connection is open (the next call sends without connecting).
+    pub fn is_connected(&self) -> bool {
+        self.conn.is_some()
+    }
+
+    /// Whether this client started the daemon it is connected to.
+    pub fn started_daemon(&self) -> bool {
+        self.started_by_us
+    }
+
     fn connect(&mut self) -> Result<(), ClientError> {
         let target = resolve_session_target(&self.options, &self.runtime_root)?;
         check_socket_path(&target.socket_path)?;

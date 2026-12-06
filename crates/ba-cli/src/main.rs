@@ -405,6 +405,11 @@ fn run_mcp(globals: &Globals, args: McpArgs) -> i32 {
                 listen,
                 allow_remote: args.allow_remote,
                 token_file: args.token_file,
+                // With --session-per-client an explicit --session is the name prefix.
+                per_client_prefix: args
+                    .session_per_client
+                    .then(|| globals.session.clone().unwrap_or_else(|| "mcp".to_string())),
+                max_sessions: args.max_sessions.unwrap_or(ba_mcp::DEFAULT_MAX_SESSIONS),
             },
         ),
         None => ba_mcp::run_mcp_stdio(&session),

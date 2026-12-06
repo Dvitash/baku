@@ -50,12 +50,15 @@ impl Drop for TempDir {
 // ProgressEvents before a job.wait response.
 // ---------------------------------------------------------------------------
 
-fn start_fake_daemon(dir: &Path) -> PathBuf {
-    let socket = dir.join("fake.sock");
+/// session.ping reports `name` as session_id, like a daemon of that session.
+fn start_fake_daemon(dir: &Path, name: &str) -> PathBuf {
+    let socket = dir.join(format!("{name}.sock"));
     let listener = UnixListener::bind(&socket).expect("bind fake daemon");
+    let name = name.to_string();
     std::thread::spawn(move || {
         for stream in listener.incoming() {
             let Ok(mut stream) = stream else { return };
+            let name = name.clone();
             std::thread::spawn(move || {
                 while let Ok(Some(request)) = read_frame::<_, Request>(&mut stream) {
                     if request.cmd == "job.wait" && request.params["stream_progress"] == json!(true)
@@ -66,7 +69,7 @@ fn start_fake_daemon(dir: &Path) -> PathBuf {
                         }
                     }
                     let result = match request.cmd.as_str() {
-                        "session.ping" => json!({"pong": true, "session_id": "fake"}),
+                        "session.ping" => json!({"pong": true, "session_id": name}),
                         "job.wait" => json!({"job_id": "job-1", "state": "succeeded"}),
                         _ if request.params["background"] == json!(true) => {
                             json!({"accepted": true, "job_id": "job-1", "state": "queued"})
@@ -96,10 +99,11 @@ struct Server {
 }
 
 impl Server {
-    fn start(runtime: &Path, session: &str, env: &[(&str, &str)]) -> Self {
+    fn start(runtime: &Path, args: &[&str], env: &[(&str, &str)]) -> Self {
         let mut command = Command::new(env!("CARGO_BIN_EXE_ba"));
         command
-            .args(["mcp", "--listen", "127.0.0.1:0", "--session", session])
+            .args(["mcp", "--listen", "127.0.0.1:0"])
+            .args(args)
             .env_clear()
             .env("PATH", "/usr/bin:/bin")
             .env("BLENDER_AGENT_RUNTIME_DIR", runtime)
@@ -276,30 +280,46 @@ fn rpc(id: u64, method: &str, params: Value) -> Vec<u8> {
         .unwrap()
 }
 
+/// A tool result's structuredContent (results and errors alike).
 fn tool_text(reply: &Value) -> Value {
-    let text = reply["result"]["content"][0]["text"]
-        .as_str()
-        .expect("text content");
-    serde_json::from_str(text).unwrap()
+    let structured = &reply["result"]["structuredContent"];
+    assert!(structured.is_object(), "structuredContent: {reply}");
+    structured.clone()
 }
 
 /// initialize + notifications/initialized; returns the Mcp-Session-Id.
 fn handshake(conn: &mut Conn, auth: &str) -> String {
+    handshake_as(conn, auth, None, "t").0
+}
+
+/// Like [`handshake`] with an optional X-Blender-Agent-Session and a client
+/// name; also returns the initialize result.
+fn handshake_as(
+    conn: &mut Conn,
+    auth: &str,
+    ba_session: Option<&str>,
+    client: &str,
+) -> (String, Value) {
+    let mut headers = vec![
+        ("Authorization", auth),
+        ("Content-Type", "application/json"),
+        ("Accept", "application/json, text/event-stream"),
+    ];
+    if let Some(name) = ba_session {
+        headers.push(("X-Blender-Agent-Session", name));
+    }
     let init = conn.send(
         "POST",
-        &[
-            ("Authorization", auth),
-            ("Content-Type", "application/json"),
-            ("Accept", "application/json, text/event-stream"),
-        ],
+        &headers,
         &rpc(
             1,
             "initialize",
-            json!({"protocolVersion": "2025-06-18", "capabilities": {}, "clientInfo": {"name": "t", "version": "1"}}),
+            json!({"protocolVersion": "2025-06-18", "capabilities": {}, "clientInfo": {"name": client, "version": "1"}}),
         ),
     );
     assert_eq!(init.status, 200, "{init:?}");
-    assert_eq!(init.json()["result"]["protocolVersion"], "2025-06-18");
+    let result = init.json()["result"].clone();
+    assert_eq!(result["protocolVersion"], "2025-06-18");
     let session = init
         .header("mcp-session-id")
         .expect("Mcp-Session-Id")
@@ -318,7 +338,29 @@ fn handshake(conn: &mut Conn, auth: &str) -> String {
         &note,
     );
     assert_eq!(ack.status, 202);
-    session
+    (session, result)
+}
+
+/// tools/call over an MCP session; returns (isError, parsed text payload).
+fn call_tool(
+    conn: &mut Conn,
+    auth: &str,
+    session: &str,
+    name: &str,
+    arguments: Value,
+) -> (bool, Value) {
+    let reply = conn.send(
+        "POST",
+        &[("Authorization", auth), ("Mcp-Session-Id", session)],
+        &rpc(
+            20,
+            "tools/call",
+            json!({"name": name, "arguments": arguments}),
+        ),
+    );
+    assert_eq!(reply.status, 200, "{reply:?}");
+    let reply = reply.json();
+    (reply["result"]["isError"] == true, tool_text(&reply))
 }
 
 fn stdio_tools_list(runtime: &Path, socket: &Path) -> Value {
@@ -367,11 +409,11 @@ fn stdio_tools_list(runtime: &Path, socket: &Path) -> Value {
 #[test]
 fn http_transport_against_fake_daemon() {
     let dir = TempDir::new("fake");
-    let socket = start_fake_daemon(dir.path());
+    let socket = start_fake_daemon(dir.path(), "http-fake");
     let socket_env = socket.display().to_string();
     let server = Server::start(
         dir.path(),
-        "http-fake",
+        &["--session", "http-fake"],
         &[("BLENDER_AGENT_SOCKET", socket_env.as_str())],
     );
     let auth = format!("Bearer {}", server.token);
@@ -391,7 +433,14 @@ fn http_transport_against_fake_daemon() {
         .send("POST", &[("Authorization", "Basic Zm9vOmJhcg==")], b"{}");
     assert_eq!(basic.status, 401);
 
-    let session = handshake(&mut conn, &auth);
+    let (session, init) = handshake_as(&mut conn, &auth, None, "t");
+    assert_eq!(init["_meta"]["blender-agent/session"], "http-fake");
+    assert!(
+        init["instructions"]
+            .as_str()
+            .unwrap()
+            .contains("'http-fake'")
+    );
     let headers = [
         ("Authorization", auth.as_str()),
         ("Mcp-Session-Id", session.as_str()),
@@ -403,7 +452,10 @@ fn http_transport_against_fake_daemon() {
     let list = conn.send("POST", &headers, &rpc(2, "tools/list", json!({})));
     assert_eq!(list.status, 200);
     assert_eq!(list.header("content-type"), Some("application/json"));
-    let http_tools = list.json()["result"].clone();
+    // Same tools as stdio plus the server-answered ba_session_use.
+    let mut http_tools = list.json()["result"].clone();
+    let session_tool = http_tools["tools"].as_array_mut().unwrap().pop().unwrap();
+    assert_eq!(session_tool["name"], "ba_session_use");
     assert!(http_tools["tools"].as_array().unwrap().len() > 50);
     assert_eq!(
         http_tools,
@@ -524,7 +576,7 @@ fn http_transport_against_fake_daemon() {
 fn http_transport_renders_with_a_real_daemon() {
     let dir = TempDir::new("real");
     let session = format!("r2-mcp-http-test-{}", std::process::id());
-    let server = Server::start(dir.path(), &session, &[]);
+    let server = Server::start(dir.path(), &["--session", &session], &[]);
     let auth = format!("Bearer {}", server.token);
     let mut conn = server.connect();
     let session_id = handshake(&mut conn, &auth);
@@ -614,4 +666,251 @@ fn daemon_status(runtime: &Path, session: &str) -> Value {
         .output()
         .unwrap();
     serde_json::from_slice(&output.stdout).unwrap()
+}
+/// Register a fake daemon as the running daemon of session `name`.
+fn register_fake_session(runtime: &Path, name: &str) {
+    let socket = start_fake_daemon(runtime, name);
+    let sessions = runtime.join("blender-agent").join("sessions");
+    std::fs::create_dir_all(&sessions).unwrap();
+    let record = json!({"socket_path": socket});
+    std::fs::write(sessions.join(format!("{name}.json")), record.to_string()).unwrap();
+}
+
+/// Retry `call` until it stops failing with SESSION_LIMIT (a released session
+/// is stopped in the background).
+fn call_until_admitted(conn: &mut Conn, auth: &str, session: &str) -> Value {
+    let deadline = Instant::now() + Duration::from_secs(20);
+    loop {
+        let (is_error, payload) = call_tool(conn, auth, session, "session_ping", json!({}));
+        if !is_error {
+            return payload;
+        }
+        assert_eq!(payload["code"], "SESSION_LIMIT", "{payload}");
+        assert!(
+            Instant::now() < deadline,
+            "session never admitted: {payload}"
+        );
+        std::thread::sleep(Duration::from_millis(50));
+    }
+}
+
+#[test]
+fn http_sessions_bind_per_mcp_session_against_fake_daemons() {
+    let dir = TempDir::new("bind");
+    for name in ["http-def", "alpha", "beta"] {
+        register_fake_session(dir.path(), name);
+    }
+    let server = Server::start(
+        dir.path(),
+        &["--session", "http-def", "--max-sessions", "2"],
+        &[
+            ("BLENDER_AGENT_MCP_AUTOSTART", "0"),
+            ("BLENDER_AGENT_IDLE_SHUTDOWN_SECS", "0"),
+        ],
+    );
+    let auth = format!("Bearer {}", server.token);
+    let mut conn = server.connect();
+    let ping =
+        |conn: &mut Conn, session: &str| call_tool(conn, &auth, session, "session_ping", json!({}));
+
+    // The header binds an MCP session; without it the fixed --session applies.
+    let (a, init_a) = handshake_as(&mut conn, &auth, Some("alpha"), "agent-a");
+    assert_eq!(init_a["_meta"]["blender-agent/session"], "alpha");
+    assert_eq!(ping(&mut conn, &a).1["session_id"], "alpha");
+    let (b, init_b) = handshake_as(&mut conn, &auth, None, "agent-b");
+    assert_eq!(init_b["_meta"]["blender-agent/session"], "http-def");
+    assert_eq!(ping(&mut conn, &b).1["session_id"], "http-def");
+
+    // A third session is over --max-sessions 2 until one is released.
+    let (c, _) = handshake_as(&mut conn, &auth, Some("beta"), "agent-c");
+    let (is_error, limit) = ping(&mut conn, &c);
+    assert!(is_error);
+    assert_eq!(limit["code"], "SESSION_LIMIT", "{limit}");
+    assert!(
+        limit["fix_hint"]
+            .as_str()
+            .unwrap()
+            .contains("ba_session_use")
+    );
+
+    // ba_session_use reports and switches the binding of this MCP session only.
+    let (_, current) = call_tool(&mut conn, &auth, &c, "ba_session_use", json!({}));
+    assert_eq!(current, json!({"session": "beta"}));
+    let (_, switched) = call_tool(
+        &mut conn,
+        &auth,
+        &c,
+        "ba_session_use",
+        json!({"name": "alpha"}),
+    );
+    assert_eq!(switched, json!({"session": "alpha", "previous": "beta"}));
+    assert_eq!(ping(&mut conn, &c).1["session_id"], "alpha");
+    assert_eq!(ping(&mut conn, &b).1["session_id"], "http-def");
+    let (is_error, bad) = call_tool(
+        &mut conn,
+        &auth,
+        &c,
+        "ba_session_use",
+        json!({"name": "../x"}),
+    );
+    assert!(is_error);
+    assert_eq!(bad["code"], "VALIDATION_ERROR");
+
+    let invalid = conn.send(
+        "POST",
+        &[
+            ("Authorization", auth.as_str()),
+            ("X-Blender-Agent-Session", "no spaces"),
+        ],
+        &rpc(1, "initialize", json!({"protocolVersion": "2025-06-18"})),
+    );
+    assert_eq!(invalid.status, 400);
+    assert!(
+        invalid.json()["error"]["message"]
+            .as_str()
+            .unwrap()
+            .contains("invalid session name")
+    );
+
+    // Ending both MCP sessions on alpha releases it, which frees a slot.
+    let end = |conn: &mut Conn, session: &str| {
+        conn.send(
+            "DELETE",
+            &[
+                ("Authorization", auth.as_str()),
+                ("Mcp-Session-Id", session),
+            ],
+            b"",
+        )
+        .status
+    };
+    assert_eq!(end(&mut conn, &a), 204);
+    assert_eq!(end(&mut conn, &c), 204);
+    let (d, _) = handshake_as(&mut conn, &auth, Some("beta"), "agent-d");
+    assert_eq!(
+        call_until_admitted(&mut conn, &auth, &d)["session_id"],
+        "beta"
+    );
+    assert_eq!(server.stop(), 0);
+}
+
+#[test]
+fn http_idle_sessions_free_their_slot() {
+    let dir = TempDir::new("idle");
+    for name in ["alpha", "beta"] {
+        register_fake_session(dir.path(), name);
+    }
+    let server = Server::start(
+        dir.path(),
+        &["--session-per-client", "--max-sessions", "1"],
+        &[
+            ("BLENDER_AGENT_MCP_AUTOSTART", "0"),
+            ("BLENDER_AGENT_IDLE_SHUTDOWN_SECS", "1"),
+        ],
+    );
+    let auth = format!("Bearer {}", server.token);
+    let mut conn = server.connect();
+    let (a, _) = handshake_as(&mut conn, &auth, Some("alpha"), "a");
+    let (b, _) = handshake_as(&mut conn, &auth, Some("beta"), "b");
+    assert_eq!(
+        call_tool(&mut conn, &auth, &a, "session_ping", json!({})).1["session_id"],
+        "alpha"
+    );
+    // alpha holds the only slot until it has been idle for idle_shutdown_secs.
+    assert_eq!(
+        call_tool(&mut conn, &auth, &b, "session_ping", json!({})).1["code"],
+        "SESSION_LIMIT"
+    );
+    assert_eq!(
+        call_until_admitted(&mut conn, &auth, &b)["session_id"],
+        "beta"
+    );
+    assert_eq!(server.stop(), 0);
+}
+
+#[test]
+fn http_session_per_client_with_real_daemons() {
+    let dir = TempDir::new("perclient");
+    let prefix = format!("r2t{}", std::process::id());
+    let server = Server::start(
+        dir.path(),
+        &[
+            "--session-per-client",
+            "--session",
+            &prefix,
+            "--max-sessions",
+            "1",
+        ],
+        &[],
+    );
+    let auth = format!("Bearer {}", server.token);
+    let mut conn = server.connect();
+
+    // Named <prefix>-<clientInfo.name, sanitized>-<6 hex>; ping reports it.
+    let (a, init_a) = handshake_as(&mut conn, &auth, None, "Test Client/A");
+    let name_a = init_a["_meta"]["blender-agent/session"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let pattern = format!("{prefix}-test-client-a-");
+    assert!(
+        name_a.starts_with(&pattern) && name_a.len() == pattern.len() + 6,
+        "{name_a}"
+    );
+    let (_, pong) = call_tool(&mut conn, &auth, &a, "session_ping", json!({}));
+    assert_eq!(pong["session_id"], name_a.as_str(), "{pong}");
+    assert_eq!(daemon_status(dir.path(), &name_a)["running"], true);
+
+    // A second client gets its own session, over the limit while A runs.
+    let (b, init_b) = handshake_as(&mut conn, &auth, None, "Test Client/B");
+    let name_b = init_b["_meta"]["blender-agent/session"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    assert_ne!(name_a, name_b);
+    let (is_error, limit) = call_tool(&mut conn, &auth, &b, "session_ping", json!({}));
+    assert!(is_error && limit["code"] == "SESSION_LIMIT", "{limit}");
+
+    // Ending A stops its auto-started daemon; then B starts its own.
+    let deleted = conn.send(
+        "DELETE",
+        &[("Authorization", auth.as_str()), ("Mcp-Session-Id", &a)],
+        b"",
+    );
+    assert_eq!(deleted.status, 204);
+    assert_eq!(
+        call_until_admitted(&mut conn, &auth, &b)["session_id"],
+        name_b.as_str()
+    );
+    assert_eq!(daemon_status(dir.path(), &name_a)["running"], false);
+    // Its record is removed too (in the background, right after the stop).
+    let deadline = Instant::now() + Duration::from_secs(20);
+    loop {
+        let listed = Command::new(env!("CARGO_BIN_EXE_ba"))
+            .args(["daemon", "list"])
+            .env_clear()
+            .env("PATH", "/usr/bin:/bin")
+            .env("BLENDER_AGENT_RUNTIME_DIR", dir.path())
+            .output()
+            .unwrap();
+        let listed = String::from_utf8_lossy(&listed.stdout).into_owned();
+        if !listed.contains(&name_a) {
+            break;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "stopped session still listed: {listed}"
+        );
+        std::thread::sleep(Duration::from_millis(50));
+    }
+
+    assert_eq!(server.stop(), 0);
+    let deadline = Instant::now() + Duration::from_secs(20);
+    while daemon_status(dir.path(), &name_b)["running"] == true {
+        assert!(
+            Instant::now() < deadline,
+            "per-client daemon still running after shutdown"
+        );
+        std::thread::sleep(Duration::from_millis(50));
+    }
 }

@@ -652,14 +652,16 @@ discards its snapshots, crashed daemons' included.
   tools (renders, bakes, python.*, asset import/export, session open/save, pool.prewarm,
   ops.call), but every tool except `job_*` accepts them. The daemon validates each
   call against the full spec, exactly as for the CLI.
-- MCP from another machine: run `ba mcp --listen 127.0.0.1:8765 --session NAME
-  --token-file PATH` on the render machine and connect a remote MCP client to
-  `http://127.0.0.1:8765/mcp` with `Authorization: Bearer <token file contents>`,
-  through `ssh -N -L 8765:127.0.0.1:8765 render-box` when the agent runs elsewhere.
-  Same tools and results as stdio; every MCP session drives the one ba session. Pass
-  `_meta.progressToken` with `job_wait {"stream_progress": true}` to get
-  `notifications/progress` over SSE. README, "MCP over HTTP", has token and security
-  details.
+- MCP from another machine: a `ba mcp --listen 127.0.0.1:8765 --session-per-client
+  --token-file PATH` server on the render machine gives every MCP connection its own
+  session (scene); `session_ping` (`session_id`) and the initialize result tell you
+  which. To share one scene across connections or agents, call
+  `ba_session_use {"name": "<session>"}` in each (`{}` shows the current one); a
+  session nobody uses or calls for `idle_shutdown_secs` is stopped, so snapshot what
+  you want to keep. `SESSION_LIMIT` means the server's `--max-sessions` daemons are
+  running: switch to one of them or wait. Same tools and results as stdio; pass
+  `_meta.progressToken` with `job_wait {"stream_progress": true}` for
+  `notifications/progress` over SSE. README, "MCP over HTTP", has the setup.
 - MCP results are `structuredContent` (typed by each tool's `outputSchema`, so code
   mode can chain `(await tools.ba.scene_inspect({})).objects`) and the same JSON as
   text. A failed call's text starts with its code (`NOT_FOUND: ...`), then the error

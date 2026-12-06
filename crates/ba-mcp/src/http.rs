@@ -8,10 +8,15 @@
 //! Mcp-Session-Id, which every later request must send.
 //!
 //! Every request needs 'Authorization: Bearer <token>'. The check runs on the
-//! request head alone, before the body is read or anything is parsed. All MCP
-//! sessions share the one blender-agent session named by --session, exactly as
-//! one stdio server does: the daemon is attached or auto-started on the first
-//! tool call and an auto-started daemon is shut down when the server exits.
+//! request head alone, before the body is read or anything is parsed.
+//!
+//! Each MCP session is bound to one blender-agent session: the
+//! X-Blender-Agent-Session header on initialize, else the fixed --session one,
+//! or with --session-per-client one of its own. The server-answered
+//! ba_session_use tool shows or switches the binding. A session's daemon is
+//! attached or auto-started on its first tool call, as with stdio, and stopped
+//! when no MCP session uses it any more, after idle_shutdown_secs without calls,
+//! or when the server exits; at most --max-sessions run at once.
 //!
 //! The HTTP/1.1 subset is hand-written on std::net (keep-alive, Content-Length
 //! and chunked request bodies, Expect: 100-continue) with fixed limits on head
@@ -19,10 +24,14 @@
 
 use crate::client::{
     CODE_CONNECTION_ERROR, ClientError, RpcClient, SessionClient, SessionClientOptions,
+    launch_config,
 };
-use crate::jsonrpc::{INVALID_REQUEST, PARSE_ERROR};
+use crate::jsonrpc::{INVALID_REQUEST, PARSE_ERROR, result_response, valid_request_id};
+use crate::result::tool_error_result;
 use crate::server::{McpServer, SUPPORTED_PROTOCOL_VERSIONS};
 use crate::stdio::{session_client_options, session_name};
+use ba_protocol::BaConfig;
+use ba_supervisor::SessionManager;
 use serde_json::{Value, json};
 use std::collections::HashMap;
 use std::fs::{self, File, OpenOptions};
@@ -56,7 +65,19 @@ pub struct HttpOptions {
     pub allow_remote: bool,
     /// Read the bearer token from this file (created with mode 0600 when missing).
     pub token_file: Option<PathBuf>,
+    /// Give each MCP session without X-Blender-Agent-Session its own
+    /// blender-agent session named `<prefix>-<client>-<id>`, instead of the
+    /// fixed --session one.
+    pub per_client_prefix: Option<String>,
+    /// Most blender-agent sessions with a live daemon connection at once.
+    pub max_sessions: usize,
 }
+
+pub const DEFAULT_MAX_SESSIONS: usize = 4;
+/// Request header that binds a new MCP session (on initialize) to a session.
+pub const SESSION_HEADER: &str = "x-blender-agent-session";
+/// Server-answered tool that shows or switches the session of an MCP session.
+pub const SESSION_TOOL: &str = "ba_session_use";
 
 /// Serve MCP over HTTP until SIGINT/SIGTERM/SIGHUP and return a process exit code.
 pub fn run_mcp_http(session_id: &str, options: HttpOptions) -> i32 {
@@ -75,17 +96,31 @@ fn serve(session_id: &str, options: HttpOptions) -> Result<(), String> {
     if !addr.ip().is_loopback() {
         if !options.allow_remote {
             return Err(format!(
-                "refusing to listen on non-loopback address {addr} without --allow-remote; bind 127.0.0.1 and forward the port (ssh -L) instead"
+                "refusing to listen on non-loopback address {addr} without --allow-remote; bind 127.0.0.1 and forward the port instead"
             ));
         }
         eprintln!(
             "[blender-agent-mcp] WARNING: listening on non-loopback {addr}: anyone who can reach it and has the token controls Blender (python.exec included); traffic is plain HTTP"
         );
     }
+    let default = match &options.per_client_prefix {
+        Some(prefix) => DefaultSession::PerClient(prefix.clone()),
+        None => DefaultSession::Fixed(session.clone()),
+    };
+    let label = match &default {
+        DefaultSession::Fixed(name) | DefaultSession::PerClient(name) => name.clone(),
+    };
+    check_session_name(&label).map_err(|error| error.message)?;
 
-    let owner_options = session_client_options(&session);
-    let owner = SessionClient::new(owner_options.clone());
-    let (token, source) = resolve_token(&options, owner.runtime_root(), &session)?;
+    let base_options = session_client_options(&session);
+    // Every daemon this server starts reads its launch config (BLENDER_AGENT_GPU,
+    // BLENDER_AGENT_CONFIG, ...) from the server's environment, as stdio does.
+    let idle_secs =
+        launch_config(base_options.respect_env, |name| std::env::var(name).ok()).idle_shutdown_secs;
+    let runtime_root = SessionClient::new(base_options.clone())
+        .runtime_root()
+        .to_path_buf();
+    let (token, source) = resolve_token(&options, &runtime_root, &label)?;
 
     let listener =
         TcpListener::bind(addr).map_err(|error| format!("cannot listen on {addr}: {error}"))?;
@@ -93,25 +128,31 @@ fn serve(session_id: &str, options: HttpOptions) -> Result<(), String> {
         .local_addr()
         .map_err(|error| format!("cannot read bound address: {error}"))?;
 
-    let mut worker_options = owner_options.clone();
-    worker_options.autostart = false;
-    let gate = Arc::new(DaemonGate {
-        autostart: owner_options.autostart,
-        owner: Mutex::new(owner),
-        ready: AtomicBool::new(false),
-    });
+    let max_sessions = options.max_sessions.max(1);
     let shared = Arc::new(Shared {
         token: token.into_bytes(),
-        gate,
-        worker_options,
-        servers: Mutex::new(Vec::new()),
+        base_options,
+        default: default.clone(),
+        limit: Arc::new(Limit {
+            max: max_sessions,
+            running: AtomicUsize::new(0),
+        }),
+        ba: Mutex::new(HashMap::new()),
         sessions: Mutex::new(HashMap::new()),
+        stopping: Mutex::new(Vec::new()),
         active: AtomicUsize::new(0),
         shutdown: AtomicBool::new(false),
     });
+    if let DefaultSession::Fixed(name) = &default {
+        shared.pin(name);
+    }
     // Before any other thread exists, so every thread inherits the mask.
     spawn_signal_waiter(shared.clone(), wake_addr(bound))
         .map_err(|error| format!("cannot install signal handling: {error}"))?;
+    if idle_secs > 0 {
+        spawn_idle_reaper(shared.clone(), Duration::from_secs(idle_secs))
+            .map_err(|error| format!("cannot start the idle reaper: {error}"))?;
+    }
 
     let token_file = match &source {
         TokenSource::File(path) | TokenSource::Generated(path) => {
@@ -120,9 +161,17 @@ fn serve(session_id: &str, options: HttpOptions) -> Result<(), String> {
         TokenSource::Env => Value::Null,
     };
     let url = format!("http://{bound}{MCP_PATH}");
+    let (mode, mode_note) = match &default {
+        DefaultSession::Fixed(name) => ("fixed", format!("session '{name}'")),
+        DefaultSession::PerClient(prefix) => (
+            "per-client",
+            format!("one session per client, named '{prefix}-<client>-<id>'"),
+        ),
+    };
     println!(
         "{}",
-        json!({"url": url, "session": session, "token_file": token_file, "token_source": source.name()})
+        json!({"url": url, "session": label, "session_mode": mode, "max_sessions": max_sessions,
+            "token_file": token_file, "token_source": source.name()})
     );
     let _ = io::stdout().flush();
     let token_note = match &source {
@@ -132,7 +181,7 @@ fn serve(session_id: &str, options: HttpOptions) -> Result<(), String> {
         }
     };
     eprintln!(
-        "[blender-agent-mcp] MCP Streamable HTTP on {url} for session '{session}'; send 'Authorization: Bearer <token>' ({token_note})"
+        "[blender-agent-mcp] MCP Streamable HTTP on {url}, {mode_note} (at most {max_sessions} running); send 'Authorization: Bearer <token>' ({token_note})"
     );
 
     for incoming in listener.incoming() {
@@ -164,10 +213,20 @@ fn serve(session_id: &str, options: HttpOptions) -> Result<(), String> {
         }
     }
 
-    for mut server in shared.servers.lock().unwrap().drain(..) {
-        server.close();
+    let entries: Vec<Arc<BaSession>> = shared
+        .ba
+        .lock()
+        .unwrap()
+        .drain()
+        .map(|(_, entry)| entry.session)
+        .collect();
+    for session in entries {
+        session.stop();
     }
-    shared.gate.owner.lock().unwrap().close();
+    let stopping: Vec<_> = shared.stopping.lock().unwrap().drain(..).collect();
+    for handle in stopping {
+        let _ = handle.join();
+    }
     if let TokenSource::Generated(path) = &source {
         let _ = fs::remove_file(path);
     }
@@ -175,29 +234,231 @@ fn serve(session_id: &str, options: HttpOptions) -> Result<(), String> {
 }
 
 // ---------------------------------------------------------------------------
-// Shared state and the daemon client
+// Shared state: MCP sessions bound to blender-agent sessions
 // ---------------------------------------------------------------------------
+
+#[derive(Debug, Clone)]
+enum DefaultSession {
+    Fixed(String),
+    PerClient(String),
+}
 
 struct Shared {
     token: Vec<u8>,
-    gate: Arc<DaemonGate>,
-    worker_options: SessionClientOptions,
-    /// Idle MCP servers; a request checks one out so calls run concurrently.
-    servers: Mutex<Vec<McpServer>>,
-    /// Mcp-Session-Id -> last use.
-    sessions: Mutex<HashMap<String, Instant>>,
+    base_options: SessionClientOptions,
+    default: DefaultSession,
+    limit: Arc<Limit>,
+    /// blender-agent session name -> its clients and how many MCP sessions use it.
+    ba: Mutex<HashMap<String, BaEntry>>,
+    /// Mcp-Session-Id -> binding. Lock order: sessions, then ba.
+    sessions: Mutex<HashMap<String, McpSession>>,
+    /// Background stops of released sessions, joined before the server exits.
+    stopping: Mutex<Vec<std::thread::JoinHandle<()>>>,
     active: AtomicUsize,
     shutdown: AtomicBool,
 }
 
+struct McpSession {
+    ba: String,
+    seen: Instant,
+}
+
+struct BaEntry {
+    session: Arc<BaSession>,
+    bindings: usize,
+    /// The fixed --session session lives as long as the server.
+    pinned: bool,
+}
+
 impl Shared {
-    fn checkout(&self) -> McpServer {
+    fn new_entry(&self, name: &str) -> BaEntry {
+        let mut options = self.base_options.clone();
+        options.session_id = name.to_string();
+        BaEntry {
+            session: Arc::new(BaSession::new(options, self.limit.clone())),
+            bindings: 0,
+            pinned: false,
+        }
+    }
+
+    fn pin(&self, name: &str) {
+        let mut ba = self.ba.lock().unwrap();
+        if !ba.contains_key(name) {
+            let entry = self.new_entry(name);
+            ba.insert(name.to_string(), entry);
+        }
+        ba.get_mut(name).unwrap().pinned = true;
+    }
+
+    fn bind(&self, name: &str) {
+        let mut ba = self.ba.lock().unwrap();
+        if !ba.contains_key(name) {
+            let entry = self.new_entry(name);
+            ba.insert(name.to_string(), entry);
+        }
+        ba.get_mut(name).unwrap().bindings += 1;
+    }
+
+    /// Drop one binding; the last one of an unpinned session stops it (in the
+    /// background: a daemon this server started gets session.shutdown).
+    fn release(&self, name: &str) {
+        let stopped = {
+            let mut ba = self.ba.lock().unwrap();
+            match ba.get_mut(name) {
+                Some(entry) => {
+                    entry.bindings = entry.bindings.saturating_sub(1);
+                    if entry.bindings == 0 && !entry.pinned {
+                        ba.remove(name).map(|entry| entry.session)
+                    } else {
+                        None
+                    }
+                }
+                None => None,
+            }
+        };
+        if let Some(session) = stopped {
+            let mut stopping = self.stopping.lock().unwrap();
+            stopping.retain(|handle| !handle.is_finished());
+            stopping.push(std::thread::spawn(move || session.stop()));
+        }
+    }
+
+    fn ba_session(&self, name: &str) -> Option<Arc<BaSession>> {
+        self.ba
+            .lock()
+            .unwrap()
+            .get(name)
+            .map(|entry| entry.session.clone())
+    }
+
+    /// The session a new MCP session binds to: the header, else the default.
+    fn initial_session(
+        &self,
+        header: Option<&str>,
+        client: Option<&str>,
+    ) -> Result<String, ClientError> {
+        if let Some(name) = header {
+            check_session_name(name)?;
+            return Ok(name.to_string());
+        }
+        match &self.default {
+            DefaultSession::Fixed(name) => Ok(name.clone()),
+            DefaultSession::PerClient(prefix) => per_client_name(prefix, client)
+                .map_err(|error| ClientError::new("INTERNAL_ERROR", error.to_string())),
+        }
+    }
+
+    fn open_session(&self, ba_name: &str) -> io::Result<String> {
+        let id = random_hex(16)?;
+        let mut sessions = self.sessions.lock().unwrap();
+        if sessions.len() >= MAX_SESSIONS
+            && let Some(oldest) = sessions
+                .iter()
+                .min_by_key(|(_, session)| session.seen)
+                .map(|(id, _)| id.clone())
+            && let Some(evicted) = sessions.remove(&oldest)
+        {
+            self.release(&evicted.ba);
+        }
+        self.bind(ba_name);
+        sessions.insert(
+            id.clone(),
+            McpSession {
+                ba: ba_name.to_string(),
+                seen: Instant::now(),
+            },
+        );
+        Ok(id)
+    }
+
+    /// The blender-agent session an MCP session is bound to, marking it used.
+    fn touch_session(&self, id: &str) -> Option<String> {
+        let mut sessions = self.sessions.lock().unwrap();
+        let session = sessions.get_mut(id)?;
+        session.seen = Instant::now();
+        Some(session.ba.clone())
+    }
+
+    fn close_session(&self, id: &str) -> bool {
+        let mut sessions = self.sessions.lock().unwrap();
+        match sessions.remove(id) {
+            Some(session) => {
+                self.release(&session.ba);
+                true
+            }
+            None => false,
+        }
+    }
+
+    /// [`SESSION_TOOL`]: report or rebind the MCP session's blender-agent session.
+    fn use_session(&self, id: &str, arguments: &Value) -> Value {
+        let name = match arguments.get("name") {
+            None | Some(Value::Null) => None,
+            Some(Value::String(name)) => Some(name.as_str()),
+            Some(_) => {
+                let error = ClientError::new("VALIDATION_ERROR", "'name' must be a string");
+                return tool_error(&error);
+            }
+        };
+        let mut sessions = self.sessions.lock().unwrap();
+        let Some(session) = sessions.get_mut(id) else {
+            let error = ClientError::new("NOT_FOUND", "this MCP session has ended");
+            return tool_error(&error);
+        };
+        let Some(name) = name else {
+            return tool_text(&json!({"session": session.ba}));
+        };
+        if let Err(error) = check_session_name(name) {
+            return tool_error(&error);
+        }
+        let previous = std::mem::replace(&mut session.ba, name.to_string());
+        if previous != name {
+            self.bind(name);
+            self.release(&previous);
+        }
+        tool_text(&json!({"session": name, "previous": previous}))
+    }
+}
+
+/// One blender-agent session as the server drives it: an owner client that
+/// attaches or auto-starts the daemon, and a pool of idle MCP servers whose
+/// clients a request checks out so calls run concurrently.
+struct BaSession {
+    gate: DaemonGate,
+    worker_options: SessionClientOptions,
+    servers: Mutex<Vec<McpServer>>,
+    in_flight: AtomicUsize,
+    last_used: Mutex<Instant>,
+}
+
+impl BaSession {
+    fn new(options: SessionClientOptions, limit: Arc<Limit>) -> Self {
+        let mut worker_options = options.clone();
+        worker_options.autostart = false;
+        Self {
+            gate: DaemonGate {
+                name: options.session_id.clone(),
+                autostart: options.autostart,
+                owner: Mutex::new(SessionClient::new(options)),
+                ready: AtomicBool::new(false),
+                limit,
+            },
+            worker_options,
+            servers: Mutex::new(Vec::new()),
+            in_flight: AtomicUsize::new(0),
+            last_used: Mutex::new(Instant::now()),
+        }
+    }
+
+    fn checkout(self: &Arc<Self>) -> McpServer {
+        self.in_flight.fetch_add(1, Ordering::SeqCst);
+        *self.last_used.lock().unwrap() = Instant::now();
         if let Some(server) = self.servers.lock().unwrap().pop() {
             return server;
         }
         let client = PooledClient {
             inner: SessionClient::new(self.worker_options.clone()),
-            gate: self.gate.clone(),
+            session: self.clone(),
         };
         McpServer::new(Box::new(client))
     }
@@ -205,60 +466,105 @@ impl Shared {
     fn checkin(&self, mut server: McpServer) {
         server.set_progress_sink(None);
         self.servers.lock().unwrap().push(server);
+        *self.last_used.lock().unwrap() = Instant::now();
+        self.in_flight.fetch_sub(1, Ordering::SeqCst);
     }
 
-    fn open_session(&self) -> io::Result<String> {
-        let id = random_hex(16)?;
-        let mut sessions = self.sessions.lock().unwrap();
-        if sessions.len() >= MAX_SESSIONS
-            && let Some(oldest) = sessions
-                .iter()
-                .min_by_key(|(_, seen)| **seen)
-                .map(|(id, _)| id.clone())
-        {
-            sessions.remove(&oldest);
+    /// Close every connection; a daemon this server started is shut down. The
+    /// next tool call attaches or starts it again.
+    fn stop(&self) {
+        let servers: Vec<McpServer> = self.servers.lock().unwrap().drain(..).collect();
+        for mut server in servers {
+            server.close();
         }
-        sessions.insert(id.clone(), Instant::now());
-        Ok(id)
-    }
-
-    fn touch_session(&self, id: &str) -> bool {
-        match self.sessions.lock().unwrap().get_mut(id) {
-            Some(seen) => {
-                *seen = Instant::now();
-                true
-            }
-            None => false,
+        let (started, runtime_root) = {
+            let owner = self.gate.owner.lock().unwrap();
+            (owner.started_daemon(), owner.runtime_root().to_path_buf())
+        };
+        self.gate.close();
+        if started {
+            // Confirms the exit and removes the session record, so 'ba daemon
+            // list' does not collect stopped per-client sessions.
+            let manager = SessionManager::new(Some(runtime_root), BaConfig::default());
+            let _ = manager.stop(&self.gate.name);
         }
     }
 }
 
-/// Starts or attaches the session daemon once, through one owner client, so
+/// Caps how many blender-agent sessions have a live daemon connection.
+struct Limit {
+    max: usize,
+    running: AtomicUsize,
+}
+
+/// Starts or attaches one session's daemon once, through the owner client, so
 /// pooled clients never race to auto-start it and only the owner shuts down a
 /// daemon it started.
 struct DaemonGate {
+    name: String,
     autostart: bool,
     owner: Mutex<SessionClient>,
     ready: AtomicBool,
+    limit: Arc<Limit>,
 }
 
 impl DaemonGate {
     fn ensure(&self) -> Result<(), ClientError> {
-        if !self.autostart || self.ready.load(Ordering::SeqCst) {
+        if self.ready.load(Ordering::SeqCst) {
             return Ok(());
         }
         let mut owner = self.owner.lock().unwrap();
-        if !self.ready.load(Ordering::SeqCst) {
-            owner.call("session.ping", json!({}))?;
-            self.ready.store(true, Ordering::SeqCst);
+        if self.ready.load(Ordering::SeqCst) {
+            return Ok(());
         }
+        let max = self.limit.max;
+        if self
+            .limit
+            .running
+            .try_update(Ordering::SeqCst, Ordering::SeqCst, |n| {
+                (n < max).then_some(n + 1)
+            })
+            .is_err()
+        {
+            return Err(ClientError::new(
+                "SESSION_LIMIT",
+                format!(
+                    "this server already drives {max} blender-agent sessions (--max-sessions {max}); '{}' cannot start",
+                    self.name
+                ),
+            )
+            .with_hint(format!(
+                "Switch to a running session with {SESSION_TOOL} {{\"name\": \"<session>\"}}, end MCP sessions you no longer need (an unused session stops), or restart the server with a higher --max-sessions."
+            ))
+            .with_details(json!({"session": self.name, "max_sessions": max})));
+        }
+        if self.autostart
+            && let Err(error) = owner.call("session.ping", json!({}))
+        {
+            self.limit.running.fetch_sub(1, Ordering::SeqCst);
+            return Err(error);
+        }
+        self.ready.store(true, Ordering::SeqCst);
         Ok(())
+    }
+
+    /// The daemon went away: the next call starts or attaches again.
+    fn reset(&self) {
+        if self.ready.swap(false, Ordering::SeqCst) {
+            self.limit.running.fetch_sub(1, Ordering::SeqCst);
+        }
+    }
+
+    fn close(&self) {
+        let mut owner = self.owner.lock().unwrap();
+        owner.close();
+        self.reset();
     }
 }
 
 struct PooledClient {
     inner: SessionClient,
-    gate: Arc<DaemonGate>,
+    session: Arc<BaSession>,
 }
 
 impl RpcClient for PooledClient {
@@ -272,13 +578,20 @@ impl RpcClient for PooledClient {
         params: Value,
         progress: &mut dyn FnMut(Value),
     ) -> Result<Value, ClientError> {
-        self.gate.ensure()?;
-        let result = self.inner.call_streaming(cmd, params, progress);
+        let gate = &self.session.gate;
+        gate.ensure()?;
+        let connected = self.inner.is_connected();
+        let mut result = self.inner.call_streaming(cmd, params.clone(), progress);
         if let Err(error) = &result
             && error.code == CODE_CONNECTION_ERROR
         {
-            // The daemon went away: let the next call start or attach again.
-            self.gate.ready.store(false, Ordering::SeqCst);
+            gate.reset();
+            // Nothing was sent when the connect itself failed (for example the
+            // daemon was stopped as idle): start or attach it and retry once.
+            if !connected {
+                gate.ensure()?;
+                result = self.inner.call_streaming(cmd, params, progress);
+            }
         }
         result
     }
@@ -286,6 +599,37 @@ impl RpcClient for PooledClient {
     fn close(&mut self) {
         self.inner.close();
     }
+}
+
+/// Stop sessions (except the pinned --session one) after the daemon's own
+/// idle_shutdown_secs without a tool call: the server's open connections would
+/// otherwise keep their daemons from ever idling out.
+fn spawn_idle_reaper(shared: Arc<Shared>, idle: Duration) -> io::Result<()> {
+    let tick = (idle / 4).clamp(Duration::from_millis(200), Duration::from_secs(30));
+    std::thread::Builder::new()
+        .name("ba-mcp-idle".to_string())
+        .spawn(move || {
+            loop {
+                std::thread::sleep(tick);
+                let idle_sessions: Vec<Arc<BaSession>> = shared
+                    .ba
+                    .lock()
+                    .unwrap()
+                    .values()
+                    .filter(|entry| !entry.pinned)
+                    .map(|entry| entry.session.clone())
+                    .filter(|session| {
+                        session.gate.ready.load(Ordering::SeqCst)
+                            && session.in_flight.load(Ordering::SeqCst) == 0
+                            && session.last_used.lock().unwrap().elapsed() >= idle
+                    })
+                    .collect();
+                for session in idle_sessions {
+                    session.stop();
+                }
+            }
+        })?;
+    Ok(())
 }
 
 struct ActiveGuard<'a>(&'a AtomicUsize);
@@ -368,7 +712,7 @@ fn handle_request<R: BufRead>(
         "DELETE" => {
             let status = match head.header("mcp-session-id") {
                 None => 400,
-                Some(id) if shared.sessions.lock().unwrap().remove(id).is_some() => 204,
+                Some(id) if shared.close_session(id) => 204,
                 Some(_) => 404,
             };
             if status == 204 {
@@ -431,22 +775,44 @@ fn handle_post(
 
     let initialize = message.get("method").and_then(Value::as_str) == Some("initialize")
         && message.get("id").is_some();
-    let session = if initialize {
-        shared.open_session()?
+    let (session, ba_name) = if initialize {
+        let client = message
+            .pointer("/params/clientInfo/name")
+            .and_then(Value::as_str);
+        let ba_name = match shared.initial_session(head.header(SESSION_HEADER), client) {
+            Ok(name) => name,
+            Err(error) => {
+                let message = match &error.fix_hint {
+                    Some(hint) => format!("{} ({SESSION_HEADER}): {hint}", error.message),
+                    None => error.message.clone(),
+                };
+                respond_error(writer, 400, &message, &[], true)?;
+                return Ok(true);
+            }
+        };
+        (shared.open_session(&ba_name)?, ba_name)
     } else {
-        match head.header("mcp-session-id") {
+        let bound = head
+            .header("mcp-session-id")
+            .map(|id| (id, shared.touch_session(id)));
+        match bound {
             None => {
                 let message = "missing Mcp-Session-Id header; send initialize first";
                 respond_error(writer, 400, message, &[], true)?;
                 return Ok(true);
             }
-            Some(id) if !shared.touch_session(id) => {
+            Some((_, None)) => {
                 let message = "unknown or expired Mcp-Session-Id; send initialize again";
                 respond_error(writer, 404, message, &[], true)?;
                 return Ok(true);
             }
-            Some(id) => id.to_string(),
+            Some((id, Some(ba_name))) => (id.to_string(), ba_name),
         }
+    };
+    let Some(ba) = shared.ba_session(&ba_name) else {
+        let message = "the MCP session's blender-agent session has ended; send initialize again";
+        respond_error(writer, 404, message, &[], true)?;
+        return Ok(true);
     };
     let session_header = [("Mcp-Session-Id", session.as_str())];
     let extra: &[(&str, &str)] = if initialize { &session_header } else { &[] };
@@ -459,15 +825,15 @@ fn handle_post(
         opened: false,
         failed: false,
     }));
-    let mut server = shared.checkout();
+    let mut server = ba.checkout();
     if accepts_sse {
         let sink = sse.clone();
         server.set_progress_sink(Some(Box::new(move |notification| {
             sink.lock().unwrap().send(&notification);
         })));
     }
-    let response = server.handle_message(message);
-    shared.checkin(server);
+    let response = dispatch(shared, &session, &ba_name, &mut server, message);
+    ba.checkin(server);
 
     let mut sse = sse.lock().unwrap();
     if sse.opened {
@@ -482,6 +848,142 @@ fn handle_post(
         None => respond(writer, 202, extra, None, b"", true)?,
     }
     Ok(true)
+}
+
+/// Hand a message to the MCP server, answering [`SESSION_TOOL`] here and adding
+/// the session binding to initialize and tools/list. Batch elements are
+/// handled one by one so each gets the same treatment.
+fn dispatch(
+    shared: &Shared,
+    mcp_session: &str,
+    ba_name: &str,
+    server: &mut McpServer,
+    message: Value,
+) -> Option<Value> {
+    match message {
+        Value::Array(items) if !items.is_empty() => {
+            let responses: Vec<Value> = items
+                .into_iter()
+                .filter_map(|item| dispatch_one(shared, mcp_session, ba_name, server, item))
+                .collect();
+            (!responses.is_empty()).then_some(Value::Array(responses))
+        }
+        other => dispatch_one(shared, mcp_session, ba_name, server, other),
+    }
+}
+
+fn dispatch_one(
+    shared: &Shared,
+    mcp_session: &str,
+    ba_name: &str,
+    server: &mut McpServer,
+    message: Value,
+) -> Option<Value> {
+    let method = message
+        .get("method")
+        .and_then(Value::as_str)
+        .unwrap_or_default()
+        .to_string();
+    if method == "tools/call"
+        && message.pointer("/params/name").and_then(Value::as_str) == Some(SESSION_TOOL)
+        && let Some(id) = message.get("id").filter(|id| valid_request_id(id))
+    {
+        let arguments = message
+            .pointer("/params/arguments")
+            .cloned()
+            .unwrap_or(Value::Null);
+        return Some(result_response(
+            id.clone(),
+            shared.use_session(mcp_session, &arguments),
+        ));
+    }
+    let mut response = server.handle_message(message)?;
+    if let Some(result) = response.get_mut("result").and_then(Value::as_object_mut) {
+        match method.as_str() {
+            "tools/list" => {
+                if let Some(tools) = result.get_mut("tools").and_then(Value::as_array_mut) {
+                    tools.push(session_tool_definition());
+                }
+            }
+            "initialize" => {
+                result.insert(
+                    "_meta".to_string(),
+                    json!({"blender-agent/session": ba_name}),
+                );
+                if let Some(Value::String(instructions)) = result.get_mut("instructions") {
+                    instructions.push_str(&format!(
+                        " This MCP session drives blender-agent session '{ba_name}' (session_ping reports it as session_id); {SESSION_TOOL} {{\"name\": \"<session>\"}} switches it, and MCP sessions using the same name share one scene."
+                    ));
+                }
+            }
+            _ => {}
+        }
+    }
+    Some(response)
+}
+
+fn session_tool_definition() -> Value {
+    json!({
+        "name": SESSION_TOOL,
+        "title": "ba session use",
+        "description": "Show or switch the blender-agent session (the Blender scene and daemon) this MCP connection drives. Without name it returns the current session; with name every later tool call of this connection goes to that session, started on first use. Connections that use the same name share its scene; a session no connection uses any more is stopped.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {"name": {"type": "string", "description": "Session name: 1-64 of [A-Za-z0-9._-], starting alphanumeric"}}
+        },
+        "outputSchema": {
+            "type": "object",
+            "properties": {"session": {"type": "string"}, "previous": {"type": "string"}},
+            "required": ["session"]
+        },
+        "annotations": {"readOnlyHint": false, "openWorldHint": false}
+    })
+}
+
+/// Same shape as every other tool result (crate::result).
+fn tool_text(value: &Value) -> Value {
+    json!({"content": [{"type": "text", "text": value.to_string()}], "structuredContent": value, "isError": false})
+}
+
+fn tool_error(error: &ClientError) -> Value {
+    tool_error_result(error, None)
+}
+
+/// Session names as ba-supervisor accepts them.
+fn check_session_name(name: &str) -> Result<(), ClientError> {
+    ba_supervisor::validate_session_id(name).map_err(|_| {
+        ClientError::new("VALIDATION_ERROR", format!("invalid session name '{name}'")).with_hint(
+            "Session names are 1-64 characters of [A-Za-z0-9._-], starting with a letter or digit.",
+        )
+    })
+}
+
+/// `<prefix>-<client>-<6 hex>`: the initialize clientInfo.name reduced to
+/// session-name characters and 20 bytes, so 'ba daemon list' shows whose is whose.
+fn per_client_name(prefix: &str, client: Option<&str>) -> io::Result<String> {
+    let mut client: String = client
+        .unwrap_or_default()
+        .chars()
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || "._".contains(c) {
+                c.to_ascii_lowercase()
+            } else {
+                '-'
+            }
+        })
+        .collect();
+    while client.contains("--") {
+        client = client.replace("--", "-");
+    }
+    let client: String = client.trim_matches('-').chars().take(20).collect();
+    let client = client.trim_end_matches('-');
+    let prefix: String = prefix.chars().take(32).collect();
+    let suffix = random_hex(3)?;
+    Ok(if client.is_empty() {
+        format!("{prefix}-{suffix}")
+    } else {
+        format!("{prefix}-{client}-{suffix}")
+    })
 }
 
 /// Switches a POST response to a chunked text/event-stream on the first
@@ -1067,6 +1569,24 @@ mod tests {
             read_chunked(&mut Cursor::new(big)),
             Err(HttpError::Status(413, _))
         ));
+    }
+
+    #[test]
+    fn per_client_names_are_readable_valid_session_names() {
+        let name =
+            per_client_name("mcp", Some("OpenCode / Agent #7 (very long client name)")).unwrap();
+        assert!(name.starts_with("mcp-opencode-agent-7-ver-"), "{name}");
+        assert!(check_session_name(&name).is_ok(), "{name}");
+        let bare = per_client_name("mcp", Some("///")).unwrap();
+        assert_eq!(bare.len(), "mcp-".len() + 6, "{bare}");
+        let long = per_client_name(&"p".repeat(64), Some(&"c".repeat(64))).unwrap();
+        assert!(check_session_name(&long).is_ok(), "{long}");
+        assert_ne!(
+            per_client_name("mcp", None).unwrap(),
+            per_client_name("mcp", None).unwrap()
+        );
+        assert!(check_session_name("-x").is_err());
+        assert!(check_session_name("a b").is_err());
     }
 
     #[test]

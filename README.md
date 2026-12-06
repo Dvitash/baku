@@ -237,40 +237,95 @@ Like the CLI, `ba mcp` auto-starts its session daemon with the GPU when its envi
 sets `BLENDER_AGENT_GPU=1` (add `"env": {"BLENDER_AGENT_GPU": "1"}` above); EEVEE and
 Cycles GPU renders need it.
 
-#### MCP over HTTP (agent on another machine)
+#### MCP over HTTP (agents on another machine)
 
 `ba mcp --listen ADDR` serves the same tools over MCP Streamable HTTP at
-`http://ADDR/mcp` instead of stdio. Run it on the render machine and point a remote
-MCP client at it:
+`http://ADDR/mcp` instead of stdio. Run one long-lived server on the render machine
+and point every agent's MCP client at it. Recommended for several agents:
 
 ```bash
-ba mcp --listen 127.0.0.1:8765 --session agent --token-file ~/.config/blender-agent/mcp-http.token
-# stdout: {"url":"http://127.0.0.1:8765/mcp","session":"agent","token_file":"...","token_source":"file"}
+ba mcp --listen 127.0.0.1:8765 --session-per-client \
+  --token-file ~/.config/blender-agent/mcp-http.token
+# stdout: {"url":"http://127.0.0.1:8765/mcp","session":"mcp","session_mode":"per-client",
+#          "max_sessions":4,"token_file":"...","token_source":"file"}
 ```
 
-- **Token (required).** Every request needs `Authorization: Bearer <token>`; anything
-  else gets 401 before the body is read. The token comes from `--token-file PATH` (read
-  it; when the file is missing a random 256-bit token is written there with mode 0600,
-  and a file readable by group or others is refused), else from
-  `BLENDER_AGENT_MCP_HTTP_TOKEN`, else a fresh token is written to
-  `<runtime dir>/mcp-http-<session>.token` (0600, removed on exit). The token itself
-  is never printed or accepted as a command-line value; the first stdout line names the
-  file. Use `--token-file` for a token that survives restarts.
-- **Loopback only by default.** A non-loopback `--listen` address needs
-  `--allow-remote` and prints a warning: the transport is plain HTTP and the token
-  grants full control of Blender, `python.exec` included. Prefer an SSH tunnel from the
-  agent's machine: `ssh -N -L 8765:127.0.0.1:8765 render-box`, then use
-  `http://127.0.0.1:8765/mcp` there. Browser requests with a non-loopback `Origin` are
-  refused.
-- **One blender-agent session per server.** Every MCP session (one per `initialize`,
-  `Mcp-Session-Id`) drives the session named by `--session`, attached or auto-started
-  on the first tool call exactly as with stdio; SIGINT/SIGTERM shut the server down and
-  stop a daemon it auto-started. Requests run concurrently. A `tools/call` that carries
-  `_meta.progressToken` and streams progress (`job_wait` with `stream_progress: true`)
-  is answered as `text/event-stream` with `notifications/progress` before the result.
-- Limits: 8 MiB request body (413), 16 KiB request head, 32 connections, 120 s idle.
+**Which scene an agent drives.** Each MCP session (one per `initialize`, identified by
+`Mcp-Session-Id`) is bound to one blender-agent session:
 
-OpenCode (`opencode.json`):
+- `X-Blender-Agent-Session: NAME` on `initialize` binds it to session NAME for its
+  lifetime (1-64 characters of `[A-Za-z0-9._-]`, starting with a letter or digit;
+  anything else is a 400). The header is read only on `initialize`.
+- Otherwise `--session-per-client` gives it a session of its own, named
+  `<prefix>-<client>-<6 hex>`: the prefix is `--session` if given, else `mcp`; the
+  client part is the initialize `clientInfo.name`, lower-cased, reduced to session-name
+  characters and cut to 20 (OpenCode shows up as `mcp-opencode-1a2b3c` in
+  `ba daemon list`).
+- Without `--session-per-client` every MCP session uses the fixed `--session NAME`
+  (default `default`), as before: all agents share one scene.
+- The `ba_session_use` tool (answered by the server, listed only over HTTP) shows the
+  binding with `{}` and switches it with `{"name": "NAME"}` for that MCP session only.
+  This is how an agent shares a scene across its own connections or with another agent
+  when its client's headers are fixed per server config: both call
+  `ba_session_use {"name": "shot-12"}`. The initialize result reports the binding in
+  `_meta["blender-agent/session"]` and in `instructions`, and `session_ping` returns
+  it as `session_id`.
+
+**Lifetime.** A session's daemon is attached, or auto-started, on its first tool call.
+A session that no MCP session uses any more (DELETE of the MCP session, a switch away,
+or eviction of the oldest of 1024 MCP sessions) is stopped: a daemon the server started
+gets `session.shutdown` and its record is removed; a daemon it only attached keeps
+running. A session without tool calls for the config's `idle_shutdown_secs` (default
+600; `BLENDER_AGENT_IDLE_SHUTDOWN_SECS`, 0 disables) is stopped the same way and starts
+again, with a fresh scene, on its next call; snapshot work you want to keep. The fixed
+`--session` session is never stopped by the server before it exits. SIGINT/SIGTERM shut
+the server down and stop every daemon it started.
+
+**Limits.** At most `--max-sessions N` (default 4) sessions have a running daemon at
+once; a tool call that would start another fails with `SESSION_LIMIT` (and a hint)
+until one stops. Each daemon is a full Blender, so size N to the machine's RAM/VRAM.
+Requests run concurrently; 8 MiB request body (413), 16 KiB request head, 32
+connections, 120 s idle connection timeout.
+
+**GPU and config.** Daemons the server starts take their launch settings from the
+server's environment, exactly like stdio `ba mcp` and the CLI: start the server with
+`BLENDER_AGENT_GPU=1` for GPU renders, `BLENDER_AGENT_CONFIG` for another config file.
+`BLENDER_AGENT_SOCKET` points every session at that one daemon, so leave it unset here.
+
+**Token (required).** Every request needs `Authorization: Bearer <token>`; anything else
+gets 401 before the body is read. The token comes from `--token-file PATH` (read; when
+the file is missing a random 256-bit token is written there with mode 0600; a file
+readable by group or others is refused), else `BLENDER_AGENT_MCP_HTTP_TOKEN`, else a
+fresh token in `<runtime dir>/mcp-http-<session>.token` (0600, removed on exit). The
+token is never printed or taken as a command-line value. Use `--token-file` so it
+survives restarts.
+
+**Network.** The server binds loopback; a non-loopback `--listen` needs
+`--allow-remote` and prints a warning, since the transport is plain HTTP and the token
+grants full control of Blender, `python.exec` included. To reach it from the agents'
+machine, forward that loopback port with your tooling (a port-forwarding agent harness,
+or for example `ssh -N -L 8765:127.0.0.1:8765 render-box`) and use
+`http://127.0.0.1:8765/mcp` there. Browser requests with a non-loopback `Origin` are
+refused.
+
+systemd user unit (`~/.config/systemd/user/ba-mcp.service`, then
+`systemctl --user daemon-reload && systemctl --user enable --now ba-mcp`):
+
+```ini
+[Unit]
+Description=blender-agent MCP over HTTP
+
+[Service]
+ExecStart=%h/blender-agent/target/release/ba mcp --listen 127.0.0.1:8765 --session-per-client --token-file %h/.config/blender-agent/mcp-http.token
+Environment=BLENDER_AGENT_GPU=1
+Restart=on-failure
+
+[Install]
+WantedBy=default.target
+```
+
+OpenCode (`opencode.json`; `{file:...}` reads the token file, so no token is written
+into the config; `~/...` and absolute paths both work):
 
 ```json
 {
@@ -278,11 +333,15 @@ OpenCode (`opencode.json`):
     "ba": {
       "type": "remote",
       "url": "http://127.0.0.1:8765/mcp",
-      "headers": {"Authorization": "Bearer <contents of the token file>"}
+      "headers": {"Authorization": "Bearer {file:~/.config/blender-agent/mcp-http.token}"}
     }
   }
 }
 ```
+
+The token file must be readable where OpenCode runs: copy it to that machine (mode 0600)
+when the agents run elsewhere. Add `"X-Blender-Agent-Session": "NAME"` to `headers` to
+pin every connection of that config to one named session.
 
 Preview and contact-sheet tools return inline PNG `ImageContent` when the command's
 result includes a path. Tool schemas are a compact projection of the specs (about 20k
