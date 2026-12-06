@@ -159,7 +159,7 @@ pub fn specs() -> Vec<CommandSpec> {
             name: "session.save".into(),
             category: "session".into(),
             summary: "Write the current scene to a .blend file on disk.".into(),
-            description: "Saves the live scene to a .blend file, creating parent directories when needed. copy=true writes the file without changing the active filepath; copy=false (default) makes path the active file and clears the dirty flag. Optional compression trades CPU for a smaller file.".into(),
+            description: "Saves the live scene to a .blend file, creating parent directories when needed. copy=true writes the file without changing the active filepath; copy=false (default) makes path the active file and clears the dirty flag. Datablocks with zero users (for example a material no object uses) are written too, so session.open restores exactly the saved scene; they load back with zero users. Optional compression trades CPU for a smaller file.".into(),
             when_to_use: "Use for durable hand-off to another tool or person. Use snapshot.save for fast ~3-6 ms RAM-backed checkpoints that power undo and branching; use asset.export for glTF/USD/FBX exchange formats.".into(),
             side_effects: "Writes or overwrites the target file. copy=false also changes the session filepath and clears dirty.".into(),
             cost_hint: "~5-30 ms depending on scene size and compression.".into(),
