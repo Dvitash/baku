@@ -55,11 +55,14 @@ Two layers (tear's PRINCIPLES.md):
 ### P-CLI argument parsing (`ba-cli`)
 - **P-CLI-1** Global flags give the same parse at any position in argv.
 - **P-CLI-2** The same params as `--json`, `--params`, `@file`, stdin and typed `--flag value`
-  pairs produce the same request params.
+  pairs produce the same request params. Mixing them merges: the whole-object source is the base,
+  typed flags override it per key, other keys are kept (never the source beating a flag, never a
+  dropped key).
 - **P-CLI-3** Typed flag coercion agrees with a reference coercer derived from each command's
   schema (integers, numbers, booleans, enums, arrays, objects).
-- **P-CLI-4** Conflicts (two param sources, unknown flag, missing value, bad JSON) are structured
-  errors with code, exit status and hint; parsing never panics on arbitrary argv.
+- **P-CLI-4** Bad input (unknown flag, missing value, bad JSON, wrong type, out of range) is a
+  structured error with code, exit status and a fix hint saying what was wrong and how to fix it
+  (the flag, the expected type/enum/range); parsing never panics on arbitrary argv.
 
 ### P-DIFF snapshot diff algebra (`ba-commands::diff`)
 - **P-DIFF-1** `diff(a, a)` reports nothing added, removed or modified.
@@ -88,8 +91,8 @@ Two layers (tear's PRINCIPLES.md):
 - **P-JOB-1** `take_next` order is priority descending, FIFO within a priority, for any
   interleaving of submits and takes.
 - **P-JOB-2** Cancel: a queued job becomes terminal `cancelled` and is never taken; a running job
-  gets its cancel flag; cancelling a terminal or unknown job is a structured error and changes
-  nothing.
+  gets its cancel flag; cancelling a terminal job succeeds and leaves it untouched
+  (`cancelled: false`, as COMMANDS.md documents); an unknown id is a structured `NOT_FOUND`.
 - **P-JOB-3** States move only along queued→running→{done, failed, cancelled} and
   queued→cancelled; terminal states are sticky; `pending()`/`running()` agree with the records.
 - **P-JOB-4** Retention keeps at most the cap of finished jobs, oldest finished dropped first,
