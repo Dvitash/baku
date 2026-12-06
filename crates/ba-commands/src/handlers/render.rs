@@ -55,6 +55,19 @@ const MAX_CONTACT_PIXELS: u64 = 64_000_000;
 const MAX_CONTACT_FRAMES: usize = 512;
 const MAX_SEQUENCE_FRAMES: usize = 100_000;
 
+// Blender's own RNA ranges, so ba never refuses a value Blender accepts.
+/// RenderSettings.resolution_x / resolution_y.
+const RES_MIN: i32 = 4;
+const RES_MAX: i32 = 65536;
+/// RenderSettings.resolution_percentage.
+const PERCENTAGE_MAX: i32 = 32767;
+/// RenderSettings.fps.
+const FPS_MAX: i32 = 32767;
+/// Blender's MAXFRAME (scene frame_start / frame_end / frame_step).
+const MAX_FRAME: i32 = 1_048_574;
+/// Cycles' sample limit (1 << 24); EEVEE accepts at least as many.
+const SAMPLES_MAX: i32 = 16_777_216;
+
 const ALLOWED_ENGINES: &[&str] = &["BLENDER_EEVEE", "BLENDER_WORKBENCH", "CYCLES"];
 const ALLOWED_FORMATS: &[&str] = &[
     "PNG",
@@ -280,6 +293,34 @@ static LAST_CYCLES_DEVICE: Mutex<Option<String>> = Mutex::new(None);
 
 pub(crate) fn last_cycles_device() -> Option<String> {
     LAST_CYCLES_DEVICE.lock().ok()?.clone()
+}
+
+/// Activate a Cycles device and return the backend that was activated with the shim's device
+/// report. `AUTO` tries [`ba_protocol::CYCLES_AUTO_ORDER`] (GPU backends first) and settles on
+/// the first one with a usable device; a GPU-free engine resolves AUTO to CPU without probing.
+pub(crate) fn activate_cycles_device(
+    eng: &BlenderEngine,
+    device: &str,
+) -> Result<(String, String), ShimError> {
+    let upper = device.to_uppercase();
+    let candidates: Vec<&str> = match upper.as_str() {
+        "AUTO" if eng.gpu_enabled() => ba_protocol::CYCLES_AUTO_ORDER.to_vec(),
+        "AUTO" => vec!["CPU"],
+        other => vec![other],
+    };
+    let mut last_err = None;
+    for candidate in candidates {
+        match eng.cycles_set_device(candidate) {
+            Ok(raw) => {
+                if let Ok(mut last) = LAST_CYCLES_DEVICE.lock() {
+                    *last = Some(candidate.to_string());
+                }
+                return Ok((candidate.to_string(), raw));
+            }
+            Err(e) => last_err = Some(e),
+        }
+    }
+    Err(last_err.expect("at least one Cycles device candidate"))
 }
 
 /// Engines that already rendered once in this daemon process.
@@ -1840,13 +1881,16 @@ pub fn handle_configure(
     let requested_device = get_str(params, "cycles_device")?;
     if let Some(device) = requested_device {
         let upper = device.to_uppercase();
-        if !["CPU", "CUDA", "OPTIX", "HIP", "METAL", "ONEAPI"].contains(&upper.as_str()) {
+        if !ba_protocol::CYCLES_DEVICES.contains(&upper.as_str()) {
             return Err(invalid(
                 format!("Unknown Cycles device '{}'", device),
-                "Use CPU, CUDA or OPTIX (OptiX/CUDA need an NVIDIA GPU with the Cycles add-on).",
+                format!(
+                    "Use one of: {}. AUTO picks the first available GPU backend, else CPU.",
+                    ba_protocol::CYCLES_DEVICES.join(", ")
+                ),
             ));
         }
-        if upper != "CPU" && !eng.gpu_enabled() {
+        if !matches!(upper.as_str(), "CPU" | "AUTO") && !eng.gpu_enabled() {
             return Err(CommandError::new(
                 ErrorCode::InvalidState,
                 format!(
@@ -1892,18 +1936,16 @@ pub fn handle_configure(
     };
     if let Some(device) = device {
         let upper = device.to_uppercase();
-        match eng.cycles_set_device(&upper) {
-            Ok(raw) => {
-                if let Ok(mut last) = LAST_CYCLES_DEVICE.lock() {
-                    *last = Some(upper.clone());
-                }
+        match activate_cycles_device(eng, &upper) {
+            Ok((_, raw)) => {
                 cycles_info = Some(serde_json::from_str(&raw).unwrap_or_else(|_| json!(raw)));
             }
             Err(e) if requested_device.is_some() => {
                 return Err(err_hint(
                     e,
-                    "Pick CPU for machines without a supported GPU, or install the Cycles \
-                     add-on and a matching GPU driver for OPTIX/CUDA.",
+                    "Pick CPU (or AUTO) on machines without a supported GPU, or install the GPU \
+                     driver the backend needs (OPTIX/CUDA: NVIDIA, HIP: AMD, METAL: Apple, \
+                     ONEAPI: Intel).",
                 ));
             }
             Err(e) => warnings.push(format!(
@@ -1914,22 +1956,22 @@ pub fn handle_configure(
     }
 
     if let Some(width) = get_i32(params, "width")? {
-        check_range("width", width, 16, 16384)?;
+        check_range("width", width, RES_MIN, RES_MAX)?;
         eng.rna_set_i32("scene.render.resolution_x", width)
-            .map_err(|e| err_hint(e, "Resolution width must be between 16 and 16384 pixels."))?;
+            .map_err(|e| err_hint(e, "Resolution width must be between 4 and 65536 pixels."))?;
     }
     if let Some(height) = get_i32(params, "height")? {
-        check_range("height", height, 16, 16384)?;
+        check_range("height", height, RES_MIN, RES_MAX)?;
         eng.rna_set_i32("scene.render.resolution_y", height)
-            .map_err(|e| err_hint(e, "Resolution height must be between 16 and 16384 pixels."))?;
+            .map_err(|e| err_hint(e, "Resolution height must be between 4 and 65536 pixels."))?;
     }
     if let Some(percentage) = get_i32(params, "percentage")? {
-        check_range("percentage", percentage, 1, 200)?;
+        check_range("percentage", percentage, 1, PERCENTAGE_MAX)?;
         eng.rna_set_i32("scene.render.resolution_percentage", percentage)
-            .map_err(|e| err_hint(e, "Resolution percentage must be between 1 and 200."))?;
+            .map_err(|e| err_hint(e, "Resolution percentage must be between 1 and 32767."))?;
     }
     if let Some(samples) = get_i32(params, "samples")? {
-        check_range("samples", samples, 1, 4096)?;
+        check_range("samples", samples, 1, SAMPLES_MAX)?;
         if let Err(e) = eng.rna_set_i32("scene.eevee.taa_render_samples", samples) {
             warnings.push(format!("Could not set EEVEE samples: {}", e));
         }
@@ -1938,24 +1980,24 @@ pub fn handle_configure(
         }
     }
     if let Some(fps) = get_i32(params, "fps")? {
-        check_range("fps", fps, 1, 240)?;
+        check_range("fps", fps, 1, FPS_MAX)?;
         eng.rna_set_i32("scene.render.fps", fps)
             .map_err(|e| err_hint(e, "FPS must be between 1 and 240."))?;
         eng.rna_set_f64("scene.render.fps_base", 1.0)
             .map_err(|e| err_hint(e, "Could not reset the fps base."))?;
     }
     if let Some(v) = get_i32(params, "frame_start")? {
-        check_range("frame_start", v, -10000, 100000)?;
+        check_range("frame_start", v, -MAX_FRAME, MAX_FRAME)?;
         eng.rna_set_i32("scene.frame_start", v)
-            .map_err(|e| err_hint(e, "Frame numbers must be between -10000 and 100000."))?;
+            .map_err(|e| err_hint(e, "Frame numbers must be between -1048574 and 1048574."))?;
     }
     if let Some(v) = get_i32(params, "frame_end")? {
-        check_range("frame_end", v, -10000, 100000)?;
+        check_range("frame_end", v, -MAX_FRAME, MAX_FRAME)?;
         eng.rna_set_i32("scene.frame_end", v)
-            .map_err(|e| err_hint(e, "Frame numbers must be between -10000 and 100000."))?;
+            .map_err(|e| err_hint(e, "Frame numbers must be between -1048574 and 1048574."))?;
     }
     if let Some(v) = get_i32(params, "frame_step")? {
-        check_range("frame_step", v, 1, 1000)?;
+        check_range("frame_step", v, 1, MAX_FRAME)?;
         eng.rna_set_i32("scene.frame_step", v)
             .map_err(|e| err_hint(e, "Frame step must be between 1 and 1000."))?;
     }
@@ -2054,14 +2096,14 @@ pub fn handle_preview(ctx: &mut CommandContext<'_>, params: &Value) -> Result<Va
     let (engine, simplify) = mode_engine(mode, simplify_override)?;
 
     let frame = get_i32(params, "frame")?.unwrap_or_else(|| current_frame(eng));
-    let width = check_range("width", get_i32(params, "width")?.unwrap_or(320), 16, 16384)?;
+    let width = check_range("width", get_i32(params, "width")?.unwrap_or(320), RES_MIN, RES_MAX)?;
     let height = check_range(
         "height",
         get_i32(params, "height")?.unwrap_or(180),
-        16,
-        16384,
+        RES_MIN,
+        RES_MAX,
     )?;
-    let samples = check_range("samples", get_i32(params, "samples")?.unwrap_or(4), 1, 4096)?;
+    let samples = check_range("samples", get_i32(params, "samples")?.unwrap_or(4), 1, SAMPLES_MAX)?;
 
     let out = resolve_output(
         get_out_param(params)?,
@@ -2149,7 +2191,7 @@ pub fn handle_frame(ctx: &mut CommandContext<'_>, params: &Value) -> Result<Valu
     check_range("simplify_subdiv", simplify, -1, 12)?;
     let samples = get_i32(params, "samples")?.unwrap_or(0);
     if samples != 0 {
-        check_range("samples", samples, 1, 4096)?;
+        check_range("samples", samples, 1, SAMPLES_MAX)?;
     }
 
     let scene_w = rna_i32(eng, "scene.render.resolution_x").unwrap_or(1920);
@@ -2157,12 +2199,12 @@ pub fn handle_frame(ctx: &mut CommandContext<'_>, params: &Value) -> Result<Valu
     let scene_pct = rna_i32(eng, "scene.render.resolution_percentage").unwrap_or(100);
     let width = get_i32(params, "width")?.unwrap_or(scene_w);
     let height = get_i32(params, "height")?.unwrap_or(scene_h);
-    check_range("width", width, 16, 16384)?;
-    check_range("height", height, 16, 16384)?;
+    check_range("width", width, RES_MIN, RES_MAX)?;
+    check_range("height", height, RES_MIN, RES_MAX)?;
     let override_size = params.get("width").is_some() || params.get("height").is_some();
     let percentage =
         get_i32(params, "percentage")?.unwrap_or(if override_size { 100 } else { scene_pct });
-    check_range("percentage", percentage, 1, 200)?;
+    check_range("percentage", percentage, 1, PERCENTAGE_MAX)?;
 
     let format = get_str(params, "file_format")?
         .map(str::to_string)
@@ -2802,8 +2844,8 @@ pub fn handle_sequence(
     let scene_end = rna_i32(eng, "scene.frame_end").unwrap_or(250);
     let frame_start = get_i32(params, "frame_start")?.unwrap_or(scene_start);
     let frame_end = get_i32(params, "frame_end")?.unwrap_or(scene_end);
-    check_range("frame_start", frame_start, -10000, 100000)?;
-    check_range("frame_end", frame_end, -10000, 100000)?;
+    check_range("frame_start", frame_start, -MAX_FRAME, MAX_FRAME)?;
+    check_range("frame_end", frame_end, -MAX_FRAME, MAX_FRAME)?;
     if frame_end < frame_start {
         return Err(invalid(
             format!(
@@ -2813,7 +2855,7 @@ pub fn handle_sequence(
             "Swap the range bounds or leave them unset to use the scene range.",
         ));
     }
-    let step = check_range("step", get_i32(params, "step")?.unwrap_or(1), 1, 1000)?;
+    let step = check_range("step", get_i32(params, "step")?.unwrap_or(1), 1, MAX_FRAME)?;
     let count = ((frame_end - frame_start) / step + 1) as usize;
     if count == 0 {
         return Err(invalid(
@@ -2859,7 +2901,7 @@ pub fn handle_sequence(
     )? as usize;
     // Default: the live pool size (pool.scale), 1 without a pool.
     let workers = match get_i32(params, "workers")? {
-        Some(w) => check_range("workers", w, 1, 16)? as usize,
+        Some(w) => check_range("workers", w, 1, 64)? as usize,
         None => super::pool::pool_size().clamp(1, 16),
     };
     let mut warnings = Vec::new();
@@ -2869,16 +2911,16 @@ pub fn handle_sequence(
     let percentage = get_i32(params, "percentage")?.unwrap_or(0);
     let samples = get_i32(params, "samples")?.unwrap_or(0);
     if width != 0 {
-        check_range("width", width, 16, 16384)?;
+        check_range("width", width, RES_MIN, RES_MAX)?;
     }
     if height != 0 {
-        check_range("height", height, 16, 16384)?;
+        check_range("height", height, RES_MIN, RES_MAX)?;
     }
     if percentage != 0 {
-        check_range("percentage", percentage, 1, 200)?;
+        check_range("percentage", percentage, 1, PERCENTAGE_MAX)?;
     }
     if samples != 0 {
-        check_range("samples", samples, 1, 4096)?;
+        check_range("samples", samples, 1, SAMPLES_MAX)?;
     }
     // Sequences use the scene's own engine/samples unless an override is supplied.
     let (engine, simplify) = choose_engine(params, None)?;
@@ -3052,7 +3094,7 @@ pub fn handle_sequence(
                     get_i32(params, "fps")?
                         .unwrap_or_else(|| rna_i32(eng, "scene.render.fps").unwrap_or(24)),
                     1,
-                    240,
+                    FPS_MAX,
                 )?;
                 encode_mp4(&out_dir, &frames, fps, &video)?;
                 json!(video.to_string_lossy())

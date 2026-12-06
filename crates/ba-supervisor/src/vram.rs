@@ -2,16 +2,56 @@
 //!
 //! Before a session spawns more GPU workers it compares the card's free VRAM with a
 //! per-worker estimate and starts only as many as fit, so a shared card never runs out
-//! of memory because of the pool. Readings come from `nvidia-smi` (NVML is not linked);
-//! without it (no NVIDIA driver) the guard reports that it could not measure.
+//! of memory because of the pool.
+//!
+//! Readings go through a [`GpuMemoryBackend`]. The only backend today is `nvidia-smi`
+//! (selected when an NVIDIA driver is installed; NVML is not linked, so there is no hard
+//! dependency). On every other machine (AMD, Intel, Apple) the backend is `None`: readings are
+//! unknown and the pool says so instead of guessing. A new backend needs card memory
+//! (total/used/free) and, for the per-worker estimate, per-process usage.
 
 use std::collections::HashMap;
 use std::process::Command;
+use std::sync::OnceLock;
+
+/// Environment override for the GPU memory backend: `nvidia-smi` or `none`.
+pub const ENV_GPU_MEMORY_PROBE: &str = "BLENDER_AGENT_GPU_MEMORY_PROBE";
+
+/// Where GPU memory readings come from.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum GpuMemoryBackend {
+    /// `nvidia-smi` (NVIDIA driver present): card memory and per-process usage.
+    NvidiaSmi,
+    /// No supported probe on this machine: every reading is unknown.
+    None,
+}
+
+impl GpuMemoryBackend {
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::NvidiaSmi => "nvidia-smi",
+            Self::None => "none",
+        }
+    }
+}
+
+/// The backend for this machine, chosen once per process.
+pub fn backend() -> GpuMemoryBackend {
+    static BACKEND: OnceLock<GpuMemoryBackend> = OnceLock::new();
+    *BACKEND.get_or_init(|| {
+        match std::env::var(ENV_GPU_MEMORY_PROBE).ok().as_deref().map(str::trim) {
+            Some("nvidia-smi") => GpuMemoryBackend::NvidiaSmi,
+            Some("none") => GpuMemoryBackend::None,
+            _ if ba_protocol::platform::nvidia_driver_present() => GpuMemoryBackend::NvidiaSmi,
+            _ => GpuMemoryBackend::None,
+        }
+    })
+}
 
 /// VRAM kept free on top of the workers' estimate (other processes, render spikes).
 pub const VRAM_HEADROOM_MIB: u64 = 1024;
 
-/// Smallest per-worker estimate: a Blender process with a Vulkan context and a scene.
+/// Smallest per-worker estimate: a Blender process with a GPU context and a scene.
 pub const MIN_WORKER_VRAM_MIB: u64 = 512;
 
 /// Whole-card memory of the first GPU, in MiB.
@@ -30,12 +70,15 @@ fn nvidia_smi(args: &[&str]) -> Option<String> {
         .then(|| String::from_utf8_lossy(&output.stdout).into_owned())
 }
 
-/// Memory of the first GPU, or None without nvidia-smi.
+/// Memory of the first GPU, or None when the [`backend`] cannot measure it.
 pub fn query_gpu_memory() -> Option<GpuMemory> {
-    parse_gpu_memory(&nvidia_smi(&[
-        "--query-gpu=memory.total,memory.used,memory.free",
-        "--format=csv,noheader,nounits",
-    ])?)
+    match backend() {
+        GpuMemoryBackend::NvidiaSmi => parse_gpu_memory(&nvidia_smi(&[
+            "--query-gpu=memory.total,memory.used,memory.free",
+            "--format=csv,noheader,nounits",
+        ])?),
+        GpuMemoryBackend::None => None,
+    }
 }
 
 /// Parse `nvidia-smi --query-gpu=memory.total,memory.used,memory.free
@@ -50,11 +93,17 @@ pub fn parse_gpu_memory(text: &str) -> Option<GpuMemory> {
     })
 }
 
-/// VRAM in MiB per process (graphics and compute) on every GPU, or None without
-/// nvidia-smi. `--query-compute-apps` misses Vulkan (graphics) processes such as
-/// EEVEE/Workbench renders, so this reads the PIDS section of `nvidia-smi -q`.
+/// VRAM in MiB per process (graphics and compute) on every GPU, or None when the
+/// [`backend`] cannot measure it. With nvidia-smi, `--query-compute-apps` misses graphics
+/// processes such as EEVEE/Workbench renders, so this reads the PIDS section of
+/// `nvidia-smi -q`.
 pub fn process_vram_mib() -> Option<HashMap<u32, u64>> {
-    Some(parse_process_vram(&nvidia_smi(&["-q", "-d", "PIDS"])?))
+    match backend() {
+        GpuMemoryBackend::NvidiaSmi => {
+            Some(parse_process_vram(&nvidia_smi(&["-q", "-d", "PIDS"])?))
+        }
+        GpuMemoryBackend::None => None,
+    }
 }
 
 /// Parse the Processes section of `nvidia-smi -q -d PIDS`, summing a pid over GPUs.

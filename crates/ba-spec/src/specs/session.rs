@@ -100,10 +100,10 @@ pub fn specs() -> Vec<CommandSpec> {
             params_schema: json!({
                 "type": "object",
                 "properties": {
-                    "width": {"type": "integer", "minimum": 16, "maximum": 16384, "default": 1920, "description": "Render width in pixels."},
-                    "height": {"type": "integer", "minimum": 16, "maximum": 16384, "default": 1080, "description": "Render height in pixels."},
-                    "samples": {"type": "integer", "minimum": 1, "maximum": 4096, "default": 16, "description": "EEVEE render samples. 4 is enough for layout previews; 16-64 for production."},
-                    "fps": {"type": "integer", "minimum": 1, "maximum": 240, "default": 24, "description": "Scene frames per second."},
+                    "width": {"type": "integer", "minimum": 4, "maximum": 65536, "default": 1920, "description": "Render width in pixels."},
+                    "height": {"type": "integer", "minimum": 4, "maximum": 65536, "default": 1080, "description": "Render height in pixels."},
+                    "samples": {"type": "integer", "minimum": 1, "maximum": 16777216, "default": 16, "description": "EEVEE render samples (taa_render_samples)."},
+                    "fps": {"type": "integer", "minimum": 1, "maximum": 32767, "default": 24, "description": "Scene frames per second."},
                     "clear_snapshots": {"type": "boolean", "default": false, "description": "Also delete all RAM-backed snapshots and branches for this session."}
                 },
                 "additionalProperties": false

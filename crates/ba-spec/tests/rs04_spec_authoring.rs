@@ -252,7 +252,7 @@ fn missing_required_and_unknown_params_are_rejected() {
         ("material.create", serde_json::json!({})),
         ("material.assign", serde_json::json!({"material": "Clay"})),
         ("nodegraph.inspect", serde_json::json!({})),
-        ("nodegraph.apply", serde_json::json!({"target": "ClayMat"})),
+        ("nodegraph.apply", serde_json::json!({"target": "SurfaceMat"})),
         ("modifier.add", serde_json::json!({"object": "Cube"})),
         ("modifier.apply", serde_json::json!({"name": "Bevel"})),
         ("geonodes.apply", serde_json::json!({})),
@@ -394,7 +394,7 @@ fn material_contracts_are_stable() {
     assert_eq!(p["roughness"]["minimum"], 0.0);
     assert_eq!(p["roughness"]["maximum"], 1.0);
     assert!(p["base_color"]["anyOf"].is_array());
-    assert!(p.contains_key("clay_preset"));
+    assert!(!p.contains_key("clay_preset"), "material.create has no look presets");
     assert!(p.contains_key("assign_to"));
     assert!(
         create.result_schema["required"]

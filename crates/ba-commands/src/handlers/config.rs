@@ -253,7 +253,7 @@ pub fn apply_update(cfg: &mut BaConfig, key: &str, value: &Value) -> Result<(), 
             cfg.cycles_device = as_choice(
                 key,
                 value,
-                &["CPU", "CUDA", "OPTIX", "HIP", "ONEAPI", "METAL"],
+                ba_protocol::CYCLES_DEVICES,
             )?
         }
         "pool_size" => cfg.pool_size = as_number(key, value, 0, 64)? as usize,
@@ -491,7 +491,7 @@ fn handle_set(ctx: &mut CommandContext<'_>, params: &Value) -> Result<Value, Com
     // GPU sessions (querying CUDA/OptiX devices would already open the GPU).
     let gpu_device_in_gpu_free = !ctx.engine.gpu_enabled() && next.cycles_device != "CPU";
     if apply_engine && !gpu_device_in_gpu_free && next.cycles_device != ctx.config.cycles_device {
-        ctx.engine.cycles_set_device(&next.cycles_device).map_err(|e| {
+        super::render::activate_cycles_device(ctx.engine, &next.cycles_device).map_err(|e| {
             CommandError::new(
                 ErrorCode::BlenderError,
                 format!(
@@ -499,7 +499,7 @@ fn handle_set(ctx: &mut CommandContext<'_>, params: &Value) -> Result<Value, Com
                     next.cycles_device, e.message
                 ),
             )
-            .with_hint("Use CPU when no CUDA/OptiX GPU is present, or pass apply_engine: false to store the preference without touching this session.")
+            .with_hint("Use AUTO or CPU when this machine has no GPU for that backend, or pass apply_engine: false to store the preference without touching this session.")
         })?;
     }
     *ctx.config = next;

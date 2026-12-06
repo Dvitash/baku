@@ -1,4 +1,4 @@
-//! Wire protocol, error codes, config, and Unix-socket framing for blender-agent.
+//! Wire protocol, error codes, config, framing, transport and platform paths for blender-agent.
 //!
 //! The crate intentionally has no Blender dependency: the fast CLI and the MCP
 //! server can speak this protocol without loading libblender_agent.so.
@@ -7,12 +7,14 @@ pub mod config;
 pub mod error;
 pub mod framing;
 pub mod messages;
+pub mod platform;
 pub mod shm;
+pub mod transport;
 
 mod wire;
 
 pub use config::{
-    BaConfig, ConfigError, DEFAULT_GL_SHADER_CACHE_SIZE, ENV_CONFIG_PATH, ENV_OVERRIDES,
+    BaConfig, CYCLES_AUTO_ORDER, CYCLES_DEVICES, ConfigError, DEFAULT_GL_SHADER_CACHE_SIZE, ENV_CONFIG_PATH, ENV_OVERRIDES,
 };
 pub use error::{CommandError, ErrorBody, ErrorCode};
 pub use framing::{

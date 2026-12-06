@@ -1,6 +1,6 @@
 //! Material shorthand handlers: material.create, material.assign, material.list.
 //!
-//! The clay-preset values, colour parsing (linear RGBA or sRGB hex), numeric
+//! Colour parsing (linear RGBA or sRGB hex), numeric
 //! range checks, target pre-validation and all error hints are pure Rust. The
 //! generated bpy adapter only performs the Principled-BSDF node edits that need
 //! Blender's node API.
@@ -22,12 +22,6 @@ use crate::{CommandContext, HandlerRegistry};
 use ba_protocol::{CommandError, ErrorCode};
 use serde_json::{Map, Value, json};
 
-// Warm, matte clay defaults (linear scene-referred RGBA) from Milestone-1.
-const CLAY_BASE_COLOR: [f64; 4] = [0.72, 0.58, 0.48, 1.0];
-const CLAY_ROUGHNESS: f64 = 0.65;
-const CLAY_SUBSURFACE_WEIGHT: f64 = 0.06;
-const CLAY_SUBSURFACE_SCALE: f64 = 0.05;
-const CLAY_BUMP_STRENGTH: f64 = 0.18;
 const BUMP_STRENGTH_DEFAULT: f64 = 0.2;
 
 fn numbered(params: &Value, key: &str) -> Result<Option<f64>, CommandError> {
@@ -170,7 +164,14 @@ pub fn handle_create(ctx: &mut CommandContext<'_>, params: &Value) -> Result<Val
         return Err(validation("params.name must be at most 255 bytes")
             .with_hint("Use a shorter material name."));
     }
-    let preset = super::nodegraph::param_bool(params, "clay_preset", false)?;
+    if params.get("clay_preset").is_some() {
+        return Err(validation("params.clay_preset was removed: material.create has no look presets")
+            .with_hint(
+                "Pass the values explicitly. The old preset was base_color [0.72, 0.58, 0.48, 1], \
+                 roughness 0.65, metallic 0, subsurface_weight 0.06, subsurface_scale 0.05, \
+                 emission_strength 0, bump_strength 0.18, noise_scale 9, noise_detail 3.",
+            ));
+    }
 
     let base_color = match params.get("base_color") {
         None => None,
@@ -206,34 +207,7 @@ pub fn handle_create(ctx: &mut CommandContext<'_>, params: &Value) -> Result<Val
     let mut ops = Map::new();
     if let Some(color) = base_color {
         ops.insert("base_color".into(), json!(color));
-    } else if preset {
-        ops.insert("base_color".into(), json!(CLAY_BASE_COLOR));
     }
-    let roughness = if preset {
-        roughness.or(Some(CLAY_ROUGHNESS))
-    } else {
-        roughness
-    };
-    let metallic = if preset {
-        metallic.or(Some(0.0))
-    } else {
-        metallic
-    };
-    let subsurface_weight = if preset {
-        subsurface_weight.or(Some(CLAY_SUBSURFACE_WEIGHT))
-    } else {
-        subsurface_weight
-    };
-    let subsurface_scale = if preset {
-        subsurface_scale.or(Some(CLAY_SUBSURFACE_SCALE))
-    } else {
-        subsurface_scale
-    };
-    let emission_strength = if preset {
-        emission_strength.or(Some(0.0))
-    } else {
-        emission_strength
-    };
     insert_opt(&mut ops, "roughness", roughness);
     insert_opt(&mut ops, "metallic", metallic);
     insert_opt(&mut ops, "ior", ior);
@@ -251,8 +225,6 @@ pub fn handle_create(ctx: &mut CommandContext<'_>, params: &Value) -> Result<Val
         || params.get("voronoi_scale").is_some();
     let strength = if let Some(v) = bump_strength {
         Some(v)
-    } else if preset {
-        Some(CLAY_BUMP_STRENGTH)
     } else if texture_requested {
         Some(BUMP_STRENGTH_DEFAULT)
     } else {
@@ -275,19 +247,23 @@ pub fn handle_create(ctx: &mut CommandContext<'_>, params: &Value) -> Result<Val
                 "strength": v,
                 "scale": voronoi_scale.or(noise_scale),
                 "detail": noise_detail,
-                "preset": preset,
+                "preset": false,
             })
         }
     };
 
     let payload = json!({
         "name": name,
-        "clay_preset": preset,
         "ops": ops,
         "bump": bump,
         "assign_to": assign_to,
     });
-    call_node_op(ctx.engine, "material_create", &payload)
+    let mut result = call_node_op(ctx.engine, "material_create", &payload)?;
+    // SHIM_TODO(material_create): the shim still echoes a legacy `clay_preset: false`; drop it.
+    if let Some(object) = result.as_object_mut() {
+        object.remove("clay_preset");
+    }
+    Ok(result)
 }
 
 pub fn handle_assign(ctx: &mut CommandContext<'_>, params: &Value) -> Result<Value, CommandError> {

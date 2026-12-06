@@ -579,7 +579,7 @@ impl VramPeaks {
         }
     }
 
-    /// Take a reading (nvidia-smi, ~15 ms) unless the last one is more recent than `every`.
+    /// Take a reading (~15 ms with nvidia-smi) unless the last one is more recent than `every`.
     fn sample(&mut self) {
         if self.last.is_some_and(|t| t.elapsed() < self.every) {
             return;
@@ -757,7 +757,10 @@ fn vram_guard(
             "code": "VRAM_UNKNOWN",
             "requested": target,
             "granted": target,
-            "message": "nvidia-smi is not available, so free VRAM was not checked before starting GPU workers.",
+            "message": format!(
+                "Free VRAM could not be measured (GPU memory probe: {}; only NVIDIA via nvidia-smi is supported), so it was not checked before starting GPU workers.",
+                vram::backend().name()
+            ),
         }));
         return Ok(target);
     };

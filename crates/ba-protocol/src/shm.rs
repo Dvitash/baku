@@ -1,4 +1,4 @@
-//! RAM-backed bulk mesh buffers under /dev/shm.
+//! RAM-backed bulk mesh buffers under the shared-memory scratch dir (`/dev/shm` on Linux).
 //!
 //! Blender's C ABI uploads meshes from flat f32 XYZ vertices plus flat i32 face
 //! indices paired with per-face vertex counts (the same shape as
@@ -23,7 +23,7 @@
 //! mismatched buffers before touching Blender.
 
 use std::io::Write;
-use std::os::unix::fs::OpenOptionsExt;
+use crate::platform::OwnerOnly;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 
@@ -161,14 +161,9 @@ pub enum ShmError {
     Checksum { expected: u64, actual: u64 },
 }
 
-/// Base directory for shared-memory buffers.
+/// Base directory for shared-memory buffers (see [`crate::platform::shm_base_dir`]).
 pub fn shm_base_dir() -> PathBuf {
-    let shm = PathBuf::from("/dev/shm");
-    if shm.is_dir() {
-        shm.join("blender-agent")
-    } else {
-        std::env::temp_dir().join("blender-agent")
-    }
+    crate::platform::shm_base_dir()
 }
 
 /// Deterministic path for a named mesh buffer in the current process.
@@ -237,7 +232,7 @@ pub fn write_mesh_shm_to(path: impl AsRef<Path>, mesh: &MeshBuffers) -> Result<(
         let opened = std::fs::OpenOptions::new()
             .create_new(true)
             .write(true)
-            .mode(0o600)
+            .owner_only()
             .open(&tmp);
         match opened {
             Ok(mut file) => {
@@ -398,6 +393,8 @@ fn ensure_private_dir(parent: &Path) -> Result<(), ShmError> {
         use std::os::unix::fs::PermissionsExt;
         let _ = std::fs::set_permissions(parent, std::fs::Permissions::from_mode(0o700));
     }
+    #[cfg(not(unix))]
+    let _ = existed;
     Ok(())
 }
 

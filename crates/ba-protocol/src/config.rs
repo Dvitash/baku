@@ -7,7 +7,7 @@
 
 use serde::{Deserialize, Serialize};
 use std::io::Write;
-use std::os::unix::fs::OpenOptionsExt;
+use crate::platform::OwnerOnly;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 
@@ -35,25 +35,33 @@ pub const ENV_OVERRIDES: &[&str] = &[
 /// Default cap on warm worker daemons per session (config max_workers).
 pub const DEFAULT_MAX_WORKERS: usize = 8;
 
+/// Cycles device names accepted by config.cycles_device and render.configure. AUTO picks the
+/// first entry of [`CYCLES_AUTO_ORDER`] that has a usable device on this machine.
+pub const CYCLES_DEVICES: &[&str] = &["AUTO", "CPU", "CUDA", "OPTIX", "HIP", "METAL", "ONEAPI"];
+
+/// The order AUTO tries Cycles backends in (GPU backends first, CPU last).
+pub const CYCLES_AUTO_ORDER: &[&str] = &["OPTIX", "CUDA", "HIP", "METAL", "ONEAPI", "CPU"];
+
 /// Default NVIDIA shader disk cache budget daemons request (4 GiB; the driver default is 1 GiB).
 pub const DEFAULT_GL_SHADER_CACHE_SIZE: u64 = 4 * 1024 * 1024 * 1024;
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct BaConfig {
-    /// Whether GPU rendering / Vulkan offscreen context initialization is enabled (false = GPU-free mode).
+    /// Whether GPU rendering / the GPU backend (Vulkan, Metal or OpenGL) is initialised (false = GPU-free mode).
     pub gpu: bool,
     /// Default render engine name passed to Blender (BLENDER_EEVEE or CYCLES).
     pub default_engine: String,
-    /// Cycles compute device preference: OPTIX, CUDA or CPU.
+    /// Cycles compute device preference: AUTO (first available GPU backend, else CPU), CPU, CUDA,
+    /// OPTIX, HIP, METAL or ONEAPI.
     pub cycles_device: String,
     /// Number of warm daemon workers the supervisor may keep alive.
     pub pool_size: usize,
     /// Cap on warm worker daemons one session may run (pool.scale, render.sequence workers).
     pub max_workers: usize,
-    /// Compile Vulkan/Cycles shaders during worker startup instead of first use.
+    /// Compile GPU/Cycles shaders during worker startup instead of first use.
     pub prewarm_shaders: bool,
-    /// Shared XDG cache root for Vulkan/Cycles shader caches.
+    /// Shared cache root (exported as XDG_CACHE_HOME) for GPU pipeline and Cycles kernel caches.
     pub cache_dir: Option<PathBuf>,
     /// Default command timeout in milliseconds (0 means no client timeout).
     pub default_timeout_ms: u64,
@@ -67,7 +75,8 @@ pub struct BaConfig {
     pub preview_mode: String,
     /// Maximum edge length for inline base64 PNG thumbnails.
     pub inline_thumbnail_max_dim: u32,
-    /// Bytes daemons export as __GL_SHADER_DISK_CACHE_SIZE when it is unset (0 = driver default).
+    /// Bytes daemons export as __GL_SHADER_DISK_CACHE_SIZE when it is unset and an NVIDIA driver is
+    /// present (0 = driver default; ignored on other GPUs).
     pub gl_shader_cache_size: u64,
 }
 
@@ -76,7 +85,7 @@ impl Default for BaConfig {
         Self {
             gpu: false,
             default_engine: "BLENDER_EEVEE".to_string(),
-            cycles_device: "OPTIX".to_string(),
+            cycles_device: "AUTO".to_string(),
             pool_size: 0,
             max_workers: DEFAULT_MAX_WORKERS,
             prewarm_shaders: false,
@@ -128,24 +137,14 @@ pub enum ConfigError {
 impl BaConfig {
     /// Resolve the config file path.
     ///
-    /// Order: BLENDER_AGENT_CONFIG, $XDG_CONFIG_HOME/blender-agent/config.json,
-    /// $HOME/.config/blender-agent/config.json, then a temp-dir fallback.
+    /// Order: BLENDER_AGENT_CONFIG, then `config.json` in [`crate::platform::config_dir`]
+    /// ($XDG_CONFIG_HOME/blender-agent, ~/.config/blender-agent, %APPDATA%\blender-agent on
+    /// Windows, then a temp-dir fallback).
     pub fn config_path() -> PathBuf {
         if let Some(path) = non_empty_os(std::env::var_os(ENV_CONFIG_PATH)) {
             return PathBuf::from(path);
         }
-        if let Some(dir) = non_empty_os(std::env::var_os("XDG_CONFIG_HOME")) {
-            return PathBuf::from(dir).join("blender-agent").join("config.json");
-        }
-        if let Some(home) = non_empty_os(std::env::var_os("HOME")) {
-            return PathBuf::from(home)
-                .join(".config")
-                .join("blender-agent")
-                .join("config.json");
-        }
-        std::env::temp_dir()
-            .join("blender-agent")
-            .join("config.json")
+        crate::platform::config_dir().join("config.json")
     }
 
     /// Load the default config file and apply environment overrides.
@@ -220,7 +219,7 @@ impl BaConfig {
             let mut f = std::fs::OpenOptions::new()
                 .create_new(true)
                 .write(true)
-                .mode(0o600)
+                .owner_only()
                 .open(&tmp)?;
             f.write_all(json.as_bytes())?;
             f.sync_all()?;
@@ -358,6 +357,7 @@ fn non_empty_os(value: Option<std::ffi::OsString>) -> Option<std::ffi::OsString>
     value.filter(|v| !v.is_empty())
 }
 
+#[cfg_attr(not(unix), allow(unused_variables))]
 fn restrict_permissions(path: &Path) {
     #[cfg(unix)]
     {

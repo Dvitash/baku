@@ -345,7 +345,7 @@ result = True"}),
     //     must still refresh drivers on next frame_set / render!
     h.ok(
         "rig.define_controls",
-        json!({"object": "CTRL_PY", "create_empty_if_missing": true, "controls": [{"name": "shift_x", "default": 0.0}]}),
+        json!({"object": "Controls_PY", "create_empty_if_missing": true, "controls": [{"name": "shift_x", "default": 0.0}]}),
     );
     h.ok(
         "rig.drive",
@@ -354,13 +354,13 @@ result = True"}),
             "data_path": "location",
             "index": 0,
             "expression": "v",
-            "variables": [{"name": "v", "type": "SINGLE_PROP", "target": "CTRL_PY", "data_path": "[\"shift_x\"]"}]
+            "variables": [{"name": "v", "type": "SINGLE_PROP", "target": "Controls_PY", "data_path": "[\"shift_x\"]"}]
         }),
     );
     let before_py_cp = h.render_to("09b_before_py_cp", 1, 320, 180);
     h.ok(
         "python.exec",
-        json!({"code": "import bpy\nbpy.data.objects['CTRL_PY']['shift_x'] = 1.6\nresult = True"}),
+        json!({"code": "import bpy\nbpy.data.objects['Controls_PY']['shift_x'] = 1.6\nresult = True"}),
     );
     let _after_py_cp = h.verify_mutation("09b_py_cprop_no_tag", &before_py_cp, 1, 320, 180);
     let _ = after_cp;

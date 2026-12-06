@@ -16,7 +16,7 @@ use serde_json::{Value, json};
 use std::collections::BTreeMap;
 use std::io;
 use std::net::Shutdown;
-use std::os::unix::net::{UnixListener, UnixStream};
+use ba_protocol::transport::{Listener, Stream};
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::mpsc::{self, RecvTimeoutError, Sender};
 use std::sync::{Arc, Mutex, OnceLock};
@@ -40,7 +40,7 @@ pub(crate) struct Shared {
     pub shutdown: AtomicBool,
     pub connections: AtomicUsize,
     pub last_activity: Mutex<Instant>,
-    pub streams: Mutex<BTreeMap<u64, UnixStream>>,
+    pub streams: Mutex<BTreeMap<u64, Stream>>,
     pub next_conn: AtomicU64,
     pub session_id: String,
     /// session.shutdown was answered on the control plane; the actor stops at its
@@ -119,7 +119,7 @@ fn respond(id: Option<String>, result: Result<Value, CommandError>, started: Ins
 /// Accept connections until shutdown using blocking `accept()` (zero poll latency),
 /// then join every connection thread. Shutdown wakes `accept()` via a self-connect.
 pub(crate) fn accept_loop(
-    listener: UnixListener,
+    listener: Listener,
     shared: Arc<Shared>,
     tx: Sender<ActorMsg>,
     opts: Arc<ServerOptions>,
@@ -155,7 +155,7 @@ pub(crate) fn accept_loop(
 }
 
 fn connection_loop(
-    mut writer: UnixStream,
+    mut writer: Stream,
     shared: Arc<Shared>,
     tx: Sender<ActorMsg>,
     opts: Arc<ServerOptions>,
@@ -466,7 +466,7 @@ fn submit_job(
 }
 
 /// `job.wait`: optionally stream ProgressEvent frames, then the final response.
-fn handle_job_wait(stream: &mut UnixStream, req: &Request, started: Instant) -> io::Result<()> {
+fn handle_job_wait(stream: &mut Stream, req: &Request, started: Instant) -> io::Result<()> {
     let params = normalized(&req.params);
     if let Err(error) = validate_job_params(&req.cmd, &params) {
         return write_frame(

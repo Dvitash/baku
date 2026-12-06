@@ -108,7 +108,7 @@ fn string_list(params: &Value, key: &str) -> Result<Vec<String>, CommandError> {
         let Some(name) = item.as_str() else {
             return Err(invalid(
                 format!("'{}' must contain only strings", key),
-                "Object names are exact Blender object names, e.g. \"CTRL_worker\".",
+                "Object names are exact Blender object names, e.g. \"Cube\".",
             ));
         };
         if name.trim().is_empty() {

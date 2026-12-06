@@ -153,16 +153,16 @@ fn all_77_specs_match_handlers_and_dispatch_gpu_free() {
         ),
         (
             "material.create",
-            json!({"name": "ContractClay", "clay_preset": true, "assign_to": ["ContractCube"]}),
+            json!({"name": "ContractMatte", "roughness": 0.65, "noise_scale": 9.0, "assign_to": ["ContractCube"]}),
         ),
         (
             "material.assign",
-            json!({"material": "ContractClay", "object": "ContractTri"}),
+            json!({"material": "ContractMatte", "object": "ContractTri"}),
         ),
         ("material.list", json!({})),
         (
             "nodegraph.inspect",
-            json!({"target_type": "material", "target": "ContractClay"}),
+            json!({"target_type": "material", "target": "ContractMatte"}),
         ),
         (
             "nodegraph.apply",
@@ -183,11 +183,11 @@ fn all_77_specs_match_handlers_and_dispatch_gpu_free() {
         ("geonodes.inspect", json!({"object": "ContractCube"})),
         (
             "rig.define_controls",
-            json!({"object": "CTRL_Contract", "create_empty_if_missing": true, "controls": [{"name": "lift", "default": 0.0, "min": -2.0, "max": 2.0}]}),
+            json!({"object": "Controls_Contract", "create_empty_if_missing": true, "controls": [{"name": "lift", "default": 0.0, "min": -2.0, "max": 2.0}]}),
         ),
         (
             "rig.drive",
-            json!({"object": "ContractCube", "data_path": "location", "index": 2, "expression": "v", "variables": [{"name": "v", "type": "SINGLE_PROP", "target": "CTRL_Contract", "data_path": "[\"lift\"]"}]}),
+            json!({"object": "ContractCube", "data_path": "location", "index": 2, "expression": "v", "variables": [{"name": "v", "type": "SINGLE_PROP", "target": "Controls_Contract", "data_path": "[\"lift\"]"}]}),
         ),
         (
             "rig.undrive",

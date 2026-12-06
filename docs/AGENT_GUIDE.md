@@ -322,7 +322,7 @@ Put animator-facing controls on an empty named `CTRL_*` with typed metadata:
 
 ```bash
 ba rig.define_controls --json '{
-  "object": "CTRL_Hero",
+  "object": "Controls_Hero",
   "create_empty_if_missing": true,
   "controls": [
     {"name": "jaw_open", "default": 0.0, "min": 0.0, "max": 1.0, "description": "Jaw opening 0-1"}
@@ -335,7 +335,7 @@ ba rig.drive --json '{
   "index": 0,
   "expression": "jaw_open * -0.45",
   "variables": [
-    {"name": "jaw_open", "type": "SINGLE_PROP", "target": "CTRL_Hero", "data_path": "[\"jaw_open\"]"}
+    {"name": "jaw_open", "type": "SINGLE_PROP", "target": "Controls_Hero", "data_path": "[\"jaw_open\"]"}
   ]
 }'
 ```

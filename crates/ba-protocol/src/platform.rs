@@ -1,0 +1,158 @@
+//! Platform-specific locations and probes, kept in one place so the rest of the code base stays
+//! portable.
+//!
+//! Every function has a Linux behaviour (the primary platform), a macOS / other-Unix behaviour and
+//! a Windows behaviour. Environment overrides always win so containers, tests and unusual setups
+//! never need code changes.
+
+use std::ffi::OsString;
+use std::path::{Path, PathBuf};
+
+/// Environment variable overriding the directory for RAM-backed scratch files (snapshots, mesh
+/// buffers, auto-named renders).
+pub const ENV_SHM_DIR: &str = "BLENDER_AGENT_SHM_DIR";
+
+fn non_empty(value: Option<OsString>) -> Option<OsString> {
+    value.filter(|v| !v.is_empty())
+}
+
+/// Base directory for RAM-backed scratch files, always ending in `blender-agent`.
+///
+/// `BLENDER_AGENT_SHM_DIR` wins. Otherwise Linux uses `/dev/shm` (tmpfs) when it exists, and every
+/// other platform uses the system temp dir (macOS and Windows have no user-visible tmpfs; their
+/// temp dirs are fast local disk).
+pub fn shm_base_dir() -> PathBuf {
+    if let Some(dir) = non_empty(std::env::var_os(ENV_SHM_DIR)) {
+        let dir = PathBuf::from(dir);
+        return if dir.file_name() == Some(std::ffi::OsStr::new("blender-agent")) {
+            dir
+        } else {
+            dir.join("blender-agent")
+        };
+    }
+    let tmpfs = Path::new("/dev/shm");
+    if cfg!(target_os = "linux") && tmpfs.is_dir() {
+        tmpfs.join("blender-agent")
+    } else {
+        std::env::temp_dir().join("blender-agent")
+    }
+}
+
+/// The per-user configuration directory for blender-agent (without the file name).
+///
+/// Linux and other Unix: `$XDG_CONFIG_HOME/blender-agent`, then `~/.config/blender-agent` (also on
+/// macOS, as for most command-line tools). Windows: `%APPDATA%\blender-agent`. Falls back to the
+/// temp dir when no home is known.
+pub fn config_dir() -> PathBuf {
+    if let Some(dir) = non_empty(std::env::var_os("XDG_CONFIG_HOME")) {
+        return PathBuf::from(dir).join("blender-agent");
+    }
+    if cfg!(windows)
+        && let Some(dir) = non_empty(std::env::var_os("APPDATA"))
+    {
+        return PathBuf::from(dir).join("blender-agent");
+    }
+    if let Some(home) = home_dir() {
+        return home.join(".config").join("blender-agent");
+    }
+    std::env::temp_dir().join("blender-agent")
+}
+
+/// The user's home directory: `HOME`, or `USERPROFILE` on Windows.
+pub fn home_dir() -> Option<PathBuf> {
+    if let Some(home) = non_empty(std::env::var_os("HOME")) {
+        return Some(PathBuf::from(home));
+    }
+    if cfg!(windows) {
+        return non_empty(std::env::var_os("USERPROFILE")).map(PathBuf::from);
+    }
+    None
+}
+
+/// Expand a leading `~` or `~/` against [`home_dir`]. Other paths are returned unchanged.
+pub fn expand_home(raw: &str) -> PathBuf {
+    let rest = if raw == "~" {
+        Some("")
+    } else {
+        raw.strip_prefix("~/")
+            .or_else(|| cfg!(windows).then(|| raw.strip_prefix("~\\")).flatten())
+    };
+    match (rest, home_dir()) {
+        (Some(rest), Some(home)) if rest.is_empty() => home,
+        (Some(rest), Some(home)) => home.join(rest),
+        _ => PathBuf::from(raw),
+    }
+}
+
+/// Owner-only file creation: mode 0600 on Unix, the default ACL (the user's profile) elsewhere.
+pub trait OwnerOnly {
+    fn owner_only(&mut self) -> &mut Self;
+}
+
+impl OwnerOnly for std::fs::OpenOptions {
+    fn owner_only(&mut self) -> &mut Self {
+        #[cfg(unix)]
+        std::os::unix::fs::OpenOptionsExt::mode(self, 0o600);
+        self
+    }
+}
+
+/// GPU vendors whose drivers blender-agent tunes through environment variables.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum GpuVendor {
+    Nvidia,
+}
+
+/// Whether the NVIDIA proprietary driver is installed on this machine. Cheap (one stat) and
+/// side-effect free: it never starts `nvidia-smi` or loads a GPU library.
+///
+/// Linux: `/proc/driver/nvidia/version`. Windows: `nvapi64.dll` in System32. macOS: never.
+pub fn nvidia_driver_present() -> bool {
+    if cfg!(target_os = "linux") {
+        return Path::new("/proc/driver/nvidia/version").exists();
+    }
+    if cfg!(windows) {
+        let root = non_empty(std::env::var_os("SystemRoot"))
+            .map(PathBuf::from)
+            .unwrap_or_else(|| PathBuf::from(r"C:\Windows"));
+        return root.join("System32").join("nvapi64.dll").exists();
+    }
+    false
+}
+
+/// Whether driver tuning for `vendor` applies on this machine.
+pub fn gpu_vendor_present(vendor: GpuVendor) -> bool {
+    match vendor {
+        GpuVendor::Nvidia => nvidia_driver_present(),
+    }
+}
+
+/// Environment variables that only one GPU vendor's driver reads. blender-agent sets them only
+/// when that vendor's driver is present, so other machines' environments stay untouched.
+pub fn vendor_of_env(name: &str) -> Option<GpuVendor> {
+    name.starts_with("__GL_").then_some(GpuVendor::Nvidia)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn nvidia_env_vars_are_vendor_tagged() {
+        assert_eq!(
+            vendor_of_env("__GL_SHADER_DISK_CACHE_SIZE"),
+            Some(GpuVendor::Nvidia)
+        );
+        assert_eq!(vendor_of_env("XDG_CACHE_HOME"), None);
+    }
+
+    #[test]
+    fn expand_home_leaves_plain_paths() {
+        assert_eq!(expand_home("/a/b"), PathBuf::from("/a/b"));
+        assert_eq!(expand_home("rel/x"), PathBuf::from("rel/x"));
+        if let Some(home) = home_dir() {
+            assert_eq!(expand_home("~"), home);
+            assert_eq!(expand_home("~/x"), home.join("x"));
+        }
+    }
+}

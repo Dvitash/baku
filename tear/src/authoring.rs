@@ -1666,10 +1666,11 @@ impl AppTest for AuthoringTest {
                 stepped,
             } => {
                 let keys: Vec<Value> = frames.iter().map(|f| json!([f, 0.5])).collect();
-                (
-                    "anim.keyframe",
-                    json!({"object": get(*obj), "data_path": "color", "index": index, "keys": keys, "stepped_on_2s": stepped}),
-                )
+                let mut params = json!({"object": get(*obj), "data_path": "color", "index": index, "keys": keys});
+                if *stepped {
+                    params["frame_step"] = json!(2);
+                }
+                ("anim.keyframe", params)
             }
             Op::FMod { obj, kind } => {
                 let n = get(*obj);
@@ -2136,7 +2137,7 @@ impl AppTest for AuthoringTest {
                     }
                 };
                 o.fcurves[i].frames.extend(frames);
-                // stepped_on_2s configures the channel's STEPPED modifier, adding one only when
+                // frame_step configures the channel's STEPPED modifier, adding one only when
                 // the channel has none.
                 if stepped && !o.fcurves[i].modifiers.iter().any(|m| m == "STEPPED") {
                     o.fcurves[i].modifiers.push("STEPPED".into());

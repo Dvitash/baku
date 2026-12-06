@@ -209,7 +209,7 @@ fn rs09_rig_and_anim_in_process() {
     let created = ok(
         "rig.define_controls",
         json!({
-            "object": "CTRL_Head",
+            "object": "Controls_Head",
             "create_empty_if_missing": true,
             "controls": [
                 {
@@ -232,7 +232,7 @@ fn rs09_rig_and_anim_in_process() {
         &mut cfg,
     );
     let create_ms = t0.elapsed();
-    assert_eq!(created["object"], "CTRL_Head");
+    assert_eq!(created["object"], "Controls_Head");
     assert_eq!(created["object_type"], "EMPTY");
     assert_eq!(created["created_object"], true);
     assert_eq!(created["created"], json!(["jaw_open", "brow_raise"]));
@@ -269,13 +269,13 @@ fn rs09_rig_and_anim_in_process() {
 
     let digest_after = digest(&engine);
     approx(
-        num(&digest_after["objects"]["CTRL_Head"]["custom_props"]["jaw_open"]),
+        num(&digest_after["objects"]["Controls_Head"]["custom_props"]["jaw_open"]),
         0.0,
         1e-9,
         "digest jaw",
     );
     approx(
-        num(&digest_after["objects"]["CTRL_Head"]["custom_props"]["brow_raise"]),
+        num(&digest_after["objects"]["Controls_Head"]["custom_props"]["brow_raise"]),
         0.25,
         1e-9,
         "digest brow",
@@ -284,7 +284,7 @@ fn rs09_rig_and_anim_in_process() {
     let t_update = Instant::now();
     let updated = ok(
         "rig.define_controls",
-        json!({"object": "CTRL_Head", "controls": [{"name": "jaw_open", "default": 0.4}]}),
+        json!({"object": "Controls_Head", "controls": [{"name": "jaw_open", "default": 0.4}]}),
         &engine,
         &mut state,
         &mut cfg,
@@ -308,7 +308,7 @@ fn rs09_rig_and_anim_in_process() {
     assert_eq!(updated["controls"][0]["subtype"], "FACTOR");
     let digest_after = digest(&engine);
     approx(
-        num(&digest_after["objects"]["CTRL_Head"]["custom_props"]["jaw_open"]),
+        num(&digest_after["objects"]["Controls_Head"]["custom_props"]["jaw_open"]),
         0.4,
         1e-9,
         "updated digest jaw",
@@ -326,7 +326,7 @@ fn rs09_rig_and_anim_in_process() {
     let bad_range = expect_err(
         "rig.define_controls",
         json!({
-            "object": "CTRL_Test",
+            "object": "Controls_Test",
             "create_empty_if_missing": true,
             "controls": [{"name": "bad", "default": 5.0, "min": 0.0, "max": 1.0}]
         }),
@@ -342,7 +342,7 @@ fn rs09_rig_and_anim_in_process() {
     );
     expect_err(
         "rig.define_controls",
-        json!({"object": "CTRL_Test", "controls": [{"name": "not a name", "default": 0.0}]}),
+        json!({"object": "Controls_Test", "controls": [{"name": "not a name", "default": 0.0}]}),
         &engine,
         &mut state,
         &mut cfg,
@@ -350,7 +350,7 @@ fn rs09_rig_and_anim_in_process() {
     );
     expect_err(
         "rig.define_controls",
-        json!({"object": "CTRL_Test", "controls": [{"name": "_RNA_UI", "default": 0.0}]}),
+        json!({"object": "Controls_Test", "controls": [{"name": "_RNA_UI", "default": 0.0}]}),
         &engine,
         &mut state,
         &mut cfg,
@@ -359,7 +359,7 @@ fn rs09_rig_and_anim_in_process() {
     let duplicate = expect_err(
         "rig.define_controls",
         json!({
-            "object": "CTRL_Dup",
+            "object": "Controls_Dup",
             "create_empty_if_missing": true,
             "controls": [{"name": "same", "default": 0.0}, {"name": "same", "default": 1.0}]
         }),
@@ -378,7 +378,7 @@ fn rs09_rig_and_anim_in_process() {
     ok(
         "rig.define_controls",
         json!({
-            "object": "CTRL_Jaw",
+            "object": "Controls_Jaw",
             "create_empty_if_missing": true,
             "controls": [{"name": "jaw_open", "default": 0.0, "min": -1.0, "max": 1.0}]
         }),
@@ -389,7 +389,7 @@ fn rs09_rig_and_anim_in_process() {
     let jaw_vars = json!([{
         "name": "jaw_open",
         "type": "SINGLE_PROP",
-        "target": "CTRL_Jaw",
+        "target": "Controls_Jaw",
         "data_path": "[\"jaw_open\"]"
     }]);
     let t0 = Instant::now();
@@ -441,7 +441,7 @@ fn rs09_rig_and_anim_in_process() {
     // Driving the control poses the driven object on depsgraph evaluation.
     ok(
         "rig.define_controls",
-        json!({"object": "CTRL_Jaw", "controls": [{"name": "jaw_open", "default": 1.0}]}),
+        json!({"object": "Controls_Jaw", "controls": [{"name": "jaw_open", "default": 1.0}]}),
         &engine,
         &mut state,
         &mut cfg,
@@ -459,7 +459,7 @@ fn rs09_rig_and_anim_in_process() {
     ok(
         "rig.define_controls",
         json!({
-            "object": "CTRL_Unsafe",
+            "object": "Controls_Unsafe",
             "create_empty_if_missing": true,
             "controls": [{"name": "placeholder", "default": 0.0}]
         }),
@@ -532,7 +532,7 @@ fn rs09_rig_and_anim_in_process() {
     let v_vars = json!([{
         "name": "v",
         "type": "SINGLE_PROP",
-        "target": "CTRL_Jaw",
+        "target": "Controls_Jaw",
         "data_path": "[\"jaw_open\"]"
     }]);
     // ChannelDriver.expression is char[256]: longer expressions would be truncated.
@@ -674,7 +674,7 @@ fn rs09_rig_and_anim_in_process() {
     ok(
         "rig.define_controls",
         json!({
-            "object": "CTRL_Undrive",
+            "object": "Controls_Undrive",
             "create_empty_if_missing": true,
             "controls": [{"name": "placeholder", "default": 0.0}]
         }),
@@ -693,7 +693,7 @@ fn rs09_rig_and_anim_in_process() {
                 "variables": [{
                     "name": "v",
                     "type": "SINGLE_PROP",
-                    "target": "CTRL_Undrive",
+                    "target": "Controls_Undrive",
                     "data_path": "[\"placeholder\"]"
                 }]
             }),
@@ -907,8 +907,8 @@ fn rs09_rig_and_anim_in_process() {
             "index": 0,
             "expression": "v * 2.0",
             "variables": [
-                {"name": "v", "type": "SINGLE_PROP", "target": "CTRL_Unsafe", "data_path": "[\"placeholder\"]"},
-                {"name": "v", "type": "SINGLE_PROP", "target": "CTRL_Unsafe", "data_path": "[\"placeholder\"]"}
+                {"name": "v", "type": "SINGLE_PROP", "target": "Controls_Unsafe", "data_path": "[\"placeholder\"]"},
+                {"name": "v", "type": "SINGLE_PROP", "target": "Controls_Unsafe", "data_path": "[\"placeholder\"]"}
             ]
         }),
         &engine,
@@ -919,7 +919,7 @@ fn rs09_rig_and_anim_in_process() {
     assert!(dup_var.message.contains("Duplicate"), "{}", dup_var.message);
 
     // ================= rig.drive: custom-property scalar channel =================
-    for name in ["CTRL_Custom", "Driver_On_Prop"] {
+    for name in ["Controls_Custom", "Driver_On_Prop"] {
         ok(
             "rig.define_controls",
             json!({
@@ -941,7 +941,7 @@ fn rs09_rig_and_anim_in_process() {
             "variables": [{
                 "name": "v",
                 "type": "SINGLE_PROP",
-                "target": "CTRL_Custom",
+                "target": "Controls_Custom",
                 "data_path": "[\"placeholder\"]"
             }]
         }),
@@ -954,7 +954,7 @@ fn rs09_rig_and_anim_in_process() {
     assert_eq!(custom_drive["variables_count"], 1);
     ok(
         "rig.define_controls",
-        json!({"object": "CTRL_Custom", "controls": [{"name": "placeholder", "default": 0.75}]}),
+        json!({"object": "Controls_Custom", "controls": [{"name": "placeholder", "default": 0.75}]}),
         &engine,
         &mut state,
         &mut cfg,
@@ -1122,19 +1122,16 @@ fn rs09_rig_and_anim_in_process() {
             "data_path": "location",
             "index": 2,
             "keys": [[1, 0.0, "LINEAR"], [11, 10.0, "LINEAR"]],
-            "stepped_on_2s": true
+            "frame_step": 2
         }),
         &engine,
         &mut state,
         &mut cfg,
     );
     assert_eq!(stepped["stepped"], true);
-    approx(
-        num(&stepped["stepped_frame_step"]),
-        2.0,
-        1e-9,
-        "stepped frame step",
-    );
+    approx(num(&stepped["frame_step"]), 2.0, 1e-9, "stepped frame step");
+    approx(num(&stepped["frame_offset"]), 1.0, 1e-9, "default frame offset");
+    assert_eq!(stepped["warnings"], json!([]));
     let stepped_fc = stepped["objects"][0]["fcurves"]
         .as_array()
         .unwrap()
@@ -1174,6 +1171,30 @@ fn rs09_rig_and_anim_in_process() {
     approx(values[2], values[3], 1e-5, "step f3==f4");
     approx(values[4], 4.0, 1e-4, "step f5");
     approx(values[4], values[5], 1e-5, "step f5==f6");
+
+    // Deprecated alias: stepped_on_2s still means frame_step 2, with a warning.
+    engine.object_create("EMPTY", "Alias_Test").unwrap();
+    let alias = ok(
+        "anim.keyframe",
+        json!({
+            "object": "Alias_Test",
+            "data_path": "location",
+            "index": 2,
+            "keys": [[1, 0.0], [11, 1.0]],
+            "stepped_on_2s": true
+        }),
+        &engine,
+        &mut state,
+        &mut cfg,
+    );
+    assert_eq!(alias["stepped"], true);
+    approx(num(&alias["frame_step"]), 2.0, 1e-9, "alias frame step");
+    assert!(
+        alias["warnings"][0]
+            .as_str()
+            .is_some_and(|w| w.contains("frame_step")),
+        "{alias}"
+    );
 
     // Default interpolation is BEZIER (eased), and explicit frame_step implies stepping.
     engine.object_create("EMPTY", "Bezier_Test").unwrap();
@@ -1220,7 +1241,7 @@ fn rs09_rig_and_anim_in_process() {
     );
     assert_eq!(explicit_step["stepped"], true);
     approx(
-        num(&explicit_step["stepped_frame_step"]),
+        num(&explicit_step["frame_step"]),
         3.0,
         1e-9,
         "explicit step",

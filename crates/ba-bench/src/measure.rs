@@ -14,7 +14,7 @@ use ba_protocol::{Request, Response, read_frame, write_frame};
 use blender_sys::BlenderEngine;
 use serde_json::{Value, json};
 use std::ffi::c_void;
-use std::os::unix::net::UnixStream;
+use ba_protocol::transport;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Instant;
@@ -99,7 +99,7 @@ pub fn measure_toy(
     for i in 0..prop_runs {
         let value = (i % 100) as f64 / 100.0;
         let t = Instant::now();
-        if let Err(e) = eng.custom_prop_set_f64("CTRL_Toy", "jaw_open", value) {
+        if let Err(e) = eng.custom_prop_set_f64("Controls_Toy", "jaw_open", value) {
             report.add(Metric::skipped("toy", "custom_prop_set", e.to_string()));
             return;
         }
@@ -149,7 +149,7 @@ pub fn measure_toy(
         ));
     }
 
-    measure_diff_input(eng, "toy", "CTRL_Toy", "jaw_open", 2.0, repeat, report);
+    measure_diff_input(eng, "toy", "Controls_Toy", "jaw_open", 2.0, repeat, report);
     measure_snapshots(eng, out_dir, "toy", report);
 
     if gpu {
@@ -543,14 +543,14 @@ pub fn measure_cli_e2e(repeat: usize, report: &mut Report) {
         };
         let mut ok_all = true;
         for _ in 0..2 {
-            if let Ok(mut s) = UnixStream::connect(sock) {
+            if let Ok(mut s) = transport::connect(sock) {
                 let _ = write_frame(&mut s, &req);
                 let _ = read_frame::<_, Response>(&mut s);
             }
         }
         for _ in 0..runs {
             let t = Instant::now();
-            match UnixStream::connect(sock) {
+            match transport::connect(sock) {
                 Ok(mut s) => {
                     if write_frame(&mut s, &req).is_err() {
                         ok_all = false;
@@ -632,7 +632,7 @@ fn ipc_samples(
     response: &Response,
     iterations: usize,
 ) -> Result<Vec<f64>, String> {
-    let (mut cli, mut daemon) = UnixStream::pair().map_err(|e| e.to_string())?;
+    let (mut cli, mut daemon) = transport::pair().map_err(|e| e.to_string())?;
     let mut samples = Vec::with_capacity(iterations);
     for _ in 0..iterations {
         let t = Instant::now();

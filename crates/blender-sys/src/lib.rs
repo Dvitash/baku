@@ -297,12 +297,23 @@ impl std::error::Error for ShimError {}
 
 pub type Result<T> = std::result::Result<T, ShimError>;
 
+/// File name of the in-process Blender library on this platform
+/// (`libblender_agent.so`, `libblender_agent.dylib` or `blender_agent.dll`).
+pub fn lib_file_name() -> String {
+    format!(
+        "{}blender_agent{}",
+        std::env::consts::DLL_PREFIX,
+        std::env::consts::DLL_SUFFIX
+    )
+}
+
+/// Where the library is looked for: `$BLENDER_AGENT_LIB_DIR`, then the directory the build
+/// linked against (also from `BLENDER_AGENT_LIB_DIR` or `~/opt/blender-agent-lib` at build time).
 pub fn default_lib_path() -> PathBuf {
     if let Ok(dir) = std::env::var("BLENDER_AGENT_LIB_DIR") {
-        return PathBuf::from(dir).join("libblender_agent.so");
+        return PathBuf::from(dir).join(lib_file_name());
     }
-    let home = std::env::var("HOME").unwrap_or_else(|_| "/home/kmdr".to_string());
-    PathBuf::from(home).join("opt/blender-agent-lib/libblender_agent.so")
+    PathBuf::from(env!("BA_LINKED_LIB_DIR")).join(lib_file_name())
 }
 
 fn cstr(s: &str) -> Result<CString> {

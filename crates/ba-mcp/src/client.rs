@@ -13,7 +13,7 @@ use serde_json::{Value, json};
 use std::fmt;
 use std::io::{self, Seek, SeekFrom};
 use std::os::unix::ffi::OsStrExt;
-use std::os::unix::net::UnixStream;
+use ba_protocol::transport::{self, Stream};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
@@ -78,7 +78,7 @@ pub trait RpcClient {
 /// A connection to one daemon socket using the ba-protocol framing.
 pub struct BlenderClient {
     socket: PathBuf,
-    stream: UnixStream,
+    stream: Stream,
     token: Option<String>,
     timeout: Duration,
     next_id: u64,
@@ -91,7 +91,7 @@ impl BlenderClient {
         timeout: Duration,
     ) -> Result<Self, ClientError> {
         let socket = socket.into();
-        let stream = UnixStream::connect(&socket).map_err(|e| {
+        let stream = transport::connect(&socket).map_err(|e| {
             ClientError::connection(format!(
                 "cannot connect to daemon socket {}: {e}",
                 socket.display()
@@ -102,7 +102,7 @@ impl BlenderClient {
 
     pub fn from_stream(
         socket: impl Into<PathBuf>,
-        stream: UnixStream,
+        stream: Stream,
         token: Option<String>,
         timeout: Duration,
     ) -> Result<Self, ClientError> {

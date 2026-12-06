@@ -4,17 +4,17 @@ use crate::error::CliError;
 use ba_protocol::{Request, Response, read_frame, write_frame};
 use serde_json::Value;
 use std::io;
-use std::os::unix::net::UnixStream;
+use ba_protocol::transport::{self, Stream};
 use std::path::Path;
 use std::time::Duration;
 
 pub struct Client {
-    stream: UnixStream,
+    stream: Stream,
 }
 
 impl Client {
     pub fn connect(path: &Path, timeout: Duration) -> Result<Self, CliError> {
-        let stream = UnixStream::connect(path).map_err(|error| {
+        let stream = transport::connect(path).map_err(|error| {
             CliError::connection(format!(
                 "cannot connect to daemon socket {}: {error}",
                 path.display()
@@ -72,7 +72,7 @@ impl Client {
         }
     }
 
-    pub fn try_clone(&self) -> io::Result<UnixStream> {
+    pub fn try_clone(&self) -> io::Result<Stream> {
         self.stream.try_clone()
     }
 }
@@ -110,13 +110,13 @@ fn io_error(error: io::Error) -> CliError {
 /// True when something is listening on the socket right now.
 #[allow(dead_code)]
 pub fn probe(path: &Path) -> bool {
-    UnixStream::connect(path).is_ok()
+    transport::connect(path).is_ok()
 }
 
 /// One short-lived health probe. Returns true only for an ok response.
 #[allow(dead_code)]
 pub fn ping_once(socket: &Path, token: Option<&str>, timeout: Duration) -> bool {
-    let Ok(stream) = UnixStream::connect(socket) else {
+    let Ok(stream) = transport::connect(socket) else {
         return false;
     };
     let _ = stream.set_read_timeout(Some(timeout));

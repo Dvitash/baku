@@ -29,13 +29,13 @@ const OBJECT_NAMES: [&str; 9] = [
     "Camera",
     "Chin",
     "Rig",
-    "CTRL_worker",
+    "Controls",
     "BoilEmpty",
     "Alpha",
     "Beta",
     "Gamma",
 ];
-const MATERIAL_NAMES: [&str; 5] = ["ash", "steel", "clay", "skin", "toon"];
+const MATERIAL_NAMES: [&str; 5] = ["ash", "steel", "matte", "skin", "glossy"];
 const MODIFIER_NAMES: [&str; 5] = ["Subdivision", "Bevel", "Armature", "Displace", "Solidify"];
 const CONSTRAINT_NAMES: [&str; 4] = ["Copy Location", "Track To", "Limit Rotation", "Child Of"];
 const PROP_NAMES: [&str; 6] = ["jaw_open", "blink", "count", "tag", "twist", "glow"];
@@ -765,7 +765,7 @@ fn apply_edit(before: &Value, edit: &Edit) -> (Value, Target) {
                     .map_or(Value::Null, |name| Value::String(name.clone()));
                 if array[position] == new {
                     new = if array[position].is_null() {
-                        Value::String("clay".to_string())
+                        Value::String("matte".to_string())
                     } else {
                         Value::Null
                     };
@@ -2290,7 +2290,7 @@ fn rich_examples() -> Vec<Scenario> {
         Edit::SlotSet {
             object: "Cube".to_string(),
             index: 0,
-            slot: Some("clay".to_string()),
+            slot: Some("matte".to_string()),
         },
         Edit::SlotSet {
             object: "Cube".to_string(),
@@ -2386,7 +2386,7 @@ fn rich_examples() -> Vec<Scenario> {
             name: "Rig".to_string(),
         },
         Edit::MaterialPush {
-            name: "clay".to_string(),
+            name: "matte".to_string(),
             material: json!({"nodes": 0, "links": 0, "digest": 0}),
         },
         Edit::MaterialRemove {

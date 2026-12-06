@@ -291,8 +291,8 @@ pub fn specs() -> Vec<CommandSpec> {
             result_schema: graph_result_schema(),
             examples: vec![
                 CommandExample {
-                    params: json!({"target_type": "material", "target": "ClayMat"}),
-                    note: "Inspect the ClayMat shader graph".into()
+                    params: json!({"target_type": "material", "target": "SurfaceMat"}),
+                    note: "Inspect the SurfaceMat shader graph".into()
                 },
                 CommandExample {
                     params: json!({"target_type": "geometry_nodes", "target": "HeroHead", "modifier": "GeoNodes"}),
@@ -379,7 +379,7 @@ pub fn specs() -> Vec<CommandSpec> {
                 CommandExample {
                     params: json!({
                         "target_type": "material",
-                        "target": "ClayMat",
+                        "target": "SurfaceMat",
                         "mode": "replace",
                         "nodes": [
                             {"name": "TexCoord", "type": "ShaderNodeTexCoord"},
@@ -397,7 +397,7 @@ pub fn specs() -> Vec<CommandSpec> {
                 CommandExample {
                     params: json!({
                         "target_type": "material",
-                        "target": "ClayMat",
+                        "target": "SurfaceMat",
                         "mode": "patch",
                         "nodes": [{"name": "Noise", "type": "ShaderNodeTexNoise", "inputs": {"Scale": 28.0}}]
                     }),
@@ -406,7 +406,7 @@ pub fn specs() -> Vec<CommandSpec> {
                 CommandExample {
                     params: json!({
                         "target_type": "node_group",
-                        "target": "ClaySurface",
+                        "target": "SurfaceGroup",
                         "node_group_type": "ShaderNodeTree",
                         "interface": [{"name": "Scale", "in_out": "INPUT", "socket_type": "NodeSocketFloat"}],
                         "nodes": [

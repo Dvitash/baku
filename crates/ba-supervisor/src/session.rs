@@ -27,7 +27,7 @@ use std::collections::HashMap;
 use std::ffi::OsString;
 use std::io::{Read, Write};
 use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
-use std::os::unix::net::UnixStream;
+use ba_protocol::transport::{self, Stream};
 use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
@@ -206,8 +206,8 @@ impl SessionClient {
     /// Open a persistent stream for batched JSONL pipelining (ba batch). The
     /// caller is responsible for writing length-prefixed frames with the
     /// session token in each request.
-    pub fn open_stream(&self) -> Result<UnixStream> {
-        let stream = UnixStream::connect(&self.socket_path).map_err(|e| {
+    pub fn open_stream(&self) -> Result<Stream> {
+        let stream = transport::connect(&self.socket_path).map_err(|e| {
             SupervisorError::io(format!("connect {}", self.socket_path.display()), e)
         })?;
         stream
@@ -1247,7 +1247,7 @@ fn attach_recovery(result: Value, recovery: Option<Value>) -> Value {
 }
 
 fn exchange(socket_path: &Path, req: &Request, timeout: Duration) -> std::io::Result<Response> {
-    let mut stream = UnixStream::connect(socket_path)?;
+    let mut stream = transport::connect(socket_path)?;
     stream.set_read_timeout(Some(timeout))?;
     stream.set_write_timeout(Some(timeout))?;
     write_frame(&mut stream, req)?;
@@ -1330,7 +1330,7 @@ fn newest_blend(dir: &Path) -> Option<(PathBuf, SystemTime)> {
 }
 
 fn socket_has_listener(socket_path: &Path) -> bool {
-    match UnixStream::connect(socket_path) {
+    match transport::connect(socket_path) {
         Ok(stream) => {
             let _ = stream.set_read_timeout(Some(Duration::from_millis(200)));
             let _ = stream.set_write_timeout(Some(Duration::from_millis(200)));

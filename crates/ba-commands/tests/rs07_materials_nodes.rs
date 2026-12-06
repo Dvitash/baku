@@ -177,7 +177,7 @@ fn rs07_materials_nodes_geonodes_compositor() {
     .expect("material.create Copper");
     assert_eq!(copper["created"], true);
     assert_eq!(copper["name"], "Copper");
-    assert_eq!(copper["clay_preset"], false);
+    assert!(copper.get("clay_preset").is_none());
     assert!(copper["node_count"].as_u64().unwrap() >= 2);
     assert_eq!(copper["assigned_to"], json!(["Cube"]));
     assert_eq!(copper["bump"]["enabled"], false);
@@ -203,36 +203,45 @@ fn rs07_materials_nodes_geonodes_compositor() {
     let _ = std::fs::remove_file(&copper_path);
 
     // ==================================================================
-    // material.create: clay preset with procedural noise bump
+    // material.create: explicit values with a procedural noise bump (no look presets)
     // ==================================================================
-    let clay = call(
-        "material.create",
-        json!({"name": "Clay", "clay_preset": true, "assign_to": ["Cube"]}),
-    )
-    .expect("material.create Clay");
-    assert_eq!(clay["created"], true);
-    assert_eq!(clay["clay_preset"], true);
-    assert!(clay["node_count"].as_u64().unwrap() >= 4);
-    close_arr(&clay["principled"]["base_color"], &[0.72, 0.58, 0.48, 1.0]);
-    close(num(&clay["principled"]["roughness"]), 0.65);
-    close(num(&clay["principled"]["subsurface_weight"]), 0.06);
-    assert_eq!(clay["bump"]["enabled"], true);
-    assert_eq!(clay["bump"]["source"], "noise");
-    close(num(&clay["bump"]["strength"]), 0.18);
-    close(num(&clay["bump"]["scale"]), 9.0);
-    close(num(&clay["bump"]["detail"]), 3.0);
+    let stone_params = json!({
+        "name": "Stone",
+        "base_color": [0.72, 0.58, 0.48, 1.0],
+        "roughness": 0.65,
+        "subsurface_weight": 0.06,
+        "bump_strength": 0.18,
+        "noise_scale": 9.0,
+        "noise_detail": 3.0,
+        "assign_to": ["Cube"],
+    });
+    let stone = call("material.create", stone_params.clone()).expect("material.create Stone");
+    assert_eq!(stone["created"], true);
+    assert!(stone.get("clay_preset").is_none());
+    assert!(stone["node_count"].as_u64().unwrap() >= 4);
+    close_arr(&stone["principled"]["base_color"], &[0.72, 0.58, 0.48, 1.0]);
+    close(num(&stone["principled"]["roughness"]), 0.65);
+    close(num(&stone["principled"]["subsurface_weight"]), 0.06);
+    assert_eq!(stone["bump"]["enabled"], true);
+    assert_eq!(stone["bump"]["source"], "noise");
+    close(num(&stone["bump"]["strength"]), 0.18);
+    close(num(&stone["bump"]["scale"]), 9.0);
+    close(num(&stone["bump"]["detail"]), 3.0);
 
-    // Idempotency: same preset twice, partial update, then bump removal.
-    let twin_first = call(
+    // The removed look preset fails with the explicit equivalent in its hint.
+    let removed = call(
         "material.create",
-        json!({"name": "Twin", "clay_preset": true, "assign_to": ["Cube"]}),
+        json!({"name": "Old", "clay_preset": true}),
     )
-    .expect("Twin first");
-    let twin_second = call(
-        "material.create",
-        json!({"name": "Twin", "clay_preset": true}),
-    )
-    .expect("Twin second");
+    .expect_err("clay_preset is no longer a parameter");
+    assert_eq!(removed.code, ba_protocol::ErrorCode::ValidationError);
+
+    // Idempotency: same values twice, partial update, then bump removal.
+    let mut twin_params = stone_params.clone();
+    twin_params["name"] = json!("Twin");
+    let twin_first = call("material.create", twin_params.clone()).expect("Twin first");
+    twin_params.as_object_mut().unwrap().remove("assign_to");
+    let twin_second = call("material.create", twin_params).expect("Twin second");
     assert_eq!(twin_second["created"], false);
     assert_eq!(twin_second["node_count"], twin_first["node_count"]);
     assert_eq!(twin_second["principled"], twin_first["principled"]);
@@ -431,9 +440,9 @@ fn rs07_materials_nodes_geonodes_compositor() {
     // ==================================================================
     // nodegraph.apply: full material graph, inspect, patch
     // ==================================================================
-    let clay_mat_nodes = json!([
+    let surface_mat_nodes = json!([
         {"name": "TexCoord", "type": "ShaderNodeTexCoord", "location": [-900, 200]},
-        {"name": "Noise", "type": "ShaderNodeTexNoise", "label": "Clay Noise",
+        {"name": "Noise", "type": "ShaderNodeTexNoise", "label": "Surface Noise",
          "location": [-650, 300], "props": {"noise_dimensions": "3D"},
          "inputs": {"Scale": 12.0, "Detail": 6.0, "Roughness": 0.62}},
         {"name": "Voronoi", "type": "ShaderNodeTexVoronoi", "location": [-650, -50],
@@ -447,7 +456,7 @@ fn rs07_materials_nodes_geonodes_compositor() {
                     "Subsurface Weight": 0.08}},
         {"name": "Output", "type": "ShaderNodeOutputMaterial", "location": [380, 150]},
     ]);
-    let clay_mat_links = json!([
+    let surface_mat_links = json!([
         {"from": "TexCoord.Generated", "to": "Noise.Vector"},
         {"from": "TexCoord.Generated", "to": "Voronoi.Vector"},
         {"from": "Noise.Color", "to": "Mix.Color1"},
@@ -459,12 +468,12 @@ fn rs07_materials_nodes_geonodes_compositor() {
     ]);
     let applied = call(
         "nodegraph.apply",
-        json!({"target_type": "material", "target": "ClayMat", "mode": "replace",
-               "nodes": clay_mat_nodes, "links": clay_mat_links}),
+        json!({"target_type": "material", "target": "SurfaceMat", "mode": "replace",
+               "nodes": surface_mat_nodes, "links": surface_mat_links}),
     )
-    .expect("nodegraph.apply ClayMat");
+    .expect("nodegraph.apply SurfaceMat");
     assert_eq!(applied["target_type"], "material");
-    assert_eq!(applied["target"], "ClayMat");
+    assert_eq!(applied["target"], "SurfaceMat");
     assert_eq!(applied["node_tree_type"], "ShaderNodeTree");
     assert_eq!(applied["mode"], "replace");
     assert_eq!(applied["removed_nodes"], 2);
@@ -475,14 +484,14 @@ fn rs07_materials_nodes_geonodes_compositor() {
 
     let graph = call(
         "nodegraph.inspect",
-        json!({"target_type": "material", "target": "ClayMat"}),
+        json!({"target_type": "material", "target": "SurfaceMat"}),
     )
-    .expect("inspect ClayMat");
+    .expect("inspect SurfaceMat");
     assert_eq!(graph["node_count"], 7);
     assert_eq!(graph["link_count"], 8);
     let noise = node(&graph, "Noise");
     assert_eq!(noise["type"], "ShaderNodeTexNoise");
-    assert_eq!(noise["label"], "Clay Noise");
+    assert_eq!(noise["label"], "Surface Noise");
     assert_eq!(noise["props"]["noise_dimensions"], "3D");
     assert_eq!(node(&graph, "Mix")["props"]["blend_type"], "MULTIPLY");
     assert_eq!(node(&graph, "TexCoord")["location"], json!([-900.0, 200.0]));
@@ -527,7 +536,7 @@ fn rs07_materials_nodes_geonodes_compositor() {
     let patched = call(
         "nodegraph.apply",
         json!({
-            "target_type": "material", "target": "ClayMat", "mode": "patch",
+            "target_type": "material", "target": "SurfaceMat", "mode": "patch",
             "nodes": [
                 {"name": "Noise", "inputs": {"Scale": 28.5}},
                 {"name": "Base Color", "type": "ShaderNodeRGB", "location": [-380, -300]},
@@ -554,15 +563,15 @@ fn rs07_materials_nodes_geonodes_compositor() {
 
     let graph = call(
         "nodegraph.inspect",
-        json!({"target_type": "material", "target": "ClayMat"}),
+        json!({"target_type": "material", "target": "SurfaceMat"}),
     )
-    .expect("inspect patched ClayMat");
+    .expect("inspect patched SurfaceMat");
     let noise = node(&graph, "Noise");
     close(
         num(&socket(noise, "inputs", "Scale")["default_value"]),
         28.5,
     );
-    assert_eq!(noise["label"], "Clay Noise");
+    assert_eq!(noise["label"], "Surface Noise");
     let principled = node(&graph, "Principled");
     close_arr(
         &socket(principled, "inputs", "Base Color")["default_value"],
@@ -730,11 +739,11 @@ fn rs07_materials_nodes_geonodes_compositor() {
     let group = call(
         "nodegraph.apply",
         json!({
-            "target_type": "node_group", "target": "ClaySurface",
+            "target_type": "node_group", "target": "SurfaceGroup",
             "node_group_type": "ShaderNodeTree", "mode": "replace",
             "interface": [
                 {"name": "Scale", "in_out": "INPUT", "socket_type": "NodeSocketFloat",
-                 "default": 2.5, "min": 0.0, "max": 10.0, "description": "Clay noise scale"},
+                 "default": 2.5, "min": 0.0, "max": 10.0, "description": "Noise scale"},
                 {"name": "Shader", "in_out": "OUTPUT", "socket_type": "NodeSocketShader"},
             ],
             "nodes": [
@@ -762,7 +771,7 @@ fn rs07_materials_nodes_geonodes_compositor() {
 
     let group_graph = call(
         "nodegraph.inspect",
-        json!({"target_type": "node_group", "target": "ClaySurface"}),
+        json!({"target_type": "node_group", "target": "SurfaceGroup"}),
     )
     .expect("node_group inspect");
     let scale = group_graph["interface"]
@@ -774,7 +783,7 @@ fn rs07_materials_nodes_geonodes_compositor() {
     assert_eq!(scale["in_out"], "INPUT");
     close(num(&scale["default_value"]), 2.5);
     close(num(&scale["min_value"]), 0.0);
-    assert_eq!(scale["description"], "Clay noise scale");
+    assert_eq!(scale["description"], "Noise scale");
     assert!(!scale["identifier"].as_str().unwrap().is_empty());
     assert!(socket(node(&group_graph, "Group Input"), "outputs", "Scale").is_object());
     assert!(socket(node(&group_graph, "Group Output"), "inputs", "Shader").is_object());
@@ -1379,7 +1388,7 @@ fn rs07_materials_nodes_geonodes_compositor() {
     for _ in 0..20 {
         call(
             "nodegraph.inspect",
-            json!({"target_type": "material", "target": "ClayMat"}),
+            json!({"target_type": "material", "target": "SurfaceMat"}),
         )
         .expect("timed nodegraph.inspect");
     }
@@ -1397,7 +1406,7 @@ fn rs07_materials_nodes_geonodes_compositor() {
     let apply_ms = t.elapsed().as_secs_f64() * 1000.0 / 10.0;
 
     eprintln!(
-        "RS07 timings: material.list {list_ms:.3} ms/call, nodegraph.inspect(7-node ClayMat) {inspect_ms:.3} ms/call, nodegraph.apply(patch 1 node) {apply_ms:.3} ms/call"
+        "RS07 timings: material.list {list_ms:.3} ms/call, nodegraph.inspect(7-node SurfaceMat) {inspect_ms:.3} ms/call, nodegraph.apply(patch 1 node) {apply_ms:.3} ms/call"
     );
 }
 

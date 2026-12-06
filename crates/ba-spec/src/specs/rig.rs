@@ -223,7 +223,7 @@ pub fn specs() -> Vec<CommandSpec> {
             examples: vec![
                 CommandExample {
                     params: json!({
-                        "object": "CTRL_Hero",
+                        "object": "Controls_Hero",
                         "create_empty_if_missing": true,
                         "controls": [
                             {
@@ -249,7 +249,7 @@ pub fn specs() -> Vec<CommandSpec> {
                 },
                 CommandExample {
                     params: json!({
-                        "object": "CTRL_Hero",
+                        "object": "Controls_Hero",
                         "controls": [{"name": "jaw_open", "default": 0.25}]
                     }),
                     note: "Update the jaw control's current value in place".into()
@@ -331,7 +331,7 @@ pub fn specs() -> Vec<CommandSpec> {
                             {
                                 "name": "jaw_open",
                                 "type": "SINGLE_PROP",
-                                "target": "CTRL_Hero",
+                                "target": "Controls_Hero",
                                 "data_path": "[\"jaw_open\"]"
                             }
                         ]
@@ -348,7 +348,7 @@ pub fn specs() -> Vec<CommandSpec> {
                             {
                                 "name": "column_height",
                                 "type": "TRANSFORMS",
-                                "target": "CTRL_Column",
+                                "target": "Controls_Column",
                                 "transform_type": "SCALE_Z",
                                 "transform_space": "WORLD_SPACE"
                             }

@@ -69,14 +69,13 @@ pub fn specs() -> Vec<CommandSpec> {
                  on an existing material, so repeated calls are idempotent. Procedural bump shorthand builds \
                  a Noise Texture -> Bump (or Voronoi Texture -> Bump) chain into the Principled Normal input; \
                  supplying noise_scale, noise_detail or voronoi_scale enables it with a default strength of \
-                 0.2. clay_preset=true applies matte warm-clay defaults (base colour, roughness 0.65, light \
-                 subsurface, noise bump) that explicit parameters override. Numeric colours are linear \
+                 0.2. There are no look presets: every value is explicit. Numeric colours are linear \
                  scene-referred RGB/RGBA; hex strings are sRGB and are converted to linear. When alpha < 1 \
                  the material switches to blended transparency. Optional assign_to names assign the material \
                  to slot 0 of those objects. For full node-graph control use nodegraph.apply instead."
             ).into(),
             when_to_use: (
-                "Use for the common case of one shaded surface with Principled controls or a clay preset. Use \
+                "Use for the common case of one shaded surface with Principled controls. Use \
                  nodegraph.apply for custom shader graphs beyond Principled/bump, and material.assign to \
                  attach an existing material to an object or specific faces."
             ).into(),
@@ -93,9 +92,9 @@ pub fn specs() -> Vec<CommandSpec> {
                     "base_color": color_schema("Base colour as linear [r, g, b] or [r, g, b, a] in 0..1, or an sRGB hex string such as '#ff6600'."),
                     "roughness": {"type": "number", "minimum": 0.0, "maximum": 1.0, "description": "Surface roughness, 0 = mirror and 1 = fully diffuse."},
                     "metallic": {"type": "number", "minimum": 0.0, "maximum": 1.0, "description": "Metallic weight, 0 = dielectric and 1 = metal."},
-                    "ior": {"type": "number", "minimum": 0.0, "maximum": 5.0, "description": "Index of refraction for dielectrics (default 1.45)."},
+                    "ior": {"type": "number", "minimum": 0.0, "maximum": 1000.0, "description": "Index of refraction for dielectrics (default 1.45)."},
                     "alpha": {"type": "number", "minimum": 0.0, "maximum": 1.0, "description": "Opacity, 0 = transparent and 1 = opaque; values below 1 enable blended transparency."},
-                    "subsurface_weight": {"type": "number", "minimum": 0.0, "maximum": 1.0, "description": "Subsurface scattering weight; skin and clay use small values (0.05-0.2)."},
+                    "subsurface_weight": {"type": "number", "minimum": 0.0, "maximum": 1.0, "description": "Subsurface scattering weight."},
                     "subsurface_scale": {"type": "number", "minimum": 0.0, "description": "Subsurface radius scale in metres."},
                     "coat_weight": {"type": "number", "minimum": 0.0, "maximum": 1.0, "description": "Clear-coat layer weight."},
                     "emission_color": color_schema("Emission colour as linear RGBA in 0..1, or an sRGB hex string."),
@@ -109,7 +108,6 @@ pub fn specs() -> Vec<CommandSpec> {
                     "noise_scale": {"type": "number", "exclusiveMinimum": 0.0, "description": "Noise texture scale in cycles per metre; implies a noise bump with default strength 0.2."},
                     "noise_detail": {"type": "number", "minimum": 0.0, "maximum": 16.0, "description": "Noise texture detail (fractal octaves); implies a noise bump."},
                     "voronoi_scale": {"type": "number", "exclusiveMinimum": 0.0, "description": "Voronoi cellular bump scale in cycles per metre; takes precedence over the noise bump."},
-                    "clay_preset": {"type": "boolean", "description": "Apply matte warm-clay defaults (base colour, roughness 0.65, light subsurface, noise bump); explicit parameters override them."},
                     "assign_to": {
                         "type": "array",
                         "items": {"type": "string", "minLength": 1},
@@ -124,13 +122,12 @@ pub fn specs() -> Vec<CommandSpec> {
                 "properties": {
                     "name": {"type": "string"},
                     "created": {"type": "boolean", "description": "True when the material did not exist before."},
-                    "clay_preset": {"type": "boolean", "description": "True when clay_preset was applied."},
                     "node_count": {"type": "integer", "description": "Number of nodes in the material's node tree."},
                     "assigned_to": {"type": "array", "items": {"type": "string"}, "description": "Objects that received the material in slot 0."},
                     "principled": principled_result(),
                     "bump": bump_result()
                 },
-                "required": ["name", "created", "clay_preset", "node_count", "assigned_to", "principled", "bump"]
+                "required": ["name", "created", "node_count", "assigned_to", "principled", "bump"]
             }),
             examples: vec![
                 CommandExample {
@@ -143,8 +140,15 @@ pub fn specs() -> Vec<CommandSpec> {
                     note: "Metallic copper from shorthand".into()
                 },
                 CommandExample {
-                    params: json!({"name": "Clay", "clay_preset": true}),
-                    note: "Warm matte clay with a procedural noise bump".into()
+                    params: json!({
+                        "name": "RoughStone",
+                        "base_color": "#8a8a85",
+                        "roughness": 0.8,
+                        "noise_scale": 9.0,
+                        "noise_detail": 3.0,
+                        "bump_strength": 0.2
+                    }),
+                    note: "Rough grey surface with a procedural noise bump".into()
                 },
                 CommandExample {
                     params: json!({
@@ -222,8 +226,8 @@ pub fn specs() -> Vec<CommandSpec> {
             }),
             examples: vec![
                 CommandExample {
-                    params: json!({"material": "Clay", "object": "Suzanne"}),
-                    note: "Assign Clay to slot 0".into()
+                    params: json!({"material": "RoughStone", "object": "Suzanne"}),
+                    note: "Assign RoughStone to slot 0".into()
                 },
                 CommandExample {
                     params: json!({"material": "Eyes", "object": "Suzanne", "slot_index": 1, "face_indices": [12, 13]}),

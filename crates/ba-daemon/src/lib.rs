@@ -58,7 +58,7 @@ use ba_commands::handlers::config;
 use blender_sys::BlenderEngine;
 use server::{ActorMsg, Shared};
 use std::os::unix::fs::PermissionsExt;
-use std::os::unix::net::{UnixListener, UnixStream};
+use ba_protocol::transport;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::Ordering;
 use std::sync::{Arc, mpsc};
@@ -121,7 +121,7 @@ fn prepare_socket_path(path: &Path) -> Result<(), String> {
         let _ = std::fs::set_permissions(parent, std::fs::Permissions::from_mode(0o700));
     }
     if path.exists() {
-        match UnixStream::connect(path) {
+        match transport::connect(path) {
             Ok(_) => {
                 return Err(format!(
                     "another ba-daemon is already listening on {}",
@@ -144,14 +144,17 @@ pub const GL_SHADER_CACHE_SIZE_ENV: &str = "__GL_SHADER_DISK_CACHE_SIZE";
 /// `None` to leave the environment alone.
 ///
 /// The driver default (1 GiB) is shared by every daemon on the machine; once other scenes'
-/// shaders fill it, ours are evicted and each fresh daemon recompiles them (clay contact
-/// sheet: ~9 s/frame instead of ~0.3 s). An existing value always wins, and
-/// `config.gl_shader_cache_size = 0` keeps the driver default.
+/// shaders fill it, ours are evicted and each fresh daemon recompiles them (one measured
+/// example: a 58-material contact sheet went from ~0.3 s to ~9 s per frame). An existing value
+/// always wins, `config.gl_shader_cache_size = 0` keeps the driver default, and nothing is
+/// exported unless an NVIDIA driver is present (`nvidia_present`; other drivers ignore it).
 pub fn gl_shader_cache_size_default(
     current: Option<&std::ffi::OsStr>,
     configured: u64,
+    nvidia_present: bool,
 ) -> Option<String> {
     match current {
+        _ if !nvidia_present => None,
         Some(value) if !value.is_empty() => None,
         _ if configured == 0 => None,
         _ => Some(configured.to_string()),
@@ -192,7 +195,7 @@ pub fn serve_session_with(opts: ServerOptions) -> Result<(), String> {
     let engine =
         BlenderEngine::init_default(opts.gpu).map_err(|e| format!("ba_init failed: {}", e))?;
 
-    let listener = UnixListener::bind(&socket_path)
+    let listener = transport::bind(&socket_path)
         .map_err(|e| format!("cannot bind {}: {}", socket_path.display(), e))?;
     std::fs::set_permissions(&socket_path, std::fs::Permissions::from_mode(0o600))
         .map_err(|e| format!("cannot chmod {}: {}", socket_path.display(), e))?;
@@ -220,7 +223,7 @@ pub fn serve_session_with(opts: ServerOptions) -> Result<(), String> {
 
     shared.shutdown.store(true, Ordering::SeqCst);
     // Wake the blocking accept() loop immediately without polling.
-    let _ = UnixStream::connect(&socket_path);
+    let _ = transport::connect(&socket_path);
     server::shutdown_streams(&shared);
     let _ = accept_handle.join();
     ba_commands::handlers::jobs::set_engine_ready(false);
@@ -286,20 +289,22 @@ mod tests {
         assert_eq!(four_gib, 4_294_967_296);
         // Unset (or empty): the configured budget is exported.
         assert_eq!(
-            gl_shader_cache_size_default(None, four_gib).as_deref(),
+            gl_shader_cache_size_default(None, four_gib, true).as_deref(),
             Some("4294967296")
         );
         assert_eq!(
-            gl_shader_cache_size_default(Some(OsStr::new("")), four_gib).as_deref(),
+            gl_shader_cache_size_default(Some(OsStr::new("")), four_gib, true).as_deref(),
             Some("4294967296")
         );
         // An existing value is never overridden.
         assert_eq!(
-            gl_shader_cache_size_default(Some(OsStr::new("1073741824")), four_gib),
+            gl_shader_cache_size_default(Some(OsStr::new("1073741824")), four_gib, true),
             None
         );
         // 0 keeps the driver default.
-        assert_eq!(gl_shader_cache_size_default(None, 0), None);
+        assert_eq!(gl_shader_cache_size_default(None, 0, true), None);
+        // Without an NVIDIA driver the variable is never exported.
+        assert_eq!(gl_shader_cache_size_default(None, four_gib, false), None);
     }
 
     #[test]

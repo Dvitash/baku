@@ -46,4 +46,4 @@ pub use session::{
     DEFAULT_SESSION, DaemonLauncher, SessionClient, SessionManager, SessionRecord, SessionState,
     SessionStatus,
 };
-pub use vram::{GpuMemory, MIN_WORKER_VRAM_MIB, VRAM_HEADROOM_MIB};
+pub use vram::{GpuMemory, GpuMemoryBackend, MIN_WORKER_VRAM_MIB, VRAM_HEADROOM_MIB};

@@ -72,19 +72,19 @@ fn timing_props() -> Value {
             "default": "BEZIER",
             "description": "Default interpolation for keys that do not specify one."
         },
-        "stepped_on_2s": {
-            "type": "boolean",
-            "default": false,
-            "description": "Attach a STEPPED F-curve modifier holding each pose for two frames (frame_step=2, frame_offset=1)."
-        },
         "frame_step": {
             "type": "number",
             "minimum": 1,
-            "description": "Explicit STEPPED modifier frame step; implies stepping even without stepped_on_2s."
+            "description": "Hold each evaluated pose for this many frames by attaching (or updating) a STEPPED F-curve modifier on every touched channel. Omit for no stepping."
         },
         "frame_offset": {
             "type": "number",
-            "description": "STEPPED modifier frame offset (default 1)."
+            "description": "STEPPED modifier frame offset, the frame the holds are aligned to (default 1). Only used with frame_step."
+        },
+        "stepped_on_2s": {
+            "type": "boolean",
+            "deprecated": true,
+            "description": "Deprecated alias for frame_step: 2 (kept for old callers; the result carries a warning). Use frame_step."
         },
         "include_all_fcurves": {
             "type": "boolean",
@@ -111,9 +111,9 @@ fn keyframe_variants() -> Value {
                 },
                 "keys": {"type": "array", "minItems": 1, "items": key_item_schema()},
                 "interpolation": timing_props()["interpolation"].clone(),
-                "stepped_on_2s": timing_props()["stepped_on_2s"].clone(),
                 "frame_step": timing_props()["frame_step"].clone(),
                 "frame_offset": timing_props()["frame_offset"].clone(),
+                "stepped_on_2s": timing_props()["stepped_on_2s"].clone(),
                 "include_all_fcurves": timing_props()["include_all_fcurves"].clone()
             },
             "required": ["object", "data_path", "keys"],
@@ -131,9 +131,9 @@ fn keyframe_variants() -> Value {
                     }
                 },
                 "interpolation": timing_props()["interpolation"].clone(),
-                "stepped_on_2s": timing_props()["stepped_on_2s"].clone(),
                 "frame_step": timing_props()["frame_step"].clone(),
                 "frame_offset": timing_props()["frame_offset"].clone(),
+                "stepped_on_2s": timing_props()["stepped_on_2s"].clone(),
                 "include_all_fcurves": timing_props()["include_all_fcurves"].clone()
             },
             "required": ["batch"],
@@ -147,9 +147,9 @@ pub fn specs() -> Vec<CommandSpec> {
         CommandSpec {
             name: "anim.keyframe".into(),
             category: "animation".into(),
-            summary: "Insert keyframes on one or many objects, with layered actions and optional stepped-on-2s timing.".into(),
-            description: "Inserts keyframes for a single object/path or declaratively for many objects in one call. Supports vector paths (location, rotation_euler, scale) with either a scalar value plus 'index' or a full 2/3/4-element value list, scalar RNA paths, and custom-property paths such as '[\"jaw_open\"]'. Keys are written through Blender 5.x layered actions/channelbags, so the result reports only the F-curves touched by this call (set include_all_fcurves=true to return every F-curve on the object's action), each with its keyframe count and modifiers. Per-key interpolation and easing may be supplied; a default interpolation applies otherwise. Set stepped_on_2s=true (or frame_step=N) to attach a STEPPED F-curve modifier so poses hold every N frames (default 2, offset 1) for classic on-twos animation. The scene's current frame is re-evaluated after insertion so no stale property values are left behind.".into(),
-            when_to_use: "Use to author motion over time, including stepped/on-twos timing. Use rna.set or object.transform to pose the scene at a single moment with no animation; use rig.drive for a continuous procedural relationship instead of baked keys.".into(),
+            summary: "Insert keyframes on one or many objects, with layered actions, per-key interpolation/easing and optional stepped timing.".into(),
+            description: "Inserts keyframes for a single object/path or declaratively for many objects in one call. Supports vector paths (location, rotation_euler, scale) with either a scalar value plus 'index' or a full 2/3/4-element value list, scalar RNA paths, and custom-property paths such as '[\"jaw_open\"]'. Keys are written through Blender 5.x layered actions/channelbags, so the result reports only the F-curves touched by this call (set include_all_fcurves=true to return every F-curve on the object's action), each with its keyframe count and modifiers. Per-key interpolation and easing may be supplied; a default interpolation applies otherwise. Set frame_step=N (and optionally frame_offset) to attach a STEPPED F-curve modifier so poses hold for N frames; omit it for continuous motion. The scene's current frame is re-evaluated after insertion so no stale property values are left behind.".into(),
+            when_to_use: "Use to author motion over time, including stepped (held) timing. Use rna.set or object.transform to pose the scene at a single moment with no animation; use rig.drive for a continuous procedural relationship instead of baked keys.".into(),
             side_effects: "Creates or extends an action on each object, inserts keyframes, may attach a STEPPED F-curve modifier, and re-evaluates the dependency graph. Marks the scene dirty; does not change the scene frame.".into(),
             cost_hint: "< 1 ms per object for a handful of keys".into(),
             params_schema: json!({ "type": "object", "anyOf": keyframe_variants() }),
@@ -203,9 +203,11 @@ pub fn specs() -> Vec<CommandSpec> {
                         "items": {"type": "number"},
                         "description": "Inclusive [first, last] keyed frame, or null when nothing was keyed."
                     },
-                    "stepped": {"type": "boolean"},
-                    "stepped_frame_step": {"type": ["number", "null"]},
-                    "previous_frame": {"type": "number"}
+                    "stepped": {"type": "boolean", "description": "True when a STEPPED modifier was applied (frame_step given)."},
+                    "frame_step": {"type": ["number", "null"], "description": "STEPPED frame step applied, or null without stepping."},
+                    "frame_offset": {"type": ["number", "null"], "description": "STEPPED frame offset applied, or null without stepping."},
+                    "previous_frame": {"type": "number"},
+                    "warnings": {"type": "array", "items": {"type": "string"}, "description": "Non-fatal notes, for example use of a deprecated parameter."}
                 },
                 "required": ["keys_inserted", "objects", "frame_range", "stepped", "previous_frame"],
                 "additionalProperties": false
@@ -217,9 +219,9 @@ pub fn specs() -> Vec<CommandSpec> {
                         "data_path": "rotation_euler",
                         "index": 0,
                         "keys": [[1, 0.0], [12, 0.35, "BEZIER"], [24, 0.0]],
-                        "stepped_on_2s": true
+                        "frame_step": 2
                     }),
-                    note: "Nod the head on twos across 24 frames".into()
+                    note: "Nod an object across 24 frames, holding each pose for 2 frames".into()
                 },
                 CommandExample {
                     params: json!({
@@ -253,7 +255,7 @@ pub fn specs() -> Vec<CommandSpec> {
             category: "animation".into(),
             summary: "Add, list or clear F-curve modifiers on an object's animated channels.".into(),
             description: "Manages procedural modifiers on an object's F-curves. action='add' attaches one modifier of the requested type (STEPPED, NOISE, CYCLES, LIMITS or GENERATOR) to every matching fcurve and sets the supplied RNA properties; action='list' reports the modifiers on matching fcurves; action='clear' removes modifiers matching the optional name/type, or every modifier on matching fcurves when neither is supplied. Filtering by data_path and index narrows which fcurves are touched. The object must already be animated for add; no matching fcurve raises NOT_FOUND. Use anim.keyframe to create the underlying keys first.".into(),
-            when_to_use: "Use to layer procedural variation or hold timing on already-keyed channels (for example a NOISE wobble or a STEPPED hold). Use anim.keyframe with stepped_on_2s for simple hold-on-twos at authoring time, and rig.drive for transform relationships.".into(),
+            when_to_use: "Use to layer procedural variation or hold timing on already-keyed channels (for example a NOISE wobble or a STEPPED hold). Use anim.keyframe with frame_step for stepped timing at authoring time, and rig.drive for transform relationships.".into(),
             side_effects: "Adds or removes F-curve modifiers and re-evaluates the dependency graph. Marks the scene dirty.".into(),
             cost_hint: "< 1 ms".into(),
             params_schema: json!({

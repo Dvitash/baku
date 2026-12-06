@@ -1,12 +1,14 @@
 //! End-to-end in-process Rust proof binary linking libblender_agent.so directly.
 //!
-//! Opens the real clay.blend (122 objects, 58 materials, 78 drivers, haze),
-//! mutates CTRL_worker["jaw_open"], evaluates depsgraph, renders:
-//! - 1080p EEVEE frame (Vulkan, RTX 5090)
+//! Opens any .blend (first argument or `BA_PROOF_SCENE`; the factory startup scene when neither
+//! is given), adds a control empty with a custom property, mutates it, evaluates the depsgraph and
+//! renders:
+//! - a 1080p EEVEE frame (whatever GPU backend Blender brings up: Vulkan, Metal or OpenGL)
 //! - 320x180 fast previews (EEVEE simplify=0 & Workbench simplify=0)
-//! - 16-frame EEVEE animation range via ONE RE_RenderAnim call
-//! - Cycles OptiX & CUDA frames on RTX 5090
-//! - Embedded Python capability check (ba_python_exec)
+//! - a 16-frame EEVEE animation range via ONE RE_RenderAnim call
+//! - one Cycles frame per GPU backend that activates on this machine (OptiX, CUDA, HIP, Metal,
+//!   oneAPI), reporting the others as unavailable
+//! - an embedded Python capability check (ba_python_exec)
 
 use blender_sys::BlenderEngine;
 use std::env;
@@ -43,57 +45,61 @@ fn check_png_stats(path: &std::path::Path) -> (u32, u32, f32, bool) {
     (w, h, (mean * 10000.0).round() / 10000.0, max_l < 0.005)
 }
 
+const CONTROL: &str = "BA_ProofControl";
+const PROP: &str = "amount";
+
 fn main() {
-    let home = env::var("HOME").expect("HOME not set");
-    let lib_dir = env::var("BLENDER_AGENT_LIB_DIR")
+    let lib_path = blender_sys::default_lib_path();
+    let scene_path = env::args_os()
+        .nth(1)
         .map(PathBuf::from)
-        .unwrap_or_else(|_| PathBuf::from(&home).join("opt").join("blender-agent-lib"));
-    let clay_path = env::var("CLAY_BLEND")
-        .map(PathBuf::from)
-        .unwrap_or_else(|_| {
-            PathBuf::from(&home).join("workspace/creator-blender/blender-kit/out/clay/clay.blend")
+        .or_else(|| env::var_os("BA_PROOF_SCENE").map(PathBuf::from))
+        .or_else(|| {
+            let old = env::var_os("CLAY_BLEND")?;
+            eprintln!("[ba-proof] warning: CLAY_BLEND is deprecated; use BA_PROOF_SCENE");
+            Some(PathBuf::from(old))
         });
     let out_dir = env::var("PROOF_OUT_DIR")
         .map(PathBuf::from)
-        .unwrap_or_else(|_| PathBuf::from(&home).join("workspace/blender-agent/proof_out"));
+        .unwrap_or_else(|_| env::temp_dir().join("ba-proof-out"));
     std::fs::create_dir_all(&out_dir).expect("mkdir proof_out");
 
     // 1. In-process init
     let t_init = Instant::now();
-    let eng =
-        BlenderEngine::init(lib_dir.join("libblender_agent.so"), true).expect("ba_init failed");
+    let eng = BlenderEngine::init(&lib_path, true).expect("ba_init failed");
     let init_ms = t_init.elapsed().as_secs_f64() * 1000.0;
 
     let gpu_info: serde_json::Value = serde_json::from_str(&eng.gpu_info_json().unwrap()).unwrap();
 
-    // 2. Open real clay.blend
+    // 2. Open the scene (or keep the factory startup scene)
     let t_open = Instant::now();
-    let obj_count = eng
-        .file_open(&clay_path, false)
-        .expect("file_open clay.blend failed");
+    let obj_count = match &scene_path {
+        Some(path) => eng.file_open(path, false).expect("file_open failed"),
+        None => -1,
+    };
     let open_ms = t_open.elapsed().as_secs_f64() * 1000.0;
 
-    // 3. Measure CTRL_worker["jaw_open"] property set latency (median of 100)
-    let jaw_before = eng
-        .custom_prop_get_f64("CTRL_worker", "jaw_open")
-        .expect("get jaw_open");
+    // 3. Measure custom property set latency on a control empty (median of 100)
+    eng.object_create("EMPTY", CONTROL)
+        .expect("create control empty");
+    eng.custom_prop_set_f64(CONTROL, PROP, 0.0)
+        .expect("create control property");
+    let prop_before = eng.custom_prop_get_f64(CONTROL, PROP).expect("get prop");
     let mut set_us = Vec::with_capacity(100);
     for i in 0..100 {
         let v = (i as f64) / 100.0;
         let t0 = Instant::now();
-        eng.custom_prop_set_f64("CTRL_worker", "jaw_open", v)
-            .expect("set jaw_open");
+        eng.custom_prop_set_f64(CONTROL, PROP, v).expect("set prop");
         set_us.push(t0.elapsed().as_secs_f64() * 1_000_000.0);
     }
     set_us.sort_by(|a, b| a.partial_cmp(b).unwrap());
     let prop_set_median_us = set_us[50];
 
-    eng.custom_prop_set_f64("CTRL_worker", "jaw_open", 0.92)
-        .unwrap();
+    eng.custom_prop_set_f64(CONTROL, PROP, 0.92).unwrap();
     let t_dg = Instant::now();
     eng.depsgraph_update().unwrap();
     let dg_update_ms = t_dg.elapsed().as_secs_f64() * 1000.0;
-    let jaw_after = eng.custom_prop_get_f64("CTRL_worker", "jaw_open").unwrap();
+    let prop_after = eng.custom_prop_get_f64(CONTROL, PROP).unwrap();
 
     // 4. Compact scene inspect latency
     let t_insp = Instant::now();
@@ -101,8 +107,8 @@ fn main() {
     let inspect_ms = t_insp.elapsed().as_secs_f64() * 1000.0;
     let inspect_bytes = insp_str.len();
 
-    // 5. Render 1080p EEVEE frame (Vulkan) — 1st compile + 2nd warm
-    let f1080_1 = out_dir.join("clay_1080p_1st.png");
+    // 5. Render 1080p EEVEE frame — 1st compile + 2nd warm
+    let f1080_1 = out_dir.join("eevee_1080p_1st.png");
     let r1080_1 = eng
         .render_frame(
             f1080_1.to_str().unwrap(),
@@ -116,7 +122,7 @@ fn main() {
         .expect("render 1080p 1st failed");
     let (w1, h1, luma1, blank1) = check_png_stats(&f1080_1);
 
-    let f1080_2 = out_dir.join("clay_1080p_warm.png");
+    let f1080_2 = out_dir.join("eevee_1080p_warm.png");
     let r1080_2 = eng
         .render_frame(
             f1080_2.to_str().unwrap(),
@@ -196,7 +202,7 @@ fn main() {
     }
     .expect("render_anim 16 frames failed");
 
-    // 8. 16-frame animation at 1080p 12spp (matching clay.blend production settings!)
+    // 8. 16-frame animation at 1080p 12spp
     let anim1080_dir = out_dir.join("anim16_1080p");
     std::fs::create_dir_all(&anim1080_dir).unwrap();
     let anim16_1080 = unsafe {
@@ -216,34 +222,37 @@ fn main() {
     }
     .expect("render_anim 16 frames 1080p failed");
 
-    // 9. Prove Cycles OptiX & CUDA in-process on RTX 5090 (tiny 320x180 8spp)
-    let optix_dev = eng
-        .cycles_set_device("OPTIX")
-        .unwrap_or_else(|e| format!(r#"{{"err":"{}"}}"#, e));
-    let f_optix = out_dir.join("clay_cycles_optix.png");
-    let r_optix = eng.render_frame(
-        f_optix.to_str().unwrap(),
-        Some("CYCLES"),
-        Some(15),
-        320,
-        180,
-        8,
-        -1,
-    );
-
-    let cuda_dev = eng
-        .cycles_set_device("CUDA")
-        .unwrap_or_else(|e| format!(r#"{{"err":"{}"}}"#, e));
-    let f_cuda = out_dir.join("clay_cycles_cuda.png");
-    let r_cuda = eng.render_frame(
-        f_cuda.to_str().unwrap(),
-        Some("CYCLES"),
-        Some(15),
-        320,
-        180,
-        8,
-        -1,
-    );
+    // 9. Cycles in-process on every GPU backend this machine has (tiny 320x180 8spp)
+    let mut cycles = serde_json::Map::new();
+    for backend in ["OPTIX", "CUDA", "HIP", "METAL", "ONEAPI"] {
+        let entry = match eng.cycles_set_device(backend) {
+            Err(e) => serde_json::json!({"available": false, "err": e.to_string()}),
+            Ok(devices) => {
+                let file = out_dir.join(format!("cycles_{}.png", backend.to_lowercase()));
+                let render = match eng.render_frame(
+                    file.to_str().unwrap(),
+                    Some("CYCLES"),
+                    Some(15),
+                    320,
+                    180,
+                    8,
+                    -1,
+                ) {
+                    Ok(r) => {
+                        let (w, h, luma, blank) = check_png_stats(&file);
+                        serde_json::json!({"ok": true, "ms": (r.render_ms * 100.0).round() / 100.0, "w": w, "h": h, "mean_luma": luma, "is_blank": blank})
+                    }
+                    Err(e) => serde_json::json!({"ok": false, "err": e.to_string()}),
+                };
+                serde_json::json!({
+                    "available": true,
+                    "devices": serde_json::from_str::<serde_json::Value>(&devices).unwrap_or(serde_json::Value::String(devices)),
+                    "render": render,
+                })
+            }
+        };
+        cycles.insert(backend.to_lowercase(), entry);
+    }
 
     // 10. Prove embedded Python agent capability (ba_python_exec)
     let py_res = eng.python_exec("import bpy; print('hello from embedded python'); result = {'objects': len(bpy.data.objects)}").unwrap();
@@ -252,10 +261,11 @@ fn main() {
         "blender_version": eng.version(),
         "gpu": gpu_info,
         "init_ms": (init_ms * 100.0).round() / 100.0,
-        "open_clay_ms": (open_ms * 100.0).round() / 100.0,
-        "clay_objects": obj_count,
-        "jaw_open_before": jaw_before,
-        "jaw_open_after": jaw_after,
+        "scene": scene_path.as_ref().map(|p| p.display().to_string()),
+        "open_scene_ms": (open_ms * 100.0).round() / 100.0,
+        "scene_objects": obj_count,
+        "prop_before": prop_before,
+        "prop_after": prop_after,
         "prop_set_median_us": (prop_set_median_us * 100.0).round() / 100.0,
         "depsgraph_update_ms": (dg_update_ms * 100.0).round() / 100.0,
         "scene_inspect_ms": (inspect_ms * 100.0).round() / 100.0,
@@ -278,26 +288,7 @@ fn main() {
             "total_ms": (anim16_1080.total_ms * 100.0).round() / 100.0,
             "per_frame_ms": ((anim16_1080.total_ms / anim16_1080.frames_rendered as f64) * 100.0).round() / 100.0,
         },
-        "cycles_optix": {
-            "devices": serde_json::from_str::<serde_json::Value>(&optix_dev).unwrap_or(serde_json::Value::String(optix_dev)),
-            "render": match r_optix {
-                Ok(r) => {
-                    let (w, h, luma, blank) = check_png_stats(&f_optix);
-                    serde_json::json!({"ok": true, "ms": (r.render_ms * 100.0).round() / 100.0, "w": w, "h": h, "mean_luma": luma, "is_blank": blank})
-                }
-                Err(e) => serde_json::json!({"ok": false, "err": e.to_string()}),
-            }
-        },
-        "cycles_cuda": {
-            "devices": serde_json::from_str::<serde_json::Value>(&cuda_dev).unwrap_or(serde_json::Value::String(cuda_dev)),
-            "render": match r_cuda {
-                Ok(r) => {
-                    let (w, h, luma, blank) = check_png_stats(&f_cuda);
-                    serde_json::json!({"ok": true, "ms": (r.render_ms * 100.0).round() / 100.0, "w": w, "h": h, "mean_luma": luma, "is_blank": blank})
-                }
-                Err(e) => serde_json::json!({"ok": false, "err": e.to_string()}),
-            }
-        },
+        "cycles": cycles,
         "python_exec": serde_json::from_str::<serde_json::Value>(&py_res).unwrap_or(serde_json::Value::String(py_res)),
     });
 

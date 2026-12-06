@@ -525,14 +525,22 @@ fn value_at(value: &KeyValue, component: Option<usize>) -> f64 {
     }
 }
 
-/// `anim.keyframe`: single or batch keyframe insertion with stepped-on-2s support.
+/// `anim.keyframe`: single or batch keyframe insertion with optional stepped timing.
 pub fn handle_keyframe(
     ctx: &mut CommandContext<'_>,
     params: &Value,
 ) -> Result<Value, CommandError> {
     let default_interpolation =
         parse_interpolation(params.get("interpolation"), "BEZIER", "Parameter")?;
+    let mut warnings: Vec<String> = Vec::new();
+    // Deprecated alias for frame_step: 2.
     let stepped_param = optional_bool(params, "stepped_on_2s", false);
+    if params.get("stepped_on_2s").is_some() {
+        warnings.push(
+            "stepped_on_2s is deprecated; pass frame_step (for example frame_step: 2) instead."
+                .to_string(),
+        );
+    }
     let include_all_fcurves = optional_bool(params, "include_all_fcurves", false);
     let frame_step = match params.get("frame_step") {
         None | Some(Value::Null) => 2.0,
@@ -717,8 +725,10 @@ pub fn handle_keyframe(
         "objects": objects,
         "frame_range": frame_range,
         "stepped": stepped,
-        "stepped_frame_step": if stepped { json!(frame_step) } else { Value::Null },
+        "frame_step": if stepped { json!(frame_step) } else { Value::Null },
+        "frame_offset": if stepped { json!(frame_offset) } else { Value::Null },
         "previous_frame": round5(previous),
+        "warnings": warnings,
     }))
 }
 

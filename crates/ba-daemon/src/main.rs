@@ -165,15 +165,18 @@ fn main() {
         }
     }
 
-    // Still single-threaded: set the shader cache budget before Blender loads the GPU driver.
+    // Still single-threaded: set the NVIDIA shader cache budget before Blender loads the GPU
+    // driver (only when an NVIDIA driver is installed).
     if let Some(path) = &opts.config_path {
         ba_commands::handlers::config::set_config_path_override(Some(path.clone()));
     }
     let (config, _) = ba_commands::handlers::config::load_config();
     let current = std::env::var_os(ba_daemon::GL_SHADER_CACHE_SIZE_ENV);
-    if let Some(size) =
-        ba_daemon::gl_shader_cache_size_default(current.as_deref(), config.gl_shader_cache_size)
-    {
+    if let Some(size) = ba_daemon::gl_shader_cache_size_default(
+        current.as_deref(),
+        config.gl_shader_cache_size,
+        ba_protocol::platform::gpu_vendor_present(ba_protocol::platform::GpuVendor::Nvidia),
+    ) {
         // SAFETY: no other threads exist yet, so nothing reads the environment concurrently.
         unsafe { std::env::set_var(ba_daemon::GL_SHADER_CACHE_SIZE_ENV, size) };
     }
