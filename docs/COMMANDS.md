@@ -2204,7 +2204,7 @@ Set any writable Blender RNA property by path, with type validation. Use a dedic
 | Parameter | Type | Required | Description |
 | --- | --- | --- | --- |
 | `path` | string (len >= 1) | yes | Writable RNA path (attribute, collection index, or custom-property key). |
-| `value` | any | yes | New value: scalar, string, boolean, null, vector/array, or an existing datablock name. |
+| `value` | any | yes | Any JSON value of the property's type. A number, string, boolean, null, vector/array, or an existing datablock name; a STRING property takes a JSON string ("[\"prop\"]" for the text ["prop"]). |
 
 Also accepts the [job options](#job-options) to run as a background job.
 
@@ -2213,11 +2213,16 @@ Also accepts the [job options](#job-options) to run as a background job.
 | Field | Type | Description |
 | --- | --- | --- |
 | `changed` | boolean | — |
+| `driver` | object | Present when the path is inside animation_data.drivers[N]: that driver re-evaluated after the write. issues are scene.validate's invalid_driver issues for it (message, fix_hint, fix). |
+| `driver.is_valid` | boolean | — |
+| `driver.issues` | array<object> | — |
+| `driver.rna_path` | string | — |
 | `path` | string | — |
 | `previous` | any | — |
 | `rna_type` | null | string | — |
 | `type` | string | — |
 | `value` | any | — |
+| `warnings` | array<string> | Non-fatal notes, e.g. the written driver still does not resolve. |
 
 #### Examples
 
@@ -6635,6 +6640,7 @@ Also accepts the [job options](#job-options) to run as a background job.
 | `info_count` | integer (min 0) | Issues with severity info. |
 | `issues` | array<object> | — |
 | `issues[].code` | string | Machine-readable check code: missing_camera, non_simple_driver, invalid_driver, dependency_cycle, zero_energy_light, empty_mesh, missing_image, no_material, invalid_resolution, invalid_samples, zero_scale. |
+| `issues[].fix` | object | fix_hint as a ready-to-send command and params object (send params as-is with --json or as the MCP tool's arguments). A value in <angle brackets> is a placeholder to replace; otherwise it is derived (e.g. the nearest property name on the driver target that resolves). |
 | `issues[].fix_hint` | string | The command that repairs the issue in place, when there is one (invalid_driver: rna.set on the exact driver/variable/target path). |
 | `issues[].message` | string | — |
 | `issues[].object` | null | string | Offending object or datablock name; null for scene-level issues. |

@@ -18,6 +18,8 @@
 //! SHIM_TODO(ba_ops_call: int32_t ba_ops_call(const char *idname, const char *args_json, const char *override_json, char **out_json))
 //! so @BT@ops.call@BT@ can execute without touching Python.
 
+use crate::handlers::health::health_facts;
+use crate::handlers::scene::push_health_issues;
 use crate::handlers::session::map_shim_err;
 use crate::{CommandContext, HandlerRegistry};
 use ba_protocol::{CommandError, ErrorCode};
@@ -485,6 +487,11 @@ fn choose_mode(
         ));
     }
     if let Some(array) = value.as_array() {
+        if array_length == 0
+            && let Some(scalar @ ("STRING" | "ENUM" | "INT" | "FLOAT" | "BOOLEAN")) = rna_type
+        {
+            return Err(type_mismatch(path, scalar, value));
+        }
         if array_length > 0 && array.len() as u64 != array_length {
             return Err(CommandError::new(
                 ErrorCode::ValidationError,
@@ -515,11 +522,7 @@ fn choose_mode(
         return match rna_type {
             Some("BOOLEAN") => Ok(SetMode::Bool),
             None => Ok(SetMode::Shim),
-            Some(other) => Err(CommandError::new(
-                ErrorCode::ValidationError,
-                format!("'{}' is {} and does not accept a boolean", path, other),
-            )
-            .with_hint("Call rna.get to inspect the current value and RNA type.")),
+            Some(other) => Err(type_mismatch(path, other, value)),
         };
     }
     if let Some(number) = value.as_number() {
@@ -537,27 +540,104 @@ fn choose_mode(
             Some("FLOAT") => Ok(SetMode::F64),
             Some("ENUM") => Ok(SetMode::Shim),
             None => Ok(SetMode::Shim),
-            Some(other) => Err(CommandError::new(
-                ErrorCode::ValidationError,
-                format!("'{}' is {} and does not accept a number", path, other),
-            )),
+            Some(other) => Err(type_mismatch(path, other, value)),
         };
     }
     if value.is_string() {
         return match rna_type {
             Some("STRING") | Some("ENUM") => Ok(SetMode::Str),
             Some("POINTER") | None => Ok(SetMode::Shim),
-            Some(other) => Err(CommandError::new(
-                ErrorCode::ValidationError,
-                format!("'{}' is {} and does not accept a string", path, other),
-            )
-            .with_hint("For pointer properties pass the target data-block name; use rna.get to check fixed_type.")),
+            Some(other) => Err(type_mismatch(path, other, value)),
         };
     }
     Err(CommandError::new(
         ErrorCode::ValidationError,
         format!("Unsupported value type for '{}'", path),
     ))
+}
+
+/// The VALIDATION_ERROR for a value of the wrong JSON type: names what arrived and the params to
+/// send instead, for --json / MCP and for the CLI's --value flag (which reads its text as JSON).
+fn type_mismatch(path: &str, rna_type: &str, value: &Value) -> CommandError {
+    let got = match value {
+        Value::Null => "null",
+        Value::Bool(_) => "boolean",
+        Value::Number(_) => "number",
+        Value::String(_) => "string",
+        Value::Array(_) => "array",
+        Value::Object(_) => "object",
+    };
+    let text = value.as_str().map(str::trim);
+    let (wanted, example) = match rna_type {
+        "STRING" | "ENUM" => (
+            "a JSON string",
+            json!(text.map_or_else(|| value.to_string(), str::to_string)),
+        ),
+        "INT" => (
+            "a JSON number (a whole number)",
+            json!(text.and_then(|t| t.parse::<i64>().ok()).unwrap_or(1)),
+        ),
+        "FLOAT" => (
+            "a JSON number",
+            json!(text.and_then(|t| t.parse::<f64>().ok()).unwrap_or(1.0)),
+        ),
+        "BOOLEAN" => (
+            "a JSON boolean",
+            json!(text.map_or(value.as_f64() != Some(0.0), |t| !matches!(
+                t.to_ascii_lowercase().as_str(),
+                "false" | "0" | "no" | "off"
+            ))),
+        ),
+        _ => (
+            "a datablock name string, {\"id_kind\", \"name\"} or null",
+            json!("<datablock name>"),
+        ),
+    };
+    let params = json!({"path": path, "value": example});
+    CommandError::new(
+        ErrorCode::ValidationError,
+        format!(
+            "'{path}' is {} {rna_type} property and needs {wanted}; got a JSON {got}: {value}",
+            if matches!(rna_type, "ENUM" | "INT") {
+                "an"
+            } else {
+                "a"
+            }
+        ),
+    )
+    .with_hint(format!(
+        "{} The CLI reads --value as JSON, so the typed flag form is --value {}.",
+        command_hint("rna.set", &params),
+        shell_quote(&example.to_string())
+    ))
+    .with_details(json!({
+        "path": path,
+        "rna_type": rna_type,
+        "received_type": got,
+        "received": value,
+        "suggested_value": example,
+    }))
+}
+
+/// One params object usable verbatim from both front doors: as the MCP tool's arguments and in a
+/// complete, shell-quoted `ba <command> --json '...'` line.
+pub(crate) fn command_hint(command: &str, params: &Value) -> String {
+    format!(
+        "Send params {params} (the MCP tool's arguments; CLI: ba {command} --json {}).",
+        shell_quote(&params.to_string())
+    )
+}
+
+/// POSIX shell word for `text`: bare when it is plainly safe, else single-quoted.
+fn shell_quote(text: &str) -> String {
+    let bare = !text.is_empty()
+        && text
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b"._-/".contains(&b));
+    match bare {
+        true => text.to_string(),
+        false => format!("'{}'", text.replace('\'', "'\\''")),
+    }
 }
 
 fn shim_set(
@@ -644,6 +724,170 @@ fn shim_set(
 }
 
 pub fn handle_set(ctx: &mut CommandContext<'_>, params: &Value) -> Result<Value, CommandError> {
+    let mut out = set_value(ctx, params)?;
+    let path = params.get("path").and_then(Value::as_str).unwrap_or("");
+    if let Some(driver) = parse_rna_path(path)
+        .ok()
+        .and_then(|segments| driver_check(ctx.engine, &segments))
+    {
+        if driver["is_valid"] == false {
+            let problems: Vec<&str> = driver["issues"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .filter_map(|issue| issue["message"].as_str())
+                .collect();
+            out["warnings"] = json!([format!(
+                "The driver is still invalid after this write: {}",
+                problems.join("; ")
+            )]);
+        }
+        out["driver"] = driver;
+    }
+    Ok(out)
+}
+
+/// After a write under `animation_data.drivers[N]`: re-evaluate and report whether that driver is
+/// valid now, with scene.validate's invalid_driver issues (message, fix_hint, fix) when it is not.
+fn driver_check(engine: &BlenderEngine, segments: &[RnaSeg]) -> Option<Value> {
+    let at = segments.windows(3).position(|w| {
+        matches!(w, [RnaSeg::Attr(a), RnaSeg::Attr(d), RnaSeg::Index(_)]
+            if a == "animation_data" && d == "drivers")
+    })?;
+    let prefix = canonical_path(&segments[..at + 3]);
+    let health = health_facts(engine, 0).ok()?;
+    let mine: Vec<Value> = health["invalid_drivers"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter(|item| {
+            item["rna_path"].as_str().is_some_and(|p| {
+                p.strip_prefix(prefix.as_str())
+                    .is_some_and(|rest| rest.is_empty() || rest.starts_with('.'))
+            })
+        })
+        .cloned()
+        .collect();
+    let mut issues = Vec::new();
+    push_health_issues(engine, &mut issues, &json!({"invalid_drivers": mine}));
+    Some(json!({"rna_path": prefix, "is_valid": issues.is_empty(), "issues": issues}))
+}
+
+/// A data path on a driver target's datablock (`<target_rna>.id`) that resolves and is closest to
+/// the unresolved `data_path`: a JSON-quoted path decoded once, else the failing segment replaced
+/// by the nearest name available there (property identifier, collection key, or an object's
+/// custom property). None when nothing is close.
+pub(crate) fn suggest_target_path(
+    engine: &BlenderEngine,
+    target_rna: &str,
+    data_path: &str,
+) -> Option<String> {
+    let id_path = format!("{target_rna}.id");
+    let join = |rel: &str| match rel.starts_with('[') {
+        true => format!("{id_path}{rel}"),
+        false => format!("{id_path}.{rel}"),
+    };
+    let resolves =
+        |segments: &[RnaSeg]| engine.rna_prop_info_json(&canonical_path(segments)).is_ok();
+    let base = parse_rna_path(&id_path).ok()?.len();
+    if let Ok(decoded) = serde_json::from_str::<String>(data_path)
+        && parse_rna_path(&join(&decoded)).is_ok_and(|segments| resolves(&segments))
+    {
+        return Some(decoded);
+    }
+    let mut segments = parse_rna_path(&join(data_path)).ok()?;
+    let failing = (base..segments.len()).find(|&end| !resolves(&segments[..=end]))?;
+    let resolved = canonical_path(&segments[..failing]);
+    let children: Value = engine
+        .inspect_op_json("rna_children", &json!({"path": resolved}).to_string())
+        .ok()
+        .and_then(|raw| serde_json::from_str(&raw).ok())?;
+    let available = children["available"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(Value::as_str);
+    let (typed, mut candidates): (String, Vec<String>) = match &segments[failing] {
+        RnaSeg::Attr(name) => (
+            name.clone(),
+            available
+                .filter(|item| !item.starts_with('['))
+                .map(str::to_string)
+                .collect(),
+        ),
+        RnaSeg::Key(key) => (
+            key.clone(),
+            available
+                .filter_map(
+                    |item| match parse_rna_path(&format!("x{item}")).ok()?.pop() {
+                        Some(RnaSeg::Key(k)) => Some(k),
+                        _ => None,
+                    },
+                )
+                .collect(),
+        ),
+        RnaSeg::Index(_) => return None,
+    };
+    // Custom properties are IDProperties, not RNA: listed for objects only.
+    if matches!(segments[failing], RnaSeg::Key(_))
+        && children["rna_type"] == "Object"
+        && let Some(name) = engine
+            .rna_get_json(&resolved)
+            .ok()
+            .and_then(|raw| serde_json::from_str::<String>(&raw).ok())
+        && let Some(Value::Object(props)) = engine
+            .custom_props_op_json("inspect", &name, "{}")
+            .ok()
+            .and_then(|raw| serde_json::from_str(&raw).ok())
+    {
+        candidates.extend(props.keys().cloned());
+    }
+    let lowered = typed.to_lowercase();
+    let limit = (typed.chars().count() / 3).max(1);
+    let best = candidates
+        .into_iter()
+        .map(|candidate| {
+            (
+                edit_distance(&lowered, &candidate.to_lowercase()),
+                candidate,
+            )
+        })
+        .filter(|(distance, _)| *distance <= limit)
+        .min_by_key(|(distance, _)| *distance)?
+        .1;
+    segments[failing] = match &segments[failing] {
+        RnaSeg::Attr(_) => RnaSeg::Attr(best),
+        _ => RnaSeg::Key(best),
+    };
+    resolves(&segments).then(|| canonical_path(&segments[base..]))
+}
+
+/// Optimal string alignment distance: Levenshtein plus adjacent transpositions ("lfit" -> "lift"
+/// is 1).
+fn edit_distance(a: &str, b: &str) -> usize {
+    let (a, b): (Vec<char>, Vec<char>) = (a.chars().collect(), b.chars().collect());
+    let mut d = vec![vec![0usize; b.len() + 1]; a.len() + 1];
+    for (i, row) in d.iter_mut().enumerate() {
+        row[0] = i;
+    }
+    for (j, cell) in d[0].iter_mut().enumerate() {
+        *cell = j;
+    }
+    for i in 1..=a.len() {
+        for j in 1..=b.len() {
+            let cost = usize::from(a[i - 1] != b[j - 1]);
+            d[i][j] = (d[i - 1][j] + 1)
+                .min(d[i][j - 1] + 1)
+                .min(d[i - 1][j - 1] + cost);
+            if i > 1 && j > 1 && a[i - 1] == b[j - 2] && a[i - 2] == b[j - 1] {
+                d[i][j] = d[i][j].min(d[i - 2][j - 2] + 1);
+            }
+        }
+    }
+    d[a.len()][b.len()]
+}
+
+fn set_value(ctx: &mut CommandContext<'_>, params: &Value) -> Result<Value, CommandError> {
     let path = params.get("path").and_then(Value::as_str).unwrap_or("");
     let segments = parse_rna_path(path)?;
     if params.get("value").is_none() {

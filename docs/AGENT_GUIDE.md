@@ -98,7 +98,8 @@ ba anim.keyframe --json @keys.json --frame_step=3                      # file + 
 - **Typed flags.** Every parameter is a flag, `--name value` or `--name=value`. The text
   is read as the parameter's schema type: a bare boolean flag means true, arrays and
   objects are JSON, `null` is null where the schema allows it, and an untyped
-  parameter takes JSON or else the raw text. A union type such as
+  parameter takes JSON or else the raw text (so `rna.set --value '["lift"]'` sends an
+  array; send the text `["lift"]` as `--value '"[\"lift\"]"'` or with `--json`). A union type such as
   `["number", "boolean"]` tries its types in declared order and the first that reads
   the text wins (a `string` member takes any text the earlier members rejected).
   Dotted flags nest: `--dof.aperture_fstop 2.8` sets `{"dof": {"aperture_fstop": 2.8}}`.
@@ -499,8 +500,11 @@ first; opt in only for trusted local work, and expect the driver not to evaluate
 `.blend` opened with auto-exec disabled. `scene.validate` flags unsafe drivers.
 
 **Repairing a driver:** `scene.validate` reports an invalid driver with the unresolved
-target and a `fix_hint` naming the `rna.set` path that fixes it in place, e.g.
-`rna.set path='objects["Crate"].animation_data.drivers[0].driver.variables[0].targets[0].data_path' value='["lift"]'`.
+target and a `fix` (`{command, params}`) that repairs it in place; send the params as-is as MCP
+arguments or with `--json`, as the `fix_hint` spells out, e.g.
+`ba rna.set --json '{"path":"objects[\"Crate\"].animation_data.drivers[0].driver.variables[0].targets[0].data_path","value":"[\"lift\"]"}'`.
+The value is the nearest resolving name on the target when one is close, else a
+`<placeholder>`. `rna.set` on a driver path returns `driver.is_valid` after re-evaluating it.
 `scene.object_inspect` lists each driver's `rna_path`, variables and targets (with
 per-target `is_valid`). `rig.drive` on an already-driven channel replaces the expression and
 variables in place.

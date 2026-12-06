@@ -80,7 +80,7 @@ pub fn specs() -> Vec<CommandSpec> {
                         "description": "Writable RNA path (attribute, collection index, or custom-property key)."
                     },
                     "value": {
-                        "description": "New value: scalar, string, boolean, null, vector/array, or an existing datablock name."
+                        "description": "Any JSON value of the property's type. A number, string, boolean, null, vector/array, or an existing datablock name; a STRING property takes a JSON string (\"[\\\"prop\\\"]\" for the text [\"prop\"])."
                     }
                 },
                 "required": ["path", "value"],
@@ -94,7 +94,19 @@ pub fn specs() -> Vec<CommandSpec> {
                     "value": {},
                     "type": {"type": "string"},
                     "rna_type": {"type": ["string", "null"]},
-                    "changed": {"type": "boolean"}
+                    "changed": {"type": "boolean"},
+                    "driver": {
+                        "type": "object",
+                        "description": "Present when the path is inside animation_data.drivers[N]: that driver re-evaluated after the write. issues are scene.validate's invalid_driver issues for it (message, fix_hint, fix).",
+                        "properties": {
+                            "rna_path": {"type": "string"},
+                            "is_valid": {"type": "boolean"},
+                            "issues": {"type": "array", "items": {"type": "object"}}
+                        },
+                        "required": ["rna_path", "is_valid", "issues"],
+                        "additionalProperties": false
+                    },
+                    "warnings": {"type": "array", "items": {"type": "string"}, "description": "Non-fatal notes, e.g. the written driver still does not resolve."}
                 },
                 "required": ["path", "previous", "value", "type", "changed"],
                 "additionalProperties": false

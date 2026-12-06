@@ -1161,3 +1161,43 @@ fn duplicate_or_invalid_tool_names_are_rejected() {
         .unwrap();
     assert!(error.contains("characters outside"));
 }
+
+#[test]
+fn rna_set_value_takes_any_json_and_reaches_the_daemon_unchanged() {
+    let spec = SpecRegistry::find_command("rna.set").expect("rna.set");
+    let value = &input_schema(&spec)["properties"]["value"];
+    assert!(value.get("type").is_none(), "{value}");
+    assert_eq!(
+        value["description"],
+        "Any JSON value of the property's type"
+    );
+
+    let fake = FakeClient::ok(json!({}));
+    let mut mcp = server(fake.clone(), vec![spec]);
+    let values = [
+        json!(["lift"]),
+        json!("[\"lift\"]"),
+        json!("1"),
+        json!(1),
+        json!(null),
+    ];
+    let messages: Vec<Value> = values
+        .iter()
+        .enumerate()
+        .map(|(id, value)| {
+            json!({
+                "jsonrpc": "2.0",
+                "id": id,
+                "method": "tools/call",
+                "params": {"name": "rna_set", "arguments": {"path": "scene.frame_current", "value": value}}
+            })
+        })
+        .collect();
+    roundtrip(&mut mcp, &messages);
+    let sent: Vec<Value> = fake
+        .calls()
+        .into_iter()
+        .map(|(_, params)| params["value"].clone())
+        .collect();
+    assert_eq!(sent, values);
+}

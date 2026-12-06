@@ -309,7 +309,7 @@ fn python_results_carry_health_and_scene_validate_agrees() {
         hero_driver["fix_hint"]
             .as_str()
             .unwrap()
-            .starts_with("rna.set path='objects[\"Hero\"].animation_data.drivers[0].driver.variables[0].targets[0].id'"),
+            .starts_with(r#"Send params {"path":"objects[\"Hero\"].animation_data.drivers[0].driver.variables[0].targets[0].id","value":"<datablock name>"}"#),
         "{hero_driver}"
     );
     let zero = find(issues, |i| i["code"] == "zero_scale").unwrap();

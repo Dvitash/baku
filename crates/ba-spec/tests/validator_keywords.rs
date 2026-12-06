@@ -223,3 +223,43 @@ fn every_params_schema_keyword_is_implemented() {
         }
     }
 }
+
+#[test]
+fn a_nested_key_at_the_top_level_says_where_it_belongs() {
+    // object.create has a nested object named params: "params.light_type" alone reads like it.
+    assert_eq!(
+        validate(
+            "object.create",
+            json!({"type": "light", "light_type": "AREA"})
+        ),
+        vec![
+            "params.light_type: unexpected parameter (light_type is not a top-level parameter; \
+             pass it inside params: {\"light_type\": ...})"
+        ]
+    );
+    assert!(
+        validate(
+            "object.create",
+            json!({"type": "light", "params": {"light_type": "AREA"}})
+        )
+        .is_empty()
+    );
+    assert_eq!(
+        validate("object.create", json!({"type": "light", "zz_unknown": 1})),
+        vec!["params.zz_unknown: unexpected parameter"]
+    );
+    let schema = json!({
+        "type": "object",
+        "properties": {"outer": {
+            "type": "object",
+            "additionalProperties": false,
+            "properties": {"inner": {"type": "object", "properties": {"k": {"type": "number"}}}}
+        }}
+    });
+    assert_eq!(
+        validate_params(&json!({"outer": {"k": 1}}), &schema),
+        vec![
+            "params.outer.k: unexpected parameter (pass it inside params.outer.inner: {\"k\": ...})"
+        ]
+    );
+}

@@ -464,3 +464,120 @@ fn cli_and_mcp_submit_background_jobs() {
     assert_eq!(done["state"], "succeeded", "{done}");
     assert_eq!(done["name"], "mcp-bg", "{done}");
 }
+
+/// One MCP tools/call through `ba mcp` against the guard's daemon; returns the tool result JSON.
+fn mcp_call(ba_bin: &Path, daemon: &DaemonGuard, tool: &str, arguments: &Value) -> Value {
+    let mut mcp = Command::new(ba_bin)
+        .args(["--session", "lat-test", "--no-start", "mcp"])
+        .env("BLENDER_AGENT_RUNTIME_DIR", daemon.runtime_dir())
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
+        .expect("spawn ba mcp");
+    {
+        use std::io::Write;
+        let mut stdin = mcp.stdin.take().expect("mcp stdin");
+        for message in [
+            json!({"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {"protocolVersion": "2025-06-18", "capabilities": {}, "clientInfo": {"name": "fix-hint", "version": "0"}}}),
+            json!({"jsonrpc": "2.0", "method": "notifications/initialized"}),
+            json!({"jsonrpc": "2.0", "id": 2, "method": "tools/call", "params": {"name": tool, "arguments": arguments}}),
+        ] {
+            writeln!(stdin, "{message}").expect("write mcp");
+        }
+    }
+    let out = mcp.wait_with_output().expect("ba mcp output");
+    let call = String::from_utf8_lossy(&out.stdout)
+        .lines()
+        .filter_map(|line| serde_json::from_str::<Value>(line).ok())
+        .find(|r| r["id"] == 2)
+        .expect("tools/call response");
+    assert_ne!(call["result"]["isError"], true, "{call}");
+    serde_json::from_str(call["result"]["content"][0]["text"].as_str().expect("text"))
+        .expect("tool result json")
+}
+
+#[test]
+fn invalid_driver_fix_hint_runs_verbatim_from_cli_and_mcp() {
+    let daemon_bin = PathBuf::from(env!("CARGO_BIN_EXE_ba-daemon"));
+    let Some(ba_bin) = find_ba_cli(&daemon_bin) else {
+        eprintln!("skipping: the ba binary is not built next to ba-daemon");
+        return;
+    };
+    let daemon = DaemonGuard::start("drvfix");
+    daemon.write_session_record();
+    let build = json!({"code": "o = bpy.data.objects.new('Crate', None)\n\
+        bpy.context.scene.collection.objects.link(o)\no['lift'] = 0.5\n\
+        d = o.driver_add('location', 2).driver\nd.expression = 'lift'\n\
+        v = d.variables.new()\nv.name = 'lift'\nv.targets[0].id = o\nresult = True"});
+    let (code, built) = ba_json(
+        &ba_bin,
+        &daemon,
+        &["python.exec", "--json", &build.to_string()],
+    );
+    assert_eq!(code, 0, "{built}");
+    let invalid_hint = || {
+        let misspell = json!({"code": "bpy.data.objects['Crate'].animation_data.drivers[0]\
+            .driver.variables[0].targets[0].data_path = '[\"lfit\"]'"});
+        let (code, out) = ba_json(
+            &ba_bin,
+            &daemon,
+            &["python.exec", "--json", &misspell.to_string()],
+        );
+        assert_eq!(code, 0, "{out}");
+        let (_, report) = ba_json(&ba_bin, &daemon, &["scene.validate"]);
+        let issue = report["issues"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|i| i["code"] == "invalid_driver")
+            .unwrap_or_else(|| panic!("no invalid_driver: {report}"))
+            .clone();
+        issue["fix_hint"].as_str().unwrap().to_string()
+    };
+    let driver_issues = || {
+        let (_, report) = ba_json(&ba_bin, &daemon, &["scene.validate"]);
+        report["issues"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|i| i["code"] == "invalid_driver")
+            .count()
+    };
+
+    // CLI: the hint's "ba rna.set --json '...'" line, run by a shell exactly as printed.
+    let hint = invalid_hint();
+    let start = hint.find("CLI: ").expect("CLI line") + "CLI: ".len();
+    let line = &hint[start..start + hint[start..].find("').").expect("CLI line end") + 1];
+    assert!(line.starts_with("ba rna.set --json '"), "{line}");
+    let path = format!(
+        "{}:{}",
+        ba_bin.parent().unwrap().display(),
+        std::env::var("PATH").unwrap_or_default()
+    );
+    let out = Command::new("sh")
+        .args(["-c", line])
+        .env("PATH", path)
+        .env("BLENDER_AGENT_SESSION", "lat-test")
+        .env("BLENDER_AGENT_RUNTIME_DIR", daemon.runtime_dir())
+        .stdin(Stdio::null())
+        .output()
+        .expect("run the hint's CLI line");
+    assert!(out.status.success(), "{line}: {out:?}");
+    let set: Value = serde_json::from_slice(&out.stdout).expect("rna.set JSON");
+    assert_eq!(set["value"], "[\"lift\"]", "{set}");
+    assert_eq!(set["driver"]["is_valid"], true, "{set}");
+    assert_eq!(driver_issues(), 0);
+
+    // MCP: the hint's params object as the rna_set tool's arguments, unchanged.
+    let hint = invalid_hint();
+    let start = hint.find("Send params ").expect("params") + "Send params ".len();
+    let end = start
+        + hint[start..]
+            .find(" (the MCP tool's arguments")
+            .expect("params end");
+    let arguments: Value = serde_json::from_str(&hint[start..end]).expect("params JSON");
+    let set = mcp_call(&ba_bin, &daemon, "rna_set", &arguments);
+    assert_eq!(set["driver"]["is_valid"], true, "{set}");
+    assert_eq!(driver_issues(), 0);
+}

@@ -16,6 +16,7 @@ use ba_protocol::{CommandError, ErrorCode};
 use blender_sys::BlenderEngine;
 use serde_json::{Map, Value, json};
 
+use super::escape::{command_hint, suggest_target_path};
 use super::health::health_facts;
 use super::session::map_shim_err;
 
@@ -927,7 +928,7 @@ fn health_items<'a>(health: &'a Value, key: &str) -> impl Iterator<Item = &'a Va
 }
 
 /// scene.validate issues for the shared health facts (see handlers::health).
-fn push_health_issues(issues: &mut Vec<Value>, health: &Value) {
+pub(crate) fn push_health_issues(engine: &BlenderEngine, issues: &mut Vec<Value>, health: &Value) {
     let s = |v: &Value, k: &str| v.get(k).and_then(Value::as_str).unwrap_or("").to_string();
     for drv in health_items(health, "invalid_drivers") {
         let (id, path, reason) = (s(drv, "id"), s(drv, "data_path"), s(drv, "reason"));
@@ -960,7 +961,11 @@ fn push_health_issues(issues: &mut Vec<Value>, health: &Value) {
             drv.get("rna_path").and_then(Value::as_str),
             issues.last_mut(),
         ) {
-            issue["fix_hint"] = json!(driver_fix_hint(&reason, rna_path, drv.get("target")));
+            let (hint, fix) = driver_fix(engine, &reason, rna_path, drv.get("target"));
+            issue["fix_hint"] = json!(hint);
+            if let Some(fix) = fix {
+                issue["fix"] = fix;
+            }
         }
     }
     for cycle in health_items(health, "cycles") {
@@ -1057,41 +1062,76 @@ fn target_text(target: &Value) -> String {
 }
 
 /// The command that repairs an invalid driver in place; `rna_path` (from the health facts) is
-/// the rna.get / rna.set path of the broken driver, variable or target.
-fn driver_fix_hint(reason: &str, rna_path: &str, target: Option<&Value>) -> String {
+/// the rna.get / rna.set path of the broken driver, variable or target. Where one rna.set repairs
+/// it, the fix is also returned as ready-to-send `{command, params}`; the value is derived when a
+/// close resolving target path exists, else it is a placeholder in <angle brackets>.
+fn driver_fix(
+    engine: &BlenderEngine,
+    reason: &str,
+    rna_path: &str,
+    target: Option<&Value>,
+) -> (String, Option<Value>) {
     let field = |k: &str| {
         target
             .and_then(|t| t.get(k))
             .and_then(Value::as_str)
             .filter(|s| !s.is_empty())
     };
+    let set = |leaf: &str, value: Value, then: &str| {
+        let params = json!({"path": format!("{rna_path}.{leaf}"), "value": value});
+        let placeholder = value.as_str().is_some_and(|v| v.starts_with('<'));
+        let replace = if placeholder {
+            " Replace the <placeholder> first."
+        } else {
+            ""
+        };
+        let hint = format!("{}{replace} Then {then}", command_hint("rna.set", &params));
+        (hint, Some(json!({"command": "rna.set", "params": params})))
+    };
     match reason {
-        "invalid_target" if target.is_none() => format!(
-            "rna.get path='{rna_path}' to inspect the driver, then rna.set the setting that does \
-             not resolve; rig.drive replaces the whole driver."
+        "invalid_target" if target.is_none() => (
+            format!(
+                "rna.get path='{rna_path}' to inspect the driver, then rna.set the setting that \
+                 does not resolve; rig.drive replaces the whole driver."
+            ),
+            None,
         ),
         "invalid_target" if field("id").is_none() => {
-            format!("rna.set path='{rna_path}.id' value='<datablock name>', then scene.validate.")
+            set("id", json!("<datablock name>"), "run scene.validate.")
         }
-        "invalid_target" if field("data_path").is_none() && field("bone").is_some() => format!(
-            "rna.set path='{rna_path}.bone_target' value='<bone name>', then scene.validate."
+        "invalid_target" if field("data_path").is_none() && field("bone").is_some() => {
+            set("bone_target", json!("<bone name>"), "run scene.validate.")
+        }
+        "invalid_target" => {
+            let value = field("data_path")
+                .and_then(|dp| suggest_target_path(engine, rna_path, dp))
+                .unwrap_or_else(|| {
+                    "<property path on the target, e.g. [\"prop\"] or location[0]>".to_string()
+                });
+            set(
+                "data_path",
+                json!(value),
+                "run scene.validate; the driver and its other settings stay as they are.",
+            )
+        }
+        "invalid_variable" => (
+            format!(
+                "rna.get path='{rna_path}' to see the variable, then rna.set its name/type (e.g. \
+                 path='{rna_path}.name'); rig.drive replaces the whole driver."
+            ),
+            None,
         ),
-        "invalid_target" => format!(
-            "rna.set path='{rna_path}.data_path' value='<property path on the target, e.g. \
-             [\"prop\"] or location[0]>', then scene.validate; the driver and its other \
-             settings stay as they are."
+        "invalid_data_path" | "invalid_array_index" => (
+            format!(
+                "rna.set path='{rna_path}.data_path' (or .array_index) to a property that exists, \
+                 or remove the driver with rig.undrive."
+            ),
+            None,
         ),
-        "invalid_variable" => format!(
-            "rna.get path='{rna_path}' to see the variable, then rna.set its name/type (e.g. \
-             path='{rna_path}.name'); rig.drive replaces the whole driver."
-        ),
-        "invalid_data_path" | "invalid_array_index" => format!(
-            "rna.set path='{rna_path}.data_path' (or .array_index) to a property that exists, or \
-             remove the driver with rig.undrive."
-        ),
-        _ => format!(
-            "rna.set path='{rna_path}.expression' value='<expression using the declared \
-             variables>', or rig.drive to replace the expression and variables in place."
+        _ => set(
+            "expression",
+            json!("<expression using the declared variables>"),
+            "run scene.validate; rig.drive replaces the expression and variables in place.",
         ),
     }
 }
@@ -1217,7 +1257,7 @@ pub fn handle_validate(
         }
     }
 
-    push_health_issues(&mut issues, &health);
+    push_health_issues(ctx.engine, &mut issues, &health);
 
     let resolution: Vec<i64> = facts
         .get("resolution")

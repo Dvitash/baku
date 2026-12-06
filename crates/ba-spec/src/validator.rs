@@ -31,6 +31,20 @@ pub fn validate_params(params: &Value, schema: &Value) -> Vec<String> {
     errs
 }
 
+/// The sibling object property whose own properties declare `key`, if any.
+fn nested_owner<'a>(
+    properties: Option<&'a serde_json::Map<String, Value>>,
+    key: &str,
+) -> Option<&'a str> {
+    properties?.iter().find_map(|(name, schema)| {
+        schema
+            .get("properties")
+            .and_then(Value::as_object)
+            .is_some_and(|nested| nested.contains_key(key))
+            .then_some(name.as_str())
+    })
+}
+
 fn validate_value(value: &Value, schema: &Value, path: &str, errs: &mut Vec<String>) {
     let Some(schema_obj) = schema.as_object() else {
         // A non-object schema (for example `true`) permits any value.
@@ -171,9 +185,19 @@ fn validate_value(value: &Value, schema: &Value, path: &str, errs: &mut Vec<Stri
             match properties.and_then(|props| props.get(key)) {
                 Some(child_schema) => validate_value(child, child_schema, &child_path, errs),
                 None => match additional {
-                    Some(Value::Bool(false)) => {
-                        errs.push(format!("{child_path}: unexpected parameter"));
-                    }
+                    Some(Value::Bool(false)) => match nested_owner(properties, key) {
+                        // The key belongs to a nested object here (object.create's params): say
+                        // where it goes, since "params.light_type" reads like that nested object.
+                        Some(owner) if path == "params" => errs.push(format!(
+                            "{child_path}: unexpected parameter ({key} is not a top-level \
+                             parameter; pass it inside {owner}: {{\"{key}\": ...}})"
+                        )),
+                        Some(owner) => errs.push(format!(
+                            "{child_path}: unexpected parameter (pass it inside {path}.{owner}: \
+                             {{\"{key}\": ...}})"
+                        )),
+                        None => errs.push(format!("{child_path}: unexpected parameter")),
+                    },
                     Some(schema @ Value::Object(_)) => {
                         validate_value(child, schema, &child_path, errs);
                     }

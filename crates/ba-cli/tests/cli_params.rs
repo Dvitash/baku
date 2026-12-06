@@ -325,3 +325,60 @@ fn usage_errors_carry_a_hint_naming_the_flag() {
         Some("--location.0"),
     );
 }
+
+#[test]
+fn a_nested_key_passed_at_the_top_level_points_at_its_dotted_flag() {
+    let error = rejected(
+        run(
+            "object.create",
+            &["--type", "light", "--light_type", "AREA"],
+        ),
+        Some("--params.light_type"),
+    );
+    assert!(
+        error
+            .message
+            .contains("light_type is not a top-level parameter; pass it inside params"),
+        "{error:?}"
+    );
+    assert!(
+        error
+            .fix_hint
+            .unwrap()
+            .starts_with("--light_type is not a parameter here; pass --params.light_type VALUE"),
+    );
+    let error = rejected(
+        run(
+            "object.create",
+            &["--json", r#"{"type":"light","light_type":"AREA"}"#],
+        ),
+        Some("--params.light_type"),
+    );
+    assert!(
+        error
+            .message
+            .contains("light_type is not a top-level parameter"),
+        "{error:?}"
+    );
+    assert_eq!(
+        run(
+            "object.create",
+            &["--type", "light", "--params.light_type", "AREA"]
+        )
+        .unwrap(),
+        json!({"type": "light", "params": {"light_type": "AREA"}})
+    );
+}
+
+#[test]
+fn rna_set_value_flag_reads_json_then_raw_text() {
+    // rna.set value is untyped: JSON first (so '["lift"]' is an array, which the daemon rejects
+    // for a STRING property with the JSON-quoted form to send), else the raw text.
+    let value =
+        |text: &str| run("rna.set", &["--path", "p", "--value", text]).unwrap()["value"].clone();
+    assert_eq!(value(r#"["lift"]"#), json!(["lift"]));
+    assert_eq!(value(r#""[\"lift\"]""#), json!("[\"lift\"]"));
+    assert_eq!(value("lift"), json!("lift"));
+    assert_eq!(value("1"), json!(1));
+    assert_eq!(value(r#""1""#), json!("1"));
+}

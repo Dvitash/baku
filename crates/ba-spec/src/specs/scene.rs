@@ -188,7 +188,17 @@ fn issue() -> Value {
             },
             "object": {"type": ["string", "null"], "description": "Offending object or datablock name; null for scene-level issues."},
             "message": {"type": "string"},
-            "fix_hint": {"type": "string", "description": "The command that repairs the issue in place, when there is one (invalid_driver: rna.set on the exact driver/variable/target path)."}
+            "fix_hint": {"type": "string", "description": "The command that repairs the issue in place, when there is one (invalid_driver: rna.set on the exact driver/variable/target path)."},
+            "fix": {
+                "type": "object",
+                "description": "fix_hint as a ready-to-send command and params object (send params as-is with --json or as the MCP tool's arguments). A value in <angle brackets> is a placeholder to replace; otherwise it is derived (e.g. the nearest property name on the driver target that resolves).",
+                "properties": {
+                    "command": {"type": "string"},
+                    "params": {"type": "object"}
+                },
+                "required": ["command", "params"],
+                "additionalProperties": false
+            }
         },
         "required": ["severity", "code", "object", "message"]
     })

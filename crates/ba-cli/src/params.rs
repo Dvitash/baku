@@ -328,6 +328,26 @@ fn unknown_parameter(spec: &CommandSpec, key: &str) -> CliError {
         .and_then(|value| value.as_object())
         .map(|properties| properties.keys().cloned().collect())
         .unwrap_or_default();
+    // A key of a nested object (object.create's params) passed at the top level.
+    let name = key.split('.').next().unwrap_or(key);
+    let owner = spec
+        .params_schema
+        .get("properties")
+        .and_then(|value| value.as_object())
+        .into_iter()
+        .flatten()
+        .find(|(_, schema)| schema.pointer(&format!("/properties/{name}")).is_some())
+        .map(|(owner, _)| owner);
+    if let Some(owner) = owner {
+        return CliError::validation(format!(
+            "params.{key}: unknown parameter ({name} is not a top-level parameter; pass it inside \
+             {owner}: {{\"{name}\": ...}})"
+        ))
+        .with_hint(format!(
+            "--{key} is not a parameter here; pass --{owner}.{key} VALUE instead."
+        ))
+        .with_details(json!({ "command": spec.name, "parameter": key, "inside": owner }));
+    }
     let hint = if available.is_empty() {
         format!("Remove --{key}: '{}' takes no parameters.", spec.name)
     } else {
@@ -366,6 +386,19 @@ fn validation_hint(spec: &CommandSpec, errors: &[String], closest: &[String]) ->
         Some(flag) if problem == "missing required parameter" => format!("Pass {flag} VALUE."),
         Some(flag) if problem == "unexpected parameter" => {
             format!("Remove {flag}: it is not a parameter here.")
+        }
+        Some(flag) if problem.starts_with("unexpected parameter (") => {
+            let owner = problem
+                .split(" inside ")
+                .nth(1)
+                .and_then(|rest| rest.split(':').next());
+            let key = path.rsplit('.').next().unwrap_or(path);
+            match owner.and_then(|owner| flag_for_path(&format!("params.{owner}.{key}"))) {
+                Some(nested) => {
+                    format!("{flag} is not a parameter here; pass {nested} VALUE instead.")
+                }
+                None => format!("Fix {flag}: {problem}."),
+            }
         }
         Some(flag) => match variants_at(&spec.params_schema, path) {
             Some(expected) if problem.contains("schema variant") => {

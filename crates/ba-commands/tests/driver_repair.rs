@@ -112,9 +112,17 @@ fn invalid_driver_is_found_inspected_and_repaired_in_place() {
         message.contains("variable 'lift' targets Crate[\"lfit\"], which does not resolve"),
         "{message}"
     );
+    // fix: ready-to-send params with the nearest custom property ("lfit" -> "lift").
+    let fix_params = json!({"path": format!("{TARGET_RNA}.data_path"), "value": "[\"lift\"]"});
+    assert_eq!(
+        issues[0]["fix"],
+        json!({"command": "rna.set", "params": fix_params})
+    );
     let hint = issues[0]["fix_hint"].as_str().unwrap();
     assert!(
-        hint.starts_with(&format!("rna.set path='{TARGET_RNA}.data_path'")),
+        hint.starts_with(&format!(
+            "Send params {fix_params} (the MCP tool's arguments; CLI: ba rna.set --json '{fix_params}'). Then run scene.validate"
+        )),
         "{hint}"
     );
 
@@ -208,13 +216,129 @@ fn invalid_driver_is_found_inspected_and_repaired_in_place() {
     assert_eq!(details["segment"], "[7]", "{details}");
     assert_eq!(details["available_total"], 2);
 
-    // The fix_hint's command repairs the driver in place (single-quoted path works too).
+    // A JSON array for a STRING property (the CLI reads --value '["lift"]' as one): the error
+    // names what arrived and the JSON string to send instead, for --json / MCP and the CLI flag.
+    let err = h
+        .run(
+            "rna.set",
+            json!({"path": format!("{TARGET}.data_path"), "value": ["lift"]}),
+        )
+        .unwrap_err();
+    assert_eq!(err.code, ErrorCode::ValidationError);
+    assert!(
+        err.message
+            .contains("is a STRING property and needs a JSON string; got a JSON array: [\"lift\"]"),
+        "{err:?}"
+    );
+    let details = err.details.clone().unwrap();
+    assert_eq!(details["received_type"], "array");
+    assert_eq!(details["suggested_value"], "[\"lift\"]");
+    let hint = err.fix_hint.clone().unwrap();
+    assert!(hint.contains(r#""value":"[\"lift\"]"}"#), "{hint}");
+    assert!(
+        hint.contains(r#"CLI: ba rna.set --json '{"path":"#),
+        "{hint}"
+    );
+    assert!(hint.contains(r#"--value '"[\"lift\"]"'"#), "{hint}");
+
+    // A string JSON-quoted once too often is written, but the driver is re-evaluated: still
+    // invalid, with a warning and a fix that decodes it.
+    let set = h.ok(
+        "rna.set",
+        json!({"path": format!("{TARGET}.data_path"), "value": "\"[\\\"lift\\\"]\""}),
+    );
+    assert_eq!(set["changed"], true);
+    assert_eq!(set["driver"]["is_valid"], false, "{set}");
+    assert_eq!(
+        set["driver"]["rna_path"],
+        "objects[\"Crate\"].animation_data.drivers[0]"
+    );
+    assert_eq!(set["driver"]["issues"][0]["fix"]["params"], fix_params);
+    assert!(
+        set["warnings"][0]
+            .as_str()
+            .unwrap()
+            .starts_with("The driver is still invalid after this write: Driver Crate.location[2]"),
+        "{set}"
+    );
+    // A misspelled RNA property is matched against the target's property names.
+    let set = h.ok(
+        "rna.set",
+        json!({"path": format!("{TARGET}.data_path"), "value": "locaton[0]"}),
+    );
+    assert_eq!(set["driver"]["is_valid"], false, "{set}");
+    assert_eq!(
+        set["driver"]["issues"][0]["fix"]["params"]["value"],
+        "location[0]"
+    );
+    // Nothing close: a placeholder the hint says to replace.
+    let set = h.ok(
+        "rna.set",
+        json!({"path": format!("{TARGET}.data_path"), "value": "[\"zzzzzz\"]"}),
+    );
+    let issue = &set["driver"]["issues"][0];
+    assert!(
+        issue["fix"]["params"]["value"]
+            .as_str()
+            .unwrap()
+            .starts_with("<property path on the target"),
+        "{issue}"
+    );
+    assert!(
+        issue["fix_hint"]
+            .as_str()
+            .unwrap()
+            .contains("Replace the <placeholder> first.")
+    );
+
+    // The fix's params repair the driver in place (single-quoted path works too).
     let set = h.ok(
         "rna.set",
         json!({"path": format!("{TARGET}.data_path"), "value": "[\"lift\"]"}),
     );
-    assert_eq!(set["previous"], "[\"lfit\"]");
+    assert_eq!(set["previous"], "[\"zzzzzz\"]");
     assert_eq!(set["changed"], true);
+    assert_eq!(set["driver"]["is_valid"], true, "{set}");
+    assert!(set.get("warnings").is_none(), "{set}");
+    // Writes outside drivers carry no driver report.
+    let set = h.ok(
+        "rna.set",
+        json!({"path": "objects['Crate'].location[0]", "value": 0.0}),
+    );
+    assert!(set.get("driver").is_none(), "{set}");
+
+    // A numeric string for an INT property: a type-specific hint with the number to send.
+    let err = h
+        .run(
+            "rna.set",
+            json!({"path": "scene.frame_current", "value": "1"}),
+        )
+        .unwrap_err();
+    assert_eq!(err.code, ErrorCode::ValidationError);
+    assert!(
+        err.message.contains(
+            "is an INT property and needs a JSON number (a whole number); got a JSON string: \"1\""
+        ),
+        "{err:?}"
+    );
+    let hint = err.fix_hint.clone().unwrap();
+    assert!(
+        hint.starts_with(r#"Send params {"path":"scene.frame_current","value":1}"#),
+        "{hint}"
+    );
+    assert!(hint.contains("--value 1."), "{hint}");
+    assert_eq!(err.details.unwrap()["suggested_value"], 1);
+    let err = h
+        .run(
+            "rna.set",
+            json!({"path": "scene.render.use_simplify", "value": "false"}),
+        )
+        .unwrap_err();
+    assert_eq!(
+        err.details.as_ref().unwrap()["suggested_value"],
+        false,
+        "{err:?}"
+    );
     let report = h.ok("scene.validate", json!({}));
     assert!(invalid_driver_issues(&report).is_empty(), "{report}");
     let crate_row = h.ok("scene.object_inspect", json!({"name": "Crate"}));
