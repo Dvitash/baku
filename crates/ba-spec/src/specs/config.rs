@@ -164,6 +164,10 @@ pub fn specs() -> Vec<CommandSpec> {
                     "persist".into(),
                     json!({"type": "boolean", "default": true, "description": "Persist changes to the user config file."}),
                 );
+                props.insert(
+                    "apply_engine".into(),
+                    json!({"type": "boolean", "default": true, "description": "Apply a cycles_device change to this session's engine now. Pass false to store the preference without touching this session."}),
+                );
                 json!({
                     "type": "object",
                     "properties": Value::Object(props),
@@ -204,7 +208,8 @@ pub fn specs() -> Vec<CommandSpec> {
                         "minItems": 1,
                         "uniqueItems": true
                     },
-                    "persist": {"type": "boolean", "default": true, "description": "Persist reset to the config file."}
+                    "persist": {"type": "boolean", "description": "Persist reset to the config file. Defaults to true, or false when delete_file is true."},
+                    "delete_file": {"type": "boolean", "default": false, "description": "Delete the user config file instead of rewriting it."}
                 },
                 "additionalProperties": false
             }),

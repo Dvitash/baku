@@ -1258,8 +1258,9 @@ Reset selected configuration keys (or all keys) to built-in defaults.
 
 | Parameter | Type | Required | Description |
 | --- | --- | --- | --- |
+| `delete_file` | boolean | no | Delete the user config file instead of rewriting it.; default: false |
 | `keys` | array<enum("gpu" | "default_engine" | "cycles_device" | "pool_size" | "prewarm_shaders" | "cache_dir" | "default_timeout_ms" | "python_timeout_ms" | "idle_shutdown_secs" | "log_level" | "preview_mode" | "inline_thumbnail_max_dim")> (items >= 1) | no | Config keys to reset. Omit to reset every key. |
-| `persist` | boolean | no | Persist reset to the config file.; default: true |
+| `persist` | boolean | no | Persist reset to the config file. Defaults to true, or false when delete_file is true. |
 
 #### Result
 
@@ -1318,6 +1319,7 @@ Update one or more configuration values and persist them for future daemons.
 
 | Parameter | Type | Required | Description |
 | --- | --- | --- | --- |
+| `apply_engine` | boolean | no | Apply a cycles_device change to this session's engine now. Pass false to store the preference without touching this session.; default: true |
 | `cache_dir` | null | string (len >= 1) | no | Shared XDG_CACHE_HOME for Vulkan pipeline and Cycles kernel caches. null uses the default user cache. Absolute path. |
 | `cycles_device` | enum("OPTIX" | "CUDA" | "CPU") | no | Cycles device preference. OPTIX is fastest on NVIDIA RTX; CPU is the fallback when no GPU is available. |
 | `default_engine` | enum("BLENDER_EEVEE" | "CYCLES" | "BLENDER_WORKBENCH") | no | Engine used when a new scene is reset or no explicit engine is given. |
@@ -2074,6 +2076,7 @@ List background jobs with status, progress, priority, and timing.
 
 | Parameter | Type | Required | Description |
 | --- | --- | --- | --- |
+| `cmd` | string (len >= 1) | no | Only return jobs submitted for this command name, e.g. render.final. |
 | `limit` | integer (min 1, max 1000) | no | Maximum jobs to return (newest first).; default: 50 |
 | `state` | array<enum("queued" | "running" | "succeeded" | "failed" | "cancelled")> (items >= 1) | enum("queued" | "running" | "succeeded" | "failed" | "cancelled") | no | Only return jobs in these states; accepts one status or a list. |
 | `status` | array<enum("queued" | "running" | "succeeded" | "failed" | "cancelled")> (items >= 1) | enum("queued" | "running" | "succeeded" | "failed" | "cancelled") | no | Only return jobs in these states; accepts one status or a list. |

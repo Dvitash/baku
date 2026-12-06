@@ -10,6 +10,7 @@ use crate::ServerOptions;
 use crate::jobs::{JobKind, NewJob};
 use ba_commands::handlers::jobs as cmd_jobs;
 use ba_protocol::{CommandError, ErrorCode, Request, Response, read_frame, write_frame};
+use ba_spec::SpecRegistry;
 use serde_json::{Value, json};
 use std::collections::BTreeMap;
 use std::io;
@@ -17,7 +18,7 @@ use std::net::Shutdown;
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::mpsc::{self, RecvTimeoutError, Sender};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
@@ -242,8 +243,33 @@ fn connection_loop(
     shared.touch();
 }
 
+/// Validate job control params against the command's spec. Job control never
+/// reaches `HandlerRegistry::dispatch`, so it is checked here the same way.
+fn validate_job_params(cmd: &str, params: &Value) -> Result<(), CommandError> {
+    static SPECS: OnceLock<SpecRegistry> = OnceLock::new();
+    let Some(spec) = SPECS.get_or_init(SpecRegistry::load_all).get(cmd) else {
+        return Ok(());
+    };
+    let errs = ba_spec::validate_params(params, &spec.params_schema);
+    if errs.is_empty() {
+        return Ok(());
+    }
+    Err(CommandError::new(
+        ErrorCode::ValidationError,
+        format!("Invalid parameters for '{}': {}", cmd, errs.join("; ")),
+    )
+    .with_hint(format!(
+        "Run `ba describe {}` to inspect required fields and types.",
+        cmd
+    ))
+    .with_details(json!({"command": cmd, "errors": errs})))
+}
+
 fn job_control(req: &Request, started: Instant) -> Response {
     let params = normalized(&req.params);
+    if let Err(error) = validate_job_params(&req.cmd, &params) {
+        return Response::err(req.id.clone(), error.to_body(), ms(started));
+    }
     let result = match req.cmd.as_str() {
         "job.list" => cmd_jobs::list_jobs(&params),
         "job.status" => cmd_jobs::status_job(&params),
@@ -337,6 +363,12 @@ fn submit_job(
 /// `job.wait`: optionally stream ProgressEvent frames, then the final response.
 fn handle_job_wait(stream: &mut UnixStream, req: &Request, started: Instant) -> io::Result<()> {
     let params = normalized(&req.params);
+    if let Err(error) = validate_job_params(&req.cmd, &params) {
+        return write_frame(
+            stream,
+            &Response::err(req.id.clone(), error.to_body(), ms(started)),
+        );
+    }
     let job_id = match cmd_jobs::job_id_param(&params) {
         Ok(job_id) => job_id,
         Err(error) => {
@@ -349,7 +381,6 @@ fn handle_job_wait(stream: &mut UnixStream, req: &Request, started: Instant) -> 
     let timeout = cmd_jobs::wait_timeout_from_params(&params, cmd_jobs::DEFAULT_WAIT_MS);
     let stream_progress = params
         .get("stream_progress")
-        .or_else(|| params.get("progress"))
         .and_then(|v| v.as_bool())
         .unwrap_or(false);
     let Some(backend) = cmd_jobs::backend() else {

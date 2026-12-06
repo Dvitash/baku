@@ -1,4 +1,7 @@
+use regex::Regex;
 use serde_json::Value;
+use std::collections::HashMap;
+use std::sync::{Mutex, OnceLock};
 
 /// Validate command parameters against the JSON Schema subset used by
 /// [`CommandSpec::params_schema`](crate::schema::CommandSpec).
@@ -10,8 +13,11 @@ use serde_json::Value;
 /// Supported keywords: `type` (including unions such as `["string", "null"]`),
 /// `required`, `properties`, `additionalProperties` (boolean or schema),
 /// `enum`, `const`, `minimum`/`maximum`, `exclusiveMinimum`/`exclusiveMaximum`,
-/// `minLength`/`maxLength`, `minItems`/`maxItems`, `items` (schema or tuple),
-/// `minProperties`/`maxProperties`, `anyOf`, `oneOf` and `allOf`.
+/// `minLength`/`maxLength`, `pattern`, `minItems`/`maxItems`, `uniqueItems`,
+/// `items` (schema or tuple), `minProperties`/`maxProperties`, `anyOf`, `oneOf`
+/// and `allOf`. Combinators apply together with their sibling keywords, as in
+/// JSON Schema. `pattern` is an unanchored regex search, as in JSON Schema; a
+/// pattern that does not compile rejects the value.
 ///
 /// Unknown keywords are ignored, so the schema can carry documentation-only
 /// annotations (for example `description`) without affecting validation.
@@ -42,7 +48,6 @@ fn validate_value(value: &Value, schema: &Value, path: &str, errs: &mut Vec<Stri
                 "{path}: value does not match any allowed schema variant"
             ));
         }
-        return;
     }
 
     if let Some(branches) = schema_obj.get("oneOf").and_then(Value::as_array) {
@@ -59,7 +64,6 @@ fn validate_value(value: &Value, schema: &Value, path: &str, errs: &mut Vec<Stri
                 "{path}: value must match exactly one schema variant (matched {matches})"
             ));
         }
-        return;
     }
 
     if let Some(branches) = schema_obj.get("allOf").and_then(Value::as_array) {
@@ -117,6 +121,17 @@ fn validate_value(value: &Value, schema: &Value, path: &str, errs: &mut Vec<Stri
         {
             errs.push(format!("{path}: string length {length} > maxLength {max}"));
         }
+        if let Some(pattern) = schema_obj.get("pattern").and_then(Value::as_str) {
+            match pattern_matches(pattern, text) {
+                Some(true) => {}
+                Some(false) => {
+                    errs.push(format!("{path}: string does not match pattern {pattern}"));
+                }
+                None => errs.push(format!(
+                    "{path}: schema pattern {pattern} is not a valid regex"
+                )),
+            }
+        }
     }
 
     if let Some(items) = value.as_array() {
@@ -168,6 +183,21 @@ fn validate_value(value: &Value, schema: &Value, path: &str, errs: &mut Vec<Stri
             }
         }
     }
+}
+
+/// Unanchored regex search, compiling each distinct pattern once. `None` when the
+/// pattern does not compile.
+fn pattern_matches(pattern: &str, text: &str) -> Option<bool> {
+    static CACHE: OnceLock<Mutex<HashMap<String, Option<Regex>>>> = OnceLock::new();
+    let mut cache = CACHE
+        .get_or_init(Default::default)
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    cache
+        .entry(pattern.to_string())
+        .or_insert_with(|| Regex::new(pattern).ok())
+        .as_ref()
+        .map(|regex| regex.is_match(text))
 }
 
 fn check_number_bounds(

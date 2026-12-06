@@ -116,6 +116,7 @@ pub fn specs() -> Vec<CommandSpec> {
                 "properties": {
                     "status": status_filter_schema(),
                     "state": status_filter_schema(),
+                    "cmd": {"type": "string", "minLength": 1, "description": "Only return jobs submitted for this command name, e.g. render.final."},
                     "limit": {"type": "integer", "minimum": 1, "maximum": 1000, "default": 50, "description": "Maximum jobs to return (newest first)."}
                 },
                 "additionalProperties": false

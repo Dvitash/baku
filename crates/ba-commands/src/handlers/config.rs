@@ -14,7 +14,7 @@
 
 use crate::{CommandContext, HandlerRegistry};
 use ba_protocol::{BaConfig, CommandError, ErrorCode};
-use serde_json::{Map, Value, json};
+use serde_json::{Value, json};
 use std::collections::BTreeMap;
 use std::fs;
 use std::io::Write;
@@ -400,17 +400,6 @@ fn reset_keys(cfg: &mut BaConfig, keys: Option<&[String]>) -> Result<(), Command
     Ok(())
 }
 
-fn params_without(extra_keys: &[&str], params: &Value) -> Value {
-    let Some(obj) = params.as_object() else {
-        return params.clone();
-    };
-    let mut filtered: Map<String, Value> = obj.clone();
-    for key in extra_keys {
-        filtered.remove(*key);
-    }
-    Value::Object(filtered)
-}
-
 fn persist_outcome(
     cfg: &BaConfig,
     persist: bool,
@@ -545,8 +534,7 @@ pub fn control(
     if !is_control(cmd) {
         return None;
     }
-    let validated = params_without(&["persist", "apply_engine", "delete_file"], params);
-    if let Some(err) = crate::handlers::jobs::validate_control(ctx, cmd, &validated) {
+    if let Some(err) = crate::handlers::jobs::validate_control(ctx, cmd, params) {
         return Some(Err(err));
     }
     Some(match cmd {

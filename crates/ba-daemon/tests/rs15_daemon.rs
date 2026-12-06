@@ -531,8 +531,8 @@ fn client_scenario(socket: &Path, config_path: &Path) {
 
     // --- list filters and limits -----------------------------------------
     let succeeded = ok(
-        keeper.call("job.list", json!({ "state": "done" })),
-        "job.list done",
+        keeper.call("job.list", json!({ "state": "succeeded" })),
+        "job.list succeeded",
     );
     assert!(succeeded["count"].as_u64().unwrap() >= 2);
     assert!(
