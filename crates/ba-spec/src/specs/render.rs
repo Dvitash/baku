@@ -77,7 +77,7 @@ fn still_result_schema(has_preview_mode: bool, thumbnail: bool) -> Value {
 }
 
 fn render_warnings_schema() -> Value {
-    json!({"type": "array", "items": {"type": "string"}, "description": "Problems that leave a written image suspect: EEVEE errors Blender printed during the render (e.g. 'Shadow buffer full', 'Too many lights'), and luminance sanity checks (render.frame: mean_luma far below the previous render of the same frame and settings; render.sequence: a frame far darker than the first frame of its chunk or than both agreeing neighbours). GPU allocation failures (e.g. 'Could not allocate shadow atlas. Most likely out of GPU memory.') instead fail the call with BLENDER_ERROR, details.gpu_out_of_memory=true, details.gpu_messages and the would-be result in details.result."})
+    json!({"type": "array", "items": {"type": "string"}, "description": "Problems that leave a written image suspect: EEVEE errors Blender printed during the render (e.g. 'Shadow buffer full', 'Too many lights'), and luminance sanity checks (render.frame: mean_luma far below the previous render of the same frame and settings; render.sequence: a blank frame, or a frame far darker than both its neighbours in the same shot, where a camera change from camera-bound timeline markers starts a new shot). GPU allocation failures (e.g. 'Could not allocate shadow atlas. Most likely out of GPU memory.') instead fail the call with BLENDER_ERROR, details.gpu_out_of_memory=true, details.gpu_messages and the would-be result in details.result."})
 }
 
 fn first_render_schema() -> Value {
@@ -506,7 +506,7 @@ pub fn specs() -> Vec<CommandSpec> {
                             "additionalProperties": false
                         }
                     },
-                    "suspect_frames": {"type": "array", "items": {"type": "integer"}, "description": "Frames flagged by the luminance checks (far darker than the first frame of their chunk, or than both agreeing neighbours); see warnings. Inspect and re-render them unless the shot is meant to darken."},
+                    "suspect_frames": {"type": "array", "items": {"type": "integer"}, "description": "Frames flagged by the luminance checks over the whole sequence: is_blank, or mean_luma far below both the previous and next frame. A camera change (camera-bound timeline markers) starts a new shot, and frames are compared only within their shot, so a cut to a darker shot is not flagged. A frame at a shot edge (first or last frame, or next to a cut) is compared with its one neighbour when that neighbour agrees with the next frame inward (a steady shot, not a fade); one- and two-frame shots are only checked for blankness. See warnings. Inspect and re-render them unless the shot is meant to darken."},
                     "warnings": render_warnings_schema()
                 },
                 "required": ["out_dir", "frames_rendered", "frame_files", "chunks", "total_ms", "video_path", "workers"],
