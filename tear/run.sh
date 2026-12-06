@@ -34,4 +34,8 @@ cargo build --release -q -p ba-cli -p ba-daemon
 cargo build --release -q --manifest-path tear/Cargo.toml --bin ba-tear
 export BA_TEAR_BIN_DIR=$CARGO_TARGET_DIR/release
 export BA_TEAR_GPU=$gpu
+if [ "$("$CARGO_TARGET_DIR/release/ba-tear" --count)" = 0 ]; then
+  echo "tear/run.sh: the host serves no model-based tests (BA_TEAR_GPU=$gpu); nothing to run" >&2
+  exit 0
+fi
 exec "$tear" test --host "$CARGO_TARGET_DIR/release/ba-tear" --progress ${args[@]+"${args[@]}"}
