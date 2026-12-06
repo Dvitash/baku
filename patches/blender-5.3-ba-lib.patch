@@ -714,10 +714,10 @@ index 75b66379..4d5aa553 100644
          TARGETS blender_cpu_check
 diff --git a/source/creator/ba_shim.cc b/source/creator/ba_shim.cc
 new file mode 100644
-index 00000000..921d4c62
+index 00000000..c25dafcc
 --- /dev/null
 +++ b/source/creator/ba_shim.cc
-@@ -0,0 +1,2649 @@
+@@ -0,0 +1,2650 @@
 +/* SPDX-FileCopyrightText: 2026 blender-agent contributors
 + * SPDX-License-Identifier: GPL-3.0-or-later
 + */
@@ -2412,6 +2412,7 @@ index 00000000..921d4c62
 +    Scene *scene = CTX_data_scene(C);
 +    ViewLayer *vl = CTX_data_view_layer(C);
 +    ob = BKE_object_add(bmain, scene, vl, OB_MESH, obj_name);
++    DEG_relations_tag_update(bmain);
 +  }
 +  if (ob->type != OB_MESH || !ob->data) {
 +    set_error(std::string("Object is not a MESH: ") + obj_name);
@@ -7475,10 +7476,10 @@ index 00000000..5979ab96
 +}  // extern "C"
 diff --git a/source/creator/ba_shim_scene.cc b/source/creator/ba_shim_scene.cc
 new file mode 100644
-index 00000000..65da9dfb
+index 00000000..5ce9e5ec
 --- /dev/null
 +++ b/source/creator/ba_shim_scene.cc
-@@ -0,0 +1,1422 @@
+@@ -0,0 +1,1439 @@
 +/* SPDX-FileCopyrightText: 2026 blender-agent contributors
 + * SPDX-License-Identifier: GPL-3.0-or-later
 + *
@@ -7803,6 +7804,9 @@ index 00000000..65da9dfb
 +  }
 +  DEG_id_tag_update(&dst->id, ID_RECALC_GEOMETRY | ID_RECALC_SYNC_TO_EVAL);
 +  DEG_id_tag_update(&ob->id, ID_RECALC_GEOMETRY | ID_RECALC_SYNC_TO_EVAL);
++  if (created) {
++    DEG_relations_tag_update(bmain);
++  }
 +  ba_mark_scene_mutated(false);
 +
 +  if (out_json) {
@@ -8085,8 +8089,10 @@ index 00000000..65da9dfb
 +    BMeshToMeshParams tp{};
 +    BM_mesh_bm_to_me(bmain, bm, me, &tp);
 +    BM_mesh_free(bm);
-+    DEG_id_tag_update(&me->id, ID_RECALC_GEOMETRY);
-+    DEG_id_tag_update(&ob->id, ID_RECALC_GEOMETRY);
++    DEG_id_tag_update(&me->id, ID_RECALC_GEOMETRY | ID_RECALC_SYNC_TO_EVAL);
++    DEG_id_tag_update(&ob->id, ID_RECALC_GEOMETRY | ID_RECALC_SYNC_TO_EVAL);
++    DEG_relations_tag_update(bmain);
++    ba_mark_scene_mutated(false);
 +    if (out_json) {
 +      auto out = std::make_shared<DictionaryValue>();
 +      out->append_str("name", ob->id.name + 2);
@@ -8145,6 +8151,7 @@ index 00000000..65da9dfb
 +    BLI_addtail(&cu->nurb, nu);
 +    DEG_id_tag_update(&cu->id, ID_RECALC_GEOMETRY | ID_RECALC_SYNC_TO_EVAL);
 +    DEG_id_tag_update(&ob->id, ID_RECALC_GEOMETRY | ID_RECALC_SYNC_TO_EVAL);
++    DEG_relations_tag_update(bmain);
 +    ba_mark_scene_mutated(false);
 +    if (out_json) {
 +      auto out = std::make_shared<DictionaryValue>();
@@ -8372,6 +8379,10 @@ index 00000000..65da9dfb
 +      purged += pass_count;
 +      if (pass_count == 0) break;
 +    }
++    if (purged > 0) {
++      DEG_relations_tag_update(bmain);
++      ba_mark_scene_mutated(false);
++    }
 +    if (out_json) {
 +      auto out = std::make_shared<DictionaryValue>();
 +      out->append_int("purged", purged);
@@ -8589,6 +8600,7 @@ index 00000000..65da9dfb
 +    DEG_relations_tag_update(bmain);
 +    DEG_id_tag_update(&dst->id, ID_RECALC_GEOMETRY);
 +    DEG_id_tag_update(&ob->id, ID_RECALC_GEOMETRY);
++    ba_mark_scene_mutated(false);
 +
 +    if (out_json) {
 +      auto out = std::make_shared<DictionaryValue>();
@@ -8731,6 +8743,8 @@ index 00000000..65da9dfb
 +      return BA_ERR_NOT_FOUND;
 +    }
 +    BKE_id_delete(bmain, id);
++    DEG_relations_tag_update(bmain);
++    ba_mark_scene_mutated(false);
 +    if (out_json) *out_json = dup_cstr("{\"removed\":true}");
 +    return BA_OK;
 +  }
@@ -8806,6 +8820,10 @@ index 00000000..65da9dfb
 +    set_world_link(nt, bg, "Background", out_n, "Surface");
 +    BKE_ntree_update(*bmain);
 +    DEG_id_tag_update(&w->id, ID_RECALC_SHADING | ID_RECALC_NTREE_OUTPUT | ID_RECALC_SYNC_TO_EVAL);
++    if (created) {
++      DEG_id_tag_update(&scene->id, ID_RECALC_SYNC_TO_EVAL);
++      DEG_relations_tag_update(bmain);
++    }
 +    ba_mark_scene_mutated(false);
 +    if (out_json) {
 +      auto out = std::make_shared<DictionaryValue>();
