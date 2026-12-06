@@ -190,11 +190,11 @@ pub fn specs() -> Vec<CommandSpec> {
         CommandSpec {
             name: "addon.install".into(),
             category: "addon".into(),
-            summary: "Install an add-on or extension from a local file or an extension repository, optionally enabling it. Use addon.enable for modules that are already installed.".into(),
-            description: "Installs a Blender add-on or extension into the running build. Supply exactly one source: 'path' installs a legacy .py add-on or .zip extension bundle from disk, while 'package' installs an extension package id from the configured extension repository (repo, defaulting to the user repository). With enable=true (the default) the module is also enabled immediately, so its operators and importers become usable in this session. overwrite=true replaces an existing installation of the same module. Returns the module id, name, version and installation path; dependency warnings are surfaced. Use addon.list afterwards to confirm and addon.enable if you installed with enable=false.".into(),
+            summary: "Install an add-on or extension from a local .py or .zip file, optionally enabling it. Use addon.enable for modules that are already installed.".into(),
+            description: "Installs a Blender add-on or extension into the running build from 'path': a legacy .py add-on or a .zip extension bundle on disk (download a repository package first). With enable=true (the default) the module is also enabled immediately, so its operators and importers become usable in this session. overwrite=true replaces an existing installation of the same module. Returns the module id, name, version and installation path; dependency warnings are surfaced. Use addon.list afterwards to confirm and addon.enable if you installed with enable=false.".into(),
             when_to_use: "Use when a needed importer, exporter or Python-implemented operator is not installed yet. Use addon.enable for modules that are already installed, and asset.import for plain asset files that should not be installed as code.".into(),
-            side_effects: "Writes new files into Blender's add-on/extension directories (or the configured repo), may download from a remote repository for package installs, and with enable=true imports/executes the module's registration code. Persists across sessions once installed.".into(),
-            cost_hint: "Fast for a local file; downloading an extension package is network-bound.".into(),
+            side_effects: "Writes new files into Blender's add-on/extension directories, and with enable=true imports/executes the module's registration code. Persists across sessions once installed.".into(),
+            cost_hint: "Fast; depends on the archive size and the module's registration work.".into(),
             params_schema: json!({
                 "type": "object",
                 "properties": {
@@ -202,15 +202,6 @@ pub fn specs() -> Vec<CommandSpec> {
                         "type": "string",
                         "minLength": 1,
                         "description": "Local .py add-on file or .zip extension bundle to install."
-                    },
-                    "package": {
-                        "type": "string",
-                        "minLength": 1,
-                        "description": "Extension package id to install from a repository."
-                    },
-                    "repo": {
-                        "type": "string",
-                        "description": "Extension repository id; defaults to the user repository. Ignored for path installs."
                     },
                     "enable": {
                         "type": "boolean",
@@ -223,10 +214,7 @@ pub fn specs() -> Vec<CommandSpec> {
                         "description": "Replace an existing installation of the same module."
                     }
                 },
-                "anyOf": [
-                    {"required": ["path"]},
-                    {"required": ["package"]}
-                ],
+                "required": ["path"],
                 "additionalProperties": false
             }),
             result_schema: json!({
@@ -250,8 +238,8 @@ pub fn specs() -> Vec<CommandSpec> {
                     note: "Install and enable a local extension bundle".into()
                 },
                 CommandExample {
-                    params: json!({"package": "gltf_io", "repo": "user_default", "overwrite": true}),
-                    note: "Install an extension from a repository and replace any old copy".into()
+                    params: json!({"path": "/tmp/addons/gltf_io.zip", "overwrite": true}),
+                    note: "Install an extension bundle and replace any old copy".into()
                 }
             ],
             mutating: true,

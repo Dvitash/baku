@@ -460,20 +460,14 @@ fn rs05_asset_import_export_formats_match_contract() {
 fn rs05_addon_install_requires_a_source() {
     let registry = SpecRegistry::load_all();
     let install = registry.get("addon.install").expect("addon.install");
-    let any_of = install
-        .params_schema
-        .get("anyOf")
-        .and_then(|v| v.as_array())
-        .expect("addon.install must require path or package");
-    assert_eq!(any_of.len(), 2);
+    // Only local files install: no repository params the handler would ignore.
     assert_eq!(
-        any_of[0].get("required"),
+        install.params_schema.get("required"),
         Some(&serde_json::json!(["path"]))
     );
-    assert_eq!(
-        any_of[1].get("required"),
-        Some(&serde_json::json!(["package"]))
-    );
+    for gone in ["package", "repo"] {
+        assert!(install.params_schema["properties"].get(gone).is_none());
+    }
     assert_eq!(
         install.params_schema.get("additionalProperties"),
         Some(&serde_json::json!(false))

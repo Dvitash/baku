@@ -244,15 +244,15 @@ Also accepts the [job options](#job-options) to run as a background job.
 <a id="cmd-addon.install"></a>
 ### `addon.install`
 
-Install an add-on or extension from a local file or an extension repository, optionally enabling it. Use addon.enable for modules that are already installed.
+Install an add-on or extension from a local .py or .zip file, optionally enabling it. Use addon.enable for modules that are already installed.
 
-**Description:** Installs a Blender add-on or extension into the running build. Supply exactly one source: 'path' installs a legacy .py add-on or .zip extension bundle from disk, while 'package' installs an extension package id from the configured extension repository (repo, defaulting to the user repository). With enable=true (the default) the module is also enabled immediately, so its operators and importers become usable in this session. overwrite=true replaces an existing installation of the same module. Returns the module id, name, version and installation path; dependency warnings are surfaced. Use addon.list afterwards to confirm and addon.enable if you installed with enable=false.
+**Description:** Installs a Blender add-on or extension into the running build from 'path': a legacy .py add-on or a .zip extension bundle on disk (download a repository package first). With enable=true (the default) the module is also enabled immediately, so its operators and importers become usable in this session. overwrite=true replaces an existing installation of the same module. Returns the module id, name, version and installation path; dependency warnings are surfaced. Use addon.list afterwards to confirm and addon.enable if you installed with enable=false.
 
 **When to use:** Use when a needed importer, exporter or Python-implemented operator is not installed yet. Use addon.enable for modules that are already installed, and asset.import for plain asset files that should not be installed as code.
 
-**Side effects:** Writes new files into Blender's add-on/extension directories (or the configured repo), may download from a remote repository for package installs, and with enable=true imports/executes the module's registration code. Persists across sessions once installed.
+**Side effects:** Writes new files into Blender's add-on/extension directories, and with enable=true imports/executes the module's registration code. Persists across sessions once installed.
 
-**Cost:** Fast for a local file; downloading an extension package is network-bound.  
+**Cost:** Fast; depends on the archive size and the module's registration work.  
 **Mutating:** yes  
 **Returns image:** no  
 **Plane:** scene (runs after the jobs queued before it)
@@ -263,9 +263,7 @@ Install an add-on or extension from a local file or an extension repository, opt
 | --- | --- | --- | --- |
 | `enable` | boolean | no | Enable the module immediately after installation.; default: true |
 | `overwrite` | boolean | no | Replace an existing installation of the same module.; default: false |
-| `package` | string (len >= 1) | no | Extension package id to install from a repository. |
-| `path` | string (len >= 1) | no | Local .py add-on file or .zip extension bundle to install. |
-| `repo` | string | no | Extension repository id; defaults to the user repository. Ignored for path installs. |
+| `path` | string (len >= 1) | yes | Local .py add-on file or .zip extension bundle to install. |
 
 Also accepts the [job options](#job-options) to run as a background job.
 
@@ -293,13 +291,12 @@ Also accepts the [job options](#job-options) to run as a background job.
 }
 ```
 
-**Example 2:** (Install an extension from a repository and replace any old copy)
+**Example 2:** (Install an extension bundle and replace any old copy)
 
 ```json
 {
   "overwrite": true,
-  "package": "gltf_io",
-  "repo": "user_default"
+  "path": "/tmp/addons/gltf_io.zip"
 }
 ```
 

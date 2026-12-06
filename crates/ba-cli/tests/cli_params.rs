@@ -183,6 +183,19 @@ fn untyped_parameters_accept_null() {
 
 #[test]
 fn root_any_of_keeps_flags_typed_and_checks_alternatives() {
+    // Two alternative sources plus shared options (no shipped spec has such a root anyOf now).
+    let mut install = spec("addon.install");
+    install.params_schema = json!({
+        "type": "object",
+        "properties": {
+            "path": {"type": "string", "minLength": 1},
+            "package": {"type": "string", "minLength": 1},
+            "enable": {"type": "boolean", "default": true}
+        },
+        "anyOf": [{"required": ["path"]}, {"required": ["package"]}],
+        "additionalProperties": false
+    });
+    let run = |_: &str, tokens: &[&str]| run_spec(&install, tokens);
     assert_eq!(
         run("addon.install", &["--path", "/tmp/a.zip", "--enable=false"]).unwrap(),
         json!({"path": "/tmp/a.zip", "enable": false})

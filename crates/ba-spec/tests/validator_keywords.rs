@@ -24,32 +24,49 @@ fn assert_err(name: &str, params: Value, needle: &str) {
 
 #[test]
 fn any_of_siblings_are_checked() {
-    assert!(validate("addon.install", json!({"path": "/tmp/a.py"})).is_empty());
-    assert!(validate("addon.install", json!({"package": "pkg", "enable": false})).is_empty());
-    assert_err(
-        "addon.install",
+    // Two alternative sources plus shared options, checked together with the anyOf.
+    let schema = json!({
+        "type": "object",
+        "properties": {
+            "path": {"type": "string", "minLength": 1},
+            "package": {"type": "string", "minLength": 1},
+            "repo": {"type": "string"},
+            "enable": {"type": "boolean"}
+        },
+        "anyOf": [{"required": ["path"]}, {"required": ["package"]}],
+        "additionalProperties": false
+    });
+    let check = |params: Value, needle: Option<&str>| {
+        let errs = validate_params(&params, &schema);
+        match needle {
+            None => assert!(errs.is_empty(), "{params} errors {errs:?}"),
+            Some(needle) => assert!(
+                errs.iter().any(|err| err.contains(needle)),
+                "{params} errors {errs:?} should mention {needle:?}"
+            ),
+        }
+    };
+    check(json!({"path": "/tmp/a.py"}), None);
+    check(json!({"package": "pkg", "enable": false}), None);
+    check(
         json!({"path": null}),
-        "params.path: expected type string, got null",
+        Some("params.path: expected type string, got null"),
     );
-    assert_err(
-        "addon.install",
+    check(
         json!({"path": ""}),
-        "params.path: string length 0 < minLength 1",
+        Some("params.path: string length 0 < minLength 1"),
     );
-    assert_err(
-        "addon.install",
+    check(
         json!({"path": "a", "zz_unknown": 1}),
-        "params.zz_unknown: unexpected parameter",
+        Some("params.zz_unknown: unexpected parameter"),
     );
-    assert_err(
-        "addon.install",
+    check(
         json!({"path": "a", "enable": "yes"}),
-        "params.enable: expected type boolean, got string",
+        Some("params.enable: expected type boolean, got string"),
     );
-    assert_err(
-        "addon.install",
+    check(
         json!({"repo": "r"}),
-        "params: value does not match any allowed schema variant",
+        Some("params: value does not match any allowed schema variant"),
     );
 }
 
