@@ -1,0 +1,568 @@
+//! P-MCP: the MCP tool surface (tear/PROPERTIES.md).
+//!
+//! The server runs over a fake RpcClient that answers like the daemon's HandlerRegistry::dispatch:
+//! schema-invalid arguments fail with VALIDATION_ERROR, anything else succeeds. Expected JSON-RPC
+//! outcomes come from a small model of JSON-RPC 2.0 and crates/ba-mcp/src/{jsonrpc,server}.rs.
+
+mod support;
+
+use ba_mcp::client::{ClientError, RpcClient};
+use ba_mcp::jsonrpc::{INVALID_PARAMS, INVALID_REQUEST, METHOD_NOT_FOUND, PARSE_ERROR};
+use ba_mcp::tools::{MAX_TOOL_NAME_LEN, validate_tool_name};
+use ba_mcp::{McpServer, ToolIndex};
+use ba_spec::{SpecRegistry, validate_params};
+use serde_json::{Map, Value, json};
+use std::collections::BTreeSet;
+use std::sync::{Arc, Mutex, OnceLock};
+use support::{any_json, apply, valid, valid_and_mutation};
+use tear_pbt::prelude::*;
+
+fn registry() -> &'static SpecRegistry {
+    static REGISTRY: OnceLock<SpecRegistry> = OnceLock::new();
+    REGISTRY.get_or_init(SpecRegistry::load_all)
+}
+
+fn index() -> &'static ToolIndex {
+    static INDEX: OnceLock<ToolIndex> = OnceLock::new();
+    INDEX.get_or_init(|| ToolIndex::from_registry(registry()).expect("valid tool index"))
+}
+
+fn fake_result() -> Value {
+    json!({"fake": true, "n": 1})
+}
+
+/// Answers like HandlerRegistry::dispatch (crates/ba-commands/src/lib.rs) and records each call.
+#[derive(Clone, Default)]
+struct FakeDaemon {
+    calls: Arc<Mutex<Vec<(String, Value)>>>,
+}
+
+impl RpcClient for FakeDaemon {
+    fn call(&mut self, cmd: &str, params: Value) -> Result<Value, ClientError> {
+        self.calls
+            .lock()
+            .unwrap()
+            .push((cmd.to_string(), params.clone()));
+        let spec = registry()
+            .get(cmd)
+            .expect("server forwards registered commands only");
+        let errs = validate_params(&params, &spec.params_schema);
+        if errs.is_empty() {
+            return Ok(fake_result());
+        }
+        Err(ClientError::new(
+            "VALIDATION_ERROR",
+            format!("Invalid parameters for '{}': {}", cmd, errs.join("; ")),
+        )
+        .with_hint(format!(
+            "Run `ba describe {cmd}` to inspect required fields and types."
+        ))
+        .with_details(json!({"command": cmd, "errors": errs})))
+    }
+}
+
+fn server() -> (McpServer, FakeDaemon) {
+    let fake = FakeDaemon::default();
+    let server = McpServer::try_new(Box::new(fake.clone()), SpecRegistry::load_all())
+        .expect("server builds");
+    (server, fake)
+}
+
+/// P-MCP-1: tools and commands are in bijection (dots become underscores), every name valid, and
+/// each tool carries its command's schema and maps back to it.
+#[test]
+fn p_mcp_1_tools_commands_bijection() {
+    let reg = registry();
+    let defs = ba_mcp::tool_definitions();
+    assert_eq!(defs.len(), reg.all().len());
+    assert_eq!(ba_mcp::tool_count(), reg.all().len());
+    let (server, _) = server();
+    assert_eq!(server.tool_count(), reg.all().len());
+
+    let mut tool_names = BTreeSet::new();
+    let mut commands = BTreeSet::new();
+    for def in &defs {
+        let name = def["name"].as_str().expect("tool name").to_string();
+        validate_tool_name(&name).unwrap_or_else(|e| panic!("{e}"));
+        assert!(
+            name.chars()
+                .all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-'),
+            "{name}: tool names should not keep dots"
+        );
+        let command = def["_meta"]["blender-agent/command"]
+            .as_str()
+            .expect("_meta command")
+            .to_string();
+        assert_eq!(name, command.replace('.', "_"));
+        let spec = reg.get(&command).expect("tool maps back to a command");
+        assert_eq!(def["inputSchema"], spec.params_schema, "{name} inputSchema");
+        for lookup in [&name, &command] {
+            let entry = index().resolve(lookup).expect("resolve finds the tool");
+            assert_eq!(entry.spec.name, command);
+            assert_eq!(entry.mcp_name, name);
+        }
+        assert!(tool_names.insert(name), "duplicate tool name");
+        assert!(commands.insert(command), "two tools for one command");
+    }
+    assert_eq!(commands, reg.names().into_iter().collect());
+}
+
+fn reference_tool_name_ok(name: &str) -> bool {
+    !name.is_empty()
+        && name.len() <= MAX_TOOL_NAME_LEN
+        && name
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '-' | '.'))
+}
+
+fn name_like() -> Gen<String> {
+    let mut names: Vec<String> = registry().names();
+    names.extend(registry().all().iter().map(|s| s.mcp_tool_name()));
+    let known = r#gen::constant_from(names);
+    r#gen::one_of([
+        known.clone(),
+        r#gen::tuple((known, r#gen::string().max_len(3))).map(|(n, suffix)| format!("{n}{suffix}")),
+        r#gen::string().max_len(16),
+        r#gen::alphanumeric().min_len(120).max_len(140),
+    ])
+}
+
+/// P-MCP-1 (lookups): resolve finds exactly the MCP and dotted command names, and
+/// validate_tool_name accepts exactly 1..=128 bytes of [A-Za-z0-9_.-].
+#[tear_pbt::test]
+fn p_mcp_1_resolve_and_name_rules() {
+    property(name_like(), |_cx, name| {
+        let expected = registry()
+            .all()
+            .into_iter()
+            .find(|s| s.name == name || s.mcp_tool_name() == name)
+            .map(|s| s.name.clone());
+        prop_assert_eq!(
+            index().resolve(&name).map(|e| e.spec.name.clone()),
+            expected
+        );
+        prop_assert_eq!(
+            validate_tool_name(&name).is_ok(),
+            reference_tool_name_ok(&name)
+        );
+    })
+    .check();
+}
+
+const METHODS: &[&str] = &[
+    "initialize",
+    "notifications/initialized",
+    "notifications/cancelled",
+    "ping",
+    "tools/list",
+    "tools/call",
+];
+
+fn object_of(entries: Vec<(&str, Option<Value>)>) -> Value {
+    let mut obj = Map::new();
+    for (key, value) in entries {
+        if let Some(value) = value {
+            obj.insert(key.into(), value);
+        }
+    }
+    Value::Object(obj)
+}
+
+/// tools/call params: a known tool (by MCP or dotted name) with valid, mutated or junk arguments,
+/// or malformed names and arguments.
+fn tools_call_params() -> Gen<Value> {
+    let specs: Arc<Vec<ba_spec::CommandSpec>> =
+        Arc::new(registry().all().into_iter().cloned().collect());
+    let known = r#gen::usize_range(0..=specs.len() - 1).flat_map(move |i| {
+        let spec = specs[i].clone();
+        let name = r#gen::constant_from(vec![spec.mcp_tool_name(), spec.name.clone()]);
+        let args = r#gen::one_of([
+            valid(&spec.params_schema),
+            valid_and_mutation(&spec.params_schema).map(|(v, m)| match m {
+                Some(m) => apply(&v, &m),
+                None => v,
+            }),
+            any_json(),
+        ]);
+        r#gen::tuple((name, r#gen::option(args))).map(|(name, args)| {
+            object_of(vec![
+                ("name", Some(Value::String(name))),
+                ("arguments", args),
+            ])
+        })
+    });
+    let odd = r#gen::tuple((
+        r#gen::option(r#gen::one_of([
+            name_like().map(Value::String),
+            r#gen::constant(json!("")),
+            any_json(),
+        ])),
+        r#gen::option(any_json()),
+    ))
+    .map(|(name, args)| object_of(vec![("name", name), ("arguments", args)]));
+    r#gen::frequency([(3, known), (1, odd)])
+}
+
+/// A JSON-RPC message, often malformed: each member present or not, right or wrong type.
+fn rpc_object() -> Gen<Value> {
+    let jsonrpc = r#gen::option(r#gen::frequency([
+        (4, r#gen::constant(json!("2.0"))),
+        (1, r#gen::constant(json!("1.0"))),
+        (1, any_json()),
+    ]));
+    let id = r#gen::option(r#gen::frequency([
+        (3, r#gen::i64_range(-5..=1000).map(Value::from)),
+        (2, r#gen::string().max_len(6).map(Value::String)),
+        (1, r#gen::constant(Value::Null)),
+        (1, any_json()),
+    ]));
+    let method = r#gen::option(r#gen::frequency([
+        (6, r#gen::constant_from(METHODS.to_vec()).map(|m| json!(m))),
+        (1, r#gen::string().max_len(12).map(Value::String)),
+        (1, r#gen::constant(json!(""))),
+        (1, any_json()),
+    ]));
+    let params = r#gen::option(r#gen::frequency([
+        (3, tools_call_params()),
+        (1, r#gen::constant(json!({"protocolVersion": "2025-06-18"}))),
+        (1, r#gen::constant(json!({"cursor": null}))),
+        (2, any_json()),
+    ]));
+    r#gen::tuple((jsonrpc, id, method, params)).map(|(jsonrpc, id, method, params)| {
+        object_of(vec![
+            ("jsonrpc", jsonrpc),
+            ("id", id),
+            ("method", method),
+            ("params", params),
+        ])
+    })
+}
+
+fn rpc_message() -> Gen<Value> {
+    r#gen::frequency([
+        (6, rpc_object()),
+        (
+            2,
+            r#gen::vec(
+                r#gen::frequency([(4, rpc_object()), (1, any_json())]),
+                0..=4,
+            )
+            .map(Value::Array),
+        ),
+        (1, any_json()),
+    ])
+}
+
+/// A line for handle_line: a message, a truncated message, padding, or arbitrary text.
+fn line() -> Gen<String> {
+    let message = rpc_message().map(|m| serde_json::to_string(&m).unwrap());
+    let truncated = r#gen::tuple((message.clone(), r#gen::usize_range(0..=200))).map(|(s, cut)| {
+        let cut = s.char_indices().map(|(i, _)| i).nth(cut).unwrap_or(s.len());
+        s[..cut].to_string()
+    });
+    r#gen::frequency([
+        (6, message.clone()),
+        (
+            1,
+            r#gen::tuple((message, r#gen::constant_from(vec![" ", "\t", "\r", "  \n"])))
+                .map(|(s, pad)| format!("{pad}{s}{pad}")),
+        ),
+        (2, truncated),
+        (1, r#gen::string().max_len(40)),
+        (
+            1,
+            r#gen::constant_from(vec!["", "   ", "{", "[]", "null", "[[]]"]).map(String::from),
+        ),
+    ])
+}
+
+/// What the server should answer for one message.
+#[derive(Debug, Clone, PartialEq)]
+enum Expect {
+    /// A result for this id; for tools/call, the command and arguments it forwards.
+    Ok(Value, Option<(String, Value)>),
+    Err(Value, i64),
+}
+
+fn response_id(obj: &Map<String, Value>) -> Value {
+    match obj.get("id") {
+        Some(v @ (Value::String(_) | Value::Number(_))) => v.clone(),
+        _ => Value::Null,
+    }
+}
+
+/// JSON-RPC 2.0 plus server.rs's checks, in its order. None: no response (a notification).
+fn model_object(obj: &Map<String, Value>) -> Option<Expect> {
+    let id = match obj.get("id") {
+        None => None,
+        Some(v @ (Value::String(_) | Value::Number(_))) => Some(v.clone()),
+        Some(_) => return Some(Expect::Err(Value::Null, INVALID_REQUEST)),
+    };
+    let rid = response_id(obj);
+    if let Some(v) = obj.get("jsonrpc")
+        && v != &json!("2.0")
+    {
+        return Some(Expect::Err(rid, INVALID_REQUEST));
+    }
+    let method = match obj.get("method") {
+        Some(Value::String(m)) if !m.is_empty() => m.as_str(),
+        _ => return Some(Expect::Err(rid, INVALID_REQUEST)),
+    };
+    let id = id?;
+    let params = obj.get("params").cloned().unwrap_or(Value::Null);
+    let err = |code| Some(Expect::Err(id.clone(), code));
+    let optional_object = |p: &Value| p.is_null() || p.is_object();
+    let string_or_null =
+        |v: Option<&Value>| matches!(v, None | Some(Value::Null | Value::String(_)));
+    match method {
+        "initialize" => {
+            if !optional_object(&params) || !string_or_null(params.get("protocolVersion")) {
+                return err(INVALID_PARAMS);
+            }
+            Some(Expect::Ok(id, None))
+        }
+        "notifications/initialized" | "notifications/cancelled" | "ping" => {
+            Some(Expect::Ok(id, None))
+        }
+        "tools/list" => {
+            if !optional_object(&params) || !string_or_null(params.get("cursor")) {
+                return err(INVALID_PARAMS);
+            }
+            Some(Expect::Ok(id, None))
+        }
+        "tools/call" => {
+            let Some(p) = params.as_object() else {
+                return err(INVALID_PARAMS);
+            };
+            let name = match p.get("name") {
+                Some(Value::String(n)) if !n.is_empty() && n.len() <= MAX_TOOL_NAME_LEN => n,
+                _ => return err(INVALID_PARAMS),
+            };
+            let Some(spec) = registry()
+                .all()
+                .into_iter()
+                .find(|s| &s.name == name || &s.mcp_tool_name() == name)
+            else {
+                return err(INVALID_PARAMS);
+            };
+            let args = match p.get("arguments") {
+                None | Some(Value::Null) => json!({}),
+                Some(a @ Value::Object(_)) => a.clone(),
+                Some(_) => return err(INVALID_PARAMS),
+            };
+            Some(Expect::Ok(id, Some((spec.name.clone(), args))))
+        }
+        _ => err(METHOD_NOT_FOUND),
+    }
+}
+
+/// A batch element must be a request object (JSON-RPC 2.0 section 6).
+fn model_single(v: &Value) -> Option<Expect> {
+    match v {
+        Value::Object(obj) => model_object(obj),
+        _ => Some(Expect::Err(Value::Null, INVALID_REQUEST)),
+    }
+}
+
+#[derive(Debug)]
+enum Answer {
+    None,
+    One(Expect),
+    Batch(Vec<Expect>),
+}
+
+fn model_line(line: &str) -> Answer {
+    let trimmed = line.trim();
+    if trimmed.is_empty() {
+        return Answer::None;
+    }
+    let Ok(message) = serde_json::from_str::<Value>(trimmed) else {
+        return Answer::One(Expect::Err(Value::Null, PARSE_ERROR));
+    };
+    match &message {
+        Value::Array(items) if items.is_empty() => {
+            Answer::One(Expect::Err(Value::Null, INVALID_REQUEST))
+        }
+        Value::Array(items) => {
+            let answers: Vec<Expect> = items.iter().filter_map(model_single).collect();
+            if answers.is_empty() {
+                Answer::None
+            } else {
+                Answer::Batch(answers)
+            }
+        }
+        other => model_single(other).map_or(Answer::None, Answer::One),
+    }
+}
+
+/// Checks one response against its expectation; returns the forwarded call it implies, if any.
+fn check_response(response: &Value, expect: &Expect) -> Result<Option<(String, Value)>, String> {
+    let obj = response
+        .as_object()
+        .ok_or(format!("response is not an object: {response}"))?;
+    if obj.get("jsonrpc") != Some(&json!("2.0")) {
+        return Err(format!("response without jsonrpc 2.0: {response}"));
+    }
+    if obj.contains_key("result") == obj.contains_key("error") {
+        return Err(format!(
+            "response needs exactly one of result/error: {response}"
+        ));
+    }
+    match expect {
+        Expect::Err(id, code) => {
+            if obj.get("id") != Some(id) {
+                return Err(format!("expected id {id}: {response}"));
+            }
+            let error = obj
+                .get("error")
+                .ok_or(format!("expected error {code}: {response}"))?;
+            if error["code"] != json!(code) || !error["message"].is_string() {
+                return Err(format!("expected error code {code}: {response}"));
+            }
+            Ok(None)
+        }
+        Expect::Ok(id, call) => {
+            if obj.get("id") != Some(id) {
+                return Err(format!("expected id {id}: {response}"));
+            }
+            let result = obj
+                .get("result")
+                .ok_or(format!("expected a result: {response}"))?;
+            if let Some((cmd, args)) = call {
+                check_tool_result(cmd, args, result)?;
+            }
+            Ok(call.clone())
+        }
+    }
+}
+
+/// A tools/call result: a text block with the daemon's result, or for a failed command
+/// isError: true and the error payload server.rs builds ({ok:false, code, message, error, ...}).
+fn check_tool_result(cmd: &str, args: &Value, result: &Value) -> Result<(), String> {
+    let schema = &registry().get(cmd).expect("registered").params_schema;
+    let errs = validate_params(args, schema);
+    if result["content"][0]["type"] != json!("text") {
+        return Err(format!("{cmd}: first content block is not text: {result}"));
+    }
+    let text = result["content"][0]["text"]
+        .as_str()
+        .ok_or(format!("{cmd}: tool result without a text block: {result}"))?;
+    let payload: Value =
+        serde_json::from_str(text).map_err(|e| format!("{cmd}: text is not JSON ({e}): {text}"))?;
+    if errs.is_empty() {
+        if result["isError"] != json!(false) || payload != fake_result() {
+            return Err(format!("{cmd}: expected the command's result: {result}"));
+        }
+        return Ok(());
+    }
+    let shape_ok = result["isError"] == json!(true)
+        && payload["ok"] == json!(false)
+        && payload["code"] == json!("VALIDATION_ERROR")
+        && payload["error"]["code"] == json!("VALIDATION_ERROR")
+        && payload["message"].is_string()
+        && payload["message"] == payload["error"]["message"]
+        && payload["details"]["errors"] == json!(errs)
+        && payload["error"]["details"] == payload["details"]
+        && payload["fix_hint"].is_string();
+    if !shape_ok {
+        return Err(format!(
+            "{cmd}: invalid arguments {args} should give the validation error payload, got {result}"
+        ));
+    }
+    let message = payload["message"].as_str().unwrap_or_default();
+    if !errs.iter().all(|e| message.contains(e.as_str())) {
+        return Err(format!(
+            "{cmd}: message does not name every error {errs:?}: {message}"
+        ));
+    }
+    Ok(())
+}
+
+fn outcome_label(expect: &Expect) -> &'static str {
+    match expect {
+        Expect::Ok(_, Some(_)) => "tools/call forwarded",
+        Expect::Ok(..) => "result",
+        Expect::Err(_, PARSE_ERROR) => "parse error",
+        Expect::Err(_, INVALID_REQUEST) => "invalid request",
+        Expect::Err(_, METHOD_NOT_FOUND) => "method not found",
+        Expect::Err(_, INVALID_PARAMS) => "invalid params",
+        Expect::Err(..) => "other error",
+    }
+}
+
+/// P-MCP-2: handle_line never panics, answers every line as JSON-RPC 2.0 says (parse error,
+/// invalid request, method not found, invalid params, or a result), echoes ids, and forwards
+/// exactly the well-formed tools/call requests to the daemon; schema-invalid arguments come back
+/// as a tool error with the validation payload.
+#[tear_pbt::test]
+fn p_mcp_2_handle_line_answers_as_jsonrpc() {
+    // One server for every case (handle_line keeps no state that changes answers); only the
+    // recorded calls are reset.
+    let (mut server, fake) = server();
+    property(line(), move |cx, line| {
+        fake.calls.lock().unwrap().clear();
+        let answer = server.handle_line(&line);
+        let mut expected_calls = Vec::new();
+        match (&model_line(&line), &answer) {
+            (Answer::None, None) => cx.collect("no response"),
+            (Answer::One(expect), Some(response)) => {
+                cx.collect(outcome_label(expect));
+                let call = check_response(response, expect);
+                prop_assert!(call.is_ok(), "line {line:?}: {}", call.unwrap_err());
+                expected_calls.extend(call.unwrap());
+            }
+            (Answer::Batch(expects), Some(Value::Array(responses))) => {
+                cx.collect("batch");
+                prop_assert!(
+                    responses.len() == expects.len(),
+                    "line {line:?}: batch answered {answer:?}, expected {expects:?}"
+                );
+                for (response, expect) in responses.iter().zip(expects) {
+                    let call = check_response(response, expect);
+                    prop_assert!(call.is_ok(), "line {line:?}: {}", call.unwrap_err());
+                    expected_calls.extend(call.unwrap());
+                }
+            }
+            (model, got) => {
+                prop_assert!(
+                    false,
+                    "line {line:?}: expected {model:?}, server answered {got:?}"
+                );
+            }
+        }
+        prop_assert_eq!(fake.calls.lock().unwrap().clone(), expected_calls);
+    })
+    .runs(2000)
+    .check();
+}
+
+/// P-MCP-2 (stream): serve never panics on arbitrary bytes, handles every input line, and writes
+/// only JSON lines, at most one per input line.
+#[tear_pbt::test]
+fn p_mcp_2_serve_arbitrary_bytes() {
+    let chunk = r#gen::frequency([
+        (3, line().map(String::into_bytes)),
+        (1, r#gen::bytes().max_len(24)),
+    ]);
+    let (mut server, _) = server();
+    property(r#gen::vec(chunk, 0..=6), move |_cx, chunks| {
+        let mut input = Vec::new();
+        for c in &chunks {
+            input.extend_from_slice(c);
+            input.push(b'\n');
+        }
+        let mut output = Vec::new();
+        let handled = server
+            .serve(std::io::Cursor::new(&input), &mut output, None)
+            .expect("serve over memory never fails");
+        prop_assert_eq!(handled, input.iter().filter(|b| **b == b'\n').count());
+        let text = String::from_utf8(output).expect("output is UTF-8");
+        let out_lines: Vec<&str> = text.lines().collect();
+        prop_assert!(out_lines.len() <= handled);
+        for l in out_lines {
+            let v: Result<Value, _> = serde_json::from_str(l);
+            prop_assert!(v.is_ok(), "output line is not JSON: {l:?}");
+        }
+    })
+    .check();
+}
