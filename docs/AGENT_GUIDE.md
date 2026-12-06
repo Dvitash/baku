@@ -120,8 +120,9 @@ inspect -> snapshot (if risky) -> act -> preview / contact sheet -> inspect + va
    than assuming a render worked. Also read every render result's `warnings`: they
    carry EEVEE errors Blender printed (shadow buffer full, too many lights) and
    luminance sanity checks (a frame far darker than the previous render of the same
-   frame, or than its sequence neighbours in the same shot). Treat a flagged image as suspect: look at
-   it, and render it again before using it.
+   frame, or a run of sequence frames far darker than the frame before the run in the
+   same shot; a fast fade to black within a shot is flagged too, a camera cut is not).
+   Treat a flagged image as suspect: look at it, and render it again before using it.
 
 6. **Keep or restore.** If wrong, `snapshot.restore` and try a different branch.
    Do not stack speculative changes on a broken scene.

@@ -1,5 +1,6 @@
 //! render.sequence's suspect-frame check on real renders (Cycles CPU, so it runs without a GPU):
-//! a camera cut to a darker shot is not suspect, one frame darkened by a keyed emission is.
+//! a camera cut to a darker shot is not suspect; one frame, or a run of frames, darkened by a
+//! keyed emission is.
 
 use ba_commands::{HandlerRegistry, SessionState};
 use ba_protocol::BaConfig;
@@ -7,8 +8,9 @@ use ba_spec::SpecRegistry;
 use blender_sys::BlenderEngine;
 use serde_json::{Value, json};
 
-/// Two emissive planes far apart, one camera above each. `strength` keys are
-/// (frame, bright plane strength); `markers` are (frame, camera) camera-bound timeline markers.
+/// Two emissive planes far apart, one camera above each. `strength` holds (frame, bright
+/// plane strength) from that frame on; `markers` are (frame, camera) camera-bound timeline
+/// markers.
 fn scene(strength: &[(i32, f32)], markers: &[(i32, &str)]) -> String {
     format!(
         r#"
@@ -19,7 +21,6 @@ for o in list(bpy.data.objects):
 sc.world = sc.world or bpy.data.worlds.new("World")
 sc.world.use_nodes = True
 sc.world.node_tree.nodes["Background"].inputs["Strength"].default_value = 0.0
-bpy.context.preferences.edit.keyframe_new_interpolation_type = 'CONSTANT'
 def plane(name, x, value):
     me = bpy.data.meshes.new(name)
     me.from_pydata([(-6, -6, 0), (6, -6, 0), (6, 6, 0), (-6, 6, 0)], [], [(0, 1, 2, 3)])
@@ -52,7 +53,15 @@ for frame, name in {markers}:
     sc.timeline_markers.new(name, frame=frame).camera = cams[name]
 sc.frame_start, sc.frame_end = 1, 8
 "#,
-        strength = py_list(strength.iter().map(|(f, v)| format!("({f}, {v})"))),
+        strength = py_list((1..=8).map(|frame| {
+            // Key every frame, holding the last given value, so frames see exact strengths.
+            let v = strength
+                .iter()
+                .rev()
+                .find(|k| k.0 <= frame)
+                .map_or(1.0, |k| k.1);
+            format!("({frame}, {v})")
+        })),
         markers = py_list(markers.iter().map(|(f, c)| format!("({f}, {c:?})"))),
     )
 }
@@ -139,11 +148,27 @@ fn sequence_suspects_ignore_camera_cuts_and_flag_dark_frames() {
     let l = lumas(&seq);
     assert!(l[3] < 0.85 * l[2] && l[3] < 0.85 * l[4], "{l:?}");
     assert_eq!(seq["suspect_frames"], json!([4]), "{seq}");
+    assert_dark_warning(&seq);
+
+    // Cases 02 and 09: frame 1 is fine, then the emission drops at frame 2 and stays low
+    // to the end of chunk 1-3. Every frame of the run is suspect.
+    let setup = scene(&[(1, 1.0), (2, 0.3), (4, 1.0)], &[(1, "Bright")]);
+    let seq = render_sequence(&mut ok, &eng, "run", &setup);
+    assert_eq!(seq["suspect_frames"], json!([2, 3]), "{seq}");
+    assert_dark_warning(&seq);
+
+    // The same run to the end of the sequence, across chunks, with no bright frame after it.
+    let setup = scene(&[(1, 1.0), (2, 0.3)], &[(1, "Bright")]);
+    let seq = render_sequence(&mut ok, &eng, "tail", &setup);
+    assert_eq!(seq["suspect_frames"], json!([2, 3, 4, 5, 6, 7, 8]), "{seq}");
+}
+
+fn assert_dark_warning(seq: &Value) {
     assert!(
         seq["warnings"].as_array().unwrap().iter().any(|w| w
             .as_str()
             .unwrap()
-            .contains("far darker than their neighbours")),
+            .contains("far darker than the frame before them")),
         "{seq}"
     );
 }

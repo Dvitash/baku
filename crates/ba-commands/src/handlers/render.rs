@@ -304,9 +304,6 @@ fn note_frame_luma(key: String, mean: f64) -> Option<String> {
     })
 }
 
-/// Luma of neighbours that agree within this fraction counts as a steady shot.
-const STEADY_LUMA_SPREAD: f64 = 0.1;
-
 /// One rendered sequence frame, as the suspect-frame check sees it.
 #[derive(Debug, Clone)]
 struct SeqFrame {
@@ -322,48 +319,41 @@ struct SeqFrame {
 enum Suspect {
     /// `is_blank`: essentially black or uniform.
     Blank,
-    /// Far darker than its neighbours in the same shot (`reference` is the dimmer one).
+    /// Far darker than the last frame before its dark run in the same shot (`reference`).
     Dip { mean: f64, reference: f64 },
 }
 
-/// Suspect frames of a whole rendered sequence (all chunks, in frame order). A frame is
-/// suspect when it is blank, or far darker (`luma_drop`) than both its previous and next
-/// frames. A camera change between two frames (camera-bound timeline markers) starts a new
-/// shot, and frames are only compared within their shot, so a cut to a darker shot is not
-/// flagged. A frame at a shot edge (the sequence's first or last frame, or next to a cut) has
-/// one neighbour: it is flagged when far darker than that neighbour while the shot is steady
-/// there (the neighbour agrees with its own next frame inward), so fades in from or out to
-/// black are not flagged. A shot of one frame, or an edge frame of a two-frame shot, has no
-/// steady reference and is only checked for blankness.
+/// Suspect frames of a whole rendered sequence (all chunks, in frame order, so runs span
+/// chunk boundaries). A frame is suspect when it is blank, or part of a run of frames far
+/// darker (`luma_drop`) than the frame just before the run in the same shot: under GPU memory
+/// pressure every frame of a chunk after its first has come out near-black, and a single
+/// dark frame is a run of one. A run may extend to the end of the shot or sequence. A camera
+/// change between two frames (camera-bound timeline markers) starts a new shot whose
+/// baseline is its own first frame, so a cut to a darker shot is not flagged, and neither is
+/// the first frame of a shot (nor of the sequence) unless it is blank. A frame that is not
+/// far darker than the baseline becomes the new baseline, so a fade-in is not flagged and a
+/// gradual fade-out moves the baseline along, but a fade-out with a step of 15% or more (as
+/// to black at the end of a shot) is flagged from that step on.
 fn sequence_suspects(frames: &[SeqFrame]) -> Vec<(i32, Suspect)> {
-    let same_shot =
-        |i: usize| i > 0 && i < frames.len() && frames[i].camera == frames[i - 1].camera;
-    let steady = |a: usize, b: usize| {
-        let (a, b) = (frames[a].mean, frames[b].mean);
-        (a - b).abs() <= STEADY_LUMA_SPREAD * a.max(b)
-    };
     let mut out = Vec::new();
+    let mut baseline: Option<f64> = None;
     for (i, f) in frames.iter().enumerate() {
+        if i > 0 && f.camera != frames[i - 1].camera {
+            baseline = None;
+        }
         if f.blank {
             out.push((f.frame, Suspect::Blank));
             continue;
         }
-        let prev = same_shot(i).then(|| i - 1);
-        let next = same_shot(i + 1).then_some(i + 1);
-        let reference = match (prev, next) {
-            (Some(p), Some(n)) => frames[p].mean.min(frames[n].mean),
-            (Some(p), None) if same_shot(p) && steady(p, p - 1) => frames[p].mean,
-            (None, Some(n)) if same_shot(n + 1) && steady(n, n + 1) => frames[n].mean,
-            _ => continue,
-        };
-        if luma_drop(reference, f.mean) {
-            out.push((
+        match baseline {
+            Some(reference) if luma_drop(reference, f.mean) => out.push((
                 f.frame,
                 Suspect::Dip {
                     mean: f.mean,
                     reference,
                 },
-            ));
+            )),
+            _ => baseline = Some(f.mean),
         }
     }
     out
@@ -2946,7 +2936,7 @@ pub fn handle_sequence(
         .collect();
     if !dips.is_empty() {
         warnings.push(format!(
-            "{} frame(s) are far darker than their neighbours in the same shot: {}. Lights, shadows or geometry may have been dropped (GPU memory pressure): inspect them and re-render them with render.frame.",
+            "{} frame(s) are far darker than the frame before them in the same shot: {}. Lights, shadows or geometry may have been dropped (GPU memory pressure): inspect them and re-render them with render.frame, unless the shot fades to dark.",
             dips.len(),
             dips.join(", ")
         ));
@@ -3057,26 +3047,27 @@ mod tests {
 
     #[test]
     fn camera_cut_to_a_darker_shot_is_not_suspect() {
-        // A bright shot, then a cut to a dark one: nothing is flagged.
+        // A bright shot, then a cut to a dark one: the dark shot's baseline is its own
+        // first frame, so nothing is flagged.
         let cut = series(
             &[0.40, 0.41, 0.40, 0.40, 0.12, 0.12, 0.11, 0.12],
             "aaaabbbb",
         );
         assert!(flagged(&cut).is_empty(), "{:?}", sequence_suspects(&cut));
-        // The same luma in one shot darkens and stays dark: no frame is darker than both
-        // neighbours either.
+        // The same luma without the cut is one shot that goes dark: all of the run.
         let no_cut = series(
             &[0.40, 0.41, 0.40, 0.40, 0.12, 0.12, 0.11, 0.12],
             "--------",
         );
-        assert!(flagged(&no_cut).is_empty());
-        // A cut to a shot only somewhat darker: frame 3 is never compared with frame 2.
-        let after_cut = series(&[0.40, 0.40, 0.30, 0.31, 0.30], "aabbb");
-        assert!(flagged(&after_cut).is_empty());
+        assert_eq!(flagged(&no_cut), vec![5, 6, 7, 8]);
+        // A shot that starts dark and brightens is not flagged, nor is the sequence's
+        // first frame.
+        assert!(flagged(&series(&[0.10, 0.40, 0.41], "---")).is_empty());
+        assert!(flagged(&series(&[0.40, 0.40, 0.05, 0.20, 0.40], "aabbb")).is_empty());
     }
 
     #[test]
-    fn one_dark_frame_between_bright_ones_is_suspect() {
+    fn one_dark_frame_mid_shot_is_suspect() {
         // Frame 5 is the dark csk05 hero frame (0.238) between correct neighbours.
         let dip = series(&[0.30, 0.31, 0.30, 0.30, 0.238, 0.30, 0.31], "aaaaaaa");
         assert_eq!(
@@ -3089,22 +3080,54 @@ mod tests {
                 }
             )]
         );
-        // Darker than both neighbours even though they differ.
+        // The last frame of a shot, before a cut, is a run of one too.
         assert_eq!(
-            flagged(&series(&[0.5, 0.40, 0.10, 0.30, 0.3], "-----")),
+            flagged(&series(&[0.40, 0.41, 0.10, 0.40, 0.40], "aaabb")),
             vec![3]
         );
-        // A fade (darker than the previous frame, brighter than the next) is not a dip, and
-        // neighbours below the minimum reference luma are not compared.
-        assert!(flagged(&series(&[0.4, 0.3, 0.2, 0.1, 0.1], "-----")).is_empty());
-        assert!(flagged(&series(&[0.01, 0.005, 0.01], "---")).is_empty());
-        // A gentle dip (under 15%) is not flagged.
+        // A gentle dip (under 15%) is not flagged, and a baseline below the minimum
+        // reference luma is not compared.
         assert!(flagged(&series(&[0.30, 0.27, 0.30], "---")).is_empty());
+        assert!(flagged(&series(&[0.01, 0.005, 0.01], "---")).is_empty());
+    }
+
+    #[test]
+    fn dark_runs_are_suspect_to_the_end() {
+        // Cases 02 and 09: frame 1 is fine, every later frame of the chunk is near-black.
+        let run = series(&[0.416, 0.19, 0.188, 0.19, 0.40, 0.39], "------");
+        assert_eq!(flagged(&run), vec![2, 3, 4]);
+        // Every frame of the run is judged against the frame before the run.
+        assert_eq!(
+            sequence_suspects(&run)[2],
+            (
+                4,
+                Suspect::Dip {
+                    mean: 0.19,
+                    reference: 0.416
+                }
+            )
+        );
+        // A run to the end of the sequence, with no steady frame after it.
+        assert_eq!(
+            flagged(&series(&[0.40, 0.05, 0.05, 0.06], "----")),
+            vec![2, 3, 4]
+        );
+        // A fast fade-out (a step of 15% or more) is a dark run from that step on.
+        assert_eq!(
+            flagged(&series(&[0.40, 0.30, 0.20, 0.10], "----")),
+            vec![2, 3, 4]
+        );
+        // A gradual fade moves the baseline with it until one step drops 15% or more.
+        assert_eq!(
+            flagged(&series(&[0.40, 0.38, 0.36, 0.33, 0.30, 0.20], "------")),
+            vec![6]
+        );
+        assert!(flagged(&series(&[0.40, 0.37, 0.34, 0.31, 0.28], "-----")).is_empty());
     }
 
     #[test]
     fn blank_frames_are_suspect() {
-        // is_blank flags any frame, even a lone one or a whole blank shot.
+        // is_blank flags any frame, even a lone one or the start of a shot.
         assert_eq!(
             sequence_suspects(&series(&[0.0], "a")),
             vec![(1, Suspect::Blank)]
@@ -3113,43 +3136,21 @@ mod tests {
             flagged(&series(&[0.4, 0.4, 0.0, 0.0, 0.2, 0.2], "aaabbb")),
             vec![3, 4]
         );
-    }
-
-    #[test]
-    fn shot_edges_compare_with_their_one_steady_neighbour() {
-        // A dark first or last frame of a steady sequence is flagged.
-        assert_eq!(flagged(&series(&[0.10, 0.40, 0.41, 0.40], "----")), vec![1]);
-        assert_eq!(flagged(&series(&[0.40, 0.41, 0.40, 0.10], "----")), vec![4]);
-        // The same at a cut: the last frame before it and the first after it.
-        let edges = series(&[0.40, 0.40, 0.10, 0.05, 0.20, 0.20], "aaabbb");
-        assert_eq!(flagged(&edges), vec![3, 4]);
-        // A fade in from or out to black at an edge is not steady, so not flagged.
-        assert!(flagged(&series(&[0.05, 0.20, 0.40, 0.40], "----")).is_empty());
-        assert!(flagged(&series(&[0.40, 0.40, 0.20, 0.05], "----")).is_empty());
-        // One- and two-frame shots have no steady reference.
-        assert!(flagged(&series(&[0.40, 0.10, 0.40], "abc")).is_empty());
-        assert!(
-            flagged(&series(
-                &[0.40, 0.40, 0.40, 0.10, 0.40, 0.40, 0.40],
-                "aaabbcc"
-            ))
-            .is_empty()
-        );
-        assert!(flagged(&series(&[0.40, 0.05], "--")).is_empty());
+        assert_eq!(flagged(&series(&[0.4, 0.0, 0.4, 0.4], "abbb")), vec![2]);
     }
 
     #[test]
     fn suspects_are_judged_across_chunk_boundaries() {
         // render.sequence runs the check once over every chunk's frames. With chunk_size 3
-        // (1-3, 4-6, 7-9) frame 4 opens a chunk and frame 6 closes one; both are judged
-        // against their real neighbours in the other chunks.
+        // (1-3, 4-6, 7-9) frame 4 opens a chunk and is judged against frame 3; a run that
+        // starts in one chunk continues into the next.
         assert_eq!(chunk_ranges(&[1, 2, 3, 4, 5, 6, 7, 8, 9], 3).len(), 3);
         let lumas = [0.40, 0.40, 0.40, 0.10, 0.40, 0.40, 0.40, 0.40, 0.40];
         assert_eq!(flagged(&series(&lumas, "---------")), vec![4]);
-        let lumas = [0.40, 0.40, 0.40, 0.40, 0.40, 0.10, 0.40, 0.40, 0.40];
-        assert_eq!(flagged(&series(&lumas, "---------")), vec![6]);
-        // A chunk that starts bright and then cuts to a darker shot (09-birthday shape):
-        // its later frames are not compared with its first.
+        let lumas = [0.40, 0.40, 0.10, 0.10, 0.10, 0.40, 0.40, 0.40, 0.40];
+        assert_eq!(flagged(&series(&lumas, "---------")), vec![3, 4, 5]);
+        // A chunk that cuts to a darker shot mid-chunk: its later frames are not compared
+        // with its first.
         let lumas = [0.416, 0.19, 0.188, 0.19, 0.40, 0.39];
         assert!(flagged(&series(&lumas, "abbbcc")).is_empty());
     }
