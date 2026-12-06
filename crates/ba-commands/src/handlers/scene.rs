@@ -943,7 +943,7 @@ pub fn handle_validate(
                 for drv in drivers {
                     let path = drv.get("data_path").and_then(Value::as_str).unwrap_or("");
                     let index = drv.get("index").and_then(Value::as_i64).unwrap_or(0);
-                    let label = format!("object:{path}[{index}]");
+                    let label = format!("{name}.{path}[{index}]");
                     let simple = drv
                         .get("is_simple")
                         .or_else(|| drv.get("is_simple_expression"))
@@ -964,12 +964,22 @@ pub fn handle_validate(
                     if !valid {
                         let expression =
                             drv.get("expression").and_then(Value::as_str).unwrap_or("");
+                        // ChannelDriver.expression is char[256]: a full buffer means truncation.
+                        let truncated = if expression.len() >= 255 {
+                            " (expression is at Blender's 255-character limit, so it was \
+                             probably truncated)"
+                        } else {
+                            ""
+                        };
                         push_issue(
                             &mut issues,
                             "error",
                             "invalid_driver",
                             Some(name),
-                            format!("Driver {label} is invalid: {expression:?}"),
+                            format!(
+                                "Driver {label} is invalid (Blender failed to evaluate it): \
+                                 {expression:?}{truncated}"
+                            ),
                         );
                     }
                 }

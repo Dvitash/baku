@@ -4,7 +4,7 @@
 //! in this single `#[test]` (file_reset between sub-cases). Run with:
 //!   cargo test -p ba-commands --test rs09_rig_anim -- --test-threads=1
 
-use ba_commands::handlers::{anim, rig};
+use ba_commands::handlers::{anim, python, rig, scene};
 use ba_commands::{CommandContext, HandlerRegistry, SessionState};
 use ba_protocol::{BaConfig, CommandError, ErrorCode};
 use ba_spec::SpecRegistry;
@@ -37,6 +37,8 @@ fn call(
         "anim.keyframe" => anim::handle_keyframe(&mut ctx, &params),
         "anim.fmodifier" => anim::handle_fmodifier(&mut ctx, &params),
         "anim.pose_eval" => anim::handle_pose_eval(&mut ctx, &params),
+        "python.exec" => python::handle_exec(&mut ctx, &params),
+        "scene.validate" => scene::handle_validate(&mut ctx, &params),
         other => panic!("unexpected command in test: {other}"),
     }
 }
@@ -187,6 +189,7 @@ fn rs09_rig_and_anim_in_process() {
         ("Jaw", [0.0f32, 0.0, 0.0]),
         ("Jaw_Unsafe", [0.0, 0.0, 0.0]),
         ("Jaw_Undrive", [0.0, 0.0, 0.0]),
+        ("Jaw_Expr", [0.0, 0.0, 0.0]),
         ("Driver_On_Prop", [0.0, 0.0, 0.0]),
         ("A", [0.5, 0.0, 0.0]),
         ("B", [1.0, 0.0, 0.0]),
@@ -505,7 +508,9 @@ fn rs09_rig_and_anim_in_process() {
         &mut cfg,
     );
     assert_eq!(opted_in["is_simple_expression"], false);
-    assert_eq!(opted_in["is_valid"], true);
+    // Kept, but reported: without auto-exec Blender blocks (and flags) the Python driver.
+    assert_eq!(opted_in["is_valid"], false);
+    assert_eq!(opted_in["python_blocked"], true);
     let digest_unsafe = digest(&engine);
     assert_eq!(drivers_of(&digest_unsafe, "Jaw_Unsafe").len(), 1);
     assert_eq!(
@@ -522,6 +527,148 @@ fn rs09_rig_and_anim_in_process() {
         &mut cfg,
     );
     assert_eq!(dropped_unsafe["remaining_count"], 0);
+
+    // ================= rig.drive: expression length / validity =================
+    let v_vars = json!([{
+        "name": "v",
+        "type": "SINGLE_PROP",
+        "target": "CTRL_Jaw",
+        "data_path": "[\"jaw_open\"]"
+    }]);
+    // ChannelDriver.expression is char[256]: longer expressions would be truncated.
+    let too_long = format!("v{}", " + v".repeat(70));
+    assert_eq!(too_long.len(), 281);
+    for allow in [false, true] {
+        let err = expect_err(
+            "rig.drive",
+            json!({
+                "object": "Jaw_Expr",
+                "data_path": "location",
+                "index": 0,
+                "expression": too_long,
+                "variables": v_vars,
+                "allow_python_expr": allow
+            }),
+            &engine,
+            &mut state,
+            &mut cfg,
+            ErrorCode::ValidationError,
+        );
+        assert!(
+            err.message.contains("Jaw_Expr.location[0]"),
+            "{}",
+            err.message
+        );
+        assert!(err.message.contains("281 characters"), "{}", err.message);
+        assert!(err.message.contains("255"), "{}", err.message);
+        assert_eq!(err.details.as_ref().unwrap()["max_bytes"], 255);
+    }
+    // Syntax errors are reported as such (not as "unsafe"), with or without the opt-in.
+    for allow in [false, true] {
+        let err = expect_err(
+            "rig.drive",
+            json!({
+                "object": "Jaw_Expr",
+                "data_path": "location",
+                "index": 0,
+                "expression": "v * (2 +",
+                "variables": v_vars,
+                "allow_python_expr": allow
+            }),
+            &engine,
+            &mut state,
+            &mut cfg,
+            ErrorCode::ValidationError,
+        );
+        assert!(
+            err.message.contains("Jaw_Expr.location[0]"),
+            "{}",
+            err.message
+        );
+        assert!(err.message.contains("SyntaxError"), "{}", err.message);
+    }
+    assert!(drivers_of(&digest(&engine), "Jaw_Expr").is_empty());
+    // A Python expression that compiles but fails to evaluate is removed and reported.
+    let err = expect_err(
+        "rig.drive",
+        json!({
+            "object": "Jaw_Expr",
+            "data_path": "location",
+            "index": 0,
+            "expression": "v * undeclared_name",
+            "variables": v_vars,
+            "allow_python_expr": true
+        }),
+        &engine,
+        &mut state,
+        &mut cfg,
+        ErrorCode::BlenderError,
+    );
+    assert!(
+        err.message.contains("Jaw_Expr.location[0]"),
+        "{}",
+        err.message
+    );
+    assert!(err.message.contains("undeclared_name"), "{}", err.message);
+    assert!(drivers_of(&digest(&engine), "Jaw_Expr").is_empty());
+    // A valid 200-character simple expression is accepted unchanged.
+    let long_ok = format!("v{}", " + v".repeat(49));
+    let long_ok = format!("{long_ok}{}", " ".repeat(200 - long_ok.len()));
+    assert_eq!(long_ok.len(), 200);
+    let accepted = ok(
+        "rig.drive",
+        json!({
+            "object": "Jaw_Expr",
+            "data_path": "location",
+            "index": 0,
+            "expression": long_ok,
+            "variables": v_vars
+        }),
+        &engine,
+        &mut state,
+        &mut cfg,
+    );
+    assert_eq!(accepted["is_simple_expression"], true);
+    assert_eq!(accepted["is_valid"], true);
+    let expr_drivers = digest(&engine);
+    assert_eq!(drivers_of(&expr_drivers, "Jaw_Expr").len(), 1);
+    assert_eq!(
+        drivers_of(&expr_drivers, "Jaw_Expr")[0]["expression"]
+            .as_str()
+            .unwrap()
+            .len(),
+        200
+    );
+    // scene.validate flags an invalid driver created behind ba's back (python.exec).
+    ok(
+        "python.exec",
+        json!({"code": "d = bpy.data.objects['Jaw_Expr'].driver_add('location', 1).driver\nd.type = 'SCRIPTED'\nd.expression = '1 +* 2'"}),
+        &engine,
+        &mut state,
+        &mut cfg,
+    );
+    let report = ok("scene.validate", json!({}), &engine, &mut state, &mut cfg);
+    let issues = report["issues"].as_array().unwrap();
+    let invalid = issues
+        .iter()
+        .find(|i| i["code"] == "invalid_driver" && i["object"] == "Jaw_Expr")
+        .unwrap_or_else(|| panic!("no invalid_driver issue: {report}"));
+    assert!(
+        invalid["message"]
+            .as_str()
+            .unwrap()
+            .contains("Jaw_Expr.location[1]"),
+        "{invalid}"
+    );
+    assert_eq!(report["ok"], false);
+    let dropped_expr = ok(
+        "rig.undrive",
+        json!({"object": "Jaw_Expr", "all": true}),
+        &engine,
+        &mut state,
+        &mut cfg,
+    );
+    assert_eq!(dropped_expr["remaining_count"], 0);
 
     // ================= rig.undrive =================
     ok(

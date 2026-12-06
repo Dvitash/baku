@@ -12,6 +12,7 @@
 // SHIM_TODO(ba_rig_driver_set_json:      int32_t ba_rig_driver_set_json(const char *payload_json, char **out_json));
 // SHIM_TODO(ba_rig_driver_remove_json:   int32_t ba_rig_driver_remove_json(const char *payload_json, char **out_json));
 
+use crate::handlers::python::shim_value;
 use crate::handlers::session::map_shim_err;
 use crate::{CommandContext, HandlerRegistry};
 use ba_protocol::{CommandError, ErrorCode};
@@ -23,6 +24,42 @@ const DRIVER_UNSAFE_HINT: &str = "Rewrite the expression using only arithmetic (
 comparisons, if/else, math functions and declared driver variables (e.g. 'jaw_open * -0.45'), \
 or pass allow_python_expr=true to opt in to unsafe Python expressions, which require Python \
 auto-execution when the .blend is loaded.";
+
+/// `ChannelDriver.expression` is `char[256]`: 255 bytes plus the terminating NUL. Longer
+/// expressions are silently truncated by Blender and usually become a SyntaxError.
+const DRIVER_EXPRESSION_MAX_BYTES: usize = 255;
+
+const DRIVER_EXPRESSION_LIMIT_HINT: &str = "Shorten the expression: move repeated sub-terms into \
+driver variables or intermediate custom properties (each driven by its own driver), or split the \
+logic across several drivers.";
+
+const DRIVER_INVALID_HINT: &str = "Fix the expression: it must be a valid Python expression that \
+only uses declared driver variables, math functions and the driver namespace. The driver was not \
+kept.";
+
+/// Compiles a driver expression with Blender's Python and lists bare names that are neither
+/// declared variables nor in the driver namespace / builtins (a likely NameError).
+const DRIVER_EXPR_CHECK_PY: &str = r#"import ast as _ast, builtins as _builtins
+_expr = params['expression']
+try:
+    compile(_expr, '<driver expression>', 'eval')
+    _names = {n.id for n in _ast.walk(_ast.parse(_expr, mode='eval')) if isinstance(n, _ast.Name)}
+    _known = set(params['variables']) | set(bpy.app.driver_namespace) | set(dir(_builtins)) | {'frame', 'self', 'depsgraph'}
+    result = {'compile_error': None, 'unknown_names': sorted(_names - _known)}
+except SyntaxError as _e:
+    _where = ' (column %d)' % _e.offset if _e.offset else ''
+    result = {'compile_error': 'SyntaxError: %s%s' % (_e.msg, _where), 'unknown_names': []}
+result['autoexec'] = bool(bpy.app.autoexec)
+"#;
+
+/// Outcome of [`check_expression_python`].
+struct ExprCheck {
+    compile_error: Option<String>,
+    /// Bare names that are not declared variables, driver-namespace entries or builtins.
+    unknown_names: Vec<String>,
+    /// Python auto-execution enabled (otherwise Blender restricts Python drivers).
+    autoexec: bool,
+}
 
 const UI_NUMERIC_KEYS: [&str; 6] = ["min", "max", "soft_min", "soft_max", "step", "precision"];
 
@@ -263,6 +300,126 @@ fn exec_driver_remove(engine: &BlenderEngine, payload: &Value) -> Result<Value, 
             format!("Invalid driver remove JSON: {e}"),
         )
     })
+}
+
+/// Human-readable driver path, e.g. `Jaw.rotation_euler[0]` (no index suffix for -1).
+fn driver_label(object: &str, data_path: &str, index: i64) -> String {
+    if index >= 0 {
+        format!("{object}.{data_path}[{index}]")
+    } else {
+        format!("{object}.{data_path}")
+    }
+}
+
+/// Reject expressions Blender would truncate (`ChannelDriver.expression` is `char[256]`).
+fn check_expression_length(label: &str, expression: &str) -> Result<(), CommandError> {
+    let bytes = expression.len();
+    if bytes <= DRIVER_EXPRESSION_MAX_BYTES {
+        return Ok(());
+    }
+    let chars = expression.chars().count();
+    let size = if chars == bytes {
+        format!("{bytes} characters")
+    } else {
+        format!("{bytes} bytes as UTF-8 ({chars} characters)")
+    };
+    Err(CommandError::new(
+        ErrorCode::ValidationError,
+        format!(
+            "Driver expression for {label} is {size}, over Blender's limit of \
+             {DRIVER_EXPRESSION_MAX_BYTES} (ChannelDriver.expression is char[256] including the \
+             terminating NUL); Blender would truncate it into an invalid driver"
+        ),
+    )
+    .with_hint(DRIVER_EXPRESSION_LIMIT_HINT)
+    .with_details(json!({
+        "driver": label,
+        "expression_bytes": bytes,
+        "expression_chars": chars,
+        "max_bytes": DRIVER_EXPRESSION_MAX_BYTES,
+    })))
+}
+
+/// Compile `expression` with Blender's Python.
+fn check_expression_python(
+    engine: &BlenderEngine,
+    expression: &str,
+    variables: &[Value],
+) -> Result<ExprCheck, CommandError> {
+    let names: Vec<&str> = variables
+        .iter()
+        .filter_map(|v| v.get("name").and_then(Value::as_str))
+        .collect();
+    let out = shim_value(
+        engine,
+        DRIVER_EXPR_CHECK_PY,
+        json!({"expression": expression, "variables": names}),
+        "<rig.drive expression check>",
+        "Driver expression check",
+        10_000,
+    )?;
+    let compile_error = out
+        .get("compile_error")
+        .and_then(Value::as_str)
+        .map(str::to_string);
+    let unknown_names = out
+        .get("unknown_names")
+        .and_then(Value::as_array)
+        .map(|a| {
+            a.iter()
+                .filter_map(Value::as_str)
+                .map(str::to_string)
+                .collect()
+        })
+        .unwrap_or_default();
+    Ok(ExprCheck {
+        compile_error,
+        unknown_names,
+        autoexec: out.get("autoexec").and_then(Value::as_bool).unwrap_or(true),
+    })
+}
+
+fn invalid_expression(label: &str, expression: &str, compile_error: &str) -> CommandError {
+    CommandError::new(
+        ErrorCode::ValidationError,
+        format!("Driver expression for {label} does not compile: {compile_error}"),
+    )
+    .with_hint(DRIVER_INVALID_HINT)
+    .with_details(json!({
+        "driver": label,
+        "expression": expression,
+        "compile_error": compile_error,
+    }))
+}
+
+/// Driver validity after depsgraph evaluation (`DRIVER_FLAG_INVALID` cleared), read back from
+/// the object's driver list. `None` when the driver is not found.
+fn driver_is_valid_after_eval(
+    engine: &BlenderEngine,
+    object: &str,
+    data_path: &str,
+    index: i64,
+) -> Result<Option<bool>, CommandError> {
+    engine.depsgraph_update().map_err(map_shim_err)?;
+    let raw = engine
+        .inspect_op_json("object_detail", &json!({"name": object}).to_string())
+        .map_err(map_shim_err)?;
+    let detail: Value = serde_json::from_str(&raw).map_err(|e| {
+        CommandError::new(
+            ErrorCode::InternalError,
+            format!("Invalid object_detail JSON: {e}"),
+        )
+    })?;
+    Ok(detail
+        .get("drivers")
+        .and_then(Value::as_array)
+        .and_then(|drivers| {
+            drivers.iter().find(|d| {
+                d.get("data_path").and_then(Value::as_str) == Some(data_path)
+                    && d.get("index").and_then(Value::as_i64) == Some(index)
+            })
+        })
+        .and_then(|d| d.get("is_valid").and_then(Value::as_bool)))
 }
 
 fn validation(message: impl Into<String>) -> CommandError {
@@ -705,6 +862,8 @@ pub fn handle_drive(ctx: &mut CommandContext<'_>, params: &Value) -> Result<Valu
     let expression = required_str(params, "expression")?;
     let allow_python_expr = optional_bool(params, "allow_python_expr", false);
     let variables = parse_variables(params)?;
+    let label = driver_label(object, data_path, index);
+    check_expression_length(&label, expression)?;
 
     let check = exec_driver_check(
         ctx.engine,
@@ -742,7 +901,15 @@ pub fn handle_drive(ctx: &mut CommandContext<'_>, params: &Value) -> Result<Valu
             .with_details(json!({"missing": missing, "available": available})));
     }
 
-    let applied = exec_driver_set(
+    // A Python expression that does not compile is rejected before touching the driver.
+    if allow_python_expr
+        && let Some(compile_error) =
+            check_expression_python(ctx.engine, expression, &variables)?.compile_error
+    {
+        return Err(invalid_expression(&label, expression, &compile_error));
+    }
+
+    let applied = match exec_driver_set(
         ctx.engine,
         &json!({
             "object": object,
@@ -753,14 +920,88 @@ pub fn handle_drive(ctx: &mut CommandContext<'_>, params: &Value) -> Result<Valu
             "allow_python_expr": allow_python_expr,
             "unsafe_hint": DRIVER_UNSAFE_HINT,
         }),
-    )?;
+    ) {
+        Ok(applied) => applied,
+        // Not a simple expression: report a syntax error as such instead of "unsafe".
+        Err(err) if err.code == ErrorCode::DriverUnsafe => {
+            if let Ok(ExprCheck {
+                compile_error: Some(compile_error),
+                ..
+            }) = check_expression_python(ctx.engine, expression, &variables)
+            {
+                return Err(invalid_expression(&label, expression, &compile_error));
+            }
+            return Err(err);
+        }
+        Err(err) => return Err(err),
+    };
+
+    // Blender flags drivers that fail to evaluate (Python errors, math errors) only on stderr;
+    // read the flag back after evaluation and drop the driver instead of reporting success.
+    let applied_index = applied
+        .get("index")
+        .and_then(Value::as_i64)
+        .unwrap_or(index.max(0));
+    let is_valid = driver_is_valid_after_eval(ctx.engine, object, data_path, applied_index)?
+        .unwrap_or_else(|| {
+            applied
+                .get("is_valid")
+                .and_then(Value::as_bool)
+                .unwrap_or(false)
+        });
+    let is_simple = applied
+        .get("is_simple_expression")
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
+    let mut python_blocked = false;
+    if !is_valid {
+        let check = check_expression_python(ctx.engine, expression, &variables).ok();
+        let unknown = check
+            .as_ref()
+            .map(|c| c.unknown_names.clone())
+            .unwrap_or_default();
+        // Without auto-execution Blender refuses (and flags invalid) any Python driver outside its
+        // restricted namespace. That is the documented cost of allow_python_expr, not a broken
+        // expression: keep the driver and report it, unless a name is plainly undeclared.
+        python_blocked =
+            !is_simple && unknown.is_empty() && check.as_ref().is_some_and(|c| !c.autoexec);
+    }
+    if !is_valid && !python_blocked {
+        exec_driver_remove(
+            ctx.engine,
+            &json!({"object": object, "all": false, "data_path": data_path, "index": applied_index}),
+        )?;
+        let unknown = check_expression_python(ctx.engine, expression, &variables)
+            .map(|c| c.unknown_names)
+            .unwrap_or_default();
+        let mut message = format!(
+            "Driver {label} is invalid after evaluation: Blender could not evaluate {expression:?}"
+        );
+        if !unknown.is_empty() {
+            message.push_str(&format!(
+                " (names not declared as driver variables: {})",
+                unknown.join(", ")
+            ));
+        }
+        message.push_str("; the driver was removed");
+        return Err(CommandError::new(ErrorCode::BlenderError, message)
+            .with_hint(DRIVER_INVALID_HINT)
+            .with_details(json!({
+                "driver": label,
+                "expression": expression,
+                "is_simple_expression": applied.get("is_simple_expression"),
+                "unknown_names": unknown,
+                "driver_flag_invalid": true,
+            })));
+    }
     Ok(json!({
         "object": object,
         "data_path": data_path,
         "index": index,
         "expression": expression,
-        "is_simple_expression": applied.get("is_simple_expression").cloned().unwrap_or(Value::Bool(false)),
-        "is_valid": applied.get("is_valid").cloned().unwrap_or(Value::Bool(false)),
+        "is_simple_expression": is_simple,
+        "is_valid": is_valid,
+        "python_blocked": python_blocked,
         "variables_count": applied.get("variables_count").cloned().unwrap_or_else(|| json!(0)),
     }))
 }

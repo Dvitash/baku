@@ -4827,7 +4827,7 @@ Create or update typed custom-property controls on an object.
 
 Attach a guarded driver (simple expression enforced) to an object property.
 
-**Description:** Adds or replaces a SCRIPTED driver on an object's RNA data_path, optionally on one array index. Driver variables may read a single property (SINGLE_PROP), one transform channel (TRANSFORMS), or the difference between two objects (LOC_DIFF / ROTATION_DIFF). Immediately after configuring the expression and variables, the driver's is_simple_expression flag is checked; unsafe Python expressions are removed and rejected with DRIVER_UNSAFE unless allow_python_expr=true is passed. Simple-expression drivers evaluate in saved .blend files without Python auto-execution, so they are the default and strongly preferred for rigs that must load safely elsewhere.
+**Description:** Adds or replaces a SCRIPTED driver on an object's RNA data_path, optionally on one array index. Driver variables may read a single property (SINGLE_PROP), one transform channel (TRANSFORMS), or the difference between two objects (LOC_DIFF / ROTATION_DIFF). Immediately after configuring the expression and variables, the driver's is_simple_expression flag is checked; unsafe Python expressions are removed and rejected with DRIVER_UNSAFE unless allow_python_expr=true is passed. Simple-expression drivers evaluate in saved .blend files without Python auto-execution, so they are the default and strongly preferred for rigs that must load safely elsewhere. Blender stores at most 255 characters of expression (ChannelDriver.expression is char[256]); longer expressions are rejected with VALIDATION_ERROR naming the driver (object.data_path[index]) instead of being silently truncated, and expressions that do not compile are rejected with VALIDATION_ERROR and the SyntaxError. After the depsgraph evaluates the new driver its validity flag is read back: a driver Blender marks invalid (a Python or math error at evaluation) is removed and reported as BLENDER_ERROR. Exception: with allow_python_expr and Python auto-execution disabled, Blender blocks any Python driver outside its restricted namespace; such a driver is kept and returned with is_valid=false, python_blocked=true.
 
 **When to use:** Use to make one property follow a control property or another object's transform without keyframes. Use anim.keyframe when motion should be authored and baked into F-curves instead; use constraint.add for standard mechanical relationships (Copy Location, Track To) that do not need custom math.
 
@@ -4843,7 +4843,7 @@ Attach a guarded driver (simple expression enforced) to an object property.
 | --- | --- | --- | --- |
 | `allow_python_expr` | boolean | no | Explicitly allow non-simple (Python) driver expressions. Such drivers require Python auto-execution when the .blend is loaded, so this is opt-in.; default: false |
 | `data_path` | string (len >= 1) | yes | RNA path of the driven property, for example 'rotation_euler', 'location' or '["jaw_open"]'. |
-| `expression` | string (len >= 1) | yes | Driver expression, for example 'jaw_open * -0.45'. Must be a Blender simple expression unless allow_python_expr is true. |
+| `expression` | string (len >= 1) | yes | Driver expression, for example 'jaw_open * -0.45'. At most 255 characters (Blender's limit). Must be a Blender simple expression unless allow_python_expr is true. |
 | `index` | integer (min -1) | no | Array index for vector properties. Use -1 (default) for scalar properties such as custom properties.; default: -1 |
 | `object` | string (len >= 1) | yes | Object that owns the driven property. |
 | `variables` | array<object> | no | Driver variables available to the expression. SINGLE_PROP reads a property on an object; TRANSFORMS reads one transform channel; LOC_DIFF and ROTATION_DIFF compare two objects (target + target2). |
@@ -4867,8 +4867,9 @@ Attach a guarded driver (simple expression enforced) to an object property.
 | `expression` | string | — |
 | `index` | integer | — |
 | `is_simple_expression` | boolean | — |
-| `is_valid` | boolean | — |
+| `is_valid` | boolean | Driver validity after depsgraph evaluation (Blender's DRIVER_FLAG_INVALID cleared). |
 | `object` | string | — |
+| `python_blocked` | boolean | True when a Python driver (allow_python_expr) was kept although Blender blocked it because Python auto-execution is disabled. |
 | `variables_count` | integer | — |
 
 #### Examples

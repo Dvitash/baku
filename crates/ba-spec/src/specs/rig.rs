@@ -259,7 +259,7 @@ pub fn specs() -> Vec<CommandSpec> {
             name: "rig.drive".into(),
             category: "rig".into(),
             summary: "Attach a guarded driver (simple expression enforced) to an object property.".into(),
-            description: "Adds or replaces a SCRIPTED driver on an object's RNA data_path, optionally on one array index. Driver variables may read a single property (SINGLE_PROP), one transform channel (TRANSFORMS), or the difference between two objects (LOC_DIFF / ROTATION_DIFF). Immediately after configuring the expression and variables, the driver's is_simple_expression flag is checked; unsafe Python expressions are removed and rejected with DRIVER_UNSAFE unless allow_python_expr=true is passed. Simple-expression drivers evaluate in saved .blend files without Python auto-execution, so they are the default and strongly preferred for rigs that must load safely elsewhere.".into(),
+            description: "Adds or replaces a SCRIPTED driver on an object's RNA data_path, optionally on one array index. Driver variables may read a single property (SINGLE_PROP), one transform channel (TRANSFORMS), or the difference between two objects (LOC_DIFF / ROTATION_DIFF). Immediately after configuring the expression and variables, the driver's is_simple_expression flag is checked; unsafe Python expressions are removed and rejected with DRIVER_UNSAFE unless allow_python_expr=true is passed. Simple-expression drivers evaluate in saved .blend files without Python auto-execution, so they are the default and strongly preferred for rigs that must load safely elsewhere. Blender stores at most 255 characters of expression (ChannelDriver.expression is char[256]); longer expressions are rejected with VALIDATION_ERROR naming the driver (object.data_path[index]) instead of being silently truncated, and expressions that do not compile are rejected with VALIDATION_ERROR and the SyntaxError. After the depsgraph evaluates the new driver its validity flag is read back: a driver Blender marks invalid (a Python or math error at evaluation) is removed and reported as BLENDER_ERROR. Exception: with allow_python_expr and Python auto-execution disabled, Blender blocks any Python driver outside its restricted namespace; such a driver is kept and returned with is_valid=false, python_blocked=true.".into(),
             when_to_use: "Use to make one property follow a control property or another object's transform without keyframes. Use anim.keyframe when motion should be authored and baked into F-curves instead; use constraint.add for standard mechanical relationships (Copy Location, Track To) that do not need custom math.".into(),
             side_effects: "Creates or replaces a driver F-curve on the object and re-evaluates the dependency graph. With allow_python_expr it installs an expression that requires Python auto-execution when the file is loaded.".into(),
             cost_hint: "< 1 ms per driver; driver evaluation is ~0.4 ms for 122 objects / 78 drivers".into(),
@@ -285,7 +285,7 @@ pub fn specs() -> Vec<CommandSpec> {
                     "expression": {
                         "type": "string",
                         "minLength": 1,
-                        "description": "Driver expression, for example 'jaw_open * -0.45'. Must be a Blender simple expression unless allow_python_expr is true."
+                        "description": "Driver expression, for example 'jaw_open * -0.45'. At most 255 characters (Blender's limit). Must be a Blender simple expression unless allow_python_expr is true."
                     },
                     "variables": {
                         "type": "array",
@@ -309,10 +309,11 @@ pub fn specs() -> Vec<CommandSpec> {
                     "index": {"type": "integer"},
                     "expression": {"type": "string"},
                     "is_simple_expression": {"type": "boolean"},
-                    "is_valid": {"type": "boolean"},
+                    "is_valid": {"type": "boolean", "description": "Driver validity after depsgraph evaluation (Blender's DRIVER_FLAG_INVALID cleared)."},
+                    "python_blocked": {"type": "boolean", "description": "True when a Python driver (allow_python_expr) was kept although Blender blocked it because Python auto-execution is disabled."},
                     "variables_count": {"type": "integer"}
                 },
-                "required": ["object", "data_path", "index", "expression", "is_simple_expression", "is_valid", "variables_count"],
+                "required": ["object", "data_path", "index", "expression", "is_simple_expression", "is_valid", "python_blocked", "variables_count"],
                 "additionalProperties": false
             }),
             examples: vec![
