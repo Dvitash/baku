@@ -965,8 +965,8 @@ fn rs07_materials_nodes_geonodes_compositor() {
     assert!(topo.contains(&("Set Position".to_string(), "Group Output".to_string())));
 
     let evaluated = &inspected["evaluated"];
-    assert!(evaluated["vertex_count"].as_u64().unwrap() > 8);
-    assert!(evaluated["face_count"].as_u64().unwrap() > 6);
+    assert!(evaluated["vertices"].as_u64().unwrap() > 8);
+    assert!(evaluated["polygons"].as_u64().unwrap() > 6);
     let bbox = &evaluated["world_bbox"];
     close(num(&bbox["min"][2]), -1.0);
     close(num(&bbox["max"][2]), 1.0);
@@ -982,10 +982,7 @@ fn rs07_materials_nodes_geonodes_compositor() {
     assert_eq!(again["links"], 5);
     close(num(&again["input_values"]["Amount"]), 1.5);
     let moved = call("geonodes.inspect", json!({"object": "Cube"})).expect("moved inspect");
-    assert_eq!(
-        moved["evaluated"]["vertex_count"],
-        evaluated["vertex_count"]
-    );
+    assert_eq!(moved["evaluated"]["vertices"], evaluated["vertices"]);
     close(num(&moved["evaluated"]["world_bbox"]["min"][2]), 0.5);
     close(num(&moved["evaluated"]["world_bbox"]["max"][2]), 2.5);
 

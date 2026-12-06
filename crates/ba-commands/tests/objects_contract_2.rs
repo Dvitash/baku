@@ -338,5 +338,5 @@ for name, data in [
                "faces": [[0, 1, 2]], "edges": [[1, 0], [2, 3], [3, 2]]}),
     );
     assert_eq!(built["edges"], json!(4), "{built}");
-    assert_eq!(built["faces"], json!(1), "{built}");
+    assert_eq!(built["polygons"], json!(1), "{built}");
 }

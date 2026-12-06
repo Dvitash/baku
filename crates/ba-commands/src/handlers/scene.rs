@@ -878,6 +878,9 @@ fn object_inspect_facts(engine: &BlenderEngine, name: &str) -> Result<Value, Com
     {
         obj.insert("custom_props".to_string(), cp_val);
     }
+    if let Some(mesh) = val.get_mut("mesh") {
+        super::canonical_mesh_counts(mesh);
+    }
     Ok(val)
 }
 

@@ -29,6 +29,26 @@ pub mod snapshot;
 pub mod spatial;
 
 use crate::HandlerRegistry;
+use serde_json::Value;
+
+/// Rename the mesh counts a shim op reports (verts, faces/polys, vertex_count/face_count) to
+/// the canonical result keys vertices, edges and polygons.
+pub(crate) fn canonical_mesh_counts(value: &mut Value) {
+    let Some(object) = value.as_object_mut() else {
+        return;
+    };
+    for (old, canonical) in [
+        ("verts", "vertices"),
+        ("faces", "polygons"),
+        ("polys", "polygons"),
+        ("vertex_count", "vertices"),
+        ("face_count", "polygons"),
+    ] {
+        if let Some(count) = object.remove(old) {
+            object.insert(canonical.to_string(), count);
+        }
+    }
+}
 
 pub fn register_all(reg: &mut HandlerRegistry) {
     session::register(reg);

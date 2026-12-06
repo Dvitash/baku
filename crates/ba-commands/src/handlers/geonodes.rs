@@ -173,7 +173,11 @@ pub fn handle_inspect(ctx: &mut CommandContext<'_>, params: &Value) -> Result<Va
     required_param_str(params, "object")?;
     param_str(params, "modifier")?;
     param_bool(params, "evaluate", true)?;
-    call_node_op(ctx.engine, "geonodes_inspect", params)
+    let mut result = call_node_op(ctx.engine, "geonodes_inspect", params)?;
+    if let Some(evaluated) = result.get_mut("evaluated") {
+        super::canonical_mesh_counts(evaluated);
+    }
+    Ok(result)
 }
 
 pub fn register(reg: &mut HandlerRegistry) {

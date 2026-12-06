@@ -269,9 +269,9 @@ pub fn specs() -> Vec<CommandSpec> {
                 "type": "object",
                 "properties": {
                     "object": {"type": "string"},
-                    "verts": {"type": "integer", "minimum": 0, "description": "Vertex count after the pipeline."},
+                    "vertices": {"type": "integer", "minimum": 0, "description": "Vertex count after the pipeline."},
                     "edges": {"type": "integer", "minimum": 0, "description": "Edge count after the pipeline."},
-                    "faces": {"type": "integer", "minimum": 0, "description": "Face count after the pipeline."},
+                    "polygons": {"type": "integer", "minimum": 0, "description": "Face (polygon) count after the pipeline."},
                     "bbox": bbox_schema(),
                     "ops_applied": {
                         "type": "array",
@@ -279,7 +279,7 @@ pub fn specs() -> Vec<CommandSpec> {
                         "description": "Operation names in the order they were applied."
                     }
                 },
-                "required": ["object", "verts", "edges", "faces", "bbox"]
+                "required": ["object", "vertices", "edges", "polygons", "bbox"]
             }),
             examples: vec![
                 CommandExample {
@@ -404,14 +404,14 @@ pub fn specs() -> Vec<CommandSpec> {
                 "type": "object",
                 "properties": {
                     "object": {"type": "string"},
-                    "verts": {"type": "integer", "minimum": 0},
+                    "vertices": {"type": "integer", "minimum": 0},
                     "edges": {"type": "integer", "minimum": 0},
-                    "faces": {"type": "integer", "minimum": 0},
+                    "polygons": {"type": "integer", "minimum": 0, "description": "Face (polygon) count."},
                     "uvs": {"type": "integer", "description": "Number of written UV loop pairs (0 when uvs is omitted)."},
                     "created": {"type": "boolean", "description": "True when a new object was created, false when existing geometry was replaced."},
                     "bbox": bbox_schema()
                 },
-                "required": ["object", "verts", "edges", "faces", "created", "bbox"]
+                "required": ["object", "vertices", "edges", "polygons", "created", "bbox"]
             }),
             examples: vec![
                 CommandExample {

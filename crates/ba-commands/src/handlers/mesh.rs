@@ -464,9 +464,9 @@ pub fn handle_from_data(
     engine.depsgraph_update().map_err(shim_err)?;
     Ok(json!({
         "object": object_name,
-        "verts": verts_out,
+        "vertices": verts_out,
         "edges": edges_out,
-        "faces": faces_out,
+        "polygons": faces_out,
         "uvs": uv_out,
         "created": created,
         "bbox": bbox_from_verts(&data.verts),
@@ -562,6 +562,7 @@ fn apply_bmesh_ops(
     if let Some(obj) = val.as_object_mut() {
         obj.insert("ops_applied".into(), Value::Array(names));
     }
+    super::canonical_mesh_counts(&mut val);
     Ok(val)
 }
 

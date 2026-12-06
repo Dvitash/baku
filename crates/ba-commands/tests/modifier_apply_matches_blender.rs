@@ -118,8 +118,8 @@ fn modifier_apply_matches_blender_apply() {
             );
         }
         assert_eq!(a["points"], b["points"], "{label}: vertex positions differ");
-        assert_eq!(applied["verts"], a["verts"], "{label}: reply {applied}");
-        assert_eq!(applied["polys"], a["polys"], "{label}: reply {applied}");
+        assert_eq!(applied["vertices"], a["verts"], "{label}: reply {applied}");
+        assert_eq!(applied["polygons"], a["polys"], "{label}: reply {applied}");
     }
     // The trailing SUBSURF case bakes viewport levels=1 on a cube: 26/48/24.
     let s = py(
@@ -157,6 +157,6 @@ result = True
         json!({"object": "G", "type": "SUBSURF", "name": "S", "props": {"levels": 1}}),
     );
     let gn = ok("geonodes.inspect", json!({"object": "G", "modifier": "GN"}));
-    assert_eq!(gn["evaluated"]["vertex_count"], json!(26), "{gn}");
-    assert_eq!(gn["evaluated"]["face_count"], json!(24), "{gn}");
+    assert_eq!(gn["evaluated"]["vertices"], json!(26), "{gn}");
+    assert_eq!(gn["evaluated"]["polygons"], json!(24), "{gn}");
 }

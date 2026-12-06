@@ -327,12 +327,12 @@ pub fn specs() -> Vec<CommandSpec> {
                             {
                                 "type": "object",
                                 "properties": {
-                                    "verts": {"type": "integer"},
+                                    "vertices": {"type": "integer"},
                                     "edges": {"type": "integer"},
-                                    "polys": {"type": "integer"},
+                                    "polygons": {"type": "integer"},
                                     "has_uv": {"type": "boolean"}
                                 },
-                                "required": ["verts", "edges", "polys", "has_uv"]
+                                "required": ["vertices", "edges", "polygons", "has_uv"]
                             },
                             {"type": "null"}
                         ],

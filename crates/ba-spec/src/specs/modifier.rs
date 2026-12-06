@@ -291,11 +291,11 @@ pub fn specs() -> Vec<CommandSpec> {
                     "object": {"type": "string"},
                     "applied": {"type": "array", "items": {"type": "string"}, "description": "Modifier names baked into the mesh."},
                     "modifiers": {"type": "array", "items": {"type": "string"}, "description": "Modifier names left on the object, in stack order."},
-                    "verts": {"type": "integer", "minimum": 0},
+                    "vertices": {"type": "integer", "minimum": 0},
                     "edges": {"type": "integer", "minimum": 0},
-                    "polys": {"type": "integer", "minimum": 0}
+                    "polygons": {"type": "integer", "minimum": 0}
                 },
-                "required": ["object", "applied", "modifiers", "verts", "edges", "polys"]
+                "required": ["object", "applied", "modifiers", "vertices", "edges", "polygons"]
             }),
             examples: vec![
                 CommandExample {

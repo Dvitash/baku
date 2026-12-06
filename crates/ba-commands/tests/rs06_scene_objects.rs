@@ -458,8 +458,8 @@ fn rs06_scene_objects_mesh() {
                "vertices": [[-1, -1, 0], [1, -1, 0], [1, 1, 0], [-1, 1, 0], [0, 0, 1.5]],
                "faces": [[0, 1, 2, 3], [0, 1, 4], [1, 2, 4], [2, 3, 4], [3, 0, 4]]}),
     );
-    assert_eq!(pyramid["verts"], 5);
-    assert_eq!(pyramid["faces"], 5);
+    assert_eq!(pyramid["vertices"], 5);
+    assert_eq!(pyramid["polygons"], 5);
     assert_eq!(pyramid["edges"], 8);
     assert_eq!(pyramid["created"], true);
     assert_vec3(&pyramid["bbox"]["dimensions"], [2.0, 2.0, 1.5], 1e-5);
@@ -471,8 +471,8 @@ fn rs06_scene_objects_mesh() {
                "faces": [[0, 1, 2, 3]],
                "uvs": [[0, 0], [1, 0], [1, 1], [0, 1]]}),
     );
-    assert_eq!(quad["verts"], 4);
-    assert_eq!(quad["faces"], 1);
+    assert_eq!(quad["vertices"], 4);
+    assert_eq!(quad["polygons"], 1);
     assert_eq!(quad["uvs"], 4);
     assert_eq!(quad["created"], false);
     let quad_i = h.ok(scene::handle_object_inspect, json!({"name": "Pyr"}));
@@ -482,7 +482,7 @@ fn rs06_scene_objects_mesh() {
         mesh::handle_from_data,
         json!({"name": "Wire", "vertices": [[0, 0, 0], [1, 0, 0]], "edges": [[0, 1]]}),
     );
-    assert_eq!(wire["verts"], 2);
+    assert_eq!(wire["vertices"], 2);
     assert_eq!(wire["edges"], 1);
     assert_eq!(wire["created"], true);
 
@@ -506,24 +506,24 @@ fn rs06_scene_objects_mesh() {
         mesh::handle_bmesh_ops,
         json!({"object": "BM", "ops": [{"op": "subdivide", "cuts": 1}]}),
     );
-    assert_eq!(sub["faces"], 24);
-    assert_eq!(sub["verts"], 26);
+    assert_eq!(sub["polygons"], 24);
+    assert_eq!(sub["vertices"], 26);
     assert_eq!(sub["ops_applied"], json!(["subdivide"]));
     let tri = h.ok(
         mesh::handle_bmesh_ops,
         json!({"object": "BM", "ops": [{"op": "triangulate"}]}),
     );
-    assert_eq!(tri["faces"], 48);
+    assert_eq!(tri["polygons"], 48);
     let smoothed = h.ok(
         mesh::handle_bmesh_ops,
         json!({"object": "BM", "ops": [{"op": "set_smooth_shading", "smooth": true}]}),
     );
-    assert_eq!(smoothed["faces"], 48);
+    assert_eq!(smoothed["polygons"], 48);
     let noisy = h.ok(
         mesh::handle_bmesh_ops,
         json!({"object": "S1", "ops": [{"op": "noise_displace", "strength": 0.05, "scale": 2.0, "seed": 3}]}),
     );
-    assert_eq!(noisy["verts"], 482);
+    assert_eq!(noisy["vertices"], 482);
     let unknown = h.err(
         mesh::handle_bmesh_ops,
         json!({"object": "BM", "ops": [{"op": "explode"}]}),
@@ -602,7 +602,7 @@ fn rs06_scene_objects_mesh() {
         json!({"name": "S1_deep", "new_name": "S1_deep_link", "linked": true}),
     );
     let shared_before = h.ok(scene::handle_object_inspect, json!({"name": "S1_deep"}));
-    assert_eq!(shared_before["mesh"]["verts"], 482);
+    assert_eq!(shared_before["mesh"]["vertices"], 482);
     h.ok(
         mesh::handle_from_data,
         json!({"object": "S1_deep_link",
@@ -610,12 +610,12 @@ fn rs06_scene_objects_mesh() {
                "faces": [[0, 1, 2, 3]]}),
     );
     let shared_after = h.ok(scene::handle_object_inspect, json!({"name": "S1_deep"}));
-    assert_eq!(shared_after["mesh"]["verts"], 4);
+    assert_eq!(shared_after["mesh"]["vertices"], 4);
     let link_after = h.ok(
         scene::handle_object_inspect,
         json!({"name": "S1_deep_link"}),
     );
-    assert_eq!(link_after["mesh"]["verts"], 4);
+    assert_eq!(link_after["mesh"]["vertices"], 4);
     assert_eq!(link_after["data"], shared_after["data"]);
 
     // Non-mesh guards.
@@ -703,9 +703,9 @@ fn rs06_scene_objects_mesh() {
 
     // --- scene.object_inspect --------------------------------------------
     let sphere_info = h.ok(scene::handle_object_inspect, json!({"name": "S1"}));
-    assert_eq!(sphere_info["mesh"]["verts"], 482);
+    assert_eq!(sphere_info["mesh"]["vertices"], 482);
     assert_eq!(sphere_info["mesh"]["edges"], 992);
-    assert_eq!(sphere_info["mesh"]["polys"], 512);
+    assert_eq!(sphere_info["mesh"]["polygons"], 512);
     assert_eq!(sphere_info["transform"]["rotation_mode"], "XYZ");
     assert_eq!(sphere_info["world_matrix"].as_array().unwrap().len(), 4);
     assert_eq!(
@@ -748,8 +748,8 @@ fn rs06_scene_objects_mesh() {
         .object_create("MESH", "NoGeo")
         .expect("empty mesh object");
     let no_geo = h.ok(scene::handle_object_inspect, json!({"name": "NoGeo"}));
-    assert_eq!(no_geo["mesh"]["verts"], 0);
-    assert_eq!(no_geo["mesh"]["polys"], 0);
+    assert_eq!(no_geo["mesh"]["vertices"], 0);
+    assert_eq!(no_geo["mesh"]["polygons"], 0);
     // Test-only setup of a missing image datablock.
     h.eng
         .python_exec(

@@ -302,8 +302,8 @@ fn rs08_modifiers_constraints_cameras_lights_world() {
         .expect("modifier.apply name");
     assert_eq!(baked["applied"], json!(["Mirror", "Subsurf"]));
     assert_eq!(baked["modifiers"], json!(["Rocky"]));
-    assert!(baked["verts"].as_u64().unwrap() > 4);
-    assert!(baked["polys"].as_u64().unwrap() > 1);
+    assert!(baked["vertices"].as_u64().unwrap() > 4);
+    assert!(baked["polygons"].as_u64().unwrap() > 1);
 
     let baked_all = h
         .call(

@@ -2457,8 +2457,8 @@ Also accepts the [job options](#job-options) to run as a background job.
 | Field | Type | Description |
 | --- | --- | --- |
 | `evaluated` | null | object | Evaluated geometry statistics, or null when evaluate=false. |
-| `evaluated.face_count` | integer (min 0) | — |
-| `evaluated.vertex_count` | integer (min 0) | — |
+| `evaluated.polygons` | integer (min 0) | — |
+| `evaluated.vertices` | integer (min 0) | — |
 | `evaluated.world_bbox` | null | object | — |
 | `input_values` | object | Current modifier input values keyed by socket name. |
 | `interface_inputs` | array<object> | — |
@@ -3488,10 +3488,10 @@ Also accepts the [job options](#job-options) to run as a background job.
 | `bbox.max` | array<number> (items >= 3, items <= 3) | Maximum corner in object-local metres. |
 | `bbox.min` | array<number> (items >= 3, items <= 3) | Minimum corner in object-local metres. |
 | `edges` | integer (min 0) | Edge count after the pipeline. |
-| `faces` | integer (min 0) | Face count after the pipeline. |
 | `object` | string | — |
 | `ops_applied` | array<string> | Operation names in the order they were applied. |
-| `verts` | integer (min 0) | Vertex count after the pipeline. |
+| `polygons` | integer (min 0) | Face (polygon) count after the pipeline. |
+| `vertices` | integer (min 0) | Vertex count after the pipeline. |
 
 #### Examples
 
@@ -3612,10 +3612,10 @@ Also accepts the [job options](#job-options) to run as a background job.
 | `bbox.min` | array<number> (items >= 3, items <= 3) | Minimum corner in object-local metres. |
 | `created` | boolean | True when a new object was created, false when existing geometry was replaced. |
 | `edges` | integer (min 0) | — |
-| `faces` | integer (min 0) | — |
 | `object` | string | — |
+| `polygons` | integer (min 0) | Face (polygon) count. |
 | `uvs` | integer | Number of written UV loop pairs (0 when uvs is omitted). |
-| `verts` | integer (min 0) | — |
+| `vertices` | integer (min 0) | — |
 
 #### Examples
 
@@ -3875,8 +3875,8 @@ Also accepts the [job options](#job-options) to run as a background job.
 | `edges` | integer (min 0) | — |
 | `modifiers` | array<string> | Modifier names left on the object, in stack order. |
 | `object` | string | — |
-| `polys` | integer (min 0) | — |
-| `verts` | integer (min 0) | — |
+| `polygons` | integer (min 0) | — |
+| `vertices` | integer (min 0) | — |
 
 #### Examples
 

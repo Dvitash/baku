@@ -1395,9 +1395,9 @@ pub fn handle_apply(ctx: &mut CommandContext<'_>, params: &Value) -> Result<Valu
         "object": object,
         "applied": names("applied"),
         "modifiers": names("remaining"),
-        "verts": count("verts"),
+        "vertices": count("verts"),
         "edges": count("edges"),
-        "polys": count("polys"),
+        "polygons": count("polys"),
     }))
 }
 

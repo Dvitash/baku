@@ -96,8 +96,8 @@ fn evaluated_schema() -> Value {
         "type": ["object", "null"],
         "description": "Evaluated geometry statistics, or null when evaluate=false.",
         "properties": {
-            "vertex_count": {"type": "integer", "minimum": 0},
-            "face_count": {"type": "integer", "minimum": 0},
+            "vertices": {"type": "integer", "minimum": 0},
+            "polygons": {"type": "integer", "minimum": 0},
             "world_bbox": {
                 "type": ["object", "null"],
                 "properties": {
