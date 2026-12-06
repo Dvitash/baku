@@ -2235,7 +2235,7 @@ Also accepts the [job options](#job-options) to run as a background job.
 
 Set any writable Blender RNA property by path, with type validation. Use a dedicated command (object.transform, render.configure, ...) where one exists.
 
-**Description:** Resolves a dot/bracket path exactly as rna.get does ('scene.' = bpy.context.scene, 'data.' = bpy.data, no prefix = bpy.data, then the active scene) and assigns value. Readonly properties are rejected with INVALID_STATE; primitive types, vector lengths and enum identifiers are validated before assignment. Supports indexed assignment for arrays/vectors (for example 'objects["Cube"].location[2]') and custom properties via ['prop_name']. Returns the previous and new values plus the changed flag. This is a low-level escape hatch: prefer curated commands for anything they cover, because it bypasses command-specific invariants (unit conversion, dependency updates, related settings).
+**Description:** Resolves a dot/bracket path exactly as rna.get does ('scene.' = bpy.context.scene, 'data.' = bpy.data, no prefix = bpy.data, then the active scene) and assigns value. Readonly properties are rejected with INVALID_STATE; primitive types, vector lengths and enum identifiers are validated before assignment. Supports indexed assignment for arrays/vectors (for example 'objects["Cube"].location[2]') and custom properties via ['prop_name']. Returns the previous and new values plus the changed flag. Writing scene.frame_current is a frame change (animation evaluated, marker-bound camera switched; see camera in the result). This is a low-level escape hatch: prefer curated commands for anything they cover, because it bypasses command-specific invariants (unit conversion, dependency updates, related settings).
 
 **When to use:** Use for direct property edits that no curated command exposes, ideally right after rna.get or schema.describe confirmed writability, type and enum choices. Use object.transform, camera.configure, light.configure or render.configure for their covered properties.
 
@@ -2259,6 +2259,7 @@ Also accepts the [job options](#job-options) to run as a background job.
 
 | Field | Type | Description |
 | --- | --- | --- |
+| `camera` | null | string | Present after a write to scene.frame_current: the scene camera at the new frame. The write is a frame change: animation is evaluated for the frame and camera-bound timeline markers switch the scene camera, as playback and renders do. |
 | `changed` | boolean | — |
 | `driver` | object | Present when the path is inside animation_data.drivers[N]: that driver re-evaluated after the write. issues are scene.validate's invalid_driver issues for it (message, fix_hint, fix). |
 | `driver.is_valid` | boolean | — |
@@ -5528,7 +5529,7 @@ Render sampled frames, or one tile per shot with shots:true, into one labelled g
 | `label_position` | enum("over" | "above" | "none") | no | Where tile labels go: "over" on a dark strip over the top of each tile, "above" in a band above each tile so the render stays fully visible, "none" not drawn ('labels' is still reported).; default: "over" |
 | `label_scale` | integer (min 0, max 16) | no | Pixel-font scale; 0 auto-sizes from tile dimensions. Custom labels shrink (down to half) and then clip with '..' to fit the tile width. |
 | `labels` | array<string (len <= 200)> (items >= 1, items <= 512) | no | One label per rendered frame, in the order of 'frames' (or the frames sampled by 'count'), drawn instead of the frame number; an empty string keeps the number. A length mismatch is a VALIDATION_ERROR. The pixel font covers A-Z, a-z, 0-9 and common punctuation. |
-| `labels_from_markers` | boolean | no | When true and 'labels' is not given, label each tile with the name of the timeline marker at or before its frame (frame number before the first marker or for unnamed markers).; default: false |
+| `labels_from_markers` | boolean | no | When true and 'labels' is not given, label each tile with the name of the timeline marker at or before its frame (frame number before the first marker or for unnamed markers). Not combinable with shots=true, whose tiles are labelled "shot / camera".; default: false |
 | `path` | string (len >= 1) | no | Output PNG path (defaults to a temp path in the session shm dir). |
 | `per_shot` | integer (min 1, max 64) | no | With shots: frames per shot, at the centres of equal parts of the shot (1 = the middle frame); one row per shot when > 1.; default: 1 |
 | `preview_mode` | enum("scene" | "workbench" | "eevee_fast" | "eevee_full") | no | scene = the scene's engine and render settings, compositor included (matches render.frame of the frame at the tile size). workbench / eevee_fast / eevee_full = the fast preview strategies described in render.preview. Defaults to eevee_fast when shots is true.; default: "scene" |
@@ -6341,7 +6342,7 @@ Also accepts the [job options](#job-options) to run as a background job.
 | `objects[].world_bbox` | null | object | Present only when include_bounds=true; null otherwise. |
 | `objects_total` | integer | Object count in the scene before filters. |
 | `resolution` | array<integer> (items >= 3, items <= 3) | [width, height, percentage]. |
-| `samples` | integer | Render samples for the active engine. |
+| `samples` | integer | Render samples of the engine in 'engine' (Cycles samples for CYCLES, EEVEE taa_render_samples otherwise), as render.configure reports them. |
 | `scene_name` | string | — |
 | `world` | null | string | Active world datablock name. |
 
@@ -7166,13 +7167,13 @@ Also accepts the [job options](#job-options) to run as a background job.
 
 Stop this session's daemon and its workers, freeing memory and VRAM and deleting its snapshots. Save first with session.save if you need the scene.
 
-**Description:** Answers first, then stops the socket server, cleans its RAM-backed snapshot files and its socket, and shuts Blender down. It is a control-plane command: it answers at once, does not wait for jobs, asks a running job to stop at its next safe point and cancels queued jobs. The response carries bye=true and the session id; the connection closes immediately afterwards. Unsaved changes are lost.
+**Description:** Answers first, then stops the socket server, cleans its RAM-backed snapshot files and its socket, and shuts Blender down. It is a control-plane command: it answers at once, does not wait for jobs, asks a running job to stop at its next safe point and cancels queued jobs. The response carries bye=true, the session id and the daemon pid; the connection closes immediately afterwards. The ba CLI and the MCP server then wait up to 10 s for that process to exit before returning (exited says whether it did), so ba daemon list right afterwards no longer shows the session running; a raw socket client can wait on pid itself. Unsaved changes are lost.
 
 **When to use:** Use when finished with a session on a shared GPU host, or before upgrading/restarting. To keep work, call session.save or snapshot.save first. Use pool.scale size=0 to record that no warm workers are wanted while keeping this session; use session.reset to clear the scene without stopping the process.
 
 **Side effects:** Terminates the daemon process and deletes its RAM-backed snapshots. IRREVERSIBLE for unsaved scene changes.
 
-**Cost:** Answers at once; the process exits shortly after.  
+**Cost:** The daemon answers at once; through ba or MCP the call returns once the process has exited (usually well under a second, at most 10 s).  
 **Mutating:** yes  
 **Returns image:** no  
 **Plane:** control (answered while jobs run)
@@ -7188,6 +7189,8 @@ Also accepts the [job options](#job-options) to run as a background job.
 | Field | Type | Description |
 | --- | --- | --- |
 | `bye` | boolean | — |
+| `exited` | boolean | Added by the ba CLI and the MCP server, which wait up to 10 s for the daemon to exit: whether it did. |
+| `pid` | integer | Process id of the daemon that is shutting down. |
 | `session_id` | string | — |
 
 #### Examples

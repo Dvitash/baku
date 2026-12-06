@@ -411,7 +411,7 @@ fn control_plane(
             shared.queue.cancel_running();
             handlers::gpu::interrupt_waits();
             let _ = tx.send(ActorMsg::Wake);
-            Ok(json!({"bye": true, "session_id": shared.session_id}))
+            Ok(json!({"bye": true, "session_id": shared.session_id, "pid": std::process::id()}))
         }
         ("config.get", Some(config)) => Ok(handlers::config::get_result(&config)),
         ("pool.status", Some(config)) => {

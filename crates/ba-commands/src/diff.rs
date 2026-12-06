@@ -478,10 +478,9 @@ fn diff_scene(before: &Value, after: &Value) -> Map<String, Value> {
     changes
 }
 
-/// Structural JSON equality with exact numeric comparison. Digest values are
-/// produced by one deterministic formatter, so identical floats serialize
-/// identically; no epsilon is needed (and none could recover sub-precision
-/// detail that the digest already dropped).
+/// Structural JSON equality. Integers (counts, hashes) compare exactly; floats
+/// compare within FLOAT_TOLERANCE relative to their magnitude, so -0.0 equals 0
+/// and float32 round-trip noise from a transform is not reported as a change.
 fn json_equal(a: Option<&Value>, b: Option<&Value>) -> bool {
     match (a, b) {
         (None, None) => true,
@@ -496,7 +495,7 @@ fn values_equal(a: &Value, b: &Value) -> bool {
         (Value::Null, Value::Null) => true,
         (Value::Bool(x), Value::Bool(y)) => x == y,
         (Value::String(x), Value::String(y)) => x == y,
-        (Value::Number(x), Value::Number(y)) => x == y,
+        (Value::Number(x), Value::Number(y)) => numbers_equal(x, y),
         (Value::Array(x), Value::Array(y)) => {
             x.len() == y.len() && x.iter().zip(y).all(|(xa, ya)| values_equal(xa, ya))
         }
@@ -505,6 +504,19 @@ fn values_equal(a: &Value, b: &Value) -> bool {
                 && x.iter()
                     .all(|(key, xv)| y.get(key).is_some_and(|yv| values_equal(xv, yv)))
         }
+        _ => false,
+    }
+}
+
+/// Relative tolerance for float digest values (float32 carries about 7 digits).
+const FLOAT_TOLERANCE: f64 = 1e-6;
+
+fn numbers_equal(x: &serde_json::Number, y: &serde_json::Number) -> bool {
+    if !x.is_f64() && !y.is_f64() {
+        return x == y;
+    }
+    match (x.as_f64(), y.as_f64()) {
+        (Some(a), Some(b)) => (a - b).abs() <= FLOAT_TOLERANCE * a.abs().max(b.abs()).max(1.0),
         _ => false,
     }
 }
@@ -549,6 +561,30 @@ mod tests {
         assert_eq!(diff["summary"]["materials_modified"], 1);
         assert_eq!(diff["summary"]["material_field_changes"], 1);
         assert_eq!(diff["summary"]["total_changes"], 1);
+    }
+
+    #[test]
+    fn float_sign_and_noise_are_not_changes() {
+        let obj = |rot: &str| {
+            let rot: Value = serde_json::from_str(rot).unwrap();
+            json!({"objects": {"Orb": {"type": "MESH", "rotation_euler": rot, "location": [1, 2, 3]}}})
+        };
+        let before = obj("[0, 0, 0]");
+        for same in ["[-0.0, 0.0, -0]", "[0.0, 1e-9, -3e-8]"] {
+            let diff = compute_digest_diff(&before, &obj(same));
+            assert_eq!(diff["summary"]["total_changes"], 0, "{same}: {diff}");
+        }
+        let diff = compute_digest_diff(&before, &obj("[0.0, 0.0, 0.001]"));
+        assert!(
+            diff["modified"]["Orb"]["rotation_euler"].is_object(),
+            "{diff}"
+        );
+        // Integer hashes still compare exactly, even where f64 cannot tell them apart.
+        let diff = compute_digest_diff(
+            &scene_with_ash(1, 0, u64::MAX),
+            &scene_with_ash(1, 0, u64::MAX - 1),
+        );
+        assert_eq!(diff["summary"]["material_field_changes"], 1, "{diff}");
     }
 
     #[test]

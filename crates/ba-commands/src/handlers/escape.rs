@@ -21,6 +21,7 @@
 use crate::handlers::health::health_facts;
 use crate::handlers::scene::push_health_issues;
 use crate::handlers::session::map_shim_err;
+use crate::shots;
 use crate::{CommandContext, HandlerRegistry};
 use ba_protocol::{CommandError, ErrorCode};
 use blender_sys::{BA_ERR_NOT_FOUND, BlenderEngine};
@@ -726,6 +727,10 @@ fn shim_set(
 pub fn handle_set(ctx: &mut CommandContext<'_>, params: &Value) -> Result<Value, CommandError> {
     let mut out = set_value(ctx, params)?;
     let path = params.get("path").and_then(Value::as_str).unwrap_or("");
+    if parse_rna_path(path).is_ok_and(|segments| canonical_path(&segments) == "scene.frame_current")
+    {
+        out["camera"] = frame_change(ctx.engine)?;
+    }
     if let Some(driver) = parse_rna_path(path)
         .ok()
         .and_then(|segments| driver_check(ctx.engine, &segments))
@@ -745,6 +750,28 @@ pub fn handle_set(ctx: &mut CommandContext<'_>, params: &Value) -> Result<Value,
         out["driver"] = driver;
     }
     Ok(out)
+}
+
+/// After a write to scene.frame_current: update the scene for the new frame and switch the
+/// scene camera to the one camera-bound markers select there (BKE_scene_camera_switch_update,
+/// which scene.frame_set, playback and renders apply). Returns the scene camera.
+fn frame_change(engine: &BlenderEngine) -> Result<Value, CommandError> {
+    let frame = shots::rna_value(engine, "scene.frame_current")
+        .and_then(|v| v.as_i64())
+        .unwrap_or(1) as i32;
+    engine.scene_set_frame(frame).map_err(map_shim_err)?;
+    let camera = shots::rna_value(engine, "scene.camera").unwrap_or(Value::Null);
+    let (frame_shots, _) = shots::scene_shots(engine, frame, frame);
+    match frame_shots.first() {
+        Some(shot) if camera.as_str() != Some(shot.camera.as_str()) => {
+            let name = Value::String(shot.camera.clone());
+            engine
+                .rna_set_any_json("scene.camera", &name.to_string())
+                .map_err(map_shim_err)?;
+            Ok(name)
+        }
+        _ => Ok(camera),
+    }
 }
 
 /// After a write under `animation_data.drivers[N]`: re-evaluate and report whether that driver is

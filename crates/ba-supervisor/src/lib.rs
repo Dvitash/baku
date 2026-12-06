@@ -42,7 +42,9 @@ pub use pool::{
     PoolConfig, PoolJob, PoolJobResult, PoolStatus, PoolWorkerStatus, PrewarmReport,
     PrewarmRequest, PrewarmWorkerResult, WorkerPool,
 };
-pub use process::{FileLock, pid_alive, process_is_our_daemon, terminate_pid, wait_pid_exit};
+pub use process::{
+    FileLock, await_shutdown_exit, pid_alive, process_is_our_daemon, terminate_pid, wait_pid_exit,
+};
 pub use session::{
     DEFAULT_SESSION, DaemonLauncher, SessionClient, SessionManager, SessionRecord, SessionState,
     SessionStatus,

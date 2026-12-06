@@ -551,6 +551,13 @@ impl RpcClient for SessionClient {
         {
             self.conn = None;
         }
+        if cmd == "session.shutdown" {
+            self.conn = None;
+            return result.map(|mut value| {
+                ba_supervisor::await_shutdown_exit(&mut value);
+                value
+            });
+        }
         result
     }
 

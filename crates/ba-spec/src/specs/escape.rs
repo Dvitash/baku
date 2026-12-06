@@ -67,7 +67,7 @@ pub fn specs() -> Vec<CommandSpec> {
             name: "rna.set".into(),
             category: "escape".into(),
             summary: "Set any writable Blender RNA property by path, with type validation. Use a dedicated command (object.transform, render.configure, ...) where one exists.".into(),
-            description: "Resolves a dot/bracket path exactly as rna.get does ('scene.' = bpy.context.scene, 'data.' = bpy.data, no prefix = bpy.data, then the active scene) and assigns value. Readonly properties are rejected with INVALID_STATE; primitive types, vector lengths and enum identifiers are validated before assignment. Supports indexed assignment for arrays/vectors (for example 'objects[\"Cube\"].location[2]') and custom properties via ['prop_name']. Returns the previous and new values plus the changed flag. This is a low-level escape hatch: prefer curated commands for anything they cover, because it bypasses command-specific invariants (unit conversion, dependency updates, related settings).".into(),
+            description: "Resolves a dot/bracket path exactly as rna.get does ('scene.' = bpy.context.scene, 'data.' = bpy.data, no prefix = bpy.data, then the active scene) and assigns value. Readonly properties are rejected with INVALID_STATE; primitive types, vector lengths and enum identifiers are validated before assignment. Supports indexed assignment for arrays/vectors (for example 'objects[\"Cube\"].location[2]') and custom properties via ['prop_name']. Returns the previous and new values plus the changed flag. Writing scene.frame_current is a frame change (animation evaluated, marker-bound camera switched; see camera in the result). This is a low-level escape hatch: prefer curated commands for anything they cover, because it bypasses command-specific invariants (unit conversion, dependency updates, related settings).".into(),
             when_to_use: "Use for direct property edits that no curated command exposes, ideally right after rna.get or schema.describe confirmed writability, type and enum choices. Use object.transform, camera.configure, light.configure or render.configure for their covered properties.".into(),
             side_effects: "Mutates the targeted Blender data block; dependent settings are not automatically adjusted. May trigger a dependency-graph or UI update and marks the scene dirty.".into(),
             cost_hint: "Cheap.".into(),
@@ -106,7 +106,8 @@ pub fn specs() -> Vec<CommandSpec> {
                         "required": ["rna_path", "is_valid", "issues"],
                         "additionalProperties": false
                     },
-                    "warnings": {"type": "array", "items": {"type": "string"}, "description": "Non-fatal notes, e.g. the written driver still does not resolve."}
+                    "warnings": {"type": "array", "items": {"type": "string"}, "description": "Non-fatal notes, e.g. the written driver still does not resolve."},
+                    "camera": {"type": ["string", "null"], "description": "Present after a write to scene.frame_current: the scene camera at the new frame. The write is a frame change: animation is evaluated for the frame and camera-bound timeline markers switch the scene camera, as playback and renders do."}
                 },
                 "required": ["path", "previous", "value", "type", "changed"],
                 "additionalProperties": false

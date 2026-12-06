@@ -164,10 +164,11 @@ fn run_command(globals: &Globals, command: &str, tokens: &[String]) -> i32 {
     }
     match result {
         Ok(response) if response.ok => {
-            let value = attach_recovery(
-                response.result.unwrap_or(Value::Null),
-                resolved.recovery.take(),
-            );
+            let mut value = response.result.unwrap_or(Value::Null);
+            if command == "session.shutdown" {
+                ba_supervisor::await_shutdown_exit(&mut value);
+            }
+            let value = attach_recovery(value, resolved.recovery.take());
             out::print_json(&value, globals.pretty);
             0
         }

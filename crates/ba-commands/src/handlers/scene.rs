@@ -650,11 +650,6 @@ fn gather_scene_compact(engine: &BlenderEngine, params: &Value) -> Result<Value,
         CommandError::new(ErrorCode::InternalError, format!("scene inspect JSON: {e}"))
     })?;
     let digest_raw = engine.scene_state_digest_json().map_err(shim_err)?;
-    let engine_id = base
-        .get("engine")
-        .and_then(Value::as_str)
-        .unwrap_or("")
-        .to_string();
     let include_bounds = params
         .get("include_bounds")
         .and_then(Value::as_bool)
@@ -701,10 +696,6 @@ fn gather_scene_compact(engine: &BlenderEngine, params: &Value) -> Result<Value,
             base.get(key).cloned().unwrap_or(Value::Null),
         );
     }
-    out.insert(
-        "samples".into(),
-        json!(scene_samples(engine, &engine_id).unwrap_or(0)),
-    );
     out.insert("world".into(), scene_world(engine));
     out.insert("collections".into(), json!([]));
     out.insert("materials".into(), json!(materials));
@@ -760,6 +751,10 @@ pub fn handle_inspect(ctx: &mut CommandContext<'_>, params: &Value) -> Result<Va
     };
     if let Some(obj) = out.as_object_mut() {
         obj.entry("objects_total").or_insert(json!(0));
+        // The shim's scene facts carry EEVEE samples whatever the engine.
+        let engine_id = obj.get("engine").and_then(Value::as_str).unwrap_or("");
+        let samples = scene_samples(ctx.engine, engine_id).unwrap_or(0);
+        obj.insert("samples".into(), json!(samples));
     }
     Ok(out)
 }
@@ -912,13 +907,17 @@ fn validate_facts(engine: &BlenderEngine) -> Result<Value, CommandError> {
             }
         }
     }
+    let engine_id = v.get("engine").cloned().unwrap_or(json!("BLENDER_EEVEE"));
+    let samples = scene_samples(engine, engine_id.as_str().unwrap_or(""))
+        .map(Value::from)
+        .or_else(|| v.get("samples").cloned());
     Ok(json!({
         "camera": inspect.get("camera").cloned().unwrap_or(Value::Null),
         "lights": Value::Object(lights),
         "meshes": Value::Object(meshes),
         "resolution": inspect.get("resolution").cloned().unwrap_or(json!([1920, 1080, 100])),
-        "samples": v.get("samples").cloned().unwrap_or(json!(16)),
-        "engine": v.get("engine").cloned().unwrap_or(json!("BLENDER_EEVEE")),
+        "samples": samples.unwrap_or(json!(16)),
+        "engine": engine_id,
     }))
 }
 

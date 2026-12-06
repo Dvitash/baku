@@ -197,16 +197,18 @@ pub fn specs() -> Vec<CommandSpec> {
             name: "session.shutdown".into(),
             category: "session".into(),
             summary: "Stop this session's daemon and its workers, freeing memory and VRAM and deleting its snapshots. Save first with session.save if you need the scene.".into(),
-            description: "Answers first, then stops the socket server, cleans its RAM-backed snapshot files and its socket, and shuts Blender down. It is a control-plane command: it answers at once, does not wait for jobs, asks a running job to stop at its next safe point and cancels queued jobs. The response carries bye=true and the session id; the connection closes immediately afterwards. Unsaved changes are lost.".into(),
+            description: "Answers first, then stops the socket server, cleans its RAM-backed snapshot files and its socket, and shuts Blender down. It is a control-plane command: it answers at once, does not wait for jobs, asks a running job to stop at its next safe point and cancels queued jobs. The response carries bye=true, the session id and the daemon pid; the connection closes immediately afterwards. The ba CLI and the MCP server then wait up to 10 s for that process to exit before returning (exited says whether it did), so ba daemon list right afterwards no longer shows the session running; a raw socket client can wait on pid itself. Unsaved changes are lost.".into(),
             when_to_use: "Use when finished with a session on a shared GPU host, or before upgrading/restarting. To keep work, call session.save or snapshot.save first. Use pool.scale size=0 to record that no warm workers are wanted while keeping this session; use session.reset to clear the scene without stopping the process.".into(),
             side_effects: "Terminates the daemon process and deletes its RAM-backed snapshots. IRREVERSIBLE for unsaved scene changes.".into(),
-            cost_hint: "Answers at once; the process exits shortly after.".into(),
+            cost_hint: "The daemon answers at once; through ba or MCP the call returns once the process has exited (usually well under a second, at most 10 s).".into(),
             params_schema: json!({"type": "object", "properties": {}, "additionalProperties": false}),
             result_schema: json!({
                 "type": "object",
                 "properties": {
                     "bye": {"type": "boolean"},
-                    "session_id": {"type": "string"}
+                    "session_id": {"type": "string"},
+                    "pid": {"type": "integer", "description": "Process id of the daemon that is shutting down."},
+                    "exited": {"type": "boolean", "description": "Added by the ba CLI and the MCP server, which wait up to 10 s for the daemon to exit: whether it did."}
                 },
                 "required": ["bye", "session_id"]
             }),

@@ -247,7 +247,7 @@ pub fn specs() -> Vec<CommandSpec> {
                     "fps": {"type": "integer"},
                     "engine": {"type": "string"},
                     "resolution": {"type": "array", "description": "[width, height, percentage].", "items": {"type": "integer"}, "minItems": 3, "maxItems": 3},
-                    "samples": {"type": "integer", "description": "Render samples for the active engine."},
+                    "samples": {"type": "integer", "description": "Render samples of the engine in 'engine' (Cycles samples for CYCLES, EEVEE taa_render_samples otherwise), as render.configure reports them."},
                     "camera": {"type": ["string", "null"], "description": "Active camera object name."},
                     "world": {"type": ["string", "null"], "description": "Active world datablock name."},
                     "collections": {

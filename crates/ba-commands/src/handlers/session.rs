@@ -130,7 +130,7 @@ fn handle_save(ctx: &mut CommandContext<'_>, params: &Value) -> Result<Value, Co
 
 fn handle_shutdown(ctx: &mut CommandContext<'_>, _params: &Value) -> Result<Value, CommandError> {
     ctx.state.shutdown_requested = true;
-    Ok(json!({"bye": true, "session_id": ctx.state.session_id}))
+    Ok(json!({"bye": true, "session_id": ctx.state.session_id, "pid": std::process::id()}))
 }
 
 pub fn register(reg: &mut HandlerRegistry) {

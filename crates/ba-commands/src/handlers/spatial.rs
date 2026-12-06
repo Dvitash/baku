@@ -1789,12 +1789,31 @@ pub fn handle_drop(ctx: &mut CommandContext<'_>, params: &Value) -> Result<Value
             "aligned": aligned,
         }));
     }
+    // A plain drop only translates: keep rotation and scale exactly, since Blender's matrix
+    // decomposition turns an unrotated matrix into a -0.0 Euler angle.
+    let local = |prop: &str| {
+        let raw = ctx
+            .engine
+            .rna_get_json(&format!("{}.{prop}", rna_key(name)));
+        v3_of(
+            raw.ok()
+                .and_then(|s| serde_json::from_str(&s).ok())
+                .as_ref(),
+        )
+        .map(|v| v.map(|x| x as f32))
+    };
+    let kept = (!aligned).then(|| (local("rotation_euler"), local("scale")));
     ctx.engine
         .rna_set_f32_array(
             &format!("{}.matrix_world", rna_key(name)),
             &matrix_to_rna(world),
         )
         .map_err(shim_err)?;
+    if let Some((Some(rotation), Some(scale))) = kept {
+        ctx.engine
+            .object_transform(name, None, Some(rotation), Some(scale), false)
+            .map_err(shim_err)?;
+    }
     ctx.engine.depsgraph_update().map_err(shim_err)?;
     let after = translation(&object_world_matrix(ctx.engine, name)?);
     Ok(json!({

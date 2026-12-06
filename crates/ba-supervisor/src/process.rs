@@ -62,6 +62,25 @@ pub fn wait_pid_exit(pid: u32, timeout: Duration) -> bool {
     }
 }
 
+/// How long a client waits after a session.shutdown reply for the daemon to exit.
+pub const SHUTDOWN_EXIT_WAIT: Duration = Duration::from_secs(10);
+
+/// After a session.shutdown reply: wait (bounded) until the daemon process named by its
+/// `pid` has exited, so a status or list right afterwards no longer shows it running, and
+/// record the outcome as `exited`.
+pub fn await_shutdown_exit(result: &mut serde_json::Value) {
+    let Some(pid) = result.get("pid").and_then(serde_json::Value::as_u64) else {
+        return;
+    };
+    if pid as u32 == std::process::id() {
+        return;
+    }
+    let exited = wait_pid_exit(pid as u32, SHUTDOWN_EXIT_WAIT);
+    if let Some(map) = result.as_object_mut() {
+        map.insert("exited".into(), exited.into());
+    }
+}
+
 /// Terminate a process with SIGTERM, escalating to SIGKILL after grace.
 /// Returns true when the process is gone.
 pub fn terminate_pid(pid: u32, grace: Duration) -> bool {

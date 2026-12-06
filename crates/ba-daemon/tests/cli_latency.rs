@@ -582,6 +582,55 @@ fn invalid_driver_fix_hint_runs_verbatim_from_cli_and_mcp() {
     assert_eq!(driver_issues(), 0);
 }
 
+/// A process that exited is gone or a zombie waiting for this test to reap it.
+fn exited(pid: u32) -> bool {
+    std::fs::read_to_string(format!("/proc/{pid}/stat"))
+        .map(|stat| {
+            stat.rsplit_once(')')
+                .is_some_and(|(_, rest)| rest.trim_start().starts_with('Z'))
+        })
+        .unwrap_or(true)
+}
+
+#[test]
+fn session_shutdown_returns_after_the_daemon_exited() {
+    let daemon_bin = PathBuf::from(env!("CARGO_BIN_EXE_ba-daemon"));
+    let Some(ba_bin) = find_ba_cli(&daemon_bin) else {
+        eprintln!("skipping: the ba binary is not built next to ba-daemon");
+        return;
+    };
+    // CLI: no sleep needed before daemon list.
+    let daemon = DaemonGuard::start("shutcli");
+    daemon.write_session_record();
+    let (code, bye) = ba_json(&ba_bin, &daemon, &["session.shutdown"]);
+    assert_eq!(code, 0, "{bye}");
+    assert_eq!(bye["bye"], true, "{bye}");
+    assert_eq!(bye["pid"], daemon.pid(), "{bye}");
+    assert_eq!(bye["exited"], true, "{bye}");
+    assert!(
+        exited(daemon.pid()),
+        "daemon still running after session.shutdown returned"
+    );
+    let (code, list) = ba_json(&ba_bin, &daemon, &["daemon", "list"]);
+    assert_eq!(code, 0, "{list}");
+    let row = list["sessions"]
+        .as_array()
+        .and_then(|rows| rows.iter().find(|row| row["session_id"] == "lat-test"))
+        .unwrap_or_else(|| panic!("lat-test not listed: {list}"));
+    assert_eq!(row["running"], false, "{list}");
+
+    // MCP: the session_shutdown tool waits the same way.
+    let daemon = DaemonGuard::start("shutmcp");
+    daemon.write_session_record();
+    let bye = mcp_call(&ba_bin, &daemon, "session_shutdown", &json!({}));
+    assert_eq!(bye["pid"], daemon.pid(), "{bye}");
+    assert_eq!(bye["exited"], true, "{bye}");
+    assert!(
+        exited(daemon.pid()),
+        "daemon still running after the MCP call returned"
+    );
+}
+
 /// One request on the guard's socket.
 fn socket_call(daemon: &DaemonGuard, cmd: &str, params: Value) -> Response {
     let req = Request {
