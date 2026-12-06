@@ -714,10 +714,10 @@ index 75b66379..4d5aa553 100644
          TARGETS blender_cpu_check
 diff --git a/source/creator/ba_shim.cc b/source/creator/ba_shim.cc
 new file mode 100644
-index 00000000..cd93c8a3
+index 00000000..b61f976c
 --- /dev/null
 +++ b/source/creator/ba_shim.cc
-@@ -0,0 +1,2785 @@
+@@ -0,0 +1,2778 @@
 +/* SPDX-FileCopyrightText: 2026 blender-agent contributors
 + * SPDX-License-Identifier: GPL-3.0-or-later
 + */
@@ -773,6 +773,7 @@ index 00000000..cd93c8a3
 +#include "BKE_idprop.hh"
 +#include "BKE_image.hh"
 +#include "BKE_idtype.hh"
++#include "BKE_image_format.hh"
 +#include "BKE_lib_id.hh"
 +#include "BKE_material.hh"
 +#include "BKE_main.hh"
@@ -1834,6 +1835,11 @@ index 00000000..cd93c8a3
 +    return BA_ERR_INTERNAL;
 +  }
 +  g_initialized = true;
++  /* Stock `blender -b` evaluates the render depsgraph before its GPU backend exists, so
++   * subdivision surfaces are always tessellated on the CPU for final renders. This process has
++   * a GPU context up front, which would switch SUBSURF to GPU subdivision and change
++   * EEVEE/Workbench pixels; headless there is no viewport for it to speed up. */
++  U.gpu_flag &= ~USER_GPU_FLAG_SUBDIVISION_EVALUATION;
 +  if (init_gpu && !g_gpu_initialized) {
 +    WM_init_gpu_offscreen();
 +    g_gpu_initialized = true;
@@ -3092,65 +3098,52 @@ index 00000000..cd93c8a3
 +    set_error("Render result not available");
 +    return BA_ERR_INVALID_STATE;
 +  }
++  /* Produce the 8-bit pixels exactly like Blender's still writer (BKE_image_render_write):
++   * RE_render_result_rect_to_ibuf + IMB_colormanagement_imbuf_for_write apply the view transform,
++   * look, the scene's dither, straight alpha for RGBA and alpha over black for RGB, so the result
++   * matches a stock PNG of the same scene byte for byte. The caller sets the color mode. */
 +  RenderResult rres{};
-+  RE_AcquireResultImage(re, &rres, 0);
-+  ImBuf *ibuf = rres.ibuf;
-+  if (!ibuf || ibuf->x <= 0 || ibuf->y <= 0) {
-+    RE_ReleaseResultImage(re);
-+    set_error("Render result ImBuf empty");
++  RenderResult *rr = &rres;
++  RE_AcquireResultImageViews(re, rr);
++  if (rr->rectx <= 0 || rr->recty <= 0 || rr->views.first() == nullptr) {
++    RE_ReleaseResultImageViews(re, rr);
++    set_error("Render result empty");
 +    return BA_ERR_INVALID_STATE;
 +  }
-+  const uint32_t w = static_cast<uint32_t>(ibuf->x);
-+  const uint32_t h = static_cast<uint32_t>(ibuf->y);
-+  const uint32_t total = w * h * 4;
-+  uint8_t *buf = static_cast<uint8_t *>(std::malloc(total));
-+  if (!buf) {
-+    RE_ReleaseResultImage(re);
-+    set_error("Out of memory allocating RGBA buffer");
-+    return BA_ERR_INTERNAL;
-+  }
-+  const float *fbuf = ibuf->float_buffer.data;
-+  const uint8_t *bbuf = ibuf->byte_buffer.data;
-+  if (fbuf) {
-+    /* Apply Blender's full color management (AgX / Filmic / Exposure / Look / sRGB OETF)
-+     * and the scene's dither before flipping Y to top-down RGBA8, so pixels match write_still
-+     * PNGs identically (IMB_colormanagement_scene_linear_to_display_buffer never dithers; the
-+     * render writer dithers by dither_intensity with noise keyed on the bottom-up pixel). */
-+    std::vector<uint8_t> cm_buf(total);
-+    std::vector<float> display(fbuf, fbuf + total);
-+    ColormanageProcessor processor = ColormanageProcessor::display_processor_new(
-+        &scene->view_settings, &scene->display_settings);
-+    processor.apply(display.data(), static_cast<int>(w), static_cast<int>(h), 4, true);
-+    IMB_buffer_byte_from_float(cm_buf.data(),
-+                               display.data(),
-+                               4,
-+                               scene->r.dither_intensity,
-+                               false,
-+                               static_cast<int>(w),
-+                               static_cast<int>(h),
-+                               static_cast<int>(w));
-+    for (uint32_t y = 0; y < h; ++y) {
-+      const uint32_t src_y = h - 1 - y;
-+      std::memcpy(buf + static_cast<size_t>(y) * w * 4,
-+                  cm_buf.data() + static_cast<size_t>(src_y) * w * 4,
-+                  static_cast<size_t>(w) * 4);
-+    }
-+  }
-+  else if (bbuf) {
-+    for (uint32_t y = 0; y < h; ++y) {
-+      const uint32_t src_y = h - 1 - y;
-+      std::memcpy(buf + static_cast<size_t>(y) * w * 4,
-+                  bbuf + static_cast<size_t>(src_y) * w * 4,
-+                  static_cast<size_t>(w) * 4);
-+    }
-+  }
-+  else {
-+    std::free(buf);
-+    RE_ReleaseResultImage(re);
++  ImageFormatData imf;
++  BKE_image_format_init_for_write(&imf, scene, nullptr);
++  imf.imtype = R_IMF_IMTYPE_PNG;
++  imf.depth = R_IMF_CHAN_DEPTH_8;
++  ImBuf *ibuf = RE_render_result_rect_to_ibuf(rr, &imf, scene->r.dither_intensity, 0);
++  ImBuf *out_ibuf = IMB_colormanagement_imbuf_for_write(ibuf, true, true, &imf);
++  auto release = [&]() {
++    if (out_ibuf && out_ibuf != ibuf) IMB_freeImBuf(out_ibuf);
++    IMB_freeImBuf(ibuf);
++    BKE_image_format_free(&imf);
++    RE_ReleaseResultImageViews(re, rr);
++  };
++  const uint8_t *bbuf = out_ibuf ? out_ibuf->byte_buffer.data : nullptr;
++  if (!bbuf || out_ibuf->x <= 0 || out_ibuf->y <= 0) {
++    release();
 +    set_error("Render result has no pixel data");
 +    return BA_ERR_INVALID_STATE;
 +  }
-+  RE_ReleaseResultImage(re);
++  const uint32_t w = static_cast<uint32_t>(out_ibuf->x);
++  const uint32_t h = static_cast<uint32_t>(out_ibuf->y);
++  const uint32_t total = w * h * 4;
++  uint8_t *buf = static_cast<uint8_t *>(std::malloc(total));
++  if (!buf) {
++    release();
++    set_error("Out of memory allocating RGBA buffer");
++    return BA_ERR_INTERNAL;
++  }
++  for (uint32_t y = 0; y < h; ++y) {
++    const uint32_t src_y = h - 1 - y;
++    std::memcpy(buf + static_cast<size_t>(y) * w * 4,
++                bbuf + static_cast<size_t>(src_y) * w * 4,
++                static_cast<size_t>(w) * 4);
++  }
++  release();
 +  out_res->width = static_cast<int32_t>(w);
 +  out_res->height = static_cast<int32_t>(h);
 +  *out_rgba = buf;
