@@ -1,6 +1,6 @@
 # Making a film in a pack: the agent workflow
 
-The fast path with blender-agent (`ba`), the review loop at strip size, and the production template. Command names are blender-agent's (`ba describe <cmd>` prints the contract; `docs/AGENT_GUIDE.md` is the guide). Features still landing are described by intent in SKILL.md.
+The fast path with blender-agent (`ba`), the review loop at strip size, and the production template. Command names are blender-agent's (`ba describe <cmd>` prints the contract; `docs/AGENT_GUIDE.md` is the guide). SKILL.md "blender-agent fast path" lists the commands this page uses.
 
 ## Where agent time went (why this workflow)
 
@@ -17,11 +17,11 @@ From 15 sessions, 40 wall hours, 1,655 tool calls:
 
 1. **Read the pack's README and demo, not the library.** Copy the demo `build.py` (or an earlier production) as the template.
 2. **Plan as data** before code: a cut list (shot name, first frame, camera, size, what it is for), the beats with frames, and for each shot the one thing that must read at strip size.
-3. **Build in a CPU session:** `ba --session <prefix>-cpu python.run_file {"path": ".../build.py", ...}`. Read the build's own result (object and driver counts, `non_simple`, `invalid`) and `scene.validate`; with the health summary, read that. Save the `.blend`.
-4. **Inspect, don't probe.** `scene.object_inspect {name, frame}` for transforms, bounds, driver values; `rna.get` for one value. Measure figure and prop sizes before placing cameras: one pack's figure heads were about 1.9 m and every first camera sat inside them.
+3. **Build in a CPU session:** `ba --session <prefix>-cpu python.run_file {"path": ".../build.py", ...}`. Read the build's own result (object and driver counts, `non_simple`, `invalid`), the result's `health` block and `scene.validate` (an invalid driver comes with a `fix_hint` naming the `rna.set` path). Save the `.blend`.
+4. **Inspect, don't probe.** `scene.object_inspect {name, frame}` for transforms, bounds, driver values; `rna.get` for one value. Measure figure and prop sizes before placing cameras: one pack's figure heads were about 1.9 m and every first camera sat inside them. Then check framing and placement without rendering: `ba --session <prefix>-cpu marker.shots` (one shot per cut, right camera and frames), `camera.project --camera <cam> --objects '["<head mesh>"]' --frame_start <first> --frame_end <last> --exact` per shot (`in_frame`, `cropped`, `frame_coverage`), `object.drop --name <prop>` and `scene.overlaps --against '["<prop>"]' --exact` for props.
 5. **Snapshot before risky edits** (`snapshot.save`, `snapshot.diff`, `snapshot.restore`): milliseconds, no GPU.
-6. **Review per shot at strip size in a GPU session** inside the GPU gate: `render.contact_sheet` (it renders with the scene's own engine and look by default, so packs built in shaders or Cycles show as they will render) with one tile per shot or per beat; `render.sequence` at 640x360 and review samples for timing.
-7. **Long renders as jobs:** submit `render.sequence {"workers": 2, ...}` and `job.wait {"job_id": ..., "timeout_s": <just above expected>}`; on `timed_out`, wait again. Never `sleep` loops or detached `nohup` polling.
+6. **Review per shot at strip size in a GPU session** (ba queues each render for a GPU slot itself; no gate script): `render.contact_sheet --shots --out /abs/shots.png` for one tile per shot from the markers (`--per_shot 3` for a row each; cached per shot, so re-runs render only changed shots), or explicit `frames` per beat (it renders with the scene's own engine and look by default, so packs built in shaders or Cycles show as they will render); `render.sequence` at 640x360 and review samples for timing.
+7. **Long renders as jobs:** `ba --session <prefix>-gpu render.sequence --json '{"workers": 2, "out_dir": "/abs/frames", "background": true}'` (or `--background`) returns a `job_id`; `ba --session <prefix>-gpu job.wait --job_id job-000001 --timeout_s <just above expected>` blocks on it; on `timed_out`, wait again. Never `sleep` loops or detached `nohup` polling.
 8. **Re-render only what changed:** the shot's frame range (`frame_start`/`frame_end`), not the film. Keep the warm GPU session for the production.
 9. **Write back** approved values to `build.py` and the keys; rebuild from scratch before the final.
 10. **Stop every session you started, by name** (`ba daemon stop --session <name>`), never `--all` on a shared machine.

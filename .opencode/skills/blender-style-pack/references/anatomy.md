@@ -15,7 +15,7 @@ styles/<style>/
   face_adapter.py    generic face controls -> this figure's controls          (register(face))
   lab_stage.py       a head close-up stage for the kit's face lab, optional  (stage(kit, res, samples))
   build.py           the demo: one set, one or two figures, one cut, every main control once; --save, --flags
-  render.sh          build -> blender-agent render.sequence inside the GPU gate -> encode -> strip
+  render.sh          build -> blender-agent render.sequence (ba admits the GPU) -> encode -> strip
   README.md          look, files, controls, render, measured costs, staging rules, type, weaknesses
   tests/             unit tests for pure helpers, bpy tests for skins/adapters/controls
 ```

@@ -60,7 +60,7 @@ Ranked by how much time they saved or would have saved.
 4. **Motion helper:** a `Take` with `pose`, the style's move verbs and `bake()`; hands in body space, keyed after the body.
 5. **Set materials:** `set_materials.py` mapping scenekit roles to the style's materials, so scenekit rooms and props take the look.
 6. **Demo `build.py`:** one set, one or two figures, one cut, every main control used once. It is the regression test and the template productions start from.
-7. **Render recipe:** `render.sh` that builds, renders through blender-agent inside the GPU gate, and encodes (nearest-neighbour scale when the look needs it). Cycles packs configure the device per session.
+7. **Render recipe:** `render.sh` that builds, renders through blender-agent (ba queues it for a GPU slot itself), and encodes (nearest-neighbour scale when the look needs it). Cycles packs configure the device per session.
 8. **Measure and write the README**, then tests (`references/costs-and-tests.md`), then commit only the pack.
 
 ## Extend a pack
@@ -79,16 +79,15 @@ Ranked by how much time they saved or would have saved.
 - [ ] No production content, renders, frames or `.blend` files in git.
 - [ ] A lesson appended below if anything surprised you.
 
-## blender-agent features landing in parallel
+## blender-agent fast path
 
-Described by intent; use them when `ba describe` lists them, and fall back as noted.
+On blender-agent main; `ba describe <cmd>` prints the contract, `ba search <words>` finds a command before you write Python (MCP: the `ba_describe` tool).
 
-- **Health summary after a build:** a digest from `python.run_file` (counts, invalid drivers, cycles, zero scales, objects at origin, a diff against the previous run). Until then: `scene.validate` + `bkit.audit_drivers()` + `rig.revalidate_drivers()`.
-- **Markers and shots:** cut list to camera-bound timeline markers; one contact-sheet tile per shot; re-render only the shots that changed. Until then: the cut-list-to-markers loop in `build.py` and `render.sequence` with `frame_start`/`frame_end` per shot.
-- **Spatial queries:** project objects into a camera (in frame, cut-off edges, void), raycast and drop to a surface, overlaps, place a camera to frame objects. Until then: `scene.object_inspect` bounds at a frame and scenekit `framing`.
-- **GPU admission:** a daemon-level GPU lease and queue instead of an external slot script. Until then: the machine's GPU gate around every GPU session.
-
-TODO: replace the intents above with exact command names once they are on blender-agent main.
+- **Health after a build:** read the `health` block of `python.run_file` / `python.exec` (counts, invalid drivers, dependency cycles, missing images, no material, zero scale, a `diff` against the previous run) and `scene.validate`, whose `invalid_driver` issues name the unresolved target with a `fix_hint` giving the `rna.set` path. `scene.object_inspect --name X --frame F` lists each driver's variables and targets with `is_valid`. Keep `bkit.audit_drivers()` in the build for non-simple expressions.
+- **Markers and shots:** the build writes the cut list as camera-bound markers (`marker.add --name 01_wide --frame 1 --camera CAM_wide`; `marker.list`, `marker.move`, `marker.bind_camera`, `marker.remove`); `marker.shots` lists each shot's start, end and camera as Blender switches them. `render.contact_sheet --shots --out /abs/shots.png` renders one tile per shot (`--per_shot 3` for a row of three), cached per shot, so a re-run renders only the shots that changed; `render.sequence` with the shot's `frame_start`/`frame_end` re-renders one shot.
+- **Spatial queries, no render:** `camera.project --camera CAM_ada_ms --objects '["ada_Head"]' --frame_start 49 --frame_end 88 --exact` (in frame, cropped edges, coverage over the shot; project mesh parts, not a rig's armature bounds), `camera.visible --frame F`, `camera.fit --objects '[...]' --fill 0.6` (dry run; `--apply` writes), `scene.raycast --origin '[0, 0, 10]' --direction '[0, 0, -1]'`, `object.drop --name mug`, `scene.overlaps --against '["mug"]' --exact`.
+- **GPU admission:** the daemon queues every GPU render for a machine-wide slot (`gpu_wait_ms` in the result). Run renders directly, never inside a GPU gate or lock script, and don't stop and restart sessions around renders.
+- **Jobs:** `--background` on any command (or `"background": true` in `--json`) returns a `job_id`; `job.wait --job_id job-000001 --timeout_s 600` blocks until it ends (on `timed_out`, wait again).
 
 ## References
 
