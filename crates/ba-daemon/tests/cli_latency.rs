@@ -7,9 +7,9 @@
 use ba_protocol::{Request, Response, read_frame, write_frame};
 use serde_json::{Value, json};
 use std::os::unix::net::UnixStream;
-use std::path::PathBuf;
-use std::process::{Command, Stdio};
-use std::time::Instant;
+use std::path::{Path, PathBuf};
+use std::process::{Child, Command, Stdio};
+use std::time::{Duration, Instant};
 
 fn median(mut values: Vec<f64>) -> f64 {
     values.sort_by(|a, b| a.total_cmp(b));
@@ -37,54 +37,133 @@ fn find_ba_cli(daemon_bin: &std::path::Path) -> Option<PathBuf> {
     None
 }
 
+/// A real ba-daemon owned by one test. `Drop` stops it by PID and removes its
+/// runtime dir, so a failed assertion or a panic cannot leave the daemon (and
+/// its engine) running. `--idle-shutdown 60` is a backstop in case the test
+/// process is killed before `Drop` can run.
+struct DaemonGuard {
+    child: Option<Child>,
+    root: PathBuf,
+    socket: PathBuf,
+    token: String,
+}
+
+impl DaemonGuard {
+    fn start(tag: &str) -> Self {
+        let daemon_bin = PathBuf::from(env!("CARGO_BIN_EXE_ba-daemon"));
+        let root =
+            std::env::temp_dir().join(format!("ba-cli-latency-{tag}-{}", std::process::id()));
+        let rt_dir = root.join("blender-agent");
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&rt_dir).expect("mkdir runtime dir");
+        let socket = rt_dir.join("lat.sock");
+        let token = "lat-test-token".to_string();
+
+        let child = Command::new(&daemon_bin)
+            .args([
+                "--socket",
+                socket.to_str().unwrap(),
+                "--session",
+                "lat-test",
+                "--idle-shutdown",
+                "60",
+            ])
+            .env("BLENDER_AGENT_TOKEN", &token)
+            .env("BLENDER_AGENT_GPU", "0")
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null())
+            .spawn()
+            .expect("spawn ba-daemon");
+
+        // Own the child before the READY assertion so a failed boot is killed too.
+        let mut guard = Self {
+            child: Some(child),
+            root,
+            socket,
+            token,
+        };
+        {
+            use std::io::{BufRead, BufReader};
+            let stdout = guard.child().stdout.take().expect("stdout");
+            let mut reader = BufReader::new(stdout);
+            let mut line = String::new();
+            reader.read_line(&mut line).expect("read READY");
+            assert!(
+                line.starts_with("READY "),
+                "expected READY line from ba-daemon, got: {line:?}"
+            );
+        }
+        guard
+    }
+
+    fn child(&mut self) -> &mut Child {
+        self.child.as_mut().expect("daemon child")
+    }
+
+    fn pid(&self) -> u32 {
+        self.child.as_ref().expect("daemon child").id()
+    }
+
+    fn runtime_dir(&self) -> PathBuf {
+        self.root.join("blender-agent")
+    }
+
+    fn socket(&self) -> &Path {
+        &self.socket
+    }
+
+    fn token(&self) -> &str {
+        &self.token
+    }
+
+    /// Wait for a daemon that was shut down cleanly (session.shutdown).
+    fn wait(&mut self) {
+        if let Some(child) = self.child.as_mut() {
+            let _ = child.wait();
+        }
+    }
+}
+
+impl Drop for DaemonGuard {
+    fn drop(&mut self) {
+        if let Some(mut child) = self.child.take() {
+            let pid = child.id();
+            if matches!(child.try_wait(), Ok(None)) {
+                let _ = child.kill();
+            }
+            // Reap with a bound instead of `wait()` so a daemon that ignores
+            // the kill can never hang the test suite.
+            let deadline = Instant::now() + Duration::from_secs(5);
+            while Instant::now() < deadline {
+                match child.try_wait() {
+                    Ok(Some(_)) | Err(_) => break,
+                    Ok(None) => std::thread::sleep(Duration::from_millis(10)),
+                }
+            }
+            let _ = std::fs::remove_dir_all(
+                PathBuf::from("/dev/shm/blender-agent").join(format!("lat-test-{pid}")),
+            );
+        }
+        let _ = std::fs::remove_dir_all(&self.root);
+    }
+}
+
 #[test]
 fn fresh_connection_and_cli_process_ping_have_no_poll_delay() {
     let daemon_bin = PathBuf::from(env!("CARGO_BIN_EXE_ba-daemon"));
-    let rt_base = std::env::temp_dir().join(format!("ba-cli-latency-{}", std::process::id()));
-    let rt_dir = rt_base.join("blender-agent");
-    let _ = std::fs::remove_dir_all(&rt_base);
-    std::fs::create_dir_all(&rt_dir).expect("mkdir runtime dir");
-
-    let sock_path = rt_dir.join("lat.sock");
-    let token = "lat-test-token";
-
-    // Start a real GPU-free ba-daemon directly.
-    let mut child = Command::new(&daemon_bin)
-        .args([
-            "--socket",
-            sock_path.to_str().unwrap(),
-            "--session",
-            "lat-test",
-            "--idle-shutdown",
-            "0",
-        ])
-        .env("BLENDER_AGENT_TOKEN", token)
-        .env("BLENDER_AGENT_GPU", "0")
-        .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::null())
-        .spawn()
-        .expect("spawn ba-daemon");
-
-    // Wait for READY line on stdout.
-    {
-        use std::io::{BufRead, BufReader};
-        let stdout = child.stdout.take().expect("stdout");
-        let mut reader = BufReader::new(stdout);
-        let mut line = String::new();
-        reader.read_line(&mut line).expect("read READY");
-        assert!(
-            line.starts_with("READY "),
-            "expected READY line from ba-daemon, got: {line:?}"
-        );
-    }
+    let mut daemon = DaemonGuard::start("fresh");
+    let rt_dir = daemon.runtime_dir();
+    let sock_path = daemon.socket().to_path_buf();
+    let token = daemon.token().to_string();
+    let daemon_pid = daemon.pid();
 
     // 1. Fresh Unix-socket connect + session.ping + close (no connection reuse).
     let req = Request {
         id: Some("lat".into()),
         cmd: "session.ping".into(),
         params: json!({}),
-        token: Some(token.into()),
+        token: Some(token.clone()),
     };
     // Warm up 2 connections.
     for _ in 0..2 {
@@ -118,7 +197,7 @@ fn fresh_connection_and_cli_process_ping_have_no_poll_delay() {
         std::fs::create_dir_all(&sessions_dir).expect("mkdir sessions");
         let rec = json!({
             "session_id": "lat-test",
-            "pid": child.id(),
+            "pid": daemon_pid,
             "socket_path": sock_path.to_string_lossy(),
             "token": token,
             "started_at": 0.0,
@@ -181,17 +260,45 @@ fn fresh_connection_and_cli_process_ping_have_no_poll_delay() {
         }
     }
 
-    // Cleanly shut down the daemon and wait for it to exit.
+    // Cleanly shut down the daemon; Drop kills it if this never ran.
     let shut = Request {
         id: Some("shut".into()),
         cmd: "session.shutdown".into(),
         params: json!({}),
-        token: Some(token.into()),
+        token: Some(token),
     };
     if let Ok(mut s) = UnixStream::connect(&sock_path) {
         let _ = write_frame(&mut s, &shut);
         let _ = read_frame::<_, Response>(&mut s);
     }
-    let _ = child.wait();
-    let _ = std::fs::remove_dir_all(&rt_base);
+    daemon.wait();
+}
+
+#[test]
+fn a_panicking_test_stops_its_daemon() {
+    // Regression: the daemon (started with --idle-shutdown 0) used to outlive
+    // the test process whenever an assertion failed before the clean shutdown.
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicU32, Ordering};
+
+    let observed = Arc::new(AtomicU32::new(0));
+    let slot = Arc::clone(&observed);
+    let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        let daemon = DaemonGuard::start("panic");
+        slot.store(daemon.pid(), Ordering::SeqCst);
+        panic!("forced panic: the guard must still stop the daemon");
+    }));
+    assert!(result.is_err(), "the closure must panic");
+
+    let pid = observed.load(Ordering::SeqCst);
+    assert!(pid > 0, "the daemon pid was never recorded");
+    let proc_dir = PathBuf::from(format!("/proc/{pid}"));
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while Instant::now() < deadline && proc_dir.exists() {
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    assert!(
+        !proc_dir.exists(),
+        "ba-daemon {pid} survived a panicking test"
+    );
 }

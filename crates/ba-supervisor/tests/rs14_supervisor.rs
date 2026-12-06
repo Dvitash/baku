@@ -39,6 +39,15 @@ fn fake_daemon_entry() {
     if std::env::var_os("BA_FAKE_DAEMON").is_none() {
         return;
     }
+    // Die with the test process. The SessionCleanup guard stops these daemons
+    // on panic, but cannot run when the harness is killed (SIGKILL, OOM), and
+    // they are reparented once the test process is gone. A parent-death signal
+    // is not usable here: the supervisor may spawn the daemon from a short-lived
+    // helper thread, and PR_SET_PDEATHSIG tracks that thread, not the process.
+    let parent = unsafe { libc::getppid() };
+    if parent == 1 {
+        std::process::exit(0);
+    }
     let args: Vec<String> = std::env::args().collect();
     let socket = arg_value(&args, "--socket").expect("fake daemon needs --socket");
     let session_id = arg_value(&args, "--session").unwrap_or_else(|| "fake".to_string());
@@ -72,6 +81,9 @@ fn fake_daemon_entry() {
     let objects = Arc::new(AtomicI64::new(0));
     let shutdown = Arc::new(AtomicBool::new(false));
     while !shutdown.load(Ordering::SeqCst) {
+        if unsafe { libc::getppid() } != parent {
+            break;
+        }
         match listener.accept() {
             Ok((stream, _)) => {
                 let objects = Arc::clone(&objects);

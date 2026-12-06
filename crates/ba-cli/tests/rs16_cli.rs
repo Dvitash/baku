@@ -14,7 +14,7 @@ use std::os::unix::fs::PermissionsExt;
 use std::os::unix::net::UnixListener;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output, Stdio};
-use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
@@ -751,6 +751,9 @@ fn batch_reports_malformed_lines() {
 #[test]
 fn daemon_lifecycle_with_stub_daemon() {
     let runtime = TempDir::new("lifecycle");
+    let _daemons = StubDaemons::new(runtime.path())
+        .session("life")
+        .session("auto");
     let run = stub_runner(runtime.path());
 
     let start = run(&["--session", "life", "daemon", "start"]);
@@ -908,6 +911,10 @@ fn daemon_lifecycle_with_stub_daemon() {
 #[test]
 fn global_flags_in_any_position_and_daemon_stop_all() {
     let runtime = TempDir::new("flagpos");
+    let _daemons = StubDaemons::new(runtime.path())
+        .session("v")
+        .session("s1")
+        .session("s2");
     let run = stub_runner(runtime.path());
 
     // Start using trailing --session (after subcommand).
@@ -1023,6 +1030,7 @@ const RECOVERY_STUB_SOURCE: &str = r##"
 use std::io::{Read, Write};
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::PathBuf;
+use std::time::{Duration, Instant};
 
 extern "C" {
     fn syscall(number: i64, ...) -> i64;
@@ -1058,9 +1066,12 @@ fn respond(stream: &mut UnixStream, id: &Option<String>, result: &str) {
 
 /// Accept connections, read one request each and close without replying.
 fn drop_requests(listener: &UnixListener) {
-    for stream in listener.incoming() {
-        if let Ok(mut stream) = stream {
-            let _ = read_frame(&mut stream);
+    loop {
+        match listener.accept() {
+            Ok((mut stream, _)) => {
+                let _ = read_frame(&mut stream);
+            }
+            Err(_) => std::thread::sleep(Duration::from_millis(20)),
         }
     }
 }
@@ -1070,12 +1081,33 @@ fn main() {
     let arg = |flag: &str| args.iter().position(|a| a == flag).map(|i| args[i + 1].clone());
     let socket = PathBuf::from(arg("--socket").expect("--socket"));
     let session = arg("--session").expect("--session");
+    // Like the real daemon: 0 disables idle shutdown, otherwise exit once the
+    // session has been idle that long (a backstop if the test process dies).
+    let idle_secs = arg("--idle-shutdown")
+        .and_then(|secs| secs.parse::<u64>().ok())
+        .unwrap_or(0);
     let _ = std::fs::remove_file(&socket);
     let listener = UnixListener::bind(&socket).expect("bind stub daemon");
+    listener
+        .set_nonblocking(true)
+        .expect("nonblocking stub listener");
     let pid = std::process::id();
     let mut opened = String::from("null");
-    for stream in listener.incoming() {
-        let Ok(mut stream) = stream else { continue };
+    let mut last_activity = Instant::now();
+    loop {
+        let mut stream = match listener.accept() {
+            Ok((stream, _)) => stream,
+            Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
+                if idle_secs > 0 && last_activity.elapsed() >= Duration::from_secs(idle_secs) {
+                    let _ = std::fs::remove_file(&socket);
+                    return;
+                }
+                std::thread::sleep(Duration::from_millis(20));
+                continue;
+            }
+            Err(_) => continue,
+        };
+        last_activity = Instant::now();
         while let Some(frame) = read_frame(&mut stream) {
             let id = field(&frame, "id");
             match field(&frame, "cmd").unwrap_or_default().as_str() {
@@ -1122,6 +1154,7 @@ fn main() {
                 _ => respond(&mut stream, &id, "{}"),
             }
         }
+        last_activity = Instant::now();
     }
 }
 "##;
@@ -1162,17 +1195,135 @@ fn stub_runner(runtime: &Path) -> impl Fn(&[&str]) -> Output + use<> {
             .env("BLENDER_AGENT_RUNTIME_DIR", &runtime)
             .env("BLENDER_AGENT_DAEMON_BIN", &stub)
             .env("BLENDER_AGENT_BOOT_TIMEOUT_MS", "15000")
+            // Every daemon here is reparented when `ba` exits; a short idle
+            // timeout (the stub honours --idle-shutdown) bounds the damage if
+            // this test process is killed before its guard can run.
+            .env("BLENDER_AGENT_IDLE_SHUTDOWN_SECS", "60")
             .stdin(Stdio::null())
             .output()
             .expect("run ba")
     }
 }
 
-fn kill_pid(pid: u32) {
-    let _ = Command::new("kill")
+fn kill_pid(pid: u32) -> bool {
+    Command::new("kill")
         .args(["-KILL", &pid.to_string()])
         .stderr(Stdio::null())
-        .status();
+        .status()
+        .map(|status| status.success())
+        .unwrap_or(false)
+}
+
+/// Kills every stub daemon a test started when the test ends, on every path
+/// (a failed assertion or a panic included). The compiled stub lives inside the
+/// test's runtime dir, so any process executing from there belongs to the test.
+/// A daemon that outlives the test process (killed before its guard ran) is
+/// bounded by the stub's --idle-shutdown backstop.
+struct StubDaemons {
+    runtime: PathBuf,
+    sessions: Vec<String>,
+}
+
+impl StubDaemons {
+    fn new(runtime: &Path) -> Self {
+        Self {
+            runtime: runtime.to_path_buf(),
+            sessions: Vec::new(),
+        }
+    }
+
+    /// Session names the test uses, so their /dev/shm snapshot dirs are cleaned
+    /// up too, even when the daemon that owned one was already dead.
+    fn session(mut self, session: &str) -> Self {
+        self.sessions.push(session.to_string());
+        self
+    }
+}
+
+impl Drop for StubDaemons {
+    fn drop(&mut self) {
+        let killed = kill_runtime_daemons(&self.runtime);
+        remove_snapshot_dirs(&killed, &self.sessions);
+    }
+}
+
+fn kill_runtime_daemons(runtime: &Path) -> Vec<u32> {
+    let Ok(entries) = std::fs::read_dir("/proc") else {
+        return Vec::new();
+    };
+    let mut killed = Vec::new();
+    for entry in entries.flatten() {
+        let Ok(pid) = entry.file_name().to_string_lossy().parse::<u32>() else {
+            continue;
+        };
+        if !is_our_stub_daemon(pid, runtime) {
+            continue;
+        }
+        // A stub whose main thread already exited (the `test.zombie` state) has
+        // no /proc/<pid>/exe, so the command line is the only marker; retry the
+        // kill until the whole thread group is gone.
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while Instant::now() < deadline {
+            kill_pid(pid);
+            if wait_pid_gone(pid, Duration::from_millis(200)) {
+                break;
+            }
+        }
+        killed.push(pid);
+    }
+    killed
+}
+
+fn is_our_stub_daemon(pid: u32, runtime: &Path) -> bool {
+    let process = PathBuf::from(format!("/proc/{pid}"));
+    if let Ok(exe) = std::fs::read_link(process.join("exe"))
+        && exe.starts_with(runtime)
+    {
+        return true;
+    }
+    command_line_names_runtime(&process, runtime)
+}
+
+fn command_line_names_runtime(process: &Path, runtime: &Path) -> bool {
+    let needle = runtime.to_string_lossy();
+    let mut cmdlines = vec![process.join("cmdline")];
+    if let Ok(tasks) = std::fs::read_dir(process.join("task")) {
+        for task in tasks.flatten() {
+            cmdlines.push(task.path().join("cmdline"));
+        }
+    }
+    cmdlines.iter().any(|path| {
+        std::fs::read(path)
+            .map(|bytes| String::from_utf8_lossy(&bytes).contains(needle.as_ref()))
+            .unwrap_or(false)
+    })
+}
+
+fn remove_snapshot_dirs(pids: &[u32], sessions: &[String]) {
+    let Ok(entries) = std::fs::read_dir("/dev/shm/blender-agent") else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let name = entry.file_name().to_string_lossy().into_owned();
+        let killed_daemon = pids.iter().any(|pid| name.ends_with(&format!("-{pid}")));
+        let own_session = sessions.iter().any(|session| {
+            name.strip_prefix(session)
+                .and_then(|rest| rest.strip_prefix('-'))
+                .is_some_and(|pid| !pid.is_empty() && pid.bytes().all(|byte| byte.is_ascii_digit()))
+        });
+        if killed_daemon || own_session {
+            let _ = std::fs::remove_dir_all(entry.path());
+        }
+    }
+}
+
+fn wait_pid_gone(pid: u32, timeout: Duration) -> bool {
+    let path = PathBuf::from(format!("/proc/{pid}"));
+    let deadline = Instant::now() + timeout;
+    while Instant::now() < deadline && path.exists() {
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    !path.exists()
 }
 
 fn session_record(runtime: &Path, session: &str) -> Value {
@@ -1221,6 +1372,7 @@ fn cli_crash_recovery_restores_snapshot_saved_through_ba() {
     let runtime = TempDir::new("crashsnap");
     let run = stub_runner(runtime.path());
     let session = format!("teartest-fix-lifecycle-snap{}", std::process::id());
+    let _daemons = StubDaemons::new(runtime.path()).session(&session);
 
     let saved = ok_json(&run(&["--session", &session, "snapshot.save"]));
     let path = saved["path"].as_str().expect("snapshot path").to_string();
@@ -1251,6 +1403,7 @@ fn cli_recovers_when_the_dying_daemon_drops_the_first_request() {
     let runtime = TempDir::new("dying");
     let run = stub_runner(runtime.path());
     let session = format!("teartest-fix-lifecycle-reset{}", std::process::id());
+    let _daemons = StubDaemons::new(runtime.path()).session(&session);
     ok_json(&run(&["--session", &session, "daemon", "start"]));
 
     // Zombie leader whose listener is still open: the CLI must start a new daemon.
@@ -1282,6 +1435,38 @@ fn cli_recovers_when_the_dying_daemon_drops_the_first_request() {
 
     let stop = ok_json(&run(&["--session", &session, "daemon", "stop"]));
     assert_eq!(stop["stopped"], true);
+}
+
+#[test]
+fn a_panicking_test_stops_its_stub_daemon() {
+    // Regression: the crash-recovery stub used to ignore --idle-shutdown, so a
+    // test that failed before `daemon stop` left a daemon running for hours.
+    let runtime = TempDir::new("panicguard");
+    let run = stub_runner(runtime.path());
+    let observed = Arc::new(AtomicU32::new(0));
+
+    let slot = Arc::clone(&observed);
+    let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        let _daemons = StubDaemons::new(runtime.path()).session("teartest-fix-leaks-panic");
+        let start = run(&["--session", "teartest-fix-leaks-panic", "daemon", "start"]);
+        assert_eq!(
+            start.status.code(),
+            Some(0),
+            "stderr: {}",
+            stderr_text(&start)
+        );
+        let pid = record_pid(runtime.path(), "teartest-fix-leaks-panic");
+        slot.store(pid, Ordering::SeqCst);
+        panic!("forced panic: the guard must still stop the stub daemon");
+    }));
+    assert!(result.is_err(), "the closure must panic");
+
+    let pid = observed.load(Ordering::SeqCst);
+    assert!(pid > 0, "the daemon pid was never recorded");
+    assert!(
+        wait_pid_gone(pid, Duration::from_secs(5)),
+        "stub daemon {pid} survived a panicking test"
+    );
 }
 
 #[test]
