@@ -38,6 +38,7 @@ pub const KEYS: &[&str] = &[
     "preview_mode",
     "inline_thumbnail_max_dim",
     "gl_shader_cache_size",
+    "python_health",
 ];
 
 /// Environment variable -> config key overrides, applied on top of the file.
@@ -59,6 +60,7 @@ pub const ENV_KEYS: &[(&str, &str)] = &[
         "inline_thumbnail_max_dim",
     ),
     ("BLENDER_AGENT_GL_SHADER_CACHE_SIZE", "gl_shader_cache_size"),
+    ("BLENDER_AGENT_PYTHON_HEALTH", "python_health"),
 ];
 
 /// Upper bound for config.gl_shader_cache_size (64 GiB).
@@ -178,7 +180,7 @@ fn parse_env_value(key: &str, raw: &str) -> Option<Value> {
         | "idle_shutdown_secs"
         | "inline_thumbnail_max_dim"
         | "gl_shader_cache_size" => raw.trim().parse::<u64>().ok().map(|n| json!(n)),
-        "prewarm_shaders" => match raw.trim().to_ascii_lowercase().as_str() {
+        "prewarm_shaders" | "python_health" => match raw.trim().to_ascii_lowercase().as_str() {
             "1" | "true" | "yes" | "on" => Some(json!(true)),
             "0" | "false" | "no" | "off" => Some(json!(false)),
             _ => None,
@@ -253,6 +255,7 @@ pub fn apply_update(cfg: &mut BaConfig, key: &str, value: &Value) -> Result<(), 
         "pool_size" => cfg.pool_size = as_number(key, value, 0, 64)? as usize,
         "max_workers" => cfg.max_workers = as_number(key, value, 1, 64)? as usize,
         "prewarm_shaders" => cfg.prewarm_shaders = as_boolean(key, value)?,
+        "python_health" => cfg.python_health = as_boolean(key, value)?,
         "cache_dir" => {
             if value.is_null() {
                 cfg.cache_dir = None;

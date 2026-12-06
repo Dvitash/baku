@@ -172,10 +172,10 @@ fn issue() -> Value {
     json!({
         "type": "object",
         "properties": {
-            "severity": {"type": "string", "enum": ["error", "warning", "info"], "description": "error makes ok false; warning and info never do. info is a plain fact about the scene (zero_scale) that is often intentional."},
+            "severity": {"type": "string", "enum": ["error", "warning", "info"], "description": "error makes ok false; warning and info never do. info is a plain fact about the scene (zero_scale, no_material) that is often intentional."},
             "code": {
                 "type": "string",
-                "description": "Machine-readable check code: missing_camera, non_simple_driver, invalid_driver, zero_energy_light, empty_mesh, missing_image, invalid_resolution, invalid_samples, zero_scale."
+                "description": "Machine-readable check code: missing_camera, non_simple_driver, invalid_driver, dependency_cycle, zero_energy_light, empty_mesh, missing_image, no_material, invalid_resolution, invalid_samples, zero_scale."
             },
             "object": {"type": ["string", "null"], "description": "Offending object or datablock name; null for scene-level issues."},
             "message": {"type": "string"}
@@ -369,7 +369,7 @@ pub fn specs() -> Vec<CommandSpec> {
             name: "scene.validate".into(),
             category: "scene".into(),
             summary: "Run deterministic scene health checks and return structured errors and warnings.".into(),
-            description: "Checks for a missing active camera, non-simple or invalid drivers, zero-energy lights, empty meshes, missing image files, invalid render resolution/samples, and zero-scale objects. ok is true when there are no errors; warnings and info notes do not make ok false. Zero scale is reported as severity info (it is a common way to hide an object; hide_render / hide_viewport are the alternative that keeps the transform) and counts only in info_count. Every issue carries severity, a machine-readable code, the offending object/datablock (or null), and a human-readable message.".into(),
+            description: "Checks for a missing active camera, non-simple object drivers, invalid drivers on any datablock (with the reason), dependency cycles (warning), zero-energy lights, empty meshes, missing image files, invalid render resolution/samples, render-visible geometry without a material (info) and zero-scale objects. Drivers, cycles, images, missing materials and zero scale are the same facts python.exec / python.run_file report in their health block. ok is true when there are no errors; warnings and info notes do not make ok false. Zero scale is reported as severity info (it is a common way to hide an object; hide_render / hide_viewport are the alternative that keeps the transform) and counts only in info_count. Every issue carries severity, a machine-readable code, the offending object/datablock (or null), and a human-readable message.".into(),
             when_to_use: "Use before rendering or handing off a scene, and after batch edits, to catch problems that would waste a render. Use scene.inspect to read settings/objects, and scene.object_inspect to investigate one reported object. Validation is read-only, so it is safe to run repeatedly.".into(),
             side_effects: "None; read-only checks. Consulted image paths and driver validity are not modified.".into(),
             cost_hint: "~1-2 ms for a 122-object scene; grows with drivers, fcurves and objects.".into(),

@@ -5,10 +5,10 @@
 //! - BaConfig is JSON with every field defaulted: save_to then load_file round-trips any config,
 //!   the file is pretty JSON with a trailing newline, a missing/blank file is the default, a
 //!   missing field takes its default and an unknown field is ignored.
-//! - ENV_OVERRIDES lists, in order, the 14 canonical BLENDER_AGENT_* variables mapped by name to
+//! - ENV_OVERRIDES lists, in order, the 15 canonical BLENDER_AGENT_* variables mapped by name to
 //!   gpu, default_engine, cycles_device, pool_size, max_workers, prewarm_shaders, cache_dir,
 //!   default_timeout_ms, python_timeout_ms, idle_shutdown_secs, log_level, preview_mode,
-//!   inline_thumbnail_max_dim and gl_shader_cache_size.
+//!   inline_thumbnail_max_dim, gl_shader_cache_size and python_health.
 //! - Precedence is environment over file over default. Values are trimmed first. Booleans accept
 //!   1/true/yes/on and 0/false/no/off case-insensitively; integer fields parse as integers of
 //!   their field type (Rust's FromStr: decimal digits, optional '+'); text fields reject an
@@ -117,6 +117,7 @@ const KEYS: &[KeySpec] = &[
         "gl_shader_cache_size",
         Kind::U64,
     ),
+    key("BLENDER_AGENT_PYTHON_HEALTH", "python_health", Kind::Bool),
 ];
 
 #[derive(Clone, Debug, PartialEq)]
@@ -155,6 +156,7 @@ fn reference_default(env: &str) -> RefValue {
         "BLENDER_AGENT_PREVIEW_MODE" => RefValue::Text("eevee_fast".to_string()),
         "BLENDER_AGENT_INLINE_THUMBNAIL_MAX_DIM" => RefValue::UInt(320),
         "BLENDER_AGENT_GL_SHADER_CACHE_SIZE" => RefValue::UInt(4 * 1024 * 1024 * 1024),
+        "BLENDER_AGENT_PYTHON_HEALTH" => RefValue::Bool(true),
         other => panic!("unknown reference key {other}"),
     }
 }
@@ -177,6 +179,7 @@ fn field(config: &BaConfig, env: &str) -> RefValue {
             RefValue::UInt(u64::from(config.inline_thumbnail_max_dim))
         }
         "BLENDER_AGENT_GL_SHADER_CACHE_SIZE" => RefValue::UInt(config.gl_shader_cache_size),
+        "BLENDER_AGENT_PYTHON_HEALTH" => RefValue::Bool(config.python_health),
         other => panic!("unknown reference key {other}"),
     }
 }
@@ -356,14 +359,14 @@ fn config_gen() -> Gen<BaConfig> {
             text(),
             r#gen::u32_range(0..=u32::MAX),
         )),
-        r#gen::u64_range(0..=u64::MAX),
+        r#gen::tuple((r#gen::u64_range(0..=u64::MAX), r#gen::bool())),
     ))
     .map(
         |(
             (gpu, default_engine, cycles_device, pool_size, max_workers),
             (prewarm_shaders, cache_dir, default_timeout_ms, python_timeout_ms),
             (idle_shutdown_secs, log_level, preview_mode, inline_thumbnail_max_dim),
-            gl_shader_cache_size,
+            (gl_shader_cache_size, python_health),
         )| BaConfig {
             gpu,
             default_engine,
@@ -379,6 +382,7 @@ fn config_gen() -> Gen<BaConfig> {
             preview_mode,
             inline_thumbnail_max_dim,
             gl_shader_cache_size,
+            python_health,
         },
     )
 }

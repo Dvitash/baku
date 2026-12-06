@@ -775,7 +775,20 @@ fn rs06_scene_objects_mesh() {
         zero["message"].as_str().unwrap().contains("hide_render"),
         "{zero}"
     );
-    assert_eq!(report["info_count"], 1, "{report}");
+    // Info notes: the zero-scale object plus render-visible objects without a material.
+    let infos: Vec<&Value> = report["issues"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|i| i["severity"] == "info")
+        .collect();
+    assert_eq!(report["info_count"], infos.len(), "{report}");
+    assert!(
+        infos
+            .iter()
+            .all(|i| i["code"] == "zero_scale" || i["code"] == "no_material"),
+        "{report}"
+    );
     let codes = issue_codes(&report);
     for expected in [
         "zero_scale",

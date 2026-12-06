@@ -19,6 +19,15 @@ pub struct SnapshotMeta {
     pub digest: Value,
 }
 
+/// Scene state remembered after a health-enabled python run, diffed by the next one.
+#[derive(Debug, Clone)]
+pub struct HealthBaseline {
+    pub digest: Value,
+    pub counts: Value,
+    /// Captured just before a run (no earlier health-enabled run in this scene).
+    pub before_run: bool,
+}
+
 pub struct SessionState {
     pub session_id: String,
     pub started_at: Instant,
@@ -34,6 +43,7 @@ pub struct SessionState {
     pub current_snapshot: Option<String>,
     pub snapshot_seq: u64,
     pub oracle_cache: Option<Value>,
+    pub health_baseline: Option<HealthBaseline>,
 }
 
 impl SessionState {
@@ -59,6 +69,7 @@ impl SessionState {
             current_snapshot: None,
             snapshot_seq: 0,
             oracle_cache: None,
+            health_baseline: None,
         }
     }
 

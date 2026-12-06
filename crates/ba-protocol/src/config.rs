@@ -30,6 +30,7 @@ pub const ENV_OVERRIDES: &[&str] = &[
     "BLENDER_AGENT_PREVIEW_MODE",
     "BLENDER_AGENT_INLINE_THUMBNAIL_MAX_DIM",
     "BLENDER_AGENT_GL_SHADER_CACHE_SIZE",
+    "BLENDER_AGENT_PYTHON_HEALTH",
 ];
 
 /// Default cap on warm worker daemons per session (config max_workers).
@@ -78,6 +79,8 @@ pub struct BaConfig {
     /// Bytes daemons export as __GL_SHADER_DISK_CACHE_SIZE when it is unset and an NVIDIA driver is
     /// present (0 = driver default; ignored on other GPUs).
     pub gl_shader_cache_size: u64,
+    /// Add a scene health summary to python.exec / python.run_file results.
+    pub python_health: bool,
 }
 
 impl Default for BaConfig {
@@ -97,6 +100,7 @@ impl Default for BaConfig {
             preview_mode: "eevee_fast".to_string(),
             inline_thumbnail_max_dim: 320,
             gl_shader_cache_size: DEFAULT_GL_SHADER_CACHE_SIZE,
+            python_health: true,
         }
     }
 }
@@ -300,6 +304,9 @@ impl BaConfig {
         }
         if let Some(value) = clean(&mut get, "BLENDER_AGENT_GL_SHADER_CACHE_SIZE") {
             self.gl_shader_cache_size = parse_env("BLENDER_AGENT_GL_SHADER_CACHE_SIZE", &value)?;
+        }
+        if let Some(value) = clean(&mut get, "BLENDER_AGENT_PYTHON_HEALTH") {
+            self.python_health = parse_bool("BLENDER_AGENT_PYTHON_HEALTH", &value)?;
         }
         Ok(())
     }

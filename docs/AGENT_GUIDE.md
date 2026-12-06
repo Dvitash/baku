@@ -324,6 +324,15 @@ Rules:
 - Python is a capability, never our implementation layer. The CLI, daemon, pool,
   validation, diffing, imaging, MCP and docs are 100% Rust.
 
+After a successful run, `python.exec` and `python.run_file` results carry a
+`health` block: datablock counts, a diff against the previous python run in the
+session (objects/materials added, removed, changed; count changes per type), and,
+only when found, invalid drivers (with the reason), dependency cycles, missing image
+files, render-visible objects without a material and zero-scale objects (lists capped
+at 10, totals exact). Read it after every build instead of probing for broken
+drivers or stray objects; `scene.validate` reports the same facts. Pass
+`"health": false` (or set `config.python_health` to false) for tight probe loops.
+
 ## 8. Controls, drivers and animation
 
 Controls are typed custom properties on any object (an empty is a common choice; ba imposes no naming convention):

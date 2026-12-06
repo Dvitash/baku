@@ -688,15 +688,16 @@ index 293f1cd3..63f229f2 100644
  {
    /* Ensure within GPU render boundary. */
 diff --git a/source/creator/CMakeLists.txt b/source/creator/CMakeLists.txt
-index 75b66379..4d5aa553 100644
+index 75b66379..7c154355 100644
 --- a/source/creator/CMakeLists.txt
 +++ b/source/creator/CMakeLists.txt
-@@ -11,10 +11,16 @@ set(INC
+@@ -11,10 +11,17 @@ set(INC
    ../blender/editors/include
    ../blender/io/usd
    ../blender/makesrna
 +  ../blender/blenloader
 +  ../blender/animrig
++  ../blender/depsgraph
 +  ../blender/nodes
 +  ${CMAKE_BINARY_DIR}/source/blender/makesrna
  )
@@ -708,7 +709,7 @@ index 75b66379..4d5aa553 100644
    PRIVATE bf::blenlib
    PRIVATE bf::bmesh
    bf_compositor
-@@ -298,7 +304,26 @@ endif()
+@@ -298,7 +305,27 @@ endif()
  add_c_and_cxx_flags_custom_test(blender)
  
  # message(STATUS "Configuring blender")
@@ -721,6 +722,7 @@ index 75b66379..4d5aa553 100644
 +    ba_shim_nodes.cc
 +    ba_shim_anim.cc
 +    ba_shim_extra.cc
++    ba_shim_health.cc
 +    ba_shim.h
 +    ba_shim_internal.hh
 +  )
@@ -736,7 +738,7 @@ index 75b66379..4d5aa553 100644
    add_definitions(-DWITH_PYTHON_MODULE)
  
    # Creates `./bpy/__init__.so` which can be imported as a Python module.
-@@ -854,6 +879,10 @@ if(UNIX AND NOT APPLE)
+@@ -854,6 +881,10 @@ if(UNIX AND NOT APPLE)
        DESTINATION "."
      )
  
@@ -4735,10 +4737,10 @@ index 00000000..7e2d7071
 +}  // extern "C"
 diff --git a/source/creator/ba_shim_extra.cc b/source/creator/ba_shim_extra.cc
 new file mode 100644
-index 00000000..1759a34f
+index 00000000..a4aeb275
 --- /dev/null
 +++ b/source/creator/ba_shim_extra.cc
-@@ -0,0 +1,1098 @@
+@@ -0,0 +1,1064 @@
 +/* SPDX-FileCopyrightText: 2026 blender-agent contributors
 + * SPDX-License-Identifier: GPL-3.0-or-later
 + *
@@ -5231,6 +5233,10 @@ index 00000000..1759a34f
 +    return BA_OK;
 +  }
 +
++  if (std::strcmp(op, "health_facts") == 0) {
++    return ba_health_facts_json(C, d, out_json);
++  }
++
 +  if (std::strcmp(op, "validate_facts") == 0) {
 +    auto out = std::make_shared<DictionaryValue>();
 +    out->append_bool("has_camera", scene->camera != nullptr && scene->camera->type == OB_CAMERA);
@@ -5242,9 +5248,6 @@ index 00000000..1759a34f
 +
 +    auto zero_lights = out->append_array("zero_energy_lights");
 +    auto empty_meshes = out->append_array("empty_meshes");
-+    auto zero_scales = out->append_array("zero_scale_objects");
-+    auto invalid_drvs = out->append_array("invalid_drivers");
-+    auto non_simple_drvs = out->append_array("non_simple_drivers");
 +
 +    for (Object &ob : bmain->objects) {
 +      if (ob.type == OB_LAMP && ob.data) {
@@ -5281,41 +5284,6 @@ index 00000000..1759a34f
 +            empty_meshes->append_str(ob.id.name + 2);
 +          }
 +        }
-+      }
-+      if (std::fabs(ob.scale[0]) < 1e-6f || std::fabs(ob.scale[1]) < 1e-6f || std::fabs(ob.scale[2]) < 1e-6f) {
-+        zero_scales->append_str(ob.id.name + 2);
-+      }
-+      if (ob.adt) {
-+        for (const FCurve &df : ob.adt->drivers) {
-+          if (!df.driver) continue;
-+          if ((df.driver->flag & DRIVER_FLAG_INVALID) != 0) {
-+            auto dd = invalid_drvs->append_dict();
-+            dd->append_str("object", ob.id.name + 2);
-+            dd->append_str("data_path", df.rna_path().c_str());
-+            dd->append_str("expression", df.driver->expression);
-+          }
-+          if (!BKE_driver_has_simple_expression(df.driver)) {
-+            auto dd = non_simple_drvs->append_dict();
-+            dd->append_str("object", ob.id.name + 2);
-+            dd->append_str("data_path", df.rna_path().c_str());
-+            dd->append_str("expression", df.driver->expression);
-+          }
-+        }
-+      }
-+    }
-+
-+    auto missing_imgs = out->append_array("missing_images");
-+    for (Image &img : bmain->images) {
-+      if (BKE_image_has_packedfile(&img)) continue;
-+      if (img.filepath[0] == '\0') continue;
-+      char abs_path[FILE_MAX];
-+      STRNCPY(abs_path, img.filepath);
-+      BLI_path_abs(abs_path, bmain->filepath);
-+      struct stat st;
-+      if (stat(abs_path, &st) != 0) {
-+        auto id = missing_imgs->append_dict();
-+        id->append_str("name", img.id.name + 2);
-+        id->append_str("filepath", img.filepath);
 +      }
 +    }
 +
@@ -5837,12 +5805,387 @@ index 00000000..1759a34f
 +}
 +
 +}  // extern "C"
+diff --git a/source/creator/ba_shim_health.cc b/source/creator/ba_shim_health.cc
+new file mode 100644
+index 00000000..11edc826
+--- /dev/null
++++ b/source/creator/ba_shim_health.cc
+@@ -0,0 +1,369 @@
++/* SPDX-FileCopyrightText: 2026 blender-agent authors
++ *
++ * SPDX-License-Identifier: GPL-2.0-or-later */
++
++/* Scene health facts for blender-agent (ba_inspect_op_json op "health_facts"): invalid drivers on
++ * any datablock, dependency cycles found by the depsgraph relations builder, zero-scale objects,
++ * missing image files, render-visible geometry without a material and datablock counts.
++ * Shaping for agents happens in Rust; "limit" (0 = all) caps each list here so large scenes stay
++ * cheap. Expects an evaluated depsgraph (ba_depsgraph_update first). */
++
++#include "ba_shim_internal.hh"
++
++#include <algorithm>
++#include <sys/stat.h>
++
++#include "MEM_guardedalloc.h"
++
++#include "BLI_map.hh"
++#include "BLI_set.hh"
++#include "BLI_path_utils.hh"
++#include "BLI_string.hh"
++#include "BLI_vector.hh"
++
++#include "DNA_anim_types.h"
++#include "DNA_image_types.h"
++#include "DNA_layer_types.h"
++#include "DNA_mesh_types.h"
++
++#include "BKE_anim_data.hh"
++#include "BKE_fcurve_driver.h"
++#include "BKE_idtype.hh"
++#include "BKE_image.hh"
++#include "BKE_layer.hh"
++#include "BKE_lib_id.hh"
++#include "BKE_material.hh"
++#include "BKE_object.hh"
++
++#include "DEG_depsgraph.hh"
++#include "DEG_depsgraph_query.hh"
++
++#include "RNA_enum_types.hh"
++
++#include "intern/depsgraph.hh"
++#include "intern/depsgraph_relation.hh"
++#include "intern/node/deg_node_component.hh"
++#include "intern/node/deg_node_id.hh"
++#include "intern/node/deg_node_operation.hh"
++
++using namespace blender;
++using namespace blender::io::serialize;
++using namespace blender::ba_internal;
++
++namespace {
++
++const char *id_type_identifier(const ID *id)
++{
++  const char *ident = "UNKNOWN";
++  RNA_enum_identifier(rna_enum_id_type_items, GS(id->name), &ident);
++  return ident;
++}
++
++/* Why Blender considers a driver broken, mirroring the Drivers editor's error labels; nullptr when
++ * the driver is fine. */
++const char *driver_error(ID *id, const FCurve &fcu, const DriverVar **r_var)
++{
++  const ChannelDriver *driver = fcu.driver;
++  *r_var = nullptr;
++  PointerRNA id_ptr = RNA_id_pointer_create(id);
++  PointerRNA ptr;
++  PropertyRNA *prop = nullptr;
++  const std::string path = fcu.rna_path().c_str();
++  if ((fcu.flag & FCURVE_DISABLED) || path.empty() ||
++      !RNA_path_resolve_property(&id_ptr, path.c_str(), &ptr, &prop))
++  {
++    return "invalid_data_path";
++  }
++  if (RNA_property_array_check(prop) ?
++          fcu.array_index < 0 || fcu.array_index >= RNA_property_array_length(&ptr, prop) :
++          fcu.array_index != 0)
++  {
++    return "invalid_array_index";
++  }
++  if (driver->flag & DRIVER_FLAG_PYTHON_BLOCKED) {
++    return "python_blocked";
++  }
++  for (const DriverVar &dvar : driver->variables) {
++    if (dvar.flag & (DVAR_FLAG_ERROR | DVAR_ALL_INVALID_FLAGS)) {
++      *r_var = &dvar;
++      return "invalid_variable";
++    }
++    for (int i = 0; i < dvar.num_targets; i++) {
++      if (dvar.targets[i].flag & DTAR_FLAG_INVALID) {
++        *r_var = &dvar;
++        return "invalid_target";
++      }
++    }
++  }
++  if (driver->flag & DRIVER_FLAG_INVALID) {
++    return driver->type == DRIVER_TYPE_PYTHON ? "invalid_expression" : "invalid_target";
++  }
++  return nullptr;
++}
++
++void add_invalid_drivers(Main *bmain, DictionaryValue &out, int64_t limit)
++{
++  auto items = out.append_array("invalid_drivers");
++  int64_t total = 0;
++  BKE_animdata_main_cb(bmain, [&](ID *id, AnimData *adt) {
++    for (const FCurve &fcu : adt->drivers) {
++      if (!fcu.driver) continue;
++      const DriverVar *dvar = nullptr;
++      const char *reason = driver_error(id, fcu, &dvar);
++      if (!reason) continue;
++      if (limit == 0 || total < limit) {
++        /* Embedded node trees report their owner (material, world, ...) and a node_tree. path. */
++        ID *owner = (id->flag & ID_FLAG_EMBEDDED_DATA) ? BKE_id_owner_get(id) : nullptr;
++        const ID *shown = owner ? owner : id;
++        std::string path = fcu.rna_path().c_str();
++        if (owner) path = "node_tree." + path;
++        auto d = items->append_dict();
++        d->append_str("id_type", id_type_identifier(shown));
++        d->append_str("id", shown->name + 2);
++        d->append_str("data_path", path);
++        d->append_int("index", fcu.array_index);
++        d->append_str("reason", reason);
++        if (fcu.driver->type == DRIVER_TYPE_PYTHON) {
++          d->append_str("expression", fcu.driver->expression);
++        }
++        if (dvar) d->append_str("variable", dvar->name);
++      }
++      total++;
++    }
++  });
++  out.append_int("invalid_drivers_total", total);
++}
++
++/* The relations builder breaks each cycle by flagging one relation RELATION_FLAG_CYCLIC (and only
++ * logs the loop). Rebuild the loop as the path from that relation's target back to its source.
++ * Blender can flag several relations of one loop; each loop is reported once. */
++void add_cycles(::Depsgraph *depsgraph, DictionaryValue &out, int64_t limit)
++{
++  using namespace blender::deg;
++  auto items = out.append_array("cycles");
++  int64_t total = 0;
++  const deg::Depsgraph *graph = reinterpret_cast<const deg::Depsgraph *>(depsgraph);
++  Set<Vector<OperationNode *>> seen_loops;
++  for (OperationNode *from : graph->operations) {
++    for (Relation *rel : from->outlinks) {
++      if ((rel->flag & RELATION_FLAG_CYCLIC) == 0 || rel->to->type != NodeType::OPERATION) {
++        continue;
++      }
++      OperationNode *start = static_cast<OperationNode *>(rel->to);
++      Map<OperationNode *, OperationNode *> prev;
++      Vector<OperationNode *> queue = {start};
++      prev.add(start, nullptr);
++      for (int64_t i = 0; i < queue.size() && !prev.contains(from); i++) {
++        for (Relation *link : queue[i]->outlinks) {
++          if (link->to->type != NodeType::OPERATION) continue;
++          OperationNode *next = static_cast<OperationNode *>(link->to);
++          if (prev.add(next, queue[i])) queue.append(next);
++        }
++      }
++      Vector<OperationNode *> loop;
++      if (prev.contains(from)) {
++        for (OperationNode *n = from; n; n = prev.lookup(n)) loop.append(n);
++        std::reverse(loop.begin(), loop.end());
++      }
++      else {
++        loop = {start, from};
++      }
++      Vector<OperationNode *> key = loop;
++      std::sort(key.begin(), key.end());
++      if (!seen_loops.add(key)) continue;
++      total++;
++      if (limit != 0 && total > limit) continue;
++      auto d = items->append_dict();
++      d->append_str("relation", rel->name ? rel->name : "");
++      auto ids = d->append_array("ids");
++      Vector<const ID *> seen;
++      for (OperationNode *n : loop) {
++        const ID *id = n->owner->owner->id_orig;
++        if (id && !seen.contains(id)) {
++          seen.append(id);
++          ids->append_str(id->name + 2);
++        }
++      }
++      auto ops = d->append_array("operations");
++      for (OperationNode *n : loop) ops->append_str(n->full_identifier());
++    }
++  }
++  out.append_int("cycles_total", total);
++}
++
++void add_zero_scale(Main *bmain, DictionaryValue &out, int64_t limit)
++{
++  auto items = out.append_array("zero_scale");
++  int64_t total = 0;
++  for (Object &ob : bmain->objects) {
++    if (std::fabs(ob.scale[0]) > 1e-8f && std::fabs(ob.scale[1]) > 1e-8f &&
++        std::fabs(ob.scale[2]) > 1e-8f)
++    {
++      continue;
++    }
++    if (limit == 0 || total < limit) {
++      auto d = items->append_dict();
++      d->append_str("object", ob.id.name + 2);
++      auto s = d->append_array("scale");
++      for (int i = 0; i < 3; i++) s->append_double(ob.scale[i]);
++    }
++    total++;
++  }
++  out.append_int("zero_scale_total", total);
++}
++
++bool file_present(const char *path, const char **r_reason)
++{
++  struct stat st;
++  if (stat(path, &st) != 0) {
++    *r_reason = "file_not_found";
++    return false;
++  }
++  if (!S_ISREG(st.st_mode) || st.st_size == 0) {
++    *r_reason = "not_a_file";
++    return false;
++  }
++  return true;
++}
++
++/* File-backed images whose file is missing. Packed, generated and viewer images are skipped. Images
++ * are not loaded here (that would decode every texture), so a corrupt file that exists is not
++ * detected. */
++void add_missing_images(Main *bmain, DictionaryValue &out, int64_t limit)
++{
++  auto items = out.append_array("missing_images");
++  int64_t total = 0;
++  for (Image &img : bmain->images) {
++    if (!ELEM(img.source, IMA_SRC_FILE, IMA_SRC_SEQUENCE, IMA_SRC_MOVIE, IMA_SRC_TILED)) continue;
++    if (BKE_image_has_packedfile(&img)) continue;
++    const char *reason = nullptr;
++    if (img.filepath[0] == '\0') {
++      reason = "no_filepath";
++    }
++    else {
++      char abs_path[FILE_MAX];
++      STRNCPY(abs_path, img.filepath);
++      BLI_path_abs(abs_path, ID_BLEND_PATH(bmain, &img.id));
++      eUDIM_TILE_FORMAT tile_format = UDIM_TILE_FORMAT_NONE;
++      char *pattern = img.source == IMA_SRC_TILED ?
++                          BKE_image_get_tile_strformat(abs_path, &tile_format) :
++                          nullptr;
++      if (pattern) {
++        /* UDIM: every tile's file must exist. */
++        for (const ImageTile &tile : img.tiles) {
++          char tile_path[FILE_MAX];
++          BKE_image_set_filepath_from_tile_number(tile_path, pattern, tile_format, tile.tile_number);
++          if (!file_present(tile_path, &reason)) break;
++        }
++        MEM_delete(pattern);
++      }
++      else {
++        file_present(abs_path, &reason);
++      }
++    }
++    if (!reason) continue;
++    if (limit == 0 || total < limit) {
++      auto d = items->append_dict();
++      d->append_str("name", img.id.name + 2);
++      d->append_str("filepath", img.filepath);
++      d->append_str("reason", reason);
++    }
++    total++;
++  }
++  out.append_int("missing_images_total", total);
++}
++
++/* Render-visible objects with surface geometry and no material on any slot after evaluation (so
++ * Geometry Nodes Set Material counts): they render with the engine's default material. */
++void add_no_material(Main *bmain,
++                     Scene *scene,
++                     ViewLayer *view_layer,
++                     ::Depsgraph *depsgraph,
++                     DictionaryValue &out,
++                     int64_t limit)
++{
++  auto items = out.append_array("no_material");
++  int64_t total = 0;
++  BKE_view_layer_synced_ensure(*bmain, scene, view_layer);
++  for (Base &base : *BKE_view_layer_object_bases_get(view_layer)) {
++    Object *ob = base.object;
++    if (!ELEM(ob->type,
++              OB_MESH,
++              OB_CURVES_LEGACY,
++              OB_SURF,
++              OB_FONT,
++              OB_MBALL,
++              OB_CURVES,
++              OB_POINTCLOUD))
++    {
++      continue;
++    }
++    if ((base.flag_from_collection & BASE_ENABLED_RENDER) == 0 ||
++        (ob->visibility_flag & OB_HIDE_RENDER))
++    {
++      continue;
++    }
++    Object *ob_eval = DEG_get_evaluated(depsgraph, ob);
++    if (!ob_eval) continue;
++    if (!ELEM(ob->type, OB_CURVES, OB_POINTCLOUD)) {
++      /* Meshes and curve/text/surface/metaball objects evaluate to a mesh: no faces, no surface. */
++      const Mesh *me = BKE_object_get_evaluated_mesh(ob_eval);
++      if (!me || me->faces_num == 0) continue;
++    }
++    bool has_material = false;
++    const int slots = BKE_object_material_count_eval(ob_eval);
++    for (int i = 1; i <= slots && !has_material; i++) {
++      has_material = BKE_object_material_get_eval(ob_eval, short(i)) != nullptr;
++    }
++    if (has_material) continue;
++    if (limit == 0 || total < limit) items->append_str(ob->id.name + 2);
++    total++;
++  }
++  out.append_int("no_material_total", total);
++}
++
++/* Datablock count per bpy.data collection name (non-empty ones only; UI datablocks skipped). */
++void add_counts(Main *bmain, DictionaryValue &out)
++{
++  auto counts = out.append_dict("counts");
++  MainListsArray lists = BKE_main_lists_get(*bmain);
++  for (ListBaseT<ID> *lb : lists) {
++    const ID *first = lb->first();
++    if (!first || ELEM(GS(first->name), ID_WM, ID_SCR, ID_WS)) continue;
++    counts->append_int(BKE_idtype_idcode_to_name_plural(GS(first->name)), BLI_listbase_count(lb));
++  }
++}
++
++}  // namespace
++
++namespace blender::ba_internal {
++
++int32_t ba_health_facts_json(bContext *C, const DictionaryValue *payload, char **out_json)
++{
++  Main *bmain = CTX_data_main(C);
++  Scene *scene = CTX_data_scene(C);
++  ViewLayer *view_layer = CTX_data_view_layer(C);
++  if (!scene || !view_layer) {
++    set_error("No active scene");
++    return BA_ERR_INVALID_STATE;
++  }
++  const int64_t limit = payload ?
++                            std::max<int64_t>(payload->lookup_int("limit").value_or(0), 0) :
++                            0;
++  DictionaryValue out;
++  add_counts(bmain, out);
++  if (payload && payload->lookup_bool("counts_only").value_or(false)) {
++    *out_json = dup_cstr(serialize_json_val(out));
++    return BA_OK;
++  }
++  ::Depsgraph *depsgraph = CTX_data_ensure_evaluated_depsgraph(C);
++  add_invalid_drivers(bmain, out, limit);
++  add_cycles(depsgraph, out, limit);
++  add_zero_scale(bmain, out, limit);
++  add_missing_images(bmain, out, limit);
++  add_no_material(bmain, scene, view_layer, depsgraph, out, limit);
++  *out_json = dup_cstr(serialize_json_val(out));
++  return BA_OK;
++}
++
++}  // namespace blender::ba_internal
 diff --git a/source/creator/ba_shim_internal.hh b/source/creator/ba_shim_internal.hh
 new file mode 100644
-index 00000000..f94412fe
+index 00000000..00907c5f
 --- /dev/null
 +++ b/source/creator/ba_shim_internal.hh
-@@ -0,0 +1,86 @@
+@@ -0,0 +1,90 @@
 +/* SPDX-FileCopyrightText: 2026 blender-agent contributors
 + * SPDX-License-Identifier: GPL-3.0-or-later
 + */
@@ -5900,6 +6243,10 @@ index 00000000..f94412fe
 +                                                       PropertyRNA *prop,
 +                                                       int index);
 +void ba_mark_scene_mutated(bool drop_persistent = false);
++/** inspect op "health_facts" (ba_shim_health.cc). */
++int32_t ba_health_facts_json(bContext *C,
++                             const io::serialize::DictionaryValue *payload,
++                             char **out_json);
 +bool apply_json_to_rna_prop(bContext *C,
 +                            PointerRNA *ptr,
 +                            PropertyRNA *prop,

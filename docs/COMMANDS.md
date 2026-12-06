@@ -1311,6 +1311,7 @@ No parameters.
 | `config.pool_size` | integer (min 0, max 64) | Pool size last set by pool.scale (written to the config file). Informational: no daemon spawns workers from this value at start, so a config file never allocates VRAM; call pool.scale. |
 | `config.preview_mode` | enum("workbench" | "eevee_fast" | "eevee_full") | Default render.preview mode: workbench ~20 ms, eevee_fast ~280 ms (simplify_subdiv=0), eevee_full production fidelity. |
 | `config.prewarm_shaders` | boolean | Compile GPU and Cycles shaders when a worker starts instead of on the first render. |
+| `config.python_health` | boolean | Add the health summary (invalid drivers, dependency cycles, missing images, objects without materials, zero scale, datablock counts and a diff against the previous run) to python.exec / python.run_file results. Their health param overrides it per call. Env BLENDER_AGENT_PYTHON_HEALTH.; default: true |
 | `config.python_timeout_ms` | integer (min 1, max 86400000) | Timeout for python.exec / python.run_file in milliseconds. There is no 60 s cap; raise it for long simulations. |
 | `defaults` | object | Effective daemon configuration (file values plus environment overrides). |
 | `defaults.cache_dir` | null | string (len >= 1) | Shared cache root, exported to daemons as XDG_CACHE_HOME, for GPU pipeline and Cycles kernel caches (honoured where Blender reads XDG_CACHE_HOME, i.e. Linux). null uses the default user cache. Absolute path. |
@@ -1326,6 +1327,7 @@ No parameters.
 | `defaults.pool_size` | integer (min 0, max 64) | Pool size last set by pool.scale (written to the config file). Informational: no daemon spawns workers from this value at start, so a config file never allocates VRAM; call pool.scale. |
 | `defaults.preview_mode` | enum("workbench" | "eevee_fast" | "eevee_full") | Default render.preview mode: workbench ~20 ms, eevee_fast ~280 ms (simplify_subdiv=0), eevee_full production fidelity. |
 | `defaults.prewarm_shaders` | boolean | Compile GPU and Cycles shaders when a worker starts instead of on the first render. |
+| `defaults.python_health` | boolean | Add the health summary (invalid drivers, dependency cycles, missing images, objects without materials, zero scale, datablock counts and a diff against the previous run) to python.exec / python.run_file results. Their health param overrides it per call. Env BLENDER_AGENT_PYTHON_HEALTH.; default: true |
 | `defaults.python_timeout_ms` | integer (min 1, max 86400000) | Timeout for python.exec / python.run_file in milliseconds. There is no 60 s cap; raise it for long simulations. |
 
 #### Examples
@@ -1357,7 +1359,7 @@ Reset selected configuration keys (or all keys) to built-in defaults.
 | Parameter | Type | Required | Description |
 | --- | --- | --- | --- |
 | `delete_file` | boolean | no | Delete the user config file instead of rewriting it.; default: false |
-| `keys` | array<enum("gpu" | "default_engine" | "cycles_device" | "pool_size" | "max_workers" | "prewarm_shaders" | "cache_dir" | "default_timeout_ms" | "python_timeout_ms" | "idle_shutdown_secs" | "log_level" | "preview_mode" | "inline_thumbnail_max_dim" | "gl_shader_cache_size")> (items >= 1) | no | Config keys to reset. Omit to reset every key. |
+| `keys` | array<enum("gpu" | "default_engine" | "cycles_device" | "pool_size" | "max_workers" | "prewarm_shaders" | "cache_dir" | "default_timeout_ms" | "python_timeout_ms" | "idle_shutdown_secs" | "log_level" | "preview_mode" | "inline_thumbnail_max_dim" | "gl_shader_cache_size" | "python_health")> (items >= 1) | no | Config keys to reset. Omit to reset every key. |
 | `persist` | boolean | no | Persist reset to the config file. Defaults to true, or false when delete_file is true. |
 
 #### Result
@@ -1378,8 +1380,9 @@ Reset selected configuration keys (or all keys) to built-in defaults.
 | `config.pool_size` | integer (min 0, max 64) | Pool size last set by pool.scale (written to the config file). Informational: no daemon spawns workers from this value at start, so a config file never allocates VRAM; call pool.scale. |
 | `config.preview_mode` | enum("workbench" | "eevee_fast" | "eevee_full") | Default render.preview mode: workbench ~20 ms, eevee_fast ~280 ms (simplify_subdiv=0), eevee_full production fidelity. |
 | `config.prewarm_shaders` | boolean | Compile GPU and Cycles shaders when a worker starts instead of on the first render. |
+| `config.python_health` | boolean | Add the health summary (invalid drivers, dependency cycles, missing images, objects without materials, zero scale, datablock counts and a diff against the previous run) to python.exec / python.run_file results. Their health param overrides it per call. Env BLENDER_AGENT_PYTHON_HEALTH.; default: true |
 | `config.python_timeout_ms` | integer (min 1, max 86400000) | Timeout for python.exec / python.run_file in milliseconds. There is no 60 s cap; raise it for long simulations. |
-| `reset` | array<enum("gpu" | "default_engine" | "cycles_device" | "pool_size" | "max_workers" | "prewarm_shaders" | "cache_dir" | "default_timeout_ms" | "python_timeout_ms" | "idle_shutdown_secs" | "log_level" | "preview_mode" | "inline_thumbnail_max_dim" | "gl_shader_cache_size")> | Keys that were reset. |
+| `reset` | array<enum("gpu" | "default_engine" | "cycles_device" | "pool_size" | "max_workers" | "prewarm_shaders" | "cache_dir" | "default_timeout_ms" | "python_timeout_ms" | "idle_shutdown_secs" | "log_level" | "preview_mode" | "inline_thumbnail_max_dim" | "gl_shader_cache_size" | "python_health")> | Keys that were reset. |
 
 #### Examples
 
@@ -1429,13 +1432,14 @@ Update one or more configuration values and persist them for future daemons.
 | `gpu` | boolean | no | Initialise Blender's GPU backend (Vulkan, Metal or OpenGL, whichever this Blender build uses on this platform; false = GPU-free mode).; default: false |
 | `idle_shutdown_secs` | integer (min 0, max 604800) | no | Seconds without requests before the daemon shuts itself down and releases VRAM. 0 disables idle shutdown. |
 | `inline_thumbnail_max_dim` | integer (min 16, max 2048) | no | Maximum pixel dimension of inline base64 thumbnails returned by render commands. |
-| `key` | enum("gpu" | "default_engine" | "cycles_device" | "pool_size" | "max_workers" | "prewarm_shaders" | "cache_dir" | "default_timeout_ms" | "python_timeout_ms" | "idle_shutdown_secs" | "log_level" | "preview_mode" | "inline_thumbnail_max_dim" | "gl_shader_cache_size") | no | Single configuration key to update (paired with value). |
+| `key` | enum("gpu" | "default_engine" | "cycles_device" | "pool_size" | "max_workers" | "prewarm_shaders" | "cache_dir" | "default_timeout_ms" | "python_timeout_ms" | "idle_shutdown_secs" | "log_level" | "preview_mode" | "inline_thumbnail_max_dim" | "gl_shader_cache_size" | "python_health") | no | Single configuration key to update (paired with value). |
 | `log_level` | enum("error" | "warn" | "info" | "debug" | "trace") | no | Daemon log verbosity. |
 | `max_workers` | integer (min 1, max 64) | no | Cap on warm worker daemons one session may run: pool.scale, pool.prewarm workers and render.sequence workers are clamped to it (with a warning). Env BLENDER_AGENT_MAX_WORKERS.; default: 8 |
 | `persist` | boolean | no | Persist changes to the user config file.; default: true |
 | `pool_size` | integer (min 0, max 64) | no | Pool size last set by pool.scale (written to the config file). Informational: no daemon spawns workers from this value at start, so a config file never allocates VRAM; call pool.scale. |
 | `preview_mode` | enum("workbench" | "eevee_fast" | "eevee_full") | no | Default render.preview mode: workbench ~20 ms, eevee_fast ~280 ms (simplify_subdiv=0), eevee_full production fidelity. |
 | `prewarm_shaders` | boolean | no | Compile GPU and Cycles shaders when a worker starts instead of on the first render. |
+| `python_health` | boolean | no | Add the health summary (invalid drivers, dependency cycles, missing images, objects without materials, zero scale, datablock counts and a diff against the previous run) to python.exec / python.run_file results. Their health param overrides it per call. Env BLENDER_AGENT_PYTHON_HEALTH.; default: true |
 | `python_timeout_ms` | integer (min 1, max 86400000) | no | Timeout for python.exec / python.run_file in milliseconds. There is no 60 s cap; raise it for long simulations. |
 | `value` | any | no | New value for the specified single key. |
 | `values` | object | no | Partial config map: key -> new value. Unlisted keys stay unchanged. |
@@ -1452,6 +1456,7 @@ Update one or more configuration values and persist them for future daemons.
 | `values.pool_size` | integer (min 0, max 64) | no | Pool size last set by pool.scale (written to the config file). Informational: no daemon spawns workers from this value at start, so a config file never allocates VRAM; call pool.scale. |
 | `values.preview_mode` | enum("workbench" | "eevee_fast" | "eevee_full") | no | Default render.preview mode: workbench ~20 ms, eevee_fast ~280 ms (simplify_subdiv=0), eevee_full production fidelity. |
 | `values.prewarm_shaders` | boolean | no | Compile GPU and Cycles shaders when a worker starts instead of on the first render. |
+| `values.python_health` | boolean | no | Add the health summary (invalid drivers, dependency cycles, missing images, objects without materials, zero scale, datablock counts and a diff against the previous run) to python.exec / python.run_file results. Their health param overrides it per call. Env BLENDER_AGENT_PYTHON_HEALTH.; default: true |
 | `values.python_timeout_ms` | integer (min 1, max 86400000) | no | Timeout for python.exec / python.run_file in milliseconds. There is no 60 s cap; raise it for long simulations. |
 
 #### Result
@@ -1472,8 +1477,9 @@ Update one or more configuration values and persist them for future daemons.
 | `config.pool_size` | integer (min 0, max 64) | Pool size last set by pool.scale (written to the config file). Informational: no daemon spawns workers from this value at start, so a config file never allocates VRAM; call pool.scale. |
 | `config.preview_mode` | enum("workbench" | "eevee_fast" | "eevee_full") | Default render.preview mode: workbench ~20 ms, eevee_fast ~280 ms (simplify_subdiv=0), eevee_full production fidelity. |
 | `config.prewarm_shaders` | boolean | Compile GPU and Cycles shaders when a worker starts instead of on the first render. |
+| `config.python_health` | boolean | Add the health summary (invalid drivers, dependency cycles, missing images, objects without materials, zero scale, datablock counts and a diff against the previous run) to python.exec / python.run_file results. Their health param overrides it per call. Env BLENDER_AGENT_PYTHON_HEALTH.; default: true |
 | `config.python_timeout_ms` | integer (min 1, max 86400000) | Timeout for python.exec / python.run_file in milliseconds. There is no 60 s cap; raise it for long simulations. |
-| `updated` | array<enum("gpu" | "default_engine" | "cycles_device" | "pool_size" | "max_workers" | "prewarm_shaders" | "cache_dir" | "default_timeout_ms" | "python_timeout_ms" | "idle_shutdown_secs" | "log_level" | "preview_mode" | "inline_thumbnail_max_dim" | "gl_shader_cache_size")> | Keys that were changed. |
+| `updated` | array<enum("gpu" | "default_engine" | "cycles_device" | "pool_size" | "max_workers" | "prewarm_shaders" | "cache_dir" | "default_timeout_ms" | "python_timeout_ms" | "idle_shutdown_secs" | "log_level" | "preview_mode" | "inline_thumbnail_max_dim" | "gl_shader_cache_size" | "python_health")> | Keys that were changed. |
 
 #### Examples
 
@@ -4347,13 +4353,13 @@ No parameters.
 
 Execute a Python snippet inside Blender's embedded interpreter (trusted escape hatch).
 
-**Description:** Runs agent-supplied Python in Blender's embedded CPython 3.13 with bpy, bmesh, mathutils and math available, plus the supplied params dict in scope. Captures stdout and stderr, serializes the script's 'result' variable when it sets one, and reports exec_ms. A wall-clock timeout_ms bounds runaway scripts with no 60 s cap; on timeout the call fails with TIMEOUT and the daemon survives. Python exceptions become BLENDER_ERROR including captured output and traceback. This exists so agents can reach Python-implemented Blender functionality, add-ons and operators that the curated commands do not cover; it is a trusted escape hatch: run only code you would run yourself, and use it only when no typed command fits. Everything else in this server remains pure Rust.
+**Description:** Runs agent-supplied Python in Blender's embedded CPython 3.13 with bpy, bmesh, mathutils and math available, plus the supplied params dict in scope. Captures stdout and stderr, serializes the script's 'result' variable when it sets one, and reports exec_ms. A wall-clock timeout_ms bounds runaway scripts with no 60 s cap; on timeout the call fails with TIMEOUT and the daemon survives. Python exceptions become BLENDER_ERROR including captured output and traceback. After a successful run the result carries a compact health block (result_schema.health): invalid drivers, dependency cycles, missing images, objects without materials, zero-scale objects, datablock counts and a diff against the previous run; pass health=false (or set config.python_health=false) to skip it. This exists so agents can reach Python-implemented Blender functionality, add-ons and operators that the curated commands do not cover; it is a trusted escape hatch: run only code you would run yourself, and use it only when no typed command fits. Everything else in this server remains pure Rust.
 
 **When to use:** Last resort for functionality the curated commands and rna.*/ops.call cannot express. Prefer scene/object/material/nodegraph/rig/anim commands first, then rna.get/set, then ops.call, and only then python.exec. Use python.run_file for an existing script on disk.
 
 **Side effects:** Arbitrary: the script can mutate any Blender data, write files, load add-ons or start long computations. The scene is marked dirty. On exception or timeout the daemon remains usable but partial mutations are not rolled back, so snapshot.save first when the change is risky.
 
-**Cost:** Process startup is 0 ms (in-process); cost is entirely the script's work. Simple probes are < 1 ms.  
+**Cost:** Process startup is 0 ms (in-process); cost is entirely the script's work. Simple probes are < 1 ms. The health block evaluates the depsgraph (a python run tags everything for re-evaluation, so this is the evaluation the next render or inspect would otherwise pay) and then gathers facts in a few ms; pass health=false for tight probe loops.  
 **Mutating:** yes  
 **Returns image:** no  
 **Plane:** scene (runs after the jobs queued before it)
@@ -4363,6 +4369,7 @@ Execute a Python snippet inside Blender's embedded interpreter (trusted escape h
 | Parameter | Type | Required | Description |
 | --- | --- | --- | --- |
 | `code` | string (len >= 1) | yes | Python source to execute. Set a top-level 'result' variable to return structured data. |
+| `health` | boolean | no | Add the health block to the result. Defaults to config.python_health (true). Pass false for cheap repeated probes. |
 | `params` | object | no | Optional dict exposed to the script as 'params'. |
 | `timeout_ms` | integer (min 1, max 86400000) | no | Wall-clock execution budget in milliseconds. Defaults to config.python_timeout_ms (300000); there is no 60 s cap, so long simulations or batch scripts may use minutes or hours. On expiry the script is interrupted, the call returns TIMEOUT with captured output, and the daemon stays alive.; default: 300000 |
 
@@ -4371,6 +4378,16 @@ Execute a Python snippet inside Blender's embedded interpreter (trusted escape h
 | Field | Type | Description |
 | --- | --- | --- |
 | `exec_ms` | number | — |
+| `health` | object | Scene health after the run (absent when health is off; only an error string if gathering failed). Issue lists appear only when something was found. Gathering evaluates the depsgraph, as rendering would. |
+| `health.counts` | object | Datablock count per non-empty bpy.data collection (objects, meshes, materials, lights, cameras, images, ...; window managers, screens and workspaces are left out). |
+| `health.dependency_cycles` | object | Dependency cycles the depsgraph relations builder found; Blender evaluates them in an arbitrary order. |
+| `health.diff` | object | Change since the previous health-enabled python run in this session (since: previous_run), or since just before this run when there was none (since: before_run; also after session.open / session.reset). Other commands' changes in between are included. |
+| `health.error` | string | Why health could not be gathered (the run itself succeeded). |
+| `health.invalid_drivers` | object | Drivers Blender cannot evaluate, on any datablock. |
+| `health.missing_images` | object | File-backed images whose file is missing (packed and generated images excluded). Files are not decoded, so a corrupt file that exists is not caught. |
+| `health.ms` | number (min 0) | Time spent gathering this block. |
+| `health.no_material` | object | Render-visible mesh/curve/surface/text/metaball/hair/point-cloud objects with surface geometry and no material on any slot after evaluation; they render with the default material. |
+| `health.zero_scale` | object | Objects with a zero scale axis (info: often a deliberate way to hide; hide_render keeps the transform). |
 | `result` | any | — |
 | `serializable` | boolean | Whether 'result' was JSON-serializable; false returns a string representation instead. |
 | `stderr` | string | — |
@@ -4413,13 +4430,13 @@ Execute a Python snippet inside Blender's embedded interpreter (trusted escape h
 
 Run a Python file inside Blender's embedded interpreter (trusted escape hatch).
 
-**Description:** Executes an existing .py file with Blender's embedded CPython 3.13, resolving relative paths against the daemon's working directory. Inside the script, __file__ is the absolute script path and __name__ is '__main__'. sys.argv is exactly [absolute script path] + argv, like `python script.py a b`; it is not Blender's command line, so there is no '--' separator to look for (a script written for `blender -P script.py -- a b` that slices after '--' should read sys.argv[1:] here). The script's directory is inserted at sys.path[0], so sibling modules import; nothing else is added. sys.argv and sys.path (including entries the script added) are restored afterwards. Example: {"path": "/work/tools/build.py", "argv": ["--size", "2"]} runs with sys.argv == ["/work/tools/build.py", "--size", "2"] and sys.path[0] == "/work/tools", so `import helpers` loads /work/tools/helpers.py. Like a fresh `blender -P` process, modules the run newly imported from the script's directory or from fresh_module_paths (e.g. a kit lib/ dir the script appends to sys.path) are dropped from sys.modules afterwards (success, exception or timeout), so edits to them are picked up by the next call; stdlib, bpy, add-ons, site-packages and modules imported before the call are never evicted. Pass fresh_modules=false to keep them cached. The params dict is available as 'params' (argv also as 'argv'). Captures stdout/stderr, serializes a 'result' variable when the script sets one, and reports exec_ms. timeout_ms is a wall-clock budget with no 60 s cap; timeout returns TIMEOUT with captured output and keeps the daemon alive. Python exceptions become BLENDER_ERROR with output and traceback. Use this for reusable or long scripts that live on disk; use python.exec for short inline probes. This is trusted code execution and an escape hatch, not our implementation layer.
+**Description:** Executes an existing .py file with Blender's embedded CPython 3.13, resolving relative paths against the daemon's working directory. Inside the script, __file__ is the absolute script path and __name__ is '__main__'. sys.argv is exactly [absolute script path] + argv, like `python script.py a b`; it is not Blender's command line, so there is no '--' separator to look for (a script written for `blender -P script.py -- a b` that slices after '--' should read sys.argv[1:] here). The script's directory is inserted at sys.path[0], so sibling modules import; nothing else is added. sys.argv and sys.path (including entries the script added) are restored afterwards. Example: {"path": "/work/tools/build.py", "argv": ["--size", "2"]} runs with sys.argv == ["/work/tools/build.py", "--size", "2"] and sys.path[0] == "/work/tools", so `import helpers` loads /work/tools/helpers.py. Like a fresh `blender -P` process, modules the run newly imported from the script's directory or from fresh_module_paths (e.g. a kit lib/ dir the script appends to sys.path) are dropped from sys.modules afterwards (success, exception or timeout), so edits to them are picked up by the next call; stdlib, bpy, add-ons, site-packages and modules imported before the call are never evicted. Pass fresh_modules=false to keep them cached. The params dict is available as 'params' (argv also as 'argv'). Captures stdout/stderr, serializes a 'result' variable when the script sets one, and reports exec_ms. timeout_ms is a wall-clock budget with no 60 s cap; timeout returns TIMEOUT with captured output and keeps the daemon alive. Python exceptions become BLENDER_ERROR with output and traceback. After a successful run the result carries a compact health block (result_schema.health): invalid drivers, dependency cycles, missing images, objects without materials, zero-scale objects, datablock counts and a diff against the previous run; pass health=false (or set config.python_health=false) to skip it. Use this for reusable or long scripts that live on disk; use python.exec for short inline probes. This is trusted code execution and an escape hatch, not our implementation layer.
 
 **When to use:** Use to run a reusable tool, an add-on-provided script or a long batch file without sending its source over the protocol. Prefer python.exec for one-off snippets and typed commands for anything they already cover.
 
 **Side effects:** Arbitrary mutations through Blender's Python API, plus file/network access the script itself performs. The scene is marked dirty; partial mutations survive an exception or timeout.
 
-**Cost:** Cost is the script's work; file read plus interpreter entry is < 1 ms  
+**Cost:** Cost is the script's work; file read plus interpreter entry is < 1 ms. The health block evaluates the depsgraph (a python run tags everything for re-evaluation, so this is the evaluation the next render or inspect would otherwise pay) and then gathers facts in a few ms; pass health=false for tight probe loops.  
 **Mutating:** yes  
 **Returns image:** no  
 **Plane:** scene (runs after the jobs queued before it)
@@ -4431,6 +4448,7 @@ Run a Python file inside Blender's embedded interpreter (trusted escape hatch).
 | `argv` | array<string> | no | Arguments exposed as sys.argv[1:] (also as the global 'argv'); sys.argv[0] is always the absolute script path. No '--' separator is added. |
 | `fresh_module_paths` | array<string> | no | Extra directories (e.g. a lib/ dir the script adds to sys.path) whose newly imported modules are also refreshed. Relative paths resolve against the daemon's working directory. |
 | `fresh_modules` | boolean | no | Drop modules newly imported during this run from the script's directory or fresh_module_paths from sys.modules afterwards, so the next call re-imports edited files (blender -P semantics). false keeps them cached.; default: true |
+| `health` | boolean | no | Add the health block to the result. Defaults to config.python_health (true). Pass false for cheap repeated probes. |
 | `params` | object | no | Optional dict exposed to the script as 'params'. |
 | `path` | string (len >= 1) | yes | Path to the .py file to execute. |
 | `timeout_ms` | integer (min 1, max 86400000) | no | Wall-clock execution budget in milliseconds. Defaults to config.python_timeout_ms (300000); there is no 60 s cap, so long simulations or batch scripts may use minutes or hours. On expiry the script is interrupted, the call returns TIMEOUT with captured output, and the daemon stays alive.; default: 300000 |
@@ -4440,6 +4458,16 @@ Run a Python file inside Blender's embedded interpreter (trusted escape hatch).
 | Field | Type | Description |
 | --- | --- | --- |
 | `exec_ms` | number | — |
+| `health` | object | Scene health after the run (absent when health is off; only an error string if gathering failed). Issue lists appear only when something was found. Gathering evaluates the depsgraph, as rendering would. |
+| `health.counts` | object | Datablock count per non-empty bpy.data collection (objects, meshes, materials, lights, cameras, images, ...; window managers, screens and workspaces are left out). |
+| `health.dependency_cycles` | object | Dependency cycles the depsgraph relations builder found; Blender evaluates them in an arbitrary order. |
+| `health.diff` | object | Change since the previous health-enabled python run in this session (since: previous_run), or since just before this run when there was none (since: before_run; also after session.open / session.reset). Other commands' changes in between are included. |
+| `health.error` | string | Why health could not be gathered (the run itself succeeded). |
+| `health.invalid_drivers` | object | Drivers Blender cannot evaluate, on any datablock. |
+| `health.missing_images` | object | File-backed images whose file is missing (packed and generated images excluded). Files are not decoded, so a corrupt file that exists is not caught. |
+| `health.ms` | number (min 0) | Time spent gathering this block. |
+| `health.no_material` | object | Render-visible mesh/curve/surface/text/metaball/hair/point-cloud objects with surface geometry and no material on any slot after evaluation; they render with the default material. |
+| `health.zero_scale` | object | Objects with a zero scale axis (info: often a deliberate way to hide; hide_render keeps the transform). |
 | `path` | string | — |
 | `result` | any | — |
 | `serializable` | boolean | — |
@@ -5464,7 +5492,7 @@ Deep-inspect one object: world matrix, bounds, mesh stats, properties, drivers a
 
 Run deterministic scene health checks and return structured errors and warnings.
 
-**Description:** Checks for a missing active camera, non-simple or invalid drivers, zero-energy lights, empty meshes, missing image files, invalid render resolution/samples, and zero-scale objects. ok is true when there are no errors; warnings and info notes do not make ok false. Zero scale is reported as severity info (it is a common way to hide an object; hide_render / hide_viewport are the alternative that keeps the transform) and counts only in info_count. Every issue carries severity, a machine-readable code, the offending object/datablock (or null), and a human-readable message.
+**Description:** Checks for a missing active camera, non-simple object drivers, invalid drivers on any datablock (with the reason), dependency cycles (warning), zero-energy lights, empty meshes, missing image files, invalid render resolution/samples, render-visible geometry without a material (info) and zero-scale objects. Drivers, cycles, images, missing materials and zero scale are the same facts python.exec / python.run_file report in their health block. ok is true when there are no errors; warnings and info notes do not make ok false. Zero scale is reported as severity info (it is a common way to hide an object; hide_render / hide_viewport are the alternative that keeps the transform) and counts only in info_count. Every issue carries severity, a machine-readable code, the offending object/datablock (or null), and a human-readable message.
 
 **When to use:** Use before rendering or handing off a scene, and after batch edits, to catch problems that would waste a render. Use scene.inspect to read settings/objects, and scene.object_inspect to investigate one reported object. Validation is read-only, so it is safe to run repeatedly.
 
@@ -5486,10 +5514,10 @@ No parameters.
 | `error_count` | integer (min 0) | — |
 | `info_count` | integer (min 0) | Issues with severity info. |
 | `issues` | array<object> | — |
-| `issues[].code` | string | Machine-readable check code: missing_camera, non_simple_driver, invalid_driver, zero_energy_light, empty_mesh, missing_image, invalid_resolution, invalid_samples, zero_scale. |
+| `issues[].code` | string | Machine-readable check code: missing_camera, non_simple_driver, invalid_driver, dependency_cycle, zero_energy_light, empty_mesh, missing_image, no_material, invalid_resolution, invalid_samples, zero_scale. |
 | `issues[].message` | string | — |
 | `issues[].object` | null | string | Offending object or datablock name; null for scene-level issues. |
-| `issues[].severity` | enum("error" | "warning" | "info") | error makes ok false; warning and info never do. info is a plain fact about the scene (zero_scale) that is often intentional. |
+| `issues[].severity` | enum("error" | "warning" | "info") | error makes ok false; warning and info never do. info is a plain fact about the scene (zero_scale, no_material) that is often intentional. |
 | `ok` | boolean | True when error_count is 0. |
 | `warning_count` | integer (min 0) | — |
 

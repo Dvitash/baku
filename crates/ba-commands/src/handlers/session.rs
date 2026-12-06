@@ -79,6 +79,7 @@ fn handle_reset(ctx: &mut CommandContext<'_>, params: &Value) -> Result<Value, C
     }
     ctx.state.filepath.clear();
     ctx.state.dirty = false;
+    ctx.state.health_baseline = None;
     Ok(json!({
         "objects": 0,
         "engine": "BLENDER_EEVEE",
@@ -99,6 +100,7 @@ fn handle_open(ctx: &mut CommandContext<'_>, params: &Value) -> Result<Value, Co
         .map_err(map_shim_err)?;
     ctx.state.filepath = path.to_string();
     ctx.state.dirty = false;
+    ctx.state.health_baseline = None;
     Ok(json!({"path": path, "objects": objects}))
 }
 

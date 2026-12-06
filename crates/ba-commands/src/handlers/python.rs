@@ -14,6 +14,7 @@
 //! C-extension calls can be cancelled from another thread instead of only between
 //! Python bytecodes.
 
+use super::health;
 use crate::{CommandContext, HandlerRegistry};
 use ba_protocol::{CommandError, ErrorCode};
 use blender_sys::BlenderEngine;
@@ -449,6 +450,10 @@ pub fn handle_exec(ctx: &mut CommandContext<'_>, params: &Value) -> Result<Value
     }
     let script_params = param_object(params, "params")?;
     let timeout_ms = param_timeout(params, DEFAULT_TIMEOUT_MS)?;
+    let with_health = health::wanted(ctx, params)?;
+    if with_health {
+        health::prepare(ctx.engine, ctx.state);
+    }
     let run = run_shim(
         ctx.engine,
         code,
@@ -458,7 +463,11 @@ pub fn handle_exec(ctx: &mut CommandContext<'_>, params: &Value) -> Result<Value
         timeout_ms,
         RunMode::Inline,
     )?;
-    finish(run, timeout_ms, None)
+    let mut out = finish(run, timeout_ms, None)?;
+    if with_health {
+        out["health"] = health::summary(ctx.engine, ctx.state);
+    }
+    Ok(out)
 }
 
 pub fn handle_run_file(
@@ -549,6 +558,10 @@ pub fn handle_run_file(
     // Relative paths resolve against the daemon's working directory; the script sees the
     // absolute path as __file__ / sys.argv[0], like `python script.py`.
     let abs = std::path::absolute(path).unwrap_or_else(|_| Path::new(path).to_path_buf());
+    let with_health = health::wanted(ctx, params)?;
+    if with_health {
+        health::prepare(ctx.engine, ctx.state);
+    }
     let run = run_shim(
         ctx.engine,
         &code,
@@ -561,7 +574,11 @@ pub fn handle_run_file(
             fresh_module_paths: &fresh_module_paths,
         },
     )?;
-    finish(run, timeout_ms, Some(("path", json!(path))))
+    let mut out = finish(run, timeout_ms, Some(("path", json!(path))))?;
+    if with_health {
+        out["health"] = health::summary(ctx.engine, ctx.state);
+    }
+    Ok(out)
 }
 
 pub fn register(reg: &mut HandlerRegistry) {

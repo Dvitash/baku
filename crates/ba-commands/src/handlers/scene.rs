@@ -16,6 +16,7 @@ use ba_protocol::{CommandError, ErrorCode};
 use blender_sys::BlenderEngine;
 use serde_json::{Map, Value, json};
 
+use super::health::health_facts;
 use super::session::map_shim_err;
 
 // ---------------------------------------------------------------------------
@@ -907,26 +908,123 @@ fn validate_facts(engine: &BlenderEngine) -> Result<Value, CommandError> {
             }
         }
     }
-    let mut images = Vec::new();
-    if let Some(arr) = v.get("missing_images").and_then(Value::as_array) {
-        for item in arr {
-            images.push(json!({
-                "name": item.get("name").cloned().unwrap_or(json!("")),
-                "filepath": item.get("filepath").cloned().unwrap_or(json!("")),
-                "exists": false,
-                "packed": false,
-            }));
-        }
-    }
     Ok(json!({
         "camera": inspect.get("camera").cloned().unwrap_or(Value::Null),
         "lights": Value::Object(lights),
         "meshes": Value::Object(meshes),
-        "images": images,
         "resolution": inspect.get("resolution").cloned().unwrap_or(json!([1920, 1080, 100])),
         "samples": v.get("samples").cloned().unwrap_or(json!(16)),
         "engine": v.get("engine").cloned().unwrap_or(json!("BLENDER_EEVEE")),
     }))
+}
+
+fn health_items<'a>(health: &'a Value, key: &str) -> impl Iterator<Item = &'a Value> {
+    health
+        .get(key)
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+}
+
+/// scene.validate issues for the shared health facts (see handlers::health).
+fn push_health_issues(issues: &mut Vec<Value>, health: &Value) {
+    let s = |v: &Value, k: &str| v.get(k).and_then(Value::as_str).unwrap_or("").to_string();
+    for drv in health_items(health, "invalid_drivers") {
+        let (id, path, reason) = (s(drv, "id"), s(drv, "data_path"), s(drv, "reason"));
+        let index = drv.get("index").and_then(Value::as_i64).unwrap_or(0);
+        let variable = drv
+            .get("variable")
+            .and_then(Value::as_str)
+            .map(|v| format!(" (variable '{v}')"))
+            .unwrap_or_default();
+        let expression = match drv.get("expression").and_then(Value::as_str) {
+            // ChannelDriver.expression is char[256]: a full buffer means truncation.
+            Some(e) if e.len() >= 255 => format!(
+                ": {e:?} (expression is at Blender's 255-character limit, so it was probably \
+                 truncated)"
+            ),
+            Some(e) => format!(": {e:?}"),
+            None => String::new(),
+        };
+        push_issue(
+            issues,
+            "error",
+            "invalid_driver",
+            Some(&id),
+            format!("Driver {id}.{path}[{index}] is invalid ({reason}{variable}){expression}"),
+        );
+    }
+    for cycle in health_items(health, "cycles") {
+        let ids: Vec<&str> = cycle
+            .get("ids")
+            .and_then(Value::as_array)
+            .map(|a| a.iter().filter_map(Value::as_str).collect())
+            .unwrap_or_default();
+        let ops: Vec<&str> = cycle
+            .get("operations")
+            .and_then(Value::as_array)
+            .map(|a| a.iter().filter_map(Value::as_str).collect())
+            .unwrap_or_default();
+        push_issue(
+            issues,
+            "warning",
+            "dependency_cycle",
+            ids.first().copied(),
+            format!(
+                "Dependency cycle between {}; Blender ignores '{}' and evaluates the loop in an \
+                 arbitrary order: {}",
+                ids.join(", "),
+                s(cycle, "relation"),
+                ops.join(" -> ")
+            ),
+        );
+    }
+    for image in health_items(health, "missing_images") {
+        let (name, path, reason) = (s(image, "name"), s(image, "filepath"), s(image, "reason"));
+        push_issue(
+            issues,
+            "warning",
+            "missing_image",
+            Some(&name),
+            format!("Image '{name}' points to a missing file ({reason}): {path}"),
+        );
+    }
+    for name in health_items(health, "no_material").filter_map(Value::as_str) {
+        push_issue(
+            issues,
+            "info",
+            "no_material",
+            Some(name),
+            format!(
+                "Object '{name}' is visible in renders but has no material, so it renders with the default material"
+            ),
+        );
+    }
+    for item in health_items(health, "zero_scale") {
+        let name = s(item, "object");
+        let axes: Vec<&str> = ["X", "Y", "Z"]
+            .iter()
+            .enumerate()
+            .filter(|(i, _)| {
+                item.get("scale")
+                    .and_then(|v| v.get(*i))
+                    .and_then(Value::as_f64)
+                    .is_some_and(|x| x.abs() <= 1e-8)
+            })
+            .map(|(_, a)| *a)
+            .collect();
+        push_issue(
+            issues,
+            "info",
+            "zero_scale",
+            Some(&name),
+            format!(
+                "Object '{name}' has zero scale on axis {}. If that is meant to hide it, \
+                 hide_render / hide_viewport hide it without changing its transform",
+                axes.join(",")
+            ),
+        );
+    }
 }
 
 fn push_issue(
@@ -948,7 +1046,8 @@ pub fn handle_validate(
     ctx: &mut CommandContext<'_>,
     _params: &Value,
 ) -> Result<Value, CommandError> {
-    ctx.engine.depsgraph_update().map_err(shim_err)?;
+    // Drivers, cycles, images, zero scale and missing materials: the same facts python runs report.
+    let health = health_facts(ctx.engine, 0)?;
     let digest: Value = serde_json::from_str(
         &ctx.engine.scene_state_digest_json().map_err(shim_err)?,
     )
@@ -1010,28 +1109,6 @@ pub fn handle_validate(
                             ),
                         );
                     }
-                    let valid = drv.get("is_valid").and_then(Value::as_bool).unwrap_or(true);
-                    if !valid {
-                        let expression =
-                            drv.get("expression").and_then(Value::as_str).unwrap_or("");
-                        // ChannelDriver.expression is char[256]: a full buffer means truncation.
-                        let truncated = if expression.len() >= 255 {
-                            " (expression is at Blender's 255-character limit, so it was \
-                             probably truncated)"
-                        } else {
-                            ""
-                        };
-                        push_issue(
-                            &mut issues,
-                            "error",
-                            "invalid_driver",
-                            Some(name),
-                            format!(
-                                "Driver {label} is invalid (Blender failed to evaluate it): \
-                                 {expression:?}{truncated}"
-                            ),
-                        );
-                    }
                 }
             }
 
@@ -1068,49 +1145,10 @@ pub fn handle_validate(
                     );
                 }
             }
-
-            if let Some(scale) = row.get("scale").and_then(as_vec3) {
-                let axes: Vec<&str> = ["X", "Y", "Z"]
-                    .iter()
-                    .enumerate()
-                    .filter(|(i, _)| scale[*i].abs() <= 1e-8)
-                    .map(|(_, a)| *a)
-                    .collect();
-                if !axes.is_empty() {
-                    push_issue(
-                        &mut issues,
-                        "info",
-                        "zero_scale",
-                        Some(name),
-                        format!(
-                            "Object '{name}' has zero scale on axis {}. If that is meant to \
-                             hide it, hide_render / hide_viewport hide it without changing \
-                             its transform",
-                            axes.join(",")
-                        ),
-                    );
-                }
-            }
         }
     }
 
-    if let Some(images) = facts.get("images").and_then(Value::as_array) {
-        for image in images {
-            let exists = image.get("exists").and_then(Value::as_bool).unwrap_or(true);
-            if exists {
-                continue;
-            }
-            let name = image.get("name").and_then(Value::as_str).unwrap_or("");
-            let path = image.get("path").and_then(Value::as_str).unwrap_or("");
-            push_issue(
-                &mut issues,
-                "warning",
-                "missing_image",
-                Some(name),
-                format!("Image '{name}' points to a missing file: {path}"),
-            );
-        }
-    }
+    push_health_issues(&mut issues, &health);
 
     let resolution: Vec<i64> = facts
         .get("resolution")

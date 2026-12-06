@@ -234,6 +234,7 @@ fn config_json_roundtrip_defaults_and_env_overrides() {
         preview_mode: "workbench".into(),
         inline_thumbnail_max_dim: 640,
         gl_shader_cache_size: 0,
+        python_health: false,
     };
     custom.save_to(&path).unwrap();
 
@@ -371,7 +372,7 @@ fn config_json_roundtrip_defaults_and_env_overrides() {
         .unwrap();
     assert_eq!(config.max_workers, 2);
 
-    assert_eq!(ENV_OVERRIDES.len(), 14);
+    assert_eq!(ENV_OVERRIDES.len(), 15);
     assert!(BaConfig::config_path().ends_with("config.json"));
 
     let _ = fs::remove_dir_all(&dir);
