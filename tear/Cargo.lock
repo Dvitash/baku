@@ -127,6 +127,7 @@ dependencies = [
  "ba-supervisor",
  "image",
  "libc",
+ "regex-lite",
  "serde",
  "serde_json",
  "tear-host",
