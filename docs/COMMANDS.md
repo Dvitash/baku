@@ -1107,15 +1107,15 @@ Also accepts the [job options](#job-options) to run as a background job.
 <a id="cmd-camera.fit"></a>
 ### `camera.fit`
 
-Compute the camera distance or focal length that frames given objects at a target fill; writes it only with apply:true. Use camera.project to check a framing without changing anything.
+Compute the camera distance or focal length that frames given objects at a target fill, at one frame or across a frame range; writes it only with apply:true. Use camera.project to check a framing without changing anything.
 
-**Description:** Frames the objects' combined bounding boxes so they span fill of the frame along fill_axis: max (default) = whichever of the width share (group width / frame width) and height share binds, width or height = that share only (fill 0.6 with fill_axis width = 60% of the frame width). Keeps the camera's direction. mode distance (default, perspective only) moves the camera along its own axes: sideways to centre the group in the frame (center=true, default) and along the view axis to reach the fill; center=false only dollies along the current view axis. mode lens keeps the camera where it is and scales the focal length (or ortho_scale for orthographic cameras), which zooms around the principal point and needs the group entirely in front of the camera. Dry run by default: the result reports the framing before and after; apply=true writes the new camera world matrix (distance) or lens/ortho_scale (lens). Animated camera properties are overwritten by their F-curves on the next frame change.
+**Description:** Frames the objects' combined bounding boxes (exact=true: evaluated mesh vertices, as camera.project measures them) so they span fill of the frame along fill_axis: max (default) = whichever of the width share (group width / frame width) and height share binds, width or height = that share only (fill 0.6 with fill_axis width = 60% of the frame width). Keeps the camera's direction. mode distance (default, perspective only) moves the camera along its own axes: sideways to centre the group in the frame (center=true, default) and along the view axis to reach the fill; center=false only dollies along the current view axis. mode lens keeps the camera where it is and scales the focal length (or ortho_scale for orthographic cameras), which zooms around the principal point and needs the group entirely in front of the camera. frame_start/frame_end/frame_step fit one camera to the union of the objects over those frames (each frame through that frame's camera), so the fill applies to the union and every frame lies inside it; per_frame reports each frame's fill, visible share and cropped edges. Without camera the frames' marker camera is used, and a range spanning several marker cameras is refused. Dry run by default: the result reports the framing before and after; apply=true writes the new camera world matrix (distance) or lens/ortho_scale (lens). Animated camera properties are overwritten by their F-curves on the next frame change.
 
 **When to use:** Use to set up or correct a shot around a subject instead of guessing camera values and re-rendering. Use camera.project to check an existing framing, camera.configure to set explicit camera values or aim with look_at, and object.transform to move the camera freely.
 
 **Side effects:** None unless apply=true; then the camera object's world transform (distance) or its camera data's lens/ortho_scale (lens) changes.
 
-**Cost:** Cheap; one scene evaluation.  
+**Cost:** Cheap; one scene evaluation per frame; exact:true in distance mode re-evaluates a few times.  
 **Mutating:** yes  
 **Returns image:** no  
 **Plane:** scene (runs after the jobs queued before it)
@@ -1125,11 +1125,15 @@ Compute the camera distance or focal length that frames given objects at a targe
 | Parameter | Type | Required | Description |
 | --- | --- | --- | --- |
 | `apply` | boolean | no | Write the result to the camera. Default false: report only.; default: false |
-| `camera` | string (len >= 1) | no | Camera object name. Defaults to the scene's active camera. |
+| `camera` | string (len >= 1) | no | Camera object name. Defaults to the camera Blender renders each frame with: the timeline marker's bound camera (as marker.shots resolves it), else the scene's active camera. |
 | `center` | boolean | no | distance mode: also move sideways so the group is centred in the frame. false dollies along the current view axis only.; default: true |
+| `exact` | boolean | no | Measure evaluated mesh vertices instead of bounding boxes (objects without a mesh use their bounds). distance mode re-measures from each candidate position.; default: false |
 | `fill` | number (max 10) | no | Target share of the frame along fill_axis.; default: 0.8 |
 | `fill_axis` | enum("max" | "width" | "height") | no | What fill measures: width share, height share, or the larger of the two.; default: "max" |
 | `frame` | integer | no | Evaluate objects and camera at this frame (default: the current frame). |
+| `frame_end` | integer | no | Last frame of the range (defaults to the scene end when only frame_start is given). |
+| `frame_start` | integer | no | First frame of a range to fit across (defaults to the scene start when only frame_end is given). |
+| `frame_step` | integer (min 1) | no | Step through the range.; default: 1 |
 | `include_children` | boolean | no | Treat each listed object as itself plus its descendants: the group is every member's bounds. Members are those with geometry (descendants hidden from render skipped), so an armature or empty stands for its meshes.; default: false |
 | `mode` | enum("distance" | "lens") | no | distance moves the camera (perspective only); lens changes the focal length, or ortho_scale for orthographic cameras.; default: "distance" |
 | `objects` | array<string (len >= 1)> | yes | Objects to frame (their world bounding boxes together). |
@@ -1161,8 +1165,15 @@ Also accepts the [job options](#job-options) to run as a background job.
 | `converged` | boolean | The distance solve reached the target fill (and centring); always true for lens. |
 | `fill_axis` | enum("max" | "width" | "height") | — |
 | `fill_target` | number | — |
-| `frame` | integer | — |
+| `frame` | integer | First evaluated frame. |
+| `frame_count` | integer | — |
 | `mode` | enum("distance" | "lens") | — |
+| `per_frame` | array<object> | Present for several frames: the framing after the fit at each frame. |
+| `per_frame[].cropped` | array<enum("left" | "right" | "bottom" | "top")> | Frame edges cutting the group. |
+| `per_frame[].fill` | null | number | Share of the frame along fill_axis. |
+| `per_frame[].frame` | integer | — |
+| `per_frame[].visible_fraction` | number | Share of the group inside the frame (1 = fully in frame). |
+| `source` | enum("bounds" | "mesh") | What was measured: bounding-box corners, or evaluated mesh vertices (exact). |
 
 #### Examples
 
@@ -1191,12 +1202,29 @@ Also accepts the [job options](#job-options) to run as a background job.
 }
 ```
 
+**Example 3:** (One position from which the ball's mesh spans 40% of the frame height over its first and last frame together.)
+
+```json
+{
+  "camera": "CamA",
+  "exact": true,
+  "fill": 0.4,
+  "fill_axis": "height",
+  "frame_end": 48,
+  "frame_start": 1,
+  "frame_step": 47,
+  "objects": [
+    "Ball"
+  ]
+}
+```
+
 <a id="cmd-camera.project"></a>
 ### `camera.project`
 
 Report where given objects land in a camera's frame (screen bounds, coverage, cropping, behind the camera) at one frame or across a range, without rendering. Use camera.visible to list everything in shot.
 
-**Description:** Projects objects through a camera using Blender's view plane (resolution and pixel aspect, sensor fit, lens shift, perspective or orthographic) and reports per object the frame-space and pixel bounds, the share of its projected extent inside the frame, the share of the frame it covers, which frame edges crop it, its distance and depth, and whether it is behind the camera or crosses the clip range. Frame coordinates follow bpy_extras.object_utils.world_to_camera_view (0..1, bottom-left origin); pixels use the image's top-left origin. By default the eight world bounding-box corners are projected (parts behind the camera are clipped at the near plane); exact=true projects every evaluated mesh vertex, plus where mesh edges cross the near plane. frame evaluates one frame; include_children=true projects each listed object together with its descendants as one unit (the evaluated geometry of the object and every descendant with geometry, so an armature reads as the meshes it deforms rather than its bones), reported under the listed name with source hierarchy_bounds or hierarchy_exact and included_count. frame_start/frame_end/frame_step evaluate a range and return one min/max summary row per object, plus per-frame rows with per_frame=true. Geometry is evaluated with viewport settings; occlusion is not considered.
+**Description:** Projects objects through a camera using Blender's view plane (resolution and pixel aspect, sensor fit, lens shift, perspective or orthographic) and reports per object the frame-space and pixel bounds, the share of its projected extent inside the frame, the share of the frame it covers, which frame edges crop it, its distance and depth, and whether it is behind the camera or crosses the clip range. Frame coordinates follow bpy_extras.object_utils.world_to_camera_view (0..1, bottom-left origin); pixels use the image's top-left origin. By default the eight world bounding-box corners are projected (parts behind the camera are clipped at the near plane); exact=true projects every evaluated mesh vertex, plus where mesh edges cross the near plane. frame evaluates one frame; include_children=true projects each listed object together with its descendants as one unit (the evaluated geometry of the object and every descendant with geometry, so an armature reads as the meshes it deforms rather than its bones), reported under the listed name with source hierarchy_bounds or hierarchy_exact and included_count. frame_start/frame_end/frame_step evaluate a range and return one min/max summary row per object, plus per-frame rows with per_frame=true. Without camera, each frame goes through the camera Blender renders it with, so ranges follow marker camera switches (cameras lists them). Geometry is evaluated with viewport settings; occlusion is not considered.
 
 **When to use:** Use to check framing without rendering: is the subject in shot, cropped, too small, or behind the camera across a shot. Use camera.visible to list what a camera sees, camera.fit to compute a framing, and scene.object_inspect for raw world bounds.
 
@@ -1211,7 +1239,7 @@ Report where given objects land in a camera's frame (screen bounds, coverage, cr
 
 | Parameter | Type | Required | Description |
 | --- | --- | --- | --- |
-| `camera` | string (len >= 1) | no | Camera object name. Defaults to the scene's active camera. |
+| `camera` | string (len >= 1) | no | Camera object name. Defaults to the camera Blender renders each frame with: the timeline marker's bound camera (as marker.shots resolves it), else the scene's active camera. |
 | `exact` | boolean | no | Project every evaluated mesh vertex instead of the eight world bounding-box corners. Tighter for rotated or irregular meshes; costs a pass over the vertices. Objects without a mesh fall back to their bounds.; default: false |
 | `frame` | integer | no | Evaluate at this frame (default: the current frame). |
 | `frame_end` | integer | no | Last frame of a range (defaults to the scene end when only frame_start is given). |
@@ -1227,7 +1255,11 @@ Also accepts the [job options](#job-options) to run as a background job.
 
 | Field | Type | Description |
 | --- | --- | --- |
-| `camera` | string | — |
+| `camera` | string | Camera projected through (the first frame's when markers switch cameras). |
+| `cameras` | array<object> | Present when timeline markers switch cameras inside the range: consecutive evaluated frames per camera. |
+| `cameras[].camera` | string | — |
+| `cameras[].frame_end` | integer | — |
+| `cameras[].frame_start` | integer | — |
 | `frame_count` | integer | — |
 | `frame_end` | integer | — |
 | `frame_start` | integer | — |
@@ -1249,6 +1281,7 @@ Also accepts the [job options](#job-options) to run as a background job.
 | `objects[].type` | string | — |
 | `objects[].visible_fraction` | null | number | object | Share of the object's projected extent that lies inside the frame (1 = fully in frame, 0 = out or behind). For an object crossing a perspective camera's near plane (clipped has near) the share is taken over view angles, since its projected extent grows without bound near the camera. |
 | `per_frame` | array<object> | Present with per_frame=true. |
+| `per_frame[].camera` | string | — |
 | `per_frame[].frame` | integer | — |
 | `per_frame[].objects` | array<object> | — |
 | `resolution` | array<integer> (items >= 2, items <= 2) | Render size in pixels [width, height] (resolution times percentage). |
@@ -1311,7 +1344,7 @@ List the renderable objects inside a camera's frame, largest coverage first. Use
 
 | Parameter | Type | Required | Description |
 | --- | --- | --- | --- |
-| `camera` | string (len >= 1) | no | Camera object name. Defaults to the scene's active camera. |
+| `camera` | string (len >= 1) | no | Camera object name. Defaults to the camera Blender renders each frame with: the timeline marker's bound camera (as marker.shots resolves it), else the scene's active camera. |
 | `exact` | boolean | no | Project every evaluated mesh vertex instead of the eight world bounding-box corners. Tighter for rotated or irregular meshes; costs a pass over the vertices. Objects without a mesh fall back to their bounds.; default: false |
 | `frame` | integer | no | Evaluate at this frame (default: the current frame). |
 | `limit` | integer (min 0) | no | Return at most this many rows (visible_count still counts all). |
@@ -4584,7 +4617,7 @@ Also accepts the [job options](#job-options) to run as a background job.
 
 Move an object straight down until it rests on the surface below (optionally only the given surface objects). Use scene.raycast to only query a surface and object.transform for explicit moves.
 
-**Description:** Casts five rays straight down (world -Z) from just above the object's lowest world bounding-box point (bottom-face centre and corners) against evaluated meshes, excluding the object and its children, and moves the object down (or up, with a negative distance from offset) by the nearest hit distance so its bounding box touches the highest surface under its footprint. offset leaves a gap. align_to_normal=true additionally rotates the object so its local +Z follows the hit surface normal, pivoting on the contact point (off by default). objects/exclude restrict which surfaces count. When nothing is below, the object is not moved and moved=false is returned. The move is written as a world matrix, so parented objects keep their parent.
+**Description:** Casts five rays straight down (world -Z) from just above the object's lowest world bounding-box point (bottom-face centre and corners) against evaluated meshes, excluding the object and its children, and moves the object down (or up, with a negative distance from offset) by the nearest hit distance so its bounding box touches the highest surface under its footprint. offset leaves a gap. align_to_normal=true additionally rotates the object so its local +Z follows the hit surface normal, pivoting on the contact point (off by default). objects/exclude restrict which surfaces count. When nothing is below, or the object already rests there, it is not moved and moved=false is returned with the reason. The move is written as a world matrix, so parented objects keep their parent.
 
 **When to use:** Use to place props on floors, tables or terrain without computing heights. Use scene.raycast to only query a surface, and object.transform for explicit moves.
 

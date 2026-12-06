@@ -9977,10 +9977,10 @@ index 00000000..ebf49ca7
 +}  // extern "C"
 diff --git a/source/creator/ba_shim_spatial.cc b/source/creator/ba_shim_spatial.cc
 new file mode 100644
-index 00000000..533a7dc8
+index 00000000..bbbdf0f6
 --- /dev/null
 +++ b/source/creator/ba_shim_spatial.cc
-@@ -0,0 +1,622 @@
+@@ -0,0 +1,632 @@
 +/* SPDX-FileCopyrightText: 2026 blender-agent contributors
 + * SPDX-License-Identifier: GPL-3.0-or-later
 + *
@@ -10374,6 +10374,14 @@ index 00000000..533a7dc8
 +      for (const auto &e : fa->elements()) frames.push_back(int(num(e.get(), scene->r.cfra)));
 +    }
 +    if (frames.empty()) frames.push_back(scene->r.cfra);
++    /* camera_offset: measure from the camera moved by this world translation (camera.fit). */
++    float3 cam_offset(0.0f);
++    if (const ArrayValue *oa = get_array(d, "camera_offset")) {
++      int i = 0;
++      for (const auto &e : oa->elements()) {
++        if (i < 3) cam_offset[i++] = float(num(e.get(), 0.0));
++      }
++    }
 +
 +    std::vector<Object *> scope_objects(objects.begin(), objects.end());
 +    if (cam_ob) scope_objects.push_back(cam_ob);
@@ -10405,8 +10413,10 @@ index 00000000..533a7dc8
 +      if (cam_ob && cam_ob->type == OB_CAMERA) {
 +        const Object *cev = DEG_get_evaluated(dg, cam_ob);
 +        const Camera *cam = reinterpret_cast<const Camera *>(cev->data);
++        float4x4 cam_world = cev->object_to_world();
++        cam_world.location() += cam_offset;
 +        auto cd = fd->append_dict("camera");
-+        append_matrix(*cd, "matrix_world", cev->object_to_world());
++        append_matrix(*cd, "matrix_world", cam_world);
 +        cd->append_str("type", camera_type_name(cam->type));
 +        cd->append_double("lens", cam->lens);
 +        cd->append_double("ortho_scale", cam->ortho_scale);
@@ -10417,7 +10427,7 @@ index 00000000..533a7dc8
 +        cd->append_double("shift_y", cam->shifty);
 +        cd->append_double("clip_start", cam->clip_start);
 +        cd->append_double("clip_end", cam->clip_end);
-+        view = math::invert(math::normalize(cev->object_to_world()));
++        view = math::invert(math::normalize(cam_world));
 +        perspective = cam->type != CAM_ORTHO;
 +        near = cam->clip_start;
 +      }

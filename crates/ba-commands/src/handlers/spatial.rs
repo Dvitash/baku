@@ -8,6 +8,7 @@
 //! `bpy_extras.object_utils.world_to_camera_view`, maps the frame to 0..1 with (0, 0) at the
 //! bottom-left. Framing, overlap and placement logic is Rust.
 
+use crate::shots;
 use crate::{CommandContext, HandlerRegistry};
 use ba_protocol::{CommandError, ErrorCode};
 use blender_sys::BlenderEngine;
@@ -347,6 +348,8 @@ impl Obj {
 
 struct Frame {
     frame: i64,
+    /// Name of the camera object the frame was projected through.
+    camera_name: Option<String>,
     camera: Option<Camera>,
     objects: Vec<Obj>,
 }
@@ -499,6 +502,7 @@ fn gather(engine: &BlenderEngine, payload: Value) -> Result<Gathered, CommandErr
     let pct = v.get("res_pct").and_then(Value::as_i64).unwrap_or(100);
     let aspect_x = res_x * num(&v, "pixel_aspect_x");
     let aspect_y = res_y * num(&v, "pixel_aspect_y");
+    let camera = v.get("camera").and_then(Value::as_str).map(str::to_string);
     let frames = v
         .get("frames")
         .and_then(Value::as_array)
@@ -506,6 +510,7 @@ fn gather(engine: &BlenderEngine, payload: Value) -> Result<Gathered, CommandErr
         .flatten()
         .map(|fr| Frame {
             frame: fr.get("frame").and_then(Value::as_i64).unwrap_or(0),
+            camera_name: camera.clone(),
             camera: fr
                 .get("camera")
                 .filter(|c| c.is_object())
@@ -520,11 +525,76 @@ fn gather(engine: &BlenderEngine, payload: Value) -> Result<Gathered, CommandErr
         })
         .collect();
     Ok(Gathered {
-        camera: v.get("camera").and_then(Value::as_str).map(str::to_string),
+        camera,
         width: res_x as i64 * pct / 100,
         height: res_y as i64 * pct / 100,
         frames,
     })
+}
+
+fn current_frame(engine: &BlenderEngine) -> Vec<i64> {
+    shots::rna_value(engine, "scene.frame_current")
+        .and_then(|v| v.as_i64())
+        .into_iter()
+        .collect()
+}
+
+/// Without 'camera', the camera Blender renders each of `frames` with when timeline markers
+/// bind cameras (the marker.shots rule), as (camera, frames) groups in first-use order. None
+/// when 'camera' is passed or no marker binds a camera (the scene camera is used).
+fn marker_cameras(
+    engine: &BlenderEngine,
+    params: &Value,
+    frames: &[i64],
+) -> Option<Vec<(String, Vec<i64>)>> {
+    if params.get("camera").is_some() {
+        return None;
+    }
+    let (lo, hi) = (*frames.iter().min()?, *frames.iter().max()?);
+    let (shots, _) = shots::scene_shots(engine, lo as i32, hi as i32);
+    let mut groups: Vec<(String, Vec<i64>)> = Vec::new();
+    for &f in frames {
+        let shot = shots
+            .iter()
+            .find(|s| (i64::from(s.start)..=i64::from(s.end)).contains(&f))?;
+        match groups.iter_mut().find(|(c, _)| *c == shot.camera) {
+            Some((_, fs)) => fs.push(f),
+            None => groups.push((shot.camera.clone(), vec![f])),
+        }
+    }
+    Some(groups)
+}
+
+/// gather() at `frames` (None: the current frame), one call per camera when markers switch
+/// cameras over them (see marker_cameras); frames come back in order.
+fn gather_frames(
+    engine: &BlenderEngine,
+    params: &Value,
+    mut payload: Map<String, Value>,
+    frames: Option<Vec<i64>>,
+) -> Result<Gathered, CommandError> {
+    let list = frames.clone().unwrap_or_else(|| current_frame(engine));
+    let Some(groups) = marker_cameras(engine, params, &list) else {
+        if let Some(f) = frames {
+            payload.insert("frames".into(), json!(f));
+        }
+        return gather(engine, Value::Object(payload));
+    };
+    let mut out: Option<Gathered> = None;
+    for (camera, fs) in groups {
+        let mut p = payload.clone();
+        p.insert("camera".into(), json!(camera));
+        p.insert("frames".into(), json!(fs));
+        let g = gather(engine, Value::Object(p))?;
+        match &mut out {
+            Some(o) => o.frames.extend(g.frames),
+            None => out = Some(g),
+        }
+    }
+    let mut g = out.ok_or_else(|| validation("no frames to evaluate"))?;
+    g.frames.sort_by_key(|f| f.frame);
+    g.camera = g.frames.first().and_then(|f| f.camera_name.clone());
+    Ok(g)
 }
 
 // ---------------------------------------------------------------------------
@@ -1104,9 +1174,6 @@ fn camera_payload(params: &Value) -> Map<String, Value> {
         payload.insert("camera".into(), json!(c));
     }
     payload.insert("exact".into(), json!(bool_param(params, "exact")));
-    if let Some(frame) = params.get("frame").and_then(Value::as_i64) {
-        payload.insert("frames".into(), json!([frame]));
-    }
     payload
 }
 
@@ -1132,10 +1199,8 @@ pub fn handle_project(ctx: &mut CommandContext<'_>, params: &Value) -> Result<Va
     } else if let Some(objects) = &listed {
         payload.insert("objects".into(), json!(objects));
     }
-    if let Some(frames) = frames_param(ctx.engine, params)? {
-        payload.insert("frames".into(), json!(frames));
-    }
-    let g = gather(ctx.engine, Value::Object(payload))?;
+    let frames = frames_param(ctx.engine, params)?;
+    let g = gather_frames(ctx.engine, params, payload, frames)?;
     let camera = g.camera.clone().unwrap_or_default();
     let exact = bool_param(params, "exact");
     let per_frame = bool_param(params, "per_frame");
@@ -1143,8 +1208,15 @@ pub fn handle_project(ctx: &mut CommandContext<'_>, params: &Value) -> Result<Va
     let mut summaries: Vec<(String, Summary)> = Vec::new();
     let mut objects = Vec::new();
     let mut frame_rows = Vec::new();
+    // Consecutive frames through the same camera: (camera, first, last).
+    let mut cameras: Vec<(String, i64, i64)> = Vec::new();
     for frame in &g.frames {
-        let cam = frame_camera(frame, &camera)?;
+        let name = frame.camera_name.clone().unwrap_or_default();
+        match cameras.last_mut() {
+            Some((c, _, last)) if *c == name => *last = frame.frame,
+            _ => cameras.push((name.clone(), frame.frame, frame.frame)),
+        }
+        let cam = frame_camera(frame, &name)?;
         let projected: Vec<Row> = if groups.is_empty() {
             frame
                 .objects
@@ -1177,7 +1249,7 @@ pub fn handle_project(ctx: &mut CommandContext<'_>, params: &Value) -> Result<Va
             }
         }
         if per_frame {
-            frame_rows.push(json!({"frame": frame.frame, "objects": rows.clone()}));
+            frame_rows.push(json!({"frame": frame.frame, "camera": name, "objects": rows.clone()}));
         }
         if !range {
             objects = rows;
@@ -1197,6 +1269,12 @@ pub fn handle_project(ctx: &mut CommandContext<'_>, params: &Value) -> Result<Va
         "frame_count": g.frames.len(),
         "objects": objects,
     });
+    if cameras.len() > 1 {
+        out["cameras"] = cameras
+            .iter()
+            .map(|(c, a, b)| json!({"camera": c, "frame_start": a, "frame_end": b}))
+            .collect();
+    }
     if per_frame {
         out["per_frame"] = Value::Array(frame_rows);
     }
@@ -1208,7 +1286,8 @@ pub fn handle_project(ctx: &mut CommandContext<'_>, params: &Value) -> Result<Va
 // ---------------------------------------------------------------------------
 
 pub fn handle_visible(ctx: &mut CommandContext<'_>, params: &Value) -> Result<Value, CommandError> {
-    let g = gather(ctx.engine, Value::Object(camera_payload(params)))?;
+    let frames = frames_param(ctx.engine, params)?;
+    let g = gather_frames(ctx.engine, params, camera_payload(params), frames)?;
     let camera = g.camera.clone().unwrap_or_default();
     let frame = &g.frames[0];
     let cam = frame_camera(frame, &camera)?;
@@ -1296,6 +1375,44 @@ fn fit_state(cam: &Camera, p: &Projection, axis: FillAxis) -> Value {
     })
 }
 
+/// One object's projection: evaluated vertices when gathered (exact) and `exact`, otherwise
+/// its world bounding-box corners.
+fn object_projection(cam: &Camera, obj: &Obj, exact: bool) -> Projection {
+    if exact {
+        return project_object(cam, obj).proj;
+    }
+    let corners = obj.corners();
+    let edges = if corners.len() == 8 {
+        box_edges()
+    } else {
+        Vec::new()
+    };
+    project_points(cam, &corners, &edges)
+}
+
+/// The group's projection at every frame, through that frame's camera moved by `offset` and
+/// zoomed by `k`, and the union over the frames.
+fn fit_measure(frames: &[Frame], offset: V3, k: f64, exact: bool) -> (Projection, Vec<Projection>) {
+    let mut per_frame = Vec::new();
+    let mut first = None;
+    for f in frames {
+        let Some(cam) = &f.camera else { continue };
+        let cam = cam.moved_to(add(cam.location(), offset)).zoomed(k);
+        let parts: Vec<Projection> = f
+            .objects
+            .iter()
+            .map(|o| object_projection(&cam, o, exact))
+            .collect();
+        per_frame.push(Projection::union(&cam, &parts));
+        first.get_or_insert(cam);
+    }
+    let union = match &first {
+        Some(cam) => Projection::union(cam, &per_frame),
+        None => Projection::behind_camera(),
+    };
+    (union, per_frame)
+}
+
 pub fn handle_fit(ctx: &mut CommandContext<'_>, params: &Value) -> Result<Value, CommandError> {
     let mut objects = str_list(params, "objects").unwrap_or_default();
     if objects.is_empty() {
@@ -1315,27 +1432,44 @@ pub fn handle_fit(ctx: &mut CommandContext<'_>, params: &Value) -> Result<Value,
         .unwrap_or(true);
     let apply = bool_param(params, "apply");
     let mut payload = camera_payload(params);
-    payload.insert("exact".into(), json!(false));
     payload.insert("objects".into(), json!(objects));
-    let g = gather(ctx.engine, Value::Object(payload))?;
-    let camera = g.camera.clone().unwrap_or_default();
-    let frame = &g.frames[0];
-    let cam = frame_camera(frame, &camera)?;
-
-    // One point cloud for the group; box edges are offset per object for near-plane clipping.
-    let mut points = Vec::new();
-    let mut edges = Vec::new();
-    for obj in &frame.objects {
-        let base = points.len();
-        let corners = obj.corners();
-        if corners.len() == 8 {
-            edges.extend(box_edges().into_iter().map(|(a, b)| (a + base, b + base)));
+    let frames = frames_param(ctx.engine, params)?;
+    // One camera for every frame: 'camera', or the one Blender renders the frames with.
+    let list = frames.clone().unwrap_or_else(|| current_frame(ctx.engine));
+    if let Some(groups) = marker_cameras(ctx.engine, params, &list) {
+        if groups.len() > 1 {
+            let used: Vec<String> = groups
+                .iter()
+                .map(|(c, fs)| format!("{c} at frames {}-{}", fs[0], fs[fs.len() - 1]))
+                .collect();
+            return Err(validation(format!(
+                "Timeline markers switch cameras over these frames ({}); camera.fit frames one camera",
+                used.join(", ")
+            ))
+            .with_hint("Pass 'camera', or fit each shot's frames separately (marker.shots lists the shots)."));
         }
-        points.extend(corners);
+        payload.insert("camera".into(), json!(groups[0].0));
     }
-    let before = project_points(cam, &points, &edges);
+    if let Some(f) = &frames {
+        payload.insert("frames".into(), json!(f));
+    }
+    let g = gather(ctx.engine, Value::Object(payload.clone()))?;
+    let camera = g.camera.clone().unwrap_or_default();
+    let mut cam = None;
+    for frame in &g.frames {
+        let c = frame_camera(frame, &camera)?;
+        cam.get_or_insert_with(|| c.clone());
+    }
+    let cam = cam.ok_or_else(|| validation("no frames to evaluate"))?;
+    let exact = bool_param(params, "exact")
+        && g.frames
+            .iter()
+            .any(|f| f.objects.iter().any(|o| o.exact.is_some()));
+    let (before, _) = fit_measure(&g.frames, [0.0; 3], 1.0, exact);
 
-    let (fitted, converged) = if lens_mode {
+    let (fitted, converged, after, per_frame) = if lens_mode {
+        // A zoom scales every frame's extent about the principal point, so one factor fits
+        // the union exactly (exact silhouettes too: they are measured as view ratios).
         let current = before
             .bounds
             .map(|b| axis.extent(b))
@@ -1347,7 +1481,9 @@ pub fn handle_fit(ctx: &mut CommandContext<'_>, params: &Value) -> Result<Value,
             )
             .with_hint("Use mode \"distance\" (moves the camera along its view axis) or aim the camera at the objects first."));
         };
-        (cam.zoomed(fill / current), true)
+        let k = fill / current;
+        let (after, per_frame) = fit_measure(&g.frames, [0.0; 3], k, exact);
+        (cam.zoomed(k), true, after, per_frame)
     } else {
         if !cam.perspective() {
             return Err(CommandError::new(
@@ -1356,9 +1492,37 @@ pub fn handle_fit(ctx: &mut CommandContext<'_>, params: &Value) -> Result<Value,
             )
             .with_hint("Use mode \"lens\", which sets ortho_scale for orthographic cameras."));
         }
-        fit_distance(cam, &points, &edges, fill, axis, center)
+        let corners: Vec<V3> = g
+            .frames
+            .iter()
+            .flat_map(|f| f.objects.iter().flat_map(Obj::corners))
+            .collect();
+        let origin = cam.location();
+        let start = fit_start(&cam, &corners, fill, center);
+        let (mut loc, mut converged) =
+            fit_distance(&cam, start, &corners, fill, axis, center, 200, 1e-7, |l| {
+                Ok(fit_measure(&g.frames, sub(l, origin), 1.0, false).0)
+            })?;
+        if exact {
+            // Silhouette extents change with the camera position: refine from the bounds
+            // solution, re-measuring the vertices from each candidate position.
+            let regather = |l: V3| {
+                let mut p = payload.clone();
+                p.insert("camera".into(), json!(camera));
+                p.insert("camera_offset".into(), json!(sub(l, origin)));
+                gather(ctx.engine, Value::Object(p))
+            };
+            (loc, converged) =
+                fit_distance(&cam, loc, &corners, fill, axis, center, 12, 1e-5, |l| {
+                    Ok(fit_measure(&regather(l)?.frames, [0.0; 3], 1.0, true).0)
+                })?;
+            let (after, per_frame) = fit_measure(&regather(loc)?.frames, [0.0; 3], 1.0, true);
+            (cam.moved_to(loc), converged, after, per_frame)
+        } else {
+            let (after, per_frame) = fit_measure(&g.frames, sub(loc, origin), 1.0, false);
+            (cam.moved_to(loc), converged, after, per_frame)
+        }
     };
-    let after = project_points(&fitted, &points, &edges);
 
     if apply {
         let key = rna_key(&camera);
@@ -1381,31 +1545,67 @@ pub fn handle_fit(ctx: &mut CommandContext<'_>, params: &Value) -> Result<Value,
         }
         ctx.engine.depsgraph_update().map_err(shim_err)?;
     }
-    Ok(json!({
+    let mut out = json!({
         "camera": camera,
         "mode": if lens_mode { "lens" } else { "distance" },
-        "frame": frame.frame,
+        "frame": g.frames[0].frame,
+        "frame_count": g.frames.len(),
+        "source": if exact { "mesh" } else { "bounds" },
         "fill_target": r5(fill),
         "fill_axis": axis.name(),
         "applied": apply,
         "converged": converged,
-        "before": fit_state(cam, &before, axis),
+        "before": fit_state(&cam, &before, axis),
         "after": fit_state(&fitted, &after, axis),
-    }))
+    });
+    if g.frames.len() > 1 {
+        out["per_frame"] = g
+            .frames
+            .iter()
+            .zip(&per_frame)
+            .map(|(f, p)| {
+                json!({
+                    "frame": f.frame,
+                    "fill": p.bounds.map(|b| r5(axis.extent(b))),
+                    "visible_fraction": r5(p.visible_fraction()),
+                    "cropped": p.cropped(),
+                })
+            })
+            .collect();
+    }
+    Ok(out)
 }
 
-/// Move a perspective camera along its own axes (direction unchanged) until the group's
-/// projected bounds span `fill` of the frame along `axis`, centred when `center`.
-/// Fixed-point iteration on the depth of the group centre; each step projects every corner.
+/// Where the distance solve starts: on the view axis through the group centre, far enough to
+/// see all of it (`center`), or at the camera.
+fn fit_start(cam: &Camera, corners: &[V3], fill: f64, center: bool) -> V3 {
+    if !center {
+        return cam.location();
+    }
+    let (lo, hi) = aabb_of(corners);
+    let radius = (length(sub(hi, lo)) * 0.5).max(1e-6);
+    let [x0, x1, y0, y1] = cam.plane;
+    let d0 = radius / (fill * 0.5 * (x1 - x0).min(y1 - y0)).max(EPS) + radius + cam.clip_start;
+    sub(scale(add(lo, hi), 0.5), scale(cam.forward(), d0))
+}
+
+/// Move a perspective camera along its own axes (direction unchanged) from `start` until
+/// `measure` (the group's projection with the camera at a location) spans `fill` of the frame
+/// along `axis`, centred when `center`, within `tol`. Fixed-point iteration on the depth of
+/// the centre of `corners` (the group's world bounds).
+#[allow(clippy::too_many_arguments)]
 fn fit_distance(
     cam: &Camera,
-    points: &[V3],
-    edges: &[(usize, usize)],
+    start: V3,
+    corners: &[V3],
     fill: f64,
     axis: FillAxis,
     center: bool,
-) -> (Camera, bool) {
-    let (lo, hi) = aabb_of(points);
+    iterations: usize,
+    tol: f64,
+    mut measure: impl FnMut(V3) -> Result<Projection, CommandError>,
+) -> Result<(V3, bool), CommandError> {
+    let (lo, hi) = aabb_of(corners);
     let c = scale(add(lo, hi), 0.5);
     let radius = (length(sub(hi, lo)) * 0.5).max(1e-6);
     let forward = cam.forward();
@@ -1413,24 +1613,18 @@ fn fit_distance(
     let up = normalize(column(&cam.matrix, 1));
     let [x0, x1, y0, y1] = cam.plane;
     let (pw, ph) = (x1 - x0, y1 - y0);
-    let mut loc = if center {
-        // Start on the view axis through the group centre, far enough to see all of it.
-        let d0 = radius / (fill * 0.5 * pw.min(ph)).max(EPS) + radius + cam.clip_start;
-        sub(c, scale(forward, d0))
-    } else {
-        cam.location()
-    };
+    let mut loc = start;
     let min_depth = cam.clip_start + radius * 1e-3;
-    for _ in 0..200 {
-        let p = project_points(&cam.moved_to(loc), points, edges);
+    for _ in 0..iterations {
+        let p = measure(loc)?;
         let Some([u0, v0, u1, v1]) = p.bounds.filter(|_| !p.near_clipped) else {
             loc = sub(loc, scale(forward, radius));
             continue;
         };
         let e = axis.extent([u0, v0, u1, v1]);
         let (du, dv) = ((u0 + u1) * 0.5 - 0.5, (v0 + v1) * 0.5 - 0.5);
-        if (e - fill).abs() < 1e-7 && (!center || (du.abs() < 1e-7 && dv.abs() < 1e-7)) {
-            return (cam.moved_to(loc), true);
+        if (e - fill).abs() < tol && (!center || (du.abs() < tol && dv.abs() < tol)) {
+            return Ok((loc, true));
         }
         let depth = dot(sub(c, loc), forward).max(min_depth);
         if center {
@@ -1442,7 +1636,7 @@ fn fit_distance(
         let target = (depth * e / fill).max(min_depth);
         loc = add(loc, scale(forward, depth - target));
     }
-    (cam.moved_to(loc), false)
+    Ok((loc, false))
 }
 
 // ---------------------------------------------------------------------------
@@ -1579,6 +1773,21 @@ pub fn handle_drop(ctx: &mut CommandContext<'_>, params: &Value) -> Result<Value
             ),
         );
         aligned = true;
+    }
+    // Already resting (and already aligned): nothing to write.
+    let tol = 1e-5 * (1.0 + length(before) + length(sub(hi, lo)));
+    let unchanged = (0..4).all(|r| (0..4).all(|c| (world[r][c] - obj.matrix[r][c]).abs() <= tol));
+    if unchanged {
+        return Ok(json!({
+            "name": name,
+            "moved": false,
+            "reason": "already resting on the surface below",
+            "hit": hit_json(best),
+            "delta": [0.0, 0.0, 0.0],
+            "location_before": round_vec3(before),
+            "location_after": round_vec3(before),
+            "aligned": aligned,
+        }));
     }
     ctx.engine
         .rna_set_f32_array(
@@ -1890,17 +2099,108 @@ mod tests {
         assert!((after.fill().unwrap() - 0.5).abs() < 1e-9);
     }
 
+    /// The distance solve on one box's corners through one camera.
+    fn fit_bounds(
+        cam: &Camera,
+        pts: &[V3],
+        fill: f64,
+        axis: FillAxis,
+        center: bool,
+    ) -> (Camera, bool) {
+        let start = fit_start(cam, pts, fill, center);
+        let (loc, converged) = fit_distance(cam, start, pts, fill, axis, center, 200, 1e-7, |l| {
+            Ok(project_points(&cam.moved_to(l), pts, &box_edges()))
+        })
+        .unwrap();
+        (cam.moved_to(loc), converged)
+    }
+
+    fn frame_of(frame: i64, cam: &Camera, lo: V3, hi: V3) -> Frame {
+        Frame {
+            frame,
+            camera_name: Some("Camera".into()),
+            camera: Some(cam.clone()),
+            objects: vec![Obj {
+                name: "Ball".into(),
+                kind: "MESH".into(),
+                matrix: identity4(),
+                bbox: Some((lo, hi)),
+                exact: None,
+            }],
+        }
+    }
+
+    #[test]
+    fn fit_over_frames_frames_the_union() {
+        // A ball moving sideways between two frames: one camera position frames both, the
+        // union spans the fill and each frame is fully in frame.
+        let cam = persp_camera(50.0, (1920.0, 1080.0), "AUTO", (0.0, 0.0));
+        let frames = [
+            frame_of(1, &cam, [-4.0, -0.5, -20.5], [-3.0, 0.5, -19.5]),
+            frame_of(48, &cam, [3.0, -0.5, -20.5], [4.0, 0.5, -19.5]),
+        ];
+        let corners: Vec<V3> = frames
+            .iter()
+            .flat_map(|f| f.objects.iter().flat_map(Obj::corners))
+            .collect();
+        let start = fit_start(&cam, &corners, 0.7, true);
+        let (loc, converged) = fit_distance(
+            &cam,
+            start,
+            &corners,
+            0.7,
+            FillAxis::Width,
+            true,
+            200,
+            1e-7,
+            |l| Ok(fit_measure(&frames, sub(l, cam.location()), 1.0, false).0),
+        )
+        .unwrap();
+        assert!(converged);
+        let (union, per_frame) = fit_measure(&frames, sub(loc, cam.location()), 1.0, false);
+        let [u0, _, u1, _] = union.bounds.unwrap();
+        assert!((u1 - u0 - 0.7).abs() < 1e-6 && ((u0 + u1) * 0.5 - 0.5).abs() < 1e-6);
+        assert_eq!(per_frame.len(), 2);
+        for p in &per_frame {
+            assert!((p.visible_fraction() - 1.0).abs() < 1e-12 && p.cropped().is_empty());
+        }
+        // Lens mode: one zoom factor scales the union to the target.
+        let (before, _) = fit_measure(&frames, [0.0; 3], 1.0, false);
+        let k = 0.5 / FillAxis::Max.extent(before.bounds.unwrap());
+        let (after, _) = fit_measure(&frames, [0.0; 3], k, false);
+        assert!((FillAxis::Max.extent(after.bounds.unwrap()) - 0.5).abs() < 1e-9);
+    }
+
+    #[test]
+    fn fit_measures_exact_extents_when_asked() {
+        // A unit cube's bounds versus a smaller measured silhouette inside them.
+        let cam = persp_camera(50.0, (1000.0, 1000.0), "AUTO", (0.0, 0.0));
+        let mut frame = frame_of(1, &cam, [-0.5, -0.5, -10.5], [0.5, 0.5, -9.5]);
+        frame.objects[0].exact = Some(Exact {
+            front: 8,
+            behind: 0,
+            min: [-0.03, -0.03, 9.6],
+            max: [0.03, 0.03, 10.4],
+        });
+        let frames = [frame];
+        let (bounds, _) = fit_measure(&frames, [0.0; 3], 1.0, false);
+        let (exact, _) = fit_measure(&frames, [0.0; 3], 1.0, true);
+        let fill = |p: &Projection| FillAxis::Max.extent(p.bounds.unwrap());
+        assert!((fill(&exact) - 0.06 / 0.72).abs() < 1e-9);
+        assert!(fill(&bounds) > fill(&exact));
+    }
+
     #[test]
     fn fit_distance_converges_and_centres() {
         let cam = persp_camera(35.0, (1920.0, 1080.0), "AUTO", (0.1, 0.0));
         let pts = box_corners([2.0, 1.0, -30.0], [3.0, 4.0, -28.0]);
-        let (fitted, converged) = fit_distance(&cam, &pts, &box_edges(), 0.6, FillAxis::Max, true);
+        let (fitted, converged) = fit_bounds(&cam, &pts, 0.6, FillAxis::Max, true);
         assert!(converged);
         let [u0, v0, u1, v1] = project_points(&fitted, &pts, &box_edges()).bounds.unwrap();
         assert!(((u1 - u0).max(v1 - v0) - 0.6).abs() < 1e-5);
         assert!(((u0 + u1) * 0.5 - 0.5).abs() < 1e-5 && ((v0 + v1) * 0.5 - 0.5).abs() < 1e-5);
         // Dolly only: the camera stays on its own view axis.
-        let (dolly, converged) = fit_distance(&cam, &pts, &box_edges(), 0.3, FillAxis::Max, false);
+        let (dolly, converged) = fit_bounds(&cam, &pts, 0.3, FillAxis::Max, false);
         assert!(converged);
         let moved = dolly.location();
         assert!(moved[0].abs() < 1e-9 && moved[1].abs() < 1e-9);
@@ -1916,7 +2216,7 @@ mod tests {
             (FillAxis::Height, 0.6),
             (FillAxis::Max, 0.6),
         ] {
-            let (fitted, converged) = fit_distance(&cam, &pts, &box_edges(), share, axis, true);
+            let (fitted, converged) = fit_bounds(&cam, &pts, share, axis, true);
             assert!(converged, "{axis:?}");
             let bounds = project_points(&fitted, &pts, &box_edges()).bounds.unwrap();
             assert!((axis.extent(bounds) - share).abs() < 1e-5, "{axis:?}");

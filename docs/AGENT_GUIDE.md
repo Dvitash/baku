@@ -121,13 +121,13 @@ for (const shot of shots) {
   let fit = null
   if (failing.length > 0) {
     try {
-      // Fit at the worst frame; the re-check below confirms both ends.
-      fit = await tools.ba.camera_fit({ camera: shot.camera, objects: subject, frame: failing.at(-1).frame, fill: 0.5, apply: true })
+      // One framing for both ends of the shot (fill applies to their union).
+      fit = await tools.ba.camera_fit({ camera: shot.camera, objects: subject, frame_start: shot.frame_start, frame_end: shot.frame_end, frame_step: Math.max(1, shot.frame_end - shot.frame_start), fill: 0.5, apply: true })
     } catch (e) {
       // Errors throw "CODE: message ... Fix: hint" with the error JSON on line 2.
       const error = JSON.parse(e.message.split("\n")[1])
       if (!error.retryable) throw e
-      fit = await tools.ba.camera_fit({ camera: shot.camera, objects: subject, frame: failing.at(-1).frame, fill: 0.5, apply: true })
+      fit = await tools.ba.camera_fit({ camera: shot.camera, objects: subject, frame_start: shot.frame_start, frame_end: shot.frame_end, frame_step: Math.max(1, shot.frame_end - shot.frame_start), fill: 0.5, apply: true })
     }
   }
   framing.push({ shot: shot.name, camera: shot.camera, before, fixed: fit?.applied ?? false, after: fit ? await check() : before })
@@ -380,8 +380,9 @@ inspect -> snapshot (if risky) -> act -> preview / contact sheet -> inspect + va
 
    Framing and placement can be checked with numbers before any render:
    `camera.project` (where objects land in a camera's frame, also over a frame
-   range), `camera.visible` (what a camera sees), `camera.fit` (a framing as a dry
-   run; `apply: true` writes it), `scene.raycast` and `object.drop` (surfaces, and
+   range, through each frame's marker camera), `camera.visible` (what a camera
+   sees), `camera.fit` (a framing as a dry run, at one frame or one camera for a
+   frame range; `apply: true` writes it), `scene.raycast` and `object.drop` (surfaces, and
    resting an object on one) and `scene.overlaps` (interpenetrating objects).
    For a rigged character or any parented group, `include_children: true` treats
    each listed object as itself plus its descendants with geometry (an armature

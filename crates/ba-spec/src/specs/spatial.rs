@@ -53,7 +53,7 @@ fn edges(description: &str) -> Value {
 }
 
 fn camera_param() -> Value {
-    json!({"type": "string", "minLength": 1, "description": "Camera object name. Defaults to the scene's active camera."})
+    json!({"type": "string", "minLength": 1, "description": "Camera object name. Defaults to the camera Blender renders each frame with: the timeline marker's bound camera (as marker.shots resolves it), else the scene's active camera."})
 }
 
 fn exact_param() -> Value {
@@ -155,7 +155,7 @@ pub fn specs() -> Vec<CommandSpec> {
             name: "camera.project".into(),
             category: "camera".into(),
             summary: "Report where given objects land in a camera's frame (screen bounds, coverage, cropping, behind the camera) at one frame or across a range, without rendering. Use camera.visible to list everything in shot.".into(),
-            description: "Projects objects through a camera using Blender's view plane (resolution and pixel aspect, sensor fit, lens shift, perspective or orthographic) and reports per object the frame-space and pixel bounds, the share of its projected extent inside the frame, the share of the frame it covers, which frame edges crop it, its distance and depth, and whether it is behind the camera or crosses the clip range. Frame coordinates follow bpy_extras.object_utils.world_to_camera_view (0..1, bottom-left origin); pixels use the image's top-left origin. By default the eight world bounding-box corners are projected (parts behind the camera are clipped at the near plane); exact=true projects every evaluated mesh vertex, plus where mesh edges cross the near plane. frame evaluates one frame; include_children=true projects each listed object together with its descendants as one unit (the evaluated geometry of the object and every descendant with geometry, so an armature reads as the meshes it deforms rather than its bones), reported under the listed name with source hierarchy_bounds or hierarchy_exact and included_count. frame_start/frame_end/frame_step evaluate a range and return one min/max summary row per object, plus per-frame rows with per_frame=true. Geometry is evaluated with viewport settings; occlusion is not considered.".into(),
+            description: "Projects objects through a camera using Blender's view plane (resolution and pixel aspect, sensor fit, lens shift, perspective or orthographic) and reports per object the frame-space and pixel bounds, the share of its projected extent inside the frame, the share of the frame it covers, which frame edges crop it, its distance and depth, and whether it is behind the camera or crosses the clip range. Frame coordinates follow bpy_extras.object_utils.world_to_camera_view (0..1, bottom-left origin); pixels use the image's top-left origin. By default the eight world bounding-box corners are projected (parts behind the camera are clipped at the near plane); exact=true projects every evaluated mesh vertex, plus where mesh edges cross the near plane. frame evaluates one frame; include_children=true projects each listed object together with its descendants as one unit (the evaluated geometry of the object and every descendant with geometry, so an armature reads as the meshes it deforms rather than its bones), reported under the listed name with source hierarchy_bounds or hierarchy_exact and included_count. frame_start/frame_end/frame_step evaluate a range and return one min/max summary row per object, plus per-frame rows with per_frame=true. Without camera, each frame goes through the camera Blender renders it with, so ranges follow marker camera switches (cameras lists them). Geometry is evaluated with viewport settings; occlusion is not considered.".into(),
             when_to_use: "Use to check framing without rendering: is the subject in shot, cropped, too small, or behind the camera across a shot. Use camera.visible to list what a camera sees, camera.fit to compute a framing, and scene.object_inspect for raw world bounds.".into(),
             side_effects: "None. A frame or range temporarily changes the scene frame for evaluation and restores it.".into(),
             cost_hint: "Cheap per frame; each extra frame is one scene evaluation; exact:true walks mesh vertices.".into(),
@@ -177,19 +177,28 @@ pub fn specs() -> Vec<CommandSpec> {
             result_schema: json!({
                 "type": "object",
                 "properties": {
-                    "camera": {"type": "string"},
+                    "camera": {"type": "string", "description": "Camera projected through (the first frame's when markers switch cameras)."},
                     "resolution": {"type": "array", "items": {"type": "integer"}, "minItems": 2, "maxItems": 2, "description": "Render size in pixels [width, height] (resolution times percentage)."},
                     "frame_start": {"type": "integer"},
                     "frame_end": {"type": "integer"},
                     "frame_count": {"type": "integer"},
                     "objects": {"type": "array", "items": projection_row(), "description": "One row per object: values at the frame, or min/max summaries over a range."},
+                    "cameras": {
+                        "type": "array",
+                        "description": "Present when timeline markers switch cameras inside the range: consecutive evaluated frames per camera.",
+                        "items": {
+                            "type": "object",
+                            "properties": {"camera": {"type": "string"}, "frame_start": {"type": "integer"}, "frame_end": {"type": "integer"}},
+                            "required": ["camera", "frame_start", "frame_end"]
+                        }
+                    },
                     "per_frame": {
                         "type": "array",
                         "description": "Present with per_frame=true.",
                         "items": {
                             "type": "object",
-                            "properties": {"frame": {"type": "integer"}, "objects": {"type": "array", "items": projection_row()}},
-                            "required": ["frame", "objects"]
+                            "properties": {"frame": {"type": "integer"}, "camera": {"type": "string"}, "objects": {"type": "array", "items": projection_row()}},
+                            "required": ["frame", "camera", "objects"]
                         }
                     }
                 },
@@ -246,11 +255,11 @@ pub fn specs() -> Vec<CommandSpec> {
         CommandSpec {
             name: "camera.fit".into(),
             category: "camera".into(),
-            summary: "Compute the camera distance or focal length that frames given objects at a target fill; writes it only with apply:true. Use camera.project to check a framing without changing anything.".into(),
-            description: "Frames the objects' combined bounding boxes so they span fill of the frame along fill_axis: max (default) = whichever of the width share (group width / frame width) and height share binds, width or height = that share only (fill 0.6 with fill_axis width = 60% of the frame width). Keeps the camera's direction. mode distance (default, perspective only) moves the camera along its own axes: sideways to centre the group in the frame (center=true, default) and along the view axis to reach the fill; center=false only dollies along the current view axis. mode lens keeps the camera where it is and scales the focal length (or ortho_scale for orthographic cameras), which zooms around the principal point and needs the group entirely in front of the camera. Dry run by default: the result reports the framing before and after; apply=true writes the new camera world matrix (distance) or lens/ortho_scale (lens). Animated camera properties are overwritten by their F-curves on the next frame change.".into(),
+            summary: "Compute the camera distance or focal length that frames given objects at a target fill, at one frame or across a frame range; writes it only with apply:true. Use camera.project to check a framing without changing anything.".into(),
+            description: "Frames the objects' combined bounding boxes (exact=true: evaluated mesh vertices, as camera.project measures them) so they span fill of the frame along fill_axis: max (default) = whichever of the width share (group width / frame width) and height share binds, width or height = that share only (fill 0.6 with fill_axis width = 60% of the frame width). Keeps the camera's direction. mode distance (default, perspective only) moves the camera along its own axes: sideways to centre the group in the frame (center=true, default) and along the view axis to reach the fill; center=false only dollies along the current view axis. mode lens keeps the camera where it is and scales the focal length (or ortho_scale for orthographic cameras), which zooms around the principal point and needs the group entirely in front of the camera. frame_start/frame_end/frame_step fit one camera to the union of the objects over those frames (each frame through that frame's camera), so the fill applies to the union and every frame lies inside it; per_frame reports each frame's fill, visible share and cropped edges. Without camera the frames' marker camera is used, and a range spanning several marker cameras is refused. Dry run by default: the result reports the framing before and after; apply=true writes the new camera world matrix (distance) or lens/ortho_scale (lens). Animated camera properties are overwritten by their F-curves on the next frame change.".into(),
             when_to_use: "Use to set up or correct a shot around a subject instead of guessing camera values and re-rendering. Use camera.project to check an existing framing, camera.configure to set explicit camera values or aim with look_at, and object.transform to move the camera freely.".into(),
             side_effects: "None unless apply=true; then the camera object's world transform (distance) or its camera data's lens/ortho_scale (lens) changes.".into(),
-            cost_hint: "Cheap; one scene evaluation.".into(),
+            cost_hint: "Cheap; one scene evaluation per frame; exact:true in distance mode re-evaluates a few times.".into(),
             params_schema: json!({
                 "type": "object",
                 "properties": {
@@ -262,6 +271,10 @@ pub fn specs() -> Vec<CommandSpec> {
                     "mode": {"type": "string", "enum": ["distance", "lens"], "default": "distance", "description": "distance moves the camera (perspective only); lens changes the focal length, or ortho_scale for orthographic cameras."},
                     "center": {"type": "boolean", "default": true, "description": "distance mode: also move sideways so the group is centred in the frame. false dollies along the current view axis only."},
                     "frame": {"type": "integer", "description": "Evaluate objects and camera at this frame (default: the current frame)."},
+                    "frame_start": {"type": "integer", "description": "First frame of a range to fit across (defaults to the scene start when only frame_end is given)."},
+                    "frame_end": {"type": "integer", "description": "Last frame of the range (defaults to the scene end when only frame_start is given)."},
+                    "frame_step": {"type": "integer", "minimum": 1, "default": 1, "description": "Step through the range."},
+                    "exact": {"type": "boolean", "default": false, "description": "Measure evaluated mesh vertices instead of bounding boxes (objects without a mesh use their bounds). distance mode re-measures from each candidate position."},
                     "apply": {"type": "boolean", "default": false, "description": "Write the result to the camera. Default false: report only."}
                 },
                 "required": ["objects"],
@@ -272,19 +285,36 @@ pub fn specs() -> Vec<CommandSpec> {
                 "properties": {
                     "camera": {"type": "string"},
                     "mode": {"type": "string", "enum": ["distance", "lens"]},
-                    "frame": {"type": "integer"},
+                    "frame": {"type": "integer", "description": "First evaluated frame."},
+                    "frame_count": {"type": "integer"},
+                    "source": {"type": "string", "enum": ["bounds", "mesh"], "description": "What was measured: bounding-box corners, or evaluated mesh vertices (exact)."},
                     "fill_target": {"type": "number"},
                     "fill_axis": {"type": "string", "enum": ["max", "width", "height"]},
                     "applied": {"type": "boolean"},
                     "converged": {"type": "boolean", "description": "The distance solve reached the target fill (and centring); always true for lens."},
                     "before": fit_state(),
-                    "after": fit_state()
+                    "after": fit_state(),
+                    "per_frame": {
+                        "type": "array",
+                        "description": "Present for several frames: the framing after the fit at each frame.",
+                        "items": {
+                            "type": "object",
+                            "properties": {
+                                "frame": {"type": "integer"},
+                                "fill": {"type": ["number", "null"], "description": "Share of the frame along fill_axis."},
+                                "visible_fraction": {"type": "number", "description": "Share of the group inside the frame (1 = fully in frame)."},
+                                "cropped": edges("Frame edges cutting the group.")
+                            },
+                            "required": ["frame", "fill", "visible_fraction", "cropped"]
+                        }
+                    }
                 },
-                "required": ["camera", "mode", "frame", "fill_target", "fill_axis", "applied", "converged", "before", "after"]
+                "required": ["camera", "mode", "frame", "frame_count", "source", "fill_target", "fill_axis", "applied", "converged", "before", "after"]
             }),
             examples: vec![
                 CommandExample { params: json!({"objects": ["Cube"]}), note: "Dry run: where the active camera would move to frame the cube at 80%.".into() },
                 CommandExample { params: json!({"camera": "Camera", "objects": ["Cube", "Statue"], "fill": 0.6, "mode": "lens", "apply": true}), note: "Zoom the camera so both objects fill 60% of the frame.".into() },
+                CommandExample { params: json!({"camera": "CamA", "objects": ["Ball"], "frame_start": 1, "frame_end": 48, "frame_step": 47, "fill": 0.4, "fill_axis": "height", "exact": true}), note: "One position from which the ball's mesh spans 40% of the frame height over its first and last frame together.".into() },
             ],
             mutating: true,
             returns_image: false,
@@ -317,7 +347,7 @@ pub fn specs() -> Vec<CommandSpec> {
             name: "object.drop".into(),
             category: "object".into(),
             summary: "Move an object straight down until it rests on the surface below (optionally only the given surface objects). Use scene.raycast to only query a surface and object.transform for explicit moves.".into(),
-            description: "Casts five rays straight down (world -Z) from just above the object's lowest world bounding-box point (bottom-face centre and corners) against evaluated meshes, excluding the object and its children, and moves the object down (or up, with a negative distance from offset) by the nearest hit distance so its bounding box touches the highest surface under its footprint. offset leaves a gap. align_to_normal=true additionally rotates the object so its local +Z follows the hit surface normal, pivoting on the contact point (off by default). objects/exclude restrict which surfaces count. When nothing is below, the object is not moved and moved=false is returned. The move is written as a world matrix, so parented objects keep their parent.".into(),
+            description: "Casts five rays straight down (world -Z) from just above the object's lowest world bounding-box point (bottom-face centre and corners) against evaluated meshes, excluding the object and its children, and moves the object down (or up, with a negative distance from offset) by the nearest hit distance so its bounding box touches the highest surface under its footprint. offset leaves a gap. align_to_normal=true additionally rotates the object so its local +Z follows the hit surface normal, pivoting on the contact point (off by default). objects/exclude restrict which surfaces count. When nothing is below, or the object already rests there, it is not moved and moved=false is returned with the reason. The move is written as a world matrix, so parented objects keep their parent.".into(),
             when_to_use: "Use to place props on floors, tables or terrain without computing heights. Use scene.raycast to only query a surface, and object.transform for explicit moves.".into(),
             side_effects: "Changes the object's transform (location; rotation too with align_to_normal) when a surface is found. Children move with it.".into(),
             cost_hint: "Cheap.".into(),
