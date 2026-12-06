@@ -139,8 +139,8 @@ fn modifier_add_rejects_wrong_object_type_and_duplicate_names() {
             json!({"object": "Body", "type": "SUBSURF"}),
         )
         .expect("second unnamed modifier");
-    assert_eq!(first["modifier"], "Subsurf");
-    assert_eq!(second["modifier"], "Subsurf.001");
+    assert_eq!(first["name"], "Subsurf");
+    assert_eq!(second["name"], "Subsurf.001");
     assert_eq!(
         modifier_names(&eng, "Body"),
         vec!["Subsurf".to_string(), "Subsurf.001".to_string()]

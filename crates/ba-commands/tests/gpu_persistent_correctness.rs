@@ -265,7 +265,7 @@ fn persistent_render_matches_cold_across_all_mutation_kinds() {
     );
     h.ok(
         "material.create",
-        json!({"name": "HeroMat", "base_color": [0.8, 0.2, 0.15], "roughness": 0.4, "assign_to": ["Hero"]}),
+        json!({"name": "HeroMat", "base_color": [0.8, 0.2, 0.15], "roughness": 0.4, "objects": ["Hero"]}),
     );
     h.ok(
         "modifier.add",

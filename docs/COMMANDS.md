@@ -3235,11 +3235,11 @@ Also accepts the [job options](#job-options) to run as a background job.
 <a id="cmd-material.assign"></a>
 ### `material.assign`
 
-Assign an existing material to an object's slot, optionally to specific faces only. Use material.create with assign_to when creating the material in the same step.
+Assign an existing material to an object's slot, optionally to specific faces only. Use material.create with 'objects' when creating the material in the same step.
 
 **Description:** Assigns an existing material datablock to an object's material slot. Slots are created or appended as needed when slot_index is beyond the current slot count. When face_indices is supplied the object must be a mesh and each listed polygon's material_index is set to slot_index, enabling per-face materials (eyes, labels, decals). All indices and names are validated before anything is mutated. Returns the slot table and the number of faces assigned.
 
-**When to use:** Use to attach an existing material to an object or to paint specific faces with it. Use material.create with assign_to when you are creating the material in the same step, and nodegraph.apply when the material's shader needs a custom graph.
+**When to use:** Use to attach an existing material to an object or to paint specific faces with it. Use material.create with 'objects' when you are creating the material in the same step, and nodegraph.apply when the material's shader needs a custom graph.
 
 **Side effects:** Changes the object's material slots and/or polygon material indices; may append new empty slots. Does not create the material or modify the shader. Repeated calls with the same arguments are idempotent.
 
@@ -3301,11 +3301,11 @@ Also accepts the [job options](#job-options) to run as a background job.
 
 Create or update a Principled BSDF material from shorthand values (colour, roughness, metallic, emission, bump, ...), optionally assigning it. Use nodegraph.apply for custom shader graphs.
 
-**Description:** Creates a material, or updates the existing material with the same name, by driving a Principled BSDF node directly in its node tree. Only explicitly supplied parameters change on an existing material, so repeated calls are idempotent. Procedural bump shorthand builds a Noise Texture -> Bump (or Voronoi Texture -> Bump) chain into the Principled Normal input; supplying noise_scale, noise_detail or voronoi_scale enables it with a default strength of 0.2. There are no look presets: every value is explicit. Numeric colours are linear scene-referred RGB/RGBA; hex strings are sRGB and are converted to linear. When alpha < 1 the material switches to blended transparency. Optional assign_to names assign the material to slot 0 of those objects. For full node-graph control use nodegraph.apply instead.
+**Description:** Creates a material, or updates the existing material with the same name, by driving a Principled BSDF node directly in its node tree. Only explicitly supplied parameters change on an existing material, so repeated calls are idempotent. Procedural bump shorthand builds a Noise Texture -> Bump (or Voronoi Texture -> Bump) chain into the Principled Normal input; supplying noise_scale, noise_detail or voronoi_scale enables it with a default strength of 0.2. There are no look presets: every value is explicit. Numeric colours are linear scene-referred RGB/RGBA; hex strings are sRGB and are converted to linear. When alpha < 1 the material switches to blended transparency. Optional 'objects' assigns the material to slot 0 of those objects. For full node-graph control use nodegraph.apply instead.
 
 **When to use:** Use for the common case of one shaded surface with Principled controls. Use nodegraph.apply for custom shader graphs beyond Principled/bump, and material.assign to attach an existing material to an object or specific faces.
 
-**Side effects:** Creates or mutates the named material datablock and its node tree, and with assign_to changes slot 0 of the listed objects. Existing links to the material see the new shading immediately on the next depsgraph/render evaluation.
+**Side effects:** Creates or mutates the named material datablock and its node tree, and with 'objects' changes slot 0 of the listed objects. Existing links to the material see the new shading immediately on the next depsgraph/render evaluation.
 
 **Cost:** Cheap.  
 **Mutating:** yes  
@@ -3317,7 +3317,6 @@ Create or update a Principled BSDF material from shorthand values (colour, rough
 | Parameter | Type | Required | Description |
 | --- | --- | --- | --- |
 | `alpha` | number (min 0, max 1) | no | Opacity, 0 = transparent and 1 = opaque; values below 1 enable blended transparency. |
-| `assign_to` | array<string (len >= 1)> | no | Object names that should use this material in slot 0. |
 | `base_color` | array<number> (items >= 3, items <= 4) | string | no | Base colour as linear [r, g, b] or [r, g, b, a] in 0..1, or an sRGB hex string such as '#ff6600'. |
 | `bump_strength` | number (min 0, max 10) | no | Procedural bump strength; 0 removes the bump chain, omit to preserve the current chain. |
 | `coat_weight` | number (min 0, max 1) | no | Clear-coat layer weight. |
@@ -3328,6 +3327,7 @@ Create or update a Principled BSDF material from shorthand values (colour, rough
 | `name` | string (len >= 1) | yes | Material datablock name. |
 | `noise_detail` | number (min 0, max 16) | no | Noise texture detail (fractal octaves); implies a noise bump. |
 | `noise_scale` | number | no | Noise texture scale in cycles per metre; implies a noise bump with default strength 0.2. |
+| `objects` | array<string (len >= 1)> | no | Object names that should use this material in slot 0. |
 | `roughness` | number (min 0, max 1) | no | Surface roughness, 0 = mirror and 1 = fully diffuse. |
 | `subsurface_scale` | number (min 0) | no | Subsurface radius scale in metres. |
 | `subsurface_weight` | number (min 0, max 1) | no | Subsurface scattering weight. |
@@ -3339,7 +3339,6 @@ Also accepts the [job options](#job-options) to run as a background job.
 
 | Field | Type | Description |
 | --- | --- | --- |
-| `assigned_to` | array<string> | Objects that received the material in slot 0. |
 | `bump` | object | State of the material's procedural bump chain. |
 | `bump.detail` | null | number | Noise detail, or null when disabled. |
 | `bump.enabled` | boolean | — |
@@ -3349,6 +3348,7 @@ Also accepts the [job options](#job-options) to run as a background job.
 | `created` | boolean | True when the material did not exist before. |
 | `name` | string | — |
 | `node_count` | integer | Number of nodes in the material's node tree. |
+| `objects` | array<string> | Objects that received the material in slot 0. |
 | `principled` | object | Final Principled BSDF values after the update. |
 | `principled.alpha` | number | — |
 | `principled.base_color` | array<number> (items >= 4, items <= 4) | Linear RGBA base colour. |
@@ -3360,6 +3360,7 @@ Also accepts the [job options](#job-options) to run as a background job.
 | `principled.roughness` | number | — |
 | `principled.subsurface_scale` | number | — |
 | `principled.subsurface_weight` | number | — |
+| `warnings` | array<string> | Non-fatal notes, such as a deprecated parameter name and the one to pass instead. |
 
 #### Examples
 
@@ -3395,14 +3396,14 @@ Also accepts the [job options](#job-options) to run as a background job.
 
 ```json
 {
-  "assign_to": [
-    "Suzanne"
-  ],
   "base_color": "#ff6600",
   "bump_strength": 0.35,
   "name": "Coral",
   "noise_detail": 4.0,
   "noise_scale": 14.0,
+  "objects": [
+    "Suzanne"
+  ],
   "roughness": 0.55
 }
 ```
@@ -3784,7 +3785,7 @@ Also accepts the [job options](#job-options) to run as a background job.
 | Field | Type | Description |
 | --- | --- | --- |
 | `index` | integer (min 0) | Position in the stack (0 = evaluated first). |
-| `modifier` | string | Final modifier name. |
+| `name` | string | Final modifier name (Blender suffixes a taken name, e.g. 'Subsurf.001'). |
 | `object` | string | — |
 | `show_render` | boolean | — |
 | `show_viewport` | boolean | — |
@@ -3872,9 +3873,9 @@ Also accepts the [job options](#job-options) to run as a background job.
 | --- | --- | --- |
 | `applied` | array<string> | Modifier names baked into the mesh. |
 | `edges` | integer (min 0) | — |
+| `modifiers` | array<string> | Modifier names left on the object, in stack order. |
 | `object` | string | — |
 | `polys` | integer (min 0) | — |
-| `remaining` | array<string> | Modifier names left on the object. |
 | `verts` | integer (min 0) | — |
 
 #### Examples
@@ -3927,9 +3928,10 @@ Also accepts the [job options](#job-options) to run as a background job.
 | Field | Type | Description |
 | --- | --- | --- |
 | `modifiers` | array<string> | Remaining modifier names in stack order. |
+| `name` | string | The removed modifier. |
 | `object` | string | — |
 | `remaining` | integer (min 0) | Number of modifiers left on the object. |
-| `removed` | string | — |
+| `removed` | boolean | Always true (a missing modifier raises NOT_FOUND). |
 
 #### Examples
 
@@ -3976,7 +3978,7 @@ Also accepts the [job options](#job-options) to run as a background job.
 | Field | Type | Description |
 | --- | --- | --- |
 | `index` | integer (min 0) | — |
-| `modifier` | string | — |
+| `name` | string | — |
 | `object` | string | — |
 | `previous_index` | integer (min 0) | — |
 | `show_render` | boolean | — |
@@ -4714,7 +4716,7 @@ Also accepts the [job options](#job-options) to run as a background job.
 
 Merge mesh objects into a target mesh, remapping materials and UVs. Use object.duplicate to copy instead.
 
-**Description:** Merges one or more mesh objects into 'target' in the target's local space, implemented with bmesh rather than operators so it is headless-safe. Each source's geometry is transformed by its world matrix relative to the target. UV layers are preserved, source materials are appended to the target's slots and face material indices are remapped. Sources are deleted afterwards unless remove_sources=false; like object.delete, their children are left unparented but in place. Modifiers are NOT applied: base mesh data is merged. Non-mesh targets/sources, joining an object into itself, and meshes with shape keys raise INVALID_STATE. Returns the merged counts and material slots.
+**Description:** Merges one or more mesh objects ('objects') into the target 'name' in the target's local space, implemented with bmesh rather than operators so it is headless-safe. Each source's geometry is transformed by its world matrix relative to the target. UV layers are preserved, source materials are appended to the target's slots and face material indices are remapped. Sources are deleted afterwards unless remove_sources=false; like object.delete, their children are left unparented but in place. Modifiers are NOT applied: base mesh data is merged. Non-mesh targets/sources, joining an object into itself, and meshes with shape keys raise INVALID_STATE. Returns the merged counts and material slots.
 
 **When to use:** Use to consolidate several mesh parts into one object before export or modifier work. Use object.duplicate for copies, or modifier.add with a BOOLEAN/join-style workflow when the parts must stay editable.
 
@@ -4729,9 +4731,9 @@ Merge mesh objects into a target mesh, remapping materials and UVs. Use object.d
 
 | Parameter | Type | Required | Description |
 | --- | --- | --- | --- |
+| `name` | string (len >= 1) | yes | Target mesh object to join into. |
+| `objects` | array<string (len >= 1)> (items >= 1) | yes | Mesh objects to merge into the target. |
 | `remove_sources` | boolean | no | Delete source objects after joining (default true). |
-| `sources` | array<string (len >= 1)> (items >= 1) | yes | Mesh objects to merge into the target. |
-| `target` | string (len >= 1) | yes | Mesh object to join into. |
 
 Also accepts the [job options](#job-options) to run as a background job.
 
@@ -4740,12 +4742,13 @@ Also accepts the [job options](#job-options) to run as a background job.
 | Field | Type | Description |
 | --- | --- | --- |
 | `edges` | integer (min 0) | — |
-| `joined` | array<string> | Source names merged into the target. |
 | `materials` | array<string> | Material slot names on the merged target. |
+| `name` | string | The target object that now holds the merged mesh. |
+| `objects` | array<string> | Source names merged into the target. |
 | `polygons` | integer (min 0) | — |
 | `removed_sources` | boolean | True when the sources were deleted. |
-| `target` | string | — |
 | `vertices` | integer (min 0) | — |
+| `warnings` | array<string> | Non-fatal notes, such as a deprecated parameter name and the one to pass instead. |
 
 #### Examples
 
@@ -4753,11 +4756,11 @@ Also accepts the [job options](#job-options) to run as a background job.
 
 ```json
 {
-  "sources": [
+  "name": "Body",
+  "objects": [
     "ArmL",
     "ArmR"
-  ],
-  "target": "Body"
+  ]
 }
 ```
 
@@ -4765,11 +4768,11 @@ Also accepts the [job options](#job-options) to run as a background job.
 
 ```json
 {
-  "remove_sources": false,
-  "sources": [
+  "name": "Body",
+  "objects": [
     "ArmL"
   ],
-  "target": "Body"
+  "remove_sources": false
 }
 ```
 

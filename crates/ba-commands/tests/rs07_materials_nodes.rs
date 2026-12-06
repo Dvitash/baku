@@ -182,7 +182,7 @@ fn rs07_materials_nodes_geonodes_compositor() {
             "emission_color": [1.0, 0.2, 0.1],
             "emission_strength": 2.0,
             "alpha": 0.6,
-            "assign_to": ["Cube"],
+            "objects": ["Cube"],
         }),
     )
     .expect("material.create Copper");
@@ -190,7 +190,7 @@ fn rs07_materials_nodes_geonodes_compositor() {
     assert_eq!(copper["name"], "Copper");
     assert_only_result_keys(&specs, "material.create", &copper);
     assert!(copper["node_count"].as_u64().unwrap() >= 2);
-    assert_eq!(copper["assigned_to"], json!(["Cube"]));
+    assert_eq!(copper["objects"], json!(["Cube"]));
     assert_eq!(copper["bump"]["enabled"], false);
     assert!(copper["bump"]["strength"].is_null());
     let p = &copper["principled"];
@@ -224,7 +224,7 @@ fn rs07_materials_nodes_geonodes_compositor() {
         "bump_strength": 0.18,
         "noise_scale": 9.0,
         "noise_detail": 3.0,
-        "assign_to": ["Cube"],
+        "objects": ["Cube"],
     });
     let stone = call("material.create", stone_params.clone()).expect("material.create Stone");
     assert_eq!(stone["created"], true);
@@ -250,7 +250,7 @@ fn rs07_materials_nodes_geonodes_compositor() {
     let mut twin_params = stone_params.clone();
     twin_params["name"] = json!("Twin");
     let twin_first = call("material.create", twin_params.clone()).expect("Twin first");
-    twin_params.as_object_mut().unwrap().remove("assign_to");
+    twin_params.as_object_mut().unwrap().remove("objects");
     let twin_second = call("material.create", twin_params).expect("Twin second");
     assert_eq!(twin_second["created"], false);
     assert_eq!(twin_second["node_count"], twin_first["node_count"]);
@@ -286,7 +286,7 @@ fn rs07_materials_nodes_geonodes_compositor() {
             "roughness": 0.55,
             "voronoi_scale": 12.0,
             "bump_strength": 0.4,
-            "assign_to": ["Cube"],
+            "objects": ["Cube"],
         }),
     )
     .expect("material.create Coral");
@@ -433,7 +433,7 @@ fn rs07_materials_nodes_geonodes_compositor() {
 
     let err = call(
         "material.create",
-        json!({"name": "GhostMat", "assign_to": ["Ghost"]}),
+        json!({"name": "GhostMat", "objects": ["Ghost"]}),
     )
     .unwrap_err();
     assert_eq!(err.code, ba_protocol::ErrorCode::NotFound);

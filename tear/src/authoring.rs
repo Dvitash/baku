@@ -813,14 +813,14 @@ impl AuthoringTest {
             }
             (5, _, _) if !nonmesh.is_empty() && !meshes.is_empty() => (
                 "object.join",
-                json!({"target": at(&nonmesh, b.a), "sources": [at(&meshes, b.b)]}),
+                json!({"name": at(&nonmesh, b.a), "objects": [at(&meshes, b.b)]}),
                 Some(ErrorCode::InvalidState),
             ),
             (6, _, _) if !meshes.is_empty() => {
                 let t = at(&meshes, b.a);
                 (
                     "object.join",
-                    json!({"target": t, "sources": [t]}),
+                    json!({"name": t, "objects": [t]}),
                     Some(ErrorCode::InvalidState),
                 )
             }
@@ -1459,7 +1459,7 @@ impl AppTest for AuthoringTest {
                 }
                 (
                     "object.join",
-                    json!({"target": t, "sources": src, "remove_sources": !keep}),
+                    json!({"name": t, "objects": src, "remove_sources": !keep}),
                 )
             }
             Op::MatAssign { obj, mat, slot } => {

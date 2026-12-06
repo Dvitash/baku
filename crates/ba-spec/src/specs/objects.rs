@@ -711,7 +711,7 @@ pub fn specs() -> Vec<CommandSpec> {
             category: "object".into(),
             summary: "Merge mesh objects into a target mesh, remapping materials and UVs. Use object.duplicate to copy instead.".into(),
             description: (
-                "Merges one or more mesh objects into 'target' in the target's local space, implemented \
+                "Merges one or more mesh objects ('objects') into the target 'name' in the target's local space, implemented \
                  with bmesh rather than operators so it is headless-safe. Each source's geometry is \
                  transformed by its world matrix relative to the target. UV layers are preserved, source \
                  materials are appended to the target's slots and face material indices are remapped. \
@@ -734,8 +734,8 @@ pub fn specs() -> Vec<CommandSpec> {
             params_schema: json!({
                 "type": "object",
                 "properties": {
-                    "target": {"type": "string", "minLength": 1, "description": "Mesh object to join into."},
-                    "sources": {
+                    "name": {"type": "string", "minLength": 1, "description": "Target mesh object to join into."},
+                    "objects": {
                         "type": "array",
                         "items": {"type": "string", "minLength": 1},
                         "minItems": 1,
@@ -746,29 +746,29 @@ pub fn specs() -> Vec<CommandSpec> {
                         "description": "Delete source objects after joining (default true)."
                     }
                 },
-                "required": ["target", "sources"],
+                "required": ["name", "objects"],
                 "additionalProperties": false
             }),
             result_schema: json!({
                 "type": "object",
                 "properties": {
-                    "target": {"type": "string"},
-                    "joined": {"type": "array", "items": {"type": "string"}, "description": "Source names merged into the target."},
+                    "name": {"type": "string", "description": "The target object that now holds the merged mesh."},
+                    "objects": {"type": "array", "items": {"type": "string"}, "description": "Source names merged into the target."},
                     "removed_sources": {"type": "boolean", "description": "True when the sources were deleted."},
                     "vertices": {"type": "integer", "minimum": 0},
                     "edges": {"type": "integer", "minimum": 0},
                     "polygons": {"type": "integer", "minimum": 0},
                     "materials": {"type": "array", "items": {"type": "string"}, "description": "Material slot names on the merged target."}
                 },
-                "required": ["target", "joined", "vertices", "polygons"]
+                "required": ["name", "objects", "vertices", "polygons"]
             }),
             examples: vec![
                 CommandExample {
-                    params: json!({"target": "Body", "sources": ["ArmL", "ArmR"]}),
+                    params: json!({"name": "Body", "objects": ["ArmL", "ArmR"]}),
                     note: "Merge both arms into the body".into()
                 },
                 CommandExample {
-                    params: json!({"target": "Body", "sources": ["ArmL"], "remove_sources": false}),
+                    params: json!({"name": "Body", "objects": ["ArmL"], "remove_sources": false}),
                     note: "Merge but keep the source object".into()
                 }
             ],

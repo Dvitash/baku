@@ -185,10 +185,7 @@ fn shim_contracts(h: &mut Harness) {
         material::handle_assign,
         json!({"material": "M2", "object": "S", "slot_index": 1, "face_indices": [0, 1]}),
     );
-    h.ok(
-        objects::handle_join,
-        json!({"target": "T", "sources": ["S"]}),
-    );
+    h.ok(objects::handle_join, json!({"name": "T", "objects": ["S"]}));
     let row = h.ok(scene::handle_object_inspect, json!({"name": "T"}));
     assert_eq!(row["materials"], json!(["M1", "M2"]));
     // Plane face 0 keeps slot 0; the cube's faces 0/1 (now 1/2) use M2's slot.

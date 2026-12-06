@@ -434,7 +434,7 @@ fn rs06_scene_objects_mesh() {
     );
     let joined = h.ok(
         objects::handle_join,
-        json!({"target": "Body", "sources": ["Arm"]}),
+        json!({"name": "Body", "objects": ["Arm"]}),
     );
     assert_eq!(joined["vertices"], 16);
     assert_eq!(joined["polygons"], 12);
@@ -442,12 +442,12 @@ fn rs06_scene_objects_mesh() {
     assert!(h.object_type("Arm").is_none());
     let join_missing = h.err(
         objects::handle_join,
-        json!({"target": "Body", "sources": ["Nope"]}),
+        json!({"name": "Body", "objects": ["Nope"]}),
     );
     assert_eq!(join_missing.code, ErrorCode::NotFound);
     let join_bad_target = h.err(
         objects::handle_join,
-        json!({"target": "Key", "sources": ["Body"]}),
+        json!({"name": "Key", "objects": ["Body"]}),
     );
     assert_eq!(join_bad_target.code, ErrorCode::InvalidState);
 

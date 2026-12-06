@@ -194,7 +194,7 @@ pub fn handle_create(ctx: &mut CommandContext<'_>, params: &Value) -> Result<Val
         return Err(validation("params.voronoi_scale must be greater than 0")
             .with_hint("Voronoi scale is a frequency; use a positive number."));
     }
-    let assign_to = parse_name_array(params, "assign_to")?;
+    let assign_to = parse_name_array(params, "objects")?;
 
     let mut ops = Map::new();
     if let Some(color) = base_color {
@@ -249,7 +249,13 @@ pub fn handle_create(ctx: &mut CommandContext<'_>, params: &Value) -> Result<Val
         "bump": bump,
         "assign_to": assign_to,
     });
-    call_node_op(ctx.engine, "material_create", &payload)
+    let mut result = call_node_op(ctx.engine, "material_create", &payload)?;
+    if let Some(object) = result.as_object_mut()
+        && let Some(assigned) = object.remove("assigned_to")
+    {
+        object.insert("objects".into(), assigned);
+    }
+    Ok(result)
 }
 
 pub fn handle_assign(ctx: &mut CommandContext<'_>, params: &Value) -> Result<Value, CommandError> {

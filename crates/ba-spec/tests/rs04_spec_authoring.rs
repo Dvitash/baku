@@ -246,7 +246,7 @@ fn missing_required_and_unknown_params_are_rejected() {
         ("object.create", serde_json::json!({})),
         ("object.transform", serde_json::json!({"delta": true})),
         ("object.delete", serde_json::json!({"deleted": true})),
-        ("object.join", serde_json::json!({"target": "Body"})),
+        ("object.join", serde_json::json!({"name": "Body"})),
         ("mesh.bmesh_ops", serde_json::json!({"object": "Cube"})),
         ("mesh.from_data", serde_json::json!({"name": "Empty"})),
         ("material.create", serde_json::json!({})),
@@ -340,9 +340,9 @@ fn object_contracts_are_stable() {
     let join = spec("object.join");
     assert_eq!(
         join.params_schema["required"],
-        serde_json::json!(["target", "sources"])
+        serde_json::json!(["name", "objects"])
     );
-    assert_eq!(props(&join)["sources"]["minItems"], 1);
+    assert_eq!(props(&join)["objects"]["minItems"], 1);
 }
 
 #[test]
@@ -401,13 +401,13 @@ fn material_contracts_are_stable() {
         create.params_schema["additionalProperties"], false,
         "unknown material.create parameters get the generic validation error"
     );
-    assert!(p.contains_key("assign_to"));
+    assert!(p.contains_key("objects"));
     assert!(
         create.result_schema["required"]
             .as_array()
             .unwrap()
             .iter()
-            .any(|v| v == "assigned_to")
+            .any(|v| v == "objects")
     );
 
     let assign = spec("material.assign");

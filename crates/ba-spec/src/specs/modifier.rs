@@ -97,14 +97,14 @@ pub fn specs() -> Vec<CommandSpec> {
                 "type": "object",
                 "properties": {
                     "object": {"type": "string"},
-                    "modifier": {"type": "string", "description": "Final modifier name."},
+                    "name": {"type": "string", "description": "Final modifier name (Blender suffixes a taken name, e.g. 'Subsurf.001')."},
                     "type": {"type": "string"},
                     "index": {"type": "integer", "minimum": 0, "description": "Position in the stack (0 = evaluated first)."},
                     "show_viewport": {"type": "boolean"},
                     "show_render": {"type": "boolean"},
                     "texture": {"type": ["string", "null"], "description": "Assigned texture name, or null."}
                 },
-                "required": ["object", "modifier", "type", "index", "show_viewport", "show_render"]
+                "required": ["object", "name", "type", "index", "show_viewport", "show_render"]
             }),
             examples: vec![
                 CommandExample {
@@ -172,13 +172,13 @@ pub fn specs() -> Vec<CommandSpec> {
                 "type": "object",
                 "properties": {
                     "object": {"type": "string"},
-                    "modifier": {"type": "string"},
+                    "name": {"type": "string"},
                     "index": {"type": "integer", "minimum": 0},
                     "previous_index": {"type": "integer", "minimum": 0},
                     "show_viewport": {"type": "boolean"},
                     "show_render": {"type": "boolean"}
                 },
-                "required": ["object", "modifier", "index", "previous_index", "show_viewport", "show_render"]
+                "required": ["object", "name", "index", "previous_index", "show_viewport", "show_render"]
             }),
             examples: vec![
                 CommandExample {
@@ -227,11 +227,12 @@ pub fn specs() -> Vec<CommandSpec> {
                 "type": "object",
                 "properties": {
                     "object": {"type": "string"},
-                    "removed": {"type": "string"},
+                    "name": {"type": "string", "description": "The removed modifier."},
+                    "removed": {"type": "boolean", "description": "Always true (a missing modifier raises NOT_FOUND)."},
                     "remaining": {"type": "integer", "minimum": 0, "description": "Number of modifiers left on the object."},
                     "modifiers": {"type": "array", "items": {"type": "string"}, "description": "Remaining modifier names in stack order."}
                 },
-                "required": ["object", "removed", "remaining", "modifiers"]
+                "required": ["object", "name", "removed", "remaining", "modifiers"]
             }),
             examples: vec![CommandExample {
                 params: json!({"object": "Head", "name": "Bevel"}),
@@ -289,12 +290,12 @@ pub fn specs() -> Vec<CommandSpec> {
                 "properties": {
                     "object": {"type": "string"},
                     "applied": {"type": "array", "items": {"type": "string"}, "description": "Modifier names baked into the mesh."},
-                    "remaining": {"type": "array", "items": {"type": "string"}, "description": "Modifier names left on the object."},
+                    "modifiers": {"type": "array", "items": {"type": "string"}, "description": "Modifier names left on the object, in stack order."},
                     "verts": {"type": "integer", "minimum": 0},
                     "edges": {"type": "integer", "minimum": 0},
                     "polys": {"type": "integer", "minimum": 0}
                 },
-                "required": ["object", "applied", "remaining", "verts", "edges", "polys"]
+                "required": ["object", "applied", "modifiers", "verts", "edges", "polys"]
             }),
             examples: vec![
                 CommandExample {

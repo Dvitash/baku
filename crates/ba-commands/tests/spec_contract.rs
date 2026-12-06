@@ -118,7 +118,7 @@ fn all_89_specs_match_handlers_and_dispatch_gpu_free() {
         ),
         (
             "object.join",
-            json!({"target": "ContractCube", "sources": ["ContractCube2"]}),
+            json!({"name": "ContractCube", "objects": ["ContractCube2"]}),
         ),
         (
             "modifier.add",
@@ -166,7 +166,7 @@ fn all_89_specs_match_handlers_and_dispatch_gpu_free() {
         ),
         (
             "material.create",
-            json!({"name": "ContractMatte", "roughness": 0.65, "noise_scale": 9.0, "assign_to": ["ContractCube"]}),
+            json!({"name": "ContractMatte", "roughness": 0.65, "noise_scale": 9.0, "objects": ["ContractCube"]}),
         ),
         (
             "material.assign",

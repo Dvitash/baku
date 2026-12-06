@@ -178,7 +178,7 @@ fn rs08_modifiers_constraints_cameras_lights_world() {
         )
         .expect("modifier.add SUBSURF");
     assert_eq!(added["type"], "SUBSURF");
-    assert_eq!(added["modifier"], "Subsurf");
+    assert_eq!(added["name"], "Subsurf");
     assert_eq!(added["index"], 0);
     assert_eq!(added["show_viewport"], true);
     assert_eq!(added["show_render"], true);
@@ -238,7 +238,7 @@ fn rs08_modifiers_constraints_cameras_lights_world() {
             json!({"object": "Plane", "type": "MIRROR", "props": {"use_axis": "X", "use_clip": true}}),
         )
         .expect("modifier.add MIRROR");
-    assert_eq!(mirror["modifier"], "Mirror");
+    assert_eq!(mirror["name"], "Mirror");
     assert_eq!(mirror["index"], 2);
     assert_eq!(
         rna_json(
@@ -301,7 +301,7 @@ fn rs08_modifiers_constraints_cameras_lights_world() {
         )
         .expect("modifier.apply name");
     assert_eq!(baked["applied"], json!(["Mirror", "Subsurf"]));
-    assert_eq!(baked["remaining"], json!(["Rocky"]));
+    assert_eq!(baked["modifiers"], json!(["Rocky"]));
     assert!(baked["verts"].as_u64().unwrap() > 4);
     assert!(baked["polys"].as_u64().unwrap() > 1);
 
@@ -312,7 +312,7 @@ fn rs08_modifiers_constraints_cameras_lights_world() {
         )
         .expect("modifier.apply all");
     assert_eq!(baked_all["applied"], json!(["Rocky"]));
-    assert_eq!(baked_all["remaining"], json!([]));
+    assert_eq!(baked_all["modifiers"], json!([]));
 
     // Modifier error paths.
     expect_err(

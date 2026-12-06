@@ -50,6 +50,9 @@ pub const DEPRECATED_PARAMS: &[DeprecatedParam] = &[
     rename("render.frame", "out", "path"),
     rename("render.contact_sheet", "out", "path"),
     rename("bake.physics", "step", "frame_step"),
+    rename("object.join", "target", "name"),
+    rename("object.join", "sources", "objects"),
+    rename("material.create", "assign_to", "objects"),
 ];
 
 /// The deprecated names of `command`.

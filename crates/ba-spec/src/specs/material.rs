@@ -71,7 +71,7 @@ pub fn specs() -> Vec<CommandSpec> {
                  supplying noise_scale, noise_detail or voronoi_scale enables it with a default strength of \
                  0.2. There are no look presets: every value is explicit. Numeric colours are linear \
                  scene-referred RGB/RGBA; hex strings are sRGB and are converted to linear. When alpha < 1 \
-                 the material switches to blended transparency. Optional assign_to names assign the material \
+                 the material switches to blended transparency. Optional 'objects' assigns the material \
                  to slot 0 of those objects. For full node-graph control use nodegraph.apply instead."
             ).into(),
             when_to_use: (
@@ -80,7 +80,7 @@ pub fn specs() -> Vec<CommandSpec> {
                  attach an existing material to an object or specific faces."
             ).into(),
             side_effects: (
-                "Creates or mutates the named material datablock and its node tree, and with assign_to changes \
+                "Creates or mutates the named material datablock and its node tree, and with 'objects' changes \
                  slot 0 of the listed objects. Existing links to the material see the new shading immediately \
                  on the next depsgraph/render evaluation."
             ).into(),
@@ -108,7 +108,7 @@ pub fn specs() -> Vec<CommandSpec> {
                     "noise_scale": {"type": "number", "exclusiveMinimum": 0.0, "description": "Noise texture scale in cycles per metre; implies a noise bump with default strength 0.2."},
                     "noise_detail": {"type": "number", "minimum": 0.0, "maximum": 16.0, "description": "Noise texture detail (fractal octaves); implies a noise bump."},
                     "voronoi_scale": {"type": "number", "exclusiveMinimum": 0.0, "description": "Voronoi cellular bump scale in cycles per metre; takes precedence over the noise bump."},
-                    "assign_to": {
+                    "objects": {
                         "type": "array",
                         "items": {"type": "string", "minLength": 1},
                         "description": "Object names that should use this material in slot 0."
@@ -123,11 +123,11 @@ pub fn specs() -> Vec<CommandSpec> {
                     "name": {"type": "string"},
                     "created": {"type": "boolean", "description": "True when the material did not exist before."},
                     "node_count": {"type": "integer", "description": "Number of nodes in the material's node tree."},
-                    "assigned_to": {"type": "array", "items": {"type": "string"}, "description": "Objects that received the material in slot 0."},
+                    "objects": {"type": "array", "items": {"type": "string"}, "description": "Objects that received the material in slot 0."},
                     "principled": principled_result(),
                     "bump": bump_result()
                 },
-                "required": ["name", "created", "node_count", "assigned_to", "principled", "bump"]
+                "required": ["name", "created", "node_count", "objects", "principled", "bump"]
             }),
             examples: vec![
                 CommandExample {
@@ -158,7 +158,7 @@ pub fn specs() -> Vec<CommandSpec> {
                         "bump_strength": 0.35,
                         "noise_scale": 14.0,
                         "noise_detail": 4.0,
-                        "assign_to": ["Suzanne"]
+                        "objects": ["Suzanne"]
                     }),
                     note: "Hex sRGB colour, procedural bump, assigned on creation".into()
                 }
@@ -170,7 +170,7 @@ pub fn specs() -> Vec<CommandSpec> {
         CommandSpec {
             name: "material.assign".into(),
             category: "material".into(),
-            summary: "Assign an existing material to an object's slot, optionally to specific faces only. Use material.create with assign_to when creating the material in the same step.".into(),
+            summary: "Assign an existing material to an object's slot, optionally to specific faces only. Use material.create with 'objects' when creating the material in the same step.".into(),
             description: (
                 "Assigns an existing material datablock to an object's material slot. Slots are created or \
                  appended as needed when slot_index is beyond the current slot count. When face_indices is \
@@ -181,7 +181,7 @@ pub fn specs() -> Vec<CommandSpec> {
             ).into(),
             when_to_use: (
                 "Use to attach an existing material to an object or to paint specific faces with it. Use \
-                 material.create with assign_to when you are creating the material in the same step, and \
+                 material.create with 'objects' when you are creating the material in the same step, and \
                  nodegraph.apply when the material's shader needs a custom graph."
             ).into(),
             side_effects: (

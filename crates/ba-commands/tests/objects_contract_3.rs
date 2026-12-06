@@ -113,7 +113,7 @@ fn objects_contract_3() {
     let before = h.world_matrix("Child");
     h.ok(
         objects::handle_join,
-        json!({"target": "T", "sources": ["S", "Hid"]}),
+        json!({"name": "T", "objects": ["S", "Hid"]}),
     );
     assert_eq!(h.rna("objects[\"Child\"].parent"), Value::Null);
     h.assert_matrix_eq("Child", &before, "join child");

@@ -1208,7 +1208,7 @@ fn modifier_result(
     let owner = shim::modifier_ref(object, mod_name);
     Ok(json!({
         "object": object,
-        "modifier": mod_name,
+        "name": mod_name,
         "type": shim::text(eng, &owner.prop("type"))?,
         "index": index,
         "show_viewport": shim::flag(eng, &owner.prop("show_viewport"))?,
@@ -1281,7 +1281,7 @@ pub fn handle_set(ctx: &mut CommandContext<'_>, params: &Value) -> Result<Value,
         .unwrap_or(previous_index);
     Ok(json!({
         "object": object,
-        "modifier": name,
+        "name": name,
         "index": index,
         "previous_index": previous_index,
         "show_viewport": shim::flag(eng, &owner.prop("show_viewport"))?,
@@ -1314,7 +1314,8 @@ pub fn handle_remove(ctx: &mut CommandContext<'_>, params: &Value) -> Result<Val
     let remaining = shim::modifier_names(eng, object)?;
     Ok(json!({
         "object": object,
-        "removed": name,
+        "name": name,
+        "removed": true,
         "remaining": remaining.len(),
         "modifiers": remaining,
     }))
@@ -1393,7 +1394,7 @@ pub fn handle_apply(ctx: &mut CommandContext<'_>, params: &Value) -> Result<Valu
     Ok(json!({
         "object": object,
         "applied": names("applied"),
-        "remaining": names("remaining"),
+        "modifiers": names("remaining"),
         "verts": count("verts"),
         "edges": count("edges"),
         "polys": count("polys"),

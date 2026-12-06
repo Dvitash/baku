@@ -2035,7 +2035,7 @@ fn duplicate_object(
 }
 
 pub fn handle_join(ctx: &mut CommandContext<'_>, params: &Value) -> Result<Value, CommandError> {
-    let target = require_str(params, "target")?;
+    let target = require_str(params, "name")?;
     let target_type = require_object(ctx.engine, target)?;
     if target_type != "MESH" {
         return Err(CommandError::new(
@@ -2043,26 +2043,26 @@ pub fn handle_join(ctx: &mut CommandContext<'_>, params: &Value) -> Result<Value
             format!("object.join target must be a MESH object, '{target}' is {target_type}"),
         )
         .with_hint("Pick a mesh object as the join target.")
-        .with_details(json!({"target": target, "type": target_type})));
+        .with_details(json!({"name": target, "type": target_type})));
     }
     let sources_json = params
-        .get("sources")
+        .get("objects")
         .and_then(Value::as_array)
         .ok_or_else(|| {
-            validation("object.join requires a non-empty 'sources' array of mesh object names")
+            validation("object.join requires a non-empty 'objects' array of mesh object names")
         })?;
     let mut sources: Vec<String> = Vec::new();
     for item in sources_json {
         let name = item
             .as_str()
-            .ok_or_else(|| validation("'sources' must contain only object names"))?;
+            .ok_or_else(|| validation("'objects' must contain only object names"))?;
         if name == target {
             return Err(CommandError::new(
                 ErrorCode::InvalidState,
-                "object.join sources must not include the target",
+                "object.join objects must not include the target 'name'",
             )
-            .with_hint("Remove the target from 'sources'.")
-            .with_details(json!({"target": target, "sources": sources_json})));
+            .with_hint("Remove the target from 'objects'.")
+            .with_details(json!({"name": target, "objects": sources_json})));
         }
         let kind = require_object(ctx.engine, name)?;
         if kind != "MESH" {
@@ -2126,7 +2126,9 @@ fn join_objects(
         CommandError::new(ErrorCode::InternalError, format!("Invalid join JSON: {e}"))
     })?;
     if let Some(obj) = val.as_object_mut() {
-        obj.insert("joined".into(), json!(sources));
+        obj.remove("target");
+        obj.insert("name".into(), json!(target));
+        obj.insert("objects".into(), json!(sources));
         obj.insert("removed_sources".into(), json!(remove_sources));
         obj.entry("materials").or_insert_with(|| json!([]));
     }
