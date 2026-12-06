@@ -595,19 +595,28 @@ fn rs06_scene_objects_mesh() {
         "{qv:?}"
     );
 
-    // Replacing one user of shared mesh data must un-share it.
-    let shared_before = h.ok(scene::handle_object_inspect, json!({"name": "S1"}));
+    // Replacing one user of shared mesh data replaces the shared datablock in place, so
+    // every linked user sees the new geometry (on a copy: S1 stays a sphere below).
+    h.ok(
+        objects::handle_duplicate,
+        json!({"name": "S1_deep", "new_name": "S1_deep_link", "linked": true}),
+    );
+    let shared_before = h.ok(scene::handle_object_inspect, json!({"name": "S1_deep"}));
     assert_eq!(shared_before["mesh"]["verts"], 482);
     h.ok(
         mesh::handle_from_data,
-        json!({"object": "S1_link",
+        json!({"object": "S1_deep_link",
                "vertices": [[0, 0, 0], [1, 0, 0], [1, 1, 0], [0, 1, 0]],
                "faces": [[0, 1, 2, 3]]}),
     );
-    let shared_after = h.ok(scene::handle_object_inspect, json!({"name": "S1"}));
-    assert_eq!(shared_after["mesh"]["verts"], 482);
-    let link_after = h.ok(scene::handle_object_inspect, json!({"name": "S1_link"}));
+    let shared_after = h.ok(scene::handle_object_inspect, json!({"name": "S1_deep"}));
+    assert_eq!(shared_after["mesh"]["verts"], 4);
+    let link_after = h.ok(
+        scene::handle_object_inspect,
+        json!({"name": "S1_deep_link"}),
+    );
     assert_eq!(link_after["mesh"]["verts"], 4);
+    assert_eq!(link_after["data"], shared_after["data"]);
 
     // Non-mesh guards.
     let smooth_light = h.err(objects::handle_set, json!({"name": "Key", "smooth": true}));

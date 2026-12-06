@@ -591,8 +591,9 @@ fn basis_matrix(engine: &BlenderEngine, name: &str) -> Result<[[f64; 4]; 4], Com
 
 /// World matrix from the object's own transform and its parent chain, so it is current even
 /// for objects the depsgraph skips (hide_viewport) and whose matrix_world is stale. Falls
-/// back to the evaluated matrix_world when constraints, non-object parenting or a curve
-/// parent (path follow) take part.
+/// back to the evaluated matrix_world (with the object and its parents enabled in viewports
+/// for the evaluation) when constraints, non-object parenting or a curve parent (path
+/// follow) take part.
 fn current_world_matrix(engine: &BlenderEngine, name: &str) -> Result<[[f64; 4]; 4], CommandError> {
     let parent = rna_opt(engine, &format!("{}.parent", rna_key(name)))
         .and_then(|v| v.as_str().map(str::to_string));
@@ -604,7 +605,11 @@ fn current_world_matrix(engine: &BlenderEngine, name: &str) -> Result<[[f64; 4];
         .as_deref()
         .is_some_and(|p| super::scene::object_type(engine, p).as_deref() == Some("CURVE"));
     if constrained || curve_parent || (parent.is_some() && parent_type != "OBJECT") {
-        return object_world_matrix(engine, name);
+        engine.depsgraph_update().map_err(shim_err)?;
+        let chain = super::scene::object_and_ancestors(engine, name);
+        return super::scene::with_viewport_enabled(engine, &chain, || {
+            object_world_matrix(engine, name)
+        });
     }
     let basis = basis_matrix(engine, name)?;
     match parent {
@@ -1868,8 +1873,29 @@ pub fn handle_delete(ctx: &mut CommandContext<'_>, params: &Value) -> Result<Val
         .get("purge_orphans")
         .and_then(Value::as_bool)
         .unwrap_or(false);
-    // Children of deleted objects are unparented in place: remember their world transform
-    // before the parent goes away and restore it as their own local transform afterwards.
+    remove_keeping_children(engine, &unique, || {
+        for name in &unique {
+            engine.object_delete(name, purge).map_err(shim_err)?;
+        }
+        Ok(())
+    })?;
+    let purged = if purge { purge_orphans(engine)? } else { 0 };
+    engine.depsgraph_update().map_err(shim_err)?;
+    Ok(json!({
+        "deleted": unique,
+        "count": unique.len(),
+        "purged": purged,
+    }))
+}
+
+/// Run `remove`, which deletes the `removed` objects, and leave their surviving children
+/// unparented in place: remember each child's world transform before the parent goes away
+/// and restore it as the child's own local transform afterwards.
+fn remove_keeping_children<T>(
+    engine: &BlenderEngine,
+    removed: &[String],
+    remove: impl FnOnce() -> Result<T, CommandError>,
+) -> Result<T, CommandError> {
     engine.depsgraph_update().map_err(shim_err)?;
     let rows: Value = serde_json::from_str(&engine.scene_inspect_json().map_err(shim_err)?)
         .unwrap_or(Value::Null);
@@ -1886,27 +1912,19 @@ pub fn handle_delete(ctx: &mut CommandContext<'_>, params: &Value) -> Result<Val
         ) else {
             continue;
         };
-        if unique.iter().any(|n| n == parent) && !unique.iter().any(|n| n == object) {
+        if removed.iter().any(|n| n == parent) && !removed.iter().any(|n| n == object) {
             let world = current_world_matrix(engine, object)?;
             orphaned.push((object.to_string(), world));
         }
     }
-    for name in &unique {
-        engine.object_delete(name, purge).map_err(shim_err)?;
-    }
+    let out = remove()?;
     for (child, world) in &orphaned {
         engine.object_set_parent(child, None).map_err(shim_err)?;
         super::scene::set_parent_inverse(engine, child, identity4())?;
         let mode = rotation_mode(engine, child)?;
         apply_decomposed(engine, child, &mode, *world)?;
     }
-    let purged = if purge { purge_orphans(engine)? } else { 0 };
-    engine.depsgraph_update().map_err(shim_err)?;
-    Ok(json!({
-        "deleted": unique,
-        "count": unique.len(),
-        "purged": purged,
-    }))
+    Ok(out)
 }
 
 /// Purge datablocks that are no longer referenced.
@@ -2069,7 +2087,22 @@ pub fn handle_join(ctx: &mut CommandContext<'_>, params: &Value) -> Result<Value
         .and_then(Value::as_bool)
         .unwrap_or(true);
     let engine = ctx.engine;
-    let out = join_objects(engine, target, &sources, remove_sources)?;
+    // The shim bakes each source with its evaluated world matrix relative to the target's:
+    // evaluate hidden participants too.
+    let mut participants = super::scene::object_and_ancestors(engine, target);
+    for source in &sources {
+        participants.extend(super::scene::object_and_ancestors(engine, source));
+    }
+    let out = super::scene::with_viewport_enabled(engine, &participants, || {
+        if remove_sources {
+            // Like object.delete: the removed sources' children stay in place.
+            remove_keeping_children(engine, &sources, || {
+                join_objects(engine, target, &sources, remove_sources)
+            })
+        } else {
+            join_objects(engine, target, &sources, remove_sources)
+        }
+    })?;
     engine.depsgraph_update().map_err(shim_err)?;
     Ok(out)
 }

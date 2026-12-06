@@ -131,7 +131,10 @@ fn vec3_json(values: &[f64]) -> Value {
 }
 
 fn evaluated_json(eng: &BlenderEngine, object: &str) -> Result<Value, CommandError> {
-    let raw = shim::evaluated_transform(eng, object)?;
+    let chain = super::scene::object_and_ancestors(eng, object);
+    let raw = super::scene::with_viewport_enabled(eng, &chain, || {
+        shim::evaluated_transform(eng, object)
+    })?;
     let location = raw
         .get("location")
         .and_then(Value::as_array)

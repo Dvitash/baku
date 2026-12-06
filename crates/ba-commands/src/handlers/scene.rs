@@ -129,6 +129,56 @@ pub(crate) fn object_world_matrix(
     })
 }
 
+/// The object followed by its parents, nearest first.
+pub(crate) fn object_and_ancestors(engine: &BlenderEngine, name: &str) -> Vec<String> {
+    let mut chain = vec![name.to_string()];
+    while chain.len() <= 1024 {
+        let last = &chain[chain.len() - 1];
+        match rna_opt(engine, &format!("{}.parent", rna_key(last)))
+            .and_then(|v| v.as_str().map(str::to_string))
+        {
+            Some(parent) if !chain.contains(&parent) => chain.push(parent),
+            _ => break,
+        }
+    }
+    chain
+}
+
+/// Run `f` on an evaluated depsgraph in which `names` are enabled in viewports. The
+/// depsgraph skips objects with hide_viewport, so their evaluated state (matrix_world,
+/// constraints) would be stale; the flags are restored afterwards (objects `f` deleted are
+/// skipped).
+pub(crate) fn with_viewport_enabled<T>(
+    engine: &BlenderEngine,
+    names: &[String],
+    f: impl FnOnce() -> Result<T, CommandError>,
+) -> Result<T, CommandError> {
+    let mut hidden: Vec<&str> = Vec::new();
+    for name in names {
+        let path = format!("{}.hide_viewport", rna_key(name));
+        if !hidden.contains(&name.as_str()) && rna_opt(engine, &path) == Some(Value::Bool(true)) {
+            engine.rna_set_bool(&path, false).map_err(shim_err)?;
+            hidden.push(name);
+        }
+    }
+    let result = if hidden.is_empty() {
+        f()
+    } else {
+        engine
+            .depsgraph_update()
+            .map_err(shim_err)
+            .and_then(|_| f())
+    };
+    for name in hidden {
+        if object_type(engine, name).is_some() {
+            engine
+                .rna_set_bool(&format!("{}.hide_viewport", rna_key(name)), true)
+                .map_err(shim_err)?;
+        }
+    }
+    result
+}
+
 /// Read an object's matrix_parent_inverse (row-major 4x4).
 pub(crate) fn object_parent_inverse(
     engine: &BlenderEngine,

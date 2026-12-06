@@ -1,9 +1,10 @@
 //! Procedural mesh commands: explicit mesh construction and ordered bmesh pipelines.
 //!
 //! `mesh.from_data` writes geometry through the direct C ABI (`ba_object_create` +
-//! `ba_mesh_upload`) whenever no explicit edges, UVs, or shared mesh data are involved.
-//! Anything `ba_mesh_upload` cannot express (loose edges, UV layers, replacing a shared
-//! mesh datablock) falls back to a single isolated builder adapter.
+//! `ba_mesh_upload`) whenever no explicit edges or UVs are involved; it rewrites the mesh
+//! datablock in place, so linked duplicates sharing it see the new geometry. Anything
+//! `ba_mesh_upload` cannot express (loose edges, UV layers) falls back to a single isolated
+//! builder adapter.
 //!
 //! `mesh.bmesh_ops` validates the pipeline in Rust (command/op names, op count) and
 //! executes the bmesh operations in one isolated adapter, because no bmesh C primitive
@@ -15,7 +16,7 @@ use blender_sys::BlenderEngine;
 use serde_json::{Value, json};
 use std::collections::HashSet;
 
-use super::scene::{as_vec3, object_type, require_object, rna_key, rna_opt, round_vec3, shim_err};
+use super::scene::{as_vec3, object_type, require_object, round_vec3, shim_err};
 
 const MAX_BMESH_OPS: usize = 128;
 
@@ -388,13 +389,7 @@ pub fn handle_from_data(
         faces: face_rows(&faces),
         edges: edges.iter().map(|e| [e[0] as u32, e[1] as u32]).collect(),
     };
-    let shared = existing
-        .as_deref()
-        .and_then(|name| rna_opt(engine, &format!("{}.data.users", rna_key(name))))
-        .and_then(|v| v.as_u64())
-        .unwrap_or(1)
-        > 1;
-    let needs_adapter = !uvs.is_empty() || !data.edges.is_empty() || shared;
+    let needs_adapter = !uvs.is_empty() || !data.edges.is_empty();
     let target_name = existing.clone().unwrap_or_else(|| {
         params
             .get("name")

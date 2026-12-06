@@ -3768,7 +3768,7 @@ Duplicate an object as an independent deep copy or a linked duplicate.
 
 Merge mesh objects into a target mesh, remapping materials and UVs.
 
-**Description:** Merges one or more mesh objects into 'target' in the target's local space, implemented with bmesh rather than operators so it is headless-safe. Each source's geometry is transformed by its world matrix relative to the target. UV layers are preserved, source materials are appended to the target's slots and face material indices are remapped. Sources are deleted afterwards unless remove_sources=false. Modifiers are NOT applied: base mesh data is merged. Non-mesh targets/sources, joining an object into itself, and meshes with shape keys raise INVALID_STATE. Returns the merged counts and material slots.
+**Description:** Merges one or more mesh objects into 'target' in the target's local space, implemented with bmesh rather than operators so it is headless-safe. Each source's geometry is transformed by its world matrix relative to the target. UV layers are preserved, source materials are appended to the target's slots and face material indices are remapped. Sources are deleted afterwards unless remove_sources=false; like object.delete, their children are left unparented but in place. Modifiers are NOT applied: base mesh data is merged. Non-mesh targets/sources, joining an object into itself, and meshes with shape keys raise INVALID_STATE. Returns the merged counts and material slots.
 
 **When to use:** Use to consolidate several mesh parts into one object before export or modifier work. Use object.duplicate for copies, or modifier.add with a BOOLEAN/join-style workflow when the parts must stay editable.
 
