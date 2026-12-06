@@ -1295,6 +1295,11 @@ pub fn handle_project(ctx: &mut CommandContext<'_>, params: &Value) -> Result<Va
     if per_frame {
         out["per_frame"] = Value::Array(frame_rows);
     }
+    if !exact && !g.frames.is_empty() && out["objects"].as_array().is_some_and(|o| !o.is_empty()) {
+        out["hint"] = json!(
+            "Bounding-box corners: exact=true projects the evaluated mesh vertices for tight bounds              (as camera.fit exact=true measures)."
+        );
+    }
     Ok(out)
 }
 

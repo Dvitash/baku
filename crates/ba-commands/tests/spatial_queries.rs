@@ -216,6 +216,9 @@ fn spatial_queries_match_analytic_geometry_and_blender() {
                 &format!("{n} persp exact={exact}"),
             );
         }
+        // Bounds projections point at exact=true; exact ones carry no hint.
+        let hint = p["hint"].as_str().unwrap_or("");
+        assert_eq!(hint.contains("exact=true"), !exact, "{p}");
     }
     t.ok(
         "camera.configure",

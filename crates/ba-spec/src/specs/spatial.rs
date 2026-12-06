@@ -201,7 +201,8 @@ pub fn specs() -> Vec<CommandSpec> {
                             "properties": {"frame": {"type": "integer"}, "camera": {"type": "string"}, "objects": {"type": "array", "items": projection_row()}},
                             "required": ["frame", "camera", "objects"]
                         }
-                    }
+                    },
+                    "hint": {"type": "string", "description": "Present without exact=true: bounding-box corners were projected."}
                 },
                 "required": ["camera", "resolution", "frame_start", "frame_end", "frame_count", "objects"]
             }),
