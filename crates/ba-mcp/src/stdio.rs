@@ -12,35 +12,9 @@ use std::time::Duration;
 /// BLENDER_AGENT_SOCKET attaches to an existing daemon; otherwise a daemon may
 /// be started (BLENDER_AGENT_MCP_AUTOSTART=0 disables that).
 pub fn run_mcp_stdio(session_id: &str) -> i32 {
-    let session = if session_id.trim().is_empty() {
-        std::env::var("BLENDER_AGENT_SESSION").unwrap_or_else(|_| "default".to_string())
-    } else {
-        session_id.to_string()
-    };
-
-    let runtime_dir = std::env::var_os("BLENDER_AGENT_RUNTIME_DIR").map(PathBuf::from);
-    let socket_path = std::env::var_os("BLENDER_AGENT_SOCKET").map(PathBuf::from);
-    let token =
-        std::env::var_os("BLENDER_AGENT_TOKEN").map(|value| value.to_string_lossy().into_owned());
+    let session = session_name(session_id);
     let debug = env_flag("BLENDER_AGENT_MCP_DEBUG").unwrap_or(false);
-    let autostart = env_flag("BLENDER_AGENT_MCP_AUTOSTART").unwrap_or(socket_path.is_none());
-    let timeout_ms = std::env::var("BLENDER_AGENT_MCP_TIMEOUT_MS")
-        .ok()
-        .and_then(|value| value.parse::<u64>().ok())
-        .filter(|value| *value > 0)
-        .unwrap_or(600_000);
-
-    let options = SessionClientOptions {
-        session_id: session.clone(),
-        runtime_dir,
-        socket_path,
-        token,
-        timeout: Duration::from_millis(timeout_ms),
-        autostart,
-        ..SessionClientOptions::default()
-    };
-
-    let client = SessionClient::new(options);
+    let client = SessionClient::new(session_client_options(&session));
     let mut server = McpServer::new(Box::new(client));
 
     let stdin = io::stdin();
@@ -68,7 +42,41 @@ pub fn run_mcp_stdio(session_id: &str) -> i32 {
     }
 }
 
-fn env_flag(name: &str) -> Option<bool> {
+/// The session from the argument, then BLENDER_AGENT_SESSION, then "default".
+pub(crate) fn session_name(session_id: &str) -> String {
+    if session_id.trim().is_empty() {
+        std::env::var("BLENDER_AGENT_SESSION").unwrap_or_else(|_| "default".to_string())
+    } else {
+        session_id.to_string()
+    }
+}
+
+/// Daemon client options from the BLENDER_AGENT_* environment, shared by the
+/// stdio and HTTP transports.
+pub(crate) fn session_client_options(session: &str) -> SessionClientOptions {
+    let runtime_dir = std::env::var_os("BLENDER_AGENT_RUNTIME_DIR").map(PathBuf::from);
+    let socket_path = std::env::var_os("BLENDER_AGENT_SOCKET").map(PathBuf::from);
+    let token =
+        std::env::var_os("BLENDER_AGENT_TOKEN").map(|value| value.to_string_lossy().into_owned());
+    let autostart = env_flag("BLENDER_AGENT_MCP_AUTOSTART").unwrap_or(socket_path.is_none());
+    let timeout_ms = std::env::var("BLENDER_AGENT_MCP_TIMEOUT_MS")
+        .ok()
+        .and_then(|value| value.parse::<u64>().ok())
+        .filter(|value| *value > 0)
+        .unwrap_or(600_000);
+
+    SessionClientOptions {
+        session_id: session.to_string(),
+        runtime_dir,
+        socket_path,
+        token,
+        timeout: Duration::from_millis(timeout_ms),
+        autostart,
+        ..SessionClientOptions::default()
+    }
+}
+
+pub(crate) fn env_flag(name: &str) -> Option<bool> {
     let raw = std::env::var(name).ok()?;
     match raw.trim().to_ascii_lowercase().as_str() {
         "1" | "true" | "yes" | "on" => Some(true),

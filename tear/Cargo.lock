@@ -80,6 +80,7 @@ dependencies = [
  "ba-spec",
  "ba-supervisor",
  "base64",
+ "libc",
  "serde",
  "serde_json",
 ]

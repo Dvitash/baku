@@ -237,6 +237,53 @@ Like the CLI, `ba mcp` auto-starts its session daemon with the GPU when its envi
 sets `BLENDER_AGENT_GPU=1` (add `"env": {"BLENDER_AGENT_GPU": "1"}` above); EEVEE and
 Cycles GPU renders need it.
 
+#### MCP over HTTP (agent on another machine)
+
+`ba mcp --listen ADDR` serves the same tools over MCP Streamable HTTP at
+`http://ADDR/mcp` instead of stdio. Run it on the render machine and point a remote
+MCP client at it:
+
+```bash
+ba mcp --listen 127.0.0.1:8765 --session agent --token-file ~/.config/blender-agent/mcp-http.token
+# stdout: {"url":"http://127.0.0.1:8765/mcp","session":"agent","token_file":"...","token_source":"file"}
+```
+
+- **Token (required).** Every request needs `Authorization: Bearer <token>`; anything
+  else gets 401 before the body is read. The token comes from `--token-file PATH` (read
+  it; when the file is missing a random 256-bit token is written there with mode 0600,
+  and a file readable by group or others is refused), else from
+  `BLENDER_AGENT_MCP_HTTP_TOKEN`, else a fresh token is written to
+  `<runtime dir>/mcp-http-<session>.token` (0600, removed on exit). The token itself
+  is never printed or accepted as a command-line value; the first stdout line names the
+  file. Use `--token-file` for a token that survives restarts.
+- **Loopback only by default.** A non-loopback `--listen` address needs
+  `--allow-remote` and prints a warning: the transport is plain HTTP and the token
+  grants full control of Blender, `python.exec` included. Prefer an SSH tunnel from the
+  agent's machine: `ssh -N -L 8765:127.0.0.1:8765 render-box`, then use
+  `http://127.0.0.1:8765/mcp` there. Browser requests with a non-loopback `Origin` are
+  refused.
+- **One blender-agent session per server.** Every MCP session (one per `initialize`,
+  `Mcp-Session-Id`) drives the session named by `--session`, attached or auto-started
+  on the first tool call exactly as with stdio; SIGINT/SIGTERM shut the server down and
+  stop a daemon it auto-started. Requests run concurrently. A `tools/call` that carries
+  `_meta.progressToken` and streams progress (`job_wait` with `stream_progress: true`)
+  is answered as `text/event-stream` with `notifications/progress` before the result.
+- Limits: 8 MiB request body (413), 16 KiB request head, 32 connections, 120 s idle.
+
+OpenCode (`opencode.json`):
+
+```json
+{
+  "mcp": {
+    "ba": {
+      "type": "remote",
+      "url": "http://127.0.0.1:8765/mcp",
+      "headers": {"Authorization": "Bearer <contents of the token file>"}
+    }
+  }
+}
+```
+
 Preview and contact-sheet tools return inline PNG `ImageContent` when the command's
 result includes a path. Tool schemas are a compact projection of the specs (about 20k
 tokens for the whole list); the `ba_describe` tool returns a command's full spec, and
@@ -336,7 +383,7 @@ crates/
   ba-supervisor/   sessions, auto-start, crash recovery, worker pool
   ba-commands/     command handlers, snapshot diff, scene validation
   ba-daemon/       multi-client socket server + main-thread actor + job queue
-  ba-mcp/          stdio MCP server
+  ba-mcp/          MCP server (stdio and Streamable HTTP)
   ba-docs/         deterministic docs/COMMANDS.md generator + --check
   ba-cli/          the ba binary
   ba-bench/        toy scene + optional external scene benchmark harness

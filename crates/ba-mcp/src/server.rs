@@ -31,12 +31,16 @@ snapshot_save before risky edits.";
 
 const MAX_MESSAGE_BYTES: usize = 32 * 1024 * 1024;
 
+/// Receives `notifications/progress` messages while a tools/call runs.
+pub type ProgressSink = Box<dyn FnMut(Value) + Send>;
+
 pub struct McpServer {
     client: Box<dyn RpcClient>,
     tools: ToolIndex,
     initialized: bool,
     protocol_version: String,
     instructions: String,
+    progress: Option<ProgressSink>,
 }
 
 impl McpServer {
@@ -63,7 +67,15 @@ impl McpServer {
             initialized: false,
             protocol_version: DEFAULT_PROTOCOL_VERSION.to_string(),
             instructions: MCP_INSTRUCTIONS.to_string(),
+            progress: None,
         }
+    }
+
+    /// Route daemon progress of tools/call requests that carry
+    /// `_meta.progressToken` to `sink` as `notifications/progress`. Transports
+    /// without a sink (stdio) drop progress and answer with the final result.
+    pub fn set_progress_sink(&mut self, sink: Option<ProgressSink>) {
+        self.progress = sink;
     }
 
     pub fn set_instructions(&mut self, instructions: impl Into<String>) {
@@ -347,7 +359,23 @@ impl McpServer {
             }
         };
 
-        match self.client.call(&spec.name, arguments) {
+        let progress_token = object
+            .get("_meta")
+            .and_then(|meta| meta.get("progressToken"))
+            .filter(|token| valid_request_id(token))
+            .cloned();
+        let outcome = match (progress_token, self.progress.as_mut()) {
+            (Some(token), Some(sink)) => {
+                let mut sequence = 0u64;
+                self.client
+                    .call_streaming(&spec.name, arguments, &mut |event| {
+                        sequence += 1;
+                        sink(progress_notification(&token, sequence, &event));
+                    })
+            }
+            _ => self.client.call(&spec.name, arguments),
+        };
+        match outcome {
             Ok(result) => Ok(tool_result(&spec, &result)),
             Err(error) => Ok(tool_error_result(&error, Some(&spec.name))),
         }
@@ -386,6 +414,20 @@ impl McpServer {
             }
         }
     }
+}
+
+/// `progress` is the event's sequence number, which the spec requires to
+/// increase; the daemon's ProgressEvent travels verbatim as `message`.
+fn progress_notification(token: &Value, sequence: u64, event: &Value) -> Value {
+    json!({
+        "jsonrpc": "2.0",
+        "method": "notifications/progress",
+        "params": {
+            "progressToken": token,
+            "progress": sequence,
+            "message": serde_json::to_string(event).unwrap_or_default(),
+        },
+    })
 }
 
 fn optional_object(params: Value, label: &str) -> Result<Map<String, Value>, ProtocolError> {

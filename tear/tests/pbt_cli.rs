@@ -1021,7 +1021,7 @@ fn inv_of(invocation: &Invocation) -> RefInv {
         Invocation::Docs(v) => RefInv::Docs(v.clone()),
         Invocation::Daemon(v) => RefInv::Daemon(v.clone()),
         Invocation::Batch(v) => RefInv::Batch(v.clone()),
-        Invocation::Mcp => RefInv::Mcp,
+        Invocation::Mcp(_) => RefInv::Mcp,
         Invocation::Run { cmd, args } => RefInv::Run {
             cmd: cmd.clone(),
             args: args.clone(),

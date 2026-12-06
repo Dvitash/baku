@@ -14,7 +14,7 @@ mod output;
 mod registry_cmds;
 mod session;
 
-use ba_cli::args::{self, Globals, Invocation};
+use ba_cli::args::{self, Globals, Invocation, McpArgs};
 use ba_cli::{error, params};
 use ba_protocol::Request;
 use error::CliError;
@@ -49,7 +49,7 @@ fn run() -> i32 {
         Invocation::Docs(list) => registry_cmds::docs(&globals, &list),
         Invocation::Daemon(list) => run_daemon(&globals, &list),
         Invocation::Batch(list) => run_batch(&globals, &list),
-        Invocation::Mcp => run_mcp(&globals),
+        Invocation::Mcp(args) => run_mcp(&globals, args),
         Invocation::Run { cmd, args } => run_command(&globals, &cmd, &args),
     }
 }
@@ -388,7 +388,7 @@ fn run_batch(globals: &Globals, args: &[String]) -> i32 {
     )
 }
 
-fn run_mcp(globals: &Globals) -> i32 {
+fn run_mcp(globals: &Globals, args: McpArgs) -> i32 {
     let session = globals.session_name();
     // SAFETY: the CLI is single-threaded here and has not spawned any threads;
     // these variables are the documented handoff to ba-mcp (RS-17).
@@ -398,5 +398,15 @@ fn run_mcp(globals: &Globals) -> i32 {
             std::env::set_var("BLENDER_AGENT_RUNTIME_DIR", runtime_dir);
         }
     }
-    ba_mcp::run_mcp_stdio(&session)
+    match args.listen {
+        Some(listen) => ba_mcp::run_mcp_http(
+            &session,
+            ba_mcp::HttpOptions {
+                listen,
+                allow_remote: args.allow_remote,
+                token_file: args.token_file,
+            },
+        ),
+        None => ba_mcp::run_mcp_stdio(&session),
+    }
 }

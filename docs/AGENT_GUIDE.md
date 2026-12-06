@@ -660,6 +660,14 @@ discards its snapshots, crashed daemons' included.
   tools (renders, bakes, python.*, asset import/export, session open/save, pool.prewarm,
   ops.call), but every tool except `job_*` accepts them. The daemon validates each
   call against the full spec, exactly as for the CLI.
+- MCP from another machine: run `ba mcp --listen 127.0.0.1:8765 --session NAME
+  --token-file PATH` on the render machine and connect a remote MCP client to
+  `http://127.0.0.1:8765/mcp` with `Authorization: Bearer <token file contents>`,
+  through `ssh -N -L 8765:127.0.0.1:8765 render-box` when the agent runs elsewhere.
+  Same tools and results as stdio; every MCP session drives the one ba session. Pass
+  `_meta.progressToken` with `job_wait {"stream_progress": true}` to get
+  `notifications/progress` over SSE. README, "MCP over HTTP", has token and security
+  details.
 
 ## 14. Anti-patterns
 

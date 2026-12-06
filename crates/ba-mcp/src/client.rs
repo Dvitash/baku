@@ -67,9 +67,22 @@ impl fmt::Display for ClientError {
 impl std::error::Error for ClientError {}
 
 /// Anything that can execute a blender-agent command. Tests inject fakes; the
-/// process uses SessionClient.
-pub trait RpcClient {
+/// process uses SessionClient. Send so the HTTP transport can pool clients
+/// across connection threads.
+pub trait RpcClient: Send {
     fn call(&mut self, cmd: &str, params: Value) -> Result<Value, ClientError>;
+
+    /// Like [`RpcClient::call`], handing each ProgressEvent the daemon streams
+    /// before the response (job.wait stream_progress) to `progress`.
+    fn call_streaming(
+        &mut self,
+        cmd: &str,
+        params: Value,
+        progress: &mut dyn FnMut(Value),
+    ) -> Result<Value, ClientError> {
+        let _ = progress;
+        self.call(cmd, params)
+    }
 
     /// Release owned resources (for example an auto-started daemon).
     fn close(&mut self) {}
@@ -132,6 +145,17 @@ impl BlenderClient {
     }
 
     pub fn call(&mut self, cmd: &str, params: Value) -> Result<Value, ClientError> {
+        self.call_streaming(cmd, params, &mut |_| {})
+    }
+
+    /// Send one request; frames without "ok" before the response are
+    /// ProgressEvents and go to `progress`.
+    pub fn call_streaming(
+        &mut self,
+        cmd: &str,
+        params: Value,
+        progress: &mut dyn FnMut(Value),
+    ) -> Result<Value, ClientError> {
         self.next_id += 1;
         let id = format!("mcp-{}", self.next_id);
         let request = Request {
@@ -144,10 +168,20 @@ impl BlenderClient {
         write_frame(&mut self.stream, &request)
             .map_err(|e| ClientError::connection(format!("cannot write request to daemon: {e}")))?;
 
-        let response: Option<Response> =
-            read_frame(&mut self.stream).map_err(|e| io_error_to_client(e, self.timeout))?;
-        let response = response
-            .ok_or_else(|| ClientError::connection("daemon closed the socket before responding"))?;
+        let response: Response = loop {
+            let frame: Option<Value> =
+                read_frame(&mut self.stream).map_err(|e| io_error_to_client(e, self.timeout))?;
+            let frame = frame.ok_or_else(|| {
+                ClientError::connection("daemon closed the socket before responding")
+            })?;
+            if frame.get("ok").is_none() {
+                progress(frame);
+                continue;
+            }
+            break serde_json::from_value(frame).map_err(|e| {
+                ClientError::new(CODE_PROTOCOL_ERROR, format!("invalid daemon response: {e}"))
+            })?;
+        };
 
         if response.ok {
             Ok(response.result.unwrap_or(Value::Null))
@@ -486,11 +520,20 @@ impl SessionClient {
 
 impl RpcClient for SessionClient {
     fn call(&mut self, cmd: &str, params: Value) -> Result<Value, ClientError> {
+        self.call_streaming(cmd, params, &mut |_| {})
+    }
+
+    fn call_streaming(
+        &mut self,
+        cmd: &str,
+        params: Value,
+        progress: &mut dyn FnMut(Value),
+    ) -> Result<Value, ClientError> {
         if self.conn.is_none() {
             self.connect()?;
         }
         let result = match self.conn.as_mut() {
-            Some(conn) => conn.call(cmd, params),
+            Some(conn) => conn.call_streaming(cmd, params, progress),
             None => Err(ClientError::connection("daemon connection is not open")),
         };
         if let Err(error) = &result

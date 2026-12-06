@@ -124,11 +124,57 @@ pub enum Invocation {
     Docs(Vec<String>),
     Daemon(Vec<String>),
     Batch(Vec<String>),
-    Mcp,
+    Mcp(McpArgs),
     Run {
         cmd: String,
         args: Vec<String>,
     },
+}
+
+/// "ba mcp" flags; without --listen it serves stdio.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct McpArgs {
+    pub listen: Option<String>,
+    pub token_file: Option<PathBuf>,
+    pub allow_remote: bool,
+}
+
+const MCP_USAGE: &str = "Usage: ba mcp [--session NAME] [--runtime-dir PATH] [--listen ADDR [--token-file PATH] [--allow-remote]]";
+
+fn parse_mcp_args(rest: &[String]) -> Result<McpArgs, CliError> {
+    let mut args = McpArgs::default();
+    let mut iter = rest.iter();
+    while let Some(arg) = iter.next() {
+        let (flag, inline) = match arg.split_once('=') {
+            Some((flag, value)) if flag.starts_with("--") => (flag, Some(value.to_string())),
+            _ => (arg.as_str(), None),
+        };
+        let mut value = || {
+            inline
+                .clone()
+                .or_else(|| iter.next().cloned())
+                .ok_or_else(|| {
+                    CliError::parse(format!("{flag} needs a value")).with_hint(MCP_USAGE)
+                })
+        };
+        match flag {
+            "--listen" => args.listen = Some(value()?),
+            "--token-file" => args.token_file = Some(PathBuf::from(value()?)),
+            "--allow-remote" if inline.is_none() => args.allow_remote = true,
+            _ => {
+                return Err(
+                    CliError::parse(format!("unexpected argument '{arg}' for mcp"))
+                        .with_hint(MCP_USAGE),
+                );
+            }
+        }
+    }
+    if args.listen.is_none() && (args.token_file.is_some() || args.allow_remote) {
+        return Err(
+            CliError::parse("--token-file and --allow-remote need --listen").with_hint(MCP_USAGE),
+        );
+    }
+    Ok(args)
 }
 
 #[derive(Debug, Clone)]
@@ -260,15 +306,7 @@ pub fn parse(argv: &[String]) -> Result<Parsed, CliError> {
         "docs" => Invocation::Docs(rest),
         "daemon" => Invocation::Daemon(rest),
         "batch" => Invocation::Batch(rest),
-        "mcp" => {
-            if let Some(unexpected) = rest.first() {
-                return Err(
-                    CliError::parse(format!("unexpected argument '{unexpected}' for mcp"))
-                        .with_hint("Usage: ba mcp [--session NAME] [--runtime-dir PATH]"),
-                );
-            }
-            Invocation::Mcp
-        }
+        "mcp" => Invocation::Mcp(parse_mcp_args(&rest)?),
         "version" => Invocation::Version,
         "job" | "pool" | "config" => {
             let (sub, tail) = rest.split_first().ok_or_else(|| {
@@ -551,7 +589,28 @@ mod tests {
 
         let pm = parsed_for(&["mcp", "--session", "m1", "--runtime-dir", "/tmp/rt"]);
         assert_eq!(pm.globals.session.as_deref(), Some("m1"));
-        assert!(matches!(pm.invocation, Invocation::Mcp));
+        assert!(matches!(pm.invocation, Invocation::Mcp(ref a) if a == &McpArgs::default()));
+
+        let ph = parsed_for(&[
+            "mcp",
+            "--listen",
+            "127.0.0.1:0",
+            "--session",
+            "m1",
+            "--token-file=/tmp/t",
+        ]);
+        assert_eq!(ph.globals.session.as_deref(), Some("m1"));
+        match ph.invocation {
+            Invocation::Mcp(args) => {
+                assert_eq!(args.listen.as_deref(), Some("127.0.0.1:0"));
+                assert_eq!(args.token_file, Some(PathBuf::from("/tmp/t")));
+                assert!(!args.allow_remote);
+            }
+            other => panic!("unexpected: {other:?}"),
+        }
+        assert!(parse_mcp_args(&["--allow-remote".to_string()]).is_err());
+        assert!(parse_mcp_args(&["--listen".to_string()]).is_err());
+        assert!(parse_mcp_args(&["--bogus".to_string()]).is_err());
     }
 
     #[test]

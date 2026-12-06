@@ -1,10 +1,11 @@
-//! Pure-Rust MCP stdio JSON-RPC 2.0 server.
+//! Pure-Rust MCP JSON-RPC 2.0 server over stdio or Streamable HTTP.
 //!
 //! Exposes every ba-spec command as an MCP tool with a generated inputSchema,
 //! forwards calls to the in-process Blender daemon over its Unix socket, and
 //! attaches inline base64 image content for commands that render previews.
 
 pub mod client;
+pub mod http;
 pub mod image;
 pub mod jsonrpc;
 pub mod server;
@@ -15,6 +16,7 @@ pub use client::{
     BlenderClient, ClientError, RpcClient, SessionClient, SessionClientOptions, SessionTarget,
     launch_config, resolve_session_target,
 };
+pub use http::{HttpOptions, run_mcp_http};
 pub use image::{image_content, sniff_mime};
 pub use server::{
     DEFAULT_PROTOCOL_VERSION, MCP_INSTRUCTIONS, McpServer, SERVER_NAME, SERVER_VERSION,
