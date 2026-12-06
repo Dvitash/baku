@@ -13,7 +13,7 @@ pub fn specs() -> Vec<CommandSpec> {
             name: "rna.get".into(),
             category: "escape".into(),
             summary: "Read any Blender RNA value through a safe dot/bracket path.".into(),
-            description: "Resolves a dot/bracket path rooted at bpy.data or bpy.context.scene without using eval, for example 'scene.render.fps', 'objects[\"Cube\"].location' or 'materials[\"Mat\"].node_tree.nodes[0].inputs[0].default_value'. Returns the value as JSON plus RNA metadata such as the property type, readonly flag, enum choices, array length and numeric range. Use it to inspect a property precisely before rna.set, or to read values that no curated command exposes. This is an escape hatch: prefer a curated command whenever one covers the value. Path resolution never executes Python.".into(),
+            description: "Resolves a dot/bracket path without using eval. The root is chosen by the first segment: 'scene.' means the active scene (bpy.context.scene), 'data.' means bpy.data, and a path with neither prefix resolves against bpy.data first and, if that fails, against the active scene. There is no 'bpy.' or 'context.' prefix. Examples: 'scene.render.fps' reads bpy.context.scene.render.fps; 'objects[\"Cube\"].location' (same as 'data.objects[\"Cube\"].location') reads bpy.data.objects['Cube'].location; 'render.fps' is not on bpy.data, so it falls back to bpy.context.scene.render.fps; 'materials[\"Mat\"].node_tree.nodes[0].inputs[0].default_value' reads a material from bpy.data. Returns the value as JSON plus RNA metadata such as the property type, readonly flag, enum choices, array length and numeric range. Use it to inspect a property precisely before rna.set, or to read values that no curated command exposes. This is an escape hatch: prefer a curated command whenever one covers the value. Path resolution never executes Python.".into(),
             when_to_use: "Use for one-off property reads on known paths, especially after schema.describe. Use scene.inspect or scene.object_inspect for broad structural views; use python.exec only when no path-based read can express the query.".into(),
             side_effects: "None; this is a read-only query and does not modify Blender data.".into(),
             cost_hint: "< 0.2 ms".into(),
@@ -23,7 +23,7 @@ pub fn specs() -> Vec<CommandSpec> {
                     "path": {
                         "type": "string",
                         "minLength": 1,
-                        "description": "RNA path. Segments are attributes separated by dots; collections use ['Name'] or [index]. Optionally prefix with 'data.' or 'scene.'."
+                        "description": "RNA path. Segments are attributes separated by dots; collections use ['Name'] or [index]. Root: 'scene.' = bpy.context.scene, 'data.' = bpy.data, no prefix = bpy.data, then the active scene if that fails."
                     }
                 },
                 "required": ["path"],
@@ -67,7 +67,7 @@ pub fn specs() -> Vec<CommandSpec> {
             name: "rna.set".into(),
             category: "escape".into(),
             summary: "Set any writable Blender RNA property by path, with validation.".into(),
-            description: "Resolves a dot/bracket path rooted at bpy.data or bpy.context.scene and assigns value. Readonly properties are rejected with INVALID_STATE; primitive types, vector lengths and enum identifiers are validated before assignment. Supports indexed assignment for arrays/vectors (for example 'objects[\"Cube\"].location[2]') and custom properties via ['prop_name']. Returns the previous and new values plus the changed flag. This is a low-level escape hatch: prefer curated commands for anything they cover, because it bypasses command-specific invariants (unit conversion, dependency updates, related settings).".into(),
+            description: "Resolves a dot/bracket path exactly as rna.get does ('scene.' = bpy.context.scene, 'data.' = bpy.data, no prefix = bpy.data, then the active scene) and assigns value. Readonly properties are rejected with INVALID_STATE; primitive types, vector lengths and enum identifiers are validated before assignment. Supports indexed assignment for arrays/vectors (for example 'objects[\"Cube\"].location[2]') and custom properties via ['prop_name']. Returns the previous and new values plus the changed flag. This is a low-level escape hatch: prefer curated commands for anything they cover, because it bypasses command-specific invariants (unit conversion, dependency updates, related settings).".into(),
             when_to_use: "Use for direct property edits that no curated command exposes, ideally right after rna.get or schema.describe confirmed writability, type and enum choices. Use object.transform, camera.configure, light.configure or render.configure for their covered properties.".into(),
             side_effects: "Mutates the targeted Blender data block; dependent settings are not automatically adjusted. May trigger a dependency-graph or UI update and marks the scene dirty.".into(),
             cost_hint: "< 0.2 ms".into(),
