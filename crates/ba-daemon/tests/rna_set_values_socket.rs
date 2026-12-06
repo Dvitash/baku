@@ -63,24 +63,34 @@ fn client_scenario(socket: &Path) {
     let mut stream = connect(socket);
     assert!(call(&mut stream, "session.reset", json!({})).ok);
 
+    // A numeric string for an INT is read as the number, with a warning.
     let response = call(
         &mut stream,
         "rna.set",
-        json!({"path": "scene.frame_current", "value": "1"}),
+        json!({"path": "scene.frame_current", "value": "2"}),
     );
-    let error = response
-        .error
-        .expect("a numeric string for an INT is rejected");
+    let result = response
+        .result
+        .expect("a numeric string for an INT is read");
+    assert_eq!(result["value"], 2, "{result}");
+    assert!(
+        result["warnings"][0]
+            .as_str()
+            .unwrap()
+            .contains("was read as 2"),
+        "{result}"
+    );
+    let response = call(
+        &mut stream,
+        "rna.set",
+        json!({"path": "scene.frame_current", "value": "two"}),
+    );
+    let error = response.error.expect("a non-numeric string is rejected");
     assert_eq!(error.code, ErrorCode::ValidationError);
     assert!(
         error.message.contains("needs a JSON number"),
         "{}",
         error.message
-    );
-    let hint = error.fix_hint.unwrap_or_default();
-    assert!(
-        hint.contains(r#"{"path":"scene.frame_current","value":1}"#),
-        "{hint}"
     );
 
     let response = call(
@@ -97,7 +107,7 @@ fn client_scenario(socket: &Path) {
         "{}",
         error.message
     );
-    assert_eq!(error.details.unwrap()["suggested_value"], "[\"x\"]");
+    assert_eq!(error.details.unwrap()["suggested_value"], "x");
 
     let build = "o = bpy.data.objects.new('E', None)\nbpy.context.scene.collection.objects.link(o)\n\
                  o['lift'] = 1.0\nd = o.driver_add('location', 0).driver\nv = d.variables.new()\n\
@@ -107,6 +117,14 @@ fn client_scenario(socket: &Path) {
     assert!(built.ok, "{:?}", built.error);
     let target =
         "objects[\"E\"].animation_data.drivers[0].driver.variables[0].targets[0].data_path";
+    // The driver data_path sent as a JSON array: the suggestion is the text that resolves.
+    let response = call(
+        &mut stream,
+        "rna.set",
+        json!({"path": target, "value": ["lift"]}),
+    );
+    let error = response.error.expect("an array for a STRING is rejected");
+    assert_eq!(error.details.unwrap()["suggested_value"], "[\"lift\"]");
     let set = call(
         &mut stream,
         "rna.set",

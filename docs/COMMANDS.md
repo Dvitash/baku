@@ -2252,7 +2252,7 @@ Set any writable Blender RNA property by path, with type validation. Use a dedic
 | Parameter | Type | Required | Description |
 | --- | --- | --- | --- |
 | `path` | string (len >= 1) | yes | Writable RNA path (attribute, collection index, or custom-property key). |
-| `value` | any | yes | Any JSON value of the property's type. A number, string, boolean, null, vector/array, or an existing datablock name; a STRING property takes a JSON string ("[\"prop\"]" for the text ["prop"]). |
+| `value` | any | yes | Any JSON value of the property's type. A number, string, boolean, null, vector/array, or an existing datablock name; a STRING property takes a JSON string ("[\"prop\"]" for the text ["prop"]). Numeric strings for INT/FLOAT and "true"/"false" for BOOLEAN are read as such, with a warning. |
 
 Also accepts the [job options](#job-options) to run as a background job.
 
@@ -2271,7 +2271,7 @@ Also accepts the [job options](#job-options) to run as a background job.
 | `rna_type` | null | string | — |
 | `type` | string | — |
 | `value` | any | — |
-| `warnings` | array<string> | Non-fatal notes: the written driver still does not resolve (with the params that repair it), or a string value was JSON-encoded twice (with the decoded params). |
+| `warnings` | array<string> | Non-fatal notes: the written driver still does not resolve (with the params that repair it), a string value was JSON-encoded twice (with the decoded params), or a string was read as a number or boolean. |
 
 #### Examples
 

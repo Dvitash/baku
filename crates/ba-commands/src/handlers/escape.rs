@@ -560,6 +560,16 @@ fn choose_mode(
 /// The VALIDATION_ERROR for a value of the wrong JSON type: names what arrived and the params to
 /// send instead, for --json / MCP and for the CLI's --value flag (which reads its text as JSON).
 fn type_mismatch(path: &str, rna_type: &str, value: &Value) -> CommandError {
+    type_mismatch_suggesting(path, rna_type, value, None)
+}
+
+/// [`type_mismatch`] with the value to suggest when the caller knows a better one.
+fn type_mismatch_suggesting(
+    path: &str,
+    rna_type: &str,
+    value: &Value,
+    suggested: Option<Value>,
+) -> CommandError {
     let got = match value {
         Value::Null => "null",
         Value::Bool(_) => "boolean",
@@ -594,6 +604,7 @@ fn type_mismatch(path: &str, rna_type: &str, value: &Value) -> CommandError {
             json!("<datablock name>"),
         ),
     };
+    let example = suggested.unwrap_or(example);
     let params = json!({"path": path, "value": example});
     CommandError::new(
         ErrorCode::ValidationError,
@@ -610,8 +621,9 @@ fn type_mismatch(path: &str, rna_type: &str, value: &Value) -> CommandError {
         // A data_path such as ["prop"] is text: it arrives as a JSON array when a hint is decoded
         // once too often.
         ("STRING", Value::Array(_) | Value::Object(_)) => format!(
-            "{} The value is the text {value} as one JSON string, not a JSON {got}.",
-            command_hint("rna.set", &params)
+            "{} The value is the text {} as one JSON string, not a JSON {got}.",
+            command_hint("rna.set", &params),
+            example.as_str().unwrap_or_default()
         ),
         _ => command_hint("rna.set", &params),
     })
@@ -743,18 +755,21 @@ pub fn handle_set(ctx: &mut CommandContext<'_>, params: &Value) -> Result<Value,
     {
         out["camera"] = frame_change(ctx.engine)?;
     }
-    let mut warnings = Vec::new();
+    let mut warnings: Vec<Value> = match out.get_mut("warnings").map(Value::take) {
+        Some(Value::Array(items)) => items,
+        _ => Vec::new(),
+    };
     // A string value that is itself a JSON string literal ("\"[\\\"lift\\\"]\"") was encoded
     // once too often: the property now holds the quotes too.
     if matches!(out["type"].as_str(), Some("STRING" | "str"))
         && let Some(text) = params["value"].as_str()
         && let Ok(decoded) = serde_json::from_str::<String>(text)
     {
-        warnings.push(format!(
+        warnings.push(json!(format!(
             "The value is a JSON-encoded string, so the property now holds its quotes: {text}. To \
              write the text {decoded}, send params {}.",
             json!({"path": path, "value": decoded})
-        ));
+        )));
     }
     if let Some(driver) = parse_rna_path(path)
         .ok()
@@ -776,10 +791,10 @@ pub fn handle_set(ctx: &mut CommandContext<'_>, params: &Value) -> Result<Value,
                     )
                 })
                 .unwrap_or_default();
-            warnings.push(format!(
+            warnings.push(json!(format!(
                 "The driver is still invalid after this write: {}.{fix}",
                 problems.join("; ")
-            ));
+            )));
         }
         out["driver"] = driver;
     }
@@ -841,6 +856,21 @@ fn driver_check(engine: &BlenderEngine, segments: &[RnaSeg]) -> Option<Value> {
 /// the unresolved `data_path`: a JSON-quoted path decoded once, else the failing segment replaced
 /// by the nearest name available there (property identifier, collection key, or an object's
 /// custom property). None when nothing is close.
+/// Whether `rel` (a driver target data_path) resolves on the datablock of the target at
+/// `target_rna`.
+fn target_path_resolves(engine: &BlenderEngine, target_rna: &str, rel: &str) -> bool {
+    let id_path = format!("{target_rna}.id");
+    let full = match rel.starts_with('[') {
+        true => format!("{id_path}{rel}"),
+        false => format!("{id_path}.{rel}"),
+    };
+    parse_rna_path(&full).is_ok_and(|segments| {
+        engine
+            .rna_prop_info_json(&canonical_path(&segments))
+            .is_ok()
+    })
+}
+
 pub(crate) fn suggest_target_path(
     engine: &BlenderEngine,
     target_rna: &str,
@@ -983,6 +1013,27 @@ fn set_value(ctx: &mut CommandContext<'_>, params: &Value) -> Result<Value, Comm
         .and_then(|raw| serde_json::from_str::<Value>(&raw).ok())
         .unwrap_or_else(|| info.get("value").cloned().unwrap_or(Value::Null));
 
+    if rna_type.as_deref() == Some("STRING")
+        && array_length == 0
+        && (value.is_array() || value.is_object())
+    {
+        let suggested = string_suggestion(ctx.engine, &segments, &value);
+        return Err(type_mismatch_suggesting(
+            path,
+            "STRING",
+            &value,
+            Some(json!(suggested)),
+        ));
+    }
+    let coerced = coerce_value(path, rna_type.as_deref(), &value);
+    let finish = |mut out: Value| {
+        if let Some((_, warning)) = &coerced {
+            out["warnings"] = json!([warning]);
+        }
+        out
+    };
+    let value = coerced.as_ref().map_or(value.clone(), |(v, _)| v.clone());
+
     let mode = choose_mode(path, rna_type.as_deref(), array_length, &value)?;
     match mode {
         SetMode::F64 => {
@@ -1037,14 +1088,14 @@ fn set_value(ctx: &mut CommandContext<'_>, params: &Value) -> Result<Value, Comm
             let (_, new_value, shim_type, type_name, changed) =
                 shim_set(ctx, path, &segments, &value)?;
             let type_out = shim_type.clone().unwrap_or(type_name);
-            return Ok(json!({
+            return Ok(finish(json!({
                 "path": path,
                 "previous": previous,
                 "value": new_value,
                 "type": type_out,
                 "rna_type": shim_type,
                 "changed": changed,
-            }));
+            })));
         }
     }
 
@@ -1058,14 +1109,100 @@ fn set_value(ctx: &mut CommandContext<'_>, params: &Value) -> Result<Value, Comm
         .clone()
         .unwrap_or_else(|| infer_type(&new_value).to_string());
     let changed = previous != new_value;
-    Ok(json!({
+    Ok(finish(json!({
         "path": path,
         "previous": previous,
         "value": new_value,
         "type": type_name,
         "rna_type": rna_type,
         "changed": changed,
-    }))
+    })))
+}
+
+/// The text to suggest for a JSON array or object sent to a STRING property. On a driver
+/// target's data_path the candidate that resolves on the target wins (the text ["lift"] for a
+/// custom property, or the nearest resolving path); otherwise a one-element string array's
+/// string, else the value's JSON text.
+fn string_suggestion(engine: &BlenderEngine, segments: &[RnaSeg], value: &Value) -> String {
+    let text = value.to_string();
+    let single = value
+        .as_array()
+        .filter(|items| items.len() == 1)
+        .and_then(|items| items[0].as_str())
+        .map(str::to_string);
+    let n = segments.len();
+    if n >= 3
+        && matches!(&segments[n - 1], RnaSeg::Attr(a) if a == "data_path")
+        && matches!(&segments[n - 3], RnaSeg::Attr(a) if a == "targets")
+    {
+        let target_rna = canonical_path(&segments[..n - 1]);
+        let candidates: Vec<&String> = std::iter::once(&text).chain(single.as_ref()).collect();
+        if let Some(found) = candidates
+            .iter()
+            .find(|c| target_path_resolves(engine, &target_rna, c))
+        {
+            return found.to_string();
+        }
+        if let Some(found) = candidates
+            .iter()
+            .find_map(|c| suggest_target_path(engine, &target_rna, c))
+        {
+            return found;
+        }
+    }
+    single.unwrap_or(text)
+}
+
+/// Numeric strings for INT/FLOAT properties and "true"/"false" for BOOLEAN ones (vector items
+/// too) read as the JSON number or boolean they spell, with the warning to return. None when
+/// the value is not such a string.
+fn coerce_value(path: &str, rna_type: Option<&str>, value: &Value) -> Option<(Value, String)> {
+    let rna_type = rna_type?;
+    let scalar = |item: &Value| -> Option<Value> {
+        let text = item.as_str()?.trim();
+        let float = || text.parse::<f64>().ok().filter(|f| f.is_finite());
+        match rna_type {
+            "INT" => text.parse::<i64>().ok().map(Value::from).or_else(|| {
+                float()
+                    .filter(|f| f.fract() == 0.0)
+                    .map(|f| Value::from(f as i64))
+            }),
+            "FLOAT" => text
+                .parse::<i64>()
+                .ok()
+                .map(Value::from)
+                .or_else(|| float().map(Value::from)),
+            "BOOLEAN" => match text.to_ascii_lowercase().as_str() {
+                "true" => Some(Value::Bool(true)),
+                "false" => Some(Value::Bool(false)),
+                _ => None,
+            },
+            _ => None,
+        }
+    };
+    let coerced = match value {
+        Value::String(_) => scalar(value)?,
+        Value::Array(items) if items.iter().any(Value::is_string) => Value::Array(
+            items
+                .iter()
+                .map(|item| match item.is_string() {
+                    true => scalar(item),
+                    false => Some(item.clone()),
+                })
+                .collect::<Option<_>>()?,
+        ),
+        _ => return None,
+    };
+    let wanted = match rna_type {
+        "BOOLEAN" => "booleans",
+        _ => "numbers",
+    };
+    let warning = format!(
+        "'{path}' is {} {rna_type} property: the string value {value} was read as {coerced}. Send \
+         JSON {wanted} unquoted.",
+        if rna_type == "INT" { "an" } else { "a" }
+    );
+    Some((coerced, warning))
 }
 
 fn rna_set_error(path: &str, error: blender_sys::ShimError) -> CommandError {

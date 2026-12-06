@@ -80,7 +80,7 @@ pub fn specs() -> Vec<CommandSpec> {
                         "description": "Writable RNA path (attribute, collection index, or custom-property key)."
                     },
                     "value": {
-                        "description": "Any JSON value of the property's type. A number, string, boolean, null, vector/array, or an existing datablock name; a STRING property takes a JSON string (\"[\\\"prop\\\"]\" for the text [\"prop\"])."
+                        "description": "Any JSON value of the property's type. A number, string, boolean, null, vector/array, or an existing datablock name; a STRING property takes a JSON string (\"[\\\"prop\\\"]\" for the text [\"prop\"]). Numeric strings for INT/FLOAT and \"true\"/\"false\" for BOOLEAN are read as such, with a warning."
                     }
                 },
                 "required": ["path", "value"],
@@ -106,7 +106,7 @@ pub fn specs() -> Vec<CommandSpec> {
                         "required": ["rna_path", "is_valid", "issues"],
                         "additionalProperties": false
                     },
-                    "warnings": {"type": "array", "items": {"type": "string"}, "description": "Non-fatal notes: the written driver still does not resolve (with the params that repair it), or a string value was JSON-encoded twice (with the decoded params)."},
+                    "warnings": {"type": "array", "items": {"type": "string"}, "description": "Non-fatal notes: the written driver still does not resolve (with the params that repair it), a string value was JSON-encoded twice (with the decoded params), or a string was read as a number or boolean."},
                     "camera": {"type": ["string", "null"], "description": "Present after a write to scene.frame_current: the scene camera at the new frame. The write is a frame change: animation is evaluated for the frame and camera-bound timeline markers switch the scene camera, as playback and renders do."}
                 },
                 "required": ["path", "previous", "value", "type", "changed"],

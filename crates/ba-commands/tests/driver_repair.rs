@@ -249,6 +249,35 @@ fn invalid_driver_is_found_inspected_and_repaired_in_place() {
     let cli = details["cli"].as_str().unwrap();
     assert!(cli.starts_with(r#"ba rna.set --json '{"path":"#), "{cli}");
     assert!(cli.contains(r#"--value '"[\"lift\"]"'"#), "{cli}");
+    // On a driver data_path the suggestion that resolves wins: ["location"] is no custom
+    // property of Crate, its one string is a property path that resolves.
+    let err = h
+        .run(
+            "rna.set",
+            json!({"path": format!("{TARGET}.data_path"), "value": ["location"]}),
+        )
+        .unwrap_err();
+    assert_eq!(err.details.unwrap()["suggested_value"], "location");
+    // Elsewhere a one-element string array suggests its string, anything else its JSON text.
+    let err = h
+        .run(
+            "rna.set",
+            json!({"path": "scene.render.filepath", "value": ["//out/"]}),
+        )
+        .unwrap_err();
+    assert_eq!(err.details.unwrap()["suggested_value"], "//out/");
+    assert!(
+        err.fix_hint
+            .unwrap()
+            .ends_with("The value is the text //out/ as one JSON string, not a JSON array."),
+    );
+    let err = h
+        .run(
+            "rna.set",
+            json!({"path": "scene.render.filepath", "value": ["a", "b"]}),
+        )
+        .unwrap_err();
+    assert_eq!(err.details.unwrap()["suggested_value"], "[\"a\",\"b\"]");
 
     // A string JSON-quoted once too often is written, but the driver is re-evaluated: still
     // invalid, with a warning and a fix that decodes it.
@@ -333,41 +362,80 @@ fn invalid_driver_is_found_inspected_and_repaired_in_place() {
     );
     assert!(set.get("driver").is_none(), "{set}");
 
-    // A numeric string for an INT property: a type-specific hint with the number to send.
+    // Unambiguous strings for INT/FLOAT/BOOLEAN properties are read as what they spell, with a
+    // warning; anything else keeps the type error with the value to send.
+    let set = h.ok(
+        "rna.set",
+        json!({"path": "scene.frame_current", "value": " 3 "}),
+    );
+    assert_eq!(set["value"], 3, "{set}");
+    assert_eq!(
+        set["warnings"],
+        json!([
+            "'scene.frame_current' is an INT property: the string value \" 3 \" was read as 3. \
+             Send JSON numbers unquoted."
+        ])
+    );
+    let set = h.ok(
+        "rna.set",
+        json!({"path": "objects['Crate'].rotation_euler", "value": ["0", 0.5, "1.5e0"]}),
+    );
+    assert_eq!(set["value"], json!([0.0, 0.5, 1.5]), "{set}");
+    assert!(
+        set["warnings"][0]
+            .as_str()
+            .unwrap()
+            .contains("FLOAT property")
+    );
+    let set = h.ok(
+        "rna.set",
+        json!({"path": "scene.render.use_simplify", "value": "True"}),
+    );
+    assert_eq!(set["value"], true, "{set}");
+    assert!(
+        set["warnings"][0]
+            .as_str()
+            .unwrap()
+            .ends_with("Send JSON booleans unquoted.")
+    );
+    h.ok(
+        "rna.set",
+        json!({"path": "scene.render.use_simplify", "value": false}),
+    );
     let err = h
         .run(
             "rna.set",
-            json!({"path": "scene.frame_current", "value": "1"}),
+            json!({"path": "scene.frame_current", "value": "1.5"}),
         )
         .unwrap_err();
     assert_eq!(err.code, ErrorCode::ValidationError);
     assert!(
         err.message.contains(
-            "is an INT property and needs a JSON number (a whole number); got a JSON string: \"1\""
+            "is an INT property and needs a JSON number (a whole number); got a JSON string: \"1.5\""
         ),
         "{err:?}"
-    );
-    let hint = err.fix_hint.clone().unwrap();
-    assert_eq!(
-        hint,
-        r#"Send rna.set params {"path":"scene.frame_current","value":1}."#
-    );
-    let details = err.details.unwrap();
-    assert_eq!(details["suggested_value"], 1);
-    assert!(
-        details["cli"].as_str().unwrap().ends_with("--value 1)"),
-        "{details}"
     );
     let err = h
         .run(
             "rna.set",
-            json!({"path": "scene.render.use_simplify", "value": "false"}),
+            json!({"path": "objects['Crate'].location[1]", "value": "abc"}),
+        )
+        .unwrap_err();
+    assert_eq!(err.code, ErrorCode::ValidationError, "{err:?}");
+    let err = h
+        .run(
+            "rna.set",
+            json!({"path": "scene.render.use_simplify", "value": "yes"}),
         )
         .unwrap_err();
     assert_eq!(
         err.details.as_ref().unwrap()["suggested_value"],
-        false,
+        true,
         "{err:?}"
+    );
+    h.ok(
+        "rna.set",
+        json!({"path": "scene.frame_current", "value": 1}),
     );
     let report = h.ok("scene.validate", json!({}));
     assert!(invalid_driver_issues(&report).is_empty(), "{report}");
