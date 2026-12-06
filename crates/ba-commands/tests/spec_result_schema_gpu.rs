@@ -1,7 +1,8 @@
 //! GPU half of the pool.prewarm result-schema contract (the GPU-free refusal is
 //! checked in `spec_result_schema_effects.rs`): a real warm-up, the already-warm
 //! answer and a forced re-warm must each validate against the published
-//! `result_schema`. Frames are tiny (Workbench, 160x90).
+//! `result_schema`. Frames are tiny (Workbench, 160x90). render.preview (GPU modes
+//! only) is validated here too, in every mode, with and without inline_thumbnail.
 //!
 //! Run with the GPU free (through the shared GPU slot wrapper):
 //! cargo test -p ba-commands --test spec_result_schema_gpu -- --ignored
@@ -25,16 +26,16 @@ fn gpu_prewarm_results_match_their_result_schema() {
         gpu: true,
         ..BaConfig::default()
     };
-    let schema = specs.get("pool.prewarm").unwrap().result_schema.clone();
     let mut checked = |cmd: &str, params: Value| -> Value {
         let result = handlers
             .dispatch(cmd, &params, &eng, &mut state, &mut cfg, &specs)
             .unwrap_or_else(|e| panic!("{cmd} {params} failed: {e:?}"));
-        if cmd == "pool.prewarm" {
-            let errors = ba_spec::validator::validate_params(&result, &schema);
+        if matches!(cmd, "pool.prewarm" | "render.preview") {
+            let schema = &specs.get(cmd).unwrap().result_schema;
+            let errors = ba_spec::validator::validate_params(&result, schema);
             assert!(
                 errors.is_empty(),
-                "pool.prewarm {params} does not match its result_schema: {}\nresult: {result}",
+                "{cmd} {params} does not match its result_schema: {}\nresult: {result}",
                 errors.join("; ")
             );
         }
@@ -62,4 +63,20 @@ fn gpu_prewarm_results_match_their_result_schema() {
     let forced = checked("pool.prewarm", json!({"frames": 1, "force": true}));
     assert_eq!(forced["prewarmed"], true, "{forced}");
     assert!(forced.get("skipped").is_none(), "{forced}");
+
+    let out = std::env::temp_dir().join(format!("ba_preview_schema_{}.png", std::process::id()));
+    for mode in ["workbench", "eevee_fast", "eevee_full"] {
+        for thumbnail in [false, true] {
+            let preview = checked(
+                "render.preview",
+                json!({"preview_mode": mode, "width": 64, "height": 36, "inline_thumbnail": thumbnail, "out": out}),
+            );
+            assert_eq!(
+                preview["inline_thumbnail"].is_object(),
+                thumbnail,
+                "{preview}"
+            );
+        }
+    }
+    let _ = std::fs::remove_file(&out);
 }

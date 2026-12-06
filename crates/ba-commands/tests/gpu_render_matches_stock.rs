@@ -1,6 +1,6 @@
 //! GPU render parity with stock Blender: EEVEE and Workbench renders (SUBSURF objects at several
 //! levels, the AgX view) equal stock `~/opt/blender/blender -b` renders of the same .blend, Workbench
-//! byte for byte and EEVEE within `PixelTolerance::EEVEE_CROSS_PROCESS` (stock is another process,
+//! byte for byte and EEVEE within `PixelTolerance::CROSS_PROCESS` (stock is another process,
 //! and stock EEVEE is not reproducible across processes). SUBSURF used to go through GPU subdivision here (this process has
 //! a GPU context from the start) while stock tessellates on the CPU for final renders.
 //!
@@ -118,7 +118,7 @@ fn gpu_renders_match_stock_blender() {
             let ((wa, a), (wb, b)) = (read_rgba(&ours), read_rgba(&stock_png));
             assert_eq!((wa, a.len()), (wb, b.len()), "{tag}: image sizes differ");
             let tol = if engine == "BLENDER_EEVEE" {
-                PixelTolerance::EEVEE_CROSS_PROCESS
+                PixelTolerance::CROSS_PROCESS
             } else {
                 PixelTolerance::EXACT
             };

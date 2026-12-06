@@ -2102,6 +2102,8 @@ pub fn handle_preview(ctx: &mut CommandContext<'_>, params: &Value) -> Result<Va
         "stats": stats,
         "inline_thumbnail": inline_thumbnail,
         "thumbnail_base64": inline_thumbnail.get("base64").cloned().unwrap_or(Value::Null),
+        "thumbnail_width": inline_thumbnail.get("width").cloned().unwrap_or(Value::Null),
+        "thumbnail_height": inline_thumbnail.get("height").cloned().unwrap_or(Value::Null),
     }))
 }
 
@@ -2267,6 +2269,8 @@ pub fn handle_frame(ctx: &mut CommandContext<'_>, params: &Value) -> Result<Valu
         "stats": stats,
         "inline_thumbnail": thumbnail,
         "thumbnail_base64": thumbnail.get("base64").cloned().unwrap_or(Value::Null),
+        "thumbnail_width": thumbnail.get("width").cloned().unwrap_or(Value::Null),
+        "thumbnail_height": thumbnail.get("height").cloned().unwrap_or(Value::Null),
         "warnings": warnings,
     }))
 }

@@ -294,7 +294,7 @@ interactive look-dev:
     EEVEE frames from different processes (pool workers, fresh daemons, stock `blender -b`)
     can differ slightly, as stock Blender's do (light order follows object addresses); within
     one daemon they are exact. The tests allow at most 12/255 per channel and 0.5% of pixels
-    off by more than 1/255 (`ba_imaging::PixelTolerance::EEVEE_CROSS_PROCESS`); use
+    off by more than 1/255 (`ba_imaging::PixelTolerance::CROSS_PROCESS`); use
     `workers: 1` when a sequence must match bit for bit.
 - Scale the pool back to 0 when the sequence is done. Workers hold RAM, and VRAM in GPU
   sessions.

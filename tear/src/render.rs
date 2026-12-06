@@ -33,7 +33,7 @@
 //! compared exactly (`Engine::tolerance`). Across processes (`Engine::cross_process_tolerance`:
 //! warm A vs cold B, pool workers, stock Blender) every engine is exact except EEVEE: stock
 //! Blender 5.3 EEVEE orders shadow tile-maps by object address, so fresh stock renders of one
-//! file differ by a few /255, and EEVEE gets `PixelTolerance::EEVEE_CROSS_PROCESS` (ba-imaging).
+//! file differ by a few /255, and EEVEE gets `PixelTolerance::CROSS_PROCESS` (ba-imaging).
 //! Cycles CPU with a fixed seed and denoising off is bit-exact across warm/cold daemons and
 //! against stock Blender (measured: 0 difference). The
 //! scene's `dither_intensity` is 0 from open on, and `Dither` compares one render at 1.0 (Blender's
@@ -184,10 +184,10 @@ impl Engine {
 
     /// Two renders of the same state in different processes (warm A vs cold B, pool workers,
     /// stock Blender): exact, except EEVEE (stock Blender 5.3 isn't reproducible across
-    /// processes, see `Tol::EEVEE_CROSS_PROCESS`).
+    /// processes, see `Tol::CROSS_PROCESS`).
     fn cross_process_tolerance(self) -> Tol {
         match self {
-            Engine::Eevee => Tol::EEVEE_CROSS_PROCESS,
+            Engine::Eevee => Tol::CROSS_PROCESS,
             Engine::CyclesCpu | Engine::CyclesGpu | Engine::Workbench => Tol::EXACT,
         }
     }

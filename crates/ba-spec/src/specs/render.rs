@@ -33,8 +33,9 @@ fn stats_schema() -> Value {
     })
 }
 
-/// Result schema shared by render.preview and render.frame.
-fn still_result_schema(has_preview_mode: bool, thumbnail: bool) -> Value {
+/// Result schema shared by render.preview and render.frame, plus the command's own `extra`
+/// properties.
+fn still_result_schema(has_preview_mode: bool, thumbnail: bool, extra: Value) -> Value {
     let mut props = serde_json::Map::new();
     props.insert(
         "path".into(),
@@ -49,6 +50,10 @@ fn still_result_schema(has_preview_mode: bool, thumbnail: bool) -> Value {
         json!({"type": "number", "description": "Render plus encode time in milliseconds."}),
     );
     props.insert("first_render_in_session".into(), first_render_schema());
+    props.insert(
+        "total_ms".into(),
+        json!({"type": "number", "description": "Wall time of the whole call in milliseconds."}),
+    );
     props.insert("stats".into(), stats_schema());
     props.insert("warnings".into(), render_warnings_schema());
     if has_preview_mode {
@@ -58,15 +63,36 @@ fn still_result_schema(has_preview_mode: bool, thumbnail: bool) -> Value {
         );
     }
     if thumbnail {
-        props.insert("thumbnail_base64".into(), json!({"type": ["string", "null"], "description": "Base64 PNG thumbnail when inline_thumbnail=true, else null."}));
+        props.insert(
+            "inline_thumbnail".into(),
+            json!({
+                "type": ["object", "null"],
+                "description": "The thumbnail when inline_thumbnail=true, else null.",
+                "properties": {
+                    "mime": {"type": "string", "enum": ["image/png"]},
+                    "encoding": {"type": "string", "enum": ["base64"]},
+                    "max_dim": {"type": "integer", "description": "Longest-side cap that was applied."},
+                    "width": {"type": "integer"},
+                    "height": {"type": "integer"},
+                    "bytes": {"type": "integer", "description": "Size of the PNG before base64 encoding."},
+                    "base64": {"type": "string"}
+                },
+                "required": ["mime", "encoding", "max_dim", "width", "height", "bytes", "base64"],
+                "additionalProperties": false
+            }),
+        );
+        props.insert("thumbnail_base64".into(), json!({"type": ["string", "null"], "description": "Base64 PNG thumbnail when inline_thumbnail=true, else null (same as inline_thumbnail.base64)."}));
         props.insert(
             "thumbnail_width".into(),
-            json!({"type": ["integer", "null"]}),
+            json!({"type": ["integer", "null"], "description": "inline_thumbnail.width, or null."}),
         );
         props.insert(
             "thumbnail_height".into(),
-            json!({"type": ["integer", "null"]}),
+            json!({"type": ["integer", "null"], "description": "inline_thumbnail.height, or null."}),
         );
+    }
+    if let Value::Object(extra) = extra {
+        props.extend(extra);
     }
     json!({
         "type": "object",
@@ -245,7 +271,15 @@ pub fn specs() -> Vec<CommandSpec> {
                 },
                 "additionalProperties": false
             }),
-            result_schema: still_result_schema(true, true),
+            result_schema: still_result_schema(
+                true,
+                true,
+                json!({
+                    "engine": {"type": "string", "description": "Render engine the preview mode used."},
+                    "samples": {"type": "integer", "description": "Samples the preview rendered with."},
+                    "simplify_subdiv": {"type": ["integer", "null"], "description": "Simplify subdivision level forced for this call, or null when the preview mode turned Simplify off or kept the scene's."}
+                }),
+            ),
             examples: vec![
                 CommandExample {
                     params: json!({"width": 320, "height": 180, "samples": 4}),
@@ -297,7 +331,13 @@ pub fn specs() -> Vec<CommandSpec> {
                 },
                 "additionalProperties": false
             }),
-            result_schema: still_result_schema(false, true),
+            result_schema: still_result_schema(
+                false,
+                true,
+                json!({
+                    "file_format": {"type": "string", "description": "File format written (file_format param, else the scene's)."}
+                }),
+            ),
             examples: vec![
                 CommandExample {
                     params: json!({"frame": 1}),

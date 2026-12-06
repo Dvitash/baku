@@ -339,7 +339,7 @@ unsafe fn libc_kill(pid: u32) {
 }
 
 /// EEVEE and Workbench (GPU): the same scene rendered by two pool workers equals one daemon's
-/// render (Workbench exactly, EEVEE within `PixelTolerance::EEVEE_CROSS_PROCESS`: stock EEVEE
+/// render (Workbench exactly, EEVEE within `PixelTolerance::CROSS_PROCESS`: stock EEVEE
 /// is not reproducible across processes); pool.prewarm warms the workers. Run through the GPU gate:
 /// GPU_SLOT_PREFIX=/tmp/tear-gpu-slot CSK_GPU_SLOTS=2 CSK_MIN_FREE_MIB=4000 ~/work/gpu-slot.sh
 ///   cargo test -p ba-daemon --test pool_workers -- --ignored
@@ -398,7 +398,7 @@ fn gpu_pool_workers_render_like_one_daemon() {
         assert_eq!(pooled["workers"], 2, "{pooled}");
         // Workers are other processes: EEVEE within its cross-process tolerance, Workbench exact.
         let tol = if engine == "BLENDER_EEVEE" {
-            PixelTolerance::EEVEE_CROSS_PROCESS
+            PixelTolerance::CROSS_PROCESS
         } else {
             PixelTolerance::EXACT
         };
@@ -436,7 +436,7 @@ fn gpu_pool_workers_render_like_one_daemon() {
         two <= 3.0 * one + 25.0,
         "pool workers denoise far slower than one daemon: {two:.1} vs {one:.1} ms per frame"
     );
-    assert_same_frames(&single, &pooled, PixelTolerance::EEVEE_CROSS_PROCESS);
+    assert_same_frames(&single, &pooled, PixelTolerance::CROSS_PROCESS);
 
     let pids = worker_pids(&call(&client, "pool.status", json!({})));
     assert!(manager.stop(&session).unwrap());

@@ -4776,9 +4776,18 @@ Render one frame with the scene's render settings, or per-call overrides.
 | Field | Type | Description |
 | --- | --- | --- |
 | `bytes` | integer | — |
+| `file_format` | string | File format written (file_format param, else the scene's). |
 | `first_render_in_session` | boolean | True when this was the first render with this engine in this daemon process, so its time includes one-off EEVEE shader compilation / Cycles kernel loading (served from the on-disk shader caches when they are warm). Later renders reuse compiled shaders, except for new or changed materials. |
 | `frame` | integer | — |
 | `height` | integer | Actual pixel height after resolution percentage. |
+| `inline_thumbnail` | null | object | The thumbnail when inline_thumbnail=true, else null. |
+| `inline_thumbnail.base64` | string | — |
+| `inline_thumbnail.bytes` | integer | Size of the PNG before base64 encoding. |
+| `inline_thumbnail.encoding` | enum("base64") | — |
+| `inline_thumbnail.height` | integer | — |
+| `inline_thumbnail.max_dim` | integer | Longest-side cap that was applied. |
+| `inline_thumbnail.mime` | enum("image/png") | — |
+| `inline_thumbnail.width` | integer | — |
 | `path` | string | Absolute path of the written image file. |
 | `render_ms` | number | Render plus encode time in milliseconds. |
 | `stats` | object | Pixel luminance statistics computed in pure Rust from the written image. |
@@ -4790,9 +4799,10 @@ Render one frame with the scene's render settings, or per-call overrides.
 | `stats.min_luma` | number | Minimum luminance in 0..1. |
 | `stats.std_luma` | number | Luminance standard deviation. |
 | `stats.width` | integer | — |
-| `thumbnail_base64` | null | string | Base64 PNG thumbnail when inline_thumbnail=true, else null. |
-| `thumbnail_height` | integer | null | — |
-| `thumbnail_width` | integer | null | — |
+| `thumbnail_base64` | null | string | Base64 PNG thumbnail when inline_thumbnail=true, else null (same as inline_thumbnail.base64). |
+| `thumbnail_height` | integer | null | inline_thumbnail.height, or null. |
+| `thumbnail_width` | integer | null | inline_thumbnail.width, or null. |
+| `total_ms` | number | Wall time of the whole call in milliseconds. |
 | `warnings` | array<string> | Warnings and errors Blender printed during the render (e.g. EEVEE 'Shadow buffer full', 'Too many lights'), plus notes about the request itself (e.g. stats not decoded for a file format, fewer pool workers than requested). No judgement of image content: read stats / frame_stats for that. GPU allocation failures (e.g. 'Could not allocate shadow atlas. Most likely out of GPU memory.') instead fail the call with BLENDER_ERROR, details.gpu_out_of_memory=true, details.gpu_messages and the would-be result in details.result. |
 | `width` | integer | Actual pixel width after resolution percentage. |
 
@@ -4852,12 +4862,23 @@ Render a fast preview still using workbench, eevee_fast or eevee_full, with pixe
 | Field | Type | Description |
 | --- | --- | --- |
 | `bytes` | integer | — |
+| `engine` | string | Render engine the preview mode used. |
 | `first_render_in_session` | boolean | True when this was the first render with this engine in this daemon process, so its time includes one-off EEVEE shader compilation / Cycles kernel loading (served from the on-disk shader caches when they are warm). Later renders reuse compiled shaders, except for new or changed materials. |
 | `frame` | integer | — |
 | `height` | integer | Actual pixel height after resolution percentage. |
+| `inline_thumbnail` | null | object | The thumbnail when inline_thumbnail=true, else null. |
+| `inline_thumbnail.base64` | string | — |
+| `inline_thumbnail.bytes` | integer | Size of the PNG before base64 encoding. |
+| `inline_thumbnail.encoding` | enum("base64") | — |
+| `inline_thumbnail.height` | integer | — |
+| `inline_thumbnail.max_dim` | integer | Longest-side cap that was applied. |
+| `inline_thumbnail.mime` | enum("image/png") | — |
+| `inline_thumbnail.width` | integer | — |
 | `path` | string | Absolute path of the written image file. |
 | `preview_mode` | enum("workbench" | "eevee_fast" | "eevee_full") | — |
 | `render_ms` | number | Render plus encode time in milliseconds. |
+| `samples` | integer | Samples the preview rendered with. |
+| `simplify_subdiv` | integer | null | Simplify subdivision level forced for this call, or null when the preview mode turned Simplify off or kept the scene's. |
 | `stats` | object | Pixel luminance statistics computed in pure Rust from the written image. |
 | `stats.clipped_pct` | number | Percentage of pixels at or above full white. |
 | `stats.height` | integer | — |
@@ -4867,9 +4888,10 @@ Render a fast preview still using workbench, eevee_fast or eevee_full, with pixe
 | `stats.min_luma` | number | Minimum luminance in 0..1. |
 | `stats.std_luma` | number | Luminance standard deviation. |
 | `stats.width` | integer | — |
-| `thumbnail_base64` | null | string | Base64 PNG thumbnail when inline_thumbnail=true, else null. |
-| `thumbnail_height` | integer | null | — |
-| `thumbnail_width` | integer | null | — |
+| `thumbnail_base64` | null | string | Base64 PNG thumbnail when inline_thumbnail=true, else null (same as inline_thumbnail.base64). |
+| `thumbnail_height` | integer | null | inline_thumbnail.height, or null. |
+| `thumbnail_width` | integer | null | inline_thumbnail.width, or null. |
+| `total_ms` | number | Wall time of the whole call in milliseconds. |
 | `warnings` | array<string> | Warnings and errors Blender printed during the render (e.g. EEVEE 'Shadow buffer full', 'Too many lights'), plus notes about the request itself (e.g. stats not decoded for a file format, fewer pool workers than requested). No judgement of image content: read stats / frame_stats for that. GPU allocation failures (e.g. 'Could not allocate shadow atlas. Most likely out of GPU memory.') instead fail the call with BLENDER_ERROR, details.gpu_out_of_memory=true, details.gpu_messages and the would-be result in details.result. |
 | `width` | integer | Actual pixel width after resolution percentage. |
 
