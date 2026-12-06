@@ -83,15 +83,22 @@ fn preview_camera_override_is_per_call() {
         "render.preview",
         json!({"path": out, "camera": "CamB", "width": 32, "height": 18}),
     );
-    assert_eq!(preview["camera"], "CamB");
+    assert_eq!(
+        (&preview["camera"], &preview["camera_source"]),
+        (&json!("CamB"), &json!("override"))
+    );
     assert_eq!(centre_colour(&out), 2, "rendered through CamB");
     assert_eq!(
         ok("rna.get", json!({"path": "scene.camera"}))["value"],
         "CamR"
     );
-    ok(
+    let preview = ok(
         "render.preview",
         json!({"path": out, "width": 32, "height": 18}),
+    );
+    assert_eq!(
+        (&preview["camera"], &preview["camera_source"]),
+        (&json!("CamR"), &json!("scene"))
     );
     assert_eq!(centre_colour(&out), 0, "back to the scene camera");
     let _ = std::fs::remove_file(&out);

@@ -305,7 +305,8 @@ pub fn specs() -> Vec<CommandSpec> {
                     "engine": {"type": "string", "description": "Render engine the preview mode used."},
                     "samples": {"type": "integer", "description": "Samples the preview rendered with."},
                     "simplify_subdiv": {"type": ["integer", "null"], "description": "Simplify subdivision level forced for this call, or null when the preview mode turned Simplify off or kept the scene's."},
-                    "camera": {"type": ["string", "null"], "description": "The camera override, or null when the scene camera (and its markers) chose the camera."},
+                    "camera": {"type": ["string", "null"], "description": "The camera rendered through (null only when the scene has none)."},
+                    "camera_source": {"type": ["string", "null"], "enum": ["override", "marker", "scene", null], "description": "Where camera came from: the camera param, the camera-bound timeline marker active at the frame, or scene.camera."},
                 }),
             ),
             examples: vec![
@@ -360,7 +361,8 @@ pub fn specs() -> Vec<CommandSpec> {
                 true,
                 json!({
                     "file_format": {"type": "string", "description": "File format written (file_format param, else the scene's)."},
-                    "camera": {"type": ["string", "null"], "description": "The camera override, or null when the scene camera (and its markers) chose the camera."},
+                    "camera": {"type": ["string", "null"], "description": "The camera rendered through (null only when the scene has none)."},
+                    "camera_source": {"type": ["string", "null"], "enum": ["override", "marker", "scene", null], "description": "Where camera came from: the camera param, the camera-bound timeline marker active at the frame, or scene.camera."},
                 }),
             ),
             examples: vec![

@@ -104,12 +104,18 @@ fn render_overrides_leave_the_scene_unchanged() {
 
     // camera renders through another camera for this call only.
     let frame = ok!("render.frame", json!({"path": out, "camera": "CamG"}));
-    assert_eq!(frame["camera"], "CamG");
+    assert_eq!(
+        (&frame["camera"], &frame["camera_source"]),
+        (&json!("CamG"), &json!("override"))
+    );
     assert_eq!(centre_colour(&out), 1, "rendered through CamG");
     let active = ok!("rna.get", json!({"path": "scene.camera"}));
     assert_eq!(active["value"], "CamR", "scene.camera restored");
     let plain = ok!("render.frame", json!({"path": out}));
-    assert_eq!(plain["camera"], Value::Null);
+    assert_eq!(
+        (&plain["camera"], &plain["camera_source"]),
+        (&json!("CamR"), &json!("scene"))
+    );
     assert_eq!(centre_colour(&out), 0, "back to the scene camera");
 
     // A camera-bound marker would switch the camera at render time: the override wins and the
@@ -128,7 +134,11 @@ fn render_overrides_leave_the_scene_unchanged() {
         markers["markers"][0]["camera"], "CamB",
         "marker camera restored"
     );
-    ok!("render.frame", json!({"path": out, "frame": 1}));
+    let marked = ok!("render.frame", json!({"path": out, "frame": 1}));
+    assert_eq!(
+        (&marked["camera"], &marked["camera_source"]),
+        (&json!("CamB"), &json!("marker"))
+    );
     assert_eq!(centre_colour(&out), 2, "the marker still switches cameras");
 
     // film_transparent renders this call with alpha (an RGBA PNG) and leaves the scene opaque.

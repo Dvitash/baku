@@ -688,6 +688,27 @@ impl Drop for CameraOverride<'_> {
     }
 }
 
+/// The camera a render at `frame` goes through and where it comes from: the `camera` override,
+/// the camera-bound marker active at that frame, or scene.camera (null, null without any).
+fn camera_used(
+    eng: &BlenderEngine,
+    params: &Value,
+    frame: i32,
+) -> Result<(Option<String>, Option<&'static str>), CommandError> {
+    if let Some(camera) = get_str(params, "camera")? {
+        return Ok((Some(camera.to_string()), Some("override")));
+    }
+    let (shots, _) = crate::shots::scene_shots(eng, frame, frame);
+    Ok(match shots.into_iter().next() {
+        Some(shot) => (Some(shot.camera), Some("marker")),
+        None => {
+            let camera = rna_str(eng, "scene.camera");
+            let source = camera.is_some().then_some("scene");
+            (camera, source)
+        }
+    })
+}
+
 fn set_camera_pointer(
     eng: &BlenderEngine,
     path: &str,
@@ -2165,6 +2186,7 @@ pub fn handle_preview(ctx: &mut CommandContext<'_>, params: &Value) -> Result<Va
     );
     ensure_parent(&out)?;
 
+    let (camera_name, camera_source) = camera_used(eng, params, frame)?;
     let camera = CameraOverride::apply(eng, params)?;
     let alpha = film_transparent(eng);
     let (image, res) = render_frame_rgba(
@@ -2214,7 +2236,8 @@ pub fn handle_preview(ctx: &mut CommandContext<'_>, params: &Value) -> Result<Va
         "engine": engine,
         "samples": samples,
         "simplify_subdiv": if simplify >= 0 { json!(simplify) } else { Value::Null },
-        "camera": get_str(params, "camera")?,
+        "camera": camera_name,
+        "camera_source": camera_source,
         "stats": stats,
         "inline_thumbnail": inline_thumbnail,
     }))
@@ -2287,6 +2310,7 @@ pub fn handle_frame(ctx: &mut CommandContext<'_>, params: &Value) -> Result<Valu
     )? as u32;
 
     ensure_cycles_default_device(ctx, engine)?;
+    let (camera_name, camera_source) = camera_used(eng, params, frame)?;
     let camera = CameraOverride::apply(eng, params)?;
     let film = FilmOverride::apply(eng, params)?;
     let alpha = film_transparent(eng);
@@ -2383,7 +2407,8 @@ pub fn handle_frame(ctx: &mut CommandContext<'_>, params: &Value) -> Result<Valu
         "first_render_in_session": first_render_in_session,
         "elapsed_ms": ms_since(started),
         "file_format": format,
-        "camera": get_str(params, "camera")?,
+        "camera": camera_name,
+        "camera_source": camera_source,
         "stats": stats,
         "inline_thumbnail": thumbnail,
         "warnings": warnings,
