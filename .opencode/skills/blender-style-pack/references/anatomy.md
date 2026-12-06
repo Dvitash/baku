@@ -1,0 +1,115 @@
+# Anatomy of a style pack
+
+Folder layout, what each file does, how a pack plugs into the shared kit, and the README template. Paths are relative to the kit root (`blender-kit/` in the kit repository): shared code in `lib/` and `tools/`, packs in `styles/<style>/`, productions in `productions/<film>/` (git-ignored), every render in `out/` (git-ignored).
+
+## Layout
+
+```
+styles/<style>/
+  <style>lib.py      setup(scene), PAL, material constructors, shapes, set pieces, UI pieces, light, camera, cuts,
+                     key helpers, finish()
+  <figure>.py        the figure: skins the kit rig, adds face/look controls, returns {'ctrl', 'rig', 'parts', ...}
+  <motion>.py        Take: pose/move verbs in the style's motion character, bake()
+  set_materials.py   scenekit set roles -> the style's materials             (register(sets))
+  biped_skin.py      a Skin for the kit's generic puppet, if it fits the look  (PB.register_skin)
+  face_adapter.py    generic face controls -> this figure's controls          (register(face))
+  lab_stage.py       a head close-up stage for the kit's face lab, optional  (stage(kit, res, samples))
+  build.py           the demo: one set, one or two figures, one cut, every main control once; --save, --flags
+  render.sh          build -> blender-agent render.sequence inside the GPU gate -> encode -> strip
+  README.md          look, files, controls, render, measured costs, staging rules, type, weaknesses
+  tests/             unit tests for pure helpers, bpy tests for skins/adapters/controls
+```
+
+Not every pack needs every interface file: three of the six packs skinned the rig directly and shipped no `biped_skin.py` or `face_adapter.py`. Ship an interface file when the kit has a caller for it.
+
+Measured sizes of working packs (library + figure + motion + demo): 1,000 to 1,350 lines for the three invented in one day. The oldest pack grew to about 6,500 lines, mostly one room or prop module per scene, each with its materials baked in; later scenes still built their own rooms instead of reusing them.
+
+## What goes where
+
+| Thing | Where | Why |
+|---|---|---|
+| Render engine, samples, size when it is part of the look, view transform, film filter | `setup()` in the library | A render call should not have to know the look; one-bit and pixel styles break if a caller passes samples or a size |
+| Palette and material constructors | library | One argument changes a colour; all materials go through one grade point (needed for knobs) |
+| Set and prop builders | library, taking material **roles** or a material function, not hard-coded materials | Room and prop modules written with one style's materials baked in could not be reused by any other style (10 such modules in one night) |
+| Figure rig | the kit's `character.rig`; the pack adds a skin and look controls | The rig's controls (`cog_*`, `hand_*`, `head_*`, feet, `sit`) are shared, so motion helpers and face adapters work across packs |
+| Motion character (eased, sprung, popped, on 1s/2s/3s) | the pack's `Take` | It is the look as much as the shader is |
+| In-world UI primitives (rect, text, lines, frame, group, cursor) | library | Generic; the app's layout is production content |
+| A specific app screen, sign text, a character's name, a story prop | production only | Pack stays generic and shareable |
+| Driver helper, key DSL | the pack, until a second pack needs the same thing; then `lib/bkit.py` | Avoid shared code shaped by one look |
+
+## Kit interfaces
+
+All four follow one pattern: the kit keeps a registry; a lookup by name that misses imports `styles/<name>/<file>.py` with `importlib.util.spec_from_file_location` and calls its `register(...)`; still missing raises. A style can also register in-process (tests do: `PB.register_skin('probe', Probe)`).
+
+```python
+# styles/<style>/set_materials.py  -> scenekit.sets.style_matfn('<style>')
+import os, sys
+HERE = os.path.dirname(os.path.abspath(__file__))
+if HERE not in sys.path:
+    sys.path.insert(0, HERE)
+
+def matfn(pal, **opts):
+    cache = {}
+    import mystylelib as L                       # imported inside: loading the module stays cheap
+    def mat(role, color=None):
+        key = (role, color)
+        if key not in cache:
+            cache[key] = L.material('set_' + role, color or pal.get(role, (0.6, 0.6, 0.6)))
+        return cache[key]
+    return mat
+
+def register(sets):
+    sets.register_set_materials('<style>', matfn)
+```
+
+```python
+# styles/<style>/biped_skin.py  -> character.puppet_biped.build_puppet(name, skin='<style>')
+from character import puppet_biped as PB
+class MySkin(PB.Skin):
+    palette = dict(skin='#...', shirt='#...', ...)
+    shading = 'band'                             # or 'lit': scenekit's neutral mode names
+    def mat(self, key): ...
+PB.register_skin('<style>', MySkin)
+```
+
+```python
+# styles/<style>/face_adapter.py  -> character.face.adapt(values, '<style>')
+F = None
+def _adapt(values, props):
+    v = F.full(values)                           # every generic face control, defaults filled
+    return {...}                                 # this rig's control values
+DROPPED = {'<style>': {'cheek_l', 'cheek_r', ...}}  # generic controls this rig cannot show, reported
+def register(face):
+    global F; F = face
+    face.register_adapter('<style>', _adapt, DROPPED)
+```
+
+`lab_stage.py` exposes `stage(kit, res, samples, **_)` returning `(ctrl, rig_name)` for the kit's face lab.
+
+**Rules for the interfaces**
+
+- **Lazy and by name.** Shared code never `import`s a style module at top level. Why: shared tests and labs then run with no pack present, and a broken pack breaks only callers that ask for it.
+- **Neutral names in shared code.** Shading modes are `lit` and `band`, walk styles `plain` and `pushed`; old style-named aliases stay as deprecated with a `FutureWarning` for one cycle. Why: style names in `lib/` invite style code into `lib/`; it took three commits to move it back out.
+- **Cache per role/key.** A set asks for the same role dozens of times; a new material per call means a new shader per call (compile cost, see `costs-and-tests.md`).
+- **Report what cannot be shown.** A face adapter lists the generic controls its rig drops, so a production sees "cheek not available" instead of a dead control.
+
+## README template
+
+```markdown
+# <style>
+One paragraph: what it looks like and how it moves.
+
+## Look        one line per decision: render, colours, tone, line, light, camera, shapes, figures, motion, screens, grade
+## Files       table: file | what
+## Controls    per controller: names (ranges in the code's id_properties_ui). "Every control is a custom property with a
+               range and a description; everything below is a simple-expression driver."
+## <Knob family> (opt-in)   what each knob does, range, cost; "nothing here changes the default look (checked on N frames)"
+## Type        smallest readable cap height in pixels, glyph collisions measured, what the pack draws itself
+## Rendering   the exact command; device/session needs (e.g. Cycles device per session); encode specifics
+## Measured    machine, engine, path; table: what | size | samples | cost (build s with objects/drivers; ms/frame
+               steady and first; a long scene; a still; encode)
+## Staging rules that came out of use
+## Weaknesses  what the look cannot do; what breaks it (smoothing, bitrate, camera moves)
+```
+
+Keep the README the index: an agent should be able to write a production from it, the demo and the control list without opening the library. Update it in the same commit as the code.

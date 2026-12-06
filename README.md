@@ -278,6 +278,7 @@ afterwards. If you ran a manual session, stop it with `ba daemon stop`.
 - `docs/ARCHITECTURE.md`, `docs/PROTOCOL.md` - process topology and socket framing.
 - `REWRITE.md`, `WORKPACKAGES.md` - measured baseline and the 18-package map.
 - `crates/ba-spec/src/specs/` - the single source of truth for commands.
+- `.opencode/skills/blender-style-pack/` - skill: build, extend and film with a Blender style pack through ba.
 
 ## Development
 
