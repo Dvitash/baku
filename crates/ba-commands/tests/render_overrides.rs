@@ -131,6 +131,18 @@ fn render_overrides_leave_the_scene_unchanged() {
     ok!("render.frame", json!({"path": out, "frame": 1}));
     assert_eq!(centre_colour(&out), 2, "the marker still switches cameras");
 
+    // film_transparent renders this call with alpha (an RGBA PNG) and leaves the scene opaque.
+    let png_colour_type = |path: &str| std::fs::read(path).unwrap()[25];
+    ok!(
+        "render.frame",
+        json!({"path": out, "film_transparent": true})
+    );
+    assert_eq!(png_colour_type(&out), 6, "RGBA with film_transparent");
+    let film = ok!("rna.get", json!({"path": "scene.render.film_transparent"}));
+    assert_eq!(film["value"], false, "film_transparent restored");
+    ok!("render.frame", json!({"path": out}));
+    assert_eq!(png_colour_type(&out), 2, "RGB without it");
+
     let missing = call("render.frame", json!({"path": out, "camera": "Nope"}), None).unwrap_err();
     assert_eq!(missing.code, ErrorCode::NotFound);
     assert_eq!(missing.message, "Camera 'Nope' not found");

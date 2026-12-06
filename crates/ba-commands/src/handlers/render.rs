@@ -596,6 +596,35 @@ impl Drop for SceneFormatGuard<'_> {
     }
 }
 
+/// render.frame's `film_transparent` for one call: written to the scene when it differs, restored
+/// on drop.
+struct FilmOverride<'a> {
+    eng: &'a BlenderEngine,
+    previous: Option<bool>,
+}
+
+impl<'a> FilmOverride<'a> {
+    fn apply(eng: &'a BlenderEngine, params: &Value) -> Result<Self, CommandError> {
+        let previous = match get_bool(params, "film_transparent")? {
+            Some(v) if v != film_transparent(eng) => {
+                eng.rna_set_bool("scene.render.film_transparent", v)
+                    .map_err(|e| err_hint(e, "Could not change film_transparent."))?;
+                Some(!v)
+            }
+            _ => None,
+        };
+        Ok(Self { eng, previous })
+    }
+}
+
+impl Drop for FilmOverride<'_> {
+    fn drop(&mut self) {
+        if let Some(v) = self.previous {
+            let _ = self.eng.rna_set_bool("scene.render.film_transparent", v);
+        }
+    }
+}
+
 /// Renders one call through the `camera` param: scene.camera is set to it and camera-bound
 /// timeline markers (which switch the camera per frame at render time, see `crate::shots`)
 /// are unbound, then both are restored on drop.
@@ -2259,6 +2288,7 @@ pub fn handle_frame(ctx: &mut CommandContext<'_>, params: &Value) -> Result<Valu
 
     ensure_cycles_default_device(ctx, engine)?;
     let camera = CameraOverride::apply(eng, params)?;
+    let film = FilmOverride::apply(eng, params)?;
     let alpha = film_transparent(eng);
     let mut warnings: Vec<String> = Vec::new();
 
@@ -2336,6 +2366,7 @@ pub fn handle_frame(ctx: &mut CommandContext<'_>, params: &Value) -> Result<Valu
         };
         (res.width, res.height, res.render_ms, bytes, stats, thumb)
     };
+    drop(film);
     drop(camera);
     let engine_name = engine
         .map(str::to_string)
