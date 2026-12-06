@@ -38,6 +38,7 @@ fn call(
             ba_commands::handlers::compositor::handle_configure(&mut ctx, &params)
         }
         "compositor.apply" => ba_commands::handlers::compositor::handle_apply(&mut ctx, &params),
+        "scene.validate" => ba_commands::handlers::scene::handle_validate(&mut ctx, &params),
         other => panic!("test dispatch: unknown command {other}"),
     }
 }
@@ -1328,6 +1329,33 @@ fn rs07_materials_nodes_geonodes_compositor() {
             .iter()
             .any(|v| v == "domain")
     );
+
+    // Empty base mesh with a Geometry Nodes modifier generating geometry must NOT
+    // trigger a false-positive `empty_mesh` warning in scene.validate.
+    eng.object_create("MESH", "GnGenerated")
+        .expect("empty mesh for GN");
+    call(
+        "geonodes.apply",
+        json!({
+            "object": "GnGenerated",
+            "group_name": "WP08_GenCube",
+            "nodes": [{"name": "CubeGen", "type": "GeometryNodeMeshCube"}],
+            "links": [{"from": "CubeGen.Mesh", "to": "Group Output.Geometry"}]
+        }),
+    )
+    .expect("GN mesh cube");
+    {
+        let report = call("scene.validate", json!({})).expect("scene.validate");
+        let has_false_empty = report["issues"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|i| i["code"] == "empty_mesh" && i["object"] == "GnGenerated");
+        assert!(
+            !has_false_empty,
+            "scene.validate falsely flagged GN-generated mesh as empty_mesh: {report}"
+        );
+    }
 
     let err = call("geonodes.inspect", json!({"object": "Sphere"})).unwrap_err();
     assert_eq!(err.code, ba_protocol::ErrorCode::NotFound);

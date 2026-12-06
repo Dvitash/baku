@@ -156,6 +156,21 @@ fn get_bool(params: &Value, key: &str) -> Result<Option<bool>, CommandError> {
     }
 }
 
+/// Read output file path from `out` (canonical) or `path` (alias for consistency with session.open/save).
+fn get_out_param(params: &Value) -> Result<Option<&str>, CommandError> {
+    let out = get_str(params, "out")?;
+    let path = get_str(params, "path")?;
+    match (out, path) {
+        (Some(a), Some(b)) if a != b => Err(invalid(
+            format!("Conflicting 'out' ('{a}') and 'path' ('{b}') parameters"),
+            "Pass either 'out' (preferred for render outputs) or its alias 'path', not different values.",
+        )),
+        (Some(a), _) => Ok(Some(a)),
+        (None, Some(b)) => Ok(Some(b)),
+        (None, None) => Ok(None),
+    }
+}
+
 fn get_str<'a>(params: &'a Value, key: &str) -> Result<Option<&'a str>, CommandError> {
     match params.get(key) {
         None | Some(Value::Null) => Ok(None),
@@ -1463,12 +1478,19 @@ fn render_frame_rgba(
 
 fn find_anim_file(dir: &Path, prefix: &str, frame: i32) -> Option<PathBuf> {
     for entry in std::fs::read_dir(dir).ok()?.flatten() {
-        let name = entry.file_name();
-        let name = name.to_string_lossy();
-        if let Some(suffix) = name.strip_prefix(prefix)
+        let path = entry.path();
+        if !path.is_file() {
+            continue;
+        }
+        // Match using Path::file_stem so both extensionless ("tile_0001") and
+        // extension-bearing ("tile_0001.tga", "tile_0001.png") outputs resolve.
+        let Some(stem) = path.file_stem().and_then(|s| s.to_str()) else {
+            continue;
+        };
+        if let Some(suffix) = stem.strip_prefix(prefix)
             && suffix.parse::<i64>().ok() == Some(frame as i64)
         {
-            return Some(entry.path());
+            return Some(path);
         }
     }
     None
@@ -1773,7 +1795,7 @@ pub fn handle_preview(ctx: &mut CommandContext<'_>, params: &Value) -> Result<Va
     let samples = check_range("samples", get_i32(params, "samples")?.unwrap_or(4), 1, 4096)?;
 
     let out = resolve_output(
-        get_str(params, "out")?,
+        get_out_param(params)?,
         "preview",
         frame,
         "PNG",
@@ -1883,7 +1905,7 @@ pub fn handle_frame(ctx: &mut CommandContext<'_>, params: &Value) -> Result<Valu
     }
 
     let out = resolve_output(
-        get_str(params, "out")?,
+        get_out_param(params)?,
         "frame",
         frame,
         &format,
@@ -2064,7 +2086,7 @@ pub fn handle_contact_sheet(
         (tile_width / 80).min(tile_height / 45).max(1)
     };
 
-    let out = match get_str(params, "out")? {
+    let out = match get_out_param(params)? {
         None => unique_path(&ctx.state.shm_dir, "contact").with_extension("png"),
         Some(raw) if raw.ends_with('/') || raw.ends_with('\\') => {
             abs_path(raw).join("contact_sheet.png")
@@ -2129,35 +2151,64 @@ pub fn handle_contact_sheet(
     drop(guard);
     render_result?;
 
-    let mut tiles = Vec::with_capacity(frames.len());
+    let mut tile_paths = Vec::with_capacity(frames.len());
     for frame in &frames {
-        let path = anim_file(tile_dir.path(), "tile_", *frame)?;
-        let bytes = std::fs::read(&path).map_err(|e| {
-            io_err(
-                format!("Could not read rendered tile {}: {}", path.display(), e),
-                "Check the session scratch directory for free space.",
-            )
-        })?;
-        let image = decode_tga(&bytes).map_err(|e| {
-            CommandError::new(
-                ErrorCode::BlenderError,
-                format!(
-                    "Could not decode contact-sheet tile {}: {}",
-                    path.display(),
-                    e
-                ),
-            )
-            .with_hint(
-                "This is an internal raster-format mismatch; please report the Blender build.",
-            )
-        })?;
-        tiles.push((*frame, image));
+        tile_paths.push((*frame, anim_file(tile_dir.path(), "tile_", *frame)?));
     }
+    let first_is_png = tile_paths
+        .first()
+        .and_then(|(_, p)| std::fs::read(p).ok())
+        .is_some_and(|b| b.starts_with(&[0x89, b'P', b'N', b'G']));
 
     let compose_start = Instant::now();
-    let sheet = compose_tiles(&tiles, tile_width, tile_height, cols, border, label_scale)?;
-    let png = encode_png(&sheet, false);
-    write_bytes(&out, &png)?;
+    let (sheet_w_out, sheet_h_out, png_len) = if first_is_png {
+        let imaging_tiles: Vec<ba_imaging::ContactSheetTile> = tile_paths
+            .iter()
+            .map(|(frame, path)| ba_imaging::ContactSheetTile::new(path.clone(), *frame as i64))
+            .collect();
+        let info = ba_imaging::compose_contact_sheet(
+            &imaging_tiles,
+            cols as usize,
+            border,
+            label_scale,
+            &out,
+        )
+        .map_err(|e| {
+            CommandError::new(
+                ErrorCode::BlenderError,
+                format!("Could not compose PNG contact sheet: {e}"),
+            )
+        })?;
+        (info.width, info.height, info.bytes)
+    } else {
+        let mut tiles = Vec::with_capacity(tile_paths.len());
+        for (frame, path) in &tile_paths {
+            let bytes = std::fs::read(path).map_err(|e| {
+                io_err(
+                    format!("Could not read rendered tile {}: {}", path.display(), e),
+                    "Check the session scratch directory for free space.",
+                )
+            })?;
+            let image = decode_tga(&bytes).map_err(|e| {
+                CommandError::new(
+                    ErrorCode::BlenderError,
+                    format!(
+                        "Could not decode contact-sheet tile {}: {}",
+                        path.display(),
+                        e
+                    ),
+                )
+                .with_hint(
+                    "This is an internal raster-format mismatch; please report the Blender build.",
+                )
+            })?;
+            tiles.push((*frame, image));
+        }
+        let sheet = compose_tiles(&tiles, tile_width, tile_height, cols, border, label_scale)?;
+        let png = encode_png(&sheet, false);
+        write_bytes(&out, &png)?;
+        (sheet.width, sheet.height, png.len() as u64)
+    };
     let compose_ms = ms_since(compose_start);
     let stats = image_stats_json(&out)?;
 
@@ -2182,8 +2233,8 @@ pub fn handle_contact_sheet(
 
     Ok(json!({
         "path": out.to_string_lossy(),
-        "width": sheet.width,
-        "height": sheet.height,
+        "width": sheet_w_out,
+        "height": sheet_h_out,
         "cols": cols,
         "rows": rows,
         "frames": frames,
@@ -2191,7 +2242,7 @@ pub fn handle_contact_sheet(
         "frame_times_ms": frame_times,
         "total_ms": ms_since(started),
         "compose_ms": compose_ms,
-        "bytes": png.len() as u64,
+        "bytes": png_len,
         "tile_width": tile_width,
         "tile_height": tile_height,
         "label_scale": label_scale,
@@ -2450,11 +2501,20 @@ pub fn handle_sequence(
     let mut frame_files = Vec::with_capacity(frames.len());
     let mut missing = Vec::new();
     for frame in &frames {
-        let path = frame_png_path(&out_dir, *frame);
-        if !path.is_file() {
-            missing.push(path.to_string_lossy().into_owned());
+        let exact = frame_png_path(&out_dir, *frame);
+        let resolved = if exact.is_file() {
+            Some(exact)
+        } else {
+            find_anim_file(&out_dir, "frame_", *frame)
+        };
+        match resolved {
+            Some(path) => frame_files.push(path.to_string_lossy().into_owned()),
+            None => missing.push(
+                frame_png_path(&out_dir, *frame)
+                    .to_string_lossy()
+                    .into_owned(),
+            ),
         }
-        frame_files.push(path.to_string_lossy().into_owned());
     }
     if !missing.is_empty() {
         return Err(CommandError::new(
@@ -2599,6 +2659,48 @@ mod tests {
         let stats = ba_imaging::compute_image_stats(&path).unwrap();
         assert_eq!((stats.width, stats.height), (3, 2));
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn anim_file_discovery_handles_use_file_extension_on_and_off() {
+        let dir = std::env::temp_dir().join(format!("ba_anim_ext_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let no_ext = dir.join("tile_0001");
+        std::fs::write(&no_ext, b"tga").unwrap();
+        assert_eq!(anim_file(&dir, "tile_", 1).unwrap(), no_ext);
+
+        let with_png = dir.join("tile_0002.png");
+        let with_tga = dir.join("tile_0003.tga");
+        let seq_png = dir.join("frame_0012.png");
+        std::fs::write(&with_png, b"png").unwrap();
+        std::fs::write(&with_tga, b"tga").unwrap();
+        std::fs::write(&seq_png, b"png").unwrap();
+
+        assert_eq!(anim_file(&dir, "tile_", 2).unwrap(), with_png);
+        assert_eq!(anim_file(&dir, "tile_", 3).unwrap(), with_tga);
+        assert_eq!(find_anim_file(&dir, "frame_", 12).unwrap(), seq_png);
+        assert!(find_anim_file(&dir, "tile_", 99).is_none());
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn out_and_path_alias_resolution() {
+        assert_eq!(
+            get_out_param(&json!({"out": "/tmp/a.png"})).unwrap(),
+            Some("/tmp/a.png")
+        );
+        assert_eq!(
+            get_out_param(&json!({"path": "/tmp/b.png"})).unwrap(),
+            Some("/tmp/b.png")
+        );
+        assert_eq!(
+            get_out_param(&json!({"out": "/tmp/a.png", "path": "/tmp/a.png"})).unwrap(),
+            Some("/tmp/a.png")
+        );
+        assert!(get_out_param(&json!({"out": "/tmp/a.png", "path": "/tmp/b.png"})).is_err());
     }
 
     #[test]

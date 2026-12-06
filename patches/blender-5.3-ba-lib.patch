@@ -433,10 +433,18 @@ index 24488c3a..73563576 100644
    }
    else {
 diff --git a/source/blender/render/RE_pipeline.h b/source/blender/render/RE_pipeline.h
-index 07a58cb3..9ab82e30 100644
+index 07a58cb3..8940c94b 100644
 --- a/source/blender/render/RE_pipeline.h
 +++ b/source/blender/render/RE_pipeline.h
-@@ -385,6 +385,14 @@ void RE_RenderAnim(struct Render *re,
+@@ -220,6 +220,7 @@ void RE_FreeAllPersistentData();
+  * Free persistent render data, optionally only for the given scene.
+  */
+ void RE_FreePersistentData(const struct Scene *scene);
++void RE_MarkHeadlessSceneMutated();
+ 
+ /**
+  * Free cached GPU textures to reduce memory usage.
+@@ -385,6 +386,14 @@ void RE_RenderAnim(struct Render *re,
                     int sfra,
                     int efra,
                     int tfra);
@@ -452,11 +460,30 @@ index 07a58cb3..9ab82e30 100644
  void RE_RenderFreestyleStrokes(struct Render *re,
                                 struct Main *bmain,
 diff --git a/source/blender/render/intern/engine.cc b/source/blender/render/intern/engine.cc
-index df4b328c..3a678039 100644
+index df4b328c..aa8e1f75 100644
 --- a/source/blender/render/intern/engine.cc
 +++ b/source/blender/render/intern/engine.cc
-@@ -656,6 +656,12 @@ RenderData *RE_engine_get_render_data(Render *re)
+@@ -6,6 +6,7 @@
+  * \ingroup render
+  */
  
++#include <atomic>
+ #include <cstddef>
+ #include <cstdlib>
+ #include <cstring>
+@@ -654,8 +655,23 @@ RenderData *RE_engine_get_render_data(Render *re)
+   return &re->r;
+ }
+ 
++static std::atomic<uint64_t> g_headless_scene_mutation_gen{1};
++static uint64_t g_headless_last_eval_gen = 0;
++static Depsgraph *g_headless_last_eval_dg = nullptr;
++
++void RE_MarkHeadlessSceneMutated()
++{
++  g_headless_scene_mutation_gen.fetch_add(1, std::memory_order_release);
++}
++
  bool RE_engine_use_persistent_data(RenderEngine *engine)
  {
 +  /* In single-threaded headless mode the offscreen GPU context lives on
@@ -468,25 +495,31 @@ index df4b328c..3a678039 100644
    /* Re-rendering is not supported with GPU contexts, since the GPU context
     * is destroyed when the render thread exists. */
    return (engine->re->r.mode & R_PERSISTENT_DATA) && !(engine->type->flag & RE_USE_GPU_CONTEXT);
-@@ -723,8 +729,15 @@ static void engine_depsgraph_init(RenderEngine *engine, ViewLayer *view_layer)
+@@ -723,8 +739,21 @@ static void engine_depsgraph_init(RenderEngine *engine, ViewLayer *view_layer)
      }
    }
    else {
 -    /* Go through update with full Python callbacks for regular render. */
 -    BKE_scene_graph_update_for_newframe_ex(engine->depsgraph, false);
-+    if (G.background && reuse_depsgraph && engine->depsgraph &&
-+        DEG_get_ctime(engine->depsgraph) == BKE_scene_frame_get(scene))
-+    {
-+      DEG_graph_relations_update(engine->depsgraph);
++    const uint64_t cur_mut_gen = g_headless_scene_mutation_gen.load(std::memory_order_acquire);
++    const bool pure_unchanged_repeat = G.background && reuse_depsgraph &&
++                                       engine->depsgraph != nullptr &&
++                                       g_headless_last_eval_dg == engine->depsgraph &&
++                                       g_headless_last_eval_gen == cur_mut_gen &&
++                                       DEG_get_ctime(engine->depsgraph) == BKE_scene_frame_get(scene);
++    if (pure_unchanged_repeat) {
 +      BKE_scene_graph_update_tagged(engine->depsgraph, bmain);
 +    }
 +    else {
 +      BKE_scene_graph_update_for_newframe_ex(engine->depsgraph, false);
++      g_headless_last_eval_dg = engine->depsgraph;
++      g_headless_last_eval_gen = cur_mut_gen;
 +    }
++
    }
  
    engine->has_grease_pencil = DRW_render_check_grease_pencil(engine->depsgraph);
-@@ -1036,9 +1049,14 @@ bool RE_engine_render(Render *re, bool do_all)
+@@ -1036,9 +1065,14 @@ bool RE_engine_render(Render *re, bool do_all)
      }
    }
  
@@ -675,10 +708,10 @@ index 75b66379..4d5aa553 100644
          TARGETS blender_cpu_check
 diff --git a/source/creator/ba_shim.cc b/source/creator/ba_shim.cc
 new file mode 100644
-index 00000000..54f1f38e
+index 00000000..b18717a0
 --- /dev/null
 +++ b/source/creator/ba_shim.cc
-@@ -0,0 +1,2576 @@
+@@ -0,0 +1,2645 @@
 +/* SPDX-FileCopyrightText: 2026 blender-agent contributors
 + * SPDX-License-Identifier: GPL-3.0-or-later
 + */
@@ -754,6 +787,7 @@ index 00000000..54f1f38e
 +#include "GPU_context.hh"
 +#include "GPU_platform.hh"
 +
++#include "IMB_colormanagement.hh"
 +#include "IMB_imbuf_types.hh"
 +
 +#include "RNA_access.hh"
@@ -1440,6 +1474,46 @@ index 00000000..54f1f38e
 +  }
 +}
 +
++void ba_mark_scene_mutated(bool drop_persistent)
++{
++  RE_MarkHeadlessSceneMutated();
++  if (drop_persistent) {
++    RE_FreePersistentData(nullptr);
++    if (bContext *C = ba_creator_context()) {
++      if (Main *bmain = CTX_data_main(C)) {
++        for (Object &ob : bmain->objects) {
++          DEG_id_tag_update(
++              &ob.id,
++              ID_RECALC_PARAMETERS | ID_RECALC_ANIMATION | ID_RECALC_TRANSFORM |
++                  ID_RECALC_GEOMETRY | ID_RECALC_SHADING | ID_RECALC_SYNC_TO_EVAL);
++        }
++        for (bAction &act : bmain->actions) {
++          DEG_id_tag_update(&act.id, ID_RECALC_ANIMATION | ID_RECALC_SYNC_TO_EVAL);
++        }
++        for (Material &ma : bmain->materials) {
++          DEG_id_tag_update(
++              &ma.id, ID_RECALC_PARAMETERS | ID_RECALC_SHADING | ID_RECALC_NTREE_OUTPUT | ID_RECALC_SYNC_TO_EVAL);
++        }
++        for (bNodeTree &nt : bmain->nodetrees) {
++          DEG_id_tag_update(
++              &nt.id, ID_RECALC_PARAMETERS | ID_RECALC_SHADING | ID_RECALC_NTREE_OUTPUT | ID_RECALC_SYNC_TO_EVAL);
++        }
++        for (World &wo : bmain->worlds) {
++          DEG_id_tag_update(
++              &wo.id, ID_RECALC_PARAMETERS | ID_RECALC_SHADING | ID_RECALC_NTREE_OUTPUT | ID_RECALC_SYNC_TO_EVAL);
++        }
++        for (Mesh &me : bmain->meshes) {
++          DEG_id_tag_update(&me.id, ID_RECALC_PARAMETERS | ID_RECALC_GEOMETRY | ID_RECALC_SYNC_TO_EVAL);
++        }
++        for (Scene &sc : bmain->scenes) {
++          DEG_id_tag_update(&sc.id, ID_RECALC_PARAMETERS | ID_RECALC_ANIMATION | ID_RECALC_SYNC_TO_EVAL);
++        }
++        DEG_relations_tag_update(bmain);
++      }
++    }
++  }
++}
++
 +bool apply_json_to_rna_prop(bContext *C,
 +                            PointerRNA *ptr,
 +                            PropertyRNA *prop,
@@ -1500,8 +1574,14 @@ index 00000000..54f1f38e
 +    }
 +    RNA_property_update(C, ptr, prop);
 +    if (ptr->owner_id) {
-+      DEG_id_tag_update(ptr->owner_id, ID_RECALC_PARAMETERS);
++      uint flags = ID_RECALC_PARAMETERS | ID_RECALC_SYNC_TO_EVAL;
++      const short idcode = GS(ptr->owner_id->name);
++      if (idcode == ID_OB) flags |= ID_RECALC_TRANSFORM | ID_RECALC_GEOMETRY;
++      else if (idcode == ID_MA || idcode == ID_NT || idcode == ID_WO) flags |= ID_RECALC_SHADING | ID_RECALC_NTREE_OUTPUT;
++      else if (idcode == ID_ME || idcode == ID_CU_LEGACY) flags |= ID_RECALC_GEOMETRY;
++      DEG_id_tag_update(ptr->owner_id, flags);
 +    }
++    ba_mark_scene_mutated(false);
 +    return true;
 +  }
 +
@@ -1622,8 +1702,14 @@ index 00000000..54f1f38e
 +
 +  RNA_property_update(C, ptr, prop);
 +  if (ptr->owner_id) {
-+    DEG_id_tag_update(ptr->owner_id, ID_RECALC_PARAMETERS);
++    uint flags = ID_RECALC_PARAMETERS | ID_RECALC_SYNC_TO_EVAL;
++    const short idcode = GS(ptr->owner_id->name);
++    if (idcode == ID_OB) flags |= ID_RECALC_TRANSFORM | ID_RECALC_GEOMETRY;
++    else if (idcode == ID_MA || idcode == ID_NT || idcode == ID_WO) flags |= ID_RECALC_SHADING | ID_RECALC_NTREE_OUTPUT;
++    else if (idcode == ID_ME || idcode == ID_CU_LEGACY) flags |= ID_RECALC_GEOMETRY;
++    DEG_id_tag_update(ptr->owner_id, flags);
 +  }
++  ba_mark_scene_mutated(false);
 +  return true;
 +}
 +
@@ -1866,7 +1952,8 @@ index 00000000..54f1f38e
 +      default: set_error("Existing custom property is not numeric"); return BA_ERR_INVALID_STATE;
 +    }
 +  }
-+  DEG_id_tag_update(&ob->id, ID_RECALC_PARAMETERS);
++  DEG_id_tag_update(&ob->id, ID_RECALC_PARAMETERS | ID_RECALC_SYNC_TO_EVAL);
++  ba_mark_scene_mutated(false);
 +  return BA_OK;
 +}
 +
@@ -2184,7 +2271,8 @@ index 00000000..54f1f38e
 +      else created->append_str(k);
 +    }
 +
-+    DEG_id_tag_update(&ob->id, ID_RECALC_PARAMETERS);
++    DEG_id_tag_update(&ob->id, ID_RECALC_PARAMETERS | ID_RECALC_SYNC_TO_EVAL);
++    ba_mark_scene_mutated(false);
 +    auto out = std::make_shared<DictionaryValue>();
 +    out->append("created", created);
 +    out->append("updated", updated);
@@ -2217,6 +2305,7 @@ index 00000000..54f1f38e
 +    scene->camera = ob;
 +  }
 +  DEG_relations_tag_update(bmain);
++  ba_mark_scene_mutated(false);
 +  if (out_name) *out_name = dup_cstr(std::string(ob->id.name + 2));
 +  return BA_OK;
 +}
@@ -2234,6 +2323,7 @@ index 00000000..54f1f38e
 +  BKE_id_delete(bmain, &ob->id);
 +  (void)purge_orphans;
 +  DEG_relations_tag_update(bmain);
++  ba_mark_scene_mutated(false);
 +  return BA_OK;
 +}
 +
@@ -2259,7 +2349,8 @@ index 00000000..54f1f38e
 +  if (scale3) {
 +    for (int i = 0; i < 3; ++i) ob->scale[i] = delta ? (ob->scale[i] * scale3[i]) : scale3[i];
 +  }
-+  DEG_id_tag_update(&ob->id, ID_RECALC_TRANSFORM);
++  DEG_id_tag_update(&ob->id, ID_RECALC_TRANSFORM | ID_RECALC_SYNC_TO_EVAL);
++  ba_mark_scene_mutated(false);
 +  return BA_OK;
 +}
 +
@@ -2285,7 +2376,8 @@ index 00000000..54f1f38e
 +    child->parent = parent;
 +  }
 +  DEG_relations_tag_update(bmain);
-+  DEG_id_tag_update(&child->id, ID_RECALC_TRANSFORM);
++  DEG_id_tag_update(&child->id, ID_RECALC_TRANSFORM | ID_RECALC_SYNC_TO_EVAL);
++  ba_mark_scene_mutated(false);
 +  return BA_OK;
 +}
 +
@@ -2348,7 +2440,11 @@ index 00000000..54f1f38e
 +  Mesh *dst = reinterpret_cast<Mesh *>(ob->data);
 +  BKE_mesh_nomain_to_mesh(tmp, dst, ob);
 +  DEG_id_tag_update(&dst->id, ID_RECALC_GEOMETRY);
-+  DEG_id_tag_update(&ob->id, ID_RECALC_GEOMETRY);
++  if (ob->data) {
++    DEG_id_tag_update(static_cast<ID *>(ob->data), ID_RECALC_GEOMETRY | ID_RECALC_SYNC_TO_EVAL);
++  }
++  DEG_id_tag_update(&ob->id, ID_RECALC_GEOMETRY | ID_RECALC_SYNC_TO_EVAL);
++  ba_mark_scene_mutated(false);
 +  return BA_OK;
 +}
 +
@@ -2544,6 +2640,7 @@ index 00000000..54f1f38e
 +  }
 +  scene->r.cfra = frame;
 +  scene->r.subframe = 0.0f;
++  ba_mark_scene_mutated(false);
 +  Depsgraph *depsgraph = CTX_data_ensure_evaluated_depsgraph(C);
 +  BKE_scene_graph_update_for_newframe(depsgraph);
 +  return BA_OK;
@@ -2876,17 +2973,21 @@ index 00000000..54f1f38e
 +  const float *fbuf = ibuf->float_buffer.data;
 +  const uint8_t *bbuf = ibuf->byte_buffer.data;
 +  if (fbuf) {
-+    /* Flip Y from Blender bottom-up to standard top-down RGBA8 */
++    /* Apply Blender's full color management (AgX / Filmic / Exposure / Look / sRGB OETF)
++     * before flipping Y to top-down RGBA8 so pixels match write_still PNGs identically. */
++    std::vector<uint8_t> cm_buf(total);
++    IMB_colormanagement_scene_linear_to_display_buffer(
++        cm_buf.data(),
++        fbuf,
++        static_cast<int>(w),
++        static_cast<int>(h),
++        &scene->view_settings,
++        &scene->display_settings);
 +    for (uint32_t y = 0; y < h; ++y) {
 +      const uint32_t src_y = h - 1 - y;
-+      for (uint32_t x = 0; x < w; ++x) {
-+        const size_t si = (static_cast<size_t>(src_y) * w + x) * 4;
-+        const size_t di = (static_cast<size_t>(y) * w + x) * 4;
-+        for (int c = 0; c < 4; ++c) {
-+          float v = std::clamp(fbuf[si + c], 0.0f, 1.0f);
-+          buf[di + c] = static_cast<uint8_t>(std::lround(v * 255.0f));
-+        }
-+      }
++      std::memcpy(buf + static_cast<size_t>(y) * w * 4,
++                  cm_buf.data() + static_cast<size_t>(src_y) * w * 4,
++                  static_cast<size_t>(w) * 4);
 +    }
 +  }
 +  else if (bbuf) {
@@ -3227,6 +3328,7 @@ index 00000000..54f1f38e
 +    set_error("BPY_run_string_as_string failed");
 +    return BA_ERR_BLENDER;
 +  }
++  ba_mark_scene_mutated(true);
 +  if (out_json) *out_json = dup_cstr(std::string(res_str));
 +  MEM_delete(res_str);
 +  return BA_OK;
@@ -3453,10 +3555,10 @@ index 00000000..29d672aa
 +#endif /* BA_SHIM_H */
 diff --git a/source/creator/ba_shim_anim.cc b/source/creator/ba_shim_anim.cc
 new file mode 100644
-index 00000000..79ef9022
+index 00000000..348113fb
 --- /dev/null
 +++ b/source/creator/ba_shim_anim.cc
-@@ -0,0 +1,874 @@
+@@ -0,0 +1,880 @@
 +/* SPDX-FileCopyrightText: 2026 blender-agent contributors
 + * SPDX-License-Identifier: GPL-3.0-or-later
 + *
@@ -3773,7 +3875,8 @@ index 00000000..79ef9022
 +    }
 +
 +    DEG_relations_tag_update(bmain);
-+    DEG_id_tag_update(&ob->id, ID_RECALC_TRANSFORM | ID_RECALC_PARAMETERS);
++    DEG_id_tag_update(&ob->id, ID_RECALC_ANIMATION | ID_RECALC_TRANSFORM | ID_RECALC_PARAMETERS | ID_RECALC_SYNC_TO_EVAL);
++    ba_mark_scene_mutated(false);
 +    Depsgraph *dg = CTX_data_ensure_evaluated_depsgraph(C);
 +    BKE_scene_graph_update_tagged(dg, bmain);
 +
@@ -3832,6 +3935,8 @@ index 00000000..79ef9022
 +      }
 +    }
 +    DEG_relations_tag_update(bmain);
++    DEG_id_tag_update(&ob->id, ID_RECALC_ANIMATION | ID_RECALC_TRANSFORM | ID_RECALC_PARAMETERS | ID_RECALC_SYNC_TO_EVAL);
++    ba_mark_scene_mutated(false);
 +    int remaining = ob->adt ? BLI_listbase_count(&ob->adt->drivers) : 0;
 +    auto out = std::make_shared<DictionaryValue>();
 +    out->append_str("object", ob->id.name + 2);
@@ -4015,11 +4120,12 @@ index 00000000..79ef9022
 +        }
 +      }
 +
-+      DEG_id_tag_update(&act.id, ID_RECALC_ANIMATION);
-+      DEG_id_tag_update(&ob->id, ID_RECALC_ANIMATION | ID_RECALC_TRANSFORM | ID_RECALC_PARAMETERS);
++      DEG_id_tag_update(&act.id, ID_RECALC_ANIMATION | ID_RECALC_SYNC_TO_EVAL);
++      DEG_id_tag_update(&ob->id, ID_RECALC_ANIMATION | ID_RECALC_TRANSFORM | ID_RECALC_PARAMETERS | ID_RECALC_SYNC_TO_EVAL);
 +    }
 +
 +    DEG_relations_tag_update(bmain);
++    ba_mark_scene_mutated(false);
 +    Depsgraph *dg = CTX_data_ensure_evaluated_depsgraph(C);
 +    BKE_scene_graph_update_for_newframe(dg);
 +
@@ -4188,8 +4294,10 @@ index 00000000..79ef9022
 +        }
 +      }
 +      if (action == "add" || action == "clear") {
-+        DEG_id_tag_update(&act.id, ID_RECALC_ANIMATION);
-+        DEG_id_tag_update(&ob->id, ID_RECALC_ANIMATION | ID_RECALC_TRANSFORM | ID_RECALC_PARAMETERS);
++        DEG_id_tag_update(&act.id, ID_RECALC_ANIMATION | ID_RECALC_SYNC_TO_EVAL);
++        DEG_id_tag_update(&ob->id, ID_RECALC_ANIMATION | ID_RECALC_TRANSFORM | ID_RECALC_PARAMETERS | ID_RECALC_SYNC_TO_EVAL);
++        DEG_relations_tag_update(bmain);
++        ba_mark_scene_mutated(false);
 +      }
 +    }
 +
@@ -4333,10 +4441,10 @@ index 00000000..79ef9022
 +}  // extern "C"
 diff --git a/source/creator/ba_shim_extra.cc b/source/creator/ba_shim_extra.cc
 new file mode 100644
-index 00000000..d2e4528c
+index 00000000..7e013da1
 --- /dev/null
 +++ b/source/creator/ba_shim_extra.cc
-@@ -0,0 +1,982 @@
+@@ -0,0 +1,1012 @@
 +/* SPDX-FileCopyrightText: 2026 blender-agent contributors
 + * SPDX-License-Identifier: GPL-3.0-or-later
 + *
@@ -4796,7 +4904,34 @@ index 00000000..d2e4528c
 +      }
 +      if (ob.type == OB_MESH && ob.data) {
 +        const Mesh *me = reinterpret_cast<const Mesh *>(ob.data);
-+        if (me->verts_num == 0) empty_meshes->append_str(ob.id.name + 2);
++        if (me->verts_num == 0) {
++          bool has_eval_geom = false;
++          bool has_active_nodes_mod = false;
++          for (const ModifierData &md : ob.modifiers) {
++            if (md.type == eModifierType_Nodes &&
++                (md.mode & (eModifierMode_Realtime | eModifierMode_Render)) != 0)
++            {
++              has_active_nodes_mod = true;
++              break;
++            }
++          }
++          if (has_active_nodes_mod) {
++            Depsgraph *dg = CTX_data_ensure_evaluated_depsgraph(C);
++            BKE_scene_graph_update_tagged(dg, bmain);
++            const Object *ev = DEG_get_evaluated(dg, &ob);
++            if (ev) {
++              if (const Mesh *ev_me = BKE_object_get_evaluated_mesh(ev)) {
++                if (ev_me->verts_num > 0) has_eval_geom = true;
++              }
++              if (!has_eval_geom && BKE_object_boundbox_get(const_cast<Object *>(ev)).has_value()) {
++                has_eval_geom = true;
++              }
++            }
++          }
++          if (!has_eval_geom) {
++            empty_meshes->append_str(ob.id.name + 2);
++          }
++        }
 +      }
 +      if (std::fabs(ob.scale[0]) < 1e-6f || std::fabs(ob.scale[1]) < 1e-6f || std::fabs(ob.scale[2]) < 1e-6f) {
 +        zero_scales->append_str(ob.id.name + 2);
@@ -5110,6 +5245,7 @@ index 00000000..d2e4528c
 +
 +  wmOperatorStatus st = WM_operator_name_call_ptr(C, ot, wm::OpCallContext::ExecDefault, &props, nullptr);
 +  WM_operator_properties_free(&props);
++  ba_mark_scene_mutated(true);
 +
 +  auto st_arr = out->append_array("status");
 +  if (st & OPERATOR_FINISHED) st_arr->append_str("FINISHED");
@@ -5187,6 +5323,7 @@ index 00000000..d2e4528c
 +    BLI_freelistN(&pidlist);
 +  }
 +
++  ba_mark_scene_mutated(true);
 +  out->append_int("baked_count", std::strcmp(op, "bake") == 0 ? processed : 0);
 +  out->append_int("cleared_count", std::strcmp(op, "clear") == 0 ? processed : 0);
 +  *out_json = dup_cstr(serialize_json_val(*out));
@@ -5266,6 +5403,7 @@ index 00000000..d2e4528c
 +        if (!before_objs.count(n)) imported->append_str(n);
 +      }
 +      *out_json = dup_cstr(serialize_json_val(*out));
++      ba_mark_scene_mutated(true);
 +      return BA_OK;
 +    }
 +    else {
@@ -5321,10 +5459,10 @@ index 00000000..d2e4528c
 +}  // extern "C"
 diff --git a/source/creator/ba_shim_internal.hh b/source/creator/ba_shim_internal.hh
 new file mode 100644
-index 00000000..ce4c31be
+index 00000000..d6d89546
 --- /dev/null
 +++ b/source/creator/ba_shim_internal.hh
-@@ -0,0 +1,61 @@
+@@ -0,0 +1,62 @@
 +/* SPDX-FileCopyrightText: 2026 blender-agent contributors
 + * SPDX-License-Identifier: GPL-3.0-or-later
 + */
@@ -5377,6 +5515,7 @@ index 00000000..ce4c31be
 +                                                       PointerRNA *ptr,
 +                                                       PropertyRNA *prop,
 +                                                       int index);
++void ba_mark_scene_mutated(bool drop_persistent = false);
 +bool apply_json_to_rna_prop(bContext *C,
 +                            PointerRNA *ptr,
 +                            PropertyRNA *prop,
@@ -5388,10 +5527,10 @@ index 00000000..ce4c31be
 +}  // namespace blender::ba_internal
 diff --git a/source/creator/ba_shim_nodes.cc b/source/creator/ba_shim_nodes.cc
 new file mode 100644
-index 00000000..f2ca7d67
+index 00000000..5979ab96
 --- /dev/null
 +++ b/source/creator/ba_shim_nodes.cc
-@@ -0,0 +1,1922 @@
+@@ -0,0 +1,1932 @@
 +/* SPDX-FileCopyrightText: 2026 blender-agent contributors
 + * SPDX-License-Identifier: GPL-3.0-or-later
 + *
@@ -6449,7 +6588,12 @@ index 00000000..f2ca7d67
 +  nt.tree_interface.tag_items_changed();
 +  BKE_ntree_update_tag_all(&nt);
 +  BKE_ntree_update_after_single_tree_change(*bmain, nt);
-+  if (owner_id) DEG_id_tag_update(owner_id, ID_RECALC_NTREE_OUTPUT);
++  if (owner_id) {
++    DEG_id_tag_update(owner_id, ID_RECALC_SHADING | ID_RECALC_NTREE_OUTPUT | ID_RECALC_PARAMETERS | ID_RECALC_SYNC_TO_EVAL);
++  }
++  DEG_id_tag_update(&nt.id, ID_RECALC_SHADING | ID_RECALC_NTREE_OUTPUT | ID_RECALC_SYNC_TO_EVAL);
++  DEG_relations_tag_update(bmain);
++  ba_mark_scene_mutated(false);
 +  return true;
 +}
 +
@@ -6891,7 +7035,9 @@ index 00000000..f2ca7d67
 +    }
 +
 +    BKE_ntree_update_after_single_tree_change(*bmain, *nt);
-+    DEG_id_tag_update(&mat->id, ID_RECALC_NTREE_OUTPUT);
++    DEG_id_tag_update(&mat->id, ID_RECALC_SHADING | ID_RECALC_NTREE_OUTPUT | ID_RECALC_SYNC_TO_EVAL);
++    DEG_relations_tag_update(bmain);
++    ba_mark_scene_mutated(false);
 +
 +    auto read_sock = [&](bNode *nd, const char *sname) -> std::shared_ptr<Value> {
 +      if (!nd) return std::make_shared<NullValue>();
@@ -7041,7 +7187,9 @@ index 00000000..f2ca7d67
 +      }
 +      DEG_id_tag_update(&me->id, ID_RECALC_GEOMETRY);
 +    }
-+    DEG_id_tag_update(&ob->id, ID_RECALC_SHADING);
++    DEG_id_tag_update(&ob->id, ID_RECALC_SHADING | ID_RECALC_GEOMETRY | ID_RECALC_SYNC_TO_EVAL);
++    DEG_relations_tag_update(bmain);
++    ba_mark_scene_mutated(false);
 +
 +    auto out = std::make_shared<DictionaryValue>();
 +    out->append_str("object", ob->id.name + 2);
@@ -7186,7 +7334,8 @@ index 00000000..f2ca7d67
 +      }
 +    }
 +    DEG_relations_tag_update(bmain);
-+    DEG_id_tag_update(&gn_obj->id, ID_RECALC_GEOMETRY);
++    DEG_id_tag_update(&gn_obj->id, ID_RECALC_GEOMETRY | ID_RECALC_PARAMETERS | ID_RECALC_SYNC_TO_EVAL);
++    ba_mark_scene_mutated(false);
 +
 +    auto rep = dump_gn_report(C, gn_obj, gn_mod, *nt, false);
 +    /* geonodes.apply returns nodes & links as integer counts per rs07 test */
@@ -7316,10 +7465,10 @@ index 00000000..f2ca7d67
 +}  // extern "C"
 diff --git a/source/creator/ba_shim_scene.cc b/source/creator/ba_shim_scene.cc
 new file mode 100644
-index 00000000..8073b029
+index 00000000..65da9dfb
 --- /dev/null
 +++ b/source/creator/ba_shim_scene.cc
-@@ -0,0 +1,1405 @@
+@@ -0,0 +1,1422 @@
 +/* SPDX-FileCopyrightText: 2026 blender-agent contributors
 + * SPDX-License-Identifier: GPL-3.0-or-later
 + *
@@ -7454,8 +7603,9 @@ index 00000000..8073b029
 +      sharp.finish();
 +    }
 +  }
-+  DEG_id_tag_update(&me->id, ID_RECALC_GEOMETRY);
-+  DEG_id_tag_update(&ob->id, ID_RECALC_GEOMETRY);
++  DEG_id_tag_update(&me->id, ID_RECALC_GEOMETRY | ID_RECALC_SYNC_TO_EVAL);
++  DEG_id_tag_update(&ob->id, ID_RECALC_GEOMETRY | ID_RECALC_SYNC_TO_EVAL);
++  ba_mark_scene_mutated(false);
 +  return true;
 +}
 +
@@ -7641,8 +7791,9 @@ index 00000000..8073b029
 +    copy_v3_v3(ob->loc, loc);
 +    DEG_id_tag_update(&ob->id, ID_RECALC_TRANSFORM);
 +  }
-+  DEG_id_tag_update(&dst->id, ID_RECALC_GEOMETRY);
-+  DEG_id_tag_update(&ob->id, ID_RECALC_GEOMETRY);
++  DEG_id_tag_update(&dst->id, ID_RECALC_GEOMETRY | ID_RECALC_SYNC_TO_EVAL);
++  DEG_id_tag_update(&ob->id, ID_RECALC_GEOMETRY | ID_RECALC_SYNC_TO_EVAL);
++  ba_mark_scene_mutated(false);
 +
 +  if (out_json) {
 +    auto out = std::make_shared<DictionaryValue>();
@@ -7881,8 +8032,9 @@ index 00000000..8073b029
 +  if (final_smooth.has_value()) {
 +    set_mesh_smooth_impl(ob, *final_smooth);
 +  }
-+  DEG_id_tag_update(&me->id, ID_RECALC_GEOMETRY);
-+  DEG_id_tag_update(&ob->id, ID_RECALC_GEOMETRY);
++  DEG_id_tag_update(&me->id, ID_RECALC_GEOMETRY | ID_RECALC_SYNC_TO_EVAL);
++  DEG_id_tag_update(&ob->id, ID_RECALC_GEOMETRY | ID_RECALC_SYNC_TO_EVAL);
++  ba_mark_scene_mutated(false);
 +
 +  if (out_json) {
 +    auto out = std::make_shared<DictionaryValue>();
@@ -7981,8 +8133,9 @@ index 00000000..8073b029
 +      nu->bp[i].radius = 1.0f;
 +    }
 +    BLI_addtail(&cu->nurb, nu);
-+    DEG_id_tag_update(&cu->id, ID_RECALC_GEOMETRY);
-+    DEG_id_tag_update(&ob->id, ID_RECALC_GEOMETRY);
++    DEG_id_tag_update(&cu->id, ID_RECALC_GEOMETRY | ID_RECALC_SYNC_TO_EVAL);
++    DEG_id_tag_update(&ob->id, ID_RECALC_GEOMETRY | ID_RECALC_SYNC_TO_EVAL);
++    ba_mark_scene_mutated(false);
 +    if (out_json) {
 +      auto out = std::make_shared<DictionaryValue>();
 +      out->append_str("name", ob->id.name + 2);
@@ -8025,6 +8178,7 @@ index 00000000..8073b029
 +    }
 +    BKE_collection_object_add(bmain, target_col, ob);
 +    DEG_relations_tag_update(bmain);
++    ba_mark_scene_mutated(false);
 +    if (out_json) {
 +      auto out = std::make_shared<DictionaryValue>();
 +      out->append_str("object", ob->id.name + 2);
@@ -8053,8 +8207,9 @@ index 00000000..8073b029
 +    zero_v3(ob->loc);
 +    zero_v3(ob->rot);
 +    ob->scale[0] = ob->scale[1] = ob->scale[2] = 1.0f;
-+    DEG_id_tag_update(&me->id, ID_RECALC_GEOMETRY);
-+    DEG_id_tag_update(&ob->id, ID_RECALC_TRANSFORM | ID_RECALC_GEOMETRY);
++    DEG_id_tag_update(&me->id, ID_RECALC_GEOMETRY | ID_RECALC_SYNC_TO_EVAL);
++    DEG_id_tag_update(&ob->id, ID_RECALC_TRANSFORM | ID_RECALC_GEOMETRY | ID_RECALC_SYNC_TO_EVAL);
++    ba_mark_scene_mutated(false);
 +    if (out_json) *out_json = dup_cstr("{\"applied\":true}");
 +    return BA_OK;
 +  }
@@ -8092,6 +8247,7 @@ index 00000000..8073b029
 +      BKE_collection_object_add(bmain, scene->master_collection, dup);
 +    }
 +    DEG_relations_tag_update(bmain);
++    ba_mark_scene_mutated(false);
 +    if (out_json) {
 +      auto out = std::make_shared<DictionaryValue>();
 +      out->append_str("name", dup->id.name + 2);
@@ -8164,8 +8320,9 @@ index 00000000..8073b029
 +      }
 +    }
 +    DEG_relations_tag_update(bmain);
-+    DEG_id_tag_update(&tgt_me->id, ID_RECALC_GEOMETRY);
-+    DEG_id_tag_update(&tgt->id, ID_RECALC_GEOMETRY);
++    DEG_id_tag_update(&tgt_me->id, ID_RECALC_GEOMETRY | ID_RECALC_SYNC_TO_EVAL);
++    DEG_id_tag_update(&tgt->id, ID_RECALC_GEOMETRY | ID_RECALC_SYNC_TO_EVAL);
++    ba_mark_scene_mutated(false);
 +
 +    if (out_json) {
 +      auto out = std::make_shared<DictionaryValue>();
@@ -8297,6 +8454,9 @@ index 00000000..8073b029
 +      if (out_json) *out_json = dup_cstr("{\"name\":null}");
 +      return BA_OK;
 +    }
++    DEG_relations_tag_update(bmain);
++    DEG_id_tag_update(&ob->id, ID_RECALC_GEOMETRY | ID_RECALC_PARAMETERS | ID_RECALC_SYNC_TO_EVAL);
++    ba_mark_scene_mutated(false);
 +    if (out_json) {
 +      auto out = std::make_shared<DictionaryValue>();
 +      out->append_str("name", md->name);
@@ -8317,7 +8477,8 @@ index 00000000..8073b029
 +    BLI_remlink(&ob->modifiers, md);
 +    BKE_modifier_free(md);
 +    DEG_relations_tag_update(bmain);
-+    DEG_id_tag_update(&ob->id, ID_RECALC_GEOMETRY);
++    DEG_id_tag_update(&ob->id, ID_RECALC_GEOMETRY | ID_RECALC_PARAMETERS | ID_RECALC_SYNC_TO_EVAL);
++    ba_mark_scene_mutated(false);
 +    if (out_json) *out_json = dup_cstr("{\"removed\":true}");
 +    return BA_OK;
 +  }
@@ -8339,7 +8500,8 @@ index 00000000..8073b029
 +      ModifierData *prev = static_cast<ModifierData *>(BLI_findlink(&ob->modifiers, to_idx - 1));
 +      BLI_insertlinkafter(&ob->modifiers, prev, md);
 +    }
-+    DEG_id_tag_update(&ob->id, ID_RECALC_GEOMETRY);
++    DEG_id_tag_update(&ob->id, ID_RECALC_GEOMETRY | ID_RECALC_SYNC_TO_EVAL);
++    ba_mark_scene_mutated(false);
 +    if (out_json) *out_json = dup_cstr("{\"moved\":true}");
 +    return BA_OK;
 +  }
@@ -8490,7 +8652,8 @@ index 00000000..8073b029
 +      return BA_ERR_BLENDER;
 +    }
 +    DEG_relations_tag_update(bmain);
-+    DEG_id_tag_update(&ob->id, ID_RECALC_TRANSFORM);
++    DEG_id_tag_update(&ob->id, ID_RECALC_TRANSFORM | ID_RECALC_PARAMETERS | ID_RECALC_SYNC_TO_EVAL);
++    ba_mark_scene_mutated(false);
 +    if (out_json) {
 +      auto out = std::make_shared<DictionaryValue>();
 +      out->append_str("name", con->name);
@@ -8510,7 +8673,8 @@ index 00000000..8073b029
 +    }
 +    BKE_constraint_remove_ex(&ob->constraints, ob, con);
 +    DEG_relations_tag_update(bmain);
-+    DEG_id_tag_update(&ob->id, ID_RECALC_TRANSFORM);
++    DEG_id_tag_update(&ob->id, ID_RECALC_TRANSFORM | ID_RECALC_PARAMETERS | ID_RECALC_SYNC_TO_EVAL);
++    ba_mark_scene_mutated(false);
 +    if (out_json) *out_json = dup_cstr("{\"removed\":true}");
 +    return BA_OK;
 +  }
@@ -8631,7 +8795,8 @@ index 00000000..8073b029
 +    }
 +    set_world_link(nt, bg, "Background", out_n, "Surface");
 +    BKE_ntree_update(*bmain);
-+    DEG_id_tag_update(&w->id, ID_RECALC_NTREE_OUTPUT);
++    DEG_id_tag_update(&w->id, ID_RECALC_SHADING | ID_RECALC_NTREE_OUTPUT | ID_RECALC_SYNC_TO_EVAL);
++    ba_mark_scene_mutated(false);
 +    if (out_json) {
 +      auto out = std::make_shared<DictionaryValue>();
 +      out->append_str("world", w->id.name + 2);
@@ -8677,7 +8842,8 @@ index 00000000..8073b029
 +    bNode *bg = find_world_node(nt, "ShaderNodeBackground", nullptr);
 +    if (bg) set_world_link(nt, ev, "Color", bg, "Color");
 +    BKE_ntree_update(*bmain);
-+    DEG_id_tag_update(&w->id, ID_RECALC_NTREE_OUTPUT);
++    DEG_id_tag_update(&w->id, ID_RECALC_SHADING | ID_RECALC_NTREE_OUTPUT | ID_RECALC_SYNC_TO_EVAL);
++    ba_mark_scene_mutated(false);
 +    if (out_json) {
 +      auto out = std::make_shared<DictionaryValue>();
 +      out->append_str("environment", ev ? ev->name : "");

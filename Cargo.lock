@@ -46,6 +46,7 @@ dependencies = [
  "ba-spec",
  "ba-supervisor",
  "blender-sys",
+ "image",
  "libc",
  "serde",
  "serde_json",

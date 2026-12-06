@@ -216,6 +216,11 @@ pub fn specs() -> Vec<CommandSpec> {
                         "minLength": 1,
                         "description": "Output PNG file or directory. Defaults to an auto-named file in the session's /dev/shm scratch directory."
                     },
+                    "path": {
+                        "type": "string",
+                        "minLength": 1,
+                        "description": "Alias for 'out' (matches session.open/session.save naming)."
+                    },
                     "inline_thumbnail": inline_thumbnail_schema()
                 },
                 "additionalProperties": false
@@ -254,6 +259,11 @@ pub fn specs() -> Vec<CommandSpec> {
                         "type": "string",
                         "minLength": 1,
                         "description": "Output image file or directory. Defaults to an auto-named file in the session's /dev/shm scratch directory."
+                    },
+                    "path": {
+                        "type": "string",
+                        "minLength": 1,
+                        "description": "Alias for 'out' (matches session.open/session.save naming)."
                     },
                     "width": {"type": "integer", "minimum": 16, "maximum": 16384, "description": "Optional width override in pixels."},
                     "height": {"type": "integer", "minimum": 16, "maximum": 16384, "description": "Optional height override in pixels."},
@@ -323,6 +333,11 @@ pub fn specs() -> Vec<CommandSpec> {
                         "type": "string",
                         "minLength": 1,
                         "description": "Output PNG path (defaults to a temp path in the session shm dir)."
+                    },
+                    "path": {
+                        "type": "string",
+                        "minLength": 1,
+                        "description": "Alias for 'out' (matches session.open/session.save naming)."
                     },
                     "inline_thumbnail": inline_thumbnail_schema()
                 },

@@ -4379,6 +4379,7 @@ Render a grid contact sheet of sampled frames with pixel-font frame labels.
 | `inline_thumbnail` | boolean | no | Embed a base64 PNG thumbnail of the result (longest side capped by config.inline_thumbnail_max_dim, default 320) in thumbnail_base64 so MCP clients can show it inline without reading the file. Costs roughly 1-5 ms and a few KB per call.; default: false |
 | `label_scale` | integer (min 0, max 16) | no | Pixel-font scale; 0 auto-sizes from tile dimensions. |
 | `out` | string (len >= 1) | no | Output PNG path (defaults to a temp path in the session shm dir). |
+| `path` | string (len >= 1) | no | Alias for 'out' (matches session.open/session.save naming). |
 | `preview_mode` | enum("workbench" | "eevee_fast" | "eevee_full") | no | Render strategy. workbench = Blender Workbench solid/studio shading (~20 ms at 320x180 on clay.blend); no materials, lights, shadows or raytracing, and samples are ignored. Best for silhouette, framing and layout checks. eevee_fast = EEVEE with scene simplify on and simplify_subdiv=0 (~280 ms, 3.6x faster than full); materials and lighting intact; does not toggle shadows/raytracing, so no shader recompile. The default for agent observe-act loops. eevee_full = production fidelity with simplify disabled and full subdivision (~1 s+); use for final look checks.; default: "eevee_fast" |
 | `samples` | integer (min 1, max 256) | no | Render samples per tile; ignored by workbench.; default: 4 |
 | `tile_height` | integer (min 16, max 2048) | no | Per-frame tile height in pixels.; default: 180 |
@@ -4459,6 +4460,7 @@ Render one frame with the scene's render settings, or per-call overrides.
 | `height` | integer (min 16, max 16384) | no | Optional height override in pixels. |
 | `inline_thumbnail` | boolean | no | Embed a base64 PNG thumbnail of the result (longest side capped by config.inline_thumbnail_max_dim, default 320) in thumbnail_base64 so MCP clients can show it inline without reading the file. Costs roughly 1-5 ms and a few KB per call.; default: false |
 | `out` | string (len >= 1) | no | Output image file or directory. Defaults to an auto-named file in the session's /dev/shm scratch directory. |
+| `path` | string (len >= 1) | no | Alias for 'out' (matches session.open/session.save naming). |
 | `percentage` | integer (min 1, max 200) | no | Optional resolution percentage override. |
 | `samples` | integer (min 1, max 4096) | no | Optional render-samples override. |
 | `width` | integer (min 16, max 16384) | no | Optional width override in pixels. |
@@ -4531,6 +4533,7 @@ Render a fast preview still using workbench, eevee_fast or eevee_full, with pixe
 | `height` | integer (min 16, max 16384) | no | Preview height in pixels.; default: 180 |
 | `inline_thumbnail` | boolean | no | Embed a base64 PNG thumbnail of the result (longest side capped by config.inline_thumbnail_max_dim, default 320) in thumbnail_base64 so MCP clients can show it inline without reading the file. Costs roughly 1-5 ms and a few KB per call.; default: false |
 | `out` | string (len >= 1) | no | Output PNG file or directory. Defaults to an auto-named file in the session's /dev/shm scratch directory. |
+| `path` | string (len >= 1) | no | Alias for 'out' (matches session.open/session.save naming). |
 | `preview_mode` | enum("workbench" | "eevee_fast" | "eevee_full") | no | Render strategy. workbench = Blender Workbench solid/studio shading (~20 ms at 320x180 on clay.blend); no materials, lights, shadows or raytracing, and samples are ignored. Best for silhouette, framing and layout checks. eevee_fast = EEVEE with scene simplify on and simplify_subdiv=0 (~280 ms, 3.6x faster than full); materials and lighting intact; does not toggle shadows/raytracing, so no shader recompile. The default for agent observe-act loops. eevee_full = production fidelity with simplify disabled and full subdivision (~1 s+); use for final look checks.; default: "eevee_fast" |
 | `samples` | integer (min 1, max 4096) | no | Render samples; ignored by workbench.; default: 4 |
 | `width` | integer (min 16, max 16384) | no | Preview width in pixels.; default: 320 |
