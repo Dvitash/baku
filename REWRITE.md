@@ -1,5 +1,7 @@
 # blender-agent v2 — Pure-Rust In-Process Blender Rewrite
 
+> **Historical record.** This is the REWRITE plan and its measurements. It mentions the scenes, hardware and paths used at the time (for example a clay-style production scene and an RTX 5090 on Linux); those are examples, not requirements. The current interface is scene-, style- and platform-neutral: see [AGENT_GUIDE](docs/AGENT_GUIDE.md), [COMMANDS](docs/COMMANDS.md) and [PLATFORMS](docs/PLATFORMS.md).
+
 **License:** GPL-3.0-or-later (Rust links Blender 5.3.0 directly in-process via `libblender_agent.so`).  
 **Reference oracle:** The Milestone 1 Python implementation is preserved at git tag `python-m1`. Once all 18 Rust work packages integrate and pass `cargo test`, the old Python code is removed from `main`.
 

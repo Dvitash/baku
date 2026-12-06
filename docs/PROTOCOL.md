@@ -2,17 +2,19 @@
 
 ## 1. Transport & Framing
 
-- **Socket type:** Unix domain stream socket (`AF_UNIX`, `SOCK_STREAM`), created with mode `0600`.
-- **Encoding:** UTF-8 JSON, **newline-delimited** (`\n`, 0x0A). One JSON object per line; payloads must not contain raw unescaped newlines.
-- **Maximum line length:** 16 MiB (`16 * 1024 * 1024` bytes).
-- **Readiness handshake:** On startup, the daemon prints `READY <socket_path>\n` to stdout once the socket is bound and listening.
-- **Concurrency:** Multiple clients may remain connected concurrently. The daemon multiplexes reads with `selectors` and executes each request atomically on Blender's main thread.
+- **Endpoint:** a filesystem path per session (the "socket path"). All clients and daemons reach it through `ba_protocol::transport`:
+  - **Unix (Linux, macOS, BSD):** a Unix domain stream socket (`AF_UNIX`, `SOCK_STREAM`) at that path, mode `0600` in a `0700` directory.
+  - **Other platforms (Windows):** loopback TCP. The daemon binds `127.0.0.1:0` and writes `tcp 127.0.0.1:<port>` into the endpoint file; clients read it and connect. Loopback ports are reachable by other local users, so set `BLENDER_AGENT_TOKEN` there. A named-pipe backend can replace it without changing the framing (see `docs/PLATFORMS.md`).
+- **Framing:** each message is a 4-byte big-endian `u32` length followed by that many bytes of UTF-8 JSON (one object). Non-object bodies are rejected as invalid data.
+- **Maximum frame size:** 32 MiB (`MAX_FRAME_BYTES`).
+- **Readiness handshake:** On startup, the daemon prints `READY <socket_path>\n` to stdout once the endpoint is bound and listening.
+- **Concurrency:** Multiple clients may remain connected concurrently. Each connection has a reader thread; every request executes atomically on Blender's main thread (one actor).
 
 ---
 
 ## 2. Authentication
 
-When the daemon is launched with `BLENDER_AGENT_TOKEN` (or `--token-file`), every request object **must** include a matching `"token"` string field. Comparison uses constant-time `hmac.compare_digest`. Missing or mismatched tokens return `AUTH_ERROR`.
+When the daemon is launched with `BLENDER_AGENT_TOKEN` (or `--token-file`), every request object **must** include a matching `"token"` string field. Comparison is an exact string match. Missing or mismatched tokens return `AUTH_ERROR`.
 
 ---
 

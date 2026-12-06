@@ -344,7 +344,7 @@ Add, list or clear F-curve modifiers on an object's animated channels.
 
 **Description:** Manages procedural modifiers on an object's F-curves. action='add' attaches one modifier of the requested type (STEPPED, NOISE, CYCLES, LIMITS or GENERATOR) to every matching fcurve and sets the supplied RNA properties; action='list' reports the modifiers on matching fcurves; action='clear' removes modifiers matching the optional name/type, or every modifier on matching fcurves when neither is supplied. Filtering by data_path and index narrows which fcurves are touched. The object must already be animated for add; no matching fcurve raises NOT_FOUND. Use anim.keyframe to create the underlying keys first.
 
-**When to use:** Use to layer procedural variation or hold timing on already-keyed channels (for example a NOISE wobble or a STEPPED hold). Use anim.keyframe with stepped_on_2s for simple hold-on-twos at authoring time, and rig.drive for transform relationships.
+**When to use:** Use to layer procedural variation or hold timing on already-keyed channels (for example a NOISE wobble or a STEPPED hold). Use anim.keyframe with frame_step for stepped timing at authoring time, and rig.drive for transform relationships.
 
 **Side effects:** Adds or removes F-curve modifiers and re-evaluates the dependency graph. Marks the scene dirty.
 
@@ -424,11 +424,11 @@ Add, list or clear F-curve modifiers on an object's animated channels.
 <a id="cmd-anim.keyframe"></a>
 ### `anim.keyframe`
 
-Insert keyframes on one or many objects, with layered actions and optional stepped-on-2s timing.
+Insert keyframes on one or many objects, with layered actions, per-key interpolation/easing and optional stepped timing.
 
-**Description:** Inserts keyframes for a single object/path or declaratively for many objects in one call. Supports vector paths (location, rotation_euler, scale) with either a scalar value plus 'index' or a full 2/3/4-element value list, scalar RNA paths, and custom-property paths such as '["jaw_open"]'. Keys are written through Blender 5.x layered actions/channelbags, so the result reports only the F-curves touched by this call (set include_all_fcurves=true to return every F-curve on the object's action), each with its keyframe count and modifiers. Per-key interpolation and easing may be supplied; a default interpolation applies otherwise. Set stepped_on_2s=true (or frame_step=N) to attach a STEPPED F-curve modifier so poses hold every N frames (default 2, offset 1) for classic on-twos animation. The scene's current frame is re-evaluated after insertion so no stale property values are left behind.
+**Description:** Inserts keyframes for a single object/path or declaratively for many objects in one call. Supports vector paths (location, rotation_euler, scale) with either a scalar value plus 'index' or a full 2/3/4-element value list, scalar RNA paths, and custom-property paths such as '["jaw_open"]'. Keys are written through Blender 5.x layered actions/channelbags, so the result reports only the F-curves touched by this call (set include_all_fcurves=true to return every F-curve on the object's action), each with its keyframe count and modifiers. Per-key interpolation and easing may be supplied; a default interpolation applies otherwise. Set frame_step=N (and optionally frame_offset) to attach a STEPPED F-curve modifier so poses hold for N frames; omit it for continuous motion. The scene's current frame is re-evaluated after insertion so no stale property values are left behind.
 
-**When to use:** Use to author motion over time, including stepped/on-twos timing. Use rna.set or object.transform to pose the scene at a single moment with no animation; use rig.drive for a continuous procedural relationship instead of baked keys.
+**When to use:** Use to author motion over time, including stepped (held) timing. Use rna.set or object.transform to pose the scene at a single moment with no animation; use rig.drive for a continuous procedural relationship instead of baked keys.
 
 **Side effects:** Creates or extends an action on each object, inserts keyframes, may attach a STEPPED F-curve modifier, and re-evaluates the dependency graph. Marks the scene dirty; does not change the scene frame.
 
@@ -445,7 +445,9 @@ No parameters.
 
 | Field | Type | Description |
 | --- | --- | --- |
+| `frame_offset` | null | number | STEPPED frame offset applied, or null without stepping. |
 | `frame_range` | array | null | Inclusive [first, last] keyed frame, or null when nothing was keyed. |
+| `frame_step` | null | number | STEPPED frame step applied, or null without stepping. |
 | `keys_inserted` | integer | Total keyframes written (vector components counted individually). |
 | `objects` | array<object> | — |
 | `objects[].fcurves` | array<object> | — |
@@ -453,16 +455,17 @@ No parameters.
 | `objects[].layered_action` | boolean | — |
 | `objects[].name` | string | — |
 | `previous_frame` | number | — |
-| `stepped` | boolean | — |
-| `stepped_frame_step` | null | number | — |
+| `stepped` | boolean | True when a STEPPED modifier was applied (frame_step given). |
+| `warnings` | array<string> | Non-fatal notes, for example use of a deprecated parameter. |
 
 #### Examples
 
-**Example 1:** (Nod the head on twos across 24 frames)
+**Example 1:** (Nod an object across 24 frames, holding each pose for 2 frames)
 
 ```json
 {
   "data_path": "rotation_euler",
+  "frame_step": 2,
   "index": 0,
   "keys": [
     [
@@ -479,8 +482,7 @@ No parameters.
       0.0
     ]
   ],
-  "object": "HeroHead",
-  "stepped_on_2s": true
+  "object": "HeroHead"
 }
 ```
 
@@ -1296,34 +1298,34 @@ No parameters.
 | Field | Type | Description |
 | --- | --- | --- |
 | `config` | object | Effective daemon configuration (file values plus environment overrides). |
-| `config.cache_dir` | null | string (len >= 1) | Shared XDG_CACHE_HOME for Vulkan pipeline and Cycles kernel caches. null uses the default user cache. Absolute path. |
-| `config.cycles_device` | enum("OPTIX" | "CUDA" | "CPU") | Cycles device preference. OPTIX is fastest on NVIDIA RTX; CPU is the fallback when no GPU is available. |
+| `config.cache_dir` | null | string (len >= 1) | Shared cache root, exported to daemons as XDG_CACHE_HOME, for GPU pipeline and Cycles kernel caches (honoured where Blender reads XDG_CACHE_HOME, i.e. Linux). null uses the default user cache. Absolute path. |
+| `config.cycles_device` | enum("AUTO" | "CPU" | "CUDA" | "OPTIX" | "HIP" | "METAL" | "ONEAPI") | Cycles device preference. AUTO (default) picks the first backend with a usable device in the order OPTIX, CUDA, HIP, METAL, ONEAPI, then CPU. OPTIX/CUDA need NVIDIA, HIP AMD, METAL Apple silicon, ONEAPI Intel. |
 | `config.default_engine` | enum("BLENDER_EEVEE" | "CYCLES" | "BLENDER_WORKBENCH") | Engine used when a new scene is reset or no explicit engine is given. |
 | `config.default_timeout_ms` | integer (min 1, max 86400000) | Default client/job timeout in milliseconds (max 24 h). |
-| `config.gl_shader_cache_size` | integer (min 0, max 68719476736) | Bytes a new daemon exports as __GL_SHADER_DISK_CACHE_SIZE (NVIDIA shader disk cache budget) when that variable is not already set; an existing value always wins. The driver default of 1 GiB is shared by every daemon, so on a busy machine other scenes' shaders evict yours and each fresh daemon recompiles (clay contact sheet: ~9 s/frame cold vs ~0.3 s warm). 0 leaves the driver default. Applies to new daemons.; default: 4294967296 |
-| `config.gpu` | boolean | Enable GPU/Vulkan offscreen context initialization (false = GPU-free mode).; default: false |
+| `config.gl_shader_cache_size` | integer (min 0, max 68719476736) | Bytes a new daemon exports as __GL_SHADER_DISK_CACHE_SIZE (NVIDIA shader disk cache budget) when that variable is not already set and an NVIDIA driver is present (other drivers ignore it, so it is never exported for them); an existing value always wins. The driver default of 1 GiB is shared by every daemon, so on a busy machine other scenes' shaders evict yours and each fresh daemon recompiles (one measured example: a 58-material contact sheet took ~9 s/frame cold vs ~0.3 s warm). 0 leaves the driver default. Applies to new daemons.; default: 4294967296 |
+| `config.gpu` | boolean | Initialise Blender's GPU backend (Vulkan, Metal or OpenGL, whichever this Blender build uses on this platform; false = GPU-free mode).; default: false |
 | `config.idle_shutdown_secs` | integer (min 0, max 604800) | Seconds without requests before the daemon shuts itself down and releases VRAM. 0 disables idle shutdown. |
 | `config.inline_thumbnail_max_dim` | integer (min 16, max 2048) | Maximum pixel dimension of inline base64 thumbnails returned by render commands. |
 | `config.log_level` | enum("error" | "warn" | "info" | "debug" | "trace") | Daemon log verbosity. |
 | `config.max_workers` | integer (min 1, max 64) | Cap on warm worker daemons one session may run: pool.scale, pool.prewarm workers and render.sequence workers are clamped to it (with a warning). Env BLENDER_AGENT_MAX_WORKERS.; default: 8 |
 | `config.pool_size` | integer (min 0, max 64) | Pool size last set by pool.scale (written to the config file). Informational: no daemon spawns workers from this value at start, so a config file never allocates VRAM; call pool.scale. |
 | `config.preview_mode` | enum("workbench" | "eevee_fast" | "eevee_full") | Default render.preview mode: workbench ~20 ms, eevee_fast ~280 ms (simplify_subdiv=0), eevee_full production fidelity. |
-| `config.prewarm_shaders` | boolean | Compile Vulkan/Cycles shaders when a worker starts instead of on the first render. |
+| `config.prewarm_shaders` | boolean | Compile GPU and Cycles shaders when a worker starts instead of on the first render. |
 | `config.python_timeout_ms` | integer (min 1, max 86400000) | Timeout for python.exec / python.run_file in milliseconds. There is no 60 s cap; raise it for long simulations. |
 | `defaults` | object | Effective daemon configuration (file values plus environment overrides). |
-| `defaults.cache_dir` | null | string (len >= 1) | Shared XDG_CACHE_HOME for Vulkan pipeline and Cycles kernel caches. null uses the default user cache. Absolute path. |
-| `defaults.cycles_device` | enum("OPTIX" | "CUDA" | "CPU") | Cycles device preference. OPTIX is fastest on NVIDIA RTX; CPU is the fallback when no GPU is available. |
+| `defaults.cache_dir` | null | string (len >= 1) | Shared cache root, exported to daemons as XDG_CACHE_HOME, for GPU pipeline and Cycles kernel caches (honoured where Blender reads XDG_CACHE_HOME, i.e. Linux). null uses the default user cache. Absolute path. |
+| `defaults.cycles_device` | enum("AUTO" | "CPU" | "CUDA" | "OPTIX" | "HIP" | "METAL" | "ONEAPI") | Cycles device preference. AUTO (default) picks the first backend with a usable device in the order OPTIX, CUDA, HIP, METAL, ONEAPI, then CPU. OPTIX/CUDA need NVIDIA, HIP AMD, METAL Apple silicon, ONEAPI Intel. |
 | `defaults.default_engine` | enum("BLENDER_EEVEE" | "CYCLES" | "BLENDER_WORKBENCH") | Engine used when a new scene is reset or no explicit engine is given. |
 | `defaults.default_timeout_ms` | integer (min 1, max 86400000) | Default client/job timeout in milliseconds (max 24 h). |
-| `defaults.gl_shader_cache_size` | integer (min 0, max 68719476736) | Bytes a new daemon exports as __GL_SHADER_DISK_CACHE_SIZE (NVIDIA shader disk cache budget) when that variable is not already set; an existing value always wins. The driver default of 1 GiB is shared by every daemon, so on a busy machine other scenes' shaders evict yours and each fresh daemon recompiles (clay contact sheet: ~9 s/frame cold vs ~0.3 s warm). 0 leaves the driver default. Applies to new daemons.; default: 4294967296 |
-| `defaults.gpu` | boolean | Enable GPU/Vulkan offscreen context initialization (false = GPU-free mode).; default: false |
+| `defaults.gl_shader_cache_size` | integer (min 0, max 68719476736) | Bytes a new daemon exports as __GL_SHADER_DISK_CACHE_SIZE (NVIDIA shader disk cache budget) when that variable is not already set and an NVIDIA driver is present (other drivers ignore it, so it is never exported for them); an existing value always wins. The driver default of 1 GiB is shared by every daemon, so on a busy machine other scenes' shaders evict yours and each fresh daemon recompiles (one measured example: a 58-material contact sheet took ~9 s/frame cold vs ~0.3 s warm). 0 leaves the driver default. Applies to new daemons.; default: 4294967296 |
+| `defaults.gpu` | boolean | Initialise Blender's GPU backend (Vulkan, Metal or OpenGL, whichever this Blender build uses on this platform; false = GPU-free mode).; default: false |
 | `defaults.idle_shutdown_secs` | integer (min 0, max 604800) | Seconds without requests before the daemon shuts itself down and releases VRAM. 0 disables idle shutdown. |
 | `defaults.inline_thumbnail_max_dim` | integer (min 16, max 2048) | Maximum pixel dimension of inline base64 thumbnails returned by render commands. |
 | `defaults.log_level` | enum("error" | "warn" | "info" | "debug" | "trace") | Daemon log verbosity. |
 | `defaults.max_workers` | integer (min 1, max 64) | Cap on warm worker daemons one session may run: pool.scale, pool.prewarm workers and render.sequence workers are clamped to it (with a warning). Env BLENDER_AGENT_MAX_WORKERS.; default: 8 |
 | `defaults.pool_size` | integer (min 0, max 64) | Pool size last set by pool.scale (written to the config file). Informational: no daemon spawns workers from this value at start, so a config file never allocates VRAM; call pool.scale. |
 | `defaults.preview_mode` | enum("workbench" | "eevee_fast" | "eevee_full") | Default render.preview mode: workbench ~20 ms, eevee_fast ~280 ms (simplify_subdiv=0), eevee_full production fidelity. |
-| `defaults.prewarm_shaders` | boolean | Compile Vulkan/Cycles shaders when a worker starts instead of on the first render. |
+| `defaults.prewarm_shaders` | boolean | Compile GPU and Cycles shaders when a worker starts instead of on the first render. |
 | `defaults.python_timeout_ms` | integer (min 1, max 86400000) | Timeout for python.exec / python.run_file in milliseconds. There is no 60 s cap; raise it for long simulations. |
 
 #### Examples
@@ -1363,19 +1365,19 @@ Reset selected configuration keys (or all keys) to built-in defaults.
 | Field | Type | Description |
 | --- | --- | --- |
 | `config` | object | Effective daemon configuration (file values plus environment overrides). |
-| `config.cache_dir` | null | string (len >= 1) | Shared XDG_CACHE_HOME for Vulkan pipeline and Cycles kernel caches. null uses the default user cache. Absolute path. |
-| `config.cycles_device` | enum("OPTIX" | "CUDA" | "CPU") | Cycles device preference. OPTIX is fastest on NVIDIA RTX; CPU is the fallback when no GPU is available. |
+| `config.cache_dir` | null | string (len >= 1) | Shared cache root, exported to daemons as XDG_CACHE_HOME, for GPU pipeline and Cycles kernel caches (honoured where Blender reads XDG_CACHE_HOME, i.e. Linux). null uses the default user cache. Absolute path. |
+| `config.cycles_device` | enum("AUTO" | "CPU" | "CUDA" | "OPTIX" | "HIP" | "METAL" | "ONEAPI") | Cycles device preference. AUTO (default) picks the first backend with a usable device in the order OPTIX, CUDA, HIP, METAL, ONEAPI, then CPU. OPTIX/CUDA need NVIDIA, HIP AMD, METAL Apple silicon, ONEAPI Intel. |
 | `config.default_engine` | enum("BLENDER_EEVEE" | "CYCLES" | "BLENDER_WORKBENCH") | Engine used when a new scene is reset or no explicit engine is given. |
 | `config.default_timeout_ms` | integer (min 1, max 86400000) | Default client/job timeout in milliseconds (max 24 h). |
-| `config.gl_shader_cache_size` | integer (min 0, max 68719476736) | Bytes a new daemon exports as __GL_SHADER_DISK_CACHE_SIZE (NVIDIA shader disk cache budget) when that variable is not already set; an existing value always wins. The driver default of 1 GiB is shared by every daemon, so on a busy machine other scenes' shaders evict yours and each fresh daemon recompiles (clay contact sheet: ~9 s/frame cold vs ~0.3 s warm). 0 leaves the driver default. Applies to new daemons.; default: 4294967296 |
-| `config.gpu` | boolean | Enable GPU/Vulkan offscreen context initialization (false = GPU-free mode).; default: false |
+| `config.gl_shader_cache_size` | integer (min 0, max 68719476736) | Bytes a new daemon exports as __GL_SHADER_DISK_CACHE_SIZE (NVIDIA shader disk cache budget) when that variable is not already set and an NVIDIA driver is present (other drivers ignore it, so it is never exported for them); an existing value always wins. The driver default of 1 GiB is shared by every daemon, so on a busy machine other scenes' shaders evict yours and each fresh daemon recompiles (one measured example: a 58-material contact sheet took ~9 s/frame cold vs ~0.3 s warm). 0 leaves the driver default. Applies to new daemons.; default: 4294967296 |
+| `config.gpu` | boolean | Initialise Blender's GPU backend (Vulkan, Metal or OpenGL, whichever this Blender build uses on this platform; false = GPU-free mode).; default: false |
 | `config.idle_shutdown_secs` | integer (min 0, max 604800) | Seconds without requests before the daemon shuts itself down and releases VRAM. 0 disables idle shutdown. |
 | `config.inline_thumbnail_max_dim` | integer (min 16, max 2048) | Maximum pixel dimension of inline base64 thumbnails returned by render commands. |
 | `config.log_level` | enum("error" | "warn" | "info" | "debug" | "trace") | Daemon log verbosity. |
 | `config.max_workers` | integer (min 1, max 64) | Cap on warm worker daemons one session may run: pool.scale, pool.prewarm workers and render.sequence workers are clamped to it (with a warning). Env BLENDER_AGENT_MAX_WORKERS.; default: 8 |
 | `config.pool_size` | integer (min 0, max 64) | Pool size last set by pool.scale (written to the config file). Informational: no daemon spawns workers from this value at start, so a config file never allocates VRAM; call pool.scale. |
 | `config.preview_mode` | enum("workbench" | "eevee_fast" | "eevee_full") | Default render.preview mode: workbench ~20 ms, eevee_fast ~280 ms (simplify_subdiv=0), eevee_full production fidelity. |
-| `config.prewarm_shaders` | boolean | Compile Vulkan/Cycles shaders when a worker starts instead of on the first render. |
+| `config.prewarm_shaders` | boolean | Compile GPU and Cycles shaders when a worker starts instead of on the first render. |
 | `config.python_timeout_ms` | integer (min 1, max 86400000) | Timeout for python.exec / python.run_file in milliseconds. There is no 60 s cap; raise it for long simulations. |
 | `reset` | array<enum("gpu" | "default_engine" | "cycles_device" | "pool_size" | "max_workers" | "prewarm_shaders" | "cache_dir" | "default_timeout_ms" | "python_timeout_ms" | "idle_shutdown_secs" | "log_level" | "preview_mode" | "inline_thumbnail_max_dim" | "gl_shader_cache_size")> | Keys that were reset. |
 
@@ -1418,13 +1420,13 @@ Update one or more configuration values and persist them for future daemons.
 
 | Parameter | Type | Required | Description |
 | --- | --- | --- | --- |
-| `apply_engine` | boolean | no | Apply a cycles_device change to this session's engine now. Pass false to store the preference without touching this session. A GPU-free session (gpu = false) only stores a CUDA/OPTIX preference and keeps Cycles on the CPU.; default: true |
-| `cache_dir` | null | string (len >= 1) | no | Shared XDG_CACHE_HOME for Vulkan pipeline and Cycles kernel caches. null uses the default user cache. Absolute path. |
-| `cycles_device` | enum("OPTIX" | "CUDA" | "CPU") | no | Cycles device preference. OPTIX is fastest on NVIDIA RTX; CPU is the fallback when no GPU is available. |
+| `apply_engine` | boolean | no | Apply a cycles_device change to this session's engine now. Pass false to store the preference without touching this session. A GPU-free session (gpu = false) only stores a GPU backend preference and keeps Cycles on the CPU.; default: true |
+| `cache_dir` | null | string (len >= 1) | no | Shared cache root, exported to daemons as XDG_CACHE_HOME, for GPU pipeline and Cycles kernel caches (honoured where Blender reads XDG_CACHE_HOME, i.e. Linux). null uses the default user cache. Absolute path. |
+| `cycles_device` | enum("AUTO" | "CPU" | "CUDA" | "OPTIX" | "HIP" | "METAL" | "ONEAPI") | no | Cycles device preference. AUTO (default) picks the first backend with a usable device in the order OPTIX, CUDA, HIP, METAL, ONEAPI, then CPU. OPTIX/CUDA need NVIDIA, HIP AMD, METAL Apple silicon, ONEAPI Intel. |
 | `default_engine` | enum("BLENDER_EEVEE" | "CYCLES" | "BLENDER_WORKBENCH") | no | Engine used when a new scene is reset or no explicit engine is given. |
 | `default_timeout_ms` | integer (min 1, max 86400000) | no | Default client/job timeout in milliseconds (max 24 h). |
-| `gl_shader_cache_size` | integer (min 0, max 68719476736) | no | Bytes a new daemon exports as __GL_SHADER_DISK_CACHE_SIZE (NVIDIA shader disk cache budget) when that variable is not already set; an existing value always wins. The driver default of 1 GiB is shared by every daemon, so on a busy machine other scenes' shaders evict yours and each fresh daemon recompiles (clay contact sheet: ~9 s/frame cold vs ~0.3 s warm). 0 leaves the driver default. Applies to new daemons.; default: 4294967296 |
-| `gpu` | boolean | no | Enable GPU/Vulkan offscreen context initialization (false = GPU-free mode).; default: false |
+| `gl_shader_cache_size` | integer (min 0, max 68719476736) | no | Bytes a new daemon exports as __GL_SHADER_DISK_CACHE_SIZE (NVIDIA shader disk cache budget) when that variable is not already set and an NVIDIA driver is present (other drivers ignore it, so it is never exported for them); an existing value always wins. The driver default of 1 GiB is shared by every daemon, so on a busy machine other scenes' shaders evict yours and each fresh daemon recompiles (one measured example: a 58-material contact sheet took ~9 s/frame cold vs ~0.3 s warm). 0 leaves the driver default. Applies to new daemons.; default: 4294967296 |
+| `gpu` | boolean | no | Initialise Blender's GPU backend (Vulkan, Metal or OpenGL, whichever this Blender build uses on this platform; false = GPU-free mode).; default: false |
 | `idle_shutdown_secs` | integer (min 0, max 604800) | no | Seconds without requests before the daemon shuts itself down and releases VRAM. 0 disables idle shutdown. |
 | `inline_thumbnail_max_dim` | integer (min 16, max 2048) | no | Maximum pixel dimension of inline base64 thumbnails returned by render commands. |
 | `key` | enum("gpu" | "default_engine" | "cycles_device" | "pool_size" | "max_workers" | "prewarm_shaders" | "cache_dir" | "default_timeout_ms" | "python_timeout_ms" | "idle_shutdown_secs" | "log_level" | "preview_mode" | "inline_thumbnail_max_dim" | "gl_shader_cache_size") | no | Single configuration key to update (paired with value). |
@@ -1433,23 +1435,23 @@ Update one or more configuration values and persist them for future daemons.
 | `persist` | boolean | no | Persist changes to the user config file.; default: true |
 | `pool_size` | integer (min 0, max 64) | no | Pool size last set by pool.scale (written to the config file). Informational: no daemon spawns workers from this value at start, so a config file never allocates VRAM; call pool.scale. |
 | `preview_mode` | enum("workbench" | "eevee_fast" | "eevee_full") | no | Default render.preview mode: workbench ~20 ms, eevee_fast ~280 ms (simplify_subdiv=0), eevee_full production fidelity. |
-| `prewarm_shaders` | boolean | no | Compile Vulkan/Cycles shaders when a worker starts instead of on the first render. |
+| `prewarm_shaders` | boolean | no | Compile GPU and Cycles shaders when a worker starts instead of on the first render. |
 | `python_timeout_ms` | integer (min 1, max 86400000) | no | Timeout for python.exec / python.run_file in milliseconds. There is no 60 s cap; raise it for long simulations. |
 | `value` | any | no | New value for the specified single key. |
 | `values` | object | no | Partial config map: key -> new value. Unlisted keys stay unchanged. |
-| `values.cache_dir` | null | string (len >= 1) | no | Shared XDG_CACHE_HOME for Vulkan pipeline and Cycles kernel caches. null uses the default user cache. Absolute path. |
-| `values.cycles_device` | enum("OPTIX" | "CUDA" | "CPU") | no | Cycles device preference. OPTIX is fastest on NVIDIA RTX; CPU is the fallback when no GPU is available. |
+| `values.cache_dir` | null | string (len >= 1) | no | Shared cache root, exported to daemons as XDG_CACHE_HOME, for GPU pipeline and Cycles kernel caches (honoured where Blender reads XDG_CACHE_HOME, i.e. Linux). null uses the default user cache. Absolute path. |
+| `values.cycles_device` | enum("AUTO" | "CPU" | "CUDA" | "OPTIX" | "HIP" | "METAL" | "ONEAPI") | no | Cycles device preference. AUTO (default) picks the first backend with a usable device in the order OPTIX, CUDA, HIP, METAL, ONEAPI, then CPU. OPTIX/CUDA need NVIDIA, HIP AMD, METAL Apple silicon, ONEAPI Intel. |
 | `values.default_engine` | enum("BLENDER_EEVEE" | "CYCLES" | "BLENDER_WORKBENCH") | no | Engine used when a new scene is reset or no explicit engine is given. |
 | `values.default_timeout_ms` | integer (min 1, max 86400000) | no | Default client/job timeout in milliseconds (max 24 h). |
-| `values.gl_shader_cache_size` | integer (min 0, max 68719476736) | no | Bytes a new daemon exports as __GL_SHADER_DISK_CACHE_SIZE (NVIDIA shader disk cache budget) when that variable is not already set; an existing value always wins. The driver default of 1 GiB is shared by every daemon, so on a busy machine other scenes' shaders evict yours and each fresh daemon recompiles (clay contact sheet: ~9 s/frame cold vs ~0.3 s warm). 0 leaves the driver default. Applies to new daemons.; default: 4294967296 |
-| `values.gpu` | boolean | no | Enable GPU/Vulkan offscreen context initialization (false = GPU-free mode).; default: false |
+| `values.gl_shader_cache_size` | integer (min 0, max 68719476736) | no | Bytes a new daemon exports as __GL_SHADER_DISK_CACHE_SIZE (NVIDIA shader disk cache budget) when that variable is not already set and an NVIDIA driver is present (other drivers ignore it, so it is never exported for them); an existing value always wins. The driver default of 1 GiB is shared by every daemon, so on a busy machine other scenes' shaders evict yours and each fresh daemon recompiles (one measured example: a 58-material contact sheet took ~9 s/frame cold vs ~0.3 s warm). 0 leaves the driver default. Applies to new daemons.; default: 4294967296 |
+| `values.gpu` | boolean | no | Initialise Blender's GPU backend (Vulkan, Metal or OpenGL, whichever this Blender build uses on this platform; false = GPU-free mode).; default: false |
 | `values.idle_shutdown_secs` | integer (min 0, max 604800) | no | Seconds without requests before the daemon shuts itself down and releases VRAM. 0 disables idle shutdown. |
 | `values.inline_thumbnail_max_dim` | integer (min 16, max 2048) | no | Maximum pixel dimension of inline base64 thumbnails returned by render commands. |
 | `values.log_level` | enum("error" | "warn" | "info" | "debug" | "trace") | no | Daemon log verbosity. |
 | `values.max_workers` | integer (min 1, max 64) | no | Cap on warm worker daemons one session may run: pool.scale, pool.prewarm workers and render.sequence workers are clamped to it (with a warning). Env BLENDER_AGENT_MAX_WORKERS.; default: 8 |
 | `values.pool_size` | integer (min 0, max 64) | no | Pool size last set by pool.scale (written to the config file). Informational: no daemon spawns workers from this value at start, so a config file never allocates VRAM; call pool.scale. |
 | `values.preview_mode` | enum("workbench" | "eevee_fast" | "eevee_full") | no | Default render.preview mode: workbench ~20 ms, eevee_fast ~280 ms (simplify_subdiv=0), eevee_full production fidelity. |
-| `values.prewarm_shaders` | boolean | no | Compile Vulkan/Cycles shaders when a worker starts instead of on the first render. |
+| `values.prewarm_shaders` | boolean | no | Compile GPU and Cycles shaders when a worker starts instead of on the first render. |
 | `values.python_timeout_ms` | integer (min 1, max 86400000) | no | Timeout for python.exec / python.run_file in milliseconds. There is no 60 s cap; raise it for long simulations. |
 
 #### Result
@@ -1457,19 +1459,19 @@ Update one or more configuration values and persist them for future daemons.
 | Field | Type | Description |
 | --- | --- | --- |
 | `config` | object | Effective daemon configuration (file values plus environment overrides). |
-| `config.cache_dir` | null | string (len >= 1) | Shared XDG_CACHE_HOME for Vulkan pipeline and Cycles kernel caches. null uses the default user cache. Absolute path. |
-| `config.cycles_device` | enum("OPTIX" | "CUDA" | "CPU") | Cycles device preference. OPTIX is fastest on NVIDIA RTX; CPU is the fallback when no GPU is available. |
+| `config.cache_dir` | null | string (len >= 1) | Shared cache root, exported to daemons as XDG_CACHE_HOME, for GPU pipeline and Cycles kernel caches (honoured where Blender reads XDG_CACHE_HOME, i.e. Linux). null uses the default user cache. Absolute path. |
+| `config.cycles_device` | enum("AUTO" | "CPU" | "CUDA" | "OPTIX" | "HIP" | "METAL" | "ONEAPI") | Cycles device preference. AUTO (default) picks the first backend with a usable device in the order OPTIX, CUDA, HIP, METAL, ONEAPI, then CPU. OPTIX/CUDA need NVIDIA, HIP AMD, METAL Apple silicon, ONEAPI Intel. |
 | `config.default_engine` | enum("BLENDER_EEVEE" | "CYCLES" | "BLENDER_WORKBENCH") | Engine used when a new scene is reset or no explicit engine is given. |
 | `config.default_timeout_ms` | integer (min 1, max 86400000) | Default client/job timeout in milliseconds (max 24 h). |
-| `config.gl_shader_cache_size` | integer (min 0, max 68719476736) | Bytes a new daemon exports as __GL_SHADER_DISK_CACHE_SIZE (NVIDIA shader disk cache budget) when that variable is not already set; an existing value always wins. The driver default of 1 GiB is shared by every daemon, so on a busy machine other scenes' shaders evict yours and each fresh daemon recompiles (clay contact sheet: ~9 s/frame cold vs ~0.3 s warm). 0 leaves the driver default. Applies to new daemons.; default: 4294967296 |
-| `config.gpu` | boolean | Enable GPU/Vulkan offscreen context initialization (false = GPU-free mode).; default: false |
+| `config.gl_shader_cache_size` | integer (min 0, max 68719476736) | Bytes a new daemon exports as __GL_SHADER_DISK_CACHE_SIZE (NVIDIA shader disk cache budget) when that variable is not already set and an NVIDIA driver is present (other drivers ignore it, so it is never exported for them); an existing value always wins. The driver default of 1 GiB is shared by every daemon, so on a busy machine other scenes' shaders evict yours and each fresh daemon recompiles (one measured example: a 58-material contact sheet took ~9 s/frame cold vs ~0.3 s warm). 0 leaves the driver default. Applies to new daemons.; default: 4294967296 |
+| `config.gpu` | boolean | Initialise Blender's GPU backend (Vulkan, Metal or OpenGL, whichever this Blender build uses on this platform; false = GPU-free mode).; default: false |
 | `config.idle_shutdown_secs` | integer (min 0, max 604800) | Seconds without requests before the daemon shuts itself down and releases VRAM. 0 disables idle shutdown. |
 | `config.inline_thumbnail_max_dim` | integer (min 16, max 2048) | Maximum pixel dimension of inline base64 thumbnails returned by render commands. |
 | `config.log_level` | enum("error" | "warn" | "info" | "debug" | "trace") | Daemon log verbosity. |
 | `config.max_workers` | integer (min 1, max 64) | Cap on warm worker daemons one session may run: pool.scale, pool.prewarm workers and render.sequence workers are clamped to it (with a warning). Env BLENDER_AGENT_MAX_WORKERS.; default: 8 |
 | `config.pool_size` | integer (min 0, max 64) | Pool size last set by pool.scale (written to the config file). Informational: no daemon spawns workers from this value at start, so a config file never allocates VRAM; call pool.scale. |
 | `config.preview_mode` | enum("workbench" | "eevee_fast" | "eevee_full") | Default render.preview mode: workbench ~20 ms, eevee_fast ~280 ms (simplify_subdiv=0), eevee_full production fidelity. |
-| `config.prewarm_shaders` | boolean | Compile Vulkan/Cycles shaders when a worker starts instead of on the first render. |
+| `config.prewarm_shaders` | boolean | Compile GPU and Cycles shaders when a worker starts instead of on the first render. |
 | `config.python_timeout_ms` | integer (min 1, max 86400000) | Timeout for python.exec / python.run_file in milliseconds. There is no 60 s cap; raise it for long simulations. |
 | `updated` | array<enum("gpu" | "default_engine" | "cycles_device" | "pool_size" | "max_workers" | "prewarm_shaders" | "cache_dir" | "default_timeout_ms" | "python_timeout_ms" | "idle_shutdown_secs" | "log_level" | "preview_mode" | "inline_thumbnail_max_dim" | "gl_shader_cache_size")> | Keys that were changed. |
 
@@ -2547,11 +2549,11 @@ Assign a material to an object's material slot, optionally on specific faces onl
 
 #### Examples
 
-**Example 1:** (Assign Clay to slot 0)
+**Example 1:** (Assign RoughStone to slot 0)
 
 ```json
 {
-  "material": "Clay",
+  "material": "RoughStone",
   "object": "Suzanne"
 }
 ```
@@ -2575,9 +2577,9 @@ Assign a material to an object's material slot, optionally on specific faces onl
 
 Create or update an idempotent Principled BSDF material from shader shorthand.
 
-**Description:** Creates a material, or updates the existing material with the same name, by driving a Principled BSDF node directly in its node tree. Only explicitly supplied parameters change on an existing material, so repeated calls are idempotent. Procedural bump shorthand builds a Noise Texture -> Bump (or Voronoi Texture -> Bump) chain into the Principled Normal input; supplying noise_scale, noise_detail or voronoi_scale enables it with a default strength of 0.2. clay_preset=true applies matte warm-clay defaults (base colour, roughness 0.65, light subsurface, noise bump) that explicit parameters override. Numeric colours are linear scene-referred RGB/RGBA; hex strings are sRGB and are converted to linear. When alpha < 1 the material switches to blended transparency. Optional assign_to names assign the material to slot 0 of those objects. For full node-graph control use nodegraph.apply instead.
+**Description:** Creates a material, or updates the existing material with the same name, by driving a Principled BSDF node directly in its node tree. Only explicitly supplied parameters change on an existing material, so repeated calls are idempotent. Procedural bump shorthand builds a Noise Texture -> Bump (or Voronoi Texture -> Bump) chain into the Principled Normal input; supplying noise_scale, noise_detail or voronoi_scale enables it with a default strength of 0.2. There are no look presets: every value is explicit. Numeric colours are linear scene-referred RGB/RGBA; hex strings are sRGB and are converted to linear. When alpha < 1 the material switches to blended transparency. Optional assign_to names assign the material to slot 0 of those objects. For full node-graph control use nodegraph.apply instead.
 
-**When to use:** Use for the common case of one shaded surface with Principled controls or a clay preset. Use nodegraph.apply for custom shader graphs beyond Principled/bump, and material.assign to attach an existing material to an object or specific faces.
+**When to use:** Use for the common case of one shaded surface with Principled controls. Use nodegraph.apply for custom shader graphs beyond Principled/bump, and material.assign to attach an existing material to an object or specific faces.
 
 **Side effects:** Creates or mutates the named material datablock and its node tree, and with assign_to changes slot 0 of the listed objects. Existing links to the material see the new shading immediately on the next depsgraph/render evaluation.
 
@@ -2594,18 +2596,17 @@ Create or update an idempotent Principled BSDF material from shader shorthand.
 | `assign_to` | array<string (len >= 1)> | no | Object names that should use this material in slot 0. |
 | `base_color` | array<number> (items >= 3, items <= 4) | string | no | Base colour as linear [r, g, b] or [r, g, b, a] in 0..1, or an sRGB hex string such as '#ff6600'. |
 | `bump_strength` | number (min 0, max 10) | no | Procedural bump strength; 0 removes the bump chain, omit to preserve the current chain. |
-| `clay_preset` | boolean | no | Apply matte warm-clay defaults (base colour, roughness 0.65, light subsurface, noise bump); explicit parameters override them. |
 | `coat_weight` | number (min 0, max 1) | no | Clear-coat layer weight. |
 | `emission_color` | array<number> (items >= 3, items <= 4) | string | no | Emission colour as linear RGBA in 0..1, or an sRGB hex string. |
 | `emission_strength` | number (min 0) | no | Emission strength, typically 0 for non-emissive surfaces and > 1 for bright emitters. |
-| `ior` | number (min 0, max 5) | no | Index of refraction for dielectrics (default 1.45). |
+| `ior` | number (min 0, max 1000) | no | Index of refraction for dielectrics (default 1.45). |
 | `metallic` | number (min 0, max 1) | no | Metallic weight, 0 = dielectric and 1 = metal. |
 | `name` | string (len >= 1) | yes | Material datablock name. |
 | `noise_detail` | number (min 0, max 16) | no | Noise texture detail (fractal octaves); implies a noise bump. |
 | `noise_scale` | number | no | Noise texture scale in cycles per metre; implies a noise bump with default strength 0.2. |
 | `roughness` | number (min 0, max 1) | no | Surface roughness, 0 = mirror and 1 = fully diffuse. |
 | `subsurface_scale` | number (min 0) | no | Subsurface radius scale in metres. |
-| `subsurface_weight` | number (min 0, max 1) | no | Subsurface scattering weight; skin and clay use small values (0.05-0.2). |
+| `subsurface_weight` | number (min 0, max 1) | no | Subsurface scattering weight. |
 | `voronoi_scale` | number | no | Voronoi cellular bump scale in cycles per metre; takes precedence over the noise bump. |
 
 #### Result
@@ -2619,7 +2620,6 @@ Create or update an idempotent Principled BSDF material from shader shorthand.
 | `bump.scale` | null | number | Texture scale, or null when disabled. |
 | `bump.source` | enum("noise" | "voronoi" | null) | Procedural source feeding the Bump node. |
 | `bump.strength` | null | number | Bump strength, or null when disabled. |
-| `clay_preset` | boolean | True when clay_preset was applied. |
 | `created` | boolean | True when the material did not exist before. |
 | `name` | string | — |
 | `node_count` | integer | Number of nodes in the material's node tree. |
@@ -2652,12 +2652,16 @@ Create or update an idempotent Principled BSDF material from shader shorthand.
 }
 ```
 
-**Example 2:** (Warm matte clay with a procedural noise bump)
+**Example 2:** (Rough grey surface with a procedural noise bump)
 
 ```json
 {
-  "clay_preset": true,
-  "name": "Clay"
+  "base_color": "#8a8a85",
+  "bump_strength": 0.2,
+  "name": "RoughStone",
+  "noise_detail": 3.0,
+  "noise_scale": 9.0,
+  "roughness": 0.8
 }
 ```
 
@@ -3406,7 +3410,7 @@ Declaratively build or patch a shader, world, group, compositor or geometry-node
       "type": "ShaderNodeOutputMaterial"
     }
   ],
-  "target": "ClayMat",
+  "target": "SurfaceMat",
   "target_type": "material"
 }
 ```
@@ -3425,7 +3429,7 @@ Declaratively build or patch a shader, world, group, compositor or geometry-node
       "type": "ShaderNodeTexNoise"
     }
   ],
-  "target": "ClayMat",
+  "target": "SurfaceMat",
   "target_type": "material"
 }
 ```
@@ -3453,7 +3457,7 @@ Declaratively build or patch a shader, world, group, compositor or geometry-node
       "type": "NodeGroupOutput"
     }
   ],
-  "target": "ClaySurface",
+  "target": "SurfaceGroup",
   "target_type": "node_group"
 }
 ```
@@ -3527,11 +3531,11 @@ Dump nodes, sockets, properties, interface sockets and links of a node tree.
 
 #### Examples
 
-**Example 1:** (Inspect the ClayMat shader graph)
+**Example 1:** (Inspect the SurfaceMat shader graph)
 
 ```json
 {
-  "target": "ClayMat",
+  "target": "SurfaceMat",
   "target_type": "material"
 }
 ```
@@ -4154,7 +4158,7 @@ Set, offset, look at or bake an object's location, rotation and scale.
 
 Compile and cache GPU shaders in this daemon and its warm workers before rendering.
 
-**Description:** Renders a tiny frame range (default 2 frames at 160x90, Workbench) through this daemon's real render path so Vulkan pipelines and Cycles kernels land in the shared disk shader cache and the next render skips cold compilation; then does the same in every pool worker (after loading the session's current state into them), reported in workers. Pass workers to grow the pool to that size first (like pool.scale, clamped by max_workers and the VRAM guard; see pool_warnings). Three results for this daemon: prewarmed=true with the frames and timings it rendered; prewarmed=true, skipped=true, reason=already_warm when it was already warmed (force=true re-renders); or prewarmed=false with reason gpu_disabled (started without GPU init: neither it nor its workers warm, workers is empty) or no_active_camera (open a scene with a camera first). Submit with background=true to run it as a job with per-frame progress that job.cancel can stop.
+**Description:** Renders a tiny frame range (default 2 frames at 160x90, Workbench) through this daemon's real render path so GPU pipelines and Cycles kernels land in the shared disk shader cache and the next render skips cold compilation; then does the same in every pool worker (after loading the session's current state into them), reported in workers. Pass workers to grow the pool to that size first (like pool.scale, clamped by max_workers and the VRAM guard; see pool_warnings). Three results for this daemon: prewarmed=true with the frames and timings it rendered; prewarmed=true, skipped=true, reason=already_warm when it was already warmed (force=true re-renders); or prewarmed=false with reason gpu_disabled (started without GPU init: neither it nor its workers warm, workers is empty) or no_active_camera (open a scene with a camera first). Submit with background=true to run it as a job with per-frame progress that job.cancel can stop.
 
 **When to use:** Use after a cold boot or pool.scale, before a latency-sensitive render sequence, to turn a 40-65 s cold compile into a ~1.5 s warm-cache hit. Use pool.status to inspect warmth and the cache directory. Do not use it to change cache location; that is config.set cache_dir.
 
@@ -4237,7 +4241,7 @@ Start or stop this session's warm worker daemons (exactly size of them).
 | `size` | integer (min 0) | Worker slots after this call (less than requested when max_workers or VRAM limited it; see warnings). |
 | `started` | integer (min 0) | Worker processes started by this call. |
 | `stopped` | integer (min 0) | Worker processes stopped by this call. |
-| `warnings` | array<object> | Why fewer workers than requested were started: MAX_WORKERS (config max_workers cap), VRAM_LIMIT (free VRAM fits fewer GPU workers; free_mib, per_worker_mib and headroom_mib say why) or VRAM_UNKNOWN (nvidia-smi unavailable, nothing was checked). |
+| `warnings` | array<object> | Why fewer workers than requested were started: MAX_WORKERS (config max_workers cap), VRAM_LIMIT (free VRAM fits fewer GPU workers; free_mib, per_worker_mib and headroom_mib say why) or VRAM_UNKNOWN (no GPU memory probe on this machine, currently only NVIDIA via nvidia-smi; nothing was checked). |
 | `warnings[].code` | enum("MAX_WORKERS" | "VRAM_LIMIT" | "VRAM_UNKNOWN") | — |
 | `warnings[].free_mib` | integer (min 0) | — |
 | `warnings[].granted` | integer (min 0) | — |
@@ -4252,10 +4256,10 @@ Start or stop this session's warm worker daemons (exactly size of them).
 | `workers[].index` | integer (min 0) | Pool slot (the worker's --pool-index). |
 | `workers[].pid` | integer | null | Worker process id. |
 | `workers[].session_id` | string | Worker session id, <session>.pool-<index>. |
-| `workers[].socket_path` | null | string | The worker's own Unix socket. |
+| `workers[].socket_path` | null | string | The worker's own transport endpoint (a Unix socket on Linux and macOS). |
 | `workers[].state` | enum("idle" | "syncing" | "busy" | "exited") | idle (warm, waiting), syncing (opening the session's state), busy (rendering, see current_job), exited (idled out or died; the next render or pool.prewarm starts it again). |
 | `workers[].uptime_s` | null | number | Seconds since the worker started; null when exited. |
-| `workers[].vram_mib` | integer | null | Peak VRAM the worker reached during its last pool render or VRAM probe (GPU pools, nvidia-smi), or null. |
+| `workers[].vram_mib` | integer | null | Peak VRAM the worker reached during its last pool render or VRAM probe (GPU pools; needs a GPU memory probe, currently NVIDIA via nvidia-smi), or null. |
 
 #### Examples
 
@@ -4321,10 +4325,10 @@ No parameters.
 | `workers[].index` | integer (min 0) | Pool slot (the worker's --pool-index). |
 | `workers[].pid` | integer | null | Worker process id. |
 | `workers[].session_id` | string | Worker session id, <session>.pool-<index>. |
-| `workers[].socket_path` | null | string | The worker's own Unix socket. |
+| `workers[].socket_path` | null | string | The worker's own transport endpoint (a Unix socket on Linux and macOS). |
 | `workers[].state` | enum("idle" | "syncing" | "busy" | "exited") | idle (warm, waiting), syncing (opening the session's state), busy (rendering, see current_job), exited (idled out or died; the next render or pool.prewarm starts it again). |
 | `workers[].uptime_s` | null | number | Seconds since the worker started; null when exited. |
-| `workers[].vram_mib` | integer | null | Peak VRAM the worker reached during its last pool render or VRAM probe (GPU pools, nvidia-smi), or null. |
+| `workers[].vram_mib` | integer | null | Peak VRAM the worker reached during its last pool render or VRAM probe (GPU pools; needs a GPU memory probe, currently NVIDIA via nvidia-smi), or null. |
 | `xdg_cache_home` | null | string | XDG_CACHE_HOME as seen by this daemon (workers get the same), or null when unset. |
 
 #### Examples
@@ -4477,7 +4481,7 @@ Run a Python file inside Blender's embedded interpreter (trusted escape hatch).
 
 Configure render engine, resolution, samples, frame range, color management and output format.
 
-**Description:** Updates the active scene's render settings in place; only supplied parameters change, so incremental calls are safe. engine selects BLENDER_EEVEE, BLENDER_WORKBENCH or CYCLES, and cycles_device selects the Cycles compute backend (CPU, CUDA or OptiX) through the in-process C ABI. Switching the engine to CYCLES without cycles_device applies the configured default device (config cycles_device); later calls that do not pass cycles_device keep the current device. In a GPU-free session (gpu = false, the default) Cycles always runs on the CPU and a CUDA/OPTIX request fails with INVALID_STATE. samples sets both EEVEE taa_render_samples and Cycles samples so switching engines keeps the same budget. width/height are pixels and percentage is applied on top. Color management follows Blender 5.x AgX defaults: view_transform, look, exposure (stops) and gamma. The full resulting configuration is returned. Use render.preview to temporarily override quality without changing these settings.
+**Description:** Updates the active scene's render settings in place; only supplied parameters change, so incremental calls are safe. engine selects BLENDER_EEVEE, BLENDER_WORKBENCH or CYCLES, and cycles_device selects the Cycles compute backend (AUTO, CPU, CUDA, OPTIX, HIP, METAL or ONEAPI) through the in-process C ABI. Switching the engine to CYCLES without cycles_device applies the configured default device (config cycles_device); later calls that do not pass cycles_device keep the current device. In a GPU-free session (gpu = false, the default) Cycles always runs on the CPU (AUTO resolves to CPU) and a GPU backend request fails with INVALID_STATE. samples sets both EEVEE taa_render_samples and Cycles samples so switching engines keeps the same budget. width/height are pixels and percentage is applied on top. Color management follows Blender 5.x AgX defaults: view_transform, look, exposure (stops) and gamma. The full resulting configuration is returned. Use render.preview to temporarily override quality without changing these settings.
 
 **When to use:** Use to establish persistent scene render defaults before stills or sequences. Use render.preview for throwaway fast look-dev renders, and render.frame for a single still with per-call overrides.
 
@@ -4493,23 +4497,23 @@ Configure render engine, resolution, samples, frame range, color management and 
 | Parameter | Type | Required | Description |
 | --- | --- | --- | --- |
 | `color_mode` | enum("BW" | "RGB" | "RGBA") | no | Output color channels. |
-| `cycles_device` | enum("CPU" | "CUDA" | "OPTIX") | no | Cycles compute backend; applied via ba_cycles_set_device. Requires engine=CYCLES to affect rendering. CUDA/OPTIX need a GPU session (gpu = true); a GPU-free session answers INVALID_STATE. |
+| `cycles_device` | enum("AUTO" | "CPU" | "CUDA" | "OPTIX" | "HIP" | "METAL" | "ONEAPI") | no | Cycles compute backend; applied via ba_cycles_set_device. Requires engine=CYCLES to affect rendering. AUTO tries OPTIX, CUDA, HIP, METAL, ONEAPI, then CPU, and the result reports the backend chosen. GPU backends need a GPU session (gpu = true); a GPU-free session answers INVALID_STATE (AUTO resolves to CPU there). |
 | `engine` | enum("BLENDER_EEVEE" | "BLENDER_WORKBENCH" | "CYCLES") | no | Render engine to activate. |
 | `exposure` | number (min -20, max 20) | no | Color-management exposure in stops. |
 | `file_format` | enum("PNG" | "JPEG" | "OPEN_EXR") | no | Still-image output format. |
 | `film_transparent` | boolean | no | Render transparent film (alpha background). |
-| `fps` | integer (min 1, max 240) | no | Scene frames per second. |
-| `frame_end` | integer (min -10000, max 100000) | no | Scene frame range end. |
-| `frame_start` | integer (min -10000, max 100000) | no | Scene frame range start. |
-| `frame_step` | integer (min 1, max 1000) | no | Scene frame step. |
+| `fps` | integer (min 1, max 32767) | no | Scene frames per second. |
+| `frame_end` | integer (min -1048574, max 1048574) | no | Scene frame range end. |
+| `frame_start` | integer (min -1048574, max 1048574) | no | Scene frame range start. |
+| `frame_step` | integer (min 1, max 1048574) | no | Scene frame step. |
 | `gamma` | number (min 0.01, max 10) | no | Color-management gamma. |
-| `height` | integer (min 16, max 16384) | no | Render height in pixels. |
+| `height` | integer (min 4, max 65536) | no | Render height in pixels. |
 | `look` | string | no | Color-management look, for example 'AgX - Medium High Contrast' or 'None'. |
-| `percentage` | integer (min 1, max 200) | no | Resolution percentage applied on top of width/height. |
-| `samples` | integer (min 1, max 4096) | no | Render samples for EEVEE (taa_render_samples) and Cycles. |
+| `percentage` | integer (min 1, max 32767) | no | Resolution percentage applied on top of width/height. |
+| `samples` | integer (min 1, max 16777216) | no | Render samples for EEVEE (taa_render_samples) and Cycles. |
 | `use_shadows` | boolean | no | Enable EEVEE shadows (ignored by Cycles/Workbench). Changing it can trigger an EEVEE shader recompile. |
 | `view_transform` | enum("AgX" | "Standard" | "Filmic") | no | Color-management view transform. |
-| `width` | integer (min 16, max 16384) | no | Render width in pixels. |
+| `width` | integer (min 4, max 65536) | no | Render width in pixels. |
 
 #### Result
 
@@ -4556,12 +4560,12 @@ Configure render engine, resolution, samples, frame range, color management and 
 }
 ```
 
-**Example 2:** (Cycles OptiX EXR output for compositing)
+**Example 2:** (Cycles on the best available GPU backend, EXR output for compositing)
 
 ```json
 {
   "color_mode": "RGBA",
-  "cycles_device": "OPTIX",
+  "cycles_device": "AUTO",
   "engine": "CYCLES",
   "file_format": "OPEN_EXR",
   "height": 720,
@@ -4592,7 +4596,7 @@ Render a grid contact sheet of sampled frames with pixel-font frame or custom la
 
 **Side effects:** Temporarily overrides resolution, samples, engine and simplify, renders a contiguous stepped range through ba_render_anim (writing temporary per-frame tiles), and restores settings and the current frame. Writes the final contact-sheet PNG plus temporary tile files. Does not change persistent scene settings.
 
-**Cost:** 6 tiles at 320x180: ~2.2 s eevee_full, ~1.6 s eevee_fast, ~0.2 s workbench on clay.blend; tiling itself <25 ms  
+**Cost:** 6 tiles at 320x180: ~2.2 s eevee_full, ~1.6 s eevee_fast, ~0.2 s workbench on one 122-object example scene (RTX 5090); tiling itself <25 ms  
 **Mutating:** no  
 **Returns image:** yes  
 **Plane:** scene (runs after the jobs queued before it)
@@ -4614,7 +4618,7 @@ Render a grid contact sheet of sampled frames with pixel-font frame or custom la
 | `labels_from_markers` | boolean | no | When true and 'labels' is not given, label each tile with the name of the timeline marker at or before its frame (frame number before the first marker or for unnamed markers).; default: false |
 | `out` | string (len >= 1) | no | Output PNG path (defaults to a temp path in the session shm dir). |
 | `path` | string (len >= 1) | no | Alias for 'out' (matches session.open/session.save naming). |
-| `preview_mode` | enum("workbench" | "eevee_fast" | "eevee_full") | no | Render strategy. workbench = Blender Workbench solid/studio shading (~20 ms at 320x180 on clay.blend); no materials, lights, shadows or raytracing, and samples are ignored. Best for silhouette, framing and layout checks. eevee_fast = EEVEE with scene simplify on and simplify_subdiv=0 (~280 ms, 3.6x faster than full); materials and lighting intact; does not toggle shadows/raytracing, so no shader recompile. The default for agent observe-act loops. eevee_full = production fidelity with simplify disabled and full subdivision (~1 s+); use for final look checks.; default: "eevee_fast" |
+| `preview_mode` | enum("workbench" | "eevee_fast" | "eevee_full") | no | Render strategy. workbench = Blender Workbench solid/studio shading (fastest mode); no materials, lights, shadows or raytracing, and samples are ignored. Best for silhouette, framing and layout checks. eevee_fast = EEVEE with scene simplify on and simplify_subdiv=0 (~280 ms, 3.6x faster than full); materials and lighting intact; does not toggle shadows/raytracing, so no shader recompile. The default for agent observe-act loops. eevee_full = production fidelity with simplify disabled and full subdivision (~1 s+); use for final look checks.; default: "eevee_fast" |
 | `samples` | integer (min 1, max 256) | no | Render samples per tile; ignored by workbench.; default: 4 |
 | `tile_height` | integer (min 16, max 2048) | no | Per-frame tile height in pixels.; default: 180 |
 | `tile_width` | integer (min 16, max 2048) | no | Per-frame tile width in pixels.; default: 320 |
@@ -4728,7 +4732,7 @@ Render one frame with the scene's render settings, or per-call overrides.
 
 **Side effects:** Temporarily applies per-call overrides and the requested frame, then restores them. Writes one image file to disk. Does not change persistent scene settings.
 
-**Cost:** full-subdiv EEVEE ~1 s at 320x180 on clay.blend; scales with resolution and samples  
+**Cost:** full-subdiv EEVEE ~1 s at 320x180 on one 122-object example scene (RTX 5090); scales with resolution and samples  
 **Mutating:** no  
 **Returns image:** yes  
 **Plane:** scene (runs after the jobs queued before it)
@@ -4741,13 +4745,13 @@ Render one frame with the scene's render settings, or per-call overrides.
 | `file_format` | enum("PNG" | "JPEG" | "OPEN_EXR") | no | Optional output format override. |
 | `film_transparent` | boolean | no | Optional transparent-film override. |
 | `frame` | integer | no | Frame to render (defaults to scene.frame_current). |
-| `height` | integer (min 16, max 16384) | no | Optional height override in pixels. |
+| `height` | integer (min 4, max 65536) | no | Optional height override in pixels. |
 | `inline_thumbnail` | boolean | no | Embed a base64 PNG thumbnail of the result (longest side capped by config.inline_thumbnail_max_dim, default 320) in thumbnail_base64 so MCP clients can show it inline without reading the file. Costs roughly 1-5 ms and a few KB per call.; default: false |
-| `out` | string (len >= 1) | no | Output image file or directory. Defaults to an auto-named file in the session's /dev/shm scratch directory. |
+| `out` | string (len >= 1) | no | Output image file or directory. Defaults to an auto-named file in the session's RAM-backed scratch directory (/dev/shm on Linux, the temp dir elsewhere). |
 | `path` | string (len >= 1) | no | Alias for 'out' (matches session.open/session.save naming). |
-| `percentage` | integer (min 1, max 200) | no | Optional resolution percentage override. |
-| `samples` | integer (min 1, max 4096) | no | Optional render-samples override. |
-| `width` | integer (min 16, max 16384) | no | Optional width override in pixels. |
+| `percentage` | integer (min 1, max 32767) | no | Optional resolution percentage override. |
+| `samples` | integer (min 1, max 16777216) | no | Optional render-samples override. |
+| `width` | integer (min 4, max 65536) | no | Optional width override in pixels. |
 
 #### Result
 
@@ -4805,9 +4809,9 @@ Render a fast preview still using workbench, eevee_fast or eevee_full, with pixe
 
 **When to use:** Use for fast look-dev and framing checks during iteration. Use render.frame for one final-quality still with persistent scene settings; use render.contact_sheet for several frames of motion; use render.sequence for full animation output.
 
-**Side effects:** Temporarily mutates render engine, resolution, samples, simplify and possibly film/format settings, then restores them and the previous frame in a finally block. Writes one PNG to disk (default: /dev/shm session scratch). Does not change persistent scene settings.
+**Side effects:** Temporarily mutates render engine, resolution, samples, simplify and possibly film/format settings, then restores them and the previous frame in a finally block. Writes one PNG to disk (default: the session's RAM-backed scratch directory). Does not change persistent scene settings.
 
-**Cost:** workbench ~20 ms, eevee_fast ~280 ms, eevee_full ~1 s+ at 320x180 on clay.blend; inline thumbnail adds ~1-5 ms  
+**Cost:** workbench ~20 ms, eevee_fast ~280 ms, eevee_full ~1 s+ at 320x180 on one 122-object example scene (RTX 5090); inline thumbnail adds ~1-5 ms  
 **Mutating:** no  
 **Returns image:** yes  
 **Plane:** scene (runs after the jobs queued before it)
@@ -4817,13 +4821,13 @@ Render a fast preview still using workbench, eevee_fast or eevee_full, with pixe
 | Parameter | Type | Required | Description |
 | --- | --- | --- | --- |
 | `frame` | integer | no | Frame to render (defaults to scene.frame_current). |
-| `height` | integer (min 16, max 16384) | no | Preview height in pixels.; default: 180 |
+| `height` | integer (min 4, max 65536) | no | Preview height in pixels.; default: 180 |
 | `inline_thumbnail` | boolean | no | Embed a base64 PNG thumbnail of the result (longest side capped by config.inline_thumbnail_max_dim, default 320) in thumbnail_base64 so MCP clients can show it inline without reading the file. Costs roughly 1-5 ms and a few KB per call.; default: false |
-| `out` | string (len >= 1) | no | Output PNG file or directory. Defaults to an auto-named file in the session's /dev/shm scratch directory. |
+| `out` | string (len >= 1) | no | Output PNG file or directory. Defaults to an auto-named file in the session's RAM-backed scratch directory (/dev/shm on Linux, the temp dir elsewhere). |
 | `path` | string (len >= 1) | no | Alias for 'out' (matches session.open/session.save naming). |
-| `preview_mode` | enum("workbench" | "eevee_fast" | "eevee_full") | no | Render strategy. workbench = Blender Workbench solid/studio shading (~20 ms at 320x180 on clay.blend); no materials, lights, shadows or raytracing, and samples are ignored. Best for silhouette, framing and layout checks. eevee_fast = EEVEE with scene simplify on and simplify_subdiv=0 (~280 ms, 3.6x faster than full); materials and lighting intact; does not toggle shadows/raytracing, so no shader recompile. The default for agent observe-act loops. eevee_full = production fidelity with simplify disabled and full subdivision (~1 s+); use for final look checks.; default: "eevee_fast" |
-| `samples` | integer (min 1, max 4096) | no | Render samples; ignored by workbench.; default: 4 |
-| `width` | integer (min 16, max 16384) | no | Preview width in pixels.; default: 320 |
+| `preview_mode` | enum("workbench" | "eevee_fast" | "eevee_full") | no | Render strategy. workbench = Blender Workbench solid/studio shading (fastest mode); no materials, lights, shadows or raytracing, and samples are ignored. Best for silhouette, framing and layout checks. eevee_fast = EEVEE with scene simplify on and simplify_subdiv=0 (~280 ms, 3.6x faster than full); materials and lighting intact; does not toggle shadows/raytracing, so no shader recompile. The default for agent observe-act loops. eevee_full = production fidelity with simplify disabled and full subdivision (~1 s+); use for final look checks.; default: "eevee_fast" |
+| `samples` | integer (min 1, max 16777216) | no | Render samples; ignored by workbench.; default: 4 |
+| `width` | integer (min 4, max 65536) | no | Preview width in pixels.; default: 320 |
 
 #### Result
 
@@ -4909,16 +4913,16 @@ Render a frame range to frame_####.png files, optionally chunked across warm wor
 | --- | --- | --- | --- |
 | `chunk_size` | integer (min 1, max 10000) | no | Frames per chunk (default 10). |
 | `encode_mp4` | string (len >= 1) | no | Optional MP4 output path (relative paths resolve inside out_dir). Requires ffmpeg on PATH. |
-| `fps` | integer (min 1, max 240) | no | FPS used when encoding MP4 (defaults to scene.render.fps). |
+| `fps` | integer (min 1, max 32767) | no | FPS used when encoding MP4 (defaults to scene.render.fps). |
 | `frame_end` | integer | no | Last frame (defaults to scene.frame_end). |
 | `frame_start` | integer | no | First frame (defaults to scene.frame_start). |
-| `height` | integer (min 16, max 16384) | no | Optional render height override in pixels. |
+| `height` | integer (min 4, max 65536) | no | Optional render height override in pixels. |
 | `out_dir` | string (len >= 1) | yes | Directory that receives frame_####.png files; it is created when missing. |
-| `percentage` | integer (min 1, max 200) | no | Optional resolution percentage override. |
-| `samples` | integer (min 1, max 4096) | no | Optional render-samples override. |
-| `step` | integer (min 1, max 1000) | no | Frame step (default 1). |
-| `width` | integer (min 16, max 16384) | no | Optional render width override in pixels. |
-| `workers` | integer (min 1, max 16) | no | Pool workers to split the frames across (default: the current pool size, or 1 without a pool; 1 renders in this session daemon). |
+| `percentage` | integer (min 1, max 32767) | no | Optional resolution percentage override. |
+| `samples` | integer (min 1, max 16777216) | no | Optional render-samples override. |
+| `step` | integer (min 1, max 1048574) | no | Frame step (default 1). |
+| `width` | integer (min 4, max 65536) | no | Optional render width override in pixels. |
+| `workers` | integer (min 1, max 64) | no | Pool workers to split the frames across (default: the current pool size, or 1 without a pool; 1 renders in this session daemon). |
 
 #### Result
 
@@ -5063,7 +5067,7 @@ Create or update typed custom-property controls on an object.
     }
   ],
   "create_empty_if_missing": true,
-  "object": "CTRL_Hero"
+  "object": "Controls_Hero"
 }
 ```
 
@@ -5077,7 +5081,7 @@ Create or update typed custom-property controls on an object.
       "name": "jaw_open"
     }
   ],
-  "object": "CTRL_Hero"
+  "object": "Controls_Hero"
 }
 ```
 
@@ -5146,7 +5150,7 @@ Attach a guarded driver (simple expression enforced) to an object property.
     {
       "data_path": "[\"jaw_open\"]",
       "name": "jaw_open",
-      "target": "CTRL_Hero",
+      "target": "Controls_Hero",
       "type": "SINGLE_PROP"
     }
   ]
@@ -5164,7 +5168,7 @@ Attach a guarded driver (simple expression enforced) to an object property.
   "variables": [
     {
       "name": "column_height",
-      "target": "CTRL_Column",
+      "target": "Controls_Column",
       "transform_space": "WORLD_SPACE",
       "transform_type": "SCALE_Z",
       "type": "TRANSFORMS"
@@ -5713,7 +5717,7 @@ Open an existing .blend file into the warm daemon, replacing the current scene.
 
 **Description:** Reads a .blend file from disk in-process (no subprocess) and makes it the active file. Returns the object count. Embedded Python scripts are NOT executed unless allow_scripts=true. The active filepath and dirty flag are updated; in-memory changes not saved or snapshotted are lost.
 
-**When to use:** Use to load a production scene such as clay.blend, or to jump back to a saved file. Use snapshot.restore for fast RAM-backed undo within this session; use session.reset for an empty scene; use asset.import for glTF/USD/FBX content into the current scene.
+**When to use:** Use to load an existing .blend scene, or to jump back to a saved file. Use snapshot.restore for fast RAM-backed undo within this session; use session.reset for an empty scene; use asset.import for glTF/USD/FBX content into the current scene.
 
 **Side effects:** Replaces all scene data and the active filepath. allow_scripts=true can execute arbitrary Python embedded in the file, so keep it false for untrusted files.
 
@@ -5738,11 +5742,11 @@ Open an existing .blend file into the warm daemon, replacing the current scene.
 
 #### Examples
 
-**Example 1:** (Load a production scene without running embedded scripts.)
+**Example 1:** (Load a scene without running embedded scripts.)
 
 ```json
 {
-  "path": "/data/clay.blend"
+  "path": "/data/scene.blend"
 }
 ```
 
@@ -5798,7 +5802,7 @@ Health-check the daemon and return Blender version, uptime, and GPU status.
 {}
 ```
 
-**Example 2:** (Confirm Vulkan/CUDA readiness before a render batch.)
+**Example 2:** (Confirm the GPU backend is ready before a render batch.)
 
 ```json
 {
@@ -5815,7 +5819,7 @@ Replace the scene with a clean empty EEVEE scene and set render defaults.
 
 **When to use:** Use to start a brand-new scene deterministically. Use session.open to load an existing .blend instead; use snapshot.restore to undo back to a checkpoint instead; use render.configure to change render settings without discarding the scene.
 
-**Side effects:** Destroys all in-memory objects/datablocks and the undo history inside Blender; resets the active filepath and dirty flag. clear_snapshots=true also deletes this session's /dev/shm snapshots and branches.
+**Side effects:** Destroys all in-memory objects/datablocks and the undo history inside Blender; resets the active filepath and dirty flag. clear_snapshots=true also deletes this session's RAM-backed snapshots and branches.
 
 **Cost:** ~15-30 ms (factory settings reload); independent of scene size.  
 **Mutating:** yes  
@@ -5827,10 +5831,10 @@ Replace the scene with a clean empty EEVEE scene and set render defaults.
 | Parameter | Type | Required | Description |
 | --- | --- | --- | --- |
 | `clear_snapshots` | boolean | no | Also delete all RAM-backed snapshots and branches for this session.; default: false |
-| `fps` | integer (min 1, max 240) | no | Scene frames per second.; default: 24 |
-| `height` | integer (min 16, max 16384) | no | Render height in pixels.; default: 1080 |
-| `samples` | integer (min 1, max 4096) | no | EEVEE render samples. 4 is enough for layout previews; 16-64 for production.; default: 16 |
-| `width` | integer (min 16, max 16384) | no | Render width in pixels.; default: 1920 |
+| `fps` | integer (min 1, max 32767) | no | Scene frames per second.; default: 24 |
+| `height` | integer (min 4, max 65536) | no | Render height in pixels.; default: 1080 |
+| `samples` | integer (min 1, max 16777216) | no | EEVEE render samples (taa_render_samples).; default: 16 |
+| `width` | integer (min 4, max 65536) | no | Render width in pixels.; default: 1920 |
 
 #### Result
 
@@ -5916,11 +5920,11 @@ Write the current scene to a .blend file on disk.
 
 Gracefully stop the daemon, release VRAM, and delete this session's snapshots.
 
-**Description:** Answers first, then stops the socket server, cleans /dev/shm snapshot files and the Unix socket, and shuts Blender down. It is a control-plane command: it answers at once, does not wait for jobs, asks a running job to stop at its next safe point and cancels queued jobs. The response carries bye=true and the session id; the connection closes immediately afterwards. Unsaved changes are lost.
+**Description:** Answers first, then stops the socket server, cleans its RAM-backed snapshot files and its socket, and shuts Blender down. It is a control-plane command: it answers at once, does not wait for jobs, asks a running job to stop at its next safe point and cancels queued jobs. The response carries bye=true and the session id; the connection closes immediately afterwards. Unsaved changes are lost.
 
 **When to use:** Use when finished with a session on a shared GPU host, or before upgrading/restarting. To keep work, call session.save or snapshot.save first. Use pool.scale size=0 to record that no warm workers are wanted while keeping this session; use session.reset to clear the scene without stopping the process.
 
-**Side effects:** Terminates the daemon process and deletes its /dev/shm snapshots. IRREVERSIBLE for unsaved scene changes.
+**Side effects:** Terminates the daemon process and deletes its RAM-backed snapshots. IRREVERSIBLE for unsaved scene changes.
 
 **Cost:** ~50 ms to answer and begin shutdown; the process exits shortly after.  
 **Mutating:** yes  
@@ -6110,7 +6114,7 @@ No parameters.
 | `snapshots[].object_names` | array<string> | Sorted object names recorded when saved. |
 | `snapshots[].objects` | integer (min 0) | Object count recorded when saved. |
 | `snapshots[].parent` | null | string | Previous snapshot on the branch, or null for the first snapshot. |
-| `snapshots[].path` | string | Absolute path of the .blend copy in the session's /dev/shm directory. |
+| `snapshots[].path` | string | Absolute path of the .blend copy in the session's RAM-backed snapshot directory (/dev/shm on Linux, the temp dir elsewhere). |
 
 #### Examples
 
@@ -6183,11 +6187,11 @@ Restore the live scene from a snapshot, an undo alias, or N steps back.
 
 Save a RAM-backed snapshot of the scene for fast undo, diffing, and branching.
 
-**Description:** Writes a copy of the live scene to a .blend file in the session's /dev/shm directory without changing the active filepath, then records a compact scene digest (objects, transforms, visibility, materials, modifiers, vertex counts, custom properties, drivers, fcurves, materials). The snapshot becomes the current branch's head and the current snapshot; the previous head becomes its parent, which is what snapshot.restore steps back through. If name is omitted an auto-generated name such as 'snap-0001' is used. Re-using an existing name overwrites that snapshot in place, keeping its parent.
+**Description:** Writes a copy of the live scene to a .blend file in the session's RAM-backed snapshot directory (/dev/shm on Linux, the temp dir elsewhere) without changing the active filepath, then records a compact scene digest (objects, transforms, visibility, materials, modifiers, vertex counts, custom properties, drivers, fcurves, materials). The snapshot becomes the current branch's head and the current snapshot; the previous head becomes its parent, which is what snapshot.restore steps back through. If name is omitted an auto-generated name such as 'snap-0001' is used. Re-using an existing name overwrites that snapshot in place, keeping its parent.
 
 **When to use:** Use before any risky batch of edits, at the end of a good-looking stage, or whenever you want a cheap checkpoint to compare against or return to. Prefer this over session.save inside an exploratory session: it is RAM-backed, ~3-6 ms, and does not touch the working .blend. Use session.save for durable files and asset.export for interchange formats.
 
-**Side effects:** Creates or overwrites a .blend file under /dev/shm and updates the current branch head. Does not change the active scene or filepath. Consumes RAM roughly equal to the scene size. Re-using a name destroys the previous contents of that snapshot.
+**Side effects:** Creates or overwrites a .blend file in the snapshot directory and updates the current branch head. Does not change the active scene or filepath. Consumes RAM roughly equal to the scene size. Re-using a name destroys the previous contents of that snapshot.
 
 **Cost:** ~3-6 ms for an 11 MB scene; grows with scene size. The first call also writes the scene digest.  
 **Mutating:** yes  

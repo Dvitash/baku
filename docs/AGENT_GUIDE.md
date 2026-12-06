@@ -11,10 +11,10 @@
 ## 1. Mental model
 
 - **Two binaries, one engine.** `ba` (CLI/MCP client, links only libc) talks over a
-  0600 Unix socket to `ba-daemon`, which links Blender 5.3.0 in-process through
-  `libblender_agent.so`. There is no `blender -b` subprocess and no per-call
+  owner-only local socket (Unix socket on Linux and macOS) to `ba-daemon`, which links Blender 5.3.0 in-process through
+  `libblender_agent` (.so, .dylib or .dll). There is no `blender -b` subprocess and no per-call
   startup or shader compile.
-- **Warm state.** The scene, depsgraph, Vulkan device and EEVEE pipeline cache persist
+- **Warm state.** The scene, depsgraph, GPU device and EEVEE pipeline cache persist
   between commands. Use one named session (`--session NAME`) for a whole task.
 - **One main-thread actor.** Commands execute on Blender's main thread, in order.
   Cheap edits and small previews are milliseconds; long renders are queued as
@@ -53,7 +53,7 @@ Inside a scene you can also ask Blender itself:
 ba render.preview --width 320 --height 180 --preview_mode eevee_fast   # typed flags
 ba camera.configure --dof.aperture_fstop 2.8 --location '[7, -7, 5]'   # dotted keys nest
 ba scene.inspect --json '{"limit": 30}'                                # whole object
-ba anim.keyframe --json @keys.json --stepped_on_2s=false               # file + override
+ba anim.keyframe --json @keys.json --frame_step=3                      # file + override
 ```
 
 - **Typed flags.** Every parameter is a flag, `--name value` or `--name=value`. The text
@@ -100,7 +100,7 @@ inspect -> snapshot (if risky) -> act -> preview / contact sheet -> inspect + va
    `mode: "replace"`, bulk `object.delete`, or any long `ops.call` recipe.
 
    ```bash
-   ba snapshot.save --json '{"name": "before-rig", "note": "working clay blockout"}'
+   ba snapshot.save --json '{"name": "before-rig", "note": "working blockout"}'
    ```
 
 3. **Act in small, coherent batches.** One feature at a time (a material, a rig, a
@@ -142,11 +142,11 @@ ba snapshot.save --json '{"name": "start"}'
 `render.preview` accepts `preview_mode`. Pick the cheapest mode that answers the
 question:
 
-| `preview_mode` | Cost on clay.blend, 320x180 | What it shows |
+| `preview_mode` | Example cost, 320x180 (122-object scene, RTX 5090) | What it shows |
 | --- | ---: | --- |
 | `workbench` | ~20 ms | Layout, silhouette, framing, object placement. No materials or lighting. |
 | `eevee_fast` | ~280 ms | Materials and lights with `simplify_subdiv = 0`. The default look-dev choice. |
-| `eevee_full` | ~1 s | Production fidelity, including all 58 SUBSURF and 146 DISPLACE modifiers. Use only to judge final detail. |
+| `eevee_full` | ~1 s | Full fidelity, including every subdivision and displacement modifier. Use only to judge final detail. |
 
 - `workbench` and `eevee_fast` never toggle shadows or raytracing; changing those
   settings forces EEVEE to recompile shaders (measured 3.3 s).
@@ -162,17 +162,17 @@ question:
   approved.
 - `inline_thumbnail` returns a base64 PNG in the result for MCP clients. Keep it small.
 
-**GPU hygiene.** Renders need a Vulkan GPU (or Cycles CPU, which is slower). Before a
+**GPU hygiene.** Renders need a GPU backend Blender supports here (Vulkan or OpenGL on Linux and Windows, Metal on macOS), or Cycles CPU, which is slower. Before a
 render-heavy task, check `session.ping` / `session.info` for the GPU backend. When
 the GPU is needed elsewhere, stay GPU-free: scene edits, inspection, validation,
 snapshots, diffs, drivers and keyframes all work without rendering. Never retry a
 render in a tight loop; fix the scene and render once.
 
 **Shader compilation vs render time.** A fresh daemon compiles EEVEE shaders on its
-first render unless the on-disk caches still hold them. Daemons set the NVIDIA cache
+first render unless the on-disk caches still hold them. On machines with an NVIDIA driver, daemons set the NVIDIA cache
 budget `__GL_SHADER_DISK_CACHE_SIZE` to 4 GiB when it is unset
 (`config.gl_shader_cache_size`, `0` = driver default of 1 GiB, which busy shared hosts
-overflow). Read `first_render_in_session`, `first_frame_ms`, `steady_frame_ms` and
+overflow; other drivers ignore it and it is not exported for them). Read `first_render_in_session`, `first_frame_ms`, `steady_frame_ms` and
 `warmup_ms` in render results before you judge a scene slow: a large `warmup_ms` is
 one-off compilation, not per-frame cost. Pass `warmup: true` to
 `render.contact_sheet` to render a throwaway frame first (`warmup_render_ms`) so the
@@ -183,7 +183,7 @@ match warm renders and stock Blender (GPU test `gpu_cold_shaders`).
 
 **Speckled soft shadows are EEVEE sampling, not frame order.** At low samples
 (8-16) with `Light.use_shadow_jitter` off, soft shadows and penumbrae from large or
-filtered lights speckle (clay figures under a window or off-screen key light). A frame
+filtered lights speckle (for example objects lit through a window or by an off-screen key light). A frame
 renders the same alone or inside a contact sheet or sequence; stock Blender's animation
 render gives the same speckle with persistent data on or off. To clean it up, raise
 `samples`, turn on `use_shadow_jitter` for the offending lights, or raise
@@ -192,7 +192,7 @@ own: that doesn't help.
 
 ## 5. Snapshots: undo, branching and diff
 
-Snapshots are `.blend` files in `/dev/shm` written through the in-process C ABI, so
+Snapshots are `.blend` files in a RAM-backed directory (`/dev/shm` on Linux, the temp dir elsewhere, or `BLENDER_AGENT_SHM_DIR`) written through the in-process C ABI, so
 they are fast and restoring one does not recompile shaders. They survive command
 crashes while the daemon lives; they are not a substitute for `session.save`.
 
@@ -208,7 +208,7 @@ crashes while the daemon lives; they are not a substitute for `session.save`.
 `snapshot.diff` is a pure-Rust comparison of two rich scene digests and runs in a few
 milliseconds. Read it after an edit instead of re-inspecting the whole scene.
 
-Habits: name snapshots for the decision (`before-rig`, `clay-pass-2`), branch for
+Habits: name snapshots for the decision (`before-rig`, `lighting-pass-2`), branch for
 alternative looks, and restore immediately after a failed escape hatch before retrying.
 
 ## 6. Jobs and the worker pool
@@ -238,8 +238,8 @@ interactive look-dev:
 - **Worker pool.** A session daemon owns its warm workers:
   - `pool.scale {"size": N}` starts or stops warm `ba-daemon` workers. They are
     sessions `<session>.pool-0..N-1`, each with its own socket and token, and they use
-    the session's config file and GPU mode. They also share its `XDG_CACHE_HOME`, so
-    Vulkan and Cycles shaders compile once (63 s cold -> 1.55 s warm). Each new worker
+    the session's config file and GPU mode. They also share its shader cache (`XDG_CACHE_HOME`), so
+    GPU and Cycles shaders compile once (one example: 63 s cold -> 1.55 s warm). Each new worker
     opens a copy of the session's current state. `pool.status` lists them (pid, state,
     GPU, current job, uptime, last VRAM).
   - `render.sequence {"workers": N}` (default: the pool size, 1 without a pool) grows the
@@ -254,7 +254,7 @@ interactive look-dev:
     pool. In a GPU session the first worker renders one frame while its peak VRAM is
     measured (at least the session daemon's own VRAM; later pool renders raise the
     estimate to the highest peak). More workers
-    start only while the card's free VRAM (`nvidia-smi`, minus what running workers may
+    start only while the card's free VRAM (measured with `nvidia-smi` on NVIDIA; other GPUs have no probe yet and get a `VRAM_UNKNOWN` warning instead of a limit), minus what running workers may
     still grow by) fits that estimate per worker plus 1024 MiB. Fewer workers than asked come with a structured
     `MAX_WORKERS` / `VRAM_LIMIT` warning (`warnings` of `pool.scale`, `pool_warnings`
     of `render.sequence` and `pool.prewarm`), never an out-of-memory render.
@@ -264,10 +264,10 @@ interactive look-dev:
     pid). They also idle out after `idle_shutdown_secs`, and the next render or
     `pool.prewarm` starts them again. A worker refuses `pool.scale`.
   - Run `pool.prewarm` after growing the pool. A fresh worker compiles the scene's EEVEE
-    shaders on its first render. For the clay demo that took ~30 s per process when the
+    shaders on its first render. On one example scene that took ~30 s per process when the
     shaders were new, and up to 80 s when 8 fresh workers compiled at once. Once they are
     in the shared disk cache it takes ~1.5 s.
-  - Measured on the clay demo (creator-base c9bfdd8, `styles/clay/build.py --pct 50`).
+  - One example measurement (a 122-object production scene, numbers depend on the scene):
     225 frames at 960x540, EEVEE with volumes and the GPU compositor, `chunk_size` 10,
     every daemon prewarmed, RTX 5090 shared with other jobs, two runs:
 
@@ -318,11 +318,11 @@ Rules:
 
 ## 8. Controls, drivers and animation
 
-Put animator-facing controls on an empty named `CTRL_*` with typed metadata:
+Controls are typed custom properties on any object (an empty is a common choice; ba imposes no naming convention):
 
 ```bash
 ba rig.define_controls --json '{
-  "object": "Controls_Hero",
+  "object": "Controls",
   "create_empty_if_missing": true,
   "controls": [
     {"name": "jaw_open", "default": 0.0, "min": 0.0, "max": 1.0, "description": "Jaw opening 0-1"}
@@ -335,7 +335,7 @@ ba rig.drive --json '{
   "index": 0,
   "expression": "jaw_open * -0.45",
   "variables": [
-    {"name": "jaw_open", "type": "SINGLE_PROP", "target": "Controls_Hero", "data_path": "[\"jaw_open\"]"}
+    {"name": "jaw_open", "type": "SINGLE_PROP", "target": "Controls", "data_path": "[\"jaw_open\"]"}
   ]
 }'
 ```
@@ -348,8 +348,9 @@ that need Python (comprehensions, imports, arbitrary calls) are rejected with
 first; opt in only for trusted local work, and expect the driver not to evaluate in a
 `.blend` opened with auto-exec disabled. `scene.validate` flags unsafe drivers.
 
-Keyframes use Blender 5.x layered actions. `stepped_on_2s` adds a `STEPPED`
-F-modifier (poses on odd frames 1, 3, 5, ...):
+Keyframes use Blender 5.x layered actions with per-key interpolation and easing.
+`frame_step: N` adds a `STEPPED` F-modifier that holds each pose for N frames
+(`frame_offset` aligns the holds, default 1; omit both for continuous motion):
 
 ```bash
 ba anim.keyframe --json '{
@@ -357,11 +358,11 @@ ba anim.keyframe --json '{
   "data_path": "location",
   "keys": [[1, [0, 0, 1]], [24, [0, 0, 2]], [48, [0, 0, 1]]],
   "interpolation": "BEZIER",
-  "stepped_on_2s": true
+  "frame_step": 2
 }'
 
 ba anim.pose_eval --json '{"frame": 12, "objects": ["Hero"]}'
-ba anim.fmodifier --json '{"object": "Hero", "data_path": "location", "index": 2, "modifier_type": "NOISE"}'
+ba anim.fmodifier --json '{"object": "Hero", "data_path": "location", "index": 2, "action": "add", "type": "NOISE"}'
 ```
 
 `anim.pose_eval` evaluates transforms, bounds and custom properties numerically and
@@ -378,7 +379,7 @@ an error listing the live names; read it instead of guessing again.
 ```bash
 ba nodegraph.apply --json '{
   "target_type": "material",
-  "target": "Clay",
+  "target": "Surface",
   "mode": "replace",
   "nodes": [
     {"id": "noise", "type": "ShaderNodeTexNoise", "inputs": {"Scale": 8.0, "Detail": 4.0}},
@@ -452,10 +453,10 @@ its shadow atlas or buffers and still write a frame, which then looks wrong: unl
 characters, fog only, missing shadows. Render commands catch the messages Blender
 prints for this and fail with `BLENDER_ERROR`, `details.gpu_out_of_memory=true`,
 `details.gpu_messages` and the would-be result in `details.result`. The image file
-may still exist; do not use it. Check free VRAM (`nvidia-smi`), wait until other GPU
+may still exist; do not use it. Check free VRAM (`nvidia-smi` on NVIDIA, the vendor's tool elsewhere), wait until other GPU
 jobs have finished, then render again. If VRAM stays tight, lower resolution, samples,
 shadow resolution or volume quality. Do not tweak the scene to fix this. Not every
-allocation failure is printed (Vulkan texture allocations fail silently), so a
+allocation failure is printed (Vulkan texture allocations, for one, fail silently), so a
 luminance warning on a final frame can have the same cause: retry it once with more
 free VRAM before you debug lighting.
 
@@ -502,7 +503,7 @@ discards its snapshots, crashed daemons' included.
 - `ba-bench` reproduces the REWRITE.md table. It is **GPU-free by default**:
 
   ```bash
-  cargo run --release -p ba-bench                 # no Vulkan, no renders
+  cargo run --release -p ba-bench                 # no GPU context, no renders
   cargo run --release -p ba-bench -- --json       # machine-readable
   cargo run --release -p ba-bench -- --gpu        # only when the GPU is free
   cargo test -p ba-bench -- --ignored             # GPU smoke test, after training
@@ -510,5 +511,5 @@ discards its snapshots, crashed daemons' included.
 
   The GPU-free table covers no-GPU init, CLI/daemon socket round trip, scene build,
   custom properties, depsgraph, `scene.inspect`, state digest plus diff walking, and
-  `/dev/shm` snapshot save/restore. `--gpu` adds previews, sequences, contact-sheet
+  RAM-backed snapshot save/restore. `--gpu` adds previews, sequences, contact-sheet
   tiles and optional Cycles. Targets assume an idle host.

@@ -1,5 +1,7 @@
 # Agent-First Headless Blender — Feasibility Report & Prototype Benchmarks
 
+> **Historical record.** This is the original feasibility study. It mentions the scenes, hardware and paths used at the time (for example a clay-style production scene and an RTX 5090 on Linux); those are examples, not requirements. The current interface is scene-, style- and platform-neutral: see [AGENT_GUIDE](AGENT_GUIDE.md), [COMMANDS](COMMANDS.md) and [PLATFORMS](PLATFORMS.md).
+
 **Date:** 2026-12-05  
 **Target host:** `linux` (32 CPU cores, NVIDIA GeForce RTX 5090 32 GB shared, portable Blender 5.3.0 at `~/opt/blender/blender`)  
 **Prototype artifacts:** `~/work/blender-agent/`

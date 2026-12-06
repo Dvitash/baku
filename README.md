@@ -1,14 +1,14 @@
 # blender-agent
 
 Agent-first headless Blender, rewritten in pure Rust. Blender 5.3.0 runs **in the same
-process** as the session daemon through a small C ABI shim (`libblender_agent.so`,
-`ba_*` functions), so the scene, drivers, Vulkan device and shader caches stay warm
+process** as the session daemon through a small C ABI shim (`libblender_agent`,
+`ba_*` functions), so the scene, drivers, GPU device and shader caches stay warm
 across commands.
 
 - **100% pure Rust implementation.** CLI, daemon, supervisor, worker pool, command
   registry, validation, diffing, imaging, MCP server, docs generator and benchmarks.
 - **Two native binaries, one in-process engine.** `ba` (about 760 KB, links only libc)
-  talks over a 0600 Unix socket to `ba-daemon` (about 848 KB), which links Blender
+  talks over an owner-only local socket to `ba-daemon` (about 848 KB), which links Blender
   directly. A warm `session.ping` round trip measured **0.31 ms** end to end.
 - **GPL-3.0-or-later.** Linking Blender in-process makes the combined work GPL. There
   is no MIT/GPL split any more; see [Licensing](#licensing).
@@ -29,19 +29,20 @@ archived at tag `python-m1`.
 
 By default `BaConfig` starts with `gpu: false` and `pool_size: 0` so sessions,
 tests, and `ba-bench` allocate **0 MiB of VRAM** on shared GPU hosts. Opt in to
-Vulkan / Cycles GPU rendering with `BLENDER_AGENT_GPU=1`, `ba-daemon --gpu`,
+GPU rendering (EEVEE/Workbench, Cycles GPU) with `BLENDER_AGENT_GPU=1`, `ba-daemon --gpu`,
 `config.set {"gpu": true}`, or `ba-bench --gpu`.
 
 A GPU-free session never opens the GPU, not even lazily: Workbench/EEVEE renders
 (`render.preview`, contact sheets, and `render.frame` / `render.sequence` with those
-engines), `session.ping {"init_gpu": true}` and CUDA/OptiX Cycles devices fail fast
+engines), `session.ping {"init_gpu": true}` and GPU Cycles devices fail fast
 with `INVALID_STATE` and a hint on how to restart with the GPU. Cycles renders run on
 the CPU.
 
-Every daemon exports `__GL_SHADER_DISK_CACHE_SIZE=4294967296` (4 GiB) when it is
-unset, before the GPU driver loads. The NVIDIA default of 1 GiB is shared by all
+On machines with an NVIDIA driver, every daemon exports
+`__GL_SHADER_DISK_CACHE_SIZE=4294967296` (4 GiB) when it is unset, before the GPU driver
+loads (other drivers ignore the variable, so it is not exported for them). The NVIDIA default of 1 GiB is shared by all
 daemons, and on a busy host other scenes' shaders evict yours, so each fresh daemon
-recompiles them (clay contact sheet: ~9 s/frame cold vs ~0.3 s warm). An existing value
+recompiles them (one measured example: a contact sheet at ~9 s/frame cold vs ~0.3 s warm). An existing value
 always wins; `config.gl_shader_cache_size` (or `BLENDER_AGENT_GL_SHADER_CACHE_SIZE`)
 changes the budget, and `0` keeps the driver default. A session's warm workers
 (`pool.scale`, `render.sequence {"workers": N}`) inherit its GPU mode, are capped by
@@ -53,13 +54,15 @@ shader compilation is not confused with render time.
 ## Why in-process
 
 A cold `blender -b` pays process start plus EEVEE shader compilation for every call.
-Measured on an RTX 5090 / Ryzen 9 9950X3D:
+Measured on an RTX 5090 / Ryzen 9 9950X3D; scene rows are one example 122-object production
+scene (58 materials, 210 modifiers, 78 drivers), so treat them as an example, not a target
+for every scene:
 
 | Metric | Python M1 | Rust in-process | Target |
 |---|---:|---:|---:|
 | `session.ping` wall time | 26.9-33.0 ms | **0.31 ms** | <= 1.5 ms |
-| Daemon init, no GPU / Vulkan | 247 ms / n/a | **138 ms / 589 ms** | <= 250 / 700 ms |
-| Open 11 MB `clay.blend` (122 objects) | 17.9 ms | **19.4 ms** | <= 25 ms |
+| Daemon init, no GPU / GPU (Vulkan) | 247 ms / n/a | **138 ms / 589 ms** | <= 250 / 700 ms |
+| Open the 11 MB example scene (122 objects) | 17.9 ms | **19.4 ms** | <= 25 ms |
 | Custom property set (in-process) | ~0.5 ms (IPC) | **0.43 us** | <= 1 us |
 | Depsgraph update (122 objs, 78 drivers) | 0.53 ms | **0.39 ms** | <= 1 ms |
 | `scene.inspect` (122 objects) | 1.90 ms / 41.9 KB | **0.25 ms / 22.1 KB** | <= 0.5 ms |
@@ -84,21 +87,22 @@ assume an idle host.
   |           ba batch (JSONL), commands/describe/search, daemon,    |
   |           job, pool, config, docs, mcp                            |
   +----------------------------------+-------------------------------+
-                                     | 0600 Unix socket
+                                     | owner-only local socket
                                      | 4-byte u32 BE length + JSON
                                      v
   +------------------------------------------------------------------+
   | ba-daemon   pure Rust session daemon                             |
   |  * main-thread Blender actor (one init per process)              |
   |  * priority job queue, per-frame progress, cancellation          |
-  |  * /dev/shm snapshots + rich Rust snapshot.diff                  |
-  |  * warm worker pool, shared Vulkan/Cycles cache, idle VRAM drop  |
+  |  * RAM-backed snapshots + rich Rust snapshot.diff                 |
+  |  * warm worker pool, shared GPU/Cycles cache, idle VRAM drop      |
   +----------------------------------+-------------------------------+
                                      | direct in-process C ABI (ba_*)
                                      v
   +------------------------------------------------------------------+
-  | libblender_agent.so (Blender 5.3.0 + thin ba_shim.cc, GPL-3.0)   |
-  | Vulkan EEVEE, Cycles CUDA/OptiX, embedded Python 3.13            |
+  | libblender_agent (Blender 5.3.0 + thin ba_shim.cc, GPL-3.0)      |
+  | EEVEE/Workbench on Blender's GPU backend, Cycles (CPU or GPU),    |
+  | embedded Python 3.13                                             |
   +------------------------------------------------------------------+
 ```
 
@@ -108,12 +112,13 @@ split made the CLI 106x faster than the old `uv run ba` path.
 
 ## Requirements
 
-- Linux x86_64 (the measured target).
+- Linux x86_64 (the measured target). macOS and Windows: see [docs/PLATFORMS.md](docs/PLATFORMS.md).
 - Rust 1.85+ (edition 2024).
 - Blender 5.3.0 built with the bundled recipe: `WITH_HEADLESS=ON`,
-  `WITH_VULKAN_BACKEND=ON`, `WITH_CYCLES=ON` (CUDA + OptiX), `WITH_PYTHON=ON`.
-- A Vulkan GPU for EEVEE/Workbench renders. Cycles CPU works without a GPU; Cycles
-  OptiX/CUDA needs a matching NVIDIA driver. The benchmark and most tests are
+  `WITH_VULKAN_BACKEND=ON`, `WITH_CYCLES=ON` (CUDA + OptiX on NVIDIA machines), `WITH_PYTHON=ON`.
+- A GPU Blender supports for EEVEE/Workbench renders. Cycles CPU works without a GPU;
+  each Cycles GPU backend needs its vendor's driver (OptiX/CUDA: NVIDIA, HIP: AMD, oneAPI:
+  Intel, Metal: Apple). `cycles_device: "AUTO"` (the default) picks the first available. The benchmark and most tests are
   GPU-free by default.
 
 ## Build
@@ -160,10 +165,11 @@ ba --session demo object.create --json '{
   "params": {"subdivisions": 3}
 }'
 ba --session demo material.create --json '{
-  "name": "Clay",
+  "name": "Terracotta",
   "base_color": [0.8, 0.35, 0.2, 1.0],
   "roughness": 0.6,
-  "clay_preset": true,
+  "noise_scale": 9.0,
+  "bump_strength": 0.2,
   "assign_to": ["Hero"]
 }'
 ba --session demo camera.configure --json '{
@@ -189,8 +195,8 @@ ba --session demo render.preview --json '{
 }'
 
 # Checkpoint and undo.
-ba --session demo snapshot.save --json '{"name": "clay-blockout"}'
-ba --session demo snapshot.restore --json '{"name": "clay-blockout"}'
+ba --session demo snapshot.save --json '{"name": "blockout"}'
+ba --session demo snapshot.restore --json '{"name": "blockout"}'
 
 ba daemon stop --session demo
 ```
@@ -234,7 +240,7 @@ result includes a path.
 **GPU-free by default** because the GPU may be training or otherwise busy:
 
 ```bash
-# Default: no Vulkan context, no renders. Safe while the GPU is in use.
+# Default: no GPU context, no renders. Safe while the GPU is in use.
 cargo run --release -p ba-bench
 
 # Machine-readable or Markdown output.
@@ -244,7 +250,7 @@ cargo run --release -p ba-bench -- --md
 # Render benchmarks, only when the GPU is free.
 cargo run --release -p ba-bench -- --gpu
 cargo run --release -p ba-bench -- --gpu --heavy    # 16-frame 1080p 12spp
-cargo run --release -p ba-bench -- --gpu --cycles   # OptiX + CUDA
+cargo run --release -p ba-bench -- --gpu --cycles   # every Cycles GPU backend present
 
 # Non-zero exit when a target is missed (CI).
 cargo run --release -p ba-bench -- --strict
@@ -252,8 +258,8 @@ cargo run --release -p ba-bench -- --strict
 
 The GPU-free run measures no-GPU init (child process), the CLI/daemon socket round
 trip, the toy scene build, custom-property and depsgraph costs, `scene.inspect`,
-state digest plus diff walking, and `/dev/shm` snapshot save/restore on both the toy
-scene and `clay.blend`. `--gpu` adds Workbench/EEVEE previews, 16-frame sequences,
+state digest plus diff walking, and RAM-backed snapshot save/restore on the toy scene
+and, with `--scene PATH` (or `BA_BENCH_SCENE`), on any .blend of your own. `--gpu` adds Workbench/EEVEE previews, 16-frame sequences,
 contact-sheet tile rendering and optional Cycles. The GPU smoke test is ignored:
 
 ```bash
@@ -315,7 +321,7 @@ not covered by the GPL.
 ```text
 crates/
   blender-sys/     raw + safe RAII FFI for all ba_* C ABI functions
-  ba-protocol/     length-prefixed JSON framing, errors, config, /dev/shm meshes
+  ba-protocol/     framing, errors, config, transport, platform paths, shm meshes
   ba-spec/         CommandSpec registry + JSON Schema validator
   ba-imaging/      luminance stats, thumbnails, contact sheets
   ba-supervisor/   sessions, auto-start, crash recovery, worker pool
@@ -324,7 +330,7 @@ crates/
   ba-mcp/          stdio MCP server
   ba-docs/         deterministic docs/COMMANDS.md generator + --check
   ba-cli/          the ba binary
-  ba-bench/        toy + clay.blend benchmark harness
+  ba-bench/        toy scene + optional external scene benchmark harness
   ba-proof/        end-to-end in-process proof binary
 tools/build-blender.sh, patches/, docs/, REWRITE.md, WORKPACKAGES.md
 ```
