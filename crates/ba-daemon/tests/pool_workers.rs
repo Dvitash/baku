@@ -3,6 +3,7 @@
 //! sequence across them with the same pixels as a single-daemon render, and its workers
 //! stop with it (ba daemon stop, SIGKILL of the session, idle shutdown).
 
+use ba_imaging::{PixelTolerance, diff_rgba8};
 use ba_spec::SpecRegistry;
 use ba_supervisor::{SessionClient, SessionManager, SupervisorError, pid_alive, wait_pid_exit};
 use serde_json::{Value, json};
@@ -138,29 +139,32 @@ sc.camera = cam
 sc.frame_start, sc.frame_end = 1, 6
 "#;
 
-fn pixels(path: &str) -> Vec<u8> {
-    image::open(path)
+fn pixels(path: &str) -> (u32, Vec<u8>) {
+    let img = image::open(path)
         .unwrap_or_else(|e| panic!("{path}: {e}"))
-        .to_rgba8()
-        .into_raw()
+        .to_rgba8();
+    (img.width(), img.into_raw())
 }
 
-fn assert_same_frames(a: &Value, b: &Value) {
+/// The two sequences rendered the same frames, equal within `tol` (frame_stats too when exact).
+fn assert_same_frames(a: &Value, b: &Value, tol: PixelTolerance) {
     let (fa, fb) = (
         a["frame_files"].as_array().unwrap(),
         b["frame_files"].as_array().unwrap(),
     );
     assert_eq!(fa.len(), fb.len());
     for (x, y) in fa.iter().zip(fb) {
-        assert_eq!(
-            pixels(x.as_str().unwrap()),
-            pixels(y.as_str().unwrap()),
-            "{x} and {y} differ"
-        );
+        let ((wx, px), (wy, py)) = (pixels(x.as_str().unwrap()), pixels(y.as_str().unwrap()));
+        assert_eq!((wx, px.len()), (wy, py.len()), "{x} and {y} differ in size");
+        let d = diff_rgba8(&px, &py, wx, true);
+        assert!(tol.allows(&d), "{x} and {y} differ beyond {tol:?}: {d:?}");
     }
-    assert_eq!(a["frame_stats"], b["frame_stats"]);
-    assert_eq!(a["suspect_frames"], b["suspect_frames"]);
     assert_eq!(a["frames_rendered"], b["frames_rendered"]);
+    // Frames that may differ slightly have slightly different stats.
+    if tol == PixelTolerance::EXACT {
+        assert_eq!(a["frame_stats"], b["frame_stats"]);
+        assert_eq!(a["suspect_frames"], b["suspect_frames"]);
+    }
 }
 
 #[test]
@@ -258,7 +262,7 @@ fn pool_workers_render_like_one_daemon_and_stop_with_their_session() {
         .map(|c| c["worker"].as_i64().unwrap())
         .collect();
     assert_eq!(used, vec![0, 0, 1, 1], "{pooled}");
-    assert_same_frames(&single, &pooled);
+    assert_same_frames(&single, &pooled, PixelTolerance::EXACT);
     // The dark run starts in worker 1's slice: only the merged sequence shows it.
     assert_eq!(pooled["suspect_frames"], json!([4, 5, 6]), "{pooled}");
     // Default workers = pool size.
@@ -268,7 +272,7 @@ fn pool_workers_render_like_one_daemon_and_stop_with_their_session() {
         json!({"out_dir": tmp.0.join("wd")}),
     );
     assert_eq!(default["workers"], 2);
-    assert_same_frames(&single, &default);
+    assert_same_frames(&single, &default, PixelTolerance::EXACT);
     assert_eq!(
         worker_pids(&call(&client, "pool.status", json!({}))),
         pids,
@@ -338,7 +342,8 @@ unsafe fn libc_kill(pid: u32) {
 }
 
 /// EEVEE and Workbench (GPU): the same scene rendered by two pool workers equals one daemon's
-/// render pixel for pool pixel; pool.prewarm warms the workers. Run through the GPU gate:
+/// render (Workbench exactly, EEVEE within `PixelTolerance::EEVEE_CROSS_PROCESS`: stock EEVEE
+/// is not reproducible across processes); pool.prewarm warms the workers. Run through the GPU gate:
 /// GPU_SLOT_PREFIX=/tmp/tear-gpu-slot CSK_GPU_SLOTS=2 CSK_MIN_FREE_MIB=4000 ~/work/gpu-slot.sh
 ///   cargo test -p ba-daemon --test pool_workers -- --ignored
 #[test]
@@ -394,7 +399,13 @@ fn gpu_pool_workers_render_like_one_daemon() {
             json!({"out_dir": tmp.0.join(format!("{engine}-2")), "workers": 2}),
         );
         assert_eq!(pooled["workers"], 2, "{pooled}");
-        assert_same_frames(&single, &pooled);
+        // Workers are other processes: EEVEE within its cross-process tolerance, Workbench exact.
+        let tol = if engine == "BLENDER_EEVEE" {
+            PixelTolerance::EEVEE_CROSS_PROCESS
+        } else {
+            PixelTolerance::EXACT
+        };
+        assert_same_frames(&single, &pooled, tol);
     }
     let pids = worker_pids(&call(&client, "pool.status", json!({})));
     assert!(manager.stop(&session).unwrap());

@@ -1,11 +1,13 @@
 //! GPU render parity with stock Blender: EEVEE and Workbench renders (SUBSURF objects at several
-//! levels, the AgX view) equal stock `~/opt/blender/blender -b` renders of the same .blend byte for
-//! byte, as stock-vs-stock does. SUBSURF used to go through GPU subdivision here (this process has
+//! levels, the AgX view) equal stock `~/opt/blender/blender -b` renders of the same .blend, Workbench
+//! byte for byte and EEVEE within `PixelTolerance::EEVEE_CROSS_PROCESS` (stock is another process,
+//! and stock EEVEE is not reproducible across processes). SUBSURF used to go through GPU subdivision here (this process has
 //! a GPU context from the start) while stock tessellates on the CPU for final renders.
 //!
 //! Run with the GPU free: cargo test -p ba-commands --test gpu_render_matches_stock -- --ignored
 
 use ba_commands::{HandlerRegistry, SessionState};
+use ba_imaging::{PixelTolerance, diff_rgba8};
 use ba_protocol::BaConfig;
 use ba_spec::SpecRegistry;
 use blender_sys::BlenderEngine;
@@ -13,11 +15,11 @@ use serde_json::{Value, json};
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
-fn read_rgba(path: &Path) -> Vec<u8> {
-    image::open(path)
+fn read_rgba(path: &Path) -> (u32, Vec<u8>) {
+    let img = image::open(path)
         .unwrap_or_else(|e| panic!("failed to open {}: {e}", path.display()))
-        .to_rgba8()
-        .into_raw()
+        .to_rgba8();
+    (img.width(), img.into_raw())
 }
 
 #[test]
@@ -113,20 +115,17 @@ fn gpu_renders_match_stock_blender() {
                 "stock Blender wrote no frame: {}",
                 String::from_utf8_lossy(&out.stdout)
             );
-            let (a, b) = (read_rgba(&ours), read_rgba(&stock_png));
-            assert_eq!(a.len(), b.len(), "{tag}: image sizes differ");
-            let diffs: Vec<(usize, &[u8], &[u8])> = a
-                .chunks(4)
-                .zip(b.chunks(4))
-                .enumerate()
-                .filter(|(_, (x, y))| x != y)
-                .map(|(i, (x, y))| (i, x, y))
-                .collect();
+            let ((wa, a), (wb, b)) = (read_rgba(&ours), read_rgba(&stock_png));
+            assert_eq!((wa, a.len()), (wb, b.len()), "{tag}: image sizes differ");
+            let tol = if engine == "BLENDER_EEVEE" {
+                PixelTolerance::EEVEE_CROSS_PROCESS
+            } else {
+                PixelTolerance::EXACT
+            };
+            let d = diff_rgba8(&a, &b, wa, true);
             assert!(
-                diffs.is_empty(),
-                "{tag}: {} px differ from stock Blender, first (px, ours, stock): {:?}",
-                diffs.len(),
-                &diffs[..diffs.len().min(4)]
+                tol.allows(&d),
+                "{tag}: differs from stock Blender beyond {tol:?} (first: x, y, ours, stock): {d:?}"
             );
             checked += 1;
         }

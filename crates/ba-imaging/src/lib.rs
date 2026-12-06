@@ -10,12 +10,15 @@
 //! - compute_image_stats(path) -> ImageStats
 //! - make_thumbnail_base64(path, max_dim) -> base64 PNG (raw, no data: prefix)
 //! - compose_contact_sheet(tiles, cols, border, label_scale, out_path)
+//! - diff_rgba8(a, b, width, alpha) -> PixelDiff, judged by a PixelTolerance (tests)
 
+mod compare;
 mod contact_sheet;
 mod font;
 mod stats;
 mod thumbnail;
 
+pub use compare::{PixelDiff, PixelTolerance, diff_rgba8};
 pub use contact_sheet::{
     ContactSheetInfo, ContactSheetOptions, ContactSheetTile, DEFAULT_BACKGROUND,
     DEFAULT_LABEL_COLOR, DEFAULT_LABEL_PLATE, DEFAULT_MAX_PIXELS, LabelPosition, RgbTile,

@@ -29,13 +29,18 @@
 //!   dithered vs blended, alpha < 1), Transparent BSDF / transmission, material displacement,
 //!   subsurface scattering, emission and mixed node trees with textures on fixed coordinates.
 //!
-//! Tolerances (`Engine::tolerance`) come from measuring the same state rendered twice (see the
-//! TOL_* constants). Cycles CPU with a fixed seed and denoising off is bit-exact across warm/cold
-//! daemons and against stock Blender (measured: 0 difference), so it is compared exactly. The
+//! Tolerances come from measuring the same state rendered twice. Renders from one process are
+//! compared exactly (`Engine::tolerance`). Across processes (`Engine::cross_process_tolerance`:
+//! warm A vs cold B, pool workers, stock Blender) every engine is exact except EEVEE: stock
+//! Blender 5.3 EEVEE orders shadow tile-maps by object address, so fresh stock renders of one
+//! file differ by a few /255, and EEVEE gets `PixelTolerance::EEVEE_CROSS_PROCESS` (ba-imaging).
+//! Cycles CPU with a fixed seed and denoising off is bit-exact across warm/cold daemons and
+//! against stock Blender (measured: 0 difference). The
 //! scene's `dither_intensity` is 0 from open on, and `Dither` compares one render at 1.0 (Blender's
 //! default; stock dithers deterministically, so stock-vs-stock is exact there too).
 //!
-//! No known bugs are masked: every comparison is exact (all four channels with a transparent film).
+//! No known bugs are masked: every comparison is exact except EEVEE across processes (all four
+//! channels with a transparent film).
 //!
 //! - **M-REN-1** `Sequence` too: A sets the scene's engine and renders a short range with
 //!   `render.sequence` (random start, length, step, chunk size, and 1 or 2 workers: with 2 the
@@ -172,37 +177,24 @@ impl Engine {
         }
     }
 
+    /// Two renders of the same state in one process: exact for every engine.
     fn tolerance(self) -> Tol {
+        Tol::EXACT
+    }
+
+    /// Two renders of the same state in different processes (warm A vs cold B, pool workers,
+    /// stock Blender): exact, except EEVEE (stock Blender 5.3 isn't reproducible across
+    /// processes, see `Tol::EEVEE_CROSS_PROCESS`).
+    fn cross_process_tolerance(self) -> Tol {
         match self {
-            Engine::CyclesCpu => Tol::EXACT,
-            Engine::CyclesGpu => TOL_CYCLES_GPU,
-            Engine::Eevee => TOL_EEVEE,
-            Engine::Workbench => TOL_WORKBENCH,
+            Engine::Eevee => Tol::EEVEE_CROSS_PROCESS,
+            Engine::CyclesCpu | Engine::CyclesGpu | Engine::Workbench => Tol::EXACT,
         }
     }
 }
 
-/// How far two renders of the same state may differ.
-#[derive(Clone, Copy, Debug, Serialize)]
-pub struct Tol {
-    /// Largest allowed per-channel difference (0..255).
-    max: u8,
-    /// Largest allowed share of pixels differing by more than 1 LSB, in percent.
-    pct_gt1: f64,
-}
-
-impl Tol {
-    const EXACT: Tol = Tol {
-        max: 0,
-        pct_gt1: 0.0,
-    };
-}
-
-// Measured as the same state rendered twice (cold-vs-cold and stock-vs-stock, RTX 5090, driver
-// 595.99): anything above these is a real difference, not noise.
-const TOL_CYCLES_GPU: Tol = Tol::EXACT;
-const TOL_EEVEE: Tol = Tol::EXACT;
-const TOL_WORKBENCH: Tol = Tol::EXACT;
+/// How far two renders of the same state may differ (defined once, in ba-imaging).
+type Tol = ba_imaging::PixelTolerance;
 
 fn one_worker() -> i64 {
     1
@@ -450,38 +442,6 @@ impl Img {
     }
 }
 
-#[derive(Debug, Serialize)]
-struct Diff {
-    max: u8,
-    pct_gt1: f64,
-    /// First differing pixel: x, y, expected RGBA, observed RGBA.
-    first: Option<(u32, u32, [u8; 4], [u8; 4])>,
-}
-
-/// Per-channel difference; alpha only when `alpha`.
-fn diff(a: &Img, b: &Img, alpha: bool) -> Diff {
-    let mut max = 0u8;
-    let mut gt1 = 0usize;
-    let mut first = None;
-    let ch = if alpha { 4 } else { 3 };
-    for (i, (p, q)) in a.px.chunks(4).zip(b.px.chunks(4)).enumerate() {
-        let m = (0..ch).map(|c| p[c].abs_diff(q[c])).max().unwrap_or(0);
-        if m > 0 && first.is_none() {
-            let (x, y) = (i as u32 % a.w, i as u32 / a.w);
-            first = Some((x, y, [p[0], p[1], p[2], p[3]], [q[0], q[1], q[2], q[3]]));
-        }
-        max = max.max(m);
-        if m > 1 {
-            gt1 += 1;
-        }
-    }
-    Diff {
-        max,
-        pct_gt1: gt1 as f64 * 100.0 / (a.px.len() / 4).max(1) as f64,
-        first,
-    }
-}
-
 /// `name` fails unless `observed` equals `expected` within `tol` (sizes exactly).
 fn same(name: &str, expected: &Img, observed: &Img, tol: Tol, what: Value) -> Result<(), Failure> {
     if (expected.w, expected.h) != (observed.w, observed.h) {
@@ -492,8 +452,8 @@ fn same(name: &str, expected: &Img, observed: &Img, tol: Tol, what: Value) -> Re
         ));
     }
     let alpha = !expected.opaque() || !observed.opaque();
-    let d = diff(expected, observed, alpha);
-    if d.max > tol.max || d.pct_gt1 > tol.pct_gt1 {
+    let d = ba_imaging::diff_rgba8(&expected.px, &observed.px, expected.w, alpha);
+    if !tol.allows(&d) {
         return Err(Failure::assert(
             format!("{name}@pixels"),
             format!(
@@ -1042,7 +1002,7 @@ impl Render {
             "M-REN-1",
             &cold,
             &expected,
-            e.tolerance(),
+            e.cross_process_tolerance(),
             json!({"engine": e.id(), "frame": fr, "warm": warm_path, "cold": cold_path, "blend": blend}),
         )?;
         Ok(json!("cold equal"))
@@ -1092,8 +1052,9 @@ impl Render {
         let stock = Img::read(&stock_path)?;
         let what =
             json!({"engine": e.id(), "ours": ours_path, "stock": stock_path, "blend": blend});
-        // Exact on every channel (alpha too when the film is transparent: see `same`).
-        same("M-REN-5", &stock, &ours, e.tolerance(), what)?;
+        // Every channel (alpha too when the film is transparent: see `same`); stock is another
+        // process.
+        same("M-REN-5", &stock, &ours, e.cross_process_tolerance(), what)?;
         Ok(json!("stock equal"))
     }
 
@@ -1212,7 +1173,7 @@ impl Render {
                 "M-REN-1@sequence",
                 &cold,
                 &seq,
-                e.tolerance(),
+                e.cross_process_tolerance(),
                 json!({"engine": e.id(), "frame": fr, "sequence": file, "cold": cold_path, "blend": blend}),
             )?;
         }
@@ -1390,6 +1351,7 @@ impl Render {
         }
         // Each tile equals render.preview of its frame alone.
         let shift = if ctx.bug(BUG_TILE) { 1 } else { 0 };
+        // Sheet and previews come from the same daemon: exact.
         let tol = if mode == "workbench" {
             Engine::Workbench.tolerance()
         } else {
