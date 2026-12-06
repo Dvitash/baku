@@ -165,10 +165,10 @@ index bb009b7e..2d2b7993 100644
  
    end_sync();
 diff --git a/source/blender/draw/engines/eevee/eevee_material.cc b/source/blender/draw/engines/eevee/eevee_material.cc
-index 6454b670..004b7f59 100644
+index 6454b670..bc5bc6ff 100644
 --- a/source/blender/draw/engines/eevee/eevee_material.cc
 +++ b/source/blender/draw/engines/eevee/eevee_material.cc
-@@ -294,11 +294,30 @@ Material &MaterialModule::material_sync(const ObjectHandle &ob_handle,
+@@ -294,11 +294,33 @@ Material &MaterialModule::material_sync(const ObjectHandle &ob_handle,
        mat.has_surface = GPU_material_has_surface_output(mat.shading.gpumat);
      }
      else {
@@ -188,8 +188,11 @@ index 6454b670..004b7f59 100644
 +      const bool has_refract = (blender_mat->blend_flag & MA_BL_SS_REFRACTION) != 0;
 +      const bool has_raycast = shading_ready &&
 +                               GPU_material_flag_get(mat.shading.gpumat, GPU_MATFLAG_RAYCAST);
++      /* Prepass face culling is taken from the material passed in, so a culled material
++       * cannot share the (double-sided) default prepass. */
++      const bool has_cull = (blender_mat->blend_flag & MA_BL_CULL_BACKFACE) != 0;
 +      const bool use_default_prepass = shading_ready && !has_vdisp && !has_transp &&
-+                                       !has_refract && !has_raycast;
++                                       !has_refract && !has_raycast && !has_cull;
 +
        if (!hide_on_camera) {
 -        mat.prepass = material_pass_get(ob, blender_mat, prepass_pipe, geometry_type);
@@ -201,7 +204,7 @@ index 6454b670..004b7f59 100644
        if (hide_on_camera) {
          /* Only null the sub_pass.
           * `mat.shading.gpumat` is always needed for using the GPU_material API. */
-@@ -307,15 +326,17 @@ Material &MaterialModule::material_sync(const ObjectHandle &ob_handle,
+@@ -307,15 +329,17 @@ Material &MaterialModule::material_sync(const ObjectHandle &ob_handle,
  
        if (inst_.needs_lightprobe_sphere_passes() && !(ob->visibility_flag & OB_HIDE_PROBE_CUBEMAP))
        {
@@ -221,7 +224,7 @@ index 6454b670..004b7f59 100644
          mat.planar_probe_shading = material_pass_get(
              ob, blender_mat, MAT_PIPE_DEFERRED, geometry_type, MAT_PROBE_PLANAR);
        }
-@@ -331,7 +352,20 @@ Material &MaterialModule::material_sync(const ObjectHandle &ob_handle,
+@@ -331,7 +355,23 @@ Material &MaterialModule::material_sync(const ObjectHandle &ob_handle,
      }
  
      if (!(ob->visibility_flag & OB_HIDE_SHADOW)) {
@@ -237,8 +240,11 @@ index 6454b670..004b7f59 100644
 +          (blender_mat->blend_flag & MA_BL_TRANSPARENT_SHADOW) != 0 &&
 +          (GPU_material_flag_get(mat.shading.gpumat, GPU_MATFLAG_TRANSPARENT) ||
 +           geometry_type == MAT_GEOM_GSPLAT);
-+      blender::Material *shadow_mat =
-+          (shading_ready && !has_vdisp && !has_sh_transp) ? default_surface : blender_mat;
++      const bool has_sh_cull = (blender_mat->blend_flag & MA_BL_CULL_BACKFACE_SHADOW) != 0;
++      blender::Material *shadow_mat = (shading_ready && !has_vdisp && !has_sh_transp &&
++                                       !has_sh_cull) ?
++                                          default_surface :
++                                          blender_mat;
 +      mat.shadow = material_pass_get(ob, shadow_mat, MAT_PIPE_SHADOW, geometry_type);
      }
  
