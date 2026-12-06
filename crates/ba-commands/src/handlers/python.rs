@@ -52,7 +52,7 @@ impl ShimRun {
             .with_details(json!({
                 "stdout": self.stdout,
                 "stderr": self.stderr,
-                "exec_ms": self.exec_ms,
+                "elapsed_ms": self.exec_ms,
                 "timeout_ms": timeout_ms,
             })));
         }
@@ -67,7 +67,7 @@ impl ShimRun {
                 "stdout": self.stdout,
                 "stderr": self.stderr,
                 "traceback": tail(&self.traceback, 2000),
-                "exec_ms": self.exec_ms,
+                "elapsed_ms": self.exec_ms,
             })));
         }
         Ok(self)
@@ -433,7 +433,7 @@ fn finish(
         "stderr": run.stderr,
         "result": run.result,
         "serializable": run.serializable,
-        "exec_ms": run.exec_ms,
+        "elapsed_ms": run.exec_ms,
         // Documented in result_schema for both python commands; ensure_ok turns a timeout
         // into a TIMEOUT error, so a successful result always reports false.
         "timed_out": run.timed_out,

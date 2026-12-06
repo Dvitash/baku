@@ -1150,7 +1150,7 @@ pub fn handle_ops_call(
             .with_hint("Prefer bpy.data APIs or a curated command; operators can depend on UI context.")
             .with_details(json!({
                 "op": op,
-                "ms": (elapsed_ms * 1000.0).round() / 1000.0,
+                "elapsed_ms": (elapsed_ms * 1000.0).round() / 1000.0,
                 "traceback": outcome.get("traceback").cloned().unwrap_or(Value::Null),
             }))),
         };
@@ -1171,7 +1171,7 @@ pub fn handle_ops_call(
         "op": op,
         "polled": true,
         "status": outcome.get("status").cloned().unwrap_or_else(|| json!([])),
-        "ms": (elapsed_ms * 1000.0).round() / 1000.0,
+        "elapsed_ms": (elapsed_ms * 1000.0).round() / 1000.0,
         "active_object": outcome.get("active_object").cloned().unwrap_or(Value::Null),
     }))
 }

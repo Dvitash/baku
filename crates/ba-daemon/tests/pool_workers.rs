@@ -188,7 +188,7 @@ fn pool_workers_render_like_one_daemon_and_stop_with_their_session() {
 
     // No pool yet: workers default to 1.
     let empty = call(&client, "pool.status", json!({}));
-    assert_eq!(empty["pool_size"], 0);
+    assert_eq!(empty["size"], 0);
     assert_eq!(empty["workers"], json!([]));
 
     // pool.scale really starts workers, clamped to max_workers.
@@ -197,9 +197,16 @@ fn pool_workers_render_like_one_daemon_and_stop_with_their_session() {
     assert_eq!(scaled["size"], 2, "{scaled}");
     assert_eq!(scaled["started"], 2, "{scaled}");
     assert_eq!(scaled["gpu"], false);
-    assert_eq!(scaled["warnings"][0]["code"], "MAX_WORKERS", "{scaled}");
+    assert_eq!(
+        scaled["pool_warnings"][0]["code"], "MAX_WORKERS",
+        "{scaled}"
+    );
+    assert_eq!(
+        scaled["warnings"][0], scaled["pool_warnings"][0]["message"],
+        "{scaled}"
+    );
     let status = call(&client, "pool.status", json!({}));
-    assert_eq!(status["pool_size"], 2);
+    assert_eq!(status["size"], 2);
     let pids = worker_pids(&status);
     assert_ne!(pids[0], pids[1]);
     for (i, w) in status["workers"].as_array().unwrap().iter().enumerate() {

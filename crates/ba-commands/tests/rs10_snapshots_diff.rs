@@ -248,7 +248,7 @@ fn rs10_snapshots_and_rich_diff() {
     assert_eq!(undone["name"], "base");
     assert_eq!(undone["branch"], "main");
     assert_eq!(undone["object_count"], 2);
-    assert!(undone["restore_ms"].as_f64().unwrap() >= 0.0);
+    assert!(undone["elapsed_ms"].as_f64().unwrap() >= 0.0);
     assert!((engine.custom_prop_get_f64("Alpha", "jaw_open").unwrap() - 0.25).abs() < 1e-9);
     assert_vec3(
         &serde_json::from_str::<Value>(

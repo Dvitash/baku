@@ -97,9 +97,9 @@ pub fn specs() -> Vec<CommandSpec> {
                     "created_at": {"type": "string"},
                     "bytes": {"type": "integer", "minimum": 0},
                     "object_count": {"type": "integer", "minimum": 0},
-                    "ms": {"type": "number", "description": "Wall time spent saving, in milliseconds."}
+                    "elapsed_ms": {"type": "number", "description": "Wall time spent saving, in milliseconds."}
                 },
-                "required": ["name", "path", "branch", "parent", "created_at", "bytes", "object_count", "ms"]
+                "required": ["name", "path", "branch", "parent", "created_at", "bytes", "object_count", "elapsed_ms"]
             }),
             examples: vec![
                 CommandExample { params: json!({}), note: "Auto-named checkpoint (snap-0001) of the current scene.".into() },
@@ -131,9 +131,9 @@ pub fn specs() -> Vec<CommandSpec> {
                     "name": {"type": "string", "description": "Snapshot that was restored."},
                     "branch": {"type": "string", "description": "Current branch; unchanged by a restore."},
                     "object_count": {"type": "integer", "minimum": 0},
-                    "restore_ms": {"type": "number", "description": "Wall time spent loading, in milliseconds."}
+                    "elapsed_ms": {"type": "number", "description": "Wall time spent loading, in milliseconds."}
                 },
-                "required": ["name", "branch", "object_count", "restore_ms"]
+                "required": ["name", "branch", "object_count", "elapsed_ms"]
             }),
             examples: vec![
                 CommandExample { params: json!({"name": "base"}), note: "Return to the named 'base' checkpoint.".into() },

@@ -61,10 +61,10 @@ fn prewarm_worker_rows() -> Value {
                 "session_id": {"type": "string"},
                 "prewarmed": {"type": "boolean"},
                 "reason": {"type": ["string", "null"], "description": "already_warm, gpu_disabled or no_active_camera when the worker rendered nothing."},
-                "total_ms": {"type": ["number", "null"]},
+                "elapsed_ms": {"type": ["number", "null"], "description": "Wall time of the worker's prewarm in milliseconds."},
                 "error": {"type": ["string", "null"]}
             },
-            "required": ["index", "session_id", "prewarmed", "reason", "total_ms", "error"],
+            "required": ["index", "session_id", "prewarmed", "reason", "elapsed_ms", "error"],
             "additionalProperties": false
         }
     })
@@ -85,7 +85,7 @@ pub fn specs() -> Vec<CommandSpec> {
             result_schema: json!({
                 "type": "object",
                 "properties": {
-                    "pool_size": {"type": "integer", "minimum": 0, "description": "Worker slots this session daemon runs (0 without a pool)."},
+                    "size": {"type": "integer", "minimum": 0, "description": "Worker slots this session daemon runs (0 without a pool), as pool.scale sets it."},
                     "max_workers": {"type": "integer", "minimum": 1, "description": "Config max_workers cap."},
                     "per_worker_vram_mib": {"type": ["integer", "null"], "description": "VRAM estimate per GPU worker: the first worker's peak during a probe render of one frame (at least the session daemon's own VRAM), raised to the highest peak a worker reaches in later pool renders; null until measured or in GPU-free sessions."},
                     "workers": worker_rows_schema(),
@@ -104,7 +104,7 @@ pub fn specs() -> Vec<CommandSpec> {
                     "cycles_device": {"type": "string", "description": "Configured Cycles compute device."},
                     "note": {"type": "string", "description": "How workers relate to this session."}
                 },
-                "required": ["pool_size", "max_workers", "per_worker_vram_mib", "workers", "session_id", "worker_index", "role", "gpu", "prewarm_shaders", "prewarmed", "prewarm_frames", "last_prewarm_ms", "cache_dir", "xdg_cache_home", "idle_shutdown_secs", "default_engine", "cycles_device", "note"],
+                "required": ["size", "max_workers", "per_worker_vram_mib", "workers", "session_id", "worker_index", "role", "gpu", "prewarm_shaders", "prewarmed", "prewarm_frames", "last_prewarm_ms", "cache_dir", "xdg_cache_home", "idle_shutdown_secs", "default_engine", "cycles_device", "note"],
                 "additionalProperties": false
             }),
             examples: vec![
@@ -141,12 +141,13 @@ pub fn specs() -> Vec<CommandSpec> {
                     "stopped": {"type": "integer", "minimum": 0, "description": "Worker processes stopped by this call."},
                     "gpu": {"type": "boolean", "description": "Workers have GPU init (same as this session)."},
                     "workers": worker_rows_schema(),
-                    "warnings": pool_warnings_schema(),
+                    "warnings": {"type": "array", "items": {"type": "string"}, "description": "Messages of pool_warnings, plus a note for each deprecated parameter name used."},
+                    "pool_warnings": pool_warnings_schema(),
                     "persisted": {"type": "boolean", "description": "True when the config file was written (persist true)."},
                     "path": {"type": ["string", "null"], "description": "Config file that was written, or null when not persisted."},
                     "persist_error": {"type": ["string", "null"], "description": "Why the config file could not be written, or null."}
                 },
-                "required": ["previous_size", "requested", "size", "started", "stopped", "gpu", "workers", "warnings", "persisted", "path", "persist_error"],
+                "required": ["previous_size", "requested", "size", "started", "stopped", "gpu", "workers", "warnings", "pool_warnings", "persisted", "path", "persist_error"],
                 "additionalProperties": false
             }),
             examples: vec![
@@ -169,7 +170,6 @@ pub fn specs() -> Vec<CommandSpec> {
                 "type": "object",
                 "properties": {
                     "workers": {"type": "integer", "minimum": 1, "maximum": 64, "description": "Grow the pool to at least this many workers before warming (clamped by max_workers and the VRAM guard). Default: warm the workers that exist."},
-                    "timeout_s": {"type": "number", "minimum": 1, "maximum": 3600, "description": "Accepted for compatibility and ignored; use background=true plus job.wait/job.cancel to bound the wait."},
                     "mode": {"type": "string", "enum": ["workbench", "eevee_fast", "eevee_full"], "description": "Prewarm render mode."},
                     "frames": {"type": "integer", "minimum": 1, "maximum": 64, "description": "Tiny prewarm frame count (default 2)."},
                     "width": {"type": "integer", "minimum": 16, "maximum": 1024, "description": "Prewarm width in pixels."},
@@ -195,12 +195,12 @@ pub fn specs() -> Vec<CommandSpec> {
                             "height": {"type": "integer"},
                             "samples": {"type": "integer"},
                             "simplify_subdiv": {"type": "integer", "description": "Simplify subdivision level used (-1 = the scene's own Simplify settings, -2 = Simplify off for eevee_full)."},
-                            "total_ms": {"type": "number", "minimum": 0},
+                            "elapsed_ms": {"type": "number", "minimum": 0, "description": "Wall time of the whole call in milliseconds."},
                             "per_frame_ms": {"type": "number", "minimum": 0},
                             "workers": prewarm_worker_rows(),
                             "pool_warnings": pool_warnings_schema()
                         },
-                        "required": ["prewarmed", "mode", "engine", "frames", "width", "height", "samples", "simplify_subdiv", "total_ms", "per_frame_ms", "workers", "pool_warnings"],
+                        "required": ["prewarmed", "mode", "engine", "frames", "width", "height", "samples", "simplify_subdiv", "elapsed_ms", "per_frame_ms", "workers", "pool_warnings"],
                         "additionalProperties": false
                     },
                     {

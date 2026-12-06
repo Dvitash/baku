@@ -171,7 +171,7 @@ fn rs13_oracle_python_addons() {
     assert_eq!(exec["result"]["objects"], 0);
     assert_eq!(exec["stdout"], "hello from bpy\n");
     assert_eq!(exec["serializable"], true);
-    assert!(exec["exec_ms"].as_f64().unwrap() >= 0.0);
+    assert!(exec["elapsed_ms"].as_f64().unwrap() >= 0.0);
 
     let exec_error = harness
         .call(
@@ -599,7 +599,7 @@ result = [list(sys.argv), list(sys.path)]"}),
         status.iter().any(|item| item == "FINISHED"),
         "status: {status:?}"
     );
-    assert!(cube["ms"].as_f64().unwrap() >= 0.0);
+    assert!(cube["elapsed_ms"].as_f64().unwrap() >= 0.0);
     harness
         .call(
             escape::handle_get,
@@ -839,7 +839,7 @@ result = [list(sys.argv), list(sys.path)]"}),
         "RS13 metrics: index build {:.1} ms, cached search {:.1} us, python.exec {:.1} ms, timeout enforced in {:.0} ms",
         first_elapsed.as_secs_f64() * 1000.0,
         cached_avg_us,
-        exec["exec_ms"].as_f64().unwrap_or(0.0),
+        exec["elapsed_ms"].as_f64().unwrap_or(0.0),
         timeout_elapsed.as_secs_f64() * 1000.0,
     );
 

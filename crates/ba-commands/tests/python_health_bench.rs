@@ -106,7 +106,7 @@ fn measure(h: &mut Harness, n: usize) -> (f64, f64, f64, f64) {
         let t = Instant::now();
         let r = h.ok("python.exec", json!({"code": code}));
         on.push(t.elapsed().as_secs_f64() * 1000.0);
-        inner.push(r["health"]["ms"].as_f64().unwrap());
+        inner.push(r["health"]["elapsed_ms"].as_f64().unwrap());
     }
     (median(off), median(on), median(inner), median(eval))
 }

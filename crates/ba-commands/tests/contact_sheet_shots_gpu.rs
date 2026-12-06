@@ -104,7 +104,7 @@ fn shot_sheet_defaults_to_eevee_fast_and_reuses_tiles_exactly() {
     );
     eprintln!(
         "SHOTS_GPU cold {} ms, cached {} ms, one shot changed {} ms",
-        cold["total_ms"], warm["total_ms"], one["total_ms"]
+        cold["elapsed_ms"], warm["elapsed_ms"], one["elapsed_ms"]
     );
     let _ = std::fs::remove_dir_all(&dir);
 }

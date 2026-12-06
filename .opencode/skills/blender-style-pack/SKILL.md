@@ -45,7 +45,7 @@ Ranked by how much time they saved or would have saved.
 **Cost**
 
 11. **Measure, then write it down.** Build seconds, objects, drivers; per-frame time split into first frame (compile) and steady, per size and samples; GPU minutes per production; whether the card was shared. Why: the packs range from 13 ms to 449 ms a frame, a cold shader compile costs 6–181 s, and shared-card numbers are about twice the idle ones. Without the table nobody can choose (`references/costs-and-tests.md`).
-12. **Fix the sample count and the stepping in the build script; don't search them.** A noisy frame means less haze or more light, not more samples. Render only distinct drawings: on 2s or 3s, `step` equal to the stepping, holds started on frame 1 of each step.
+12. **Fix the sample count and the stepping in the build script; don't search them.** A noisy frame means less haze or more light, not more samples. Render only distinct drawings: on 2s or 3s, `frame_step` equal to the stepping, holds started on frame 1 of each step.
 
 **Use**
 
@@ -84,10 +84,10 @@ Ranked by how much time they saved or would have saved.
 On blender-agent main; `ba describe <cmd>` prints the contract, `ba search <words>` finds a command before you write Python (MCP: the `ba_describe` tool).
 
 - **Health after a build:** read the `health` block of `python.run_file` / `python.exec` (counts, invalid drivers, dependency cycles, missing images, no material, zero scale, a `diff` against the previous run) and `scene.validate`, whose `invalid_driver` issues name the unresolved target with a ready-to-send `fix` (`rna.set` params; `rna.set` on a driver path returns `driver.is_valid`). `scene.object_inspect --name X --frame F` lists each driver's variables and targets with `is_valid`. Keep `bkit.audit_drivers()` in the build for non-simple expressions.
-- **Markers and shots:** the build writes the cut list as camera-bound markers (`marker.add --name 01_wide --frame 1 --camera CAM_wide`; `marker.list`, `marker.move`, `marker.bind_camera`, `marker.remove`); `marker.shots` lists each shot's start, end and camera as Blender switches them. `render.contact_sheet --shots --out /abs/shots.png` renders one tile per shot (`--per_shot 3` for a row of three), cached per shot, so a re-run renders only the shots that changed; `render.sequence` with the shot's `frame_start`/`frame_end` re-renders one shot.
+- **Markers and shots:** the build writes the cut list as camera-bound markers (`marker.add --name 01_wide --frame 1 --camera CAM_wide`; `marker.list`, `marker.move`, `marker.bind_camera`, `marker.remove`); `marker.shots` lists each shot's start, end and camera as Blender switches them. `render.contact_sheet --shots --path /abs/shots.png` renders one tile per shot (`--per_shot 3` for a row of three), cached per shot, so a re-run renders only the shots that changed; `render.sequence` with the shot's `frame_start`/`frame_end` re-renders one shot.
 - **Spatial queries, no render:** `camera.project --camera CAM_ada_ms --objects '["ada_Head"]' --frame_start 49 --frame_end 88 --exact` (in frame, cropped edges, coverage over the shot; project mesh parts, not a rig's armature bounds), `camera.visible --frame F`, `camera.fit --objects '[...]' --fill 0.6` (dry run; `--apply` writes), `scene.raycast --origin '[0, 0, 10]' --direction '[0, 0, -1]'`, `object.drop --name mug`, `scene.overlaps --against '["mug"]' --exact`.
 - **GPU admission:** the daemon queues every GPU render for a machine-wide slot (`gpu_wait_ms` in the result). Run renders directly, never inside a GPU gate or lock script, and don't stop and restart sessions around renders.
-- **Jobs:** `--background` on any command (or `"background": true` in `--json`) returns a `job_id`; `job.wait --job_id job-000001 --timeout_s 600` blocks until it ends (on `timed_out`, wait again).
+- **Jobs:** `--background` on any command (or `"background": true` in `--json`) returns a `job_id`; `job.wait --job_id job-000001 --timeout_ms 600000` blocks until it ends (on `timed_out`, wait again).
 
 ## References
 

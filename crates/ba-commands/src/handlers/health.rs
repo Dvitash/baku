@@ -130,7 +130,7 @@ pub(crate) fn summary(engine: &BlenderEngine, state: &mut SessionState) -> Value
         before_run: false,
     });
     out.insert(
-        "ms".into(),
+        "elapsed_ms".into(),
         json!((started.elapsed().as_secs_f64() * 1000.0 * 1000.0).round() / 1000.0),
     );
     Value::Object(out)

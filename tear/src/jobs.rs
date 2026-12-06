@@ -1,8 +1,8 @@
 //! The `jobs` test (tear/PROPERTIES.md **M-JOB-1..4**, GPU-free): background jobs on one direct
 //! daemon driven by three clients plus an observer connection.
 //!
-//! Jobs are submitted the documented way (`{"background": true, "priority": …, "job": {"name":
-//! …}}`, crates/ba-daemon/src/lib.rs) on GPU-free commands: `daemon.selftest` (steps × step_ms,
+//! Jobs are submitted the documented way (`{"background": true, "priority": …, "job_name": …}`,
+//! crates/ba-daemon/src/lib.rs) on GPU-free commands: `daemon.selftest` (steps × step_ms,
 //! a progress event per step, honours cancel between steps), `python.exec` sleeping a few ms,
 //! `object.set` adding the job's own custom property to the holder empty `J0` (a scene edit
 //! whose effect commutes with every other job's), and `object.set` on a missing object (a job
@@ -55,9 +55,9 @@
 //! whether a job.wait times out) differs between runs and a replay token may not reproduce a
 //! race. Every check holds for any interleaving; the model follows what the replies say happened.
 //!
-//! job.wait is driven with `timeout_s` 30 and 0, `timeout_ms` 0 and no timeout (the 600 s
-//! default): every reply carries a boolean `timed_out`, true exactly when the job isn't terminal;
-//! a wait with the default never times out on this test's short jobs; `timeout_s` 0 and 0.2 on a
+//! job.wait is driven with `timeout_ms` 30000 and 0, the deprecated `timeout_s` 0 and no timeout
+//! (the 600 s default): every reply carries a boolean `timed_out`, true exactly when the job isn't
+//! terminal; a wait with the default never times out on this test's short jobs; `timeout_ms` 0 and 200 on a
 //! 20×100 ms selftest return at once with `timed_out` true. (That the default is 600 s rather than
 //! some shorter one isn't checked: it would need a job over a minute long.) job.cancel replies
 //! `{job_id, cancelled, status}`: `cancelled` is true exactly when the job was queued or running.
@@ -161,7 +161,7 @@ pub enum Op {
         client: usize,
         job: usize,
         stream: bool,
-        /// 0: timeout_s 30, 1: timeout_s 0, 2: timeout_ms 0, 3: no timeout (default 600 s).
+        /// 0: timeout_ms 30000, 1: timeout_ms 0, 2: deprecated timeout_s 0, 3: no timeout (default 600 s).
         mode: i64,
     },
     Edit {
@@ -174,7 +174,7 @@ pub enum Op {
     },
     /// Waits for every job, then judges outcomes, order, events and the scene at quiet.
     Drain,
-    /// job.wait with timeout_s 0 and 0.2 on a selftest that can't finish within them.
+    /// job.wait with timeout_ms 0 and 200 on a selftest that can't finish within them.
     WaitTimeoutS {
         client: usize,
     },
@@ -427,7 +427,7 @@ impl SubmitPlan {
             params["priority"] = p.clone();
         }
         if self.named {
-            params["job"] = json!({"name": self.name});
+            params["job_name"] = json!(self.name);
         }
         (self.cmd().to_string(), params)
     }
@@ -590,9 +590,9 @@ fn execute(c: &mut Client, plan: &Plan) -> Result<Out, Failure> {
             c.progress.clear();
             let mut params = json!({"job_id": id, "stream_progress": stream});
             match mode {
-                0 => params["timeout_s"] = json!(30),
-                1 => params["timeout_s"] = json!(0),
-                2 => params["timeout_ms"] = json!(0),
+                0 => params["timeout_ms"] = json!(30_000),
+                1 => params["timeout_ms"] = json!(0),
+                2 => params["timeout_s"] = json!(0),
                 _ => {}
             }
             out.replies.push(call(c, "job.wait", params)?);
@@ -612,9 +612,9 @@ fn execute(c: &mut Client, plan: &Plan) -> Result<Out, Failure> {
             let id = r.result["job_id"].clone();
             out.replies.push(r);
             if id.is_string() {
-                for t in [json!(0), json!(0.2)] {
+                for t in [0, 200] {
                     out.replies
-                        .push(call(c, "job.wait", json!({"job_id": id, "timeout_s": t}))?);
+                        .push(call(c, "job.wait", json!({"job_id": id, "timeout_ms": t}))?);
                 }
             }
         }
@@ -1418,9 +1418,9 @@ impl Jobs {
             Plan::WaitTimeoutS(s) => {
                 let i = self.record_submit(m, s, &out.replies[0])?;
                 let mut states = Vec::new();
-                // A 20×100 ms selftest can't end within timeout_s 0 or 0.2: both return at once,
+                // A 20×100 ms selftest can't end within timeout_ms 0 or 200: both return at once,
                 // not terminal, with timed_out true.
-                for (t, reply) in ["0", "0.2"].iter().zip(&out.replies[1..]) {
+                for (t, reply) in ["0", "200"].iter().zip(&out.replies[1..]) {
                     let r = reply.clone().expect_ok("M-JOB-1")?;
                     see(m, i, &r)?;
                     let state = r["state"].as_str().unwrap_or_default().to_string();
@@ -1428,7 +1428,7 @@ impl Jobs {
                         return Err(fail(
                             "M-JOB-1@wait.timeout_s",
                             format!(
-                                "job.wait timeout_s {t} returned state {state}, timed_out {}",
+                                "job.wait timeout_ms {t} returned state {state}, timed_out {}",
                                 r["timed_out"]
                             ),
                         ));

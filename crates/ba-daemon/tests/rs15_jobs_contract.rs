@@ -1,8 +1,8 @@
 //! Job contract regression test (GPU-free, like rs15_daemon.rs).
 //!
 //! Covers three contract bugs found by the tear 'jobs' MBT:
-//! * job.wait honours the documented timeout_s (seconds, float, default 600,
-//!   0 = non-blocking poll), with timeout_ms kept as an alias;
+//! * job.wait honours the documented timeout_ms (milliseconds, default 600000,
+//!   0 = non-blocking poll), with the deprecated timeout_s converted and warned about;
 //! * a job.* call without job_id is a VALIDATION_ERROR that names params.job_id
 //!   (spec validation on the daemon control path);
 //! * every real job.list/job.status/job.wait/job.cancel result validates
@@ -174,8 +174,8 @@ fn client_scenario(socket: &Path) {
         );
     }
 
-    // --- BUG-2: timeout_s is honoured --------------------------------------
-    // ~1.5 s of CPU-only work, so a 0.2 s wait must return long before the job.
+    // --- BUG-2: timeout_ms is honoured -------------------------------------
+    // ~1.5 s of CPU-only work, so a 200 ms wait must return long before the job.
     let submitted = ok(
         client.call(
             "daemon.selftest",
@@ -188,8 +188,8 @@ fn client_scenario(socket: &Path) {
 
     let started = Instant::now();
     let partial = ok(
-        client.call("job.wait", json!({ "job_id": job, "timeout_s": 0.2 })),
-        "job.wait timeout_s 0.2",
+        client.call("job.wait", json!({ "job_id": job, "timeout_ms": 200 })),
+        "job.wait timeout_ms 200",
     );
     let elapsed = started.elapsed();
     assert_eq!(partial["state"], "running", "the job must still be running");
@@ -200,45 +200,51 @@ fn client_scenario(socket: &Path) {
     );
     assert!(
         elapsed >= Duration::from_millis(150) && elapsed < Duration::from_millis(1100),
-        "timeout_s 0.2 must wait roughly 200 ms, not the job's ~1.5 s (took {:?})",
+        "timeout_ms 200 must wait roughly 200 ms, not the job's ~1.5 s (took {:?})",
         elapsed
     );
     validate_result(&registry, "job.wait", &partial);
 
-    // timeout_s 0 is a non-blocking poll, not a 60 s wait.
+    // timeout_ms 0 is a non-blocking poll, not a 60 s wait.
     let started = Instant::now();
     let poll = ok(
-        client.call("job.wait", json!({ "job_id": job, "timeout_s": 0 })),
-        "job.wait timeout_s 0",
+        client.call("job.wait", json!({ "job_id": job, "timeout_ms": 0 })),
+        "job.wait timeout_ms 0",
     );
     assert!(
         started.elapsed() < Duration::from_millis(250),
-        "timeout_s 0 must return immediately (took {:?})",
+        "timeout_ms 0 must return immediately (took {:?})",
         started.elapsed()
     );
     assert_eq!(poll["state"], "running");
     assert_eq!(poll["timed_out"], true);
     validate_result(&registry, "job.wait", &poll);
 
-    // timeout_ms stays a working alias.
+    // The deprecated timeout_s (seconds) still works, converted to milliseconds, with a warning.
     let started = Instant::now();
     let alias = ok(
-        client.call("job.wait", json!({ "job_id": job, "timeout_ms": 100 })),
-        "job.wait timeout_ms alias",
+        client.call("job.wait", json!({ "job_id": job, "timeout_s": 0.1 })),
+        "job.wait deprecated timeout_s",
     );
     assert!(
         started.elapsed() >= Duration::from_millis(80)
             && started.elapsed() < Duration::from_millis(1100),
-        "timeout_ms 100 must wait roughly 100 ms (took {:?})",
+        "timeout_s 0.1 must wait roughly 100 ms (took {:?})",
         started.elapsed()
     );
     assert_eq!(alias["state"], "running");
     assert_eq!(alias["timed_out"], true);
+    assert!(
+        alias["warnings"]
+            .to_string()
+            .contains("pass 'timeout_ms' instead"),
+        "{alias}"
+    );
     validate_result(&registry, "job.wait", &alias);
 
     // A completed wait reports timed_out=false and the full record.
     let done = ok(
-        client.call("job.wait", json!({ "job_id": job, "timeout_s": 30 })),
+        client.call("job.wait", json!({ "job_id": job, "timeout_ms": 30_000 })),
         "job.wait to completion",
     );
     assert_eq!(done["state"], "succeeded", "{}", done);
@@ -307,7 +313,7 @@ fn client_scenario(socket: &Path) {
     assert_eq!(queued_cancel["state"], "cancelled");
     validate_result(&registry, "job.cancel", &queued_cancel);
     let doomed_done = ok(
-        client.call("job.wait", json!({ "job_id": doomed, "timeout_s": 0 })),
+        client.call("job.wait", json!({ "job_id": doomed, "timeout_ms": 0 })),
         "job.wait cancelled",
     );
     assert_eq!(doomed_done["state"], "cancelled");
@@ -316,7 +322,10 @@ fn client_scenario(socket: &Path) {
 
     // Stop the blocker so the daemon can idle-shutdown.
     let _ = client.call("job.cancel", json!({ "job_id": blocker }));
-    let _ = client.call("job.wait", json!({ "job_id": blocker, "timeout_s": 10 }));
+    let _ = client.call(
+        "job.wait",
+        json!({ "job_id": blocker, "timeout_ms": 10_000 }),
+    );
     drop(client);
 }
 

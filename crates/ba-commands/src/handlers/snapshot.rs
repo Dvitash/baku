@@ -342,7 +342,7 @@ pub fn save(
         "created_at": iso_utc(created_at),
         "bytes": bytes,
         "object_count": objects,
-        "ms": (save_ms * 100.0).round() / 100.0,
+        "elapsed_ms": (save_ms * 100.0).round() / 100.0,
     }))
 }
 
@@ -384,7 +384,7 @@ fn restore_to(
         "name": name,
         "branch": branch,
         "object_count": objects,
-        "restore_ms": (restore_ms * 100.0).round() / 100.0,
+        "elapsed_ms": (restore_ms * 100.0).round() / 100.0,
     }))
 }
 

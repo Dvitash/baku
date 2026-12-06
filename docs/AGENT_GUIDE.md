@@ -135,7 +135,7 @@ for (const shot of shots) {
 
 const sheet = await tools.ba.render_contact_sheet({ shots: true, per_shot: 2, preview_mode: "scene", tile_width: 160, tile_height: 90, path: outDir + "/shots.png" })
 const job = await tools.ba.render_sequence({ out_dir: outDir + "/seq", frame_start: 1, frame_end: 24, frame_step: 4, background: true })
-const done = await tools.ba.job_wait({ job_id: job.job_id, timeout_s: 300 })
+const done = await tools.ba.job_wait({ job_id: job.job_id, timeout_ms: 300000 })
 
 return {
   health,
@@ -213,7 +213,7 @@ for (const shot of sheet.shots.filter((s) => s.rendered_frames.length > 0)) {
   jobs.push(job.job_id)
 }
 for (const job_id of jobs) {
-  const done = await tools.ba.job_wait({ job_id, timeout_s: 600 })
+  const done = await tools.ba.job_wait({ job_id, timeout_ms: 600000 })
   if (done.state !== "succeeded") throw new Error(job_id + " " + JSON.stringify(done.error))
 }
 return jobs
@@ -224,7 +224,7 @@ return jobs
 ```bash
 # Long work: queue it and block on the job; never sleep-loop or poll job.status.
 ba render.sequence --frame_start 1 --frame_end 48 --out_dir /tmp/seq --background   # -> job_id
-ba job.wait --job_id job-000001 --timeout_s 600
+ba job.wait --job_id job-000001 --timeout_ms 600000
 
 # One object's world matrix, bounds, mesh stats, drivers and F-curves at a frame.
 ba scene.object_inspect --name Hero --frame 24
@@ -331,6 +331,10 @@ ba anim.keyframe --json @keys.json --frame_step=3                      # file + 
   plus `name` for a modifier or constraint on it), `objects` for object lists,
   `object_count` for counts, `camera`, `frame`, `frame_start`/`frame_end`/`frame_step`,
   `path` for a file written or read, `vertices`/`edges`/`polygons` for mesh counts.
+  Times are milliseconds: request timeouts are `timeout_ms` (`job.wait`, `python.*`, like
+  the config's `python_timeout_ms`), a call's or row's wall time is `elapsed_ms`, and a
+  named part of it is `<phase>_ms` (`render_ms`, `queued_ms`). Job options are top-level
+  keys on any command: `background`, `priority`, `job_name`.
   Lists come back as arrays of plain objects (`branches: [{name, head}]`), and created
   things come back under their final name (`Cube.001`), so a script can chain results.
   Old parameter names still work for now; the result's `warnings` then names the key
@@ -579,8 +583,8 @@ interactive look-dev:
   `priority`, `job_name`; see the job options in COMMANDS.md), e.g.
   `ba render.sequence --json '{"frame_start": 1, "frame_end": 48, "background": true}'`
   returns `{"job_id": ...}`; then `ba job.wait --json '{"job_id": "<job_id>"}'`.
-- `job.wait` takes `timeout_s` in seconds (default 600; `0` polls once and returns
-  the current record with `timed_out`). A `timed_out: true` result does not cancel the job.
+- `job.wait` takes `timeout_ms` in milliseconds like every request timeout (default 600000;
+  `0` polls once and returns the current record with `timed_out`). A `timed_out: true` result does not cancel the job.
 - Cancellation is cooperative: a running render or sequence stops at its next
   frame/checkpoint, but a running `python.exec`, `object.*` or other command with no
   checkpoint has no safe point and runs to completion (it reports `succeeded`).

@@ -179,7 +179,7 @@ fn two_daemons_share_one_gpu_slot() {
     assert_eq!(view["stage"], "gpu_wait", "{view}");
     assert!(!Path::new(&out("queued.png")).exists());
     call(&b, "job.cancel", json!({"job_id": id}));
-    let done = call(&b, "job.wait", json!({"job_id": id, "timeout_s": 20}));
+    let done = call(&b, "job.wait", json!({"job_id": id, "timeout_ms": 20000}));
     assert_eq!(done["state"], "cancelled", "{done}");
     assert!(!Path::new(&out("queued.png")).exists());
 
@@ -278,7 +278,7 @@ fn two_daemons_share_one_gpu_slot() {
     );
     assert_eq!(queued["gpu_slot"]["waited_for"], "slot", "{queued}");
     assert!(queued["gpu_wait_ms"].as_f64().unwrap() > 50.0, "{queued}");
-    let a_result = call(&a, "job.wait", json!({"job_id": a_id, "timeout_s": 5}));
+    let a_result = call(&a, "job.wait", json!({"job_id": a_id, "timeout_ms": 5000}));
     assert_eq!(a_result["result"]["gpu_slot"]["slot"], 1, "{a_result}");
     assert!(gpu_slot::try_acquire(&prefix, 1).unwrap().is_some());
 }
@@ -435,7 +435,7 @@ sc.render.resolution_x, sc.render.resolution_y = 320, 180"}),
     eprintln!(
         "GPU_ADMISSION_BENCH queued preview gpu_wait_ms {} behind a {} ms sequence",
         queued["gpu_wait_ms"],
-        call(&a, "job.wait", json!({"job_id": a_id}))["result"]["total_ms"]
+        call(&a, "job.wait", json!({"job_id": a_id}))["result"]["elapsed_ms"]
     );
 }
 
@@ -502,7 +502,7 @@ fn external_admission_is_per_call() {
     let done = call(
         &a,
         "job.wait",
-        json!({"job_id": job["job_id"], "timeout_s": 30}),
+        json!({"job_id": job["job_id"], "timeout_ms": 30000}),
     );
     assert_eq!(done["state"], "succeeded", "{done}");
     assert_eq!(done["result"]["gpu_slot"]["mode"], "external", "{done}");

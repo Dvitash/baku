@@ -15,8 +15,11 @@ pub enum Convert {
     Rename,
     /// `true` sets the canonical key to this number; `false` drops the old key.
     IfTrue(i64),
-    /// Number multiplied by this factor (unit change).
+    /// Number multiplied by this factor and rounded to an integer (unit change).
     Scale(f64),
+    /// The old key never had an effect: it is dropped and the warning points at the
+    /// canonical key that does what callers wanted.
+    Ignored,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -25,6 +28,9 @@ pub struct DeprecatedParam {
     pub command: &'static str,
     /// Array parameter whose items carry the old key, or None for a top-level key.
     pub items_of: Option<&'static str>,
+    /// Object parameter that carries the old key while the canonical key is top-level
+    /// (the object is dropped once empty), or None.
+    pub in_object: Option<&'static str>,
     pub old: &'static str,
     pub canonical: &'static str,
     pub convert: Convert,
@@ -38,14 +44,46 @@ const fn rename(
     DeprecatedParam {
         command,
         items_of: None,
+        in_object: None,
         old,
         canonical,
         convert: Convert::Rename,
     }
 }
 
+/// An old key inside the `job` object of the job options (`job: {name}` is now `job_name`).
+const fn job_object(old: &'static str, canonical: &'static str) -> DeprecatedParam {
+    DeprecatedParam {
+        command: "*",
+        items_of: None,
+        in_object: Some("job"),
+        old,
+        canonical,
+        convert: Convert::Rename,
+    }
+}
+
+const fn convert(
+    command: &'static str,
+    old: &'static str,
+    canonical: &'static str,
+    convert: Convert,
+) -> DeprecatedParam {
+    DeprecatedParam {
+        command,
+        items_of: None,
+        in_object: None,
+        old,
+        canonical,
+        convert,
+    }
+}
+
 pub const DEPRECATED_PARAMS: &[DeprecatedParam] = &[
     rename("*", "async", "background"),
+    job_object("background", "background"),
+    job_object("priority", "priority"),
+    job_object("name", "job_name"),
     rename("object.delete", "names", "objects"),
     rename("render.sequence", "step", "frame_step"),
     rename("render.preview", "out", "path"),
@@ -58,6 +96,8 @@ pub const DEPRECATED_PARAMS: &[DeprecatedParam] = &[
     rename("snapshot.branch", "branch", "name"),
     rename("job.list", "status", "state"),
     rename("pool.prewarm", "preview_mode", "mode"),
+    convert("pool.prewarm", "timeout_s", "background", Convert::Ignored),
+    rename("pool.scale", "pool_size", "size"),
     rename("compositor.configure", "use_compositing", "enabled"),
     rename("compositor.configure", "use_nodes", "create"),
     rename(
@@ -73,24 +113,89 @@ pub const DEPRECATED_PARAMS: &[DeprecatedParam] = &[
     DeprecatedParam {
         command: "mesh.bmesh_ops",
         items_of: Some("ops"),
+        in_object: None,
         old: "type",
         canonical: "op",
         convert: Convert::Rename,
     },
-    DeprecatedParam {
-        command: "job.wait",
-        items_of: None,
-        old: "timeout_ms",
-        canonical: "timeout_s",
-        convert: Convert::Scale(0.001),
-    },
-    DeprecatedParam {
-        command: "anim.keyframe",
-        items_of: None,
-        old: "stepped_on_2s",
-        canonical: "frame_step",
-        convert: Convert::IfTrue(2),
-    },
+    convert(
+        "job.wait",
+        "timeout_s",
+        "timeout_ms",
+        Convert::Scale(1000.0),
+    ),
+    convert(
+        "anim.keyframe",
+        "stepped_on_2s",
+        "frame_step",
+        Convert::IfTrue(2),
+    ),
+];
+
+/// A result key that was renamed so each concept has one name. Results carry only the
+/// canonical key (nothing rewrites them); the table exists so specs and docs can be checked
+/// for the old name.
+#[derive(Clone, Copy, Debug)]
+pub struct RenamedResultKey {
+    /// Commands whose results used the old key ("*" for every command).
+    pub commands: &'static [&'static str],
+    /// The old key, dotted below the result root for nested rows (e.g. "chunks[].ms").
+    pub old: &'static str,
+    pub canonical: &'static str,
+}
+
+const RENDER_IMAGES: &[&str] = &["render.preview", "render.frame", "render.contact_sheet"];
+const JOB_RECORDS: &[&str] = &["job.status", "job.wait"];
+const PYTHON: &[&str] = &["python.exec", "python.run_file"];
+
+const fn renamed(
+    commands: &'static [&'static str],
+    old: &'static str,
+    canonical: &'static str,
+) -> RenamedResultKey {
+    RenamedResultKey {
+        commands,
+        old,
+        canonical,
+    }
+}
+
+pub const RENAMED_RESULT_KEYS: &[RenamedResultKey] = &[
+    // Wall time of a whole call (or row) is elapsed_ms; named phases keep <phase>_ms.
+    renamed(RENDER_IMAGES, "total_ms", "elapsed_ms"),
+    renamed(&["render.sequence"], "total_ms", "elapsed_ms"),
+    renamed(&["render.sequence"], "chunks[].ms", "chunks[].elapsed_ms"),
+    renamed(&["bake.physics"], "total_ms", "elapsed_ms"),
+    renamed(&["bake.physics"], "baked[].ms", "baked[].elapsed_ms"),
+    renamed(&["pool.prewarm"], "total_ms", "elapsed_ms"),
+    renamed(
+        &["pool.prewarm"],
+        "workers[].total_ms",
+        "workers[].elapsed_ms",
+    ),
+    renamed(&["snapshot.save"], "ms", "elapsed_ms"),
+    renamed(&["snapshot.restore"], "restore_ms", "elapsed_ms"),
+    renamed(&["ops.call"], "ms", "elapsed_ms"),
+    renamed(PYTHON, "exec_ms", "elapsed_ms"),
+    renamed(PYTHON, "health.ms", "health.elapsed_ms"),
+    renamed(JOB_RECORDS, "duration_ms", "elapsed_ms"),
+    renamed(&["job.list"], "jobs[].duration_ms", "jobs[].elapsed_ms"),
+    renamed(&["pool.status", "pool.scale"], "pool_size", "size"),
+    // Earlier renames (one name per concept).
+    renamed(RENDER_IMAGES, "thumbnail_base64", "inline_thumbnail"),
+    renamed(&["render.sequence"], "frame_files", "frames"),
+    renamed(&["render.sequence"], "frame_stats", "frames"),
+    renamed(&["asset.import"], "imported_objects", "objects"),
+    renamed(&["asset.import"], "imported_count", "objects"),
+    renamed(&["asset.export"], "exported_objects", "objects"),
+    renamed(&["asset.export"], "objects_exported", "objects"),
+    renamed(
+        &["anim.keyframe", "bake.physics"],
+        "frame_range",
+        "frame_start",
+    ),
+    renamed(&["material.create"], "assigned_to", "objects"),
+    renamed(&["compositor.configure"], "use_compositing", "enabled"),
 ];
 
 /// The deprecated names of `command`.
@@ -103,7 +208,17 @@ pub fn for_command(command: &str) -> impl Iterator<Item = &'static DeprecatedPar
 
 /// The top-level deprecated entry `old` of `command`, if any.
 pub fn lookup(command: &str, old: &str) -> Option<&'static DeprecatedParam> {
-    for_command(command).find(|entry| entry.items_of.is_none() && entry.old == old)
+    for_command(command)
+        .find(|entry| entry.items_of.is_none() && entry.in_object.is_none() && entry.old == old)
+}
+
+/// The deprecated entry for key `old` inside object parameter `object` of `command`.
+pub fn lookup_in_object(
+    command: &str,
+    object: &str,
+    old: &str,
+) -> Option<&'static DeprecatedParam> {
+    for_command(command).find(|entry| entry.in_object == Some(object) && entry.old == old)
 }
 
 /// The schema the old key's value takes when it differs from the canonical key's.
@@ -111,7 +226,7 @@ pub fn old_value_schema(entry: &DeprecatedParam) -> Option<&'static Value> {
     static BOOLEAN: std::sync::OnceLock<Value> = std::sync::OnceLock::new();
     static NUMBER: std::sync::OnceLock<Value> = std::sync::OnceLock::new();
     match entry.convert {
-        Convert::Rename => None,
+        Convert::Rename | Convert::Ignored => None,
         Convert::IfTrue(_) => Some(BOOLEAN.get_or_init(|| json!({"type": "boolean"}))),
         Convert::Scale(_) => Some(NUMBER.get_or_init(|| json!({"type": "number"}))),
     }
@@ -119,12 +234,19 @@ pub fn old_value_schema(entry: &DeprecatedParam) -> Option<&'static Value> {
 
 impl DeprecatedParam {
     fn warning(&self) -> String {
-        let old = match self.items_of {
-            Some(list) => format!("{list}[].{}", self.old),
-            None => self.old.to_string(),
+        let old = match (self.items_of, self.in_object) {
+            (Some(list), _) => format!("{list}[].{}", self.old),
+            (None, Some(object)) => format!("{object}.{}", self.old),
+            (None, None) => self.old.to_string(),
         };
+        if self.convert == Convert::Ignored {
+            return format!(
+                "'{old}' is deprecated and was ignored; pass '{}' instead.",
+                self.canonical
+            );
+        }
         let note = match self.convert {
-            Convert::Rename => String::new(),
+            Convert::Rename | Convert::Ignored => String::new(),
             Convert::IfTrue(value) => {
                 format!(" ({}: true = {}: {value})", self.old, self.canonical)
             }
@@ -140,21 +262,52 @@ impl DeprecatedParam {
         let Some(value) = object.remove(self.old) else {
             return Ok(None);
         };
-        if object.contains_key(self.canonical) {
+        self.insert(object, value)
+    }
+
+    /// Move the old key out of the `in_object` object to the top-level canonical key.
+    fn apply_in_object(
+        &self,
+        container: &str,
+        object: &mut Map<String, Value>,
+    ) -> Result<Option<String>, String> {
+        let Some(Value::Object(inner)) = object.get_mut(container) else {
+            return Ok(None);
+        };
+        let Some(value) = inner.remove(self.old) else {
+            return Ok(None);
+        };
+        if inner.is_empty() {
+            object.remove(container);
+        }
+        self.insert(object, value)
+    }
+
+    fn insert(
+        &self,
+        object: &mut Map<String, Value>,
+        value: Value,
+    ) -> Result<Option<String>, String> {
+        if self.convert != Convert::Ignored && object.contains_key(self.canonical) {
+            let old = match self.in_object {
+                Some(container) => format!("{container}.{}", self.old),
+                None => self.old.to_string(),
+            };
             return Err(format!(
-                "'{}' is a deprecated name for '{}'; pass only '{}'",
-                self.old, self.canonical, self.canonical
+                "'{old}' is a deprecated name for '{}'; pass only '{}'",
+                self.canonical, self.canonical
             ));
         }
         let converted = match self.convert {
             Convert::Rename => Some(value),
+            Convert::Ignored => None,
             Convert::IfTrue(number) => match value {
                 Value::Bool(true) => Some(json!(number)),
                 Value::Bool(false) => None,
                 other => Some(other),
             },
             Convert::Scale(factor) => match value.as_f64() {
-                Some(number) => Some(json!(number * factor)),
+                Some(number) => Some(json!((number * factor).round() as i64)),
                 None => Some(value),
             },
         };
@@ -173,6 +326,10 @@ pub fn canonicalize(command: &str, params: &mut Value) -> Result<Vec<String>, St
         return Ok(warnings);
     };
     for entry in for_command(command) {
+        if let Some(container) = entry.in_object {
+            warnings.extend(entry.apply_in_object(container, object)?);
+            continue;
+        }
         let Some(list) = entry.items_of else {
             warnings.extend(entry.apply(object)?);
             continue;
@@ -234,6 +391,53 @@ mod tests {
                 .is_empty()
         );
         assert_eq!(params, json!({"objects": ["A"]}));
+    }
+
+    #[test]
+    fn job_object_moves_to_top_level_keys() {
+        let mut params = json!({"x": 1, "job": {"name": "shot03", "priority": 10}});
+        let warnings = canonicalize("render.frame", &mut params).unwrap();
+        assert_eq!(
+            params,
+            json!({"x": 1, "job_name": "shot03", "priority": 10})
+        );
+        assert_eq!(
+            warnings,
+            vec![
+                "'job.priority' is deprecated; pass 'priority' instead.".to_string(),
+                "'job.name' is deprecated; pass 'job_name' instead.".to_string(),
+            ]
+        );
+        // Unknown fields stay under job, which the schema then rejects.
+        let mut params = json!({"job": {"background": true, "when": "now"}});
+        canonicalize("render.frame", &mut params).unwrap();
+        assert_eq!(params, json!({"job": {"when": "now"}, "background": true}));
+        let mut both = json!({"job": {"name": "a"}, "job_name": "b"});
+        let error = canonicalize("render.frame", &mut both).unwrap_err();
+        assert!(error.contains("'job.name'"), "{error}");
+        // job.* commands take no job options.
+        let mut params = json!({"job": {"name": "a"}});
+        assert!(canonicalize("job.list", &mut params).unwrap().is_empty());
+    }
+
+    #[test]
+    fn unit_and_ignored_conversions() {
+        let mut params = json!({"job_id": "j", "timeout_s": 0.25});
+        let warnings = canonicalize("job.wait", &mut params).unwrap();
+        assert_eq!(params, json!({"job_id": "j", "timeout_ms": 250}));
+        assert!(
+            warnings[0].contains("timeout_ms = timeout_s x 1000"),
+            "{warnings:?}"
+        );
+        let mut params = json!({"timeout_s": 30, "background": true});
+        let warnings = canonicalize("pool.prewarm", &mut params).unwrap();
+        assert_eq!(params, json!({"background": true}));
+        assert_eq!(
+            warnings,
+            vec![
+                "'timeout_s' is deprecated and was ignored; pass 'background' instead.".to_string()
+            ]
+        );
     }
 
     #[test]

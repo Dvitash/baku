@@ -19,7 +19,7 @@
 //! * **Auth**: when `--token` (or `BLENDER_AGENT_TOKEN`) is set, every request must carry
 //!   the same `token`; otherwise it gets `AUTH_ERROR`.
 //! * **Background jobs**: any command's params may add
-//!   `{"background": true, "priority": "high"|int, "job": {"name": "..."}}`.
+//!   `{"background": true, "priority": "high"|int, "job_name": "..."}`.
 //!   The daemon strips those keys, answers `{"job_id": ..., "state": "queued"}`
 //!   immediately, and runs the command later on the actor.
 //! * **Progress streaming** (RS-16 CLI, RS-17 MCP): `job.wait` with

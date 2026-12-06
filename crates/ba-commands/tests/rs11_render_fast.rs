@@ -227,11 +227,11 @@ fn rs11_gpu_render_suite() {
 
     eprintln!(
         "RS11_BENCH contact_sheet_6x320x180 total_ms={} frame_ms={} compose_ms={}",
-        sheet["total_ms"], sheet["frame_ms"], sheet["compose_ms"]
+        sheet["elapsed_ms"], sheet["frame_ms"], sheet["compose_ms"]
     );
     eprintln!(
         "RS11_BENCH sequence_4x160x90 total_ms={} chunk_ms={}",
-        seq["total_ms"], seq["chunks"][0]["ms"]
+        seq["elapsed_ms"], seq["chunks"][0]["elapsed_ms"]
     );
 
     // Cycles OptiX (tiny) proves GPU device switching end-to-end.

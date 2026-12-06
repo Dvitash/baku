@@ -361,7 +361,7 @@ fn cli_and_mcp_submit_background_jobs() {
     assert_eq!(code, 0, "{flagged}");
     assert_eq!(flagged["priority_label"], "high", "{flagged}");
 
-    let wait = json!({"job_id": job_id, "timeout_s": 60}).to_string();
+    let wait = json!({"job_id": job_id, "timeout_ms": 60000}).to_string();
     let (code, done) = ba_json(&ba_bin, &daemon, &["job.wait", "--json", &wait]);
     assert_eq!(code, 0, "{done}");
     assert_eq!(done["state"], "succeeded", "{done}");
@@ -423,7 +423,7 @@ fn cli_and_mcp_submit_background_jobs() {
             json!({"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {"protocolVersion": "2025-06-18", "capabilities": {}, "clientInfo": {"name": "cli-jobs", "version": "0"}}}),
             json!({"jsonrpc": "2.0", "method": "notifications/initialized"}),
             json!({"jsonrpc": "2.0", "id": 2, "method": "tools/list"}),
-            json!({"jsonrpc": "2.0", "id": 3, "method": "tools/call", "params": {"name": "scene_inspect", "arguments": {"background": true, "job": {"name": "mcp-bg"}}}}),
+            json!({"jsonrpc": "2.0", "id": 3, "method": "tools/call", "params": {"name": "scene_inspect", "arguments": {"background": true, "job_name": "mcp-bg"}}}),
         ] {
             writeln!(stdin, "{message}").expect("write mcp");
         }
@@ -458,7 +458,7 @@ fn cli_and_mcp_submit_background_jobs() {
     assert_ne!(call["result"]["isError"], true, "{call}");
     let text = call["result"]["content"][0]["text"].as_str().expect("text");
     let queued: Value = serde_json::from_str(text).expect("tool result json");
-    let wait = json!({"job_id": queued["job_id"], "timeout_s": 60}).to_string();
+    let wait = json!({"job_id": queued["job_id"], "timeout_ms": 60000}).to_string();
     let (code, done) = ba_json(&ba_bin, &daemon, &["job.wait", "--json", &wait]);
     assert_eq!(code, 0, "{done}");
     assert_eq!(done["state"], "succeeded", "{done}");

@@ -29,8 +29,8 @@ use std::sync::mpsc::Receiver;
 use std::sync::{Arc, Mutex, RwLock};
 use std::time::Duration;
 
-/// Default `job.wait` timeout when the caller does not pass one: 600 s, the
-/// spec's `timeout_s` default.
+/// Default `job.wait` timeout when the caller does not pass one: the spec's
+/// `timeout_ms` default (600 s).
 pub const DEFAULT_WAIT_MS: u64 = 600_000;
 /// Hard cap on `job.wait`, matching the spec's `timeout_ms` maximum (24 h), so a
 /// request can never pin a socket forever.
@@ -163,19 +163,15 @@ pub fn job_id_param(params: &Value) -> Result<String, CommandError> {
     Ok(id.to_string())
 }
 
-/// `job.wait` timeout, clamped to the spec's 0..=86400 s range.
-///
-/// `timeout_s` is the canonical field (a number, so sub-second waits such as
-/// `0.2` work) and takes precedence; `timeout_ms` is its documented alias. A
-/// timeout of zero returns immediately (a non-blocking poll).
+/// `job.wait` timeout from `timeout_ms`, clamped to the spec's 0..=86400000 ms range.
+/// A timeout of zero returns immediately (a non-blocking poll).
 pub fn wait_timeout_from_params(params: &Value, default_ms: u64) -> Duration {
-    let from_secs = params
-        .get("timeout_s")
+    let ms = params
+        .get("timeout_ms")
         .and_then(Value::as_f64)
-        .filter(|secs| secs.is_finite());
-    let ms = from_secs.map_or(default_ms as f64, |secs| secs * 1000.0);
-    let ms = ms.clamp(0.0, MAX_WAIT_MS as f64).round() as u64;
-    Duration::from_millis(ms)
+        .filter(|ms| ms.is_finite())
+        .unwrap_or(default_ms as f64);
+    Duration::from_millis(ms.clamp(0.0, MAX_WAIT_MS as f64).round() as u64)
 }
 
 fn no_backend_error(job_id: &str) -> CommandError {
@@ -284,10 +280,11 @@ pub struct JobOptions {
 
 /// Split job-control keys out of a command's params.
 ///
-/// Recognised forms (all optional):
+/// Recognised keys (all optional; the old nested `job` object is rewritten to them by
+/// ba_spec::deprecated at the daemon's request entry):
 ///
 /// ```json
-/// {"background": true, "priority": "high", "job": {"name": "shot03", "priority": 10}}
+/// {"background": true, "priority": "high", "job_name": "shot03"}
 /// ```
 ///
 /// The returned params never contain the control keys (also for synchronous
@@ -296,22 +293,13 @@ pub fn extract_job_options(params: &Value) -> (JobOptions, Value) {
     let Some(obj) = params.as_object() else {
         return (JobOptions::default(), params.clone());
     };
-    let job_obj = obj.get("job").and_then(|v| v.as_object());
     let background = obj
         .get("background")
         .and_then(|v| v.as_bool())
-        .unwrap_or(false)
-        || job_obj
-            .and_then(|j| j.get("background"))
-            .and_then(|v| v.as_bool())
-            .unwrap_or(false);
-    let priority = job_obj
-        .and_then(|j| j.get("priority"))
-        .or_else(|| obj.get("priority"))
-        .cloned();
-    let name = job_obj
-        .and_then(|j| j.get("name"))
-        .or_else(|| obj.get("job_name"))
+        .unwrap_or(false);
+    let priority = obj.get("priority").cloned();
+    let name = obj
+        .get("job_name")
         .and_then(|v| v.as_str())
         .map(str::to_string);
 
@@ -612,7 +600,7 @@ mod tests {
             "frames": [1, 4],
             "background": true,
             "priority": "high",
-            "job": {"name": "shot03"}
+            "job_name": "shot03"
         }));
         assert!(opts.background);
         assert_eq!(opts.priority, Some(json!("high")));
@@ -626,10 +614,6 @@ mod tests {
         let (opts, cleaned) = extract_job_options(&json!({"background": false, "x": 1}));
         assert!(!opts.background);
         assert_eq!(cleaned, json!({"x": 1}));
-
-        let (opts, _) = extract_job_options(&json!({"job": {"background": true, "priority": 1}}));
-        assert!(opts.background);
-        assert_eq!(opts.priority, Some(json!(1)));
     }
 
     #[test]
@@ -719,7 +703,7 @@ mod tests {
         assert_eq!(normalize_state("Done"), "succeeded");
         assert!(is_terminal_state("cancelled"));
         assert!(!is_terminal_state("queued"));
-        let d = wait_timeout_from_params(&json!({"timeout_s": 999_999_999}), 10);
+        let d = wait_timeout_from_params(&json!({"timeout_ms": 999_999_999_999u64}), 10);
         assert_eq!(d, Duration::from_millis(MAX_WAIT_MS));
         assert_eq!(
             wait_timeout_from_params(&json!({}), 10),
@@ -736,37 +720,37 @@ mod tests {
     }
 
     #[test]
-    fn wait_timeout_honours_timeout_s() {
+    fn wait_timeout_honours_timeout_ms() {
         // Documented default is 600 s, not the old 60 s.
         assert_eq!(DEFAULT_WAIT_MS, 600_000);
         assert_eq!(
             wait_timeout_from_params(&json!({}), DEFAULT_WAIT_MS),
             Duration::from_secs(600)
         );
-        // timeout_s is seconds, floats included, and zero means "poll now".
+        // timeout_ms is milliseconds, and zero means "poll now".
         assert_eq!(
-            wait_timeout_from_params(&json!({"timeout_s": 120}), DEFAULT_WAIT_MS),
+            wait_timeout_from_params(&json!({"timeout_ms": 120_000}), DEFAULT_WAIT_MS),
             Duration::from_secs(120)
         );
         assert_eq!(
-            wait_timeout_from_params(&json!({"timeout_s": 0.2}), DEFAULT_WAIT_MS),
+            wait_timeout_from_params(&json!({"timeout_ms": 200}), DEFAULT_WAIT_MS),
             Duration::from_millis(200)
         );
         assert_eq!(
-            wait_timeout_from_params(&json!({"timeout_s": 0}), DEFAULT_WAIT_MS),
+            wait_timeout_from_params(&json!({"timeout_ms": 0}), DEFAULT_WAIT_MS),
             Duration::ZERO
         );
-        // Values are clamped to the spec range (0..=86400 s).
+        // Values are clamped to the spec range (0..=86400000 ms).
         assert_eq!(
-            wait_timeout_from_params(&json!({"timeout_s": 90_000}), DEFAULT_WAIT_MS),
+            wait_timeout_from_params(&json!({"timeout_ms": 90_000_000}), DEFAULT_WAIT_MS),
             Duration::from_millis(MAX_WAIT_MS)
         );
         assert_eq!(
-            wait_timeout_from_params(&json!({"timeout_s": -5}), DEFAULT_WAIT_MS),
+            wait_timeout_from_params(&json!({"timeout_ms": -5}), DEFAULT_WAIT_MS),
             Duration::ZERO
         );
         assert_eq!(
-            wait_timeout_from_params(&json!({"timeout_s": "soon"}), 10),
+            wait_timeout_from_params(&json!({"timeout_ms": "soon"}), 10),
             Duration::from_millis(10)
         );
     }

@@ -51,7 +51,7 @@ fn still_result_schema(has_preview_mode: bool, thumbnail: bool, extra: Value) ->
     );
     props.insert("first_render_in_session".into(), first_render_schema());
     props.insert(
-        "total_ms".into(),
+        "elapsed_ms".into(),
         json!({"type": "number", "description": "Wall time of the whole call in milliseconds."}),
     );
     props.insert("stats".into(), stats_schema());
@@ -474,7 +474,7 @@ pub fn specs() -> Vec<CommandSpec> {
                     "warmup_ms": {"type": ["number", "null"], "description": "first_frame_ms - steady_frame_ms (>= 0): the one-off warm-up the first tile paid, mostly shader compilation on a cold daemon. An estimate, not a direct compile-time measurement."},
                     "warmup_render_ms": {"type": ["number", "null"], "description": "Wall time of the throwaway warm-up frame when warmup=true, else null."},
                     "first_render_in_session": {"type": "boolean", "description": "True when this was the first render with this engine in this daemon process (and warmup was off), so the first tile includes one-off shader compilation."},
-                    "total_ms": {"type": "number"},
+                    "elapsed_ms": {"type": "number", "description": "Wall time of the whole call in milliseconds."},
                     "bytes": {"type": "integer"},
                     "inline_thumbnail": inline_thumbnail_result(),
                     "shots": {
@@ -485,7 +485,7 @@ pub fn specs() -> Vec<CommandSpec> {
                     "cache": shot_cache_schema(),
                     "warnings": render_warnings_schema()
                 },
-                "required": ["path", "width", "height", "cols", "rows", "frames", "preview_mode", "frame_ms", "total_ms", "bytes"],
+                "required": ["path", "width", "height", "cols", "rows", "frames", "preview_mode", "frame_ms", "elapsed_ms", "bytes"],
                 "additionalProperties": false
             }),
             examples: vec![
@@ -592,12 +592,12 @@ pub fn specs() -> Vec<CommandSpec> {
                             "properties": {
                                 "frame_start": {"type": "integer"},
                                 "frame_end": {"type": "integer"},
-                                "ms": {"type": "number"},
+                                "elapsed_ms": {"type": "number", "description": "Wall time of the chunk in milliseconds."},
                                 "frame_count": {"type": "integer"},
                                 "first_frame_ms": {"type": ["number", "null"], "description": "First frame of the chunk including its render setup / shader compilation."},
                                 "worker": {"type": "integer", "description": "Worker index that rendered the chunk, when workers>1."}
                             },
-                            "required": ["frame_start", "frame_end", "ms"],
+                            "required": ["frame_start", "frame_end", "elapsed_ms"],
                             "additionalProperties": false
                         }
                     },
@@ -605,7 +605,7 @@ pub fn specs() -> Vec<CommandSpec> {
                     "steady_frame_ms": {"type": ["number", "null"], "description": "Mean wall time of the frames that were not first in their chunk; null when every chunk has one frame."},
                     "warmup_ms": {"type": ["number", "null"], "description": "first_frame_ms - steady_frame_ms (>= 0): the one-off warm-up the first frame paid, mostly shader compilation on a cold daemon. An estimate, not a direct compile-time measurement."},
                     "first_render_in_session": {"type": "boolean", "description": "True when this was the first render with this engine in this daemon process."},
-                    "total_ms": {"type": "number"},
+                    "elapsed_ms": {"type": "number", "description": "Wall time of the whole call in milliseconds."},
                     "video_path": {"type": ["string", "null"]},
                     "workers": {"type": "integer", "minimum": 1, "description": "Daemons that rendered the frames (1 = this session daemon)."},
                     "engine": {"type": "string", "description": "Render engine the frames used."},
@@ -619,7 +619,7 @@ pub fn specs() -> Vec<CommandSpec> {
                     },
                     "warnings": render_warnings_schema()
                 },
-                "required": ["out_dir", "frames_rendered", "frames", "chunks", "total_ms", "video_path", "workers", "engine", "samples", "resolution", "device"],
+                "required": ["out_dir", "frames_rendered", "frames", "chunks", "elapsed_ms", "video_path", "workers", "engine", "samples", "resolution", "device"],
                 "additionalProperties": false
             }),
             examples: vec![

@@ -91,7 +91,7 @@ impl Globals {
 
     /// Socket timeout for one request.
     ///
-    /// `job.wait` legitimately blocks for its own `timeout_s` (default 600 s,
+    /// `job.wait` legitimately blocks for its own `timeout_ms` (default 600 s,
     /// maximum 24 h) and only then replies with `timed_out: true`, so the
     /// client must outlast that deadline instead of cutting the call short at
     /// the generic request timeout. The extra grace covers the reply round trip.
@@ -100,13 +100,13 @@ impl Globals {
         if command != "job.wait" {
             return base;
         }
-        // Mirrors ba-commands' wait_timeout_from_params: timeout_s (seconds,
-        // float) wins over the timeout_ms alias; default is 600 s.
+        // Mirrors ba-commands' wait_timeout_from_params (default 600 s); params go out
+        // unchanged, so a deprecated timeout_s is converted here as the daemon will.
+        let mut params = params.clone();
+        let _ = ba_spec::deprecated::canonicalize(command, &mut params);
         let wait_ms = params
-            .get("timeout_s")
+            .get("timeout_ms")
             .and_then(serde_json::Value::as_f64)
-            .map(|secs| secs * 1000.0)
-            .or_else(|| params.get("timeout_ms").and_then(serde_json::Value::as_f64))
             .unwrap_or(DEFAULT_TIMEOUT_MS as f64)
             .clamp(0.0, 86_400_000.0) as u64;
         base.max(Duration::from_millis(wait_ms) + Duration::from_secs(5))
@@ -797,6 +797,11 @@ mod tests {
         );
         // A wait longer than the request timeout gets its own deadline + grace.
         assert_eq!(
+            globals.timeout_for("job.wait", &serde_json::json!({"timeout_ms": 1_200_000})),
+            Duration::from_secs(1205)
+        );
+        // The deprecated seconds name counts the same.
+        assert_eq!(
             globals.timeout_for("job.wait", &serde_json::json!({"timeout_s": 1200})),
             Duration::from_secs(1205)
         );
@@ -811,7 +816,7 @@ mod tests {
         );
         // Shorter waits never shrink the user's request timeout.
         assert_eq!(
-            globals.timeout_for("job.wait", &serde_json::json!({"timeout_s": 0})),
+            globals.timeout_for("job.wait", &serde_json::json!({"timeout_ms": 0})),
             globals.timeout()
         );
     }

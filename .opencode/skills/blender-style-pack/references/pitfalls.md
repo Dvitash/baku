@@ -35,7 +35,7 @@ Each was hit while building or using a pack in Blender 5.3. Tags as in the base 
 ## Time
 
 - **fps assumptions.** Packs ran at 24 fps (on 1s or 3s) and 30 fps (on 1s or 2s). The kit's character package reads fps from the scene (`fps / fps_base`) and scales frame-count parameters (walk/run/jump counts are frames at 24 fps; procedural, face and overlap counts at 30). A helper that hard-codes 24 or 30 is off by 25 % in the other rate. Set `scene.render.fps` in `setup()` before building motion, and convert `f30 = round(f24 x 1.25)`. `fps_base` is a float32 (one of the API surprises in the build analysis): compute fps as `fps / fps_base` and compare with a tolerance. [lab]
-- **Stepping and cuts.** On 2s, holds start on odd frames; on 3s, on 1, 4, 7. A cut on an in-between frame shows a half-held pose for one drawing; a render with `step` that does not match the stepping renders duplicates or misses drawings. [lab]
+- **Stepping and cuts.** On 2s, holds start on odd frames; on 3s, on 1, 4, 7. A cut on an in-between frame shows a half-held pose for one drawing; a render with `frame_step` that does not match the stepping renders duplicates or misses drawings. [lab]
 - **Hop and spring settle keys overlap the next action** when actions are closer than the settle (about a quarter second for springs): a figure snapped to the floor mid-air. Space actions or key raw. [lab]
 
 ## Placement

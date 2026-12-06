@@ -37,9 +37,9 @@ fn baked_item_schema() -> Value {
             "frame_start": {"type": "integer"},
             "frame_end": {"type": "integer"},
             "frame_count": {"type": "integer", "description": "Cached frames: (frame_end - frame_start) / frame_step + 1 for point caches; FLUID and GEONODES simulations cache every frame of the range (frame_step does not apply)."},
-            "ms": {"type": "number", "description": "Bake wall time for this object/cache in milliseconds."}
+            "elapsed_ms": {"type": "number", "description": "Bake wall time for this object/cache in milliseconds."}
         },
-        "required": ["object", "kind", "frame_start", "frame_end", "frame_count", "ms"],
+        "required": ["object", "kind", "frame_start", "frame_end", "frame_count", "elapsed_ms"],
         "additionalProperties": false
     })
 }
@@ -98,11 +98,11 @@ pub fn specs() -> Vec<CommandSpec> {
                     "frame_end": {"type": "integer", "description": "Last frame of the requested range (inclusive)."},
                     "frame_step": {"type": "integer", "minimum": 1, "description": "Cache sampling step that was used."},
                     "total_frames": {"type": "integer", "minimum": 0, "description": "Sum of frame_count over baked rows."},
-                    "total_ms": {"type": "number", "minimum": 0},
+                    "elapsed_ms": {"type": "number", "minimum": 0},
                     "types": {"type": "array", "items": {"type": "string"}, "description": "Simulation families the kind selected (lowercase internal names)."},
                     "requested_objects": {"type": "array", "items": {"type": "string"}, "description": "Object filter from the request; empty means every object."}
                 },
-                "required": ["count", "baked", "skipped", "errors", "frame_start", "frame_end", "frame_step", "total_frames", "total_ms", "types", "requested_objects"],
+                "required": ["count", "baked", "skipped", "errors", "frame_start", "frame_end", "frame_step", "total_frames", "elapsed_ms", "types", "requested_objects"],
                 "additionalProperties": false
             }),
             examples: vec![

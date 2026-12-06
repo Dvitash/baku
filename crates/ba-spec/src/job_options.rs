@@ -10,7 +10,9 @@ use crate::schema::CommandSpec;
 use serde_json::{Map, Value, json};
 
 /// Top-level keys the daemon removes from a command's params before dispatch.
-pub const JOB_OPTION_KEYS: [&str; 4] = ["background", "priority", "job", "job_name"];
+/// (The old nested `job: {background, priority, name}` object is rewritten to these by
+/// crate::deprecated before anything reads the params.)
+pub const JOB_OPTION_KEYS: [&str; 3] = ["background", "priority", "job_name"];
 
 /// Priority labels and their queue rank (higher runs first).
 pub const PRIORITY_LABELS: [(&str, i32); 11] = [
@@ -82,19 +84,6 @@ pub fn properties() -> Map<String, Value> {
         "job_name".into(),
         json!({"type": "string", "description": "Job name shown by job.list and job.status. Background only."}),
     );
-    props.insert(
-        "job".into(),
-        json!({
-            "type": "object",
-            "description": "Job options as one object; its fields take precedence over the top-level keys.",
-            "properties": {
-                "background": {"type": "boolean", "description": "Same as background."},
-                "priority": priority_schema("Same as priority."),
-                "name": {"type": "string", "description": "Same as job_name."}
-            },
-            "additionalProperties": false
-        }),
-    );
     props
 }
 
@@ -156,7 +145,6 @@ mod tests {
             json!({"background": true, "priority": "high", "job_name": "shot03"}),
             json!({"background": true, "priority": -120}),
             json!({"background": true, "priority": null}),
-            json!({"job": {"background": true, "priority": 10, "name": "a"}}),
             json!({"background": false}),
         ] {
             assert_eq!(
@@ -175,9 +163,7 @@ mod tests {
             (json!({"priority": 1.5}), "params.priority"),
             (json!({"priority": [1]}), "params.priority"),
             (json!({"job_name": 3}), "params.job_name"),
-            (json!({"job": true}), "params.job"),
-            (json!({"job": {"name": 1}}), "params.job.name"),
-            (json!({"job": {"when": "now"}}), "params.job.when"),
+            (json!({"job": {"when": "now"}}), "params.job"),
         ] {
             let errs = validate_params(&params, &schema());
             assert!(

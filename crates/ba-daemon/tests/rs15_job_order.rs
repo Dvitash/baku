@@ -201,7 +201,7 @@ fn queued_write_is_visible(socket: &Path, trial: u32) -> bool {
     );
     busy.join().expect("busy client");
     let done = ok(
-        b.call("job.wait", json!({"job_id": job_id, "timeout_s": 10})),
+        b.call("job.wait", json!({"job_id": job_id, "timeout_ms": 10000})),
         "job.wait",
     );
     assert_eq!(done["state"], "succeeded", "{}", done);
@@ -257,12 +257,12 @@ fn client_scenario(socket: &Path) {
     let cancelled = timed(&mut client, "job.cancel", json!({"job_id": long}));
     assert_eq!(cancelled["cancelled"], true, "{}", cancelled);
     let long_done = ok(
-        client.call("job.wait", json!({"job_id": long, "timeout_s": 10})),
+        client.call("job.wait", json!({"job_id": long, "timeout_ms": 10000})),
         "job.wait long",
     );
     assert_eq!(long_done["state"], "cancelled", "{}", long_done);
     let queued_done = ok(
-        client.call("job.wait", json!({"job_id": queued, "timeout_s": 10})),
+        client.call("job.wait", json!({"job_id": queued, "timeout_ms": 10000})),
         "job.wait queued",
     );
     assert_eq!(queued_done["state"], "succeeded", "{}", queued_done);

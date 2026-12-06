@@ -293,6 +293,12 @@ fn branches(schema: &Value) -> impl Iterator<Item = &Value> {
 /// The slot of a deprecated parameter name: the canonical key's, or the old value's own type
 /// when the old name converts its value (see [`ba_spec::deprecated`]).
 fn deprecated_slot<'a>(spec: &'a CommandSpec, path: &[String]) -> Option<Slot<'a>> {
+    // An old field of an object parameter (--job.name): the top-level canonical key's slot.
+    if let [object, old] = path
+        && let Some(entry) = ba_spec::deprecated::lookup_in_object(&spec.name, object, old)
+    {
+        return resolve_slot(&spec.params_schema, &[entry.canonical.to_string()]);
+    }
     let entry = ba_spec::deprecated::lookup(&spec.name, path.first()?)?;
     if let Some(schema) = ba_spec::deprecated::old_value_schema(entry) {
         return (path.len() == 1).then_some(Slot::Known(schema));
@@ -828,6 +834,19 @@ mod tests {
             "{}",
             wrong_type.message
         );
+        // Old fields of the job object take their top-level key's type and go out as given.
+        let spec = ba_spec::SpecRegistry::find_command("render.frame").unwrap();
+        let params = coerce_params(
+            &spec,
+            &tokens(&["--job.name", "shot", "--job.background", "true"]),
+        )
+        .unwrap();
+        assert_eq!(params, json!({"job": {"name": "shot", "background": true}}));
+        // Seconds for job.wait are converted for validation only.
+        let spec = ba_spec::SpecRegistry::find_command("job.wait").unwrap();
+        let params =
+            coerce_params(&spec, &tokens(&["--job_id", "j", "--timeout_s", "1.5"])).unwrap();
+        assert_eq!(params, json!({"job_id": "j", "timeout_s": 1.5}));
     }
 
     fn tokens(list: &[&str]) -> Vec<String> {

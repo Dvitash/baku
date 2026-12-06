@@ -166,7 +166,7 @@ impl Actor {
         Ok(json!({
             "steps": total,
             "step_ms": step_ms,
-            "total_ms": round3(started.elapsed().as_secs_f64() * 1000.0),
+            "elapsed_ms": round3(started.elapsed().as_secs_f64() * 1000.0),
             "gpu": false,
         }))
     }

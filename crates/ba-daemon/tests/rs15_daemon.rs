@@ -316,7 +316,7 @@ fn client_scenario(socket: &Path, config_path: &Path) {
     assert_eq!(pool["gpu"], false, "daemon must honour gpu = false");
     assert_eq!(pool["worker_index"], 1);
     assert_eq!(pool["role"], "worker");
-    assert_eq!(pool["pool_size"], 0);
+    assert_eq!(pool["size"], 0);
     assert_eq!(pool["prewarmed"], false);
 
     // This daemon is pool slot 1: workers run no pools of their own (pool_workers.rs
@@ -350,7 +350,7 @@ fn client_scenario(socket: &Path, config_path: &Path) {
                 "step_ms": 40,
                 "background": true,
                 "priority": "high",
-                "job": { "name": "progress-smoke" }
+                "job_name": "progress-smoke"
             }),
         ),
         "submit selftest",

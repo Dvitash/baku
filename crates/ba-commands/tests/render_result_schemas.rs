@@ -61,7 +61,7 @@ fn render_frame_results_match_their_result_schema() {
                 "render.frame {format} thumbnail={thumbnail} does not match its schema: {errors:?}\n{result}"
             );
             assert_eq!(result["file_format"], format);
-            assert!(result["total_ms"].as_f64().is_some(), "{result}");
+            assert!(result["elapsed_ms"].as_f64().is_some(), "{result}");
             assert_eq!(
                 result["inline_thumbnail"].is_object(),
                 thumbnail,

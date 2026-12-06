@@ -109,7 +109,7 @@ fn python_results_carry_health_and_scene_validate_agrees() {
         base_objects + 5,
         "{health}"
     );
-    assert!(health["ms"].as_f64().unwrap() >= 0.0);
+    assert!(health["elapsed_ms"].as_f64().unwrap() >= 0.0);
 
     let drivers = &health["invalid_drivers"];
     assert_eq!(drivers["total"], 3, "{drivers}");

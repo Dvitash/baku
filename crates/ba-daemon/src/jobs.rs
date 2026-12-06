@@ -716,7 +716,7 @@ fn job_view(job: &JobRecord, detailed: bool, position: Option<usize>) -> Value {
         "created_at": round3(job.created_at),
         "started_at": job.started_at.map(round3),
         "finished_at": job.finished_at.map(round3),
-        "duration_ms": duration_ms,
+        "elapsed_ms": duration_ms,
         "queued_ms": queued_ms,
     });
     if detailed && let Some(obj) = view.as_object_mut() {

@@ -22,14 +22,14 @@ const JOB_REQUIRED: [&str; 20] = [
     "created_at",
     "started_at",
     "finished_at",
-    "duration_ms",
+    "elapsed_ms",
     "queued_ms",
 ];
 
 fn job_fields() -> serde_json::Map<String, Value> {
     match json!({
         "job_id": {"type": "string", "minLength": 1, "description": "Opaque job id returned by the command that enqueued it."},
-        "name": {"type": "string", "description": "Caller-supplied job name from \"job\": {\"name\": ...} on submit, or \"\" when unnamed."},
+        "name": {"type": "string", "description": "Caller-supplied job_name from submit, or \"\" when unnamed."},
         "cmd": {"type": "string", "description": "Command name that the job runs, for example render.sequence."},
         "kind": {"type": "string", "enum": ["command", "prewarm", "selftest"], "description": "Job flavour: a normal command, pool.prewarm, or daemon.selftest."},
         "state": {"type": "string", "enum": JOB_STATUSES, "description": "Job state: queued -> running -> succeeded | failed | cancelled. Terminal states are sticky."},
@@ -46,7 +46,7 @@ fn job_fields() -> serde_json::Map<String, Value> {
         "created_at": {"type": "number", "description": "Unix epoch seconds when the job was enqueued."},
         "started_at": {"type": ["number", "null"], "description": "Unix epoch seconds when execution began, or null while queued."},
         "finished_at": {"type": ["number", "null"], "description": "Unix epoch seconds when the job reached a terminal state, or null."},
-        "duration_ms": {"type": "number", "minimum": 0, "description": "Execution time in milliseconds (elapsed so far while running)."},
+        "elapsed_ms": {"type": "number", "minimum": 0, "description": "Execution time in milliseconds (so far, while running); queued_ms is the wait before it."},
         "queued_ms": {"type": "number", "minimum": 0, "description": "Time spent queued before starting, in milliseconds."}
     }) {
         Value::Object(map) => map,
@@ -189,16 +189,16 @@ pub fn specs() -> Vec<CommandSpec> {
         CommandSpec {
             name: "job.wait".into(),
             category: "job".into(),
-            summary: "Block until a job finishes, or timeout_s passes, and return its record with the result or error. Use this instead of sleep loops or polling job.status.".into(),
-            description: "Waits for a job to finish and then returns the same full record as job.status plus timed_out. The daemon keeps serving other clients while this connection blocks. timeout_s is in seconds (default 600; sub-second values such as 0.2 are allowed); 0 returns immediately. If the job is still queued/running at the deadline, the call returns the current record with timed_out=true and does not cancel the job; when the job finished, timed_out is false. Call job.wait again to keep waiting. Raises NOT_FOUND for an unknown job id.".into(),
-            when_to_use: "Use instead of polling job.status after submitting a long render, bake, or script when you need the result before continuing. Use job.status for a non-blocking check; use job.cancel to stop long work. Keep timeout_s just above the expected duration and retry on timeout.".into(),
+            summary: "Block until a job finishes, or timeout_ms passes, and return its record with the result or error. Use this instead of sleep loops or polling job.status.".into(),
+            description: "Waits for a job to finish and then returns the same full record as job.status plus timed_out. The daemon keeps serving other clients while this connection blocks. timeout_ms is in milliseconds like every request timeout (default 600000 = 10 minutes); 0 returns immediately. If the job is still queued/running at the deadline, the call returns the current record with timed_out=true and does not cancel the job; when the job finished, timed_out is false. Call job.wait again to keep waiting. Raises NOT_FOUND for an unknown job id.".into(),
+            when_to_use: "Use instead of polling job.status after submitting a long render, bake, or script when you need the result before continuing. Use job.status for a non-blocking check; use job.cancel to stop long work. Keep timeout_ms just above the expected duration and retry on timeout.".into(),
             side_effects: "None on the job; blocks this client connection and its thread until completion or timeout. Other clients are unaffected.".into(),
             cost_hint: "No CPU while waiting; returns as soon as the job ends or the timeout passes.".into(),
             params_schema: json!({
                 "type": "object",
                 "properties": {
                     "job_id": {"type": "string", "minLength": 1, "description": "Job id to wait for."},
-                    "timeout_s": {"type": "number", "minimum": 0, "maximum": 86400, "default": 600, "description": "Maximum seconds to wait (0 returns immediately)."},
+                    "timeout_ms": {"type": "integer", "minimum": 0, "maximum": 86400000, "default": 600000, "description": "Maximum milliseconds to wait (0 returns immediately)."},
                     "stream_progress": {"type": "boolean", "default": false, "description": "Stream ProgressEvent frames while waiting."}
                 },
                 "required": ["job_id"],
@@ -218,8 +218,8 @@ pub fn specs() -> Vec<CommandSpec> {
                 schema
             },
             examples: vec![
-                CommandExample { params: json!({"job_id": "job-0007", "timeout_s": 120}), note: "Wait up to two minutes for a render job.".into() },
-                CommandExample { params: json!({"job_id": "job-0007", "timeout_s": 0}), note: "Non-blocking poll equivalent to job.status plus timed_out.".into() },
+                CommandExample { params: json!({"job_id": "job-0007", "timeout_ms": 120000}), note: "Wait up to two minutes for a render job.".into() },
+                CommandExample { params: json!({"job_id": "job-0007", "timeout_ms": 0}), note: "Non-blocking poll equivalent to job.status plus timed_out.".into() },
             ],
             mutating: false,
             returns_image: false,

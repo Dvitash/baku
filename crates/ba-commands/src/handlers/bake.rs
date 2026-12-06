@@ -320,7 +320,7 @@ fn bake_physics_via_blender(
                 "frame_start": request.frame_start,
                 "frame_end": request.frame_end,
                 "frame_count": frames,
-                "ms": round_ms(c.get("ms").and_then(Value::as_f64).unwrap_or(0.0)),
+                "elapsed_ms": round_ms(c.get("ms").and_then(Value::as_f64).unwrap_or(0.0)),
             }));
         }
     }
@@ -346,7 +346,7 @@ fn bake_physics_via_blender(
                     "frame_start": request.frame_start,
                     "frame_end": request.frame_end,
                     "frame_count": request.frame_end - request.frame_start + 1,
-                    "ms": round_ms(started.elapsed().as_secs_f64() * 1000.0),
+                    "elapsed_ms": round_ms(started.elapsed().as_secs_f64() * 1000.0),
                 })),
                 Ok(Ok(raw)) => errors.push(format!("{name}: GEONODES bake did not finish: {raw}")),
                 Ok(Err(error)) => errors.push(format!("{name}: GEONODES bake failed: {error:?}")),
@@ -580,7 +580,7 @@ fn bake_fluid(
             "frame_start": request.frame_start,
             "frame_end": request.frame_end,
             "frame_count": request.frame_end - request.frame_start + 1,
-            "ms": round_ms(started.elapsed().as_secs_f64() * 1000.0),
+            "elapsed_ms": round_ms(started.elapsed().as_secs_f64() * 1000.0),
         }));
     }
     Ok(())
@@ -696,7 +696,7 @@ pub fn handle_physics(ctx: &mut CommandContext<'_>, params: &Value) -> Result<Va
         obj.insert("types".to_string(), json!(types));
         obj.insert("requested_objects".to_string(), json!(objects));
         obj.insert(
-            "total_ms".to_string(),
+            "elapsed_ms".to_string(),
             json!(round_ms(started.elapsed().as_secs_f64() * 1000.0)),
         );
     }

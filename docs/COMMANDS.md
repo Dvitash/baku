@@ -133,10 +133,6 @@ Every command except `job.*` also accepts these keys in its params. With `backgr
 | Parameter | Type | Description |
 | --- | --- | --- |
 | `background` | boolean | Run as a background job: returns {job_id} at once; then job.wait.; default: false |
-| `job` | object | Job options as one object; its fields take precedence over the top-level keys. |
-| `job.background` | boolean | Same as background. |
-| `job.name` | string | Same as job_name. |
-| `job.priority` | enum("critical" | "urgent" | "now" | "high" | "interactive" | "normal" | "default" | "low" | "batch" | "background" | "idle") | integer | null | Same as priority. |
 | `job_name` | string | Job name shown by job.list and job.status. Background only. |
 | `priority` | enum("critical" | "urgent" | "now" | "high" | "interactive" | "normal" | "default" | "low" | "batch" | "background" | "idle") | integer | null | Job priority, higher first: a label or an integer clamped to -100..100 (critical 20, high 10, normal 5 = default, low 0). Background only. |
 
@@ -935,13 +931,14 @@ Also accepts the [job options](#job-options) to run as a background job.
 | Field | Type | Description |
 | --- | --- | --- |
 | `baked` | array<object> | One row per baked point cache, fluid domain or geometry-nodes simulation, each over the requested frame range. |
+| `baked[].elapsed_ms` | number | Bake wall time for this object/cache in milliseconds. |
 | `baked[].frame_count` | integer | Cached frames: (frame_end - frame_start) / frame_step + 1 for point caches; FLUID and GEONODES simulations cache every frame of the range (frame_step does not apply). |
 | `baked[].frame_end` | integer | — |
 | `baked[].frame_start` | integer | — |
 | `baked[].kind` | enum("AUTO" | "POINT_CACHE" | "RIGIDBODY" | "CLOTH" | "FLUID" | "PARTICLE" | "GEONODES") | — |
-| `baked[].ms` | number | Bake wall time for this object/cache in milliseconds. |
 | `baked[].object` | string | — |
 | `count` | integer (min 0) | Caches baked by this call (rows in baked). |
+| `elapsed_ms` | number (min 0) | — |
 | `errors` | array<string> | Caches that matched but did not bake. When nothing baked or was skipped and this is non-empty, the call fails with BLENDER_ERROR instead. |
 | `frame_end` | integer | Last frame of the requested range (inclusive). |
 | `frame_start` | integer | First frame of the requested range. |
@@ -952,7 +949,6 @@ Also accepts the [job options](#job-options) to run as a background job.
 | `skipped[].object` | string | — |
 | `skipped[].reason` | enum("already_baked") | — |
 | `total_frames` | integer (min 0) | Sum of frame_count over baked rows. |
-| `total_ms` | number (min 0) | — |
 | `types` | array<string> | Simulation families the kind selected (lowercase internal names). |
 | `warnings` | array<string> | Non-fatal notes, such as a deprecated parameter name and the one to pass instead. |
 
@@ -2080,6 +2076,7 @@ Also accepts the [job options](#job-options) to run as a background job.
 | Field | Type | Description |
 | --- | --- | --- |
 | `active_object` | null | string | — |
+| `elapsed_ms` | number | — |
 | `gpu_slot` | object | Present with gpu_wait_ms: the GPU slot the call held while it rendered (released when the call returned), or mode 'external' when an external scheduler had admitted the call. |
 | `gpu_slot.free_vram_mib` | integer | null | Free VRAM of the card when the slot was granted, or null when not checked. |
 | `gpu_slot.lock` | null | string | Lock file of the slot ('<gpu_slot_prefix>-<slot>.lock'); null in external mode. |
@@ -2091,7 +2088,6 @@ Also accepts the [job options](#job-options) to run as a background job.
 | `gpu_slot.waited_for` | enum("slot" | "vram" | null) | What it queued for last: 'slot' (all slots taken), 'vram' (free VRAM below gpu_min_free_mib), or null (granted at once). |
 | `gpu_slot.warnings` | array<object> | VRAM_UNKNOWN once per daemon when gpu_min_free_mib is set but VRAM cannot be measured. |
 | `gpu_wait_ms` | number | Present when the call took a machine-wide GPU slot (GPU sessions, config.gpu_slots > 0): milliseconds it queued for the slot and for free VRAM before rendering. |
-| `ms` | number | — |
 | `op` | string | — |
 | `polled` | boolean | — |
 | `status` | array<string> | — |
@@ -2607,13 +2603,13 @@ List background jobs with state, progress, priority and timing. Use job.status f
 | `jobs[].cancel_requested` | boolean | True once a cancel request was accepted (a running job may still be finishing it). |
 | `jobs[].cmd` | string | Command name that the job runs, for example render.sequence. |
 | `jobs[].created_at` | number | Unix epoch seconds when the job was enqueued. |
-| `jobs[].duration_ms` | number (min 0) | Execution time in milliseconds (elapsed so far while running). |
+| `jobs[].elapsed_ms` | number (min 0) | Execution time in milliseconds (so far, while running); queued_ms is the wait before it. |
 | `jobs[].finished_at` | null | number | Unix epoch seconds when the job reached a terminal state, or null. |
 | `jobs[].frame` | integer | Last frame (or step) recorded in progress, 0 before the first event. |
 | `jobs[].frames_done` | integer (min 0) | Frames (or steps for non-render jobs) completed so far. |
 | `jobs[].job_id` | string (len >= 1) | Opaque job id returned by the command that enqueued it. |
 | `jobs[].kind` | enum("command" | "prewarm" | "selftest") | Job flavour: a normal command, pool.prewarm, or daemon.selftest. |
-| `jobs[].name` | string | Caller-supplied job name from "job": {"name": ...} on submit, or "" when unnamed. |
+| `jobs[].name` | string | Caller-supplied job_name from submit, or "" when unnamed. |
 | `jobs[].priority` | integer | Queue priority; higher runs first (critical 20, high 10, normal 5, low 0). Ties run in submission order. |
 | `jobs[].priority_label` | enum("critical" | "high" | "normal" | "low") | Agent-facing label for priority. |
 | `jobs[].progress` | number (min 0, max 1) | Fraction complete, 0..1 (frame- or step-based). |
@@ -2687,14 +2683,14 @@ Return one job's record, including its result or error, without waiting. Use job
 | `cancel_requested` | boolean | True once a cancel request was accepted (a running job may still be finishing it). |
 | `cmd` | string | Command name that the job runs, for example render.sequence. |
 | `created_at` | number | Unix epoch seconds when the job was enqueued. |
-| `duration_ms` | number (min 0) | Execution time in milliseconds (elapsed so far while running). |
+| `elapsed_ms` | number (min 0) | Execution time in milliseconds (so far, while running); queued_ms is the wait before it. |
 | `error` | null | object | Error body when status is failed or cancelled. |
 | `finished_at` | null | number | Unix epoch seconds when the job reached a terminal state, or null. |
 | `frame` | integer | Last frame (or step) recorded in progress, 0 before the first event. |
 | `frames_done` | integer (min 0) | Frames (or steps for non-render jobs) completed so far. |
 | `job_id` | string (len >= 1) | Opaque job id returned by the command that enqueued it. |
 | `kind` | enum("command" | "prewarm" | "selftest") | Job flavour: a normal command, pool.prewarm, or daemon.selftest. |
-| `name` | string | Caller-supplied job name from "job": {"name": ...} on submit, or "" when unnamed. |
+| `name` | string | Caller-supplied job_name from submit, or "" when unnamed. |
 | `params` | any | The params the job was submitted with (job-control keys such as background and priority are stripped). |
 | `priority` | integer | Queue priority; higher runs first (critical 20, high 10, normal 5, low 0). Ties run in submission order. |
 | `priority_label` | enum("critical" | "high" | "normal" | "low") | Agent-facing label for priority. |
@@ -2721,11 +2717,11 @@ Return one job's record, including its result or error, without waiting. Use job
 <a id="cmd-job.wait"></a>
 ### `job.wait`
 
-Block until a job finishes, or timeout_s passes, and return its record with the result or error. Use this instead of sleep loops or polling job.status.
+Block until a job finishes, or timeout_ms passes, and return its record with the result or error. Use this instead of sleep loops or polling job.status.
 
-**Description:** Waits for a job to finish and then returns the same full record as job.status plus timed_out. The daemon keeps serving other clients while this connection blocks. timeout_s is in seconds (default 600; sub-second values such as 0.2 are allowed); 0 returns immediately. If the job is still queued/running at the deadline, the call returns the current record with timed_out=true and does not cancel the job; when the job finished, timed_out is false. Call job.wait again to keep waiting. Raises NOT_FOUND for an unknown job id.
+**Description:** Waits for a job to finish and then returns the same full record as job.status plus timed_out. The daemon keeps serving other clients while this connection blocks. timeout_ms is in milliseconds like every request timeout (default 600000 = 10 minutes); 0 returns immediately. If the job is still queued/running at the deadline, the call returns the current record with timed_out=true and does not cancel the job; when the job finished, timed_out is false. Call job.wait again to keep waiting. Raises NOT_FOUND for an unknown job id.
 
-**When to use:** Use instead of polling job.status after submitting a long render, bake, or script when you need the result before continuing. Use job.status for a non-blocking check; use job.cancel to stop long work. Keep timeout_s just above the expected duration and retry on timeout.
+**When to use:** Use instead of polling job.status after submitting a long render, bake, or script when you need the result before continuing. Use job.status for a non-blocking check; use job.cancel to stop long work. Keep timeout_ms just above the expected duration and retry on timeout.
 
 **Side effects:** None on the job; blocks this client connection and its thread until completion or timeout. Other clients are unaffected.
 
@@ -2740,7 +2736,7 @@ Block until a job finishes, or timeout_s passes, and return its record with the 
 | --- | --- | --- | --- |
 | `job_id` | string (len >= 1) | yes | Job id to wait for. |
 | `stream_progress` | boolean | no | Stream ProgressEvent frames while waiting.; default: false |
-| `timeout_s` | number (min 0, max 86400) | no | Maximum seconds to wait (0 returns immediately).; default: 600 |
+| `timeout_ms` | integer (min 0, max 86400000) | no | Maximum milliseconds to wait (0 returns immediately).; default: 600000 |
 
 #### Result
 
@@ -2749,14 +2745,14 @@ Block until a job finishes, or timeout_s passes, and return its record with the 
 | `cancel_requested` | boolean | True once a cancel request was accepted (a running job may still be finishing it). |
 | `cmd` | string | Command name that the job runs, for example render.sequence. |
 | `created_at` | number | Unix epoch seconds when the job was enqueued. |
-| `duration_ms` | number (min 0) | Execution time in milliseconds (elapsed so far while running). |
+| `elapsed_ms` | number (min 0) | Execution time in milliseconds (so far, while running); queued_ms is the wait before it. |
 | `error` | null | object | Error body when status is failed or cancelled. |
 | `finished_at` | null | number | Unix epoch seconds when the job reached a terminal state, or null. |
 | `frame` | integer | Last frame (or step) recorded in progress, 0 before the first event. |
 | `frames_done` | integer (min 0) | Frames (or steps for non-render jobs) completed so far. |
 | `job_id` | string (len >= 1) | Opaque job id returned by the command that enqueued it. |
 | `kind` | enum("command" | "prewarm" | "selftest") | Job flavour: a normal command, pool.prewarm, or daemon.selftest. |
-| `name` | string | Caller-supplied job name from "job": {"name": ...} on submit, or "" when unnamed. |
+| `name` | string | Caller-supplied job_name from submit, or "" when unnamed. |
 | `params` | any | The params the job was submitted with (job-control keys such as background and priority are stripped). |
 | `priority` | integer | Queue priority; higher runs first (critical 20, high 10, normal 5, low 0). Ties run in submission order. |
 | `priority_label` | enum("critical" | "high" | "normal" | "low") | Agent-facing label for priority. |
@@ -2779,7 +2775,7 @@ Block until a job finishes, or timeout_s passes, and return its record with the 
 ```json
 {
   "job_id": "job-0007",
-  "timeout_s": 120
+  "timeout_ms": 120000
 }
 ```
 
@@ -2788,7 +2784,7 @@ Block until a job finishes, or timeout_s passes, and return its record with the 
 ```json
 {
   "job_id": "job-0007",
-  "timeout_s": 0
+  "timeout_ms": 0
 }
 ```
 
@@ -5006,7 +5002,6 @@ Compile and cache GPU shaders in this daemon and its warm workers so later rende
 | `height` | integer (min 16, max 1024) | no | Prewarm height in pixels. |
 | `mode` | enum("workbench" | "eevee_fast" | "eevee_full") | no | Prewarm render mode. |
 | `samples` | integer (min 1, max 64) | no | Prewarm sample count. |
-| `timeout_s` | number (min 1, max 3600) | no | Accepted for compatibility and ignored; use background=true plus job.wait/job.cancel to bound the wait. |
 | `width` | integer (min 16, max 1024) | no | Prewarm width in pixels. |
 | `workers` | integer (min 1, max 64) | no | Grow the pool to at least this many workers before warming (clamped by max_workers and the VRAM guard). Default: warm the workers that exist. |
 
@@ -5078,20 +5073,21 @@ Also accepts the [job options](#job-options) to run as a background job.
 | `path` | null | string | Config file that was written, or null when not persisted. |
 | `persist_error` | null | string | Why the config file could not be written, or null. |
 | `persisted` | boolean | True when the config file was written (persist true). |
+| `pool_warnings` | array<object> | Why fewer workers than requested were started: MAX_WORKERS (config max_workers cap), VRAM_LIMIT (free VRAM fits fewer GPU workers; free_mib, per_worker_mib and headroom_mib say why) or VRAM_UNKNOWN (no GPU memory probe on this machine, currently only NVIDIA via nvidia-smi; nothing was checked). |
+| `pool_warnings[].code` | enum("MAX_WORKERS" | "VRAM_LIMIT" | "VRAM_UNKNOWN") | — |
+| `pool_warnings[].free_mib` | integer (min 0) | — |
+| `pool_warnings[].granted` | integer (min 0) | — |
+| `pool_warnings[].headroom_mib` | integer (min 0) | — |
+| `pool_warnings[].max_workers` | integer (min 1) | — |
+| `pool_warnings[].message` | string | — |
+| `pool_warnings[].per_worker_mib` | integer (min 0) | — |
+| `pool_warnings[].requested` | integer (min 0) | — |
 | `previous_size` | integer (min 0) | Worker slots before this call. |
 | `requested` | integer (min 0) | Size asked for. |
 | `size` | integer (min 0) | Worker slots after this call (less than requested when max_workers or VRAM limited it; see warnings). |
 | `started` | integer (min 0) | Worker processes started by this call. |
 | `stopped` | integer (min 0) | Worker processes stopped by this call. |
-| `warnings` | array<object> | Why fewer workers than requested were started: MAX_WORKERS (config max_workers cap), VRAM_LIMIT (free VRAM fits fewer GPU workers; free_mib, per_worker_mib and headroom_mib say why) or VRAM_UNKNOWN (no GPU memory probe on this machine, currently only NVIDIA via nvidia-smi; nothing was checked). |
-| `warnings[].code` | enum("MAX_WORKERS" | "VRAM_LIMIT" | "VRAM_UNKNOWN") | — |
-| `warnings[].free_mib` | integer (min 0) | — |
-| `warnings[].granted` | integer (min 0) | — |
-| `warnings[].headroom_mib` | integer (min 0) | — |
-| `warnings[].max_workers` | integer (min 1) | — |
-| `warnings[].message` | string | — |
-| `warnings[].per_worker_mib` | integer (min 0) | — |
-| `warnings[].requested` | integer (min 0) | — |
+| `warnings` | array<string> | Messages of pool_warnings, plus a note for each deprecated parameter name used. |
 | `workers` | array<object> | This session daemon's warm workers, by slot. |
 | `workers[].current_job` | null | string | What the worker is doing for its session, e.g. "render.sequence frames 1-56". |
 | `workers[].gpu` | boolean | Worker GPU init (same as its session). |
@@ -5156,12 +5152,12 @@ Also accepts the [job options](#job-options) to run as a background job.
 | `max_workers` | integer (min 1) | Config max_workers cap. |
 | `note` | string | How workers relate to this session. |
 | `per_worker_vram_mib` | integer | null | VRAM estimate per GPU worker: the first worker's peak during a probe render of one frame (at least the session daemon's own VRAM), raised to the highest peak a worker reaches in later pool renders; null until measured or in GPU-free sessions. |
-| `pool_size` | integer (min 0) | Worker slots this session daemon runs (0 without a pool). |
 | `prewarm_frames` | integer (min 0) | Frames rendered by successful pool.prewarm calls in this daemon. |
 | `prewarm_shaders` | boolean | Configured prewarm_shaders setting. |
 | `prewarmed` | boolean | True when pool.prewarm has warmed this daemon since it started. |
 | `role` | enum("primary" | "worker") | primary for the session daemon, worker for a pool slot. |
 | `session_id` | string | Session id served by this daemon. |
+| `size` | integer (min 0) | Worker slots this session daemon runs (0 without a pool), as pool.scale sets it. |
 | `worker_index` | integer | null | This daemon's pool slot (--pool-index), or null for a session daemon. |
 | `workers` | array<object> | This session daemon's warm workers, by slot. |
 | `workers[].current_job` | null | string | What the worker is doing for its session, e.g. "render.sequence frames 1-56". |
@@ -5191,7 +5187,7 @@ Also accepts the [job options](#job-options) to run as a background job.
 
 Run a Python snippet in Blender's embedded interpreter and return its result plus a scene health block. Use a dedicated command when one exists; python.run_file runs a script file.
 
-**Description:** Runs agent-supplied Python in Blender's embedded CPython 3.13 with bpy, bmesh, mathutils and math available, plus the supplied params dict in scope. Captures stdout and stderr, serializes the script's 'result' variable when it sets one, and reports exec_ms. A wall-clock timeout_ms bounds runaway scripts with no 60 s cap; on timeout the call fails with TIMEOUT and the daemon survives. Python exceptions become BLENDER_ERROR including captured output and traceback. After a successful run the result carries a compact health block (result_schema.health): invalid drivers, dependency cycles, missing images, objects without materials, zero-scale objects, datablock counts and a diff against the previous run; pass health=false (or set config.python_health=false) to skip it. This exists so agents can reach Python-implemented Blender functionality, add-ons and operators that the curated commands do not cover; it is a trusted escape hatch: run only code you would run yourself, and use it only when no typed command fits. Everything else in this server remains pure Rust.
+**Description:** Runs agent-supplied Python in Blender's embedded CPython 3.13 with bpy, bmesh, mathutils and math available, plus the supplied params dict in scope. Captures stdout and stderr, serializes the script's 'result' variable when it sets one, and reports elapsed_ms. A wall-clock timeout_ms bounds runaway scripts with no 60 s cap; on timeout the call fails with TIMEOUT and the daemon survives. Python exceptions become BLENDER_ERROR including captured output and traceback. After a successful run the result carries a compact health block (result_schema.health): invalid drivers, dependency cycles, missing images, objects without materials, zero-scale objects, datablock counts and a diff against the previous run; pass health=false (or set config.python_health=false) to skip it. This exists so agents can reach Python-implemented Blender functionality, add-ons and operators that the curated commands do not cover; it is a trusted escape hatch: run only code you would run yourself, and use it only when no typed command fits. Everything else in this server remains pure Rust.
 
 **When to use:** Last resort for functionality the curated commands and rna.*/ops.call cannot express. Prefer scene/object/material/nodegraph/rig/anim commands first, then rna.get/set, then ops.call, and only then python.exec. Use python.run_file for an existing script on disk.
 
@@ -5217,15 +5213,15 @@ Also accepts the [job options](#job-options) to run as a background job.
 
 | Field | Type | Description |
 | --- | --- | --- |
-| `exec_ms` | number | — |
+| `elapsed_ms` | number | Wall time of the script run in milliseconds (gathering health is timed separately in health.elapsed_ms). |
 | `health` | object | Scene health after the run (absent when health is off; only an error string if gathering failed). Issue lists appear only when something was found. Gathering evaluates the depsgraph, as rendering would. |
 | `health.counts` | object | Datablock count per non-empty bpy.data collection (objects, meshes, materials, lights, cameras, images, ...; window managers, screens and workspaces are left out). |
 | `health.dependency_cycles` | object | Dependency cycles the depsgraph relations builder found; Blender evaluates them in an arbitrary order. |
 | `health.diff` | object | Change since the previous health-enabled python run in this session (since: previous_run), or since just before this run when there was none (since: before_run; also after session.open / session.reset). Other commands' changes in between are included. |
+| `health.elapsed_ms` | number (min 0) | Time spent gathering this block, in milliseconds. |
 | `health.error` | string | Why health could not be gathered (the run itself succeeded). |
 | `health.invalid_drivers` | object | Drivers Blender cannot evaluate, on any datablock. |
 | `health.missing_images` | object | File-backed images whose file is missing (packed and generated images excluded). Files are not decoded, so a corrupt file that exists is not caught. |
-| `health.ms` | number (min 0) | Time spent gathering this block. |
 | `health.no_material` | object | Render-visible mesh/curve/surface/text/metaball/hair/point-cloud objects with surface geometry and no material on any slot after evaluation; they render with the default material. |
 | `health.zero_scale` | object | Objects with a zero scale axis (info: often a deliberate way to hide; hide_render keeps the transform). |
 | `result` | any | — |
@@ -5270,7 +5266,7 @@ Also accepts the [job options](#job-options) to run as a background job.
 
 Run a Python script file in Blender's embedded interpreter, with argv and params, and return its result plus a scene health block. Use python.exec for short inline snippets.
 
-**Description:** Executes an existing .py file with Blender's embedded CPython 3.13, resolving relative paths against the daemon's working directory. Inside the script, __file__ is the absolute script path and __name__ is '__main__'. sys.argv is exactly [absolute script path] + argv, like `python script.py a b`; it is not Blender's command line, so there is no '--' separator to look for (a script written for `blender -P script.py -- a b` that slices after '--' should read sys.argv[1:] here). The script's directory is inserted at sys.path[0], so sibling modules import; nothing else is added. sys.argv and sys.path (including entries the script added) are restored afterwards. Example: {"path": "/work/tools/build.py", "argv": ["--size", "2"]} runs with sys.argv == ["/work/tools/build.py", "--size", "2"] and sys.path[0] == "/work/tools", so `import helpers` loads /work/tools/helpers.py. Like a fresh `blender -P` process, modules the run newly imported from the script's directory or from fresh_module_paths (e.g. a kit lib/ dir the script appends to sys.path) are dropped from sys.modules afterwards (success, exception or timeout), so edits to them are picked up by the next call; stdlib, bpy, add-ons, site-packages and modules imported before the call are never evicted. Pass fresh_modules=false to keep them cached. The params dict is available as 'params' (argv also as 'argv'). Captures stdout/stderr, serializes a 'result' variable when the script sets one, and reports exec_ms. timeout_ms is a wall-clock budget with no 60 s cap; timeout returns TIMEOUT with captured output and keeps the daemon alive. Python exceptions become BLENDER_ERROR with output and traceback. After a successful run the result carries a compact health block (result_schema.health): invalid drivers, dependency cycles, missing images, objects without materials, zero-scale objects, datablock counts and a diff against the previous run; pass health=false (or set config.python_health=false) to skip it. Use this for reusable or long scripts that live on disk; use python.exec for short inline probes. This is trusted code execution and an escape hatch, not our implementation layer.
+**Description:** Executes an existing .py file with Blender's embedded CPython 3.13, resolving relative paths against the daemon's working directory. Inside the script, __file__ is the absolute script path and __name__ is '__main__'. sys.argv is exactly [absolute script path] + argv, like `python script.py a b`; it is not Blender's command line, so there is no '--' separator to look for (a script written for `blender -P script.py -- a b` that slices after '--' should read sys.argv[1:] here). The script's directory is inserted at sys.path[0], so sibling modules import; nothing else is added. sys.argv and sys.path (including entries the script added) are restored afterwards. Example: {"path": "/work/tools/build.py", "argv": ["--size", "2"]} runs with sys.argv == ["/work/tools/build.py", "--size", "2"] and sys.path[0] == "/work/tools", so `import helpers` loads /work/tools/helpers.py. Like a fresh `blender -P` process, modules the run newly imported from the script's directory or from fresh_module_paths (e.g. a kit lib/ dir the script appends to sys.path) are dropped from sys.modules afterwards (success, exception or timeout), so edits to them are picked up by the next call; stdlib, bpy, add-ons, site-packages and modules imported before the call are never evicted. Pass fresh_modules=false to keep them cached. The params dict is available as 'params' (argv also as 'argv'). Captures stdout/stderr, serializes a 'result' variable when the script sets one, and reports elapsed_ms. timeout_ms is a wall-clock budget with no 60 s cap; timeout returns TIMEOUT with captured output and keeps the daemon alive. Python exceptions become BLENDER_ERROR with output and traceback. After a successful run the result carries a compact health block (result_schema.health): invalid drivers, dependency cycles, missing images, objects without materials, zero-scale objects, datablock counts and a diff against the previous run; pass health=false (or set config.python_health=false) to skip it. Use this for reusable or long scripts that live on disk; use python.exec for short inline probes. This is trusted code execution and an escape hatch, not our implementation layer.
 
 **When to use:** Use to run a reusable tool, an add-on-provided script or a long batch file without sending its source over the protocol. Prefer python.exec for one-off snippets and typed commands for anything they already cover.
 
@@ -5299,15 +5295,15 @@ Also accepts the [job options](#job-options) to run as a background job.
 
 | Field | Type | Description |
 | --- | --- | --- |
-| `exec_ms` | number | — |
+| `elapsed_ms` | number | Wall time of the script run in milliseconds (gathering health is timed separately in health.elapsed_ms). |
 | `health` | object | Scene health after the run (absent when health is off; only an error string if gathering failed). Issue lists appear only when something was found. Gathering evaluates the depsgraph, as rendering would. |
 | `health.counts` | object | Datablock count per non-empty bpy.data collection (objects, meshes, materials, lights, cameras, images, ...; window managers, screens and workspaces are left out). |
 | `health.dependency_cycles` | object | Dependency cycles the depsgraph relations builder found; Blender evaluates them in an arbitrary order. |
 | `health.diff` | object | Change since the previous health-enabled python run in this session (since: previous_run), or since just before this run when there was none (since: before_run; also after session.open / session.reset). Other commands' changes in between are included. |
+| `health.elapsed_ms` | number (min 0) | Time spent gathering this block, in milliseconds. |
 | `health.error` | string | Why health could not be gathered (the run itself succeeded). |
 | `health.invalid_drivers` | object | Drivers Blender cannot evaluate, on any datablock. |
 | `health.missing_images` | object | File-backed images whose file is missing (packed and generated images excluded). Files are not decoded, so a corrupt file that exists is not caught. |
-| `health.ms` | number (min 0) | Time spent gathering this block. |
 | `health.no_material` | object | Render-visible mesh/curve/surface/text/metaball/hair/point-cloud objects with surface geometry and no material on any slot after evaluation; they render with the default material. |
 | `health.zero_scale` | object | Objects with a zero scale axis (info: often a deliberate way to hide; hide_render keeps the transform). |
 | `path` | string | — |
@@ -5518,6 +5514,7 @@ Also accepts the [job options](#job-options) to run as a background job.
 | `cache.tiles_reused` | integer | — |
 | `cols` | integer | — |
 | `compose_ms` | number | Time spent tiling, labelling and encoding the sheet in milliseconds. |
+| `elapsed_ms` | number | Wall time of the whole call in milliseconds. |
 | `engine` | string | Render engine the tiles used. |
 | `first_frame_ms` | null | number | Wall time of the first tile, measured from the render call start to its file write: includes render setup (depsgraph sync) and any shader compilation. |
 | `first_render_in_session` | boolean | True when this was the first render with this engine in this daemon process (and warmup was off), so the first tile includes one-off shader compilation. |
@@ -5576,7 +5573,6 @@ Also accepts the [job options](#job-options) to run as a background job.
 | `tile_height` | integer | Tile height in pixels. |
 | `tile_width` | integer | Tile width in pixels. |
 | `title` | null | string | Header title, or null. |
-| `total_ms` | number | — |
 | `warmup_ms` | null | number | first_frame_ms - steady_frame_ms (>= 0): the one-off warm-up the first tile paid, mostly shader compilation on a cold daemon. An estimate, not a direct compile-time measurement. |
 | `warmup_render_ms` | null | number | Wall time of the throwaway warm-up frame when warmup=true, else null. |
 | `warnings` | array<string> | Warnings and errors Blender printed during the render (e.g. EEVEE 'Shadow buffer full', 'Too many lights'), plus notes about the request itself (e.g. stats not decoded for a file format, fewer pool workers than requested). No judgement of image content: read stats (render.sequence: each frames row) for that. GPU allocation failures (e.g. 'Could not allocate shadow atlas. Most likely out of GPU memory.') instead fail the call with BLENDER_ERROR, details.gpu_out_of_memory=true, details.gpu_messages and the would-be result in details.result. |
@@ -5700,6 +5696,7 @@ Also accepts the [job options](#job-options) to run as a background job.
 | --- | --- | --- |
 | `bytes` | integer | — |
 | `camera` | null | string | The camera override, or null when the scene camera (and its markers) chose the camera. |
+| `elapsed_ms` | number | Wall time of the whole call in milliseconds. |
 | `file_format` | string | File format written (file_format param, else the scene's). |
 | `first_render_in_session` | boolean | True when this was the first render with this engine in this daemon process, so its time includes one-off EEVEE shader compilation / Cycles kernel loading (served from the on-disk shader caches when they are warm). Later renders reuse compiled shaders, except for new or changed materials. |
 | `frame` | integer | — |
@@ -5734,7 +5731,6 @@ Also accepts the [job options](#job-options) to run as a background job.
 | `stats.min_luma` | number | Minimum luminance in 0..1. |
 | `stats.std_luma` | number | Luminance standard deviation. |
 | `stats.width` | integer | — |
-| `total_ms` | number | Wall time of the whole call in milliseconds. |
 | `warnings` | array<string> | Warnings and errors Blender printed during the render (e.g. EEVEE 'Shadow buffer full', 'Too many lights'), plus notes about the request itself (e.g. stats not decoded for a file format, fewer pool workers than requested). No judgement of image content: read stats (render.sequence: each frames row) for that. GPU allocation failures (e.g. 'Could not allocate shadow atlas. Most likely out of GPU memory.') instead fail the call with BLENDER_ERROR, details.gpu_out_of_memory=true, details.gpu_messages and the would-be result in details.result. |
 | `width` | integer | Actual pixel width after resolution percentage. |
 
@@ -5797,6 +5793,7 @@ Also accepts the [job options](#job-options) to run as a background job.
 | --- | --- | --- |
 | `bytes` | integer | — |
 | `camera` | null | string | The camera override, or null when the scene camera (and its markers) chose the camera. |
+| `elapsed_ms` | number | Wall time of the whole call in milliseconds. |
 | `engine` | string | Render engine the preview mode used. |
 | `first_render_in_session` | boolean | True when this was the first render with this engine in this daemon process, so its time includes one-off EEVEE shader compilation / Cycles kernel loading (served from the on-disk shader caches when they are warm). Later renders reuse compiled shaders, except for new or changed materials. |
 | `frame` | integer | — |
@@ -5834,7 +5831,6 @@ Also accepts the [job options](#job-options) to run as a background job.
 | `stats.min_luma` | number | Minimum luminance in 0..1. |
 | `stats.std_luma` | number | Luminance standard deviation. |
 | `stats.width` | integer | — |
-| `total_ms` | number | Wall time of the whole call in milliseconds. |
 | `warnings` | array<string> | Warnings and errors Blender printed during the render (e.g. EEVEE 'Shadow buffer full', 'Too many lights'), plus notes about the request itself (e.g. stats not decoded for a file format, fewer pool workers than requested). No judgement of image content: read stats (render.sequence: each frames row) for that. GPU allocation failures (e.g. 'Could not allocate shadow atlas. Most likely out of GPU memory.') instead fail the call with BLENDER_ERROR, details.gpu_out_of_memory=true, details.gpu_messages and the would-be result in details.result. |
 | `width` | integer | Actual pixel width after resolution percentage. |
 
@@ -5915,13 +5911,14 @@ Also accepts the [job options](#job-options) to run as a background job.
 | --- | --- | --- |
 | `chunk_size` | integer (min 1) | Frames per ba_render_anim call (per worker when workers > 1). |
 | `chunks` | array<object> | — |
+| `chunks[].elapsed_ms` | number | Wall time of the chunk in milliseconds. |
 | `chunks[].first_frame_ms` | null | number | First frame of the chunk including its render setup / shader compilation. |
 | `chunks[].frame_count` | integer | — |
 | `chunks[].frame_end` | integer | — |
 | `chunks[].frame_start` | integer | — |
-| `chunks[].ms` | number | — |
 | `chunks[].worker` | integer | Worker index that rendered the chunk, when workers>1. |
 | `device` | string | Where the frames rendered: Cycles' compute backend (CPU, CUDA, OPTIX, ...), or GPU for EEVEE and Workbench. |
+| `elapsed_ms` | number | Wall time of the whole call in milliseconds. |
 | `engine` | string | Render engine the frames used. |
 | `first_frame_ms` | null | number | Wall time of the first frame, measured from the render call start to its file write: includes render setup (depsgraph sync) and any shader compilation. |
 | `first_render_in_session` | boolean | True when this was the first render with this engine in this daemon process. |
@@ -5949,7 +5946,6 @@ Also accepts the [job options](#job-options) to run as a background job.
 | `resolution` | array<integer> (items >= 3, items <= 3) | [width, height, percentage] the frames rendered at (overrides, else the scene's). |
 | `samples` | integer | null | Samples per frame (override, else the scene's); null for Workbench. |
 | `steady_frame_ms` | null | number | Mean wall time of the frames that were not first in their chunk; null when every chunk has one frame. |
-| `total_ms` | number | — |
 | `video_path` | null | string | — |
 | `warmup_ms` | null | number | first_frame_ms - steady_frame_ms (>= 0): the one-off warm-up the first frame paid, mostly shader compilation on a cold daemon. An estimate, not a direct compile-time measurement. |
 | `warnings` | array<string> | Warnings and errors Blender printed during the render (e.g. EEVEE 'Shadow buffer full', 'Too many lights'), plus notes about the request itself (e.g. stats not decoded for a file format, fewer pool workers than requested). No judgement of image content: read stats (render.sequence: each frames row) for that. GPU allocation failures (e.g. 'Could not allocate shadow atlas. Most likely out of GPU memory.') instead fail the call with BLENDER_ERROR, details.gpu_out_of_memory=true, details.gpu_messages and the would-be result in details.result. |
@@ -7383,9 +7379,9 @@ Also accepts the [job options](#job-options) to run as a background job.
 | Field | Type | Description |
 | --- | --- | --- |
 | `branch` | string | Current branch; unchanged by a restore. |
+| `elapsed_ms` | number | Wall time spent loading, in milliseconds. |
 | `name` | string | Snapshot that was restored. |
 | `object_count` | integer (min 0) | — |
-| `restore_ms` | number | Wall time spent loading, in milliseconds. |
 
 #### Examples
 
@@ -7445,7 +7441,7 @@ Also accepts the [job options](#job-options) to run as a background job.
 | `branch` | string | — |
 | `bytes` | integer (min 0) | — |
 | `created_at` | string | — |
-| `ms` | number | Wall time spent saving, in milliseconds. |
+| `elapsed_ms` | number | Wall time spent saving, in milliseconds. |
 | `name` | string | — |
 | `object_count` | integer (min 0) | — |
 | `parent` | null | string | — |

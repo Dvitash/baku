@@ -174,10 +174,10 @@ pub fn specs() -> Vec<CommandSpec> {
                     "op": {"type": "string"},
                     "polled": {"type": "boolean"},
                     "status": {"type": "array", "items": {"type": "string"}},
-                    "ms": {"type": "number"},
+                    "elapsed_ms": {"type": "number"},
                     "active_object": {"type": ["string", "null"]}
                 },
-                "required": ["op", "polled", "status", "ms"],
+                "required": ["op", "polled", "status", "elapsed_ms"],
                 "additionalProperties": false
             }),
             examples: vec![

@@ -244,7 +244,7 @@ pub fn run_prewarm(engine: &BlenderEngine, params: &Value) -> Result<Value, Comm
                 "height": params.height,
                 "samples": params.samples,
                 "simplify_subdiv": params.simplify_subdiv,
-                "total_ms": (total_ms * 100.0).round() / 100.0,
+                "elapsed_ms": (total_ms * 100.0).round() / 100.0,
                 "per_frame_ms": if anim.frames_rendered > 0 {
                     ((total_ms / anim.frames_rendered as f64) * 100.0).round() / 100.0
                 } else {
@@ -316,7 +316,7 @@ pub fn status_result(config: &BaConfig, session_id: &str) -> Value {
         })
         .collect();
     json!({
-        "pool_size": view.workers.len(),
+        "size": view.workers.len(),
         "max_workers": config.max_workers,
         "per_worker_vram_mib": view.per_worker_vram_mib,
         "workers": workers,
@@ -338,16 +338,11 @@ pub fn status_result(config: &BaConfig, session_id: &str) -> Value {
 }
 
 fn handle_scale(ctx: &mut CommandContext<'_>, params: &Value) -> Result<Value, CommandError> {
-    let size = params
-        .get("size")
-        .or_else(|| params.get("workers"))
-        .or_else(|| params.get("pool_size"))
-        .and_then(|v| v.as_u64())
-        .ok_or_else(|| {
-            CommandError::new(ErrorCode::ValidationError, "pool.scale.size is required").with_hint(
-                "Pass the number of warm workers to keep, e.g. {\"size\": 4} (0 stops them all).",
-            )
-        })?;
+    let size = params.get("size").and_then(|v| v.as_u64()).ok_or_else(|| {
+        CommandError::new(ErrorCode::ValidationError, "pool.scale.size is required").with_hint(
+            "Pass the number of warm workers to keep, e.g. {\"size\": 4} (0 stops them all).",
+        )
+    })?;
     if size > 64 {
         return Err(CommandError::new(
             ErrorCode::ValidationError,
@@ -377,7 +372,12 @@ fn handle_scale(ctx: &mut CommandContext<'_>, params: &Value) -> Result<Value, C
         "stopped": outcome.stopped,
         "gpu": ctx.engine.gpu_enabled(),
         "workers": status["workers"],
-        "warnings": outcome.warnings,
+        "warnings": outcome
+            .warnings
+            .iter()
+            .filter_map(|warning| warning["message"].as_str())
+            .collect::<Vec<_>>(),
+        "pool_warnings": outcome.warnings,
         "persisted": persisted,
         "path": path,
         "persist_error": persist_error,
@@ -1023,7 +1023,7 @@ pub fn render_sequence_parallel(
         "fps",
         "background",
         "priority",
-        "job",
+        "job_name",
     ] {
         base.remove(key);
     }
@@ -1048,8 +1048,8 @@ pub fn render_sequence_parallel(
             p.insert("frame_start".into(), json!(part[0]));
             p.insert("frame_end".into(), json!(part[part.len() - 1]));
             p.insert(
-                "job".into(),
-                json!({"name": format!("{session} render.sequence part {i}")}),
+                "job_name".into(),
+                json!(format!("{session} render.sequence part {i}")),
             );
             PoolJob::new("render.sequence", Value::Object(p)).on_worker(i)
         })
@@ -1278,9 +1278,7 @@ fn prewarm_workers(
     let stale: Vec<usize> = (0..n).filter(|i| !outcome.synced.contains(i)).collect();
     sync_scene(ctx, pool, &stale)?;
     let mut forwarded = params.as_object().cloned().unwrap_or_default();
-    for key in ["workers", "timeout_s"] {
-        forwarded.remove(key);
-    }
+    forwarded.remove("workers");
     let forwarded = Value::Object(forwarded);
     let all: Vec<usize> = (0..n).collect();
     set_worker_state(&all, "busy", Some("pool.prewarm"));
@@ -1299,7 +1297,7 @@ fn prewarm_workers(
                 "session_id": r.session_id,
                 "prewarmed": value["prewarmed"].as_bool().unwrap_or(false),
                 "reason": value.get("reason").cloned().unwrap_or(Value::Null),
-                "total_ms": value.get("total_ms").cloned().unwrap_or(Value::Null),
+                "elapsed_ms": value.get("elapsed_ms").cloned().unwrap_or(Value::Null),
                 "error": r.error,
             })
         })

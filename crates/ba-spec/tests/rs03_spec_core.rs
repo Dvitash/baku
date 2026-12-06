@@ -501,15 +501,15 @@ fn core_command_parameter_contracts() {
     assert_err("job.status", json!({"job_id": ""}), "minLength 1");
     assert_err(
         "job.wait",
-        json!({"job_id": "j", "timeout_s": -1}),
+        json!({"job_id": "j", "timeout_ms": -1}),
         "< minimum 0",
     );
     assert_err(
         "job.wait",
-        json!({"job_id": "j", "timeout_s": 86401}),
-        "> maximum 86400",
+        json!({"job_id": "j", "timeout_ms": 86_400_001}),
+        "> maximum 86400000",
     );
-    assert_ok("job.wait", json!({"job_id": "j", "timeout_s": 0}));
+    assert_ok("job.wait", json!({"job_id": "j", "timeout_ms": 0}));
     assert_ok("job.cancel", json!({"job_id": "j"}));
 
     // pool.*
@@ -518,8 +518,7 @@ fn core_command_parameter_contracts() {
     assert_ok("pool.scale", json!({"size": 0}));
     assert_ok("pool.scale", json!({"size": 4}));
     assert_err("pool.prewarm", json!({"workers": 0}), "< minimum 1");
-    assert_err("pool.prewarm", json!({"timeout_s": 0}), "< minimum 1");
-    assert_ok("pool.prewarm", json!({"workers": 2, "timeout_s": 300}));
+    assert_ok("pool.prewarm", json!({"workers": 2}));
 }
 
 #[test]
