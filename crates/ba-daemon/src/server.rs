@@ -402,7 +402,7 @@ fn control_plane(
             "session_id": shared.session_id,
             "blender_version": shared.blender_version,
             "uptime_s": (shared.started.elapsed().as_secs_f64() * 1000.0).round() / 1000.0,
-            "gpu": {"backend": "lazy"},
+            "gpu": handlers::gpu::state(handlers::pool::gpu_enabled(), false),
         })),
         ("session.shutdown", _) => {
             // Queued jobs are cancelled when the actor exits; the running one is

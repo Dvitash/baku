@@ -256,6 +256,8 @@ ba snapshot.restore --name before-light
 - After `python.exec` / `python.run_file`, read the result's `health` block (invalid
   drivers, dependency cycles, missing images and materials, zero scale, diff against the
   previous run) instead of writing a check script; `scene.validate` reports the same facts.
+  Its `gpu.enabled` (also in `session.ping`) says whether the session has the GPU before
+  the first render.
 - Run renders directly. ba queues GPU work for a machine-wide slot itself (results report
   `gpu_wait_ms`), so don't wrap ba in a GPU lock script and don't stop and restart
   sessions around renders.
@@ -688,7 +690,8 @@ Rules:
   validation, diffing, imaging, MCP and docs are 100% Rust.
 
 After a successful run, `python.exec` and `python.run_file` results carry a
-`health` block: datablock counts, a diff against the previous python run in the
+`health` block: whether the session has the GPU (`gpu: {enabled, backend}`),
+datablock counts, a diff against the previous python run in the
 session (objects/materials added, removed, changed; count changes per type), and,
 only when found, invalid drivers (with the reason), dependency cycles, missing image
 files, render-visible objects without a material and zero-scale objects (lists capped

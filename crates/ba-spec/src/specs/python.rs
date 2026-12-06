@@ -67,6 +67,17 @@ pub(crate) fn health_schema() -> Value {
         "type": "object",
         "description": "Scene health after the run (absent when health is off; only an error string if gathering failed). Issue lists appear only when something was found. Gathering evaluates the depsgraph, as rendering would.",
         "properties": {
+            "gpu": {
+                "type": "object",
+                "description": "Whether this session has the GPU, as session.ping reports it (enabled false: GPU-free, EEVEE/Workbench renders are refused).",
+                "properties": {
+                    "enabled": {"type": "boolean"},
+                    "backend": {"type": "string", "description": "NONE, 'lazy' (not initialised yet), VULKAN, OPENGL or METAL."},
+                    "renderer": {"type": "string"}
+                },
+                "required": ["enabled", "backend"],
+                "additionalProperties": false
+            },
             "counts": {
                 "type": "object",
                 "additionalProperties": {"type": "integer", "minimum": 1},

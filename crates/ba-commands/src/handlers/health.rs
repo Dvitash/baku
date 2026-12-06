@@ -80,10 +80,13 @@ pub(crate) fn summary(engine: &BlenderEngine, state: &mut SessionState) -> Value
         health_facts(engine, HEALTH_LIST_CAP).and_then(|facts| Ok((facts, digest(engine)?)));
     let (facts, digest) = match gathered {
         Ok(v) => v,
-        Err(e) => return json!({"error": e.message}),
+        Err(e) => {
+            return json!({"gpu": super::gpu::state(engine.gpu_enabled(), true), "error": e.message});
+        }
     };
     let counts = facts.get("counts").cloned().unwrap_or_else(|| json!({}));
     let mut out = Map::new();
+    out.insert("gpu".into(), super::gpu::state(engine.gpu_enabled(), true));
     out.insert("counts".into(), counts.clone());
     for (key, total_key, out_key) in [
         (

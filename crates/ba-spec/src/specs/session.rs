@@ -3,13 +3,14 @@ use serde_json::json;
 
 const GPU_INFO: &str = r#"{
     "type": "object",
-    "description": "GPU module status. backend is 'lazy' until the GPU module is initialized.",
+    "description": "Whether this session has the GPU, and the GPU module status.",
     "properties": {
-        "backend": {"type": "string", "description": "VULKAN, OPENGL, METAL, NONE or 'lazy'."},
+        "enabled": {"type": "boolean", "description": "The daemon initialised the GPU (--gpu / config.gpu). false: GPU-free, so EEVEE/Workbench renders and GPU Cycles are refused."},
+        "backend": {"type": "string", "description": "NONE when GPU-free, 'lazy' until init_gpu initialises the GPU module, then VULKAN, OPENGL or METAL."},
         "vendor": {"type": "string"},
         "renderer": {"type": "string"}
     },
-    "required": ["backend"]
+    "required": ["enabled", "backend"]
 }"#;
 
 pub fn specs() -> Vec<CommandSpec> {
@@ -19,7 +20,7 @@ pub fn specs() -> Vec<CommandSpec> {
             name: "session.ping".into(),
             category: "session".into(),
             summary: "Check the daemon is alive and report Blender version, uptime and GPU status. Use session.info for file, dirty and snapshot details.".into(),
-            description: "Cheap liveness probe that never touches scene data. Without init_gpu it is a control-plane command: the daemon answers it at once, even while a job runs or others are queued. Returns the session id, the Blender version string (for example \"5.3.0\"), seconds since the daemon started, and the GPU module status. With init_gpu=true it first initializes Blender's GPU module and reports backend, vendor and renderer; the call then costs several hundred milliseconds, binds VRAM and, like scene commands, runs after the jobs queued before it.".into(),
+            description: "Cheap liveness probe that never touches scene data. Without init_gpu it is a control-plane command: the daemon answers it at once, even while a job runs or others are queued. Returns the session id, the Blender version string (for example \"5.3.0\"), seconds since the daemon started, and the GPU state: gpu.enabled says whether this session has the GPU at all (python.* health blocks repeat it). With init_gpu=true it first initializes Blender's GPU module and reports backend, vendor and renderer; the call then costs several hundred milliseconds, binds VRAM and, like scene commands, runs after the jobs queued before it.".into(),
             when_to_use: "Use as the first call of a workflow, after a transport timeout or reconnect, or before rendering to confirm the GPU is ready. Use session.info instead when you also need scene, file, snapshot, or command-metadata details; use scene.inspect or scene.validate when the question is about scene content rather than daemon health.".into(),
             side_effects: "None with init_gpu=false. init_gpu=true initializes the GPU/offscreen render context in the daemon (VRAM stays allocated until shutdown) and is a no-op if already initialized.".into(),
             cost_hint: "Cheap; init_gpu:true pays GPU setup on the first call.".into(),

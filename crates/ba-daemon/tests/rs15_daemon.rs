@@ -211,8 +211,9 @@ fn client_scenario(socket: &Path, config_path: &Path) {
             .starts_with("5.3")
     );
     assert_eq!(
-        ping["gpu"]["backend"], "lazy",
-        "GPU must stay uninitialised"
+        ping["gpu"],
+        json!({"enabled": false, "backend": "NONE"}),
+        "a GPU-free session says so and stays uninitialised"
     );
 
     // --- config.get / set / reset ----------------------------------------

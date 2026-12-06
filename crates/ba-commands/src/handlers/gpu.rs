@@ -29,8 +29,37 @@ use ba_supervisor::gpu_slot::{self, AcquireError, Admission, SlotRequest, VramCh
 use serde_json::{Map, Value, json};
 use std::cell::RefCell;
 use std::path::PathBuf;
+use std::sync::OnceLock;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
+
+/// GPU module info (backend, vendor, renderer) once session.ping init_gpu has read it.
+static GPU_INFO: OnceLock<Value> = OnceLock::new();
+
+/// Keep the GPU module info session.ping init_gpu read, for later [`state`] reports.
+pub fn remember_info(info: &Value) {
+    let _ = GPU_INFO.set(info.clone());
+}
+
+/// The session's GPU state: enabled (the daemon initialised the GPU, --gpu / config.gpu) and
+/// backend: NONE when GPU-free, "lazy" until session.ping init_gpu, then as Blender reports
+/// it with vendor and renderer. `compact` keeps only enabled, backend and renderer.
+pub fn state(enabled: bool, compact: bool) -> Value {
+    if !enabled {
+        return json!({"enabled": false, "backend": "NONE"});
+    }
+    let Some(Value::Object(info)) = GPU_INFO.get() else {
+        return json!({"enabled": true, "backend": "lazy"});
+    };
+    let mut out = Map::new();
+    out.insert("enabled".into(), json!(true));
+    for (key, value) in info {
+        if !compact || key == "backend" || key == "renderer" {
+            out.insert(key.clone(), value.clone());
+        }
+    }
+    Value::Object(out)
+}
 
 /// GPU admission settings of one command (None from [`settings`] = no admission).
 #[derive(Debug, Clone)]
@@ -327,6 +356,27 @@ fn acquire_error(error: AcquireError, settings: &Settings) -> CommandError {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn gpu_state_says_whether_the_session_has_the_gpu() {
+        assert_eq!(
+            state(false, true),
+            json!({"enabled": false, "backend": "NONE"})
+        );
+        assert_eq!(
+            state(true, false),
+            json!({"enabled": true, "backend": "lazy"})
+        );
+        remember_info(
+            &json!({"backend": "VULKAN", "vendor": "V", "renderer": "R", "version": "1"}),
+        );
+        assert_eq!(
+            state(true, true),
+            json!({"enabled": true, "backend": "VULKAN", "renderer": "R"})
+        );
+        assert_eq!(state(true, false)["vendor"], "V");
+        assert_eq!(state(false, false)["backend"], "NONE");
+    }
 
     fn test_settings(tag: &str, slots: usize, timeout_ms: u64) -> Settings {
         let dir = std::env::temp_dir().join(format!(

@@ -20,7 +20,7 @@ fn handle_ping(ctx: &mut CommandContext<'_>, params: &Value) -> Result<Value, Co
         .get("init_gpu")
         .and_then(|v| v.as_bool())
         .unwrap_or(false);
-    let gpu: Value = if init_gpu {
+    if init_gpu {
         if !ctx.engine.gpu_enabled() {
             return Err(CommandError::new(
                 ErrorCode::InvalidState,
@@ -29,10 +29,9 @@ fn handle_ping(ctx: &mut CommandContext<'_>, params: &Value) -> Result<Value, Co
             .with_hint(crate::handlers::render::GPU_OPT_IN_HINT));
         }
         let raw = ctx.engine.gpu_info_json().map_err(map_shim_err)?;
-        serde_json::from_str(&raw).unwrap_or(json!({}))
-    } else {
-        json!({"backend": "lazy"})
-    };
+        crate::handlers::gpu::remember_info(&serde_json::from_str(&raw).unwrap_or(json!({})));
+    }
+    let gpu = crate::handlers::gpu::state(ctx.engine.gpu_enabled(), false);
     Ok(json!({
         "pong": true,
         "session_id": ctx.state.session_id,
