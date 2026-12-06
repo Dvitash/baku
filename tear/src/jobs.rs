@@ -40,8 +40,15 @@
 //!
 //! - The documented drain (job.list's description, actor.rs): a synchronous request sent while
 //!   jobs are queued runs only after all of them. Checked by `SyncProbe` and when a step's
-//!   scene read precedes a poll that finds every job done. Masked known bug
-//!   `sync_request_overtakes_queued_job` (~/work/ba-tear-bugs/mbt-jobs.md BUG-4).
+//!   scene read precedes a poll that finds every job done (`M-JOB-1@drain`, `M-JOB-2@scene`).
+//! - The control plane (AGENT_GUIDE §6, spec `plane: Control`) answers while a job runs:
+//!   `ControlWhileRunning` sees a long selftest running, then session.ping, job.status and
+//!   job.cancel must come back while it still runs (`M-JOB-1@control`). The check is structural
+//!   (no time bound); the selftest is 3 s long so the few calls fit in it even on a loaded host.
+//!
+//! The world state tear records holds only what the actions and submit replies determine (job
+//! ids, specs, ranks, names, the scene); everything a poll happened to see lives in skipped
+//! fields, so `--twice` compares like with like.
 //!
 //! Nondeterminism: concurrent steps run on real threads and jobs run in real time, so the
 //! interleaving (which serial order happened, whether a cancel finds a job queued or running,
@@ -77,9 +84,9 @@ const PLANT: &str = "priority_inverted";
 const LIST_DEFAULT_LIMIT: usize = 50;
 /// The limit the observer's job.list asks for (above any trial's job count).
 const LIST_ALL: usize = 1000;
-/// Known bug (~/work/ba-tear-bugs/mbt-jobs.md BUG-4): a synchronous request sent while a job
-/// is queued can run before the job, against the documented drain.
-const BUG_DRAIN: &str = "sync_request_overtakes_queued_job";
+/// ControlWhileRunning's selftest: long enough that a few control calls fit well inside it.
+const LONG_STEPS: i64 = 60;
+const LONG_STEP_MS: i64 = 50;
 /// job.wait budget for the Drain action and Finish: far above any trial's queued work.
 const DRAIN_WAIT_MS: u64 = 60_000;
 /// job.status polls CancelRunning makes at most before it cancels anyway.
@@ -175,6 +182,12 @@ pub enum Op {
     /// job (job.status: queued), then send a synchronous probe of J0 from another client; the
     /// probe must run after the job, so it sees the property.
     SyncProbe,
+    /// The control plane answers while a job runs: submit a long selftest, wait until
+    /// job.status says running, then session.ping, job.status and job.cancel must answer while
+    /// it still runs (job.status still running after the ping; the cancel finds it running).
+    ControlWhileRunning {
+        client: usize,
+    },
     /// Submits a selftest, polls job.status until it has done `at` steps, then cancels it.
     CancelRunning {
         client: usize,
@@ -202,15 +215,26 @@ pub struct Job {
     name: String,
     /// Prop jobs: the property they add to J0.
     key: Option<String>,
+    // Everything below depends on real time (what a poll happened to see, wall-clock start
+    // times), so it stays out of tear's world state, which must replay identically.
     /// Distinct consecutive observed states.
+    #[serde(skip)]
     seen: Vec<String>,
     /// The first cancel's reply.
+    #[serde(skip)]
     cancel: Option<CancelObs>,
+    #[serde(skip)]
     progress: f64,
+    #[serde(skip)]
     frames_done: i64,
+    /// Wall-clock start time, only ever compared with other jobs' (start order).
+    #[serde(skip)]
     started_at: Option<f64>,
+    #[serde(skip)]
     error_code: Option<String>,
+    #[serde(skip)]
     events_checked: bool,
+    #[serde(skip)]
     judged: bool,
 }
 
@@ -226,8 +250,10 @@ pub struct Model {
     scene: Scene,
     jobs: Vec<Job>,
     /// Jobs seen queued together in one unfiltered job.list (indices into jobs).
+    #[serde(skip)]
     snapshots: Vec<Vec<usize>>,
     /// The scene may differ from what was last compared.
+    #[serde(skip)]
     dirty: bool,
     /// During a concurrent step: the views its actions saw, applied once all replies are in
     /// (their order is unknown, see [`see`]).
@@ -369,6 +395,7 @@ enum Plan {
     WaitTimeoutS(SubmitPlan),
     CancelRunning(SubmitPlan, i64),
     SyncProbe(SubmitPlan),
+    ControlWhileRunning(SubmitPlan),
     Nothing,
 }
 
@@ -611,6 +638,31 @@ fn execute(c: &mut Client, plan: &Plan) -> Result<Out, Failure> {
                 last = call(c, "job.status", json!({ "job_id": id }))?;
             }
             out.replies.push(last);
+            out.replies
+                .push(call(c, "job.cancel", json!({ "job_id": id }))?);
+            out.replies
+                .push(call(c, "job.status", json!({ "job_id": id }))?);
+        }
+        Plan::ControlWhileRunning(s) => {
+            let (cmd, params) = s.request();
+            let r = call(c, &cmd, params)?;
+            let id = r.result["job_id"].clone();
+            out.replies.push(r);
+            if !id.is_string() {
+                return Ok(out);
+            }
+            let mut last = call(c, "job.status", json!({ "job_id": id }))?;
+            for _ in 0..CANCEL_POLLS {
+                let st = last.result["state"].as_str().unwrap_or_default();
+                if st != "queued" {
+                    break;
+                }
+                last = call(c, "job.status", json!({ "job_id": id }))?;
+            }
+            out.replies.push(last);
+            out.replies.push(call(c, "session.ping", json!({}))?);
+            out.replies
+                .push(call(c, "job.status", json!({ "job_id": id }))?);
             out.replies
                 .push(call(c, "job.cancel", json!({ "job_id": id }))?);
             out.replies
@@ -1108,7 +1160,8 @@ fn client_of(op: &Op) -> usize {
         | Op::Edit { client, .. }
         | Op::Invalid { client, .. }
         | Op::WaitTimeoutS { client }
-        | Op::CancelRunning { client, .. } => *client % CLIENTS,
+        | Op::CancelRunning { client, .. }
+        | Op::ControlWhileRunning { client } => *client % CLIENTS,
         Op::Status { .. } | Op::List { .. } | Op::Drain | Op::SyncProbe => 0,
     }
 }
@@ -1176,6 +1229,13 @@ impl Jobs {
                     step_ms: *step_ms,
                 };
                 Plan::CancelRunning(submit(&spec, &Some(json!("critical")), false), *at)
+            }
+            Op::ControlWhileRunning { .. } => {
+                let spec = Spec::SelfTest {
+                    steps: LONG_STEPS,
+                    step_ms: LONG_STEP_MS,
+                };
+                Plan::ControlWhileRunning(submit(&spec, &Some(json!("critical")), false))
             }
             Op::SyncProbe => Plan::SyncProbe(submit(&Spec::Prop { value: 1 }, &None, true)),
             Op::Status { job } => match resolve(*job) {
@@ -1382,6 +1442,45 @@ impl Jobs {
                 Ok(json!("drained"))
             }
             Plan::SyncProbe(s) => self.sync_probe(app, m, s),
+            Plan::ControlWhileRunning(s) => {
+                let i = self.record_submit(m, s, &out.replies[0])?;
+                if out.replies.len() < 6 {
+                    return Ok(Value::Null);
+                }
+                let before = out.replies[1].clone().expect_ok("M-JOB-1")?;
+                see(m, i, &before)?;
+                if before["state"] != "running" {
+                    // Never seen running (other work ahead the whole time): no verdict on the
+                    // control plane, but the replies are still observed.
+                    let after = out.replies[3].clone().expect_ok("M-JOB-1")?;
+                    see(m, i, &after)?;
+                    apply_cancel(m, i, &out.replies[4], &out.replies[5])?;
+                    return Ok(json!({ "verdict": false }));
+                }
+                let ping = out.replies[2].clone().expect_ok("M-JOB-1@control")?;
+                if ping["pong"] != json!(true) {
+                    return Err(fail(
+                        "M-JOB-1@control",
+                        format!("session.ping answered {ping}"),
+                    ));
+                }
+                let after = out.replies[3].clone().expect_ok("M-JOB-1")?;
+                see(m, i, &after)?;
+                let cancel = out.replies[4].clone().expect_ok("M-JOB-2")?;
+                // Seen running before the ping; a ping (or cancel) that waited for the job
+                // would come back after it ended, and the next view would be terminal.
+                if after["state"] != "running" || cancel["status"] != "running" {
+                    return Err(fail(
+                        "M-JOB-1@control",
+                        format!(
+                            "{}: a {LONG_STEPS}×{LONG_STEP_MS} ms selftest seen running, then after session.ping job.status says {} and job.cancel says {}",
+                            m.jobs[i].id, after["state"], cancel["status"]
+                        ),
+                    ));
+                }
+                apply_cancel(m, i, &out.replies[4], &out.replies[5])?;
+                Ok(json!({ "verdict": true }))
+            }
             Plan::Nothing => Ok(Value::Null),
         }
     }
@@ -1454,18 +1553,6 @@ impl Jobs {
             }
         }
         let (perm, (id, msg)) = first_err.expect("a candidate");
-        if quiet && id == "M-JOB-2@scene" {
-            // The scene was read before the poll that found every job done. By the documented
-            // drain no job can run after that read, but BUG_DRAIN lets one: read again (now
-            // nothing can run) and if some order matches, the first read was overtaken.
-            let again = read_scene(&mut app.obs)?;
-            if candidates
-                .iter()
-                .any(|(_, sc)| compare_scene(sc, holder.as_ref(), &again).is_ok())
-            {
-                return Err(Failure::known_bug(BUG_DRAIN));
-            }
-        }
         let id = if id.starts_with("M-JOB-2") {
             id
         } else {
@@ -1527,7 +1614,12 @@ impl Jobs {
         observe(m, i, &r)?;
         if saw != Some(true) {
             if state == "queued" {
-                return Err(Failure::known_bug(BUG_DRAIN));
+                return Err(fail(
+                    "M-JOB-1@drain",
+                    format!(
+                        "{id} was queued when a synchronous probe was sent, yet the probe ran before it (didn't see {key})"
+                    ),
+                ));
             }
             // Seen running or done before the probe was sent: the probe runs after it.
             return Err(fail(
@@ -1799,11 +1891,11 @@ impl AppTest for Jobs {
             )
             .weight(6),
         ];
-        // SyncProbe hits a known bug nearly every time (the trial stops masked): offer it in one
-        // trial of 4 (by seed) so the others explore the rest.
-        if ctx.seed.is_multiple_of(4) {
-            out.push(Choice::exact(Op::SyncProbe));
-        }
+        out.push(Choice::exact(Op::SyncProbe));
+        out.push(Choice::generated(
+            "control_while_running",
+            op("ControlWhileRunning", vec![("client", client_gen())]),
+        ));
         // Each one queues 2 s of selftest: keep it rare.
         out.push(
             Choice::generated(
@@ -1891,7 +1983,10 @@ impl AppTest for Jobs {
         // (which judges the scene) after the step's edits are in the model.
         let mut idx: Vec<usize> = (0..plans.len()).collect();
         idx.sort_by_key(|&i| match plans[i] {
-            Plan::Submit(_) | Plan::WaitTimeoutS(_) | Plan::CancelRunning(..) => 0,
+            Plan::Submit(_)
+            | Plan::WaitTimeoutS(_)
+            | Plan::CancelRunning(..)
+            | Plan::ControlWhileRunning(_) => 0,
             Plan::Drain | Plan::SyncProbe(_) => 2,
             _ => 1,
         });
