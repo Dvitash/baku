@@ -27,6 +27,8 @@ pub mod schema;
 pub mod session;
 pub mod snapshot;
 pub mod spatial;
+#[cfg(test)]
+mod spec_defaults;
 
 use crate::HandlerRegistry;
 use serde_json::Value;

@@ -421,6 +421,21 @@ fn load_index(ctx: &mut CommandContext<'_>) -> Result<(Arc<OracleIndex>, f64, bo
     Ok((index, build_ms, false))
 }
 
+/// schema.search `limit`: 1..=100, default 20.
+pub(crate) fn search_limit(params: &Value) -> Result<usize, CommandError> {
+    match params.get("limit") {
+        None | Some(Value::Null) => Ok(20),
+        Some(value) => match value.as_u64() {
+            Some(n) if (1..=100).contains(&n) => Ok(n as usize),
+            _ => Err(CommandError::new(
+                ErrorCode::ValidationError,
+                "limit must be an integer between 1 and 100",
+            )
+            .with_hint("Start with the default 20; raise it only when you need a broader survey.")),
+        },
+    }
+}
+
 pub fn handle_search(ctx: &mut CommandContext<'_>, params: &Value) -> Result<Value, CommandError> {
     let query = params.get("query").and_then(Value::as_str).unwrap_or("");
     let tokens = tokenize(query);
@@ -446,21 +461,7 @@ pub fn handle_search(ctx: &mut CommandContext<'_>, params: &Value) -> Result<Val
         .get("headless_only")
         .and_then(Value::as_bool)
         .unwrap_or(false);
-    let limit = match params.get("limit") {
-        None | Some(Value::Null) => 20,
-        Some(value) => match value.as_u64() {
-            Some(n) if (1..=100).contains(&n) => n as usize,
-            _ => {
-                return Err(CommandError::new(
-                    ErrorCode::ValidationError,
-                    "limit must be an integer between 1 and 100",
-                )
-                .with_hint(
-                    "Start with the default 20; raise it only when you need a broader survey.",
-                ));
-            }
-        },
-    };
+    let limit = search_limit(params)?;
 
     let (index, build_ms, cached) = load_index(ctx)?;
     let (total_matches, items) = index.search(&tokens, category, headless_only, limit);

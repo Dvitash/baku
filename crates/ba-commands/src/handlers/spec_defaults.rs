@@ -1,0 +1,121 @@
+//! Every documented default of a timeout, limit, cap or budget parameter is the value the
+//! handler applies when the parameter is omitted. Driven by the spec registry: a parameter
+//! whose name says timeout/limit/max/budget and whose schema has a `default` (or whose
+//! description says it defaults to `config.<key>`) must have a resolver here, so a new
+//! parameter fails until its default is checked. Each resolver calls the code the handler
+//! itself uses with the parameter left out; config.set's documented defaults are checked
+//! against `BaConfig::default()`.
+
+use super::{jobs, python, schema};
+use ba_protocol::BaConfig;
+use ba_spec::specs::all_specs;
+use serde_json::{Value, json};
+
+/// The value \`command\` applies for \`param\` when it is omitted, under \`config\`.
+fn effective_default(command: &str, param: &str, config: &BaConfig) -> Option<Value> {
+    let none = json!({});
+    Some(match (command, param) {
+        ("job.list", "limit") => json!(jobs::JobFilter::from_params(&none).limit),
+        // The daemon answers job.wait with the same default (server.rs handle_job_wait).
+        ("job.wait", "timeout_ms") => {
+            json!(jobs::wait_timeout_from_params(&none, jobs::DEFAULT_WAIT_MS).as_millis() as u64)
+        }
+        ("python.exec" | "python.run_file", "timeout_ms") => {
+            json!(python::param_timeout(&none, python::default_timeout(config)).unwrap())
+        }
+        ("schema.search", "limit") => json!(schema::search_limit(&none).unwrap()),
+        _ => return None,
+    })
+}
+
+/// The key of "defaults to config.<key>" in a description.
+fn config_key(description: &str) -> Option<String> {
+    let (_, rest) = description.split_once("efaults to config.")?;
+    let key: String = rest
+        .chars()
+        .take_while(|c| c.is_ascii_alphanumeric() || *c == '_')
+        .collect();
+    (!key.is_empty()).then_some(key)
+}
+
+fn documented(name: &str) -> bool {
+    ["timeout", "limit", "max", "budget"]
+        .iter()
+        .any(|word| name.contains(word))
+}
+
+#[test]
+fn documented_defaults_are_the_applied_defaults() {
+    let defaults = serde_json::to_value(BaConfig::default()).unwrap();
+    let mut checked = 0;
+    let mut problems = Vec::new();
+    for spec in all_specs() {
+        let Some(properties) = spec.params_schema["properties"].as_object() else {
+            continue;
+        };
+        for (param, schema) in properties {
+            if spec.name == "config.set" {
+                // config.set takes the keys under values and flat (next to its own persist
+                // and apply_engine); both document the built-in defaults.
+                let keys = match param.as_str() {
+                    "values" => schema["properties"]
+                        .as_object()
+                        .cloned()
+                        .unwrap_or_default(),
+                    _ if defaults.get(param).is_some() => {
+                        [(param.clone(), schema.clone())].into_iter().collect()
+                    }
+                    _ => continue,
+                };
+                for (key, schema) in keys {
+                    if let Some(default) = schema.get("default") {
+                        checked += 1;
+                        if defaults.get(&key) != Some(default) {
+                            problems.push(format!(
+                                "config.set {key}: documents {default}, BaConfig::default() has {:?}",
+                                defaults.get(&key)
+                            ));
+                        }
+                    }
+                }
+                continue;
+            }
+            let description = schema["description"].as_str().unwrap_or_default();
+            let from_config = config_key(description);
+            if !documented(param) || (schema.get("default").is_none() && from_config.is_none()) {
+                continue;
+            }
+            checked += 1;
+            let Some(applied) = effective_default(&spec.name, param, &BaConfig::default()) else {
+                problems.push(format!(
+                    "{} {param}: documented default without a resolver in spec_defaults.rs",
+                    spec.name
+                ));
+                continue;
+            };
+            if let Some(default) = schema.get("default")
+                && applied.as_f64() != default.as_f64()
+            {
+                problems.push(format!(
+                    "{} {param}: documents {default}, applies {applied}",
+                    spec.name
+                ));
+            }
+            if let Some(key) = from_config {
+                // A non-default config value must flow through.
+                let mut config = serde_json::to_value(BaConfig::default()).unwrap();
+                config[&key] = json!(4321);
+                let config: BaConfig = serde_json::from_value(config).unwrap();
+                let applied = effective_default(&spec.name, param, &config);
+                if applied != Some(json!(4321)) {
+                    problems.push(format!(
+                        "{} {param}: documents config.{key}, applies {applied:?} with config.{key}=4321",
+                        spec.name
+                    ));
+                }
+            }
+        }
+    }
+    assert!(problems.is_empty(), "{}", problems.join("\n"));
+    assert!(checked >= 7, "only {checked} documented defaults found");
+}
