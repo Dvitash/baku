@@ -1,0 +1,62 @@
+// Shot review loop: build a two-shot scene, check every shot's framing at its first
+// and last frame, fix the failing ones with camera.fit, review the shots on one
+// contact sheet and render the sequence as a background job.
+const subject = ["Hero"]
+await tools.ba.session_reset({})
+await tools.ba.render_configure({ engine: "CYCLES", samples: 4, width: 320, height: 180, frame_start: 1, frame_end: 24 })
+await tools.ba.object_create({ type: "plane", name: "Ground", params: { size: 20 } })
+await tools.ba.object_create({ type: "cube", name: "Hero", location: [0, 0, 1] })
+await tools.ba.object_create({ type: "light", name: "Sun", params: { light_type: "SUN", energy: 3 }, rotation_degrees: [40, 0, 30] })
+await tools.ba.anim_keyframe({ object: "Hero", data_path: "location", keys: [[1, [0, 0, 1]], [24, [3, 0, 1]]] })
+await tools.ba.camera_configure({ name: "CamWide", location: [0, -12, 4], look_at: [1.5, 0, 1] })
+// CamClose starts too close: the cube leaves its frame as it moves.
+await tools.ba.camera_configure({ name: "CamClose", location: [0, -4, 1.5], look_at: [0, 0, 1], lens: 70 })
+await tools.ba.marker_add({ name: "sh010", frame: 1, camera: "CamWide" })
+await tools.ba.marker_add({ name: "sh020", frame: 13, camera: "CamClose" })
+
+// Python only for what no command covers (here: a temp dir); read its health block
+// instead of writing a check script.
+const py = await tools.ba.python_exec({ code: "import tempfile\nresult = tempfile.mkdtemp(prefix='ba-shots-')" })
+const outDir = py.result
+const health = { no_material: py.health.no_material ?? null, invalid_drivers: py.health.invalid_drivers ?? null }
+
+const { shots } = await tools.ba.marker_shots({})
+const framing = []
+for (const shot of shots) {
+  const check = async () => {
+    const rows = []
+    for (const frame of [shot.frame_start, shot.frame_end]) {
+      const p = await tools.ba.camera_project({ camera: shot.camera, objects: subject, frame })
+      const row = p.objects[0]
+      rows.push({ frame, in_frame: row.in_frame, cropped: row.cropped, visible_fraction: row.visible_fraction })
+    }
+    return rows
+  }
+  const before = await check()
+  const failing = before.filter((row) => !row.in_frame || row.cropped.length > 0)
+  let fit = null
+  if (failing.length > 0) {
+    try {
+      // Fit at the worst frame; the re-check below confirms both ends.
+      fit = await tools.ba.camera_fit({ camera: shot.camera, objects: subject, frame: failing.at(-1).frame, fill: 0.5, apply: true })
+    } catch (e) {
+      // Errors throw "CODE: message ... Fix: hint" with the error JSON on line 2.
+      const error = JSON.parse(e.message.split("\n")[1])
+      if (!error.retryable) throw e
+      fit = await tools.ba.camera_fit({ camera: shot.camera, objects: subject, frame: failing.at(-1).frame, fill: 0.5, apply: true })
+    }
+  }
+  framing.push({ shot: shot.name, camera: shot.camera, before, fixed: fit?.applied ?? false, after: fit ? await check() : before })
+}
+
+const sheet = await tools.ba.render_contact_sheet({ shots: true, per_shot: 2, preview_mode: "scene", tile_width: 160, tile_height: 90, path: outDir + "/shots.png" })
+const job = await tools.ba.render_sequence({ out_dir: outDir + "/seq", frame_start: 1, frame_end: 24, frame_step: 4, background: true })
+const done = await tools.ba.job_wait({ job_id: job.job_id, timeout_s: 300 })
+
+return {
+  health,
+  shots: shots.map((s) => `${s.name} ${s.camera} ${s.frame_start}-${s.frame_end}`),
+  framing,
+  contact_sheet: { path: sheet.path, tiles_rendered: sheet.cache.tiles_rendered, tiles_reused: sheet.cache.tiles_reused },
+  sequence: { state: done.state, frames: done.result?.frames_rendered, out_dir: done.result?.out_dir },
+}

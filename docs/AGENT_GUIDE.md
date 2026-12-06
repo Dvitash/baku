@@ -4,11 +4,222 @@
 > animating and rendering a Blender scene through typed commands.
 >
 > The Rust rewrite keeps Blender in-process. `ba` is a thin client; a warm
-> `ba-daemon` owns the scene, GPU context and shader caches. Treat
+> `ba-daemon` owns the scene, GPU context and shader caches. Drive it from code mode
+> (`tools.ba.*` over `ba mcp`, next section) when your harness has it; the `ba` CLI
+> is the first-class alternative for shells. Treat
 > `ba commands`, `ba describe <command>`, `ba search <text>` and the generated
 > `docs/COMMANDS.md` as the single source of truth for parameters.
 
-## Fast path: use these instead of scripts and loops
+## Code mode (recommended)
+
+Code mode is the recommended way in: the agent writes a short JavaScript program that
+calls blender-agent's MCP tools as `await tools.ba.<tool>(args)` (OpenCode's code
+mode, the `execute` tool), so loops, checks and fixes run in one program instead of one
+model step per call. Tool names are command names with `_` for `.`
+(`camera.project` -> `tools.ba.camera_project`); arguments and results are the
+commands' params and results. The CLI below stays first-class for shells and scripts.
+
+**Wire it.** Name the server `ba` so the tools are `tools.ba.*`. A local OpenCode
+starts `ba mcp` over stdio (project `opencode.json`):
+
+```json
+{
+  "mcp": {
+    "ba": {
+      "type": "local",
+      "command": ["ba", "mcp", "--session", "shots"],
+      "environment": { "BLENDER_AGENT_GPU": "1" }
+    }
+  }
+}
+```
+
+Leave out `BLENDER_AGENT_GPU` for a GPU-free session (Cycles renders on the CPU). For
+agents on another machine, run `ba mcp --listen 127.0.0.1:8765 --session-per-client
+--token-file PATH` on the render machine and point the client at it (`"type":
+"remote", "url": "http://HOST:8765/mcp"`, `"headers": {"Authorization": "Bearer
+<token>"}`); README, "MCP over HTTP", has the details. Keep the default tool list:
+the `outputSchema`s are what give scripts typed results. `ba mcp --no-output-schema`
+is only for direct-MCP clients (no code mode) that send every tool definition to the
+model on each step.
+
+**Find tools.** `await search({ query: "camera framing", namespace: "ba" })` lists
+matching tools with their signatures; `tools.ba.ba_describe({ command: "camera.fit" })`
+returns one command's full spec (long parameter text, examples, side effects, cost).
+
+**Errors.** A failed call throws an `Error` whose `message` is the error line
+`CODE: message (params: ...) Fix: hint`, then the error object as JSON on the second
+line (`{code, message, retryable, fix_hint?, params?, details?}`; docs/PROTOCOL.md
+section 6). Branch on the code, follow `fix_hint`, and retry unchanged only when
+`retryable` is true. OpenCode checks arguments against the tool's input schema
+before calling, so a wrong type can throw its own `Invalid arguments ...` message,
+which has no JSON line.
+
+```js
+async function call(tool, args, attempts = 2) {
+  for (let attempt = 1; ; attempt++) {
+    try {
+      return await tools.ba[tool](args)
+    } catch (e) {
+      const json = e.message.split("\n")[1]
+      const error = json ? JSON.parse(json) : { code: "INVALID_ARGUMENTS", retryable: false }
+      if (!error.retryable || attempt >= attempts) throw e
+    }
+  }
+}
+```
+
+### Example: check, fix and render every shot
+
+Builds a two-shot scene, runs a Python step and reads its health block, lists the
+shots, projects the subject at each shot's first and last frame, fixes failing
+framings with `camera.fit`, reviews the shots on one contact sheet and renders the
+sequence as a background job. It runs as is in a GPU-free session (Cycles on the CPU,
+tiny frames). The file is docs/examples/code-mode-shots.js;
+`node docs/examples/run-code-mode.mjs docs/examples/code-mode-shots.js --session demo`
+runs it outside OpenCode the way code mode does, and a test runs it on every
+`cargo test`.
+
+<!-- docs/examples/code-mode-shots.js (kept identical by crates/ba-cli/tests/code_mode_example.rs) -->
+```js
+// Shot review loop: build a two-shot scene, check every shot's framing at its first
+// and last frame, fix the failing ones with camera.fit, review the shots on one
+// contact sheet and render the sequence as a background job.
+const subject = ["Hero"]
+await tools.ba.session_reset({})
+await tools.ba.render_configure({ engine: "CYCLES", samples: 4, width: 320, height: 180, frame_start: 1, frame_end: 24 })
+await tools.ba.object_create({ type: "plane", name: "Ground", params: { size: 20 } })
+await tools.ba.object_create({ type: "cube", name: "Hero", location: [0, 0, 1] })
+await tools.ba.object_create({ type: "light", name: "Sun", params: { light_type: "SUN", energy: 3 }, rotation_degrees: [40, 0, 30] })
+await tools.ba.anim_keyframe({ object: "Hero", data_path: "location", keys: [[1, [0, 0, 1]], [24, [3, 0, 1]]] })
+await tools.ba.camera_configure({ name: "CamWide", location: [0, -12, 4], look_at: [1.5, 0, 1] })
+// CamClose starts too close: the cube leaves its frame as it moves.
+await tools.ba.camera_configure({ name: "CamClose", location: [0, -4, 1.5], look_at: [0, 0, 1], lens: 70 })
+await tools.ba.marker_add({ name: "sh010", frame: 1, camera: "CamWide" })
+await tools.ba.marker_add({ name: "sh020", frame: 13, camera: "CamClose" })
+
+// Python only for what no command covers (here: a temp dir); read its health block
+// instead of writing a check script.
+const py = await tools.ba.python_exec({ code: "import tempfile\nresult = tempfile.mkdtemp(prefix='ba-shots-')" })
+const outDir = py.result
+const health = { no_material: py.health.no_material ?? null, invalid_drivers: py.health.invalid_drivers ?? null }
+
+const { shots } = await tools.ba.marker_shots({})
+const framing = []
+for (const shot of shots) {
+  const check = async () => {
+    const rows = []
+    for (const frame of [shot.frame_start, shot.frame_end]) {
+      const p = await tools.ba.camera_project({ camera: shot.camera, objects: subject, frame })
+      const row = p.objects[0]
+      rows.push({ frame, in_frame: row.in_frame, cropped: row.cropped, visible_fraction: row.visible_fraction })
+    }
+    return rows
+  }
+  const before = await check()
+  const failing = before.filter((row) => !row.in_frame || row.cropped.length > 0)
+  let fit = null
+  if (failing.length > 0) {
+    try {
+      // Fit at the worst frame; the re-check below confirms both ends.
+      fit = await tools.ba.camera_fit({ camera: shot.camera, objects: subject, frame: failing.at(-1).frame, fill: 0.5, apply: true })
+    } catch (e) {
+      // Errors throw "CODE: message ... Fix: hint" with the error JSON on line 2.
+      const error = JSON.parse(e.message.split("\n")[1])
+      if (!error.retryable) throw e
+      fit = await tools.ba.camera_fit({ camera: shot.camera, objects: subject, frame: failing.at(-1).frame, fill: 0.5, apply: true })
+    }
+  }
+  framing.push({ shot: shot.name, camera: shot.camera, before, fixed: fit?.applied ?? false, after: fit ? await check() : before })
+}
+
+const sheet = await tools.ba.render_contact_sheet({ shots: true, per_shot: 2, preview_mode: "scene", tile_width: 160, tile_height: 90, path: outDir + "/shots.png" })
+const job = await tools.ba.render_sequence({ out_dir: outDir + "/seq", frame_start: 1, frame_end: 24, frame_step: 4, background: true })
+const done = await tools.ba.job_wait({ job_id: job.job_id, timeout_s: 300 })
+
+return {
+  health,
+  shots: shots.map((s) => `${s.name} ${s.camera} ${s.frame_start}-${s.frame_end}`),
+  framing,
+  contact_sheet: { path: sheet.path, tiles_rendered: sheet.cache.tiles_rendered, tiles_reused: sheet.cache.tiles_reused },
+  sequence: { state: done.state, frames: done.result?.frames_rendered, out_dir: done.result?.out_dir },
+}
+```
+
+It returns the health facts (`no_material: Ground, Hero`), the shots
+(`sh010 CamWide 1-12`, `sh020 CamClose 13-24`), sh020's framing before (cropped at
+frame 13, out of frame at 24) and after the fit (in frame, uncropped at both ends),
+the contact-sheet path with its tile counts and the finished sequence job.
+
+### Recipes
+
+Apply each validation issue's ready-made fix, then check again (placeholders in
+`<angle brackets>` need a value only you can choose):
+
+```js
+const { issues } = await tools.ba.scene_validate({})
+for (const issue of issues) {
+  if (!issue.fix || JSON.stringify(issue.fix.params).includes("<")) continue
+  await tools.ba[issue.fix.command.replaceAll(".", "_")](issue.fix.params)
+}
+return (await tools.ba.scene_validate({})).issues
+```
+
+Framing of one subject through every camera over a range:
+
+```js
+const cameras = await tools.ba.scene_inspect({ type_filter: "CAMERA", compact: true })
+const report = []
+for (const { name } of cameras.objects) {
+  const p = await tools.ba.camera_project({ camera: name, objects: ["Hero"], frame_start: 1, frame_end: 48 })
+  const row = p.objects[0]
+  report.push({ camera: name, frames_in_frame: row.frames_in_frame, cropped: row.cropped })
+}
+return report
+```
+
+Rest many objects on whatever is below them:
+
+```js
+const props = await tools.ba.scene_inspect({ name_prefix: "Crate", compact: true })
+const missed = []
+for (const { name } of props.objects) {
+  const drop = await tools.ba.object_drop({ name })
+  if (!drop.moved) missed.push({ name, reason: drop.reason })
+}
+return missed
+```
+
+Snapshot, change, see exactly what changed, undo if it is not what you meant:
+
+```js
+await tools.ba.snapshot_save({ name: "before-move" })
+await tools.ba.object_transform({ name: "Hero", location: [2, 0, 1] })
+const diff = await tools.ba.snapshot_diff({ name: "before-move" })
+const others = diff.modified.filter((m) => m.name !== "Hero")
+if (others.length > 0) await tools.ba.snapshot_restore({ name: "before-move" })
+return { changed: diff.modified, restored: others.length > 0 }
+```
+
+Render only the shots whose tiles changed since the last shot contact sheet (the
+first sheet in a session renders every shot; shot tiles default to eevee_fast, so a
+GPU-free session passes `preview_mode: "scene"` with a Cycles scene):
+
+```js
+const sheet = await tools.ba.render_contact_sheet({ shots: true })
+const jobs = []
+for (const shot of sheet.shots.filter((s) => s.rendered_frames.length > 0)) {
+  const job = await tools.ba.render_sequence({ out_dir: "/tmp/seq/" + shot.name, frame_start: shot.frame_start, frame_end: shot.frame_end, background: true })
+  jobs.push(job.job_id)
+}
+for (const job_id of jobs) {
+  const done = await tools.ba.job_wait({ job_id, timeout_s: 600 })
+  if (done.state !== "succeeded") throw new Error(job_id + " " + JSON.stringify(done.error))
+}
+return jobs
+```
+
+## CLI fast path: use these instead of scripts and loops
 
 ```bash
 # Long work: queue it and block on the job; never sleep-loop or poll job.status.

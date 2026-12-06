@@ -172,7 +172,7 @@ ba --session demo material.create --json '{
   "roughness": 0.6,
   "noise_scale": 9.0,
   "bump_strength": 0.2,
-  "assign_to": ["Hero"]
+  "objects": ["Hero"]
 }'
 ba --session demo camera.configure --json '{
   "name": "Cam",
@@ -209,7 +209,14 @@ agent can judge the image without loading it. `preview_mode` is
 `eevee_full` (production fidelity). See `docs/AGENT_GUIDE.md` for the observe-act
 loop, snapshots, jobs and pool habits.
 
-### Batch and MCP
+### Code mode, batch and MCP
+
+For agents, code mode is the recommended front door: an OpenCode agent writes a short
+JavaScript program against `ba mcp` (`await tools.ba.camera_project({...})`), so loops,
+checks and fixes run in one step with typed results. docs/AGENT_GUIDE.md, "Code mode",
+has the setup, error handling, a complete tested example
+(docs/examples/code-mode-shots.js) and recipes. The `ba` CLI above stays first-class
+for shells and scripts.
 
 ```bash
 # One socket connection, one JSON result per line.
