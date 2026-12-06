@@ -428,6 +428,9 @@ fn finish(
         "result": run.result,
         "serializable": run.serializable,
         "exec_ms": run.exec_ms,
+        // Documented in result_schema for both python commands; ensure_ok turns a timeout
+        // into a TIMEOUT error, so a successful result always reports false.
+        "timed_out": run.timed_out,
     });
     if let Some((key, value)) = extra {
         out[key] = value;

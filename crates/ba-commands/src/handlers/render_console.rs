@@ -118,7 +118,10 @@ pub(crate) fn apply(
 }
 
 /// Run a render handler with the console captured, then report what Blender printed.
-pub(crate) fn run_captured(
+///
+/// Public so `tests/render_console_capture.rs`, its own test binary, can exercise the fd
+/// redirection in isolation: it redirects the process-wide fds 1 and 2.
+pub fn run_captured(
     f: impl FnOnce() -> Result<Value, CommandError>,
 ) -> Result<Value, CommandError> {
     let capture = Capture::start();
@@ -247,40 +250,5 @@ mod tests {
         );
         let clean = apply(Ok(json!({"a": 1})), scan("nothing\n")).unwrap();
         assert_eq!(clean, json!({"a": 1}));
-    }
-
-    #[test]
-    fn capture_reads_c_stdio_and_restores_the_console() {
-        // Inject the failure the way EEVEE does (buffered C printf) plus a CLOG-style
-        // stderr line, and check both reach the report while the fds come back.
-        let before = unsafe { libc::dup(1) };
-        assert!(before >= 0);
-        let result = run_captured(|| {
-            unsafe {
-                libc::printf(
-                    c"Error: Could not allocate shadow atlas. Most likely out of GPU memory.\n"
-                        .as_ptr(),
-                );
-            }
-            let line = b"Error: Shadow buffer full, may result in missing shadows\n";
-            unsafe {
-                libc::write(2, line.as_ptr().cast(), line.len());
-            }
-            Ok(json!({"path": "/tmp/x.png", "warnings": []}))
-        });
-        let err = result.unwrap_err();
-        let details = err.details.unwrap();
-        assert_eq!(details["gpu_messages"].as_array().unwrap().len(), 1);
-        assert_eq!(details["degraded_messages"].as_array().unwrap().len(), 1);
-        // fd 1 points at the original target again.
-        let same = unsafe {
-            let mut a: libc::stat = std::mem::zeroed();
-            let mut b: libc::stat = std::mem::zeroed();
-            libc::fstat(1, &mut a);
-            libc::fstat(before, &mut b);
-            libc::close(before);
-            a.st_dev == b.st_dev && a.st_ino == b.st_ino
-        };
-        assert!(same);
     }
 }

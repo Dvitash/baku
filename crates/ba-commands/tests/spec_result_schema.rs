@@ -268,6 +268,32 @@ fn every_safe_command_result_matches_its_result_schema() {
         }
     }
 
+    // python.exec / python.run_file are listed as side-effecting above, so their documented
+    // examples are skipped; a harmless script must still produce a result that matches the
+    // published schema (this is where python.exec's missing `timed_out` went unseen).
+    let script = dir.join("probe.py");
+    fs::write(&script, "result = {'ok': True}\n").unwrap();
+    for (cmd, params) in [
+        ("python.exec", json!({"code": "result = {'ok': True}"})),
+        (
+            "python.run_file",
+            json!({"path": script.to_string_lossy(), "params": {"a": 1}}),
+        ),
+    ] {
+        let spec = specs.get(cmd).expect("python spec");
+        let result = handlers
+            .dispatch(cmd, &params, &engine, &mut state, &mut cfg, &specs)
+            .unwrap_or_else(|error| panic!("{cmd} failed: {} ({:?})", error.message, error.code));
+        let errs = ba_spec::validator::validate_params(&result, &spec.result_schema);
+        assert!(
+            errs.is_empty(),
+            "{cmd} result does not match its result_schema: {}\n  result: {}",
+            errs.join("; "),
+            truncate(&result)
+        );
+        results += 1;
+    }
+
     set_config_path_override(None);
     let _ = fs::remove_dir_all(&dir);
 
