@@ -228,6 +228,7 @@ fn error_code_name(code: ErrorCode) -> &'static str {
         ErrorCode::BlenderError => "BLENDER_ERROR",
         ErrorCode::JobCancelled => "JOB_CANCELLED",
         ErrorCode::Timeout => "TIMEOUT",
+        ErrorCode::ScriptError => "SCRIPT_ERROR",
         ErrorCode::InternalError => "INTERNAL_ERROR",
     }
 }

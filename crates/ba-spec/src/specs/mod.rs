@@ -21,6 +21,7 @@ pub mod render;
 pub mod rig;
 pub mod scene;
 pub mod schema;
+pub mod script;
 pub mod session;
 pub mod snapshot;
 pub mod spatial;
@@ -56,6 +57,7 @@ pub fn find_spec(name: &str) -> Option<CommandSpec> {
         "asset" => asset::specs(),
         "schema" => schema::specs(),
         "python" => python::specs(),
+        "script" => script::specs(),
         "addon" => addon::specs(),
         "rna" | "ops" => escape::specs(),
         _ => return None,
@@ -94,6 +96,7 @@ pub fn all_specs() -> Vec<CommandSpec> {
     out.extend(asset::specs());
     out.extend(schema::specs());
     out.extend(python::specs());
+    out.extend(script::specs());
     out.extend(addon::specs());
     out.extend(escape::specs());
     out.extend(spatial::specs());

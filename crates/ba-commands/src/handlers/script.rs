@@ -1,0 +1,546 @@
+//! script.run: runs a confined JavaScript program (psychoscript) that calls ba commands.
+//!
+//! Blender may only be touched from the actor thread, and host functions must be
+//! `'static`, so the program runs on a scoped thread of its own while this thread
+//! serves its ba calls over a channel: each call goes through the same deprecated-name
+//! canonicalisation, validation and dispatch as a socket request, without the socket.
+//! Without the `script` cargo feature the command reports that it is not built in.
+
+use crate::{CommandContext, HandlerRegistry};
+use ba_protocol::{BaConfig, CommandError, ErrorCode};
+use serde_json::Value;
+
+/// The program's wall-clock budget: timeout_ms, else config.default_timeout_ms.
+pub fn timeout_ms(params: &Value, config: &BaConfig) -> u64 {
+    params
+        .get("timeout_ms")
+        .and_then(Value::as_u64)
+        .unwrap_or(config.default_timeout_ms)
+        .max(1)
+}
+
+/// The cap on the program's reachable memory in MiB.
+pub fn max_heap_mb(params: &Value) -> u64 {
+    params
+        .get("max_heap_mb")
+        .and_then(Value::as_u64)
+        .unwrap_or(1024)
+        .max(1)
+}
+
+/// The cap on the bytes of logs and result kept.
+pub fn max_output_bytes(params: &Value) -> u64 {
+    params
+        .get("max_output_bytes")
+        .and_then(Value::as_u64)
+        .unwrap_or(4 << 20)
+        .max(1)
+}
+
+pub fn register(reg: &mut HandlerRegistry) {
+    reg.register("script.run", run);
+}
+
+#[cfg(not(feature = "script"))]
+fn run(_ctx: &mut CommandContext<'_>, _params: &Value) -> Result<Value, CommandError> {
+    Err(CommandError::new(
+        ErrorCode::InvalidState,
+        "script.run is not built into this ba-daemon (cargo feature 'script')",
+    )
+    .with_hint("Rebuild with `cargo build --release -p ba-daemon --features script`, or chain commands with ba batch."))
+}
+
+#[cfg(feature = "script")]
+fn run(ctx: &mut CommandContext<'_>, params: &Value) -> Result<Value, CommandError> {
+    vm::run(ctx, params)
+}
+
+#[cfg(feature = "script")]
+mod vm {
+    use super::*;
+    use psychoscript::{
+        DiagnosticKind, Failure, HostError, HostFunction, HostValue, Limits, Namespace, Outcome,
+        Resolved, Runtime, TypedKind,
+    };
+    use serde_json::{Map, json};
+    use std::collections::BTreeMap;
+    use std::sync::mpsc::{self, Sender};
+    use std::sync::{Arc, OnceLock};
+    use std::time::Instant;
+
+    /// Stack for the program's thread: the VM recurses with the program's calls.
+    const VM_STACK_BYTES: usize = 64 << 20;
+    /// ba results nest deeper than the VM's default of 32 (scene graphs, node trees).
+    const MAX_VALUE_DEPTH: usize = 128;
+
+    enum Msg {
+        Call {
+            cmd: String,
+            params: Value,
+            location: Option<(u32, u32)>,
+            reply: Sender<Result<Value, CommandError>>,
+        },
+        /// `bulk.mesh_upload`: typed-array geometry for `ba_mesh_upload`, without JSON.
+        MeshUpload {
+            mesh: Result<MeshArrays, CommandError>,
+            location: Option<(u32, u32)>,
+            reply: Sender<Result<Value, CommandError>>,
+        },
+        Done(Outcome),
+        Panicked,
+    }
+
+    struct MeshArrays {
+        object: String,
+        positions: Vec<f32>,
+        face_vertices: Vec<i32>,
+        face_sizes: Vec<i32>,
+        smooth: bool,
+    }
+
+    #[derive(Default)]
+    struct Stats {
+        count: u64,
+        ms: f64,
+        commands: BTreeMap<String, (u64, u64, f64)>,
+        first_error: Option<Value>,
+        last_error: Option<CommandError>,
+    }
+
+    fn handlers() -> &'static HandlerRegistry {
+        static HANDLERS: OnceLock<HandlerRegistry> = OnceLock::new();
+        HANDLERS.get_or_init(HandlerRegistry::new)
+    }
+
+    pub(super) fn run(ctx: &mut CommandContext<'_>, params: &Value) -> Result<Value, CommandError> {
+        let code = params
+            .get("code")
+            .and_then(Value::as_str)
+            .unwrap_or_default()
+            .to_string();
+        let data = params.get("params").cloned().unwrap_or_else(|| json!({}));
+        let limits = Limits {
+            timeout_ms: Some(super::timeout_ms(params, ctx.config)),
+            max_heap_bytes: Some(super::max_heap_mb(params) << 20),
+            max_output_bytes: Some(super::max_output_bytes(params) as usize),
+            max_value_depth: Some(MAX_VALUE_DEPTH),
+            ..Limits::default()
+        };
+        // Every command with a handler, except those that need the socket or would recurse.
+        let commands: Arc<Vec<String>> = Arc::new(
+            ctx.registry
+                .names()
+                .into_iter()
+                .filter(|name| ctx.registered_commands.contains(name))
+                .filter(|name| name != "script.run" && !name.starts_with("job."))
+                .collect(),
+        );
+
+        let started = Instant::now();
+        let mut stats = Stats::default();
+        let (tx, rx) = mpsc::channel::<Msg>();
+        let outcome = std::thread::scope(|scope| {
+            let program_tx = tx.clone();
+            let spawned = std::thread::Builder::new()
+                .name("ba-script".into())
+                .stack_size(VM_STACK_BYTES)
+                .spawn_scoped(scope, move || {
+                    // A panic must not cross the scope into the actor thread.
+                    let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                        execute(&code, data, limits, commands, program_tx.clone())
+                    }));
+                    let _ = program_tx.send(match outcome {
+                        Ok(outcome) => Msg::Done(outcome),
+                        Err(_) => Msg::Panicked,
+                    });
+                });
+            drop(tx);
+            if let Err(error) = spawned {
+                return Err(CommandError::new(
+                    ErrorCode::InternalError,
+                    format!("could not start the script thread: {error}"),
+                ));
+            }
+            loop {
+                match rx.recv() {
+                    Ok(Msg::Call {
+                        cmd,
+                        params,
+                        location,
+                        reply,
+                    }) => {
+                        let result = call(ctx, &cmd, params, location, &mut stats);
+                        let _ = reply.send(result);
+                    }
+                    Ok(Msg::MeshUpload {
+                        mesh,
+                        location,
+                        reply,
+                    }) => {
+                        let started = Instant::now();
+                        let result = mesh.and_then(|mesh| mesh_upload(ctx, &mesh));
+                        record(&mut stats, "bulk.mesh_upload", &result, location, started);
+                        let _ = reply.send(result);
+                    }
+                    Ok(Msg::Done(outcome)) => break Ok(outcome),
+                    Ok(Msg::Panicked) => {
+                        break Err(CommandError::new(
+                            ErrorCode::InternalError,
+                            "the script VM panicked; the session is unaffected",
+                        ));
+                    }
+                    Err(_) => {
+                        break Err(CommandError::new(
+                            ErrorCode::InternalError,
+                            "the script thread ended without an outcome",
+                        ));
+                    }
+                }
+            }
+        })?;
+        finish(outcome, stats, started)
+    }
+
+    /// One ba call from the program, run here on the actor thread.
+    fn call(
+        ctx: &mut CommandContext<'_>,
+        cmd: &str,
+        mut params: Value,
+        location: Option<(u32, u32)>,
+        stats: &mut Stats,
+    ) -> Result<Value, CommandError> {
+        let started = Instant::now();
+        let result = ba_spec::deprecated::canonicalize(cmd, &mut params)
+            .map_err(|message| {
+                CommandError::new(
+                    ErrorCode::ValidationError,
+                    format!("Invalid parameters for '{cmd}': {message}"),
+                )
+                .with_hint(format!(
+                    "Run `ba describe {cmd}` to see the parameter names."
+                ))
+            })
+            .and_then(|warnings| {
+                let mut value = handlers().dispatch(
+                    cmd,
+                    &params,
+                    ctx.engine,
+                    ctx.state,
+                    ctx.config,
+                    ctx.registry,
+                )?;
+                ba_spec::deprecated::attach_warnings(&mut value, &warnings);
+                Ok(value)
+            });
+        record(stats, cmd, &result, location, started);
+        result
+    }
+
+    fn record(
+        stats: &mut Stats,
+        cmd: &str,
+        result: &Result<Value, CommandError>,
+        location: Option<(u32, u32)>,
+        started: Instant,
+    ) {
+        let ms = started.elapsed().as_secs_f64() * 1000.0;
+        stats.count += 1;
+        stats.ms += ms;
+        let entry = stats.commands.entry(cmd.to_string()).or_default();
+        entry.0 += 1;
+        entry.2 += ms;
+        if let Err(error) = result {
+            entry.1 += 1;
+            if stats.first_error.is_none() {
+                let mut first =
+                    json!({"command": cmd, "code": error.code.as_str(), "message": error.message});
+                if let Some(hint) = &error.fix_hint {
+                    first["fix_hint"] = json!(hint);
+                }
+                if let Some((line, column)) = location {
+                    first["line"] = json!(line);
+                    first["column"] = json!(column);
+                }
+                stats.first_error = Some(first);
+            }
+            stats.last_error = Some(error.clone());
+        }
+    }
+
+    /// Replace a mesh object's geometry from flat arrays (xyz per vertex; face vertex
+    /// indices and per-face sizes), as mesh.from_data does without JSON.
+    fn mesh_upload(ctx: &mut CommandContext<'_>, mesh: &MeshArrays) -> Result<Value, CommandError> {
+        let invalid = |message: &str| {
+            CommandError::new(ErrorCode::ValidationError, format!("bulk.mesh_upload: {message}"))
+                .with_hint("Pass {object, positions: Float32Array (x, y, z per vertex), face_vertices: Int32Array, face_sizes: Int32Array}.")
+        };
+        if !mesh.positions.len().is_multiple_of(3) {
+            return Err(invalid("positions length must be a multiple of 3"));
+        }
+        let corners: i64 = mesh.face_sizes.iter().map(|size| i64::from(*size)).sum();
+        if mesh.face_sizes.iter().any(|size| *size < 3)
+            || corners != mesh.face_vertices.len() as i64
+        {
+            return Err(invalid(
+                "face_sizes must be at least 3 each and sum to face_vertices' length",
+            ));
+        }
+        let vertices = (mesh.positions.len() / 3) as i64;
+        if mesh
+            .face_vertices
+            .iter()
+            .any(|index| i64::from(*index) >= vertices || *index < 0)
+        {
+            return Err(invalid("face_vertices holds an index outside positions"));
+        }
+        ctx.state.dirty = true;
+        ctx.engine
+            .mesh_upload(
+                &mesh.object,
+                &mesh.positions,
+                &mesh.face_vertices,
+                &mesh.face_sizes,
+                mesh.smooth,
+            )
+            .map_err(crate::handlers::scene::shim_err)?;
+        if !mesh.smooth {
+            crate::handlers::mesh::set_smooth(ctx.engine, &mesh.object, false)?;
+        }
+        Ok(json!({"object": mesh.object, "vertices": vertices, "polygons": mesh.face_sizes.len()}))
+    }
+
+    fn execute(
+        code: &str,
+        data: Value,
+        limits: Limits,
+        commands: Arc<Vec<String>>,
+        tx: Sender<Msg>,
+    ) -> Outcome {
+        let bulk = bulk(tx.clone());
+        let ba = namespace(commands, tx);
+        let data = HostValue::from_json(&data);
+        Runtime::make()
+            .globals(move |_| {
+                [
+                    ("ba", HostValue::from(ba.clone())),
+                    ("bulk", bulk.clone()),
+                    ("params", data.clone()),
+                ]
+            })
+            .limits(limits)
+            .offload(false)
+            .execute(code)
+    }
+
+    /// The `ba` global: `ba.<category>.<command>(params)` for every callable command.
+    fn namespace(commands: Arc<Vec<String>>, tx: Sender<Msg>) -> Namespace {
+        let listed = Arc::clone(&commands);
+        Namespace::new(
+            move |path| {
+                let prefix: Vec<String> = path.iter().map(|key| key.to_string()).collect();
+                let mut keys: Vec<String> = listed
+                    .iter()
+                    .filter_map(|name| {
+                        let parts: Vec<&str> = name.split('.').collect();
+                        (parts.len() > prefix.len() && parts[..prefix.len()] == prefix[..])
+                            .then(|| parts[prefix.len()].to_string())
+                    })
+                    .collect();
+                keys.dedup();
+                Ok(keys.into_iter().map(Into::into).collect())
+            },
+            move |path| -> Resolved {
+                let name = path
+                    .iter()
+                    .map(|key| key.to_string())
+                    .collect::<Vec<_>>()
+                    .join(".");
+                if commands.contains(&name) {
+                    command_fn(name, tx.clone()).into()
+                } else {
+                    Failure::missing(format!(
+                        "No command ba.{name}: script.run calls a command as ba.<category>.<command>(params); run `ba commands` to list them."
+                    ))
+                    .into()
+                }
+            },
+        )
+    }
+
+    fn command_fn(cmd: String, tx: Sender<Msg>) -> HostFunction {
+        HostFunction::new(move |args, call| {
+            let params = match args.first() {
+                None | Some(HostValue::Undefined) | Some(HostValue::Null) => json!({}),
+                Some(value) => value.to_json().unwrap_or(Value::Null),
+            };
+            let (reply, answer) = mpsc::channel();
+            let sent = tx.send(Msg::Call {
+                cmd: cmd.clone(),
+                params,
+                location: call.location(),
+                reply,
+            });
+            match sent.ok().and_then(|()| answer.recv().ok()) {
+                Some(Ok(value)) => Ok(HostValue::from_json(&value)),
+                Some(Err(error)) => Err(error_value(&cmd, &error)),
+                None => Err(HostValue::Error(Box::new(HostError::new(format!(
+                    "{cmd}: the session is no longer serving this script"
+                ))))),
+            }
+        })
+    }
+
+    /// The `bulk` global: calls that take typed arrays, read in place by the program's thread.
+    fn bulk(tx: Sender<Msg>) -> HostValue {
+        let upload = HostFunction::new(move |args, call| {
+            let mesh = mesh_arrays(args.first());
+            let (reply, answer) = mpsc::channel();
+            let sent = tx.send(Msg::MeshUpload {
+                mesh,
+                location: call.location(),
+                reply,
+            });
+            match sent.ok().and_then(|()| answer.recv().ok()) {
+                Some(Ok(value)) => Ok(HostValue::from_json(&value)),
+                Some(Err(error)) => Err(error_value("bulk.mesh_upload", &error)),
+                None => Err(HostValue::Error(Box::new(HostError::new(
+                    "bulk.mesh_upload: the session is no longer serving this script",
+                )))),
+            }
+        });
+        HostValue::Object(vec![("mesh_upload".into(), HostValue::Function(upload))])
+    }
+
+    /// The arguments of `bulk.mesh_upload`, each typed array copied out of the program once.
+    fn mesh_arrays(arg: Option<&HostValue>) -> Result<MeshArrays, CommandError> {
+        let field = |key: &str| arg.and_then(|a| a.get(key));
+        let invalid = |message: &str| {
+            CommandError::new(ErrorCode::ValidationError, format!("bulk.mesh_upload: {message}"))
+                .with_hint("Pass {object, positions: Float32Array (x, y, z per vertex), face_vertices: Int32Array, face_sizes: Int32Array}.")
+        };
+        let Some(HostValue::String(object)) = field("object") else {
+            return Err(invalid("'object' must be a mesh object name"));
+        };
+        let positions = typed(field("positions"), TypedKind::F32, f32::from_le_bytes);
+        let face_vertices = typed(field("face_vertices"), TypedKind::I32, i32::from_le_bytes);
+        let face_sizes = typed(field("face_sizes"), TypedKind::I32, i32::from_le_bytes);
+        let (Some(positions), Some(face_vertices), Some(face_sizes)) =
+            (positions, face_vertices, face_sizes)
+        else {
+            return Err(invalid(
+                "positions must be a Float32Array, face_vertices and face_sizes Int32Arrays",
+            ));
+        };
+        Ok(MeshArrays {
+            object: object.to_string_lossy().into_owned(),
+            positions,
+            face_vertices,
+            face_sizes,
+            smooth: matches!(field("smooth"), Some(HostValue::Bool(true))),
+        })
+    }
+
+    /// A typed array of `kind`, copied out of the program's buffer once.
+    fn typed<T>(
+        value: Option<&HostValue>,
+        kind: TypedKind,
+        read: fn([u8; 4]) -> T,
+    ) -> Option<Vec<T>> {
+        match value {
+            Some(HostValue::TypedArray(array)) if array.kind() == kind => {
+                Some(array.with_bytes(|bytes| {
+                    bytes.as_chunks::<4>().0.iter().map(|b| read(*b)).collect()
+                }))
+            }
+            _ => None,
+        }
+    }
+
+    /// A failed command as a catchable Error carrying the wire error's fields.
+    fn error_value(cmd: &str, error: &CommandError) -> HostValue {
+        let mut thrown = HostError::new(format!("{cmd}: {}", error.message))
+            .with_field("code", error.code.as_str())
+            .with_field("retryable", error.code.is_retryable())
+            .with_field("command", cmd);
+        if let Some(hint) = &error.fix_hint {
+            thrown = thrown.with_field("fix_hint", hint.as_str());
+        }
+        if let Some(details) = &error.details {
+            thrown = thrown.with_field("details", HostValue::from_json(details));
+        }
+        HostValue::Error(Box::new(thrown))
+    }
+
+    fn finish(outcome: Outcome, stats: Stats, started: Instant) -> Result<Value, CommandError> {
+        let elapsed_ms = started.elapsed().as_secs_f64() * 1000.0;
+        let logs: Vec<String> = outcome.log_lines();
+        let mut commands = Map::new();
+        for (name, (count, errors, ms)) in &stats.commands {
+            commands.insert(
+                name.clone(),
+                json!({"count": count, "errors": errors, "elapsed_ms": round3(*ms)}),
+            );
+        }
+        let calls =
+            json!({"count": stats.count, "elapsed_ms": round3(stats.ms), "commands": commands});
+        match outcome.json() {
+            Ok(result) => {
+                let mut value = json!({
+                    "result": result,
+                    "logs": logs,
+                    "truncated": outcome.truncated,
+                    "calls": calls,
+                    "elapsed_ms": round3(elapsed_ms),
+                });
+                if let Some(first) = stats.first_error {
+                    value["first_error"] = first;
+                }
+                Ok(value)
+            }
+            Err(diagnostic) => {
+                let message = diagnostic.message_lossy();
+                // An uncaught failure of a ba call keeps that command's code and hint.
+                let from_command = stats
+                    .last_error
+                    .as_ref()
+                    .filter(|error| message.contains(&error.message));
+                let (code, hint) = match (&diagnostic.kind, from_command) {
+                    (_, Some(error)) => (error.code, error.fix_hint.clone()),
+                    (DiagnosticKind::TimeoutExceeded, _) => (ErrorCode::Timeout, None),
+                    (DiagnosticKind::ParseError | DiagnosticKind::UnsupportedSyntax, _) => (
+                        ErrorCode::ValidationError,
+                        diagnostic.suggestions_lossy().into_iter().next(),
+                    ),
+                    _ => (ErrorCode::ScriptError, None),
+                };
+                let at = diagnostic
+                    .location
+                    .map(|(line, column)| format!(" (line {line}, column {column})"))
+                    .unwrap_or_default();
+                let mut details = json!({
+                    "kind": diagnostic.kind.name(),
+                    "logs": logs,
+                    "calls": calls,
+                    "elapsed_ms": round3(elapsed_ms),
+                });
+                if let Some((line, column)) = diagnostic.location {
+                    details["line"] = json!(line);
+                    details["column"] = json!(column);
+                }
+                if let Some(first) = stats.first_error {
+                    details["first_error"] = first;
+                }
+                let mut error = CommandError::new(code, format!("script.run{at}: {message}"))
+                    .with_details(details);
+                if let Some(hint) = hint {
+                    error = error.with_hint(hint);
+                }
+                Err(error)
+            }
+        }
+    }
+
+    fn round3(value: f64) -> f64 {
+        (value * 1000.0).round() / 1000.0
+    }
+}

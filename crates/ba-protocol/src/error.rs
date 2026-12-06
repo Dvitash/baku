@@ -21,12 +21,13 @@ pub enum ErrorCode {
     BlenderError,
     JobCancelled,
     Timeout,
+    ScriptError,
     InternalError,
 }
 
 impl ErrorCode {
     /// Every code, in declaration order (`ba describe --errors` lists each).
-    pub const ALL: [ErrorCode; 11] = [
+    pub const ALL: [ErrorCode; 12] = [
         Self::AuthError,
         Self::ParseError,
         Self::UnknownCommand,
@@ -37,6 +38,7 @@ impl ErrorCode {
         Self::BlenderError,
         Self::JobCancelled,
         Self::Timeout,
+        Self::ScriptError,
         Self::InternalError,
     ];
 
@@ -53,6 +55,7 @@ impl ErrorCode {
             Self::BlenderError => "BLENDER_ERROR",
             Self::JobCancelled => "JOB_CANCELLED",
             Self::Timeout => "TIMEOUT",
+            Self::ScriptError => "SCRIPT_ERROR",
             Self::InternalError => "INTERNAL_ERROR",
         }
     }
@@ -83,6 +86,9 @@ impl ErrorCode {
             Self::JobCancelled => "The job was cancelled.",
             Self::Timeout => {
                 "The command, job wait or GPU-slot wait passed its deadline (details.reason GPU_BUSY for a busy GPU)."
+            }
+            Self::ScriptError => {
+                "A script.run program threw an error no ba command raised (a TypeError, its own throw, a limit other than time)."
             }
             Self::InternalError => "Unexpected daemon bug.",
         }
@@ -118,6 +124,9 @@ impl ErrorCode {
             Self::JobCancelled => "Start a new job; a cancelled job cannot be resumed.",
             Self::Timeout => {
                 "Increase timeout_ms, or split the work into smaller frame ranges or batches."
+            }
+            Self::ScriptError => {
+                "Fix the program at the reported line and column; details carry its logs and calls."
             }
             Self::InternalError => {
                 "Retry once; if it persists, report the command name and daemon log excerpt."

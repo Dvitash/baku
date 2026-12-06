@@ -17,6 +17,10 @@ ba-supervisor = { path = "../ba-supervisor" }
 serde = { workspace = true }
 serde_json = { workspace = true }
 
+[features]
+# script.run's JavaScript VM (psychoscript); off by default.
+script = ["ba-commands/script"]
+
 [dev-dependencies]
 ba-mcp = { path = "../ba-mcp" }
 ba-imaging = { path = "../ba-imaging" }

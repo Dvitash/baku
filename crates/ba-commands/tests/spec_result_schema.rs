@@ -234,7 +234,10 @@ fn every_safe_command_result_matches_its_result_schema() {
     let mut no_result = Vec::new();
 
     for spec in specs.all() {
-        if SIDE_EFFECTING.contains(&spec.name.as_str()) {
+        // Without the "script" feature script.run only reports that it is not built in.
+        if SIDE_EFFECTING.contains(&spec.name.as_str())
+            || (cfg!(not(feature = "script")) && spec.name == "script.run")
+        {
             skipped += spec.examples.len();
             continue;
         }

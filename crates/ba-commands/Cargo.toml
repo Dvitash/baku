@@ -13,6 +13,11 @@ ba-supervisor = { path = "../ba-supervisor" }
 serde = { workspace = true }
 serde_json = { workspace = true }
 libc = { workspace = true }
+psychoscript = { version = "=0.2.1", default-features = false, optional = true }
+
+[features]
+# script.run's JavaScript VM; ba-daemon's "script" feature turns it on.
+script = ["dep:psychoscript"]
 
 [dev-dependencies]
 ba-mcp = { path = "../ba-mcp" }
