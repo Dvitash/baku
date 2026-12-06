@@ -382,10 +382,10 @@ fn core_command_parameter_contracts() {
         "params.path: missing required parameter",
     );
     assert_err("session.open", json!({"path": ""}), "minLength 1");
-    assert_ok("session.open", json!({"path": "/data/clay.blend"}));
+    assert_ok("session.open", json!({"path": "/data/scene.blend"}));
     assert_ok(
         "session.open",
-        json!({"path": "/data/clay.blend", "allow_scripts": true}),
+        json!({"path": "/data/scene.blend", "allow_scripts": true}),
     );
     assert_err("session.reset", json!({"width": 15}), "< minimum 16");
     assert_ok(

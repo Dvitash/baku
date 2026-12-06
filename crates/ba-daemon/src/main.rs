@@ -25,7 +25,7 @@ fn usage() {
            --socket PATH            Unix socket to listen on (default /tmp/ba-default.sock)\n\
            --session NAME           Session id reported by session.info (default 'default')\n\
            --token TOKEN            Required request token (or BLENDER_AGENT_TOKEN)\n\
-           --gpu | --init-gpu       Initialise Blender's GPU backend (Vulkan/Cycles).\n\
+           --gpu | --init-gpu       Initialise Blender's GPU backend (Vulkan, Metal or OpenGL) and Cycles GPU devices.\n\
                                     Default is OFF: no VRAM is held while idle.\n\
            --no-gpu                 Force GPU init off\n\
            --idle-shutdown SECS     Exit after SECS idle with no clients/jobs (0 disables)\n\

@@ -17,20 +17,24 @@ use ba_protocol::BaConfig;
 use ba_spec::SpecRegistry;
 use blender_sys::BlenderEngine;
 use serde_json::json;
-use std::path::PathBuf;
+
+/// Optional external .blend (`BA_TEST_SCENE`) for checks on a larger scene of your own.
+fn test_scene() -> Option<std::path::PathBuf> {
+    let path = std::path::PathBuf::from(std::env::var_os("BA_TEST_SCENE")?);
+    path.is_file().then_some(path)
+}
 
 #[test]
 #[ignore = "needs GPU; run after training"]
 fn rs11_gpu_render_suite() {
     let eng = BlenderEngine::init_default(true).expect("ba_init(GPU) failed");
-    let home = std::env::var("HOME").expect("HOME");
-    let clay =
-        PathBuf::from(&home).join("workspace/creator-blender/blender-kit/out/clay/clay.blend");
-    assert!(clay.is_file(), "clay.blend not found at {}", clay.display());
-    let objects = eng.file_open(&clay, false).expect("open clay.blend");
-    assert_eq!(objects, 122, "clay.blend object count changed");
+    // The factory startup scene (cube, light, camera), or BA_TEST_SCENE when set.
+    if let Some(scene) = test_scene() {
+        let objects = eng.file_open(&scene, false).expect("open BA_TEST_SCENE");
+        assert!(objects > 0, "BA_TEST_SCENE has no objects");
+    }
 
-    let out_dir = PathBuf::from("/tmp/opencode/rs11-gpu");
+    let out_dir = std::env::temp_dir().join("ba-rs11-gpu");
     std::fs::create_dir_all(&out_dir).unwrap();
     let p = |name: &str| out_dir.join(name).to_string_lossy().into_owned();
 
@@ -63,7 +67,7 @@ fn rs11_gpu_render_suite() {
     assert_eq!(configured["engine"], "BLENDER_EEVEE");
     assert_eq!(configured["resolution"][0], 320);
 
-    // One warm EEVEE scene: all three preview modes on the 320x180 clay frame.
+    // One warm EEVEE scene: all three preview modes on the 320x180 frame.
     let workbench = handle_preview(
         &mut ctx,
         &json!({
@@ -113,7 +117,7 @@ fn rs11_gpu_render_suite() {
     );
 
     eprintln!(
-        "RS11_BENCH clay_320x180 workbench_ms={} eevee_fast_ms={} eevee_full_ms={}",
+        "RS11_BENCH scene_320x180 workbench_ms={} eevee_fast_ms={} eevee_full_ms={}",
         workbench["render_ms"], eevee_fast["render_ms"], eevee_full["render_ms"]
     );
     assert!(

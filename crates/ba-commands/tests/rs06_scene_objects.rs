@@ -786,20 +786,25 @@ fn rs06_scene_objects_mesh() {
     let del_missing = h.err(objects::handle_delete, json!({"name": "Nope"}));
     assert_eq!(del_missing.code, ErrorCode::NotFound);
 
-    // --- clay.blend performance (no render, GPU-free) ---------------------
-    let home = std::env::var("HOME").unwrap_or_default();
-    let clay = std::path::PathBuf::from(&home)
-        .join("workspace/creator-blender/blender-kit/out/clay/clay.blend");
-    if clay.is_file() {
+    // --- optional external scene performance (BA_TEST_SCENE; no render, GPU-free) ---
+    if let Some(scene) = std::env::var_os("BA_TEST_SCENE")
+        .map(std::path::PathBuf::from)
+        .filter(|p| p.is_file())
+    {
         let t = Instant::now();
-        let count = h.eng.file_open(&clay, false).expect("open clay.blend");
+        let count = h.eng.file_open(&scene, false).expect("open BA_TEST_SCENE");
         let open_ms = t.elapsed().as_secs_f64() * 1000.0;
-        assert_eq!(count, 122);
+        assert!(count > 0, "BA_TEST_SCENE has no objects");
+        let count = count as usize;
 
         // Warm up first-call JSON/bridge costs before measuring steady-state latency.
-        let _ = h.ok(scene::handle_inspect, json!({"compact": true}));
+        let compact = h.ok(scene::handle_inspect, json!({"compact": true}));
+        let first = compact["objects"][0]["name"]
+            .as_str()
+            .expect("first object name")
+            .to_string();
         let _ = h.ok(scene::handle_inspect, json!({}));
-        let _ = h.ok(scene::handle_object_inspect, json!({"name": "CTRL_worker"}));
+        let _ = h.ok(scene::handle_object_inspect, json!({"name": first}));
         let _ = h.ok(scene::handle_validate, json!({}));
 
         let t = Instant::now();
@@ -809,9 +814,7 @@ fn rs06_scene_objects_mesh() {
             compact_objs = v["objects"].as_array().unwrap().len();
         }
         let compact_ms = t.elapsed().as_secs_f64() * 1000.0 / 10.0;
-        assert_eq!(compact_objs, 122);
-        let compact_clay = h.ok(scene::handle_inspect, json!({"compact": true}));
-        assert!(compact_clay["materials"].as_array().unwrap().len() >= 50);
+        assert_eq!(compact_objs, count);
 
         let t = Instant::now();
         let mut full = Value::Null;
@@ -819,9 +822,8 @@ fn rs06_scene_objects_mesh() {
             full = h.ok(scene::handle_inspect, json!({}));
         }
         let full_ms = t.elapsed().as_secs_f64() * 1000.0 / 5.0;
-        assert_eq!(full["objects"].as_array().unwrap().len(), 122);
-        assert_eq!(full["objects_total"], 122);
-        assert!(full["materials"].as_array().unwrap().len() >= 50);
+        assert_eq!(full["objects"].as_array().unwrap().len(), count);
+        assert_eq!(full["objects_total"], count);
         assert!(!full["collections"].as_array().unwrap().is_empty());
 
         let t = Instant::now();
@@ -833,12 +835,12 @@ fn rs06_scene_objects_mesh() {
             );
         }
         let bounds_ms = t.elapsed().as_secs_f64() * 1000.0 / 3.0;
-        assert_eq!(bounded["objects"].as_array().unwrap().len(), 12);
+        assert_eq!(bounded["objects"].as_array().unwrap().len(), count.min(12));
 
         let t = Instant::now();
         let mut one = Value::Null;
         for _ in 0..5 {
-            one = h.ok(scene::handle_object_inspect, json!({"name": "CTRL_worker"}));
+            one = h.ok(scene::handle_object_inspect, json!({"name": first}));
         }
         let inspect_one_ms = t.elapsed().as_secs_f64() * 1000.0 / 5.0;
         assert!(one["drivers"].as_array().is_some());
@@ -852,11 +854,11 @@ fn rs06_scene_objects_mesh() {
         assert!(report["error_count"].as_u64().is_some());
 
         eprintln!(
-            "RS06_CLAY open_ms={open_ms:.2} compact_inspect_ms={compact_ms:.3} full_inspect_ms={full_ms:.3} \
+            "RS06_SCENE objects={count} open_ms={open_ms:.2} compact_inspect_ms={compact_ms:.3} full_inspect_ms={full_ms:.3} \
              bounds_12_ms={bounds_ms:.3} object_inspect_ms={inspect_one_ms:.3} validate_ms={validate_ms:.3}"
         );
     } else {
-        eprintln!("RS06_CLAY clay.blend not present; skipped 122-object measurements");
+        eprintln!("RS06_SCENE BA_TEST_SCENE not set; skipped external-scene measurements");
     }
 
     let final_compact = h.ok(scene::handle_inspect, json!({"compact": true}));

@@ -7,7 +7,7 @@ fn snapshot_meta_schema() -> Value {
         "description": "Metadata for one saved snapshot.",
         "properties": {
             "name": {"type": "string"},
-            "path": {"type": "string", "description": "Absolute path of the .blend copy in the session's /dev/shm directory."},
+            "path": {"type": "string", "description": "Absolute path of the .blend copy in the session's RAM-backed snapshot directory (/dev/shm on Linux, the temp dir elsewhere)."},
             "branch": {"type": "string", "description": "Branch the snapshot was saved on."},
             "parent": {"type": ["string", "null"], "description": "Previous snapshot on the branch, or null for the first snapshot."},
             "note": {"type": ["string", "null"]},
@@ -37,9 +37,9 @@ pub fn specs() -> Vec<CommandSpec> {
             name: "snapshot.save".into(),
             category: "snapshot".into(),
             summary: "Save a RAM-backed snapshot of the scene for fast undo, diffing, and branching.".into(),
-            description: "Writes a copy of the live scene to a .blend file in the session's /dev/shm directory without changing the active filepath, then records a compact scene digest (objects, transforms, visibility, materials, modifiers, vertex counts, custom properties, drivers, fcurves, materials). The snapshot becomes the current branch's head and the current snapshot; the previous head becomes its parent, which is what snapshot.restore steps back through. If name is omitted an auto-generated name such as 'snap-0001' is used. Re-using an existing name overwrites that snapshot in place, keeping its parent.".into(),
+            description: "Writes a copy of the live scene to a .blend file in the session's RAM-backed snapshot directory (/dev/shm on Linux, the temp dir elsewhere) without changing the active filepath, then records a compact scene digest (objects, transforms, visibility, materials, modifiers, vertex counts, custom properties, drivers, fcurves, materials). The snapshot becomes the current branch's head and the current snapshot; the previous head becomes its parent, which is what snapshot.restore steps back through. If name is omitted an auto-generated name such as 'snap-0001' is used. Re-using an existing name overwrites that snapshot in place, keeping its parent.".into(),
             when_to_use: "Use before any risky batch of edits, at the end of a good-looking stage, or whenever you want a cheap checkpoint to compare against or return to. Prefer this over session.save inside an exploratory session: it is RAM-backed, ~3-6 ms, and does not touch the working .blend. Use session.save for durable files and asset.export for interchange formats.".into(),
-            side_effects: "Creates or overwrites a .blend file under /dev/shm and updates the current branch head. Does not change the active scene or filepath. Consumes RAM roughly equal to the scene size. Re-using a name destroys the previous contents of that snapshot.".into(),
+            side_effects: "Creates or overwrites a .blend file in the snapshot directory and updates the current branch head. Does not change the active scene or filepath. Consumes RAM roughly equal to the scene size. Re-using a name destroys the previous contents of that snapshot.".into(),
             cost_hint: "~3-6 ms for an 11 MB scene; grows with scene size. The first call also writes the scene digest.".into(),
             params_schema: json!({
                 "type": "object",

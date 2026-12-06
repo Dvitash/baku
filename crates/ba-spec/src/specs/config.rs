@@ -23,7 +23,7 @@ fn config_properties() -> Value {
         "gpu": {
             "type": "boolean",
             "default": false,
-            "description": "Enable GPU/Vulkan offscreen context initialization (false = GPU-free mode)."
+            "description": "Initialise Blender's GPU backend (Vulkan, Metal or OpenGL, whichever this Blender build uses on this platform; false = GPU-free mode)."
         },
         "default_engine": {
             "type": "string",
@@ -32,8 +32,8 @@ fn config_properties() -> Value {
         },
         "cycles_device": {
             "type": "string",
-            "enum": ["OPTIX", "CUDA", "CPU"],
-            "description": "Cycles device preference. OPTIX is fastest on NVIDIA RTX; CPU is the fallback when no GPU is available."
+            "enum": ["AUTO", "CPU", "CUDA", "OPTIX", "HIP", "METAL", "ONEAPI"],
+            "description": "Cycles device preference. AUTO (default) picks the first backend with a usable device in the order OPTIX, CUDA, HIP, METAL, ONEAPI, then CPU. OPTIX/CUDA need NVIDIA, HIP AMD, METAL Apple silicon, ONEAPI Intel."
         },
         "pool_size": {
             "type": "integer",
@@ -50,12 +50,12 @@ fn config_properties() -> Value {
         },
         "prewarm_shaders": {
             "type": "boolean",
-            "description": "Compile Vulkan/Cycles shaders when a worker starts instead of on the first render."
+            "description": "Compile GPU and Cycles shaders when a worker starts instead of on the first render."
         },
         "cache_dir": {
             "type": ["string", "null"],
             "minLength": 1,
-            "description": "Shared XDG_CACHE_HOME for Vulkan pipeline and Cycles kernel caches. null uses the default user cache. Absolute path."
+            "description": "Shared cache root, exported to daemons as XDG_CACHE_HOME, for GPU pipeline and Cycles kernel caches (honoured where Blender reads XDG_CACHE_HOME, i.e. Linux). null uses the default user cache. Absolute path."
         },
         "default_timeout_ms": {
             "type": "integer",
@@ -96,7 +96,7 @@ fn config_properties() -> Value {
             "minimum": 0,
             "maximum": 68719476736u64,
             "default": 4294967296u64,
-            "description": "Bytes a new daemon exports as __GL_SHADER_DISK_CACHE_SIZE (NVIDIA shader disk cache budget) when that variable is not already set; an existing value always wins. The driver default of 1 GiB is shared by every daemon, so on a busy machine other scenes' shaders evict yours and each fresh daemon recompiles (clay contact sheet: ~9 s/frame cold vs ~0.3 s warm). 0 leaves the driver default. Applies to new daemons."
+            "description": "Bytes a new daemon exports as __GL_SHADER_DISK_CACHE_SIZE (NVIDIA shader disk cache budget) when that variable is not already set and an NVIDIA driver is present (other drivers ignore it, so it is never exported for them); an existing value always wins. The driver default of 1 GiB is shared by every daemon, so on a busy machine other scenes' shaders evict yours and each fresh daemon recompiles (one measured example: a 58-material contact sheet took ~9 s/frame cold vs ~0.3 s warm). 0 leaves the driver default. Applies to new daemons."
         }
     })
 }
@@ -183,7 +183,7 @@ pub fn specs() -> Vec<CommandSpec> {
                 );
                 props.insert(
                     "apply_engine".into(),
-                    json!({"type": "boolean", "default": true, "description": "Apply a cycles_device change to this session's engine now. Pass false to store the preference without touching this session. A GPU-free session (gpu = false) only stores a CUDA/OPTIX preference and keeps Cycles on the CPU."}),
+                    json!({"type": "boolean", "default": true, "description": "Apply a cycles_device change to this session's engine now. Pass false to store the preference without touching this session. A GPU-free session (gpu = false) only stores a GPU backend preference and keeps Cycles on the CPU."}),
                 );
                 json!({
                     "type": "object",

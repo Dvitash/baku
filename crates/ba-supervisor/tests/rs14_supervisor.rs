@@ -663,7 +663,7 @@ fn crash_recovery_preserves_shm_snapshot() {
     let session_id = format!("shmtest{}", std::process::id());
     manager.start(&session_id).expect("start");
     let old_pid = manager.status(&session_id).unwrap().pid.unwrap();
-    let shm_dir = PathBuf::from("/dev/shm/blender-agent").join(format!("{session_id}-{old_pid}"));
+    let shm_dir = ba_protocol::shm_base_dir().join(format!("{session_id}-{old_pid}"));
     fs::create_dir_all(&shm_dir).expect("create shm dir");
     let shm_snapshot = shm_dir.join("snap-0001.blend");
     fs::copy(&marker, &shm_snapshot).expect("copy snapshot into shm");
@@ -689,9 +689,9 @@ fn crash_recovery_preserves_shm_snapshot() {
     let _ = fs::remove_dir_all(&shm_dir);
 }
 
-/// Plant a snapshot in the daemon's /dev/shm dir, as its snapshot.save would.
+/// Plant a snapshot in the daemon's snapshot dir, as its snapshot.save would.
 fn plant_shm_snapshot(session_id: &str, pid: u32) -> PathBuf {
-    let dir = PathBuf::from("/dev/shm/blender-agent").join(format!("{session_id}-{pid}"));
+    let dir = ba_protocol::shm_base_dir().join(format!("{session_id}-{pid}"));
     fs::create_dir_all(&dir).expect("create shm dir");
     let snapshot = dir.join("snap-0001.blend");
     fs::write(&snapshot, b"BLENDER-fake").expect("write shm snapshot");

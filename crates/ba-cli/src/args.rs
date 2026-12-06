@@ -522,11 +522,11 @@ mod tests {
             "--type",
             "cube",
             "--session",
-            "clay",
+            "demo",
             "--no-start",
             "--timeout=5s",
         ]);
-        assert_eq!(p3.globals.session.as_deref(), Some("clay"));
+        assert_eq!(p3.globals.session.as_deref(), Some("demo"));
         assert!(p3.globals.no_start);
         assert_eq!(p3.globals.timeout_ms, 5000);
         match p3.invocation {

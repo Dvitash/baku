@@ -176,7 +176,7 @@ fn ops_schema() -> Value {
                 ),
                 op(
                     "noise_displace",
-                    "Displace vertices along their normals with deterministic multi-fractal procedural noise. Ideal for rocky terrain, bark or clay surface variation.",
+                    "Displace vertices along their normals with deterministic multi-fractal procedural noise. Useful for terrain, bark or any organic surface variation.",
                     json!({
                         "strength": {"type": "number", "description": "Peak displacement in metres (default 0.1)."},
                         "scale": {"type": "number", "exclusiveMinimum": 0.0, "description": "Noise frequency in cycles per metre; larger values give finer detail (default 1)."},

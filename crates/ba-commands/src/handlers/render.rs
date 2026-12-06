@@ -1,6 +1,6 @@
 //! Fast in-process render handlers (RS-11): configure, preview, frame, contact sheet, sequence.
 //!
-//! Design notes (measured on the 122-object clay.blend):
+//! Design notes (measured on one 122-object example scene):
 //! - Ranges and stepped contact sheets go through **one** `ba_render_anim` call per range
 //!   (`RE_RenderAnim` builds the render depsgraph once instead of once per frame).
 //! - `render.preview` modes: `workbench` (~20 ms), `eevee_fast` (`simplify_subdiv = 0`,

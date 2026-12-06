@@ -142,7 +142,7 @@ impl Drop for DaemonGuard {
                 }
             }
             let _ = std::fs::remove_dir_all(
-                PathBuf::from("/dev/shm/blender-agent").join(format!("lat-test-{pid}")),
+                ba_protocol::shm_base_dir().join(format!("lat-test-{pid}")),
             );
         }
         let _ = std::fs::remove_dir_all(&self.root);

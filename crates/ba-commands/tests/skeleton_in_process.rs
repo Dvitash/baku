@@ -4,8 +4,14 @@ use ba_spec::SpecRegistry;
 use blender_sys::BlenderEngine;
 use serde_json::json;
 
+/// Optional external .blend (`BA_TEST_SCENE`) for checks on a larger scene of your own.
+fn test_scene() -> Option<std::path::PathBuf> {
+    let path = std::path::PathBuf::from(std::env::var_os("BA_TEST_SCENE")?);
+    path.is_file().then_some(path)
+}
+
 #[test]
-fn in_process_skeleton_and_clay_smoke_gpu_free() {
+fn in_process_skeleton_smoke_gpu_free() {
     let eng = BlenderEngine::init_default(false).expect("ba_init failed");
     let specs = SpecRegistry::load_all();
     let handlers = HandlerRegistry::new();
@@ -83,17 +89,12 @@ fn in_process_skeleton_and_clay_smoke_gpu_free() {
     assert_eq!(opened["objects"], 1);
     let _ = std::fs::remove_file(&tmp);
 
-    let clay = std::path::PathBuf::from(std::env::var("HOME").unwrap())
-        .join("workspace/creator-blender/blender-kit/out/clay/clay.blend");
-    if clay.is_file() {
-        let count = eng.file_open(&clay, false).unwrap();
-        assert_eq!(count, 122);
-
+    if let Some(scene) = test_scene() {
+        let count = eng.file_open(&scene, false).unwrap();
         let digest: serde_json::Value =
             serde_json::from_str(&eng.scene_state_digest_json().unwrap()).unwrap();
         let objs = digest["objects"].as_object().unwrap();
-        assert_eq!(objs.len(), 122);
-        assert!(digest["materials"].as_object().unwrap().len() >= 50);
+        assert_eq!(objs.len(), count as usize, "digest covers every object");
         let total_drivers: usize = objs
             .values()
             .map(|o| o["drivers"].as_array().map(|a| a.len()).unwrap_or(0))
@@ -102,30 +103,21 @@ fn in_process_skeleton_and_clay_smoke_gpu_free() {
             .values()
             .map(|o| o["fcurves"].as_array().map(|a| a.len()).unwrap_or(0))
             .sum();
-        assert!(
-            total_drivers >= 70,
-            "expected >=70 drivers, got {}",
-            total_drivers
-        );
-        assert!(
-            total_fcurves >= 1,
-            "expected >=1 fcurve, got {}",
-            total_fcurves
+        eprintln!(
+            "BA_TEST_SCENE: {count} objects, {total_drivers} drivers, {total_fcurves} fcurves"
         );
     }
 }
 
 #[test]
 #[ignore = "needs GPU; run after training"]
-fn clay_workbench_anim_progress_gpu() {
+fn workbench_anim_progress_gpu() {
     use std::sync::atomic::{AtomicI32, Ordering};
     let eng = BlenderEngine::init_default(true).expect("ba_init failed");
-    let clay = std::path::PathBuf::from(std::env::var("HOME").unwrap())
-        .join("workspace/creator-blender/blender-kit/out/clay/clay.blend");
-    if !clay.is_file() {
-        return;
+    // The factory startup scene, or BA_TEST_SCENE when set.
+    if let Some(scene) = test_scene() {
+        eng.file_open(&scene, false).unwrap();
     }
-    eng.file_open(&clay, false).unwrap();
     unsafe extern "C" fn on_prog(
         _frame: i32,
         _done: i32,

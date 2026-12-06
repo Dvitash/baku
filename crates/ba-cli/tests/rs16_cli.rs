@@ -1300,7 +1300,7 @@ fn command_line_names_runtime(process: &Path, runtime: &Path) -> bool {
 }
 
 fn remove_snapshot_dirs(pids: &[u32], sessions: &[String]) {
-    let Ok(entries) = std::fs::read_dir("/dev/shm/blender-agent") else {
+    let Ok(entries) = std::fs::read_dir(ba_protocol::shm_base_dir()) else {
         return;
     };
     for entry in entries.flatten() {

@@ -1,6 +1,6 @@
 //! GPU regression test: final renders never use incomplete EEVEE shaders.
 //!
-//! Cold daemon (fresh shader disk cache), toon-style materials (Diffuse -> Shader to RGB ->
+//! Cold daemon (fresh shader disk cache), cel-shaded materials (Diffuse -> Shader to RGB ->
 //! constant ramp -> Emission, one per object so the patch's parallel shader-tree prep runs).
 //! The first render.contact_sheet (warmup off) must match the same frames rendered one by one
 //! once everything is compiled, and render.frame / render.preview / render.sequence right after
@@ -21,7 +21,7 @@ import bpy, math
 sc = bpy.context.scene
 for o in list(bpy.data.objects):
     bpy.data.objects.remove(o, do_unlink=True)
-def toon(name, base, shadow):
+def ramp_material(name, base, shadow):
     m = bpy.data.materials.new(name)
     nt = m.node_tree
     nt.nodes.clear()
@@ -45,7 +45,7 @@ for i, c in enumerate(cols):
     bpy.ops.mesh.primitive_uv_sphere_add(radius=0.8, location=((i % 3) * 2 - 2, 0, (i // 3) * 2 - 1))
     ob = bpy.context.active_object
     ob.name = "S%d" % i
-    ob.data.materials.append(toon("toon%d" % i, c, (c[0] * 0.2, c[1] * 0.2, c[2] * 0.2, 1)))
+    ob.data.materials.append(ramp_material("ramp%d" % i, c, (c[0] * 0.2, c[1] * 0.2, c[2] * 0.2, 1)))
 bpy.ops.object.light_add(type="SUN")
 sun = bpy.context.active_object
 sun.data.energy = 6.0
@@ -154,7 +154,7 @@ fn cold_renders_wait_for_eevee_shaders() {
     assert_eq!(sheet["first_render_in_session"], true);
     let sheet_img = rgb(&out("sheet.png"));
     let tile = |i: u32| image::imageops::crop_imm(&sheet_img, b + i * (w + b), b, w, h).to_image();
-    // Not a trivially uniform sheet: the keyed sun moves the toon band between tiles.
+    // Not a trivially uniform sheet: the keyed sun moves the ramp band between tiles.
     assert!(
         max_diff(&tile(0), &tile(2)) > 40,
         "tiles 1 and 3 look identical"

@@ -90,7 +90,7 @@ fn preview_mode_schema() -> Value {
         "type": "string",
         "enum": ["workbench", "eevee_fast", "eevee_full"],
         "default": "eevee_fast",
-        "description": "Render strategy. workbench = Blender Workbench solid/studio shading (~20 ms at 320x180 on clay.blend); no materials, lights, shadows or raytracing, and samples are ignored. Best for silhouette, framing and layout checks. eevee_fast = EEVEE with scene simplify on and simplify_subdiv=0 (~280 ms, 3.6x faster than full); materials and lighting intact; does not toggle shadows/raytracing, so no shader recompile. The default for agent observe-act loops. eevee_full = production fidelity with simplify disabled and full subdivision (~1 s+); use for final look checks."
+        "description": "Render strategy. workbench = Blender Workbench solid/studio shading (fastest mode); no materials, lights, shadows or raytracing, and samples are ignored. Best for silhouette, framing and layout checks. eevee_fast = EEVEE with scene simplify on and simplify_subdiv=0 (~280 ms, 3.6x faster than full); materials and lighting intact; does not toggle shadows/raytracing, so no shader recompile. The default for agent observe-act loops. eevee_full = production fidelity with simplify disabled and full subdivision (~1 s+); use for final look checks."
     })
 }
 
@@ -108,7 +108,7 @@ pub fn specs() -> Vec<CommandSpec> {
             name: "render.configure".into(),
             category: "render".into(),
             summary: "Configure render engine, resolution, samples, frame range, color management and output format.".into(),
-            description: "Updates the active scene's render settings in place; only supplied parameters change, so incremental calls are safe. engine selects BLENDER_EEVEE, BLENDER_WORKBENCH or CYCLES, and cycles_device selects the Cycles compute backend (CPU, CUDA or OptiX) through the in-process C ABI. Switching the engine to CYCLES without cycles_device applies the configured default device (config cycles_device); later calls that do not pass cycles_device keep the current device. In a GPU-free session (gpu = false, the default) Cycles always runs on the CPU and a CUDA/OPTIX request fails with INVALID_STATE. samples sets both EEVEE taa_render_samples and Cycles samples so switching engines keeps the same budget. width/height are pixels and percentage is applied on top. Color management follows Blender 5.x AgX defaults: view_transform, look, exposure (stops) and gamma. The full resulting configuration is returned. Use render.preview to temporarily override quality without changing these settings.".into(),
+            description: "Updates the active scene's render settings in place; only supplied parameters change, so incremental calls are safe. engine selects BLENDER_EEVEE, BLENDER_WORKBENCH or CYCLES, and cycles_device selects the Cycles compute backend (AUTO, CPU, CUDA, OPTIX, HIP, METAL or ONEAPI) through the in-process C ABI. Switching the engine to CYCLES without cycles_device applies the configured default device (config cycles_device); later calls that do not pass cycles_device keep the current device. In a GPU-free session (gpu = false, the default) Cycles always runs on the CPU (AUTO resolves to CPU) and a GPU backend request fails with INVALID_STATE. samples sets both EEVEE taa_render_samples and Cycles samples so switching engines keeps the same budget. width/height are pixels and percentage is applied on top. Color management follows Blender 5.x AgX defaults: view_transform, look, exposure (stops) and gamma. The full resulting configuration is returned. Use render.preview to temporarily override quality without changing these settings.".into(),
             when_to_use: "Use to establish persistent scene render defaults before stills or sequences. Use render.preview for throwaway fast look-dev renders, and render.frame for a single still with per-call overrides.".into(),
             side_effects: "Mutates persistent scene.render and scene.view_settings/display_settings values and switches the active engine/device. Marks the scene dirty. Switching EEVEE shadow/raytracing settings may trigger a shader recompile; this command only changes what was explicitly requested.".into(),
             cost_hint: "< 1 ms for EEVEE settings; switching Cycles devices may take tens of ms".into(),
@@ -122,8 +122,8 @@ pub fn specs() -> Vec<CommandSpec> {
                     },
                     "cycles_device": {
                         "type": "string",
-                        "enum": ["CPU", "CUDA", "OPTIX"],
-                        "description": "Cycles compute backend; applied via ba_cycles_set_device. Requires engine=CYCLES to affect rendering. CUDA/OPTIX need a GPU session (gpu = true); a GPU-free session answers INVALID_STATE."
+                        "enum": ["AUTO", "CPU", "CUDA", "OPTIX", "HIP", "METAL", "ONEAPI"],
+                        "description": "Cycles compute backend; applied via ba_cycles_set_device. Requires engine=CYCLES to affect rendering. AUTO tries OPTIX, CUDA, HIP, METAL, ONEAPI, then CPU, and the result reports the backend chosen. GPU backends need a GPU session (gpu = true); a GPU-free session answers INVALID_STATE (AUTO resolves to CPU there)."
                     },
                     "width": {"type": "integer", "minimum": 4, "maximum": 65536, "description": "Render width in pixels."},
                     "height": {"type": "integer", "minimum": 4, "maximum": 65536, "description": "Render height in pixels."},
@@ -197,14 +197,14 @@ pub fn specs() -> Vec<CommandSpec> {
                 CommandExample {
                     params: json!({
                         "engine": "CYCLES",
-                        "cycles_device": "OPTIX",
+                        "cycles_device": "AUTO",
                         "width": 1280,
                         "height": 720,
                         "samples": 64,
                         "file_format": "OPEN_EXR",
                         "color_mode": "RGBA"
                     }),
-                    note: "Cycles OptiX EXR output for compositing".into()
+                    note: "Cycles on the best available GPU backend, EXR output for compositing".into()
                 },
                 CommandExample {
                     params: json!({"width": 320, "height": 180, "percentage": 100, "samples": 4}),
@@ -221,8 +221,8 @@ pub fn specs() -> Vec<CommandSpec> {
             summary: "Render a fast preview still using workbench, eevee_fast or eevee_full, with pixel stats and optional inline thumbnail.".into(),
             description: "Temporarily overrides the scene at the requested small resolution (default 320x180) and sample count (default 4), renders the requested frame (default: scene.frame_current) to a PNG through the warm in-process session, then restores every original render setting. preview_mode picks the cost/fidelity point: workbench (~20 ms, solid shading, no materials/lights, ignores samples), eevee_fast (~280 ms, EEVEE with simplify on and subdivision disabled; materials and lighting intact; never toggles shadows/raytracing so no shader recompile), or eevee_full (production fidelity, ~1 s+, simplify disabled). Returns the path, actual pixel size, render time, luminance statistics (check is_blank), and an optional base64 PNG thumbnail for inline MCP display. This is the primary observe-act-loop command: render, inspect stats, adjust, render again in the same warm session.".into(),
             when_to_use: "Use for fast look-dev and framing checks during iteration. Use render.frame for one final-quality still with persistent scene settings; use render.contact_sheet for several frames of motion; use render.sequence for full animation output.".into(),
-            side_effects: "Temporarily mutates render engine, resolution, samples, simplify and possibly film/format settings, then restores them and the previous frame in a finally block. Writes one PNG to disk (default: /dev/shm session scratch). Does not change persistent scene settings.".into(),
-            cost_hint: "workbench ~20 ms, eevee_fast ~280 ms, eevee_full ~1 s+ at 320x180 on clay.blend; inline thumbnail adds ~1-5 ms".into(),
+            side_effects: "Temporarily mutates render engine, resolution, samples, simplify and possibly film/format settings, then restores them and the previous frame in a finally block. Writes one PNG to disk (default: the session's RAM-backed scratch directory). Does not change persistent scene settings.".into(),
+            cost_hint: "workbench ~20 ms, eevee_fast ~280 ms, eevee_full ~1 s+ at 320x180 on one 122-object example scene (RTX 5090); inline thumbnail adds ~1-5 ms".into(),
             params_schema: json!({
                 "type": "object",
                 "properties": {
@@ -234,7 +234,7 @@ pub fn specs() -> Vec<CommandSpec> {
                     "out": {
                         "type": "string",
                         "minLength": 1,
-                        "description": "Output PNG file or directory. Defaults to an auto-named file in the session's /dev/shm scratch directory."
+                        "description": "Output PNG file or directory. Defaults to an auto-named file in the session's RAM-backed scratch directory (/dev/shm on Linux, the temp dir elsewhere)."
                     },
                     "path": {
                         "type": "string",
@@ -271,7 +271,7 @@ pub fn specs() -> Vec<CommandSpec> {
             description: "Renders a single still using the current scene configuration, or with optional per-call overrides (width, height, percentage, samples, engine, file_format, film_transparent) that apply only to this render and are restored afterwards, as is the previous current frame. Unlike render.preview it does not force a small size, a preview mode or scene simplify, so this is the final-quality still path. Returns the image path, actual dimensions, bytes, render time, luminance stats, and an optional base64 thumbnail.".into(),
             when_to_use: "Use for final-quality stills and hero frames. Use render.preview for cheap iteration, render.contact_sheet for several frames of motion, and render.sequence for animation output.".into(),
             side_effects: "Temporarily applies per-call overrides and the requested frame, then restores them. Writes one image file to disk. Does not change persistent scene settings.".into(),
-            cost_hint: "full-subdiv EEVEE ~1 s at 320x180 on clay.blend; scales with resolution and samples".into(),
+            cost_hint: "full-subdiv EEVEE ~1 s at 320x180 on one 122-object example scene (RTX 5090); scales with resolution and samples".into(),
             params_schema: json!({
                 "type": "object",
                 "properties": {
@@ -279,7 +279,7 @@ pub fn specs() -> Vec<CommandSpec> {
                     "out": {
                         "type": "string",
                         "minLength": 1,
-                        "description": "Output image file or directory. Defaults to an auto-named file in the session's /dev/shm scratch directory."
+                        "description": "Output image file or directory. Defaults to an auto-named file in the session's RAM-backed scratch directory (/dev/shm on Linux, the temp dir elsewhere)."
                     },
                     "path": {
                         "type": "string",
@@ -325,7 +325,7 @@ pub fn specs() -> Vec<CommandSpec> {
             description: "Renders a list of frames (or an evenly sampled count across the scene frame range) as lightweight tiles, composites them into a cols x rows grid with dark borders, stamps a crisp 5x7 bitmap label on every tile (the frame number F001, F012, ... or a custom label from 'labels' / timeline marker names, drawn on a full-width dark strip and shrunk/clipped to the tile width), optionally adds a 'title' header strip, writes one PNG, and restores the scene render settings and current frame afterwards. Tiles are rendered with as few ba_render_anim calls as possible: each contiguous/stepped frame run builds the render dependency graph once instead of once per tile, and tiling plus labels are composed in pure Rust. preview_mode chooses tile quality: workbench is best for motion/layout review, eevee_fast for lit material checks, eevee_full for fidelity. Use this instead of many render.preview calls when you need to see motion. For variant comparison grids put one variant per frame (camera switched by camera-bound timeline markers, properties keyed CONSTANT): every tile renders from the camera its frame's marker selects, and labels_from_markers names the tiles after those markers.".into(),
             when_to_use: "Use to review animation timing, multiple angles, or a labelled grid of per-frame variants in one image. Use render.preview for a single still, render.frame for final stills, and render.sequence when you need every frame on disk or a video.".into(),
             side_effects: "Temporarily overrides resolution, samples, engine and simplify, renders a contiguous stepped range through ba_render_anim (writing temporary per-frame tiles), and restores settings and the current frame. Writes the final contact-sheet PNG plus temporary tile files. Does not change persistent scene settings.".into(),
-            cost_hint: "6 tiles at 320x180: ~2.2 s eevee_full, ~1.6 s eevee_fast, ~0.2 s workbench on clay.blend; tiling itself <25 ms".into(),
+            cost_hint: "6 tiles at 320x180: ~2.2 s eevee_full, ~1.6 s eevee_fast, ~0.2 s workbench on one 122-object example scene (RTX 5090); tiling itself <25 ms".into(),
             params_schema: json!({
                 "type": "object",
                 "properties": {

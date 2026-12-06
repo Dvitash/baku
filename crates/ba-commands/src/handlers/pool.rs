@@ -262,7 +262,7 @@ pub fn run_prewarm(engine: &BlenderEngine, params: &Value) -> Result<Value, Comm
                 ))
             } else {
                 Err(CommandError::new(ErrorCode::BlenderError, e.message).with_hint(
-                    "pool.prewarm renders a tiny frame range to warm Vulkan/Cycles pipelines; retry after session.open.",
+                    "pool.prewarm renders a tiny frame range to warm GPU and Cycles pipelines; retry after session.open.",
                 ))
             }
         }
@@ -902,7 +902,7 @@ fn sync_scene(
             format!("Could not save the session's state for its workers: {}", e),
         )
         .with_hint(format!(
-            "Workers open a copy saved in {}; check /dev/shm space.",
+            "Workers open a copy saved in {}; check free space there (BLENDER_AGENT_SHM_DIR moves it).",
             dir.display()
         ))
     })?;

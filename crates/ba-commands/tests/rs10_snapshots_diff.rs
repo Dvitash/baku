@@ -1,4 +1,4 @@
-//! RS-10 integration tests: /dev/shm snapshots, undo, branches and the rich
+//! RS-10 integration tests: RAM-backed snapshots, undo, branches and the rich
 //! scene-state diff (transforms, custom properties, driver expressions,
 //! 5.x layered-action keyframes/fcurves and material node graphs).
 //!
@@ -11,7 +11,7 @@ use ba_commands::{HandlerRegistry, SessionState};
 use ba_protocol::ErrorCode;
 use blender_sys::BlenderEngine;
 use serde_json::{Value, json};
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::time::Instant;
 
 fn num_array(value: &Value) -> Vec<f64> {
@@ -34,6 +34,53 @@ fn assert_vec3(value: &Value, expected: [f64; 3]) {
             value
         );
     }
+}
+
+/// Python fixture: a neutral 122-object scene saved to `path` (119 boxes over 58 two-node
+/// materials, the first named 'ash' with its BSDF node named 'Group'; an empty 'Controls' with
+/// custom property blink = 0.25; an empty 'DriverHost' with a simple-expression location driver;
+/// a camera).
+fn big_scene_script(path: &Path) -> String {
+    format!(
+        r#"import bpy
+for ob in list(bpy.data.objects):
+    bpy.data.objects.remove(ob)
+scene = bpy.context.scene
+mats = []
+for i in range(58):
+    mat = bpy.data.materials.new('ash' if i == 0 else 'mat%02d' % i)
+    mat.use_nodes = True
+    tree = mat.node_tree
+    tree.nodes.clear()
+    bsdf = tree.nodes.new('ShaderNodeBsdfPrincipled')
+    bsdf.name = 'Group'
+    out = tree.nodes.new('ShaderNodeOutputMaterial')
+    tree.links.new(bsdf.outputs[0], out.inputs[0])
+    mats.append(mat)
+verts = [(x, y, z) for x in (-0.5, 0.5) for y in (-0.5, 0.5) for z in (-0.5, 0.5)]
+faces = [(0, 1, 3, 2), (4, 6, 7, 5), (0, 4, 5, 1), (2, 3, 7, 6), (0, 2, 6, 4), (1, 5, 7, 3)]
+for i in range(119):
+    me = bpy.data.meshes.new('Box%03d' % i)
+    me.from_pydata(verts, [], faces)
+    me.materials.append(mats[i % 58])
+    ob = bpy.data.objects.new('Box%03d' % i, me)
+    ob.location = ((i % 11) * 2.5, (i // 11) * 2.5, 0.0)
+    scene.collection.objects.link(ob)
+controls = bpy.data.objects.new('Controls', None)
+controls['blink'] = 0.25
+scene.collection.objects.link(controls)
+host = bpy.data.objects.new('DriverHost', None)
+scene.collection.objects.link(host)
+fc = host.driver_add('location', 0)
+fc.driver.type = 'SCRIPTED'
+fc.driver.expression = 'floor((frame-1)/2)*1.37'
+cam = bpy.data.objects.new('Camera', bpy.data.cameras.new('Camera'))
+scene.collection.objects.link(cam)
+scene.camera = cam
+bpy.ops.wm.save_as_mainfile(filepath={path:?}, copy=True)
+"#,
+        path = path.to_string_lossy()
+    )
 }
 
 fn assert_clean(diff: &Value, objects: u64) {
@@ -116,7 +163,7 @@ fn rs10_snapshots_and_rich_diff() {
         base["path"]
             .as_str()
             .unwrap()
-            .starts_with("/dev/shm/blender-agent/")
+            .starts_with(ba_protocol::shm_base_dir().to_str().unwrap())
     );
     let created = base["created_at"].as_str().unwrap();
     assert!(
@@ -367,25 +414,23 @@ fn rs10_snapshots_and_rich_diff() {
     assert_eq!(auto2["parent"], "snap-0001");
 
     // ------------------------------------------------------------------
-    // 3. Real 122-object clay.blend: the old Python diff reported
-    //    "unchanged: 122" after new keyframes; we must catch them.
+    // 3. A generated 122-object scene (boxes, 58 two-node materials, a control empty with a
+    //    custom property, a driven empty, a camera): an old Python diff reported
+    //    "unchanged: N" after new keyframes; we must catch them. Python builds the fixture
+    //    only; all diff logic under test is Rust over ba_scene_state_digest_json.
     // ------------------------------------------------------------------
-    let clay: PathBuf = PathBuf::from(std::env::var("HOME").unwrap())
-        .join("workspace/creator-blender/blender-kit/out/clay/clay.blend");
-    if !clay.is_file() {
-        eprintln!(
-            "clay.blend not present at {}; skipping real-scene checks",
-            clay.display()
-        );
-        return;
-    }
+    let big_path = std::env::temp_dir().join(format!("ba-rs10-big-{}.blend", std::process::id()));
+    let build = engine.python_exec(&big_scene_script(&big_path)).unwrap();
+    let build: Value = serde_json::from_str(&build).unwrap();
+    assert_eq!(build["ok"], true, "big scene fixture failed: {}", build);
 
     state.clear_snapshots();
-    let objects = engine.file_open(&clay, false).unwrap();
+    let objects = engine.file_open(&big_path, false).unwrap();
+    let _ = std::fs::remove_file(&big_path);
     assert_eq!(objects, 122);
-    let clay_base = snap::save(&engine, &mut state, &json!({"name": "clay-base"})).unwrap();
-    assert_eq!(clay_base["objects"], 122);
-    assert!(clay_base["bytes"].as_u64().unwrap() > 1_000_000);
+    let big_base = snap::save(&engine, &mut state, &json!({"name": "big-base"})).unwrap();
+    assert_eq!(big_base["objects"], 122);
+    assert!(big_base["bytes"].as_u64().unwrap() > 10_000);
 
     // Warm up once, then take the best of five clean diffs (includes reading
     // and parsing the live scene digest, i.e. the real command cost).
@@ -399,16 +444,17 @@ fn rs10_snapshots_and_rich_diff() {
         clean = d;
     }
     assert_clean(&clean, 122);
-    assert_eq!(clean["materials"]["unchanged"], 58);
+    let materials_total = clean["materials"]["unchanged"].as_u64().unwrap();
+    assert!(materials_total >= 58, "{}", clean["materials"]);
     let budget_ms = if cfg!(debug_assertions) { 15.0 } else { 3.0 };
     assert!(
         best_ms < budget_ms,
-        "clean clay diff took {:.3} ms (budget {:.1} ms)",
+        "clean 122-object diff took {:.3} ms (budget {:.1} ms)",
         best_ms,
         budget_ms
     );
     eprintln!(
-        "RS-10 clay clean diff: {:.3} ms (best of 5, debug={})",
+        "RS-10 122-object clean diff: {:.3} ms (best of 5, debug={})",
         best_ms,
         cfg!(debug_assertions)
     );
@@ -421,7 +467,7 @@ fn rs10_snapshots_and_rich_diff() {
     // SHIM_TODO(ba_node_tree_edit): RS-09/RS-07 own the production handlers.
     // 27 new keyframes on an object that had no animation data: the digest
     // must expose new layered-action fcurves, not just transforms.
-    let keyframe_script = "import bpy\nob = bpy.data.objects['Chin']\nfor frame in range(1, 28):\n    ob.keyframe_insert(data_path='location', index=0, frame=frame)\nprint('keys', len(bpy.data.actions))\n";
+    let keyframe_script = "import bpy\nob = bpy.data.objects['Box000']\nfor frame in range(1, 28):\n    ob.keyframe_insert(data_path='location', index=0, frame=frame)\nprint('keys', len(bpy.data.actions))\n";
     let py = engine.python_exec(keyframe_script).unwrap();
     let py: Value = serde_json::from_str(&py).unwrap();
     assert_eq!(py["ok"], true, "keyframe fixture failed: {}", py);
@@ -436,42 +482,40 @@ fn rs10_snapshots_and_rich_diff() {
         "27 new keyframes must modify exactly one object, diff={}",
         diff["modified"]
     );
-    let chin = diff["modified"]["Chin"].as_object().unwrap();
-    let curve = chin
+    let target = diff["modified"]["Box000"].as_object().unwrap();
+    let curve = target
         .get("fcurves.location[0]")
-        .expect("new location fcurve on Chin not reported");
+        .expect("new location fcurve on Box000 not reported");
     assert_eq!(curve["before"], Value::Null);
     assert_eq!(curve["after"]["keys"], 27);
     assert!(curve["after"]["digest"].is_u64());
     assert!(diff["summary"]["total_changes"].as_u64().unwrap() >= 1);
     eprintln!(
-        "RS-10 clay keyframe diff: {:.3} ms, unchanged={}, fcurves={}",
+        "RS-10 122-object keyframe diff: {:.3} ms, unchanged={}, fcurves={}",
         keyframe_diff_ms, diff["unchanged"], curve["after"]["keys"]
     );
 
-    // Custom properties on the real control object.
-    snap::save(&engine, &mut state, &json!({"name": "clay-kf"})).unwrap();
-    engine
-        .custom_prop_set_f64("CTRL_worker", "blink", 0.9)
-        .unwrap();
+    // Custom properties on the control object.
+    snap::save(&engine, &mut state, &json!({"name": "big-kf"})).unwrap();
+    engine.custom_prop_set_f64("Controls", "blink", 0.9).unwrap();
     let diff = snap::diff(&engine, &state, &json!({})).unwrap();
-    let worker = diff["modified"]["CTRL_worker"].as_object().unwrap();
-    let blink = worker
+    let controls = diff["modified"]["Controls"].as_object().unwrap();
+    let blink = controls
         .get("custom_props.blink")
         .expect("custom_props.blink not reported");
     assert!((blink["before"].as_f64().unwrap() - 0.25).abs() < 1e-9);
     assert!((blink["after"].as_f64().unwrap() - 0.9).abs() < 1e-9);
     assert_eq!(diff["unchanged"], 121);
 
-    // Driver expressions (78 simple-expression drivers on clay).
-    snap::save(&engine, &mut state, &json!({"name": "clay-prop"})).unwrap();
-    let driver_script = "import bpy\nad = bpy.data.objects['BoilEmpty'].animation_data\nfor drv in ad.drivers:\n    if drv.data_path == 'location' and drv.array_index == 0:\n        drv.driver.expression = 'floor((frame-1)/2)*2.0'\nprint('done')\n";
+    // Driver expressions.
+    snap::save(&engine, &mut state, &json!({"name": "big-prop"})).unwrap();
+    let driver_script = "import bpy\nad = bpy.data.objects['DriverHost'].animation_data\nfor drv in ad.drivers:\n    if drv.data_path == 'location' and drv.array_index == 0:\n        drv.driver.expression = 'floor((frame-1)/2)*2.0'\nprint('done')\n";
     let py = engine.python_exec(driver_script).unwrap();
     let py: Value = serde_json::from_str(&py).unwrap();
     assert_eq!(py["ok"], true, "driver fixture failed: {}", py);
     let diff = snap::diff(&engine, &state, &json!({})).unwrap();
-    let boil = diff["modified"]["BoilEmpty"].as_object().unwrap();
-    let driver = boil
+    let host = diff["modified"]["DriverHost"].as_object().unwrap();
+    let driver = host
         .get("drivers.location[0]")
         .expect("driver expression change not reported");
     assert_eq!(driver["before"]["expression"], "floor((frame-1)/2)*1.37");
@@ -482,7 +526,7 @@ fn rs10_snapshots_and_rich_diff() {
 
     // Material node graphs: adding a node + link must be reported even though
     // no object changed.
-    snap::save(&engine, &mut state, &json!({"name": "clay-driver"})).unwrap();
+    snap::save(&engine, &mut state, &json!({"name": "big-driver"})).unwrap();
     let material_script = "import bpy\nmat = bpy.data.materials['ash']\ntree = mat.node_tree\nnode = tree.nodes.new('ShaderNodeValue')\ntree.links.new(node.outputs[0], tree.nodes['Group'].inputs[0])\nprint(len(tree.nodes), len(tree.links))\n";
     let py = engine.python_exec(material_script).unwrap();
     let py: Value = serde_json::from_str(&py).unwrap();
@@ -497,17 +541,17 @@ fn rs10_snapshots_and_rich_diff() {
     assert_eq!(ash["nodes"]["after"], 3);
     assert_eq!(ash["links"]["before"], 1);
     assert_eq!(ash["links"]["after"], 2);
-    assert_eq!(diff["materials"]["unchanged"], 57);
+    assert_eq!(diff["materials"]["unchanged"], materials_total - 1);
     assert!(diff["summary"]["total_changes"].as_u64().unwrap() >= 2);
 
     // Renaming a node keeps the node/link counts but changes the node-graph
     // digest; snapshot.diff must still report the material.
-    snap::save(&engine, &mut state, &json!({"name": "clay-rename"})).unwrap();
+    snap::save(&engine, &mut state, &json!({"name": "big-rename"})).unwrap();
     let rename_script = "import bpy\nnode = bpy.data.materials['ash'].node_tree.nodes['Group']\nnode.name = 'GroupRenamed'\nprint(node.name)\n";
     let py = engine.python_exec(rename_script).unwrap();
     let py: Value = serde_json::from_str(&py).unwrap();
     assert_eq!(py["ok"], true, "material rename fixture failed: {}", py);
-    let diff = snap::diff(&engine, &state, &json!({"name": "clay-rename"})).unwrap();
+    let diff = snap::diff(&engine, &state, &json!({"name": "big-rename"})).unwrap();
     let ash = diff["materials"]["modified"]["ash"].as_object().unwrap();
     assert!(
         !ash.contains_key("nodes") && !ash.contains_key("links"),
@@ -525,18 +569,18 @@ fn rs10_snapshots_and_rich_diff() {
     assert_eq!(diff["summary"]["total_changes"], 1);
     assert_eq!(diff["unchanged"], 122);
 
-    // Restoring clay-base brings back every piece of state in one open.
-    let restored = snap::restore(&engine, &mut state, &json!({"name": "clay-base"})).unwrap();
+    // Restoring big-base brings back every piece of state in one open.
+    let restored = snap::restore(&engine, &mut state, &json!({"name": "big-base"})).unwrap();
     assert_eq!(restored["objects"], 122);
     let diff = snap::diff(&engine, &state, &json!({})).unwrap();
     assert_clean(&diff, 122);
-    assert_eq!(diff["materials"]["unchanged"], 58);
+    assert_eq!(diff["materials"]["unchanged"], materials_total);
     let digest: Value = serde_json::from_str(&engine.scene_state_digest_json().unwrap()).unwrap();
-    let chin_curves = digest["objects"]["Chin"]["fcurves"].as_array().unwrap();
+    let target_curves = digest["objects"]["Box000"]["fcurves"].as_array().unwrap();
     assert!(
-        chin_curves.is_empty(),
-        "restore left Chin fcurves: {:?}",
-        chin_curves
+        target_curves.is_empty(),
+        "restore left Box000 fcurves: {:?}",
+        target_curves
     );
 
     state.clear_snapshots();

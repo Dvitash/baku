@@ -647,7 +647,7 @@ fn bake_and_assets_in_process() {
     );
     assert!(bad_range.fix_hint.is_some());
 
-    // 122-object clay regression is owned by other packages; here we only make
+    // Large-scene regressions are owned by other packages; here we only make
     // sure a resolve on a default scene stays cheap.
     let t0 = std::time::Instant::now();
     let _ = eng.scene_inspect_json().unwrap();

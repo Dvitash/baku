@@ -108,14 +108,19 @@ fn client_scenario(socket: &Path) {
         client.call("session.ping", json!({"init_gpu": true})),
         "ping",
     );
-    assert_eq!(ping["gpu"]["backend"], "VULKAN", "expected a Vulkan GPU");
+    let backend = ping["gpu"]["backend"].as_str().unwrap_or_default();
+    assert!(
+        !backend.is_empty() && backend != "NONE",
+        "expected a GPU backend, got {ping}"
+    );
 
-    let clay = PathBuf::from(std::env::var("HOME").unwrap_or_default())
-        .join("workspace/creator-blender/blender-kit/out/clay/clay.blend");
-    if clay.is_file() {
+    if let Some(scene) = std::env::var_os("BA_TEST_SCENE")
+        .map(PathBuf::from)
+        .filter(|p| p.is_file())
+    {
         expect_ok(
-            client.call("session.open", json!({"path": clay.to_string_lossy()})),
-            "session.open clay",
+            client.call("session.open", json!({"path": scene.to_string_lossy()})),
+            "session.open BA_TEST_SCENE",
         );
     } else {
         expect_ok(

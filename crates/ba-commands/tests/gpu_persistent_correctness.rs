@@ -2,8 +2,8 @@
 //!
 //! For EVERY mutation kind (custom prop driving a driver, keyframe insert,
 //! F-curve modifier, object transform, modifier property, material socket,
-//! node link, frame change, python.exec edit, plus the exact clay.blend
-//! CTRL_worker jaw_open/eye_bulge repro), this test verifies:
+//! node link, frame change, python.exec edit, plus an optional external production scene
+//! with custom-property controls, see `ExternalScene`), this test verifies:
 //!   1. The warm render after the mutation ACTUALLY changes visually relative to before.
 //!   2. The warm render matches a fresh cold render (re-opened from disk in the
 //!      same directory, dropping all persistent render data) within tiny tolerance.
@@ -17,6 +17,55 @@ use ba_spec::SpecRegistry;
 use blender_sys::BlenderEngine;
 use serde_json::{Value, json};
 use std::path::{Path, PathBuf};
+
+/// An optional external .blend for section 10, configured through the environment:
+///
+/// - `BA_TEST_SCENE`: path of the .blend (section 10 is skipped when unset or missing)
+/// - `BA_TEST_SCENE_CONTROL`: object holding the custom-property controls
+/// - `BA_TEST_SCENE_KEY_PROPS`: comma-separated properties keyed to 0 (CONSTANT) around the frame
+/// - `BA_TEST_SCENE_PY_PROP`: optional property set to 25 by python.exec, then keyed
+/// - `BA_TEST_SCENE_FRAME`: frame to render (default 100)
+struct ExternalScene {
+    path: PathBuf,
+    control: String,
+    key_props: Vec<String>,
+    py_prop: Option<String>,
+    frame: i32,
+}
+
+impl ExternalScene {
+    fn from_env() -> Option<Self> {
+        let var = |name: &str| std::env::var(name).ok().filter(|v| !v.trim().is_empty());
+        let path = PathBuf::from(var("BA_TEST_SCENE")?);
+        if !path.is_file() {
+            eprintln!("BA_TEST_SCENE {} not found; skipping section 10", path.display());
+            return None;
+        }
+        let Some(control) = var("BA_TEST_SCENE_CONTROL") else {
+            eprintln!("BA_TEST_SCENE_CONTROL unset; skipping section 10");
+            return None;
+        };
+        let key_props: Vec<String> = var("BA_TEST_SCENE_KEY_PROPS")
+            .unwrap_or_default()
+            .split(',')
+            .map(|p| p.trim().to_string())
+            .filter(|p| !p.is_empty())
+            .collect();
+        if key_props.is_empty() {
+            eprintln!("BA_TEST_SCENE_KEY_PROPS unset; skipping section 10");
+            return None;
+        }
+        Some(Self {
+            path,
+            control,
+            key_props,
+            py_prop: var("BA_TEST_SCENE_PY_PROP"),
+            frame: var("BA_TEST_SCENE_FRAME")
+                .and_then(|f| f.parse().ok())
+                .unwrap_or(100),
+        })
+    }
+}
 
 fn read_png_rgb(path: &Path) -> (u32, u32, Vec<u8>) {
     let img = image::open(path)
@@ -365,101 +414,109 @@ result = True"}),
     let _after_py_cp = h.verify_mutation("09b_py_cprop_no_tag", &before_py_cp, 1, 320, 180);
     let _ = after_cp;
 
-    // 10. Exact coordinator clay.blend repro (CTRL_worker jaw_open + eye_bulge at frame 100)
-    //     + parallel GPU material prep determinism check!
-    let home = std::env::var("HOME").unwrap_or_default();
-    let clay =
-        PathBuf::from(&home).join("workspace/creator-blender/blender-kit/out/clay/clay.blend");
-    if clay.is_file() {
+    // 10. Optional external-scene repro: a production .blend with animated custom-property
+    //     controls (set BA_TEST_SCENE, BA_TEST_SCENE_CONTROL, BA_TEST_SCENE_KEY_PROPS and
+    //     optionally BA_TEST_SCENE_PY_PROP / BA_TEST_SCENE_FRAME; see ExternalScene). The
+    //     controls must visibly change the frame when keyed to 0 (and the python prop set to 25).
+    //     + parallel GPU material prep determinism check.
+    if let Some(ext) = ExternalScene::from_env() {
+        let frame = ext.frame;
         let tmp_save_dir = h.dir.clone();
         h.ok(
             "session.open",
-            json!({"path": clay.to_string_lossy(), "allow_scripts": false}),
+            json!({"path": ext.path.to_string_lossy(), "allow_scripts": false}),
         );
-        let clay_before = h.render_to("10_clay_before", 100, 480, 270);
-        let clay_repeat = h.render_to("10_clay_repeat", 100, 480, 270);
+        let ext_before = h.render_to("10_ext_before", frame, 480, 270);
+        let ext_repeat = h.render_to("10_ext_repeat", frame, 480, 270);
         assert_eq!(
-            compare_png(&clay_before, &clay_repeat).max_channel,
+            compare_png(&ext_before, &ext_repeat).max_channel,
             0,
-            "unchanged clay repeat must be bit-exact"
+            "unchanged external-scene repeat must be bit-exact"
         );
-        // Keyframe CTRL_worker jaw_open & eye_bulge from 1.0 -> 0.0 around frame 100
-        // using top-level interpolation="CONSTANT" (on existing STEPPED curves).
+        // Key the controls to 0 around the frame with top-level interpolation="CONSTANT"
+        // (also on curves that already carry STEPPED modifiers).
+        let keys = json!([[frame - 3, 0.0], [frame - 1, 0.0], [frame + 1, 0.0], [frame + 3, 0.0]]);
+        let paths: serde_json::Map<String, Value> = ext
+            .key_props
+            .iter()
+            .map(|p| (format!("[\"{p}\"]"), keys.clone()))
+            .collect();
         h.ok(
             "anim.keyframe",
             json!({
-                "batch": {
-                    "CTRL_worker": {
-                        "[\"jaw_open\"]": [[97, 0.0], [99, 0.0], [101, 0.0], [103, 0.0]],
-                        "[\"eye_bulge\"]": [[97, 0.0], [99, 0.0], [101, 0.0], [103, 0.0]]
-                    }
-                },
+                "batch": {ext.control.as_str(): paths},
                 "interpolation": "CONSTANT"
             }),
         );
-        let clay_warm = h.render_to("10_clay_warm", 100, 480, 270);
-        let clay_changed = compare_png(&clay_before, &clay_warm);
+        let ext_warm = h.render_to("10_ext_warm", frame, 480, 270);
+        let ext_changed = compare_png(&ext_before, &ext_warm);
         assert!(
-            clay_changed.pct_gt2 > 2.0,
-            "[10_clay_keyframe] warm render did not reflect CTRL_worker jaw/eye edit! diff={clay_changed:?}"
+            ext_changed.pct_gt2 > 2.0,
+            "[10_ext_keyframe] warm render did not reflect the keyed controls! diff={ext_changed:?}"
         );
-        // Save into /tmp (different dir from clay.blend!) to also verify BLO_WRITE_PATH_REMAP_RELATIVE
-        // keeps relative external textures (//../../styles/clay/tex/plasticine_macro.jpg) intact!
-        let clay_cold = h.render_cold_copy(&tmp_save_dir, "10_clay_keyframe", 100, 480, 270);
-        let clay_vs_cold = compare_png(&clay_warm, &clay_cold);
+        // Save into a temp dir (different dir from the scene) to also verify
+        // BLO_WRITE_PATH_REMAP_RELATIVE keeps relative external textures intact.
+        let ext_cold = h.render_cold_copy(&tmp_save_dir, "10_ext_keyframe", frame, 480, 270);
+        let ext_vs_cold = compare_png(&ext_warm, &ext_cold);
         eprintln!(
             "PERSIST_MATRIX {:24} | vs_before: >2={:6.2}% mean={:6.2} | warm_vs_cold: max={:3}/255 mean={:.4} >2={:.3}%",
-            "10a_clay_batch_const",
-            clay_changed.pct_gt2,
-            clay_changed.mean_channel,
-            clay_vs_cold.max_channel,
-            clay_vs_cold.mean_channel,
-            clay_vs_cold.pct_gt2
+            "10a_ext_batch_const",
+            ext_changed.pct_gt2,
+            ext_changed.mean_channel,
+            ext_vs_cold.max_channel,
+            ext_vs_cold.mean_channel,
+            ext_vs_cold.pct_gt2
         );
         assert!(
-            clay_vs_cold.max_channel <= 16
-                && clay_vs_cold.mean_channel < 0.05
-                && clay_vs_cold.pct_gt2 < 0.25,
-            "[10a_clay_batch_const] warm render diverged from cold render! diff={clay_vs_cold:?}"
+            ext_vs_cold.max_channel <= 16
+                && ext_vs_cold.mean_channel < 0.05
+                && ext_vs_cold.pct_gt2 < 0.25,
+            "[10a_ext_batch_const] warm render diverged from cold render! diff={ext_vs_cold:?}"
         );
 
-        // 10b. python.exec followed by anim.keyframe on head_tilt (exact ba-stale-repro.sh flow).
-        h.ok(
-            "python.exec",
-            json!({"code": "import bpy\nbpy.data.objects['CTRL_worker']['head_tilt'] = 25.0\nresult = True"}),
-        );
-        h.ok(
-            "anim.keyframe",
-            json!({
-                "object": "CTRL_worker",
-                "data_path": "[\"head_tilt\"]",
-                "keys": [[99, 25.0], [101, 25.0]],
-                "interpolation": "CONSTANT"
-            }),
-        );
-        let clay_after_py = h.render_to("10b_clay_after_py", 100, 480, 270);
-        let py_changed = compare_png(&clay_warm, &clay_after_py);
-        assert!(
-            py_changed.pct_gt2 > 5.0,
-            "[10b_clay_py_then_kf] warm render did not reflect head_tilt=25! diff={py_changed:?}"
-        );
-        let clay_py_cold = h.render_cold_copy(&tmp_save_dir, "10b_clay_py_then_kf", 100, 480, 270);
-        let py_vs_cold = compare_png(&clay_after_py, &clay_py_cold);
-        eprintln!(
-            "PERSIST_MATRIX {:24} | vs_before: >2={:6.2}% mean={:6.2} | warm_vs_cold: max={:3}/255 mean={:.4} >2={:.3}%",
-            "10b_clay_py_then_kf",
-            py_changed.pct_gt2,
-            py_changed.mean_channel,
-            py_vs_cold.max_channel,
-            py_vs_cold.mean_channel,
-            py_vs_cold.pct_gt2
-        );
-        assert!(
-            py_vs_cold.max_channel <= 16
-                && py_vs_cold.mean_channel < 0.05
-                && py_vs_cold.pct_gt2 < 0.25,
-            "[10b_clay_py_then_kf] warm render diverged from cold render! diff={py_vs_cold:?}"
-        );
+        // 10b. python.exec followed by anim.keyframe on the same property.
+        if let Some(prop) = &ext.py_prop {
+            h.ok(
+                "python.exec",
+                json!({"code": format!(
+                    "import bpy\nbpy.data.objects[{:?}][{:?}] = 25.0\nresult = True",
+                    ext.control, prop
+                )}),
+            );
+            h.ok(
+                "anim.keyframe",
+                json!({
+                    "object": ext.control,
+                    "data_path": format!("[\"{prop}\"]"),
+                    "keys": [[frame - 1, 25.0], [frame + 1, 25.0]],
+                    "interpolation": "CONSTANT"
+                }),
+            );
+            let ext_after_py = h.render_to("10b_ext_after_py", frame, 480, 270);
+            let py_changed = compare_png(&ext_warm, &ext_after_py);
+            assert!(
+                py_changed.pct_gt2 > 5.0,
+                "[10b_ext_py_then_kf] warm render did not reflect {prop}=25! diff={py_changed:?}"
+            );
+            let ext_py_cold =
+                h.render_cold_copy(&tmp_save_dir, "10b_ext_py_then_kf", frame, 480, 270);
+            let py_vs_cold = compare_png(&ext_after_py, &ext_py_cold);
+            eprintln!(
+                "PERSIST_MATRIX {:24} | vs_before: >2={:6.2}% mean={:6.2} | warm_vs_cold: max={:3}/255 mean={:.4} >2={:.3}%",
+                "10b_ext_py_then_kf",
+                py_changed.pct_gt2,
+                py_changed.mean_channel,
+                py_vs_cold.max_channel,
+                py_vs_cold.mean_channel,
+                py_vs_cold.pct_gt2
+            );
+            assert!(
+                py_vs_cold.max_channel <= 16
+                    && py_vs_cold.mean_channel < 0.05
+                    && py_vs_cold.pct_gt2 < 0.25,
+                "[10b_ext_py_then_kf] warm render diverged from cold render! diff={py_vs_cold:?}"
+            );
+        }
 
         // 11. Determinism across parallel GPU material prep (frame 1 -> frame 3 -> frame 1 -> frame 3).
         let _f1a = h.render_to("11_det_f1a", 1, 320, 180);

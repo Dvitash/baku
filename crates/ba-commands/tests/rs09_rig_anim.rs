@@ -1602,38 +1602,37 @@ fn rs09_rig_and_anim_in_process() {
     );
     let _ = std::fs::remove_file(&blend);
 
-    // ================= numbers on the real clay.blend (optional) =================
-    let clay = std::path::PathBuf::from(std::env::var("HOME").unwrap())
-        .join("workspace/creator-blender/blender-kit/out/clay/clay.blend");
-    let mut clay_pose_ms = None;
-    if clay.is_file() {
-        let count = engine.file_open(&clay, false).unwrap();
-        let clay_digest = digest(&engine);
-        let object_count = clay_digest["objects"].as_object().unwrap().len();
+    // ================= numbers on an external scene (optional, BA_TEST_SCENE) =================
+    let scene = std::env::var_os("BA_TEST_SCENE").map(std::path::PathBuf::from);
+    let mut scene_pose_ms = None;
+    if let Some(scene) = scene.filter(|p| p.is_file()) {
+        let count = engine.file_open(&scene, false).unwrap();
+        let scene_digest = digest(&engine);
+        let object_count = scene_digest["objects"].as_object().unwrap().len();
         assert_eq!(count as usize, object_count);
         let t0 = Instant::now();
-        let clay_pose = pose(&engine, &mut state, &mut cfg, 1.0, &[], false);
-        clay_pose_ms = Some(t0.elapsed());
-        assert_eq!(clay_pose["count"].as_u64().unwrap() as usize, object_count);
-        let drivers: usize = clay_digest["objects"]
+        let scene_pose = pose(&engine, &mut state, &mut cfg, 1.0, &[], false);
+        scene_pose_ms = Some(t0.elapsed());
+        assert_eq!(scene_pose["count"].as_u64().unwrap() as usize, object_count);
+        let drivers: usize = scene_digest["objects"]
             .as_object()
             .unwrap()
             .values()
             .map(|o| o["drivers"].as_array().map(|a| a.len()).unwrap_or(0))
             .sum();
-        let fcurves: usize = clay_digest["objects"]
+        let fcurves: usize = scene_digest["objects"]
             .as_object()
             .unwrap()
             .values()
             .map(|o| o["fcurves"].as_array().map(|a| a.len()).unwrap_or(0))
             .sum();
         eprintln!(
-            "RS09 clay: objects={object_count} drivers={drivers} fcurves={fcurves} pose_eval_all={:?}",
-            clay_pose_ms.unwrap()
+            "RS09 BA_TEST_SCENE: objects={object_count} drivers={drivers} fcurves={fcurves} pose_eval_all={:?}",
+            scene_pose_ms.unwrap()
         );
     }
 
     eprintln!(
-        "RS09 timings: define_controls(create,2)={create_ms:?} define_controls(update,1)={update_ms:?} drive={drive_us}us keyframe(2 keys)={keyframe_ms:?} batch(16 keys)={batch_ms:?} pose_eval_122_objects={clay_pose_ms:?}"
+        "RS09 timings: define_controls(create,2)={create_ms:?} define_controls(update,1)={update_ms:?} drive={drive_us}us keyframe(2 keys)={keyframe_ms:?} batch(16 keys)={batch_ms:?} pose_eval_test_scene={scene_pose_ms:?}"
     );
 }

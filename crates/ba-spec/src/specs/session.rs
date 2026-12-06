@@ -47,7 +47,7 @@ pub fn specs() -> Vec<CommandSpec> {
             }),
             examples: vec![
                 CommandExample { params: json!({}), note: "Liveness check without touching the GPU.".into() },
-                CommandExample { params: json!({"init_gpu": true}), note: "Confirm Vulkan/CUDA readiness before a render batch.".into() },
+                CommandExample { params: json!({"init_gpu": true}), note: "Confirm the GPU backend is ready before a render batch.".into() },
             ],
             mutating: false,
             returns_image: false,
@@ -95,7 +95,7 @@ pub fn specs() -> Vec<CommandSpec> {
             summary: "Replace the scene with a clean empty EEVEE scene and set render defaults.".into(),
             description: "Loads Blender factory settings with an empty scene and configures render resolution, EEVEE samples and scene FPS. This discards every object and datablock in memory, including unsaved edits, and clears the active filepath. Snapshots on disk survive unless clear_snapshots=true.".into(),
             when_to_use: "Use to start a brand-new scene deterministically. Use session.open to load an existing .blend instead; use snapshot.restore to undo back to a checkpoint instead; use render.configure to change render settings without discarding the scene.".into(),
-            side_effects: "Destroys all in-memory objects/datablocks and the undo history inside Blender; resets the active filepath and dirty flag. clear_snapshots=true also deletes this session's /dev/shm snapshots and branches.".into(),
+            side_effects: "Destroys all in-memory objects/datablocks and the undo history inside Blender; resets the active filepath and dirty flag. clear_snapshots=true also deletes this session's RAM-backed snapshots and branches.".into(),
             cost_hint: "~15-30 ms (factory settings reload); independent of scene size.".into(),
             params_schema: json!({
                 "type": "object",
@@ -131,7 +131,7 @@ pub fn specs() -> Vec<CommandSpec> {
             category: "session".into(),
             summary: "Open an existing .blend file into the warm daemon, replacing the current scene.".into(),
             description: "Reads a .blend file from disk in-process (no subprocess) and makes it the active file. Returns the object count. Embedded Python scripts are NOT executed unless allow_scripts=true. The active filepath and dirty flag are updated; in-memory changes not saved or snapshotted are lost.".into(),
-            when_to_use: "Use to load a production scene such as clay.blend, or to jump back to a saved file. Use snapshot.restore for fast RAM-backed undo within this session; use session.reset for an empty scene; use asset.import for glTF/USD/FBX content into the current scene.".into(),
+            when_to_use: "Use to load an existing .blend scene, or to jump back to a saved file. Use snapshot.restore for fast RAM-backed undo within this session; use session.reset for an empty scene; use asset.import for glTF/USD/FBX content into the current scene.".into(),
             side_effects: "Replaces all scene data and the active filepath. allow_scripts=true can execute arbitrary Python embedded in the file, so keep it false for untrusted files.".into(),
             cost_hint: "~20 ms for an 11 MB scene with 122 objects; scales with file size and datablock count.".into(),
             params_schema: json!({
@@ -152,7 +152,7 @@ pub fn specs() -> Vec<CommandSpec> {
                 "required": ["path", "objects"]
             }),
             examples: vec![
-                CommandExample { params: json!({"path": "/data/clay.blend"}), note: "Load a production scene without running embedded scripts.".into() },
+                CommandExample { params: json!({"path": "/data/scene.blend"}), note: "Load a scene without running embedded scripts.".into() },
                 CommandExample { params: json!({"path": "/tmp/trusted.blend", "allow_scripts": true}), note: "Load a trusted file that needs its registered Python drivers/scripts.".into() },
             ],
             mutating: true,
@@ -197,9 +197,9 @@ pub fn specs() -> Vec<CommandSpec> {
             name: "session.shutdown".into(),
             category: "session".into(),
             summary: "Gracefully stop the daemon, release VRAM, and delete this session's snapshots.".into(),
-            description: "Answers first, then stops the socket server, cleans /dev/shm snapshot files and the Unix socket, and shuts Blender down. It is a control-plane command: it answers at once, does not wait for jobs, asks a running job to stop at its next safe point and cancels queued jobs. The response carries bye=true and the session id; the connection closes immediately afterwards. Unsaved changes are lost.".into(),
+            description: "Answers first, then stops the socket server, cleans its RAM-backed snapshot files and its socket, and shuts Blender down. It is a control-plane command: it answers at once, does not wait for jobs, asks a running job to stop at its next safe point and cancels queued jobs. The response carries bye=true and the session id; the connection closes immediately afterwards. Unsaved changes are lost.".into(),
             when_to_use: "Use when finished with a session on a shared GPU host, or before upgrading/restarting. To keep work, call session.save or snapshot.save first. Use pool.scale size=0 to record that no warm workers are wanted while keeping this session; use session.reset to clear the scene without stopping the process.".into(),
-            side_effects: "Terminates the daemon process and deletes its /dev/shm snapshots. IRREVERSIBLE for unsaved scene changes.".into(),
+            side_effects: "Terminates the daemon process and deletes its RAM-backed snapshots. IRREVERSIBLE for unsaved scene changes.".into(),
             cost_hint: "~50 ms to answer and begin shutdown; the process exits shortly after.".into(),
             params_schema: json!({"type": "object", "properties": {}, "additionalProperties": false}),
             result_schema: json!({

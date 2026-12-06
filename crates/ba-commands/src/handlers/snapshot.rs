@@ -1,4 +1,4 @@
-//! snapshot.* handlers: RAM-backed /dev/shm checkpoints, undo, branches and
+//! snapshot.* handlers: RAM-backed (/dev/shm on Linux) checkpoints, undo, branches and
 //! rich scene-state diff (owned by RS-10).
 //!
 //! Snapshots are plain .blend copies written with the direct C ABI
@@ -295,7 +295,7 @@ pub fn save(
     let t0 = Instant::now();
     let bytes = engine.file_save(&path, true, false).map_err(|e| {
         map_shim_err(e).with_hint(format!(
-            "Snapshots are written to {}. Check /dev/shm space and permissions.",
+            "Snapshots are written to {}. Check free space and permissions there (RAM-backed: /dev/shm on Linux; set BLENDER_AGENT_SHM_DIR to move it).",
             state.shm_dir.display()
         ))
     })?;
@@ -584,7 +584,7 @@ pub fn branch(
                             format!("Could not delete snapshot file: {}", e),
                         )
                         .with_hint(
-                            "Check filesystem permissions for the session /dev/shm directory.",
+                            "Check filesystem permissions for the session snapshot directory (BLENDER_AGENT_SHM_DIR moves it).",
                         )
                         .with_details(
                             json!({"name": snapshot_name, "path": path.to_string_lossy()}),

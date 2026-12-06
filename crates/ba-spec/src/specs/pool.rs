@@ -6,7 +6,7 @@ use serde_json::{Value, json};
 fn pool_warnings_schema() -> Value {
     json!({
         "type": "array",
-        "description": "Why fewer workers than requested were started: MAX_WORKERS (config max_workers cap), VRAM_LIMIT (free VRAM fits fewer GPU workers; free_mib, per_worker_mib and headroom_mib say why) or VRAM_UNKNOWN (nvidia-smi unavailable, nothing was checked).",
+        "description": "Why fewer workers than requested were started: MAX_WORKERS (config max_workers cap), VRAM_LIMIT (free VRAM fits fewer GPU workers; free_mib, per_worker_mib and headroom_mib say why) or VRAM_UNKNOWN (no GPU memory probe on this machine, currently only NVIDIA via nvidia-smi; nothing was checked).",
         "items": {
             "type": "object",
             "properties": {
@@ -40,8 +40,8 @@ fn worker_rows_schema() -> Value {
                 "gpu": {"type": "boolean", "description": "Worker GPU init (same as its session)."},
                 "current_job": {"type": ["string", "null"], "description": "What the worker is doing for its session, e.g. \"render.sequence frames 1-56\"."},
                 "uptime_s": {"type": ["number", "null"], "description": "Seconds since the worker started; null when exited."},
-                "vram_mib": {"type": ["integer", "null"], "description": "Peak VRAM the worker reached during its last pool render or VRAM probe (GPU pools, nvidia-smi), or null."},
-                "socket_path": {"type": ["string", "null"], "description": "The worker's own Unix socket."}
+                "vram_mib": {"type": ["integer", "null"], "description": "Peak VRAM the worker reached during its last pool render or VRAM probe (GPU pools; needs a GPU memory probe, currently NVIDIA via nvidia-smi), or null."},
+                "socket_path": {"type": ["string", "null"], "description": "The worker's own transport endpoint (a Unix socket on Linux and macOS)."}
             },
             "required": ["index", "session_id", "pid", "state", "gpu", "current_job", "uptime_s", "vram_mib", "socket_path"],
             "additionalProperties": false
@@ -161,7 +161,7 @@ pub fn specs() -> Vec<CommandSpec> {
             name: "pool.prewarm".into(),
             category: "pool".into(),
             summary: "Compile and cache GPU shaders in this daemon and its warm workers before rendering.".into(),
-            description: "Renders a tiny frame range (default 2 frames at 160x90, Workbench) through this daemon's real render path so Vulkan pipelines and Cycles kernels land in the shared disk shader cache and the next render skips cold compilation; then does the same in every pool worker (after loading the session's current state into them), reported in workers. Pass workers to grow the pool to that size first (like pool.scale, clamped by max_workers and the VRAM guard; see pool_warnings). Three results for this daemon: prewarmed=true with the frames and timings it rendered; prewarmed=true, skipped=true, reason=already_warm when it was already warmed (force=true re-renders); or prewarmed=false with reason gpu_disabled (started without GPU init: neither it nor its workers warm, workers is empty) or no_active_camera (open a scene with a camera first). Submit with background=true to run it as a job with per-frame progress that job.cancel can stop.".into(),
+            description: "Renders a tiny frame range (default 2 frames at 160x90, Workbench) through this daemon's real render path so GPU pipelines and Cycles kernels land in the shared disk shader cache and the next render skips cold compilation; then does the same in every pool worker (after loading the session's current state into them), reported in workers. Pass workers to grow the pool to that size first (like pool.scale, clamped by max_workers and the VRAM guard; see pool_warnings). Three results for this daemon: prewarmed=true with the frames and timings it rendered; prewarmed=true, skipped=true, reason=already_warm when it was already warmed (force=true re-renders); or prewarmed=false with reason gpu_disabled (started without GPU init: neither it nor its workers warm, workers is empty) or no_active_camera (open a scene with a camera first). Submit with background=true to run it as a job with per-frame progress that job.cancel can stop.".into(),
             when_to_use: "Use after a cold boot or pool.scale, before a latency-sensitive render sequence, to turn a 40-65 s cold compile into a ~1.5 s warm-cache hit. Use pool.status to inspect warmth and the cache directory. Do not use it to change cache location; that is config.set cache_dir.".into(),
             side_effects: "Runs GPU work in this daemon and its workers (only with GPU init) and writes to the shared shader cache directory; rendered frames go to a temp directory that is removed afterwards. With workers, may start worker processes. Holds VRAM while it runs; no scene data changes.".into(),
             cost_hint: "~1.5 s when the shared disk cache is warm (workers warm in parallel); up to ~45-65 s for a cold cache. Instant when GPU init is disabled or everything is already warm.".into(),
