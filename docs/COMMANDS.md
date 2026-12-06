@@ -132,7 +132,6 @@ Every command except `job.*` also accepts these keys in its params. With `backgr
 
 | Parameter | Type | Description |
 | --- | --- | --- |
-| `async` | boolean | Alias of background.; default: false |
 | `background` | boolean | Run as a background job: returns {job_id} at once; then job.wait.; default: false |
 | `job` | object | Job options as one object; its fields take precedence over the top-level keys. |
 | `job.background` | boolean | Same as background. |
@@ -1383,7 +1382,6 @@ Build or patch the scene compositor node graph declaratively (glare, grading, le
 | Parameter | Type | Required | Description |
 | --- | --- | --- | --- |
 | `enabled` | boolean | no | Optionally enable/disable compositing when applying. |
-| `group_name` | string (len >= 1) | no | Alias for target. |
 | `interface` | array<any> | no | Optional compositor node-group interface sockets. |
 | `links` | array<object> | no | Socket connections to create; endpoints reference node ids, names or existing nodes. |
 | `links[].from` | array<any> (items >= 2, items <= 2) | object | string (len >= 3) | no | — |
@@ -1412,14 +1410,11 @@ Also accepts the [job options](#job-options) to run as a background job.
 | `enabled` | boolean | Compositor apply: render-time compositing state after the call. |
 | `interface` | array<object> | — |
 | `interface[].default` | any | Current default value of the interface socket. |
-| `interface[].default_value` | any | Alias of default, kept for callers that read the older field name. |
 | `interface[].description` | string | — |
 | `interface[].identifier` | string | Stable Blender identifier, usually Socket_N. |
 | `interface[].in_out` | enum("INPUT" | "OUTPUT") | Interface direction. |
 | `interface[].max` | number | Maximum value for numeric sockets. |
-| `interface[].max_value` | any | Alias of max for numeric sockets, or null. |
 | `interface[].min` | number | Minimum value for numeric sockets. |
-| `interface[].min_value` | any | Alias of min for numeric sockets, or null. |
 | `interface[].name` | string | Display name shown to the user and used by input_values. |
 | `interface[].socket_type` | string | NodeSocket type such as NodeSocketFloat or NodeSocketGeometry. |
 | `link_count` | integer (min 0) | — |
@@ -1451,6 +1446,7 @@ Also accepts the [job options](#job-options) to run as a background job.
 | `target` | string | Resolved datablock or object name. |
 | `target_type` | enum("material" | "world" | "node_group" | "compositor" | "geometry_nodes") | — |
 | `updated_nodes` | array<string> | Existing nodes updated by this call. |
+| `warnings` | array<string> | Non-fatal notes, such as a deprecated parameter name and the one to pass instead. |
 
 #### Examples
 
@@ -1545,7 +1541,7 @@ Also accepts the [job options](#job-options) to run as a background job.
 
 Turn the scene compositor on or off, set its device and precision, and make sure its node tree exists. Use compositor.apply to edit the nodes.
 
-**Description:** Toggles the scene compositor at render time and prepares its node tree. enabled maps to scene.render.use_compositing (does the compositor run after rendering); use_nodes ensures scene.use_nodes is on and creates an empty compositor node tree when missing so compositor.apply can populate it. Only the supplied flags change. Inspect node contents with compositor.apply results or schema.describe; use compositor.apply to author nodes and links.
+**Description:** Toggles the scene compositor at render time and prepares its node tree. enabled maps to scene.render.use_compositing (does the compositor run after rendering); create (default true) ensures scene.use_nodes is on and creates an empty compositor node tree when missing so compositor.apply can populate it. Only the supplied flags change. Inspect node contents with compositor.apply results or schema.describe; use compositor.apply to author nodes and links.
 
 **When to use:** Use to switch compositing on or off and to materialize the compositor node tree before compositor.apply. Use nodegraph.apply with target 'COMPOSITOR' only for generic node-graph edits; compositor.apply is the compositor-specific declarative path.
 
@@ -1560,18 +1556,12 @@ Turn the scene compositor on or off, set its device and precision, and make sure
 
 | Parameter | Type | Required | Description |
 | --- | --- | --- | --- |
-| `compositor_device` | enum("CPU" | "GPU") | no | Alias for device. |
-| `compositor_precision` | enum("AUTO" | "FULL") | no | Alias for precision. |
 | `create` | boolean | no | Create the compositor node group if missing.; default: true |
 | `device` | enum("CPU" | "GPU") | no | Compositor execution device (CPU or GPU). |
 | `enabled` | boolean | no | Run the compositor after rendering (scene.render.use_compositing). |
 | `film_transparent` | boolean | no | Enable transparent background (film_transparent). |
-| `group_name` | string (len >= 1) | no | Alias for node_group. |
 | `node_group` | string (len >= 1) | no | Compositor node-group name to bind to the scene. |
 | `precision` | enum("AUTO" | "FULL") | no | Compositor precision (AUTO or FULL). |
-| `use_compositing` | boolean | no | Alias for enabled. |
-| `use_nodes` | boolean | no | Legacy alias for create. |
-| `use_transparent_film` | boolean | no | Alias for film_transparent. |
 
 Also accepts the [job options](#job-options) to run as a background job.
 
@@ -1583,9 +1573,8 @@ Also accepts the [job options](#job-options) to run as a background job.
 | `enabled` | boolean | Render-time compositing (scene.render.use_compositing). |
 | `film_transparent` | boolean | — |
 | `node_group` | null | string | Compositor node-group bound to the scene, or null. |
-| `node_tree` | null | string | Alias of node_group (the compositor node tree name), or null. |
 | `precision` | enum("AUTO" | "FULL") | — |
-| `use_compositing` | boolean | Alias of enabled; both reflect scene.render.use_compositing. |
+| `warnings` | array<string> | Non-fatal notes, such as a deprecated parameter name and the one to pass instead. |
 
 #### Examples
 
@@ -1593,8 +1582,8 @@ Also accepts the [job options](#job-options) to run as a background job.
 
 ```json
 {
-  "enabled": true,
-  "use_nodes": true
+  "create": true,
+  "enabled": true
 }
 ```
 
@@ -2298,7 +2287,6 @@ Create or update a Geometry Nodes modifier, its node tree and its exposed input 
 
 | Parameter | Type | Required | Description |
 | --- | --- | --- | --- |
-| `group_name` | string (len >= 1) | no | GeometryNodeTree name. Reuses an existing group with that name. |
 | `input_values` | object | no | Modifier input values keyed by interface socket name or identifier; applied to the live modifier instance. |
 | `interface_inputs` | array<object> | no | Declarative group input sockets, including defaults, min and max. |
 | `interface_inputs[].default` | any | no | Default value for this group socket. |
@@ -2325,6 +2313,7 @@ Create or update a Geometry Nodes modifier, its node tree and its exposed input 
 | `links[].to_socket` | integer | string | no | Destination socket name, identifier or index. |
 | `mode` | enum("replace" | "patch") | no | replace (default) rebuilds supplied nodes/links; patch creates or updates them and keeps the rest. |
 | `modifier` | string (len >= 1) | no | NODES modifier name. Defaults to the existing NODES modifier or 'GeometryNodes'. |
+| `node_group` | string (len >= 1) | no | GeometryNodeTree name. Reuses an existing group with that name. |
 | `nodes` | array<object> | no | Nodes to create or update. |
 | `nodes[].id` | string (len >= 1) | no | Optional stable id for later references. |
 | `nodes[].inputs` | object | no | Input socket default values keyed by socket name or index. |
@@ -2369,6 +2358,7 @@ Also accepts the [job options](#job-options) to run as a background job.
 | `nodes` | integer (min 0) | Node count in the group after the apply. |
 | `object` | string | — |
 | `object_type` | string | — |
+| `warnings` | array<string> | Non-fatal notes, such as a deprecated parameter name and the one to pass instead. |
 
 #### Examples
 
@@ -2376,7 +2366,6 @@ Also accepts the [job options](#job-options) to run as a background job.
 
 ```json
 {
-  "group_name": "Cube_GN",
   "input_values": {
     "Z Offset": 0.4
   },
@@ -2417,6 +2406,7 @@ Also accepts the [job options](#job-options) to run as a background job.
       "to": "Group Output.Geometry"
     }
   ],
+  "node_group": "Cube_GN",
   "nodes": [
     {
       "name": "Combine",
@@ -3505,6 +3495,7 @@ Also accepts the [job options](#job-options) to run as a background job.
 | `ops_applied` | array<string> | Operation names in the order they were applied. |
 | `polygons` | integer (min 0) | Face (polygon) count after the pipeline. |
 | `vertices` | integer (min 0) | Vertex count after the pipeline. |
+| `warnings` | array<string> | Non-fatal notes, such as a deprecated parameter name and the one to pass instead. |
 
 #### Examples
 
@@ -3572,7 +3563,7 @@ Also accepts the [job options](#job-options) to run as a background job.
       }
     },
     {
-      "type": "triangulate"
+      "op": "triangulate"
     },
     {
       "op": "set_smooth_shading",
@@ -4085,14 +4076,11 @@ Also accepts the [job options](#job-options) to run as a background job.
 | `enabled` | boolean | Compositor apply: render-time compositing state after the call. |
 | `interface` | array<object> | — |
 | `interface[].default` | any | Current default value of the interface socket. |
-| `interface[].default_value` | any | Alias of default, kept for callers that read the older field name. |
 | `interface[].description` | string | — |
 | `interface[].identifier` | string | Stable Blender identifier, usually Socket_N. |
 | `interface[].in_out` | enum("INPUT" | "OUTPUT") | Interface direction. |
 | `interface[].max` | number | Maximum value for numeric sockets. |
-| `interface[].max_value` | any | Alias of max for numeric sockets, or null. |
 | `interface[].min` | number | Minimum value for numeric sockets. |
-| `interface[].min_value` | any | Alias of min for numeric sockets, or null. |
 | `interface[].name` | string | Display name shown to the user and used by input_values. |
 | `interface[].socket_type` | string | NodeSocket type such as NodeSocketFloat or NodeSocketGeometry. |
 | `link_count` | integer (min 0) | — |
@@ -4251,14 +4239,11 @@ Also accepts the [job options](#job-options) to run as a background job.
 | --- | --- | --- |
 | `interface` | array<object> | — |
 | `interface[].default` | any | Current default value of the interface socket. |
-| `interface[].default_value` | any | Alias of default, kept for callers that read the older field name. |
 | `interface[].description` | string | — |
 | `interface[].identifier` | string | Stable Blender identifier, usually Socket_N. |
 | `interface[].in_out` | enum("INPUT" | "OUTPUT") | Interface direction. |
 | `interface[].max` | number | Maximum value for numeric sockets. |
-| `interface[].max_value` | any | Alias of max for numeric sockets, or null. |
 | `interface[].min` | number | Minimum value for numeric sockets. |
-| `interface[].min_value` | any | Alias of min for numeric sockets, or null. |
 | `interface[].name` | string | Display name shown to the user and used by input_values. |
 | `interface[].socket_type` | string | NodeSocket type such as NodeSocketFloat or NodeSocketGeometry. |
 | `link_count` | integer (min 0) | — |
@@ -5020,7 +5005,6 @@ Compile and cache GPU shaders in this daemon and its warm workers so later rende
 | `frames` | integer (min 1, max 64) | no | Tiny prewarm frame count (default 2). |
 | `height` | integer (min 16, max 1024) | no | Prewarm height in pixels. |
 | `mode` | enum("workbench" | "eevee_fast" | "eevee_full") | no | Prewarm render mode. |
-| `preview_mode` | enum("workbench" | "eevee_fast" | "eevee_full") | no | Alias for mode. |
 | `samples` | integer (min 1, max 64) | no | Prewarm sample count. |
 | `timeout_s` | number (min 1, max 3600) | no | Accepted for compatibility and ignored; use background=true plus job.wait/job.cancel to bound the wait. |
 | `width` | integer (min 16, max 1024) | no | Prewarm width in pixels. |
@@ -5094,7 +5078,6 @@ Also accepts the [job options](#job-options) to run as a background job.
 | `path` | null | string | Config file that was written, or null when not persisted. |
 | `persist_error` | null | string | Why the config file could not be written, or null. |
 | `persisted` | boolean | True when the config file was written (persist true). |
-| `pool_size` | integer (min 0) | Config pool_size after this call (= size). |
 | `previous_size` | integer (min 0) | Worker slots before this call. |
 | `requested` | integer (min 0) | Size asked for. |
 | `size` | integer (min 0) | Worker slots after this call (less than requested when max_workers or VRAM limited it; see warnings). |

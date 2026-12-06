@@ -45,16 +45,12 @@ fn selection() -> Value {
 }
 
 /// Build one operation variant of the bmesh pipeline schema.
-///
-/// Both "op" and "type" are accepted as the discriminator for the same
-/// operation so agents can use whichever field name their prompt produced.
 fn op(name: &str, description: &str, props: Value) -> Value {
     let mut properties = Map::new();
     properties.insert(
         "op".into(),
         json!({"type": "string", "enum": [name], "description": "Operation discriminator."}),
     );
-    properties.insert("type".into(), json!({"type": "string", "enum": [name], "description": "Alias for 'op'; supply exactly one of the two."}));
     if let Value::Object(extra) = props {
         for (key, value) in extra {
             properties.insert(key, value);
@@ -301,7 +297,7 @@ pub fn specs() -> Vec<CommandSpec> {
                         "object": "Head",
                         "ops": [
                             {"op": "extrude", "offset": [0, 0, 0.1], "selection": {"faces": [0]}},
-                            {"type": "triangulate"},
+                            {"op": "triangulate"},
                             {"op": "set_smooth_shading", "smooth": true}
                         ]
                     }),

@@ -187,11 +187,11 @@ fn all_89_specs_match_handlers_and_dispatch_gpu_free() {
         ),
         (
             "compositor.apply",
-            json!({"group_name": "ContractComp", "nodes": [{"name": "RL", "type": "CompositorNodeRLayers"}, {"name": "V", "type": "CompositorNodeViewer"}], "links": [{"from": "RL.Image", "to": "V.Image"}]}),
+            json!({"target": "ContractComp", "nodes": [{"name": "RL", "type": "CompositorNodeRLayers"}, {"name": "V", "type": "CompositorNodeViewer"}], "links": [{"from": "RL.Image", "to": "V.Image"}]}),
         ),
         (
             "geonodes.apply",
-            json!({"object": "ContractCube", "group_name": "ContractGN", "nodes": [{"name": "Smooth", "type": "GeometryNodeSetShadeSmooth"}]}),
+            json!({"object": "ContractCube", "node_group": "ContractGN", "nodes": [{"name": "Smooth", "type": "GeometryNodeSetShadeSmooth"}]}),
         ),
         ("geonodes.inspect", json!({"object": "ContractCube"})),
         (

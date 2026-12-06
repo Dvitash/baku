@@ -356,8 +356,10 @@ fn mesh_bmesh_pipeline_contract_is_stable() {
             .as_object()
             .expect("variant properties");
         let op = &properties["op"]["enum"][0];
-        let alias = &properties["type"]["enum"][0];
-        assert_eq!(op, alias, "op and type discriminators must agree");
+        assert!(
+            !properties.contains_key("type"),
+            "'type' is a deprecated name for op"
+        );
         assert_eq!(variant["additionalProperties"], Value::Bool(false));
         assert!(properties.contains_key("selection"));
         names.push(op.as_str().unwrap().to_string());

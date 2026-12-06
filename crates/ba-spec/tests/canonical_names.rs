@@ -40,10 +40,24 @@ fn property<'a>(schema: &'a Value, name: &str, out: &mut Vec<&'a Value>) {
 fn deprecated_names_are_hidden_and_point_at_listed_names() {
     let specs = all_specs();
     for entry in DEPRECATED_PARAMS {
-        let spec = specs
-            .iter()
-            .find(|spec| spec.name == entry.command)
-            .unwrap_or_else(|| panic!("{} is not a command", entry.command));
+        let Some(spec) = specs.iter().find(|spec| spec.name == entry.command) else {
+            assert_eq!(entry.command, "*", "{} is not a command", entry.command);
+            for spec in specs.iter().filter(|spec| !spec.name.starts_with("job.")) {
+                assert!(
+                    !declares(&spec.params_schema, entry.old),
+                    "{} lists '{}'",
+                    spec.name,
+                    entry.old
+                );
+                assert!(
+                    declares(&spec.params_schema, entry.canonical),
+                    "{} lacks '{}'",
+                    spec.name,
+                    entry.canonical
+                );
+            }
+            continue;
+        };
         let schemas: Vec<&Value> = match entry.items_of {
             None => vec![&spec.params_schema],
             Some(list) => {
@@ -90,4 +104,61 @@ fn deprecated_names_are_hidden_and_point_at_listed_names() {
             spec.name
         );
     }
+}
+
+/// Every property schema under `schema` with its dotted path.
+fn walk<'a>(schema: &'a Value, path: String, out: &mut Vec<(String, &'a Value)>) {
+    if let Some(properties) = schema.get("properties").and_then(Value::as_object) {
+        for (name, property) in properties {
+            let here = format!("{path}.{name}");
+            out.push((here.clone(), property));
+            walk(property, here, out);
+        }
+    }
+    for key in ["items", "additionalProperties"] {
+        if let Some(inner) = schema.get(key).filter(|inner| inner.is_object()) {
+            walk(inner, format!("{path}[]"), out);
+        }
+    }
+    for key in ["anyOf", "oneOf", "allOf"] {
+        for branch in schema
+            .get(key)
+            .and_then(Value::as_array)
+            .into_iter()
+            .flatten()
+        {
+            walk(branch, path.clone(), out);
+        }
+    }
+}
+
+#[test]
+fn specs_list_one_name_per_concept() {
+    let mut offenders = Vec::new();
+    for spec in all_specs() {
+        let mut properties = Vec::new();
+        walk(
+            &spec.params_schema,
+            format!("{} params", spec.name),
+            &mut properties,
+        );
+        walk(
+            &spec.result_schema,
+            format!("{} result", spec.name),
+            &mut properties,
+        );
+        for (path, property) in properties {
+            let description = property["description"]
+                .as_str()
+                .unwrap_or_default()
+                .to_lowercase();
+            if property.get("deprecated").is_some() || description.contains("alias") {
+                offenders.push(path);
+            }
+        }
+    }
+    assert!(
+        offenders.is_empty(),
+        "second names for one concept (keep the canonical one; old parameter names go in ba_spec::deprecated): {offenders:?}"
+    );
 }

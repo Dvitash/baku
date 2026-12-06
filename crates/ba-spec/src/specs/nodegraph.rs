@@ -54,7 +54,6 @@ fn result_socket_schema() -> Value {
             "enabled": {"type": "boolean", "description": "False for sockets disabled by node settings."},
             "is_multi_input": {"type": "boolean"},
             "default": {"description": "Current default value when the socket is unlinked (scalar, array or null)."},
-            "default_value": {"description": "Alias of default, kept for callers that read the older field name."},
             "link_from": {
                 "type": ["object", "null"],
                 "description": "Source endpoint when this socket is linked, otherwise null.",
@@ -117,11 +116,8 @@ fn interface_socket_schema() -> Value {
             "in_out": {"type": "string", "enum": ["INPUT", "OUTPUT"], "description": "Interface direction."},
             "socket_type": {"type": "string", "description": "NodeSocket type such as NodeSocketFloat or NodeSocketGeometry."},
             "default": {"description": "Current default value of the interface socket."},
-            "default_value": {"description": "Alias of default, kept for callers that read the older field name."},
             "min": {"type": "number", "description": "Minimum value for numeric sockets."},
             "max": {"type": "number", "description": "Maximum value for numeric sockets."},
-            "min_value": {"description": "Alias of min for numeric sockets, or null."},
-            "max_value": {"description": "Alias of max for numeric sockets, or null."},
             "description": {"type": "string"}
         },
         "required": ["name", "identifier", "in_out", "socket_type"],

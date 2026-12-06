@@ -506,10 +506,7 @@ fn validate_ops(params: &Value) -> Result<Vec<Value>, CommandError> {
         let map = op
             .as_object()
             .ok_or_else(|| validation(format!("ops[{index}] must be an object")))?;
-        let name = map
-            .get("op")
-            .or_else(|| map.get("type"))
-            .and_then(Value::as_str);
+        let name = map.get("op").and_then(Value::as_str);
         match name {
             Some(name) if BMESH_OPS.contains(&name) => {}
             Some(name) => {
@@ -524,10 +521,10 @@ fn validate_ops(params: &Value) -> Result<Vec<Value>, CommandError> {
                     })));
             }
             None => {
-                return Err(validation(format!(
-                    "ops[{index}] requires an 'op' or 'type' discriminator"
-                ))
-                .with_details(json!({"index": index})));
+                return Err(
+                    validation(format!("ops[{index}] requires an 'op' discriminator"))
+                        .with_details(json!({"index": index})),
+                );
             }
         }
     }
@@ -552,11 +549,7 @@ fn apply_bmesh_ops(
     })?;
     let names: Vec<Value> = ops
         .iter()
-        .filter_map(|o| {
-            o.get("op")
-                .or_else(|| o.get("type"))
-                .and_then(Value::as_str)
-        })
+        .filter_map(|o| o.get("op").and_then(Value::as_str))
         .map(|s| json!(s))
         .collect();
     if let Some(obj) = val.as_object_mut() {

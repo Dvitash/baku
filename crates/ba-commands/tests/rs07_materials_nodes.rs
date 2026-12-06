@@ -514,13 +514,10 @@ fn rs07_materials_nodes_geonodes_compositor() {
         socket(noise, "inputs", "Vector")["type"],
         "NodeSocketVector"
     );
-    close(
-        num(&socket(noise, "inputs", "Scale")["default_value"]),
-        12.0,
-    );
+    close(num(&socket(noise, "inputs", "Scale")["default"]), 12.0);
     let principled = node(&graph, "Principled");
     close_arr(
-        &socket(principled, "inputs", "Base Color")["default_value"],
+        &socket(principled, "inputs", "Base Color")["default"],
         &[0.78, 0.42, 0.24, 1.0],
     );
     assert!(
@@ -577,14 +574,11 @@ fn rs07_materials_nodes_geonodes_compositor() {
     )
     .expect("inspect patched SurfaceMat");
     let noise = node(&graph, "Noise");
-    close(
-        num(&socket(noise, "inputs", "Scale")["default_value"]),
-        28.5,
-    );
+    close(num(&socket(noise, "inputs", "Scale")["default"]), 28.5);
     assert_eq!(noise["label"], "Surface Noise");
     let principled = node(&graph, "Principled");
     close_arr(
-        &socket(principled, "inputs", "Base Color")["default_value"],
+        &socket(principled, "inputs", "Base Color")["default"],
         &[0.78, 0.9, 0.24, 1.0],
     );
     let links = link_set(&graph);
@@ -738,11 +732,11 @@ fn rs07_materials_nodes_geonodes_compositor() {
     assert_eq!(world_graph["node_count"], 3);
     let background = node(&world_graph, "Background");
     close_arr(
-        &socket(background, "inputs", "Color")["default_value"],
+        &socket(background, "inputs", "Color")["default"],
         &[0.05, 0.2, 0.6, 1.0],
     );
     close(
-        num(&socket(background, "inputs", "Strength")["default_value"]),
+        num(&socket(background, "inputs", "Strength")["default"]),
         2.5,
     );
 
@@ -791,8 +785,8 @@ fn rs07_materials_nodes_geonodes_compositor() {
         .find(|i| i["name"] == "Scale")
         .expect("Scale interface");
     assert_eq!(scale["in_out"], "INPUT");
-    close(num(&scale["default_value"]), 2.5);
-    close(num(&scale["min_value"]), 0.0);
+    close(num(&scale["default"]), 2.5);
+    close(num(&scale["min"]), 0.0);
     assert_eq!(scale["description"], "Noise scale");
     assert!(!scale["identifier"].as_str().unwrap().is_empty());
     assert!(socket(node(&group_graph, "Group Input"), "outputs", "Scale").is_object());
@@ -850,7 +844,7 @@ fn rs07_materials_nodes_geonodes_compositor() {
     let comp_applied = call(
         "compositor.apply",
         json!({
-            "group_name": "Comp2", "mode": "replace", "enabled": true,
+            "target": "Comp2", "mode": "replace", "enabled": true,
             "nodes": [
                 {"name": "Render Layers", "type": "CompositorNodeRLayers"},
                 {"name": "Viewer", "type": "CompositorNodeViewer"},
@@ -886,7 +880,7 @@ fn rs07_materials_nodes_geonodes_compositor() {
 
     let standard = json!({
         "object": "Cube",
-        "group_name": "WP08_TestGraph",
+        "node_group": "WP08_TestGraph",
         "interface_inputs": [
             {"name": "Geometry", "socket_type": "NodeSocketGeometry"},
             {"name": "Amount", "socket_type": "NodeSocketFloat", "default": 0.0,
@@ -989,7 +983,7 @@ fn rs07_materials_nodes_geonodes_compositor() {
     // Interface reset for the next cases.
     call(
         "geonodes.apply",
-        json!({"object": "Cube", "group_name": "WP08_TestGraph",
+        json!({"object": "Cube", "node_group": "WP08_TestGraph",
                "interface_inputs": [{"name": "Geometry", "socket_type": "NodeSocketGeometry"}],
                "interface_outputs": [{"name": "Geometry", "socket_type": "NodeSocketGeometry"}]}),
     )
@@ -1000,7 +994,7 @@ fn rs07_materials_nodes_geonodes_compositor() {
     // ------------------------------------------------------------------
     let auto = call(
         "geonodes.apply",
-        json!({"object": "Cube", "group_name": "WP08_Auto",
+        json!({"object": "Cube", "node_group": "WP08_Auto",
                "nodes": [{"name": "Lift", "type": "GeometryNodeSetPosition",
                           "inputs": {"Offset": [0.0, 0.0, 0.5]}}]}),
     )
@@ -1040,7 +1034,7 @@ fn rs07_materials_nodes_geonodes_compositor() {
     let auto2 = call(
         "geonodes.apply",
         json!({
-            "object": "Cube", "group_name": "WP08_Auto2",
+            "object": "Cube", "node_group": "WP08_Auto2",
             "nodes": [
                 {"id": "src", "type": "GeometryNodeSubdivideMesh", "inputs": {"Level": 1}},
                 {"id": "dst", "type": "GeometryNodeSetPosition"},
@@ -1078,7 +1072,7 @@ fn rs07_materials_nodes_geonodes_compositor() {
     let iface = call(
         "geonodes.apply",
         json!({
-            "object": "Cube", "group_name": "WP08_Interface",
+            "object": "Cube", "node_group": "WP08_Interface",
             "interface_inputs": [
                 {"name": "Geometry", "socket_type": "NodeSocketGeometry"},
                 {"name": "Count", "socket_type": "NodeSocketInt", "default": 3, "min": 1, "max": 8},
@@ -1155,7 +1149,7 @@ fn rs07_materials_nodes_geonodes_compositor() {
     // ------------------------------------------------------------------
     let patch_first = call(
         "geonodes.apply",
-        json!({"object": "Cube", "group_name": "WP08_Patch",
+        json!({"object": "Cube", "node_group": "WP08_Patch",
                "nodes": [{"name": "Smooth", "type": "GeometryNodeSetShadeSmooth",
                           "props": {"domain": "FACE"},
                           "inputs": {"Shade Smooth": true}}]}),
@@ -1165,7 +1159,7 @@ fn rs07_materials_nodes_geonodes_compositor() {
 
     let patch = call(
         "geonodes.apply",
-        json!({"object": "Cube", "group_name": "WP08_Patch", "mode": "patch",
+        json!({"object": "Cube", "node_group": "WP08_Patch", "mode": "patch",
         "nodes": [
             {"name": "Smooth", "type": "GeometryNodeSetShadeSmooth",
              "props": {"domain": "EDGE"}, "inputs": {"Shade Smooth": false}},
@@ -1195,7 +1189,7 @@ fn rs07_materials_nodes_geonodes_compositor() {
     call("geonodes.apply", standard).expect("geo replace base");
     let replaced = call(
         "geonodes.apply",
-        json!({"object": "Cube", "group_name": "WP08_TestGraph",
+        json!({"object": "Cube", "node_group": "WP08_TestGraph",
                "nodes": [{"name": "Smooth", "type": "GeometryNodeSetShadeSmooth"}]}),
     )
     .expect("geo replace");
@@ -1227,7 +1221,7 @@ fn rs07_materials_nodes_geonodes_compositor() {
 
     call(
         "geonodes.apply",
-        json!({"object": "Cube", "group_name": "WP08_TestGraph",
+        json!({"object": "Cube", "node_group": "WP08_TestGraph",
                "interface_inputs": [
                    {"name": "Geometry", "socket_type": "NodeSocketGeometry"},
                    {"name": "Only", "socket_type": "NodeSocketFloat", "default": 2.0},
@@ -1300,14 +1294,14 @@ fn rs07_materials_nodes_geonodes_compositor() {
 
     let err = call(
         "geonodes.apply",
-        json!({"object": "Cube", "group_name": "WP08ShaderGroup", "nodes": []}),
+        json!({"object": "Cube", "node_group": "WP08ShaderGroup", "nodes": []}),
     )
     .unwrap_err();
     assert_eq!(err.code, ba_protocol::ErrorCode::InvalidState);
 
     let err = call(
         "geonodes.apply",
-        json!({"object": "Cube", "group_name": "WP08_BadNode",
+        json!({"object": "Cube", "node_group": "WP08_BadNode",
                "nodes": [{"name": "Nope", "type": "GeometryNodeDoesNotExist"}]}),
     )
     .unwrap_err();
@@ -1316,7 +1310,7 @@ fn rs07_materials_nodes_geonodes_compositor() {
 
     let err = call(
         "geonodes.apply",
-        json!({"object": "Cube", "group_name": "WP08_BadSocket",
+        json!({"object": "Cube", "node_group": "WP08_BadSocket",
                "nodes": [{"name": "Set Position", "type": "GeometryNodeSetPosition"}],
                "links": [{"from": "Group Input.Nope", "to": "Set Position.Geometry"}]}),
     )
@@ -1332,7 +1326,7 @@ fn rs07_materials_nodes_geonodes_compositor() {
 
     let err = call(
         "geonodes.apply",
-        json!({"object": "Cube", "group_name": "WP08_BadProp",
+        json!({"object": "Cube", "node_group": "WP08_BadProp",
                "nodes": [{"name": "Smooth", "type": "GeometryNodeSetShadeSmooth",
                           "props": {"domain": "NOT_A_DOMAIN"}}]}),
     )
@@ -1354,7 +1348,7 @@ fn rs07_materials_nodes_geonodes_compositor() {
         "geonodes.apply",
         json!({
             "object": "GnGenerated",
-            "group_name": "WP08_GenCube",
+            "node_group": "WP08_GenCube",
             "nodes": [{"name": "CubeGen", "type": "GeometryNodeMeshCube"}],
             "links": [{"from": "CubeGen.Mesh", "to": "Group Output.Geometry"}]
         }),

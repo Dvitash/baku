@@ -301,7 +301,6 @@ pub fn extract_job_options(params: &Value) -> (JobOptions, Value) {
         .get("background")
         .and_then(|v| v.as_bool())
         .unwrap_or(false)
-        || obj.get("async").and_then(|v| v.as_bool()).unwrap_or(false)
         || job_obj
             .and_then(|j| j.get("background"))
             .and_then(|v| v.as_bool())

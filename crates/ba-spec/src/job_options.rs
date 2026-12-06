@@ -10,7 +10,7 @@ use crate::schema::CommandSpec;
 use serde_json::{Map, Value, json};
 
 /// Top-level keys the daemon removes from a command's params before dispatch.
-pub const JOB_OPTION_KEYS: [&str; 5] = ["background", "async", "priority", "job", "job_name"];
+pub const JOB_OPTION_KEYS: [&str; 4] = ["background", "priority", "job", "job_name"];
 
 /// Priority labels and their queue rank (higher runs first).
 pub const PRIORITY_LABELS: [(&str, i32); 11] = [
@@ -73,10 +73,6 @@ pub fn properties() -> Map<String, Value> {
     props.insert(
         "background".into(),
         json!({"type": "boolean", "default": false, "description": "Run as a background job: returns {job_id} at once; then job.wait."}),
-    );
-    props.insert(
-        "async".into(),
-        json!({"type": "boolean", "default": false, "description": "Alias of background."}),
     );
     props.insert(
         "priority".into(),
@@ -157,7 +153,7 @@ mod tests {
     fn accepts_every_documented_form() {
         for params in [
             json!({"frames": 2, "background": true}),
-            json!({"async": true, "priority": "high", "job_name": "shot03"}),
+            json!({"background": true, "priority": "high", "job_name": "shot03"}),
             json!({"background": true, "priority": -120}),
             json!({"background": true, "priority": null}),
             json!({"job": {"background": true, "priority": 10, "name": "a"}}),
@@ -175,7 +171,6 @@ mod tests {
     fn rejects_wrong_types() {
         for (params, path) in [
             (json!({"background": "yes"}), "params.background"),
-            (json!({"async": 1}), "params.async"),
             (json!({"priority": "soon"}), "params.priority"),
             (json!({"priority": 1.5}), "params.priority"),
             (json!({"priority": [1]}), "params.priority"),

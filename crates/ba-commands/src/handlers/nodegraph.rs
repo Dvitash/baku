@@ -103,6 +103,38 @@ pub(crate) fn call_node_op(
     Ok(result)
 }
 
+/// Keep one name per socket field: the shim also reports default_value, min_value and
+/// max_value, which repeat default, min and max.
+pub(crate) fn canonical_sockets(mut result: Value) -> Value {
+    fn canonical(socket: &mut Value) {
+        let Some(socket) = socket.as_object_mut() else {
+            return;
+        };
+        for (old, key) in [
+            ("default_value", "default"),
+            ("min_value", "min"),
+            ("max_value", "max"),
+        ] {
+            if let Some(value) = socket.remove(old)
+                && !value.is_null()
+                && !socket.contains_key(key)
+            {
+                socket.insert(key.to_string(), value);
+            }
+        }
+    }
+    let nodes = result.get_mut("nodes").and_then(Value::as_array_mut);
+    for node in nodes.into_iter().flatten() {
+        for side in ["inputs", "outputs"] {
+            let sockets = node.get_mut(side).and_then(Value::as_array_mut);
+            sockets.into_iter().flatten().for_each(canonical);
+        }
+    }
+    let interface = result.get_mut("interface").and_then(Value::as_array_mut);
+    interface.into_iter().flatten().for_each(canonical);
+    result
+}
+
 pub(crate) fn param_str<'a>(params: &'a Value, key: &str) -> Result<Option<&'a str>, CommandError> {
     match params.get(key) {
         None | Some(Value::Null) => Ok(None),
@@ -428,7 +460,7 @@ pub fn handle_inspect(ctx: &mut CommandContext<'_>, params: &Value) -> Result<Va
         map.remove("links");
         map.remove("interface");
     }
-    call_node_op(ctx.engine, "inspect", &payload)
+    call_node_op(ctx.engine, "inspect", &payload).map(canonical_sockets)
 }
 
 pub fn handle_apply(ctx: &mut CommandContext<'_>, params: &Value) -> Result<Value, CommandError> {
@@ -437,7 +469,7 @@ pub fn handle_apply(ctx: &mut CommandContext<'_>, params: &Value) -> Result<Valu
     if let Some(map) = payload.as_object_mut() {
         map.insert("create".to_string(), Value::Bool(true));
     }
-    call_node_op(ctx.engine, "apply", &payload)
+    call_node_op(ctx.engine, "apply", &payload).map(canonical_sockets)
 }
 
 pub fn register(reg: &mut HandlerRegistry) {

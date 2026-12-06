@@ -85,7 +85,7 @@ pub fn specs() -> Vec<CommandSpec> {
             name: "compositor.configure".into(),
             category: "compositor".into(),
             summary: "Turn the scene compositor on or off, set its device and precision, and make sure its node tree exists. Use compositor.apply to edit the nodes.".into(),
-            description: "Toggles the scene compositor at render time and prepares its node tree. enabled maps to scene.render.use_compositing (does the compositor run after rendering); use_nodes ensures scene.use_nodes is on and creates an empty compositor node tree when missing so compositor.apply can populate it. Only the supplied flags change. Inspect node contents with compositor.apply results or schema.describe; use compositor.apply to author nodes and links.".into(),
+            description: "Toggles the scene compositor at render time and prepares its node tree. enabled maps to scene.render.use_compositing (does the compositor run after rendering); create (default true) ensures scene.use_nodes is on and creates an empty compositor node tree when missing so compositor.apply can populate it. Only the supplied flags change. Inspect node contents with compositor.apply results or schema.describe; use compositor.apply to author nodes and links.".into(),
             when_to_use: "Use to switch compositing on or off and to materialize the compositor node tree before compositor.apply. Use nodegraph.apply with target 'COMPOSITOR' only for generic node-graph edits; compositor.apply is the compositor-specific declarative path.".into(),
             side_effects: "Mutates scene.render.use_compositing and scene.use_nodes and may create an empty compositor node tree. Marks the scene dirty. Enabling compositing with no Composite output node can produce a black render, so pair it with compositor.apply.".into(),
             cost_hint: "Cheap.".into(),
@@ -93,16 +93,10 @@ pub fn specs() -> Vec<CommandSpec> {
                 "type": "object",
                 "properties": {
                     "enabled": {"type": "boolean", "description": "Run the compositor after rendering (scene.render.use_compositing)."},
-                    "use_compositing": {"type": "boolean", "description": "Alias for enabled."},
-                    "use_nodes": {"type": "boolean", "description": "Legacy alias for create."},
                     "film_transparent": {"type": "boolean", "description": "Enable transparent background (film_transparent)."},
-                    "use_transparent_film": {"type": "boolean", "description": "Alias for film_transparent."},
                     "device": {"type": "string", "enum": ["CPU", "GPU"], "description": "Compositor execution device (CPU or GPU)."},
-                    "compositor_device": {"type": "string", "enum": ["CPU", "GPU"], "description": "Alias for device."},
                     "precision": {"type": "string", "enum": ["AUTO", "FULL"], "description": "Compositor precision (AUTO or FULL)."},
-                    "compositor_precision": {"type": "string", "enum": ["AUTO", "FULL"], "description": "Alias for precision."},
                     "node_group": {"type": "string", "minLength": 1, "description": "Compositor node-group name to bind to the scene."},
-                    "group_name": {"type": "string", "minLength": 1, "description": "Alias for node_group."},
                     "create": {"type": "boolean", "default": true, "description": "Create the compositor node group if missing."}
                 },
                 "additionalProperties": false
@@ -111,19 +105,17 @@ pub fn specs() -> Vec<CommandSpec> {
                 "type": "object",
                 "properties": {
                     "enabled": {"type": "boolean", "description": "Render-time compositing (scene.render.use_compositing)."},
-                    "use_compositing": {"type": "boolean", "description": "Alias of enabled; both reflect scene.render.use_compositing."},
                     "film_transparent": {"type": "boolean"},
                     "device": {"type": "string", "enum": ["CPU", "GPU"]},
                     "precision": {"type": "string", "enum": ["AUTO", "FULL"]},
-                    "node_group": {"type": ["string", "null"], "description": "Compositor node-group bound to the scene, or null."},
-                    "node_tree": {"type": ["string", "null"], "description": "Alias of node_group (the compositor node tree name), or null."}
+                    "node_group": {"type": ["string", "null"], "description": "Compositor node-group bound to the scene, or null."}
                 },
-                "required": ["enabled", "use_compositing", "film_transparent", "device", "precision", "node_group", "node_tree"],
+                "required": ["enabled", "film_transparent", "device", "precision", "node_group"],
                 "additionalProperties": false
             }),
             examples: vec![
                 CommandExample {
-                    params: json!({"enabled": true, "use_nodes": true}),
+                    params: json!({"enabled": true, "create": true}),
                     note: "Turn the compositor on and ensure a node tree exists".into()
                 },
                 CommandExample {
@@ -147,7 +139,6 @@ pub fn specs() -> Vec<CommandSpec> {
                 "type": "object",
                 "properties": {
                     "target": {"type": "string", "minLength": 1, "description": "Compositor node-group name (defaults to the active scene compositor group)."},
-                    "group_name": {"type": "string", "minLength": 1, "description": "Alias for target."},
                     "enabled": {"type": "boolean", "description": "Optionally enable/disable compositing when applying."},
                     "mode": {
                         "type": "string",

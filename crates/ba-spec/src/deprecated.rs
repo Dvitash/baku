@@ -21,6 +21,7 @@ pub enum Convert {
 
 #[derive(Clone, Copy, Debug)]
 pub struct DeprecatedParam {
+    /// Command name, or "*" for a job-submission key every job-capable command takes.
     pub command: &'static str,
     /// Array parameter whose items carry the old key, or None for a top-level key.
     pub items_of: Option<&'static str>,
@@ -44,6 +45,7 @@ const fn rename(
 }
 
 pub const DEPRECATED_PARAMS: &[DeprecatedParam] = &[
+    rename("*", "async", "background"),
     rename("object.delete", "names", "objects"),
     rename("render.sequence", "step", "frame_step"),
     rename("render.preview", "out", "path"),
@@ -55,6 +57,26 @@ pub const DEPRECATED_PARAMS: &[DeprecatedParam] = &[
     rename("material.create", "assign_to", "objects"),
     rename("snapshot.branch", "branch", "name"),
     rename("job.list", "status", "state"),
+    rename("pool.prewarm", "preview_mode", "mode"),
+    rename("compositor.configure", "use_compositing", "enabled"),
+    rename("compositor.configure", "use_nodes", "create"),
+    rename(
+        "compositor.configure",
+        "use_transparent_film",
+        "film_transparent",
+    ),
+    rename("compositor.configure", "compositor_device", "device"),
+    rename("compositor.configure", "compositor_precision", "precision"),
+    rename("compositor.configure", "group_name", "node_group"),
+    rename("compositor.apply", "group_name", "target"),
+    rename("geonodes.apply", "group_name", "node_group"),
+    DeprecatedParam {
+        command: "mesh.bmesh_ops",
+        items_of: Some("ops"),
+        old: "type",
+        canonical: "op",
+        convert: Convert::Rename,
+    },
     DeprecatedParam {
         command: "job.wait",
         items_of: None,
@@ -73,9 +95,10 @@ pub const DEPRECATED_PARAMS: &[DeprecatedParam] = &[
 
 /// The deprecated names of `command`.
 pub fn for_command(command: &str) -> impl Iterator<Item = &'static DeprecatedParam> + '_ {
-    DEPRECATED_PARAMS
-        .iter()
-        .filter(move |entry| entry.command == command)
+    DEPRECATED_PARAMS.iter().filter(move |entry| {
+        entry.command == command
+            || (entry.command == "*" && crate::job_options::accepts_job_options(command))
+    })
 }
 
 /// The top-level deprecated entry `old` of `command`, if any.

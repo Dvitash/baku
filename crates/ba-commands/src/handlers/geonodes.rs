@@ -159,14 +159,21 @@ fn validate_common(params: &Value) -> Result<(), CommandError> {
 
 pub fn handle_apply(ctx: &mut CommandContext<'_>, params: &Value) -> Result<Value, CommandError> {
     required_param_str(params, "object")?;
-    param_str(params, "group_name")?;
+    param_str(params, "node_group")?;
     param_str(params, "modifier")?;
     param_bool(params, "show_viewport", true)?;
     param_bool(params, "show_render", true)?;
     validate_common(params)?;
     validate_socket_specs(params, "interface_inputs")?;
     validate_socket_specs(params, "interface_outputs")?;
-    call_node_op(ctx.engine, "geonodes_apply", params)
+    // The shim op names the group 'group_name'.
+    let mut payload = params.clone();
+    if let Some(payload) = payload.as_object_mut()
+        && let Some(group) = payload.remove("node_group")
+    {
+        payload.insert("group_name".into(), group);
+    }
+    call_node_op(ctx.engine, "geonodes_apply", &payload)
 }
 
 pub fn handle_inspect(ctx: &mut CommandContext<'_>, params: &Value) -> Result<Value, CommandError> {

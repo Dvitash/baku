@@ -89,7 +89,6 @@ impl PrewarmParams {
     pub fn from_params(params: &Value) -> Result<Self, CommandError> {
         let mode_raw = params
             .get("mode")
-            .or_else(|| params.get("preview_mode"))
             .and_then(|v| v.as_str())
             .unwrap_or("workbench")
             .trim()
@@ -379,7 +378,6 @@ fn handle_scale(ctx: &mut CommandContext<'_>, params: &Value) -> Result<Value, C
         "gpu": ctx.engine.gpu_enabled(),
         "workers": status["workers"],
         "warnings": outcome.warnings,
-        "pool_size": ctx.config.pool_size,
         "persisted": persisted,
         "path": path,
         "persist_error": persist_error,
@@ -1366,8 +1364,7 @@ mod tests {
         assert!(fast.force);
 
         let full =
-            PrewarmParams::from_params(&json!({"preview_mode": "eevee_full", "frame_count": 4}))
-                .unwrap();
+            PrewarmParams::from_params(&json!({"mode": "eevee_full", "frame_count": 4})).unwrap();
         assert_eq!(full.simplify_subdiv, super::super::render::SIMPLIFY_OFF);
         assert_eq!(full.frames, 4);
     }

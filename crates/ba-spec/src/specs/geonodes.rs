@@ -226,7 +226,7 @@ pub fn specs() -> Vec<CommandSpec> {
                 "type": "object",
                 "properties": {
                     "object": {"type": "string", "minLength": 1, "description": "Object that receives the geometry-nodes modifier."},
-                    "group_name": {
+                    "node_group": {
                         "type": "string",
                         "minLength": 1,
                         "description": "GeometryNodeTree name. Reuses an existing group with that name."
@@ -292,7 +292,7 @@ pub fn specs() -> Vec<CommandSpec> {
                 CommandExample {
                     params: json!({
                         "object": "Cube",
-                        "group_name": "Cube_GN",
+                        "node_group": "Cube_GN",
                         "interface_inputs": [
                             {"name": "Geometry", "socket_type": "NodeSocketGeometry"},
                             {"name": "Z Offset", "socket_type": "NodeSocketFloat", "default": 0.0, "min": -2.0, "max": 2.0}

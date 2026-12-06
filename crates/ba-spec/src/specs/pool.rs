@@ -142,12 +142,11 @@ pub fn specs() -> Vec<CommandSpec> {
                     "gpu": {"type": "boolean", "description": "Workers have GPU init (same as this session)."},
                     "workers": worker_rows_schema(),
                     "warnings": pool_warnings_schema(),
-                    "pool_size": {"type": "integer", "minimum": 0, "description": "Config pool_size after this call (= size)."},
                     "persisted": {"type": "boolean", "description": "True when the config file was written (persist true)."},
                     "path": {"type": ["string", "null"], "description": "Config file that was written, or null when not persisted."},
                     "persist_error": {"type": ["string", "null"], "description": "Why the config file could not be written, or null."}
                 },
-                "required": ["previous_size", "requested", "size", "started", "stopped", "gpu", "workers", "warnings", "pool_size", "persisted", "path", "persist_error"],
+                "required": ["previous_size", "requested", "size", "started", "stopped", "gpu", "workers", "warnings", "persisted", "path", "persist_error"],
                 "additionalProperties": false
             }),
             examples: vec![
@@ -172,7 +171,6 @@ pub fn specs() -> Vec<CommandSpec> {
                     "workers": {"type": "integer", "minimum": 1, "maximum": 64, "description": "Grow the pool to at least this many workers before warming (clamped by max_workers and the VRAM guard). Default: warm the workers that exist."},
                     "timeout_s": {"type": "number", "minimum": 1, "maximum": 3600, "description": "Accepted for compatibility and ignored; use background=true plus job.wait/job.cancel to bound the wait."},
                     "mode": {"type": "string", "enum": ["workbench", "eevee_fast", "eevee_full"], "description": "Prewarm render mode."},
-                    "preview_mode": {"type": "string", "enum": ["workbench", "eevee_fast", "eevee_full"], "description": "Alias for mode."},
                     "frames": {"type": "integer", "minimum": 1, "maximum": 64, "description": "Tiny prewarm frame count (default 2)."},
                     "width": {"type": "integer", "minimum": 16, "maximum": 1024, "description": "Prewarm width in pixels."},
                     "height": {"type": "integer", "minimum": 16, "maximum": 1024, "description": "Prewarm height in pixels."},
