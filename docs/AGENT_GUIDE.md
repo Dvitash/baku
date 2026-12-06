@@ -168,7 +168,19 @@ overflow). Read `first_render_in_session`, `first_frame_ms`, `steady_frame_ms` a
 `warmup_ms` in render results before you judge a scene slow: a large `warmup_ms` is
 one-off compilation, not per-frame cost. Pass `warmup: true` to
 `render.contact_sheet` to render a throwaway frame first (`warmup_render_ms`) so the
-tile times are steady-state.
+tile times are steady-state. `warmup` only changes the timing report: every final render
+path (`render.frame`, `render.preview`, `render.contact_sheet`, `render.sequence`) waits
+for EEVEE's shaders, including ones for a material changed just before, so cold tiles
+match warm renders and stock Blender (GPU test `gpu_cold_shaders`).
+
+**Speckled soft shadows are EEVEE sampling, not frame order.** At low samples
+(8-16) with `Light.use_shadow_jitter` off, soft shadows and penumbrae from large or
+filtered lights speckle (clay figures under a window or off-screen key light). A frame
+renders the same alone or inside a contact sheet or sequence; stock Blender's animation
+render gives the same speckle with persistent data on or off. To clean it up, raise
+`samples`, turn on `use_shadow_jitter` for the offending lights, or raise
+`scene.eevee.shadow_ray_count` / `shadow_step_count`. Don't re-render the tile on its
+own: that doesn't help.
 
 ## 5. Snapshots: undo, branching and diff
 
