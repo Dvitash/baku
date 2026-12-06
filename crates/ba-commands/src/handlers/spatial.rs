@@ -1363,6 +1363,79 @@ impl FillAxis {
     }
 }
 
+/// What camera.fit's fill applies to over several frames: the union of the frames, or every
+/// frame on its own (min_frame: the smallest frame reaches fill while the union stays in frame).
+#[derive(Clone, Copy, PartialEq, Debug)]
+enum FillMode {
+    Union,
+    MinFrame,
+}
+
+impl FillMode {
+    fn parse(params: &Value) -> Result<Self, CommandError> {
+        match params.get("fill_mode").and_then(Value::as_str) {
+            None | Some("union") => Ok(Self::Union),
+            Some("min_frame") => Ok(Self::MinFrame),
+            Some(other) => Err(validation(format!(
+                "fill_mode must be union or min_frame (got '{other}')"
+            ))),
+        }
+    }
+
+    /// The extent the fit drives to `fill`: the union's along `axis`, or (min_frame) the
+    /// smallest frame's, raised so that reaching fill never pushes the union past the frame
+    /// (its larger side above 1). None when a frame has nothing in front of the camera.
+    fn extent(
+        self,
+        axis: FillAxis,
+        fill: f64,
+        union: &Projection,
+        per_frame: &[Projection],
+    ) -> Option<f64> {
+        let outer = union.bounds?;
+        match self {
+            Self::Union => Some(axis.extent(outer)),
+            Self::MinFrame => {
+                Some(least_extent(axis, per_frame)?.max(FillAxis::Max.extent(outer) * fill))
+            }
+        }
+    }
+
+    fn name(self) -> &'static str {
+        match self {
+            Self::Union => "union",
+            Self::MinFrame => "min_frame",
+        }
+    }
+}
+
+/// The smallest frame's extent along `axis`; None when a frame has nothing in front of the camera.
+fn least_extent(axis: FillAxis, per_frame: &[Projection]) -> Option<f64> {
+    per_frame
+        .iter()
+        .map(|p| p.bounds.map(|b| axis.extent(b)))
+        .try_fold(f64::INFINITY, |least, e| Some(least.min(e?)))
+}
+
+/// The largest zoom about the principal point that keeps `bounds` inside the frame.
+fn in_frame_zoom(cam: &Camera, [u0, v0, u1, v1]: [f64; 4]) -> f64 {
+    let (cu, cv) = cam.to_frame(0.0, 0.0);
+    let limit = |lo: f64, hi: f64, c: f64| {
+        let low = if lo < c - EPS {
+            c / (c - lo)
+        } else {
+            f64::INFINITY
+        };
+        let high = if hi > c + EPS {
+            (1.0 - c) / (hi - c)
+        } else {
+            f64::INFINITY
+        };
+        low.min(high)
+    };
+    limit(u0, u1, cu).min(limit(v0, v1, cv))
+}
+
 fn fit_state(cam: &Camera, p: &Projection, axis: FillAxis) -> Value {
     json!({
         "location": round_vec3(cam.location()),
@@ -1425,6 +1498,7 @@ pub fn handle_fit(ctx: &mut CommandContext<'_>, params: &Value) -> Result<Value,
     }
     let fill = params.get("fill").and_then(Value::as_f64).unwrap_or(0.8);
     let axis = FillAxis::parse(params)?;
+    let fill_mode = FillMode::parse(params)?;
     let lens_mode = params.get("mode").and_then(Value::as_str) == Some("lens");
     let center = params
         .get("center")
@@ -1465,15 +1539,19 @@ pub fn handle_fit(ctx: &mut CommandContext<'_>, params: &Value) -> Result<Value,
         && g.frames
             .iter()
             .any(|f| f.objects.iter().any(|o| o.exact.is_some()));
-    let (before, _) = fit_measure(&g.frames, [0.0; 3], 1.0, exact);
+    let (before, before_frames) = fit_measure(&g.frames, [0.0; 3], 1.0, exact);
 
     let (fitted, converged, after, per_frame) = if lens_mode {
         // A zoom scales every frame's extent about the principal point, so one factor fits
-        // the union exactly (exact silhouettes too: they are measured as view ratios).
-        let current = before
-            .bounds
-            .map(|b| axis.extent(b))
-            .filter(|e| *e > EPS && !before.near_clipped && !before.behind);
+        // the union exactly (exact silhouettes too: they are measured as view ratios); min_frame
+        // zooms until the smallest frame reaches fill, at most until the union meets an edge.
+        let current = match fill_mode {
+            FillMode::Union => before.bounds.map(|b| axis.extent(b)),
+            FillMode::MinFrame => least_extent(axis, &before_frames)
+                .zip(before.bounds)
+                .map(|(least, b)| least.max(fill / in_frame_zoom(&cam, b))),
+        }
+        .filter(|e| *e > EPS && !before.near_clipped && !before.behind);
         let Some(current) = current else {
             return Err(CommandError::new(
                 ErrorCode::InvalidState,
@@ -1499,9 +1577,13 @@ pub fn handle_fit(ctx: &mut CommandContext<'_>, params: &Value) -> Result<Value,
             .collect();
         let origin = cam.location();
         let start = fit_start(&cam, &corners, fill, center);
+        let extent = |(union, frames): (Projection, Vec<Projection>)| {
+            let e = fill_mode.extent(axis, fill, &union, &frames);
+            (union, e)
+        };
         let (mut loc, mut converged) =
-            fit_distance(&cam, start, &corners, fill, axis, center, 200, 1e-7, |l| {
-                Ok(fit_measure(&g.frames, sub(l, origin), 1.0, false).0)
+            fit_distance(&cam, start, &corners, fill, center, 200, 1e-7, |l| {
+                Ok(extent(fit_measure(&g.frames, sub(l, origin), 1.0, false)))
             })?;
         if exact {
             // Silhouette extents change with the camera position: refine from the bounds
@@ -1512,10 +1594,14 @@ pub fn handle_fit(ctx: &mut CommandContext<'_>, params: &Value) -> Result<Value,
                 p.insert("camera_offset".into(), json!(sub(l, origin)));
                 gather(ctx.engine, Value::Object(p))
             };
-            (loc, converged) =
-                fit_distance(&cam, loc, &corners, fill, axis, center, 12, 1e-5, |l| {
-                    Ok(fit_measure(&regather(l)?.frames, [0.0; 3], 1.0, true).0)
-                })?;
+            (loc, converged) = fit_distance(&cam, loc, &corners, fill, center, 12, 1e-5, |l| {
+                Ok(extent(fit_measure(
+                    &regather(l)?.frames,
+                    [0.0; 3],
+                    1.0,
+                    true,
+                )))
+            })?;
             let (after, per_frame) = fit_measure(&regather(loc)?.frames, [0.0; 3], 1.0, true);
             (cam.moved_to(loc), converged, after, per_frame)
         } else {
@@ -1523,6 +1609,18 @@ pub fn handle_fit(ctx: &mut CommandContext<'_>, params: &Value) -> Result<Value,
             (cam.moved_to(loc), converged, after, per_frame)
         }
     };
+
+    // min_frame: the frame with the smallest fill after the fit, and whether it falls short.
+    let binding = (fill_mode == FillMode::MinFrame && g.frames.len() > 1)
+        .then(|| {
+            g.frames
+                .iter()
+                .zip(&per_frame)
+                .filter_map(|(f, p)| p.bounds.map(|b| (f.frame, axis.extent(b))))
+                .min_by(|a, b| a.1.total_cmp(&b.1))
+        })
+        .flatten();
+    let short_of_fill = binding.is_some_and(|(_, least)| least < fill - 1e-4);
 
     // Animation re-evaluates fitted channels on the next frame change, replacing the fit.
     let key = rna_key(&camera);
@@ -1571,16 +1669,31 @@ pub fn handle_fit(ctx: &mut CommandContext<'_>, params: &Value) -> Result<Value,
         "source": if exact { "mesh" } else { "bounds" },
         "fill_target": r5(fill),
         "fill_axis": axis.name(),
+        "fill_mode": fill_mode.name(),
         "applied": apply,
-        "converged": converged,
+        "converged": converged && !short_of_fill,
         "before": fit_state(&cam, &before, axis),
         "after": fit_state(&fitted, &after, axis),
     });
+    let mut warnings = Vec::new();
     if !animated.is_empty() {
-        out["warnings"] = json!([format!(
+        warnings.push(format!(
             "Camera '{camera}' {fitted_prop} is animated ({}): the next frame change re-evaluates it and loses the fit. Key the fitted value at the frames you need, or remove the animation.",
             animated.join(", ")
-        )]);
+        ));
+    }
+    if let Some((frame, least)) = binding.filter(|_| short_of_fill) {
+        warnings.push(format!(
+            "fill_mode min_frame: frame {frame} reaches only {} of fill {}; more would push the group out of the frame.",
+            r5(least),
+            r5(fill)
+        ));
+    }
+    if !warnings.is_empty() {
+        out["warnings"] = json!(warnings);
+    }
+    if let Some((frame, _)) = binding {
+        out["binding_frame"] = json!(frame);
     }
     if g.frames.len() > 1 {
         out["per_frame"] = g
@@ -1661,20 +1774,19 @@ fn fit_start(cam: &Camera, corners: &[V3], fill: f64, center: bool) -> V3 {
 }
 
 /// Move a perspective camera along its own axes (direction unchanged) from `start` until
-/// `measure` (the group's projection with the camera at a location) spans `fill` of the frame
-/// along `axis`, centred when `center`, within `tol`. Fixed-point iteration on the depth of
-/// the centre of `corners` (the group's world bounds).
+/// `measure` (the group's projection with the camera at a location, and the extent to drive:
+/// [`FillMode::extent`]) reaches `fill`, centred when `center`, within `tol`. Fixed-point
+/// iteration on the depth of the centre of `corners` (the group's world bounds).
 #[allow(clippy::too_many_arguments)]
 fn fit_distance(
     cam: &Camera,
     start: V3,
     corners: &[V3],
     fill: f64,
-    axis: FillAxis,
     center: bool,
     iterations: usize,
     tol: f64,
-    mut measure: impl FnMut(V3) -> Result<Projection, CommandError>,
+    mut measure: impl FnMut(V3) -> Result<(Projection, Option<f64>), CommandError>,
 ) -> Result<(V3, bool), CommandError> {
     let (lo, hi) = aabb_of(corners);
     let c = scale(add(lo, hi), 0.5);
@@ -1687,12 +1799,11 @@ fn fit_distance(
     let mut loc = start;
     let min_depth = cam.clip_start + radius * 1e-3;
     for _ in 0..iterations {
-        let p = measure(loc)?;
-        let Some([u0, v0, u1, v1]) = p.bounds.filter(|_| !p.near_clipped) else {
+        let (p, e) = measure(loc)?;
+        let (Some([u0, v0, u1, v1]), Some(e)) = (p.bounds.filter(|_| !p.near_clipped), e) else {
             loc = sub(loc, scale(forward, radius));
             continue;
         };
-        let e = axis.extent([u0, v0, u1, v1]);
         let (du, dv) = ((u0 + u1) * 0.5 - 0.5, (v0 + v1) * 0.5 - 0.5);
         if (e - fill).abs() < tol && (!center || (du.abs() < tol && dv.abs() < tol)) {
             return Ok((loc, true));
@@ -2198,8 +2309,10 @@ mod tests {
         center: bool,
     ) -> (Camera, bool) {
         let start = fit_start(cam, pts, fill, center);
-        let (loc, converged) = fit_distance(cam, start, pts, fill, axis, center, 200, 1e-7, |l| {
-            Ok(project_points(&cam.moved_to(l), pts, &box_edges()))
+        let (loc, converged) = fit_distance(cam, start, pts, fill, center, 200, 1e-7, |l| {
+            let p = project_points(&cam.moved_to(l), pts, &box_edges());
+            let e = p.bounds.map(|b| axis.extent(b));
+            Ok((p, e))
         })
         .unwrap();
         (cam.moved_to(loc), converged)
@@ -2234,17 +2347,11 @@ mod tests {
             .flat_map(|f| f.objects.iter().flat_map(Obj::corners))
             .collect();
         let start = fit_start(&cam, &corners, 0.7, true);
-        let (loc, converged) = fit_distance(
-            &cam,
-            start,
-            &corners,
-            0.7,
-            FillAxis::Width,
-            true,
-            200,
-            1e-7,
-            |l| Ok(fit_measure(&frames, sub(l, cam.location()), 1.0, false).0),
-        )
+        let (loc, converged) = fit_distance(&cam, start, &corners, 0.7, true, 200, 1e-7, |l| {
+            let (union, per_frame) = fit_measure(&frames, sub(l, cam.location()), 1.0, false);
+            let e = FillMode::Union.extent(FillAxis::Width, 0.7, &union, &per_frame);
+            Ok((union, e))
+        })
         .unwrap();
         assert!(converged);
         let (union, per_frame) = fit_measure(&frames, sub(loc, cam.location()), 1.0, false);
@@ -2259,6 +2366,22 @@ mod tests {
         let k = 0.5 / FillAxis::Max.extent(before.bounds.unwrap());
         let (after, _) = fit_measure(&frames, [0.0; 3], k, false);
         assert!((FillAxis::Max.extent(after.bounds.unwrap()) - 0.5).abs() < 1e-9);
+        // min_frame: each frame reaches 0.1 of the width (the union, eight box widths wide,
+        // stays inside the frame).
+        let (loc, converged) = fit_distance(&cam, start, &corners, 0.1, true, 200, 1e-7, |l| {
+            let (union, per_frame) = fit_measure(&frames, sub(l, cam.location()), 1.0, false);
+            let e = FillMode::MinFrame.extent(FillAxis::Width, 0.1, &union, &per_frame);
+            Ok((union, e))
+        })
+        .unwrap();
+        assert!(converged);
+        let (union, per_frame) = fit_measure(&frames, sub(loc, cam.location()), 1.0, false);
+        let least = least_extent(FillAxis::Width, &per_frame).unwrap();
+        assert!((least - 0.1).abs() < 1e-6, "{least}");
+        assert!(FillAxis::Max.extent(union.bounds.unwrap()) <= 1.0);
+        // The zoom that keeps a centred extent in frame: half width 0.25 about 0.5 doubles.
+        let k = in_frame_zoom(&cam, [0.25, 0.4, 0.75, 0.6]);
+        assert!((k - 2.0).abs() < 1e-9, "{k}");
     }
 
     #[test]

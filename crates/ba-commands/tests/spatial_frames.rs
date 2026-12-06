@@ -139,6 +139,84 @@ fn spatial_queries_across_frames_and_marker_cameras() {
         with(json!({"objects": ["Ball"], "fill": 0.3, "fill_axis": "height", "mode": "lens"})),
     );
     close(&fit["after"]["fill"], 0.3, 1e-6, "lens union fill");
+    assert_eq!(fit["fill_mode"], "union");
+    assert!(fit.get("binding_frame").is_none());
+
+    // --- fill_mode min_frame: every frame reaches the target (the ball spans a third of the
+    // union's width at each end), the union stays in frame, the smallest frame is named.
+    let frame_fills = |fit: &Value| -> Vec<f64> {
+        fit["per_frame"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|r| f(&r["fill"]))
+            .collect()
+    };
+    for mode in ["distance", "lens"] {
+        t.reset_cam();
+        let fit = t.ok(
+            "camera.fit",
+            with(json!({"objects": ["Ball"], "fill": 0.25, "fill_axis": "width", "fill_mode": "min_frame", "mode": mode})),
+        );
+        assert_eq!(fit["fill_mode"], "min_frame");
+        assert_eq!(fit["converged"], true, "{fit}");
+        let fills = frame_fills(&fit);
+        let least = fills.iter().cloned().fold(f64::INFINITY, f64::min);
+        assert!((least - 0.25).abs() < 1e-4, "{mode}: {fills:?}");
+        assert!(fills.iter().all(|x| *x >= 0.25 - 1e-4), "{mode}: {fills:?}");
+        let binding = fit["per_frame"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|r| r["frame"] == fit["binding_frame"])
+            .unwrap_or_else(|| panic!("{mode}: binding_frame {fit}"));
+        close(
+            &binding["fill"],
+            least,
+            1e-5,
+            "binding frame has the least fill",
+        );
+        for r in fit["per_frame"].as_array().unwrap() {
+            close(
+                &r["visible_fraction"],
+                1.0,
+                1e-9,
+                "min_frame keeps frames in",
+            );
+        }
+        assert!(fit.get("warnings").is_none(), "{fit}");
+    }
+    // Unreachable without cropping: 0.4 per frame needs the union 1.2 frames wide. The fit keeps
+    // every frame in frame, falls short, and says so.
+    for mode in ["distance", "lens"] {
+        t.reset_cam();
+        let fit = t.ok(
+            "camera.fit",
+            with(json!({"objects": ["Ball"], "fill": 0.4, "fill_axis": "width", "fill_mode": "min_frame", "mode": mode})),
+        );
+        assert_eq!(fit["converged"], false, "{mode}: {fit}");
+        let fills = frame_fills(&fit);
+        assert!(
+            fills.iter().all(|x| *x < 0.4 && *x > 0.3),
+            "{mode}: {fills:?}"
+        );
+        for r in fit["per_frame"].as_array().unwrap() {
+            close(
+                &r["visible_fraction"],
+                1.0,
+                1e-4,
+                "short fit stays in frame",
+            );
+        }
+        let warning = fit["warnings"][0].as_str().unwrap();
+        assert!(
+            warning.starts_with(&format!(
+                "fill_mode min_frame: frame {} reaches only",
+                fit["binding_frame"]
+            )),
+            "{warning}"
+        );
+    }
 
     // --- exact: fit the mesh silhouette, which camera.project exact then confirms.
     t.reset_cam();

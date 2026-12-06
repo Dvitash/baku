@@ -1109,7 +1109,7 @@ Also accepts the [job options](#job-options) to run as a background job.
 
 Compute the camera distance or focal length that frames given objects at a target fill, at one frame or across a frame range; writes it only with apply:true. Use camera.project to check a framing without changing anything.
 
-**Description:** Frames the objects' combined bounding boxes (exact=true: evaluated mesh vertices, as camera.project measures them) so they span fill of the frame along fill_axis: max (default) = whichever of the width share (group width / frame width) and height share binds, width or height = that share only (fill 0.6 with fill_axis width = 60% of the frame width). Keeps the camera's direction. mode distance (default, perspective only) moves the camera along its own axes: sideways to centre the group in the frame (center=true, default) and along the view axis to reach the fill; center=false only dollies along the current view axis. mode lens keeps the camera where it is and scales the focal length (or ortho_scale for orthographic cameras), which zooms around the principal point and needs the group entirely in front of the camera. frame_start/frame_end/frame_step fit one camera to the union of the objects over those frames (each frame through that frame's camera), so the fill applies to the union and every frame lies inside it; per_frame reports each frame's fill, visible share and cropped edges. Without camera the frames' marker camera is used, and a range spanning several marker cameras is refused. Dry run by default: the result reports the framing before and after; apply=true writes the new camera world matrix (distance) or lens/ortho_scale (lens). Animated camera properties are overwritten by their F-curves on the next frame change: when an F-curve or driver sets a fitted channel (location for distance, lens or ortho_scale for lens), warnings names it, on a dry run too.
+**Description:** Frames the objects' combined bounding boxes (exact=true: evaluated mesh vertices, as camera.project measures them) so they span fill of the frame along fill_axis: max (default) = whichever of the width share (group width / frame width) and height share binds, width or height = that share only (fill 0.6 with fill_axis width = 60% of the frame width). Keeps the camera's direction. mode distance (default, perspective only) moves the camera along its own axes: sideways to centre the group in the frame (center=true, default) and along the view axis to reach the fill; center=false only dollies along the current view axis. mode lens keeps the camera where it is and scales the focal length (or ortho_scale for orthographic cameras), which zooms around the principal point and needs the group entirely in front of the camera. frame_start/frame_end/frame_step fit one camera to the union of the objects over those frames (each frame through that frame's camera), so the fill applies to the union and every frame lies inside it (fill_mode min_frame instead makes every frame reach at least fill, keeping the union in frame); per_frame reports each frame's fill, visible share and cropped edges. Without camera the frames' marker camera is used, and a range spanning several marker cameras is refused. Dry run by default: the result reports the framing before and after; apply=true writes the new camera world matrix (distance) or lens/ortho_scale (lens). Animated camera properties are overwritten by their F-curves on the next frame change: when an F-curve or driver sets a fitted channel (location for distance, lens or ortho_scale for lens), warnings names it, on a dry run too.
 
 **When to use:** Use to set up or correct a shot around a subject instead of guessing camera values and re-rendering. Use camera.project to check an existing framing, camera.configure to set explicit camera values or aim with look_at, and object.transform to move the camera freely.
 
@@ -1130,6 +1130,7 @@ Compute the camera distance or focal length that frames given objects at a targe
 | `exact` | boolean | no | Measure evaluated mesh vertices instead of bounding boxes (objects without a mesh use their bounds). distance mode re-measures from each candidate position.; default: false |
 | `fill` | number (max 10) | no | Target share of the frame along fill_axis.; default: 0.8 |
 | `fill_axis` | enum("max" | "width" | "height") | no | What fill measures: width share, height share, or the larger of the two.; default: "max" |
+| `fill_mode` | enum("union" | "min_frame") | no | Over a frame range: union fits the union of all frames to fill; min_frame makes every frame reach at least fill while the union stays in frame (binding_frame names the smallest).; default: "union" |
 | `frame` | integer | no | Evaluate objects and camera at this frame (default: the current frame). |
 | `frame_end` | integer | no | Last frame of the range (defaults to the scene end when only frame_start is given). |
 | `frame_start` | integer | no | First frame of a range to fit across (defaults to the scene start when only frame_end is given). |
@@ -1161,9 +1162,11 @@ Also accepts the [job options](#job-options) to run as a background job.
 | `before.location` | array<number> (items >= 3, items <= 3) | Camera world location. |
 | `before.near_clipped` | boolean | Part of the group is behind the camera. |
 | `before.ortho_scale` | number | — |
+| `binding_frame` | integer | min_frame over several frames: the frame with the smallest fill after the fit. |
 | `camera` | string | — |
-| `converged` | boolean | The distance solve reached the target fill (and centring); always true for lens. |
+| `converged` | boolean | The fit reached the target fill (and centring): false when the distance solve did not converge or, for min_frame, when reaching fill would push the group out of the frame (warnings says so). |
 | `fill_axis` | enum("max" | "width" | "height") | — |
+| `fill_mode` | enum("union" | "min_frame") | — |
 | `fill_target` | number | — |
 | `frame` | integer | First evaluated frame. |
 | `frame_count` | integer | — |
@@ -1174,7 +1177,7 @@ Also accepts the [job options](#job-options) to run as a background job.
 | `per_frame[].frame` | integer | — |
 | `per_frame[].visible_fraction` | number | Share of the group inside the frame (1 = fully in frame). |
 | `source` | enum("bounds" | "mesh") | What was measured: bounding-box corners, or evaluated mesh vertices (exact). |
-| `warnings` | array<string> | Present when F-curves or drivers set a fitted channel, naming them: the next frame change replaces the fit with the animated value. |
+| `warnings` | array<string> | Present when F-curves or drivers set a fitted channel, naming them (the next frame change replaces the fit with the animated value), or when min_frame falls short of fill. |
 
 #### Examples
 
