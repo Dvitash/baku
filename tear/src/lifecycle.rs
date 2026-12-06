@@ -159,9 +159,6 @@ pub struct Model {
     /// The trial's objects on top of the fresh scene.
     pub scene: Scene,
     pub last_snapshot: Option<Snap>,
-    /// The scene came out of a .blend (a recovery restored a snapshot): Blender doesn't write
-    /// data-blocks with no users, so the fresh scene's orphan materials are gone.
-    pub restored: bool,
     pub up: bool,
 }
 
@@ -170,8 +167,6 @@ struct Base {
     probe: Value,
     inspect: Value,
     info: Value,
-    /// Materials of the fresh scene with no users and no fake user.
-    orphans: Vec<String>,
 }
 
 pub struct App {
@@ -184,8 +179,6 @@ pub struct App {
     seed: u64,
     /// PIDs the trial SIGKILLed (for the leak report).
     killed: Vec<u32>,
-    /// The first known bug met that didn't stop the trial; Finish reports it.
-    deferred: Option<&'static str>,
 }
 
 fn loc(l: [i64; 3]) -> [f64; 3] {
@@ -336,36 +329,14 @@ fn expected(base: &Value, scene: &Scene, src: Source) -> Value {
 }
 
 /// The live scene equals the fresh scene plus `scene`, through both oracles; `prop@<field>`.
-/// Once the scene went through a .blend (`restored`), a materials list that lacks exactly the fresh
-/// scene's zero-user materials is [`KB_ORPHANS`]: compared as if they were there, and reported as
-/// Ok(true) so the caller defers the known bug.
-fn compare_scene(
-    prop: &str,
-    base: &Base,
-    scene: &Scene,
-    restored: bool,
-    c: &mut Client,
-) -> Result<bool, Failure> {
+/// A scene restored from a snapshot keeps the fresh scene's zero-user data-blocks ("Dots Stroke").
+fn compare_scene(prop: &str, base: &Base, scene: &Scene, c: &mut Client) -> Result<(), Failure> {
     let (p, i) = observe(c)?;
-    let mut dropped = false;
     for (src, mut obs, b) in [
         (Source::Probe, p, &base.probe),
         (Source::Inspect, i, &base.inspect),
     ] {
         let exp = expected(b, scene, src);
-        if restored && !base.orphans.is_empty() {
-            let mut without = b["materials"].clone();
-            if let Some(ms) = without.as_array_mut() {
-                ms.retain(|m| {
-                    !m.as_str()
-                        .is_some_and(|m| base.orphans.iter().any(|o| o == m))
-                });
-            }
-            if obs["materials"] == without {
-                obs["materials"] = b["materials"].clone();
-                dropped = true;
-            }
-        }
         model::align_rotations(&exp, &mut obs);
         if let Err(m) = model::compare(&exp, &obs) {
             return Err(Failure::assert(
@@ -374,13 +345,8 @@ fn compare_scene(
             ));
         }
     }
-    Ok(dropped)
+    Ok(())
 }
-
-/// Known bug (mbt-snapshots.md #1, the snapshots test's mask of the same name; --masks run fails
-/// on it): snapshot.save doesn't write zero-user data-blocks (the factory scene's "Dots Stroke"),
-/// so a recovery that restores a snapshot loses them.
-const KB_ORPHANS: &str = "unused-materials-dropped-by-save";
 
 /// The session.info fields a fresh session must share with the one recorded at open.
 const FRESH_INFO: [&str; 4] = ["filepath", "dirty", "snapshots_count", "current_snapshot"];
@@ -458,14 +424,9 @@ fn restore_model(ctx: &mut Ctx<Model>) {
         .as_ref()
         .map(|s| s.scene.clone())
         .unwrap_or_default();
-    st.restored = st.last_snapshot.is_some();
 }
 
 impl App {
-    fn defer(&mut self, bug: &'static str) {
-        self.deferred.get_or_insert(bug);
-    }
-
     fn client(&mut self) -> Result<Client, Failure> {
         self.d.refresh();
         self.d.client()
@@ -602,7 +563,7 @@ impl App {
                 ));
             }
         }
-        compare_scene("M-LIFE-4", &self.base, &Scene::default(), false, &mut c)?;
+        compare_scene("M-LIFE-4", &self.base, &Scene::default(), &mut c)?;
         Ok(())
     }
 }
@@ -760,16 +721,7 @@ impl Lifecycle {
             // Planted: recovery that forgets the snapshot.
             c.ok("session.reset", json!({}))?;
         }
-        if compare_scene(
-            "M-LIFE-1",
-            &app.base,
-            &ctx.state.scene,
-            ctx.state.restored,
-            &mut c,
-        )? {
-            app.defer(KB_ORPHANS);
-        }
-        Ok(())
+        compare_scene("M-LIFE-1", &app.base, &ctx.state.scene, &mut c)
     }
 
     fn stop(&self, app: &mut App, how: StopHow, ctx: &mut Ctx<Model>) -> Result<Value, Failure> {
@@ -811,7 +763,6 @@ impl Lifecycle {
         };
         ctx.state.scene = Scene::default();
         ctx.state.last_snapshot = None;
-        ctx.state.restored = false;
         if !planted
             && matches!(how, StopHow::Shutdown | StopHow::CliShutdown)
             && (reply["bye"] != json!(true)
@@ -862,7 +813,6 @@ impl Lifecycle {
         ctx.state.up = true;
         ctx.state.scene = Scene::default();
         ctx.state.last_snapshot = None;
-        ctx.state.restored = false;
         app.check_fresh(old_pids, ctx)
     }
 
@@ -1008,16 +958,6 @@ impl AppTest for Lifecycle {
         // session.info first: python.exec (the probe) marks the scene dirty.
         let info = c.ok("session.info", json!({}))?;
         let (probe, inspect) = observe(&mut c)?;
-        let r = c.ok(
-            "python.exec",
-            json!({"code": "result = sorted(m.name for m in bpy.data.materials if m.users == 0 and not m.use_fake_user)"}),
-        )?;
-        let orphans = r["result"]
-            .as_array()
-            .into_iter()
-            .flatten()
-            .filter_map(|m| m.as_str().map(str::to_string))
-            .collect();
         for n in NAMES {
             if probe["objects"].get(n).is_some() {
                 return Err(harness_fail(format!("the fresh scene already has {n}")));
@@ -1031,13 +971,11 @@ impl AppTest for Lifecycle {
                 probe,
                 inspect,
                 info,
-                orphans,
             },
             retired: Vec::new(),
             idle_count: 0,
             seed: ctx.seed,
             killed: Vec::new(),
-            deferred: None,
         })
     }
 
@@ -1203,14 +1141,7 @@ impl AppTest for Lifecycle {
             return Ok(());
         }
         let mut c = app.d.client()?;
-        compare_scene(
-            "lifecycle-model",
-            &app.base,
-            &ctx.state.scene,
-            ctx.state.restored,
-            &mut c,
-        )?;
-        Ok(())
+        compare_scene("lifecycle-model", &app.base, &ctx.state.scene, &mut c)
     }
 
     fn daemons<'a>(&self, app: &'a mut App) -> Vec<&'a mut Daemon> {
@@ -1218,7 +1149,7 @@ impl AppTest for Lifecycle {
     }
 
     /// Stops the main session even when it's already down (after a socket-level session.shutdown
-    /// the record is the supervisor's to clean), checks M-ALL-3, then reports a deferred known bug.
+    /// the record is the supervisor's to clean) and checks M-ALL-3.
     fn finish(&self, app: &mut App, _ctx: &mut Ctx<Model>) -> Result<(), Failure> {
         for d in &mut app.retired {
             d.finish()?;
@@ -1254,10 +1185,6 @@ impl AppTest for Lifecycle {
                 }
             }
             e
-        })?;
-        match app.deferred {
-            Some(bug) => Err(Failure::known_bug(bug)),
-            None => Ok(()),
-        }
+        })
     }
 }
