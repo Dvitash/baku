@@ -923,7 +923,7 @@ fn do_list(
 
     let listed = q
         .list(&JobFilter {
-            state: state.map(str::to_string),
+            states: state.map(|s| vec![s.to_string()]),
             cmd: cmd.map(str::to_string),
             limit,
         })
