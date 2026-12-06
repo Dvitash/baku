@@ -106,7 +106,15 @@ pub struct ConfigStatus {
 /// status but never fails daemon startup: a broken config must not brick a
 /// session the agent could otherwise fix with `config.set`.
 pub fn load_config() -> (BaConfig, ConfigStatus) {
-    let path = config_path();
+    load_config_from(config_path())
+}
+
+/// Load the config file at `path` (bypassing the process-global path lookup),
+/// then apply `BLENDER_AGENT_*` environment overrides.
+///
+/// Handlers and the daemon use [`load_config`]; tests and callers that already
+/// know which file to read use this, so they never share the global override.
+pub fn load_config_from(path: PathBuf) -> (BaConfig, ConfigStatus) {
     let mut cfg = BaConfig::default();
     let mut exists = false;
     let mut parse_error = None;
@@ -569,11 +577,63 @@ mod tests {
         dir
     }
 
+    /// Test-only RAII handle for the process-global config path override.
+    ///
+    /// Only a test that deliberately exercises the global needs this; every
+    /// other config test passes its path to `load_config_from` and stays off
+    /// the shared state entirely. Drop restores the previous value (also when
+    /// the test panics).
+    struct ConfigPathOverride(Option<PathBuf>);
+
+    impl ConfigPathOverride {
+        fn set(path: Option<PathBuf>) -> Self {
+            let previous = PATH_OVERRIDE
+                .read()
+                .unwrap_or_else(|e| e.into_inner())
+                .clone();
+            set_config_path_override(path);
+            Self(previous)
+        }
+    }
+
+    impl Drop for ConfigPathOverride {
+        fn drop(&mut self) {
+            set_config_path_override(self.0.take());
+        }
+    }
+
+    #[test]
+    fn explicit_path_load_ignores_global_override() {
+        let dir = temp_dir("explicit");
+        let explicit = dir.join("explicit.json");
+        let decoy = dir.join("decoy.json");
+        let explicit_cfg = BaConfig {
+            pool_size: 3,
+            ..BaConfig::default()
+        };
+        let decoy_cfg = BaConfig {
+            pool_size: 9,
+            ..BaConfig::default()
+        };
+        persist_config_to(&explicit, &explicit_cfg).unwrap();
+        persist_config_to(&decoy, &decoy_cfg).unwrap();
+
+        let _global = ConfigPathOverride::set(Some(decoy.clone()));
+        assert_eq!(config_path(), decoy);
+
+        let (cfg, status) = load_config_from(explicit.clone());
+        assert_eq!(status.path, explicit);
+        assert_eq!(
+            cfg.pool_size, 3,
+            "explicit path must win over the process-global override"
+        );
+        let _ = fs::remove_dir_all(&dir);
+    }
+
     #[test]
     fn persist_and_load_roundtrip_with_0600() {
         let dir = temp_dir("roundtrip");
         let path = dir.join("config.json");
-        set_config_path_override(Some(path.clone()));
 
         let mut cfg = BaConfig::default();
         apply_update(&mut cfg, "pool_size", &json!(7)).unwrap();
@@ -586,14 +646,13 @@ mod tests {
         let mode = fs::metadata(&path).unwrap().permissions().mode() & 0o777;
         assert_eq!(mode, 0o600, "config file must not be group/world readable");
 
-        let (loaded, status) = load_config();
+        let (loaded, status) = load_config_from(path.clone());
         assert!(status.exists);
         assert_eq!(status.path, path);
         assert_eq!(loaded.pool_size, 7);
         assert_eq!(loaded.default_engine, "CYCLES");
         assert!(status.parse_error.is_none());
 
-        set_config_path_override(None);
         let _ = fs::remove_dir_all(&dir);
     }
 
@@ -602,12 +661,11 @@ mod tests {
         let dir = temp_dir("malformed");
         let path = dir.join("config.json");
         fs::write(&path, b"{not json").unwrap();
-        set_config_path_override(Some(path));
-        let (cfg, status) = load_config();
+        let (cfg, status) = load_config_from(path.clone());
+        assert_eq!(status.path, path);
         assert_eq!(cfg.pool_size, BaConfig::default().pool_size);
         assert!(status.exists);
         assert!(status.parse_error.is_some());
-        set_config_path_override(None);
         let _ = fs::remove_dir_all(&dir);
     }
 
