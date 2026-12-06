@@ -364,7 +364,7 @@ fn rs05_configure_covers_workbench_and_cycles_devices() {
     let device = param_property(configure, "cycles_device");
     assert_eq!(
         device.get("enum"),
-        Some(&serde_json::json!(["CPU", "CUDA", "OPTIX"]))
+        Some(&serde_json::json!(["AUTO", "CPU", "CUDA", "OPTIX", "HIP", "METAL", "ONEAPI"]))
     );
 }
 

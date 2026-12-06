@@ -3862,7 +3862,7 @@ mod tests {
         let err = handle_configure(&mut ctx, &json!({"engine": "NOT_AN_ENGINE"})).unwrap_err();
         assert_eq!(err.code, ErrorCode::ValidationError);
         assert!(err.fix_hint.is_some());
-        let err = handle_configure(&mut ctx, &json!({"width": 4})).unwrap_err();
+        let err = handle_configure(&mut ctx, &json!({"width": 3})).unwrap_err();
         assert_eq!(err.code, ErrorCode::ValidationError);
         let err = handle_configure(&mut ctx, &json!({"file_format": "GIF"})).unwrap_err();
         assert_eq!(err.code, ErrorCode::ValidationError);

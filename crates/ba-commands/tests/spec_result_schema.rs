@@ -83,7 +83,7 @@ const FIXTURE_OBJECTS: &[(&str, &str)] = &[
     ("Wing", "cube"),
 ];
 
-const FIXTURE_MATERIALS: &[&str] = &["BrushedCopper", "Clay", "SurfaceMat", "Eyes", "Mat"];
+const FIXTURE_MATERIALS: &[&str] = &["BrushedCopper", "RoughStone", "SurfaceMat", "Eyes", "Mat"];
 
 fn example_is_safe(cmd: &str, params: &Value) -> bool {
     if SIDE_EFFECTING.contains(&cmd) {

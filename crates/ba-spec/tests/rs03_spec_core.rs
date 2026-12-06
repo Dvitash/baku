@@ -387,12 +387,13 @@ fn core_command_parameter_contracts() {
         "session.open",
         json!({"path": "/data/scene.blend", "allow_scripts": true}),
     );
-    assert_err("session.reset", json!({"width": 15}), "< minimum 16");
+    assert_err("session.reset", json!({"width": 3}), "< minimum 4");
     assert_ok(
         "session.reset",
         json!({"width": 320, "height": 180, "samples": 4, "fps": 24}),
     );
-    assert_err("session.reset", json!({"samples": 5000}), "> maximum 4096");
+    assert_ok("session.reset", json!({"samples": 5000, "width": 8192}));
+    assert_err("session.reset", json!({"width": 70000}), "> maximum 65536");
     assert_err(
         "session.save",
         json!({"path": "/tmp/a.blend", "pretty": true}),

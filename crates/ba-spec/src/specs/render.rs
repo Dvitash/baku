@@ -90,7 +90,7 @@ fn preview_mode_schema() -> Value {
         "type": "string",
         "enum": ["workbench", "eevee_fast", "eevee_full"],
         "default": "eevee_fast",
-        "description": "Render strategy. workbench = Blender Workbench solid/studio shading (fastest mode); no materials, lights, shadows or raytracing, and samples are ignored. Best for silhouette, framing and layout checks. eevee_fast = EEVEE with scene simplify on and simplify_subdiv=0 (~280 ms, 3.6x faster than full); materials and lighting intact; does not toggle shadows/raytracing, so no shader recompile. The default for agent observe-act loops. eevee_full = production fidelity with simplify disabled and full subdivision (~1 s+); use for final look checks."
+        "description": "Render strategy. workbench = Blender Workbench solid/studio shading (~20 ms at 320x180; this and the timings below were measured on one 122-object example scene); no materials, lights, shadows or raytracing, and samples are ignored. Best for silhouette, framing and layout checks. eevee_fast = EEVEE with scene simplify on and simplify_subdiv=0 (~280 ms, 3.6x faster than full); materials and lighting intact; does not toggle shadows/raytracing, so no shader recompile. The default for agent observe-act loops. eevee_full = production fidelity with simplify disabled and full subdivision (~1 s+); use for final look checks."
     })
 }
 
