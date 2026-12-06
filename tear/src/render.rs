@@ -32,12 +32,21 @@
 //! Tolerances (`Engine::tolerance`) come from measuring the same state rendered twice (see the
 //! TOL_* constants). Cycles CPU with a fixed seed and denoising off is bit-exact across warm/cold
 //! daemons and against stock Blender (measured: 0 difference), so it is compared exactly. The
-//! scene's `dither_intensity` is set to 0 at open: stock Blender dithers 8-bit output
-//! (deterministically: stock-vs-stock is exact) and our render path ignores the setting; `Dither`
-//! checks that finding on its own as a known bug (~/work/ba-tear-bugs/mbt-render.md).
+//! scene's `dither_intensity` is 0 from open on, and `Dither` compares one render at 1.0 (Blender's
+//! default; stock dithers deterministically, so stock-vs-stock is exact there too).
 //!
-//! GPU-free (`render`): Cycles CPU only. Workbench and EEVEE are never called there, because a
-//! `--no-gpu` daemon initialises the GPU lazily for them and keeps VRAM (logged finding).
+//! Known bugs masked here (each in ~/work/ba-tear-bugs/mbt-render.md), each only on its exact
+//! signature: `M-REN-5@subsurf`, `M-REN-5@premultiplied-alpha`, `M-REN-5@agx-1lsb` and
+//! `M-REN-5@dither-1lsb`.
+//!
+//! - **M-REN-6** (`render` only) `GpuFree`: a GPU-only request (Workbench/EEVEE preview, frame or
+//!   contact sheet, `session.ping init_gpu`, a CUDA/OPTIX Cycles device) fails with INVALID_STATE
+//!   and the opt-in hint naming BLENDER_AGENT_GPU=1, the scene (bpy probe) and render settings are
+//!   unchanged, and neither daemon has a /dev/nvidia* or /dev/dri device open.
+//!
+//! GPU-free (`render`): Cycles CPU only; everything else is M-REN-6. A render that runs out of GPU
+//! memory answers BLENDER_ERROR with `details.gpu_out_of_memory` (the shared card): that step
+//! gets no verdict.
 
 use crate::harness::daemon::gpu_allowed;
 use crate::harness::{AppTest, Choice, Client, Ctx, Daemon, DaemonOpts};
@@ -92,6 +101,40 @@ const FEATURES: [&str; 8] = [
     "sss_emission",
     "node_mix",
 ];
+/// Requests a GPU-free daemon must refuse (M-REN-6): command and params.
+const GPU_ONLY: [(&str, &str); 9] = [
+    (
+        "render.preview",
+        r#"{"preview_mode": "workbench", "width": 32, "height": 18}"#,
+    ),
+    (
+        "render.preview",
+        r#"{"preview_mode": "eevee_fast", "width": 32, "height": 18}"#,
+    ),
+    (
+        "render.preview",
+        r#"{"preview_mode": "eevee_full", "width": 32, "height": 18}"#,
+    ),
+    ("render.frame", r#"{"engine": "BLENDER_EEVEE"}"#),
+    ("render.frame", r#"{"engine": "BLENDER_WORKBENCH"}"#),
+    (
+        "render.contact_sheet",
+        r#"{"frames": [1, 2], "tile_width": 32, "tile_height": 18, "label_position": "none"}"#,
+    ),
+    ("session.ping", r#"{"init_gpu": true}"#),
+    ("render.configure", r#"{"cycles_device": "OPTIX"}"#),
+    ("render.configure", r#"{"cycles_device": "CUDA"}"#),
+];
+
+/// The first /dev/nvidia* or /dev/dri/* device `pid` has open, if any.
+fn gpu_device_open(pid: u32) -> Option<String> {
+    let fds = std::fs::read_dir(format!("/proc/{pid}/fd")).ok()?;
+    fds.flatten()
+        .filter_map(|e| std::fs::read_link(e.path()).ok())
+        .map(|p| p.display().to_string())
+        .find(|p| p.starts_with("/dev/nvidia") || p.starts_with("/dev/dri/"))
+}
+
 /// The contact sheet's plate colour (ba-imaging DEFAULT_BACKGROUND: the documented "dark
 /// borders").
 const PLATE: [u8; 3] = [12, 12, 14];
@@ -267,6 +310,9 @@ pub enum Op {
     Dither {
         engine: usize,
     },
+    GpuFree {
+        req: usize,
+    },
     Preview {
         mode: usize,
         size: usize,
@@ -332,6 +378,14 @@ fn pick<T>(v: &[T], i: usize) -> Option<&T> {
     } else {
         Some(&v[i % v.len()])
     }
+}
+
+/// [`Failure::mismatch`] for JSON values that may hold Blender's -0.0, which tear refuses in a
+/// frame (see harness::apptest::no_negative_zero).
+fn mismatch(name: impl Into<String>, mut expected: Value, mut observed: Value) -> Failure {
+    crate::harness::apptest::no_negative_zero(&mut expected);
+    crate::harness::apptest::no_negative_zero(&mut observed);
+    Failure::mismatch(name, expected, observed)
 }
 
 /// An 8-bit RGBA image read back from a PNG.
@@ -409,7 +463,7 @@ fn diff(a: &Img, b: &Img, alpha: bool) -> Diff {
 /// `name` fails unless `observed` equals `expected` within `tol` (sizes exactly).
 fn same(name: &str, expected: &Img, observed: &Img, tol: Tol, what: Value) -> Result<(), Failure> {
     if (expected.w, expected.h) != (observed.w, observed.h) {
-        return Err(Failure::mismatch(
+        return Err(mismatch(
             format!("{name}@size"),
             json!([expected.w, expected.h]),
             json!([observed.w, observed.h]),
@@ -429,29 +483,18 @@ fn same(name: &str, expected: &Img, observed: &Img, tol: Tol, what: Value) -> Re
     Ok(())
 }
 
-fn all_black(img: &Img) -> bool {
-    img.px.chunks(4).all(|p| p[..3] == [0, 0, 0])
-}
-
-/// [`same`], except for GPU Cycles a difference where exactly one side is an all-black frame is
-/// the known bug "render-ok-on-gpu-oom" (mbt-render.md #5): when Cycles runs out of GPU memory on
-/// the shared card, render.frame still answers ok with a black frame. The daemon's log says so,
-/// but it is block-buffered and can't be read reliably mid-trial, hence the pixel signature; a
-/// real stale render would still show on the other three engines.
-fn same_or_oom(
-    name: &str,
-    expected: &Img,
-    observed: &Img,
-    tol: Tol,
-    what: Value,
-    engine: Engine,
-) -> Result<(), Failure> {
-    match same(name, expected, observed, tol, what) {
-        Err(_) if engine == Engine::CyclesGpu && all_black(expected) != all_black(observed) => {
-            Err(Failure::known_bug("render-ok-on-gpu-oom"))
-        }
-        r => r,
-    }
+/// True when `ours` is `stock` with its colour premultiplied by alpha (within 1 LSB) and some
+/// pixel is partly transparent: mbt-render.md #7.
+fn premultiplied_of(ours: &Img, stock: &Img) -> bool {
+    (ours.w, ours.h) == (stock.w, stock.h)
+        && stock.px.chunks(4).any(|q| q[3] > 0 && q[3] < 255)
+        && ours.px.chunks(4).zip(stock.px.chunks(4)).all(|(p, q)| {
+            p[3] == q[3]
+                && (0..3).all(|c| {
+                    let pre = (q[c] as f64 * q[3] as f64 / 255.0).round() as i64;
+                    (p[c] as i64 - pre).abs() <= 1
+                })
+        })
 }
 
 /// The documented stats, recomputed from the image on disk.
@@ -511,7 +554,7 @@ fn check_stats(reply: &Value, img: &Img, plant: bool) -> Result<(), Failure> {
     let w = s.get("width").and_then(Value::as_u64);
     let h = s.get("height").and_then(Value::as_u64);
     if w != Some(img.w as u64) || h != Some(img.h as u64) {
-        return Err(Failure::mismatch(
+        return Err(mismatch(
             "M-REN-4@size",
             json!([img.w, img.h]),
             json!([w, h]),
@@ -532,7 +575,7 @@ fn check_stats(reply: &Value, img: &Img, plant: bool) -> Result<(), Failure> {
         || !near(std, ours.std, 1e-4)
         || !near(clipped, ours.clipped_pct, 1e-2)
     {
-        return Err(Failure::mismatch(
+        return Err(mismatch(
             "M-REN-4@values",
             serde_json::to_value(&ours).unwrap_or_default(),
             s.clone(),
@@ -550,7 +593,7 @@ fn check_stats(reply: &Value, img: &Img, plant: bool) -> Result<(), Failure> {
     if let Some(e) = expect
         && blank != Some(e)
     {
-        return Err(Failure::mismatch(
+        return Err(mismatch(
             "M-REN-4@is_blank",
             json!({"is_blank": e, "uniform": uni, "std": ours.std}),
             s.clone(),
@@ -864,19 +907,38 @@ fn mod_props(ty: &str, v: i64) -> Value {
     }
 }
 
-/// render.frame on `c` with `params` to `out`; M-REN-4 on the result.
+/// True for the documented answer to a render that ran out of GPU memory on the shared card:
+/// BLENDER_ERROR with details.gpu_out_of_memory (no verdict on the step).
+fn gpu_oom_error(r: &crate::harness::Reply) -> bool {
+    r.code() == Some(ba_protocol::ErrorCode::BlenderError)
+        && r.error
+            .as_ref()
+            .and_then(|e| e.details.as_ref())
+            .and_then(|d| d.get("gpu_out_of_memory"))
+            .and_then(Value::as_bool)
+            == Some(true)
+}
+
+/// render.frame on `c` with `params` to `out`; M-REN-4 on the result. None when the GPU ran out
+/// of memory ([`gpu_oom_error`]).
 fn frame(
     c: &mut Client,
     mut params: Value,
     out: &Path,
     plant_blank: bool,
-) -> Result<(Value, Img), Failure> {
+) -> Result<Option<(Value, Img)>, Failure> {
     params["out"] = json!(out);
-    let r = c.call("render.frame", params)?.ok()?;
+    let r = c.call("render.frame", params)?;
+    if gpu_oom_error(&r) {
+        return Ok(None);
+    }
+    let r = r.ok()?;
     let img = Img::read(out)?;
     check_stats(&r, &img, plant_blank)?;
-    Ok((r, img))
+    Ok(Some((r, img)))
 }
+
+const NO_VERDICT: &str = "GPU out of memory: no verdict";
 
 /// Selects the Cycles device the engine needs on A (a scene + preference edit like any other).
 fn device(c: &mut Client, m: &mut M, e: Engine) -> Result<(), Failure> {
@@ -942,7 +1004,9 @@ impl Render {
         let prev = m.last_warm.clone();
         m.renders += 1;
         let warm_path = app.a.dir().join(format!("warm-{}.png", m.renders));
-        let (_, warm) = frame(&mut app.ca, params.clone(), &warm_path, plant_blank)?;
+        let Some((_, warm)) = frame(&mut app.ca, params.clone(), &warm_path, plant_blank)? else {
+            return Ok(json!(NO_VERDICT));
+        };
         m.last_warm = Some(warm_path.clone());
         m.colds += 1;
         let blend = app.a.dir().join(format!("cold-{}.blend", m.colds));
@@ -959,18 +1023,19 @@ impl Render {
         }
         m.renders += 1;
         let cold_path = app.a.dir().join(format!("cold-{}.png", m.renders));
-        let (_, cold) = frame(&mut app.cb, params, &cold_path, plant_blank)?;
+        let Some((_, cold)) = frame(&mut app.cb, params, &cold_path, plant_blank)? else {
+            return Ok(json!(NO_VERDICT));
+        };
         let expected = match (plant_stale, prev) {
             (true, Some(p)) => Img::read(&p)?,
             _ => warm,
         };
-        same_or_oom(
+        same(
             "M-REN-1",
             &cold,
             &expected,
             e.tolerance(),
             json!({"engine": e.id(), "frame": fr, "warm": warm_path, "cold": cold_path, "blend": blend}),
-            e,
         )?;
         Ok(json!("cold equal"))
     }
@@ -986,16 +1051,25 @@ impl Render {
         let plant_blank = ctx.bug(BUG_BLANK);
         let extra = if ctx.bug(BUG_STOCK) { 1 } else { 0 };
         let m = &mut ctx.state;
-        device(&mut app.ca, m, e)?;
-        app.ca
-            .call("render.configure", json!({ "engine": e.id() }))?
-            .ok()?;
+        // Switching the engine to CYCLES applies config.cycles_device unless the call names one.
+        let view = settings(&mut app.ca)?["view"][0].clone();
+        let mut p = json!({ "engine": e.id() });
+        if let Some(dev) = e.device() {
+            p["cycles_device"] = json!(dev);
+            m.device = Some(dev.to_string());
+        }
+        app.ca.call("render.configure", p)?.ok()?;
         if dither {
             rna(&mut app.ca, "scene.render.dither_intensity", json!(1.0))?;
         }
         m.renders += 1;
         let ours_path = app.a.dir().join(format!("ours-{}.png", m.renders));
-        let (_, ours) = frame(&mut app.ca, json!({}), &ours_path, plant_blank)?;
+        let Some((_, ours)) = frame(&mut app.ca, json!({}), &ours_path, plant_blank)? else {
+            if dither {
+                rna(&mut app.ca, "scene.render.dither_intensity", json!(0.0))?;
+            }
+            return Ok(json!(NO_VERDICT));
+        };
         m.stocks += 1;
         let blend = app.a.dir().join(format!("stock-{}.blend", m.stocks));
         app.ca
@@ -1011,10 +1085,20 @@ impl Render {
         let stock = Img::read(&stock_path)?;
         let what =
             json!({"engine": e.id(), "ours": ours_path, "stock": stock_path, "blend": blend});
-        let r = same_or_oom("M-REN-5", &stock, &ours, e.tolerance(), what, e);
-        if dither && r.is_err() {
-            // Logged in mbt-render.md: render.frame ignores scene.render.dither_intensity.
-            return Err(Failure::known_bug("M-REN-5@dither"));
+        let r = same("M-REN-5", &stock, &ours, e.tolerance(), what);
+        if r.is_err() && premultiplied_of(&ours, &stock) {
+            return Err(Failure::known_bug("M-REN-5@premultiplied-alpha"));
+        }
+        let one_lsb = r.is_err()
+            && (ours.w, ours.h) == (stock.w, stock.h)
+            && diff(&stock, &ours, true).max <= 1;
+        if one_lsb && dither {
+            // mbt-render.md #9: dither 1.0 rounds differently near clipping.
+            return Err(Failure::known_bug("M-REN-5@dither-1lsb"));
+        }
+        if one_lsb && view == json!("AgX") {
+            // mbt-render.md #8: AgX readback is 1 LSB off on a few pixels.
+            return Err(Failure::known_bug("M-REN-5@agx-1lsb"));
         }
         let subsurf = m
             .objects
@@ -1055,7 +1139,7 @@ impl Render {
         let img = Img::read(&out)?;
         check_stats(&r, &img, ctx.bug(BUG_BLANK))?;
         if (img.w as i64, img.h as i64) != (w, h) {
-            return Err(Failure::mismatch(
+            return Err(mismatch(
                 "M-REN-2@preview-size",
                 json!([w, h]),
                 json!([img.w, img.h]),
@@ -1066,9 +1150,58 @@ impl Render {
         }
         let after = settings(c)?;
         if before != after {
-            return Err(Failure::mismatch("M-REN-2@preview", before, after));
+            return Err(mismatch("M-REN-2@preview", before, after));
         }
         Ok(json!("ok"))
+    }
+
+    /// M-REN-6: a GPU-only request to the GPU-free daemon A fails with INVALID_STATE and the
+    /// opt-in hint, leaves the scene and its render settings as they were, and neither daemon
+    /// has a GPU device open afterwards.
+    fn gpu_free(&self, app: &mut App, ctx: &mut Ctx<M>, req: usize) -> Result<Value, Failure> {
+        let (cmd, params) = GPU_ONLY[req % GPU_ONLY.len()];
+        let mut params: Value = serde_json::from_str(params).unwrap_or_default();
+        ctx.state.renders += 1;
+        if cmd.starts_with("render.") && cmd != "render.configure" {
+            params["out"] = json!(
+                app.a
+                    .dir()
+                    .join(format!("gpufree-{}.png", ctx.state.renders))
+            );
+        }
+        let c = &mut app.ca;
+        let before = (settings(c)?, crate::harness::probe::probe(c)?);
+        let e = c
+            .call(cmd, params.clone())?
+            .expect_err("M-REN-6", ba_protocol::ErrorCode::InvalidState)?;
+        let hint = e.fix_hint.clone().unwrap_or_default();
+        if !hint.contains("BLENDER_AGENT_GPU=1") {
+            return Err(mismatch(
+                format!("M-REN-6@hint@{cmd}"),
+                json!("a hint naming BLENDER_AGENT_GPU=1"),
+                json!(hint),
+            ));
+        }
+        if ctx.bug(BUG_LEAK) {
+            rna(c, "scene.render.resolution_percentage", json!(99))?;
+        }
+        let after = (settings(c)?, crate::harness::probe::probe(c)?);
+        if before != after {
+            return Err(mismatch(
+                format!("M-REN-6@scene@{cmd}"),
+                json!([before.0, before.1]),
+                json!([after.0, after.1]),
+            ));
+        }
+        for d in [&app.a, &app.b] {
+            if let Some(dev) = gpu_device_open(d.pid()) {
+                return Err(Failure::assert(
+                    "M-REN-6@vram",
+                    format!("GPU-free daemon pid {} has {dev} open after {cmd}", d.pid()),
+                ));
+            }
+        }
+        Ok(json!("refused"))
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -1101,7 +1234,7 @@ impl Render {
         }
         let after = settings(c)?;
         if before != after {
-            return Err(Failure::mismatch("M-REN-2@contact_sheet", before, after));
+            return Err(mismatch("M-REN-2@contact_sheet", before, after));
         }
         let sheet = Img::read(&out)?;
         // Layout: cols defaults to ceil(sqrt(n)) and is never more than the frame count.
@@ -1118,7 +1251,7 @@ impl Render {
         let got = json!({"width": sheet.w, "height": sheet.h, "cols": r["cols"], "rows": r["rows"],
                          "frames": r["frames"], "label_position": r["label_position"]});
         if layout != got || r["width"] != json!(ew) || r["height"] != json!(eh) {
-            return Err(Failure::mismatch("M-REN-3@layout", layout, got));
+            return Err(mismatch("M-REN-3@layout", layout, got));
         }
         let cell = |i: i64| {
             (
@@ -1140,7 +1273,7 @@ impl Render {
             for x in 0..ew {
                 let px = sheet.at(x as u32, y as u32);
                 if !covered[(y * ew + x) as usize] && px[..3] != PLATE {
-                    return Err(Failure::mismatch(
+                    return Err(mismatch(
                         "M-REN-3@plate",
                         json!(PLATE),
                         json!({"x": x, "y": y, "pixel": px}),
@@ -1209,19 +1342,7 @@ impl AppTest for Render {
         let a = Daemon::start(&ctx.host, DaemonOpts::direct(&self.name("a")).gpu(self.gpu))?;
         let b = Daemon::start(&ctx.host, DaemonOpts::direct(&self.name("b")).gpu(self.gpu))?;
         let mut ca = a.client()?;
-        let mut cb = b.client()?;
-        if !self.gpu {
-            // render.configure re-applies config.cycles_device on every call while the engine is
-            // CYCLES (mbt-render.md #2); with the OPTIX default a GPU-free daemon would render on
-            // the GPU.
-            for c in [&mut ca, &mut cb] {
-                c.call(
-                    "config.set",
-                    json!({ "key": "cycles_device", "value": "CPU", "persist": false }),
-                )?
-                .ok()?;
-            }
-        }
+        let cb = b.client()?;
         let (w, h) = SIZES[0];
         ca.call("session.reset", json!({ "width": w, "height": h }))?
             .ok()?;
@@ -1265,7 +1386,7 @@ impl AppTest for Render {
         vec![&mut app.a, &mut app.b]
     }
 
-    fn choices(&self, _app: &App, ctx: &Ctx<M>) -> Vec<Choice<Op>> {
+    fn choices(&self, _app: &App, _ctx: &Ctx<M>) -> Vec<Choice<Op>> {
         let ne = self.engines().len() as i64 - 1;
         let eng = || g::int(0, ne);
         let size = || g::int(0, SIZES.len() as i64 - 1);
@@ -1454,12 +1575,21 @@ impl AppTest for Render {
             ),
             Choice::generated("stock", op("Stock", vec![("engine", eng())])).weight(3),
         ];
-        // A known bug that always hits ends its trial, so only one seed in eight offers it.
-        if ctx.seed.is_multiple_of(8) {
-            out.push(Choice::generated(
-                "dither",
-                op("Dither", vec![("engine", eng())]),
-            ));
+        out.push(Choice::generated(
+            "dither",
+            op("Dither", vec![("engine", eng())]),
+        ));
+        if !self.gpu {
+            out.push(
+                Choice::generated(
+                    "gpu_free",
+                    op(
+                        "GpuFree",
+                        vec![("req", g::int(0, GPU_ONLY.len() as i64 - 1))],
+                    ),
+                )
+                .weight(2),
+            );
         }
         if self.gpu {
             out.push(
@@ -1506,6 +1636,7 @@ impl AppTest for Render {
             Op::Cold { engine, frame } => return self.cold(app, ctx, engine, frame),
             Op::Stock { engine } => return self.stock(app, ctx, engine, false),
             Op::Dither { engine } => return self.stock(app, ctx, engine, true),
+            Op::GpuFree { req } => return self.gpu_free(app, ctx, req),
             Op::Preview {
                 mode,
                 size,
@@ -1751,7 +1882,11 @@ impl AppTest for Render {
                     .call("rna.get", json!({ "path": "scene.cycles.device" }))?
                     .ok()?;
                 if dev["value"] != json!(want) {
-                    return Err(Failure::known_bug("render.configure-resets-cycles-device"));
+                    return Err(mismatch(
+                        "render.configure@cycles_device",
+                        json!(want),
+                        dev["value"].clone(),
+                    ));
                 }
             }
             Op::PyEdit { obj: i, what, v } => {
@@ -1807,13 +1942,16 @@ impl AppTest for Render {
                 device(c, m, e)?;
                 m.renders += 1;
                 let out = app.a.dir().join(format!("render-{}.png", m.renders));
-                frame(
+                if frame(
                     c,
                     json!({ "engine": e.id(), "frame": fr }),
                     &out,
                     plant_blank,
-                )?;
-                m.last_warm = Some(out);
+                )?
+                .is_some()
+                {
+                    m.last_warm = Some(out);
+                }
             }
             Op::Override {
                 engine,
@@ -1828,7 +1966,7 @@ impl AppTest for Render {
                 let (w, h) = SIZES[size % SIZES.len()];
                 m.renders += 1;
                 let out = app.a.dir().join(format!("override-{}.png", m.renders));
-                let (r, img) = frame(
+                let rendered = frame(
                     c,
                     json!({ "engine": e.id(), "samples": samples, "width": w, "height": h,
                             "percentage": percentage, "film_transparent": transparent }),
@@ -1837,11 +1975,12 @@ impl AppTest for Render {
                 )?;
                 // Blender's own size: resolution * percentage / 100, integer division.
                 let (ew, eh) = ((w * percentage / 100) as u32, (h * percentage / 100) as u32);
-                if (img.w, img.h) != (ew, eh)
-                    || r["width"] != json!(img.w)
-                    || r["height"] != json!(img.h)
+                if let Some((r, img)) = rendered
+                    && ((img.w, img.h) != (ew, eh)
+                        || r["width"] != json!(img.w)
+                        || r["height"] != json!(img.h))
                 {
-                    return Err(Failure::mismatch(
+                    return Err(mismatch(
                         "M-REN-2@size",
                         json!([ew, eh]),
                         json!([img.w, img.h, r["width"], r["height"]]),
@@ -1852,7 +1991,7 @@ impl AppTest for Render {
                 }
                 let after = settings(c)?;
                 if before != after {
-                    return Err(Failure::mismatch("M-REN-2@frame", before, after));
+                    return Err(mismatch("M-REN-2@frame", before, after));
                 }
             }
             _ => unreachable!("handled above"),
