@@ -851,7 +851,7 @@ fn probe_render(pool: &mut Pool, probe: VramProbe) -> Option<u64> {
         std::process::id(),
         SYNC_SEQ.fetch_add(1, Ordering::Relaxed)
     ));
-    let mut params = json!({"out": out, "background": true});
+    let mut params = json!({"path": out, "background": true});
     if let Some(frame) = probe.frame {
         params["frame"] = json!(frame);
     }

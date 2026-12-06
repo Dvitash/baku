@@ -83,12 +83,12 @@ fn warm_cycles_render_after_settings_change_equals_cold() {
         // Warm up persistent data with the current settings, then change one.
         ok(
             "render.frame",
-            json!({"frame": 1, "out": png(&format!("{label}_before")).to_string_lossy()}),
+            json!({"frame": 1, "path": png(&format!("{label}_before")).to_string_lossy()}),
         );
         change(ok);
         let mut params = warm_params;
         params["frame"] = json!(1);
-        params["out"] = json!(png(&format!("{label}_warm")).to_string_lossy());
+        params["path"] = json!(png(&format!("{label}_warm")).to_string_lossy());
         ok("render.frame", params);
         let blend = dir.join(format!("{label}.blend"));
         ok(
@@ -98,7 +98,7 @@ fn warm_cycles_render_after_settings_change_equals_cold() {
         ok("session.open", json!({"path": blend.to_string_lossy()}));
         ok(
             "render.frame",
-            json!({"frame": 1, "out": png(&format!("{label}_cold")).to_string_lossy()}),
+            json!({"frame": 1, "path": png(&format!("{label}_cold")).to_string_lossy()}),
         );
         let d = max_diff(
             &read_rgba(&png(&format!("{label}_warm"))),
@@ -133,16 +133,16 @@ fn warm_cycles_render_after_settings_change_equals_cold() {
     {
         ok(
             "render.frame",
-            json!({"frame": 1, "out": png("override_before").to_string_lossy()}),
+            json!({"frame": 1, "path": png("override_before").to_string_lossy()}),
         );
         ok(
             "render.frame",
-            json!({"frame": 1, "samples": 2, "out": png("override_warm").to_string_lossy()}),
+            json!({"frame": 1, "samples": 2, "path": png("override_warm").to_string_lossy()}),
         );
         // The restore after the override: the next plain render is back at 4 spp.
         ok(
             "render.frame",
-            json!({"frame": 1, "out": png("override_restored_warm").to_string_lossy()}),
+            json!({"frame": 1, "path": png("override_restored_warm").to_string_lossy()}),
         );
         let blend = dir.join("override.blend");
         ok(
@@ -152,12 +152,12 @@ fn warm_cycles_render_after_settings_change_equals_cold() {
         ok("session.open", json!({"path": blend.to_string_lossy()}));
         ok(
             "render.frame",
-            json!({"frame": 1, "out": png("override_restored_cold").to_string_lossy()}),
+            json!({"frame": 1, "path": png("override_restored_cold").to_string_lossy()}),
         );
         ok("session.open", json!({"path": blend.to_string_lossy()}));
         ok(
             "render.frame",
-            json!({"frame": 1, "samples": 2, "out": png("override_cold").to_string_lossy()}),
+            json!({"frame": 1, "samples": 2, "path": png("override_cold").to_string_lossy()}),
         );
         for (warm, cold) in [
             ("override_warm", "override_cold"),

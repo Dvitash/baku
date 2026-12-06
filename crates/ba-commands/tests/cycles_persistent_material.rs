@@ -274,12 +274,12 @@ fn warm_cycles_render_after_material_change_equals_cold() {
         setup(&mut ok);
         ok(
             "render.frame",
-            json!({"frame": 1, "out": png(&format!("{label}_before")).to_string_lossy()}),
+            json!({"frame": 1, "path": png(&format!("{label}_before")).to_string_lossy()}),
         );
         change(&mut ok);
         ok(
             "render.frame",
-            json!({"frame": 1, "out": png(&format!("{label}_warm")).to_string_lossy()}),
+            json!({"frame": 1, "path": png(&format!("{label}_warm")).to_string_lossy()}),
         );
         let blend = dir.join(format!("{label}.blend"));
         ok(
@@ -289,7 +289,7 @@ fn warm_cycles_render_after_material_change_equals_cold() {
         ok("session.open", json!({"path": blend.to_string_lossy()}));
         ok(
             "render.frame",
-            json!({"frame": 1, "out": png(&format!("{label}_cold")).to_string_lossy()}),
+            json!({"frame": 1, "path": png(&format!("{label}_cold")).to_string_lossy()}),
         );
         let before = read_rgba(&png(&format!("{label}_before")));
         let warm = read_rgba(&png(&format!("{label}_warm")));

@@ -69,7 +69,7 @@ fn gpu_prewarm_results_match_their_result_schema() {
         for thumbnail in [false, true] {
             let preview = checked(
                 "render.preview",
-                json!({"preview_mode": mode, "width": 64, "height": 36, "inline_thumbnail": thumbnail, "out": out}),
+                json!({"preview_mode": mode, "width": 64, "height": 36, "inline_thumbnail": thumbnail, "path": out}),
             );
             assert_eq!(
                 preview["inline_thumbnail"].is_object(),

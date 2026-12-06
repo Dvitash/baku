@@ -103,7 +103,7 @@ fn scene_simplify_renders_like_stock_blender() {
         let blend = dir.join(format!("{name}.blend"));
         ok("session.save", json!({"path": blend}));
         let ours = dir.join(format!("{name}_ba.png"));
-        ok("render.frame", json!({"frame": 1, "out": ours}));
+        ok("render.frame", json!({"frame": 1, "path": ours}));
         stock_render(&stock, &blend, &dir.join(format!("{name}_stock_")));
         (rgb(&ours), rgb(&dir.join(format!("{name}_stock_1.png"))))
     };

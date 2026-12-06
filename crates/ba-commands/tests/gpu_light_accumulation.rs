@@ -132,7 +132,7 @@ fn light_accumulation_materials_lit_on_every_render() {
             .unwrap_or_else(|e| panic!("{cmd} failed: {e:?}"))
     };
     let out = |name: &str| -> PathBuf { root.join(name) };
-    let frame = |path: &Path| json!({"out": path.to_string_lossy()});
+    let frame = |path: &Path| json!({"path": path.to_string_lossy()});
 
     // Reference: one shared material, so no parallel prep.
     eng.python_exec(&scene(false)).expect("shared scene");
@@ -161,7 +161,7 @@ fn light_accumulation_materials_lit_on_every_render() {
         run(
             "render.preview",
             json!({"preview_mode": "eevee_full", "width": W, "height": H, "samples": 4,
-                   "out": pv.to_string_lossy()}),
+                   "path": pv.to_string_lossy()}),
         );
         for (what, path) in [
             ("bpy.ops.render.render", &ops),

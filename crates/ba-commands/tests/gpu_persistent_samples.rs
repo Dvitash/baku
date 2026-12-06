@@ -81,7 +81,7 @@ fn gpu_warm_render_after_samples_change_equals_cold() {
         let mut p = frame_params;
         p["engine"] = json!(engine);
         p["frame"] = json!(1);
-        p["out"] = json!(png(&format!("{label}_cold")));
+        p["path"] = json!(png(&format!("{label}_cold")));
         ok("render.frame", p);
         let a = read_rgba(Path::new(&png(&format!("{label}_warm"))));
         let b = read_rgba(Path::new(&png(&format!("{label}_cold"))));
@@ -101,7 +101,7 @@ fn gpu_warm_render_after_samples_change_equals_cold() {
             let mut p = extra;
             p["engine"] = json!(engine);
             p["frame"] = json!(1);
-            p["out"] = json!(out);
+            p["path"] = json!(out);
             ok("render.frame", p);
         };
         // render.configure samples change.
@@ -129,7 +129,7 @@ fn gpu_warm_render_after_samples_change_equals_cold() {
     // Workbench anti-aliasing samples.
     ok(
         "render.frame",
-        json!({"engine": "BLENDER_WORKBENCH", "frame": 1, "out": png("wb_aa_before")}),
+        json!({"engine": "BLENDER_WORKBENCH", "frame": 1, "path": png("wb_aa_before")}),
     );
     ok(
         "rna.set",
@@ -137,7 +137,7 @@ fn gpu_warm_render_after_samples_change_equals_cold() {
     );
     ok(
         "render.frame",
-        json!({"engine": "BLENDER_WORKBENCH", "frame": 1, "out": png("wb_aa_warm")}),
+        json!({"engine": "BLENDER_WORKBENCH", "frame": 1, "path": png("wb_aa_warm")}),
     );
     compare_cold(&mut ok, "wb_aa", "BLENDER_WORKBENCH", json!({}));
 
@@ -145,20 +145,20 @@ fn gpu_warm_render_after_samples_change_equals_cold() {
     ok("render.configure", json!({"samples": 4}));
     ok(
         "render.frame",
-        json!({"engine": "CYCLES", "frame": 1, "out": png("mix_before")}),
+        json!({"engine": "CYCLES", "frame": 1, "path": png("mix_before")}),
     );
     ok(
         "render.frame",
-        json!({"engine": "BLENDER_EEVEE", "frame": 1, "out": png("mix_eevee")}),
+        json!({"engine": "BLENDER_EEVEE", "frame": 1, "path": png("mix_eevee")}),
     );
     ok("render.configure", json!({"samples": 1}));
     ok(
         "render.frame",
-        json!({"engine": "BLENDER_EEVEE", "frame": 1, "out": png("mix_eevee2")}),
+        json!({"engine": "BLENDER_EEVEE", "frame": 1, "path": png("mix_eevee2")}),
     );
     ok(
         "render.frame",
-        json!({"engine": "CYCLES", "frame": 1, "out": png("mix_warm")}),
+        json!({"engine": "CYCLES", "frame": 1, "path": png("mix_warm")}),
     );
     compare_cold(&mut ok, "mix", "CYCLES", json!({}));
 

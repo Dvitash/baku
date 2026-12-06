@@ -141,7 +141,7 @@ fn cold_renders_wait_for_eevee_shaders() {
     let out = |name: &str| -> PathBuf { root.join(name) };
     let preview = |frame: i32, path: &Path| {
         json!({"frame": frame, "preview_mode": "eevee_full", "width": w, "height": h,
-               "samples": 4, "out": path.to_string_lossy()})
+               "samples": 4, "path": path.to_string_lossy()})
     };
 
     // 1. First render of the daemon: a contact sheet, warmup off.
@@ -149,7 +149,7 @@ fn cold_renders_wait_for_eevee_shaders() {
         "render.contact_sheet",
         json!({"frames": [1, 2, 3, 4], "cols": 4, "tile_width": w, "tile_height": h,
                "border": b, "samples": 4, "preview_mode": "eevee_full", "warmup": false,
-               "label_position": "none", "out": out("sheet.png").to_string_lossy()}),
+               "label_position": "none", "path": out("sheet.png").to_string_lossy()}),
     );
     assert_eq!(sheet["first_render_in_session"], true);
     let sheet_img = rgb(&out("sheet.png"));
@@ -173,7 +173,7 @@ fn cold_renders_wait_for_eevee_shaders() {
     eng.python_exec(&restyle(1)).expect("restyle 1");
     let frame_params = |frame: i32, path: &Path| {
         json!({"frame": frame, "width": w, "height": h, "percentage": 100, "samples": 4,
-               "out": path.to_string_lossy()})
+               "path": path.to_string_lossy()})
     };
     run("render.frame", frame_params(2, &out("f_cold.png")));
     run("render.frame", frame_params(2, &out("f_warm.png")));

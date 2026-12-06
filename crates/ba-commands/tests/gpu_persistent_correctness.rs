@@ -164,7 +164,7 @@ impl Harness {
                 "width": w,
                 "height": h,
                 "samples": 4,
-                "out": path.to_string_lossy(),
+                "path": path.to_string_lossy(),
             }),
         );
         path

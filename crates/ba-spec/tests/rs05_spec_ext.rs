@@ -310,12 +310,7 @@ fn rs05_render_preview_semantics() {
     let thumb = param_property(preview, "inline_thumbnail");
     assert_eq!(thumb.get("type"), Some(&serde_json::json!("boolean")));
     let result_props = preview.result_schema.get("properties").unwrap();
-    for required in [
-        "thumbnail_base64",
-        "thumbnail_width",
-        "thumbnail_height",
-        "preview_mode",
-    ] {
+    for required in ["inline_thumbnail", "preview_mode"] {
         assert!(
             result_props.get(required).is_some(),
             "preview result missing '{required}'"
@@ -333,7 +328,7 @@ fn rs05_render_preview_semantics() {
     assert_eq!(Some(&serde_json::json!(sheet_modes)), mode.get("enum"));
     assert!(
         sheet.result_schema["properties"]
-            .get("thumbnail_base64")
+            .get("inline_thumbnail")
             .is_some()
     );
     // Variant grids: per-tile labels, marker-named labels and a title header.

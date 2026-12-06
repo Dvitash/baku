@@ -21,7 +21,7 @@ ba scene.object_inspect --name Hero --frame 24
 # Shots: camera-bound markers define them; one preview tile per shot.
 ba marker.add --name sh010 --frame 1 --camera CamA
 ba marker.shots
-ba render.contact_sheet --shots --out /tmp/shots.png
+ba render.contact_sheet --shots --path /tmp/shots.png
 
 # Spatial questions without rendering.
 ba camera.project --objects '["Hero"]' --frame_start 1 --frame_end 48   # in frame? cropped?
@@ -174,8 +174,8 @@ inspect -> snapshot (if risky) -> act -> preview / contact sheet -> inspect + va
 5. **Inspect and validate again.** `scene.inspect` or `scene.object_inspect` for
    structure, `snapshot.diff` for a precise change list, `scene.validate` before
    calling a milestone done. Read `is_blank`, `mean_luma` and `clipped_pct` rather
-   than assuming a render worked (`render.sequence` reports them per frame in
-   `frame_stats`). Also read every render result's `warnings`: they carry the warnings
+   than assuming a render worked (`render.sequence` reports them per frame, with the
+   file path, in `frames`). Also read every render result's `warnings`: they carry the warnings
    and errors Blender printed (EEVEE shadow buffer full, too many lights). ba doesn't
    judge image content: whether a dark, bright or changed frame is intended is your
    call, so compare the numbers or look at the image.
@@ -231,7 +231,7 @@ question:
 **Shots and per-shot sheets.** Camera-bound timeline markers are a sequence's shot list.
 `marker.add` / `marker.move` (to a frame or by an offset) / `marker.remove` /
 `marker.bind_camera` edit them, `marker.list` lists every marker and `marker.shots` returns
-the shots (marker, start, end, camera) exactly as Blender switches the render camera: only
+the shots (marker, frame_start, frame_end, frame_count, camera) exactly as Blender switches the render camera: only
 markers with a camera that is not hidden for render count; at a frame the latest marker at or
 before it wins, the first in `scene.timeline_markers` order when several share a frame (the
 others are listed as skipped); the first shot starts at `frame_start` even when its marker
@@ -386,7 +386,7 @@ interactive look-dev:
   - `render.sequence {"workers": N}` (default: the pool size, 1 without a pool) grows the
     pool if needed. It saves the session's state, has each worker open it, and gives each
     worker a contiguous slice of the frames. It then merges the results in frame order:
-    the same frame files, `frame_stats` and optional MP4 as a single-daemon render. The frames are pixel-identical
+    the same `frames` (files and stats) and optional MP4 as a single-daemon render. The frames are pixel-identical
     (tested with Cycles CPU, EEVEE and Workbench). Progress sums the workers' frames, and
     `job.cancel` cancels every slice.
   - `pool.prewarm` warms this daemon and every worker (`workers: N` grows the pool first).

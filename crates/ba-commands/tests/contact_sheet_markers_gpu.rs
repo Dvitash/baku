@@ -71,7 +71,7 @@ fn contact_sheet_tiles_follow_camera_markers_and_label_from_markers() {
             "frames": [1, 2, 3], "cols": 3, "tile_width": 160, "tile_height": 90,
             "border": 2, "preview_mode": "workbench", "samples": 1,
             "labels_from_markers": true, "title": "Camera markers",
-            "out": out.to_string_lossy()
+            "path": out.to_string_lossy()
         }),
     )
     .expect("render.contact_sheet failed");
@@ -110,7 +110,7 @@ fn contact_sheet_tiles_follow_camera_markers_and_label_from_markers() {
             "frames": [1, 2], "cols": 2, "tile_width": 160, "tile_height": 90,
             "border": 2, "preview_mode": "workbench", "samples": 1,
             "labels": ["a", "b"], "label_scale": 2, "label_position": "above",
-            "out": above_out.to_string_lossy()
+            "path": above_out.to_string_lossy()
         }),
     )
     .expect("label_position above failed");
@@ -139,7 +139,7 @@ fn contact_sheet_tiles_follow_camera_markers_and_label_from_markers() {
             "count": 3, "tile_width": 160, "tile_height": 90, "preview_mode": "workbench",
             "labels": ["18mm wide", "35mm f/2.8 h=0.9m 30°", ""],
             "labels_from_markers": true,
-            "out": out_dir.join("explicit.png").to_string_lossy()
+            "path": out_dir.join("explicit.png").to_string_lossy()
         }),
     )
     .expect("explicit labels failed");

@@ -100,7 +100,7 @@ fn contact_sheet_renders_like_render_frame_and_results_carry_plain_stats() {
     let sheet = ok(
         "render.contact_sheet",
         json!({"frames": [1, 2], "cols": 2, "tile_width": W, "tile_height": H, "border": BORDER,
-               "label_position": "none", "inline_thumbnail": true, "out": sheet_path}),
+               "label_position": "none", "inline_thumbnail": true, "path": sheet_path}),
     );
     // Every field it returns is documented.
     let errors = ba_spec::validate_params(
@@ -112,7 +112,7 @@ fn contact_sheet_renders_like_render_frame_and_results_carry_plain_stats() {
         "result does not match its schema: {errors:?}\n{sheet}"
     );
     assert!(
-        sheet["thumbnail_base64"]
+        sheet["inline_thumbnail"]["base64"]
             .as_str()
             .is_some_and(|b| !b.is_empty()),
         "{sheet}"
@@ -124,7 +124,7 @@ fn contact_sheet_renders_like_render_frame_and_results_carry_plain_stats() {
         let path = dir.join(format!("frame_{frame}.png"));
         let single = ok(
             "render.frame",
-            json!({"frame": frame, "width": W, "height": H, "out": path}),
+            json!({"frame": frame, "width": W, "height": H, "path": path}),
         );
         no_warnings(&single);
         let x0 = BORDER + i as u32 * (W + BORDER);
@@ -145,7 +145,7 @@ fn contact_sheet_renders_like_render_frame_and_results_carry_plain_stats() {
     let raw_path = dir.join("frame_1_raw.png");
     let raw = ok(
         "render.frame",
-        json!({"frame": 1, "width": W, "height": H, "out": raw_path}),
+        json!({"frame": 1, "width": W, "height": H, "path": raw_path}),
     );
     assert_ne!(
         rgb(&raw_path).as_raw(),
@@ -161,24 +161,24 @@ fn contact_sheet_renders_like_render_frame_and_results_carry_plain_stats() {
     );
     no_warnings(&seq);
     assert!(seq.get("suspect_frames").is_none(), "{seq}");
-    let stats = seq["frame_stats"].as_array().expect("frame_stats");
+    let stats = seq["frames"].as_array().expect("frames");
     assert_eq!(stats.len(), 3, "{seq}");
     for s in stats {
-        for key in ["frame", "mean_luma", "clipped_pct", "is_blank"] {
+        for key in ["frame", "path", "mean_luma", "clipped_pct", "is_blank"] {
             assert!(s.get(key).is_some(), "{key} missing in {s}");
         }
     }
     let luma = |i: usize| stats[i]["mean_luma"].as_f64().unwrap();
     assert!(luma(1) < 0.85 * luma(0), "frame 2 is not darker: {seq}");
 
-    // frame_step is an alias of step.
+    // Every frame_step-th frame.
     let stepped = ok(
         "render.sequence",
         json!({"frame_start": 1, "frame_end": 3, "frame_step": 2, "out_dir": dir.join("seq2")}),
     );
-    let frames: Vec<i64> = stepped["frame_stats"]
+    let frames: Vec<i64> = stepped["frames"]
         .as_array()
-        .expect("frame_stats")
+        .expect("frames")
         .iter()
         .map(|s| s["frame"].as_i64().unwrap())
         .collect();

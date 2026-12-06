@@ -122,7 +122,7 @@ fn render_frame_matches_stock_blender() {
         let ours = dir.join(format!("ours_{label}.png"));
         ok(
             "render.frame",
-            json!({"frame": 1, "out": ours.to_string_lossy()}),
+            json!({"frame": 1, "path": ours.to_string_lossy()}),
         );
         let blend = dir.join(format!("scene_{label}.blend"));
         ok(

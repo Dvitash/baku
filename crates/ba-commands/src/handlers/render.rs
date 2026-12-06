@@ -237,19 +237,9 @@ fn get_bool(params: &Value, key: &str) -> Result<Option<bool>, CommandError> {
     }
 }
 
-/// Read output file path from `out` (canonical) or `path` (alias for consistency with session.open/save).
+/// Read the output file path ('path', like session.save and the result's path).
 fn get_out_param(params: &Value) -> Result<Option<&str>, CommandError> {
-    let out = get_str(params, "out")?;
-    let path = get_str(params, "path")?;
-    match (out, path) {
-        (Some(a), Some(b)) if a != b => Err(invalid(
-            format!("Conflicting 'out' ('{a}') and 'path' ('{b}') parameters"),
-            "Pass either 'out' (preferred for render outputs) or its alias 'path', not different values.",
-        )),
-        (Some(a), _) => Ok(Some(a)),
-        (None, Some(b)) => Ok(Some(b)),
-        (None, None) => Ok(None),
-    }
+    get_str(params, "path")
 }
 
 fn get_str<'a>(params: &'a Value, key: &str) -> Result<Option<&'a str>, CommandError> {
@@ -2198,9 +2188,6 @@ pub fn handle_preview(ctx: &mut CommandContext<'_>, params: &Value) -> Result<Va
         "camera": get_str(params, "camera")?,
         "stats": stats,
         "inline_thumbnail": inline_thumbnail,
-        "thumbnail_base64": inline_thumbnail.get("base64").cloned().unwrap_or(Value::Null),
-        "thumbnail_width": inline_thumbnail.get("width").cloned().unwrap_or(Value::Null),
-        "thumbnail_height": inline_thumbnail.get("height").cloned().unwrap_or(Value::Null),
     }))
 }
 
@@ -2368,9 +2355,6 @@ pub fn handle_frame(ctx: &mut CommandContext<'_>, params: &Value) -> Result<Valu
         "camera": get_str(params, "camera")?,
         "stats": stats,
         "inline_thumbnail": thumbnail,
-        "thumbnail_base64": thumbnail.get("base64").cloned().unwrap_or(Value::Null),
-        "thumbnail_width": thumbnail.get("width").cloned().unwrap_or(Value::Null),
-        "thumbnail_height": thumbnail.get("height").cloned().unwrap_or(Value::Null),
         "warnings": warnings,
     }))
 }
@@ -2712,7 +2696,7 @@ pub fn handle_contact_sheet(
     };
     let compose_ms = ms_since(compose_start);
     let stats = image_stats_json(&out)?;
-    let (thumbnail_base64, thumbnail_width, thumbnail_height) = if inline_thumbnail {
+    let thumbnail = if inline_thumbnail {
         let thumb_err = |e: String| {
             CommandError::new(
                 ErrorCode::InternalError,
@@ -2722,13 +2706,14 @@ pub fn handle_contact_sheet(
         let thumb = ba_imaging::make_thumbnail_rgb8(&out, ctx.config.inline_thumbnail_max_dim)
             .map_err(thumb_err)?;
         let png = ba_imaging::encode_png_rgb8(&thumb).map_err(thumb_err)?;
-        (
-            json!(base64_encode(&png)),
-            json!(thumb.width()),
-            json!(thumb.height()),
+        thumbnail_object(
+            &png,
+            thumb.width(),
+            thumb.height(),
+            ctx.config.inline_thumbnail_max_dim,
         )
     } else {
-        (Value::Null, Value::Null, Value::Null)
+        Value::Null
     };
 
     let requested = frames.len() as f64;
@@ -2794,9 +2779,7 @@ pub fn handle_contact_sheet(
         "preview_mode": mode,
         "stats": stats,
         "requested_frames": requested,
-        "thumbnail_base64": thumbnail_base64,
-        "thumbnail_width": thumbnail_width,
-        "thumbnail_height": thumbnail_height,
+        "inline_thumbnail": thumbnail,
     });
     if let (Some(plan), Some(sr)) = (&shot_plan, &shot_render) {
         result["shots"] = shot_report(plan, sr);
@@ -3295,9 +3278,9 @@ fn render_chunks(
                 &pattern,
             )?;
             chunks.push(json!({
-                "start": chunk_start,
-                "end": chunk_end,
-                "frames": res.frames_rendered,
+                "frame_start": chunk_start,
+                "frame_end": chunk_end,
+                "frame_count": res.frames_rendered,
                 "ms": ms_since(t0),
                 "first_frame_ms": intervals.first().map(|v| round2(*v)),
             }));
@@ -3543,16 +3526,15 @@ pub fn handle_sequence(
         .with_details(json!({"missing": missing, "out_dir": out_dir.to_string_lossy()})));
     }
 
-    let mut frame_stats = Vec::with_capacity(frames.len());
+    let mut frame_rows = Vec::with_capacity(frames.len());
     for (frame, path) in frames.iter().zip(&frame_files) {
+        let mut row = json!({"frame": frame, "path": path});
         if let Ok(s) = ba_imaging::compute_image_stats(Path::new(path)) {
-            frame_stats.push(json!({
-                "frame": frame,
-                "mean_luma": s.mean_luma,
-                "clipped_pct": s.clipped_pct,
-                "is_blank": s.is_blank,
-            }));
+            row["mean_luma"] = json!(s.mean_luma);
+            row["clipped_pct"] = json!(s.clipped_pct);
+            row["is_blank"] = json!(s.is_blank);
         }
+        frame_rows.push(row);
     }
 
     let video_path = match get_str(params, "encode_mp4")? {
@@ -3584,7 +3566,7 @@ pub fn handle_sequence(
         "out_dir": out_dir.to_string_lossy(),
         "frames_rendered": total_frames,
         "frame_count": frames.len(),
-        "frame_files": frame_files,
+        "frames": frame_rows,
         "chunks": chunks,
         "chunk_size": chunk_size,
         "workers": parallel.as_ref().map_or(1, |p| p.workers),
@@ -3599,7 +3581,6 @@ pub fn handle_sequence(
         "first_render_in_session": first_render_in_session,
         "total_ms": ms_since(started),
         "video_path": video_path,
-        "frame_stats": frame_stats,
         "warnings": warnings,
     }))
 }
@@ -3748,23 +3729,6 @@ mod tests {
         assert!(find_anim_file(&dir, "tile_", 99).is_none());
 
         let _ = std::fs::remove_dir_all(&dir);
-    }
-
-    #[test]
-    fn out_and_path_alias_resolution() {
-        assert_eq!(
-            get_out_param(&json!({"out": "/tmp/a.png"})).unwrap(),
-            Some("/tmp/a.png")
-        );
-        assert_eq!(
-            get_out_param(&json!({"path": "/tmp/b.png"})).unwrap(),
-            Some("/tmp/b.png")
-        );
-        assert_eq!(
-            get_out_param(&json!({"out": "/tmp/a.png", "path": "/tmp/a.png"})).unwrap(),
-            Some("/tmp/a.png")
-        );
-        assert!(get_out_param(&json!({"out": "/tmp/a.png", "path": "/tmp/b.png"})).is_err());
     }
 
     #[test]

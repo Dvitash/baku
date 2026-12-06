@@ -72,7 +72,7 @@ fn rs11_gpu_render_suite() {
         &mut ctx,
         &json!({
             "preview_mode": "workbench", "frame": 15, "width": 320, "height": 180,
-            "samples": 1, "out": p("preview_workbench.png"), "inline_thumbnail": true
+            "samples": 1, "path": p("preview_workbench.png"), "inline_thumbnail": true
         }),
     )
     .expect("workbench preview failed");
@@ -94,7 +94,7 @@ fn rs11_gpu_render_suite() {
         &mut ctx,
         &json!({
             "preview_mode": "eevee_fast", "frame": 15, "width": 320, "height": 180,
-            "samples": 4, "out": p("preview_eevee_fast.png")
+            "samples": 4, "path": p("preview_eevee_fast.png")
         }),
     )
     .expect("eevee_fast preview failed");
@@ -107,7 +107,7 @@ fn rs11_gpu_render_suite() {
         &mut ctx,
         &json!({
             "preview_mode": "eevee_full", "frame": 15, "width": 320, "height": 180,
-            "samples": 4, "out": p("preview_eevee_full.png")
+            "samples": 4, "path": p("preview_eevee_full.png")
         }),
     )
     .expect("eevee_full preview failed");
@@ -130,7 +130,7 @@ fn rs11_gpu_render_suite() {
         &mut ctx,
         &json!({
             "frame": 15, "width": 160, "height": 90, "percentage": 100, "samples": 2,
-            "engine": "BLENDER_EEVEE", "simplify_subdiv": 0, "out": p("frame.png")
+            "engine": "BLENDER_EEVEE", "simplify_subdiv": 0, "path": p("frame.png")
         }),
     )
     .expect("render.frame PNG failed");
@@ -143,7 +143,7 @@ fn rs11_gpu_render_suite() {
         &json!({
             "frame": 15, "width": 160, "height": 90, "samples": 2,
             "engine": "BLENDER_EEVEE", "simplify_subdiv": 0,
-            "file_format": "JPEG", "out": p("frame_jpeg"), "inline_thumbnail": true
+            "file_format": "JPEG", "path": p("frame_jpeg"), "inline_thumbnail": true
         }),
     )
     .expect("render.frame JPEG failed");
@@ -162,7 +162,7 @@ fn rs11_gpu_render_suite() {
         &json!({
             "count": 6, "frame_start": 1, "frame_end": 11,
             "tile_width": 320, "tile_height": 180, "samples": 2,
-            "preview_mode": "eevee_fast", "out": p("sheet.png")
+            "preview_mode": "eevee_fast", "path": p("sheet.png")
         }),
     )
     .expect("render.contact_sheet failed");
@@ -180,7 +180,7 @@ fn rs11_gpu_render_suite() {
         &mut ctx,
         &json!({
             "frames": [1, 2, 4], "tile_width": 160, "tile_height": 90, "samples": 1,
-            "preview_mode": "workbench", "out": p("sheet_gcd.png")
+            "preview_mode": "workbench", "path": p("sheet_gcd.png")
         }),
     )
     .expect("gcd contact sheet failed");
@@ -199,8 +199,8 @@ fn rs11_gpu_render_suite() {
     .expect("render.sequence failed");
     assert_eq!(seq["frames_rendered"], 4);
     assert_eq!(seq["chunks"].as_array().unwrap().len(), 1);
-    assert_eq!(seq["chunks"][0]["start"], 1);
-    assert_eq!(seq["chunks"][0]["end"], 7);
+    assert_eq!(seq["chunks"][0]["frame_start"], 1);
+    assert_eq!(seq["chunks"][0]["frame_end"], 7);
 
     let have_ffmpeg = std::process::Command::new("ffmpeg")
         .arg("-version")
@@ -246,7 +246,7 @@ fn rs11_gpu_render_suite() {
         &mut ctx,
         &json!({
             "frame": 15, "width": 160, "height": 90, "percentage": 100, "samples": 2,
-            "engine": "CYCLES", "out": p("cycles_optix.png")
+            "engine": "CYCLES", "path": p("cycles_optix.png")
         }),
     )
     .expect("Cycles OptiX frame failed");

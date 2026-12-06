@@ -3197,12 +3197,12 @@ Also accepts the [job options](#job-options) to run as a background job.
 | `frame_start` | integer | — |
 | `shots` | array<object> | Shots in frame order; empty when no marker has a renderable camera. |
 | `shots[].camera` | string | Object Blender renders these frames from. |
-| `shots[].end` | integer | Last frame of the shot inside the range. |
-| `shots[].frames` | integer | — |
+| `shots[].frame_count` | integer | — |
+| `shots[].frame_end` | integer | Last frame of the shot inside the range. |
+| `shots[].frame_start` | integer | First frame of the shot inside the range. |
 | `shots[].index` | integer | That marker's index in scene.timeline_markers. |
 | `shots[].marker_frame` | integer | That marker's frame (may lie before frame_start). |
 | `shots[].name` | string | Name of the marker that starts the shot. |
-| `shots[].start` | integer | First frame of the shot inside the range. |
 | `skipped` | array<object> | Markers that start no shot, with the reason. |
 | `skipped[].camera` | null | string | — |
 | `skipped[].frame` | integer | — |
@@ -5483,13 +5483,12 @@ Render sampled frames, or one tile per shot with shots:true, into one labelled g
 | `frame_end` | integer | no | Sampling range end, or the range shots are resolved over (defaults to scene.frame_end). |
 | `frame_start` | integer | no | Sampling range start, or the range shots are resolved over (defaults to scene.frame_start). |
 | `frames` | array<integer> (items >= 1, items <= 256) | no | Explicit frame numbers to render, in grid order. Ignored when count is supplied. |
-| `inline_thumbnail` | boolean | no | Embed a base64 PNG thumbnail (longest side config.inline_thumbnail_max_dim) in thumbnail_base64 so MCP clients can show it inline without reading the file.; default: false |
+| `inline_thumbnail` | boolean | no | Embed a base64 PNG thumbnail (longest side config.inline_thumbnail_max_dim) in the result's inline_thumbnail so MCP clients can show it inline without reading the file.; default: false |
 | `label_position` | enum("over" | "above" | "none") | no | Where tile labels go: "over" on a dark strip over the top of each tile, "above" in a band above each tile so the render stays fully visible, "none" not drawn ('labels' is still reported).; default: "over" |
 | `label_scale` | integer (min 0, max 16) | no | Pixel-font scale; 0 auto-sizes from tile dimensions. Custom labels shrink (down to half) and then clip with '..' to fit the tile width. |
 | `labels` | array<string (len <= 200)> (items >= 1, items <= 512) | no | One label per rendered frame, in the order of 'frames' (or the frames sampled by 'count'), drawn instead of the frame number; an empty string keeps the number. A length mismatch is a VALIDATION_ERROR. The pixel font covers A-Z, a-z, 0-9 and common punctuation. |
 | `labels_from_markers` | boolean | no | When true and 'labels' is not given, label each tile with the name of the timeline marker at or before its frame (frame number before the first marker or for unnamed markers).; default: false |
-| `out` | string (len >= 1) | no | Output PNG path (defaults to a temp path in the session shm dir). |
-| `path` | string (len >= 1) | no | Alias for 'out' (matches session.open/session.save naming). |
+| `path` | string (len >= 1) | no | Output PNG path (defaults to a temp path in the session shm dir). |
 | `per_shot` | integer (min 1, max 64) | no | With shots: frames per shot, at the centres of equal parts of the shot (1 = the middle frame); one row per shot when > 1.; default: 1 |
 | `preview_mode` | enum("scene" | "workbench" | "eevee_fast" | "eevee_full") | no | scene = the scene's engine and render settings, compositor included (matches render.frame of the frame at the tile size). workbench / eevee_fast / eevee_full = the fast preview strategies described in render.preview. Defaults to eevee_fast when shots is true.; default: "scene" |
 | `samples` | integer (min 1, max 256) | no | Render samples per tile; ignored by workbench. Default: the scene's own samples in preview_mode scene, 4 in the preview modes. |
@@ -5536,6 +5535,14 @@ Also accepts the [job options](#job-options) to run as a background job.
 | `gpu_slot.warnings` | array<object> | VRAM_UNKNOWN once per daemon when gpu_min_free_mib is set but VRAM cannot be measured. |
 | `gpu_wait_ms` | number | Present when the call took a machine-wide GPU slot (GPU sessions, config.gpu_slots > 0): milliseconds it queued for the slot and for free VRAM before rendering. |
 | `height` | integer | — |
+| `inline_thumbnail` | null | object | The thumbnail when inline_thumbnail=true, else null. |
+| `inline_thumbnail.base64` | string | — |
+| `inline_thumbnail.bytes` | integer | Size of the PNG before base64 encoding. |
+| `inline_thumbnail.encoding` | enum("base64") | — |
+| `inline_thumbnail.height` | integer | — |
+| `inline_thumbnail.max_dim` | integer | Longest-side cap that was applied. |
+| `inline_thumbnail.mime` | enum("image/png") | — |
+| `inline_thumbnail.width` | integer | — |
 | `label_position` | enum("over" | "above" | "none") | Resolved label placement. |
 | `label_scale` | integer | Pixel-font scale used (auto-sized when label_scale was 0). |
 | `labels` | array<string> | Label drawn on each tile, in grid order (custom text or the F001-style frame label). |
@@ -5547,14 +5554,14 @@ Also accepts the [job options](#job-options) to run as a background job.
 | `rows` | integer | — |
 | `shots` | array<object> | With shots: each shot (as marker.shots reports it) with the frames of its tiles taken from the cache and rendered by this call. |
 | `shots[].camera` | string | Object Blender renders these frames from. |
-| `shots[].end` | integer | Last frame of the shot inside the range. |
-| `shots[].frames` | integer | — |
+| `shots[].frame_count` | integer | — |
+| `shots[].frame_end` | integer | Last frame of the shot inside the range. |
+| `shots[].frame_start` | integer | First frame of the shot inside the range. |
 | `shots[].index` | integer | That marker's index in scene.timeline_markers. |
 | `shots[].marker_frame` | integer | That marker's frame (may lie before frame_start). |
 | `shots[].name` | string | Name of the marker that starts the shot. |
 | `shots[].rendered_frames` | array<integer> | Tile frames rendered by this call. |
 | `shots[].reused_frames` | array<integer> | Tile frames taken from the session cache. |
-| `shots[].start` | integer | First frame of the shot inside the range. |
 | `stats` | object | Pixel luminance statistics computed in pure Rust from the written image. |
 | `stats.clipped_pct` | number | Percentage of pixels at or above full white. |
 | `stats.height` | integer | — |
@@ -5565,16 +5572,13 @@ Also accepts the [job options](#job-options) to run as a background job.
 | `stats.std_luma` | number | Luminance standard deviation. |
 | `stats.width` | integer | — |
 | `steady_frame_ms` | null | number | Mean wall time of the tiles after the first; null with a single tile. |
-| `thumbnail_base64` | null | string | Base64 PNG thumbnail when inline_thumbnail=true, else null. |
-| `thumbnail_height` | integer | null | — |
-| `thumbnail_width` | integer | null | — |
 | `tile_height` | integer | Tile height in pixels. |
 | `tile_width` | integer | Tile width in pixels. |
 | `title` | null | string | Header title, or null. |
 | `total_ms` | number | — |
 | `warmup_ms` | null | number | first_frame_ms - steady_frame_ms (>= 0): the one-off warm-up the first tile paid, mostly shader compilation on a cold daemon. An estimate, not a direct compile-time measurement. |
 | `warmup_render_ms` | null | number | Wall time of the throwaway warm-up frame when warmup=true, else null. |
-| `warnings` | array<string> | Warnings and errors Blender printed during the render (e.g. EEVEE 'Shadow buffer full', 'Too many lights'), plus notes about the request itself (e.g. stats not decoded for a file format, fewer pool workers than requested). No judgement of image content: read stats / frame_stats for that. GPU allocation failures (e.g. 'Could not allocate shadow atlas. Most likely out of GPU memory.') instead fail the call with BLENDER_ERROR, details.gpu_out_of_memory=true, details.gpu_messages and the would-be result in details.result. |
+| `warnings` | array<string> | Warnings and errors Blender printed during the render (e.g. EEVEE 'Shadow buffer full', 'Too many lights'), plus notes about the request itself (e.g. stats not decoded for a file format, fewer pool workers than requested). No judgement of image content: read stats (render.sequence: each frames row) for that. GPU allocation failures (e.g. 'Could not allocate shadow atlas. Most likely out of GPU memory.') instead fail the call with BLENDER_ERROR, details.gpu_out_of_memory=true, details.gpu_messages and the would-be result in details.result. |
 | `width` | integer | — |
 
 #### Examples
@@ -5681,9 +5685,8 @@ Render one frame with the scene's render settings, or per-call overrides, to a f
 | `film_transparent` | boolean | no | Optional transparent-film override. |
 | `frame` | integer | no | Frame to render (defaults to scene.frame_current). |
 | `height` | integer (min 4, max 65536) | no | Optional height override in pixels. |
-| `inline_thumbnail` | boolean | no | Embed a base64 PNG thumbnail (longest side config.inline_thumbnail_max_dim) in thumbnail_base64 so MCP clients can show it inline without reading the file.; default: false |
-| `out` | string (len >= 1) | no | Output image file or directory. Defaults to an auto-named file in the session's RAM-backed scratch directory (/dev/shm on Linux, the temp dir elsewhere). |
-| `path` | string (len >= 1) | no | Alias for 'out' (matches session.open/session.save naming). |
+| `inline_thumbnail` | boolean | no | Embed a base64 PNG thumbnail (longest side config.inline_thumbnail_max_dim) in the result's inline_thumbnail so MCP clients can show it inline without reading the file.; default: false |
+| `path` | string (len >= 1) | no | Output image file or directory. Defaults to an auto-named file in the session's RAM-backed scratch directory (/dev/shm on Linux, the temp dir elsewhere). |
 | `percentage` | integer (min 1, max 32767) | no | Optional resolution percentage override. |
 | `samples` | integer (min 1, max 16777216) | no | Optional render-samples override. |
 | `width` | integer (min 4, max 65536) | no | Optional width override in pixels. |
@@ -5730,11 +5733,8 @@ Also accepts the [job options](#job-options) to run as a background job.
 | `stats.min_luma` | number | Minimum luminance in 0..1. |
 | `stats.std_luma` | number | Luminance standard deviation. |
 | `stats.width` | integer | — |
-| `thumbnail_base64` | null | string | Base64 PNG thumbnail when inline_thumbnail=true, else null (same as inline_thumbnail.base64). |
-| `thumbnail_height` | integer | null | inline_thumbnail.height, or null. |
-| `thumbnail_width` | integer | null | inline_thumbnail.width, or null. |
 | `total_ms` | number | Wall time of the whole call in milliseconds. |
-| `warnings` | array<string> | Warnings and errors Blender printed during the render (e.g. EEVEE 'Shadow buffer full', 'Too many lights'), plus notes about the request itself (e.g. stats not decoded for a file format, fewer pool workers than requested). No judgement of image content: read stats / frame_stats for that. GPU allocation failures (e.g. 'Could not allocate shadow atlas. Most likely out of GPU memory.') instead fail the call with BLENDER_ERROR, details.gpu_out_of_memory=true, details.gpu_messages and the would-be result in details.result. |
+| `warnings` | array<string> | Warnings and errors Blender printed during the render (e.g. EEVEE 'Shadow buffer full', 'Too many lights'), plus notes about the request itself (e.g. stats not decoded for a file format, fewer pool workers than requested). No judgement of image content: read stats (render.sequence: each frames row) for that. GPU allocation failures (e.g. 'Could not allocate shadow atlas. Most likely out of GPU memory.') instead fail the call with BLENDER_ERROR, details.gpu_out_of_memory=true, details.gpu_messages and the would-be result in details.result. |
 | `width` | integer | Actual pixel width after resolution percentage. |
 
 #### Examples
@@ -5753,7 +5753,7 @@ Also accepts the [job options](#job-options) to run as a background job.
 {
   "frame": 24,
   "height": 1080,
-  "out": "/tmp/shots/hero_0024.png",
+  "path": "/tmp/shots/hero_0024.png",
   "samples": 64,
   "width": 1920
 }
@@ -5782,9 +5782,8 @@ Render a small, fast still (workbench, eevee_fast or eevee_full) with pixel stat
 | `camera` | string (len >= 1) | no | Render through this camera object for this call only; scene.camera and camera-bound markers are restored afterwards. |
 | `frame` | integer | no | Frame to render (defaults to scene.frame_current). |
 | `height` | integer (min 4, max 65536) | no | Preview height in pixels.; default: 180 |
-| `inline_thumbnail` | boolean | no | Embed a base64 PNG thumbnail (longest side config.inline_thumbnail_max_dim) in thumbnail_base64 so MCP clients can show it inline without reading the file.; default: false |
-| `out` | string (len >= 1) | no | Output PNG file or directory. Defaults to an auto-named file in the session's RAM-backed scratch directory (/dev/shm on Linux, the temp dir elsewhere). |
-| `path` | string (len >= 1) | no | Alias for 'out' (matches session.open/session.save naming). |
+| `inline_thumbnail` | boolean | no | Embed a base64 PNG thumbnail (longest side config.inline_thumbnail_max_dim) in the result's inline_thumbnail so MCP clients can show it inline without reading the file.; default: false |
+| `path` | string (len >= 1) | no | Output PNG file or directory. Defaults to an auto-named file in the session's RAM-backed scratch directory (/dev/shm on Linux, the temp dir elsewhere). |
 | `preview_mode` | enum("workbench" | "eevee_fast" | "eevee_full") | no | Render strategy, fastest first. workbench: solid shading, no materials, lights or shadows, samples ignored; for framing and layout. eevee_fast (default): EEVEE with simplify on and simplify_subdiv=0, materials and lighting intact, no shader recompile. eevee_full: production fidelity, simplify off.; default: "eevee_fast" |
 | `samples` | integer (min 1, max 16777216) | no | Render samples; ignored by workbench.; default: 4 |
 | `width` | integer (min 4, max 65536) | no | Preview width in pixels.; default: 320 |
@@ -5834,11 +5833,8 @@ Also accepts the [job options](#job-options) to run as a background job.
 | `stats.min_luma` | number | Minimum luminance in 0..1. |
 | `stats.std_luma` | number | Luminance standard deviation. |
 | `stats.width` | integer | — |
-| `thumbnail_base64` | null | string | Base64 PNG thumbnail when inline_thumbnail=true, else null (same as inline_thumbnail.base64). |
-| `thumbnail_height` | integer | null | inline_thumbnail.height, or null. |
-| `thumbnail_width` | integer | null | inline_thumbnail.width, or null. |
 | `total_ms` | number | Wall time of the whole call in milliseconds. |
-| `warnings` | array<string> | Warnings and errors Blender printed during the render (e.g. EEVEE 'Shadow buffer full', 'Too many lights'), plus notes about the request itself (e.g. stats not decoded for a file format, fewer pool workers than requested). No judgement of image content: read stats / frame_stats for that. GPU allocation failures (e.g. 'Could not allocate shadow atlas. Most likely out of GPU memory.') instead fail the call with BLENDER_ERROR, details.gpu_out_of_memory=true, details.gpu_messages and the would-be result in details.result. |
+| `warnings` | array<string> | Warnings and errors Blender printed during the render (e.g. EEVEE 'Shadow buffer full', 'Too many lights'), plus notes about the request itself (e.g. stats not decoded for a file format, fewer pool workers than requested). No judgement of image content: read stats (render.sequence: each frames row) for that. GPU allocation failures (e.g. 'Could not allocate shadow atlas. Most likely out of GPU memory.') instead fail the call with BLENDER_ERROR, details.gpu_out_of_memory=true, details.gpu_messages and the would-be result in details.result. |
 | `width` | integer | Actual pixel width after resolution percentage. |
 
 #### Examples
@@ -5871,7 +5867,7 @@ Also accepts the [job options](#job-options) to run as a background job.
   "frame": 12,
   "height": 90,
   "inline_thumbnail": true,
-  "out": "/tmp/preview.png",
+  "path": "/tmp/preview.png",
   "samples": 2,
   "width": 160
 }
@@ -5882,7 +5878,7 @@ Also accepts the [job options](#job-options) to run as a background job.
 
 Render a frame range to numbered PNG files, optionally split across warm workers and encoded to MP4. Use render.contact_sheet for a quick motion review.
 
-**Description:** Renders frame_start..frame_end (with frame_step) into out_dir as frame_####.png. Work is split into contiguous chunks; each chunk is rendered by ONE ba_render_anim call so the render dependency graph and shaders are reused across frames, and per-chunk timings are reported. workers=1 renders in this session daemon. workers>1 (default: the pool size from pool.scale, 1 without a pool) splits the frames into that many contiguous slices across this session's warm worker daemons: the pool grows to that size if needed (clamped by max_workers and, in GPU sessions, the VRAM guard; see pool_warnings), each worker opens a copy of the session's current state and renders its slice with the same parameters, and the frames are identical to a workers=1 render (same scene, same seeds). Progress is the sum of the workers' frames; job.cancel cancels every worker's slice. frame_stats are computed here over the merged sequence in frame order; fewer than two available workers falls back to rendering here, with a warning. As a background job it still occupies this session (workers or not): later scene commands in the session wait for it, so use another session for other scene work meanwhile. Every expected frame file is verified to exist. Optional encode_mp4 assembles the frames with ffmpeg (H.264, yuv420p, scene fps unless fps is given). Render overrides are restored afterwards; the persistent scene settings are untouched. Returns the output directory, frame file list, chunk timings, the engine, samples, resolution and device the frames rendered with, and optional video path.
+**Description:** Renders frame_start..frame_end (with frame_step) into out_dir as frame_####.png. Work is split into contiguous chunks; each chunk is rendered by ONE ba_render_anim call so the render dependency graph and shaders are reused across frames, and per-chunk timings are reported. workers=1 renders in this session daemon. workers>1 (default: the pool size from pool.scale, 1 without a pool) splits the frames into that many contiguous slices across this session's warm worker daemons: the pool grows to that size if needed (clamped by max_workers and, in GPU sessions, the VRAM guard; see pool_warnings), each worker opens a copy of the session's current state and renders its slice with the same parameters, and the frames are identical to a workers=1 render (same scene, same seeds). Progress is the sum of the workers' frames; job.cancel cancels every worker's slice. Each frames row (path plus image stats) is computed here over the merged sequence in frame order; fewer than two available workers falls back to rendering here, with a warning. As a background job it still occupies this session (workers or not): later scene commands in the session wait for it, so use another session for other scene work meanwhile. Every expected frame file is verified to exist. Optional encode_mp4 assembles the frames with ffmpeg (H.264, yuv420p, scene fps unless fps is given). Render overrides are restored afterwards; the persistent scene settings are untouched. Returns the output directory, the frames (path and stats each), chunk timings, the engine, samples, resolution and device the frames rendered with, and optional video path.
 
 **When to use:** Use for full animation output to disk or a review MP4. Use render.contact_sheet for quick motion review, render.frame for one final still, and render.preview for look-dev. Prefer workers>1 only when the scene has multiple parallel-safe chunks and the pool is warm.
 
@@ -5918,23 +5914,23 @@ Also accepts the [job options](#job-options) to run as a background job.
 | --- | --- | --- |
 | `chunk_size` | integer (min 1) | Frames per ba_render_anim call (per worker when workers > 1). |
 | `chunks` | array<object> | — |
-| `chunks[].end` | integer | — |
 | `chunks[].first_frame_ms` | null | number | First frame of the chunk including its render setup / shader compilation. |
-| `chunks[].frames` | integer | — |
+| `chunks[].frame_count` | integer | — |
+| `chunks[].frame_end` | integer | — |
+| `chunks[].frame_start` | integer | — |
 | `chunks[].ms` | number | — |
-| `chunks[].start` | integer | — |
 | `chunks[].worker` | integer | Worker index that rendered the chunk, when workers>1. |
 | `device` | string | Where the frames rendered: Cycles' compute backend (CPU, CUDA, OPTIX, ...), or GPU for EEVEE and Workbench. |
 | `engine` | string | Render engine the frames used. |
 | `first_frame_ms` | null | number | Wall time of the first frame, measured from the render call start to its file write: includes render setup (depsgraph sync) and any shader compilation. |
 | `first_render_in_session` | boolean | True when this was the first render with this engine in this daemon process. |
 | `frame_count` | integer (min 1) | Frames the range selects. |
-| `frame_files` | array<string> | — |
-| `frame_stats` | array<object> | Plain image stats of every written frame, in frame order (see render.frame stats). |
-| `frame_stats[].clipped_pct` | number | — |
-| `frame_stats[].frame` | integer | — |
-| `frame_stats[].is_blank` | boolean | — |
-| `frame_stats[].mean_luma` | number | — |
+| `frames` | array<object> | Every written frame in frame order: its file and plain image stats (see render.frame stats; the stats are absent when the file could not be read). |
+| `frames[].clipped_pct` | number | — |
+| `frames[].frame` | integer | — |
+| `frames[].is_blank` | boolean | — |
+| `frames[].mean_luma` | number | — |
+| `frames[].path` | string | — |
 | `frames_rendered` | integer | — |
 | `gpu_slot` | object | Present with gpu_wait_ms: the GPU slot the call held while it rendered (released when the call returned), or mode 'external' when an external scheduler had admitted the call. |
 | `gpu_slot.free_vram_mib` | integer | null | Free VRAM of the card when the slot was granted, or null when not checked. |
@@ -5955,7 +5951,7 @@ Also accepts the [job options](#job-options) to run as a background job.
 | `total_ms` | number | — |
 | `video_path` | null | string | — |
 | `warmup_ms` | null | number | first_frame_ms - steady_frame_ms (>= 0): the one-off warm-up the first frame paid, mostly shader compilation on a cold daemon. An estimate, not a direct compile-time measurement. |
-| `warnings` | array<string> | Warnings and errors Blender printed during the render (e.g. EEVEE 'Shadow buffer full', 'Too many lights'), plus notes about the request itself (e.g. stats not decoded for a file format, fewer pool workers than requested). No judgement of image content: read stats / frame_stats for that. GPU allocation failures (e.g. 'Could not allocate shadow atlas. Most likely out of GPU memory.') instead fail the call with BLENDER_ERROR, details.gpu_out_of_memory=true, details.gpu_messages and the would-be result in details.result. |
+| `warnings` | array<string> | Warnings and errors Blender printed during the render (e.g. EEVEE 'Shadow buffer full', 'Too many lights'), plus notes about the request itself (e.g. stats not decoded for a file format, fewer pool workers than requested). No judgement of image content: read stats (render.sequence: each frames row) for that. GPU allocation failures (e.g. 'Could not allocate shadow atlas. Most likely out of GPU memory.') instead fail the call with BLENDER_ERROR, details.gpu_out_of_memory=true, details.gpu_messages and the would-be result in details.result. |
 | `workers` | integer (min 1) | Daemons that rendered the frames (1 = this session daemon). |
 
 #### Examples

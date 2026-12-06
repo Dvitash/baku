@@ -77,7 +77,7 @@ fn cycles_renders_apply_the_default_device_and_previews_override_simplify() {
         json!({"override": "", "compute_device_type": "NONE"})
     );
 
-    ok("render.frame", json!({"out": dir.join("f1.png")}));
+    ok("render.frame", json!({"path": dir.join("f1.png")}));
     let after = device(&eng);
     let chosen = after["override"].as_str().unwrap().to_string();
     assert!(
@@ -88,7 +88,7 @@ fn cycles_renders_apply_the_default_device_and_previews_override_simplify() {
 
     // A device chosen explicitly is kept, CPU included.
     ok("render.configure", json!({"cycles_device": "CPU"}));
-    ok("render.frame", json!({"out": dir.join("f2.png")}));
+    ok("render.frame", json!({"path": dir.join("f2.png")}));
     assert_eq!(device(&eng)["override"], "CPU");
 
     // Preview modes override the scene's Simplify (on, max subdivision 0) per call:
@@ -97,7 +97,7 @@ fn cycles_renders_apply_the_default_device_and_previews_override_simplify() {
         let out = dir.join(name);
         ok(
             "render.preview",
-            json!({"preview_mode": mode, "width": 64, "height": 36, "samples": 4, "out": out}),
+            json!({"preview_mode": mode, "width": 64, "height": 36, "samples": 4, "path": out}),
         );
         rgb(&out)
     };

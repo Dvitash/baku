@@ -46,6 +46,9 @@ const fn rename(
 pub const DEPRECATED_PARAMS: &[DeprecatedParam] = &[
     rename("object.delete", "names", "objects"),
     rename("render.sequence", "step", "frame_step"),
+    rename("render.preview", "out", "path"),
+    rename("render.frame", "out", "path"),
+    rename("render.contact_sheet", "out", "path"),
 ];
 
 /// The deprecated names of `command`.

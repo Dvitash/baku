@@ -103,12 +103,12 @@ fn render_overrides_leave_the_scene_unchanged() {
     assert_eq!(current["resolution"], json!([32, 18, 100]));
 
     // camera renders through another camera for this call only.
-    let frame = ok!("render.frame", json!({"out": out, "camera": "CamG"}));
+    let frame = ok!("render.frame", json!({"path": out, "camera": "CamG"}));
     assert_eq!(frame["camera"], "CamG");
     assert_eq!(centre_colour(&out), 1, "rendered through CamG");
     let active = ok!("rna.get", json!({"path": "scene.camera"}));
     assert_eq!(active["value"], "CamR", "scene.camera restored");
-    let plain = ok!("render.frame", json!({"out": out}));
+    let plain = ok!("render.frame", json!({"path": out}));
     assert_eq!(plain["camera"], Value::Null);
     assert_eq!(centre_colour(&out), 0, "back to the scene camera");
 
@@ -120,7 +120,7 @@ fn render_overrides_leave_the_scene_unchanged() {
     );
     ok!(
         "render.frame",
-        json!({"out": out, "frame": 1, "camera": "CamG"})
+        json!({"path": out, "frame": 1, "camera": "CamG"})
     );
     assert_eq!(centre_colour(&out), 1, "override beats the marker");
     let markers = ok!("marker.list", json!({}));
@@ -128,13 +128,13 @@ fn render_overrides_leave_the_scene_unchanged() {
         markers["markers"][0]["camera"], "CamB",
         "marker camera restored"
     );
-    ok!("render.frame", json!({"out": out, "frame": 1}));
+    ok!("render.frame", json!({"path": out, "frame": 1}));
     assert_eq!(centre_colour(&out), 2, "the marker still switches cameras");
 
-    let missing = call("render.frame", json!({"out": out, "camera": "Nope"}), None).unwrap_err();
+    let missing = call("render.frame", json!({"path": out, "camera": "Nope"}), None).unwrap_err();
     assert_eq!(missing.code, ErrorCode::NotFound);
     assert_eq!(missing.message, "Camera 'Nope' not found");
-    let not_camera = call("render.frame", json!({"out": out, "camera": "G"}), None).unwrap_err();
+    let not_camera = call("render.frame", json!({"path": out, "camera": "G"}), None).unwrap_err();
     assert_eq!(not_camera.code, ErrorCode::ValidationError);
 
     // render.sequence reports what the frames rendered with.

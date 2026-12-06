@@ -76,7 +76,7 @@ fn shot_sheet_defaults_to_eevee_fast_and_reuses_tiles_exactly() {
         let out = dir.join(format!("{name}.png"));
         let result = ok(
             "render.contact_sheet",
-            json!({"shots": true, "cols": 3, "tile_width": 160, "tile_height": 90, "cache": cache, "out": out}),
+            json!({"shots": true, "cols": 3, "tile_width": 160, "tile_height": 90, "cache": cache, "path": out}),
         );
         (result, rgb(&out))
     };

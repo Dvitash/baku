@@ -146,14 +146,15 @@ fn pixels(path: &str) -> (u32, Vec<u8>) {
     (img.width(), img.into_raw())
 }
 
-/// The two sequences rendered the same frames, equal within `tol` (frame_stats too when exact).
+/// The two sequences rendered the same frames, equal within `tol` (their stats too when exact).
 fn assert_same_frames(a: &Value, b: &Value, tol: PixelTolerance) {
     let (fa, fb) = (
-        a["frame_files"].as_array().unwrap(),
-        b["frame_files"].as_array().unwrap(),
+        a["frames"].as_array().unwrap(),
+        b["frames"].as_array().unwrap(),
     );
     assert_eq!(fa.len(), fb.len());
     for (x, y) in fa.iter().zip(fb) {
+        let (x, y) = (&x["path"], &y["path"]);
         let ((wx, px), (wy, py)) = (pixels(x.as_str().unwrap()), pixels(y.as_str().unwrap()));
         assert_eq!((wx, px.len()), (wy, py.len()), "{x} and {y} differ in size");
         let d = diff_rgba8(&px, &py, wx, true);
@@ -162,7 +163,17 @@ fn assert_same_frames(a: &Value, b: &Value, tol: PixelTolerance) {
     assert_eq!(a["frames_rendered"], b["frames_rendered"]);
     // Frames that may differ slightly have slightly different stats.
     if tol == PixelTolerance::EXACT {
-        assert_eq!(a["frame_stats"], b["frame_stats"]);
+        let stats = |frames: &[Value]| -> Vec<Value> {
+            frames
+                .iter()
+                .map(|row| {
+                    let mut row = row.clone();
+                    row.as_object_mut().unwrap().remove("path");
+                    row
+                })
+                .collect()
+        };
+        assert_eq!(stats(fa), stats(fb));
     }
 }
 

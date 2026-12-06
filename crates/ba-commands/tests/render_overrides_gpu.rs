@@ -81,7 +81,7 @@ fn preview_camera_override_is_per_call() {
     assert!(!setup.contains("Traceback"), "scene setup failed: {setup}");
     let preview = ok(
         "render.preview",
-        json!({"out": out, "camera": "CamB", "width": 32, "height": 18}),
+        json!({"path": out, "camera": "CamB", "width": 32, "height": 18}),
     );
     assert_eq!(preview["camera"], "CamB");
     assert_eq!(centre_colour(&out), 2, "rendered through CamB");
@@ -91,7 +91,7 @@ fn preview_camera_override_is_per_call() {
     );
     ok(
         "render.preview",
-        json!({"out": out, "width": 32, "height": 18}),
+        json!({"path": out, "width": 32, "height": 18}),
     );
     assert_eq!(centre_colour(&out), 0, "back to the scene camera");
     let _ = std::fs::remove_file(&out);

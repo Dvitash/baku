@@ -46,7 +46,7 @@
 //!   `render.sequence` (random start, length, step, chunk size, and 1 or 2 workers: with 2 the
 //!   frames are split across A's pool workers, which open A's saved state); B opens a saved
 //!   copy and renders each frame alone with `render.frame`. Every frame file must equal its cold
-//!   single render, `frame_files` / `frames_rendered` / `frame_stats` must list exactly the
+//!   single render, `frames` (paths and stats) / `frames_rendered` must list exactly the
 //!   requested frames, and `workers` must report the daemons that rendered (2 when two or more
 //!   frames were asked of 2 workers, unless `pool_warnings` says why fewer ran).
 //!
@@ -895,7 +895,7 @@ fn frame(
     out: &Path,
     plant_blank: bool,
 ) -> Result<Option<(Value, Img)>, Failure> {
-    params["out"] = json!(out);
+    params["path"] = json!(out);
     let r = c.call("render.frame", params)?;
     if gpu_oom_error(&r) {
         return Ok(None);
@@ -1094,15 +1094,12 @@ impl Render {
             return Ok(json!(NO_VERDICT));
         }
         let r = r.ok()?;
-        let files: Vec<String> = r["frame_files"]
-            .as_array()
-            .map(|a| {
-                a.iter()
-                    .filter_map(|v| v.as_str().map(String::from))
-                    .collect()
-            })
-            .unwrap_or_default();
-        let stats = r["frame_stats"].as_array().cloned().unwrap_or_default();
+        let rows = r["frames"].as_array().cloned().unwrap_or_default();
+        let files: Vec<String> = rows
+            .iter()
+            .filter_map(|row| row["path"].as_str().map(String::from))
+            .collect();
+        let stats: Vec<&Value> = rows.iter().filter(|row| row.get("mean_luma").is_some()).collect();
         if files.len() != frames.len()
             || r["frames_rendered"] != json!(frames.len())
             || stats.len() != frames.len()
@@ -1110,7 +1107,7 @@ impl Render {
             return Err(mismatch(
                 "M-REN-1@sequence-frames",
                 json!({ "frames": frames }),
-                json!({ "frame_files": files, "frames_rendered": r["frames_rendered"],
+                json!({ "frames": files, "frames_rendered": r["frames_rendered"],
                         "frame_stats": stats.len() }),
             ));
         }
@@ -1201,7 +1198,7 @@ impl Render {
             .call(
                 "render.preview",
                 json!({ "preview_mode": MODES[mode % MODES.len()], "width": w, "height": h,
-                        "samples": samples, "frame": fr, "out": out }),
+                        "samples": samples, "frame": fr, "path": out }),
             )?
             .ok()?;
         let img = Img::read(&out)?;
@@ -1231,7 +1228,7 @@ impl Render {
         let mut params: Value = serde_json::from_str(params).unwrap_or_default();
         ctx.state.renders += 1;
         if cmd.starts_with("render.") && cmd != "render.configure" {
-            params["out"] = json!(
+            params["path"] = json!(
                 app.a
                     .dir()
                     .join(format!("gpufree-{}.png", ctx.state.renders))
@@ -1292,7 +1289,7 @@ impl Render {
         let n = ctx.state.renders;
         let out = app.a.dir().join(format!("sheet-{n}.png"));
         let mut p = json!({ "preview_mode": mode, "frames": frames, "tile_width": tw, "tile_height": th,
-                            "border": border, "samples": samples, "label_position": "none", "out": out });
+                            "border": border, "samples": samples, "label_position": "none", "path": out });
         if let Some(k) = cols {
             p["cols"] = json!(k);
         }
@@ -1366,7 +1363,7 @@ impl Render {
                 .call(
                     "render.preview",
                     json!({ "preview_mode": mode, "width": tw, "height": th, "samples": samples,
-                            "frame": fr, "out": single }),
+                            "frame": fr, "path": single }),
                 )?
                 .ok()?;
             let mut alone = Img::read(&single)?;

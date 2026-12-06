@@ -140,7 +140,7 @@ fn two_daemons_share_one_gpu_slot() {
 
     // Uncontended: the render takes slot 1 at once and reports it; the probe is unknown, so the
     // VRAM check is skipped with one VRAM_UNKNOWN warning per daemon.
-    let first = call(&b, "render.frame", json!({"out": out("b0.png")}));
+    let first = call(&b, "render.frame", json!({"path": out("b0.png")}));
     assert_eq!(first["gpu_slot"]["slot"], 1, "{first}");
     assert_eq!(first["gpu_slot"]["slots"], 1);
     assert_eq!(first["gpu_slot"]["waited_for"], Value::Null);
@@ -150,7 +150,7 @@ fn two_daemons_share_one_gpu_slot() {
         "{first}"
     );
     assert!(first["gpu_wait_ms"].as_f64().unwrap() < 1000.0, "{first}");
-    let second = call(&b, "render.frame", json!({"out": out("b1.png")}));
+    let second = call(&b, "render.frame", json!({"path": out("b1.png")}));
     assert_eq!(
         second["gpu_slot"]["warnings"],
         json!([]),
@@ -170,7 +170,7 @@ fn two_daemons_share_one_gpu_slot() {
     let job = call(
         &b,
         "render.frame",
-        json!({"out": out("queued.png"), "background": true}),
+        json!({"path": out("queued.png"), "background": true}),
     );
     let id = job["job_id"].as_str().unwrap().to_string();
     std::thread::sleep(Duration::from_millis(600));
@@ -190,7 +190,7 @@ fn two_daemons_share_one_gpu_slot() {
         json!({"values": {"default_timeout_ms": 400}, "persist": false}),
     );
     let started = Instant::now();
-    let error = remote_error(b.call("render.frame", json!({"out": out("timeout.png")})));
+    let error = remote_error(b.call("render.frame", json!({"path": out("timeout.png")})));
     assert_eq!(
         error.code,
         ba_supervisor::ba_protocol::ErrorCode::Timeout,
@@ -222,7 +222,7 @@ fn two_daemons_share_one_gpu_slot() {
         })
     };
     let started = Instant::now();
-    let error = remote_error(b.call("render.frame", json!({"out": out("busy.png")})));
+    let error = remote_error(b.call("render.frame", json!({"path": out("busy.png")})));
     let waited = started.elapsed();
     assert_eq!(
         error.code,
@@ -270,7 +270,7 @@ fn two_daemons_share_one_gpu_slot() {
         assert!(Instant::now() < deadline, "a never took the slot: {view}");
         std::thread::sleep(Duration::from_millis(20));
     }
-    let queued = call(&b, "render.frame", json!({"out": out("b2.png")}));
+    let queued = call(&b, "render.frame", json!({"path": out("b2.png")}));
     let a_view = job_state(&a, &a_id);
     assert_eq!(
         a_view["state"], "succeeded",
@@ -368,7 +368,7 @@ fn gpu_daemons_queue_for_one_slot() {
         call(
             &b,
             "render.preview",
-            json!({"preview_mode": "workbench", "width": 320, "height": 180, "out": out(name)}),
+            json!({"preview_mode": "workbench", "width": 320, "height": 180, "path": out(name)}),
         )
     };
 
@@ -481,7 +481,7 @@ fn external_admission_is_per_call() {
         .unwrap()
         .expect("slot free");
 
-    let admitted = call_admitted(&a, "render.frame", json!({"out": out("ext.png")}));
+    let admitted = call_admitted(&a, "render.frame", json!({"path": out("ext.png")}));
     assert_eq!(admitted["gpu_slot"]["mode"], "external", "{admitted}");
     assert_eq!(admitted["gpu_slot"]["slot"], Value::Null);
     assert_eq!(admitted["gpu_wait_ms"], 0.0);
@@ -497,7 +497,7 @@ fn external_admission_is_per_call() {
     let job = call_admitted(
         &a,
         "render.frame",
-        json!({"out": out("ext-job.png"), "background": true}),
+        json!({"path": out("ext-job.png"), "background": true}),
     );
     let done = call(
         &a,
@@ -512,7 +512,7 @@ fn external_admission_is_per_call() {
         "config.set",
         json!({"values": {"default_timeout_ms": 300}, "persist": false}),
     );
-    let error = remote_error(a.call("render.frame", json!({"out": out("plain.png")})));
+    let error = remote_error(a.call("render.frame", json!({"path": out("plain.png")})));
     assert_eq!(
         error.code,
         ba_supervisor::ba_protocol::ErrorCode::Timeout,
@@ -532,7 +532,7 @@ fn external_admission_is_per_call() {
         .ensure_running(&format!("{PREFIX}-ext-env"))
         .expect("daemon");
     call(&b, "python.exec", json!({"code": scene(1)}));
-    let env_admitted = call(&b, "render.frame", json!({"out": out("env.png")}));
+    let env_admitted = call(&b, "render.frame", json!({"path": out("env.png")}));
     assert_eq!(
         env_admitted["gpu_slot"]["mode"], "external",
         "{env_admitted}"

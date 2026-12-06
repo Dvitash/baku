@@ -174,8 +174,8 @@ fn markers_define_shots_and_shot_sheets_reuse_only_unchanged_tiles() {
         .map(|s| {
             (
                 s["name"].as_str().unwrap().into(),
-                s["start"].as_i64().unwrap(),
-                s["end"].as_i64().unwrap(),
+                s["frame_start"].as_i64().unwrap(),
+                s["frame_end"].as_i64().unwrap(),
                 s["camera"].as_str().unwrap().into(),
             )
         })
@@ -194,7 +194,7 @@ fn markers_define_shots_and_shot_sheets_reuse_only_unchanged_tiles() {
     let sheet_args = |name: &str, cache: bool| {
         json!({"shots": true, "preview_mode": "scene", "tile_width": W, "tile_height": H,
                "cols": 3, "border": BORDER, "label_position": "none", "cache": cache,
-               "out": dir.join(format!("{name}.png"))})
+               "path": dir.join(format!("{name}.png"))})
     };
     let fresh = |call: &mut dyn FnMut(&str, Value) -> Result<Value, CommandError>, name: &str| {
         let sheet = call("render.contact_sheet", sheet_args(name, false)).unwrap();

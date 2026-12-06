@@ -63,33 +63,7 @@ fn still_result_schema(has_preview_mode: bool, thumbnail: bool, extra: Value) ->
         );
     }
     if thumbnail {
-        props.insert(
-            "inline_thumbnail".into(),
-            json!({
-                "type": ["object", "null"],
-                "description": "The thumbnail when inline_thumbnail=true, else null.",
-                "properties": {
-                    "mime": {"type": "string", "enum": ["image/png"]},
-                    "encoding": {"type": "string", "enum": ["base64"]},
-                    "max_dim": {"type": "integer", "description": "Longest-side cap that was applied."},
-                    "width": {"type": "integer"},
-                    "height": {"type": "integer"},
-                    "bytes": {"type": "integer", "description": "Size of the PNG before base64 encoding."},
-                    "base64": {"type": "string"}
-                },
-                "required": ["mime", "encoding", "max_dim", "width", "height", "bytes", "base64"],
-                "additionalProperties": false
-            }),
-        );
-        props.insert("thumbnail_base64".into(), json!({"type": ["string", "null"], "description": "Base64 PNG thumbnail when inline_thumbnail=true, else null (same as inline_thumbnail.base64)."}));
-        props.insert(
-            "thumbnail_width".into(),
-            json!({"type": ["integer", "null"], "description": "inline_thumbnail.width, or null."}),
-        );
-        props.insert(
-            "thumbnail_height".into(),
-            json!({"type": ["integer", "null"], "description": "inline_thumbnail.height, or null."}),
-        );
+        props.insert("inline_thumbnail".into(), inline_thumbnail_result());
     }
     if let Value::Object(extra) = extra {
         props.extend(extra);
@@ -111,9 +85,9 @@ fn shot_tile_schema() -> Value {
         "name",
         "index",
         "marker_frame",
-        "start",
-        "end",
-        "frames",
+        "frame_start",
+        "frame_end",
+        "frame_count",
         "camera",
         "reused_frames",
         "rendered_frames"
@@ -141,7 +115,7 @@ fn shot_cache_schema() -> Value {
 }
 
 fn render_warnings_schema() -> Value {
-    json!({"type": "array", "items": {"type": "string"}, "description": "Warnings and errors Blender printed during the render (e.g. EEVEE 'Shadow buffer full', 'Too many lights'), plus notes about the request itself (e.g. stats not decoded for a file format, fewer pool workers than requested). No judgement of image content: read stats / frame_stats for that. GPU allocation failures (e.g. 'Could not allocate shadow atlas. Most likely out of GPU memory.') instead fail the call with BLENDER_ERROR, details.gpu_out_of_memory=true, details.gpu_messages and the would-be result in details.result."})
+    json!({"type": "array", "items": {"type": "string"}, "description": "Warnings and errors Blender printed during the render (e.g. EEVEE 'Shadow buffer full', 'Too many lights'), plus notes about the request itself (e.g. stats not decoded for a file format, fewer pool workers than requested). No judgement of image content: read stats (render.sequence: each frames row) for that. GPU allocation failures (e.g. 'Could not allocate shadow atlas. Most likely out of GPU memory.') instead fail the call with BLENDER_ERROR, details.gpu_out_of_memory=true, details.gpu_messages and the would-be result in details.result."})
 }
 
 fn first_render_schema() -> Value {
@@ -162,7 +136,26 @@ fn inline_thumbnail_schema() -> Value {
     json!({
         "type": "boolean",
         "default": false,
-        "description": "Embed a base64 PNG thumbnail (longest side config.inline_thumbnail_max_dim) in thumbnail_base64 so MCP clients can show it inline without reading the file."
+        "description": "Embed a base64 PNG thumbnail (longest side config.inline_thumbnail_max_dim) in the result's inline_thumbnail so MCP clients can show it inline without reading the file."
+    })
+}
+
+/// The result's inline_thumbnail (render.preview, render.frame, render.contact_sheet).
+fn inline_thumbnail_result() -> Value {
+    json!({
+        "type": ["object", "null"],
+        "description": "The thumbnail when inline_thumbnail=true, else null.",
+        "properties": {
+            "mime": {"type": "string", "enum": ["image/png"]},
+            "encoding": {"type": "string", "enum": ["base64"]},
+            "max_dim": {"type": "integer", "description": "Longest-side cap that was applied."},
+            "width": {"type": "integer"},
+            "height": {"type": "integer"},
+            "bytes": {"type": "integer", "description": "Size of the PNG before base64 encoding."},
+            "base64": {"type": "string"}
+        },
+        "required": ["mime", "encoding", "max_dim", "width", "height", "bytes", "base64"],
+        "additionalProperties": false
     })
 }
 
@@ -296,15 +289,10 @@ pub fn specs() -> Vec<CommandSpec> {
                     "width": {"type": "integer", "minimum": 4, "maximum": 65536, "default": 320, "description": "Preview width in pixels."},
                     "height": {"type": "integer", "minimum": 4, "maximum": 65536, "default": 180, "description": "Preview height in pixels."},
                     "samples": {"type": "integer", "minimum": 1, "maximum": 16777216, "default": 4, "description": "Render samples; ignored by workbench."},
-                    "out": {
-                        "type": "string",
-                        "minLength": 1,
-                        "description": "Output PNG file or directory. Defaults to an auto-named file in the session's RAM-backed scratch directory (/dev/shm on Linux, the temp dir elsewhere)."
-                    },
                     "path": {
                         "type": "string",
                         "minLength": 1,
-                        "description": "Alias for 'out' (matches session.open/session.save naming)."
+                        "description": "Output PNG file or directory. Defaults to an auto-named file in the session's RAM-backed scratch directory (/dev/shm on Linux, the temp dir elsewhere)."
                     },
                     "inline_thumbnail": inline_thumbnail_schema()
                 },
@@ -330,7 +318,7 @@ pub fn specs() -> Vec<CommandSpec> {
                     note: "Workbench layout check".into()
                 },
                 CommandExample {
-                    params: json!({"frame": 12, "width": 160, "height": 90, "samples": 2, "out": "/tmp/preview.png", "inline_thumbnail": true}),
+                    params: json!({"frame": 12, "width": 160, "height": 90, "samples": 2, "path": "/tmp/preview.png", "inline_thumbnail": true}),
                     note: "Tiny preview of frame 12 with an inline thumbnail".into()
                 }
             ],
@@ -350,15 +338,10 @@ pub fn specs() -> Vec<CommandSpec> {
                 "type": "object",
                 "properties": {
                     "frame": {"type": "integer", "description": "Frame to render (defaults to scene.frame_current)."},
-                    "out": {
-                        "type": "string",
-                        "minLength": 1,
-                        "description": "Output image file or directory. Defaults to an auto-named file in the session's RAM-backed scratch directory (/dev/shm on Linux, the temp dir elsewhere)."
-                    },
                     "path": {
                         "type": "string",
                         "minLength": 1,
-                        "description": "Alias for 'out' (matches session.open/session.save naming)."
+                        "description": "Output image file or directory. Defaults to an auto-named file in the session's RAM-backed scratch directory (/dev/shm on Linux, the temp dir elsewhere)."
                     },
                     "width": {"type": "integer", "minimum": 4, "maximum": 65536, "description": "Optional width override in pixels."},
                     "height": {"type": "integer", "minimum": 4, "maximum": 65536, "description": "Optional height override in pixels."},
@@ -388,7 +371,7 @@ pub fn specs() -> Vec<CommandSpec> {
                 CommandExample {
                     params: json!({
                         "frame": 24,
-                        "out": "/tmp/shots/hero_0024.png",
+                        "path": "/tmp/shots/hero_0024.png",
                         "width": 1920,
                         "height": 1080,
                         "samples": 64
@@ -452,15 +435,10 @@ pub fn specs() -> Vec<CommandSpec> {
                     "labels_from_markers": {"type": "boolean", "default": false, "description": "When true and 'labels' is not given, label each tile with the name of the timeline marker at or before its frame (frame number before the first marker or for unnamed markers)."},
                     "title": {"type": "string", "maxLength": 200, "description": "Optional title drawn centred in a dark header strip across the top of the sheet (adds 11 x label_scale pixels of height)."},
                     "warmup": {"type": "boolean", "default": false, "description": "Render the first frame once as a throwaway before the tiles, so shader compilation on a cold daemon is reported in warmup_render_ms instead of inflating frame_times_ms / frame_ms."},
-                    "out": {
-                        "type": "string",
-                        "minLength": 1,
-                        "description": "Output PNG path (defaults to a temp path in the session shm dir)."
-                    },
                     "path": {
                         "type": "string",
                         "minLength": 1,
-                        "description": "Alias for 'out' (matches session.open/session.save naming)."
+                        "description": "Output PNG path (defaults to a temp path in the session shm dir)."
                     },
                     "inline_thumbnail": inline_thumbnail_schema()
                 },
@@ -498,9 +476,7 @@ pub fn specs() -> Vec<CommandSpec> {
                     "first_render_in_session": {"type": "boolean", "description": "True when this was the first render with this engine in this daemon process (and warmup was off), so the first tile includes one-off shader compilation."},
                     "total_ms": {"type": "number"},
                     "bytes": {"type": "integer"},
-                    "thumbnail_base64": {"type": ["string", "null"], "description": "Base64 PNG thumbnail when inline_thumbnail=true, else null."},
-                    "thumbnail_width": {"type": ["integer", "null"]},
-                    "thumbnail_height": {"type": ["integer", "null"]},
+                    "inline_thumbnail": inline_thumbnail_result(),
                     "shots": {
                         "type": "array",
                         "description": "With shots: each shot (as marker.shots reports it) with the frames of its tiles taken from the cache and rendered by this call.",
@@ -555,7 +531,7 @@ pub fn specs() -> Vec<CommandSpec> {
             name: "render.sequence".into(),
             category: "render".into(),
             summary: "Render a frame range to numbered PNG files, optionally split across warm workers and encoded to MP4. Use render.contact_sheet for a quick motion review.".into(),
-            description: "Renders frame_start..frame_end (with frame_step) into out_dir as frame_####.png. Work is split into contiguous chunks; each chunk is rendered by ONE ba_render_anim call so the render dependency graph and shaders are reused across frames, and per-chunk timings are reported. workers=1 renders in this session daemon. workers>1 (default: the pool size from pool.scale, 1 without a pool) splits the frames into that many contiguous slices across this session's warm worker daemons: the pool grows to that size if needed (clamped by max_workers and, in GPU sessions, the VRAM guard; see pool_warnings), each worker opens a copy of the session's current state and renders its slice with the same parameters, and the frames are identical to a workers=1 render (same scene, same seeds). Progress is the sum of the workers' frames; job.cancel cancels every worker's slice. frame_stats are computed here over the merged sequence in frame order; fewer than two available workers falls back to rendering here, with a warning. As a background job it still occupies this session (workers or not): later scene commands in the session wait for it, so use another session for other scene work meanwhile. Every expected frame file is verified to exist. Optional encode_mp4 assembles the frames with ffmpeg (H.264, yuv420p, scene fps unless fps is given). Render overrides are restored afterwards; the persistent scene settings are untouched. Returns the output directory, frame file list, chunk timings, the engine, samples, resolution and device the frames rendered with, and optional video path.".into(),
+            description: "Renders frame_start..frame_end (with frame_step) into out_dir as frame_####.png. Work is split into contiguous chunks; each chunk is rendered by ONE ba_render_anim call so the render dependency graph and shaders are reused across frames, and per-chunk timings are reported. workers=1 renders in this session daemon. workers>1 (default: the pool size from pool.scale, 1 without a pool) splits the frames into that many contiguous slices across this session's warm worker daemons: the pool grows to that size if needed (clamped by max_workers and, in GPU sessions, the VRAM guard; see pool_warnings), each worker opens a copy of the session's current state and renders its slice with the same parameters, and the frames are identical to a workers=1 render (same scene, same seeds). Progress is the sum of the workers' frames; job.cancel cancels every worker's slice. Each frames row (path plus image stats) is computed here over the merged sequence in frame order; fewer than two available workers falls back to rendering here, with a warning. As a background job it still occupies this session (workers or not): later scene commands in the session wait for it, so use another session for other scene work meanwhile. Every expected frame file is verified to exist. Optional encode_mp4 assembles the frames with ffmpeg (H.264, yuv420p, scene fps unless fps is given). Render overrides are restored afterwards; the persistent scene settings are untouched. Returns the output directory, the frames (path and stats each), chunk timings, the engine, samples, resolution and device the frames rendered with, and optional video path.".into(),
             when_to_use: "Use for full animation output to disk or a review MP4. Use render.contact_sheet for quick motion review, render.frame for one final still, and render.preview for look-dev. Prefer workers>1 only when the scene has multiple parallel-safe chunks and the pool is warm.".into(),
             side_effects: "Writes one PNG per rendered frame into out_dir (and may overwrite existing frame_####.png files) and optionally an MP4. Temporarily overrides resolution/samples/engine and restores them. With workers>1, may start pool workers (see pool.scale) and saves a temporary copy of the scene for them (removed afterwards). Runs ffmpeg when encode_mp4 is set.".into(),
             cost_hint: "One full render per frame; consider background:true and job.wait.".into(),
@@ -593,20 +569,35 @@ pub fn specs() -> Vec<CommandSpec> {
                     "frames_rendered": {"type": "integer"},
                     "frame_count": {"type": "integer", "minimum": 1, "description": "Frames the range selects."},
                     "chunk_size": {"type": "integer", "minimum": 1, "description": "Frames per ba_render_anim call (per worker when workers > 1)."},
-                    "frame_files": {"type": "array", "items": {"type": "string"}},
+                    "frames": {
+                        "type": "array",
+                        "description": "Every written frame in frame order: its file and plain image stats (see render.frame stats; the stats are absent when the file could not be read).",
+                        "items": {
+                            "type": "object",
+                            "properties": {
+                                "frame": {"type": "integer"},
+                                "path": {"type": "string"},
+                                "mean_luma": {"type": "number"},
+                                "clipped_pct": {"type": "number"},
+                                "is_blank": {"type": "boolean"}
+                            },
+                            "required": ["frame", "path"],
+                            "additionalProperties": false
+                        }
+                    },
                     "chunks": {
                         "type": "array",
                         "items": {
                             "type": "object",
                             "properties": {
-                                "start": {"type": "integer"},
-                                "end": {"type": "integer"},
+                                "frame_start": {"type": "integer"},
+                                "frame_end": {"type": "integer"},
                                 "ms": {"type": "number"},
-                                "frames": {"type": "integer"},
+                                "frame_count": {"type": "integer"},
                                 "first_frame_ms": {"type": ["number", "null"], "description": "First frame of the chunk including its render setup / shader compilation."},
                                 "worker": {"type": "integer", "description": "Worker index that rendered the chunk, when workers>1."}
                             },
-                            "required": ["start", "end", "ms"],
+                            "required": ["frame_start", "frame_end", "ms"],
                             "additionalProperties": false
                         }
                     },
@@ -626,24 +617,9 @@ pub fn specs() -> Vec<CommandSpec> {
                         "description": "Structured reasons fewer workers than requested rendered (MAX_WORKERS, VRAM_LIMIT, VRAM_UNKNOWN; see pool.scale); their messages are also in warnings.",
                         "items": {"type": "object", "required": ["code", "requested", "granted", "message"]}
                     },
-                    "frame_stats": {
-                        "type": "array",
-                        "description": "Plain image stats of every written frame, in frame order (see render.frame stats).",
-                        "items": {
-                            "type": "object",
-                            "properties": {
-                                "frame": {"type": "integer"},
-                                "mean_luma": {"type": "number"},
-                                "clipped_pct": {"type": "number"},
-                                "is_blank": {"type": "boolean"}
-                            },
-                            "required": ["frame", "mean_luma", "clipped_pct", "is_blank"],
-                            "additionalProperties": false
-                        }
-                    },
                     "warnings": render_warnings_schema()
                 },
-                "required": ["out_dir", "frames_rendered", "frame_files", "chunks", "total_ms", "video_path", "workers", "engine", "samples", "resolution", "device"],
+                "required": ["out_dir", "frames_rendered", "frames", "chunks", "total_ms", "video_path", "workers", "engine", "samples", "resolution", "device"],
                 "additionalProperties": false
             }),
             examples: vec![

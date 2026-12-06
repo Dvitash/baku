@@ -92,7 +92,7 @@ fn gpu_renders_match_stock_blender() {
             let ours = dir.join(format!("ours_{tag}.png"));
             ok(
                 "render.frame",
-                json!({"engine": engine, "frame": 1, "out": ours.to_string_lossy()}),
+                json!({"engine": engine, "frame": 1, "path": ours.to_string_lossy()}),
             );
             ok("render.configure", json!({"engine": engine}));
             let blend = dir.join(format!("scene_{tag}.blend"));

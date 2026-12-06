@@ -157,13 +157,13 @@ fn hidden_objects_report_current_world_state() {
     let png = |n: &str| dir.join(format!("{n}.png")).to_string_lossy().into_owned();
     ok(
         "render.frame",
-        json!({"engine": "CYCLES", "frame": 1, "out": png("a")}),
+        json!({"engine": "CYCLES", "frame": 1, "path": png("a")}),
     );
     ok("scene.object_inspect", json!({"name": "K"}));
     ok("scene.inspect", json!({"include_bounds": true}));
     ok(
         "render.frame",
-        json!({"engine": "CYCLES", "frame": 1, "out": png("b")}),
+        json!({"engine": "CYCLES", "frame": 1, "path": png("b")}),
     );
     let blend = dir.join("hidden.blend");
     ok(
@@ -173,7 +173,7 @@ fn hidden_objects_report_current_world_state() {
     ok("session.open", json!({"path": blend.to_string_lossy()}));
     ok(
         "render.frame",
-        json!({"engine": "CYCLES", "frame": 1, "out": png("cold")}),
+        json!({"engine": "CYCLES", "frame": 1, "path": png("cold")}),
     );
     let img = |n: &str| image::open(png(n)).unwrap().to_rgba8().into_raw();
     assert_eq!(

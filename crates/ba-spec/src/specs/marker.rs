@@ -36,12 +36,12 @@ fn shot() -> Value {
             "name": {"type": "string", "description": "Name of the marker that starts the shot."},
             "index": {"type": "integer", "description": "That marker's index in scene.timeline_markers."},
             "marker_frame": {"type": "integer", "description": "That marker's frame (may lie before frame_start)."},
-            "start": {"type": "integer", "description": "First frame of the shot inside the range."},
-            "end": {"type": "integer", "description": "Last frame of the shot inside the range."},
-            "frames": {"type": "integer"},
+            "frame_start": {"type": "integer", "description": "First frame of the shot inside the range."},
+            "frame_end": {"type": "integer", "description": "Last frame of the shot inside the range."},
+            "frame_count": {"type": "integer"},
             "camera": {"type": "string", "description": "Object Blender renders these frames from."}
         },
-        "required": ["name", "index", "marker_frame", "start", "end", "frames", "camera"],
+        "required": ["name", "index", "marker_frame", "frame_start", "frame_end", "frame_count", "camera"],
         "additionalProperties": false
     })
 }

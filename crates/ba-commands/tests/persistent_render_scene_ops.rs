@@ -38,7 +38,7 @@ impl Harness {
         let path = self.dir.join(format!("{name}.png"));
         self.ok(
             "render.frame",
-            json!({"engine": "CYCLES", "frame": 1, "out": path.to_string_lossy()}),
+            json!({"engine": "CYCLES", "frame": 1, "path": path.to_string_lossy()}),
         );
         read_rgb(&path)
     }

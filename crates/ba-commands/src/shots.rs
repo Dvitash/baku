@@ -52,9 +52,9 @@ impl Shot {
             "name": self.name,
             "index": self.index,
             "marker_frame": self.marker_frame,
-            "start": self.start,
-            "end": self.end,
-            "frames": self.end - self.start + 1,
+            "frame_start": self.start,
+            "frame_end": self.end,
+            "frame_count": self.end - self.start + 1,
             "camera": self.camera,
         })
     }

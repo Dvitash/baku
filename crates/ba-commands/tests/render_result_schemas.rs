@@ -53,7 +53,7 @@ fn render_frame_results_match_their_result_schema() {
             let out = dir.join(format!("f_{thumbnail}.{}", format.to_lowercase()));
             let result = ok(
                 "render.frame",
-                json!({"file_format": format, "inline_thumbnail": thumbnail, "out": out}),
+                json!({"file_format": format, "inline_thumbnail": thumbnail, "path": out}),
             );
             let errors = ba_spec::validate_params(&result, &schema);
             assert!(
@@ -67,7 +67,11 @@ fn render_frame_results_match_their_result_schema() {
                 thumbnail,
                 "{result}"
             );
-            assert_eq!(result["thumbnail_width"].is_u64(), thumbnail, "{result}");
+            assert_eq!(
+                result["inline_thumbnail"]["width"].is_u64(),
+                thumbnail,
+                "{result}"
+            );
         }
     }
     let _ = std::fs::remove_dir_all(&dir);

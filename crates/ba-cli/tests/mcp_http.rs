@@ -556,7 +556,7 @@ fn http_transport_renders_with_a_real_daemon() {
             3,
             "tools/call",
             json!({"name": "render_frame", "arguments": {"background": true, "engine": "CYCLES",
-                "samples": 1, "width": 32, "height": 32, "out": out}}),
+                "samples": 1, "width": 32, "height": 32, "path": out}}),
         ),
     );
     let accepted = tool_text(&render.json());

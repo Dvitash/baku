@@ -156,7 +156,7 @@ fn client_scenario(socket: &Path, root: &Path) {
     expect_gpu_free_error(
         &mut stream,
         "render.frame",
-        json!({"engine": "BLENDER_WORKBENCH", "out": out, "width": 32, "height": 18}),
+        json!({"engine": "BLENDER_WORKBENCH", "path": out, "width": 32, "height": 18}),
     );
     ok(
         &mut stream,
@@ -166,7 +166,7 @@ fn client_scenario(socket: &Path, root: &Path) {
     let hint = expect_gpu_free_error(
         &mut stream,
         "render.frame",
-        json!({"out": out, "width": 32, "height": 18}),
+        json!({"path": out, "width": 32, "height": 18}),
     );
     assert!(
         hint.starts_with("Retry this call with {\"engine\": \"CYCLES\"}"),
@@ -176,7 +176,7 @@ fn client_scenario(socket: &Path, root: &Path) {
     ok(
         &mut stream,
         "render.frame",
-        json!({"out": out, "width": 32, "height": 18, "samples": 1, "engine": "CYCLES"}),
+        json!({"path": out, "width": 32, "height": 18, "samples": 1, "engine": "CYCLES"}),
     );
     let engine = ok(
         &mut stream,
@@ -187,7 +187,7 @@ fn client_scenario(socket: &Path, root: &Path) {
     expect_gpu_free_error(
         &mut stream,
         "render.contact_sheet",
-        json!({"frames": [1, 2], "out": out}),
+        json!({"frames": [1, 2], "path": out}),
     );
     expect_gpu_free_error(
         &mut stream,
@@ -250,7 +250,7 @@ fn client_scenario(socket: &Path, root: &Path) {
     let frame = ok(
         &mut stream,
         "render.frame",
-        json!({"out": out, "width": 32, "height": 18, "samples": 2}),
+        json!({"path": out, "width": 32, "height": 18, "samples": 2}),
     );
     assert!(
         Path::new(&out).exists(),

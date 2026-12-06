@@ -97,7 +97,7 @@ fn eevee_honours_backface_culling_on_inverted_hull() {
             .join(format!("{tag}.png"))
             .to_string_lossy()
             .into_owned();
-        params["out"] = json!(out);
+        params["path"] = json!(out);
         handlers
             .dispatch(cmd, &params, &eng, &mut state, &mut cfg, &specs)
             .unwrap_or_else(|e| panic!("{cmd} ({tag}) failed: {e:?}"));
