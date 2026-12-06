@@ -98,9 +98,12 @@ impl McpServer {
                         &ProtocolError::new(INVALID_REQUEST, "empty JSON-RPC batch"),
                     ));
                 }
+                // JSON-RPC 2.0 §6: batch elements are single requests, never
+                // batches, so a nested array is just an invalid element and
+                // gets its own Invalid Request response object.
                 let mut responses = Vec::new();
                 for item in items {
-                    if let Some(response) = self.handle_message(item) {
+                    if let Some(response) = self.handle_single(item) {
                         responses.push(response);
                     }
                 }
@@ -110,6 +113,13 @@ impl McpServer {
                     Some(Value::Array(responses))
                 }
             }
+            other => self.handle_single(other),
+        }
+    }
+
+    /// Handle one non-batch JSON-RPC message.
+    fn handle_single(&mut self, message: Value) -> Option<Value> {
+        match message {
             Value::Object(object) => self.handle_object(object),
             _ => Some(error_response(
                 Value::Null,

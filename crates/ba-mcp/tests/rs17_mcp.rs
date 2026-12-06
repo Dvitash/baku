@@ -542,6 +542,63 @@ fn protocol_faults_return_jsonrpc_errors() {
 }
 
 #[test]
+fn nested_batch_elements_are_invalid_requests_not_batches() {
+    let fake = FakeClient::ok(json!(null));
+    let mut mcp = server(fake, vec![test_spec("session.ping", false, false)]);
+
+    // JSON-RPC 2.0 §6: a batch element that is not a Request object gets its
+    // own Invalid Request response object, so [[null]] is one response object
+    // inside the batch array, not a nested array.
+    let nested = roundtrip(&mut mcp, &[json!([[null]])]);
+    assert_eq!(
+        nested[0],
+        json!([{
+            "jsonrpc": "2.0",
+            "id": null,
+            "error": {
+                "code": -32600,
+                "message": "JSON-RPC message must be an object"
+            }
+        }])
+    );
+    assert!(nested[0].as_array().unwrap()[0].is_object());
+
+    let nested_empty = roundtrip(&mut mcp, &[json!([[]])]);
+    assert_eq!(
+        nested_empty[0],
+        json!([{
+            "jsonrpc": "2.0",
+            "id": null,
+            "error": {
+                "code": -32600,
+                "message": "JSON-RPC message must be an object"
+            }
+        }])
+    );
+
+    // A nested array next to a valid request keeps the valid answer and adds
+    // one Invalid Request object for the bad element.
+    let mixed = roundtrip(
+        &mut mcp,
+        &[json!([[1, 2], {"jsonrpc": "2.0", "id": 70, "method": "ping"}])],
+    );
+    assert_eq!(
+        mixed[0],
+        json!([
+            {
+                "jsonrpc": "2.0",
+                "id": null,
+                "error": {
+                    "code": -32600,
+                    "message": "JSON-RPC message must be an object"
+                }
+            },
+            {"jsonrpc": "2.0", "id": 70, "result": {}}
+        ])
+    );
+}
+
+#[test]
 fn serve_skips_blank_lines_and_handles_eof() {
     let fake = FakeClient::ok(json!({}));
     let mut mcp = server(fake, vec![test_spec("session.ping", false, false)]);
