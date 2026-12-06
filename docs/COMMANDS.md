@@ -1745,7 +1745,7 @@ Invoke a Blender operator with a pre-flight poll check and optional context over
 
 Read any Blender RNA value through a safe dot/bracket path.
 
-**Description:** Resolves a dot/bracket path rooted at bpy.data or bpy.context.scene without using eval, for example 'scene.render.fps', 'objects["Cube"].location' or 'materials["Mat"].node_tree.nodes[0].inputs[0].default_value'. Returns the value as JSON plus RNA metadata such as the property type, readonly flag, enum choices, array length and numeric range. Use it to inspect a property precisely before rna.set, or to read values that no curated command exposes. This is an escape hatch: prefer a curated command whenever one covers the value. Path resolution never executes Python.
+**Description:** Resolves a dot/bracket path without using eval. The root is chosen by the first segment: 'scene.' means the active scene (bpy.context.scene), 'data.' means bpy.data, and a path with neither prefix resolves against bpy.data first and, if that fails, against the active scene. There is no 'bpy.' or 'context.' prefix. Examples: 'scene.render.fps' reads bpy.context.scene.render.fps; 'objects["Cube"].location' (same as 'data.objects["Cube"].location') reads bpy.data.objects['Cube'].location; 'render.fps' is not on bpy.data, so it falls back to bpy.context.scene.render.fps; 'materials["Mat"].node_tree.nodes[0].inputs[0].default_value' reads a material from bpy.data. Returns the value as JSON plus RNA metadata such as the property type, readonly flag, enum choices, array length and numeric range. Use it to inspect a property precisely before rna.set, or to read values that no curated command exposes. This is an escape hatch: prefer a curated command whenever one covers the value. Path resolution never executes Python.
 
 **When to use:** Use for one-off property reads on known paths, especially after schema.describe. Use scene.inspect or scene.object_inspect for broad structural views; use python.exec only when no path-based read can express the query.
 
@@ -1760,7 +1760,7 @@ Read any Blender RNA value through a safe dot/bracket path.
 
 | Parameter | Type | Required | Description |
 | --- | --- | --- | --- |
-| `path` | string (len >= 1) | yes | RNA path. Segments are attributes separated by dots; collections use ['Name'] or [index]. Optionally prefix with 'data.' or 'scene.'. |
+| `path` | string (len >= 1) | yes | RNA path. Segments are attributes separated by dots; collections use ['Name'] or [index]. Root: 'scene.' = bpy.context.scene, 'data.' = bpy.data, no prefix = bpy.data, then the active scene if that fails. |
 
 #### Result
 
@@ -1807,7 +1807,7 @@ Read any Blender RNA value through a safe dot/bracket path.
 
 Set any writable Blender RNA property by path, with validation.
 
-**Description:** Resolves a dot/bracket path rooted at bpy.data or bpy.context.scene and assigns value. Readonly properties are rejected with INVALID_STATE; primitive types, vector lengths and enum identifiers are validated before assignment. Supports indexed assignment for arrays/vectors (for example 'objects["Cube"].location[2]') and custom properties via ['prop_name']. Returns the previous and new values plus the changed flag. This is a low-level escape hatch: prefer curated commands for anything they cover, because it bypasses command-specific invariants (unit conversion, dependency updates, related settings).
+**Description:** Resolves a dot/bracket path exactly as rna.get does ('scene.' = bpy.context.scene, 'data.' = bpy.data, no prefix = bpy.data, then the active scene) and assigns value. Readonly properties are rejected with INVALID_STATE; primitive types, vector lengths and enum identifiers are validated before assignment. Supports indexed assignment for arrays/vectors (for example 'objects["Cube"].location[2]') and custom properties via ['prop_name']. Returns the previous and new values plus the changed flag. This is a low-level escape hatch: prefer curated commands for anything they cover, because it bypasses command-specific invariants (unit conversion, dependency updates, related settings).
 
 **When to use:** Use for direct property edits that no curated command exposes, ideally right after rna.get or schema.describe confirmed writability, type and enum choices. Use object.transform, camera.configure, light.configure or render.configure for their covered properties.
 
@@ -4413,7 +4413,7 @@ Execute a Python snippet inside Blender's embedded interpreter (trusted escape h
 
 Run a Python file inside Blender's embedded interpreter (trusted escape hatch).
 
-**Description:** Executes an existing .py file with Blender's embedded CPython 3.13, resolving relative paths against the daemon's working directory. It behaves like `blender -b -P script.py -- args`: __file__ is the absolute script path, __name__ is '__main__', sys.argv is [script path] + argv, and the script's directory is prepended to sys.path so sibling modules import; sys.argv and sys.path (including entries the script added) are restored afterwards. Like a fresh `blender -P` process, modules the run newly imported from the script's directory or from fresh_module_paths (e.g. a kit lib/ dir the script appends to sys.path) are dropped from sys.modules afterwards (success, exception or timeout), so edits to them are picked up by the next call; stdlib, bpy, add-ons, site-packages and modules imported before the call are never evicted. Pass fresh_modules=false to keep them cached. The params dict is available as 'params' (argv also as 'argv'). Captures stdout/stderr, serializes a 'result' variable when the script sets one, and reports exec_ms. timeout_ms is a wall-clock budget with no 60 s cap; timeout returns TIMEOUT with captured output and keeps the daemon alive. Python exceptions become BLENDER_ERROR with output and traceback. Use this for reusable or long scripts that live on disk; use python.exec for short inline probes. This is trusted code execution and an escape hatch, not our implementation layer.
+**Description:** Executes an existing .py file with Blender's embedded CPython 3.13, resolving relative paths against the daemon's working directory. Inside the script, __file__ is the absolute script path and __name__ is '__main__'. sys.argv is exactly [absolute script path] + argv, like `python script.py a b`; it is not Blender's command line, so there is no '--' separator to look for (a script written for `blender -P script.py -- a b` that slices after '--' should read sys.argv[1:] here). The script's directory is inserted at sys.path[0], so sibling modules import; nothing else is added. sys.argv and sys.path (including entries the script added) are restored afterwards. Example: {"path": "/work/tools/build.py", "argv": ["--size", "2"]} runs with sys.argv == ["/work/tools/build.py", "--size", "2"] and sys.path[0] == "/work/tools", so `import helpers` loads /work/tools/helpers.py. Like a fresh `blender -P` process, modules the run newly imported from the script's directory or from fresh_module_paths (e.g. a kit lib/ dir the script appends to sys.path) are dropped from sys.modules afterwards (success, exception or timeout), so edits to them are picked up by the next call; stdlib, bpy, add-ons, site-packages and modules imported before the call are never evicted. Pass fresh_modules=false to keep them cached. The params dict is available as 'params' (argv also as 'argv'). Captures stdout/stderr, serializes a 'result' variable when the script sets one, and reports exec_ms. timeout_ms is a wall-clock budget with no 60 s cap; timeout returns TIMEOUT with captured output and keeps the daemon alive. Python exceptions become BLENDER_ERROR with output and traceback. Use this for reusable or long scripts that live on disk; use python.exec for short inline probes. This is trusted code execution and an escape hatch, not our implementation layer.
 
 **When to use:** Use to run a reusable tool, an add-on-provided script or a long batch file without sending its source over the protocol. Prefer python.exec for one-off snippets and typed commands for anything they already cover.
 
@@ -4428,7 +4428,7 @@ Run a Python file inside Blender's embedded interpreter (trusted escape hatch).
 
 | Parameter | Type | Required | Description |
 | --- | --- | --- | --- |
-| `argv` | array<string> | no | Arguments exposed as sys.argv[1:]; argv[0] is always the script path. |
+| `argv` | array<string> | no | Arguments exposed as sys.argv[1:] (also as the global 'argv'); sys.argv[0] is always the absolute script path. No '--' separator is added. |
 | `fresh_module_paths` | array<string> | no | Extra directories (e.g. a lib/ dir the script adds to sys.path) whose newly imported modules are also refreshed. Relative paths resolve against the daemon's working directory. |
 | `fresh_modules` | boolean | no | Drop modules newly imported during this run from the script's directory or fresh_module_paths from sys.modules afterwards, so the next call re-imports edited files (blender -P semantics). false keeps them cached.; default: true |
 | `params` | object | no | Optional dict exposed to the script as 'params'. |
@@ -4481,7 +4481,7 @@ Run a Python file inside Blender's embedded interpreter (trusted escape hatch).
 
 Configure render engine, resolution, samples, frame range, color management and output format.
 
-**Description:** Updates the active scene's render settings in place; only supplied parameters change, so incremental calls are safe. engine selects BLENDER_EEVEE, BLENDER_WORKBENCH or CYCLES, and cycles_device selects the Cycles compute backend (AUTO, CPU, CUDA, OPTIX, HIP, METAL or ONEAPI) through the in-process C ABI. Switching the engine to CYCLES without cycles_device applies the configured default device (config cycles_device); later calls that do not pass cycles_device keep the current device. In a GPU-free session (gpu = false, the default) Cycles always runs on the CPU (AUTO resolves to CPU) and a GPU backend request fails with INVALID_STATE. samples sets both EEVEE taa_render_samples and Cycles samples so switching engines keeps the same budget. width/height are pixels and percentage is applied on top. Color management follows Blender 5.x AgX defaults: view_transform, look, exposure (stops) and gamma. The full resulting configuration is returned. Use render.preview to temporarily override quality without changing these settings.
+**Description:** Updates the active scene's render settings in place; only supplied parameters change, so incremental calls are safe. engine selects BLENDER_EEVEE, BLENDER_WORKBENCH or CYCLES, and cycles_device selects the Cycles compute backend (AUTO, CPU, CUDA, OPTIX, HIP, METAL or ONEAPI) through the in-process C ABI. Switching the engine to CYCLES without cycles_device applies the configured default device (config cycles_device); later calls that do not pass cycles_device keep the current device. The compute backend is a Blender preference, not scene data: a .blend does not store it (it keeps only scene.cycles.device CPU/GPU), so this daemon chooses it. render.configure cycles_device sets it, and switching the engine to CYCLES through render.configure applies the config cycles_device default (AUTO). A .blend that is already set to Cycles when opened doesn't switch, so until one of those calls Blender's preference is NONE and Cycles renders on the CPU even with scene.cycles.device GPU. Pass cycles_device (e.g. AUTO) once after opening a Cycles .blend. In a GPU-free session (gpu = false, the default) Cycles always runs on the CPU (AUTO resolves to CPU) and a GPU backend request fails with INVALID_STATE. samples sets both EEVEE taa_render_samples and Cycles samples so switching engines keeps the same budget. width/height are pixels and percentage is applied on top. Color management follows Blender 5.x AgX defaults: view_transform, look, exposure (stops) and gamma. The full resulting configuration is returned. Use render.preview to temporarily override quality without changing these settings.
 
 **When to use:** Use to establish persistent scene render defaults before stills or sequences. Use render.preview for throwaway fast look-dev renders, and render.frame for a single still with per-call overrides.
 
@@ -4590,11 +4590,11 @@ Configure render engine, resolution, samples, frame range, color management and 
 
 Render a grid contact sheet of sampled frames with pixel-font frame or custom labels.
 
-**Description:** Renders a list of frames (or an evenly sampled count across the scene frame range) as lightweight tiles, composites them into a cols x rows grid with dark borders, stamps a crisp 5x7 bitmap label on every tile (the frame number F001, F012, ... or a custom label from 'labels' / timeline marker names, drawn on a full-width dark strip and shrunk/clipped to the tile width), optionally adds a 'title' header strip, writes one PNG, and restores the scene render settings and current frame afterwards. Tiles are rendered with as few ba_render_anim calls as possible: each contiguous/stepped frame run builds the render dependency graph once instead of once per tile, and tiling plus labels are composed in pure Rust. preview_mode chooses tile quality: workbench is best for motion/layout review, eevee_fast for lit material checks, eevee_full for fidelity. Use this instead of many render.preview calls when you need to see motion. For variant comparison grids put one variant per frame (camera switched by camera-bound timeline markers, properties keyed CONSTANT): every tile renders from the camera its frame's marker selects, and labels_from_markers names the tiles after those markers.
+**Description:** Renders a list of frames (or an evenly sampled count across the scene frame range) as tiles, composites them into a cols x rows grid with dark borders, stamps a crisp 5x7 bitmap label on every tile (the frame number F001, F012, ... or a custom label from 'labels' / timeline marker names, drawn on a full-width dark strip and shrunk/clipped to the tile width), optionally adds a 'title' header strip, writes one PNG, and restores the scene render settings and current frame afterwards. Tiles are rendered with as few ba_render_anim calls as possible: each contiguous/stepped frame run builds the render dependency graph once instead of once per tile, and tiling plus labels are composed in pure Rust. preview_mode chooses how tiles render: scene (the default) uses the scene's own engine, samples, colour management and compositor (when the scene enables compositing), exactly as render.frame renders the same frame at tile_width x tile_height, so Cycles scenes and looks built in shaders or the compositor show as they will render; workbench, eevee_fast and eevee_full are the fast preview strategies of render.preview. Use this instead of many render.preview calls when you need to see motion. For variant comparison grids put one variant per frame (camera switched by camera-bound timeline markers, properties keyed CONSTANT): every tile renders from the camera its frame's marker selects, and labels_from_markers names the tiles after those markers.
 
 **When to use:** Use to review animation timing, multiple angles, or a labelled grid of per-frame variants in one image. Use render.preview for a single still, render.frame for final stills, and render.sequence when you need every frame on disk or a video.
 
-**Side effects:** Temporarily overrides resolution, samples, engine and simplify, renders a contiguous stepped range through ba_render_anim (writing temporary per-frame tiles), and restores settings and the current frame. Writes the final contact-sheet PNG plus temporary tile files. Does not change persistent scene settings.
+**Side effects:** Temporarily overrides resolution (and, in the preview modes, samples, engine and simplify), renders a contiguous stepped range through ba_render_anim (writing temporary per-frame tiles), and restores settings and the current frame. Writes the final contact-sheet PNG plus temporary tile files. Does not change persistent scene settings.
 
 **Cost:** 6 tiles at 320x180: ~2.2 s eevee_full, ~1.6 s eevee_fast, ~0.2 s workbench on one 122-object example scene (RTX 5090); tiling itself <25 ms  
 **Mutating:** no  
@@ -4618,8 +4618,8 @@ Render a grid contact sheet of sampled frames with pixel-font frame or custom la
 | `labels_from_markers` | boolean | no | When true and 'labels' is not given, label each tile with the name of the timeline marker at or before its frame (frame number before the first marker or for unnamed markers).; default: false |
 | `out` | string (len >= 1) | no | Output PNG path (defaults to a temp path in the session shm dir). |
 | `path` | string (len >= 1) | no | Alias for 'out' (matches session.open/session.save naming). |
-| `preview_mode` | enum("workbench" | "eevee_fast" | "eevee_full") | no | Render strategy. workbench = Blender Workbench solid/studio shading (~20 ms at 320x180; this and the timings below were measured on one 122-object example scene); no materials, lights, shadows or raytracing, and samples are ignored. Best for silhouette, framing and layout checks. eevee_fast = EEVEE with scene simplify on and simplify_subdiv=0 (~280 ms, 3.6x faster than full); materials and lighting intact; does not toggle shadows/raytracing, so no shader recompile. The default for agent observe-act loops. eevee_full = production fidelity with simplify disabled and full subdivision (~1 s+); use for final look checks.; default: "eevee_fast" |
-| `samples` | integer (min 1, max 256) | no | Render samples per tile; ignored by workbench.; default: 4 |
+| `preview_mode` | enum("scene" | "workbench" | "eevee_fast" | "eevee_full") | no | scene = the scene's engine and render settings, compositor included (matches render.frame of the frame at the tile size). workbench / eevee_fast / eevee_full = the fast preview strategies described in render.preview.; default: "scene" |
+| `samples` | integer (min 1, max 256) | no | Render samples per tile; ignored by workbench. Default: the scene's own samples in preview_mode scene, 4 in the preview modes. |
 | `tile_height` | integer (min 16, max 2048) | no | Per-frame tile height in pixels.; default: 180 |
 | `tile_width` | integer (min 16, max 2048) | no | Per-frame tile width in pixels.; default: 320 |
 | `title` | string (len <= 200) | no | Optional title drawn centred in a dark header strip across the top of the sheet (adds 11 x label_scale pixels of height). |
@@ -4631,6 +4631,7 @@ Render a grid contact sheet of sampled frames with pixel-font frame or custom la
 | --- | --- | --- |
 | `bytes` | integer | — |
 | `cols` | integer | — |
+| `engine` | string | Render engine the tiles used. |
 | `first_frame_ms` | null | number | Wall time of the first tile, measured from the render call start to its file write: includes render setup (depsgraph sync) and any shader compilation. |
 | `first_render_in_session` | boolean | True when this was the first render with this engine in this daemon process (and warmup was off), so the first tile includes one-off shader compilation. |
 | `frame_ms` | number | Average per-frame render time in milliseconds. |
@@ -4640,7 +4641,7 @@ Render a grid contact sheet of sampled frames with pixel-font frame or custom la
 | `label_position` | enum("over" | "above" | "none") | Resolved label placement. |
 | `labels` | array<string> | Label drawn on each tile, in grid order (custom text or the F001-style frame label). |
 | `path` | string | — |
-| `preview_mode` | enum("workbench" | "eevee_fast" | "eevee_full") | — |
+| `preview_mode` | enum("scene" | "workbench" | "eevee_fast" | "eevee_full") | — |
 | `rows` | integer | — |
 | `steady_frame_ms` | null | number | Mean wall time of the tiles after the first; null with a single tile. |
 | `thumbnail_base64` | null | string | Base64 PNG thumbnail when inline_thumbnail=true, else null. |
@@ -4650,7 +4651,7 @@ Render a grid contact sheet of sampled frames with pixel-font frame or custom la
 | `total_ms` | number | — |
 | `warmup_ms` | null | number | first_frame_ms - steady_frame_ms (>= 0): the one-off warm-up the first tile paid, mostly shader compilation on a cold daemon. An estimate, not a direct compile-time measurement. |
 | `warmup_render_ms` | null | number | Wall time of the throwaway warm-up frame when warmup=true, else null. |
-| `warnings` | array<string> | Problems that leave a written image suspect: EEVEE errors Blender printed during the render (e.g. 'Shadow buffer full', 'Too many lights'), and luminance sanity checks (render.frame: mean_luma far below the previous render of the same frame and settings; render.sequence: a blank frame, or a run of frames far darker than the frame just before the run in the same shot, where a camera change from camera-bound timeline markers starts a new shot). GPU allocation failures (e.g. 'Could not allocate shadow atlas. Most likely out of GPU memory.') instead fail the call with BLENDER_ERROR, details.gpu_out_of_memory=true, details.gpu_messages and the would-be result in details.result. |
+| `warnings` | array<string> | Warnings and errors Blender printed during the render (e.g. EEVEE 'Shadow buffer full', 'Too many lights'), plus notes about the request itself (e.g. stats not decoded for a file format, fewer pool workers than requested). No judgement of image content: read stats / frame_stats for that. GPU allocation failures (e.g. 'Could not allocate shadow atlas. Most likely out of GPU memory.') instead fail the call with BLENDER_ERROR, details.gpu_out_of_memory=true, details.gpu_messages and the would-be result in details.result. |
 | `width` | integer | — |
 
 #### Examples
@@ -4672,7 +4673,7 @@ Render a grid contact sheet of sampled frames with pixel-font frame or custom la
 }
 ```
 
-**Example 2:** (Nine frames sampled evenly across the scene range at eevee_fast quality)
+**Example 2:** (Nine frames sampled evenly across the scene range, rendered with the scene's own engine and settings)
 
 ```json
 {
@@ -4775,7 +4776,7 @@ Render one frame with the scene's render settings, or per-call overrides.
 | `thumbnail_base64` | null | string | Base64 PNG thumbnail when inline_thumbnail=true, else null. |
 | `thumbnail_height` | integer | null | — |
 | `thumbnail_width` | integer | null | — |
-| `warnings` | array<string> | Problems that leave a written image suspect: EEVEE errors Blender printed during the render (e.g. 'Shadow buffer full', 'Too many lights'), and luminance sanity checks (render.frame: mean_luma far below the previous render of the same frame and settings; render.sequence: a blank frame, or a run of frames far darker than the frame just before the run in the same shot, where a camera change from camera-bound timeline markers starts a new shot). GPU allocation failures (e.g. 'Could not allocate shadow atlas. Most likely out of GPU memory.') instead fail the call with BLENDER_ERROR, details.gpu_out_of_memory=true, details.gpu_messages and the would-be result in details.result. |
+| `warnings` | array<string> | Warnings and errors Blender printed during the render (e.g. EEVEE 'Shadow buffer full', 'Too many lights'), plus notes about the request itself (e.g. stats not decoded for a file format, fewer pool workers than requested). No judgement of image content: read stats / frame_stats for that. GPU allocation failures (e.g. 'Could not allocate shadow atlas. Most likely out of GPU memory.') instead fail the call with BLENDER_ERROR, details.gpu_out_of_memory=true, details.gpu_messages and the would-be result in details.result. |
 | `width` | integer | Actual pixel width after resolution percentage. |
 
 #### Examples
@@ -4852,7 +4853,7 @@ Render a fast preview still using workbench, eevee_fast or eevee_full, with pixe
 | `thumbnail_base64` | null | string | Base64 PNG thumbnail when inline_thumbnail=true, else null. |
 | `thumbnail_height` | integer | null | — |
 | `thumbnail_width` | integer | null | — |
-| `warnings` | array<string> | Problems that leave a written image suspect: EEVEE errors Blender printed during the render (e.g. 'Shadow buffer full', 'Too many lights'), and luminance sanity checks (render.frame: mean_luma far below the previous render of the same frame and settings; render.sequence: a blank frame, or a run of frames far darker than the frame just before the run in the same shot, where a camera change from camera-bound timeline markers starts a new shot). GPU allocation failures (e.g. 'Could not allocate shadow atlas. Most likely out of GPU memory.') instead fail the call with BLENDER_ERROR, details.gpu_out_of_memory=true, details.gpu_messages and the would-be result in details.result. |
+| `warnings` | array<string> | Warnings and errors Blender printed during the render (e.g. EEVEE 'Shadow buffer full', 'Too many lights'), plus notes about the request itself (e.g. stats not decoded for a file format, fewer pool workers than requested). No judgement of image content: read stats / frame_stats for that. GPU allocation failures (e.g. 'Could not allocate shadow atlas. Most likely out of GPU memory.') instead fail the call with BLENDER_ERROR, details.gpu_out_of_memory=true, details.gpu_messages and the would-be result in details.result. |
 | `width` | integer | Actual pixel width after resolution percentage. |
 
 #### Examples
@@ -4896,7 +4897,7 @@ Render a fast preview still using workbench, eevee_fast or eevee_full, with pixe
 
 Render a frame range to frame_####.png files, optionally chunked across warm workers and encoded to MP4.
 
-**Description:** Renders frame_start..frame_end (with step) into out_dir as frame_####.png. Work is split into contiguous chunks; each chunk is rendered by ONE ba_render_anim call so the render dependency graph and shaders are reused across frames, and per-chunk timings are reported. workers=1 renders in this session daemon. workers>1 (default: the pool size from pool.scale, 1 without a pool) splits the frames into that many contiguous slices across this session's warm worker daemons: the pool grows to that size if needed (clamped by max_workers and, in GPU sessions, the VRAM guard; see pool_warnings), each worker opens a copy of the session's current state and renders its slice with the same parameters, and the frames are identical to a workers=1 render (same scene, same seeds). Progress is the sum of the workers' frames; job.cancel cancels every worker's slice. frame_stats, suspect_frames and warnings are computed here over the merged sequence in frame order; fewer than two available workers falls back to rendering here, with a warning. Every expected frame file is verified to exist. Optional encode_mp4 assembles the frames with ffmpeg (H.264, yuv420p, scene fps unless fps is given). Render overrides are restored afterwards; the persistent scene settings are untouched. Returns the output directory, frame file list, chunk timings and optional video path.
+**Description:** Renders frame_start..frame_end (with step) into out_dir as frame_####.png. Work is split into contiguous chunks; each chunk is rendered by ONE ba_render_anim call so the render dependency graph and shaders are reused across frames, and per-chunk timings are reported. workers=1 renders in this session daemon. workers>1 (default: the pool size from pool.scale, 1 without a pool) splits the frames into that many contiguous slices across this session's warm worker daemons: the pool grows to that size if needed (clamped by max_workers and, in GPU sessions, the VRAM guard; see pool_warnings), each worker opens a copy of the session's current state and renders its slice with the same parameters, and the frames are identical to a workers=1 render (same scene, same seeds). Progress is the sum of the workers' frames; job.cancel cancels every worker's slice. frame_stats are computed here over the merged sequence in frame order; fewer than two available workers falls back to rendering here, with a warning. Every expected frame file is verified to exist. Optional encode_mp4 assembles the frames with ffmpeg (H.264, yuv420p, scene fps unless fps is given). Render overrides are restored afterwards; the persistent scene settings are untouched. Returns the output directory, frame file list, chunk timings and optional video path.
 
 **When to use:** Use for full animation output to disk or a review MP4. Use render.contact_sheet for quick motion review, render.frame for one final still, and render.preview for look-dev. Prefer workers>1 only when the scene has multiple parallel-safe chunks and the pool is warm.
 
@@ -4940,7 +4941,8 @@ Render a frame range to frame_####.png files, optionally chunked across warm wor
 | `first_render_in_session` | boolean | True when this was the first render with this engine in this daemon process. |
 | `frame_count` | integer (min 1) | Frames the range selects. |
 | `frame_files` | array<string> | — |
-| `frame_stats` | array<object> | Luminance of every written frame, in frame order. |
+| `frame_stats` | array<object> | Plain image stats of every written frame, in frame order (see render.frame stats). |
+| `frame_stats[].clipped_pct` | number | — |
 | `frame_stats[].frame` | integer | — |
 | `frame_stats[].is_blank` | boolean | — |
 | `frame_stats[].mean_luma` | number | — |
@@ -4948,11 +4950,10 @@ Render a frame range to frame_####.png files, optionally chunked across warm wor
 | `out_dir` | string | — |
 | `pool_warnings` | array<object> | Structured reasons fewer workers than requested rendered (MAX_WORKERS, VRAM_LIMIT, VRAM_UNKNOWN; see pool.scale); their messages are also in warnings. |
 | `steady_frame_ms` | null | number | Mean wall time of the frames that were not first in their chunk; null when every chunk has one frame. |
-| `suspect_frames` | array<integer> | Frames flagged by the luminance checks over the whole sequence (across chunks): is_blank, or every frame of a run whose mean_luma is below 0.85x the frame just before the run in the same shot (a single dark frame is a run of one; a run may last to the end of the shot or sequence, as when a chunk's later frames come out near-black). A camera change (camera-bound timeline markers) starts a new shot whose baseline is its own first frame, so a cut to a darker shot, and the first frame of a shot or of the sequence, are not flagged unless blank. Frames that are not far darker become the new baseline, so fade-ins and gradual fades are not flagged, but a fade-out with a step of 15% or more (e.g. to black at the end of a shot) is flagged from that step on. See warnings. Inspect and re-render them unless the shot is meant to darken. |
 | `total_ms` | number | — |
 | `video_path` | null | string | — |
 | `warmup_ms` | null | number | first_frame_ms - steady_frame_ms (>= 0): the one-off warm-up the first frame paid, mostly shader compilation on a cold daemon. An estimate, not a direct compile-time measurement. |
-| `warnings` | array<string> | Problems that leave a written image suspect: EEVEE errors Blender printed during the render (e.g. 'Shadow buffer full', 'Too many lights'), and luminance sanity checks (render.frame: mean_luma far below the previous render of the same frame and settings; render.sequence: a blank frame, or a run of frames far darker than the frame just before the run in the same shot, where a camera change from camera-bound timeline markers starts a new shot). GPU allocation failures (e.g. 'Could not allocate shadow atlas. Most likely out of GPU memory.') instead fail the call with BLENDER_ERROR, details.gpu_out_of_memory=true, details.gpu_messages and the would-be result in details.result. |
+| `warnings` | array<string> | Warnings and errors Blender printed during the render (e.g. EEVEE 'Shadow buffer full', 'Too many lights'), plus notes about the request itself (e.g. stats not decoded for a file format, fewer pool workers than requested). No judgement of image content: read stats / frame_stats for that. GPU allocation failures (e.g. 'Could not allocate shadow atlas. Most likely out of GPU memory.') instead fail the call with BLENDER_ERROR, details.gpu_out_of_memory=true, details.gpu_messages and the would-be result in details.result. |
 | `workers` | integer (min 1) | Daemons that rendered the frames (1 = this session daemon). |
 
 #### Examples
@@ -5424,7 +5425,7 @@ Deep-inspect one object: world matrix, bounds, mesh stats, properties, drivers a
 
 Run deterministic scene health checks and return structured errors and warnings.
 
-**Description:** Checks for a missing active camera, non-simple or invalid drivers, zero-energy lights, empty meshes, missing image files, invalid render resolution/samples, and zero-scale objects. ok is true when there are no errors; warnings do not make ok false. Every issue carries severity, a machine-readable code, the offending object/datablock (or null), and a human-readable message.
+**Description:** Checks for a missing active camera, non-simple or invalid drivers, zero-energy lights, empty meshes, missing image files, invalid render resolution/samples, and zero-scale objects. ok is true when there are no errors; warnings and info notes do not make ok false. Zero scale is reported as severity info (it is a common way to hide an object; hide_render / hide_viewport are the alternative that keeps the transform) and counts only in info_count. Every issue carries severity, a machine-readable code, the offending object/datablock (or null), and a human-readable message.
 
 **When to use:** Use before rendering or handing off a scene, and after batch edits, to catch problems that would waste a render. Use scene.inspect to read settings/objects, and scene.object_inspect to investigate one reported object. Validation is read-only, so it is safe to run repeatedly.
 
@@ -5444,11 +5445,12 @@ No parameters.
 | Field | Type | Description |
 | --- | --- | --- |
 | `error_count` | integer (min 0) | — |
+| `info_count` | integer (min 0) | Issues with severity info. |
 | `issues` | array<object> | — |
 | `issues[].code` | string | Machine-readable check code: missing_camera, non_simple_driver, invalid_driver, zero_energy_light, empty_mesh, missing_image, invalid_resolution, invalid_samples, zero_scale. |
 | `issues[].message` | string | — |
 | `issues[].object` | null | string | Offending object or datablock name; null for scene-level issues. |
-| `issues[].severity` | enum("error" | "warning") | — |
+| `issues[].severity` | enum("error" | "warning" | "info") | error makes ok false; warning and info never do. info is a plain fact about the scene (zero_scale) that is often intentional. |
 | `ok` | boolean | True when error_count is 0. |
 | `warning_count` | integer (min 0) | — |
 

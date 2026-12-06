@@ -970,8 +970,7 @@ pub struct ParallelSequence {
     pub first_frame_ms: Option<f64>,
     pub steady_frame_ms: Option<f64>,
     pub first_render_in_session: bool,
-    /// Worker warnings other than their own suspect-frame verdicts (the session judges
-    /// the merged sequence).
+    /// The workers' warnings, prefixed with their index.
     pub warnings: Vec<String>,
 }
 
@@ -989,7 +988,6 @@ pub fn render_sequence_parallel(
     out_dir: &Path,
     workers: usize,
     probe: VramProbe,
-    is_suspect_warning: fn(&str) -> bool,
 ) -> Result<(Option<ParallelSequence>, Vec<Value>), CommandError> {
     let want = workers.min(frames.len());
     let outcome = scale_pool(ctx, want, ScaleMode::AtLeast, probe)?;
@@ -1093,7 +1091,7 @@ pub fn render_sequence_parallel(
         }
         merged.first_render_in_session |= r["first_render_in_session"].as_bool() == Some(true);
         for w in r["warnings"].as_array().into_iter().flatten() {
-            if let Some(text) = w.as_str().filter(|t| !is_suspect_warning(t)) {
+            if let Some(text) = w.as_str() {
                 merged.warnings.push(format!("worker {i}: {text}"));
             }
         }

@@ -132,7 +132,7 @@ const GPU_ONLY: [(&str, &str); 9] = [
     ("render.frame", r#"{"engine": "BLENDER_WORKBENCH"}"#),
     (
         "render.contact_sheet",
-        r#"{"frames": [1, 2], "tile_width": 32, "tile_height": 18, "label_position": "none"}"#,
+        r#"{"frames": [1, 2], "tile_width": 32, "tile_height": 18, "label_position": "none", "preview_mode": "eevee_fast"}"#,
     ),
     ("session.ping", r#"{"init_gpu": true}"#),
     ("render.configure", r#"{"cycles_device": "OPTIX"}"#),

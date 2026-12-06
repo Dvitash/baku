@@ -319,14 +319,16 @@ fn rs05_render_preview_semantics() {
             "preview result missing '{required}'"
         );
     }
-    // Contact sheet shares the same preview strategy and inline thumbnail contract.
+    // Contact sheet offers the same preview strategies plus "scene" (its default: the
+    // scene's own engine and settings), and the inline thumbnail contract.
     let sheet = registry
         .get("render.contact_sheet")
         .expect("render.contact_sheet");
-    assert_eq!(
-        param_property(sheet, "preview_mode").get("enum"),
-        mode.get("enum")
-    );
+    let sheet_mode = param_property(sheet, "preview_mode");
+    assert_eq!(sheet_mode["default"], "scene");
+    let mut sheet_modes = sheet_mode["enum"].as_array().unwrap().clone();
+    assert_eq!(sheet_modes.remove(0), "scene");
+    assert_eq!(Some(&serde_json::json!(sheet_modes)), mode.get("enum"));
     assert!(
         sheet.result_schema["properties"]
             .get("thumbnail_base64")

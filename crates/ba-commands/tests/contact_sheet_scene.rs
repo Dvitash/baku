@@ -1,0 +1,160 @@
+//! render.contact_sheet renders with the scene's own engine and settings by default: on a
+//! Cycles scene with a compositor every tile equals render.frame of its frame at the tile
+//! size. Render results report plain image stats only: no luminance judgement of frames that
+//! are darker than an earlier render or than their neighbours. Cycles CPU, so it runs
+//! without a GPU.
+
+use ba_commands::{HandlerRegistry, SessionState};
+use ba_protocol::BaConfig;
+use ba_spec::SpecRegistry;
+use blender_sys::BlenderEngine;
+use serde_json::{Value, json};
+use std::path::Path;
+
+/// An emissive plane (strength 1.0 on frame 1, 0.3 from frame 2) in front of a black world,
+/// with a compositor that inverts the render.
+const SCENE: &str = r#"
+import bpy
+sc = bpy.context.scene
+for o in list(bpy.data.objects):
+    bpy.data.objects.remove(o, do_unlink=True)
+sc.world = sc.world or bpy.data.worlds.new("World")
+sc.world.use_nodes = True
+sc.world.node_tree.nodes["Background"].inputs["Strength"].default_value = 0.0
+me = bpy.data.meshes.new("Plane")
+me.from_pydata([(-1, -1, 0), (1, -1, 0), (1, 1, 0), (-1, 1, 0)], [], [(0, 1, 2, 3)])
+ob = bpy.data.objects.new("Plane", me)
+sc.collection.objects.link(ob)
+mat = bpy.data.materials.new("Glow")
+nt = mat.node_tree
+nt.nodes.clear()
+em = nt.nodes.new("ShaderNodeEmission")
+em.inputs["Color"].default_value = (0.6, 0.3, 0.1, 1)
+out = nt.nodes.new("ShaderNodeOutputMaterial")
+nt.links.new(em.outputs[0], out.inputs[0])
+me.materials.append(mat)
+cam = bpy.data.objects.new("Cam", bpy.data.cameras.new("Cam"))
+sc.collection.objects.link(cam)
+cam.location = (0.5, 0, 4)
+sc.camera = cam
+for frame, strength in [(1, 1.0), (2, 0.3)]:
+    em.inputs["Strength"].default_value = strength
+    em.inputs["Strength"].keyframe_insert("default_value", frame=frame)
+sc.frame_start, sc.frame_end = 1, 3
+ng = bpy.data.node_groups.new("Comp", "CompositorNodeTree")
+ng.interface.new_socket("Image", in_out="OUTPUT", socket_type="NodeSocketColor")
+rl = ng.nodes.new("CompositorNodeRLayers")
+inv = ng.nodes.new("CompositorNodeInvert")
+go = ng.nodes.new("NodeGroupOutput")
+ng.links.new(rl.outputs["Image"], inv.inputs["Color"])
+ng.links.new(inv.outputs[0], go.inputs[0])
+sc.compositing_node_group = ng
+sc.render.use_compositing = True
+"#;
+
+const W: u32 = 32;
+const H: u32 = 18;
+const BORDER: u32 = 2;
+
+fn rgb(path: &Path) -> image::RgbImage {
+    image::open(path)
+        .unwrap_or_else(|e| panic!("open {}: {e}", path.display()))
+        .to_rgb8()
+}
+
+fn no_warnings(result: &Value) {
+    assert_eq!(result["warnings"], json!([]), "{result}");
+}
+
+/// One Blender per process, so every case shares one test.
+#[test]
+fn contact_sheet_renders_like_render_frame_and_results_carry_plain_stats() {
+    let eng = BlenderEngine::init_default(false).expect("ba_init failed");
+    let handlers = HandlerRegistry::new();
+    let specs = SpecRegistry::load_all();
+    let mut state = SessionState::new("teartest-fix-fable-gaps");
+    let mut cfg = BaConfig {
+        gpu: false,
+        cycles_device: "CPU".into(),
+        ..BaConfig::default()
+    };
+    let mut ok = |cmd: &str, params: Value| -> Value {
+        handlers
+            .dispatch(cmd, &params, &eng, &mut state, &mut cfg, &specs)
+            .unwrap_or_else(|e| panic!("{cmd} failed: {e:?}"))
+    };
+    let dir = std::env::temp_dir().join(format!("ba_fable_gaps_{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+
+    ok("session.reset", json!({"width": W, "height": H}));
+    let setup = eng.python_exec(SCENE).expect("scene setup");
+    assert!(!setup.contains("Traceback"), "scene setup failed: {setup}");
+    ok(
+        "render.configure",
+        json!({"engine": "CYCLES", "cycles_device": "CPU", "samples": 2, "view_transform": "Standard"}),
+    );
+
+    // The default contact sheet uses the scene's engine, samples and compositor.
+    let sheet_path = dir.join("sheet.png");
+    let sheet = ok(
+        "render.contact_sheet",
+        json!({"frames": [1, 2], "cols": 2, "tile_width": W, "tile_height": H, "border": BORDER,
+               "label_position": "none", "out": sheet_path}),
+    );
+    assert_eq!(sheet["preview_mode"], "scene", "{sheet}");
+    assert_eq!(sheet["engine"], "CYCLES", "{sheet}");
+    let sheet_img = rgb(&sheet_path);
+    for (i, frame) in [1, 2].into_iter().enumerate() {
+        let path = dir.join(format!("frame_{frame}.png"));
+        let single = ok(
+            "render.frame",
+            json!({"frame": frame, "width": W, "height": H, "out": path}),
+        );
+        no_warnings(&single);
+        let x0 = BORDER + i as u32 * (W + BORDER);
+        let tile = image::imageops::crop_imm(&sheet_img, x0, BORDER, W, H).to_image();
+        assert_eq!(
+            tile.as_raw(),
+            rgb(&path).as_raw(),
+            "tile {i} differs from render.frame of frame {frame}"
+        );
+    }
+
+    // The compositor really ran: without it frame 1 is different (and darker, which is
+    // reported as plain stats, not as a warning).
+    ok(
+        "rna.set",
+        json!({"path": "scene.render.use_compositing", "value": false}),
+    );
+    let raw_path = dir.join("frame_1_raw.png");
+    let raw = ok(
+        "render.frame",
+        json!({"frame": 1, "width": W, "height": H, "out": raw_path}),
+    );
+    assert_ne!(
+        rgb(&raw_path).as_raw(),
+        rgb(&dir.join("frame_1.png")).as_raw()
+    );
+    no_warnings(&raw);
+    assert!(raw["stats"]["mean_luma"].as_f64().is_some(), "{raw}");
+
+    // A sequence that darkens from frame 2 on: per-frame stats, no verdicts.
+    let seq = ok(
+        "render.sequence",
+        json!({"frame_start": 1, "frame_end": 3, "chunk_size": 2, "out_dir": dir.join("seq")}),
+    );
+    no_warnings(&seq);
+    assert!(seq.get("suspect_frames").is_none(), "{seq}");
+    let stats = seq["frame_stats"].as_array().expect("frame_stats");
+    assert_eq!(stats.len(), 3, "{seq}");
+    for s in stats {
+        for key in ["frame", "mean_luma", "clipped_pct", "is_blank"] {
+            assert!(s.get(key).is_some(), "{key} missing in {s}");
+        }
+    }
+    let luma = |i: usize| stats[i]["mean_luma"].as_f64().unwrap();
+    assert!(luma(1) < 0.85 * luma(0), "frame 2 is not darker: {seq}");
+
+    let _ = std::fs::remove_dir_all(&dir);
+}

@@ -117,13 +117,11 @@ inspect -> snapshot (if risky) -> act -> preview / contact sheet -> inspect + va
 5. **Inspect and validate again.** `scene.inspect` or `scene.object_inspect` for
    structure, `snapshot.diff` for a precise change list, `scene.validate` before
    calling a milestone done. Read `is_blank`, `mean_luma` and `clipped_pct` rather
-   than assuming a render worked. Also read every render result's `warnings`: they
-   carry EEVEE errors Blender printed (shadow buffer full, too many lights) and
-   luminance sanity checks (a frame far darker than the previous render of the same
-   frame, or a run of sequence frames far darker than the frame before the run in the
-   same shot; a fast fade to black within a shot is flagged too, a camera cut is not).
-   These are hints, never failures: cuts, blackouts and flashes are often dark on
-   purpose. If a flagged frame isn't meant to be dark, look at it and re-render it.
+   than assuming a render worked (`render.sequence` reports them per frame in
+   `frame_stats`). Also read every render result's `warnings`: they carry the warnings
+   and errors Blender printed (EEVEE shadow buffer full, too many lights). ba doesn't
+   judge image content: whether a dark, bright or changed frame is intended is your
+   call, so compare the numbers or look at the image.
 
 6. **Keep or restore.** If wrong, `snapshot.restore` and try a different branch.
    Do not stack speculative changes on a broken scene.
@@ -155,7 +153,14 @@ question:
 - `render.frame` renders one final still at scene resolution/samples.
 - `render.contact_sheet` renders a frame range with **one** `RE_RenderAnim` call
   (builds the render depsgraph once), then tiles and labels it in pure Rust. Cheaper
-  than N separate previews.
+  than N separate previews. By default (`preview_mode: "scene"`) tiles use the scene's
+  own engine, samples and compositor, so each tile matches `render.frame` of that frame
+  at the tile size (Cycles, shader and compositor looks included); pass
+  `preview_mode` `workbench` / `eevee_fast` / `eevee_full` for a fast preview sheet.
+- The Cycles compute backend (CPU, OPTIX, CUDA, ...) is a Blender preference, not saved
+  in the .blend. `render.configure {"cycles_device": "AUTO"}` (or a switch to CYCLES,
+  which applies the config default) sets it; a .blend that opens already on Cycles
+  renders on the CPU until you do.
 - `render.sequence` renders a frame range in chunks (one `RE_RenderAnim` per chunk) and
   can encode MP4. With `workers: N` (default: the pool size) it splits the frames across
   the session's warm workers (section 6). Use it only after the look and timing are
@@ -245,8 +250,7 @@ interactive look-dev:
   - `render.sequence {"workers": N}` (default: the pool size, 1 without a pool) grows the
     pool if needed. It saves the session's state, has each worker open it, and gives each
     worker a contiguous slice of the frames. It then merges the results in frame order:
-    the same frame files, `frame_stats`, suspect frames (judged over the whole merged
-    sequence) and optional MP4 as a single-daemon render. The frames are pixel-identical
+    the same frame files, `frame_stats` and optional MP4 as a single-daemon render. The frames are pixel-identical
     (tested with Cycles CPU, EEVEE and Workbench). Progress sums the workers' frames, and
     `job.cancel` cancels every slice.
   - `pool.prewarm` warms this daemon and every worker (`workers: N` grows the pool first).
@@ -348,6 +352,15 @@ that need Python (comprehensions, imports, arbitrary calls) are rejected with
 first; opt in only for trusted local work, and expect the driver not to evaluate in a
 `.blend` opened with auto-exec disabled. `scene.validate` flags unsafe drivers.
 
+**Driver values near 0 and 1 snap (stock Blender).** A new driver's F-curve maps the
+expression's value through two default keyframes, (0, 0) and (1, 1), and Blender's
+keyframe lookup treats any input within 0.0001 of a key as on that key. So an
+expression that evaluates to `0.0001` (or `1e-4`, `0.00009`) gives 0.0 and `0.99995`
+gives 1.0, while `0.00015` or `-0.0001` pass through. This is the same in stock
+`blender -b` (Python `driver_add`) and for simple and Python expressions alike. For tiny
+values, scale them up in the expression and down elsewhere, or drop the keyframes
+(`python.exec`: `fcurve.keyframe_points.clear()`) so the value passes through as is.
+
 Keyframes use Blender 5.x layered actions with per-key interpolation and easing.
 `frame_step: N` adds a `STEPPED` F-modifier that holds each pose for N frames
 (`frame_offset` aligns the holds, default 1; omit both for continuous motion):
@@ -430,7 +443,9 @@ force a context override blindly.
 9. Contact sheets, then the final sequence.
 
 `scene.validate` reports missing cameras, unsafe/invalid drivers, zero-energy lights
-and empty meshes before they waste a render.
+and empty meshes before they waste a render. Zero-scale objects are an `info` note
+(scale 0 is a common way to hide something; `hide_render` / `hide_viewport` hide it
+and keep the transform); info never makes `ok` false.
 
 ## 12. Errors and recovery
 
