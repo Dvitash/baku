@@ -5,13 +5,14 @@
 
 // The harness's API is wider than the tests in this binary use yet.
 #![allow(dead_code, unused_imports)]
+mod frontdoors;
 mod harness;
 mod model;
 
 fn tests() -> Vec<Box<dyn tear_host::ErasedTest>> {
     let mut tests: Vec<Box<dyn tear_host::ErasedTest>> = Vec::new();
     // Each test module adds itself here: tests.extend(<module>::tests());
-    tests.extend(Vec::new());
+    tests.extend(frontdoors::tests());
     tests
 }
 
