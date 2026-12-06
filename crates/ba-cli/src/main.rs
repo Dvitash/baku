@@ -410,8 +410,9 @@ fn run_mcp(globals: &Globals, args: McpArgs) -> i32 {
                     .session_per_client
                     .then(|| globals.session.clone().unwrap_or_else(|| "mcp".to_string())),
                 max_sessions: args.max_sessions.unwrap_or(ba_mcp::DEFAULT_MAX_SESSIONS),
+                output_schema: !args.no_output_schema,
             },
         ),
-        None => ba_mcp::run_mcp_stdio(&session),
+        None => ba_mcp::run_mcp_stdio(&session, !args.no_output_schema),
     }
 }

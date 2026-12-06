@@ -118,10 +118,13 @@ below, and often `details`. *Retryable* means the same call may succeed unchange
 - **Success:** `structuredContent` is the command's result object, exactly as on the
   socket. It validates against the tool's `outputSchema` in `tools/list`, a compact
   projection of the spec's `result_schema` (types, enums, `const`, the root's
-  `required`, two levels of keys; `ba_describe` has the full schema). Tools that list
-  `background` may also return the job acceptance `{accepted, background: true,
-  job_id, state, ...}`, so their `outputSchema` is `anyOf` [result, acceptance]. The
-  text block is the same JSON; rendering commands add an `image` block.
+  `required`, two levels of keys; `ba_describe` has the full schema). Every tool
+  except `job_*` accepts `background: true` and then returns the job acceptance
+  `{accepted, background: true, job_id, state, ...}` instead, so its `outputSchema` is
+  `anyOf` [result, `{background: true, job_id}`]. The text block is the same JSON;
+  rendering commands add an `image` block. `ba mcp --no-output-schema` omits
+  `outputSchema` from `tools/list` (results are unchanged), for direct-MCP clients that
+  send every tool definition to the model on each step.
 - **Error:** `isError: true`, `structuredContent` is the error object below, and the
   text block is one line `CODE: message (params: ...) Fix: hint` followed by the
   error object as JSON on a second line. Errors raised in

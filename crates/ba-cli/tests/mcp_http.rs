@@ -794,6 +794,39 @@ fn http_sessions_bind_per_mcp_session_against_fake_daemons() {
     assert_eq!(server.stop(), 0);
 }
 
+/// `--no-output-schema` leaves every outputSchema (ba_session_use's too) out of the
+/// HTTP tools/list; results keep structuredContent.
+#[test]
+fn http_no_output_schema() {
+    let dir = TempDir::new("noout");
+    let socket = start_fake_daemon(dir.path(), "http-noout");
+    let socket_env = socket.display().to_string();
+    let server = Server::start(
+        dir.path(),
+        &["--session", "http-noout", "--no-output-schema"],
+        &[("BLENDER_AGENT_SOCKET", socket_env.as_str())],
+    );
+    let auth = format!("Bearer {}", server.token);
+    let mut conn = server.connect();
+    let (session, _) = handshake_as(&mut conn, &auth, None, "t");
+    let headers = [
+        ("Authorization", auth.as_str()),
+        ("Mcp-Session-Id", session.as_str()),
+    ];
+    let list = conn
+        .send("POST", &headers, &rpc(2, "tools/list", json!({})))
+        .json();
+    let tools = list["result"]["tools"].as_array().expect("tools");
+    assert!(tools.iter().any(|tool| tool["name"] == "ba_session_use"));
+    assert!(
+        tools.iter().all(|tool| tool.get("outputSchema").is_none()),
+        "{list}"
+    );
+    let (is_error, ping) = call_tool(&mut conn, &auth, &session, "session_ping", json!({}));
+    assert!(!is_error && ping["pong"] == true, "{ping}");
+    assert_eq!(server.stop(), 0);
+}
+
 #[test]
 fn http_idle_sessions_free_their_slot() {
     let dir = TempDir::new("idle");

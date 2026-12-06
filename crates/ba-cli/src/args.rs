@@ -139,9 +139,11 @@ pub struct McpArgs {
     pub allow_remote: bool,
     pub session_per_client: bool,
     pub max_sessions: Option<usize>,
+    /// Leave each tool's outputSchema out of tools/list.
+    pub no_output_schema: bool,
 }
 
-const MCP_USAGE: &str = "Usage: ba mcp [--session NAME] [--runtime-dir PATH] [--listen ADDR [--token-file PATH] [--session-per-client] [--max-sessions N] [--allow-remote]]";
+const MCP_USAGE: &str = "Usage: ba mcp [--session NAME] [--runtime-dir PATH] [--no-output-schema] [--listen ADDR [--token-file PATH] [--session-per-client] [--max-sessions N] [--allow-remote]]";
 
 fn parse_mcp_args(rest: &[String]) -> Result<McpArgs, CliError> {
     let mut args = McpArgs::default();
@@ -174,6 +176,7 @@ fn parse_mcp_args(rest: &[String]) -> Result<McpArgs, CliError> {
                     .with_hint(MCP_USAGE)
                 })?);
             }
+            "--no-output-schema" if inline.is_none() => args.no_output_schema = true,
             _ => {
                 return Err(
                     CliError::parse(format!("unexpected argument '{arg}' for mcp"))
@@ -627,6 +630,9 @@ mod tests {
             }
             other => panic!("unexpected: {other:?}"),
         }
+        let flag = parse_mcp_args(&["--no-output-schema".to_string()]).unwrap();
+        assert!(flag.no_output_schema && flag.listen.is_none());
+        assert!(parse_mcp_args(&["--no-output-schema=1".to_string()]).is_err());
         assert!(parse_mcp_args(&["--allow-remote".to_string()]).is_err());
         let per_client: Vec<String> = [
             "--listen",

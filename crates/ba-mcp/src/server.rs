@@ -24,14 +24,14 @@ pub const SUPPORTED_PROTOCOL_VERSIONS: &[&str] =
 
 pub const MCP_INSTRUCTIONS: &str = "blender-agent exposes one tool per blender-agent command \
 (title = command name). Every tool returns its result as structuredContent (typed by the \
-tool's outputSchema) and as JSON text; commands that render attach an inline PNG image \
+tool's outputSchema unless the server runs with --no-output-schema) and as JSON text; commands that render attach an inline PNG image \
 content block as well. A failed call has isError true, structuredContent {code, message, \
 retryable, fix_hint, params, details}, and text: a line starting with the code (\"NOT_FOUND: \
 ...\"), then that object as JSON. Tool schemas are \
 compact: call ba_describe {\"command\": \"<name>\"} for a command's full parameter text, \
-examples, result schema, side effects and cost. Tools that list background (renders, bakes, \
-python, import/export, open/save) run as a job with background: true (plus priority, \
-job_name) and return {job_id}; follow with job_wait. Prefer scene_inspect before mutating and \
+examples, result schema, side effects and cost. Any tool except job_* runs as a job with \
+background: true (plus priority, job_name; listed on the long-running tools) and returns \
+{background: true, job_id}; follow with job_wait. Prefer scene_inspect before mutating and \
 snapshot_save before risky edits.";
 
 const MAX_MESSAGE_BYTES: usize = 32 * 1024 * 1024;
@@ -46,6 +46,7 @@ pub struct McpServer {
     protocol_version: String,
     instructions: String,
     progress: Option<ProgressSink>,
+    output_schema: bool,
 }
 
 impl McpServer {
@@ -73,6 +74,7 @@ impl McpServer {
             protocol_version: DEFAULT_PROTOCOL_VERSION.to_string(),
             instructions: MCP_INSTRUCTIONS.to_string(),
             progress: None,
+            output_schema: true,
         }
     }
 
@@ -85,6 +87,13 @@ impl McpServer {
 
     pub fn set_instructions(&mut self, instructions: impl Into<String>) {
         self.instructions = instructions.into();
+    }
+
+    /// List each tool's outputSchema in tools/list (the default). Off for direct-MCP
+    /// clients that send every tool definition to the model on each step; results
+    /// still carry structuredContent and the same JSON as text.
+    pub fn set_output_schema(&mut self, enabled: bool) {
+        self.output_schema = enabled;
     }
 
     pub fn tool_count(&self) -> usize {
@@ -315,7 +324,15 @@ impl McpServer {
         {
             return Err(ProtocolError::invalid_params("'cursor' must be a string"));
         }
-        Ok(json!({"tools": self.tools.definitions()}))
+        let mut tools = self.tools.definitions();
+        if !self.output_schema {
+            for tool in &mut tools {
+                if let Some(tool) = tool.as_object_mut() {
+                    tool.remove("outputSchema");
+                }
+            }
+        }
+        Ok(json!({"tools": tools}))
     }
 
     fn call_tool(&mut self, params: Value) -> Result<Value, ProtocolError> {

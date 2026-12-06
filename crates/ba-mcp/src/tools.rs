@@ -221,17 +221,13 @@ pub fn input_schema(spec: &CommandSpec) -> Value {
     schema
 }
 
-/// What a long-running tool returns instead of its result when called with
-/// `background: true` (the daemon's job acceptance).
+/// What a tool returns instead of its result when called with `background: true`
+/// (the daemon's job acceptance), reduced to the keys a script needs: repeated in
+/// every job-accepting tool's outputSchema, so it stays minimal.
 fn job_accepted_schema() -> Value {
     json!({
         "type": "object",
-        "properties": {
-            "accepted": {"type": "boolean"},
-            "background": {"const": true},
-            "job_id": {"type": "string"},
-            "state": {"type": "string"}
-        },
+        "properties": {"background": {"const": true}, "job_id": {"type": "string"}},
         "required": ["background", "job_id"]
     })
 }
@@ -246,8 +242,9 @@ fn job_accepted_schema() -> Value {
 /// - Kept: type, enum and const down to [`OUTPUT_MAX_DEPTH`], and the root's
 ///   required keys; deeper nodes and repeated subschemas collapse to their type.
 ///   Descriptions, bounds and closed objects are dropped.
-/// - Tools that list the job options may also return the job acceptance, so their
-///   schema is `anyOf` [result, acceptance] under `type: object`.
+/// - Every tool that accepts the job options (all but `job.*`, whether or not its
+///   inputSchema lists them) may return the job acceptance instead, so its schema
+///   is `anyOf` [result, acceptance] under `type: object`.
 pub fn output_schema(spec: &CommandSpec) -> Value {
     let mut root = match &spec.result_schema {
         Value::Object(object) => object.clone(),
@@ -256,7 +253,7 @@ pub fn output_schema(spec: &CommandSpec) -> Value {
     merge_root_alternatives(&mut root, true);
     let mut schema = slim(&Value::Object(root), 0, &mut BTreeSet::new(), OUTPUT);
     schema["type"] = json!("object");
-    if accepts_job_options(&spec.name) && LONG_RUNNING_COMMANDS.contains(&spec.name.as_str()) {
+    if accepts_job_options(&spec.name) {
         schema = json!({"type": "object", "anyOf": [schema, job_accepted_schema()]});
     }
     schema

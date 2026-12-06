@@ -57,7 +57,7 @@ const MAX_SESSIONS: usize = 1024;
 const IDLE_TIMEOUT: Duration = Duration::from_secs(120);
 const WRITE_TIMEOUT: Duration = Duration::from_secs(60);
 
-#[derive(Debug, Clone, Default)]
+#[derive(Debug, Clone)]
 pub struct HttpOptions {
     /// Address to bind, for example 127.0.0.1:8765 (port 0 picks a free one).
     pub listen: String,
@@ -71,6 +71,8 @@ pub struct HttpOptions {
     pub per_client_prefix: Option<String>,
     /// Most blender-agent sessions with a live daemon connection at once.
     pub max_sessions: usize,
+    /// List each tool's outputSchema (see [`McpServer::set_output_schema`]).
+    pub output_schema: bool,
 }
 
 pub const DEFAULT_MAX_SESSIONS: usize = 4;
@@ -138,6 +140,7 @@ fn serve(session_id: &str, options: HttpOptions) -> Result<(), String> {
             running: AtomicUsize::new(0),
         }),
         ba: Mutex::new(HashMap::new()),
+        output_schema: options.output_schema,
         sessions: Mutex::new(HashMap::new()),
         stopping: Mutex::new(Vec::new()),
         active: AtomicUsize::new(0),
@@ -254,6 +257,8 @@ struct Shared {
     sessions: Mutex<HashMap<String, McpSession>>,
     /// Background stops of released sessions, joined before the server exits.
     stopping: Mutex<Vec<std::thread::JoinHandle<()>>>,
+    /// Passed to every session's MCP servers (`--no-output-schema` turns it off).
+    output_schema: bool,
     active: AtomicUsize,
     shutdown: AtomicBool,
 }
@@ -275,7 +280,11 @@ impl Shared {
         let mut options = self.base_options.clone();
         options.session_id = name.to_string();
         BaEntry {
-            session: Arc::new(BaSession::new(options, self.limit.clone())),
+            session: Arc::new(BaSession::new(
+                options,
+                self.limit.clone(),
+                self.output_schema,
+            )),
             bindings: 0,
             pinned: false,
         }
@@ -427,12 +436,13 @@ struct BaSession {
     gate: DaemonGate,
     worker_options: SessionClientOptions,
     servers: Mutex<Vec<McpServer>>,
+    output_schema: bool,
     in_flight: AtomicUsize,
     last_used: Mutex<Instant>,
 }
 
 impl BaSession {
-    fn new(options: SessionClientOptions, limit: Arc<Limit>) -> Self {
+    fn new(options: SessionClientOptions, limit: Arc<Limit>, output_schema: bool) -> Self {
         let mut worker_options = options.clone();
         worker_options.autostart = false;
         Self {
@@ -445,6 +455,7 @@ impl BaSession {
             },
             worker_options,
             servers: Mutex::new(Vec::new()),
+            output_schema,
             in_flight: AtomicUsize::new(0),
             last_used: Mutex::new(Instant::now()),
         }
@@ -460,7 +471,9 @@ impl BaSession {
             inner: SessionClient::new(self.worker_options.clone()),
             session: self.clone(),
         };
-        McpServer::new(Box::new(client))
+        let mut server = McpServer::new(Box::new(client));
+        server.set_output_schema(self.output_schema);
+        server
     }
 
     fn checkin(&self, mut server: McpServer) {
@@ -902,7 +915,11 @@ fn dispatch_one(
         match method.as_str() {
             "tools/list" => {
                 if let Some(tools) = result.get_mut("tools").and_then(Value::as_array_mut) {
-                    tools.push(session_tool_definition());
+                    let mut tool = session_tool_definition();
+                    if !shared.output_schema {
+                        tool.as_object_mut().map(|tool| tool.remove("outputSchema"));
+                    }
+                    tools.push(tool);
                 }
             }
             "initialize" => {

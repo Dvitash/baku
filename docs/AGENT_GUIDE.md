@@ -666,7 +666,9 @@ discards its snapshots, crashed daemons' included.
   mode can chain `(await tools.ba.scene_inspect({})).objects`) and the same JSON as
   text. A failed call's text starts with its code (`NOT_FOUND: ...`), then the error
   object as JSON on the next line; OpenCode code mode throws that text as the Error
-  message (docs/PROTOCOL.md section 6).
+  message (docs/PROTOCOL.md section 6). `ba mcp --no-output-schema` leaves the
+  outputSchemas out of tools/list for direct-MCP clients that send every tool
+  definition to the model each step; keep the default for code mode.
 
 ## 14. Anti-patterns
 

@@ -11,11 +11,13 @@ use std::time::Duration;
 /// The session comes from the argument, then BLENDER_AGENT_SESSION. An explicit
 /// BLENDER_AGENT_SOCKET attaches to an existing daemon; otherwise a daemon may
 /// be started (BLENDER_AGENT_MCP_AUTOSTART=0 disables that).
-pub fn run_mcp_stdio(session_id: &str) -> i32 {
+/// `output_schema` lists each tool's outputSchema (see [`McpServer::set_output_schema`]).
+pub fn run_mcp_stdio(session_id: &str, output_schema: bool) -> i32 {
     let session = session_name(session_id);
     let debug = env_flag("BLENDER_AGENT_MCP_DEBUG").unwrap_or(false);
     let client = SessionClient::new(session_client_options(&session));
     let mut server = McpServer::new(Box::new(client));
+    server.set_output_schema(output_schema);
 
     let stdin = io::stdin();
     let stdout = io::stdout();

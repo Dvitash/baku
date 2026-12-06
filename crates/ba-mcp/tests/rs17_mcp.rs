@@ -17,7 +17,7 @@ use ba_mcp::tools::{DESCRIBE_TOOL, input_schema, json_types, output_schema};
 use ba_mcp::{McpServer, SERVER_NAME, SERVER_VERSION, tool_count};
 use ba_protocol::error::{ErrorBody, ErrorCode};
 use ba_protocol::{Request, Response, read_frame, write_frame};
-use ba_spec::job_options::{JOB_OPTION_KEYS, LONG_RUNNING_COMMANDS};
+use ba_spec::job_options::{JOB_OPTION_KEYS, LONG_RUNNING_COMMANDS, accepts_job_options};
 use ba_spec::validate_params;
 use ba_spec::{CommandExample, CommandPlane, CommandSpec, SpecRegistry};
 use base64::Engine;
@@ -293,8 +293,9 @@ fn tools_list_is_generated_from_registry() {
 
 /// Per-tool regression guard on the compact JSON of tools/list (o200k_base counts
 /// about one token per 4.1 bytes of it). The total grows with every new command, so
-/// it is only printed; each tool and the average tool size are capped, the
-/// outputSchema separately from the rest of the tool.
+/// it is only printed (with and without outputSchemas); each tool's description and
+/// inputSchema (the tool without its outputSchema, as `--no-output-schema` lists it)
+/// and the average are capped, and the outputSchemas separately.
 #[test]
 fn tools_list_tools_stay_compact() {
     // About 1,500 tokens.
@@ -303,48 +304,60 @@ fn tools_list_tools_stay_compact() {
     const MAX_AVERAGE_TOOL_BYTES: usize = 1_000;
     // About 750 tokens; the largest (render.contact_sheet) was 2,937 bytes.
     const MAX_OUTPUT_SCHEMA_BYTES: usize = 3_500;
-    // About 740 bytes per outputSchema when the cap was set.
-    const MAX_AVERAGE_OUTPUT_SCHEMA_BYTES: usize = 850;
+    // About 860 bytes per outputSchema (job acceptance on every job-accepting tool)
+    // when the cap was set.
+    const MAX_AVERAGE_OUTPUT_SCHEMA_BYTES: usize = 950;
     let tools = ba_mcp::tool_definitions();
-    let total = serde_json::to_string(&json!({"tools": tools}))
-        .unwrap()
-        .len();
-    let mut sizes = Vec::new();
+    let mut with = Vec::new();
+    let mut without = Vec::new();
     let mut output_sizes = Vec::new();
     for tool in &tools {
         let name = tool["name"].as_str().unwrap();
-        let output = tool["outputSchema"].to_string().len();
         let mut rest = tool.clone();
         rest.as_object_mut().unwrap().remove("outputSchema");
-        sizes.push((rest.to_string().len(), name));
-        output_sizes.push((output, name));
+        with.push((tool.to_string().len(), name));
+        without.push((rest.to_string().len(), name));
+        output_sizes.push((tool["outputSchema"].to_string().len(), name));
+    }
+    let stats = |sizes: &[(usize, &str)]| {
+        let sum: usize = sizes.iter().map(|(bytes, _)| bytes).sum();
+        let (largest, name) = sizes.iter().copied().max().unwrap();
+        (sum, sum / sizes.len(), largest, name.to_string())
+    };
+    for (label, sizes) in [
+        ("tools/list with outputSchema", &with),
+        (
+            "tools/list without outputSchema (--no-output-schema)",
+            &without,
+        ),
+        ("outputSchemas alone", &output_sizes),
+    ] {
+        let (sum, average, largest, name) = stats(sizes);
+        println!(
+            "{label}: {sum} bytes, {} tools, average {average} bytes, largest {name} {largest} bytes",
+            sizes.len()
+        );
     }
     let fix = "keep long text in the spec's description, which ba_describe serves";
     let output_fix =
         "deep or repeated result structure collapses to its type (tools::output_schema)";
     for (label, sizes, cap, average_cap, fix) in [
         (
-            "tools without outputSchema",
-            &sizes,
+            "tool without outputSchema",
+            &without,
             MAX_TOOL_BYTES,
             MAX_AVERAGE_TOOL_BYTES,
             fix,
         ),
         (
-            "outputSchemas",
+            "outputSchema",
             &output_sizes,
             MAX_OUTPUT_SCHEMA_BYTES,
             MAX_AVERAGE_OUTPUT_SCHEMA_BYTES,
             output_fix,
         ),
     ] {
-        let sum: usize = sizes.iter().map(|(bytes, _)| bytes).sum();
-        let (largest, largest_name) = sizes.iter().copied().max().unwrap();
-        let average = sum / sizes.len();
-        println!(
-            "{label}: {sum} bytes, {} tools, average {average} bytes, largest {largest_name} {largest} bytes",
-            sizes.len()
-        );
+        let (_, average, _, _) = stats(sizes);
         for (bytes, name) in sizes {
             assert!(
                 *bytes <= cap,
@@ -356,11 +369,39 @@ fn tools_list_tools_stay_compact() {
             "{label}: average {average} bytes (cap {average_cap}): {fix}"
         );
     }
-    println!("tools/list: {total} bytes");
+}
+
+/// `--no-output-schema` (McpServer::set_output_schema(false)) drops only the
+/// outputSchemas from tools/list; tools/call results keep structuredContent.
+#[test]
+fn output_schema_can_be_left_out_of_tools_list() {
+    let fake = FakeClient::ok(json!({"pong": true}));
+    let mut mcp = McpServer::try_new(Box::new(fake), SpecRegistry::load_all()).unwrap();
+    let list = json!({"jsonrpc": "2.0", "id": 1, "method": "tools/list"});
+    let with = roundtrip(&mut mcp, std::slice::from_ref(&list));
+    mcp.set_output_schema(false);
+    let responses = roundtrip(
+        &mut mcp,
+        &[
+            list,
+            json!({"jsonrpc": "2.0", "id": 2, "method": "tools/call", "params": {"name": "session_ping", "arguments": {}}}),
+        ],
+    );
+    let with = with[0]["result"]["tools"].as_array().unwrap();
+    let without = responses[0]["result"]["tools"].as_array().unwrap();
+    assert_eq!(with.len(), without.len());
+    for (a, b) in with.iter().zip(without) {
+        assert!(a["outputSchema"].is_object());
+        assert!(b.get("outputSchema").is_none());
+        let mut a = a.clone();
+        a.as_object_mut().unwrap().remove("outputSchema");
+        assert_eq!(&a, b);
+    }
+    assert_eq!(text_payload(&responses[1]), json!({"pong": true}));
 }
 
 /// Every outputSchema is a plain JSON Schema 2020-12 object schema (no $ref); a
-/// root `anyOf` only for tools that may return a job acceptance instead.
+/// root `anyOf` exactly on the tools that accept the job options (all but job_*).
 #[test]
 fn every_output_schema_is_plain_json_schema_2020_12() {
     let mut errs = Vec::new();
@@ -370,9 +411,9 @@ fn every_output_schema_is_plain_json_schema_2020_12() {
         assert_eq!(schema["type"], "object", "{name}");
         assert!(!schema.to_string().contains("\"$ref\""), "{name}");
         check_2020_12(schema, name, &mut errs);
-        let long_running = SpecRegistry::find_command(tool["title"].as_str().unwrap_or_default())
-            .is_some_and(|spec| LONG_RUNNING_COMMANDS.contains(&spec.name.as_str()));
-        assert_eq!(schema.get("anyOf").is_some(), long_running, "{name}");
+        let job = SpecRegistry::find_command(tool["title"].as_str().unwrap_or_default())
+            .is_some_and(|spec| accepts_job_options(&spec.name));
+        assert_eq!(schema.get("anyOf").is_some(), job, "{name}");
         assert!(
             schema.get("oneOf").is_none() && schema.get("allOf").is_none(),
             "{name}"
@@ -381,17 +422,54 @@ fn every_output_schema_is_plain_json_schema_2020_12() {
     assert!(errs.is_empty(), "{errs:#?}");
 }
 
-/// A background call's job acceptance is valid structuredContent for every tool
-/// that lists the job options. Real results are checked against the projection in
-/// ba-commands' spec_result_schema.
+/// A background call's job acceptance (as server.rs submit_job answers) is valid
+/// structuredContent for every job-accepting tool, also the ones whose inputSchema
+/// does not list the job options. Real results are checked against the projection
+/// in ba-commands' spec_result_schema.
 #[test]
-fn output_schemas_accept_the_job_acceptance_on_long_running_tools() {
-    let accepted = json!({"accepted": true, "background": true, "job_id": "job-000001", "cmd": "render.frame", "state": "queued", "priority": 5, "priority_label": "normal", "hint": "Call job.wait"});
-    for name in LONG_RUNNING_COMMANDS {
-        let spec = SpecRegistry::find_command(name).unwrap();
-        let errs = validate_params(&accepted, &output_schema(&spec));
-        assert!(errs.is_empty(), "{name}: {errs:?}");
+fn output_schemas_accept_the_job_acceptance_on_every_job_accepting_tool() {
+    let accepted = |cmd: &str| json!({"accepted": true, "background": true, "job_id": "job-000001", "cmd": cmd, "state": "queued", "priority": 5, "priority_label": "normal", "hint": "Call job.wait"});
+    let registry = SpecRegistry::load_all();
+    let mut checked = 0;
+    for spec in registry.all() {
+        let errs = validate_params(&accepted(&spec.name), &output_schema(spec));
+        assert_eq!(
+            errs.is_empty(),
+            accepts_job_options(&spec.name),
+            "{}: {errs:?}",
+            spec.name
+        );
+        checked += 1;
     }
+    assert!(checked > LONG_RUNNING_COMMANDS.len());
+
+    // scene_inspect does not list background, but a background call through the server
+    // still returns structuredContent that validates against its outputSchema.
+    let fake = FakeClient::ok(accepted("scene.inspect"));
+    let mut mcp = McpServer::try_new(Box::new(fake.clone()), SpecRegistry::load_all()).unwrap();
+    let responses = roundtrip(
+        &mut mcp,
+        &[
+            json!({"jsonrpc": "2.0", "id": 1, "method": "tools/list"}),
+            json!({"jsonrpc": "2.0", "id": 2, "method": "tools/call", "params": {"name": "scene_inspect", "arguments": {"background": true}}}),
+        ],
+    );
+    let tool = responses[0]["result"]["tools"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|tool| tool["name"] == "scene_inspect")
+        .unwrap()
+        .clone();
+    assert!(tool["inputSchema"]["properties"]["background"].is_null());
+    let structured = text_payload(&responses[1]);
+    assert_eq!(structured["job_id"], "job-000001");
+    let errs = validate_params(&structured, &tool["outputSchema"]);
+    assert!(errs.is_empty(), "{errs:?}");
+    assert_eq!(
+        fake.calls(),
+        vec![("scene.inspect".to_string(), json!({"background": true}))]
+    );
 }
 
 /// The spec's root properties, with root anyOf/oneOf branch properties folded in.

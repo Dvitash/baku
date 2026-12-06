@@ -237,6 +237,13 @@ Like the CLI, `ba mcp` auto-starts its session daemon with the GPU when its envi
 sets `BLENDER_AGENT_GPU=1` (add `"env": {"BLENDER_AGENT_GPU": "1"}` above); EEVEE and
 Cycles GPU renders need it.
 
+Each tool carries an `outputSchema` (the result's shape) and returns its result as
+`structuredContent` and as JSON text. Keep the default for code mode (OpenCode's
+`tools.ba.*` scripts get typed return values from it) and for clients that use
+`structuredContent`. For direct-MCP clients that send every tool definition to the
+model on each step, start `ba mcp --no-output-schema` (stdio or `--listen`): tools/list
+drops the outputSchemas (about half its size) and results are unchanged.
+
 #### MCP over HTTP (agents on another machine)
 
 `ba mcp --listen ADDR` serves the same tools over MCP Streamable HTTP at
