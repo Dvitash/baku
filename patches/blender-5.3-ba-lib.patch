@@ -717,10 +717,10 @@ index 75b66379..4d5aa553 100644
          TARGETS blender_cpu_check
 diff --git a/source/creator/ba_shim.cc b/source/creator/ba_shim.cc
 new file mode 100644
-index 00000000..b61f976c
+index 00000000..bd884c37
 --- /dev/null
 +++ b/source/creator/ba_shim.cc
-@@ -0,0 +1,2778 @@
+@@ -0,0 +1,2820 @@
 +/* SPDX-FileCopyrightText: 2026 blender-agent contributors
 + * SPDX-License-Identifier: GPL-3.0-or-later
 + */
@@ -936,12 +936,50 @@ index 00000000..b61f976c
 +  return -1;
 +}
 +
++/* Copy of the scene's Cycles settings (the add-on's "cycles" property group) at the last Cycles
++ * render. Cycles' persistent data keeps sample-count dependent state (lowering samples from 4 to
++ * 1 gave a different image than a cold render, as in stock with use_persistent_data), so any
++ * change of these settings starts the next Cycles render cold. */
++static IDProperty *g_last_cycles_settings = nullptr;
++
++static const IDProperty *scene_cycles_settings(Scene *scene)
++{
++  if (IDProperty *sys = IDP_ID_system_properties_get(&scene->id)) {
++    if (const IDProperty *p = IDP_GetPropertyFromGroup_null(sys, "cycles")) {
++      return p;
++    }
++  }
++  if (IDProperty *props = IDP_GetProperties(&scene->id)) {
++    return IDP_GetPropertyFromGroup_null(props, "cycles");
++  }
++  return nullptr;
++}
++
++static bool cycles_settings_changed(Scene *scene)
++{
++  if (!STREQ(scene->r.engine, "CYCLES")) {
++    return false;
++  }
++  const IDProperty *cur = scene_cycles_settings(scene);
++  const bool changed = !((g_last_cycles_settings == nullptr && cur == nullptr) ||
++                         (g_last_cycles_settings && cur &&
++                          IDP_EqualsProperties(g_last_cycles_settings, cur)));
++  if (changed) {
++    if (g_last_cycles_settings) {
++      IDP_FreeProperty(g_last_cycles_settings);
++    }
++    g_last_cycles_settings = cur ? IDP_CopyProperty(cur) : nullptr;
++  }
++  return changed;
++}
++
 +static void sync_persistent_simplify_state(Scene *scene)
 +{
 +  const bool simplify_on = (scene->r.mode & R_SIMPLIFY) != 0;
 +  const int subdiv = simplify_on ? scene->r.simplify_subsurf_render : -1;
++  const bool cycles_changed = cycles_settings_changed(scene);
 +  if (g_last_render_scene != scene || g_last_simplify_on != simplify_on ||
-+      g_last_simplify_subdiv != subdiv)
++      g_last_simplify_subdiv != subdiv || cycles_changed)
 +  {
 +    RE_FreePersistentData(scene);
 +    g_last_render_scene = scene;
@@ -1857,6 +1895,10 @@ index 00000000..b61f976c
 +  }
 +  RE_FreePersistentData(nullptr);
 +  g_last_render_scene = nullptr;
++  if (g_last_cycles_settings) {
++    IDP_FreeProperty(g_last_cycles_settings);
++    g_last_cycles_settings = nullptr;
++  }
 +  ba_creator_exit();
 +  g_initialized = false;
 +  g_gpu_initialized = false;
