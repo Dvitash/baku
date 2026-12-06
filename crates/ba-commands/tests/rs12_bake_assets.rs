@@ -60,6 +60,32 @@ fn py(eng: &BlenderEngine, code: &str) {
     );
 }
 
+/// The script's `result` (same fixture adapter as `py`).
+fn py_value(eng: &BlenderEngine, code: &str) -> Value {
+    let raw = eng
+        .python_exec(&format!("import bpy\n{code}"))
+        .expect("python fixture failed to run");
+    let wrapper: Value = serde_json::from_str(&raw).expect("python wrapper json");
+    assert_eq!(wrapper["ok"], true, "python fixture failed: {wrapper}");
+    wrapper["result"].clone()
+}
+
+/// The JSON chunk of a .glb file.
+fn glb_json(path: &Path) -> Value {
+    let bytes = std::fs::read(path).unwrap();
+    let len = u32::from_le_bytes(bytes[12..16].try_into().unwrap()) as usize;
+    serde_json::from_slice(&bytes[20..20 + len]).unwrap()
+}
+
+fn node_names(gltf: &Value) -> Vec<&str> {
+    gltf["nodes"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(|node| node["name"].as_str())
+        .collect()
+}
+
 fn reset(eng: &BlenderEngine) {
     eng.file_reset(320, 180, 4, 24).unwrap();
 }
@@ -526,6 +552,101 @@ fn bake_and_assets_in_process() {
         ba_protocol::ErrorCode::NotFound,
     );
     assert!(bad_filter.fix_hint.is_some());
+
+    // ------------------------------------------------- export option mapping
+    // objects / selected_only / export_animations / frame_start..frame_end reach each
+    // exporter as its own options; the selection and scene range are left as they were.
+    reset(&eng);
+    add_cube(&eng, "CubeA", -1.0);
+    add_cube(&eng, "CubeB", 1.0);
+    py(
+        &eng,
+        "a = bpy.data.objects['CubeA']\nfor f, x in ((1, -1.0), (10, 2.0)):\n    a.location.x = x\n    a.keyframe_insert('location', frame=f)\nfor o in bpy.context.view_layer.objects:\n    o.select_set(o.name == 'CubeB')\nresult = True",
+    );
+    let selected = |eng: &BlenderEngine| {
+        py_value(
+            eng,
+            "result = sorted(o.name for o in bpy.context.view_layer.objects if o.select_get())",
+        )
+    };
+    let mut export = |params: Value| {
+        call(
+            &eng,
+            &mut state,
+            &mut cfg,
+            &specs,
+            &names,
+            asset::handle_export,
+            params,
+        )
+    };
+    let only_a = out("only_a.glb");
+    let exported =
+        export(json!({"path": only_a, "objects": ["CubeA"], "export_animations": false}))
+            .expect("objects export");
+    assert_result_schema(&specs, "asset.export", &exported);
+    assert_eq!(exported["objects"], json!(["CubeA"]));
+    let gltf = glb_json(&only_a);
+    assert_eq!(node_names(&gltf), vec!["CubeA"], "{gltf}");
+    assert!(gltf.get("animations").is_none(), "{gltf}");
+    assert_eq!(selected(&eng), json!(["CubeB"]), "selection restored");
+
+    let scene_range = || {
+        py_value(
+            &eng,
+            "s = bpy.context.scene\nresult = [s.frame_start, s.frame_end]",
+        )
+    };
+    let range_before = scene_range();
+    let animated = out("animated.glb");
+    export(json!({"path": animated, "objects": ["CubeA"], "frame_start": 1, "frame_end": 5}))
+        .expect("animated export");
+    assert!(
+        glb_json(&animated)["animations"]
+            .as_array()
+            .is_some_and(|a| !a.is_empty()),
+        "a frame range exports animation"
+    );
+    assert_eq!(scene_range(), range_before, "scene range restored");
+
+    let selection = out("selection.obj");
+    let exported = export(json!({"path": selection, "selected_only": true})).expect("selection");
+    assert_eq!(exported["objects"], json!(["CubeB"]));
+    let text = std::fs::read_to_string(&selection).unwrap();
+    assert!(
+        text.contains("o CubeB") && !text.contains("CubeA"),
+        "{text}"
+    );
+
+    for (params, needle) in [
+        (
+            json!({"path": out("x.stl"), "frame_end": 3}),
+            "hold no animation",
+        ),
+        (
+            json!({"path": out("x.usd"), "apply_modifiers": false}),
+            "always writes modifier results",
+        ),
+        (
+            json!({"path": out("x.blend"), "selected_only": true}),
+            "do not apply to .blend",
+        ),
+        (
+            json!({"path": out("x.glb"), "objects": ["CubeA"], "selected_only": true}),
+            "not both",
+        ),
+        (
+            json!({"path": out("x.glb"), "frame_end": 3, "export_animations": false}),
+            "need export_animations",
+        ),
+    ] {
+        let error = expect_err(export(params.clone()), ErrorCode::ValidationError);
+        assert!(
+            error.message.contains(needle),
+            "{params}: {}",
+            error.message
+        );
+    }
 
     // ----------------------------------------------------------------- bakes
     // Cloth point cache, restricted to one object, tiny frame range.

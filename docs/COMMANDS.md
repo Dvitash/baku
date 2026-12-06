@@ -703,7 +703,7 @@ Also accepts the [job options](#job-options) to run as a background job.
 
 Export objects to glTF/GLB, USD, Alembic, OBJ, STL, FBX or a .blend copy. Use session.save to save the working .blend itself.
 
-**Description:** Writes selected or all exportable objects to an exchange file through the corresponding Blender exporter. format defaults to AUTO and is inferred from the extension (use .glb for a binary glTF, .gltf for text + .bin). By default every renderable object in the scene is exported; pass objects to restrict by name, or selected_only=true to export the current selection. apply_modifiers bakes visible modifier results into mesh formats when the exporter supports it, and export_animations includes actions within the optional frame_start..frame_end window. For .blend, the whole evaluated scene is written as a copy so the session keeps its current file path. Returns the path, byte size and exported object count; exporter warnings (unsupported nodes, missing images) are surfaced instead of silently dropped.
+**Description:** Writes selected or all exportable objects to an exchange file through the corresponding Blender exporter. format defaults to AUTO and is inferred from the extension (use .glb for a binary glTF, .gltf for text + .bin). By default every object in the scene is exported; pass objects to export exactly those (they are selected for the export and the previous selection is restored), or selected_only=true to export the current selection. apply_modifiers writes modifier results (glTF, FBX, OBJ, STL; USD and Alembic always do, so false is rejected for them). export_animations turns the exporter's animation on or off (omitted: the exporter's default, on for glTF, FBX and Alembic, off for USD and OBJ, where OBJ writes one file per frame); frame_start/frame_end limit it to that range (each defaults to the scene's) and imply export_animations. STL and .blend reject the animation parameters. For .blend, the whole evaluated scene is written as a copy so the session keeps its current file path. Returns the path, byte size and exported object count; exporter warnings (unsupported nodes, missing images) are surfaced instead of silently dropped.
 
 **When to use:** Use to deliver geometry to other tools/pipelines or to archive a .blend copy. Use session.save to persist the working .blend itself, and asset.import for the reverse direction.
 
@@ -718,15 +718,15 @@ Export objects to glTF/GLB, USD, Alembic, OBJ, STL, FBX or a .blend copy. Use se
 
 | Parameter | Type | Required | Description |
 | --- | --- | --- | --- |
-| `apply_modifiers` | boolean | no | Apply modifier results on export where the exporter supports it (mesh formats).; default: true |
+| `apply_modifiers` | boolean | no | Write modifier results instead of the base meshes (glTF, FBX, OBJ, STL; USD and Alembic always write them).; default: true |
 | `compress` | boolean | no | .blend only: write a compressed file.; default: false |
-| `export_animations` | boolean | no | Include actions/animation in the exported file when the format supports it.; default: true |
+| `export_animations` | boolean | no | Include animation (omitted: the exporter's default). Not for STL or .blend. |
 | `format` | enum("AUTO" | "GLTF" | "USD" | "ALEMBIC" | "OBJ" | "STL" | "FBX" | "BLEND") | no | Exchange format. AUTO picks from the file extension. GLTF covers .gltf and .glb; USD covers .usd/.usda/.usdc/.usdz; ALEMBIC .abc; OBJ .obj; STL .stl; FBX .fbx; BLEND .blend (append/link on import, save-copy on export).; default: "AUTO" |
-| `frame_end` | integer | no | Optional animation range end (defaults to scene.frame_end). |
-| `frame_start` | integer | no | Optional animation range start (defaults to scene.frame_start). |
+| `frame_end` | integer | no | Last frame of the exported animation (defaults to the scene's when only frame_start is given). |
+| `frame_start` | integer | no | First frame of the exported animation (defaults to the scene's when only frame_end is given). |
 | `objects` | array<string (len >= 1)> | no | Object names to export. Omit for every renderable object in the scene. |
 | `path` | string (len >= 1) | yes | Destination file path; parent directories must exist. |
-| `selected_only` | boolean | no | Export the current object selection instead of all objects.; default: false |
+| `selected_only` | boolean | no | Export the current object selection instead of all objects (not with objects).; default: false |
 
 Also accepts the [job options](#job-options) to run as a background job.
 
@@ -757,7 +757,18 @@ Also accepts the [job options](#job-options) to run as a background job.
 }
 ```
 
-**Example 2:** (Write a .blend copy of the whole scene)
+**Example 2:** (Export the selection's first 24 frames as Alembic)
+
+```json
+{
+  "frame_end": 24,
+  "frame_start": 1,
+  "path": "/tmp/export/walk.abc",
+  "selected_only": true
+}
+```
+
+**Example 3:** (Write a .blend copy of the whole scene)
 
 ```json
 {

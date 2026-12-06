@@ -214,7 +214,7 @@ fn resolve_types(params: &Value) -> Result<Vec<&'static str>, CommandError> {
     Ok(out)
 }
 
-fn scene_frame(engine: &BlenderEngine, path: &str, default: i64) -> i64 {
+pub(crate) fn scene_frame(engine: &BlenderEngine, path: &str, default: i64) -> i64 {
     engine
         .rna_get_json(path)
         .ok()
@@ -468,7 +468,7 @@ fn fluid_modifiers(engine: &BlenderEngine, filter: &[String]) -> Vec<(String, St
 
 /// Run `f` with the scene frame range set to start..=end, then restore it.
 /// Setting start before end is always valid (RNA keeps start <= end).
-fn with_scene_range<T>(
+pub(crate) fn with_scene_range<T>(
     engine: &BlenderEngine,
     start: i64,
     end: i64,

@@ -97,7 +97,7 @@ pub fn specs() -> Vec<CommandSpec> {
             name: "asset.export".into(),
             category: "asset".into(),
             summary: "Export objects to glTF/GLB, USD, Alembic, OBJ, STL, FBX or a .blend copy. Use session.save to save the working .blend itself.".into(),
-            description: "Writes selected or all exportable objects to an exchange file through the corresponding Blender exporter. format defaults to AUTO and is inferred from the extension (use .glb for a binary glTF, .gltf for text + .bin). By default every renderable object in the scene is exported; pass objects to restrict by name, or selected_only=true to export the current selection. apply_modifiers bakes visible modifier results into mesh formats when the exporter supports it, and export_animations includes actions within the optional frame_start..frame_end window. For .blend, the whole evaluated scene is written as a copy so the session keeps its current file path. Returns the path, byte size and exported object count; exporter warnings (unsupported nodes, missing images) are surfaced instead of silently dropped.".into(),
+            description: "Writes selected or all exportable objects to an exchange file through the corresponding Blender exporter. format defaults to AUTO and is inferred from the extension (use .glb for a binary glTF, .gltf for text + .bin). By default every object in the scene is exported; pass objects to export exactly those (they are selected for the export and the previous selection is restored), or selected_only=true to export the current selection. apply_modifiers writes modifier results (glTF, FBX, OBJ, STL; USD and Alembic always do, so false is rejected for them). export_animations turns the exporter's animation on or off (omitted: the exporter's default, on for glTF, FBX and Alembic, off for USD and OBJ, where OBJ writes one file per frame); frame_start/frame_end limit it to that range (each defaults to the scene's) and imply export_animations. STL and .blend reject the animation parameters. For .blend, the whole evaluated scene is written as a copy so the session keeps its current file path. Returns the path, byte size and exported object count; exporter warnings (unsupported nodes, missing images) are surfaced instead of silently dropped.".into(),
             when_to_use: "Use to deliver geometry to other tools/pipelines or to archive a .blend copy. Use session.save to persist the working .blend itself, and asset.import for the reverse direction.".into(),
             side_effects: "Writes or overwrites a file on disk and may write sidecar files (.bin, textures directory, .mtl for OBJ). Does not modify scene data. Marks nothing dirty.".into(),
             cost_hint: "Grows with geometry, animation length and format.".into(),
@@ -118,7 +118,7 @@ pub fn specs() -> Vec<CommandSpec> {
                     "selected_only": {
                         "type": "boolean",
                         "default": false,
-                        "description": "Export the current object selection instead of all objects."
+                        "description": "Export the current object selection instead of all objects (not with objects)."
                     },
                     "compress": {
                         "type": "boolean",
@@ -128,15 +128,14 @@ pub fn specs() -> Vec<CommandSpec> {
                     "apply_modifiers": {
                         "type": "boolean",
                         "default": true,
-                        "description": "Apply modifier results on export where the exporter supports it (mesh formats)."
+                        "description": "Write modifier results instead of the base meshes (glTF, FBX, OBJ, STL; USD and Alembic always write them)."
                     },
                     "export_animations": {
                         "type": "boolean",
-                        "default": true,
-                        "description": "Include actions/animation in the exported file when the format supports it."
+                        "description": "Include animation (omitted: the exporter's default). Not for STL or .blend."
                     },
-                    "frame_start": {"type": "integer", "description": "Optional animation range start (defaults to scene.frame_start)."},
-                    "frame_end": {"type": "integer", "description": "Optional animation range end (defaults to scene.frame_end)."}
+                    "frame_start": {"type": "integer", "description": "First frame of the exported animation (defaults to the scene's when only frame_end is given)."},
+                    "frame_end": {"type": "integer", "description": "Last frame of the exported animation (defaults to the scene's when only frame_start is given)."}
                 },
                 "required": ["path"],
                 "additionalProperties": false
@@ -159,6 +158,10 @@ pub fn specs() -> Vec<CommandSpec> {
                 CommandExample {
                     params: json!({"path": "/tmp/export/hero.glb", "format": "GLTF", "objects": ["Hero"], "export_animations": true}),
                     note: "Export one animated character as binary glTF".into()
+                },
+                CommandExample {
+                    params: json!({"path": "/tmp/export/walk.abc", "selected_only": true, "frame_start": 1, "frame_end": 24}),
+                    note: "Export the selection's first 24 frames as Alembic".into()
                 },
                 CommandExample {
                     params: json!({"path": "/tmp/export/shot.blend", "format": "BLEND"}),

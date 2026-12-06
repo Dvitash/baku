@@ -4780,10 +4780,10 @@ index 00000000..c824c820
 +}  // extern "C"
 diff --git a/source/creator/ba_shim_extra.cc b/source/creator/ba_shim_extra.cc
 new file mode 100644
-index 00000000..2e8b6132
+index 00000000..fe7b0b51
 --- /dev/null
 +++ b/source/creator/ba_shim_extra.cc
-@@ -0,0 +1,1116 @@
+@@ -0,0 +1,1168 @@
 +/* SPDX-FileCopyrightText: 2026 blender-agent contributors
 + * SPDX-License-Identifier: GPL-3.0-or-later
 + *
@@ -5869,21 +5869,73 @@ index 00000000..2e8b6132
 +      set_error("Unsupported export format: " + fmt);
 +      return BA_ERR_INVALID_ARG;
 +    }
++    /* Exporter options under this exporter's own names (mapped by the caller). */
++    if (const auto *ov = d->lookup("options")) {
++      if (const auto *od = (*ov)->as_dictionary_value()) {
++        for (const auto &kv : od->elements()) args->append(kv.first, kv.second);
++      }
++    }
 +  }
 +  else {
 +    set_error(std::string("Unknown asset op: ") + op);
 +    return BA_ERR_INVALID_ARG;
 +  }
 +
++  /* An export with an objects list selects exactly those objects for the exporter's
++   * selection option; the previous selection and active object are restored afterwards. */
++  const bool exporting = std::strcmp(op, "export") == 0;
++  std::set<std::string> export_objs;
++  if (const auto *ol = d->lookup("objects")) {
++    if (const auto *oa = (*ol)->as_array_value()) {
++      for (const auto &el : oa->elements()) {
++        if (auto *sv = el->as_string_value()) export_objs.insert(sv->value());
++      }
++    }
++  }
++  Scene *scene = CTX_data_scene(C);
++  ViewLayer *vl = CTX_data_view_layer(C);
++  std::vector<std::pair<Base *, bool>> saved_select;
++  Base *saved_active = vl ? vl->basact : nullptr;
++  if (exporting && !export_objs.empty() && vl) {
++    BKE_view_layer_synced_ensure(*bmain, scene, vl);
++    for (Base &base : *BKE_view_layer_object_bases_get(vl)) {
++      saved_select.emplace_back(&base, (base.flag & BASE_SELECTED) != 0);
++      if (export_objs.count(base.object->id.name + 2)) base.flag |= BASE_SELECTED;
++      else base.flag &= ~BASE_SELECTED;
++      BKE_scene_object_base_flag_sync_from_base(&base);
++    }
++    DEG_id_tag_update(&scene->id, ID_RECALC_SELECT);
++  }
++  std::vector<std::string> selected_names;
++  if (exporting && vl) {
++    BKE_view_layer_synced_ensure(*bmain, scene, vl);
++    for (Base &base : *BKE_view_layer_object_bases_get(vl)) {
++      if (base.flag & BASE_SELECTED) selected_names.emplace_back(base.object->id.name + 2);
++    }
++  }
++
 +  std::string args_str = serialize_json_val(*args);
 +  char *op_res = nullptr;
 +  int32_t rc = ba_op_call_json(wm_op.c_str(), args_str.c_str(), nullptr, &op_res);
 +  if (op_res) std::free(op_res);
++  if (!saved_select.empty()) {
++    for (auto &[base, was_selected] : saved_select) {
++      if (was_selected) base->flag |= BASE_SELECTED;
++      else base->flag &= ~BASE_SELECTED;
++      BKE_scene_object_base_flag_sync_from_base(base);
++    }
++    vl->basact = saved_active;
++    DEG_id_tag_update(&scene->id, ID_RECALC_SELECT);
++  }
 +  if (rc != BA_OK) return rc;
 +
 +  auto out = std::make_shared<DictionaryValue>();
 +  out->append_str("path", path);
 +  out->append_str("format", fmt);
++  if (exporting) {
++    auto selected = out->append_array("selected_objects");
++    for (const std::string &n : selected_names) selected->append_str(n);
++  }
 +  auto imported = out->append_array("imported_objects");
 +  if (std::strcmp(op, "import") == 0) {
 +    for (Object &ob : bmain->objects) {
