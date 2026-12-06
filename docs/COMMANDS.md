@@ -4354,11 +4354,11 @@ Configure render engine, resolution, samples, frame range, color management and 
 <a id="cmd-render.contact_sheet"></a>
 ### `render.contact_sheet`
 
-Render a grid contact sheet of sampled frames with pixel-font frame labels.
+Render a grid contact sheet of sampled frames with pixel-font frame or custom labels.
 
-**Description:** Renders a list of frames (or an evenly sampled count across the scene frame range) as lightweight tiles, composites them into a cols x rows grid with dark borders, stamps a crisp 5x7 bitmap label (F001, F012, ...) on every tile, writes one PNG, and restores the scene render settings and current frame afterwards. Tiles are rendered with as few ba_render_anim calls as possible: each contiguous/stepped frame run builds the render dependency graph once instead of once per tile, and tiling plus labels are composed in pure Rust. preview_mode chooses tile quality: workbench is best for motion/layout review, eevee_fast for lit material checks, eevee_full for fidelity. Use this instead of many render.preview calls when you need to see motion.
+**Description:** Renders a list of frames (or an evenly sampled count across the scene frame range) as lightweight tiles, composites them into a cols x rows grid with dark borders, stamps a crisp 5x7 bitmap label on every tile (the frame number F001, F012, ... or a custom label from 'labels' / timeline marker names, drawn on a full-width dark strip and shrunk/clipped to the tile width), optionally adds a 'title' header strip, writes one PNG, and restores the scene render settings and current frame afterwards. Tiles are rendered with as few ba_render_anim calls as possible: each contiguous/stepped frame run builds the render dependency graph once instead of once per tile, and tiling plus labels are composed in pure Rust. preview_mode chooses tile quality: workbench is best for motion/layout review, eevee_fast for lit material checks, eevee_full for fidelity. Use this instead of many render.preview calls when you need to see motion. For variant comparison grids put one variant per frame (camera switched by camera-bound timeline markers, properties keyed CONSTANT): every tile renders from the camera its frame's marker selects, and labels_from_markers names the tiles after those markers.
 
-**When to use:** Use to review animation timing or multiple angles in one image. Use render.preview for a single still, render.frame for final stills, and render.sequence when you need every frame on disk or a video.
+**When to use:** Use to review animation timing, multiple angles, or a labelled grid of per-frame variants in one image. Use render.preview for a single still, render.frame for final stills, and render.sequence when you need every frame on disk or a video.
 
 **Side effects:** Temporarily overrides resolution, samples, engine and simplify, renders a contiguous stepped range through ba_render_anim (writing temporary per-frame tiles), and restores settings and the current frame. Writes the final contact-sheet PNG plus temporary tile files. Does not change persistent scene settings.
 
@@ -4377,13 +4377,16 @@ Render a grid contact sheet of sampled frames with pixel-font frame labels.
 | `frame_start` | integer | no | Sampling range start (defaults to scene.frame_start). |
 | `frames` | array<integer> (items >= 1, items <= 256) | no | Explicit frame numbers to render, in grid order. Ignored when count is supplied. |
 | `inline_thumbnail` | boolean | no | Embed a base64 PNG thumbnail of the result (longest side capped by config.inline_thumbnail_max_dim, default 320) in thumbnail_base64 so MCP clients can show it inline without reading the file. Costs roughly 1-5 ms and a few KB per call.; default: false |
-| `label_scale` | integer (min 0, max 16) | no | Pixel-font scale; 0 auto-sizes from tile dimensions. |
+| `label_scale` | integer (min 0, max 16) | no | Pixel-font scale; 0 auto-sizes from tile dimensions. Custom labels shrink (down to half) and then clip with '..' to fit the tile width. |
+| `labels` | array<string (len <= 200)> (items >= 1, items <= 512) | no | One label per rendered frame, same length and order as 'frames' (or the frames sampled by 'count'); a length mismatch is a VALIDATION_ERROR. Drawn instead of the frame number on a dark strip across the tile top; an empty string keeps the frame number. 5x7 font covers A-Z, a-z, 0-9 and common punctuation (e.g. "35mm f/2.8 h=0.9m 30°"). |
+| `labels_from_markers` | boolean | no | When true and 'labels' is not given, label each tile with the name of the timeline marker at or before its frame (frame number before the first marker or for unnamed markers).; default: false |
 | `out` | string (len >= 1) | no | Output PNG path (defaults to a temp path in the session shm dir). |
 | `path` | string (len >= 1) | no | Alias for 'out' (matches session.open/session.save naming). |
 | `preview_mode` | enum("workbench" | "eevee_fast" | "eevee_full") | no | Render strategy. workbench = Blender Workbench solid/studio shading (~20 ms at 320x180 on clay.blend); no materials, lights, shadows or raytracing, and samples are ignored. Best for silhouette, framing and layout checks. eevee_fast = EEVEE with scene simplify on and simplify_subdiv=0 (~280 ms, 3.6x faster than full); materials and lighting intact; does not toggle shadows/raytracing, so no shader recompile. The default for agent observe-act loops. eevee_full = production fidelity with simplify disabled and full subdivision (~1 s+); use for final look checks.; default: "eevee_fast" |
 | `samples` | integer (min 1, max 256) | no | Render samples per tile; ignored by workbench.; default: 4 |
 | `tile_height` | integer (min 16, max 2048) | no | Per-frame tile height in pixels.; default: 180 |
 | `tile_width` | integer (min 16, max 2048) | no | Per-frame tile width in pixels.; default: 320 |
+| `title` | string (len <= 200) | no | Optional title drawn centred in a dark header strip across the top of the sheet (adds 11 x label_scale pixels of height). |
 
 #### Result
 
@@ -4395,12 +4398,14 @@ Render a grid contact sheet of sampled frames with pixel-font frame labels.
 | `frame_times_ms` | array<number> | Per-frame render times in milliseconds, in grid order. |
 | `frames` | array<integer> | — |
 | `height` | integer | — |
+| `labels` | array<string> | Label drawn on each tile, in grid order (custom text or the F001-style frame label). |
 | `path` | string | — |
 | `preview_mode` | enum("workbench" | "eevee_fast" | "eevee_full") | — |
 | `rows` | integer | — |
 | `thumbnail_base64` | null | string | Base64 PNG thumbnail when inline_thumbnail=true, else null. |
 | `thumbnail_height` | integer | null | — |
 | `thumbnail_width` | integer | null | — |
+| `title` | null | string | Header title, or null. |
 | `total_ms` | number | — |
 | `width` | integer | — |
 
@@ -4431,6 +4436,44 @@ Render a grid contact sheet of sampled frames with pixel-font frame labels.
   "count": 9,
   "frame_end": 48,
   "frame_start": 1
+}
+```
+
+**Example 3:** (Labelled variant grid: one variant per frame (cameras switched by timeline markers) with a title header)
+
+```json
+{
+  "frames": [
+    1,
+    2,
+    3,
+    4
+  ],
+  "labels": [
+    "18mm wide",
+    "35mm f/2.8",
+    "50mm h=0.9m",
+    "85mm portrait"
+  ],
+  "preview_mode": "eevee_fast",
+  "tile_height": 270,
+  "tile_width": 480,
+  "title": "Lens sweep"
+}
+```
+
+**Example 4:** (Name each tile after the timeline marker at or before its frame)
+
+```json
+{
+  "cols": 4,
+  "frames": [
+    1,
+    2,
+    3,
+    4
+  ],
+  "labels_from_markers": true
 }
 ```
 
