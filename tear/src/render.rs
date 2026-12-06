@@ -35,9 +35,13 @@
 //! scene's `dither_intensity` is 0 from open on, and `Dither` compares one render at 1.0 (Blender's
 //! default; stock dithers deterministically, so stock-vs-stock is exact there too).
 //!
-//! Known bugs masked here (each in ~/work/ba-tear-bugs/mbt-render.md), each only on its exact
-//! signature: `M-REN-5@subsurf`, `M-REN-5@premultiplied-alpha`, `M-REN-5@agx-1lsb` and
-//! `M-REN-5@dither-1lsb`.
+//! No known bugs are masked: every comparison is exact (all four channels with a transparent film).
+//!
+//! - **M-REN-1** `Sequence` too: A sets the scene's engine and renders a short range with
+//!   `render.sequence` (random start, length, step and chunk size, one worker); B opens a saved
+//!   copy and renders each frame alone with `render.frame`. Every frame file must equal its cold
+//!   single render, and `frame_files` / `frames_rendered` / `frame_stats` must list exactly the
+//!   requested frames.
 //!
 //! - **M-REN-6** (`render` only) `GpuFree`: a GPU-only request (Workbench/EEVEE preview, frame or
 //!   contact sheet, `session.ping init_gpu`, a CUDA/OPTIX Cycles device) fails with INVALID_STATE
@@ -74,6 +78,8 @@ const BUG_TILE: &str = "tile-offset";
 const BUG_BLANK: &str = "blank-flip";
 /// M-REN-5: stock Blender renders one more sample.
 const BUG_STOCK: &str = "stock-samples";
+/// M-REN-1 (sequence): the cold single renders use one more sample.
+const BUG_SEQ: &str = "seq-samples";
 
 const PRIMS: [&str; 8] = [
     "cube",
@@ -313,6 +319,13 @@ pub enum Op {
     GpuFree {
         req: usize,
     },
+    Sequence {
+        engine: usize,
+        start: i64,
+        len: i64,
+        step: i64,
+        chunk: i64,
+    },
     Preview {
         mode: usize,
         size: usize,
@@ -481,20 +494,6 @@ fn same(name: &str, expected: &Img, observed: &Img, tol: Tol, what: Value) -> Re
         ));
     }
     Ok(())
-}
-
-/// True when `ours` is `stock` with its colour premultiplied by alpha (within 1 LSB) and some
-/// pixel is partly transparent: mbt-render.md #7.
-fn premultiplied_of(ours: &Img, stock: &Img) -> bool {
-    (ours.w, ours.h) == (stock.w, stock.h)
-        && stock.px.chunks(4).any(|q| q[3] > 0 && q[3] < 255)
-        && ours.px.chunks(4).zip(stock.px.chunks(4)).all(|(p, q)| {
-            p[3] == q[3]
-                && (0..3).all(|c| {
-                    let pre = (q[c] as f64 * q[3] as f64 / 255.0).round() as i64;
-                    (p[c] as i64 - pre).abs() <= 1
-                })
-        })
 }
 
 /// The documented stats, recomputed from the image on disk.
@@ -1052,7 +1051,6 @@ impl Render {
         let extra = if ctx.bug(BUG_STOCK) { 1 } else { 0 };
         let m = &mut ctx.state;
         // Switching the engine to CYCLES applies config.cycles_device unless the call names one.
-        let view = settings(&mut app.ca)?["view"][0].clone();
         let mut p = json!({ "engine": e.id() });
         if let Some(dev) = e.device() {
             p["cycles_device"] = json!(dev);
@@ -1085,31 +1083,121 @@ impl Render {
         let stock = Img::read(&stock_path)?;
         let what =
             json!({"engine": e.id(), "ours": ours_path, "stock": stock_path, "blend": blend});
-        let r = same("M-REN-5", &stock, &ours, e.tolerance(), what);
-        if r.is_err() && premultiplied_of(&ours, &stock) {
-            return Err(Failure::known_bug("M-REN-5@premultiplied-alpha"));
-        }
-        let one_lsb = r.is_err()
-            && (ours.w, ours.h) == (stock.w, stock.h)
-            && diff(&stock, &ours, true).max <= 1;
-        if one_lsb && dither {
-            // mbt-render.md #9: dither 1.0 rounds differently near clipping.
-            return Err(Failure::known_bug("M-REN-5@dither-1lsb"));
-        }
-        if one_lsb && view == json!("AgX") {
-            // mbt-render.md #8: AgX readback is 1 LSB off on a few pixels.
-            return Err(Failure::known_bug("M-REN-5@agx-1lsb"));
-        }
-        let subsurf = m
-            .objects
-            .iter()
-            .any(|o| o.mods.iter().any(|s| s.starts_with("SUBSURF:")));
-        if r.is_err() && subsurf && matches!(e, Engine::Eevee | Engine::Workbench) {
-            // Logged in mbt-render.md #6: GPU-engine renders of subdivided meshes differ from stock.
-            return Err(Failure::known_bug("M-REN-5@subsurf"));
-        }
-        r?;
+        // Exact on every channel (alpha too when the film is transparent: see `same`).
+        same("M-REN-5", &stock, &ours, e.tolerance(), what)?;
         Ok(json!("stock equal"))
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn sequence(
+        &self,
+        app: &mut App,
+        ctx: &mut Ctx<M>,
+        engine: usize,
+        start: i64,
+        len: i64,
+        step: i64,
+        chunk: i64,
+    ) -> Result<Value, Failure> {
+        let e = self.engine(engine);
+        let plant_seq = ctx.bug(BUG_SEQ);
+        let m = &mut ctx.state;
+        // render.sequence has no engine override: the scene's engine is set like Stock does.
+        let mut p = json!({ "engine": e.id() });
+        if let Some(dev) = e.device() {
+            p["cycles_device"] = json!(dev);
+            m.device = Some(dev.to_string());
+        }
+        app.ca.call("render.configure", p)?.ok()?;
+        let end = start + (len - 1) * step;
+        let frames: Vec<i64> = (0..len).map(|i| start + i * step).collect();
+        m.renders += 1;
+        let n = m.renders;
+        let dir = app.a.dir().join(format!("seq-{n}"));
+        let r = app.ca.call(
+            "render.sequence",
+            json!({ "frame_start": start, "frame_end": end, "step": step, "chunk_size": chunk,
+                    "workers": 1, "out_dir": dir }),
+        )?;
+        if gpu_oom_error(&r) {
+            return Ok(json!(NO_VERDICT));
+        }
+        let r = r.ok()?;
+        let files: Vec<String> = r["frame_files"]
+            .as_array()
+            .map(|a| {
+                a.iter()
+                    .filter_map(|v| v.as_str().map(String::from))
+                    .collect()
+            })
+            .unwrap_or_default();
+        let stats = r["frame_stats"].as_array().cloned().unwrap_or_default();
+        if files.len() != frames.len()
+            || r["frames_rendered"] != json!(frames.len())
+            || stats.len() != frames.len()
+        {
+            return Err(mismatch(
+                "M-REN-1@sequence-frames",
+                json!({ "frames": frames }),
+                json!({ "frame_files": files, "frames_rendered": r["frames_rendered"],
+                        "frame_stats": stats.len() }),
+            ));
+        }
+        m.colds += 1;
+        let blend = app.a.dir().join(format!("seq-{n}.blend"));
+        app.ca
+            .call("session.save", json!({ "path": blend, "copy": true }))?
+            .ok()?;
+        app.cb
+            .call("session.open", json!({ "path": blend }))?
+            .ok()?;
+        if let Some(dev) = &m.device {
+            app.cb
+                .call("render.configure", json!({ "cycles_device": dev }))?
+                .ok()?;
+        }
+        let extra = if plant_seq {
+            let s = settings(&mut app.cb)?;
+            let k = if e == Engine::Eevee {
+                "eevee_samples"
+            } else {
+                "cycles_samples"
+            };
+            json!(s[k].as_i64().unwrap_or(1) + 1)
+        } else {
+            Value::Null
+        };
+        for (i, (&fr, file)) in frames.iter().zip(&files).enumerate() {
+            let name = format!("frame_{fr:04}.png");
+            if !file.ends_with(&name) {
+                return Err(mismatch("M-REN-1@sequence-files", json!(name), json!(file)));
+            }
+            let seq = Img::read(Path::new(file))?;
+            let mean = stats[i]["mean_luma"].as_f64();
+            if mean.is_none_or(|v| (v - stats_of(&seq).mean).abs() > 1e-4) {
+                return Err(mismatch(
+                    "M-REN-4@sequence",
+                    json!(stats_of(&seq).mean),
+                    stats[i].clone(),
+                ));
+            }
+            let mut params = json!({ "engine": e.id(), "frame": fr });
+            if !extra.is_null() {
+                params["samples"] = extra.clone();
+            }
+            let cold_path = dir.join(format!("cold-{fr}.png"));
+            let Some((_, cold)) = frame(&mut app.cb, params, &cold_path, false)? else {
+                return Ok(json!(NO_VERDICT));
+            };
+            same(
+                "M-REN-1@sequence",
+                &cold,
+                &seq,
+                e.tolerance(),
+                json!({"engine": e.id(), "frame": fr, "sequence": file, "cold": cold_path, "blend": blend}),
+            )?;
+        }
+        Ok(json!("sequence equal"))
     }
 
     fn preview(
@@ -1575,6 +1663,22 @@ impl AppTest for Render {
             ),
             Choice::generated("stock", op("Stock", vec![("engine", eng())])).weight(3),
         ];
+        out.push(
+            Choice::generated(
+                "sequence",
+                op(
+                    "Sequence",
+                    vec![
+                        ("engine", eng()),
+                        ("start", g::int(1, 4)),
+                        ("len", g::int(1, 3)),
+                        ("step", g::int(1, 2)),
+                        ("chunk", g::int(1, 3)),
+                    ],
+                ),
+            )
+            .weight(2),
+        );
         out.push(Choice::generated(
             "dither",
             op("Dither", vec![("engine", eng())]),
@@ -1637,6 +1741,13 @@ impl AppTest for Render {
             Op::Stock { engine } => return self.stock(app, ctx, engine, false),
             Op::Dither { engine } => return self.stock(app, ctx, engine, true),
             Op::GpuFree { req } => return self.gpu_free(app, ctx, req),
+            Op::Sequence {
+                engine,
+                start,
+                len,
+                step,
+                chunk,
+            } => return self.sequence(app, ctx, engine, start, len, step, chunk),
             Op::Preview {
                 mode,
                 size,
