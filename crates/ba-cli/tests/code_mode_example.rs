@@ -1,13 +1,14 @@
-//! docs/AGENT_GUIDE.md "Code mode": its example and recipes stay in step with the tools.
+//! The code-mode example scripts stay in step with the tools and keep running.
 //!
-//! The example lives in docs/examples/code-mode-shots.js and the guide embeds it
-//! verbatim. Every `tools.ba.<tool>({...})` call in the guide's code-mode section and
-//! in the file must name a registered MCP tool and pass only that command's parameter
-//! names (canonical ones: deprecated names are not in the specs), with every required
-//! one present. The live test runs the file through `ba mcp` stdio with
-//! docs/examples/run-code-mode.mjs, which hands a script results and errors the way
-//! OpenCode code mode does, in an auto-started GPU-free daemon (Cycles on the CPU,
-//! tiny frames); it is skipped when neither node nor bun is on PATH.
+//! tests/fixtures/code-mode-shots.js drives ba through MCP tools (`tools.ba.<tool>(...)`)
+//! and tests/fixtures/code-mode-shots-shell.js the same loop through the harness shell
+//! (`ba("<cmd>", {...})` per command, `["<cmd>", {...}]` rows for `ba batch`). Every call
+//! must name a registered command and pass only its parameter names (canonical ones:
+//! deprecated names are not in the specs), with every required one present. The live tests
+//! run both through tests/fixtures/run-code-mode.mjs, which hands a script results and errors
+//! the way OpenCode code mode does (`tools.ba` over `ba mcp` stdio, or a `tools.shell` that
+//! runs bash), in an auto-started GPU-free daemon (Cycles on the CPU, tiny frames); they are
+//! skipped when neither node nor bun is on PATH.
 
 use ba_mcp::tools::DESCRIBE_TOOL;
 use ba_spec::SpecRegistry;
@@ -17,31 +18,15 @@ use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
-const EXAMPLE: &str = "docs/examples/code-mode-shots.js";
+const EXAMPLE: &str = "crates/ba-cli/tests/fixtures/code-mode-shots.js";
+const SHELL_EXAMPLE: &str = "crates/ba-cli/tests/fixtures/code-mode-shots-shell.js";
+const RUNNER: &str = "crates/ba-cli/tests/fixtures/run-code-mode.mjs";
 
 fn repo_file(path: &str) -> String {
     let full = Path::new(env!("CARGO_MANIFEST_DIR"))
         .join("../..")
         .join(path);
     std::fs::read_to_string(&full).unwrap_or_else(|e| panic!("read {}: {e}", full.display()))
-}
-
-/// The guide's "Code mode" section, up to the next level-2 heading.
-fn code_mode_section(guide: &str) -> &str {
-    let start = guide
-        .find("\n## Code mode")
-        .expect("AGENT_GUIDE has a Code mode section");
-    let rest = &guide[start + 1..];
-    let end = rest.find("\n## ").map_or(rest.len(), |end| end + 1);
-    &rest[..end]
-}
-
-fn js_blocks(markdown: &str) -> Vec<&str> {
-    markdown
-        .split("```js\n")
-        .skip(1)
-        .map(|block| &block[..block.find("```").expect("closed js fence")])
-        .collect()
 }
 
 /// One `tools.ba.<tool>(...)` call: the tool, and the top-level keys of its argument
@@ -73,6 +58,40 @@ fn tool_calls(source: &str) -> Vec<Call> {
             (None, false)
         };
         calls.push(Call { tool, keys, spread });
+    }
+    calls
+}
+
+/// The shell example's calls: `ba("<cmd>", {...})` and `["<cmd>", {...}]` batch rows, with
+/// the command's MCP tool name.
+fn shell_calls(source: &str, registry: &SpecRegistry) -> Vec<Call> {
+    let mut calls = Vec::new();
+    for opener in ["ba(\"", "[\""] {
+        let mut rest = source;
+        while let Some(at) = rest.find(opener) {
+            rest = &rest[at + opener.len()..];
+            let Some(end) = rest.find('"') else { break };
+            let command = &rest[..end];
+            let after = rest[end + 1..].trim_start();
+            if !command.contains('.') || !after.starts_with(',') {
+                continue;
+            }
+            let spec = registry
+                .get(command)
+                .unwrap_or_else(|| panic!("{SHELL_EXAMPLE}: {command} is no command"));
+            let argument = after[1..].trim_start();
+            let (keys, spread) = if argument.starts_with('{') {
+                let (keys, spread) = object_keys(argument);
+                (Some(keys), spread)
+            } else {
+                (None, false)
+            };
+            calls.push(Call {
+                tool: spec.mcp_tool_name(),
+                keys,
+                spread,
+            });
+        }
     }
     calls
 }
@@ -181,9 +200,8 @@ fn schema_properties(schema: &Value, out: &mut BTreeSet<String>) {
     }
 }
 
-fn check_calls(source: &str, origin: &str, registry: &SpecRegistry) -> usize {
-    let calls = tool_calls(source);
-    for call in &calls {
+fn check_calls(calls: &[Call], origin: &str, registry: &SpecRegistry) -> usize {
+    for call in calls {
         if call.tool == DESCRIBE_TOOL {
             assert_eq!(
                 call.keys.as_deref(),
@@ -229,43 +247,14 @@ fn check_calls(source: &str, origin: &str, registry: &SpecRegistry) -> usize {
 }
 
 #[test]
-fn guide_embeds_the_example_verbatim() {
-    let guide = repo_file("docs/AGENT_GUIDE.md");
-    let example = repo_file(EXAMPLE);
-    assert!(
-        code_mode_section(&guide).contains(&format!("```js\n{example}```")),
-        "docs/AGENT_GUIDE.md must embed {EXAMPLE} unchanged in a js block"
-    );
-}
-
-#[test]
-fn code_mode_calls_match_the_tools() {
+fn example_calls_match_the_tools() {
     let registry = SpecRegistry::load_all();
     let example = repo_file(EXAMPLE);
-    let example_calls = check_calls(&example, EXAMPLE, &registry);
-    assert!(
-        example_calls >= 15,
-        "parsed only {example_calls} calls in {EXAMPLE}"
-    );
-    let guide = repo_file("docs/AGENT_GUIDE.md");
-    let blocks = js_blocks(code_mode_section(&guide));
-    assert!(
-        blocks.len() >= 7,
-        "example, error helper and recipes: {}",
-        blocks.len()
-    );
-    let mut guide_calls = 0;
-    for (index, block) in blocks.iter().enumerate() {
-        guide_calls += check_calls(
-            block,
-            &format!("AGENT_GUIDE code-mode block {index}"),
-            &registry,
-        );
-    }
-    assert!(
-        guide_calls > example_calls,
-        "recipes add calls: {guide_calls}"
-    );
+    let calls = check_calls(&tool_calls(&example), EXAMPLE, &registry);
+    assert!(calls >= 15, "parsed only {calls} calls in {EXAMPLE}");
+    let shell = repo_file(SHELL_EXAMPLE);
+    let calls = check_calls(&shell_calls(&shell, &registry), SHELL_EXAMPLE, &registry);
+    assert!(calls >= 15, "parsed only {calls} calls in {SHELL_EXAMPLE}");
 }
 
 #[test]
@@ -296,30 +285,42 @@ fn find_on_path(names: &[&str]) -> Option<PathBuf> {
     })
 }
 
-#[test]
-fn example_runs_through_ba_mcp() {
+/// Runs `script` with the runner (`shell`: tools.shell only, else over `ba mcp`) in a
+/// fresh runtime dir and session, and returns its result.
+fn run_example(script: &str, shell: bool) -> Option<Value> {
     let Some(js) = find_on_path(&["node", "bun"]) else {
         eprintln!("skipped: neither node nor bun is on PATH");
-        return;
+        return None;
     };
     let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
-    let runtime = std::env::temp_dir().join(format!("ba-code-mode-example-{}", std::process::id()));
+    let tag = format!(
+        "{}-{}",
+        if shell { "shell" } else { "mcp" },
+        std::process::id()
+    );
+    let runtime = std::env::temp_dir().join(format!("ba-code-mode-example-{tag}"));
     let _ = std::fs::remove_dir_all(&runtime);
     std::fs::create_dir_all(&runtime).unwrap();
-    let session = format!("code-mode-example-{}", std::process::id());
-    let path = format!("{}:/usr/bin:/bin", js.parent().unwrap().display());
+    let session = format!("code-mode-example-{tag}");
     let ba = env!("CARGO_BIN_EXE_ba");
-    let output = Command::new(&js)
-        .current_dir(&root)
-        .args([
-            "docs/examples/run-code-mode.mjs",
-            EXAMPLE,
-            "--session",
-            &session,
-        ])
+    let ba_dir = Path::new(ba).parent().unwrap();
+    let path = format!(
+        "{}:{}:/usr/bin:/bin",
+        js.parent().unwrap().display(),
+        ba_dir.display()
+    );
+    let mut command = Command::new(&js);
+    command.current_dir(&root).arg(RUNNER);
+    if shell {
+        command.args(["--shell", script]);
+    } else {
+        command.args([script, "--session", &session]);
+    }
+    let output = command
         .env_clear()
         .env("PATH", &path)
         .env("BA", ba)
+        .env("BLENDER_AGENT_SESSION", &session)
         .env("BLENDER_AGENT_RUNTIME_DIR", &runtime)
         .output()
         .unwrap();
@@ -333,8 +334,10 @@ fn example_runs_through_ba_mcp() {
     let stdout = String::from_utf8_lossy(&output.stdout);
     let stderr = String::from_utf8_lossy(&output.stderr);
     assert!(output.status.success(), "{stdout}\n{stderr}");
-    let result: Value = serde_json::from_str(&stdout).unwrap_or_else(|_| panic!("{stdout}"));
+    Some(serde_json::from_str(&stdout).unwrap_or_else(|_| panic!("{stdout}")))
+}
 
+fn check_result(result: &Value) {
     assert_eq!(
         result["shots"],
         serde_json::json!(["sh010 CamWide 1-12", "sh020 CamClose 13-24"])
@@ -357,4 +360,62 @@ fn example_runs_through_ba_mcp() {
     assert_eq!(result["sequence"]["state"], "succeeded", "{result}");
     assert_eq!(result["sequence"]["frames"], 6, "{result}");
     let _ = std::fs::remove_dir_all(sheet.parent().unwrap());
+}
+
+#[test]
+fn example_runs_through_ba_mcp() {
+    if let Some(result) = run_example(EXAMPLE, false) {
+        check_result(&result);
+    }
+}
+
+#[test]
+fn example_runs_through_the_shell() {
+    if let Some(result) = run_example(SHELL_EXAMPLE, true) {
+        check_result(&result);
+    }
+}
+
+/// The shell route's error path: a failing command throws with the CLI's error fields, and
+/// a batch reports the failing line.
+#[test]
+fn shell_helpers_throw_the_cli_error() {
+    let helpers: String = repo_file(SHELL_EXAMPLE)
+        .split("\nconst subject")
+        .next()
+        .unwrap()
+        .to_string();
+    let probe = std::env::temp_dir().join(format!("ba-shell-helpers-{}.js", std::process::id()));
+    std::fs::write(
+        &probe,
+        format!(
+            "{helpers}\nconst out = {{}}\ntry {{ await ba(\"object.transform\", {{ nme: \"x\" }}) }} catch (e) {{ out.single = {{ code: e.code, retryable: e.retryable, params: e.params, hint: !!e.fix_hint, message: e.message }} }}\ntry {{ await baBatch([[\"session.ping\", {{}}], [\"scene.inspct\", {{}}], [\"session.ping\", {{}}]]) }} catch (e) {{ out.batch = {{ code: e.code, message: e.message }} }}\nreturn out\n"
+        ),
+    )
+    .unwrap();
+    let result = run_example(probe.to_str().unwrap(), true);
+    let _ = std::fs::remove_file(&probe);
+    let Some(result) = result else { return };
+    assert_eq!(result["single"]["code"], "VALIDATION_ERROR", "{result}");
+    assert_eq!(result["single"]["retryable"], false, "{result}");
+    assert_eq!(
+        result["single"]["params"],
+        serde_json::json!(["params.name", "params.nme"]),
+        "{result}"
+    );
+    assert_eq!(result["single"]["hint"], true, "{result}");
+    assert!(
+        result["single"]["message"]
+            .as_str()
+            .unwrap()
+            .starts_with("VALIDATION_ERROR: ")
+    );
+    assert_eq!(result["batch"]["code"], "UNKNOWN_COMMAND", "{result}");
+    assert!(
+        result["batch"]["message"]
+            .as_str()
+            .unwrap()
+            .starts_with("b1 UNKNOWN_COMMAND"),
+        "{result}"
+    );
 }

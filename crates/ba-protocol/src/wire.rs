@@ -2,7 +2,7 @@
 //!
 //! serde's derived `Deserialize` accepts a struct from a JSON *array* (the
 //! sequence form), so `[null, ""]` would decode as `Request { id: None,
-//! cmd: "", .. }`. docs/PROTOCOL.md says every envelope is a JSON object, so
+//! cmd: "", .. }`. Every envelope is a JSON object, so
 //! envelope types deserialize through here and only accept maps.
 
 use serde::Deserialize;

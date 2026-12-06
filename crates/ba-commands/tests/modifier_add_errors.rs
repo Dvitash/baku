@@ -2,7 +2,7 @@
 //!
 //! - Adding a modifier to an object whose type does not accept it (an EMPTY) is a
 //!   scene-state problem, so it must be INVALID_STATE with a hint naming the object
-//!   types that do accept modifiers (AGENT_GUIDE: INVALID_STATE = wrong object type).
+//!   types that do accept modifiers (ba describe --errors: INVALID_STATE = wrong object type).
 //! - An omitted name is derived from the type and auto-suffixed for uniqueness
 //!   ("Subsurf", "Subsurf.001"). An explicit duplicate name must be rejected with
 //!   INVALID_STATE instead of being silently renamed.

@@ -411,7 +411,9 @@ pub fn specs() -> Vec<CommandSpec> {
                  4x4 row-major world matrix."
             ).into(),
             when_to_use: (
-                "Use for position/rotation/scale edits on an existing object. Use object.set for rename, \
+                "Use for position/rotation/scale edits on an existing object. To rest an object on the \
+                 surface below use object.drop, and to frame objects with a camera use camera.fit, \
+                 instead of computing the values by hand. Use object.set for rename, \
                  parenting, collections, visibility, shading or custom properties; use camera.configure \
                  or light.configure when the object also needs lens/light settings."
             ).into(),

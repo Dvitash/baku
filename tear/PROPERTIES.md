@@ -92,7 +92,7 @@ Two layers (tear's PRINCIPLES.md):
   interleaving of submits and takes.
 - **P-JOB-2** Cancel: a queued job becomes terminal `cancelled` and is never taken; a running job
   gets its cancel flag; cancelling a terminal job succeeds and leaves it untouched
-  (`cancelled: false`, as COMMANDS.md documents); an unknown id is a structured `NOT_FOUND`.
+  (`cancelled: false`, as the job.cancel spec says); an unknown id is a structured `NOT_FOUND`.
 - **P-JOB-3** States move only along queued→running→{done, failed, cancelled} and
   queued→cancelled; terminal states are sticky; `pending()`/`running()` agree with the records.
 - **P-JOB-4** Retention keeps at most the cap of finished jobs, oldest finished dropped first,

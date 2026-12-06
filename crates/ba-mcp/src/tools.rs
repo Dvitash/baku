@@ -465,11 +465,13 @@ fn describe_tool_definition() -> Value {
     json!({
         "name": DESCRIBE_TOOL,
         "title": "ba describe",
-        "description": "Describe a blender-agent command or tool: its full parameter schema (every parameter's description, type, default and limits), examples and result schema. Call it with {\"command\": \"camera.fit\"} when a tool's parameters are unclear or a call fails validation.",
+        "description": "Describe a blender-agent command or tool: its full parameter schema (every parameter's description, type, default and limits), examples and result schema. Call it with {\"command\": \"camera.fit\"} before guessing parameters or after a validation error; {\"errors\": true} lists every error code with its meaning, fix and retryability.",
         "inputSchema": {
             "type": "object",
-            "properties": {"command": {"type": "string", "description": "Command or tool name, e.g. render.frame"}},
-            "required": ["command"]
+            "properties": {
+                "command": {"type": "string", "description": "Command or tool name, e.g. render.frame"},
+                "errors": {"type": "boolean", "description": "true: list the error codes instead"}
+            }
         },
         "outputSchema": describe_output_schema(),
         "annotations": {"readOnlyHint": true, "openWorldHint": false}
@@ -500,7 +502,10 @@ pub fn server_tool_describe(name: &str) -> Option<Value> {
     let (tool, examples) = match name {
         DESCRIBE_TOOL => (
             describe_tool_definition(),
-            json!([{"params": {"command": "camera.fit"}, "note": "Full spec of camera.fit."}]),
+            json!([
+                {"params": {"command": "camera.fit"}, "note": "Full spec of camera.fit."},
+                {"params": {"errors": true}, "note": "Every error code with its meaning, fix and retryability."}
+            ]),
         ),
         SESSION_TOOL => (
             session_tool_definition(),
@@ -537,7 +542,8 @@ pub(crate) fn check_session_name(name: &str) -> Result<(), crate::client::Client
     })
 }
 
-/// The keys of [`describe_value`] a script reads; the spec's other fields pass through.
+/// The keys of [`describe_value`] a script reads (the spec's other fields pass through), or
+/// `errors`, the error catalog `{"errors": true}` returns instead.
 pub fn describe_output_schema() -> Value {
     json!({
         "type": "object",
@@ -549,9 +555,21 @@ pub fn describe_output_schema() -> Value {
             "params_schema": {"type": "object"},
             "result_schema": {"type": "object"},
             "examples": {"type": "array"},
-            "mutating": {"type": "boolean"}
-        },
-        "required": ["name", "mcp_name", "params_schema", "result_schema"]
+            "mutating": {"type": "boolean"},
+            "errors": {
+                "type": "array",
+                "items": {
+                    "type": "object",
+                    "properties": {
+                        "code": {"type": "string"},
+                        "meaning": {"type": "string"},
+                        "fix": {"type": "string"},
+                        "retryable": {"type": "boolean"}
+                    },
+                    "required": ["code", "meaning", "fix", "retryable"]
+                }
+            }
+        }
     })
 }
 

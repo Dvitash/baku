@@ -9,7 +9,7 @@
 //!   `was_queued`; a running job only gets its cancel flag (`was_running`, state stays running,
 //!   stage "cancelling") and a later `finish` applies the actor's own outcome (a job that
 //!   ignored the flag can still succeed); a terminal job is left untouched (`already_terminal`,
-//!   the existing status returned — COMMANDS.md job.cancel: "Terminal jobs are left untouched");
+//!   the existing status returned — the job.cancel spec: "Terminal jobs are left untouched");
 //!   an unknown id is a structured NOT_FOUND and changes nothing.
 //! * **P-JOB-3** States move only queued->running->{succeeded,failed,cancelled} and
 //!   queued->cancelled; terminal states are sticky (a later cancel or finish changes nothing);

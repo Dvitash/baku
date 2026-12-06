@@ -9,7 +9,6 @@ members = [
     "crates/ba-commands",
     "crates/ba-daemon",
     "crates/ba-mcp",
-    "crates/ba-docs",
     "crates/ba-cli",
     "crates/ba-bench",
     "crates/ba-proof",

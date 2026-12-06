@@ -3,7 +3,7 @@
 //! Scene commands run on the Blender actor after every job queued before them;
 //! control commands are answered by the daemon's connection threads without
 //! waiting for jobs. Moving a command between planes changes the job-ordering
-//! contract in AGENT_GUIDE §6, so the control set is pinned here and a new command
+//! contract `ba describe` states (plane), so the control set is pinned here and a new command
 //! has to be added to the right list.
 
 use ba_spec::{CommandPlane, SpecRegistry};

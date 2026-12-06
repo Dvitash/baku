@@ -1,11 +1,33 @@
-//! Local registry commands: commands, describe/help, search and docs.
+//! Local registry commands: commands, describe/help and search.
 
 use crate::args::Globals;
 use crate::error::CliError;
 use crate::output;
 use ba_spec::{CommandSpec, SpecRegistry};
 use serde_json::{Value, json};
-use std::path::{Path, PathBuf};
+
+/// What an agent needs before its first call; the rest comes from describe, results and hints.
+const INTRO: &str = "\
+Start here:
+  A session (--session NAME) is one warm daemon holding one scene; the first call starts it.
+  Discover: ba commands, ba search <words>, ba describe <cmd> --json (params, result,
+  examples). Never guess a parameter. Errors are JSON {code, message, fix_hint, retryable,
+  params}: follow fix_hint; ba describe --errors lists the codes.
+  Params: typed flags or one JSON object, --json @params.json or --json - (stdin heredoc), so
+  nothing is shell-quoted. Values are typed: a text that looks like JSON stays a JSON string
+  (the driver path [\"lift\"] is \"[\\\"lift\\\"]\").
+  Many commands in one call: ba batch (JSONL in; one JSON result per line, then a summary).
+  Long work: --background returns a job_id; ba job.wait --job_id ID blocks until done (no sleep
+  loops). The job holds its session: do other scene work with --session OTHER meanwhile.
+  Ask ba, not Python: scene.object_inspect, camera.project, marker.shots, scene.validate;
+  place with object.drop, frame with camera.fit (one framing for a frame range). python.*
+  results carry a health block. Checkpoint with snapshot.save / snapshot.diff / snapshot.restore.
+  GPU-free by default: Cycles renders on the CPU; EEVEE and Workbench need BLENDER_AGENT_GPU=1.
+  Render commands queue for a GPU slot themselves: call them directly, never inside lock
+  scripts or python.exec. Stop what you start: ba daemon stop --session NAME.
+  Code mode: run ba with tools.shell inside execute, or use ba mcp's tools as tools.ba.*.
+
+";
 
 pub fn help(globals: &Globals) -> i32 {
     let registry = SpecRegistry::load_all();
@@ -14,10 +36,11 @@ pub fn help(globals: &Globals) -> i32 {
         "blender-agent CLI (ba {}) - agent-first control of an in-process Blender 5.3 daemon.\n\n",
         env!("CARGO_PKG_VERSION")
     ));
+    text.push_str(INTRO);
     text.push_str("Usage:\n");
     text.push_str("  ba [GLOBAL FLAGS] <command> [--param value ...]\n");
     text.push_str("  ba [GLOBAL FLAGS] batch [--stop-on-error] [--file PATH | -]\n");
-    text.push_str("  ba commands | describe <cmd> | search <term> | docs [--check] [--stdout]\n");
+    text.push_str("  ba commands | search <words> | describe <cmd> [--json] | describe --errors\n");
     text.push_str("  ba daemon <start|stop|status|restart|list> [NAME | --all]\n");
     text.push_str("  ba job <list|status|wait|cancel> | pool <status|scale|prewarm> | config <get|set|reset>\n");
     text.push_str("  ba mcp [--no-output-schema] [--listen ADDR [--token-file PATH] [--session-per-client] [--max-sessions N] [--allow-remote]]\n\n");
@@ -160,10 +183,13 @@ pub fn commands(globals: &Globals, args: &[String]) -> i32 {
 
 pub fn describe(globals: &Globals, args: &[String]) -> i32 {
     let mut as_json = false;
+    let mut errors = false;
     let mut name: Option<String> = None;
     for arg in args {
         if arg == "--json" {
             as_json = true;
+        } else if arg == "--errors" {
+            errors = true;
         } else if arg == "--help" || arg == "-h" {
             continue;
         } else if arg.starts_with('-') {
@@ -174,6 +200,12 @@ pub fn describe(globals: &Globals, args: &[String]) -> i32 {
             return usage(&format!("unexpected argument '{arg}' for describe"));
         }
     }
+    if errors {
+        if name.is_some() {
+            return usage("--errors takes no command name");
+        }
+        return describe_errors(globals, as_json);
+    }
     let Some(name) = name else {
         return help(globals);
     };
@@ -183,20 +215,7 @@ pub fn describe(globals: &Globals, args: &[String]) -> i32 {
         .get(&name)
         .or_else(|| registry.get_by_mcp_name(&name))
     else {
-        let suggestions: Vec<String> = registry
-            .search(name.split('.').next().unwrap_or(&name))
-            .iter()
-            .map(|spec| spec.name.clone())
-            .take(6)
-            .collect();
-        let hint = if suggestions.is_empty() {
-            "Run \"ba commands\" to list every registered command.".to_string()
-        } else {
-            format!("Did you mean: {}", suggestions.join(", "))
-        };
-        let error = CliError::unknown_command(format!("Unknown command '{name}'"))
-            .with_hint(hint)
-            .with_details(json!({ "command": name, "suggestions": suggestions }));
+        let error = unknown_command(&name);
         output::print_error(&error, globals.pretty);
         return error.exit;
     };
@@ -263,129 +282,52 @@ pub fn search(globals: &Globals, args: &[String]) -> i32 {
     0
 }
 
-pub fn docs(globals: &Globals, args: &[String]) -> i32 {
-    let mut check = false;
-    let mut to_stdout = false;
-    let mut target: Option<PathBuf> = None;
-    let mut index = 0;
-    while index < args.len() {
-        let arg = &args[index];
-        if arg == "--check" {
-            check = true;
-            index += 1;
-        } else if arg == "--stdout" || arg == "-" {
-            to_stdout = true;
-            index += 1;
-        } else if arg == "--path" || arg == "-o" {
-            match args.get(index + 1) {
-                Some(value) => {
-                    target = Some(PathBuf::from(value));
-                    index += 2;
-                }
-                None => return usage("--path expects a value"),
-            }
-        } else if let Some(value) = arg.strip_prefix("--path=") {
-            target = Some(PathBuf::from(value));
-            index += 1;
-        } else if arg.starts_with('-') {
-            return usage(&format!("unknown flag '{arg}' for docs"));
-        } else {
-            return usage(&format!("unexpected argument '{arg}' for docs"));
-        }
-    }
-    if check && to_stdout {
-        return usage("--check and --stdout are mutually exclusive");
-    }
-
-    let registry = SpecRegistry::load_all();
-    let markdown = ba_docs::generate_commands_markdown(&registry);
-    if to_stdout {
-        output::print_text(&markdown);
+/// `ba describe --errors`: every error code with its meaning, typical fix and retryability.
+fn describe_errors(globals: &Globals, as_json: bool) -> i32 {
+    let catalog = ba_mcp::result::error_catalog();
+    if as_json {
+        output::print_json(&catalog, globals.pretty);
         return 0;
     }
-    let path = target
-        .or_else(|| std::env::var_os("BLENDER_AGENT_DOCS_PATH").map(PathBuf::from))
-        .or_else(|| {
-            let legacy = std::env::var_os("BA_DOCS_PATH")?;
-            eprintln!(
-                "[ba] warning: BA_DOCS_PATH is deprecated; use BLENDER_AGENT_DOCS_PATH instead"
-            );
-            Some(PathBuf::from(legacy))
-        })
-        .unwrap_or_else(default_docs_path);
-
-    if check {
-        match std::fs::read_to_string(&path) {
-            Ok(existing) if existing == markdown => {
-                output::print_json(
-                    &json!({
-                        "path": path.display().to_string(),
-                        "up_to_date": true,
-                        "commands": registry.all().len()
-                    }),
-                    globals.pretty,
-                );
-                0
-            }
-            Ok(_) => {
-                let error = CliError::new(
-                    "INVALID_STATE",
-                    1,
-                    format!("{} is out of date", path.display()),
-                )
-                .with_hint("Run \"ba docs\" to regenerate it.");
-                output::print_error(&error, globals.pretty);
-                1
-            }
-            Err(error) => {
-                let error = CliError::not_found(format!(
-                    "cannot read docs file {}: {error}",
-                    path.display()
-                ))
-                .with_hint("Run \"ba docs\" to create it.");
-                output::print_error(&error, globals.pretty);
-                1
-            }
-        }
-    } else {
-        if let Some(parent) = path.parent()
-            && !parent.as_os_str().is_empty()
-            && let Err(error) = std::fs::create_dir_all(parent)
-        {
-            let error = CliError::internal(format!("cannot create {}: {error}", parent.display()));
-            output::print_error(&error, globals.pretty);
-            return error.exit;
-        }
-        match std::fs::write(&path, &markdown) {
-            Ok(()) => {
-                output::print_json(
-                    &json!({
-                        "path": path.display().to_string(),
-                        "bytes": markdown.len(),
-                        "commands": registry.all().len()
-                    }),
-                    globals.pretty,
-                );
-                0
-            }
-            Err(error) => {
-                let error = CliError::internal(format!("cannot write {}: {error}", path.display()));
-                output::print_error(&error, globals.pretty);
-                error.exit
-            }
-        }
+    let mut text = String::from(
+        "Errors are {code, message, fix_hint, retryable, params?, details?}; fix_hint is specific\nto the call. Retry unchanged only when retryable.\n\n",
+    );
+    for entry in catalog["errors"].as_array().into_iter().flatten() {
+        text.push_str(&format!(
+            "{}{}\n  {}\n  Fix: {}\n",
+            entry["code"].as_str().unwrap_or_default(),
+            if entry["retryable"] == true {
+                " (retryable)"
+            } else {
+                ""
+            },
+            entry["meaning"].as_str().unwrap_or_default(),
+            entry["fix"].as_str().unwrap_or_default()
+        ));
     }
+    output::print_text(&text);
+    0
 }
 
-/// The UNKNOWN_COMMAND error for `command`, with commands sharing its group as suggestions.
+/// The UNKNOWN_COMMAND error for `command`, suggesting the commands of its group (else
+/// commands that mention it).
 pub fn unknown_command(command: &str) -> CliError {
     let registry = SpecRegistry::load_all();
-    let suggestions: Vec<String> = registry
-        .search(command.split('.').next().unwrap_or(command))
-        .iter()
+    let group = command.split('.').next().unwrap_or(command);
+    let mut suggestions: Vec<String> = registry
+        .all()
+        .into_iter()
+        .filter(|spec| spec.name.split('.').next() == Some(group))
         .map(|spec| spec.name.clone())
-        .take(6)
         .collect();
+    if suggestions.is_empty() {
+        suggestions = registry
+            .search(group)
+            .iter()
+            .map(|spec| spec.name.clone())
+            .collect();
+    }
+    suggestions.truncate(8);
     let hint = if suggestions.is_empty() {
         "Run \"ba commands\" to list every registered command.".to_string()
     } else {
@@ -545,36 +487,4 @@ fn property_type(property: &Value) -> String {
 
 fn one_line(text: &str) -> String {
     text.split_whitespace().collect::<Vec<_>>().join(" ")
-}
-
-fn default_docs_path() -> PathBuf {
-    find_workspace_root()
-        .map(|root| root.join("docs").join("COMMANDS.md"))
-        .unwrap_or_else(|| PathBuf::from("docs/COMMANDS.md"))
-}
-
-fn find_workspace_root() -> Option<PathBuf> {
-    let mut starts: Vec<PathBuf> = Vec::new();
-    if let Ok(cwd) = std::env::current_dir() {
-        starts.push(cwd);
-    }
-    if let Ok(exe) = std::env::current_exe()
-        && let Some(dir) = exe.parent()
-    {
-        starts.push(dir.to_path_buf());
-    }
-    for start in starts {
-        for ancestor in start.ancestors() {
-            if workspace_manifest(&ancestor.join("Cargo.toml")) {
-                return Some(ancestor.to_path_buf());
-            }
-        }
-    }
-    None
-}
-
-fn workspace_manifest(path: &Path) -> bool {
-    std::fs::read_to_string(path)
-        .map(|text| text.contains("[workspace]"))
-        .unwrap_or(false)
 }

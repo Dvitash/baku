@@ -1,9 +1,0 @@
-[package]
-name = "ba-docs"
-version.workspace = true
-edition.workspace = true
-license.workspace = true
-
-[dependencies]
-ba-spec = { path = "../ba-spec" }
-serde_json = { workspace = true }

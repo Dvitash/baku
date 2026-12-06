@@ -41,7 +41,7 @@
 //! - The documented drain (job.list's description, actor.rs): a synchronous request sent while
 //!   jobs are queued runs only after all of them. Checked by `SyncProbe` and when a step's
 //!   scene read precedes a poll that finds every job done (`M-JOB-1@drain`, `M-JOB-2@scene`).
-//! - The control plane (AGENT_GUIDE §6, spec `plane: Control`) answers while a job runs:
+//! - The control plane (spec `plane: Control`) answers while a job runs:
 //!   `ControlWhileRunning` sees a long selftest running, then session.ping, job.status and
 //!   job.cancel must come back while it still runs (`M-JOB-1@control`). The check is structural
 //!   (no time bound); the selftest is 3 s long so the few calls fit in it even on a loaded host.

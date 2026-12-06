@@ -28,7 +28,6 @@ dependencies = [
 name = "ba-cli"
 version = "0.2.0"
 dependencies = [
- "ba-docs",
  "ba-mcp",
  "ba-protocol",
  "ba-spec",
@@ -66,14 +65,6 @@ dependencies = [
  "blender-sys",
  "image",
  "serde",
- "serde_json",
-]
-
-[[package]]
-name = "ba-docs"
-version = "0.2.0"
-dependencies = [
- "ba-spec",
  "serde_json",
 ]
 

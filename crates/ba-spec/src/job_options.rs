@@ -3,8 +3,8 @@
 //! Any command except `job.*` (answered on the connection thread) may be submitted
 //! as a background job by adding these keys; the daemon strips them before the
 //! command's handler runs. The registry merges them into every eligible command's
-//! `params_schema`, so the CLI, MCP `inputSchema`, `ba describe` and
-//! docs/COMMANDS.md all read this one definition.
+//! `params_schema`, so the CLI, MCP `inputSchema` and `ba describe` all read this one
+//! definition.
 
 use crate::schema::CommandSpec;
 use serde_json::{Map, Value, json};

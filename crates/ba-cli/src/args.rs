@@ -123,7 +123,6 @@ pub enum Invocation {
     Describe(Vec<String>),
     Commands(Vec<String>),
     Search(Vec<String>),
-    Docs(Vec<String>),
     Daemon(Vec<String>),
     Batch(Vec<String>),
     Mcp(McpArgs),
@@ -338,7 +337,6 @@ pub fn parse(argv: &[String]) -> Result<Parsed, CliError> {
         "commands" => Invocation::Commands(rest),
         "describe" | "help" => Invocation::Describe(rest),
         "search" => Invocation::Search(rest),
-        "docs" => Invocation::Docs(rest),
         "daemon" => Invocation::Daemon(rest),
         "batch" => Invocation::Batch(rest),
         "mcp" => Invocation::Mcp(parse_mcp_args(&rest)?),
@@ -372,10 +370,21 @@ fn subcommand_help(command: &str, first: Option<&String>) -> Option<&'static str
     let bare = first.is_none_or(|arg| arg.starts_with('-'));
     Some(match command {
         "mcp" => concat!(
-            "Usage: ba mcp [--session NAME] [--runtime-dir PATH] [--listen ADDR [--token-file PATH] [--allow-remote]]\n\n",
-            "Serve the command registry as MCP tools: over stdio by default, or over\n",
-            "Streamable HTTP on ADDR with --listen (loopback unless --allow-remote; the\n",
-            "token comes from --token-file). The session's daemon starts on first use.\n"
+            "Usage: ba mcp [--session NAME] [--no-output-schema]\n",
+            "              [--listen ADDR [--token-file PATH] [--session-per-client] [--max-sessions N] [--allow-remote]]\n\n",
+            "Serve the command registry as MCP tools (scene.inspect -> scene_inspect, plus\n",
+            "ba_describe and ba_session_use): over stdio by default, or over Streamable HTTP at\n",
+            "http://ADDR/mcp with --listen. The session's daemon starts on first use, with the GPU\n",
+            "when BLENDER_AGENT_GPU=1 is set. Keep the outputSchemas for code mode;\n",
+            "--no-output-schema halves tools/list for direct-MCP clients.\n\n",
+            "HTTP: every request needs Authorization: Bearer <token>, read from --token-file\n",
+            "(created 0600 when missing), else $BLENDER_AGENT_MCP_HTTP_TOKEN, else a fresh file in\n",
+            "the runtime dir. --session-per-client gives each MCP session its own scene\n",
+            "(<prefix>-<client>-<hex>); the X-Blender-Agent-Session header on initialize, or\n",
+            "ba_session_use {\"name\": ...}, binds one by name. At most --max-sessions (default 4)\n",
+            "daemons run at once (SESSION_LIMIT); unused sessions stop after idle_shutdown_secs.\n",
+            "It binds loopback; a non-loopback ADDR needs --allow-remote (plain HTTP: forward the\n",
+            "port instead, e.g. ssh -L).\n"
         ),
         "daemon" => concat!(
             "Usage: ba daemon <start|stop|status|restart|list> [NAME] [--session NAME] [--all]\n\n",
@@ -396,16 +405,11 @@ fn subcommand_help(command: &str, first: Option<&String>) -> Option<&'static str
             "Usage: ba commands [--json] [--category NAME]\n\nList every command with its category and summary.\n"
         }
         "describe" | "help" => {
-            "Usage: ba describe <command> [--json]\n\nPrint a command's description, parameters, result and examples.\n"
+            "Usage: ba describe <command> [--json]\n       ba describe --errors [--json]\n\nPrint a command's description, parameters, result and examples, or every error code\nwith its meaning, fix and retryability.\n"
         }
         "search" => {
             "Usage: ba search <term> [--json]\n\nFind commands whose name, summary or description matches.\n"
         }
-        "docs" => concat!(
-            "Usage: ba docs [--check] [--stdout] [--path FILE]\n\n",
-            "Regenerate docs/COMMANDS.md from the registry, check that it is current, or\n",
-            "print it.\n"
-        ),
         "job" if bare => concat!(
             "Usage: ba job <list|status|wait|cancel> [--param value ...]\n\n",
             "Shorthand for job.list, job.status, job.wait and job.cancel; ba describe job.wait\n",

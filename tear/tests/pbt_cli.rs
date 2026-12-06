@@ -1004,7 +1004,6 @@ enum RefInv {
     Describe(Vec<String>),
     Commands(Vec<String>),
     Search(Vec<String>),
-    Docs(Vec<String>),
     Daemon(Vec<String>),
     Batch(Vec<String>),
     Mcp,
@@ -1019,7 +1018,6 @@ fn inv_of(invocation: &Invocation) -> RefInv {
         Invocation::Describe(v) => RefInv::Describe(v.clone()),
         Invocation::Commands(v) => RefInv::Commands(v.clone()),
         Invocation::Search(v) => RefInv::Search(v.clone()),
-        Invocation::Docs(v) => RefInv::Docs(v.clone()),
         Invocation::Daemon(v) => RefInv::Daemon(v.clone()),
         Invocation::Batch(v) => RefInv::Batch(v.clone()),
         Invocation::Mcp(_) => RefInv::Mcp,
@@ -1315,7 +1313,7 @@ fn globals_case() -> Gen<GlobalsCase> {
             }
             4 => {
                 let name =
-                    pick(src, &["describe", "help", "commands", "search", "docs"])?.to_string();
+                    pick(src, &["describe", "help", "commands", "search"])?.to_string();
                 let mut rest = Vec::new();
                 for _ in 0..below(src, 3)? {
                     rest.push(vec![
@@ -1331,8 +1329,7 @@ fn globals_case() -> Gen<GlobalsCase> {
                 let inv = match name.as_str() {
                     "describe" | "help" => RefInv::Describe(v),
                     "commands" => RefInv::Commands(v),
-                    "search" => RefInv::Search(v),
-                    _ => RefInv::Docs(v),
+                    _ => RefInv::Search(v),
                 };
                 let mut units = vec![vec![name]];
                 units.extend(rest);

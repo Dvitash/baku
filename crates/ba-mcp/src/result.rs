@@ -12,7 +12,9 @@
 //! script `structuredContent` on success but only the text, as the thrown Error's
 //! message, on error.
 
-use crate::client::{CODE_CONNECTION_ERROR, CODE_TIMEOUT, ClientError};
+use crate::client::{
+    CODE_CONNECTION_ERROR, CODE_DAEMON_ERROR, CODE_PROTOCOL_ERROR, CODE_TIMEOUT, ClientError,
+};
 use crate::image::image_content;
 use crate::tools::{DESCRIBE_TOOL, SESSION_TOOL};
 use ba_protocol::ErrorCode;
@@ -200,6 +202,45 @@ fn error_line(error: &Value) -> String {
         line.push_str(hint);
     }
     line.replace('\n', " ")
+}
+
+/// Every error code an agent can see, daemon and MCP client codes alike: `{code, meaning,
+/// fix, retryable}` each (`ba describe --errors`, `ba_describe {"errors": true}`). Errors
+/// carry a `fix_hint` more specific than `fix`.
+pub fn error_catalog() -> Value {
+    let mut codes: Vec<Value> = ErrorCode::ALL
+        .iter()
+        .map(|code| {
+            json!({
+                "code": code.as_str(),
+                "meaning": code.meaning(),
+                "fix": code.fix_hint(),
+                "retryable": code.is_retryable(),
+            })
+        })
+        .collect();
+    for (code, meaning, fix) in [
+        (
+            CODE_CONNECTION_ERROR,
+            "The client cannot reach the session's daemon, or the daemon closed the connection.",
+            "Start the session (ba daemon start); the next call auto-starts it and restores the last snapshot. A mutating call whose connection dropped may have run: check the scene first.",
+        ),
+        (
+            CODE_DAEMON_ERROR,
+            "MCP: the session daemon could not be started.",
+            "Read the message and the daemon log; check the Blender library path and config.",
+        ),
+        (
+            CODE_PROTOCOL_ERROR,
+            "MCP: the daemon answered with a malformed response.",
+            "Report it with the command; client and daemon versions may differ.",
+        ),
+    ] {
+        codes.push(
+            json!({"code": code, "meaning": meaning, "fix": fix, "retryable": retryable(code)}),
+        );
+    }
+    json!({ "errors": codes })
 }
 
 /// Whether the same call may succeed when retried unchanged: the daemon's codes

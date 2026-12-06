@@ -77,7 +77,7 @@ fn driver_variable_schema() -> Value {
             "data_path": {
                 "type": "string",
                 "minLength": 1,
-                "description": "SINGLE_PROP data path on the target object, for example '[\"jaw_open\"]', 'rotation_euler' or 'location'."
+                "description": "SINGLE_PROP data path on the target object, for example '[\"jaw_open\"]', 'rotation_euler' or 'location'. It is text: a custom-property path is the JSON string \"[\\\"jaw_open\\\"]\", never an array."
             },
             "bone_target": {
                 "type": "string",

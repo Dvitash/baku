@@ -62,8 +62,8 @@ const SIDE_EFFECTING: &[&str] = &[
     "snapshot.save",
 ];
 
-/// Objects and materials documented examples expect to exist (the AGENT_GUIDE
-/// demo scene). Examples are retried on this fixture when a fresh scene has none.
+/// Objects and materials spec examples expect to exist (a small demo
+/// scene). Examples are retried on this fixture when a fresh scene has none.
 const FIXTURE_OBJECTS: &[(&str, &str)] = &[
     ("ArmL", "cube"),
     ("ArmR", "cube"),

@@ -20,7 +20,7 @@ impl PixelTolerance {
 
     /// Frames of one state rendered by different processes, where the engine is not bit-exact
     /// across them (EEVEE; Cycles on the GPU with GPU denoising). Stock Blender 5.3 orders lights by object address,
-    /// which moves shadow tile-maps (docs/AGENT_GUIDE.md, worker pool "Pixels"): seven fresh
+    /// which moves shadow tile-maps (see render.sequence workers): seven fresh
     /// stock renders of one multi-light file differed by up to 10/255, with at most 0.19% of
     /// pixels off by more than 1/255; this bound leaves a little headroom and still fails a
     /// visible change (a 30/255 shift, or a 2/255 shift over the frame).

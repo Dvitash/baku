@@ -3,7 +3,7 @@
 //! Responsibilities:
 //!   * typed flag coercion from the ba-spec registry
 //!   * "ba batch" JSONL pipelining over ONE Unix-socket connection
-//!   * commands / describe / search / docs from the local registry
+//!   * commands / describe / search from the local registry
 //!   * daemon start/stop/status/restart/list (named sessions)
 //!   * job / pool / config passthrough aliases
 //!   * mcp stdio handoff
@@ -50,7 +50,6 @@ fn run() -> i32 {
         Invocation::Describe(list) => registry_cmds::describe(&globals, &list),
         Invocation::Commands(list) => registry_cmds::commands(&globals, &list),
         Invocation::Search(list) => registry_cmds::search(&globals, &list),
-        Invocation::Docs(list) => registry_cmds::docs(&globals, &list),
         Invocation::Daemon(list) => run_daemon(&globals, &list),
         Invocation::Batch(list) => run_batch(&globals, &list),
         Invocation::Mcp(args) => run_mcp(&globals, args),

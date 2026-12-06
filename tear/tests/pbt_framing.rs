@@ -1,8 +1,7 @@
 //! P-FR: length-prefixed JSON framing and the wire envelopes (ba-protocol::framing,
 //! ba-protocol::messages, ba-protocol::error).
 //!
-//! Independent reference rules (from the framing module docs, docs/PROTOCOL.md and
-//! tear/PROPERTIES.md):
+//! Independent reference rules (from the framing module docs and tear/PROPERTIES.md):
 //! - A frame is a 4-byte big-endian u32 payload length followed by exactly that many bytes of
 //!   UTF-8 JSON. LENGTH_PREFIX_BYTES is 4 and the payload cap is 32 MiB.
 //! - read_frame returns None only for a clean EOF on a frame boundary. A cut anywhere inside
@@ -591,7 +590,7 @@ fn has_duplicate_top_level_key(body: &[u8]) -> bool {
     serde::Deserializer::deserialize_map(&mut de, Keys(false)).unwrap_or(false)
 }
 
-/// The independent rule for a Request body (docs/PROTOCOL.md, messages.rs): UTF-8 JSON
+/// The independent rule for a Request body (messages.rs, wire.rs): UTF-8 JSON
 /// holding one object whose "cmd" is a string, whose "id" and "token" are absent, null or a
 /// string, with "params" any JSON (default null) and other keys ignored. Returns the expected
 /// (id, cmd, params, token), or None when the body must be refused.

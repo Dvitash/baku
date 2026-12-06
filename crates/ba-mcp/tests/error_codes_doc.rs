@@ -1,5 +1,6 @@
-//! docs/PROTOCOL.md section 5 is the one table of error codes: it must list every
-//! `ErrorCode` and every code the MCP client raises itself, and nothing else.
+//! `ba describe --errors` / `ba_describe {"errors": true}` is the one list of error codes:
+//! it must list every `ErrorCode` and every code the MCP client raises itself, once each,
+//! with a meaning, a fix and the retryability scripts branch on.
 
 use ba_mcp::client::{CODE_CONNECTION_ERROR, CODE_DAEMON_ERROR, CODE_PROTOCOL_ERROR, CODE_TIMEOUT};
 use ba_protocol::ErrorCode;
@@ -23,48 +24,40 @@ fn listed_in_all(code: ErrorCode) -> bool {
 }
 
 #[test]
-fn protocol_doc_lists_every_error_code() {
-    let path = concat!(env!("CARGO_MANIFEST_DIR"), "/../../docs/PROTOCOL.md");
-    let doc = std::fs::read_to_string(path).unwrap();
-    let section = doc
-        .split("## 5. Standard Error Codes")
-        .nth(1)
-        .and_then(|rest| rest.split("\n## ").next())
-        .expect("section 5");
-    let documented: BTreeSet<String> = section
-        .lines()
-        .filter_map(|line| line.strip_prefix("| `"))
-        .filter_map(|rest| rest.split('`').next())
-        .map(str::to_string)
+fn error_catalog_lists_every_error_code() {
+    let catalog = ba_mcp::result::error_catalog();
+    let entries = catalog["errors"].as_array().unwrap();
+    let listed: Vec<&str> = entries
+        .iter()
+        .map(|entry| entry["code"].as_str().unwrap())
         .collect();
+    let unique: BTreeSet<&str> = listed.iter().copied().collect();
+    assert_eq!(unique.len(), listed.len(), "each code once: {listed:?}");
 
-    let mut expected: BTreeSet<String> = ErrorCode::ALL
+    let mut expected: BTreeSet<&str> = ErrorCode::ALL
         .iter()
         .inspect(|code| assert!(listed_in_all(**code)))
-        .map(|code| code.as_str().to_string())
+        .map(|code| code.as_str())
         .collect();
-    expected.extend(
-        [
-            CODE_CONNECTION_ERROR,
-            CODE_TIMEOUT,
-            CODE_DAEMON_ERROR,
-            CODE_PROTOCOL_ERROR,
-        ]
-        .map(str::to_string),
-    );
-    assert_eq!(documented, expected, "docs/PROTOCOL.md section 5");
-    for row in section.lines().filter(|line| line.starts_with("| `")) {
+    expected.extend([
+        CODE_CONNECTION_ERROR,
+        CODE_TIMEOUT,
+        CODE_DAEMON_ERROR,
+        CODE_PROTOCOL_ERROR,
+    ]);
+    assert_eq!(unique, expected);
+    for entry in entries {
+        let code = entry["code"].as_str().unwrap();
+        for key in ["meaning", "fix"] {
+            assert!(
+                entry[key].as_str().is_some_and(|text| text.len() > 10),
+                "{code}: {key}"
+            );
+        }
         assert_eq!(
-            row.matches(" | ").count(),
-            3,
-            "code, meaning, fix, retryable: {row}"
-        );
-        let retryable = row.trim_end_matches(" |").rsplit(" | ").next().unwrap();
-        let code = row[3..].split('`').next().unwrap();
-        assert_eq!(
-            retryable == "yes",
+            entry["retryable"],
             ba_mcp::result::retryable(code),
-            "{code}: Retryable column"
+            "{code}: retryable"
         );
     }
 }

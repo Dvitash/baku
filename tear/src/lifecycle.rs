@@ -19,8 +19,7 @@
 //!   snapshot's (saved through either front door), or the fresh scene when none was saved since
 //!   the last stop. A mutating `ba` command sent right after the SIGKILL either succeeds on the
 //!   recovered session or, when the dying daemon dropped it, fails with `CONNECTION_ERROR` and
-//!   `details.retried: false` without running; the next command then recovers
-//!   (docs/AGENT_GUIDE.md `12).
+//!   `details.retried: false` without running; the next command then recovers.
 //! - **M-LIFE-2** a daemon with `--idle-shutdown N` stays up while a client connection is open
 //!   (for longer than N) and while a job is queued or running; with neither it exits within a
 //!   generous bound and its socket is gone. It is never gone before N seconds of quiet.

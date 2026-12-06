@@ -290,7 +290,7 @@ fn reply(stream: &mut std::os::unix::net::UnixStream, request: &Request) -> bool
 }
 
 // ---------------------------------------------------------------------------
-// Registry, help, docs
+// Registry and help
 // ---------------------------------------------------------------------------
 
 #[test]
@@ -409,47 +409,6 @@ fn describe_search_and_unknown_command() {
     let search_text = ba(runtime.path(), &["search", "session"]);
     assert_eq!(search_text.status.code(), Some(0));
     assert!(stdout_text(&search_text).contains("session.ping"));
-}
-
-#[test]
-fn docs_generate_and_check() {
-    let runtime = TempDir::new("docs");
-    let target = runtime.path().join("COMMANDS.md");
-    let target_arg = target.display().to_string();
-
-    let generate = ba(runtime.path(), &["docs", "--path", &target_arg]);
-    assert_eq!(
-        generate.status.code(),
-        Some(0),
-        "stderr: {}",
-        stderr_text(&generate)
-    );
-    assert!(target.is_file());
-    let written = std::fs::read_to_string(&target).unwrap();
-    assert!(written.contains("session.ping"));
-
-    let check = ba(runtime.path(), &["docs", "--check", "--path", &target_arg]);
-    assert_eq!(
-        check.status.code(),
-        Some(0),
-        "stderr: {}",
-        stderr_text(&check)
-    );
-    assert_eq!(stdout_json(&check)["up_to_date"], true);
-
-    let mut file = std::fs::OpenOptions::new()
-        .append(true)
-        .open(&target)
-        .unwrap();
-    file.write_all(b"\nstale\n").unwrap();
-    drop(file);
-    let stale = ba(runtime.path(), &["docs", "--check", "--path", &target_arg]);
-    assert_eq!(stale.status.code(), Some(1));
-    assert_eq!(error_code(&stale), "INVALID_STATE");
-
-    let printed = ba(runtime.path(), &["docs", "--stdout"]);
-    assert_eq!(printed.status.code(), Some(0));
-    assert!(stdout_text(&printed).contains("session.ping"));
 }
 
 // ---------------------------------------------------------------------------
@@ -1596,7 +1555,6 @@ fn subcommand_help_prints_usage_and_exits_zero() {
         (&["commands", "--help"], "Usage: ba commands"),
         (&["describe", "--help"], "Usage: ba describe "),
         (&["search", "-h"], "Usage: ba search "),
-        (&["docs", "--help"], "Usage: ba docs"),
         (&["--session", "x", "mcp", "--help"], "Usage: ba mcp "),
     ] {
         let output = ba(runtime.path(), args);

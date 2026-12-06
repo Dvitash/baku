@@ -5,7 +5,9 @@ use crate::jsonrpc::{
     INVALID_REQUEST, METHOD_NOT_FOUND, PARSE_ERROR, ProtocolError, error_response, response_id,
     result_response, valid_request_id,
 };
-use crate::result::{error_value, tool_error_result, tool_result, tool_text, validation_error};
+use crate::result::{
+    error_catalog, error_value, tool_error_result, tool_result, tool_text, validation_error,
+};
 use crate::tools::{
     DESCRIBE_TOOL, MAX_TOOL_NAME_LEN, SESSION_TOOL, ToolIndex, check_session_name, describe_value,
     server_tool_describe, session_tool_definition,
@@ -26,17 +28,28 @@ pub const DEFAULT_PROTOCOL_VERSION: &str = "2025-11-25";
 pub const SUPPORTED_PROTOCOL_VERSIONS: &[&str] =
     &["2024-11-05", "2025-03-26", "2025-06-18", "2025-11-25"];
 
-pub const MCP_INSTRUCTIONS: &str = "blender-agent exposes one tool per blender-agent command \
-(title = command name). Every tool returns its result as structuredContent (typed by the \
-tool's outputSchema unless the server runs with --no-output-schema) and as JSON text; commands that render attach an inline PNG image \
-content block as well. A failed call has isError true, structuredContent {code, message, \
-retryable, fix_hint, params, details}, and text: a line starting with the code (\"NOT_FOUND: \
-...\"), then that object as JSON. Tool schemas are \
-compact: call ba_describe {\"command\": \"<name>\"} for a command's full parameter text, \
-examples, result schema, side effects and cost. Any tool except job_* runs as a job with \
-background: true (plus priority, job_name; listed on the long-running tools) and returns \
-{background: true, job_id}; follow with job_wait. Prefer scene_inspect before mutating and \
-snapshot_save before risky edits.";
+pub const MCP_INSTRUCTIONS: &str = "blender-agent drives a warm Blender 5.3 session (one \
+daemon, one scene) through one tool per command (title = command name; dots become _, so \
+camera.project is camera_project). In code mode call them inside execute as \
+await tools.ba.<tool>(args); the ba CLI over tools.shell is the same interface. Find tools with \
+the client's tool search; tool schemas are compact: call ba_describe {\"command\": \"<name>\"} \
+for a command's full parameter text, examples, result schema, side effects and cost before \
+guessing parameters, and ba_describe {\"errors\": true} for every error code. Every tool \
+returns structuredContent (typed by the tool's outputSchema unless the server runs with \
+--no-output-schema) and the same JSON as text; renders add an inline PNG. A failed call has \
+isError true, structuredContent {code, message, retryable, fix_hint, params, details}, and \
+text: a line starting with the code (\"NOT_FOUND: ...\"), then that object as JSON (code mode \
+throws it as the Error message); follow fix_hint and retry unchanged only when retryable. \
+Values are typed JSON: a text that looks like JSON stays a string (the driver path [\"lift\"] \
+is the string \"[\\\"lift\\\"]\"). Long work: any tool except job_* takes background: true \
+(plus priority, job_name) and returns {background: true, job_id}; then job_wait blocks until \
+it ends (never sleep or poll job_status). Ask ba before Python: scene_object_inspect, \
+camera_project, marker_shots, scene_validate; place with object_drop and frame with \
+camera_fit (one framing for a frame range); python_exec results carry a health block. \
+Sessions are GPU-free by default (Cycles on the CPU; EEVEE and Workbench need a GPU \
+session, see session_ping gpu); render tools queue for a GPU slot themselves, so call them \
+directly, not through python_exec. snapshot_save before risky edits; snapshot_diff and \
+snapshot_restore after.";
 
 const MAX_MESSAGE_BYTES: usize = 32 * 1024 * 1024;
 
@@ -536,6 +549,9 @@ impl McpServer {
 
     /// Answer [`DESCRIBE_TOOL`] from the registry, without the daemon.
     fn describe(&self, arguments: Option<&Value>) -> Value {
+        if arguments.and_then(|arguments| arguments.get("errors")) == Some(&Value::Bool(true)) {
+            return tool_text(&error_catalog());
+        }
         let command = arguments
             .and_then(|arguments| arguments.get("command"))
             .and_then(Value::as_str)

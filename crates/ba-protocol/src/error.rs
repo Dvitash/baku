@@ -25,7 +25,7 @@ pub enum ErrorCode {
 }
 
 impl ErrorCode {
-    /// Every code, in declaration order (docs/PROTOCOL.md section 5 lists each).
+    /// Every code, in declaration order (`ba describe --errors` lists each).
     pub const ALL: [ErrorCode; 11] = [
         Self::AuthError,
         Self::ParseError,
@@ -54,6 +54,37 @@ impl ErrorCode {
             Self::JobCancelled => "JOB_CANCELLED",
             Self::Timeout => "TIMEOUT",
             Self::InternalError => "INTERNAL_ERROR",
+        }
+    }
+
+    /// What the code means, in one line (`ba describe --errors`).
+    pub fn meaning(self) -> &'static str {
+        match self {
+            Self::AuthError => "Missing or invalid session token.",
+            Self::ParseError => {
+                "Malformed request: invalid JSON, a non-object payload or a frame over 32 MiB."
+            }
+            Self::UnknownCommand => "The command (or MCP tool) name is not registered.",
+            Self::ValidationError => {
+                "The params failed the command's schema, or a handler rejected a value."
+            }
+            Self::NotFound => {
+                "A named object, datablock, snapshot, job, RNA path or file does not exist."
+            }
+            Self::InvalidState => {
+                "The scene or session does not allow this now (wrong object type, no camera, failed operator poll, GPU-free session for an EEVEE render)."
+            }
+            Self::DriverUnsafe => {
+                "The driver expression needs Python and allow_python_expr is false."
+            }
+            Self::BlenderError => {
+                "Blender failed while running the command (Python exception, GPU out of memory)."
+            }
+            Self::JobCancelled => "The job was cancelled.",
+            Self::Timeout => {
+                "The command, job wait or GPU-slot wait passed its deadline (details.reason GPU_BUSY for a busy GPU)."
+            }
+            Self::InternalError => "Unexpected daemon bug.",
         }
     }
 

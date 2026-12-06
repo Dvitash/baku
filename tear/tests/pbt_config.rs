@@ -1,6 +1,6 @@
 //! P-CFG: persistent daemon configuration (ba-protocol::config).
 //!
-//! Independent reference rules (from the config module docs, docs/COMMANDS.md and
+//! Independent reference rules (from the config module docs, the config.* specs and
 //! tear/PROPERTIES.md):
 //! - BaConfig is JSON with every field defaulted: save_to then load_file round-trips any config,
 //!   the file is pretty JSON with a trailing newline, a missing/blank file is the default, a

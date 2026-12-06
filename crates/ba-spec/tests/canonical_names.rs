@@ -261,13 +261,19 @@ fn timeouts_are_milliseconds_and_wall_time_is_elapsed_ms() {
     );
 }
 
-/// The agent-facing docs: README, the agent guide and the style-pack skill.
+/// The agent-facing text: README, `ba --help` (ba-cli's registry_cmds.rs), the MCP server
+/// instructions (ba-mcp's server.rs), the code-mode example scripts, the style-pack skill, and
+/// every spec's summary, description, when_to_use, parameter text and examples.
 fn agent_docs() -> Vec<(PathBuf, String)> {
     let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
     let skill = root.join(".opencode/skills/blender-style-pack");
+    let fixtures = root.join("crates/ba-cli/tests/fixtures");
     let mut files = vec![
         root.join("README.md"),
-        root.join("docs/AGENT_GUIDE.md"),
+        root.join("crates/ba-cli/src/registry_cmds.rs"),
+        root.join("crates/ba-mcp/src/server.rs"),
+        fixtures.join("code-mode-shots.js"),
+        fixtures.join("code-mode-shots-shell.js"),
         skill.join("SKILL.md"),
     ];
     let mut references: Vec<PathBuf> = std::fs::read_dir(skill.join("references"))
@@ -278,14 +284,32 @@ fn agent_docs() -> Vec<(PathBuf, String)> {
         .collect();
     references.sort();
     files.extend(references);
-    files
+    let mut docs: Vec<(PathBuf, String)> = files
         .into_iter()
         .map(|path| {
             let text = std::fs::read_to_string(&path)
                 .unwrap_or_else(|error| panic!("{}: {error}", path.display()));
             (path, text)
         })
-        .collect()
+        .collect();
+    // One paragraph per spec, so a name is checked in its own command's context.
+    let specs: Vec<String> = all_specs()
+        .iter()
+        .map(|spec| {
+            format!(
+                "{} {} {} {} {} {}",
+                spec.name,
+                spec.summary,
+                spec.description,
+                spec.when_to_use,
+                spec.params_schema,
+                serde_json::to_string(&spec.examples).unwrap()
+            )
+            .replace('\n', " ")
+        })
+        .collect();
+    docs.push((PathBuf::from("specs"), specs.join("\n\n")));
+    docs
 }
 
 /// Paragraphs, fenced code blocks and table rows with their first line: the context a
@@ -400,7 +424,16 @@ fn agent_docs_use_only_canonical_names() {
     let mut hits = Vec::new();
     for (path, text) in agent_docs() {
         let file = path.file_name().unwrap().to_string_lossy().to_string();
+        // A spec's paragraph is checked against its own command only, and for old result
+        // keys only in key form: its text names RNA paths (render.use_compositing) and other
+        // commands' keys legitimately.
+        let spec_text = file == "specs";
         for (line, block) in blocks(&text) {
+            let owner = spec_text.then(|| block.split(' ').next().unwrap_or_default());
+            let mentions = |block: &str, command: &str| match owner {
+                Some(owner) => owner == command,
+                None => mentions(block, command),
+            };
             if DEPRECATION_DOCS
                 .iter()
                 .any(|(name, snippet)| *name == file && block.contains(snippet))
@@ -421,8 +454,14 @@ fn agent_docs_use_only_canonical_names() {
                 }
             }
             for (entry, used) in &renamed {
-                if has(entry.old.rsplit('.').next().unwrap())
-                    && used.is_match(&block)
+                let key = entry.old.rsplit('.').next().unwrap();
+                let used_here = if spec_text {
+                    key_use(key).is_match(&block)
+                } else {
+                    used.is_match(&block)
+                };
+                if has(key)
+                    && used_here
                     && entry
                         .commands
                         .iter()
