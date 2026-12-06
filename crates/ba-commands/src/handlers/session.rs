@@ -21,6 +21,13 @@ fn handle_ping(ctx: &mut CommandContext<'_>, params: &Value) -> Result<Value, Co
         .and_then(|v| v.as_bool())
         .unwrap_or(false);
     let gpu: Value = if init_gpu {
+        if !ctx.engine.gpu_enabled() {
+            return Err(CommandError::new(
+                ErrorCode::InvalidState,
+                "init_gpu needs the GPU, but this daemon was started without GPU init (gpu = false)",
+            )
+            .with_hint(crate::handlers::render::GPU_OPT_IN_HINT));
+        }
         let raw = ctx.engine.gpu_info_json().map_err(map_shim_err)?;
         serde_json::from_str(&raw).unwrap_or(json!({}))
     } else {

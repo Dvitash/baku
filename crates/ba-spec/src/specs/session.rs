@@ -29,7 +29,7 @@ pub fn specs() -> Vec<CommandSpec> {
                     "init_gpu": {
                         "type": "boolean",
                         "default": false,
-                        "description": "Initialize Blender's GPU module before reporting status. Use when a render is next; otherwise leave false to stay lazy."
+                        "description": "Initialize Blender's GPU module before reporting status. Use when a render is next; otherwise leave false to stay lazy. A GPU-free session (gpu = false) answers INVALID_STATE instead of touching the GPU."
                     }
                 },
                 "additionalProperties": false

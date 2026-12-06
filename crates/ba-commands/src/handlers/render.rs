@@ -105,6 +105,51 @@ fn render_err(e: ShimError) -> CommandError {
     err
 }
 
+/// How to opt in to the GPU, for errors raised by a GPU-free (`gpu = false`) daemon.
+pub(crate) const GPU_OPT_IN_HINT: &str = "This session runs GPU-free (gpu = false, the default) and never \
+     takes VRAM. Restart it with the GPU when the card is free: BLENDER_AGENT_GPU=1 ba --session \
+     <name> daemon restart, or config.set {\"gpu\": true} followed by ba --session <name> daemon \
+     restart (ba-daemon --gpu when launching the daemon directly). GPU-free sessions can still \
+     render with Cycles on the CPU (engine CYCLES).";
+
+/// Gate in front of every `ba_render_*` / `render_result_pixels` call: a GPU-free process
+/// never opens a GPU device.
+///
+/// EEVEE and Workbench need Vulkan, which the shim would otherwise bring up lazily (and keep
+/// for the daemon's lifetime), so they fail fast with `INVALID_STATE`. Cycles renders are
+/// pinned to the CPU through the process-wide device override; `scene.cycles.device` itself
+/// is left as the scene has it.
+fn ensure_render_device(eng: &BlenderEngine, engine: Option<&str>) -> Result<(), CommandError> {
+    if eng.gpu_enabled() {
+        return Ok(());
+    }
+    let effective = engine
+        .map(str::to_string)
+        .or_else(|| rna_str(eng, "scene.render.engine"))
+        .unwrap_or_default();
+    if effective != "CYCLES" {
+        return Err(CommandError::new(
+            ErrorCode::InvalidState,
+            format!(
+                "{} renders need the GPU, but this daemon was started without GPU init (gpu = false)",
+                if effective.is_empty() { "This" } else { effective.as_str() }
+            ),
+        )
+        .with_hint(GPU_OPT_IN_HINT));
+    }
+    let scene_device = rna_str(eng, "scene.cycles.device");
+    eng.cycles_set_device("CPU").map_err(|e| {
+        err_hint(
+            e,
+            "Could not pin Cycles to the CPU in this GPU-free session.",
+        )
+    })?;
+    if let Some(device) = scene_device.filter(|d| d != "CPU") {
+        let _ = eng.rna_set_str("scene.cycles.device", &device);
+    }
+    Ok(())
+}
+
 // --------------------------------------------------------------------------- //
 // Parameter helpers
 // --------------------------------------------------------------------------- //
@@ -484,7 +529,7 @@ fn render_frame_raw(
     png_compression: i32,
     path: &Path,
 ) -> Result<BaRenderResult, CommandError> {
-    let _ = eng; // rendering is driven by the process-wide Blender context
+    ensure_render_device(eng, engine)?;
     let c_path = cpath(path)?;
     let c_engine = engine.map(CString::new).transpose().map_err(|_| {
         invalid(
@@ -515,6 +560,7 @@ fn render_frame_raw(
 
 #[allow(clippy::too_many_arguments)]
 fn render_anim_raw(
+    eng: &BlenderEngine,
     engine: Option<&str>,
     frame_start: i32,
     frame_end: i32,
@@ -527,6 +573,7 @@ fn render_anim_raw(
     png_compression: i32,
     pattern: &Path,
 ) -> Result<(BaAnimResult, Vec<f64>), CommandError> {
+    ensure_render_device(eng, engine)?;
     let c_pattern = cpath(pattern)?;
     let c_engine = engine.map(CString::new).transpose().map_err(|_| {
         invalid(
@@ -562,6 +609,7 @@ fn render_anim_raw(
 
 #[allow(clippy::too_many_arguments)]
 fn render_frames_raw(
+    eng: &BlenderEngine,
     engine: Option<&str>,
     frames: &[i32],
     width: i32,
@@ -572,6 +620,7 @@ fn render_frames_raw(
     png_compression: i32,
     pattern: &Path,
 ) -> Result<(BaAnimResult, Vec<f64>), CommandError> {
+    ensure_render_device(eng, engine)?;
     let c_pattern = cpath(pattern)?;
     let c_engine = engine.map(CString::new).transpose().map_err(|_| {
         invalid(
@@ -1491,6 +1540,7 @@ fn render_frame_rgba(
     temp_dir: &Path,
     alpha: bool,
 ) -> Result<(RgbaImage, BaRenderResult), CommandError> {
+    ensure_render_device(eng, engine)?;
     let guard = SceneFormatGuard::capture(eng);
     set_format(eng, TGA_FORMAT)?;
     set_color_mode(eng, if alpha { "RGBA" } else { "RGB" })?;
@@ -1661,7 +1711,31 @@ pub fn handle_configure(
     let mut shader_recompile_risk = false;
     let mut cycles_info: Option<Value> = None;
 
-    if let Some(engine) = get_str(params, "engine")? {
+    let requested_device = get_str(params, "cycles_device")?;
+    if let Some(device) = requested_device {
+        let upper = device.to_uppercase();
+        if !["CPU", "CUDA", "OPTIX", "HIP", "METAL", "ONEAPI"].contains(&upper.as_str()) {
+            return Err(invalid(
+                format!("Unknown Cycles device '{}'", device),
+                "Use CPU, CUDA or OPTIX (OptiX/CUDA need an NVIDIA GPU with the Cycles add-on).",
+            ));
+        }
+        if upper != "CPU" && !eng.gpu_enabled() {
+            return Err(CommandError::new(
+                ErrorCode::InvalidState,
+                format!(
+                    "Cycles device '{}' needs the GPU, but this daemon was started without GPU \
+                     init (gpu = false)",
+                    upper
+                ),
+            )
+            .with_hint(GPU_OPT_IN_HINT));
+        }
+    }
+
+    let engine_before = rna_str(eng, "scene.render.engine").unwrap_or_default();
+    let requested_engine = get_str(params, "engine")?;
+    if let Some(engine) = requested_engine {
         if !ALLOWED_ENGINES.contains(&engine) {
             return Err(invalid(
                 format!("Unknown render engine '{}'", engine),
@@ -1680,38 +1754,33 @@ pub fn handle_configure(
             })?;
     }
 
-    let requested_device = get_str(params, "cycles_device")?;
-    let engine_now = rna_str(eng, "scene.render.engine").unwrap_or_default();
-    if requested_device.is_some() || engine_now == "CYCLES" {
-        let device = match requested_device {
-            Some(d) => Some(d.to_string()),
-            None if engine_now == "CYCLES" => Some(ctx.config.cycles_device.clone()),
-            None => None,
-        };
-        if let Some(device) = device {
-            let upper = device.to_uppercase();
-            if !["CPU", "CUDA", "OPTIX", "HIP", "METAL", "ONEAPI"].contains(&upper.as_str()) {
-                return Err(invalid(
-                    format!("Unknown Cycles device '{}'", device),
-                    "Use CPU, CUDA or OPTIX (OptiX/CUDA need an NVIDIA GPU with the Cycles add-on).",
+    // Only supplied parameters change: the configured default device (config.cycles_device)
+    // is applied when this call switches the scene to Cycles, never on unrelated incremental
+    // calls. A GPU-free daemon defaults to the CPU.
+    let switched_to_cycles = requested_engine == Some("CYCLES") && engine_before != "CYCLES";
+    let device = match requested_device {
+        Some(d) => Some(d.to_uppercase()),
+        None if switched_to_cycles && eng.gpu_enabled() => Some(ctx.config.cycles_device.clone()),
+        None if switched_to_cycles => Some("CPU".to_string()),
+        None => None,
+    };
+    if let Some(device) = device {
+        let upper = device.to_uppercase();
+        match eng.cycles_set_device(&upper) {
+            Ok(raw) => {
+                cycles_info = Some(serde_json::from_str(&raw).unwrap_or_else(|_| json!(raw)));
+            }
+            Err(e) if requested_device.is_some() => {
+                return Err(err_hint(
+                    e,
+                    "Pick CPU for machines without a supported GPU, or install the Cycles \
+                     add-on and a matching GPU driver for OPTIX/CUDA.",
                 ));
             }
-            match eng.cycles_set_device(&upper) {
-                Ok(raw) => {
-                    cycles_info = Some(serde_json::from_str(&raw).unwrap_or_else(|_| json!(raw)));
-                }
-                Err(e) if requested_device.is_some() => {
-                    return Err(err_hint(
-                        e,
-                        "Pick CPU for machines without a supported GPU, or install the Cycles \
-                         add-on and a matching GPU driver for OPTIX/CUDA.",
-                    ));
-                }
-                Err(e) => warnings.push(format!(
-                    "Could not activate the configured Cycles device '{}': {}",
-                    upper, e
-                )),
-            }
+            Err(e) => warnings.push(format!(
+                "Could not activate the configured Cycles device '{}': {}",
+                upper, e
+            )),
         }
     }
 
@@ -2235,6 +2304,7 @@ pub fn handle_contact_sheet(
             // Throwaway first frame so shader compilation is not billed to the tiles.
             let t0 = Instant::now();
             render_frames_raw(
+                eng,
                 engine.as_deref(),
                 &frames[..1],
                 tile_width as i32,
@@ -2248,6 +2318,7 @@ pub fn handle_contact_sheet(
             warmup_render_ms = Some(ms_since(t0));
         }
         let (res, intervals) = render_frames_raw(
+            eng,
             engine.as_deref(),
             &frames,
             tile_width as i32,
@@ -2630,6 +2701,7 @@ pub fn handle_sequence(
         for (chunk_start, chunk_end) in chunk_ranges(&frames, chunk_size) {
             let t0 = Instant::now();
             let (res, intervals) = render_anim_raw(
+                eng,
                 engine.as_deref(),
                 chunk_start,
                 chunk_end,

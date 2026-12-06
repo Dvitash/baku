@@ -174,7 +174,7 @@ pub fn specs() -> Vec<CommandSpec> {
                 );
                 props.insert(
                     "apply_engine".into(),
-                    json!({"type": "boolean", "default": true, "description": "Apply a cycles_device change to this session's engine now. Pass false to store the preference without touching this session."}),
+                    json!({"type": "boolean", "default": true, "description": "Apply a cycles_device change to this session's engine now. Pass false to store the preference without touching this session. A GPU-free session (gpu = false) only stores a CUDA/OPTIX preference and keeps Cycles on the CPU."}),
                 );
                 json!({
                     "type": "object",

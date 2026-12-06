@@ -343,6 +343,9 @@ unsafe fn take_owned_string(ptr: *mut c_char) -> String {
     s
 }
 
+/// Whether `ba_init` was asked to bring up the GPU backend (Vulkan/Cycles GPU devices).
+static GPU_ENABLED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
 /// Safe RAII handle to the in-process Blender engine (main thread only).
 pub struct BlenderEngine {
     _private: (),
@@ -352,7 +355,17 @@ impl BlenderEngine {
     pub fn init(program_path: impl AsRef<Path>, init_gpu: bool) -> Result<Self> {
         let c_prog = cstr(&program_path.as_ref().to_string_lossy())?;
         check(unsafe { ba_init(c_prog.as_ptr(), if init_gpu { 1 } else { 0 }) })?;
+        GPU_ENABLED.store(init_gpu, std::sync::atomic::Ordering::Relaxed);
         Ok(Self { _private: () })
+    }
+
+    /// Whether this process was initialised with the GPU (`init(.., true)`).
+    ///
+    /// A GPU-free process (`false`, the daemon default) must never open a GPU device:
+    /// the shim would otherwise bring Vulkan/CUDA up lazily on the first EEVEE/Workbench
+    /// render or GPU Cycles device query and hold VRAM until exit.
+    pub fn gpu_enabled(&self) -> bool {
+        GPU_ENABLED.load(std::sync::atomic::Ordering::Relaxed)
     }
 
     pub fn init_default(init_gpu: bool) -> Result<Self> {

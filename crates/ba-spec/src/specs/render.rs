@@ -103,7 +103,7 @@ pub fn specs() -> Vec<CommandSpec> {
             name: "render.configure".into(),
             category: "render".into(),
             summary: "Configure render engine, resolution, samples, frame range, color management and output format.".into(),
-            description: "Updates the active scene's render settings in place; only supplied parameters change, so incremental calls are safe. engine selects BLENDER_EEVEE, BLENDER_WORKBENCH or CYCLES, and cycles_device selects the Cycles compute backend (CPU, CUDA or OptiX) through the in-process C ABI. samples sets both EEVEE taa_render_samples and Cycles samples so switching engines keeps the same budget. width/height are pixels and percentage is applied on top. Color management follows Blender 5.x AgX defaults: view_transform, look, exposure (stops) and gamma. The full resulting configuration is returned. Use render.preview to temporarily override quality without changing these settings.".into(),
+            description: "Updates the active scene's render settings in place; only supplied parameters change, so incremental calls are safe. engine selects BLENDER_EEVEE, BLENDER_WORKBENCH or CYCLES, and cycles_device selects the Cycles compute backend (CPU, CUDA or OptiX) through the in-process C ABI. Switching the engine to CYCLES without cycles_device applies the configured default device (config cycles_device); later calls that do not pass cycles_device keep the current device. In a GPU-free session (gpu = false, the default) Cycles always runs on the CPU and a CUDA/OPTIX request fails with INVALID_STATE. samples sets both EEVEE taa_render_samples and Cycles samples so switching engines keeps the same budget. width/height are pixels and percentage is applied on top. Color management follows Blender 5.x AgX defaults: view_transform, look, exposure (stops) and gamma. The full resulting configuration is returned. Use render.preview to temporarily override quality without changing these settings.".into(),
             when_to_use: "Use to establish persistent scene render defaults before stills or sequences. Use render.preview for throwaway fast look-dev renders, and render.frame for a single still with per-call overrides.".into(),
             side_effects: "Mutates persistent scene.render and scene.view_settings/display_settings values and switches the active engine/device. Marks the scene dirty. Switching EEVEE shadow/raytracing settings may trigger a shader recompile; this command only changes what was explicitly requested.".into(),
             cost_hint: "< 1 ms for EEVEE settings; switching Cycles devices may take tens of ms".into(),
@@ -118,7 +118,7 @@ pub fn specs() -> Vec<CommandSpec> {
                     "cycles_device": {
                         "type": "string",
                         "enum": ["CPU", "CUDA", "OPTIX"],
-                        "description": "Cycles compute backend; applied via ba_cycles_set_device. Requires engine=CYCLES to affect rendering."
+                        "description": "Cycles compute backend; applied via ba_cycles_set_device. Requires engine=CYCLES to affect rendering. CUDA/OPTIX need a GPU session (gpu = true); a GPU-free session answers INVALID_STATE."
                     },
                     "width": {"type": "integer", "minimum": 16, "maximum": 16384, "description": "Render width in pixels."},
                     "height": {"type": "integer", "minimum": 16, "maximum": 16384, "description": "Render height in pixels."},

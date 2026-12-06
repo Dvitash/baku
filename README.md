@@ -32,6 +32,12 @@ tests, and `ba-bench` allocate **0 MiB of VRAM** on shared GPU hosts. Opt in to
 Vulkan / Cycles GPU rendering with `BLENDER_AGENT_GPU=1`, `ba-daemon --gpu`,
 `config.set {"gpu": true}`, or `ba-bench --gpu`.
 
+A GPU-free session never opens the GPU, not even lazily: Workbench/EEVEE renders
+(`render.preview`, contact sheets, and `render.frame` / `render.sequence` with those
+engines), `session.ping {"init_gpu": true}` and CUDA/OptiX Cycles devices fail fast
+with `INVALID_STATE` and a hint on how to restart with the GPU. Cycles renders run on
+the CPU.
+
 Every daemon exports `__GL_SHADER_DISK_CACHE_SIZE=4294967296` (4 GiB) when it is
 unset, before the GPU driver loads. The NVIDIA default of 1 GiB is shared by all
 daemons, and on a busy host other scenes' shaders evict yours, so each fresh daemon

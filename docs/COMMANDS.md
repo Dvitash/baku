@@ -1322,7 +1322,7 @@ Update one or more configuration values and persist them for future daemons.
 
 | Parameter | Type | Required | Description |
 | --- | --- | --- | --- |
-| `apply_engine` | boolean | no | Apply a cycles_device change to this session's engine now. Pass false to store the preference without touching this session.; default: true |
+| `apply_engine` | boolean | no | Apply a cycles_device change to this session's engine now. Pass false to store the preference without touching this session. A GPU-free session (gpu = false) only stores a CUDA/OPTIX preference and keeps Cycles on the CPU.; default: true |
 | `cache_dir` | null | string (len >= 1) | no | Shared XDG_CACHE_HOME for Vulkan pipeline and Cycles kernel caches. null uses the default user cache. Absolute path. |
 | `cycles_device` | enum("OPTIX" | "CUDA" | "CPU") | no | Cycles device preference. OPTIX is fastest on NVIDIA RTX; CPU is the fallback when no GPU is available. |
 | `default_engine` | enum("BLENDER_EEVEE" | "CYCLES" | "BLENDER_WORKBENCH") | no | Engine used when a new scene is reset or no explicit engine is given. |
@@ -4268,7 +4268,7 @@ Run a Python file inside Blender's embedded interpreter (trusted escape hatch).
 
 Configure render engine, resolution, samples, frame range, color management and output format.
 
-**Description:** Updates the active scene's render settings in place; only supplied parameters change, so incremental calls are safe. engine selects BLENDER_EEVEE, BLENDER_WORKBENCH or CYCLES, and cycles_device selects the Cycles compute backend (CPU, CUDA or OptiX) through the in-process C ABI. samples sets both EEVEE taa_render_samples and Cycles samples so switching engines keeps the same budget. width/height are pixels and percentage is applied on top. Color management follows Blender 5.x AgX defaults: view_transform, look, exposure (stops) and gamma. The full resulting configuration is returned. Use render.preview to temporarily override quality without changing these settings.
+**Description:** Updates the active scene's render settings in place; only supplied parameters change, so incremental calls are safe. engine selects BLENDER_EEVEE, BLENDER_WORKBENCH or CYCLES, and cycles_device selects the Cycles compute backend (CPU, CUDA or OptiX) through the in-process C ABI. Switching the engine to CYCLES without cycles_device applies the configured default device (config cycles_device); later calls that do not pass cycles_device keep the current device. In a GPU-free session (gpu = false, the default) Cycles always runs on the CPU and a CUDA/OPTIX request fails with INVALID_STATE. samples sets both EEVEE taa_render_samples and Cycles samples so switching engines keeps the same budget. width/height are pixels and percentage is applied on top. Color management follows Blender 5.x AgX defaults: view_transform, look, exposure (stops) and gamma. The full resulting configuration is returned. Use render.preview to temporarily override quality without changing these settings.
 
 **When to use:** Use to establish persistent scene render defaults before stills or sequences. Use render.preview for throwaway fast look-dev renders, and render.frame for a single still with per-call overrides.
 
@@ -4283,7 +4283,7 @@ Configure render engine, resolution, samples, frame range, color management and 
 | Parameter | Type | Required | Description |
 | --- | --- | --- | --- |
 | `color_mode` | enum("BW" | "RGB" | "RGBA") | no | Output color channels. |
-| `cycles_device` | enum("CPU" | "CUDA" | "OPTIX") | no | Cycles compute backend; applied via ba_cycles_set_device. Requires engine=CYCLES to affect rendering. |
+| `cycles_device` | enum("CPU" | "CUDA" | "OPTIX") | no | Cycles compute backend; applied via ba_cycles_set_device. Requires engine=CYCLES to affect rendering. CUDA/OPTIX need a GPU session (gpu = true); a GPU-free session answers INVALID_STATE. |
 | `engine` | enum("BLENDER_EEVEE" | "BLENDER_WORKBENCH" | "CYCLES") | no | Render engine to activate. |
 | `exposure` | number (min -20, max 20) | no | Color-management exposure in stops. |
 | `file_format` | enum("PNG" | "JPEG" | "OPEN_EXR") | no | Still-image output format. |
@@ -5524,7 +5524,7 @@ Health-check the daemon and return Blender version, uptime, and GPU status.
 
 | Parameter | Type | Required | Description |
 | --- | --- | --- | --- |
-| `init_gpu` | boolean | no | Initialize Blender's GPU module before reporting status. Use when a render is next; otherwise leave false to stay lazy.; default: false |
+| `init_gpu` | boolean | no | Initialize Blender's GPU module before reporting status. Use when a render is next; otherwise leave false to stay lazy. A GPU-free session (gpu = false) answers INVALID_STATE instead of touching the GPU.; default: false |
 
 #### Result
 
