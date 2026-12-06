@@ -1,10 +1,17 @@
-//! tear model-based tests of blender-agent (see tear/PROPERTIES.md).
+//! tear model-based tests of blender-agent (see tear/PROPERTIES.md): each test opens real
+//! ba-daemon processes per trial (tear/src/harness) and checks them against a model after every
+//! step. Run with tear/run.sh:
+//!   tear/run.sh --test authoring --runs 100 --time 8m
+//!   tear/run.sh --test authoring --plant-bug
+//!   tear/run.sh --test authoring --replay tpbt1_…
 //!
 //! `ba-tear --count` prints how many tests this host serves; tear/run.sh uses it to skip the
 //! model-based stage cleanly when none are registered.
 
 // The harness's API is wider than the tests in this binary use yet.
 #![allow(dead_code, unused_imports)]
+
+mod authoring;
 mod frontdoors;
 mod harness;
 mod model;
@@ -12,6 +19,7 @@ mod model;
 fn tests() -> Vec<Box<dyn tear_host::ErasedTest>> {
     let mut tests: Vec<Box<dyn tear_host::ErasedTest>> = Vec::new();
     // Each test module adds itself here: tests.extend(<module>::tests());
+    tests.extend(authoring::tests());
     tests.extend(frontdoors::tests());
     tests
 }
