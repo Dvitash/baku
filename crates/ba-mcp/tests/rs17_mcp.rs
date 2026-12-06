@@ -818,6 +818,80 @@ fn ba_describe_serves_server_tools_and_prefixed_names() {
     assert!(fake.calls().is_empty());
 }
 
+/// job_status for a job of a session switched away from: NOT_FOUND names that session and the
+/// switch, asking only parked sessions; other errors and unknown ids are unchanged.
+#[test]
+fn unknown_job_names_the_parked_session_that_has_it() {
+    let not_found = || {
+        ClientError::new("NOT_FOUND", "Unknown job 'job-000001'")
+            .with_hint("Call job.list to see queued, running and finished jobs.")
+            .with_details(json!({"job_id": "job-000001"}))
+    };
+    let current = FakeClient::err(not_found());
+    let shots = FakeClient::ok(json!({"job_id": "job-000001", "state": "running"}));
+    let parked = shots.clone();
+    let mut mcp = McpServer::try_new(Box::new(current), SpecRegistry::load_all()).unwrap();
+    mcp.enable_session_use(
+        "main",
+        Box::new(move |name| match name {
+            "shots" => Box::new(parked.clone()),
+            _ => Box::new(FakeClient::err(not_found())),
+        }),
+    );
+    let call = |id: u64, name: &str, arguments: Value| json!({"jsonrpc": "2.0", "id": id, "method": "tools/call", "params": {"name": name, "arguments": arguments}});
+    let responses = roundtrip(
+        &mut mcp,
+        &[
+            call(1, "ba_session_use", json!({"name": "shots"})),
+            call(2, "ba_session_use", json!({"name": "other"})),
+            call(3, "ba_session_use", json!({"name": "main"})),
+            call(4, "job_wait", json!({"job_id": "job-000001"})),
+            call(5, "job_status", json!({"job_id": "job-000009"})),
+        ],
+    );
+    let error = text_payload(&responses[3]);
+    assert_eq!(error["code"], "NOT_FOUND");
+    assert_eq!(
+        error["message"],
+        "Unknown job 'job-000001' in session 'main'; job-000001 belongs to session 'shots'"
+    );
+    assert_eq!(
+        error["fix_hint"],
+        "Switch with ba_session_use {\"name\": \"shots\"}, then call job_wait again."
+    );
+    assert_eq!(error["details"]["sessions"], json!(["shots"]));
+    assert_eq!(error["details"]["job_id"], "job-000001");
+    assert_eq!(
+        shots.calls(),
+        vec![
+            ("job.status".to_string(), json!({"job_id": "job-000001"})),
+            ("job.status".to_string(), json!({"job_id": "job-000009"})),
+        ]
+    );
+    // The fake answers every id; a real daemon would not, so only the wording is checked here.
+    assert!(
+        text_payload(&responses[4])["message"]
+            .as_str()
+            .unwrap()
+            .contains("belongs to session 'shots'")
+    );
+
+    // Without session use nothing else is asked.
+    let mut plain = McpServer::try_new(
+        Box::new(FakeClient::err(not_found())),
+        SpecRegistry::load_all(),
+    )
+    .unwrap();
+    let responses = roundtrip(
+        &mut plain,
+        &[call(1, "job_status", json!({"job_id": "job-000001"}))],
+    );
+    assert_eq!(
+        text_payload(&responses[0])["message"],
+        "Unknown job 'job-000001'"
+    );
+}
+
 #[test]
 fn job_options_are_listed_on_long_running_tools_and_pass_through_everywhere() {
     let fake = FakeClient::ok(json!({"job_id": "job-000001", "state": "queued"}));

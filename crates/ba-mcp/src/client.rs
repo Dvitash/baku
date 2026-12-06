@@ -86,6 +86,11 @@ pub trait RpcClient: Send {
 
     /// Release owned resources (for example an auto-started daemon).
     fn close(&mut self) {}
+
+    /// Whether a call reaches a running daemon without connecting or starting one.
+    fn is_open(&self) -> bool {
+        true
+    }
 }
 
 /// A connection to one daemon socket using the ba-protocol framing.
@@ -531,6 +536,10 @@ impl SessionClient {
 impl RpcClient for SessionClient {
     fn call(&mut self, cmd: &str, params: Value) -> Result<Value, ClientError> {
         self.call_streaming(cmd, params, &mut |_| {})
+    }
+
+    fn is_open(&self) -> bool {
+        self.is_connected()
     }
 
     fn call_streaming(

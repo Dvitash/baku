@@ -425,6 +425,10 @@ impl McpServer {
             }
         };
 
+        let job_id = arguments
+            .get("job_id")
+            .and_then(Value::as_str)
+            .map(str::to_string);
         let progress_token = object
             .get("_meta")
             .and_then(|meta| meta.get("progressToken"))
@@ -443,8 +447,62 @@ impl McpServer {
         };
         match outcome {
             Ok(result) => Ok(tool_result(&spec, &result)),
-            Err(error) => Ok(tool_error_result(&error, Some(&spec.name))),
+            Err(error) => {
+                let error = self.job_elsewhere(&spec.name, job_id, error);
+                Ok(tool_error_result(&error, Some(&spec.name)))
+            }
         }
+    }
+
+    /// A job.* NOT_FOUND for a job id that a session switched away from knows: name that
+    /// session and how to switch to it. Job ids are per session, so several may know it; only
+    /// sessions whose daemon is still connected are asked (none is started for this).
+    fn job_elsewhere(
+        &mut self,
+        command: &str,
+        job_id: Option<String>,
+        error: ClientError,
+    ) -> ClientError {
+        let (Some(job_id), Some(sessions)) = (job_id, self.sessions.as_mut()) else {
+            return error;
+        };
+        if error.code != ErrorCode::NotFound.as_str() || !command.starts_with("job.") {
+            return error;
+        }
+        let mut owners: Vec<String> = sessions
+            .parked
+            .iter_mut()
+            .filter_map(|(name, client)| {
+                let known = client.is_open()
+                    && client.call("job.status", json!({"job_id": job_id})).is_ok();
+                known.then(|| name.clone())
+            })
+            .collect();
+        owners.sort();
+        let Some(first) = owners.first() else {
+            return error;
+        };
+        let mut details = error.details.clone().unwrap_or_else(|| json!({}));
+        details["session"] = json!(sessions.current);
+        details["sessions"] = json!(owners);
+        ClientError::new(
+            error.code.clone(),
+            format!(
+                "{} in session '{}'; {job_id} belongs to session {}",
+                error.message,
+                sessions.current,
+                owners
+                    .iter()
+                    .map(|name| format!("'{name}'"))
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            ),
+        )
+        .with_hint(format!(
+            "Switch with {SESSION_TOOL} {{\"name\": \"{first}\"}}, then call {} again.",
+            command.replace('.', "_")
+        ))
+        .with_details(details)
     }
 
     /// [`SESSION_TOOL`]: report or switch the session this server drives.
