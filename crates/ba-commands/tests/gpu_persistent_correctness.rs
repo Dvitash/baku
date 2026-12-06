@@ -38,7 +38,10 @@ impl ExternalScene {
         let var = |name: &str| std::env::var(name).ok().filter(|v| !v.trim().is_empty());
         let path = PathBuf::from(var("BA_TEST_SCENE")?);
         if !path.is_file() {
-            eprintln!("BA_TEST_SCENE {} not found; skipping section 10", path.display());
+            eprintln!(
+                "BA_TEST_SCENE {} not found; skipping section 10",
+                path.display()
+            );
             return None;
         }
         let Some(control) = var("BA_TEST_SCENE_CONTROL") else {
@@ -435,7 +438,12 @@ result = True"}),
         );
         // Key the controls to 0 around the frame with top-level interpolation="CONSTANT"
         // (also on curves that already carry STEPPED modifiers).
-        let keys = json!([[frame - 3, 0.0], [frame - 1, 0.0], [frame + 1, 0.0], [frame + 3, 0.0]]);
+        let keys = json!([
+            [frame - 3, 0.0],
+            [frame - 1, 0.0],
+            [frame + 1, 0.0],
+            [frame + 3, 0.0]
+        ]);
         let paths: serde_json::Map<String, Value> = ext
             .key_props
             .iter()

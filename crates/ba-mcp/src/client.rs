@@ -6,6 +6,7 @@
 //! lazily start one otherwise.
 
 use ba_protocol::error::ErrorBody;
+use ba_protocol::transport::{self, Stream};
 use ba_protocol::{BaConfig, ErrorCode, Request, Response, read_frame, write_frame};
 use ba_supervisor::SessionManager;
 use serde::Deserialize;
@@ -13,7 +14,6 @@ use serde_json::{Value, json};
 use std::fmt;
 use std::io::{self, Seek, SeekFrom};
 use std::os::unix::ffi::OsStrExt;
-use ba_protocol::transport::{self, Stream};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};

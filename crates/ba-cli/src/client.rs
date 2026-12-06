@@ -1,10 +1,10 @@
 //! Thin blocking Unix-socket client over the length-prefixed JSON framing.
 
 use crate::error::CliError;
+use ba_protocol::transport::{self, Stream};
 use ba_protocol::{Request, Response, read_frame, write_frame};
 use serde_json::Value;
 use std::io;
-use ba_protocol::transport::{self, Stream};
 use std::path::Path;
 use std::time::Duration;
 

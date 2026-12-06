@@ -14,7 +14,8 @@ pub mod transport;
 mod wire;
 
 pub use config::{
-    BaConfig, CYCLES_AUTO_ORDER, CYCLES_DEVICES, ConfigError, DEFAULT_GL_SHADER_CACHE_SIZE, ENV_CONFIG_PATH, ENV_OVERRIDES,
+    BaConfig, CYCLES_AUTO_ORDER, CYCLES_DEVICES, ConfigError, DEFAULT_GL_SHADER_CACHE_SIZE,
+    ENV_CONFIG_PATH, ENV_OVERRIDES,
 };
 pub use error::{CommandError, ErrorBody, ErrorCode};
 pub use framing::{

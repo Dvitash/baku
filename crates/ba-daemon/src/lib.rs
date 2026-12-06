@@ -55,10 +55,10 @@ mod jobs;
 mod server;
 
 use ba_commands::handlers::config;
+use ba_protocol::transport;
 use blender_sys::BlenderEngine;
 use server::{ActorMsg, Shared};
 use std::os::unix::fs::PermissionsExt;
-use ba_protocol::transport;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::Ordering;
 use std::sync::{Arc, mpsc};

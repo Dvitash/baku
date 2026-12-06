@@ -20,6 +20,7 @@ use crate::paths::{
 };
 use crate::process::{FileLock, pid_alive, process_is_our_daemon, terminate_pid, wait_pid_exit};
 use ba_protocol::shm::shm_base_dir;
+use ba_protocol::transport::{self, Stream};
 use ba_protocol::{BaConfig, CommandError, ErrorCode, Request, Response, read_frame, write_frame};
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
@@ -27,7 +28,6 @@ use std::collections::HashMap;
 use std::ffi::OsString;
 use std::io::{Read, Write};
 use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
-use ba_protocol::transport::{self, Stream};
 use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};

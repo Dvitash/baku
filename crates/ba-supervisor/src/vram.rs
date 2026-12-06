@@ -39,7 +39,11 @@ impl GpuMemoryBackend {
 pub fn backend() -> GpuMemoryBackend {
     static BACKEND: OnceLock<GpuMemoryBackend> = OnceLock::new();
     *BACKEND.get_or_init(|| {
-        match std::env::var(ENV_GPU_MEMORY_PROBE).ok().as_deref().map(str::trim) {
+        match std::env::var(ENV_GPU_MEMORY_PROBE)
+            .ok()
+            .as_deref()
+            .map(str::trim)
+        {
             Some("nvidia-smi") => GpuMemoryBackend::NvidiaSmi,
             Some("none") => GpuMemoryBackend::None,
             _ if ba_protocol::platform::nvidia_driver_present() => GpuMemoryBackend::NvidiaSmi,

@@ -5,9 +5,9 @@
 //! Every field has a default, therefore a missing file (or a missing field in an
 //! existing file) is valid.
 
+use crate::platform::OwnerOnly;
 use serde::{Deserialize, Serialize};
 use std::io::Write;
-use crate::platform::OwnerOnly;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 

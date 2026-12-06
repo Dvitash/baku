@@ -2096,14 +2096,24 @@ pub fn handle_preview(ctx: &mut CommandContext<'_>, params: &Value) -> Result<Va
     let (engine, simplify) = mode_engine(mode, simplify_override)?;
 
     let frame = get_i32(params, "frame")?.unwrap_or_else(|| current_frame(eng));
-    let width = check_range("width", get_i32(params, "width")?.unwrap_or(320), RES_MIN, RES_MAX)?;
+    let width = check_range(
+        "width",
+        get_i32(params, "width")?.unwrap_or(320),
+        RES_MIN,
+        RES_MAX,
+    )?;
     let height = check_range(
         "height",
         get_i32(params, "height")?.unwrap_or(180),
         RES_MIN,
         RES_MAX,
     )?;
-    let samples = check_range("samples", get_i32(params, "samples")?.unwrap_or(4), 1, SAMPLES_MAX)?;
+    let samples = check_range(
+        "samples",
+        get_i32(params, "samples")?.unwrap_or(4),
+        1,
+        SAMPLES_MAX,
+    )?;
 
     let out = resolve_output(
         get_out_param(params)?,

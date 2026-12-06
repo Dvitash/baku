@@ -249,13 +249,7 @@ pub fn apply_update(cfg: &mut BaConfig, key: &str, value: &Value) -> Result<(), 
                 &["BLENDER_EEVEE", "CYCLES", "BLENDER_WORKBENCH"],
             )?
         }
-        "cycles_device" => {
-            cfg.cycles_device = as_choice(
-                key,
-                value,
-                ba_protocol::CYCLES_DEVICES,
-            )?
-        }
+        "cycles_device" => cfg.cycles_device = as_choice(key, value, ba_protocol::CYCLES_DEVICES)?,
         "pool_size" => cfg.pool_size = as_number(key, value, 0, 64)? as usize,
         "max_workers" => cfg.max_workers = as_number(key, value, 1, 64)? as usize,
         "prewarm_shaders" => cfg.prewarm_shaders = as_boolean(key, value)?,

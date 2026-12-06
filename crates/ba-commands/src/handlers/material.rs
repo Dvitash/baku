@@ -165,12 +165,14 @@ pub fn handle_create(ctx: &mut CommandContext<'_>, params: &Value) -> Result<Val
             .with_hint("Use a shorter material name."));
     }
     if params.get("clay_preset").is_some() {
-        return Err(validation("params.clay_preset was removed: material.create has no look presets")
-            .with_hint(
-                "Pass the values explicitly. The old preset was base_color [0.72, 0.58, 0.48, 1], \
+        return Err(validation(
+            "params.clay_preset was removed: material.create has no look presets",
+        )
+        .with_hint(
+            "Pass the values explicitly. The old preset was base_color [0.72, 0.58, 0.48, 1], \
                  roughness 0.65, metallic 0, subsurface_weight 0.06, subsurface_scale 0.05, \
                  emission_strength 0, bump_strength 0.18, noise_scale 9, noise_detail 3.",
-            ));
+        ));
     }
 
     let base_color = match params.get("base_color") {

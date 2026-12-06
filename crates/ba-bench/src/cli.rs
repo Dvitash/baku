@@ -231,7 +231,10 @@ mod tests {
     fn equals_forms_work() {
         let args = parse(&argv(&["--repeat=2", "--scene=/x.blend", "--out-dir=/y"])).unwrap();
         assert_eq!(args.repeat, 2);
-        assert_eq!(args.scene.as_deref(), Some(std::path::Path::new("/x.blend")));
+        assert_eq!(
+            args.scene.as_deref(),
+            Some(std::path::Path::new("/x.blend"))
+        );
         assert_eq!(args.out_dir.as_deref(), Some(std::path::Path::new("/y")));
     }
 
@@ -258,7 +261,10 @@ mod tests {
         assert!(parse(&argv(&["--repeat", "x"])).is_err());
         assert!(parse(&argv(&["--toy-only", "--scene-only"])).is_err());
         assert_eq!(
-            parse(&argv(&["--clay", "/old.blend"])).unwrap().scene.as_deref(),
+            parse(&argv(&["--clay", "/old.blend"]))
+                .unwrap()
+                .scene
+                .as_deref(),
             Some(std::path::Path::new("/old.blend")),
             "deprecated alias"
         );

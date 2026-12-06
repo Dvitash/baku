@@ -10,11 +10,11 @@
 use crate::report::{Comparison, Metric, Report, round3};
 use crate::scene;
 use ba_imaging::compute_image_stats;
+use ba_protocol::transport;
 use ba_protocol::{Request, Response, read_frame, write_frame};
 use blender_sys::BlenderEngine;
 use serde_json::{Value, json};
 use std::ffi::c_void;
-use ba_protocol::transport;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Instant;
@@ -219,7 +219,11 @@ pub fn measure_scene(
                 first_open_ms
             )),
     );
-    report.add(Metric::ms("scene", "open_scene_first", round3(first_open_ms)));
+    report.add(Metric::ms(
+        "scene",
+        "open_scene_first",
+        round3(first_open_ms),
+    ));
     report.add(
         Metric::count("scene", "objects", count as f64)
             .with_note("REWRITE.md example numbers come from a 122-object scene"),
@@ -1073,7 +1077,11 @@ fn measure_snapshots(
         ));
         return;
     }
-    let name = if scene_name == "scene" { "scene" } else { "toy" };
+    let name = if scene_name == "scene" {
+        "scene"
+    } else {
+        "toy"
+    };
     let path = dir.join(format!("{name}.blend"));
 
     let t = Instant::now();

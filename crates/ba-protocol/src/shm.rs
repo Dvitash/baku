@@ -22,8 +22,8 @@
 //! The checksum and explicit counts let readers reject truncated, corrupted or
 //! mismatched buffers before touching Blender.
 
-use std::io::Write;
 use crate::platform::OwnerOnly;
+use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 

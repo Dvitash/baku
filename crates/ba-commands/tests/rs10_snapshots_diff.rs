@@ -497,7 +497,9 @@ fn rs10_snapshots_and_rich_diff() {
 
     // Custom properties on the control object.
     snap::save(&engine, &mut state, &json!({"name": "big-kf"})).unwrap();
-    engine.custom_prop_set_f64("Controls", "blink", 0.9).unwrap();
+    engine
+        .custom_prop_set_f64("Controls", "blink", 0.9)
+        .unwrap();
     let diff = snap::diff(&engine, &state, &json!({})).unwrap();
     let controls = diff["modified"]["Controls"].as_object().unwrap();
     let blink = controls

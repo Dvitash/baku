@@ -1130,7 +1130,12 @@ fn rs09_rig_and_anim_in_process() {
     );
     assert_eq!(stepped["stepped"], true);
     approx(num(&stepped["frame_step"]), 2.0, 1e-9, "stepped frame step");
-    approx(num(&stepped["frame_offset"]), 1.0, 1e-9, "default frame offset");
+    approx(
+        num(&stepped["frame_offset"]),
+        1.0,
+        1e-9,
+        "default frame offset",
+    );
     assert_eq!(stepped["warnings"], json!([]));
     let stepped_fc = stepped["objects"][0]["fcurves"]
         .as_array()
