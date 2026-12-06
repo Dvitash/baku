@@ -7,7 +7,7 @@ pub struct Args {
     pub json: bool,
     pub markdown: bool,
     pub toy_only: bool,
-    pub clay_only: bool,
+    pub scene_only: bool,
     pub heavy: bool,
     pub cycles: bool,
     pub strict: bool,
@@ -16,7 +16,7 @@ pub struct Args {
     /// Enable GPU init and render benchmarks (default: GPU-free).
     pub gpu: bool,
     pub repeat: usize,
-    pub clay: Option<PathBuf>,
+    pub scene: Option<PathBuf>,
     pub out_dir: Option<PathBuf>,
     /// Set by the internal child-process init probe.
     pub init_probe: Option<bool>,
@@ -29,7 +29,7 @@ impl Default for Args {
             json: false,
             markdown: false,
             toy_only: false,
-            clay_only: false,
+            scene_only: false,
             heavy: false,
             cycles: false,
             strict: false,
@@ -37,7 +37,7 @@ impl Default for Args {
             no_probe: false,
             gpu: false,
             repeat: 5,
-            clay: None,
+            scene: None,
             out_dir: None,
             init_probe: None,
             help: false,
@@ -54,7 +54,11 @@ pub fn parse(raw: &[String]) -> Result<Args, String> {
             "--json" => args.json = true,
             "--md" | "--markdown" => args.markdown = true,
             "--toy-only" => args.toy_only = true,
-            "--clay-only" => args.clay_only = true,
+            "--scene-only" => args.scene_only = true,
+            "--clay-only" => {
+                eprintln!("[ba-bench] warning: --clay-only is deprecated; use --scene-only");
+                args.scene_only = true;
+            }
             "--heavy" => args.heavy = true,
             "--cycles" => args.cycles = true,
             "--strict" => args.strict = true,
@@ -70,11 +74,14 @@ pub fn parse(raw: &[String]) -> Result<Args, String> {
                 args.repeat = parse_repeat(value)?;
                 i += 1;
             }
-            "--clay" => {
+            "--scene" | "--clay" => {
+                if arg == "--clay" {
+                    eprintln!("[ba-bench] warning: --clay is deprecated; use --scene");
+                }
                 let value = raw
                     .get(i + 1)
-                    .ok_or_else(|| "--clay needs a path".to_string())?;
-                args.clay = Some(PathBuf::from(value));
+                    .ok_or_else(|| format!("{arg} needs a path"))?;
+                args.scene = Some(PathBuf::from(value));
                 i += 1;
             }
             "--out-dir" => {
@@ -100,8 +107,8 @@ pub fn parse(raw: &[String]) -> Result<Args, String> {
             other if other.starts_with("--repeat=") => {
                 args.repeat = parse_repeat(&other["--repeat=".len()..])?;
             }
-            other if other.starts_with("--clay=") => {
-                args.clay = Some(PathBuf::from(&other["--clay=".len()..]));
+            other if other.starts_with("--scene=") => {
+                args.scene = Some(PathBuf::from(&other["--scene=".len()..]));
             }
             other if other.starts_with("--out-dir=") => {
                 args.out_dir = Some(PathBuf::from(&other["--out-dir=".len()..]));
@@ -117,8 +124,8 @@ pub fn parse(raw: &[String]) -> Result<Args, String> {
         }
         i += 1;
     }
-    if args.toy_only && args.clay_only {
-        return Err("--toy-only and --clay-only are mutually exclusive".to_string());
+    if args.toy_only && args.scene_only {
+        return Err("--toy-only and --scene-only are mutually exclusive".to_string());
     }
     if args.json && args.markdown {
         return Err("--json and --md are mutually exclusive".to_string());
@@ -138,27 +145,26 @@ fn parse_repeat(value: &str) -> Result<usize, String> {
 
 pub fn usage() -> &'static str {
     "\
-ba-bench - reproducible blender-agent benchmarks (toy scene + clay.blend)
+ba-bench - reproducible blender-agent benchmarks (toy scene + any .blend)
 
 USAGE:
     ba-bench [OPTIONS]
 
-By default the benchmark is GPU-free: no Vulkan context is created and no renders
-run. Pass --gpu when the GPU is free (after training) to add Workbench, EEVEE and
-optional Cycles measurements.
+By default the benchmark is GPU-free: no GPU context is created and no renders
+run. Pass --gpu when the GPU is free to add Workbench, EEVEE and optional Cycles
+measurements.
 
 OPTIONS:
     --json             machine-readable report (one JSON object) and nothing else
     --md               Markdown table instead of the ASCII table
     --gpu              enable GPU init and render benchmarks (default: off)
     --no-gpu           explicit GPU-free mode (the default)
-    --toy-only         skip the production clay.blend scene
-    --clay-only        skip the synthetic toy scene
+    --toy-only         skip the external scene
+    --scene-only       skip the synthetic toy scene
     --heavy            with --gpu, add the 16-frame 1080p 12spp sequence
-    --cycles           with --gpu, also measure Cycles OptiX and CUDA at 320x180
+    --cycles           with --gpu, also measure each available Cycles GPU backend at 320x180
     --repeat N         timing repetitions for medians (1..100, default 5)
-    --clay PATH        clay.blend location (default: $CLAY_BLEND or
-                       ~/workspace/creator-blender/blender-kit/out/clay/clay.blend)
+    --scene PATH       any .blend to measure (default: $BA_BENCH_SCENE; skipped when unset)
     --out-dir DIR      keep renders here (default: a temp dir removed afterwards)
     --keep             do not remove the default output directory
     --no-probe         skip the child-process init probes
@@ -203,8 +209,8 @@ mod tests {
             "--cycles",
             "--repeat",
             "9",
-            "--clay",
-            "/tmp/clay.blend",
+            "--scene",
+            "/tmp/scene.blend",
             "--out-dir=/tmp/out",
             "--keep",
         ]))
@@ -212,8 +218,8 @@ mod tests {
         assert!(args.json && args.heavy && args.cycles && args.keep);
         assert_eq!(args.repeat, 9);
         assert_eq!(
-            args.clay.as_deref(),
-            Some(std::path::Path::new("/tmp/clay.blend"))
+            args.scene.as_deref(),
+            Some(std::path::Path::new("/tmp/scene.blend"))
         );
         assert_eq!(
             args.out_dir.as_deref(),
@@ -223,9 +229,9 @@ mod tests {
 
     #[test]
     fn equals_forms_work() {
-        let args = parse(&argv(&["--repeat=2", "--clay=/x.blend", "--out-dir=/y"])).unwrap();
+        let args = parse(&argv(&["--repeat=2", "--scene=/x.blend", "--out-dir=/y"])).unwrap();
         assert_eq!(args.repeat, 2);
-        assert_eq!(args.clay.as_deref(), Some(std::path::Path::new("/x.blend")));
+        assert_eq!(args.scene.as_deref(), Some(std::path::Path::new("/x.blend")));
         assert_eq!(args.out_dir.as_deref(), Some(std::path::Path::new("/y")));
     }
 
@@ -250,9 +256,14 @@ mod tests {
         assert!(parse(&argv(&["--repeat", "0"])).is_err());
         assert!(parse(&argv(&["--repeat", "101"])).is_err());
         assert!(parse(&argv(&["--repeat", "x"])).is_err());
-        assert!(parse(&argv(&["--toy-only", "--clay-only"])).is_err());
+        assert!(parse(&argv(&["--toy-only", "--scene-only"])).is_err());
+        assert_eq!(
+            parse(&argv(&["--clay", "/old.blend"])).unwrap().scene.as_deref(),
+            Some(std::path::Path::new("/old.blend")),
+            "deprecated alias"
+        );
         assert!(parse(&argv(&["--json", "--md"])).is_err());
-        assert!(parse(&argv(&["--clay"])).is_err());
+        assert!(parse(&argv(&["--scene"])).is_err());
     }
 
     #[test]
@@ -264,11 +275,11 @@ mod tests {
             "--gpu",
             "--no-gpu",
             "--toy-only",
-            "--clay-only",
+            "--scene-only",
             "--heavy",
             "--cycles",
             "--repeat",
-            "--clay",
+            "--scene",
             "--out-dir",
             "--keep",
             "--no-probe",

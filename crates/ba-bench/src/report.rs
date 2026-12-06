@@ -371,9 +371,9 @@ mod tests {
         };
         report.add(Metric::ms("init", "init_no_gpu", 159.28).at_most(250.0));
         report.add(Metric::us("toy", "prop_set", 0.43).at_most(1.0));
-        report.add(Metric::ms("clay", "preview_full", 1024.0).at_most(1000.0));
-        report.add(Metric::bytes("clay", "inspect_bytes", 22_100.0));
-        report.add(Metric::skipped("clay", "cycles", "no GPU"));
+        report.add(Metric::ms("scene", "preview_full", 1024.0).at_most(1000.0));
+        report.add(Metric::bytes("scene", "inspect_bytes", 22_100.0));
+        report.add(Metric::skipped("scene", "cycles", "no GPU"));
         report
     }
 

@@ -82,9 +82,9 @@ pub fn build_toy_scene(eng: &BlenderEngine) -> Result<ToyBuild, String> {
 
     eng.object_create("EMPTY", "Controls_Toy")
         .map_err(|e| e.to_string())?;
-    eng.custom_prop_set_f64("Controls_Toy", "jaw_open", 0.0)
+    eng.custom_prop_set_f64("Controls_Toy", "amount", 0.0)
         .map_err(|e| e.to_string())?;
-    eng.custom_prop_set_f64("Controls_Toy", "blink", 0.0)
+    eng.custom_prop_set_f64("Controls_Toy", "offset", 0.0)
         .map_err(|e| e.to_string())?;
 
     let camera_pos = [5.8, -5.8, 4.2];

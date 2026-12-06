@@ -1,14 +1,15 @@
 //! `ba-bench`: reproducible benchmarks for the pure-Rust, in-process blender-agent.
 //!
-//! By default the harness is GPU-free: it measures init without Vulkan, scene
+//! By default the harness is GPU-free: it measures init without a GPU context, scene
 //! build, custom properties, depsgraph, scene inspect, state digest and diff
-//! walking, `/dev/shm` snapshots, and the CLI/daemon socket round trip. Render
+//! walking, RAM-backed snapshots, and the CLI/daemon round trip. Render
 //! benchmarks (Workbench, EEVEE previews/sequences, contact sheets, Cycles) are
 //! behind `--gpu` because the GPU may be busy with training or another job.
 //!
-//! With `--gpu` the harness measures the two scenes from REWRITE.md section 3:
-//! a synthetic toy scene built through the C ABI and the production
-//! `clay.blend` (122 objects, 58 materials, 210 modifiers, 78 drivers).
+//! It measures a synthetic toy scene built through the C ABI and, when one is given with
+//! `--scene PATH` (or `BA_BENCH_SCENE`), any .blend of your own. The REWRITE.md section 3
+//! numbers were taken on one 122-object production scene; they are an example, not a target
+//! tied to a particular scene.
 
 mod capture;
 mod cli;
@@ -20,7 +21,7 @@ use blender_sys::BlenderEngine;
 use report::{Metric, Report, round3};
 use serde_json::{Value, json};
 use std::io::Write;
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use std::process::Command;
 
 fn main() {
@@ -78,7 +79,7 @@ fn run(args: &cli::Args, out: &mut impl Write) -> i32 {
         gpu: Value::Null,
         config: json!({
             "build": if cfg!(debug_assertions) { "debug" } else { "release" },
-            "clay": args.clay.as_ref().map(|p| p.display().to_string()),
+            "scene": args.scene.as_ref().map(|p| p.display().to_string()),
             "gpu": args.gpu,
             "heavy": args.heavy,
             "cycles": args.cycles,
@@ -159,43 +160,40 @@ fn run(args: &cli::Args, out: &mut impl Write) -> i32 {
         report.add(Metric::boolean("init", "gpu_backend_active", gpu_ok));
     } else {
         report.note(
-            "GPU-free mode: no Vulkan context is created and no render benchmarks run. \
-             Pass --gpu when the RTX 5090 is free.",
+            "GPU-free mode: no GPU context is created and no render benchmarks run. \
+             Pass --gpu when the GPU is free.",
         );
     }
 
-    if !args.clay_only {
+    if !args.scene_only {
         measure::measure_toy(&eng, &out_dir, args.repeat, args.gpu, &mut report);
     }
 
     if !args.toy_only {
-        let clay = resolve_clay(args);
-        if clay.is_file() {
-            measure::measure_clay(
+        let scene = resolve_scene(args);
+        if let Some(scene) = scene.as_ref().filter(|p| p.is_file()) {
+            measure::measure_scene(
                 &eng,
-                &clay,
+                scene,
                 &out_dir,
                 args.repeat,
                 args.gpu,
                 args.heavy,
                 &mut report,
             );
-        } else if args.clay.is_some() {
-            report.note(format!("clay scene not found: {}", clay.display()));
+        } else if let Some(scene) = &scene {
+            report.note(format!("scene not found: {}", scene.display()));
             emit(&report, args, out);
             return 1;
         } else {
             report.add(Metric::skipped(
-                "clay",
-                "open_clay",
-                format!(
-                    "{} not found; pass --clay PATH or set CLAY_BLEND",
-                    clay.display()
-                ),
+                "scene",
+                "open_scene",
+                "no scene given; pass --scene PATH or set BA_BENCH_SCENE",
             ));
             report.note(
-                "The production scene was skipped. Point --clay at \
-                 blender-kit/out/clay/clay.blend to reproduce the full table.",
+                "The external-scene section was skipped. Pass --scene PATH (any .blend) to \
+                 measure open, inspect, digest, snapshots and renders on a scene of your own.",
             );
         }
     }
@@ -380,17 +378,23 @@ fn spawn_probe(gpu: bool) -> Result<Value, String> {
         .and_then(|l| serde_json::from_str(l.trim()).map_err(|e| e.to_string()))
 }
 
-fn resolve_clay(args: &cli::Args) -> PathBuf {
-    if let Some(path) = &args.clay {
-        return path.clone();
+/// The external scene: --scene, then BA_BENCH_SCENE (CLAY_BLEND is a deprecated alias).
+fn resolve_scene(args: &cli::Args) -> Option<PathBuf> {
+    if let Some(path) = &args.scene {
+        return Some(path.clone());
+    }
+    if let Ok(path) = std::env::var("BA_BENCH_SCENE")
+        && !path.is_empty()
+    {
+        return Some(PathBuf::from(path));
     }
     if let Ok(path) = std::env::var("CLAY_BLEND")
         && !path.is_empty()
     {
-        return PathBuf::from(path);
+        eprintln!("[ba-bench] warning: CLAY_BLEND is deprecated; use BA_BENCH_SCENE");
+        return Some(PathBuf::from(path));
     }
-    let home = std::env::var("HOME").unwrap_or_else(|_| ".".to_string());
-    Path::new(&home).join("workspace/creator-blender/blender-kit/out/clay/clay.blend")
+    None
 }
 
 #[cfg(test)]
@@ -410,13 +414,14 @@ mod tests {
     }
 
     #[test]
-    fn resolve_clay_prefers_explicit_path() {
+    fn resolve_scene_prefers_explicit_path() {
         let args = cli::Args {
-            clay: Some(PathBuf::from("/tmp/explicit.blend")),
+            scene: Some(PathBuf::from("/tmp/explicit.blend")),
             ..Default::default()
         };
-        assert_eq!(resolve_clay(&args), PathBuf::from("/tmp/explicit.blend"));
-        let args = cli::Args::default();
-        assert!(resolve_clay(&args).ends_with("clay.blend"));
+        assert_eq!(
+            resolve_scene(&args),
+            Some(PathBuf::from("/tmp/explicit.blend"))
+        );
     }
 }
