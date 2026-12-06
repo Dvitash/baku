@@ -6941,7 +6941,7 @@ Also accepts the [job options](#job-options) to run as a background job.
 
 | Field | Type | Description |
 | --- | --- | --- |
-| `objects` | integer | Number of objects in the opened scene. |
+| `object_count` | integer | Number of objects in the opened scene. |
 | `path` | string | Path that was opened. |
 
 #### Examples
@@ -7050,7 +7050,7 @@ Also accepts the [job options](#job-options) to run as a background job.
 | --- | --- | --- |
 | `engine` | string | Active render engine id, for example BLENDER_EEVEE. |
 | `fps` | integer | — |
-| `objects` | integer | Object count after reset (always 0). |
+| `object_count` | integer | Object count after reset (always 0). |
 | `resolution` | array<integer> (items >= 3, items <= 3) | [width, height, percentage]. |
 
 #### Examples
@@ -7186,7 +7186,6 @@ Create, switch or delete a snapshot branch, or delete one snapshot. Use snapshot
 | Parameter | Type | Required | Description |
 | --- | --- | --- | --- |
 | `action` | enum("create" | "switch" | "delete") | no | Branch operation. Defaults to create for an unknown branch, switch for an existing one. |
-| `branch` | string (len >= 1, len <= 128) | no | Alias for name; use either, not both. |
 | `from_snapshot` | string (len >= 1) | no | Snapshot to branch from for action=create (default: current snapshot). |
 | `name` | string (len >= 1, len <= 128) | no | Branch name. |
 | `snapshot` | string (len >= 1) | no | With action=delete, delete this snapshot instead of a branch. |
@@ -7199,10 +7198,13 @@ Also accepts the [job options](#job-options) to run as a background job.
 | --- | --- | --- |
 | `action` | enum("create" | "switch" | "delete") | — |
 | `branch` | string | Current branch after the operation. |
-| `branches` | object | — |
-| `objects` | integer (min 0) | Object count in the live scene after the operation. |
+| `branches` | array<object> | Every branch with its head snapshot (null for an empty branch), in name order. |
+| `branches[].head` | null | string | — |
+| `branches[].name` | string | — |
+| `object_count` | integer (min 0) | Object count in the live scene after the operation. |
 | `restored` | boolean | True when the live scene was reloaded from a snapshot. |
 | `snapshot` | null | string | Current snapshot/head after the operation. |
+| `warnings` | array<string> | Non-fatal notes, such as a deprecated parameter name and the one to pass instead. |
 
 #### Examples
 
@@ -7273,7 +7275,14 @@ Also accepts the [job options](#job-options) to run as a background job.
 | --- | --- | --- |
 | `added` | array<string> | Objects present only in the live scene. |
 | `branch` | null | string | Branch the snapshot belongs to. |
-| `modified` | object | Object name -> field name -> {before: snapshot value, after: live value}. |
+| `materials` | object | The same comparison for materials. |
+| `materials.added` | array<string> | — |
+| `materials.modified` | array<object> | Changed materials in name order. |
+| `materials.removed` | array<string> | — |
+| `materials.renamed` | array<object> | — |
+| `modified` | array<object> | Changed objects in name order (a renamed object under its live name). |
+| `modified[].changes` | object | Field name -> {before: snapshot value, after: live value}. |
+| `modified[].name` | string | — |
 | `removed` | array<string> | Objects present only in the snapshot. |
 | `renamed` | array<object> | Objects present under a new name: before is the snapshot name, after the live name. |
 | `renamed[].after` | string | — |
@@ -7302,7 +7311,7 @@ Also accepts the [job options](#job-options) to run as a background job.
 
 List snapshots, branches and the current branch and head. Use it to find names for snapshot.restore and snapshot.diff.
 
-**Description:** Returns the current branch and snapshot, the branch->head map, and every snapshot in creation order with path, parent, note, creation time, size, object count and sorted object names. Use it to understand the undo history before restoring, switching, diffing, or deleting.
+**Description:** Returns the current branch and snapshot, every branch with its head, and every snapshot in creation order with path, parent, note, creation time, size, object count and sorted object names. Use it to understand the undo history before restoring, switching, diffing, or deleting.
 
 **When to use:** Use before snapshot.restore, snapshot.branch, or snapshot.diff when the exact snapshot or branch name is unknown, and after crash recovery to see what history survived. Use session.info for a one-line snapshot summary; use snapshot.diff to see actual scene differences.
 
@@ -7323,17 +7332,20 @@ Also accepts the [job options](#job-options) to run as a background job.
 
 | Field | Type | Description |
 | --- | --- | --- |
-| `branches` | object | Branch name -> head snapshot name (null for an empty branch). |
+| `branches` | array<object> | Every branch with its head snapshot (null for an empty branch), in name order. |
+| `branches[].head` | null | string | — |
+| `branches[].name` | string | — |
 | `current_branch` | string | — |
 | `current_snapshot` | null | string | — |
+| `object_count` | integer (min 0) | Objects in the live scene. |
 | `snapshots` | array<object> | — |
 | `snapshots[].branch` | string | Branch the snapshot was saved on. |
 | `snapshots[].bytes` | integer (min 0) | Size of the snapshot .blend in bytes. |
 | `snapshots[].created_at` | string | Creation time as an ISO-8601 UTC string. |
 | `snapshots[].name` | string | — |
 | `snapshots[].note` | null | string | — |
-| `snapshots[].object_names` | array<string> | Sorted object names recorded when saved. |
-| `snapshots[].objects` | integer (min 0) | Object count recorded when saved. |
+| `snapshots[].object_count` | integer (min 0) | Object count recorded when saved. |
+| `snapshots[].objects` | array<string> | Sorted object names recorded when saved. |
 | `snapshots[].parent` | null | string | Previous snapshot on the branch, or null for the first snapshot. |
 | `snapshots[].path` | string | Absolute path of the .blend copy in the session's RAM-backed snapshot directory (/dev/shm on Linux, the temp dir elsewhere). |
 
@@ -7376,7 +7388,7 @@ Also accepts the [job options](#job-options) to run as a background job.
 | --- | --- | --- |
 | `branch` | string | Current branch; unchanged by a restore. |
 | `name` | string | Snapshot that was restored. |
-| `objects` | integer (min 0) | — |
+| `object_count` | integer (min 0) | — |
 | `restore_ms` | number | Wall time spent loading, in milliseconds. |
 
 #### Examples
@@ -7439,7 +7451,7 @@ Also accepts the [job options](#job-options) to run as a background job.
 | `created_at` | string | — |
 | `ms` | number | Wall time spent saving, in milliseconds. |
 | `name` | string | — |
-| `objects` | integer (min 0) | — |
+| `object_count` | integer (min 0) | — |
 | `parent` | null | string | — |
 | `path` | string | — |
 

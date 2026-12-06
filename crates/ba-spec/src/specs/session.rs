@@ -111,12 +111,12 @@ pub fn specs() -> Vec<CommandSpec> {
             result_schema: json!({
                 "type": "object",
                 "properties": {
-                    "objects": {"type": "integer", "description": "Object count after reset (always 0)."},
+                    "object_count": {"type": "integer", "description": "Object count after reset (always 0)."},
                     "engine": {"type": "string", "description": "Active render engine id, for example BLENDER_EEVEE."},
                     "resolution": {"type": "array", "items": {"type": "integer"}, "minItems": 3, "maxItems": 3, "description": "[width, height, percentage]."},
                     "fps": {"type": "integer"}
                 },
-                "required": ["objects", "engine", "resolution", "fps"]
+                "required": ["object_count", "engine", "resolution", "fps"]
             }),
             examples: vec![
                 CommandExample { params: json!({}), note: "Clean 1920x1080, 16-sample EEVEE scene.".into() },
@@ -147,9 +147,9 @@ pub fn specs() -> Vec<CommandSpec> {
                 "type": "object",
                 "properties": {
                     "path": {"type": "string", "description": "Path that was opened."},
-                    "objects": {"type": "integer", "description": "Number of objects in the opened scene."}
+                    "object_count": {"type": "integer", "description": "Number of objects in the opened scene."}
                 },
-                "required": ["path", "objects"]
+                "required": ["path", "object_count"]
             }),
             examples: vec![
                 CommandExample { params: json!({"path": "/data/scene.blend"}), note: "Load a scene without running embedded scripts.".into() },

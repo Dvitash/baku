@@ -170,7 +170,11 @@ fn fake_handle(
                     )
                 } else {
                     objects.store(1, Ordering::SeqCst);
-                    Response::ok(request.id.clone(), json!({"path": path, "objects": 1}), 0.0)
+                    Response::ok(
+                        request.id.clone(),
+                        json!({"path": path, "object_count": 1}),
+                        0.0,
+                    )
                 }
             }
             "snapshot.save" => Response::ok(
@@ -623,7 +627,7 @@ fn crash_recovery_restores_last_snapshot() {
     let opened = client
         .call("session.open", json!({"path": marker.to_string_lossy()}))
         .expect("open marker");
-    assert_eq!(opened["objects"], 1);
+    assert_eq!(opened["object_count"], 1);
     manager
         .remember_snapshot("restore", &marker)
         .expect("remember snapshot");

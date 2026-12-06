@@ -663,7 +663,7 @@ fn client_scenario(socket: &Path, config_path: &Path) {
         ),
         "session.reset",
     );
-    assert_eq!(reset["objects"], 0);
+    assert_eq!(reset["object_count"], 0);
     let info = ok(keeper.call("session.info", json!({})), "session.info");
     // session.info reports the count before its own increment: reset (pings are
     // control plane and answered off the actor, so they are not counted).

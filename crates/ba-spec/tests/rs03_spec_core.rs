@@ -542,7 +542,7 @@ fn result_schemas_expose_documented_fields() {
 
     let diff = registry().get("snapshot.diff").unwrap();
     let modified = &diff.result_schema["properties"]["modified"];
-    let field = &modified["additionalProperties"]["additionalProperties"];
+    let field = &modified["items"]["properties"]["changes"]["additionalProperties"];
     assert!(
         field["required"]
             .as_array()

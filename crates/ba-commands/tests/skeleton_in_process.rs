@@ -86,7 +86,7 @@ fn in_process_skeleton_smoke_gpu_free() {
             &specs,
         )
         .unwrap();
-    assert_eq!(opened["objects"], 1);
+    assert_eq!(opened["object_count"], 1);
     let _ = std::fs::remove_file(&tmp);
 
     if let Some(scene) = test_scene() {

@@ -747,6 +747,14 @@ fn kind_of(field: &str) -> &str {
 }
 
 /// Checks snapshot.diff's result against the model's diff. `prop` names the property.
+/// The model's branches as snapshot.list / snapshot.branch report them: [{name, head}].
+fn branch_rows(branches: &BTreeMap<String, Option<String>>) -> Value {
+    branches
+        .iter()
+        .map(|(name, head)| json!({"name": name, "head": head}))
+        .collect()
+}
+
 pub fn check_diff(prop: &str, obs: &Value, exp: &ModelDiff) -> Result<(), Failure> {
     let mm = |what: &str, e: Value, o: Value| Failure::mismatch(format!("{prop}@{what}"), e, o);
     if strings(&obs["added"]) != exp.added {
@@ -756,7 +764,11 @@ pub fn check_diff(prop: &str, obs: &Value, exp: &ModelDiff) -> Result<(), Failur
         return Err(mm("removed", json!(exp.removed), obs["removed"].clone()));
     }
     let empty = Map::new();
-    let om = obs["modified"].as_object().unwrap_or(&empty);
+    let rows = obs["modified"].as_array().into_iter().flatten();
+    let om: Map<String, Value> = rows
+        .filter_map(|row| Some((row["name"].as_str()?.to_string(), row["changes"].clone())))
+        .collect();
+    let om = &om;
     let names: BTreeSet<&String> = exp.modified.keys().chain(om.keys()).collect();
     for name in names {
         let ef = exp.modified.get(name).cloned().unwrap_or_default();
@@ -809,10 +821,10 @@ pub fn check_diff(prop: &str, obs: &Value, exp: &ModelDiff) -> Result<(), Failur
             json!({"added": mats["added"], "removed": mats["removed"]}),
         ));
     }
-    if mats["modified"].as_object().is_some_and(|m| !m.is_empty()) {
+    if mats["modified"].as_array().is_some_and(|m| !m.is_empty()) {
         return Err(mm(
             "materials.modified",
-            json!({}),
+            json!([]),
             mats["modified"].clone(),
         ));
     }
@@ -1173,12 +1185,12 @@ impl SnapshotsTest {
             json!(m.current),
             &l["current_snapshot"],
         )?;
-        check_eq(p, "list.branches", json!(m.branches), &l["branches"])?;
+        check_eq(p, "list.branches", branch_rows(&m.branches), &l["branches"])?;
         check_eq(
             p,
-            "list.objects",
+            "list.object_count",
             json!(m.live.scene.objects.len()),
-            &l["objects"],
+            &l["object_count"],
         )?;
         let snaps = l["snapshots"].as_array().cloned().unwrap_or_default();
         let names: Vec<&str> = snaps.iter().filter_map(|s| s["name"].as_str()).collect();
@@ -1188,10 +1200,10 @@ impl SnapshotsTest {
             let n = s["name"].as_str().unwrap_or_default();
             let ms = &m.snaps[n];
             let objs: Vec<&String> = ms.live.scene.objects.keys().collect();
-            let exp = json!({"name": n, "branch": ms.branch, "parent": ms.parent, "objects": objs.len(),
-                             "object_names": objs, "path": Model::snapshot_path(&dir, n)});
-            let obs = json!({"name": n, "branch": s["branch"], "parent": s["parent"], "objects": s["objects"],
-                             "object_names": s["object_names"], "path": s["path"]});
+            let exp = json!({"name": n, "branch": ms.branch, "parent": ms.parent, "object_count": objs.len(),
+                             "objects": objs, "path": Model::snapshot_path(&dir, n)});
+            let obs = json!({"name": n, "branch": s["branch"], "parent": s["parent"], "object_count": s["object_count"],
+                             "objects": s["objects"], "path": s["path"]});
             if let Err(mm) = model::compare(&exp, &obs) {
                 return Err(Failure::assert(
                     format!("{p}@list.snapshot.{}", mm.path),
@@ -1290,7 +1302,7 @@ impl SnapshotsTest {
                     check_eq(p, "save.parent", json!(parent), &v["parent"])?;
                     check_eq(p, "save.branch", json!(next.branch), &v["branch"])?;
                     let objects = next.live.scene.objects.len();
-                    check_eq(p, "save.objects", json!(objects), &v["objects"])?;
+                    check_eq(p, "save.object_count", json!(objects), &v["object_count"])?;
                     let path = Model::snapshot_path(&app.d.shm_dir(), &n);
                     check_eq(p, "save.path", json!(path), &v["path"])?;
                     *m = next;
@@ -1316,7 +1328,7 @@ impl SnapshotsTest {
                     check_eq(p, "restore.name", json!(n), &v["name"])?;
                     check_eq(p, "restore.branch", json!(next.branch), &v["branch"])?;
                     let objects = next.live.scene.objects.len();
-                    check_eq(p, "restore.objects", json!(objects), &v["objects"])?;
+                    check_eq(p, "restore.object_count", json!(objects), &v["object_count"])?;
                     *m = next;
                     return Ok((v, "M-SNAP-1"));
                 }
@@ -1353,9 +1365,9 @@ impl SnapshotsTest {
                     check_eq(p, "branch.branch", json!(out.branch), &v["branch"])?;
                     check_eq(p, "branch.snapshot", json!(out.snapshot), &v["snapshot"])?;
                     check_eq(p, "branch.restored", json!(out.restored), &v["restored"])?;
-                    check_eq(p, "branch.branches", json!(next.branches), &v["branches"])?;
+                    check_eq(p, "branch.branches", branch_rows(&next.branches), &v["branches"])?;
                     let objects = next.live.scene.objects.len();
-                    check_eq(p, "branch.objects", json!(objects), &v["objects"])?;
+                    check_eq(p, "branch.object_count", json!(objects), &v["object_count"])?;
                     *m = next;
                     return Ok((v, if out.restored { "M-SNAP-1" } else { "model" }));
                 }
@@ -1399,7 +1411,7 @@ impl SnapshotsTest {
                     m.live = m.files[slot].clone();
                 }
                 let objects = m.live.scene.objects.len();
-                check_eq("M-SNAP-5", "open.objects", json!(objects), &v["objects"])?;
+                check_eq("M-SNAP-5", "open.object_count", json!(objects), &v["object_count"])?;
                 Ok((v, "M-SNAP-5"))
             }
             _ => unreachable!("not a snapshot op"),

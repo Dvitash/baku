@@ -22,7 +22,7 @@ use crate::{CommandContext, HandlerRegistry, SessionState};
 use ba_protocol::{CommandError, ErrorCode};
 use blender_sys::BlenderEngine;
 use serde_json::{Value, json};
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
 const UNDO_NAMES: [&str; 4] = ["-1", "undo", "previous", "prev"];
@@ -341,7 +341,7 @@ pub fn save(
         "note": if note.is_empty() { Value::Null } else { json!(note) },
         "created_at": iso_utc(created_at),
         "bytes": bytes,
-        "objects": objects,
+        "object_count": objects,
         "ms": (save_ms * 100.0).round() / 100.0,
     }))
 }
@@ -383,7 +383,7 @@ fn restore_to(
     Ok(json!({
         "name": name,
         "branch": branch,
-        "objects": objects,
+        "object_count": objects,
         "restore_ms": (restore_ms * 100.0).round() / 100.0,
     }))
 }
@@ -446,10 +446,28 @@ pub fn list(
     Ok(json!({
         "current_branch": state.current_branch,
         "current_snapshot": state.current_snapshot,
-        "branches": state.branches,
+        "branches": branch_rows(&state.branches),
         "snapshots": snapshots,
-        "objects": live_object_count(engine)?,
+        "object_count": live_object_count(engine)?,
     }))
+}
+
+/// Branches as [{name, head}] rows (head: the branch's head snapshot, null when empty).
+fn branch_rows(branches: &BTreeMap<String, Option<String>>) -> Value {
+    branches
+        .iter()
+        .map(|(name, head)| json!({"name": name, "head": head}))
+        .collect()
+}
+
+/// Turn a name -> changed fields map into [{name, changes}] rows, in name order.
+fn modified_rows(modified: &mut Value) {
+    if let Value::Object(map) = modified.take() {
+        *modified = map
+            .into_iter()
+            .map(|(name, changes)| json!({"name": name, "changes": changes}))
+            .collect();
+    }
 }
 
 fn public_meta(meta: &SnapshotMeta) -> Value {
@@ -467,8 +485,8 @@ fn public_meta(meta: &SnapshotMeta) -> Value {
         "note": if meta.note.is_empty() { Value::Null } else { json!(meta.note) },
         "created_at": iso_utc(meta.created_at),
         "bytes": meta.bytes,
-        "objects": objects,
-        "object_names": names,
+        "object_count": objects,
+        "objects": names,
     })
 }
 
@@ -519,9 +537,9 @@ fn switch_branch(
         "action": action,
         "branch": state.current_branch,
         "snapshot": state.current_snapshot,
-        "objects": live_object_count(engine)?,
+        "object_count": live_object_count(engine)?,
         "restored": restored,
-        "branches": state.branches,
+        "branches": branch_rows(&state.branches),
     }))
 }
 
@@ -531,9 +549,8 @@ pub fn branch(
     params: &Value,
 ) -> Result<Value, CommandError> {
     let name = params
-        .get("branch")
+        .get("name")
         .and_then(Value::as_str)
-        .or_else(|| params.get("name").and_then(Value::as_str))
         .map(str::trim)
         .filter(|s| !s.is_empty());
     let snapshot_name = params
@@ -545,7 +562,7 @@ pub fn branch(
     if name.is_none() && snapshot_name.is_none() {
         return Err(CommandError::new(
             ErrorCode::ValidationError,
-            "params.name: missing required parameter (snapshot.branch requires a branch 'name' (or 'branch') or a 'snapshot' to delete)",
+            "params.name: missing required parameter (snapshot.branch requires a branch 'name' or a 'snapshot' to delete)",
         )
         .with_hint(
             "Example: {\"action\":\"create\",\"name\":\"detail\",\"from_snapshot\":\"base\"}",
@@ -622,9 +639,9 @@ pub fn branch(
                     "action": "delete",
                     "branch": state.current_branch,
                     "snapshot": snapshot_name,
-                    "objects": live_object_count(engine)?,
+                    "object_count": live_object_count(engine)?,
                     "restored": restored,
-                    "branches": state.branches,
+                    "branches": branch_rows(&state.branches),
                 }));
             }
 
@@ -669,9 +686,9 @@ pub fn branch(
                 "action": "delete",
                 "branch": branch_name,
                 "snapshot": Value::Null,
-                "objects": live_object_count(engine)?,
+                "object_count": live_object_count(engine)?,
                 "restored": false,
-                "branches": state.branches,
+                "branches": branch_rows(&state.branches),
             }))
         }
         "create" => {
@@ -705,9 +722,9 @@ pub fn branch(
                     "action": "create",
                     "branch": branch_name,
                     "snapshot": Value::Null,
-                    "objects": live_object_count(engine)?,
+                    "object_count": live_object_count(engine)?,
                     "restored": false,
-                    "branches": state.branches,
+                    "branches": branch_rows(&state.branches),
                 }));
             }
             switch_branch(engine, state, branch_name, "create")
@@ -758,6 +775,10 @@ pub fn diff(
     }
     let after = live_digest(engine, "diffing the live scene")?;
     let mut result = compute_digest_diff(&meta.digest, &after);
+    modified_rows(&mut result["modified"]);
+    if let Some(materials) = result.get_mut("materials") {
+        modified_rows(&mut materials["modified"]);
+    }
     if let Some(obj) = result.as_object_mut() {
         obj.insert("snapshot".to_string(), json!(name));
         obj.insert(

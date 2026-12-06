@@ -8,6 +8,17 @@ use ba_spec::SpecRegistry;
 use blender_sys::BlenderEngine;
 use serde_json::{Value, json};
 
+/// The changed fields of `name` in a snapshot.diff modified list.
+fn changes<'a>(rows: &'a Value, name: &str) -> &'a serde_json::Map<String, Value> {
+    rows.as_array()
+        .unwrap()
+        .iter()
+        .find(|row| row["name"] == name)
+        .unwrap_or_else(|| panic!("{name} is not modified: {rows}"))["changes"]
+        .as_object()
+        .unwrap()
+}
+
 struct Harness {
     eng: BlenderEngine,
     handlers: HandlerRegistry,
@@ -85,7 +96,7 @@ fn digest_and_inspect_report_visibility_mesh_counts_and_array_props() {
     );
 
     let diff = h.ok("snapshot.diff", json!({"name": "s1"}));
-    let m = &diff["modified"]["A"];
+    let m = changes(&diff["modified"], "A");
     assert_eq!(
         m["hide_render"],
         json!({"before": false, "after": true}),
@@ -118,7 +129,7 @@ fn digest_and_inspect_report_visibility_mesh_counts_and_array_props() {
         json!({"name": "A", "hide_viewport": false, "custom_props": {"v": [1, 2, 4]}}),
     );
     let diff = h.ok("snapshot.diff", json!({"name": "s2"}));
-    let m = &diff["modified"]["A"];
+    let m = changes(&diff["modified"], "A");
     assert_eq!(
         m["hide_viewport"],
         json!({"before": true, "after": false}),

@@ -81,7 +81,7 @@ fn handle_reset(ctx: &mut CommandContext<'_>, params: &Value) -> Result<Value, C
     ctx.state.dirty = false;
     ctx.state.health_baseline = None;
     Ok(json!({
-        "objects": 0,
+        "object_count": 0,
         "engine": "BLENDER_EEVEE",
         "resolution": [w, h, 100],
         "fps": fps,
@@ -101,7 +101,7 @@ fn handle_open(ctx: &mut CommandContext<'_>, params: &Value) -> Result<Value, Co
     ctx.state.filepath = path.to_string();
     ctx.state.dirty = false;
     ctx.state.health_baseline = None;
-    Ok(json!({"path": path, "objects": objects}))
+    Ok(json!({"path": path, "object_count": objects}))
 }
 
 fn handle_save(ctx: &mut CommandContext<'_>, params: &Value) -> Result<Value, CommandError> {

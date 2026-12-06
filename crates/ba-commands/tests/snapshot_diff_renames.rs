@@ -8,6 +8,17 @@ use ba_spec::SpecRegistry;
 use blender_sys::BlenderEngine;
 use serde_json::{Value, json};
 
+/// The changed fields of `name` in a snapshot.diff modified list.
+fn changes<'a>(rows: &'a Value, name: &str) -> &'a serde_json::Map<String, Value> {
+    rows.as_array()
+        .unwrap()
+        .iter()
+        .find(|row| row["name"] == name)
+        .unwrap_or_else(|| panic!("{name} is not modified: {rows}"))["changes"]
+        .as_object()
+        .unwrap()
+}
+
 struct Harness {
     eng: BlenderEngine,
     handlers: HandlerRegistry,
@@ -63,7 +74,7 @@ fn snapshot_diff_reports_renames_once() {
     );
     assert_eq!(diff["added"], json!([]), "{diff}");
     assert_eq!(diff["removed"], json!([]), "{diff}");
-    assert_eq!(diff["modified"], json!({}), "{diff}");
+    assert_eq!(diff["modified"], json!([]), "{diff}");
 
     // Rename + move: the move is listed under the new name.
     h.ok(
@@ -76,7 +87,7 @@ fn snapshot_diff_reports_renames_once() {
         json!([{"before": "Box", "after": "Crate"}]),
         "{diff}"
     );
-    let moved = diff["modified"]["Crate"].as_object().unwrap();
+    let moved = changes(&diff["modified"], "Crate");
     assert_eq!(moved.keys().collect::<Vec<_>>(), ["location"], "{diff}");
 
     // Material rename, and the slot that now names it.

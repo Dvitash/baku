@@ -53,6 +53,7 @@ pub const DEPRECATED_PARAMS: &[DeprecatedParam] = &[
     rename("object.join", "target", "name"),
     rename("object.join", "sources", "objects"),
     rename("material.create", "assign_to", "objects"),
+    rename("snapshot.branch", "branch", "name"),
 ];
 
 /// The deprecated names of `command`.

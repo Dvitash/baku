@@ -13,10 +13,48 @@ fn snapshot_meta_schema() -> Value {
             "note": {"type": ["string", "null"]},
             "created_at": {"type": "string", "description": "Creation time as an ISO-8601 UTC string."},
             "bytes": {"type": "integer", "minimum": 0, "description": "Size of the snapshot .blend in bytes."},
-            "objects": {"type": "integer", "minimum": 0, "description": "Object count recorded when saved."},
-            "object_names": {"type": "array", "items": {"type": "string"}, "description": "Sorted object names recorded when saved."}
+            "object_count": {"type": "integer", "minimum": 0, "description": "Object count recorded when saved."},
+            "objects": {"type": "array", "items": {"type": "string"}, "description": "Sorted object names recorded when saved."}
         },
-        "required": ["name", "path", "branch", "parent", "note", "created_at", "bytes", "objects", "object_names"]
+        "required": ["name", "path", "branch", "parent", "note", "created_at", "bytes", "object_count", "objects"]
+    })
+}
+
+/// Branch rows of snapshot.list and snapshot.branch.
+fn branch_rows_schema() -> Value {
+    json!({
+        "type": "array",
+        "description": "Every branch with its head snapshot (null for an empty branch), in name order.",
+        "items": {
+            "type": "object",
+            "properties": {
+                "name": {"type": "string"},
+                "head": {"type": ["string", "null"]}
+            },
+            "required": ["name", "head"],
+            "additionalProperties": false
+        }
+    })
+}
+
+/// snapshot.diff rows: one per changed object or material, its changed fields keyed by field.
+fn modified_rows_schema(description: &str) -> Value {
+    json!({
+        "type": "array",
+        "description": description,
+        "items": {
+            "type": "object",
+            "properties": {
+                "name": {"type": "string"},
+                "changes": {
+                    "type": "object",
+                    "description": "Field name -> {before: snapshot value, after: live value}.",
+                    "additionalProperties": diff_field_schema()
+                }
+            },
+            "required": ["name", "changes"],
+            "additionalProperties": false
+        }
     })
 }
 
@@ -58,10 +96,10 @@ pub fn specs() -> Vec<CommandSpec> {
                     "parent": {"type": ["string", "null"]},
                     "created_at": {"type": "string"},
                     "bytes": {"type": "integer", "minimum": 0},
-                    "objects": {"type": "integer", "minimum": 0},
+                    "object_count": {"type": "integer", "minimum": 0},
                     "ms": {"type": "number", "description": "Wall time spent saving, in milliseconds."}
                 },
-                "required": ["name", "path", "branch", "parent", "created_at", "bytes", "objects", "ms"]
+                "required": ["name", "path", "branch", "parent", "created_at", "bytes", "object_count", "ms"]
             }),
             examples: vec![
                 CommandExample { params: json!({}), note: "Auto-named checkpoint (snap-0001) of the current scene.".into() },
@@ -92,10 +130,10 @@ pub fn specs() -> Vec<CommandSpec> {
                 "properties": {
                     "name": {"type": "string", "description": "Snapshot that was restored."},
                     "branch": {"type": "string", "description": "Current branch; unchanged by a restore."},
-                    "objects": {"type": "integer", "minimum": 0},
+                    "object_count": {"type": "integer", "minimum": 0},
                     "restore_ms": {"type": "number", "description": "Wall time spent loading, in milliseconds."}
                 },
-                "required": ["name", "branch", "objects", "restore_ms"]
+                "required": ["name", "branch", "object_count", "restore_ms"]
             }),
             examples: vec![
                 CommandExample { params: json!({"name": "base"}), note: "Return to the named 'base' checkpoint.".into() },
@@ -110,7 +148,7 @@ pub fn specs() -> Vec<CommandSpec> {
             name: "snapshot.list".into(),
             category: "snapshot".into(),
             summary: "List snapshots, branches and the current branch and head. Use it to find names for snapshot.restore and snapshot.diff.".into(),
-            description: "Returns the current branch and snapshot, the branch->head map, and every snapshot in creation order with path, parent, note, creation time, size, object count and sorted object names. Use it to understand the undo history before restoring, switching, diffing, or deleting.".into(),
+            description: "Returns the current branch and snapshot, every branch with its head, and every snapshot in creation order with path, parent, note, creation time, size, object count and sorted object names. Use it to understand the undo history before restoring, switching, diffing, or deleting.".into(),
             when_to_use: "Use before snapshot.restore, snapshot.branch, or snapshot.diff when the exact snapshot or branch name is unknown, and after crash recovery to see what history survived. Use session.info for a one-line snapshot summary; use snapshot.diff to see actual scene differences.".into(),
             side_effects: "None.".into(),
             cost_hint: "Cheap.".into(),
@@ -120,14 +158,11 @@ pub fn specs() -> Vec<CommandSpec> {
                 "properties": {
                     "current_branch": {"type": "string"},
                     "current_snapshot": {"type": ["string", "null"]},
-                    "branches": {
-                        "type": "object",
-                        "description": "Branch name -> head snapshot name (null for an empty branch).",
-                        "additionalProperties": {"type": ["string", "null"]}
-                    },
-                    "snapshots": {"type": "array", "items": snapshot_meta_schema()}
+                    "branches": branch_rows_schema(),
+                    "snapshots": {"type": "array", "items": snapshot_meta_schema()},
+                    "object_count": {"type": "integer", "minimum": 0, "description": "Objects in the live scene."}
                 },
-                "required": ["current_branch", "current_snapshot", "branches", "snapshots"]
+                "required": ["current_branch", "current_snapshot", "branches", "snapshots", "object_count"]
             }),
             examples: vec![CommandExample { params: json!({}), note: "Inspect undo history and branch heads.".into() }],
             mutating: false,
@@ -147,7 +182,6 @@ pub fn specs() -> Vec<CommandSpec> {
                 "properties": {
                     "action": {"type": "string", "enum": ["create", "switch", "delete"], "description": "Branch operation. Defaults to create for an unknown branch, switch for an existing one."},
                     "name": {"type": "string", "minLength": 1, "maxLength": 128, "description": "Branch name."},
-                    "branch": {"type": "string", "minLength": 1, "maxLength": 128, "description": "Alias for name; use either, not both."},
                     "from_snapshot": {"type": "string", "minLength": 1, "description": "Snapshot to branch from for action=create (default: current snapshot)."},
                     "snapshot": {"type": "string", "minLength": 1, "description": "With action=delete, delete this snapshot instead of a branch."}
                 },
@@ -159,11 +193,11 @@ pub fn specs() -> Vec<CommandSpec> {
                     "action": {"type": "string", "enum": ["create", "switch", "delete"]},
                     "branch": {"type": "string", "description": "Current branch after the operation."},
                     "snapshot": {"type": ["string", "null"], "description": "Current snapshot/head after the operation."},
-                    "objects": {"type": "integer", "minimum": 0, "description": "Object count in the live scene after the operation."},
+                    "object_count": {"type": "integer", "minimum": 0, "description": "Object count in the live scene after the operation."},
                     "restored": {"type": "boolean", "description": "True when the live scene was reloaded from a snapshot."},
-                    "branches": {"type": "object", "additionalProperties": {"type": ["string", "null"]}}
+                    "branches": branch_rows_schema()
                 },
-                "required": ["action", "branch", "snapshot", "objects", "restored", "branches"]
+                "required": ["action", "branch", "snapshot", "object_count", "restored", "branches"]
             }),
             examples: vec![
                 CommandExample { params: json!({"action": "create", "name": "detail-pass", "from_snapshot": "base"}), note: "Fork a new branch at 'base' and switch to it.".into() },
@@ -206,12 +240,15 @@ pub fn specs() -> Vec<CommandSpec> {
                             "required": ["before", "after"]
                         }
                     },
-                    "modified": {
+                    "modified": modified_rows_schema("Changed objects in name order (a renamed object under its live name)."),
+                    "materials": {
                         "type": "object",
-                        "description": "Object name -> field name -> {before: snapshot value, after: live value}.",
-                        "additionalProperties": {
-                            "type": "object",
-                            "additionalProperties": diff_field_schema()
+                        "description": "The same comparison for materials.",
+                        "properties": {
+                            "added": {"type": "array", "items": {"type": "string"}},
+                            "removed": {"type": "array", "items": {"type": "string"}},
+                            "renamed": {"type": "array", "items": {"type": "object", "properties": {"before": {"type": "string"}, "after": {"type": "string"}}, "required": ["before", "after"]}},
+                            "modified": modified_rows_schema("Changed materials in name order.")
                         }
                     },
                     "unchanged": {"type": "integer", "minimum": 0, "description": "Objects whose digest is identical."}

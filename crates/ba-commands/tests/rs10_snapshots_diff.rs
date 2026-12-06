@@ -14,6 +14,26 @@ use serde_json::{Value, json};
 use std::path::Path;
 use std::time::Instant;
 
+/// The changed fields of `name` in a snapshot.diff modified list.
+fn changes<'a>(rows: &'a Value, name: &str) -> &'a serde_json::Map<String, Value> {
+    rows.as_array()
+        .unwrap()
+        .iter()
+        .find(|row| row["name"] == name)
+        .unwrap_or_else(|| panic!("{name} is not modified: {rows}"))["changes"]
+        .as_object()
+        .unwrap()
+}
+
+/// The head of branch `name` in snapshot.list / snapshot.branch rows, None when absent.
+fn head(rows: &Value, name: &str) -> Option<Value> {
+    rows.as_array()
+        .unwrap()
+        .iter()
+        .find(|row| row["name"] == name)
+        .map(|row| row["head"].clone())
+}
+
 fn num_array(value: &Value) -> Vec<f64> {
     value
         .as_array()
@@ -98,7 +118,7 @@ fn assert_clean(diff: &Value, objects: u64) {
     );
     assert_eq!(
         diff["modified"],
-        json!({}),
+        json!([]),
         "unexpected modifications: {}",
         diff["modified"]
     );
@@ -156,7 +176,7 @@ fn rs10_snapshots_and_rich_diff() {
     assert_eq!(base["name"], "base");
     assert_eq!(base["branch"], "main");
     assert_eq!(base["parent"], Value::Null);
-    assert_eq!(base["objects"], 2);
+    assert_eq!(base["object_count"], 2);
     assert!(base["bytes"].as_u64().unwrap() > 1000);
     assert_eq!(file_name(base["path"].as_str().unwrap()), "base.blend");
     assert!(
@@ -175,7 +195,7 @@ fn rs10_snapshots_and_rich_diff() {
     assert_eq!(clean["snapshot"], "base");
     assert_eq!(clean["branch"], "main");
     assert_clean(&clean, 2);
-    assert_eq!(clean["materials"]["modified"], json!({}));
+    assert_eq!(clean["materials"]["modified"], json!([]));
 
     engine
         .object_transform("Alpha", Some([4.0, 5.0, 6.0]), None, None, false)
@@ -194,7 +214,7 @@ fn rs10_snapshots_and_rich_diff() {
     assert_eq!(diff["added"], json!(["Gamma"]));
     assert_eq!(diff["removed"], json!(["Beta"]));
     assert_eq!(diff["unchanged"], 0);
-    let alpha = diff["modified"]["Alpha"].as_object().unwrap();
+    let alpha = changes(&diff["modified"], "Alpha");
     assert_vec3(&alpha["location"]["before"], [1.0, 2.0, 3.0]);
     assert_vec3(&alpha["location"]["after"], [4.0, 5.0, 6.0]);
     assert_eq!(alpha["custom_props.jaw_open"]["before"], 0.25);
@@ -208,7 +228,7 @@ fn rs10_snapshots_and_rich_diff() {
     let listing = snap::list(&engine, &state, &json!({})).unwrap();
     assert_eq!(listing["current_branch"], "main");
     assert_eq!(listing["current_snapshot"], "second");
-    assert_eq!(listing["branches"]["main"], "second");
+    assert_eq!(head(&listing["branches"], "main"), Some(json!("second")));
     let names: Vec<&str> = listing["snapshots"]
         .as_array()
         .unwrap()
@@ -216,13 +236,10 @@ fn rs10_snapshots_and_rich_diff() {
         .map(|s| s["name"].as_str().unwrap())
         .collect();
     assert_eq!(names, vec!["base", "second"]);
-    assert_eq!(
-        listing["snapshots"][0]["object_names"],
-        json!(["Alpha", "Beta"])
-    );
+    assert_eq!(listing["snapshots"][0]["objects"], json!(["Alpha", "Beta"]));
     assert_eq!(listing["snapshots"][0]["note"], "clean blockout");
     assert_eq!(
-        listing["snapshots"][1]["object_names"],
+        listing["snapshots"][1]["objects"],
         json!(["Alpha", "Gamma"])
     );
 
@@ -230,7 +247,7 @@ fn rs10_snapshots_and_rich_diff() {
     let undone = snap::restore(&engine, &mut state, &json!({"steps": -1})).unwrap();
     assert_eq!(undone["name"], "base");
     assert_eq!(undone["branch"], "main");
-    assert_eq!(undone["objects"], 2);
+    assert_eq!(undone["object_count"], 2);
     assert!(undone["restore_ms"].as_f64().unwrap() >= 0.0);
     assert!((engine.custom_prop_get_f64("Alpha", "jaw_open").unwrap() - 0.25).abs() < 1e-9);
     assert_vec3(
@@ -242,7 +259,7 @@ fn rs10_snapshots_and_rich_diff() {
     );
     let listing = snap::list(&engine, &state, &json!({})).unwrap();
     assert_eq!(listing["current_snapshot"], "base");
-    assert_eq!(listing["branches"]["main"], "base");
+    assert_eq!(head(&listing["branches"], "main"), Some(json!("base")));
     assert_clean(&snap::diff(&engine, &state, &json!({})).unwrap(), 2);
 
     // base has no parent: another undo is NOT_FOUND.
@@ -291,8 +308,8 @@ fn rs10_snapshots_and_rich_diff() {
     assert_eq!(created["action"], "create");
     assert_eq!(created["branch"], "detail");
     assert_eq!(created["snapshot"], "base");
-    assert_eq!(created["branches"]["detail"], "base");
-    assert_eq!(created["branches"]["main"], "base");
+    assert_eq!(head(&created["branches"], "detail"), Some(json!("base")));
+    assert_eq!(head(&created["branches"], "main"), Some(json!("base")));
     assert_eq!(created["restored"], false);
 
     engine
@@ -362,7 +379,7 @@ fn rs10_snapshots_and_rich_diff() {
     )
     .unwrap();
     assert_eq!(deleted["action"], "delete");
-    assert!(deleted["branches"].get("detail").is_none());
+    assert!(head(&deleted["branches"], "detail").is_none());
     assert_eq!(
         snap::branch(
             &engine,
@@ -429,7 +446,7 @@ fn rs10_snapshots_and_rich_diff() {
     let _ = std::fs::remove_file(&big_path);
     assert_eq!(objects, 122);
     let big_base = snap::save(&engine, &mut state, &json!({"name": "big-base"})).unwrap();
-    assert_eq!(big_base["objects"], 122);
+    assert_eq!(big_base["object_count"], 122);
     assert!(big_base["bytes"].as_u64().unwrap() > 10_000);
 
     // Warm up once, then take the best of five clean diffs (includes reading
@@ -482,7 +499,7 @@ fn rs10_snapshots_and_rich_diff() {
         "27 new keyframes must modify exactly one object, diff={}",
         diff["modified"]
     );
-    let target = diff["modified"]["Box000"].as_object().unwrap();
+    let target = changes(&diff["modified"], "Box000");
     let curve = target
         .get("fcurves.location[0]")
         .expect("new location fcurve on Box000 not reported");
@@ -501,7 +518,7 @@ fn rs10_snapshots_and_rich_diff() {
         .custom_prop_set_f64("Controls", "blink", 0.9)
         .unwrap();
     let diff = snap::diff(&engine, &state, &json!({})).unwrap();
-    let controls = diff["modified"]["Controls"].as_object().unwrap();
+    let controls = changes(&diff["modified"], "Controls");
     let blink = controls
         .get("custom_props.blink")
         .expect("custom_props.blink not reported");
@@ -516,7 +533,7 @@ fn rs10_snapshots_and_rich_diff() {
     let py: Value = serde_json::from_str(&py).unwrap();
     assert_eq!(py["ok"], true, "driver fixture failed: {}", py);
     let diff = snap::diff(&engine, &state, &json!({})).unwrap();
-    let host = diff["modified"]["DriverHost"].as_object().unwrap();
+    let host = changes(&diff["modified"], "DriverHost");
     let driver = host
         .get("drivers.location[0]")
         .expect("driver expression change not reported");
@@ -538,7 +555,7 @@ fn rs10_snapshots_and_rich_diff() {
         diff["unchanged"], 122,
         "material-only change must not modify objects"
     );
-    let ash = diff["materials"]["modified"]["ash"].as_object().unwrap();
+    let ash = changes(&diff["materials"]["modified"], "ash");
     assert_eq!(ash["nodes"]["before"], 2);
     assert_eq!(ash["nodes"]["after"], 3);
     assert_eq!(ash["links"]["before"], 1);
@@ -554,7 +571,7 @@ fn rs10_snapshots_and_rich_diff() {
     let py: Value = serde_json::from_str(&py).unwrap();
     assert_eq!(py["ok"], true, "material rename fixture failed: {}", py);
     let diff = snap::diff(&engine, &state, &json!({"name": "big-rename"})).unwrap();
-    let ash = diff["materials"]["modified"]["ash"].as_object().unwrap();
+    let ash = changes(&diff["materials"]["modified"], "ash");
     assert!(
         !ash.contains_key("nodes") && !ash.contains_key("links"),
         "rename must not report unchanged counts: {:?}",
@@ -573,7 +590,7 @@ fn rs10_snapshots_and_rich_diff() {
 
     // Restoring big-base brings back every piece of state in one open.
     let restored = snap::restore(&engine, &mut state, &json!({"name": "big-base"})).unwrap();
-    assert_eq!(restored["objects"], 122);
+    assert_eq!(restored["object_count"], 122);
     let diff = snap::diff(&engine, &state, &json!({})).unwrap();
     assert_clean(&diff, 122);
     assert_eq!(diff["materials"]["unchanged"], materials_total);
