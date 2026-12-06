@@ -3001,7 +3001,7 @@ Add a modifier to an object and configure its RNA properties.
 
 Bake a modifier (and everything before it) into the mesh, headlessly.
 
-**Description:** Applies modifiers without operators by evaluating the object through the depsgraph and replacing the object's mesh data with the evaluated mesh. With 'name', the named modifier and every enabled modifier before it are baked and removed, while later modifiers are temporarily disabled so their effect is not baked and are restored afterwards. With all=true the whole enabled stack is baked. Disabled modifiers are left in place because they contribute nothing to the evaluated mesh. Materials and custom data layers are preserved. Only MESH objects are supported.
+**Description:** Applies modifiers without operators by evaluating the object through the depsgraph and replacing the object's mesh data with the evaluated mesh. With 'name', the named modifier and every enabled modifier before it are baked and removed, while later modifiers are temporarily disabled so their effect is not baked and are restored afterwards. With all=true the whole enabled stack is baked. Disabled modifiers are left in place because they contribute nothing to the evaluated mesh. Like Blender's Apply, viewport settings are baked (SUBSURF 'levels', not 'render_levels'), and the result equals applying each baked modifier in stack order. Materials and custom data layers are preserved. Only MESH objects are supported.
 
 **When to use:** Use to freeze generated geometry before export, joining or a topology edit that must see final vertices. Prefer keeping modifiers live for renders so they remain adjustable; use modifier.remove to drop one without baking.
 

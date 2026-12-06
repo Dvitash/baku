@@ -248,8 +248,9 @@ pub fn specs() -> Vec<CommandSpec> {
                  and every enabled modifier before it are baked and removed, while later modifiers are \
                  temporarily disabled so their effect is not baked and are restored afterwards. With \
                  all=true the whole enabled stack is baked. Disabled modifiers are left in place because they \
-                 contribute nothing to the evaluated mesh. Materials and custom data layers are preserved. \
-                 Only MESH objects are supported."
+                 contribute nothing to the evaluated mesh. Like Blender's Apply, viewport settings are baked \
+                 (SUBSURF 'levels', not 'render_levels'), and the result equals applying each baked modifier \
+                 in stack order. Materials and custom data layers are preserved. Only MESH objects are supported."
             ).into(),
             when_to_use: (
                 "Use to freeze generated geometry before export, joining or a topology edit that must see final \

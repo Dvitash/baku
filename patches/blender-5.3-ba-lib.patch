@@ -5664,7 +5664,7 @@ index 00000000..3d602c7e
 +}  // namespace blender::ba_internal
 diff --git a/source/creator/ba_shim_nodes.cc b/source/creator/ba_shim_nodes.cc
 new file mode 100644
-index 00000000..5979ab96
+index 00000000..8dd8c3c6
 --- /dev/null
 +++ b/source/creator/ba_shim_nodes.cc
 @@ -0,0 +1,1932 @@
@@ -6891,7 +6891,7 @@ index 00000000..5979ab96
 +    Depsgraph *dg = CTX_data_ensure_evaluated_depsgraph(C);
 +    BKE_scene_graph_update_tagged(dg, bmain);
 +    Object *ev = DEG_get_evaluated(dg, ob);
-+    Mesh *me = BKE_mesh_new_from_object(dg, ev, false, false, false);
++    Mesh *me = BKE_mesh_new_from_object(dg, ev, false, false, true);
 +    if (me) {
 +      auto evd = out->append_dict("evaluated");
 +      evd->append_int("vertex_count", me->verts_num);
@@ -7602,10 +7602,10 @@ index 00000000..5979ab96
 +}  // extern "C"
 diff --git a/source/creator/ba_shim_scene.cc b/source/creator/ba_shim_scene.cc
 new file mode 100644
-index 00000000..c03931bd
+index 00000000..51f790bc
 --- /dev/null
 +++ b/source/creator/ba_shim_scene.cc
-@@ -0,0 +1,1493 @@
+@@ -0,0 +1,1495 @@
 +/* SPDX-FileCopyrightText: 2026 blender-agent contributors
 + * SPDX-License-Identifier: GPL-3.0-or-later
 + *
@@ -8750,7 +8750,9 @@ index 00000000..c03931bd
 +    Depsgraph *dg = CTX_data_ensure_evaluated_depsgraph(C);
 +    BKE_scene_graph_update_tagged(dg, bmain);
 +    Object *eval_ob = DEG_get_evaluated(dg, ob);
-+    Mesh *baked = BKE_mesh_new_from_object(dg, eval_ob, true, false, false);
++    /* ensure_subdivision: a trailing SUBSURF is evaluated as a deferred subdivision wrapper;
++     * without it the base mesh would be baked. */
++    Mesh *baked = BKE_mesh_new_from_object(dg, eval_ob, true, false, true);
 +    if (!baked) {
 +      for (auto &[md, mode] : saved_modes) md->mode = mode;
 +      set_error("BKE_mesh_new_from_object failed");
