@@ -349,7 +349,7 @@ fn rs08_modifiers_constraints_cameras_lights_world() {
             modifier::handle_add,
             json!({"object": "CamForMod", "type": "BEVEL"}),
         ),
-        ErrorCode::ValidationError,
+        ErrorCode::InvalidState,
     );
     let no_slot = expect_err(
         h.call(

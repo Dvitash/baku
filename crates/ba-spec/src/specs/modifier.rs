@@ -55,7 +55,7 @@ pub fn specs() -> Vec<CommandSpec> {
                     },
                     "name": {
                         "type": "string",
-                        "description": "Modifier name; defaults to a humanized form of the type (e.g. 'Subsurf'). Must be unique on the object."
+                        "description": "Modifier name; defaults to a humanized form of the type (e.g. 'Subsurf'), made unique with a .001-style suffix if that name is taken. An explicit name must be unique on the object: a duplicate is rejected with INVALID_STATE (use modifier.set to update the existing modifier)."
                     },
                     "props": modifier_props_schema(
                         "Modifier RNA properties keyed by Blender identifier, e.g. {\"levels\": 2} for SUBSURF or {\"width\": 0.02, \"segments\": 3} for BEVEL. Lists are coerced to vectors, enums are validated against the live RNA enum, object references accept an object name or null."

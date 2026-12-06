@@ -1422,7 +1422,7 @@ Add an object constraint and optionally point it at a target.
 | --- | --- | --- | --- |
 | `influence` | number (min 0, max 1) | no | Blend factor between the unconstrained result (0) and the full constraint (1). |
 | `mute` | boolean | no | Temporarily disable the constraint without removing it. |
-| `name` | string (len >= 1) | no | Optional constraint name; defaults to Blender's generated name. Must be unique on the object. |
+| `name` | string (len >= 1) | no | Optional constraint name; defaults to Blender's generated type name, made unique with a .001-style suffix. An explicit name must be unique on the object: a duplicate is rejected with INVALID_STATE (use constraint.set to update the existing constraint). |
 | `object` | string (len >= 1) | yes | Object that receives the constraint. |
 | `props` | object | no | Arbitrary constraint RNA properties keyed by name, e.g. {track_axis: 'TRACK_NEGATIVE_Z', up_axis: 'UP_Y'} for TRACK_TO or {use_min_x: true, min_x: 1.5} for LIMIT_LOCATION. Object-valued properties accept an object name or {object: name}. |
 | `subtarget` | string | no | Target bone or sub-data name (armatures, curves). Empty string clears it. |
@@ -2873,7 +2873,7 @@ Add a modifier to an object and configure its RNA properties.
 
 | Parameter | Type | Required | Description |
 | --- | --- | --- | --- |
-| `name` | string | no | Modifier name; defaults to a humanized form of the type (e.g. 'Subsurf'). Must be unique on the object. |
+| `name` | string | no | Modifier name; defaults to a humanized form of the type (e.g. 'Subsurf'), made unique with a .001-style suffix if that name is taken. An explicit name must be unique on the object: a duplicate is rejected with INVALID_STATE (use modifier.set to update the existing modifier). |
 | `object` | string (len >= 1) | yes | Name of the target object. |
 | `props` | object | no | Modifier RNA properties keyed by Blender identifier, e.g. {"levels": 2} for SUBSURF or {"width": 0.02, "segments": 3} for BEVEL. Lists are coerced to vectors, enums are validated against the live RNA enum, object references accept an object name or null. |
 | `show_render` | boolean | no | Evaluate the modifier when rendering (default true).; default: true |

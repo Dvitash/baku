@@ -1041,26 +1041,39 @@ pub fn handle_add(ctx: &mut CommandContext<'_>, params: &Value) -> Result<Value,
         .with_details(json!({"modifier_type": type_id, "available": types})));
     }
 
-    let requested_name = params
+    let before = shim::modifier_names(eng, object)?;
+    let explicit_name = params
         .get("name")
         .and_then(Value::as_str)
-        .filter(|s| !s.is_empty())
+        .filter(|s| !s.is_empty());
+    if let Some(name) = explicit_name
+        && before.iter().any(|m| m == name)
+    {
+        return Err(CommandError::new(
+            ErrorCode::InvalidState,
+            format!("Modifier '{name}' already exists on object '{object}'"),
+        )
+        .with_hint("Pick another name or use modifier.set to update the existing modifier.")
+        .with_details(json!({"object": object, "modifier": name, "available": &before})));
+    }
+    let requested_name = explicit_name
         .map(str::to_string)
         .unwrap_or_else(|| humanize(type_id));
-    let before = shim::modifier_names(eng, object)?;
 
     let created = shim::modifier_add(eng, object, type_id, &requested_name)?;
     let mod_name = match created {
         Some(name) => name,
         None => {
             return Err(CommandError::new(
-                ErrorCode::ValidationError,
+                ErrorCode::InvalidState,
                 format!(
-                    "Could not add modifier type '{type_id}' to {} object '{object}'",
+                    "Cannot add modifier type '{type_id}' to {} object '{object}'",
                     obj.ty.to_lowercase()
                 ),
             )
-            .with_hint("Modifiers only apply to geometry objects (mesh, curve, lattice, ...), not cameras/lights/empties.")
+            .with_hint(
+                "The object type or its existing stack does not accept this modifier. Modifiers need a geometry object: MESH, CURVE, SURFACE, FONT, LATTICE, POINTCLOUD, VOLUME, CURVES or GREASEPENCIL; Empties accept only NODES (Geometry Nodes), while cameras, lights and armatures accept none. CLOTH, COLLISION, DYNAMIC_PAINT, FLUID and SOFTBODY allow only one per object.",
+            )
             .with_details(json!({"object": object, "object_type": obj.ty, "modifier_type": type_id})));
         }
     };

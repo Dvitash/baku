@@ -133,7 +133,7 @@ pub fn specs() -> Vec<CommandSpec> {
                         "minLength": 1,
                         "description": "Constraint type identifier such as TRACK_TO, DAMPED_TRACK, COPY_LOCATION, COPY_ROTATION, COPY_SCALE, COPY_TRANSFORMS, STRETCH_TO, LIMIT_LOCATION, LIMIT_ROTATION, CHILD_OF, FOLLOW_PATH, SHRINKWRAP, FLOOR or PIVOT."
                     },
-                    "name": {"type": "string", "minLength": 1, "description": "Optional constraint name; defaults to Blender's generated name. Must be unique on the object."}
+                    "name": {"type": "string", "minLength": 1, "description": "Optional constraint name; defaults to Blender's generated type name, made unique with a .001-style suffix. An explicit name must be unique on the object: a duplicate is rejected with INVALID_STATE (use constraint.set to update the existing constraint)."}
                 }),
                 &["object", "type"]
             ),
