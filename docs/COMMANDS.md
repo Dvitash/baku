@@ -125,6 +125,22 @@ Every command is reachable over the Unix-socket JSON-RPC protocol, the `ba` CLI,
 - [`world`](#category-world) - 1 command
   - [`world.configure`](#cmd-world.configure)
 
+<a id="job-options"></a>
+## Job options
+
+Every command except `job.*` also accepts these keys in its params. With `background` (or `async`, or `job.background`) true the daemon queues the command and answers `{job_id, state}` at once; follow up with `job.wait`, `job.status` or `job.cancel`. The keys are removed before the command runs.
+
+| Parameter | Type | Description |
+| --- | --- | --- |
+| `async` | boolean | Alias of background.; default: false |
+| `background` | boolean | Run this command as a background job: the call returns {job_id, state} at once; then use job.wait, job.status or job.cancel.; default: false |
+| `job` | object | Job options as one object; its fields take precedence over the top-level keys. |
+| `job.background` | boolean | Same as background. |
+| `job.name` | string | Same as job_name. |
+| `job.priority` | enum("critical" | "urgent" | "now" | "high" | "interactive" | "normal" | "default" | "low" | "batch" | "background" | "idle") | integer | null | Same as priority. |
+| `job_name` | string | Background job name shown by job.list and job.status (same as job.name). Ignored without background. |
+| `priority` | enum("critical" | "urgent" | "now" | "high" | "interactive" | "normal" | "default" | "low" | "batch" | "background" | "idle") | integer | null | Background job priority: a label or an integer (clamped to -100..100), higher runs first (critical 20, high 10, normal 5, low 0; null or absent = normal). Ignored without background. |
+
 <a id="category-addon"></a>
 ## addon (4 commands)
 
@@ -150,6 +166,8 @@ Disable an enabled add-on or extension by module id.
 | --- | --- | --- | --- |
 | `module` | string (len >= 1) | yes | Legacy add-on module name or extension package id, as reported by addon.list. |
 | `save_userpref` | boolean | no | Persist the disabled state to the user preferences file.; default: false |
+
+Also accepts the [job options](#job-options) to run as a background job.
 
 #### Result
 
@@ -194,6 +212,8 @@ Enable an installed add-on or extension by module id.
 | --- | --- | --- | --- |
 | `module` | string (len >= 1) | yes | Legacy add-on module name or extension package id, as reported by addon.list. |
 | `save_userpref` | boolean | no | Persist the enabled state to the user preferences file.; default: false |
+
+Also accepts the [job options](#job-options) to run as a background job.
 
 #### Result
 
@@ -252,6 +272,8 @@ Install an add-on/extension from a file, or an extension package from a reposito
 | `path` | string (len >= 1) | no | Local .py add-on file or .zip extension bundle to install. |
 | `repo` | string | no | Extension repository id; defaults to the user repository. Ignored for path installs. |
 
+Also accepts the [job options](#job-options) to run as a background job.
+
 #### Result
 
 | Field | Type | Description |
@@ -307,6 +329,8 @@ List installed Blender add-ons and extensions with enabled state and source.
 | Parameter | Type | Required | Description |
 | --- | --- | --- | --- |
 | `enabled_only` | boolean | no | Return only add-ons that are currently enabled.; default: false |
+
+Also accepts the [job options](#job-options) to run as a background job.
 
 #### Result
 
@@ -377,6 +401,8 @@ Add, list or clear F-curve modifiers on an object's animated channels.
 | `object` | string (len >= 1) | yes | Object whose F-curves are modified. |
 | `props` | object | no | F-curve modifier RNA properties to set, for example {'frame_step': 2, 'frame_offset': 1} for STEPPED or {'strength': 0.4, 'scale': 12.0, 'phase': 3.0} for NOISE. |
 | `type` | enum("STEPPED" | "NOISE" | "CYCLES" | "LIMITS" | "GENERATOR") | no | Modifier type; required for action='add'. |
+
+Also accepts the [job options](#job-options) to run as a background job.
 
 #### Result
 
@@ -453,6 +479,8 @@ Insert keyframes on one or many objects, with layered actions, per-key interpola
 #### Parameters
 
 No parameters.
+
+Also accepts the [job options](#job-options) to run as a background job.
 
 #### Result
 
@@ -625,6 +653,8 @@ Evaluate the scene at a frame and return world pose, bounds and custom propertie
 | `keep_frame` | boolean | no | Leave the scene on 'frame' instead of restoring the previous frame.; default: false |
 | `objects` | array<string (len >= 1)> | no | Object names to evaluate; omit for every object in the scene. |
 
+Also accepts the [job options](#job-options) to run as a background job.
+
 #### Result
 
 | Field | Type | Description |
@@ -690,6 +720,8 @@ Export scene objects to glTF/GLB, USD, Alembic, OBJ, STL, FBX or a .blend copy.
 | `path` | string (len >= 1) | yes | Destination file path; parent directories must exist. |
 | `selected_only` | boolean | no | Export the current object selection instead of all objects.; default: false |
 
+Also accepts the [job options](#job-options) to run as a background job.
+
 #### Result
 
 | Field | Type | Description |
@@ -750,6 +782,8 @@ Import glTF/GLB, USD, Alembic, OBJ, STL, FBX or .blend data into the current sce
 | `objects` | array<string (len >= 1)> | no | .blend only: object names to append/link. Omit for every object in the source file. |
 | `path` | string (len >= 1) | yes | Absolute or session-relative path to the asset file. |
 | `scale` | number (min 0.000001, max 1000000) | no | Uniform scale applied to imported roots (1.0 = source units in meters).; default: 1.0 |
+
+Also accepts the [job options](#job-options) to run as a background job.
 
 #### Result
 
@@ -812,6 +846,8 @@ Free baked simulation caches for objects, or for the whole scene.
 | `all` | boolean | no | Free every bakeable cache in the scene, ignoring objects and kind.; default: false |
 | `kind` | enum("AUTO" | "POINT_CACHE" | "RIGIDBODY" | "CLOTH" | "FLUID" | "PARTICLE" | "GEONODES") | no | Simulation family to bake. AUTO discovers every supported simulation on the matching objects (rigid body world, cloth, fluid, particle systems, geometry-nodes simulation zones, generic point caches). POINT_CACHE targets any object with a bakeable Blender point cache. RIGIDBODY bakes the scene rigid-body world. CLOTH and PARTICLE target per-object simulations. FLUID bakes fluid domains (flow and effector objects bake through their domain); with no domain to bake it fails with INVALID_STATE. GEONODES bakes simulation zones in geometry-nodes modifiers.; default: "AUTO" |
 | `objects` | array<string (len >= 1)> | no | Object names whose caches are freed. Omit to match every object. |
+
+Also accepts the [job options](#job-options) to run as a background job.
 
 #### Result
 
@@ -876,6 +912,8 @@ Bake physics or geometry-nodes simulations for a frame range into the point cach
 | `objects` | array<string (len >= 1)> | no | Object names to bake. Omit or pass an empty array to bake every simulation-bearing object in the scene. |
 | `overwrite` | boolean | no | Clear an existing cache for the same object/kind before baking.; default: true |
 | `step` | integer (min 1, max 1000) | no | Cache sampling step in frames.; default: 1 |
+
+Also accepts the [job options](#job-options) to run as a background job.
 
 #### Result
 
@@ -980,6 +1018,8 @@ Create or update a camera object and its lens, clipping, shift and depth-of-fiel
 | `shift_y` | number | no | Vertical lens shift in sensor units. |
 | `type` | enum("PERSP" | "ORTHO") | no | Camera projection type (default PERSP). |
 
+Also accepts the [job options](#job-options) to run as a background job.
+
 #### Result
 
 | Field | Type | Description |
@@ -1068,6 +1108,8 @@ Compute (and optionally apply) a camera distance or focal length that frames a s
 | `mode` | enum("distance" | "lens") | no | distance moves the camera (perspective only); lens changes the focal length, or ortho_scale for orthographic cameras.; default: "distance" |
 | `objects` | array<string (len >= 1)> | yes | Objects to frame (their world bounding boxes together). |
 
+Also accepts the [job options](#job-options) to run as a background job.
+
 #### Result
 
 | Field | Type | Description |
@@ -1151,6 +1193,8 @@ Report where objects land in a camera's frame: screen bounds, cropping, coverage
 | `objects` | array<string (len >= 1)> | no | Objects to project. Defaults to every renderable geometry object of the view layer. |
 | `per_frame` | boolean | no | With a range, also return one row per object per frame.; default: false |
 
+Also accepts the [job options](#job-options) to run as a background job.
+
 #### Result
 
 | Field | Type | Description |
@@ -1231,6 +1275,8 @@ List the renderable objects inside a camera's frame, largest frame coverage firs
 | `frame` | integer | no | Evaluate at this frame (default: the current frame). |
 | `limit` | integer (min 0) | no | Return at most this many rows (visible_count still counts all). |
 | `min_coverage` | number (min 0, max 1) | no | Only list objects covering at least this share of the frame.; default: 0.0 |
+
+Also accepts the [job options](#job-options) to run as a background job.
 
 #### Result
 
@@ -1319,6 +1365,8 @@ Apply a declarative compositor node graph (replace or patch) to the scene.
 | `nodes[].props` | object | no | Node RNA properties to set by name, for example {'mute': true}. Node settings that Blender 5.x exposes as sockets (such as a Glare node's Type and Quality) belong in 'inputs'. |
 | `nodes[].type` | string (len >= 1) | yes | Blender compositor node idname, for example 'CompositorNodeRLayers', 'CompositorNodeGlare', 'NodeGroupOutput' (the 5.x composite output) or 'CompositorNodeViewer'. |
 | `target` | string (len >= 1) | no | Compositor node-group name (defaults to the active scene compositor group). |
+
+Also accepts the [job options](#job-options) to run as a background job.
 
 #### Result
 
@@ -1489,6 +1537,8 @@ Enable or disable the scene compositor and ensure its node tree exists.
 | `use_nodes` | boolean | no | Legacy alias for create. |
 | `use_transparent_film` | boolean | no | Alias for film_transparent. |
 
+Also accepts the [job options](#job-options) to run as a background job.
+
 #### Result
 
 | Field | Type | Description |
@@ -1542,6 +1592,8 @@ Return the effective daemon configuration and the built-in defaults.
 #### Parameters
 
 No parameters.
+
+Also accepts the [job options](#job-options) to run as a background job.
 
 #### Result
 
@@ -1619,6 +1671,8 @@ Reset selected configuration keys (or all keys) to built-in defaults.
 | `delete_file` | boolean | no | Delete the user config file instead of rewriting it.; default: false |
 | `keys` | array<enum("gpu" | "default_engine" | "cycles_device" | "pool_size" | "max_workers" | "prewarm_shaders" | "cache_dir" | "default_timeout_ms" | "python_timeout_ms" | "idle_shutdown_secs" | "log_level" | "preview_mode" | "inline_thumbnail_max_dim" | "gl_shader_cache_size" | "python_health" | "gpu_slots" | "gpu_min_free_mib" | "gpu_slot_prefix" | "gpu_slots_for_cpu_renders")> (items >= 1) | no | Config keys to reset. Omit to reset every key. |
 | `persist` | boolean | no | Persist reset to the config file. Defaults to true, or false when delete_file is true. |
+
+Also accepts the [job options](#job-options) to run as a background job.
 
 #### Result
 
@@ -1729,6 +1783,8 @@ Update one or more configuration values and persist them for future daemons.
 | `values.python_health` | boolean | no | Add the health summary (invalid drivers, dependency cycles, missing images, objects without materials, zero scale, datablock counts and a diff against the previous run) to python.exec / python.run_file results. Their health param overrides it per call. Env BLENDER_AGENT_PYTHON_HEALTH.; default: true |
 | `values.python_timeout_ms` | integer (min 1, max 86400000) | no | Timeout for python.exec / python.run_file in milliseconds. There is no 60 s cap; raise it for long simulations. |
 
+Also accepts the [job options](#job-options) to run as a background job.
+
 #### Result
 
 | Field | Type | Description |
@@ -1811,6 +1867,8 @@ Add an object constraint and optionally point it at a target.
 | `target` | null | string | no | Target object name. Pass null or an empty string to clear the target. |
 | `type` | string (len >= 1) | yes | Constraint type identifier such as TRACK_TO, DAMPED_TRACK, COPY_LOCATION, COPY_ROTATION, COPY_SCALE, COPY_TRANSFORMS, STRETCH_TO, LIMIT_LOCATION, LIMIT_ROTATION, CHILD_OF, FOLLOW_PATH, SHRINKWRAP, FLOOR or PIVOT. |
 
+Also accepts the [job options](#job-options) to run as a background job.
+
 #### Result
 
 | Field | Type | Description |
@@ -1870,6 +1928,8 @@ Remove a named constraint from an object's constraint stack.
 | `name` | string (len >= 1) | yes | Name of the constraint to remove. |
 | `object` | string (len >= 1) | yes | Object that owns the constraint. |
 
+Also accepts the [job options](#job-options) to run as a background job.
+
 #### Result
 
 | Field | Type | Description |
@@ -1917,6 +1977,8 @@ Update an existing constraint's target, influence, mute or type-specific propert
 | `props` | object | no | Arbitrary constraint RNA properties keyed by name, e.g. {track_axis: 'TRACK_NEGATIVE_Z', up_axis: 'UP_Y'} for TRACK_TO or {use_min_x: true, min_x: 1.5} for LIMIT_LOCATION. Object-valued properties accept an object name or {object: name}. |
 | `subtarget` | string | no | Target bone or sub-data name (armatures, curves). Empty string clears it. |
 | `target` | null | string | no | Target object name. Pass null or an empty string to clear the target. |
+
+Also accepts the [job options](#job-options) to run as a background job.
 
 #### Result
 
@@ -1979,6 +2041,8 @@ Invoke a Blender operator with a pre-flight poll check and optional context over
 | `context_override.mode` | string | no | Context mode string, for example 'EDIT' or 'OBJECT'. |
 | `context_override.selected_objects` | array<string> | no | Object names to place in selected_objects. |
 | `op` | string (len >= 3) | yes | Operator path such as 'mesh.primitive_cube_add'. |
+
+Also accepts the [job options](#job-options) to run as a background job.
 
 #### Result
 
@@ -2053,6 +2117,8 @@ Read any Blender RNA value through a safe dot/bracket path.
 | --- | --- | --- | --- |
 | `path` | string (len >= 1) | yes | RNA path. Segments are attributes separated by dots; collections use ['Name'] or [index]. Root: 'scene.' = bpy.context.scene, 'data.' = bpy.data, no prefix = bpy.data, then the active scene if that fails. |
 
+Also accepts the [job options](#job-options) to run as a background job.
+
 #### Result
 
 | Field | Type | Description |
@@ -2115,6 +2181,8 @@ Set any writable Blender RNA property by path, with validation.
 | --- | --- | --- | --- |
 | `path` | string (len >= 1) | yes | Writable RNA path (attribute, collection index, or custom-property key). |
 | `value` | any | yes | New value: scalar, string, boolean, null, vector/array, or an existing datablock name. |
+
+Also accepts the [job options](#job-options) to run as a background job.
 
 #### Result
 
@@ -2221,6 +2289,8 @@ Create or update a Geometry Nodes modifier and its node tree.
 | `object` | string (len >= 1) | yes | Object that receives the geometry-nodes modifier. |
 | `show_render` | boolean | no | Evaluate the modifier when rendering (default true).; default: true |
 | `show_viewport` | boolean | no | Evaluate the modifier in the viewport/depsgraph (default true).; default: true |
+
+Also accepts the [job options](#job-options) to run as a background job.
 
 #### Result
 
@@ -2348,6 +2418,8 @@ Inspect a Geometry Nodes modifier, its interface, nodes, links and evaluated geo
 | `evaluate` | boolean | no | Evaluate the depsgraph and include evaluated geometry stats (default true). |
 | `modifier` | string (len >= 1) | no | NODES modifier name. Defaults to the first NODES modifier on the object. |
 | `object` | string (len >= 1) | yes | Object whose geometry-nodes modifier should be inspected. |
+
+Also accepts the [job options](#job-options) to run as a background job.
 
 #### Result
 
@@ -2725,6 +2797,8 @@ Create or update a light object with type-specific shape, size, energy and spot/
 | `spot_size_degrees` | number (max 180) | no | SPOT cone angle in degrees. |
 | `use_shadow` | boolean | no | Enable shadow casting for this light. |
 
+Also accepts the [job options](#job-options) to run as a background job.
+
 #### Result
 
 | Field | Type | Description |
@@ -2825,6 +2899,8 @@ Add a timeline marker at a frame, optionally bound to a camera.
 | `frame` | integer (min -1048574, max 1048574) | no | Marker frame (defaults to scene.frame_current). |
 | `name` | string (len <= 63) | yes | Marker name. |
 
+Also accepts the [job options](#job-options) to run as a background job.
+
 #### Result
 
 | Field | Type | Description |
@@ -2881,6 +2957,8 @@ Bind an object to a timeline marker as its camera, or unbind it.
 | `index` | integer (min 0) | no | Its index from marker.list; needed only when several markers share the name. |
 | `name` | string | yes | Name of the marker to bind. |
 
+Also accepts the [job options](#job-options) to run as a background job.
+
 #### Result
 
 | Field | Type | Description |
@@ -2932,6 +3010,8 @@ List the scene's timeline markers with their frames and bound cameras.
 
 No parameters.
 
+Also accepts the [job options](#job-options) to run as a background job.
+
 #### Result
 
 | Field | Type | Description |
@@ -2975,6 +3055,8 @@ Move a timeline marker to a frame or by an offset.
 | `index` | integer (min 0) | no | Its index from marker.list; needed only when several markers share the name. |
 | `name` | string | yes | Name of the marker to move. |
 | `offset` | integer | no | Frames to shift the marker by (negative moves it earlier). |
+
+Also accepts the [job options](#job-options) to run as a background job.
 
 #### Result
 
@@ -3030,6 +3112,8 @@ Remove a timeline marker.
 | `index` | integer (min 0) | no | Its index from marker.list; needed only when several markers share the name. |
 | `name` | string | yes | Name of the marker to remove. |
 
+Also accepts the [job options](#job-options) to run as a background job.
+
 #### Result
 
 | Field | Type | Description |
@@ -3073,6 +3157,8 @@ List the shots camera-bound markers define: marker, frame range and camera of ea
 | --- | --- | --- | --- |
 | `frame_end` | integer | no | Range end (defaults to scene.frame_end). |
 | `frame_start` | integer | no | Range start (defaults to scene.frame_start). |
+
+Also accepts the [job options](#job-options) to run as a background job.
 
 #### Result
 
@@ -3139,6 +3225,8 @@ Assign a material to an object's material slot, optionally on specific faces onl
 | `material` | string (len >= 1) | yes | Existing material name. |
 | `object` | string (len >= 1) | yes | Object receiving the material. |
 | `slot_index` | integer (min 0, max 127) | no | Material slot to fill, starting at 0 (default 0); slots are appended when needed. |
+
+Also accepts the [job options](#job-options) to run as a background job.
 
 #### Result
 
@@ -3213,6 +3301,8 @@ Create or update an idempotent Principled BSDF material from shader shorthand.
 | `subsurface_scale` | number (min 0) | no | Subsurface radius scale in metres. |
 | `subsurface_weight` | number (min 0, max 1) | no | Subsurface scattering weight. |
 | `voronoi_scale` | number | no | Voronoi cellular bump scale in cycles per metre; takes precedence over the noise bump. |
+
+Also accepts the [job options](#job-options) to run as a background job.
 
 #### Result
 
@@ -3306,6 +3396,8 @@ List every material with user counts, node counts and the slots that reference i
 
 No parameters.
 
+Also accepts the [job options](#job-options) to run as a background job.
+
 #### Result
 
 | Field | Type | Description |
@@ -3351,6 +3443,8 @@ Run an ordered pipeline of headless-safe bmesh operations on a mesh object.
 | --- | --- | --- | --- |
 | `object` | string (len >= 1) | yes | Mesh object to edit. |
 | `ops` | array<object> (items >= 1, items <= 128) | yes | Ordered bmesh operations applied sequentially to the object's mesh. Each entry uses either an 'op' or 'type' discriminator naming exactly one operation, plus that operation's parameters. Later operations see the geometry produced by earlier ones. The whole pipeline is transactional: if any operation fails, the mesh is left untouched. |
+
+Also accepts the [job options](#job-options) to run as a background job.
 
 #### Result
 
@@ -3472,6 +3566,8 @@ Create a mesh object, or replace an existing mesh's geometry, from explicit vert
 | `uv_name` | string (len >= 1) | no | UV layer name (default 'UVMap'). |
 | `uvs` | array<array<number> (items >= 2, items <= 2)> | no | UV coordinates as [u, v] pairs: either one pair per vertex or one pair per mesh loop. The length must match the vertex count or the total loop count exactly. |
 | `vertices` | array<array<number> (items >= 3, items <= 3)> (items >= 1) | yes | Vertex coordinates as [x, y, z] triplets. |
+
+Also accepts the [job options](#job-options) to run as a background job.
 
 #### Result
 
@@ -3650,6 +3746,8 @@ Add a modifier to an object and configure its RNA properties.
 | `texture.type` | enum("CLOUDS" | "VORONOI" | "MARBLE" | "STUCCI" | "WOOD") | no | Procedural texture family (default CLOUDS). |
 | `type` | string (len >= 1) | yes | Blender modifier type identifier, e.g. SUBSURF, DISPLACE, BEVEL, SOLIDIFY, MIRROR, ARRAY, NODES. |
 
+Also accepts the [job options](#job-options) to run as a background job.
+
 #### Result
 
 | Field | Type | Description |
@@ -3735,6 +3833,8 @@ Bake a modifier (and everything before it) into the mesh, headlessly.
 | `name` | string (len >= 1) | no | Modifier to apply; every enabled modifier before it is baked too. |
 | `object` | string (len >= 1) | yes | Name of the target object. |
 
+Also accepts the [job options](#job-options) to run as a background job.
+
 #### Result
 
 | Field | Type | Description |
@@ -3789,6 +3889,8 @@ Remove a modifier from an object's stack.
 | `name` | string (len >= 1) | yes | Modifier name to remove. |
 | `object` | string (len >= 1) | yes | Name of the target object. |
 
+Also accepts the [job options](#job-options) to run as a background job.
+
 #### Result
 
 | Field | Type | Description |
@@ -3835,6 +3937,8 @@ Update, toggle or reorder an existing modifier.
 | `props` | object | no | Modifier RNA properties to change, keyed by Blender identifier. Lists are coerced to vectors, enums are validated, object references accept an object name or null. |
 | `show_render` | boolean | no | Enable or disable the modifier at render time. |
 | `show_viewport` | boolean | no | Enable or disable the modifier in viewport/depsgraph evaluation. |
+
+Also accepts the [job options](#job-options) to run as a background job.
 
 #### Result
 
@@ -3924,6 +4028,8 @@ Declaratively build or patch a shader, world, group, compositor or geometry-node
 | `nodes[].type` | string (len >= 1) | no | Blender node bl_idname, e.g. ShaderNodeBsdfPrincipled or GeometryNodeSetPosition. Required when the node does not exist yet. |
 | `target` | string (len >= 1) | no | Datablock name: material name, world name, node-group name, compositor node-group name, or object name for geometry_nodes. Optional for 'world' (defaults to the active scene world) and 'compositor' (defaults to the scene's compositing node group). |
 | `target_type` | enum("material" | "world" | "node_group" | "compositor" | "geometry_nodes") | yes | Which node tree to address: 'material' (a material's shader tree), 'world' (a world's environment tree), 'node_group' (a reusable node group), 'compositor' (the scene compositing tree) or 'geometry_nodes' (the node group used by a NODES modifier on 'target'). |
+
+Also accepts the [job options](#job-options) to run as a background job.
 
 #### Result
 
@@ -4091,6 +4197,8 @@ Dump nodes, sockets, properties, interface sockets and links of a node tree.
 | `target` | string (len >= 1) | no | Datablock name: material name, world name, node-group name, compositor node-group name, or object name for geometry_nodes. Optional for 'world' (defaults to the active scene world) and 'compositor' (defaults to the scene's compositing node group). |
 | `target_type` | enum("material" | "world" | "node_group" | "compositor" | "geometry_nodes") | yes | Which node tree to address: 'material' (a material's shader tree), 'world' (a world's environment tree), 'node_group' (a reusable node group), 'compositor' (the scene compositing tree) or 'geometry_nodes' (the node group used by a NODES modifier on 'target'). |
 
+Also accepts the [job options](#job-options) to run as a background job.
+
 #### Result
 
 | Field | Type | Description |
@@ -4228,6 +4336,8 @@ Create a primitive, empty, camera, light, curve, text or explicit mesh object.
 | `scale` | array<number> (items >= 3, items <= 3) | no | Local per-axis scale multipliers (default [1, 1, 1]). |
 | `smooth` | boolean | no | Apply smooth shading to every mesh polygon (default false = flat). |
 | `type` | enum("cube" | "ico_sphere" | "uv_sphere" | "cylinder" | "cone" | "torus" | "plane" | "grid" | "monkey" | "empty" | "camera" | "light" | "curve" | "text" | "mesh") | yes | Primitive/object kind to create. 'mesh' reads explicit geometry from params.vertices/edges/faces. |
+
+Also accepts the [job options](#job-options) to run as a background job.
 
 #### Result
 
@@ -4398,6 +4508,8 @@ Delete one or more objects, optionally purging orphaned datablocks.
 | `names` | array<string (len >= 1)> (items >= 1) | no | List of object names to delete (alternative to 'name'). |
 | `purge_orphans` | boolean | no | After deletion, purge every datablock with zero users (default false). |
 
+Also accepts the [job options](#job-options) to run as a background job.
+
 #### Result
 
 | Field | Type | Description |
@@ -4454,6 +4566,8 @@ Move an object straight down until its lowest point rests on the surface below i
 | `name` | string (len >= 1) | yes | Object to drop. |
 | `objects` | array<string (len >= 1)> | no | Only these objects are hit-tested. Defaults to every renderable object of the view layer. |
 | `offset` | number | no | Gap to leave above the surface (negative sinks the object in).; default: 0.0 |
+
+Also accepts the [job options](#job-options) to run as a background job.
 
 #### Result
 
@@ -4522,6 +4636,8 @@ Duplicate an object as an independent deep copy or a linked duplicate.
 | `new_name` | string (len >= 1) | no | Name for the copy; must not exist. Omit for Blender's auto-suffix. |
 | `offset` | array<number> (items >= 3, items <= 3) | no | Offset in metres added to the copy's location after 'location'. |
 
+Also accepts the [job options](#job-options) to run as a background job.
+
 #### Result
 
 | Field | Type | Description |
@@ -4584,6 +4700,8 @@ Merge mesh objects into a target mesh, remapping materials and UVs.
 | `remove_sources` | boolean | no | Delete source objects after joining (default true). |
 | `sources` | array<string (len >= 1)> (items >= 1) | yes | Mesh objects to merge into the target. |
 | `target` | string (len >= 1) | yes | Mesh object to join into. |
+
+Also accepts the [job options](#job-options) to run as a background job.
 
 #### Result
 
@@ -4652,6 +4770,8 @@ Rename, reparent, relocate between collections, hide, shade and set custom prope
 | `new_name` | string (len >= 1) | no | New unique object name (Blender updates references). |
 | `parent` | null | string | no | Parent object name, or null to unparent. |
 | `smooth` | boolean | no | Smooth (true) or flat (false) shade every polygon; mesh objects only. |
+
+Also accepts the [job options](#job-options) to run as a background job.
 
 #### Result
 
@@ -4752,6 +4872,8 @@ Set, offset, look at or bake an object's location, rotation and scale.
 | `scale` | array<number> (items >= 3, items <= 3) | no | Absolute per-axis scale, or a multiplier when delta=true. |
 | `track_axis` | enum("-Z" | "Z" | "-Y" | "Y" | "-X" | "X") | no | Local axis pointed at look_at (default '-Z', the camera forward axis). |
 | `up_axis` | enum("Y" | "Z" | "X") | no | Up-axis constraint for look_at (default 'Y'). |
+
+Also accepts the [job options](#job-options) to run as a background job.
 
 #### Result
 
@@ -4856,6 +4978,8 @@ Compile and cache GPU shaders in this daemon and its warm workers before renderi
 | `width` | integer (min 16, max 1024) | no | Prewarm width in pixels. |
 | `workers` | integer (min 1, max 64) | no | Grow the pool to at least this many workers before warming (clamped by max_workers and the VRAM guard). Default: warm the workers that exist. |
 
+Also accepts the [job options](#job-options) to run as a background job.
+
 #### Result
 
 Command-specific JSON object; see the examples.
@@ -4899,6 +5023,8 @@ Start or stop this session's warm worker daemons (exactly size of them).
 | Parameter | Type | Required | Description |
 | --- | --- | --- | --- |
 | `size` | integer (min 0, max 64) | yes | Exact number of warm workers to run (0 stops them all); clamped to config max_workers. |
+
+Also accepts the [job options](#job-options) to run as a background job.
 
 #### Result
 
@@ -4983,6 +5109,8 @@ Report this session's warm worker daemons and this daemon's GPU, shader-cache an
 
 No parameters.
 
+Also accepts the [job options](#job-options) to run as a background job.
+
 #### Result
 
 | Field | Type | Description |
@@ -5050,6 +5178,8 @@ Execute a Python snippet inside Blender's embedded interpreter (trusted escape h
 | `health` | boolean | no | Add the health block to the result. Defaults to config.python_health (true). Pass false for cheap repeated probes. |
 | `params` | object | no | Optional dict exposed to the script as 'params'. |
 | `timeout_ms` | integer (min 1, max 86400000) | no | Wall-clock execution budget in milliseconds. Defaults to config.python_timeout_ms (300000); there is no 60 s cap, so long simulations or batch scripts may use minutes or hours. On expiry the script is interrupted, the call returns TIMEOUT with captured output, and the daemon stays alive.; default: 300000 |
+
+Also accepts the [job options](#job-options) to run as a background job.
 
 #### Result
 
@@ -5130,6 +5260,8 @@ Run a Python file inside Blender's embedded interpreter (trusted escape hatch).
 | `params` | object | no | Optional dict exposed to the script as 'params'. |
 | `path` | string (len >= 1) | yes | Path to the .py file to execute. |
 | `timeout_ms` | integer (min 1, max 86400000) | no | Wall-clock execution budget in milliseconds. Defaults to config.python_timeout_ms (300000); there is no 60 s cap, so long simulations or batch scripts may use minutes or hours. On expiry the script is interrupted, the call returns TIMEOUT with captured output, and the daemon stays alive.; default: 300000 |
+
+Also accepts the [job options](#job-options) to run as a background job.
 
 #### Result
 
@@ -5220,6 +5352,8 @@ Configure render engine, resolution, samples, frame range, color management and 
 | `use_shadows` | boolean | no | Enable EEVEE shadows (ignored by Cycles/Workbench). Changing it can trigger an EEVEE shader recompile. |
 | `view_transform` | enum("AgX" | "Standard" | "Filmic") | no | Color-management view transform. |
 | `width` | integer (min 4, max 65536) | no | Render width in pixels. |
+
+Also accepts the [job options](#job-options) to run as a background job.
 
 #### Result
 
@@ -5333,6 +5467,8 @@ Render a grid contact sheet of sampled frames with pixel-font frame or custom la
 | `tile_width` | integer (min 16, max 2048) | no | Per-frame tile width in pixels.; default: 320 |
 | `title` | string (len <= 200) | no | Optional title drawn centred in a dark header strip across the top of the sheet (adds 11 x label_scale pixels of height). |
 | `warmup` | boolean | no | Render the first frame once as a throwaway before the tiles, so shader compilation on a cold daemon is reported in warmup_render_ms instead of inflating frame_times_ms / frame_ms.; default: false |
+
+Also accepts the [job options](#job-options) to run as a background job.
 
 #### Result
 
@@ -5520,6 +5656,8 @@ Render one frame with the scene's render settings, or per-call overrides.
 | `samples` | integer (min 1, max 16777216) | no | Optional render-samples override. |
 | `width` | integer (min 4, max 65536) | no | Optional width override in pixels. |
 
+Also accepts the [job options](#job-options) to run as a background job.
+
 #### Result
 
 | Field | Type | Description |
@@ -5616,6 +5754,8 @@ Render a fast preview still using workbench, eevee_fast or eevee_full, with pixe
 | `preview_mode` | enum("workbench" | "eevee_fast" | "eevee_full") | no | Render strategy. workbench = Blender Workbench solid/studio shading (~20 ms at 320x180; this and the timings below were measured on one 122-object example scene); no materials, lights, shadows or raytracing, and samples are ignored. Best for silhouette, framing and layout checks. eevee_fast = EEVEE with scene simplify on and simplify_subdiv=0 (~280 ms, 3.6x faster than full); materials and lighting intact; does not toggle shadows/raytracing, so no shader recompile. The default for agent observe-act loops. eevee_full = production fidelity with simplify disabled and full subdivision (~1 s+); use for final look checks.; default: "eevee_fast" |
 | `samples` | integer (min 1, max 16777216) | no | Render samples; ignored by workbench.; default: 4 |
 | `width` | integer (min 4, max 65536) | no | Preview width in pixels.; default: 320 |
+
+Also accepts the [job options](#job-options) to run as a background job.
 
 #### Result
 
@@ -5735,6 +5875,8 @@ Render a frame range to frame_####.png files, optionally chunked across warm wor
 | `width` | integer (min 4, max 65536) | no | Optional render width override in pixels. |
 | `workers` | integer (min 1, max 64) | no | Pool workers to split the frames across (default: the current pool size, or 1 without a pool; 1 renders in this session daemon). |
 
+Also accepts the [job options](#job-options) to run as a background job.
+
 #### Result
 
 | Field | Type | Description |
@@ -5839,6 +5981,8 @@ Create or update typed custom-property controls on an object.
 | `controls[].subtype` | enum("NONE" | "FILE_PATH" | "DIR_PATH" | "FILE_NAME" | "BYTE_STRING" | "PASSWORD" | "PIXEL" | "PIXEL_DIAMETER" | "UNSIGNED" | "PERCENTAGE" | "FACTOR" | "MASS" | "ANGLE" | "TIME" | "TIME_ABSOLUTE" | "DISTANCE" | "DISTANCE_DIAMETER" | "DISTANCE_CAMERA" | "POWER" | "TEMPERATURE" | "WAVELENGTH" | "COLOR_TEMPERATURE" | "FREQUENCY" | "COLOR" | "TRANSLATION" | "DIRECTION" | "VELOCITY" | "ACCELERATION" | "MATRIX" | "EULER" | "QUATERNION" | "AXISANGLE" | "XYZ" | "XYZ_LENGTH" | "COLOR_GAMMA" | "COORDINATES" | "LAYER" | "LAYER_MEMBER") | no | UI subtype such as FACTOR, PERCENTAGE, ANGLE or DISTANCE. |
 | `create_empty_if_missing` | boolean | no | Create a plain-axes empty with this name when the object does not exist.; default: false |
 | `object` | string (len >= 1) | yes | Name of the object (empty, armature, mesh, ...) that holds the controls. |
+
+Also accepts the [job options](#job-options) to run as a background job.
 
 #### Result
 
@@ -5945,6 +6089,8 @@ Attach a guarded driver (simple expression enforced) to an object property.
 | `variables[].transform_type` | enum("LOC_X" | "LOC_Y" | "LOC_Z" | "ROT_X" | "ROT_Y" | "ROT_Z" | "ROT_W" | "SCALE_X" | "SCALE_Y" | "SCALE_Z" | "SCALE_AVG") | no | TRANSFORMS channel to read. Defaults to LOC_X. |
 | `variables[].type` | enum("SINGLE_PROP" | "TRANSFORMS" | "LOC_DIFF" | "ROTATION_DIFF") | no | Variable type. Defaults to SINGLE_PROP. |
 
+Also accepts the [job options](#job-options) to run as a background job.
+
 #### Result
 
 | Field | Type | Description |
@@ -6024,6 +6170,8 @@ Remove drivers from an object property, or every driver on the object.
 | `index` | integer (min -1) | no | Array index to undrive, or -1 (default) for all indices of data_path.; default: -1 |
 | `object` | string (len >= 1) | yes | Object whose drivers are removed. |
 
+Also accepts the [job options](#job-options) to run as a background job.
+
 #### Result
 
 | Field | Type | Description |
@@ -6084,6 +6232,8 @@ Return a compact, agent-friendly overview of the current scene and its objects.
 | `limit` | integer (min 0) | no | Maximum number of objects to return after filtering (0 returns none). |
 | `name_prefix` | string | no | Only include objects whose name starts with this prefix. |
 | `type_filter` | array<string> (items >= 1) | string | no | Only include objects of these Blender types (MESH, LIGHT, CAMERA, EMPTY, CURVE, ...). Case-insensitive; accepts one type or a list. |
+
+Also accepts the [job options](#job-options) to run as a background job.
 
 #### Result
 
@@ -6169,6 +6319,8 @@ Deep-inspect one object: world matrix, bounds, mesh stats, properties, drivers a
 | --- | --- | --- | --- |
 | `frame` | integer | no | Evaluate the object at this frame, then restore the scene frame. |
 | `name` | string (len >= 1) | yes | Object name (exact, case-sensitive). |
+
+Also accepts the [job options](#job-options) to run as a background job.
 
 #### Result
 
@@ -6267,6 +6419,8 @@ Find objects that overlap: world bounding boxes by default, actual mesh intersec
 | `limit` | integer (min 0) | no | Return at most this many pairs (overlap_count still counts all). |
 | `objects` | array<string (len >= 1)> | no | Objects to test. Defaults to every renderable geometry object of the view layer. |
 
+Also accepts the [job options](#job-options) to run as a background job.
+
 #### Result
 
 | Field | Type | Description |
@@ -6334,6 +6488,8 @@ Cast a ray against evaluated mesh surfaces and return the first hit: object, poi
 | `max_distance` | number | no | Ignore hits farther than this (default unlimited). |
 | `objects` | array<string (len >= 1)> | no | Only these objects are hit-tested. Defaults to every renderable object of the view layer. |
 | `origin` | array<number> (items >= 3, items <= 3) | yes | World-space ray origin. |
+
+Also accepts the [job options](#job-options) to run as a background job.
 
 #### Result
 
@@ -6406,6 +6562,8 @@ Run deterministic scene health checks and return structured errors and warnings.
 
 No parameters.
 
+Also accepts the [job options](#job-options) to run as a background job.
+
 #### Result
 
 | Field | Type | Description |
@@ -6453,6 +6611,8 @@ Describe one RNA struct, operator, node type, modifier or constraint in detail.
 | --- | --- | --- | --- |
 | `id` | string (len >= 1) | yes | RNA struct identifier, operator id ('mesh.primitive_cube_add'), node class name ('ShaderNodeBsdfPrincipled') or modifier/constraint name. |
 | `kind` | enum("struct" | "operator" | "shader_node" | "geometry_node" | "compositor_node" | "function_node" | "modifier" | "constraint") | no | Optional explicit kind; auto-detected when omitted. |
+
+Also accepts the [job options](#job-options) to run as a background job.
 
 #### Result
 
@@ -6573,6 +6733,8 @@ Search all RNA structs, operators, node types, modifiers and constraints.
 | `limit` | integer (min 1, max 100) | no | Maximum number of ranked matches to return.; default: 20 |
 | `query` | string (len >= 1) | yes | Case-insensitive search text. Multiple words must all match. |
 
+Also accepts the [job options](#job-options) to run as a background job.
+
 #### Result
 
 | Field | Type | Description |
@@ -6653,6 +6815,8 @@ Return daemon metadata: PID, uptime, open file, dirty flag, snapshots, and comma
 
 No parameters.
 
+Also accepts the [job options](#job-options) to run as a background job.
+
 #### Result
 
 | Field | Type | Description |
@@ -6701,6 +6865,8 @@ Open an existing .blend file into the warm daemon, replacing the current scene.
 | `allow_scripts` | boolean | no | Execute Python scripts registered in the file. Leave false unless the file is trusted.; default: false |
 | `path` | string (len >= 1) | yes | Absolute path to a .blend file. Relative paths resolve against the daemon's working directory. |
 
+Also accepts the [job options](#job-options) to run as a background job.
+
 #### Result
 
 | Field | Type | Description |
@@ -6748,6 +6914,8 @@ Health-check the daemon and return Blender version, uptime, and GPU status.
 | Parameter | Type | Required | Description |
 | --- | --- | --- | --- |
 | `init_gpu` | boolean | no | Initialize Blender's GPU module before reporting status. Use when a render is next; otherwise leave false to stay lazy. A GPU-free session (gpu = false) answers INVALID_STATE instead of touching the GPU.; default: false |
+
+Also accepts the [job options](#job-options) to run as a background job.
 
 #### Result
 
@@ -6804,6 +6972,8 @@ Replace the scene with a clean empty EEVEE scene and set render defaults.
 | `samples` | integer (min 1, max 16777216) | no | EEVEE render samples (taa_render_samples).; default: 16 |
 | `width` | integer (min 4, max 65536) | no | Render width in pixels.; default: 1920 |
 
+Also accepts the [job options](#job-options) to run as a background job.
+
 #### Result
 
 | Field | Type | Description |
@@ -6856,6 +7026,8 @@ Write the current scene to a .blend file on disk.
 | `copy` | boolean | no | Write a copy without changing the active filepath.; default: false |
 | `path` | string (len >= 1) | yes | Destination .blend file path. |
 
+Also accepts the [job options](#job-options) to run as a background job.
+
 #### Result
 
 | Field | Type | Description |
@@ -6903,6 +7075,8 @@ Gracefully stop the daemon, release VRAM, and delete this session's snapshots.
 
 No parameters.
 
+Also accepts the [job options](#job-options) to run as a background job.
+
 #### Result
 
 | Field | Type | Description |
@@ -6946,6 +7120,8 @@ Create, switch, or delete a snapshot branch (or delete a single snapshot).
 | `from_snapshot` | string (len >= 1) | no | Snapshot to branch from for action=create (default: current snapshot). |
 | `name` | string (len >= 1, len <= 128) | no | Branch name. |
 | `snapshot` | string (len >= 1) | no | With action=delete, delete this snapshot instead of a branch. |
+
+Also accepts the [job options](#job-options) to run as a background job.
 
 #### Result
 
@@ -7019,6 +7195,8 @@ Diff the live scene against a snapshot's recorded scene digest.
 | --- | --- | --- | --- |
 | `name` | string (len >= 1) | no | Snapshot to compare against (default: the current snapshot; INVALID_STATE when there is none). |
 
+Also accepts the [job options](#job-options) to run as a background job.
+
 #### Result
 
 | Field | Type | Description |
@@ -7065,6 +7243,8 @@ List snapshots, branches, and the current branch/snapshot head.
 #### Parameters
 
 No parameters.
+
+Also accepts the [job options](#job-options) to run as a background job.
 
 #### Result
 
@@ -7114,6 +7294,8 @@ Restore the live scene from a snapshot, an undo alias, or N steps back.
 | --- | --- | --- | --- |
 | `name` | string (len >= 1) | no | Snapshot name. '-1', 'undo' and 'previous' mean one step back (same as steps=-1). |
 | `steps` | integer (min -100, max -1) | no | Walk back this many snapshots from the current one (negative integer, -1 = previous). |
+
+Also accepts the [job options](#job-options) to run as a background job.
 
 #### Result
 
@@ -7172,6 +7354,8 @@ Save a RAM-backed snapshot of the scene for fast undo, diffing, and branching.
 | --- | --- | --- | --- |
 | `name` | string (len >= 1, len <= 128) | no | Snapshot name (letters, digits, '.', '_' and '-' are kept; other characters become '_'). Auto-generated as snap-NNNN when omitted. |
 | `note` | string (len <= 1024) | no | Optional human-readable note stored with the snapshot. |
+
+Also accepts the [job options](#job-options) to run as a background job.
 
 #### Result
 
@@ -7232,6 +7416,8 @@ Configure the active scene world's background colour, strength, HDRI environment
 | `hdri_strength` | number (min 0) | no | Background strength for the HDRI; overrides 'strength' when provided. |
 | `strength` | number (min 0) | no | Background emission strength (default 1.0). |
 | `use_ambient_occlusion` | boolean | no | Enable or disable EEVEE fast-GI ambient occlusion. |
+
+Also accepts the [job options](#job-options) to run as a background job.
 
 #### Result
 

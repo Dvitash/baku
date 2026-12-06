@@ -86,6 +86,8 @@ impl HandlerRegistry {
             ))
             .with_details(serde_json::json!({"command": cmd, "errors": errs})));
         }
+        // Job-submission keys are the daemon's; the handler sees only its own params.
+        let (_, clean_params) = handlers::jobs::extract_job_options(&clean_params);
 
         let cmd_names = self.names();
         let gpu = handlers::gpu::settings(config, engine.gpu_enabled());

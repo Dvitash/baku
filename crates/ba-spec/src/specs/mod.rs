@@ -25,6 +25,7 @@ pub mod session;
 pub mod snapshot;
 pub mod spatial;
 
+use crate::job_options;
 use crate::schema::CommandSpec;
 
 /// Fast single-command lookup that constructs only the matching module's specs
@@ -64,6 +65,7 @@ pub fn find_spec(name: &str) -> Option<CommandSpec> {
         .find(|s| s.name == name)
         .or_else(|| spatial::specs().into_iter().find(|s| s.name == name))
         .map(with_gpu_admission)
+        .map(job_options::merge_into)
 }
 
 pub fn all_specs() -> Vec<CommandSpec> {
@@ -94,7 +96,10 @@ pub fn all_specs() -> Vec<CommandSpec> {
     out.extend(addon::specs());
     out.extend(escape::specs());
     out.extend(spatial::specs());
-    out.into_iter().map(with_gpu_admission).collect()
+    out.into_iter()
+        .map(with_gpu_admission)
+        .map(job_options::merge_into)
+        .collect()
 }
 
 /// Commands that can render on the GPU, and so take a GPU slot in GPU sessions (see

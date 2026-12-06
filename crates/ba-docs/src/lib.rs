@@ -8,7 +8,7 @@
 //! diffed: specs are grouped by category (sorted), commands are sorted by name,
 //! schema properties are sorted, and no timestamps or host paths are embedded.
 
-use ba_spec::{CommandPlane, CommandSpec, SpecRegistry};
+use ba_spec::{CommandPlane, CommandSpec, SpecRegistry, job_options};
 use serde_json::Value;
 use std::collections::BTreeMap;
 use std::fs;
@@ -128,6 +128,7 @@ pub fn generate_commands_markdown_from(specs: &[&CommandSpec]) -> String {
         }
     }
     out.push('\n');
+    out.push_str(&render_job_options_section());
 
     for (category, commands) in &grouped {
         out.push_str(&format!("<a id=\"category-{}\"></a>\n", anchor(category)));
@@ -178,7 +179,11 @@ pub fn render_command_section(spec: &CommandSpec) -> String {
     ));
 
     out.push_str("#### Parameters\n\n");
-    let params = schema_rows(&spec.params_schema, 3);
+    let job_options = job_options::accepts_job_options(&spec.name);
+    let mut params = schema_rows(&spec.params_schema, 3);
+    if job_options {
+        params.retain(|row| !is_job_option_row(&row.name));
+    }
     if params.is_empty() {
         if schema_is_object(&spec.params_schema) {
             out.push_str("No parameters.\n\n");
@@ -198,6 +203,11 @@ pub fn render_command_section(spec: &CommandSpec) -> String {
             ));
         }
         out.push('\n');
+    }
+    if job_options {
+        out.push_str(
+            "Also accepts the [job options](#job-options) to run as a background job.\n\n",
+        );
     }
 
     out.push_str("#### Result\n\n");
@@ -236,6 +246,30 @@ pub fn render_command_section(spec: &CommandSpec) -> String {
     }
 
     out
+}
+
+/// The shared job-submission keys, listed once instead of under every command.
+fn render_job_options_section() -> String {
+    let schema = serde_json::json!({"type": "object", "properties": job_options::properties()});
+    let mut out = String::from("<a id=\"job-options\"></a>\n## Job options\n\n");
+    out.push_str("Every command except `job.*` also accepts these keys in its params. With `background` (or `async`, or `job.background`) true the daemon queues the command and answers `{job_id, state}` at once; follow up with `job.wait`, `job.status` or `job.cancel`. The keys are removed before the command runs.\n\n");
+    out.push_str("| Parameter | Type | Description |\n");
+    out.push_str("| --- | --- | --- |\n");
+    for row in schema_rows(&schema, 2) {
+        out.push_str(&format!(
+            "| `{}` | {} | {} |\n",
+            row.name,
+            row.ty,
+            non_empty(&row.description)
+        ));
+    }
+    out.push('\n');
+    out
+}
+
+fn is_job_option_row(name: &str) -> bool {
+    let root = name.split(['.', '[']).next().unwrap_or(name);
+    job_options::JOB_OPTION_KEYS.contains(&root)
 }
 
 /// Write the reference to `path`, creating parent directories. Returns whether

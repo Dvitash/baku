@@ -88,7 +88,10 @@ fn assert_schema_quality(spec: &str, node: &Value, path: &str, errors: &mut Vec<
                 _ => false,
             })
             .unwrap_or(false);
-        if is_object && obj.contains_key("properties") {
+        // A root anyOf/oneOf is closed by its branches (checked below); its own
+        // properties only list keys every branch shares, such as the job options.
+        let branched = obj.contains_key("anyOf") || obj.contains_key("oneOf");
+        if is_object && obj.contains_key("properties") && !branched {
             match obj.get("additionalProperties") {
                 Some(Value::Bool(false)) => {}
                 Some(Value::Bool(true))

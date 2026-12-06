@@ -286,6 +286,36 @@ fn tools_list_is_generated_verbatim_from_registry() {
 }
 
 #[test]
+fn input_schemas_carry_job_options_and_background_calls_pass_through() {
+    let fake = FakeClient::ok(json!({"job_id": "job-000001", "state": "queued"}));
+    let mut mcp = McpServer::try_new(Box::new(fake.clone()), SpecRegistry::load_all()).unwrap();
+    let responses = roundtrip(
+        &mut mcp,
+        &[
+            json!({"jsonrpc": "2.0", "id": 1, "method": "tools/list"}),
+            json!({"jsonrpc": "2.0", "id": 2, "method": "tools/call", "params": {"name": "render_sequence", "arguments": {"background": true, "priority": "high", "job_name": "seq"}}}),
+        ],
+    );
+    let tools = responses[0]["result"]["tools"].as_array().unwrap();
+    for tool in tools {
+        let name = tool["name"].as_str().unwrap();
+        let props = &tool["inputSchema"]["properties"];
+        let expected = !name.starts_with("job_");
+        for key in ba_spec::job_options::JOB_OPTION_KEYS {
+            assert_eq!(props[key].is_object(), expected, "{name}.{key}");
+        }
+    }
+    assert_eq!(text_payload(&responses[1])["job_id"], "job-000001");
+    assert_eq!(
+        fake.calls(),
+        vec![(
+            "render.sequence".to_string(),
+            json!({"background": true, "priority": "high", "job_name": "seq"})
+        )]
+    );
+}
+
+#[test]
 fn tools_call_routes_underscored_and_dotted_names() {
     let fake = FakeClient::ok(json!({"pong": true, "blender_version": "5.3.0"}));
     let mut mcp = server(fake.clone(), vec![test_spec("session.ping", false, false)]);

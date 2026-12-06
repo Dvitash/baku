@@ -1,5 +1,6 @@
-//! Regression test for fresh-connection and full CLI process latency against a
-//! real warm GPU-free `ba-daemon`.
+//! Regression tests for the `ba` CLI process against a real warm GPU-free
+//! `ba-daemon`: fresh-connection and full CLI latency, and background jobs
+//! submitted through the CLI and `ba mcp`.
 //!
 //! Catches polling/sleep regressions in the daemon accept loop or extra
 //! pre-flight socket pings in the CLI (previously ~30 ms per invocation).
@@ -117,6 +118,22 @@ impl DaemonGuard {
         &self.token
     }
 
+    /// Record the daemon as session "lat-test" so `ba --session lat-test` finds it.
+    fn write_session_record(&self) {
+        let rt_dir = self.runtime_dir();
+        let sessions_dir = rt_dir.join("sessions");
+        std::fs::create_dir_all(&sessions_dir).expect("mkdir sessions");
+        let rec = json!({
+            "session_id": "lat-test",
+            "pid": self.pid(),
+            "socket_path": self.socket.to_string_lossy(),
+            "token": self.token,
+            "started_at": 0.0,
+            "log_file": rt_dir.join("lat.log").to_string_lossy(),
+        });
+        std::fs::write(sessions_dir.join("lat-test.json"), rec.to_string()).expect("write rec");
+    }
+
     /// Wait for a daemon that was shut down cleanly (session.shutdown).
     fn wait(&mut self) {
         if let Some(child) = self.child.as_mut() {
@@ -156,7 +173,6 @@ fn fresh_connection_and_cli_process_ping_have_no_poll_delay() {
     let rt_dir = daemon.runtime_dir();
     let sock_path = daemon.socket().to_path_buf();
     let token = daemon.token().to_string();
-    let daemon_pid = daemon.pid();
 
     // 1. Fresh Unix-socket connect + session.ping + close (no connection reuse).
     let req = Request {
@@ -194,17 +210,7 @@ fn fresh_connection_and_cli_process_ping_have_no_poll_delay() {
     // 2. Full CLI process path (spawn `ba`, connect, session.ping, exit) if `ba` binary is built.
     if let Some(ba_bin) = find_ba_cli(&daemon_bin) {
         // Also create a session record so --session fast path is exercised too.
-        let sessions_dir = rt_dir.join("sessions");
-        std::fs::create_dir_all(&sessions_dir).expect("mkdir sessions");
-        let rec = json!({
-            "session_id": "lat-test",
-            "pid": daemon_pid,
-            "socket_path": sock_path.to_string_lossy(),
-            "token": token,
-            "started_at": 0.0,
-            "log_file": rt_dir.join("lat.log").to_string_lossy(),
-        });
-        std::fs::write(sessions_dir.join("lat-test.json"), rec.to_string()).expect("write rec");
+        daemon.write_session_record();
 
         for mode in ["session", "socket"] {
             for _ in 0..2 {
@@ -303,4 +309,157 @@ fn a_panicking_test_stops_its_daemon() {
         !proc_dir.exists(),
         "ba-daemon {pid} survived a panicking test"
     );
+}
+
+/// Run `ba --session lat-test <args>` against the guard's daemon.
+fn ba_json(ba_bin: &Path, daemon: &DaemonGuard, args: &[&str]) -> (i32, Value) {
+    let out = Command::new(ba_bin)
+        .args(["--session", "lat-test", "--no-start"])
+        .args(args)
+        .env("BLENDER_AGENT_RUNTIME_DIR", daemon.runtime_dir())
+        .stdin(Stdio::null())
+        .output()
+        .expect("run ba");
+    let text = if out.stdout.is_empty() {
+        &out.stderr
+    } else {
+        &out.stdout
+    };
+    let value = serde_json::from_slice(text)
+        .unwrap_or_else(|e| panic!("ba {args:?}: non-JSON output ({e}): {out:?}"));
+    (out.status.code().unwrap_or(-1), value)
+}
+
+#[test]
+fn cli_and_mcp_submit_background_jobs() {
+    let daemon_bin = PathBuf::from(env!("CARGO_BIN_EXE_ba-daemon"));
+    let Some(ba_bin) = find_ba_cli(&daemon_bin) else {
+        eprintln!("skipping: the ba binary is not built next to ba-daemon");
+        return;
+    };
+    let daemon = DaemonGuard::start("jobs");
+    daemon.write_session_record();
+
+    // --json form and typed flags both submit a job instead of failing local validation.
+    let (code, queued) = ba_json(
+        &ba_bin,
+        &daemon,
+        &[
+            "scene.inspect",
+            "--json",
+            r#"{"background": true, "job_name": "cli-bg"}"#,
+        ],
+    );
+    assert_eq!(code, 0, "{queued}");
+    assert_eq!(queued["state"], "queued", "{queued}");
+    let job_id = queued["job_id"].as_str().expect("job_id").to_string();
+    let (code, flagged) = ba_json(
+        &ba_bin,
+        &daemon,
+        &["scene.inspect", "--background", "--priority", "high"],
+    );
+    assert_eq!(code, 0, "{flagged}");
+    assert_eq!(flagged["priority_label"], "high", "{flagged}");
+
+    let wait = json!({"job_id": job_id, "timeout_s": 60}).to_string();
+    let (code, done) = ba_json(&ba_bin, &daemon, &["job.wait", "--json", &wait]);
+    assert_eq!(code, 0, "{done}");
+    assert_eq!(done["state"], "succeeded", "{done}");
+    assert_eq!(done["timed_out"], false, "{done}");
+    assert_eq!(done["name"], "cli-bg", "{done}");
+    assert_eq!(done["params"], json!({}), "job keys are stripped: {done}");
+    assert!(done["result"]["objects"].is_array(), "{done}");
+
+    // Synchronous calls may carry background=false; wrong types fail locally.
+    let (code, sync) = ba_json(
+        &ba_bin,
+        &daemon,
+        &["scene.inspect", "--json", r#"{"background": false}"#],
+    );
+    assert_eq!(code, 0, "{sync}");
+    assert!(sync["objects"].is_array(), "{sync}");
+    let (code, bad) = ba_json(
+        &ba_bin,
+        &daemon,
+        &["scene.inspect", "--json", r#"{"background": "yes"}"#],
+    );
+    assert_eq!(code, 2, "{bad}");
+    assert_eq!(bad["error"]["code"], "VALIDATION_ERROR", "{bad}");
+
+    // The daemon itself rejects a mistyped job key instead of running it synchronously.
+    let req = Request {
+        id: Some("bad".into()),
+        cmd: "scene.inspect".into(),
+        params: json!({"background": true, "priority": "soon"}),
+        token: Some(daemon.token().to_string()),
+        gpu_admitted: false,
+    };
+    let mut s = UnixStream::connect(daemon.socket()).expect("connect");
+    write_frame(&mut s, &req).expect("write");
+    let resp: Response = read_frame(&mut s).expect("read").expect("frame");
+    assert!(!resp.ok, "{resp:?}");
+    let error = resp.error.expect("error body");
+    assert_eq!(error.code, ba_protocol::error::ErrorCode::ValidationError);
+    assert!(
+        error.message.contains("params.priority"),
+        "{}",
+        error.message
+    );
+
+    // MCP: tools/list advertises the job keys and a background tools/call queues a job.
+    let mut mcp = Command::new(&ba_bin)
+        .args(["--session", "lat-test", "--no-start", "mcp"])
+        .env("BLENDER_AGENT_RUNTIME_DIR", daemon.runtime_dir())
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
+        .expect("spawn ba mcp");
+    {
+        use std::io::Write;
+        let mut stdin = mcp.stdin.take().expect("mcp stdin");
+        for message in [
+            json!({"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {"protocolVersion": "2025-06-18", "capabilities": {}, "clientInfo": {"name": "cli-jobs", "version": "0"}}}),
+            json!({"jsonrpc": "2.0", "method": "notifications/initialized"}),
+            json!({"jsonrpc": "2.0", "id": 2, "method": "tools/list"}),
+            json!({"jsonrpc": "2.0", "id": 3, "method": "tools/call", "params": {"name": "scene_inspect", "arguments": {"background": true, "job": {"name": "mcp-bg"}}}}),
+        ] {
+            writeln!(stdin, "{message}").expect("write mcp");
+        }
+    }
+    let out = mcp.wait_with_output().expect("ba mcp output");
+    let responses: Vec<Value> = String::from_utf8_lossy(&out.stdout)
+        .lines()
+        .filter_map(|line| serde_json::from_str(line).ok())
+        .collect();
+    let by_id = |id: i64| {
+        responses
+            .iter()
+            .find(|r| r["id"] == id)
+            .unwrap_or_else(|| panic!("no MCP response {id}: {responses:?}"))
+    };
+    let tools = by_id(2)["result"]["tools"].as_array().expect("tools");
+    let schema_of = |name: &str| {
+        tools
+            .iter()
+            .find(|t| t["name"] == name)
+            .map(|t| t["inputSchema"].clone())
+            .unwrap_or_else(|| panic!("tool {name} missing"))
+    };
+    for key in ba_spec::job_options::JOB_OPTION_KEYS {
+        assert!(
+            schema_of("render_sequence")["properties"][key].is_object(),
+            "render_sequence inputSchema lacks {key}"
+        );
+    }
+    assert!(schema_of("job_wait")["properties"]["background"].is_null());
+    let call = by_id(3);
+    assert_ne!(call["result"]["isError"], true, "{call}");
+    let text = call["result"]["content"][0]["text"].as_str().expect("text");
+    let queued: Value = serde_json::from_str(text).expect("tool result json");
+    let wait = json!({"job_id": queued["job_id"], "timeout_s": 60}).to_string();
+    let (code, done) = ba_json(&ba_bin, &daemon, &["job.wait", "--json", &wait]);
+    assert_eq!(code, 0, "{done}");
+    assert_eq!(done["state"], "succeeded", "{done}");
+    assert_eq!(done["name"], "mcp-bg", "{done}");
 }

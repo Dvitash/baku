@@ -19,6 +19,7 @@
 
 use crate::{CommandContext, HandlerRegistry};
 use ba_protocol::{CommandError, ErrorCode, ProgressEvent};
+use ba_spec::job_options;
 use blender_sys::BaProgressCb;
 use serde_json::{Map, Value, json};
 use std::cell::RefCell;
@@ -252,23 +253,25 @@ pub fn parse_priority(value: Option<&Value>) -> Result<(i32, String), CommandErr
         return Ok((5, "normal".to_string()));
     };
     if let Some(n) = v.as_i64() {
-        let rank = n.clamp(-100, 100) as i32;
+        let rank = n.clamp(job_options::PRIORITY_RANGE.0, job_options::PRIORITY_RANGE.1) as i32;
         return Ok((rank, priority_label(rank).to_string()));
     }
     let label = v.as_str().unwrap_or("").trim().to_ascii_lowercase();
-    let rank = match label.as_str() {
-        "critical" | "urgent" | "now" => 20,
-        "high" | "interactive" => 10,
-        "normal" | "default" | "" => 5,
-        "low" | "batch" | "background" | "idle" => 0,
-        other => {
-            if let Ok(n) = other.parse::<i64>() {
-                let rank = n.clamp(-100, 100) as i32;
+    let (min, max) = job_options::PRIORITY_RANGE;
+    let rank = match job_options::PRIORITY_LABELS
+        .iter()
+        .find(|(name, _)| *name == label)
+    {
+        Some((_, rank)) => *rank,
+        None if label.is_empty() => 5,
+        None => {
+            if let Ok(n) = label.parse::<i64>() {
+                let rank = n.clamp(min, max) as i32;
                 return Ok((rank, priority_label(rank).to_string()));
             }
             return Err(CommandError::new(
                 ErrorCode::ValidationError,
-                format!("Unknown job priority '{}'", other),
+                format!("Unknown job priority '{}'", label),
             )
             .with_hint(
                 "Use \"critical\", \"high\", \"normal\", \"low\" or an integer -100..=100.",
@@ -304,8 +307,8 @@ pub struct JobOptions {
 /// {"background": true, "priority": "high", "job": {"name": "shot03", "priority": 10}}
 /// ```
 ///
-/// The returned params never contain the control keys when a job is created, so
-/// command schemas (which reject unknown fields) keep validating.
+/// The returned params never contain the control keys (also for synchronous
+/// calls, e.g. `"background": false`), so handlers only see their own params.
 pub fn extract_job_options(params: &Value) -> (JobOptions, Value) {
     let Some(obj) = params.as_object() else {
         return (JobOptions::default(), params.clone());
@@ -335,11 +338,8 @@ pub fn extract_job_options(params: &Value) -> (JobOptions, Value) {
         priority,
         name,
     };
-    if !background {
-        return (opts, params.clone());
-    }
     let mut stripped: Map<String, Value> = obj.clone();
-    for key in ["background", "async", "priority", "job", "job_name"] {
+    for key in job_options::JOB_OPTION_KEYS {
         stripped.remove(key);
     }
     (opts, Value::Object(stripped))
@@ -615,6 +615,13 @@ mod tests {
         assert_eq!(parse_priority(None).unwrap(), (5, "normal".into()));
         assert_eq!(parse_priority(Some(&json!("7"))).unwrap().0, 7);
         assert!(parse_priority(Some(&json!("sideways"))).is_err());
+        for (label, rank) in job_options::PRIORITY_LABELS {
+            assert_eq!(
+                parse_priority(Some(&json!(label))).unwrap().0,
+                rank,
+                "{label}"
+            );
+        }
     }
 
     #[test]
@@ -632,8 +639,11 @@ mod tests {
 
         let (opts, cleaned) = extract_job_options(&json!({"priority": "low", "x": 1}));
         assert!(!opts.background);
-        // A bare priority on a synchronous command is not job control: untouched.
-        assert_eq!(cleaned, json!({"priority": "low", "x": 1}));
+        // Synchronous calls drop the job keys too, so handlers never see them.
+        assert_eq!(cleaned, json!({"x": 1}));
+        let (opts, cleaned) = extract_job_options(&json!({"background": false, "x": 1}));
+        assert!(!opts.background);
+        assert_eq!(cleaned, json!({"x": 1}));
 
         let (opts, _) = extract_job_options(&json!({"job": {"background": true, "priority": 1}}));
         assert!(opts.background);

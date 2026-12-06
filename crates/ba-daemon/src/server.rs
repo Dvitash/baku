@@ -399,6 +399,9 @@ fn submit_job(
     params: Value,
     started: Instant,
 ) -> Response {
+    if let Err(error) = validate_job_params(&req.cmd, &normalized(&req.params)) {
+        return Response::err(req.id.clone(), error.to_body(), ms(started));
+    }
     let (priority, priority_label) = match cmd_jobs::parse_priority(options.priority.as_ref()) {
         Ok(parsed) => parsed,
         Err(error) => return Response::err(req.id.clone(), error.to_body(), ms(started)),

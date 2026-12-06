@@ -508,8 +508,18 @@ fn property_type(property: &Value) -> String {
             .collect::<Vec<_>>()
             .join("|");
     }
-    if property.get("anyOf").is_some() || property.get("oneOf").is_some() {
-        return "any".to_string();
+    if let Some(branches) = property
+        .get("anyOf")
+        .or_else(|| property.get("oneOf"))
+        .and_then(|value| value.as_array())
+    {
+        let mut names: Vec<String> = Vec::new();
+        for name in branches.iter().map(property_type) {
+            if !names.contains(&name) {
+                names.push(name);
+            }
+        }
+        return names.join("|");
     }
     "any".to_string()
 }
