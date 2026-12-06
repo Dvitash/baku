@@ -80,3 +80,33 @@ Seeded from the packs built on 2026-12-04 to 2026-12-06 (RTX 5090, Blender 5.3.0
 **What happened.** Story agents hit a `ZeroDivisionError` when a motion helper keyed one control twice in a frame, hop settle keys landing inside the next hop (figure snapped to the floor mid-air), a turn control clamping silently at ±180, drops ignoring furniture, and a sequence helper writing null width/height/samples into `timing.json`. Each was worked around in the production and reported, none fixed.
 **Rule.** Feed production bug reports back into the pack as a fix plus test, or as a README weakness until fixed.
 **Where.** not yet (pack fixes pending); `references/costs-and-tests.md` "Tests".
+
+### 2026-12-06 · sprung block pack · A second look family as opt-in dials, proven with digests
+
+**What happened.** Murk (dirty, damp, airless) and grotesque (wrong figures, clotting blood) went into the diorama pack as two dials, both 0 by default, next to `grim`. `tools/build_digest.py` on three scenes gave the same digests before the first edit and after each of five commits; the whole check (KIT_INDEX, three digests, four test files) takes about 15 s (linux, RTX 5090 shared with another agent, EEVEE). The demo has no gore, so a probe scene with every gore piece once was written before the first edit; without it the change to `D.wet` would have been unproven.
+**Rule.** Prove an opt-in dial with datablock digests, not pixel compares, on scenes that between them contain every piece the change touches. If the demo lacks a piece, write the probe scene first and take its digest before editing.
+**Where.** `styles/diorama/README.md` (murk and grotesque rows), `styles/diorama/tests/test_murk_bpy.py` (51 checks); the gore probe is not in the kit yet.
+
+### 2026-12-06 · kit · State that outlives a rebuild in a live session
+
+**What happened.** In a persistent blender-agent session, a rebuild after a murky build left two World mist drivers pointing at the removed `CTRL_murk` (`health.invalid_drivers` in the `python.run_file` result and `scene.validate` both reported them), and a default build after a murky one kept the compositor effect, so the default frame came out hazy. Neither shows in a fresh `blender -b` run, which is how packs were tested until now.
+**Rule.** Whatever a pack attaches outside its objects (World animation data, compositor effects, scene-level drivers) its `setup()` removes on every build. Test "B built after A in one session equals a fresh B".
+**Where.** `diolib.setup` calls `clear_atmosphere`; `rig.drive()` clears a kept owner's old driver variables; checks in `test_murk_bpy.py`.
+
+### 2026-12-06 · kit · Sizes in pixels must follow the rendered size
+
+**What happened.** The murk's soft blur was 2.5 px, fixed at build time for 1280 wide. The 640x360 review pass was twice as soft as the final, and the first review judged a softness the final did not have.
+**Rule.** A size in pixels (blur, bloom radius, line width) is driven from the render resolution and its percentage, so a half-size review pass looks like the final.
+**Where.** `diolib.atmosphere` (a driver on `render.resolution_x` and `resolution_percentage`).
+
+### 2026-12-06 · workflow · Spatial checks belong before the final
+
+**What happened.** right-way-up's final was done at 20:51. `scene.overlaps` (exact) at 21:00 found both hands inside the desk top for a hundred frames (33 and 37 intersecting triangles at frame 445), unseen in 30 stills and three review passes. Cost: two builds, a re-render of frames 346 to 470 (10.6 s) and a splice. The other story ran the same check in its second review and found a file passing through a head before its final.
+**Rule.** Run `scene.overlaps` exact on the contact frames (figure against furniture, held props against heads) in the same step as `scene.validate`, before the first sequence render. If a late fix only changes the tail of a film, render from the last cut before the change and compare a few frames before the change with the old ones to prove the splice (here 98 dB or better).
+**Where.** The pack's README (staging rules) and the production template's `render.md` and loop in the kit that holds the pack; this skill's `references/agent-workflow.md` not yet.
+
+### 2026-12-06 · workflow · A low-key look stays readable by lighting the action
+
+**What happened.** Two films in a dirty, hazy, low-contrast look measured a mean luma a little over half of their pack's default and twice that of its darkest look, and still read in strip tiles 384 px wide. Four things did it: the depth haze starts behind the subject; the action has its own pale key; the faces are turned down from the look's full surface detail (at the full amount a face was noise at that size); and one small thing that had to be seen, a falling drop, got a bright material outside the grade, because the look's graded wet material went near-black at that size.
+**Rule.** A low-key look gets its readability from lighting the action, not from overall brightness. Reduce surface detail until it reads at the smallest delivery size. Small elements that must be seen stay out of heavy grading.
+**Where.** The pack's own README (its numbers, dial values and staging notes live there, not here).
