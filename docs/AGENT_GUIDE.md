@@ -115,6 +115,15 @@ ba anim.keyframe --json @keys.json --frame_step=3                      # file + 
   `object.create`, which declare a `params` parameter, `--params` is that parameter's
   typed flag (`ba object.create --type uv_sphere --params '{"segments": 48}'`); pass the
   whole object there with `--json`.
+- **One name per concept.** The same idea uses the same key in every command, in
+  parameters and results: `name` for the object an `object.*` command acts on (`object`
+  plus `name` for a modifier or constraint on it), `objects` for object lists,
+  `object_count` for counts, `camera`, `frame`, `frame_start`/`frame_end`/`frame_step`,
+  `path` for a file written or read, `vertices`/`edges`/`polygons` for mesh counts.
+  Lists come back as arrays of plain objects (`branches: [{name, head}]`), and created
+  things come back under their final name (`Cube.001`), so a script can chain results.
+  Old parameter names still work for now; the result's `warnings` then names the key
+  to use, and the old names are not listed anywhere.
 - **Errors.** Params are validated locally with the same validator the daemon uses,
   before any daemon starts. Every parameter or usage error is a `VALIDATION_ERROR`
   or `PARSE_ERROR` with exit status 2. Its message says what is wrong (the expected
