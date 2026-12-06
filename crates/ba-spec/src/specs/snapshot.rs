@@ -74,7 +74,7 @@ pub fn specs() -> Vec<CommandSpec> {
             name: "snapshot.restore".into(),
             category: "snapshot".into(),
             summary: "Restore the live scene from a snapshot, an undo alias, or N steps back.".into(),
-            description: "Opens the snapshot's .blend in the daemon and moves the current branch head to it (a branch reset, not a branch switch). Provide name for a specific snapshot, or name '-1'/'undo'/'previous' to move one step back, or steps=-1..-100 to walk N snapshots back along parents then creation order. With neither name nor steps, the current snapshot is reloaded. Raises NOT_FOUND when the target (or a further undo step) does not exist.".into(),
+            description: "Opens the snapshot's .blend in the daemon and moves the current branch head to it (a branch reset, not a branch switch). Provide name for a specific snapshot, or name '-1'/'undo'/'previous' to move one step back, or steps=-1..-100 to walk N snapshots back along parents then creation order. With neither name nor steps, the current snapshot is reloaded (INVALID_STATE when there is none). Raises NOT_FOUND when the target (or a further undo step) does not exist.".into(),
             when_to_use: "Use to undo a batch of edits, A/B a look against a checkpoint, or return to a branch head. Use snapshot.list first if unsure what exists. Use snapshot.branch to switch branches without moving the current branch's head; use session.open to load an unrelated file.".into(),
             side_effects: "Replaces all in-memory scene data with the snapshot contents, moves the current branch head, clears the dirty flag. Unsaved changes made since the snapshot are lost. The snapshot files themselves are not modified.".into(),
             cost_hint: "~3-20 ms (opens the RAM-backed .blend); reported as restore_ms.".into(),
@@ -135,7 +135,7 @@ pub fn specs() -> Vec<CommandSpec> {
             name: "snapshot.branch".into(),
             category: "snapshot".into(),
             summary: "Create, switch, or delete a snapshot branch (or delete a single snapshot).".into(),
-            description: "Manages named snapshot branches. action='create' creates the branch at from_snapshot (default: current snapshot), switches to it, and makes it current. action='switch' makes an existing branch current and restores its head snapshot when it differs from the live snapshot. action='delete' removes a branch reference, or, when snapshot is given, deletes that snapshot and repoints branch heads at its parent. The default action is create for an unknown branch and switch for an existing one. The current branch and 'main' cannot be deleted.".into(),
+            description: "Manages named snapshot branches. action='create' creates the branch at from_snapshot (default: current snapshot), switches to it, and makes it current. action='switch' makes an existing branch current and restores its head snapshot when it differs from the live snapshot. action='delete' removes a branch reference, or, when snapshot is given, deletes that snapshot's file and repoints branch heads and its child snapshots at its parent. The default action is create for an unknown branch and switch for an existing one. The current branch and 'main' cannot be deleted.".into(),
             when_to_use: "Use to explore alternatives from a checkpoint without disturbing the main undo line, then switch back. Use snapshot.save for linear checkpoints, snapshot.restore for undo on the current branch, and snapshot.diff to compare a branch head against the live scene.".into(),
             side_effects: "create/switch may replace the live scene by restoring the target head and clear dirty. delete removes branch metadata or a snapshotted .blend file; snapshots only referenced by that branch become unreachable. The current branch and 'main' are protected from deletion.".into(),
             cost_hint: "create/delete < 1 ms; switch restores a snapshot (~3-20 ms) only when the head differs from the live snapshot.".into(),
@@ -182,7 +182,7 @@ pub fn specs() -> Vec<CommandSpec> {
             params_schema: json!({
                 "type": "object",
                 "properties": {
-                    "name": {"type": "string", "minLength": 1, "description": "Snapshot to compare against (default: the current snapshot)."}
+                    "name": {"type": "string", "minLength": 1, "description": "Snapshot to compare against (default: the current snapshot; INVALID_STATE when there is none)."}
                 },
                 "additionalProperties": false
             }),

@@ -5700,7 +5700,7 @@ No parameters.
 
 Create, switch, or delete a snapshot branch (or delete a single snapshot).
 
-**Description:** Manages named snapshot branches. action='create' creates the branch at from_snapshot (default: current snapshot), switches to it, and makes it current. action='switch' makes an existing branch current and restores its head snapshot when it differs from the live snapshot. action='delete' removes a branch reference, or, when snapshot is given, deletes that snapshot and repoints branch heads at its parent. The default action is create for an unknown branch and switch for an existing one. The current branch and 'main' cannot be deleted.
+**Description:** Manages named snapshot branches. action='create' creates the branch at from_snapshot (default: current snapshot), switches to it, and makes it current. action='switch' makes an existing branch current and restores its head snapshot when it differs from the live snapshot. action='delete' removes a branch reference, or, when snapshot is given, deletes that snapshot's file and repoints branch heads and its child snapshots at its parent. The default action is create for an unknown branch and switch for an existing one. The current branch and 'main' cannot be deleted.
 
 **When to use:** Use to explore alternatives from a checkpoint without disturbing the main undo line, then switch back. Use snapshot.save for linear checkpoints, snapshot.restore for undo on the current branch, and snapshot.diff to compare a branch head against the live scene.
 
@@ -5789,7 +5789,7 @@ Diff the live scene against a snapshot's recorded scene digest.
 
 | Parameter | Type | Required | Description |
 | --- | --- | --- | --- |
-| `name` | string (len >= 1) | no | Snapshot to compare against (default: the current snapshot). |
+| `name` | string (len >= 1) | no | Snapshot to compare against (default: the current snapshot; INVALID_STATE when there is none). |
 
 #### Result
 
@@ -5868,7 +5868,7 @@ No parameters.
 
 Restore the live scene from a snapshot, an undo alias, or N steps back.
 
-**Description:** Opens the snapshot's .blend in the daemon and moves the current branch head to it (a branch reset, not a branch switch). Provide name for a specific snapshot, or name '-1'/'undo'/'previous' to move one step back, or steps=-1..-100 to walk N snapshots back along parents then creation order. With neither name nor steps, the current snapshot is reloaded. Raises NOT_FOUND when the target (or a further undo step) does not exist.
+**Description:** Opens the snapshot's .blend in the daemon and moves the current branch head to it (a branch reset, not a branch switch). Provide name for a specific snapshot, or name '-1'/'undo'/'previous' to move one step back, or steps=-1..-100 to walk N snapshots back along parents then creation order. With neither name nor steps, the current snapshot is reloaded (INVALID_STATE when there is none). Raises NOT_FOUND when the target (or a further undo step) does not exist.
 
 **When to use:** Use to undo a batch of edits, A/B a look against a checkpoint, or return to a branch head. Use snapshot.list first if unsure what exists. Use snapshot.branch to switch branches without moving the current branch's head; use session.open to load an unrelated file.
 

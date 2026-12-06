@@ -116,6 +116,18 @@ fn snapshot_not_found(state: &SessionState, name: &str) -> CommandError {
     .with_details(json!({"name": name, "available": available}))
 }
 
+/// The params are valid but the session has no current snapshot to default to:
+/// a state error, not a params error.
+fn no_current_snapshot(state: &SessionState, message: &str) -> CommandError {
+    CommandError::new(ErrorCode::InvalidState, message)
+        .with_hint("Save a snapshot first with snapshot.save, or pass name.")
+        .with_details(json!({
+            "current_branch": state.current_branch,
+            "current_snapshot": Value::Null,
+            "snapshots": state.snapshot_order,
+        }))
+}
+
 fn require_snapshot<'a>(
     state: &'a SessionState,
     name: &str,
@@ -401,11 +413,10 @@ pub fn restore(
         walk_back(state, -steps)?
     } else {
         state.current_snapshot.clone().ok_or_else(|| {
-            CommandError::new(
-                ErrorCode::ValidationError,
+            no_current_snapshot(
+                state,
                 "No 'name' or 'steps' given and there is no current snapshot to restore",
             )
-            .with_hint("Pass a snapshot name, steps: -1, or save a checkpoint first.")
         })?
     };
 
@@ -534,7 +545,7 @@ pub fn branch(
     if name.is_none() && snapshot_name.is_none() {
         return Err(CommandError::new(
             ErrorCode::ValidationError,
-            "snapshot.branch requires a branch 'name' (or 'branch') or a 'snapshot' to delete",
+            "params.name: missing required parameter (snapshot.branch requires a branch 'name' (or 'branch') or a 'snapshot' to delete)",
         )
         .with_hint(
             "Example: {\"action\":\"create\",\"name\":\"detail\",\"from_snapshot\":\"base\"}",
@@ -583,6 +594,14 @@ pub fn branch(
                 state.snapshots.remove(snapshot_name);
                 state.snapshot_order.retain(|n| n.as_str() != snapshot_name);
                 let parent = parent.filter(|p| state.snapshots.contains_key(p));
+                // Children move up to the deleted snapshot's parent so the
+                // parent graph stays a forest: a later save reusing the
+                // deleted name must not close a cycle through them.
+                for meta in state.snapshots.values_mut() {
+                    if meta.parent.as_deref() == Some(snapshot_name) {
+                        meta.parent = parent.clone();
+                    }
+                }
                 for head in state.branches.values_mut() {
                     if head.as_deref() == Some(snapshot_name) {
                         *head = parent.clone();
@@ -659,7 +678,7 @@ pub fn branch(
             let Some(branch_name) = name else {
                 return Err(CommandError::new(
                     ErrorCode::ValidationError,
-                    "snapshot.branch action=create requires a branch name",
+                    "params.name: missing required parameter (snapshot.branch action=create requires a branch name)",
                 )
                 .with_hint("Example: {\"action\":\"create\",\"name\":\"detail\"}"));
             };
@@ -697,7 +716,7 @@ pub fn branch(
             let Some(branch_name) = name else {
                 return Err(CommandError::new(
                     ErrorCode::ValidationError,
-                    "snapshot.branch action=switch requires a branch name",
+                    "params.name: missing required parameter (snapshot.branch action=switch requires a branch name)",
                 )
                 .with_hint("Example: {\"action\":\"switch\",\"name\":\"main\"}"));
             };
@@ -724,11 +743,10 @@ pub fn diff(
         .map(str::to_string)
         .or_else(|| state.current_snapshot.clone())
         .ok_or_else(|| {
-            CommandError::new(
-                ErrorCode::ValidationError,
+            no_current_snapshot(
+                state,
                 "No snapshot specified and there is no current snapshot to diff against",
             )
-            .with_hint("Pass {\"name\":\"base\"} or create a checkpoint with snapshot.save.")
         })?;
     let meta = require_snapshot(state, &name)?;
     if meta.digest.is_null() {
