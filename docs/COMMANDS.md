@@ -2100,7 +2100,7 @@ Also accepts the [job options](#job-options) to run as a background job.
 
 Read any Blender RNA value by path. Use scene.inspect or scene.object_inspect for structured overviews and schema.describe to learn property names.
 
-**Description:** Resolves a dot/bracket path without using eval. The root is chosen by the first segment: 'scene.' means the active scene (bpy.context.scene), 'data.' means bpy.data, and a path with neither prefix resolves against bpy.data first and, if that fails, against the active scene. There is no 'bpy.' or 'context.' prefix. Examples: 'scene.render.fps' reads bpy.context.scene.render.fps; 'objects["Cube"].location' (same as 'data.objects["Cube"].location') reads bpy.data.objects['Cube'].location; 'render.fps' is not on bpy.data, so it falls back to bpy.context.scene.render.fps; 'materials["Mat"].node_tree.nodes[0].inputs[0].default_value' reads a material from bpy.data. Returns the value as JSON plus RNA metadata such as the property type, readonly flag, enum choices, array length and numeric range. Use it to inspect a property precisely before rna.set, or to read values that no curated command exposes. This is an escape hatch: prefer a curated command whenever one covers the value. Path resolution never executes Python.
+**Description:** Resolves a dot/bracket path without using eval. The root is chosen by the first segment: 'scene.' means the active scene (bpy.context.scene), 'data.' means bpy.data, and a path with neither prefix resolves against bpy.data first and, if that fails, against the active scene. There is no 'bpy.' or 'context.' prefix. Examples: 'scene.render.fps' reads bpy.context.scene.render.fps; 'objects["Cube"].location' (same as 'data.objects["Cube"].location') reads bpy.data.objects['Cube'].location; 'render.fps' is not on bpy.data, so it falls back to bpy.context.scene.render.fps; 'materials["Mat"].node_tree.nodes[0].inputs[0].default_value' reads a material from bpy.data. Returns the value as JSON plus RNA metadata such as the property type, readonly flag, enum choices, array length and numeric range. Use it to inspect a property precisely before rna.set, or to read values that no curated command exposes. This is an escape hatch: prefer a curated command whenever one covers the value. Path resolution never executes Python. A NOT_FOUND error's details name the first failing segment, the longest prefix that resolved (resolved, rna_type) and what is available there (property identifiers or collection keys).
 
 **When to use:** Use for one-off property reads on known paths, especially after schema.describe. Use scene.inspect or scene.object_inspect for broad structural views; use python.exec only when no path-based read can express the query.
 
@@ -6342,6 +6342,7 @@ Also accepts the [job options](#job-options) to run as a background job.
 | `drivers[].index` | integer | — |
 | `drivers[].is_simple_expression` | boolean | True when the expression is evaluated natively without Python. |
 | `drivers[].is_valid` | boolean | — |
+| `drivers[].rna_path` | string | rna.get / rna.set path of the driver, e.g. objects["Crate"].animation_data.drivers[0]; append .driver.expression or .driver.variables[0].targets[0].data_path to read or repair one setting. |
 | `drivers[].source` | string | object, data or shape_keys. |
 | `drivers[].variables` | array<object> | — |
 | `fcurves` | array<object> | — |
@@ -6549,7 +6550,7 @@ Also accepts the [job options](#job-options) to run as a background job.
 
 Run read-only scene health checks (drivers, dependency cycles, missing images, missing materials, zero scale, ...) and return errors and warnings. Use it before long renders or hand-off.
 
-**Description:** Checks for a missing active camera, non-simple object drivers, invalid drivers on any datablock (with the reason), dependency cycles (warning), zero-energy lights, empty meshes, missing image files, invalid render resolution/samples, render-visible geometry without a material (info) and zero-scale objects. Drivers, cycles, images, missing materials and zero scale are the same facts python.exec / python.run_file report in their health block. ok is true when there are no errors; warnings and info notes do not make ok false. Zero scale is reported as severity info (it is a common way to hide an object; hide_render / hide_viewport are the alternative that keeps the transform) and counts only in info_count. Every issue carries severity, a machine-readable code, the offending object/datablock (or null), and a human-readable message.
+**Description:** Checks for a missing active camera, non-simple object drivers, invalid drivers on any datablock (with the reason), dependency cycles (warning), zero-energy lights, empty meshes, missing image files, invalid render resolution/samples, render-visible geometry without a material (info) and zero-scale objects. Drivers, cycles, images, missing materials and zero scale are the same facts python.exec / python.run_file report in their health block. ok is true when there are no errors; warnings and info notes do not make ok false. Zero scale is reported as severity info (it is a common way to hide an object; hide_render / hide_viewport are the alternative that keeps the transform) and counts only in info_count. Every issue carries severity, a machine-readable code, the offending object/datablock (or null), and a human-readable message; invalid_driver issues also carry a fix_hint with the exact rna.set path that repairs the driver in place.
 
 **When to use:** Use before rendering or handing off a scene, and after batch edits, to catch problems that would waste a render. Use scene.inspect to read settings/objects, and scene.object_inspect to investigate one reported object. Validation is read-only, so it is safe to run repeatedly.
 
@@ -6574,6 +6575,7 @@ Also accepts the [job options](#job-options) to run as a background job.
 | `info_count` | integer (min 0) | Issues with severity info. |
 | `issues` | array<object> | — |
 | `issues[].code` | string | Machine-readable check code: missing_camera, non_simple_driver, invalid_driver, dependency_cycle, zero_energy_light, empty_mesh, missing_image, no_material, invalid_resolution, invalid_samples, zero_scale. |
+| `issues[].fix_hint` | string | The command that repairs the issue in place, when there is one (invalid_driver: rna.set on the exact driver/variable/target path). |
 | `issues[].message` | string | — |
 | `issues[].object` | null | string | Offending object or datablock name; null for scene-level issues. |
 | `issues[].severity` | enum("error" | "warning" | "info") | error makes ok false; warning and info never do. info is a plain fact about the scene (zero_scale, no_material) that is often intentional. |

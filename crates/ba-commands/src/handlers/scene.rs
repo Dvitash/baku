@@ -932,11 +932,14 @@ fn push_health_issues(issues: &mut Vec<Value>, health: &Value) {
     for drv in health_items(health, "invalid_drivers") {
         let (id, path, reason) = (s(drv, "id"), s(drv, "data_path"), s(drv, "reason"));
         let index = drv.get("index").and_then(Value::as_i64).unwrap_or(0);
-        let variable = drv
-            .get("variable")
-            .and_then(Value::as_str)
-            .map(|v| format!(" (variable '{v}')"))
-            .unwrap_or_default();
+        let variable = match (
+            drv.get("variable").and_then(Value::as_str),
+            drv.get("target"),
+        ) {
+            (Some(v), Some(target)) => format!(": variable '{v}' {}", target_text(target)),
+            (Some(v), None) => format!(" (variable '{v}')"),
+            _ => String::new(),
+        };
         let expression = match drv.get("expression").and_then(Value::as_str) {
             // ChannelDriver.expression is char[256]: a full buffer means truncation.
             Some(e) if e.len() >= 255 => format!(
@@ -953,6 +956,12 @@ fn push_health_issues(issues: &mut Vec<Value>, health: &Value) {
             Some(&id),
             format!("Driver {id}.{path}[{index}] is invalid ({reason}{variable}){expression}"),
         );
+        if let (Some(rna_path), Some(issue)) = (
+            drv.get("rna_path").and_then(Value::as_str),
+            issues.last_mut(),
+        ) {
+            issue["fix_hint"] = json!(driver_fix_hint(&reason, rna_path, drv.get("target")));
+        }
     }
     for cycle in health_items(health, "cycles") {
         let ids: Vec<&str> = cycle
@@ -1024,6 +1033,66 @@ fn push_health_issues(issues: &mut Vec<Value>, health: &Value) {
                 axes.join(",")
             ),
         );
+    }
+}
+
+/// What an invalid driver target points at, e.g. `targets Crate["lfit"], which does not resolve`.
+fn target_text(target: &Value) -> String {
+    let field = |k: &str| {
+        target
+            .get(k)
+            .and_then(Value::as_str)
+            .filter(|s| !s.is_empty())
+    };
+    let Some(id) = field("id") else {
+        return "has no target datablock".to_string();
+    };
+    let shown = match (field("data_path"), field("bone")) {
+        (Some(dp), _) if dp.starts_with('[') => format!("{id}{dp}"),
+        (Some(dp), _) => format!("{id}.{dp}"),
+        (None, Some(bone)) => format!("{id} bone '{bone}'"),
+        (None, None) => id.to_string(),
+    };
+    format!("targets {shown}, which does not resolve")
+}
+
+/// The command that repairs an invalid driver in place; `rna_path` (from the health facts) is
+/// the rna.get / rna.set path of the broken driver, variable or target.
+fn driver_fix_hint(reason: &str, rna_path: &str, target: Option<&Value>) -> String {
+    let field = |k: &str| {
+        target
+            .and_then(|t| t.get(k))
+            .and_then(Value::as_str)
+            .filter(|s| !s.is_empty())
+    };
+    match reason {
+        "invalid_target" if target.is_none() => format!(
+            "rna.get path='{rna_path}' to inspect the driver, then rna.set the setting that does \
+             not resolve; rig.drive replaces the whole driver."
+        ),
+        "invalid_target" if field("id").is_none() => {
+            format!("rna.set path='{rna_path}.id' value='<datablock name>', then scene.validate.")
+        }
+        "invalid_target" if field("data_path").is_none() && field("bone").is_some() => format!(
+            "rna.set path='{rna_path}.bone_target' value='<bone name>', then scene.validate."
+        ),
+        "invalid_target" => format!(
+            "rna.set path='{rna_path}.data_path' value='<property path on the target, e.g. \
+             [\"prop\"] or location[0]>', then scene.validate; the driver and its other \
+             settings stay as they are."
+        ),
+        "invalid_variable" => format!(
+            "rna.get path='{rna_path}' to see the variable, then rna.set its name/type (e.g. \
+             path='{rna_path}.name'); rig.drive replaces the whole driver."
+        ),
+        "invalid_data_path" | "invalid_array_index" => format!(
+            "rna.set path='{rna_path}.data_path' (or .array_index) to a property that exists, or \
+             remove the driver with rig.undrive."
+        ),
+        _ => format!(
+            "rna.set path='{rna_path}.expression' value='<expression using the declared \
+             variables>', or rig.drive to replace the expression and variables in place."
+        ),
     }
 }
 

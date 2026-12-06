@@ -415,7 +415,8 @@ fn driver_is_valid_after_eval(
         .and_then(Value::as_array)
         .and_then(|drivers| {
             drivers.iter().find(|d| {
-                d.get("data_path").and_then(Value::as_str) == Some(data_path)
+                d.get("source").and_then(Value::as_str) == Some("object")
+                    && d.get("data_path").and_then(Value::as_str) == Some(data_path)
                     && d.get("index").and_then(Value::as_i64) == Some(index)
             })
         })

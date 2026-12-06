@@ -488,6 +488,13 @@ that need Python (comprehensions, imports, arbitrary calls) are rejected with
 first; opt in only for trusted local work, and expect the driver not to evaluate in a
 `.blend` opened with auto-exec disabled. `scene.validate` flags unsafe drivers.
 
+**Repairing a driver:** `scene.validate` reports an invalid driver with the unresolved
+target and a `fix_hint` naming the `rna.set` path that fixes it in place, e.g.
+`rna.set path='objects["Crate"].animation_data.drivers[0].driver.variables[0].targets[0].data_path' value='["lift"]'`.
+`scene.object_inspect` lists each driver's `rna_path`, variables and targets (with
+per-target `is_valid`). `rig.drive` on an already-driven channel replaces the expression and
+variables in place.
+
 **Driver values near 0 and 1 snap (stock Blender).** A new driver's F-curve maps the
 expression's value through two default keyframes, (0, 0) and (1, 1), and Blender's
 keyframe lookup treats any input within 0.0001 of a key as on that key. So an

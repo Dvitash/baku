@@ -112,14 +112,22 @@ fn driver_variable() -> Value {
                 "items": {
                     "type": "object",
                     "properties": {
-                        "id_type": {"type": ["string", "null"]},
+                        "id_type": {"type": "string"},
                         "id": {"type": ["string", "null"]},
-                        "data_path": {"type": ["string", "null"]}
-                    }
+                        "data_path": {"type": "string", "description": "SINGLE_PROP and CONTEXT_PROP."},
+                        "bone_target": {"type": "string", "description": "TRANSFORMS, LOC_DIFF and ROTATION_DIFF; empty for the object itself."},
+                        "transform_type": {"type": "string", "description": "TRANSFORMS."},
+                        "transform_space": {"type": "string", "description": "TRANSFORMS and LOC_DIFF."},
+                        "rotation_mode": {"type": "string", "description": "TRANSFORMS rotation channels."},
+                        "context_property": {"type": "string", "description": "CONTEXT_PROP."},
+                        "is_valid": {"type": "boolean", "description": "False when Blender could not resolve the target on the last evaluation."}
+                    },
+                    "required": ["id_type", "id", "is_valid"]
                 }
-            }
+            },
+            "is_valid": {"type": "boolean", "description": "False when the variable is set up wrongly or its name is not a valid identifier."}
         },
-        "required": ["name", "type", "targets"]
+        "required": ["name", "type", "targets", "is_valid"]
     })
 }
 
@@ -130,12 +138,13 @@ fn driver_summary() -> Value {
             "source": {"type": "string", "description": "object, data or shape_keys."},
             "data_path": {"type": "string"},
             "index": {"type": "integer"},
+            "rna_path": {"type": "string", "description": "rna.get / rna.set path of the driver, e.g. objects[\"Crate\"].animation_data.drivers[0]; append .driver.expression or .driver.variables[0].targets[0].data_path to read or repair one setting."},
             "expression": {"type": "string", "description": "Simple expression or Python expression source."},
             "is_simple_expression": {"type": "boolean", "description": "True when the expression is evaluated natively without Python."},
             "is_valid": {"type": "boolean"},
             "variables": {"type": "array", "items": driver_variable()}
         },
-        "required": ["source", "data_path", "index", "expression", "is_simple_expression", "is_valid", "variables"]
+        "required": ["source", "data_path", "index", "rna_path", "expression", "is_simple_expression", "is_valid", "variables"]
     })
 }
 
@@ -178,7 +187,8 @@ fn issue() -> Value {
                 "description": "Machine-readable check code: missing_camera, non_simple_driver, invalid_driver, dependency_cycle, zero_energy_light, empty_mesh, missing_image, no_material, invalid_resolution, invalid_samples, zero_scale."
             },
             "object": {"type": ["string", "null"], "description": "Offending object or datablock name; null for scene-level issues."},
-            "message": {"type": "string"}
+            "message": {"type": "string"},
+            "fix_hint": {"type": "string", "description": "The command that repairs the issue in place, when there is one (invalid_driver: rna.set on the exact driver/variable/target path)."}
         },
         "required": ["severity", "code", "object", "message"]
     })
@@ -369,7 +379,7 @@ pub fn specs() -> Vec<CommandSpec> {
             name: "scene.validate".into(),
             category: "scene".into(),
             summary: "Run read-only scene health checks (drivers, dependency cycles, missing images, missing materials, zero scale, ...) and return errors and warnings. Use it before long renders or hand-off.".into(),
-            description: "Checks for a missing active camera, non-simple object drivers, invalid drivers on any datablock (with the reason), dependency cycles (warning), zero-energy lights, empty meshes, missing image files, invalid render resolution/samples, render-visible geometry without a material (info) and zero-scale objects. Drivers, cycles, images, missing materials and zero scale are the same facts python.exec / python.run_file report in their health block. ok is true when there are no errors; warnings and info notes do not make ok false. Zero scale is reported as severity info (it is a common way to hide an object; hide_render / hide_viewport are the alternative that keeps the transform) and counts only in info_count. Every issue carries severity, a machine-readable code, the offending object/datablock (or null), and a human-readable message.".into(),
+            description: "Checks for a missing active camera, non-simple object drivers, invalid drivers on any datablock (with the reason), dependency cycles (warning), zero-energy lights, empty meshes, missing image files, invalid render resolution/samples, render-visible geometry without a material (info) and zero-scale objects. Drivers, cycles, images, missing materials and zero scale are the same facts python.exec / python.run_file report in their health block. ok is true when there are no errors; warnings and info notes do not make ok false. Zero scale is reported as severity info (it is a common way to hide an object; hide_render / hide_viewport are the alternative that keeps the transform) and counts only in info_count. Every issue carries severity, a machine-readable code, the offending object/datablock (or null), and a human-readable message; invalid_driver issues also carry a fix_hint with the exact rna.set path that repairs the driver in place.".into(),
             when_to_use: "Use before rendering or handing off a scene, and after batch edits, to catch problems that would waste a render. Use scene.inspect to read settings/objects, and scene.object_inspect to investigate one reported object. Validation is read-only, so it is safe to run repeatedly.".into(),
             side_effects: "None; read-only checks. Consulted image paths and driver validity are not modified.".into(),
             cost_hint: "Cheap; grows with drivers, F-curves and objects.".into(),

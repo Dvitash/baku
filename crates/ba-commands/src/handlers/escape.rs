@@ -206,6 +206,85 @@ fn parse_rna_path(path: &str) -> Result<Vec<RnaSeg>, CommandError> {
     Ok(segments)
 }
 
+/// Blender's RNA path parser only accepts double-quoted keys, so paths go to the shim in this
+/// canonical form (`objects['Cube']` -> `objects["Cube"]`).
+fn canonical_path(segments: &[RnaSeg]) -> String {
+    let mut out = String::new();
+    for segment in segments {
+        match segment {
+            RnaSeg::Attr(name) => {
+                if !out.is_empty() {
+                    out.push('.');
+                }
+                out.push_str(name);
+            }
+            RnaSeg::Index(index) => out.push_str(&format!("[{index}]")),
+            RnaSeg::Key(key) => {
+                out.push_str("[\"");
+                for ch in key.chars() {
+                    match ch {
+                        '"' => out.push_str("\\\""),
+                        '\\' => out.push_str("\\\\"),
+                        '\n' => out.push_str("\\n"),
+                        '\t' => out.push_str("\\t"),
+                        '\r' => out.push_str("\\r"),
+                        other => out.push(other),
+                    }
+                }
+                out.push_str("\"]");
+            }
+        }
+    }
+    out
+}
+
+/// Where an unresolvable path stops: the first segment that fails, the longest prefix that
+/// resolves and what is available there (property identifiers of a struct, keys of a collection).
+fn not_found_details(ctx: &CommandContext<'_>, segments: &[RnaSeg]) -> Value {
+    // `scene.` / `data.` are roots, not properties.
+    let root = matches!(segments.first(), Some(RnaSeg::Attr(a)) if a == "scene" || a == "data");
+    let start = if root && segments.len() > 1 { 2 } else { 1 };
+    let mut resolved = if root && segments.len() > 1 {
+        Some(canonical_path(&segments[..1]))
+    } else {
+        None
+    };
+    let mut failing = 0;
+    for end in start..=segments.len() {
+        failing = end - 1;
+        if ctx
+            .engine
+            .rna_prop_info_json(&canonical_path(&segments[..end]))
+            .is_err()
+        {
+            break;
+        }
+        resolved = Some(canonical_path(&segments[..end]));
+        failing = end;
+    }
+    let segment = segments.get(failing).map(|segment| match segment {
+        RnaSeg::Attr(name) => name.clone(),
+        RnaSeg::Index(_) | RnaSeg::Key(_) => canonical_path(&segments[failing..=failing]),
+    });
+    let children = ctx
+        .engine
+        .inspect_op_json(
+            "rna_children",
+            &json!({"path": resolved.clone().unwrap_or_default()}).to_string(),
+        )
+        .ok()
+        .and_then(|raw| serde_json::from_str::<Value>(&raw).ok())
+        .unwrap_or_else(|| json!({}));
+    json!({
+        "segment": segment,
+        "resolved": resolved,
+        "resolved_kind": children.get("kind").cloned().unwrap_or(Value::Null),
+        "rna_type": children.get("rna_type").cloned().unwrap_or(Value::Null),
+        "available": children.get("available").cloned().unwrap_or_else(|| json!([])),
+        "available_total": children.get("total").cloned().unwrap_or(json!(0)),
+    })
+}
+
 #[allow(dead_code)]
 fn tokens_json(segments: &[RnaSeg]) -> Value {
     Value::Array(
@@ -220,12 +299,8 @@ fn tokens_json(segments: &[RnaSeg]) -> Value {
     )
 }
 
-fn fetch_info(
-    ctx: &CommandContext<'_>,
-    path: &str,
-    _segments: &[RnaSeg],
-) -> Result<Value, CommandError> {
-    match ctx.engine.rna_prop_info_json(path) {
+fn fetch_info(ctx: &CommandContext<'_>, segments: &[RnaSeg]) -> Result<Value, CommandError> {
+    match ctx.engine.rna_prop_info_json(&canonical_path(segments)) {
         Ok(raw) => {
             let mut val: Value = serde_json::from_str(&raw).map_err(|e| {
                 CommandError::new(
@@ -255,7 +330,12 @@ fn fetch_info(
     }
 }
 
-fn info_error(path: &str, info: &Value) -> CommandError {
+fn info_error(
+    ctx: &CommandContext<'_>,
+    path: &str,
+    segments: &[RnaSeg],
+    info: &Value,
+) -> CommandError {
     let kind = info
         .get("error")
         .and_then(Value::as_str)
@@ -269,20 +349,33 @@ fn info_error(path: &str, info: &Value) -> CommandError {
         .get("message")
         .and_then(Value::as_str)
         .unwrap_or("RNA path could not be resolved");
-    let mut error =
-        CommandError::new(code, format!("{} (path '{}')", message, path)).with_details(json!({
+    if matches!(code, ErrorCode::NotFound) {
+        let mut details = not_found_details(ctx, segments);
+        let segment = details["segment"].as_str().unwrap_or("").to_string();
+        let at = match (details["resolved"].as_str(), details["rna_type"].as_str()) {
+            (Some(resolved), Some(rna_type)) => format!("{resolved} ({rna_type})"),
+            (Some(resolved), None) => resolved.to_string(),
+            (None, _) => "the root (bpy.data or the active scene)".to_string(),
+        };
+        let reason = match details["resolved_kind"].as_str() {
+            Some("null") => format!("{at} is None"),
+            _ => format!("'{segment}' does not resolve at {at}"),
+        };
+        details["path"] = json!(path);
+        return CommandError::new(code, format!("RNA path '{path}' not found: {reason}"))
+            .with_details(details)
+            .with_hint(
+                "Use one of details.available at details.resolved (keys as [\"Name\"] or [index]); \
+                 schema.describe <rna_type> lists a struct's properties.",
+            );
+    }
+    CommandError::new(code, format!("{} (path '{}')", message, path))
+        .with_details(json!({
             "path": path,
             "segment": info.get("segment").cloned().unwrap_or(Value::Null),
             "available": info.get("available").cloned().unwrap_or_else(|| json!([])),
-        }));
-    error = if matches!(code, ErrorCode::NotFound) {
-        error.with_hint("Run schema.search to find the exact identifier, or rna.get the parent path to list available properties.")
-    } else {
-        error.with_hint(
-            "Read the property first with rna.get to inspect its type and readonly flag.",
-        )
-    };
-    error
+        }))
+        .with_hint("Read the property first with rna.get to inspect its type and readonly flag.")
 }
 
 fn infer_type(value: &Value) -> &'static str {
@@ -333,14 +426,14 @@ fn shaped_result(path: &str, value: Value, info: Option<&Value>) -> Value {
 pub fn handle_get(ctx: &mut CommandContext<'_>, params: &Value) -> Result<Value, CommandError> {
     let path = params.get("path").and_then(Value::as_str).unwrap_or("");
     let segments = parse_rna_path(path)?;
-    match ctx.engine.rna_get_json(path) {
+    match ctx.engine.rna_get_json(&canonical_path(&segments)) {
         Ok(raw) => {
             let value = serde_json::from_str(&raw).unwrap_or(Value::String(raw));
-            let info = fetch_info(ctx, path, &segments).ok();
+            let info = fetch_info(ctx, &segments).ok();
             Ok(shaped_result(path, value, info.as_ref()))
         }
         Err(error) if error.code == BA_ERR_NOT_FOUND => {
-            let info = fetch_info(ctx, path, &segments)?;
+            let info = fetch_info(ctx, &segments)?;
             if info.get("ok").and_then(Value::as_bool) == Some(true) {
                 Ok(shaped_result(
                     path,
@@ -348,7 +441,7 @@ pub fn handle_get(ctx: &mut CommandContext<'_>, params: &Value) -> Result<Value,
                     Some(&info),
                 ))
             } else {
-                Err(info_error(path, &info))
+                Err(info_error(ctx, path, &segments, &info))
             }
         }
         Err(error) => {
@@ -510,7 +603,10 @@ fn shim_set(
             return Ok((prev, value.clone(), None, ty.to_string(), changed));
         }
     }
-    let result = match ctx.engine.rna_set_any_json(path, &value.to_string()) {
+    let result = match ctx
+        .engine
+        .rna_set_any_json(&canonical_path(segments), &value.to_string())
+    {
         Ok(raw) => serde_json::from_str::<Value>(&raw).map_err(|e| {
             CommandError::new(
                 ErrorCode::InternalError,
@@ -527,7 +623,7 @@ fn shim_set(
         }
     };
     if result.get("ok").and_then(Value::as_bool) != Some(true) {
-        return Err(info_error(path, &result));
+        return Err(info_error(ctx, path, segments, &result));
     }
     let previous = result.get("previous").cloned().unwrap_or(Value::Null);
     let new_value = result.get("value").cloned().unwrap_or(Value::Null);
@@ -557,9 +653,10 @@ pub fn handle_set(ctx: &mut CommandContext<'_>, params: &Value) -> Result<Value,
         )
         .with_hint("Pass value explicitly, including null for pointer clearing."));
     }
+    let rna = canonical_path(&segments);
     let value = params.get("value").cloned().unwrap_or(Value::Null);
 
-    let info = fetch_info(ctx, path, &segments)?;
+    let info = fetch_info(ctx, &segments)?;
     if info.get("ok").and_then(Value::as_bool) != Some(true) {
         // Custom properties are created on first assignment; the shim resolves every
         // segment except the final key, so a missing object still fails cleanly.
@@ -576,7 +673,7 @@ pub fn handle_set(ctx: &mut CommandContext<'_>, params: &Value) -> Result<Value,
                 "changed": changed,
             }));
         }
-        return Err(info_error(path, &info));
+        return Err(info_error(ctx, path, &segments, &info));
     }
     if info.get("readonly").and_then(Value::as_bool) == Some(true) {
         return Err(CommandError::new(
@@ -598,7 +695,7 @@ pub fn handle_set(ctx: &mut CommandContext<'_>, params: &Value) -> Result<Value,
         .unwrap_or(0);
     let previous = ctx
         .engine
-        .rna_get_json(path)
+        .rna_get_json(&rna)
         .ok()
         .and_then(|raw| serde_json::from_str::<Value>(&raw).ok())
         .unwrap_or_else(|| info.get("value").cloned().unwrap_or(Value::Null));
@@ -608,7 +705,7 @@ pub fn handle_set(ctx: &mut CommandContext<'_>, params: &Value) -> Result<Value,
         SetMode::F64 => {
             let number = value.as_f64().unwrap_or(0.0);
             ctx.engine
-                .rna_set_f64(path, number)
+                .rna_set_f64(&rna, number)
                 .map_err(|e| rna_set_error(path, e))?;
         }
         SetMode::I32 => {
@@ -626,17 +723,17 @@ pub fn handle_set(ctx: &mut CommandContext<'_>, params: &Value) -> Result<Value,
                 ));
             }
             ctx.engine
-                .rna_set_i32(path, number as i32)
+                .rna_set_i32(&rna, number as i32)
                 .map_err(|e| rna_set_error(path, e))?;
         }
         SetMode::Bool => {
             ctx.engine
-                .rna_set_bool(path, value.as_bool().unwrap_or(false))
+                .rna_set_bool(&rna, value.as_bool().unwrap_or(false))
                 .map_err(|e| rna_set_error(path, e))?;
         }
         SetMode::Str => {
             ctx.engine
-                .rna_set_str(path, value.as_str().unwrap_or(""))
+                .rna_set_str(&rna, value.as_str().unwrap_or(""))
                 .map_err(|e| rna_set_error(path, e))?;
         }
         SetMode::F32Array => {
@@ -650,7 +747,7 @@ pub fn handle_set(ctx: &mut CommandContext<'_>, params: &Value) -> Result<Value,
                 })
                 .unwrap_or_default();
             ctx.engine
-                .rna_set_f32_array(path, &floats)
+                .rna_set_f32_array(&rna, &floats)
                 .map_err(|e| rna_set_error(path, e))?;
         }
         SetMode::Shim => {
@@ -670,7 +767,7 @@ pub fn handle_set(ctx: &mut CommandContext<'_>, params: &Value) -> Result<Value,
 
     let new_value = ctx
         .engine
-        .rna_get_json(path)
+        .rna_get_json(&rna)
         .ok()
         .and_then(|raw| serde_json::from_str::<Value>(&raw).ok())
         .unwrap_or_else(|| value.clone());

@@ -70,7 +70,19 @@ pub(crate) fn health_schema() -> Value {
                     "index": {"type": "integer"},
                     "reason": {"type": "string", "enum": ["invalid_data_path", "invalid_array_index", "python_blocked", "invalid_variable", "invalid_target", "invalid_expression"], "description": "invalid_data_path: the driven property does not resolve; invalid_array_index: index outside the property's array; python_blocked: Python expressions are disabled (auto-exec off); invalid_variable: a variable is set up wrongly or has an invalid name; invalid_target: a variable's target ID/property does not resolve; invalid_expression: the Python expression fails."},
                     "expression": {"type": "string", "description": "Scripted (Python) drivers only."},
-                    "variable": {"type": "string", "description": "Offending variable for invalid_variable / invalid_target."}
+                    "variable": {"type": "string", "description": "Offending variable for invalid_variable / invalid_target."},
+                    "target": {
+                        "type": "object",
+                        "description": "invalid_target: the target that does not resolve (id null when no datablock is set).",
+                        "properties": {
+                            "id": {"type": ["string", "null"]},
+                            "data_path": {"type": "string"},
+                            "bone": {"type": "string"}
+                        },
+                        "required": ["id"],
+                        "additionalProperties": false
+                    },
+                    "rna_path": {"type": "string", "description": "rna.get / rna.set path of the broken part: the target (invalid_target), the variable (invalid_variable), the driver settings (expression), or the driver F-curve (data_path/array_index)."}
                 },
                 "required": ["id_type", "id", "data_path", "index", "reason"],
                 "additionalProperties": false

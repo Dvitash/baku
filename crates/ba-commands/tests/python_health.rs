@@ -120,12 +120,24 @@ fn python_results_carry_health_and_scene_validate_agrees() {
     assert_eq!(target["index"], 2);
     assert_eq!(target["reason"], "invalid_target");
     assert_eq!(target["variable"], "v");
+    assert_eq!(
+        target["target"],
+        json!({"id": null, "data_path": "location.x"})
+    );
+    assert_eq!(
+        target["rna_path"],
+        "objects[\"Hero\"].animation_data.drivers[0].driver.variables[0].targets[0]"
+    );
     assert!(
         target.get("expression").is_none(),
         "not a scripted driver: {target}"
     );
     let path = find(&drivers["items"], |d| d["data_path"] == "not_a_property").unwrap();
     assert_eq!(path["reason"], "invalid_data_path");
+    assert_eq!(
+        path["rna_path"],
+        "objects[\"Hero\"].animation_data.drivers[1]"
+    );
     let node = find(&drivers["items"], |d| d["id_type"] == "MATERIAL").unwrap();
     assert_eq!(node["id"], "Paint");
     assert!(
@@ -136,6 +148,14 @@ fn python_results_carry_health_and_scene_validate_agrees() {
         "{node}"
     );
     assert_eq!(node["reason"], "invalid_target");
+    assert_eq!(node["target"]["data_path"], "no_such.path");
+    assert!(
+        node["rna_path"]
+            .as_str()
+            .unwrap()
+            .starts_with("materials[\"Paint\"].node_tree.animation_data.drivers[0]"),
+        "{node}"
+    );
 
     let cycles = &health["dependency_cycles"];
     assert_eq!(cycles["total"], 1, "one loop, reported once: {health}");
@@ -259,8 +279,28 @@ fn python_results_carry_health_and_scene_validate_agrees() {
         mat_driver["message"]
             .as_str()
             .unwrap()
-            .contains("invalid_target"),
+            .contains("targets Hero.no_such.path"),
         "{mat_driver}"
+    );
+    let hero_driver = find(issues, |i| {
+        i["code"] == "invalid_driver"
+            && i["object"] == "Hero"
+            && i["message"].as_str().unwrap().contains("location")
+    })
+    .unwrap_or_else(|| panic!("{report}"));
+    assert!(
+        hero_driver["message"]
+            .as_str()
+            .unwrap()
+            .contains("variable 'v' has no target datablock"),
+        "{hero_driver}"
+    );
+    assert!(
+        hero_driver["fix_hint"]
+            .as_str()
+            .unwrap()
+            .starts_with("rna.set path='objects[\"Hero\"].animation_data.drivers[0].driver.variables[0].targets[0].id'"),
+        "{hero_driver}"
     );
     let zero = find(issues, |i| i["code"] == "zero_scale").unwrap();
     assert!(

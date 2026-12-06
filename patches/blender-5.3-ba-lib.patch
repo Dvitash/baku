@@ -4778,10 +4778,10 @@ index 00000000..c824c820
 +}  // extern "C"
 diff --git a/source/creator/ba_shim_extra.cc b/source/creator/ba_shim_extra.cc
 new file mode 100644
-index 00000000..23952d0c
+index 00000000..2e8b6132
 --- /dev/null
 +++ b/source/creator/ba_shim_extra.cc
-@@ -0,0 +1,1068 @@
+@@ -0,0 +1,1116 @@
 +/* SPDX-FileCopyrightText: 2026 blender-agent contributors
 + * SPDX-License-Identifier: GPL-3.0-or-later
 + *
@@ -4832,6 +4832,7 @@ index 00000000..23952d0c
 +#include "BKE_fcurve_driver.h"
 +#include "BKE_idprop.hh"
 +#include "BKE_image.hh"
++#include "BKE_key.hh"
 +#include "BKE_layer.hh"
 +#include "BKE_lib_id.hh"
 +#include "BKE_material.hh"
@@ -5243,17 +5244,9 @@ index 00000000..23952d0c
 +      }
 +    }
 +    auto drvs = out->append_array("drivers");
-+    if (ob->adt) {
-+      for (const FCurve &df : ob->adt->drivers) {
-+        if (!df.driver) continue;
-+        auto dd = drvs->append_dict();
-+        dd->append_str("data_path", df.rna_path().c_str());
-+        dd->append_int("index", df.array_index);
-+        dd->append_str("expression", df.driver->expression);
-+        dd->append_bool("is_simple_expression", BKE_driver_has_simple_expression(df.driver));
-+        dd->append_bool("is_valid", (df.driver->flag & DRIVER_FLAG_INVALID) == 0);
-+      }
-+    }
++    append_id_drivers(*drvs, &ob->id, "object");
++    append_id_drivers(*drvs, static_cast<ID *>(ob->data), "data");
++    if (Key *key = BKE_key_from_object(ob)) append_id_drivers(*drvs, &key->id, "shape_keys");
 +    auto fcs = out->append_array("fcurves");
 +    if (ob->adt && ob->adt->action) {
 +      const animrig::Action &act = ob->adt->action->wrap();
@@ -5276,6 +5269,61 @@ index 00000000..23952d0c
 +
 +  if (std::strcmp(op, "health_facts") == 0) {
 +    return ba_health_facts_json(C, d, out_json);
++  }
++
++  if (std::strcmp(op, "rna_children") == 0) {
++    /* What an RNA path offers, for rna.get / rna.set NOT_FOUND details: a collection's keys or a
++     * struct's property identifiers ("" = bpy.data). kind "null" is a pointer set to None. */
++    const std::string path = d ? std::string(d->lookup_str("path").value_or("")) : "";
++    constexpr int64_t cap = 100;
++    auto out = std::make_shared<DictionaryValue>();
++    auto avail = out->append_array("available");
++    int64_t total = 0;
++    PointerRNA ptr{}, sptr{};
++    PropertyRNA *prop = nullptr, *sprop = nullptr;
++    int index = -1;
++    const bool resolved = !path.empty() &&
++                          resolve_rna_root_and_path(C, path.c_str(), &ptr, &prop, &index) && prop;
++    if (resolved && RNA_property_type(prop) == PROP_COLLECTION && path.back() != ']') {
++      out->append_str("kind", "collection");
++      RNA_PROP_BEGIN (&ptr, itemptr, prop) {
++        if (total < cap) {
++          char *name = RNA_struct_name_get_alloc(&itemptr, nullptr, 0, nullptr);
++          if (name) {
++            std::string key;
++            for (const char *c = name; *c; c++) {
++              if (ELEM(*c, '"', '\\')) key += '\\';
++              key += *c;
++            }
++            avail->append_str("[\"" + key + "\"]");
++            MEM_delete(name);
++          }
++          else {
++            avail->append_str("[" + std::to_string(total) + "]");
++          }
++        }
++        total++;
++      }
++      RNA_PROP_END;
++    }
++    else if (path.empty() ||
++             resolve_rna_root_and_path(C, (path + ".rna_type").c_str(), &sptr, &sprop, &index))
++    {
++      if (path.empty()) sptr = RNA_main_pointer_create(bmain);
++      out->append_str("kind", "struct");
++      out->append_str("rna_type", RNA_struct_identifier(sptr.type));
++      RNA_STRUCT_BEGIN_SKIP_RNA_TYPE (&sptr, p) {
++        if (total++ < cap) avail->append_str(RNA_property_identifier(p));
++      }
++      RNA_STRUCT_END;
++    }
++    else {
++      out->append_str("kind",
++                      resolved && RNA_property_type(prop) == PROP_POINTER ? "null" : "value");
++    }
++    out->append_int("total", total);
++    *out_json = dup_cstr(serialize_json_val(*out));
++    return BA_OK;
 +  }
 +
 +  if (std::strcmp(op, "validate_facts") == 0) {
@@ -5852,10 +5900,10 @@ index 00000000..23952d0c
 +}  // extern "C"
 diff --git a/source/creator/ba_shim_health.cc b/source/creator/ba_shim_health.cc
 new file mode 100644
-index 00000000..11edc826
+index 00000000..a9d7be3c
 --- /dev/null
 +++ b/source/creator/ba_shim_health.cc
-@@ -0,0 +1,369 @@
+@@ -0,0 +1,487 @@
 +/* SPDX-FileCopyrightText: 2026 blender-agent authors
 + *
 + * SPDX-License-Identifier: GPL-2.0-or-later */
@@ -5886,6 +5934,7 @@ index 00000000..11edc826
 +
 +#include "BKE_anim_data.hh"
 +#include "BKE_fcurve_driver.h"
++#include "RNA_prototypes.hh"
 +#include "BKE_idtype.hh"
 +#include "BKE_image.hh"
 +#include "BKE_layer.hh"
@@ -5918,11 +5967,11 @@ index 00000000..11edc826
 +}
 +
 +/* Why Blender considers a driver broken, mirroring the Drivers editor's error labels; nullptr when
-+ * the driver is fine. */
-+const char *driver_error(ID *id, const FCurve &fcu, const DriverVar **r_var)
++ * the driver is fine. r_var / r_target: index of the offending variable / target, or -1. */
++const char *driver_error(ID *id, const FCurve &fcu, int *r_var, int *r_target)
 +{
 +  const ChannelDriver *driver = fcu.driver;
-+  *r_var = nullptr;
++  *r_var = *r_target = -1;
 +  PointerRNA id_ptr = RNA_id_pointer_create(id);
 +  PointerRNA ptr;
 +  PropertyRNA *prop = nullptr;
@@ -5941,17 +5990,20 @@ index 00000000..11edc826
 +  if (driver->flag & DRIVER_FLAG_PYTHON_BLOCKED) {
 +    return "python_blocked";
 +  }
++  int var_index = 0;
 +  for (const DriverVar &dvar : driver->variables) {
 +    if (dvar.flag & (DVAR_FLAG_ERROR | DVAR_ALL_INVALID_FLAGS)) {
-+      *r_var = &dvar;
++      *r_var = var_index;
 +      return "invalid_variable";
 +    }
 +    for (int i = 0; i < dvar.num_targets; i++) {
 +      if (dvar.targets[i].flag & DTAR_FLAG_INVALID) {
-+        *r_var = &dvar;
++        *r_var = var_index;
++        *r_target = i;
 +        return "invalid_target";
 +      }
 +    }
++    var_index++;
 +  }
 +  if (driver->flag & DRIVER_FLAG_INVALID) {
 +    return driver->type == DRIVER_TYPE_PYTHON ? "invalid_expression" : "invalid_target";
@@ -5964,11 +6016,16 @@ index 00000000..11edc826
 +  auto items = out.append_array("invalid_drivers");
 +  int64_t total = 0;
 +  BKE_animdata_main_cb(bmain, [&](ID *id, AnimData *adt) {
++    int fcurve_index = -1;
 +    for (const FCurve &fcu : adt->drivers) {
++      fcurve_index++;
 +      if (!fcu.driver) continue;
-+      const DriverVar *dvar = nullptr;
-+      const char *reason = driver_error(id, fcu, &dvar);
++      int var_index, target_index;
++      const char *reason = driver_error(id, fcu, &var_index, &target_index);
 +      if (!reason) continue;
++      const DriverVar *dvar = var_index < 0 ? nullptr :
++                                              static_cast<const DriverVar *>(BLI_findlink(
++                                                  &fcu.driver->variables, var_index));
 +      if (limit == 0 || total < limit) {
 +        /* Embedded node trees report their owner (material, world, ...) and a node_tree. path. */
 +        ID *owner = (id->flag & ID_FLAG_EMBEDDED_DATA) ? BKE_id_owner_get(id) : nullptr;
@@ -5985,6 +6042,30 @@ index 00000000..11edc826
 +          d->append_str("expression", fcu.driver->expression);
 +        }
 +        if (dvar) d->append_str("variable", dvar->name);
++        if (dvar && target_index >= 0) {
++          const DriverTarget &dtar = dvar->targets[target_index];
++          auto t = d->append_dict("target");
++          if (dtar.id) t->append_str("id", dtar.id->name + 2);
++          else t->append("id", std::make_shared<NullValue>());
++          if (ELEM(dvar->type, DVAR_TYPE_SINGLE_PROP, DVAR_TYPE_CONTEXT_PROP) && dtar.rna_path) {
++            t->append_str("data_path", dtar.rna_path);
++          }
++          else if (dtar.pchan_name[0]) {
++            t->append_str("bone", dtar.pchan_name);
++          }
++        }
++        /* rna.set path of the broken part: target, variable, driver settings or the F-curve. */
++        std::string rna_path = driver_rna_path(id, fcurve_index);
++        if (!rna_path.empty()) {
++          if (dvar) {
++            rna_path += ".driver.variables[" + std::to_string(var_index) + "]";
++            if (target_index >= 0) rna_path += ".targets[" + std::to_string(target_index) + "]";
++          }
++          else if (!STR_ELEM(reason, "invalid_data_path", "invalid_array_index")) {
++            rna_path += ".driver";
++          }
++          d->append_str("rna_path", rna_path);
++        }
 +      }
 +      total++;
 +    }
@@ -6196,6 +6277,91 @@ index 00000000..11edc826
 +
 +namespace blender::ba_internal {
 +
++std::string driver_rna_path(ID *id, int fcurve_index)
++{
++  std::string path = RNA_path_full_ID_py(id);
++  constexpr StringRef prefix = "bpy.data.";
++  if (!StringRef(path).startswith(prefix)) return "";
++  return path.substr(prefix.size()) + ".animation_data.drivers[" + std::to_string(fcurve_index) +
++         "]";
++}
++
++static const char *rna_enum_ident(PointerRNA *ptr, const char *prop_name)
++{
++  const char *ident = "";
++  if (PropertyRNA *prop = RNA_struct_find_property(ptr, prop_name)) {
++    RNA_property_enum_identifier(nullptr, ptr, prop, RNA_property_enum_get(ptr, prop), &ident);
++  }
++  return ident;
++}
++
++void append_id_drivers(ArrayValue &arr, ID *id, const char *source)
++{
++  AnimData *adt = id ? BKE_animdata_from_id(id) : nullptr;
++  if (!adt) return;
++  int fcurve_index = -1;
++  for (FCurve &fcu : adt->drivers) {
++    fcurve_index++;
++    if (!fcu.driver) continue;
++    ChannelDriver *driver = fcu.driver;
++    auto dd = arr.append_dict();
++    dd->append_str("source", source);
++    dd->append_str("data_path", fcu.rna_path().c_str());
++    dd->append_int("index", fcu.array_index);
++    dd->append_str("rna_path", driver_rna_path(id, fcurve_index));
++    dd->append_str("expression", driver->expression);
++    dd->append_bool("is_simple_expression", BKE_driver_has_simple_expression(driver));
++    dd->append_bool("is_valid", (driver->flag & DRIVER_FLAG_INVALID) == 0);
++    auto vars = dd->append_array("variables");
++    for (DriverVar &dvar : driver->variables) {
++      PointerRNA vptr = RNA_pointer_create_discrete(id, RNA_DriverVariable, &dvar);
++      auto vd = vars->append_dict();
++      vd->append_str("name", dvar.name);
++      vd->append_str("type", rna_enum_ident(&vptr, "type"));
++      vd->append_bool("is_valid", (dvar.flag & (DVAR_FLAG_ERROR | DVAR_ALL_INVALID_FLAGS)) == 0);
++      auto targets = vd->append_array("targets");
++      for (int i = 0; i < dvar.num_targets; i++) {
++        DriverTarget &dtar = dvar.targets[i];
++        PointerRNA tptr = RNA_pointer_create_discrete(id, RNA_DriverTarget, &dtar);
++        auto td = targets->append_dict();
++        td->append_str("id_type", rna_enum_ident(&tptr, "id_type"));
++        if (dtar.id) td->append_str("id", dtar.id->name + 2);
++        else td->append("id", std::make_shared<NullValue>());
++        /* Only the settings this variable type uses, as in the Drivers editor. */
++        switch (dvar.type) {
++          case DVAR_TYPE_CONTEXT_PROP:
++            td->append_str("context_property", rna_enum_ident(&tptr, "context_property"));
++            ATTR_FALLTHROUGH;
++          case DVAR_TYPE_SINGLE_PROP:
++            td->append_str("data_path", dtar.rna_path ? dtar.rna_path : "");
++            break;
++          case DVAR_TYPE_TRANSFORM_CHAN:
++            td->append_str("bone_target", dtar.pchan_name);
++            td->append_str("transform_type", rna_enum_ident(&tptr, "transform_type"));
++            td->append_str("transform_space", rna_enum_ident(&tptr, "transform_space"));
++            if (ELEM(dtar.transChan,
++                     DTAR_TRANSCHAN_ROTX,
++                     DTAR_TRANSCHAN_ROTY,
++                     DTAR_TRANSCHAN_ROTZ,
++                     DTAR_TRANSCHAN_ROTW))
++            {
++              td->append_str("rotation_mode", rna_enum_ident(&tptr, "rotation_mode"));
++            }
++            break;
++          case DVAR_TYPE_LOC_DIFF:
++            td->append_str("bone_target", dtar.pchan_name);
++            td->append_str("transform_space", rna_enum_ident(&tptr, "transform_space"));
++            break;
++          default:
++            td->append_str("bone_target", dtar.pchan_name);
++            break;
++        }
++        td->append_bool("is_valid", (dtar.flag & DTAR_FLAG_INVALID) == 0);
++      }
++    }
++  }
++}
++
 +int32_t ba_health_facts_json(bContext *C, const DictionaryValue *payload, char **out_json)
 +{
 +  Main *bmain = CTX_data_main(C);
@@ -6227,10 +6393,10 @@ index 00000000..11edc826
 +}  // namespace blender::ba_internal
 diff --git a/source/creator/ba_shim_internal.hh b/source/creator/ba_shim_internal.hh
 new file mode 100644
-index 00000000..e617195c
+index 00000000..014b2f14
 --- /dev/null
 +++ b/source/creator/ba_shim_internal.hh
-@@ -0,0 +1,95 @@
+@@ -0,0 +1,100 @@
 +/* SPDX-FileCopyrightText: 2026 blender-agent contributors
 + * SPDX-License-Identifier: GPL-3.0-or-later
 + */
@@ -6288,6 +6454,11 @@ index 00000000..e617195c
 +                                                       PropertyRNA *prop,
 +                                                       int index);
 +void ba_mark_scene_mutated(bool drop_persistent = false);
++/** rna.get / rna.set path of driver F-curve `fcurve_index` of `id` (e.g.
++ * objects["Cube"].animation_data.drivers[0]); empty when the ID has no bpy.data path. */
++std::string driver_rna_path(ID *id, int fcurve_index);
++/** object_detail entries for the drivers of `id`, with variables and targets (ba_shim_health.cc). */
++void append_id_drivers(io::serialize::ArrayValue &arr, ID *id, const char *source);
 +/** inspect op "health_facts" (ba_shim_health.cc). */
 +int32_t ba_health_facts_json(bContext *C,
 +                             const io::serialize::DictionaryValue *payload,
