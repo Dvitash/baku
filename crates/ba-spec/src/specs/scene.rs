@@ -211,11 +211,11 @@ pub fn specs() -> Vec<CommandSpec> {
         CommandSpec {
             name: "scene.inspect".into(),
             category: "scene".into(),
-            summary: "Return a compact, agent-friendly overview of the current scene and its objects.".into(),
+            summary: "Return an overview of the scene and every object (type, transform, parent, modifiers, materials; bounds optional). Use it first to find names; scene.object_inspect for one object in depth.".into(),
             description: "Reads bpy.data without changing it. Returns render settings (engine, resolution, samples, frames, FPS), active camera and world, collections, material names, and one summary row per object: type, local transform, parent, render visibility, modifiers, constraints, material slots and custom properties. Optional filters narrow the object list by type, name prefix and count. include_bounds=true adds depsgraph-evaluated world-space bounding boxes for the returned objects.".into(),
             when_to_use: "Use first when you need a map of the scene or to find object names before editing. Use scene.object_inspect for one object's deep detail (drivers, fcurves, mesh stats, exact bounds); use scene.validate to find health problems rather than to describe content; use snapshot.diff to see changes against a baseline.".into(),
             side_effects: "None. include_bounds=true forces a depsgraph evaluation but does not persist anything.".into(),
-            cost_hint: "~0.25 ms for 122 objects without bounds; add ~0.4-1 ms when include_bounds=true. Filters reduce serialization time, not the scene walk.".into(),
+            cost_hint: "Cheap; include_bounds:true adds an evaluation.".into(),
             params_schema: inspect_schema,
             result_schema: json!({
                 "type": "object",
@@ -260,11 +260,11 @@ pub fn specs() -> Vec<CommandSpec> {
         CommandSpec {
             name: "scene.object_inspect".into(),
             category: "scene".into(),
-            summary: "Deep-inspect one object: world matrix, bounds, mesh stats, properties, drivers and fcurves.".into(),
+            summary: "Return one object's full detail at a frame: world matrix, evaluated bounds, mesh stats, custom properties, drivers and F-curves. Use it instead of Python probe scripts.".into(),
             description: "Returns one object's raw local transform (radians and degrees), evaluated 4x4 world matrix, depsgraph world-space bounding box, mesh statistics, custom properties with their UI metadata (min/max/default/description), modifiers, constraints, material slots, drivers and fcurves. frame=N evaluates the object at that frame and restores the scene's current frame before returning.".into(),
             when_to_use: "Use when you need exact geometry, evaluated bounds, driver expressions or keyframe data for a single object, for example to debug a driver or verify a placement. Use scene.inspect for a whole-scene overview; use rna.get for arbitrary RNA properties not covered here; use anim.pose_eval to evaluate poses without inspecting.".into(),
             side_effects: "With frame=N the scene frame is temporarily changed and restored; no persistent scene change. Evaluates the depsgraph to obtain world matrix and bounds.".into(),
-            cost_hint: "< 1 ms for one object; ~0.5-1 ms extra when bounds are evaluated.".into(),
+            cost_hint: "Cheap.".into(),
             params_schema: json!({
                 "type": "object",
                 "properties": {
@@ -368,11 +368,11 @@ pub fn specs() -> Vec<CommandSpec> {
         CommandSpec {
             name: "scene.validate".into(),
             category: "scene".into(),
-            summary: "Run deterministic scene health checks and return structured errors and warnings.".into(),
+            summary: "Run read-only scene health checks (drivers, dependency cycles, missing images, missing materials, zero scale, ...) and return errors and warnings. Use it before long renders or hand-off.".into(),
             description: "Checks for a missing active camera, non-simple object drivers, invalid drivers on any datablock (with the reason), dependency cycles (warning), zero-energy lights, empty meshes, missing image files, invalid render resolution/samples, render-visible geometry without a material (info) and zero-scale objects. Drivers, cycles, images, missing materials and zero scale are the same facts python.exec / python.run_file report in their health block. ok is true when there are no errors; warnings and info notes do not make ok false. Zero scale is reported as severity info (it is a common way to hide an object; hide_render / hide_viewport are the alternative that keeps the transform) and counts only in info_count. Every issue carries severity, a machine-readable code, the offending object/datablock (or null), and a human-readable message.".into(),
             when_to_use: "Use before rendering or handing off a scene, and after batch edits, to catch problems that would waste a render. Use scene.inspect to read settings/objects, and scene.object_inspect to investigate one reported object. Validation is read-only, so it is safe to run repeatedly.".into(),
             side_effects: "None; read-only checks. Consulted image paths and driver validity are not modified.".into(),
-            cost_hint: "~1-2 ms for a 122-object scene; grows with drivers, fcurves and objects.".into(),
+            cost_hint: "Cheap; grows with drivers, F-curves and objects.".into(),
             params_schema: json!({"type": "object", "properties": {}, "additionalProperties": false}),
             result_schema: json!({
                 "type": "object",

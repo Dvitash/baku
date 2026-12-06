@@ -84,11 +84,11 @@ pub fn specs() -> Vec<CommandSpec> {
         CommandSpec {
             name: "compositor.configure".into(),
             category: "compositor".into(),
-            summary: "Enable or disable the scene compositor and ensure its node tree exists.".into(),
+            summary: "Turn the scene compositor on or off, set its device and precision, and make sure its node tree exists. Use compositor.apply to edit the nodes.".into(),
             description: "Toggles the scene compositor at render time and prepares its node tree. enabled maps to scene.render.use_compositing (does the compositor run after rendering); use_nodes ensures scene.use_nodes is on and creates an empty compositor node tree when missing so compositor.apply can populate it. Only the supplied flags change. Inspect node contents with compositor.apply results or schema.describe; use compositor.apply to author nodes and links.".into(),
             when_to_use: "Use to switch compositing on or off and to materialize the compositor node tree before compositor.apply. Use nodegraph.apply with target 'COMPOSITOR' only for generic node-graph edits; compositor.apply is the compositor-specific declarative path.".into(),
             side_effects: "Mutates scene.render.use_compositing and scene.use_nodes and may create an empty compositor node tree. Marks the scene dirty. Enabling compositing with no Composite output node can produce a black render, so pair it with compositor.apply.".into(),
-            cost_hint: "< 1 ms".into(),
+            cost_hint: "Cheap.".into(),
             params_schema: json!({
                 "type": "object",
                 "properties": {
@@ -138,11 +138,11 @@ pub fn specs() -> Vec<CommandSpec> {
         CommandSpec {
             name: "compositor.apply".into(),
             category: "compositor".into(),
-            summary: "Apply a declarative compositor node graph (replace or patch) to the scene.".into(),
+            summary: "Build or patch the scene compositor node graph declaratively (glare, grading, lens effects, passes). Use nodegraph.apply for shader, world or geometry-nodes graphs.".into(),
             description: "Builds compositor nodes and links from a declarative description on the scene's compositor node tree. mode='replace' clears the existing tree first (the usual authoring path), while mode='patch' adds to the existing graph and rewires the listed sockets. Nodes are identified by caller-chosen id (defaulting to type), and links reference those ids or node names plus socket names/identifiers. Input socket values and node RNA properties can be set in the same call, so a complete comp (Render Layers -> Glare/Bloom -> Color Balance -> Composite) is one atomic request. The call ensures scene.use_nodes and render.use_compositing are on. Returns the resulting graph: nodes, links, interface sockets, node/link counts, created/updated/removed node names and mode; a live socket error names the node and available sockets.".into(),
             when_to_use: "Use to author post-processing (glare, bloom, color grading, lens distortion, overlays, compositing passes) declaratively. Use nodegraph.apply for shader or geometry node trees, and compositor.configure alone when you only need to bypass or enable compositing.".into(),
             side_effects: "With mode='replace' deletes existing compositor nodes and links; always adds/removes nodes and links, enables scene.use_nodes and scene.render.use_compositing, and marks the scene dirty. Recommend snapshot.save before a replace of a hand-authored comp.".into(),
-            cost_hint: "< 1 ms to build; compositing itself runs at render time and adds per-frame cost".into(),
+            cost_hint: "Cheap to build; compositing adds cost to every render.".into(),
             params_schema: json!({
                 "type": "object",
                 "properties": {

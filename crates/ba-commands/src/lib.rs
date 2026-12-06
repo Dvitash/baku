@@ -92,7 +92,7 @@ impl HandlerRegistry {
         let cmd_names = self.names();
         let gpu = handlers::gpu::settings(config, engine.gpu_enabled());
         let prev_dirty = state.dirty;
-        if spec.mutating {
+        if spec.mutating && !is_dry_run(cmd, &clean_params) {
             state.dirty = true;
         }
         let mut ctx = CommandContext {
@@ -118,5 +118,13 @@ impl HandlerRegistry {
 impl Default for HandlerRegistry {
     fn default() -> Self {
         Self::new()
+    }
+}
+
+/// A mutating command called in its report-only mode leaves the session clean.
+fn is_dry_run(cmd: &str, params: &Value) -> bool {
+    match cmd {
+        "camera.fit" => params.get("apply").and_then(Value::as_bool) != Some(true),
+        _ => false,
     }
 }

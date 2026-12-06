@@ -52,7 +52,7 @@ pub fn properties() -> Map<String, Value> {
     let mut props = Map::new();
     props.insert(
         "background".into(),
-        json!({"type": "boolean", "default": false, "description": "Run this command as a background job: the call returns {job_id, state} at once; then use job.wait, job.status or job.cancel."}),
+        json!({"type": "boolean", "default": false, "description": "Run as a background job: returns {job_id} at once; then job.wait."}),
     );
     props.insert(
         "async".into(),
@@ -60,11 +60,11 @@ pub fn properties() -> Map<String, Value> {
     );
     props.insert(
         "priority".into(),
-        priority_schema("Background job priority: a label or an integer (clamped to -100..100), higher runs first (critical 20, high 10, normal 5, low 0; null or absent = normal). Ignored without background."),
+        priority_schema("Job priority, higher first: a label or an integer clamped to -100..100 (critical 20, high 10, normal 5 = default, low 0). Background only."),
     );
     props.insert(
         "job_name".into(),
-        json!({"type": "string", "description": "Background job name shown by job.list and job.status (same as job.name). Ignored without background."}),
+        json!({"type": "string", "description": "Job name shown by job.list and job.status. Background only."}),
     );
     props.insert(
         "job".into(),

@@ -8,6 +8,43 @@
 > `ba commands`, `ba describe <command>`, `ba search <text>` and the generated
 > `docs/COMMANDS.md` as the single source of truth for parameters.
 
+## Fast path: use these instead of scripts and loops
+
+```bash
+# Long work: queue it and block on the job; never sleep-loop or poll job.status.
+ba render.sequence --frame_start 1 --frame_end 48 --out_dir /tmp/seq --background   # -> job_id
+ba job.wait --job_id job-000001 --timeout_s 600
+
+# One object's world matrix, bounds, mesh stats, drivers and F-curves at a frame.
+ba scene.object_inspect --name Hero --frame 24
+
+# Shots: camera-bound markers define them; one preview tile per shot.
+ba marker.add --name sh010 --frame 1 --camera CamA
+ba marker.shots
+ba render.contact_sheet --shots --out /tmp/shots.png
+
+# Spatial questions without rendering.
+ba camera.project --objects '["Hero"]' --frame_start 1 --frame_end 48   # in frame? cropped?
+ba camera.visible                                                       # what the camera sees
+ba camera.fit --objects '["Hero"]' --fill 0.6                           # dry run; --apply writes it
+ba scene.raycast --origin '[0, 0, 10]' --direction '[0, 0, -1]'
+ba object.drop --name Crate                                             # rest on the surface below
+ba scene.overlaps --exact
+
+# Checkpoints instead of rebuilding.
+ba snapshot.save --name before-light
+ba snapshot.diff --name before-light
+ba snapshot.restore --name before-light
+```
+
+- After `python.exec` / `python.run_file`, read the result's `health` block (invalid
+  drivers, dependency cycles, missing images and materials, zero scale, diff against the
+  previous run) instead of writing a check script; `scene.validate` reports the same facts.
+- Run renders directly. ba queues GPU work for a machine-wide slot itself (results report
+  `gpu_wait_ms`), so don't wrap ba in a GPU lock script and don't stop and restart
+  sessions around renders.
+- Not sure a command exists? `ba search <words>` before writing Python.
+
 ## 1. Mental model
 
 - **Two binaries, one engine.** `ba` (CLI/MCP client, links only libc) talks over a

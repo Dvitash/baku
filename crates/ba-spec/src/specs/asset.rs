@@ -29,11 +29,11 @@ pub fn specs() -> Vec<CommandSpec> {
         CommandSpec {
             name: "asset.import".into(),
             category: "asset".into(),
-            summary: "Import glTF/GLB, USD, Alembic, OBJ, STL, FBX or .blend data into the current scene.".into(),
+            summary: "Import glTF/GLB, USD, Alembic, OBJ, STL, FBX or .blend data into the current scene. Use session.open to replace the whole scene with a .blend instead.".into(),
             description: "Loads geometry (and, where the format supports it, materials, cameras and animation) from an exchange file into the current scene through the corresponding Blender importer. format defaults to AUTO and is inferred from the extension, so '.glb' and '.gltf' both use the glTF importer, '.usdz' uses USD, and so on. scale applies a uniform scale to the imported root(s). For .blend files the data blocks named in objects are appended by default, or linked (kept as a live reference to the source file) with link=true; omitting objects appends every object. Imported objects are linked into the active collection. Returns the created object names so a later command can move, material or render them.".into(),
             when_to_use: "Use to bring external models, props, HDRI geometry or previously saved .blend assets into the working scene. Use session.open to replace the whole scene with a .blend, and asset.export to write content back out.".into(),
             side_effects: "Reads the source file and adds objects, meshes, materials, images and optionally actions to the scene; may create a new collection for .blend appends. Marks the scene dirty. A missing path returns NotFound; an unsupported extension returns ValidationError naming the supported formats.".into(),
-            cost_hint: "~10-500 ms depending on file size and format; large USD/Alembic files can take seconds".into(),
+            cost_hint: "Grows with file size; large USD or Alembic files are slow.".into(),
             params_schema: json!({
                 "type": "object",
                 "properties": {
@@ -94,11 +94,11 @@ pub fn specs() -> Vec<CommandSpec> {
         CommandSpec {
             name: "asset.export".into(),
             category: "asset".into(),
-            summary: "Export scene objects to glTF/GLB, USD, Alembic, OBJ, STL, FBX or a .blend copy.".into(),
+            summary: "Export objects to glTF/GLB, USD, Alembic, OBJ, STL, FBX or a .blend copy. Use session.save to save the working .blend itself.".into(),
             description: "Writes selected or all exportable objects to an exchange file through the corresponding Blender exporter. format defaults to AUTO and is inferred from the extension (use .glb for a binary glTF, .gltf for text + .bin). By default every renderable object in the scene is exported; pass objects to restrict by name, or selected_only=true to export the current selection. apply_modifiers bakes visible modifier results into mesh formats when the exporter supports it, and export_animations includes actions within the optional frame_start..frame_end window. For .blend, the whole evaluated scene is written as a copy so the session keeps its current file path. Returns the path, byte size and exported object count; exporter warnings (unsupported nodes, missing images) are surfaced instead of silently dropped.".into(),
             when_to_use: "Use to deliver geometry to other tools/pipelines or to archive a .blend copy. Use session.save to persist the working .blend itself, and asset.import for the reverse direction.".into(),
             side_effects: "Writes or overwrites a file on disk and may write sidecar files (.bin, textures directory, .mtl for OBJ). Does not modify scene data. Marks nothing dirty.".into(),
-            cost_hint: "~10 ms for small meshes to seconds for multi-million-poly scenes".into(),
+            cost_hint: "Grows with geometry, animation length and format.".into(),
             params_schema: json!({
                 "type": "object",
                 "properties": {

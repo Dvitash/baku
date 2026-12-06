@@ -299,8 +299,7 @@ fn rs05_render_preview_semantics() {
         "workbench",
         "eevee_fast",
         "eevee_full",
-        "~20 ms",
-        "~280 ms",
+        "simplify",
         "recompile",
     ] {
         assert!(

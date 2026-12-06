@@ -1,10 +1,12 @@
 //! MCP tool definitions generated directly from ba-spec.
 //!
 //! The registry is the single source of truth: every command becomes one MCP
-//! tool, its description is the registry summary + description verbatim, and
-//! its inputSchema is the registry parameter schema. Agent-first metadata that
-//! has no direct MCP field (when_to_use, side effects, cost, examples) is
-//! carried in _meta so it never drifts and never gets rewritten.
+//! tool, its description is the registry summary verbatim (what it does and
+//! which neighbour to use instead; the long description stays in `ba describe`
+//! and docs/COMMANDS.md so tools/list stays small), and its inputSchema is the
+//! registry parameter schema. Agent-first metadata that has no direct MCP field
+//! (when_to_use, side effects, cost, examples) is carried in _meta so it never
+//! drifts and never gets rewritten.
 
 use ba_spec::{CommandSpec, SpecRegistry};
 use serde_json::{Value, json};
@@ -126,11 +128,11 @@ pub fn tool_definition(entry: &ToolEntry) -> Value {
     let spec = &entry.spec;
     json!({
         "name": entry.mcp_name,
-        "title": spec.summary,
-        "description": format!("{}\n\n{}", spec.summary, spec.description),
+        "title": spec.name,
+        "description": spec.summary,
         "inputSchema": input_schema(spec),
         "annotations": {
-            "title": spec.summary,
+            "title": spec.name,
             "readOnlyHint": !spec.mutating,
             "openWorldHint": false
         },

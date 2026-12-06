@@ -18,11 +18,11 @@ pub fn specs() -> Vec<CommandSpec> {
         CommandSpec {
             name: "session.ping".into(),
             category: "session".into(),
-            summary: "Health-check the daemon and return Blender version, uptime, and GPU status.".into(),
+            summary: "Check the daemon is alive and report Blender version, uptime and GPU status. Use session.info for file, dirty and snapshot details.".into(),
             description: "Cheap liveness probe that never touches scene data. Without init_gpu it is a control-plane command: the daemon answers it at once, even while a job runs or others are queued. Returns the session id, the Blender version string (for example \"5.3.0\"), seconds since the daemon started, and the GPU module status. With init_gpu=true it first initializes Blender's GPU module and reports backend, vendor and renderer; the call then costs several hundred milliseconds, binds VRAM and, like scene commands, runs after the jobs queued before it.".into(),
             when_to_use: "Use as the first call of a workflow, after a transport timeout or reconnect, or before rendering to confirm the GPU is ready. Use session.info instead when you also need scene, file, snapshot, or command-metadata details; use scene.inspect or scene.validate when the question is about scene content rather than daemon health.".into(),
             side_effects: "None with init_gpu=false. init_gpu=true initializes the GPU/offscreen render context in the daemon (VRAM stays allocated until shutdown) and is a no-op if already initialized.".into(),
-            cost_hint: "< 1 ms; init_gpu=true costs ~0.3-2 s on the first call (shader/driver setup) and < 1 ms afterwards.".into(),
+            cost_hint: "Cheap; init_gpu:true pays GPU setup on the first call.".into(),
             params_schema: json!({
                 "type": "object",
                 "properties": {
@@ -56,11 +56,11 @@ pub fn specs() -> Vec<CommandSpec> {
         CommandSpec {
             name: "session.info".into(),
             category: "session".into(),
-            summary: "Return daemon metadata: PID, uptime, open file, dirty flag, snapshots, and command list.".into(),
+            summary: "Return this session's metadata: PID, uptime, open file, dirty flag, snapshot head and command list. Use session.ping for a minimal health check.".into(),
             description: "Inspects the warm in-process session without modifying it. Reports process id, uptime, how many commands have been executed, the registered command names, whether the scene has unsaved edits, the .blend path last opened or saved (empty string for an unsaved scene), the current snapshot branch and snapshot, and how many snapshots exist.".into(),
             when_to_use: "Use at workflow start, after crash recovery, or before saving/restoring to learn which file and snapshot branch are active. Use session.ping for a minimal health check; use snapshot.list to inspect the full undo history; use scene.inspect for scene contents.".into(),
             side_effects: "None.".into(),
-            cost_hint: "< 1 ms.".into(),
+            cost_hint: "Cheap.".into(),
             params_schema: json!({"type": "object", "properties": {}, "additionalProperties": false}),
             result_schema: json!({
                 "type": "object",
@@ -92,11 +92,11 @@ pub fn specs() -> Vec<CommandSpec> {
         CommandSpec {
             name: "session.reset".into(),
             category: "session".into(),
-            summary: "Replace the scene with a clean empty EEVEE scene and set render defaults.".into(),
+            summary: "Replace the scene with a clean empty scene and default render settings. Use snapshot.restore to go back to a checkpoint instead.".into(),
             description: "Loads Blender factory settings with an empty scene and configures render resolution, EEVEE samples and scene FPS. This discards every object and datablock in memory, including unsaved edits, and clears the active filepath. Snapshots on disk survive unless clear_snapshots=true.".into(),
             when_to_use: "Use to start a brand-new scene deterministically. Use session.open to load an existing .blend instead; use snapshot.restore to undo back to a checkpoint instead; use render.configure to change render settings without discarding the scene.".into(),
             side_effects: "Destroys all in-memory objects/datablocks and the undo history inside Blender; resets the active filepath and dirty flag. clear_snapshots=true also deletes this session's RAM-backed snapshots and branches.".into(),
-            cost_hint: "~15-30 ms (factory settings reload); independent of scene size.".into(),
+            cost_hint: "Reloads factory settings; independent of scene size.".into(),
             params_schema: json!({
                 "type": "object",
                 "properties": {
@@ -129,11 +129,11 @@ pub fn specs() -> Vec<CommandSpec> {
         CommandSpec {
             name: "session.open".into(),
             category: "session".into(),
-            summary: "Open an existing .blend file into the warm daemon, replacing the current scene.".into(),
+            summary: "Open a .blend file in this session, replacing the current scene. Use asset.import to add a file's contents to the current scene.".into(),
             description: "Reads a .blend file from disk in-process (no subprocess) and makes it the active file. Returns the object count. Embedded Python scripts are NOT executed unless allow_scripts=true. The active filepath and dirty flag are updated; in-memory changes not saved or snapshotted are lost.".into(),
             when_to_use: "Use to load an existing .blend scene, or to jump back to a saved file. Use snapshot.restore for fast RAM-backed undo within this session; use session.reset for an empty scene; use asset.import for glTF/USD/FBX content into the current scene.".into(),
             side_effects: "Replaces all scene data and the active filepath. allow_scripts=true can execute arbitrary Python embedded in the file, so keep it false for untrusted files.".into(),
-            cost_hint: "~20 ms for an 11 MB scene with 122 objects; scales with file size and datablock count.".into(),
+            cost_hint: "Grows with file size and datablock count.".into(),
             params_schema: json!({
                 "type": "object",
                 "properties": {
@@ -162,11 +162,11 @@ pub fn specs() -> Vec<CommandSpec> {
         CommandSpec {
             name: "session.save".into(),
             category: "session".into(),
-            summary: "Write the current scene to a .blend file on disk.".into(),
+            summary: "Write the current scene to a .blend file. Use snapshot.save for quick in-session checkpoints.".into(),
             description: "Saves the live scene to a .blend file, creating parent directories when needed. copy=true writes the file without changing the active filepath; copy=false (default) makes path the active file and clears the dirty flag. Datablocks with zero users (for example a material no object uses) are written too, so session.open restores exactly the saved scene; they load back with zero users. Optional compression trades CPU for a smaller file.".into(),
-            when_to_use: "Use for durable hand-off to another tool or person. Use snapshot.save for fast ~3-6 ms RAM-backed checkpoints that power undo and branching; use asset.export for glTF/USD/FBX exchange formats.".into(),
+            when_to_use: "Use for durable hand-off to another tool or person. Use snapshot.save for fast RAM-backed checkpoints that power undo and branching; use asset.export for glTF/USD/FBX exchange formats.".into(),
             side_effects: "Writes or overwrites the target file. copy=false also changes the session filepath and clears dirty.".into(),
-            cost_hint: "~5-30 ms depending on scene size and compression.".into(),
+            cost_hint: "Grows with scene size and compression.".into(),
             params_schema: json!({
                 "type": "object",
                 "properties": {
@@ -196,11 +196,11 @@ pub fn specs() -> Vec<CommandSpec> {
         CommandSpec {
             name: "session.shutdown".into(),
             category: "session".into(),
-            summary: "Gracefully stop the daemon, release VRAM, and delete this session's snapshots.".into(),
+            summary: "Stop this session's daemon and its workers, freeing memory and VRAM and deleting its snapshots. Save first with session.save if you need the scene.".into(),
             description: "Answers first, then stops the socket server, cleans its RAM-backed snapshot files and its socket, and shuts Blender down. It is a control-plane command: it answers at once, does not wait for jobs, asks a running job to stop at its next safe point and cancels queued jobs. The response carries bye=true and the session id; the connection closes immediately afterwards. Unsaved changes are lost.".into(),
             when_to_use: "Use when finished with a session on a shared GPU host, or before upgrading/restarting. To keep work, call session.save or snapshot.save first. Use pool.scale size=0 to record that no warm workers are wanted while keeping this session; use session.reset to clear the scene without stopping the process.".into(),
             side_effects: "Terminates the daemon process and deletes its RAM-backed snapshots. IRREVERSIBLE for unsaved scene changes.".into(),
-            cost_hint: "~50 ms to answer and begin shutdown; the process exits shortly after.".into(),
+            cost_hint: "Answers at once; the process exits shortly after.".into(),
             params_schema: json!({"type": "object", "properties": {}, "additionalProperties": false}),
             result_schema: json!({
                 "type": "object",

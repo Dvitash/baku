@@ -259,15 +259,12 @@ fn tools_list_is_generated_verbatim_from_registry() {
                 .all(|ch| ch.is_ascii_alphanumeric() || matches!(ch, '_' | '-' | '.'))
         );
         let spec = by_mcp.get(name).expect("tool maps back to a spec");
-        assert_eq!(tool["title"], spec.summary);
-        assert_eq!(
-            tool["description"],
-            format!("{}\n\n{}", spec.summary, spec.description)
-        );
+        assert_eq!(tool["title"], spec.name);
+        assert_eq!(tool["description"], spec.summary);
         assert_eq!(tool["inputSchema"], spec.params_schema);
         assert_eq!(tool["inputSchema"]["type"], "object");
         assert_eq!(tool["annotations"]["readOnlyHint"], !spec.mutating);
-        assert_eq!(tool["annotations"]["title"], spec.summary);
+        assert_eq!(tool["annotations"]["title"], spec.name);
         assert_eq!(tool["annotations"]["openWorldHint"], false);
         assert_eq!(tool["_meta"]["blender-agent/command"], spec.name);
         assert_eq!(tool["_meta"]["blender-agent/category"], spec.category);

@@ -88,7 +88,7 @@ fn config_properties() -> Value {
         "preview_mode": {
             "type": "string",
             "enum": ["workbench", "eevee_fast", "eevee_full"],
-            "description": "Default render.preview mode: workbench ~20 ms, eevee_fast ~280 ms (simplify_subdiv=0), eevee_full production fidelity."
+            "description": "Default render.preview mode: workbench (solid shading, fastest), eevee_fast (EEVEE, subdivision simplified), eevee_full (production fidelity)."
         },
         "inline_thumbnail_max_dim": {
             "type": "integer",
@@ -101,7 +101,7 @@ fn config_properties() -> Value {
             "minimum": 0,
             "maximum": 68719476736u64,
             "default": 4294967296u64,
-            "description": "Bytes a new daemon exports as __GL_SHADER_DISK_CACHE_SIZE (NVIDIA shader disk cache budget) when that variable is not already set and an NVIDIA driver is present (other drivers ignore it, so it is never exported for them); an existing value always wins. The driver default of 1 GiB is shared by every daemon, so on a busy machine other scenes' shaders evict yours and each fresh daemon recompiles (one measured example: a 58-material contact sheet took ~9 s/frame cold vs ~0.3 s warm). 0 leaves the driver default. Applies to new daemons."
+            "description": "NVIDIA shader disk cache budget in bytes, exported to new daemons as __GL_SHADER_DISK_CACHE_SIZE when that variable is unset and an NVIDIA driver is present. A larger budget stops other scenes' shaders evicting yours. 0 leaves the driver default."
         },
         "python_health": {
             "type": "boolean",
@@ -113,14 +113,14 @@ fn config_properties() -> Value {
             "minimum": 0,
             "maximum": 64,
             "default": 2,
-            "description": "Machine-wide GPU slots. A GPU session takes one slot only while a command renders (render.*, pool.prewarm, the pool.scale VRAM probe, ops.call render/bake operators) and releases it when the command ends; its pool workers render under that slot. When every slot is taken, renders queue inside the daemon and report gpu_wait_ms. Shared by every process using the same gpu_slot_prefix. 0 turns admission off. Env BLENDER_AGENT_GPU_SLOTS."
+            "description": "Machine-wide GPU slots, shared by every process with the same gpu_slot_prefix. A GPU session holds one only while a command renders (its pool workers render under it); when all are taken, renders queue and report gpu_wait_ms. 0 turns admission off. Env BLENDER_AGENT_GPU_SLOTS."
         },
         "gpu_min_free_mib": {
             "type": "integer",
             "minimum": 0,
             "maximum": 1048576,
             "default": 0,
-            "description": "After getting a slot, a render also waits until the card reports at least this much free VRAM (MiB). The reading is the whole card's free memory, so VRAM held by idle warm daemons and other programs counts as used. 0 = no check. Where VRAM cannot be measured (only NVIDIA via nvidia-smi is supported) the check is skipped and the first render reports a VRAM_UNKNOWN warning. Env BLENDER_AGENT_GPU_MIN_FREE_MIB."
+            "description": "Free VRAM (MiB, whole card, so other programs' use counts) a render waits for after getting a slot. 0 = no check. Where VRAM cannot be measured (nvidia-smi only) the check is skipped with a VRAM_UNKNOWN warning. Env BLENDER_AGENT_GPU_MIN_FREE_MIB."
         },
         "gpu_slot_prefix": {
             "type": ["string", "null"],
@@ -159,11 +159,11 @@ pub fn specs() -> Vec<CommandSpec> {
         CommandSpec {
             name: "config.get".into(),
             category: "config".into(),
-            summary: "Return the effective daemon configuration and the built-in defaults.".into(),
+            summary: "Return the effective daemon configuration and the built-in defaults. Use pool.status for live worker state rather than configured values.".into(),
             description: "Reports the live configuration: engine/device defaults, worker pool size, shader prewarm and cache directory, client and Python timeouts, idle shutdown, log level, preview mode, and inline thumbnail size. 'config' is the effective value after the config file and environment overrides; 'defaults' is the built-in baseline useful for deciding what to reset.".into(),
             when_to_use: "Use before changing settings, to explain runtime behavior (for example why previews are using a particular mode), or to compare against defaults. Use config.set to change values, config.reset to return to defaults, and pool.status for live worker-pool state rather than configured pool_size.".into(),
             side_effects: "None.".into(),
-            cost_hint: "< 1 ms.".into(),
+            cost_hint: "Cheap.".into(),
             params_schema: json!({"type": "object", "properties": {}, "additionalProperties": false}),
             result_schema: json!({
                 "type": "object",
@@ -183,11 +183,11 @@ pub fn specs() -> Vec<CommandSpec> {
         CommandSpec {
             name: "config.set".into(),
             category: "config".into(),
-            summary: "Update one or more configuration values and persist them for future daemons.".into(),
+            summary: "Set daemon configuration values (preview mode, timeouts, GPU slots, pool size, ...) and persist them for future daemons. Use render.configure for the scene's own render settings.".into(),
             description: "Applies a partial map of configuration keys to the running daemon and saves the values to the user config file so newly spawned daemons inherit them. Unlisted keys are unchanged; values are validated against the documented types and ranges. Runtime effects depend on the key: timeouts/log level/preview mode/thumbnail size apply immediately, pool_size and prewarm_shaders affect the supervisor's warm pool, and cache_dir/idle_shutdown_secs/default engine/device apply to new daemons. Changing default_engine does NOT retarget the currently open scene's render engine.".into(),
             when_to_use: "Use to tune the environment once (for example preview_mode=workbench, python_timeout_ms=1800000) rather than repeating per-command parameters. Use render.configure for the active scene's engine/resolution/samples; use pool.scale to change pool size right now; use config.reset to undo overrides.".into(),
             side_effects: "Writes the user config file (for example ~/.config/blender-agent/config.json) and mutates the live config. Persisted settings outlive this daemon. Some changes (pool size, prewarm, cache dir) trigger supervisor work or only affect future daemons; none of them alter scene data.".into(),
-            cost_hint: "< 1 ms to apply; persisting the JSON file adds ~1-5 ms. Supervisor-triggered worker changes can take 150-700 ms per worker.".into(),
+            cost_hint: "Cheap; changing pool settings may start or stop workers.".into(),
             params_schema: {
                 let mut props = match config_properties() {
                     Value::Object(map) => map,
@@ -217,7 +217,7 @@ pub fn specs() -> Vec<CommandSpec> {
                 );
                 props.insert(
                     "apply_engine".into(),
-                    json!({"type": "boolean", "default": true, "description": "Apply a cycles_device change to this session's engine now. Pass false to store the preference without touching this session. A GPU-free session (gpu = false) only stores a GPU backend preference and keeps Cycles on the CPU."}),
+                    json!({"type": "boolean", "default": true, "description": "Apply a cycles_device change to this session now; false only stores the preference. A GPU-free session only stores a GPU backend and keeps Cycles on the CPU."}),
                 );
                 json!({
                     "type": "object",
@@ -245,11 +245,11 @@ pub fn specs() -> Vec<CommandSpec> {
         CommandSpec {
             name: "config.reset".into(),
             category: "config".into(),
-            summary: "Reset selected configuration keys (or all keys) to built-in defaults.".into(),
+            summary: "Reset given configuration keys, or all of them, to the built-in defaults. Use config.set to set explicit values.".into(),
             description: "Removes persisted overrides for the listed keys and restores their built-in defaults, or resets every key when 'keys' is omitted. Returns the keys that changed and the resulting effective configuration. Environment overrides still win over the file, so a key can remain at its environment value after a reset; that is reported through the effective config.".into(),
             when_to_use: "Use to undo a tuning experiment, recover from a bad persisted value, or return a machine to known defaults. Use config.set to set explicit values; use config.get to see effective values and defaults without changing anything.".into(),
             side_effects: "Rewrites the user config file and mutates the live config. Does not touch scene data, snapshots, or running jobs. A pool or timeout change takes effect as described for config.set.".into(),
-            cost_hint: "< 1 ms to apply; ~1-5 ms to persist the config file.".into(),
+            cost_hint: "Cheap; persisting writes one small file.".into(),
             params_schema: json!({
                 "type": "object",
                 "properties": {

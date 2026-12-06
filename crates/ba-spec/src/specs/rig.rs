@@ -158,11 +158,11 @@ pub fn specs() -> Vec<CommandSpec> {
         CommandSpec {
             name: "rig.define_controls".into(),
             category: "rig".into(),
-            summary: "Create or update typed custom-property controls on an object.".into(),
+            summary: "Create or update typed custom-property controls (bounds, defaults, tooltips) on an object. Use rig.drive to wire them to other properties.".into(),
             description: "Bulk-defines rig controls as custom properties on one object and configures their UI metadata: hard/soft min and max, description, subtype, drag step and display precision through obj.id_properties_ui(). Existing properties are updated in place; when 'default' is supplied the current value is set to it. This is the canonical way for an agent to expose a minted control panel (for example on a plain-axes empty) that drivers or animation can target. Use anim.keyframe on '[\"control_name\"]' to animate the values and rig.drive to wire them into transforms.".into(),
             when_to_use: "Use to author or update agent-facing rig controls before driving or keying them. Prefer this over rna.set for custom properties because it also sets bounds, subtype and tooltips. Use object.create for real geometry and rig.drive for the wiring.".into(),
             side_effects: "Creates or modifies custom properties and their UI metadata on the target object; with create_empty_if_missing it may create a new empty object in the active collection. Marks the scene dirty.".into(),
-            cost_hint: "< 1 ms for a typical 2-10 control rig".into(),
+            cost_hint: "Cheap.".into(),
             params_schema: json!({
                 "type": "object",
                 "properties": {
@@ -262,11 +262,11 @@ pub fn specs() -> Vec<CommandSpec> {
         CommandSpec {
             name: "rig.drive".into(),
             category: "rig".into(),
-            summary: "Attach a guarded driver (simple expression enforced) to an object property.".into(),
+            summary: "Add a driver so an object property follows a simple expression of controls or other objects' transforms. Use anim.keyframe for authored motion and constraint.add for standard relationships.".into(),
             description: "Adds or replaces a SCRIPTED driver on an object's RNA data_path, optionally on one array index. Driver variables may read a single property (SINGLE_PROP), one transform channel (TRANSFORMS), or the difference between two objects (LOC_DIFF / ROTATION_DIFF). Immediately after configuring the expression and variables, the driver's is_simple_expression flag is checked; unsafe Python expressions are removed and rejected with DRIVER_UNSAFE unless allow_python_expr=true is passed. Simple-expression drivers evaluate in saved .blend files without Python auto-execution, so they are the default and strongly preferred for rigs that must load safely elsewhere. Blender stores at most 255 characters of expression (ChannelDriver.expression is char[256]); longer expressions are rejected with VALIDATION_ERROR naming the driver (object.data_path[index]) instead of being silently truncated, and expressions that do not compile are rejected with VALIDATION_ERROR and the SyntaxError. After the depsgraph evaluates the new driver its validity flag is read back: a driver Blender marks invalid (a Python or math error at evaluation) is removed and reported as BLENDER_ERROR. Exception: with allow_python_expr and Python auto-execution disabled, Blender blocks any Python driver outside its restricted namespace; such a driver is kept and returned with is_valid=false, python_blocked=true.".into(),
             when_to_use: "Use to make one property follow a control property or another object's transform without keyframes. Use anim.keyframe when motion should be authored and baked into F-curves instead; use constraint.add for standard mechanical relationships (Copy Location, Track To) that do not need custom math.".into(),
             side_effects: "Creates or replaces a driver F-curve on the object and re-evaluates the dependency graph. With allow_python_expr it installs an expression that requires Python auto-execution when the file is loaded.".into(),
-            cost_hint: "< 1 ms per driver; driver evaluation is ~0.4 ms for 122 objects / 78 drivers".into(),
+            cost_hint: "Cheap per driver; drivers are evaluated on every scene update.".into(),
             params_schema: json!({
                 "type": "object",
                 "properties": {
@@ -364,11 +364,11 @@ pub fn specs() -> Vec<CommandSpec> {
         CommandSpec {
             name: "rig.undrive".into(),
             category: "rig".into(),
-            summary: "Remove drivers from an object property, or every driver on the object.".into(),
+            summary: "Remove drivers from one object property, or every driver on the object. Use constraint.remove for constraints.".into(),
             description: "Removes driver F-curves from an object, filtered by data_path and optional array index, or removes all drivers with all=true. Removal is idempotent: requesting a missing driver returns removed_count=0 instead of an error. Use this before hand-keying a channel that was previously driven, because an existing driver overrides keyframes.".into(),
             when_to_use: "Use to detach procedural rig wiring and return a property to manual or keyframed control. Use anim.fmodifier with action='clear' for F-curve modifiers; use constraint.remove for constraints.".into(),
             side_effects: "Deletes driver F-curves and re-evaluates the dependency graph; the property keeps its last evaluated value until it is animated or set again.".into(),
-            cost_hint: "< 1 ms".into(),
+            cost_hint: "Cheap.".into(),
             params_schema: json!({
                 "type": "object",
                 "properties": {

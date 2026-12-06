@@ -76,11 +76,11 @@ pub fn specs() -> Vec<CommandSpec> {
         CommandSpec {
             name: "pool.status".into(),
             category: "pool".into(),
-            summary: "Report this session's warm worker daemons and this daemon's GPU, shader-cache and prewarm state.".into(),
+            summary: "Report this session's warm workers and this daemon's GPU, shader-cache and prewarm state. Use job.list for job state.".into(),
             description: "Lists the warm worker daemons this session daemon runs (pool.scale starts them): per worker its slot, session id, pid, state (idle, syncing, busy, exited), GPU mode, current job, uptime and last measured VRAM. Also reports this daemon's own slot (worker_index and role: a session daemon is primary, a pool worker reports its --pool-index), max_workers, the per-worker VRAM estimate of the GPU guard, whether its GPU backend is enabled, its prewarm state and timing, the effective shared shader-cache directory and the render defaults it inherited from config. Answered from in-memory state without contacting the workers: a worker that idled out or died shows state exited.".into(),
             when_to_use: "Use after pool.scale to see which workers run and what they do, before a parallel render.sequence, and after pool.prewarm to confirm the warm state. Use job.list for job state and config.get for configured values.".into(),
             side_effects: "None; read-only.".into(),
-            cost_hint: "< 1 ms (in-memory state; answered while jobs and renders run).".into(),
+            cost_hint: "Cheap; answered while jobs and renders run.".into(),
             params_schema: json!({"type": "object", "properties": {}, "additionalProperties": false}),
             result_schema: json!({
                 "type": "object",
@@ -117,11 +117,11 @@ pub fn specs() -> Vec<CommandSpec> {
         CommandSpec {
             name: "pool.scale".into(),
             category: "pool".into(),
-            summary: "Start or stop this session's warm worker daemons (exactly size of them).".into(),
+            summary: "Start or stop this session's warm worker daemons so exactly size of them run (0 stops all). Use it before a parallel render.sequence; pool.status shows the workers.".into(),
             description: "Makes this session daemon run exactly 'size' warm ba-daemon workers: it starts missing ones (in parallel; also restarting workers that idled out) and stops the highest slots beyond size. Workers are sessions <session>.pool-N with their own sockets and tokens, the session's config file, GPU mode (GPU only when this session was started with GPU init) and shared shader cache; each new worker opens a copy of the session's current state. They stop with the session: session.shutdown, idle shutdown and 'ba daemon stop --session NAME' stop them, a crashed session's workers stop themselves within a second, and they idle out after idle_shutdown_secs like any daemon. size is clamped to config max_workers. In a GPU session the first worker renders one frame of the scene while its peak VRAM is measured (at least the session daemon's own VRAM); more workers start only while free VRAM (nvidia-smi, minus what running workers may still grow to that estimate) fits the estimate per worker plus 1024 MiB of headroom, so fewer may start, with a VRAM_LIMIT warning. The granted size is also written to config pool_size (informational; nothing spawns from it at start). A pool worker refuses this command (INVALID_STATE).".into(),
             when_to_use: "Use before a parallel render.sequence (whose workers default to the pool size) or pool.prewarm, and with size 0 to release the workers' memory and VRAM when done. Use pool.status to watch them; session.shutdown stops the session and its workers.".into(),
             side_effects: "Starts or stops ba-daemon worker processes (each a full Blender holding RAM, and VRAM in GPU sessions), saves a temporary copy of the scene for new workers to open (removed afterwards), and writes pool_size to the config file. Does not change this session's scene.".into(),
-            cost_hint: "~1-3 s per batch of new workers (they boot in parallel; plus opening the scene), plus one probe frame for the first GPU worker. Stopping is ~0.5 s.".into(),
+            cost_hint: "Starting workers boots and loads the scene in each; stopping is quick.".into(),
             params_schema: json!({
                 "type": "object",
                 "properties": {
@@ -160,11 +160,11 @@ pub fn specs() -> Vec<CommandSpec> {
         CommandSpec {
             name: "pool.prewarm".into(),
             category: "pool".into(),
-            summary: "Compile and cache GPU shaders in this daemon and its warm workers before rendering.".into(),
+            summary: "Compile and cache GPU shaders in this daemon and its warm workers so later renders skip shader compilation. Use pool.status to check the warm state.".into(),
             description: "Renders a tiny frame range (default 2 frames at 160x90, Workbench) through this daemon's real render path so GPU pipelines and Cycles kernels land in the shared disk shader cache and the next render skips cold compilation; then does the same in every pool worker (after loading the session's current state into them), reported in workers. Pass workers to grow the pool to that size first (like pool.scale, clamped by max_workers and the VRAM guard; see pool_warnings). Three results for this daemon: prewarmed=true with the frames and timings it rendered; prewarmed=true, skipped=true, reason=already_warm when it was already warmed (force=true re-renders); or prewarmed=false with reason gpu_disabled (started without GPU init: neither it nor its workers warm, workers is empty) or no_active_camera (open a scene with a camera first). Submit with background=true to run it as a job with per-frame progress that job.cancel can stop.".into(),
-            when_to_use: "Use after a cold boot or pool.scale, before a latency-sensitive render sequence, to turn a 40-65 s cold compile into a ~1.5 s warm-cache hit. Use pool.status to inspect warmth and the cache directory. Do not use it to change cache location; that is config.set cache_dir.".into(),
+            when_to_use: "Use after a cold boot or pool.scale, before a latency-sensitive render sequence, so its renders skip the cold shader compile. Use pool.status to inspect warmth and the cache directory. Do not use it to change cache location; that is config.set cache_dir.".into(),
             side_effects: "Runs GPU work in this daemon and its workers (only with GPU init) and writes to the shared shader cache directory; rendered frames go to a temp directory that is removed afterwards. With workers, may start worker processes. Holds VRAM while it runs; no scene data changes.".into(),
-            cost_hint: "~1.5 s when the shared disk cache is warm (workers warm in parallel); up to ~45-65 s for a cold cache. Instant when GPU init is disabled or everything is already warm.".into(),
+            cost_hint: "Slow on a cold shader cache, fast when the disk cache is warm, instant when already warm.".into(),
             params_schema: json!({
                 "type": "object",
                 "properties": {

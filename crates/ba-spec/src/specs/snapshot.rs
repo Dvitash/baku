@@ -36,11 +36,11 @@ pub fn specs() -> Vec<CommandSpec> {
         CommandSpec {
             name: "snapshot.save".into(),
             category: "snapshot".into(),
-            summary: "Save a RAM-backed snapshot of the scene for fast undo, diffing, and branching.".into(),
+            summary: "Save an in-memory snapshot of the scene for undo, diff and branching. Use it before risky edits; session.save writes a durable .blend.".into(),
             description: "Writes a copy of the live scene to a .blend file in the session's RAM-backed snapshot directory (/dev/shm on Linux, the temp dir elsewhere) without changing the active filepath, then records a compact scene digest (objects, transforms, visibility, materials, modifiers, vertex counts, custom properties, drivers, fcurves, materials). The snapshot becomes the current branch's head and the current snapshot; the previous head becomes its parent, which is what snapshot.restore steps back through. If name is omitted an auto-generated name such as 'snap-0001' is used. Re-using an existing name overwrites that snapshot in place, keeping its parent.".into(),
-            when_to_use: "Use before any risky batch of edits, at the end of a good-looking stage, or whenever you want a cheap checkpoint to compare against or return to. Prefer this over session.save inside an exploratory session: it is RAM-backed, ~3-6 ms, and does not touch the working .blend. Use session.save for durable files and asset.export for interchange formats.".into(),
+            when_to_use: "Use before any risky batch of edits, at the end of a good-looking stage, or whenever you want a cheap checkpoint to compare against or return to. Prefer this over session.save inside an exploratory session: it is RAM-backed, fast, and does not touch the working .blend. Use session.save for durable files and asset.export for interchange formats.".into(),
             side_effects: "Creates or overwrites a .blend file in the snapshot directory and updates the current branch head. Does not change the active scene or filepath. Consumes RAM roughly equal to the scene size. Re-using a name destroys the previous contents of that snapshot.".into(),
-            cost_hint: "~3-6 ms for an 11 MB scene; grows with scene size. The first call also writes the scene digest.".into(),
+            cost_hint: "Writes an in-memory .blend; grows with scene size.".into(),
             params_schema: json!({
                 "type": "object",
                 "properties": {
@@ -74,11 +74,11 @@ pub fn specs() -> Vec<CommandSpec> {
         CommandSpec {
             name: "snapshot.restore".into(),
             category: "snapshot".into(),
-            summary: "Restore the live scene from a snapshot, an undo alias, or N steps back.".into(),
+            summary: "Restore the scene from a named snapshot, 'undo', or N steps back. Use snapshot.list to find names and session.open to load an unrelated file.".into(),
             description: "Opens the snapshot's .blend in the daemon and moves the current branch head to it (a branch reset, not a branch switch). Provide name for a specific snapshot, or name '-1'/'undo'/'previous' to move one step back, or steps=-1..-100 to walk N snapshots back along parents then creation order. With neither name nor steps, the current snapshot is reloaded (INVALID_STATE when there is none). Raises NOT_FOUND when the target (or a further undo step) does not exist.".into(),
             when_to_use: "Use to undo a batch of edits, A/B a look against a checkpoint, or return to a branch head. Use snapshot.list first if unsure what exists. Use snapshot.branch to switch branches without moving the current branch's head; use session.open to load an unrelated file.".into(),
             side_effects: "Replaces all in-memory scene data with the snapshot contents, moves the current branch head, clears the dirty flag. Unsaved changes made since the snapshot are lost. The snapshot files themselves are not modified.".into(),
-            cost_hint: "~3-20 ms (opens the RAM-backed .blend); reported as restore_ms.".into(),
+            cost_hint: "Reloads an in-memory .blend; grows with scene size.".into(),
             params_schema: json!({
                 "type": "object",
                 "properties": {
@@ -109,11 +109,11 @@ pub fn specs() -> Vec<CommandSpec> {
         CommandSpec {
             name: "snapshot.list".into(),
             category: "snapshot".into(),
-            summary: "List snapshots, branches, and the current branch/snapshot head.".into(),
+            summary: "List snapshots, branches and the current branch and head. Use it to find names for snapshot.restore and snapshot.diff.".into(),
             description: "Returns the current branch and snapshot, the branch->head map, and every snapshot in creation order with path, parent, note, creation time, size, object count and sorted object names. Use it to understand the undo history before restoring, switching, diffing, or deleting.".into(),
             when_to_use: "Use before snapshot.restore, snapshot.branch, or snapshot.diff when the exact snapshot or branch name is unknown, and after crash recovery to see what history survived. Use session.info for a one-line snapshot summary; use snapshot.diff to see actual scene differences.".into(),
             side_effects: "None.".into(),
-            cost_hint: "< 1 ms (in-memory metadata only).".into(),
+            cost_hint: "Cheap.".into(),
             params_schema: json!({"type": "object", "properties": {}, "additionalProperties": false}),
             result_schema: json!({
                 "type": "object",
@@ -137,11 +137,11 @@ pub fn specs() -> Vec<CommandSpec> {
         CommandSpec {
             name: "snapshot.branch".into(),
             category: "snapshot".into(),
-            summary: "Create, switch, or delete a snapshot branch (or delete a single snapshot).".into(),
+            summary: "Create, switch or delete a snapshot branch, or delete one snapshot. Use snapshot.save for linear checkpoints.".into(),
             description: "Manages named snapshot branches. action='create' creates the branch at from_snapshot (default: current snapshot), switches to it, and makes it current. action='switch' makes an existing branch current and restores its head snapshot when it differs from the live snapshot. action='delete' removes a branch reference, or, when snapshot is given, deletes that snapshot's file and repoints branch heads and its child snapshots at its parent. The default action is create for an unknown branch and switch for an existing one. The current branch and 'main' cannot be deleted.".into(),
             when_to_use: "Use to explore alternatives from a checkpoint without disturbing the main undo line, then switch back. Use snapshot.save for linear checkpoints, snapshot.restore for undo on the current branch, and snapshot.diff to compare a branch head against the live scene.".into(),
             side_effects: "create/switch may replace the live scene by restoring the target head and clear dirty. delete removes branch metadata or a snapshotted .blend file; snapshots only referenced by that branch become unreachable. The current branch and 'main' are protected from deletion.".into(),
-            cost_hint: "create/delete < 1 ms; switch restores a snapshot (~3-20 ms) only when the head differs from the live snapshot.".into(),
+            cost_hint: "Cheap; switching restores a snapshot when the head differs.".into(),
             params_schema: json!({
                 "type": "object",
                 "properties": {
@@ -178,11 +178,11 @@ pub fn specs() -> Vec<CommandSpec> {
         CommandSpec {
             name: "snapshot.diff".into(),
             category: "snapshot".into(),
-            summary: "Diff the live scene against a snapshot's recorded scene digest.".into(),
+            summary: "List what changed in the live scene since a snapshot: added, removed and modified objects with before and after values. Use it to verify an edit; snapshot.restore reverts.".into(),
             description: "Compares the live scene against the digest stored when the snapshot was saved, without loading any file. Returns added object names (live only), removed object names (snapshot only), per-object modified fields as {before, after}, and a count of unchanged objects. Compared fields include location, rotation, scale, parent, visibility, materials, modifier list, mesh vertex/polygon counts, custom properties, drivers (expressions/validity), fcurves/keyframe digests and material node/link changes.".into(),
             when_to_use: "Use to verify what an edit actually changed, to report a delta to a human, or to decide whether a checkpoint is still current. Use snapshot.list to inspect metadata only; use scene.inspect to read the live scene without a baseline; use snapshot.restore when you want to revert rather than inspect.".into(),
             side_effects: "None; the live scene and snapshots are untouched. Bounding boxes and research-only data are not part of the digest.".into(),
-            cost_hint: "~0.5-3 ms for a 122-object scene; grows with object, driver, fcurve and material counts.".into(),
+            cost_hint: "Cheap; grows with objects, drivers, F-curves and materials.".into(),
             params_schema: json!({
                 "type": "object",
                 "properties": {

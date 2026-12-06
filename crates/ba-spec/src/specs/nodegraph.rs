@@ -262,7 +262,7 @@ pub fn specs() -> Vec<CommandSpec> {
         CommandSpec {
             name: "nodegraph.inspect".into(),
             category: "nodegraph".into(),
-            summary: "Dump nodes, sockets, properties, interface sockets and links of a node tree.".into(),
+            summary: "Dump a node tree's nodes, sockets, properties, interface and links. Use it before patching a graph with nodegraph.apply.".into(),
             description: (
                 "Reads a shader, world, reusable node-group, compositor or geometry-nodes tree and returns \
                  a compact JSON snapshot. Every node reports its bl_idname (type), label, canvas location, \
@@ -277,7 +277,7 @@ pub fn specs() -> Vec<CommandSpec> {
                  view of a geometry-nodes setup."
             ).into(),
             side_effects: "None; pure read of the current node tree.".into(),
-            cost_hint: "~0.1-2 ms depending on tree size; O(nodes + links + sockets).".into(),
+            cost_hint: "Grows with tree size.".into(),
             params_schema: json!({
                 "type": "object",
                 "properties": {
@@ -310,7 +310,7 @@ pub fn specs() -> Vec<CommandSpec> {
         CommandSpec {
             name: "nodegraph.apply".into(),
             category: "nodegraph".into(),
-            summary: "Declaratively build or patch a shader, world, group, compositor or geometry-nodes graph.".into(),
+            summary: "Build or patch a shader, world, node group, compositor or geometry-nodes graph from a declarative node and link list. Use material.create for plain Principled materials.".into(),
             description: (
                 "Applies a declarative graph to one of five target types. In 'replace' mode (default) the \
                  existing nodes are cleared and rebuilt; in 'patch' mode named nodes are created or updated \
@@ -339,7 +339,7 @@ pub fn specs() -> Vec<CommandSpec> {
                  unless you are intentionally rebuilding. geometry_nodes also changes the modifier's node \
                  group and evaluated geometry."
             ).into(),
-            cost_hint: "~0.3-5 ms; O(nodes + links) for tree construction, plus depsgraph evaluation on the next update.".into(),
+            cost_hint: "Grows with nodes and links, plus one evaluation.".into(),
             params_schema: json!({
                 "type": "object",
                 "properties": {

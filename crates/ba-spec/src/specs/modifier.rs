@@ -22,7 +22,7 @@ pub fn specs() -> Vec<CommandSpec> {
         CommandSpec {
             name: "modifier.add".into(),
             category: "modifier".into(),
-            summary: "Add a modifier to an object and configure its RNA properties.".into(),
+            summary: "Add a modifier to an object and set its properties. Use modifier.set to change an existing modifier and geonodes.apply for Geometry Nodes.".into(),
             description: (
                 "Adds any Blender modifier type (SUBSURF, DISPLACE, SOLIDIFY, BEVEL, MIRROR, ARRAY, \
                  SIMPLE_DEFORM, SMOOTH, NODES, BOOLEAN, ...) to an object and sets arbitrary RNA properties \
@@ -43,7 +43,7 @@ pub fn specs() -> Vec<CommandSpec> {
                  geometry and render cost immediately on the next depsgraph update. Does not bake the result \
                  into the mesh."
             ).into(),
-            cost_hint: "~0.1-1 ms to add; evaluating the modifier is extra (SUBSURF level 2 on 100k polygons can add 10-100 ms per depsgraph update).".into(),
+            cost_hint: "Cheap to add; heavy modifiers slow every later evaluation and render.".into(),
             params_schema: json!({
                 "type": "object",
                 "properties": {
@@ -133,7 +133,7 @@ pub fn specs() -> Vec<CommandSpec> {
         CommandSpec {
             name: "modifier.set".into(),
             category: "modifier".into(),
-            summary: "Update, toggle or reorder an existing modifier.".into(),
+            summary: "Change, enable, disable or reorder an existing modifier. Use modifier.add to add one.".into(),
             description: (
                 "Updates RNA properties of an existing modifier on an object, toggles its show_viewport and \
                  show_render flags, and optionally moves it to a new stack index. Reordering reports both the \
@@ -148,7 +148,7 @@ pub fn specs() -> Vec<CommandSpec> {
                 "Mutates the modifier's settings or stack order (and thus evaluated geometry). Reordering can \
                  change the result substantially because modifiers evaluate top to bottom."
             ).into(),
-            cost_hint: "< 0.2 ms; the next depsgraph evaluation dominates the visible cost.".into(),
+            cost_hint: "Cheap; the next evaluation dominates.".into(),
             params_schema: json!({
                 "type": "object",
                 "properties": {
@@ -197,7 +197,7 @@ pub fn specs() -> Vec<CommandSpec> {
         CommandSpec {
             name: "modifier.remove".into(),
             category: "modifier".into(),
-            summary: "Remove a modifier from an object's stack.".into(),
+            summary: "Remove a modifier from an object's stack without applying it. Use modifier.set with show_viewport/show_render false to disable it reversibly.".into(),
             description: (
                 "Removes one named modifier from an object's stack and returns the removed name plus the \
                  remaining modifier names. Textures created by modifier.add are left in the file for reuse or \
@@ -213,7 +213,7 @@ pub fn specs() -> Vec<CommandSpec> {
                 "Removes the modifier and its effect from evaluated geometry; remaining modifiers keep their \
                  relative order. Does not delete generated textures or node groups."
             ).into(),
-            cost_hint: "< 0.1 ms.".into(),
+            cost_hint: "Cheap.".into(),
             params_schema: json!({
                 "type": "object",
                 "properties": {
@@ -244,7 +244,7 @@ pub fn specs() -> Vec<CommandSpec> {
         CommandSpec {
             name: "modifier.apply".into(),
             category: "modifier".into(),
-            summary: "Bake a modifier (and everything before it) into the mesh, headlessly.".into(),
+            summary: "Bake a modifier, and every modifier above it in the stack, into the mesh. Use modifier.remove to drop a modifier without baking it.".into(),
             description: (
                 "Applies modifiers without operators by evaluating the object through the depsgraph and \
                  replacing the object's mesh data with the evaluated mesh. With 'name', the named modifier \
@@ -265,7 +265,7 @@ pub fn specs() -> Vec<CommandSpec> {
                  and changes vertex/edge/polygon counts. The result is no longer adjustable; snapshot or save \
                  a copy first if the procedural stack must be recoverable."
             ).into(),
-            cost_hint: "Depsgraph bake: ~1-20 ms for simple stacks, 10-100+ ms for heavy SUBSURF/DISPLACE stacks on dense meshes.".into(),
+            cost_hint: "One evaluation of the stack; heavy for dense meshes.".into(),
             params_schema: json!({
                 "type": "object",
                 "properties": {

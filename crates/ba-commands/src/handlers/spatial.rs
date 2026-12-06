@@ -416,11 +416,34 @@ fn parse_shim(raw: &str, op: &str) -> Result<Value, CommandError> {
         .map_err(|e| CommandError::new(ErrorCode::InternalError, format!("Invalid {op} JSON: {e}")))
 }
 
+/// Camera lookup failures name the 'camera' param and how to fix it, like the other
+/// object lookups; everything else maps as usual.
+fn gather_err(e: blender_sys::ShimError) -> CommandError {
+    let err = shim_err(e);
+    if let Some(name) = err.message.strip_prefix("Camera object not found: ") {
+        return CommandError::new(ErrorCode::NotFound, format!("Camera '{name}' not found"))
+            .with_hint("Pass an existing camera object in 'camera' (scene.inspect lists objects), or omit it to use the scene camera.")
+            .with_details(json!({"camera": name}));
+    }
+    if err.message == "Scene has no active camera" {
+        return CommandError::new(ErrorCode::NotFound, err.message)
+            .with_hint("Pass 'camera', or set one with camera.configure set_active=true.");
+    }
+    err
+}
+
 fn check_missing(v: &Value) -> Result<(), CommandError> {
     match v.get("missing").and_then(Value::as_array) {
         Some(missing) if !missing.is_empty() => Err(CommandError::new(
             ErrorCode::NotFound,
-            format!("Objects not found: {}", Value::Array(missing.clone())),
+            format!(
+                "Object(s) not found: {}",
+                missing
+                    .iter()
+                    .filter_map(Value::as_str)
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            ),
         )
         .with_hint("Run `scene.inspect` to list object names.")
         .with_details(json!({"missing": missing}))),
@@ -468,7 +491,7 @@ fn parse_object(o: &Value) -> Obj {
 fn gather(engine: &BlenderEngine, payload: Value) -> Result<Gathered, CommandError> {
     let raw = engine
         .inspect_op_json("spatial_gather", &payload.to_string())
-        .map_err(shim_err)?;
+        .map_err(gather_err)?;
     let v = parse_shim(&raw, "spatial_gather")?;
     check_missing(&v)?;
     let (res_x, res_y) = (num(&v, "res_x"), num(&v, "res_y"));

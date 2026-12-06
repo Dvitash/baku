@@ -12,11 +12,11 @@ pub fn specs() -> Vec<CommandSpec> {
         CommandSpec {
             name: "rna.get".into(),
             category: "escape".into(),
-            summary: "Read any Blender RNA value through a safe dot/bracket path.".into(),
+            summary: "Read any Blender RNA value by path. Use scene.inspect or scene.object_inspect for structured overviews and schema.describe to learn property names.".into(),
             description: "Resolves a dot/bracket path without using eval. The root is chosen by the first segment: 'scene.' means the active scene (bpy.context.scene), 'data.' means bpy.data, and a path with neither prefix resolves against bpy.data first and, if that fails, against the active scene. There is no 'bpy.' or 'context.' prefix. Examples: 'scene.render.fps' reads bpy.context.scene.render.fps; 'objects[\"Cube\"].location' (same as 'data.objects[\"Cube\"].location') reads bpy.data.objects['Cube'].location; 'render.fps' is not on bpy.data, so it falls back to bpy.context.scene.render.fps; 'materials[\"Mat\"].node_tree.nodes[0].inputs[0].default_value' reads a material from bpy.data. Returns the value as JSON plus RNA metadata such as the property type, readonly flag, enum choices, array length and numeric range. Use it to inspect a property precisely before rna.set, or to read values that no curated command exposes. This is an escape hatch: prefer a curated command whenever one covers the value. Path resolution never executes Python.".into(),
             when_to_use: "Use for one-off property reads on known paths, especially after schema.describe. Use scene.inspect or scene.object_inspect for broad structural views; use python.exec only when no path-based read can express the query.".into(),
             side_effects: "None; this is a read-only query and does not modify Blender data.".into(),
-            cost_hint: "< 0.2 ms".into(),
+            cost_hint: "Cheap.".into(),
             params_schema: json!({
                 "type": "object",
                 "properties": {
@@ -66,11 +66,11 @@ pub fn specs() -> Vec<CommandSpec> {
         CommandSpec {
             name: "rna.set".into(),
             category: "escape".into(),
-            summary: "Set any writable Blender RNA property by path, with validation.".into(),
+            summary: "Set any writable Blender RNA property by path, with type validation. Use a dedicated command (object.transform, render.configure, ...) where one exists.".into(),
             description: "Resolves a dot/bracket path exactly as rna.get does ('scene.' = bpy.context.scene, 'data.' = bpy.data, no prefix = bpy.data, then the active scene) and assigns value. Readonly properties are rejected with INVALID_STATE; primitive types, vector lengths and enum identifiers are validated before assignment. Supports indexed assignment for arrays/vectors (for example 'objects[\"Cube\"].location[2]') and custom properties via ['prop_name']. Returns the previous and new values plus the changed flag. This is a low-level escape hatch: prefer curated commands for anything they cover, because it bypasses command-specific invariants (unit conversion, dependency updates, related settings).".into(),
             when_to_use: "Use for direct property edits that no curated command exposes, ideally right after rna.get or schema.describe confirmed writability, type and enum choices. Use object.transform, camera.configure, light.configure or render.configure for their covered properties.".into(),
             side_effects: "Mutates the targeted Blender data block; dependent settings are not automatically adjusted. May trigger a dependency-graph or UI update and marks the scene dirty.".into(),
-            cost_hint: "< 0.2 ms".into(),
+            cost_hint: "Cheap.".into(),
             params_schema: json!({
                 "type": "object",
                 "properties": {
@@ -120,11 +120,11 @@ pub fn specs() -> Vec<CommandSpec> {
         CommandSpec {
             name: "ops.call".into(),
             category: "escape".into(),
-            summary: "Invoke a Blender operator with a pre-flight poll check and optional context override.".into(),
+            summary: "Call any Blender operator, with a poll check first and an optional context override. Use it when no dedicated command covers the operation; schema.search finds operator ids.".into(),
             description: "Calls bpy.ops.<category>.<operator> with optional keyword arguments and an optional temporary context override (active_object, selected_objects, mode). Operator.poll() runs first in the same context; when it fails the call returns INVALID_STATE with the poll explanation instead of an opaque runtime error. The result reports reported status strings, elapsed milliseconds and the active object after the call. This is the operator escape hatch. Prefer curated commands and direct RNA APIs; it exists for operators that have no typed wrapper (for example mesh.primitive_cube_add or object.mode_set).".into(),
             when_to_use: "Use for a specific Blender operator that no curated command models, especially after schema.search with headless_only=true confirmed it can run. Use python.exec only for multi-step logic that operators alone cannot express, and rna.set for simple property writes.".into(),
             side_effects: "Whatever the operator does: it may add/remove objects, enter edit mode, modify meshes, or write files. Changes are not rolled back on partial failure; snapshot.save first for risky operators. Marks the scene dirty.".into(),
-            cost_hint: "< 1 ms for simple operators; mesh/boolean operators scale with data size".into(),
+            cost_hint: "Depends on the operator; mesh and boolean operators grow with data size.".into(),
             params_schema: json!({
                 "type": "object",
                 "properties": {

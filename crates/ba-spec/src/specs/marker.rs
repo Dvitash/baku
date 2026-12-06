@@ -55,11 +55,11 @@ pub fn specs() -> Vec<CommandSpec> {
         CommandSpec {
             name: "marker.list".into(),
             category: "marker".into(),
-            summary: "List the scene's timeline markers with their frames and bound cameras.".into(),
+            summary: "List the scene's timeline markers with their frames and bound cameras. Use marker.shots for the shot list they define.".into(),
             description: "Returns every timeline marker in scene.timeline_markers order (index, name, frame, bound camera or null). Blender allows several markers with the same name or frame; the index tells them apart and, for markers on the same frame, decides which camera wins.".into(),
             when_to_use: "Use to see the markers before editing them. Use marker.shots for the shot list the camera-bound markers produce.".into(),
             side_effects: "None (read-only).".into(),
-            cost_hint: "<1 ms for typical marker counts.".into(),
+            cost_hint: "Cheap.".into(),
             params_schema: json!({"type": "object", "properties": {}, "additionalProperties": false}),
             result_schema: json!({
                 "type": "object",
@@ -81,11 +81,11 @@ pub fn specs() -> Vec<CommandSpec> {
         CommandSpec {
             name: "marker.add".into(),
             category: "marker".into(),
-            summary: "Add a timeline marker at a frame, optionally bound to a camera.".into(),
+            summary: "Add a timeline marker at a frame, optionally bound to a camera (a shot cut). Use marker.bind_camera to change an existing marker's camera.".into(),
             description: "Adds a marker (like timeline_markers.new) named 'name' at 'frame' (default: the current frame) and, when 'camera' is given, binds that object to it, so renders switch to that camera from this frame on. Names need not be unique; Blender keeps at most 63 bytes of a name.".into(),
             when_to_use: "Use to mark a shot start (with a camera) or a timing beat (without). Use marker.bind_camera to change the camera of an existing marker and marker.move to retime it.".into(),
             side_effects: "Adds one marker to the scene; with a camera it changes which camera renders the frames from this marker to the next camera-bound marker.".into(),
-            cost_hint: "<1 ms.".into(),
+            cost_hint: "Cheap.".into(),
             params_schema: json!({
                 "type": "object",
                 "properties": {
@@ -122,11 +122,11 @@ pub fn specs() -> Vec<CommandSpec> {
         CommandSpec {
             name: "marker.move".into(),
             category: "marker".into(),
-            summary: "Move a timeline marker to a frame or by an offset.".into(),
+            summary: "Move a timeline marker to a frame or by an offset. Use marker.bind_camera to change its camera.".into(),
             description: "Sets the frame of the marker named 'name' to 'frame', or shifts it by 'offset' frames (exactly one of the two). Moving a camera-bound marker moves the cut between the shots around it.".into(),
             when_to_use: "Use to retime a shot cut or a beat. Use marker.bind_camera to change which camera a marker switches to.".into(),
             side_effects: "Changes the marker's frame, and with it the frame range of the shots it bounds.".into(),
-            cost_hint: "<1 ms.".into(),
+            cost_hint: "Cheap.".into(),
             params_schema: json!({
                 "type": "object",
                 "properties": with(selector("move"), json!({
@@ -162,11 +162,11 @@ pub fn specs() -> Vec<CommandSpec> {
         CommandSpec {
             name: "marker.remove".into(),
             category: "marker".into(),
-            summary: "Remove a timeline marker.".into(),
+            summary: "Remove a timeline marker. Use marker.bind_camera with camera null to keep the marker but stop it switching cameras.".into(),
             description: "Removes the marker named 'name' (like timeline_markers.remove). Removing a camera-bound marker merges its frames into the previous shot (or the next one when it was the first).".into(),
             when_to_use: "Use to drop a shot cut or a beat marker. Use marker.bind_camera with camera null to keep the marker but stop it switching cameras.".into(),
             side_effects: "Deletes the marker; later markers' indices shift down by one.".into(),
-            cost_hint: "<1 ms.".into(),
+            cost_hint: "Cheap.".into(),
             params_schema: json!({
                 "type": "object",
                 "properties": selector("remove"),
@@ -193,11 +193,11 @@ pub fn specs() -> Vec<CommandSpec> {
         CommandSpec {
             name: "marker.bind_camera".into(),
             category: "marker".into(),
-            summary: "Bind an object to a timeline marker as its camera, or unbind it.".into(),
+            summary: "Bind a camera to an existing timeline marker, or unbind it with camera null. Use marker.add to create a marker.".into(),
             description: "Sets TimelineMarker.camera of the marker named 'name' to the object 'camera', or clears it with null. During renders Blender switches scene.camera to the bound object from the marker's frame on (see marker.shots for the exact rules); an unbound marker does not switch cameras.".into(),
             when_to_use: "Use to choose or change the camera of a shot. Use marker.add to create the marker and camera.configure to author the camera itself.".into(),
             side_effects: "Changes which camera renders the marker's shot.".into(),
-            cost_hint: "<1 ms.".into(),
+            cost_hint: "Cheap.".into(),
             params_schema: json!({
                 "type": "object",
                 "properties": with(selector("bind"), json!({
@@ -232,11 +232,11 @@ pub fn specs() -> Vec<CommandSpec> {
         CommandSpec {
             name: "marker.shots".into(),
             category: "marker".into(),
-            summary: "List the shots camera-bound markers define: marker, frame range and camera of each.".into(),
+            summary: "List the shots that camera-bound markers define: marker, frame range and camera of each. Use it before render.contact_sheet shots:true; marker.list shows every marker.".into(),
             description: "Resolves the camera Blender renders each frame of the range (default: the scene range) from, exactly as its camera switching does (BKE_scene_camera_switch_find), and groups consecutive frames by the marker that selects the camera. Rules: only markers with a bound camera that is not hidden for render switch cameras; at a frame the marker with the highest frame at or before it wins; of several markers on the same frame the first in scene.timeline_markers order wins and the others never do; before the first camera-bound marker its camera is used, so the first shot starts at frame_start; a marker before frame_start still opens the first shot when no later marker precedes frame_start; markers after frame_end are not shots; marker frames compare with the scene time, so time remapping (frame_map_old/new) applies. Markers that start no shot are listed in 'skipped' with the reason.".into(),
             when_to_use: "Use to read a sequence's shot breakdown, and before render.contact_sheet with shots=true. Use marker.list for every marker regardless of cameras.".into(),
             side_effects: "None (read-only).".into(),
-            cost_hint: "<1 ms plus ~1 µs per frame of the range.".into(),
+            cost_hint: "Cheap.".into(),
             params_schema: json!({
                 "type": "object",
                 "properties": {

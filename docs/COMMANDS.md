@@ -133,13 +133,13 @@ Every command except `job.*` also accepts these keys in its params. With `backgr
 | Parameter | Type | Description |
 | --- | --- | --- |
 | `async` | boolean | Alias of background.; default: false |
-| `background` | boolean | Run this command as a background job: the call returns {job_id, state} at once; then use job.wait, job.status or job.cancel.; default: false |
+| `background` | boolean | Run as a background job: returns {job_id} at once; then job.wait.; default: false |
 | `job` | object | Job options as one object; its fields take precedence over the top-level keys. |
 | `job.background` | boolean | Same as background. |
 | `job.name` | string | Same as job_name. |
 | `job.priority` | enum("critical" | "urgent" | "now" | "high" | "interactive" | "normal" | "default" | "low" | "batch" | "background" | "idle") | integer | null | Same as priority. |
-| `job_name` | string | Background job name shown by job.list and job.status (same as job.name). Ignored without background. |
-| `priority` | enum("critical" | "urgent" | "now" | "high" | "interactive" | "normal" | "default" | "low" | "batch" | "background" | "idle") | integer | null | Background job priority: a label or an integer (clamped to -100..100), higher runs first (critical 20, high 10, normal 5, low 0; null or absent = normal). Ignored without background. |
+| `job_name` | string | Job name shown by job.list and job.status. Background only. |
+| `priority` | enum("critical" | "urgent" | "now" | "high" | "interactive" | "normal" | "default" | "low" | "batch" | "background" | "idle") | integer | null | Job priority, higher first: a label or an integer clamped to -100..100 (critical 20, high 10, normal 5 = default, low 0). Background only. |
 
 <a id="category-addon"></a>
 ## addon (4 commands)
@@ -147,7 +147,7 @@ Every command except `job.*` also accepts these keys in its params. With `backgr
 <a id="cmd-addon.disable"></a>
 ### `addon.disable`
 
-Disable an enabled add-on or extension by module id.
+Disable an enabled add-on or extension by module id. Use addon.list to find ids and confirm the result.
 
 **Description:** Unregisters a legacy add-on module or Blender 5.x extension package id from the running session: its operators, panels, node types and importers/exporters stop being available. The call is idempotent: disabling an already-disabled module succeeds and reports enabled=false. It never uninstalls files; use addon.install to reinstall or update. It changes the running session only: the user preferences file is written only when save_userpref=true, and result.userpref_saved says whether it was.
 
@@ -155,7 +155,7 @@ Disable an enabled add-on or extension by module id.
 
 **Side effects:** Runs the add-on's unregister code, removing its UI, operators and node types from the session. With save_userpref=true it writes the user preferences file. Data created by the add-on remains in the scene.
 
-**Cost:** ~1-20 ms  
+**Cost:** Cheap; depends on the add-on's unregister work.  
 **Mutating:** yes  
 **Returns image:** no  
 **Plane:** scene (runs after the jobs queued before it)
@@ -193,7 +193,7 @@ Also accepts the [job options](#job-options) to run as a background job.
 <a id="cmd-addon.enable"></a>
 ### `addon.enable`
 
-Enable an installed add-on or extension by module id.
+Enable an installed add-on or extension by module id so its operators and importers become available. Use addon.install first when it is not installed.
 
 **Description:** Enables a legacy add-on module (for example 'io_scene_gltf2') or a Blender 5.x extension package id. Enabling registers the add-on's operators, panels, node types and importers/exporters in-process, so subsequent schema.search, ops.call, asset.import and asset.export calls can use them. The call is idempotent: enabling an already-enabled module succeeds and reports enabled=true. Missing modules return NOT_FOUND with close matches; dependency or version failures return BLENDER_ERROR plus warnings. It changes the running session only: the user preferences file (shared with the user's Blender and other daemons) is written only when save_userpref=true, and result.userpref_saved says whether it was. Use addon.disable for the reverse and addon.install to add a new module.
 
@@ -201,7 +201,7 @@ Enable an installed add-on or extension by module id.
 
 **Side effects:** Imports and executes the add-on's Python registration code, adds operators/panels/node types to the running session, and may run its handlers. With save_userpref=true it writes the user preferences file. Marks the scene dirty only because add-on handlers may touch scene data.
 
-**Cost:** ~1-50 ms depending on the add-on's registration work  
+**Cost:** Cheap; depends on the add-on's registration work.  
 **Mutating:** yes  
 **Returns image:** no  
 **Plane:** scene (runs after the jobs queued before it)
@@ -249,7 +249,7 @@ Also accepts the [job options](#job-options) to run as a background job.
 <a id="cmd-addon.install"></a>
 ### `addon.install`
 
-Install an add-on/extension from a file, or an extension package from a repository.
+Install an add-on or extension from a local file or an extension repository, optionally enabling it. Use addon.enable for modules that are already installed.
 
 **Description:** Installs a Blender add-on or extension into the running build. Supply exactly one source: 'path' installs a legacy .py add-on or .zip extension bundle from disk, while 'package' installs an extension package id from the configured extension repository (repo, defaulting to the user repository). With enable=true (the default) the module is also enabled immediately, so its operators and importers become usable in this session. overwrite=true replaces an existing installation of the same module. Returns the module id, name, version and installation path; dependency warnings are surfaced. Use addon.list afterwards to confirm and addon.enable if you installed with enable=false.
 
@@ -257,7 +257,7 @@ Install an add-on/extension from a file, or an extension package from a reposito
 
 **Side effects:** Writes new files into Blender's add-on/extension directories (or the configured repo), may download from a remote repository for package installs, and with enable=true imports/executes the module's registration code. Persists across sessions once installed.
 
-**Cost:** ~10 ms for a small local .py; seconds for a downloaded extension bundle  
+**Cost:** Fast for a local file; downloading an extension package is network-bound.  
 **Mutating:** yes  
 **Returns image:** no  
 **Plane:** scene (runs after the jobs queued before it)
@@ -311,7 +311,7 @@ Also accepts the [job options](#job-options) to run as a background job.
 <a id="cmd-addon.list"></a>
 ### `addon.list`
 
-List installed Blender add-ons and extensions with enabled state and source.
+List installed add-ons and extensions with module id, enabled state and source. Use it to find exact ids for addon.enable and addon.disable.
 
 **Description:** Enumerates the add-ons and Blender 5.x extensions known to the running Blender build: module id (the identifier accepted by addon.enable/disable), human name, version, enabled state, source (BUILTIN, USER, EXTENSION or SYSTEM) and a short description. enabled_only=true restricts the list to active modules. Use it to discover the exact module id before enabling or disabling, or to verify that an add-on install took effect.
 
@@ -319,7 +319,7 @@ List installed Blender add-ons and extensions with enabled state and source.
 
 **Side effects:** None; reads Blender's add-on/extension registry.
 
-**Cost:** < 5 ms  
+**Cost:** Cheap; loads nothing.  
 **Mutating:** no  
 **Returns image:** no  
 **Plane:** scene (runs after the jobs queued before it)
@@ -377,7 +377,7 @@ Also accepts the [job options](#job-options) to run as a background job.
 <a id="cmd-anim.fmodifier"></a>
 ### `anim.fmodifier`
 
-Add, list or clear F-curve modifiers on an object's animated channels.
+Add, list or clear F-curve modifiers (STEPPED, NOISE, CYCLES, LIMITS, GENERATOR) on an object's existing animation channels. Use anim.keyframe to create the keys first.
 
 **Description:** Manages procedural modifiers on an object's F-curves. action='add' attaches one modifier of the requested type (STEPPED, NOISE, CYCLES, LIMITS or GENERATOR) to every matching fcurve and sets the supplied RNA properties; action='list' reports the modifiers on matching fcurves; action='clear' removes modifiers matching the optional name/type, or every modifier on matching fcurves when neither is supplied. Filtering by data_path and index narrows which fcurves are touched. The object must already be animated for add; no matching fcurve raises NOT_FOUND. Use anim.keyframe to create the underlying keys first.
 
@@ -385,7 +385,7 @@ Add, list or clear F-curve modifiers on an object's animated channels.
 
 **Side effects:** Adds or removes F-curve modifiers and re-evaluates the dependency graph. Marks the scene dirty.
 
-**Cost:** < 1 ms  
+**Cost:** Cheap.  
 **Mutating:** yes  
 **Returns image:** no  
 **Plane:** scene (runs after the jobs queued before it)
@@ -463,7 +463,7 @@ Also accepts the [job options](#job-options) to run as a background job.
 <a id="cmd-anim.keyframe"></a>
 ### `anim.keyframe`
 
-Insert keyframes on one or many objects, with layered actions, per-key interpolation/easing and optional stepped timing.
+Insert keyframes on one or many objects, with per-key interpolation, easing and optional stepped timing. Use object.transform or rna.set for a static pose and rig.drive for procedural motion.
 
 **Description:** Inserts keyframes for a single object/path or declaratively for many objects in one call. Supports vector paths (location, rotation_euler, scale) with either a scalar value plus 'index' or a full 2/3/4-element value list, scalar RNA paths, and custom-property paths such as '["jaw_open"]'. Keys are written through Blender 5.x layered actions/channelbags, so the result reports only the F-curves touched by this call (set include_all_fcurves=true to return every F-curve on the object's action), each with its keyframe count and modifiers. Per-key interpolation and easing may be supplied; a default interpolation applies otherwise. Set frame_step=N (and optionally frame_offset) to attach a STEPPED F-curve modifier so poses hold for N frames; omit it for continuous motion. The scene's current frame is re-evaluated after insertion so no stale property values are left behind.
 
@@ -471,7 +471,7 @@ Insert keyframes on one or many objects, with layered actions, per-key interpola
 
 **Side effects:** Creates or extends an action on each object, inserts keyframes, may attach a STEPPED F-curve modifier, and re-evaluates the dependency graph. Marks the scene dirty; does not change the scene frame.
 
-**Cost:** < 1 ms per object for a handful of keys  
+**Cost:** Cheap; grows with objects and keys.  
 **Mutating:** yes  
 **Returns image:** no  
 **Plane:** scene (runs after the jobs queued before it)
@@ -632,7 +632,7 @@ Also accepts the [job options](#job-options) to run as a background job.
 <a id="cmd-anim.pose_eval"></a>
 ### `anim.pose_eval`
 
-Evaluate the scene at a frame and return world pose, bounds and custom properties per object.
+Evaluate the scene at a frame and return world transform, bounds and custom properties for many objects at once. Use scene.object_inspect for one object's full detail (mesh stats, drivers, F-curves).
 
 **Description:** Temporarily sets the scene frame, evaluates the dependency graph, and returns for the requested objects (or every scene object when 'objects' is omitted): evaluated world location, world rotation as Euler XYZ (radians), world scale, local transform, world-space bounding box, and custom properties. The previous frame is restored unless keep_frame=true, so this is safe for inspecting animation without disturbing the session. Use it to verify stepped timing, driver or constraint effects, physics results, or procedural deformation at any frame. It does not write keyframes or change any property other than the transient frame.
 
@@ -640,7 +640,7 @@ Evaluate the scene at a frame and return world pose, bounds and custom propertie
 
 **Side effects:** Sets the scene frame during evaluation, then restores the previous frame unless keep_frame=true. Re-evaluates the dependency graph. No persistent scene data is changed.
 
-**Cost:** ~0.5-1 ms for a full 122-object scene  
+**Cost:** One scene evaluation; grows with the number of objects.  
 **Mutating:** no  
 **Returns image:** no  
 **Plane:** scene (runs after the jobs queued before it)
@@ -694,7 +694,7 @@ Also accepts the [job options](#job-options) to run as a background job.
 <a id="cmd-asset.export"></a>
 ### `asset.export`
 
-Export scene objects to glTF/GLB, USD, Alembic, OBJ, STL, FBX or a .blend copy.
+Export objects to glTF/GLB, USD, Alembic, OBJ, STL, FBX or a .blend copy. Use session.save to save the working .blend itself.
 
 **Description:** Writes selected or all exportable objects to an exchange file through the corresponding Blender exporter. format defaults to AUTO and is inferred from the extension (use .glb for a binary glTF, .gltf for text + .bin). By default every renderable object in the scene is exported; pass objects to restrict by name, or selected_only=true to export the current selection. apply_modifiers bakes visible modifier results into mesh formats when the exporter supports it, and export_animations includes actions within the optional frame_start..frame_end window. For .blend, the whole evaluated scene is written as a copy so the session keeps its current file path. Returns the path, byte size and exported object count; exporter warnings (unsupported nodes, missing images) are surfaced instead of silently dropped.
 
@@ -702,7 +702,7 @@ Export scene objects to glTF/GLB, USD, Alembic, OBJ, STL, FBX or a .blend copy.
 
 **Side effects:** Writes or overwrites a file on disk and may write sidecar files (.bin, textures directory, .mtl for OBJ). Does not modify scene data. Marks nothing dirty.
 
-**Cost:** ~10 ms for small meshes to seconds for multi-million-poly scenes  
+**Cost:** Grows with geometry, animation length and format.  
 **Mutating:** no  
 **Returns image:** no  
 **Plane:** scene (runs after the jobs queued before it)
@@ -760,7 +760,7 @@ Also accepts the [job options](#job-options) to run as a background job.
 <a id="cmd-asset.import"></a>
 ### `asset.import`
 
-Import glTF/GLB, USD, Alembic, OBJ, STL, FBX or .blend data into the current scene.
+Import glTF/GLB, USD, Alembic, OBJ, STL, FBX or .blend data into the current scene. Use session.open to replace the whole scene with a .blend instead.
 
 **Description:** Loads geometry (and, where the format supports it, materials, cameras and animation) from an exchange file into the current scene through the corresponding Blender importer. format defaults to AUTO and is inferred from the extension, so '.glb' and '.gltf' both use the glTF importer, '.usdz' uses USD, and so on. scale applies a uniform scale to the imported root(s). For .blend files the data blocks named in objects are appended by default, or linked (kept as a live reference to the source file) with link=true; omitting objects appends every object. Imported objects are linked into the active collection. Returns the created object names so a later command can move, material or render them.
 
@@ -768,7 +768,7 @@ Import glTF/GLB, USD, Alembic, OBJ, STL, FBX or .blend data into the current sce
 
 **Side effects:** Reads the source file and adds objects, meshes, materials, images and optionally actions to the scene; may create a new collection for .blend appends. Marks the scene dirty. A missing path returns NotFound; an unsupported extension returns ValidationError naming the supported formats.
 
-**Cost:** ~10-500 ms depending on file size and format; large USD/Alembic files can take seconds  
+**Cost:** Grows with file size; large USD or Alembic files are slow.  
 **Mutating:** yes  
 **Returns image:** no  
 **Plane:** scene (runs after the jobs queued before it)
@@ -826,7 +826,7 @@ Also accepts the [job options](#job-options) to run as a background job.
 <a id="cmd-bake.clear"></a>
 ### `bake.clear`
 
-Free baked simulation caches for objects, or for the whole scene.
+Free baked simulation caches for given objects or the whole scene. Use it before re-baking with bake.physics after changing simulation settings.
 
 **Description:** Frees Blender point caches previously written by bake.physics: rigid-body world, cloth, fluid, particle systems, generic point caches and geometry-nodes simulation zones. Filter by object names and/or simulation kind, or pass all=true to free every bakeable cache in the scene. Clearing is idempotent: objects without a cache are reported as skipped and do not fail the call. Use this to reclaim disk space, force a clean rebake, or avoid a stale simulation after editing physics settings.
 
@@ -834,7 +834,7 @@ Free baked simulation caches for objects, or for the whole scene.
 
 **Side effects:** Deletes point-cache files/state and sets the affected simulations to unbaked; they will re-evaluate live (slow) until baked again. Marks the scene dirty.
 
-**Cost:** < 1 ms per object plus filesystem deletion time  
+**Cost:** Cheap, plus deleting cache files.  
 **Mutating:** yes  
 **Returns image:** no  
 **Plane:** scene (runs after the jobs queued before it)
@@ -844,7 +844,7 @@ Free baked simulation caches for objects, or for the whole scene.
 | Parameter | Type | Required | Description |
 | --- | --- | --- | --- |
 | `all` | boolean | no | Free every bakeable cache in the scene, ignoring objects and kind.; default: false |
-| `kind` | enum("AUTO" | "POINT_CACHE" | "RIGIDBODY" | "CLOTH" | "FLUID" | "PARTICLE" | "GEONODES") | no | Simulation family to bake. AUTO discovers every supported simulation on the matching objects (rigid body world, cloth, fluid, particle systems, geometry-nodes simulation zones, generic point caches). POINT_CACHE targets any object with a bakeable Blender point cache. RIGIDBODY bakes the scene rigid-body world. CLOTH and PARTICLE target per-object simulations. FLUID bakes fluid domains (flow and effector objects bake through their domain); with no domain to bake it fails with INVALID_STATE. GEONODES bakes simulation zones in geometry-nodes modifiers.; default: "AUTO" |
+| `kind` | enum("AUTO" | "POINT_CACHE" | "RIGIDBODY" | "CLOTH" | "FLUID" | "PARTICLE" | "GEONODES") | no | Simulation family. AUTO: every simulation the objects own. POINT_CACHE: any bakeable point cache. RIGIDBODY: the scene rigid-body world. CLOTH, PARTICLE: per-object simulations. FLUID: fluid domains (flow and effector objects bake through their domain; INVALID_STATE without one). GEONODES: geometry-nodes simulation zones.; default: "AUTO" |
 | `objects` | array<string (len >= 1)> | no | Object names whose caches are freed. Omit to match every object. |
 
 Also accepts the [job options](#job-options) to run as a background job.
@@ -889,7 +889,7 @@ Also accepts the [job options](#job-options) to run as a background job.
 <a id="cmd-bake.physics"></a>
 ### `bake.physics`
 
-Bake physics or geometry-nodes simulations for a frame range into the point cache.
+Bake rigid-body, cloth, fluid, particle and geometry-nodes simulations over a frame range so playback and renders are deterministic. Use bake.clear to free the caches.
 
 **Description:** Runs Blender's simulation bake for the requested objects and frame range: rigid-body world, cloth, fluid, particle systems, generic point caches and geometry-nodes simulation zones. The baked state is stored in Blender's point cache so playback, evaluation and rendering are deterministic and fast afterwards. With kind=AUTO each selected object is baked through every simulation it actually owns; specify a kind to bake only that family. Frame start/end default to the scene frame range, and step controls cache sampling (1 = every frame). Existing caches for the same object and kind are cleared first when overwrite=true, which is the safe default because stale caches otherwise shadow the new bake. Baking can take seconds to minutes; it is the expensive precursor to stable physics renders.
 
@@ -897,7 +897,7 @@ Bake physics or geometry-nodes simulations for a frame range into the point cach
 
 **Side effects:** Runs the simulation and writes point-cache files (usually next to the .blend or under the Blender cache directory), may clear prior caches, evaluates the dependency graph, and marks the scene dirty. The session blocks for the duration of the bake.
 
-**Cost:** Rigid body: ~10-100 ms per 100 frames for simple scenes; cloth/fluid/particles/geonoes can take seconds to minutes per object and scale with frame count, step and substeps  
+**Cost:** Expensive: grows with frame count, substeps and simulation complexity; consider background:true.  
 **Mutating:** yes  
 **Returns image:** no  
 **Plane:** scene (runs after the jobs queued before it)
@@ -908,7 +908,7 @@ Bake physics or geometry-nodes simulations for a frame range into the point cach
 | --- | --- | --- | --- |
 | `frame_end` | integer | no | Last baked frame (defaults to scene.frame_end). |
 | `frame_start` | integer | no | First baked frame (defaults to scene.frame_start). |
-| `kind` | enum("AUTO" | "POINT_CACHE" | "RIGIDBODY" | "CLOTH" | "FLUID" | "PARTICLE" | "GEONODES") | no | Simulation family to bake. AUTO discovers every supported simulation on the matching objects (rigid body world, cloth, fluid, particle systems, geometry-nodes simulation zones, generic point caches). POINT_CACHE targets any object with a bakeable Blender point cache. RIGIDBODY bakes the scene rigid-body world. CLOTH and PARTICLE target per-object simulations. FLUID bakes fluid domains (flow and effector objects bake through their domain); with no domain to bake it fails with INVALID_STATE. GEONODES bakes simulation zones in geometry-nodes modifiers.; default: "AUTO" |
+| `kind` | enum("AUTO" | "POINT_CACHE" | "RIGIDBODY" | "CLOTH" | "FLUID" | "PARTICLE" | "GEONODES") | no | Simulation family. AUTO: every simulation the objects own. POINT_CACHE: any bakeable point cache. RIGIDBODY: the scene rigid-body world. CLOTH, PARTICLE: per-object simulations. FLUID: fluid domains (flow and effector objects bake through their domain; INVALID_STATE without one). GEONODES: geometry-nodes simulation zones.; default: "AUTO" |
 | `objects` | array<string (len >= 1)> | no | Object names to bake. Omit or pass an empty array to bake every simulation-bearing object in the scene. |
 | `overwrite` | boolean | no | Clear an existing cache for the same object/kind before baking.; default: true |
 | `step` | integer (min 1, max 1000) | no | Cache sampling step in frames.; default: 1 |
@@ -982,7 +982,7 @@ Also accepts the [job options](#job-options) to run as a background job.
 <a id="cmd-camera.configure"></a>
 ### `camera.configure`
 
-Create or update a camera object and its lens, clipping, shift and depth-of-field settings.
+Create or update a camera: lens, sensor, clipping, shift, depth of field, placement and aim. Use camera.fit to compute a framing for given objects and object.transform for plain moves.
 
 **Description:** Creates a camera object, or updates an existing one, with optional look-at aiming. Supports perspective and orthographic cameras, focal length, sensor width, clip range, lens shift and depth of field with either an explicit focus distance or a focus object. When 'name' is omitted the active scene camera is used (or the only camera in the scene), falling back to an object named 'Camera'. New cameras become the active scene camera when the scene has none; set_active=true always promotes the configured camera and set_active=false leaves the active camera untouched. clip_start must be greater than 0 and less than clip_end. The look-at quaternion is computed in Rust from track axis -Z and up axis +Y.
 
@@ -990,7 +990,7 @@ Create or update a camera object and its lens, clipping, shift and depth-of-fiel
 
 **Side effects:** Creates or mutates the camera object and its camera datablock, and may change the scene's active camera (which changes what render.* renders). Setting focus_object creates a dependency that changes focus if that object moves.
 
-**Cost:** ~0.1-0.5 ms; value-independent and allocation-light.  
+**Cost:** Cheap.  
 **Mutating:** yes  
 **Returns image:** no  
 **Plane:** scene (runs after the jobs queued before it)
@@ -1083,7 +1083,7 @@ Also accepts the [job options](#job-options) to run as a background job.
 <a id="cmd-camera.fit"></a>
 ### `camera.fit`
 
-Compute (and optionally apply) a camera distance or focal length that frames a set of objects.
+Compute the camera distance or focal length that frames given objects at a target fill; writes it only with apply:true. Use camera.project to check a framing without changing anything.
 
 **Description:** Frames the objects' combined bounding boxes so their larger side spans fill of the frame (fill 0.8 = 80% of the frame width or height, whichever binds), keeping the camera's direction. mode distance (default, perspective only) moves the camera along its own axes: sideways to centre the group in the frame (center=true, default) and along the view axis to reach the fill; center=false only dollies along the current view axis. mode lens keeps the camera where it is and scales the focal length (or ortho_scale for orthographic cameras), which zooms around the principal point and needs the group entirely in front of the camera. Dry run by default: the result reports the framing before and after; apply=true writes the new camera world matrix (distance) or lens/ortho_scale (lens). Animated camera properties are overwritten by their F-curves on the next frame change.
 
@@ -1091,7 +1091,7 @@ Compute (and optionally apply) a camera distance or focal length that frames a s
 
 **Side effects:** None unless apply=true; then the camera object's world transform (distance) or its camera data's lens/ortho_scale (lens) changes.
 
-**Cost:** About 0.2-0.5 ms; the distance solve iterates on the projected corners in Rust.  
+**Cost:** Cheap; one scene evaluation.  
 **Mutating:** yes  
 **Returns image:** no  
 **Plane:** scene (runs after the jobs queued before it)
@@ -1167,7 +1167,7 @@ Also accepts the [job options](#job-options) to run as a background job.
 <a id="cmd-camera.project"></a>
 ### `camera.project`
 
-Report where objects land in a camera's frame: screen bounds, cropping, coverage and distance.
+Report where given objects land in a camera's frame (screen bounds, coverage, cropping, behind the camera) at one frame or across a range, without rendering. Use camera.visible to list everything in shot.
 
 **Description:** Projects objects through a camera using Blender's view plane (resolution and pixel aspect, sensor fit, lens shift, perspective or orthographic) and reports per object the frame-space and pixel bounds, the share of its projected extent inside the frame, the share of the frame it covers, which frame edges crop it, its distance and depth, and whether it is behind the camera or crosses the clip range. Frame coordinates follow bpy_extras.object_utils.world_to_camera_view (0..1, bottom-left origin); pixels use the image's top-left origin. By default the eight world bounding-box corners are projected (parts behind the camera are clipped at the near plane); exact=true projects every evaluated mesh vertex. frame evaluates one frame; frame_start/frame_end/frame_step evaluate a range and return one min/max summary row per object, plus per-frame rows with per_frame=true. Geometry is evaluated with viewport settings; occlusion is not considered.
 
@@ -1175,7 +1175,7 @@ Report where objects land in a camera's frame: screen bounds, cropping, coverage
 
 **Side effects:** None. A frame or range temporarily changes the scene frame for evaluation and restores it.
 
-**Cost:** About 0.1-0.3 ms for a few objects at the current frame; each extra frame is one scene evaluation; exact adds a pass over the mesh vertices.  
+**Cost:** Cheap per frame; each extra frame is one scene evaluation; exact:true walks mesh vertices.  
 **Mutating:** no  
 **Returns image:** no  
 **Plane:** scene (runs after the jobs queued before it)
@@ -1253,7 +1253,7 @@ Also accepts the [job options](#job-options) to run as a background job.
 <a id="cmd-camera.visible"></a>
 ### `camera.visible`
 
-List the renderable objects inside a camera's frame, largest frame coverage first.
+List the renderable objects inside a camera's frame, largest coverage first. Use camera.project for specific objects or frame ranges and render.preview to see pixels.
 
 **Description:** Projects every renderable geometry object of the view layer (render-enabled collection and object) through the camera, keeps those with some part inside the frame and in front of the camera, and orders them by the share of the frame they cover (ties: nearest first). Rows have the same fields as camera.project. min_coverage drops small objects and limit caps the list. Uses bounding-box corners unless exact=true. Occlusion is not considered: an object hidden behind a wall still counts as in frame.
 
@@ -1261,7 +1261,7 @@ List the renderable objects inside a camera's frame, largest frame coverage firs
 
 **Side effects:** None. frame temporarily changes the scene frame and restores it.
 
-**Cost:** About 0.2-1 ms for scenes of a few hundred objects at the current frame; exact adds a pass over every mesh's vertices.  
+**Cost:** Cheap; exact:true walks every mesh's vertices.  
 **Mutating:** no  
 **Returns image:** no  
 **Plane:** scene (runs after the jobs queued before it)
@@ -1329,7 +1329,7 @@ Also accepts the [job options](#job-options) to run as a background job.
 <a id="cmd-compositor.apply"></a>
 ### `compositor.apply`
 
-Apply a declarative compositor node graph (replace or patch) to the scene.
+Build or patch the scene compositor node graph declaratively (glare, grading, lens effects, passes). Use nodegraph.apply for shader, world or geometry-nodes graphs.
 
 **Description:** Builds compositor nodes and links from a declarative description on the scene's compositor node tree. mode='replace' clears the existing tree first (the usual authoring path), while mode='patch' adds to the existing graph and rewires the listed sockets. Nodes are identified by caller-chosen id (defaulting to type), and links reference those ids or node names plus socket names/identifiers. Input socket values and node RNA properties can be set in the same call, so a complete comp (Render Layers -> Glare/Bloom -> Color Balance -> Composite) is one atomic request. The call ensures scene.use_nodes and render.use_compositing are on. Returns the resulting graph: nodes, links, interface sockets, node/link counts, created/updated/removed node names and mode; a live socket error names the node and available sockets.
 
@@ -1337,7 +1337,7 @@ Apply a declarative compositor node graph (replace or patch) to the scene.
 
 **Side effects:** With mode='replace' deletes existing compositor nodes and links; always adds/removes nodes and links, enables scene.use_nodes and scene.render.use_compositing, and marks the scene dirty. Recommend snapshot.save before a replace of a hand-authored comp.
 
-**Cost:** < 1 ms to build; compositing itself runs at render time and adds per-frame cost  
+**Cost:** Cheap to build; compositing adds cost to every render.  
 **Mutating:** yes  
 **Returns image:** no  
 **Plane:** scene (runs after the jobs queued before it)
@@ -1507,7 +1507,7 @@ Also accepts the [job options](#job-options) to run as a background job.
 <a id="cmd-compositor.configure"></a>
 ### `compositor.configure`
 
-Enable or disable the scene compositor and ensure its node tree exists.
+Turn the scene compositor on or off, set its device and precision, and make sure its node tree exists. Use compositor.apply to edit the nodes.
 
 **Description:** Toggles the scene compositor at render time and prepares its node tree. enabled maps to scene.render.use_compositing (does the compositor run after rendering); use_nodes ensures scene.use_nodes is on and creates an empty compositor node tree when missing so compositor.apply can populate it. Only the supplied flags change. Inspect node contents with compositor.apply results or schema.describe; use compositor.apply to author nodes and links.
 
@@ -1515,7 +1515,7 @@ Enable or disable the scene compositor and ensure its node tree exists.
 
 **Side effects:** Mutates scene.render.use_compositing and scene.use_nodes and may create an empty compositor node tree. Marks the scene dirty. Enabling compositing with no Composite output node can produce a black render, so pair it with compositor.apply.
 
-**Cost:** < 1 ms  
+**Cost:** Cheap.  
 **Mutating:** yes  
 **Returns image:** no  
 **Plane:** scene (runs after the jobs queued before it)
@@ -1576,7 +1576,7 @@ Also accepts the [job options](#job-options) to run as a background job.
 <a id="cmd-config.get"></a>
 ### `config.get`
 
-Return the effective daemon configuration and the built-in defaults.
+Return the effective daemon configuration and the built-in defaults. Use pool.status for live worker state rather than configured values.
 
 **Description:** Reports the live configuration: engine/device defaults, worker pool size, shader prewarm and cache directory, client and Python timeouts, idle shutdown, log level, preview mode, and inline thumbnail size. 'config' is the effective value after the config file and environment overrides; 'defaults' is the built-in baseline useful for deciding what to reset.
 
@@ -1584,7 +1584,7 @@ Return the effective daemon configuration and the built-in defaults.
 
 **Side effects:** None.
 
-**Cost:** < 1 ms.  
+**Cost:** Cheap.  
 **Mutating:** no  
 **Returns image:** no  
 **Plane:** control (answered while jobs run)
@@ -1604,18 +1604,18 @@ Also accepts the [job options](#job-options) to run as a background job.
 | `config.cycles_device` | enum("AUTO" | "CPU" | "CUDA" | "OPTIX" | "HIP" | "METAL" | "ONEAPI") | Cycles device preference. AUTO (default) picks the first backend with a usable device in the order OPTIX, CUDA, HIP, METAL, ONEAPI, then CPU. OPTIX/CUDA need NVIDIA, HIP AMD, METAL Apple silicon, ONEAPI Intel. |
 | `config.default_engine` | enum("BLENDER_EEVEE" | "CYCLES" | "BLENDER_WORKBENCH") | Engine used when a new scene is reset or no explicit engine is given. |
 | `config.default_timeout_ms` | integer (min 1, max 86400000) | Default client/job timeout in milliseconds (max 24 h). |
-| `config.gl_shader_cache_size` | integer (min 0, max 68719476736) | Bytes a new daemon exports as __GL_SHADER_DISK_CACHE_SIZE (NVIDIA shader disk cache budget) when that variable is not already set and an NVIDIA driver is present (other drivers ignore it, so it is never exported for them); an existing value always wins. The driver default of 1 GiB is shared by every daemon, so on a busy machine other scenes' shaders evict yours and each fresh daemon recompiles (one measured example: a 58-material contact sheet took ~9 s/frame cold vs ~0.3 s warm). 0 leaves the driver default. Applies to new daemons.; default: 4294967296 |
+| `config.gl_shader_cache_size` | integer (min 0, max 68719476736) | NVIDIA shader disk cache budget in bytes, exported to new daemons as __GL_SHADER_DISK_CACHE_SIZE when that variable is unset and an NVIDIA driver is present. A larger budget stops other scenes' shaders evicting yours. 0 leaves the driver default.; default: 4294967296 |
 | `config.gpu` | boolean | Initialise Blender's GPU backend (Vulkan, Metal or OpenGL, whichever this Blender build uses on this platform; false = GPU-free mode).; default: false |
-| `config.gpu_min_free_mib` | integer (min 0, max 1048576) | After getting a slot, a render also waits until the card reports at least this much free VRAM (MiB). The reading is the whole card's free memory, so VRAM held by idle warm daemons and other programs counts as used. 0 = no check. Where VRAM cannot be measured (only NVIDIA via nvidia-smi is supported) the check is skipped and the first render reports a VRAM_UNKNOWN warning. Env BLENDER_AGENT_GPU_MIN_FREE_MIB.; default: 0 |
+| `config.gpu_min_free_mib` | integer (min 0, max 1048576) | Free VRAM (MiB, whole card, so other programs' use counts) a render waits for after getting a slot. 0 = no check. Where VRAM cannot be measured (nvidia-smi only) the check is skipped with a VRAM_UNKNOWN warning. Env BLENDER_AGENT_GPU_MIN_FREE_MIB.; default: 0 |
 | `config.gpu_slot_prefix` | null | string (len >= 1) | Lock file prefix of the GPU slots: slot n is an flock on '<prefix>-<n>.lock'. null = per-user default (/tmp/ba-<uid>/gpu-slot). Point it at a shared path to share slots across users, or at a flock wrapper script's prefix (same slot count) so both count against one budget. Env BLENDER_AGENT_GPU_SLOT_PREFIX. |
-| `config.gpu_slots` | integer (min 0, max 64) | Machine-wide GPU slots. A GPU session takes one slot only while a command renders (render.*, pool.prewarm, the pool.scale VRAM probe, ops.call render/bake operators) and releases it when the command ends; its pool workers render under that slot. When every slot is taken, renders queue inside the daemon and report gpu_wait_ms. Shared by every process using the same gpu_slot_prefix. 0 turns admission off. Env BLENDER_AGENT_GPU_SLOTS.; default: 2 |
+| `config.gpu_slots` | integer (min 0, max 64) | Machine-wide GPU slots, shared by every process with the same gpu_slot_prefix. A GPU session holds one only while a command renders (its pool workers render under it); when all are taken, renders queue and report gpu_wait_ms. 0 turns admission off. Env BLENDER_AGENT_GPU_SLOTS.; default: 2 |
 | `config.gpu_slots_for_cpu_renders` | boolean | Renders in GPU-free daemons (Cycles on the CPU) take GPU slots too: for tests, or to throttle CPU renders the same way. Env BLENDER_AGENT_GPU_SLOTS_FOR_CPU_RENDERS.; default: false |
 | `config.idle_shutdown_secs` | integer (min 0, max 604800) | Seconds without requests before the daemon shuts itself down and releases VRAM. 0 disables idle shutdown. |
 | `config.inline_thumbnail_max_dim` | integer (min 16, max 2048) | Maximum pixel dimension of inline base64 thumbnails returned by render commands. |
 | `config.log_level` | enum("error" | "warn" | "info" | "debug" | "trace") | Daemon log verbosity. |
 | `config.max_workers` | integer (min 1, max 64) | Cap on warm worker daemons one session may run: pool.scale, pool.prewarm workers and render.sequence workers are clamped to it (with a warning). Env BLENDER_AGENT_MAX_WORKERS.; default: 8 |
 | `config.pool_size` | integer (min 0, max 64) | Pool size last set by pool.scale (written to the config file). Informational: no daemon spawns workers from this value at start, so a config file never allocates VRAM; call pool.scale. |
-| `config.preview_mode` | enum("workbench" | "eevee_fast" | "eevee_full") | Default render.preview mode: workbench ~20 ms, eevee_fast ~280 ms (simplify_subdiv=0), eevee_full production fidelity. |
+| `config.preview_mode` | enum("workbench" | "eevee_fast" | "eevee_full") | Default render.preview mode: workbench (solid shading, fastest), eevee_fast (EEVEE, subdivision simplified), eevee_full (production fidelity). |
 | `config.prewarm_shaders` | boolean | Compile GPU and Cycles shaders when a worker starts instead of on the first render. |
 | `config.python_health` | boolean | Add the health summary (invalid drivers, dependency cycles, missing images, objects without materials, zero scale, datablock counts and a diff against the previous run) to python.exec / python.run_file results. Their health param overrides it per call. Env BLENDER_AGENT_PYTHON_HEALTH.; default: true |
 | `config.python_timeout_ms` | integer (min 1, max 86400000) | Timeout for python.exec / python.run_file in milliseconds. There is no 60 s cap; raise it for long simulations. |
@@ -1624,18 +1624,18 @@ Also accepts the [job options](#job-options) to run as a background job.
 | `defaults.cycles_device` | enum("AUTO" | "CPU" | "CUDA" | "OPTIX" | "HIP" | "METAL" | "ONEAPI") | Cycles device preference. AUTO (default) picks the first backend with a usable device in the order OPTIX, CUDA, HIP, METAL, ONEAPI, then CPU. OPTIX/CUDA need NVIDIA, HIP AMD, METAL Apple silicon, ONEAPI Intel. |
 | `defaults.default_engine` | enum("BLENDER_EEVEE" | "CYCLES" | "BLENDER_WORKBENCH") | Engine used when a new scene is reset or no explicit engine is given. |
 | `defaults.default_timeout_ms` | integer (min 1, max 86400000) | Default client/job timeout in milliseconds (max 24 h). |
-| `defaults.gl_shader_cache_size` | integer (min 0, max 68719476736) | Bytes a new daemon exports as __GL_SHADER_DISK_CACHE_SIZE (NVIDIA shader disk cache budget) when that variable is not already set and an NVIDIA driver is present (other drivers ignore it, so it is never exported for them); an existing value always wins. The driver default of 1 GiB is shared by every daemon, so on a busy machine other scenes' shaders evict yours and each fresh daemon recompiles (one measured example: a 58-material contact sheet took ~9 s/frame cold vs ~0.3 s warm). 0 leaves the driver default. Applies to new daemons.; default: 4294967296 |
+| `defaults.gl_shader_cache_size` | integer (min 0, max 68719476736) | NVIDIA shader disk cache budget in bytes, exported to new daemons as __GL_SHADER_DISK_CACHE_SIZE when that variable is unset and an NVIDIA driver is present. A larger budget stops other scenes' shaders evicting yours. 0 leaves the driver default.; default: 4294967296 |
 | `defaults.gpu` | boolean | Initialise Blender's GPU backend (Vulkan, Metal or OpenGL, whichever this Blender build uses on this platform; false = GPU-free mode).; default: false |
-| `defaults.gpu_min_free_mib` | integer (min 0, max 1048576) | After getting a slot, a render also waits until the card reports at least this much free VRAM (MiB). The reading is the whole card's free memory, so VRAM held by idle warm daemons and other programs counts as used. 0 = no check. Where VRAM cannot be measured (only NVIDIA via nvidia-smi is supported) the check is skipped and the first render reports a VRAM_UNKNOWN warning. Env BLENDER_AGENT_GPU_MIN_FREE_MIB.; default: 0 |
+| `defaults.gpu_min_free_mib` | integer (min 0, max 1048576) | Free VRAM (MiB, whole card, so other programs' use counts) a render waits for after getting a slot. 0 = no check. Where VRAM cannot be measured (nvidia-smi only) the check is skipped with a VRAM_UNKNOWN warning. Env BLENDER_AGENT_GPU_MIN_FREE_MIB.; default: 0 |
 | `defaults.gpu_slot_prefix` | null | string (len >= 1) | Lock file prefix of the GPU slots: slot n is an flock on '<prefix>-<n>.lock'. null = per-user default (/tmp/ba-<uid>/gpu-slot). Point it at a shared path to share slots across users, or at a flock wrapper script's prefix (same slot count) so both count against one budget. Env BLENDER_AGENT_GPU_SLOT_PREFIX. |
-| `defaults.gpu_slots` | integer (min 0, max 64) | Machine-wide GPU slots. A GPU session takes one slot only while a command renders (render.*, pool.prewarm, the pool.scale VRAM probe, ops.call render/bake operators) and releases it when the command ends; its pool workers render under that slot. When every slot is taken, renders queue inside the daemon and report gpu_wait_ms. Shared by every process using the same gpu_slot_prefix. 0 turns admission off. Env BLENDER_AGENT_GPU_SLOTS.; default: 2 |
+| `defaults.gpu_slots` | integer (min 0, max 64) | Machine-wide GPU slots, shared by every process with the same gpu_slot_prefix. A GPU session holds one only while a command renders (its pool workers render under it); when all are taken, renders queue and report gpu_wait_ms. 0 turns admission off. Env BLENDER_AGENT_GPU_SLOTS.; default: 2 |
 | `defaults.gpu_slots_for_cpu_renders` | boolean | Renders in GPU-free daemons (Cycles on the CPU) take GPU slots too: for tests, or to throttle CPU renders the same way. Env BLENDER_AGENT_GPU_SLOTS_FOR_CPU_RENDERS.; default: false |
 | `defaults.idle_shutdown_secs` | integer (min 0, max 604800) | Seconds without requests before the daemon shuts itself down and releases VRAM. 0 disables idle shutdown. |
 | `defaults.inline_thumbnail_max_dim` | integer (min 16, max 2048) | Maximum pixel dimension of inline base64 thumbnails returned by render commands. |
 | `defaults.log_level` | enum("error" | "warn" | "info" | "debug" | "trace") | Daemon log verbosity. |
 | `defaults.max_workers` | integer (min 1, max 64) | Cap on warm worker daemons one session may run: pool.scale, pool.prewarm workers and render.sequence workers are clamped to it (with a warning). Env BLENDER_AGENT_MAX_WORKERS.; default: 8 |
 | `defaults.pool_size` | integer (min 0, max 64) | Pool size last set by pool.scale (written to the config file). Informational: no daemon spawns workers from this value at start, so a config file never allocates VRAM; call pool.scale. |
-| `defaults.preview_mode` | enum("workbench" | "eevee_fast" | "eevee_full") | Default render.preview mode: workbench ~20 ms, eevee_fast ~280 ms (simplify_subdiv=0), eevee_full production fidelity. |
+| `defaults.preview_mode` | enum("workbench" | "eevee_fast" | "eevee_full") | Default render.preview mode: workbench (solid shading, fastest), eevee_fast (EEVEE, subdivision simplified), eevee_full (production fidelity). |
 | `defaults.prewarm_shaders` | boolean | Compile GPU and Cycles shaders when a worker starts instead of on the first render. |
 | `defaults.python_health` | boolean | Add the health summary (invalid drivers, dependency cycles, missing images, objects without materials, zero scale, datablock counts and a diff against the previous run) to python.exec / python.run_file results. Their health param overrides it per call. Env BLENDER_AGENT_PYTHON_HEALTH.; default: true |
 | `defaults.python_timeout_ms` | integer (min 1, max 86400000) | Timeout for python.exec / python.run_file in milliseconds. There is no 60 s cap; raise it for long simulations. |
@@ -1651,7 +1651,7 @@ Also accepts the [job options](#job-options) to run as a background job.
 <a id="cmd-config.reset"></a>
 ### `config.reset`
 
-Reset selected configuration keys (or all keys) to built-in defaults.
+Reset given configuration keys, or all of them, to the built-in defaults. Use config.set to set explicit values.
 
 **Description:** Removes persisted overrides for the listed keys and restores their built-in defaults, or resets every key when 'keys' is omitted. Returns the keys that changed and the resulting effective configuration. Environment overrides still win over the file, so a key can remain at its environment value after a reset; that is reported through the effective config.
 
@@ -1659,7 +1659,7 @@ Reset selected configuration keys (or all keys) to built-in defaults.
 
 **Side effects:** Rewrites the user config file and mutates the live config. Does not touch scene data, snapshots, or running jobs. A pool or timeout change takes effect as described for config.set.
 
-**Cost:** < 1 ms to apply; ~1-5 ms to persist the config file.  
+**Cost:** Cheap; persisting writes one small file.  
 **Mutating:** yes  
 **Returns image:** no  
 **Plane:** scene (runs after the jobs queued before it)
@@ -1683,18 +1683,18 @@ Also accepts the [job options](#job-options) to run as a background job.
 | `config.cycles_device` | enum("AUTO" | "CPU" | "CUDA" | "OPTIX" | "HIP" | "METAL" | "ONEAPI") | Cycles device preference. AUTO (default) picks the first backend with a usable device in the order OPTIX, CUDA, HIP, METAL, ONEAPI, then CPU. OPTIX/CUDA need NVIDIA, HIP AMD, METAL Apple silicon, ONEAPI Intel. |
 | `config.default_engine` | enum("BLENDER_EEVEE" | "CYCLES" | "BLENDER_WORKBENCH") | Engine used when a new scene is reset or no explicit engine is given. |
 | `config.default_timeout_ms` | integer (min 1, max 86400000) | Default client/job timeout in milliseconds (max 24 h). |
-| `config.gl_shader_cache_size` | integer (min 0, max 68719476736) | Bytes a new daemon exports as __GL_SHADER_DISK_CACHE_SIZE (NVIDIA shader disk cache budget) when that variable is not already set and an NVIDIA driver is present (other drivers ignore it, so it is never exported for them); an existing value always wins. The driver default of 1 GiB is shared by every daemon, so on a busy machine other scenes' shaders evict yours and each fresh daemon recompiles (one measured example: a 58-material contact sheet took ~9 s/frame cold vs ~0.3 s warm). 0 leaves the driver default. Applies to new daemons.; default: 4294967296 |
+| `config.gl_shader_cache_size` | integer (min 0, max 68719476736) | NVIDIA shader disk cache budget in bytes, exported to new daemons as __GL_SHADER_DISK_CACHE_SIZE when that variable is unset and an NVIDIA driver is present. A larger budget stops other scenes' shaders evicting yours. 0 leaves the driver default.; default: 4294967296 |
 | `config.gpu` | boolean | Initialise Blender's GPU backend (Vulkan, Metal or OpenGL, whichever this Blender build uses on this platform; false = GPU-free mode).; default: false |
-| `config.gpu_min_free_mib` | integer (min 0, max 1048576) | After getting a slot, a render also waits until the card reports at least this much free VRAM (MiB). The reading is the whole card's free memory, so VRAM held by idle warm daemons and other programs counts as used. 0 = no check. Where VRAM cannot be measured (only NVIDIA via nvidia-smi is supported) the check is skipped and the first render reports a VRAM_UNKNOWN warning. Env BLENDER_AGENT_GPU_MIN_FREE_MIB.; default: 0 |
+| `config.gpu_min_free_mib` | integer (min 0, max 1048576) | Free VRAM (MiB, whole card, so other programs' use counts) a render waits for after getting a slot. 0 = no check. Where VRAM cannot be measured (nvidia-smi only) the check is skipped with a VRAM_UNKNOWN warning. Env BLENDER_AGENT_GPU_MIN_FREE_MIB.; default: 0 |
 | `config.gpu_slot_prefix` | null | string (len >= 1) | Lock file prefix of the GPU slots: slot n is an flock on '<prefix>-<n>.lock'. null = per-user default (/tmp/ba-<uid>/gpu-slot). Point it at a shared path to share slots across users, or at a flock wrapper script's prefix (same slot count) so both count against one budget. Env BLENDER_AGENT_GPU_SLOT_PREFIX. |
-| `config.gpu_slots` | integer (min 0, max 64) | Machine-wide GPU slots. A GPU session takes one slot only while a command renders (render.*, pool.prewarm, the pool.scale VRAM probe, ops.call render/bake operators) and releases it when the command ends; its pool workers render under that slot. When every slot is taken, renders queue inside the daemon and report gpu_wait_ms. Shared by every process using the same gpu_slot_prefix. 0 turns admission off. Env BLENDER_AGENT_GPU_SLOTS.; default: 2 |
+| `config.gpu_slots` | integer (min 0, max 64) | Machine-wide GPU slots, shared by every process with the same gpu_slot_prefix. A GPU session holds one only while a command renders (its pool workers render under it); when all are taken, renders queue and report gpu_wait_ms. 0 turns admission off. Env BLENDER_AGENT_GPU_SLOTS.; default: 2 |
 | `config.gpu_slots_for_cpu_renders` | boolean | Renders in GPU-free daemons (Cycles on the CPU) take GPU slots too: for tests, or to throttle CPU renders the same way. Env BLENDER_AGENT_GPU_SLOTS_FOR_CPU_RENDERS.; default: false |
 | `config.idle_shutdown_secs` | integer (min 0, max 604800) | Seconds without requests before the daemon shuts itself down and releases VRAM. 0 disables idle shutdown. |
 | `config.inline_thumbnail_max_dim` | integer (min 16, max 2048) | Maximum pixel dimension of inline base64 thumbnails returned by render commands. |
 | `config.log_level` | enum("error" | "warn" | "info" | "debug" | "trace") | Daemon log verbosity. |
 | `config.max_workers` | integer (min 1, max 64) | Cap on warm worker daemons one session may run: pool.scale, pool.prewarm workers and render.sequence workers are clamped to it (with a warning). Env BLENDER_AGENT_MAX_WORKERS.; default: 8 |
 | `config.pool_size` | integer (min 0, max 64) | Pool size last set by pool.scale (written to the config file). Informational: no daemon spawns workers from this value at start, so a config file never allocates VRAM; call pool.scale. |
-| `config.preview_mode` | enum("workbench" | "eevee_fast" | "eevee_full") | Default render.preview mode: workbench ~20 ms, eevee_fast ~280 ms (simplify_subdiv=0), eevee_full production fidelity. |
+| `config.preview_mode` | enum("workbench" | "eevee_fast" | "eevee_full") | Default render.preview mode: workbench (solid shading, fastest), eevee_fast (EEVEE, subdivision simplified), eevee_full (production fidelity). |
 | `config.prewarm_shaders` | boolean | Compile GPU and Cycles shaders when a worker starts instead of on the first render. |
 | `config.python_health` | boolean | Add the health summary (invalid drivers, dependency cycles, missing images, objects without materials, zero scale, datablock counts and a diff against the previous run) to python.exec / python.run_file results. Their health param overrides it per call. Env BLENDER_AGENT_PYTHON_HEALTH.; default: true |
 | `config.python_timeout_ms` | integer (min 1, max 86400000) | Timeout for python.exec / python.run_file in milliseconds. There is no 60 s cap; raise it for long simulations. |
@@ -1722,7 +1722,7 @@ Also accepts the [job options](#job-options) to run as a background job.
 <a id="cmd-config.set"></a>
 ### `config.set`
 
-Update one or more configuration values and persist them for future daemons.
+Set daemon configuration values (preview mode, timeouts, GPU slots, pool size, ...) and persist them for future daemons. Use render.configure for the scene's own render settings.
 
 **Description:** Applies a partial map of configuration keys to the running daemon and saves the values to the user config file so newly spawned daemons inherit them. Unlisted keys are unchanged; values are validated against the documented types and ranges. Runtime effects depend on the key: timeouts/log level/preview mode/thumbnail size apply immediately, pool_size and prewarm_shaders affect the supervisor's warm pool, and cache_dir/idle_shutdown_secs/default engine/device apply to new daemons. Changing default_engine does NOT retarget the currently open scene's render engine.
 
@@ -1730,7 +1730,7 @@ Update one or more configuration values and persist them for future daemons.
 
 **Side effects:** Writes the user config file (for example ~/.config/blender-agent/config.json) and mutates the live config. Persisted settings outlive this daemon. Some changes (pool size, prewarm, cache dir) trigger supervisor work or only affect future daemons; none of them alter scene data.
 
-**Cost:** < 1 ms to apply; persisting the JSON file adds ~1-5 ms. Supervisor-triggered worker changes can take 150-700 ms per worker.  
+**Cost:** Cheap; changing pool settings may start or stop workers.  
 **Mutating:** yes  
 **Returns image:** no  
 **Plane:** scene (runs after the jobs queued before it)
@@ -1739,16 +1739,16 @@ Update one or more configuration values and persist them for future daemons.
 
 | Parameter | Type | Required | Description |
 | --- | --- | --- | --- |
-| `apply_engine` | boolean | no | Apply a cycles_device change to this session's engine now. Pass false to store the preference without touching this session. A GPU-free session (gpu = false) only stores a GPU backend preference and keeps Cycles on the CPU.; default: true |
+| `apply_engine` | boolean | no | Apply a cycles_device change to this session now; false only stores the preference. A GPU-free session only stores a GPU backend and keeps Cycles on the CPU.; default: true |
 | `cache_dir` | null | string (len >= 1) | no | Shared cache root, exported to daemons as XDG_CACHE_HOME, for GPU pipeline and Cycles kernel caches (honoured where Blender reads XDG_CACHE_HOME, i.e. Linux). null uses the default user cache. Absolute path. |
 | `cycles_device` | enum("AUTO" | "CPU" | "CUDA" | "OPTIX" | "HIP" | "METAL" | "ONEAPI") | no | Cycles device preference. AUTO (default) picks the first backend with a usable device in the order OPTIX, CUDA, HIP, METAL, ONEAPI, then CPU. OPTIX/CUDA need NVIDIA, HIP AMD, METAL Apple silicon, ONEAPI Intel. |
 | `default_engine` | enum("BLENDER_EEVEE" | "CYCLES" | "BLENDER_WORKBENCH") | no | Engine used when a new scene is reset or no explicit engine is given. |
 | `default_timeout_ms` | integer (min 1, max 86400000) | no | Default client/job timeout in milliseconds (max 24 h). |
-| `gl_shader_cache_size` | integer (min 0, max 68719476736) | no | Bytes a new daemon exports as __GL_SHADER_DISK_CACHE_SIZE (NVIDIA shader disk cache budget) when that variable is not already set and an NVIDIA driver is present (other drivers ignore it, so it is never exported for them); an existing value always wins. The driver default of 1 GiB is shared by every daemon, so on a busy machine other scenes' shaders evict yours and each fresh daemon recompiles (one measured example: a 58-material contact sheet took ~9 s/frame cold vs ~0.3 s warm). 0 leaves the driver default. Applies to new daemons.; default: 4294967296 |
+| `gl_shader_cache_size` | integer (min 0, max 68719476736) | no | NVIDIA shader disk cache budget in bytes, exported to new daemons as __GL_SHADER_DISK_CACHE_SIZE when that variable is unset and an NVIDIA driver is present. A larger budget stops other scenes' shaders evicting yours. 0 leaves the driver default.; default: 4294967296 |
 | `gpu` | boolean | no | Initialise Blender's GPU backend (Vulkan, Metal or OpenGL, whichever this Blender build uses on this platform; false = GPU-free mode).; default: false |
-| `gpu_min_free_mib` | integer (min 0, max 1048576) | no | After getting a slot, a render also waits until the card reports at least this much free VRAM (MiB). The reading is the whole card's free memory, so VRAM held by idle warm daemons and other programs counts as used. 0 = no check. Where VRAM cannot be measured (only NVIDIA via nvidia-smi is supported) the check is skipped and the first render reports a VRAM_UNKNOWN warning. Env BLENDER_AGENT_GPU_MIN_FREE_MIB.; default: 0 |
+| `gpu_min_free_mib` | integer (min 0, max 1048576) | no | Free VRAM (MiB, whole card, so other programs' use counts) a render waits for after getting a slot. 0 = no check. Where VRAM cannot be measured (nvidia-smi only) the check is skipped with a VRAM_UNKNOWN warning. Env BLENDER_AGENT_GPU_MIN_FREE_MIB.; default: 0 |
 | `gpu_slot_prefix` | null | string (len >= 1) | no | Lock file prefix of the GPU slots: slot n is an flock on '<prefix>-<n>.lock'. null = per-user default (/tmp/ba-<uid>/gpu-slot). Point it at a shared path to share slots across users, or at a flock wrapper script's prefix (same slot count) so both count against one budget. Env BLENDER_AGENT_GPU_SLOT_PREFIX. |
-| `gpu_slots` | integer (min 0, max 64) | no | Machine-wide GPU slots. A GPU session takes one slot only while a command renders (render.*, pool.prewarm, the pool.scale VRAM probe, ops.call render/bake operators) and releases it when the command ends; its pool workers render under that slot. When every slot is taken, renders queue inside the daemon and report gpu_wait_ms. Shared by every process using the same gpu_slot_prefix. 0 turns admission off. Env BLENDER_AGENT_GPU_SLOTS.; default: 2 |
+| `gpu_slots` | integer (min 0, max 64) | no | Machine-wide GPU slots, shared by every process with the same gpu_slot_prefix. A GPU session holds one only while a command renders (its pool workers render under it); when all are taken, renders queue and report gpu_wait_ms. 0 turns admission off. Env BLENDER_AGENT_GPU_SLOTS.; default: 2 |
 | `gpu_slots_for_cpu_renders` | boolean | no | Renders in GPU-free daemons (Cycles on the CPU) take GPU slots too: for tests, or to throttle CPU renders the same way. Env BLENDER_AGENT_GPU_SLOTS_FOR_CPU_RENDERS.; default: false |
 | `idle_shutdown_secs` | integer (min 0, max 604800) | no | Seconds without requests before the daemon shuts itself down and releases VRAM. 0 disables idle shutdown. |
 | `inline_thumbnail_max_dim` | integer (min 16, max 2048) | no | Maximum pixel dimension of inline base64 thumbnails returned by render commands. |
@@ -1757,7 +1757,7 @@ Update one or more configuration values and persist them for future daemons.
 | `max_workers` | integer (min 1, max 64) | no | Cap on warm worker daemons one session may run: pool.scale, pool.prewarm workers and render.sequence workers are clamped to it (with a warning). Env BLENDER_AGENT_MAX_WORKERS.; default: 8 |
 | `persist` | boolean | no | Persist changes to the user config file.; default: true |
 | `pool_size` | integer (min 0, max 64) | no | Pool size last set by pool.scale (written to the config file). Informational: no daemon spawns workers from this value at start, so a config file never allocates VRAM; call pool.scale. |
-| `preview_mode` | enum("workbench" | "eevee_fast" | "eevee_full") | no | Default render.preview mode: workbench ~20 ms, eevee_fast ~280 ms (simplify_subdiv=0), eevee_full production fidelity. |
+| `preview_mode` | enum("workbench" | "eevee_fast" | "eevee_full") | no | Default render.preview mode: workbench (solid shading, fastest), eevee_fast (EEVEE, subdivision simplified), eevee_full (production fidelity). |
 | `prewarm_shaders` | boolean | no | Compile GPU and Cycles shaders when a worker starts instead of on the first render. |
 | `python_health` | boolean | no | Add the health summary (invalid drivers, dependency cycles, missing images, objects without materials, zero scale, datablock counts and a diff against the previous run) to python.exec / python.run_file results. Their health param overrides it per call. Env BLENDER_AGENT_PYTHON_HEALTH.; default: true |
 | `python_timeout_ms` | integer (min 1, max 86400000) | no | Timeout for python.exec / python.run_file in milliseconds. There is no 60 s cap; raise it for long simulations. |
@@ -1767,18 +1767,18 @@ Update one or more configuration values and persist them for future daemons.
 | `values.cycles_device` | enum("AUTO" | "CPU" | "CUDA" | "OPTIX" | "HIP" | "METAL" | "ONEAPI") | no | Cycles device preference. AUTO (default) picks the first backend with a usable device in the order OPTIX, CUDA, HIP, METAL, ONEAPI, then CPU. OPTIX/CUDA need NVIDIA, HIP AMD, METAL Apple silicon, ONEAPI Intel. |
 | `values.default_engine` | enum("BLENDER_EEVEE" | "CYCLES" | "BLENDER_WORKBENCH") | no | Engine used when a new scene is reset or no explicit engine is given. |
 | `values.default_timeout_ms` | integer (min 1, max 86400000) | no | Default client/job timeout in milliseconds (max 24 h). |
-| `values.gl_shader_cache_size` | integer (min 0, max 68719476736) | no | Bytes a new daemon exports as __GL_SHADER_DISK_CACHE_SIZE (NVIDIA shader disk cache budget) when that variable is not already set and an NVIDIA driver is present (other drivers ignore it, so it is never exported for them); an existing value always wins. The driver default of 1 GiB is shared by every daemon, so on a busy machine other scenes' shaders evict yours and each fresh daemon recompiles (one measured example: a 58-material contact sheet took ~9 s/frame cold vs ~0.3 s warm). 0 leaves the driver default. Applies to new daemons.; default: 4294967296 |
+| `values.gl_shader_cache_size` | integer (min 0, max 68719476736) | no | NVIDIA shader disk cache budget in bytes, exported to new daemons as __GL_SHADER_DISK_CACHE_SIZE when that variable is unset and an NVIDIA driver is present. A larger budget stops other scenes' shaders evicting yours. 0 leaves the driver default.; default: 4294967296 |
 | `values.gpu` | boolean | no | Initialise Blender's GPU backend (Vulkan, Metal or OpenGL, whichever this Blender build uses on this platform; false = GPU-free mode).; default: false |
-| `values.gpu_min_free_mib` | integer (min 0, max 1048576) | no | After getting a slot, a render also waits until the card reports at least this much free VRAM (MiB). The reading is the whole card's free memory, so VRAM held by idle warm daemons and other programs counts as used. 0 = no check. Where VRAM cannot be measured (only NVIDIA via nvidia-smi is supported) the check is skipped and the first render reports a VRAM_UNKNOWN warning. Env BLENDER_AGENT_GPU_MIN_FREE_MIB.; default: 0 |
+| `values.gpu_min_free_mib` | integer (min 0, max 1048576) | no | Free VRAM (MiB, whole card, so other programs' use counts) a render waits for after getting a slot. 0 = no check. Where VRAM cannot be measured (nvidia-smi only) the check is skipped with a VRAM_UNKNOWN warning. Env BLENDER_AGENT_GPU_MIN_FREE_MIB.; default: 0 |
 | `values.gpu_slot_prefix` | null | string (len >= 1) | no | Lock file prefix of the GPU slots: slot n is an flock on '<prefix>-<n>.lock'. null = per-user default (/tmp/ba-<uid>/gpu-slot). Point it at a shared path to share slots across users, or at a flock wrapper script's prefix (same slot count) so both count against one budget. Env BLENDER_AGENT_GPU_SLOT_PREFIX. |
-| `values.gpu_slots` | integer (min 0, max 64) | no | Machine-wide GPU slots. A GPU session takes one slot only while a command renders (render.*, pool.prewarm, the pool.scale VRAM probe, ops.call render/bake operators) and releases it when the command ends; its pool workers render under that slot. When every slot is taken, renders queue inside the daemon and report gpu_wait_ms. Shared by every process using the same gpu_slot_prefix. 0 turns admission off. Env BLENDER_AGENT_GPU_SLOTS.; default: 2 |
+| `values.gpu_slots` | integer (min 0, max 64) | no | Machine-wide GPU slots, shared by every process with the same gpu_slot_prefix. A GPU session holds one only while a command renders (its pool workers render under it); when all are taken, renders queue and report gpu_wait_ms. 0 turns admission off. Env BLENDER_AGENT_GPU_SLOTS.; default: 2 |
 | `values.gpu_slots_for_cpu_renders` | boolean | no | Renders in GPU-free daemons (Cycles on the CPU) take GPU slots too: for tests, or to throttle CPU renders the same way. Env BLENDER_AGENT_GPU_SLOTS_FOR_CPU_RENDERS.; default: false |
 | `values.idle_shutdown_secs` | integer (min 0, max 604800) | no | Seconds without requests before the daemon shuts itself down and releases VRAM. 0 disables idle shutdown. |
 | `values.inline_thumbnail_max_dim` | integer (min 16, max 2048) | no | Maximum pixel dimension of inline base64 thumbnails returned by render commands. |
 | `values.log_level` | enum("error" | "warn" | "info" | "debug" | "trace") | no | Daemon log verbosity. |
 | `values.max_workers` | integer (min 1, max 64) | no | Cap on warm worker daemons one session may run: pool.scale, pool.prewarm workers and render.sequence workers are clamped to it (with a warning). Env BLENDER_AGENT_MAX_WORKERS.; default: 8 |
 | `values.pool_size` | integer (min 0, max 64) | no | Pool size last set by pool.scale (written to the config file). Informational: no daemon spawns workers from this value at start, so a config file never allocates VRAM; call pool.scale. |
-| `values.preview_mode` | enum("workbench" | "eevee_fast" | "eevee_full") | no | Default render.preview mode: workbench ~20 ms, eevee_fast ~280 ms (simplify_subdiv=0), eevee_full production fidelity. |
+| `values.preview_mode` | enum("workbench" | "eevee_fast" | "eevee_full") | no | Default render.preview mode: workbench (solid shading, fastest), eevee_fast (EEVEE, subdivision simplified), eevee_full (production fidelity). |
 | `values.prewarm_shaders` | boolean | no | Compile GPU and Cycles shaders when a worker starts instead of on the first render. |
 | `values.python_health` | boolean | no | Add the health summary (invalid drivers, dependency cycles, missing images, objects without materials, zero scale, datablock counts and a diff against the previous run) to python.exec / python.run_file results. Their health param overrides it per call. Env BLENDER_AGENT_PYTHON_HEALTH.; default: true |
 | `values.python_timeout_ms` | integer (min 1, max 86400000) | no | Timeout for python.exec / python.run_file in milliseconds. There is no 60 s cap; raise it for long simulations. |
@@ -1794,18 +1794,18 @@ Also accepts the [job options](#job-options) to run as a background job.
 | `config.cycles_device` | enum("AUTO" | "CPU" | "CUDA" | "OPTIX" | "HIP" | "METAL" | "ONEAPI") | Cycles device preference. AUTO (default) picks the first backend with a usable device in the order OPTIX, CUDA, HIP, METAL, ONEAPI, then CPU. OPTIX/CUDA need NVIDIA, HIP AMD, METAL Apple silicon, ONEAPI Intel. |
 | `config.default_engine` | enum("BLENDER_EEVEE" | "CYCLES" | "BLENDER_WORKBENCH") | Engine used when a new scene is reset or no explicit engine is given. |
 | `config.default_timeout_ms` | integer (min 1, max 86400000) | Default client/job timeout in milliseconds (max 24 h). |
-| `config.gl_shader_cache_size` | integer (min 0, max 68719476736) | Bytes a new daemon exports as __GL_SHADER_DISK_CACHE_SIZE (NVIDIA shader disk cache budget) when that variable is not already set and an NVIDIA driver is present (other drivers ignore it, so it is never exported for them); an existing value always wins. The driver default of 1 GiB is shared by every daemon, so on a busy machine other scenes' shaders evict yours and each fresh daemon recompiles (one measured example: a 58-material contact sheet took ~9 s/frame cold vs ~0.3 s warm). 0 leaves the driver default. Applies to new daemons.; default: 4294967296 |
+| `config.gl_shader_cache_size` | integer (min 0, max 68719476736) | NVIDIA shader disk cache budget in bytes, exported to new daemons as __GL_SHADER_DISK_CACHE_SIZE when that variable is unset and an NVIDIA driver is present. A larger budget stops other scenes' shaders evicting yours. 0 leaves the driver default.; default: 4294967296 |
 | `config.gpu` | boolean | Initialise Blender's GPU backend (Vulkan, Metal or OpenGL, whichever this Blender build uses on this platform; false = GPU-free mode).; default: false |
-| `config.gpu_min_free_mib` | integer (min 0, max 1048576) | After getting a slot, a render also waits until the card reports at least this much free VRAM (MiB). The reading is the whole card's free memory, so VRAM held by idle warm daemons and other programs counts as used. 0 = no check. Where VRAM cannot be measured (only NVIDIA via nvidia-smi is supported) the check is skipped and the first render reports a VRAM_UNKNOWN warning. Env BLENDER_AGENT_GPU_MIN_FREE_MIB.; default: 0 |
+| `config.gpu_min_free_mib` | integer (min 0, max 1048576) | Free VRAM (MiB, whole card, so other programs' use counts) a render waits for after getting a slot. 0 = no check. Where VRAM cannot be measured (nvidia-smi only) the check is skipped with a VRAM_UNKNOWN warning. Env BLENDER_AGENT_GPU_MIN_FREE_MIB.; default: 0 |
 | `config.gpu_slot_prefix` | null | string (len >= 1) | Lock file prefix of the GPU slots: slot n is an flock on '<prefix>-<n>.lock'. null = per-user default (/tmp/ba-<uid>/gpu-slot). Point it at a shared path to share slots across users, or at a flock wrapper script's prefix (same slot count) so both count against one budget. Env BLENDER_AGENT_GPU_SLOT_PREFIX. |
-| `config.gpu_slots` | integer (min 0, max 64) | Machine-wide GPU slots. A GPU session takes one slot only while a command renders (render.*, pool.prewarm, the pool.scale VRAM probe, ops.call render/bake operators) and releases it when the command ends; its pool workers render under that slot. When every slot is taken, renders queue inside the daemon and report gpu_wait_ms. Shared by every process using the same gpu_slot_prefix. 0 turns admission off. Env BLENDER_AGENT_GPU_SLOTS.; default: 2 |
+| `config.gpu_slots` | integer (min 0, max 64) | Machine-wide GPU slots, shared by every process with the same gpu_slot_prefix. A GPU session holds one only while a command renders (its pool workers render under it); when all are taken, renders queue and report gpu_wait_ms. 0 turns admission off. Env BLENDER_AGENT_GPU_SLOTS.; default: 2 |
 | `config.gpu_slots_for_cpu_renders` | boolean | Renders in GPU-free daemons (Cycles on the CPU) take GPU slots too: for tests, or to throttle CPU renders the same way. Env BLENDER_AGENT_GPU_SLOTS_FOR_CPU_RENDERS.; default: false |
 | `config.idle_shutdown_secs` | integer (min 0, max 604800) | Seconds without requests before the daemon shuts itself down and releases VRAM. 0 disables idle shutdown. |
 | `config.inline_thumbnail_max_dim` | integer (min 16, max 2048) | Maximum pixel dimension of inline base64 thumbnails returned by render commands. |
 | `config.log_level` | enum("error" | "warn" | "info" | "debug" | "trace") | Daemon log verbosity. |
 | `config.max_workers` | integer (min 1, max 64) | Cap on warm worker daemons one session may run: pool.scale, pool.prewarm workers and render.sequence workers are clamped to it (with a warning). Env BLENDER_AGENT_MAX_WORKERS.; default: 8 |
 | `config.pool_size` | integer (min 0, max 64) | Pool size last set by pool.scale (written to the config file). Informational: no daemon spawns workers from this value at start, so a config file never allocates VRAM; call pool.scale. |
-| `config.preview_mode` | enum("workbench" | "eevee_fast" | "eevee_full") | Default render.preview mode: workbench ~20 ms, eevee_fast ~280 ms (simplify_subdiv=0), eevee_full production fidelity. |
+| `config.preview_mode` | enum("workbench" | "eevee_fast" | "eevee_full") | Default render.preview mode: workbench (solid shading, fastest), eevee_fast (EEVEE, subdivision simplified), eevee_full (production fidelity). |
 | `config.prewarm_shaders` | boolean | Compile GPU and Cycles shaders when a worker starts instead of on the first render. |
 | `config.python_health` | boolean | Add the health summary (invalid drivers, dependency cycles, missing images, objects without materials, zero scale, datablock counts and a diff against the previous run) to python.exec / python.run_file results. Their health param overrides it per call. Env BLENDER_AGENT_PYTHON_HEALTH.; default: true |
 | `config.python_timeout_ms` | integer (min 1, max 86400000) | Timeout for python.exec / python.run_file in milliseconds. There is no 60 s cap; raise it for long simulations. |
@@ -1841,7 +1841,7 @@ Also accepts the [job options](#job-options) to run as a background job.
 <a id="cmd-constraint.add"></a>
 ### `constraint.add`
 
-Add an object constraint and optionally point it at a target.
+Add a constraint to an object, optionally with a target, for a live relationship (track, copy, limit). Use object.transform look_at for a one-off aim.
 
 **Description:** Creates any Blender object constraint (TRACK_TO, DAMPED_TRACK, LOCKED_TRACK, COPY_LOCATION, COPY_ROTATION, COPY_SCALE, COPY_TRANSFORMS, STRETCH_TO, LIMIT_LOCATION, LIMIT_ROTATION, LIMIT_DISTANCE, CHILD_OF, FLOOR, SHRINKWRAP, ...) on an object, resolving target and subtarget names, setting influence/mute, and applying arbitrary type-specific RNA properties from props. Returns the constraint metadata plus the depsgraph-evaluated world transform so the caller can verify the effect immediately. Invalid constraint types and property names raise VALIDATION_ERROR listing the available choices; missing objects or targets raise NOT_FOUND. A name collision leaves the stack untouched and raises INVALID_STATE (use constraint.set to update instead).
 
@@ -1849,7 +1849,7 @@ Add an object constraint and optionally point it at a target.
 
 **Side effects:** Appends a constraint to the object's stack and changes its evaluated world transform on the next depsgraph update (and therefore renders). Child objects and downstream constraints see the new result. Does not modify either object's local transform.
 
-**Cost:** ~0.1-0.5 ms plus one depsgraph evaluation; cost grows with scene depth and constraint count.  
+**Cost:** Cheap, plus one scene evaluation.  
 **Mutating:** yes  
 **Returns image:** no  
 **Plane:** scene (runs after the jobs queued before it)
@@ -1908,7 +1908,7 @@ Also accepts the [job options](#job-options) to run as a background job.
 <a id="cmd-constraint.remove"></a>
 ### `constraint.remove`
 
-Remove a named constraint from an object's constraint stack.
+Remove a named constraint from an object. Use constraint.set with mute:true to disable it reversibly.
 
 **Description:** Removes a constraint by name from an object. The remaining constraints keep their order and the object returns to its unconstrained transform for that slot. Returns the object name, the removed constraint name, removed=true and the number of constraints left. A missing object or constraint name raises NOT_FOUND.
 
@@ -1916,7 +1916,7 @@ Remove a named constraint from an object's constraint stack.
 
 **Side effects:** Changes the object's evaluated transform after the next depsgraph update. Does not change the object's local transform or any other constraint.
 
-**Cost:** < 0.1 ms plus one depsgraph evaluation.  
+**Cost:** Cheap, plus one scene evaluation.  
 **Mutating:** yes  
 **Returns image:** no  
 **Plane:** scene (runs after the jobs queued before it)
@@ -1953,7 +1953,7 @@ Also accepts the [job options](#job-options) to run as a background job.
 <a id="cmd-constraint.set"></a>
 ### `constraint.set`
 
-Update an existing constraint's target, influence, mute or type-specific properties.
+Change an existing constraint's target, influence, mute or type-specific properties. Use constraint.add for a new constraint.
 
 **Description:** Updates a named constraint already on an object. 'target' resolves an object name and can be null or empty to clear the target; 'subtarget' sets the target bone; influence and mute control blending; props applies arbitrary constraint RNA properties (enums, numbers, booleans, object references). Only supplied keys change. Returns the updated constraint metadata plus the depsgraph-evaluated world transform of the constrained object. Missing objects, targets or constraint names raise NOT_FOUND; unknown or invalid properties raise VALIDATION_ERROR.
 
@@ -1961,7 +1961,7 @@ Update an existing constraint's target, influence, mute or type-specific propert
 
 **Side effects:** Mutates the constraint and the object's evaluated transform. Changing a target or influence affects every dependent child and downstream constraint.
 
-**Cost:** ~0.1-0.5 ms plus one depsgraph evaluation.  
+**Cost:** Cheap, plus one scene evaluation.  
 **Mutating:** yes  
 **Returns image:** no  
 **Plane:** scene (runs after the jobs queued before it)
@@ -2018,7 +2018,7 @@ Also accepts the [job options](#job-options) to run as a background job.
 <a id="cmd-ops.call"></a>
 ### `ops.call`
 
-Invoke a Blender operator with a pre-flight poll check and optional context override.
+Call any Blender operator, with a poll check first and an optional context override. Use it when no dedicated command covers the operation; schema.search finds operator ids.
 
 **Description:** Calls bpy.ops.<category>.<operator> with optional keyword arguments and an optional temporary context override (active_object, selected_objects, mode). Operator.poll() runs first in the same context; when it fails the call returns INVALID_STATE with the poll explanation instead of an opaque runtime error. The result reports reported status strings, elapsed milliseconds and the active object after the call. This is the operator escape hatch. Prefer curated commands and direct RNA APIs; it exists for operators that have no typed wrapper (for example mesh.primitive_cube_add or object.mode_set).
 
@@ -2026,7 +2026,7 @@ Invoke a Blender operator with a pre-flight poll check and optional context over
 
 **Side effects:** Whatever the operator does: it may add/remove objects, enter edit mode, modify meshes, or write files. Changes are not rolled back on partial failure; snapshot.save first for risky operators. Marks the scene dirty.
 
-**Cost:** < 1 ms for simple operators; mesh/boolean operators scale with data size  
+**Cost:** Depends on the operator; mesh and boolean operators grow with data size.  
 **Mutating:** yes  
 **Returns image:** no  
 **Plane:** scene (runs after the jobs queued before it)
@@ -2098,7 +2098,7 @@ Also accepts the [job options](#job-options) to run as a background job.
 <a id="cmd-rna.get"></a>
 ### `rna.get`
 
-Read any Blender RNA value through a safe dot/bracket path.
+Read any Blender RNA value by path. Use scene.inspect or scene.object_inspect for structured overviews and schema.describe to learn property names.
 
 **Description:** Resolves a dot/bracket path without using eval. The root is chosen by the first segment: 'scene.' means the active scene (bpy.context.scene), 'data.' means bpy.data, and a path with neither prefix resolves against bpy.data first and, if that fails, against the active scene. There is no 'bpy.' or 'context.' prefix. Examples: 'scene.render.fps' reads bpy.context.scene.render.fps; 'objects["Cube"].location' (same as 'data.objects["Cube"].location') reads bpy.data.objects['Cube'].location; 'render.fps' is not on bpy.data, so it falls back to bpy.context.scene.render.fps; 'materials["Mat"].node_tree.nodes[0].inputs[0].default_value' reads a material from bpy.data. Returns the value as JSON plus RNA metadata such as the property type, readonly flag, enum choices, array length and numeric range. Use it to inspect a property precisely before rna.set, or to read values that no curated command exposes. This is an escape hatch: prefer a curated command whenever one covers the value. Path resolution never executes Python.
 
@@ -2106,7 +2106,7 @@ Read any Blender RNA value through a safe dot/bracket path.
 
 **Side effects:** None; this is a read-only query and does not modify Blender data.
 
-**Cost:** < 0.2 ms  
+**Cost:** Cheap.  
 **Mutating:** no  
 **Returns image:** no  
 **Plane:** scene (runs after the jobs queued before it)
@@ -2162,7 +2162,7 @@ Also accepts the [job options](#job-options) to run as a background job.
 <a id="cmd-rna.set"></a>
 ### `rna.set`
 
-Set any writable Blender RNA property by path, with validation.
+Set any writable Blender RNA property by path, with type validation. Use a dedicated command (object.transform, render.configure, ...) where one exists.
 
 **Description:** Resolves a dot/bracket path exactly as rna.get does ('scene.' = bpy.context.scene, 'data.' = bpy.data, no prefix = bpy.data, then the active scene) and assigns value. Readonly properties are rejected with INVALID_STATE; primitive types, vector lengths and enum identifiers are validated before assignment. Supports indexed assignment for arrays/vectors (for example 'objects["Cube"].location[2]') and custom properties via ['prop_name']. Returns the previous and new values plus the changed flag. This is a low-level escape hatch: prefer curated commands for anything they cover, because it bypasses command-specific invariants (unit conversion, dependency updates, related settings).
 
@@ -2170,7 +2170,7 @@ Set any writable Blender RNA property by path, with validation.
 
 **Side effects:** Mutates the targeted Blender data block; dependent settings are not automatically adjusted. May trigger a dependency-graph or UI update and marks the scene dirty.
 
-**Cost:** < 0.2 ms  
+**Cost:** Cheap.  
 **Mutating:** yes  
 **Returns image:** no  
 **Plane:** scene (runs after the jobs queued before it)
@@ -2234,7 +2234,7 @@ Also accepts the [job options](#job-options) to run as a background job.
 <a id="cmd-geonodes.apply"></a>
 ### `geonodes.apply`
 
-Create or update a Geometry Nodes modifier and its node tree.
+Create or update a Geometry Nodes modifier, its node tree and its exposed input values. Use nodegraph.apply for raw node-tree edits and modifier.add for built-in modifiers.
 
 **Description:** Builds a GeometryNodeTree declaratively and attaches it to an object through a NODES modifier. Interface sockets are created with the group interface API; nodes and links use the same compact format as nodegraph.apply. NodeGroupInput and NodeGroupOutput are created automatically, and a single unlinked geometry node is auto-wired when links are omitted. Modifier input values are addressed by human-readable interface socket name and resolved to the Blender identifier (Socket_N) automatically. In 'replace' mode a supplied nodes list rebuilds the graph; omitted sections are left untouched, so a follow-up apply can change only input_values without rebuilding nodes.
 
@@ -2242,7 +2242,7 @@ Create or update a Geometry Nodes modifier and its node tree.
 
 **Side effects:** Creates or mutates the NODES modifier, its node group and the object's evaluated geometry. replace mode discards the supplied tree's existing nodes and links. Changing interface sockets invalidates modifier inputs that referenced removed sockets.
 
-**Cost:** ~0.5-5 ms to build the graph; the next depsgraph evaluation can be much heavier for scatter/simulation nodes.  
+**Cost:** Cheap to build; the next evaluation can be heavy for scatter or simulation graphs.  
 **Mutating:** yes  
 **Returns image:** no  
 **Plane:** scene (runs after the jobs queued before it)
@@ -2398,7 +2398,7 @@ Also accepts the [job options](#job-options) to run as a background job.
 <a id="cmd-geonodes.inspect"></a>
 ### `geonodes.inspect`
 
-Inspect a Geometry Nodes modifier, its interface, nodes, links and evaluated geometry.
+Read a Geometry Nodes modifier: interface inputs with current values, nodes, links and optionally evaluated geometry stats. Use nodegraph.inspect for the raw tree.
 
 **Description:** Returns the NODES modifier name and node group, every group interface socket with its Blender identifier plus the current modifier value, the full node list (type, props, socket defaults and links), all graph links, and optionally the evaluated vertex/face counts and world bounding box so geometry-node effects can be verified directly. evaluate=false skips the depsgraph evaluation for a cheaper structural dump.
 
@@ -2406,7 +2406,7 @@ Inspect a Geometry Nodes modifier, its interface, nodes, links and evaluated geo
 
 **Side effects:** None; read-only (evaluate=true triggers a depsgraph evaluation but no mutation).
 
-**Cost:** ~0.2-1 ms with evaluate=false; ~0.5-5 ms with evaluate=true on moderate meshes, more for heavy graphs.  
+**Cost:** Cheap; evaluate:true adds one evaluation of the graph.  
 **Mutating:** no  
 **Returns image:** no  
 **Plane:** scene (runs after the jobs queued before it)
@@ -2499,7 +2499,7 @@ Also accepts the [job options](#job-options) to run as a background job.
 <a id="cmd-job.cancel"></a>
 ### `job.cancel`
 
-Request cooperative cancellation of a queued or running job.
+Request cancellation of a queued or running background job; a running render stops after its current frame. Use job.list to find job ids.
 
 **Description:** Marks a queued job cancelled immediately, or asks a running job to stop at its next safe point (the in-flight frame/finish callback, or Blender's render cancel for renders). Cancellation is cooperative: renders, sequences and other frame/step loops check at their checkpoints, but a running python.exec, object.* or other command with no checkpoint has no safe point and runs to completion (reporting succeeded). Returns {job_id, cancelled, status}: whether a stop was newly requested and the job's status immediately after the request. Terminal jobs are left untouched: cancelled=false and the existing status is returned. Cancelling never rolls back scene edits already applied by the job.
 
@@ -2507,7 +2507,7 @@ Request cooperative cancellation of a queued or running job.
 
 **Side effects:** Changes job state; a running job may still write partial output files before stopping. Does not undo scene changes the job already made. Does not kill worker daemons.
 
-**Cost:** < 1 ms to request; a running render stops within roughly one frame (~0.3-1.1 s) after the request.  
+**Cost:** Cheap to request.  
 **Mutating:** yes  
 **Returns image:** no  
 **Plane:** control (answered while jobs run)
@@ -2539,7 +2539,7 @@ Request cooperative cancellation of a queued or running job.
 <a id="cmd-job.list"></a>
 ### `job.list`
 
-List background jobs with status, progress, priority, and timing.
+List background jobs with state, progress, priority and timing. Use job.status for one job's result and job.wait to block until a job finishes.
 
 **Description:** Returns the daemon's job queue newest-submitted first: each job's id, command name and kind, state (queued/running/succeeded/failed/cancelled), priority (higher runs first: critical 20, high 10, normal 5, low 0; ties FIFO), created/started/finished times, 0..1 progress, frame counters and stage label. Optional status filtering and a result limit keep lists small. Long renders, bakes, contact sheets and scripts run as jobs so the daemon keeps serving other clients while they run. Ordering: a synchronous scene-plane command (anything that reads or writes Blender or scene state) runs only after every job queued before it, so a read sent after a background write sees that write. Control-plane commands (job.list/status/wait/cancel, session.ping, session.shutdown, config.get, pool.status) are answered at once, even while a job runs or others are queued. `ba describe <cmd>` shows each command's plane.
 
@@ -2547,7 +2547,7 @@ List background jobs with status, progress, priority, and timing.
 
 **Side effects:** None; read-only. Terminal jobs stay listed until the daemon restarts or its job history is trimmed.
 
-**Cost:** < 1 ms (in-memory queue snapshot).  
+**Cost:** Cheap; answered while jobs run.  
 **Mutating:** no  
 **Returns image:** no  
 **Plane:** control (answered while jobs run)
@@ -2625,7 +2625,7 @@ List background jobs with status, progress, priority, and timing.
 <a id="cmd-job.status"></a>
 ### `job.status`
 
-Return one job's full record, including its result or error.
+Return one job's record, including its result or error, without waiting. Use job.wait instead of polling this in a loop.
 
 **Description:** Looks up a job by id and returns its state, progress, frame counters, stage, priority and timing, plus the command's result JSON when it completed or the structured error when it failed or was cancelled. Raises NOT_FOUND for an unknown job id (for example after a daemon restart).
 
@@ -2633,7 +2633,7 @@ Return one job's full record, including its result or error.
 
 **Side effects:** None; read-only.
 
-**Cost:** < 1 ms.  
+**Cost:** Cheap; answered while jobs run.  
 **Mutating:** no  
 **Returns image:** no  
 **Plane:** control (answered while jobs run)
@@ -2686,7 +2686,7 @@ Return one job's full record, including its result or error.
 <a id="cmd-job.wait"></a>
 ### `job.wait`
 
-Block until a job reaches a terminal state or the timeout expires.
+Block until a job finishes, or timeout_s passes, and return its record with the result or error. Use this instead of sleep loops or polling job.status.
 
 **Description:** Waits for a job to finish and then returns the same full record as job.status plus timed_out. The daemon keeps serving other clients while this connection blocks. timeout_s is in seconds (default 600; sub-second values such as 0.2 are allowed) and takes precedence over the timeout_ms alias; 0 returns immediately. If the job is still queued/running at the deadline, the call returns the current record with timed_out=true and does not cancel the job; when the job finished, timed_out is false. Call job.wait again or job.status later. Raises NOT_FOUND for an unknown job id.
 
@@ -2694,7 +2694,7 @@ Block until a job reaches a terminal state or the timeout expires.
 
 **Side effects:** None on the job; blocks this client connection and its thread until completion or timeout. Other clients are unaffected.
 
-**Cost:** Does not consume CPU while waiting. Returns as soon as the job is terminal; worst case waits timeout_s seconds.  
+**Cost:** No CPU while waiting; returns as soon as the job ends or the timeout passes.  
 **Mutating:** no  
 **Returns image:** no  
 **Plane:** control (answered while jobs run)
@@ -2764,7 +2764,7 @@ Block until a job reaches a terminal state or the timeout expires.
 <a id="cmd-light.configure"></a>
 ### `light.configure`
 
-Create or update a light object with type-specific shape, size, energy and spot/sun settings.
+Create or update a light: type, energy, colour, size and shape, spot and sun settings, placement and aim. Use world.configure for environment lighting.
 
 **Description:** Creates a point, sun, spot or area light, or updates an existing one, with optional look-at aiming. Type-specific parameters are validated against the final light type: size/size_y/shape apply to AREA lights, spot_size_degrees/spot_blend to SPOT lights, and angle_degrees to SUN lights. Supplying a parameter that does not apply to the resulting light type raises VALIDATION_ERROR instead of silently ignoring it. shadow_soft_size applies to POINT, SPOT and SUN lights. When 'name' is omitted, the scene's only light is used if exactly one exists, otherwise a light named 'Light' is created. Spot sizes, blend and sun angle are expressed in human-friendly degrees and stored as radians.
 
@@ -2772,7 +2772,7 @@ Create or update a light object with type-specific shape, size, energy and spot/
 
 **Side effects:** Creates or mutates the light object and its light datablock, changing illumination, shadows and render cost. Does not change the world background or material emission.
 
-**Cost:** ~0.1-0.5 ms; additional lights increase render-time shadow and sampling cost.  
+**Cost:** Cheap; more lights cost render time.  
 **Mutating:** yes  
 **Returns image:** no  
 **Plane:** scene (runs after the jobs queued before it)
@@ -2878,7 +2878,7 @@ Also accepts the [job options](#job-options) to run as a background job.
 <a id="cmd-marker.add"></a>
 ### `marker.add`
 
-Add a timeline marker at a frame, optionally bound to a camera.
+Add a timeline marker at a frame, optionally bound to a camera (a shot cut). Use marker.bind_camera to change an existing marker's camera.
 
 **Description:** Adds a marker (like timeline_markers.new) named 'name' at 'frame' (default: the current frame) and, when 'camera' is given, binds that object to it, so renders switch to that camera from this frame on. Names need not be unique; Blender keeps at most 63 bytes of a name.
 
@@ -2886,7 +2886,7 @@ Add a timeline marker at a frame, optionally bound to a camera.
 
 **Side effects:** Adds one marker to the scene; with a camera it changes which camera renders the frames from this marker to the next camera-bound marker.
 
-**Cost:** <1 ms.  
+**Cost:** Cheap.  
 **Mutating:** yes  
 **Returns image:** no  
 **Plane:** scene (runs after the jobs queued before it)
@@ -2936,7 +2936,7 @@ Also accepts the [job options](#job-options) to run as a background job.
 <a id="cmd-marker.bind_camera"></a>
 ### `marker.bind_camera`
 
-Bind an object to a timeline marker as its camera, or unbind it.
+Bind a camera to an existing timeline marker, or unbind it with camera null. Use marker.add to create a marker.
 
 **Description:** Sets TimelineMarker.camera of the marker named 'name' to the object 'camera', or clears it with null. During renders Blender switches scene.camera to the bound object from the marker's frame on (see marker.shots for the exact rules); an unbound marker does not switch cameras.
 
@@ -2944,7 +2944,7 @@ Bind an object to a timeline marker as its camera, or unbind it.
 
 **Side effects:** Changes which camera renders the marker's shot.
 
-**Cost:** <1 ms.  
+**Cost:** Cheap.  
 **Mutating:** yes  
 **Returns image:** no  
 **Plane:** scene (runs after the jobs queued before it)
@@ -2993,7 +2993,7 @@ Also accepts the [job options](#job-options) to run as a background job.
 <a id="cmd-marker.list"></a>
 ### `marker.list`
 
-List the scene's timeline markers with their frames and bound cameras.
+List the scene's timeline markers with their frames and bound cameras. Use marker.shots for the shot list they define.
 
 **Description:** Returns every timeline marker in scene.timeline_markers order (index, name, frame, bound camera or null). Blender allows several markers with the same name or frame; the index tells them apart and, for markers on the same frame, decides which camera wins.
 
@@ -3001,7 +3001,7 @@ List the scene's timeline markers with their frames and bound cameras.
 
 **Side effects:** None (read-only).
 
-**Cost:** <1 ms for typical marker counts.  
+**Cost:** Cheap.  
 **Mutating:** no  
 **Returns image:** no  
 **Plane:** scene (runs after the jobs queued before it)
@@ -3034,7 +3034,7 @@ Also accepts the [job options](#job-options) to run as a background job.
 <a id="cmd-marker.move"></a>
 ### `marker.move`
 
-Move a timeline marker to a frame or by an offset.
+Move a timeline marker to a frame or by an offset. Use marker.bind_camera to change its camera.
 
 **Description:** Sets the frame of the marker named 'name' to 'frame', or shifts it by 'offset' frames (exactly one of the two). Moving a camera-bound marker moves the cut between the shots around it.
 
@@ -3042,7 +3042,7 @@ Move a timeline marker to a frame or by an offset.
 
 **Side effects:** Changes the marker's frame, and with it the frame range of the shots it bounds.
 
-**Cost:** <1 ms.  
+**Cost:** Cheap.  
 **Mutating:** yes  
 **Returns image:** no  
 **Plane:** scene (runs after the jobs queued before it)
@@ -3092,7 +3092,7 @@ Also accepts the [job options](#job-options) to run as a background job.
 <a id="cmd-marker.remove"></a>
 ### `marker.remove`
 
-Remove a timeline marker.
+Remove a timeline marker. Use marker.bind_camera with camera null to keep the marker but stop it switching cameras.
 
 **Description:** Removes the marker named 'name' (like timeline_markers.remove). Removing a camera-bound marker merges its frames into the previous shot (or the next one when it was the first).
 
@@ -3100,7 +3100,7 @@ Remove a timeline marker.
 
 **Side effects:** Deletes the marker; later markers' indices shift down by one.
 
-**Cost:** <1 ms.  
+**Cost:** Cheap.  
 **Mutating:** yes  
 **Returns image:** no  
 **Plane:** scene (runs after the jobs queued before it)
@@ -3138,7 +3138,7 @@ Also accepts the [job options](#job-options) to run as a background job.
 <a id="cmd-marker.shots"></a>
 ### `marker.shots`
 
-List the shots camera-bound markers define: marker, frame range and camera of each.
+List the shots that camera-bound markers define: marker, frame range and camera of each. Use it before render.contact_sheet shots:true; marker.list shows every marker.
 
 **Description:** Resolves the camera Blender renders each frame of the range (default: the scene range) from, exactly as its camera switching does (BKE_scene_camera_switch_find), and groups consecutive frames by the marker that selects the camera. Rules: only markers with a bound camera that is not hidden for render switch cameras; at a frame the marker with the highest frame at or before it wins; of several markers on the same frame the first in scene.timeline_markers order wins and the others never do; before the first camera-bound marker its camera is used, so the first shot starts at frame_start; a marker before frame_start still opens the first shot when no later marker precedes frame_start; markers after frame_end are not shots; marker frames compare with the scene time, so time remapping (frame_map_old/new) applies. Markers that start no shot are listed in 'skipped' with the reason.
 
@@ -3146,7 +3146,7 @@ List the shots camera-bound markers define: marker, frame range and camera of ea
 
 **Side effects:** None (read-only).
 
-**Cost:** <1 ms plus ~1 µs per frame of the range.  
+**Cost:** Cheap.  
 **Mutating:** no  
 **Returns image:** no  
 **Plane:** scene (runs after the jobs queued before it)
@@ -3204,7 +3204,7 @@ Also accepts the [job options](#job-options) to run as a background job.
 <a id="cmd-material.assign"></a>
 ### `material.assign`
 
-Assign a material to an object's material slot, optionally on specific faces only.
+Assign an existing material to an object's slot, optionally to specific faces only. Use material.create with assign_to when creating the material in the same step.
 
 **Description:** Assigns an existing material datablock to an object's material slot. Slots are created or appended as needed when slot_index is beyond the current slot count. When face_indices is supplied the object must be a mesh and each listed polygon's material_index is set to slot_index, enabling per-face materials (eyes, labels, decals). All indices and names are validated before anything is mutated. Returns the slot table and the number of faces assigned.
 
@@ -3212,7 +3212,7 @@ Assign a material to an object's material slot, optionally on specific faces onl
 
 **Side effects:** Changes the object's material slots and/or polygon material indices; may append new empty slots. Does not create the material or modify the shader. Repeated calls with the same arguments are idempotent.
 
-**Cost:** < 0.1 ms; face assignment is O(number of supplied face indices).  
+**Cost:** Cheap; grows with the number of faces given.  
 **Mutating:** yes  
 **Returns image:** no  
 **Plane:** scene (runs after the jobs queued before it)
@@ -3268,7 +3268,7 @@ Also accepts the [job options](#job-options) to run as a background job.
 <a id="cmd-material.create"></a>
 ### `material.create`
 
-Create or update an idempotent Principled BSDF material from shader shorthand.
+Create or update a Principled BSDF material from shorthand values (colour, roughness, metallic, emission, bump, ...), optionally assigning it. Use nodegraph.apply for custom shader graphs.
 
 **Description:** Creates a material, or updates the existing material with the same name, by driving a Principled BSDF node directly in its node tree. Only explicitly supplied parameters change on an existing material, so repeated calls are idempotent. Procedural bump shorthand builds a Noise Texture -> Bump (or Voronoi Texture -> Bump) chain into the Principled Normal input; supplying noise_scale, noise_detail or voronoi_scale enables it with a default strength of 0.2. There are no look presets: every value is explicit. Numeric colours are linear scene-referred RGB/RGBA; hex strings are sRGB and are converted to linear. When alpha < 1 the material switches to blended transparency. Optional assign_to names assign the material to slot 0 of those objects. For full node-graph control use nodegraph.apply instead.
 
@@ -3276,7 +3276,7 @@ Create or update an idempotent Principled BSDF material from shader shorthand.
 
 **Side effects:** Creates or mutates the named material datablock and its node tree, and with assign_to changes slot 0 of the listed objects. Existing links to the material see the new shading immediately on the next depsgraph/render evaluation.
 
-**Cost:** ~0.2 ms for a Principled-only material; < 1 ms including the procedural bump chain; assign_to is O(objects).  
+**Cost:** Cheap.  
 **Mutating:** yes  
 **Returns image:** no  
 **Plane:** scene (runs after the jobs queued before it)
@@ -3379,7 +3379,7 @@ Also accepts the [job options](#job-options) to run as a background job.
 <a id="cmd-material.list"></a>
 ### `material.list`
 
-List every material with user counts, node counts and the slots that reference it.
+List all materials with user counts, node counts and the object slots that use them. Use nodegraph.inspect to read one material's nodes.
 
 **Description:** Returns every material datablock in the current file with its real user count, node count (0 when the material has no node tree) and the object/slot pairs that reference it. Materials are sorted by name for stable diffs, so the result can be compared across edits.
 
@@ -3387,7 +3387,7 @@ List every material with user counts, node counts and the slots that reference i
 
 **Side effects:** None; pure read of the current file state.
 
-**Cost:** ~0.2-1 ms; O(materials + total material slots).  
+**Cost:** Cheap; grows with materials and slots.  
 **Mutating:** no  
 **Returns image:** no  
 **Plane:** scene (runs after the jobs queued before it)
@@ -3424,7 +3424,7 @@ Also accepts the [job options](#job-options) to run as a background job.
 <a id="cmd-mesh.bmesh_ops"></a>
 ### `mesh.bmesh_ops`
 
-Run an ordered pipeline of headless-safe bmesh operations on a mesh object.
+Run an ordered list of destructive bmesh operations (subdivide, extrude, bevel, inset, smooth, noise displace, merge by distance, ...) on an existing mesh. Use modifier.add for non-destructive edits.
 
 **Description:** Applies a sequential list of procedural bmesh edits to an existing mesh object without any operator calls, so it is fully headless-safe. Supported operations: subdivide, extrude, bevel, smooth, triangulate, recalc_normals, scale_verts, transform, noise_displace (multi-fractal noise along normals), gaussian_deform (smooth sculpt bump/dent), merge_by_distance, inset and set_smooth_shading. Every operation takes an optional selection of vertex/edge/face indices; the default affects all geometry. Geometry is written back atomically, so a failing operation leaves the mesh untouched. Returns the updated element counts and the object-local bounding box.
 
@@ -3432,7 +3432,7 @@ Run an ordered pipeline of headless-safe bmesh operations on a mesh object.
 
 **Side effects:** Permanently rewrites the object's mesh vertices/edges/faces and shading flags. Selection indices refer to the bmesh order at that pipeline step, so verify counts with the returned result when chaining several operations. Does not touch modifiers, materials or the transform.
 
-**Cost:** 0.1-20 ms for typical pipelines; cost is O(vertices x operations) and noise_displace/gaussian_deform multiply by octaves.  
+**Cost:** Grows with vertices times operations.  
 **Mutating:** yes  
 **Returns image:** no  
 **Plane:** scene (runs after the jobs queued before it)
@@ -3540,7 +3540,7 @@ Also accepts the [job options](#job-options) to run as a background job.
 <a id="cmd-mesh.from_data"></a>
 ### `mesh.from_data`
 
-Create a mesh object, or replace an existing mesh's geometry, from explicit vertices, edges and faces.
+Create a mesh object, or replace a mesh's geometry, from explicit vertices, edges, faces and UVs. Use object.create for standard primitives.
 
 **Description:** Builds polygon geometry directly from explicit vertex coordinates, optional edge index pairs and face index lists. If 'object' (or 'name') matches an existing mesh object, its geometry is replaced in place while materials, modifiers and the object transform are preserved; otherwise a new object is linked into the scene collection. Optional UVs are written per vertex or per mesh loop, and smooth shading can be enabled. No operators are used, so the command is headless-safe. Returned bbox values are in object-local space.
 
@@ -3548,7 +3548,7 @@ Create a mesh object, or replace an existing mesh's geometry, from explicit vert
 
 **Side effects:** Creates a new object or replaces the geometry of an existing mesh object. Replacing drops any previous shape keys on that mesh; material slots and the transform are kept. Snapshot first when overwriting an authored mesh.
 
-**Cost:** ~0.2-5 ms for typical meshes; cost is O(vertices + faces + UV loops) and allocation-bound for very large meshes.  
+**Cost:** Grows with vertices, faces and UVs.  
 **Mutating:** yes  
 **Returns image:** no  
 **Plane:** scene (runs after the jobs queued before it)
@@ -3713,7 +3713,7 @@ Also accepts the [job options](#job-options) to run as a background job.
 <a id="cmd-modifier.add"></a>
 ### `modifier.add`
 
-Add a modifier to an object and configure its RNA properties.
+Add a modifier to an object and set its properties. Use modifier.set to change an existing modifier and geonodes.apply for Geometry Nodes.
 
 **Description:** Adds any Blender modifier type (SUBSURF, DISPLACE, SOLIDIFY, BEVEL, MIRROR, ARRAY, SIMPLE_DEFORM, SMOOTH, NODES, BOOLEAN, ...) to an object and sets arbitrary RNA properties from the props object. Vector properties accept lists, enum properties are validated against the live RNA enum, and object-reference properties such as mirror_object accept an object name. For DISPLACE and other textured modifiers, the optional 'texture' object creates a procedural texture (CLOUDS, VORONOI, MARBLE, STUCCI, WOOD) with noise settings and assigns it to the modifier. The modifier is appended to the end of the stack; use modifier.set with 'index' to reorder it. Disabled modifiers stay in the stack.
 
@@ -3721,7 +3721,7 @@ Add a modifier to an object and configure its RNA properties.
 
 **Side effects:** Appends a modifier (and possibly a texture datablock) to the object. Changes the evaluated geometry and render cost immediately on the next depsgraph update. Does not bake the result into the mesh.
 
-**Cost:** ~0.1-1 ms to add; evaluating the modifier is extra (SUBSURF level 2 on 100k polygons can add 10-100 ms per depsgraph update).  
+**Cost:** Cheap to add; heavy modifiers slow every later evaluation and render.  
 **Mutating:** yes  
 **Returns image:** no  
 **Plane:** scene (runs after the jobs queued before it)
@@ -3812,7 +3812,7 @@ Also accepts the [job options](#job-options) to run as a background job.
 <a id="cmd-modifier.apply"></a>
 ### `modifier.apply`
 
-Bake a modifier (and everything before it) into the mesh, headlessly.
+Bake a modifier, and every modifier above it in the stack, into the mesh. Use modifier.remove to drop a modifier without baking it.
 
 **Description:** Applies modifiers without operators by evaluating the object through the depsgraph and replacing the object's mesh data with the evaluated mesh. With 'name', the named modifier and every enabled modifier before it are baked and removed, while later modifiers are temporarily disabled so their effect is not baked and are restored afterwards. With all=true the whole enabled stack is baked. Disabled modifiers are left in place because they contribute nothing to the evaluated mesh. Like Blender's Apply, viewport settings are baked (SUBSURF 'levels', not 'render_levels'), and the result equals applying each baked modifier in stack order. Materials and custom data layers are preserved. Only MESH objects are supported.
 
@@ -3820,7 +3820,7 @@ Bake a modifier (and everything before it) into the mesh, headlessly.
 
 **Side effects:** Permanently replaces the mesh data with the evaluated result, removes the baked modifiers, and changes vertex/edge/polygon counts. The result is no longer adjustable; snapshot or save a copy first if the procedural stack must be recoverable.
 
-**Cost:** Depsgraph bake: ~1-20 ms for simple stacks, 10-100+ ms for heavy SUBSURF/DISPLACE stacks on dense meshes.  
+**Cost:** One evaluation of the stack; heavy for dense meshes.  
 **Mutating:** yes  
 **Returns image:** no  
 **Plane:** scene (runs after the jobs queued before it)
@@ -3869,7 +3869,7 @@ Also accepts the [job options](#job-options) to run as a background job.
 <a id="cmd-modifier.remove"></a>
 ### `modifier.remove`
 
-Remove a modifier from an object's stack.
+Remove a modifier from an object's stack without applying it. Use modifier.set with show_viewport/show_render false to disable it reversibly.
 
 **Description:** Removes one named modifier from an object's stack and returns the removed name plus the remaining modifier names. Textures created by modifier.add are left in the file for reuse or explicit purging, so this cannot lose texture datablocks. A missing object or modifier raises NOT_FOUND.
 
@@ -3877,7 +3877,7 @@ Remove a modifier from an object's stack.
 
 **Side effects:** Removes the modifier and its effect from evaluated geometry; remaining modifiers keep their relative order. Does not delete generated textures or node groups.
 
-**Cost:** < 0.1 ms.  
+**Cost:** Cheap.  
 **Mutating:** yes  
 **Returns image:** no  
 **Plane:** scene (runs after the jobs queued before it)
@@ -3914,7 +3914,7 @@ Also accepts the [job options](#job-options) to run as a background job.
 <a id="cmd-modifier.set"></a>
 ### `modifier.set`
 
-Update, toggle or reorder an existing modifier.
+Change, enable, disable or reorder an existing modifier. Use modifier.add to add one.
 
 **Description:** Updates RNA properties of an existing modifier on an object, toggles its show_viewport and show_render flags, and optionally moves it to a new stack index. Reordering reports both the previous and resulting index. Properties are coerced and validated exactly like modifier.add. Only supplied keys change, so repeated calls are idempotent.
 
@@ -3922,7 +3922,7 @@ Update, toggle or reorder an existing modifier.
 
 **Side effects:** Mutates the modifier's settings or stack order (and thus evaluated geometry). Reordering can change the result substantially because modifiers evaluate top to bottom.
 
-**Cost:** < 0.2 ms; the next depsgraph evaluation dominates the visible cost.  
+**Cost:** Cheap; the next evaluation dominates.  
 **Mutating:** yes  
 **Returns image:** no  
 **Plane:** scene (runs after the jobs queued before it)
@@ -3982,7 +3982,7 @@ Also accepts the [job options](#job-options) to run as a background job.
 <a id="cmd-nodegraph.apply"></a>
 ### `nodegraph.apply`
 
-Declaratively build or patch a shader, world, group, compositor or geometry-nodes graph.
+Build or patch a shader, world, node group, compositor or geometry-nodes graph from a declarative node and link list. Use material.create for plain Principled materials.
 
 **Description:** Applies a declarative graph to one of five target types. In 'replace' mode (default) the existing nodes are cleared and rebuilt; in 'patch' mode named nodes are created or updated in place and unrelated nodes and links are kept. Each node spec is {name\|id, type, label?, location?, mute?, props?, inputs?}. props are non-UI RNA settings such as operation, blend_type, data_type or noise_dimensions. inputs maps a socket name, identifier or index to a scalar/array default; {"value": 0.5, "index": 1} sets one component of an array socket. Links accept {from: "Node.Socket", to: "Node.Socket"} string form (the node name is matched as the longest prefix, so names containing dots such as Math.001 work), [node, socket] pairs, or explicit {from_node, from_socket, to_node, to_socket}. Socket names are resolved against the live instantiated node; typos raise VALIDATION_ERROR listing the valid socket names. A missing material/world/node_group (with node_group_type) or compositor group is created. geometry_nodes requires an existing NODES modifier on the object (its node group is created if unset). For node_group, geometry_nodes and compositor targets an optional interface list creates or updates group input/output sockets before nodes are built, so NodeGroupInput/Output expose them immediately.
 
@@ -3990,7 +3990,7 @@ Declaratively build or patch a shader, world, group, compositor or geometry-node
 
 **Side effects:** Mutates the target node tree and may create the target datablock, node group or compositor group. replace mode deletes every existing node and link in the tree, so snapshot first unless you are intentionally rebuilding. geometry_nodes also changes the modifier's node group and evaluated geometry.
 
-**Cost:** ~0.3-5 ms; O(nodes + links) for tree construction, plus depsgraph evaluation on the next update.  
+**Cost:** Grows with nodes and links, plus one evaluation.  
 **Mutating:** yes  
 **Returns image:** no  
 **Plane:** scene (runs after the jobs queued before it)
@@ -4176,7 +4176,7 @@ Also accepts the [job options](#job-options) to run as a background job.
 <a id="cmd-nodegraph.inspect"></a>
 ### `nodegraph.inspect`
 
-Dump nodes, sockets, properties, interface sockets and links of a node tree.
+Dump a node tree's nodes, sockets, properties, interface and links. Use it before patching a graph with nodegraph.apply.
 
 **Description:** Reads a shader, world, reusable node-group, compositor or geometry-nodes tree and returns a compact JSON snapshot. Every node reports its bl_idname (type), label, canvas location, non-UI RNA properties and its input/output sockets with names, identifiers, linked and enabled state and serialized default values. Links are reported with both names and identifiers. Node-group interfaces (group input/output sockets) are included. Use the returned node names and socket identifiers to drive nodegraph.apply without guessing.
 
@@ -4184,7 +4184,7 @@ Dump nodes, sockets, properties, interface sockets and links of a node tree.
 
 **Side effects:** None; pure read of the current node tree.
 
-**Cost:** ~0.1-2 ms depending on tree size; O(nodes + links + sockets).  
+**Cost:** Grows with tree size.  
 **Mutating:** no  
 **Returns image:** no  
 **Plane:** scene (runs after the jobs queued before it)
@@ -4277,7 +4277,7 @@ Also accepts the [job options](#job-options) to run as a background job.
 <a id="cmd-object.create"></a>
 ### `object.create`
 
-Create a primitive, empty, camera, light, curve, text or explicit mesh object.
+Create a primitive mesh, empty, camera, light, curve, text or explicit-mesh object. Use object.duplicate to copy an existing object and mesh.from_data for custom topology.
 
 **Description:** Creates one new object and links it into the scene (or the named collection). Mesh primitives (cube, ico_sphere, uv_sphere, cylinder, cone, torus, plane, grid, monkey) and explicit 'mesh' geometry are generated with bmesh, never operators, so the command is fully headless-safe. Camera, light, empty, curve and text datablocks are created directly. location/rotation/scale become the object's local transform; when 'parent' is given the parent-inverse is compensated so 'location' stays the object's world location. An explicit 'name' that already exists raises INVALID_STATE; omit it to let Blender auto-suffix. Use object.transform afterwards for precise aiming or baking.
 
@@ -4285,7 +4285,7 @@ Create a primitive, empty, camera, light, curve, text or explicit mesh object.
 
 **Side effects:** Adds an object (and for cameras/lights a camera/light datablock) to the current file. With 'collection', creates that collection under the scene collection when missing. Does not select, activate or frame the new object. Snapshot first if you may need to roll back.
 
-**Cost:** 0.05 ms for empties/cameras/lights; 0.2-3 ms for mesh primitives (cost grows with segments/subdivisions); explicit meshes scale with vertex count.  
+**Cost:** Cheap; mesh primitives grow with their resolution.  
 **Mutating:** yes  
 **Returns image:** no  
 **Plane:** scene (runs after the jobs queued before it)
@@ -4487,7 +4487,7 @@ Also accepts the [job options](#job-options) to run as a background job.
 <a id="cmd-object.delete"></a>
 ### `object.delete`
 
-Delete one or more objects, optionally purging orphaned datablocks.
+Delete objects by name, optionally purging orphaned data. Run snapshot.save first if you may want them back.
 
 **Description:** Removes objects by name, via a single 'name' or a 'names' list. Every name is validated before anything is deleted: one missing name raises NOT_FOUND and leaves the scene untouched. With purge_orphans=true, datablocks left with zero users (meshes, materials, textures, images, node groups, ...) are purged afterwards and the purged count is returned. Deleting an object with children leaves them unparented but in place.
 
@@ -4495,7 +4495,7 @@ Delete one or more objects, optionally purging orphaned datablocks.
 
 **Side effects:** Unlinks and frees the objects. purge_orphans is file-wide: it can also free orphans created by earlier commands, not only by this deletion, so use it deliberately.
 
-**Cost:** < 1 ms per object deletion; purge_orphans adds a full datablock sweep (~1-5 ms on a large file).  
+**Cost:** Cheap; purge_orphans sweeps all datablocks.  
 **Mutating:** yes  
 **Returns image:** no  
 **Plane:** scene (runs after the jobs queued before it)
@@ -4506,6 +4506,7 @@ Delete one or more objects, optionally purging orphaned datablocks.
 | --- | --- | --- | --- |
 | `name` | string (len >= 1) | no | Single object name to delete. |
 | `names` | array<string (len >= 1)> (items >= 1) | no | List of object names to delete (alternative to 'name'). |
+| `objects` | array<string (len >= 1)> (items >= 1) | no | Alias of names (the name other commands use for object lists). |
 | `purge_orphans` | boolean | no | After deletion, purge every datablock with zero users (default false). |
 
 Also accepts the [job options](#job-options) to run as a background job.
@@ -4543,7 +4544,7 @@ Also accepts the [job options](#job-options) to run as a background job.
 <a id="cmd-object.drop"></a>
 ### `object.drop`
 
-Move an object straight down until its lowest point rests on the surface below it.
+Move an object straight down until it rests on the surface below (optionally only the given surface objects). Use scene.raycast to only query a surface and object.transform for explicit moves.
 
 **Description:** Casts five rays straight down (world -Z) from just above the object's lowest world bounding-box point (bottom-face centre and corners) against evaluated meshes, excluding the object and its children, and moves the object down (or up, with a negative distance from offset) by the nearest hit distance so its bounding box touches the highest surface under its footprint. offset leaves a gap. align_to_normal=true additionally rotates the object so its local +Z follows the hit surface normal, pivoting on the contact point (off by default). objects/exclude restrict which surfaces count. When nothing is below, the object is not moved and moved=false is returned. The move is written as a world matrix, so parented objects keep their parent.
 
@@ -4551,7 +4552,7 @@ Move an object straight down until its lowest point rests on the surface below i
 
 **Side effects:** Changes the object's transform (location; rotation too with align_to_normal) when a surface is found. Children move with it.
 
-**Cost:** About 0.3-1 ms.  
+**Cost:** Cheap.  
 **Mutating:** yes  
 **Returns image:** no  
 **Plane:** scene (runs after the jobs queued before it)
@@ -4613,7 +4614,7 @@ Also accepts the [job options](#job-options) to run as a background job.
 <a id="cmd-object.duplicate"></a>
 ### `object.duplicate`
 
-Duplicate an object as an independent deep copy or a linked duplicate.
+Duplicate an object as a deep copy or as a linked duplicate that shares its data. Use object.create for a fresh object.
 
 **Description:** Copies an object together with its modifiers, constraints, custom properties and animation data into the same collection(s). linked=false (default) deep-copies the object data-block (mesh, curve, light, camera, ...); linked=true shares it, matching Blender's Alt+D so edits to data affect both. Optionally give the copy a new_name, an absolute 'location', and/or an 'offset' added to the source location. Explicit names that already exist raise INVALID_STATE. The copy is not selected or made active.
 
@@ -4621,7 +4622,7 @@ Duplicate an object as an independent deep copy or a linked duplicate.
 
 **Side effects:** Adds a new object. Deep copies duplicate mesh data on the next evaluation (memory grows with geometry); linked copies share data, so later mesh edits affect every linked object.
 
-**Cost:** ~0.1 ms per object plus O(vertices) when deep-copying mesh data.  
+**Cost:** Cheap; deep copies grow with mesh size.  
 **Mutating:** yes  
 **Returns image:** no  
 **Plane:** scene (runs after the jobs queued before it)
@@ -4680,7 +4681,7 @@ Also accepts the [job options](#job-options) to run as a background job.
 <a id="cmd-object.join"></a>
 ### `object.join`
 
-Merge mesh objects into a target mesh, remapping materials and UVs.
+Merge mesh objects into a target mesh, remapping materials and UVs. Use object.duplicate to copy instead.
 
 **Description:** Merges one or more mesh objects into 'target' in the target's local space, implemented with bmesh rather than operators so it is headless-safe. Each source's geometry is transformed by its world matrix relative to the target. UV layers are preserved, source materials are appended to the target's slots and face material indices are remapped. Sources are deleted afterwards unless remove_sources=false; like object.delete, their children are left unparented but in place. Modifiers are NOT applied: base mesh data is merged. Non-mesh targets/sources, joining an object into itself, and meshes with shape keys raise INVALID_STATE. Returns the merged counts and material slots.
 
@@ -4688,7 +4689,7 @@ Merge mesh objects into a target mesh, remapping materials and UVs.
 
 **Side effects:** Rewrites the target mesh and, by default, deletes the source objects. The target's active object data is replaced in place, so existing references to the target remain valid while source objects disappear.
 
-**Cost:** ~0.5 ms plus O(total vertices + faces) merge cost; hundreds of thousands of vertices can take tens of ms.  
+**Cost:** Grows with total vertices and faces.  
 **Mutating:** yes  
 **Returns image:** no  
 **Plane:** scene (runs after the jobs queued before it)
@@ -4744,7 +4745,7 @@ Also accepts the [job options](#job-options) to run as a background job.
 <a id="cmd-object.set"></a>
 ### `object.set`
 
-Rename, reparent, relocate between collections, hide, shade and set custom properties.
+Rename, reparent, move between collections, hide, smooth-shade or set custom properties on an object. Use object.transform for location, rotation and scale.
 
 **Description:** Non-transform object edits applied in one atomic call: rename to a unique new_name, parent/unparent (preserving the world transform by default via the parent-inverse), move the object into one collection, toggle viewport/render visibility, toggle smooth/flat shading on meshes, and create/update/delete custom properties with optional UI metadata. Custom properties are the mechanism for rig controls and drivers, so their types matter: numbers become floats/ints, arrays become vectors, and metadata objects define min/max. Parent cycles are rejected. A missing object or parent raises NOT_FOUND; a duplicate new_name raises INVALID_STATE.
 
@@ -4752,7 +4753,7 @@ Rename, reparent, relocate between collections, hide, shade and set custom prope
 
 **Side effects:** Renaming changes the name other commands must use. Reparenting changes the world transform of children unless keep_transform=true. Moving collections can change collection visibility and render inclusion. Setting custom properties can alter driver-driven animation and thus evaluated geometry on the next depsgraph update.
 
-**Cost:** < 0.5 ms for renames/parenting/flags; custom properties cost O(properties) plus a datablock reallocation.  
+**Cost:** Cheap.  
 **Mutating:** yes  
 **Returns image:** no  
 **Plane:** scene (runs after the jobs queued before it)
@@ -4845,7 +4846,7 @@ Also accepts the [job options](#job-options) to run as a background job.
 <a id="cmd-object.transform"></a>
 ### `object.transform`
 
-Set, offset, look at or bake an object's location, rotation and scale.
+Set or offset an object's location, rotation and scale, aim it with look_at, or apply its transform to the mesh. Use object.set for other object properties.
 
 **Description:** Updates an object's local transform in place. Values are absolute by default; with delta=true location and rotation are added and scale is multiplied. rotation_degrees is a degrees convenience for rotation_euler (pass only one). look_at rotates the object's track_axis (default '-Z') towards a world-space point using up_axis (default 'Y'), the same convention cameras use; it overwrites rotation_euler/rotation_degrees. apply_transform=true bakes the full local matrix into mesh vertices and resets the object transform to identity, first un-sharing the mesh data when another object links it. Only MESH objects can be baked. Returns the final local transform and 4x4 row-major world matrix.
 
@@ -4853,7 +4854,7 @@ Set, offset, look at or bake an object's location, rotation and scale.
 
 **Side effects:** Mutates the object's local transform and therefore its world matrix, children and any drivers that read it. apply_transform rewrites mesh vertex positions, can unshare mesh data, and permanently removes the transform from the object.
 
-**Cost:** < 0.2 ms normally; apply_transform is O(vertices) on the mesh (a few ms for 100k vertices).  
+**Cost:** Cheap; apply_transform grows with vertices.  
 **Mutating:** yes  
 **Returns image:** no  
 **Plane:** scene (runs after the jobs queued before it)
@@ -4951,15 +4952,15 @@ Also accepts the [job options](#job-options) to run as a background job.
 <a id="cmd-pool.prewarm"></a>
 ### `pool.prewarm`
 
-Compile and cache GPU shaders in this daemon and its warm workers before rendering.
+Compile and cache GPU shaders in this daemon and its warm workers so later renders skip shader compilation. Use pool.status to check the warm state.
 
 **Description:** Renders a tiny frame range (default 2 frames at 160x90, Workbench) through this daemon's real render path so GPU pipelines and Cycles kernels land in the shared disk shader cache and the next render skips cold compilation; then does the same in every pool worker (after loading the session's current state into them), reported in workers. Pass workers to grow the pool to that size first (like pool.scale, clamped by max_workers and the VRAM guard; see pool_warnings). Three results for this daemon: prewarmed=true with the frames and timings it rendered; prewarmed=true, skipped=true, reason=already_warm when it was already warmed (force=true re-renders); or prewarmed=false with reason gpu_disabled (started without GPU init: neither it nor its workers warm, workers is empty) or no_active_camera (open a scene with a camera first). Submit with background=true to run it as a job with per-frame progress that job.cancel can stop.
 
-**When to use:** Use after a cold boot or pool.scale, before a latency-sensitive render sequence, to turn a 40-65 s cold compile into a ~1.5 s warm-cache hit. Use pool.status to inspect warmth and the cache directory. Do not use it to change cache location; that is config.set cache_dir.
+**When to use:** Use after a cold boot or pool.scale, before a latency-sensitive render sequence, so its renders skip the cold shader compile. Use pool.status to inspect warmth and the cache directory. Do not use it to change cache location; that is config.set cache_dir.
 
 **Side effects:** Runs GPU work in this daemon and its workers (only with GPU init) and writes to the shared shader cache directory; rendered frames go to a temp directory that is removed afterwards. With workers, may start worker processes. Holds VRAM while it runs; no scene data changes.
 
-**Cost:** ~1.5 s when the shared disk cache is warm (workers warm in parallel); up to ~45-65 s for a cold cache. Instant when GPU init is disabled or everything is already warm.  
+**Cost:** Slow on a cold shader cache, fast when the disk cache is warm, instant when already warm.  
 **Mutating:** yes  
 **Returns image:** no  
 **Plane:** scene (runs after the jobs queued before it)
@@ -5005,7 +5006,7 @@ Command-specific JSON object; see the examples.
 <a id="cmd-pool.scale"></a>
 ### `pool.scale`
 
-Start or stop this session's warm worker daemons (exactly size of them).
+Start or stop this session's warm worker daemons so exactly size of them run (0 stops all). Use it before a parallel render.sequence; pool.status shows the workers.
 
 **Description:** Makes this session daemon run exactly 'size' warm ba-daemon workers: it starts missing ones (in parallel; also restarting workers that idled out) and stops the highest slots beyond size. Workers are sessions <session>.pool-N with their own sockets and tokens, the session's config file, GPU mode (GPU only when this session was started with GPU init) and shared shader cache; each new worker opens a copy of the session's current state. They stop with the session: session.shutdown, idle shutdown and 'ba daemon stop --session NAME' stop them, a crashed session's workers stop themselves within a second, and they idle out after idle_shutdown_secs like any daemon. size is clamped to config max_workers. In a GPU session the first worker renders one frame of the scene while its peak VRAM is measured (at least the session daemon's own VRAM); more workers start only while free VRAM (nvidia-smi, minus what running workers may still grow to that estimate) fits the estimate per worker plus 1024 MiB of headroom, so fewer may start, with a VRAM_LIMIT warning. The granted size is also written to config pool_size (informational; nothing spawns from it at start). A pool worker refuses this command (INVALID_STATE).
 
@@ -5013,7 +5014,7 @@ Start or stop this session's warm worker daemons (exactly size of them).
 
 **Side effects:** Starts or stops ba-daemon worker processes (each a full Blender holding RAM, and VRAM in GPU sessions), saves a temporary copy of the scene for new workers to open (removed afterwards), and writes pool_size to the config file. Does not change this session's scene.
 
-**Cost:** ~1-3 s per batch of new workers (they boot in parallel; plus opening the scene), plus one probe frame for the first GPU worker. Stopping is ~0.5 s.  
+**Cost:** Starting workers boots and loads the scene in each; stopping is quick.  
 **Mutating:** yes  
 **Returns image:** no  
 **Plane:** scene (runs after the jobs queued before it)
@@ -5092,7 +5093,7 @@ Also accepts the [job options](#job-options) to run as a background job.
 <a id="cmd-pool.status"></a>
 ### `pool.status`
 
-Report this session's warm worker daemons and this daemon's GPU, shader-cache and prewarm state.
+Report this session's warm workers and this daemon's GPU, shader-cache and prewarm state. Use job.list for job state.
 
 **Description:** Lists the warm worker daemons this session daemon runs (pool.scale starts them): per worker its slot, session id, pid, state (idle, syncing, busy, exited), GPU mode, current job, uptime and last measured VRAM. Also reports this daemon's own slot (worker_index and role: a session daemon is primary, a pool worker reports its --pool-index), max_workers, the per-worker VRAM estimate of the GPU guard, whether its GPU backend is enabled, its prewarm state and timing, the effective shared shader-cache directory and the render defaults it inherited from config. Answered from in-memory state without contacting the workers: a worker that idled out or died shows state exited.
 
@@ -5100,7 +5101,7 @@ Report this session's warm worker daemons and this daemon's GPU, shader-cache an
 
 **Side effects:** None; read-only.
 
-**Cost:** < 1 ms (in-memory state; answered while jobs and renders run).  
+**Cost:** Cheap; answered while jobs and renders run.  
 **Mutating:** no  
 **Returns image:** no  
 **Plane:** control (answered while jobs run)
@@ -5157,7 +5158,7 @@ Also accepts the [job options](#job-options) to run as a background job.
 <a id="cmd-python.exec"></a>
 ### `python.exec`
 
-Execute a Python snippet inside Blender's embedded interpreter (trusted escape hatch).
+Run a Python snippet in Blender's embedded interpreter and return its result plus a scene health block. Use a dedicated command when one exists; python.run_file runs a script file.
 
 **Description:** Runs agent-supplied Python in Blender's embedded CPython 3.13 with bpy, bmesh, mathutils and math available, plus the supplied params dict in scope. Captures stdout and stderr, serializes the script's 'result' variable when it sets one, and reports exec_ms. A wall-clock timeout_ms bounds runaway scripts with no 60 s cap; on timeout the call fails with TIMEOUT and the daemon survives. Python exceptions become BLENDER_ERROR including captured output and traceback. After a successful run the result carries a compact health block (result_schema.health): invalid drivers, dependency cycles, missing images, objects without materials, zero-scale objects, datablock counts and a diff against the previous run; pass health=false (or set config.python_health=false) to skip it. This exists so agents can reach Python-implemented Blender functionality, add-ons and operators that the curated commands do not cover; it is a trusted escape hatch: run only code you would run yourself, and use it only when no typed command fits. Everything else in this server remains pure Rust.
 
@@ -5165,7 +5166,7 @@ Execute a Python snippet inside Blender's embedded interpreter (trusted escape h
 
 **Side effects:** Arbitrary: the script can mutate any Blender data, write files, load add-ons or start long computations. The scene is marked dirty. On exception or timeout the daemon remains usable but partial mutations are not rolled back, so snapshot.save first when the change is risky.
 
-**Cost:** Process startup is 0 ms (in-process); cost is entirely the script's work. Simple probes are < 1 ms. The health block evaluates the depsgraph (a python run tags everything for re-evaluation, so this is the evaluation the next render or inspect would otherwise pay) and then gathers facts in a few ms; pass health=false for tight probe loops.  
+**Cost:** The script's own work, plus one scene evaluation for the health block (health:false skips it).  
 **Mutating:** yes  
 **Returns image:** no  
 **Plane:** scene (runs after the jobs queued before it)
@@ -5177,7 +5178,7 @@ Execute a Python snippet inside Blender's embedded interpreter (trusted escape h
 | `code` | string (len >= 1) | yes | Python source to execute. Set a top-level 'result' variable to return structured data. |
 | `health` | boolean | no | Add the health block to the result. Defaults to config.python_health (true). Pass false for cheap repeated probes. |
 | `params` | object | no | Optional dict exposed to the script as 'params'. |
-| `timeout_ms` | integer (min 1, max 86400000) | no | Wall-clock execution budget in milliseconds. Defaults to config.python_timeout_ms (300000); there is no 60 s cap, so long simulations or batch scripts may use minutes or hours. On expiry the script is interrupted, the call returns TIMEOUT with captured output, and the daemon stays alive.; default: 300000 |
+| `timeout_ms` | integer (min 1, max 86400000) | no | Wall-clock budget in milliseconds; defaults to config.python_timeout_ms. On expiry the script is interrupted and the call returns TIMEOUT with the captured output; the daemon stays alive.; default: 300000 |
 
 Also accepts the [job options](#job-options) to run as a background job.
 
@@ -5236,7 +5237,7 @@ Also accepts the [job options](#job-options) to run as a background job.
 <a id="cmd-python.run_file"></a>
 ### `python.run_file`
 
-Run a Python file inside Blender's embedded interpreter (trusted escape hatch).
+Run a Python script file in Blender's embedded interpreter, with argv and params, and return its result plus a scene health block. Use python.exec for short inline snippets.
 
 **Description:** Executes an existing .py file with Blender's embedded CPython 3.13, resolving relative paths against the daemon's working directory. Inside the script, __file__ is the absolute script path and __name__ is '__main__'. sys.argv is exactly [absolute script path] + argv, like `python script.py a b`; it is not Blender's command line, so there is no '--' separator to look for (a script written for `blender -P script.py -- a b` that slices after '--' should read sys.argv[1:] here). The script's directory is inserted at sys.path[0], so sibling modules import; nothing else is added. sys.argv and sys.path (including entries the script added) are restored afterwards. Example: {"path": "/work/tools/build.py", "argv": ["--size", "2"]} runs with sys.argv == ["/work/tools/build.py", "--size", "2"] and sys.path[0] == "/work/tools", so `import helpers` loads /work/tools/helpers.py. Like a fresh `blender -P` process, modules the run newly imported from the script's directory or from fresh_module_paths (e.g. a kit lib/ dir the script appends to sys.path) are dropped from sys.modules afterwards (success, exception or timeout), so edits to them are picked up by the next call; stdlib, bpy, add-ons, site-packages and modules imported before the call are never evicted. Pass fresh_modules=false to keep them cached. The params dict is available as 'params' (argv also as 'argv'). Captures stdout/stderr, serializes a 'result' variable when the script sets one, and reports exec_ms. timeout_ms is a wall-clock budget with no 60 s cap; timeout returns TIMEOUT with captured output and keeps the daemon alive. Python exceptions become BLENDER_ERROR with output and traceback. After a successful run the result carries a compact health block (result_schema.health): invalid drivers, dependency cycles, missing images, objects without materials, zero-scale objects, datablock counts and a diff against the previous run; pass health=false (or set config.python_health=false) to skip it. Use this for reusable or long scripts that live on disk; use python.exec for short inline probes. This is trusted code execution and an escape hatch, not our implementation layer.
 
@@ -5244,7 +5245,7 @@ Run a Python file inside Blender's embedded interpreter (trusted escape hatch).
 
 **Side effects:** Arbitrary mutations through Blender's Python API, plus file/network access the script itself performs. The scene is marked dirty; partial mutations survive an exception or timeout.
 
-**Cost:** Cost is the script's work; file read plus interpreter entry is < 1 ms. The health block evaluates the depsgraph (a python run tags everything for re-evaluation, so this is the evaluation the next render or inspect would otherwise pay) and then gathers facts in a few ms; pass health=false for tight probe loops.  
+**Cost:** The script's own work, plus one scene evaluation for the health block (health:false skips it).  
 **Mutating:** yes  
 **Returns image:** no  
 **Plane:** scene (runs after the jobs queued before it)
@@ -5259,7 +5260,7 @@ Run a Python file inside Blender's embedded interpreter (trusted escape hatch).
 | `health` | boolean | no | Add the health block to the result. Defaults to config.python_health (true). Pass false for cheap repeated probes. |
 | `params` | object | no | Optional dict exposed to the script as 'params'. |
 | `path` | string (len >= 1) | yes | Path to the .py file to execute. |
-| `timeout_ms` | integer (min 1, max 86400000) | no | Wall-clock execution budget in milliseconds. Defaults to config.python_timeout_ms (300000); there is no 60 s cap, so long simulations or batch scripts may use minutes or hours. On expiry the script is interrupted, the call returns TIMEOUT with captured output, and the daemon stays alive.; default: 300000 |
+| `timeout_ms` | integer (min 1, max 86400000) | no | Wall-clock budget in milliseconds; defaults to config.python_timeout_ms. On expiry the script is interrupted and the call returns TIMEOUT with the captured output; the daemon stays alive.; default: 300000 |
 
 Also accepts the [job options](#job-options) to run as a background job.
 
@@ -5317,7 +5318,7 @@ Also accepts the [job options](#job-options) to run as a background job.
 <a id="cmd-render.configure"></a>
 ### `render.configure`
 
-Configure render engine, resolution, samples, frame range, color management and output format.
+Set the scene's persistent render settings: engine, resolution, samples, frame range, colour management and output format. Use the overrides on render.frame or render.preview for a single render.
 
 **Description:** Updates the active scene's render settings in place; only supplied parameters change, so incremental calls are safe. engine selects BLENDER_EEVEE, BLENDER_WORKBENCH or CYCLES, and cycles_device selects the Cycles compute backend (AUTO, CPU, CUDA, OPTIX, HIP, METAL or ONEAPI) through the in-process C ABI. Switching the engine to CYCLES without cycles_device applies the configured default device (config cycles_device); later calls that do not pass cycles_device keep the current device. The compute backend is a Blender preference, not scene data: a .blend does not store it (it keeps only scene.cycles.device CPU/GPU), so this daemon chooses it. render.configure cycles_device sets it, and switching the engine to CYCLES through render.configure applies the config cycles_device default (AUTO). In a GPU session a Cycles render with no device chosen yet (e.g. a .blend that opened already on Cycles) applies that default first, so it never silently renders on the CPU; a device chosen earlier, CPU included, is kept. GPU denoising (denoising_use_gpu) runs on the chosen device. In a GPU-free session (gpu = false, the default) Cycles always runs on the CPU (AUTO resolves to CPU) and a GPU backend request fails with INVALID_STATE. samples sets both EEVEE taa_render_samples and Cycles samples so switching engines keeps the same budget. width/height are pixels and percentage is applied on top. Color management follows Blender 5.x AgX defaults: view_transform, look, exposure (stops) and gamma. The full resulting configuration is returned. Use render.preview to temporarily override quality without changing these settings.
 
@@ -5325,7 +5326,7 @@ Configure render engine, resolution, samples, frame range, color management and 
 
 **Side effects:** Mutates persistent scene.render and scene.view_settings/display_settings values and switches the active engine/device. Marks the scene dirty. Switching EEVEE shadow/raytracing settings may trigger a shader recompile; this command only changes what was explicitly requested.
 
-**Cost:** < 1 ms for EEVEE settings; switching Cycles devices may take tens of ms  
+**Cost:** Cheap; switching the Cycles device can take longer.  
 **Mutating:** yes  
 **Returns image:** no  
 **Plane:** scene (runs after the jobs queued before it)
@@ -5335,7 +5336,7 @@ Configure render engine, resolution, samples, frame range, color management and 
 | Parameter | Type | Required | Description |
 | --- | --- | --- | --- |
 | `color_mode` | enum("BW" | "RGB" | "RGBA") | no | Output color channels. |
-| `cycles_device` | enum("AUTO" | "CPU" | "CUDA" | "OPTIX" | "HIP" | "METAL" | "ONEAPI") | no | Cycles compute backend; applied via ba_cycles_set_device. Requires engine=CYCLES to affect rendering. AUTO tries OPTIX, CUDA, HIP, METAL, ONEAPI, then CPU, and the result reports the backend chosen. GPU backends need a GPU session (gpu = true); a GPU-free session answers INVALID_STATE (AUTO resolves to CPU there). |
+| `cycles_device` | enum("AUTO" | "CPU" | "CUDA" | "OPTIX" | "HIP" | "METAL" | "ONEAPI") | no | Cycles compute backend (affects engine=CYCLES only). AUTO tries OPTIX, CUDA, HIP, METAL, ONEAPI, then CPU; the result reports the chosen backend. GPU backends need a GPU session; a GPU-free session answers INVALID_STATE (AUTO resolves to CPU there). |
 | `engine` | enum("BLENDER_EEVEE" | "BLENDER_WORKBENCH" | "CYCLES") | no | Render engine to activate. |
 | `exposure` | number (min -20, max 20) | no | Color-management exposure in stops. |
 | `file_format` | enum("PNG" | "JPEG" | "OPEN_EXR") | no | Still-image output format. |
@@ -5428,7 +5429,7 @@ Also accepts the [job options](#job-options) to run as a background job.
 <a id="cmd-render.contact_sheet"></a>
 ### `render.contact_sheet`
 
-Render a grid contact sheet of sampled frames with pixel-font frame or custom labels.
+Render sampled frames, or one tile per shot with shots:true, into one labelled grid image. Use it to review motion or shots at a glance; render.sequence writes every frame.
 
 **Description:** Renders a list of frames (or an evenly sampled count across the scene frame range) as tiles, composites them into a cols x rows grid with dark borders, stamps a crisp 5x7 bitmap label on every tile (the frame number F001, F012, ... or a custom label from 'labels' / timeline marker names, drawn on a full-width dark strip and shrunk/clipped to the tile width), optionally adds a 'title' header strip, writes one PNG, and restores the scene render settings and current frame afterwards. Tiles are rendered with as few ba_render_anim calls as possible: each contiguous/stepped frame run builds the render dependency graph once instead of once per tile, and tiling plus labels are composed in pure Rust. preview_mode chooses how tiles render: scene (the default) uses the scene's own engine, samples, Simplify, colour management and compositor (when the scene enables compositing), exactly as render.frame renders the same frame at tile_width x tile_height, so Cycles scenes and looks built in shaders or the compositor show as they will render; workbench, eevee_fast and eevee_full are the fast preview strategies of render.preview. Use this instead of many render.preview calls when you need to see motion. For variant comparison grids put one variant per frame (camera switched by camera-bound timeline markers, properties keyed CONSTANT): every tile renders from the camera its frame's marker selects, and labels_from_markers names the tiles after those markers. shots=true makes one tile per shot instead (the shots of marker.shots: the middle frame, or per_shot frames at the centres of equal parts of the shot), labelled "shot / camera", rendered in eevee_fast unless preview_mode says otherwise, and cached per session: a later call re-renders only tiles whose inputs changed and reports which were reused. A tile's cache key is a digest of everything the saved scene holds (all datablocks byte for byte, so animation, drivers, materials, node values, world, render and colour settings, modifiers and packed data all count; the active camera, the markers and the current frame are left out because the key carries the tile's camera and frame), the size and modification time of external files (images, libraries, volumes, cache files, fonts, movie clips), the tile's camera and frame, and the render options (engine/preview_mode, samples, simplify, tile size, Cycles device). A shot camera that nothing else references (no children, constraint, driver, modifier or node pointing at it, not inside an instanced collection) is digested on its own together with camera data and actions only it uses, so editing it re-renders only its shots. Scenes with physics or particle point caches, geometry-node simulation or bake nodes or bakes, or sequencer strips are never cached (their frames depend on history or files the digest cannot see), nor are tiles when cache=false. Not covered: Python state outside the scene (frame-change handlers, add-on globals, scripted drivers reading external data). The cache holds up to 256 MiB of tiles per daemon, least recently used first out, and ends with the daemon.
 
@@ -5436,7 +5437,7 @@ Render a grid contact sheet of sampled frames with pixel-font frame or custom la
 
 **Side effects:** Temporarily overrides resolution (and, in the preview modes, samples, engine and simplify), renders a contiguous stepped range through ba_render_anim (writing temporary per-frame tiles), and restores settings and the current frame. Writes the final contact-sheet PNG plus temporary tile files. Does not change persistent scene settings.
 
-**Cost:** 6 tiles at 320x180: ~2.2 s eevee_full, ~1.6 s eevee_fast, ~0.2 s workbench on one 122-object example scene (RTX 5090); tiling itself <25 ms  
+**Cost:** One preview render per tile; grows with tile count, size and preview_mode.  
 **Mutating:** no  
 **Returns image:** yes  
 **Plane:** scene (runs after the jobs queued before it)
@@ -5452,10 +5453,10 @@ Render a grid contact sheet of sampled frames with pixel-font frame or custom la
 | `frame_end` | integer | no | Sampling range end, or the range shots are resolved over (defaults to scene.frame_end). |
 | `frame_start` | integer | no | Sampling range start, or the range shots are resolved over (defaults to scene.frame_start). |
 | `frames` | array<integer> (items >= 1, items <= 256) | no | Explicit frame numbers to render, in grid order. Ignored when count is supplied. |
-| `inline_thumbnail` | boolean | no | Embed a base64 PNG thumbnail of the result (longest side capped by config.inline_thumbnail_max_dim, default 320) in thumbnail_base64 so MCP clients can show it inline without reading the file. Costs roughly 1-5 ms and a few KB per call.; default: false |
-| `label_position` | enum("over" | "above" | "none") | no | Where tile labels go: "over" draws them on a dark strip/plate over the top of each tile (covers ~11 x label_scale px of the render), "above" draws them in a band above each tile so the render stays fully visible (sheet height grows by 11 x label_scale px per row), "none" draws no tile labels ('labels' in the result is still reported).; default: "over" |
+| `inline_thumbnail` | boolean | no | Embed a base64 PNG thumbnail (longest side config.inline_thumbnail_max_dim) in thumbnail_base64 so MCP clients can show it inline without reading the file.; default: false |
+| `label_position` | enum("over" | "above" | "none") | no | Where tile labels go: "over" on a dark strip over the top of each tile, "above" in a band above each tile so the render stays fully visible, "none" not drawn ('labels' is still reported).; default: "over" |
 | `label_scale` | integer (min 0, max 16) | no | Pixel-font scale; 0 auto-sizes from tile dimensions. Custom labels shrink (down to half) and then clip with '..' to fit the tile width. |
-| `labels` | array<string (len <= 200)> (items >= 1, items <= 512) | no | One label per rendered frame, same length and order as 'frames' (or the frames sampled by 'count'); a length mismatch is a VALIDATION_ERROR. Drawn instead of the frame number on a dark strip across the tile top (or above it, see label_position); an empty string keeps the frame number. 5x7 font covers A-Z, a-z, 0-9 and common punctuation (e.g. "35mm f/2.8 h=0.9m 30°"). |
+| `labels` | array<string (len <= 200)> (items >= 1, items <= 512) | no | One label per rendered frame, in the order of 'frames' (or the frames sampled by 'count'), drawn instead of the frame number; an empty string keeps the number. A length mismatch is a VALIDATION_ERROR. The pixel font covers A-Z, a-z, 0-9 and common punctuation. |
 | `labels_from_markers` | boolean | no | When true and 'labels' is not given, label each tile with the name of the timeline marker at or before its frame (frame number before the first marker or for unnamed markers).; default: false |
 | `out` | string (len >= 1) | no | Output PNG path (defaults to a temp path in the session shm dir). |
 | `path` | string (len >= 1) | no | Alias for 'out' (matches session.open/session.save naming). |
@@ -5627,7 +5628,7 @@ Also accepts the [job options](#job-options) to run as a background job.
 <a id="cmd-render.frame"></a>
 ### `render.frame`
 
-Render one frame with the scene's render settings, or per-call overrides.
+Render one frame with the scene's render settings, or per-call overrides, to a file. Use render.preview for cheap checks while iterating.
 
 **Description:** Renders a single still using the current scene configuration, or with optional per-call overrides (width, height, percentage, samples, engine, file_format, film_transparent) that apply only to this render and are restored afterwards, as is the previous current frame. Unlike render.preview it does not force a small size, a preview mode or scene simplify, so this is the final-quality still path. Returns the image path, actual dimensions, bytes, render time, luminance stats, and an optional base64 thumbnail.
 
@@ -5635,7 +5636,7 @@ Render one frame with the scene's render settings, or per-call overrides.
 
 **Side effects:** Temporarily applies per-call overrides and the requested frame, then restores them. Writes one image file to disk. Does not change persistent scene settings.
 
-**Cost:** full-subdiv EEVEE ~1 s at 320x180 on one 122-object example scene (RTX 5090); scales with resolution and samples  
+**Cost:** Full render: grows with resolution, samples and scene complexity.  
 **Mutating:** no  
 **Returns image:** yes  
 **Plane:** scene (runs after the jobs queued before it)
@@ -5649,7 +5650,7 @@ Render one frame with the scene's render settings, or per-call overrides.
 | `film_transparent` | boolean | no | Optional transparent-film override. |
 | `frame` | integer | no | Frame to render (defaults to scene.frame_current). |
 | `height` | integer (min 4, max 65536) | no | Optional height override in pixels. |
-| `inline_thumbnail` | boolean | no | Embed a base64 PNG thumbnail of the result (longest side capped by config.inline_thumbnail_max_dim, default 320) in thumbnail_base64 so MCP clients can show it inline without reading the file. Costs roughly 1-5 ms and a few KB per call.; default: false |
+| `inline_thumbnail` | boolean | no | Embed a base64 PNG thumbnail (longest side config.inline_thumbnail_max_dim) in thumbnail_base64 so MCP clients can show it inline without reading the file.; default: false |
 | `out` | string (len >= 1) | no | Output image file or directory. Defaults to an auto-named file in the session's RAM-backed scratch directory (/dev/shm on Linux, the temp dir elsewhere). |
 | `path` | string (len >= 1) | no | Alias for 'out' (matches session.open/session.save naming). |
 | `percentage` | integer (min 1, max 32767) | no | Optional resolution percentage override. |
@@ -5729,15 +5730,15 @@ Also accepts the [job options](#job-options) to run as a background job.
 <a id="cmd-render.preview"></a>
 ### `render.preview`
 
-Render a fast preview still using workbench, eevee_fast or eevee_full, with pixel stats and optional inline thumbnail.
+Render a small, fast still (workbench, eevee_fast or eevee_full) with pixel stats and an optional inline thumbnail. Use it for framing and look checks; render.frame for final quality.
 
-**Description:** Temporarily overrides the scene at the requested small resolution (default 320x180) and sample count (default 4), renders the requested frame (default: scene.frame_current) to a PNG through the warm in-process session, then restores every original render setting. preview_mode picks the cost/fidelity point: workbench (~20 ms, solid shading, no materials/lights, ignores samples), eevee_fast (~280 ms, EEVEE with simplify on and subdivision disabled; materials and lighting intact; never toggles shadows/raytracing so no shader recompile), or eevee_full (production fidelity, ~1 s+, simplify disabled). Returns the path, actual pixel size, render time, luminance statistics (check is_blank), and an optional base64 PNG thumbnail for inline MCP display. This is the primary observe-act-loop command: render, inspect stats, adjust, render again in the same warm session.
+**Description:** Temporarily overrides the scene at the requested small resolution (default 320x180) and sample count (default 4), renders the requested frame (default: scene.frame_current) to a PNG through the warm in-process session, then restores every original render setting. preview_mode picks the cost/fidelity point: workbench (fastest; solid shading, no materials/lights, ignores samples), eevee_fast (EEVEE with simplify on and subdivision disabled; materials and lighting intact; never toggles shadows/raytracing so no shader recompile), or eevee_full (production fidelity, simplify disabled). Returns the path, actual pixel size, render time, luminance statistics (check is_blank), and an optional base64 PNG thumbnail for inline MCP display. This is the primary observe-act-loop command: render, inspect stats, adjust, render again in the same warm session.
 
 **When to use:** Use for fast look-dev and framing checks during iteration. Use render.frame for one final-quality still with persistent scene settings; use render.contact_sheet for several frames of motion; use render.sequence for full animation output.
 
 **Side effects:** Temporarily mutates render engine, resolution, samples, simplify and possibly film/format settings, then restores them and the previous frame in a finally block. Writes one PNG to disk (default: the session's RAM-backed scratch directory). Does not change persistent scene settings.
 
-**Cost:** workbench ~20 ms, eevee_fast ~280 ms, eevee_full ~1 s+ at 320x180 on one 122-object example scene (RTX 5090); inline thumbnail adds ~1-5 ms  
+**Cost:** Cheapest render; workbench is fastest, eevee_full slowest.  
 **Mutating:** no  
 **Returns image:** yes  
 **Plane:** scene (runs after the jobs queued before it)
@@ -5748,10 +5749,10 @@ Render a fast preview still using workbench, eevee_fast or eevee_full, with pixe
 | --- | --- | --- | --- |
 | `frame` | integer | no | Frame to render (defaults to scene.frame_current). |
 | `height` | integer (min 4, max 65536) | no | Preview height in pixels.; default: 180 |
-| `inline_thumbnail` | boolean | no | Embed a base64 PNG thumbnail of the result (longest side capped by config.inline_thumbnail_max_dim, default 320) in thumbnail_base64 so MCP clients can show it inline without reading the file. Costs roughly 1-5 ms and a few KB per call.; default: false |
+| `inline_thumbnail` | boolean | no | Embed a base64 PNG thumbnail (longest side config.inline_thumbnail_max_dim) in thumbnail_base64 so MCP clients can show it inline without reading the file.; default: false |
 | `out` | string (len >= 1) | no | Output PNG file or directory. Defaults to an auto-named file in the session's RAM-backed scratch directory (/dev/shm on Linux, the temp dir elsewhere). |
 | `path` | string (len >= 1) | no | Alias for 'out' (matches session.open/session.save naming). |
-| `preview_mode` | enum("workbench" | "eevee_fast" | "eevee_full") | no | Render strategy. workbench = Blender Workbench solid/studio shading (~20 ms at 320x180; this and the timings below were measured on one 122-object example scene); no materials, lights, shadows or raytracing, and samples are ignored. Best for silhouette, framing and layout checks. eevee_fast = EEVEE with scene simplify on and simplify_subdiv=0 (~280 ms, 3.6x faster than full); materials and lighting intact; does not toggle shadows/raytracing, so no shader recompile. The default for agent observe-act loops. eevee_full = production fidelity with simplify disabled and full subdivision (~1 s+); use for final look checks.; default: "eevee_fast" |
+| `preview_mode` | enum("workbench" | "eevee_fast" | "eevee_full") | no | Render strategy, fastest first. workbench: solid shading, no materials, lights or shadows, samples ignored; for framing and layout. eevee_fast (default): EEVEE with simplify on and simplify_subdiv=0, materials and lighting intact, no shader recompile. eevee_full: production fidelity, simplify off.; default: "eevee_fast" |
 | `samples` | integer (min 1, max 16777216) | no | Render samples; ignored by workbench.; default: 4 |
 | `width` | integer (min 4, max 65536) | no | Preview width in pixels.; default: 320 |
 
@@ -5818,7 +5819,7 @@ Also accepts the [job options](#job-options) to run as a background job.
 }
 ```
 
-**Example 2:** (~20 ms Workbench layout check)
+**Example 2:** (Workbench layout check)
 
 ```json
 {
@@ -5845,7 +5846,7 @@ Also accepts the [job options](#job-options) to run as a background job.
 <a id="cmd-render.sequence"></a>
 ### `render.sequence`
 
-Render a frame range to frame_####.png files, optionally chunked across warm workers and encoded to MP4.
+Render a frame range to numbered PNG files, optionally split across warm workers and encoded to MP4. Use render.contact_sheet for a quick motion review.
 
 **Description:** Renders frame_start..frame_end (with step) into out_dir as frame_####.png. Work is split into contiguous chunks; each chunk is rendered by ONE ba_render_anim call so the render dependency graph and shaders are reused across frames, and per-chunk timings are reported. workers=1 renders in this session daemon. workers>1 (default: the pool size from pool.scale, 1 without a pool) splits the frames into that many contiguous slices across this session's warm worker daemons: the pool grows to that size if needed (clamped by max_workers and, in GPU sessions, the VRAM guard; see pool_warnings), each worker opens a copy of the session's current state and renders its slice with the same parameters, and the frames are identical to a workers=1 render (same scene, same seeds). Progress is the sum of the workers' frames; job.cancel cancels every worker's slice. frame_stats are computed here over the merged sequence in frame order; fewer than two available workers falls back to rendering here, with a warning. Every expected frame file is verified to exist. Optional encode_mp4 assembles the frames with ffmpeg (H.264, yuv420p, scene fps unless fps is given). Render overrides are restored afterwards; the persistent scene settings are untouched. Returns the output directory, frame file list, chunk timings and optional video path.
 
@@ -5853,7 +5854,7 @@ Render a frame range to frame_####.png files, optionally chunked across warm wor
 
 **Side effects:** Writes one PNG per rendered frame into out_dir (and may overwrite existing frame_####.png files) and optionally an MP4. Temporarily overrides resolution/samples/engine and restores them. With workers>1, may start pool workers (see pool.scale) and saves a temporary copy of the scene for them (removed afterwards). Runs ffmpeg when encode_mp4 is set.
 
-**Cost:** ~370 ms/frame for 320x180 eevee_fast via one ba_render_anim (2.9x faster than per-frame calls); ~560 ms/frame at 1080p/12 spp; Workbench several ms/frame  
+**Cost:** One full render per frame; consider background:true and job.wait.  
 **Mutating:** no  
 **Returns image:** no  
 **Plane:** scene (runs after the jobs queued before it)
@@ -5867,6 +5868,7 @@ Render a frame range to frame_####.png files, optionally chunked across warm wor
 | `fps` | integer (min 1, max 32767) | no | FPS used when encoding MP4 (defaults to scene.render.fps). |
 | `frame_end` | integer | no | Last frame (defaults to scene.frame_end). |
 | `frame_start` | integer | no | First frame (defaults to scene.frame_start). |
+| `frame_step` | integer (min 1, max 1048574) | no | Alias of step (the name render.configure and camera.project use); step wins when both are given. |
 | `height` | integer (min 4, max 65536) | no | Optional render height override in pixels. |
 | `out_dir` | string (len >= 1) | yes | Directory that receives frame_####.png files; it is created when missing. |
 | `percentage` | integer (min 1, max 32767) | no | Optional resolution percentage override. |
@@ -5951,7 +5953,7 @@ Also accepts the [job options](#job-options) to run as a background job.
 <a id="cmd-rig.define_controls"></a>
 ### `rig.define_controls`
 
-Create or update typed custom-property controls on an object.
+Create or update typed custom-property controls (bounds, defaults, tooltips) on an object. Use rig.drive to wire them to other properties.
 
 **Description:** Bulk-defines rig controls as custom properties on one object and configures their UI metadata: hard/soft min and max, description, subtype, drag step and display precision through obj.id_properties_ui(). Existing properties are updated in place; when 'default' is supplied the current value is set to it. This is the canonical way for an agent to expose a minted control panel (for example on a plain-axes empty) that drivers or animation can target. Use anim.keyframe on '["control_name"]' to animate the values and rig.drive to wire them into transforms.
 
@@ -5959,7 +5961,7 @@ Create or update typed custom-property controls on an object.
 
 **Side effects:** Creates or modifies custom properties and their UI metadata on the target object; with create_empty_if_missing it may create a new empty object in the active collection. Marks the scene dirty.
 
-**Cost:** < 1 ms for a typical 2-10 control rig  
+**Cost:** Cheap.  
 **Mutating:** yes  
 **Returns image:** no  
 **Plane:** scene (runs after the jobs queued before it)
@@ -6054,7 +6056,7 @@ Also accepts the [job options](#job-options) to run as a background job.
 <a id="cmd-rig.drive"></a>
 ### `rig.drive`
 
-Attach a guarded driver (simple expression enforced) to an object property.
+Add a driver so an object property follows a simple expression of controls or other objects' transforms. Use anim.keyframe for authored motion and constraint.add for standard relationships.
 
 **Description:** Adds or replaces a SCRIPTED driver on an object's RNA data_path, optionally on one array index. Driver variables may read a single property (SINGLE_PROP), one transform channel (TRANSFORMS), or the difference between two objects (LOC_DIFF / ROTATION_DIFF). Immediately after configuring the expression and variables, the driver's is_simple_expression flag is checked; unsafe Python expressions are removed and rejected with DRIVER_UNSAFE unless allow_python_expr=true is passed. Simple-expression drivers evaluate in saved .blend files without Python auto-execution, so they are the default and strongly preferred for rigs that must load safely elsewhere. Blender stores at most 255 characters of expression (ChannelDriver.expression is char[256]); longer expressions are rejected with VALIDATION_ERROR naming the driver (object.data_path[index]) instead of being silently truncated, and expressions that do not compile are rejected with VALIDATION_ERROR and the SyntaxError. After the depsgraph evaluates the new driver its validity flag is read back: a driver Blender marks invalid (a Python or math error at evaluation) is removed and reported as BLENDER_ERROR. Exception: with allow_python_expr and Python auto-execution disabled, Blender blocks any Python driver outside its restricted namespace; such a driver is kept and returned with is_valid=false, python_blocked=true.
 
@@ -6062,7 +6064,7 @@ Attach a guarded driver (simple expression enforced) to an object property.
 
 **Side effects:** Creates or replaces a driver F-curve on the object and re-evaluates the dependency graph. With allow_python_expr it installs an expression that requires Python auto-execution when the file is loaded.
 
-**Cost:** < 1 ms per driver; driver evaluation is ~0.4 ms for 122 objects / 78 drivers  
+**Cost:** Cheap per driver; drivers are evaluated on every scene update.  
 **Mutating:** yes  
 **Returns image:** no  
 **Plane:** scene (runs after the jobs queued before it)
@@ -6148,7 +6150,7 @@ Also accepts the [job options](#job-options) to run as a background job.
 <a id="cmd-rig.undrive"></a>
 ### `rig.undrive`
 
-Remove drivers from an object property, or every driver on the object.
+Remove drivers from one object property, or every driver on the object. Use constraint.remove for constraints.
 
 **Description:** Removes driver F-curves from an object, filtered by data_path and optional array index, or removes all drivers with all=true. Removal is idempotent: requesting a missing driver returns removed_count=0 instead of an error. Use this before hand-keying a channel that was previously driven, because an existing driver overrides keyframes.
 
@@ -6156,7 +6158,7 @@ Remove drivers from an object property, or every driver on the object.
 
 **Side effects:** Deletes driver F-curves and re-evaluates the dependency graph; the property keeps its last evaluated value until it is animated or set again.
 
-**Cost:** < 1 ms  
+**Cost:** Cheap.  
 **Mutating:** yes  
 **Returns image:** no  
 **Plane:** scene (runs after the jobs queued before it)
@@ -6210,7 +6212,7 @@ Also accepts the [job options](#job-options) to run as a background job.
 <a id="cmd-scene.inspect"></a>
 ### `scene.inspect`
 
-Return a compact, agent-friendly overview of the current scene and its objects.
+Return an overview of the scene and every object (type, transform, parent, modifiers, materials; bounds optional). Use it first to find names; scene.object_inspect for one object in depth.
 
 **Description:** Reads bpy.data without changing it. Returns render settings (engine, resolution, samples, frames, FPS), active camera and world, collections, material names, and one summary row per object: type, local transform, parent, render visibility, modifiers, constraints, material slots and custom properties. Optional filters narrow the object list by type, name prefix and count. include_bounds=true adds depsgraph-evaluated world-space bounding boxes for the returned objects.
 
@@ -6218,7 +6220,7 @@ Return a compact, agent-friendly overview of the current scene and its objects.
 
 **Side effects:** None. include_bounds=true forces a depsgraph evaluation but does not persist anything.
 
-**Cost:** ~0.25 ms for 122 objects without bounds; add ~0.4-1 ms when include_bounds=true. Filters reduce serialization time, not the scene walk.  
+**Cost:** Cheap; include_bounds:true adds an evaluation.  
 **Mutating:** no  
 **Returns image:** no  
 **Plane:** scene (runs after the jobs queued before it)
@@ -6300,7 +6302,7 @@ Also accepts the [job options](#job-options) to run as a background job.
 <a id="cmd-scene.object_inspect"></a>
 ### `scene.object_inspect`
 
-Deep-inspect one object: world matrix, bounds, mesh stats, properties, drivers and fcurves.
+Return one object's full detail at a frame: world matrix, evaluated bounds, mesh stats, custom properties, drivers and F-curves. Use it instead of Python probe scripts.
 
 **Description:** Returns one object's raw local transform (radians and degrees), evaluated 4x4 world matrix, depsgraph world-space bounding box, mesh statistics, custom properties with their UI metadata (min/max/default/description), modifiers, constraints, material slots, drivers and fcurves. frame=N evaluates the object at that frame and restores the scene's current frame before returning.
 
@@ -6308,7 +6310,7 @@ Deep-inspect one object: world matrix, bounds, mesh stats, properties, drivers a
 
 **Side effects:** With frame=N the scene frame is temporarily changed and restored; no persistent scene change. Evaluates the depsgraph to obtain world matrix and bounds.
 
-**Cost:** < 1 ms for one object; ~0.5-1 ms extra when bounds are evaluated.  
+**Cost:** Cheap.  
 **Mutating:** no  
 **Returns image:** no  
 **Plane:** scene (runs after the jobs queued before it)
@@ -6396,7 +6398,7 @@ Also accepts the [job options](#job-options) to run as a background job.
 <a id="cmd-scene.overlaps"></a>
 ### `scene.overlaps`
 
-Find objects that overlap: world bounding boxes by default, actual mesh intersection with exact=true.
+Find pairs of objects that overlap, by world bounding boxes or, with exact:true, by mesh intersection. Use scene.raycast for point and line-of-sight queries.
 
 **Description:** Tests pairs of objects for overlap. Without against, every pair within objects (default: every renderable geometry object of the view layer) is tested; with against, only pairs between objects and against. The default mode compares world axis-aligned bounding boxes and reports the overlap box, its volume and its share of the smaller box. exact=true then tests the evaluated mesh triangles of each box-overlapping pair (BVH overlap plus triangle-triangle intersection) and keeps only pairs whose surfaces intersect or where one mesh lies entirely inside the other (contained, by ray parity; meshes should be closed), reporting the intersecting triangle count and the bounds of the intersection. Surfaces that only touch (an object resting on a floor, faces meeting along an edge) are not counted, and neither are overlaps confined to coplanar faces. frame evaluates another frame.
 
@@ -6404,7 +6406,7 @@ Find objects that overlap: world bounding boxes by default, actual mesh intersec
 
 **Side effects:** None. frame temporarily changes the scene frame and restores it.
 
-**Cost:** Bounding boxes: about 0.2-1 ms for a few hundred objects. exact: builds a triangle BVH per involved object, roughly proportional to their triangle counts.  
+**Cost:** Cheap with bounding boxes; exact:true grows with triangle counts.  
 **Mutating:** no  
 **Returns image:** no  
 **Plane:** scene (runs after the jobs queued before it)
@@ -6466,7 +6468,7 @@ Also accepts the [job options](#job-options) to run as a background job.
 <a id="cmd-scene.raycast"></a>
 ### `scene.raycast`
 
-Cast a ray against evaluated mesh surfaces and return the first hit: object, point, normal, face and distance.
+Cast a ray against evaluated mesh surfaces and return the first hit (object, point, normal, face, distance). Use object.drop to rest an object on the surface below it.
 
 **Description:** Casts one world-space ray against the evaluated (modifiers applied, viewport settings) meshes of the renderable objects of the view layer, or of the objects listed in objects, skipping those in exclude, and returns the nearest hit: object name, world location, world face normal, polygon index and distance. hit=false with null fields when nothing is hit within max_distance. Curves, text and other objects that evaluate to a mesh are included; instances (collection instances, geometry-node instances) are not.
 
@@ -6474,7 +6476,7 @@ Cast a ray against evaluated mesh surfaces and return the first hit: object, poi
 
 **Side effects:** None; read-only.
 
-**Cost:** About 0.1-0.5 ms with cached mesh BVHs; the first query on a changed mesh builds its BVH.  
+**Cost:** Cheap; the first query on a changed mesh builds its BVH.  
 **Mutating:** no  
 **Returns image:** no  
 **Plane:** scene (runs after the jobs queued before it)
@@ -6545,7 +6547,7 @@ Also accepts the [job options](#job-options) to run as a background job.
 <a id="cmd-scene.validate"></a>
 ### `scene.validate`
 
-Run deterministic scene health checks and return structured errors and warnings.
+Run read-only scene health checks (drivers, dependency cycles, missing images, missing materials, zero scale, ...) and return errors and warnings. Use it before long renders or hand-off.
 
 **Description:** Checks for a missing active camera, non-simple object drivers, invalid drivers on any datablock (with the reason), dependency cycles (warning), zero-energy lights, empty meshes, missing image files, invalid render resolution/samples, render-visible geometry without a material (info) and zero-scale objects. Drivers, cycles, images, missing materials and zero scale are the same facts python.exec / python.run_file report in their health block. ok is true when there are no errors; warnings and info notes do not make ok false. Zero scale is reported as severity info (it is a common way to hide an object; hide_render / hide_viewport are the alternative that keeps the transform) and counts only in info_count. Every issue carries severity, a machine-readable code, the offending object/datablock (or null), and a human-readable message.
 
@@ -6553,7 +6555,7 @@ Run deterministic scene health checks and return structured errors and warnings.
 
 **Side effects:** None; read-only checks. Consulted image paths and driver validity are not modified.
 
-**Cost:** ~1-2 ms for a 122-object scene; grows with drivers, fcurves and objects.  
+**Cost:** Cheap; grows with drivers, F-curves and objects.  
 **Mutating:** no  
 **Returns image:** no  
 **Plane:** scene (runs after the jobs queued before it)
@@ -6592,7 +6594,7 @@ Also accepts the [job options](#job-options) to run as a background job.
 <a id="cmd-schema.describe"></a>
 ### `schema.describe`
 
-Describe one RNA struct, operator, node type, modifier or constraint in detail.
+Describe one RNA struct, operator, node type, modifier or constraint: properties, types, enum values and ranges. Use schema.search first to find the id.
 
 **Description:** Returns the exact typed schema for one API item. Structs, modifiers and constraints return their full property list (type, subtype, readonly, animatable, min/max, enum values, fixed pointer type, whether inherited) and functions. Operators return every parameter with type, default, enum and min/max plus headless_safe/poll_error. Node types return dynamically instantiated input/output sockets with identifiers and default values. The kind is auto-detected from the id unless kind is given explicitly. Unknown ids return NOT_FOUND with close matches so an agent can recover without guessing.
 
@@ -6600,7 +6602,7 @@ Describe one RNA struct, operator, node type, modifier or constraint in detail.
 
 **Side effects:** None; reads the cached oracle index and instantiates a temporary node for socket inspection.
 
-**Cost:** < 1 ms cached  
+**Cost:** Cheap once the index is built.  
 **Mutating:** no  
 **Returns image:** no  
 **Plane:** scene (runs after the jobs queued before it)
@@ -6711,7 +6713,7 @@ Also accepts the [job options](#job-options) to run as a background job.
 <a id="cmd-schema.search"></a>
 ### `schema.search`
 
-Search all RNA structs, operators, node types, modifiers and constraints.
+Search Blender's RNA structs, operators, node types, modifiers and constraints by keyword. Use schema.describe on a result for full detail.
 
 **Description:** Searches a lazily-built, per-session cached index of the live Blender API: every bpy.types RNA struct, every bpy.ops operator (tagged with headless_safe from op.poll()), every instantiable Shader/Geometry/Compositor/Function node type with its live socket names, plus all modifiers and constraints. Matches are ranked (exact id > id prefix > name prefix > substring > description) and returned compactly. The index is built once on the first call and reused for the rest of the daemon's life, so index_build_ms is 0 on cached calls and index_cached is true. Use schema.describe to expand one result into its full typed properties, parameters or sockets.
 
@@ -6719,7 +6721,7 @@ Search all RNA structs, operators, node types, modifiers and constraints.
 
 **Side effects:** None. The first call builds and caches the index in memory; later calls read it.
 
-**Cost:** first call ~50-300 ms (index build); cached calls < 0.5 ms  
+**Cost:** The first call builds an index; later calls are cheap.  
 **Mutating:** no  
 **Returns image:** no  
 **Plane:** scene (runs after the jobs queued before it)
@@ -6798,7 +6800,7 @@ Also accepts the [job options](#job-options) to run as a background job.
 <a id="cmd-session.info"></a>
 ### `session.info`
 
-Return daemon metadata: PID, uptime, open file, dirty flag, snapshots, and command list.
+Return this session's metadata: PID, uptime, open file, dirty flag, snapshot head and command list. Use session.ping for a minimal health check.
 
 **Description:** Inspects the warm in-process session without modifying it. Reports process id, uptime, how many commands have been executed, the registered command names, whether the scene has unsaved edits, the .blend path last opened or saved (empty string for an unsaved scene), the current snapshot branch and snapshot, and how many snapshots exist.
 
@@ -6806,7 +6808,7 @@ Return daemon metadata: PID, uptime, open file, dirty flag, snapshots, and comma
 
 **Side effects:** None.
 
-**Cost:** < 1 ms.  
+**Cost:** Cheap.  
 **Mutating:** no  
 **Returns image:** no  
 **Plane:** scene (runs after the jobs queued before it)
@@ -6845,7 +6847,7 @@ Also accepts the [job options](#job-options) to run as a background job.
 <a id="cmd-session.open"></a>
 ### `session.open`
 
-Open an existing .blend file into the warm daemon, replacing the current scene.
+Open a .blend file in this session, replacing the current scene. Use asset.import to add a file's contents to the current scene.
 
 **Description:** Reads a .blend file from disk in-process (no subprocess) and makes it the active file. Returns the object count. Embedded Python scripts are NOT executed unless allow_scripts=true. The active filepath and dirty flag are updated; in-memory changes not saved or snapshotted are lost.
 
@@ -6853,7 +6855,7 @@ Open an existing .blend file into the warm daemon, replacing the current scene.
 
 **Side effects:** Replaces all scene data and the active filepath. allow_scripts=true can execute arbitrary Python embedded in the file, so keep it false for untrusted files.
 
-**Cost:** ~20 ms for an 11 MB scene with 122 objects; scales with file size and datablock count.  
+**Cost:** Grows with file size and datablock count.  
 **Mutating:** yes  
 **Returns image:** no  
 **Plane:** scene (runs after the jobs queued before it)
@@ -6896,7 +6898,7 @@ Also accepts the [job options](#job-options) to run as a background job.
 <a id="cmd-session.ping"></a>
 ### `session.ping`
 
-Health-check the daemon and return Blender version, uptime, and GPU status.
+Check the daemon is alive and report Blender version, uptime and GPU status. Use session.info for file, dirty and snapshot details.
 
 **Description:** Cheap liveness probe that never touches scene data. Without init_gpu it is a control-plane command: the daemon answers it at once, even while a job runs or others are queued. Returns the session id, the Blender version string (for example "5.3.0"), seconds since the daemon started, and the GPU module status. With init_gpu=true it first initializes Blender's GPU module and reports backend, vendor and renderer; the call then costs several hundred milliseconds, binds VRAM and, like scene commands, runs after the jobs queued before it.
 
@@ -6904,7 +6906,7 @@ Health-check the daemon and return Blender version, uptime, and GPU status.
 
 **Side effects:** None with init_gpu=false. init_gpu=true initializes the GPU/offscreen render context in the daemon (VRAM stays allocated until shutdown) and is a no-op if already initialized.
 
-**Cost:** < 1 ms; init_gpu=true costs ~0.3-2 s on the first call (shader/driver setup) and < 1 ms afterwards.  
+**Cost:** Cheap; init_gpu:true pays GPU setup on the first call.  
 **Mutating:** no  
 **Returns image:** no  
 **Plane:** control (answered while jobs run)
@@ -6949,7 +6951,7 @@ Also accepts the [job options](#job-options) to run as a background job.
 <a id="cmd-session.reset"></a>
 ### `session.reset`
 
-Replace the scene with a clean empty EEVEE scene and set render defaults.
+Replace the scene with a clean empty scene and default render settings. Use snapshot.restore to go back to a checkpoint instead.
 
 **Description:** Loads Blender factory settings with an empty scene and configures render resolution, EEVEE samples and scene FPS. This discards every object and datablock in memory, including unsaved edits, and clears the active filepath. Snapshots on disk survive unless clear_snapshots=true.
 
@@ -6957,7 +6959,7 @@ Replace the scene with a clean empty EEVEE scene and set render defaults.
 
 **Side effects:** Destroys all in-memory objects/datablocks and the undo history inside Blender; resets the active filepath and dirty flag. clear_snapshots=true also deletes this session's RAM-backed snapshots and branches.
 
-**Cost:** ~15-30 ms (factory settings reload); independent of scene size.  
+**Cost:** Reloads factory settings; independent of scene size.  
 **Mutating:** yes  
 **Returns image:** no  
 **Plane:** scene (runs after the jobs queued before it)
@@ -7005,15 +7007,15 @@ Also accepts the [job options](#job-options) to run as a background job.
 <a id="cmd-session.save"></a>
 ### `session.save`
 
-Write the current scene to a .blend file on disk.
+Write the current scene to a .blend file. Use snapshot.save for quick in-session checkpoints.
 
 **Description:** Saves the live scene to a .blend file, creating parent directories when needed. copy=true writes the file without changing the active filepath; copy=false (default) makes path the active file and clears the dirty flag. Datablocks with zero users (for example a material no object uses) are written too, so session.open restores exactly the saved scene; they load back with zero users. Optional compression trades CPU for a smaller file.
 
-**When to use:** Use for durable hand-off to another tool or person. Use snapshot.save for fast ~3-6 ms RAM-backed checkpoints that power undo and branching; use asset.export for glTF/USD/FBX exchange formats.
+**When to use:** Use for durable hand-off to another tool or person. Use snapshot.save for fast RAM-backed checkpoints that power undo and branching; use asset.export for glTF/USD/FBX exchange formats.
 
 **Side effects:** Writes or overwrites the target file. copy=false also changes the session filepath and clears dirty.
 
-**Cost:** ~5-30 ms depending on scene size and compression.  
+**Cost:** Grows with scene size and compression.  
 **Mutating:** yes  
 **Returns image:** no  
 **Plane:** scene (runs after the jobs queued before it)
@@ -7058,7 +7060,7 @@ Also accepts the [job options](#job-options) to run as a background job.
 <a id="cmd-session.shutdown"></a>
 ### `session.shutdown`
 
-Gracefully stop the daemon, release VRAM, and delete this session's snapshots.
+Stop this session's daemon and its workers, freeing memory and VRAM and deleting its snapshots. Save first with session.save if you need the scene.
 
 **Description:** Answers first, then stops the socket server, cleans its RAM-backed snapshot files and its socket, and shuts Blender down. It is a control-plane command: it answers at once, does not wait for jobs, asks a running job to stop at its next safe point and cancels queued jobs. The response carries bye=true and the session id; the connection closes immediately afterwards. Unsaved changes are lost.
 
@@ -7066,7 +7068,7 @@ Gracefully stop the daemon, release VRAM, and delete this session's snapshots.
 
 **Side effects:** Terminates the daemon process and deletes its RAM-backed snapshots. IRREVERSIBLE for unsaved scene changes.
 
-**Cost:** ~50 ms to answer and begin shutdown; the process exits shortly after.  
+**Cost:** Answers at once; the process exits shortly after.  
 **Mutating:** yes  
 **Returns image:** no  
 **Plane:** control (answered while jobs run)
@@ -7098,7 +7100,7 @@ Also accepts the [job options](#job-options) to run as a background job.
 <a id="cmd-snapshot.branch"></a>
 ### `snapshot.branch`
 
-Create, switch, or delete a snapshot branch (or delete a single snapshot).
+Create, switch or delete a snapshot branch, or delete one snapshot. Use snapshot.save for linear checkpoints.
 
 **Description:** Manages named snapshot branches. action='create' creates the branch at from_snapshot (default: current snapshot), switches to it, and makes it current. action='switch' makes an existing branch current and restores its head snapshot when it differs from the live snapshot. action='delete' removes a branch reference, or, when snapshot is given, deletes that snapshot's file and repoints branch heads and its child snapshots at its parent. The default action is create for an unknown branch and switch for an existing one. The current branch and 'main' cannot be deleted.
 
@@ -7106,7 +7108,7 @@ Create, switch, or delete a snapshot branch (or delete a single snapshot).
 
 **Side effects:** create/switch may replace the live scene by restoring the target head and clear dirty. delete removes branch metadata or a snapshotted .blend file; snapshots only referenced by that branch become unreachable. The current branch and 'main' are protected from deletion.
 
-**Cost:** create/delete < 1 ms; switch restores a snapshot (~3-20 ms) only when the head differs from the live snapshot.  
+**Cost:** Cheap; switching restores a snapshot when the head differs.  
 **Mutating:** yes  
 **Returns image:** no  
 **Plane:** scene (runs after the jobs queued before it)
@@ -7176,7 +7178,7 @@ Also accepts the [job options](#job-options) to run as a background job.
 <a id="cmd-snapshot.diff"></a>
 ### `snapshot.diff`
 
-Diff the live scene against a snapshot's recorded scene digest.
+List what changed in the live scene since a snapshot: added, removed and modified objects with before and after values. Use it to verify an edit; snapshot.restore reverts.
 
 **Description:** Compares the live scene against the digest stored when the snapshot was saved, without loading any file. Returns added object names (live only), removed object names (snapshot only), per-object modified fields as {before, after}, and a count of unchanged objects. Compared fields include location, rotation, scale, parent, visibility, materials, modifier list, mesh vertex/polygon counts, custom properties, drivers (expressions/validity), fcurves/keyframe digests and material node/link changes.
 
@@ -7184,7 +7186,7 @@ Diff the live scene against a snapshot's recorded scene digest.
 
 **Side effects:** None; the live scene and snapshots are untouched. Bounding boxes and research-only data are not part of the digest.
 
-**Cost:** ~0.5-3 ms for a 122-object scene; grows with object, driver, fcurve and material counts.  
+**Cost:** Cheap; grows with objects, drivers, F-curves and materials.  
 **Mutating:** no  
 **Returns image:** no  
 **Plane:** scene (runs after the jobs queued before it)
@@ -7227,7 +7229,7 @@ Also accepts the [job options](#job-options) to run as a background job.
 <a id="cmd-snapshot.list"></a>
 ### `snapshot.list`
 
-List snapshots, branches, and the current branch/snapshot head.
+List snapshots, branches and the current branch and head. Use it to find names for snapshot.restore and snapshot.diff.
 
 **Description:** Returns the current branch and snapshot, the branch->head map, and every snapshot in creation order with path, parent, note, creation time, size, object count and sorted object names. Use it to understand the undo history before restoring, switching, diffing, or deleting.
 
@@ -7235,7 +7237,7 @@ List snapshots, branches, and the current branch/snapshot head.
 
 **Side effects:** None.
 
-**Cost:** < 1 ms (in-memory metadata only).  
+**Cost:** Cheap.  
 **Mutating:** no  
 **Returns image:** no  
 **Plane:** scene (runs after the jobs queued before it)
@@ -7275,7 +7277,7 @@ Also accepts the [job options](#job-options) to run as a background job.
 <a id="cmd-snapshot.restore"></a>
 ### `snapshot.restore`
 
-Restore the live scene from a snapshot, an undo alias, or N steps back.
+Restore the scene from a named snapshot, 'undo', or N steps back. Use snapshot.list to find names and session.open to load an unrelated file.
 
 **Description:** Opens the snapshot's .blend in the daemon and moves the current branch head to it (a branch reset, not a branch switch). Provide name for a specific snapshot, or name '-1'/'undo'/'previous' to move one step back, or steps=-1..-100 to walk N snapshots back along parents then creation order. With neither name nor steps, the current snapshot is reloaded (INVALID_STATE when there is none). Raises NOT_FOUND when the target (or a further undo step) does not exist.
 
@@ -7283,7 +7285,7 @@ Restore the live scene from a snapshot, an undo alias, or N steps back.
 
 **Side effects:** Replaces all in-memory scene data with the snapshot contents, moves the current branch head, clears the dirty flag. Unsaved changes made since the snapshot are lost. The snapshot files themselves are not modified.
 
-**Cost:** ~3-20 ms (opens the RAM-backed .blend); reported as restore_ms.  
+**Cost:** Reloads an in-memory .blend; grows with scene size.  
 **Mutating:** yes  
 **Returns image:** no  
 **Plane:** scene (runs after the jobs queued before it)
@@ -7335,15 +7337,15 @@ Also accepts the [job options](#job-options) to run as a background job.
 <a id="cmd-snapshot.save"></a>
 ### `snapshot.save`
 
-Save a RAM-backed snapshot of the scene for fast undo, diffing, and branching.
+Save an in-memory snapshot of the scene for undo, diff and branching. Use it before risky edits; session.save writes a durable .blend.
 
 **Description:** Writes a copy of the live scene to a .blend file in the session's RAM-backed snapshot directory (/dev/shm on Linux, the temp dir elsewhere) without changing the active filepath, then records a compact scene digest (objects, transforms, visibility, materials, modifiers, vertex counts, custom properties, drivers, fcurves, materials). The snapshot becomes the current branch's head and the current snapshot; the previous head becomes its parent, which is what snapshot.restore steps back through. If name is omitted an auto-generated name such as 'snap-0001' is used. Re-using an existing name overwrites that snapshot in place, keeping its parent.
 
-**When to use:** Use before any risky batch of edits, at the end of a good-looking stage, or whenever you want a cheap checkpoint to compare against or return to. Prefer this over session.save inside an exploratory session: it is RAM-backed, ~3-6 ms, and does not touch the working .blend. Use session.save for durable files and asset.export for interchange formats.
+**When to use:** Use before any risky batch of edits, at the end of a good-looking stage, or whenever you want a cheap checkpoint to compare against or return to. Prefer this over session.save inside an exploratory session: it is RAM-backed, fast, and does not touch the working .blend. Use session.save for durable files and asset.export for interchange formats.
 
 **Side effects:** Creates or overwrites a .blend file in the snapshot directory and updates the current branch head. Does not change the active scene or filepath. Consumes RAM roughly equal to the scene size. Re-using a name destroys the previous contents of that snapshot.
 
-**Cost:** ~3-6 ms for an 11 MB scene; grows with scene size. The first call also writes the scene digest.  
+**Cost:** Writes an in-memory .blend; grows with scene size.  
 **Mutating:** yes  
 **Returns image:** no  
 **Plane:** scene (runs after the jobs queued before it)
@@ -7393,7 +7395,7 @@ Also accepts the [job options](#job-options) to run as a background job.
 <a id="cmd-world.configure"></a>
 ### `world.configure`
 
-Configure the active scene world's background colour, strength, HDRI environment, rotation and AO.
+Set the world background colour and strength, an HDRI environment and its rotation, and ambient occlusion. Use light.configure for individual lights.
 
 **Description:** Configures the active scene world's Background shader and, optionally, an HDRI environment texture with rotation and strength. The world and its Background node are created when missing. hdri_rotation_degrees accepts either a single number (yaw around world Z) or an explicit [x, y, z] Euler rotation in degrees. hdri_strength overrides strength when supplied. An HDRI linked to the Background colour input takes precedence over the flat 'color' value. use_ambient_occlusion maps to EEVEE Next's fast GI setting: true enables fast GI in 'AMBIENT_OCCLUSION_ONLY' mode and false disables it. No rendering is performed by this command.
 
@@ -7401,7 +7403,7 @@ Configure the active scene world's background colour, strength, HDRI environment
 
 **Side effects:** Creates or mutates the world datablock's Background node and may load an HDRI image into memory/VRAM. Affects every render and EEVEE viewport preview. A previously linked HDRI stays linked unless a new one is supplied.
 
-**Cost:** ~0.1-0.5 ms for colour/strength; HDRI loading adds 5-200 ms and memory depending on image size.  
+**Cost:** Cheap; loading an HDRI grows with image size.  
 **Mutating:** yes  
 **Returns image:** no  
 **Plane:** scene (runs after the jobs queued before it)

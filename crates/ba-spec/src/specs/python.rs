@@ -122,7 +122,7 @@ fn timeout_schema(default_ms: u64) -> Value {
         "minimum": 1,
         "maximum": MAX_TIMEOUT_MS,
         "default": default_ms,
-        "description": "Wall-clock execution budget in milliseconds. Defaults to config.python_timeout_ms (300000); there is no 60 s cap, so long simulations or batch scripts may use minutes or hours. On expiry the script is interrupted, the call returns TIMEOUT with captured output, and the daemon stays alive."
+        "description": "Wall-clock budget in milliseconds; defaults to config.python_timeout_ms. On expiry the script is interrupted and the call returns TIMEOUT with the captured output; the daemon stays alive."
     })
 }
 
@@ -131,11 +131,11 @@ pub fn specs() -> Vec<CommandSpec> {
         CommandSpec {
             name: "python.exec".into(),
             category: "python".into(),
-            summary: "Execute a Python snippet inside Blender's embedded interpreter (trusted escape hatch).".into(),
+            summary: "Run a Python snippet in Blender's embedded interpreter and return its result plus a scene health block. Use a dedicated command when one exists; python.run_file runs a script file.".into(),
             description: "Runs agent-supplied Python in Blender's embedded CPython 3.13 with bpy, bmesh, mathutils and math available, plus the supplied params dict in scope. Captures stdout and stderr, serializes the script's 'result' variable when it sets one, and reports exec_ms. A wall-clock timeout_ms bounds runaway scripts with no 60 s cap; on timeout the call fails with TIMEOUT and the daemon survives. Python exceptions become BLENDER_ERROR including captured output and traceback. After a successful run the result carries a compact health block (result_schema.health): invalid drivers, dependency cycles, missing images, objects without materials, zero-scale objects, datablock counts and a diff against the previous run; pass health=false (or set config.python_health=false) to skip it. This exists so agents can reach Python-implemented Blender functionality, add-ons and operators that the curated commands do not cover; it is a trusted escape hatch: run only code you would run yourself, and use it only when no typed command fits. Everything else in this server remains pure Rust.".into(),
             when_to_use: "Last resort for functionality the curated commands and rna.*/ops.call cannot express. Prefer scene/object/material/nodegraph/rig/anim commands first, then rna.get/set, then ops.call, and only then python.exec. Use python.run_file for an existing script on disk.".into(),
             side_effects: "Arbitrary: the script can mutate any Blender data, write files, load add-ons or start long computations. The scene is marked dirty. On exception or timeout the daemon remains usable but partial mutations are not rolled back, so snapshot.save first when the change is risky.".into(),
-            cost_hint: "Process startup is 0 ms (in-process); cost is entirely the script's work. Simple probes are < 1 ms. The health block evaluates the depsgraph (a python run tags everything for re-evaluation, so this is the evaluation the next render or inspect would otherwise pay) and then gathers facts in a few ms; pass health=false for tight probe loops.".into(),
+            cost_hint: "The script's own work, plus one scene evaluation for the health block (health:false skips it).".into(),
             params_schema: json!({
                 "type": "object",
                 "properties": {
@@ -190,11 +190,11 @@ pub fn specs() -> Vec<CommandSpec> {
         CommandSpec {
             name: "python.run_file".into(),
             category: "python".into(),
-            summary: "Run a Python file inside Blender's embedded interpreter (trusted escape hatch).".into(),
+            summary: "Run a Python script file in Blender's embedded interpreter, with argv and params, and return its result plus a scene health block. Use python.exec for short inline snippets.".into(),
             description: "Executes an existing .py file with Blender's embedded CPython 3.13, resolving relative paths against the daemon's working directory. Inside the script, __file__ is the absolute script path and __name__ is '__main__'. sys.argv is exactly [absolute script path] + argv, like `python script.py a b`; it is not Blender's command line, so there is no '--' separator to look for (a script written for `blender -P script.py -- a b` that slices after '--' should read sys.argv[1:] here). The script's directory is inserted at sys.path[0], so sibling modules import; nothing else is added. sys.argv and sys.path (including entries the script added) are restored afterwards. Example: {\"path\": \"/work/tools/build.py\", \"argv\": [\"--size\", \"2\"]} runs with sys.argv == [\"/work/tools/build.py\", \"--size\", \"2\"] and sys.path[0] == \"/work/tools\", so `import helpers` loads /work/tools/helpers.py. Like a fresh `blender -P` process, modules the run newly imported from the script's directory or from fresh_module_paths (e.g. a kit lib/ dir the script appends to sys.path) are dropped from sys.modules afterwards (success, exception or timeout), so edits to them are picked up by the next call; stdlib, bpy, add-ons, site-packages and modules imported before the call are never evicted. Pass fresh_modules=false to keep them cached. The params dict is available as 'params' (argv also as 'argv'). Captures stdout/stderr, serializes a 'result' variable when the script sets one, and reports exec_ms. timeout_ms is a wall-clock budget with no 60 s cap; timeout returns TIMEOUT with captured output and keeps the daemon alive. Python exceptions become BLENDER_ERROR with output and traceback. After a successful run the result carries a compact health block (result_schema.health): invalid drivers, dependency cycles, missing images, objects without materials, zero-scale objects, datablock counts and a diff against the previous run; pass health=false (or set config.python_health=false) to skip it. Use this for reusable or long scripts that live on disk; use python.exec for short inline probes. This is trusted code execution and an escape hatch, not our implementation layer.".into(),
             when_to_use: "Use to run a reusable tool, an add-on-provided script or a long batch file without sending its source over the protocol. Prefer python.exec for one-off snippets and typed commands for anything they already cover.".into(),
             side_effects: "Arbitrary mutations through Blender's Python API, plus file/network access the script itself performs. The scene is marked dirty; partial mutations survive an exception or timeout.".into(),
-            cost_hint: "Cost is the script's work; file read plus interpreter entry is < 1 ms. The health block evaluates the depsgraph (a python run tags everything for re-evaluation, so this is the evaluation the next render or inspect would otherwise pay) and then gathers facts in a few ms; pass health=false for tight probe loops.".into(),
+            cost_hint: "The script's own work, plus one scene evaluation for the health block (health:false skips it).".into(),
             params_schema: json!({
                 "type": "object",
                 "properties": {

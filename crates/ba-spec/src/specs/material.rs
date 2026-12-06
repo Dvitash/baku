@@ -62,7 +62,7 @@ pub fn specs() -> Vec<CommandSpec> {
         CommandSpec {
             name: "material.create".into(),
             category: "material".into(),
-            summary: "Create or update an idempotent Principled BSDF material from shader shorthand.".into(),
+            summary: "Create or update a Principled BSDF material from shorthand values (colour, roughness, metallic, emission, bump, ...), optionally assigning it. Use nodegraph.apply for custom shader graphs.".into(),
             description: (
                 "Creates a material, or updates the existing material with the same name, by driving a \
                  Principled BSDF node directly in its node tree. Only explicitly supplied parameters change \
@@ -84,7 +84,7 @@ pub fn specs() -> Vec<CommandSpec> {
                  slot 0 of the listed objects. Existing links to the material see the new shading immediately \
                  on the next depsgraph/render evaluation."
             ).into(),
-            cost_hint: "~0.2 ms for a Principled-only material; < 1 ms including the procedural bump chain; assign_to is O(objects).".into(),
+            cost_hint: "Cheap.".into(),
             params_schema: json!({
                 "type": "object",
                 "properties": {
@@ -170,7 +170,7 @@ pub fn specs() -> Vec<CommandSpec> {
         CommandSpec {
             name: "material.assign".into(),
             category: "material".into(),
-            summary: "Assign a material to an object's material slot, optionally on specific faces only.".into(),
+            summary: "Assign an existing material to an object's slot, optionally to specific faces only. Use material.create with assign_to when creating the material in the same step.".into(),
             description: (
                 "Assigns an existing material datablock to an object's material slot. Slots are created or \
                  appended as needed when slot_index is beyond the current slot count. When face_indices is \
@@ -189,7 +189,7 @@ pub fn specs() -> Vec<CommandSpec> {
                  slots. Does not create the material or modify the shader. Repeated calls with the same \
                  arguments are idempotent."
             ).into(),
-            cost_hint: "< 0.1 ms; face assignment is O(number of supplied face indices).".into(),
+            cost_hint: "Cheap; grows with the number of faces given.".into(),
             params_schema: json!({
                 "type": "object",
                 "properties": {
@@ -241,7 +241,7 @@ pub fn specs() -> Vec<CommandSpec> {
         CommandSpec {
             name: "material.list".into(),
             category: "material".into(),
-            summary: "List every material with user counts, node counts and the slots that reference it.".into(),
+            summary: "List all materials with user counts, node counts and the object slots that use them. Use nodegraph.inspect to read one material's nodes.".into(),
             description: (
                 "Returns every material datablock in the current file with its real user count, node count \
                  (0 when the material has no node tree) and the object/slot pairs that reference it. \
@@ -253,7 +253,7 @@ pub fn specs() -> Vec<CommandSpec> {
                  scene.inspect for object-level detail."
             ).into(),
             side_effects: "None; pure read of the current file state.".into(),
-            cost_hint: "~0.2-1 ms; O(materials + total material slots).".into(),
+            cost_hint: "Cheap; grows with materials and slots.".into(),
             params_schema: json!({
                 "type": "object",
                 "properties": {},

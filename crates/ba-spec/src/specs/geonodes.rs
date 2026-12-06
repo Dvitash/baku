@@ -200,7 +200,7 @@ pub fn specs() -> Vec<CommandSpec> {
         CommandSpec {
             name: "geonodes.apply".into(),
             category: "geonodes".into(),
-            summary: "Create or update a Geometry Nodes modifier and its node tree.".into(),
+            summary: "Create or update a Geometry Nodes modifier, its node tree and its exposed input values. Use nodegraph.apply for raw node-tree edits and modifier.add for built-in modifiers.".into(),
             description: (
                 "Builds a GeometryNodeTree declaratively and attaches it to an object through a NODES \
                  modifier. Interface sockets are created with the group interface API; nodes and links use \
@@ -221,7 +221,7 @@ pub fn specs() -> Vec<CommandSpec> {
                  replace mode discards the supplied tree's existing nodes and links. Changing interface \
                  sockets invalidates modifier inputs that referenced removed sockets."
             ).into(),
-            cost_hint: "~0.5-5 ms to build the graph; the next depsgraph evaluation can be much heavier for scatter/simulation nodes.".into(),
+            cost_hint: "Cheap to build; the next evaluation can be heavy for scatter or simulation graphs.".into(),
             params_schema: json!({
                 "type": "object",
                 "properties": {
@@ -324,7 +324,7 @@ pub fn specs() -> Vec<CommandSpec> {
         CommandSpec {
             name: "geonodes.inspect".into(),
             category: "geonodes".into(),
-            summary: "Inspect a Geometry Nodes modifier, its interface, nodes, links and evaluated geometry.".into(),
+            summary: "Read a Geometry Nodes modifier: interface inputs with current values, nodes, links and optionally evaluated geometry stats. Use nodegraph.inspect for the raw tree.".into(),
             description: (
                 "Returns the NODES modifier name and node group, every group interface socket with its Blender \
                  identifier plus the current modifier value, the full node list (type, props, socket defaults \
@@ -338,7 +338,7 @@ pub fn specs() -> Vec<CommandSpec> {
                  scene.object_inspect for the object's transform and data."
             ).into(),
             side_effects: "None; read-only (evaluate=true triggers a depsgraph evaluation but no mutation).".into(),
-            cost_hint: "~0.2-1 ms with evaluate=false; ~0.5-5 ms with evaluate=true on moderate meshes, more for heavy graphs.".into(),
+            cost_hint: "Cheap; evaluate:true adds one evaluation of the graph.".into(),
             params_schema: json!({
                 "type": "object",
                 "properties": {

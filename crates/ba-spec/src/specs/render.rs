@@ -154,7 +154,7 @@ fn preview_mode_schema() -> Value {
         "type": "string",
         "enum": ["workbench", "eevee_fast", "eevee_full"],
         "default": "eevee_fast",
-        "description": "Render strategy. workbench = Blender Workbench solid/studio shading (~20 ms at 320x180; this and the timings below were measured on one 122-object example scene); no materials, lights, shadows or raytracing, and samples are ignored. Best for silhouette, framing and layout checks. eevee_fast = EEVEE with scene simplify on and simplify_subdiv=0 (~280 ms, 3.6x faster than full); materials and lighting intact; does not toggle shadows/raytracing, so no shader recompile. The default for agent observe-act loops. eevee_full = production fidelity with simplify disabled and full subdivision (~1 s+); use for final look checks."
+        "description": "Render strategy, fastest first. workbench: solid shading, no materials, lights or shadows, samples ignored; for framing and layout. eevee_fast (default): EEVEE with simplify on and simplify_subdiv=0, materials and lighting intact, no shader recompile. eevee_full: production fidelity, simplify off."
     })
 }
 
@@ -162,7 +162,7 @@ fn inline_thumbnail_schema() -> Value {
     json!({
         "type": "boolean",
         "default": false,
-        "description": "Embed a base64 PNG thumbnail of the result (longest side capped by config.inline_thumbnail_max_dim, default 320) in thumbnail_base64 so MCP clients can show it inline without reading the file. Costs roughly 1-5 ms and a few KB per call."
+        "description": "Embed a base64 PNG thumbnail (longest side config.inline_thumbnail_max_dim) in thumbnail_base64 so MCP clients can show it inline without reading the file."
     })
 }
 
@@ -171,11 +171,11 @@ pub fn specs() -> Vec<CommandSpec> {
         CommandSpec {
             name: "render.configure".into(),
             category: "render".into(),
-            summary: "Configure render engine, resolution, samples, frame range, color management and output format.".into(),
+            summary: "Set the scene's persistent render settings: engine, resolution, samples, frame range, colour management and output format. Use the overrides on render.frame or render.preview for a single render.".into(),
             description: "Updates the active scene's render settings in place; only supplied parameters change, so incremental calls are safe. engine selects BLENDER_EEVEE, BLENDER_WORKBENCH or CYCLES, and cycles_device selects the Cycles compute backend (AUTO, CPU, CUDA, OPTIX, HIP, METAL or ONEAPI) through the in-process C ABI. Switching the engine to CYCLES without cycles_device applies the configured default device (config cycles_device); later calls that do not pass cycles_device keep the current device. The compute backend is a Blender preference, not scene data: a .blend does not store it (it keeps only scene.cycles.device CPU/GPU), so this daemon chooses it. render.configure cycles_device sets it, and switching the engine to CYCLES through render.configure applies the config cycles_device default (AUTO). In a GPU session a Cycles render with no device chosen yet (e.g. a .blend that opened already on Cycles) applies that default first, so it never silently renders on the CPU; a device chosen earlier, CPU included, is kept. GPU denoising (denoising_use_gpu) runs on the chosen device. In a GPU-free session (gpu = false, the default) Cycles always runs on the CPU (AUTO resolves to CPU) and a GPU backend request fails with INVALID_STATE. samples sets both EEVEE taa_render_samples and Cycles samples so switching engines keeps the same budget. width/height are pixels and percentage is applied on top. Color management follows Blender 5.x AgX defaults: view_transform, look, exposure (stops) and gamma. The full resulting configuration is returned. Use render.preview to temporarily override quality without changing these settings.".into(),
             when_to_use: "Use to establish persistent scene render defaults before stills or sequences. Use render.preview for throwaway fast look-dev renders, and render.frame for a single still with per-call overrides.".into(),
             side_effects: "Mutates persistent scene.render and scene.view_settings/display_settings values and switches the active engine/device. Marks the scene dirty. Switching EEVEE shadow/raytracing settings may trigger a shader recompile; this command only changes what was explicitly requested.".into(),
-            cost_hint: "< 1 ms for EEVEE settings; switching Cycles devices may take tens of ms".into(),
+            cost_hint: "Cheap; switching the Cycles device can take longer.".into(),
             params_schema: json!({
                 "type": "object",
                 "properties": {
@@ -187,7 +187,7 @@ pub fn specs() -> Vec<CommandSpec> {
                     "cycles_device": {
                         "type": "string",
                         "enum": ["AUTO", "CPU", "CUDA", "OPTIX", "HIP", "METAL", "ONEAPI"],
-                        "description": "Cycles compute backend; applied via ba_cycles_set_device. Requires engine=CYCLES to affect rendering. AUTO tries OPTIX, CUDA, HIP, METAL, ONEAPI, then CPU, and the result reports the backend chosen. GPU backends need a GPU session (gpu = true); a GPU-free session answers INVALID_STATE (AUTO resolves to CPU there)."
+                        "description": "Cycles compute backend (affects engine=CYCLES only). AUTO tries OPTIX, CUDA, HIP, METAL, ONEAPI, then CPU; the result reports the chosen backend. GPU backends need a GPU session; a GPU-free session answers INVALID_STATE (AUTO resolves to CPU there)."
                     },
                     "width": {"type": "integer", "minimum": 4, "maximum": 65536, "description": "Render width in pixels."},
                     "height": {"type": "integer", "minimum": 4, "maximum": 65536, "description": "Render height in pixels."},
@@ -282,11 +282,11 @@ pub fn specs() -> Vec<CommandSpec> {
         CommandSpec {
             name: "render.preview".into(),
             category: "render".into(),
-            summary: "Render a fast preview still using workbench, eevee_fast or eevee_full, with pixel stats and optional inline thumbnail.".into(),
-            description: "Temporarily overrides the scene at the requested small resolution (default 320x180) and sample count (default 4), renders the requested frame (default: scene.frame_current) to a PNG through the warm in-process session, then restores every original render setting. preview_mode picks the cost/fidelity point: workbench (~20 ms, solid shading, no materials/lights, ignores samples), eevee_fast (~280 ms, EEVEE with simplify on and subdivision disabled; materials and lighting intact; never toggles shadows/raytracing so no shader recompile), or eevee_full (production fidelity, ~1 s+, simplify disabled). Returns the path, actual pixel size, render time, luminance statistics (check is_blank), and an optional base64 PNG thumbnail for inline MCP display. This is the primary observe-act-loop command: render, inspect stats, adjust, render again in the same warm session.".into(),
+            summary: "Render a small, fast still (workbench, eevee_fast or eevee_full) with pixel stats and an optional inline thumbnail. Use it for framing and look checks; render.frame for final quality.".into(),
+            description: "Temporarily overrides the scene at the requested small resolution (default 320x180) and sample count (default 4), renders the requested frame (default: scene.frame_current) to a PNG through the warm in-process session, then restores every original render setting. preview_mode picks the cost/fidelity point: workbench (fastest; solid shading, no materials/lights, ignores samples), eevee_fast (EEVEE with simplify on and subdivision disabled; materials and lighting intact; never toggles shadows/raytracing so no shader recompile), or eevee_full (production fidelity, simplify disabled). Returns the path, actual pixel size, render time, luminance statistics (check is_blank), and an optional base64 PNG thumbnail for inline MCP display. This is the primary observe-act-loop command: render, inspect stats, adjust, render again in the same warm session.".into(),
             when_to_use: "Use for fast look-dev and framing checks during iteration. Use render.frame for one final-quality still with persistent scene settings; use render.contact_sheet for several frames of motion; use render.sequence for full animation output.".into(),
             side_effects: "Temporarily mutates render engine, resolution, samples, simplify and possibly film/format settings, then restores them and the previous frame in a finally block. Writes one PNG to disk (default: the session's RAM-backed scratch directory). Does not change persistent scene settings.".into(),
-            cost_hint: "workbench ~20 ms, eevee_fast ~280 ms, eevee_full ~1 s+ at 320x180 on one 122-object example scene (RTX 5090); inline thumbnail adds ~1-5 ms".into(),
+            cost_hint: "Cheapest render; workbench is fastest, eevee_full slowest.".into(),
             params_schema: json!({
                 "type": "object",
                 "properties": {
@@ -325,7 +325,7 @@ pub fn specs() -> Vec<CommandSpec> {
                 },
                 CommandExample {
                     params: json!({"preview_mode": "workbench", "frame": 1, "width": 320, "height": 180}),
-                    note: "~20 ms Workbench layout check".into()
+                    note: "Workbench layout check".into()
                 },
                 CommandExample {
                     params: json!({"frame": 12, "width": 160, "height": 90, "samples": 2, "out": "/tmp/preview.png", "inline_thumbnail": true}),
@@ -339,11 +339,11 @@ pub fn specs() -> Vec<CommandSpec> {
         CommandSpec {
             name: "render.frame".into(),
             category: "render".into(),
-            summary: "Render one frame with the scene's render settings, or per-call overrides.".into(),
+            summary: "Render one frame with the scene's render settings, or per-call overrides, to a file. Use render.preview for cheap checks while iterating.".into(),
             description: "Renders a single still using the current scene configuration, or with optional per-call overrides (width, height, percentage, samples, engine, file_format, film_transparent) that apply only to this render and are restored afterwards, as is the previous current frame. Unlike render.preview it does not force a small size, a preview mode or scene simplify, so this is the final-quality still path. Returns the image path, actual dimensions, bytes, render time, luminance stats, and an optional base64 thumbnail.".into(),
             when_to_use: "Use for final-quality stills and hero frames. Use render.preview for cheap iteration, render.contact_sheet for several frames of motion, and render.sequence for animation output.".into(),
             side_effects: "Temporarily applies per-call overrides and the requested frame, then restores them. Writes one image file to disk. Does not change persistent scene settings.".into(),
-            cost_hint: "full-subdiv EEVEE ~1 s at 320x180 on one 122-object example scene (RTX 5090); scales with resolution and samples".into(),
+            cost_hint: "Full render: grows with resolution, samples and scene complexity.".into(),
             params_schema: json!({
                 "type": "object",
                 "properties": {
@@ -399,11 +399,11 @@ pub fn specs() -> Vec<CommandSpec> {
         CommandSpec {
             name: "render.contact_sheet".into(),
             category: "render".into(),
-            summary: "Render a grid contact sheet of sampled frames with pixel-font frame or custom labels.".into(),
+            summary: "Render sampled frames, or one tile per shot with shots:true, into one labelled grid image. Use it to review motion or shots at a glance; render.sequence writes every frame.".into(),
             description: "Renders a list of frames (or an evenly sampled count across the scene frame range) as tiles, composites them into a cols x rows grid with dark borders, stamps a crisp 5x7 bitmap label on every tile (the frame number F001, F012, ... or a custom label from 'labels' / timeline marker names, drawn on a full-width dark strip and shrunk/clipped to the tile width), optionally adds a 'title' header strip, writes one PNG, and restores the scene render settings and current frame afterwards. Tiles are rendered with as few ba_render_anim calls as possible: each contiguous/stepped frame run builds the render dependency graph once instead of once per tile, and tiling plus labels are composed in pure Rust. preview_mode chooses how tiles render: scene (the default) uses the scene's own engine, samples, Simplify, colour management and compositor (when the scene enables compositing), exactly as render.frame renders the same frame at tile_width x tile_height, so Cycles scenes and looks built in shaders or the compositor show as they will render; workbench, eevee_fast and eevee_full are the fast preview strategies of render.preview. Use this instead of many render.preview calls when you need to see motion. For variant comparison grids put one variant per frame (camera switched by camera-bound timeline markers, properties keyed CONSTANT): every tile renders from the camera its frame's marker selects, and labels_from_markers names the tiles after those markers. shots=true makes one tile per shot instead (the shots of marker.shots: the middle frame, or per_shot frames at the centres of equal parts of the shot), labelled \"shot / camera\", rendered in eevee_fast unless preview_mode says otherwise, and cached per session: a later call re-renders only tiles whose inputs changed and reports which were reused. A tile's cache key is a digest of everything the saved scene holds (all datablocks byte for byte, so animation, drivers, materials, node values, world, render and colour settings, modifiers and packed data all count; the active camera, the markers and the current frame are left out because the key carries the tile's camera and frame), the size and modification time of external files (images, libraries, volumes, cache files, fonts, movie clips), the tile's camera and frame, and the render options (engine/preview_mode, samples, simplify, tile size, Cycles device). A shot camera that nothing else references (no children, constraint, driver, modifier or node pointing at it, not inside an instanced collection) is digested on its own together with camera data and actions only it uses, so editing it re-renders only its shots. Scenes with physics or particle point caches, geometry-node simulation or bake nodes or bakes, or sequencer strips are never cached (their frames depend on history or files the digest cannot see), nor are tiles when cache=false. Not covered: Python state outside the scene (frame-change handlers, add-on globals, scripted drivers reading external data). The cache holds up to 256 MiB of tiles per daemon, least recently used first out, and ends with the daemon.".into(),
             when_to_use: "Use to review animation timing, multiple angles, or a labelled grid of per-frame variants in one image. Use render.preview for a single still, render.frame for final stills, and render.sequence when you need every frame on disk or a video.".into(),
             side_effects: "Temporarily overrides resolution (and, in the preview modes, samples, engine and simplify), renders a contiguous stepped range through ba_render_anim (writing temporary per-frame tiles), and restores settings and the current frame. Writes the final contact-sheet PNG plus temporary tile files. Does not change persistent scene settings.".into(),
-            cost_hint: "6 tiles at 320x180: ~2.2 s eevee_full, ~1.6 s eevee_fast, ~0.2 s workbench on one 122-object example scene (RTX 5090); tiling itself <25 ms".into(),
+            cost_hint: "One preview render per tile; grows with tile count, size and preview_mode.".into(),
             params_schema: json!({
                 "type": "object",
                 "properties": {
@@ -442,9 +442,9 @@ pub fn specs() -> Vec<CommandSpec> {
                         "items": {"type": "string", "maxLength": 200},
                         "minItems": 1,
                         "maxItems": 512,
-                        "description": "One label per rendered frame, same length and order as 'frames' (or the frames sampled by 'count'); a length mismatch is a VALIDATION_ERROR. Drawn instead of the frame number on a dark strip across the tile top (or above it, see label_position); an empty string keeps the frame number. 5x7 font covers A-Z, a-z, 0-9 and common punctuation (e.g. \"35mm f/2.8 h=0.9m 30°\")."
+                        "description": "One label per rendered frame, in the order of 'frames' (or the frames sampled by 'count'), drawn instead of the frame number; an empty string keeps the number. A length mismatch is a VALIDATION_ERROR. The pixel font covers A-Z, a-z, 0-9 and common punctuation."
                     },
-                    "label_position": {"type": "string", "enum": ["over", "above", "none"], "default": "over", "description": "Where tile labels go: \"over\" draws them on a dark strip/plate over the top of each tile (covers ~11 x label_scale px of the render), \"above\" draws them in a band above each tile so the render stays fully visible (sheet height grows by 11 x label_scale px per row), \"none\" draws no tile labels ('labels' in the result is still reported)."},
+                    "label_position": {"type": "string", "enum": ["over", "above", "none"], "default": "over", "description": "Where tile labels go: \"over\" on a dark strip over the top of each tile, \"above\" in a band above each tile so the render stays fully visible, \"none\" not drawn ('labels' is still reported)."},
                     "labels_from_markers": {"type": "boolean", "default": false, "description": "When true and 'labels' is not given, label each tile with the name of the timeline marker at or before its frame (frame number before the first marker or for unnamed markers)."},
                     "title": {"type": "string", "maxLength": 200, "description": "Optional title drawn centred in a dark header strip across the top of the sheet (adds 11 x label_scale pixels of height)."},
                     "warmup": {"type": "boolean", "default": false, "description": "Render the first frame once as a throwaway before the tiles, so shader compilation on a cold daemon is reported in warmup_render_ms instead of inflating frame_times_ms / frame_ms."},
@@ -550,17 +550,18 @@ pub fn specs() -> Vec<CommandSpec> {
         CommandSpec {
             name: "render.sequence".into(),
             category: "render".into(),
-            summary: "Render a frame range to frame_####.png files, optionally chunked across warm workers and encoded to MP4.".into(),
+            summary: "Render a frame range to numbered PNG files, optionally split across warm workers and encoded to MP4. Use render.contact_sheet for a quick motion review.".into(),
             description: "Renders frame_start..frame_end (with step) into out_dir as frame_####.png. Work is split into contiguous chunks; each chunk is rendered by ONE ba_render_anim call so the render dependency graph and shaders are reused across frames, and per-chunk timings are reported. workers=1 renders in this session daemon. workers>1 (default: the pool size from pool.scale, 1 without a pool) splits the frames into that many contiguous slices across this session's warm worker daemons: the pool grows to that size if needed (clamped by max_workers and, in GPU sessions, the VRAM guard; see pool_warnings), each worker opens a copy of the session's current state and renders its slice with the same parameters, and the frames are identical to a workers=1 render (same scene, same seeds). Progress is the sum of the workers' frames; job.cancel cancels every worker's slice. frame_stats are computed here over the merged sequence in frame order; fewer than two available workers falls back to rendering here, with a warning. Every expected frame file is verified to exist. Optional encode_mp4 assembles the frames with ffmpeg (H.264, yuv420p, scene fps unless fps is given). Render overrides are restored afterwards; the persistent scene settings are untouched. Returns the output directory, frame file list, chunk timings and optional video path.".into(),
             when_to_use: "Use for full animation output to disk or a review MP4. Use render.contact_sheet for quick motion review, render.frame for one final still, and render.preview for look-dev. Prefer workers>1 only when the scene has multiple parallel-safe chunks and the pool is warm.".into(),
             side_effects: "Writes one PNG per rendered frame into out_dir (and may overwrite existing frame_####.png files) and optionally an MP4. Temporarily overrides resolution/samples/engine and restores them. With workers>1, may start pool workers (see pool.scale) and saves a temporary copy of the scene for them (removed afterwards). Runs ffmpeg when encode_mp4 is set.".into(),
-            cost_hint: "~370 ms/frame for 320x180 eevee_fast via one ba_render_anim (2.9x faster than per-frame calls); ~560 ms/frame at 1080p/12 spp; Workbench several ms/frame".into(),
+            cost_hint: "One full render per frame; consider background:true and job.wait.".into(),
             params_schema: json!({
                 "type": "object",
                 "properties": {
                     "frame_start": {"type": "integer", "description": "First frame (defaults to scene.frame_start)."},
                     "frame_end": {"type": "integer", "description": "Last frame (defaults to scene.frame_end)."},
                     "step": {"type": "integer", "minimum": 1, "maximum": 1048574, "description": "Frame step (default 1)."},
+                    "frame_step": {"type": "integer", "minimum": 1, "maximum": 1048574, "description": "Alias of step (the name render.configure and camera.project use); step wins when both are given."},
                     "out_dir": {
                         "type": "string",
                         "minLength": 1,

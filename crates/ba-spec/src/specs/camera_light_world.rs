@@ -42,7 +42,7 @@ pub fn specs() -> Vec<CommandSpec> {
         CommandSpec {
             name: "camera.configure".into(),
             category: "camera".into(),
-            summary: "Create or update a camera object and its lens, clipping, shift and depth-of-field settings.".into(),
+            summary: "Create or update a camera: lens, sensor, clipping, shift, depth of field, placement and aim. Use camera.fit to compute a framing for given objects and object.transform for plain moves.".into(),
             description: (
                 "Creates a camera object, or updates an existing one, with optional look-at aiming. Supports \
                  perspective and orthographic cameras, focal length, sensor width, clip range, lens shift and \
@@ -63,7 +63,7 @@ pub fn specs() -> Vec<CommandSpec> {
                  active camera (which changes what render.* renders). Setting focus_object creates a \
                  dependency that changes focus if that object moves."
             ).into(),
-            cost_hint: "~0.1-0.5 ms; value-independent and allocation-light.".into(),
+            cost_hint: "Cheap.".into(),
             params_schema: json!({
                 "type": "object",
                 "properties": {
@@ -161,7 +161,7 @@ pub fn specs() -> Vec<CommandSpec> {
         CommandSpec {
             name: "light.configure".into(),
             category: "light".into(),
-            summary: "Create or update a light object with type-specific shape, size, energy and spot/sun settings.".into(),
+            summary: "Create or update a light: type, energy, colour, size and shape, spot and sun settings, placement and aim. Use world.configure for environment lighting.".into(),
             description: (
                 "Creates a point, sun, spot or area light, or updates an existing one, with optional look-at \
                  aiming. Type-specific parameters are validated against the final light type: size/size_y/\
@@ -181,7 +181,7 @@ pub fn specs() -> Vec<CommandSpec> {
                 "Creates or mutates the light object and its light datablock, changing illumination, shadows \
                  and render cost. Does not change the world background or material emission."
             ).into(),
-            cost_hint: "~0.1-0.5 ms; additional lights increase render-time shadow and sampling cost.".into(),
+            cost_hint: "Cheap; more lights cost render time.".into(),
             params_schema: json!({
                 "type": "object",
                 "properties": {
@@ -275,7 +275,7 @@ pub fn specs() -> Vec<CommandSpec> {
         CommandSpec {
             name: "world.configure".into(),
             category: "world".into(),
-            summary: "Configure the active scene world's background colour, strength, HDRI environment, rotation and AO.".into(),
+            summary: "Set the world background colour and strength, an HDRI environment and its rotation, and ambient occlusion. Use light.configure for individual lights.".into(),
             description: (
                 "Configures the active scene world's Background shader and, optionally, an HDRI environment \
                  texture with rotation and strength. The world and its Background node are created when \
@@ -296,7 +296,7 @@ pub fn specs() -> Vec<CommandSpec> {
                  memory/VRAM. Affects every render and EEVEE viewport preview. A previously linked HDRI stays \
                  linked unless a new one is supplied."
             ).into(),
-            cost_hint: "~0.1-0.5 ms for colour/strength; HDRI loading adds 5-200 ms and memory depending on image size.".into(),
+            cost_hint: "Cheap; loading an HDRI grows with image size.".into(),
             params_schema: json!({
                 "type": "object",
                 "properties": {

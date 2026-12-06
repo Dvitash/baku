@@ -287,7 +287,7 @@ pub fn specs() -> Vec<CommandSpec> {
         CommandSpec {
             name: "object.create".into(),
             category: "object".into(),
-            summary: "Create a primitive, empty, camera, light, curve, text or explicit mesh object.".into(),
+            summary: "Create a primitive mesh, empty, camera, light, curve, text or explicit-mesh object. Use object.duplicate to copy an existing object and mesh.from_data for custom topology.".into(),
             description: (
                 "Creates one new object and links it into the scene (or the named collection). Mesh \
                  primitives (cube, ico_sphere, uv_sphere, cylinder, cone, torus, plane, grid, monkey) \
@@ -308,7 +308,7 @@ pub fn specs() -> Vec<CommandSpec> {
                  With 'collection', creates that collection under the scene collection when missing. \
                  Does not select, activate or frame the new object. Snapshot first if you may need to roll back."
             ).into(),
-            cost_hint: "0.05 ms for empties/cameras/lights; 0.2-3 ms for mesh primitives (cost grows with segments/subdivisions); explicit meshes scale with vertex count.".into(),
+            cost_hint: "Cheap; mesh primitives grow with their resolution.".into(),
             params_schema: json!({
                 "type": "object",
                 "properties": {
@@ -398,7 +398,7 @@ pub fn specs() -> Vec<CommandSpec> {
         CommandSpec {
             name: "object.transform".into(),
             category: "object".into(),
-            summary: "Set, offset, look at or bake an object's location, rotation and scale.".into(),
+            summary: "Set or offset an object's location, rotation and scale, aim it with look_at, or apply its transform to the mesh. Use object.set for other object properties.".into(),
             description: (
                 "Updates an object's local transform in place. Values are absolute by default; with \
                  delta=true location and rotation are added and scale is multiplied. rotation_degrees is \
@@ -420,7 +420,7 @@ pub fn specs() -> Vec<CommandSpec> {
                  drivers that read it. apply_transform rewrites mesh vertex positions, can unshare mesh \
                  data, and permanently removes the transform from the object."
             ).into(),
-            cost_hint: "< 0.2 ms normally; apply_transform is O(vertices) on the mesh (a few ms for 100k vertices).".into(),
+            cost_hint: "Cheap; apply_transform grows with vertices.".into(),
             params_schema: json!({
                 "type": "object",
                 "properties": {
@@ -500,7 +500,7 @@ pub fn specs() -> Vec<CommandSpec> {
         CommandSpec {
             name: "object.set".into(),
             category: "object".into(),
-            summary: "Rename, reparent, relocate between collections, hide, shade and set custom properties.".into(),
+            summary: "Rename, reparent, move between collections, hide, smooth-shade or set custom properties on an object. Use object.transform for location, rotation and scale.".into(),
             description: (
                 "Non-transform object edits applied in one atomic call: rename to a unique new_name, \
                  parent/unparent (preserving the world transform by default via the parent-inverse), move \
@@ -521,7 +521,7 @@ pub fn specs() -> Vec<CommandSpec> {
                  and render inclusion. Setting custom properties can alter driver-driven animation and thus \
                  evaluated geometry on the next depsgraph update."
             ).into(),
-            cost_hint: "< 0.5 ms for renames/parenting/flags; custom properties cost O(properties) plus a datablock reallocation.".into(),
+            cost_hint: "Cheap.".into(),
             params_schema: json!({
                 "type": "object",
                 "properties": {
@@ -580,7 +580,7 @@ pub fn specs() -> Vec<CommandSpec> {
         CommandSpec {
             name: "object.delete".into(),
             category: "object".into(),
-            summary: "Delete one or more objects, optionally purging orphaned datablocks.".into(),
+            summary: "Delete objects by name, optionally purging orphaned data. Run snapshot.save first if you may want them back.".into(),
             description: (
                 "Removes objects by name, via a single 'name' or a 'names' list. Every name is validated \
                  before anything is deleted: one missing name raises NOT_FOUND and leaves the scene \
@@ -597,7 +597,7 @@ pub fn specs() -> Vec<CommandSpec> {
                 "Unlinks and frees the objects. purge_orphans is file-wide: it can also free orphans created \
                  by earlier commands, not only by this deletion, so use it deliberately."
             ).into(),
-            cost_hint: "< 1 ms per object deletion; purge_orphans adds a full datablock sweep (~1-5 ms on a large file).".into(),
+            cost_hint: "Cheap; purge_orphans sweeps all datablocks.".into(),
             params_schema: json!({
                 "type": "object",
                 "properties": {
@@ -607,6 +607,12 @@ pub fn specs() -> Vec<CommandSpec> {
                         "items": {"type": "string", "minLength": 1},
                         "minItems": 1,
                         "description": "List of object names to delete (alternative to 'name')."
+                    },
+                    "objects": {
+                        "type": "array",
+                        "items": {"type": "string", "minLength": 1},
+                        "minItems": 1,
+                        "description": "Alias of names (the name other commands use for object lists)."
                     },
                     "purge_orphans": {
                         "type": "boolean",
@@ -641,7 +647,7 @@ pub fn specs() -> Vec<CommandSpec> {
         CommandSpec {
             name: "object.duplicate".into(),
             category: "object".into(),
-            summary: "Duplicate an object as an independent deep copy or a linked duplicate.".into(),
+            summary: "Duplicate an object as a deep copy or as a linked duplicate that shares its data. Use object.create for a fresh object.".into(),
             description: (
                 "Copies an object together with its modifiers, constraints, custom properties and animation \
                  data into the same collection(s). linked=false (default) deep-copies the object data-block \
@@ -658,7 +664,7 @@ pub fn specs() -> Vec<CommandSpec> {
                 "Adds a new object. Deep copies duplicate mesh data on the next evaluation (memory grows with \
                  geometry); linked copies share data, so later mesh edits affect every linked object."
             ).into(),
-            cost_hint: "~0.1 ms per object plus O(vertices) when deep-copying mesh data.".into(),
+            cost_hint: "Cheap; deep copies grow with mesh size.".into(),
             params_schema: json!({
                 "type": "object",
                 "properties": {
@@ -709,7 +715,7 @@ pub fn specs() -> Vec<CommandSpec> {
         CommandSpec {
             name: "object.join".into(),
             category: "object".into(),
-            summary: "Merge mesh objects into a target mesh, remapping materials and UVs.".into(),
+            summary: "Merge mesh objects into a target mesh, remapping materials and UVs. Use object.duplicate to copy instead.".into(),
             description: (
                 "Merges one or more mesh objects into 'target' in the target's local space, implemented \
                  with bmesh rather than operators so it is headless-safe. Each source's geometry is \
@@ -730,7 +736,7 @@ pub fn specs() -> Vec<CommandSpec> {
                  object data is replaced in place, so existing references to the target remain valid while \
                  source objects disappear."
             ).into(),
-            cost_hint: "~0.5 ms plus O(total vertices + faces) merge cost; hundreds of thousands of vertices can take tens of ms.".into(),
+            cost_hint: "Grows with total vertices and faces.".into(),
             params_schema: json!({
                 "type": "object",
                 "properties": {

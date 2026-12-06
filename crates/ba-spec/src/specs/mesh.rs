@@ -37,11 +37,9 @@ fn selection() -> Value {
             }
         ],
         "description": (
-            "Geometry the operation affects. Use \"all\" (the default) for every element, or an object \
-             with vertex/edge/face index lists such as {\"faces\": [0, 1]} or {\"verts\": [0, 2, 3]}. \
-             Indices refer to the current bmesh element order, which earlier operations in the same \
-             pipeline may have changed. A list of another kind is adapted (for example faces -> their \
-             vertices)."
+            "Elements to affect: \"all\" (default) or index lists such as {\"faces\": [0, 1]} or \
+             {\"verts\": [0, 2, 3]}, in the current bmesh order (earlier operations may change it). \
+             A list of another kind is adapted (faces -> their vertices)."
         )
     })
 }
@@ -236,7 +234,7 @@ pub fn specs() -> Vec<CommandSpec> {
         CommandSpec {
             name: "mesh.bmesh_ops".into(),
             category: "mesh".into(),
-            summary: "Run an ordered pipeline of headless-safe bmesh operations on a mesh object.".into(),
+            summary: "Run an ordered list of destructive bmesh operations (subdivide, extrude, bevel, inset, smooth, noise displace, merge by distance, ...) on an existing mesh. Use modifier.add for non-destructive edits.".into(),
             description: (
                 "Applies a sequential list of procedural bmesh edits to an existing mesh object without any \
                  operator calls, so it is fully headless-safe. Supported operations: subdivide, extrude, \
@@ -257,7 +255,7 @@ pub fn specs() -> Vec<CommandSpec> {
                  indices refer to the bmesh order at that pipeline step, so verify counts with the returned \
                  result when chaining several operations. Does not touch modifiers, materials or the transform."
             ).into(),
-            cost_hint: "0.1-20 ms for typical pipelines; cost is O(vertices x operations) and noise_displace/gaussian_deform multiply by octaves.".into(),
+            cost_hint: "Grows with vertices times operations.".into(),
             params_schema: json!({
                 "type": "object",
                 "properties": {
@@ -317,7 +315,7 @@ pub fn specs() -> Vec<CommandSpec> {
         CommandSpec {
             name: "mesh.from_data".into(),
             category: "mesh".into(),
-            summary: "Create a mesh object, or replace an existing mesh's geometry, from explicit vertices, edges and faces.".into(),
+            summary: "Create a mesh object, or replace a mesh's geometry, from explicit vertices, edges, faces and UVs. Use object.create for standard primitives.".into(),
             description: (
                 "Builds polygon geometry directly from explicit vertex coordinates, optional edge index \
                  pairs and face index lists. If 'object' (or 'name') matches an existing mesh object, its \
@@ -336,7 +334,7 @@ pub fn specs() -> Vec<CommandSpec> {
                  any previous shape keys on that mesh; material slots and the transform are kept. Snapshot \
                  first when overwriting an authored mesh."
             ).into(),
-            cost_hint: "~0.2-5 ms for typical meshes; cost is O(vertices + faces + UV loops) and allocation-bound for very large meshes.".into(),
+            cost_hint: "Grows with vertices, faces and UVs.".into(),
             params_schema: json!({
                 "type": "object",
                 "properties": {

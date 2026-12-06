@@ -171,5 +171,18 @@ fn contact_sheet_renders_like_render_frame_and_results_carry_plain_stats() {
     let luma = |i: usize| stats[i]["mean_luma"].as_f64().unwrap();
     assert!(luma(1) < 0.85 * luma(0), "frame 2 is not darker: {seq}");
 
+    // frame_step is an alias of step.
+    let stepped = ok(
+        "render.sequence",
+        json!({"frame_start": 1, "frame_end": 3, "frame_step": 2, "out_dir": dir.join("seq2")}),
+    );
+    let frames: Vec<i64> = stepped["frame_stats"]
+        .as_array()
+        .expect("frame_stats")
+        .iter()
+        .map(|s| s["frame"].as_i64().unwrap())
+        .collect();
+    assert_eq!(frames, [1, 3], "{stepped}");
+
     let _ = std::fs::remove_dir_all(&dir);
 }

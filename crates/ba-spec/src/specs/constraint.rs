@@ -101,7 +101,7 @@ pub fn specs() -> Vec<CommandSpec> {
         CommandSpec {
             name: "constraint.add".into(),
             category: "constraint".into(),
-            summary: "Add an object constraint and optionally point it at a target.".into(),
+            summary: "Add a constraint to an object, optionally with a target, for a live relationship (track, copy, limit). Use object.transform look_at for a one-off aim.".into(),
             description: (
                 "Creates any Blender object constraint (TRACK_TO, DAMPED_TRACK, LOCKED_TRACK, COPY_LOCATION, \
                  COPY_ROTATION, COPY_SCALE, COPY_TRANSFORMS, STRETCH_TO, LIMIT_LOCATION, LIMIT_ROTATION, \
@@ -124,7 +124,7 @@ pub fn specs() -> Vec<CommandSpec> {
                  next depsgraph update (and therefore renders). Child objects and downstream constraints see \
                  the new result. Does not modify either object's local transform."
             ).into(),
-            cost_hint: "~0.1-0.5 ms plus one depsgraph evaluation; cost grows with scene depth and constraint count.".into(),
+            cost_hint: "Cheap, plus one scene evaluation.".into(),
             params_schema: params_schema(
                 json!({
                     "object": {"type": "string", "minLength": 1, "description": "Object that receives the constraint."},
@@ -156,7 +156,7 @@ pub fn specs() -> Vec<CommandSpec> {
         CommandSpec {
             name: "constraint.set".into(),
             category: "constraint".into(),
-            summary: "Update an existing constraint's target, influence, mute or type-specific properties.".into(),
+            summary: "Change an existing constraint's target, influence, mute or type-specific properties. Use constraint.add for a new constraint.".into(),
             description: (
                 "Updates a named constraint already on an object. 'target' resolves an object name and can be \
                  null or empty to clear the target; 'subtarget' sets the target bone; influence and mute \
@@ -175,7 +175,7 @@ pub fn specs() -> Vec<CommandSpec> {
                 "Mutates the constraint and the object's evaluated transform. Changing a target or influence \
                  affects every dependent child and downstream constraint."
             ).into(),
-            cost_hint: "~0.1-0.5 ms plus one depsgraph evaluation.".into(),
+            cost_hint: "Cheap, plus one scene evaluation.".into(),
             params_schema: params_schema(
                 json!({
                     "object": {"type": "string", "minLength": 1, "description": "Object that owns the constraint."},
@@ -201,7 +201,7 @@ pub fn specs() -> Vec<CommandSpec> {
         CommandSpec {
             name: "constraint.remove".into(),
             category: "constraint".into(),
-            summary: "Remove a named constraint from an object's constraint stack.".into(),
+            summary: "Remove a named constraint from an object. Use constraint.set with mute:true to disable it reversibly.".into(),
             description: (
                 "Removes a constraint by name from an object. The remaining constraints keep their order and \
                  the object returns to its unconstrained transform for that slot. Returns the object name, \
@@ -216,7 +216,7 @@ pub fn specs() -> Vec<CommandSpec> {
                 "Changes the object's evaluated transform after the next depsgraph update. Does not change the \
                  object's local transform or any other constraint."
             ).into(),
-            cost_hint: "< 0.1 ms plus one depsgraph evaluation.".into(),
+            cost_hint: "Cheap, plus one scene evaluation.".into(),
             params_schema: json!({
                 "type": "object",
                 "properties": {

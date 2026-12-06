@@ -5,7 +5,7 @@
 //! extension detection and object-name checks are pure Rust. The one missing
 //! execution step per operation is isolated in an adapter function.
 //!
-//! SHIM_TODO(ba_asset_import: int32_t ba_asset_import(const char *path, const char *format, const char *mode, const char *objects_json, double scale, int32_t pack_images, int32_t merge_vertices, char **out_json))
+//! SHIM_TODO(ba_asset_import: int32_t ba_asset_import(const char *path, const char *format, const char *mode, const char *objects_json, double scale, char **out_json))
 //! SHIM_TODO(ba_asset_export: int32_t ba_asset_export(const char *path, const char *format, const char *objects_json, int32_t apply_modifiers, char **out_json))
 //! The import adapter would use BLO_library_append_* for .blend and the RNA
 //! operators otherwise. .blend export already uses the existing ba_file_save
@@ -14,9 +14,8 @@
 //! Parameter contract assumed for the RS-05 specs:
 //!   asset.import: {path: string (required), format: enum(auto|blend|glb|gltf|usd|
 //!                  usdz|abc|obj|stl|fbx), mode: append|link (blend only),
-//!                  objects: [string] (blend name filter, alias names),
-//!                  scale: number > 0 (not glTF/GLB/.blend), pack_images: bool,
-//!                  merge_vertices: bool}
+//!                  objects: [string] (blend name filter),
+//!                  scale: number > 0 (not glTF/GLB/.blend)}
 //!   asset.export: {path: string (required), format: enum(auto|...), objects: [string],
 //!                  apply_modifiers: bool, compress: bool (.blend only)}
 
@@ -95,8 +94,6 @@ struct ImportRequest {
     format: AssetFormat,
     objects: Vec<String>,
     scale: f64,
-    pack_images: bool,
-    merge_vertices: bool,
     mode: String,
 }
 
@@ -275,7 +272,7 @@ fn ensure_export_parent(path: &Path) -> Result<(), CommandError> {
     Ok(())
 }
 
-// SHIM_TODO(ba_asset_import: int32_t ba_asset_import(const char *path, const char *format, const char *mode, const char *objects_json, double scale, int32_t pack_images, int32_t merge_vertices, char **out_json))
+// SHIM_TODO(ba_asset_import: int32_t ba_asset_import(const char *path, const char *format, const char *mode, const char *objects_json, double scale, char **out_json))
 // TEMP_PY_ADAPTER: the only execution step missing from the C ABI. Path/format/
 // mode/scale validation and name checks already run in Rust.
 fn import_asset_via_blender(
@@ -287,8 +284,6 @@ fn import_asset_via_blender(
         "format": request.format.name(),
         "objects": request.objects,
         "scale": request.scale,
-        "pack_images": request.pack_images,
-        "merge_vertices": request.merge_vertices,
         "mode": request.mode,
     });
     let raw = engine
@@ -370,10 +365,8 @@ pub fn handle_import(ctx: &mut CommandContext<'_>, params: &Value) -> Result<Val
     }
 
     let format = resolve_format(params, &path)?;
-    let objects = string_list(params, &["objects", "names"])?;
+    let objects = string_list(params, &["objects"])?;
     let scale = scale_param(params)?;
-    let pack_images = bool_param(params, "pack_images", true)?;
-    let merge_vertices = bool_param(params, "merge_vertices", false)?;
     if (scale - 1.0).abs() > f64::EPSILON
         && matches!(
             format,
@@ -414,8 +407,6 @@ pub fn handle_import(ctx: &mut CommandContext<'_>, params: &Value) -> Result<Val
         format,
         objects,
         scale,
-        pack_images,
-        merge_vertices,
         mode,
     };
     let mut result = import_asset_via_blender(ctx.engine, &request)?;

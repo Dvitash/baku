@@ -147,11 +147,11 @@ pub fn specs() -> Vec<CommandSpec> {
         CommandSpec {
             name: "anim.keyframe".into(),
             category: "animation".into(),
-            summary: "Insert keyframes on one or many objects, with layered actions, per-key interpolation/easing and optional stepped timing.".into(),
+            summary: "Insert keyframes on one or many objects, with per-key interpolation, easing and optional stepped timing. Use object.transform or rna.set for a static pose and rig.drive for procedural motion.".into(),
             description: "Inserts keyframes for a single object/path or declaratively for many objects in one call. Supports vector paths (location, rotation_euler, scale) with either a scalar value plus 'index' or a full 2/3/4-element value list, scalar RNA paths, and custom-property paths such as '[\"jaw_open\"]'. Keys are written through Blender 5.x layered actions/channelbags, so the result reports only the F-curves touched by this call (set include_all_fcurves=true to return every F-curve on the object's action), each with its keyframe count and modifiers. Per-key interpolation and easing may be supplied; a default interpolation applies otherwise. Set frame_step=N (and optionally frame_offset) to attach a STEPPED F-curve modifier so poses hold for N frames; omit it for continuous motion. The scene's current frame is re-evaluated after insertion so no stale property values are left behind.".into(),
             when_to_use: "Use to author motion over time, including stepped (held) timing. Use rna.set or object.transform to pose the scene at a single moment with no animation; use rig.drive for a continuous procedural relationship instead of baked keys.".into(),
             side_effects: "Creates or extends an action on each object, inserts keyframes, may attach a STEPPED F-curve modifier, and re-evaluates the dependency graph. Marks the scene dirty; does not change the scene frame.".into(),
-            cost_hint: "< 1 ms per object for a handful of keys".into(),
+            cost_hint: "Cheap; grows with objects and keys.".into(),
             params_schema: json!({ "type": "object", "anyOf": keyframe_variants() }),
             result_schema: json!({
                 "type": "object",
@@ -253,11 +253,11 @@ pub fn specs() -> Vec<CommandSpec> {
         CommandSpec {
             name: "anim.fmodifier".into(),
             category: "animation".into(),
-            summary: "Add, list or clear F-curve modifiers on an object's animated channels.".into(),
+            summary: "Add, list or clear F-curve modifiers (STEPPED, NOISE, CYCLES, LIMITS, GENERATOR) on an object's existing animation channels. Use anim.keyframe to create the keys first.".into(),
             description: "Manages procedural modifiers on an object's F-curves. action='add' attaches one modifier of the requested type (STEPPED, NOISE, CYCLES, LIMITS or GENERATOR) to every matching fcurve and sets the supplied RNA properties; action='list' reports the modifiers on matching fcurves; action='clear' removes modifiers matching the optional name/type, or every modifier on matching fcurves when neither is supplied. Filtering by data_path and index narrows which fcurves are touched. The object must already be animated for add; no matching fcurve raises NOT_FOUND. Use anim.keyframe to create the underlying keys first.".into(),
             when_to_use: "Use to layer procedural variation or hold timing on already-keyed channels (for example a NOISE wobble or a STEPPED hold). Use anim.keyframe with frame_step for stepped timing at authoring time, and rig.drive for transform relationships.".into(),
             side_effects: "Adds or removes F-curve modifiers and re-evaluates the dependency graph. Marks the scene dirty.".into(),
-            cost_hint: "< 1 ms".into(),
+            cost_hint: "Cheap.".into(),
             params_schema: json!({
                 "type": "object",
                 "properties": {
@@ -366,11 +366,11 @@ pub fn specs() -> Vec<CommandSpec> {
         CommandSpec {
             name: "anim.pose_eval".into(),
             category: "animation".into(),
-            summary: "Evaluate the scene at a frame and return world pose, bounds and custom properties per object.".into(),
+            summary: "Evaluate the scene at a frame and return world transform, bounds and custom properties for many objects at once. Use scene.object_inspect for one object's full detail (mesh stats, drivers, F-curves).".into(),
             description: "Temporarily sets the scene frame, evaluates the dependency graph, and returns for the requested objects (or every scene object when 'objects' is omitted): evaluated world location, world rotation as Euler XYZ (radians), world scale, local transform, world-space bounding box, and custom properties. The previous frame is restored unless keep_frame=true, so this is safe for inspecting animation without disturbing the session. Use it to verify stepped timing, driver or constraint effects, physics results, or procedural deformation at any frame. It does not write keyframes or change any property other than the transient frame.".into(),
             when_to_use: "Use to sample evaluated transforms and bounds at a specific frame. Use scene.inspect for a frame-independent object map, scene.object_inspect for static mesh/modifier detail, and render.preview when you need pixels rather than numbers.".into(),
             side_effects: "Sets the scene frame during evaluation, then restores the previous frame unless keep_frame=true. Re-evaluates the dependency graph. No persistent scene data is changed.".into(),
-            cost_hint: "~0.5-1 ms for a full 122-object scene".into(),
+            cost_hint: "One scene evaluation; grows with the number of objects.".into(),
             params_schema: json!({
                 "type": "object",
                 "properties": {

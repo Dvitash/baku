@@ -149,11 +149,11 @@ pub fn specs() -> Vec<CommandSpec> {
         CommandSpec {
             name: "camera.project".into(),
             category: "camera".into(),
-            summary: "Report where objects land in a camera's frame: screen bounds, cropping, coverage and distance.".into(),
+            summary: "Report where given objects land in a camera's frame (screen bounds, coverage, cropping, behind the camera) at one frame or across a range, without rendering. Use camera.visible to list everything in shot.".into(),
             description: "Projects objects through a camera using Blender's view plane (resolution and pixel aspect, sensor fit, lens shift, perspective or orthographic) and reports per object the frame-space and pixel bounds, the share of its projected extent inside the frame, the share of the frame it covers, which frame edges crop it, its distance and depth, and whether it is behind the camera or crosses the clip range. Frame coordinates follow bpy_extras.object_utils.world_to_camera_view (0..1, bottom-left origin); pixels use the image's top-left origin. By default the eight world bounding-box corners are projected (parts behind the camera are clipped at the near plane); exact=true projects every evaluated mesh vertex. frame evaluates one frame; frame_start/frame_end/frame_step evaluate a range and return one min/max summary row per object, plus per-frame rows with per_frame=true. Geometry is evaluated with viewport settings; occlusion is not considered.".into(),
             when_to_use: "Use to check framing without rendering: is the subject in shot, cropped, too small, or behind the camera across a shot. Use camera.visible to list what a camera sees, camera.fit to compute a framing, and scene.object_inspect for raw world bounds.".into(),
             side_effects: "None. A frame or range temporarily changes the scene frame for evaluation and restores it.".into(),
-            cost_hint: "About 0.1-0.3 ms for a few objects at the current frame; each extra frame is one scene evaluation; exact adds a pass over the mesh vertices.".into(),
+            cost_hint: "Cheap per frame; each extra frame is one scene evaluation; exact:true walks mesh vertices.".into(),
             params_schema: json!({
                 "type": "object",
                 "properties": {
@@ -200,11 +200,11 @@ pub fn specs() -> Vec<CommandSpec> {
         CommandSpec {
             name: "camera.visible".into(),
             category: "camera".into(),
-            summary: "List the renderable objects inside a camera's frame, largest frame coverage first.".into(),
+            summary: "List the renderable objects inside a camera's frame, largest coverage first. Use camera.project for specific objects or frame ranges and render.preview to see pixels.".into(),
             description: "Projects every renderable geometry object of the view layer (render-enabled collection and object) through the camera, keeps those with some part inside the frame and in front of the camera, and orders them by the share of the frame they cover (ties: nearest first). Rows have the same fields as camera.project. min_coverage drops small objects and limit caps the list. Uses bounding-box corners unless exact=true. Occlusion is not considered: an object hidden behind a wall still counts as in frame.".into(),
             when_to_use: "Use to learn what a shot contains, find stray objects in frame, or pick the dominant subject. Use camera.project for specific objects or frame ranges, and render.preview to see the actual image.".into(),
             side_effects: "None. frame temporarily changes the scene frame and restores it.".into(),
-            cost_hint: "About 0.2-1 ms for scenes of a few hundred objects at the current frame; exact adds a pass over every mesh's vertices.".into(),
+            cost_hint: "Cheap; exact:true walks every mesh's vertices.".into(),
             params_schema: json!({
                 "type": "object",
                 "properties": {
@@ -239,11 +239,11 @@ pub fn specs() -> Vec<CommandSpec> {
         CommandSpec {
             name: "camera.fit".into(),
             category: "camera".into(),
-            summary: "Compute (and optionally apply) a camera distance or focal length that frames a set of objects.".into(),
+            summary: "Compute the camera distance or focal length that frames given objects at a target fill; writes it only with apply:true. Use camera.project to check a framing without changing anything.".into(),
             description: "Frames the objects' combined bounding boxes so their larger side spans fill of the frame (fill 0.8 = 80% of the frame width or height, whichever binds), keeping the camera's direction. mode distance (default, perspective only) moves the camera along its own axes: sideways to centre the group in the frame (center=true, default) and along the view axis to reach the fill; center=false only dollies along the current view axis. mode lens keeps the camera where it is and scales the focal length (or ortho_scale for orthographic cameras), which zooms around the principal point and needs the group entirely in front of the camera. Dry run by default: the result reports the framing before and after; apply=true writes the new camera world matrix (distance) or lens/ortho_scale (lens). Animated camera properties are overwritten by their F-curves on the next frame change.".into(),
             when_to_use: "Use to set up or correct a shot around a subject instead of guessing camera values and re-rendering. Use camera.project to check an existing framing, camera.configure to set explicit camera values or aim with look_at, and object.transform to move the camera freely.".into(),
             side_effects: "None unless apply=true; then the camera object's world transform (distance) or its camera data's lens/ortho_scale (lens) changes.".into(),
-            cost_hint: "About 0.2-0.5 ms; the distance solve iterates on the projected corners in Rust.".into(),
+            cost_hint: "Cheap; one scene evaluation.".into(),
             params_schema: json!({
                 "type": "object",
                 "properties": {
@@ -283,11 +283,11 @@ pub fn specs() -> Vec<CommandSpec> {
         CommandSpec {
             name: "scene.raycast".into(),
             category: "scene".into(),
-            summary: "Cast a ray against evaluated mesh surfaces and return the first hit: object, point, normal, face and distance.".into(),
+            summary: "Cast a ray against evaluated mesh surfaces and return the first hit (object, point, normal, face, distance). Use object.drop to rest an object on the surface below it.".into(),
             description: "Casts one world-space ray against the evaluated (modifiers applied, viewport settings) meshes of the renderable objects of the view layer, or of the objects listed in objects, skipping those in exclude, and returns the nearest hit: object name, world location, world face normal, polygon index and distance. hit=false with null fields when nothing is hit within max_distance. Curves, text and other objects that evaluate to a mesh are included; instances (collection instances, geometry-node instances) are not.".into(),
             when_to_use: "Use for placement and line-of-sight checks: find the floor under a point, the surface in front of a camera, or whether something blocks a view. Use object.drop to move an object down onto a surface, and scene.overlaps for intersections between objects.".into(),
             side_effects: "None; read-only.".into(),
-            cost_hint: "About 0.1-0.5 ms with cached mesh BVHs; the first query on a changed mesh builds its BVH.".into(),
+            cost_hint: "Cheap; the first query on a changed mesh builds its BVH.".into(),
             params_schema: json!({
                 "type": "object",
                 "properties": raycast_props,
@@ -306,11 +306,11 @@ pub fn specs() -> Vec<CommandSpec> {
         CommandSpec {
             name: "object.drop".into(),
             category: "object".into(),
-            summary: "Move an object straight down until its lowest point rests on the surface below it.".into(),
+            summary: "Move an object straight down until it rests on the surface below (optionally only the given surface objects). Use scene.raycast to only query a surface and object.transform for explicit moves.".into(),
             description: "Casts five rays straight down (world -Z) from just above the object's lowest world bounding-box point (bottom-face centre and corners) against evaluated meshes, excluding the object and its children, and moves the object down (or up, with a negative distance from offset) by the nearest hit distance so its bounding box touches the highest surface under its footprint. offset leaves a gap. align_to_normal=true additionally rotates the object so its local +Z follows the hit surface normal, pivoting on the contact point (off by default). objects/exclude restrict which surfaces count. When nothing is below, the object is not moved and moved=false is returned. The move is written as a world matrix, so parented objects keep their parent.".into(),
             when_to_use: "Use to place props on floors, tables or terrain without computing heights. Use scene.raycast to only query a surface, and object.transform for explicit moves.".into(),
             side_effects: "Changes the object's transform (location; rotation too with align_to_normal) when a surface is found. Children move with it.".into(),
-            cost_hint: "About 0.3-1 ms.".into(),
+            cost_hint: "Cheap.".into(),
             params_schema: json!({
                 "type": "object",
                 "properties": drop_props,
@@ -342,11 +342,11 @@ pub fn specs() -> Vec<CommandSpec> {
         CommandSpec {
             name: "scene.overlaps".into(),
             category: "scene".into(),
-            summary: "Find objects that overlap: world bounding boxes by default, actual mesh intersection with exact=true.".into(),
+            summary: "Find pairs of objects that overlap, by world bounding boxes or, with exact:true, by mesh intersection. Use scene.raycast for point and line-of-sight queries.".into(),
             description: "Tests pairs of objects for overlap. Without against, every pair within objects (default: every renderable geometry object of the view layer) is tested; with against, only pairs between objects and against. The default mode compares world axis-aligned bounding boxes and reports the overlap box, its volume and its share of the smaller box. exact=true then tests the evaluated mesh triangles of each box-overlapping pair (BVH overlap plus triangle-triangle intersection) and keeps only pairs whose surfaces intersect or where one mesh lies entirely inside the other (contained, by ray parity; meshes should be closed), reporting the intersecting triangle count and the bounds of the intersection. Surfaces that only touch (an object resting on a floor, faces meeting along an edge) are not counted, and neither are overlaps confined to coplanar faces. frame evaluates another frame.".into(),
             when_to_use: "Use to find interpenetrating props, characters clipping through sets, or objects stacked by mistake. Use scene.raycast for placement queries and object.drop to rest an object on a surface.".into(),
             side_effects: "None. frame temporarily changes the scene frame and restores it.".into(),
-            cost_hint: "Bounding boxes: about 0.2-1 ms for a few hundred objects. exact: builds a triangle BVH per involved object, roughly proportional to their triangle counts.".into(),
+            cost_hint: "Cheap with bounding boxes; exact:true grows with triangle counts.".into(),
             params_schema: json!({
                 "type": "object",
                 "properties": {

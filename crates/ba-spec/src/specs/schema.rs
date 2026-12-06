@@ -119,11 +119,11 @@ pub fn specs() -> Vec<CommandSpec> {
         CommandSpec {
             name: "schema.search".into(),
             category: "schema".into(),
-            summary: "Search all RNA structs, operators, node types, modifiers and constraints.".into(),
+            summary: "Search Blender's RNA structs, operators, node types, modifiers and constraints by keyword. Use schema.describe on a result for full detail.".into(),
             description: "Searches a lazily-built, per-session cached index of the live Blender API: every bpy.types RNA struct, every bpy.ops operator (tagged with headless_safe from op.poll()), every instantiable Shader/Geometry/Compositor/Function node type with its live socket names, plus all modifiers and constraints. Matches are ranked (exact id > id prefix > name prefix > substring > description) and returned compactly. The index is built once on the first call and reused for the rest of the daemon's life, so index_build_ms is 0 on cached calls and index_cached is true. Use schema.describe to expand one result into its full typed properties, parameters or sockets.".into(),
             when_to_use: "Use when you do not know the exact Blender identifier for a property, operator, node type, modifier or constraint. Use schema.describe once you have an id, and rna.get/rna.set for direct property access on known paths.".into(),
             side_effects: "None. The first call builds and caches the index in memory; later calls read it.".into(),
-            cost_hint: "first call ~50-300 ms (index build); cached calls < 0.5 ms".into(),
+            cost_hint: "The first call builds an index; later calls are cheap.".into(),
             params_schema: json!({
                 "type": "object",
                 "properties": {
@@ -193,11 +193,11 @@ pub fn specs() -> Vec<CommandSpec> {
         CommandSpec {
             name: "schema.describe".into(),
             category: "schema".into(),
-            summary: "Describe one RNA struct, operator, node type, modifier or constraint in detail.".into(),
+            summary: "Describe one RNA struct, operator, node type, modifier or constraint: properties, types, enum values and ranges. Use schema.search first to find the id.".into(),
             description: "Returns the exact typed schema for one API item. Structs, modifiers and constraints return their full property list (type, subtype, readonly, animatable, min/max, enum values, fixed pointer type, whether inherited) and functions. Operators return every parameter with type, default, enum and min/max plus headless_safe/poll_error. Node types return dynamically instantiated input/output sockets with identifiers and default values. The kind is auto-detected from the id unless kind is given explicitly. Unknown ids return NOT_FOUND with close matches so an agent can recover without guessing.".into(),
             when_to_use: "Use after schema.search to learn exact property names, enum choices, ranges and socket names before rna.set, ops.call or nodegraph.apply. Prefer this over trial-and-error calls that fail validation.".into(),
             side_effects: "None; reads the cached oracle index and instantiates a temporary node for socket inspection.".into(),
-            cost_hint: "< 1 ms cached".into(),
+            cost_hint: "Cheap once the index is built.".into(),
             params_schema: json!({
                 "type": "object",
                 "properties": {

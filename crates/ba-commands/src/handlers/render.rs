@@ -3236,7 +3236,12 @@ pub fn handle_sequence(
             "Swap the range bounds or leave them unset to use the scene range.",
         ));
     }
-    let step = check_range("step", get_i32(params, "step")?.unwrap_or(1), 1, MAX_FRAME)?;
+    // frame_step is the alias other commands use for the same concept.
+    let step = match get_i32(params, "step")? {
+        Some(step) => step,
+        None => get_i32(params, "frame_step")?.unwrap_or(1),
+    };
+    let step = check_range("step", step, 1, MAX_FRAME)?;
     let count = ((frame_end - frame_start) / step + 1) as usize;
     if count == 0 {
         return Err(invalid(

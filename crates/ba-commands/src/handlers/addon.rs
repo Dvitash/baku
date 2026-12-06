@@ -56,10 +56,6 @@ pub fn handle_list(ctx: &mut CommandContext<'_>, params: &Value) -> Result<Value
         .get("enabled_only")
         .and_then(Value::as_bool)
         .unwrap_or(false);
-    let include_disabled = params
-        .get("include_disabled")
-        .and_then(Value::as_bool)
-        .unwrap_or(true);
     let query = params
         .get("query")
         .and_then(Value::as_str)
@@ -80,7 +76,7 @@ pub fn handle_list(ctx: &mut CommandContext<'_>, params: &Value) -> Result<Value
         .and_then(Value::as_array)
         .cloned()
         .unwrap_or_default();
-    if !include_disabled || enabled_only {
+    if enabled_only {
         addons.retain(|addon| addon.get("enabled").and_then(Value::as_bool) == Some(true));
     }
     if !query.is_empty() {
@@ -268,7 +264,6 @@ pub fn handle_install(ctx: &mut CommandContext<'_>, params: &Value) -> Result<Va
     }
     let enable = params
         .get("enable")
-        .or_else(|| params.get("enable_on_install"))
         .and_then(Value::as_bool)
         .unwrap_or(true);
     let overwrite = params

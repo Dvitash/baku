@@ -310,8 +310,28 @@ fn spatial_queries_match_analytic_geometry_and_blender() {
     assert_eq!(vis["visible_count"], 1);
     t.ok("object.set", json!({"name": "Edge", "hide_render": false}));
 
+    // --- lookup errors name the param and how to fix it, like other object lookups.
+    let e = t
+        .call(
+            "camera.project",
+            json!({"camera": "Nope", "objects": ["Box"]}),
+        )
+        .unwrap_err();
+    assert_eq!(e.code, ba_protocol::ErrorCode::NotFound);
+    assert_eq!(e.message, "Camera 'Nope' not found");
+    assert!(e.fix_hint.unwrap_or_default().contains("'camera'"));
+    let e = t
+        .call("scene.overlaps", json!({"objects": ["Box", "Ghost"]}))
+        .unwrap_err();
+    assert_eq!(e.message, "Object(s) not found: Ghost");
+
     // --- camera.fit: dry run leaves the camera alone; apply writes it; lens mode zooms.
+    t.state.dirty = false;
     let fit = t.ok("camera.fit", json!({"objects": ["Box"], "fill": 0.5}));
+    assert!(
+        !t.state.dirty,
+        "a dry-run camera.fit must not mark the session dirty"
+    );
     assert_eq!(fit["converged"], true);
     close(&fit["after"]["fill"], 0.5, 1e-5, "fit fill");
     close(
@@ -332,6 +352,10 @@ fn spatial_queries_match_analytic_geometry_and_blender() {
     let fit = t.ok(
         "camera.fit",
         json!({"objects": ["Box"], "fill": 0.5, "apply": true}),
+    );
+    assert!(
+        t.state.dirty,
+        "an applied camera.fit marks the session dirty"
     );
     let cam = t.ok("scene.object_inspect", json!({"name": "Cam"}));
     for i in 0..3 {
