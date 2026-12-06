@@ -47,6 +47,39 @@ Inside a scene you can also ask Blender itself:
 - `schema.describe` - exact type, enum values and socket names for one match.
 - `nodegraph.inspect` / `geonodes.inspect` - live socket names before patching.
 
+### Passing parameters on the CLI
+
+```bash
+ba render.preview --width 320 --height 180 --preview_mode eevee_fast   # typed flags
+ba camera.configure --dof.aperture_fstop 2.8 --location '[7, -7, 5]'   # dotted keys nest
+ba scene.inspect --json '{"limit": 30}'                                # whole object
+ba anim.keyframe --json @keys.json --stepped_on_2s=false               # file + override
+```
+
+- **Typed flags.** Every parameter is a flag, `--name value` or `--name=value`. The text
+  is read as the parameter's schema type: a bare boolean flag means true, arrays and
+  objects are JSON, `null` is null where the schema allows it, and an untyped
+  parameter takes JSON or else the raw text. A union type such as
+  `["number", "boolean"]` tries its types in declared order and the first that reads
+  the text wins (a `string` member takes any text the earlier members rejected).
+  Dotted flags nest: `--dof.aperture_fstop 2.8` sets `{"dof": {"aperture_fstop": 2.8}}`.
+- **Whole object.** `--json OBJ` (alias `--params OBJ`) gives the whole params object;
+  `OBJ` may also be `-` (stdin) or `@file`.
+- **Merge rule.** The `--json`/`--params` object is the base. Typed flags override it
+  per key wherever they stand on the line (before or after `--json`), and every other
+  key of the base is kept. A flag replaces the value at its own path:
+  `--dof '{"enabled": true}'` replaces `dof`, while `--dof.enabled true` changes only
+  `enabled`. Two whole-object sources (`--json A --json B`, or `--json` with
+  `--params`) deep-merge in order: nested objects merge, and B wins per key.
+- **A parameter named `params`.** On `python.exec`, `python.run_file` and
+  `object.create`, which declare a `params` parameter, `--params` is that parameter's
+  typed flag (`ba object.create --type uv_sphere --params '{"segments": 48}'`); pass the
+  whole object there with `--json`.
+- **Errors.** Params are validated locally with the same validator the daemon uses,
+  before any daemon starts. Every parameter or usage error is a `VALIDATION_ERROR`
+  or `PARSE_ERROR` with exit status 2. Its message says what is wrong (the expected
+  type, enum values or range), and its `fix_hint` names the flag to change and how.
+
 ## 3. The observe-act loop
 
 ```text

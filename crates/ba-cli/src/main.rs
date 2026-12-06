@@ -8,16 +8,14 @@
 //!   * job / pool / config passthrough aliases
 //!   * mcp stdio handoff
 
-mod args;
 mod batch;
 mod client;
-mod error;
 mod output;
-mod params;
 mod registry_cmds;
 mod session;
 
-use args::{Globals, Invocation};
+use ba_cli::args::{self, Globals, Invocation};
+use ba_cli::{error, params};
 use ba_protocol::Request;
 use error::CliError;
 use output as out;

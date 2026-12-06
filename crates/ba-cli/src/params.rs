@@ -3,9 +3,24 @@
 //! Examples:
 //!   --count 4 --factor -0.5 --enabled --location "[1,2,3]" --dof.fstop 2.8
 //!
-//! A bare boolean flag means true; dotted keys nest; --json accepts an object
-//! (or "-" for stdin, "@file" for a file) that flags then override. Every
-//! problem is reported locally as VALIDATION_ERROR before any daemon starts.
+//! Grammar:
+//! * Every parameter is a typed flag, `--name value` or `--name=value`. Its text is read as the
+//!   parameter's type; a bare boolean flag means true; dotted keys nest (`--dof.fstop 2.8`,
+//!   `--links.0.to_socket 1`); `null` is null where the schema allows null.
+//! * A union type (for example `["number", "boolean"]`) tries its types in declared order and
+//!   the first that reads the text wins, so a string member accepts any text that the members
+//!   before it rejected. A parameter without a type takes JSON, else the raw text as a string.
+//! * `--json OBJ` (or `--params OBJ`) gives the whole params object; OBJ may also be `-` for stdin
+//!   or `@file`. Several of them deep-merge in argv order, the later one winning per key.
+//! * Typed flags override that object per key wherever they stand on the line, and every other
+//!   key of the object is kept.
+//! * On a command that declares a parameter named `params` (python.exec, python.run_file,
+//!   object.create), `--params` is that parameter's typed flag; pass the whole object with `--json`.
+//!
+//! Validation uses ba-spec's `validate_params`, the same validator the daemon runs, and every
+//! problem is reported locally as VALIDATION_ERROR (exit 2) before any daemon starts. Every such
+//! error says what is wrong (the expected type, enum or range) and carries a fix_hint naming the
+//! flag to change.
 
 use crate::error::CliError;
 use ba_spec::CommandSpec;
@@ -14,12 +29,24 @@ use std::io::Read;
 
 enum Slot<'a> {
     Known(&'a Value),
-    /// Additional property with no schema; accept JSON or a raw string.
+    /// Additional property with no declared schema; accept JSON or a raw string.
     Open,
 }
 
 pub fn coerce_params(spec: &CommandSpec, tokens: &[String]) -> Result<Value, CliError> {
+    coerce_params_with_stdin(spec, tokens, &mut std::io::stdin())
+}
+
+/// [`coerce_params`] reading `--json -` / `--params -` from `stdin` instead of the process's
+/// standard input.
+pub fn coerce_params_with_stdin(
+    spec: &CommandSpec,
+    tokens: &[String],
+    stdin: &mut dyn Read,
+) -> Result<Value, CliError> {
+    let params_is_parameter = declares_property(&spec.params_schema, "params");
     let mut root = Value::Object(Map::new());
+    let mut flags: Vec<(Vec<String>, Value, String)> = Vec::new();
     let mut positionals: Vec<String> = Vec::new();
     let mut i = 0;
 
@@ -43,7 +70,7 @@ pub fn coerce_params(spec: &CommandSpec, tokens: &[String]) -> Result<Value, Cli
                 .with_hint("Use --name value or --name=value."));
         }
 
-        if key == "json" || key == "params" {
+        if key == "json" || (key == "params" && !params_is_parameter) {
             let raw = match inline {
                 Some(value) => value,
                 None => {
@@ -52,17 +79,24 @@ pub fn coerce_params(spec: &CommandSpec, tokens: &[String]) -> Result<Value, Cli
                         CliError::validation(format!(
                             "--{key} expects a JSON object, '-' for stdin, or '@file'"
                         ))
+                        .with_hint(format!(
+                            "Example: --{key} '{{\"width\": 320}}', --{key} @params.json or --{key} - (stdin)."
+                        ))
                     })?
                 }
             };
-            let text = read_json_source(&raw)?;
+            let text = read_json_source(&key, &raw, stdin)?;
             let parsed: Value = serde_json::from_str(&text).map_err(|error| {
                 CliError::validation(format!("--{key}: invalid JSON: {error}"))
                     .with_hint("Pass a JSON object, e.g. --json '{\"width\": 320}'.")
             })?;
             let Value::Object(object) = parsed else {
                 return Err(CliError::validation(format!(
-                    "--{key} must be a JSON object"
+                    "--{key} must be a JSON object, got {}",
+                    json_kind(&parsed)
+                ))
+                .with_hint(format!(
+                    "Wrap the parameters in an object, e.g. --{key} '{{\"width\": 320}}'; set one parameter with --name value."
                 )));
             };
             merge_object(&mut root, object);
@@ -76,7 +110,7 @@ pub fn coerce_params(spec: &CommandSpec, tokens: &[String]) -> Result<Value, Cli
         };
 
         let is_bool =
-            matches!(&slot, Slot::Known(schema) if schema_type(schema) == Some("boolean"));
+            matches!(&slot, Slot::Known(schema) if flag_types(schema).first() == Some(&"boolean"));
         let (value, extra) = match inline {
             Some(raw) => (coerce_value(&raw, &slot, &key)?, 0),
             None if is_bool => match tokens.get(i + 1) {
@@ -91,50 +125,109 @@ pub fn coerce_params(spec: &CommandSpec, tokens: &[String]) -> Result<Value, Cli
                     .filter(|next| !next.starts_with("--"))
                     .ok_or_else(|| {
                         CliError::validation(format!("--{key} expects a value")).with_hint(format!(
-                            "Run \"ba describe {}\" to see parameter types.",
+                            "Pass --{key} VALUE or --{key}=VALUE; run \"ba describe {}\" to see parameter types.",
                             spec.name
                         ))
                     })?;
                 (coerce_value(next, &slot, &key)?, 1)
             }
         };
-        set_path(&mut root, &path, value, &key)?;
+        flags.push((path, value, key));
         i += 1 + extra;
     }
 
-    assign_positionals(spec, &mut root, positionals)?;
-    let mut errors = Vec::new();
-    validate_value(&root, &spec.params_schema, "", &mut errors);
-    if !errors.is_empty() {
-        return Err(CliError::validation(format!(
-            "Invalid parameters for '{}': {}",
-            spec.name,
-            errors.join("; ")
-        ))
-        .with_hint(format!(
-            "Run \"ba describe {}\" to inspect valid parameters.",
-            spec.name
-        ))
-        .with_details(json!({ "command": spec.name, "errors": errors })));
+    // Typed flags override the --json/--params base per key, wherever they stood.
+    for (path, value, key) in flags {
+        set_path(&mut root, &path, value, &key)?;
     }
-    Ok(root)
+    assign_positionals(spec, &mut root, positionals)?;
+    let mut errors = ba_spec::validate_params(&root, &spec.params_schema);
+    if errors.is_empty() {
+        return Ok(root);
+    }
+    // A failed root anyOf/oneOf only says "no variant matched": add the problems of the
+    // alternative that came closest, so the message and hint name the offending flag.
+    let closest = if errors.iter().any(|error| error.starts_with("params: ")) {
+        closest_alternative(&root, &spec.params_schema)
+    } else {
+        Vec::new()
+    };
+    let hint = validation_hint(spec, &errors, &closest);
+    if !closest.is_empty() {
+        errors.push(format!("closest alternative: {}", closest.join("; ")));
+    }
+    Err(CliError::validation(format!(
+        "Invalid parameters for '{}': {}",
+        spec.name,
+        errors.join("; ")
+    ))
+    .with_hint(hint)
+    .with_details(json!({ "command": spec.name, "errors": errors })))
 }
 
-fn read_json_source(raw: &str) -> Result<String, CliError> {
+/// The validation problems of the root anyOf/oneOf alternative with the fewest of them (each
+/// alternative merged with the root's own keywords), or none when the schema has no root
+/// alternatives.
+fn closest_alternative(params: &Value, schema: &Value) -> Vec<String> {
+    let Some(base) = schema.as_object() else {
+        return Vec::new();
+    };
+    let mut base = base.clone();
+    base.remove("anyOf");
+    base.remove("oneOf");
+    branches(schema)
+        .filter_map(|branch| {
+            let mut merged = base.clone();
+            for (key, value) in branch.as_object()? {
+                match (key.as_str(), merged.get_mut(key), value) {
+                    ("properties", Some(Value::Object(own)), Value::Object(extra)) => {
+                        own.extend(extra.clone())
+                    }
+                    ("required", Some(Value::Array(own)), Value::Array(extra)) => {
+                        own.extend(extra.iter().cloned())
+                    }
+                    _ => {
+                        merged.insert(key.clone(), value.clone());
+                    }
+                }
+            }
+            Some(ba_spec::validate_params(params, &Value::Object(merged)))
+        })
+        .min_by_key(|errors| errors.len())
+        .unwrap_or_default()
+}
+
+fn read_json_source(key: &str, raw: &str, stdin: &mut dyn Read) -> Result<String, CliError> {
     if raw == "-" {
         let mut text = String::new();
-        std::io::stdin()
-            .read_to_string(&mut text)
-            .map_err(|error| {
-                CliError::validation(format!("failed to read --json from stdin: {error}"))
-            })?;
+        stdin.read_to_string(&mut text).map_err(|error| {
+            CliError::validation(format!("failed to read --{key} from stdin: {error}")).with_hint(
+                format!(
+                    "Pipe a UTF-8 JSON object into --{key} -, or pass it inline: --{key} '{{...}}'."
+                ),
+            )
+        })?;
         Ok(text)
     } else if let Some(path) = raw.strip_prefix('@') {
         std::fs::read_to_string(path).map_err(|error| {
-            CliError::validation(format!("failed to read --json file '{path}': {error}"))
+            CliError::validation(format!("failed to read --{key} file '{path}': {error}"))
+                .with_hint(format!(
+                    "Check that '{path}' exists and is readable, or pass the object inline: --{key} '{{...}}'."
+                ))
         })
     } else {
         Ok(raw.to_string())
+    }
+}
+
+fn json_kind(value: &Value) -> &'static str {
+    match value {
+        Value::Null => "null",
+        Value::Bool(_) => "a boolean",
+        Value::Number(_) => "a number",
+        Value::String(_) => "a string",
+        Value::Array(_) => "an array",
+        Value::Object(_) => "an object",
     }
 }
 
@@ -166,68 +259,66 @@ fn merge_value_object(existing: &mut Map<String, Value>, incoming: Map<String, V
     }
 }
 
-fn resolve_slot<'a>(root: &'a Value, path: &[String]) -> Option<Slot<'a>> {
-    let mut current = root;
-    let mut last: Option<Slot<'a>> = None;
-    for segment in path {
-        let slot = descend(current, segment)?;
-        last = Some(match slot {
-            Slot::Known(schema) => Slot::Known(schema),
-            Slot::Open => Slot::Open,
-        });
-        if let Some(Slot::Known(schema)) = last {
-            current = schema;
-        } else {
-            return Some(Slot::Open);
-        }
-    }
-    last
+/// Whether `schema` (or one of its anyOf/oneOf branches) declares the property `name`.
+fn declares_property(schema: &Value, name: &str) -> bool {
+    schema
+        .get("properties")
+        .and_then(|value| value.as_object())
+        .is_some_and(|properties| properties.contains_key(name))
+        || branches(schema).any(|branch| declares_property(branch, name))
 }
 
+fn branches(schema: &Value) -> impl Iterator<Item = &Value> {
+    ["anyOf", "oneOf"]
+        .into_iter()
+        .filter_map(|key| schema.get(key).and_then(|value| value.as_array()))
+        .flatten()
+}
+
+fn resolve_slot<'a>(root: &'a Value, path: &[String]) -> Option<Slot<'a>> {
+    let mut current = root;
+    for segment in path {
+        match descend(current, segment)? {
+            Slot::Known(schema) => current = schema,
+            Slot::Open => return Some(Slot::Open),
+        }
+    }
+    Some(Slot::Known(current))
+}
+
+/// The slot one segment below `schema`: its own properties first, then the properties its
+/// anyOf/oneOf branches declare, then array items; otherwise an open key where additional
+/// properties are allowed.
 fn descend<'a>(schema: &'a Value, segment: &str) -> Option<Slot<'a>> {
-    if let Some(branches) = schema
-        .get("anyOf")
-        .or_else(|| schema.get("oneOf"))
-        .and_then(|value| value.as_array())
-    {
-        for branch in branches {
-            if let Some(slot) = descend(branch, segment) {
-                return Some(slot);
+    let properties = schema.get("properties").and_then(|value| value.as_object());
+    if let Some(property) = properties.and_then(|properties| properties.get(segment)) {
+        return Some(Slot::Known(property));
+    }
+    for branch in branches(schema) {
+        if let Some(Slot::Known(found)) = descend(branch, segment) {
+            return Some(Slot::Known(found));
+        }
+    }
+    if !segment.is_empty() && segment.chars().all(|c| c.is_ascii_digit()) {
+        match schema.get("items") {
+            Some(Value::Array(tuple)) => {
+                return segment
+                    .parse::<usize>()
+                    .ok()
+                    .and_then(|index| tuple.get(index))
+                    .map(Slot::Known);
             }
+            Some(items) => return Some(Slot::Known(items)),
+            None => {}
         }
     }
-    if let Some(items) = schema.get("items")
-        && segment.chars().all(|c| c.is_ascii_digit())
-    {
-        return Some(Slot::Known(items));
-    }
-    if let Some(properties) = schema.get("properties").and_then(|value| value.as_object()) {
-        if let Some(property) = properties.get(segment) {
-            return Some(Slot::Known(property));
-        }
-        if schema
-            .get("additionalProperties")
-            .and_then(|value| value.as_bool())
-            == Some(false)
-        {
-            return None;
-        }
-        return Some(Slot::Open);
-    }
-    if schema_type(schema) == Some("object") || schema.get("properties").is_some() {
-        if schema
-            .get("additionalProperties")
-            .and_then(|value| value.as_bool())
-            == Some(false)
-        {
-            return None;
-        }
-        return Some(Slot::Open);
-    }
-    if schema_type(schema).is_none() {
-        return Some(Slot::Open);
-    }
-    None
+    let types = flag_types(schema);
+    let objectish = properties.is_some() || types.is_empty() || types.contains(&"object");
+    let closed = schema
+        .get("additionalProperties")
+        .and_then(|value| value.as_bool())
+        == Some(false);
+    (objectish && !closed).then_some(Slot::Open)
 }
 
 fn unknown_parameter(spec: &CommandSpec, key: &str) -> CliError {
@@ -238,10 +329,10 @@ fn unknown_parameter(spec: &CommandSpec, key: &str) -> CliError {
         .map(|properties| properties.keys().cloned().collect())
         .unwrap_or_default();
     let hint = if available.is_empty() {
-        format!("'{}' takes no parameters.", spec.name)
+        format!("Remove --{key}: '{}' takes no parameters.", spec.name)
     } else {
         format!(
-            "Available parameters for '{}': {}",
+            "--{key} is not a parameter of '{}'. Available parameters: {}",
             spec.name,
             available.join(", ")
         )
@@ -249,6 +340,149 @@ fn unknown_parameter(spec: &CommandSpec, key: &str) -> CliError {
     CliError::validation(format!("params.{key}: unknown parameter"))
         .with_hint(hint)
         .with_details(json!({ "command": spec.name, "parameter": key, "available": available }))
+}
+
+/// Hint for failed schema validation: which flag to change and how, from the first problem
+/// (for a failed root alternative, from the closest alternative's first problem).
+fn validation_hint(spec: &CommandSpec, errors: &[String], closest: &[String]) -> String {
+    let describe = format!("Run \"ba describe {}\" for the full schema.", spec.name);
+    let only_missing = !closest.is_empty()
+        && closest
+            .iter()
+            .all(|error| error.ends_with(": missing required parameter"));
+    let alternatives = required_alternatives(&spec.params_schema);
+    let first = match (closest.first(), &alternatives) {
+        (Some(_), Some(alternatives)) if only_missing => {
+            return format!("Pass {alternatives}. {describe}");
+        }
+        (Some(first), _) => first,
+        (None, _) => match errors.first() {
+            Some(first) => first,
+            None => return describe,
+        },
+    };
+    let (path, problem) = first.split_once(": ").unwrap_or((first.as_str(), ""));
+    let fix = match flag_for_path(path) {
+        Some(flag) if problem == "missing required parameter" => format!("Pass {flag} VALUE."),
+        Some(flag) if problem == "unexpected parameter" => {
+            format!("Remove {flag}: it is not a parameter here.")
+        }
+        Some(flag) => match variants_at(&spec.params_schema, path) {
+            Some(expected) if problem.contains("schema variant") => {
+                format!("Fix {flag}: {problem}; expected {expected}.")
+            }
+            _ => format!("Fix {flag}: {problem}."),
+        },
+        None => format!("Fix the params object: {problem}."),
+    };
+    format!("{fix} {describe}")
+}
+
+/// What the anyOf/oneOf at a validator path accepts: its description, else one short
+/// description per alternative ("array of 3-4 number, or string matching ^#...$").
+fn variants_at(root: &Value, path: &str) -> Option<String> {
+    let rest = path.strip_prefix("params.")?;
+    let segments: Vec<String> = rest
+        .replace('[', ".")
+        .replace(']', "")
+        .split('.')
+        .map(str::to_string)
+        .collect();
+    let Slot::Known(schema) = resolve_slot(root, &segments)? else {
+        return None;
+    };
+    let mut options: Vec<String> = Vec::new();
+    for option in branches(schema).map(describe_variant) {
+        if !options.contains(&option) {
+            options.push(option);
+        }
+    }
+    if options.is_empty() {
+        return None;
+    }
+    let mut text = options.join(", or ");
+    if let Some(description) = schema.get("description").and_then(|value| value.as_str()) {
+        text = format!("{text} ({})", description.trim_end_matches('.'));
+    }
+    Some(text)
+}
+
+fn describe_variant(schema: &Value) -> String {
+    let types = flag_types(schema);
+    let mut text = if types.is_empty() {
+        "any value".to_string()
+    } else {
+        types.join(" or ")
+    };
+    let count = |key: &str| schema.get(key).and_then(|value| value.as_u64());
+    match (count("minItems"), count("maxItems")) {
+        (Some(min), Some(max)) if min == max => text = format!("{text} of {min}"),
+        (Some(min), Some(max)) => text = format!("{text} of {min}-{max}"),
+        (Some(min), None) => text = format!("{text} of at least {min}"),
+        (None, Some(max)) => text = format!("{text} of at most {max}"),
+        (None, None) => {}
+    }
+    if let Some(items) = schema.get("items").filter(|items| items.is_object()) {
+        let item_types = flag_types(items);
+        if !item_types.is_empty() {
+            text = format!("{text} {}", item_types.join("/"));
+        }
+    }
+    if let Some(pattern) = schema.get("pattern").and_then(|value| value.as_str()) {
+        text = format!("{text} matching {pattern}");
+    }
+    if let Some(options) = schema.get("enum").and_then(|value| value.as_array()) {
+        let options: Vec<String> = options.iter().map(Value::to_string).collect();
+        text = format!("{text} in [{}]", options.join(", "));
+    }
+    // Tagged objects (mesh.bmesh_ops ops): name the tag value, e.g. op="subdivide".
+    let tags: Vec<String> = schema
+        .get("properties")
+        .and_then(|value| value.as_object())
+        .into_iter()
+        .flatten()
+        .filter_map(|(name, property)| {
+            let tag = property.get("const").or_else(|| {
+                property
+                    .get("enum")
+                    .and_then(|value| value.as_array())
+                    .filter(|options| options.len() == 1)
+                    .and_then(|options| options.first())
+            })?;
+            Some(format!("{name}={tag}"))
+        })
+        .collect();
+    if !tags.is_empty() {
+        text = format!("{text} with {}", tags.join(", "));
+    }
+    if let Some(required) = schema.get("required").and_then(|value| value.as_array()) {
+        let names: Vec<&str> = required.iter().filter_map(|name| name.as_str()).collect();
+        text = format!("{text} with {}", names.join(", "));
+    }
+    text
+}
+
+/// `params.a.b[0].c` -> `--a.b.0.c`; None for the params object itself.
+fn flag_for_path(path: &str) -> Option<String> {
+    let rest = path.strip_prefix("params.")?;
+    let dotted = rest.replace('[', ".").replace(']', "");
+    Some(format!("--{dotted}"))
+}
+
+/// For a root anyOf/oneOf of required-only branches (addon.install): "--path or --package".
+fn required_alternatives(schema: &Value) -> Option<String> {
+    let options: Vec<String> = branches(schema)
+        .map(|branch| {
+            let names: Vec<String> = branch
+                .get("required")?
+                .as_array()?
+                .iter()
+                .filter_map(|name| name.as_str().map(|name| format!("--{name}")))
+                .collect();
+            (!names.is_empty()).then(|| names.join(" and "))
+        })
+        .collect::<Option<_>>()?;
+    (!options.is_empty()).then(|| options.join(" or "))
 }
 
 fn assign_positionals(
@@ -320,85 +554,70 @@ fn coerce_value(raw: &str, slot: &Slot<'_>, key: &str) -> Result<Value, CliError
         let options: Vec<String> = allowed.iter().map(|item| item.to_string()).collect();
         return Err(
             CliError::validation(format!("params.{key}: '{raw}' is not an allowed value"))
-                .with_hint(format!("Allowed values: {}", options.join(", "))),
+                .with_hint(format!(
+                    "Allowed values for --{key}: {}",
+                    options.join(", ")
+                )),
         );
     }
     Ok(value)
 }
 
+/// Read `raw` as the schema's type; a union tries its types in declared order.
 fn coerce_known(raw: &str, schema: &Value, key: &str) -> Result<Value, CliError> {
-    let raw_trimmed = raw.trim();
-    if raw_trimmed == "null" && allows_null(schema) {
+    if raw.trim() == "null" && allows_null(schema) {
         return Ok(Value::Null);
     }
-    let result = match schema_type(schema) {
-        Some("boolean") => match parse_bool(raw_trimmed) {
-            Some(value) => Value::Bool(value),
-            None => {
-                return Err(type_error(key, "boolean", raw))
-                    .map_err(|error| error.with_hint("Use true/false (or 1/0, yes/no)."));
-            }
-        },
-        Some("integer") => {
-            let value: i64 = raw_trimmed
-                .parse()
-                .map_err(|_| type_error(key, "integer", raw))?;
-            check_number_bounds(schema, value as f64, key, raw)?;
-            Value::from(value)
-        }
-        Some("number") => {
-            let value: f64 = raw_trimmed
-                .parse()
-                .map_err(|_| type_error(key, "number", raw))?;
-            if !value.is_finite() {
-                return Err(type_error(key, "number", raw));
-            }
-            check_number_bounds(schema, value, key, raw)?;
-            match serde_json::Number::from_f64(value) {
-                Some(number) => Value::Number(number),
-                None => return Err(type_error(key, "number", raw)),
-            }
-        }
-        Some("string") => {
-            check_string_bounds(schema, raw, key)?;
-            Value::String(raw.to_string())
-        }
-        Some("array") => {
-            let parsed: Value = serde_json::from_str(raw).map_err(|_| {
-                type_error(key, "array", raw)
-                    .with_hint(format!("Pass a JSON array, e.g. --{key} \"[0, 0, 0]\"."))
-            })?;
-            if !parsed.is_array() {
-                return Err(type_error(key, "array", raw));
-            }
-            parsed
-        }
-        Some("object") => {
-            let parsed: Value = serde_json::from_str(raw).map_err(|_| {
-                type_error(key, "object", raw)
-                    .with_hint(format!("Pass a JSON object, e.g. --{key} '{{\"x\": 1}}'."))
-            })?;
-            if !parsed.is_object() {
-                return Err(type_error(key, "object", raw));
-            }
-            parsed
-        }
-        Some("null") => {
-            return Err(type_error(key, "null", raw));
-        }
-        Some(_) | None => parse_open(raw),
-    };
-    Ok(result)
+    let types = flag_types(schema);
+    if types.is_empty() {
+        return Ok(parse_open(raw));
+    }
+    if let Some(value) = types.iter().find_map(|name| coerce_as(raw, name)) {
+        return Ok(value);
+    }
+    let expected = types.join(" or ");
+    let hints: Vec<String> = types.iter().map(|name| type_example(name, key)).collect();
+    Err(
+        CliError::validation(format!("params.{key}: expected {expected}, got '{raw}'"))
+            .with_hint(hints.join(" Or: ")),
+    )
+}
+
+fn coerce_as(raw: &str, name: &str) -> Option<Value> {
+    let trimmed = raw.trim();
+    match name {
+        "boolean" => parse_bool(trimmed).map(Value::Bool),
+        "integer" => trimmed.parse::<i64>().ok().map(Value::from),
+        "number" => trimmed
+            .parse::<f64>()
+            .ok()
+            .filter(|value| value.is_finite())
+            .and_then(serde_json::Number::from_f64)
+            .map(Value::Number),
+        "string" => Some(Value::String(raw.to_string())),
+        "array" => serde_json::from_str::<Value>(raw)
+            .ok()
+            .filter(|value| value.is_array()),
+        "object" => serde_json::from_str::<Value>(raw)
+            .ok()
+            .filter(|value| value.is_object()),
+        _ => None,
+    }
+}
+
+fn type_example(name: &str, key: &str) -> String {
+    match name {
+        "boolean" => format!("--{key} takes true/false (or 1/0, yes/no, on/off)."),
+        "integer" => format!("--{key} takes a whole number, e.g. --{key} 4."),
+        "number" => format!("--{key} takes a number, e.g. --{key} 0.5."),
+        "array" => format!("--{key} takes a JSON array, e.g. --{key} '[0, 0, 0]'."),
+        "object" => format!("--{key} takes a JSON object, e.g. --{key} '{{\"x\": 1}}'."),
+        other => format!("--{key} takes a {other}."),
+    }
 }
 
 fn parse_open(raw: &str) -> Value {
     serde_json::from_str(raw).unwrap_or_else(|_| Value::String(raw.to_string()))
-}
-
-fn type_error(key: &str, expected: &str, raw: &str) -> CliError {
-    CliError::validation(format!("params.{key}: expected {expected}, got '{raw}'")).with_hint(
-        format!("Run \"ba describe\" to inspect the type of '{key}'."),
-    )
 }
 
 fn parse_bool(raw: &str) -> Option<bool> {
@@ -409,14 +628,16 @@ fn parse_bool(raw: &str) -> Option<bool> {
     }
 }
 
-fn schema_type(schema: &Value) -> Option<&str> {
+/// The declared types other than null, in declared order; empty when the schema has no type.
+fn flag_types(schema: &Value) -> Vec<&str> {
     match schema.get("type") {
-        Some(Value::String(name)) => Some(name.as_str()),
+        Some(Value::String(name)) if name != "null" => vec![name.as_str()],
         Some(Value::Array(names)) => names
             .iter()
             .filter_map(|name| name.as_str())
-            .find(|name| *name != "null"),
-        _ => None,
+            .filter(|name| *name != "null")
+            .collect(),
+        _ => Vec::new(),
     }
 }
 
@@ -424,49 +645,8 @@ fn allows_null(schema: &Value) -> bool {
     match schema.get("type") {
         Some(Value::String(name)) => name == "null",
         Some(Value::Array(names)) => names.iter().any(|name| name.as_str() == Some("null")),
-        _ => schema
-            .get("anyOf")
-            .or_else(|| schema.get("oneOf"))
-            .and_then(|value| value.as_array())
-            .map(|branches| branches.iter().any(allows_null))
-            .unwrap_or(false),
+        _ => branches(schema).any(allows_null),
     }
-}
-
-fn check_number_bounds(schema: &Value, value: f64, key: &str, raw: &str) -> Result<(), CliError> {
-    if let Some(minimum) = schema.get("minimum").and_then(|value| value.as_f64())
-        && value < minimum
-    {
-        return Err(CliError::validation(format!(
-            "params.{key}: {raw} is below the minimum {minimum}"
-        )));
-    }
-    if let Some(maximum) = schema.get("maximum").and_then(|value| value.as_f64())
-        && value > maximum
-    {
-        return Err(CliError::validation(format!(
-            "params.{key}: {raw} is above the maximum {maximum}"
-        )));
-    }
-    Ok(())
-}
-
-fn check_string_bounds(schema: &Value, value: &str, key: &str) -> Result<(), CliError> {
-    if let Some(minimum) = schema.get("minLength").and_then(|value| value.as_u64())
-        && (value.chars().count() as u64) < minimum
-    {
-        return Err(CliError::validation(format!(
-            "params.{key}: must be at least {minimum} character(s)"
-        )));
-    }
-    if let Some(maximum) = schema.get("maxLength").and_then(|value| value.as_u64())
-        && (value.chars().count() as u64) > maximum
-    {
-        return Err(CliError::validation(format!(
-            "params.{key}: must be at most {maximum} character(s)"
-        )));
-    }
-    Ok(())
 }
 
 fn set_path(root: &mut Value, path: &[String], value: Value, key: &str) -> Result<(), CliError> {
@@ -489,6 +669,9 @@ fn set_path(root: &mut Value, path: &[String], value: Value, key: &str) -> Resul
                     }
                     _ => Err(CliError::validation(format!(
                         "--{key}: expected an array before index {segment}"
+                    ))
+                    .with_hint(format!(
+                        "Index {segment} needs an array there: set the whole array with --json, or drop the index from --{key}."
                     ))),
                 }
             } else {
@@ -503,142 +686,14 @@ fn set_path(root: &mut Value, path: &[String], value: Value, key: &str) -> Resul
                         set_path(entry, rest, value, key)
                     }
                     _ => Err(CliError::validation(format!(
-                        "--{key}: '{}' is not an object",
-                        segment
+                        "--{key}: '{segment}' is not an object"
+                    ))
+                    .with_hint(format!(
+                        "Set '{segment}' through an object: give the parent as a JSON object (--json) or drop '.{segment}' from --{key}."
                     ))),
                 }
             }
         }
-    }
-}
-
-fn validate_value(value: &Value, schema: &Value, path: &str, errors: &mut Vec<String>) {
-    let label = display_path(path);
-    if let Some(branches) = schema
-        .get("anyOf")
-        .or_else(|| schema.get("oneOf"))
-        .and_then(|value| value.as_array())
-    {
-        let matched = branches.iter().any(|branch| {
-            let mut branch_errors = Vec::new();
-            validate_value(value, branch, path, &mut branch_errors);
-            branch_errors.is_empty()
-        });
-        if !matched {
-            errors.push(format!("{label}: does not match any allowed schema"));
-        }
-        return;
-    }
-    if value.is_null() {
-        if allows_null(schema) {
-            return;
-        }
-        errors.push(format!("{label}: must not be null"));
-        return;
-    }
-    if let Some(expected) = schema_type(schema) {
-        let matches = match expected {
-            "object" => value.is_object(),
-            "array" => value.is_array(),
-            "string" => value.is_string(),
-            "boolean" => value.is_boolean(),
-            "integer" => value.as_i64().is_some() || value.as_u64().is_some(),
-            "number" => value.is_number(),
-            "null" => value.is_null(),
-            _ => true,
-        };
-        if !matches {
-            errors.push(format!("{label}: expected {expected}"));
-            return;
-        }
-    }
-    if let Some(allowed) = schema.get("enum").and_then(|value| value.as_array())
-        && !allowed.contains(value)
-    {
-        let options: Vec<String> = allowed.iter().map(|item| item.to_string()).collect();
-        errors.push(format!("{label}: must be one of {}", options.join(", ")));
-    }
-    if let (Some(object), Some(properties)) = (
-        value.as_object(),
-        schema.get("properties").and_then(|value| value.as_object()),
-    ) {
-        if let Some(required) = schema.get("required").and_then(|value| value.as_array()) {
-            for name in required.iter().filter_map(|name| name.as_str()) {
-                if !object.contains_key(name) {
-                    errors.push(format!(
-                        "{}: missing required parameter",
-                        join_path(path, name)
-                    ));
-                }
-            }
-        }
-        let closed = schema
-            .get("additionalProperties")
-            .and_then(|value| value.as_bool())
-            == Some(false);
-        for (name, child) in object {
-            let child_path = join_path(path, name);
-            match properties.get(name) {
-                Some(child_schema) => validate_value(child, child_schema, &child_path, errors),
-                None if closed => errors.push(format!("{child_path}: unexpected parameter")),
-                None => {}
-            }
-        }
-    }
-    if let (Some(array), Some(items)) = (value.as_array(), schema.get("items")) {
-        if let Some(minimum) = schema.get("minItems").and_then(|value| value.as_u64())
-            && (array.len() as u64) < minimum
-        {
-            errors.push(format!("{label}: needs at least {minimum} item(s)"));
-        }
-        if let Some(maximum) = schema.get("maxItems").and_then(|value| value.as_u64())
-            && (array.len() as u64) > maximum
-        {
-            errors.push(format!("{label}: allows at most {maximum} item(s)"));
-        }
-        for (index, item) in array.iter().enumerate() {
-            validate_value(item, items, &format!("{label}[{index}]"), errors);
-        }
-    }
-    if let Some(text) = value.as_str() {
-        if let Some(minimum) = schema.get("minLength").and_then(|value| value.as_u64())
-            && (text.chars().count() as u64) < minimum
-        {
-            errors.push(format!("{label}: must be at least {minimum} character(s)"));
-        }
-        if let Some(maximum) = schema.get("maxLength").and_then(|value| value.as_u64())
-            && (text.chars().count() as u64) > maximum
-        {
-            errors.push(format!("{label}: must be at most {maximum} character(s)"));
-        }
-    }
-    if let Some(number) = value.as_f64() {
-        if let Some(minimum) = schema.get("minimum").and_then(|value| value.as_f64())
-            && number < minimum
-        {
-            errors.push(format!("{label}: must be >= {minimum}"));
-        }
-        if let Some(maximum) = schema.get("maximum").and_then(|value| value.as_f64())
-            && number > maximum
-        {
-            errors.push(format!("{label}: must be <= {maximum}"));
-        }
-    }
-}
-
-fn display_path(path: &str) -> String {
-    if path.is_empty() {
-        "params".to_string()
-    } else {
-        path.to_string()
-    }
-}
-
-fn join_path(path: &str, name: &str) -> String {
-    if path.is_empty() {
-        name.to_string()
-    } else {
-        format!("{path}.{name}")
     }
 }
 

@@ -21,6 +21,35 @@ pub fn help(globals: &Globals) -> i32 {
     text.push_str("  ba daemon <start|stop|status|restart|list> [NAME | --all]\n");
     text.push_str("  ba job <list|status|wait|cancel> | pool <status|scale|prewarm> | config <get|set|reset>\n");
     text.push_str("  ba mcp\n\n");
+    text.push_str("Parameters:\n");
+    text.push_str("  --NAME VALUE, --NAME=VALUE  one typed flag per parameter, read as its schema type: a bare\n");
+    text.push_str("                              boolean flag is true, --a.b nests, null where allowed, a union\n");
+    text.push_str("                              type tries its types in declared order\n");
+    text.push_str("  --json OBJ, --params OBJ    the whole params object; OBJ may be '-' (stdin) or '@file'\n");
+    text.push_str("  Typed flags override that object per key wherever they stand; its other keys are kept.\n");
+    text.push_str(
+        "  Several --json/--params objects deep-merge in order, the later one winning per key.\n",
+    );
+    let own_params: Vec<&str> = registry
+        .all()
+        .into_iter()
+        .filter(|spec| {
+            spec.params_schema
+                .get("properties")
+                .and_then(|value| value.get("params"))
+                .is_some()
+        })
+        .map(|spec| spec.name.as_str())
+        .collect();
+    if !own_params.is_empty() {
+        text.push_str(&format!(
+            "  On {} --params sets their 'params' parameter; use --json there.\n",
+            own_params.join(", ")
+        ));
+    }
+    text.push_str(
+        "  Bad params fail locally (VALIDATION_ERROR, exit 2) naming the flag and how to fix it.\n\n",
+    );
     text.push_str("Global flags:\n");
     text.push_str("  (May appear anywhere on the command line before '--'.)\n");
     text.push_str(

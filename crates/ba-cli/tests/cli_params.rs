@@ -1,0 +1,326 @@
+//! Regression tests for typed flag coercion and local validation (tear P-CLI findings): the CLI
+//! validates with ba-spec's validator, reads union types in declared order, keeps root anyOf
+//! properties typed, lets typed flags win over --json wherever they stand, and gives every usage
+//! error a fix_hint naming the flag.
+
+use ba_cli::args;
+use ba_cli::error::CliError;
+use ba_cli::params::coerce_params_with_stdin;
+use ba_spec::{CommandExample, CommandSpec, SpecRegistry};
+use serde_json::{Value, json};
+
+fn spec(name: &str) -> CommandSpec {
+    SpecRegistry::find_command(name).expect("registered command")
+}
+
+fn run(name: &str, tokens: &[&str]) -> Result<Value, CliError> {
+    run_spec(&spec(name), tokens)
+}
+
+fn run_spec(spec: &CommandSpec, tokens: &[&str]) -> Result<Value, CliError> {
+    let tokens: Vec<String> = tokens.iter().map(|token| token.to_string()).collect();
+    coerce_params_with_stdin(spec, &tokens, &mut std::io::empty())
+}
+
+/// A usage error: VALIDATION_ERROR, exit 2, and a hint; `flag` named in the message or hint.
+fn rejected(result: Result<Value, CliError>, flag: Option<&str>) -> CliError {
+    let error = result.expect_err("must be rejected");
+    assert_eq!(error.code, "VALIDATION_ERROR", "{error:?}");
+    assert_eq!(error.exit, 2, "{error:?}");
+    let hint = error.fix_hint.clone().unwrap_or_default();
+    assert!(!hint.trim().is_empty(), "no fix_hint: {error:?}");
+    if let Some(flag) = flag {
+        assert!(
+            error.message.contains(flag) || hint.contains(flag),
+            "{flag} not named: {error:?}"
+        );
+    }
+    error
+}
+
+fn synthetic(params_schema: Value) -> CommandSpec {
+    CommandSpec {
+        name: "demo.apply".into(),
+        category: "demo".into(),
+        summary: "Demo".into(),
+        description: "Demo".into(),
+        when_to_use: "Tests".into(),
+        side_effects: "None".into(),
+        cost_hint: "< 1 ms".into(),
+        params_schema,
+        result_schema: json!({"type": "object", "properties": {}}),
+        examples: vec![CommandExample {
+            params: json!({}),
+            note: "Demo".into(),
+        }],
+        mutating: false,
+        returns_image: false,
+    }
+}
+
+#[test]
+fn one_of_needs_exactly_one_branch() {
+    rejected(
+        run(
+            "mesh.bmesh_ops",
+            &["--object", "Hero", "--json", r#"{"ops":[{}]}"#],
+        ),
+        Some("--ops.0"),
+    );
+}
+
+#[test]
+fn union_types_accept_every_member() {
+    run(
+        "compositor.apply",
+        &[
+            "--json",
+            r#"{"links":[{"from_socket":0,"to_socket":"Image"}]}"#,
+        ],
+    )
+    .expect("to_socket is string|integer");
+    let controls = r#"[{"name":"jaw","default":false},{"name":"tag","default":"a"}]"#;
+    run(
+        "rig.define_controls",
+        &["--object", "Hero", "--controls", controls],
+    )
+    .expect("default is number|boolean|string");
+}
+
+#[test]
+fn union_flag_text_tries_types_in_declared_order() {
+    let spec = synthetic(json!({
+        "type": "object",
+        "properties": {
+            "nb": {"type": ["number", "boolean"]},
+            "si": {"type": ["string", "integer"]},
+            "ni": {"type": ["integer", "null"]}
+        },
+        "additionalProperties": false
+    }));
+    assert_eq!(
+        run_spec(&spec, &["--nb", "false", "--si", "0", "--ni", "null"]).unwrap(),
+        json!({"nb": false, "si": "0", "ni": null})
+    );
+    assert_eq!(run_spec(&spec, &["--nb=2.5"]).unwrap(), json!({"nb": 2.5}));
+    let error = rejected(run_spec(&spec, &["--nb", "maybe"]), Some("--nb"));
+    assert!(error.message.contains("number or boolean"), "{error:?}");
+}
+
+#[test]
+fn alternatives_hint_says_what_is_accepted() {
+    let error = rejected(
+        run("material.create", &["--name", "M", "--base_color", "#zz"]),
+        Some("--base_color"),
+    );
+    let hint = error.fix_hint.unwrap_or_default();
+    assert!(
+        hint.contains("array") && hint.contains("string matching"),
+        "{hint}"
+    );
+}
+
+#[test]
+fn numeric_exclusive_bounds_are_checked() {
+    rejected(
+        run("camera.configure", &["--clip_end", "0"]),
+        Some("--clip_end"),
+    );
+}
+
+#[test]
+fn object_and_array_keywords_are_checked() {
+    rejected(
+        run(
+            "config.set",
+            &["--json", r#"{"gpu":false}"#, "--values", "{}"],
+        ),
+        Some("--values"),
+    );
+    rejected(
+        run("config.reset", &["--keys", r#"["gpu","gpu"]"#]),
+        Some("--keys"),
+    );
+    // additionalProperties given as a schema.
+    rejected(
+        run("anim.keyframe", &["--json", r#"{"batch":{"ka":"zz"}}"#]),
+        Some("--batch.ka"),
+    );
+    // minItems on an array schema without items.
+    rejected(
+        run(
+            "anim.keyframe",
+            &[
+                "--json",
+                r#"{"object":"Hero","data_path":"location","keys":[[1],[0,0]]}"#,
+            ],
+        ),
+        Some("--keys.0"),
+    );
+    // Tuple items.
+    rejected(
+        run(
+            "compositor.apply",
+            &["--json", r#"{"links":[{"to":[5,0]}]}"#],
+        ),
+        Some("--links.0.to"),
+    );
+}
+
+#[test]
+fn untyped_parameters_accept_null() {
+    assert_eq!(
+        run(
+            "rna.set",
+            &["--path", "scene.render.fps", "--value", "null"]
+        )
+        .unwrap(),
+        json!({"path": "scene.render.fps", "value": null})
+    );
+    run("rna.set", &["--json", r#"{"path":"x","value":null}"#]).expect("null via --json");
+}
+
+#[test]
+fn root_any_of_keeps_flags_typed_and_checks_alternatives() {
+    assert_eq!(
+        run("addon.install", &["--path", "/tmp/a.zip", "--enable=false"]).unwrap(),
+        json!({"path": "/tmp/a.zip", "enable": false})
+    );
+    let error = rejected(run("addon.install", &["--enable=false"]), None);
+    let hint = error.fix_hint.unwrap_or_default();
+    assert!(
+        hint.contains("--path") && hint.contains("--package"),
+        "{hint}"
+    );
+    rejected(
+        run("addon.install", &["--path", "/tmp/a.zip", "--enable=zza"]),
+        Some("--enable"),
+    );
+    assert_eq!(
+        run("addon.install", &["--path", "/tmp/a.zip", "--enable"]).unwrap(),
+        json!({"path": "/tmp/a.zip", "enable": true})
+    );
+    rejected(
+        run("addon.install", &["--json", r#"{"path":7}"#]),
+        Some("--path"),
+    );
+}
+
+#[test]
+fn a_parameter_named_params_takes_the_params_flag() {
+    assert_eq!(
+        run(
+            "object.create",
+            &["--type", "uv_sphere", "--params", r#"{"segments":48}"#]
+        )
+        .unwrap(),
+        json!({"type": "uv_sphere", "params": {"segments": 48}})
+    );
+    assert_eq!(
+        run(
+            "python.exec",
+            &["--json", r#"{"code":"result = params"}"#, "--params={}"]
+        )
+        .unwrap(),
+        json!({"code": "result = params", "params": {}})
+    );
+    rejected(
+        run("python.exec", &["--code", "x", "--params", "[1]"]),
+        Some("--params"),
+    );
+    // Commands without a 'params' parameter keep --params as the whole-object source.
+    assert_eq!(
+        run("addon.disable", &["--params", r#"{"module":"m"}"#]).unwrap(),
+        json!({"module": "m"})
+    );
+}
+
+#[test]
+fn typed_flags_beat_json_wherever_they_stand() {
+    assert_eq!(
+        run(
+            "config.reset",
+            &["--persist=false", "--json", r#"{"persist":true}"#]
+        )
+        .unwrap(),
+        json!({"persist": false})
+    );
+    assert_eq!(
+        run(
+            "anim.keyframe",
+            &[
+                "--keys=[[0,0]]",
+                "--json",
+                r#"{"object":"Hero","data_path":"location","keys":[[0,0,0]]}"#
+            ]
+        )
+        .unwrap(),
+        json!({"object": "Hero", "data_path": "location", "keys": [[0, 0]]})
+    );
+    // Two whole-object sources deep-merge, the later one winning per key.
+    assert_eq!(
+        run(
+            "camera.configure",
+            &[
+                "--json",
+                r#"{"name":"A","lens":35}"#,
+                "--params",
+                r#"{"lens":50}"#
+            ]
+        )
+        .unwrap(),
+        json!({"name": "A", "lens": 50})
+    );
+}
+
+#[test]
+fn usage_errors_carry_a_hint_naming_the_flag() {
+    for (argv, flag) in [
+        (&["--session=", "session.ping"][..], "--session"),
+        (&["--socket=", "session.ping"][..], "--socket"),
+        (&["--runtime-dir=", "session.ping"][..], "--runtime-dir"),
+        (&["--timeout", "0", "session.ping"][..], "--timeout"),
+        (&["--timeout=0ms", "session.ping"][..], "--timeout"),
+        (&["--pretty=maybe", "session.ping"][..], "--pretty"),
+        (&["--no-start=2", "session.ping"][..], "--no-start"),
+    ] {
+        let argv: Vec<String> = argv.iter().map(|arg| arg.to_string()).collect();
+        let error = args::parse(&argv).expect_err("bad global");
+        assert_eq!(error.code, "PARSE_ERROR");
+        let hint = error.fix_hint.clone().unwrap_or_default();
+        assert!(!hint.is_empty(), "{error:?}");
+        assert!(
+            error.message.contains(flag) || hint.contains(flag),
+            "{error:?}"
+        );
+    }
+
+    rejected(run("session.ping", &["--json"]), Some("--json"));
+    rejected(run("session.ping", &["--params"]), Some("--params"));
+    for bad in ["[1]", "3", r#""s""#, "null"] {
+        rejected(
+            run("session.ping", &[&format!("--json={bad}")]),
+            Some("--json"),
+        );
+    }
+    rejected(
+        run(
+            "session.ping",
+            &["--json", "@/nonexistent-ba-cli-test/p.json"],
+        ),
+        Some("--json"),
+    );
+    rejected(run("render.preview", &["--samples=0"]), Some("--samples"));
+    rejected(run("addon.disable", &["--module="]), Some("--module"));
+    rejected(
+        run("camera.configure", &["--name", "Cam", "--name.inner", "1"]),
+        Some("--name.inner"),
+    );
+    rejected(
+        run(
+            "camera.configure",
+            &["--json", r#"{"location":5}"#, "--location.0", "1"],
+        ),
+        Some("--location.0"),
+    );
+}

@@ -18,6 +18,9 @@
 //!   * None of the 77 registered commands declare a top-level parameter named
 //!     after a global flag; if a command ever needs a literal parameter with a
 //!     matching name, pass it via `--json '{...}'` or after `--`.
+//!   * `--params` is an alias of `--json` except on commands that declare a
+//!     parameter named `params` (python.exec, python.run_file, object.create),
+//!     where it is that parameter's typed flag; see `params.rs`.
 
 use crate::error::CliError;
 use std::path::PathBuf;
@@ -340,12 +343,16 @@ fn apply_global(globals: &mut Globals, name: &str, value: Option<String>) -> Res
         }
         "pretty" => {
             globals.pretty = parse_bool(&value).ok_or_else(|| {
-                CliError::parse(format!("--pretty expects true/false, got '{value}'"))
+                CliError::parse(format!("--pretty expects true/false, got '{value}'")).with_hint(
+                    "Use a bare --pretty, or --pretty=true|false (also 1/0, yes/no, on/off).",
+                )
             })?;
         }
         "no-start" => {
             globals.no_start = parse_bool(&value).ok_or_else(|| {
-                CliError::parse(format!("--no-start expects true/false, got '{value}'"))
+                CliError::parse(format!("--no-start expects true/false, got '{value}'")).with_hint(
+                    "Use a bare --no-start, or --no-start=true|false (also 1/0, yes/no, on/off).",
+                )
             })?;
         }
         other => {
@@ -358,7 +365,16 @@ fn apply_global(globals: &mut Globals, name: &str, value: Option<String>) -> Res
 
 fn non_empty(flag: &str, value: String) -> Result<String, CliError> {
     if value.is_empty() {
-        Err(CliError::parse(format!("--{flag} must not be empty")))
+        let example = match flag {
+            "session" => "--session hero",
+            "socket" => "--socket /path/to/daemon.sock",
+            _ => "--runtime-dir /path/to/runtime",
+        };
+        Err(
+            CliError::parse(format!("--{flag} must not be empty")).with_hint(format!(
+                "Pass a value, e.g. {example}, or leave --{flag} out."
+            )),
+        )
     } else {
         Ok(value)
     }
@@ -386,9 +402,11 @@ fn parse_timeout(raw: &str) -> Result<u64, CliError> {
             .with_hint("Use milliseconds (600000) or a suffix (600s, 50ms).")
     })?;
     if !value.is_finite() || value <= 0.0 {
-        return Err(CliError::parse(format!(
-            "--timeout must be positive, got '{raw}'"
-        )));
+        return Err(
+            CliError::parse(format!("--timeout must be positive, got '{raw}'")).with_hint(
+                "Use a positive duration in milliseconds (600000) or with a suffix (600s, 50ms).",
+            ),
+        );
     }
     Ok((value * multiplier).round() as u64)
 }
