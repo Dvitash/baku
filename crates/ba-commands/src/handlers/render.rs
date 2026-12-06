@@ -2292,6 +2292,7 @@ pub fn handle_contact_sheet(
     let frames = resolve_frames(params, scene_start, scene_end)?;
     let labels = resolve_labels(params, &frames, || timeline_markers(eng))?;
     let warmup = get_bool(params, "warmup")?.unwrap_or(false);
+    let inline_thumbnail = get_bool(params, "inline_thumbnail")?.unwrap_or(false);
     let title = get_str(params, "title")?
         .map(str::trim)
         .filter(|t| !t.is_empty());
@@ -2542,6 +2543,24 @@ pub fn handle_contact_sheet(
     };
     let compose_ms = ms_since(compose_start);
     let stats = image_stats_json(&out)?;
+    let (thumbnail_base64, thumbnail_width, thumbnail_height) = if inline_thumbnail {
+        let thumb_err = |e: String| {
+            CommandError::new(
+                ErrorCode::InternalError,
+                format!("Could not make the contact-sheet thumbnail: {e}"),
+            )
+        };
+        let thumb = ba_imaging::make_thumbnail_rgb8(&out, ctx.config.inline_thumbnail_max_dim)
+            .map_err(thumb_err)?;
+        let png = ba_imaging::encode_png_rgb8(&thumb).map_err(thumb_err)?;
+        (
+            json!(base64_encode(&png)),
+            json!(thumb.width()),
+            json!(thumb.height()),
+        )
+    } else {
+        (Value::Null, Value::Null, Value::Null)
+    };
 
     let requested = frames.len() as f64;
     // Per-frame times come from the frame-write callbacks; fall back to the call average if
@@ -2606,6 +2625,9 @@ pub fn handle_contact_sheet(
         "preview_mode": mode,
         "stats": stats,
         "requested_frames": requested,
+        "thumbnail_base64": thumbnail_base64,
+        "thumbnail_width": thumbnail_width,
+        "thumbnail_height": thumbnail_height,
     }))
 }
 

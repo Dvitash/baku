@@ -4629,8 +4629,10 @@ Render a grid contact sheet of sampled frames with pixel-font frame or custom la
 
 | Field | Type | Description |
 | --- | --- | --- |
+| `anim_frames_rendered` | integer | Frames Blender reported rendering for the tiles (excluding the warm-up frame). |
 | `bytes` | integer | — |
 | `cols` | integer | — |
+| `compose_ms` | number | Time spent tiling, labelling and encoding the sheet in milliseconds. |
 | `engine` | string | Render engine the tiles used. |
 | `first_frame_ms` | null | number | Wall time of the first tile, measured from the render call start to its file write: includes render setup (depsgraph sync) and any shader compilation. |
 | `first_render_in_session` | boolean | True when this was the first render with this engine in this daemon process (and warmup was off), so the first tile includes one-off shader compilation. |
@@ -4639,14 +4641,29 @@ Render a grid contact sheet of sampled frames with pixel-font frame or custom la
 | `frames` | array<integer> | — |
 | `height` | integer | — |
 | `label_position` | enum("over" | "above" | "none") | Resolved label placement. |
+| `label_scale` | integer | Pixel-font scale used (auto-sized when label_scale was 0). |
 | `labels` | array<string> | Label drawn on each tile, in grid order (custom text or the F001-style frame label). |
 | `path` | string | — |
+| `planned_frames` | integer | Frames in that stepped range (anim) or in the requested list (anim_per_frame). |
 | `preview_mode` | enum("scene" | "workbench" | "eevee_fast" | "eevee_full") | — |
+| `render_mode` | enum("anim" | "anim_per_frame") | Shape of the frame list: anim when it fits one stepped range (gcd of the gaps, at most 4x the requested frames), anim_per_frame otherwise. Either way the tiles are rendered by one call over exactly the requested frames. |
+| `requested_frames` | number | Number of frames requested. |
 | `rows` | integer | — |
+| `stats` | object | Pixel luminance statistics computed in pure Rust from the written image. |
+| `stats.clipped_pct` | number | Percentage of pixels at or above full white. |
+| `stats.height` | integer | — |
+| `stats.is_blank` | boolean | True when the frame is essentially black or uniform (likely a failed render or bad framing). |
+| `stats.max_luma` | number | Maximum luminance in 0..1. |
+| `stats.mean_luma` | number | Mean luminance in 0..1. |
+| `stats.min_luma` | number | Minimum luminance in 0..1. |
+| `stats.std_luma` | number | Luminance standard deviation. |
+| `stats.width` | integer | — |
 | `steady_frame_ms` | null | number | Mean wall time of the tiles after the first; null with a single tile. |
 | `thumbnail_base64` | null | string | Base64 PNG thumbnail when inline_thumbnail=true, else null. |
 | `thumbnail_height` | integer | null | — |
 | `thumbnail_width` | integer | null | — |
+| `tile_height` | integer | Tile height in pixels. |
+| `tile_width` | integer | Tile width in pixels. |
 | `title` | null | string | Header title, or null. |
 | `total_ms` | number | — |
 | `warmup_ms` | null | number | first_frame_ms - steady_frame_ms (>= 0): the one-off warm-up the first tile paid, mostly shader compilation on a cold daemon. An estimate, not a direct compile-time measurement. |

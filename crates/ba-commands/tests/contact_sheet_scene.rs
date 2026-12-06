@@ -100,7 +100,22 @@ fn contact_sheet_renders_like_render_frame_and_results_carry_plain_stats() {
     let sheet = ok(
         "render.contact_sheet",
         json!({"frames": [1, 2], "cols": 2, "tile_width": W, "tile_height": H, "border": BORDER,
-               "label_position": "none", "out": sheet_path}),
+               "label_position": "none", "inline_thumbnail": true, "out": sheet_path}),
+    );
+    // Every field it returns is documented.
+    let errors = ba_spec::validate_params(
+        &sheet,
+        &specs.get("render.contact_sheet").unwrap().result_schema,
+    );
+    assert!(
+        errors.is_empty(),
+        "result does not match its schema: {errors:?}\n{sheet}"
+    );
+    assert!(
+        sheet["thumbnail_base64"]
+            .as_str()
+            .is_some_and(|b| !b.is_empty()),
+        "{sheet}"
     );
     assert_eq!(sheet["preview_mode"], "scene", "{sheet}");
     assert_eq!(sheet["engine"], "CYCLES", "{sheet}");
