@@ -3,9 +3,8 @@ use serde_json::{Value, json};
 
 const JOB_STATUSES: [&str; 5] = ["queued", "running", "succeeded", "failed", "cancelled"];
 
-const JOB_REQUIRED: [&str; 21] = [
+const JOB_REQUIRED: [&str; 20] = [
     "job_id",
-    "id",
     "name",
     "cmd",
     "kind",
@@ -30,7 +29,6 @@ const JOB_REQUIRED: [&str; 21] = [
 fn job_fields() -> serde_json::Map<String, Value> {
     match json!({
         "job_id": {"type": "string", "minLength": 1, "description": "Opaque job id returned by the command that enqueued it."},
-        "id": {"type": "string", "description": "Alias of job_id (same value); the daemon's internal record id."},
         "name": {"type": "string", "description": "Caller-supplied job name from \"job\": {\"name\": ...} on submit, or \"\" when unnamed."},
         "cmd": {"type": "string", "description": "Command name that the job runs, for example render.sequence."},
         "kind": {"type": "string", "enum": ["command", "prewarm", "selftest"], "description": "Job flavour: a normal command, pool.prewarm, or daemon.selftest."},
@@ -119,29 +117,24 @@ fn status_filter_schema() -> Value {
             {"type": "string", "enum": statuses.clone()},
             {"type": "array", "items": {"type": "string", "enum": statuses}, "minItems": 1}
         ],
-        "description": "Only return jobs in these states; accepts one status or a list."
+        "description": "Only return jobs in these states; accepts one state or a list."
     })
 }
 
 pub fn specs() -> Vec<CommandSpec> {
-    let mut state_filter = status_filter_schema();
-    state_filter["description"] = json!(
-        "Alias of `status`; accepts one status or a list. When both `status` and `state` are given, a job must match both."
-    );
     vec![
         CommandSpec {
             name: "job.list".into(),
             category: "job".into(),
             summary: "List background jobs with state, progress, priority and timing. Use job.status for one job's result and job.wait to block until a job finishes.".into(),
-            description: "Returns the daemon's job queue newest-submitted first: each job's id, command name and kind, state (queued/running/succeeded/failed/cancelled), priority (higher runs first: critical 20, high 10, normal 5, low 0; ties FIFO), created/started/finished times, 0..1 progress, frame counters and stage label. Optional status filtering and a result limit keep lists small. Long renders, bakes, contact sheets and scripts run as jobs so the daemon keeps serving other clients while they run. Ordering: a synchronous scene-plane command (anything that reads or writes Blender or scene state) runs only after every job queued before it, so a read sent after a background write sees that write. Control-plane commands (job.list/status/wait/cancel, session.ping, session.shutdown, config.get, pool.status) are answered at once, even while a job runs or others are queued. `ba describe <cmd>` shows each command's plane.".into(),
+            description: "Returns the daemon's job queue newest-submitted first: each job's id, command name and kind, state (queued/running/succeeded/failed/cancelled), priority (higher runs first: critical 20, high 10, normal 5, low 0; ties FIFO), created/started/finished times, 0..1 progress, frame counters and stage label. Optional state filtering and a result limit keep lists small. Long renders, bakes, contact sheets and scripts run as jobs so the daemon keeps serving other clients while they run. Ordering: a synchronous scene-plane command (anything that reads or writes Blender or scene state) runs only after every job queued before it, so a read sent after a background write sees that write. Control-plane commands (job.list/status/wait/cancel, session.ping, session.shutdown, config.get, pool.status) are answered at once, even while a job runs or others are queued. `ba describe <cmd>` shows each command's plane.".into(),
             when_to_use: "Use to discover job ids, check what is queued or running before submitting more work, or see why a previous job ended. Use job.status for one job including its result/error; job.wait to block until it finishes; job.cancel to stop it. Use pool.status for warm worker health rather than job state.".into(),
             side_effects: "None; read-only. Terminal jobs stay listed until the daemon restarts or its job history is trimmed.".into(),
             cost_hint: "Cheap; answered while jobs run.".into(),
             params_schema: json!({
                 "type": "object",
                 "properties": {
-                    "status": status_filter_schema(),
-                    "state": state_filter,
+                    "state": status_filter_schema(),
                     "cmd": {"type": "string", "minLength": 1, "description": "Only return jobs submitted for this command name, e.g. render.final."},
                     "limit": {"type": "integer", "minimum": 1, "maximum": 1000, "default": 50, "description": "Maximum jobs to return (newest first)."}
                 },
@@ -162,8 +155,8 @@ pub fn specs() -> Vec<CommandSpec> {
             }),
             examples: vec![
                 CommandExample { params: json!({}), note: "List the newest 50 jobs.".into() },
-                CommandExample { params: json!({"status": "running", "limit": 10}), note: "Show only currently running jobs.".into() },
-                CommandExample { params: json!({"status": ["queued", "failed"]}), note: "Find queued work and recent failures.".into() },
+                CommandExample { params: json!({"state": "running", "limit": 10}), note: "Show only currently running jobs.".into() },
+                CommandExample { params: json!({"state": ["queued", "failed"]}), note: "Find queued work and recent failures.".into() },
             ],
             mutating: false,
             returns_image: false,
@@ -197,7 +190,7 @@ pub fn specs() -> Vec<CommandSpec> {
             name: "job.wait".into(),
             category: "job".into(),
             summary: "Block until a job finishes, or timeout_s passes, and return its record with the result or error. Use this instead of sleep loops or polling job.status.".into(),
-            description: "Waits for a job to finish and then returns the same full record as job.status plus timed_out. The daemon keeps serving other clients while this connection blocks. timeout_s is in seconds (default 600; sub-second values such as 0.2 are allowed) and takes precedence over the timeout_ms alias; 0 returns immediately. If the job is still queued/running at the deadline, the call returns the current record with timed_out=true and does not cancel the job; when the job finished, timed_out is false. Call job.wait again to keep waiting. Raises NOT_FOUND for an unknown job id.".into(),
+            description: "Waits for a job to finish and then returns the same full record as job.status plus timed_out. The daemon keeps serving other clients while this connection blocks. timeout_s is in seconds (default 600; sub-second values such as 0.2 are allowed); 0 returns immediately. If the job is still queued/running at the deadline, the call returns the current record with timed_out=true and does not cancel the job; when the job finished, timed_out is false. Call job.wait again to keep waiting. Raises NOT_FOUND for an unknown job id.".into(),
             when_to_use: "Use instead of polling job.status after submitting a long render, bake, or script when you need the result before continuing. Use job.status for a non-blocking check; use job.cancel to stop long work. Keep timeout_s just above the expected duration and retry on timeout.".into(),
             side_effects: "None on the job; blocks this client connection and its thread until completion or timeout. Other clients are unaffected.".into(),
             cost_hint: "No CPU while waiting; returns as soon as the job ends or the timeout passes.".into(),
@@ -205,8 +198,7 @@ pub fn specs() -> Vec<CommandSpec> {
                 "type": "object",
                 "properties": {
                     "job_id": {"type": "string", "minLength": 1, "description": "Job id to wait for."},
-                    "timeout_s": {"type": "number", "minimum": 0, "maximum": 86400, "default": 600, "description": "Maximum seconds to wait (0 returns immediately; takes precedence over timeout_ms)."},
-                    "timeout_ms": {"type": "integer", "minimum": 0, "maximum": 86400000, "description": "Maximum milliseconds to wait (alias for timeout_s; ignored when timeout_s is present)."},
+                    "timeout_s": {"type": "number", "minimum": 0, "maximum": 86400, "default": 600, "description": "Maximum seconds to wait (0 returns immediately)."},
                     "stream_progress": {"type": "boolean", "default": false, "description": "Stream ProgressEvent frames while waiting."}
                 },
                 "required": ["job_id"],
@@ -237,7 +229,7 @@ pub fn specs() -> Vec<CommandSpec> {
             name: "job.cancel".into(),
             category: "job".into(),
             summary: "Request cancellation of a queued or running background job; a running render stops after its current frame. Use job.list to find job ids.".into(),
-            description: "Marks a queued job cancelled immediately, or asks a running job to stop at its next safe point (the in-flight frame/finish callback, or Blender's render cancel for renders). Cancellation is cooperative: renders, sequences and other frame/step loops check at their checkpoints, but a running python.exec, object.* or other command with no checkpoint has no safe point and runs to completion (reporting succeeded). Returns {job_id, cancelled, status}: whether a stop was newly requested and the job's status immediately after the request. Terminal jobs are left untouched: cancelled=false and the existing status is returned. Cancelling never rolls back scene edits already applied by the job.".into(),
+            description: "Marks a queued job cancelled immediately, or asks a running job to stop at its next safe point (the in-flight frame/finish callback, or Blender's render cancel for renders). Cancellation is cooperative: renders, sequences and other frame/step loops check at their checkpoints, but a running python.exec, object.* or other command with no checkpoint has no safe point and runs to completion (reporting succeeded). Returns {job_id, cancelled, state}: whether a stop was newly requested and the job's state immediately after the request. Terminal jobs are left untouched: cancelled=false and the existing state is returned. Cancelling never rolls back scene edits already applied by the job.".into(),
             when_to_use: "Use to stop a long render, bake, or script that is no longer needed, or to clear queued work before a higher-priority task. Use job.wait when you want the result; job.list to find the id. For a hung daemon rather than a job, use session.shutdown.".into(),
             side_effects: "Changes job state; a running job may still write partial output files before stopping. Does not undo scene changes the job already made. Does not kill worker daemons.".into(),
             cost_hint: "Cheap to request.".into(),
@@ -254,9 +246,9 @@ pub fn specs() -> Vec<CommandSpec> {
                 "properties": {
                     "job_id": {"type": "string"},
                     "cancelled": {"type": "boolean", "description": "True when cancellation was newly requested (false for already-terminal jobs)."},
-                    "status": {"type": "string", "enum": JOB_STATUSES, "description": "Job status immediately after the request (a running job stays running until it reaches its safe point)."}
+                    "state": {"type": "string", "enum": JOB_STATUSES, "description": "Job state immediately after the request (a running job stays running until it reaches its safe point)."}
                 },
-                "required": ["job_id", "cancelled", "status"]
+                "required": ["job_id", "cancelled", "state"]
             }),
             examples: vec![
                 CommandExample { params: json!({"job_id": "job-0007"}), note: "Stop an unneeded render.".into() },

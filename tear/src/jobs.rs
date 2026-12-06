@@ -128,7 +128,7 @@ pub enum Edit {
 
 #[derive(Serialize, Deserialize, Debug, Clone)]
 pub struct Filter {
-    /// "state" or "status" (both documented for job.list).
+    /// "state", or the deprecated "status" (the same filter, answered with a warning).
     key: String,
     /// One state or a list of states.
     value: Value,
@@ -837,7 +837,7 @@ fn apply_cancel(m: &mut Model, job: usize, reply: &Reply, after: &Reply) -> Resu
             r["job_id"].clone(),
         ));
     }
-    let status = r["status"].as_str().unwrap_or_default().to_string();
+    let status = r["state"].as_str().unwrap_or_default().to_string();
     let Some(cancelled) = r["cancelled"].as_bool() else {
         return Err(fail("M-JOB-2@cancel", format!("no cancelled flag: {r}")));
     };
@@ -1469,12 +1469,12 @@ impl Jobs {
                 let cancel = out.replies[4].clone().expect_ok("M-JOB-2")?;
                 // Seen running before the ping; a ping (or cancel) that waited for the job
                 // would come back after it ended, and the next view would be terminal.
-                if after["state"] != "running" || cancel["status"] != "running" {
+                if after["state"] != "running" || cancel["state"] != "running" {
                     return Err(fail(
                         "M-JOB-1@control",
                         format!(
                             "{}: a {LONG_STEPS}×{LONG_STEP_MS} ms selftest seen running, then after session.ping job.status says {} and job.cancel says {}",
-                            m.jobs[i].id, after["state"], cancel["status"]
+                            m.jobs[i].id, after["state"], cancel["state"]
                         ),
                     ));
                 }

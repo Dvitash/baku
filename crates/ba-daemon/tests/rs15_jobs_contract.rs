@@ -275,7 +275,7 @@ fn client_scenario(socket: &Path) {
     );
     assert_eq!(terminal_cancel["job_id"], job);
     assert_eq!(terminal_cancel["cancelled"], false);
-    assert_eq!(terminal_cancel["status"], "succeeded");
+    assert_eq!(terminal_cancel["state"], "succeeded");
     validate_result(&registry, "job.cancel", &terminal_cancel);
 
     // Cancel a queued job: cancelled=true and it never starts.
@@ -304,7 +304,7 @@ fn client_scenario(socket: &Path) {
         "job.cancel queued",
     );
     assert_eq!(queued_cancel["cancelled"], true);
-    assert_eq!(queued_cancel["status"], "cancelled");
+    assert_eq!(queued_cancel["state"], "cancelled");
     validate_result(&registry, "job.cancel", &queued_cancel);
     let doomed_done = ok(
         client.call("job.wait", json!({ "job_id": doomed, "timeout_s": 0 })),

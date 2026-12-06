@@ -38,9 +38,7 @@ pub const MAX_WAIT_MS: u64 = 86_400_000;
 
 /// Filtering for `job.list`.
 ///
-/// The spec declares both `status` and `state` as the same filter, each
-/// accepting either one status or a list of statuses; both are honoured here
-/// (when both are given, a job must match both).
+/// `state` accepts one state or a list of states.
 #[derive(Debug, Clone, Default)]
 pub struct JobFilter {
     /// Normalised states a job must be in; `None` means any state.
@@ -51,15 +49,7 @@ pub struct JobFilter {
 
 impl JobFilter {
     pub fn from_params(params: &Value) -> Self {
-        let states = parse_state_filter(params.get("status"))
-            .map(|status| match parse_state_filter(params.get("state")) {
-                Some(state) => status
-                    .into_iter()
-                    .filter(|s| state.contains(s))
-                    .collect::<Vec<_>>(),
-                None => status,
-            })
-            .or_else(|| parse_state_filter(params.get("state")));
+        let states = parse_state_filter(params.get("state"));
         let cmd = params
             .get("cmd")
             .and_then(|v| v.as_str())
@@ -183,14 +173,7 @@ pub fn wait_timeout_from_params(params: &Value, default_ms: u64) -> Duration {
         .get("timeout_s")
         .and_then(Value::as_f64)
         .filter(|secs| secs.is_finite());
-    let ms = match from_secs {
-        Some(secs) => secs * 1000.0,
-        None => params
-            .get("timeout_ms")
-            .and_then(Value::as_f64)
-            .filter(|ms| ms.is_finite())
-            .unwrap_or(default_ms as f64),
-    };
+    let ms = from_secs.map_or(default_ms as f64, |secs| secs * 1000.0);
     let ms = ms.clamp(0.0, MAX_WAIT_MS as f64).round() as u64;
     Duration::from_millis(ms)
 }
@@ -713,15 +696,18 @@ mod tests {
     #[test]
     fn filter_and_state_helpers() {
         let f = JobFilter::from_params(
-            &json!({"status": ["queued", "Failed"], "state": "failed", "cmd": "render.sequence", "limit": 5}),
+            &json!({"state": ["queued", "Failed"], "cmd": "render.sequence", "limit": 5}),
         );
-        assert_eq!(f.states.as_deref(), Some(&["failed".to_string()][..]));
+        assert_eq!(
+            f.states.as_deref(),
+            Some(&["queued".to_string(), "failed".to_string()][..])
+        );
         assert_eq!(f.cmd.as_deref(), Some("render.sequence"));
         assert_eq!(f.limit, Some(5));
 
-        let single = JobFilter::from_params(&json!({"status": "queued"}));
+        let single = JobFilter::from_params(&json!({"state": "queued"}));
         assert_eq!(single.states.as_deref(), Some(&["queued".to_string()][..]));
-        // `state` is the spec's alias for `status`, and aliases normalise.
+        // State value aliases normalise.
         let alias = JobFilter::from_params(&json!({"state": "Done"}));
         assert_eq!(
             alias.states.as_deref(),
@@ -734,7 +720,7 @@ mod tests {
         assert_eq!(normalize_state("Done"), "succeeded");
         assert!(is_terminal_state("cancelled"));
         assert!(!is_terminal_state("queued"));
-        let d = wait_timeout_from_params(&json!({"timeout_ms": 999_999_999}), 10);
+        let d = wait_timeout_from_params(&json!({"timeout_s": 999_999_999}), 10);
         assert_eq!(d, Duration::from_millis(MAX_WAIT_MS));
         assert_eq!(
             wait_timeout_from_params(&json!({}), 10),
@@ -751,7 +737,7 @@ mod tests {
     }
 
     #[test]
-    fn wait_timeout_honours_timeout_s_and_alias() {
+    fn wait_timeout_honours_timeout_s() {
         // Documented default is 600 s, not the old 60 s.
         assert_eq!(DEFAULT_WAIT_MS, 600_000);
         assert_eq!(
@@ -771,26 +757,13 @@ mod tests {
             wait_timeout_from_params(&json!({"timeout_s": 0}), DEFAULT_WAIT_MS),
             Duration::ZERO
         );
-        // timeout_ms stays a working alias.
-        assert_eq!(
-            wait_timeout_from_params(&json!({"timeout_ms": 250}), DEFAULT_WAIT_MS),
-            Duration::from_millis(250)
-        );
-        // timeout_s wins when both are present.
-        assert_eq!(
-            wait_timeout_from_params(
-                &json!({"timeout_s": 2, "timeout_ms": 90_000}),
-                DEFAULT_WAIT_MS
-            ),
-            Duration::from_secs(2)
-        );
         // Values are clamped to the spec range (0..=86400 s).
         assert_eq!(
             wait_timeout_from_params(&json!({"timeout_s": 90_000}), DEFAULT_WAIT_MS),
             Duration::from_millis(MAX_WAIT_MS)
         );
         assert_eq!(
-            wait_timeout_from_params(&json!({"timeout_ms": -5}), DEFAULT_WAIT_MS),
+            wait_timeout_from_params(&json!({"timeout_s": -5}), DEFAULT_WAIT_MS),
             Duration::ZERO
         );
         assert_eq!(

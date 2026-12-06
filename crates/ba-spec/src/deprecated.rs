@@ -54,6 +54,14 @@ pub const DEPRECATED_PARAMS: &[DeprecatedParam] = &[
     rename("object.join", "sources", "objects"),
     rename("material.create", "assign_to", "objects"),
     rename("snapshot.branch", "branch", "name"),
+    rename("job.list", "status", "state"),
+    DeprecatedParam {
+        command: "job.wait",
+        items_of: None,
+        old: "timeout_ms",
+        canonical: "timeout_s",
+        convert: Convert::Scale(0.001),
+    },
     DeprecatedParam {
         command: "anim.keyframe",
         items_of: None,

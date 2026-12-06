@@ -110,7 +110,7 @@ fn client_scenario(socket: &Path, config_path: &Path) {
         &mut stream,
         "job.wait",
         json!({"job_id": "a", "timeout_ms": -1}),
-        &["params.timeout_ms"],
+        &["params.timeout_s"],
     );
     assert_invalid(
         &mut stream,

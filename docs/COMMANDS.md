@@ -2548,7 +2548,7 @@ Also accepts the [job options](#job-options) to run as a background job.
 
 Request cancellation of a queued or running background job; a running render stops after its current frame. Use job.list to find job ids.
 
-**Description:** Marks a queued job cancelled immediately, or asks a running job to stop at its next safe point (the in-flight frame/finish callback, or Blender's render cancel for renders). Cancellation is cooperative: renders, sequences and other frame/step loops check at their checkpoints, but a running python.exec, object.* or other command with no checkpoint has no safe point and runs to completion (reporting succeeded). Returns {job_id, cancelled, status}: whether a stop was newly requested and the job's status immediately after the request. Terminal jobs are left untouched: cancelled=false and the existing status is returned. Cancelling never rolls back scene edits already applied by the job.
+**Description:** Marks a queued job cancelled immediately, or asks a running job to stop at its next safe point (the in-flight frame/finish callback, or Blender's render cancel for renders). Cancellation is cooperative: renders, sequences and other frame/step loops check at their checkpoints, but a running python.exec, object.* or other command with no checkpoint has no safe point and runs to completion (reporting succeeded). Returns {job_id, cancelled, state}: whether a stop was newly requested and the job's state immediately after the request. Terminal jobs are left untouched: cancelled=false and the existing state is returned. Cancelling never rolls back scene edits already applied by the job.
 
 **When to use:** Use to stop a long render, bake, or script that is no longer needed, or to clear queued work before a higher-priority task. Use job.wait when you want the result; job.list to find the id. For a hung daemon rather than a job, use session.shutdown.
 
@@ -2571,7 +2571,7 @@ Request cancellation of a queued or running background job; a running render sto
 | --- | --- | --- |
 | `cancelled` | boolean | True when cancellation was newly requested (false for already-terminal jobs). |
 | `job_id` | string | — |
-| `status` | enum("queued" | "running" | "succeeded" | "failed" | "cancelled") | Job status immediately after the request (a running job stays running until it reaches its safe point). |
+| `state` | enum("queued" | "running" | "succeeded" | "failed" | "cancelled") | Job state immediately after the request (a running job stays running until it reaches its safe point). |
 
 #### Examples
 
@@ -2588,7 +2588,7 @@ Request cancellation of a queued or running background job; a running render sto
 
 List background jobs with state, progress, priority and timing. Use job.status for one job's result and job.wait to block until a job finishes.
 
-**Description:** Returns the daemon's job queue newest-submitted first: each job's id, command name and kind, state (queued/running/succeeded/failed/cancelled), priority (higher runs first: critical 20, high 10, normal 5, low 0; ties FIFO), created/started/finished times, 0..1 progress, frame counters and stage label. Optional status filtering and a result limit keep lists small. Long renders, bakes, contact sheets and scripts run as jobs so the daemon keeps serving other clients while they run. Ordering: a synchronous scene-plane command (anything that reads or writes Blender or scene state) runs only after every job queued before it, so a read sent after a background write sees that write. Control-plane commands (job.list/status/wait/cancel, session.ping, session.shutdown, config.get, pool.status) are answered at once, even while a job runs or others are queued. `ba describe <cmd>` shows each command's plane.
+**Description:** Returns the daemon's job queue newest-submitted first: each job's id, command name and kind, state (queued/running/succeeded/failed/cancelled), priority (higher runs first: critical 20, high 10, normal 5, low 0; ties FIFO), created/started/finished times, 0..1 progress, frame counters and stage label. Optional state filtering and a result limit keep lists small. Long renders, bakes, contact sheets and scripts run as jobs so the daemon keeps serving other clients while they run. Ordering: a synchronous scene-plane command (anything that reads or writes Blender or scene state) runs only after every job queued before it, so a read sent after a background write sees that write. Control-plane commands (job.list/status/wait/cancel, session.ping, session.shutdown, config.get, pool.status) are answered at once, even while a job runs or others are queued. `ba describe <cmd>` shows each command's plane.
 
 **When to use:** Use to discover job ids, check what is queued or running before submitting more work, or see why a previous job ended. Use job.status for one job including its result/error; job.wait to block until it finishes; job.cancel to stop it. Use pool.status for warm worker health rather than job state.
 
@@ -2605,8 +2605,7 @@ List background jobs with state, progress, priority and timing. Use job.status f
 | --- | --- | --- | --- |
 | `cmd` | string (len >= 1) | no | Only return jobs submitted for this command name, e.g. render.final. |
 | `limit` | integer (min 1, max 1000) | no | Maximum jobs to return (newest first).; default: 50 |
-| `state` | array<enum("queued" | "running" | "succeeded" | "failed" | "cancelled")> (items >= 1) | enum("queued" | "running" | "succeeded" | "failed" | "cancelled") | no | Alias of `status`; accepts one status or a list. When both `status` and `state` are given, a job must match both. |
-| `status` | array<enum("queued" | "running" | "succeeded" | "failed" | "cancelled")> (items >= 1) | enum("queued" | "running" | "succeeded" | "failed" | "cancelled") | no | Only return jobs in these states; accepts one status or a list. |
+| `state` | array<enum("queued" | "running" | "succeeded" | "failed" | "cancelled")> (items >= 1) | enum("queued" | "running" | "succeeded" | "failed" | "cancelled") | no | Only return jobs in these states; accepts one state or a list. |
 
 #### Result
 
@@ -2622,7 +2621,6 @@ List background jobs with state, progress, priority and timing. Use job.status f
 | `jobs[].finished_at` | null | number | Unix epoch seconds when the job reached a terminal state, or null. |
 | `jobs[].frame` | integer | Last frame (or step) recorded in progress, 0 before the first event. |
 | `jobs[].frames_done` | integer (min 0) | Frames (or steps for non-render jobs) completed so far. |
-| `jobs[].id` | string | Alias of job_id (same value); the daemon's internal record id. |
 | `jobs[].job_id` | string (len >= 1) | Opaque job id returned by the command that enqueued it. |
 | `jobs[].kind` | enum("command" | "prewarm" | "selftest") | Job flavour: a normal command, pool.prewarm, or daemon.selftest. |
 | `jobs[].name` | string | Caller-supplied job name from "job": {"name": ...} on submit, or "" when unnamed. |
@@ -2640,6 +2638,7 @@ List background jobs with state, progress, priority and timing. Use job.status f
 | `queued` | integer (min 0) | Jobs currently queued. |
 | `running` | integer (min 0) | Jobs currently running. |
 | `total` | integer (min 0) | Jobs retained by the daemon. |
+| `warnings` | array<string> | Non-fatal notes, such as a deprecated parameter name and the one to pass instead. |
 
 #### Examples
 
@@ -2654,7 +2653,7 @@ List background jobs with state, progress, priority and timing. Use job.status f
 ```json
 {
   "limit": 10,
-  "status": "running"
+  "state": "running"
 }
 ```
 
@@ -2662,7 +2661,7 @@ List background jobs with state, progress, priority and timing. Use job.status f
 
 ```json
 {
-  "status": [
+  "state": [
     "queued",
     "failed"
   ]
@@ -2703,7 +2702,6 @@ Return one job's record, including its result or error, without waiting. Use job
 | `finished_at` | null | number | Unix epoch seconds when the job reached a terminal state, or null. |
 | `frame` | integer | Last frame (or step) recorded in progress, 0 before the first event. |
 | `frames_done` | integer (min 0) | Frames (or steps for non-render jobs) completed so far. |
-| `id` | string | Alias of job_id (same value); the daemon's internal record id. |
 | `job_id` | string (len >= 1) | Opaque job id returned by the command that enqueued it. |
 | `kind` | enum("command" | "prewarm" | "selftest") | Job flavour: a normal command, pool.prewarm, or daemon.selftest. |
 | `name` | string | Caller-supplied job name from "job": {"name": ...} on submit, or "" when unnamed. |
@@ -2735,7 +2733,7 @@ Return one job's record, including its result or error, without waiting. Use job
 
 Block until a job finishes, or timeout_s passes, and return its record with the result or error. Use this instead of sleep loops or polling job.status.
 
-**Description:** Waits for a job to finish and then returns the same full record as job.status plus timed_out. The daemon keeps serving other clients while this connection blocks. timeout_s is in seconds (default 600; sub-second values such as 0.2 are allowed) and takes precedence over the timeout_ms alias; 0 returns immediately. If the job is still queued/running at the deadline, the call returns the current record with timed_out=true and does not cancel the job; when the job finished, timed_out is false. Call job.wait again to keep waiting. Raises NOT_FOUND for an unknown job id.
+**Description:** Waits for a job to finish and then returns the same full record as job.status plus timed_out. The daemon keeps serving other clients while this connection blocks. timeout_s is in seconds (default 600; sub-second values such as 0.2 are allowed); 0 returns immediately. If the job is still queued/running at the deadline, the call returns the current record with timed_out=true and does not cancel the job; when the job finished, timed_out is false. Call job.wait again to keep waiting. Raises NOT_FOUND for an unknown job id.
 
 **When to use:** Use instead of polling job.status after submitting a long render, bake, or script when you need the result before continuing. Use job.status for a non-blocking check; use job.cancel to stop long work. Keep timeout_s just above the expected duration and retry on timeout.
 
@@ -2752,8 +2750,7 @@ Block until a job finishes, or timeout_s passes, and return its record with the 
 | --- | --- | --- | --- |
 | `job_id` | string (len >= 1) | yes | Job id to wait for. |
 | `stream_progress` | boolean | no | Stream ProgressEvent frames while waiting.; default: false |
-| `timeout_ms` | integer (min 0, max 86400000) | no | Maximum milliseconds to wait (alias for timeout_s; ignored when timeout_s is present). |
-| `timeout_s` | number (min 0, max 86400) | no | Maximum seconds to wait (0 returns immediately; takes precedence over timeout_ms).; default: 600 |
+| `timeout_s` | number (min 0, max 86400) | no | Maximum seconds to wait (0 returns immediately).; default: 600 |
 
 #### Result
 
@@ -2767,7 +2764,6 @@ Block until a job finishes, or timeout_s passes, and return its record with the 
 | `finished_at` | null | number | Unix epoch seconds when the job reached a terminal state, or null. |
 | `frame` | integer | Last frame (or step) recorded in progress, 0 before the first event. |
 | `frames_done` | integer (min 0) | Frames (or steps for non-render jobs) completed so far. |
-| `id` | string | Alias of job_id (same value); the daemon's internal record id. |
 | `job_id` | string (len >= 1) | Opaque job id returned by the command that enqueued it. |
 | `kind` | enum("command" | "prewarm" | "selftest") | Job flavour: a normal command, pool.prewarm, or daemon.selftest. |
 | `name` | string | Caller-supplied job name from "job": {"name": ...} on submit, or "" when unnamed. |
@@ -2784,6 +2780,7 @@ Block until a job finishes, or timeout_s passes, and return its record with the 
 | `state` | enum("queued" | "running" | "succeeded" | "failed" | "cancelled") | Job state: queued -> running -> succeeded \| failed \| cancelled. Terminal states are sticky. |
 | `timed_out` | boolean | True when the deadline passed before the job reached a terminal state. |
 | `total_frames` | integer (min 0) | 0 when the job is not frame-based. |
+| `warnings` | array<string> | Non-fatal notes, such as a deprecated parameter name and the one to pass instead. |
 
 #### Examples
 

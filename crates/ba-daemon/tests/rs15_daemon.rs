@@ -475,7 +475,7 @@ fn client_scenario(socket: &Path, config_path: &Path) {
     );
     assert_eq!(cancelled["job_id"], doomed);
     assert_eq!(cancelled["cancelled"], true);
-    assert_eq!(cancelled["status"], "cancelled");
+    assert_eq!(cancelled["state"], "cancelled");
     let doomed_view = ok(
         keeper.call("job.status", json!({ "job_id": doomed })),
         "job.status doomed",
@@ -507,7 +507,7 @@ fn client_scenario(socket: &Path, config_path: &Path) {
         "job.cancel running",
     );
     assert_eq!(cancelled_blocker["cancelled"], true);
-    assert_eq!(cancelled_blocker["status"], "running");
+    assert_eq!(cancelled_blocker["state"], "running");
     let blocker_final = ok(
         keeper.call(
             "job.wait",
@@ -550,7 +550,7 @@ fn client_scenario(socket: &Path, config_path: &Path) {
         "job.cancel long",
     );
     assert_eq!(cancel_long["cancelled"], true);
-    assert_eq!(cancel_long["status"], "running");
+    assert_eq!(cancel_long["state"], "running");
     let long_final = ok(
         keeper.call("job.wait", json!({ "job_id": long, "timeout_ms": 10_000 })),
         "job.wait long",

@@ -480,16 +480,16 @@ fn core_command_parameter_contracts() {
 
     // job.*
     assert_ok("job.list", json!({}));
-    assert_ok("job.list", json!({"status": "running", "limit": 10}));
-    assert_ok("job.list", json!({"status": ["queued", "failed"]}));
+    assert_ok("job.list", json!({"state": "running", "limit": 10}));
+    assert_ok("job.list", json!({"state": ["queued", "failed"]}));
     assert_err(
         "job.list",
-        json!({"status": "waiting"}),
+        json!({"state": "waiting"}),
         "does not match any allowed schema variant",
     );
     assert_err(
         "job.list",
-        json!({"status": []}),
+        json!({"state": []}),
         "does not match any allowed schema variant",
     );
     assert_err("job.list", json!({"limit": 0}), "< minimum 1");

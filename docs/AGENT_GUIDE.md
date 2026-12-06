@@ -360,8 +360,7 @@ interactive look-dev:
   `ba render.sequence --json '{"frame_start": 1, "frame_end": 48, "background": true}'`
   returns `{"job_id": ...}`; then `ba job.wait --json '{"job_id": "<job_id>"}'`.
 - `job.wait` takes `timeout_s` in seconds (default 600; `0` polls once and returns
-  the current record with `timed_out`), with `timeout_ms` as its alias. A
-  `timed_out: true` result does not cancel the job.
+  the current record with `timed_out`). A `timed_out: true` result does not cancel the job.
 - Cancellation is cooperative: a running render or sequence stops at its next
   frame/checkpoint, but a running `python.exec`, `object.*` or other command with no
   checkpoint has no safe point and runs to completion (it reports `succeeded`).

@@ -699,7 +699,6 @@ fn job_view(job: &JobRecord, detailed: bool, position: Option<usize>) -> Value {
     };
     let mut view = json!({
         "job_id": job.id,
-        "id": job.id,
         "name": job.name,
         "cmd": job.cmd,
         "kind": job.kind.label(),
@@ -768,12 +767,12 @@ impl cmd_jobs::JobBackend for DaemonBackend {
             cmd_jobs::render_cancel_if_ready();
         }
         // The documented job.cancel result: whether a stop was requested now and
-        // the status immediately after the request. Terminal jobs report
-        // cancelled=false and keep their existing status.
+        // the state immediately after the request. Terminal jobs report
+        // cancelled=false and keep their existing state.
         Ok(json!({
             "job_id": job_id,
             "cancelled": info.was_queued || info.was_running,
-            "status": view.get("state").cloned().unwrap_or(Value::Null),
+            "state": view.get("state").cloned().unwrap_or(Value::Null),
         }))
     }
 
@@ -984,14 +983,14 @@ mod tests {
         queue.cancel(&cancelled.id).unwrap();
         let queued = queue.submit(new_job("render.frame", 5));
 
-        // String form, as in the spec's "status": "running" example.
-        let filter = cmd_jobs::JobFilter::from_params(&json!({"status": "queued"}));
+        // String form, as in the spec's "state": "running" example.
+        let filter = cmd_jobs::JobFilter::from_params(&json!({"state": "queued"}));
         let list = queue.list(&filter).unwrap();
         assert_eq!(list["count"], 1, "status string must filter: {list}");
         assert_eq!(list["jobs"][0]["job_id"], queued.id);
 
-        // Array form, as in the spec's own {"status": ["queued", "failed"]} example.
-        let filter = cmd_jobs::JobFilter::from_params(&json!({"status": ["queued", "cancelled"]}));
+        // Array form, as in the spec's own {"state": ["queued", "failed"]} example.
+        let filter = cmd_jobs::JobFilter::from_params(&json!({"state": ["queued", "cancelled"]}));
         let list = queue.list(&filter).unwrap();
         assert_eq!(list["count"], 2, "status array must filter: {list}");
         let ids: Vec<&str> = list["jobs"]
@@ -1005,10 +1004,10 @@ mod tests {
         assert!(!ids.contains(&running.id.as_str()));
         assert_eq!(list["total"], 4, "filtering must not hide the total");
 
-        // `state` is the spec's alias for `status`, array form included.
+        // Value aliases normalise, array form included.
         let filter = cmd_jobs::JobFilter::from_params(&json!({"state": ["running", "Succeeded"]}));
         let list = queue.list(&filter).unwrap();
-        assert_eq!(list["count"], 2, "state alias must filter: {list}");
+        assert_eq!(list["count"], 2, "state list must filter: {list}");
         let ids: Vec<&str> = list["jobs"]
             .as_array()
             .unwrap()
@@ -1019,16 +1018,11 @@ mod tests {
         assert!(ids.contains(&succeeded.id.as_str()));
 
         // No matching status -> empty list, not the whole queue.
-        let filter = cmd_jobs::JobFilter::from_params(&json!({"status": "failed"}));
+        let filter = cmd_jobs::JobFilter::from_params(&json!({"state": "failed"}));
         let list = queue.list(&filter).unwrap();
         assert_eq!(list["count"], 0, "no match must be empty: {list}");
         assert_eq!(list["matched"], 0);
         assert!(list["jobs"].as_array().unwrap().is_empty());
-
-        // Conflicting status and state filters match nothing.
-        let filter =
-            cmd_jobs::JobFilter::from_params(&json!({"status": "queued", "state": "failed"}));
-        assert_eq!(queue.list(&filter).unwrap()["count"], 0);
     }
 
     #[test]
