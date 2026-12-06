@@ -135,4 +135,4 @@ Every M test opens fresh daemons per trial in the trial's own runtime directory 
 
 Filled in as the suite lands; see the list at the end of this file.
 
-- `render_gpu`: `render.sequence` isn't exercised yet (M-REN-1..4 run through render.frame, render.preview and render.contact_sheet). EEVEE runs through `render.frame` (scene settings, i.e. eevee_full fidelity) and `render.preview` / contact sheets (all three preview modes).
+- `render.sequence` runs with one worker only (`workers` > 1 needs the supervisor's pool); each frame is compared with a cold `render.frame` (M-REN-1). EEVEE runs through `render.frame` (scene settings, i.e. eevee_full fidelity) and `render.preview` / contact sheets (all three preview modes).
