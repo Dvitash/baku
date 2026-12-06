@@ -283,12 +283,16 @@ interactive look-dev:
     16 GPU workers: 12341 MiB VRAM free, about 1419 MiB per worker and 1024 MiB kept
     free"); those 8 rendered without running out of memory.
   - Pixels: pool renders equal single-daemon renders exactly for Cycles CPU, EEVEE and
-    Workbench (`crates/ba-daemon/tests/pool_workers.rs`, tear M-REN-1). This holds where
-    Blender itself is reproducible across processes. The clay frames differ by up to
-    12/255 between pool and single-daemon renders, but two fresh single daemons already
-    differ by up to 5/255 on the same file. EEVEE lighting of volumes with shadows varies
-    between processes (bit-exact with either one off). A repeat render in the same daemon
-    is exact.
+    Workbench (`crates/ba-daemon/tests/pool_workers.rs`, tear M-REN-1), wherever Blender
+    itself is reproducible across processes. Stock Blender 5.3 EEVEE is not, for scenes
+    where several lights cast shadows: EEVEE allocates shadow tile-maps in the iteration
+    order of its light map, which is keyed by object addresses, so that order, and with it
+    shadowed and volume lighting by a few /255, can change from one process to the next.
+    Fresh `blender -b` renders of one such file gave three different images in seven runs
+    (up to 10/255 apart). blender-agent renders what stock Blender renders, so fresh
+    daemons and pool workers can differ the same way. A repeat render in the same daemon is
+    exact. Compare EEVEE frames from different processes with a small tolerance, or render
+    a sequence that must match bit for bit in one daemon (`workers: 1`).
 - Scale the pool back to 0 when the sequence is done. Workers hold RAM, and VRAM in GPU
   sessions.
 - Use small previews while iterating; submit the final sequence as one job rather than
