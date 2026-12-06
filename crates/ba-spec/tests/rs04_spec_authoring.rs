@@ -250,7 +250,7 @@ fn missing_required_and_unknown_params_are_rejected() {
         ("mesh.bmesh_ops", serde_json::json!({"object": "Cube"})),
         ("mesh.from_data", serde_json::json!({"name": "Empty"})),
         ("material.create", serde_json::json!({})),
-        ("material.assign", serde_json::json!({"material": "Clay"})),
+        ("material.assign", serde_json::json!({"material": "Matte"})),
         ("nodegraph.inspect", serde_json::json!({})),
         (
             "nodegraph.apply",

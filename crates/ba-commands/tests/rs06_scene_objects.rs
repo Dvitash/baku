@@ -673,7 +673,7 @@ fn rs06_scene_objects_mesh() {
     assert_vec3(&bake_row["world_bbox"]["dimensions"], [2.0, 2.0, 2.0], 1e-4);
 
     h.eng
-        .python_exec("import bpy\nbpy.data.materials.new('Clay Mat')\nresult = {'ok': True}")
+        .python_exec("import bpy\nbpy.data.materials.new('Matte Mat')\nresult = {'ok': True}")
         .unwrap();
     let compact = h.ok(scene::handle_inspect, json!({"compact": true}));
     assert_eq!(compact["compact"], true);
@@ -685,7 +685,7 @@ fn rs06_scene_objects_mesh() {
             .as_array()
             .unwrap()
             .iter()
-            .any(|m| m == "Clay Mat"),
+            .any(|m| m == "Matte Mat"),
         "digest material scan failed: {:?}",
         compact["materials"]
     );
