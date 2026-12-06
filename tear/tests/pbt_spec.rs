@@ -8,7 +8,7 @@ mod support;
 use ba_protocol::{Request, read_frame, write_frame};
 use ba_spec::specs;
 use ba_spec::{CommandSpec, SpecRegistry, validate_params};
-use serde_json::Value;
+use serde_json::{Value, json};
 use std::collections::BTreeSet;
 use std::os::unix::net::UnixStream;
 use std::sync::Mutex;
@@ -388,6 +388,18 @@ fn p_spec_5_lookups_agree() {
 /// with its socket and config file in a private temp dir; nothing else talks to it.
 struct Daemon {
     stream: Mutex<(UnixStream, u64)>,
+    dir: std::path::PathBuf,
+    thread: Mutex<Option<std::thread::JoinHandle<()>>>,
+}
+
+/// Stops the test's daemon when the test ends, also when the property panics: session.shutdown
+/// makes it release its snapshots dir in /dev/shm, then the temp dir is removed.
+struct DaemonStop;
+
+impl Drop for DaemonStop {
+    fn drop(&mut self) {
+        Daemon::stop();
+    }
 }
 
 impl Daemon {
@@ -406,7 +418,7 @@ impl Daemon {
                 config_path: Some(dir.join("config.json")),
                 ..ba_daemon::ServerOptions::default()
             };
-            std::thread::spawn(move || {
+            let thread = std::thread::spawn(move || {
                 if let Err(e) = ba_daemon::serve_session_with(opts) {
                     eprintln!("teartest-pbtspec daemon: {e}");
                 }
@@ -427,8 +439,25 @@ impl Daemon {
                 .expect("read timeout");
             Daemon {
                 stream: Mutex::new((stream, 0)),
+                dir,
+                thread: Mutex::new(Some(thread)),
             }
         })
+    }
+
+    /// Shuts the daemon down (if it was started) and waits for it, so its own cleanup runs.
+    fn stop() {
+        let daemon = Daemon::get();
+        let _ = daemon.call("session.shutdown", json!({}));
+        let handle = daemon
+            .thread
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .take();
+        if let Some(handle) = handle {
+            let _ = handle.join();
+        }
+        let _ = std::fs::remove_dir_all(&daemon.dir);
     }
 
     /// One request; progress frames (if any) are skipped, the Response is returned as JSON.
@@ -506,6 +535,7 @@ fn safe_params(name: &str, mut params: Value) -> Value {
 /// (docs/AGENT_GUIDE.md: "VALIDATION_ERROR: Params failed the command's JSON Schema").
 #[tear_pbt::test]
 fn p_spec_daemon_rejects_invalid_params_on_every_path() {
+    let _stop = DaemonStop;
     let g = per_command_of(Some(DAEMON_DIRECT), |s| {
         let name = s.name.clone();
         let schema = s.params_schema.clone();
