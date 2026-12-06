@@ -17,6 +17,7 @@ pub mod objects;
 pub mod pool;
 pub mod python;
 pub mod render;
+mod render_console;
 pub mod rig;
 pub mod scene;
 pub mod schema;

@@ -714,10 +714,10 @@ index 75b66379..4d5aa553 100644
          TARGETS blender_cpu_check
 diff --git a/source/creator/ba_shim.cc b/source/creator/ba_shim.cc
 new file mode 100644
-index 00000000..5371248a
+index 00000000..53e14bce
 --- /dev/null
 +++ b/source/creator/ba_shim.cc
-@@ -0,0 +1,2747 @@
+@@ -0,0 +1,2766 @@
 +/* SPDX-FileCopyrightText: 2026 blender-agent contributors
 + * SPDX-License-Identifier: GPL-3.0-or-later
 + */
@@ -772,6 +772,7 @@ index 00000000..5371248a
 +#include "BKE_global.hh"
 +#include "BKE_idprop.hh"
 +#include "BKE_image.hh"
++#include "BKE_idtype.hh"
 +#include "BKE_lib_id.hh"
 +#include "BKE_material.hh"
 +#include "BKE_main.hh"
@@ -1978,9 +1979,27 @@ index 00000000..5371248a
 +  params.remap_mode = BLO_WRITE_PATH_REMAP_RELATIVE;
 +  params.use_save_as_copy = (copy != 0);
 +  int write_flags = compress != 0 ? G_FILE_COMPRESS : 0;
++  /* Blender skips zero-user IDs on write, but snapshots and session saves must restore exactly the
++   * live scene (the digest lists them). Count them as used while writing; user counts are
++   * recomputed on read, so they come back with zero users instead of a fake user. */
++  Vector<ID *> unused_ids;
++  ID *id_iter;
++  FOREACH_MAIN_ID_BEGIN (bmain, id_iter) {
++    if (id_iter->us == 0 && !ID_IS_LINKED(id_iter) && GS(id_iter->name) != ID_LI &&
++        (id_iter->tag & ID_TAG_RUNTIME) == 0 &&
++        (BKE_idtype_get_info_from_id(id_iter)->flags & IDTYPE_FLAGS_NEVER_UNUSED) == 0)
++    {
++      unused_ids.append(id_iter);
++      id_iter->us = 1;
++    }
++  }
++  FOREACH_MAIN_ID_END;
 +  ReportList reports;
 +  BKE_reports_init(&reports, RPT_STORE);
 +  const bool ok = BLO_write_file(bmain, filepath, write_flags, &params, &reports);
++  for (ID *id : unused_ids) {
++    id->us = 0;
++  }
 +  if (!ok) {
 +    char *msg = BKE_reports_string(&reports, RPT_ERROR);
 +    set_error(msg ? std::string(msg) : std::string("BLO_write_file failed"));

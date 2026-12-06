@@ -28,6 +28,7 @@
 // There is no TEMP_PY_ADAPTER in this file: every operation is implemented with ba_* C
 // primitives (render/RNA/cycles device) plus pure-Rust imaging.
 
+use super::render_console::run_captured;
 use crate::{CommandContext, HandlerRegistry};
 use ba_protocol::{CommandError, ErrorCode};
 use blender_sys::{
@@ -35,7 +36,7 @@ use blender_sys::{
 };
 use serde_json::{Value, json};
 use std::cell::RefCell;
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::ffi::{CStr, CString, c_void};
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
@@ -275,6 +276,68 @@ thread_local! {
 
 /// Engines that already rendered once in this daemon process.
 static RENDERED_ENGINES: Mutex<BTreeSet<String>> = Mutex::new(BTreeSet::new());
+
+/// mean_luma of the last render.frame per blend file, scene, frame, size, engine and samples.
+static LAST_FRAME_LUMA: Mutex<BTreeMap<String, f64>> = Mutex::new(BTreeMap::new());
+
+/// A frame darker than this fraction of its reference (the same frame rendered earlier with
+/// the same settings, or its two agreeing sequence neighbours) gets a warning. Missing lights
+/// or shadow maps (GPU memory pressure, unfinished shaders) dropped mean_luma by ~22%.
+const LUMA_DROP_RATIO: f64 = 0.85;
+
+/// References darker than this are too dark to compare.
+const LUMA_MIN_REFERENCE: f64 = 0.02;
+
+fn luma_drop(reference: f64, mean: f64) -> bool {
+    reference >= LUMA_MIN_REFERENCE && mean < reference * LUMA_DROP_RATIO
+}
+
+/// Remember this render.frame's mean_luma and compare it with the previous render of the same
+/// frame and settings in this daemon.
+fn note_frame_luma(key: String, mean: f64) -> Option<String> {
+    let previous = LAST_FRAME_LUMA.lock().ok()?.insert(key, mean)?;
+    luma_drop(previous, mean).then(|| {
+        format!(
+            "mean_luma {mean:.3} is {:.0}% below the previous render of this frame with the same settings ({previous:.3}). Unless you darkened the scene since, lights or shadows were likely dropped (GPU memory pressure or shaders still compiling): inspect the image and render again.",
+            (1.0 - mean / previous) * 100.0
+        )
+    })
+}
+
+/// Sequence frames much darker than both neighbours while the neighbours agree with each
+/// other: (frame, mean_luma, neighbour mean).
+fn luma_dips(lumas: &[(i32, f64)]) -> Vec<(i32, f64, f64)> {
+    lumas
+        .windows(3)
+        .filter_map(|w| {
+            let (before, (frame, mean), after) = (w[0].1, w[1], w[2].1);
+            let reference = (before + after) / 2.0;
+            let agree = (before - after).abs() <= 0.1 * before.max(after);
+            (agree && luma_drop(reference, mean)).then_some((frame, mean, reference))
+        })
+        .collect()
+}
+
+/// A sequence frame darker than this fraction of the first frame of its chunk is flagged.
+const CHUNK_DROP_RATIO: f64 = 0.6;
+
+/// Frames much darker than the first frame of their chunk: (frame, mean_luma, first mean).
+/// Each chunk is one ba_render_anim call, and under VRAM pressure its later frames have come
+/// out near-black while its first frame was correct.
+fn chunk_darkening(lumas: &[(i32, f64)], ranges: &[(i32, i32)]) -> Vec<(i32, f64, f64)> {
+    let mut out = Vec::new();
+    for &(start, end) in ranges {
+        let mut chunk = lumas.iter().filter(|(f, _)| (start..=end).contains(f));
+        let Some(&(_, first)) = chunk.next() else {
+            continue;
+        };
+        out.extend(chunk.filter_map(|&(frame, mean)| {
+            (first >= LUMA_MIN_REFERENCE && mean < first * CHUNK_DROP_RATIO)
+                .then_some((frame, mean, first))
+        }));
+    }
+    out
+}
 
 /// Record that `engine` rendered; true when it is the first render with it in this process
 /// (its time then includes one-off EEVEE shader compilation / Cycles kernel loading).
@@ -2143,6 +2206,14 @@ pub fn handle_frame(ctx: &mut CommandContext<'_>, params: &Value) -> Result<Valu
         .map(str::to_string)
         .unwrap_or_else(|| rna_str(eng, "scene.render.engine").unwrap_or_default());
     let first_render_in_session = note_engine_render(&engine_name);
+    if let Some(mean) = stats.get("mean_luma").and_then(Value::as_f64) {
+        let key = format!(
+            "{}|{}|{frame}|{width_px}x{height_px}|{engine_name}|{samples}",
+            ctx.state.filepath,
+            rna_str(eng, "scene.name").unwrap_or_default()
+        );
+        warnings.extend(note_frame_luma(key, mean));
+    }
 
     Ok(json!({
         "path": out.to_string_lossy(),
@@ -2766,6 +2837,40 @@ pub fn handle_sequence(
         .with_details(json!({"missing": missing, "out_dir": out_dir.to_string_lossy()})));
     }
 
+    let mut frame_stats = Vec::with_capacity(frames.len());
+    let mut lumas: Vec<(i32, f64)> = Vec::with_capacity(frames.len());
+    for (frame, path) in frames.iter().zip(&frame_files) {
+        if let Ok(s) = ba_imaging::compute_image_stats(Path::new(path)) {
+            lumas.push((*frame, f64::from(s.mean_luma)));
+            frame_stats.push(json!({
+                "frame": frame,
+                "mean_luma": s.mean_luma,
+                "is_blank": s.is_blank,
+            }));
+        }
+    }
+    let mut suspect_frames = BTreeSet::new();
+    let darkened = chunk_darkening(&lumas, &chunk_ranges(&frames, chunk_size));
+    if !darkened.is_empty() {
+        let listed: Vec<String> = darkened
+            .iter()
+            .map(|(f, mean, first)| format!("{f} ({mean:.3} vs {first:.3})"))
+            .collect();
+        warnings.push(format!(
+            "{} frame(s) are far darker than the first frame of their render chunk: {}. Under GPU memory pressure the later frames of a chunk can lose geometry, lights or shadows without any error. Unless the shot fades or cuts to dark, inspect them and re-render them (render.frame, or render.sequence with more free VRAM).",
+            darkened.len(),
+            listed.join(", ")
+        ));
+        suspect_frames.extend(darkened.iter().map(|d| d.0));
+    }
+    for (frame, mean, reference) in luma_dips(&lumas) {
+        if suspect_frames.insert(frame) {
+            warnings.push(format!(
+                "Frame {frame} mean_luma {mean:.3} is far below its neighbours ({reference:.3}); lights or shadows may have been dropped (GPU memory pressure). Inspect it and re-render it with render.frame."
+            ));
+        }
+    }
+
     let video_path = match get_str(params, "encode_mp4")? {
         None => Value::Null,
         Some(raw) => {
@@ -2805,6 +2910,8 @@ pub fn handle_sequence(
         "first_render_in_session": first_render_in_session,
         "total_ms": ms_since(started),
         "video_path": video_path,
+        "frame_stats": frame_stats,
+        "suspect_frames": suspect_frames,
         "warnings": warnings,
     }))
 }
@@ -2815,10 +2922,18 @@ pub fn handle_sequence(
 
 pub fn register(reg: &mut HandlerRegistry) {
     reg.register("render.configure", handle_configure);
-    reg.register("render.preview", handle_preview);
-    reg.register("render.frame", handle_frame);
-    reg.register("render.contact_sheet", handle_contact_sheet);
-    reg.register("render.sequence", handle_sequence);
+    reg.register("render.preview", |ctx, p| {
+        run_captured(|| handle_preview(ctx, p))
+    });
+    reg.register("render.frame", |ctx, p| {
+        run_captured(|| handle_frame(ctx, p))
+    });
+    reg.register("render.contact_sheet", |ctx, p| {
+        run_captured(|| handle_contact_sheet(ctx, p))
+    });
+    reg.register("render.sequence", |ctx, p| {
+        run_captured(|| handle_sequence(ctx, p))
+    });
 }
 
 // --------------------------------------------------------------------------- //
@@ -2828,6 +2943,49 @@ pub fn register(reg: &mut HandlerRegistry) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn darker_rerender_of_the_same_frame_warns() {
+        let key = format!("luma-test-{}", std::process::id());
+        assert_eq!(note_frame_luma(key.clone(), 0.307), None);
+        assert_eq!(note_frame_luma(key.clone(), 0.300), None);
+        // The dark csk05 hero frame: 0.238 after a correct 0.307.
+        let warning = note_frame_luma(key.clone(), 0.238).unwrap();
+        assert!(warning.contains("0.238"), "{warning}");
+        assert_eq!(note_frame_luma(key, 0.24), None);
+    }
+
+    #[test]
+    fn frames_darker_than_their_chunk_start_are_flagged() {
+        // 09-birthday: frame 1 ~106/255, every later frame of the chunk ~48/255.
+        let lumas = [(1, 0.416), (3, 0.19), (5, 0.188), (7, 0.40), (9, 0.39)];
+        let ranges = [(1, 5), (7, 9)];
+        let flagged: Vec<i32> = chunk_darkening(&lumas, &ranges)
+            .iter()
+            .map(|d| d.0)
+            .collect();
+        assert_eq!(flagged, vec![3, 5]);
+        // A gentle darkening within a chunk is not flagged.
+        assert!(chunk_darkening(&[(1, 0.4), (2, 0.3), (3, 0.25)], &[(1, 3)]).is_empty());
+    }
+
+    #[test]
+    fn sequence_dips_need_agreeing_neighbours() {
+        // Frame 5 is the dark csk05 hero frame (0.238) between correct neighbours.
+        let lumas = [
+            (1, 0.30),
+            (3, 0.31),
+            (5, 0.24),
+            (7, 0.30),
+            (9, 0.10),
+            (11, 0.30),
+        ];
+        let dips: Vec<i32> = luma_dips(&lumas).iter().map(|d| d.0).collect();
+        assert_eq!(dips, vec![5, 9]);
+        // A fade (neighbours disagree) is not a dip.
+        assert!(luma_dips(&[(1, 0.4), (2, 0.2), (3, 0.1)]).is_empty());
+        assert!(luma_dips(&[(1, 0.01), (2, 0.0), (3, 0.01)]).is_empty());
+    }
 
     fn temp_dir(name: &str) -> PathBuf {
         let dir =
