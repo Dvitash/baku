@@ -7609,10 +7609,10 @@ index 00000000..5979ab96
 +}  // extern "C"
 diff --git a/source/creator/ba_shim_scene.cc b/source/creator/ba_shim_scene.cc
 new file mode 100644
-index 00000000..9d2f339d
+index 00000000..c03931bd
 --- /dev/null
 +++ b/source/creator/ba_shim_scene.cc
-@@ -0,0 +1,1472 @@
+@@ -0,0 +1,1493 @@
 +/* SPDX-FileCopyrightText: 2026 blender-agent contributors
 + * SPDX-License-Identifier: GPL-3.0-or-later
 + *
@@ -7859,7 +7859,22 @@ index 00000000..9d2f339d
 +  const int num_verts = static_cast<int>(verts.size());
 +  const int num_faces = static_cast<int>(face_offsets.size()) - 1;
 +  const int num_corners = static_cast<int>(corner_verts.size());
-+  const int num_edges = (num_faces == 0) ? static_cast<int>(explicit_edges.size()) : 0;
++  /* Explicit edges are kept alongside faces (wire edges); face edges are added by
++   * mesh_calc_edges, which reuses an explicit edge when a face shares it. */
++  {
++    std::set<std::pair<int, int>> seen;
++    std::vector<int2> unique_edges;
++    for (const int2 &e : explicit_edges) {
++      if (e[0] == e[1] || e[0] < 0 || e[1] < 0 || e[0] >= int(verts.size()) || e[1] >= int(verts.size())) {
++        continue;
++      }
++      if (seen.insert({std::min(e[0], e[1]), std::max(e[0], e[1])}).second) {
++        unique_edges.push_back(e);
++      }
++    }
++    explicit_edges = std::move(unique_edges);
++  }
++  const int num_edges = static_cast<int>(explicit_edges.size());
 +
 +  Mesh *tmp = BKE_mesh_new_nomain(num_verts, num_edges, num_faces, num_corners);
 +  if (num_verts > 0) {
@@ -7871,11 +7886,13 @@ index 00000000..9d2f339d
 +    for (size_t i = 0; i < face_offsets.size(); ++i) offs[i] = face_offsets[i];
 +    MutableSpan<int> cv = tmp->corner_verts_for_write();
 +    for (int i = 0; i < num_corners; ++i) cv[i] = corner_verts[i];
-+    bke::mesh_calc_edges(*tmp, false, false);
 +  }
-+  else if (num_edges > 0) {
++  if (num_edges > 0) {
 +    MutableSpan<int2> ed = tmp->edges_for_write();
 +    for (int i = 0; i < num_edges; ++i) ed[i] = explicit_edges[i];
++  }
++  if (num_faces > 0) {
++    bke::mesh_calc_edges(*tmp, /*keep_existing_edges=*/true, false);
 +  }
 +
 +  /* Optional UVs (per-corner or per-vertex) */
@@ -8375,8 +8392,12 @@ index 00000000..9d2f339d
 +      return BA_ERR_NOT_FOUND;
 +    }
 +    eDupli_ID_Flags dup_flags = linked ? eDupli_ID_Flags(0)
-+                                       : eDupli_ID_Flags(USER_DUP_MESH | USER_DUP_CURVE | USER_DUP_FONT |
-+                                                         USER_DUP_LAMP | USER_DUP_ARM);
++                                       : eDupli_ID_Flags(USER_DUP_MESH | USER_DUP_CURVE | USER_DUP_SURF |
++                                                         USER_DUP_LATTICE | USER_DUP_FONT | USER_DUP_MBALL |
++                                                         USER_DUP_LAMP | USER_DUP_ARM | USER_DUP_CAMERA |
++                                                         USER_DUP_SPEAKER | USER_DUP_ACT | USER_DUP_LIGHTPROBE |
++                                                         USER_DUP_GPENCIL | USER_DUP_CURVES |
++                                                         USER_DUP_POINTCLOUD);
 +    Object *dup = BKE_object_duplicate(bmain, src, dup_flags, LIB_ID_DUPLICATE_IS_ROOT_ID);
 +    if (!dup) {
 +      set_error("BKE_object_duplicate failed");

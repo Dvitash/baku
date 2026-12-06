@@ -11,7 +11,7 @@
 //! - mesh.from_data replacing an existing mesh keeps the object transform ('location' only
 //!   places a newly created object).
 //!
-//! `shim_contracts` (ignored) covers the parts that need the C++ shim: deep duplicates copy
+//! `shim_contracts` covers the parts that need the C++ shim: deep duplicates copy
 //! camera data and the action, and mesh.from_data keeps wire edges next to faces.
 //!
 //! Blender is initialised once without the GPU; nothing is rendered.
@@ -218,15 +218,17 @@ fn objects_contract_2() {
         json!({"name": "M", "vertices": tri, "faces": [[0, 1, 2]], "uvs": [[0, 0], [1, 0], [0, 1]]}),
     );
     assert_eq!(h.rna("objects[\"M\"].location"), json!([2.0, 0.0, 0.0]));
+
+    shim_contracts(&mut h);
 }
 
-/// Needs the C++ shim changes (deep duplicate copies camera data and the action; mesh build
-/// keeps explicit wire edges next to faces). Un-ignore once the installed
-/// libblender_agent.so has them.
-#[test]
-#[ignore = "needs shim: duplicate USER_DUP_CAMERA/ACT, mesh_build wire edges with faces"]
-fn shim_contracts() {
-    let mut h = Harness::new();
+/// The C++ shim parts (deep duplicate copies every data type and the action; mesh build
+/// keeps explicit wire edges next to faces). Runs on a fresh file inside
+/// `objects_contract_2` (Blender initialises once per process).
+fn shim_contracts(h: &mut Harness) {
+    h.eng
+        .file_reset(320, 180, 4, 24)
+        .expect("file_reset failed");
 
     // Deep duplicates copy every object-data type, linked ones share it.
     for (kind, name) in [
@@ -255,6 +257,48 @@ fn shim_contracts() {
         );
     }
 
+    // Object types object.create can't make: built through bpy, duplicated through the shim.
+    let out = h
+        .eng
+        .python_exec(
+            r"import bpy
+col = bpy.context.scene.collection
+for name, data in [
+    ('La', bpy.data.lattices.new('La')),
+    ('Mb', bpy.data.metaballs.new('Mb')),
+    ('Sp', bpy.data.speakers.new('Sp')),
+    ('Lp', bpy.data.lightprobes.new('Lp', 'SPHERE')),
+    ('Gp', bpy.data.grease_pencils.new('Gp')),
+    ('Hc', bpy.data.hair_curves.new('Hc')),
+    ('Pc', bpy.data.pointclouds.new('Pc')),
+    ('Sf', bpy.data.curves.new('Sf', 'SURFACE')),
+]:
+    col.objects.link(bpy.data.objects.new(name, data))
+",
+        )
+        .expect("python setup");
+    let out: Value = serde_json::from_str(&out).unwrap();
+    assert_eq!(out["ok"], json!(true), "python setup: {out}");
+    for name in ["La", "Mb", "Sp", "Lp", "Gp", "Hc", "Pc", "Sf"] {
+        let deep = h.ok(objects::handle_duplicate, json!({"name": name}));
+        let deep = deep["name"].as_str().unwrap().to_string();
+        assert_ne!(
+            h.rna(&format!("objects[\"{deep}\"].data.name")),
+            h.rna(&format!("objects[\"{name}\"].data.name")),
+            "deep duplicate of {name} shares its data"
+        );
+        let linked = h.ok(
+            objects::handle_duplicate,
+            json!({"name": name, "linked": true}),
+        );
+        let linked = linked["name"].as_str().unwrap().to_string();
+        assert_eq!(
+            h.rna(&format!("objects[\"{linked}\"].data.name")),
+            h.rna(&format!("objects[\"{name}\"].data.name")),
+            "linked duplicate of {name} must share its data"
+        );
+    }
+
     // Deep duplicates own their action.
     h.ok(objects::handle_create, json!({"type": "cube", "name": "K"}));
     h.ok(
@@ -276,8 +320,23 @@ fn shim_contracts() {
                "faces": [[0, 1, 2]], "edges": [[2, 3]]}),
     );
     assert_eq!(built["edges"], json!(4), "{built}");
-    assert_eq!(
-        h.rna("objects[\"W\"].data.edges[3].vertices"),
-        json!([2, 3])
+    let edges: Vec<Vec<i64>> = (0..4)
+        .map(|i| {
+            let mut e: Vec<i64> =
+                serde_json::from_value(h.rna(&format!("objects[\"W\"].data.edges[{i}].vertices")))
+                    .unwrap();
+            e.sort();
+            e
+        })
+        .collect();
+    assert!(edges.contains(&vec![2, 3]), "wire edge missing: {edges:?}");
+
+    // An explicit edge that a face also has (and a repeated one) is not duplicated.
+    let built = h.ok(
+        mesh::handle_from_data,
+        json!({"name": "W2", "vertices": [[0, 0, 0], [1, 0, 0], [0, 1, 0], [1, 1, 1]],
+               "faces": [[0, 1, 2]], "edges": [[1, 0], [2, 3], [3, 2]]}),
     );
+    assert_eq!(built["edges"], json!(4), "{built}");
+    assert_eq!(built["faces"], json!(1), "{built}");
 }
