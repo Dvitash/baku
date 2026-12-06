@@ -40,7 +40,7 @@ pub const SUPPORTED_KEYWORDS: &[&str] = &[
 ];
 
 /// Documentation-only keywords; they never affect validation.
-pub const ANNOTATIONS: &[&str] = &["description", "default", "title", "examples"];
+pub const ANNOTATIONS: &[&str] = &["description", "default", "title", "examples", "deprecated"];
 
 const HEX_COLOR: &str = "^#(?:[0-9a-fA-F]{6}|[0-9a-fA-F]{8})$";
 
