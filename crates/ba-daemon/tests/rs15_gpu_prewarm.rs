@@ -130,6 +130,14 @@ fn client_scenario(socket: &Path) {
             ),
             "session.reset",
         );
+        // An empty scene has no camera; prewarm renders through the active one.
+        expect_ok(
+            client.call(
+                "camera.configure",
+                json!({"name": "Cam", "location": [4, -4, 3], "look_at": [0, 0, 0], "set_active": true}),
+            ),
+            "camera.configure",
+        );
     }
 
     let submitted = expect_ok(

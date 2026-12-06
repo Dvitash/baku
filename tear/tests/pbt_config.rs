@@ -144,7 +144,7 @@ fn reference_default(env: &str) -> RefValue {
     match env {
         "BLENDER_AGENT_GPU" | "BLENDER_AGENT_PREWARM_SHADERS" => RefValue::Bool(false),
         "BLENDER_AGENT_DEFAULT_ENGINE" => RefValue::Text("BLENDER_EEVEE".to_string()),
-        "BLENDER_AGENT_CYCLES_DEVICE" => RefValue::Text("OPTIX".to_string()),
+        "BLENDER_AGENT_CYCLES_DEVICE" => RefValue::Text("AUTO".to_string()),
         "BLENDER_AGENT_POOL_SIZE" => RefValue::UInt(0),
         "BLENDER_AGENT_MAX_WORKERS" => RefValue::UInt(8),
         "BLENDER_AGENT_CACHE_DIR" => RefValue::CacheDir(None),
