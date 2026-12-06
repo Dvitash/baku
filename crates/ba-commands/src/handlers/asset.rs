@@ -295,14 +295,10 @@ fn import_asset_via_blender(
             format!("Invalid ba_asset_io_json output: {e}"),
         )
     })?;
-    let imported_count = val
-        .get("imported_objects")
-        .and_then(Value::as_array)
-        .map(|a| a.len())
-        .unwrap_or(0);
     let total_objs = scene_object_names(engine).len();
     if let Some(obj) = val.as_object_mut() {
-        obj.insert("imported_count".to_string(), json!(imported_count));
+        let imported = obj.remove("imported_objects").unwrap_or_else(|| json!([]));
+        obj.insert("objects".to_string(), imported);
         obj.insert("object_count".to_string(), json!(total_objs));
     }
     Ok(val)
@@ -337,8 +333,8 @@ fn export_asset_via_blender(
         )
     })?;
     if let Some(obj) = val.as_object_mut() {
-        obj.insert("object_count".to_string(), json!(exported_list.len()));
-        obj.insert("exported_objects".to_string(), json!(exported_list));
+        obj.remove("imported_objects");
+        obj.insert("objects".to_string(), json!(exported_list));
     }
     Ok(val)
 }
@@ -379,22 +375,15 @@ pub fn handle_import(ctx: &mut CommandContext<'_>, params: &Value) -> Result<Val
         ));
     }
 
+    let link = bool_param(params, "link", false)?;
     let mode = if format == AssetFormat::Blend {
-        let raw = opt_string(params, "mode")?.unwrap_or_else(|| "append".to_string());
-        let normalized = raw.to_ascii_lowercase();
-        if normalized != "append" && normalized != "link" {
-            return Err(invalid(
-                format!("Unsupported .blend import mode '{}'", raw),
-                "Use mode: \"append\" (editable copy) or \"link\" (read-only library link).",
-            ));
-        }
-        normalized
+        if link { "link" } else { "append" }.to_string()
     } else {
-        if params.get("mode").is_some() {
+        if params.get("link").is_some() {
             return Err(invalid(
-                "'mode' only applies to .blend assets",
+                "'link' only applies to .blend assets",
                 format!(
-                    "Remove 'mode' for {} imports (only blend supports append/link).",
+                    "Remove 'link' for {} imports (only .blend supports append/link).",
                     format.name()
                 ),
             ));
@@ -473,8 +462,7 @@ pub fn handle_export(ctx: &mut CommandContext<'_>, params: &Value) -> Result<Val
             "path": path_text,
             "format": format.name(),
             "bytes": bytes,
-            "objects_exported": names,
-            "object_count": names.len(),
+            "objects": names,
             "compress": compress,
             "elapsed_ms": (started.elapsed().as_secs_f64() * 1000.0 * 1000.0).round() / 1000.0,
         }));

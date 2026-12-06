@@ -69,12 +69,14 @@ pub fn specs() -> Vec<CommandSpec> {
                 "properties": {
                     "path": {"type": "string"},
                     "format": {"type": "string"},
-                    "objects_added": {"type": "integer"},
-                    "object_names": {"type": "array", "items": {"type": "string"}},
-                    "materials_added": {"type": "integer"},
-                    "ms": {"type": "number"}
+                    "bytes": {"type": "integer", "description": "Size of the source file."},
+                    "scale": {"type": "number"},
+                    "mode": {"type": "string", "enum": ["append", "link"], "description": ".blend only: how the objects came in."},
+                    "objects": {"type": "array", "items": {"type": "string"}, "description": "Objects the import added, under their final names."},
+                    "object_count": {"type": "integer", "minimum": 0, "description": "Objects in the scene after the import."},
+                    "elapsed_ms": {"type": "number"}
                 },
-                "required": ["path", "format", "objects_added", "object_names", "materials_added", "ms"],
+                "required": ["path", "format", "objects", "object_count", "elapsed_ms"],
                 "additionalProperties": false
             }),
             examples: vec![
@@ -118,6 +120,11 @@ pub fn specs() -> Vec<CommandSpec> {
                         "default": false,
                         "description": "Export the current object selection instead of all objects."
                     },
+                    "compress": {
+                        "type": "boolean",
+                        "default": false,
+                        "description": ".blend only: write a compressed file."
+                    },
                     "apply_modifiers": {
                         "type": "boolean",
                         "default": true,
@@ -140,11 +147,12 @@ pub fn specs() -> Vec<CommandSpec> {
                     "path": {"type": "string"},
                     "format": {"type": "string"},
                     "bytes": {"type": "integer"},
-                    "objects_exported": {"type": "integer"},
-                    "ms": {"type": "number"},
-                    "warnings": {"type": "array", "items": {"type": "string"}}
+                    "objects": {"type": "array", "items": {"type": "string"}, "description": "Objects written to the file."},
+                    "apply_modifiers": {"type": "boolean"},
+                    "compress": {"type": "boolean", "description": ".blend only."},
+                    "elapsed_ms": {"type": "number"}
                 },
-                "required": ["path", "format", "bytes", "objects_exported", "ms", "warnings"],
+                "required": ["path", "format", "bytes", "objects", "elapsed_ms"],
                 "additionalProperties": false
             }),
             examples: vec![

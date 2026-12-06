@@ -712,6 +712,7 @@ Export objects to glTF/GLB, USD, Alembic, OBJ, STL, FBX or a .blend copy. Use se
 | Parameter | Type | Required | Description |
 | --- | --- | --- | --- |
 | `apply_modifiers` | boolean | no | Apply modifier results on export where the exporter supports it (mesh formats).; default: true |
+| `compress` | boolean | no | .blend only: write a compressed file.; default: false |
 | `export_animations` | boolean | no | Include actions/animation in the exported file when the format supports it.; default: true |
 | `format` | enum("AUTO" | "GLTF" | "USD" | "ALEMBIC" | "OBJ" | "STL" | "FBX" | "BLEND") | no | Exchange format. AUTO picks from the file extension. GLTF covers .gltf and .glb; USD covers .usd/.usda/.usdc/.usdz; ALEMBIC .abc; OBJ .obj; STL .stl; FBX .fbx; BLEND .blend (append/link on import, save-copy on export).; default: "AUTO" |
 | `frame_end` | integer | no | Optional animation range end (defaults to scene.frame_end). |
@@ -726,12 +727,13 @@ Also accepts the [job options](#job-options) to run as a background job.
 
 | Field | Type | Description |
 | --- | --- | --- |
+| `apply_modifiers` | boolean | — |
 | `bytes` | integer | — |
+| `compress` | boolean | .blend only. |
+| `elapsed_ms` | number | — |
 | `format` | string | — |
-| `ms` | number | — |
-| `objects_exported` | integer | — |
+| `objects` | array<string> | Objects written to the file. |
 | `path` | string | — |
-| `warnings` | array<string> | — |
 
 #### Examples
 
@@ -789,12 +791,14 @@ Also accepts the [job options](#job-options) to run as a background job.
 
 | Field | Type | Description |
 | --- | --- | --- |
+| `bytes` | integer | Size of the source file. |
+| `elapsed_ms` | number | — |
 | `format` | string | — |
-| `materials_added` | integer | — |
-| `ms` | number | — |
-| `object_names` | array<string> | — |
-| `objects_added` | integer | — |
+| `mode` | enum("append" | "link") | .blend only: how the objects came in. |
+| `object_count` | integer (min 0) | Objects in the scene after the import. |
+| `objects` | array<string> | Objects the import added, under their final names. |
 | `path` | string | — |
+| `scale` | number | — |
 
 #### Examples
 
