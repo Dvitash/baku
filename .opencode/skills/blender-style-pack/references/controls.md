@@ -21,17 +21,18 @@ Every control added after a pack has been used by a production is opt-in:
 
 ## Escalation knobs: a family of variants without a fork
 
-When an owner asks for "the same style, but darker / dirtier / more grotesque / more stylised", add one dial and a small set of pieces, not a second pack.
+When an owner asks for "the same style, but darker / dirtier / more grotesque / more stylised", add one dial per axis and a small set of pieces, not a second pack. A dial scales one axis of content or material; a place, its lighting set-up and its dirt are not an axis and are built from blocks (`scope-and-blocks.md`).
 
 **Shape of the dial** (from a darkening knob that carried a three-step descent):
 
 - `knob(amount, tint=..., dark=None, desat=None)`, amount 0..1, 0 = the existing look. Secondary parameters default to fractions of `amount` (`dark = 0.5 x amount`, `desat = 0.45 x amount`) so one number is enough and the rest is a refinement.
 - **Called once, first, before anything is built.** It sets module state; every material constructor applies `graded(colour)` at creation, so no material is graded twice and nothing is walked afterwards. Document "call it first": materials made earlier are not graded.
 - **Light defaults follow the dial.** The light helper starts sun and fill at `base x (1 - k x amount)` and tints them; strengths stay on `CTRL_light` so a production can key them.
+- **The grade and a low lighting balance multiply.** When a scene dims the lights itself, turn the dial's secondary parameters (`dark`, `desat`) down or to 0 and keep its tint near neutral; what the dial carries besides the grade stays. Two films went from a mean chroma of 10.9 and 11.5 to 14.9 and 15.1 with this, a cooler fill and a warmer practical, at the same mean luma. [measured 2026-12-06]
 - **What is exempt from the grade is the point.** Emissive materials (screens, lamps, signs) and the story's accent materials are never graded, so what the story needs stays readable while the room descends.
 - **Readability is restored with practical lights**, not by undoing the grade: `glow(name, loc, colour, power, spot=...)` returns a controller with `power`, and lights the place where the action is.
 - **New pieces are separate opt-in builders** (a material family, decals, a figure option with extra controls, new `Take` verbs), each documented with its cost: a figure with the option was 97 objects and 197 drivers against 26 and 89 without, building in 0.14 s against 0.05 s, at the same per-frame cost. [measured 2026-12-06, idle card]
-- **Give each step a measurable target.** The three steps were defined as mean-luma bands (0.52–0.62, 0.30–0.42, 0.10–0.22) and measured on the preview (0.60, 0.40, 0.20, against 0.81 for step 0). A band turns "darker" into a check.
+- **Give each step a measurable target.** The three steps were defined as mean-luma bands (0.52–0.62, 0.30–0.42, 0.10–0.22) and measured on the preview (0.60, 0.40, 0.20, against 0.81 for step 0). A band turns "darker" into a check. A brightness band alone is not a look target: a grey, veiled picture met it. Measure the black level (1st percentile of luma) and a chroma or colourfulness measure with it, next to the pack's reference films.
 - **Lessons from using it:** colour contrast disappears under coloured light, so key the action with a pale light; glossy "wet" materials glowed and made the darkest step's brightest frame the one full of them (fixed with a darker colour); point lights put a hot highlight in glossy floors (`specular_factor = 0` on that light).
 
 ## Text and UI in the world

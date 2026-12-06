@@ -35,7 +35,7 @@ From 15 sessions, 40 wall hours, 1,655 tool calls:
 - **Strip first:** one tile every 0.5–1 s of film, tiles about 240–480 px wide. Read it as a stranger: does setup -> turn -> payoff read without dialogue? Fix what doesn't before any final.
 - **One question per sheet:** framing, light, key poses, a text's legibility. Label tiles by shot.
 - **Hero stills** of the shots that carry the story at full size, only after the strip reads.
-- **Measure what you can:** mean luma per shot against the target band, text cap height in pixels, subject inside frame on first and last frame of every move.
+- **Measure what you can:** mean luma per shot, the black level and a chroma measure next to the pack's reference films (a brightness band alone was met by a grey picture), text cap height in pixels, subject inside frame on first and last frame of every move.
 - **Ask what a stranger misses.** Story agents' honest "doesn't read" lists were the most useful review output: small text in wides, a prop airborne off-screen too long, a detail visible only in close shots, a colour that grades to mud under the variant.
 - Typical cost per 15–19 s film: 3–4 review passes at 640x360, 5–10 contact sheets, about 20 single frames, one final.
 
