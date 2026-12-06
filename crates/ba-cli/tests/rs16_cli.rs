@@ -748,159 +748,10 @@ fn batch_reports_malformed_lines() {
 // Daemon lifecycle against a compiled stub daemon
 // ---------------------------------------------------------------------------
 
-const STUB_SOURCE: &str = r##"
-use std::io::{Read, Write};
-use std::os::unix::net::{UnixListener, UnixStream};
-use std::path::PathBuf;
-
-fn read_frame(stream: &mut UnixStream) -> Option<String> {
-    let mut len = [0u8; 4];
-    stream.read_exact(&mut len).ok()?;
-    let size = u32::from_be_bytes(len) as usize;
-    let mut buffer = vec![0u8; size];
-    stream.read_exact(&mut buffer).ok()?;
-    String::from_utf8(buffer).ok()
-}
-
-fn field(json: &str, key: &str) -> Option<String> {
-    let needle = format!(""{}":"", key);
-    let start = json.find(&needle)? + needle.len();
-    let rest = &json[start..];
-    let end = rest.find('"')?;
-    Some(rest[..end].to_string())
-}
-
-fn respond(stream: &mut UnixStream, id: &Option<String>, result: &str) {
-    let id_field = match id {
-        Some(value) => format!(""id":"{}",", value),
-        None => String::new(),
-    };
-    let body = format!("{{{}"ok":true,"ms":0.1,"result":{}}}", id_field, result);
-    let len = (body.len() as u32).to_be_bytes();
-    let _ = stream.write_all(&len);
-    let _ = stream.write_all(body.as_bytes());
-    let _ = stream.flush();
-}
-
-fn main() {
-    let args: Vec<String> = std::env::args().skip(1).collect();
-    let mut socket = PathBuf::from("/tmp/ba-stub.sock");
-    let mut session = String::from("stub");
-    let mut index = 0;
-    while index < args.len() {
-        match args[index].as_str() {
-            "--socket" if index + 1 < args.len() => {
-                socket = PathBuf::from(&args[index + 1]);
-                index += 2;
-            }
-            "--session" if index + 1 < args.len() => {
-                session = args[index + 1].clone();
-                index += 2;
-            }
-            _ => index += 1,
-        }
-    }
-    let _ = std::fs::remove_file(&socket);
-    let listener = UnixListener::bind(&socket).expect("bind stub daemon");
-    println!("READY {}", socket.display());
-    let pid = std::process::id();
-    for stream in listener.incoming() {
-        let mut stream = match stream {
-            Ok(stream) => stream,
-            Err(_) => continue,
-        };
-        loop {
-            let Some(frame) = read_frame(&mut stream) else {
-                break;
-            };
-            let id = field(&frame, "id");
-            let cmd = field(&frame, "cmd").unwrap_or_default();
-            match cmd.as_str() {
-                "session.shutdown" => {
-                    respond(&mut stream, &id, "{"bye":true}");
-                    let _ = std::fs::remove_file(&socket);
-                    std::process::exit(0);
-                }
-                "session.ping" => respond(
-                    &mut stream,
-                    &id,
-                    &format!(
-                        "{{"pong":true,"session_id":"{}","blender_version":"stub","uptime_s":0.1}}",
-                        session
-                    ),
-                ),
-                "session.info" => respond(
-                    &mut stream,
-                    &id,
-                    &format!("{{"session_id":"{}","pid":{},"blender_version":"stub"}}", session, pid),
-                ),
-                _ => respond(&mut stream, &id, "{"stub":true}"),
-            }
-        }
-    }
-}
-"##;
-
-fn compile_stub(dir: &Path) -> Option<PathBuf> {
-    let source = dir.join("stub_daemon.rs");
-    std::fs::write(&source, STUB_SOURCE).expect("write stub source");
-    let output = dir.join("ba-daemon");
-    let rustc = std::env::var_os("RUSTC")
-        .map(PathBuf::from)
-        .or_else(|| {
-            let cargo = PathBuf::from(env!("CARGO"));
-            let candidate = cargo.with_file_name("rustc");
-            if candidate.is_file() {
-                Some(candidate)
-            } else {
-                None
-            }
-        })
-        .unwrap_or_else(|| PathBuf::from("rustc"));
-    let status = Command::new(&rustc)
-        .args(["--edition", "2021", "-O", "-o"])
-        .arg(&output)
-        .arg(&source)
-        .stdout(Stdio::null())
-        .stderr(Stdio::piped())
-        .output();
-    match status {
-        Ok(result) if result.status.success() => Some(output),
-        Ok(result) => {
-            eprintln!(
-                "stub daemon compile failed: {}",
-                String::from_utf8_lossy(&result.stderr)
-            );
-            None
-        }
-        Err(error) => {
-            eprintln!("rustc unavailable: {error}");
-            None
-        }
-    }
-}
-
 #[test]
 fn daemon_lifecycle_with_stub_daemon() {
     let runtime = TempDir::new("lifecycle");
-    let Some(stub) = compile_stub(runtime.path()) else {
-        eprintln!("skipping daemon lifecycle test: rustc unavailable");
-        return;
-    };
-    let stub_arg = stub.display().to_string();
-
-    let run = |args: &[&str]| {
-        Command::new(env!("CARGO_BIN_EXE_ba"))
-            .args(args)
-            .env_clear()
-            .env("PATH", "/usr/bin:/bin")
-            .env("BLENDER_AGENT_RUNTIME_DIR", runtime.path())
-            .env("BLENDER_AGENT_DAEMON_BIN", &stub_arg)
-            .env("BLENDER_AGENT_BOOT_TIMEOUT_MS", "15000")
-            .stdin(Stdio::null())
-            .output()
-            .expect("run ba")
-    };
+    let run = stub_runner(runtime.path());
 
     let start = run(&["--session", "life", "daemon", "start"]);
     assert_eq!(
@@ -917,8 +768,16 @@ fn daemon_lifecycle_with_stub_daemon() {
     let pid = started["pid"].as_u64().expect("pid") as u32;
     assert!(pid > 0);
     assert!(started.get("token").is_none());
+    eprintln!(
+        "lifecycle: stub daemon started pid={pid} status={}",
+        started["status"]
+    );
 
-    let record_path = runtime.path().join("sessions").join("life.json");
+    let record_path = runtime
+        .path()
+        .join("blender-agent")
+        .join("sessions")
+        .join("life.json");
     assert!(
         record_path.is_file(),
         "record missing at {}",
@@ -936,13 +795,22 @@ fn daemon_lifecycle_with_stub_daemon() {
         "pid",
         "socket_path",
         "token",
-        "blender_bin",
         "started_at",
         "log_file",
     ] {
         assert!(record.get(field).is_some(), "record missing field {field}");
     }
     assert_eq!(record["session_id"], "life");
+    assert_eq!(record["pid"], json!(pid));
+    assert_eq!(record["socket_path"], started["socket_path"]);
+    assert!(
+        record.get("last_snapshot_path").is_none(),
+        "no snapshot tracked yet: {record}"
+    );
+    eprintln!(
+        "lifecycle: record {} has fields session_id/pid/socket_path/token/started_at/log_file",
+        record_path.display()
+    );
 
     let ping = run(&["--session", "life", "session.ping"]);
     assert_eq!(
@@ -997,6 +865,7 @@ fn daemon_lifecycle_with_stub_daemon() {
         wait_dead(pid, Duration::from_secs(5)),
         "old daemon still alive"
     );
+    eprintln!("lifecycle: restart replaced pid {pid} -> {new_pid}");
 
     // auto-start a second session from a plain command
     let auto = run(&["--session", "auto", "session.ping"]);
@@ -1022,6 +891,7 @@ fn daemon_lifecycle_with_stub_daemon() {
         wait_dead(new_pid, Duration::from_secs(5)),
         "daemon still alive after stop"
     );
+    eprintln!("lifecycle: stop removed record/socket and ended pid {new_pid}");
 
     let after = run(&["--session", "life", "daemon", "status"]);
     assert_eq!(after.status.code(), Some(0));
@@ -1038,24 +908,7 @@ fn daemon_lifecycle_with_stub_daemon() {
 #[test]
 fn global_flags_in_any_position_and_daemon_stop_all() {
     let runtime = TempDir::new("flagpos");
-    let Some(stub) = compile_stub(runtime.path()) else {
-        eprintln!("skipping flag-position test: rustc unavailable");
-        return;
-    };
-    let stub_arg = stub.display().to_string();
-
-    let run = |args: &[&str]| {
-        Command::new(env!("CARGO_BIN_EXE_ba"))
-            .args(args)
-            .env_clear()
-            .env("PATH", "/usr/bin:/bin")
-            .env("BLENDER_AGENT_RUNTIME_DIR", runtime.path())
-            .env("BLENDER_AGENT_DAEMON_BIN", &stub_arg)
-            .env("BLENDER_AGENT_BOOT_TIMEOUT_MS", "15000")
-            .stdin(Stdio::null())
-            .output()
-            .expect("run ba")
-    };
+    let run = stub_runner(runtime.path());
 
     // Start using trailing --session (after subcommand).
     let start_v = run(&["daemon", "start", "--session", "v"]);
