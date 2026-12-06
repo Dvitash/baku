@@ -297,6 +297,11 @@ const RULES: &[(&str, Place, &str)] = &[
         "Retry unchanged only when retryable",
     ),
     (
+        "nested params in the describe text",
+        Output(&["describe", "object.create"]),
+        "params.size ",
+    ),
+    (
         "driver repair",
         Spec("scene.validate"),
         "invalid_driver issues also carry a fix_hint with the exact rna.set path",

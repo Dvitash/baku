@@ -369,10 +369,10 @@ fn describe_text(spec: &CommandSpec) -> String {
     ));
 
     text.push_str("Parameters:\n");
-    text.push_str(&schema_table(&spec.params_schema));
+    text.push_str(&schema_table(&spec.params_schema, true));
     text.push('\n');
     text.push_str("Result fields:\n");
-    text.push_str(&schema_table(&spec.result_schema));
+    text.push_str(&schema_table(&spec.result_schema, false));
     text.push('\n');
     text.push_str("Examples:\n");
     if spec.examples.is_empty() {
@@ -390,32 +390,55 @@ fn describe_text(spec: &CommandSpec) -> String {
     text
 }
 
-fn schema_table(schema: &Value) -> String {
+/// One row per property; with `expand_nested`, an object property's own properties follow it
+/// as `name.key` rows (one level).
+fn schema_table(schema: &Value, expand_nested: bool) -> String {
     let Some(properties) = schema.get("properties").and_then(|value| value.as_object()) else {
         return "  (none)\n".to_string();
     };
     if properties.is_empty() {
         return "  (none)\n".to_string();
     }
-    let required: Vec<&str> = schema
-        .get("required")
-        .and_then(|value| value.as_array())
-        .map(|items| items.iter().filter_map(|item| item.as_str()).collect())
-        .unwrap_or_default();
-    let width = properties
-        .keys()
-        .map(|key| key.len())
+    let required_of = |schema: &Value| -> Vec<String> {
+        schema
+            .get("required")
+            .and_then(|value| value.as_array())
+            .map(|items| {
+                items
+                    .iter()
+                    .filter_map(|item| item.as_str().map(str::to_string))
+                    .collect()
+            })
+            .unwrap_or_default()
+    };
+    let required = required_of(schema);
+    let mut rows: Vec<(String, &Value, bool)> = Vec::new();
+    for (name, property) in properties {
+        rows.push((name.clone(), property, required.contains(name)));
+        let nested = property
+            .get("properties")
+            .and_then(|value| value.as_object());
+        if let Some(nested) = nested.filter(|_| expand_nested) {
+            let nested_required = required_of(property);
+            for (key, child) in nested {
+                rows.push((
+                    format!("{name}.{key}"),
+                    child,
+                    nested_required.contains(key),
+                ));
+            }
+        }
+    }
+    let width = rows
+        .iter()
+        .map(|(name, _, _)| name.len())
         .max()
         .unwrap_or(0)
         .min(32);
     let mut text = String::new();
-    for (name, property) in properties {
+    for (name, property, is_required) in rows {
         let kind = property_type(property);
-        let required_mark = if required.contains(&name.as_str()) {
-            " (required)"
-        } else {
-            ""
-        };
+        let required_mark = if is_required { " (required)" } else { "" };
         let description = property
             .get("description")
             .and_then(|value| value.as_str())
