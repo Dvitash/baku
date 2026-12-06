@@ -36,6 +36,7 @@ pub const KEYS: &[&str] = &[
     "log_level",
     "preview_mode",
     "inline_thumbnail_max_dim",
+    "gl_shader_cache_size",
 ];
 
 /// Environment variable -> config key overrides, applied on top of the file.
@@ -55,7 +56,11 @@ pub const ENV_KEYS: &[(&str, &str)] = &[
         "BLENDER_AGENT_INLINE_THUMBNAIL_MAX_DIM",
         "inline_thumbnail_max_dim",
     ),
+    ("BLENDER_AGENT_GL_SHADER_CACHE_SIZE", "gl_shader_cache_size"),
 ];
+
+/// Upper bound for config.gl_shader_cache_size (64 GiB).
+const MAX_GL_SHADER_CACHE_SIZE: u64 = 64 * 1024 * 1024 * 1024;
 
 static PATH_OVERRIDE: RwLock<Option<PathBuf>> = RwLock::new(None);
 
@@ -168,7 +173,8 @@ fn parse_env_value(key: &str, raw: &str) -> Option<Value> {
         | "default_timeout_ms"
         | "python_timeout_ms"
         | "idle_shutdown_secs"
-        | "inline_thumbnail_max_dim" => raw.trim().parse::<u64>().ok().map(|n| json!(n)),
+        | "inline_thumbnail_max_dim"
+        | "gl_shader_cache_size" => raw.trim().parse::<u64>().ok().map(|n| json!(n)),
         "prewarm_shaders" => match raw.trim().to_ascii_lowercase().as_str() {
             "1" | "true" | "yes" | "on" => Some(json!(true)),
             "0" | "false" | "no" | "off" => Some(json!(false)),
@@ -267,6 +273,9 @@ pub fn apply_update(cfg: &mut BaConfig, key: &str, value: &Value) -> Result<(), 
         }
         "inline_thumbnail_max_dim" => {
             cfg.inline_thumbnail_max_dim = as_number(key, value, 16, 2048)? as u32
+        }
+        "gl_shader_cache_size" => {
+            cfg.gl_shader_cache_size = as_number(key, value, 0, MAX_GL_SHADER_CACHE_SIZE)?
         }
         other => {
             return Err(CommandError::new(

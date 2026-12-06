@@ -28,7 +28,11 @@ pub const ENV_OVERRIDES: &[&str] = &[
     "BLENDER_AGENT_LOG_LEVEL",
     "BLENDER_AGENT_PREVIEW_MODE",
     "BLENDER_AGENT_INLINE_THUMBNAIL_MAX_DIM",
+    "BLENDER_AGENT_GL_SHADER_CACHE_SIZE",
 ];
+
+/// Default NVIDIA shader disk cache budget daemons request (4 GiB; the driver default is 1 GiB).
+pub const DEFAULT_GL_SHADER_CACHE_SIZE: u64 = 4 * 1024 * 1024 * 1024;
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
@@ -57,6 +61,8 @@ pub struct BaConfig {
     pub preview_mode: String,
     /// Maximum edge length for inline base64 PNG thumbnails.
     pub inline_thumbnail_max_dim: u32,
+    /// Bytes daemons export as __GL_SHADER_DISK_CACHE_SIZE when it is unset (0 = driver default).
+    pub gl_shader_cache_size: u64,
 }
 
 impl Default for BaConfig {
@@ -74,6 +80,7 @@ impl Default for BaConfig {
             log_level: "info".to_string(),
             preview_mode: "eevee_fast".to_string(),
             inline_thumbnail_max_dim: 320,
+            gl_shader_cache_size: DEFAULT_GL_SHADER_CACHE_SIZE,
         }
     }
 }
@@ -281,6 +288,9 @@ impl BaConfig {
         if let Some(value) = clean(&mut get, "BLENDER_AGENT_INLINE_THUMBNAIL_MAX_DIM") {
             self.inline_thumbnail_max_dim =
                 parse_env("BLENDER_AGENT_INLINE_THUMBNAIL_MAX_DIM", &value)?;
+        }
+        if let Some(value) = clean(&mut get, "BLENDER_AGENT_GL_SHADER_CACHE_SIZE") {
+            self.gl_shader_cache_size = parse_env("BLENDER_AGENT_GL_SHADER_CACHE_SIZE", &value)?;
         }
         Ok(())
     }

@@ -1,7 +1,7 @@
 use crate::schema::{CommandExample, CommandSpec};
 use serde_json::{Value, json};
 
-const CONFIG_KEYS: [&str; 12] = [
+const CONFIG_KEYS: [&str; 13] = [
     "gpu",
     "default_engine",
     "cycles_device",
@@ -14,6 +14,7 @@ const CONFIG_KEYS: [&str; 12] = [
     "log_level",
     "preview_mode",
     "inline_thumbnail_max_dim",
+    "gl_shader_cache_size",
 ];
 
 fn config_properties() -> Value {
@@ -81,6 +82,13 @@ fn config_properties() -> Value {
             "minimum": 16,
             "maximum": 2048,
             "description": "Maximum pixel dimension of inline base64 thumbnails returned by render commands."
+        },
+        "gl_shader_cache_size": {
+            "type": "integer",
+            "minimum": 0,
+            "maximum": 68719476736u64,
+            "default": 4294967296u64,
+            "description": "Bytes a new daemon exports as __GL_SHADER_DISK_CACHE_SIZE (NVIDIA shader disk cache budget) when that variable is not already set; an existing value always wins. The driver default of 1 GiB is shared by every daemon, so on a busy machine other scenes' shaders evict yours and each fresh daemon recompiles (clay contact sheet: ~9 s/frame cold vs ~0.3 s warm). 0 leaves the driver default. Applies to new daemons."
         }
     })
 }

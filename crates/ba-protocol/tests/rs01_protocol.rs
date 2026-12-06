@@ -150,6 +150,7 @@ fn config_json_roundtrip_defaults_and_env_overrides() {
         log_level: "debug".into(),
         preview_mode: "workbench".into(),
         inline_thumbnail_max_dim: 640,
+        gl_shader_cache_size: 0,
     };
     custom.save_to(&path).unwrap();
 
@@ -269,7 +270,16 @@ fn config_json_roundtrip_defaults_and_env_overrides() {
         matches!(err, ConfigError::InvalidEnv { var, .. } if var == "BLENDER_AGENT_PREWARM_SHADERS")
     );
 
-    assert_eq!(ENV_OVERRIDES.len(), 12);
+    let mut config = BaConfig::default();
+    assert_eq!(config.gl_shader_cache_size, 4 * 1024 * 1024 * 1024);
+    config
+        .apply_env_overrides_with(|name| {
+            (name == "BLENDER_AGENT_GL_SHADER_CACHE_SIZE").then(|| "0".to_string())
+        })
+        .unwrap();
+    assert_eq!(config.gl_shader_cache_size, 0);
+
+    assert_eq!(ENV_OVERRIDES.len(), 13);
     assert!(BaConfig::config_path().ends_with("config.json"));
 
     let _ = fs::remove_dir_all(&dir);

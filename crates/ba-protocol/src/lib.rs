@@ -9,7 +9,9 @@ pub mod framing;
 pub mod messages;
 pub mod shm;
 
-pub use config::{BaConfig, ConfigError, ENV_CONFIG_PATH, ENV_OVERRIDES};
+pub use config::{
+    BaConfig, ConfigError, DEFAULT_GL_SHADER_CACHE_SIZE, ENV_CONFIG_PATH, ENV_OVERRIDES,
+};
 pub use error::{CommandError, ErrorBody, ErrorCode};
 pub use framing::{
     LENGTH_PREFIX_BYTES, MAX_FRAME_BYTES, encode_frame, read_frame, read_frame_with_limit,

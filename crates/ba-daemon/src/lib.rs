@@ -129,6 +129,27 @@ fn prepare_socket_path(path: &Path) -> Result<(), String> {
     Ok(())
 }
 
+/// NVIDIA's shader disk cache budget variable, read once when the driver loads.
+pub const GL_SHADER_CACHE_SIZE_ENV: &str = "__GL_SHADER_DISK_CACHE_SIZE";
+
+/// Value to export as [`GL_SHADER_CACHE_SIZE_ENV`] before Blender loads the GPU driver, or
+/// `None` to leave the environment alone.
+///
+/// The driver default (1 GiB) is shared by every daemon on the machine; once other scenes'
+/// shaders fill it, ours are evicted and each fresh daemon recompiles them (clay contact
+/// sheet: ~9 s/frame instead of ~0.3 s). An existing value always wins, and
+/// `config.gl_shader_cache_size = 0` keeps the driver default.
+pub fn gl_shader_cache_size_default(
+    current: Option<&std::ffi::OsStr>,
+    configured: u64,
+) -> Option<String> {
+    match current {
+        Some(value) if !value.is_empty() => None,
+        _ if configured == 0 => None,
+        _ => Some(configured.to_string()),
+    }
+}
+
 /// Serve one session on `socket_path` with the classic four-argument API.
 ///
 /// `init_gpu` maps to [`ServerOptions::gpu`]; every other option takes its
@@ -190,4 +211,40 @@ pub fn serve_session_with(opts: ServerOptions) -> Result<(), String> {
     ba_commands::handlers::jobs::set_engine_ready(false);
     let _ = std::fs::remove_file(&socket_path);
     result
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::ffi::OsStr;
+
+    #[test]
+    fn gl_shader_cache_size_defaults_only_when_unset() {
+        let four_gib = ba_protocol::DEFAULT_GL_SHADER_CACHE_SIZE;
+        assert_eq!(four_gib, 4_294_967_296);
+        // Unset (or empty): the configured budget is exported.
+        assert_eq!(
+            gl_shader_cache_size_default(None, four_gib).as_deref(),
+            Some("4294967296")
+        );
+        assert_eq!(
+            gl_shader_cache_size_default(Some(OsStr::new("")), four_gib).as_deref(),
+            Some("4294967296")
+        );
+        // An existing value is never overridden.
+        assert_eq!(
+            gl_shader_cache_size_default(Some(OsStr::new("1073741824")), four_gib),
+            None
+        );
+        // 0 keeps the driver default.
+        assert_eq!(gl_shader_cache_size_default(None, 0), None);
+    }
+
+    #[test]
+    fn config_default_requests_four_gib_shader_cache() {
+        assert_eq!(
+            ba_protocol::BaConfig::default().gl_shader_cache_size,
+            4 * 1024 * 1024 * 1024
+        );
+    }
 }

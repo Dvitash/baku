@@ -127,6 +127,16 @@ the GPU is needed elsewhere, stay GPU-free: scene edits, inspection, validation,
 snapshots, diffs, drivers and keyframes all work without rendering. Never retry a
 render in a tight loop; fix the scene and render once.
 
+**Shader compilation vs render time.** A fresh daemon compiles EEVEE shaders on its
+first render unless the on-disk caches still hold them. Daemons set the NVIDIA cache
+budget `__GL_SHADER_DISK_CACHE_SIZE` to 4 GiB when it is unset
+(`config.gl_shader_cache_size`, `0` = driver default of 1 GiB, which busy shared hosts
+overflow). Read `first_render_in_session`, `first_frame_ms`, `steady_frame_ms` and
+`warmup_ms` in render results before you judge a scene slow: a large `warmup_ms` is
+one-off compilation, not per-frame cost. Pass `warmup: true` to
+`render.contact_sheet` to render a throwaway frame first (`warmup_render_ms`) so the
+tile times are steady-state.
+
 ## 5. Snapshots: undo, branching and diff
 
 Snapshots are `.blend` files in `/dev/shm` written through the in-process C ABI, so

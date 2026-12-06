@@ -32,6 +32,15 @@ tests, and `ba-bench` allocate **0 MiB of VRAM** on shared GPU hosts. Opt in to
 Vulkan / Cycles GPU rendering with `BLENDER_AGENT_GPU=1`, `ba-daemon --gpu`,
 `config.set {"gpu": true}`, or `ba-bench --gpu`.
 
+Every daemon exports `__GL_SHADER_DISK_CACHE_SIZE=4294967296` (4 GiB) when it is
+unset, before the GPU driver loads. The NVIDIA default of 1 GiB is shared by all
+daemons, and on a busy host other scenes' shaders evict yours, so each fresh daemon
+recompiles them (clay contact sheet: ~9 s/frame cold vs ~0.3 s warm). An existing value
+always wins; `config.gl_shader_cache_size` (or `BLENDER_AGENT_GL_SHADER_CACHE_SIZE`)
+changes the budget, and `0` keeps the driver default. Render results report
+`first_frame_ms` / `steady_frame_ms` / `warmup_ms` and `first_render_in_session`, so
+shader compilation is not confused with render time.
+
 ## Why in-process
 
 A cold `blender -b` pays process start plus EEVEE shader compilation for every call.

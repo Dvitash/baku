@@ -154,6 +154,19 @@ fn main() {
         }
     }
 
+    // Still single-threaded: set the shader cache budget before Blender loads the GPU driver.
+    if let Some(path) = &opts.config_path {
+        ba_commands::handlers::config::set_config_path_override(Some(path.clone()));
+    }
+    let (config, _) = ba_commands::handlers::config::load_config();
+    let current = std::env::var_os(ba_daemon::GL_SHADER_CACHE_SIZE_ENV);
+    if let Some(size) =
+        ba_daemon::gl_shader_cache_size_default(current.as_deref(), config.gl_shader_cache_size)
+    {
+        // SAFETY: no other threads exist yet, so nothing reads the environment concurrently.
+        unsafe { std::env::set_var(ba_daemon::GL_SHADER_CACHE_SIZE_ENV, size) };
+    }
+
     match ba_daemon::serve_session_with(opts) {
         Ok(()) => {}
         Err(error) => {

@@ -48,6 +48,7 @@ fn still_result_schema(has_preview_mode: bool, thumbnail: bool) -> Value {
         "render_ms".into(),
         json!({"type": "number", "description": "Render plus encode time in milliseconds."}),
     );
+    props.insert("first_render_in_session".into(), first_render_schema());
     props.insert("stats".into(), stats_schema());
     if has_preview_mode {
         props.insert(
@@ -72,6 +73,10 @@ fn still_result_schema(has_preview_mode: bool, thumbnail: bool) -> Value {
         "required": ["path", "frame", "width", "height", "bytes", "render_ms", "stats"],
         "additionalProperties": false
     })
+}
+
+fn first_render_schema() -> Value {
+    json!({"type": "boolean", "description": "True when this was the first render with this engine in this daemon process, so its time includes one-off EEVEE shader compilation / Cycles kernel loading (served from the on-disk shader caches when they are warm). Later renders reuse compiled shaders, except for new or changed materials."})
 }
 
 /// Param describing the fast-preview strategy.
@@ -339,6 +344,7 @@ pub fn specs() -> Vec<CommandSpec> {
                     "label_position": {"type": "string", "enum": ["over", "above", "none"], "default": "over", "description": "Where tile labels go: \"over\" draws them on a dark strip/plate over the top of each tile (covers ~11 x label_scale px of the render), \"above\" draws them in a band above each tile so the render stays fully visible (sheet height grows by 11 x label_scale px per row), \"none\" draws no tile labels ('labels' in the result is still reported)."},
                     "labels_from_markers": {"type": "boolean", "default": false, "description": "When true and 'labels' is not given, label each tile with the name of the timeline marker at or before its frame (frame number before the first marker or for unnamed markers)."},
                     "title": {"type": "string", "maxLength": 200, "description": "Optional title drawn centred in a dark header strip across the top of the sheet (adds 11 x label_scale pixels of height)."},
+                    "warmup": {"type": "boolean", "default": false, "description": "Render the first frame once as a throwaway before the tiles, so shader compilation on a cold daemon is reported in warmup_render_ms instead of inflating frame_times_ms / frame_ms."},
                     "out": {
                         "type": "string",
                         "minLength": 1,
@@ -367,7 +373,12 @@ pub fn specs() -> Vec<CommandSpec> {
                     "label_position": {"type": "string", "enum": ["over", "above", "none"], "description": "Resolved label placement."},
                     "preview_mode": {"type": "string", "enum": ["workbench", "eevee_fast", "eevee_full"]},
                     "frame_ms": {"type": "number", "description": "Average per-frame render time in milliseconds."},
-                    "frame_times_ms": {"type": "array", "items": {"type": "number"}, "description": "Per-frame render times in milliseconds, in grid order."},
+                    "frame_times_ms": {"type": "array", "items": {"type": "number"}, "description": "Per-frame wall times in milliseconds, in grid order, from each tile's file write (the first also holds render setup and shader compilation; see first_frame_ms / warmup_ms). Falls back to the average when Blender reports a different frame count."},
+                    "first_frame_ms": {"type": ["number", "null"], "description": "Wall time of the first tile, measured from the render call start to its file write: includes render setup (depsgraph sync) and any shader compilation."},
+                    "steady_frame_ms": {"type": ["number", "null"], "description": "Mean wall time of the tiles after the first; null with a single tile."},
+                    "warmup_ms": {"type": ["number", "null"], "description": "first_frame_ms - steady_frame_ms (>= 0): the one-off warm-up the first tile paid, mostly shader compilation on a cold daemon. An estimate, not a direct compile-time measurement."},
+                    "warmup_render_ms": {"type": ["number", "null"], "description": "Wall time of the throwaway warm-up frame when warmup=true, else null."},
+                    "first_render_in_session": {"type": "boolean", "description": "True when this was the first render with this engine in this daemon process (and warmup was off), so the first tile includes one-off shader compilation."},
                     "total_ms": {"type": "number"},
                     "bytes": {"type": "integer"},
                     "thumbnail_base64": {"type": ["string", "null"], "description": "Base64 PNG thumbnail when inline_thumbnail=true, else null."},
@@ -460,12 +471,18 @@ pub fn specs() -> Vec<CommandSpec> {
                                 "start": {"type": "integer"},
                                 "end": {"type": "integer"},
                                 "ms": {"type": "number"},
+                                "frames": {"type": "integer"},
+                                "first_frame_ms": {"type": ["number", "null"], "description": "First frame of the chunk including its render setup / shader compilation."},
                                 "worker": {"type": "integer", "description": "Worker index that rendered the chunk, when workers>1."}
                             },
                             "required": ["start", "end", "ms"],
                             "additionalProperties": false
                         }
                     },
+                    "first_frame_ms": {"type": ["number", "null"], "description": "Wall time of the first frame, measured from the render call start to its file write: includes render setup (depsgraph sync) and any shader compilation."},
+                    "steady_frame_ms": {"type": ["number", "null"], "description": "Mean wall time of the frames that were not first in their chunk; null when every chunk has one frame."},
+                    "warmup_ms": {"type": ["number", "null"], "description": "first_frame_ms - steady_frame_ms (>= 0): the one-off warm-up the first frame paid, mostly shader compilation on a cold daemon. An estimate, not a direct compile-time measurement."},
+                    "first_render_in_session": {"type": "boolean", "description": "True when this was the first render with this engine in this daemon process."},
                     "total_ms": {"type": "number"},
                     "video_path": {"type": ["string", "null"]},
                     "workers": {"type": "integer"}

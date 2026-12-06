@@ -34,8 +34,11 @@ use blender_sys::{
     BaAnimOpts, BaAnimResult, BaRenderOpts, BaRenderResult, BlenderEngine, ShimError,
 };
 use serde_json::{Value, json};
-use std::ffi::{CStr, CString};
+use std::cell::RefCell;
+use std::collections::BTreeSet;
+use std::ffi::{CStr, CString, c_void};
 use std::path::{Path, PathBuf};
+use std::sync::Mutex;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Instant;
 
@@ -214,6 +217,93 @@ fn round2(v: f64) -> f64 {
 
 fn ms_since(start: Instant) -> f64 {
     round2(start.elapsed().as_secs_f64() * 1000.0)
+}
+
+// --------------------------------------------------------------------------- //
+// Frame timing (first frame vs steady frames)
+// --------------------------------------------------------------------------- //
+
+thread_local! {
+    /// Write timestamps of the frames of the multi-frame render running on this thread.
+    static FRAME_MARKS: RefCell<Vec<Instant>> = const { RefCell::new(Vec::new()) };
+}
+
+/// Engines that already rendered once in this daemon process.
+static RENDERED_ENGINES: Mutex<BTreeSet<String>> = Mutex::new(BTreeSet::new());
+
+/// Record that `engine` rendered; true when it is the first render with it in this process
+/// (its time then includes one-off EEVEE shader compilation / Cycles kernel loading).
+fn note_engine_render(engine: &str) -> bool {
+    RENDERED_ENGINES
+        .lock()
+        .map(|mut seen| seen.insert(engine.to_string()))
+        .unwrap_or(false)
+}
+
+/// Progress callback for every multi-frame render: timestamps each written frame, then
+/// forwards it to the active job (progress events / cancellation) when there is one.
+unsafe extern "C" fn on_timed_frame(
+    frame: i32,
+    frames_done: i32,
+    total_frames: i32,
+    progress: f32,
+    user_data: *mut c_void,
+) {
+    FRAME_MARKS.with(|m| m.borrow_mut().push(Instant::now()));
+    if let Some(job_cb) = super::jobs::render_progress_cb() {
+        unsafe { job_cb(frame, frames_done, total_frames, progress, user_data) };
+    }
+}
+
+/// Per-frame wall times from the render call start and each frame's write callback. The
+/// first interval also holds render setup (depsgraph sync, shader compilation).
+fn frame_intervals(start: Instant, marks: &[Instant]) -> Vec<f64> {
+    let mut prev = start;
+    marks
+        .iter()
+        .map(|&t| {
+            let ms = t.saturating_duration_since(prev).as_secs_f64() * 1000.0;
+            prev = t;
+            ms
+        })
+        .collect()
+}
+
+/// First-frame vs steady-frame split of one or more render calls (one interval list each).
+#[derive(Debug, Clone, Copy, PartialEq)]
+struct FrameTiming {
+    /// First frame of the first call, including setup and shader compilation.
+    first_frame_ms: f64,
+    /// Mean of the frames that were not first in their call; None with a single frame.
+    steady_frame_ms: Option<f64>,
+    /// first_frame_ms - steady_frame_ms (>= 0): one-off warm-up cost of the first frame.
+    warmup_ms: Option<f64>,
+}
+
+fn frame_timing(calls: &[Vec<f64>]) -> Option<FrameTiming> {
+    let first_frame_ms = *calls.iter().find(|c| !c.is_empty())?.first()?;
+    let steady: Vec<f64> = calls
+        .iter()
+        .flat_map(|c| c.iter().skip(1).copied())
+        .collect();
+    let steady_frame_ms =
+        (!steady.is_empty()).then(|| steady.iter().sum::<f64>() / steady.len() as f64);
+    Some(FrameTiming {
+        first_frame_ms,
+        steady_frame_ms,
+        warmup_ms: steady_frame_ms.map(|s| (first_frame_ms - s).max(0.0)),
+    })
+}
+
+fn timing_fields(timing: Option<FrameTiming>) -> (Value, Value, Value) {
+    match timing {
+        None => (Value::Null, Value::Null, Value::Null),
+        Some(t) => (
+            json!(round2(t.first_frame_ms)),
+            t.steady_frame_ms.map_or(Value::Null, |v| json!(round2(v))),
+            t.warmup_ms.map_or(Value::Null, |v| json!(round2(v))),
+        ),
+    }
 }
 
 // --------------------------------------------------------------------------- //
@@ -436,7 +526,7 @@ fn render_anim_raw(
     simplify_subdiv: i32,
     png_compression: i32,
     pattern: &Path,
-) -> Result<BaAnimResult, CommandError> {
+) -> Result<(BaAnimResult, Vec<f64>), CommandError> {
     let c_pattern = cpath(pattern)?;
     let c_engine = engine.map(CString::new).transpose().map_err(|_| {
         invalid(
@@ -458,12 +548,16 @@ fn render_anim_raw(
         png_compression,
     };
     let mut res = BaAnimResult::default();
-    let cb = super::jobs::render_progress_cb();
-    let rc = unsafe { blender_sys::ba_render_anim(&opts, cb, std::ptr::null_mut(), &mut res) };
+    FRAME_MARKS.with(|m| m.borrow_mut().clear());
+    let start = Instant::now();
+    let rc = unsafe {
+        blender_sys::ba_render_anim(&opts, Some(on_timed_frame), std::ptr::null_mut(), &mut res)
+    };
+    let marks = FRAME_MARKS.with(|m| std::mem::take(&mut *m.borrow_mut()));
     if rc != blender_sys::BA_OK {
         return Err(render_err(last_shim_error(rc)));
     }
-    Ok(res)
+    Ok((res, frame_intervals(start, &marks)))
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -477,7 +571,7 @@ fn render_frames_raw(
     simplify_subdiv: i32,
     png_compression: i32,
     pattern: &Path,
-) -> Result<BaAnimResult, CommandError> {
+) -> Result<(BaAnimResult, Vec<f64>), CommandError> {
     let c_pattern = cpath(pattern)?;
     let c_engine = engine.map(CString::new).transpose().map_err(|_| {
         invalid(
@@ -499,21 +593,23 @@ fn render_frames_raw(
         png_compression,
     };
     let mut res = BaAnimResult::default();
-    let cb = super::jobs::render_progress_cb();
+    FRAME_MARKS.with(|m| m.borrow_mut().clear());
+    let start = Instant::now();
     let rc = unsafe {
         blender_sys::ba_render_frames(
             &opts,
             frames.as_ptr(),
             frames.len() as u32,
-            cb,
+            Some(on_timed_frame),
             std::ptr::null_mut(),
             &mut res,
         )
     };
+    let marks = FRAME_MARKS.with(|m| std::mem::take(&mut *m.borrow_mut()));
     if rc != blender_sys::BA_OK {
         return Err(render_err(last_shim_error(rc)));
     }
-    Ok(res)
+    Ok((res, frame_intervals(start, &marks)))
 }
 
 // --------------------------------------------------------------------------- //
@@ -1791,6 +1887,7 @@ pub fn handle_preview(ctx: &mut CommandContext<'_>, params: &Value) -> Result<Va
         &ctx.state.shm_dir,
         alpha,
     )?;
+    let first_render_in_session = note_engine_render(&engine);
     let png = encode_png(&image, alpha);
     write_bytes(&out, &png)?;
     let stats = image_stats_json(&out)?;
@@ -1818,6 +1915,7 @@ pub fn handle_preview(ctx: &mut CommandContext<'_>, params: &Value) -> Result<Va
         "height": image.height,
         "bytes": bytes,
         "render_ms": round2(res.render_ms),
+        "first_render_in_session": first_render_in_session,
         "total_ms": ms_since(started),
         "preview_mode": mode,
         "engine": engine,
@@ -1972,6 +2070,10 @@ pub fn handle_frame(ctx: &mut CommandContext<'_>, params: &Value) -> Result<Valu
         };
         (res.width, res.height, res.render_ms, bytes, stats, thumb)
     };
+    let engine_name = engine
+        .map(str::to_string)
+        .unwrap_or_else(|| rna_str(eng, "scene.render.engine").unwrap_or_default());
+    let first_render_in_session = note_engine_render(&engine_name);
 
     Ok(json!({
         "path": out.to_string_lossy(),
@@ -1980,6 +2082,7 @@ pub fn handle_frame(ctx: &mut CommandContext<'_>, params: &Value) -> Result<Valu
         "height": height_px,
         "bytes": bytes,
         "render_ms": round2(render_ms),
+        "first_render_in_session": first_render_in_session,
         "total_ms": ms_since(started),
         "file_format": format,
         "stats": stats,
@@ -2009,6 +2112,7 @@ pub fn handle_contact_sheet(
     let scene_end = rna_i32(eng, "scene.frame_end").unwrap_or(250);
     let frames = resolve_frames(params, scene_start, scene_end)?;
     let labels = resolve_labels(params, &frames, || timeline_markers(eng))?;
+    let warmup = get_bool(params, "warmup")?.unwrap_or(false);
     let title = get_str(params, "title")?
         .map(str::trim)
         .filter(|t| !t.is_empty());
@@ -2123,10 +2227,27 @@ pub fn handle_contact_sheet(
     let mut anim_frames = 0i32;
     let mut per_frame_times: Vec<f64> = Vec::new();
     let mut rendered_count = 0usize;
+    let mut warmup_render_ms: Option<f64> = None;
 
     let _ = &plan;
     let render_result: Result<(), CommandError> = (|| {
-        let res = render_frames_raw(
+        if warmup {
+            // Throwaway first frame so shader compilation is not billed to the tiles.
+            let t0 = Instant::now();
+            render_frames_raw(
+                engine.as_deref(),
+                &frames[..1],
+                tile_width as i32,
+                tile_height as i32,
+                100,
+                samples,
+                simplify,
+                -1,
+                &tile_dir.path().join("warmup_####"),
+            )?;
+            warmup_render_ms = Some(ms_since(t0));
+        }
+        let (res, intervals) = render_frames_raw(
             engine.as_deref(),
             &frames,
             tile_width as i32,
@@ -2140,9 +2261,7 @@ pub fn handle_contact_sheet(
         anim_total_ms = res.total_ms;
         anim_frames = res.frames_rendered;
         rendered_count = res.frames_rendered.max(0) as usize;
-        if anim_frames > 0 {
-            per_frame_times.push(res.total_ms / anim_frames as f64);
-        }
+        per_frame_times = intervals;
         Ok(())
     })();
     drop(guard);
@@ -2228,19 +2347,29 @@ pub fn handle_contact_sheet(
     let stats = image_stats_json(&out)?;
 
     let requested = frames.len() as f64;
-    let frame_ms = if plan.mode == TilePlanMode::PerFrame && !per_frame_times.is_empty() {
-        per_frame_times.iter().sum::<f64>() / per_frame_times.len() as f64
-    } else if anim_frames > 0 {
+    // Per-frame times come from the frame-write callbacks; fall back to the call average if
+    // Blender reported a different number of frames than were requested.
+    let per_frame_ok = per_frame_times.len() == frames.len();
+    let frame_ms = if anim_frames > 0 {
         anim_total_ms / anim_frames as f64
     } else {
         0.0
     };
-    let frame_times: Vec<f64> =
-        if plan.mode == TilePlanMode::PerFrame && !per_frame_times.is_empty() {
-            per_frame_times.iter().map(|v| round2(*v)).collect()
-        } else {
-            vec![round2(frame_ms); frames.len()]
-        };
+    let frame_times: Vec<f64> = if per_frame_ok {
+        per_frame_times.iter().map(|v| round2(*v)).collect()
+    } else {
+        vec![round2(frame_ms); frames.len()]
+    };
+    let timing = if per_frame_ok {
+        frame_timing(std::slice::from_ref(&per_frame_times))
+    } else {
+        None
+    };
+    let (first_frame_ms, steady_frame_ms, warmup_ms) = timing_fields(timing);
+    let engine_name = engine
+        .clone()
+        .unwrap_or_else(|| rna_str(eng, "scene.render.engine").unwrap_or_default());
+    let first_render_in_session = note_engine_render(&engine_name) && !warmup;
     let render_mode = match plan.mode {
         TilePlanMode::Anim => "anim",
         TilePlanMode::PerFrame => "anim_per_frame",
@@ -2255,6 +2384,11 @@ pub fn handle_contact_sheet(
         "frames": frames,
         "frame_ms": round2(frame_ms),
         "frame_times_ms": frame_times,
+        "first_frame_ms": first_frame_ms,
+        "steady_frame_ms": steady_frame_ms,
+        "warmup_ms": warmup_ms,
+        "warmup_render_ms": warmup_render_ms,
+        "first_render_in_session": first_render_in_session,
         "total_ms": ms_since(started),
         "compose_ms": compose_ms,
         "bytes": png_len,
@@ -2271,7 +2405,7 @@ pub fn handle_contact_sheet(
         "render_mode": render_mode,
         "anim_frames_rendered": rendered_count,
         "planned_frames": plan.rendered.len(),
-        "engine": engine.clone().unwrap_or_else(|| rna_str(eng, "scene.render.engine").unwrap_or_default()),
+        "engine": engine_name,
         "stats": stats,
         "requested_frames": requested,
     }))
@@ -2489,12 +2623,13 @@ pub fn handle_sequence(
     set_use_file_extension(eng, true)?;
     let pattern = out_dir.join("frame_####");
     let mut chunks = Vec::new();
+    let mut chunk_intervals: Vec<Vec<f64>> = Vec::new();
     let mut total_frames = 0i32;
 
     let render_result: Result<(), CommandError> = (|| {
         for (chunk_start, chunk_end) in chunk_ranges(&frames, chunk_size) {
             let t0 = Instant::now();
-            let res = render_anim_raw(
+            let (res, intervals) = render_anim_raw(
                 engine.as_deref(),
                 chunk_start,
                 chunk_end,
@@ -2512,13 +2647,22 @@ pub fn handle_sequence(
                 "end": chunk_end,
                 "frames": res.frames_rendered,
                 "ms": ms_since(t0),
+                "first_frame_ms": intervals.first().map(|v| round2(*v)),
             }));
+            chunk_intervals.push(intervals);
             total_frames += res.frames_rendered;
         }
         Ok(())
     })();
     drop(guard);
     render_result?;
+
+    let (first_frame_ms, steady_frame_ms, warmup_ms) =
+        timing_fields(frame_timing(&chunk_intervals));
+    let engine_name = engine
+        .clone()
+        .unwrap_or_else(|| rna_str(eng, "scene.render.engine").unwrap_or_default());
+    let first_render_in_session = note_engine_render(&engine_name);
 
     let mut frame_files = Vec::with_capacity(frames.len());
     let mut missing = Vec::new();
@@ -2583,6 +2727,10 @@ pub fn handle_sequence(
         "chunks": chunks,
         "chunk_size": chunk_size,
         "workers": 1,
+        "first_frame_ms": first_frame_ms,
+        "steady_frame_ms": steady_frame_ms,
+        "warmup_ms": warmup_ms,
+        "first_render_in_session": first_render_in_session,
         "total_ms": ms_since(started),
         "video_path": video_path,
         "warnings": warnings,
@@ -2941,6 +3089,59 @@ mod tests {
         assert_eq!(chunk_ranges(&frames, 3), vec![(1, 5), (7, 7)]);
         assert_eq!(chunk_ranges(&frames, 10), vec![(1, 7)]);
         assert_eq!(chunk_ranges(&[1], 10), vec![(1, 1)]);
+    }
+
+    #[test]
+    fn frame_intervals_split_first_frame_from_steady_frames() {
+        use std::time::Duration;
+        let start = Instant::now();
+        let ms = Duration::from_millis;
+        let marks = [start + ms(5000), start + ms(5300), start + ms(5610)];
+        let iv = frame_intervals(start, &marks);
+        assert_eq!(iv.len(), 3);
+        assert!((iv[0] - 5000.0).abs() < 0.01 && (iv[1] - 300.0).abs() < 0.01);
+        assert!((iv[2] - 310.0).abs() < 0.01);
+
+        let t = frame_timing(&[iv]).unwrap();
+        assert!((t.first_frame_ms - 5000.0).abs() < 0.01);
+        assert!((t.steady_frame_ms.unwrap() - 305.0).abs() < 0.01);
+        assert!((t.warmup_ms.unwrap() - 4695.0).abs() < 0.01);
+        let (first, steady, warm) = timing_fields(Some(t));
+        assert_eq!(
+            (first, steady, warm),
+            (json!(5000.0), json!(305.0), json!(4695.0))
+        );
+    }
+
+    #[test]
+    fn frame_timing_handles_chunks_single_frames_and_no_frames() {
+        // Each chunk's first frame repeats setup, so only non-first frames count as steady.
+        let t = frame_timing(&[vec![900.0, 100.0, 110.0], vec![400.0, 90.0]]).unwrap();
+        assert_eq!(t.first_frame_ms, 900.0);
+        assert_eq!(t.steady_frame_ms, Some(100.0));
+        assert_eq!(t.warmup_ms, Some(800.0));
+
+        let single = frame_timing(&[vec![250.0]]).unwrap();
+        assert_eq!((single.steady_frame_ms, single.warmup_ms), (None, None));
+        assert_eq!(
+            timing_fields(Some(single)),
+            (json!(250.0), Value::Null, Value::Null)
+        );
+
+        // A first frame faster than the steady mean never reports negative warm-up.
+        let warm = frame_timing(&[vec![80.0, 100.0]]).unwrap();
+        assert_eq!(warm.warmup_ms, Some(0.0));
+
+        assert!(frame_timing(&[]).is_none());
+        assert!(frame_timing(&[vec![]]).is_none());
+        assert_eq!(timing_fields(None), (Value::Null, Value::Null, Value::Null));
+    }
+
+    #[test]
+    fn first_render_in_session_is_per_engine() {
+        assert!(note_engine_render("TEST_ENGINE_A"));
+        assert!(!note_engine_render("TEST_ENGINE_A"));
+        assert!(note_engine_render("TEST_ENGINE_B"));
     }
 
     fn gradient_tile(width: u32, height: u32, tint: u8) -> RgbaImage {

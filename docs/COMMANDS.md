@@ -1209,6 +1209,7 @@ No parameters.
 | `config.cycles_device` | enum("OPTIX" | "CUDA" | "CPU") | Cycles device preference. OPTIX is fastest on NVIDIA RTX; CPU is the fallback when no GPU is available. |
 | `config.default_engine` | enum("BLENDER_EEVEE" | "CYCLES" | "BLENDER_WORKBENCH") | Engine used when a new scene is reset or no explicit engine is given. |
 | `config.default_timeout_ms` | integer (min 1, max 86400000) | Default client/job timeout in milliseconds (max 24 h). |
+| `config.gl_shader_cache_size` | integer (min 0, max 68719476736) | Bytes a new daemon exports as __GL_SHADER_DISK_CACHE_SIZE (NVIDIA shader disk cache budget) when that variable is not already set; an existing value always wins. The driver default of 1 GiB is shared by every daemon, so on a busy machine other scenes' shaders evict yours and each fresh daemon recompiles (clay contact sheet: ~9 s/frame cold vs ~0.3 s warm). 0 leaves the driver default. Applies to new daemons.; default: 4294967296 |
 | `config.gpu` | boolean | Enable GPU/Vulkan offscreen context initialization (false = GPU-free mode).; default: false |
 | `config.idle_shutdown_secs` | integer (min 0, max 604800) | Seconds without requests before the daemon shuts itself down and releases VRAM. 0 disables idle shutdown. |
 | `config.inline_thumbnail_max_dim` | integer (min 16, max 2048) | Maximum pixel dimension of inline base64 thumbnails returned by render commands. |
@@ -1222,6 +1223,7 @@ No parameters.
 | `defaults.cycles_device` | enum("OPTIX" | "CUDA" | "CPU") | Cycles device preference. OPTIX is fastest on NVIDIA RTX; CPU is the fallback when no GPU is available. |
 | `defaults.default_engine` | enum("BLENDER_EEVEE" | "CYCLES" | "BLENDER_WORKBENCH") | Engine used when a new scene is reset or no explicit engine is given. |
 | `defaults.default_timeout_ms` | integer (min 1, max 86400000) | Default client/job timeout in milliseconds (max 24 h). |
+| `defaults.gl_shader_cache_size` | integer (min 0, max 68719476736) | Bytes a new daemon exports as __GL_SHADER_DISK_CACHE_SIZE (NVIDIA shader disk cache budget) when that variable is not already set; an existing value always wins. The driver default of 1 GiB is shared by every daemon, so on a busy machine other scenes' shaders evict yours and each fresh daemon recompiles (clay contact sheet: ~9 s/frame cold vs ~0.3 s warm). 0 leaves the driver default. Applies to new daemons.; default: 4294967296 |
 | `defaults.gpu` | boolean | Enable GPU/Vulkan offscreen context initialization (false = GPU-free mode).; default: false |
 | `defaults.idle_shutdown_secs` | integer (min 0, max 604800) | Seconds without requests before the daemon shuts itself down and releases VRAM. 0 disables idle shutdown. |
 | `defaults.inline_thumbnail_max_dim` | integer (min 16, max 2048) | Maximum pixel dimension of inline base64 thumbnails returned by render commands. |
@@ -1259,7 +1261,7 @@ Reset selected configuration keys (or all keys) to built-in defaults.
 | Parameter | Type | Required | Description |
 | --- | --- | --- | --- |
 | `delete_file` | boolean | no | Delete the user config file instead of rewriting it.; default: false |
-| `keys` | array<enum("gpu" | "default_engine" | "cycles_device" | "pool_size" | "prewarm_shaders" | "cache_dir" | "default_timeout_ms" | "python_timeout_ms" | "idle_shutdown_secs" | "log_level" | "preview_mode" | "inline_thumbnail_max_dim")> (items >= 1) | no | Config keys to reset. Omit to reset every key. |
+| `keys` | array<enum("gpu" | "default_engine" | "cycles_device" | "pool_size" | "prewarm_shaders" | "cache_dir" | "default_timeout_ms" | "python_timeout_ms" | "idle_shutdown_secs" | "log_level" | "preview_mode" | "inline_thumbnail_max_dim" | "gl_shader_cache_size")> (items >= 1) | no | Config keys to reset. Omit to reset every key. |
 | `persist` | boolean | no | Persist reset to the config file. Defaults to true, or false when delete_file is true. |
 
 #### Result
@@ -1271,6 +1273,7 @@ Reset selected configuration keys (or all keys) to built-in defaults.
 | `config.cycles_device` | enum("OPTIX" | "CUDA" | "CPU") | Cycles device preference. OPTIX is fastest on NVIDIA RTX; CPU is the fallback when no GPU is available. |
 | `config.default_engine` | enum("BLENDER_EEVEE" | "CYCLES" | "BLENDER_WORKBENCH") | Engine used when a new scene is reset or no explicit engine is given. |
 | `config.default_timeout_ms` | integer (min 1, max 86400000) | Default client/job timeout in milliseconds (max 24 h). |
+| `config.gl_shader_cache_size` | integer (min 0, max 68719476736) | Bytes a new daemon exports as __GL_SHADER_DISK_CACHE_SIZE (NVIDIA shader disk cache budget) when that variable is not already set; an existing value always wins. The driver default of 1 GiB is shared by every daemon, so on a busy machine other scenes' shaders evict yours and each fresh daemon recompiles (clay contact sheet: ~9 s/frame cold vs ~0.3 s warm). 0 leaves the driver default. Applies to new daemons.; default: 4294967296 |
 | `config.gpu` | boolean | Enable GPU/Vulkan offscreen context initialization (false = GPU-free mode).; default: false |
 | `config.idle_shutdown_secs` | integer (min 0, max 604800) | Seconds without requests before the daemon shuts itself down and releases VRAM. 0 disables idle shutdown. |
 | `config.inline_thumbnail_max_dim` | integer (min 16, max 2048) | Maximum pixel dimension of inline base64 thumbnails returned by render commands. |
@@ -1279,7 +1282,7 @@ Reset selected configuration keys (or all keys) to built-in defaults.
 | `config.preview_mode` | enum("workbench" | "eevee_fast" | "eevee_full") | Default render.preview mode: workbench ~20 ms, eevee_fast ~280 ms (simplify_subdiv=0), eevee_full production fidelity. |
 | `config.prewarm_shaders` | boolean | Compile Vulkan/Cycles shaders when a worker starts instead of on the first render. |
 | `config.python_timeout_ms` | integer (min 1, max 86400000) | Timeout for python.exec / python.run_file in milliseconds. There is no 60 s cap; raise it for long simulations. |
-| `reset` | array<enum("gpu" | "default_engine" | "cycles_device" | "pool_size" | "prewarm_shaders" | "cache_dir" | "default_timeout_ms" | "python_timeout_ms" | "idle_shutdown_secs" | "log_level" | "preview_mode" | "inline_thumbnail_max_dim")> | Keys that were reset. |
+| `reset` | array<enum("gpu" | "default_engine" | "cycles_device" | "pool_size" | "prewarm_shaders" | "cache_dir" | "default_timeout_ms" | "python_timeout_ms" | "idle_shutdown_secs" | "log_level" | "preview_mode" | "inline_thumbnail_max_dim" | "gl_shader_cache_size")> | Keys that were reset. |
 
 #### Examples
 
@@ -1324,10 +1327,11 @@ Update one or more configuration values and persist them for future daemons.
 | `cycles_device` | enum("OPTIX" | "CUDA" | "CPU") | no | Cycles device preference. OPTIX is fastest on NVIDIA RTX; CPU is the fallback when no GPU is available. |
 | `default_engine` | enum("BLENDER_EEVEE" | "CYCLES" | "BLENDER_WORKBENCH") | no | Engine used when a new scene is reset or no explicit engine is given. |
 | `default_timeout_ms` | integer (min 1, max 86400000) | no | Default client/job timeout in milliseconds (max 24 h). |
+| `gl_shader_cache_size` | integer (min 0, max 68719476736) | no | Bytes a new daemon exports as __GL_SHADER_DISK_CACHE_SIZE (NVIDIA shader disk cache budget) when that variable is not already set; an existing value always wins. The driver default of 1 GiB is shared by every daemon, so on a busy machine other scenes' shaders evict yours and each fresh daemon recompiles (clay contact sheet: ~9 s/frame cold vs ~0.3 s warm). 0 leaves the driver default. Applies to new daemons.; default: 4294967296 |
 | `gpu` | boolean | no | Enable GPU/Vulkan offscreen context initialization (false = GPU-free mode).; default: false |
 | `idle_shutdown_secs` | integer (min 0, max 604800) | no | Seconds without requests before the daemon shuts itself down and releases VRAM. 0 disables idle shutdown. |
 | `inline_thumbnail_max_dim` | integer (min 16, max 2048) | no | Maximum pixel dimension of inline base64 thumbnails returned by render commands. |
-| `key` | enum("gpu" | "default_engine" | "cycles_device" | "pool_size" | "prewarm_shaders" | "cache_dir" | "default_timeout_ms" | "python_timeout_ms" | "idle_shutdown_secs" | "log_level" | "preview_mode" | "inline_thumbnail_max_dim") | no | Single configuration key to update (paired with value). |
+| `key` | enum("gpu" | "default_engine" | "cycles_device" | "pool_size" | "prewarm_shaders" | "cache_dir" | "default_timeout_ms" | "python_timeout_ms" | "idle_shutdown_secs" | "log_level" | "preview_mode" | "inline_thumbnail_max_dim" | "gl_shader_cache_size") | no | Single configuration key to update (paired with value). |
 | `log_level` | enum("error" | "warn" | "info" | "debug" | "trace") | no | Daemon log verbosity. |
 | `persist` | boolean | no | Persist changes to the user config file.; default: true |
 | `pool_size` | integer (min 0, max 64) | no | Number of warm worker daemons kept by the supervisor (0 disables the pool). |
@@ -1340,6 +1344,7 @@ Update one or more configuration values and persist them for future daemons.
 | `values.cycles_device` | enum("OPTIX" | "CUDA" | "CPU") | no | Cycles device preference. OPTIX is fastest on NVIDIA RTX; CPU is the fallback when no GPU is available. |
 | `values.default_engine` | enum("BLENDER_EEVEE" | "CYCLES" | "BLENDER_WORKBENCH") | no | Engine used when a new scene is reset or no explicit engine is given. |
 | `values.default_timeout_ms` | integer (min 1, max 86400000) | no | Default client/job timeout in milliseconds (max 24 h). |
+| `values.gl_shader_cache_size` | integer (min 0, max 68719476736) | no | Bytes a new daemon exports as __GL_SHADER_DISK_CACHE_SIZE (NVIDIA shader disk cache budget) when that variable is not already set; an existing value always wins. The driver default of 1 GiB is shared by every daemon, so on a busy machine other scenes' shaders evict yours and each fresh daemon recompiles (clay contact sheet: ~9 s/frame cold vs ~0.3 s warm). 0 leaves the driver default. Applies to new daemons.; default: 4294967296 |
 | `values.gpu` | boolean | no | Enable GPU/Vulkan offscreen context initialization (false = GPU-free mode).; default: false |
 | `values.idle_shutdown_secs` | integer (min 0, max 604800) | no | Seconds without requests before the daemon shuts itself down and releases VRAM. 0 disables idle shutdown. |
 | `values.inline_thumbnail_max_dim` | integer (min 16, max 2048) | no | Maximum pixel dimension of inline base64 thumbnails returned by render commands. |
@@ -1358,6 +1363,7 @@ Update one or more configuration values and persist them for future daemons.
 | `config.cycles_device` | enum("OPTIX" | "CUDA" | "CPU") | Cycles device preference. OPTIX is fastest on NVIDIA RTX; CPU is the fallback when no GPU is available. |
 | `config.default_engine` | enum("BLENDER_EEVEE" | "CYCLES" | "BLENDER_WORKBENCH") | Engine used when a new scene is reset or no explicit engine is given. |
 | `config.default_timeout_ms` | integer (min 1, max 86400000) | Default client/job timeout in milliseconds (max 24 h). |
+| `config.gl_shader_cache_size` | integer (min 0, max 68719476736) | Bytes a new daemon exports as __GL_SHADER_DISK_CACHE_SIZE (NVIDIA shader disk cache budget) when that variable is not already set; an existing value always wins. The driver default of 1 GiB is shared by every daemon, so on a busy machine other scenes' shaders evict yours and each fresh daemon recompiles (clay contact sheet: ~9 s/frame cold vs ~0.3 s warm). 0 leaves the driver default. Applies to new daemons.; default: 4294967296 |
 | `config.gpu` | boolean | Enable GPU/Vulkan offscreen context initialization (false = GPU-free mode).; default: false |
 | `config.idle_shutdown_secs` | integer (min 0, max 604800) | Seconds without requests before the daemon shuts itself down and releases VRAM. 0 disables idle shutdown. |
 | `config.inline_thumbnail_max_dim` | integer (min 16, max 2048) | Maximum pixel dimension of inline base64 thumbnails returned by render commands. |
@@ -1366,7 +1372,7 @@ Update one or more configuration values and persist them for future daemons.
 | `config.preview_mode` | enum("workbench" | "eevee_fast" | "eevee_full") | Default render.preview mode: workbench ~20 ms, eevee_fast ~280 ms (simplify_subdiv=0), eevee_full production fidelity. |
 | `config.prewarm_shaders` | boolean | Compile Vulkan/Cycles shaders when a worker starts instead of on the first render. |
 | `config.python_timeout_ms` | integer (min 1, max 86400000) | Timeout for python.exec / python.run_file in milliseconds. There is no 60 s cap; raise it for long simulations. |
-| `updated` | array<enum("gpu" | "default_engine" | "cycles_device" | "pool_size" | "prewarm_shaders" | "cache_dir" | "default_timeout_ms" | "python_timeout_ms" | "idle_shutdown_secs" | "log_level" | "preview_mode" | "inline_thumbnail_max_dim")> | Keys that were changed. |
+| `updated` | array<enum("gpu" | "default_engine" | "cycles_device" | "pool_size" | "prewarm_shaders" | "cache_dir" | "default_timeout_ms" | "python_timeout_ms" | "idle_shutdown_secs" | "log_level" | "preview_mode" | "inline_thumbnail_max_dim" | "gl_shader_cache_size")> | Keys that were changed. |
 
 #### Examples
 
@@ -4393,6 +4399,7 @@ Render a grid contact sheet of sampled frames with pixel-font frame or custom la
 | `tile_height` | integer (min 16, max 2048) | no | Per-frame tile height in pixels.; default: 180 |
 | `tile_width` | integer (min 16, max 2048) | no | Per-frame tile width in pixels.; default: 320 |
 | `title` | string (len <= 200) | no | Optional title drawn centred in a dark header strip across the top of the sheet (adds 11 x label_scale pixels of height). |
+| `warmup` | boolean | no | Render the first frame once as a throwaway before the tiles, so shader compilation on a cold daemon is reported in warmup_render_ms instead of inflating frame_times_ms / frame_ms.; default: false |
 
 #### Result
 
@@ -4400,8 +4407,10 @@ Render a grid contact sheet of sampled frames with pixel-font frame or custom la
 | --- | --- | --- |
 | `bytes` | integer | — |
 | `cols` | integer | — |
+| `first_frame_ms` | null | number | Wall time of the first tile, measured from the render call start to its file write: includes render setup (depsgraph sync) and any shader compilation. |
+| `first_render_in_session` | boolean | True when this was the first render with this engine in this daemon process (and warmup was off), so the first tile includes one-off shader compilation. |
 | `frame_ms` | number | Average per-frame render time in milliseconds. |
-| `frame_times_ms` | array<number> | Per-frame render times in milliseconds, in grid order. |
+| `frame_times_ms` | array<number> | Per-frame wall times in milliseconds, in grid order, from each tile's file write (the first also holds render setup and shader compilation; see first_frame_ms / warmup_ms). Falls back to the average when Blender reports a different frame count. |
 | `frames` | array<integer> | — |
 | `height` | integer | — |
 | `label_position` | enum("over" | "above" | "none") | Resolved label placement. |
@@ -4409,11 +4418,14 @@ Render a grid contact sheet of sampled frames with pixel-font frame or custom la
 | `path` | string | — |
 | `preview_mode` | enum("workbench" | "eevee_fast" | "eevee_full") | — |
 | `rows` | integer | — |
+| `steady_frame_ms` | null | number | Mean wall time of the tiles after the first; null with a single tile. |
 | `thumbnail_base64` | null | string | Base64 PNG thumbnail when inline_thumbnail=true, else null. |
 | `thumbnail_height` | integer | null | — |
 | `thumbnail_width` | integer | null | — |
 | `title` | null | string | Header title, or null. |
 | `total_ms` | number | — |
+| `warmup_ms` | null | number | first_frame_ms - steady_frame_ms (>= 0): the one-off warm-up the first tile paid, mostly shader compilation on a cold daemon. An estimate, not a direct compile-time measurement. |
+| `warmup_render_ms` | null | number | Wall time of the throwaway warm-up frame when warmup=true, else null. |
 | `width` | integer | — |
 
 #### Examples
@@ -4520,6 +4532,7 @@ Render one frame with the scene's render settings, or per-call overrides.
 | Field | Type | Description |
 | --- | --- | --- |
 | `bytes` | integer | — |
+| `first_render_in_session` | boolean | True when this was the first render with this engine in this daemon process, so its time includes one-off EEVEE shader compilation / Cycles kernel loading (served from the on-disk shader caches when they are warm). Later renders reuse compiled shaders, except for new or changed materials. |
 | `frame` | integer | — |
 | `height` | integer | Actual pixel height after resolution percentage. |
 | `path` | string | Absolute path of the written image file. |
@@ -4593,6 +4606,7 @@ Render a fast preview still using workbench, eevee_fast or eevee_full, with pixe
 | Field | Type | Description |
 | --- | --- | --- |
 | `bytes` | integer | — |
+| `first_render_in_session` | boolean | True when this was the first render with this engine in this daemon process, so its time includes one-off EEVEE shader compilation / Cycles kernel loading (served from the on-disk shader caches when they are warm). Later renders reuse compiled shaders, except for new or changed materials. |
 | `frame` | integer | — |
 | `height` | integer | Actual pixel height after resolution percentage. |
 | `path` | string | Absolute path of the written image file. |
@@ -4686,14 +4700,20 @@ Render a frame range to frame_####.png files, optionally chunked across warm wor
 | --- | --- | --- |
 | `chunks` | array<object> | — |
 | `chunks[].end` | integer | — |
+| `chunks[].first_frame_ms` | null | number | First frame of the chunk including its render setup / shader compilation. |
+| `chunks[].frames` | integer | — |
 | `chunks[].ms` | number | — |
 | `chunks[].start` | integer | — |
 | `chunks[].worker` | integer | Worker index that rendered the chunk, when workers>1. |
+| `first_frame_ms` | null | number | Wall time of the first frame, measured from the render call start to its file write: includes render setup (depsgraph sync) and any shader compilation. |
+| `first_render_in_session` | boolean | True when this was the first render with this engine in this daemon process. |
 | `frame_files` | array<string> | — |
 | `frames_rendered` | integer | — |
 | `out_dir` | string | — |
+| `steady_frame_ms` | null | number | Mean wall time of the frames that were not first in their chunk; null when every chunk has one frame. |
 | `total_ms` | number | — |
 | `video_path` | null | string | — |
+| `warmup_ms` | null | number | first_frame_ms - steady_frame_ms (>= 0): the one-off warm-up the first frame paid, mostly shader compilation on a cold daemon. An estimate, not a direct compile-time measurement. |
 | `workers` | integer | — |
 
 #### Examples
