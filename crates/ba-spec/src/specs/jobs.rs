@@ -102,6 +102,10 @@ fn status_filter_schema() -> Value {
 }
 
 pub fn specs() -> Vec<CommandSpec> {
+    let mut state_filter = status_filter_schema();
+    state_filter["description"] = json!(
+        "Alias of `status`; accepts one status or a list. When both `status` and `state` are given, a job must match both."
+    );
     vec![
         CommandSpec {
             name: "job.list".into(),
@@ -115,7 +119,7 @@ pub fn specs() -> Vec<CommandSpec> {
                 "type": "object",
                 "properties": {
                     "status": status_filter_schema(),
-                    "state": status_filter_schema(),
+                    "state": state_filter,
                     "cmd": {"type": "string", "minLength": 1, "description": "Only return jobs submitted for this command name, e.g. render.final."},
                     "limit": {"type": "integer", "minimum": 1, "maximum": 1000, "default": 50, "description": "Maximum jobs to return (newest first)."}
                 },

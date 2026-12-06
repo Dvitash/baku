@@ -34,31 +34,67 @@ pub const DEFAULT_WAIT_MS: u64 = 60_000;
 pub const MAX_WAIT_MS: u64 = 3_600_000;
 
 /// Filtering for `job.list`.
+///
+/// The spec declares both `status` and `state` as the same filter, each
+/// accepting either one status or a list of statuses; both are honoured here
+/// (when both are given, a job must match both).
 #[derive(Debug, Clone, Default)]
 pub struct JobFilter {
-    pub state: Option<String>,
+    /// Normalised states a job must be in; `None` means any state.
+    pub states: Option<Vec<String>>,
     pub cmd: Option<String>,
     pub limit: Option<usize>,
 }
 
 impl JobFilter {
     pub fn from_params(params: &Value) -> Self {
-        let state = params
-            .get("state")
-            .and_then(|v| v.as_str())
-            .map(|s| s.trim().to_ascii_lowercase())
-            .filter(|s| !s.is_empty() && s != "all" && s != "any");
+        let states = parse_state_filter(params.get("status"))
+            .map(|status| match parse_state_filter(params.get("state")) {
+                Some(state) => status
+                    .into_iter()
+                    .filter(|s| state.contains(s))
+                    .collect::<Vec<_>>(),
+                None => status,
+            })
+            .or_else(|| parse_state_filter(params.get("state")));
         let cmd = params
             .get("cmd")
             .and_then(|v| v.as_str())
             .map(str::to_string)
             .filter(|s| !s.is_empty());
-        let limit = params
-            .get("limit")
-            .and_then(|v| v.as_u64())
-            .map(|n| (n as usize).min(1000));
-        Self { state, cmd, limit }
+        let limit = Some(
+            params
+                .get("limit")
+                .and_then(|v| v.as_u64())
+                .map(|n| (n as usize).min(1000))
+                .unwrap_or(50), // spec default
+        );
+        Self { states, cmd, limit }
     }
+}
+
+/// Parse a `status`/`state` filter value: one status string or an array of
+/// them. Returns `None` when the value is absent, `all`/`any`, or empty.
+fn parse_state_filter(value: Option<&Value>) -> Option<Vec<String>> {
+    fn push(out: &mut Vec<String>, raw: &str) {
+        let state = normalize_state(raw);
+        if !state.is_empty() && state != "all" && state != "any" && !out.contains(&state) {
+            out.push(state);
+        }
+    }
+    let mut states = Vec::new();
+    match value? {
+        Value::String(raw) => push(&mut states, raw),
+        Value::Array(items) => {
+            for item in items {
+                if let Some(raw) = item.as_str() {
+                    push(&mut states, raw);
+                }
+            }
+        }
+        _ => {}
+    }
+    (!states.is_empty()).then_some(states)
 }
 
 /// Thread-safe read/cancel side of the daemon's job queue.
@@ -644,11 +680,25 @@ mod tests {
 
     #[test]
     fn filter_and_state_helpers() {
-        let f =
-            JobFilter::from_params(&json!({"state": "Done", "cmd": "render.sequence", "limit": 5}));
-        assert_eq!(f.state.as_deref(), Some("done"));
+        let f = JobFilter::from_params(
+            &json!({"status": ["queued", "Failed"], "state": "failed", "cmd": "render.sequence", "limit": 5}),
+        );
+        assert_eq!(f.states.as_deref(), Some(&["failed".to_string()][..]));
         assert_eq!(f.cmd.as_deref(), Some("render.sequence"));
         assert_eq!(f.limit, Some(5));
+
+        let single = JobFilter::from_params(&json!({"status": "queued"}));
+        assert_eq!(single.states.as_deref(), Some(&["queued".to_string()][..]));
+        // `state` is the spec's alias for `status`, and aliases normalise.
+        let alias = JobFilter::from_params(&json!({"state": "Done"}));
+        assert_eq!(
+            alias.states.as_deref(),
+            Some(&["succeeded".to_string()][..])
+        );
+        // No filter matches everything; the spec default limit is 50.
+        let all = JobFilter::from_params(&json!({}));
+        assert!(all.states.is_none());
+        assert_eq!(all.limit, Some(50));
         assert_eq!(normalize_state("Done"), "succeeded");
         assert!(is_terminal_state("cancelled"));
         assert!(!is_terminal_state("queued"));

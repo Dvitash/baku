@@ -2078,7 +2078,7 @@ List background jobs with status, progress, priority, and timing.
 | --- | --- | --- | --- |
 | `cmd` | string (len >= 1) | no | Only return jobs submitted for this command name, e.g. render.final. |
 | `limit` | integer (min 1, max 1000) | no | Maximum jobs to return (newest first).; default: 50 |
-| `state` | array<enum("queued" | "running" | "succeeded" | "failed" | "cancelled")> (items >= 1) | enum("queued" | "running" | "succeeded" | "failed" | "cancelled") | no | Only return jobs in these states; accepts one status or a list. |
+| `state` | array<enum("queued" | "running" | "succeeded" | "failed" | "cancelled")> (items >= 1) | enum("queued" | "running" | "succeeded" | "failed" | "cancelled") | no | Alias of `status`; accepts one status or a list. When both `status` and `state` are given, a job must match both. |
 | `status` | array<enum("queued" | "running" | "succeeded" | "failed" | "cancelled")> (items >= 1) | enum("queued" | "running" | "succeeded" | "failed" | "cancelled") | no | Only return jobs in these states; accepts one status or a list. |
 
 #### Result

@@ -555,6 +555,42 @@ fn client_scenario(socket: &Path, config_path: &Path) {
     assert_eq!(by_cmd["count"], by_cmd["matched"]);
     assert!(by_cmd["count"].as_u64().unwrap() >= 4);
 
+    let by_status = ok(
+        keeper.call(
+            "job.list",
+            json!({ "status": ["succeeded", "cancelled"], "limit": 1000 }),
+        ),
+        "job.list status array",
+    );
+    assert!(by_status["count"].as_u64().unwrap() >= 3);
+    assert!(
+        by_status["jobs"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|job| { matches!(job["state"].as_str(), Some("succeeded" | "cancelled")) }),
+        "status array must be honoured: {}",
+        by_status
+    );
+    let alias_status = ok(
+        keeper.call(
+            "job.list",
+            json!({ "state": ["succeeded", "cancelled"], "limit": 1000 }),
+        ),
+        "job.list state array alias",
+    );
+    assert_eq!(alias_status["count"], by_status["count"]);
+    let none = ok(
+        keeper.call("job.list", json!({ "status": ["queued", "failed"] })),
+        "job.list unmatched status",
+    );
+    assert_eq!(
+        none["count"], 0,
+        "a status filter matching nothing must return an empty list: {}",
+        none
+    );
+    assert_eq!(none["matched"], 0);
+
     // A synchronous scene command still works alongside the job machinery.
     let reset = ok(
         keeper.call(

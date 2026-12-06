@@ -517,15 +517,20 @@ impl JobQueue {
 
     pub fn list(&self, filter: &cmd_jobs::JobFilter) -> Result<Value, CommandError> {
         let g = self.lock();
-        let wanted_state = filter.state.as_deref().map(cmd_jobs::normalize_state);
+        let wanted_states = filter.states.as_ref().map(|states| {
+            states
+                .iter()
+                .map(|state| cmd_jobs::normalize_state(state))
+                .collect::<Vec<_>>()
+        });
         let mut jobs: Vec<Value> = Vec::new();
         let mut matched = 0usize;
         for id in g.order.iter().rev() {
             let Some(job) = g.jobs.get(id) else {
                 continue;
             };
-            if let Some(state) = wanted_state.as_deref()
-                && job.state.as_str() != state
+            if let Some(states) = wanted_states.as_deref()
+                && !states.iter().any(|state| state == job.state.as_str())
             {
                 continue;
             }
@@ -918,7 +923,7 @@ mod tests {
 
         let done = queue
             .list(&cmd_jobs::JobFilter {
-                state: Some("done".to_string()),
+                states: Some(vec!["done".to_string()]),
                 ..Default::default()
             })
             .unwrap();
@@ -933,6 +938,66 @@ mod tests {
         assert_eq!(limited["count"], 1);
         assert_eq!(limited["matched"], 3);
         assert_eq!(b.cmd, "bake.physics");
+    }
+
+    #[test]
+    fn list_honours_status_and_state_filters_string_and_array() {
+        let queue = JobQueue::new(64);
+        let running = queue.submit(new_job("render.frame", 5));
+        queue.take_next().expect("take running job");
+        let succeeded = queue.submit(new_job("render.frame", 5));
+        let taken = queue.take_next().expect("take succeeded job");
+        assert_eq!(taken.id, succeeded.id);
+        queue.finish(&succeeded.id, JobOutcome::Succeeded(json!({})));
+        let cancelled = queue.submit(new_job("render.frame", 5));
+        queue.cancel(&cancelled.id).unwrap();
+        let queued = queue.submit(new_job("render.frame", 5));
+
+        // String form, as in the spec's "status": "running" example.
+        let filter = cmd_jobs::JobFilter::from_params(&json!({"status": "queued"}));
+        let list = queue.list(&filter).unwrap();
+        assert_eq!(list["count"], 1, "status string must filter: {list}");
+        assert_eq!(list["jobs"][0]["job_id"], queued.id);
+
+        // Array form, as in the spec's own {"status": ["queued", "failed"]} example.
+        let filter = cmd_jobs::JobFilter::from_params(&json!({"status": ["queued", "cancelled"]}));
+        let list = queue.list(&filter).unwrap();
+        assert_eq!(list["count"], 2, "status array must filter: {list}");
+        let ids: Vec<&str> = list["jobs"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|job| job["job_id"].as_str().unwrap())
+            .collect();
+        assert!(ids.contains(&queued.id.as_str()));
+        assert!(ids.contains(&cancelled.id.as_str()));
+        assert!(!ids.contains(&running.id.as_str()));
+        assert_eq!(list["total"], 4, "filtering must not hide the total");
+
+        // `state` is the spec's alias for `status`, array form included.
+        let filter = cmd_jobs::JobFilter::from_params(&json!({"state": ["running", "Succeeded"]}));
+        let list = queue.list(&filter).unwrap();
+        assert_eq!(list["count"], 2, "state alias must filter: {list}");
+        let ids: Vec<&str> = list["jobs"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|job| job["job_id"].as_str().unwrap())
+            .collect();
+        assert!(ids.contains(&running.id.as_str()));
+        assert!(ids.contains(&succeeded.id.as_str()));
+
+        // No matching status -> empty list, not the whole queue.
+        let filter = cmd_jobs::JobFilter::from_params(&json!({"status": "failed"}));
+        let list = queue.list(&filter).unwrap();
+        assert_eq!(list["count"], 0, "no match must be empty: {list}");
+        assert_eq!(list["matched"], 0);
+        assert!(list["jobs"].as_array().unwrap().is_empty());
+
+        // Conflicting status and state filters match nothing.
+        let filter =
+            cmd_jobs::JobFilter::from_params(&json!({"status": "queued", "state": "failed"}));
+        assert_eq!(queue.list(&filter).unwrap()["count"], 0);
     }
 
     #[test]
@@ -971,7 +1036,7 @@ mod tests {
         );
         let cancelled = queue
             .list(&cmd_jobs::JobFilter {
-                state: Some("cancelled".to_string()),
+                states: Some(vec!["cancelled".to_string()]),
                 ..Default::default()
             })
             .unwrap();
