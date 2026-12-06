@@ -708,10 +708,10 @@ index 75b66379..4d5aa553 100644
          TARGETS blender_cpu_check
 diff --git a/source/creator/ba_shim.cc b/source/creator/ba_shim.cc
 new file mode 100644
-index 00000000..b18717a0
+index 00000000..921d4c62
 --- /dev/null
 +++ b/source/creator/ba_shim.cc
-@@ -0,0 +1,2645 @@
+@@ -0,0 +1,2649 @@
 +/* SPDX-FileCopyrightText: 2026 blender-agent contributors
 + * SPDX-License-Identifier: GPL-3.0-or-later
 + */
@@ -1877,6 +1877,7 @@ index 00000000..b18717a0
 +  }
 +  Main *bmain = CTX_data_main(C);
 +  BlendFileWriteParams params{};
++  params.remap_mode = BLO_WRITE_PATH_REMAP_RELATIVE;
 +  params.use_save_as_copy = (copy != 0);
 +  int write_flags = compress != 0 ? G_FILE_COMPRESS : 0;
 +  ReportList reports;
@@ -1888,6 +1889,9 @@ index 00000000..b18717a0
 +    if (msg) MEM_delete(msg);
 +    BKE_reports_free(&reports);
 +    return BA_ERR_IO;
++  }
++  if (copy == 0) {
++    STRNCPY(bmain->filepath, filepath);
 +  }
 +  BKE_reports_free(&reports);
 +  if (out_bytes) *out_bytes = file_size_bytes(filepath);

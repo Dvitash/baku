@@ -371,22 +371,30 @@ result = True"}),
     let clay =
         PathBuf::from(&home).join("workspace/creator-blender/blender-kit/out/clay/clay.blend");
     if clay.is_file() {
-        let clay_dir = clay.parent().unwrap().to_path_buf();
+        let tmp_save_dir = h.dir.clone();
         h.ok(
             "session.open",
             json!({"path": clay.to_string_lossy(), "allow_scripts": false}),
         );
         let clay_before = h.render_to("10_clay_before", 100, 480, 270);
-        // Keyframe CTRL_worker jaw_open & eye_bulge from 1.0 -> 0.0 around frame 100.
+        let clay_repeat = h.render_to("10_clay_repeat", 100, 480, 270);
+        assert_eq!(
+            compare_png(&clay_before, &clay_repeat).max_channel,
+            0,
+            "unchanged clay repeat must be bit-exact"
+        );
+        // Keyframe CTRL_worker jaw_open & eye_bulge from 1.0 -> 0.0 around frame 100
+        // using top-level interpolation="CONSTANT" (on existing STEPPED curves).
         h.ok(
             "anim.keyframe",
             json!({
                 "batch": {
                     "CTRL_worker": {
-                        "[\"jaw_open\"]": [[97, 0.0, "CONSTANT"], [99, 0.0, "CONSTANT"], [101, 0.0, "CONSTANT"], [103, 0.0, "CONSTANT"]],
-                        "[\"eye_bulge\"]": [[97, 0.0, "CONSTANT"], [99, 0.0, "CONSTANT"], [101, 0.0, "CONSTANT"], [103, 0.0, "CONSTANT"]]
+                        "[\"jaw_open\"]": [[97, 0.0], [99, 0.0], [101, 0.0], [103, 0.0]],
+                        "[\"eye_bulge\"]": [[97, 0.0], [99, 0.0], [101, 0.0], [103, 0.0]]
                     }
-                }
+                },
+                "interpolation": "CONSTANT"
             }),
         );
         let clay_warm = h.render_to("10_clay_warm", 100, 480, 270);
@@ -395,12 +403,13 @@ result = True"}),
             clay_changed.pct_gt2 > 2.0,
             "[10_clay_keyframe] warm render did not reflect CTRL_worker jaw/eye edit! diff={clay_changed:?}"
         );
-        // Save into clay_dir so relative texture paths (//../../styles/clay/tex/...) resolve identically!
-        let clay_cold = h.render_cold_copy(&clay_dir, "10_clay_keyframe", 100, 480, 270);
+        // Save into /tmp (different dir from clay.blend!) to also verify BLO_WRITE_PATH_REMAP_RELATIVE
+        // keeps relative external textures (//../../styles/clay/tex/plasticine_macro.jpg) intact!
+        let clay_cold = h.render_cold_copy(&tmp_save_dir, "10_clay_keyframe", 100, 480, 270);
         let clay_vs_cold = compare_png(&clay_warm, &clay_cold);
         eprintln!(
             "PERSIST_MATRIX {:24} | vs_before: >2={:6.2}% mean={:6.2} | warm_vs_cold: max={:3}/255 mean={:.4} >2={:.3}%",
-            "10_clay_jaw_eye_f100",
+            "10a_clay_batch_const",
             clay_changed.pct_gt2,
             clay_changed.mean_channel,
             clay_vs_cold.max_channel,
@@ -411,7 +420,45 @@ result = True"}),
             clay_vs_cold.max_channel <= 16
                 && clay_vs_cold.mean_channel < 0.05
                 && clay_vs_cold.pct_gt2 < 0.25,
-            "[10_clay_jaw_eye_f100] warm render diverged from cold render! diff={clay_vs_cold:?}"
+            "[10a_clay_batch_const] warm render diverged from cold render! diff={clay_vs_cold:?}"
+        );
+
+        // 10b. python.exec followed by anim.keyframe on head_tilt (exact ba-stale-repro.sh flow).
+        h.ok(
+            "python.exec",
+            json!({"code": "import bpy\nbpy.data.objects['CTRL_worker']['head_tilt'] = 25.0\nresult = True"}),
+        );
+        h.ok(
+            "anim.keyframe",
+            json!({
+                "object": "CTRL_worker",
+                "data_path": "[\"head_tilt\"]",
+                "keys": [[99, 25.0], [101, 25.0]],
+                "interpolation": "CONSTANT"
+            }),
+        );
+        let clay_after_py = h.render_to("10b_clay_after_py", 100, 480, 270);
+        let py_changed = compare_png(&clay_warm, &clay_after_py);
+        assert!(
+            py_changed.pct_gt2 > 5.0,
+            "[10b_clay_py_then_kf] warm render did not reflect head_tilt=25! diff={py_changed:?}"
+        );
+        let clay_py_cold = h.render_cold_copy(&tmp_save_dir, "10b_clay_py_then_kf", 100, 480, 270);
+        let py_vs_cold = compare_png(&clay_after_py, &clay_py_cold);
+        eprintln!(
+            "PERSIST_MATRIX {:24} | vs_before: >2={:6.2}% mean={:6.2} | warm_vs_cold: max={:3}/255 mean={:.4} >2={:.3}%",
+            "10b_clay_py_then_kf",
+            py_changed.pct_gt2,
+            py_changed.mean_channel,
+            py_vs_cold.max_channel,
+            py_vs_cold.mean_channel,
+            py_vs_cold.pct_gt2
+        );
+        assert!(
+            py_vs_cold.max_channel <= 16
+                && py_vs_cold.mean_channel < 0.05
+                && py_vs_cold.pct_gt2 < 0.25,
+            "[10b_clay_py_then_kf] warm render diverged from cold render! diff={py_vs_cold:?}"
         );
 
         // 11. Determinism across parallel GPU material prep (frame 1 -> frame 3 -> frame 1 -> frame 3).
