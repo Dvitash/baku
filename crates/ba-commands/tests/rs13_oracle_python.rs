@@ -227,6 +227,59 @@ fn rs13_oracle_python_addons() {
     assert_eq!(run_file["result"]["argv"][0], "--frame");
     assert_eq!(run_file["stdout"], "recipe ran\n");
     assert_eq!(run_file["path"], recipe.to_str().unwrap());
+
+    // Script semantics like `blender -b -P script.py -- args`: unquoted absolute __file__,
+    // __main__, sys.argv = [script] + argv, script dir on sys.path (sibling imports work),
+    // and sys.argv / sys.path restored afterwards.
+    let script_dir = base.join("rf_script");
+    std::fs::create_dir_all(&script_dir).unwrap();
+    std::fs::write(
+        script_dir.join("rf_sibling.py"),
+        "VALUE = 7
+",
+    )
+    .unwrap();
+    let script = script_dir.join("main.py");
+    std::fs::write(
+        &script,
+        "import os, sys
+import rf_sibling
+result = {'file': __file__, 'name': __name__,          'argv': sys.argv, 'path0': sys.path[0], 'sibling': rf_sibling.VALUE,          'here': os.path.dirname(os.path.abspath(__file__))}
+",
+    )
+    .unwrap();
+    let argv_before = harness
+        .call(
+            python::handle_exec,
+            json!({"code": "import sys
+result = [list(sys.argv), list(sys.path)]"}),
+        )
+        .expect("python.exec sys.argv before");
+    let script_run = harness
+        .call(
+            python::handle_run_file,
+            json!({"path": script.to_str().unwrap(), "argv": ["--", "--x", "1"]}),
+        )
+        .expect("python.run_file script semantics");
+    let script_str = script.to_str().unwrap();
+    let dir_str = script_dir.to_str().unwrap();
+    assert_eq!(script_run["result"]["file"], script_str);
+    assert_eq!(script_run["result"]["name"], "__main__");
+    assert_eq!(
+        script_run["result"]["argv"],
+        json!([script_str, "--", "--x", "1"])
+    );
+    assert_eq!(script_run["result"]["path0"], dir_str);
+    assert_eq!(script_run["result"]["here"], dir_str);
+    assert_eq!(script_run["result"]["sibling"], 7);
+    let argv_after = harness
+        .call(
+            python::handle_exec,
+            json!({"code": "import sys
+result = [list(sys.argv), list(sys.path)]"}),
+        )
+        .expect("python.exec sys.argv after");
+    assert_eq!(argv_after["result"], argv_before["result"]);
     let missing_file = harness
         .call(
             python::handle_run_file,

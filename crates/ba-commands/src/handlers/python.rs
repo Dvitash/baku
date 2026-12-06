@@ -113,7 +113,15 @@ class _BaScriptTimeout(BaseException):
 def _ba_timeout_handler(_signum, _frame):
     raise _BaScriptTimeout('python execution timed out')
 
-_ba_ns = {'__name__': '__ba_python_exec__', '__file__': @@FILENAME@@, 'params': _ba_json.loads(@@PARAMS@@), 'argv': _ba_json.loads(@@ARGV@@), 'bpy': _ba_bpy, 'bmesh': _ba_bmesh, 'mathutils': _ba_mu, 'math': _ba_math, 'result': None}
+_ba_ns = {'__name__': @@NAME@@, '__file__': @@FILENAME@@, 'params': _ba_json.loads(@@PARAMS@@), 'argv': _ba_json.loads(@@ARGV@@), 'bpy': _ba_bpy, 'bmesh': _ba_bmesh, 'mathutils': _ba_mu, 'math': _ba_math, 'result': None}
+_ba_script_mode = @@SCRIPT_MODE@@
+if _ba_script_mode:
+    # python.run_file behaves like `python script.py args`: sys.argv = [script] + argv and the
+    # script's directory leads sys.path. Both are restored afterwards.
+    _ba_old_argv = list(_ba_sys.argv)
+    _ba_script_dir = __import__('os').path.dirname(@@FILENAME@@)
+    _ba_sys.argv = [@@FILENAME@@] + list(_ba_ns['argv'])
+    _ba_sys.path.insert(0, _ba_script_dir)
 _ba_timeout_s = @@TIMEOUT@@
 _ba_use_alarm = hasattr(_ba_signal, 'SIGALRM') and _ba_threading.current_thread() is _ba_threading.main_thread()
 _ba_old_handler = None
@@ -143,6 +151,12 @@ finally:
         _ba_signal.signal(_ba_signal.SIGALRM, _ba_old_handler)
     else:
         _ba_sys.settrace(_ba_old_trace)
+    if _ba_script_mode:
+        _ba_sys.argv = _ba_old_argv
+        try:
+            _ba_sys.path.remove(_ba_script_dir)
+        except ValueError:
+            pass
 _ba_value = _ba_ns.get('result')
 _ba_serializable = True
 if not _ba_timed_out:
@@ -157,6 +171,9 @@ result = {'__ba_python_exec__': True, 'timed_out': _ba_timed_out, 'value': _ba_v
 "#;
 
 /// Execute agent or shim Python through `ba_python_exec`, enforcing `timeout_ms` in Rust.
+///
+/// With `script_mode` (python.run_file) the code runs as `__main__` with `sys.argv` set to
+/// `[filename] + argv` and the file's directory prepended to `sys.path`, both restored after.
 pub(crate) fn run_shim(
     engine: &BlenderEngine,
     code: &str,
@@ -164,11 +181,21 @@ pub(crate) fn run_shim(
     argv: &Value,
     filename: &str,
     timeout_ms: i64,
+    script_mode: bool,
 ) -> Result<ShimRun, CommandError> {
     let timeout_ms = timeout_ms.clamp(1, MAX_TIMEOUT_MS);
-    let filename_literal = json_py_literal(&Value::String(filename.to_string()));
+    let name = if script_mode {
+        "__main__"
+    } else {
+        "__ba_python_exec__"
+    };
     let driver = DRIVER_TEMPLATE
-        .replace("@@FILENAME@@", &filename_literal)
+        .replace("@@FILENAME@@", &py_lit(filename))
+        .replace("@@NAME@@", &py_lit(name))
+        .replace(
+            "@@SCRIPT_MODE@@",
+            if script_mode { "True" } else { "False" },
+        )
         .replace("@@PARAMS@@", &json_py_literal(params))
         .replace("@@ARGV@@", &json_py_literal(argv))
         .replace(
@@ -263,7 +290,15 @@ pub(crate) fn shim_value(
     what: &str,
     timeout_ms: i64,
 ) -> Result<Value, CommandError> {
-    let run = run_shim(engine, code, &params, &json!([]), filename, timeout_ms)?;
+    let run = run_shim(
+        engine,
+        code,
+        &params,
+        &json!([]),
+        filename,
+        timeout_ms,
+        false,
+    )?;
     let run = run.ensure_ok(what, timeout_ms)?;
     Ok(run.result)
 }
@@ -362,6 +397,7 @@ pub fn handle_exec(ctx: &mut CommandContext<'_>, params: &Value) -> Result<Value
         &json!([]),
         "<python.exec>",
         timeout_ms,
+        false,
     )?;
     finish(run, timeout_ms, None)
 }
@@ -414,7 +450,18 @@ pub fn handle_run_file(
     let script_params = param_object(params, "params")?;
     let argv = param_argv(params)?;
     let timeout_ms = param_timeout(params, DEFAULT_TIMEOUT_MS)?;
-    let run = run_shim(ctx.engine, &code, &script_params, &argv, path, timeout_ms)?;
+    // Relative paths resolve against the daemon's working directory; the script sees the
+    // absolute path as __file__ / sys.argv[0], like `python script.py`.
+    let abs = std::path::absolute(path).unwrap_or_else(|_| Path::new(path).to_path_buf());
+    let run = run_shim(
+        ctx.engine,
+        &code,
+        &script_params,
+        &argv,
+        &abs.to_string_lossy(),
+        timeout_ms,
+        true,
+    )?;
     finish(run, timeout_ms, Some(("path", json!(path))))
 }
 
