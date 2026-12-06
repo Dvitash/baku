@@ -67,21 +67,7 @@ fn run_command(globals: &Globals, command: &str, tokens: &[String]) -> i32 {
     }
 
     let Some(spec) = ba_spec::SpecRegistry::find_command(command) else {
-        let registry = ba_spec::SpecRegistry::load_all();
-        let suggestions: Vec<String> = registry
-            .search(command.split('.').next().unwrap_or(command))
-            .iter()
-            .map(|spec| spec.name.clone())
-            .take(6)
-            .collect();
-        let hint = if suggestions.is_empty() {
-            "Run \"ba commands\" to list every registered command.".to_string()
-        } else {
-            format!("Did you mean: {}", suggestions.join(", "))
-        };
-        let error = CliError::unknown_command(format!("Unknown command '{command}'"))
-            .with_hint(hint)
-            .with_details(serde_json::json!({ "command": command, "suggestions": suggestions }));
+        let error = registry_cmds::unknown_command(command);
         out::print_error(&error, globals.pretty);
         return error.exit;
     };
@@ -185,7 +171,8 @@ fn run_command(globals: &Globals, command: &str, tokens: &[String]) -> i32 {
                     "session": resolved.session_id,
                     "command": command,
                     "retried": false,
-                }));
+                }))
+                .with_retryable(false);
             out::print_error(&error, globals.pretty);
             error.exit
         }
@@ -331,10 +318,16 @@ fn run_daemon(globals: &Globals, args: &[String]) -> i32 {
 
 fn run_batch(globals: &Globals, args: &[String]) -> i32 {
     let mut file: Option<PathBuf> = None;
+    let mut stop_on_error = false;
     let mut index = 0;
     while index < args.len() {
         let arg = &args[index];
-        if arg == "--file" || arg == "-f" {
+        if arg == "-" {
+            index += 1;
+        } else if arg == "--stop-on-error" {
+            stop_on_error = true;
+            index += 1;
+        } else if arg == "--file" || arg == "-f" {
             match args.get(index + 1) {
                 Some(value) => {
                     file = Some(PathBuf::from(value));
@@ -351,7 +344,7 @@ fn run_batch(globals: &Globals, args: &[String]) -> i32 {
             index += 1;
         } else {
             let error = CliError::parse(format!("unexpected argument '{arg}' for batch"))
-                .with_hint("Usage: ba batch [--file PATH] < requests.jsonl");
+                .with_hint("Usage: ba batch [--stop-on-error] [--file PATH | -] < requests.jsonl");
             out::print_error(&error, globals.pretty);
             return error.exit;
         }
@@ -371,7 +364,7 @@ fn run_batch(globals: &Globals, args: &[String]) -> i32 {
             return error.exit;
         }
     };
-    let input: Box<dyn BufRead> = match file {
+    let input: Box<dyn BufRead> = match file.filter(|path| path.as_os_str() != "-") {
         Some(path) => match std::fs::File::open(&path) {
             Ok(file) => Box::new(BufReader::new(file)),
             Err(error) => {
@@ -390,6 +383,7 @@ fn run_batch(globals: &Globals, args: &[String]) -> i32 {
         resolved.token.as_deref(),
         input,
         globals.timeout(),
+        stop_on_error,
     )
 }
 

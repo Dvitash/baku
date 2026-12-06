@@ -16,7 +16,7 @@ pub fn help(globals: &Globals) -> i32 {
     ));
     text.push_str("Usage:\n");
     text.push_str("  ba [GLOBAL FLAGS] <command> [--param value ...]\n");
-    text.push_str("  ba [GLOBAL FLAGS] batch [--file PATH]\n");
+    text.push_str("  ba [GLOBAL FLAGS] batch [--stop-on-error] [--file PATH | -]\n");
     text.push_str("  ba commands | describe <cmd> | search <term> | docs [--check] [--stdout]\n");
     text.push_str("  ba daemon <start|stop|status|restart|list> [NAME | --all]\n");
     text.push_str("  ba job <list|status|wait|cancel> | pool <status|scale|prewarm> | config <get|set|reset>\n");
@@ -375,6 +375,25 @@ pub fn docs(globals: &Globals, args: &[String]) -> i32 {
             }
         }
     }
+}
+
+/// The UNKNOWN_COMMAND error for `command`, with commands sharing its group as suggestions.
+pub fn unknown_command(command: &str) -> CliError {
+    let registry = SpecRegistry::load_all();
+    let suggestions: Vec<String> = registry
+        .search(command.split('.').next().unwrap_or(command))
+        .iter()
+        .map(|spec| spec.name.clone())
+        .take(6)
+        .collect();
+    let hint = if suggestions.is_empty() {
+        "Run \"ba commands\" to list every registered command.".to_string()
+    } else {
+        format!("Did you mean: {}", suggestions.join(", "))
+    };
+    CliError::unknown_command(format!("Unknown command '{command}'"))
+        .with_hint(hint)
+        .with_details(json!({ "command": command, "suggestions": suggestions }))
 }
 
 fn usage(message: &str) -> i32 {

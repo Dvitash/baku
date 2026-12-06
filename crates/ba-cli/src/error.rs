@@ -4,7 +4,7 @@
 //! (`CONNECTION_ERROR`, `TIMEOUT`) are emitted as plain strings because they never
 //! travel over the socket.
 
-use serde_json::{Value, json};
+use serde_json::{Map, Value, json};
 
 #[derive(Debug, Clone)]
 pub struct CliError {
@@ -12,6 +12,8 @@ pub struct CliError {
     pub message: String,
     pub fix_hint: Option<String>,
     pub details: Option<Value>,
+    /// Overrides the code's own retryability (see [`complete_error_body`]).
+    pub retryable: Option<bool>,
     /// Process exit status this error maps to (1 = runtime/RPC failure, 2 = usage).
     pub exit: i32,
 }
@@ -23,6 +25,7 @@ impl CliError {
             message: message.into(),
             fix_hint: None,
             details: None,
+            retryable: None,
             exit,
         }
     }
@@ -67,6 +70,11 @@ impl CliError {
         self
     }
 
+    pub fn with_retryable(mut self, retryable: bool) -> Self {
+        self.retryable = Some(retryable);
+        self
+    }
+
     /// Protocol-shaped `{"ok": false, "error": {...}}` body.
     pub fn to_value(&self) -> Value {
         let mut body = serde_json::Map::new();
@@ -78,6 +86,52 @@ impl CliError {
         if let Some(details) = &self.details {
             body.insert("details".to_string(), details.clone());
         }
+        if let Some(retryable) = self.retryable {
+            body.insert("retryable".to_string(), Value::Bool(retryable));
+        }
+        complete_error_body(&mut body);
         json!({ "ok": false, "error": Value::Object(body) })
+    }
+}
+
+/// Adds what a script branches on to an error body, as the MCP error object has it:
+/// `retryable` (whether the same call may succeed unchanged; from the code unless already
+/// set) and `params`, the failing parameter paths, when the details name them.
+pub fn complete_error_body(body: &mut Map<String, Value>) {
+    if !body.contains_key("retryable") {
+        let code = body.get("code").and_then(Value::as_str).unwrap_or("");
+        let retryable = ba_mcp::result::retryable(code);
+        body.insert("retryable".to_string(), Value::Bool(retryable));
+    }
+    if !body.contains_key("params") {
+        let params = ba_mcp::result::param_paths(body.get("details"));
+        if !params.is_empty() {
+            body.insert("params".to_string(), json!(params));
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn error_bodies_carry_retryable_and_params() {
+        let error = CliError::validation("params.nme: unknown parameter")
+            .with_details(json!({"command": "object.transform", "parameter": "nme"}));
+        let value = error.to_value();
+        assert_eq!(value["error"]["retryable"], false);
+        assert_eq!(value["error"]["params"], json!(["params.nme"]));
+        let value = CliError::connection("lost").to_value();
+        assert_eq!(value["error"]["retryable"], true);
+        assert!(value["error"].get("params").is_none());
+        let value = CliError::connection("lost")
+            .with_retryable(false)
+            .to_value();
+        assert_eq!(value["error"]["retryable"], false);
+        let mut body = json!({"code": "VALIDATION_ERROR", "message": "m", "details": {"errors": ["params.frame: expected integer"]}});
+        complete_error_body(body.as_object_mut().unwrap());
+        assert_eq!(body["params"], json!(["params.frame"]));
+        assert_eq!(body["retryable"], false);
     }
 }

@@ -672,12 +672,17 @@ fn batch_pipelines_over_one_connection() {
         .map(str::trim)
         .filter(|l| !l.is_empty())
         .collect();
-    assert_eq!(lines.len(), 3, "stdout: {batch_stdout}");
-    for (index, line) in lines.iter().enumerate() {
+    assert_eq!(lines.len(), 4, "stdout: {batch_stdout}");
+    for (index, line) in lines[..3].iter().enumerate() {
         let value: Value = serde_json::from_str(line).expect("response line");
         assert_eq!(value["ok"], true);
         assert_eq!(value["id"], format!("b{index}"));
     }
+    let summary: Value = serde_json::from_str(lines[3]).expect("summary line");
+    assert_eq!(
+        summary,
+        json!({"ok": true, "summary": {"lines": 3, "succeeded": 3, "failed": 0, "skipped": 0}})
+    );
 
     // stdin path, one shot with ids preserved
     let via_stdin = ba_with_stdin(
@@ -693,7 +698,7 @@ fn batch_pipelines_over_one_connection() {
     );
     let ids: Vec<String> = stdout_text(&via_stdin)
         .lines()
-        .filter(|line| !line.trim().is_empty())
+        .filter(|line| !line.trim().is_empty() && !line.contains("\"summary\""))
         .map(|line| {
             serde_json::from_str::<Value>(line).unwrap()["id"]
                 .as_str()
@@ -726,14 +731,27 @@ fn batch_reports_malformed_lines() {
         .filter(|line| !line.trim().is_empty())
         .map(|line| serde_json::from_str(line).expect("response line"))
         .collect();
-    assert_eq!(lines.len(), 4, "stdout: {}", stdout_text(&output));
-    let parse_errors = lines
-        .iter()
-        .filter(|line| line["error"]["code"] == "PARSE_ERROR")
-        .count();
-    assert_eq!(parse_errors, 2);
-    let ok = lines.iter().filter(|line| line["ok"] == true).count();
-    assert_eq!(ok, 2);
+    assert_eq!(lines.len(), 5, "stdout: {}", stdout_text(&output));
+    // One line per input line, in input order, then the summary.
+    let codes: Vec<&Value> = lines.iter().map(|line| &line["error"]["code"]).collect();
+    assert_eq!(
+        codes,
+        [
+            &Value::Null,
+            &json!("PARSE_ERROR"),
+            &json!("PARSE_ERROR"),
+            &Value::Null,
+            &Value::Null
+        ]
+    );
+    assert_eq!(lines[0]["ok"], true);
+    assert_eq!(lines[3]["ok"], true);
+    assert_eq!(lines[1]["id"], "b1");
+    assert_eq!(lines[1]["error"]["retryable"], false);
+    assert_eq!(
+        lines[4],
+        json!({"ok": false, "summary": {"lines": 4, "succeeded": 2, "failed": 2, "skipped": 0}})
+    );
 
     let empty = ba_with_stdin(
         runtime.path(),
@@ -741,7 +759,88 @@ fn batch_reports_malformed_lines() {
         "\n# comment\n",
     );
     assert_eq!(empty.status.code(), Some(0));
-    assert!(stdout_text(&empty).trim().is_empty());
+    assert_eq!(
+        serde_json::from_str::<Value>(stdout_text(&empty).trim()).unwrap(),
+        json!({"ok": true, "summary": {"lines": 0, "succeeded": 0, "failed": 0, "skipped": 0}})
+    );
+}
+
+#[test]
+fn batch_checks_lines_like_single_commands() {
+    let runtime = TempDir::new("batch-check");
+    let daemon = FakeDaemon::start(runtime.path(), Behaviour::Echo);
+    let socket = daemon.socket_arg();
+
+    // An unknown command and an unknown parameter are rejected locally with the errors a
+    // single call gives, and never sent; '-' reads stdin.
+    let output = ba_with_stdin(
+        runtime.path(),
+        &["--socket", &socket, "batch", "-"],
+        "{\"cmd\":\"scene.inspct\",\"id\":\"u\"}\n{\"cmd\":\"object.transform\",\"params\":{\"nme\":\"A\"},\"id\":\"v\"}\n{\"cmd\":\"object.transform\",\"params\":{\"name\":\"A\",\"location\":[1,2,3]},\"id\":\"w\"}\n",
+    );
+    assert_eq!(output.status.code(), Some(2), "{}", stderr_text(&output));
+    let lines: Vec<Value> = stdout_text(&output)
+        .lines()
+        .map(|line| serde_json::from_str(line).expect("json line"))
+        .collect();
+    assert_eq!(lines.len(), 4);
+    let single = ba(runtime.path(), &["--socket", &socket, "scene.inspct"]);
+    let single: Value = serde_json::from_str(stderr_text(&single).trim()).unwrap();
+    assert_eq!(lines[0]["id"], "u");
+    assert_eq!(lines[0]["error"], single["error"]);
+    assert_eq!(lines[1]["error"]["code"], "VALIDATION_ERROR");
+    assert_eq!(
+        lines[1]["error"]["params"],
+        json!(["params.name", "params.nme"])
+    );
+    assert!(lines[1]["error"]["fix_hint"].is_string());
+    assert_eq!(lines[2]["ok"], true);
+    assert_eq!(
+        lines[2]["result"]["echo"],
+        json!({"name": "A", "location": [1, 2, 3]})
+    );
+    assert_eq!(daemon.requests().len(), 1, "only the valid line is sent");
+}
+
+#[test]
+fn batch_stop_on_error_skips_the_rest() {
+    let runtime = TempDir::new("batch-stop");
+    let daemon = FakeDaemon::start(runtime.path(), Behaviour::Echo);
+    let socket = daemon.socket_arg();
+    let input = "session.ping\n{\"cmd\":\"session.open\",\"params\":{\"path\":\"/missing.blend\"}}\nsession.info\n# comment\nsession.ping\n";
+
+    let output = ba_with_stdin(
+        runtime.path(),
+        &["--socket", &socket, "batch", "--stop-on-error"],
+        input,
+    );
+    assert_eq!(output.status.code(), Some(1), "{}", stderr_text(&output));
+    let lines: Vec<Value> = stdout_text(&output)
+        .lines()
+        .map(|line| serde_json::from_str(line).expect("json line"))
+        .collect();
+    assert_eq!(lines.len(), 3, "{lines:?}");
+    assert_eq!(lines[0]["ok"], true);
+    assert_eq!(lines[1]["error"]["code"], "NOT_FOUND");
+    assert_eq!(lines[1]["error"]["retryable"], false);
+    assert_eq!(
+        lines[2],
+        json!({"ok": false, "summary": {"lines": 4, "succeeded": 1, "failed": 1, "skipped": 2}})
+    );
+    assert_eq!(
+        daemon.requests().len(),
+        2,
+        "nothing after the failure is sent"
+    );
+
+    // Without it every line runs.
+    let output = ba_with_stdin(runtime.path(), &["--socket", &socket, "batch"], input);
+    assert_eq!(output.status.code(), Some(1));
+    let last = stdout_text(&output).lines().last().unwrap().to_string();
+    assert_eq!(
+        serde_json::from_str::<Value>(&last).unwrap(),
+        json!({"ok": false, "summary": {"lines": 4, "succeeded": 3, "failed": 1, "skipped": 0}})
+    );
 }
 
 // ---------------------------------------------------------------------------

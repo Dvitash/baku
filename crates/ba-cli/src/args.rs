@@ -383,9 +383,14 @@ fn subcommand_help(command: &str, first: Option<&String>) -> Option<&'static str
             "--session, default \"default\"), list every session, or stop them all with --all.\n"
         ),
         "batch" => concat!(
-            "Usage: ba batch [--file PATH] < requests.jsonl\n\n",
+            "Usage: ba batch [--stop-on-error] [--file PATH | -] < requests.jsonl\n\n",
             "Run one request per input line ({\"cmd\": ..., \"params\": {...}, \"id\": ...}, a\n",
-            "JSON command string, or a bare command name) and print one JSON reply per line.\n"
+            "JSON command string, or a bare command name) over one connection. Each line is\n",
+            "checked like a single command; prints one JSON reply per line in input order\n",
+            "({id, ok, result} or {id, ok: false, error}), then a summary line\n",
+            "{ok, summary: {lines, succeeded, failed, skipped}}. Every line runs even after a\n",
+            "failure unless --stop-on-error, which sends one at a time and skips the rest\n",
+            "after the first failure. Exit 2 if a line was rejected locally, 1 if any failed.\n"
         ),
         "commands" => {
             "Usage: ba commands [--json] [--category NAME]\n\nList every command with its category and summary.\n"

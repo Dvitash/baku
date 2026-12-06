@@ -1,6 +1,6 @@
 //! Output helpers. Broken pipes (`ba ... | head`) are treated as success, never panics.
 
-use crate::error::CliError;
+use crate::error::{CliError, complete_error_body};
 use ba_protocol::Response;
 use serde_json::Value;
 use std::io::Write;
@@ -46,6 +46,14 @@ pub fn print_error(error: &CliError, pretty: bool) {
 
 /// Print a daemon response (typically a failure) on stderr.
 pub fn print_response_error(response: &Response, pretty: bool) {
-    let value = serde_json::to_value(response).unwrap_or(Value::Null);
-    print_stderr_value(&value, pretty);
+    print_stderr_value(&response_value(response), pretty);
+}
+
+/// A daemon response as JSON, its error body completed like a CLI error's.
+pub fn response_value(response: &Response) -> Value {
+    let mut value = serde_json::to_value(response).unwrap_or(Value::Null);
+    if let Some(body) = value.get_mut("error").and_then(Value::as_object_mut) {
+        complete_error_body(body);
+    }
+    value
 }

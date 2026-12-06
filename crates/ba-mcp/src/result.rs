@@ -214,8 +214,8 @@ pub fn retryable(code: &str) -> bool {
 
 /// Failing parameter paths: the `params...` prefix of each validator message in
 /// `details.errors`, then `details.param` / `details.params` / `details.field` when
-/// a handler names them.
-fn param_paths(details: Option<&Value>) -> Vec<String> {
+/// a handler names them (`details.parameter` for the CLI's unknown-flag errors).
+pub fn param_paths(details: Option<&Value>) -> Vec<String> {
     let Some(details) = details else {
         return Vec::new();
     };
@@ -238,7 +238,7 @@ fn param_paths(details: Option<&Value>) -> Vec<String> {
             add(path.to_string());
         }
     }
-    for key in ["param", "params", "field"] {
+    for key in ["param", "params", "field", "parameter"] {
         match details.get(key) {
             Some(Value::String(name)) => add(param_path(name)),
             Some(Value::Array(names)) => names

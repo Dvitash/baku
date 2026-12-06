@@ -1,24 +1,95 @@
 //! "ba batch": JSONL request pipelining over ONE persistent socket connection.
 //!
 //! Each input line is a JSON object {"cmd": "...", "params": {...}, "id": ...},
-//! a JSON string ("session.ping"), or a bare command name. Requests are written
-//! as fast as the socket accepts them while a reader thread prints one response
-//! per line, so N round trips cost one connection and no per-command process
-//! startup. Malformed lines become PARSE_ERROR responses; the exit status is 2
-//! when any line was malformed, 1 when any request failed, and 0 otherwise.
+//! a JSON string ("session.ping"), or a bare command name. Every request is checked
+//! locally first, exactly as a single `ba <cmd> --json PARAMS` call checks it (unknown
+//! commands, parameter names and types; old parameter names pass through so the daemon
+//! warns), and a rejected line gets that command's error without being sent. The rest
+//! are written as fast as the socket accepts them while a reader thread prints one
+//! response per input line, in input order, so N round trips cost one connection and no
+//! per-command process startup. With `--stop-on-error` requests go one at a time and
+//! the first failure ends the batch; the remaining lines are counted as skipped.
+//!
+//! Output: one JSON line per request ({"id", "ok", "ms", "result"} or {"id", "ok": false,
+//! "error": {code, message, retryable, fix_hint?, params?, details?}}), then one summary
+//! line {"ok", "summary": {lines, succeeded, failed, skipped}} (it has no "id"). The exit
+//! status is 2 when any line was rejected locally (malformed or invalid), 1 when any
+//! request failed, and 0 otherwise.
 
 use crate::client::Client;
+use crate::output::response_value;
+use ba_cli::params;
+use ba_protocol::transport::Stream;
 use ba_protocol::{Request, Response, read_frame, write_frame};
 use serde_json::{Value, json};
 use std::io::{self, BufRead, BufWriter, Write};
 use std::net::Shutdown;
+use std::sync::mpsc;
 use std::time::Duration;
 
+/// A request line made ready: a local rejection to print as is, or a request to send.
+enum Entry {
+    Local(Value),
+    Send(Request),
+}
+
+/// What the reader prints next: a local line, or the daemon's next response for `id`.
+enum Slot {
+    Local(Value),
+    Remote(String),
+}
+
+/// Prints result lines and counts them for the summary.
 #[derive(Default)]
-struct ReaderStats {
-    responses: usize,
+struct Tally {
+    succeeded: usize,
     failed: usize,
+    rejected: usize,
+    skipped: usize,
     io_error: Option<String>,
+}
+
+impl Tally {
+    fn emit(&mut self, out: &mut impl Write, line: &Value) {
+        if line["ok"] == true {
+            self.succeeded += 1;
+        } else {
+            self.failed += 1;
+        }
+        if serde_json::to_writer(&mut *out, line).is_ok() {
+            let _ = out.write_all(b"\n");
+        }
+        let _ = out.flush();
+    }
+
+    fn emit_local(&mut self, out: &mut impl Write, line: &Value) {
+        self.rejected += 1;
+        self.emit(out, line);
+    }
+
+    fn finish(self, out: &mut impl Write) -> i32 {
+        let ok = self.failed == 0 && self.io_error.is_none();
+        let summary = json!({
+            "ok": ok,
+            "summary": {
+                "lines": self.succeeded + self.failed + self.skipped,
+                "succeeded": self.succeeded,
+                "failed": self.failed,
+                "skipped": self.skipped,
+            }
+        });
+        if serde_json::to_writer(&mut *out, &summary).is_ok() {
+            let _ = out.write_all(b"\n");
+        }
+        let _ = out.flush();
+        if self.rejected > 0 {
+            2
+        } else if ok {
+            0
+        } else {
+            1
+        }
+    }
 }
 
 pub fn run(
@@ -26,127 +97,182 @@ pub fn run(
     token: Option<&str>,
     input: Box<dyn BufRead>,
     timeout: Duration,
+    stop_on_error: bool,
 ) -> i32 {
-    let read_stream = match client.try_clone() {
-        Ok(stream) => stream,
+    let streams = client
+        .try_clone()
+        .and_then(|read| Ok((read, client.try_clone()?)));
+    let (read_stream, write_stream) = match streams {
+        Ok(streams) => streams,
         Err(error) => {
             eprintln!(
-                "{{\"ok\":false,\"error\":{{\"code\":\"INTERNAL_ERROR\",\"message\":\"{error}\"}}}}"
+                "{{\"ok\":false,\"error\":{{\"code\":\"INTERNAL_ERROR\",\"message\":\"{}\"}}}}",
+                escape(&error.to_string())
             );
             return 1;
         }
     };
     let _ = read_stream.set_read_timeout(Some(timeout));
+    let entries = input
+        .lines()
+        .enumerate()
+        .filter_map(move |(index, line)| match line {
+            Ok(line) => prepare(&line, index, token),
+            Err(error) => Some(Entry::Local(error_response(
+                Value::String(format!("b{index}")),
+                format!("invalid input: {error}"),
+            ))),
+        });
+    if stop_on_error {
+        run_in_turn(read_stream, write_stream, entries)
+    } else {
+        run_pipelined(read_stream, write_stream, entries)
+    }
+}
 
-    let reader = std::thread::spawn(move || -> ReaderStats {
-        let mut stats = ReaderStats::default();
+/// Every entry, requests pipelined: the writer queues a slot per entry before sending it,
+/// and the reader prints the slots in order (the daemon answers one connection in order).
+fn run_pipelined(
+    read_stream: Stream,
+    mut write_stream: Stream,
+    entries: impl Iterator<Item = Entry>,
+) -> i32 {
+    let (slots, queue) = mpsc::channel::<Slot>();
+    let reader = std::thread::spawn(move || {
+        let mut tally = Tally::default();
         let mut stream = io::BufReader::new(read_stream);
         let stdout = io::stdout();
         let mut out = stdout.lock();
-        loop {
-            match read_frame::<_, Response>(&mut stream) {
-                Ok(Some(response)) => {
-                    stats.responses += 1;
-                    if !response.ok {
-                        stats.failed += 1;
-                    }
-                    if serde_json::to_writer(&mut out, &response).is_err() {
-                        break;
-                    }
-                    let _ = out.write_all(b"\n");
-                    let _ = out.flush();
-                }
-                Ok(None) => break,
-                Err(error) => {
-                    stats.io_error = Some(error.to_string());
-                    break;
+        for slot in queue {
+            match slot {
+                Slot::Local(line) => tally.emit_local(&mut out, &line),
+                Slot::Remote(id) => {
+                    let line = match tally.io_error.as_ref() {
+                        Some(error) => no_reply(&id, error),
+                        None => match read_frame::<_, Response>(&mut stream) {
+                            Ok(Some(response)) => response_value(&response),
+                            Ok(None) => {
+                                let error = "daemon closed the socket before responding";
+                                tally.io_error = Some(error.to_string());
+                                no_reply(&id, error)
+                            }
+                            Err(error) => {
+                                tally.io_error = Some(error.to_string());
+                                no_reply(&id, &error.to_string())
+                            }
+                        },
+                    };
+                    tally.emit(&mut out, &line);
                 }
             }
         }
-        stats
+        tally.finish(&mut out)
     });
 
-    let mut write_stream = match client.try_clone() {
-        Ok(stream) => stream,
-        Err(error) => {
-            eprintln!(
-                "{{\"ok\":false,\"error\":{{\"code\":\"INTERNAL_ERROR\",\"message\":\"{error}\"}}}}"
-            );
-            return 1;
-        }
-    };
     let mut writer = BufWriter::new(&mut write_stream);
-    let mut parse_errors: Vec<Value> = Vec::new();
-    let mut sent = 0usize;
-
-    for (index, line) in input.lines().enumerate() {
-        let line = match line {
-            Ok(line) => line,
-            Err(error) => {
-                parse_errors.push(error_response(
-                    Value::Null,
-                    format!("invalid input: {error}"),
-                ));
-                break;
+    for entry in entries {
+        let sent = match entry {
+            Entry::Local(line) => slots.send(Slot::Local(line)),
+            Entry::Send(request) => {
+                let id = request.id.clone().unwrap_or_default();
+                // A failed write shows up as a missing reply for this and later requests.
+                let _ = write_frame(&mut writer, &request);
+                slots.send(Slot::Remote(id))
             }
         };
-        let trimmed = line.trim();
-        if trimmed.is_empty() || trimmed.starts_with('#') {
-            continue;
-        }
-        let mut request = match parse_line(trimmed, index) {
-            Ok(request) => request,
-            Err((id, message)) => {
-                parse_errors.push(error_response(id, message));
-                continue;
-            }
-        };
-        request.token = token.map(|value| value.to_string());
-        if let Err(error) = write_frame(&mut writer, &request) {
-            parse_errors.push(error_response(
-                Value::Null,
-                format!("failed to send request: {error}"),
-            ));
+        if sent.is_err() {
             break;
         }
-        sent += 1;
     }
     let _ = writer.flush();
     drop(writer);
     let _ = write_stream.shutdown(Shutdown::Write);
+    drop(slots);
+    reader.join().unwrap_or(1)
+}
 
-    let stats = reader.join().unwrap_or_default();
-    if stats.responses == 0 && sent == 0 && parse_errors.is_empty() {
-        // Empty batch: nothing to do.
-        return 0;
-    }
-    if let Some(error) = &stats.io_error {
-        eprintln!(
-            "{{\"ok\":false,\"error\":{{\"code\":\"CONNECTION_ERROR\",\"message\":\"{}\"}}}}",
-            escape(error)
-        );
-    }
-    if !parse_errors.is_empty() {
-        let stdout = io::stdout();
-        let mut out = stdout.lock();
-        for response in &parse_errors {
-            if serde_json::to_writer(&mut out, response).is_ok() {
-                let _ = out.write_all(b"\n");
-            }
+/// One request at a time; the first failure (local or from the daemon) ends the batch.
+fn run_in_turn(
+    read_stream: Stream,
+    mut write_stream: Stream,
+    entries: impl Iterator<Item = Entry>,
+) -> i32 {
+    let mut tally = Tally::default();
+    let mut stream = io::BufReader::new(read_stream);
+    let stdout = io::stdout();
+    let mut out = stdout.lock();
+    let mut stopped = false;
+    for entry in entries {
+        if stopped {
+            tally.skipped += 1;
+            continue;
         }
-        let _ = out.flush();
+        let line = match entry {
+            Entry::Local(line) => {
+                tally.emit_local(&mut out, &line);
+                stopped = true;
+                continue;
+            }
+            Entry::Send(request) => {
+                let id = request.id.clone().unwrap_or_default();
+                let reply = write_frame(&mut write_stream, &request)
+                    .and_then(|()| write_stream.flush())
+                    .and_then(|()| read_frame::<_, Response>(&mut stream));
+                match reply {
+                    Ok(Some(response)) => response_value(&response),
+                    Ok(None) => {
+                        let error = "daemon closed the socket before responding";
+                        tally.io_error = Some(error.to_string());
+                        no_reply(&id, error)
+                    }
+                    Err(error) => {
+                        tally.io_error = Some(error.to_string());
+                        no_reply(&id, &error.to_string())
+                    }
+                }
+            }
+        };
+        stopped = line["ok"] != true;
+        tally.emit(&mut out, &line);
     }
-    if !parse_errors.is_empty() {
-        return 2;
+    let _ = write_stream.shutdown(Shutdown::Write);
+    tally.finish(&mut out)
+}
+
+/// Parses and checks one input line (None for blank lines and # comments).
+fn prepare(line: &str, index: usize, token: Option<&str>) -> Option<Entry> {
+    let trimmed = line.trim();
+    if trimmed.is_empty() || trimmed.starts_with('#') {
+        return None;
     }
-    if stats.failed > 0 || stats.io_error.is_some() {
-        return 1;
+    let mut request = match parse_line(trimmed, index) {
+        Ok(request) => request,
+        Err((id, message)) => return Some(Entry::Local(error_response(id, message))),
+    };
+    let id = Value::String(request.id.clone().unwrap_or_default());
+    let Some(spec) = ba_spec::SpecRegistry::find_command(&request.cmd) else {
+        let error = crate::registry_cmds::unknown_command(&request.cmd);
+        return Some(Entry::Local(local_error(id, error.to_value())));
+    };
+    let tokens = ["--json".to_string(), request.params.to_string()];
+    match params::coerce_params_with_stdin(&spec, &tokens, &mut io::empty()) {
+        Ok(params) => request.params = params,
+        Err(error) => return Some(Entry::Local(local_error(id, error.to_value()))),
     }
-    // A truncated stream (fewer responses than requests) is an I/O failure.
-    if stats.responses < sent {
-        return 1;
-    }
-    0
+    request.token = token.map(|value| value.to_string());
+    Some(Entry::Send(request))
+}
+
+fn local_error(id: Value, mut value: Value) -> Value {
+    json!({ "id": id, "ok": false, "ms": 0.0, "error": value["error"].take() })
+}
+
+/// The line for a request whose reply never came.
+fn no_reply(id: &str, error: &str) -> Value {
+    let error = crate::error::CliError::connection(format!("no reply: {error}"))
+        .with_hint("The connection to the daemon ended; check the session with \"ba daemon status\" before repeating requests that may have run.")
+        .with_retryable(false);
+    local_error(Value::String(id.to_string()), error.to_value())
 }
 
 fn parse_line(line: &str, index: usize) -> Result<Request, (Value, String)> {
@@ -207,12 +333,7 @@ fn parse_line(line: &str, index: usize) -> Result<Request, (Value, String)> {
 }
 
 fn error_response(id: Value, message: String) -> Value {
-    json!({
-        "id": id,
-        "ok": false,
-        "ms": 0.0,
-        "error": { "code": "PARSE_ERROR", "message": message }
-    })
+    local_error(id, crate::error::CliError::parse(message).to_value())
 }
 
 fn escape(text: &str) -> String {
