@@ -4460,6 +4460,7 @@ Render a grid contact sheet of sampled frames with pixel-font frame or custom la
 | `total_ms` | number | — |
 | `warmup_ms` | null | number | first_frame_ms - steady_frame_ms (>= 0): the one-off warm-up the first tile paid, mostly shader compilation on a cold daemon. An estimate, not a direct compile-time measurement. |
 | `warmup_render_ms` | null | number | Wall time of the throwaway warm-up frame when warmup=true, else null. |
+| `warnings` | array<string> | Problems that leave a written image suspect: EEVEE errors Blender printed during the render (e.g. 'Shadow buffer full', 'Too many lights'), and luminance sanity checks (render.frame: mean_luma far below the previous render of the same frame and settings; render.sequence: a frame far darker than the first frame of its chunk or than both agreeing neighbours). GPU allocation failures (e.g. 'Could not allocate shadow atlas. Most likely out of GPU memory.') instead fail the call with BLENDER_ERROR, details.gpu_out_of_memory=true, details.gpu_messages and the would-be result in details.result. |
 | `width` | integer | — |
 
 #### Examples
@@ -4583,6 +4584,7 @@ Render one frame with the scene's render settings, or per-call overrides.
 | `thumbnail_base64` | null | string | Base64 PNG thumbnail when inline_thumbnail=true, else null. |
 | `thumbnail_height` | integer | null | — |
 | `thumbnail_width` | integer | null | — |
+| `warnings` | array<string> | Problems that leave a written image suspect: EEVEE errors Blender printed during the render (e.g. 'Shadow buffer full', 'Too many lights'), and luminance sanity checks (render.frame: mean_luma far below the previous render of the same frame and settings; render.sequence: a frame far darker than the first frame of its chunk or than both agreeing neighbours). GPU allocation failures (e.g. 'Could not allocate shadow atlas. Most likely out of GPU memory.') instead fail the call with BLENDER_ERROR, details.gpu_out_of_memory=true, details.gpu_messages and the would-be result in details.result. |
 | `width` | integer | Actual pixel width after resolution percentage. |
 
 #### Examples
@@ -4658,6 +4660,7 @@ Render a fast preview still using workbench, eevee_fast or eevee_full, with pixe
 | `thumbnail_base64` | null | string | Base64 PNG thumbnail when inline_thumbnail=true, else null. |
 | `thumbnail_height` | integer | null | — |
 | `thumbnail_width` | integer | null | — |
+| `warnings` | array<string> | Problems that leave a written image suspect: EEVEE errors Blender printed during the render (e.g. 'Shadow buffer full', 'Too many lights'), and luminance sanity checks (render.frame: mean_luma far below the previous render of the same frame and settings; render.sequence: a frame far darker than the first frame of its chunk or than both agreeing neighbours). GPU allocation failures (e.g. 'Could not allocate shadow atlas. Most likely out of GPU memory.') instead fail the call with BLENDER_ERROR, details.gpu_out_of_memory=true, details.gpu_messages and the would-be result in details.result. |
 | `width` | integer | Actual pixel width after resolution percentage. |
 
 #### Examples
@@ -4742,12 +4745,18 @@ Render a frame range to frame_####.png files, optionally chunked across warm wor
 | `first_frame_ms` | null | number | Wall time of the first frame, measured from the render call start to its file write: includes render setup (depsgraph sync) and any shader compilation. |
 | `first_render_in_session` | boolean | True when this was the first render with this engine in this daemon process. |
 | `frame_files` | array<string> | — |
+| `frame_stats` | array<object> | Luminance of every written frame, in frame order. |
+| `frame_stats[].frame` | integer | — |
+| `frame_stats[].is_blank` | boolean | — |
+| `frame_stats[].mean_luma` | number | — |
 | `frames_rendered` | integer | — |
 | `out_dir` | string | — |
 | `steady_frame_ms` | null | number | Mean wall time of the frames that were not first in their chunk; null when every chunk has one frame. |
+| `suspect_frames` | array<integer> | Frames flagged by the luminance checks (far darker than the first frame of their chunk, or than both agreeing neighbours); see warnings. Inspect and re-render them unless the shot is meant to darken. |
 | `total_ms` | number | — |
 | `video_path` | null | string | — |
 | `warmup_ms` | null | number | first_frame_ms - steady_frame_ms (>= 0): the one-off warm-up the first frame paid, mostly shader compilation on a cold daemon. An estimate, not a direct compile-time measurement. |
+| `warnings` | array<string> | Problems that leave a written image suspect: EEVEE errors Blender printed during the render (e.g. 'Shadow buffer full', 'Too many lights'), and luminance sanity checks (render.frame: mean_luma far below the previous render of the same frame and settings; render.sequence: a frame far darker than the first frame of its chunk or than both agreeing neighbours). GPU allocation failures (e.g. 'Could not allocate shadow atlas. Most likely out of GPU memory.') instead fail the call with BLENDER_ERROR, details.gpu_out_of_memory=true, details.gpu_messages and the would-be result in details.result. |
 | `workers` | integer | — |
 
 #### Examples

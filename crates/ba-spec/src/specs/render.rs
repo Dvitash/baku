@@ -50,6 +50,7 @@ fn still_result_schema(has_preview_mode: bool, thumbnail: bool) -> Value {
     );
     props.insert("first_render_in_session".into(), first_render_schema());
     props.insert("stats".into(), stats_schema());
+    props.insert("warnings".into(), render_warnings_schema());
     if has_preview_mode {
         props.insert(
             "preview_mode".into(),
@@ -73,6 +74,10 @@ fn still_result_schema(has_preview_mode: bool, thumbnail: bool) -> Value {
         "required": ["path", "frame", "width", "height", "bytes", "render_ms", "stats"],
         "additionalProperties": false
     })
+}
+
+fn render_warnings_schema() -> Value {
+    json!({"type": "array", "items": {"type": "string"}, "description": "Problems that leave a written image suspect: EEVEE errors Blender printed during the render (e.g. 'Shadow buffer full', 'Too many lights'), and luminance sanity checks (render.frame: mean_luma far below the previous render of the same frame and settings; render.sequence: a frame far darker than the first frame of its chunk or than both agreeing neighbours). GPU allocation failures (e.g. 'Could not allocate shadow atlas. Most likely out of GPU memory.') instead fail the call with BLENDER_ERROR, details.gpu_out_of_memory=true, details.gpu_messages and the would-be result in details.result."})
 }
 
 fn first_render_schema() -> Value {
@@ -383,7 +388,8 @@ pub fn specs() -> Vec<CommandSpec> {
                     "bytes": {"type": "integer"},
                     "thumbnail_base64": {"type": ["string", "null"], "description": "Base64 PNG thumbnail when inline_thumbnail=true, else null."},
                     "thumbnail_width": {"type": ["integer", "null"]},
-                    "thumbnail_height": {"type": ["integer", "null"]}
+                    "thumbnail_height": {"type": ["integer", "null"]},
+                    "warnings": render_warnings_schema()
                 },
                 "required": ["path", "width", "height", "cols", "rows", "frames", "preview_mode", "frame_ms", "total_ms", "bytes"],
                 "additionalProperties": false
@@ -485,7 +491,23 @@ pub fn specs() -> Vec<CommandSpec> {
                     "first_render_in_session": {"type": "boolean", "description": "True when this was the first render with this engine in this daemon process."},
                     "total_ms": {"type": "number"},
                     "video_path": {"type": ["string", "null"]},
-                    "workers": {"type": "integer"}
+                    "workers": {"type": "integer"},
+                    "frame_stats": {
+                        "type": "array",
+                        "description": "Luminance of every written frame, in frame order.",
+                        "items": {
+                            "type": "object",
+                            "properties": {
+                                "frame": {"type": "integer"},
+                                "mean_luma": {"type": "number"},
+                                "is_blank": {"type": "boolean"}
+                            },
+                            "required": ["frame", "mean_luma", "is_blank"],
+                            "additionalProperties": false
+                        }
+                    },
+                    "suspect_frames": {"type": "array", "items": {"type": "integer"}, "description": "Frames flagged by the luminance checks (far darker than the first frame of their chunk, or than both agreeing neighbours); see warnings. Inspect and re-render them unless the shot is meant to darken."},
+                    "warnings": render_warnings_schema()
                 },
                 "required": ["out_dir", "frames_rendered", "frame_files", "chunks", "total_ms", "video_path", "workers"],
                 "additionalProperties": false

@@ -117,7 +117,11 @@ inspect -> snapshot (if risky) -> act -> preview / contact sheet -> inspect + va
 5. **Inspect and validate again.** `scene.inspect` or `scene.object_inspect` for
    structure, `snapshot.diff` for a precise change list, `scene.validate` before
    calling a milestone done. Read `is_blank`, `mean_luma` and `clipped_pct` rather
-   than assuming a render worked.
+   than assuming a render worked. Also read every render result's `warnings`: they
+   carry EEVEE errors Blender printed (shadow buffer full, too many lights) and
+   luminance sanity checks (a frame far darker than the previous render of the same
+   frame, or than its sequence neighbours). Treat a flagged image as suspect: look at
+   it, and render it again before using it.
 
 6. **Keep or restore.** If wrong, `snapshot.restore` and try a different branch.
    Do not stack speculative changes on a broken scene.
@@ -379,6 +383,18 @@ same call unchanged.
 | `BLENDER_ERROR` / `INTERNAL_ERROR` | Blender or daemon bug. | Restore the last snapshot, keep details, report it. |
 | `AUTH_ERROR` / `PARSE_ERROR` | Session token or malformed request. | Fix client/session wiring, not the scene. |
 | `TIMEOUT` / `JOB_CANCELLED` | Job exceeded its deadline or was cancelled. | Check `job.status`, restore a snapshot, retry smaller. |
+
+**GPU out of memory during a render.** On a shared GPU, EEVEE can fail to allocate
+its shadow atlas or buffers and still write a frame, which then looks wrong: unlit
+characters, fog only, missing shadows. Render commands catch the messages Blender
+prints for this and fail with `BLENDER_ERROR`, `details.gpu_out_of_memory=true`,
+`details.gpu_messages` and the would-be result in `details.result`. The image file
+may still exist; do not use it. Check free VRAM (`nvidia-smi`), wait until other GPU
+jobs have finished, then render again. If VRAM stays tight, lower resolution, samples,
+shadow resolution or volume quality. Do not tweak the scene to fix this. Not every
+allocation failure is printed (Vulkan texture allocations fail silently), so a
+luminance warning on a final frame can have the same cause: retry it once with more
+free VRAM before you debug lighting.
 
 If the daemon dies, the supervisor detects EOF, respawns a warm worker and recovers
 the last tracked snapshot. After recovery call `session.info`, `scene.inspect` and
