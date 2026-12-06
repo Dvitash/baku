@@ -45,6 +45,10 @@ Add a sentence on what you pay for ("three to four times the EEVEE packs, for li
 | Test | What it checks | How to run |
 |---|---|---|
 | **Demo regression** | default look unchanged after any pack or shared change | build old and new demo, render the same 4–8 frames in one path, compare decoded pixels (PSNR inf) |
+| **Digest** | opt-in controls and unused blocks leave the default scene unchanged; when the default is meant to move, which datablocks moved | `python3 -I tools/build_digest.py [--json OUT.json] styles/<style>/build.py [flags]` before and after, on the demo, the demo with each opt-in control, and a probe scene for pieces the demo lacks |
+| **Rebuild order** | B built after A in one live session equals a fresh B: nothing outlives `setup()` (World settings, compositor nodes, scene drivers, taken controller names) | a bpy test that builds both orders in one process |
+| **Reuse** | two or three unrelated settings build from the same blocks and validate (`scope-and-blocks.md` "The reuse test") | demo flags; one still each, with mean luma, black level and chroma |
+| **Template and generated pages** | the production template builds for every pack on its own setup; starter cards and the index are fresh | `python3 -I tools/tests/test_new_production.py`, `python3 -I tools/style_starter.py --check`, `python3 -I tools/kit_index.py --check` |
 | **Demo health** | `non_simple 0`, `invalid 0`, `scene.validate` 0 errors, expected object and driver counts | in `build.py`'s result; blender-agent's build health summary when it lands |
 | **Unit tests** (plain `python3`) | pure helpers: curves, springs, ballistic bakes, glyph layout, palette grading identity at 0, fps scaling | `python3 -m pytest styles/<style>/tests`; shared: `lib/character/tests/test_*.py` |
 | **bpy tests** | skin builds by name with valid drivers; every face or look control moves something and at its default leaves every driven transform where it was; adapter registered under the right name | `blender -b --factory-startup --python-exit-code 1 --python styles/<style>/tests/test_*_bpy.py`, or `ba python.run_file` in a CPU session |

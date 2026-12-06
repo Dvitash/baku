@@ -25,6 +25,11 @@ Each was hit while building or using a pack in Blender 5.3. Tags as in the base 
 ## Shaders, light and render
 
 - **Exact-zero shader inputs recompile.** Blender prunes a branch multiplied by an exact 0, so moving the input off 0 later is a new shader: 21–71 s on a heavy group against 1.3 s with 1e-4. [lab]
+- **A frame-wide grade turns every colour toward one mud.** A compositor effect for mood (lift, drain, tint, soften, vignette) gave two films a black level of 0.28 and a mean chroma of 9 and 12 where the pack's other films measure 11 to 23; rebuilt from lights with the same keys the black level was 0.10 and the colourfulness 2.5 to 2.8 times higher at the same mean luma. Tint with lights (`scope-and-blocks.md` "Colour"). [lab]
+- **A material-darkening dial under a dim lighting balance multiplies into grey.** Dim the balance, not the materials. [lab]
+- **A volume over the whole set under ambient fill is a veil:** it lifts every black. A box round the light it belongs to gives the halo and leaves the rest clean. A shadowed point light plus a volume box cost about 30 % per frame in EEVEE (111 and 112 ms wall against 82 and 88 without, three workers, 1280x720). [lab]
+- **A light source visible in frame lands on something in one of the cuts:** a bare lamp's halo sat on a screen's text in one cut and right above a head in another. Project its position into every cut camera before keeping it. [lab]
+- **A surface layer on a cached material changes everything that shares it.** Packs cache materials by name or colour; layer copies of an object's materials and look materials up on the object afterwards. [lab]
 - **A sun's -Z is the direction the light travels.** Aimed the other way, a face sat entirely in the shadow band. [lab]
 - **Lighting presets can sit outside your room:** a preset's key light at x = -2.8 behind a wall at -2.7 rendered a head black. Check light positions against the set shell. [lab]
 - **Fills with specular** turned a scalp into a glass dome; fills get `specular_factor = 0` and no shadows. Point lights put hot spots in glossy floors. [lab]

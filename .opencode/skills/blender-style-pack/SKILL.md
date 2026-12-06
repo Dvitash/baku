@@ -1,6 +1,6 @@
 ---
 name: blender-style-pack
-description: Build, extend or review a Blender style pack (a "style kit") that agents use to make films in one consistent look - the library, figure skin, motion helper, set materials, controls, demo build.py, render recipe, README with measured costs, tests and lab stage, and how it plugs into the shared kit (character, scenekit, matkit, bkit) by registration. Use when inventing a new style, adding a look variant or escalation knob to an existing one, changing shared kit code that styles depend on, or making a film in a pack with blender-agent (fast path, per-shot review at strip size, production template, sound cue sheet). Generic: no style, story or production content.
+description: Build, extend or review a Blender style pack (a "style kit") that agents use to make films in one consistent look - the library, figure skin, motion helper, set materials, controls, demo build.py, render recipe, README with measured costs, tests and lab stage, and how it plugs into the shared kit (character, scenekit, matkit, bkit) by registration. Use when inventing a new style, deciding what belongs to a style and what to a scene, adding a look variant, escalation knob or scene building block to an existing one, changing shared kit code that styles depend on, or making a film in a pack with blender-agent (fast path, per-shot review at strip size, production template, sound cue sheet). Generic: no style, story or production content.
 ---
 
 # Blender style packs
@@ -14,10 +14,12 @@ Load the base `blender` skill first (craft, kit APIs, API pitfalls, costs; it li
 | Layer | Holds | Never holds |
 |---|---|---|
 | **Shared craft** (base skill + shared kit `lib/`, `tools/`) | Rig, curves and bake, face controls, shots and framing, lighting modes, materials helpers, driver audit, encode and strip tools | A style's name, palette, materials or imports of style code |
-| **Style pack** (`styles/<style>/`) | The look recipe and its render settings, the figure skin, the motion helper, set materials, set and prop builders in the style, opt-in knobs, demo, render recipe, README with costs, tests, optional lab stage | A story, a character's name, a production's set or keys |
+| **Style pack** (`styles/<style>/`) | The look recipe and its render settings, the figure skin, the motion helper, set materials, set and prop builders in the style, generic scene blocks (lights that belong to objects, surface layers, local atmosphere), opt-in knobs, demo, render recipe, README with costs, tests, optional lab stage | A story, a character's name, a production's set or keys, a named setting or mood, a frame-wide grade |
 | **Production** (`productions/<film>/`, local, git-ignored) | `build.py`, keys, cut list, in-world app or sign content, `README.md`, `sound.md`, `timing.json`, deliverables | Copies of pack or kit code |
 
 Why: style code that crept into shared code had to be moved out again in three commits (face adapters, lab stages, set materials, walk-style and shading-mode names), and per-production prop modules got baked to one style's materials, so no other style could reuse them (`references/anatomy.md`). A production that needs something the pack cannot do adds it **to the pack** as a generic opt-in control, shows it in the demo and documents it; it never forks the pack.
+
+**The style is the look, not the place.** Figure construction, materials, camera and lens feel, render settings, colour handling and optional content controls are the style. What a scene contains, what state it is in and how it is lit belong to the scene, which builds them from the pack's blocks (`references/scope-and-blocks.md`). Why: one dial that bundled dirt, haze and a grade into a "look" assumed one kind of place; the owner sent it back, and the rework cost a full run and two re-rendered films.
 
 ## Rules
 
@@ -34,8 +36,8 @@ Ranked by how much time they saved or would have saved.
 4. **Every animatable idea is a named custom property on a `CTRL_*` object** (default, range, description), and everything below it is driven by **simple-expression drivers only**. Check `non_simple 0`, `invalid 0` after every build. Why: `--factory-startup` turns Python auto-exec off and any other driver fails silently; with simple drivers a saved `.blend` renders anywhere without Python.
 5. **Add controls before the first depsgraph update, or tag the owner and revalidate.** Python writes to a property need `owner.update_tag()` too. Why: a property added after evaluation is missing from the evaluated copy; its drivers read 0 and stay dead (lights sat at their pivot inside a head). Reproduces in stock 5.3.
 6. **Anything with time is baked keys; drivers only map.** Springs, overshoot, ballistic drops, twitches: compute in Python, bake on the pack's stepping. Set interpolation per key. Why: drivers cannot remember, and headless `keyframe_insert` writes Bezier, so holds drift.
-7. **New knobs are opt-in with identity defaults, and the demo proves it.** After every pack or kit change, rebuild the demo on old and new code and compare decoded pixels on 4–8 frames in the same render path (PSNR inf). Why: this is how a family of variants and a glyph change landed without moving a single frame of earlier films whose sound was already cut to frame.
-8. **A look family is one dial, not a fork** (`references/controls.md` "Escalation knobs"). E.g. `grim(amount, tint)` grades every lit material made after the call and lowers the light defaults, leaves emissive and accent materials ungraded so screens and story props stay readable, and is 0 by default.
+7. **New knobs are opt-in with identity defaults, and the demo proves it.** After every pack or kit change, rebuild the demo on old and new code and compare datablock digests (`tools/build_digest.py`; or decoded pixels on 4–8 frames in the same render path, PSNR inf). When the default is meant to improve, the digest diff records what moved and why; it does not forbid the change. Why: this is how a family of variants and a glyph change landed without moving a single frame of earlier films whose sound was already cut to frame.
+8. **A look family is one dial per axis, not a fork and not a bundle** (`references/controls.md` "Escalation knobs"). A dial scales one axis from 0, the existing look (e.g. how far every lit material made after the call is graded), and leaves emissive and accent materials ungraded so screens and story props stay readable. A dial that also brings a lighting set-up, a frame-wide grade and surface dirt is a setting in disguise: split it into blocks (rule 15).
 
 **Legibility**
 
@@ -52,6 +54,13 @@ Ranked by how much time they saved or would have saved.
 13. **Agents use the fast path** (`references/agent-workflow.md`): build with `python.run_file`, read the health of the build, inspect with `scene.object_inspect` instead of probe scripts, snapshot before risky edits, review per shot at strip size, render with `render.sequence` (`workers`) and wait with `job.wait`. Why: 19 % of active agent time was `sleep` polling (198 calls, 0 uses of `job.wait`), and about 30 probe scripts re-implemented `object_inspect`.
 14. **Place by measurement, not typed coordinates.** Measure figure and prop sizes, frame cameras from the measured frame height, and use spatial queries where available. Why: production builds held 25–246 hand-typed xyz tuples each, and cameras were retuned 2–5 times after sheets.
 
+**Scope and reuse** (`references/scope-and-blocks.md`)
+
+15. **Scenes are built from blocks, not moods.** The pack offers small, orthogonal, generic blocks in three families: lights that belong to objects plus one key/fill balance, surface layers for any object or material, and local atmosphere in a box. Each has a controller, one short example in the README, identity when unused, and is safe to rebuild in a live session. No named setting, no mood preset. Why: a place is the scene's choice; a preset serves one place and is copied, a block is composed.
+16. **Colour never comes from a frame-wide grade.** Tint comes from the scene's lights (a warm practical against a cool, low fill); a dim scene is the balance turned down, not darker or greyer materials. Check mean luma, black level and a chroma measure against the pack's reference films. Why: two films that met a brightness band under a frame-wide effect measured three times the black level and about a third of the colourfulness of the same films rebuilt from lights.
+17. **Prove reuse before calling a pack done:** two or three unrelated settings from the same blocks, as plain calls in the demo. A block that needs a parameter only one setting uses is not generic yet.
+18. **Define the pack for the next agent, in files that are checked:** a starter card generated from the code, a production template on the pack's own setup with a test that builds it, framing and readability rules as data, digests for every opt-in control, and "B built after A in one session equals a fresh B".
+
 ## Build a new pack
 
 1. **Write the look as decisions first:** engine and samples, view transform, palette, line or no line, light count and kind, stepping and fps, figure design, motion character (eased, sprung, popped), what the camera may do. Each decision gets one line in the README "Look".
@@ -59,20 +68,23 @@ Ranked by how much time they saved or would have saved.
 3. **Figure:** skin the kit's rig (`rig.build_rig` + `bind_rigid`/`bind_weighted` + `drive` + `add_controls`), or register a `biped_skin.py` if the kit puppet fits. Face controls on the same controller.
 4. **Motion helper:** a `Take` with `pose`, the style's move verbs and `bake()`; hands in body space, keyed after the body.
 5. **Set materials:** `set_materials.py` mapping scenekit roles to the style's materials, so scenekit rooms and props take the look.
-6. **Demo `build.py`:** one set, one or two figures, one cut, every main control used once. It is the regression test and the template productions start from.
+6. **Demo `build.py`:** one set, one or two figures, one cut, every main control used once, and two or three recipes in unrelated settings behind a flag (rule 17). It is the regression test and the template productions start from.
 7. **Render recipe:** `render.sh` that builds, renders through blender-agent (ba queues it for a GPU slot itself), and encodes (nearest-neighbour scale when the look needs it). Cycles packs configure the device per session.
-8. **Measure and write the README**, then tests (`references/costs-and-tests.md`), then commit only the pack.
+8. **Measure and write the README**, then tests (`references/costs-and-tests.md`), then generate the starter card and the index and give the production template the pack's own setup (rule 18), then commit only the pack.
 
 ## Extend a pack
 
 - Add a control or a knob as opt-in, defaults identity, documented with its range and measured cost, shown by a demo flag (`build.py -- --<knob> 0.6`).
+- A production that wants a place or a mood gets blocks, not a preset: add the missing generic block (a kind of light, a surface layer, a local effect) and write the place as plain calls in the production.
 - Rebuild the demo and prove the default look unchanged (rule 7). Run the pack's tests and, for shared code, every pack's demo.
 - Bugs found by production agents (a bake that divides by zero on two keys in one frame, a hop helper whose settle keys fall into the next hop, a silently clamped turn control) go into the pack with a test, or into the README's weaknesses until fixed.
 
 ## Before pushing a pack or kit change
 
 - [ ] Demo builds; `non_simple 0`, `invalid 0`, `scene.validate` 0 errors.
-- [ ] Demo frames match the previous code in decoded pixels (same path), unless the change is meant to move them.
+- [ ] Demo digest (or decoded pixels, same path) matches the previous code, unless the change is meant to move it; then the README and the commit say what moved and why.
+- [ ] New blocks: generic target and name, one example each in the README, two unrelated settings built from them, "B after A equals a fresh B" tested; no named setting, no frame-wide grade.
+- [ ] Generated pages are fresh: `python3 -I tools/style_starter.py --check`, `python3 -I tools/kit_index.py --check`.
 - [ ] Unit and bpy tests pass (`tests/`; shared: `lib/*/tests/`).
 - [ ] Shared code changed: every pack's demo rebuilt at least as a preview; no style names in `lib/`.
 - [ ] README controls, cost table and weaknesses updated; numbers dated, card shared or idle.
@@ -92,6 +104,7 @@ On blender-agent main; `ba describe <cmd>` prints the contract, `ba search <word
 ## References
 
 - `references/anatomy.md`: folder layout, each file's job, kit registration interfaces with skeletons, README template.
+- `references/scope-and-blocks.md`: style or scene, the three block families, rules for a block, colour without a grade, the reuse test, what defines a pack for reuse, what not to do.
 - `references/controls.md`: control design, escalation knobs, text and UI in-world, glyph collisions.
 - `references/costs-and-tests.md`: how to measure, the cost table, demo regression, unit and bpy tests.
 - `references/agent-workflow.md`: the fast path with blender-agent, the review loop at strip size, the production template (cut list, shots, `timing.json`, `sound.md`).
