@@ -183,6 +183,34 @@ question:
   approved.
 - `inline_thumbnail` returns a base64 PNG in the result for MCP clients. Keep it small.
 
+**Shots and per-shot sheets.** Camera-bound timeline markers are a sequence's shot list.
+`marker.add` / `marker.move` (to a frame or by an offset) / `marker.remove` /
+`marker.bind_camera` edit them, `marker.list` lists every marker and `marker.shots` returns
+the shots (marker, start, end, camera) exactly as Blender switches the render camera: only
+markers with a camera that is not hidden for render count; at a frame the latest marker at or
+before it wins, the first in `scene.timeline_markers` order when several share a frame (the
+others are listed as skipped); the first shot starts at `frame_start` even when its marker
+comes later, a marker before `frame_start` opens the first shot if no other marker precedes
+`frame_start`, markers after `frame_end` are no shots, unbound markers are timing marks only,
+and time remapping applies. `render.contact_sheet {"shots": true}` renders one tile per shot
+(its middle frame, or `per_shot` frames at the centres of equal parts), labelled
+`shot / camera`, in `eevee_fast` unless `preview_mode` says otherwise. Its tiles are cached for
+the session: the next call renders only tiles whose inputs changed and reports per shot
+`reused_frames` / `rendered_frames`. The key is a digest of the saved scene (every datablock
+byte for byte, pointers resolved, so animation, drivers, node values, materials, world,
+render and colour settings and modifiers all count; the active camera, markers, current
+frame number and output path don't, the key carries camera and frame itself), the size and
+modification time of external images, libraries, volumes, cache files, fonts and movie
+clips, and the render options. A shot camera nothing else points at (no children,
+constraints, drivers, modifiers or node/ID-property inputs, not in an instanced collection,
+its name in no driver expression) is digested on its own with camera data and actions only
+it uses, so retuning that camera re-renders only its shots (`cache.isolated_cameras`). Scenes
+with point caches (physics, particles), geometry-node simulations or bakes, or sequencer
+strips are never cached (`cache.reason`), and Python state outside the scene (handlers,
+add-on globals, drivers reading external data) is not covered: pass `cache: false` after
+changing such state. The cache keeps at most 256 MiB of tiles (least recently used out) and
+ends with the daemon.
+
 **GPU hygiene.** Renders need a GPU backend Blender supports here (Vulkan or OpenGL on Linux and Windows, Metal on macOS), or Cycles CPU, which is slower. Before a
 render-heavy task, check `session.ping` / `session.info` for the GPU backend. When
 the GPU is needed elsewhere, stay GPU-free: scene edits, inspection, validation,

@@ -2296,8 +2296,15 @@ pub fn handle_contact_sheet(
 
     let scene_start = rna_i32(eng, "scene.frame_start").unwrap_or(1);
     let scene_end = rna_i32(eng, "scene.frame_end").unwrap_or(250);
-    let frames = resolve_frames(params, scene_start, scene_end)?;
-    let labels = resolve_labels(params, &frames, || timeline_markers(eng))?;
+    let shot_plan = plan_shot_tiles(eng, params, scene_start, scene_end)?;
+    let frames = match &shot_plan {
+        Some(plan) => plan.tiles.iter().map(|t| t.frame).collect(),
+        None => resolve_frames(params, scene_start, scene_end)?,
+    };
+    let labels = match &shot_plan {
+        Some(plan) if params.get("labels").is_none_or(Value::is_null) => plan.labels(),
+        _ => resolve_labels(params, &frames, || timeline_markers(eng))?,
+    };
     let warmup = get_bool(params, "warmup")?.unwrap_or(false);
     let inline_thumbnail = get_bool(params, "inline_thumbnail")?.unwrap_or(false);
     let title = get_str(params, "title")?
@@ -2324,7 +2331,12 @@ pub fn handle_contact_sheet(
     )? as u32;
     // preview_mode "scene" (the default) renders with the scene's own engine, samples and
     // settings, compositor included, as render.frame does; the others are fast previews.
-    let mode = get_str(params, "preview_mode")?.unwrap_or("scene");
+    let default_mode = if shot_plan.is_some() {
+        "eevee_fast"
+    } else {
+        "scene"
+    };
+    let mode = get_str(params, "preview_mode")?.unwrap_or(default_mode);
     let (engine, simplify) = if mode == "scene" {
         (None, -1)
     } else if PREVIEW_MODES.contains(&mode) {
@@ -2344,7 +2356,11 @@ pub fn handle_contact_sheet(
     let border = check_range("border", get_i32(params, "border")?.unwrap_or(2), 0, 32)? as u32;
 
     let requested_cols = get_i32(params, "cols")?.unwrap_or(0);
-    let auto_cols = (frames.len() as f64).sqrt().ceil() as i32;
+    let auto_cols = match &shot_plan {
+        // One row per shot when sampling several frames of each.
+        Some(plan) if plan.per_shot > 1 => plan.per_shot.min(32) as i32,
+        _ => (frames.len() as f64).sqrt().ceil() as i32,
+    };
     let cols = if requested_cols > 0 {
         requested_cols
     } else {
@@ -2411,7 +2427,29 @@ pub fn handle_contact_sheet(
     ensure_parent(&out)?;
 
     ensure_cycles_default_device(ctx, engine.as_deref())?;
-    let plan = plan_tiles(&frames);
+    // With shots, cached tiles are reused and only the others rendered.
+    let tile_options = TileOptions {
+        engine: engine.as_deref(),
+        mode,
+        samples,
+        simplify,
+        tile_width,
+        tile_height,
+    };
+    let mut shot_render = match &shot_plan {
+        Some(plan) => Some(prepare_shot_render(
+            ctx,
+            plan,
+            &tile_options,
+            get_bool(params, "cache")?.unwrap_or(true),
+        )),
+        None => None,
+    };
+    let render_frames: Vec<i32> = match &shot_render {
+        Some(sr) => sr.missing_frames.clone(),
+        None => frames.clone(),
+    };
+    let plan = plan_tiles(&render_frames);
     let tile_dir = TempDir(unique_path(&ctx.state.shm_dir, "ba-contact"));
     std::fs::create_dir_all(tile_dir.path()).map_err(|e| {
         io_err(
@@ -2434,13 +2472,16 @@ pub fn handle_contact_sheet(
 
     let _ = &plan;
     let render_result: Result<(), CommandError> = (|| {
+        if render_frames.is_empty() {
+            return Ok(());
+        }
         if warmup {
             // Throwaway first frame so shader compilation is not billed to the tiles.
             let t0 = Instant::now();
             render_frames_raw(
                 eng,
                 engine.as_deref(),
-                &frames[..1],
+                &render_frames[..1],
                 tile_width as i32,
                 tile_height as i32,
                 100,
@@ -2454,7 +2495,7 @@ pub fn handle_contact_sheet(
         let (res, intervals) = render_frames_raw(
             eng,
             engine.as_deref(),
-            &frames,
+            &render_frames,
             tile_width as i32,
             tile_height as i32,
             100,
@@ -2472,9 +2513,19 @@ pub fn handle_contact_sheet(
     drop(guard);
     render_result?;
 
+    let shot_images = match (&shot_plan, &mut shot_render) {
+        (Some(plan), Some(sr)) => {
+            let images = finish_shot_tiles(&mut ctx.state.shot_tiles, plan, sr, tile_dir.path())?;
+            rekey_rendered_tiles(ctx, plan, sr, &tile_options, &images);
+            Some(images)
+        }
+        _ => None,
+    };
     let mut tile_paths = Vec::with_capacity(frames.len());
-    for frame in &frames {
-        tile_paths.push((*frame, anim_file(tile_dir.path(), "tile_", *frame)?));
+    if shot_images.is_none() {
+        for frame in &frames {
+            tile_paths.push((*frame, anim_file(tile_dir.path(), "tile_", *frame)?));
+        }
     }
     let first_is_png = tile_paths
         .first()
@@ -2482,7 +2533,21 @@ pub fn handle_contact_sheet(
         .is_some_and(|b| b.starts_with(&[0x89, b'P', b'N', b'G']));
 
     let compose_start = Instant::now();
-    let (sheet_w_out, sheet_h_out, png_len) = if first_is_png {
+    let (sheet_w_out, sheet_h_out, png_len) = if let Some(images) = &shot_images {
+        let info = compose_tiles(
+            images,
+            &labels,
+            tile_width,
+            tile_height,
+            cols,
+            border,
+            label_scale,
+            label_position,
+            title,
+            &out,
+        )?;
+        (info.width, info.height, info.bytes)
+    } else if first_is_png {
         let imaging_tiles: Vec<ba_imaging::ContactSheetTile> = tile_paths
             .iter()
             .zip(&labels)
@@ -2572,7 +2637,7 @@ pub fn handle_contact_sheet(
     let requested = frames.len() as f64;
     // Per-frame times come from the frame-write callbacks; fall back to the call average if
     // Blender reported a different number of frames than were requested.
-    let per_frame_ok = per_frame_times.len() == frames.len();
+    let per_frame_ok = per_frame_times.len() == render_frames.len();
     let frame_ms = if anim_frames > 0 {
         anim_total_ms / anim_frames as f64
     } else {
@@ -2581,9 +2646,9 @@ pub fn handle_contact_sheet(
     let frame_times: Vec<f64> = if per_frame_ok {
         per_frame_times.iter().map(|v| round2(*v)).collect()
     } else {
-        vec![round2(frame_ms); frames.len()]
+        vec![round2(frame_ms); render_frames.len()]
     };
-    let timing = if per_frame_ok {
+    let timing = if per_frame_ok && !per_frame_times.is_empty() {
         frame_timing(std::slice::from_ref(&per_frame_times))
     } else {
         None
@@ -2598,7 +2663,7 @@ pub fn handle_contact_sheet(
         TilePlanMode::PerFrame => "anim_per_frame",
     };
 
-    Ok(json!({
+    let mut result = json!({
         "path": out.to_string_lossy(),
         "width": sheet_w_out,
         "height": sheet_h_out,
@@ -2635,7 +2700,355 @@ pub fn handle_contact_sheet(
         "thumbnail_base64": thumbnail_base64,
         "thumbnail_width": thumbnail_width,
         "thumbnail_height": thumbnail_height,
+    });
+    if let (Some(plan), Some(sr)) = (&shot_plan, &shot_render) {
+        result["shots"] = shot_report(plan, sr);
+        result["cache"] = cache_report(sr, &ctx.state.shot_tiles);
+    }
+    Ok(result)
+}
+
+// --------------------------------------------------------------------------- //
+// Per-shot contact sheets
+// --------------------------------------------------------------------------- //
+
+/// Most frames sampled per shot.
+const MAX_PER_SHOT: i32 = 64;
+
+struct ShotTile {
+    /// Index into ShotTilePlan::shots.
+    shot: usize,
+    frame: i32,
+}
+
+struct ShotTilePlan {
+    shots: Vec<crate::shots::Shot>,
+    tiles: Vec<ShotTile>,
+    per_shot: usize,
+}
+
+impl ShotTilePlan {
+    /// "shot / camera" per tile, plus the frame when a shot has several tiles.
+    fn labels(&self) -> Vec<Option<String>> {
+        self.tiles
+            .iter()
+            .map(|t| {
+                let shot = &self.shots[t.shot];
+                Some(if self.per_shot > 1 {
+                    format!("{} / {} / {}", shot.name, shot.camera, t.frame)
+                } else {
+                    format!("{} / {}", shot.name, shot.camera)
+                })
+            })
+            .collect()
+    }
+}
+
+/// The shot tiles to render when 'shots' is true (None otherwise).
+fn plan_shot_tiles(
+    eng: &BlenderEngine,
+    params: &Value,
+    scene_start: i32,
+    scene_end: i32,
+) -> Result<Option<ShotTilePlan>, CommandError> {
+    let per_shot = get_i32(params, "per_shot")?;
+    if !get_bool(params, "shots")?.unwrap_or(false) {
+        if per_shot.is_some() {
+            return Err(invalid(
+                "'per_shot' needs shots=true",
+                "Pass {\"shots\": true, \"per_shot\": 3} for three frames of every shot.",
+            ));
+        }
+        return Ok(None);
+    }
+    for key in ["frames", "count", "labels_from_markers"] {
+        if params.get(key).is_some_and(|v| !v.is_null()) {
+            return Err(invalid(
+                format!("'{key}' cannot be combined with shots=true"),
+                "With shots the tiles come from the shot list (see marker.shots); use per_shot for more frames per shot and frame_start/frame_end to limit the range.",
+            ));
+        }
+    }
+    let per_shot = check_range("per_shot", per_shot.unwrap_or(1), 1, MAX_PER_SHOT)? as usize;
+    let start = get_i32(params, "frame_start")?.unwrap_or(scene_start);
+    let end = get_i32(params, "frame_end")?.unwrap_or(scene_end);
+    if end < start {
+        return Err(invalid(
+            format!("frame_end ({}) must be >= frame_start ({})", end, start),
+            "Swap the range bounds or leave them unset to use the scene range.",
+        ));
+    }
+    let (shots, skipped) = crate::shots::scene_shots(eng, start, end);
+    if shots.is_empty() {
+        return Err(CommandError::new(
+            ErrorCode::InvalidState,
+            format!("No shots in frames {start}..{end}: no timeline marker has a renderable camera bound"),
+        )
+        .with_hint("Bind cameras to markers with marker.add {\"name\", \"frame\", \"camera\"} or marker.bind_camera; marker.shots explains why markers are skipped.")
+        .with_details(json!({"skipped_markers": skipped.len()})));
+    }
+    let mut tiles = Vec::new();
+    for (index, shot) in shots.iter().enumerate() {
+        for frame in crate::shots::shot_frames(shot, per_shot) {
+            tiles.push(ShotTile { shot: index, frame });
+        }
+    }
+    if tiles.len() > MAX_CONTACT_FRAMES {
+        return Err(invalid(
+            format!(
+                "{} shots x per_shot {} is {} tiles, above the {} tile limit",
+                shots.len(),
+                per_shot,
+                tiles.len(),
+                MAX_CONTACT_FRAMES
+            ),
+            "Lower per_shot or limit the range with frame_start/frame_end.",
+        ));
+    }
+    Ok(Some(ShotTilePlan {
+        shots,
+        tiles,
+        per_shot,
     }))
+}
+
+/// Render options that decide a tile's pixels besides the scene.
+struct TileOptions<'a> {
+    engine: Option<&'a str>,
+    mode: &'a str,
+    samples: i32,
+    simplify: i32,
+    tile_width: u32,
+    tile_height: u32,
+}
+
+struct ShotRender {
+    /// Cache key per tile, None when the cache is off for this call.
+    keys: Vec<Option<u64>>,
+    /// Tiles taken from the cache, in grid order.
+    cached: Vec<Option<RgbaImage>>,
+    /// Frames this call renders, in grid order.
+    missing_frames: Vec<i32>,
+    /// Why the cache was not used, if it was not.
+    cache_off: Option<String>,
+    digest_ms: f64,
+    /// Shot cameras with their own digest (edits to them keep other shots' tiles).
+    isolated_cameras: Vec<String>,
+}
+
+/// Cache key of every tile of the plan in the scene's current state.
+fn shot_tile_keys(
+    ctx: &CommandContext<'_>,
+    plan: &ShotTilePlan,
+    opts: &TileOptions<'_>,
+) -> Result<(Vec<u64>, crate::blend_digest::SceneDigest), String> {
+    let eng = ctx.engine;
+    let mut cameras: Vec<String> = plan.shots.iter().map(|s| s.camera.clone()).collect();
+    cameras.sort();
+    cameras.dedup();
+    let digest = crate::shots::scene_digest(eng, &ctx.state.shm_dir, &cameras)?;
+    if let Some(why) = &digest.uncacheable {
+        return Err(why.clone());
+    }
+    let device = eng.cycles_get_device().unwrap_or_default();
+    let files = crate::shots::external_files_stamp(eng);
+    let keys = plan
+        .tiles
+        .iter()
+        .map(|tile| {
+            let camera = &plan.shots[tile.shot].camera;
+            let cam = digest.cameras.get(camera).map(|c| (c.isolated, c.local));
+            crate::shots::tile_key(&(
+                digest.global,
+                cam,
+                camera,
+                tile.frame,
+                (opts.engine, opts.mode, opts.samples, opts.simplify),
+                (opts.tile_width, opts.tile_height),
+                (&device, eng.gpu_enabled(), files),
+            ))
+        })
+        .collect();
+    Ok((keys, digest))
+}
+
+/// Digest the scene and look every tile up in the session's tile cache.
+fn prepare_shot_render(
+    ctx: &mut CommandContext<'_>,
+    plan: &ShotTilePlan,
+    opts: &TileOptions<'_>,
+    use_cache: bool,
+) -> ShotRender {
+    let started = Instant::now();
+    let digest = if use_cache {
+        shot_tile_keys(ctx, plan, opts)
+    } else {
+        Err("cache=false".to_string())
+    };
+    let mut sr = ShotRender {
+        keys: vec![None; plan.tiles.len()],
+        cached: vec![None; plan.tiles.len()],
+        missing_frames: Vec::new(),
+        cache_off: None,
+        digest_ms: 0.0,
+        isolated_cameras: Vec::new(),
+    };
+    match digest {
+        Err(why) => sr.cache_off = Some(why),
+        Ok((keys, digest)) => {
+            for (i, key) in keys.into_iter().enumerate() {
+                sr.keys[i] = Some(key);
+                sr.cached[i] = ctx.state.shot_tiles.get(key).map(|t| RgbaImage {
+                    width: t.width,
+                    height: t.height,
+                    data: t.rgba,
+                });
+            }
+            sr.isolated_cameras = digest
+                .cameras
+                .iter()
+                .filter(|(_, c)| c.isolated)
+                .map(|(name, _)| name.clone())
+                .collect();
+        }
+    }
+    sr.digest_ms = round2(ms_since(started));
+    sr.missing_frames = plan
+        .tiles
+        .iter()
+        .zip(&sr.cached)
+        .filter(|(_, c)| c.is_none())
+        .map(|(t, _)| t.frame)
+        .collect();
+    sr
+}
+
+/// Decode the tiles rendered by this call, cache them, and return every tile in grid order.
+fn finish_shot_tiles(
+    cache: &mut crate::shots::TileCache,
+    plan: &ShotTilePlan,
+    sr: &mut ShotRender,
+    tile_dir: &Path,
+) -> Result<Vec<(i32, RgbaImage)>, CommandError> {
+    let mut out = Vec::with_capacity(plan.tiles.len());
+    for (i, tile) in plan.tiles.iter().enumerate() {
+        let image = match sr.cached[i].clone() {
+            Some(image) => image,
+            None => {
+                let path = anim_file(tile_dir, "tile_", tile.frame)?;
+                let bytes = std::fs::read(&path).map_err(|e| {
+                    io_err(
+                        format!("Could not read rendered tile {}: {}", path.display(), e),
+                        "Check the session scratch directory for free space.",
+                    )
+                })?;
+                let image = if bytes.starts_with(&[0x89, b'P', b'N', b'G']) {
+                    ba_imaging::decode_rgba8(&bytes).map(|(width, height, data)| RgbaImage {
+                        width,
+                        height,
+                        data,
+                    })
+                } else {
+                    decode_tga(&bytes)
+                }
+                .map_err(|e| {
+                    CommandError::new(
+                        ErrorCode::BlenderError,
+                        format!(
+                            "Could not decode contact-sheet tile {}: {}",
+                            path.display(),
+                            e
+                        ),
+                    )
+                })?;
+                if let Some(key) = sr.keys[i] {
+                    cache.insert(
+                        key,
+                        crate::shots::CachedTile {
+                            width: image.width,
+                            height: image.height,
+                            rgba: image.data.clone(),
+                        },
+                    );
+                }
+                image
+            }
+        };
+        out.push((tile.frame, image));
+    }
+    Ok(out)
+}
+
+/// After rendering: a render can settle scene data it reads (e.g. fill in default colour
+/// space names), so the scene the next call digests may differ from the one these tiles were
+/// keyed on. File the tiles rendered by this call under the settled state's keys too.
+fn rekey_rendered_tiles(
+    ctx: &mut CommandContext<'_>,
+    plan: &ShotTilePlan,
+    sr: &mut ShotRender,
+    opts: &TileOptions<'_>,
+    images: &[(i32, RgbaImage)],
+) {
+    if sr.cache_off.is_some() || sr.missing_frames.is_empty() {
+        return;
+    }
+    let started = Instant::now();
+    if let Ok((keys, _)) = shot_tile_keys(ctx, plan, opts) {
+        for (i, key) in keys.into_iter().enumerate() {
+            if sr.cached[i].is_none() && sr.keys[i] != Some(key) {
+                let image = &images[i].1;
+                ctx.state.shot_tiles.insert(
+                    key,
+                    crate::shots::CachedTile {
+                        width: image.width,
+                        height: image.height,
+                        rgba: image.data.clone(),
+                    },
+                );
+            }
+        }
+    }
+    sr.digest_ms = round2(sr.digest_ms + ms_since(started));
+}
+
+fn shot_report(plan: &ShotTilePlan, sr: &ShotRender) -> Value {
+    let shots: Vec<Value> = plan
+        .shots
+        .iter()
+        .enumerate()
+        .map(|(index, shot)| {
+            let mut reused = Vec::new();
+            let mut rendered = Vec::new();
+            for (tile, cached) in plan.tiles.iter().zip(&sr.cached) {
+                if tile.shot == index {
+                    if cached.is_some() {
+                        reused.push(tile.frame);
+                    } else {
+                        rendered.push(tile.frame);
+                    }
+                }
+            }
+            let mut v = shot.to_json();
+            v["reused_frames"] = json!(reused);
+            v["rendered_frames"] = json!(rendered);
+            v
+        })
+        .collect();
+    json!(shots)
+}
+
+fn cache_report(sr: &ShotRender, cache: &crate::shots::TileCache) -> Value {
+    let reused = sr.cached.iter().filter(|c| c.is_some()).count();
+    json!({
+        "enabled": sr.cache_off.is_none(),
+        "reason": sr.cache_off,
+        "tiles_reused": reused,
+        "tiles_rendered": sr.cached.len() - reused,
+        "digest_ms": sr.digest_ms,
+        "isolated_cameras": sr.isolated_cameras,
+        "entries": cache.len(),
+        "bytes": cache.bytes(),
+    })
 }
 
 // --------------------------------------------------------------------------- //

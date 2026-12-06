@@ -64,6 +64,8 @@ const FIXTURE_OBJECTS: &[(&str, &str)] = &[
     ("ArmR", "cube"),
     ("Body", "cube"),
     ("Camera", "camera"),
+    ("CamClose", "camera"),
+    ("CamWide", "camera"),
     ("CameraRig", "empty"),
     ("Controls_Column", "empty"),
     ("Controls_Hero", "empty"),
@@ -147,6 +149,10 @@ fn build_fixture(
             .params
             .clone();
         let _ = handlers.dispatch("constraint.add", &params, engine, state, cfg, specs);
+    }
+    if cmd.starts_with("marker.") {
+        let params = json!({"name": "close", "frame": 24, "camera": "Camera"});
+        let _ = handlers.dispatch("marker.add", &params, engine, state, cfg, specs);
     }
     if matches!(cmd, "modifier.apply" | "modifier.remove" | "modifier.set") {
         for params in [

@@ -11,6 +11,7 @@ pub mod geonodes;
 pub mod gpu;
 pub(crate) mod health;
 pub mod jobs;
+pub mod marker;
 pub mod material;
 pub mod mesh;
 pub mod modifier;
@@ -44,6 +45,7 @@ pub fn register_all(reg: &mut HandlerRegistry) {
     camera_light_world::register(reg);
     rig::register(reg);
     anim::register(reg);
+    marker::register(reg);
     render::register(reg);
     bake::register(reg);
     asset::register(reg);

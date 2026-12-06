@@ -1,8 +1,10 @@
 //! In-process Rust command handlers for blender-agent.
 //! Every handler executes on Blender main thread with direct FFI access to BlenderEngine.
 
+pub mod blend_digest;
 pub mod diff;
 pub mod handlers;
+pub mod shots;
 pub mod state;
 
 use ba_protocol::{BaConfig, CommandError, ErrorCode};

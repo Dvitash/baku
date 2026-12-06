@@ -57,6 +57,15 @@ pub fn make_thumbnail_rgb8(path: &Path, max_dim: u32) -> Result<RgbImage, String
     Ok(image::imageops::resize(&img, tw, th, THUMBNAIL_FILTER))
 }
 
+/// Decode an encoded image (PNG, ...) into (width, height, top-down RGBA8).
+pub fn decode_rgba8(bytes: &[u8]) -> Result<(u32, u32, Vec<u8>), String> {
+    let img = image::load_from_memory(bytes)
+        .map_err(|e| format!("failed to decode image: {e}"))?
+        .to_rgba8();
+    let (w, h) = img.dimensions();
+    Ok((w, h, img.into_raw()))
+}
+
 /// Load an image, downscale it so its longest side is at most max_dim, and
 /// return PNG bytes.
 pub fn make_thumbnail_png(path: &Path, max_dim: u32) -> Result<Vec<u8>, String> {

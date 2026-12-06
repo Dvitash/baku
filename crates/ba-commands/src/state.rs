@@ -44,6 +44,8 @@ pub struct SessionState {
     pub snapshot_seq: u64,
     pub oracle_cache: Option<Value>,
     pub health_baseline: Option<HealthBaseline>,
+    /// Per-shot contact-sheet tiles (render.contact_sheet shots=true).
+    pub shot_tiles: crate::shots::TileCache,
 }
 
 impl SessionState {
@@ -70,6 +72,7 @@ impl SessionState {
             snapshot_seq: 0,
             oracle_cache: None,
             health_baseline: None,
+            shot_tiles: Default::default(),
         }
     }
 

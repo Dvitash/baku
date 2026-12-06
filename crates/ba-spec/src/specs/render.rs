@@ -102,6 +102,44 @@ fn still_result_schema(has_preview_mode: bool, thumbnail: bool, extra: Value) ->
     })
 }
 
+/// A shot of marker.shots plus which of its tile frames were reused or rendered.
+fn shot_tile_schema() -> Value {
+    let mut shot = crate::specs::marker::shot_schema();
+    shot["properties"]["reused_frames"] = json!({"type": "array", "items": {"type": "integer"}, "description": "Tile frames taken from the session cache."});
+    shot["properties"]["rendered_frames"] = json!({"type": "array", "items": {"type": "integer"}, "description": "Tile frames rendered by this call."});
+    shot["required"] = json!([
+        "name",
+        "index",
+        "marker_frame",
+        "start",
+        "end",
+        "frames",
+        "camera",
+        "reused_frames",
+        "rendered_frames"
+    ]);
+    shot
+}
+
+fn shot_cache_schema() -> Value {
+    json!({
+        "type": "object",
+        "description": "With shots: what the tile cache did.",
+        "properties": {
+            "enabled": {"type": "boolean", "description": "False when this call neither read nor stored tiles."},
+            "reason": {"type": ["string", "null"], "description": "Why the cache was off (cache=false, a scene with point caches/simulations/bakes/sequencer strips, or a digest error)."},
+            "tiles_reused": {"type": "integer"},
+            "tiles_rendered": {"type": "integer"},
+            "digest_ms": {"type": "number", "description": "Time spent saving and digesting the scene for the cache keys."},
+            "isolated_cameras": {"type": "array", "items": {"type": "string"}, "description": "Shot cameras digested on their own: editing one re-renders only its shots."},
+            "entries": {"type": "integer", "description": "Tiles held by the session cache after this call."},
+            "bytes": {"type": "integer", "description": "Bytes held by the session cache after this call (bounded at 256 MiB)."}
+        },
+        "required": ["enabled", "reason", "tiles_reused", "tiles_rendered", "digest_ms", "isolated_cameras", "entries", "bytes"],
+        "additionalProperties": false
+    })
+}
+
 fn render_warnings_schema() -> Value {
     json!({"type": "array", "items": {"type": "string"}, "description": "Warnings and errors Blender printed during the render (e.g. EEVEE 'Shadow buffer full', 'Too many lights'), plus notes about the request itself (e.g. stats not decoded for a file format, fewer pool workers than requested). No judgement of image content: read stats / frame_stats for that. GPU allocation failures (e.g. 'Could not allocate shadow atlas. Most likely out of GPU memory.') instead fail the call with BLENDER_ERROR, details.gpu_out_of_memory=true, details.gpu_messages and the would-be result in details.result."})
 }
@@ -362,7 +400,7 @@ pub fn specs() -> Vec<CommandSpec> {
             name: "render.contact_sheet".into(),
             category: "render".into(),
             summary: "Render a grid contact sheet of sampled frames with pixel-font frame or custom labels.".into(),
-            description: "Renders a list of frames (or an evenly sampled count across the scene frame range) as tiles, composites them into a cols x rows grid with dark borders, stamps a crisp 5x7 bitmap label on every tile (the frame number F001, F012, ... or a custom label from 'labels' / timeline marker names, drawn on a full-width dark strip and shrunk/clipped to the tile width), optionally adds a 'title' header strip, writes one PNG, and restores the scene render settings and current frame afterwards. Tiles are rendered with as few ba_render_anim calls as possible: each contiguous/stepped frame run builds the render dependency graph once instead of once per tile, and tiling plus labels are composed in pure Rust. preview_mode chooses how tiles render: scene (the default) uses the scene's own engine, samples, Simplify, colour management and compositor (when the scene enables compositing), exactly as render.frame renders the same frame at tile_width x tile_height, so Cycles scenes and looks built in shaders or the compositor show as they will render; workbench, eevee_fast and eevee_full are the fast preview strategies of render.preview. Use this instead of many render.preview calls when you need to see motion. For variant comparison grids put one variant per frame (camera switched by camera-bound timeline markers, properties keyed CONSTANT): every tile renders from the camera its frame's marker selects, and labels_from_markers names the tiles after those markers.".into(),
+            description: "Renders a list of frames (or an evenly sampled count across the scene frame range) as tiles, composites them into a cols x rows grid with dark borders, stamps a crisp 5x7 bitmap label on every tile (the frame number F001, F012, ... or a custom label from 'labels' / timeline marker names, drawn on a full-width dark strip and shrunk/clipped to the tile width), optionally adds a 'title' header strip, writes one PNG, and restores the scene render settings and current frame afterwards. Tiles are rendered with as few ba_render_anim calls as possible: each contiguous/stepped frame run builds the render dependency graph once instead of once per tile, and tiling plus labels are composed in pure Rust. preview_mode chooses how tiles render: scene (the default) uses the scene's own engine, samples, Simplify, colour management and compositor (when the scene enables compositing), exactly as render.frame renders the same frame at tile_width x tile_height, so Cycles scenes and looks built in shaders or the compositor show as they will render; workbench, eevee_fast and eevee_full are the fast preview strategies of render.preview. Use this instead of many render.preview calls when you need to see motion. For variant comparison grids put one variant per frame (camera switched by camera-bound timeline markers, properties keyed CONSTANT): every tile renders from the camera its frame's marker selects, and labels_from_markers names the tiles after those markers. shots=true makes one tile per shot instead (the shots of marker.shots: the middle frame, or per_shot frames at the centres of equal parts of the shot), labelled \"shot / camera\", rendered in eevee_fast unless preview_mode says otherwise, and cached per session: a later call re-renders only tiles whose inputs changed and reports which were reused. A tile's cache key is a digest of everything the saved scene holds (all datablocks byte for byte, so animation, drivers, materials, node values, world, render and colour settings, modifiers and packed data all count; the active camera, the markers and the current frame are left out because the key carries the tile's camera and frame), the size and modification time of external files (images, libraries, volumes, cache files, fonts, movie clips), the tile's camera and frame, and the render options (engine/preview_mode, samples, simplify, tile size, Cycles device). A shot camera that nothing else references (no children, constraint, driver, modifier or node pointing at it, not inside an instanced collection) is digested on its own together with camera data and actions only it uses, so editing it re-renders only its shots. Scenes with physics or particle point caches, geometry-node simulation or bake nodes or bakes, or sequencer strips are never cached (their frames depend on history or files the digest cannot see), nor are tiles when cache=false. Not covered: Python state outside the scene (frame-change handlers, add-on globals, scripted drivers reading external data). The cache holds up to 256 MiB of tiles per daemon, least recently used first out, and ends with the daemon.".into(),
             when_to_use: "Use to review animation timing, multiple angles, or a labelled grid of per-frame variants in one image. Use render.preview for a single still, render.frame for final stills, and render.sequence when you need every frame on disk or a video.".into(),
             side_effects: "Temporarily overrides resolution (and, in the preview modes, samples, engine and simplify), renders a contiguous stepped range through ba_render_anim (writing temporary per-frame tiles), and restores settings and the current frame. Writes the final contact-sheet PNG plus temporary tile files. Does not change persistent scene settings.".into(),
             cost_hint: "6 tiles at 320x180: ~2.2 s eevee_full, ~1.6 s eevee_fast, ~0.2 s workbench on one 122-object example scene (RTX 5090); tiling itself <25 ms".into(),
@@ -382,9 +420,12 @@ pub fn specs() -> Vec<CommandSpec> {
                         "maximum": 256,
                         "description": "Number of evenly sampled frames across frame_start..frame_end."
                     },
-                    "frame_start": {"type": "integer", "description": "Sampling range start (defaults to scene.frame_start)."},
-                    "frame_end": {"type": "integer", "description": "Sampling range end (defaults to scene.frame_end)."},
-                    "cols": {"type": "integer", "minimum": 1, "maximum": 32, "description": "Grid columns; defaults to ceil(sqrt(frame_count))."},
+                    "frame_start": {"type": "integer", "description": "Sampling range start, or the range shots are resolved over (defaults to scene.frame_start)."},
+                    "frame_end": {"type": "integer", "description": "Sampling range end, or the range shots are resolved over (defaults to scene.frame_end)."},
+                    "shots": {"type": "boolean", "default": false, "description": "One tile per shot of marker.shots (or per_shot tiles), labelled \"shot / camera\", reusing cached tiles whose inputs did not change. Not combinable with frames, count or labels_from_markers."},
+                    "per_shot": {"type": "integer", "minimum": 1, "maximum": 64, "default": 1, "description": "With shots: frames per shot, at the centres of equal parts of the shot (1 = the middle frame); one row per shot when > 1."},
+                    "cache": {"type": "boolean", "default": true, "description": "With shots: reuse and store tiles in the session's tile cache. false renders every tile and stores none."},
+                    "cols": {"type": "integer", "minimum": 1, "maximum": 32, "description": "Grid columns; defaults to ceil(sqrt(frame_count)), or per_shot with shots and per_shot > 1."},
                     "tile_width": {"type": "integer", "minimum": 16, "maximum": 2048, "default": 320, "description": "Per-frame tile width in pixels."},
                     "tile_height": {"type": "integer", "minimum": 16, "maximum": 2048, "default": 180, "description": "Per-frame tile height in pixels."},
                     "samples": {"type": "integer", "minimum": 1, "maximum": 256, "description": "Render samples per tile; ignored by workbench. Default: the scene's own samples in preview_mode scene, 4 in the preview modes."},
@@ -392,7 +433,7 @@ pub fn specs() -> Vec<CommandSpec> {
                         "type": "string",
                         "enum": ["scene", "workbench", "eevee_fast", "eevee_full"],
                         "default": "scene",
-                        "description": "scene = the scene's engine and render settings, compositor included (matches render.frame of the frame at the tile size). workbench / eevee_fast / eevee_full = the fast preview strategies described in render.preview."
+                        "description": "scene = the scene's engine and render settings, compositor included (matches render.frame of the frame at the tile size). workbench / eevee_fast / eevee_full = the fast preview strategies described in render.preview. Defaults to eevee_fast when shots is true."
                     },
                     "border": {"type": "integer", "minimum": 0, "maximum": 32, "default": 2, "description": "Dark gutter/border thickness in pixels."},
                     "label_scale": {"type": "integer", "minimum": 0, "maximum": 16, "description": "Pixel-font scale; 0 auto-sizes from tile dimensions. Custom labels shrink (down to half) and then clip with '..' to fit the tile width."},
@@ -439,13 +480,13 @@ pub fn specs() -> Vec<CommandSpec> {
                     "tile_height": {"type": "integer", "description": "Tile height in pixels."},
                     "label_scale": {"type": "integer", "description": "Pixel-font scale used (auto-sized when label_scale was 0)."},
                     "render_mode": {"type": "string", "enum": ["anim", "anim_per_frame"], "description": "Shape of the frame list: anim when it fits one stepped range (gcd of the gaps, at most 4x the requested frames), anim_per_frame otherwise. Either way the tiles are rendered by one call over exactly the requested frames."},
-                    "anim_frames_rendered": {"type": "integer", "description": "Frames Blender reported rendering for the tiles (excluding the warm-up frame)."},
+                    "anim_frames_rendered": {"type": "integer", "description": "Frames Blender reported rendering for the tiles (excluding the warm-up frame); with shots only the tiles not taken from the cache."},
                     "planned_frames": {"type": "integer", "description": "Frames in that stepped range (anim) or in the requested list (anim_per_frame)."},
                     "requested_frames": {"type": "number", "description": "Number of frames requested."},
                     "compose_ms": {"type": "number", "description": "Time spent tiling, labelling and encoding the sheet in milliseconds."},
                     "stats": stats_schema(),
                     "frame_ms": {"type": "number", "description": "Average per-frame render time in milliseconds."},
-                    "frame_times_ms": {"type": "array", "items": {"type": "number"}, "description": "Per-frame wall times in milliseconds, in grid order, from each tile's file write (the first also holds render setup and shader compilation; see first_frame_ms / warmup_ms). Falls back to the average when Blender reports a different frame count."},
+                    "frame_times_ms": {"type": "array", "items": {"type": "number"}, "description": "Per-frame wall times in milliseconds, in grid order, from each tile's file write (the first also holds render setup and shader compilation; see first_frame_ms / warmup_ms). Falls back to the average when Blender reports a different frame count. With shots: only the tiles rendered by this call."},
                     "first_frame_ms": {"type": ["number", "null"], "description": "Wall time of the first tile, measured from the render call start to its file write: includes render setup (depsgraph sync) and any shader compilation."},
                     "steady_frame_ms": {"type": ["number", "null"], "description": "Mean wall time of the tiles after the first; null with a single tile."},
                     "warmup_ms": {"type": ["number", "null"], "description": "first_frame_ms - steady_frame_ms (>= 0): the one-off warm-up the first tile paid, mostly shader compilation on a cold daemon. An estimate, not a direct compile-time measurement."},
@@ -456,6 +497,12 @@ pub fn specs() -> Vec<CommandSpec> {
                     "thumbnail_base64": {"type": ["string", "null"], "description": "Base64 PNG thumbnail when inline_thumbnail=true, else null."},
                     "thumbnail_width": {"type": ["integer", "null"]},
                     "thumbnail_height": {"type": ["integer", "null"]},
+                    "shots": {
+                        "type": "array",
+                        "description": "With shots: each shot (as marker.shots reports it) with the frames of its tiles taken from the cache and rendered by this call.",
+                        "items": shot_tile_schema()
+                    },
+                    "cache": shot_cache_schema(),
                     "warnings": render_warnings_schema()
                 },
                 "required": ["path", "width", "height", "cols", "rows", "frames", "preview_mode", "frame_ms", "total_ms", "bytes"],
@@ -475,6 +522,10 @@ pub fn specs() -> Vec<CommandSpec> {
                 CommandExample {
                     params: json!({"count": 9, "frame_start": 1, "frame_end": 48, "cols": 3}),
                     note: "Nine frames sampled evenly across the scene range, rendered with the scene's own engine and settings".into()
+                },
+                CommandExample {
+                    params: json!({"shots": true, "tile_width": 320, "tile_height": 180}),
+                    note: "One eevee_fast tile per camera-marker shot; repeat calls re-render only the shots that changed".into()
                 },
                 CommandExample {
                     params: json!({

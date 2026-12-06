@@ -9,6 +9,7 @@ pub mod constraint;
 pub mod escape;
 pub mod geonodes;
 pub mod jobs;
+pub mod marker;
 pub mod material;
 pub mod mesh;
 pub mod modifier;
@@ -47,6 +48,7 @@ pub fn find_spec(name: &str) -> Option<CommandSpec> {
         "camera" | "light" | "world" => camera_light_world::specs(),
         "rig" => rig::specs(),
         "anim" => anim::specs(),
+        "marker" => marker::specs(),
         "render" => render::specs(),
         "bake" => bake::specs(),
         "compositor" => compositor::specs(),
@@ -82,6 +84,7 @@ pub fn all_specs() -> Vec<CommandSpec> {
     out.extend(camera_light_world::specs());
     out.extend(rig::specs());
     out.extend(anim::specs());
+    out.extend(marker::specs());
     out.extend(render::specs());
     out.extend(bake::specs());
     out.extend(compositor::specs());

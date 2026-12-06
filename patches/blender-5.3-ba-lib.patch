@@ -3849,10 +3849,10 @@ index 00000000..1b646d90
 +#endif /* BA_SHIM_H */
 diff --git a/source/creator/ba_shim_anim.cc b/source/creator/ba_shim_anim.cc
 new file mode 100644
-index 00000000..7e2d7071
+index 00000000..c824c820
 --- /dev/null
 +++ b/source/creator/ba_shim_anim.cc
-@@ -0,0 +1,883 @@
+@@ -0,0 +1,923 @@
 +/* SPDX-FileCopyrightText: 2026 blender-agent contributors
 + * SPDX-License-Identifier: GPL-3.0-or-later
 + *
@@ -3876,6 +3876,7 @@ index 00000000..7e2d7071
 +#include "BLI_math_rotation.hh"
 +#include "BLI_math_vector_c.hh"
 +#include "BLI_string.hh"
++#include "BLI_string_utf8.hh"
 +
 +#include "DNA_action_types.h"
 +#include "DNA_anim_types.h"
@@ -3887,6 +3888,7 @@ index 00000000..7e2d7071
 +#include "ANIM_fcurve.hh"
 +
 +#include "BKE_anim_data.hh"
++#include "BKE_animsys.hh"
 +#include "BKE_collection.hh"
 +#include "BKE_fcurve.hh"
 +#include "BKE_fcurve_driver.h"
@@ -4727,6 +4729,44 @@ index 00000000..7e2d7071
 +      BKE_scene_graph_update_for_newframe(dg);
 +    }
 +    out->append_int("restored_frame", scene->r.cfra);
++    *out_json = dup_cstr(serialize_json_val(*out));
++    return BA_OK;
++  }
++
++  if (std::strcmp(op, "marker_add") == 0) {
++    /* Same as scene.timeline_markers.new(name, frame); returns the new marker's index. */
++    TimeMarker *marker = MEM_new<TimeMarker>("TimeMarker");
++    marker->flag = SELECT;
++    marker->frame = int(d->lookup_int("frame").value_or(scene->r.cfra));
++    STRNCPY_UTF8(marker->name, std::string(d->lookup_str("name").value_or("")).c_str());
++    BLI_addtail(&scene->markers, marker);
++    ba_mark_scene_mutated(false);
++    auto out = std::make_shared<DictionaryValue>();
++    out->append_int("index", BLI_listbase_count(&scene->markers) - 1);
++    *out_json = dup_cstr(serialize_json_val(*out));
++    return BA_OK;
++  }
++
++  if (std::strcmp(op, "marker_remove") == 0) {
++    /* Same as scene.timeline_markers.remove(marker), by index. */
++    const int64_t index = d->lookup_int("index").value_or(-1);
++    TimeMarker *marker = nullptr;
++    int64_t i = 0;
++    for (TimeMarker &m : scene->markers) {
++      if (i++ == index) {
++        marker = &m;
++        break;
++      }
++    }
++    if (!marker) {
++      set_error("No timeline marker at index " + std::to_string(index));
++      return BA_ERR_NOT_FOUND;
++    }
++    BLI_remlink(&scene->markers, marker);
++    BKE_free_time_marker(*marker, true);
++    ba_mark_scene_mutated(false);
++    auto out = std::make_shared<DictionaryValue>();
++    out->append_bool("removed", true);
 +    *out_json = dup_cstr(serialize_json_val(*out));
 +    return BA_OK;
 +  }
