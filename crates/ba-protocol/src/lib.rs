@@ -9,6 +9,8 @@ pub mod framing;
 pub mod messages;
 pub mod shm;
 
+mod wire;
+
 pub use config::{
     BaConfig, ConfigError, DEFAULT_GL_SHADER_CACHE_SIZE, ENV_CONFIG_PATH, ENV_OVERRIDES,
 };

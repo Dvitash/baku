@@ -34,9 +34,14 @@ When the daemon is launched with `BLENDER_AGENT_TOKEN` (or `--token-file`), ever
 | Field | Type | Required | Description |
 |---|---|---:|---|
 | `id` | string \| null | Optional | Caller-assigned correlation ID echoed in the response. |
-| `cmd` | string | **Yes** | Dot-namespaced command name from `SPEC_REGISTRY`. |
+| `cmd` | string | **Yes** | Dot-namespaced command name from `SPEC_REGISTRY`; an unknown or empty name is answered with `UNKNOWN_COMMAND`. |
 | `params` | object | Optional | Command arguments validated against `CommandSpec.params_schema` (defaults to `{}`). |
 | `token` | string | Conditional | Required whenever the daemon was started with an auth token. |
+
+A request body **must** be a JSON object. Arrays (including serde's positional
+struct form, e.g. `[null, ""]`), strings, numbers, booleans and `null` are
+malformed: the daemon answers that frame with `PARSE_ERROR` (no `id`), closes
+the connection and keeps serving other clients.
 
 ---
 

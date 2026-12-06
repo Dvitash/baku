@@ -101,6 +101,88 @@ fn framing_roundtrip_eof_and_limits() {
     assert!(err.to_string().contains("invalid JSON frame"));
 }
 
+/// Every envelope is a JSON object. serde's derived `Deserialize` also accepts
+/// a struct from a JSON array (the sequence form), so a body like `[null, ""]`
+/// used to decode as `Request { id: None, cmd: "", .. }`.
+#[test]
+fn envelopes_must_be_json_objects() {
+    use std::io::Cursor;
+
+    fn frame(body: &[u8]) -> Vec<u8> {
+        let mut out = (body.len() as u32).to_be_bytes().to_vec();
+        out.extend_from_slice(body);
+        out
+    }
+
+    fn request_err(body: &[u8]) -> std::io::Error {
+        read_frame::<_, Request>(&mut Cursor::new(frame(body))).expect_err(&format!(
+            "request body {:?} must not decode",
+            String::from_utf8_lossy(body)
+        ))
+    }
+
+    // The regression: an array with the struct's fields in order.
+    let err = request_err(b"[null,\"\"]");
+    assert_eq!(err.kind(), std::io::ErrorKind::InvalidData);
+    let err = request_err(b"[\"r1\",\"session.ping\",{},null]");
+    assert_eq!(err.kind(), std::io::ErrorKind::InvalidData);
+
+    // Other JSON shapes are not requests either.
+    for body in [&b"\"session.ping\""[..], b"42", b"true", b"null", b"[]"] {
+        let err = request_err(body);
+        assert_eq!(err.kind(), std::io::ErrorKind::InvalidData, "{err}");
+    }
+
+    // A JSON object still decodes, defaults included.
+    let mut bytes = frame(br#"{"cmd":"session.ping"}"#);
+    let got: Request = read_frame(&mut Cursor::new(&mut bytes))
+        .unwrap()
+        .expect("one frame");
+    assert_eq!(got.id, None);
+    assert_eq!(got.cmd, "session.ping");
+    assert_eq!(got.params, Value::Null);
+    assert_eq!(got.token, None);
+
+    let mut bytes =
+        frame(br#"{"id":"r1","cmd":"object.create","params":{"name":"Cube"},"token":"t"}"#);
+    let got: Request = read_frame(&mut Cursor::new(&mut bytes))
+        .unwrap()
+        .expect("one frame");
+    assert_eq!(got.id.as_deref(), Some("r1"));
+    assert_eq!(got.params["name"], "Cube");
+    assert_eq!(got.token.as_deref(), Some("t"));
+
+    // Response, ProgressEvent and ErrorBody have the same shape rule.
+    let err = read_frame::<_, Response>(&mut Cursor::new(frame(b"[null,true,1.0]")))
+        .expect_err("an array must not decode as a Response");
+    assert_eq!(err.kind(), std::io::ErrorKind::InvalidData);
+    let mut bytes = frame(br#"{"ok":true,"ms":1.0,"result":{}}"#);
+    let got: Response = read_frame(&mut Cursor::new(&mut bytes))
+        .unwrap()
+        .expect("one frame");
+    assert!(got.is_ok());
+
+    let err =
+        read_frame::<_, ProgressEvent>(&mut Cursor::new(frame(br#"["job",1,1,2,0.5,"render"]"#)))
+            .expect_err("an array must not decode as a ProgressEvent");
+    assert_eq!(err.kind(), std::io::ErrorKind::InvalidData);
+    let mut bytes = frame(
+        br#"{"job_id":"job","frame":1,"frames_done":1,"total_frames":2,"progress":0.5,"stage":"render"}"#,
+    );
+    let got: ProgressEvent = read_frame(&mut Cursor::new(&mut bytes))
+        .unwrap()
+        .expect("one frame");
+    assert_eq!(got.job_id, "job");
+
+    let err = serde_json::from_slice::<ErrorBody>(br#"["PARSE_ERROR","boom"]"#)
+        .expect_err("an array must not decode as an ErrorBody");
+    assert!(err.is_data(), "{err}");
+    let got: ErrorBody =
+        serde_json::from_slice(br#"{"code":"PARSE_ERROR","message":"boom"}"#).unwrap();
+    assert_eq!(got.code, ErrorCode::ParseError);
+    assert_eq!(got.message, "boom");
+}
+
 #[test]
 fn framing_socketpair_latency_under_50us() {
     let (mut a, mut b) = UnixStream::pair().unwrap();

@@ -1,20 +1,48 @@
 //! Request, response and progress envelopes used by the v2 wire protocol.
 
 use crate::error::ErrorBody;
-use serde::{Deserialize, Serialize};
+use crate::wire::deserialize_object;
+use serde::{Deserialize, Deserializer, Serialize};
 use serde_json::Value;
 
 pub const PROTOCOL_VERSION: &str = "2.0";
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize)]
 pub struct Request {
-    #[serde(default)]
     pub id: Option<String>,
     pub cmd: String,
-    #[serde(default)]
     pub params: Value,
-    #[serde(default)]
     pub token: Option<String>,
+}
+
+/// Mirror of `Request` used to derive field parsing; `Deserialize` below only
+/// accepts a JSON object, not serde's struct-from-array form.
+#[derive(Deserialize)]
+struct RequestRepr {
+    #[serde(default)]
+    id: Option<String>,
+    cmd: String,
+    #[serde(default)]
+    params: Value,
+    #[serde(default)]
+    token: Option<String>,
+}
+
+impl From<RequestRepr> for Request {
+    fn from(repr: RequestRepr) -> Self {
+        Self {
+            id: repr.id,
+            cmd: repr.cmd,
+            params: repr.params,
+            token: repr.token,
+        }
+    }
+}
+
+impl<'de> Deserialize<'de> for Request {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        deserialize_object::<D, Self, RequestRepr>(deserializer, "request")
+    }
 }
 
 impl Request {
@@ -38,7 +66,7 @@ impl Request {
     }
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize)]
 pub struct Response {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub id: Option<String>,
@@ -48,6 +76,37 @@ pub struct Response {
     pub result: Option<Value>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub error: Option<ErrorBody>,
+}
+
+/// Mirror of `Response` for field parsing; see `RequestRepr`.
+#[derive(Deserialize)]
+struct ResponseRepr {
+    #[serde(default)]
+    id: Option<String>,
+    ok: bool,
+    ms: f64,
+    #[serde(default)]
+    result: Option<Value>,
+    #[serde(default)]
+    error: Option<ErrorBody>,
+}
+
+impl From<ResponseRepr> for Response {
+    fn from(repr: ResponseRepr) -> Self {
+        Self {
+            id: repr.id,
+            ok: repr.ok,
+            ms: repr.ms,
+            result: repr.result,
+            error: repr.error,
+        }
+    }
+}
+
+impl<'de> Deserialize<'de> for Response {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        deserialize_object::<D, Self, ResponseRepr>(deserializer, "response")
+    }
 }
 
 impl Response {
@@ -144,7 +203,7 @@ impl std::fmt::Display for JobStatus {
 ///
 /// progress is a 0.0..=1.0 fraction; frames_done/total_frames are authoritative
 /// counters and frame is the Blender frame currently being rendered.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize)]
 pub struct ProgressEvent {
     pub job_id: String,
     pub frame: i32,
@@ -152,6 +211,36 @@ pub struct ProgressEvent {
     pub total_frames: i32,
     pub progress: f32,
     pub stage: String,
+}
+
+/// Mirror of `ProgressEvent` for field parsing; see `RequestRepr`.
+#[derive(Deserialize)]
+struct ProgressEventRepr {
+    job_id: String,
+    frame: i32,
+    frames_done: i32,
+    total_frames: i32,
+    progress: f32,
+    stage: String,
+}
+
+impl From<ProgressEventRepr> for ProgressEvent {
+    fn from(repr: ProgressEventRepr) -> Self {
+        Self {
+            job_id: repr.job_id,
+            frame: repr.frame,
+            frames_done: repr.frames_done,
+            total_frames: repr.total_frames,
+            progress: repr.progress,
+            stage: repr.stage,
+        }
+    }
+}
+
+impl<'de> Deserialize<'de> for ProgressEvent {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        deserialize_object::<D, Self, ProgressEventRepr>(deserializer, "progress event")
+    }
 }
 
 impl ProgressEvent {

@@ -4,7 +4,8 @@
 //! (unless the caller supplied a more specific one) a default fix hint telling
 //! the agent what to try next.
 
-use serde::{Deserialize, Serialize};
+use crate::wire::deserialize_object;
+use serde::{Deserialize, Deserializer, Serialize};
 use serde_json::Value;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -93,7 +94,7 @@ impl std::fmt::Display for ErrorCode {
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize)]
 pub struct ErrorBody {
     pub code: ErrorCode,
     pub message: String,
@@ -101,6 +102,35 @@ pub struct ErrorBody {
     pub fix_hint: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub details: Option<Value>,
+}
+
+/// Mirror of `ErrorBody` for field parsing; `Deserialize` only accepts a JSON
+/// object, not serde's struct-from-array form.
+#[derive(Deserialize)]
+struct ErrorBodyRepr {
+    code: ErrorCode,
+    message: String,
+    #[serde(default)]
+    fix_hint: Option<String>,
+    #[serde(default)]
+    details: Option<Value>,
+}
+
+impl From<ErrorBodyRepr> for ErrorBody {
+    fn from(repr: ErrorBodyRepr) -> Self {
+        Self {
+            code: repr.code,
+            message: repr.message,
+            fix_hint: repr.fix_hint,
+            details: repr.details,
+        }
+    }
+}
+
+impl<'de> Deserialize<'de> for ErrorBody {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        deserialize_object::<D, Self, ErrorBodyRepr>(deserializer, "error body")
+    }
 }
 
 impl ErrorBody {

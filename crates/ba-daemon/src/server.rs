@@ -156,6 +156,23 @@ fn connection_loop(
         let req: Request = match read_frame(&mut reader) {
             Ok(Some(req)) => req,
             Ok(None) => break,
+            // A frame that is not a valid request envelope (malformed JSON,
+            // non-object body, bad length prefix) gets PARSE_ERROR so the
+            // caller sees why instead of a silent close. The stream may no
+            // longer be frame-aligned, so this connection ends afterwards; the
+            // daemon keeps serving other clients.
+            Err(error)
+                if matches!(
+                    error.kind(),
+                    io::ErrorKind::InvalidData | io::ErrorKind::UnexpectedEof
+                ) =>
+            {
+                let error =
+                    CommandError::new(ErrorCode::ParseError, format!("Invalid request: {error}"));
+                let resp = Response::err(None, error.to_body(), 0.0);
+                let _ = write_frame(&mut writer, &resp);
+                break;
+            }
             Err(_) => break,
         };
         shared.touch();
