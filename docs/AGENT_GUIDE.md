@@ -158,9 +158,13 @@ question:
   at the tile size (Cycles, shader and compositor looks included); pass
   `preview_mode` `workbench` / `eevee_fast` / `eevee_full` for a fast preview sheet.
 - The Cycles compute backend (CPU, OPTIX, CUDA, ...) is a Blender preference, not saved
-  in the .blend. `render.configure {"cycles_device": "AUTO"}` (or a switch to CYCLES,
-  which applies the config default) sets it; a .blend that opens already on Cycles
-  renders on the CPU until you do.
+  in the .blend. `render.configure {"cycles_device": ...}` sets it. In a GPU session the
+  first Cycles render with no backend chosen yet applies the config default
+  (`cycles_device`, AUTO), also for a .blend that opens already on Cycles; GPU denoising
+  uses the same device, in pool workers too.
+- Renders use the scene's own Simplify settings, as stock `blender -b` does. Only the
+  preview modes override them per call (`eevee_fast`/`workbench`: subdivision 0,
+  `eevee_full`: Simplify off).
 - `render.sequence` renders a frame range in chunks (one `RE_RenderAnim` per chunk) and
   can encode MP4. With `workers: N` (default: the pool size) it splits the frames across
   the session's warm workers (section 6). Use it only after the look and timing are

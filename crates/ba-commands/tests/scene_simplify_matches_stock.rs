@@ -1,0 +1,123 @@
+//! Renders use the scene's own Simplify settings, like stock `blender -b`: a Cycles CPU scene
+//! with Simplify on (max subdivision 0 over a SUBSURF at render level 2) renders bit for bit
+//! as stock renders the same .blend, and differs from the same scene with Simplify off.
+//! GPU-free; needs stock Blender (BA_STOCK_BLENDER, default ~/opt/blender/blender).
+
+use ba_commands::{HandlerRegistry, SessionState};
+use ba_protocol::BaConfig;
+use ba_spec::SpecRegistry;
+use blender_sys::BlenderEngine;
+use serde_json::{Value, json};
+use std::path::{Path, PathBuf};
+use std::process::Command;
+
+const SCENE: &str = r#"
+import bpy
+sc = bpy.context.scene
+for o in list(bpy.data.objects):
+    bpy.data.objects.remove(o, do_unlink=True)
+bpy.ops.mesh.primitive_cube_add(size=2)
+cube = bpy.context.active_object
+cube.modifiers.new("S", "SUBSURF").render_levels = 2
+cam = bpy.data.objects.new("Cam", bpy.data.cameras.new("Cam"))
+sc.collection.objects.link(cam)
+cam.location = (4, -4, 3)
+cam.rotation_euler = (1.1, 0, 0.785)
+sc.camera = cam
+light = bpy.data.objects.new("Key", bpy.data.lights.new("Key", "SUN"))
+sc.collection.objects.link(light)
+light.rotation_euler = (0.6, 0.2, 0.4)
+sc.render.engine = "CYCLES"
+sc.cycles.device = "CPU"
+sc.cycles.samples = 2
+sc.cycles.seed = 0
+sc.cycles.use_denoising = False
+sc.render.resolution_x, sc.render.resolution_y = 64, 36
+sc.render.resolution_percentage = 100
+sc.render.dither_intensity = 0.0
+sc.view_settings.view_transform = "Standard"
+sc.render.image_settings.file_format = "PNG"
+sc.render.image_settings.color_mode = "RGB"
+sc.render.use_simplify = True
+sc.render.simplify_subdivision_render = 0
+"#;
+
+fn rgb(path: &Path) -> Vec<u8> {
+    image::open(path)
+        .unwrap_or_else(|e| panic!("open {}: {e}", path.display()))
+        .to_rgb8()
+        .into_raw()
+}
+
+/// Render frame 1 of `blend` with stock Blender to `<prefix>1.png`.
+fn stock_render(stock: &Path, blend: &Path, prefix: &Path) {
+    let status = Command::new(stock)
+        .args(["-b", "--factory-startup"])
+        .arg(blend)
+        .arg("-o")
+        .arg(format!("{}#", prefix.display()))
+        .args(["-F", "PNG", "-x", "1", "-f", "1"])
+        .output()
+        .expect("run stock Blender");
+    assert!(status.status.success(), "stock render failed: {status:?}");
+}
+
+#[test]
+fn scene_simplify_renders_like_stock_blender() {
+    let stock = std::env::var_os("BA_STOCK_BLENDER")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| {
+            PathBuf::from(std::env::var("HOME").unwrap_or_default()).join("opt/blender/blender")
+        });
+    assert!(
+        stock.is_file(),
+        "stock Blender not found at {}",
+        stock.display()
+    );
+    let eng = BlenderEngine::init_default(false).expect("ba_init failed");
+    let handlers = HandlerRegistry::new();
+    let specs = SpecRegistry::load_all();
+    let mut state = SessionState::new("teartest-fix-scene-simplify");
+    let mut cfg = BaConfig {
+        gpu: false,
+        cycles_device: "CPU".into(),
+        ..BaConfig::default()
+    };
+    let mut ok = |cmd: &str, params: Value| -> Value {
+        handlers
+            .dispatch(cmd, &params, &eng, &mut state, &mut cfg, &specs)
+            .unwrap_or_else(|e| panic!("{cmd} failed: {e:?}"))
+    };
+    let dir = std::env::temp_dir().join(format!("ba_scene_simplify_{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+
+    ok("session.reset", json!({}));
+    let setup = eng.python_exec(SCENE).expect("scene setup");
+    assert!(!setup.contains("Traceback"), "scene setup failed: {setup}");
+    let mut render = |simplify: bool, name: &str| -> (Vec<u8>, Vec<u8>) {
+        ok(
+            "rna.set",
+            json!({"path": "scene.render.use_simplify", "value": simplify}),
+        );
+        let blend = dir.join(format!("{name}.blend"));
+        ok("session.save", json!({"path": blend}));
+        let ours = dir.join(format!("{name}_ba.png"));
+        ok("render.frame", json!({"frame": 1, "out": ours}));
+        stock_render(&stock, &blend, &dir.join(format!("{name}_stock_")));
+        (rgb(&ours), rgb(&dir.join(format!("{name}_stock_1.png"))))
+    };
+    let (ba_on, stock_on) = render(true, "simplify_on");
+    let (ba_off, stock_off) = render(false, "simplify_off");
+    assert!(
+        ba_on == stock_on,
+        "Simplify on: ba differs from stock Blender"
+    );
+    assert!(
+        ba_off == stock_off,
+        "Simplify off: ba differs from stock Blender"
+    );
+    // The scene's Simplify really changes the render (it used to be cleared for every render).
+    assert!(ba_on != ba_off, "Simplify on and off render the same");
+    let _ = std::fs::remove_dir_all(&dir);
+}

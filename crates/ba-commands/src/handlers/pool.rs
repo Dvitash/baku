@@ -97,7 +97,11 @@ impl PrewarmParams {
         let (mode, engine, simplify_subdiv) = match mode_raw.as_str() {
             "workbench" => ("workbench".to_string(), "BLENDER_WORKBENCH", 0),
             "eevee_fast" | "fast" => ("eevee_fast".to_string(), "BLENDER_EEVEE", 0),
-            "eevee_full" | "full" => ("eevee_full".to_string(), "BLENDER_EEVEE", -1),
+            "eevee_full" | "full" => (
+                "eevee_full".to_string(),
+                "BLENDER_EEVEE",
+                super::render::SIMPLIFY_OFF,
+            ),
             other => {
                 return Err(CommandError::new(
                     ErrorCode::ValidationError,
@@ -1351,7 +1355,7 @@ mod tests {
         let full =
             PrewarmParams::from_params(&json!({"preview_mode": "eevee_full", "frame_count": 4}))
                 .unwrap();
-        assert_eq!(full.simplify_subdiv, -1);
+        assert_eq!(full.simplify_subdiv, super::super::render::SIMPLIFY_OFF);
         assert_eq!(full.frames, 4);
     }
 

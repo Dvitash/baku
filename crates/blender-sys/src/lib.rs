@@ -178,6 +178,7 @@ unsafe extern "C" {
     pub fn ba_render_cancel();
 
     pub fn ba_cycles_set_device(device_type: *const c_char, out_json: *mut *mut c_char) -> c_int;
+    pub fn ba_cycles_get_device(out_json: *mut *mut c_char) -> c_int;
     pub fn ba_op_poll(op_idname: *const c_char, out_can_run: *mut i32) -> c_int;
     pub fn ba_python_exec(code: *const c_char, out_json: *mut *mut c_char) -> c_int;
     pub fn ba_python_run_file(filepath: *const c_char, out_json: *mut *mut c_char) -> c_int;
@@ -654,6 +655,15 @@ impl BlenderEngine {
         let c_dev = cstr(device_type)?;
         let mut out: *mut c_char = std::ptr::null_mut();
         check(unsafe { ba_cycles_set_device(c_dev.as_ptr(), &mut out) })?;
+        Ok(unsafe { take_owned_string(out) })
+    }
+
+    /// The Cycles device chosen in this process as JSON: `override` (set by
+    /// [`Self::cycles_set_device`], "" when none) and the add-on preference
+    /// `compute_device_type` ("NONE" = CPU).
+    pub fn cycles_get_device(&self) -> Result<String> {
+        let mut out: *mut c_char = std::ptr::null_mut();
+        check(unsafe { ba_cycles_get_device(&mut out) })?;
         Ok(unsafe { take_owned_string(out) })
     }
 

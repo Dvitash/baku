@@ -83,6 +83,9 @@ const ALLOWED_FORMATS: &[&str] = &[
 ];
 const ALLOWED_COLOR_MODES: &[&str] = &["BW", "RGB", "RGBA"];
 const PREVIEW_MODES: &[&str] = &["workbench", "eevee_fast", "eevee_full"];
+/// Render-call simplify_subdiv that turns Simplify off for the call (eevee_full); -1 keeps the
+/// scene's own Simplify settings and >= 0 turns it on at that subdivision level.
+pub(crate) const SIMPLIFY_OFF: i32 = -2;
 
 static TEMP_SEQ: AtomicU64 = AtomicU64::new(0);
 
@@ -321,6 +324,48 @@ pub(crate) fn activate_cycles_device(
         }
     }
     Err(last_err.expect("at least one Cycles device candidate"))
+}
+
+/// Before a Cycles render in a GPU process: when no compute device has been chosen yet (no
+/// device set by render.configure / config.set, and the Cycles preference still NONE), apply
+/// the configured default (config cycles_device, AUTO by default). The device is a
+/// preference, not saved in the .blend, so a file that opens already on Cycles would
+/// otherwise render on the CPU. GPU-free processes are pinned to the CPU by
+/// `ensure_render_device`.
+fn ensure_cycles_default_device(
+    ctx: &CommandContext<'_>,
+    engine: Option<&str>,
+) -> Result<(), CommandError> {
+    let eng = ctx.engine;
+    if !eng.gpu_enabled() {
+        return Ok(());
+    }
+    let effective = engine
+        .map(str::to_string)
+        .or_else(|| rna_str(eng, "scene.render.engine"));
+    if effective.as_deref() != Some("CYCLES") {
+        return Ok(());
+    }
+    let chosen: Value = eng
+        .cycles_get_device()
+        .ok()
+        .and_then(|raw| serde_json::from_str(&raw).ok())
+        .unwrap_or(Value::Null);
+    if chosen["override"].as_str() != Some("") || chosen["compute_device_type"] != "NONE" {
+        return Ok(());
+    }
+    let device = ctx.config.cycles_device.to_uppercase();
+    activate_cycles_device(eng, &device)
+        .map(|_| ())
+        .map_err(|e| {
+            err_hint(
+                e,
+                format!(
+                    "The configured Cycles device {device} (config cycles_device) is not usable \
+                 here. Pick one with render.configure {{\"cycles_device\": \"AUTO\"}} (or CPU)."
+                ),
+            )
+        })
 }
 
 /// Engines that already rendered once in this daemon process.
@@ -1462,7 +1507,7 @@ fn mode_engine(mode: &str, simplify_override: Option<i32>) -> Result<(String, i3
     let (engine, simplify) = match mode {
         "workbench" => ("BLENDER_WORKBENCH", 0),
         "eevee_fast" => ("BLENDER_EEVEE", 0),
-        "eevee_full" => ("BLENDER_EEVEE", -1),
+        "eevee_full" => ("BLENDER_EEVEE", SIMPLIFY_OFF),
         other => {
             return Err(invalid(
                 format!("Unknown preview_mode '{}'", other),
@@ -2126,6 +2171,7 @@ pub fn handle_frame(ctx: &mut CommandContext<'_>, params: &Value) -> Result<Valu
         4096,
     )? as u32;
 
+    ensure_cycles_default_device(ctx, engine)?;
     let alpha = film_transparent(eng);
     let mut warnings: Vec<String> = Vec::new();
 
@@ -2356,6 +2402,7 @@ pub fn handle_contact_sheet(
     };
     ensure_parent(&out)?;
 
+    ensure_cycles_default_device(ctx, engine.as_deref())?;
     let plan = plan_tiles(&frames);
     let tile_dir = TempDir(unique_path(&ctx.state.shm_dir, "ba-contact"));
     std::fs::create_dir_all(tile_dir.path()).map_err(|e| {
@@ -2816,6 +2863,7 @@ pub fn handle_sequence(
     }
     // Sequences use the scene's own engine/samples unless an override is supplied.
     let (engine, simplify) = choose_engine(params, None)?;
+    ensure_cycles_default_device(ctx, engine.as_deref())?;
 
     let mut pool_warnings = Vec::new();
     let mut parallel = None;
@@ -3317,7 +3365,7 @@ mod tests {
         );
         assert_eq!(
             mode_engine("eevee_full", None).unwrap(),
-            ("BLENDER_EEVEE".into(), -1)
+            ("BLENDER_EEVEE".into(), SIMPLIFY_OFF)
         );
         assert!(mode_engine("beauty", None).is_err());
     }

@@ -404,6 +404,40 @@ fn gpu_pool_workers_render_like_one_daemon() {
         };
         assert_same_frames(&single, &pooled, tol);
     }
+
+    // Cycles on the GPU with OpenImageDenoise on the GPU: workers denoise on the GPU too, not
+    // on the CPU (their Cycles preference device list is empty, so the denoise device used to
+    // fall back to the CPU, ~9x slower per frame).
+    call(
+        &client,
+        "python.exec",
+        json!({"code": "sc = bpy.context.scene\nsc.render.engine = 'CYCLES'\nsc.cycles.device = 'GPU'\nsc.cycles.samples = 16\nsc.cycles.use_denoising = True\nsc.cycles.denoiser = 'OPENIMAGEDENOISE'\nsc.cycles.denoising_use_gpu = True\nsc.render.resolution_x, sc.render.resolution_y = 640, 360\nsc.frame_end = 12"}),
+    );
+    call(
+        &client,
+        "render.configure",
+        json!({"cycles_device": "AUTO"}),
+    );
+    let seq = |name: &str, workers: u32| {
+        call(
+            &client,
+            "render.sequence",
+            json!({"out_dir": tmp.0.join(name), "workers": workers, "chunk_size": 6}),
+        )
+    };
+    let single = seq("cycles-1", 1);
+    let pooled = seq("cycles-2", 2);
+    assert_eq!(pooled["workers"], 2, "{pooled}");
+    let (one, two) = (
+        single["steady_frame_ms"].as_f64().unwrap(),
+        pooled["steady_frame_ms"].as_f64().unwrap(),
+    );
+    assert!(
+        two <= 3.0 * one + 25.0,
+        "pool workers denoise far slower than one daemon: {two:.1} vs {one:.1} ms per frame"
+    );
+    assert_same_frames(&single, &pooled, PixelTolerance::EEVEE_CROSS_PROCESS);
+
     let pids = worker_pids(&call(&client, "pool.status", json!({})));
     assert!(manager.stop(&session).unwrap());
     for pid in pids {

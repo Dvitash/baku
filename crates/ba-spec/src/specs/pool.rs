@@ -195,7 +195,7 @@ pub fn specs() -> Vec<CommandSpec> {
                             "width": {"type": "integer"},
                             "height": {"type": "integer"},
                             "samples": {"type": "integer"},
-                            "simplify_subdiv": {"type": "integer", "description": "Simplify subdivision level used (-1 = scene setting)."},
+                            "simplify_subdiv": {"type": "integer", "description": "Simplify subdivision level used (-1 = the scene's own Simplify settings, -2 = Simplify off for eevee_full)."},
                             "total_ms": {"type": "number", "minimum": 0},
                             "per_frame_ms": {"type": "number", "minimum": 0},
                             "workers": prewarm_worker_rows(),

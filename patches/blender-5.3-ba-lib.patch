@@ -33,6 +33,23 @@ index 8f7b3c44..47759fc8 100644
  /* Texture cache generation. */
  
  bool CCL_resolve_texture_cache(const Image *image,
+diff --git a/intern/cycles/blender/device.cpp b/intern/cycles/blender/device.cpp
+index 7148d007..ebde71d2 100644
+--- a/intern/cycles/blender/device.cpp
++++ b/intern/cycles/blender/device.cpp
+@@ -187,6 +187,12 @@ DeviceInfo blender_device_info(blender::UserDef &b_preferences,
+       device = Device::get_multi_device(devices, threads, background);
+     }
+     adjust_device_info(device, cpreferences, preview);
++    /* blender-agent: the override chooses the compute device, so GPU denoising runs on it
++     * too. Otherwise the denoise device comes from the preference device list, which only
++     * the Cycles add-on's Python UI fills in, and stays the CPU in a headless process. */
++    if (!devices.empty()) {
++      preferences_device = device;
++    }
+   }
+   else {
+     /* 1 is a "GPU compute" in properties.py for Scene settings. */
 diff --git a/intern/cycles/blender/python.cpp b/intern/cycles/blender/python.cpp
 index 5f9f3a04..b65b6a6e 100644
 --- a/intern/cycles/blender/python.cpp
@@ -732,10 +749,10 @@ index 75b66379..4d5aa553 100644
          TARGETS blender_cpu_check
 diff --git a/source/creator/ba_shim.cc b/source/creator/ba_shim.cc
 new file mode 100644
-index 00000000..f2a231ad
+index 00000000..de51f411
 --- /dev/null
 +++ b/source/creator/ba_shim.cc
-@@ -0,0 +1,2859 @@
+@@ -0,0 +1,2892 @@
 +/* SPDX-FileCopyrightText: 2026 blender-agent contributors
 + * SPDX-License-Identifier: GPL-3.0-or-later
 + */
@@ -3142,9 +3159,10 @@ index 00000000..f2a231ad
 +    scene->r.mode |= R_SIMPLIFY;
 +    scene->r.simplify_subsurf_render = opts->simplify_subdiv;
 +  }
-+  else {
++  else if (opts->simplify_subdiv < -1) {
 +    scene->r.mode &= ~R_SIMPLIFY;
 +  }
++  /* -1: the scene's own Simplify settings, as stock renders them. */
 +  sync_persistent_simplify_state(scene);
 +  if (opts->png_compression >= 0) {
 +    scene->r.im_format.imtype = R_IMF_IMTYPE_PNG;
@@ -3298,9 +3316,10 @@ index 00000000..f2a231ad
 +    scene->r.mode |= R_SIMPLIFY;
 +    scene->r.simplify_subsurf_render = opts->simplify_subdiv;
 +  }
-+  else {
++  else if (opts->simplify_subdiv < -1) {
 +    scene->r.mode &= ~R_SIMPLIFY;
 +  }
++  /* -1: the scene's own Simplify settings, as stock renders them. */
 +  sync_persistent_simplify_state(scene);
 +  if (opts->png_compression >= 0) {
 +    scene->r.im_format.imtype = R_IMF_IMTYPE_PNG;
@@ -3392,9 +3411,10 @@ index 00000000..f2a231ad
 +    scene->r.mode |= R_SIMPLIFY;
 +    scene->r.simplify_subsurf_render = opts->simplify_subdiv;
 +  }
-+  else {
++  else if (opts->simplify_subdiv < -1) {
 +    scene->r.mode &= ~R_SIMPLIFY;
 +  }
++  /* -1: the scene's own Simplify settings, as stock renders them. */
 +  sync_persistent_simplify_state(scene);
 +  if (opts->png_compression >= 0) {
 +    scene->r.im_format.imtype = R_IMF_IMTYPE_PNG;
@@ -3516,6 +3536,36 @@ index 00000000..f2a231ad
 +  return BA_OK;
 +}
 +
++BA_API int32_t ba_cycles_get_device(char **out_json)
++{
++  bContext *C = require_ctx();
++  if (!C) return BA_ERR_NOT_INIT;
++  if (!out_json) {
++    set_error("Null out_json");
++    return BA_ERR_INVALID_ARG;
++  }
++  auto out = std::make_shared<DictionaryValue>();
++  out->append_str("override", g_last_cycles_device);
++  PointerRNA uptr = RNA_pointer_create_discrete(nullptr, RNA_Preferences, &U);
++  PointerRNA aptr{};
++  PropertyRNA *aprop = nullptr;
++  int idx = -1;
++  const char *pref = "";
++  if (RNA_path_resolve_property_full(&uptr,
++                                     "addons[\"cycles\"].preferences.compute_device_type",
++                                     &aptr,
++                                     &aprop,
++                                     &idx) &&
++      aprop)
++  {
++    RNA_property_enum_identifier(
++        C, &aptr, aprop, RNA_property_enum_get(&aptr, aprop), &pref);
++  }
++  out->append_str("compute_device_type", pref ? pref : "");
++  *out_json = dup_cstr(serialize_json_val(*out));
++  return BA_OK;
++}
++
 +BA_API int32_t ba_op_poll(const char *op_idname, int32_t *out_can_run)
 +{
 +  bContext *C = require_ctx();
@@ -3597,10 +3647,10 @@ index 00000000..f2a231ad
 +}  // extern "C"
 diff --git a/source/creator/ba_shim.h b/source/creator/ba_shim.h
 new file mode 100644
-index 00000000..29d672aa
+index 00000000..1b646d90
 --- /dev/null
 +++ b/source/creator/ba_shim.h
-@@ -0,0 +1,190 @@
+@@ -0,0 +1,193 @@
 +/* SPDX-FileCopyrightText: 2026 blender-agent contributors
 + * SPDX-License-Identifier: GPL-3.0-or-later
 + *
@@ -3646,7 +3696,7 @@ index 00000000..29d672aa
 +  int32_t height;                  /* <= 0 keeps scene resolution_y */
 +  int32_t percentage;              /* <= 0 keeps scene resolution_percentage */
 +  int32_t samples;                 /* <= 0 keeps scene samples */
-+  int32_t simplify_subdiv;         /* >= 0 enables use_simplify + simplify_subdivision_render; < 0 keeps scene */
++  int32_t simplify_subdiv;         /* >= 0 enables use_simplify + simplify_subdivision_render; -1 keeps scene; < -1 disables simplify */
 +  int32_t png_compression;         /* 0..100, or < 0 keeps scene */
 +  int32_t write_still;             /* 1 = write to filepath, 0 = render in memory only */
 +} BaRenderOpts;
@@ -3669,7 +3719,7 @@ index 00000000..29d672aa
 +  int32_t height;                  /* <= 0 keeps scene */
 +  int32_t percentage;              /* <= 0 keeps scene */
 +  int32_t samples;                 /* <= 0 keeps scene */
-+  int32_t simplify_subdiv;         /* >= 0 enables simplify; < 0 keeps scene */
++  int32_t simplify_subdiv;         /* >= 0 enables simplify; -1 keeps scene; < -1 disables simplify */
 +  int32_t png_compression;         /* 0..100, or < 0 keeps scene */
 +} BaAnimOpts;
 +
@@ -3772,6 +3822,9 @@ index 00000000..29d672aa
 +                                       BaRenderResult *out_res);
 +BA_API void ba_render_cancel(void);
 +BA_API int32_t ba_cycles_set_device(const char *device_type, char **out_json);
++/* The Cycles device chosen in this process: {"override": device set by ba_cycles_set_device
++ * ("" when none), "compute_device_type": the Cycles add-on preference ("NONE" = CPU)}. */
++BA_API int32_t ba_cycles_get_device(char **out_json);
 +
 +/* --- Native operators, physics bakes & asset IO --- */
 +BA_API int32_t ba_op_poll(const char *op_idname, int32_t *out_can_run);
