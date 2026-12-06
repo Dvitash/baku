@@ -344,7 +344,7 @@ fn shm_mesh_codec_roundtrip_and_validation() {
             .is_err()
     );
     assert!(
-        MeshBuffers::new(vec![0.0; 9], vec![0, 1, 2], vec![2, 2])
+        MeshBuffers::new(vec![0.0; 9], vec![0, 1, 2], vec![3, 3])
             .validate()
             .is_err()
     );
@@ -403,6 +403,66 @@ fn shm_mesh_codec_roundtrip_and_validation() {
         read_mesh_shm(&short),
         Err(ShmError::Truncated { expected: 44, .. })
     ));
+
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn shm_rejects_faces_with_fewer_than_three_vertices() {
+    // Blender faces need at least 3 loops, so 1- and 2-vertex faces must be
+    // rejected by validate(), by the writer and by the reader.
+    for size in [1, 2] {
+        // Only the first "size" indices are described by the face sizes.
+        let mesh = MeshBuffers::new(
+            vec![0.0; 9],
+            vec![0, 1][..size as usize].to_vec(),
+            vec![size],
+        );
+        let err = mesh.validate().unwrap_err();
+        assert!(
+            matches!(err, ShmError::Invalid(ref message) if message.contains("at least 3")),
+            "face size {size} should be rejected, got {err:?}"
+        );
+    }
+
+    let mesh = MeshBuffers::new(vec![0.0; 9], vec![0, 1], vec![2]);
+    let dir = temp_dir("shm-short-face");
+    let path = dir.join("short-face.bin");
+    assert!(write_mesh_shm_to(&path, &mesh).is_err());
+    assert!(!path.exists(), "the writer must not create a rejected file");
+
+    // A hand-encoded buffer with a 2-vertex face (valid checksum) must also be
+    // refused on read, so a file from another writer cannot smuggle it in.
+    let mut bytes = Vec::new();
+    let mut header = [0u8; 44];
+    header[..8].copy_from_slice(b"BAMESH01");
+    header[8..12].copy_from_slice(&1u32.to_le_bytes());
+    header[12..20].copy_from_slice(&3u64.to_le_bytes());
+    header[20..28].copy_from_slice(&1u64.to_le_bytes());
+    header[28..36].copy_from_slice(&2u64.to_le_bytes());
+    for _ in 0..9 {
+        bytes.extend_from_slice(&0.0f32.to_le_bytes());
+    }
+    for index in [0i32, 1] {
+        bytes.extend_from_slice(&index.to_le_bytes());
+    }
+    bytes.extend_from_slice(&2i32.to_le_bytes());
+    let mut hash = 0xcbf2_9ce4_8422_2325u64;
+    for &byte in header[..36].iter().chain(bytes.iter()) {
+        hash ^= u64::from(byte);
+        hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
+    }
+    header[36..44].copy_from_slice(&hash.to_le_bytes());
+    let mut file = header.to_vec();
+    file.extend_from_slice(&bytes);
+    let encoded = dir.join("encoded-short-face.bin");
+    fs::write(&encoded, &file).unwrap();
+
+    let err = read_mesh_shm(&encoded).unwrap_err();
+    assert!(
+        matches!(err, ShmError::Invalid(ref message) if message.contains("at least 3")),
+        "reader should reject a 2-vertex face, got {err:?}"
+    );
 
     let _ = fs::remove_dir_all(&dir);
 }

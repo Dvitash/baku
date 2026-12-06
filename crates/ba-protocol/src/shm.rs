@@ -41,6 +41,9 @@ pub struct MeshBuffers {
     /// Concatenated vertex indices for every face.
     pub face_verts: Vec<i32>,
     /// Number of vertices in each face (3 for triangles, 4 for quads, ...).
+    ///
+    /// Blender faces need at least 3 loops, so every size must be 3 or more;
+    /// validate() rejects anything smaller.
     pub face_sizes: Vec<i32>,
 }
 
@@ -91,9 +94,9 @@ impl MeshBuffers {
         let vertex_count = self.vertex_count();
         let mut indexed = 0usize;
         for (face, &size) in self.face_sizes.iter().enumerate() {
-            if size <= 0 {
+            if size < 3 {
                 return Err(ShmError::Invalid(format!(
-                    "face {face} has invalid vertex count {size}; expected a positive i32"
+                    "face {face} has {size} vertices; a face needs at least 3"
                 )));
             }
             indexed = indexed.checked_add(size as usize).ok_or_else(|| {
