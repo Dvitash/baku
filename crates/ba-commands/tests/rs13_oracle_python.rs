@@ -300,6 +300,143 @@ result = [list(sys.argv), list(sys.path)]"}),
         traceback.contains(&format!("File \"{}\", line 2", failing.display())),
         "traceback must name the real file: {traceback}"
     );
+    // fresh_modules (default): like a new `blender -P` process, modules the run imported from
+    // the script dir (plain or package) or fresh_module_paths are re-imported next call, also
+    // after an exception; modules imported before the call and stdlib keep their identity;
+    // sys.path entries the script added are removed again.
+    let fresh_dir = base.join("rf_fresh");
+    let fresh_lib = base.join("rf_fresh_lib");
+    std::fs::create_dir_all(fresh_dir.join("rf_pkg")).unwrap();
+    std::fs::create_dir_all(&fresh_lib).unwrap();
+    std::fs::write(fresh_dir.join("rf_pkg").join("__init__.py"), "").unwrap();
+    std::fs::write(fresh_dir.join("rf_preloaded.py"), "TOKEN = object()\n").unwrap();
+    let write_version = |v: i32| {
+        std::fs::write(fresh_dir.join("rf_fsib.py"), format!("X = {v}\n")).unwrap();
+        std::fs::write(
+            fresh_dir.join("rf_pkg").join("mod.py"),
+            format!("X = {v}\n"),
+        )
+        .unwrap();
+        std::fs::write(fresh_lib.join("rf_flib.py"), format!("X = {v}\n")).unwrap();
+    };
+    write_version(1);
+    let fresh_main = fresh_dir.join("main.py");
+    std::fs::write(
+        &fresh_main,
+        format!(
+            "import sys, colorsys\nsys.path.append({lib:?})\nimport rf_fsib, rf_pkg.mod, rf_flib, rf_preloaded\n\
+             result = {{'sib': rf_fsib.X, 'pkg': rf_pkg.mod.X, 'lib': rf_flib.X, \
+             'preloaded': id(rf_preloaded), 'colorsys': id(colorsys)}}\n\
+             if params.get('fail'):\n    raise RuntimeError('after imports')\n",
+            lib = fresh_lib.to_str().unwrap()
+        ),
+    )
+    .unwrap();
+    // A module from the script dir imported before the call (e.g. by another session) stays.
+    let preloaded = harness
+        .call(
+            python::handle_exec,
+            json!({"code": format!(
+                "import sys\nsys.path.insert(0, {d:?})\nimport rf_preloaded\nsys.path.remove({d:?})\nresult = id(rf_preloaded)",
+                d = fresh_dir.to_str().unwrap()
+            )}),
+        )
+        .expect("preload module")["result"]
+        .clone();
+    let path_before = harness
+        .call(
+            python::handle_exec,
+            json!({"code": "import sys\nresult = list(sys.path)"}),
+        )
+        .expect("sys.path before")["result"]
+        .clone();
+    let lib_str = fresh_lib.to_str().unwrap();
+    let run_fresh = |harness: &mut Harness, extra: Value| {
+        let mut params =
+            json!({"path": fresh_main.to_str().unwrap(), "fresh_module_paths": [lib_str]});
+        for (k, v) in extra.as_object().unwrap() {
+            params[k] = v.clone();
+        }
+        harness.call(python::handle_run_file, params)
+    };
+    let first = run_fresh(&mut harness, json!({})).expect("fresh run 1");
+    assert_eq!(first["result"]["sib"], 1);
+    assert_eq!(first["result"]["pkg"], 1);
+    assert_eq!(first["result"]["lib"], 1);
+    assert_eq!(first["result"]["preloaded"], preloaded);
+    // Same size, same second: must still see the edit.
+    write_version(2);
+    let second = run_fresh(&mut harness, json!({})).expect("fresh run 2");
+    assert_eq!(
+        second["result"]["sib"], 2,
+        "sibling module must be re-imported"
+    );
+    assert_eq!(
+        second["result"]["pkg"], 2,
+        "package submodule must be re-imported"
+    );
+    assert_eq!(
+        second["result"]["lib"], 2,
+        "fresh_module_paths module must be re-imported"
+    );
+    assert_eq!(second["result"]["preloaded"], preloaded);
+    assert_eq!(second["result"]["colorsys"], first["result"]["colorsys"]);
+    let path_after = harness
+        .call(
+            python::handle_exec,
+            json!({"code": "import sys\nresult = list(sys.path)"}),
+        )
+        .expect("sys.path after")["result"]
+        .clone();
+    assert_eq!(
+        path_after, path_before,
+        "sys.path entries added by the script must be removed"
+    );
+    let leftover = harness
+        .call(
+            python::handle_exec,
+            json!({"code": "import sys\nresult = [m for m in ('rf_fsib', 'rf_pkg', 'rf_pkg.mod', 'rf_flib') if m in sys.modules]"}),
+        )
+        .expect("sys.modules after")["result"]
+        .clone();
+    assert_eq!(leftover, json!([]));
+    // Exception path evicts too.
+    write_version(3);
+    run_fresh(&mut harness, json!({"params": {"fail": true}})).unwrap_err();
+    write_version(4);
+    let after_error = run_fresh(&mut harness, json!({})).expect("fresh run after error");
+    assert_eq!(after_error["result"]["sib"], 4);
+    // Without fresh_module_paths the lib module is kept; fresh_modules=false keeps everything.
+    write_version(5);
+    let no_lib = harness
+        .call(
+            python::handle_run_file,
+            json!({"path": fresh_main.to_str().unwrap()}),
+        )
+        .expect("run without fresh_module_paths");
+    assert_eq!(no_lib["result"]["sib"], 5);
+    assert_eq!(no_lib["result"]["lib"], 5);
+    write_version(6);
+    let kept_lib = run_fresh(&mut harness, json!({"fresh_modules": false})).expect("cached run");
+    assert_eq!(kept_lib["result"]["sib"], 6);
+    assert_eq!(
+        kept_lib["result"]["lib"], 5,
+        "lib stayed cached from the previous call"
+    );
+    write_version(7);
+    let cached = run_fresh(&mut harness, json!({"fresh_modules": false})).expect("cached run 2");
+    assert_eq!(
+        cached["result"]["sib"], 6,
+        "fresh_modules=false keeps modules cached"
+    );
+    let bad = harness
+        .call(
+            python::handle_run_file,
+            json!({"path": fresh_main.to_str().unwrap(), "fresh_modules": "yes"}),
+        )
+        .unwrap_err();
+    assert_eq!(bad.code, ErrorCode::ValidationError);
+
     let missing_file = harness
         .call(
             python::handle_run_file,

@@ -117,11 +117,21 @@ _ba_ns = {'__name__': @@NAME@@, '__file__': @@FILENAME@@, 'params': _ba_json.loa
 _ba_script_mode = @@SCRIPT_MODE@@
 if _ba_script_mode:
     # python.run_file behaves like `python script.py args`: sys.argv = [script] + argv and the
-    # script's directory leads sys.path. Both are restored afterwards.
+    # script's directory leads sys.path. Both are restored afterwards (sys.path in full, so
+    # entries the script itself added do not leak into later calls).
     _ba_old_argv = list(_ba_sys.argv)
+    _ba_old_path = list(_ba_sys.path)
     _ba_script_dir = __import__('os').path.dirname(@@FILENAME@@)
     _ba_sys.argv = [@@FILENAME@@] + list(_ba_ns['argv'])
     _ba_sys.path.insert(0, _ba_script_dir)
+_ba_fresh_modules = _ba_script_mode and @@FRESH_MODULES@@
+if _ba_fresh_modules:
+    # No .pyc writes: an edit within the same second and size would otherwise load stale
+    # bytecode on the next call (pyc validation uses whole-second mtime + size).
+    _ba_old_dont_write_bytecode = _ba_sys.dont_write_bytecode
+    _ba_sys.dont_write_bytecode = True
+    __import__('importlib').invalidate_caches()
+    _ba_modules_before = set(_ba_sys.modules)
 _ba_timeout_s = @@TIMEOUT@@
 _ba_use_alarm = hasattr(_ba_signal, 'SIGALRM') and _ba_threading.current_thread() is _ba_threading.main_thread()
 _ba_old_handler = None
@@ -153,10 +163,27 @@ finally:
         _ba_sys.settrace(_ba_old_trace)
     if _ba_script_mode:
         _ba_sys.argv = _ba_old_argv
+        _ba_sys.path[:] = _ba_old_path
+    if _ba_fresh_modules:
+        # Like a fresh `blender -P` process: forget modules this run imported from the script's
+        # directory (or fresh_module_paths) so edits are picked up next time. Everything else
+        # (stdlib, bpy, add-ons, site-packages, modules imported before the run) stays cached.
         try:
-            _ba_sys.path.remove(_ba_script_dir)
-        except ValueError:
+            _ba_os = __import__('os')
+            _ba_roots = tuple(_ba_os.path.join(_ba_os.path.realpath(r), '') for r in [_ba_script_dir] + _ba_json.loads(@@FRESH_PATHS@@))
+            def _ba_is_fresh_module(_ba_mod):
+                _ba_file = getattr(_ba_mod, '__file__', None)
+                if not _ba_file:
+                    _ba_file = next(iter(getattr(_ba_mod, '__path__', None) or ()), None)
+                if not isinstance(_ba_file, str) or not _ba_file:
+                    return False
+                return _ba_os.path.realpath(_ba_file).startswith(_ba_roots)
+            for _ba_name in set(_ba_sys.modules) - _ba_modules_before:
+                if _ba_is_fresh_module(_ba_sys.modules.get(_ba_name)):
+                    _ba_sys.modules.pop(_ba_name, None)
+        except Exception:
             pass
+        _ba_sys.dont_write_bytecode = _ba_old_dont_write_bytecode
 _ba_value = _ba_ns.get('result')
 _ba_serializable = True
 if not _ba_timed_out:
@@ -170,9 +197,23 @@ else:
 result = {'__ba_python_exec__': True, 'timed_out': _ba_timed_out, 'value': _ba_value, 'serializable': _ba_serializable, 'exec_ms': round((_ba_time.monotonic() - _ba_start) * 1000.0, 3)}
 "#;
 
+/// How `run_shim` executes code.
+#[derive(Clone, Copy)]
+pub(crate) enum RunMode<'a> {
+    /// python.exec and internal shims.
+    Inline,
+    /// python.run_file: `blender -P` script semantics. With `fresh_modules`, modules newly
+    /// imported during the run from the script dir or `fresh_module_paths` are dropped from
+    /// `sys.modules` afterwards.
+    Script {
+        fresh_modules: bool,
+        fresh_module_paths: &'a [String],
+    },
+}
+
 /// Execute agent or shim Python through `ba_python_exec`, enforcing `timeout_ms` in Rust.
 ///
-/// With `script_mode` (python.run_file) the code runs as `__main__` with `sys.argv` set to
+/// In `RunMode::Script` (python.run_file) the code runs as `__main__` with `sys.argv` set to
 /// `[filename] + argv` and the file's directory prepended to `sys.path`, both restored after.
 pub(crate) fn run_shim(
     engine: &BlenderEngine,
@@ -181,9 +222,16 @@ pub(crate) fn run_shim(
     argv: &Value,
     filename: &str,
     timeout_ms: i64,
-    script_mode: bool,
+    mode: RunMode<'_>,
 ) -> Result<ShimRun, CommandError> {
     let timeout_ms = timeout_ms.clamp(1, MAX_TIMEOUT_MS);
+    let (script_mode, fresh_modules, fresh_module_paths) = match mode {
+        RunMode::Inline => (false, false, &[][..]),
+        RunMode::Script {
+            fresh_modules,
+            fresh_module_paths,
+        } => (true, fresh_modules, fresh_module_paths),
+    };
     let name = if script_mode {
         "__main__"
     } else {
@@ -195,6 +243,14 @@ pub(crate) fn run_shim(
         .replace(
             "@@SCRIPT_MODE@@",
             if script_mode { "True" } else { "False" },
+        )
+        .replace(
+            "@@FRESH_MODULES@@",
+            if fresh_modules { "True" } else { "False" },
+        )
+        .replace(
+            "@@FRESH_PATHS@@",
+            &json_py_literal(&json!(fresh_module_paths)),
         )
         .replace("@@PARAMS@@", &json_py_literal(params))
         .replace("@@ARGV@@", &json_py_literal(argv))
@@ -297,7 +353,7 @@ pub(crate) fn shim_value(
         &json!([]),
         filename,
         timeout_ms,
-        false,
+        RunMode::Inline,
     )?;
     let run = run.ensure_ok(what, timeout_ms)?;
     Ok(run.result)
@@ -397,7 +453,7 @@ pub fn handle_exec(ctx: &mut CommandContext<'_>, params: &Value) -> Result<Value
         &json!([]),
         "<python.exec>",
         timeout_ms,
-        false,
+        RunMode::Inline,
     )?;
     finish(run, timeout_ms, None)
 }
@@ -450,6 +506,43 @@ pub fn handle_run_file(
     let script_params = param_object(params, "params")?;
     let argv = param_argv(params)?;
     let timeout_ms = param_timeout(params, DEFAULT_TIMEOUT_MS)?;
+    let fresh_modules = match params.get("fresh_modules") {
+        None | Some(Value::Null) => true,
+        Some(Value::Bool(b)) => *b,
+        Some(_) => {
+            return Err(CommandError::new(
+                ErrorCode::ValidationError,
+                "fresh_modules must be a boolean",
+            ));
+        }
+    };
+    let fresh_module_paths: Vec<String> = match params.get("fresh_module_paths") {
+        None | Some(Value::Null) => Vec::new(),
+        Some(Value::Array(items)) => items
+            .iter()
+            .map(|item| {
+                item.as_str()
+                    .map(|p| {
+                        std::path::absolute(p)
+                            .unwrap_or_else(|_| Path::new(p).to_path_buf())
+                            .to_string_lossy()
+                            .into_owned()
+                    })
+                    .ok_or_else(|| {
+                        CommandError::new(
+                            ErrorCode::ValidationError,
+                            "fresh_module_paths entries must be strings",
+                        )
+                    })
+            })
+            .collect::<Result<_, _>>()?,
+        Some(_) => {
+            return Err(CommandError::new(
+                ErrorCode::ValidationError,
+                "fresh_module_paths must be an array of directory paths",
+            ));
+        }
+    };
     // Relative paths resolve against the daemon's working directory; the script sees the
     // absolute path as __file__ / sys.argv[0], like `python script.py`.
     let abs = std::path::absolute(path).unwrap_or_else(|_| Path::new(path).to_path_buf());
@@ -460,7 +553,10 @@ pub fn handle_run_file(
         &argv,
         &abs.to_string_lossy(),
         timeout_ms,
-        true,
+        RunMode::Script {
+            fresh_modules,
+            fresh_module_paths: &fresh_module_paths,
+        },
     )?;
     finish(run, timeout_ms, Some(("path", json!(path))))
 }

@@ -83,7 +83,7 @@ pub fn specs() -> Vec<CommandSpec> {
             name: "python.run_file".into(),
             category: "python".into(),
             summary: "Run a Python file inside Blender's embedded interpreter (trusted escape hatch).".into(),
-            description: "Executes an existing .py file with Blender's embedded CPython 3.13, resolving relative paths against the daemon's working directory. It behaves like `blender -b -P script.py -- args`: __file__ is the absolute script path, __name__ is '__main__', sys.argv is [script path] + argv, and the script's directory is prepended to sys.path so sibling modules import; sys.argv and sys.path are restored afterwards. The params dict is available as 'params' (argv also as 'argv'). Captures stdout/stderr, serializes a 'result' variable when the script sets one, and reports exec_ms. timeout_ms is a wall-clock budget with no 60 s cap; timeout returns TIMEOUT with captured output and keeps the daemon alive. Python exceptions become BLENDER_ERROR with output and traceback. Use this for reusable or long scripts that live on disk; use python.exec for short inline probes. This is trusted code execution and an escape hatch, not our implementation layer.".into(),
+            description: "Executes an existing .py file with Blender's embedded CPython 3.13, resolving relative paths against the daemon's working directory. It behaves like `blender -b -P script.py -- args`: __file__ is the absolute script path, __name__ is '__main__', sys.argv is [script path] + argv, and the script's directory is prepended to sys.path so sibling modules import; sys.argv and sys.path (including entries the script added) are restored afterwards. Like a fresh `blender -P` process, modules the run newly imported from the script's directory or from fresh_module_paths (e.g. a kit lib/ dir the script appends to sys.path) are dropped from sys.modules afterwards (success, exception or timeout), so edits to them are picked up by the next call; stdlib, bpy, add-ons, site-packages and modules imported before the call are never evicted. Pass fresh_modules=false to keep them cached. The params dict is available as 'params' (argv also as 'argv'). Captures stdout/stderr, serializes a 'result' variable when the script sets one, and reports exec_ms. timeout_ms is a wall-clock budget with no 60 s cap; timeout returns TIMEOUT with captured output and keeps the daemon alive. Python exceptions become BLENDER_ERROR with output and traceback. Use this for reusable or long scripts that live on disk; use python.exec for short inline probes. This is trusted code execution and an escape hatch, not our implementation layer.".into(),
             when_to_use: "Use to run a reusable tool, an add-on-provided script or a long batch file without sending its source over the protocol. Prefer python.exec for one-off snippets and typed commands for anything they already cover.".into(),
             side_effects: "Arbitrary mutations through Blender's Python API, plus file/network access the script itself performs. The scene is marked dirty; partial mutations survive an exception or timeout.".into(),
             cost_hint: "Cost is the script's work; file read plus interpreter entry is < 1 ms".into(),
@@ -104,6 +104,16 @@ pub fn specs() -> Vec<CommandSpec> {
                         "type": "object",
                         "additionalProperties": true,
                         "description": "Optional dict exposed to the script as 'params'."
+                    },
+                    "fresh_modules": {
+                        "type": "boolean",
+                        "default": true,
+                        "description": "Drop modules newly imported during this run from the script's directory or fresh_module_paths from sys.modules afterwards, so the next call re-imports edited files (blender -P semantics). false keeps them cached."
+                    },
+                    "fresh_module_paths": {
+                        "type": "array",
+                        "items": {"type": "string"},
+                        "description": "Extra directories (e.g. a lib/ dir the script adds to sys.path) whose newly imported modules are also refreshed. Relative paths resolve against the daemon's working directory."
                     },
                     "timeout_ms": timeout_schema(300_000)
                 },
