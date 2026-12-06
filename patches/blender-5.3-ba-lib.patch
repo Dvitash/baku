@@ -7601,7 +7601,7 @@ index 00000000..5979ab96
 +}  // extern "C"
 diff --git a/source/creator/ba_shim_scene.cc b/source/creator/ba_shim_scene.cc
 new file mode 100644
-index 00000000..1ce54391
+index 00000000..9d2f339d
 --- /dev/null
 +++ b/source/creator/ba_shim_scene.cc
 @@ -0,0 +1,1472 @@
@@ -8201,8 +8201,8 @@ index 00000000..1ce54391
 +  if (std::strcmp(op, "monkey") == 0) {
 +    std::string name = std::string(d ? d->lookup_str("name").value_or("Suzanne") : "Suzanne");
 +    float size = static_cast<float>(d ? d->lookup_double("size").value_or(2.0) : 2.0);
-+    Object *ob = find_object(bmain, name.c_str());
-+    if (!ob) ob = BKE_object_add(bmain, scene, vl, OB_MESH, name.c_str());
++    /* Always a new object, auto-suffixed like every other primitive (Monkey.001, ...). */
++    Object *ob = BKE_object_add(bmain, scene, vl, OB_MESH, name.c_str());
 +    Mesh *me = reinterpret_cast<Mesh *>(ob->data);
 +    BMeshCreateParams cp{};
 +    cp.use_toolflags = true;
