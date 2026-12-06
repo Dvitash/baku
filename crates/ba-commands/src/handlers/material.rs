@@ -19,7 +19,7 @@ use super::nodegraph::{
     call_node_op, param_array, param_f64, param_i64, required_param_str, validation,
 };
 use crate::{CommandContext, HandlerRegistry};
-use ba_protocol::CommandError;
+use ba_protocol::{CommandError, ErrorCode};
 use serde_json::{Map, Value, json};
 
 // Warm, matte clay defaults (linear scene-referred RGBA) from Milestone-1.
@@ -332,7 +332,21 @@ pub fn handle_assign(ctx: &mut CommandContext<'_>, params: &Value) -> Result<Val
         "slot_index": slot_index,
         "face_indices": face_indices,
     });
-    call_node_op(ctx.engine, "material_assign", &payload)
+    call_node_op(ctx.engine, "material_assign", &payload).map_err(|err| {
+        // Wrong object type: the generic node-graph hint does not apply here.
+        if err.code == ErrorCode::InvalidState
+            && err.details.as_ref().is_some_and(|d| d.get("type").is_some())
+        {
+            let hint = if face_indices.is_some() {
+                "face_indices only works on MESH objects; omit it to assign the whole object."
+            } else {
+                "Material slots exist only on MESH, CURVE, SURFACE, FONT (text), META, CURVES,                  POINTCLOUD, VOLUME and grease pencil objects; pick one of those (scene.inspect                  lists object types)."
+            };
+            err.with_hint(hint)
+        } else {
+            err
+        }
+    })
 }
 
 pub fn handle_list(ctx: &mut CommandContext<'_>, _params: &Value) -> Result<Value, CommandError> {

@@ -338,7 +338,7 @@ pub fn specs() -> Vec<CommandSpec> {
                     "collection": {
                         "type": "string",
                         "minLength": 1,
-                        "description": "Target collection name; created under the scene collection if missing (defaults to the scene collection)."
+                        "description": "Target collection name; created under the scene collection if missing. Defaults to the view layer's active collection, which is the scene collection after session.reset (Blender's factory startup scene makes 'Collection' active)."
                     },
                     "params": primitive_params()
                 },

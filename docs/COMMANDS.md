@@ -3412,7 +3412,7 @@ Create a primitive, empty, camera, light, curve, text or explicit mesh object.
 
 | Parameter | Type | Required | Description |
 | --- | --- | --- | --- |
-| `collection` | string (len >= 1) | no | Target collection name; created under the scene collection if missing (defaults to the scene collection). |
+| `collection` | string (len >= 1) | no | Target collection name; created under the scene collection if missing. Defaults to the view layer's active collection, which is the scene collection after session.reset (Blender's factory startup scene makes 'Collection' active). |
 | `location` | array<number> (items >= 3, items <= 3) | no | World-space location in metres (default [0, 0, 0]). |
 | `name` | string (len >= 1) | no | Explicit unique object name. Omit to let Blender auto-suffix (Cube, Cube.001, ...). |
 | `params` | object | no | Primitive-specific parameters. Only keys relevant to the chosen 'type' are read; unrelated keys are rejected. Mesh primitives are generated with bmesh (never operators), so they work headless. All lengths are metres. |

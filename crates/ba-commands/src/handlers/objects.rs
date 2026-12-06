@@ -1213,6 +1213,27 @@ fn plan_custom_props(props: &Value) -> Result<Vec<CustomProp>, CommandError> {
     Ok(planned)
 }
 
+/// True when one of the planned keys already exists with a non-float type. The fast setter
+/// keeps an existing property's type (truncating 0.05 into INT 0), so a float value must go
+/// through the "apply" op, which replaces such a property with a float one.
+fn has_non_float_prop(
+    engine: &BlenderEngine,
+    object: &str,
+    planned: &[CustomProp],
+) -> Result<bool, CommandError> {
+    let raw = engine
+        .custom_props_op_json("inspect", object, "{}")
+        .map_err(shim_err)?;
+    let existing: Value = serde_json::from_str(&raw).unwrap_or(Value::Null);
+    Ok(planned.iter().any(|p| {
+        existing
+            .get(&p.key)
+            .and_then(|e| e.get("type"))
+            .and_then(Value::as_str)
+            .is_some_and(|t| t != "FLOAT")
+    }))
+}
+
 fn apply_custom_props(
     engine: &BlenderEngine,
     object: &str,
@@ -1221,7 +1242,7 @@ fn apply_custom_props(
     if planned.is_empty() {
         return Ok(());
     }
-    if planned.iter().all(|p| p.numeric_fast) {
+    if planned.iter().all(|p| p.numeric_fast) && !has_non_float_prop(engine, object, planned)? {
         for prop in planned {
             let value = prop.value.as_f64().unwrap_or(0.0);
             engine
@@ -1723,8 +1744,37 @@ pub fn handle_delete(ctx: &mut CommandContext<'_>, params: &Value) -> Result<Val
         .get("purge_orphans")
         .and_then(Value::as_bool)
         .unwrap_or(false);
+    // Children of deleted objects are unparented in place: remember their world transform
+    // before the parent goes away and restore it as their own local transform afterwards.
+    engine.depsgraph_update().map_err(shim_err)?;
+    let rows: Value = serde_json::from_str(&engine.scene_inspect_json().map_err(shim_err)?)
+        .unwrap_or(Value::Null);
+    let mut orphaned: Vec<(String, [[f64; 4]; 4])> = Vec::new();
+    for row in rows
+        .get("objects")
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+    {
+        let (Some(object), Some(parent)) = (
+            row.get("name").and_then(Value::as_str),
+            row.get("parent").and_then(Value::as_str),
+        ) else {
+            continue;
+        };
+        if unique.iter().any(|n| n == parent) && !unique.iter().any(|n| n == object) {
+            let world = object_world_matrix(engine, object)?;
+            orphaned.push((object.to_string(), world));
+        }
+    }
     for name in &unique {
         engine.object_delete(name, purge).map_err(shim_err)?;
+    }
+    for (child, world) in &orphaned {
+        engine.object_set_parent(child, None).map_err(shim_err)?;
+        super::scene::set_parent_inverse(engine, child, identity4())?;
+        let mode = rotation_mode(engine, child)?;
+        apply_decomposed(engine, child, &mode, *world)?;
     }
     let purged = if purge { purge_orphans(engine)? } else { 0 };
     engine.depsgraph_update().map_err(shim_err)?;

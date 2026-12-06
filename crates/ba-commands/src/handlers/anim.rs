@@ -12,6 +12,7 @@
 // SHIM_TODO(ba_anim_fmodifier_json:    int32_t ba_anim_fmodifier_json(const char *payload_json, char **out_json));
 // SHIM_TODO(ba_anim_pose_eval_json:    int32_t ba_anim_pose_eval_json(const char *payload_json, char **out_json));
 
+use crate::handlers::scene::{rna_key, rna_opt};
 use crate::handlers::session::map_shim_err;
 use crate::{CommandContext, HandlerRegistry};
 use ba_protocol::{CommandError, ErrorCode};
@@ -99,9 +100,27 @@ fn exec_keyframe(engine: &BlenderEngine, payload: &Value) -> Result<Value, Comma
             tracks.push(tr);
         }
     }
-    let raw = engine
+    // The depsgraph skips objects disabled in viewports (hide_viewport), so the frame
+    // re-evaluation in the shim would leave their keyed properties stale. Enable them for
+    // the insertion and evaluation, then restore the flag.
+    let mut hidden: Vec<String> = Vec::new();
+    for job in &jobs {
+        let obj = job.get("object").and_then(Value::as_str).unwrap_or("");
+        let path = format!("{}.hide_viewport", rna_key(obj));
+        if !hidden.iter().any(|h| h == obj) && rna_opt(engine, &path) == Some(Value::Bool(true)) {
+            engine.rna_set_bool(&path, false).map_err(map_shim_err)?;
+            hidden.push(obj.to_string());
+        }
+    }
+    let result = engine
         .anim_op_json("keyframe", &json!({"tracks": tracks}).to_string())
-        .map_err(map_shim_err)?;
+        .map_err(map_shim_err);
+    for obj in &hidden {
+        engine
+            .rna_set_bool(&format!("{}.hide_viewport", rna_key(obj)), true)
+            .map_err(map_shim_err)?;
+    }
+    let raw = result?;
     serde_json::from_str(&raw).map_err(|e| {
         CommandError::new(
             ErrorCode::InternalError,
