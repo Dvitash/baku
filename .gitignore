@@ -14,3 +14,4 @@ bench_out/
 *.blend1
 /tmp/
 node_modules/
+.tear-failures/
