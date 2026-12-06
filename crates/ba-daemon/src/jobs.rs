@@ -442,6 +442,11 @@ impl JobQueue {
             .get(job_id)
             .map(|job| job_view(job, true, queue_position(&g, job)))
             .unwrap_or(Value::Null);
+        if info.was_queued {
+            // A queued cancel is terminal, so retention applies here too
+            // (submit and finish trim; cancelling must not leak finished records).
+            self.trim(&mut g);
+        }
         drop(g);
         self.changed.notify_all();
         Ok((view, info))
@@ -942,6 +947,37 @@ mod tests {
         assert!(list["total"].as_u64().unwrap() <= 8);
         assert_eq!(list["running"], 0);
         assert_eq!(list["queued"], 0);
+    }
+
+    #[test]
+    fn cancelling_queued_jobs_keeps_finished_records_within_capacity() {
+        let queue = JobQueue::new(8);
+        let jobs: Vec<_> = (0..14)
+            .map(|_| queue.submit(new_job("render.frame", 5)))
+            .collect();
+
+        // Every record is still queued (active), so submit alone cannot trim.
+        for job in jobs.iter().take(9) {
+            let (view, info) = queue.cancel(&job.id).unwrap();
+            assert!(info.was_queued);
+            assert_eq!(view["state"], "cancelled");
+        }
+
+        let list = queue.list(&cmd_jobs::JobFilter::default()).unwrap();
+        assert!(
+            list["total"].as_u64().unwrap() <= 8,
+            "cancelling queued jobs must keep finished records within the cap, total is {}",
+            list["total"]
+        );
+        let cancelled = queue
+            .list(&cmd_jobs::JobFilter {
+                state: Some("cancelled".to_string()),
+                ..Default::default()
+            })
+            .unwrap();
+        assert!(cancelled["count"].as_u64().unwrap() <= 8);
+        // Trimming never evicts an active job.
+        assert_eq!(list["queued"], 5);
     }
 
     #[test]
