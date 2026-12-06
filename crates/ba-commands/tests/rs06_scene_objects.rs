@@ -762,6 +762,20 @@ fn rs06_scene_objects_mesh() {
         "warnings must not fail validation: {report}"
     );
     assert_eq!(report["error_count"], 0);
+    // Zero scale is a note, not a warning: it is a common way to hide an object.
+    let zero = report["issues"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|i| i["code"] == "zero_scale")
+        .expect("zero_scale note");
+    assert_eq!(zero["severity"], "info", "{zero}");
+    assert_eq!(zero["object"], "Kid");
+    assert!(
+        zero["message"].as_str().unwrap().contains("hide_render"),
+        "{zero}"
+    );
+    assert_eq!(report["info_count"], 1, "{report}");
     let codes = issue_codes(&report);
     for expected in [
         "zero_scale",

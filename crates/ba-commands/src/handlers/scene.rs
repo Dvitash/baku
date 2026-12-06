@@ -1079,10 +1079,15 @@ pub fn handle_validate(
                 if !axes.is_empty() {
                     push_issue(
                         &mut issues,
-                        "warning",
+                        "info",
                         "zero_scale",
                         Some(name),
-                        format!("Object '{name}' has zero scale on axis {}", axes.join(",")),
+                        format!(
+                            "Object '{name}' has zero scale on axis {}. If that is meant to \
+                             hide it, hide_render / hide_viewport hide it without changing \
+                             its transform",
+                            axes.join(",")
+                        ),
                     );
                 }
             }
@@ -1143,11 +1148,16 @@ pub fn handle_validate(
         .iter()
         .filter(|i| i.get("severity").and_then(Value::as_str) == Some("error"))
         .count();
-    let warning_count = issues.len() - error_count;
+    let warning_count = issues
+        .iter()
+        .filter(|i| i.get("severity").and_then(Value::as_str) == Some("warning"))
+        .count();
+    let info_count = issues.len() - error_count - warning_count;
     Ok(json!({
         "ok": error_count == 0,
         "error_count": error_count,
         "warning_count": warning_count,
+        "info_count": info_count,
         "issues": issues,
     }))
 }
