@@ -6323,19 +6323,22 @@ Also accepts the [job options](#job-options) to run as a background job.
 | `collections[].name` | string | — |
 | `collections[].objects` | array<string> | — |
 | `collections[].parent` | null | string | — |
+| `compact` | boolean | Present on compact results; collections is then empty. |
 | `engine` | string | — |
 | `fps` | integer | — |
 | `frame_current` | integer | — |
 | `frame_end` | integer | — |
 | `frame_start` | integer | — |
 | `materials` | array<string> | — |
-| `objects` | array<object> | — |
+| `objects` | array<object> | Full rows, or with compact=true compact rows (modifiers_count and drivers_count instead of hide_render, modifiers, constraints and materials). |
 | `objects[].constraints` | array<object> | — |
 | `objects[].custom_props` | object | Custom ID properties as raw JSON-serializable values. |
+| `objects[].drivers_count` | integer | — |
 | `objects[].hide_render` | boolean | — |
 | `objects[].location` | array<number> (items >= 3, items <= 3) | — |
 | `objects[].materials` | array<null | string> | Material name per slot (null for an empty slot), in slot order. |
 | `objects[].modifiers` | array<object> | — |
+| `objects[].modifiers_count` | integer | — |
 | `objects[].name` | string | — |
 | `objects[].parent` | null | string | — |
 | `objects[].rotation_euler` | array<number> (items >= 3, items <= 3) | — |

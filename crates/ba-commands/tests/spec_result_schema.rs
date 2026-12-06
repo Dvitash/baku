@@ -290,12 +290,20 @@ fn every_safe_command_result_matches_its_result_schema() {
         }
     }
 
-    // python.exec / python.run_file are listed as side-effecting above, so their documented
-    // examples are skipped; a harmless script must still produce a result that matches the
-    // published schema (this is where python.exec's missing `timed_out` went unseen).
+    // python.exec / python.run_file, ops.call and session.save/open are listed as side-effecting
+    // above, so their documented examples are skipped; a harmless call must still produce a
+    // result that matches the published schema (this is where python.exec's missing
+    // `timed_out` went unseen).
     let script = dir.join("probe.py");
     fs::write(&script, "result = {'ok': True}\n").unwrap();
+    let blend = dir.join("probe.blend").to_string_lossy().into_owned();
     for (cmd, params) in [
+        (
+            "ops.call",
+            json!({"op": "mesh.primitive_cube_add", "args": {"size": 2.0}}),
+        ),
+        ("session.save", json!({"path": blend})),
+        ("session.open", json!({"path": blend})),
         ("python.exec", json!({"code": "result = {'ok': True}"})),
         (
             "python.run_file",
@@ -314,6 +322,64 @@ fn every_safe_command_result_matches_its_result_schema() {
             truncate(&result)
         );
         results += 1;
+    }
+
+    // Documented examples cover only some scene.inspect variants: every combination of
+    // compact and include_bounds (and the filters) must match on a scene with the detail
+    // each row shape reports (modifier, constraint, material, parent).
+    reset_scene(&engine);
+    for (cmd, params) in [
+        ("object.create", json!({"type": "cube", "name": "Body"})),
+        (
+            "object.create",
+            json!({"type": "empty", "name": "Rig", "parent": "Body"}),
+        ),
+        ("object.create", json!({"type": "camera", "name": "Camera"})),
+        ("modifier.add", json!({"object": "Body", "type": "SUBSURF"})),
+        (
+            "constraint.add",
+            json!({"object": "Camera", "type": "TRACK_TO", "target": "Body"}),
+        ),
+        ("material.create", json!({"name": "Mat"})),
+        (
+            "material.assign",
+            json!({"object": "Body", "material": "Mat"}),
+        ),
+    ] {
+        handlers
+            .dispatch(cmd, &params, &engine, &mut state, &mut cfg, &specs)
+            .unwrap_or_else(|error| panic!("{cmd} failed: {} ({:?})", error.message, error.code));
+    }
+    let spec = specs.get("scene.inspect").unwrap();
+    for compact in [false, true] {
+        for extra in [
+            json!({}),
+            json!({"include_bounds": true}),
+            json!({"type_filter": "MESH"}),
+            json!({"name_prefix": "R", "limit": 1}),
+            json!({"limit": 0}),
+        ] {
+            let mut params = extra.clone();
+            params["compact"] = json!(compact);
+            let result = handlers
+                .dispatch(
+                    "scene.inspect",
+                    &params,
+                    &engine,
+                    &mut state,
+                    &mut cfg,
+                    &specs,
+                )
+                .unwrap_or_else(|error| panic!("scene.inspect {params}: {}", error.message));
+            let errs = schema_errors(spec, &result);
+            assert!(
+                errs.is_empty(),
+                "scene.inspect {params} does not match its result_schema: {}\n  result: {}",
+                errs.join("; "),
+                truncate(&result)
+            );
+            results += 1;
+        }
     }
 
     set_config_path_override(None);

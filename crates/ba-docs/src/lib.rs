@@ -406,22 +406,63 @@ fn flatten_properties(
                 .unwrap_or_default();
             flatten_properties(&name, nested, &nested_required, depth_left - 1, rows);
         } else if let Some(items) = value.get("items")
-            && let Some(nested) = items.get("properties").and_then(Value::as_object)
+            && let Some((nested, nested_required)) = item_properties(items)
         {
-            let nested_required: Vec<&str> = items
-                .get("required")
-                .and_then(Value::as_array)
-                .map(|a| a.iter().filter_map(Value::as_str).collect())
-                .unwrap_or_default();
+            let nested_required: Vec<&str> = nested_required.iter().map(String::as_str).collect();
             flatten_properties(
                 &format!("{name}[]"),
-                nested,
+                &nested,
                 &nested_required,
                 depth_left - 1,
                 rows,
             );
         }
     }
+}
+
+/// Properties of an array's item schema: its own, or for an `anyOf`/`oneOf` of object
+/// shapes that agree on every key they share the union of the branches', required where
+/// every branch requires it. Branches that disagree (a discriminated union) list nothing.
+fn item_properties(items: &Value) -> Option<(serde_json::Map<String, Value>, Vec<String>)> {
+    let branches: Vec<&Value> = if items.get("properties").is_some() {
+        vec![items]
+    } else {
+        items
+            .get("anyOf")
+            .or_else(|| items.get("oneOf"))
+            .and_then(Value::as_array)?
+            .iter()
+            .filter(|branch| branch.get("properties").is_some())
+            .collect()
+    };
+    let mut props = serde_json::Map::new();
+    let mut required: Option<Vec<String>> = None;
+    for branch in &branches {
+        for (key, value) in branch["properties"].as_object()? {
+            match props.get(key) {
+                None => {
+                    props.insert(key.clone(), value.clone());
+                }
+                Some(prev) if prev != value => return None,
+                Some(_) => {}
+            }
+        }
+        let own: Vec<String> = branch
+            .get("required")
+            .and_then(Value::as_array)
+            .map(|a| {
+                a.iter()
+                    .filter_map(Value::as_str)
+                    .map(str::to_string)
+                    .collect()
+            })
+            .unwrap_or_default();
+        required = Some(match required {
+            Some(prev) => prev.into_iter().filter(|key| own.contains(key)).collect(),
+            None => own,
+        });
+    }
+    (!props.is_empty()).then(|| (props, required.unwrap_or_default()))
 }
 
 fn property_description(value: &Value) -> String {
@@ -576,5 +617,38 @@ fn plane_label(plane: CommandPlane) -> &'static str {
     match plane {
         CommandPlane::Scene => "scene (runs after the jobs queued before it)",
         CommandPlane::Control => "control (answered while jobs run)",
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn array_item_alternatives_list_their_shared_fields() {
+        let name = json!({"type": "string"});
+        let rows = schema_rows(
+            &json!({"properties": {"rows": {"type": "array", "items": {"anyOf": [
+                {"properties": {"name": name, "full": {"type": "integer"}}, "required": ["name", "full"]},
+                {"properties": {"name": name, "count": {"type": "integer"}}, "required": ["name", "count"]}
+            ]}}}}),
+            3,
+        );
+        let names: Vec<&str> = rows.iter().map(|row| row.name.as_str()).collect();
+        assert_eq!(
+            names,
+            ["rows", "rows[].count", "rows[].full", "rows[].name"]
+        );
+
+        // A discriminated union (op differs per branch) lists no item rows.
+        let rows = schema_rows(
+            &json!({"properties": {"ops": {"type": "array", "items": {"anyOf": [
+                {"properties": {"op": {"const": "a"}}},
+                {"properties": {"op": {"const": "b"}}}
+            ]}}}}),
+            3,
+        );
+        assert_eq!(rows.len(), 1);
     }
 }

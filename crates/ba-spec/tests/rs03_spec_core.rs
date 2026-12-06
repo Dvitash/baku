@@ -613,11 +613,15 @@ fn result_schemas_expose_documented_fields() {
             .any(|value| value == "session_id")
     );
 
+    // Full and compact object rows both carry world_bbox.
     let scene_inspect = registry().get("scene.inspect").unwrap();
-    assert!(
-        scene_inspect.result_schema["properties"]["objects"]["items"]["properties"]["world_bbox"]
-            .is_object()
-    );
+    let rows = scene_inspect.result_schema["properties"]["objects"]["items"]["anyOf"]
+        .as_array()
+        .unwrap();
+    assert_eq!(rows.len(), 2);
+    for row in rows {
+        assert!(row["properties"]["world_bbox"].is_object());
+    }
 }
 
 #[test]

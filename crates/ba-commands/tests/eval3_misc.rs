@@ -22,14 +22,11 @@ fn diff_samples_and_frame_camera() {
         let out = handlers
             .dispatch(cmd, &params, &eng, &mut state, &mut cfg, &specs)
             .unwrap_or_else(|e| panic!("{cmd} failed: {e:?}"));
-        // Compact scene.inspect rows are a reduced field set the schema does not describe.
-        if params["compact"] != true {
-            let errors = ba_spec::validate_params(&out, &specs.get(cmd).unwrap().result_schema);
-            assert!(
-                errors.is_empty(),
-                "{cmd} result vs schema: {errors:?}\n{out}"
-            );
-        }
+        let errors = ba_spec::validate_params(&out, &specs.get(cmd).unwrap().result_schema);
+        assert!(
+            errors.is_empty(),
+            "{cmd} result vs schema: {errors:?}\n{out}"
+        );
         out
     };
     ok("session.reset", json!({}));

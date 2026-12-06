@@ -82,6 +82,32 @@ fn object_summary() -> Value {
     })
 }
 
+/// Object row of scene.inspect compact=true: the C scene summary, with counts instead of
+/// the render visibility, modifier, constraint and material detail of a full row.
+fn compact_object_summary() -> Value {
+    let full = object_summary();
+    let mut props = serde_json::Map::new();
+    for key in [
+        "name",
+        "type",
+        "location",
+        "rotation_euler",
+        "scale",
+        "parent",
+        "custom_props",
+        "world_bbox",
+    ] {
+        props.insert(key.into(), full["properties"][key].clone());
+    }
+    props.insert("modifiers_count".into(), json!({"type": "integer"}));
+    props.insert("drivers_count".into(), json!({"type": "integer"}));
+    json!({
+        "type": "object",
+        "properties": props,
+        "required": ["name", "type", "location", "rotation_euler", "scale", "parent", "modifiers_count", "drivers_count", "custom_props"]
+    })
+}
+
 fn custom_prop_detail() -> Value {
     json!({
         "type": "object",
@@ -264,8 +290,13 @@ pub fn specs() -> Vec<CommandSpec> {
                         }
                     },
                     "materials": {"type": "array", "items": {"type": "string"}},
-                    "objects": {"type": "array", "items": object_summary()},
-                    "objects_total": {"type": "integer", "description": "Object count in the scene before filters."}
+                    "objects": {
+                        "type": "array",
+                        "description": "Full rows, or with compact=true compact rows (modifiers_count and drivers_count instead of hide_render, modifiers, constraints and materials).",
+                        "items": {"anyOf": [object_summary(), compact_object_summary()]}
+                    },
+                    "objects_total": {"type": "integer", "description": "Object count in the scene before filters."},
+                    "compact": {"type": "boolean", "const": true, "description": "Present on compact results; collections is then empty."}
                 },
                 "required": ["scene_name", "frame_current", "frame_start", "frame_end", "fps", "engine", "resolution", "samples", "camera", "world", "collections", "materials", "objects"]
             }),
