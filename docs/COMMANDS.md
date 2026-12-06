@@ -120,7 +120,7 @@ Every command is reachable over the Unix-socket JSON-RPC protocol, the `ba` CLI,
 
 Disable an enabled add-on or extension by module id.
 
-**Description:** Unregisters a legacy add-on module or Blender 5.x extension package id from the running session: its operators, panels, node types and importers/exporters stop being available. The call is idempotent: disabling an already-disabled module succeeds and reports enabled=false. It never uninstalls files; use addon.install to reinstall or update. Preferences are only written when save_userpref=true.
+**Description:** Unregisters a legacy add-on module or Blender 5.x extension package id from the running session: its operators, panels, node types and importers/exporters stop being available. The call is idempotent: disabling an already-disabled module succeeds and reports enabled=false. It never uninstalls files; use addon.install to reinstall or update. It changes the running session only: the user preferences file is written only when save_userpref=true, and result.userpref_saved says whether it was.
 
 **When to use:** Use to free memory, avoid operator name collisions, or reproduce a clean factory state before testing. Use addon.list to confirm the resulting state; addon.enable to re-enable.
 
@@ -142,9 +142,11 @@ Disable an enabled add-on or extension by module id.
 
 | Field | Type | Description |
 | --- | --- | --- |
-| `enabled` | boolean | — |
-| `module` | string | — |
-| `name` | null | string | — |
+| `changed` | boolean | False when the module was already disabled. |
+| `enabled` | boolean | Always false on success. |
+| `module` | string | Module id that was disabled. |
+| `name` | null | string | Human name from bl_info/manifest, null when it has none. |
+| `userpref_saved` | boolean | True only when save_userpref=true wrote the user preferences file. |
 | `warnings` | array<string> | Human-readable warnings (missing dependencies, version incompatibility). |
 
 #### Examples
@@ -162,7 +164,7 @@ Disable an enabled add-on or extension by module id.
 
 Enable an installed add-on or extension by module id.
 
-**Description:** Enables a legacy add-on module (for example 'io_scene_gltf2') or a Blender 5.x extension package id. Enabling registers the add-on's operators, panels, node types and importers/exporters in-process, so subsequent schema.search, ops.call, asset.import and asset.export calls can use them. The call is idempotent: enabling an already-enabled module succeeds and reports enabled=true. Missing modules return NOT_FOUND with close matches; dependency or version failures return BLENDER_ERROR plus warnings. Preferences are only written when save_userpref=true. Use addon.disable for the reverse and addon.install to add a new module.
+**Description:** Enables a legacy add-on module (for example 'io_scene_gltf2') or a Blender 5.x extension package id. Enabling registers the add-on's operators, panels, node types and importers/exporters in-process, so subsequent schema.search, ops.call, asset.import and asset.export calls can use them. The call is idempotent: enabling an already-enabled module succeeds and reports enabled=true. Missing modules return NOT_FOUND with close matches; dependency or version failures return BLENDER_ERROR plus warnings. It changes the running session only: the user preferences file (shared with the user's Blender and other daemons) is written only when save_userpref=true, and result.userpref_saved says whether it was. Use addon.disable for the reverse and addon.install to add a new module.
 
 **When to use:** Use to activate a bundled or previously installed add-on/extension needed by later commands (for example a glTF or FBX importer or a Python-implemented operator). Use ops.call for add-on operators once enabled, and addon.install when the module is not installed yet.
 
@@ -184,9 +186,11 @@ Enable an installed add-on or extension by module id.
 
 | Field | Type | Description |
 | --- | --- | --- |
-| `enabled` | boolean | — |
-| `module` | string | — |
-| `name` | null | string | — |
+| `changed` | boolean | False when the module was already enabled. |
+| `enabled` | boolean | Always true on success. |
+| `module` | string | Module id that was enabled. |
+| `name` | null | string | Human name from bl_info/manifest, null when it has none. |
+| `userpref_saved` | boolean | True only when save_userpref=true wrote the user preferences file. |
 | `version` | null | string | — |
 | `warnings` | array<string> | Human-readable warnings (missing dependencies, version incompatibility). |
 
@@ -791,7 +795,7 @@ Free baked simulation caches for objects, or for the whole scene.
 | Parameter | Type | Required | Description |
 | --- | --- | --- | --- |
 | `all` | boolean | no | Free every bakeable cache in the scene, ignoring objects and kind.; default: false |
-| `kind` | enum("AUTO" | "POINT_CACHE" | "RIGIDBODY" | "CLOTH" | "FLUID" | "PARTICLE" | "GEONODES") | no | Simulation family to bake. AUTO discovers every supported simulation on the matching objects (rigid body world, cloth, fluid, particle systems, geometry-nodes simulation zones, generic point caches). POINT_CACHE targets any object with a bakeable Blender point cache. RIGIDBODY bakes the scene rigid-body world. CLOTH, FLUID and PARTICLE target per-object simulations. GEONODES bakes simulation zones in geometry-nodes modifiers.; default: "AUTO" |
+| `kind` | enum("AUTO" | "POINT_CACHE" | "RIGIDBODY" | "CLOTH" | "FLUID" | "PARTICLE" | "GEONODES") | no | Simulation family to bake. AUTO discovers every supported simulation on the matching objects (rigid body world, cloth, fluid, particle systems, geometry-nodes simulation zones, generic point caches). POINT_CACHE targets any object with a bakeable Blender point cache. RIGIDBODY bakes the scene rigid-body world. CLOTH and PARTICLE target per-object simulations. FLUID bakes fluid domains (flow and effector objects bake through their domain); with no domain to bake it fails with INVALID_STATE. GEONODES bakes simulation zones in geometry-nodes modifiers.; default: "AUTO" |
 | `objects` | array<string (len >= 1)> | no | Object names whose caches are freed. Omit to match every object. |
 
 #### Result
@@ -802,7 +806,7 @@ Free baked simulation caches for objects, or for the whole scene.
 | `caches[].cleared` | boolean | — |
 | `caches[].object` | string | — |
 | `caches[].type` | integer | Blender PTCacheID type id. |
-| `cleared_count` | integer (min 0) | Point caches cleared, including geometry-nodes simulation caches. |
+| `cleared_count` | integer (min 0) | Point caches cleared, including fluid domain and geometry-nodes simulation caches. |
 | `elapsed_ms` | number (min 0) | — |
 | `error_count` | integer (min 0) | — |
 | `errors` | array<string> | — |
@@ -853,7 +857,7 @@ Bake physics or geometry-nodes simulations for a frame range into the point cach
 | --- | --- | --- | --- |
 | `frame_end` | integer | no | Last baked frame (defaults to scene.frame_end). |
 | `frame_start` | integer | no | First baked frame (defaults to scene.frame_start). |
-| `kind` | enum("AUTO" | "POINT_CACHE" | "RIGIDBODY" | "CLOTH" | "FLUID" | "PARTICLE" | "GEONODES") | no | Simulation family to bake. AUTO discovers every supported simulation on the matching objects (rigid body world, cloth, fluid, particle systems, geometry-nodes simulation zones, generic point caches). POINT_CACHE targets any object with a bakeable Blender point cache. RIGIDBODY bakes the scene rigid-body world. CLOTH, FLUID and PARTICLE target per-object simulations. GEONODES bakes simulation zones in geometry-nodes modifiers.; default: "AUTO" |
+| `kind` | enum("AUTO" | "POINT_CACHE" | "RIGIDBODY" | "CLOTH" | "FLUID" | "PARTICLE" | "GEONODES") | no | Simulation family to bake. AUTO discovers every supported simulation on the matching objects (rigid body world, cloth, fluid, particle systems, geometry-nodes simulation zones, generic point caches). POINT_CACHE targets any object with a bakeable Blender point cache. RIGIDBODY bakes the scene rigid-body world. CLOTH and PARTICLE target per-object simulations. FLUID bakes fluid domains (flow and effector objects bake through their domain); with no domain to bake it fails with INVALID_STATE. GEONODES bakes simulation zones in geometry-nodes modifiers.; default: "AUTO" |
 | `objects` | array<string (len >= 1)> | no | Object names to bake. Omit or pass an empty array to bake every simulation-bearing object in the scene. |
 | `overwrite` | boolean | no | Clear an existing cache for the same object/kind before baking.; default: true |
 | `step` | integer (min 1, max 1000) | no | Cache sampling step in frames.; default: 1 |
@@ -862,15 +866,15 @@ Bake physics or geometry-nodes simulations for a frame range into the point cach
 
 | Field | Type | Description |
 | --- | --- | --- |
-| `baked` | array<object> | One row per baked point cache or geometry-nodes simulation. Geometry-nodes rows use the scene frame range, which is what Blender's simulation bake uses. |
+| `baked` | array<object> | One row per baked point cache, fluid domain or geometry-nodes simulation, each over the requested frame range. |
 | `baked[].frame_end` | integer | — |
 | `baked[].frame_start` | integer | — |
-| `baked[].frames` | integer | Cached frames (frame_end - frame_start) / step + 1. |
+| `baked[].frames` | integer | Cached frames: (frame_end - frame_start) / step + 1 for point caches; FLUID and GEONODES simulations cache every frame of the range (step does not apply). |
 | `baked[].kind` | enum("AUTO" | "POINT_CACHE" | "RIGIDBODY" | "CLOTH" | "FLUID" | "PARTICLE" | "GEONODES") | — |
 | `baked[].ms` | number | Bake wall time for this object/cache in milliseconds. |
 | `baked[].object` | string | — |
 | `count` | integer (min 0) | Caches baked by this call (rows in baked). |
-| `errors` | array<string> | Caches that matched but did not bake. |
+| `errors` | array<string> | Caches that matched but did not bake. When nothing baked or was skipped and this is non-empty, the call fails with BLENDER_ERROR instead. |
 | `frame_range` | array<integer> (items >= 2, items <= 2) | Inclusive [frame_start, frame_end] that was requested. |
 | `requested_objects` | array<string> | Object filter from the request; empty means every object. |
 | `skipped` | array<object> | Caches left as they were: already baked and overwrite=false. |

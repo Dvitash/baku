@@ -90,7 +90,7 @@ pub fn specs() -> Vec<CommandSpec> {
             name: "addon.enable".into(),
             category: "addon".into(),
             summary: "Enable an installed add-on or extension by module id.".into(),
-            description: "Enables a legacy add-on module (for example 'io_scene_gltf2') or a Blender 5.x extension package id. Enabling registers the add-on's operators, panels, node types and importers/exporters in-process, so subsequent schema.search, ops.call, asset.import and asset.export calls can use them. The call is idempotent: enabling an already-enabled module succeeds and reports enabled=true. Missing modules return NOT_FOUND with close matches; dependency or version failures return BLENDER_ERROR plus warnings. Preferences are only written when save_userpref=true. Use addon.disable for the reverse and addon.install to add a new module.".into(),
+            description: "Enables a legacy add-on module (for example 'io_scene_gltf2') or a Blender 5.x extension package id. Enabling registers the add-on's operators, panels, node types and importers/exporters in-process, so subsequent schema.search, ops.call, asset.import and asset.export calls can use them. The call is idempotent: enabling an already-enabled module succeeds and reports enabled=true. Missing modules return NOT_FOUND with close matches; dependency or version failures return BLENDER_ERROR plus warnings. It changes the running session only: the user preferences file (shared with the user's Blender and other daemons) is written only when save_userpref=true, and result.userpref_saved says whether it was. Use addon.disable for the reverse and addon.install to add a new module.".into(),
             when_to_use: "Use to activate a bundled or previously installed add-on/extension needed by later commands (for example a glTF or FBX importer or a Python-implemented operator). Use ops.call for add-on operators once enabled, and addon.install when the module is not installed yet.".into(),
             side_effects: "Imports and executes the add-on's Python registration code, adds operators/panels/node types to the running session, and may run its handlers. With save_userpref=true it writes the user preferences file. Marks the scene dirty only because add-on handlers may touch scene data.".into(),
             cost_hint: "~1-50 ms depending on the add-on's registration work".into(),
@@ -114,13 +114,15 @@ pub fn specs() -> Vec<CommandSpec> {
             result_schema: json!({
                 "type": "object",
                 "properties": {
-                    "module": {"type": "string"},
-                    "name": {"type": ["string", "null"]},
+                    "module": {"type": "string", "description": "Module id that was enabled."},
+                    "name": {"type": ["string", "null"], "description": "Human name from bl_info/manifest, null when it has none."},
                     "version": {"type": ["string", "null"]},
-                    "enabled": {"type": "boolean"},
+                    "enabled": {"type": "boolean", "description": "Always true on success."},
+                    "changed": {"type": "boolean", "description": "False when the module was already enabled."},
+                    "userpref_saved": {"type": "boolean", "description": "True only when save_userpref=true wrote the user preferences file."},
                     "warnings": warnings_schema()
                 },
-                "required": ["module", "enabled", "warnings"],
+                "required": ["module", "name", "version", "enabled", "changed", "userpref_saved", "warnings"],
                 "additionalProperties": false
             }),
             examples: vec![
@@ -141,7 +143,7 @@ pub fn specs() -> Vec<CommandSpec> {
             name: "addon.disable".into(),
             category: "addon".into(),
             summary: "Disable an enabled add-on or extension by module id.".into(),
-            description: "Unregisters a legacy add-on module or Blender 5.x extension package id from the running session: its operators, panels, node types and importers/exporters stop being available. The call is idempotent: disabling an already-disabled module succeeds and reports enabled=false. It never uninstalls files; use addon.install to reinstall or update. Preferences are only written when save_userpref=true.".into(),
+            description: "Unregisters a legacy add-on module or Blender 5.x extension package id from the running session: its operators, panels, node types and importers/exporters stop being available. The call is idempotent: disabling an already-disabled module succeeds and reports enabled=false. It never uninstalls files; use addon.install to reinstall or update. It changes the running session only: the user preferences file is written only when save_userpref=true, and result.userpref_saved says whether it was.".into(),
             when_to_use: "Use to free memory, avoid operator name collisions, or reproduce a clean factory state before testing. Use addon.list to confirm the resulting state; addon.enable to re-enable.".into(),
             side_effects: "Runs the add-on's unregister code, removing its UI, operators and node types from the session. With save_userpref=true it writes the user preferences file. Data created by the add-on remains in the scene.".into(),
             cost_hint: "~1-20 ms".into(),
@@ -165,12 +167,14 @@ pub fn specs() -> Vec<CommandSpec> {
             result_schema: json!({
                 "type": "object",
                 "properties": {
-                    "module": {"type": "string"},
-                    "name": {"type": ["string", "null"]},
-                    "enabled": {"type": "boolean"},
+                    "module": {"type": "string", "description": "Module id that was disabled."},
+                    "name": {"type": ["string", "null"], "description": "Human name from bl_info/manifest, null when it has none."},
+                    "enabled": {"type": "boolean", "description": "Always false on success."},
+                    "changed": {"type": "boolean", "description": "False when the module was already disabled."},
+                    "userpref_saved": {"type": "boolean", "description": "True only when save_userpref=true wrote the user preferences file."},
                     "warnings": warnings_schema()
                 },
-                "required": ["module", "enabled", "warnings"],
+                "required": ["module", "name", "enabled", "changed", "userpref_saved", "warnings"],
                 "additionalProperties": false
             }),
             examples: vec![

@@ -17,8 +17,13 @@
 //!   bake.clear:   {kind, objects: [string], all: bool}
 //! Older direct-handler aliases are still read: type/types (lowercase families) and
 //! frame_step.
-//! Point caches and Geometry Nodes simulation zones honour objects; fluid.bake_all
-//! is scene-wide (reported in result.notes when an object filter is given).
+//! Point caches, fluid domains and Geometry Nodes simulation zones all honour
+//! objects and the requested frame range. A fluid domain bakes through Blender's
+//! FLUID_OT_bake_all (synchronous when executed), with the domain's cache range set
+//! to the request. Geometry Nodes simulation bakes use the scene range, so the
+//! scene range is set to the request for the bake and restored afterwards.
+//! A bake that matched caches but baked none of them fails instead of reporting
+//! an empty success, and kind=FLUID without a fluid domain is INVALID_STATE.
 
 use crate::handlers::session::map_shim_err;
 use crate::{CommandContext, HandlerRegistry};
@@ -276,6 +281,7 @@ fn bake_physics_via_blender(
         payload["pt_types"] = json!(ids);
     }
     let want_gn = request.types.contains(&"geometry_nodes");
+    let want_fluid = request.types.contains(&"fluid");
     let want_pt = request
         .types
         .iter()
@@ -322,53 +328,43 @@ fn bake_physics_via_blender(
         }
     }
 
+    if want_fluid {
+        bake_fluid(engine, request, &mut baked, &mut skipped, &mut errors)?;
+    }
+
     if want_gn {
-        // The simulation-zone bake operator uses the scene frame range.
-        let gn_start = scene_frame(engine, "scene.frame_start", 1);
-        let gn_end = scene_frame(engine, "scene.frame_end", 250);
-        let digest: Value = engine
-            .scene_state_digest_json()
-            .ok()
-            .and_then(|s| serde_json::from_str(&s).ok())
-            .unwrap_or(json!({}));
-        if let Some(objs) = digest.get("objects").and_then(Value::as_object) {
-            for (name, info) in objs {
-                if !request.objects.is_empty() && !request.objects.iter().any(|o| o == name) {
-                    continue;
-                }
-                let has_gn = info
-                    .get("modifiers")
-                    .and_then(Value::as_array)
-                    .map(|a| !a.is_empty())
-                    .unwrap_or(false)
-                    && engine
-                        .node_tree_op_json(
-                            "inspect",
-                            &json!({"target_type": "geometry_nodes", "object": name}).to_string(),
-                        )
-                        .is_ok_and(|s| !s.contains("__ba_error__"));
-                if has_gn {
-                    let started = Instant::now();
-                    match engine.op_call_json(
-                        "OBJECT_OT_simulation_nodes_cache_bake",
-                        "{}",
-                        Some(&json!({"active_object": name}).to_string()),
-                    ) {
-                        Ok(_) => baked.push(json!({
-                            "object": name,
-                            "kind": "GEONODES",
-                            "frame_start": gn_start,
-                            "frame_end": gn_end,
-                            "frames": (gn_end - gn_start + 1).max(0),
-                            "ms": round_ms(started.elapsed().as_secs_f64() * 1000.0),
-                        })),
-                        Err(error) => {
-                            errors.push(format!("{name}: GEONODES bake failed: {error:?}"))
-                        }
-                    }
-                }
+        for name in geonodes_objects(engine, request.objects) {
+            let started = Instant::now();
+            let outcome = with_scene_range(engine, request.frame_start, request.frame_end, || {
+                engine.op_call_json(
+                    "OBJECT_OT_simulation_nodes_cache_bake",
+                    "{}",
+                    Some(&json!({"active_object": name}).to_string()),
+                )
+            });
+            match outcome {
+                Ok(Ok(raw)) if op_finished(&raw) => baked.push(json!({
+                    "object": name,
+                    "kind": "GEONODES",
+                    "frame_start": request.frame_start,
+                    "frame_end": request.frame_end,
+                    "frames": request.frame_end - request.frame_start + 1,
+                    "ms": round_ms(started.elapsed().as_secs_f64() * 1000.0),
+                })),
+                Ok(Ok(raw)) => errors.push(format!("{name}: GEONODES bake did not finish: {raw}")),
+                Ok(Err(error)) => errors.push(format!("{name}: GEONODES bake failed: {error:?}")),
+                Err(error) => return Err(error),
             }
         }
+    }
+
+    if baked.is_empty() && skipped.is_empty() && !errors.is_empty() {
+        return Err(CommandError::new(
+            ErrorCode::BlenderError,
+            format!("Nothing baked: {}", errors.join("; ")),
+        )
+        .with_hint("Every matching simulation failed to bake; check the objects' physics settings and the frame range.")
+        .with_details(json!({"errors": errors, "frame_range": [request.frame_start, request.frame_end]})));
     }
 
     let total_frames: i64 = baked
@@ -386,6 +382,212 @@ fn bake_physics_via_blender(
     }))
 }
 
+/// `"name"` quoted for an RNA path subscript.
+fn rna_key(name: &str) -> String {
+    serde_json::to_string(name).unwrap_or_default()
+}
+
+fn rna_value(engine: &BlenderEngine, path: &str) -> Value {
+    engine
+        .rna_get_json(path)
+        .ok()
+        .and_then(|raw| serde_json::from_str(&raw).ok())
+        .unwrap_or(Value::Null)
+}
+
+fn op_finished(raw: &str) -> bool {
+    serde_json::from_str::<Value>(raw)
+        .ok()
+        .and_then(|value| value.get("status").cloned())
+        .and_then(|status| status.as_array().cloned())
+        .is_some_and(|status| status.iter().any(|s| s == "FINISHED"))
+}
+
+/// Scene objects (honouring the filter) with their modifier names.
+fn scene_objects(engine: &BlenderEngine, filter: &[String]) -> Vec<(String, Vec<String>)> {
+    let digest: Value = engine
+        .scene_state_digest_json()
+        .ok()
+        .and_then(|s| serde_json::from_str(&s).ok())
+        .unwrap_or(json!({}));
+    let Some(objs) = digest.get("objects").and_then(Value::as_object) else {
+        return Vec::new();
+    };
+    objs.iter()
+        .filter(|(name, _)| filter.is_empty() || filter.iter().any(|o| o == *name))
+        .map(|(name, info)| {
+            let modifiers = info
+                .get("modifiers")
+                .and_then(Value::as_array)
+                .into_iter()
+                .flatten()
+                .filter_map(|m| m.as_str().map(str::to_string))
+                .collect();
+            (name.clone(), modifiers)
+        })
+        .collect()
+}
+
+fn geonodes_objects(engine: &BlenderEngine, filter: &[String]) -> Vec<String> {
+    scene_objects(engine, filter)
+        .into_iter()
+        .filter(|(name, modifiers)| {
+            !modifiers.is_empty()
+                && engine
+                    .node_tree_op_json(
+                        "inspect",
+                        &json!({"target_type": "geometry_nodes", "object": name}).to_string(),
+                    )
+                    .is_ok_and(|s| !s.contains("__ba_error__"))
+        })
+        .map(|(name, _)| name)
+        .collect()
+}
+
+/// Fluid modifiers of the filtered objects: (object, RNA path of the modifier, fluid_type).
+fn fluid_modifiers(engine: &BlenderEngine, filter: &[String]) -> Vec<(String, String, String)> {
+    let mut out = Vec::new();
+    for (name, modifiers) in scene_objects(engine, filter) {
+        for modifier in modifiers {
+            let path = format!(
+                "objects[{}].modifiers[{}]",
+                rna_key(&name),
+                rna_key(&modifier)
+            );
+            if rna_value(engine, &format!("{path}.type")) != "FLUID" {
+                continue;
+            }
+            let fluid_type = rna_value(engine, &format!("{path}.fluid_type"));
+            out.push((
+                name.clone(),
+                path,
+                fluid_type.as_str().unwrap_or("NONE").to_string(),
+            ));
+        }
+    }
+    out
+}
+
+/// Run `f` with the scene frame range set to start..=end, then restore it.
+/// Setting start before end is always valid (RNA keeps start <= end).
+fn with_scene_range<T>(
+    engine: &BlenderEngine,
+    start: i64,
+    end: i64,
+    f: impl FnOnce() -> T,
+) -> Result<T, CommandError> {
+    let old_start = scene_frame(engine, "scene.frame_start", 1);
+    let old_end = scene_frame(engine, "scene.frame_end", 250);
+    let set = |s: i64, e: i64| -> Result<(), CommandError> {
+        engine
+            .rna_set_i32("scene.frame_start", s as i32)
+            .and_then(|_| engine.rna_set_i32("scene.frame_end", e as i32))
+            .map_err(map_shim_err)
+    };
+    set(start, end)?;
+    let out = f();
+    set(old_start, old_end)?;
+    Ok(out)
+}
+
+/// Bake every fluid domain the request selects over the requested range.
+fn bake_fluid(
+    engine: &BlenderEngine,
+    request: &BakeRequest<'_>,
+    baked: &mut Vec<Value>,
+    skipped: &mut Vec<Value>,
+    errors: &mut Vec<String>,
+) -> Result<(), CommandError> {
+    let fluids = fluid_modifiers(engine, request.objects);
+    let domains: Vec<&(String, String, String)> = fluids
+        .iter()
+        .filter(|(_, _, fluid_type)| fluid_type == "DOMAIN")
+        .collect();
+    if domains.is_empty() {
+        // AUTO quietly skips scenes without fluid; an explicit FLUID bake must not
+        // report success for nothing.
+        if request.types == ["fluid"] {
+            let others: Vec<Value> = fluids
+                .iter()
+                .map(|(object, _, fluid_type)| json!({"object": object, "fluid_type": fluid_type}))
+                .collect();
+            return Err(CommandError::new(
+                ErrorCode::InvalidState,
+                "kind=FLUID found no fluid domain to bake",
+            )
+            .with_hint("Fluid simulations bake through their DOMAIN object: pass the domain in objects (or omit objects), and add a Fluid modifier with fluid_type DOMAIN if the scene has none.")
+            .with_details(json!({"requested_objects": request.objects, "fluid_objects": others})));
+        }
+        return Ok(());
+    }
+    for (object, path, _) in domains {
+        let settings = format!("{path}.domain_settings");
+        let active = json!({"active_object": object}).to_string();
+        if rna_value(engine, &format!("{settings}.has_cache_baked_any")) == true {
+            if !request.overwrite {
+                skipped.push(json!({"object": object, "kind": "FLUID", "reason": "already_baked"}));
+                continue;
+            }
+            if let Err(error) = engine.op_call_json("FLUID_OT_free_all", "{}", Some(&active)) {
+                errors.push(format!(
+                    "{object}: could not free the old FLUID cache: {error:?}"
+                ));
+                continue;
+            }
+        }
+        let start_path = format!("{settings}.cache_frame_start");
+        let end_path = format!("{settings}.cache_frame_end");
+        // Each setter clamps against the other bound; start, end, start converges.
+        for (p, v) in [
+            (&start_path, request.frame_start),
+            (&end_path, request.frame_end),
+            (&start_path, request.frame_start),
+        ] {
+            engine.rna_set_i32(p, v as i32).map_err(map_shim_err)?;
+        }
+        if rna_value(engine, &start_path) != request.frame_start
+            || rna_value(engine, &end_path) != request.frame_end
+        {
+            errors.push(format!(
+                "{object}: FLUID domain rejected the frame range {}..{}",
+                request.frame_start, request.frame_end
+            ));
+            continue;
+        }
+        let started = Instant::now();
+        match engine.op_call_json("FLUID_OT_bake_all", "{}", Some(&active)) {
+            Ok(raw) if op_finished(&raw) => {}
+            Ok(raw) => {
+                errors.push(format!("{object}: FLUID bake did not run: {raw}"));
+                continue;
+            }
+            Err(error) => {
+                errors.push(format!("{object}: FLUID bake failed: {error:?}"));
+                continue;
+            }
+        }
+        let reached = rna_value(engine, &format!("{settings}.cache_frame_pause_data"));
+        if rna_value(engine, &format!("{settings}.has_cache_baked_data")) != true
+            || reached != request.frame_end
+        {
+            errors.push(format!(
+                "{object}: FLUID bake stopped at frame {reached} of {}",
+                request.frame_end
+            ));
+            continue;
+        }
+        baked.push(json!({
+            "object": object,
+            "kind": "FLUID",
+            "frame_start": request.frame_start,
+            "frame_end": request.frame_end,
+            "frames": request.frame_end - request.frame_start + 1,
+            "ms": round_ms(started.elapsed().as_secs_f64() * 1000.0),
+        }));
+    }
+    Ok(())
+}
+
 fn round_ms(ms: f64) -> f64 {
     (ms * 1000.0).round() / 1000.0
 }
@@ -401,6 +603,7 @@ fn bake_clear_via_blender(
         payload["pt_types"] = json!(ids);
     }
     let want_gn = request.types.contains(&"geometry_nodes");
+    let want_fluid = request.types.contains(&"fluid");
     let raw = engine
         .bake_op_json("clear", &payload.to_string())
         .map_err(map_shim_err)?;
@@ -414,6 +617,25 @@ fn bake_clear_via_blender(
         .get("cleared_count")
         .and_then(Value::as_u64)
         .unwrap_or(0);
+    if want_fluid {
+        for (object, path, fluid_type) in fluid_modifiers(engine, request.objects) {
+            if fluid_type == "DOMAIN"
+                && rna_value(
+                    engine,
+                    &format!("{path}.domain_settings.has_cache_baked_any"),
+                ) == true
+                && engine
+                    .op_call_json(
+                        "FLUID_OT_free_all",
+                        "{}",
+                        Some(&json!({"active_object": object}).to_string()),
+                    )
+                    .is_ok_and(|raw| op_finished(&raw))
+            {
+                cleared_count += 1;
+            }
+        }
+    }
     if want_gn {
         let digest: Value = engine
             .scene_state_digest_json()

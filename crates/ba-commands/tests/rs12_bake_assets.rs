@@ -7,7 +7,7 @@
 
 use ba_commands::handlers::{asset, bake};
 use ba_commands::{CommandContext, HandlerFn, HandlerRegistry, SessionState};
-use ba_protocol::{BaConfig, CommandError};
+use ba_protocol::{BaConfig, CommandError, ErrorCode};
 use ba_spec::SpecRegistry;
 use blender_sys::BlenderEngine;
 use serde_json::{Value, json};
@@ -604,7 +604,8 @@ fn bake_and_assets_in_process() {
     .expect("geonodes clear");
     assert_eq!(cleared["cleared_count"], 1, "geonodes clear: {}", cleared);
 
-    // Fluid selection without domains is a no-op with a note, not an error.
+    // kind=FLUID without a domain bakes nothing, so it fails instead of
+    // reporting an empty success.
     let fluid = call(
         &eng,
         &mut state,
@@ -614,8 +615,8 @@ fn bake_and_assets_in_process() {
         bake::handle_physics,
         json!({"kind": "FLUID", "frame_start": 1, "frame_end": 2}),
     )
-    .expect("fluid no-op");
-    assert_eq!(fluid["count"], 0);
+    .expect_err("fluid without a domain");
+    assert_eq!(fluid.code, ErrorCode::InvalidState, "{fluid:?}");
 
     // Bake validation errors.
     let bad_type = expect_err(

@@ -24,7 +24,7 @@ fn kind_schema() -> Value {
         "type": "string",
         "enum": BAKE_KINDS,
         "default": "AUTO",
-        "description": "Simulation family to bake. AUTO discovers every supported simulation on the matching objects (rigid body world, cloth, fluid, particle systems, geometry-nodes simulation zones, generic point caches). POINT_CACHE targets any object with a bakeable Blender point cache. RIGIDBODY bakes the scene rigid-body world. CLOTH, FLUID and PARTICLE target per-object simulations. GEONODES bakes simulation zones in geometry-nodes modifiers."
+        "description": "Simulation family to bake. AUTO discovers every supported simulation on the matching objects (rigid body world, cloth, fluid, particle systems, geometry-nodes simulation zones, generic point caches). POINT_CACHE targets any object with a bakeable Blender point cache. RIGIDBODY bakes the scene rigid-body world. CLOTH and PARTICLE target per-object simulations. FLUID bakes fluid domains (flow and effector objects bake through their domain); with no domain to bake it fails with INVALID_STATE. GEONODES bakes simulation zones in geometry-nodes modifiers."
     })
 }
 
@@ -36,7 +36,7 @@ fn baked_item_schema() -> Value {
             "kind": {"type": "string", "enum": BAKE_KINDS},
             "frame_start": {"type": "integer"},
             "frame_end": {"type": "integer"},
-            "frames": {"type": "integer", "description": "Cached frames (frame_end - frame_start) / step + 1."},
+            "frames": {"type": "integer", "description": "Cached frames: (frame_end - frame_start) / step + 1 for point caches; FLUID and GEONODES simulations cache every frame of the range (step does not apply)."},
             "ms": {"type": "number", "description": "Bake wall time for this object/cache in milliseconds."}
         },
         "required": ["object", "kind", "frame_start", "frame_end", "frames", "ms"],
@@ -78,7 +78,7 @@ pub fn specs() -> Vec<CommandSpec> {
                 "type": "object",
                 "properties": {
                     "count": {"type": "integer", "minimum": 0, "description": "Caches baked by this call (rows in baked)."},
-                    "baked": {"type": "array", "items": baked_item_schema(), "description": "One row per baked point cache or geometry-nodes simulation. Geometry-nodes rows use the scene frame range, which is what Blender's simulation bake uses."},
+                    "baked": {"type": "array", "items": baked_item_schema(), "description": "One row per baked point cache, fluid domain or geometry-nodes simulation, each over the requested frame range."},
                     "skipped": {
                         "type": "array",
                         "description": "Caches left as they were: already baked and overwrite=false.",
@@ -93,7 +93,7 @@ pub fn specs() -> Vec<CommandSpec> {
                             "additionalProperties": false
                         }
                     },
-                    "errors": {"type": "array", "items": {"type": "string"}, "description": "Caches that matched but did not bake."},
+                    "errors": {"type": "array", "items": {"type": "string"}, "description": "Caches that matched but did not bake. When nothing baked or was skipped and this is non-empty, the call fails with BLENDER_ERROR instead."},
                     "frame_range": {
                         "type": "array",
                         "items": {"type": "integer"},
@@ -170,7 +170,7 @@ pub fn specs() -> Vec<CommandSpec> {
                             "additionalProperties": false
                         }
                     },
-                    "cleared_count": {"type": "integer", "minimum": 0, "description": "Point caches cleared, including geometry-nodes simulation caches."},
+                    "cleared_count": {"type": "integer", "minimum": 0, "description": "Point caches cleared, including fluid domain and geometry-nodes simulation caches."},
                     "remaining_baked_point_caches": {"type": "integer", "minimum": 0, "description": "Baked point caches left after the call (0 for a complete clear)."},
                     "error_count": {"type": "integer", "minimum": 0},
                     "errors": {"type": "array", "items": {"type": "string"}},
