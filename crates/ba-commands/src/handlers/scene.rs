@@ -512,7 +512,7 @@ fn filter_object_rows(rows: &mut Vec<Value>, params: &Value) {
 
 /// Rich gather: scene-level facts plus one summary row per scene object.
 ///
-fn gather_scene_full(engine: &BlenderEngine) -> Result<Value, CommandError> {
+pub(crate) fn gather_scene_full(engine: &BlenderEngine) -> Result<Value, CommandError> {
     let raw = engine
         .inspect_op_json("scene_full", &json!({"include_bounds": false}).to_string())
         .map_err(shim_err)?;

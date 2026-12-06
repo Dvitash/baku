@@ -158,10 +158,16 @@ inspect -> snapshot (if risky) -> act -> preview / contact sheet -> inspect + va
    range), `camera.visible` (what a camera sees), `camera.fit` (a framing as a dry
    run; `apply: true` writes it), `scene.raycast` and `object.drop` (surfaces, and
    resting an object on one) and `scene.overlaps` (interpenetrating objects).
+   For a rigged character or any parented group, `include_children: true` treats
+   each listed object as itself plus its descendants with geometry (an armature
+   reads as the meshes it deforms) in `camera.project`, `camera.fit` and
+   `scene.overlaps`; `ignore_same_hierarchy: true` keeps a figure's own parts
+   out of `scene.overlaps`.
 
    ```bash
    ba camera.project --json '{"objects": ["Hero"], "frame_start": 1, "frame_end": 48}'
    ba object.drop --json '{"name": "Crate"}'
+   ba scene.overlaps --json '{"objects": ["Rig"], "against": ["Desk"], "include_children": true, "exact": true}'
    ```
 
 5. **Inspect and validate again.** `scene.inspect` or `scene.object_inspect` for

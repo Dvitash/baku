@@ -12,10 +12,11 @@ use crate::{CommandContext, HandlerRegistry};
 use ba_protocol::{CommandError, ErrorCode};
 use blender_sys::BlenderEngine;
 use serde_json::{Map, Value, json};
+use std::collections::HashMap;
 
 use super::scene::{
-    identity4, invert4, mat4_mul, matrix_to_rna, object_world_matrix, r5, require_object, rna_key,
-    round_vec3, shim_err,
+    gather_scene_full, identity4, invert4, mat4_mul, matrix_to_rna, object_world_matrix, r5,
+    require_object, rna_key, round_vec3, shim_err,
 };
 
 type V3 = [f64; 3];
@@ -527,6 +528,144 @@ fn gather(engine: &BlenderEngine, payload: Value) -> Result<Gathered, CommandErr
 }
 
 // ---------------------------------------------------------------------------
+// Hierarchies (include_children / ignore_same_hierarchy)
+// ---------------------------------------------------------------------------
+
+/// Object types with evaluated geometry; other descendants (armatures, empties, lights,
+/// cameras) only carry the hierarchy.
+const GEOMETRY_TYPES: [&str; 9] = [
+    "MESH",
+    "CURVE",
+    "SURFACE",
+    "FONT",
+    "META",
+    "VOLUME",
+    "POINTCLOUD",
+    "CURVES",
+    "GREASEPENCIL",
+];
+
+struct Node {
+    kind: String,
+    parent: Option<String>,
+    children: Vec<String>,
+    geometry: bool,
+    hide_render: bool,
+}
+
+/// Parent links of every scene object, from one scene_full gather.
+struct Hierarchy {
+    nodes: HashMap<String, Node>,
+}
+
+impl Hierarchy {
+    fn gather(engine: &BlenderEngine) -> Result<Self, CommandError> {
+        Ok(Self::from_scene(&gather_scene_full(engine)?))
+    }
+
+    fn from_scene(full: &Value) -> Self {
+        let mut nodes = HashMap::new();
+        let rows = full.get("objects").and_then(Value::as_array);
+        for o in rows.into_iter().flatten() {
+            let Some(name) = o.get("name").and_then(Value::as_str) else {
+                continue;
+            };
+            let kind = o.get("type").and_then(Value::as_str).unwrap_or("");
+            nodes.insert(
+                name.to_string(),
+                Node {
+                    kind: kind.to_string(),
+                    parent: o.get("parent").and_then(Value::as_str).map(str::to_string),
+                    children: Vec::new(),
+                    geometry: GEOMETRY_TYPES.contains(&kind),
+                    hide_render: o.get("hide_render").and_then(Value::as_bool) == Some(true),
+                },
+            );
+        }
+        let mut links: Vec<(String, String)> = nodes
+            .iter()
+            .filter_map(|(n, node)| node.parent.clone().map(|p| (p, n.clone())))
+            .collect();
+        links.sort();
+        for (parent, child) in links {
+            if let Some(p) = nodes.get_mut(&parent) {
+                p.children.push(child);
+            }
+        }
+        Hierarchy { nodes }
+    }
+
+    fn kind(&self, name: &str) -> Option<&str> {
+        self.nodes.get(name).map(|n| n.kind.as_str())
+    }
+
+    /// The object and its ancestors, nearest first.
+    fn chain<'a>(&'a self, name: &'a str) -> Vec<&'a str> {
+        let mut out = vec![name];
+        while let Some(p) = self
+            .nodes
+            .get(out[out.len() - 1])
+            .and_then(|n| n.parent.as_deref())
+        {
+            if out.contains(&p) {
+                break;
+            }
+            out.push(p);
+        }
+        out
+    }
+
+    /// What a listed object stands for with include_children: itself when it has geometry, plus
+    /// every descendant with geometry that renders (hide_render off). An object with no
+    /// geometry anywhere below it stands for itself.
+    fn members(&self, name: &str) -> Vec<String> {
+        let Some(root) = self.nodes.get(name) else {
+            return vec![name.to_string()];
+        };
+        let mut out = Vec::new();
+        if root.geometry {
+            out.push(name.to_string());
+        }
+        let mut stack: Vec<&str> = root.children.iter().rev().map(String::as_str).collect();
+        while let Some(n) = stack.pop() {
+            let Some(node) = self.nodes.get(n) else {
+                continue;
+            };
+            if node.geometry && !node.hide_render && n != name && !out.iter().any(|o| o == n) {
+                out.push(n.to_string());
+            }
+            stack.extend(node.children.iter().rev().map(String::as_str));
+        }
+        if out.is_empty() {
+            out.push(name.to_string());
+        }
+        out
+    }
+
+    /// The hierarchy an object belongs to for ignore_same_hierarchy: its nearest ancestor (or
+    /// itself) among `listed` when given, otherwise its top-level ancestor.
+    fn unit<'a>(&'a self, name: &'a str, listed: Option<&[String]>) -> &'a str {
+        let chain = self.chain(name);
+        listed
+            .and_then(|l| chain.iter().find(|n| l.iter().any(|x| x == *n)))
+            .unwrap_or(&chain[chain.len() - 1])
+    }
+}
+
+/// Unique names of every listed object's members, in order.
+fn expand_members(h: &Hierarchy, names: &[String]) -> Vec<String> {
+    let mut out: Vec<String> = Vec::new();
+    for n in names {
+        for m in h.members(n) {
+            if !out.contains(&m) {
+                out.push(m);
+            }
+        }
+    }
+    out
+}
+
+// ---------------------------------------------------------------------------
 // Projection
 // ---------------------------------------------------------------------------
 
@@ -626,6 +765,41 @@ impl Projection {
     fn fill(&self) -> Option<f64> {
         self.bounds.map(|[u0, v0, u1, v1]| (u1 - u0).max(v1 - v0))
     }
+
+    /// One projection for several: the union of the in-front extents, behind or past clip_end
+    /// only when every part is.
+    fn union(cam: &Camera, parts: &[Projection]) -> Projection {
+        let front: Vec<&Projection> = parts.iter().filter(|p| !p.behind).collect();
+        if front.is_empty() {
+            return Projection::behind_camera();
+        }
+        let mut out = Projection {
+            bounds: None,
+            persp_plane: cam.perspective().then_some(cam.plane),
+            depth: None,
+            behind: false,
+            near_clipped: parts.iter().any(|p| p.near_clipped),
+            far_clipped: front.iter().any(|p| p.far_clipped),
+            beyond_far: front.iter().all(|p| p.beyond_far),
+        };
+        for p in front {
+            if let Some(b) = p.bounds {
+                out.bounds = Some(match out.bounds {
+                    Some(u) => [
+                        u[0].min(b[0]),
+                        u[1].min(b[1]),
+                        u[2].max(b[2]),
+                        u[3].max(b[3]),
+                    ],
+                    None => b,
+                });
+            }
+            if let Some((a, b)) = p.depth {
+                widen(&mut out.depth, a, b);
+            }
+        }
+        out
+    }
 }
 
 /// Share of the view-angle extent of `bounds` (frame units) inside the frame of a perspective
@@ -724,6 +898,8 @@ struct Row {
     proj: Projection,
     distance: f64,
     source: &'static str,
+    /// Objects projected as one unit (include_children).
+    included: Option<usize>,
 }
 
 impl Row {
@@ -749,6 +925,29 @@ fn project_object(cam: &Camera, obj: &Obj) -> Row {
         proj,
         distance: length(sub(center, cam.location())),
         source,
+        included: None,
+    }
+}
+
+/// A listed object and its members (include_children) projected as one unit.
+fn project_group(cam: &Camera, name: &str, kind: &str, members: &[&Obj], exact: bool) -> Row {
+    let parts: Vec<Projection> = members
+        .iter()
+        .map(|o| project_object(cam, o).proj)
+        .collect();
+    let corners: Vec<V3> = members.iter().flat_map(|o| o.corners()).collect();
+    let (lo, hi) = aabb_of(&corners);
+    Row {
+        name: name.to_string(),
+        kind: kind.to_string(),
+        proj: Projection::union(cam, &parts),
+        distance: length(sub(scale(add(lo, hi), 0.5), cam.location())),
+        source: if exact {
+            "hierarchy_exact"
+        } else {
+            "hierarchy_bounds"
+        },
+        included: Some(members.len()),
     }
 }
 
@@ -765,7 +964,7 @@ fn pixels(b: [f64; 4], width: i64, height: i64) -> Value {
 
 fn row_json(row: &Row, width: i64, height: i64) -> Value {
     let p = &row.proj;
-    json!({
+    let mut out = json!({
         "name": row.name,
         "type": row.kind,
         "in_frame": row.in_frame(),
@@ -779,7 +978,11 @@ fn row_json(row: &Row, width: i64, height: i64) -> Value {
         "behind_camera": p.behind,
         "clipped": p.clipped(),
         "source": row.source,
-    })
+    });
+    if let Some(n) = row.included {
+        out["included_count"] = json!(n);
+    }
+    out
 }
 
 /// Min/max summary of one object's rows over a frame range.
@@ -787,6 +990,7 @@ fn row_json(row: &Row, width: i64, height: i64) -> Value {
 struct Summary {
     kind: String,
     source: &'static str,
+    included: Option<usize>,
     frames_in_frame: u64,
     frames_behind: u64,
     visible: Option<(f64, f64)>,
@@ -818,6 +1022,7 @@ impl Summary {
         let p = &row.proj;
         self.kind = row.kind.clone();
         self.source = row.source;
+        self.included = row.included;
         self.frames_in_frame += u64::from(row.in_frame());
         self.frames_behind += u64::from(p.behind);
         widen(
@@ -850,7 +1055,7 @@ impl Summary {
             r.map(|(a, b)| json!({"min": r5(a), "max": r5(b)}))
                 .unwrap_or(Value::Null)
         };
-        json!({
+        let mut out = json!({
             "name": name,
             "type": self.kind,
             "in_frame": self.frames_in_frame > 0,
@@ -865,7 +1070,11 @@ impl Summary {
             "depth": self.depth.map(|(a, b)| json!([r5(a), r5(b)])),
             "clipped": self.clipped,
             "source": self.source,
-        })
+        });
+        if let Some(n) = self.included {
+            out["included_count"] = json!(n);
+        }
+        out
     }
 }
 
@@ -907,7 +1116,20 @@ fn camera_payload(params: &Value) -> Map<String, Value> {
 
 pub fn handle_project(ctx: &mut CommandContext<'_>, params: &Value) -> Result<Value, CommandError> {
     let mut payload = camera_payload(params);
-    if let Some(objects) = str_list(params, "objects") {
+    let listed = str_list(params, "objects");
+    // include_children: one (name, type, members) group per listed object.
+    let mut groups = Vec::new();
+    if bool_param(params, "include_children") {
+        let listed = listed.as_ref().filter(|l| !l.is_empty()).ok_or_else(|| {
+            validation("include_children needs the objects to project in 'objects'")
+        })?;
+        let h = Hierarchy::gather(ctx.engine)?;
+        for n in listed {
+            let kind = h.kind(n).unwrap_or("").to_string();
+            groups.push((n.clone(), kind, h.members(n)));
+        }
+        payload.insert("objects".into(), json!(expand_members(&h, listed)));
+    } else if let Some(objects) = &listed {
         payload.insert("objects".into(), json!(objects));
     }
     if let Some(frames) = frames_param(ctx.engine, params)? {
@@ -915,6 +1137,7 @@ pub fn handle_project(ctx: &mut CommandContext<'_>, params: &Value) -> Result<Va
     }
     let g = gather(ctx.engine, Value::Object(payload))?;
     let camera = g.camera.clone().unwrap_or_default();
+    let exact = bool_param(params, "exact");
     let per_frame = bool_param(params, "per_frame");
     let range = g.frames.len() > 1;
     let mut summaries: Vec<(String, Summary)> = Vec::new();
@@ -922,17 +1145,35 @@ pub fn handle_project(ctx: &mut CommandContext<'_>, params: &Value) -> Result<Va
     let mut frame_rows = Vec::new();
     for frame in &g.frames {
         let cam = frame_camera(frame, &camera)?;
+        let projected: Vec<Row> = if groups.is_empty() {
+            frame
+                .objects
+                .iter()
+                .map(|o| project_object(cam, o))
+                .collect()
+        } else {
+            groups
+                .iter()
+                .map(|(name, kind, members)| {
+                    let objs: Vec<&Obj> = frame
+                        .objects
+                        .iter()
+                        .filter(|o| members.contains(&o.name))
+                        .collect();
+                    project_group(cam, name, kind, &objs, exact)
+                })
+                .collect()
+        };
         let mut rows = Vec::new();
-        for (i, obj) in frame.objects.iter().enumerate() {
-            let row = project_object(cam, obj);
+        for (i, row) in projected.iter().enumerate() {
             if range {
                 if summaries.len() <= i {
-                    summaries.push((obj.name.clone(), Summary::default()));
+                    summaries.push((row.name.clone(), Summary::default()));
                 }
-                summaries[i].1.add(&row);
+                summaries[i].1.add(row);
             }
             if per_frame || !range {
-                rows.push(row_json(&row, g.width, g.height));
+                rows.push(row_json(row, g.width, g.height));
             }
         }
         if per_frame {
@@ -1056,11 +1297,14 @@ fn fit_state(cam: &Camera, p: &Projection, axis: FillAxis) -> Value {
 }
 
 pub fn handle_fit(ctx: &mut CommandContext<'_>, params: &Value) -> Result<Value, CommandError> {
-    let objects = str_list(params, "objects").unwrap_or_default();
+    let mut objects = str_list(params, "objects").unwrap_or_default();
     if objects.is_empty() {
         return Err(validation(
             "camera.fit needs at least one name in 'objects'",
         ));
+    }
+    if bool_param(params, "include_children") {
+        objects = expand_members(&Hierarchy::gather(ctx.engine)?, &objects);
     }
     let fill = params.get("fill").and_then(Value::as_f64).unwrap_or(0.8);
     let axis = FillAxis::parse(params)?;
@@ -1392,8 +1636,24 @@ pub fn handle_overlaps(
     params: &Value,
 ) -> Result<Value, CommandError> {
     let exact = bool_param(params, "exact");
-    let objects = str_list(params, "objects");
-    let against = str_list(params, "against");
+    let mut objects = str_list(params, "objects");
+    let mut against = str_list(params, "against");
+    let include_children = bool_param(params, "include_children");
+    let ignore_same = bool_param(params, "ignore_same_hierarchy");
+    let hierarchy = if include_children || ignore_same {
+        Some(Hierarchy::gather(ctx.engine)?)
+    } else {
+        None
+    };
+    // With include_children the listed objects are the hierarchies; otherwise top-level roots.
+    let mut listed: Option<Vec<String>> = None;
+    if let Some(h) = hierarchy.as_ref().filter(|_| include_children) {
+        let mut all = objects.clone().unwrap_or_default();
+        all.extend(against.iter().flatten().cloned());
+        listed = Some(all);
+        objects = objects.map(|o| expand_members(h, &o));
+        against = against.map(|a| expand_members(h, &a));
+    }
     let mut payload = Map::new();
     // Gather the union of both sets; without 'objects' the shim lists every renderable object.
     if let Some(objects) = &objects {
@@ -1429,6 +1689,7 @@ pub fn handle_overlaps(
     let in_objects = |n: &str| objects.as_ref().is_none_or(|s| s.iter().any(|x| x == n));
     let in_against = |n: &str| against.as_ref().is_some_and(|s| s.iter().any(|x| x == n));
     let mut candidates = Vec::new();
+    let mut skipped_same = 0;
     for i in 0..objs.len() {
         for j in (i + 1)..objs.len() {
             let (a, b) = (objs[i].name.as_str(), objs[j].name.as_str());
@@ -1446,6 +1707,12 @@ pub fn handle_overlaps(
             let lo = [alo[0].max(blo[0]), alo[1].max(blo[1]), alo[2].max(blo[2])];
             let hi = [ahi[0].min(bhi[0]), ahi[1].min(bhi[1]), ahi[2].min(bhi[2])];
             if (0..3).any(|k| hi[k] < lo[k]) {
+                continue;
+            }
+            if let Some(h) = hierarchy.as_ref().filter(|_| ignore_same)
+                && h.unit(a, listed.as_deref()) == h.unit(b, listed.as_deref())
+            {
+                skipped_same += 1;
                 continue;
             }
             let volume = box_volume(lo, hi);
@@ -1511,14 +1778,18 @@ pub fn handle_overlaps(
     if let Some(limit) = params.get("limit").and_then(Value::as_u64) {
         rows.truncate(limit as usize);
     }
-    Ok(json!({
+    let mut out = json!({
         "mode": if exact { "exact" } else { "aabb" },
         "frame": g.frames[0].frame,
         "objects_checked": objs.len(),
         "aabb_candidates": candidates.len(),
         "overlap_count": overlap_count,
         "pairs": rows,
-    }))
+    });
+    if ignore_same {
+        out["skipped_same_hierarchy"] = json!(skipped_same);
+    }
+    Ok(out)
 }
 
 pub fn register(reg: &mut HandlerRegistry) {
@@ -1655,6 +1926,71 @@ mod tests {
         assert_eq!(FillAxis::Width.extent([u0, v0, u1, v1]), u1 - u0);
         assert!(FillAxis::parse(&json!({"fill_axis": "diagonal"})).is_err());
         assert_eq!(FillAxis::parse(&json!({})).unwrap(), FillAxis::Max);
+    }
+
+    #[test]
+    fn hierarchy_members_and_units() {
+        // Set > Rig (armature) > Body, Head > Hat; Set > Desk; Widget is hidden from render.
+        let o = |name: &str, kind: &str, parent: Option<&str>| json!({"name": name, "type": kind, "parent": parent, "hide_render": name == "Widget"});
+        let h = Hierarchy::from_scene(&json!({"objects": [
+            o("Set", "EMPTY", None),
+            o("Rig", "ARMATURE", Some("Set")),
+            o("Body", "MESH", Some("Rig")),
+            o("Head", "MESH", Some("Rig")),
+            o("Hat", "MESH", Some("Head")),
+            o("Widget", "MESH", Some("Rig")),
+            o("Bone", "EMPTY", Some("Rig")),
+            o("Desk", "MESH", Some("Set")),
+            o("Lamp", "LIGHT", None),
+        ]}));
+        assert_eq!(h.members("Rig"), vec!["Body", "Head", "Hat"]);
+        assert_eq!(h.members("Head"), vec!["Head", "Hat"]);
+        assert_eq!(h.members("Lamp"), vec!["Lamp"]);
+        assert_eq!(h.members("Missing"), vec!["Missing"]);
+        assert_eq!(
+            expand_members(&h, &["Head".into(), "Rig".into()]),
+            vec!["Head", "Hat", "Body"]
+        );
+        // Top-level roots: everything under Set is one hierarchy.
+        assert_eq!(h.unit("Hat", None), "Set");
+        assert_eq!(h.unit("Desk", None), "Set");
+        assert_eq!(h.unit("Lamp", None), "Lamp");
+        // Listed objects split it: the nearest listed ancestor wins.
+        let listed = ["Rig".to_string(), "Desk".to_string(), "Head".to_string()];
+        assert_eq!(h.unit("Body", Some(&listed)), "Rig");
+        assert_eq!(h.unit("Hat", Some(&listed)), "Head");
+        assert_eq!(h.unit("Desk", Some(&listed)), "Desk");
+        assert_eq!(h.unit("Lamp", Some(&listed)), "Lamp");
+    }
+
+    #[test]
+    fn group_projection_is_the_union_of_its_parts() {
+        let cam = persp_camera(50.0, (1000.0, 1000.0), "AUTO", (0.0, 0.0));
+        let a = project_points(
+            &cam,
+            &box_corners([-1.0, -1.0, -11.0], [0.0, 0.0, -10.0]),
+            &box_edges(),
+        );
+        let b = project_points(
+            &cam,
+            &box_corners([0.0, 0.0, -21.0], [1.0, 2.0, -20.0]),
+            &box_edges(),
+        );
+        let (ab, bb) = (a.bounds.unwrap(), b.bounds.unwrap());
+        let u = Projection::union(&cam, &[a, b, Projection::behind_camera()]);
+        assert_eq!(
+            u.bounds.unwrap(),
+            [
+                ab[0].min(bb[0]),
+                ab[1].min(bb[1]),
+                ab[2].max(bb[2]),
+                ab[3].max(bb[3])
+            ]
+        );
+        assert_eq!(u.depth, Some((10.0, 21.0)));
+        assert!(!u.behind && !u.near_clipped);
+        let behind = Projection::union(&cam, &[Projection::behind_camera()]);
+        assert!(behind.behind && behind.bounds.is_none());
     }
 
     #[test]

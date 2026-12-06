@@ -1106,6 +1106,7 @@ Compute the camera distance or focal length that frames given objects at a targe
 | `fill` | number (max 10) | no | Target share of the frame along fill_axis.; default: 0.8 |
 | `fill_axis` | enum("max" | "width" | "height") | no | What fill measures: width share, height share, or the larger of the two.; default: "max" |
 | `frame` | integer | no | Evaluate objects and camera at this frame (default: the current frame). |
+| `include_children` | boolean | no | Treat each listed object as itself plus its descendants: the group is every member's bounds. Members are those with geometry (descendants hidden from render skipped), so an armature or empty stands for its meshes.; default: false |
 | `mode` | enum("distance" | "lens") | no | distance moves the camera (perspective only); lens changes the focal length, or ortho_scale for orthographic cameras.; default: "distance" |
 | `objects` | array<string (len >= 1)> | yes | Objects to frame (their world bounding boxes together). |
 
@@ -1171,7 +1172,7 @@ Also accepts the [job options](#job-options) to run as a background job.
 
 Report where given objects land in a camera's frame (screen bounds, coverage, cropping, behind the camera) at one frame or across a range, without rendering. Use camera.visible to list everything in shot.
 
-**Description:** Projects objects through a camera using Blender's view plane (resolution and pixel aspect, sensor fit, lens shift, perspective or orthographic) and reports per object the frame-space and pixel bounds, the share of its projected extent inside the frame, the share of the frame it covers, which frame edges crop it, its distance and depth, and whether it is behind the camera or crosses the clip range. Frame coordinates follow bpy_extras.object_utils.world_to_camera_view (0..1, bottom-left origin); pixels use the image's top-left origin. By default the eight world bounding-box corners are projected (parts behind the camera are clipped at the near plane); exact=true projects every evaluated mesh vertex, plus where mesh edges cross the near plane. frame evaluates one frame; frame_start/frame_end/frame_step evaluate a range and return one min/max summary row per object, plus per-frame rows with per_frame=true. Geometry is evaluated with viewport settings; occlusion is not considered.
+**Description:** Projects objects through a camera using Blender's view plane (resolution and pixel aspect, sensor fit, lens shift, perspective or orthographic) and reports per object the frame-space and pixel bounds, the share of its projected extent inside the frame, the share of the frame it covers, which frame edges crop it, its distance and depth, and whether it is behind the camera or crosses the clip range. Frame coordinates follow bpy_extras.object_utils.world_to_camera_view (0..1, bottom-left origin); pixels use the image's top-left origin. By default the eight world bounding-box corners are projected (parts behind the camera are clipped at the near plane); exact=true projects every evaluated mesh vertex, plus where mesh edges cross the near plane. frame evaluates one frame; include_children=true projects each listed object together with its descendants as one unit (the evaluated geometry of the object and every descendant with geometry, so an armature reads as the meshes it deforms rather than its bones), reported under the listed name with source hierarchy_bounds or hierarchy_exact and included_count. frame_start/frame_end/frame_step evaluate a range and return one min/max summary row per object, plus per-frame rows with per_frame=true. Geometry is evaluated with viewport settings; occlusion is not considered.
 
 **When to use:** Use to check framing without rendering: is the subject in shot, cropped, too small, or behind the camera across a shot. Use camera.visible to list what a camera sees, camera.fit to compute a framing, and scene.object_inspect for raw world bounds.
 
@@ -1192,6 +1193,7 @@ Report where given objects land in a camera's frame (screen bounds, coverage, cr
 | `frame_end` | integer | no | Last frame of a range (defaults to the scene end when only frame_start is given). |
 | `frame_start` | integer | no | First frame of a range (defaults to the scene start when only frame_end is given). |
 | `frame_step` | integer (min 1) | no | Step through the range.; default: 1 |
+| `include_children` | boolean | no | Treat each listed object as itself plus its descendants: one row per listed object for the union of its members (needs objects). Members are those with geometry (descendants hidden from render skipped), so an armature or empty stands for its meshes.; default: false |
 | `objects` | array<string (len >= 1)> | no | Objects to project. Defaults to every renderable geometry object of the view layer. |
 | `per_frame` | boolean | no | With a range, also return one row per object per frame.; default: false |
 
@@ -1216,9 +1218,10 @@ Also accepts the [job options](#job-options) to run as a background job.
 | `objects[].frames_behind` | integer | Frames in which the object is entirely behind the camera. Range rows only. |
 | `objects[].frames_in_frame` | integer | Frames in which the object is in frame. Range rows only. |
 | `objects[].in_frame` | boolean | Some of the object is inside the frame (in any frame of a range). |
+| `objects[].included_count` | integer | include_children: objects projected as this one unit. |
 | `objects[].name` | string | — |
 | `objects[].pixels` | array<number> (items >= 4, items <= 4) | null | The same extent in render pixels [x_min, y_min, x_max, y_max] with the image's top-left origin (resolution times percentage). |
-| `objects[].source` | enum("bounds" | "mesh" | "origin") | What was projected: bounding-box corners, evaluated mesh vertices (exact), or the origin of an object without bounds. |
+| `objects[].source` | enum("bounds" | "mesh" | "origin" | "hierarchy_bounds" | "hierarchy_exact") | What was projected: bounding-box corners, evaluated mesh vertices (exact), the origin of an object without bounds, or (include_children) the union of the members' bounds or exact extents. |
 | `objects[].type` | string | — |
 | `objects[].visible_fraction` | null | number | object | Share of the object's projected extent that lies inside the frame (1 = fully in frame, 0 = out or behind). For an object crossing a perspective camera's near plane (clipped has near) the share is taken over view angles, since its projected extent grows without bound near the camera. |
 | `per_frame` | array<object> | Present with per_frame=true. |
@@ -1252,12 +1255,24 @@ Also accepts the [job options](#job-options) to run as a background job.
 }
 ```
 
+**Example 3:** (Framing of a rigged figure: the deformed meshes under the armature as one unit.)
+
+```json
+{
+  "exact": true,
+  "include_children": true,
+  "objects": [
+    "Rig"
+  ]
+}
+```
+
 <a id="cmd-camera.visible"></a>
 ### `camera.visible`
 
 List the renderable objects inside a camera's frame, largest coverage first. Use camera.project for specific objects or frame ranges and render.preview to see pixels.
 
-**Description:** Projects every renderable geometry object of the view layer (render-enabled collection and object) through the camera, keeps those with some part inside the frame and in front of the camera, and orders them by the share of the frame they cover (ties: nearest first). Rows have the same fields as camera.project. min_coverage drops small objects and limit caps the list. Uses bounding-box corners unless exact=true. Occlusion is not considered: an object hidden behind a wall still counts as in frame.
+**Description:** Projects every renderable geometry object of the view layer (render-enabled collection and object) through the camera, keeps those with some part inside the frame and in front of the camera, and orders them by the share of the frame they cover (ties: nearest first). Rows have the same fields as camera.project. min_coverage drops small objects and limit caps the list. Uses bounding-box corners unless exact=true. Each renderable object is its own row (there is no include_children here: an armature or empty is not renderable, its meshes are listed); use camera.project with include_children to treat a hierarchy as one subject. Occlusion is not considered: an object hidden behind a wall still counts as in frame.
 
 **When to use:** Use to learn what a shot contains, find stray objects in frame, or pick the dominant subject. Use camera.project for specific objects or frame ranges, and render.preview to see the actual image.
 
@@ -1298,9 +1313,10 @@ Also accepts the [job options](#job-options) to run as a background job.
 | `objects[].frames_behind` | integer | Frames in which the object is entirely behind the camera. Range rows only. |
 | `objects[].frames_in_frame` | integer | Frames in which the object is in frame. Range rows only. |
 | `objects[].in_frame` | boolean | Some of the object is inside the frame (in any frame of a range). |
+| `objects[].included_count` | integer | include_children: objects projected as this one unit. |
 | `objects[].name` | string | — |
 | `objects[].pixels` | array<number> (items >= 4, items <= 4) | null | The same extent in render pixels [x_min, y_min, x_max, y_max] with the image's top-left origin (resolution times percentage). |
-| `objects[].source` | enum("bounds" | "mesh" | "origin") | What was projected: bounding-box corners, evaluated mesh vertices (exact), or the origin of an object without bounds. |
+| `objects[].source` | enum("bounds" | "mesh" | "origin" | "hierarchy_bounds" | "hierarchy_exact") | What was projected: bounding-box corners, evaluated mesh vertices (exact), the origin of an object without bounds, or (include_children) the union of the members' bounds or exact extents. |
 | `objects[].type` | string | — |
 | `objects[].visible_fraction` | null | number | object | Share of the object's projected extent that lies inside the frame (1 = fully in frame, 0 = out or behind). For an object crossing a perspective camera's near plane (clipped has near) the share is taken over view angles, since its projected extent grows without bound near the camera. |
 | `resolution` | array<integer> (items >= 2, items <= 2) | — |
@@ -6418,7 +6434,7 @@ Also accepts the [job options](#job-options) to run as a background job.
 
 Find pairs of objects that overlap, by world bounding boxes or, with exact:true, by mesh intersection. Use scene.raycast for point and line-of-sight queries.
 
-**Description:** Tests pairs of objects for overlap. Without against, every pair within objects (default: every renderable geometry object of the view layer) is tested; with against, only pairs between objects and against. The default mode compares world axis-aligned bounding boxes and reports the overlap box, its volume and its share of the smaller box. exact=true then tests the evaluated mesh triangles of each box-overlapping pair (BVH overlap plus triangle-triangle intersection) and keeps only pairs whose surfaces intersect or where one mesh lies entirely inside the other (contained, by ray parity; meshes should be closed), reporting the intersecting triangle count and the bounds of the intersection. Surfaces that only touch (an object resting on a floor, faces meeting along an edge) are not counted, and neither are overlaps confined to coplanar faces. frame evaluates another frame.
+**Description:** Tests pairs of objects for overlap. Without against, every pair within objects (default: every renderable geometry object of the view layer) is tested; with against, only pairs between objects and against. The default mode compares world axis-aligned bounding boxes and reports the overlap box, its volume and its share of the smaller box. exact=true then tests the evaluated mesh triangles of each box-overlapping pair (BVH overlap plus triangle-triangle intersection) and keeps only pairs whose surfaces intersect or where one mesh lies entirely inside the other (contained, by ray parity; meshes should be closed), reporting the intersecting triangle count and the bounds of the intersection. Surfaces that only touch (an object resting on a floor, faces meeting along an edge) are not counted, and neither are overlaps confined to coplanar faces. include_children=true replaces each name in objects and against by its members (itself when it has geometry plus every descendant with geometry, render-hidden descendants skipped), so objects [figure rig] against [desk] tests the figure's meshes against the desk. ignore_same_hierarchy=true skips pairs from one hierarchy: with include_children, objects that came from the same listed object (the nearest listed ancestor-or-self); otherwise objects with the same top-level ancestor (one is the other's ancestor, or they share one), so a scene parented under one set empty counts as a single hierarchy unless include_children lists its parts. frame evaluates another frame.
 
 **When to use:** Use to find interpenetrating props, characters clipping through sets, or objects stacked by mistake. Use scene.raycast for placement queries and object.drop to rest an object on a surface.
 
@@ -6436,6 +6452,8 @@ Find pairs of objects that overlap, by world bounding boxes or, with exact:true,
 | `against` | array<string (len >= 1)> | no | Test objects only against these (pairs between the two sets). |
 | `exact` | boolean | no | Confirm bounding-box overlaps with evaluated mesh triangle intersection and containment.; default: false |
 | `frame` | integer | no | Evaluate at this frame (default: the current frame). |
+| `ignore_same_hierarchy` | boolean | no | Skip pairs within one hierarchy. With include_children: from the same listed object; otherwise: the same top-level ancestor.; default: false |
+| `include_children` | boolean | no | Treat each listed object as itself plus its descendants: objects and against expand to their members. Members are those with geometry (descendants hidden from render skipped), so an armature or empty stands for its meshes.; default: false |
 | `limit` | integer (min 0) | no | Return at most this many pairs (overlap_count still counts all). |
 | `objects` | array<string (len >= 1)> | no | Objects to test. Defaults to every renderable geometry object of the view layer. |
 
@@ -6459,6 +6477,7 @@ Also accepts the [job options](#job-options) to run as a background job.
 | `pairs[].contained` | enum("a_in_b" | "b_in_a" | null) | exact: one mesh lies entirely inside the other without surface intersection. |
 | `pairs[].intersecting_tris` | integer | exact: triangle pairs whose surfaces cross (touching pairs are not counted). |
 | `pairs[].intersection` | null | object | exact: bounds of where the surfaces intersect; null when only contained. |
+| `skipped_same_hierarchy` | integer | ignore_same_hierarchy: bounding-box-overlapping pairs skipped. |
 
 #### Examples
 
@@ -6480,6 +6499,30 @@ Also accepts the [job options](#job-options) to run as a background job.
   "objects": [
     "Cube"
   ]
+}
+```
+
+**Example 3:** (Does the rigged figure's mesh intersect the desk?)
+
+```json
+{
+  "against": [
+    "Desk"
+  ],
+  "exact": true,
+  "include_children": true,
+  "objects": [
+    "Rig"
+  ]
+}
+```
+
+**Example 4:** (Intersections between separate hierarchies only (a figure's own parts are not reported).)
+
+```json
+{
+  "exact": true,
+  "ignore_same_hierarchy": true
 }
 ```
 

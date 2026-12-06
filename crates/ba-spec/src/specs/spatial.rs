@@ -60,6 +60,10 @@ fn exact_param() -> Value {
     json!({"type": "boolean", "default": false, "description": "Project every evaluated mesh vertex instead of the eight world bounding-box corners. Tighter for rotated or irregular meshes; costs a pass over the vertices. Objects without a mesh fall back to their bounds."})
 }
 
+fn include_children_param(what: &str) -> Value {
+    json!({"type": "boolean", "default": false, "description": format!("Treat each listed object as itself plus its descendants: {what}. Members are those with geometry (descendants hidden from render skipped), so an armature or empty stands for its meshes.")})
+}
+
 fn projection_row() -> Value {
     json!({
         "type": "object",
@@ -79,7 +83,8 @@ fn projection_row() -> Value {
             "frames_in_frame": {"type": "integer", "description": "Frames in which the object is in frame. Range rows only."},
             "frames_behind": {"type": "integer", "description": "Frames in which the object is entirely behind the camera. Range rows only."},
             "clipped": {"type": "array", "items": {"type": "string", "enum": ["near", "far"]}, "description": "The object crosses the near clip plane (part is behind the camera) or extends past clip_end."},
-            "source": {"type": "string", "enum": ["bounds", "mesh", "origin"], "description": "What was projected: bounding-box corners, evaluated mesh vertices (exact), or the origin of an object without bounds."}
+            "source": {"type": "string", "enum": ["bounds", "mesh", "origin", "hierarchy_bounds", "hierarchy_exact"], "description": "What was projected: bounding-box corners, evaluated mesh vertices (exact), the origin of an object without bounds, or (include_children) the union of the members' bounds or exact extents."},
+            "included_count": {"type": "integer", "description": "include_children: objects projected as this one unit."}
         },
         "required": ["name", "type", "in_frame", "visible_fraction", "frame_coverage", "bounds", "pixels", "cropped", "distance", "depth", "clipped", "source"]
     })
@@ -150,7 +155,7 @@ pub fn specs() -> Vec<CommandSpec> {
             name: "camera.project".into(),
             category: "camera".into(),
             summary: "Report where given objects land in a camera's frame (screen bounds, coverage, cropping, behind the camera) at one frame or across a range, without rendering. Use camera.visible to list everything in shot.".into(),
-            description: "Projects objects through a camera using Blender's view plane (resolution and pixel aspect, sensor fit, lens shift, perspective or orthographic) and reports per object the frame-space and pixel bounds, the share of its projected extent inside the frame, the share of the frame it covers, which frame edges crop it, its distance and depth, and whether it is behind the camera or crosses the clip range. Frame coordinates follow bpy_extras.object_utils.world_to_camera_view (0..1, bottom-left origin); pixels use the image's top-left origin. By default the eight world bounding-box corners are projected (parts behind the camera are clipped at the near plane); exact=true projects every evaluated mesh vertex, plus where mesh edges cross the near plane. frame evaluates one frame; frame_start/frame_end/frame_step evaluate a range and return one min/max summary row per object, plus per-frame rows with per_frame=true. Geometry is evaluated with viewport settings; occlusion is not considered.".into(),
+            description: "Projects objects through a camera using Blender's view plane (resolution and pixel aspect, sensor fit, lens shift, perspective or orthographic) and reports per object the frame-space and pixel bounds, the share of its projected extent inside the frame, the share of the frame it covers, which frame edges crop it, its distance and depth, and whether it is behind the camera or crosses the clip range. Frame coordinates follow bpy_extras.object_utils.world_to_camera_view (0..1, bottom-left origin); pixels use the image's top-left origin. By default the eight world bounding-box corners are projected (parts behind the camera are clipped at the near plane); exact=true projects every evaluated mesh vertex, plus where mesh edges cross the near plane. frame evaluates one frame; include_children=true projects each listed object together with its descendants as one unit (the evaluated geometry of the object and every descendant with geometry, so an armature reads as the meshes it deforms rather than its bones), reported under the listed name with source hierarchy_bounds or hierarchy_exact and included_count. frame_start/frame_end/frame_step evaluate a range and return one min/max summary row per object, plus per-frame rows with per_frame=true. Geometry is evaluated with viewport settings; occlusion is not considered.".into(),
             when_to_use: "Use to check framing without rendering: is the subject in shot, cropped, too small, or behind the camera across a shot. Use camera.visible to list what a camera sees, camera.fit to compute a framing, and scene.object_inspect for raw world bounds.".into(),
             side_effects: "None. A frame or range temporarily changes the scene frame for evaluation and restores it.".into(),
             cost_hint: "Cheap per frame; each extra frame is one scene evaluation; exact:true walks mesh vertices.".into(),
@@ -164,7 +169,8 @@ pub fn specs() -> Vec<CommandSpec> {
                     "frame_end": {"type": "integer", "description": "Last frame of a range (defaults to the scene end when only frame_start is given)."},
                     "frame_step": {"type": "integer", "minimum": 1, "default": 1, "description": "Step through the range."},
                     "per_frame": {"type": "boolean", "default": false, "description": "With a range, also return one row per object per frame."},
-                    "exact": exact_param()
+                    "exact": exact_param(),
+                    "include_children": include_children_param("one row per listed object for the union of its members (needs objects)")
                 },
                 "additionalProperties": false
             }),
@@ -192,6 +198,7 @@ pub fn specs() -> Vec<CommandSpec> {
             examples: vec![
                 CommandExample { params: json!({"objects": ["Cube"]}), note: "Where the cube sits in the active camera's frame now.".into() },
                 CommandExample { params: json!({"camera": "Camera", "objects": ["Cube"], "frame_start": 1, "frame_end": 48, "exact": true}), note: "Min/max framing of the cube's mesh over frames 1-48.".into() },
+                CommandExample { params: json!({"objects": ["Rig"], "include_children": true, "exact": true}), note: "Framing of a rigged figure: the deformed meshes under the armature as one unit.".into() },
             ],
             mutating: false,
             returns_image: false,
@@ -201,7 +208,7 @@ pub fn specs() -> Vec<CommandSpec> {
             name: "camera.visible".into(),
             category: "camera".into(),
             summary: "List the renderable objects inside a camera's frame, largest coverage first. Use camera.project for specific objects or frame ranges and render.preview to see pixels.".into(),
-            description: "Projects every renderable geometry object of the view layer (render-enabled collection and object) through the camera, keeps those with some part inside the frame and in front of the camera, and orders them by the share of the frame they cover (ties: nearest first). Rows have the same fields as camera.project. min_coverage drops small objects and limit caps the list. Uses bounding-box corners unless exact=true. Occlusion is not considered: an object hidden behind a wall still counts as in frame.".into(),
+            description: "Projects every renderable geometry object of the view layer (render-enabled collection and object) through the camera, keeps those with some part inside the frame and in front of the camera, and orders them by the share of the frame they cover (ties: nearest first). Rows have the same fields as camera.project. min_coverage drops small objects and limit caps the list. Uses bounding-box corners unless exact=true. Each renderable object is its own row (there is no include_children here: an armature or empty is not renderable, its meshes are listed); use camera.project with include_children to treat a hierarchy as one subject. Occlusion is not considered: an object hidden behind a wall still counts as in frame.".into(),
             when_to_use: "Use to learn what a shot contains, find stray objects in frame, or pick the dominant subject. Use camera.project for specific objects or frame ranges, and render.preview to see the actual image.".into(),
             side_effects: "None. frame temporarily changes the scene frame and restores it.".into(),
             cost_hint: "Cheap; exact:true walks every mesh's vertices.".into(),
@@ -249,6 +256,7 @@ pub fn specs() -> Vec<CommandSpec> {
                 "properties": {
                     "camera": camera_param(),
                     "objects": names("Objects to frame (their world bounding boxes together)."),
+                    "include_children": include_children_param("the group is every member's bounds"),
                     "fill": {"type": "number", "exclusiveMinimum": 0.0, "maximum": 10.0, "default": 0.8, "description": "Target share of the frame along fill_axis."},
                     "fill_axis": {"type": "string", "enum": ["max", "width", "height"], "default": "max", "description": "What fill measures: width share, height share, or the larger of the two."},
                     "mode": {"type": "string", "enum": ["distance", "lens"], "default": "distance", "description": "distance moves the camera (perspective only); lens changes the focal length, or ortho_scale for orthographic cameras."},
@@ -345,7 +353,7 @@ pub fn specs() -> Vec<CommandSpec> {
             name: "scene.overlaps".into(),
             category: "scene".into(),
             summary: "Find pairs of objects that overlap, by world bounding boxes or, with exact:true, by mesh intersection. Use scene.raycast for point and line-of-sight queries.".into(),
-            description: "Tests pairs of objects for overlap. Without against, every pair within objects (default: every renderable geometry object of the view layer) is tested; with against, only pairs between objects and against. The default mode compares world axis-aligned bounding boxes and reports the overlap box, its volume and its share of the smaller box. exact=true then tests the evaluated mesh triangles of each box-overlapping pair (BVH overlap plus triangle-triangle intersection) and keeps only pairs whose surfaces intersect or where one mesh lies entirely inside the other (contained, by ray parity; meshes should be closed), reporting the intersecting triangle count and the bounds of the intersection. Surfaces that only touch (an object resting on a floor, faces meeting along an edge) are not counted, and neither are overlaps confined to coplanar faces. frame evaluates another frame.".into(),
+            description: "Tests pairs of objects for overlap. Without against, every pair within objects (default: every renderable geometry object of the view layer) is tested; with against, only pairs between objects and against. The default mode compares world axis-aligned bounding boxes and reports the overlap box, its volume and its share of the smaller box. exact=true then tests the evaluated mesh triangles of each box-overlapping pair (BVH overlap plus triangle-triangle intersection) and keeps only pairs whose surfaces intersect or where one mesh lies entirely inside the other (contained, by ray parity; meshes should be closed), reporting the intersecting triangle count and the bounds of the intersection. Surfaces that only touch (an object resting on a floor, faces meeting along an edge) are not counted, and neither are overlaps confined to coplanar faces. include_children=true replaces each name in objects and against by its members (itself when it has geometry plus every descendant with geometry, render-hidden descendants skipped), so objects [figure rig] against [desk] tests the figure's meshes against the desk. ignore_same_hierarchy=true skips pairs from one hierarchy: with include_children, objects that came from the same listed object (the nearest listed ancestor-or-self); otherwise objects with the same top-level ancestor (one is the other's ancestor, or they share one), so a scene parented under one set empty counts as a single hierarchy unless include_children lists its parts. frame evaluates another frame.".into(),
             when_to_use: "Use to find interpenetrating props, characters clipping through sets, or objects stacked by mistake. Use scene.raycast for placement queries and object.drop to rest an object on a surface.".into(),
             side_effects: "None. frame temporarily changes the scene frame and restores it.".into(),
             cost_hint: "Cheap with bounding boxes; exact:true grows with triangle counts.".into(),
@@ -355,6 +363,8 @@ pub fn specs() -> Vec<CommandSpec> {
                     "objects": names("Objects to test. Defaults to every renderable geometry object of the view layer."),
                     "against": names("Test objects only against these (pairs between the two sets)."),
                     "exact": {"type": "boolean", "default": false, "description": "Confirm bounding-box overlaps with evaluated mesh triangle intersection and containment."},
+                    "include_children": include_children_param("objects and against expand to their members"),
+                    "ignore_same_hierarchy": {"type": "boolean", "default": false, "description": "Skip pairs within one hierarchy. With include_children: from the same listed object; otherwise: the same top-level ancestor."},
                     "frame": {"type": "integer", "description": "Evaluate at this frame (default: the current frame)."},
                     "limit": {"type": "integer", "minimum": 0, "description": "Return at most this many pairs (overlap_count still counts all)."}
                 },
@@ -368,6 +378,7 @@ pub fn specs() -> Vec<CommandSpec> {
                     "objects_checked": {"type": "integer"},
                     "aabb_candidates": {"type": "integer", "description": "Pairs whose world bounding boxes overlap."},
                     "overlap_count": {"type": "integer", "description": "Pairs reported (before limit)."},
+                    "skipped_same_hierarchy": {"type": "integer", "description": "ignore_same_hierarchy: bounding-box-overlapping pairs skipped."},
                     "pairs": {
                         "type": "array",
                         "items": {
@@ -405,6 +416,8 @@ pub fn specs() -> Vec<CommandSpec> {
             examples: vec![
                 CommandExample { params: json!({}), note: "All bounding-box overlaps among renderable objects.".into() },
                 CommandExample { params: json!({"objects": ["Cube"], "against": ["Statue", "Terrain"], "exact": true}), note: "Does the cube's mesh actually intersect the statue or the terrain?".into() },
+                CommandExample { params: json!({"objects": ["Rig"], "against": ["Desk"], "include_children": true, "exact": true}), note: "Does the rigged figure's mesh intersect the desk?".into() },
+                CommandExample { params: json!({"exact": true, "ignore_same_hierarchy": true}), note: "Intersections between separate hierarchies only (a figure's own parts are not reported).".into() },
             ],
             mutating: false,
             returns_image: false,
