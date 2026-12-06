@@ -2,6 +2,7 @@
 //! HandlerRegistry (all 89 commands), spec metadata hygiene, and GPU-free
 //! in-process dispatch across command families against the real Blender 5.3 engine.
 
+use ba_commands::handlers::config::set_config_path_override;
 use ba_commands::{HandlerRegistry, SessionState};
 use ba_protocol::BaConfig;
 use ba_spec::SpecRegistry;
@@ -53,6 +54,18 @@ fn all_89_specs_match_handlers_and_dispatch_gpu_free() {
             "{name}: result_schema must be JSON object"
         );
     }
+
+    // The sweep persists config.set/config.reset: keep it off the user's real config.
+    let dir = std::env::temp_dir().join(format!(
+        "ba-spec-contract-{}-{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    std::fs::create_dir_all(&dir).unwrap();
+    set_config_path_override(Some(dir.join("config.json")));
 
     // Initialize Blender once in strict GPU-free mode (gpu=false, pool_size=0).
     let engine = BlenderEngine::init_default(false).expect("ba_init(gpu=false)");
@@ -248,4 +261,9 @@ fn all_89_specs_match_handlers_and_dispatch_gpu_free() {
 "
         )
     );
+    assert!(
+        dir.join("config.json").exists(),
+        "config.set must persist to the test config override"
+    );
+    let _ = std::fs::remove_dir_all(&dir);
 }
