@@ -84,6 +84,7 @@ impl Actor {
         let result =
             if handlers::config::is_control(&req.cmd) || handlers::pool::is_control(&req.cmd) {
                 let names = self.handlers.names();
+                let gpu = handlers::gpu::settings(&self.config, self.engine.gpu_enabled());
                 let mut ctx = CommandContext {
                     engine: &self.engine,
                     state: &mut self.state,
@@ -91,14 +92,16 @@ impl Actor {
                     registry: &self.specs,
                     registered_commands: &names,
                 };
-                handlers::config::control(&req.cmd, &mut ctx, &params)
-                    .or_else(|| handlers::pool::control(&req.cmd, &mut ctx, &params))
-                    .unwrap_or_else(|| {
-                        Err(CommandError::new(
-                            ErrorCode::InternalError,
-                            format!("No control handler for '{}'", req.cmd),
-                        ))
-                    })
+                handlers::gpu::run_command(gpu, || {
+                    handlers::config::control(&req.cmd, &mut ctx, &params)
+                        .or_else(|| handlers::pool::control(&req.cmd, &mut ctx, &params))
+                        .unwrap_or_else(|| {
+                            Err(CommandError::new(
+                                ErrorCode::InternalError,
+                                format!("No control handler for '{}'", req.cmd),
+                            ))
+                        })
+                })
             } else {
                 self.handlers.dispatch(
                     &req.cmd,

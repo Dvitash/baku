@@ -1304,6 +1304,10 @@ No parameters.
 | `config.default_timeout_ms` | integer (min 1, max 86400000) | Default client/job timeout in milliseconds (max 24 h). |
 | `config.gl_shader_cache_size` | integer (min 0, max 68719476736) | Bytes a new daemon exports as __GL_SHADER_DISK_CACHE_SIZE (NVIDIA shader disk cache budget) when that variable is not already set and an NVIDIA driver is present (other drivers ignore it, so it is never exported for them); an existing value always wins. The driver default of 1 GiB is shared by every daemon, so on a busy machine other scenes' shaders evict yours and each fresh daemon recompiles (one measured example: a 58-material contact sheet took ~9 s/frame cold vs ~0.3 s warm). 0 leaves the driver default. Applies to new daemons.; default: 4294967296 |
 | `config.gpu` | boolean | Initialise Blender's GPU backend (Vulkan, Metal or OpenGL, whichever this Blender build uses on this platform; false = GPU-free mode).; default: false |
+| `config.gpu_min_free_mib` | integer (min 0, max 1048576) | After getting a slot, a render also waits until the card reports at least this much free VRAM (MiB). The reading is the whole card's free memory, so VRAM held by idle warm daemons and other programs counts as used. 0 = no check. Where VRAM cannot be measured (only NVIDIA via nvidia-smi is supported) the check is skipped and the first render reports a VRAM_UNKNOWN warning. Env BLENDER_AGENT_GPU_MIN_FREE_MIB.; default: 0 |
+| `config.gpu_slot_prefix` | null | string (len >= 1) | Lock file prefix of the GPU slots: slot n is an flock on '<prefix>-<n>.lock'. null = per-user default (/tmp/ba-<uid>/gpu-slot). Point it at a shared path to share slots across users, or at a flock wrapper script's prefix (same slot count) so both count against one budget. Env BLENDER_AGENT_GPU_SLOT_PREFIX. |
+| `config.gpu_slots` | integer (min 0, max 64) | Machine-wide GPU slots. A GPU session takes one slot only while a command renders (render.*, pool.prewarm, the pool.scale VRAM probe, ops.call render/bake operators) and releases it when the command ends; its pool workers render under that slot. When every slot is taken, renders queue inside the daemon and report gpu_wait_ms. Shared by every process using the same gpu_slot_prefix. 0 turns admission off. Env BLENDER_AGENT_GPU_SLOTS.; default: 2 |
+| `config.gpu_slots_for_cpu_renders` | boolean | Renders in GPU-free daemons (Cycles on the CPU) take GPU slots too: for tests, or to throttle CPU renders the same way. Env BLENDER_AGENT_GPU_SLOTS_FOR_CPU_RENDERS.; default: false |
 | `config.idle_shutdown_secs` | integer (min 0, max 604800) | Seconds without requests before the daemon shuts itself down and releases VRAM. 0 disables idle shutdown. |
 | `config.inline_thumbnail_max_dim` | integer (min 16, max 2048) | Maximum pixel dimension of inline base64 thumbnails returned by render commands. |
 | `config.log_level` | enum("error" | "warn" | "info" | "debug" | "trace") | Daemon log verbosity. |
@@ -1320,6 +1324,10 @@ No parameters.
 | `defaults.default_timeout_ms` | integer (min 1, max 86400000) | Default client/job timeout in milliseconds (max 24 h). |
 | `defaults.gl_shader_cache_size` | integer (min 0, max 68719476736) | Bytes a new daemon exports as __GL_SHADER_DISK_CACHE_SIZE (NVIDIA shader disk cache budget) when that variable is not already set and an NVIDIA driver is present (other drivers ignore it, so it is never exported for them); an existing value always wins. The driver default of 1 GiB is shared by every daemon, so on a busy machine other scenes' shaders evict yours and each fresh daemon recompiles (one measured example: a 58-material contact sheet took ~9 s/frame cold vs ~0.3 s warm). 0 leaves the driver default. Applies to new daemons.; default: 4294967296 |
 | `defaults.gpu` | boolean | Initialise Blender's GPU backend (Vulkan, Metal or OpenGL, whichever this Blender build uses on this platform; false = GPU-free mode).; default: false |
+| `defaults.gpu_min_free_mib` | integer (min 0, max 1048576) | After getting a slot, a render also waits until the card reports at least this much free VRAM (MiB). The reading is the whole card's free memory, so VRAM held by idle warm daemons and other programs counts as used. 0 = no check. Where VRAM cannot be measured (only NVIDIA via nvidia-smi is supported) the check is skipped and the first render reports a VRAM_UNKNOWN warning. Env BLENDER_AGENT_GPU_MIN_FREE_MIB.; default: 0 |
+| `defaults.gpu_slot_prefix` | null | string (len >= 1) | Lock file prefix of the GPU slots: slot n is an flock on '<prefix>-<n>.lock'. null = per-user default (/tmp/ba-<uid>/gpu-slot). Point it at a shared path to share slots across users, or at a flock wrapper script's prefix (same slot count) so both count against one budget. Env BLENDER_AGENT_GPU_SLOT_PREFIX. |
+| `defaults.gpu_slots` | integer (min 0, max 64) | Machine-wide GPU slots. A GPU session takes one slot only while a command renders (render.*, pool.prewarm, the pool.scale VRAM probe, ops.call render/bake operators) and releases it when the command ends; its pool workers render under that slot. When every slot is taken, renders queue inside the daemon and report gpu_wait_ms. Shared by every process using the same gpu_slot_prefix. 0 turns admission off. Env BLENDER_AGENT_GPU_SLOTS.; default: 2 |
+| `defaults.gpu_slots_for_cpu_renders` | boolean | Renders in GPU-free daemons (Cycles on the CPU) take GPU slots too: for tests, or to throttle CPU renders the same way. Env BLENDER_AGENT_GPU_SLOTS_FOR_CPU_RENDERS.; default: false |
 | `defaults.idle_shutdown_secs` | integer (min 0, max 604800) | Seconds without requests before the daemon shuts itself down and releases VRAM. 0 disables idle shutdown. |
 | `defaults.inline_thumbnail_max_dim` | integer (min 16, max 2048) | Maximum pixel dimension of inline base64 thumbnails returned by render commands. |
 | `defaults.log_level` | enum("error" | "warn" | "info" | "debug" | "trace") | Daemon log verbosity. |
@@ -1359,7 +1367,7 @@ Reset selected configuration keys (or all keys) to built-in defaults.
 | Parameter | Type | Required | Description |
 | --- | --- | --- | --- |
 | `delete_file` | boolean | no | Delete the user config file instead of rewriting it.; default: false |
-| `keys` | array<enum("gpu" | "default_engine" | "cycles_device" | "pool_size" | "max_workers" | "prewarm_shaders" | "cache_dir" | "default_timeout_ms" | "python_timeout_ms" | "idle_shutdown_secs" | "log_level" | "preview_mode" | "inline_thumbnail_max_dim" | "gl_shader_cache_size" | "python_health")> (items >= 1) | no | Config keys to reset. Omit to reset every key. |
+| `keys` | array<enum("gpu" | "default_engine" | "cycles_device" | "pool_size" | "max_workers" | "prewarm_shaders" | "cache_dir" | "default_timeout_ms" | "python_timeout_ms" | "idle_shutdown_secs" | "log_level" | "preview_mode" | "inline_thumbnail_max_dim" | "gl_shader_cache_size" | "python_health" | "gpu_slots" | "gpu_min_free_mib" | "gpu_slot_prefix" | "gpu_slots_for_cpu_renders")> (items >= 1) | no | Config keys to reset. Omit to reset every key. |
 | `persist` | boolean | no | Persist reset to the config file. Defaults to true, or false when delete_file is true. |
 
 #### Result
@@ -1373,6 +1381,10 @@ Reset selected configuration keys (or all keys) to built-in defaults.
 | `config.default_timeout_ms` | integer (min 1, max 86400000) | Default client/job timeout in milliseconds (max 24 h). |
 | `config.gl_shader_cache_size` | integer (min 0, max 68719476736) | Bytes a new daemon exports as __GL_SHADER_DISK_CACHE_SIZE (NVIDIA shader disk cache budget) when that variable is not already set and an NVIDIA driver is present (other drivers ignore it, so it is never exported for them); an existing value always wins. The driver default of 1 GiB is shared by every daemon, so on a busy machine other scenes' shaders evict yours and each fresh daemon recompiles (one measured example: a 58-material contact sheet took ~9 s/frame cold vs ~0.3 s warm). 0 leaves the driver default. Applies to new daemons.; default: 4294967296 |
 | `config.gpu` | boolean | Initialise Blender's GPU backend (Vulkan, Metal or OpenGL, whichever this Blender build uses on this platform; false = GPU-free mode).; default: false |
+| `config.gpu_min_free_mib` | integer (min 0, max 1048576) | After getting a slot, a render also waits until the card reports at least this much free VRAM (MiB). The reading is the whole card's free memory, so VRAM held by idle warm daemons and other programs counts as used. 0 = no check. Where VRAM cannot be measured (only NVIDIA via nvidia-smi is supported) the check is skipped and the first render reports a VRAM_UNKNOWN warning. Env BLENDER_AGENT_GPU_MIN_FREE_MIB.; default: 0 |
+| `config.gpu_slot_prefix` | null | string (len >= 1) | Lock file prefix of the GPU slots: slot n is an flock on '<prefix>-<n>.lock'. null = per-user default (/tmp/ba-<uid>/gpu-slot). Point it at a shared path to share slots across users, or at a flock wrapper script's prefix (same slot count) so both count against one budget. Env BLENDER_AGENT_GPU_SLOT_PREFIX. |
+| `config.gpu_slots` | integer (min 0, max 64) | Machine-wide GPU slots. A GPU session takes one slot only while a command renders (render.*, pool.prewarm, the pool.scale VRAM probe, ops.call render/bake operators) and releases it when the command ends; its pool workers render under that slot. When every slot is taken, renders queue inside the daemon and report gpu_wait_ms. Shared by every process using the same gpu_slot_prefix. 0 turns admission off. Env BLENDER_AGENT_GPU_SLOTS.; default: 2 |
+| `config.gpu_slots_for_cpu_renders` | boolean | Renders in GPU-free daemons (Cycles on the CPU) take GPU slots too: for tests, or to throttle CPU renders the same way. Env BLENDER_AGENT_GPU_SLOTS_FOR_CPU_RENDERS.; default: false |
 | `config.idle_shutdown_secs` | integer (min 0, max 604800) | Seconds without requests before the daemon shuts itself down and releases VRAM. 0 disables idle shutdown. |
 | `config.inline_thumbnail_max_dim` | integer (min 16, max 2048) | Maximum pixel dimension of inline base64 thumbnails returned by render commands. |
 | `config.log_level` | enum("error" | "warn" | "info" | "debug" | "trace") | Daemon log verbosity. |
@@ -1382,7 +1394,7 @@ Reset selected configuration keys (or all keys) to built-in defaults.
 | `config.prewarm_shaders` | boolean | Compile GPU and Cycles shaders when a worker starts instead of on the first render. |
 | `config.python_health` | boolean | Add the health summary (invalid drivers, dependency cycles, missing images, objects without materials, zero scale, datablock counts and a diff against the previous run) to python.exec / python.run_file results. Their health param overrides it per call. Env BLENDER_AGENT_PYTHON_HEALTH.; default: true |
 | `config.python_timeout_ms` | integer (min 1, max 86400000) | Timeout for python.exec / python.run_file in milliseconds. There is no 60 s cap; raise it for long simulations. |
-| `reset` | array<enum("gpu" | "default_engine" | "cycles_device" | "pool_size" | "max_workers" | "prewarm_shaders" | "cache_dir" | "default_timeout_ms" | "python_timeout_ms" | "idle_shutdown_secs" | "log_level" | "preview_mode" | "inline_thumbnail_max_dim" | "gl_shader_cache_size" | "python_health")> | Keys that were reset. |
+| `reset` | array<enum("gpu" | "default_engine" | "cycles_device" | "pool_size" | "max_workers" | "prewarm_shaders" | "cache_dir" | "default_timeout_ms" | "python_timeout_ms" | "idle_shutdown_secs" | "log_level" | "preview_mode" | "inline_thumbnail_max_dim" | "gl_shader_cache_size" | "python_health" | "gpu_slots" | "gpu_min_free_mib" | "gpu_slot_prefix" | "gpu_slots_for_cpu_renders")> | Keys that were reset. |
 
 #### Examples
 
@@ -1430,9 +1442,13 @@ Update one or more configuration values and persist them for future daemons.
 | `default_timeout_ms` | integer (min 1, max 86400000) | no | Default client/job timeout in milliseconds (max 24 h). |
 | `gl_shader_cache_size` | integer (min 0, max 68719476736) | no | Bytes a new daemon exports as __GL_SHADER_DISK_CACHE_SIZE (NVIDIA shader disk cache budget) when that variable is not already set and an NVIDIA driver is present (other drivers ignore it, so it is never exported for them); an existing value always wins. The driver default of 1 GiB is shared by every daemon, so on a busy machine other scenes' shaders evict yours and each fresh daemon recompiles (one measured example: a 58-material contact sheet took ~9 s/frame cold vs ~0.3 s warm). 0 leaves the driver default. Applies to new daemons.; default: 4294967296 |
 | `gpu` | boolean | no | Initialise Blender's GPU backend (Vulkan, Metal or OpenGL, whichever this Blender build uses on this platform; false = GPU-free mode).; default: false |
+| `gpu_min_free_mib` | integer (min 0, max 1048576) | no | After getting a slot, a render also waits until the card reports at least this much free VRAM (MiB). The reading is the whole card's free memory, so VRAM held by idle warm daemons and other programs counts as used. 0 = no check. Where VRAM cannot be measured (only NVIDIA via nvidia-smi is supported) the check is skipped and the first render reports a VRAM_UNKNOWN warning. Env BLENDER_AGENT_GPU_MIN_FREE_MIB.; default: 0 |
+| `gpu_slot_prefix` | null | string (len >= 1) | no | Lock file prefix of the GPU slots: slot n is an flock on '<prefix>-<n>.lock'. null = per-user default (/tmp/ba-<uid>/gpu-slot). Point it at a shared path to share slots across users, or at a flock wrapper script's prefix (same slot count) so both count against one budget. Env BLENDER_AGENT_GPU_SLOT_PREFIX. |
+| `gpu_slots` | integer (min 0, max 64) | no | Machine-wide GPU slots. A GPU session takes one slot only while a command renders (render.*, pool.prewarm, the pool.scale VRAM probe, ops.call render/bake operators) and releases it when the command ends; its pool workers render under that slot. When every slot is taken, renders queue inside the daemon and report gpu_wait_ms. Shared by every process using the same gpu_slot_prefix. 0 turns admission off. Env BLENDER_AGENT_GPU_SLOTS.; default: 2 |
+| `gpu_slots_for_cpu_renders` | boolean | no | Renders in GPU-free daemons (Cycles on the CPU) take GPU slots too: for tests, or to throttle CPU renders the same way. Env BLENDER_AGENT_GPU_SLOTS_FOR_CPU_RENDERS.; default: false |
 | `idle_shutdown_secs` | integer (min 0, max 604800) | no | Seconds without requests before the daemon shuts itself down and releases VRAM. 0 disables idle shutdown. |
 | `inline_thumbnail_max_dim` | integer (min 16, max 2048) | no | Maximum pixel dimension of inline base64 thumbnails returned by render commands. |
-| `key` | enum("gpu" | "default_engine" | "cycles_device" | "pool_size" | "max_workers" | "prewarm_shaders" | "cache_dir" | "default_timeout_ms" | "python_timeout_ms" | "idle_shutdown_secs" | "log_level" | "preview_mode" | "inline_thumbnail_max_dim" | "gl_shader_cache_size" | "python_health") | no | Single configuration key to update (paired with value). |
+| `key` | enum("gpu" | "default_engine" | "cycles_device" | "pool_size" | "max_workers" | "prewarm_shaders" | "cache_dir" | "default_timeout_ms" | "python_timeout_ms" | "idle_shutdown_secs" | "log_level" | "preview_mode" | "inline_thumbnail_max_dim" | "gl_shader_cache_size" | "python_health" | "gpu_slots" | "gpu_min_free_mib" | "gpu_slot_prefix" | "gpu_slots_for_cpu_renders") | no | Single configuration key to update (paired with value). |
 | `log_level` | enum("error" | "warn" | "info" | "debug" | "trace") | no | Daemon log verbosity. |
 | `max_workers` | integer (min 1, max 64) | no | Cap on warm worker daemons one session may run: pool.scale, pool.prewarm workers and render.sequence workers are clamped to it (with a warning). Env BLENDER_AGENT_MAX_WORKERS.; default: 8 |
 | `persist` | boolean | no | Persist changes to the user config file.; default: true |
@@ -1449,6 +1465,10 @@ Update one or more configuration values and persist them for future daemons.
 | `values.default_timeout_ms` | integer (min 1, max 86400000) | no | Default client/job timeout in milliseconds (max 24 h). |
 | `values.gl_shader_cache_size` | integer (min 0, max 68719476736) | no | Bytes a new daemon exports as __GL_SHADER_DISK_CACHE_SIZE (NVIDIA shader disk cache budget) when that variable is not already set and an NVIDIA driver is present (other drivers ignore it, so it is never exported for them); an existing value always wins. The driver default of 1 GiB is shared by every daemon, so on a busy machine other scenes' shaders evict yours and each fresh daemon recompiles (one measured example: a 58-material contact sheet took ~9 s/frame cold vs ~0.3 s warm). 0 leaves the driver default. Applies to new daemons.; default: 4294967296 |
 | `values.gpu` | boolean | no | Initialise Blender's GPU backend (Vulkan, Metal or OpenGL, whichever this Blender build uses on this platform; false = GPU-free mode).; default: false |
+| `values.gpu_min_free_mib` | integer (min 0, max 1048576) | no | After getting a slot, a render also waits until the card reports at least this much free VRAM (MiB). The reading is the whole card's free memory, so VRAM held by idle warm daemons and other programs counts as used. 0 = no check. Where VRAM cannot be measured (only NVIDIA via nvidia-smi is supported) the check is skipped and the first render reports a VRAM_UNKNOWN warning. Env BLENDER_AGENT_GPU_MIN_FREE_MIB.; default: 0 |
+| `values.gpu_slot_prefix` | null | string (len >= 1) | no | Lock file prefix of the GPU slots: slot n is an flock on '<prefix>-<n>.lock'. null = per-user default (/tmp/ba-<uid>/gpu-slot). Point it at a shared path to share slots across users, or at a flock wrapper script's prefix (same slot count) so both count against one budget. Env BLENDER_AGENT_GPU_SLOT_PREFIX. |
+| `values.gpu_slots` | integer (min 0, max 64) | no | Machine-wide GPU slots. A GPU session takes one slot only while a command renders (render.*, pool.prewarm, the pool.scale VRAM probe, ops.call render/bake operators) and releases it when the command ends; its pool workers render under that slot. When every slot is taken, renders queue inside the daemon and report gpu_wait_ms. Shared by every process using the same gpu_slot_prefix. 0 turns admission off. Env BLENDER_AGENT_GPU_SLOTS.; default: 2 |
+| `values.gpu_slots_for_cpu_renders` | boolean | no | Renders in GPU-free daemons (Cycles on the CPU) take GPU slots too: for tests, or to throttle CPU renders the same way. Env BLENDER_AGENT_GPU_SLOTS_FOR_CPU_RENDERS.; default: false |
 | `values.idle_shutdown_secs` | integer (min 0, max 604800) | no | Seconds without requests before the daemon shuts itself down and releases VRAM. 0 disables idle shutdown. |
 | `values.inline_thumbnail_max_dim` | integer (min 16, max 2048) | no | Maximum pixel dimension of inline base64 thumbnails returned by render commands. |
 | `values.log_level` | enum("error" | "warn" | "info" | "debug" | "trace") | no | Daemon log verbosity. |
@@ -1470,6 +1490,10 @@ Update one or more configuration values and persist them for future daemons.
 | `config.default_timeout_ms` | integer (min 1, max 86400000) | Default client/job timeout in milliseconds (max 24 h). |
 | `config.gl_shader_cache_size` | integer (min 0, max 68719476736) | Bytes a new daemon exports as __GL_SHADER_DISK_CACHE_SIZE (NVIDIA shader disk cache budget) when that variable is not already set and an NVIDIA driver is present (other drivers ignore it, so it is never exported for them); an existing value always wins. The driver default of 1 GiB is shared by every daemon, so on a busy machine other scenes' shaders evict yours and each fresh daemon recompiles (one measured example: a 58-material contact sheet took ~9 s/frame cold vs ~0.3 s warm). 0 leaves the driver default. Applies to new daemons.; default: 4294967296 |
 | `config.gpu` | boolean | Initialise Blender's GPU backend (Vulkan, Metal or OpenGL, whichever this Blender build uses on this platform; false = GPU-free mode).; default: false |
+| `config.gpu_min_free_mib` | integer (min 0, max 1048576) | After getting a slot, a render also waits until the card reports at least this much free VRAM (MiB). The reading is the whole card's free memory, so VRAM held by idle warm daemons and other programs counts as used. 0 = no check. Where VRAM cannot be measured (only NVIDIA via nvidia-smi is supported) the check is skipped and the first render reports a VRAM_UNKNOWN warning. Env BLENDER_AGENT_GPU_MIN_FREE_MIB.; default: 0 |
+| `config.gpu_slot_prefix` | null | string (len >= 1) | Lock file prefix of the GPU slots: slot n is an flock on '<prefix>-<n>.lock'. null = per-user default (/tmp/ba-<uid>/gpu-slot). Point it at a shared path to share slots across users, or at a flock wrapper script's prefix (same slot count) so both count against one budget. Env BLENDER_AGENT_GPU_SLOT_PREFIX. |
+| `config.gpu_slots` | integer (min 0, max 64) | Machine-wide GPU slots. A GPU session takes one slot only while a command renders (render.*, pool.prewarm, the pool.scale VRAM probe, ops.call render/bake operators) and releases it when the command ends; its pool workers render under that slot. When every slot is taken, renders queue inside the daemon and report gpu_wait_ms. Shared by every process using the same gpu_slot_prefix. 0 turns admission off. Env BLENDER_AGENT_GPU_SLOTS.; default: 2 |
+| `config.gpu_slots_for_cpu_renders` | boolean | Renders in GPU-free daemons (Cycles on the CPU) take GPU slots too: for tests, or to throttle CPU renders the same way. Env BLENDER_AGENT_GPU_SLOTS_FOR_CPU_RENDERS.; default: false |
 | `config.idle_shutdown_secs` | integer (min 0, max 604800) | Seconds without requests before the daemon shuts itself down and releases VRAM. 0 disables idle shutdown. |
 | `config.inline_thumbnail_max_dim` | integer (min 16, max 2048) | Maximum pixel dimension of inline base64 thumbnails returned by render commands. |
 | `config.log_level` | enum("error" | "warn" | "info" | "debug" | "trace") | Daemon log verbosity. |
@@ -1479,7 +1503,7 @@ Update one or more configuration values and persist them for future daemons.
 | `config.prewarm_shaders` | boolean | Compile GPU and Cycles shaders when a worker starts instead of on the first render. |
 | `config.python_health` | boolean | Add the health summary (invalid drivers, dependency cycles, missing images, objects without materials, zero scale, datablock counts and a diff against the previous run) to python.exec / python.run_file results. Their health param overrides it per call. Env BLENDER_AGENT_PYTHON_HEALTH.; default: true |
 | `config.python_timeout_ms` | integer (min 1, max 86400000) | Timeout for python.exec / python.run_file in milliseconds. There is no 60 s cap; raise it for long simulations. |
-| `updated` | array<enum("gpu" | "default_engine" | "cycles_device" | "pool_size" | "max_workers" | "prewarm_shaders" | "cache_dir" | "default_timeout_ms" | "python_timeout_ms" | "idle_shutdown_secs" | "log_level" | "preview_mode" | "inline_thumbnail_max_dim" | "gl_shader_cache_size" | "python_health")> | Keys that were changed. |
+| `updated` | array<enum("gpu" | "default_engine" | "cycles_device" | "pool_size" | "max_workers" | "prewarm_shaders" | "cache_dir" | "default_timeout_ms" | "python_timeout_ms" | "idle_shutdown_secs" | "log_level" | "preview_mode" | "inline_thumbnail_max_dim" | "gl_shader_cache_size" | "python_health" | "gpu_slots" | "gpu_min_free_mib" | "gpu_slot_prefix" | "gpu_slots_for_cpu_renders")> | Keys that were changed. |
 
 #### Examples
 
@@ -1711,6 +1735,16 @@ Invoke a Blender operator with a pre-flight poll check and optional context over
 | Field | Type | Description |
 | --- | --- | --- |
 | `active_object` | null | string | — |
+| `gpu_slot` | object | Present with gpu_wait_ms: the GPU slot the call held while it rendered (released when the call returned). |
+| `gpu_slot.free_vram_mib` | integer | null | Free VRAM of the card when the slot was granted, or null when not checked. |
+| `gpu_slot.lock` | string | Lock file of the slot ('<gpu_slot_prefix>-<slot>.lock'). |
+| `gpu_slot.min_free_mib` | integer | config.gpu_min_free_mib. |
+| `gpu_slot.slot` | integer (min 1) | Slot number (1-based). |
+| `gpu_slot.slots` | integer (min 1) | config.gpu_slots. |
+| `gpu_slot.vram_check` | enum("off" | "ok" | "unknown") | off: gpu_min_free_mib is 0; ok: free VRAM reached it; unknown: VRAM cannot be measured on this machine, so it was not checked. |
+| `gpu_slot.waited_for` | enum("slot" | "vram" | null) | What it queued for last: 'slot' (all slots taken), 'vram' (free VRAM below gpu_min_free_mib), or null (granted at once). |
+| `gpu_slot.warnings` | array<object> | VRAM_UNKNOWN once per daemon when gpu_min_free_mib is set but VRAM cannot be measured. |
+| `gpu_wait_ms` | number | Present when the call took a machine-wide GPU slot (GPU sessions, config.gpu_slots > 0): milliseconds it queued for the slot and for free VRAM before rendering. |
 | `ms` | number | — |
 | `op` | string | — |
 | `polled` | boolean | — |
@@ -4238,6 +4272,16 @@ Start or stop this session's warm worker daemons (exactly size of them).
 | Field | Type | Description |
 | --- | --- | --- |
 | `gpu` | boolean | Workers have GPU init (same as this session). |
+| `gpu_slot` | object | Present with gpu_wait_ms: the GPU slot the call held while it rendered (released when the call returned). |
+| `gpu_slot.free_vram_mib` | integer | null | Free VRAM of the card when the slot was granted, or null when not checked. |
+| `gpu_slot.lock` | string | Lock file of the slot ('<gpu_slot_prefix>-<slot>.lock'). |
+| `gpu_slot.min_free_mib` | integer | config.gpu_min_free_mib. |
+| `gpu_slot.slot` | integer (min 1) | Slot number (1-based). |
+| `gpu_slot.slots` | integer (min 1) | config.gpu_slots. |
+| `gpu_slot.vram_check` | enum("off" | "ok" | "unknown") | off: gpu_min_free_mib is 0; ok: free VRAM reached it; unknown: VRAM cannot be measured on this machine, so it was not checked. |
+| `gpu_slot.waited_for` | enum("slot" | "vram" | null) | What it queued for last: 'slot' (all slots taken), 'vram' (free VRAM below gpu_min_free_mib), or null (granted at once). |
+| `gpu_slot.warnings` | array<object> | VRAM_UNKNOWN once per daemon when gpu_min_free_mib is set but VRAM cannot be measured. |
+| `gpu_wait_ms` | number | Present when the call took a machine-wide GPU slot (GPU sessions, config.gpu_slots > 0): milliseconds it queued for the slot and for free VRAM before rendering. |
 | `path` | null | string | Config file that was written, or null when persisting failed. |
 | `persist_error` | null | string | Why the config file could not be written, or null. |
 | `persisted` | boolean | True when the config file was written. |
@@ -4667,6 +4711,16 @@ Render a grid contact sheet of sampled frames with pixel-font frame or custom la
 | `frame_ms` | number | Average per-frame render time in milliseconds. |
 | `frame_times_ms` | array<number> | Per-frame wall times in milliseconds, in grid order, from each tile's file write (the first also holds render setup and shader compilation; see first_frame_ms / warmup_ms). Falls back to the average when Blender reports a different frame count. |
 | `frames` | array<integer> | — |
+| `gpu_slot` | object | Present with gpu_wait_ms: the GPU slot the call held while it rendered (released when the call returned). |
+| `gpu_slot.free_vram_mib` | integer | null | Free VRAM of the card when the slot was granted, or null when not checked. |
+| `gpu_slot.lock` | string | Lock file of the slot ('<gpu_slot_prefix>-<slot>.lock'). |
+| `gpu_slot.min_free_mib` | integer | config.gpu_min_free_mib. |
+| `gpu_slot.slot` | integer (min 1) | Slot number (1-based). |
+| `gpu_slot.slots` | integer (min 1) | config.gpu_slots. |
+| `gpu_slot.vram_check` | enum("off" | "ok" | "unknown") | off: gpu_min_free_mib is 0; ok: free VRAM reached it; unknown: VRAM cannot be measured on this machine, so it was not checked. |
+| `gpu_slot.waited_for` | enum("slot" | "vram" | null) | What it queued for last: 'slot' (all slots taken), 'vram' (free VRAM below gpu_min_free_mib), or null (granted at once). |
+| `gpu_slot.warnings` | array<object> | VRAM_UNKNOWN once per daemon when gpu_min_free_mib is set but VRAM cannot be measured. |
+| `gpu_wait_ms` | number | Present when the call took a machine-wide GPU slot (GPU sessions, config.gpu_slots > 0): milliseconds it queued for the slot and for free VRAM before rendering. |
 | `height` | integer | — |
 | `label_position` | enum("over" | "above" | "none") | Resolved label placement. |
 | `label_scale` | integer | Pixel-font scale used (auto-sized when label_scale was 0). |
@@ -4807,6 +4861,16 @@ Render one frame with the scene's render settings, or per-call overrides.
 | `file_format` | string | File format written (file_format param, else the scene's). |
 | `first_render_in_session` | boolean | True when this was the first render with this engine in this daemon process, so its time includes one-off EEVEE shader compilation / Cycles kernel loading (served from the on-disk shader caches when they are warm). Later renders reuse compiled shaders, except for new or changed materials. |
 | `frame` | integer | — |
+| `gpu_slot` | object | Present with gpu_wait_ms: the GPU slot the call held while it rendered (released when the call returned). |
+| `gpu_slot.free_vram_mib` | integer | null | Free VRAM of the card when the slot was granted, or null when not checked. |
+| `gpu_slot.lock` | string | Lock file of the slot ('<gpu_slot_prefix>-<slot>.lock'). |
+| `gpu_slot.min_free_mib` | integer | config.gpu_min_free_mib. |
+| `gpu_slot.slot` | integer (min 1) | Slot number (1-based). |
+| `gpu_slot.slots` | integer (min 1) | config.gpu_slots. |
+| `gpu_slot.vram_check` | enum("off" | "ok" | "unknown") | off: gpu_min_free_mib is 0; ok: free VRAM reached it; unknown: VRAM cannot be measured on this machine, so it was not checked. |
+| `gpu_slot.waited_for` | enum("slot" | "vram" | null) | What it queued for last: 'slot' (all slots taken), 'vram' (free VRAM below gpu_min_free_mib), or null (granted at once). |
+| `gpu_slot.warnings` | array<object> | VRAM_UNKNOWN once per daemon when gpu_min_free_mib is set but VRAM cannot be measured. |
+| `gpu_wait_ms` | number | Present when the call took a machine-wide GPU slot (GPU sessions, config.gpu_slots > 0): milliseconds it queued for the slot and for free VRAM before rendering. |
 | `height` | integer | Actual pixel height after resolution percentage. |
 | `inline_thumbnail` | null | object | The thumbnail when inline_thumbnail=true, else null. |
 | `inline_thumbnail.base64` | string | — |
@@ -4893,6 +4957,16 @@ Render a fast preview still using workbench, eevee_fast or eevee_full, with pixe
 | `engine` | string | Render engine the preview mode used. |
 | `first_render_in_session` | boolean | True when this was the first render with this engine in this daemon process, so its time includes one-off EEVEE shader compilation / Cycles kernel loading (served from the on-disk shader caches when they are warm). Later renders reuse compiled shaders, except for new or changed materials. |
 | `frame` | integer | — |
+| `gpu_slot` | object | Present with gpu_wait_ms: the GPU slot the call held while it rendered (released when the call returned). |
+| `gpu_slot.free_vram_mib` | integer | null | Free VRAM of the card when the slot was granted, or null when not checked. |
+| `gpu_slot.lock` | string | Lock file of the slot ('<gpu_slot_prefix>-<slot>.lock'). |
+| `gpu_slot.min_free_mib` | integer | config.gpu_min_free_mib. |
+| `gpu_slot.slot` | integer (min 1) | Slot number (1-based). |
+| `gpu_slot.slots` | integer (min 1) | config.gpu_slots. |
+| `gpu_slot.vram_check` | enum("off" | "ok" | "unknown") | off: gpu_min_free_mib is 0; ok: free VRAM reached it; unknown: VRAM cannot be measured on this machine, so it was not checked. |
+| `gpu_slot.waited_for` | enum("slot" | "vram" | null) | What it queued for last: 'slot' (all slots taken), 'vram' (free VRAM below gpu_min_free_mib), or null (granted at once). |
+| `gpu_slot.warnings` | array<object> | VRAM_UNKNOWN once per daemon when gpu_min_free_mib is set but VRAM cannot be measured. |
+| `gpu_wait_ms` | number | Present when the call took a machine-wide GPU slot (GPU sessions, config.gpu_slots > 0): milliseconds it queued for the slot and for free VRAM before rendering. |
 | `height` | integer | Actual pixel height after resolution percentage. |
 | `inline_thumbnail` | null | object | The thumbnail when inline_thumbnail=true, else null. |
 | `inline_thumbnail.base64` | string | — |
@@ -5014,6 +5088,16 @@ Render a frame range to frame_####.png files, optionally chunked across warm wor
 | `frame_stats[].is_blank` | boolean | — |
 | `frame_stats[].mean_luma` | number | — |
 | `frames_rendered` | integer | — |
+| `gpu_slot` | object | Present with gpu_wait_ms: the GPU slot the call held while it rendered (released when the call returned). |
+| `gpu_slot.free_vram_mib` | integer | null | Free VRAM of the card when the slot was granted, or null when not checked. |
+| `gpu_slot.lock` | string | Lock file of the slot ('<gpu_slot_prefix>-<slot>.lock'). |
+| `gpu_slot.min_free_mib` | integer | config.gpu_min_free_mib. |
+| `gpu_slot.slot` | integer (min 1) | Slot number (1-based). |
+| `gpu_slot.slots` | integer (min 1) | config.gpu_slots. |
+| `gpu_slot.vram_check` | enum("off" | "ok" | "unknown") | off: gpu_min_free_mib is 0; ok: free VRAM reached it; unknown: VRAM cannot be measured on this machine, so it was not checked. |
+| `gpu_slot.waited_for` | enum("slot" | "vram" | null) | What it queued for last: 'slot' (all slots taken), 'vram' (free VRAM below gpu_min_free_mib), or null (granted at once). |
+| `gpu_slot.warnings` | array<object> | VRAM_UNKNOWN once per daemon when gpu_min_free_mib is set but VRAM cannot be measured. |
+| `gpu_wait_ms` | number | Present when the call took a machine-wide GPU slot (GPU sessions, config.gpu_slots > 0): milliseconds it queued for the slot and for free VRAM before rendering. |
 | `out_dir` | string | — |
 | `pool_warnings` | array<object> | Structured reasons fewer workers than requested rendered (MAX_WORKERS, VRAM_LIMIT, VRAM_UNKNOWN; see pool.scale); their messages are also in warnings. |
 | `steady_frame_ms` | null | number | Mean wall time of the frames that were not first in their chunk; null when every chunk has one frame. |

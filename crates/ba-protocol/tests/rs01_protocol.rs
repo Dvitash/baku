@@ -235,6 +235,10 @@ fn config_json_roundtrip_defaults_and_env_overrides() {
         inline_thumbnail_max_dim: 640,
         gl_shader_cache_size: 0,
         python_health: false,
+        gpu_slots: 1,
+        gpu_min_free_mib: 4000,
+        gpu_slot_prefix: Some(dir.join("gpu-slot")),
+        gpu_slots_for_cpu_renders: true,
     };
     custom.save_to(&path).unwrap();
 
@@ -372,7 +376,25 @@ fn config_json_roundtrip_defaults_and_env_overrides() {
         .unwrap();
     assert_eq!(config.max_workers, 2);
 
-    assert_eq!(ENV_OVERRIDES.len(), 15);
+    let mut config = BaConfig::default();
+    assert_eq!((config.gpu_slots, config.gpu_min_free_mib), (2, 0));
+    config
+        .apply_env_overrides_with(|name| match name {
+            "BLENDER_AGENT_GPU_SLOTS" => Some("1".to_string()),
+            "BLENDER_AGENT_GPU_MIN_FREE_MIB" => Some("4000".to_string()),
+            "BLENDER_AGENT_GPU_SLOT_PREFIX" => Some("/tmp/x-gpu-slot".to_string()),
+            "BLENDER_AGENT_GPU_SLOTS_FOR_CPU_RENDERS" => Some("yes".to_string()),
+            _ => None,
+        })
+        .unwrap();
+    assert_eq!((config.gpu_slots, config.gpu_min_free_mib), (1, 4000));
+    assert_eq!(
+        config.gpu_slot_prefix.as_deref(),
+        Some(std::path::Path::new("/tmp/x-gpu-slot"))
+    );
+    assert!(config.gpu_slots_for_cpu_renders);
+
+    assert_eq!(ENV_OVERRIDES.len(), 19);
     assert!(BaConfig::config_path().ends_with("config.json"));
 
     let _ = fs::remove_dir_all(&dir);

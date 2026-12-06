@@ -1,0 +1,597 @@
+//! Machine-wide GPU admission: a fixed number of GPU slots shared by every process on the
+//! machine, plus an optional free-VRAM gate.
+//!
+//! Slot `n` (1..=slots) is an exclusive advisory lock on the file `<prefix>-<n>.lock`. A
+//! process holds one slot only while it uses the GPU and releases it right after; when every
+//! slot is taken it polls until one frees up. Locks belong to the open file, so a crashed or
+//! killed process never leaks a slot, and the files are opened with O_CLOEXEC, so spawned
+//! children do not inherit them.
+//!
+//! The files are compatible with wrappers that run `flock` on `<prefix>-<n>.lock` (such as a
+//! `gpu-slot.sh` script): with the same prefix and slot count, both count against one budget.
+//!
+//! With `min_free_mib > 0`, a process that got a slot also waits (holding it, like the
+//! wrappers) until the card reports at least that much free VRAM. Readings come from
+//! [`crate::vram`]; where the probe is unknown (no supported backend) the check is skipped and
+//! reported as [`VramCheck::Unknown`].
+//!
+//! Unix uses flock(2); other platforms use std's `File::try_lock`.
+
+use std::fs::{File, OpenOptions};
+use std::io;
+use std::path::{Path, PathBuf};
+use std::time::{Duration, Instant};
+
+/// Default poll interval while every slot is taken.
+pub const SLOT_POLL: Duration = Duration::from_millis(100);
+
+/// Default interval between VRAM readings while free VRAM is below the minimum (each
+/// reading may start a probe process such as `nvidia-smi`).
+pub const VRAM_POLL: Duration = Duration::from_secs(1);
+
+/// What to acquire and how long to wait.
+#[derive(Debug, Clone)]
+pub struct SlotRequest {
+    /// Number of slots on the machine (lock files `<prefix>-1.lock` ..= `<prefix>-<slots>.lock`).
+    pub slots: usize,
+    /// Wait until the card has at least this much free VRAM (0 = no VRAM check).
+    pub min_free_mib: u64,
+    /// Lock file prefix.
+    pub prefix: PathBuf,
+    pub slot_poll: Duration,
+    pub vram_poll: Duration,
+    /// Give up at this instant (None = wait until cancelled).
+    pub deadline: Option<Instant>,
+}
+
+impl SlotRequest {
+    pub fn new(slots: usize, min_free_mib: u64, prefix: impl Into<PathBuf>) -> Self {
+        Self {
+            slots,
+            min_free_mib,
+            prefix: prefix.into(),
+            slot_poll: SLOT_POLL,
+            vram_poll: VRAM_POLL,
+            deadline: None,
+        }
+    }
+}
+
+/// Lock file of slot `index` (1-based) for `prefix`.
+pub fn lock_path(prefix: &Path, index: usize) -> PathBuf {
+    let mut name = prefix.as_os_str().to_owned();
+    name.push(format!("-{index}.lock"));
+    PathBuf::from(name)
+}
+
+/// Free VRAM readings in MiB; None when they cannot be measured.
+pub trait FreeVram {
+    fn free_mib(&mut self) -> Option<u64>;
+}
+
+impl<F: FnMut() -> Option<u64>> FreeVram for F {
+    fn free_mib(&mut self) -> Option<u64> {
+        self()
+    }
+}
+
+/// The machine's probe ([`crate::vram::query_gpu_memory`]).
+pub fn system_free_mib() -> Option<u64> {
+    crate::vram::query_gpu_memory().map(|m| m.free_mib)
+}
+
+/// One held slot. Dropping it releases the slot.
+#[derive(Debug)]
+pub struct GpuSlot {
+    file: File,
+    /// 1-based slot number.
+    pub index: usize,
+    pub path: PathBuf,
+}
+
+impl Drop for GpuSlot {
+    fn drop(&mut self) {
+        unlock(&self.file);
+    }
+}
+
+/// Outcome of the free-VRAM check.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum VramCheck {
+    /// min_free_mib is 0.
+    Off,
+    /// Free VRAM reached min_free_mib.
+    Ok,
+    /// The probe cannot measure this GPU; nothing was checked.
+    Unknown,
+}
+
+impl VramCheck {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Off => "off",
+            Self::Ok => "ok",
+            Self::Unknown => "unknown",
+        }
+    }
+}
+
+/// What a request waited for.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum WaitReason {
+    /// Every slot was taken.
+    Slot,
+    /// A slot was free but free VRAM was below min_free_mib.
+    Vram,
+}
+
+impl WaitReason {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Slot => "slot",
+            Self::Vram => "vram",
+        }
+    }
+}
+
+/// A granted slot plus how it was granted.
+#[derive(Debug)]
+pub struct Admission {
+    pub slot: GpuSlot,
+    pub slots: usize,
+    pub waited: Duration,
+    /// The last thing it waited for (None = granted immediately).
+    pub waited_for: Option<WaitReason>,
+    /// Last free VRAM reading (None when not checked or unknown).
+    pub free_mib: Option<u64>,
+    pub vram_check: VramCheck,
+}
+
+/// Why no slot was granted.
+#[derive(Debug)]
+pub enum AcquireError {
+    Cancelled {
+        waited: Duration,
+        waiting_for: WaitReason,
+    },
+    TimedOut {
+        waited: Duration,
+        waiting_for: WaitReason,
+        free_mib: Option<u64>,
+    },
+    Io(io::Error),
+}
+
+impl std::fmt::Display for AcquireError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Cancelled { waiting_for, .. } => {
+                write!(
+                    f,
+                    "cancelled while waiting for a GPU {}",
+                    waiting_for.as_str()
+                )
+            }
+            Self::TimedOut {
+                waited,
+                waiting_for,
+                ..
+            } => write!(
+                f,
+                "no GPU {} after {} ms",
+                waiting_for.as_str(),
+                waited.as_millis()
+            ),
+            Self::Io(error) => write!(f, "GPU slot lock failed: {error}"),
+        }
+    }
+}
+
+impl std::error::Error for AcquireError {}
+
+fn open_lock_file(path: &Path) -> io::Result<File> {
+    match OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .open(path)
+    {
+        // A lock file another user created (shared prefix): a read-only descriptor locks too.
+        Err(error) if error.kind() == io::ErrorKind::PermissionDenied => {
+            OpenOptions::new().read(true).open(path)
+        }
+        other => other,
+    }
+}
+
+#[cfg(unix)]
+fn try_lock(file: &File) -> io::Result<bool> {
+    use std::os::fd::AsRawFd;
+    loop {
+        if unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } == 0 {
+            return Ok(true);
+        }
+        let error = io::Error::last_os_error();
+        match error.raw_os_error() {
+            Some(libc::EINTR) => continue,
+            Some(code) if code == libc::EWOULDBLOCK => return Ok(false),
+            _ => return Err(error),
+        }
+    }
+}
+
+#[cfg(not(unix))]
+fn try_lock(file: &File) -> io::Result<bool> {
+    match file.try_lock() {
+        Ok(()) => Ok(true),
+        Err(std::fs::TryLockError::WouldBlock) => Ok(false),
+        Err(std::fs::TryLockError::Error(error)) => Err(error),
+    }
+}
+
+#[cfg(unix)]
+fn unlock(file: &File) {
+    use std::os::fd::AsRawFd;
+    unsafe {
+        libc::flock(file.as_raw_fd(), libc::LOCK_UN);
+    }
+}
+
+#[cfg(not(unix))]
+fn unlock(file: &File) {
+    let _ = file.unlock();
+}
+
+/// Take the first free slot of `prefix`-1..=`slots` without waiting.
+pub fn try_acquire(prefix: &Path, slots: usize) -> io::Result<Option<GpuSlot>> {
+    if let Some(parent) = prefix.parent().filter(|p| !p.as_os_str().is_empty()) {
+        std::fs::create_dir_all(parent)?;
+    }
+    for index in 1..=slots {
+        let path = lock_path(prefix, index);
+        let file = open_lock_file(&path)?;
+        if try_lock(&file)? {
+            return Ok(Some(GpuSlot { file, index, path }));
+        }
+    }
+    Ok(None)
+}
+
+/// Sleep for `limit` (cut short by the deadline), checking `stop` every `step`.
+/// Returns true when stopped.
+fn nap(
+    limit: Duration,
+    step: Duration,
+    deadline: Option<Instant>,
+    stop: &mut impl FnMut() -> bool,
+) -> bool {
+    let until = Instant::now() + limit;
+    let until = deadline.map_or(until, |d| d.min(until));
+    loop {
+        if stop() {
+            return true;
+        }
+        let now = Instant::now();
+        if now >= until {
+            return false;
+        }
+        std::thread::sleep(step.min(until - now).max(Duration::from_millis(1)));
+    }
+}
+
+/// Wait for a slot (and, with `min_free_mib`, for free VRAM), checking `cancelled` at least
+/// every `slot_poll`. `on_wait` runs each time the request starts waiting for another
+/// reason, for logs and progress.
+pub fn acquire(
+    request: &SlotRequest,
+    probe: &mut dyn FreeVram,
+    mut cancelled: impl FnMut() -> bool,
+    mut on_wait: impl FnMut(WaitReason),
+) -> Result<Admission, AcquireError> {
+    let started = Instant::now();
+    let mut waiting_for: Option<WaitReason> = None;
+    let mut last_free = None;
+    let mut note = |reason: WaitReason, waiting_for: &mut Option<WaitReason>| {
+        if *waiting_for != Some(reason) {
+            *waiting_for = Some(reason);
+            on_wait(reason);
+        }
+    };
+    let granted = |slot, waited_for, free_mib, vram_check| Admission {
+        slot,
+        slots: request.slots,
+        waited: started.elapsed(),
+        waited_for,
+        free_mib,
+        vram_check,
+    };
+    loop {
+        if let Some(slot) = try_acquire(&request.prefix, request.slots).map_err(AcquireError::Io)? {
+            if request.min_free_mib == 0 {
+                return Ok(granted(slot, waiting_for, None, VramCheck::Off));
+            }
+            loop {
+                let Some(free) = probe.free_mib() else {
+                    return Ok(granted(slot, waiting_for, None, VramCheck::Unknown));
+                };
+                last_free = Some(free);
+                if free >= request.min_free_mib {
+                    return Ok(granted(slot, waiting_for, Some(free), VramCheck::Ok));
+                }
+                note(WaitReason::Vram, &mut waiting_for);
+                if let Some(error) =
+                    stop_reason(request, started, waiting_for, last_free, &mut cancelled)
+                {
+                    return Err(error);
+                }
+                nap(
+                    request.vram_poll,
+                    request.slot_poll,
+                    request.deadline,
+                    &mut cancelled,
+                );
+            }
+        }
+        note(WaitReason::Slot, &mut waiting_for);
+        if let Some(error) = stop_reason(request, started, waiting_for, last_free, &mut cancelled) {
+            return Err(error);
+        }
+        nap(
+            request.slot_poll,
+            request.slot_poll,
+            request.deadline,
+            &mut cancelled,
+        );
+    }
+}
+
+fn stop_reason(
+    request: &SlotRequest,
+    started: Instant,
+    waiting_for: Option<WaitReason>,
+    free_mib: Option<u64>,
+    cancelled: &mut impl FnMut() -> bool,
+) -> Option<AcquireError> {
+    let waiting_for = waiting_for.unwrap_or(WaitReason::Slot);
+    if cancelled() {
+        return Some(AcquireError::Cancelled {
+            waited: started.elapsed(),
+            waiting_for,
+        });
+    }
+    if request.deadline.is_some_and(|d| Instant::now() >= d) {
+        return Some(AcquireError::TimedOut {
+            waited: started.elapsed(),
+            waiting_for,
+            free_mib,
+        });
+    }
+    None
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::{Arc, mpsc};
+
+    fn prefix(tag: &str) -> PathBuf {
+        let dir =
+            std::env::temp_dir().join(format!("ba-gpu-slot-unit-{}-{tag}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        dir.join("slot")
+    }
+
+    fn fast(slots: usize, min_free_mib: u64, prefix: &Path) -> SlotRequest {
+        SlotRequest {
+            slot_poll: Duration::from_millis(5),
+            vram_poll: Duration::from_millis(10),
+            ..SlotRequest::new(slots, min_free_mib, prefix)
+        }
+    }
+
+    fn no_vram() -> impl FnMut() -> Option<u64> {
+        || None
+    }
+
+    #[test]
+    fn lock_paths_match_flock_wrappers() {
+        assert_eq!(
+            lock_path(Path::new("/tmp/csk-gpu-slot"), 2),
+            PathBuf::from("/tmp/csk-gpu-slot-2.lock")
+        );
+    }
+
+    #[test]
+    fn slots_are_exclusive_and_released_on_drop() {
+        let prefix = prefix("exclusive");
+        let first = try_acquire(&prefix, 2).unwrap().expect("slot 1");
+        let second = try_acquire(&prefix, 2).unwrap().expect("slot 2");
+        assert_eq!((first.index, second.index), (1, 2));
+        assert!(
+            try_acquire(&prefix, 2).unwrap().is_none(),
+            "both slots are taken"
+        );
+        drop(first);
+        let again = try_acquire(&prefix, 2)
+            .unwrap()
+            .expect("slot 1 is free again");
+        assert_eq!(again.index, 1);
+        assert!(again.path.ends_with("slot-1.lock"));
+    }
+
+    #[test]
+    fn uncontended_acquire_skips_vram_when_off() {
+        let prefix = prefix("off");
+        let mut probe = || -> Option<u64> { panic!("min_free_mib 0 must not probe") };
+        let admission = acquire(&fast(1, 0, &prefix), &mut probe, || false, |_| {}).unwrap();
+        assert_eq!(admission.vram_check, VramCheck::Off);
+        assert_eq!(admission.waited_for, None);
+        assert_eq!(admission.slot.index, 1);
+    }
+
+    #[test]
+    fn unknown_probe_grants_without_check() {
+        let prefix = prefix("unknown");
+        let admission = acquire(&fast(1, 4000, &prefix), &mut no_vram(), || false, |_| {}).unwrap();
+        assert_eq!(admission.vram_check, VramCheck::Unknown);
+        assert_eq!(admission.free_mib, None);
+    }
+
+    #[test]
+    fn waits_for_free_vram_while_holding_the_slot() {
+        let prefix = prefix("vram");
+        let readings = std::cell::Cell::new(0u32);
+        let mut probe = || {
+            readings.set(readings.get() + 1);
+            Some(if readings.get() < 3 { 1000 } else { 6000 })
+        };
+        let mut reasons = Vec::new();
+        let admission = acquire(
+            &fast(1, 4000, &prefix),
+            &mut probe,
+            || false,
+            |r| reasons.push(r),
+        )
+        .unwrap();
+        assert_eq!(admission.vram_check, VramCheck::Ok);
+        assert_eq!(admission.free_mib, Some(6000));
+        assert_eq!(admission.waited_for, Some(WaitReason::Vram));
+        assert_eq!(reasons, vec![WaitReason::Vram]);
+        assert_eq!(readings.get(), 3);
+    }
+
+    #[test]
+    fn queued_request_gets_the_slot_when_it_frees() {
+        let prefix = prefix("queue");
+        let held = try_acquire(&prefix, 1).unwrap().unwrap();
+        let (tx, rx) = mpsc::channel();
+        let p = prefix.clone();
+        let waiter = std::thread::spawn(move || {
+            let mut reasons = Vec::new();
+            let admission = acquire(
+                &fast(1, 0, &p),
+                &mut no_vram(),
+                || false,
+                |r| {
+                    reasons.push(r);
+                    let _ = tx.send(());
+                },
+            )
+            .unwrap();
+            (
+                admission.slot.index,
+                admission.waited,
+                admission.waited_for,
+                reasons,
+            )
+        });
+        rx.recv_timeout(Duration::from_secs(5))
+            .expect("waiter queued");
+        std::thread::sleep(Duration::from_millis(50));
+        drop(held);
+        let (index, waited, waited_for, reasons) = waiter.join().unwrap();
+        assert_eq!(index, 1);
+        assert!(waited >= Duration::from_millis(50), "{waited:?}");
+        assert_eq!(waited_for, Some(WaitReason::Slot));
+        assert_eq!(reasons, vec![WaitReason::Slot]);
+    }
+
+    #[test]
+    fn queued_request_is_cancellable() {
+        let prefix = prefix("cancel");
+        let _held = try_acquire(&prefix, 1).unwrap().unwrap();
+        let flag = Arc::new(AtomicBool::new(false));
+        let f = Arc::clone(&flag);
+        let p = prefix.clone();
+        let waiter = std::thread::spawn(move || {
+            acquire(
+                &fast(1, 0, &p),
+                &mut no_vram(),
+                || f.load(Ordering::SeqCst),
+                |_| {},
+            )
+        });
+        std::thread::sleep(Duration::from_millis(30));
+        flag.store(true, Ordering::SeqCst);
+        match waiter.join().unwrap() {
+            Err(AcquireError::Cancelled { waiting_for, .. }) => {
+                assert_eq!(waiting_for, WaitReason::Slot)
+            }
+            other => panic!("expected Cancelled, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn deadline_times_out_on_slot_and_on_vram() {
+        let prefix = prefix("deadline");
+        let held = try_acquire(&prefix, 1).unwrap().unwrap();
+        let mut request = fast(1, 0, &prefix);
+        request.deadline = Some(Instant::now() + Duration::from_millis(40));
+        match acquire(&request, &mut no_vram(), || false, |_| {}) {
+            Err(AcquireError::TimedOut {
+                waiting_for,
+                waited,
+                ..
+            }) => {
+                assert_eq!(waiting_for, WaitReason::Slot);
+                assert!(waited >= Duration::from_millis(35), "{waited:?}");
+            }
+            other => panic!("expected TimedOut, got {other:?}"),
+        }
+        drop(held);
+        let mut request = fast(1, 4000, &prefix);
+        request.deadline = Some(Instant::now() + Duration::from_millis(40));
+        let mut low = || Some(100u64);
+        match acquire(&request, &mut low, || false, |_| {}) {
+            Err(AcquireError::TimedOut {
+                waiting_for,
+                free_mib,
+                ..
+            }) => {
+                assert_eq!(waiting_for, WaitReason::Vram);
+                assert_eq!(free_mib, Some(100));
+            }
+            other => panic!("expected TimedOut, got {other:?}"),
+        }
+        // The slot held during the VRAM wait was released with the error.
+        assert!(try_acquire(&prefix, 1).unwrap().is_some());
+    }
+
+    #[test]
+    fn interoperates_with_the_flock_command() {
+        let available = std::process::Command::new("flock")
+            .arg("--version")
+            .output()
+            .is_ok_and(|o| o.status.success());
+        if !available {
+            return; // util-linux flock(1) not installed
+        }
+        let prefix = prefix("flock-cli");
+        let held = try_acquire(&prefix, 1).unwrap().unwrap();
+        let busy = std::process::Command::new("flock")
+            .args(["-n", held.path.to_str().unwrap(), "true"])
+            .status()
+            .unwrap();
+        assert!(!busy.success(), "flock(1) must see our slot as taken");
+        drop(held);
+        let free = std::process::Command::new("flock")
+            .args(["-n", lock_path(&prefix, 1).to_str().unwrap(), "true"])
+            .status()
+            .unwrap();
+        assert!(free.success(), "flock(1) must get the released slot");
+        // And the other way round: a slot flock(1) holds is taken for us.
+        let mut child = std::process::Command::new("flock")
+            .args([lock_path(&prefix, 1).to_str().unwrap(), "sleep", "5"])
+            .spawn()
+            .unwrap();
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while try_acquire(&prefix, 1).unwrap().is_some() {
+            assert!(Instant::now() < deadline, "flock(1) never took the slot");
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        let _ = child.kill();
+        let _ = child.wait();
+    }
+}

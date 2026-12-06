@@ -30,6 +30,7 @@
   GPU rendering only when the GPU is free (`BLENDER_AGENT_GPU=1`,
   `ba-daemon --gpu`, or `config.set {"gpu": true}`). Never leave daemons,
   workers or renders running; `ba daemon stop` releases resources immediately.
+  Renders queue for a machine-wide GPU slot inside the daemon (section 4).
 
 ## 2. Find the right command
 
@@ -176,6 +177,34 @@ render-heavy task, check `session.ping` / `session.info` for the GPU backend. Wh
 the GPU is needed elsewhere, stay GPU-free: scene edits, inspection, validation,
 snapshots, diffs, drivers and keyframes all work without rendering. Never retry a
 render in a tight loop; fix the scene and render once.
+
+**Renders queue for a GPU slot inside ba.** A GPU session takes one machine-wide GPU slot
+only while a command renders (`render.preview`, `render.frame`, `render.contact_sheet`,
+`render.sequence`, `pool.prewarm`, the VRAM probe of `pool.scale`, and `ops.call` with
+`render.render`, `render.opengl`, `object.bake` or `object.bake_image`) and releases it
+when the command returns. When every slot is taken the render waits in the daemon, and its
+result reports `gpu_wait_ms` and `gpu_slot` (slot, what it waited for, free VRAM). So:
+
+- Keep one warm GPU session and send renders to it. Don't wrap renders in slot scripts and
+  don't start and stop daemons per render; an idle session holds no slot.
+- A synchronous render gives up after `config.default_timeout_ms` with `TIMEOUT`. A
+  background render (`background: true`) waits in `job.status` stage `gpu_wait` until it
+  gets a slot, and `job.cancel` stops it. Stopping the session also ends the wait.
+- A session's worker pool counts as one GPU job: the session holds its slot while its
+  workers render. The pool's VRAM check decides how many workers start.
+- Renders run from `python.exec` / `python.run_file` (`bpy.ops.render.render`) take no
+  slot. Use the render commands.
+
+Config (`config.set`, or env): `gpu_slots` (default 2, `0` = off), `gpu_min_free_mib` (after
+getting a slot, also wait until the card has this much free VRAM; default 0 = no check),
+`gpu_slot_prefix` (lock files `<prefix>-<n>.lock`, default `/tmp/ba-<uid>/gpu-slot`) and
+`gpu_slots_for_cpu_renders` (CPU renders in GPU-free daemons take slots too). Slots are
+`flock` locks, so every process that uses the same prefix shares them, other users and
+`flock`-based wrapper scripts included: give ba the wrapper's prefix and slot count and both
+count against one budget. The free-VRAM reading is the whole card's (`nvidia-smi`), so VRAM
+that idle warm daemons and pool workers hold counts as used. Where VRAM cannot be measured
+(non-NVIDIA GPUs today) the check is skipped, the first render reports a `VRAM_UNKNOWN`
+warning, and the slots still apply.
 
 **Shader compilation vs render time.** A fresh daemon compiles EEVEE shaders on its
 first render unless the on-disk caches still hold them. On machines with an NVIDIA driver, daemons set the NVIDIA cache
@@ -520,6 +549,8 @@ discards its snapshots, crashed daemons' included.
 - Treating a blank preview as a render bug before checking camera, lights and world.
 - Leaving a daemon, worker pool or background job holding VRAM.
 - Starting a heavy render while the GPU is busy with training.
+- Wrapping renders in GPU-slot scripts or starting and stopping a GPU daemon per render;
+  renders already queue for a GPU slot inside ba.
 
 ## 15. Verification and benchmarks
 

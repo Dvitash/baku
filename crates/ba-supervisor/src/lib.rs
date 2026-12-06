@@ -19,6 +19,7 @@
 
 pub mod cache;
 pub mod error;
+pub mod gpu_slot;
 pub mod paths;
 pub mod pool;
 pub mod process;
@@ -34,8 +35,8 @@ pub use serde_json;
 pub use cache::{CacheBucket, CacheStats, ShaderCache};
 pub use error::{Result, SupervisorError};
 pub use paths::{
-    MAX_SOCKET_PATH_BYTES, SESSION_ID_MAX_LEN, resolve_runtime_root, socket_path_for,
-    validate_session_id,
+    MAX_SOCKET_PATH_BYTES, SESSION_ID_MAX_LEN, default_gpu_slot_prefix, resolve_runtime_root,
+    socket_path_for, validate_session_id,
 };
 pub use pool::{
     PoolConfig, PoolJob, PoolJobResult, PoolStatus, PoolWorkerStatus, PrewarmReport,

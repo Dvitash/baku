@@ -39,6 +39,10 @@ pub const KEYS: &[&str] = &[
     "inline_thumbnail_max_dim",
     "gl_shader_cache_size",
     "python_health",
+    "gpu_slots",
+    "gpu_min_free_mib",
+    "gpu_slot_prefix",
+    "gpu_slots_for_cpu_renders",
 ];
 
 /// Environment variable -> config key overrides, applied on top of the file.
@@ -61,6 +65,13 @@ pub const ENV_KEYS: &[(&str, &str)] = &[
     ),
     ("BLENDER_AGENT_GL_SHADER_CACHE_SIZE", "gl_shader_cache_size"),
     ("BLENDER_AGENT_PYTHON_HEALTH", "python_health"),
+    ("BLENDER_AGENT_GPU_SLOTS", "gpu_slots"),
+    ("BLENDER_AGENT_GPU_MIN_FREE_MIB", "gpu_min_free_mib"),
+    ("BLENDER_AGENT_GPU_SLOT_PREFIX", "gpu_slot_prefix"),
+    (
+        "BLENDER_AGENT_GPU_SLOTS_FOR_CPU_RENDERS",
+        "gpu_slots_for_cpu_renders",
+    ),
 ];
 
 /// Upper bound for config.gl_shader_cache_size (64 GiB).
@@ -179,13 +190,17 @@ fn parse_env_value(key: &str, raw: &str) -> Option<Value> {
         | "python_timeout_ms"
         | "idle_shutdown_secs"
         | "inline_thumbnail_max_dim"
-        | "gl_shader_cache_size" => raw.trim().parse::<u64>().ok().map(|n| json!(n)),
-        "prewarm_shaders" | "python_health" => match raw.trim().to_ascii_lowercase().as_str() {
-            "1" | "true" | "yes" | "on" => Some(json!(true)),
-            "0" | "false" | "no" | "off" => Some(json!(false)),
-            _ => None,
-        },
-        "cache_dir" => {
+        | "gl_shader_cache_size"
+        | "gpu_slots"
+        | "gpu_min_free_mib" => raw.trim().parse::<u64>().ok().map(|n| json!(n)),
+        "prewarm_shaders" | "python_health" | "gpu_slots_for_cpu_renders" => {
+            match raw.trim().to_ascii_lowercase().as_str() {
+                "1" | "true" | "yes" | "on" => Some(json!(true)),
+                "0" | "false" | "no" | "off" => Some(json!(false)),
+                _ => None,
+            }
+        }
+        "cache_dir" | "gpu_slot_prefix" => {
             if raw.trim().is_empty() {
                 Some(Value::Null)
             } else {
@@ -278,6 +293,16 @@ pub fn apply_update(cfg: &mut BaConfig, key: &str, value: &Value) -> Result<(), 
         "gl_shader_cache_size" => {
             cfg.gl_shader_cache_size = as_number(key, value, 0, MAX_GL_SHADER_CACHE_SIZE)?
         }
+        "gpu_slots" => cfg.gpu_slots = as_number(key, value, 0, 64)? as usize,
+        "gpu_min_free_mib" => cfg.gpu_min_free_mib = as_number(key, value, 0, 1_048_576)?,
+        "gpu_slot_prefix" => {
+            if value.is_null() {
+                cfg.gpu_slot_prefix = None;
+            } else {
+                cfg.gpu_slot_prefix = Some(PathBuf::from(as_string(key, value)?));
+            }
+        }
+        "gpu_slots_for_cpu_renders" => cfg.gpu_slots_for_cpu_renders = as_boolean(key, value)?,
         other => {
             return Err(CommandError::new(
                 ErrorCode::ValidationError,

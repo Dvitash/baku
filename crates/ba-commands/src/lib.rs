@@ -86,6 +86,7 @@ impl HandlerRegistry {
         }
 
         let cmd_names = self.names();
+        let gpu = handlers::gpu::settings(config, engine.gpu_enabled());
         let prev_dirty = state.dirty;
         if spec.mutating {
             state.dirty = true;
@@ -97,7 +98,7 @@ impl HandlerRegistry {
             registry: specs,
             registered_commands: &cmd_names,
         };
-        match handler(&mut ctx, &clean_params) {
+        match handlers::gpu::run_command(gpu, || handler(&mut ctx, &clean_params)) {
             Ok(val) => {
                 ctx.state.command_count += 1;
                 Ok(val)

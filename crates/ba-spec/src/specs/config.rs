@@ -1,7 +1,7 @@
 use crate::schema::{CommandExample, CommandPlane, CommandSpec};
 use serde_json::{Value, json};
 
-const CONFIG_KEYS: [&str; 15] = [
+const CONFIG_KEYS: [&str; 19] = [
     "gpu",
     "default_engine",
     "cycles_device",
@@ -17,6 +17,10 @@ const CONFIG_KEYS: [&str; 15] = [
     "inline_thumbnail_max_dim",
     "gl_shader_cache_size",
     "python_health",
+    "gpu_slots",
+    "gpu_min_free_mib",
+    "gpu_slot_prefix",
+    "gpu_slots_for_cpu_renders",
 ];
 
 fn config_properties() -> Value {
@@ -103,6 +107,30 @@ fn config_properties() -> Value {
             "type": "boolean",
             "default": true,
             "description": "Add the health summary (invalid drivers, dependency cycles, missing images, objects without materials, zero scale, datablock counts and a diff against the previous run) to python.exec / python.run_file results. Their health param overrides it per call. Env BLENDER_AGENT_PYTHON_HEALTH."
+        },
+        "gpu_slots": {
+            "type": "integer",
+            "minimum": 0,
+            "maximum": 64,
+            "default": 2,
+            "description": "Machine-wide GPU slots. A GPU session takes one slot only while a command renders (render.*, pool.prewarm, the pool.scale VRAM probe, ops.call render/bake operators) and releases it when the command ends; its pool workers render under that slot. When every slot is taken, renders queue inside the daemon and report gpu_wait_ms. Shared by every process using the same gpu_slot_prefix. 0 turns admission off. Env BLENDER_AGENT_GPU_SLOTS."
+        },
+        "gpu_min_free_mib": {
+            "type": "integer",
+            "minimum": 0,
+            "maximum": 1048576,
+            "default": 0,
+            "description": "After getting a slot, a render also waits until the card reports at least this much free VRAM (MiB). The reading is the whole card's free memory, so VRAM held by idle warm daemons and other programs counts as used. 0 = no check. Where VRAM cannot be measured (only NVIDIA via nvidia-smi is supported) the check is skipped and the first render reports a VRAM_UNKNOWN warning. Env BLENDER_AGENT_GPU_MIN_FREE_MIB."
+        },
+        "gpu_slot_prefix": {
+            "type": ["string", "null"],
+            "minLength": 1,
+            "description": "Lock file prefix of the GPU slots: slot n is an flock on '<prefix>-<n>.lock'. null = per-user default (/tmp/ba-<uid>/gpu-slot). Point it at a shared path to share slots across users, or at a flock wrapper script's prefix (same slot count) so both count against one budget. Env BLENDER_AGENT_GPU_SLOT_PREFIX."
+        },
+        "gpu_slots_for_cpu_renders": {
+            "type": "boolean",
+            "default": false,
+            "description": "Renders in GPU-free daemons (Cycles on the CPU) take GPU slots too: for tests, or to throttle CPU renders the same way. Env BLENDER_AGENT_GPU_SLOTS_FOR_CPU_RENDERS."
         }
     })
 }

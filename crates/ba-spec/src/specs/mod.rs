@@ -56,7 +56,10 @@ pub fn find_spec(name: &str) -> Option<CommandSpec> {
         "rna" | "ops" => escape::specs(),
         _ => return None,
     };
-    candidates.into_iter().find(|s| s.name == name)
+    candidates
+        .into_iter()
+        .find(|s| s.name == name)
+        .map(with_gpu_admission)
 }
 
 pub fn all_specs() -> Vec<CommandSpec> {
@@ -85,5 +88,69 @@ pub fn all_specs() -> Vec<CommandSpec> {
     out.extend(python::specs());
     out.extend(addon::specs());
     out.extend(escape::specs());
-    out
+    out.into_iter().map(with_gpu_admission).collect()
+}
+
+/// Commands that can render on the GPU, and so take a GPU slot in GPU sessions (see
+/// `ba_commands::handlers::gpu`; pool.scale renders a VRAM probe frame on a worker).
+pub const GPU_SLOT_COMMANDS: &[&str] = &[
+    "render.preview",
+    "render.frame",
+    "render.contact_sheet",
+    "render.sequence",
+    "pool.scale",
+    "pool.prewarm",
+    "ops.call",
+];
+
+/// Add the GPU admission fields to the result schema of the [`GPU_SLOT_COMMANDS`].
+fn with_gpu_admission(mut spec: CommandSpec) -> CommandSpec {
+    if !GPU_SLOT_COMMANDS.contains(&spec.name.as_str()) {
+        return spec;
+    }
+    // The top-level properties, or each oneOf branch's (pool.prewarm).
+    let schema = &mut spec.result_schema;
+    let branches: Vec<&mut serde_json::Value> = match schema.get("oneOf") {
+        Some(_) => schema["oneOf"]
+            .as_array_mut()
+            .into_iter()
+            .flatten()
+            .collect(),
+        None => vec![schema],
+    };
+    for branch in branches {
+        let Some(props) = branch
+            .get_mut("properties")
+            .and_then(serde_json::Value::as_object_mut)
+        else {
+            continue;
+        };
+        props.insert(
+            "gpu_wait_ms".into(),
+            serde_json::json!({
+                "type": "number",
+                "description": "Present when the call took a machine-wide GPU slot (GPU sessions, config.gpu_slots > 0): milliseconds it queued for the slot and for free VRAM before rendering."
+            }),
+        );
+        props.insert(
+            "gpu_slot".into(),
+            serde_json::json!({
+                "type": "object",
+                "description": "Present with gpu_wait_ms: the GPU slot the call held while it rendered (released when the call returned).",
+                "properties": {
+                    "slot": {"type": "integer", "minimum": 1, "description": "Slot number (1-based)."},
+                    "slots": {"type": "integer", "minimum": 1, "description": "config.gpu_slots."},
+                    "lock": {"type": "string", "description": "Lock file of the slot ('<gpu_slot_prefix>-<slot>.lock')."},
+                    "waited_for": {"type": ["string", "null"], "enum": ["slot", "vram", null], "description": "What it queued for last: 'slot' (all slots taken), 'vram' (free VRAM below gpu_min_free_mib), or null (granted at once)."},
+                    "min_free_mib": {"type": "integer", "description": "config.gpu_min_free_mib."},
+                    "free_vram_mib": {"type": ["integer", "null"], "description": "Free VRAM of the card when the slot was granted, or null when not checked."},
+                    "vram_check": {"type": "string", "enum": ["off", "ok", "unknown"], "description": "off: gpu_min_free_mib is 0; ok: free VRAM reached it; unknown: VRAM cannot be measured on this machine, so it was not checked."},
+                    "warnings": {"type": "array", "items": {"type": "object"}, "description": "VRAM_UNKNOWN once per daemon when gpu_min_free_mib is set but VRAM cannot be measured."}
+                },
+                "required": ["slot", "slots", "lock", "waited_for", "min_free_mib", "free_vram_mib", "vram_check", "warnings"],
+                "additionalProperties": false
+            }),
+        );
+    }
+    spec
 }

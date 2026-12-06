@@ -210,6 +210,7 @@ pub fn run_prewarm(engine: &BlenderEngine, params: &Value) -> Result<Value, Comm
         )
     })?;
     let pattern = dir.join("f_####").to_string_lossy().into_owned();
+    super::gpu::acquire()?;
     let started = Instant::now();
     let result = unsafe {
         engine.render_anim(
@@ -785,6 +786,8 @@ fn vram_guard(
             }
             sync_scene(ctx, pool, &[0])?;
             synced.push(0);
+            // The probe frame renders on worker 0 under this session's GPU slot.
+            super::gpu::acquire()?;
             let measured = probe_render(pool, probe).unwrap_or(0);
             // This daemon holds the same scene; when it has rendered, that is a floor too.
             let own = vram::process_vram_mib()
@@ -993,6 +996,8 @@ pub fn render_sequence_parallel(
     workers: usize,
     probe: VramProbe,
 ) -> Result<(Option<ParallelSequence>, Vec<Value>), CommandError> {
+    // The workers render under this session's GPU slot (they take none of their own).
+    super::gpu::acquire()?;
     let want = workers.min(frames.len());
     let outcome = scale_pool(ctx, want, ScaleMode::AtLeast, probe)?;
     let warnings = outcome.warnings;
@@ -1242,6 +1247,8 @@ fn prewarm_workers(
     if worker_index().is_some() || !ctx.engine.gpu_enabled() {
         return Ok((Vec::new(), Vec::new()));
     }
+    // The workers prewarm under this session's GPU slot (they take none of their own).
+    super::gpu::acquire()?;
     let wanted = params
         .get("workers")
         .and_then(Value::as_u64)

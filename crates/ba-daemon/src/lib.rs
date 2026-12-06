@@ -259,6 +259,7 @@ fn watch_owner(owner: u32, shared: Arc<Shared>, tx: mpsc::Sender<ActorMsg>, sock
         eprintln!("[ba-daemon] owner pid {owner} is gone; shutting this pool worker down");
         shared.stop_requested.store(true, Ordering::SeqCst);
         shared.queue.cancel_running();
+        ba_commands::handlers::gpu::interrupt_waits();
         let _ = tx.send(ActorMsg::Wake);
         thread::sleep(Duration::from_secs(10));
         let _ = std::fs::remove_file(&socket);

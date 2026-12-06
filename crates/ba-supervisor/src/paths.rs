@@ -74,6 +74,13 @@ pub fn short_socket_root() -> PathBuf {
     PathBuf::from(format!("/tmp/ba-{}", effective_uid()))
 }
 
+/// Default GPU slot lock prefix (`/tmp/ba-<uid>/gpu-slot`, files `gpu-slot-<n>.lock`): one
+/// fixed per-user location, so every daemon of the user shares the slots whatever its runtime
+/// dir or TMPDIR. Set config.gpu_slot_prefix to share slots across users or with a wrapper.
+pub fn default_gpu_slot_prefix() -> PathBuf {
+    short_socket_root().join("gpu-slot")
+}
+
 /// Compute the session socket path, falling back to a short deterministic path
 /// when <root>/sockets/<id>.sock exceeds the Unix socket limit.
 pub fn socket_path_for(root: &Path, session_id: &str) -> PathBuf {

@@ -31,7 +31,14 @@ pub const ENV_OVERRIDES: &[&str] = &[
     "BLENDER_AGENT_INLINE_THUMBNAIL_MAX_DIM",
     "BLENDER_AGENT_GL_SHADER_CACHE_SIZE",
     "BLENDER_AGENT_PYTHON_HEALTH",
+    "BLENDER_AGENT_GPU_SLOTS",
+    "BLENDER_AGENT_GPU_MIN_FREE_MIB",
+    "BLENDER_AGENT_GPU_SLOT_PREFIX",
+    "BLENDER_AGENT_GPU_SLOTS_FOR_CPU_RENDERS",
 ];
+
+/// Default number of machine-wide GPU slots (config gpu_slots).
+pub const DEFAULT_GPU_SLOTS: usize = 2;
 
 /// Default cap on warm worker daemons per session (config max_workers).
 pub const DEFAULT_MAX_WORKERS: usize = 8;
@@ -81,6 +88,17 @@ pub struct BaConfig {
     pub gl_shader_cache_size: u64,
     /// Add a scene health summary to python.exec / python.run_file results.
     pub python_health: bool,
+    /// Machine-wide GPU slots: at most this many processes using the same slot prefix render on
+    /// the GPU at once; the others queue (0 = no admission).
+    pub gpu_slots: usize,
+    /// A render that got a slot also waits until the card reports this much free VRAM in MiB
+    /// (0 = no VRAM check; skipped with a warning where VRAM cannot be measured).
+    pub gpu_min_free_mib: u64,
+    /// Lock file prefix of the GPU slots (`<prefix>-<n>.lock`); None = the per-user default.
+    pub gpu_slot_prefix: Option<PathBuf>,
+    /// Renders in GPU-free daemons (Cycles on the CPU) take GPU slots too (tests, or throttling
+    /// CPU renders).
+    pub gpu_slots_for_cpu_renders: bool,
 }
 
 impl Default for BaConfig {
@@ -101,6 +119,10 @@ impl Default for BaConfig {
             inline_thumbnail_max_dim: 320,
             gl_shader_cache_size: DEFAULT_GL_SHADER_CACHE_SIZE,
             python_health: true,
+            gpu_slots: DEFAULT_GPU_SLOTS,
+            gpu_min_free_mib: 0,
+            gpu_slot_prefix: None,
+            gpu_slots_for_cpu_renders: false,
         }
     }
 }
@@ -307,6 +329,23 @@ impl BaConfig {
         }
         if let Some(value) = clean(&mut get, "BLENDER_AGENT_PYTHON_HEALTH") {
             self.python_health = parse_bool("BLENDER_AGENT_PYTHON_HEALTH", &value)?;
+        }
+        if let Some(value) = clean(&mut get, "BLENDER_AGENT_GPU_SLOTS") {
+            self.gpu_slots = parse_env("BLENDER_AGENT_GPU_SLOTS", &value)?;
+        }
+        if let Some(value) = clean(&mut get, "BLENDER_AGENT_GPU_MIN_FREE_MIB") {
+            self.gpu_min_free_mib = parse_env("BLENDER_AGENT_GPU_MIN_FREE_MIB", &value)?;
+        }
+        if let Some(value) = clean(&mut get, "BLENDER_AGENT_GPU_SLOT_PREFIX") {
+            self.gpu_slot_prefix = if value.is_empty() {
+                None
+            } else {
+                Some(PathBuf::from(value))
+            };
+        }
+        if let Some(value) = clean(&mut get, "BLENDER_AGENT_GPU_SLOTS_FOR_CPU_RENDERS") {
+            self.gpu_slots_for_cpu_renders =
+                parse_bool("BLENDER_AGENT_GPU_SLOTS_FOR_CPU_RENDERS", &value)?;
         }
         Ok(())
     }

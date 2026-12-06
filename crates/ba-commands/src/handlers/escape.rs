@@ -696,6 +696,14 @@ fn rna_set_error(path: &str, error: blender_sys::ShimError) -> CommandError {
     )
 }
 
+/// Operators that render or bake through a render engine; ops.call takes a GPU slot for them.
+fn renders_on_gpu(op: &str) -> bool {
+    matches!(
+        op,
+        "render.render" | "render.opengl" | "object.bake" | "object.bake_image"
+    )
+}
+
 pub fn handle_ops_call(
     ctx: &mut CommandContext<'_>,
     params: &Value,
@@ -763,6 +771,9 @@ pub fn handle_ops_call(
         .with_details(json!({"op": op, "context_override": override_value})));
     }
 
+    if renders_on_gpu(op) {
+        super::gpu::acquire()?;
+    }
     let started = Instant::now();
     let outcome = adapter_missing_primitive(
         ctx.engine,

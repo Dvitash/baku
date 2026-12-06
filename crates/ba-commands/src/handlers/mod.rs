@@ -8,6 +8,7 @@ pub mod config;
 pub mod constraint;
 pub mod escape;
 pub mod geonodes;
+pub mod gpu;
 pub(crate) mod health;
 pub mod jobs;
 pub mod material;

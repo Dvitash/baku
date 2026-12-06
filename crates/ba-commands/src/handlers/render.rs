@@ -136,9 +136,12 @@ pub(crate) const GPU_OPT_IN_HINT: &str = "This session runs GPU-free (gpu = fals
 /// for the daemon's lifetime), so they fail fast with `INVALID_STATE`. Cycles renders are
 /// pinned to the CPU through the process-wide device override; `scene.cycles.device` itself
 /// is left as the scene has it.
+///
+/// It is also where a render takes its GPU slot (see `super::gpu`), held until the command
+/// ends.
 fn ensure_render_device(eng: &BlenderEngine, engine: Option<&str>) -> Result<(), CommandError> {
     if eng.gpu_enabled() {
-        return Ok(());
+        return super::gpu::acquire();
     }
     let effective = engine
         .map(str::to_string)
@@ -164,7 +167,7 @@ fn ensure_render_device(eng: &BlenderEngine, engine: Option<&str>) -> Result<(),
     if let Some(device) = scene_device.filter(|d| d != "CPU") {
         let _ = eng.rna_set_str("scene.cycles.device", &device);
     }
-    Ok(())
+    super::gpu::acquire()
 }
 
 // --------------------------------------------------------------------------- //

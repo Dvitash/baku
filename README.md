@@ -47,7 +47,9 @@ always wins; `config.gl_shader_cache_size` (or `BLENDER_AGENT_GL_SHADER_CACHE_SI
 changes the budget, and `0` keeps the driver default. A session's warm workers
 (`pool.scale`, `render.sequence {"workers": N}`) inherit its GPU mode, are capped by
 `max_workers` (`BLENDER_AGENT_MAX_WORKERS`, default 8) and, with the GPU, by a free-VRAM
-check; they stop with the session. Render results report
+check; they stop with the session. GPU renders queue for a machine-wide GPU slot inside
+blender-agent (`config.gpu_slots`, default 2, optional `gpu_min_free_mib`; see the Agent Guide)
+and report the wait as `gpu_wait_ms`. Render results report
 `first_frame_ms` / `steady_frame_ms` / `warmup_ms` and `first_render_in_session`, so
 shader compilation is not confused with render time.
 

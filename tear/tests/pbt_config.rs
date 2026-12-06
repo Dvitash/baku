@@ -5,14 +5,15 @@
 //! - BaConfig is JSON with every field defaulted: save_to then load_file round-trips any config,
 //!   the file is pretty JSON with a trailing newline, a missing/blank file is the default, a
 //!   missing field takes its default and an unknown field is ignored.
-//! - ENV_OVERRIDES lists, in order, the 15 canonical BLENDER_AGENT_* variables mapped by name to
+//! - ENV_OVERRIDES lists, in order, the 19 canonical BLENDER_AGENT_* variables mapped by name to
 //!   gpu, default_engine, cycles_device, pool_size, max_workers, prewarm_shaders, cache_dir,
 //!   default_timeout_ms, python_timeout_ms, idle_shutdown_secs, log_level, preview_mode,
-//!   inline_thumbnail_max_dim, gl_shader_cache_size and python_health.
+//!   inline_thumbnail_max_dim, gl_shader_cache_size, python_health, gpu_slots,
+//!   gpu_min_free_mib, gpu_slot_prefix and gpu_slots_for_cpu_renders.
 //! - Precedence is environment over file over default. Values are trimmed first. Booleans accept
 //!   1/true/yes/on and 0/false/no/off case-insensitively; integer fields parse as integers of
 //!   their field type (Rust's FromStr: decimal digits, optional '+'); text fields reject an
-//!   empty value; cache_dir maps empty to None.
+//!   empty value; cache_dir and gpu_slot_prefix map empty to None.
 //! - An invalid value is ConfigError::InvalidEnv naming the variable. BA_INIT_GPU is a deprecated
 //!   alias for BLENDER_AGENT_GPU and loses when both are set.
 //!
@@ -64,6 +65,7 @@ enum Kind {
     U64,
     U32,
     Text,
+    /// An optional path (cache_dir, gpu_slot_prefix): empty is None.
     CacheDir,
 }
 
@@ -118,6 +120,22 @@ const KEYS: &[KeySpec] = &[
         Kind::U64,
     ),
     key("BLENDER_AGENT_PYTHON_HEALTH", "python_health", Kind::Bool),
+    key("BLENDER_AGENT_GPU_SLOTS", "gpu_slots", Kind::Usize),
+    key(
+        "BLENDER_AGENT_GPU_MIN_FREE_MIB",
+        "gpu_min_free_mib",
+        Kind::U64,
+    ),
+    key(
+        "BLENDER_AGENT_GPU_SLOT_PREFIX",
+        "gpu_slot_prefix",
+        Kind::CacheDir,
+    ),
+    key(
+        "BLENDER_AGENT_GPU_SLOTS_FOR_CPU_RENDERS",
+        "gpu_slots_for_cpu_renders",
+        Kind::Bool,
+    ),
 ];
 
 #[derive(Clone, Debug, PartialEq)]
@@ -157,6 +175,10 @@ fn reference_default(env: &str) -> RefValue {
         "BLENDER_AGENT_INLINE_THUMBNAIL_MAX_DIM" => RefValue::UInt(320),
         "BLENDER_AGENT_GL_SHADER_CACHE_SIZE" => RefValue::UInt(4 * 1024 * 1024 * 1024),
         "BLENDER_AGENT_PYTHON_HEALTH" => RefValue::Bool(true),
+        "BLENDER_AGENT_GPU_SLOTS" => RefValue::UInt(2),
+        "BLENDER_AGENT_GPU_MIN_FREE_MIB" => RefValue::UInt(0),
+        "BLENDER_AGENT_GPU_SLOT_PREFIX" => RefValue::CacheDir(None),
+        "BLENDER_AGENT_GPU_SLOTS_FOR_CPU_RENDERS" => RefValue::Bool(false),
         other => panic!("unknown reference key {other}"),
     }
 }
@@ -180,6 +202,12 @@ fn field(config: &BaConfig, env: &str) -> RefValue {
         }
         "BLENDER_AGENT_GL_SHADER_CACHE_SIZE" => RefValue::UInt(config.gl_shader_cache_size),
         "BLENDER_AGENT_PYTHON_HEALTH" => RefValue::Bool(config.python_health),
+        "BLENDER_AGENT_GPU_SLOTS" => RefValue::UInt(config.gpu_slots as u64),
+        "BLENDER_AGENT_GPU_MIN_FREE_MIB" => RefValue::UInt(config.gpu_min_free_mib),
+        "BLENDER_AGENT_GPU_SLOT_PREFIX" => RefValue::CacheDir(config.gpu_slot_prefix.clone()),
+        "BLENDER_AGENT_GPU_SLOTS_FOR_CPU_RENDERS" => {
+            RefValue::Bool(config.gpu_slots_for_cpu_renders)
+        }
         other => panic!("unknown reference key {other}"),
     }
 }
@@ -324,7 +352,7 @@ fn layers_with(valid_only: bool) -> Gen<Layers> {
             r#gen::option(env_raw(spec.kind, valid_only)),
         )));
     }
-    // Draw the 14 keys in order: fold the per-key generators into one Vec generator.
+    // Draw the keys in order: fold the per-key generators into one Vec generator.
     per_key
         .into_iter()
         .fold(r#gen::constant(Vec::new()), |acc, one| {
@@ -360,6 +388,12 @@ fn config_gen() -> Gen<BaConfig> {
             r#gen::u32_range(0..=u32::MAX),
         )),
         r#gen::tuple((r#gen::u64_range(0..=u64::MAX), r#gen::bool())),
+        r#gen::tuple((
+            r#gen::u64_range(0..=u64::MAX).map(|n| n as usize),
+            r#gen::u64_range(0..=u64::MAX),
+            r#gen::option(text().map(PathBuf::from)),
+            r#gen::bool(),
+        )),
     ))
     .map(
         |(
@@ -367,6 +401,7 @@ fn config_gen() -> Gen<BaConfig> {
             (prewarm_shaders, cache_dir, default_timeout_ms, python_timeout_ms),
             (idle_shutdown_secs, log_level, preview_mode, inline_thumbnail_max_dim),
             (gl_shader_cache_size, python_health),
+            (gpu_slots, gpu_min_free_mib, gpu_slot_prefix, gpu_slots_for_cpu_renders),
         )| BaConfig {
             gpu,
             default_engine,
@@ -383,6 +418,10 @@ fn config_gen() -> Gen<BaConfig> {
             inline_thumbnail_max_dim,
             gl_shader_cache_size,
             python_health,
+            gpu_slots,
+            gpu_min_free_mib,
+            gpu_slot_prefix,
+            gpu_slots_for_cpu_renders,
         },
     )
 }

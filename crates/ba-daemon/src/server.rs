@@ -377,6 +377,7 @@ fn control_plane(
             // asked to stop so the daemon does not wait for a long render.
             shared.stop_requested.store(true, Ordering::SeqCst);
             shared.queue.cancel_running();
+            handlers::gpu::interrupt_waits();
             let _ = tx.send(ActorMsg::Wake);
             Ok(json!({"bye": true, "session_id": shared.session_id}))
         }

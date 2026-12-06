@@ -1,0 +1,396 @@
+//! GPU admission for commands: a command that renders on the GPU takes one machine-wide GPU
+//! slot (`ba_supervisor::gpu_slot`) at its first render and releases it when the command ends.
+//!
+//! `HandlerRegistry::dispatch` and the daemon's control path wrap every command in
+//! [`run_command`]. Render entry points (the raw render calls in render.rs, the GPU shader
+//! prewarm, ops.call render/bake operators) call [`acquire`]. It does nothing outside a
+//! command, in a GPU-free daemon (unless config.gpu_slots_for_cpu_renders), with
+//! config.gpu_slots = 0, or when the command already holds its slot.
+//!
+//! A session's worker pool counts as one GPU job: the session holds its slot while its workers
+//! render (render.sequence slices, pool.prewarm, the pool's VRAM probe frame), and workers take
+//! no slot of their own. How many workers start is limited by the pool's VRAM guard.
+//!
+//! Waiting honours job.cancel (background jobs), daemon shutdown ([`interrupt_waits`]) and, for
+//! synchronous requests, config.default_timeout_ms. Results of commands that took a slot get
+//! `gpu_wait_ms` and a `gpu_slot` object.
+
+use super::jobs as cmd_jobs;
+use ba_protocol::{BaConfig, CommandError, ErrorCode};
+use ba_supervisor::gpu_slot::{self, AcquireError, Admission, SlotRequest, VramCheck};
+use serde_json::{Map, Value, json};
+use std::cell::RefCell;
+use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::{Duration, Instant};
+
+/// GPU admission settings of one command (None from [`settings`] = no admission).
+#[derive(Debug, Clone)]
+pub struct Settings {
+    slots: usize,
+    min_free_mib: u64,
+    prefix: PathBuf,
+    /// Longest wait of a synchronous request (None = no limit).
+    timeout: Option<Duration>,
+}
+
+/// Admission settings for a command in this daemon, or None when its renders take no slot.
+pub fn settings(config: &BaConfig, gpu_engine: bool) -> Option<Settings> {
+    settings_for(config, gpu_engine, super::pool::worker_index().is_some())
+}
+
+/// [`settings`] for a daemon that is (`pool_worker`) or is not a pool worker: workers render
+/// under their session's slot.
+pub fn settings_for(config: &BaConfig, gpu_engine: bool, pool_worker: bool) -> Option<Settings> {
+    if pool_worker || config.gpu_slots == 0 || !(gpu_engine || config.gpu_slots_for_cpu_renders) {
+        return None;
+    }
+    let prefix = match &config.gpu_slot_prefix {
+        Some(path) => ba_protocol::platform::expand_home(&path.to_string_lossy()),
+        None => ba_supervisor::default_gpu_slot_prefix(),
+    };
+    Some(Settings {
+        slots: config.gpu_slots,
+        min_free_mib: config.gpu_min_free_mib,
+        prefix,
+        timeout: (config.default_timeout_ms > 0)
+            .then(|| Duration::from_millis(config.default_timeout_ms)),
+    })
+}
+
+struct Scope {
+    settings: Option<Settings>,
+    held: Option<Admission>,
+    waited: Duration,
+    report: Option<Map<String, Value>>,
+}
+
+thread_local! {
+    static SCOPE: RefCell<Option<Scope>> = const { RefCell::new(None) };
+}
+
+static INTERRUPTED: AtomicBool = AtomicBool::new(false);
+static VRAM_UNKNOWN_WARNED: AtomicBool = AtomicBool::new(false);
+
+/// Stop every GPU slot wait in this process (daemon shutdown); waiting commands fail with
+/// JOB_CANCELLED.
+pub fn interrupt_waits() {
+    INTERRUPTED.store(true, Ordering::SeqCst);
+}
+
+/// Clears the scope even if the handler panics.
+struct ScopeGuard;
+
+impl Drop for ScopeGuard {
+    fn drop(&mut self) {
+        SCOPE.with(|s| s.borrow_mut().take());
+    }
+}
+
+/// Run one command with GPU admission. The slot the command took (if any) is released when
+/// `f` returns, and an object result gets `gpu_wait_ms` and `gpu_slot`. Nested calls run
+/// inside the outer command's scope.
+pub fn run_command(
+    settings: Option<Settings>,
+    f: impl FnOnce() -> Result<Value, CommandError>,
+) -> Result<Value, CommandError> {
+    if SCOPE.with(|s| s.borrow().is_some()) {
+        return f();
+    }
+    SCOPE.with(|s| {
+        *s.borrow_mut() = Some(Scope {
+            settings,
+            held: None,
+            waited: Duration::ZERO,
+            report: None,
+        })
+    });
+    let guard = ScopeGuard;
+    let result = f();
+    let scope = SCOPE.with(|s| s.borrow_mut().take());
+    drop(guard);
+    let Some(mut scope) = scope else {
+        return result;
+    };
+    drop(scope.held.take());
+    match (result, scope.report) {
+        (Ok(Value::Object(mut map)), Some(report)) => {
+            let wait_ms = (scope.waited.as_secs_f64() * 1e6).round() / 1000.0;
+            map.insert("gpu_wait_ms".into(), json!(wait_ms));
+            map.insert("gpu_slot".into(), Value::Object(report));
+            Ok(Value::Object(map))
+        }
+        (result, _) => result,
+    }
+}
+
+/// Take a GPU slot for the rest of the current command, queueing until one is free.
+pub fn acquire() -> Result<(), CommandError> {
+    let pending = SCOPE.with(|s| match s.borrow().as_ref() {
+        Some(scope) if scope.held.is_none() => scope.settings.clone(),
+        _ => None,
+    });
+    let Some(settings) = pending else {
+        return Ok(());
+    };
+    let mut request = SlotRequest::new(settings.slots, settings.min_free_mib, &settings.prefix);
+    // Background jobs wait until cancelled; a synchronous request gives up at its timeout.
+    if cmd_jobs::current_scope().is_none() {
+        request.deadline = settings.timeout.map(|t| Instant::now() + t);
+    }
+    let mut probe = gpu_slot::system_free_mib;
+    let result = gpu_slot::acquire(
+        &request,
+        &mut probe,
+        || cmd_jobs::is_cancelled() || INTERRUPTED.load(Ordering::SeqCst),
+        |_| cmd_jobs::stage("gpu_wait"),
+    );
+    let admission = match result {
+        Ok(admission) => admission,
+        Err(error) => return Err(acquire_error(error, &settings)),
+    };
+    let mut warnings = Vec::new();
+    if admission.vram_check == VramCheck::Unknown
+        && !VRAM_UNKNOWN_WARNED.swap(true, Ordering::SeqCst)
+    {
+        let message = format!(
+            "Free VRAM could not be measured (GPU memory probe: {}; only NVIDIA via nvidia-smi is supported), so gpu_min_free_mib ({} MiB) is not checked before renders; GPU slots still apply.",
+            ba_supervisor::vram::backend().name(),
+            settings.min_free_mib
+        );
+        eprintln!("[blender-agent] warning: {message}");
+        warnings.push(json!({"code": "VRAM_UNKNOWN", "message": message}));
+    }
+    let report = json!({
+        "slot": admission.slot.index,
+        "slots": admission.slots,
+        "lock": admission.slot.path,
+        "waited_for": admission.waited_for.map(|r| r.as_str()),
+        "min_free_mib": settings.min_free_mib,
+        "free_vram_mib": admission.free_mib,
+        "vram_check": admission.vram_check.as_str(),
+        "warnings": warnings,
+    });
+    SCOPE.with(|s| {
+        if let Some(scope) = s.borrow_mut().as_mut() {
+            scope.waited += admission.waited;
+            if let Value::Object(report) = report {
+                scope.report = Some(report);
+            }
+            scope.held = Some(admission);
+        }
+    });
+    Ok(())
+}
+
+fn acquire_error(error: AcquireError, settings: &Settings) -> CommandError {
+    let prefix = settings.prefix.display();
+    match error {
+        AcquireError::Cancelled {
+            waited,
+            waiting_for,
+        } => CommandError::new(
+            ErrorCode::JobCancelled,
+            format!(
+                "Cancelled while waiting {} ms for a GPU {}",
+                waited.as_millis(),
+                waiting_for.as_str()
+            ),
+        )
+        .with_details(json!({
+            "gpu_wait_ms": waited.as_millis() as u64,
+            "waiting_for": waiting_for.as_str(),
+        })),
+        AcquireError::TimedOut {
+            waited,
+            waiting_for,
+            free_mib,
+        } => {
+            let why = match (waiting_for, free_mib) {
+                (gpu_slot::WaitReason::Vram, Some(free)) => format!(
+                    "free VRAM stayed at {free} MiB, below gpu_min_free_mib {} MiB",
+                    settings.min_free_mib
+                ),
+                _ => format!(
+                    "all {} GPU slots ({prefix}-<n>.lock) stayed taken",
+                    settings.slots
+                ),
+            };
+            CommandError::new(
+                ErrorCode::Timeout,
+                format!(
+                    "No GPU slot within {} ms (config.default_timeout_ms): {why}",
+                    waited.as_millis()
+                ),
+            )
+            .with_hint("Other renders on this machine hold the GPU. Submit the render with background: true and job.wait (queued jobs wait without a timeout and stay cancellable with job.cancel), or raise config.default_timeout_ms. Do not stop or restart daemons to free a slot.")
+            .with_details(json!({
+                "gpu_wait_ms": waited.as_millis() as u64,
+                "waiting_for": waiting_for.as_str(),
+                "slots": settings.slots,
+                "lock_prefix": settings.prefix,
+                "min_free_mib": settings.min_free_mib,
+                "free_vram_mib": free_mib,
+            }))
+        }
+        AcquireError::Io(error) => CommandError::new(
+            ErrorCode::InternalError,
+            format!("Cannot lock a GPU slot file {prefix}-<n>.lock: {error}"),
+        )
+        .with_hint("Check that config.gpu_slot_prefix points into a writable directory."),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn test_settings(tag: &str, slots: usize, timeout_ms: u64) -> Settings {
+        let dir = std::env::temp_dir().join(format!(
+            "ba-gpu-admission-unit-{}-{tag}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        Settings {
+            slots,
+            min_free_mib: 0,
+            prefix: dir.join("slot"),
+            timeout: Some(Duration::from_millis(timeout_ms)),
+        }
+    }
+
+    #[test]
+    fn settings_follow_config_and_gpu_mode() {
+        let config = BaConfig::default();
+        assert_eq!(config.gpu_slots, 2);
+        assert!(
+            settings_for(&config, false, false).is_none(),
+            "GPU-free renders take no slot"
+        );
+        let gpu = settings_for(&config, true, false).expect("GPU session takes slots");
+        assert_eq!(gpu.slots, 2);
+        assert_eq!(gpu.prefix, ba_supervisor::default_gpu_slot_prefix());
+        assert!(
+            settings_for(&config, true, true).is_none(),
+            "pool workers render under their session's slot"
+        );
+        let cpu = BaConfig {
+            gpu_slots_for_cpu_renders: true,
+            gpu_slot_prefix: Some(PathBuf::from("/x/slot")),
+            ..BaConfig::default()
+        };
+        assert_eq!(
+            settings_for(&cpu, false, false).unwrap().prefix,
+            PathBuf::from("/x/slot")
+        );
+        let off = BaConfig {
+            gpu_slots: 0,
+            ..BaConfig::default()
+        };
+        assert!(settings_for(&off, true, false).is_none());
+    }
+
+    #[test]
+    fn acquire_outside_a_command_is_a_no_op() {
+        acquire().unwrap();
+    }
+
+    #[test]
+    fn command_holds_one_slot_until_it_ends_and_reports_it() {
+        let s = test_settings("holds", 1, 1000);
+        let prefix = s.prefix.clone();
+        let result = run_command(Some(s), || {
+            acquire()?;
+            acquire()?; // already held: no second slot, no wait
+            assert!(
+                gpu_slot::try_acquire(&prefix, 1).unwrap().is_none(),
+                "the slot is held during the command"
+            );
+            Ok(json!({"path": "/x.png"}))
+        })
+        .unwrap();
+        assert_eq!(result["path"], "/x.png");
+        assert_eq!(result["gpu_slot"]["slot"], 1);
+        assert_eq!(result["gpu_slot"]["slots"], 1);
+        assert_eq!(result["gpu_slot"]["vram_check"], "off");
+        assert_eq!(result["gpu_slot"]["waited_for"], Value::Null);
+        assert!(result["gpu_wait_ms"].as_f64().unwrap() < 1000.0);
+        assert!(
+            gpu_slot::try_acquire(&prefix, 1).unwrap().is_some(),
+            "released when the command ended"
+        );
+    }
+
+    #[test]
+    fn commands_without_renders_get_no_gpu_fields() {
+        let s = test_settings("no-render", 1, 1000);
+        let result = run_command(Some(s), || Ok(json!({"ok": 1}))).unwrap();
+        assert_eq!(result, json!({"ok": 1}));
+    }
+
+    #[test]
+    fn synchronous_wait_times_out_with_a_clear_error() {
+        let s = test_settings("timeout", 1, 150);
+        let _other = gpu_slot::try_acquire(&s.prefix, 1).unwrap().unwrap();
+        let started = Instant::now();
+        let error = run_command(Some(s), || {
+            acquire()?;
+            Ok(json!({}))
+        })
+        .unwrap_err();
+        assert!(started.elapsed() >= Duration::from_millis(140));
+        assert_eq!(error.code, ErrorCode::Timeout, "{}", error.message);
+        assert!(error.message.contains("GPU slot"), "{}", error.message);
+        let details = error.details.expect("details");
+        assert_eq!(details["waiting_for"], "slot");
+        assert_eq!(details["slots"], 1);
+    }
+
+    #[test]
+    fn queued_job_is_cancelled_by_its_scope() {
+        let s = test_settings("cancel", 1, 1);
+        let _other = gpu_slot::try_acquire(&s.prefix, 1).unwrap().unwrap();
+        let flag = std::sync::Arc::new(AtomicBool::new(false));
+        let scope = std::sync::Arc::new(cmd_jobs::JobScope::new(
+            "job-1",
+            std::sync::Arc::clone(&flag),
+            |_| {},
+        ));
+        let f = std::sync::Arc::clone(&flag);
+        let canceller = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(250));
+            f.store(true, Ordering::SeqCst);
+        });
+        // A job ignores the 1 ms synchronous timeout and waits until cancelled.
+        let error = cmd_jobs::with_job_scope(scope, || {
+            run_command(Some(s), || {
+                acquire()?;
+                Ok(json!({}))
+            })
+        })
+        .unwrap_err();
+        canceller.join().unwrap();
+        assert_eq!(error.code, ErrorCode::JobCancelled, "{}", error.message);
+        assert!(error.details.unwrap()["gpu_wait_ms"].as_u64().unwrap() >= 200);
+    }
+
+    #[test]
+    fn uncontended_overhead_is_small() {
+        let s = test_settings("overhead", 2, 1000);
+        let rounds = 200;
+        let started = Instant::now();
+        for _ in 0..rounds {
+            run_command(Some(s.clone()), || {
+                acquire()?;
+                Ok(json!({}))
+            })
+            .unwrap();
+        }
+        let per = started.elapsed() / rounds;
+        eprintln!("GPU_ADMISSION_BENCH acquire+release uncontended (no VRAM check) = {per:?}");
+        assert!(
+            per < Duration::from_millis(20),
+            "{per:?} per acquire+release"
+        );
+    }
+}
