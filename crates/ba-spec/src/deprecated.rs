@@ -49,6 +49,7 @@ pub const DEPRECATED_PARAMS: &[DeprecatedParam] = &[
     rename("render.preview", "out", "path"),
     rename("render.frame", "out", "path"),
     rename("render.contact_sheet", "out", "path"),
+    rename("bake.physics", "step", "frame_step"),
 ];
 
 /// The deprecated names of `command`.

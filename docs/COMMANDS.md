@@ -891,7 +891,7 @@ Also accepts the [job options](#job-options) to run as a background job.
 
 Bake rigid-body, cloth, fluid, particle and geometry-nodes simulations over a frame range so playback and renders are deterministic. Use bake.clear to free the caches.
 
-**Description:** Runs Blender's simulation bake for the requested objects and frame range: rigid-body world, cloth, fluid, particle systems, generic point caches and geometry-nodes simulation zones. The baked state is stored in Blender's point cache so playback, evaluation and rendering are deterministic and fast afterwards. With kind=AUTO each selected object is baked through every simulation it actually owns; specify a kind to bake only that family. Frame start/end default to the scene frame range, and step controls cache sampling (1 = every frame). Existing caches for the same object and kind are cleared first when overwrite=true, which is the safe default because stale caches otherwise shadow the new bake. Baking can take seconds to minutes; it is the expensive precursor to stable physics renders.
+**Description:** Runs Blender's simulation bake for the requested objects and frame range: rigid-body world, cloth, fluid, particle systems, generic point caches and geometry-nodes simulation zones. The baked state is stored in Blender's point cache so playback, evaluation and rendering are deterministic and fast afterwards. With kind=AUTO each selected object is baked through every simulation it actually owns; specify a kind to bake only that family. Frame start/end default to the scene frame range, and frame_step controls cache sampling (1 = every frame). Existing caches for the same object and kind are cleared first when overwrite=true, which is the safe default because stale caches otherwise shadow the new bake. Baking can take seconds to minutes; it is the expensive precursor to stable physics renders.
 
 **When to use:** Use before rendering any scene that depends on simulation (rigid bodies, cloth, fluid, particles, geonodes sim zones) so every frame is deterministic. Use bake.clear to free caches, and anim.pose_eval to inspect results without rendering.
 
@@ -908,10 +908,10 @@ Bake rigid-body, cloth, fluid, particle and geometry-nodes simulations over a fr
 | --- | --- | --- | --- |
 | `frame_end` | integer | no | Last baked frame (defaults to scene.frame_end). |
 | `frame_start` | integer | no | First baked frame (defaults to scene.frame_start). |
+| `frame_step` | integer (min 1, max 1000) | no | Cache sampling step in frames.; default: 1 |
 | `kind` | enum("AUTO" | "POINT_CACHE" | "RIGIDBODY" | "CLOTH" | "FLUID" | "PARTICLE" | "GEONODES") | no | Simulation family. AUTO: every simulation the objects own. POINT_CACHE: any bakeable point cache. RIGIDBODY: the scene rigid-body world. CLOTH, PARTICLE: per-object simulations. FLUID: fluid domains (flow and effector objects bake through their domain; INVALID_STATE without one). GEONODES: geometry-nodes simulation zones.; default: "AUTO" |
 | `objects` | array<string (len >= 1)> | no | Object names to bake. Omit or pass an empty array to bake every simulation-bearing object in the scene. |
 | `overwrite` | boolean | no | Clear an existing cache for the same object/kind before baking.; default: true |
-| `step` | integer (min 1, max 1000) | no | Cache sampling step in frames.; default: 1 |
 
 Also accepts the [job options](#job-options) to run as a background job.
 
@@ -920,24 +920,26 @@ Also accepts the [job options](#job-options) to run as a background job.
 | Field | Type | Description |
 | --- | --- | --- |
 | `baked` | array<object> | One row per baked point cache, fluid domain or geometry-nodes simulation, each over the requested frame range. |
+| `baked[].frame_count` | integer | Cached frames: (frame_end - frame_start) / frame_step + 1 for point caches; FLUID and GEONODES simulations cache every frame of the range (frame_step does not apply). |
 | `baked[].frame_end` | integer | — |
 | `baked[].frame_start` | integer | — |
-| `baked[].frames` | integer | Cached frames: (frame_end - frame_start) / step + 1 for point caches; FLUID and GEONODES simulations cache every frame of the range (step does not apply). |
 | `baked[].kind` | enum("AUTO" | "POINT_CACHE" | "RIGIDBODY" | "CLOTH" | "FLUID" | "PARTICLE" | "GEONODES") | — |
 | `baked[].ms` | number | Bake wall time for this object/cache in milliseconds. |
 | `baked[].object` | string | — |
 | `count` | integer (min 0) | Caches baked by this call (rows in baked). |
 | `errors` | array<string> | Caches that matched but did not bake. When nothing baked or was skipped and this is non-empty, the call fails with BLENDER_ERROR instead. |
-| `frame_range` | array<integer> (items >= 2, items <= 2) | Inclusive [frame_start, frame_end] that was requested. |
+| `frame_end` | integer | Last frame of the requested range (inclusive). |
+| `frame_start` | integer | First frame of the requested range. |
+| `frame_step` | integer (min 1) | Cache sampling step that was used. |
 | `requested_objects` | array<string> | Object filter from the request; empty means every object. |
 | `skipped` | array<object> | Caches left as they were: already baked and overwrite=false. |
 | `skipped[].kind` | enum("AUTO" | "POINT_CACHE" | "RIGIDBODY" | "CLOTH" | "FLUID" | "PARTICLE" | "GEONODES") | — |
 | `skipped[].object` | string | — |
 | `skipped[].reason` | enum("already_baked") | — |
-| `step` | integer (min 1) | Cache sampling step that was used. |
-| `total_frames` | integer (min 0) | Sum of frames over baked rows. |
+| `total_frames` | integer (min 0) | Sum of frame_count over baked rows. |
 | `total_ms` | number (min 0) | — |
 | `types` | array<string> | Simulation families the kind selected (lowercase internal names). |
+| `warnings` | array<string> | Non-fatal notes, such as a deprecated parameter name and the one to pass instead. |
 
 #### Examples
 
@@ -968,11 +970,11 @@ Also accepts the [job options](#job-options) to run as a background job.
 {
   "frame_end": 96,
   "frame_start": 1,
+  "frame_step": 2,
   "kind": "GEONODES",
   "objects": [
     "Debris"
-  ],
-  "step": 2
+  ]
 }
 ```
 

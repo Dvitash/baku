@@ -240,10 +240,7 @@ fn bake_common(
         "frame_end",
         scene_frame(ctx.engine, "scene.frame_end", 250),
     )?;
-    let frame_step = match params.get("step") {
-        Some(value) if !value.is_null() => int_param(params, "step", 1)?,
-        _ => int_param(params, "frame_step", 1)?,
-    };
+    let frame_step = int_param(params, "frame_step", 1)?;
     if frame_end < frame_start {
         return Err(invalid(
             format!(
@@ -322,7 +319,7 @@ fn bake_physics_via_blender(
                 "kind": kind,
                 "frame_start": request.frame_start,
                 "frame_end": request.frame_end,
-                "frames": frames,
+                "frame_count": frames,
                 "ms": round_ms(c.get("ms").and_then(Value::as_f64).unwrap_or(0.0)),
             }));
         }
@@ -348,7 +345,7 @@ fn bake_physics_via_blender(
                     "kind": "GEONODES",
                     "frame_start": request.frame_start,
                     "frame_end": request.frame_end,
-                    "frames": request.frame_end - request.frame_start + 1,
+                    "frame_count": request.frame_end - request.frame_start + 1,
                     "ms": round_ms(started.elapsed().as_secs_f64() * 1000.0),
                 })),
                 Ok(Ok(raw)) => errors.push(format!("{name}: GEONODES bake did not finish: {raw}")),
@@ -364,20 +361,21 @@ fn bake_physics_via_blender(
             format!("Nothing baked: {}", errors.join("; ")),
         )
         .with_hint("Every matching simulation failed to bake; check the objects' physics settings and the frame range.")
-        .with_details(json!({"errors": errors, "frame_range": [request.frame_start, request.frame_end]})));
+        .with_details(json!({"errors": errors, "frame_start": request.frame_start, "frame_end": request.frame_end})));
     }
 
     let total_frames: i64 = baked
         .iter()
-        .filter_map(|row| row.get("frames").and_then(Value::as_i64))
+        .filter_map(|row| row.get("frame_count").and_then(Value::as_i64))
         .sum();
     Ok(json!({
         "count": baked.len(),
         "baked": baked,
         "skipped": skipped,
         "errors": errors,
-        "frame_range": [request.frame_start, request.frame_end],
-        "step": request.frame_step,
+        "frame_start": request.frame_start,
+        "frame_end": request.frame_end,
+        "frame_step": request.frame_step,
         "total_frames": total_frames,
     }))
 }
@@ -581,7 +579,7 @@ fn bake_fluid(
             "kind": "FLUID",
             "frame_start": request.frame_start,
             "frame_end": request.frame_end,
-            "frames": request.frame_end - request.frame_start + 1,
+            "frame_count": request.frame_end - request.frame_start + 1,
             "ms": round_ms(started.elapsed().as_secs_f64() * 1000.0),
         }));
     }

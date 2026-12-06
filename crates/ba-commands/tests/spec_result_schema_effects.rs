@@ -171,13 +171,16 @@ fn side_effecting_results_match_their_result_schema() {
 
     let cloth = h.checked(
         "bake.physics",
-        json!({"objects": ["ClothA"], "kind": "CLOTH", "frame_start": 1, "frame_end": 3, "step": 1}),
+        json!({"objects": ["ClothA"], "kind": "CLOTH", "frame_start": 1, "frame_end": 3, "frame_step": 1}),
     );
     assert_eq!(cloth["count"], 1, "{cloth}");
     assert_eq!(cloth["baked"][0]["object"], "ClothA");
     assert_eq!(cloth["baked"][0]["kind"], "CLOTH");
-    assert_eq!(cloth["baked"][0]["frames"], 3);
-    assert_eq!(cloth["frame_range"], json!([1, 3]));
+    assert_eq!(cloth["baked"][0]["frame_count"], 3);
+    assert_eq!(
+        (&cloth["frame_start"], &cloth["frame_end"]),
+        (&json!(1), &json!(3))
+    );
     assert_eq!(cloth["total_frames"], 3);
 
     // overwrite=false leaves an existing bake alone and says so.
@@ -245,7 +248,7 @@ fn side_effecting_results_match_their_result_schema() {
     assert_eq!(fluid["baked"][0]["kind"], "FLUID");
     assert_eq!(fluid["baked"][0]["frame_start"], 2);
     assert_eq!(fluid["baked"][0]["frame_end"], 4);
-    assert_eq!(fluid["baked"][0]["frames"], 3);
+    assert_eq!(fluid["baked"][0]["frame_count"], 3);
     assert_eq!(
         h.py(fluid_state),
         json!([true, 2, 4, 4]),
@@ -305,7 +308,7 @@ fn side_effecting_results_match_their_result_schema() {
     assert_eq!(gn["baked"][0]["kind"], "GEONODES");
     assert_eq!(gn["baked"][0]["frame_start"], 3, "{gn}");
     assert_eq!(gn["baked"][0]["frame_end"], 6, "{gn}");
-    assert_eq!(gn["baked"][0]["frames"], 4, "{gn}");
+    assert_eq!(gn["baked"][0]["frame_count"], 4, "{gn}");
     let range = h.py("import bpy\n\
           s = bpy.context.scene\n\
           result = [s.frame_start, s.frame_end]");

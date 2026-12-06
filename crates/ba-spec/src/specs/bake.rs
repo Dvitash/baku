@@ -36,10 +36,10 @@ fn baked_item_schema() -> Value {
             "kind": {"type": "string", "enum": BAKE_KINDS},
             "frame_start": {"type": "integer"},
             "frame_end": {"type": "integer"},
-            "frames": {"type": "integer", "description": "Cached frames: (frame_end - frame_start) / step + 1 for point caches; FLUID and GEONODES simulations cache every frame of the range (step does not apply)."},
+            "frame_count": {"type": "integer", "description": "Cached frames: (frame_end - frame_start) / frame_step + 1 for point caches; FLUID and GEONODES simulations cache every frame of the range (frame_step does not apply)."},
             "ms": {"type": "number", "description": "Bake wall time for this object/cache in milliseconds."}
         },
-        "required": ["object", "kind", "frame_start", "frame_end", "frames", "ms"],
+        "required": ["object", "kind", "frame_start", "frame_end", "frame_count", "ms"],
         "additionalProperties": false
     })
 }
@@ -50,7 +50,7 @@ pub fn specs() -> Vec<CommandSpec> {
             name: "bake.physics".into(),
             category: "bake".into(),
             summary: "Bake rigid-body, cloth, fluid, particle and geometry-nodes simulations over a frame range so playback and renders are deterministic. Use bake.clear to free the caches.".into(),
-            description: "Runs Blender's simulation bake for the requested objects and frame range: rigid-body world, cloth, fluid, particle systems, generic point caches and geometry-nodes simulation zones. The baked state is stored in Blender's point cache so playback, evaluation and rendering are deterministic and fast afterwards. With kind=AUTO each selected object is baked through every simulation it actually owns; specify a kind to bake only that family. Frame start/end default to the scene frame range, and step controls cache sampling (1 = every frame). Existing caches for the same object and kind are cleared first when overwrite=true, which is the safe default because stale caches otherwise shadow the new bake. Baking can take seconds to minutes; it is the expensive precursor to stable physics renders.".into(),
+            description: "Runs Blender's simulation bake for the requested objects and frame range: rigid-body world, cloth, fluid, particle systems, generic point caches and geometry-nodes simulation zones. The baked state is stored in Blender's point cache so playback, evaluation and rendering are deterministic and fast afterwards. With kind=AUTO each selected object is baked through every simulation it actually owns; specify a kind to bake only that family. Frame start/end default to the scene frame range, and frame_step controls cache sampling (1 = every frame). Existing caches for the same object and kind are cleared first when overwrite=true, which is the safe default because stale caches otherwise shadow the new bake. Baking can take seconds to minutes; it is the expensive precursor to stable physics renders.".into(),
             when_to_use: "Use before rendering any scene that depends on simulation (rigid bodies, cloth, fluid, particles, geonodes sim zones) so every frame is deterministic. Use bake.clear to free caches, and anim.pose_eval to inspect results without rendering.".into(),
             side_effects: "Runs the simulation and writes point-cache files (usually next to the .blend or under the Blender cache directory), may clear prior caches, evaluates the dependency graph, and marks the scene dirty. The session blocks for the duration of the bake.".into(),
             cost_hint: "Expensive: grows with frame count, substeps and simulation complexity; consider background:true.".into(),
@@ -65,7 +65,7 @@ pub fn specs() -> Vec<CommandSpec> {
                     "kind": kind_schema(),
                     "frame_start": {"type": "integer", "description": "First baked frame (defaults to scene.frame_start)."},
                     "frame_end": {"type": "integer", "description": "Last baked frame (defaults to scene.frame_end)."},
-                    "step": {"type": "integer", "minimum": 1, "maximum": 1000, "default": 1, "description": "Cache sampling step in frames."},
+                    "frame_step": {"type": "integer", "minimum": 1, "maximum": 1000, "default": 1, "description": "Cache sampling step in frames."},
                     "overwrite": {
                         "type": "boolean",
                         "default": true,
@@ -94,20 +94,15 @@ pub fn specs() -> Vec<CommandSpec> {
                         }
                     },
                     "errors": {"type": "array", "items": {"type": "string"}, "description": "Caches that matched but did not bake. When nothing baked or was skipped and this is non-empty, the call fails with BLENDER_ERROR instead."},
-                    "frame_range": {
-                        "type": "array",
-                        "items": {"type": "integer"},
-                        "minItems": 2,
-                        "maxItems": 2,
-                        "description": "Inclusive [frame_start, frame_end] that was requested."
-                    },
-                    "step": {"type": "integer", "minimum": 1, "description": "Cache sampling step that was used."},
-                    "total_frames": {"type": "integer", "minimum": 0, "description": "Sum of frames over baked rows."},
+                    "frame_start": {"type": "integer", "description": "First frame of the requested range."},
+                    "frame_end": {"type": "integer", "description": "Last frame of the requested range (inclusive)."},
+                    "frame_step": {"type": "integer", "minimum": 1, "description": "Cache sampling step that was used."},
+                    "total_frames": {"type": "integer", "minimum": 0, "description": "Sum of frame_count over baked rows."},
                     "total_ms": {"type": "number", "minimum": 0},
                     "types": {"type": "array", "items": {"type": "string"}, "description": "Simulation families the kind selected (lowercase internal names)."},
                     "requested_objects": {"type": "array", "items": {"type": "string"}, "description": "Object filter from the request; empty means every object."}
                 },
-                "required": ["count", "baked", "skipped", "errors", "frame_range", "step", "total_frames", "total_ms", "types", "requested_objects"],
+                "required": ["count", "baked", "skipped", "errors", "frame_start", "frame_end", "frame_step", "total_frames", "total_ms", "types", "requested_objects"],
                 "additionalProperties": false
             }),
             examples: vec![
@@ -120,7 +115,7 @@ pub fn specs() -> Vec<CommandSpec> {
                     note: "Bake the whole rigid-body world across the scene range".into()
                 },
                 CommandExample {
-                    params: json!({"objects": ["Debris"], "kind": "GEONODES", "frame_start": 1, "frame_end": 96, "step": 2}),
+                    params: json!({"objects": ["Debris"], "kind": "GEONODES", "frame_start": 1, "frame_end": 96, "frame_step": 2}),
                     note: "Bake a geometry-nodes simulation every other frame".into()
                 }
             ],

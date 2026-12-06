@@ -487,8 +487,11 @@ fn bake_and_assets_in_process() {
     assert_eq!(baked["errors"].as_array().unwrap().len(), 0);
     assert_eq!(baked["baked"][0]["object"], "ClothA");
     assert_eq!(baked["baked"][0]["kind"], "CLOTH");
-    assert_eq!(baked["baked"][0]["frames"], 3);
-    assert_eq!(baked["frame_range"], json!([1, 3]));
+    assert_eq!(baked["baked"][0]["frame_count"], 3);
+    assert_eq!(
+        (&baked["frame_start"], &baked["frame_end"]),
+        (&json!(1), &json!(3))
+    );
 
     let cleared = call(
         &eng,
