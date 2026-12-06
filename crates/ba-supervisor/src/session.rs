@@ -19,6 +19,7 @@ use crate::paths::{
     validate_session_id,
 };
 use crate::process::{FileLock, pid_alive, process_is_our_daemon, terminate_pid, wait_pid_exit};
+use ba_protocol::shm::shm_base_dir;
 use ba_protocol::{BaConfig, CommandError, ErrorCode, Request, Response, read_frame, write_frame};
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
@@ -522,8 +523,7 @@ impl SessionManager {
     }
 
     fn cleanup_shm(&self, record: &SessionRecord, preserve_snapshots: bool) {
-        let dir = PathBuf::from("/dev/shm/blender-agent")
-            .join(format!("{}-{}", record.session_id, record.pid));
+        let dir = session_shm_dir(&record.session_id, record.pid);
         if !dir.is_dir() || pid_alive(record.pid) {
             return;
         }
@@ -547,6 +547,33 @@ impl SessionManager {
             }
         }
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Before a crashed daemon's files are cleaned up, track the newest snapshot it
+    /// saved in its /dev/shm dir (unless the tracked one is newer), so recovery
+    /// restores it whichever front door (socket, ba, MCP) saved it.
+    fn adopt_crash_snapshot(&self, record: &SessionRecord) {
+        let Some((newest, saved_at)) =
+            newest_blend(&session_shm_dir(&record.session_id, record.pid))
+        else {
+            return;
+        };
+        let tracked_at = self
+            .last_snapshot_path(&record.session_id)
+            .and_then(|path| std::fs::metadata(path).ok()?.modified().ok());
+        if tracked_at.is_none_or(|tracked| saved_at > tracked)
+            && let Ok(mut snapshots) = self.snapshots.lock()
+        {
+            snapshots.insert(record.session_id.clone(), newest);
+        }
+    }
+
+    /// Remove the snapshot dirs of every dead daemon of this session (the one just
+    /// stopped and crashed ones kept for recovery).
+    fn remove_dead_shm_dirs(&self, session_id: &str) {
+        for dir in dead_shm_dirs(session_id) {
+            let _ = std::fs::remove_dir_all(dir);
+        }
     }
 
     // -- spawn ------------------------------------------------------------
@@ -810,15 +837,19 @@ impl SessionManager {
         let mut original_error = None;
 
         if let Some(record) = self.read_record(session_id) {
-            if let Some(snapshot) = &record.last_snapshot_path
-                && let Ok(mut snapshots) = self.snapshots.lock()
-            {
-                snapshots
-                    .entry(session_id.to_string())
-                    .or_insert_with(|| snapshot.clone());
+            // The record is shared by every process supervising the session (ba, MCP,
+            // embedders), so its tracked snapshot wins over this process's memory.
+            if let Ok(mut snapshots) = self.snapshots.lock() {
+                match &record.last_snapshot_path {
+                    Some(snapshot) => snapshots.insert(session_id.to_string(), snapshot.clone()),
+                    None => snapshots.remove(session_id),
+                };
             }
             old_pid = Some(record.pid);
             let alive = pid_alive(record.pid);
+            // A daemon that exited cleanly (session.shutdown, idle timeout) removes its
+            // socket and snapshots; a crashed one leaves both behind.
+            let clean_exit = !alive && !record.socket_path.exists();
             if alive {
                 if self
                     .probe(&record, Duration::from_secs(2), Some(session_id))
@@ -840,7 +871,13 @@ impl SessionManager {
                 original_error =
                     Some("previous daemon was not running (stale registry/socket)".to_string());
             }
-            self.cleanup_files(&record, true);
+            if clean_exit {
+                self.cleanup_files(&record, false);
+                self.remove_dead_shm_dirs(session_id);
+            } else {
+                self.adopt_crash_snapshot(&record);
+                self.cleanup_files(&record, true);
+            }
             replaced = true;
         } else {
             let socket_path = self.socket_path(session_id)?;
@@ -861,6 +898,7 @@ impl SessionManager {
             self.call_timeout,
         );
         let recovery = if replaced {
+            let (restored, restore_error) = self.restore_snapshot(&client, session_id);
             Some(json!({
                 "session_id": session_id,
                 "old_pid": old_pid,
@@ -868,6 +906,8 @@ impl SessionManager {
                 "cause": "stale_state",
                 "recovery_ms": round_ms(started_at.elapsed().as_secs_f64() * 1000.0),
                 "original_error": original_error,
+                "restored_snapshot": restored,
+                "restore_error": restore_error,
             }))
         } else {
             None
@@ -969,7 +1009,11 @@ impl SessionManager {
     }
 
     fn stop_unlocked(&self, session_id: &str) -> Result<bool> {
+        if let Ok(mut snapshots) = self.snapshots.lock() {
+            snapshots.remove(session_id);
+        }
         let Some(record) = self.read_record(session_id) else {
+            self.remove_dead_shm_dirs(session_id);
             return Ok(false);
         };
         let alive = pid_alive(record.pid);
@@ -996,6 +1040,7 @@ impl SessionManager {
             }
         }
         self.cleanup_files(&record, false);
+        self.remove_dead_shm_dirs(session_id);
         Ok(was_running)
     }
 
@@ -1077,21 +1122,7 @@ impl SessionManager {
         recover: bool,
     ) -> Result<Value> {
         validate_session_id(session_id)?;
-        let (client, stale_recovery) = self.ensure_running_ex(session_id)?;
-        let mut recovery = stale_recovery;
-        if recovery.is_some() {
-            let (restored, restore_error) = self.restore_snapshot(&client, session_id);
-            if let Some(Value::Object(map)) = recovery.as_mut() {
-                map.insert(
-                    "restored_snapshot".to_string(),
-                    restored.map(Value::String).unwrap_or(Value::Null),
-                );
-                map.insert(
-                    "restore_error".to_string(),
-                    restore_error.map(Value::String).unwrap_or(Value::Null),
-                );
-            }
-        }
+        let (client, recovery) = self.ensure_running_ex(session_id)?;
         match client.call(cmd, params.clone()) {
             Ok(result) => {
                 self.track_snapshot(session_id, cmd, &params, &result);
@@ -1136,6 +1167,7 @@ impl SessionManager {
             if alive && process_is_our_daemon(record.pid, &record.socket_path) {
                 terminate_pid(record.pid, Duration::from_secs(3));
             }
+            self.adopt_crash_snapshot(&record);
             self.cleanup_files(&record, true);
         }
 
@@ -1235,6 +1267,45 @@ fn exchange_value(
             .to_body()
         },
     )))
+}
+
+/// The /dev/shm directory a daemon with this pid keeps the session's snapshots in.
+fn session_shm_dir(session_id: &str, pid: u32) -> PathBuf {
+    shm_base_dir().join(format!("{session_id}-{pid}"))
+}
+
+/// Every `<session>-<pid>` snapshot dir of this session whose daemon is gone.
+fn dead_shm_dirs(session_id: &str) -> Vec<PathBuf> {
+    let Ok(entries) = std::fs::read_dir(shm_base_dir()) else {
+        return Vec::new();
+    };
+    let prefix = format!("{session_id}-");
+    entries
+        .flatten()
+        .filter_map(|entry| {
+            let name = entry.file_name();
+            let pid = name.to_str()?.strip_prefix(&prefix)?;
+            if pid.is_empty() || !pid.bytes().all(|b| b.is_ascii_digit()) {
+                return None;
+            }
+            let pid = pid.parse::<u32>().ok()?;
+            let path = entry.path();
+            (path.is_dir() && !pid_alive(pid)).then_some(path)
+        })
+        .collect()
+}
+
+/// The most recently written .blend in dir and its mtime.
+fn newest_blend(dir: &Path) -> Option<(PathBuf, SystemTime)> {
+    std::fs::read_dir(dir)
+        .ok()?
+        .flatten()
+        .filter(|entry| entry.path().extension().is_some_and(|ext| ext == "blend"))
+        .filter_map(|entry| {
+            let meta = entry.metadata().ok().filter(|meta| meta.is_file())?;
+            Some((entry.path(), meta.modified().ok()?))
+        })
+        .max_by_key(|(_, modified)| *modified)
 }
 
 fn socket_has_listener(socket_path: &Path) -> bool {

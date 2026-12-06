@@ -79,5 +79,83 @@ impl SessionState {
 impl Drop for SessionState {
     fn drop(&mut self) {
         let _ = std::fs::remove_dir_all(&self.shm_dir);
+        // The session ends with this daemon: the snapshot dirs its crashed predecessors
+        // left for recovery go too.
+        remove_dead_session_dirs(&self.session_id);
+    }
+}
+
+/// Remove every `<session>-<pid>` dir under the shm base whose daemon is gone.
+fn remove_dead_session_dirs(session_id: &str) {
+    let Ok(entries) = std::fs::read_dir(shm_base_dir()) else {
+        return;
+    };
+    let prefix = format!("{session_id}-");
+    for entry in entries.flatten() {
+        let name = entry.file_name();
+        let Some(pid) = name.to_str().and_then(|name| name.strip_prefix(&prefix)) else {
+            continue;
+        };
+        if pid.is_empty() || !pid.bytes().all(|b| b.is_ascii_digit()) {
+            continue;
+        }
+        if let Ok(pid) = pid.parse::<u32>()
+            && !pid_running(pid)
+        {
+            let _ = std::fs::remove_dir_all(entry.path());
+        }
+    }
+}
+
+/// True while pid exists and isn't a zombie.
+fn pid_running(pid: u32) -> bool {
+    match std::fs::read_to_string(format!("/proc/{pid}/stat")) {
+        Ok(stat) => !matches!(
+            stat.rsplit_once(')')
+                .and_then(|(_, rest)| rest.split_whitespace().next()),
+            Some("Z" | "X" | "x")
+        ),
+        Err(_) => false,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::process::Command;
+
+    #[test]
+    fn drop_removes_dead_daemons_snapshot_dirs_of_the_session() {
+        let session = format!("teartest-fix-lifecycle-drop{}", std::process::id());
+        let mut exited = Command::new("true").spawn().expect("spawn true");
+        let dead_pid = exited.id();
+        exited.wait().expect("wait true");
+        let mut running = Command::new("sleep")
+            .arg("30")
+            .spawn()
+            .expect("spawn sleep");
+        let dead = shm_base_dir().join(format!("{session}-{dead_pid}"));
+        let live = shm_base_dir().join(format!("{session}-{}", running.id()));
+        let other = shm_base_dir().join(format!("{session}x-{dead_pid}"));
+        for dir in [&dead, &live, &other] {
+            std::fs::create_dir_all(dir).expect("create dir");
+            std::fs::write(dir.join("snap-0001.blend"), b"BLENDER").expect("write");
+        }
+
+        let state = SessionState::new(&session);
+        let own = state.shm_dir.clone();
+        assert!(own.is_dir());
+        drop(state);
+
+        let _ = running.kill();
+        let _ = running.wait();
+        let (dead_gone, live_kept, other_kept) = (!dead.exists(), live.exists(), other.exists());
+        for dir in [&dead, &live, &other] {
+            let _ = std::fs::remove_dir_all(dir);
+        }
+        assert!(!own.exists(), "own dir removed");
+        assert!(dead_gone, "a crashed daemon's dir is removed");
+        assert!(live_kept, "a running daemon's dir is kept");
+        assert!(other_kept, "another session's dir is kept");
     }
 }

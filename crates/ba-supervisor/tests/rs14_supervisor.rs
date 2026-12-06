@@ -675,6 +675,159 @@ fn crash_recovery_preserves_shm_snapshot() {
     let _ = fs::remove_dir_all(&shm_dir);
 }
 
+/// Plant a snapshot in the daemon's /dev/shm dir, as its snapshot.save would.
+fn plant_shm_snapshot(session_id: &str, pid: u32) -> PathBuf {
+    let dir = PathBuf::from("/dev/shm/blender-agent").join(format!("{session_id}-{pid}"));
+    fs::create_dir_all(&dir).expect("create shm dir");
+    let snapshot = dir.join("snap-0001.blend");
+    fs::write(&snapshot, b"BLENDER-fake").expect("write shm snapshot");
+    snapshot
+}
+
+fn sigkill(pid: u32) {
+    unsafe {
+        libc::kill(pid as libc::pid_t, libc::SIGKILL);
+    }
+    wait_dead(pid);
+}
+
+#[test]
+fn stop_removes_crashed_snapshot_dirs_and_forgets_tracked_snapshot() {
+    let tmp = TempDir::new("shmstop");
+    let manager = test_manager(tmp.path());
+    let _guard = SessionCleanup {
+        manager: manager.clone(),
+    };
+    let session_id = format!("teartest-fix-lifecycle-stop{}", std::process::id());
+    manager.start(&session_id).expect("start");
+    let old_pid = manager.status(&session_id).unwrap().pid.unwrap();
+    let snapshot = plant_shm_snapshot(&session_id, old_pid);
+    manager
+        .remember_snapshot(&session_id, &snapshot)
+        .expect("remember");
+    sigkill(old_pid);
+    let result = manager
+        .call(&session_id, "session.info", json!({}))
+        .expect("recover");
+    assert_eq!(result["_recovered"], true);
+    assert!(snapshot.is_file(), "recovery keeps the restored snapshot");
+
+    assert!(manager.stop(&session_id).unwrap());
+    assert!(
+        !snapshot.parent().unwrap().exists(),
+        "stop must remove the crashed daemon's snapshot dir"
+    );
+    assert!(manager.last_snapshot_path(&session_id).is_none());
+
+    // A session started after the stop must not resurrect pre-stop state.
+    manager.start(&session_id).expect("restart");
+    let pid = manager.status(&session_id).unwrap().pid.unwrap();
+    sigkill(pid);
+    let result = manager
+        .call(&session_id, "session.info", json!({}))
+        .expect("recover again");
+    assert_eq!(result["_recovered"], true);
+    assert!(result["_recovery"]["restored_snapshot"].is_null());
+    assert_eq!(result["objects_count"], 0);
+    assert!(manager.stop(&session_id).unwrap());
+}
+
+#[test]
+fn crash_recovery_restores_untracked_shm_snapshot() {
+    // snapshot.save sent straight over the socket (ba CLI, MCP) is not tracked by
+    // this manager; recovery still finds it in the crashed daemon's shm dir.
+    let tmp = TempDir::new("shmadopt");
+    let manager = test_manager(tmp.path());
+    let _guard = SessionCleanup {
+        manager: manager.clone(),
+    };
+    let session_id = format!("teartest-fix-lifecycle-adopt{}", std::process::id());
+    let client = manager.ensure_running(&session_id).expect("start");
+    let old_pid = manager.status(&session_id).unwrap().pid.unwrap();
+    let snapshot = plant_shm_snapshot(&session_id, old_pid);
+    client.call("snapshot.save", json!({})).expect("save");
+    assert!(manager.last_snapshot_path(&session_id).is_none());
+    sigkill(old_pid);
+
+    let (_client, recovery) = manager
+        .ensure_running_ex(&session_id)
+        .expect("ensure_running recovers");
+    let recovery = recovery.expect("recovery reported");
+    assert_eq!(
+        recovery["restored_snapshot"].as_str(),
+        Some(snapshot.to_string_lossy().as_ref())
+    );
+    let info = manager
+        .call(&session_id, "session.info", json!({}))
+        .expect("info");
+    assert_eq!(info["objects_count"], 1);
+    assert!(manager.stop(&session_id).unwrap());
+    assert!(!snapshot.parent().unwrap().exists());
+}
+
+#[test]
+fn crash_recovery_prefers_the_snapshot_another_process_tracked() {
+    // Two supervisors of one session (say an embedder and the ba CLI): the record
+    // written by the second wins over the first one's in-memory tracking.
+    let tmp = TempDir::new("shmshared");
+    let first = test_manager(tmp.path());
+    let second = test_manager(tmp.path());
+    let _guard = SessionCleanup {
+        manager: first.clone(),
+    };
+    let session_id = format!("teartest-fix-lifecycle-shared{}", std::process::id());
+    first.start(&session_id).expect("start");
+    let older = tmp.path().join("older.blend");
+    let newer = tmp.path().join("newer.blend");
+    fs::write(&older, b"BLENDER-fake").unwrap();
+    fs::write(&newer, b"BLENDER-fake").unwrap();
+    first.remember_snapshot(&session_id, &older).expect("first");
+    second
+        .remember_snapshot(&session_id, &newer)
+        .expect("second");
+    sigkill(first.status(&session_id).unwrap().pid.unwrap());
+
+    let result = first
+        .call(&session_id, "session.info", json!({}))
+        .expect("recover");
+    let expected = std::path::absolute(&newer).unwrap();
+    assert_eq!(result["_recovery"]["restored_snapshot"], json!(expected));
+    assert!(first.stop(&session_id).unwrap());
+}
+
+#[test]
+fn clean_shutdown_discards_crashed_snapshot_dirs() {
+    let tmp = TempDir::new("shmshutdown");
+    let manager = test_manager(tmp.path());
+    let _guard = SessionCleanup {
+        manager: manager.clone(),
+    };
+    let session_id = format!("teartest-fix-lifecycle-shut{}", std::process::id());
+    manager.start(&session_id).expect("start");
+    let old_pid = manager.status(&session_id).unwrap().pid.unwrap();
+    let snapshot = plant_shm_snapshot(&session_id, old_pid);
+    sigkill(old_pid);
+    let result = manager
+        .call(&session_id, "session.info", json!({}))
+        .expect("recover");
+    assert_eq!(result["_recovery"]["restored_snapshot"], json!(snapshot));
+
+    // session.shutdown over the socket ends the session: the next start is fresh.
+    let pid = manager.status(&session_id).unwrap().pid.unwrap();
+    let client = manager.ensure_running(&session_id).expect("client");
+    client
+        .call("session.shutdown", json!({}))
+        .expect("shutdown");
+    wait_dead(pid);
+    let result = manager
+        .call(&session_id, "session.info", json!({}))
+        .expect("fresh start");
+    assert!(result["_recovery"]["restored_snapshot"].is_null());
+    assert_eq!(result["objects_count"], 0);
+    assert!(!snapshot.parent().unwrap().exists());
+    assert!(manager.stop(&session_id).unwrap());
+}
+
 #[test]
 fn remote_error_is_not_retried_as_a_crash() {
     let tmp = TempDir::new("remote");

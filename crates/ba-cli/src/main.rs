@@ -98,29 +98,17 @@ fn run_command(globals: &Globals, command: &str, tokens: &[String]) -> i32 {
         }
     };
 
+    // Named sessions the CLI may start get one recovery through the supervisor.
+    let can_start = globals.socket.is_none() && !globals.no_start;
+    let mut recovered = false;
     let mut connection = match client::Client::connect(&resolved.socket_path, globals.timeout()) {
         Ok(connection) => connection,
-        Err(_first_err) if globals.socket.is_none() && !globals.no_start => {
-            let paths = session::Paths::resolve(globals.runtime_dir.as_deref());
-            let name = globals.session_name();
-            match session::ensure_session_slow(&paths, &name) {
-                Ok(mut fresh) => {
-                    if let Some(tok) = &globals.token {
-                        fresh.token = Some(tok.clone());
-                    }
+        Err(_first_err) if can_start => {
+            recovered = true;
+            match recover_session(globals) {
+                Ok((fresh, conn)) => {
                     resolved = fresh;
-                    match client::Client::connect(&resolved.socket_path, globals.timeout()) {
-                        Ok(conn) => conn,
-                        Err(error) => {
-                            let error = error.with_details(serde_json::json!({
-                                "session": resolved.session_id,
-                                "socket": resolved.socket_path.display().to_string(),
-                                "pid": resolved.pid,
-                            }));
-                            out::print_error(&error, globals.pretty);
-                            return error.exit;
-                        }
-                    }
+                    conn
                 }
                 Err(error) => {
                     out::print_error(&error, globals.pretty);
@@ -138,26 +126,105 @@ fn run_command(globals: &Globals, command: &str, tokens: &[String]) -> i32 {
             return error.exit;
         }
     };
-    let request = Request {
+    let request = |session: &session::Session| Request {
         id: Some("cli".to_string()),
         cmd: command.to_string(),
-        params,
-        token: resolved.token.clone(),
+        params: params.clone(),
+        token: session.token.clone(),
     };
-    match connection.call(&request, globals.timeout_for(command, &request.params)) {
+    let timeout = globals.timeout_for(command, &params);
+    let mut result = connection.exchange(&request(&resolved), timeout);
+    // A connection that drops before the first reply means the daemon died (e.g. it was
+    // just killed and its exiting threads still held the listener). A request that was
+    // never fully written can't have run, so it is retried on the recovered session; one
+    // the daemon may have read is retried only for non-mutating commands, so a mutation
+    // never runs twice.
+    let retry = match &result {
+        Err(client::CallError::Unsent(_)) => true,
+        Err(client::CallError::NoReply(_)) => !spec.mutating,
+        _ => false,
+    };
+    if retry && can_start && !recovered {
+        match recover_session(globals) {
+            Ok((fresh, conn)) => {
+                resolved = fresh;
+                connection = conn;
+                result = connection.exchange(&request(&resolved), timeout);
+            }
+            Err(error) => {
+                out::print_error(&error, globals.pretty);
+                return error.exit;
+            }
+        }
+    }
+    match result {
         Ok(response) if response.ok => {
-            out::print_json(&response.result.unwrap_or(Value::Null), globals.pretty);
+            let value = attach_recovery(
+                response.result.unwrap_or(Value::Null),
+                resolved.recovery.take(),
+            );
+            out::print_json(&value, globals.pretty);
             0
         }
         Ok(response) => {
             out::print_response_error(&response, globals.pretty);
             1
         }
+        Err(client::CallError::NoReply(error)) if spec.mutating => {
+            let error = error
+                .with_hint(
+                    "The daemon dropped the connection after receiving this mutating command, so it may or may not have run; it was not retried. The next ba command restarts the session and restores the last snapshot: check the scene (scene.inspect, snapshot.list) before repeating it.",
+                )
+                .with_details(serde_json::json!({
+                    "session": resolved.session_id,
+                    "command": command,
+                    "retried": false,
+                }));
+            out::print_error(&error, globals.pretty);
+            error.exit
+        }
         Err(error) => {
+            let error = error.into_error();
             out::print_error(&error, globals.pretty);
             error.exit
         }
     }
+}
+
+/// Start or recover the named session through the supervisor (restoring the last
+/// snapshot after a crash) and connect to it.
+fn recover_session(globals: &Globals) -> Result<(session::Session, client::Client), CliError> {
+    let paths = session::Paths::resolve(globals.runtime_dir.as_deref());
+    let mut fresh = session::ensure_session_slow(&paths, &globals.session_name())?;
+    if let Some(tok) = &globals.token {
+        fresh.token = Some(tok.clone());
+    }
+    match client::Client::connect(&fresh.socket_path, globals.timeout()) {
+        Ok(conn) => Ok((fresh, conn)),
+        Err(error) => Err(error.with_details(serde_json::json!({
+            "session": fresh.session_id,
+            "socket": fresh.socket_path.display().to_string(),
+            "pid": fresh.pid,
+        }))),
+    }
+}
+
+/// Mark a result produced right after a crash recovery, like SessionManager::call.
+fn attach_recovery(result: Value, recovery: Option<Value>) -> Value {
+    let Some(recovery) = recovery else {
+        return result;
+    };
+    let mut map = match result {
+        Value::Object(map) => map,
+        other => {
+            let mut map = serde_json::Map::new();
+            map.insert("result".to_string(), other);
+            map
+        }
+    };
+    map.insert("_recovered".to_string(), Value::Bool(true));
+    map.insert("_recovery".to_string(), recovery);
+    Value::Object(map)
 }
 
 fn run_daemon(globals: &Globals, args: &[String]) -> i32 {

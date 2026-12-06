@@ -1162,6 +1162,275 @@ fn global_flags_in_any_position_and_daemon_stop_all() {
     assert_eq!(stdout_json(&list_after)["count"], 0);
 }
 
+// ---------------------------------------------------------------------------
+// Crash recovery through the CLI (stub daemon that can save snapshots and die)
+// ---------------------------------------------------------------------------
+
+const RECOVERY_STUB_SOURCE: &str = r##"
+use std::io::{Read, Write};
+use std::os::unix::net::{UnixListener, UnixStream};
+use std::path::PathBuf;
+
+extern "C" {
+    fn syscall(number: i64, ...) -> i64;
+}
+
+/// SYS_exit ends only the calling thread (pthread_exit would unwind and abort).
+#[cfg(target_arch = "x86_64")]
+const SYS_EXIT: i64 = 60;
+#[cfg(not(target_arch = "x86_64"))]
+const SYS_EXIT: i64 = 93;
+
+fn read_frame(stream: &mut UnixStream) -> Option<String> {
+    let mut len = [0u8; 4];
+    stream.read_exact(&mut len).ok()?;
+    let mut buffer = vec![0u8; u32::from_be_bytes(len) as usize];
+    stream.read_exact(&mut buffer).ok()?;
+    String::from_utf8(buffer).ok()
+}
+
+fn field(json: &str, key: &str) -> Option<String> {
+    let needle = format!("\"{}\":\"", key);
+    let start = json.find(&needle)? + needle.len();
+    let rest = &json[start..];
+    Some(rest[..rest.find('"')?].to_string())
+}
+
+fn respond(stream: &mut UnixStream, id: &Option<String>, result: &str) {
+    let id = id.as_deref().unwrap_or("");
+    let body = format!("{{\"id\":\"{}\",\"ok\":true,\"ms\":0.1,\"result\":{}}}", id, result);
+    let _ = stream.write_all(&(body.len() as u32).to_be_bytes());
+    let _ = stream.write_all(body.as_bytes());
+}
+
+/// Accept connections, read one request each and close without replying.
+fn drop_requests(listener: &UnixListener) {
+    for stream in listener.incoming() {
+        if let Ok(mut stream) = stream {
+            let _ = read_frame(&mut stream);
+        }
+    }
+}
+
+fn main() {
+    let args: Vec<String> = std::env::args().collect();
+    let arg = |flag: &str| args.iter().position(|a| a == flag).map(|i| args[i + 1].clone());
+    let socket = PathBuf::from(arg("--socket").expect("--socket"));
+    let session = arg("--session").expect("--session");
+    let _ = std::fs::remove_file(&socket);
+    let listener = UnixListener::bind(&socket).expect("bind stub daemon");
+    let pid = std::process::id();
+    let mut opened = String::from("null");
+    for stream in listener.incoming() {
+        let Ok(mut stream) = stream else { continue };
+        while let Some(frame) = read_frame(&mut stream) {
+            let id = field(&frame, "id");
+            match field(&frame, "cmd").unwrap_or_default().as_str() {
+                "session.ping" => respond(&mut stream, &id, &format!(
+                    "{{\"pong\":true,\"session_id\":\"{}\"}}", session)),
+                "session.info" => respond(&mut stream, &id, &format!(
+                    "{{\"session_id\":\"{}\",\"pid\":{},\"opened\":{}}}", session, pid, opened)),
+                "session.open" => {
+                    opened = format!("\"{}\"", field(&frame, "path").unwrap_or_default());
+                    respond(&mut stream, &id, &format!("{{\"path\":{}}}", opened));
+                }
+                "snapshot.save" => {
+                    let dir = PathBuf::from("/dev/shm/blender-agent")
+                        .join(format!("{}-{}", session, pid));
+                    let _ = std::fs::create_dir_all(&dir);
+                    let path = dir.join("snap-0001.blend");
+                    let _ = std::fs::write(&path, b"BLENDER-stub");
+                    respond(&mut stream, &id, &format!(
+                        "{{\"name\":\"snap-0001\",\"path\":\"{}\"}}", path.display()));
+                }
+                "session.shutdown" => {
+                    respond(&mut stream, &id, "{\"bye\":true}");
+                    let _ = std::fs::remove_file(&socket);
+                    let _ = std::fs::remove_dir_all(PathBuf::from("/dev/shm/blender-agent")
+                        .join(format!("{}-{}", session, pid)));
+                    std::process::exit(0);
+                }
+                // The leader exits (zombie) while another thread still holds the
+                // listener, as right after a SIGKILL of ba-daemon.
+                "test.zombie" => {
+                    respond(&mut stream, &id, "{}");
+                    let listener = listener.try_clone().expect("clone listener");
+                    std::thread::spawn(move || drop_requests(&listener));
+                    unsafe { syscall(SYS_EXIT, 0i64); }
+                    unreachable!();
+                }
+                // From now on every request is read and dropped without a reply.
+                "test.drop" => {
+                    respond(&mut stream, &id, "{}");
+                    drop(stream);
+                    drop_requests(&listener);
+                    return;
+                }
+                _ => respond(&mut stream, &id, "{}"),
+            }
+        }
+    }
+}
+"##;
+
+fn compile_recovery_stub(dir: &Path) -> PathBuf {
+    let source = dir.join("recovery_stub.rs");
+    std::fs::write(&source, RECOVERY_STUB_SOURCE).expect("write stub source");
+    let output = dir.join("ba-daemon");
+    let rustc = PathBuf::from(env!("CARGO")).with_file_name("rustc");
+    let rustc = if rustc.is_file() {
+        rustc
+    } else {
+        PathBuf::from("rustc")
+    };
+    let result = Command::new(rustc)
+        .args(["--edition", "2021", "-o"])
+        .arg(&output)
+        .arg(&source)
+        .output()
+        .expect("run rustc");
+    assert!(
+        result.status.success(),
+        "stub daemon compile failed: {}",
+        String::from_utf8_lossy(&result.stderr)
+    );
+    output
+}
+
+/// Compile the recovery stub and return a ba runner that auto-starts it.
+fn stub_runner(runtime: &Path) -> impl Fn(&[&str]) -> Output + use<> {
+    let stub = compile_recovery_stub(runtime);
+    let runtime = runtime.to_path_buf();
+    move |args: &[&str]| {
+        Command::new(env!("CARGO_BIN_EXE_ba"))
+            .args(args)
+            .env_clear()
+            .env("PATH", "/usr/bin:/bin")
+            .env("BLENDER_AGENT_RUNTIME_DIR", &runtime)
+            .env("BLENDER_AGENT_DAEMON_BIN", &stub)
+            .env("BLENDER_AGENT_BOOT_TIMEOUT_MS", "15000")
+            .stdin(Stdio::null())
+            .output()
+            .expect("run ba")
+    }
+}
+
+fn kill_pid(pid: u32) {
+    let _ = Command::new("kill")
+        .args(["-KILL", &pid.to_string()])
+        .stderr(Stdio::null())
+        .status();
+}
+
+fn session_record(runtime: &Path, session: &str) -> Value {
+    let path = runtime
+        .join("blender-agent")
+        .join("sessions")
+        .join(format!("{session}.json"));
+    serde_json::from_slice(&std::fs::read(path).expect("record")).expect("record JSON")
+}
+
+fn record_pid(runtime: &Path, session: &str) -> u32 {
+    session_record(runtime, session)["pid"]
+        .as_u64()
+        .expect("pid") as u32
+}
+
+/// Send one request straight to the session socket.
+fn raw_call(runtime: &Path, session: &str, cmd: &str) {
+    let record = session_record(runtime, session);
+    let mut stream =
+        std::os::unix::net::UnixStream::connect(record["socket_path"].as_str().unwrap())
+            .expect("connect");
+    let request = Request {
+        id: Some("test".to_string()),
+        cmd: cmd.to_string(),
+        params: json!({}),
+        token: record["token"].as_str().map(str::to_string),
+    };
+    write_frame(&mut stream, &request).expect("write");
+    let response: Option<Response> = read_frame(&mut stream).expect("read");
+    assert!(response.expect("reply").ok);
+}
+
+fn ok_json(output: &Output) -> Value {
+    assert_eq!(
+        output.status.code(),
+        Some(0),
+        "stderr: {}",
+        stderr_text(output)
+    );
+    stdout_json(output)
+}
+
+#[test]
+fn cli_crash_recovery_restores_snapshot_saved_through_ba() {
+    let runtime = TempDir::new("crashsnap");
+    let run = stub_runner(runtime.path());
+    let session = format!("teartest-fix-lifecycle-snap{}", std::process::id());
+
+    let saved = ok_json(&run(&["--session", &session, "snapshot.save"]));
+    let path = saved["path"].as_str().expect("snapshot path").to_string();
+    let old_pid = record_pid(runtime.path(), &session);
+    kill_pid(old_pid);
+    assert!(wait_dead(old_pid, Duration::from_secs(5)));
+
+    let info = ok_json(&run(&["--session", &session, "session.info"]));
+    assert_eq!(info["_recovered"], true, "{info}");
+    assert_eq!(info["_recovery"]["restored_snapshot"], json!(path));
+    assert_eq!(
+        info["opened"],
+        json!(path),
+        "the new daemon opened the snapshot"
+    );
+    assert_ne!(info["pid"], json!(old_pid));
+
+    let stop = ok_json(&run(&["--session", &session, "daemon", "stop"]));
+    assert_eq!(stop["stopped"], true);
+    assert!(
+        !Path::new(&path).exists(),
+        "stop removes the crashed daemon's snapshots"
+    );
+}
+
+#[test]
+fn cli_recovers_when_the_dying_daemon_drops_the_first_request() {
+    let runtime = TempDir::new("dying");
+    let run = stub_runner(runtime.path());
+    let session = format!("teartest-fix-lifecycle-reset{}", std::process::id());
+    ok_json(&run(&["--session", &session, "daemon", "start"]));
+
+    // Zombie leader whose listener is still open: the CLI must start a new daemon.
+    let zombie = record_pid(runtime.path(), &session);
+    raw_call(runtime.path(), &session, "test.zombie");
+    assert!(
+        wait_dead(zombie, Duration::from_secs(5)),
+        "leader not a zombie"
+    );
+    let info = run(&["--session", &session, "session.info"]);
+    kill_pid(zombie);
+    let info = ok_json(&info);
+    assert_eq!(info["_recovered"], true, "{info}");
+    assert_ne!(info["pid"], json!(zombie));
+
+    // A live daemon that drops a mutating request after reading it: not retried.
+    let dropping = record_pid(runtime.path(), &session);
+    raw_call(runtime.path(), &session, "test.drop");
+    let save = run(&["--session", &session, "snapshot.save"]);
+    assert_eq!(error_code(&save), "CONNECTION_ERROR");
+    assert_eq!(stderr_json(&save)["error"]["details"]["retried"], false);
+    assert_eq!(record_pid(runtime.path(), &session), dropping);
+
+    // A read-only request is retried once on the recovered session.
+    let info = ok_json(&run(&["--session", &session, "session.info"]));
+    assert_eq!(info["_recovered"], true, "{info}");
+    assert_ne!(info["pid"], json!(dropping));
+    kill_pid(dropping);
+
+    let stop = ok_json(&run(&["--session", &session, "daemon", "stop"]));
+    assert_eq!(stop["stopped"], true);
+}
+
 #[test]
 fn mcp_handoff_exits_cleanly() {
     let runtime = TempDir::new("mcp");

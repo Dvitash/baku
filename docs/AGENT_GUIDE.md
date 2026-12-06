@@ -397,8 +397,14 @@ luminance warning on a final frame can have the same cause: retry it once with m
 free VRAM before you debug lighting.
 
 If the daemon dies, the supervisor detects EOF, respawns a warm worker and recovers
-the last tracked snapshot. After recovery call `session.info`, `scene.inspect` and
-`snapshot.list` before continuing. A crash is not a reason to rebuild from scratch.
+the last snapshot (the newest one the dead daemon saved, whether through `ba`, MCP or
+the socket); the first result afterwards carries `_recovered: true` and `_recovery`.
+If a `ba` command's connection drops before any reply, a read-only command is retried
+once on the recovered session; a mutating one is not (it may have run) and fails with
+`CONNECTION_ERROR`, `details.retried: false`. After recovery call `session.info`,
+`scene.inspect` and `snapshot.list` before continuing. A crash is not a reason to
+rebuild from scratch. Stopping a session (`ba daemon stop`, `session.shutdown`)
+discards its snapshots, crashed daemons' included.
 
 ## 13. Context and token budget
 

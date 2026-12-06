@@ -30,21 +30,70 @@ impl Client {
     }
 
     pub fn call(&mut self, request: &Request, timeout: Duration) -> Result<Response, CliError> {
+        self.exchange(request, timeout)
+            .map_err(CallError::into_error)
+    }
+
+    /// Like call, but tells apart a request that never reached the daemon from
+    /// one whose connection dropped before any reply.
+    pub fn exchange(
+        &mut self,
+        request: &Request,
+        timeout: Duration,
+    ) -> Result<Response, CallError> {
         let _ = self.stream.set_read_timeout(Some(timeout));
         let _ = self.stream.set_write_timeout(Some(timeout));
-        write_frame(&mut self.stream, request).map_err(io_error)?;
+        if let Err(error) = write_frame(&mut self.stream, request) {
+            return Err(match error.kind() {
+                io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut => {
+                    CallError::Failed(io_error(error))
+                }
+                _ => CallError::Unsent(io_error(error)),
+            });
+        }
         match read_frame::<_, Response>(&mut self.stream) {
             Ok(Some(response)) => Ok(response),
-            Ok(None) => Err(
+            Ok(None) => Err(CallError::NoReply(
                 CliError::connection("daemon closed the socket before responding")
                     .with_hint("It probably crashed; retry, or run \"ba daemon restart\"."),
-            ),
-            Err(error) => Err(io_error(error)),
+            )),
+            Err(error)
+                if matches!(
+                    error.kind(),
+                    io::ErrorKind::ConnectionReset
+                        | io::ErrorKind::ConnectionAborted
+                        | io::ErrorKind::BrokenPipe
+                        | io::ErrorKind::UnexpectedEof
+                ) =>
+            {
+                Err(CallError::NoReply(io_error(error)))
+            }
+            Err(error) => Err(CallError::Failed(io_error(error))),
         }
     }
 
     pub fn try_clone(&self) -> io::Result<UnixStream> {
         self.stream.try_clone()
+    }
+}
+
+/// Why a request on a connection failed.
+pub enum CallError {
+    /// Writing the request failed: the daemon never read a whole frame, so it
+    /// never ran the command.
+    Unsent(CliError),
+    /// The request was written but the connection was reset or closed before any
+    /// reply: the daemon may or may not have run it.
+    NoReply(CliError),
+    /// Anything else (timeouts, malformed replies).
+    Failed(CliError),
+}
+
+impl CallError {
+    pub fn into_error(self) -> CliError {
+        match self {
+            Self::Unsent(error) | Self::NoReply(error) | Self::Failed(error) => error,
+        }
     }
 }
 

@@ -33,6 +33,8 @@ pub struct Session {
     pub socket_path: PathBuf,
     pub token: Option<String>,
     pub pid: Option<u32>,
+    /// Set when the slow path replaced a crashed/stale daemon (`_recovery` in output).
+    pub recovery: Option<Value>,
 }
 
 fn map_sup_err(err: SupervisorError) -> CliError {
@@ -73,12 +75,25 @@ fn status_json(st: &SessionStatus) -> Value {
     })
 }
 
+/// True while pid runs. A zombie or exiting leader counts as dead: after a SIGKILL
+/// the other threads of the daemon may still hold its listener for a moment.
 fn pid_is_alive(pid: u32) -> bool {
-    pid > 0 && Path::new("/proc").join(pid.to_string()).exists()
+    if pid == 0 {
+        return false;
+    }
+    let Ok(stat) = std::fs::read_to_string(format!("/proc/{pid}/stat")) else {
+        return false;
+    };
+    !matches!(
+        stat.rsplit_once(')')
+            .and_then(|(_, rest)| rest.split_whitespace().next()),
+        Some("Z" | "X" | "x")
+    )
 }
 
 /// Fast-path lookup from the session record on disk without a pre-flight socket ping.
-/// The caller falls back to `ensure_session_slow` only if connecting fails.
+/// The caller falls back to `ensure_session_slow` only if connecting fails or the
+/// connection drops before the first reply.
 fn fast_record_session(mgr: &SessionManager, name: &str) -> Option<Session> {
     let rec = mgr.read_record(name)?;
     if !pid_is_alive(rec.pid) {
@@ -93,18 +108,20 @@ fn fast_record_session(mgr: &SessionManager, name: &str) -> Option<Session> {
         socket_path: sock,
         token: Some(rec.token),
         pid: Some(rec.pid),
+        recovery: None,
     })
 }
 
 pub fn ensure_session_slow(paths: &Paths, name: &str) -> Result<Session, CliError> {
     let mgr = paths.manager();
-    let client = mgr.ensure_running(name).map_err(map_sup_err)?;
+    let (client, recovery) = mgr.ensure_running_ex(name).map_err(map_sup_err)?;
     let rec = mgr.read_record(name);
     Ok(Session {
         session_id: name.to_string(),
         socket_path: client.socket_path().to_path_buf(),
         token: Some(client.token().to_string()),
         pid: rec.map(|r| r.pid),
+        recovery,
     })
 }
 
@@ -131,6 +148,7 @@ pub fn ensure_session(paths: &Paths, name: &str, allow_start: bool) -> Result<Se
         socket_path: st.socket_path,
         token: rec.map(|r| r.token),
         pid: st.pid,
+        recovery: None,
     })
 }
 
@@ -242,6 +260,7 @@ pub fn resolve_for_call(globals: &Globals) -> Result<Session, CliError> {
             socket_path: socket.clone(),
             token,
             pid: None,
+            recovery: None,
         });
     }
     let name = globals.session_name();
