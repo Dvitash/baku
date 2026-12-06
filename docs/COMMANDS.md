@@ -1280,6 +1280,7 @@ Also accepts the [job options](#job-options) to run as a background job.
 | `objects[].in_frame` | boolean | Some of the object is inside the frame (in any frame of a range). |
 | `objects[].included_count` | integer | include_children: objects projected as this one unit. |
 | `objects[].name` | string | — |
+| `objects[].note` | string | Present when the object crosses a perspective camera's near plane (in any frame of a range): its bounds and pixels extend past the frame, so read visible_fraction and frame_coverage. |
 | `objects[].pixels` | array<number> (items >= 4, items <= 4) | null | The same extent in render pixels [x_min, y_min, x_max, y_max] with the image's top-left origin (resolution times percentage). |
 | `objects[].source` | enum("bounds" | "mesh" | "origin" | "hierarchy_bounds" | "hierarchy_exact") | What was projected: bounding-box corners, evaluated mesh vertices (exact), the origin of an object without bounds, or (include_children) the union of the members' bounds or exact extents. |
 | `objects[].type` | string | — |
@@ -1376,6 +1377,7 @@ Also accepts the [job options](#job-options) to run as a background job.
 | `objects[].in_frame` | boolean | Some of the object is inside the frame (in any frame of a range). |
 | `objects[].included_count` | integer | include_children: objects projected as this one unit. |
 | `objects[].name` | string | — |
+| `objects[].note` | string | Present when the object crosses a perspective camera's near plane (in any frame of a range): its bounds and pixels extend past the frame, so read visible_fraction and frame_coverage. |
 | `objects[].pixels` | array<number> (items >= 4, items <= 4) | null | The same extent in render pixels [x_min, y_min, x_max, y_max] with the image's top-left origin (resolution times percentage). |
 | `objects[].source` | enum("bounds" | "mesh" | "origin" | "hierarchy_bounds" | "hierarchy_exact") | What was projected: bounding-box corners, evaluated mesh vertices (exact), the origin of an object without bounds, or (include_children) the union of the members' bounds or exact extents. |
 | `objects[].type` | string | — |

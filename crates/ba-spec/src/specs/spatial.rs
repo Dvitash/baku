@@ -84,7 +84,8 @@ fn projection_row() -> Value {
             "frames_behind": {"type": "integer", "description": "Frames in which the object is entirely behind the camera. Range rows only."},
             "clipped": {"type": "array", "items": {"type": "string", "enum": ["near", "far"]}, "description": "The object crosses the near clip plane (part is behind the camera) or extends past clip_end."},
             "source": {"type": "string", "enum": ["bounds", "mesh", "origin", "hierarchy_bounds", "hierarchy_exact"], "description": "What was projected: bounding-box corners, evaluated mesh vertices (exact), the origin of an object without bounds, or (include_children) the union of the members' bounds or exact extents."},
-            "included_count": {"type": "integer", "description": "include_children: objects projected as this one unit."}
+            "included_count": {"type": "integer", "description": "include_children: objects projected as this one unit."},
+            "note": {"type": "string", "description": "Present when the object crosses a perspective camera's near plane (in any frame of a range): its bounds and pixels extend past the frame, so read visible_fraction and frame_coverage."}
         },
         "required": ["name", "type", "in_frame", "visible_fraction", "frame_coverage", "bounds", "pixels", "cropped", "distance", "depth", "clipped", "source"]
     })

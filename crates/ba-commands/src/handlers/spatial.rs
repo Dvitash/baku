@@ -820,6 +820,12 @@ impl Projection {
         out
     }
 
+    /// Geometry crossing a perspective camera's near plane projects without bound near the
+    /// camera, so its bounds run past the frame.
+    fn near_bounds_unbounded(&self) -> bool {
+        self.near_clipped && self.persp_plane.is_some()
+    }
+
     fn clipped(&self) -> Vec<&'static str> {
         let mut out = Vec::new();
         if self.near_clipped {
@@ -1021,6 +1027,9 @@ fn project_group(cam: &Camera, name: &str, kind: &str, members: &[&Obj], exact: 
     }
 }
 
+/// camera.project's note on a row whose geometry crosses a perspective camera's near plane.
+const NEAR_PLANE_NOTE: &str = "Crosses the near plane: part of it is behind the camera, so bounds and pixels extend past the frame; use visible_fraction and frame_coverage.";
+
 /// Pixel rectangle [x0, y0, x1, y1] with the image's top-left origin.
 fn pixels(b: [f64; 4], width: i64, height: i64) -> Value {
     let (w, h) = (width as f64, height as f64);
@@ -1052,6 +1061,9 @@ fn row_json(row: &Row, width: i64, height: i64) -> Value {
     if let Some(n) = row.included {
         out["included_count"] = json!(n);
     }
+    if p.near_bounds_unbounded() {
+        out["note"] = json!(NEAR_PLANE_NOTE);
+    }
     out
 }
 
@@ -1070,6 +1082,7 @@ struct Summary {
     bounds: Option<[f64; 4]>,
     cropped: Vec<&'static str>,
     clipped: Vec<&'static str>,
+    near_note: bool,
 }
 
 fn widen(range: &mut Option<(f64, f64)>, lo: f64, hi: f64) {
@@ -1118,6 +1131,7 @@ impl Summary {
         }
         union(&mut self.cropped, p.cropped());
         union(&mut self.clipped, p.clipped());
+        self.near_note |= p.near_bounds_unbounded();
     }
 
     fn json(&self, name: &str, width: i64, height: i64) -> Value {
@@ -1143,6 +1157,9 @@ impl Summary {
         });
         if let Some(n) = self.included {
             out["included_count"] = json!(n);
+        }
+        if self.near_note {
+            out["note"] = json!(NEAR_PLANE_NOTE);
         }
         out
     }

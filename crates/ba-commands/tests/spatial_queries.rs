@@ -631,6 +631,13 @@ fn spatial_queries_match_analytic_geometry_and_blender() {
         let f = &p["objects"][0];
         let what = if exact { "exact" } else { "bounds" };
         assert_eq!(f["clipped"], json!(["near"]), "{what}");
+        assert!(
+            f["note"]
+                .as_str()
+                .unwrap()
+                .starts_with("Crosses the near plane"),
+            "{what}: {f}"
+        );
         assert_eq!(f["in_frame"], true, "{what}");
         close(&f["bounds"][3], v1, 1e-5, &format!("{what} far edge"));
         close(&f["frame_coverage"], v1, 1e-5, &format!("{what} coverage"));
@@ -640,6 +647,22 @@ fn spatial_queries_match_analytic_geometry_and_blender() {
             1e-5,
             &format!("{what} visible"),
         );
+    }
+    // Range summaries carry the note too; rows in front of the camera do not.
+    let p = t.ok(
+        "camera.project",
+        json!({"camera": "FloorCam", "objects": ["Floor"], "frame_start": 1, "frame_end": 2}),
+    );
+    assert!(p["objects"][0]["note"].is_string(), "{p}");
+    for frames in [json!({}), json!({"frame_start": 1, "frame_end": 2})] {
+        let mut params = json!({"camera": "Cam", "objects": ["Box"]});
+        params
+            .as_object_mut()
+            .unwrap()
+            .extend(frames.as_object().unwrap().clone());
+        let p = t.ok("camera.project", params);
+        assert_eq!(p["objects"][0]["clipped"], json!([]), "{p}");
+        assert!(p["objects"][0].get("note").is_none(), "{p}");
     }
     t.ok("object.delete", json!({"objects": ["Floor", "FloorCam"]}));
 
