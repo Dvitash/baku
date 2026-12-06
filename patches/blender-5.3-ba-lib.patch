@@ -113,6 +113,21 @@ index 5f9f3a04..b65b6a6e 100644
  void *blender::CCL_python_module_init()
  {
    PyObject *mod = PyModule_Create(&ccl::module);
+diff --git a/intern/cycles/scene/geometry.cpp b/intern/cycles/scene/geometry.cpp
+index 5f5a06ad..9fe067bb 100644
+--- a/intern/cycles/scene/geometry.cpp
++++ b/intern/cycles/scene/geometry.cpp
+@@ -469,6 +469,10 @@ void GeometryManager::device_update_preprocess(Device *device, Scene *scene, Pro
+   for (Geometry *geom : scene->geometry) {
+     const bool prev_has_volume = geom->has_volume;
+     geom->has_volume = false;
++    /* blender-agent: recomputed from the used shaders below like has_volume. It was only ever
++     * set, so with persistent data a mesh whose SSS material was replaced stayed "instanced"
++     * (static transform not applied), unlike a fresh render of the same scene. */
++    geom->has_surface_bssrdf = false;
+ 
+     update_attribute_realloc_flags(device_update_flags, geom->attributes);
+ 
 diff --git a/source/blender/draw/engines/eevee/eevee_instance.cc b/source/blender/draw/engines/eevee/eevee_instance.cc
 index bb009b7e..2d2b7993 100644
 --- a/source/blender/draw/engines/eevee/eevee_instance.cc
