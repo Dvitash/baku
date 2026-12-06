@@ -299,9 +299,9 @@ pub fn specs() -> Vec<CommandSpec> {
         CommandSpec {
             name: "render.contact_sheet".into(),
             category: "render".into(),
-            summary: "Render a grid contact sheet of sampled frames with pixel-font frame labels.".into(),
-            description: "Renders a list of frames (or an evenly sampled count across the scene frame range) as lightweight tiles, composites them into a cols x rows grid with dark borders, stamps a crisp 5x7 bitmap label (F001, F012, ...) on every tile, writes one PNG, and restores the scene render settings and current frame afterwards. Tiles are rendered with as few ba_render_anim calls as possible: each contiguous/stepped frame run builds the render dependency graph once instead of once per tile, and tiling plus labels are composed in pure Rust. preview_mode chooses tile quality: workbench is best for motion/layout review, eevee_fast for lit material checks, eevee_full for fidelity. Use this instead of many render.preview calls when you need to see motion.".into(),
-            when_to_use: "Use to review animation timing or multiple angles in one image. Use render.preview for a single still, render.frame for final stills, and render.sequence when you need every frame on disk or a video.".into(),
+            summary: "Render a grid contact sheet of sampled frames with pixel-font frame or custom labels.".into(),
+            description: "Renders a list of frames (or an evenly sampled count across the scene frame range) as lightweight tiles, composites them into a cols x rows grid with dark borders, stamps a crisp 5x7 bitmap label on every tile (the frame number F001, F012, ... or a custom label from 'labels' / timeline marker names, drawn on a full-width dark strip and shrunk/clipped to the tile width), optionally adds a 'title' header strip, writes one PNG, and restores the scene render settings and current frame afterwards. Tiles are rendered with as few ba_render_anim calls as possible: each contiguous/stepped frame run builds the render dependency graph once instead of once per tile, and tiling plus labels are composed in pure Rust. preview_mode chooses tile quality: workbench is best for motion/layout review, eevee_fast for lit material checks, eevee_full for fidelity. Use this instead of many render.preview calls when you need to see motion. For variant comparison grids put one variant per frame (camera switched by camera-bound timeline markers, properties keyed CONSTANT): every tile renders from the camera its frame's marker selects, and labels_from_markers names the tiles after those markers.".into(),
+            when_to_use: "Use to review animation timing, multiple angles, or a labelled grid of per-frame variants in one image. Use render.preview for a single still, render.frame for final stills, and render.sequence when you need every frame on disk or a video.".into(),
             side_effects: "Temporarily overrides resolution, samples, engine and simplify, renders a contiguous stepped range through ba_render_anim (writing temporary per-frame tiles), and restores settings and the current frame. Writes the final contact-sheet PNG plus temporary tile files. Does not change persistent scene settings.".into(),
             cost_hint: "6 tiles at 320x180: ~2.2 s eevee_full, ~1.6 s eevee_fast, ~0.2 s workbench on clay.blend; tiling itself <25 ms".into(),
             params_schema: json!({
@@ -328,7 +328,16 @@ pub fn specs() -> Vec<CommandSpec> {
                     "samples": {"type": "integer", "minimum": 1, "maximum": 256, "default": 4, "description": "Render samples per tile; ignored by workbench."},
                     "preview_mode": preview_mode_schema(),
                     "border": {"type": "integer", "minimum": 0, "maximum": 32, "default": 2, "description": "Dark gutter/border thickness in pixels."},
-                    "label_scale": {"type": "integer", "minimum": 0, "maximum": 16, "description": "Pixel-font scale; 0 auto-sizes from tile dimensions."},
+                    "label_scale": {"type": "integer", "minimum": 0, "maximum": 16, "description": "Pixel-font scale; 0 auto-sizes from tile dimensions. Custom labels shrink (down to half) and then clip with '..' to fit the tile width."},
+                    "labels": {
+                        "type": "array",
+                        "items": {"type": "string", "maxLength": 200},
+                        "minItems": 1,
+                        "maxItems": 512,
+                        "description": "One label per rendered frame, same length and order as 'frames' (or the frames sampled by 'count'); a length mismatch is a VALIDATION_ERROR. Drawn instead of the frame number on a dark strip across the tile top; an empty string keeps the frame number. 5x7 font covers A-Z, a-z, 0-9 and common punctuation (e.g. \"35mm f/2.8 h=0.9m 30°\")."
+                    },
+                    "labels_from_markers": {"type": "boolean", "default": false, "description": "When true and 'labels' is not given, label each tile with the name of the timeline marker at or before its frame (frame number before the first marker or for unnamed markers)."},
+                    "title": {"type": "string", "maxLength": 200, "description": "Optional title drawn centred in a dark header strip across the top of the sheet (adds 11 x label_scale pixels of height)."},
                     "out": {
                         "type": "string",
                         "minLength": 1,
@@ -352,6 +361,8 @@ pub fn specs() -> Vec<CommandSpec> {
                     "cols": {"type": "integer"},
                     "rows": {"type": "integer"},
                     "frames": {"type": "array", "items": {"type": "integer"}},
+                    "labels": {"type": "array", "items": {"type": "string"}, "description": "Label drawn on each tile, in grid order (custom text or the F001-style frame label)."},
+                    "title": {"type": ["string", "null"], "description": "Header title, or null."},
                     "preview_mode": {"type": "string", "enum": ["workbench", "eevee_fast", "eevee_full"]},
                     "frame_ms": {"type": "number", "description": "Average per-frame render time in milliseconds."},
                     "frame_times_ms": {"type": "array", "items": {"type": "number"}, "description": "Per-frame render times in milliseconds, in grid order."},
@@ -378,6 +389,21 @@ pub fn specs() -> Vec<CommandSpec> {
                 CommandExample {
                     params: json!({"count": 9, "frame_start": 1, "frame_end": 48, "cols": 3}),
                     note: "Nine frames sampled evenly across the scene range at eevee_fast quality".into()
+                },
+                CommandExample {
+                    params: json!({
+                        "frames": [1, 2, 3, 4],
+                        "labels": ["18mm wide", "35mm f/2.8", "50mm h=0.9m", "85mm portrait"],
+                        "title": "Lens sweep",
+                        "tile_width": 480,
+                        "tile_height": 270,
+                        "preview_mode": "eevee_fast"
+                    }),
+                    note: "Labelled variant grid: one variant per frame (cameras switched by timeline markers) with a title header".into()
+                },
+                CommandExample {
+                    params: json!({"frames": [1, 2, 3, 4], "labels_from_markers": true, "cols": 4}),
+                    note: "Name each tile after the timeline marker at or before its frame".into()
                 }
             ],
             mutating: false,

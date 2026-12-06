@@ -18,8 +18,9 @@ mod thumbnail;
 
 pub use contact_sheet::{
     ContactSheetInfo, ContactSheetOptions, ContactSheetTile, DEFAULT_BACKGROUND,
-    DEFAULT_LABEL_COLOR, DEFAULT_LABEL_PLATE, DEFAULT_MAX_PIXELS, auto_cols, compose_contact_sheet,
-    compose_contact_sheet_with, frame_label,
+    DEFAULT_LABEL_COLOR, DEFAULT_LABEL_PLATE, DEFAULT_MAX_PIXELS, RgbTile, auto_cols,
+    auto_label_scale, compose_contact_sheet, compose_contact_sheet_rgb8,
+    compose_contact_sheet_with, frame_label, title_strip_height,
 };
 pub use stats::{ImageStats, compute_image_stats, compute_image_stats_from_rgb8};
 pub use thumbnail::{

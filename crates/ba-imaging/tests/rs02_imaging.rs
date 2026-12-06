@@ -2,9 +2,10 @@
 //! 6-tile compositor benchmark. Pure Rust; no Blender initialization needed.
 
 use ba_imaging::{
-    ContactSheetOptions, ContactSheetTile, auto_cols, compose_contact_sheet,
-    compose_contact_sheet_with, compute_image_stats, frame_label, make_thumbnail_base64,
-    make_thumbnail_png, make_thumbnail_rgb8, thumbnail_dimensions,
+    ContactSheetOptions, ContactSheetTile, RgbTile, auto_cols, auto_label_scale,
+    compose_contact_sheet, compose_contact_sheet_rgb8, compose_contact_sheet_with,
+    compute_image_stats, frame_label, make_thumbnail_base64, make_thumbnail_png,
+    make_thumbnail_rgb8, thumbnail_dimensions, title_strip_height,
 };
 use base64::Engine as _;
 use image::{GrayImage, Luma, Rgb, RgbImage};
@@ -312,4 +313,86 @@ fn six_tile_320x180_contact_sheet_benchmark() {
             "contact sheet target is <25 ms, got {best:.2} ms"
         );
     }
+}
+
+#[test]
+fn contact_sheet_custom_labels_strip_and_title_header() {
+    let labels = ["18mm wide", "35mm f/2.8 h=0.9m 30°", "", "85mm portrait"];
+    let tiles: Vec<RgbTile> = labels
+        .iter()
+        .enumerate()
+        .map(|(i, label)| RgbTile {
+            width: 480,
+            height: 270,
+            rgb: [200u8, 200, 200].repeat(480 * 270),
+            frame: i as i64 + 1,
+            label: Some(label.to_string()),
+        })
+        .collect();
+    let dir = TempDir::new("labels");
+    let out = dir.path().join("labels.png");
+    let opts = ContactSheetOptions {
+        cols: 2,
+        title: Some("Lens sweep".to_string()),
+        ..ContactSheetOptions::default()
+    };
+    let info = compose_contact_sheet_rgb8(tiles, &opts, &out).expect("compose");
+    let scale = auto_label_scale(480, 270);
+    assert_eq!(scale, 6);
+    let header = title_strip_height(Some("Lens sweep"), scale);
+    assert_eq!(header, 66);
+    assert_eq!((info.width, info.height), (966, header + 546));
+
+    let sheet = image::open(&out).expect("open").to_rgb8();
+    let label = [255u8, 237, 140];
+    let plate = [5u8, 5, 6];
+    let count = |x0: u32, y0: u32, x1: u32, y1: u32| {
+        let mut n = 0;
+        for y in y0..y1 {
+            for x in x0..x1 {
+                if sheet.get_pixel(x, y).0 == label {
+                    n += 1;
+                }
+            }
+        }
+        n
+    };
+    // Header: dark strip with title glyphs; tiles start below it.
+    assert_eq!(sheet.get_pixel(0, 0).0, plate);
+    assert_eq!(sheet.get_pixel(965, header - 1).0, plate);
+    assert!(count(0, 0, 966, header) > 100, "title glyphs missing");
+
+    // Custom labels: full-width strip at the top of the cell.
+    let y0 = header + 2;
+    assert_eq!(
+        sheet.get_pixel(2 + 479, y0 + 1).0,
+        plate,
+        "strip spans cell"
+    );
+    assert!(count(2, y0, 482, y0 + 60) > 200, "18mm label glyphs");
+    // The long label is shrunk to fit; its tail still lands inside the cell.
+    assert!(
+        count(484 + 300, y0, 484 + 480, y0 + 40) > 20,
+        "long label tail"
+    );
+    assert_eq!(sheet.get_pixel(484 + 240, y0 + 200).0, [200, 200, 200]);
+    // An empty label falls back to the compact F003 plate, not a strip.
+    let y1 = y0 + 272;
+    assert_eq!(sheet.get_pixel(2 + 470, y1 + 5).0, [200, 200, 200]);
+    assert!(count(2, y1, 160, y1 + 60) > 100, "F003 glyphs");
+}
+
+#[test]
+fn contact_sheet_rgb8_rejects_bad_buffers() {
+    let dir = TempDir::new("rgb8err");
+    let out = dir.path().join("x.png");
+    let bad = vec![RgbTile {
+        width: 4,
+        height: 4,
+        rgb: vec![0; 10],
+        frame: 1,
+        label: None,
+    }];
+    let err = compose_contact_sheet_rgb8(bad, &ContactSheetOptions::default(), &out).unwrap_err();
+    assert!(err.contains("pixel buffer"), "{err}");
 }

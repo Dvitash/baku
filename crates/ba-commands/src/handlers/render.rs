@@ -51,10 +51,6 @@ const MAX_CONTACT_PIXELS: u64 = 64_000_000;
 const MAX_CONTACT_FRAMES: usize = 512;
 const MAX_SEQUENCE_FRAMES: usize = 100_000;
 
-const BORDER_COLOR: [u8; 4] = [11, 11, 14, 255];
-const LABEL_PLATE: [u8; 4] = [5, 5, 6, 255];
-const LABEL_COLOR: [u8; 4] = [255, 237, 140, 255];
-
 const ALLOWED_ENGINES: &[&str] = &["BLENDER_EEVEE", "BLENDER_WORKBENCH", "CYCLES"];
 const ALLOWED_FORMATS: &[&str] = &[
     "PNG",
@@ -663,6 +659,7 @@ struct RgbaImage {
 }
 
 impl RgbaImage {
+    #[cfg(test)]
     fn filled(width: u32, height: u32, color: [u8; 4]) -> Self {
         let mut data = Vec::with_capacity((width as usize) * (height as usize) * 4);
         for _ in 0..(width as usize) * (height as usize) {
@@ -1010,137 +1007,22 @@ fn thumb_dims(w: u32, h: u32, max_dim: u32) -> (u32, u32) {
 // Contact-sheet composition (5x7 pixel font, dark plate, Rust tiling)
 // --------------------------------------------------------------------------- //
 
-fn glyph(c: char) -> Option<[&'static str; 7]> {
-    Some(match c {
-        'F' => [
-            "11111", "10000", "10000", "11110", "10000", "10000", "10000",
-        ],
-        '0' => [
-            "01110", "10001", "10011", "10101", "11001", "10001", "01110",
-        ],
-        '1' => [
-            "00100", "01100", "00100", "00100", "00100", "00100", "01110",
-        ],
-        '2' => [
-            "01110", "10001", "00001", "00010", "00100", "01000", "11111",
-        ],
-        '3' => [
-            "11110", "00001", "00001", "01110", "00001", "00001", "11110",
-        ],
-        '4' => [
-            "00010", "00110", "01010", "10010", "11111", "00010", "00010",
-        ],
-        '5' => [
-            "11111", "10000", "11110", "00001", "00001", "10001", "01110",
-        ],
-        '6' => [
-            "00110", "01000", "10000", "11110", "10001", "10001", "01110",
-        ],
-        '7' => [
-            "11111", "00001", "00010", "00100", "01000", "01000", "01000",
-        ],
-        '8' => [
-            "01110", "10001", "10001", "01110", "10001", "10001", "01110",
-        ],
-        '9' => [
-            "01110", "10001", "10001", "01111", "00001", "00010", "01100",
-        ],
-        '-' => [
-            "00000", "00000", "00000", "11111", "00000", "00000", "00000",
-        ],
-        _ => return None,
-    })
-}
+const MAX_LABEL_CHARS: usize = 200;
 
-fn label_text(frame: i32) -> String {
-    if frame < 0 {
-        format!("F{:03}", frame)
-    } else if frame > 999 {
-        format!("F{:04}", frame)
-    } else {
-        format!("F{:03}", frame)
-    }
-}
-
-fn fill_rect(img: &mut RgbaImage, x0: i32, y0: i32, x1: i32, y1: i32, color: [u8; 4]) {
-    let x0 = x0.max(0).min(img.width as i32);
-    let x1 = x1.max(0).min(img.width as i32);
-    let y0 = y0.max(0).min(img.height as i32);
-    let y1 = y1.max(0).min(img.height as i32);
-    if x1 <= x0 || y1 <= y0 {
-        return;
-    }
-    for y in y0..y1 {
-        for x in x0..x1 {
-            img.set_pixel(x as u32, y as u32, color);
-        }
-    }
-}
-
-fn draw_label(
-    canvas: &mut RgbaImage,
-    tile_x: u32,
-    tile_y: u32,
-    tile_w: u32,
-    tile_h: u32,
-    frame: i32,
-    scale: u32,
-) {
-    let text = label_text(frame);
-    let scale = scale.max(1);
-    let pad = (2 * scale).max(2);
-    let left = tile_x + pad;
-    let top = tile_y + pad;
-    let glyph_h = 7 * scale;
-    let advance = 6 * scale;
-    let text_w = (text.chars().count() as u32 * advance).saturating_sub(scale);
-
-    // Dark plate for legibility over bright frames.
-    fill_rect(
-        canvas,
-        left.saturating_sub(scale) as i32,
-        top.saturating_sub(scale) as i32,
-        (left + text_w + scale).min(tile_x + tile_w) as i32,
-        (top + glyph_h + scale).min(tile_y + tile_h) as i32,
-        LABEL_PLATE,
-    );
-
-    for (ci, ch) in text.chars().enumerate() {
-        let Some(rows) = glyph(ch) else { continue };
-        let gx = left + ci as u32 * advance;
-        for (row_idx, row) in rows.iter().enumerate() {
-            for (col_idx, bit) in row.bytes().enumerate() {
-                if bit != b'1' {
-                    continue;
-                }
-                let px = gx + col_idx as u32 * scale;
-                let py = top + row_idx as u32 * scale;
-                fill_rect(
-                    canvas,
-                    px as i32,
-                    py as i32,
-                    (px + scale).min(tile_x + tile_w) as i32,
-                    (py + scale).min(tile_y + tile_h) as i32,
-                    LABEL_COLOR,
-                );
-            }
-        }
-    }
-}
-
-/// Compose contact-sheet tiles (top-down RGBA) into a single image.
-///
-/// Cross-package (RS-02): when `ba_imaging::compose_contact_sheet(tiles: &[PathBuf], cols,
-/// border, label_scale, out_path)` lands, this tiling/label loop can delegate to it. It stays
-/// self-contained here because ba-imaging on this branch only exposes `compute_image_stats`.
+/// Compose decoded contact-sheet tiles (top-down RGBA) into one PNG via ba-imaging, which
+/// owns the 5x7 pixel font, label strips and the title header.
+#[allow(clippy::too_many_arguments)]
 fn compose_tiles(
     tiles: &[(i32, RgbaImage)],
+    labels: &[Option<String>],
     tile_width: u32,
     tile_height: u32,
     cols: u32,
     border: u32,
     label_scale: u32,
-) -> Result<RgbaImage, CommandError> {
+    title: Option<&str>,
+    out: &Path,
+) -> Result<ba_imaging::ContactSheetInfo, CommandError> {
     if tiles.is_empty() {
         return Err(invalid(
             "No tiles to compose",
@@ -1153,11 +1035,7 @@ fn compose_tiles(
             "Pass cols >= 1 (or omit it to auto-fit a square grid).",
         ));
     }
-    let rows = (tiles.len() as u32).div_ceil(cols).max(1);
-    let width = cols * tile_width + (cols + 1) * border;
-    let height = rows * tile_height + (rows + 1) * border;
-    let mut canvas = RgbaImage::filled(width, height, BORDER_COLOR);
-
+    let mut rgb_tiles = Vec::with_capacity(tiles.len());
     for (index, (frame, tile)) in tiles.iter().enumerate() {
         if tile.width != tile_width || tile.height != tile_height {
             return Err(CommandError::new(
@@ -1169,26 +1047,121 @@ fn compose_tiles(
             )
             .with_hint("Keep tile_width/tile_height fixed for every frame in one contact sheet."));
         }
-        let row = index as u32 / cols;
-        let col = index as u32 % cols;
-        let x0 = border + col * (tile_width + border);
-        let y0 = border + row * (tile_height + border);
-        for y in 0..tile_height {
-            for x in 0..tile_width {
-                canvas.set_pixel(x0 + x, y0 + y, tile.pixel(x, y));
-            }
-        }
-        draw_label(
-            &mut canvas,
-            x0,
-            y0,
-            tile_width,
-            tile_height,
-            *frame,
-            label_scale,
-        );
+        let rgb: Vec<u8> = tile
+            .data
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .flat_map(|px| [px[0], px[1], px[2]])
+            .collect();
+        rgb_tiles.push(ba_imaging::RgbTile {
+            width: tile.width,
+            height: tile.height,
+            rgb,
+            frame: *frame as i64,
+            label: labels.get(index).cloned().flatten(),
+        });
     }
-    Ok(canvas)
+    let options = ba_imaging::ContactSheetOptions {
+        cols: cols as usize,
+        border,
+        label_scale,
+        cell: Some((tile_width, tile_height)),
+        max_pixels: MAX_CONTACT_PIXELS,
+        title: title.map(str::to_string),
+        ..ba_imaging::ContactSheetOptions::default()
+    };
+    ba_imaging::compose_contact_sheet_rgb8(rgb_tiles, &options, out).map_err(|e| {
+        CommandError::new(
+            ErrorCode::BlenderError,
+            format!("Could not compose contact sheet: {e}"),
+        )
+    })
+}
+
+/// Timeline markers as (frame, name), sorted by frame (stable for equal frames).
+fn timeline_markers(eng: &BlenderEngine) -> Vec<(i32, String)> {
+    let mut markers = Vec::new();
+    for i in 0..4096 {
+        let Some(frame) = rna_i32(eng, &format!("scene.timeline_markers[{i}].frame")) else {
+            break;
+        };
+        let name = rna_str(eng, &format!("scene.timeline_markers[{i}].name")).unwrap_or_default();
+        markers.push((frame, name));
+    }
+    markers.sort_by_key(|m| m.0);
+    markers
+}
+
+/// Name of the last marker at or before frame (None before the first marker or when the
+/// marker is unnamed, so the tile keeps its frame label).
+fn marker_label(markers: &[(i32, String)], frame: i32) -> Option<String> {
+    markers
+        .iter()
+        .rev()
+        .find(|(f, _)| *f <= frame)
+        .map(|(_, name)| name.clone())
+        .filter(|name| !name.is_empty())
+}
+
+/// Resolve per-tile labels: explicit 'labels' (validated against the frame count), else
+/// marker names when 'labels_from_markers' is set, else none (frame-number labels).
+fn resolve_labels(
+    params: &Value,
+    frames: &[i32],
+    markers: impl FnOnce() -> Vec<(i32, String)>,
+) -> Result<Vec<Option<String>>, CommandError> {
+    let from_markers = get_bool(params, "labels_from_markers")?.unwrap_or(false);
+    match params.get("labels") {
+        None | Some(Value::Null) => {}
+        Some(value) => {
+            let Some(array) = value.as_array() else {
+                return Err(invalid(
+                    "'labels' must be an array of strings",
+                    "Pass one label per rendered frame, e.g. {\"frames\": [1, 2], \"labels\": [\"18mm wide\", \"85mm portrait\"]}.",
+                ));
+            };
+            if array.len() != frames.len() {
+                return Err(invalid(
+                    format!(
+                        "'labels' has {} entries but the contact sheet renders {} frames ({:?})",
+                        array.len(),
+                        frames.len(),
+                        frames
+                    ),
+                    format!(
+                        "Pass exactly {} labels, in the same order as 'frames' (or the frames sampled by 'count').",
+                        frames.len()
+                    ),
+                ));
+            }
+            let mut labels = Vec::with_capacity(array.len());
+            for (i, item) in array.iter().enumerate() {
+                let Some(s) = item.as_str() else {
+                    return Err(invalid(
+                        format!("labels[{}] is not a string", i),
+                        "Every entry in 'labels' must be a JSON string (use \"\" to keep the frame number).",
+                    ));
+                };
+                if s.chars().count() > MAX_LABEL_CHARS {
+                    return Err(invalid(
+                        format!(
+                            "labels[{}] is longer than {} characters",
+                            i, MAX_LABEL_CHARS
+                        ),
+                        "Shorten the label; long labels are clipped to the tile width anyway.",
+                    ));
+                }
+                labels.push(Some(s.to_string()).filter(|s| !s.is_empty()));
+            }
+            return Ok(labels);
+        }
+    }
+    if from_markers {
+        let markers = markers();
+        return Ok(frames.iter().map(|f| marker_label(&markers, *f)).collect());
+    }
+    Ok(vec![None; frames.len()])
 }
 
 fn gcd(a: i32, b: i32) -> i32 {
@@ -2033,6 +2006,16 @@ pub fn handle_contact_sheet(
     let scene_start = rna_i32(eng, "scene.frame_start").unwrap_or(1);
     let scene_end = rna_i32(eng, "scene.frame_end").unwrap_or(250);
     let frames = resolve_frames(params, scene_start, scene_end)?;
+    let labels = resolve_labels(params, &frames, || timeline_markers(eng))?;
+    let title = get_str(params, "title")?
+        .map(str::trim)
+        .filter(|t| !t.is_empty());
+    if title.is_some_and(|t| t.chars().count() > MAX_LABEL_CHARS) {
+        return Err(invalid(
+            format!("'title' is longer than {} characters", MAX_LABEL_CHARS),
+            "Shorten the title; it is clipped to the sheet width anyway.",
+        ));
+    }
 
     let tile_width = check_range(
         "tile_width",
@@ -2060,8 +2043,22 @@ pub fn handle_contact_sheet(
     let cols = cols.min(frames.len() as u32).max(1);
     let rows = (frames.len() as u32).div_ceil(cols).max(1);
 
+    let label_override = check_range(
+        "label_scale",
+        get_i32(params, "label_scale")?.unwrap_or(0),
+        0,
+        16,
+    )? as u32;
+    let label_scale = if label_override > 0 {
+        label_override
+    } else {
+        ba_imaging::auto_label_scale(tile_width, tile_height)
+    };
+
     let sheet_w = cols * tile_width + (cols + 1) * border;
-    let sheet_h = rows * tile_height + (rows + 1) * border;
+    let sheet_h = ba_imaging::title_strip_height(title, label_scale)
+        + rows * tile_height
+        + (rows + 1) * border;
     if sheet_w as u64 * sheet_h as u64 > MAX_CONTACT_PIXELS {
         return Err(invalid(
             format!(
@@ -2073,18 +2070,6 @@ pub fn handle_contact_sheet(
             "Reduce tile_width/tile_height or the number of frames.",
         ));
     }
-
-    let label_override = check_range(
-        "label_scale",
-        get_i32(params, "label_scale")?.unwrap_or(0),
-        0,
-        16,
-    )? as u32;
-    let label_scale = if label_override > 0 {
-        label_override
-    } else {
-        (tile_width / 80).min(tile_height / 45).max(1)
-    };
 
     let out = match get_out_param(params)? {
         None => unique_path(&ctx.state.shm_dir, "contact").with_extension("png"),
@@ -2164,21 +2149,29 @@ pub fn handle_contact_sheet(
     let (sheet_w_out, sheet_h_out, png_len) = if first_is_png {
         let imaging_tiles: Vec<ba_imaging::ContactSheetTile> = tile_paths
             .iter()
-            .map(|(frame, path)| ba_imaging::ContactSheetTile::new(path.clone(), *frame as i64))
+            .zip(&labels)
+            .map(|((frame, path), label)| ba_imaging::ContactSheetTile {
+                path: path.clone(),
+                frame: *frame as i64,
+                label: label.clone(),
+            })
             .collect();
-        let info = ba_imaging::compose_contact_sheet(
-            &imaging_tiles,
-            cols as usize,
+        let options = ba_imaging::ContactSheetOptions {
+            cols: cols as usize,
             border,
             label_scale,
-            &out,
-        )
-        .map_err(|e| {
-            CommandError::new(
-                ErrorCode::BlenderError,
-                format!("Could not compose PNG contact sheet: {e}"),
-            )
-        })?;
+            max_pixels: MAX_CONTACT_PIXELS,
+            title: title.map(str::to_string),
+            ..ba_imaging::ContactSheetOptions::default()
+        };
+        let info = ba_imaging::compose_contact_sheet_with(&imaging_tiles, &options, &out).map_err(
+            |e| {
+                CommandError::new(
+                    ErrorCode::BlenderError,
+                    format!("Could not compose PNG contact sheet: {e}"),
+                )
+            },
+        )?;
         (info.width, info.height, info.bytes)
     } else {
         let mut tiles = Vec::with_capacity(tile_paths.len());
@@ -2204,10 +2197,18 @@ pub fn handle_contact_sheet(
             })?;
             tiles.push((*frame, image));
         }
-        let sheet = compose_tiles(&tiles, tile_width, tile_height, cols, border, label_scale)?;
-        let png = encode_png(&sheet, false);
-        write_bytes(&out, &png)?;
-        (sheet.width, sheet.height, png.len() as u64)
+        let info = compose_tiles(
+            &tiles,
+            &labels,
+            tile_width,
+            tile_height,
+            cols,
+            border,
+            label_scale,
+            title,
+            &out,
+        )?;
+        (info.width, info.height, info.bytes)
     };
     let compose_ms = ms_since(compose_start);
     let stats = image_stats_json(&out)?;
@@ -2246,6 +2247,12 @@ pub fn handle_contact_sheet(
         "tile_width": tile_width,
         "tile_height": tile_height,
         "label_scale": label_scale,
+        "labels": labels
+            .iter()
+            .zip(&frames)
+            .map(|(l, f)| l.clone().unwrap_or_else(|| ba_imaging::frame_label(*f as i64)))
+            .collect::<Vec<_>>(),
+        "title": title,
         "render_mode": render_mode,
         "anim_frames_rendered": rendered_count,
         "planned_frames": plan.rendered.len(),
@@ -2753,18 +2760,103 @@ mod tests {
         assert_eq!((single.start, single.end), (42, 42));
     }
 
+    fn read_png(path: &Path) -> image::RgbImage {
+        image::open(path).unwrap().to_rgb8()
+    }
+
     #[test]
     fn contact_sheet_layout_and_labels() {
-        let mut a = RgbaImage::filled(8, 6, [40, 50, 60, 255]);
-        a.set_pixel(0, 0, [200, 10, 10, 255]);
-        let b = RgbaImage::filled(8, 6, [70, 80, 90, 255]);
-        let sheet = compose_tiles(&[(1, a), (12, b)], 8, 6, 2, 1, 1).unwrap();
-        assert_eq!((sheet.width, sheet.height), (19, 8));
-        assert_eq!(sheet.pixel(0, 0), BORDER_COLOR);
-        assert_eq!(sheet.pixel(1, 1), [200, 10, 10, 255]);
-        assert_eq!(sheet.pixel(10, 1), [70, 80, 90, 255]);
-        let has_label = (1..9).any(|y| (1..9).any(|x| sheet.pixel(x, y) == LABEL_COLOR));
+        let dir = temp_dir("sheet_layout");
+        let out = dir.join("sheet.png");
+        let a = RgbaImage::filled(40, 30, [40, 50, 60, 255]);
+        let b = RgbaImage::filled(40, 30, [70, 80, 90, 255]);
+        let info = compose_tiles(
+            &[(1, a), (12, b)],
+            &[None, None],
+            40,
+            30,
+            2,
+            1,
+            1,
+            None,
+            &out,
+        )
+        .unwrap();
+        assert_eq!((info.width, info.height), (83, 32));
+        let sheet = read_png(&out);
+        assert_eq!(sheet.get_pixel(0, 0).0, ba_imaging::DEFAULT_BACKGROUND);
+        assert_eq!(sheet.get_pixel(30, 25).0, [40, 50, 60]);
+        assert_eq!(sheet.get_pixel(72, 25).0, [70, 80, 90]);
+        let label = ba_imaging::DEFAULT_LABEL_COLOR;
+        let has_label = (1..12).any(|y| (1..30).any(|x| sheet.get_pixel(x, y).0 == label));
         assert!(has_label);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn contact_sheet_custom_labels_and_title() {
+        let dir = temp_dir("sheet_labels");
+        let out = dir.join("sheet.png");
+        let tiles: Vec<(i32, RgbaImage)> = (1..=2)
+            .map(|f| (f, RgbaImage::filled(480, 270, [200, 200, 200, 255])))
+            .collect();
+        let labels = [Some("18mm wide".to_string()), None];
+        let info =
+            compose_tiles(&tiles, &labels, 480, 270, 2, 2, 6, Some("Lens sweep"), &out).unwrap();
+        assert_eq!((info.width, info.height), (966, 66 + 274));
+        let sheet = read_png(&out);
+        let plate = ba_imaging::DEFAULT_LABEL_PLATE;
+        // Title header and the custom label's full-width strip are solid dark plate.
+        assert_eq!(sheet.get_pixel(5, 5).0, plate);
+        assert_eq!(sheet.get_pixel(2 + 478, 66 + 2 + 3).0, plate);
+        // The frame-number tile keeps its compact plate.
+        assert_eq!(sheet.get_pixel(484 + 470, 66 + 2 + 3).0, [200, 200, 200]);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn contact_sheet_label_resolution_and_validation() {
+        let frames = [1, 2, 3];
+        let none = || -> Vec<(i32, String)> { panic!("markers must not be read") };
+        assert_eq!(
+            resolve_labels(&json!({}), &frames, none).unwrap(),
+            vec![None, None, None]
+        );
+        assert_eq!(
+            resolve_labels(&json!({"labels": ["18mm wide", "", "85mm"]}), &frames, none).unwrap(),
+            vec![Some("18mm wide".into()), None, Some("85mm".into())]
+        );
+        let err = resolve_labels(&json!({"labels": ["a", "b"]}), &frames, none).unwrap_err();
+        assert_eq!(err.code, ErrorCode::ValidationError);
+        assert!(err.message.contains("2 entries"), "{}", err.message);
+        assert!(err.fix_hint.as_deref().unwrap_or("").contains("exactly 3"));
+        assert!(resolve_labels(&json!({"labels": [1, 2, 3]}), &frames, none).is_err());
+        assert!(resolve_labels(&json!({"labels": "x"}), &frames, none).is_err());
+
+        // Explicit labels win over markers; markers label by "at or before".
+        let markers = || {
+            vec![
+                (2, "35mm".to_string()),
+                (5, String::new()),
+                (10, "85mm portrait".to_string()),
+            ]
+        };
+        let both = json!({"labels": ["x", "y", "z"], "labels_from_markers": true});
+        assert_eq!(
+            resolve_labels(&both, &frames, none).unwrap()[0],
+            Some("x".into())
+        );
+        let from = json!({"labels_from_markers": true});
+        assert_eq!(
+            resolve_labels(&from, &[1, 2, 4, 6, 12], markers).unwrap(),
+            vec![
+                None,
+                Some("35mm".into()),
+                Some("35mm".into()),
+                None,
+                Some("85mm portrait".into())
+            ]
+        );
     }
 
     #[test]
@@ -2851,23 +2943,22 @@ mod tests {
         let tiles: Vec<(i32, RgbaImage)> = (0..6)
             .map(|i| (1 + i * 2, gradient_tile(320, 180, (i * 40) as u8)))
             .collect();
-        let started = Instant::now();
-        let sheet = compose_tiles(&tiles, 320, 180, 3, 2, 4).unwrap();
-        let png = encode_png(&sheet, false);
-        let elapsed_ms = started.elapsed().as_secs_f64() * 1000.0;
-
-        assert_eq!((sheet.width, sheet.height), (968, 366));
         let dir = temp_dir("sheet_bench");
         let path = dir.join("sheet.png");
-        std::fs::write(&path, &png).unwrap();
+        let labels = vec![None; tiles.len()];
+        let started = Instant::now();
+        let info = compose_tiles(&tiles, &labels, 320, 180, 3, 2, 4, None, &path).unwrap();
+        let elapsed_ms = started.elapsed().as_secs_f64() * 1000.0;
+
+        assert_eq!((info.width, info.height), (968, 366));
+        let png_len = info.bytes;
         let stats = image_stats_json(&path).unwrap();
         assert_eq!(stats["width"], 968);
         assert_eq!(stats["height"], 366);
         assert_eq!(stats["is_blank"], false);
         eprintln!(
             "RS11_BENCH contact_sheet_6x320x180 compose+encode_ms={:.2} png_bytes={}",
-            elapsed_ms,
-            png.len()
+            elapsed_ms, png_len
         );
         let budget = if cfg!(debug_assertions) { 150.0 } else { 25.0 };
         assert!(

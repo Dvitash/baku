@@ -332,6 +332,15 @@ fn rs05_render_preview_semantics() {
             .get("thumbnail_base64")
             .is_some()
     );
+    // Variant grids: per-tile labels, marker-named labels and a title header.
+    assert_eq!(param_property(sheet, "labels")["type"], "array");
+    assert_eq!(param_property(sheet, "labels")["items"]["type"], "string");
+    assert_eq!(
+        param_property(sheet, "labels_from_markers")["type"],
+        "boolean"
+    );
+    assert_eq!(param_property(sheet, "title")["type"], "string");
+    assert!(sheet.result_schema["properties"].get("labels").is_some());
     // Production stills and previews are image-returning; sequences are not.
     assert!(preview.returns_image);
     assert!(registry.get("render.frame").unwrap().returns_image);

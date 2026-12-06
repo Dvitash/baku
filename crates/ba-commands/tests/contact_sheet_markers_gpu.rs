@@ -1,0 +1,128 @@
+//! render.contact_sheet over camera-bound timeline markers (variant grids).
+//!
+//! GPU-backed, so #[ignore]d like the RS-11 suite. Run with:
+//!
+//! cargo test -p ba-commands --test contact_sheet_markers_gpu -- --ignored --test-threads=1
+
+use ba_commands::handlers::render::handle_contact_sheet;
+use ba_commands::{CommandContext, SessionState};
+use ba_protocol::BaConfig;
+use ba_spec::SpecRegistry;
+use blender_sys::BlenderEngine;
+use serde_json::json;
+use std::path::PathBuf;
+
+/// Two flat-coloured planes far apart, one camera above each, and markers that switch
+/// scene.camera per frame: 1 = red, 2 = blue, 3 = red again.
+const SCENE: &str = r#"
+import bpy
+sc = bpy.context.scene
+for o in list(bpy.data.objects):
+    bpy.data.objects.remove(o, do_unlink=True)
+def plane(name, x, color):
+    me = bpy.data.meshes.new(name)
+    me.from_pydata([(-6, -6, 0), (6, -6, 0), (6, 6, 0), (-6, 6, 0)], [], [(0, 1, 2, 3)])
+    ob = bpy.data.objects.new(name, me)
+    sc.collection.objects.link(ob)
+    ob.location = (x, 0, 0)
+    ob.color = color
+def cam(name, x):
+    ob = bpy.data.objects.new(name, bpy.data.cameras.new(name))
+    sc.collection.objects.link(ob)
+    ob.location = (x, 0, 10)
+    return ob
+plane("Red", 0, (1, 0, 0, 1))
+plane("Blue", 100, (0, 0, 1, 1))
+red, blue = cam("CamRed", 0), cam("CamBlue", 100)
+sc.camera = red
+for frame, name, ob in [(1, "red cam", red), (2, "blue cam", blue), (3, "back to red", red)]:
+    sc.timeline_markers.new(name, frame=frame).camera = ob
+sc.display.shading.light = 'FLAT'
+sc.display.shading.color_type = 'OBJECT'
+sc.view_settings.view_transform = 'Standard'
+sc.frame_start, sc.frame_end = 1, 3
+"#;
+
+#[test]
+#[ignore = "needs GPU"]
+fn contact_sheet_tiles_follow_camera_markers_and_label_from_markers() {
+    let eng = BlenderEngine::init_default(true).expect("ba_init(GPU) failed");
+    eng.file_reset(320, 180, 1, 24).expect("file_reset");
+    eng.python_exec(SCENE).expect("scene setup");
+
+    let out_dir = PathBuf::from("/tmp/opencode/contact-sheet-markers");
+    std::fs::create_dir_all(&out_dir).unwrap();
+    let specs = SpecRegistry::load_all();
+    let mut state = SessionState::new("contact-sheet-markers");
+    let mut cfg = BaConfig::default();
+    let no_cmds: &[String] = &[];
+    let mut ctx = CommandContext {
+        engine: &eng,
+        state: &mut state,
+        config: &mut cfg,
+        registry: &specs,
+        registered_commands: no_cmds,
+    };
+
+    let out = out_dir.join("markers.png");
+    let sheet = handle_contact_sheet(
+        &mut ctx,
+        &json!({
+            "frames": [1, 2, 3], "cols": 3, "tile_width": 160, "tile_height": 90,
+            "border": 2, "preview_mode": "workbench", "samples": 1,
+            "labels_from_markers": true, "title": "Camera markers",
+            "out": out.to_string_lossy()
+        }),
+    )
+    .expect("render.contact_sheet failed");
+    assert_eq!(
+        sheet["labels"],
+        json!(["red cam", "blue cam", "back to red"])
+    );
+    assert_eq!(sheet["title"], "Camera markers");
+    let scale = sheet["label_scale"].as_u64().unwrap() as u32;
+    let header = ba_imaging::title_strip_height(Some("Camera markers"), scale);
+    assert_eq!(sheet["width"], 3 * 160 + 4 * 2);
+    assert_eq!(sheet["height"], header + 90 + 2 * 2);
+
+    // Each tile shows its own marker camera: sample below the label strip.
+    let img = image::open(&out).expect("open sheet").to_rgb8();
+    let expect = ["red", "blue", "red"];
+    for (i, want) in expect.iter().enumerate() {
+        let x = 2 + i as u32 * 162 + 80;
+        let y = header + 2 + 70;
+        let [r, g, b] = img.get_pixel(x, y).0;
+        let got = if r > 150 && b < 80 && g < 80 {
+            "red"
+        } else if b > 150 && r < 80 && g < 80 {
+            "blue"
+        } else {
+            "other"
+        };
+        assert_eq!(got, *want, "tile {i} pixel {:?}", [r, g, b]);
+    }
+
+    // Explicit labels override markers; camera switching is unchanged.
+    let explicit = handle_contact_sheet(
+        &mut ctx,
+        &json!({
+            "count": 3, "tile_width": 160, "tile_height": 90, "preview_mode": "workbench",
+            "labels": ["18mm wide", "35mm f/2.8 h=0.9m 30°", ""],
+            "labels_from_markers": true,
+            "out": out_dir.join("explicit.png").to_string_lossy()
+        }),
+    )
+    .expect("explicit labels failed");
+    assert_eq!(
+        explicit["labels"],
+        json!(["18mm wide", "35mm f/2.8 h=0.9m 30°", "F003"])
+    );
+
+    let mismatch = handle_contact_sheet(
+        &mut ctx,
+        &json!({"frames": [1, 2], "labels": ["only one"], "preview_mode": "workbench"}),
+    )
+    .unwrap_err();
+    assert_eq!(mismatch.code, ba_protocol::ErrorCode::ValidationError);
+    assert!(mismatch.fix_hint.unwrap().contains("exactly 2"));
+}

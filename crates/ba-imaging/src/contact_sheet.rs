@@ -45,11 +45,33 @@ impl ContactSheetTile {
         }
     }
 
-    fn text(&self) -> String {
-        self.label
-            .clone()
-            .unwrap_or_else(|| frame_label(self.frame))
+    fn text(&self) -> TileText {
+        match self.label.as_deref().filter(|l| !l.is_empty()) {
+            Some(label) => TileText::Custom(label.to_string()),
+            None => TileText::Frame(frame_label(self.frame)),
+        }
     }
+}
+
+/// An already-decoded tile: row-major, top-down RGB8 pixels plus an optional
+/// label. Used by callers that decode their own raster format (e.g. TGA).
+#[derive(Debug, Clone)]
+pub struct RgbTile {
+    pub width: u32,
+    pub height: u32,
+    /// width * height * 3 bytes.
+    pub rgb: Vec<u8>,
+    /// Frame number used for the default F001-style label.
+    pub frame: i64,
+    /// Optional explicit label; empty or None falls back to the frame label.
+    pub label: Option<String>,
+}
+
+/// Label text for one tile. Custom labels get a full-width dark strip so
+/// arbitrary text stays readable; frame labels keep the compact plate.
+enum TileText {
+    Frame(String),
+    Custom(String),
 }
 
 /// Result of compositing a contact sheet.
@@ -80,6 +102,8 @@ pub struct ContactSheetOptions {
     pub label_plate: [u8; 3],
     pub draw_labels: bool,
     pub max_pixels: u64,
+    /// Optional title drawn in a dark header strip across the top of the sheet.
+    pub title: Option<String>,
 }
 
 impl Default for ContactSheetOptions {
@@ -94,6 +118,7 @@ impl Default for ContactSheetOptions {
             label_plate: DEFAULT_LABEL_PLATE,
             draw_labels: true,
             max_pixels: DEFAULT_MAX_PIXELS,
+            title: None,
         }
     }
 }
@@ -116,6 +141,20 @@ pub fn frame_label(frame: i64) -> String {
         format!("F{frame:04}")
     } else {
         format!("F{frame:03}")
+    }
+}
+
+/// Automatic label scale for a cell: readable at the default 320x180 tile.
+pub fn auto_label_scale(cell_w: u32, cell_h: u32) -> u32 {
+    (cell_w / 80).min(cell_h / 45).max(1)
+}
+
+/// Height of the title header strip for a resolved label scale (0 without a
+/// title). The title is drawn at the label scale, shrunk only to fit the width.
+pub fn title_strip_height(title: Option<&str>, label_scale: u32) -> u32 {
+    match title {
+        Some(t) if !t.trim().is_empty() => 11 * label_scale.max(1),
+        _ => 0,
     }
 }
 
@@ -162,7 +201,55 @@ pub fn compose_contact_sheet_with(
         }
         frames.push(img);
     }
+    let names: Vec<String> = tiles.iter().map(|t| t.path.display().to_string()).collect();
+    let texts: Vec<TileText> = tiles.iter().map(ContactSheetTile::text).collect();
+    compose_frames(&frames, &names, &texts, options, out_path)
+}
 
+/// Composite already-decoded RGB8 tiles with full layout/styling control.
+pub fn compose_contact_sheet_rgb8(
+    tiles: Vec<RgbTile>,
+    options: &ContactSheetOptions,
+    out_path: &Path,
+) -> Result<ContactSheetInfo, String> {
+    if tiles.is_empty() {
+        return Err("contact sheet requires at least one tile".to_string());
+    }
+    let mut frames = Vec::with_capacity(tiles.len());
+    let mut names = Vec::with_capacity(tiles.len());
+    let mut texts = Vec::with_capacity(tiles.len());
+    for tile in tiles {
+        let name = format!("frame {}", tile.frame);
+        texts.push(
+            ContactSheetTile {
+                path: PathBuf::new(),
+                frame: tile.frame,
+                label: tile.label,
+            }
+            .text(),
+        );
+        if tile.width == 0 || tile.height == 0 {
+            return Err(format!("tile {name} has an empty size"));
+        }
+        let img = RgbImage::from_raw(tile.width, tile.height, tile.rgb).ok_or_else(|| {
+            format!(
+                "tile {name} pixel buffer does not match {}x{} RGB8",
+                tile.width, tile.height
+            )
+        })?;
+        frames.push(img);
+        names.push(name);
+    }
+    compose_frames(&frames, &names, &texts, options, out_path)
+}
+
+fn compose_frames(
+    frames: &[RgbImage],
+    names: &[String],
+    texts: &[TileText],
+    options: &ContactSheetOptions,
+    out_path: &Path,
+) -> Result<ContactSheetInfo, String> {
     let cell_w = options
         .cell
         .map(|c| c.0)
@@ -174,11 +261,11 @@ pub fn compose_contact_sheet_with(
     if cell_w == 0 || cell_h == 0 {
         return Err("contact sheet cell size must be greater than 0".to_string());
     }
-    for (tile, frame) in tiles.iter().zip(&frames) {
+    for (name, frame) in names.iter().zip(frames) {
         if frame.width() > cell_w || frame.height() > cell_h {
             return Err(format!(
                 "tile {} is {}x{} but the contact sheet cell is {}x{}",
-                tile.path.display(),
+                name,
                 frame.width(),
                 frame.height(),
                 cell_w,
@@ -188,15 +275,23 @@ pub fn compose_contact_sheet_with(
     }
 
     let cols = if options.cols == 0 {
-        auto_cols(tiles.len())
+        auto_cols(frames.len())
     } else {
-        options.cols.min(tiles.len()).max(1)
+        options.cols.min(frames.len()).max(1)
     };
-    let rows = tiles.len().div_ceil(cols);
+    let rows = frames.len().div_ceil(cols);
+
+    let label_scale = if options.label_scale == 0 {
+        auto_label_scale(cell_w, cell_h)
+    } else {
+        options.label_scale
+    };
+    let title = options.title.as_deref().map(str::trim).unwrap_or("");
+    let header = title_strip_height(Some(title), label_scale) as u64;
 
     let border = options.border as u64;
     let width = cols as u64 * cell_w as u64 + (cols as u64 + 1) * border;
-    let height = rows as u64 * cell_h as u64 + (rows as u64 + 1) * border;
+    let height = header + rows as u64 * cell_h as u64 + (rows as u64 + 1) * border;
     if width == 0 || height == 0 {
         return Err("contact sheet has an empty size".to_string());
     }
@@ -210,18 +305,23 @@ pub fn compose_contact_sheet_with(
     let (width, height) = (width as u32, height as u32);
 
     let mut canvas = RgbImage::from_pixel(width, height, Rgb(options.background));
+    let header = header as u32;
+    if header > 0 {
+        draw_title(
+            &mut canvas,
+            header,
+            title,
+            label_scale,
+            options.label_color,
+            options.label_plate,
+        );
+    }
 
-    let label_scale = if options.label_scale == 0 {
-        (cell_w / 80).min(cell_h / 45).max(1)
-    } else {
-        options.label_scale
-    };
-
-    for (index, (tile, frame)) in tiles.iter().zip(&frames).enumerate() {
+    for (index, (text, frame)) in texts.iter().zip(frames).enumerate() {
         let row = index / cols;
         let col = index % cols;
         let cell_x = border as u32 + col as u32 * (cell_w + border as u32);
-        let cell_y = border as u32 + row as u32 * (cell_h + border as u32);
+        let cell_y = header + border as u32 + row as u32 * (cell_h + border as u32);
 
         // Centre tiles inside their cells; uniform tiles land exactly.
         let px = cell_x + (cell_w - frame.width()) / 2;
@@ -232,7 +332,7 @@ pub fn compose_contact_sheet_with(
             draw_label(
                 &mut canvas,
                 (cell_x, cell_y, cell_w, cell_h),
-                &tile.text(),
+                text,
                 label_scale,
                 options.label_color,
                 options.label_plate,
@@ -258,7 +358,7 @@ pub fn compose_contact_sheet_with(
         height,
         cols: cols as u32,
         rows: rows as u32,
-        tiles: tiles.len(),
+        tiles: frames.len(),
         bytes: png.len() as u64,
     })
 }
@@ -290,47 +390,45 @@ fn fill_rect(
     }
 }
 
-/// Stamp a label at the top-left of a cell with a dark plate behind it.
-fn draw_label(
-    canvas: &mut RgbImage,
-    cell: (u32, u32, u32, u32),
-    text: &str,
-    scale: u32,
-    color: [u8; 3],
-    plate: [u8; 3],
-) {
-    if text.is_empty() || scale == 0 {
-        return;
+/// Width in pixels of n glyphs at a scale (no trailing gap).
+fn text_width(chars: usize, scale: i64) -> i64 {
+    (chars as i64 * 6 * scale - scale).max(0)
+}
+
+/// Fit text into max_w pixels: shrink the scale down to half the requested
+/// one, then clip with a ".." suffix. Returns the visible text and its scale.
+fn fit_text(text: &str, max_w: i64, scale: u32) -> (String, u32) {
+    let chars: Vec<char> = text.chars().collect();
+    let min_scale = (scale / 2).max(1);
+    let mut s = scale.max(1);
+    while s > min_scale && text_width(chars.len(), s as i64) > max_w {
+        s -= 1;
     }
-    let (cell_x, cell_y, cell_w, cell_h) = cell;
-    let clip = (
-        cell_x as i64,
-        cell_y as i64,
-        cell_x as i64 + cell_w as i64,
-        cell_y as i64 + cell_h as i64,
-    );
-    let scale = scale as i64;
-    let pad = (2 * scale).max(2);
-    let glyph_h = 7 * scale;
+    if text_width(chars.len(), s as i64) <= max_w {
+        return (text.to_string(), s);
+    }
+    let fit = ((max_w + s as i64) / (6 * s as i64)).max(0) as usize;
+    let clipped: String = if fit >= 3 {
+        chars[..fit - 2].iter().chain(['.', '.'].iter()).collect()
+    } else {
+        chars[..fit.min(chars.len())].iter().collect()
+    };
+    (clipped, s)
+}
+
+/// Stamp glyphs with their top-left corner at (left, top), clipped to clip.
+fn draw_glyphs(
+    canvas: &mut RgbImage,
+    text: &str,
+    (left, top): (i64, i64),
+    scale: i64,
+    clip: (i64, i64, i64, i64),
+    color: [u8; 3],
+) {
     let advance = 6 * scale;
-    let text_w = (text.chars().count() as i64 * advance - scale).max(0);
-
-    let left = cell_x as i64 + pad;
-    let top = cell_y as i64 + pad;
-    fill_rect(
-        canvas,
-        (
-            left - scale,
-            top - scale,
-            left + text_w + scale,
-            top + glyph_h + scale,
-        ),
-        clip,
-        plate,
-    );
-
     for (ci, ch) in text.chars().enumerate() {
-        let Some(glyph) = font::glyph(ch) else {
+        // Unknown characters render as '?' so a label never silently loses a slot.
+        let Some(glyph) = font::glyph(ch).or_else(|| font::glyph('?')) else {
             continue;
         };
         let gx = left + ci as i64 * advance;
@@ -344,5 +442,97 @@ fn draw_label(
                 fill_rect(canvas, (px, py, px + scale, py + scale), clip, color);
             }
         }
+    }
+}
+
+/// Draw the sheet title centred in a dark header strip of height header.
+fn draw_title(
+    canvas: &mut RgbImage,
+    header: u32,
+    title: &str,
+    scale: u32,
+    color: [u8; 3],
+    plate: [u8; 3],
+) {
+    let width = canvas.width() as i64;
+    let clip = (0, 0, width, header as i64);
+    fill_rect(canvas, clip, clip, plate);
+    let pad = 2 * scale.max(1) as i64;
+    let (text, s) = fit_text(title, width - 2 * pad, scale);
+    let s = s as i64;
+    let text_w = text_width(text.chars().count(), s);
+    let left = ((width - text_w) / 2).max(pad);
+    let top = (header as i64 - 7 * s) / 2;
+    draw_glyphs(canvas, &text, (left, top), s, clip, color);
+}
+
+/// Stamp a label at the top-left of a cell with a dark plate behind it.
+/// Custom labels get a solid strip across the whole cell width and are shrunk
+/// or clipped to fit; frame labels keep the compact plate.
+fn draw_label(
+    canvas: &mut RgbImage,
+    cell: (u32, u32, u32, u32),
+    text: &TileText,
+    scale: u32,
+    color: [u8; 3],
+    plate: [u8; 3],
+) {
+    let (raw, strip) = match text {
+        TileText::Frame(t) => (t.as_str(), false),
+        TileText::Custom(t) => (t.as_str(), true),
+    };
+    if raw.is_empty() || scale == 0 {
+        return;
+    }
+    let (cell_x, cell_y, cell_w, cell_h) = cell;
+    let clip = (
+        cell_x as i64,
+        cell_y as i64,
+        cell_x as i64 + cell_w as i64,
+        cell_y as i64 + cell_h as i64,
+    );
+    let (text, scale) = if strip {
+        let pad = (2 * scale as i64).max(2);
+        fit_text(raw, cell_w as i64 - 2 * pad, scale)
+    } else {
+        (raw.to_string(), scale)
+    };
+    let scale = scale as i64;
+    let pad = (2 * scale).max(2);
+    let glyph_h = 7 * scale;
+    let text_w = text_width(text.chars().count(), scale);
+
+    let left = cell_x as i64 + pad;
+    let top = cell_y as i64 + pad;
+    let plate_rect = if strip {
+        (clip.0, clip.1, clip.2, top + glyph_h + pad)
+    } else {
+        (
+            left - scale,
+            top - scale,
+            left + text_w + scale,
+            top + glyph_h + scale,
+        )
+    };
+    fill_rect(canvas, plate_rect, clip, plate);
+    draw_glyphs(canvas, &text, (left, top), scale, clip, color);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::fit_text;
+
+    #[test]
+    fn fit_text_shrinks_then_clips() {
+        // Fits at the requested scale.
+        assert_eq!(fit_text("18mm", 200, 4), ("18mm".to_string(), 4));
+        // 21 chars at 480 px (pad 2*6): shrink from 6 to 3.
+        let (t, s) = fit_text("35mm f/2.8 h=0.9m 30°", 480 - 24, 6);
+        assert_eq!((t.as_str(), s), ("35mm f/2.8 h=0.9m 30°", 3));
+        // Too long even at half scale: clipped with "..".
+        let (t, s) = fit_text("a very long label that cannot fit", 60, 2);
+        assert_eq!(s, 1);
+        assert!(t.ends_with(".."), "{t}");
+        assert!(super::text_width(t.chars().count(), 1) <= 60);
     }
 }
