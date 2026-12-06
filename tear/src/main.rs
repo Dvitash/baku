@@ -15,12 +15,14 @@ mod authoring;
 mod frontdoors;
 mod harness;
 mod model;
+mod snapshots;
 
 fn tests() -> Vec<Box<dyn tear_host::ErasedTest>> {
     let mut tests: Vec<Box<dyn tear_host::ErasedTest>> = Vec::new();
     // Each test module adds itself here: tests.extend(<module>::tests());
     tests.extend(authoring::tests());
     tests.extend(frontdoors::tests());
+    tests.extend(snapshots::tests());
     tests
 }
 
