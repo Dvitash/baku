@@ -281,24 +281,40 @@ fn tools_list_is_generated_from_registry() {
     }
 }
 
-/// Compact JSON of the whole tools/list result. o200k_base counts about one token
-/// per 4.1 bytes of it, so 84 000 bytes is about 20k tokens.
+/// Per-tool regression guard on the compact JSON of tools/list (o200k_base counts
+/// about one token per 4.1 bytes of it). The total grows with every new command, so
+/// it is only printed; each tool and the average tool size are capped.
 #[test]
-fn tools_list_stays_within_its_token_budget() {
-    const MAX_TOTAL_BYTES: usize = 84_000;
+fn tools_list_tools_stay_compact() {
+    // About 1,500 tokens.
     const MAX_TOOL_BYTES: usize = 6_000;
+    // About 908 bytes per tool when the cap was set.
+    const MAX_AVERAGE_TOOL_BYTES: usize = 1_000;
     let tools = ba_mcp::tool_definitions();
     let total = serde_json::to_string(&json!({"tools": tools}))
         .unwrap()
         .len();
-    assert!(
-        total <= MAX_TOTAL_BYTES,
-        "tools/list is {total} bytes (budget {MAX_TOTAL_BYTES}): keep long text in the spec's description, which ba_describe serves"
+    let sizes: Vec<(usize, &str)> = tools
+        .iter()
+        .map(|tool| (tool.to_string().len(), tool["name"].as_str().unwrap()))
+        .collect();
+    let (largest, largest_name) = sizes.iter().copied().max().unwrap();
+    let average = sizes.iter().map(|(bytes, _)| bytes).sum::<usize>() / sizes.len();
+    println!(
+        "tools/list: {total} bytes, {} tools, average {average} bytes/tool, largest {largest_name} {largest} bytes",
+        sizes.len()
     );
-    for tool in &tools {
-        let bytes = tool.to_string().len();
-        assert!(bytes <= MAX_TOOL_BYTES, "{}: {bytes} bytes", tool["name"]);
+    let fix = "keep long text in the spec's description, which ba_describe serves";
+    for (bytes, name) in &sizes {
+        assert!(
+            *bytes <= MAX_TOOL_BYTES,
+            "{name}: {bytes} bytes (cap {MAX_TOOL_BYTES}): {fix}"
+        );
     }
+    assert!(
+        average <= MAX_AVERAGE_TOOL_BYTES,
+        "average tool is {average} bytes (cap {MAX_AVERAGE_TOOL_BYTES}): {fix}"
+    );
 }
 
 /// The spec's root properties, with root anyOf/oneOf branch properties folded in.
