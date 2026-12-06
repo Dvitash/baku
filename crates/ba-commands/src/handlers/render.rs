@@ -1194,6 +1194,7 @@ enum TilePlanMode {
     PerFrame,
 }
 
+#[allow(dead_code)]
 #[derive(Debug, Clone)]
 struct TilePlan {
     mode: TilePlanMode,
@@ -2104,45 +2105,24 @@ pub fn handle_contact_sheet(
     let mut per_frame_times: Vec<f64> = Vec::new();
     let mut rendered_count = 0usize;
 
+    let _ = &plan;
     let render_result: Result<(), CommandError> = (|| {
-        match plan.mode {
-            TilePlanMode::Anim => {
-                let res = render_anim_raw(
-                    engine.as_deref(),
-                    plan.start,
-                    plan.end,
-                    plan.step,
-                    tile_width as i32,
-                    tile_height as i32,
-                    100,
-                    samples,
-                    simplify,
-                    -1,
-                    &pattern,
-                )?;
-                anim_total_ms = res.total_ms;
-                anim_frames = res.frames_rendered;
-                rendered_count = res.frames_rendered.max(0) as usize;
-            }
-            TilePlanMode::PerFrame => {
-                let res = render_frames_raw(
-                    engine.as_deref(),
-                    &frames,
-                    tile_width as i32,
-                    tile_height as i32,
-                    100,
-                    samples,
-                    simplify,
-                    -1,
-                    &pattern,
-                )?;
-                anim_total_ms = res.total_ms;
-                anim_frames = res.frames_rendered;
-                rendered_count = res.frames_rendered.max(0) as usize;
-                if anim_frames > 0 {
-                    per_frame_times.push(res.total_ms / anim_frames as f64);
-                }
-            }
+        let res = render_frames_raw(
+            engine.as_deref(),
+            &frames,
+            tile_width as i32,
+            tile_height as i32,
+            100,
+            samples,
+            simplify,
+            -1,
+            &pattern,
+        )?;
+        anim_total_ms = res.total_ms;
+        anim_frames = res.frames_rendered;
+        rendered_count = res.frames_rendered.max(0) as usize;
+        if anim_frames > 0 {
+            per_frame_times.push(res.total_ms / anim_frames as f64);
         }
         Ok(())
     })();

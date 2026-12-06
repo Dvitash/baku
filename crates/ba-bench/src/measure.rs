@@ -321,65 +321,72 @@ pub fn measure_clay(
 }
 
 pub fn measure_cycles(eng: &BlenderEngine, out_dir: &Path, report: &mut Report) {
-    for device in ["OPTIX", "CUDA"] {
+    for (device, first_name, warm_name) in [
+        ("OPTIX", "optix_first", "optix_warm"),
+        ("CUDA", "cuda_first", "cuda_warm"),
+    ] {
         let device_json = match eng.cycles_set_device(device) {
             Ok(v) => v,
             Err(e) => {
                 report.add(Metric::skipped(
                     "cycles",
-                    if device == "OPTIX" {
-                        "optix_render"
-                    } else {
-                        "cuda_render"
-                    },
+                    first_name,
                     format!("{device} device setup failed: {e}"),
                 ));
                 continue;
             }
         };
         let path = out_dir.join(format!("cycles_{}.png", device.to_ascii_lowercase()));
-        match eng.render_frame(
-            path.to_str().unwrap_or("cycles.png"),
-            Some(CYCLES),
-            Some(1),
-            PREVIEW_W,
-            PREVIEW_H,
-            8,
-            0,
-        ) {
-            Ok(result) => {
+        let mut times = Vec::with_capacity(2);
+        let mut last_bytes = 0u64;
+        let mut err_msg = None;
+        for _ in 0..2 {
+            match eng.render_frame(
+                path.to_str().unwrap_or("cycles.png"),
+                Some(CYCLES),
+                Some(1),
+                PREVIEW_W,
+                PREVIEW_H,
+                8,
+                0,
+            ) {
+                Ok(result) => {
+                    times.push(result.render_ms);
+                    last_bytes = result.bytes;
+                }
+                Err(e) => {
+                    err_msg = Some(e.to_string());
+                    break;
+                }
+            }
+        }
+        match (err_msg, times.as_slice()) {
+            (None, [first, warm, ..]) => {
                 let stats = compute_image_stats(&path)
                     .map(|s| format!("mean_luma={:.3} is_blank={}", s.mean_luma, s.is_blank))
                     .unwrap_or_else(|e| format!("stats unavailable: {e}"));
+                let dev_note = summarize_device(&device_json);
                 report.add(
-                    Metric::ms(
-                        "cycles",
-                        if device == "OPTIX" {
-                            "optix_render"
-                        } else {
-                            "cuda_render"
-                        },
-                        round3(result.render_ms),
-                    )
-                    .with_note(format!(
-                        "{}; device={}",
-                        stats,
-                        summarize_device(&device_json)
-                    )),
+                    Metric::ms("cycles", first_name, round3(*first))
+                        .with_note(format!("first 320x180 8spp; device={dev_note}")),
                 );
-                if result.bytes == 0 {
+                report.add(
+                    Metric::ms("cycles", warm_name, round3(*warm))
+                        .at_most(3000.0)
+                        .with_note(format!(
+                            "warm persistent 320x180 8spp; {stats}; device={dev_note}"
+                        )),
+                );
+                if last_bytes == 0 {
                     report.note(format!("cycles {device}: render produced no PNG bytes"));
                 }
             }
-            Err(e) => report.add(Metric::skipped(
+            (Some(e), _) => report.add(Metric::skipped(
                 "cycles",
-                if device == "OPTIX" {
-                    "optix_render"
-                } else {
-                    "cuda_render"
-                },
+                first_name,
                 format!("{device} render failed: {e}"),
             )),
+            _ => report.add(Metric::skipped("cycles", first_name, "no render result")),
         }
     }
 }
@@ -828,10 +835,21 @@ fn measure_previews(
         }
         match (failed, runs.as_slice()) {
             (None, [first, warm, ..]) => {
+                let cold_metric = match metric {
+                    "preview_eevee_fast" => Some("preview_eevee_fast_cold"),
+                    "preview_eevee_full" => Some("preview_eevee_full_cold"),
+                    _ => None,
+                };
+                if let Some(cm) = cold_metric {
+                    report.add(
+                        Metric::ms(scene_name, cm, round3(*first))
+                            .with_note(format!("cold first render; {note}")),
+                    );
+                }
                 report.add(
                     Metric::ms(scene_name, metric, round3(*warm))
                         .at_most(target)
-                        .with_note(format!("first={first:.1} ms; {note}")),
+                        .with_note(format!("warm repeat (first={first:.1} ms); {note}")),
                 );
             }
             (None, [only]) => {
@@ -947,13 +965,12 @@ fn measure_contact_sheets(
             continue;
         }
         let pattern = dir.join("f_####");
+        let frames = [1, 3, 5, 7, 9, 11];
         match unsafe {
-            eng.render_anim(
+            eng.render_frames(
                 pattern.to_str().unwrap_or("f_####"),
                 Some(engine),
-                1,
-                11,
-                2,
+                &frames,
                 PREVIEW_W,
                 PREVIEW_H,
                 PREVIEW_SAMPLES,

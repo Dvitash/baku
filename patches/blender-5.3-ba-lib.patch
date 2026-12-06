@@ -10,6 +10,609 @@ index 99491051..a766dfa6 100644
  option(WITH_PYTHON_MODULE "\
  Enable building as a Python module which runs without a user interface, \
  like running regular Blender in background mode. \
+diff --git a/intern/cycles/blender/CCL_api.h b/intern/cycles/blender/CCL_api.h
+index 8f7b3c44..47759fc8 100644
+--- a/intern/cycles/blender/CCL_api.h
++++ b/intern/cycles/blender/CCL_api.h
+@@ -5,6 +5,7 @@
+ #pragma once
+ 
+ #include <string>
++#include <vector>
+ 
+ namespace blender {
+ 
+@@ -16,6 +17,10 @@ void *CCL_python_module_init();
+ void CCL_log_init();
+ void CCL_implicit_sharing_init();
+ 
++/* Direct C++ Cycles device selection (pure C++, no Python needed). */
++bool CCL_set_device_override(const char *device_type);
++std::vector<std::string> CCL_available_device_names(const char *device_type);
++
+ /* Texture cache generation. */
+ 
+ bool CCL_resolve_texture_cache(const Image *image,
+diff --git a/intern/cycles/blender/python.cpp b/intern/cycles/blender/python.cpp
+index 5f9f3a04..b65b6a6e 100644
+--- a/intern/cycles/blender/python.cpp
++++ b/intern/cycles/blender/python.cpp
+@@ -955,6 +955,75 @@ static struct PyModuleDef module = {
+ 
+ CCL_NAMESPACE_END
+ 
++bool blender::CCL_set_device_override(const char *device_type)
++{
++  using namespace ccl;
++  if (!device_type || !device_type[0]) {
++    BlenderSession::device_override = DEVICE_MASK_ALL;
++    return true;
++  }
++  std::string ov(device_type);
++  bool include_cpu = false;
++  const std::string cpu_suffix = "+CPU";
++  if (ov.size() > cpu_suffix.size() &&
++      ov.compare(ov.size() - cpu_suffix.size(), cpu_suffix.size(), cpu_suffix) == 0)
++  {
++    include_cpu = true;
++    ov = ov.substr(0, ov.size() - cpu_suffix.size());
++  }
++  if (ov == "CPU") {
++    BlenderSession::device_override = DEVICE_MASK_CPU;
++  }
++  else if (ov == "CUDA") {
++    BlenderSession::device_override = DEVICE_MASK_CUDA;
++  }
++  else if (ov == "OPTIX") {
++    BlenderSession::device_override = DEVICE_MASK_OPTIX;
++  }
++  else if (ov == "HIP") {
++    BlenderSession::device_override = DEVICE_MASK_HIP;
++  }
++  else if (ov == "METAL") {
++    BlenderSession::device_override = DEVICE_MASK_METAL;
++  }
++  else if (ov == "ONEAPI") {
++    BlenderSession::device_override = DEVICE_MASK_ONEAPI;
++  }
++  else if (ov == "NONE" || ov == "ALL") {
++    BlenderSession::device_override = DEVICE_MASK_ALL;
++  }
++  else {
++    return false;
++  }
++  if (include_cpu) {
++    BlenderSession::device_override = (DeviceTypeMask)(BlenderSession::device_override |
++                                                       DEVICE_MASK_CPU);
++  }
++  return true;
++}
++
++std::vector<std::string> blender::CCL_available_device_names(const char *device_type)
++{
++  using namespace ccl;
++  std::vector<std::string> out;
++  uint mask = DEVICE_MASK_CPU;
++  std::string dt = device_type ? device_type : "CPU";
++  if (dt == "CUDA") mask = DEVICE_MASK_CUDA;
++  else if (dt == "OPTIX") mask = DEVICE_MASK_OPTIX;
++  else if (dt == "HIP") mask = DEVICE_MASK_HIP;
++  else if (dt == "METAL") mask = DEVICE_MASK_METAL;
++  else if (dt == "ONEAPI") mask = DEVICE_MASK_ONEAPI;
++  else if (dt == "CPU") mask = DEVICE_MASK_CPU;
++  else mask = DEVICE_MASK_ALL;
++  const ccl::vector<ccl::DeviceInfo> devs = ccl::Device::available_devices(mask);
++  for (const DeviceInfo &d : devs) {
++    if (d.meets_driver_requirement) {
++      out.push_back(d.description);
++    }
++  }
++  return out;
++}
++
+ void *blender::CCL_python_module_init()
+ {
+   PyObject *mod = PyModule_Create(&ccl::module);
+diff --git a/source/blender/draw/engines/eevee/eevee_instance.cc b/source/blender/draw/engines/eevee/eevee_instance.cc
+index bb009b7e..2d2b7993 100644
+--- a/source/blender/draw/engines/eevee/eevee_instance.cc
++++ b/source/blender/draw/engines/eevee/eevee_instance.cc
+@@ -12,6 +12,7 @@
+ 
+ #include "BKE_camera.h"
+ #include "BKE_global.hh"
++#include "BKE_material.hh"
+ #include "BKE_object.hh"
+ #include "BKE_scene.hh"
+ 
+@@ -511,6 +512,29 @@ void Instance::end_sync()
+ 
+ void Instance::render_sync()
+ {
++  {
++    VectorSet<blender::Material *> dirty_mats;
++    DEGObjectIterSettings deg_iter_settings = {nullptr};
++    deg_iter_settings.depsgraph = depsgraph;
++    deg_iter_settings.flags = DEG_ITER_OBJECT_FLAG_LINKED_DIRECTLY |
++                              DEG_ITER_OBJECT_FLAG_LINKED_VIA_SET;
++    DEG_OBJECT_ITER_BEGIN (&deg_iter_settings, ob) {
++      if (ob->type == OB_MESH) {
++        const int mlen = BKE_object_material_used_with_fallback_eval(*ob);
++        for (int s = 0; s < mlen; ++s) {
++          blender::Material *ma = BKE_object_material_get_eval(ob, s + 1);
++          if (ma && ma->nodetree && ma->gpumaterial.is_empty()) {
++            dirty_mats.add(ma);
++          }
++        }
++      }
++    }
++    DEG_OBJECT_ITER_END;
++    if (dirty_mats.size() >= 4) {
++      GPU_materials_prepare_parallel(dirty_mats.as_span(), GPU_MAT_EEVEE);
++    }
++  }
++
+   manager->begin_sync();
+ 
+   begin_sync();
+@@ -520,6 +544,8 @@ void Instance::render_sync()
+         this->object_sync(ob_ref, *this->manager);
+       });
+ 
++  GPU_materials_clear_prepared();
++
+   velocity.geometry_steps_fill();
+ 
+   end_sync();
+diff --git a/source/blender/draw/engines/eevee/eevee_material.cc b/source/blender/draw/engines/eevee/eevee_material.cc
+index 6454b670..004b7f59 100644
+--- a/source/blender/draw/engines/eevee/eevee_material.cc
++++ b/source/blender/draw/engines/eevee/eevee_material.cc
+@@ -294,11 +294,30 @@ Material &MaterialModule::material_sync(const ObjectHandle &ob_handle,
+       mat.has_surface = GPU_material_has_surface_output(mat.shading.gpumat);
+     }
+     else {
++      /* Build shading pass first so we already know its exact material flags
++       * (displacement, transparency, raycast) and can reuse default_surface for
++       * prepass and shadow passes without inlining & walking the node tree 3x. */
++      mat.shading = material_pass_get(ob, blender_mat, surface_pipe, geometry_type);
++      const bool shading_ready = (mat.shading.gpumat != nullptr) &&
++                                 (GPU_material_status(mat.shading.gpumat) == GPU_MAT_SUCCESS) &&
++                                 (blender_mat != default_surface);
++      const bool has_vdisp = shading_ready &&
++                             GPU_material_has_displacement_output(mat.shading.gpumat) &&
++                             (blender_mat->displacement_method != MA_DISPLACEMENT_BUMP);
++      const bool has_transp = shading_ready &&
++                              (GPU_material_flag_get(mat.shading.gpumat, GPU_MATFLAG_TRANSPARENT) ||
++                               geometry_type == MAT_GEOM_GSPLAT);
++      const bool has_refract = (blender_mat->blend_flag & MA_BL_SS_REFRACTION) != 0;
++      const bool has_raycast = shading_ready &&
++                               GPU_material_flag_get(mat.shading.gpumat, GPU_MATFLAG_RAYCAST);
++      const bool use_default_prepass = shading_ready && !has_vdisp && !has_transp &&
++                                       !has_refract && !has_raycast;
++
+       if (!hide_on_camera) {
+-        mat.prepass = material_pass_get(ob, blender_mat, prepass_pipe, geometry_type);
++        blender::Material *prepass_mat = use_default_prepass ? default_surface : blender_mat;
++        mat.prepass = material_pass_get(ob, prepass_mat, prepass_pipe, geometry_type);
+       }
+ 
+-      mat.shading = material_pass_get(ob, blender_mat, surface_pipe, geometry_type);
+       if (hide_on_camera) {
+         /* Only null the sub_pass.
+          * `mat.shading.gpumat` is always needed for using the GPU_material API. */
+@@ -307,15 +326,17 @@ Material &MaterialModule::material_sync(const ObjectHandle &ob_handle,
+ 
+       if (inst_.needs_lightprobe_sphere_passes() && !(ob->visibility_flag & OB_HIDE_PROBE_CUBEMAP))
+       {
++        blender::Material *prepass_mat = use_default_prepass ? default_surface : blender_mat;
+         mat.lightprobe_sphere_prepass = material_pass_get(
+-            ob, blender_mat, MAT_PIPE_PREPASS_DEFERRED, geometry_type, MAT_PROBE_REFLECTION);
++            ob, prepass_mat, MAT_PIPE_PREPASS_DEFERRED, geometry_type, MAT_PROBE_REFLECTION);
+         mat.lightprobe_sphere_shading = material_pass_get(
+             ob, blender_mat, MAT_PIPE_DEFERRED, geometry_type, MAT_PROBE_REFLECTION);
+       }
+ 
+       if (inst_.needs_planar_probe_passes() && !(ob->visibility_flag & OB_HIDE_PROBE_PLANAR)) {
++        blender::Material *prepass_mat = use_default_prepass ? default_surface : blender_mat;
+         mat.planar_probe_prepass = material_pass_get(
+-            ob, blender_mat, MAT_PIPE_PREPASS_PLANAR, geometry_type, MAT_PROBE_PLANAR);
++            ob, prepass_mat, MAT_PIPE_PREPASS_PLANAR, geometry_type, MAT_PROBE_PLANAR);
+         mat.planar_probe_shading = material_pass_get(
+             ob, blender_mat, MAT_PIPE_DEFERRED, geometry_type, MAT_PROBE_PLANAR);
+       }
+@@ -331,7 +352,20 @@ Material &MaterialModule::material_sync(const ObjectHandle &ob_handle,
+     }
+ 
+     if (!(ob->visibility_flag & OB_HIDE_SHADOW)) {
+-      mat.shadow = material_pass_get(ob, blender_mat, MAT_PIPE_SHADOW, geometry_type);
++      const bool shading_ready = (mat.shading.gpumat != nullptr) &&
++                                 (GPU_material_status(mat.shading.gpumat) == GPU_MAT_SUCCESS) &&
++                                 (blender_mat != default_surface);
++      const bool has_vdisp = shading_ready &&
++                             GPU_material_has_displacement_output(mat.shading.gpumat) &&
++                             (blender_mat->displacement_method != MA_DISPLACEMENT_BUMP);
++      const bool has_sh_transp =
++          shading_ready &&
++          (blender_mat->blend_flag & MA_BL_TRANSPARENT_SHADOW) != 0 &&
++          (GPU_material_flag_get(mat.shading.gpumat, GPU_MATFLAG_TRANSPARENT) ||
++           geometry_type == MAT_GEOM_GSPLAT);
++      blender::Material *shadow_mat =
++          (shading_ready && !has_vdisp && !has_sh_transp) ? default_surface : blender_mat;
++      mat.shadow = material_pass_get(ob, shadow_mat, MAT_PIPE_SHADOW, geometry_type);
+     }
+ 
+     mat.is_alpha_blend_transparent = use_forward_pipeline &&
+diff --git a/source/blender/gpu/GPU_material.hh b/source/blender/gpu/GPU_material.hh
+index 45088ee4..e4af42ac 100644
+--- a/source/blender/gpu/GPU_material.hh
++++ b/source/blender/gpu/GPU_material.hh
+@@ -169,6 +169,8 @@ void GPU_material_free_single(GPUMaterial *material);
+ void GPU_material_free(ListBaseT<LinkData> *gpumaterial);
+ 
+ void GPU_materials_free(Main *bmain);
++void GPU_materials_prepare_parallel(Span<Material *> materials, eGPUMaterialEngine engine);
++void GPU_materials_clear_prepared();
+ 
+ GPUPass *GPU_material_get_pass(GPUMaterial *material);
+ /** Return the most optimal shader configuration for the given material. */
+diff --git a/source/blender/gpu/intern/gpu_material.cc b/source/blender/gpu/intern/gpu_material.cc
+index 24488c3a..73563576 100644
+--- a/source/blender/gpu/intern/gpu_material.cc
++++ b/source/blender/gpu/intern/gpu_material.cc
+@@ -18,6 +18,8 @@
+ #include "DNA_world_types.h"
+ 
+ #include "BLI_listbase.hh"
++#include "BLI_map.hh"
++#include "BLI_task.hh"
+ #include "BLI_math_vector_c.hh"
+ #include "BLI_string.hh"
+ #include "BLI_time.hh"
+@@ -129,6 +131,77 @@ struct GPUMaterial {
+   }
+ };
+ 
++struct PrebuiltGPUMaterial {
++  GPUMaterial *mat = nullptr;
++  bNodeTree *localtree = nullptr;
++  Vector<GPUMaterialFromNodeTreeResult::Error> errors;
++};
++
++static Map<const Material *, PrebuiltGPUMaterial> &prebuilt_material_cache()
++{
++  static Map<const Material *, PrebuiltGPUMaterial> cache;
++  return cache;
++}
++
++void GPU_materials_clear_prepared()
++{
++  auto &cache = prebuilt_material_cache();
++  for (auto item : cache.items()) {
++    if (item.value.mat) {
++      MEM_delete(item.value.mat);
++    }
++    if (item.value.localtree) {
++      BKE_id_free(nullptr, &item.value.localtree->id);
++    }
++  }
++  cache.clear();
++}
++
++void GPU_materials_prepare_parallel(Span<Material *> materials, eGPUMaterialEngine engine)
++{
++  GPU_materials_clear_prepared();
++  Vector<Material *> dirty;
++  for (Material *ma : materials) {
++    if (ma && ma->nodetree && ma->gpumaterial.is_empty()) {
++      dirty.append(ma);
++    }
++  }
++  if (dirty.size() < 4) {
++    return;
++  }
++  Vector<PrebuiltGPUMaterial> results(dirty.size());
++  threading::parallel_for(dirty.index_range(), 1, [&](const IndexRange range) {
++    for (const int64_t i : range) {
++      Material *ma = dirty[i];
++      bNodeTree *ntree = ma->nodetree;
++      GPUMaterial *mat = MEM_new<GPUMaterial>("GPUMaterial_parallel", engine);
++      mat->source_material = ma;
++      mat->name = ma->id.name;
++      bNodeTree *localtree = bke::node_tree_add_tree(
++          nullptr, (StringRef(ntree->id.name) + " Inlined").c_str(), ntree->idname);
++      localtree->flag |= NTREE_IS_GPU_SHADER_INTERNAL;
++      nodes::InlineShaderNodeTreeParams inline_params;
++      inline_params.allow_preserving_repeat_zones = true;
++      inline_params.target_engine_ = engine == GPU_MAT_EEVEE ? SHD_OUTPUT_EEVEE : SHD_OUTPUT_ALL;
++      nodes::inline_shader_node_tree(*ntree, *localtree, inline_params);
++      PrebuiltGPUMaterial entry;
++      entry.mat = mat;
++      entry.localtree = localtree;
++      for (nodes::InlineShaderNodeTreeParams::ErrorMessage &error : inline_params.r_error_messages) {
++        entry.errors.append({error.node,
++                             std::move(error.message),
++                             GPUMaterialFromNodeTreeResult::WarningType(error.type)});
++      }
++      ntreeGPUMaterialNodes(localtree, mat);
++      results[i] = std::move(entry);
++    }
++  });
++  auto &cache = prebuilt_material_cache();
++  for (const int64_t i : dirty.index_range()) {
++    cache.add_overwrite(dirty[i], std::move(results[i]));
++  }
++}
++
+ /* Public API */
+ 
+ GPUMaterialFromNodeTreeResult GPU_material_from_nodetree(
+@@ -155,30 +228,52 @@ GPUMaterialFromNodeTreeResult GPU_material_from_nodetree(
+   }
+ 
+   GPUMaterialFromNodeTreeResult result;
++  GPUMaterial *mat = nullptr;
++  bNodeTree *localtree = nullptr;
++
++  if (ma != nullptr) {
++    auto &cache = prebuilt_material_cache();
++    if (std::optional<PrebuiltGPUMaterial> pre = cache.pop_try(ma)) {
++      if (pre->mat && pre->mat->engine == engine && ma->nodetree == ntree) {
++        mat = pre->mat;
++        mat->uuid = shader_uuid;
++        mat->name = name;
++        localtree = pre->localtree;
++        result.material = mat;
++        result.errors = std::move(pre->errors);
++      }
++      else {
++        if (pre->mat) MEM_delete(pre->mat);
++        if (pre->localtree) BKE_id_free(nullptr, &pre->localtree->id);
++      }
++    }
++  }
+ 
+-  GPUMaterial *mat = MEM_new<GPUMaterial>(__func__, engine);
+-  mat->source_material = ma;
+-  mat->uuid = shader_uuid;
+-  mat->name = name;
+-  result.material = mat;
+-
+-  /* Localize tree to create links for reroute and mute. */
+-  bNodeTree *localtree = bke::node_tree_add_tree(
+-      nullptr, (StringRef(ntree->id.name) + " Inlined").c_str(), ntree->idname);
+-  localtree->flag |= NTREE_IS_GPU_SHADER_INTERNAL;
+-  nodes::InlineShaderNodeTreeParams inline_params;
+-  inline_params.allow_preserving_repeat_zones = true;
+-  inline_params.target_engine_ = engine == GPU_MAT_EEVEE ? SHD_OUTPUT_EEVEE : SHD_OUTPUT_ALL;
+-  nodes::inline_shader_node_tree(*ntree, *localtree, inline_params);
++  if (mat == nullptr) {
++    mat = MEM_new<GPUMaterial>(__func__, engine);
++    mat->source_material = ma;
++    mat->uuid = shader_uuid;
++    mat->name = name;
++    result.material = mat;
++
++    /* Localize tree to create links for reroute and mute. */
++    localtree = bke::node_tree_add_tree(
++        nullptr, (StringRef(ntree->id.name) + " Inlined").c_str(), ntree->idname);
++    localtree->flag |= NTREE_IS_GPU_SHADER_INTERNAL;
++    nodes::InlineShaderNodeTreeParams inline_params;
++    inline_params.allow_preserving_repeat_zones = true;
++    inline_params.target_engine_ = engine == GPU_MAT_EEVEE ? SHD_OUTPUT_EEVEE : SHD_OUTPUT_ALL;
++    nodes::inline_shader_node_tree(*ntree, *localtree, inline_params);
++
++    for (nodes::InlineShaderNodeTreeParams::ErrorMessage &error : inline_params.r_error_messages) {
++      result.errors.append({error.node,
++                            std::move(error.message),
++                            GPUMaterialFromNodeTreeResult::WarningType(error.type)});
++    }
+ 
+-  for (nodes::InlineShaderNodeTreeParams::ErrorMessage &error : inline_params.r_error_messages) {
+-    result.errors.append({error.node,
+-                          std::move(error.message),
+-                          GPUMaterialFromNodeTreeResult::WarningType(error.type)});
++    ntreeGPUMaterialNodes(localtree, mat);
+   }
+ 
+-  ntreeGPUMaterialNodes(localtree, mat);
+-
+   gpu_material_ramp_texture_build(mat);
+   gpu_material_sky_texture_build(mat);
+ 
+@@ -186,11 +281,6 @@ GPUMaterialFromNodeTreeResult GPU_material_from_nodetree(
+   if (GPUPass *default_pass = pass_replacement_cb ? pass_replacement_cb(thunk, mat) : nullptr) {
+     mat->pass = default_pass;
+     GPU_pass_acquire(mat->pass);
+-    /* WORKAROUND:
+-     * The node tree code is never executed in default replaced passes,
+-     * but the GPU validation will still complain if the node tree UBO is not bound.
+-     * So we create a dummy UBO with (at least) the size of the default material one (192 bytes).
+-     * We allocate 256 bytes to leave some room for future changes. */
+     mat->ubo = GPU_uniformbuf_create_ex(256, nullptr, "Dummy UBO");
+   }
+   else {
+diff --git a/source/blender/render/RE_pipeline.h b/source/blender/render/RE_pipeline.h
+index 07a58cb3..9ab82e30 100644
+--- a/source/blender/render/RE_pipeline.h
++++ b/source/blender/render/RE_pipeline.h
+@@ -385,6 +385,14 @@ void RE_RenderAnim(struct Render *re,
+                    int sfra,
+                    int efra,
+                    int tfra);
++
++void RE_RenderFrameList(struct Render *re,
++                        struct Main *bmain,
++                        struct Scene *scene,
++                        struct ViewLayer *single_layer,
++                        struct Object *camera_override,
++                        const int *frames,
++                        int frames_len);
+ #ifdef WITH_FREESTYLE
+ void RE_RenderFreestyleStrokes(struct Render *re,
+                                struct Main *bmain,
+diff --git a/source/blender/render/intern/engine.cc b/source/blender/render/intern/engine.cc
+index df4b328c..3a678039 100644
+--- a/source/blender/render/intern/engine.cc
++++ b/source/blender/render/intern/engine.cc
+@@ -656,6 +656,12 @@ RenderData *RE_engine_get_render_data(Render *re)
+ 
+ bool RE_engine_use_persistent_data(RenderEngine *engine)
+ {
++  /* In single-threaded headless mode the offscreen GPU context lives on
++   * the main thread across renders, so EEVEE/Workbench can reuse their engine
++   * and render depsgraph safely when R_PERSISTENT_DATA is set. */
++  if (G.background) {
++    return (engine->re->r.mode & R_PERSISTENT_DATA) != 0;
++  }
+   /* Re-rendering is not supported with GPU contexts, since the GPU context
+    * is destroyed when the render thread exists. */
+   return (engine->re->r.mode & R_PERSISTENT_DATA) && !(engine->type->flag & RE_USE_GPU_CONTEXT);
+@@ -723,8 +729,15 @@ static void engine_depsgraph_init(RenderEngine *engine, ViewLayer *view_layer)
+     }
+   }
+   else {
+-    /* Go through update with full Python callbacks for regular render. */
+-    BKE_scene_graph_update_for_newframe_ex(engine->depsgraph, false);
++    if (G.background && reuse_depsgraph && engine->depsgraph &&
++        DEG_get_ctime(engine->depsgraph) == BKE_scene_frame_get(scene))
++    {
++      DEG_graph_relations_update(engine->depsgraph);
++      BKE_scene_graph_update_tagged(engine->depsgraph, bmain);
++    }
++    else {
++      BKE_scene_graph_update_for_newframe_ex(engine->depsgraph, false);
++    }
+   }
+ 
+   engine->has_grease_pencil = DRW_render_check_grease_pencil(engine->depsgraph);
+@@ -1036,9 +1049,14 @@ bool RE_engine_render(Render *re, bool do_all)
+     }
+   }
+ 
+-  /* Create engine. */
++  /* Create engine (free previous persistent engine if switching render engines). */
+   RenderEngine *engine = re->engine;
+ 
++  if (engine && engine->type != type) {
++    RE_engine_free(engine);
++    re->engine = nullptr;
++    engine = nullptr;
++  }
+   if (!engine) {
+     engine = RE_engine_create(type);
+     re->engine = engine;
+diff --git a/source/blender/render/intern/pipeline.cc b/source/blender/render/intern/pipeline.cc
+index 293f1cd3..63f229f2 100644
+--- a/source/blender/render/intern/pipeline.cc
++++ b/source/blender/render/intern/pipeline.cc
+@@ -2719,6 +2719,106 @@ void RE_RenderAnim(Render *re,
+   G.is_rendering = false;
+ }
+ 
++void RE_RenderFrameList(Render *re,
++                        Main *bmain,
++                        Scene *scene,
++                        ViewLayer *single_layer,
++                        Object *camera_override,
++                        const int *frames,
++                        int frames_len)
++{
++  if (!frames || frames_len <= 0) {
++    return;
++  }
++
++  render_callback_exec_id(re, re->main, &scene->id, BKE_CB_EVT_RENDER_INIT);
++
++  RenderData rd = dna::shallow_copy(scene->r);
++  const int cfra_old = rd.cfra;
++  const float subframe_old = rd.subframe;
++
++  if (!render_init_from_main(re, &rd, bmain, scene, single_layer, camera_override, false, true)) {
++    return;
++  }
++
++  RenderEngineType *re_type = RE_engines_find(re->r.engine);
++  ImageFormatData image_format;
++  BKE_image_format_init_for_write(&image_format, scene, nullptr, true);
++  const int totvideos = BKE_scene_multiview_num_videos_get(&rd, &image_format);
++  const bool write_anim = (scene->r.mode & R_SAVE_OUTPUT);
++  const bool do_write_file = (!(re_type->flag & RE_USE_NO_IMAGE_SAVE) ||
++                              (re_type->flag & RE_USE_POSTPROCESS)) &&
++                             write_anim;
++
++  render_init_depsgraph(re);
++
++  G.is_rendering = true;
++  re->flag |= R_ANIMATION;
++  DEG_graph_id_tag_update(re->main, re->pipeline_depsgraph, &re->scene->id, ID_RECALC_AUDIO_MUTE);
++
++  scene->r.subframe = 0.0f;
++  for (int i = 0; i < frames_len; ++i) {
++    scene->r.cfra = frames[i];
++    if (!(rd.mode & R_PERSISTENT_DATA)) {
++      RE_FreeGPUTextureCaches();
++    }
++
++    {
++      float ctime = BKE_scene_ctime_get(scene);
++      AnimData *adt = BKE_animdata_from_id(&scene->id);
++      const AnimationEvalContext anim_eval_context = BKE_animsys_eval_context_construct(
++          re->pipeline_depsgraph, ctime);
++      BKE_animsys_evaluate_animdata(&scene->id, adt, &anim_eval_context, ADT_RECALC_ALL, false);
++    }
++
++    render_update_depsgraph(re);
++    render_init_from_main(re, &rd, bmain, scene, single_layer, camera_override, true, false);
++
++    re->r.cfra = scene->r.cfra;
++    re->r.subframe = scene->r.subframe;
++
++    render_callback_exec_id(re, re->main, &scene->id, BKE_CB_EVT_RENDER_PRE);
++    do_render_full_pipeline(re);
++
++    const bool should_write = !(re->flag & R_SKIP_WRITE) && do_write_file;
++    bool is_written = false;
++    if (re->display->test_break() == 0) {
++      if (!G.is_break && should_write) {
++        is_written = do_write_image_or_movie(re, bmain, scene, totvideos, nullptr, write_anim);
++        if (!is_written) {
++          G.is_break = true;
++        }
++      }
++    }
++    else {
++      G.is_break = true;
++    }
++
++    if (is_written || !G.is_break) {
++      render_callback_exec_id(re, re->main, &scene->id, BKE_CB_EVT_RENDER_POST);
++      if (is_written) {
++        render_callback_exec_id(re, re->main, &scene->id, BKE_CB_EVT_RENDER_WRITE);
++      }
++    }
++
++    if (G.is_break) {
++      break;
++    }
++  }
++
++  BKE_image_format_free(&image_format);
++  scene->r.cfra = cfra_old;
++  scene->r.subframe = subframe_old;
++
++  render_callback_exec_id(re,
++                          re->main,
++                          &scene->id,
++                          G.is_break ? BKE_CB_EVT_RENDER_CANCEL : BKE_CB_EVT_RENDER_COMPLETE);
++  BKE_sound_reset_scene_specs(re->pipeline_scene_eval);
++  render_pipeline_free(re);
++  G.is_rendering = false;
++}
++
+ void RE_PreviewRender(Render *re, Main *bmain, Scene *sce)
+ {
+   /* Ensure within GPU render boundary. */
 diff --git a/source/creator/CMakeLists.txt b/source/creator/CMakeLists.txt
 index 75b66379..4d5aa553 100644
 --- a/source/creator/CMakeLists.txt
@@ -72,10 +675,10 @@ index 75b66379..4d5aa553 100644
          TARGETS blender_cpu_check
 diff --git a/source/creator/ba_shim.cc b/source/creator/ba_shim.cc
 new file mode 100644
-index 00000000..eb560d9a
+index 00000000..54f1f38e
 --- /dev/null
 +++ b/source/creator/ba_shim.cc
-@@ -0,0 +1,2443 @@
+@@ -0,0 +1,2576 @@
 +/* SPDX-FileCopyrightText: 2026 blender-agent contributors
 + * SPDX-License-Identifier: GPL-3.0-or-later
 + */
@@ -159,6 +762,9 @@ index 00000000..eb560d9a
 +#include "RNA_types.hh"
 +
 +#include "RE_pipeline.h"
++#ifdef WITH_CYCLES
++#  include "CCL_api.h"
++#endif
 +
 +#include "WM_api.hh"
 +#include "WM_types.hh"
@@ -253,19 +859,87 @@ index 00000000..eb560d9a
 +  return false;
 +}
 +
++static Scene *g_last_render_scene = nullptr;
++static bool g_last_simplify_on = false;
++static int g_last_simplify_subdiv = -1;
++static std::string g_last_cycles_device;
++
++static void set_cycles_samples(bContext *C, Scene *scene, int samples)
++{
++  if (!scene || samples <= 0) return;
++  PointerRNA sptr = RNA_id_pointer_create(&scene->id);
++  PointerRNA cptr{};
++  PropertyRNA *cprop = nullptr;
++  int idx = -1;
++  if (RNA_path_resolve_property_full(&sptr, "cycles.samples", &cptr, &cprop, &idx) && cprop) {
++    RNA_property_int_set(&cptr, cprop, samples);
++    RNA_property_update(C, &cptr, cprop);
++  }
++}
++
++static int get_cycles_samples(Scene *scene)
++{
++  if (!scene) return -1;
++  PointerRNA sptr = RNA_id_pointer_create(&scene->id);
++  PointerRNA cptr{};
++  PropertyRNA *cprop = nullptr;
++  int idx = -1;
++  if (RNA_path_resolve_property_full(&sptr, "cycles.samples", &cptr, &cprop, &idx) && cprop) {
++    return RNA_property_int_get(&cptr, cprop);
++  }
++  return -1;
++}
++
++static void sync_persistent_simplify_state(Scene *scene)
++{
++  const bool simplify_on = (scene->r.mode & R_SIMPLIFY) != 0;
++  const int subdiv = simplify_on ? scene->r.simplify_subsurf_render : -1;
++  if (g_last_render_scene != scene || g_last_simplify_on != simplify_on ||
++      g_last_simplify_subdiv != subdiv)
++  {
++    RE_FreePersistentData(scene);
++    g_last_render_scene = scene;
++    g_last_simplify_on = simplify_on;
++    g_last_simplify_subdiv = subdiv;
++  }
++}
++
++static void ensure_gpu_cache_dirs()
++{
++  const char *home = std::getenv("HOME");
++  if (!home || !home[0]) return;
++  std::string base = std::string(home) + "/.cache/blender-agent";
++  if (const char *xdg = std::getenv("XDG_CACHE_HOME"); xdg && xdg[0]) {
++    base = std::string(xdg);
++  }
++  else {
++    setenv("XDG_CACHE_HOME", base.c_str(), 0);
++  }
++  std::string optix_dir = base + "/optix";
++  std::string cuda_dir = base + "/cuda";
++  mkdir(base.c_str(), 0700);
++  mkdir(optix_dir.c_str(), 0700);
++  mkdir(cuda_dir.c_str(), 0700);
++  setenv("OPTIX_CACHE_PATH", optix_dir.c_str(), 0);
++  setenv("CUDA_CACHE_PATH", cuda_dir.c_str(), 0);
++}
++
 +struct RenderSettingsGuard {
++  bContext *C;
 +  Scene *scene;
 +  char engine[64];
 +  int x, y, pct;
 +  int cfra, sfra, efra, frame_step;
 +  int eevee_samples;
++  int cycles_samples;
 +  int use_simplify;
++  int use_persistent;
 +  int simplify_subdiv_render;
 +  char imtype;
 +  char compress;
 +  char filepath[FILE_MAX];
 +
-+  explicit RenderSettingsGuard(Scene *s) : scene(s)
++  RenderSettingsGuard(bContext *ctx, Scene *s) : C(ctx), scene(s)
 +  {
 +    STRNCPY(engine, s->r.engine);
 +    x = s->r.xsch;
@@ -276,7 +950,9 @@ index 00000000..eb560d9a
 +    efra = s->r.efra;
 +    frame_step = s->r.frame_step;
 +    eevee_samples = s->eevee.taa_render_samples;
++    cycles_samples = get_cycles_samples(s);
 +    use_simplify = (s->r.mode & R_SIMPLIFY) != 0;
++    use_persistent = (s->r.mode & R_PERSISTENT_DATA) != 0;
 +    simplify_subdiv_render = s->r.simplify_subsurf_render;
 +    imtype = s->r.im_format.imtype;
 +    compress = s->r.im_format.compress;
@@ -297,11 +973,20 @@ index 00000000..eb560d9a
 +    scene->r.efra = efra;
 +    scene->r.frame_step = frame_step;
 +    scene->eevee.taa_render_samples = eevee_samples;
++    if (cycles_samples > 0) {
++      set_cycles_samples(C, scene, cycles_samples);
++    }
 +    if (use_simplify) {
 +      scene->r.mode |= R_SIMPLIFY;
 +    }
 +    else {
 +      scene->r.mode &= ~R_SIMPLIFY;
++    }
++    if (use_persistent) {
++      scene->r.mode |= R_PERSISTENT_DATA;
++    }
++    else {
++      scene->r.mode &= ~R_PERSISTENT_DATA;
 +    }
 +    scene->r.simplify_subsurf_render = simplify_subdiv_render;
 +    scene->r.im_format.imtype = imtype;
@@ -953,6 +1638,7 @@ index 00000000..eb560d9a
 +  if (g_initialized) {
 +    return BA_OK;
 +  }
++  ensure_gpu_cache_dirs();
 +  maybe_set_system_resources(program_path);
 +  const char *prog = (program_path && program_path[0]) ? program_path : "blender";
 +  const char *argv[2] = {prog, nullptr};
@@ -974,6 +1660,8 @@ index 00000000..eb560d9a
 +  if (!g_initialized) {
 +    return;
 +  }
++  RE_FreePersistentData(nullptr);
++  g_last_render_scene = nullptr;
 +  ba_creator_exit();
 +  g_initialized = false;
 +  g_gpu_initialized = false;
@@ -1045,6 +1733,8 @@ index 00000000..eb560d9a
 +  if (!C) {
 +    return BA_ERR_NOT_INIT;
 +  }
++  RE_FreePersistentData(nullptr);
++  g_last_render_scene = nullptr;
 +  BKE_blendfile_read_make_empty(C);
 +  Scene *scene = CTX_data_scene(C);
 +  if (scene) {
@@ -1073,6 +1763,8 @@ index 00000000..eb560d9a
 +  }
 +  ReportList reports;
 +  BKE_reports_init(&reports, RPT_STORE);
++  RE_FreePersistentData(nullptr);
++  g_last_render_scene = nullptr;
 +  const bool ok = WM_file_read(C, filepath, allow_scripts == 0, &reports);
 +  if (!ok) {
 +    char *msg = BKE_reports_string(&reports, RPT_ERROR);
@@ -2083,17 +2775,25 @@ index 00000000..eb560d9a
 +    return BA_ERR_INVALID_ARG;
 +  }
 +
-+  RenderSettingsGuard guard(scene);
++  RenderSettingsGuard guard(C, scene);
 +
 +  if (opts->engine && opts->engine[0]) STRNCPY(scene->r.engine, opts->engine);
 +  if (opts->width > 0) scene->r.xsch = opts->width;
 +  if (opts->height > 0) scene->r.ysch = opts->height;
 +  if (opts->percentage > 0) scene->r.size = opts->percentage;
-+  if (opts->samples > 0) scene->eevee.taa_render_samples = opts->samples;
++  if (opts->samples > 0) {
++    scene->eevee.taa_render_samples = opts->samples;
++    set_cycles_samples(C, scene, opts->samples);
++  }
++  scene->r.mode |= R_PERSISTENT_DATA;
 +  if (opts->simplify_subdiv >= 0) {
 +    scene->r.mode |= R_SIMPLIFY;
 +    scene->r.simplify_subsurf_render = opts->simplify_subdiv;
 +  }
++  else {
++    scene->r.mode &= ~R_SIMPLIFY;
++  }
++  sync_persistent_simplify_state(scene);
 +  if (opts->png_compression >= 0) {
 +    scene->r.im_format.imtype = R_IMF_IMTYPE_PNG;
 +    scene->r.im_format.compress = static_cast<char>(opts->png_compression);
@@ -2233,17 +2933,25 @@ index 00000000..eb560d9a
 +    return BA_ERR_INVALID_ARG;
 +  }
 +
-+  RenderSettingsGuard guard(scene);
++  RenderSettingsGuard guard(C, scene);
 +
 +  if (opts->engine && opts->engine[0]) STRNCPY(scene->r.engine, opts->engine);
 +  if (opts->width > 0) scene->r.xsch = opts->width;
 +  if (opts->height > 0) scene->r.ysch = opts->height;
 +  if (opts->percentage > 0) scene->r.size = opts->percentage;
-+  if (opts->samples > 0) scene->eevee.taa_render_samples = opts->samples;
++  if (opts->samples > 0) {
++    scene->eevee.taa_render_samples = opts->samples;
++    set_cycles_samples(C, scene, opts->samples);
++  }
++  scene->r.mode |= R_PERSISTENT_DATA;
 +  if (opts->simplify_subdiv >= 0) {
 +    scene->r.mode |= R_SIMPLIFY;
 +    scene->r.simplify_subsurf_render = opts->simplify_subdiv;
 +  }
++  else {
++    scene->r.mode &= ~R_SIMPLIFY;
++  }
++  sync_persistent_simplify_state(scene);
 +  if (opts->png_compression >= 0) {
 +    scene->r.im_format.imtype = R_IMF_IMTYPE_PNG;
 +    scene->r.im_format.compress = static_cast<char>(opts->png_compression);
@@ -2305,87 +3013,84 @@ index 00000000..eb560d9a
 +                                void *user_data,
 +                                BaAnimResult *out_res)
 +{
-+  if (!opts || !frames || frames_len == 0 || !out_res) {
++  bContext *C = require_ctx();
++  if (!C) return BA_ERR_NOT_INIT;
++  if (!opts || !frames || frames_len == 0 || !out_res || !opts->filepath_pattern ||
++      !opts->filepath_pattern[0])
++  {
 +    set_error("Invalid args to ba_render_frames");
 +    return BA_ERR_INVALID_ARG;
 +  }
-+  /* Fast path: uniform step -> single RE_RenderAnim call! */
-+  bool uniform = true;
-+  int32_t step = 1;
-+  if (frames_len >= 2) {
-+    step = frames[1] - frames[0];
-+    if (step <= 0) uniform = false;
-+    for (uint32_t i = 2; uniform && i < frames_len; ++i) {
-+      if (frames[i] - frames[i - 1] != step) uniform = false;
-+    }
-+  }
-+  if (uniform) {
-+    BaAnimOpts copy = *opts;
-+    copy.frame_start = frames[0];
-+    copy.frame_end = frames[frames_len - 1];
-+    copy.frame_step = step;
-+    return ba_render_anim(&copy, cb, user_data, out_res);
-+  }
-+
-+  /* Arbitrary non-uniform frame list: reuse one scene guard & render engine handle. */
-+  bContext *C = require_ctx();
-+  if (!C) return BA_ERR_NOT_INIT;
 +  Main *bmain = CTX_data_main(C);
 +  Scene *scene = CTX_data_scene(C);
 +  if (!scene || !scene->camera) {
 +    set_error("No active camera in scene");
 +    return BA_ERR_INVALID_STATE;
 +  }
-+  RenderSettingsGuard guard(scene);
++
++  RenderSettingsGuard guard(C, scene);
 +  if (opts->engine && opts->engine[0]) STRNCPY(scene->r.engine, opts->engine);
 +  if (opts->width > 0) scene->r.xsch = opts->width;
 +  if (opts->height > 0) scene->r.ysch = opts->height;
 +  if (opts->percentage > 0) scene->r.size = opts->percentage;
-+  if (opts->samples > 0) scene->eevee.taa_render_samples = opts->samples;
++  if (opts->samples > 0) {
++    scene->eevee.taa_render_samples = opts->samples;
++    set_cycles_samples(C, scene, opts->samples);
++  }
++  scene->r.mode |= R_PERSISTENT_DATA;
 +  if (opts->simplify_subdiv >= 0) {
 +    scene->r.mode |= R_SIMPLIFY;
 +    scene->r.simplify_subsurf_render = opts->simplify_subdiv;
 +  }
++  else {
++    scene->r.mode &= ~R_SIMPLIFY;
++  }
++  sync_persistent_simplify_state(scene);
 +  if (opts->png_compression >= 0) {
 +    scene->r.im_format.imtype = R_IMF_IMTYPE_PNG;
 +    scene->r.im_format.compress = static_cast<char>(opts->png_compression);
 +  }
++  STRNCPY(scene->r.pic, opts->filepath_pattern);
++
 +  Render *re = RE_NewSceneRender(scene);
 +  G.is_break = false;
 +  RE_draw_lock_cb(re, nullptr, nullptr);
 +  RE_test_break_cb(re, nullptr, render_break_cb);
-+  const auto t0 = Clock::now();
-+  for (uint32_t i = 0; i < frames_len; ++i) {
-+    int32_t f = frames[i];
-+    std::string pat(opts->filepath_pattern);
-+    char num[16];
-+    std::snprintf(num, sizeof(num), "%04d", f);
-+    size_t pos = pat.find("####");
-+    if (pos != std::string::npos) {
-+      pat.replace(pos, 4, num);
-+    }
-+    else {
-+      pat += num;
-+    }
-+    if (pat.size() < 4 || pat.substr(pat.size() - 4) != ".png") {
-+      pat += ".png";
-+    }
-+    STRNCPY(scene->r.pic, pat.c_str());
-+    scene->r.cfra = f;
-+    RE_RenderFrame(re, bmain, scene, nullptr, nullptr, f, 0.0f, true);
-+    if (G.is_break) {
-+      set_error("Render cancelled");
-+      return BA_ERR_BLENDER;
-+    }
-+    if (cb) {
-+      cb(f, static_cast<int32_t>(i + 1), static_cast<int32_t>(frames_len),
-+         static_cast<float>(i + 1) / static_cast<float>(frames_len), user_data);
-+    }
++
++  AnimProgressState prog_state{cb, user_data, static_cast<int>(frames_len), 0, scene};
++  bCallbackFuncStore cb_store{};
++  if (cb) {
++    cb_store.func = on_render_write_cb;
++    cb_store.arg = &prog_state;
++    cb_store.alloc = 0;
++    BKE_callback_add(&cb_store, BKE_CB_EVT_RENDER_WRITE);
 +  }
++
++  ReportList reports;
++  BKE_reports_init(&reports, RPT_STORE);
++  RE_SetReports(re, &reports);
++
++  std::vector<int> frame_vec(frames, frames + frames_len);
++  const auto t0 = Clock::now();
++  RE_RenderFrameList(
++      re, bmain, scene, nullptr, nullptr, frame_vec.data(), static_cast<int>(frame_vec.size()));
 +  const auto t1 = Clock::now();
++
++  if (cb) BKE_callback_remove(&cb_store, BKE_CB_EVT_RENDER_WRITE);
++  RE_SetReports(re, nullptr);
++  const bool cancelled = G.is_break;
++  char *err_str = BKE_reports_string(&reports, RPT_ERROR);
++  BKE_reports_free(&reports);
++
++  if (cancelled || err_str) {
++    set_error(err_str ? std::string(err_str) : std::string("Frame-list render failed or cancelled"));
++    if (err_str) MEM_delete(err_str);
++    return BA_ERR_BLENDER;
++  }
++
 +  out_res->frame_start = frames[0];
 +  out_res->frame_end = frames[frames_len - 1];
-+  out_res->frame_step = 0;
++  out_res->frame_step = (frames_len >= 2) ? (frames[1] - frames[0]) : 1;
 +  out_res->frames_rendered = static_cast<int32_t>(frames_len);
 +  out_res->total_ms = std::chrono::duration<double, std::milli>(t1 - t0).count();
 +  return BA_OK;
@@ -2432,10 +3137,41 @@ index 00000000..eb560d9a
 +      RNA_property_update(C, &aptr, aprop);
 +    }
 +  }
++  /* Use the precompiled universal kernel by default (avoids 60-80s per-scene OptiX PTX JIT stalls). */
++  std::string kopt_path = "addons[\"cycles\"].preferences.kernel_optimization_level";
++  PointerRNA kptr{};
++  PropertyRNA *kprop = nullptr;
++  if (RNA_path_resolve_property_full(&uptr, kopt_path.c_str(), &kptr, &kprop, &idx) && kprop) {
++    int eval = 0;
++    if (RNA_property_enum_value(C, &kptr, kprop, "OFF", &eval)) {
++      RNA_property_enum_set(&kptr, kprop, eval);
++      RNA_property_update(C, &kptr, kprop);
++    }
++  }
++  if (g_last_cycles_device != device_type) {
++    RE_FreePersistentData(nullptr);
++    g_last_cycles_device = device_type;
++  }
++  std::vector<std::string> active_devs;
++#ifdef WITH_CYCLES
++  if (!CCL_set_device_override(device_type)) {
++    set_error(std::string("Unsupported Cycles device: ") + device_type);
++    return BA_ERR_INVALID_ARG;
++  }
++  active_devs = CCL_available_device_names(device_type);
++  if (!is_cpu && active_devs.empty()) {
++    set_error(std::string("No Cycles ") + device_type + " GPU devices available");
++    return BA_ERR_INVALID_STATE;
++  }
++#endif
 +  if (out_json) {
 +    auto out = std::make_shared<DictionaryValue>();
 +    out->append_str("device_type", device_type);
 +    out->append_str("scene_device", is_cpu ? "CPU" : "GPU");
++    auto darr = out->append_array("devices");
++    for (const auto &dn : active_devs) {
++      darr->append_str(dn);
++    }
 +    *out_json = dup_cstr(serialize_json_val(*out));
 +  }
 +  return BA_OK;
