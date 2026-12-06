@@ -8,7 +8,7 @@
 //! - anim.keyframe re-evaluates objects disabled in viewports (hide_viewport) too, so the
 //!   keyed value at the current frame reaches the property.
 //!
-//! `shim_contracts` (ignored) covers the parts that need the C++ shim: object.join
+//! `shim_contracts` covers the parts that need the C++ shim: object.join
 //! appending source material slots, empty material slots reported as null, and a null
 //! custom_props value deleting the property.
 //!
@@ -155,14 +155,16 @@ fn objects_contract() {
         "hidden object keyed z stale: {loc:?}"
     );
     assert_eq!(h.rna("objects[\"H\"].hide_viewport"), json!(true));
+
+    shim_contracts(&mut h);
 }
 
-/// Needs the C++ shim changes (join materials, null material slots, null deletes a
-/// custom property). Un-ignore once the installed libblender_agent.so has them.
-#[test]
-#[ignore = "needs shim: join material slots, null slots in inspect, null custom prop delete"]
-fn shim_contracts() {
-    let mut h = Harness::new();
+/// The C++ shim parts: join materials, null material slots, null deletes a custom property.
+/// Runs on a fresh file inside `objects_contract` (Blender initialises once per process).
+fn shim_contracts(h: &mut Harness) {
+    h.eng
+        .file_reset(320, 180, 4, 24)
+        .expect("file_reset failed");
 
     // object.join appends the sources' material slots and remaps their faces.
     h.ok(material::handle_create, json!({"name": "M1"}));

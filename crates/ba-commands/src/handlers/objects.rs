@@ -1253,9 +1253,6 @@ fn apply_custom_props(
     }
     let mut map = serde_json::Map::new();
     for item in planned {
-        if item.value.is_null() {
-            continue;
-        }
         if let Some(meta) = item.meta.as_object()
             && !meta.is_empty()
         {

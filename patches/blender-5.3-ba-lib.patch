@@ -714,10 +714,10 @@ index 75b66379..4d5aa553 100644
          TARGETS blender_cpu_check
 diff --git a/source/creator/ba_shim.cc b/source/creator/ba_shim.cc
 new file mode 100644
-index 00000000..53e14bce
+index 00000000..ddf54d32
 --- /dev/null
 +++ b/source/creator/ba_shim.cc
-@@ -0,0 +1,2766 @@
+@@ -0,0 +1,2777 @@
 +/* SPDX-FileCopyrightText: 2026 blender-agent contributors
 + * SPDX-License-Identifier: GPL-3.0-or-later
 + */
@@ -2212,6 +2212,7 @@ index 00000000..53e14bce
 +    IDProperty *group = IDP_EnsureProperties(&ob->id);
 +    auto created = std::make_shared<ArrayValue>();
 +    auto updated = std::make_shared<ArrayValue>();
++    auto deleted = std::make_shared<ArrayValue>();
 +
 +    for (const auto &kv : dict->elements()) {
 +      const std::string &k = kv.first;
@@ -2228,6 +2229,15 @@ index 00000000..53e14bce
 +        else if (const auto *v = meta->lookup("value")) {
 +          val_ptr = v->get();
 +        }
++      }
++
++      /* A null value deletes the property. */
++      if (val_ptr->type() == eValueType::Null) {
++        if (existing) {
++          IDP_FreeFromGroup(group, existing);
++          deleted->append_str(k);
++        }
++        continue;
 +      }
 +
 +      IDProperty *prop = nullptr;
@@ -2397,6 +2407,7 @@ index 00000000..53e14bce
 +    auto out = std::make_shared<DictionaryValue>();
 +    out->append("created", created);
 +    out->append("updated", updated);
++    out->append("deleted", deleted);
 +    *out_json = dup_cstr(serialize_json_val(*out));
 +    return BA_OK;
 +  }
@@ -4568,10 +4579,10 @@ index 00000000..348113fb
 +}  // extern "C"
 diff --git a/source/creator/ba_shim_extra.cc b/source/creator/ba_shim_extra.cc
 new file mode 100644
-index 00000000..e3e3439d
+index 00000000..a4f7c57a
 --- /dev/null
 +++ b/source/creator/ba_shim_extra.cc
-@@ -0,0 +1,1004 @@
+@@ -0,0 +1,1006 @@
 +/* SPDX-FileCopyrightText: 2026 blender-agent contributors
 + * SPDX-License-Identifier: GPL-3.0-or-later
 + *
@@ -4830,6 +4841,7 @@ index 00000000..e3e3439d
 +      for (int s = 0; s < ob.totcol; ++s) {
 +        Material *m = BKE_object_material_get(&ob, s + 1);
 +        if (m) omats->append_str(m->id.name + 2);
++        else omats->append_null();
 +      }
 +      auto cpd = od->append_dict("custom_props");
 +      if (const IDProperty *grp = IDP_GetProperties(&ob.id)) {
@@ -4961,6 +4973,7 @@ index 00000000..e3e3439d
 +    for (int si = 0; si < ob->totcol; ++si) {
 +      Material *m = BKE_object_material_get(ob, si + 1);
 +      if (m) mats->append_str(m->id.name + 2);
++      else mats->append_null();
 +    }
 +    auto cpd = out->append_dict("custom_props");
 +    if (const IDProperty *grp = IDP_GetProperties(&ob->id)) {
@@ -7588,10 +7601,10 @@ index 00000000..5979ab96
 +}  // extern "C"
 diff --git a/source/creator/ba_shim_scene.cc b/source/creator/ba_shim_scene.cc
 new file mode 100644
-index 00000000..5ce9e5ec
+index 00000000..1ce54391
 --- /dev/null
 +++ b/source/creator/ba_shim_scene.cc
-@@ -0,0 +1,1439 @@
+@@ -0,0 +1,1472 @@
 +/* SPDX-FileCopyrightText: 2026 blender-agent contributors
 + * SPDX-License-Identifier: GPL-3.0-or-later
 + *
@@ -8429,19 +8442,46 @@ index 00000000..5ce9e5ec
 +    BMeshFromMeshParams fp{};
 +    BM_mesh_bm_from_me(bm, tgt_me, &fp);
 +
++    /* Like Blender's join: the target keeps its slots, each source slot maps onto an equal
++     * material already in the list or is appended, and the source faces are remapped. */
++    Vector<Material *> mats;
++    for (int s = 0; s < tgt->totcol; ++s) {
++      mats.append(BKE_object_material_get(tgt, s + 1));
++    }
++    const int tgt_totcol = mats.size();
++
 +    for (Object *src : sources) {
++      Vector<short> remap;
++      for (int s = 0; s < src->totcol; ++s) {
++        Material *ma = BKE_object_material_get(src, s + 1);
++        int64_t idx = mats.first_index_of_try(ma);
++        if (idx < 0) {
++          idx = mats.append_and_get_index(ma);
++        }
++        remap.append(short(idx));
++      }
 +      Mesh *src_me = reinterpret_cast<Mesh *>(src->data);
 +      Mesh *copy_me = BKE_mesh_copy_for_eval(*src_me);
 +      float rel[4][4];
 +      mul_m4_m4m4(rel, tgt_inv, src->object_to_world().ptr());
 +      bke::mesh_transform(*copy_me, float4x4(rel), false);
++      const int first_face = bm->totface;
 +      BM_mesh_bm_from_me(bm, copy_me, &fp);
 +      BKE_id_free(nullptr, copy_me);
++      BM_mesh_elem_table_ensure(bm, BM_FACE);
++      for (int f = first_face; f < bm->totface; ++f) {
++        BMFace *face = BM_face_at_index(bm, f);
++        face->mat_nr = remap.is_empty() ? 0 : remap[std::clamp<int>(face->mat_nr, 0, remap.size() - 1)];
++      }
 +    }
 +
 +    BMeshToMeshParams tp{};
 +    BM_mesh_bm_to_me(bmain, bm, tgt_me, &tp);
 +    BM_mesh_free(bm);
++    if (mats.size() != tgt_totcol) {
++      Material **matar = mats.data();
++      BKE_object_material_array_assign(bmain, tgt, &matar, mats.size(), false);
++    }
 +
 +    if (remove_sources) {
 +      for (Object *src : sources) {
@@ -8459,6 +8499,12 @@ index 00000000..5ce9e5ec
 +      out->append_int("vertices", tgt_me->verts_num);
 +      out->append_int("edges", tgt_me->edges_num);
 +      out->append_int("polygons", tgt_me->faces_num);
++      auto out_mats = out->append_array("materials");
++      for (int s = 0; s < tgt->totcol; ++s) {
++        Material *ma = BKE_object_material_get(tgt, s + 1);
++        if (ma) out_mats->append_str(ma->id.name + 2);
++        else out_mats->append_null();
++      }
 +      *out_json = dup_cstr(serialize_json_val(*out));
 +    }
 +    return BA_OK;
