@@ -778,6 +778,21 @@ fn do_cancel(q: &JobQueue, model: &mut Model, slot: usize, unknown: bool) {
                 view["error"]["code"], "JOB_CANCELLED",
                 "P-JOB-2 queued cancel error code"
             );
+            model.jobs[index].state = MState::Cancelled;
+            model.jobs[index].cancel_requested = true;
+            // A queued cancel makes the record terminal, so retention applies here too: when
+            // active jobs alone already fill the cap, the queue trims the oldest finished
+            // record, which can be the job just cancelled (P-JOB-4).
+            model.trim();
+            if model.index_of(&id).is_none() {
+                assert_eq!(
+                    q.status(&id).unwrap_err().code,
+                    ErrorCode::NotFound,
+                    "P-JOB-4 dropped job {} is still resolvable",
+                    id
+                );
+                return;
+            }
             assert!(
                 q.is_cancel_requested(&id),
                 "P-JOB-2 queued cancel did not set the cancel flag"
@@ -787,11 +802,6 @@ fn do_cancel(q: &JobQueue, model: &mut Model, slot: usize, unknown: bool) {
                 Some(true),
                 "P-JOB-2 queued cancel left the shared flag clear"
             );
-            model.jobs[index].state = MState::Cancelled;
-            model.jobs[index].cancel_requested = true;
-            // Nothing documents a cancel trimming at once: the reference trims when a record
-            // is added or a job finishes, and check_all bounds the finished records by the cap
-            // after every operation independently of when trimming happens.
         }
         MState::Running => {
             assert!(
