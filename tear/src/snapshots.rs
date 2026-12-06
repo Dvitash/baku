@@ -1,7 +1,8 @@
 //! The `snapshots` test: **M-SNAP-1..5** (tear/PROPERTIES.md) against one real daemon per trial.
 //!
 //! Random sequences interleave cheap scene edits (object.create, object.transform, object.set
-//! custom props and hide_render, object.delete, material.create + material.assign, anim.keyframe
+//! custom props (any value type per key, array values, null deletes) and hide_viewport /
+//! hide_render, object.delete, material.create + material.assign, anim.keyframe
 //! on rotation_euler, rig.drive on `color`, mesh.from_data replacing a mesh's geometry) with the
 //! snapshot commands (snapshot.save named, auto-named and re-saved, snapshot.restore by name, by
 //! undo alias `-1`/`undo`/`previous`/`prev`, by `steps` and the current snapshot,
@@ -31,8 +32,9 @@
 //! the root (**M-SNAP-3**).
 //!
 //! Known gaps the test does not flag (handlers/snapshot.rs SHIM_TODO): material node values and
-//! drivers on shape keys / node trees; none of the generated edits touch them. Digest gaps the
-//! docs don't admit are known bugs (masked by default, listed in ~/work/ba-tear-bugs/mbt-snapshots.md).
+//! drivers on shape keys / node trees; none of the generated edits touch them. Everything else
+//! the docs list (visibility, mesh vertex/polygon counts, array custom props, zero-user
+//! materials kept by snapshot.save / session.save) is enforced.
 
 use crate::harness::probe::probe;
 use crate::harness::{AppTest, Choice, Client, Ctx, Daemon, DaemonOpts, Reply, test};
@@ -51,6 +53,7 @@ const MATS: [&str; 3] = ["M0", "M1", "M2"];
 const SNAP_NAMES: [&str; 6] = ["s1", "s2", "base", "snap-0002", "x y", "x_y"];
 const BRANCHES: [&str; 3] = ["main", "b1", "b2"];
 const ALIASES: [&str; 4] = ["-1", "undo", "previous", "prev"];
+const PROP_KEYS: [&str; 2] = ["p", "q"];
 const EXPRS: [&str; 4] = ["0.5", "1 + 1", "0.25 * 2", "2 - 1"];
 const ROT: &str = "rotation_euler";
 const DRIVEN: &str = "color";
@@ -65,10 +68,6 @@ const BUG_OPEN: &str = "open-keeps-live";
 const BUG_FILES: &str = "delete-keeps-file";
 
 // Known bugs (masked unless --masks run); each is in ~/work/ba-tear-bugs/mbt-snapshots.md.
-const KB_UNUSED_MATS: &str = "unused-materials-dropped-by-save";
-const KB_VISIBILITY: &str = "digest-missing-visibility";
-const KB_MESH: &str = "digest-missing-mesh-counts";
-const KB_ARRAY_PROPS: &str = "digest-ignores-array-custom-props";
 
 // ---------------------------------------------------------------------------
 // Actions
@@ -85,16 +84,6 @@ pub enum PropVal {
 }
 
 impl PropVal {
-    /// Each key holds one type: object.set keeps an existing property's type (see the bug file).
-    fn key(&self) -> &'static str {
-        match self {
-            PropVal::Int(_) => "i",
-            PropVal::Float(_) => "f",
-            PropVal::Str(_) => "s",
-            PropVal::Vec(_) => "v",
-        }
-    }
-
     fn json(&self) -> Value {
         match self {
             PropVal::Int(i) => json!(i),
@@ -129,12 +118,17 @@ pub enum Op {
         rot: [i64; 3],
         scale: [i64; 3],
     },
+    /// object.set custom_props {key: val}; None sends null, which deletes the property. Keys
+    /// are shared across value types: the JSON type decides the property's type.
     Prop {
         name: String,
-        val: PropVal,
+        key: String,
+        val: Option<PropVal>,
     },
-    HideRender {
+    /// object.set hide_viewport (viewport) or hide_render.
+    Hide {
         name: String,
+        viewport: bool,
         on: bool,
     },
     Delete {
@@ -237,23 +231,6 @@ impl Live {
                 })
                 .collect();
         }
-    }
-
-    /// Materials no object's slots use (Blender doesn't write zero-user data-blocks).
-    fn unused_materials(&self) -> BTreeSet<String> {
-        let used: BTreeSet<String> = self
-            .scene
-            .objects
-            .keys()
-            .flat_map(|n| self.scene.slots(n))
-            .flatten()
-            .collect();
-        self.scene
-            .materials
-            .iter()
-            .filter(|m| !used.contains(*m))
-            .cloned()
-            .collect()
     }
 }
 
@@ -673,11 +650,22 @@ pub fn model_diff(before: &Live, after: &Live, bug: Option<&str>) -> ModelDiff {
             json!(oa.constraints.iter().map(|c| &c.name).collect::<Vec<_>>()),
         );
         put("materials", json!(b.slots(name)), json!(a.slots(name)));
-        put("hide_render", json!(ob.hide_render), json!(oa.hide_render));
         put(
-            "mesh",
-            opt(b.mesh(name).map(|m| [m.v, m.e, m.f])),
-            opt(a.mesh(name).map(|m| [m.v, m.e, m.f])),
+            "hide_viewport",
+            json!(ob.hide_viewport),
+            json!(oa.hide_viewport),
+        );
+        put("hide_render", json!(ob.hide_render), json!(oa.hide_render));
+        // Meshes only; a missing field and null compare equal in the diff.
+        put(
+            "vertex_count",
+            opt(b.mesh(name).map(|m| m.v)),
+            opt(a.mesh(name).map(|m| m.v)),
+        );
+        put(
+            "polygon_count",
+            opt(b.mesh(name).map(|m| m.f)),
+            opt(a.mesh(name).map(|m| m.f)),
         );
         if bug != Some(BUG_DIFF) {
             let keys: BTreeSet<&String> = ob
@@ -758,17 +746,6 @@ fn kind_of(field: &str) -> &str {
     field.split('.').next().unwrap_or(field)
 }
 
-/// True when the object's reported fields include the visibility (or mesh-count) change the
-/// docs promise, under whatever key.
-fn obs_has(obs: &Map<String, Value>, gap: &str) -> bool {
-    let words: &[&str] = if gap == "hide_render" {
-        &["hide_render", "visib"]
-    } else {
-        &["mesh", "vert", "poly"]
-    };
-    obs.keys().any(|k| words.iter().any(|w| k.contains(w)))
-}
-
 /// Checks snapshot.diff's result against the model's diff. `prop` names the property.
 pub fn check_diff(prop: &str, obs: &Value, exp: &ModelDiff) -> Result<(), Failure> {
     let mm = |what: &str, e: Value, o: Value| Failure::mismatch(format!("{prop}@{what}"), e, o);
@@ -780,24 +757,12 @@ pub fn check_diff(prop: &str, obs: &Value, exp: &ModelDiff) -> Result<(), Failur
     }
     let empty = Map::new();
     let om = obs["modified"].as_object().unwrap_or(&empty);
-    let mut gaps: Vec<String> = Vec::new();
     let names: BTreeSet<&String> = exp.modified.keys().chain(om.keys()).collect();
     for name in names {
         let ef = exp.modified.get(name).cloned().unwrap_or_default();
         let of = om.get(name).and_then(Value::as_object).unwrap_or(&empty);
         for (field, (eb, ea)) in &ef {
-            if field == "hide_render" || field == "mesh" {
-                if !obs_has(of, field) {
-                    gaps.push(format!("{name}.{field}"));
-                }
-                continue;
-            }
-            let array_prop = field.starts_with("custom_props.") && (eb.is_array() || ea.is_array());
             let Some(o) = of.get(field) else {
-                if array_prop {
-                    gaps.push(format!("{name}.{field}"));
-                    continue;
-                }
                 return Err(Failure::assert(
                     format!("{prop}@missing.{}", kind_of(field)),
                     format!(
@@ -817,10 +782,6 @@ pub fn check_diff(prop: &str, obs: &Value, exp: &ModelDiff) -> Result<(), Failur
                 (o["before"].clone(), o["after"].clone())
             };
             if !same(eb, &ob) || !same(ea, &oa) {
-                if array_prop {
-                    gaps.push(format!("{name}.{field}"));
-                    continue;
-                }
                 return Err(mm(
                     &format!("value.{}", kind_of(field)),
                     json!({"object": name, "field": field, "before": eb, "after": ea}),
@@ -829,14 +790,7 @@ pub fn check_diff(prop: &str, obs: &Value, exp: &ModelDiff) -> Result<(), Failur
             }
         }
         for field in of.keys() {
-            let gap_key = (ef.contains_key("hide_render")
-                && obs_has(
-                    &Map::from_iter([(field.clone(), Value::Null)]),
-                    "hide_render",
-                ))
-                || (ef.contains_key("mesh")
-                    && obs_has(&Map::from_iter([(field.clone(), Value::Null)]), "mesh"));
-            if !ef.contains_key(field) && !gap_key {
+            if !ef.contains_key(field) {
                 return Err(Failure::assert(
                     format!("{prop}@extra.{}", kind_of(field)),
                     format!(
@@ -864,16 +818,6 @@ pub fn check_diff(prop: &str, obs: &Value, exp: &ModelDiff) -> Result<(), Failur
     }
     if let Some(s) = obs.get("scene") {
         return Err(mm("scene", Value::Null, s.clone()));
-    }
-    if let Some(g) = gaps.first() {
-        let kb = if g.ends_with(".hide_render") {
-            KB_VISIBILITY
-        } else if g.ends_with(".mesh") {
-            KB_MESH
-        } else {
-            KB_ARRAY_PROPS
-        };
-        return Err(Failure::known_bug(kb));
     }
     if obs["unchanged"].as_u64() != Some(exp.unchanged as u64) {
         return Err(mm(
@@ -960,7 +904,7 @@ impl SnapshotsTest {
             Op::Create { name, .. }
             | Op::Transform { name, .. }
             | Op::Prop { name, .. }
-            | Op::HideRender { name, .. }
+            | Op::Hide { name, .. }
             | Op::Delete { name }
             | Op::Material { name, .. }
             | Op::Keyframe { name, .. }
@@ -1038,26 +982,37 @@ impl SnapshotsTest {
                 }
                 Ok(v)
             }
-            Op::Prop { name, val } => {
-                let key = val.key();
+            Op::Prop { name, key, val } => {
+                let value = val.as_ref().map(PropVal::json).unwrap_or(Value::Null);
                 let r = app.c.call(
                     "object.set",
-                    json!({"name": name, "custom_props": {key: val.json()}}),
+                    json!({"name": name, "custom_props": {key.as_str(): value}}),
                 )?;
                 let v = expect("model", r, &found)?;
                 if exists {
                     let o = live.scene.objects.get_mut(name).unwrap();
-                    o.custom_props.insert(key.into(), val.json());
+                    match val {
+                        Some(_) => o.custom_props.insert(key.clone(), value),
+                        None => o.custom_props.remove(key),
+                    };
                 }
                 Ok(v)
             }
-            Op::HideRender { name, on } => {
-                let r = app
-                    .c
-                    .call("object.set", json!({"name": name, "hide_render": on}))?;
+            Op::Hide { name, viewport, on } => {
+                let field = if *viewport {
+                    "hide_viewport"
+                } else {
+                    "hide_render"
+                };
+                let r = app.c.call("object.set", json!({"name": name, field: on}))?;
                 let v = expect("model", r, &found)?;
                 if exists {
-                    live.scene.objects.get_mut(name).unwrap().hide_render = *on;
+                    let o = live.scene.objects.get_mut(name).unwrap();
+                    if *viewport {
+                        o.hide_viewport = *on;
+                    } else {
+                        o.hide_render = *on;
+                    }
                 }
                 Ok(v)
             }
@@ -1074,21 +1029,16 @@ impl SnapshotsTest {
                 Ok(v)
             }
             Op::Material { name, mat, slot } => {
-                let have = live.scene.materials.contains(mat);
                 let exp = if !exists {
                     found
                 } else if !live.is_mesh(name) {
-                    if have {
-                        Err(vec![ErrorCode::InvalidState])
-                    } else {
-                        Err(vec![ErrorCode::NotFound, ErrorCode::InvalidState])
-                    }
+                    Err(vec![ErrorCode::InvalidState])
                 } else {
                     Ok(())
                 };
-                // Only create the material when the assignment will use it, so the scene keeps
-                // no zero-user materials of the test's own making.
-                if exp.is_ok() && !have {
+                // The material is created even when the assignment fails: zero-user materials
+                // must survive snapshot.save / session.save too.
+                if !live.scene.materials.contains(mat) {
                     app.c
                         .call("material.create", json!({"name": mat}))?
                         .expect_ok("model")?;
@@ -1192,21 +1142,13 @@ impl SnapshotsTest {
         }
     }
 
-    /// The live scene equals the model through the bpy probe. A restored or opened scene that
-    /// only lacks materials no object used when it was written is the known zero-user drop.
+    /// The live scene equals the model through the bpy probe (zero-user materials included:
+    /// snapshot.save and session.save keep them).
     fn check_live(&self, app: &mut App, m: &Model, prop: &str) -> Result<(), Failure> {
         let expected = m.live.scene.view(Source::Probe);
         let mut observed = model::probe_view(&probe(&mut app.c)?);
         model::align_rotations(&expected, &mut observed);
         if let Err(mm) = model::compare(&expected, &observed) {
-            if prop != "model" && mm.field == "materials" {
-                let exp: BTreeSet<String> = strings(&expected["materials"]).into_iter().collect();
-                let obs: BTreeSet<String> = strings(&observed["materials"]).into_iter().collect();
-                let lost: BTreeSet<String> = exp.difference(&obs).cloned().collect();
-                if obs.is_subset(&exp) && lost.is_subset(&m.live.unused_materials()) {
-                    return Err(Failure::known_bug(KB_UNUSED_MATS));
-                }
-            }
             return Err(Failure::assert(
                 format!("{prop}@{}", mm.field),
                 mm.message(),
@@ -1625,13 +1567,15 @@ impl AppTest for SnapshotsTest {
                         "Prop",
                         vec![
                             ("name", names.clone()),
+                            ("key", g::element(PROP_KEYS)),
                             (
                                 "val",
                                 g::frequency([
                                     (3, g::object([("Int", g::int(-5, 5))])),
                                     (3, g::object([("Float", g::int(-20, 20))])),
                                     (2, g::object([("Str", g::element(["x", "y"]))])),
-                                    (1, g::object([("Vec", vec3(-10, 10))])),
+                                    (2, g::object([("Vec", vec3(-10, 10))])),
+                                    (2, none()),
                                 ]),
                             ),
                         ],
@@ -1639,12 +1583,17 @@ impl AppTest for SnapshotsTest {
                 )
                 .weight(3),
                 Choice::generated(
-                    "hide_render",
+                    "hide",
                     op(
-                        "HideRender",
-                        vec![("name", names.clone()), ("on", g::boolean())],
+                        "Hide",
+                        vec![
+                            ("name", names.clone()),
+                            ("viewport", g::boolean()),
+                            ("on", g::boolean()),
+                        ],
                     ),
-                ),
+                )
+                .weight(2),
                 Choice::generated("delete", op("Delete", vec![("name", names.clone())])).weight(2),
                 Choice::generated(
                     "material",
