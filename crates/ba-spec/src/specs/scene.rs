@@ -194,7 +194,8 @@ fn issue() -> Value {
                 "description": "fix_hint as a ready-to-send command and params object (send params as-is with --json or as the MCP tool's arguments). A value in <angle brackets> is a placeholder to replace; otherwise it is derived (e.g. the nearest property name on the driver target that resolves).",
                 "properties": {
                     "command": {"type": "string"},
-                    "params": {"type": "object"}
+                    "params": {"type": "object"},
+                    "cli": {"type": "string", "description": "The same call as one shell-quoted ba CLI line. CLI only: MCP results leave it out."}
                 },
                 "required": ["command", "params"],
                 "additionalProperties": false

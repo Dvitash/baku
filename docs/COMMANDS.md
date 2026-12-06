@@ -2271,7 +2271,7 @@ Also accepts the [job options](#job-options) to run as a background job.
 | `rna_type` | null | string | — |
 | `type` | string | — |
 | `value` | any | — |
-| `warnings` | array<string> | Non-fatal notes, e.g. the written driver still does not resolve. |
+| `warnings` | array<string> | Non-fatal notes: the written driver still does not resolve (with the params that repair it), or a string value was JSON-encoded twice (with the decoded params). |
 
 #### Examples
 
@@ -5231,7 +5231,7 @@ Also accepts the [job options](#job-options) to run as a background job.
 <a id="cmd-python.exec"></a>
 ### `python.exec`
 
-Run a Python snippet in Blender's embedded interpreter and return its result plus a scene health block. Use a dedicated command when one exists; python.run_file runs a script file.
+Run a Python snippet in Blender's embedded interpreter and return its result plus a scene health block; assign a JSON-serializable value to result to return it. Use a dedicated command when one exists; python.run_file runs a script file.
 
 **Description:** Runs agent-supplied Python in Blender's embedded CPython 3.13 with bpy, bmesh, mathutils and math available, plus the supplied params dict in scope. Captures stdout and stderr, serializes the script's 'result' variable when it sets one, and reports elapsed_ms. A wall-clock timeout_ms bounds runaway scripts with no 60 s cap; on timeout the call fails with TIMEOUT and the daemon survives. Python exceptions become BLENDER_ERROR including captured output and traceback. After a successful run the result carries a compact health block (result_schema.health): invalid drivers, dependency cycles, missing images, objects without materials, zero-scale objects, datablock counts and a diff against the previous run; pass health=false (or set config.python_health=false) to skip it. This exists so agents can reach Python-implemented Blender functionality, add-ons and operators that the curated commands do not cover; it is a trusted escape hatch: run only code you would run yourself, and use it only when no typed command fits. Everything else in this server remains pure Rust.
 
@@ -5270,6 +5270,7 @@ Also accepts the [job options](#job-options) to run as a background job.
 | `health.missing_images` | object | File-backed images whose file is missing (packed and generated images excluded). Files are not decoded, so a corrupt file that exists is not caught. |
 | `health.no_material` | object | Render-visible mesh/curve/surface/text/metaball/hair/point-cloud objects with surface geometry and no material on any slot after evaluation; they render with the default material. |
 | `health.zero_scale` | object | Objects with a zero scale axis (info: often a deliberate way to hide; hide_render keeps the transform). |
+| `hint` | string | Present when result is null although the code assigned top-level names: names a few and says how to return a value. |
 | `result` | any | — |
 | `serializable` | boolean | Whether 'result' was JSON-serializable; false returns a string representation instead. |
 | `stderr` | string | — |

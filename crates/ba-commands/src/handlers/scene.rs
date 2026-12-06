@@ -16,7 +16,7 @@ use ba_protocol::{CommandError, ErrorCode};
 use blender_sys::BlenderEngine;
 use serde_json::{Map, Value, json};
 
-use super::escape::{command_hint, suggest_target_path};
+use super::escape::{cli_line, command_hint, suggest_target_path};
 use super::health::health_facts;
 use super::session::map_shim_err;
 
@@ -1088,7 +1088,12 @@ fn driver_fix(
             ""
         };
         let hint = format!("{}{replace} Then {then}", command_hint("rna.set", &params));
-        (hint, Some(json!({"command": "rna.set", "params": params})))
+        (
+            hint,
+            Some(
+                json!({"command": "rna.set", "params": params, "cli": cli_line("rna.set", &params)}),
+            ),
+        )
     };
     match reason {
         "invalid_target" if target.is_none() => (

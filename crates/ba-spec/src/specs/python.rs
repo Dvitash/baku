@@ -154,7 +154,7 @@ pub fn specs() -> Vec<CommandSpec> {
         CommandSpec {
             name: "python.exec".into(),
             category: "python".into(),
-            summary: "Run a Python snippet in Blender's embedded interpreter and return its result plus a scene health block. Use a dedicated command when one exists; python.run_file runs a script file.".into(),
+            summary: "Run a Python snippet in Blender's embedded interpreter and return its result plus a scene health block; assign a JSON-serializable value to result to return it. Use a dedicated command when one exists; python.run_file runs a script file.".into(),
             description: "Runs agent-supplied Python in Blender's embedded CPython 3.13 with bpy, bmesh, mathutils and math available, plus the supplied params dict in scope. Captures stdout and stderr, serializes the script's 'result' variable when it sets one, and reports elapsed_ms. A wall-clock timeout_ms bounds runaway scripts with no 60 s cap; on timeout the call fails with TIMEOUT and the daemon survives. Python exceptions become BLENDER_ERROR including captured output and traceback. After a successful run the result carries a compact health block (result_schema.health): invalid drivers, dependency cycles, missing images, objects without materials, zero-scale objects, datablock counts and a diff against the previous run; pass health=false (or set config.python_health=false) to skip it. This exists so agents can reach Python-implemented Blender functionality, add-ons and operators that the curated commands do not cover; it is a trusted escape hatch: run only code you would run yourself, and use it only when no typed command fits. Everything else in this server remains pure Rust.".into(),
             when_to_use: "Last resort for functionality the curated commands and rna.*/ops.call cannot express. Prefer scene/object/material/nodegraph/rig/anim commands first, then rna.get/set, then ops.call, and only then python.exec. Use python.run_file for an existing script on disk.".into(),
             side_effects: "Arbitrary: the script can mutate any Blender data, write files, load add-ons or start long computations. The scene is marked dirty. On exception or timeout the daemon remains usable but partial mutations are not rolled back, so snapshot.save first when the change is risky.".into(),
@@ -187,6 +187,7 @@ pub fn specs() -> Vec<CommandSpec> {
                     "serializable": {"type": "boolean", "description": "Whether 'result' was JSON-serializable; false returns a string representation instead."},
                     "elapsed_ms": {"type": "number", "description": "Wall time of the script run in milliseconds (gathering health is timed separately in health.elapsed_ms)."},
                     "timed_out": {"type": "boolean"},
+                    "hint": {"type": "string", "description": "Present when result is null although the code assigned top-level names: names a few and says how to return a value."},
                     "health": health_schema()
                 },
                 "required": ["stdout", "stderr", "result", "serializable", "elapsed_ms", "timed_out"],

@@ -452,10 +452,10 @@ fn http_transport_against_fake_daemon() {
     let list = conn.send("POST", &headers, &rpc(2, "tools/list", json!({})));
     assert_eq!(list.status, 200);
     assert_eq!(list.header("content-type"), Some("application/json"));
-    // Same tools as stdio plus the server-answered ba_session_use.
-    let mut http_tools = list.json()["result"].clone();
-    let session_tool = http_tools["tools"].as_array_mut().unwrap().pop().unwrap();
-    assert_eq!(session_tool["name"], "ba_session_use");
+    // Same tools as stdio, both ending with the server-answered ba_session_use.
+    let http_tools = list.json()["result"].clone();
+    let last = http_tools["tools"].as_array().unwrap().last().unwrap();
+    assert_eq!(last["name"], "ba_session_use");
     assert!(http_tools["tools"].as_array().unwrap().len() > 50);
     assert_eq!(
         http_tools,
@@ -792,6 +792,77 @@ fn http_sessions_bind_per_mcp_session_against_fake_daemons() {
         "beta"
     );
     assert_eq!(server.stop(), 0);
+}
+
+/// stdio answers ba_session_use too: one binding for the whole process, switched to another
+/// session's daemon (attached or started like the default) and back.
+#[test]
+fn stdio_session_use_switches_this_process() {
+    let dir = TempDir::new("stdio-use");
+    for name in ["stdio-a", "stdio-b"] {
+        register_fake_session(dir.path(), name);
+    }
+    let mut child = Command::new(env!("CARGO_BIN_EXE_ba"))
+        .args(["mcp", "--session", "stdio-a"])
+        .env_clear()
+        .env("PATH", "/usr/bin:/bin")
+        .env("BLENDER_AGENT_RUNTIME_DIR", dir.path())
+        .env("BLENDER_AGENT_MCP_AUTOSTART", "0")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let call = |id: u64, name: &str, arguments: Value| {
+        rpc(
+            id,
+            "tools/call",
+            json!({"name": name, "arguments": arguments}),
+        )
+    };
+    let mut input = Vec::new();
+    for message in [
+        rpc(1, "initialize", json!({"protocolVersion": "2025-06-18"})),
+        call(2, "session_ping", json!({})),
+        call(3, "ba_session_use", json!({})),
+        call(4, "ba_session_use", json!({"name": "stdio-b"})),
+        call(5, "session_ping", json!({})),
+        call(6, "ba_session_use", json!({"name": "stdio-a"})),
+        call(7, "session_ping", json!({})),
+        call(8, "ba_session_use", json!({"name": "../x"})),
+    ] {
+        input.extend_from_slice(&message);
+        input.push(b'\n');
+    }
+    child.stdin.take().unwrap().write_all(&input).unwrap();
+    let output = child.wait_with_output().unwrap();
+    assert_eq!(output.status.code(), Some(0));
+    let lines: Vec<Value> = String::from_utf8(output.stdout)
+        .unwrap()
+        .lines()
+        .map(|line| serde_json::from_str(line).unwrap())
+        .collect();
+    assert_eq!(lines.len(), 8, "{lines:?}");
+    assert!(
+        lines[0]["result"]["instructions"]
+            .as_str()
+            .unwrap()
+            .contains("session 'stdio-a'; ba_session_use")
+    );
+    assert_eq!(tool_text(&lines[1])["session_id"], "stdio-a");
+    assert_eq!(tool_text(&lines[2]), json!({"session": "stdio-a"}));
+    assert_eq!(
+        tool_text(&lines[3]),
+        json!({"session": "stdio-b", "previous": "stdio-a"})
+    );
+    assert_eq!(tool_text(&lines[4])["session_id"], "stdio-b");
+    assert_eq!(
+        tool_text(&lines[5]),
+        json!({"session": "stdio-a", "previous": "stdio-b"})
+    );
+    assert_eq!(tool_text(&lines[6])["session_id"], "stdio-a");
+    assert_eq!(lines[7]["result"]["isError"], true);
+    assert_eq!(tool_text(&lines[7])["code"], "VALIDATION_ERROR");
 }
 
 /// `--no-output-schema` leaves every outputSchema (ba_session_use's too) out of the

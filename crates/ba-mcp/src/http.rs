@@ -27,9 +27,10 @@ use crate::client::{
     launch_config,
 };
 use crate::jsonrpc::{INVALID_REQUEST, PARSE_ERROR, result_response, valid_request_id};
-use crate::result::tool_error_result;
+use crate::result::{tool_error_result, tool_text};
 use crate::server::{McpServer, SUPPORTED_PROTOCOL_VERSIONS};
 use crate::stdio::{session_client_options, session_name};
+use crate::tools::{check_session_name, session_tool_definition};
 use ba_protocol::BaConfig;
 use ba_supervisor::SessionManager;
 use serde_json::{Value, json};
@@ -78,8 +79,7 @@ pub struct HttpOptions {
 pub const DEFAULT_MAX_SESSIONS: usize = 4;
 /// Request header that binds a new MCP session (on initialize) to a session.
 pub const SESSION_HEADER: &str = "x-blender-agent-session";
-/// Server-answered tool that shows or switches the session of an MCP session.
-pub const SESSION_TOOL: &str = "ba_session_use";
+pub use crate::tools::SESSION_TOOL;
 
 /// Serve MCP over HTTP until SIGINT/SIGTERM/SIGHUP and return a process exit code.
 pub fn run_mcp_http(session_id: &str, options: HttpOptions) -> i32 {
@@ -939,40 +939,8 @@ fn dispatch_one(
     Some(response)
 }
 
-fn session_tool_definition() -> Value {
-    json!({
-        "name": SESSION_TOOL,
-        "title": "ba session use",
-        "description": "Show or switch the blender-agent session (the Blender scene and daemon) this MCP connection drives. Without name it returns the current session; with name every later tool call of this connection goes to that session, started on first use. Connections that use the same name share its scene; a session no connection uses any more is stopped.",
-        "inputSchema": {
-            "type": "object",
-            "properties": {"name": {"type": "string", "description": "Session name: 1-64 of [A-Za-z0-9._-], starting alphanumeric"}}
-        },
-        "outputSchema": {
-            "type": "object",
-            "properties": {"session": {"type": "string"}, "previous": {"type": "string"}},
-            "required": ["session"]
-        },
-        "annotations": {"readOnlyHint": false, "openWorldHint": false}
-    })
-}
-
-/// Same shape as every other tool result (crate::result).
-fn tool_text(value: &Value) -> Value {
-    json!({"content": [{"type": "text", "text": value.to_string()}], "structuredContent": value, "isError": false})
-}
-
 fn tool_error(error: &ClientError) -> Value {
     tool_error_result(error, None)
-}
-
-/// Session names as ba-supervisor accepts them.
-fn check_session_name(name: &str) -> Result<(), ClientError> {
-    ba_supervisor::validate_session_id(name).map_err(|_| {
-        ClientError::new("VALIDATION_ERROR", format!("invalid session name '{name}'")).with_hint(
-            "Session names are 1-64 characters of [A-Za-z0-9._-], starting with a letter or digit.",
-        )
-    })
 }
 
 /// `<prefix>-<client>-<6 hex>`: the initialize clientInfo.name reduced to

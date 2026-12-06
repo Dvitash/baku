@@ -47,6 +47,11 @@ model on each step.
 matching tools with their signatures; `tools.ba.ba_describe({ command: "camera.fit" })`
 returns one command's full spec (long parameter text, examples, side effects, cost).
 
+**Work beside a background job.** A background job holds its session: later scene calls
+there wait for it. `await tools.ba.ba_session_use({ name: "side" })` moves this connection
+to another session (started on first use) and `ba_session_use` with the job's session
+(the acceptance's `session`) brings it back for `job_wait`; the CLI form is `--session NAME`.
+
 **Errors.** A failed call throws an `Error` whose `message` is the error line
 `CODE: message (params: ...) Fix: hint`, then the error object as JSON on the second
 line (`{code, message, retryable, fix_hint?, params?, details?}`; docs/PROTOCOL.md
@@ -724,8 +729,9 @@ first; opt in only for trusted local work, and expect the driver not to evaluate
 `.blend` opened with auto-exec disabled. `scene.validate` flags unsafe drivers.
 
 **Repairing a driver:** `scene.validate` reports an invalid driver with the unresolved
-target and a `fix` (`{command, params}`) that repairs it in place; send the params as-is as MCP
-arguments or with `--json`, as the `fix_hint` spells out, e.g.
+target and a `fix` (`{command, params, cli}`) that repairs it in place; send the params as-is as
+MCP arguments (the value is the string `["lift"]`, not an array), or run `fix.cli`, the same
+call as one shell-quoted line (MCP results leave it out), e.g.
 `ba rna.set --json '{"path":"objects[\"Crate\"].animation_data.drivers[0].driver.variables[0].targets[0].data_path","value":"[\"lift\"]"}'`.
 The value is the nearest resolving name on the target when one is close, else a
 `<placeholder>`. `rna.set` on a driver path returns `driver.is_valid` after re-evaluating it.

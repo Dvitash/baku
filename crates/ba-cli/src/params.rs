@@ -381,8 +381,21 @@ fn unknown_parameter(spec: &CommandSpec, key: &str) -> CliError {
         ))
         .with_details(json!({ "command": spec.name, "parameter": key, "inside": owner }));
     }
+    let properties = spec
+        .params_schema
+        .get("properties")
+        .and_then(Value::as_object);
+    let similar = ba_spec::similar_params(key, properties);
     let hint = if available.is_empty() {
         format!("Remove --{key}: '{}' takes no parameters.", spec.name)
+    } else if !similar.is_empty() {
+        let flags: Vec<String> = similar.iter().map(|name| format!("--{name}")).collect();
+        format!(
+            "--{key} is not a parameter of '{}'; did you mean {}? Available parameters: {}",
+            spec.name,
+            flags.join(" or "),
+            available.join(", ")
+        )
     } else {
         format!(
             "--{key} is not a parameter of '{}'. Available parameters: {}",
@@ -390,7 +403,14 @@ fn unknown_parameter(spec: &CommandSpec, key: &str) -> CliError {
             available.join(", ")
         )
     };
-    CliError::validation(format!("params.{key}: unknown parameter"))
+    let message = match similar.is_empty() {
+        true => format!("params.{key}: unknown parameter"),
+        false => format!(
+            "params.{key}: unknown parameter (did you mean {}?)",
+            similar.join(" or ")
+        ),
+    };
+    CliError::validation(message)
         .with_hint(hint)
         .with_details(json!({ "command": spec.name, "parameter": key, "available": available }))
 }
@@ -419,6 +439,18 @@ fn validation_hint(spec: &CommandSpec, errors: &[String], closest: &[String]) ->
         Some(flag) if problem == "missing required parameter" => format!("Pass {flag} VALUE."),
         Some(flag) if problem == "unexpected parameter" => {
             format!("Remove {flag}: it is not a parameter here.")
+        }
+        Some(flag) if problem.starts_with("unexpected parameter (did you mean ") => {
+            let similar = problem
+                .trim_start_matches("unexpected parameter (did you mean ")
+                .trim_end_matches("?)")
+                .split(" or ")
+                .map(|name| format!("--{name}"))
+                .collect::<Vec<_>>();
+            format!(
+                "{flag} is not a parameter here; did you mean {}?",
+                similar.join(" or ")
+            )
         }
         Some(flag) if problem.starts_with("unexpected parameter (") => {
             let owner = problem

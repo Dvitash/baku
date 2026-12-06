@@ -606,27 +606,39 @@ fn type_mismatch(path: &str, rna_type: &str, value: &Value) -> CommandError {
             }
         ),
     )
-    .with_hint(format!(
-        "{} The CLI reads --value as JSON, so the typed flag form is --value {}.",
-        command_hint("rna.set", &params),
-        shell_quote(&example.to_string())
-    ))
+    .with_hint(match (rna_type, value) {
+        // A data_path such as ["prop"] is text: it arrives as a JSON array when a hint is decoded
+        // once too often.
+        ("STRING", Value::Array(_) | Value::Object(_)) => format!(
+            "{} The value is the text {value} as one JSON string, not a JSON {got}.",
+            command_hint("rna.set", &params)
+        ),
+        _ => command_hint("rna.set", &params),
+    })
     .with_details(json!({
         "path": path,
         "rna_type": rna_type,
         "received_type": got,
         "received": value,
         "suggested_value": example,
+        "cli": format!(
+            "{} (the --value flag reads JSON: --value {})",
+            cli_line("rna.set", &params),
+            shell_quote(&example.to_string())
+        ),
     }))
 }
 
-/// One params object usable verbatim from both front doors: as the MCP tool's arguments and in a
-/// complete, shell-quoted `ba <command> --json '...'` line.
+/// The params object to send, with no front-door quoting: it is the MCP tool's arguments as they
+/// are and the CLI's --json object. The CLI line goes in a separate `cli` field ([`cli_line`]),
+/// which ba-mcp drops.
 pub(crate) fn command_hint(command: &str, params: &Value) -> String {
-    format!(
-        "Send params {params} (the MCP tool's arguments; CLI: ba {command} --json {}).",
-        shell_quote(&params.to_string())
-    )
+    format!("Send {command} params {params}.")
+}
+
+/// A complete, shell-quoted `ba <command> --json '...'` line for a `cli` field.
+pub(crate) fn cli_line(command: &str, params: &Value) -> String {
+    format!("ba {command} --json {}", shell_quote(&params.to_string()))
 }
 
 /// POSIX shell word for `text`: bare when it is plainly safe, else single-quoted.
@@ -731,23 +743,48 @@ pub fn handle_set(ctx: &mut CommandContext<'_>, params: &Value) -> Result<Value,
     {
         out["camera"] = frame_change(ctx.engine)?;
     }
+    let mut warnings = Vec::new();
+    // A string value that is itself a JSON string literal ("\"[\\\"lift\\\"]\"") was encoded
+    // once too often: the property now holds the quotes too.
+    if matches!(out["type"].as_str(), Some("STRING" | "str"))
+        && let Some(text) = params["value"].as_str()
+        && let Ok(decoded) = serde_json::from_str::<String>(text)
+    {
+        warnings.push(format!(
+            "The value is a JSON-encoded string, so the property now holds its quotes: {text}. To \
+             write the text {decoded}, send params {}.",
+            json!({"path": path, "value": decoded})
+        ));
+    }
     if let Some(driver) = parse_rna_path(path)
         .ok()
         .and_then(|segments| driver_check(ctx.engine, &segments))
     {
         if driver["is_valid"] == false {
-            let problems: Vec<&str> = driver["issues"]
-                .as_array()
-                .into_iter()
-                .flatten()
+            let issues = driver["issues"].as_array().into_iter().flatten();
+            let problems: Vec<&str> = issues
+                .clone()
                 .filter_map(|issue| issue["message"].as_str())
                 .collect();
-            out["warnings"] = json!([format!(
-                "The driver is still invalid after this write: {}",
+            let fix = issues
+                .filter_map(|issue| issue["fix"]["params"].as_object())
+                .next()
+                .map(|params| {
+                    format!(
+                        " To repair it, send rna.set params {}.",
+                        Value::Object(params.clone())
+                    )
+                })
+                .unwrap_or_default();
+            warnings.push(format!(
+                "The driver is still invalid after this write: {}.{fix}",
                 problems.join("; ")
-            )]);
+            ));
         }
         out["driver"] = driver;
+    }
+    if !warnings.is_empty() {
+        out["warnings"] = json!(warnings);
     }
     Ok(out)
 }
@@ -875,7 +912,7 @@ pub(crate) fn suggest_target_path(
         .into_iter()
         .map(|candidate| {
             (
-                edit_distance(&lowered, &candidate.to_lowercase()),
+                ba_spec::edit_distance(&lowered, &candidate.to_lowercase()),
                 candidate,
             )
         })
@@ -887,31 +924,6 @@ pub(crate) fn suggest_target_path(
         _ => RnaSeg::Key(best),
     };
     resolves(&segments).then(|| canonical_path(&segments[base..]))
-}
-
-/// Optimal string alignment distance: Levenshtein plus adjacent transpositions ("lfit" -> "lift"
-/// is 1).
-fn edit_distance(a: &str, b: &str) -> usize {
-    let (a, b): (Vec<char>, Vec<char>) = (a.chars().collect(), b.chars().collect());
-    let mut d = vec![vec![0usize; b.len() + 1]; a.len() + 1];
-    for (i, row) in d.iter_mut().enumerate() {
-        row[0] = i;
-    }
-    for (j, cell) in d[0].iter_mut().enumerate() {
-        *cell = j;
-    }
-    for i in 1..=a.len() {
-        for j in 1..=b.len() {
-            let cost = usize::from(a[i - 1] != b[j - 1]);
-            d[i][j] = (d[i - 1][j] + 1)
-                .min(d[i][j - 1] + 1)
-                .min(d[i - 1][j - 1] + cost);
-            if i > 1 && j > 1 && a[i - 1] == b[j - 2] && a[i - 2] == b[j - 1] {
-                d[i][j] = d[i][j].min(d[i - 2][j - 2] + 1);
-            }
-        }
-    }
-    d[a.len()][b.len()]
 }
 
 fn set_value(ctx: &mut CommandContext<'_>, params: &Value) -> Result<Value, CommandError> {

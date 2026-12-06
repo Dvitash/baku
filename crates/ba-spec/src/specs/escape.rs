@@ -106,7 +106,7 @@ pub fn specs() -> Vec<CommandSpec> {
                         "required": ["rna_path", "is_valid", "issues"],
                         "additionalProperties": false
                     },
-                    "warnings": {"type": "array", "items": {"type": "string"}, "description": "Non-fatal notes, e.g. the written driver still does not resolve."},
+                    "warnings": {"type": "array", "items": {"type": "string"}, "description": "Non-fatal notes: the written driver still does not resolve (with the params that repair it), or a string value was JSON-encoded twice (with the decoded params)."},
                     "camera": {"type": ["string", "null"], "description": "Present after a write to scene.frame_current: the scene camera at the new frame. The write is a frame change: animation is evaluated for the frame and camera-bound timeline markers switch the scene camera, as playback and renders do."}
                 },
                 "required": ["path", "previous", "value", "type", "changed"],

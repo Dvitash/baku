@@ -19,6 +19,8 @@ pub const MAX_TOOL_NAME_LEN: usize = 128;
 
 /// Tool answered by the MCP server from the registry: a command's full spec.
 pub const DESCRIBE_TOOL: &str = "ba_describe";
+/// Server-answered tool that shows or switches the blender-agent session a connection drives.
+pub const SESSION_TOOL: &str = "ba_session_use";
 
 /// A parameter keeps its description in the MCP schema only when the first
 /// sentence fits in this many bytes; longer text stays in [`DESCRIBE_TOOL`].
@@ -463,7 +465,7 @@ fn describe_tool_definition() -> Value {
     json!({
         "name": DESCRIBE_TOOL,
         "title": "ba describe",
-        "description": "Full spec of one command: description, every parameter's text, defaults and limits, examples, result schema. Use it when a tool's schema leaves a parameter unclear or a call fails validation.",
+        "description": "Describe a blender-agent command or tool: its full parameter schema (every parameter's description, type, default and limits), examples and result schema. Call it with {\"command\": \"camera.fit\"} when a tool's parameters are unclear or a call fails validation.",
         "inputSchema": {
             "type": "object",
             "properties": {"command": {"type": "string", "description": "Command or tool name, e.g. render.frame"}},
@@ -471,6 +473,37 @@ fn describe_tool_definition() -> Value {
         },
         "outputSchema": describe_output_schema(),
         "annotations": {"readOnlyHint": true, "openWorldHint": false}
+    })
+}
+
+pub fn session_tool_definition() -> Value {
+    json!({
+        "name": SESSION_TOOL,
+        "title": "ba session use",
+        "description": "Show or switch the blender-agent session (the Blender scene and daemon) this MCP connection drives. Without name it returns the current session; with name every later tool call of this connection goes to that session, started on first use. Use it to keep working while a background job holds the current session (job_wait for that job needs its session). Connections that use the same name share its scene. Over HTTP a session no connection uses any more is stopped; over stdio it keeps running and idles out like any daemon.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {"name": {"type": "string", "description": "Session name: 1-64 of [A-Za-z0-9._-], starting alphanumeric"}}
+        },
+        "outputSchema": {
+            "type": "object",
+            "properties": {"session": {"type": "string"}, "previous": {"type": "string"}},
+            "required": ["session"]
+        },
+        "annotations": {"readOnlyHint": false, "openWorldHint": false}
+    })
+}
+
+/// Session names as ba-supervisor accepts them.
+pub(crate) fn check_session_name(name: &str) -> Result<(), crate::client::ClientError> {
+    ba_supervisor::validate_session_id(name).map_err(|_| {
+        crate::client::ClientError::new(
+            "VALIDATION_ERROR",
+            format!("invalid session name '{name}'"),
+        )
+        .with_hint(
+            "Session names are 1-64 characters of [A-Za-z0-9._-], starting with a letter or digit.",
+        )
     })
 }
 

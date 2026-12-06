@@ -196,7 +196,13 @@ fn validate_value(value: &Value, schema: &Value, path: &str, errs: &mut Vec<Stri
                             "{child_path}: unexpected parameter (pass it inside {path}.{owner}: \
                              {{\"{key}\": ...}})"
                         )),
-                        None => errs.push(format!("{child_path}: unexpected parameter")),
+                        None => match similar_params(key, properties).as_slice() {
+                            [] => errs.push(format!("{child_path}: unexpected parameter")),
+                            similar => errs.push(format!(
+                                "{child_path}: unexpected parameter (did you mean {}?)",
+                                similar.join(" or ")
+                            )),
+                        },
                     },
                     Some(schema @ Value::Object(_)) => {
                         validate_value(child, schema, &child_path, errs);
@@ -207,6 +213,83 @@ fn validate_value(value: &Value, schema: &Value, path: &str, errs: &mut Vec<Stri
             }
         }
     }
+}
+
+/// The declared parameters an unexpected `key` probably meant, at most three: close spellings
+/// (`frames` -> `frame`; keys of three or more characters), else names sharing a whole word with it (`bounds` -> `include_bounds`,
+/// `new_name` -> `name`), else the parameters whose description's first sentence names it
+/// (`snapshot` -> `name`, "Snapshot to compare against").
+pub fn similar_params<'a>(
+    key: &str,
+    properties: Option<&'a serde_json::Map<String, Value>>,
+) -> Vec<&'a str> {
+    let Some(properties) = properties else {
+        return Vec::new();
+    };
+    let key = key.to_lowercase();
+    // One edit per three characters: keys shorter than that (x, y) get no spelling match.
+    let limit = key.chars().count() / 3;
+    let words = |text: &str| -> Vec<String> {
+        text.to_lowercase()
+            .split(|c: char| !c.is_alphanumeric())
+            .filter(|word| word.len() >= 3)
+            .map(str::to_string)
+            .collect()
+    };
+    let key_words = words(&key);
+    type Rule<'r> = &'r dyn Fn(&str, &Value) -> bool;
+    let rules: [Rule; 3] = [
+        &|name, _| limit > 0 && edit_distance(&key, &name.to_lowercase()) <= limit,
+        &|name, _| {
+            let name_words = words(name);
+            name_words.contains(&key) || key_words.contains(&name.to_lowercase())
+        },
+        &|_, schema| {
+            let description = schema
+                .get("description")
+                .and_then(Value::as_str)
+                .unwrap_or("");
+            let first = description.split(". ").next().unwrap_or("");
+            words(first).contains(&key)
+        },
+    ];
+    for rule in rules {
+        let mut found: Vec<&str> = properties
+            .iter()
+            .filter(|(name, schema)| rule(name, schema))
+            .map(|(name, _)| name.as_str())
+            .collect();
+        if !found.is_empty() {
+            found.truncate(3);
+            return found;
+        }
+    }
+    Vec::new()
+}
+
+/// Optimal string alignment distance: Levenshtein plus adjacent transpositions ("lfit" -> "lift"
+/// is 1).
+pub fn edit_distance(a: &str, b: &str) -> usize {
+    let (a, b): (Vec<char>, Vec<char>) = (a.chars().collect(), b.chars().collect());
+    let mut d = vec![vec![0usize; b.len() + 1]; a.len() + 1];
+    for (i, row) in d.iter_mut().enumerate() {
+        row[0] = i;
+    }
+    for (j, cell) in d[0].iter_mut().enumerate() {
+        *cell = j;
+    }
+    for i in 1..=a.len() {
+        for j in 1..=b.len() {
+            let cost = usize::from(a[i - 1] != b[j - 1]);
+            d[i][j] = (d[i - 1][j] + 1)
+                .min(d[i][j - 1] + 1)
+                .min(d[i - 1][j - 1] + cost);
+            if i > 1 && j > 1 && a[i - 1] == b[j - 2] && a[i - 2] == b[j - 1] {
+                d[i][j] = d[i][j].min(d[i - 2][j - 2] + 1);
+            }
+        }
+    }
+    d[a.len()][b.len()]
 }
 
 /// Unanchored regex search, compiling each distinct pattern once. `None` when the

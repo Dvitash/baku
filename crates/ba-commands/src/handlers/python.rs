@@ -469,10 +469,54 @@ pub fn handle_exec(ctx: &mut CommandContext<'_>, params: &Value) -> Result<Value
         RunMode::Inline,
     )?;
     let mut out = finish(run, timeout_ms, None)?;
+    if out["result"].is_null()
+        && let Some(hint) = null_result_hint(code)
+    {
+        out["hint"] = json!(hint);
+    }
     if with_health {
         out["health"] = health::summary(ctx.engine, ctx.state);
     }
     Ok(out)
+}
+
+/// For a null result: the snippet built values in top-level names but never assigned `result`.
+fn null_result_hint(code: &str) -> Option<String> {
+    let is_ident = |c: char| c.is_ascii_alphanumeric() || c == '_';
+    if code.match_indices("result").any(|(at, _)| {
+        !code[..at].ends_with(is_ident) && !code[at + "result".len()..].starts_with(is_ident)
+    }) {
+        return None;
+    }
+    let mut names: Vec<&str> = Vec::new();
+    for line in code.lines() {
+        let end = line.find(|c: char| !is_ident(c)).unwrap_or(line.len());
+        let (name, rest) = line.split_at(end);
+        let rest = rest.trim_start();
+        let assigns = rest.starts_with('=') && !rest.starts_with("==")
+            || rest.starts_with(':') && rest.contains('=');
+        if !name.is_empty()
+            && !name.starts_with(|c: char| c.is_ascii_digit())
+            && assigns
+            && !names.contains(&name)
+        {
+            names.push(name);
+        }
+    }
+    let shown: Vec<String> = names
+        .iter()
+        .rev()
+        .take(3)
+        .map(|n| format!("'{n}'"))
+        .collect();
+    (!shown.is_empty()).then(|| {
+        format!(
+            "result is null: the code assigned {} but not result. Assign the value to return, e.g. \
+             result = {}.",
+            shown.join(", "),
+            names.last().unwrap_or(&"value")
+        )
+    })
 }
 
 pub fn handle_run_file(
@@ -589,4 +633,32 @@ pub fn handle_run_file(
 pub fn register(reg: &mut HandlerRegistry) {
     reg.register("python.exec", handle_exec);
     reg.register("python.run_file", handle_run_file);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::null_result_hint;
+
+    #[test]
+    fn a_null_result_names_the_top_level_names_the_code_assigned() {
+        let code = "import bpy\nout = {}\nfor o in bpy.data.objects:\n    out[o.name] = 1\n\
+                    n: int = len(out)\nif n == 0:\n    pass\nprint(n == 1)\n";
+        assert_eq!(
+            null_result_hint(code).as_deref(),
+            Some(
+                "result is null: the code assigned 'n', 'out' but not result. Assign the value to return, e.g. result = n."
+            )
+        );
+        // Code that mentions result (even nested) or assigns nothing gets no hint.
+        assert_eq!(null_result_hint("x = 1\nresult = None"), None);
+        assert_eq!(
+            null_result_hint("def f():\n    global result\n    result = 2\nf()"),
+            None
+        );
+        assert_eq!(
+            null_result_hint("print('hi')\nbpy.ops.mesh.primitive_cube_add()"),
+            None
+        );
+        assert!(null_result_hint("my_result = 3").is_some());
+    }
 }

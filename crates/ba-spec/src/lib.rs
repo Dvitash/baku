@@ -9,4 +9,4 @@ pub mod validator;
 
 pub use registry::SpecRegistry;
 pub use schema::{CommandExample, CommandPlane, CommandSpec};
-pub use validator::validate_params;
+pub use validator::{edit_distance, similar_params, validate_params};

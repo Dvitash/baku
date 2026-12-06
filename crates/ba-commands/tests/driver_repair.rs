@@ -116,15 +116,17 @@ fn invalid_driver_is_found_inspected_and_repaired_in_place() {
     let fix_params = json!({"path": format!("{TARGET_RNA}.data_path"), "value": "[\"lift\"]"});
     assert_eq!(
         issues[0]["fix"],
-        json!({"command": "rna.set", "params": fix_params})
+        json!({"command": "rna.set", "params": fix_params, "cli": format!("ba rna.set --json '{fix_params}'")})
     );
+    // The hint has the params object only; the shell-quoted CLI line is fix.cli.
     let hint = issues[0]["fix_hint"].as_str().unwrap();
     assert!(
         hint.starts_with(&format!(
-            "Send params {fix_params} (the MCP tool's arguments; CLI: ba rna.set --json '{fix_params}'). Then run scene.validate"
+            "Send rna.set params {fix_params}. Then run scene.validate"
         )),
         "{hint}"
     );
+    assert!(!hint.contains("--json"), "{hint}");
 
     // scene.object_inspect: variables and targets, per-target validity, rna_path, source.
     let crate_row = h.ok("scene.object_inspect", json!({"name": "Crate"}));
@@ -236,10 +238,17 @@ fn invalid_driver_is_found_inspected_and_repaired_in_place() {
     let hint = err.fix_hint.clone().unwrap();
     assert!(hint.contains(r#""value":"[\"lift\"]"}"#), "{hint}");
     assert!(
-        hint.contains(r#"CLI: ba rna.set --json '{"path":"#),
+        hint.contains(r#"The value is the text ["lift"] as one JSON string, not a JSON array."#),
         "{hint}"
     );
-    assert!(hint.contains(r#"--value '"[\"lift\"]"'"#), "{hint}");
+    assert!(
+        !hint.contains("--json") && !hint.contains("--value"),
+        "{hint}"
+    );
+    // The CLI forms live in details.cli (ba-mcp drops it).
+    let cli = details["cli"].as_str().unwrap();
+    assert!(cli.starts_with(r#"ba rna.set --json '{"path":"#), "{cli}");
+    assert!(cli.contains(r#"--value '"[\"lift\"]"'"#), "{cli}");
 
     // A string JSON-quoted once too often is written, but the driver is re-evaluated: still
     // invalid, with a warning and a fix that decodes it.
@@ -254,11 +263,28 @@ fn invalid_driver_is_found_inspected_and_repaired_in_place() {
         "objects[\"Crate\"].animation_data.drivers[0]"
     );
     assert_eq!(set["driver"]["issues"][0]["fix"]["params"], fix_params);
+    // One warning names the double encoding with the decoded params (the path as sent), the
+    // other the params that repair the driver (the same value).
+    let warnings: Vec<&str> = set["warnings"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(Value::as_str)
+        .collect();
+    assert_eq!(warnings.len(), 2, "{set}");
     assert!(
-        set["warnings"][0]
-            .as_str()
-            .unwrap()
-            .starts_with("The driver is still invalid after this write: Driver Crate.location[2]"),
+        warnings[0].starts_with(
+            "The value is a JSON-encoded string, so the property now holds its quotes"
+        ) && warnings[0].ends_with(&format!(
+            "send params {}.",
+            json!({"path": format!("{TARGET}.data_path"), "value": "[\"lift\"]"})
+        )),
+        "{set}"
+    );
+    assert!(
+        warnings[1]
+            .starts_with("The driver is still invalid after this write: Driver Crate.location[2]")
+            && warnings[1].ends_with(&format!("To repair it, send rna.set params {fix_params}.")),
         "{set}"
     );
     // A misspelled RNA property is matched against the target's property names.
@@ -322,12 +348,16 @@ fn invalid_driver_is_found_inspected_and_repaired_in_place() {
         "{err:?}"
     );
     let hint = err.fix_hint.clone().unwrap();
-    assert!(
-        hint.starts_with(r#"Send params {"path":"scene.frame_current","value":1}"#),
-        "{hint}"
+    assert_eq!(
+        hint,
+        r#"Send rna.set params {"path":"scene.frame_current","value":1}."#
     );
-    assert!(hint.contains("--value 1."), "{hint}");
-    assert_eq!(err.details.unwrap()["suggested_value"], 1);
+    let details = err.details.unwrap();
+    assert_eq!(details["suggested_value"], 1);
+    assert!(
+        details["cli"].as_str().unwrap().ends_with("--value 1)"),
+        "{details}"
+    );
     let err = h
         .run(
             "rna.set",

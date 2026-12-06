@@ -14,7 +14,7 @@
 
 use crate::client::{CODE_CONNECTION_ERROR, CODE_TIMEOUT, ClientError};
 use crate::image::image_content;
-use crate::tools::DESCRIBE_TOOL;
+use crate::tools::{DESCRIBE_TOOL, SESSION_TOOL};
 use ba_protocol::ErrorCode;
 use ba_spec::CommandSpec;
 use serde_json::{Map, Value, json};
@@ -25,11 +25,15 @@ const MAX_ERROR_LINE_MESSAGE: usize = 600;
 
 /// A successful tool result: `structuredContent` is the daemon result itself.
 pub fn tool_result(spec: &CommandSpec, result: &Value) -> Value {
-    let structured = match result {
+    let mut structured = match result {
         Value::Object(_) => result.clone(),
         // Result schemas are objects; keep a stray scalar visible all the same.
         other => json!({"result": other}),
     };
+    if structured["background"] == true {
+        mcp_job_accepted(&mut structured);
+    }
+    drop_cli_lines(&mut structured);
     let text = serde_json::to_string(&structured).unwrap_or_else(|_| "null".to_string());
     let mut content = vec![json!({"type": "text", "text": text})];
     if spec.returns_image
@@ -38,6 +42,47 @@ pub fn tool_result(spec: &CommandSpec, result: &Value) -> Value {
         content.push(image);
     }
     json!({"content": content, "structuredContent": structured, "isError": false})
+}
+
+/// Removes the CLI-only `cli` line of every ready-to-send `{command, params, cli}` object (a
+/// scene.validate issue's fix): over MCP the params object is the call.
+fn drop_cli_lines(value: &mut Value) {
+    match value {
+        Value::Object(object) => {
+            if object.contains_key("command") && object.contains_key("params") {
+                object.remove("cli");
+            }
+            object.values_mut().for_each(drop_cli_lines);
+        }
+        Value::Array(items) => items.iter_mut().for_each(drop_cli_lines),
+        _ => {}
+    }
+}
+
+/// A server-answered tool's result, in the same shape as [`tool_result`].
+pub(crate) fn tool_text(value: &Value) -> Value {
+    json!({"content": [{"type": "text", "text": value.to_string()}], "structuredContent": value, "isError": false})
+}
+
+/// A background job's acceptance as MCP shows it: the daemon's CLI-only `cli` line gives way to
+/// the [`SESSION_TOOL`] switch, the way to keep working while the job holds this session.
+fn mcp_job_accepted(accepted: &mut Value) {
+    let Some(object) = accepted.as_object_mut() else {
+        return;
+    };
+    object.remove("cli");
+    let session = object
+        .get("session")
+        .and_then(Value::as_str)
+        .unwrap_or("<this session>");
+    let switch = format!(
+        " Use {SESSION_TOOL} {{\"name\": \"<other>\"}} to work in another session meanwhile \
+         (started on first use), and {SESSION_TOOL} {{\"name\": \"{session}\"}} to come back for \
+         job_wait."
+    );
+    if let Some(Value::String(hint)) = object.get_mut("hint") {
+        hint.push_str(&switch);
+    }
 }
 
 /// A failed tool call. `command` is the called command; a validation error then
@@ -63,14 +108,17 @@ pub fn error_value(error: &ClientError, command: Option<&str>) -> Value {
     out.insert("message".into(), json!(error.message));
     out.insert("retryable".into(), json!(retryable(&error.code)));
     if let Some(hint) = &error.fix_hint {
-        out.insert("fix_hint".into(), json!(hint));
+        out.insert("fix_hint".into(), json!(mcp_hint(hint, command)));
     }
     let params = param_paths(error.details.as_ref());
     if !params.is_empty() {
         out.insert("params".into(), json!(params));
     }
     if let Some(details) = &error.details {
-        out.insert("details".into(), details.clone());
+        let mut details = details.clone();
+        // The CLI line (shell-quoted --json) is for the ba CLI only.
+        details.as_object_mut().map(|details| details.remove("cli"));
+        out.insert("details".into(), details);
     }
     if let Some(command) = command
         && error.code == ErrorCode::ValidationError.as_str()
@@ -78,11 +126,48 @@ pub fn error_value(error: &ClientError, command: Option<&str>) -> Value {
         out.insert(
             "describe".into(),
             json!(format!(
-                "Call {DESCRIBE_TOOL} {{\"command\": \"{command}\"}} for the full parameter schema."
+                "Call {DESCRIBE_TOOL} {{\"command\": \"{command}\"}} for the full parameter schema (code mode: await tools.ba.{DESCRIBE_TOOL}({{command: \"{command}\"}}))."
             )),
         );
     }
     Value::Object(out)
+}
+
+/// A daemon hint as MCP shows it: each `ba describe <command>` (quoted with backticks or quotes,
+/// as the daemon and handlers write it) becomes the [`DESCRIBE_TOOL`] call, with `command` for a
+/// `<command>` placeholder.
+fn mcp_hint(hint: &str, command: Option<&str>) -> String {
+    const CLI: &str = "ba describe";
+    let mut out = String::with_capacity(hint.len());
+    let mut rest = hint;
+    while let Some(at) = rest.find(CLI) {
+        let quote = rest[..at]
+            .chars()
+            .next_back()
+            .filter(|c| matches!(c, '`' | '\'' | '"'));
+        let Some(quote) = quote else {
+            out.push_str(&rest[..at + CLI.len()]);
+            rest = &rest[at + CLI.len()..];
+            continue;
+        };
+        let after = &rest[at + CLI.len()..];
+        let Some(close) = after.find(quote) else {
+            break;
+        };
+        let target = match after[..close].trim() {
+            "" | "<command>" => command.unwrap_or("<command>"),
+            name => name,
+        };
+        let lead = rest[..at - quote.len_utf8()]
+            .strip_suffix("Run ")
+            .map(|lead| format!("{lead}Call "))
+            .unwrap_or_else(|| rest[..at - quote.len_utf8()].to_string());
+        out.push_str(&lead);
+        out.push_str(&format!("{DESCRIBE_TOOL} {{\"command\": \"{target}\"}}"));
+        rest = &after[close + quote.len_utf8()..];
+    }
+    out.push_str(rest);
+    out
 }
 
 /// The daemon's VALIDATION_ERROR for `errors` from `ba_spec::validate_params`
@@ -200,7 +285,29 @@ mod tests {
         assert!(value["describe"].as_str().unwrap().contains("ba_describe"));
         let line = error_line(&value);
         assert!(line.starts_with("VALIDATION_ERROR: Invalid parameters"));
-        assert!(line.contains("(params: params.name, params.size) Fix: Run"));
+        assert!(line.contains(
+            "(params: params.name, params.size) Fix: Call ba_describe {\"command\": \"object.create\"}."
+        ));
+    }
+
+    #[test]
+    fn hints_name_ba_describe_instead_of_the_cli() {
+        let hint = |text: &str| mcp_hint(text, Some("anim.pose_eval"));
+        assert_eq!(
+            hint("Run 'ba describe <command>' to inspect fields."),
+            "Call ba_describe {\"command\": \"anim.pose_eval\"} to inspect fields."
+        );
+        assert_eq!(
+            hint("Check the array length in `ba describe` for this command."),
+            "Check the array length in ba_describe {\"command\": \"anim.pose_eval\"} for this command."
+        );
+        assert_eq!(
+            hint("see \"ba describe config.set\"; then retry"),
+            "see ba_describe {\"command\": \"config.set\"}; then retry"
+        );
+        // Unquoted or unterminated mentions stay as they are.
+        assert_eq!(hint("ba describe is the CLI"), "ba describe is the CLI");
+        assert_eq!(hint("Run `ba describe x"), "Run `ba describe x");
     }
 
     #[test]

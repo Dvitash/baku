@@ -526,14 +526,13 @@ fn invalid_driver_fix_hint_runs_verbatim_from_cli_and_mcp() {
         );
         assert_eq!(code, 0, "{out}");
         let (_, report) = ba_json(&ba_bin, &daemon, &["scene.validate"]);
-        let issue = report["issues"]
+        report["issues"]
             .as_array()
             .unwrap()
             .iter()
             .find(|i| i["code"] == "invalid_driver")
             .unwrap_or_else(|| panic!("no invalid_driver: {report}"))
-            .clone();
-        issue["fix_hint"].as_str().unwrap().to_string()
+            .clone()
     };
     let driver_issues = || {
         let (_, report) = ba_json(&ba_bin, &daemon, &["scene.validate"]);
@@ -545,10 +544,9 @@ fn invalid_driver_fix_hint_runs_verbatim_from_cli_and_mcp() {
             .count()
     };
 
-    // CLI: the hint's "ba rna.set --json '...'" line, run by a shell exactly as printed.
-    let hint = invalid_hint();
-    let start = hint.find("CLI: ").expect("CLI line") + "CLI: ".len();
-    let line = &hint[start..start + hint[start..].find("').").expect("CLI line end") + 1];
+    // CLI: the fix's "ba rna.set --json '...'" line, run by a shell exactly as printed.
+    let issue = invalid_hint();
+    let line = issue["fix"]["cli"].as_str().expect("fix.cli");
     assert!(line.starts_with("ba rna.set --json '"), "{line}");
     let path = format!(
         "{}:{}",
@@ -569,14 +567,27 @@ fn invalid_driver_fix_hint_runs_verbatim_from_cli_and_mcp() {
     assert_eq!(set["driver"]["is_valid"], true, "{set}");
     assert_eq!(driver_issues(), 0);
 
-    // MCP: the hint's params object as the rna_set tool's arguments, unchanged.
-    let hint = invalid_hint();
-    let start = hint.find("Send params ").expect("params") + "Send params ".len();
-    let end = start
-        + hint[start..]
-            .find(" (the MCP tool's arguments")
-            .expect("params end");
+    // MCP: the hint's params object as the rna_set tool's arguments, unchanged; the hint has no
+    // CLI quoting and MCP's scene_validate drops fix.cli.
+    let issue = invalid_hint();
+    let hint = issue["fix_hint"].as_str().unwrap();
+    assert!(!hint.contains("--json"), "{hint}");
+    let start = hint.find("Send rna.set params ").expect("params") + "Send rna.set params ".len();
+    let end = start + hint[start..].find(". Then ").expect("params end");
     let arguments: Value = serde_json::from_str(&hint[start..end]).expect("params JSON");
+    let report = mcp_call(&ba_bin, &daemon, "scene_validate", &json!({}));
+    let fix = report["issues"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|i| i["code"] == "invalid_driver")
+        .map(|i| i["fix"].clone())
+        .unwrap_or_else(|| panic!("no invalid_driver: {report}"));
+    assert_eq!(
+        fix,
+        json!({"command": "rna.set", "params": arguments}),
+        "{report}"
+    );
     let set = mcp_call(&ba_bin, &daemon, "rna_set", &arguments);
     assert_eq!(set["driver"]["is_valid"], true, "{set}");
     assert_eq!(driver_issues(), 0);

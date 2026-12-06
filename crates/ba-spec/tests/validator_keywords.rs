@@ -263,3 +263,45 @@ fn a_nested_key_at_the_top_level_says_where_it_belongs() {
         ]
     );
 }
+
+#[test]
+fn an_unexpected_key_names_the_parameter_it_probably_meant() {
+    // Close spelling, a shared word, or the parameter whose description names it.
+    for (command, params, wanted) in [
+        (
+            "anim.pose_eval",
+            json!({"frames": [1, 2]}),
+            "params.frames: unexpected parameter (did you mean frame?)",
+        ),
+        (
+            "scene.inspect",
+            json!({"bounds": true}),
+            "params.bounds: unexpected parameter (did you mean include_bounds?)",
+        ),
+        (
+            "snapshot.diff",
+            json!({"snapshot": "s1"}),
+            "params.snapshot: unexpected parameter (did you mean name?)",
+        ),
+        (
+            "object.set",
+            json!({"name": "Box", "newname": "Crate"}),
+            "params.newname: unexpected parameter (did you mean new_name?)",
+        ),
+    ] {
+        assert_eq!(validate(command, params), vec![wanted], "{command}");
+    }
+    let schema = json!({
+        "type": "object",
+        "properties": {"name": {"type": "string"}, "width": {"type": "integer"}},
+        "additionalProperties": false
+    });
+    assert_eq!(
+        validate_params(&json!({"new_name": "x"}), &schema),
+        vec!["params.new_name: unexpected parameter (did you mean name?)"]
+    );
+    assert_eq!(
+        validate_params(&json!({"qqq": 1}), &schema),
+        vec!["params.qqq: unexpected parameter"]
+    );
+}

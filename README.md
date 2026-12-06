@@ -277,8 +277,10 @@ ba mcp --listen 127.0.0.1:8765 --session-per-client \
   `ba daemon list`).
 - Without `--session-per-client` every MCP session uses the fixed `--session NAME`
   (default `default`), as before: all agents share one scene.
-- The `ba_session_use` tool (answered by the server, listed only over HTTP) shows the
+- The `ba_session_use` tool (answered by the server) shows the
   binding with `{}` and switches it with `{"name": "NAME"}` for that MCP session only.
+  Over stdio it switches the whole `ba mcp` process; the session switched away from keeps
+  running (a background job there continues) and idles out like any daemon.
   This is how an agent shares a scene across its own connections or with another agent
   when its client's headers are fixed per server config: both call
   `ba_session_use {"name": "shot-12"}`. The initialize result reports the binding in

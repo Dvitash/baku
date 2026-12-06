@@ -138,12 +138,17 @@ below, and often `details`. *Retryable* means the same call may succeed unchange
   "code": "VALIDATION_ERROR",
   "message": "Invalid parameters for 'render.frame': params.frame: expected type integer, got string",
   "retryable": false,
-  "fix_hint": "Run `ba describe render.frame` to inspect required fields and types.",
+  "fix_hint": "Call ba_describe {\"command\": \"render.frame\"} to inspect required fields and types.",
   "params": ["params.frame"],
   "details": {"command": "render.frame", "errors": ["params.frame: expected type integer, got string"]},
-  "describe": "Call ba_describe {\"command\": \"render.frame\"} for the full parameter schema."
+  "describe": "Call ba_describe {\"command\": \"render.frame\"} for the full parameter schema (code mode: await tools.ba.ba_describe({command: \"render.frame\"}))."
 }
 ```
+
+Hints carry params objects, never shell quoting. `ba mcp` shows the daemon's `ba describe <command>`
+hints as the `ba_describe` call and leaves out the CLI-only lines: an error's `details.cli`, the
+`cli` of a ready-to-send `{command, params, cli}` fix, and a background acceptance's `cli` (its
+hint names `ba_session_use` instead).
 
 `code` (section 5), `message` and `retryable` are always present. `params` lists the
 failing parameter paths when the error names them; `describe` comes with

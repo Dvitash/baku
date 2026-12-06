@@ -992,7 +992,7 @@ fn tool_errors_are_iserror_with_hint_and_server_survives() {
     ));
     assert_eq!(
         payload["describe"],
-        "Call ba_describe {\"command\": \"session.reset\"} for the full parameter schema."
+        "Call ba_describe {\"command\": \"session.reset\"} for the full parameter schema (code mode: await tools.ba.ba_describe({command: \"session.reset\"}))."
     );
 
     fake.set_result(json!({"pong": true}));
@@ -1405,4 +1405,122 @@ fn rna_set_value_takes_any_json_and_reaches_the_daemon_unchanged() {
         .map(|(_, params)| params["value"].clone())
         .collect();
     assert_eq!(sent, values);
+}
+
+/// MCP shows hints without the CLI's quoting: a daemon error's details.cli and a fix's cli line
+/// are dropped, `ba describe X` becomes the ba_describe call, and a background acceptance names
+/// ba_session_use instead of the CLI's --session line.
+#[test]
+fn mcp_drops_cli_lines_and_names_its_own_tools() {
+    let error = ClientError::new("VALIDATION_ERROR", "'x' is a STRING property")
+        .with_hint("Send rna.set params {\"path\":\"x\",\"value\":\"[\\\"a\\\"]\"}. Run `ba describe test.cmd` for more.")
+        .with_details(json!({"path": "x", "cli": "ba rna.set --json '{}'"}));
+    let mut mcp = server(
+        FakeClient::err(error),
+        vec![test_spec("test.cmd", false, true)],
+    );
+    let responses = roundtrip(
+        &mut mcp,
+        &[
+            json!({"jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": {"name": "test_cmd", "arguments": {}}}),
+        ],
+    );
+    let error = text_payload(&responses[0]);
+    assert_eq!(error["details"], json!({"path": "x"}));
+    let hint = error["fix_hint"].as_str().unwrap();
+    assert!(
+        hint.ends_with("Call ba_describe {\"command\": \"test.cmd\"} for more."),
+        "{hint}"
+    );
+    assert!(
+        error["describe"]
+            .as_str()
+            .unwrap()
+            .contains("tools.ba.ba_describe({command: \"test.cmd\"})")
+    );
+
+    let fake = FakeClient::ok(json!({
+        "ok": false,
+        "issues": [{"code": "invalid_driver", "fix": {"command": "rna.set", "params": {"path": "x", "value": 1}, "cli": "ba rna.set --json '{}'"}}]
+    }));
+    let mut mcp = server(fake.clone(), vec![test_spec("test.cmd", false, false)]);
+    let call = json!({"jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": {"name": "test_cmd", "arguments": {}}});
+    let result = text_payload(&roundtrip(&mut mcp, std::slice::from_ref(&call))[0]);
+    assert_eq!(
+        result["issues"][0]["fix"],
+        json!({"command": "rna.set", "params": {"path": "x", "value": 1}})
+    );
+
+    fake.set_result(json!({
+        "accepted": true, "background": true, "job_id": "job-000001", "session": "shots",
+        "hint": "Call job.wait. Do other scene work in another session meanwhile; job calls for this job go to this session.",
+        "cli": "ba --session <other> <command> works in another session meanwhile."
+    }));
+    let accepted = text_payload(&roundtrip(&mut mcp, &[call])[0]);
+    assert!(accepted.get("cli").is_none(), "{accepted}");
+    let hint = accepted["hint"].as_str().unwrap();
+    assert!(
+        hint.contains(
+            "Use ba_session_use {\"name\": \"<other>\"} to work in another session meanwhile"
+        ) && hint.contains("ba_session_use {\"name\": \"shots\"} to come back for job_wait"),
+        "{hint}"
+    );
+}
+
+/// A server with session use lists ba_session_use and switches clients: the one switched away
+/// from is kept (its daemon and jobs keep running) and comes back on the way back.
+#[test]
+fn session_use_switches_and_parks_clients() {
+    let first = FakeClient::ok(json!({"session_id": "a"}));
+    let made: Arc<Mutex<Vec<String>>> = Arc::default();
+    let mut mcp = server(first.clone(), vec![test_spec("test.cmd", false, false)]);
+    let log = made.clone();
+    mcp.enable_session_use(
+        "a",
+        Box::new(move |name| {
+            log.lock().unwrap().push(name.to_string());
+            Box::new(FakeClient::ok(json!({"session_id": name})))
+        }),
+    );
+    let call = |id: u64, name: &str, arguments: Value| json!({"jsonrpc": "2.0", "id": id, "method": "tools/call", "params": {"name": name, "arguments": arguments}});
+    let responses = roundtrip(
+        &mut mcp,
+        &[
+            json!({"jsonrpc": "2.0", "id": 1, "method": "tools/list"}),
+            call(2, "ba_session_use", json!({"name": "b"})),
+            call(3, "test_cmd", json!({})),
+            call(4, "ba_session_use", json!({"name": "a"})),
+            call(5, "test_cmd", json!({})),
+            call(6, "ba_session_use", json!({"name": "b"})),
+            call(7, "ba_session_use", json!({"name": 5})),
+        ],
+    );
+    let tools = responses[0]["result"]["tools"].as_array().unwrap();
+    assert_eq!(tools.last().unwrap()["name"], "ba_session_use");
+    assert_eq!(
+        text_payload(&responses[1]),
+        json!({"session": "b", "previous": "a"})
+    );
+    assert_eq!(text_payload(&responses[2])["session_id"], "b");
+    assert_eq!(
+        text_payload(&responses[3]),
+        json!({"session": "a", "previous": "b"})
+    );
+    assert_eq!(text_payload(&responses[4])["session_id"], "a");
+    assert_eq!(first.calls().len(), 1);
+    assert_eq!(
+        text_payload(&responses[5]),
+        json!({"session": "b", "previous": "a"})
+    );
+    // b's client was made once and parked while a ran.
+    assert_eq!(*made.lock().unwrap(), vec!["b".to_string()]);
+    assert_eq!(text_payload(&responses[6])["code"], "VALIDATION_ERROR");
+
+    // Without session use the tool is not listed and is an unknown tool.
+    let mut plain = server(
+        FakeClient::ok(json!({})),
+        vec![test_spec("test.cmd", false, false)],
+    );
+    let responses = roundtrip(&mut plain, &[call(1, "ba_session_use", json!({}))]);
+    assert!(responses[0]["error"].is_object(), "{}", responses[0]);
 }

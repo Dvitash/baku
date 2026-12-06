@@ -370,6 +370,15 @@ fn client_scenario(socket: &Path, config_path: &Path) {
             && accept_hint.contains("another session"),
         "the accept hint says the job occupies the session: {accept_hint}"
     );
+    // The CLI's form of the switch is a separate line (ba-mcp names ba_session_use instead).
+    assert_eq!(submitted["session"], "rs15-test");
+    assert_eq!(
+        submitted["cli"],
+        format!(
+            "ba --session <other> <command> works in another session meanwhile; ba --session \
+             rs15-test job.wait --job_id {progress_job} waits for this job."
+        )
+    );
 
     let progress_started = Instant::now();
     let mut watcher = Client::connect_retry(socket, Some(TOKEN));

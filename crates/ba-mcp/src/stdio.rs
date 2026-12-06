@@ -10,14 +10,31 @@ use std::time::Duration;
 ///
 /// The session comes from the argument, then BLENDER_AGENT_SESSION. An explicit
 /// BLENDER_AGENT_SOCKET attaches to an existing daemon; otherwise a daemon may
-/// be started (BLENDER_AGENT_MCP_AUTOSTART=0 disables that).
+/// be started (BLENDER_AGENT_MCP_AUTOSTART=0 disables that). ba_session_use switches this
+/// process to another session, attached or started the same way.
 /// `output_schema` lists each tool's outputSchema (see [`McpServer::set_output_schema`]).
 pub fn run_mcp_stdio(session_id: &str, output_schema: bool) -> i32 {
     let session = session_name(session_id);
     let debug = env_flag("BLENDER_AGENT_MCP_DEBUG").unwrap_or(false);
-    let client = SessionClient::new(session_client_options(&session));
-    let mut server = McpServer::new(Box::new(client));
+    let options = session_client_options(&session);
+    let mut server = McpServer::new(Box::new(SessionClient::new(options.clone())));
     server.set_output_schema(output_schema);
+    server.enable_session_use(
+        &session,
+        Box::new(move |name| {
+            // An explicit BLENDER_AGENT_SOCKET/TOKEN is the starting session's daemon; other
+            // sessions resolve by name and auto-start like the default does.
+            let mut other = SessionClientOptions {
+                session_id: name.to_string(),
+                autostart: env_flag("BLENDER_AGENT_MCP_AUTOSTART").unwrap_or(true),
+                ..options.clone()
+            };
+            if other.socket_path.take().is_some() {
+                other.token = None;
+            }
+            Box::new(SessionClient::new(other))
+        }),
+    );
 
     let stdin = io::stdin();
     let stdout = io::stdout();

@@ -382,3 +382,27 @@ fn rna_set_value_flag_reads_json_then_raw_text() {
     assert_eq!(value("1"), json!(1));
     assert_eq!(value(r#""1""#), json!("1"));
 }
+
+#[test]
+fn an_unknown_flag_names_the_parameter_it_probably_meant() {
+    let error = rejected(
+        run("anim.pose_eval", &["--frames", "[1, 2]"]),
+        Some("--frame"),
+    );
+    assert!(
+        error.message.ends_with("(did you mean frame?)"),
+        "{error:?}"
+    );
+    assert!(
+        error.fix_hint.unwrap().contains("did you mean --frame?"),
+        "hint names the flag"
+    );
+    let error = rejected(
+        run("snapshot.diff", &["--json", r#"{"snapshot": "s1"}"#]),
+        Some("--snapshot"),
+    );
+    assert!(
+        error.fix_hint.unwrap().contains("did you mean --name?"),
+        "hint names the flag"
+    );
+}

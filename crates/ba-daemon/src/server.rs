@@ -496,7 +496,10 @@ fn submit_job(
             "state": record.state.as_str(),
             "priority": priority,
             "priority_label": priority_label,
-            "hint": format!("Call job.wait {{\"job_id\": \"{}\"}} when you need the result (stream_progress: true adds per-frame ProgressEvent frames); job.status only for a one-off peek. Jobs run on this session's actor: its later scene commands wait until the job is done (job.*, session.ping, config.get and pool.status still answer), so do other scene work in another session.", record.id),
+            "session": shared.session_id,
+            "hint": format!("Call job.wait {{\"job_id\": \"{}\"}} when you need the result (stream_progress: true adds per-frame ProgressEvent frames); job.status only for a one-off peek. Jobs run on this session's actor: its later scene commands wait until the job is done (job.*, session.ping, config.get and pool.status still answer), so do other scene work in another session meanwhile; job calls for this job go to this session.", record.id),
+            // CLI-only form (ba-mcp drops it and names its own session switch).
+            "cli": format!("ba --session <other> <command> works in another session meanwhile; ba --session {} job.wait --job_id {} waits for this job.", shared.session_id, record.id),
         }),
         ms(started),
     )

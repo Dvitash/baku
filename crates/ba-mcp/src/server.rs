@@ -5,11 +5,15 @@ use crate::jsonrpc::{
     INVALID_REQUEST, METHOD_NOT_FOUND, PARSE_ERROR, ProtocolError, error_response, response_id,
     result_response, valid_request_id,
 };
-use crate::result::{error_value, tool_error_result, tool_result, validation_error};
-use crate::tools::{DESCRIBE_TOOL, MAX_TOOL_NAME_LEN, ToolIndex, describe_value};
+use crate::result::{error_value, tool_error_result, tool_result, tool_text, validation_error};
+use crate::tools::{
+    DESCRIBE_TOOL, MAX_TOOL_NAME_LEN, SESSION_TOOL, ToolIndex, check_session_name, describe_value,
+    session_tool_definition,
+};
 use ba_protocol::ErrorCode;
 use ba_spec::{CommandSpec, SpecRegistry};
 use serde_json::{Map, Value, json};
+use std::collections::HashMap;
 use std::io::{self, BufRead, Write};
 
 pub const SERVER_NAME: &str = "blender-agent";
@@ -39,6 +43,17 @@ const MAX_MESSAGE_BYTES: usize = 32 * 1024 * 1024;
 /// Receives `notifications/progress` messages while a tools/call runs.
 pub type ProgressSink = Box<dyn FnMut(Value) + Send>;
 
+/// Makes the client for a session name when [`SESSION_TOOL`] switches to it.
+pub type ClientFactory = Box<dyn FnMut(&str) -> Box<dyn RpcClient> + Send>;
+
+/// [`SESSION_TOOL`] answered by the server itself (stdio: one binding per process).
+struct SessionUse {
+    current: String,
+    factory: ClientFactory,
+    /// Clients of the sessions switched away from, kept so their daemons and jobs keep running.
+    parked: HashMap<String, Box<dyn RpcClient>>,
+}
+
 pub struct McpServer {
     client: Box<dyn RpcClient>,
     tools: ToolIndex,
@@ -47,6 +62,7 @@ pub struct McpServer {
     instructions: String,
     progress: Option<ProgressSink>,
     output_schema: bool,
+    sessions: Option<SessionUse>,
 }
 
 impl McpServer {
@@ -75,7 +91,22 @@ impl McpServer {
             instructions: MCP_INSTRUCTIONS.to_string(),
             progress: None,
             output_schema: true,
+            sessions: None,
         }
+    }
+
+    /// List and answer [`SESSION_TOOL`]: the client drives session `current`; switching parks it
+    /// and drives the named session's client (from `factory` on first use) instead.
+    pub fn enable_session_use(&mut self, current: &str, factory: ClientFactory) {
+        self.instructions.push_str(&format!(
+            " This server drives blender-agent session '{current}'; {SESSION_TOOL} {{\"name\": \
+             \"<session>\"}} switches it, e.g. to keep working while a background job holds it."
+        ));
+        self.sessions = Some(SessionUse {
+            current: current.to_string(),
+            factory,
+            parked: HashMap::new(),
+        });
     }
 
     /// Route daemon progress of tools/call requests that carry
@@ -114,6 +145,12 @@ impl McpServer {
 
     pub fn close(&mut self) {
         self.client.close();
+        if let Some(sessions) = self.sessions.as_mut() {
+            sessions
+                .parked
+                .values_mut()
+                .for_each(|client| client.close());
+        }
     }
 
     /// Handle one decoded JSON-RPC message. Returns None for notifications.
@@ -325,6 +362,9 @@ impl McpServer {
             return Err(ProtocolError::invalid_params("'cursor' must be a string"));
         }
         let mut tools = self.tools.definitions();
+        if self.sessions.is_some() {
+            tools.push(session_tool_definition());
+        }
         if !self.output_schema {
             for tool in &mut tools {
                 if let Some(tool) = tool.as_object_mut() {
@@ -365,6 +405,9 @@ impl McpServer {
         if name == DESCRIBE_TOOL {
             return Ok(self.describe(object.get("arguments")));
         }
+        if name == SESSION_TOOL && self.sessions.is_some() {
+            return Ok(self.use_session(object.get("arguments")));
+        }
         let entry = self.tools.resolve(name).ok_or_else(|| {
             let error = self.unknown_command(name);
             ProtocolError::invalid_params(format!("Unknown tool: {name}"))
@@ -404,6 +447,35 @@ impl McpServer {
         }
     }
 
+    /// [`SESSION_TOOL`]: report or switch the session this server drives.
+    fn use_session(&mut self, arguments: Option<&Value>) -> Value {
+        let Some(sessions) = self.sessions.as_mut() else {
+            return tool_error_result(&self.unknown_command(SESSION_TOOL), None);
+        };
+        let name = match arguments.and_then(|arguments| arguments.get("name")) {
+            None | Some(Value::Null) => return tool_text(&json!({"session": sessions.current})),
+            Some(Value::String(name)) => name.as_str(),
+            Some(_) => {
+                let error = ClientError::new("VALIDATION_ERROR", "'name' must be a string");
+                return tool_error_result(&error, None);
+            }
+        };
+        if let Err(error) = check_session_name(name) {
+            return tool_error_result(&error, None);
+        }
+        let previous = sessions.current.clone();
+        if name != previous {
+            let next = match sessions.parked.remove(name) {
+                Some(client) => client,
+                None => (sessions.factory)(name),
+            };
+            let parked = std::mem::replace(&mut self.client, next);
+            sessions.parked.insert(previous.clone(), parked);
+            sessions.current = name.to_string();
+        }
+        tool_text(&json!({"session": name, "previous": previous}))
+    }
+
     /// Answer [`DESCRIBE_TOOL`] from the registry, without the daemon.
     fn describe(&self, arguments: Option<&Value>) -> Value {
         let command = arguments
@@ -413,8 +485,7 @@ impl McpServer {
         match self.tools.resolve(command) {
             Some(entry) => {
                 let value = describe_value(&entry.spec);
-                let text = serde_json::to_string(&value).unwrap_or_else(|_| "null".to_string());
-                json!({"content": [{"type": "text", "text": text}], "structuredContent": value, "isError": false})
+                tool_text(&value)
             }
             None => tool_error_result(&self.unknown_command(command), None),
         }
