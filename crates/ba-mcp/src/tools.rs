@@ -2,8 +2,9 @@
 //!
 //! The registry is the single source of truth: every command becomes one MCP
 //! tool, its description is the registry summary verbatim (what it does and
-//! which neighbour to use instead), and its inputSchema is a compact projection
-//! of the registry parameter schema (see [`input_schema`]). The full spec (long
+//! which neighbour to use instead), its inputSchema is a compact projection of
+//! the registry parameter schema (see [`input_schema`]) and its outputSchema the
+//! same projection of the result schema (see [`output_schema`]). The full spec (long
 //! description, per-parameter text, examples, result schema) stays one call away
 //! in the server-answered [`DESCRIBE_TOOL`], the MCP equivalent of
 //! `ba describe --json`, so tools/list stays small. The daemon still validates
@@ -42,6 +43,37 @@ const KEPT_KEYWORDS: [&str; 10] = [
     "minItems",
     "maxItems",
 ];
+/// The part of [`KEPT_KEYWORDS`] an outputSchema keeps.
+const SHAPE_KEYWORDS: [&str; 4] = ["type", "enum", "const", "required"];
+/// outputSchema nodes at this property depth (1 = a top-level result key) collapse
+/// to their type: deeper structure is in the result itself and in [`DESCRIBE_TOOL`].
+const OUTPUT_MAX_DEPTH: usize = 2;
+
+/// How [`slim`] projects a schema: inputs keep bounds so a client can check a
+/// call; outputs keep only shapes (types, enums, required) to a fixed depth.
+#[derive(Clone, Copy)]
+struct Projection {
+    /// Keep numeric and item-count bounds and short phrases.
+    checks: bool,
+    /// Deepest node that keeps `required`.
+    required_depth: usize,
+    /// Shallowest node a repeat may collapse.
+    dedup_depth: usize,
+    max_depth: usize,
+}
+
+const INPUT: Projection = Projection {
+    checks: true,
+    required_depth: usize::MAX,
+    dedup_depth: 2,
+    max_depth: usize::MAX,
+};
+const OUTPUT: Projection = Projection {
+    checks: false,
+    required_depth: 0,
+    dedup_depth: 1,
+    max_depth: OUTPUT_MAX_DEPTH,
+};
 
 #[derive(Debug, Clone)]
 pub struct ToolEntry {
@@ -163,13 +195,13 @@ pub fn input_schema(spec: &CommandSpec) -> Value {
         Value::Object(object) => object.clone(),
         _ => Map::new(),
     };
-    merge_root_alternatives(&mut root);
+    merge_root_alternatives(&mut root, false);
     if let Some(Value::Object(props)) = root.get_mut("properties") {
         for key in JOB_OPTION_KEYS {
             props.remove(key);
         }
     }
-    let mut schema = slim(&Value::Object(root), 0, &mut BTreeSet::new());
+    let mut schema = slim(&Value::Object(root), 0, &mut BTreeSet::new(), INPUT);
     schema["type"] = json!("object");
     if !schema.get("properties").is_some_and(Value::is_object) {
         schema["properties"] = json!({});
@@ -189,9 +221,52 @@ pub fn input_schema(spec: &CommandSpec) -> Value {
     schema
 }
 
-/// Fold root `anyOf`/`oneOf` branches into the root `properties` (first definition
-/// wins) and keep as required only what the root or every branch requires.
-fn merge_root_alternatives(root: &mut Map<String, Value>) {
+/// What a long-running tool returns instead of its result when called with
+/// `background: true` (the daemon's job acceptance).
+fn job_accepted_schema() -> Value {
+    json!({
+        "type": "object",
+        "properties": {
+            "accepted": {"type": "boolean"},
+            "background": {"const": true},
+            "job_id": {"type": "string"},
+            "state": {"type": "string"}
+        },
+        "required": ["background", "job_id"]
+    })
+}
+
+/// The MCP outputSchema of a command: its registry result schema projected like
+/// [`input_schema`], never stricter, so every result the daemon's result_schema
+/// accepts validates here and is the tool's `structuredContent` as it is.
+///
+/// - Root alternatives merge into one object; a key the branches type differently
+///   becomes the union of their types, and only keys every branch requires stay
+///   required.
+/// - Kept: type, enum and const down to [`OUTPUT_MAX_DEPTH`], and the root's
+///   required keys; deeper nodes and repeated subschemas collapse to their type.
+///   Descriptions, bounds and closed objects are dropped.
+/// - Tools that list the job options may also return the job acceptance, so their
+///   schema is `anyOf` [result, acceptance] under `type: object`.
+pub fn output_schema(spec: &CommandSpec) -> Value {
+    let mut root = match &spec.result_schema {
+        Value::Object(object) => object.clone(),
+        _ => Map::new(),
+    };
+    merge_root_alternatives(&mut root, true);
+    let mut schema = slim(&Value::Object(root), 0, &mut BTreeSet::new(), OUTPUT);
+    schema["type"] = json!("object");
+    if accepts_job_options(&spec.name) && LONG_RUNNING_COMMANDS.contains(&spec.name.as_str()) {
+        schema = json!({"type": "object", "anyOf": [schema, job_accepted_schema()]});
+    }
+    schema
+}
+
+/// Fold root `anyOf`/`oneOf` branches into the root `properties` and keep as
+/// required only what the root or every branch requires. A key defined twice keeps
+/// its first definition, or with `widen` the union of both definitions' types when
+/// they differ.
+fn merge_root_alternatives(root: &mut Map<String, Value>, widen: bool) {
     for combinator in ["anyOf", "oneOf"] {
         let Some(Value::Array(branches)) = root.remove(combinator) else {
             continue;
@@ -204,7 +279,15 @@ fn merge_root_alternatives(root: &mut Map<String, Value>) {
         for branch in &branches {
             if let Some(Value::Object(branch_props)) = branch.get("properties") {
                 for (key, value) in branch_props {
-                    props.entry(key.clone()).or_insert_with(|| value.clone());
+                    match props.get_mut(key) {
+                        None => {
+                            props.insert(key.clone(), value.clone());
+                        }
+                        Some(prev) if widen && prev != value => {
+                            *prev = collapsed(&json!({"anyOf": [prev.clone(), value]}));
+                        }
+                        Some(_) => {}
+                    }
                 }
             }
             let required: BTreeSet<String> = string_set(branch.get("required"));
@@ -235,11 +318,14 @@ fn string_set(value: Option<&Value>) -> BTreeSet<String> {
 
 /// Compact copy of one schema node; `depth` counts property nesting (1 = a
 /// top-level parameter).
-fn slim(node: &Value, depth: usize, seen: &mut BTreeSet<String>) -> Value {
+fn slim(node: &Value, depth: usize, seen: &mut BTreeSet<String>, proj: Projection) -> Value {
     let Value::Object(object) = node else {
         return node.clone();
     };
-    if depth > 1 {
+    if depth >= proj.max_depth {
+        return collapsed(node);
+    }
+    if depth >= proj.dedup_depth {
         let key = node.to_string();
         if key.len() >= MIN_DEDUP_BYTES && !seen.insert(key) {
             return collapsed(node);
@@ -248,7 +334,7 @@ fn slim(node: &Value, depth: usize, seen: &mut BTreeSet<String>) -> Value {
     let mut out = Map::new();
     for (key, value) in object {
         match key.as_str() {
-            "description" if depth == 1 => {
+            "description" if depth == 1 && proj.checks => {
                 if let Some(phrase) = value.as_str().and_then(short_phrase) {
                     out.insert(key.clone(), json!(phrase));
                 }
@@ -261,7 +347,7 @@ fn slim(node: &Value, depth: usize, seen: &mut BTreeSet<String>) -> Value {
                     .as_object()
                     .into_iter()
                     .flatten()
-                    .map(|(name, prop)| (name.clone(), slim(prop, depth + 1, seen)))
+                    .map(|(name, prop)| (name.clone(), slim(prop, depth + 1, seen, proj)))
                     .collect();
                 out.insert(key.clone(), Value::Object(props));
             }
@@ -273,18 +359,21 @@ fn slim(node: &Value, depth: usize, seen: &mut BTreeSet<String>) -> Value {
                 out.insert(key.clone(), collapsed(&json!({"anyOf": tuple})));
             }
             "items" | "additionalProperties" if value.is_object() => {
-                out.insert(key.clone(), slim(value, depth, seen));
+                out.insert(key.clone(), slim(value, depth, seen, proj));
             }
             "anyOf" | "oneOf" => {
                 let branches = value
                     .as_array()
                     .into_iter()
                     .flatten()
-                    .map(|branch| slim(branch, depth, seen))
+                    .map(|branch| slim(branch, depth, seen, proj))
                     .collect();
                 out.insert("anyOf".into(), Value::Array(branches));
             }
-            _ if KEPT_KEYWORDS.contains(&key.as_str()) => {
+            "required" if depth > proj.required_depth => {}
+            _ if KEPT_KEYWORDS.contains(&key.as_str())
+                && (proj.checks || SHAPE_KEYWORDS.contains(&key.as_str())) =>
+            {
                 out.insert(key.clone(), value.clone());
             }
             _ => {}
@@ -365,6 +454,7 @@ pub fn tool_definition(entry: &ToolEntry) -> Value {
         "title": spec.name,
         "description": spec.summary,
         "inputSchema": input_schema(spec),
+        "outputSchema": output_schema(spec),
         "annotations": {
             "readOnlyHint": !spec.mutating,
             "openWorldHint": false
@@ -382,7 +472,26 @@ fn describe_tool_definition() -> Value {
             "properties": {"command": {"type": "string", "description": "Command or tool name, e.g. render.frame"}},
             "required": ["command"]
         },
+        "outputSchema": describe_output_schema(),
         "annotations": {"readOnlyHint": true, "openWorldHint": false}
+    })
+}
+
+/// The keys of [`describe_value`] a script reads; the spec's other fields pass through.
+pub fn describe_output_schema() -> Value {
+    json!({
+        "type": "object",
+        "properties": {
+            "name": {"type": "string"},
+            "mcp_name": {"type": "string"},
+            "summary": {"type": "string"},
+            "description": {"type": "string"},
+            "params_schema": {"type": "object"},
+            "result_schema": {"type": "object"},
+            "examples": {"type": "array"},
+            "mutating": {"type": "boolean"}
+        },
+        "required": ["name", "mcp_name", "params_schema", "result_schema"]
     })
 }
 

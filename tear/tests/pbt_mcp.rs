@@ -347,7 +347,8 @@ fn model_object(obj: &Map<String, Value>) -> Option<Expect> {
             let args = match p.get("arguments") {
                 None | Some(Value::Null) => json!({}),
                 Some(a @ Value::Object(_)) => a.clone(),
-                Some(_) => return err(INVALID_PARAMS),
+                // Rejected by ba-mcp itself as a VALIDATION_ERROR tool error, not forwarded.
+                Some(_) => return Some(Expect::Ok(id, None)),
             };
             Some(Expect::Ok(id, Some((spec.name.clone(), args))))
         }
@@ -435,8 +436,10 @@ fn check_response(response: &Value, expect: &Expect) -> Result<Option<(String, V
     }
 }
 
-/// A tools/call result: a text block with the daemon's result, or for a failed command
-/// isError: true and the error payload server.rs builds ({ok:false, code, message, error, ...}).
+/// A tools/call result: structuredContent is the daemon's result and the text block the same
+/// JSON; for a failed command isError: true, structuredContent is the error object result.rs
+/// builds ({ok:false, code, message, retryable, fix_hint, params, details, ...}) and the text a
+/// `CODE: ...` line followed by that object as JSON.
 fn check_tool_result(cmd: &str, args: &Value, result: &Value) -> Result<(), String> {
     let schema = &registry().get(cmd).expect("registered").params_schema;
     let errs = validate_params(args, schema);
@@ -446,8 +449,23 @@ fn check_tool_result(cmd: &str, args: &Value, result: &Value) -> Result<(), Stri
     let text = result["content"][0]["text"]
         .as_str()
         .ok_or(format!("{cmd}: tool result without a text block: {result}"))?;
-    let payload: Value =
-        serde_json::from_str(text).map_err(|e| format!("{cmd}: text is not JSON ({e}): {text}"))?;
+    let payload = result["structuredContent"].clone();
+    let json_text = if result["isError"] == json!(true) {
+        let (line, json) = text
+            .split_once('\n')
+            .ok_or(format!("{cmd}: error text without a JSON line: {text}"))?;
+        if !line.starts_with(&format!("{}: ", payload["code"].as_str().unwrap_or("?"))) {
+            return Err(format!("{cmd}: error line does not lead with the code: {line}"));
+        }
+        json
+    } else {
+        text
+    };
+    let parsed: Value = serde_json::from_str(json_text)
+        .map_err(|e| format!("{cmd}: text is not JSON ({e}): {text}"))?;
+    if parsed != payload {
+        return Err(format!("{cmd}: text and structuredContent differ: {result}"));
+    }
     if errs.is_empty() {
         if result["isError"] != json!(false) || payload != fake_result() {
             return Err(format!("{cmd}: expected the command's result: {result}"));
@@ -457,11 +475,9 @@ fn check_tool_result(cmd: &str, args: &Value, result: &Value) -> Result<(), Stri
     let shape_ok = result["isError"] == json!(true)
         && payload["ok"] == json!(false)
         && payload["code"] == json!("VALIDATION_ERROR")
-        && payload["error"]["code"] == json!("VALIDATION_ERROR")
+        && payload["retryable"] == json!(false)
         && payload["message"].is_string()
-        && payload["message"] == payload["error"]["message"]
         && payload["details"]["errors"] == json!(errs)
-        && payload["error"]["details"] == payload["details"]
         && payload["fix_hint"].is_string();
     if !shape_ok {
         return Err(format!(

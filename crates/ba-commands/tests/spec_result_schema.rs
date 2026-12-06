@@ -15,6 +15,10 @@
 //! small generated fixture, so each safe command produces at least one real
 //! result to validate. The side-effecting pool and bake commands are validated
 //! by `spec_result_schema_effects.rs` (and `spec_result_schema_gpu.rs`).
+//!
+//! Each result is also wrapped as the MCP server returns it, and its
+//! `structuredContent` must validate against the tool's projected outputSchema
+//! (`ba_mcp::tools::output_schema`), which strict MCP clients enforce.
 
 use ba_commands::handlers::config::set_config_path_override;
 use ba_commands::{HandlerRegistry, SessionState};
@@ -171,6 +175,19 @@ fn build_fixture(
     }
 }
 
+/// Problems of `result` against the command's result_schema, then of its MCP
+/// structuredContent against the projected outputSchema.
+fn schema_errors(spec: &CommandSpec, result: &Value) -> Vec<String> {
+    let mut errs = ba_spec::validator::validate_params(result, &spec.result_schema);
+    let structured = ba_mcp::result::tool_result(spec, result)["structuredContent"].clone();
+    errs.extend(
+        ba_spec::validator::validate_params(&structured, &ba_mcp::tools::output_schema(spec))
+            .into_iter()
+            .map(|err| format!("MCP outputSchema: {err}")),
+    );
+    errs
+}
+
 /// Run one example. Returns the result on success or a short error description.
 fn run_example(
     spec: &CommandSpec,
@@ -252,8 +269,7 @@ fn every_safe_command_result_matches_its_result_schema() {
                     Ok(result) => {
                         command_results += 1;
                         results += 1;
-                        let errs =
-                            ba_spec::validator::validate_params(&result, &spec.result_schema);
+                        let errs = schema_errors(spec, &result);
                         if !errs.is_empty() {
                             drift.entry(spec.name.clone()).or_default().push(format!(
                                 "example {index} {}: {}\n  result: {}",
@@ -290,7 +306,7 @@ fn every_safe_command_result_matches_its_result_schema() {
         let result = handlers
             .dispatch(cmd, &params, &engine, &mut state, &mut cfg, &specs)
             .unwrap_or_else(|error| panic!("{cmd} failed: {} ({:?})", error.message, error.code));
-        let errs = ba_spec::validator::validate_params(&result, &spec.result_schema);
+        let errs = schema_errors(spec, &result);
         assert!(
             errs.is_empty(),
             "{cmd} result does not match its result_schema: {}\n  result: {}",

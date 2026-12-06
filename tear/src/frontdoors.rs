@@ -617,10 +617,14 @@ impl McpCall {
         self.raw.as_ref()?.get("result")?.get("isError")?.as_bool()
     }
 
-    /// The JSON payload of a tool result's first text block.
+    /// A tool result's structuredContent (the result, or the error object), else the JSON
+    /// of its first text block.
     fn payload(&self) -> Option<Value> {
-        let content = self.raw.as_ref()?.get("result")?.get("content")?;
-        parse_json(content.as_array()?.first()?.get("text")?.as_str()?)
+        let result = self.raw.as_ref()?.get("result")?;
+        if let Some(structured) = result.get("structuredContent") {
+            return Some(structured.clone());
+        }
+        parse_json(result.get("content")?.as_array()?.first()?.get("text")?.as_str()?)
     }
 
     fn protocol_code(&self) -> Option<i64> {

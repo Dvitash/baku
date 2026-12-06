@@ -1,12 +1,13 @@
 //! Pure-Rust stdio MCP JSON-RPC 2.0 server.
 
 use crate::client::{ClientError, RpcClient};
-use crate::image::image_content;
 use crate::jsonrpc::{
     INVALID_REQUEST, METHOD_NOT_FOUND, PARSE_ERROR, ProtocolError, error_response, response_id,
     result_response, valid_request_id,
 };
+use crate::result::{error_value, tool_error_result, tool_result, validation_error};
 use crate::tools::{DESCRIBE_TOOL, MAX_TOOL_NAME_LEN, ToolIndex, describe_value};
+use ba_protocol::ErrorCode;
 use ba_spec::{CommandSpec, SpecRegistry};
 use serde_json::{Map, Value, json};
 use std::io::{self, BufRead, Write};
@@ -22,11 +23,15 @@ pub const SUPPORTED_PROTOCOL_VERSIONS: &[&str] =
     &["2024-11-05", "2025-03-26", "2025-06-18", "2025-11-25"];
 
 pub const MCP_INSTRUCTIONS: &str = "blender-agent exposes one tool per blender-agent command \
-(title = command name). Every tool returns a JSON document in a text content block; commands \
-that render attach an inline PNG image content block as well. Tool schemas are compact: call \
-ba_describe {\"command\": \"<name>\"} for a command's full parameter text, examples, side \
-effects and cost. Any tool except job_* also accepts background: true (plus priority, job_name) \
-to run as a job; follow with job_wait or job_status. Prefer scene_inspect before mutating and \
+(title = command name). Every tool returns its result as structuredContent (typed by the \
+tool's outputSchema) and as JSON text; commands that render attach an inline PNG image \
+content block as well. A failed call has isError true, structuredContent {code, message, \
+retryable, fix_hint, params, details}, and text: a line starting with the code (\"NOT_FOUND: \
+...\"), then that object as JSON. Tool schemas are \
+compact: call ba_describe {\"command\": \"<name>\"} for a command's full parameter text, \
+examples, result schema, side effects and cost. Tools that list background (renders, bakes, \
+python, import/export, open/save) run as a job with background: true (plus priority, \
+job_name) and return {job_id}; follow with job_wait. Prefer scene_inspect before mutating and \
 snapshot_save before risky edits.";
 
 const MAX_MESSAGE_BYTES: usize = 32 * 1024 * 1024;
@@ -344,18 +349,19 @@ impl McpServer {
             return Ok(self.describe(object.get("arguments")));
         }
         let entry = self.tools.resolve(name).ok_or_else(|| {
+            let error = self.unknown_command(name);
             ProtocolError::invalid_params(format!("Unknown tool: {name}"))
-                .with_data(json!({"name": name}))
+                .with_data(error_value(&error, None))
         })?;
         let spec = entry.spec.clone();
 
         let arguments = match object.get("arguments") {
             None | Some(Value::Null) => json!({}),
             Some(Value::Object(arguments)) => Value::Object(arguments.clone()),
-            Some(_) => {
-                return Err(ProtocolError::invalid_params(
-                    "'arguments' must be an object",
-                ));
+            Some(other) => {
+                let errors = ba_spec::validate_params(other, &spec.params_schema);
+                let error = validation_error(&spec.name, &errors);
+                return Ok(tool_error_result(&error, Some(&spec.name)));
             }
         };
 
@@ -389,30 +395,32 @@ impl McpServer {
             .unwrap_or_default();
         match self.tools.resolve(command) {
             Some(entry) => {
-                let text = serde_json::to_string(&describe_value(&entry.spec))
-                    .unwrap_or_else(|_| "null".to_string());
-                json!({"content": [{"type": "text", "text": text}], "isError": false})
+                let value = describe_value(&entry.spec);
+                let text = serde_json::to_string(&value).unwrap_or_else(|_| "null".to_string());
+                json!({"content": [{"type": "text", "text": text}], "structuredContent": value, "isError": false})
             }
-            None => {
-                let prefix = command.split(['.', '_']).next().unwrap_or_default();
-                let suggestions: Vec<&str> = self
-                    .tools
-                    .entries()
-                    .iter()
-                    .filter(|entry| !prefix.is_empty() && entry.spec.name.starts_with(prefix))
-                    .map(|entry| entry.spec.name.as_str())
-                    .collect();
-                let error = ClientError::new(
-                    "UNKNOWN_COMMAND",
-                    format!("Unknown command '{command}'"),
-                )
-                .with_hint(
-                    "Pass a command or tool name from tools/list, e.g. {\"command\": \"render.frame\"}.",
-                )
-                .with_details(json!({"command": command, "suggestions": suggestions}));
-                tool_error_result(&error, None)
-            }
+            None => tool_error_result(&self.unknown_command(command), None),
         }
+    }
+
+    /// UNKNOWN_COMMAND for a name no tool resolves, with same-prefix suggestions.
+    fn unknown_command(&self, command: &str) -> ClientError {
+        let prefix = command.split(['.', '_']).next().unwrap_or_default();
+        let suggestions: Vec<&str> = self
+            .tools
+            .entries()
+            .iter()
+            .filter(|entry| !prefix.is_empty() && entry.spec.name.starts_with(prefix))
+            .map(|entry| entry.spec.name.as_str())
+            .collect();
+        ClientError::new(
+            ErrorCode::UnknownCommand.as_str(),
+            format!("Unknown command '{command}'"),
+        )
+        .with_hint(
+            "Pass a command or tool name from tools/list, e.g. {\"command\": \"render.frame\"}.",
+        )
+        .with_details(json!({"command": command, "suggestions": suggestions}))
     }
 }
 
@@ -438,63 +446,6 @@ fn optional_object(params: Value, label: &str) -> Result<Map<String, Value>, Pro
             "{label} must be an object"
         ))),
     }
-}
-
-fn tool_result(spec: &CommandSpec, result: &Value) -> Value {
-    let text = serde_json::to_string(result).unwrap_or_else(|_| "null".to_string());
-    let mut content = vec![json!({"type": "text", "text": text})];
-    if spec.returns_image
-        && let Some(image) = image_content(result)
-    {
-        content.push(image);
-    }
-    json!({"content": content, "isError": false})
-}
-
-/// `command` is the called command; a validation error then points at
-/// [`DESCRIBE_TOOL`] for the full schema the compact inputSchema leaves out.
-fn tool_error_result(error: &ClientError, command: Option<&str>) -> Value {
-    let mut nested = json!({
-        "code": error.code,
-        "message": error.message,
-    });
-    if let Some(hint) = &error.fix_hint {
-        nested["fix_hint"] = json!(hint);
-    }
-    if let Some(details) = &error.details {
-        nested["details"] = details.clone();
-    }
-
-    let mut payload = json!({
-        "ok": false,
-        "code": error.code,
-        "message": error.message,
-        "error": nested,
-    });
-    if let Some(hint) = &error.fix_hint {
-        payload["fix_hint"] = json!(hint);
-    }
-    if let Some(details) = &error.details {
-        payload["details"] = details.clone();
-    }
-    if let Some(command) = command
-        && error.code == "VALIDATION_ERROR"
-    {
-        payload["describe"] = json!(format!(
-            "Call {DESCRIBE_TOOL} {{\"command\": \"{command}\"}} for the full parameter schema."
-        ));
-    }
-
-    let text = serde_json::to_string(&payload).unwrap_or_else(|_| {
-        format!(
-            "{{\"ok\":false,\"code\":\"{}\",\"message\":\"{}\"}}",
-            error.code, error.message
-        )
-    });
-    json!({
-        "content": [{"type": "text", "text": text}],
-        "isError": true,
-    })
 }
 
 fn write_response<W: Write>(output: &mut W, response: &Value) -> io::Result<()> {

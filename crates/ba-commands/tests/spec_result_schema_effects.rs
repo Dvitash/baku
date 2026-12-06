@@ -42,14 +42,23 @@ impl Harness {
             .unwrap_or_else(|error| panic!("{cmd} {params}: {error:?}"))
     }
 
-    /// Dispatch and check the result against the command's result_schema.
+    /// Dispatch and check the result against the command's result_schema and its
+    /// MCP structuredContent against the projected outputSchema.
     fn checked(&mut self, cmd: &str, params: Value) -> Value {
         let result = self.call(cmd, params.clone());
-        let schema = &self.specs.get(cmd).expect("spec").result_schema;
-        let errors = ba_spec::validator::validate_params(&result, schema);
+        let spec = self.specs.get(cmd).expect("spec");
+        let errors = ba_spec::validator::validate_params(&result, &spec.result_schema);
         assert!(
             errors.is_empty(),
             "{cmd} {params} result does not match its result_schema: {}\nresult: {result}",
+            errors.join("; ")
+        );
+        let structured = ba_mcp::result::tool_result(spec, &result)["structuredContent"].clone();
+        let errors =
+            ba_spec::validator::validate_params(&structured, &ba_mcp::tools::output_schema(spec));
+        assert!(
+            errors.is_empty(),
+            "{cmd} {params} structuredContent does not match its MCP outputSchema: {}",
             errors.join("; ")
         );
         result

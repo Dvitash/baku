@@ -607,18 +607,10 @@ and keep the transform); info never makes `ok` false.
 ## 12. Errors and recovery
 
 Every error has a stable code and, usually, a `fix_hint`. Read both; do not retry the
-same call unchanged.
-
-| Code | Meaning | Next move |
-| --- | --- | --- |
-| `VALIDATION_ERROR` | Params failed the command's JSON Schema. | `ba describe <command>`, fix the field. |
-| `NOT_FOUND` | Object/material/snapshot/file does not exist. | Inspect live names (`scene.inspect`, `material.list`, `snapshot.list`). |
-| `INVALID_STATE` | Wrong object type, missing camera, failed poll. | Fix prerequisites before retrying. |
-| `DRIVER_UNSAFE` | Driver needs Python but `allow_python_expr` is false. | Rewrite as simple arithmetic. |
-| `UNKNOWN_COMMAND` | Not in this build's registry. | `ba commands`; the package may not be merged. |
-| `BLENDER_ERROR` / `INTERNAL_ERROR` | Blender or daemon bug. | Restore the last snapshot, keep details, report it. |
-| `AUTH_ERROR` / `PARSE_ERROR` | Session token or malformed request. | Fix client/session wiring, not the scene. |
-| `TIMEOUT` / `JOB_CANCELLED` | Job exceeded its deadline or was cancelled. | Check `job.status`, restore a snapshot, retry smaller. |
+same call unchanged unless the code is retryable (`BLENDER_ERROR`, `TIMEOUT`,
+`INTERNAL_ERROR`, MCP `CONNECTION_ERROR`). docs/PROTOCOL.md section 5 lists every
+code with its meaning and typical fix; section 6 shows the MCP error object
+(`code`, `message`, `retryable`, `fix_hint`, failing `params`, `details`).
 
 **GPU out of memory during a render.** On a shared GPU, EEVEE can fail to allocate
 its shadow atlas or buffers and still write a frame, which then looks wrong: unlit
@@ -668,6 +660,11 @@ discards its snapshots, crashed daemons' included.
   `_meta.progressToken` with `job_wait {"stream_progress": true}` to get
   `notifications/progress` over SSE. README, "MCP over HTTP", has token and security
   details.
+- MCP results are `structuredContent` (typed by each tool's `outputSchema`, so code
+  mode can chain `(await tools.ba.scene_inspect({})).objects`) and the same JSON as
+  text. A failed call's text starts with its code (`NOT_FOUND: ...`), then the error
+  object as JSON on the next line; OpenCode code mode throws that text as the Error
+  message (docs/PROTOCOL.md section 6).
 
 ## 14. Anti-patterns
 

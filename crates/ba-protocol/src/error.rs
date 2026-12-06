@@ -25,6 +25,21 @@ pub enum ErrorCode {
 }
 
 impl ErrorCode {
+    /// Every code, in declaration order (docs/PROTOCOL.md section 5 lists each).
+    pub const ALL: [ErrorCode; 11] = [
+        Self::AuthError,
+        Self::ParseError,
+        Self::UnknownCommand,
+        Self::ValidationError,
+        Self::NotFound,
+        Self::InvalidState,
+        Self::DriverUnsafe,
+        Self::BlenderError,
+        Self::JobCancelled,
+        Self::Timeout,
+        Self::InternalError,
+    ];
+
     /// Wire representation (matches the serde rename).
     pub fn as_str(self) -> &'static str {
         match self {

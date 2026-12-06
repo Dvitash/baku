@@ -13,7 +13,7 @@ use ba_mcp::client::{
     BlenderClient, ClientError, RpcClient, SessionClient, SessionClientOptions, launch_config,
     resolve_session_target,
 };
-use ba_mcp::tools::{DESCRIBE_TOOL, input_schema, json_types};
+use ba_mcp::tools::{DESCRIBE_TOOL, input_schema, json_types, output_schema};
 use ba_mcp::{McpServer, SERVER_NAME, SERVER_VERSION, tool_count};
 use ba_protocol::error::{ErrorBody, ErrorCode};
 use ba_protocol::{Request, Response, read_frame, write_frame};
@@ -146,11 +146,20 @@ fn serve_text(server: &mut McpServer, input: &str) -> Vec<Value> {
         .collect()
 }
 
+/// A tool result's structuredContent, checked against its text block: the same
+/// JSON on success; on error, a `CODE: ...` line and then the same JSON.
 fn text_payload(response: &Value) -> Value {
-    let text = response["result"]["content"][0]["text"]
-        .as_str()
-        .expect("text content");
-    serde_json::from_str(text).unwrap()
+    let result = &response["result"];
+    let text = result["content"][0]["text"].as_str().expect("text content");
+    let structured = result["structuredContent"].clone();
+    if result["isError"] == true {
+        let (line, json) = text.split_once('\n').expect("two lines");
+        assert!(line.starts_with(&format!("{}: ", structured["code"].as_str().unwrap())));
+        assert_eq!(serde_json::from_str::<Value>(json).unwrap(), structured);
+    } else {
+        assert_eq!(serde_json::from_str::<Value>(text).unwrap(), structured);
+    }
+    structured
 }
 
 fn initialize_message(version: &str) -> Value {
@@ -272,6 +281,7 @@ fn tools_list_is_generated_from_registry() {
         assert_eq!(tool["description"], spec.summary);
         assert_eq!(tool["inputSchema"], input_schema(spec));
         assert_eq!(tool["inputSchema"]["type"], "object");
+        assert_eq!(tool["outputSchema"], output_schema(spec));
         assert_eq!(tool["annotations"]["readOnlyHint"], !spec.mutating);
         assert_eq!(tool["annotations"]["openWorldHint"], false);
         assert!(
@@ -283,38 +293,105 @@ fn tools_list_is_generated_from_registry() {
 
 /// Per-tool regression guard on the compact JSON of tools/list (o200k_base counts
 /// about one token per 4.1 bytes of it). The total grows with every new command, so
-/// it is only printed; each tool and the average tool size are capped.
+/// it is only printed; each tool and the average tool size are capped, the
+/// outputSchema separately from the rest of the tool.
 #[test]
 fn tools_list_tools_stay_compact() {
     // About 1,500 tokens.
     const MAX_TOOL_BYTES: usize = 6_000;
     // About 908 bytes per tool when the cap was set.
     const MAX_AVERAGE_TOOL_BYTES: usize = 1_000;
+    // About 750 tokens; the largest (render.contact_sheet) was 2,937 bytes.
+    const MAX_OUTPUT_SCHEMA_BYTES: usize = 3_500;
+    // About 740 bytes per outputSchema when the cap was set.
+    const MAX_AVERAGE_OUTPUT_SCHEMA_BYTES: usize = 850;
     let tools = ba_mcp::tool_definitions();
     let total = serde_json::to_string(&json!({"tools": tools}))
         .unwrap()
         .len();
-    let sizes: Vec<(usize, &str)> = tools
-        .iter()
-        .map(|tool| (tool.to_string().len(), tool["name"].as_str().unwrap()))
-        .collect();
-    let (largest, largest_name) = sizes.iter().copied().max().unwrap();
-    let average = sizes.iter().map(|(bytes, _)| bytes).sum::<usize>() / sizes.len();
-    println!(
-        "tools/list: {total} bytes, {} tools, average {average} bytes/tool, largest {largest_name} {largest} bytes",
-        sizes.len()
-    );
+    let mut sizes = Vec::new();
+    let mut output_sizes = Vec::new();
+    for tool in &tools {
+        let name = tool["name"].as_str().unwrap();
+        let output = tool["outputSchema"].to_string().len();
+        let mut rest = tool.clone();
+        rest.as_object_mut().unwrap().remove("outputSchema");
+        sizes.push((rest.to_string().len(), name));
+        output_sizes.push((output, name));
+    }
     let fix = "keep long text in the spec's description, which ba_describe serves";
-    for (bytes, name) in &sizes {
+    let output_fix =
+        "deep or repeated result structure collapses to its type (tools::output_schema)";
+    for (label, sizes, cap, average_cap, fix) in [
+        (
+            "tools without outputSchema",
+            &sizes,
+            MAX_TOOL_BYTES,
+            MAX_AVERAGE_TOOL_BYTES,
+            fix,
+        ),
+        (
+            "outputSchemas",
+            &output_sizes,
+            MAX_OUTPUT_SCHEMA_BYTES,
+            MAX_AVERAGE_OUTPUT_SCHEMA_BYTES,
+            output_fix,
+        ),
+    ] {
+        let sum: usize = sizes.iter().map(|(bytes, _)| bytes).sum();
+        let (largest, largest_name) = sizes.iter().copied().max().unwrap();
+        let average = sum / sizes.len();
+        println!(
+            "{label}: {sum} bytes, {} tools, average {average} bytes, largest {largest_name} {largest} bytes",
+            sizes.len()
+        );
+        for (bytes, name) in sizes {
+            assert!(
+                *bytes <= cap,
+                "{label} {name}: {bytes} bytes (cap {cap}): {fix}"
+            );
+        }
         assert!(
-            *bytes <= MAX_TOOL_BYTES,
-            "{name}: {bytes} bytes (cap {MAX_TOOL_BYTES}): {fix}"
+            average <= average_cap,
+            "{label}: average {average} bytes (cap {average_cap}): {fix}"
         );
     }
-    assert!(
-        average <= MAX_AVERAGE_TOOL_BYTES,
-        "average tool is {average} bytes (cap {MAX_AVERAGE_TOOL_BYTES}): {fix}"
-    );
+    println!("tools/list: {total} bytes");
+}
+
+/// Every outputSchema is a plain JSON Schema 2020-12 object schema (no $ref); a
+/// root `anyOf` only for tools that may return a job acceptance instead.
+#[test]
+fn every_output_schema_is_plain_json_schema_2020_12() {
+    let mut errs = Vec::new();
+    for tool in ba_mcp::tool_definitions() {
+        let name = tool["name"].as_str().unwrap();
+        let schema = &tool["outputSchema"];
+        assert_eq!(schema["type"], "object", "{name}");
+        assert!(!schema.to_string().contains("\"$ref\""), "{name}");
+        check_2020_12(schema, name, &mut errs);
+        let long_running = SpecRegistry::find_command(tool["title"].as_str().unwrap_or_default())
+            .is_some_and(|spec| LONG_RUNNING_COMMANDS.contains(&spec.name.as_str()));
+        assert_eq!(schema.get("anyOf").is_some(), long_running, "{name}");
+        assert!(
+            schema.get("oneOf").is_none() && schema.get("allOf").is_none(),
+            "{name}"
+        );
+    }
+    assert!(errs.is_empty(), "{errs:#?}");
+}
+
+/// A background call's job acceptance is valid structuredContent for every tool
+/// that lists the job options. Real results are checked against the projection in
+/// ba-commands' spec_result_schema.
+#[test]
+fn output_schemas_accept_the_job_acceptance_on_long_running_tools() {
+    let accepted = json!({"accepted": true, "background": true, "job_id": "job-000001", "cmd": "render.frame", "state": "queued", "priority": 5, "priority_label": "normal", "hint": "Call job.wait"});
+    for name in LONG_RUNNING_COMMANDS {
+        let spec = SpecRegistry::find_command(name).unwrap();
+        let errs = validate_params(&accepted, &output_schema(&spec));
+        assert!(errs.is_empty(), "{name}: {errs:?}");
+    }
 }
 
 /// The spec's root properties, with root anyOf/oneOf branch properties folded in.
@@ -725,10 +802,7 @@ fn image_commands_attach_inline_base64_png() {
     assert_eq!(result["isError"], false);
     assert_eq!(result["content"].as_array().unwrap().len(), 2);
     assert_eq!(result["content"][0]["type"], "text");
-    assert_eq!(
-        serde_json::from_str::<Value>(result["content"][0]["text"].as_str().unwrap()).unwrap(),
-        path_result
-    );
+    assert_eq!(text_payload(&response[0]), path_result);
     let image = &result["content"][1];
     assert_eq!(image["type"], "image");
     assert_eq!(image["mimeType"], "image/png");
@@ -833,12 +907,11 @@ fn tool_errors_are_iserror_with_hint_and_server_survives() {
     assert_eq!(payload["code"], "VALIDATION_ERROR");
     assert_eq!(payload["fix_hint"], "Pass an integer width such as 320.");
     assert_eq!(payload["details"]["field"], "width");
-    assert_eq!(payload["error"]["code"], "VALIDATION_ERROR");
-    assert_eq!(
-        payload["error"]["fix_hint"],
-        "Pass an integer width such as 320."
-    );
-    assert_eq!(payload["error"]["details"]["field"], "width");
+    assert_eq!(payload["params"], json!(["params.width"]));
+    assert_eq!(payload["retryable"], false);
+    assert!(result["content"][0]["text"].as_str().unwrap().starts_with(
+        "VALIDATION_ERROR: width must be an integer (params: params.width) Fix: Pass an integer width such as 320.\n{"
+    ));
     assert_eq!(
         payload["describe"],
         "Call ba_describe {\"command\": \"session.reset\"} for the full parameter schema."
@@ -850,6 +923,63 @@ fn tool_errors_are_iserror_with_hint_and_server_survives() {
         json!({"jsonrpc": "2.0", "id": 41, "result": {}})
     );
     assert_eq!(fake.calls().len(), 1);
+}
+
+/// Arguments ba-mcp rejects itself fail like the daemon's validation errors: a tool
+/// error with the same structuredContent shape, and the daemon is never called.
+#[test]
+fn mcp_validation_errors_match_daemon_errors() {
+    let fake = FakeClient::ok(json!({"pong": true}));
+    let mut mcp = server(fake.clone(), vec![test_spec("session.ping", false, false)]);
+    let local = roundtrip(
+        &mut mcp,
+        &[
+            json!({"jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": {"name": "session_ping", "arguments": "wrong"}}),
+        ],
+    );
+    assert!(fake.calls().is_empty());
+
+    // What the daemon (ba-commands HandlerRegistry::dispatch) answers for the same call.
+    let body = ErrorBody::new(
+        ErrorCode::ValidationError,
+        "Invalid parameters for 'session.ping': params must be a JSON object",
+    )
+    .with_hint("Run `ba describe session.ping` to inspect required fields and types.")
+    .with_details(json!({"command": "session.ping", "errors": ["params must be a JSON object"]}));
+    let remote_error = ClientError::new(body.code.as_str(), body.message.clone())
+        .with_hint(body.fix_hint.clone().unwrap())
+        .with_details(body.details.clone().unwrap());
+    let mut remote = server(
+        FakeClient::err(remote_error),
+        vec![test_spec("session.ping", false, false)],
+    );
+    let daemon = roundtrip(
+        &mut remote,
+        &[
+            json!({"jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": {"name": "session_ping", "arguments": {}}}),
+        ],
+    );
+    assert_eq!(local, daemon);
+    let result = &local[0]["result"];
+    assert_eq!(result["isError"], true);
+    assert_eq!(result["structuredContent"]["code"], "VALIDATION_ERROR");
+    let keys: Vec<&String> = result["structuredContent"]
+        .as_object()
+        .unwrap()
+        .keys()
+        .collect();
+    assert_eq!(
+        keys,
+        [
+            "code",
+            "describe",
+            "details",
+            "fix_hint",
+            "message",
+            "ok",
+            "retryable"
+        ]
+    );
 }
 
 #[test]
@@ -868,12 +998,6 @@ fn protocol_faults_return_jsonrpc_errors() {
                 "method": "tools/call",
                 "params": {"name": "no_such_tool", "arguments": {}}
             }),
-            json!({
-                "jsonrpc": "2.0",
-                "id": 53,
-                "method": "tools/call",
-                "params": {"name": "session_ping", "arguments": "wrong"}
-            }),
             json!({"jsonrpc": "2.0", "id": 54, "method": "tools/list", "params": {"cursor": 5}}),
             json!({"jsonrpc": "2.0", "id": 55, "method": "initialize", "params": "bad"}),
             json!({"jsonrpc": "1.0", "id": 56, "method": "ping"}),
@@ -883,23 +1007,26 @@ fn protocol_faults_return_jsonrpc_errors() {
         ],
     );
 
-    let codes: Vec<i64> = responses[..9]
+    let codes: Vec<i64> = responses[..8]
         .iter()
         .map(|response| response["error"]["code"].as_i64().unwrap())
         .collect();
     assert_eq!(
         codes,
         vec![
-            -32601, -32602, -32602, -32602, -32602, -32602, -32600, -32600, -32600
+            -32601, -32602, -32602, -32602, -32602, -32600, -32600, -32600
         ]
     );
     assert_eq!(responses[0]["id"], 50);
-    assert_eq!(responses[2]["error"]["data"]["name"], "no_such_tool");
-    assert_eq!(responses[6]["id"], 56);
-    assert_eq!(responses[7]["id"], Value::Null);
-    assert_eq!(responses[8]["id"], 57);
+    // An unknown tool is a protocol error whose data is the tool-error object.
+    let data = &responses[2]["error"]["data"];
+    assert_eq!(data["code"], "UNKNOWN_COMMAND");
+    assert_eq!(data["details"]["command"], "no_such_tool");
+    assert_eq!(responses[5]["id"], 56);
+    assert_eq!(responses[6]["id"], Value::Null);
+    assert_eq!(responses[7]["id"], 57);
     assert_eq!(
-        responses[9],
+        responses[8],
         json!({"jsonrpc": "2.0", "id": 58, "result": {}})
     );
 

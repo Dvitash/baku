@@ -86,14 +86,82 @@ the connection and keeps serving other clients.
 
 ## 5. Standard Error Codes
 
-| Code | Meaning |
-|---|---|
-| `AUTH_ERROR` | Missing or invalid authentication token. |
-| `PARSE_ERROR` | Malformed JSON, non-object payload, or frame exceeding 16 MiB. |
-| `UNKNOWN_COMMAND` | `cmd` is not registered in the daemon. |
-| `VALIDATION_ERROR` | `params` failed JSON Schema validation against `CommandSpec.params_schema`. |
-| `NOT_FOUND` | Referenced Blender datablock, snapshot, or file path does not exist. |
-| `INVALID_STATE` | Operation invalid for current object/scene state (e.g. non-mesh target, failed `poll()`). |
-| `DRIVER_UNSAFE` | Driver expression failed `is_simple_expression` guard without `allow_python_expr=True`. |
-| `BLENDER_ERROR` | Blender raised a runtime/value error during execution. |
-| `INTERNAL_ERROR` | Unexpected daemon bug. |
+The one list of error codes. The daemon's codes are `ba_protocol::ErrorCode`; the
+last three come from the MCP server's own connection to the daemon (`ba mcp`). Every
+error carries `message`, usually a `fix_hint` more specific than the typical fix
+below, and often `details`. *Retryable* means the same call may succeed unchanged
+(`ErrorCode::is_retryable`); for every other code, change the call or the scene first.
+
+| Code | Meaning | Typical fix | Retryable |
+|---|---|---|---|
+| `AUTH_ERROR` | Missing or invalid authentication token. | Set `BLENDER_AGENT_TOKEN` to the daemon's token. | no |
+| `PARSE_ERROR` | Malformed JSON, non-object payload, or frame exceeding 32 MiB. | Send one length-prefixed JSON object per frame. | no |
+| `UNKNOWN_COMMAND` | `cmd` (or the MCP tool name) is not registered. | `ba commands` / `ba search <term>`; `details.suggestions` lists near names. | no |
+| `VALIDATION_ERROR` | `params` failed the command's `params_schema`, or a handler rejected a value. | `ba describe <command>` (MCP: `ba_describe`), fix the parameters named in `details.errors`. | no |
+| `NOT_FOUND` | Referenced datablock, snapshot, job, RNA path or file does not exist. | Look up live names (`scene.inspect`, `material.list`, `snapshot.list`, `job.list`). | no |
+| `INVALID_STATE` | Operation invalid in the current state (non-mesh target, no camera, failed `poll()`). | Satisfy the stated precondition, or `session.reset`. | no |
+| `DRIVER_UNSAFE` | Driver expression needs Python but `allow_python_expr` is false. | Rewrite as a simple expression, or pass `allow_python_expr: true`. | no |
+| `BLENDER_ERROR` | Blender raised an error or failed during execution (including GPU out of memory). | Read `details`; free GPU memory or simplify, then retry. | yes |
+| `JOB_CANCELLED` | The job was cancelled. | Submit a new job. | no |
+| `TIMEOUT` | The command, job wait or MCP call exceeded its deadline. | Raise `timeout_ms` / `BLENDER_AGENT_MCP_TIMEOUT_MS`, or split the work. | yes |
+| `INTERNAL_ERROR` | Unexpected daemon bug. | Retry once; report the command and daemon log if it persists. | yes |
+| `CONNECTION_ERROR` | MCP: cannot reach the session's daemon, or it closed the socket. | Start the session (`ba daemon start`) or fix `BLENDER_AGENT_SOCKET`; auto-start restarts it. | yes |
+| `DAEMON_ERROR` | MCP: the session daemon could not be started. | Read the message and daemon log; check the Blender library path and config. | no |
+| `PROTOCOL_ERROR` | MCP: the daemon answered with a malformed response. | Report it with the command; client and daemon versions may differ. | no |
+
+---
+
+## 6. MCP tool results
+
+`ba mcp` (JSON-RPC 2.0, one tool per command) answers `tools/call` with:
+
+- **Success:** `structuredContent` is the command's result object, exactly as on the
+  socket. It validates against the tool's `outputSchema` in `tools/list`, a compact
+  projection of the spec's `result_schema` (types, enums, `const`, the root's
+  `required`, two levels of keys; `ba_describe` has the full schema). Tools that list
+  `background` may also return the job acceptance `{accepted, background: true,
+  job_id, state, ...}`, so their `outputSchema` is `anyOf` [result, acceptance]. The
+  text block is the same JSON; rendering commands add an `image` block.
+- **Error:** `isError: true`, `structuredContent` is the error object below, and the
+  text block is one line `CODE: message (params: ...) Fix: hint` followed by the
+  error object as JSON on a second line. Errors raised in
+  `ba mcp` (arguments that are not an object, an unknown `ba_describe` command) and
+  errors returned by the daemon have the same shape. An unknown tool name is a
+  JSON-RPC `-32602` error whose `data` is the same object.
+
+```json
+{
+  "ok": false,
+  "code": "VALIDATION_ERROR",
+  "message": "Invalid parameters for 'render.frame': params.frame: expected type integer, got string",
+  "retryable": false,
+  "fix_hint": "Run `ba describe render.frame` to inspect required fields and types.",
+  "params": ["params.frame"],
+  "details": {"command": "render.frame", "errors": ["params.frame: expected type integer, got string"]},
+  "describe": "Call ba_describe {\"command\": \"render.frame\"} for the full parameter schema."
+}
+```
+
+`code` (section 5), `message` and `retryable` are always present. `params` lists the
+failing parameter paths when the error names them; `describe` comes with
+`VALIDATION_ERROR`.
+
+The text repeats the structured data because clients differ in what they pass on.
+OpenCode's direct MCP tools show the model only text blocks. OpenCode code mode
+returns `structuredContent` as the value of `await tools.ba.<tool>(...)` (typed from
+`outputSchema`; the text is not used) and, on `isError`, throws an `Error` whose
+`message` is the error's text, without `structuredContent`. A script branches on the
+code at the start of the message or parses the second line:
+
+```js
+try {
+  await tools.ba.object_transform({ name: "Cube", location: [0, 0, 1] })
+} catch (e) {
+  if (!e.message.startsWith("NOT_FOUND:")) throw e
+  const error = JSON.parse(e.message.split("\n")[1]) // {code, message, fix_hint, details, ...}
+  // look the name up and retry
+}
+```
+
+OpenCode checks arguments against `inputSchema` itself before calling, so a wrong
+type can throw its own `Invalid arguments for tool ...` message instead.
