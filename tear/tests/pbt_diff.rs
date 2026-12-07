@@ -4,8 +4,9 @@
 //! The documents here are shaped exactly like the ones the C producer
 //! ba_scene_state_digest_json writes: scene_name, frame_range, objects and
 //! materials; every object carries type, object data, location/rotation_euler/scale,
-//! parent, modifiers, constraints, material slots, custom props, drivers and
-//! fcurves; every material carries nodes, links and digest. A generator covers
+//! parent, modifiers, constraints, material slots, the render-visibility properties that are
+//! away from their default, custom props, drivers and fcurves; every material carries nodes,
+//! links and digest. A generator covers
 //! all of it, and a second generator edits exactly one field of one object,
 //! material or scene field at a time.
 //!
@@ -36,6 +37,21 @@ const OBJECT_NAMES: [&str; 9] = [
     "Gamma",
 ];
 const MATERIAL_NAMES: [&str; 5] = ["ash", "steel", "matte", "skin", "glossy"];
+/// The render-visibility properties the producer lists in `visibility`, with the value it
+/// writes (a property only appears there when it is away from its default).
+const VISIBILITY_PROPS: [(&str, bool); 11] = [
+    ("visible_camera", false),
+    ("visible_diffuse", false),
+    ("visible_glossy", false),
+    ("visible_transmission", false),
+    ("visible_volume_scatter", false),
+    ("visible_shadow", false),
+    ("is_holdout", true),
+    ("is_shadow_catcher", true),
+    ("hide_probe_volume", true),
+    ("hide_probe_sphere", true),
+    ("hide_probe_plane", true),
+];
 /// Few object data names, so independent documents share data and renames occur.
 const DATA_NAMES: [&str; 3] = ["Cube", "Mesh", "Light"];
 const MODIFIER_NAMES: [&str; 5] = ["Subdivision", "Bevel", "Armature", "Displace", "Solidify"];
@@ -153,6 +169,18 @@ fn custom_props_gen() -> Gen<Value> {
     })
 }
 
+/// `visibility`: the properties switched away from their default, usually none.
+fn visibility_gen() -> Gen<Value> {
+    r#gen::vec(r#gen::usize_range(0..=VISIBILITY_PROPS.len() - 1), 0..=3).map(|picks| {
+        let mut object = Map::new();
+        for pick in picks {
+            let (name, away) = VISIBILITY_PROPS[pick];
+            object.insert(name.to_string(), Value::Bool(away));
+        }
+        Value::Object(object)
+    })
+}
+
 fn driver_gen() -> Gen<Value> {
     r#gen::tuple((
         driver_path_gen(),
@@ -226,13 +254,18 @@ fn object_gen() -> Gen<Value> {
             name_list_gen(&CONSTRAINT_NAMES, 2),
             slot_list_gen(),
         )),
-        r#gen::tuple((custom_props_gen(), drivers_gen(), fcurves_gen())),
+        r#gen::tuple((
+            custom_props_gen(),
+            drivers_gen(),
+            fcurves_gen(),
+            visibility_gen(),
+        )),
     ))
     .map(
         |(
             (ty, data, location, rotation_euler, scale),
             (parent, modifiers, constraints, materials),
-            (custom_props, drivers, fcurves),
+            (custom_props, drivers, fcurves, visibility),
         )| {
             let mut object = Map::new();
             object.insert("type".to_string(), Value::String(ty));
@@ -244,6 +277,7 @@ fn object_gen() -> Gen<Value> {
             object.insert("modifiers".to_string(), modifiers);
             object.insert("constraints".to_string(), constraints);
             object.insert("materials".to_string(), materials);
+            object.insert("visibility".to_string(), visibility);
             object.insert("custom_props".to_string(), custom_props);
             object.insert("drivers".to_string(), drivers);
             object.insert("fcurves".to_string(), fcurves);
@@ -337,6 +371,12 @@ enum Edit {
     SlotRemove {
         object: String,
         index: usize,
+    },
+    /// One render-visibility property set to or cleared from the `visibility` map.
+    VisSet {
+        object: String,
+        prop: usize,
+        away: bool,
     },
     PropSet {
         object: String,
@@ -845,6 +885,33 @@ fn apply_edit(before: &Value, edit: &Edit) -> (Value, Target) {
                 after: new,
             }
         }
+        Edit::VisSet { object, prop, away } => {
+            let (name, default_away) = VISIBILITY_PROPS[(*prop) % VISIBILITY_PROPS.len()];
+            let fields = object_mut(&mut after, object);
+            let old = fields.get("visibility").cloned().unwrap_or(Value::Null);
+            let map = fields
+                .get_mut("visibility")
+                .and_then(Value::as_object_mut)
+                .expect("visibility is an object");
+            // Setting it writes the away-from-default value; clearing it drops the key.
+            let present = map.contains_key(name);
+            if *away && !present {
+                map.insert(name.to_string(), Value::Bool(default_away));
+            } else {
+                map.remove(name);
+                if !*away && !present {
+                    // Already at its default: set it instead, so this is always an edit.
+                    map.insert(name.to_string(), Value::Bool(default_away));
+                }
+            }
+            let new = fields.get("visibility").cloned().unwrap_or(Value::Null);
+            Target::ObjectField {
+                object: object.clone(),
+                field: "visibility".to_string(),
+                before: old,
+                after: new,
+            }
+        }
         Edit::PropSet {
             object,
             prop,
@@ -1275,6 +1342,16 @@ fn edit_gen(before: &Value) -> Gen<Edit> {
                     .map(|(object, index)| Edit::SlotRemove { object, index }),
             ));
         }
+
+        branches.push((
+            2,
+            r#gen::tuple((
+                names.clone(),
+                r#gen::usize_range(0..=VISIBILITY_PROPS.len() - 1),
+                r#gen::bool(),
+            ))
+            .map(|(object, prop, away)| Edit::VisSet { object, prop, away }),
+        ));
 
         branches.push((
             2,
@@ -2298,6 +2375,7 @@ fn rich_digest() -> Value {
                 "modifiers": ["Subdivision", "Bevel"],
                 "constraints": ["Copy Location"],
                 "materials": ["ash", null],
+                "visibility": {},
                 "custom_props": {"jaw_open": 0.25, "blink": false, "count": 3, "tag": "hero"},
                 "drivers": [{"data_path": "location", "index": 0, "expression": "frame*1.37", "is_simple": true, "is_valid": true}],
                 "fcurves": [{"data_path": "location", "index": 0, "keys": 27, "digest": 123456789}]
@@ -2311,6 +2389,7 @@ fn rich_digest() -> Value {
                 "modifiers": [],
                 "constraints": [],
                 "materials": [],
+                "visibility": {"visible_camera": false},
                 "custom_props": {},
                 "drivers": [],
                 "fcurves": []
@@ -2324,6 +2403,7 @@ fn rich_digest() -> Value {
                 "modifiers": [],
                 "constraints": [],
                 "materials": [],
+                "visibility": {},
                 "custom_props": {},
                 "drivers": [],
                 "fcurves": []
@@ -2346,6 +2426,7 @@ fn inserted_object() -> Value {
         "modifiers": [],
         "constraints": [],
         "materials": [],
+        "visibility": {},
         "custom_props": {},
         "drivers": [],
         "fcurves": []
@@ -2435,6 +2516,17 @@ fn rich_examples() -> Vec<Scenario> {
         Edit::SlotRemove {
             object: "Cube".to_string(),
             index: 1,
+        },
+        // visible_shadow switched off and on again: the field the digest used to omit.
+        Edit::VisSet {
+            object: "Cube".to_string(),
+            prop: 5,
+            away: true,
+        },
+        Edit::VisSet {
+            object: "Cube".to_string(),
+            prop: 5,
+            away: false,
         },
         Edit::PropSet {
             object: "Cube".to_string(),

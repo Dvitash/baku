@@ -2,7 +2,9 @@
 //!
 //! Random sequences interleave cheap scene edits (object.create, object.transform, object.set
 //! custom props (any value type per key, array values, null deletes) and hide_viewport /
-//! hide_render, object.delete, material.create + material.assign, anim.keyframe
+//! hide_render, rna.set of the render-visibility properties (visible_shadow, is_holdout, ...)
+//! and of a material's Principled Roughness socket, object.delete, material.create +
+//! material.assign, anim.keyframe
 //! on rotation_euler, rig.drive on `color`, mesh.from_data replacing a mesh's geometry) with the
 //! snapshot commands (snapshot.save named, auto-named and re-saved, snapshot.restore by name, by
 //! undo alias `-1`/`undo`/`previous`/`prev`, by `steps` and the current snapshot,
@@ -31,10 +33,11 @@
 //! Every restore by alias or steps lands where the model's history says, or fails NOT_FOUND at
 //! the root (**M-SNAP-3**).
 //!
-//! Known gaps the test does not flag (handlers/snapshot.rs SHIM_TODO): material node values and
-//! drivers on shape keys / node trees; none of the generated edits touch them. Everything else
-//! the docs list (visibility, mesh vertex/polygon counts, array custom props, zero-user
-//! materials kept by snapshot.save / session.save) is enforced.
+//! Known gaps the test does not flag (handlers/snapshot.rs SHIM_TODO): a node's `storage`
+//! struct (colour-ramp stops, curve widgets), object data, modifier settings and drivers on
+//! shape keys / node trees; none of the generated edits touch them. Everything else the docs
+//! list (render visibility, material node socket values, mesh vertex/polygon counts, array
+//! custom props, zero-user materials kept by snapshot.save / session.save) is enforced.
 
 use crate::harness::probe::probe;
 use crate::harness::{AppTest, Choice, Client, Ctx, Daemon, DaemonOpts, Reply, test};
@@ -54,6 +57,16 @@ const SNAP_NAMES: [&str; 6] = ["s1", "s2", "base", "snap-0002", "x y", "x_y"];
 const BRANCHES: [&str; 3] = ["main", "b1", "b2"];
 const ALIASES: [&str; 4] = ["-1", "undo", "previous", "prev"];
 const PROP_KEYS: [&str; 2] = ["p", "q"];
+/// A fresh material's Principled BSDF Roughness, in tenths.
+const ROUGH_DEFAULT: i64 = 5;
+/// Render-visibility properties the digest reports under `visibility`, with the value that is
+/// away from their default (set means away, cleared means back to the default).
+const VIS_PROPS: [(&str, bool); 4] = [
+    ("visible_shadow", false),
+    ("visible_camera", false),
+    ("is_holdout", true),
+    ("is_shadow_catcher", true),
+];
 const EXPRS: [&str; 4] = ["0.5", "1 + 1", "0.25 * 2", "2 - 1"];
 const ROT: &str = "rotation_euler";
 const DRIVEN: &str = "color";
@@ -131,6 +144,19 @@ pub enum Op {
         viewport: bool,
         on: bool,
     },
+    /// rna.set of one render-visibility property (VIS_PROPS index), to its away-from-default
+    /// value or back to its default.
+    Vis {
+        name: String,
+        prop: usize,
+        away: bool,
+    },
+    /// rna.set of a material's Principled BSDF Roughness socket, in tenths: a node value with
+    /// no node added or removed.
+    MatRough {
+        mat: String,
+        value: i64,
+    },
     Delete {
         name: String,
     },
@@ -207,6 +233,16 @@ pub struct Live {
     pub scene: Scene,
     /// object -> rotation_euler index -> frame -> value in tenths.
     pub keys: BTreeMap<String, BTreeMap<i64, BTreeMap<i64, i64>>>,
+    /// object -> the render-visibility properties away from their default, as the digest's
+    /// `visibility` map holds them.
+    pub vis: BTreeMap<String, BTreeMap<String, bool>>,
+    /// material -> its Principled Roughness socket in tenths, where it was written.
+    pub rough: BTreeMap<String, i64>,
+    /// data-block id -> the mesh's name, as the digest's `data` field reports it. Blender keeps
+    /// a deleted object's mesh as an orphan until a purge (object.delete purges nothing), so the
+    /// name stays taken and the next object of that name gets a suffixed mesh (D -> D.001);
+    /// entries are therefore never removed, and a restore brings back the names the snapshot had.
+    pub data_names: BTreeMap<u32, String>,
 }
 
 impl Live {
@@ -608,10 +644,25 @@ pub struct ModelDiff {
     unchanged: usize,
     mats_added: Vec<String>,
     mats_removed: Vec<String>,
+    /// Materials whose content changed: the diff must report their `digest`.
+    mats_modified: Vec<String>,
 }
 
 fn opt<T: Serialize>(v: Option<T>) -> Value {
     v.map(|x| json!(x)).unwrap_or(Value::Null)
+}
+
+/// `name`, or the first free `name.001`, `name.002`, ... as Blender suffixes a data-block
+/// whose name is taken (an orphan mesh of a deleted object still holds its name).
+fn free_data_name(taken: &BTreeMap<u32, String>, name: &str) -> String {
+    let used: BTreeSet<&String> = taken.values().collect();
+    let mut candidate = name.to_string();
+    let mut n = 1;
+    while used.contains(&candidate) {
+        candidate = format!("{name}.{n:03}");
+        n += 1;
+    }
+    candidate
 }
 
 /// What the docs say snapshot.diff reports between two scenes: added/removed objects, per object
@@ -656,6 +707,10 @@ pub fn model_diff(before: &Live, after: &Live, bug: Option<&str>) -> ModelDiff {
             json!(oa.hide_viewport),
         );
         put("hide_render", json!(ob.hide_render), json!(oa.hide_render));
+        let vis = |l: &Live| json!(l.vis.get(*name).cloned().unwrap_or_default());
+        put("visibility", vis(before), vis(after));
+        let data = |l: &Live, o: &model::Obj| opt(o.data.and_then(|d| l.data_names.get(&d)));
+        put("data", data(before, ob), data(after, oa));
         // Meshes only; a missing field and null compare equal in the diff.
         put(
             "vertex_count",
@@ -723,6 +778,13 @@ pub fn model_diff(before: &Live, after: &Live, bug: Option<&str>) -> ModelDiff {
     }
     d.mats_added = a.materials.difference(&b.materials).cloned().collect();
     d.mats_removed = b.materials.difference(&a.materials).cloned().collect();
+    let rough = |l: &Live, m: &String| l.rough.get(m).copied().unwrap_or(ROUGH_DEFAULT);
+    d.mats_modified = a
+        .materials
+        .intersection(&b.materials)
+        .filter(|m| rough(before, m) != rough(after, m))
+        .cloned()
+        .collect();
     d
 }
 
@@ -821,10 +883,29 @@ pub fn check_diff(prop: &str, obs: &Value, exp: &ModelDiff) -> Result<(), Failur
             json!({"added": mats["added"], "removed": mats["removed"]}),
         ));
     }
-    if mats["modified"].as_array().is_some_and(|m| !m.is_empty()) {
+    let mat_rows = mats["modified"].as_array().into_iter().flatten();
+    let mut mats_modified: Vec<String> = Vec::new();
+    for row in mat_rows {
+        let name = row["name"].as_str().unwrap_or_default().to_string();
+        // Only the node-tree/settings fingerprint changes: no node was added or removed.
+        let fields: Vec<&String> = row["changes"]
+            .as_object()
+            .map(|m| m.keys().collect())
+            .unwrap_or_default();
+        if fields != ["digest"] {
+            return Err(mm(
+                "materials.modified.fields",
+                json!({"name": name, "changes": ["digest"]}),
+                row.clone(),
+            ));
+        }
+        mats_modified.push(name);
+    }
+    mats_modified.sort();
+    if mats_modified != exp.mats_modified {
         return Err(mm(
             "materials.modified",
-            json!([]),
+            json!(exp.mats_modified),
             mats["modified"].clone(),
         ));
     }
@@ -917,11 +998,14 @@ impl SnapshotsTest {
             | Op::Transform { name, .. }
             | Op::Prop { name, .. }
             | Op::Hide { name, .. }
+            | Op::Vis { name, .. }
             | Op::Delete { name }
             | Op::Material { name, .. }
             | Op::Keyframe { name, .. }
             | Op::Drive { name, .. }
             | Op::Remesh { name, .. } => name.as_str(),
+            // Addresses a material, not an object.
+            Op::MatRough { .. } => "",
             _ => unreachable!("not a scene edit"),
         });
         let found: Expect = if exists {
@@ -964,6 +1048,9 @@ impl SnapshotsTest {
                         _ => ("EMPTY", None),
                     };
                     let data = mesh.map(|c| live.scene.new_data(Some(c)));
+                    if let Some(id) = data {
+                        live.data_names.insert(id, free_data_name(&live.data_names, name));
+                    }
                     let mut o = Obj::new(t, data);
                     o.location = tenths(*loc);
                     live.scene.objects.insert(name.clone(), o);
@@ -1028,6 +1115,47 @@ impl SnapshotsTest {
                 }
                 Ok(v)
             }
+            Op::MatRough { mat, value } => {
+                let exp: Expect = if live.scene.materials.contains(mat) {
+                    Ok(())
+                } else {
+                    Err(vec![ErrorCode::NotFound])
+                };
+                let path = format!(
+                    "materials[\"{mat}\"].node_tree.nodes[\"Principled BSDF\"].inputs[\"Roughness\"].default_value"
+                );
+                let r = app.c.call(
+                    "rna.set",
+                    json!({"path": path, "value": (*value as f64) / 10.0}),
+                )?;
+                let v = expect("model", r, &exp)?;
+                if exp.is_ok() {
+                    live.rough.insert(mat.clone(), *value);
+                }
+                Ok(v)
+            }
+            Op::Vis { name, prop, away } => {
+                let (field, default_away) = VIS_PROPS[*prop % VIS_PROPS.len()];
+                // Away from the default means writing default_away; back means its opposite.
+                let value = if *away { default_away } else { !default_away };
+                let r = app.c.call(
+                    "rna.set",
+                    json!({"path": format!("objects[\"{name}\"].{field}"), "value": value}),
+                )?;
+                let v = expect("model", r, &found)?;
+                if exists {
+                    let props = live.vis.entry(name.clone()).or_default();
+                    if *away {
+                        props.insert(field.to_string(), default_away);
+                    } else {
+                        props.remove(field);
+                    }
+                    if props.is_empty() {
+                        live.vis.remove(name);
+                    }
+                }
+                Ok(v)
+            }
             Op::Delete { name } => {
                 let v = expect(
                     "model",
@@ -1037,6 +1165,7 @@ impl SnapshotsTest {
                 if exists {
                     live.scene.delete(std::slice::from_ref(name));
                     live.keys.remove(name);
+                    live.vis.remove(name);
                 }
                 Ok(v)
             }
@@ -1573,6 +1702,19 @@ impl AppTest for SnapshotsTest {
                 op("FileOpen", vec![("slot", g::element(slots))]),
             ));
         }
+        if !m.live.scene.materials.is_empty() {
+            let mats: Vec<&String> = m.live.scene.materials.iter().collect();
+            out.push(
+                Choice::generated(
+                    "mat_rough",
+                    op(
+                        "MatRough",
+                        vec![("mat", g::element(mats)), ("value", g::int(0, 10))],
+                    ),
+                )
+                .weight(3),
+            );
+        }
         if !m.live.scene.objects.is_empty() {
             out.extend([
                 Choice::generated(
@@ -1605,6 +1747,18 @@ impl AppTest for SnapshotsTest {
                                     (2, none()),
                                 ]),
                             ),
+                        ],
+                    ),
+                )
+                .weight(3),
+                Choice::generated(
+                    "vis",
+                    op(
+                        "Vis",
+                        vec![
+                            ("name", names.clone()),
+                            ("prop", g::int(0, VIS_PROPS.len() as i64 - 1)),
+                            ("away", g::boolean()),
                         ],
                     ),
                 )
