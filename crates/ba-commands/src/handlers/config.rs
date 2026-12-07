@@ -407,14 +407,11 @@ pub fn parse_updates(params: &Value) -> Result<BTreeMap<String, Value>, CommandE
         })?;
         updates.insert(key.to_string(), value);
     }
-    if updates.is_empty() {
-        for (key, value) in params.as_object().into_iter().flatten() {
-            match key.as_str() {
-                "key" | "value" | "values" | "config" | "persist" | "apply_engine"
-                | "delete_file" => {}
-                _ => {
-                    updates.insert(key.clone(), value.clone());
-                }
+    for (key, value) in params.as_object().into_iter().flatten() {
+        match key.as_str() {
+            "key" | "value" | "values" | "config" | "persist" | "apply_engine" | "delete_file" => {}
+            _ => {
+                updates.entry(key.clone()).or_insert_with(|| value.clone());
             }
         }
     }
@@ -461,6 +458,7 @@ pub fn persist_keys_to(
         .map_err(|e| e.to_string())?;
     lock.lock().map_err(|e| e.to_string())?;
     let mut file = match fs::read_to_string(path) {
+        Ok(text) if text.trim().is_empty() => serde_json::Map::new(),
         Ok(text) => match serde_json::from_str::<Value>(&text) {
             Ok(Value::Object(map)) => map,
             Ok(_) | Err(_) => {
@@ -470,7 +468,12 @@ pub fn persist_keys_to(
                 ));
             }
         },
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => serde_json::Map::new(),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            if set.is_empty() {
+                return Ok(0);
+            }
+            serde_json::Map::new()
+        }
         Err(e) => return Err(e.to_string()),
     };
     let live = serde_json::to_value(cfg).map_err(|e| e.to_string())?;
@@ -491,8 +494,11 @@ fn ensure_parent(path: &Path) -> Result<(), String> {
     if let Some(parent) = path.parent()
         && !parent.as_os_str().is_empty()
     {
+        let created = !parent.exists();
         fs::create_dir_all(parent).map_err(|e| e.to_string())?;
-        let _ = fs::set_permissions(parent, fs::Permissions::from_mode(0o700));
+        if created {
+            let _ = fs::set_permissions(parent, fs::Permissions::from_mode(0o700));
+        }
     }
     Ok(())
 }
@@ -692,7 +698,7 @@ fn handle_reset(ctx: &mut CommandContext<'_>, params: &Value) -> Result<Value, C
             deleted = true;
         }
     }
-    let persist = params.get("persist").and_then(Value::as_bool) == Some(true);
+    let persist = !delete_file && params.get("persist").and_then(Value::as_bool) == Some(true);
     let reset: Vec<&str> = match &keys {
         Some(keys) => keys.iter().map(String::as_str).collect(),
         None => KEYS.to_vec(),
@@ -1005,5 +1011,44 @@ mod tests {
         assert!(is_control("config.reset"));
         assert!(!is_control("config"));
         assert!(!is_control("job.list"));
+    }
+
+    #[test]
+    fn persist_reset_empty_file_parent_perms_and_mixed_updates() {
+        let mixed = parse_updates(&json!({
+            "values": {"pool_size": 3},
+            "preview_mode": "workbench",
+        }))
+        .unwrap();
+        assert_eq!(mixed.get("pool_size"), Some(&json!(3)));
+        assert_eq!(mixed.get("preview_mode"), Some(&json!("workbench")));
+
+        let dir = std::env::temp_dir().join(format!("ba-cfg-edge-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        fs::set_permissions(&dir, fs::Permissions::from_mode(0o755)).unwrap();
+        let path = dir.join("config.json");
+
+        // Removing keys from a non-existent file does not create a file.
+        let bytes = persist_keys_to(&path, &BaConfig::default(), &[], &["preview_mode"]).unwrap();
+        assert_eq!(bytes, 0);
+        assert!(!path.exists());
+
+        // Whitespace-only file is treated as an empty JSON object by both load and persist.
+        fs::write(&path, "  \n").unwrap();
+        let (_, status) = load_config_from(path.clone());
+        assert!(status.parse_error.is_none(), "{status:?}");
+        let cfg = BaConfig {
+            pool_size: 4,
+            ..BaConfig::default()
+        };
+        persist_keys_to(&path, &cfg, &["pool_size"], &[]).unwrap();
+        let mode = fs::metadata(&dir).unwrap().permissions().mode() & 0o777;
+        assert_eq!(
+            mode, 0o755,
+            "existing parent dir permissions must not be narrowed"
+        );
+
+        let _ = fs::remove_dir_all(&dir);
     }
 }
