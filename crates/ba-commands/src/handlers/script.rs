@@ -37,6 +37,49 @@ pub fn max_output_bytes(params: &Value) -> u64 {
         .max(1)
 }
 
+/// At most this many ba.step checkpoints are kept per session (least recently used dropped).
+pub const MAX_CHECKPOINTS: usize = 64;
+/// At most this many bytes of ba.step checkpoints are kept per session.
+pub const MAX_CHECKPOINT_BYTES: u64 = 4 << 30;
+/// Default cap on the bytes of a run's compact JSON return value in its result.
+pub const DEFAULT_MAX_RESULT_BYTES: u64 = 8 << 10;
+
+/// The cap on the bytes of the return value shown: max_result_bytes, else 8 KiB (~2k tokens).
+pub fn max_result_bytes(params: &Value) -> u64 {
+    params
+        .get("max_result_bytes")
+        .and_then(Value::as_u64)
+        .unwrap_or(DEFAULT_MAX_RESULT_BYTES)
+        .max(1)
+}
+
+/// The scene after each ba.step of a session's programs, in RAM-backed .blend files keyed by
+/// the step's key, with the step's return value.
+#[derive(Default)]
+#[cfg_attr(not(feature = "script"), allow(dead_code))]
+pub struct Checkpoints {
+    entries: std::collections::HashMap<String, Checkpoint>,
+    clock: u64,
+}
+
+#[cfg_attr(not(feature = "script"), allow(dead_code))]
+struct Checkpoint {
+    path: std::path::PathBuf,
+    result: Value,
+    bytes: u64,
+    used: u64,
+}
+
+impl Checkpoints {
+    /// Steps kept and their bytes.
+    pub fn usage(&self) -> (usize, u64) {
+        (
+            self.entries.len(),
+            self.entries.values().map(|c| c.bytes).sum(),
+        )
+    }
+}
+
 pub fn register(reg: &mut HandlerRegistry) {
     reg.register("script.run", run);
 }
@@ -206,6 +249,27 @@ __rna.global("C", __wrap(__rna.root(1)));
     struct Active {
         ctx: *mut CommandContext<'static>,
         stats: Stats,
+        run: RunState,
+        modules: Arc<std::sync::Mutex<crate::handlers::script_modules::Stats>>,
+    }
+
+    /// What a run does with the scene besides its calls: the pre-run snapshot that a failure
+    /// rolls back to, the checkpoint of skipped steps still to restore, and the steps.
+    #[derive(Default)]
+    struct RunState {
+        atomic: bool,
+        prerun: Option<std::path::PathBuf>,
+        pending: Option<String>,
+        chain: u64,
+        steps: Vec<(String, &'static str)>,
+        /// The step running now (None between steps).
+        step: Option<String>,
+        /// A skipped step's checkpoint was loaded: RNA handles from before it are stale.
+        restored: bool,
+        /// The scene digest before the run's first change, for what it changed.
+        before: Option<Value>,
+        warnings: Vec<String>,
+        files: Vec<String>,
     }
 
     thread_local! {
@@ -238,6 +302,196 @@ __rna.global("C", __wrap(__rna.root(1)));
         let active = unsafe { &mut *active };
         let ctx = unsafe { &mut *active.ctx };
         Some(f(ctx, &mut active.stats))
+    }
+
+    /// f with the session, the run's state and the imported modules' fingerprint.
+    fn with_run<R>(f: impl FnOnce(&mut CommandContext<'_>, &mut RunState, u64) -> R) -> Option<R> {
+        let active = ACTIVE.with(Cell::get);
+        if active.is_null() {
+            return None;
+        }
+        // SAFETY: as in with_session.
+        let active = unsafe { &mut *active };
+        let ctx = unsafe { &mut *active.ctx };
+        let modules = active
+            .modules
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .fingerprint;
+        Some(f(ctx, &mut active.run, modules))
+    }
+
+    /// Before the run's first change to the scene: its digest (for what the run changed) and,
+    /// when atomic, a saved copy that a failure rolls back to.
+    fn save_prerun(ctx: &mut CommandContext<'_>, run: &mut RunState) -> Result<(), CommandError> {
+        if run.before.is_none() {
+            run.before = Some(crate::handlers::health::digest(ctx.engine).unwrap_or(Value::Null));
+        }
+        if run.atomic && run.prerun.is_none() {
+            let path = ctx.state.shm_dir.join("script-prerun.blend");
+            save_scene(ctx, &path)?;
+            run.prerun = Some(path);
+        }
+        Ok(())
+    }
+
+    /// Restore the checkpoint of the last skipped step, before anything else uses the scene.
+    fn flush(ctx: &mut CommandContext<'_>, run: &mut RunState) -> Result<(), CommandError> {
+        let Some(key) = run.pending.take() else {
+            return Ok(());
+        };
+        save_prerun(ctx, run)?;
+        let path = ctx
+            .state
+            .script_checkpoints
+            .entries
+            .get(&key)
+            .map(|c| c.path.clone());
+        run.restored = true;
+        match path {
+            Some(path) => open_scene(ctx, &path),
+            None => Err(CommandError::new(
+                ErrorCode::InternalError,
+                "a ba.step checkpoint disappeared before it was restored",
+            )),
+        }
+    }
+
+    /// Before the program uses the scene (a ba call, RNA): the skipped steps' checkpoint is
+    /// restored; before it changes the scene, the pre-run state is kept.
+    fn prepare(write: bool) -> Result<(), CommandError> {
+        with_run(|ctx, run, _| {
+            flush(ctx, run)?;
+            if write {
+                save_prerun(ctx, run)?;
+            }
+            Ok(())
+        })
+        .unwrap_or(Ok(()))
+    }
+
+    fn step_begin(
+        ctx: &mut CommandContext<'_>,
+        run: &mut RunState,
+        modules: u64,
+        name: String,
+        source: &str,
+        inputs: &str,
+    ) -> Result<Value, CommandError> {
+        let key = step_key(run.chain, modules, &name, source, inputs);
+        let key_text = format!("{key:016x}");
+        run.chain = key;
+        let cache = &mut ctx.state.script_checkpoints;
+        cache.clock += 1;
+        let clock = cache.clock;
+        if let Some(hit) = cache.entries.get_mut(&key_text)
+            && hit.path.is_file()
+        {
+            hit.used = clock;
+            let result = hit.result.clone();
+            run.pending = Some(key_text);
+            run.steps.push((name, "skipped"));
+            return Ok(json!({"cached": true, "result": result}));
+        }
+        flush(ctx, run)?;
+        run.step = Some(name.clone());
+        run.steps.push((name, "run"));
+        Ok(json!({"cached": false, "key": key_text}))
+    }
+
+    fn step_end(
+        ctx: &mut CommandContext<'_>,
+        run: &mut RunState,
+        key: String,
+        result: Value,
+    ) -> Result<Value, CommandError> {
+        run.step = None;
+        let path = ctx.state.shm_dir.join("steps").join(format!("{key}.blend"));
+        let bytes = save_scene(ctx, &path)?;
+        let cache = &mut ctx.state.script_checkpoints;
+        cache.clock += 1;
+        let used = cache.clock;
+        cache.entries.insert(
+            key,
+            super::Checkpoint {
+                path,
+                result,
+                bytes,
+                used,
+            },
+        );
+        // Least recently used first out, past the count or byte bound.
+        loop {
+            let (count, total) = cache.usage();
+            if count <= super::MAX_CHECKPOINTS && total <= super::MAX_CHECKPOINT_BYTES {
+                break;
+            }
+            let Some(oldest) = cache
+                .entries
+                .iter()
+                .min_by_key(|(_, c)| c.used)
+                .map(|(k, _)| k.clone())
+            else {
+                break;
+            };
+            if let Some(old) = cache.entries.remove(&oldest) {
+                let _ = std::fs::remove_file(old.path);
+            }
+        }
+        Ok(Value::Null)
+    }
+
+    /// After the program: on success the skipped steps' checkpoint is restored and the digest
+    /// added; on failure the scene is rolled back (atomic) or what was kept is reported.
+    fn after_run(
+        ctx: &mut CommandContext<'_>,
+        run: &mut RunState,
+        result: Result<Value, CommandError>,
+    ) -> Result<Value, CommandError> {
+        let result = match result {
+            Ok(mut value) => flush(ctx, run).map(|()| {
+                if let Some(before) = &run.before {
+                    digest_into(ctx.engine, before, &mut value);
+                }
+                value
+            }),
+            Err(error) => Err(error),
+        };
+        let result = match result {
+            Err(mut error) => {
+                run.pending = None;
+                let mut rolled = false;
+                if run.atomic
+                    && let Some(path) = run.prerun.clone()
+                {
+                    rolled = open_scene(ctx, &path).is_ok();
+                    let details = error.details.get_or_insert_with(|| json!({}));
+                    details["rolled_back"] = json!(rolled);
+                    if rolled {
+                        error.fix_hint = Some(match error.fix_hint.take() {
+                            Some(hint) => {
+                                format!("{hint} The scene was rolled back to before the run.")
+                            }
+                            None => "The scene was rolled back to before the run.".into(),
+                        });
+                    }
+                }
+                // Kept changes (atomic: false, or a rollback that failed): say what they were.
+                if !rolled && let Some(before) = &run.before {
+                    let mut changed = json!({});
+                    digest_changed(ctx.engine, before, &mut changed);
+                    if let Some(changed) = changed.get_mut("changed") {
+                        error.details.get_or_insert_with(|| json!({}))["changed"] = changed.take();
+                    }
+                }
+                Err(error)
+            }
+            ok => ok,
+        };
+        if let Some(path) = &run.prerun {
+            let _ = std::fs::remove_file(path);
+        }
+        result
     }
 
     fn handlers() -> &'static HandlerRegistry {
@@ -284,6 +538,26 @@ __rna.global("C", __wrap(__rna.root(1)));
             stats: Default::default(),
         });
         let module_stats = Arc::clone(&loader.stats);
+        let fs = Arc::new(crate::handlers::script_fs::Roots {
+            root: match params.get("root").and_then(Value::as_str) {
+                Some(path) => Some(
+                    crate::handlers::script_fs::Roots::root_param(
+                        &ba_protocol::platform::expand_home(path).to_string_lossy(),
+                    )
+                    .map_err(|message| {
+                        CommandError::new(
+                            ErrorCode::ValidationError,
+                            format!("script.run: {message}"),
+                        )
+                        .with_hint("root is the existing directory fs reads and writes under.")
+                    })?,
+                ),
+                None => None,
+            },
+            modules: loader.roots.0.clone(),
+            max_bytes: max_source as u64,
+        });
+        let written: Arc<std::sync::Mutex<Vec<String>>> = Arc::default();
         let limits = Limits {
             timeout_ms: Some(super::timeout_ms(params, ctx.config)),
             max_heap_bytes: Some(super::max_heap_mb(params) << 20),
@@ -301,6 +575,17 @@ __rna.global("C", __wrap(__rna.root(1)));
             .filter(|name| name != "script.run" && !name.starts_with("job."))
             .collect();
 
+        let shape = Shape {
+            detail: params
+                .get("detail")
+                .and_then(Value::as_bool)
+                .unwrap_or(false),
+            full_result: params
+                .get("full_result")
+                .and_then(Value::as_bool)
+                .unwrap_or(false),
+            max_result_bytes: super::max_result_bytes(params) as usize,
+        };
         let started = Instant::now();
         // An older library has no RNA binding: the program runs without D and C.
         let with_rna = rna::available();
@@ -312,29 +597,170 @@ __rna.global("C", __wrap(__rna.root(1)));
         let mut active = Active {
             ctx: (ctx as *mut CommandContext<'_>).cast(),
             stats: Stats::default(),
+            run: RunState {
+                atomic: params
+                    .get("atomic")
+                    .and_then(Value::as_bool)
+                    .unwrap_or(true),
+                ..RunState::default()
+            },
+            modules: Arc::clone(&module_stats),
         };
         let outcome = {
             let _guard = ActiveGuard;
             ACTIVE.with(|slot| slot.set(&mut active));
             std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                execute(&code, data, limits, &commands, loader, with_rna)
+                execute(
+                    &code,
+                    data,
+                    limits,
+                    &commands,
+                    loader,
+                    (Arc::clone(&fs), Arc::clone(&written)),
+                    with_rna,
+                )
             }))
         };
-        if rna::end() {
-            ctx.state.dirty = true;
-            crate::eval::mark(ctx.state, Pending::Tagged);
-        }
         let modules = module_stats
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .clone();
-        match outcome {
-            Ok(Some(outcome)) => finish(outcome, active.stats, modules, started),
+        let mut run = std::mem::take(&mut active.run);
+        run.files.extend(
+            written
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .iter()
+                .cloned(),
+        );
+        let result = match outcome {
+            Ok(Some(outcome)) => finish(outcome, active.stats, modules, &run, &shape, started),
             Ok(None) => Err(cancelled()),
             Err(_) => Err(CommandError::new(
                 ErrorCode::InternalError,
                 "the script VM panicked; the session is unaffected",
             )),
+        };
+        // Still inside the RNA table: a restore re-checks the program's handles.
+        let result = after_run(ctx, &mut run, result);
+        if rna::end() {
+            ctx.state.dirty = true;
+            crate::eval::mark(ctx.state, Pending::Tagged);
+        }
+        result
+    }
+
+    /// What a run that changed the scene changed (objects and materials: counts, a few names)
+    /// and the scene's problems after it, most severe first, each with its fix when one is
+    /// known (the facts scene.validate reports).
+    fn digest_into(engine: &blender_sys::BlenderEngine, before: &Value, value: &mut Value) {
+        use crate::handlers::health;
+        digest_changed(engine, before, value);
+        let Ok(facts) = health::health_facts(engine, health::HEALTH_LIST_CAP) else {
+            return;
+        };
+        let mut issues = Vec::new();
+        crate::handlers::scene::push_health_issues(engine, &mut issues, &facts);
+        if issues.is_empty() {
+            return;
+        }
+        let rank = |issue: &Value| match issue["severity"].as_str() {
+            Some("error") => 0,
+            Some("warning") => 1,
+            _ => 2,
+        };
+        issues.sort_by_key(|issue| (rank(issue), issue.get("fix").is_none()));
+        let count = |r: u8| issues.iter().filter(|i| rank(i) == r).count();
+        let (errors, warnings, info) = (count(0), count(1), count(2));
+        // Notes (info) only lead when there is nothing worse.
+        let shown = if errors + warnings > 0 {
+            errors + warnings
+        } else {
+            info
+        };
+        value["problems"] = json!({
+            "errors": errors,
+            "warnings": warnings,
+            "info": info,
+            "top": issues.iter().take(shown.min(3)).collect::<Vec<_>>(),
+            "more": "scene.validate lists all of them",
+        });
+    }
+
+    fn digest_changed(engine: &blender_sys::BlenderEngine, before: &Value, value: &mut Value) {
+        use crate::handlers::health;
+        if let Ok(after) = health::digest(engine)
+            && !before.is_null()
+        {
+            let diff = crate::diff::compute_digest_diff(before, &after);
+            value["changed"] = Value::Object(health::compact_diff(&diff));
+        }
+    }
+
+    /// How the result is shaped: compact by default.
+    struct Shape {
+        detail: bool,
+        full_result: bool,
+        max_result_bytes: usize,
+    }
+
+    fn save_scene(
+        ctx: &mut CommandContext<'_>,
+        path: &std::path::Path,
+    ) -> Result<u64, CommandError> {
+        if let Some(dir) = path.parent() {
+            let _ = std::fs::create_dir_all(dir);
+        }
+        ctx.engine
+            .file_save(path, true, false)
+            .map_err(crate::handlers::scene::shim_err)
+    }
+
+    /// Load a saved scene, keeping the session's own file path.
+    fn open_scene(
+        ctx: &mut CommandContext<'_>,
+        path: &std::path::Path,
+    ) -> Result<(), CommandError> {
+        let keep = ctx.state.filepath.clone();
+        ctx.engine
+            .file_open(path, false)
+            .map_err(crate::handlers::scene::shim_err)?;
+        ctx.state.filepath = keep;
+        ctx.state.dirty = true;
+        ctx.state.eval_pending = None;
+        // Every RNA handle the program holds is checked again before its next use.
+        rna::sync(true);
+        Ok(())
+    }
+
+    fn step_key(chain: u64, modules: u64, name: &str, source: &str, inputs: &str) -> u64 {
+        use std::hash::{Hash, Hasher};
+        let mut h = std::collections::hash_map::DefaultHasher::new();
+        (chain, modules, name, source, inputs).hash(&mut h);
+        h.finish()
+    }
+
+    /// Warnings and written files of a call's result, for the run's compact summary.
+    fn collect(run: &mut RunState, cmd: &str, value: &Value) {
+        if let Some(warnings) = value.get("warnings").and_then(Value::as_array) {
+            for w in warnings.iter().filter_map(Value::as_str) {
+                let line = format!("{cmd}: {w}");
+                if run.warnings.len() < 20 && !run.warnings.contains(&line) {
+                    run.warnings.push(line);
+                }
+            }
+        }
+        const FILES: [&str; 6] = [".png", ".jpg", ".jpeg", ".exr", ".mp4", ".blend"];
+        for key in ["path", "out_path", "mp4", "video"] {
+            if let Some(path) = value.get(key).and_then(Value::as_str)
+                && FILES
+                    .iter()
+                    .any(|ext| path.to_ascii_lowercase().ends_with(ext))
+                && run.files.len() < 20
+                && !run.files.iter().any(|f| f == path)
+            {
+                run.files.push(path.to_string());
+            }
         }
     }
 
@@ -487,15 +913,22 @@ __rna.global("C", __wrap(__rna.root(1)));
         limits: Limits,
         commands: &[String],
         loader: Arc<crate::handlers::script_modules::Loader>,
+        fs: (Arc<crate::handlers::script_fs::Roots>, Written),
         with_rna: bool,
     ) -> Option<Outcome> {
         let import = HostValue::Function(import_fn(loader));
+        let fs = fs_object(fs.0, fs.1);
         let bulk = bulk();
         let mut ba = namespace("", commands);
         // Also ba.bulk: agents look for everything under ba.
         if let HostValue::Object(entries) = &mut ba {
             entries.push(("bulk".into(), bulk.clone()));
+            entries.push(("step".into(), HostValue::Function(step_fn())));
+            entries.push(("describe".into(), HostValue::Function(describe_fn())));
+            entries.push(("search".into(), HostValue::Function(search_fn())));
         }
+        let step_begin = HostValue::Function(step_begin_fn());
+        let step_end = HostValue::Function(step_end_fn());
         let data = HostValue::from_json(&data);
         let (rna, prelude) = if with_rna {
             (rna_functions(), prelude())
@@ -518,11 +951,16 @@ __rna.global("C", __wrap(__rna.root(1)));
                     ("bulk", bulk.clone()),
                     ("params", data.clone()),
                     ("__rna", rna.clone()),
+                    ("fs", fs.clone()),
+                    ("__ba_step_begin", step_begin.clone()),
+                    ("__ba_step_end", step_end.clone()),
                     (crate::handlers::script_modules::IMPORT_FN, import.clone()),
                     (
                         crate::handlers::script_modules::MODULES_GLOBAL,
                         HostValue::Object(Vec::new()),
                     ),
+                    ("__ba_step_begin", step_begin.clone()),
+                    ("__ba_step_end", step_end.clone()),
                 ]
             })
             .limits(limits)
@@ -537,6 +975,165 @@ __rna.global("C", __wrap(__rna.root(1)));
             Ok(RunOutcome::Done(outcome)) => Some(outcome),
             Ok(RunOutcome::Suspended(_)) | Err(_) => None,
         }
+    }
+
+    /// ba.step in JavaScript: the step's source and inputs make its key (with the steps before
+    /// it and the imported modules); a step whose checkpoint exists is skipped and gives its
+    /// recorded value, any other runs and is checkpointed.
+    const STEP_PRELUDE: &str = r#"
+const begin = __ba_step_begin, end = __ba_step_end;
+async function step(name, fn, inputs) {
+  if (typeof name !== "string" || typeof fn !== "function") {
+    throw new TypeError("ba.step(name, fn, inputs?): name is a string, fn an (async) function");
+  }
+  const b = begin(name, String(fn), inputs === undefined ? "null" : JSON.stringify(inputs));
+  if (b.cached) return b.result;
+  const out = await fn(inputs);
+  end(b.key, out === undefined ? null : out);
+  return out;
+}
+return { step };
+"#;
+
+    fn step_prelude() -> &'static psychoscript::CompiledModule {
+        static PRELUDE: OnceLock<psychoscript::CompiledModule> = OnceLock::new();
+        PRELUDE.get_or_init(|| {
+            Runtime::make()
+                .compile_module(STEP_PRELUDE, "ba.step")
+                .expect("the ba.step prelude compiles")
+        })
+    }
+
+    /// ba.step(name, fn, inputs?): runs the prelude's step, loaded once per run.
+    fn step_fn() -> HostFunction {
+        use crate::handlers::script_modules::MODULES_GLOBAL;
+        HostFunction::direct(move |ctx, args| {
+            let memo = ctx.get_global(MODULES_GLOBAL)?;
+            let mut runtime = ctx.get(memo, "\u{0}step")?;
+            if runtime.is_undefined() {
+                runtime = ctx.eval_compiled(step_prelude())?;
+                ctx.set(memo, "\u{0}step", runtime)?;
+            }
+            let step = ctx.get(runtime, "step")?;
+            let values: Vec<_> = (0..args.len()).map(|i| args.get(i)).collect();
+            ctx.call(step, psychoscript::Val::undefined(), &values)
+        })
+    }
+
+    fn specs() -> &'static ba_spec::SpecRegistry {
+        static SPECS: OnceLock<ba_spec::SpecRegistry> = OnceLock::new();
+        SPECS.get_or_init(ba_spec::SpecRegistry::load_all)
+    }
+
+    /// ba.describe(name, {full?}): what ba describe NAME --json prints (the short form), or
+    /// with full: true the whole spec.
+    fn describe_fn() -> HostFunction {
+        HostFunction::new(move |args, _| {
+            let name = match args.first() {
+                Some(HostValue::String(s)) => s.to_string_lossy().into_owned(),
+                _ => String::new(),
+            };
+            let full = args
+                .get(1)
+                .and_then(HostValue::to_json)
+                .and_then(|options| options.get("full").and_then(Value::as_bool))
+                .unwrap_or(false);
+            let registry = specs();
+            let Some(spec) = registry
+                .get(&name)
+                .or_else(|| registry.get_by_mcp_name(&name))
+            else {
+                let nearest = ba_spec::search::nearest(registry, &name);
+                let error = CommandError::new(ErrorCode::NotFound, format!("no command '{name}'"))
+                    .with_hint(format!(
+                        "Nearest: {}; ba.search(words) finds commands.",
+                        nearest.join(", ")
+                    ))
+                    .with_details(json!({"nearest": nearest}));
+                return Err(error_value("ba.describe", &error));
+            };
+            let value = if full {
+                let mut value = serde_json::to_value(spec).unwrap_or(Value::Null);
+                value["mcp_name"] = json!(spec.mcp_tool_name());
+                value
+            } else {
+                let more = format!("More: ba.describe('{}', {{full: true}})", spec.name);
+                ba_spec::describe::short_value(spec, &more)
+            };
+            Ok(HostValue::from_json(&value))
+        })
+    }
+
+    /// ba.search(words): what ba search WORDS --json prints: {query, count, matches: [{name,
+    /// category, summary}], nearest when nothing matched}.
+    fn search_fn() -> HostFunction {
+        HostFunction::new(move |args, _| {
+            let query = match args.first() {
+                Some(HostValue::String(s)) => s.to_string_lossy().into_owned(),
+                _ => String::new(),
+            };
+            let registry = specs();
+            let found = ba_spec::search::search(registry, &query);
+            let mut value = json!({
+                "query": query,
+                "count": found.len(),
+                "matches": found
+                    .iter()
+                    .map(|spec| json!({
+                        "name": spec.name,
+                        "category": spec.category,
+                        "summary": ba_spec::describe::first_sentence(&spec.summary),
+                    }))
+                    .collect::<Vec<_>>(),
+            });
+            if found.is_empty() {
+                value["nearest"] = json!(ba_spec::search::nearest(registry, &query));
+            }
+            Ok(HostValue::from_json(&value))
+        })
+    }
+
+    fn step_reply(result: Option<Result<Value, CommandError>>) -> Result<HostValue, HostValue> {
+        match result {
+            Some(Ok(value)) => Ok(HostValue::from_json(&value)),
+            Some(Err(error)) if error.code == ErrorCode::JobCancelled => Err(HostValue::Interrupt),
+            Some(Err(error)) => Err(error_value("ba.step", &error)),
+            None => Err(not_serving("ba.step")),
+        }
+    }
+
+    fn step_begin_fn() -> HostFunction {
+        HostFunction::new(move |args, _| {
+            let text = |i: usize| match args.get(i) {
+                Some(HostValue::String(s)) => s.to_string_lossy().into_owned(),
+                _ => String::new(),
+            };
+            let (name, source, inputs) = (text(0), text(1), text(2));
+            step_reply(with_run(|ctx, run, modules| {
+                if crate::handlers::jobs::is_cancelled() {
+                    return Err(cancelled());
+                }
+                step_begin(ctx, run, modules, name, &source, &inputs)
+            }))
+        })
+    }
+
+    fn step_end_fn() -> HostFunction {
+        HostFunction::new(move |args, _| {
+            let key = match args.first() {
+                Some(HostValue::String(s)) => s.to_string_lossy().into_owned(),
+                _ => String::new(),
+            };
+            let result = args
+                .get(1)
+                .and_then(HostValue::to_json)
+                .unwrap_or(Value::Null);
+            step_reply(with_run(|ctx, run, _| {
+                // The checkpoint holds the step's RNA writes too.
+                note_rna_writes(ctx);
+                step_end(ctx, run, key, result)
+            }))
+        })
     }
 
     /// Marks a module whose top level is running, to report an import cycle instead of looping.
@@ -689,19 +1286,29 @@ __rna.global("C", __wrap(__rna.root(1)));
                 Some(value) => value.to_json().unwrap_or(Value::Null),
             };
             let location = program_location(call.location());
-            let result = with_session(|ctx, stats| {
+            let result = with_session(|ctx, _| {
                 if crate::handlers::jobs::is_cancelled() {
                     return Err(cancelled());
                 }
-                // The command sees the script's RNA writes; a mutating one may change or free
-                // anything the script holds handles to.
-                note_rna_writes(ctx);
-                let result = self::call(ctx, &cmd, params, location, stats);
-                if ctx.registry.get(&cmd).is_none_or(|spec| spec.mutating) {
-                    rna::sync(true);
-                }
-                result
+                Ok(ctx.registry.get(&cmd).is_none_or(|spec| spec.mutating))
+            })
+            .map(|ready| ready.and_then(prepare))
+            .and_then(|ready| {
+                with_session(|ctx, stats| {
+                    ready?;
+                    // The command sees the script's RNA writes; a mutating one may change or
+                    // free anything the script holds handles to.
+                    note_rna_writes(ctx);
+                    let result = self::call(ctx, &cmd, params, location, stats);
+                    if ctx.registry.get(&cmd).is_none_or(|spec| spec.mutating) {
+                        rna::sync(true);
+                    }
+                    result
+                })
             });
+            if let Some(Ok(value)) = &result {
+                with_run(|_, run, _| collect(run, &cmd, value));
+            }
             let value = match result {
                 Some(Ok(value)) => Ok(HostValue::from_json(&value)),
                 Some(Err(error)) if error.code == ErrorCode::JobCancelled => {
@@ -727,10 +1334,16 @@ __rna.global("C", __wrap(__rna.root(1)));
         work: HostWork,
     ) -> Result<HostValue, HostValue> {
         let location = program_location(location);
+        // Not inside with_session: prepare reaches the run the same way.
+        let ready = if crate::handlers::jobs::is_cancelled() {
+            Err(cancelled())
+        } else {
+            prepare(true)
+        };
         let result = with_session(|ctx, stats| {
             let started = Instant::now();
-            let result = if crate::handlers::jobs::is_cancelled() {
-                Err(cancelled())
+            let result = if let Err(error) = ready {
+                Err(error)
             } else {
                 note_rna_writes(ctx);
                 ctx.state.dirty = true;
@@ -990,6 +1603,97 @@ __rna.global("C", __wrap(__rna.root(1)));
     }
 
     /// A failed command as a catchable Error carrying the wire error's fields.
+    /// Paths fs.write wrote in a run, for its files.
+    type Written = Arc<std::sync::Mutex<Vec<String>>>;
+
+    /// fs: read, write, list and exists on text files under root and the module paths.
+    fn fs_object(roots: Arc<crate::handlers::script_fs::Roots>, written: Written) -> HostValue {
+        fn text(args: &[HostValue], i: usize) -> Option<String> {
+            match args.get(i) {
+                Some(HostValue::String(s)) => Some(s.to_string_lossy().into_owned()),
+                _ => None,
+            }
+        }
+        fn thrown(op: &str, message: String) -> HostValue {
+            let code = if message.contains("No such file") || message.contains("not found") {
+                ErrorCode::NotFound
+            } else {
+                ErrorCode::ValidationError
+            };
+            let error = CommandError::new(code, message).with_hint(
+                "fs reads and writes UTF-8 text under script.run root (module paths read only), by relative path.",
+            );
+            let mut value = error_value(&format!("fs.{op}"), &error);
+            // The message already names fs.<op>.
+            if let HostValue::Error(e) = &mut value {
+                **e = HostError::new(error.message.clone())
+                    .with_field("code", error.code.as_str())
+                    .with_field("command", format!("fs.{op}"))
+                    .with_field("fix_hint", error.fix_hint.clone().unwrap_or_default());
+            }
+            value
+        }
+        fn path_arg(
+            op: &str,
+            args: &[HostValue],
+            default: Option<&str>,
+        ) -> Result<String, HostValue> {
+            text(args, 0)
+                .or(default.map(String::from))
+                .ok_or_else(|| thrown(op, format!("fs.{op}(path): path is a string")))
+        }
+        let read_roots = Arc::clone(&roots);
+        let read = HostFunction::new(move |args, _| {
+            let path = path_arg("read", &args, None)?;
+            read_roots
+                .read(&path)
+                .map(|t| HostValue::from_json(&Value::String(t)))
+                .map_err(|m| thrown("read", m))
+        });
+        let write_roots = Arc::clone(&roots);
+        let write = HostFunction::new(move |args, _| {
+            let path = path_arg("write", &args, None)?;
+            let Some(body) = text(&args, 1) else {
+                return Err(thrown(
+                    "write",
+                    format!(
+                        "fs.write('{path}', text): text is a string; JSON.stringify data first"
+                    ),
+                ));
+            };
+            let full = write_roots
+                .write(&path, &body)
+                .map_err(|m| thrown("write", m))?;
+            let full = full.to_string_lossy().into_owned();
+            let mut list = written.lock().unwrap_or_else(|e| e.into_inner());
+            if !list.contains(&full) {
+                list.push(full.clone());
+            }
+            Ok(HostValue::from_json(&Value::String(full)))
+        });
+        let list_roots = Arc::clone(&roots);
+        let list = HostFunction::new(move |args, _| {
+            let path = path_arg("list", &args, Some("."))?;
+            list_roots
+                .list(&path)
+                .map(|names| HostValue::from_json(&json!(names)))
+                .map_err(|m| thrown("list", m))
+        });
+        let exists = HostFunction::new(move |args, _| {
+            let path = path_arg("exists", &args, None)?;
+            roots
+                .exists(&path)
+                .map(|b| HostValue::from_json(&json!(b)))
+                .map_err(|m| thrown("exists", m))
+        });
+        HostValue::Object(vec![
+            ("read".into(), HostValue::Function(read)),
+            ("write".into(), HostValue::Function(write)),
+            ("list".into(), HostValue::Function(list)),
+            ("exists".into(), HostValue::Function(exists)),
+        ])
+    }
+
     fn error_value(cmd: &str, error: &CommandError) -> HostValue {
         let mut thrown = HostError::new(format!("{cmd}: {}", error.message))
             .with_field("code", error.code.as_str())
@@ -1036,6 +1740,18 @@ __rna.global("C", __wrap(__rna.root(1)));
                         HostValue::Function(HostFunction::direct(move |cx, args| {
                             if !on_session_thread() {
                                 return Err(cx.string("RNA access outside the script's run"));
+                            }
+                            // Skipped steps' checkpoint first; the pre-run state before a write.
+                            let write = match name {
+                                "global" | "type" => None,
+                                "set" | "seti" | "call" | "kf" => Some(true),
+                                "foreach" => Some(args.get(3).as_bool().unwrap_or(false)),
+                                _ => Some(false),
+                            };
+                            if let Some(write) = write
+                                && let Err(error) = prepare(write)
+                            {
+                                return Err(rna_error(cx, &error.message));
                             }
                             f(cx, args)
                         })),
@@ -1346,36 +2062,68 @@ __rna.global("C", __wrap(__rna.root(1)));
         outcome: Outcome,
         stats: Stats,
         modules: crate::handlers::script_modules::Stats,
+        run: &RunState,
+        shape: &Shape,
         started: Instant,
     ) -> Result<Value, CommandError> {
-        let modules_json = (modules.loaded > 0).then(|| {
-            json!({"loaded": modules.loaded, "cache_hits": modules.cache_hits, "compile_ms": round3(modules.compile_ms)})
-        });
-        let elapsed_ms = started.elapsed().as_secs_f64() * 1000.0;
+        let elapsed_ms = round3(started.elapsed().as_secs_f64() * 1000.0);
         let logs: Vec<String> = outcome.log_lines();
-        let mut commands = Map::new();
-        for (name, (count, errors, ms)) in &stats.commands {
-            commands.insert(
-                name.clone(),
-                json!({"count": count, "errors": errors, "elapsed_ms": round3(*ms)}),
-            );
+        let errors: u64 = stats.commands.values().map(|c| c.1).sum();
+        let steps_run = run.steps.iter().filter(|s| s.1 == "run").count();
+        let mut summary = json!({
+            "calls": stats.count,
+            "errors": errors,
+            "logs": logs.len(),
+            "elapsed_ms": elapsed_ms,
+        });
+        if !run.steps.is_empty() {
+            summary["steps_run"] = json!(steps_run);
+            summary["steps_skipped"] = json!(run.steps.len() - steps_run);
         }
-        let calls =
-            json!({"count": stats.count, "elapsed_ms": round3(stats.ms), "commands": commands});
+        let detail = || {
+            let mut commands = Map::new();
+            for (name, (count, errors, ms)) in &stats.commands {
+                commands.insert(
+                    name.clone(),
+                    json!({"count": count, "errors": errors, "elapsed_ms": round3(*ms)}),
+                );
+            }
+            let mut d = json!({
+                "logs": logs,
+                "calls": {"count": stats.count, "elapsed_ms": round3(stats.ms), "commands": commands},
+                "steps": run.steps.iter().map(|(name, how)| json!({"name": name, "how": how})).collect::<Vec<_>>(),
+            });
+            if modules.loaded > 0 {
+                d["modules"] = json!({"loaded": modules.loaded, "cache_hits": modules.cache_hits, "compile_ms": round3(modules.compile_ms)});
+            }
+            d
+        };
         match outcome.json() {
             Ok(result) => {
-                let mut value = json!({
-                    "result": result,
-                    "logs": logs,
-                    "truncated": outcome.truncated,
-                    "calls": calls,
-                    "elapsed_ms": round3(elapsed_ms),
-                });
+                let mut value = json!({"summary": summary, "truncated": outcome.truncated});
+                let text = result.to_string();
+                if shape.full_result || text.len() <= shape.max_result_bytes {
+                    value["result"] = result;
+                } else {
+                    let cut = escaped_prefix(&text, shape.max_result_bytes);
+                    value["result"] = json!(format!("{}…", &text[..cut]));
+                    value["result_truncated"] = json!(format!(
+                        "result is {} bytes of JSON, cut to {} as text; pass full_result: true (or a larger max_result_bytes) for all of it",
+                        text.len(),
+                        cut
+                    ));
+                }
+                if !run.warnings.is_empty() {
+                    value["warnings"] = json!(run.warnings);
+                }
+                if !run.files.is_empty() {
+                    value["files"] = json!(run.files);
+                }
                 if let Some(first) = stats.first_error {
                     value["first_error"] = first;
                 }
-                if let Some(modules) = modules_json {
-                    value["modules"] = modules;
+                if shape.detail {
+                    value["detail"] = detail();
                 }
                 Ok(value)
             }
@@ -1395,45 +2143,139 @@ __rna.global("C", __wrap(__rna.root(1)));
                     ),
                     _ => (ErrorCode::ScriptError, None),
                 };
+                let hint = hint.or_else(|| name_hint(&message)).or_else(|| {
+                    (run.restored && message.contains("has been removed")).then(|| {
+                        "Skipped steps restored their checkpoint, which replaces Blender's data: take D/C handles again after the steps (or inside each step) instead of keeping them from before.".to_string()
+                    })
+                });
+                // In a step: the steps before it are checkpointed, so a re-run resumes there.
+                let hint = match &run.step {
+                    Some(step) => {
+                        let resume =
+                            format!("Fix it and re-run: the run resumes at step '{step}'.");
+                        Some(match hint {
+                            Some(hint) => format!("{} {resume}", hint.trim_end()),
+                            None => resume,
+                        })
+                    }
+                    None => hint,
+                };
+                // file:line:col of the innermost frame (a module's file when it is one).
                 let location = program_location(diagnostic.location);
-                // An error in an imported module names its file (innermost stack frame, or the
-                // module a failed import named).
                 let file_at = module_location(&message);
                 let at = match (&file_at, location) {
-                    (Some((file, line, column)), _) => {
-                        format!(" ({file}, line {line}, column {column})")
-                    }
-                    (None, Some((line, column))) => format!(" (line {line}, column {column})"),
-                    (None, None) => String::new(),
+                    (Some((file, line, column)), _) => format!("{file}:{line}:{column}"),
+                    (None, Some((line, column))) => format!("<program>:{line}:{column}"),
+                    (None, None) => "<program>".to_string(),
                 };
-                let mut details = json!({
-                    "kind": diagnostic.kind.name(),
-                    "logs": logs,
-                    "calls": calls,
-                    "elapsed_ms": round3(elapsed_ms),
-                });
+                // One line: the message without its stack (the stack goes in details).
+                let first_line = message.lines().next().unwrap_or("").trim().to_string();
+                let mut details = json!({"kind": diagnostic.kind.name(), "summary": summary});
+                if let Some(step) = &run.step {
+                    details["step"] = json!(step);
+                }
                 if let Some((file, line, column)) = &file_at {
                     details["file"] = json!(file);
                     details["line"] = json!(line);
                     details["column"] = json!(column);
                 } else if let Some((line, column)) = location {
+                    details["file"] = json!("<program>");
                     details["line"] = json!(line);
                     details["column"] = json!(column);
-                }
-                if let Some(modules) = modules_json {
-                    details["modules"] = modules;
                 }
                 if let Some(first) = stats.first_error {
                     details["first_error"] = first;
                 }
-                let mut error = CommandError::new(code, format!("script.run{at}: {message}"))
-                    .with_details(details);
+                let stack: Vec<String> = message
+                    .lines()
+                    .skip(1)
+                    .map(str::trim)
+                    .filter(|l| !l.is_empty())
+                    .map(|l| program_frame(l, "<program>"))
+                    .collect();
+                if !stack.is_empty() {
+                    details["stack"] = json!(stack);
+                }
+                if !logs.is_empty() {
+                    // The last lines usually say where it went wrong.
+                    details["logs_tail"] = json!(logs[logs.len().saturating_sub(5)..]);
+                }
+                if shape.detail {
+                    details["detail"] = detail();
+                }
+                let at = match &run.step {
+                    Some(step) => format!("{at} (step '{step}')"),
+                    None => at,
+                };
+                let mut error =
+                    CommandError::new(code, format!("{at}: {first_line}")).with_details(details);
                 if let Some(hint) = hint {
                     error = error.with_hint(hint);
                 }
                 Err(error)
             }
         }
+    }
+
+    /// The longest prefix of text (in bytes) whose JSON string form stays within budget bytes.
+    fn escaped_prefix(text: &str, budget: usize) -> usize {
+        let mut used = 0;
+        for (at, c) in text.char_indices() {
+            used += match c {
+                '"' | '\\' | '\n' | '\r' | '\t' => 2,
+                c if (c as u32) < 0x20 => 6,
+                c => c.len_utf8(),
+            };
+            if used > budget {
+                return at;
+            }
+        }
+        text.len()
+    }
+
+    /// A stack line with the program's frames named and numbered as the program's own lines
+    /// (the RNA prelude is line 1 of the source).
+    fn program_frame(line: &str, program: &str) -> String {
+        let Some(at) = line.find("<program>:") else {
+            return line.to_string();
+        };
+        let rest = &line[at + "<program>:".len()..];
+        let digits: String = rest.chars().take_while(char::is_ascii_digit).collect();
+        match digits.parse::<u32>() {
+            Ok(n) => format!(
+                "{}{program}:{}{}",
+                &line[..at],
+                n.saturating_sub(1).max(1),
+                &rest[digits.len()..]
+            ),
+            Err(_) => line.replace("<program>", program),
+        }
+    }
+
+    /// For "ba.x.y is not a function": the closest ba command name.
+    fn name_hint(message: &str) -> Option<String> {
+        let first = message.lines().next()?;
+        let start = first.find("ba.")?;
+        let name: String = first[start + 3..]
+            .chars()
+            .take_while(|c| c.is_ascii_alphanumeric() || *c == '_' || *c == '.')
+            .collect();
+        let name = name.trim_end_matches('.');
+        if !first.contains("is not a function") || name.is_empty() {
+            return None;
+        }
+        let registry = ba_spec::SpecRegistry::load_all();
+        let best = registry
+            .names()
+            .into_iter()
+            .map(|cmd| (ba_spec::edit_distance(&cmd, name), cmd))
+            .min()?;
+        (best.0 <= 3).then(|| {
+            format!(
+                "No command ba.{name}; did you mean ba.{}? ba describe {} lists its parameters.",
+                best.1, best.1
+            )
+        })
     }
 
     /// (file, line, column) of an error raised in a module file: the innermost stack frame that

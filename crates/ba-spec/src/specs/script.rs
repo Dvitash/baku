@@ -15,7 +15,7 @@ pub fn specs() -> Vec<CommandSpec> {
         name: "script.run".into(),
         category: "script".into(),
         summary: "Run a JavaScript program inside Blender that edits data directly through bpy's layer (D.objects, C.scene) and calls ba commands as functions (await ba.scene.inspect({...})), returning one result. Use it for building and for chaining commands with loops and logic in one round trip; ba batch sends a fixed list.".into(),
-        description: "Runs code as an async JavaScript function body in a confined VM (psychoscript) inside the daemon, next to the session: each ba call runs in-process without a socket round trip. The recommended way to compose many commands: loops, branches and dependent steps in one request, where ba batch sends a fixed list. A ba-daemon built with --no-default-features lacks it and returns INVALID_STATE. Globals: ba, bulk, D, C, params and console. D and C are Blender's data and context as bpy.data and bpy.context are, on Blender's thread, each access a direct call (well under a microsecond): D.meshes.new('m'), D.objects.new('o', mesh), C.scene.collection.objects.link(ob), D.objects.remove(ob); properties read and write as in bpy (ob.location = [0, 0, 1], ob.location[2] = 1 writes through, ob.location.toArray() copies; enums are identifier strings, enum flags arrays of strings, pointers struct objects or null); collections have .get(name or index) (null when missing; coll['name'] is not supported), .length, iteration, .keys(), .find(name), and their RNA functions (ob.modifiers.new('Sub', 'SUBSURF'), tree.nodes.new('ShaderNodeMath'), tree.links.new(a.outputs.get(0), b.inputs.get(0))); every RNA function takes positional arguments or one trailing {name: value} object; ob.keyframe_insert('location', index, frame) keys as bpy does; coll.foreach_get(attr, typedArray) and coll.foreach_set(attr, typedArray) move bulk data (me.vertices.foreach_set('co', new Float32Array(...))). Data removed while the program holds it (by a remove function, an operator or a ba command) throws a catchable Error ('StructRNA of type Object has been removed') instead of crashing. RNA functions that touch files (Image.save, pack/unpack, library load/write) and Preferences writes are refused: saves and renders go through ba commands. Build with D and C; ask (inspect, camera, overlaps, validate) and render with ba commands, which see the program's edits. ba has one function per command named like the command (ba.object.create(params), ba.scene.object_inspect(params), ba.rna.get(params)); each takes the command's params object, validates it as the socket does (deprecated names accepted), runs it and returns a promise of its result object. JavaScript has one number type, so 2.0 reaches a command as 2: existing FLOAT properties stay FLOAT, and a new custom property needs {value: 2, type: 'FLOAT'} to be one. Calls run in the order they are made, awaited or not; await them (or use .then / Promise.all) to use results. A failing command rejects with an Error whose message starts with the command name and that carries code, retryable, fix_hint, details and command, so try/catch can branch on e.code; a failure nobody awaits does not stop the program but is reported in first_error. No Python inside scripts: python.exec, python.run_file and ops.call of Python-running operators fail with INVALID_STATE, because scripts replace Python and needing it means a command is missing; use existing commands (ba search), or python.exec outside the script; each attempt is counted in session.info python. Every other command is callable, renders and saves included; job.* and script.run itself are not (the script holds the session). params is the params object passed here. bulk (also ba.bulk) holds the typed-array calls: bulk.mesh_upload({object, positions, face_vertices, face_sizes, smooth}) replaces an existing mesh object's geometry from a Float32Array (x, y, z per vertex) and Int32Arrays (face vertex indices, vertices per face) without converting them to JSON, for large generated meshes. bulk.vertex_groups({object, groups: [{name, indices?: Int32Array, weights: Float32Array | number, mode?}], mode?, remove?, clear?}) sets vertex-group weights as mesh.vertex_groups does, and bulk.vertex_group_weights({object, groups?}) returns {vertices, groups: [{name, weights: Float32Array}]} with one weight per vertex. console.log/info/warn/error lines are returned in logs. return value (or the last expression) is the result; it must be JSON data. Supported: let/const, destructuring, arrow and async functions, classes (no #private fields), closures, generators, for...of, try/catch, template strings, optional chaining, Map/Set, JSON, Math, RegExp, typed arrays. Modules: import { f } from './lib/x.js' (relative to the importing file) or from 'kit/rig.js' (under a module path) loads a file from module_paths or config.script_module_paths, read-only and never outside them; modules use export and import like ES modules (no live bindings), run once per program, and are compiled once and cached by path, size and modification time (result modules); an error in a module names its file, line and column. Not available: fetch, timers, eval/Function, the file system, Python. Every call is counted and timed in calls; the first failing call (caught or not) is reported in first_error with its line and column. Limits: timeout_ms is wall-clock and includes the commands' own time (a running command is not interrupted; the program stops at its next step), max_heap_mb caps the program's own memory, max_output_bytes caps logs and result. config.script_max_source_bytes caps the source (64 MiB). With background: true it runs as a job; job.cancel stops it at its next step or call. An uncaught error fails the call: with the failing command's code when a ba call threw it, TIMEOUT for the time limit, VALIDATION_ERROR for syntax the VM does not accept, SCRIPT_ERROR for anything else the program threw; details carry logs, calls, first_error and the line and column.".into(),
+        description: "Runs code as an async JavaScript function body in a confined VM (psychoscript) inside the daemon, next to the session: each ba call runs in-process without a socket round trip. The recommended way to compose many commands: loops, branches and dependent steps in one request, where ba batch sends a fixed list. A ba-daemon built with --no-default-features lacks it and returns INVALID_STATE. Globals: ba, bulk, D, C, fs, params and console. D and C are Blender's data and context as bpy.data and bpy.context are, on Blender's thread, each access a direct call (well under a microsecond): D.meshes.new('m'), D.objects.new('o', mesh), C.scene.collection.objects.link(ob), D.objects.remove(ob); properties read and write as in bpy (ob.location = [0, 0, 1], ob.location[2] = 1 writes through, ob.location.toArray() copies; enums are identifier strings, enum flags arrays of strings, pointers struct objects or null); collections have .get(name or index) (null when missing; coll['name'] is not supported), .length, iteration, .keys(), .find(name), and their RNA functions (ob.modifiers.new('Sub', 'SUBSURF'), tree.nodes.new('ShaderNodeMath'), tree.links.new(a.outputs.get(0), b.inputs.get(0))); every RNA function takes positional arguments or one trailing {name: value} object; ob.keyframe_insert('location', index, frame) keys as bpy does; coll.foreach_get(attr, typedArray) and coll.foreach_set(attr, typedArray) move bulk data (me.vertices.foreach_set('co', new Float32Array(...))). Data removed while the program holds it (by a remove function, an operator or a ba command) throws a catchable Error ('StructRNA of type Object has been removed') instead of crashing. RNA functions that touch files (Image.save, pack/unpack, library load/write) and Preferences writes are refused: saves and renders go through ba commands. Build with D and C; ask (inspect, camera, overlaps, validate) and render with ba commands, which see the program's edits. ba has one function per command named like the command (ba.object.create(params), ba.scene.object_inspect(params), ba.rna.get(params)); each takes the command's params object, validates it as the socket does (deprecated names accepted), runs it and returns a promise of its result object. JavaScript has one number type, so 2.0 reaches a command as 2: existing FLOAT properties stay FLOAT, and a new custom property needs {value: 2, type: 'FLOAT'} to be one. Calls run in the order they are made, awaited or not; await them (or use .then / Promise.all) to use results. A failing command rejects with an Error whose message starts with the command name and that carries code, retryable, fix_hint, details and command, so try/catch can branch on e.code; a failure nobody awaits does not stop the program but is reported in first_error. No Python inside scripts: python.exec, python.run_file and ops.call of Python-running operators fail with INVALID_STATE, because scripts replace Python and needing it means a command is missing; use existing commands (ba search), or python.exec outside the script; each attempt is counted in session.info python. Every other command is callable, renders and saves included; job.* and script.run itself are not (the script holds the session). params is the params object passed here. bulk (also ba.bulk) holds the typed-array calls: bulk.mesh_upload({object, positions, face_vertices, face_sizes, smooth}) replaces an existing mesh object's geometry from a Float32Array (x, y, z per vertex) and Int32Arrays (face vertex indices, vertices per face) without converting them to JSON, for large generated meshes. bulk.vertex_groups({object, groups: [{name, indices?: Int32Array, weights: Float32Array | number, mode?}], mode?, remove?, clear?}) sets vertex-group weights as mesh.vertex_groups does, and bulk.vertex_group_weights({object, groups?}) returns {vertices, groups: [{name, weights: Float32Array}]} with one weight per vertex. console.log/info/warn/error lines are returned in logs. return value (or the last expression) is the result; it must be JSON data. Supported: let/const, destructuring, arrow and async functions, classes (no #private fields), closures, generators, for...of, try/catch, template strings, optional chaining, Map/Set, JSON, Math, RegExp, typed arrays. Modules: import { f } from './lib/x.js' (relative to the importing file) or from 'kit/rig.js' (under a module path) loads a file from module_paths or config.script_module_paths, read-only and never outside them; modules use export and import like ES modules (no live bindings), run once per program, and are compiled once and cached by path, size and modification time (result modules); an error in a module names its file, line and column. Files: fs.read(path) and fs.write(path, text) (atomic: a temporary file renamed over the target; parents created; returns the absolute path, listed in files), fs.list(dir = '.') (names, directories ending in '/') and fs.exists(path) work on UTF-8 text files under root (read and write) and the module paths (read only; a path not under root is looked up there), by relative path; absolute paths, '..' above the base and symlinks leading out are refused (VALIDATION_ERROR), and each file is at most config.script_max_source_bytes. Not available: fetch, timers, eval/Function, other files, Python. Discovery: ba.describe(name, {full?}) gives what ba describe NAME --json prints (full: true, the whole spec) and ba.search(words) what ba search WORDS --json prints, so a script can look a command up without a round trip. Steps: await ba.step(name, fn, inputs?) runs fn(inputs) and checkpoints the scene in RAM afterwards, keyed by a hash of the steps before it, the step's name, its source (String(fn)), its inputs (JSON) and the imported module files; when a later run reaches a step whose key has a checkpoint, the step is skipped and gives its recorded value, and the scene is restored from the checkpoint before the next call, so editing step 4 re-runs step 4 onward and a run that failed in step 4 resumes there. The key covers the steps, not code between them: make scene changes inside steps; a re-run first step starts from the scene as it is (reset or open a file first for a clean start). Restoring a checkpoint replaces Blender's data, so D/C handles taken before skipped steps are stale after them: take them inside steps or after. At most 64 checkpoints or 4 GiB per session are kept (least recently used dropped); they live in the session's RAM directory and go with the session. Atomic: when the run fails, the scene is rolled back to before the run (saved in RAM before its first change; details.rolled_back); atomic: false keeps the changes made up to the failure. The session's scene, settings and compiled modules stay between runs. The result is compact: summary {calls, errors, logs, elapsed_ms, steps_run, steps_skipped}, the return value as JSON (cut past max_result_bytes, 8 KiB by default, with result_truncated saying so; full_result: true keeps it whole), warnings and files (images, videos, .blend) from the commands, and first_error. A run that changed the scene also returns changed (objects and materials added, removed, renamed and changed: counts and up to 10 names) and, when the scene has any, problems {errors, warnings, info, top: up to 3 of the most severe with their fix (notes only when nothing worse)}, the facts scene.validate reports. Images are never attached; their paths are in files. detail: true adds detail {logs, calls per command with counts and times, steps, modules}. Limits: timeout_ms is wall-clock and includes the commands' own time (a running command is not interrupted; the program stops at its next step), max_heap_mb caps the program's own memory, max_output_bytes caps logs and result. config.script_max_source_bytes caps the source (64 MiB). With background: true it runs as a job; job.cancel stops it at its next step or call. An uncaught error fails the call with a short message, file:line:col (step 'name' when inside a ba.step): message, and a hint (the failing command's hint, or the closest command name for a misspelt ba function; inside a step, that a re-run resumes at that step): the failing command's code when a ba call threw it, TIMEOUT for the time limit, VALIDATION_ERROR for syntax the VM does not accept, SCRIPT_ERROR for anything else the program threw; details carry file, line, column, step, stack, the last log lines, summary, first_error, rolled_back, and changed when atomic: false kept the changes.".into(),
         when_to_use: "Use for multi-step work that needs control flow or many dependent calls (inspect, decide, act, verify) in one call, and for building or editing scenes through D and C. Use a single command when one suffices, ba batch for a fixed independent list.".into(),
         side_effects: "Whatever the called commands do; nothing else. Commands that ran before an error are not rolled back, so snapshot.save first when the change is risky.".into(),
         cost_hint: "The commands' own time plus a few microseconds of VM time per call; starting the VM costs well under a millisecond.".into(),
@@ -55,6 +55,31 @@ pub fn specs() -> Vec<CommandSpec> {
                     "type": "array",
                     "items": {"type": "string"},
                     "description": "Read-only directories to import module files from; defaults to config.script_module_paths."
+                },
+                "root": {
+                    "type": "string",
+                    "description": "Absolute path of an existing directory fs reads and writes text files under (the production root); module paths are readable too."
+                },
+                "atomic": {
+                    "type": "boolean",
+                    "default": true,
+                    "description": "Roll the scene back to before the run when the run fails; false keeps the changes made up to the failure."
+                },
+                "detail": {
+                    "type": "boolean",
+                    "default": false,
+                    "description": "Add detail: logs, per-command call counts and times, steps and modules."
+                },
+                "full_result": {
+                    "type": "boolean",
+                    "default": false,
+                    "description": "Return the whole return value, however large."
+                },
+                "max_result_bytes": {
+                    "type": "integer",
+                    "minimum": 1,
+                    "default": 8192,
+                    "description": "Bytes of the return value's JSON shown (about 2k tokens by default); past it the result is cut and result_truncated says so."
                 }
             },
             "required": ["code"],
@@ -63,30 +88,39 @@ pub fn specs() -> Vec<CommandSpec> {
         result_schema: json!({
             "type": "object",
             "properties": {
-                "result": {"description": "The program's return value (or last expression) as JSON; null when it returns nothing."},
-                "logs": {"type": "array", "items": {"type": "string"}, "description": "console lines in order; console.error/warn lines are prefixed [error]/[warn]."},
-                "truncated": {"type": "boolean", "description": "Whether max_output_bytes cut the logs or result."},
-                "calls": {
+                "summary": {
                     "type": "object",
-                    "description": "ba calls the program made.",
                     "properties": {
-                        "count": {"type": "integer", "minimum": 0},
-                        "elapsed_ms": {"type": "number", "description": "Time spent in commands."},
-                        "commands": {
-                            "type": "object",
-                            "description": "Per command name: count, errors and elapsed_ms.",
-                            "additionalProperties": {
-                                "type": "object",
-                                "properties": {
-                                    "count": {"type": "integer", "minimum": 0},
-                                    "errors": {"type": "integer", "minimum": 0},
-                                    "elapsed_ms": {"type": "number"}
-                                },
-                                "required": ["count", "errors", "elapsed_ms"]
-                            }
-                        }
+                        "calls": {"type": "integer", "minimum": 0, "description": "ba calls made."},
+                        "errors": {"type": "integer", "minimum": 0, "description": "ba calls that failed (caught or not)."},
+                        "logs": {"type": "integer", "minimum": 0, "description": "console lines (in detail.logs)."},
+                        "elapsed_ms": {"type": "number", "description": "Wall time of the whole program."},
+                        "steps_run": {"type": "integer", "minimum": 0, "description": "ba.step steps run (present when there were steps)."},
+                        "steps_skipped": {"type": "integer", "minimum": 0, "description": "ba.step steps skipped from their checkpoint."}
                     },
-                    "required": ["count", "elapsed_ms", "commands"]
+                    "required": ["calls", "errors", "logs", "elapsed_ms"]
+                },
+                "result": {"description": "The program's return value (or last expression) as JSON; null when it returns nothing; a string cut at max_result_bytes when result_truncated is present."},
+                "result_truncated": {"type": "string", "description": "Present when the result was cut: its full size and how to get it."},
+                "truncated": {"type": "boolean", "description": "Whether max_output_bytes cut the logs or result."},
+                "warnings": {"type": "array", "items": {"type": "string"}, "description": "Distinct command warnings, prefixed with the command (at most 20)."},
+                "files": {"type": "array", "items": {"type": "string"}, "description": "Image, video and .blend paths the commands wrote or returned and files fs.write wrote (at most 20 from commands)."},
+                "changed": {
+                    "type": "object",
+                    "description": "Present when the run changed the scene: objects and materials, each {added, removed, renamed, changed} counts with up to 10 names.",
+                    "properties": {"objects": {"type": "object"}, "materials": {"type": "object"}}
+                },
+                "problems": {
+                    "type": "object",
+                    "description": "Present when a run that changed the scene left problems: counts by severity and up to 3 of the most severe (severity, code, object, message, fix_hint, fix {command, params, cli} when known).",
+                    "properties": {
+                        "errors": {"type": "integer", "minimum": 0},
+                        "warnings": {"type": "integer", "minimum": 0},
+                        "info": {"type": "integer", "minimum": 0},
+                        "top": {"type": "array", "items": {"type": "object"}},
+                        "more": {"type": "string"}
+                    },
+                    "required": ["errors", "warnings", "info", "top"]
                 },
                 "first_error": {
                     "type": "object",
@@ -101,19 +135,48 @@ pub fn specs() -> Vec<CommandSpec> {
                     },
                     "required": ["command", "code", "message"]
                 },
-                "modules": {
+                "detail": {
                     "type": "object",
-                    "description": "Present when the program imported module files.",
+                    "description": "With detail: true.",
                     "properties": {
-                        "loaded": {"type": "integer", "minimum": 0, "description": "Module files run."},
-                        "cache_hits": {"type": "integer", "minimum": 0, "description": "Of those, compiled earlier and unchanged since."},
-                        "compile_ms": {"type": "number", "description": "Time spent reading and compiling the others."}
+                        "logs": {"type": "array", "items": {"type": "string"}, "description": "console lines in order; console.error/warn lines are prefixed [error]/[warn]."},
+                        "calls": {
+                            "type": "object",
+                            "properties": {
+                                "count": {"type": "integer", "minimum": 0},
+                                "elapsed_ms": {"type": "number", "description": "Time spent in commands."},
+                                "commands": {
+                                    "type": "object",
+                                    "description": "Per command name: count, errors and elapsed_ms.",
+                                    "additionalProperties": {
+                                        "type": "object",
+                                        "properties": {
+                                            "count": {"type": "integer", "minimum": 0},
+                                            "errors": {"type": "integer", "minimum": 0},
+                                            "elapsed_ms": {"type": "number"}
+                                        },
+                                        "required": ["count", "errors", "elapsed_ms"]
+                                    }
+                                }
+                            },
+                            "required": ["count", "elapsed_ms", "commands"]
+                        },
+                        "steps": {"type": "array", "items": {"type": "object", "properties": {"name": {"type": "string"}, "how": {"enum": ["run", "skipped"]}}, "required": ["name", "how"]}},
+                        "modules": {
+                            "type": "object",
+                            "description": "Present when the program imported module files.",
+                            "properties": {
+                                "loaded": {"type": "integer", "minimum": 0, "description": "Module files run."},
+                                "cache_hits": {"type": "integer", "minimum": 0, "description": "Of those, compiled earlier and unchanged since."},
+                                "compile_ms": {"type": "number", "description": "Time spent reading and compiling the others."}
+                            },
+                            "required": ["loaded", "cache_hits", "compile_ms"]
+                        }
                     },
-                    "required": ["loaded", "cache_hits", "compile_ms"]
-                },
-                "elapsed_ms": {"type": "number", "description": "Wall time of the whole program."}
+                    "required": ["logs", "calls", "steps"]
+                }
             },
-            "required": ["result", "logs", "truncated", "calls", "elapsed_ms"],
+            "required": ["summary", "result", "truncated"],
             "additionalProperties": false
         }),
         examples: vec![
@@ -128,6 +191,10 @@ pub fn specs() -> Vec<CommandSpec> {
             CommandExample {
                 params: json!({"code": "try {\n  await ba.scene.object_inspect({name: 'Missing'});\n} catch (e) {\n  return {code: e.code, hint: e.fix_hint};\n}"}),
                 note: "Branch on a command's error code".into(),
+            },
+            CommandExample {
+                params: json!({"code": "await ba.step('blockout', async () => {\n  for (const name of ['A', 'B']) await ba.object.create({type: 'cube', name});\n});\nawait ba.step('materials', async (m) => {\n  await ba.material.create({name: m.name});\n}, {name: 'Red'});\nreturn 'ok';"}),
+                note: "Checkpointed steps: a re-run skips the unchanged steps".into(),
             },
         ],
         mutating: true,

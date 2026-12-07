@@ -38,7 +38,7 @@ fn shim_json(engine: &BlenderEngine, payload: &Value) -> Result<Value, CommandEr
     })
 }
 
-fn digest(engine: &BlenderEngine) -> Result<Value, CommandError> {
+pub(crate) fn digest(engine: &BlenderEngine) -> Result<Value, CommandError> {
     serde_json::from_str(&engine.scene_state_digest_json().map_err(shim_err)?)
         .map_err(|e| CommandError::new(ErrorCode::InternalError, format!("scene digest JSON: {e}")))
 }
@@ -177,7 +177,7 @@ fn compact_section(
 }
 
 /// Shrink a `compute_digest_diff` result to counts plus capped name lists.
-fn compact_diff(full: &Value) -> Map<String, Value> {
+pub(crate) fn compact_diff(full: &Value) -> Map<String, Value> {
     let arr = |v: Option<&Value>| v.and_then(Value::as_array).cloned().unwrap_or_default();
     let keys = |v: Option<&Value>| {
         v.and_then(Value::as_object)
