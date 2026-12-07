@@ -542,8 +542,19 @@ fn next_number(value: &Value) -> Value {
     }
 }
 
+/// Equal as the digest can tell them apart: the producer writes a float with a
+/// whole value like an integer (3.0 as 3), so numbers compare by value.
+fn same_value(a: &Value, b: &Value) -> bool {
+    match (a, b) {
+        (Value::Number(x), Value::Number(y)) if x.is_f64() || y.is_f64() => {
+            x.as_f64() == y.as_f64()
+        }
+        _ => a == b,
+    }
+}
+
 fn changed_value(old: &Value, wanted: Value) -> Value {
-    if *old == wanted {
+    if same_value(old, &wanted) {
         next_number(old)
     } else {
         wanted
@@ -656,7 +667,7 @@ fn apply_edit(before: &Value, edit: &Edit) -> (Value, Target) {
                 .expect("transform is an array");
             let index = (*axis).min(array.len() - 1);
             let mut new = json!(*value);
-            if array[index] == new {
+            if same_value(&array[index], &new) {
                 new = next_number(&array[index]);
             }
             array[index] = new;
@@ -959,7 +970,7 @@ fn apply_edit(before: &Value, edit: &Edit) -> (Value, Target) {
                     .as_object_mut()
                     .expect("fcurve is an object");
                 let old = curve.get(*field).cloned().unwrap_or(Value::Null);
-                let new = if old == *value {
+                let new = if same_value(&old, value) {
                     next_number(&old)
                 } else {
                     value.clone()
@@ -2659,6 +2670,25 @@ fn p_diff_3_single_field_edits() {
         prop = prop.example(example);
     }
     prop.runs(2000).check();
+}
+
+/// P-DIFF-3: setting an integer custom prop to the float of the same value is
+/// no edit (the producer writes 3.0 as 3), so the generator must change it.
+#[test]
+fn p_diff_3_whole_float_is_no_edit() {
+    let (after, target) = apply_edit(
+        &rich_digest(),
+        &Edit::PropSet {
+            object: "Cube".to_string(),
+            prop: "count".to_string(),
+            value: json!(3.0),
+        },
+    );
+    check_scenario(&Scenario {
+        before: rich_digest(),
+        after,
+        target,
+    });
 }
 
 /// P-DIFF-3: the producer emits materials.<name>.digest, an FNV hash over a
