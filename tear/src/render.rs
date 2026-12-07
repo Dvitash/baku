@@ -42,6 +42,9 @@
 //! No known bugs are masked: every comparison is exact except EEVEE across processes (all four
 //! channels with a transparent film).
 //!
+//! - **M-REN-1@keys** `Key` animates an object's location through the bpy binding's bulk path
+//!   (`ba guide`'s recipe) and checks the scene evaluates to the keyed values, so the renders
+//!   above are of animated scenes rather than static ones.
 //! - **M-REN-1** `Sequence` too: A sets the scene's engine and renders a short range with
 //!   `render.sequence` (random start, length, step, chunk size, and 1 or 2 workers: with 2 the
 //!   frames are split across A's pool workers, which open A's saved state); B opens a saved
@@ -87,6 +90,9 @@ const BUG_BLANK: &str = "blank-flip";
 const BUG_STOCK: &str = "stock-samples";
 /// M-REN-1 (sequence): the cold single renders use one more sample.
 const BUG_SEQ: &str = "seq-samples";
+/// Planted: the second key lands a frame late, so the scene does not evaluate to what was asked
+/// for (M-REN-1@keys).
+const BUG_KEY: &str = "key-frames";
 
 const PRIMS: [&str; 8] = [
     "cube",
@@ -287,6 +293,14 @@ pub enum Op {
     NodePatch {
         mat: usize,
         color: [i64; 3],
+    },
+    /// Two keys on location[index], at `frame` and `frame + 2`: renders of animated scenes.
+    Key {
+        obj: usize,
+        index: usize,
+        frame: i64,
+        v1: i64,
+        v2: i64,
     },
     Render {
         engine: usize,
@@ -592,6 +606,28 @@ fn js(c: &mut Client, code: &str) -> Result<Value, Failure> {
 
 fn settings(c: &mut Client) -> Result<Value, Failure> {
     js(c, SETTINGS)
+}
+
+/// Two keys on `name`'s `location[index]`, written the bulk way `ba guide` shows: one action per
+/// call, `keyframe_points.add`, a single `foreach_set('co')` and one `update()`. A fresh action
+/// each time keeps the channel at exactly these two keys.
+fn key_location(
+    c: &mut Client,
+    name: &str,
+    index: usize,
+    keys: [(i64, f64); 2],
+) -> Result<Value, Failure> {
+    let [(f1, v1), (f2, v2)] = keys;
+    let code = format!(
+        "const ob = D.objects.get('{name}')\n\
+         ob.animation_data_create()\n\
+         ob.animation_data.action = D.actions.new('{name}Anim')\n\
+         const fc = ob.animation_data.action.fcurve_ensure_for_datablock(ob, 'location', {{index: {index}}})\n\
+         fc.keyframe_points.add(2)\n\
+         fc.keyframe_points.foreach_set('co', new Float32Array([{f1}, {v1}, {f2}, {v2}]))\n\
+         fc.update()"
+    );
+    c.call("script.run", json!({ "code": code }))?.ok()
 }
 
 fn rna(c: &mut Client, path: &str, value: Value) -> Result<Value, Failure> {
@@ -1610,6 +1646,19 @@ impl AppTest for Render {
                 op("NodePatch", vec![("mat", ix()), ("color", ints(3, 0, 10))]),
             ),
             Choice::generated(
+                "key",
+                op(
+                    "Key",
+                    vec![
+                        ("obj", ix()),
+                        ("index", g::int(0, 2)),
+                        ("frame", g::int(1, 3)),
+                        ("v1", g::int(-10, 10)),
+                        ("v2", g::int(-10, 10)),
+                    ],
+                ),
+            ),
+            Choice::generated(
                 "render",
                 op("Render", vec![("engine", eng()), ("frame", g::int(1, 5))]),
             )
@@ -1707,6 +1756,7 @@ impl AppTest for Render {
     fn act(&self, app: &mut App, action: Op, ctx: &mut Ctx<M>) -> Result<Value, Failure> {
         let plant_blank = ctx.bug(BUG_BLANK);
         let plant_leak = ctx.bug(BUG_LEAK);
+        let plant_key = ctx.bug(BUG_KEY);
         let skip = || Ok(json!("skip"));
         match action {
             Op::Cold { engine, frame } => return self.cold(app, ctx, engine, frame),
@@ -2010,6 +2060,43 @@ impl AppTest for Render {
                     &mat,
                     json!([{"name": "Principled BSDF", "inputs": {"Base Color": col}}]),
                 )?;
+            }
+            Op::Key {
+                obj: i,
+                index,
+                frame,
+                v1,
+                v2,
+            } => {
+                let Some(name) = obj(i, m) else {
+                    return skip();
+                };
+                let idx = index % 3;
+                let (f1, f2) = (frame, frame + 2);
+                let (a, b) = (f(v1, 10.0), f(v2, 10.0));
+                let late = if plant_key { 1 } else { 0 };
+                key_location(c, &name, idx, [(f1, a), (f2 + late, b)])?;
+                // M-REN-1@keys: the scene evaluates to the values the keys were written with, so
+                // the renders below are of the animation the trial asked for.
+                let rows = c
+                    .call(
+                        "scene.object_inspect",
+                        json!({ "objects": [&name], "frames": [f1, f2] }),
+                    )?
+                    .ok()?;
+                for (want, at) in [(a, f1), (b, f2)] {
+                    let got = rows["frames"]
+                        .as_array()
+                        .and_then(|fs| fs.iter().find(|r| r["frame"] == json!(at)))
+                        .and_then(|r| r["objects"][0]["local_location"][idx].as_f64());
+                    if got.is_none_or(|g| (g - want).abs() > 1e-4) {
+                        return Err(mismatch(
+                            "M-REN-1@keys",
+                            json!({"object": name, "index": idx, "frame": at, "location": want}),
+                            json!({"object": name, "index": idx, "frame": at, "location": got}),
+                        ));
+                    }
+                }
             }
             Op::Render { engine, frame: fr } => {
                 let e = self.engine(engine);
