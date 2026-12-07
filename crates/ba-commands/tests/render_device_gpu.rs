@@ -60,6 +60,8 @@ fn a_cpu_render_in_a_gpu_session_needs_no_admission() {
         gpu_wait_timeout_ms: 800,
         ..BaConfig::default()
     };
+    // Resolve the compute device type like a daemon at session start (standing ruling / Bug #3).
+    ba_commands::handlers::render::init_cycles_device(&eng, &cfg);
     let out = dir.join("frame.png").to_string_lossy().into_owned();
     let mut call = |cmd: &str, params: serde_json::Value| {
         handlers.dispatch(cmd, &params, &eng, &mut state, &mut cfg, &specs)
@@ -76,6 +78,10 @@ fn a_cpu_render_in_a_gpu_session_needs_no_admission() {
     ok!(
         "render.configure",
         json!({"engine": "CYCLES", "samples": 1, "width": 64, "height": 36})
+    );
+    ok!(
+        "rna.set",
+        json!({"path": "scene.cycles.device", "value": "GPU"})
     );
     let before = eng.cycles_get_device().expect("cycles device");
     let scene_device = ok!("rna.get", json!({"path": "scene.cycles.device"}))["value"].clone();
