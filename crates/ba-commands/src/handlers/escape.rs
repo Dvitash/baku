@@ -1285,7 +1285,7 @@ pub fn handle_ops_call(
             ErrorCode::InvalidState,
             format!("Operator '{}' poll() is false in this headless context", op),
         )
-        .with_hint("Prefer a curated command or bpy.data; alternatively supply context_override with active_object/selected_objects/mode.")
+        .with_hint("Prefer a curated command or bpy.data; alternatively supply context_override with active_object/object/selected_objects.")
         .with_details(json!({"op": op, "context_override": override_value})));
     }
 
@@ -1337,7 +1337,7 @@ pub fn handle_ops_call(
             ErrorCode::InvalidState,
             format!("Operator '{}' poll() is false in this context", op),
         )
-        .with_hint("Supply context_override with active_object/selected_objects/mode, or use a curated command.")
+        .with_hint("Supply context_override with active_object/object/selected_objects, or use a curated command.")
         .with_details(json!({
             "op": op,
             "context_override": params.get("context_override").cloned().unwrap_or(Value::Null),

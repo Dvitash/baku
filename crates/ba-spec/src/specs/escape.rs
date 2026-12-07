@@ -156,12 +156,12 @@ pub fn specs() -> Vec<CommandSpec> {
                         "description": "Context override applied around both poll and call, then reverted.",
                         "properties": {
                             "active_object": {"type": "string", "description": "Object name to set as active."},
+                            "object": {"type": "string", "description": "Object name to set as active (equivalent to active_object, matching bpy.context.temp_override)."},
                             "selected_objects": {
                                 "type": "array",
                                 "items": {"type": "string"},
                                 "description": "Object names to select for the call: exactly these are selected while it runs (NOT_FOUND for an unknown name), and the previous selection and active object are restored afterwards."
-                            },
-                            "mode": {"type": "string", "description": "Context mode string, for example 'EDIT' or 'OBJECT'."}
+                            }
                         },
                         "additionalProperties": false
                     }
