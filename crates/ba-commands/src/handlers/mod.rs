@@ -26,6 +26,8 @@ pub mod rig;
 pub mod scene;
 pub mod schema;
 pub mod script;
+#[cfg(feature = "script")]
+pub mod script_modules;
 pub mod session;
 pub mod snapshot;
 pub mod spatial;

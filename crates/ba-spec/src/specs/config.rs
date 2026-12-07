@@ -1,7 +1,7 @@
 use crate::schema::{CommandExample, CommandPlane, CommandSpec};
 use serde_json::{Value, json};
 
-const CONFIG_KEYS: [&str; 21] = [
+const CONFIG_KEYS: [&str; 22] = [
     "gpu",
     "default_engine",
     "cycles_device",
@@ -23,6 +23,7 @@ const CONFIG_KEYS: [&str; 21] = [
     "gpu_slots_for_cpu_renders",
     "gpu_wait_timeout_ms",
     "script_max_source_bytes",
+    "script_module_paths",
 ];
 
 fn config_properties() -> Value {
@@ -146,7 +147,13 @@ fn config_properties() -> Value {
             "minimum": 1,
             "maximum": 1073741824,
             "default": 67108864,
-            "description": "Cap in bytes on a script.run program's source (UTF-8): a sanity limit, 64 MiB by default. Env BLENDER_AGENT_SCRIPT_MAX_SOURCE_BYTES."
+            "description": "Cap in bytes on a script.run program's source (UTF-8) and on each module file it imports; a sanity limit (default 64 MiB). Env BLENDER_AGENT_SCRIPT_MAX_SOURCE_BYTES."
+        },
+        "script_module_paths": {
+            "type": "array",
+            "items": {"type": "string"},
+            "default": [],
+            "description": "Read-only directories script.run imports module files from (import './x.js' relative to the importing file, or 'kit/rig.js' under a path); script.run module_paths overrides them per call. Files are only read, never outside these directories. Env BLENDER_AGENT_SCRIPT_MODULE_PATHS (':'-separated)."
         }
     })
 }

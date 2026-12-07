@@ -37,6 +37,7 @@ pub const ENV_OVERRIDES: &[&str] = &[
     "BLENDER_AGENT_GPU_SLOTS_FOR_CPU_RENDERS",
     "BLENDER_AGENT_GPU_WAIT_TIMEOUT_MS",
     "BLENDER_AGENT_SCRIPT_MAX_SOURCE_BYTES",
+    "BLENDER_AGENT_SCRIPT_MODULE_PATHS",
 ];
 
 /// Default number of machine-wide GPU slots (config gpu_slots).
@@ -55,7 +56,7 @@ pub const CYCLES_DEVICES: &[&str] = &["AUTO", "CPU", "CUDA", "OPTIX", "HIP", "ME
 /// The order AUTO tries Cycles backends in (GPU backends first, CPU last).
 pub const CYCLES_AUTO_ORDER: &[&str] = &["OPTIX", "CUDA", "HIP", "METAL", "ONEAPI", "CPU"];
 
-/// Default cap on a script.run program's source (config script_max_source_bytes): a sanity limit.
+/// Default cap on a script.run program's source (config script_max_source_bytes).
 pub const DEFAULT_SCRIPT_MAX_SOURCE_BYTES: u64 = 64 << 20;
 /// Hard ceiling for config script_max_source_bytes.
 pub const SCRIPT_MAX_SOURCE_BYTES_CEILING: u64 = 1 << 30;
@@ -112,8 +113,11 @@ pub struct BaConfig {
     /// A synchronous request gives up waiting for a GPU slot / free VRAM after this many
     /// milliseconds (0 = only default_timeout_ms applies); background jobs keep waiting.
     pub gpu_wait_timeout_ms: u64,
-    /// Cap in bytes on a script.run program's source.
+    /// Cap in bytes on a script.run program's source and on each module file it imports.
     pub script_max_source_bytes: u64,
+    /// Read-only directories script.run imports module files from (script.run module_paths
+    /// overrides them per call).
+    pub script_module_paths: Vec<PathBuf>,
 }
 
 impl Default for BaConfig {
@@ -140,6 +144,7 @@ impl Default for BaConfig {
             gpu_slots_for_cpu_renders: false,
             gpu_wait_timeout_ms: DEFAULT_GPU_WAIT_TIMEOUT_MS,
             script_max_source_bytes: DEFAULT_SCRIPT_MAX_SOURCE_BYTES,
+            script_module_paths: Vec::new(),
         }
     }
 }
@@ -370,6 +375,12 @@ impl BaConfig {
         if let Some(value) = clean(&mut get, "BLENDER_AGENT_SCRIPT_MAX_SOURCE_BYTES") {
             self.script_max_source_bytes =
                 parse_env("BLENDER_AGENT_SCRIPT_MAX_SOURCE_BYTES", &value)?;
+        }
+        if let Some(value) = clean(&mut get, "BLENDER_AGENT_SCRIPT_MODULE_PATHS") {
+            // The platform's path list (':'-separated, ';' on Windows); empty entries are dropped.
+            self.script_module_paths = std::env::split_paths(&value)
+                .filter(|p| !p.as_os_str().is_empty())
+                .collect();
         }
         Ok(())
     }

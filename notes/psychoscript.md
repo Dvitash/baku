@@ -46,6 +46,20 @@ Front doors, all from the registry with nothing hand-written: `ba script.run --c
 result). `ba describe script.run` is the documentation: globals, error fields, what is
 supported, limits.
 
+## Modules and source size
+
+psychoscript's own `import` binds host globals only and has no `export`, so script.run rewrites
+imports and exports first (oxc, the parser psychoscript uses; every line keeps its number): an
+import of a relative path or of a file under a module path becomes a call of the `__ba_import`
+host function, which runs the file once per program as a named `CompiledModule` (stack frames
+and errors name the file) and keeps its exports in a per-run table; a module's exports become
+the object it returns. Builtin names (`url`, `util`, ...) are left to psychoscript. Module
+paths come from `module_paths` or `config.script_module_paths`; files are only read, and
+absolute specifiers, `..` escapes and symlinks leaving the paths are refused. Compiled modules
+are cached in the daemon by path, size and modification time: a 564 KB module costs 39 ms
+cold (34 ms compiling) and 3.5 ms warm, against 33 ms to send and compile it inline every run.
+`config.script_max_source_bytes` (64 MiB) is a sanity cap on the program and each module.
+
 ## python.* counter
 
 Every top-level `python.exec` / `python.run_file` and every refused python attempt from a

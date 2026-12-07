@@ -5,12 +5,13 @@
 //! - BaConfig is JSON with every field defaulted: save_to then load_file round-trips any config,
 //!   the file is pretty JSON with a trailing newline, a missing/blank file is the default, a
 //!   missing field takes its default and an unknown field is ignored.
-//! - ENV_OVERRIDES lists, in order, the 21 canonical BLENDER_AGENT_* variables mapped by name to
+//! - ENV_OVERRIDES lists, in order, the 22 canonical BLENDER_AGENT_* variables mapped by name to
 //!   gpu, default_engine, cycles_device, pool_size, max_workers, prewarm_shaders, cache_dir,
 //!   default_timeout_ms, python_timeout_ms, idle_shutdown_secs, log_level, preview_mode,
 //!   inline_thumbnail_max_dim, gl_shader_cache_size, python_health, gpu_slots,
-//!   gpu_min_free_mib, gpu_slot_prefix, gpu_slots_for_cpu_renders, gpu_wait_timeout_ms and
-//!   script_max_source_bytes.
+//!   gpu_min_free_mib, gpu_slot_prefix, gpu_slots_for_cpu_renders, gpu_wait_timeout_ms,
+//!   script_max_source_bytes and script_module_paths (the platform's path list, empty entries
+//!   dropped).
 //! - Precedence is environment over file over default. Values are trimmed first. Booleans accept
 //!   1/true/yes/on and 0/false/no/off case-insensitively; integer fields parse as integers of
 //!   their field type (Rust's FromStr: decimal digits, optional '+'); text fields reject an
@@ -68,6 +69,8 @@ enum Kind {
     Text,
     /// An optional path (cache_dir, gpu_slot_prefix): empty is None.
     CacheDir,
+    /// A list of paths (script_module_paths): the platform's separator, empty entries dropped.
+    PathList,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -147,6 +150,11 @@ const KEYS: &[KeySpec] = &[
         "script_max_source_bytes",
         Kind::U64,
     ),
+    key(
+        "BLENDER_AGENT_SCRIPT_MODULE_PATHS",
+        "script_module_paths",
+        Kind::PathList,
+    ),
 ];
 
 #[derive(Clone, Debug, PartialEq)]
@@ -155,6 +163,7 @@ enum RefValue {
     UInt(u64),
     Text(String),
     CacheDir(Option<PathBuf>),
+    Paths(Vec<PathBuf>),
 }
 
 impl RefValue {
@@ -165,6 +174,12 @@ impl RefValue {
             RefValue::Text(v) => Value::String(v.clone()),
             RefValue::CacheDir(Some(path)) => Value::String(path.display().to_string()),
             RefValue::CacheDir(None) => Value::Null,
+            RefValue::Paths(paths) => Value::Array(
+                paths
+                    .iter()
+                    .map(|p| Value::String(p.display().to_string()))
+                    .collect(),
+            ),
         }
     }
 }
@@ -192,6 +207,7 @@ fn reference_default(env: &str) -> RefValue {
         "BLENDER_AGENT_GPU_SLOTS_FOR_CPU_RENDERS" => RefValue::Bool(false),
         "BLENDER_AGENT_GPU_WAIT_TIMEOUT_MS" => RefValue::UInt(60_000),
         "BLENDER_AGENT_SCRIPT_MAX_SOURCE_BYTES" => RefValue::UInt(64 * 1024 * 1024),
+        "BLENDER_AGENT_SCRIPT_MODULE_PATHS" => RefValue::Paths(Vec::new()),
         other => panic!("unknown reference key {other}"),
     }
 }
@@ -223,6 +239,7 @@ fn field(config: &BaConfig, env: &str) -> RefValue {
         }
         "BLENDER_AGENT_GPU_WAIT_TIMEOUT_MS" => RefValue::UInt(config.gpu_wait_timeout_ms),
         "BLENDER_AGENT_SCRIPT_MAX_SOURCE_BYTES" => RefValue::UInt(config.script_max_source_bytes),
+        "BLENDER_AGENT_SCRIPT_MODULE_PATHS" => RefValue::Paths(config.script_module_paths.clone()),
         other => panic!("unknown reference key {other}"),
     }
 }
@@ -258,6 +275,13 @@ fn parse_ref(kind: Kind, raw: &str) -> Result<RefValue, ()> {
         } else {
             Some(PathBuf::from(trimmed))
         })),
+        Kind::PathList => Ok(RefValue::Paths(
+            trimmed
+                .split(if cfg!(windows) { ';' } else { ':' })
+                .filter(|p| !p.is_empty())
+                .map(PathBuf::from)
+                .collect(),
+        )),
     }
 }
 
@@ -297,7 +321,13 @@ fn file_value(kind: Kind) -> Gen<RefValue> {
         Kind::U32 => r#gen::u32_range(0..=u32::MAX).map(|n| RefValue::UInt(u64::from(n))),
         Kind::Text => text().map(RefValue::Text),
         Kind::CacheDir => r#gen::option(text().map(PathBuf::from)).map(RefValue::CacheDir),
+        Kind::PathList => path_list().map(RefValue::Paths),
     }
+}
+
+/// Up to three paths, as a JSON file may list them.
+fn path_list() -> Gen<Vec<PathBuf>> {
+    r#gen::u8_range(0..=3).flat_map(|n| r#gen::vec(text().map(PathBuf::from), n as usize))
 }
 
 fn padded(raw: String, pad: u8) -> String {
@@ -317,6 +347,9 @@ fn env_raw(kind: Kind, valid_only: bool) -> Gen<String> {
         Kind::Usize | Kind::U64 => r#gen::u64_range(0..=u64::MAX).map(|n| n.to_string()),
         Kind::U32 => r#gen::u32_range(0..=u32::MAX).map(|n| n.to_string()),
         Kind::Text | Kind::CacheDir => text(),
+        Kind::PathList => r#gen::u8_range(0..=3)
+            .flat_map(|n| r#gen::vec(r#gen::alphanumeric().min_len(1).max_len(8), n as usize))
+            .map(|parts| parts.join(if cfg!(windows) { ";" } else { ":" })),
     };
     let near_miss = r#gen::constant_from(
         [
@@ -413,6 +446,7 @@ fn config_gen() -> Gen<BaConfig> {
             r#gen::option(text().map(PathBuf::from)),
             r#gen::bool(),
             r#gen::u64_range(0..=u64::MAX),
+            path_list(),
         )),
     ))
     .map(
@@ -427,6 +461,7 @@ fn config_gen() -> Gen<BaConfig> {
                 gpu_slot_prefix,
                 gpu_slots_for_cpu_renders,
                 script_max_source_bytes,
+                script_module_paths,
             ),
         )| BaConfig {
             gpu,
@@ -450,6 +485,7 @@ fn config_gen() -> Gen<BaConfig> {
             gpu_slots_for_cpu_renders,
             gpu_wait_timeout_ms,
             script_max_source_bytes,
+            script_module_paths,
         },
     )
 }
@@ -639,7 +675,7 @@ fn invalid_raw(kind: Kind) -> &'static [&'static str] {
             "999999999999999999999999999999999",
         ],
         Kind::Text => &["", "   ", "\t\n"],
-        Kind::CacheDir => &[],
+        Kind::CacheDir | Kind::PathList => &[],
     }
 }
 

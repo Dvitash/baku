@@ -1,0 +1,180 @@
+//! script.run module imports from read-only module paths, and the source cap. GPU-free, on the
+//! process's shared engine.
+#![cfg(feature = "script")]
+
+use ba_commands::{HandlerRegistry, SessionState};
+use ba_protocol::{BaConfig, CommandError};
+use ba_spec::SpecRegistry;
+use blender_sys::{BlenderEngine, shared_engine};
+use serde_json::{Value, json};
+use std::fs;
+use std::path::{Path, PathBuf};
+
+struct Session<'a> {
+    eng: &'a BlenderEngine,
+    handlers: HandlerRegistry,
+    specs: SpecRegistry,
+    state: SessionState,
+    cfg: BaConfig,
+}
+
+impl<'a> Session<'a> {
+    fn new(eng: &'a BlenderEngine) -> Self {
+        Self {
+            eng,
+            handlers: HandlerRegistry::new(),
+            specs: SpecRegistry::load_all(),
+            state: SessionState::new("teartest-script-modules"),
+            cfg: BaConfig::default(),
+        }
+    }
+
+    fn call(&mut self, cmd: &str, params: Value) -> Result<Value, CommandError> {
+        self.handlers.dispatch(
+            cmd,
+            &params,
+            self.eng,
+            &mut self.state,
+            &mut self.cfg,
+            &self.specs,
+        )
+    }
+
+    fn run(&mut self, root: &Path, code: &str) -> Result<Value, CommandError> {
+        self.call("script.run", json!({"code": code, "module_paths": [root]}))
+    }
+}
+
+fn temp_dir(name: &str) -> PathBuf {
+    let dir = std::env::temp_dir().join(format!("ba-script-modules-{}-{name}", std::process::id()));
+    let _ = fs::remove_dir_all(&dir);
+    fs::create_dir_all(&dir).unwrap();
+    dir
+}
+
+#[test]
+fn programs_over_a_megabyte_run_by_default() {
+    shared_engine(false, |eng| {
+        let mut s = Session::new(eng);
+        let mut code = String::new();
+        for i in 0..16000 {
+            code.push_str(&format!(
+                "function kit_part_{i}(a, b) {{ const v = [a, b, {i}]; return v.reduce((x, y) => x + y, 0) - {i}; }}\n"
+            ));
+        }
+        code.push_str("let total = 0; for (let i = 0; i < 10; i++) total += kit_part_15999(i, 1); return total;");
+        assert!(code.len() > 1 << 20, "{}", code.len());
+        let out = s.call("script.run", json!({"code": code})).unwrap();
+        assert_eq!(out["result"], json!(55), "{out}");
+        s.cfg.script_max_source_bytes = 1000;
+        let err = s.call("script.run", json!({"code": code})).unwrap_err();
+        assert_eq!(err.code.as_str(), "VALIDATION_ERROR", "{err:?}");
+        assert!(
+            err.message.contains("config.script_max_source_bytes"),
+            "{err:?}"
+        );
+    });
+}
+
+#[test]
+fn import_chain_errors_cache_and_isolation() {
+    shared_engine(false, |eng| {
+        let mut s = Session::new(eng);
+        let root = temp_dir("kit");
+        fs::create_dir_all(root.join("lib")).unwrap();
+        fs::write(root.join("a.js"), "import { b } from './lib/b.js';\nexport const a = () => 'a' + b();\nexport default 7;\n").unwrap();
+        fs::write(
+            root.join("lib/b.js"),
+            "import c, { twice } from '../c.js';\nexport function b() { return 'b' + twice(c); }\n",
+        )
+        .unwrap();
+        fs::write(root.join("c.js"), "export const twice = (x) => x * 2;\nexport default 21;\nexport function boom() {\n  throw new TypeError('bad part');\n}\n").unwrap();
+
+        // a -> b -> c, by bare name under the root and relative from the program.
+        let cold = s
+            .run(&root, "import seven, { a } from 'a.js';\nimport * as c from './c.js';\nreturn [a(), seven, c.twice(5)];")
+            .unwrap();
+        assert_eq!(cold["result"], json!(["ab42", 7, 10]), "{cold}");
+        assert_eq!(cold["modules"]["loaded"], json!(3), "{cold}");
+        // Warm: compiled modules come from the cache.
+        let warm = s
+            .run(&root, "import { a } from 'a.js';\nreturn a();")
+            .unwrap();
+        assert_eq!(
+            warm["modules"]["cache_hits"], warm["modules"]["loaded"],
+            "{warm}"
+        );
+        println!("modules cold {} warm {}", cold["modules"], warm["modules"]);
+
+        // A runtime error inside a module names the module, line and column.
+        let err = s
+            .run(&root, "import { boom } from 'c.js';\nboom();")
+            .unwrap_err();
+        let details = err.details.clone().unwrap();
+        assert_eq!(details["file"], json!("c.js"), "{err:?}");
+        assert_eq!(details["line"], json!(4), "{err:?}");
+        assert!(err.message.contains("c.js"), "{err:?}");
+
+        // Editing a module invalidates its cached compile.
+        std::thread::sleep(std::time::Duration::from_millis(20));
+        fs::write(
+            root.join("c.js"),
+            "export const twice = (x) => x * 3;\nexport default 21;\n",
+        )
+        .unwrap();
+        let out = s
+            .run(&root, "import { twice } from 'c.js';\nreturn twice(2);")
+            .unwrap();
+        assert_eq!(out["result"], json!(6), "{out}");
+        assert_eq!(out["modules"]["cache_hits"], json!(0), "{out}");
+
+        // A syntax error in a module names its file and line.
+        fs::write(
+            root.join("bad.js"),
+            "export const ok = 1;\nexport const = ;\n",
+        )
+        .unwrap();
+        let err = s
+            .run(&root, "import { ok } from 'bad.js';\nreturn ok;")
+            .unwrap_err();
+        assert!(err.message.contains("bad.js"), "{err:?}");
+
+        // Nothing outside the roots: relative escapes, absolute paths, symlinks out.
+        let outside = temp_dir("outside");
+        fs::write(outside.join("x.js"), "export const x = 1;\n").unwrap();
+        for code in [
+            format!(
+                "import {{ x }} from '../{}/x.js';\nreturn x;",
+                outside.file_name().unwrap().to_string_lossy()
+            ),
+            format!(
+                "import {{ x }} from '{}';\nreturn x;",
+                outside.join("x.js").display()
+            ),
+        ] {
+            let err = s.run(&root, &code).unwrap_err();
+            assert_eq!(err.code.as_str(), "VALIDATION_ERROR", "{code}: {err:?}");
+            assert!(err.message.contains("refused"), "{code}: {err:?}");
+        }
+        #[cfg(unix)]
+        {
+            std::os::unix::fs::symlink(outside.join("x.js"), root.join("link.js")).unwrap();
+            let err = s
+                .run(&root, "import { x } from './link.js';\nreturn x;")
+                .unwrap_err();
+            assert!(err.message.contains("outside the module paths"), "{err:?}");
+        }
+        let err = s
+            .call("script.run", json!({"code": "import { a } from './a.js';"}))
+            .unwrap_err();
+        assert!(err.message.contains("no module paths"), "{err:?}");
+        // Without the param, config.script_module_paths is used; builtins still import.
+        s.cfg.script_module_paths = vec![root.clone()];
+        let out = s
+            .call("script.run", json!({"code": "import { a } from 'a.js';\nimport { URL } from 'url';\nreturn [a(), typeof URL];"}))
+            .unwrap();
+        assert_eq!(out["result"], json!(["ab63", "function"]), "{out}");
+        let _ = fs::remove_dir_all(&root);
+        let _ = fs::remove_dir_all(&outside);
+    });
+}
