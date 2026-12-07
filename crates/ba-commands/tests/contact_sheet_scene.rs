@@ -161,7 +161,8 @@ fn contact_sheet_renders_like_render_frame_and_results_carry_plain_stats() {
     // A sequence that darkens from frame 2 on: per-frame stats, no verdicts.
     let seq = ok(
         "render.sequence",
-        json!({"frame_start": 1, "frame_end": 3, "chunk_size": 2, "out_dir": dir.join("seq")}),
+        json!({"frame_start": 1, "frame_end": 3, "chunk_size": 2, "out_dir": dir.join("seq"),
+               "detail": true}),
     );
     no_warnings(&seq);
     assert!(seq.get("suspect_frames").is_none(), "{seq}");
@@ -178,7 +179,8 @@ fn contact_sheet_renders_like_render_frame_and_results_carry_plain_stats() {
     // Every frame_step-th frame.
     let stepped = ok(
         "render.sequence",
-        json!({"frame_start": 1, "frame_end": 3, "frame_step": 2, "out_dir": dir.join("seq2")}),
+        json!({"frame_start": 1, "frame_end": 3, "frame_step": 2, "out_dir": dir.join("seq2"),
+               "detail": true}),
     );
     let frames: Vec<i64> = stepped["frames"]
         .as_array()
@@ -187,6 +189,23 @@ fn contact_sheet_renders_like_render_frame_and_results_carry_plain_stats() {
         .map(|s| s["frame"].as_i64().unwrap())
         .collect();
     assert_eq!(frames, [1, 3], "{stepped}");
+
+    // The compact result does not grow with the range: no per-frame rows, no chunk timings,
+    // and more names the call that returns them. Nothing was blank, so no blank_frames.
+    let compact = ok(
+        "render.sequence",
+        json!({"frame_start": 1, "frame_end": 3, "out_dir": dir.join("seq3")}),
+    );
+    assert!(compact.get("frames").is_none(), "{compact}");
+    assert!(compact.get("chunks").is_none(), "{compact}");
+    assert!(compact.get("blank_frames").is_none(), "{compact}");
+    assert_eq!(compact["frames_rendered"], 3, "{compact}");
+    assert_eq!(compact["more"]["command"], "render.sequence", "{compact}");
+    assert_eq!(compact["more"]["params"]["detail"], true, "{compact}");
+    assert!(
+        compact.to_string().len() < seq.to_string().len(),
+        "compact is not smaller: {compact}"
+    );
 
     // A render nobody sized fits the look budget with the scene aspect kept, and the
     // reported size is the file's; an explicit size is rendered exactly, over the budget
