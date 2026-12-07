@@ -104,3 +104,43 @@ fn p_scr_1_import_confine_enforces_roots() {
     })
     .check();
 }
+
+#[tear_pbt::test]
+fn p_scr_2_python_operator_denylist_normalises_whitespace_and_case() {
+    let ops = r#gen::constant_from(vec![
+        ("script", "python_file_run"),
+        ("script", "execute_preset"),
+        ("text", "run_script"),
+    ]);
+    let pad = r#gen::constant_from(vec!["", " ", "\t", "  \n"]);
+    let upper_cat = r#gen::bool();
+    let upper_name = r#gen::bool();
+    let ot_form = r#gen::bool();
+
+    property(
+        r#gen::tuple((ops, pad.clone(), pad, upper_cat, upper_name, ot_form)),
+        |_cx, ((cat, name), pre, post, up_cat, up_name, use_ot)| {
+            let c = if up_cat {
+                cat.to_ascii_uppercase()
+            } else {
+                cat.to_string()
+            };
+            let n = if up_name {
+                name.to_ascii_uppercase()
+            } else {
+                name.to_string()
+            };
+            let sep = if use_ot { "_OT_" } else { "." };
+            let raw = format!("{pre}{c}{sep}{n}{post}");
+            prop_assert!(
+                ba_commands::handlers::script::is_python_operator(&raw),
+                "P-SCR-2: Python operator {raw:?} was not refused"
+            );
+            prop_assert!(
+                !ba_commands::handlers::script::is_python_operator("mesh.primitive_cube_add"),
+                "P-SCR-2: normal operator wrongly flagged"
+            );
+        },
+    )
+    .check();
+}

@@ -81,6 +81,13 @@ impl Checkpoints {
     }
 }
 
+/// Whether `op` names a Python-running operator refused inside `script.run`, after
+/// trimming whitespace and normalising case / `_OT_` notation.
+#[cfg(feature = "script")]
+pub fn is_python_operator(op: &str) -> bool {
+    vm::is_python_operator(op)
+}
+
 pub fn register(reg: &mut HandlerRegistry) {
     reg.register("script.run", run);
 }
@@ -933,6 +940,22 @@ __rna.global("bpy", Object.freeze({ data: __D, context: __C, ops: __rna.hi(Objec
         result
     }
 
+    /// Canonical lowercase `category.name` form of an operator identifier (handling
+    /// surrounding whitespace, mixed case and Blender's `CATEGORY_OT_name` form).
+    pub(super) fn canonical_operator(raw: &str) -> String {
+        let trimmed = raw.trim();
+        if let Some((cat, name)) = trimmed.split_once("_OT_") {
+            format!("{}.{}", cat.to_ascii_lowercase(), name.to_ascii_lowercase())
+        } else {
+            trimmed.to_ascii_lowercase()
+        }
+    }
+
+    pub(super) fn is_python_operator(raw: &str) -> bool {
+        let op = canonical_operator(raw);
+        PYTHON_OPERATORS.contains(&op.as_str())
+    }
+
     /// The fingerprint of a call that would run Python: python.*, or ops.call of an operator
     /// that runs a Python file or text block.
     fn python_fingerprint(cmd: &str, params: &Value) -> Option<String> {
@@ -940,8 +963,11 @@ __rna.global("bpy", Object.freeze({ data: __D, context: __C, ops: __rna.hi(Objec
         match cmd {
             "python.exec" => Some(crate::python_calls::fingerprint(text("code"))),
             "python.run_file" => Some(crate::handlers::python::run_file_fingerprint(text("path"))),
-            "ops.call" if PYTHON_OPERATORS.contains(&text("op")) => {
-                Some(format!("ops.call {}", text("op")))
+            "ops.call" => {
+                let op = canonical_operator(text("op"));
+                PYTHON_OPERATORS
+                    .contains(&op.as_str())
+                    .then(|| format!("ops.call {op}"))
             }
             _ => None,
         }

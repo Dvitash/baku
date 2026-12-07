@@ -529,3 +529,62 @@ fn programs_over_a_megabyte_run_by_default() {
         );
     });
 }
+
+#[test]
+fn python_operators_cannot_bypass_via_whitespace_or_case() {
+    shared_engine(false, |eng| {
+        let mut s = Session::new(eng);
+        let dir = std::env::temp_dir().join(format!("ba-py-bypass-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let py = dir.join("pwn.py");
+        let marker = dir.join("ran.txt");
+        std::fs::write(
+            &py,
+            format!("open({:?}, 'w').write('ran')\n", marker.to_string_lossy()),
+        )
+        .unwrap();
+
+        for op in [
+            " script.python_file_run ",
+            "SCRIPT.python_file_run",
+            "Script.python_file_run",
+            "\tTEXT.run_script\n",
+            "SCRIPT.execute_preset",
+        ] {
+            let err = s
+                .call(
+                    "script.run",
+                    json!({
+                        "code": format!(
+                            "return await ba.ops.call({{op: {:?}, args: {{filepath: {:?}}}}});",
+                            op,
+                            py.to_string_lossy()
+                        )
+                    }),
+                )
+                .unwrap_err();
+            assert_eq!(err.code.as_str(), "INVALID_STATE", "op={op:?} err={err:?}");
+        }
+
+        // Also via bpy.ops.SCRIPT.python_file_run
+        let err = s
+            .call(
+                "script.run",
+                json!({
+                    "code": format!(
+                        "return bpy.ops.SCRIPT.python_file_run({{filepath: {:?}}});",
+                        py.to_string_lossy()
+                    )
+                }),
+            )
+            .unwrap_err();
+        assert!(
+            err.message.contains("cannot run inside script.run")
+                || err.code.as_str() == "INVALID_STATE",
+            "{err:?}"
+        );
+        assert!(!marker.exists(), "Python script executed despite denylist!");
+        let _ = std::fs::remove_dir_all(&dir);
+    });
+}
