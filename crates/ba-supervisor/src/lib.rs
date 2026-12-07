@@ -43,8 +43,8 @@ pub use pool::{
     PrewarmRequest, PrewarmWorkerResult, WorkerPool,
 };
 pub use process::{
-    FileLock, await_shutdown_exit, pid_alive, process_is_our_daemon, process_running,
-    process_started_unix, terminate_pid, terminate_process, wait_pid_exit,
+    FileLock, await_shutdown_exit, pid_alive, process_has_cmdline, process_is_our_daemon,
+    process_running, process_started_unix, terminate_pid, terminate_process, wait_pid_exit,
 };
 pub use session::{
     DEFAULT_SESSION, DaemonLauncher, SessionClient, SessionManager, SessionRecord, SessionState,

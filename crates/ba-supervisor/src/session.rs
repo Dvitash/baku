@@ -19,8 +19,8 @@ use crate::paths::{
     validate_session_id,
 };
 use crate::process::{
-    FileLock, pid_alive, process_is_our_daemon, process_running, process_started_unix,
-    terminate_pid, terminate_process,
+    FileLock, pid_alive, process_has_cmdline, process_is_our_daemon, process_running,
+    process_started_unix, terminate_pid, terminate_process,
 };
 use ba_protocol::shm::shm_base_dir;
 use ba_protocol::transport::{self, Stream};
@@ -1099,11 +1099,14 @@ impl SessionManager {
         if let Ok(mut snapshots) = self.snapshots.lock() {
             snapshots.remove(session_id);
         }
+        let deadline = started + wait;
         let Some(record) = self.read_record(session_id) else {
             self.remove_dead_shm_dirs(session_id);
-            let workers_stopped = self.stop_owned_by(session_id);
+            let (workers_stopped, workers_running) =
+                self.stop_owned_by_with(session_id, deadline, kill);
             return Ok(StopOutcome {
                 workers_stopped,
+                workers_running,
                 elapsed: started.elapsed(),
                 ..StopOutcome::default()
             });
@@ -1115,11 +1118,10 @@ impl SessionManager {
             && self
                 .probe(&record, Duration::from_secs(1), Some(session_id))
                 .is_some();
-        let workers: Vec<u32> = self
+        let workers: Vec<SessionRecord> = self
             .owned_records(session_id)
-            .iter()
+            .into_iter()
             .filter(|worker| self.record_running(worker))
-            .map(|worker| worker.pid)
             .collect();
         if healthy {
             let _ = exchange_value(
@@ -1130,26 +1132,30 @@ impl SessionManager {
                 Duration::from_secs(3),
             );
         }
-        let deadline = started + wait;
-        let mut exited = !running || wait_until(deadline, || !process_running(record.pid));
-        if !exited && kill {
+        let mut exited = !running || wait_until(deadline, || !self.record_running(&record));
+        if !exited && kill && self.record_running(&record) {
             exited = terminate_process(record.pid, Duration::from_secs(3));
         }
         if exited {
             self.cleanup_files(&record, false);
             self.remove_dead_shm_dirs(session_id);
             // The daemon stops its workers as it exits; this covers one that could not.
-            self.stop_owned_by(session_id);
+            self.stop_owned_by_with(session_id, deadline, kill);
             wait_until(deadline, || {
-                !workers.iter().any(|pid| process_running(*pid))
+                !workers.iter().any(|worker| self.record_running(worker))
             });
             if kill {
-                for pid in &workers {
-                    terminate_process(*pid, Duration::from_secs(3));
+                for worker in &workers {
+                    if self.record_running(worker) {
+                        terminate_process(worker.pid, Duration::from_secs(3));
+                    }
                 }
             }
         }
-        let workers_left = workers.iter().filter(|pid| process_running(**pid)).count();
+        let workers_left = workers
+            .iter()
+            .filter(|worker| self.record_running(worker))
+            .count();
         Ok(StopOutcome {
             was_running: running || healthy,
             stopped: (running || healthy) && exited && workers_left == 0,
@@ -1170,6 +1176,12 @@ impl SessionManager {
         if process_is_our_daemon(record.pid, &record.socket_path) {
             return true;
         }
+        // Only fall back to start time when the process has already dropped its argv on
+        // exit; a live process whose non-empty cmdline does not name our socket is a reused
+        // PID and must never be signalled.
+        if process_has_cmdline(record.pid) {
+            return false;
+        }
         let slack = self.boot_timeout.as_secs_f64() + 30.0;
         process_started_unix(record.pid).is_some_and(|started| {
             started <= record.started_at + 30.0 && started >= record.started_at - slack
@@ -1183,14 +1195,28 @@ impl SessionManager {
             .collect()
     }
 
+    fn stop_owned_by_with(&self, owner: &str, deadline: Instant, kill: bool) -> (usize, usize) {
+        let mut stopped = 0;
+        let mut running = 0;
+        for record in self.owned_records(owner) {
+            let rem = deadline.saturating_duration_since(Instant::now());
+            if let Ok(outcome) = self.stop_with(&record.session_id, rem, kill) {
+                if outcome.stopped {
+                    stopped += 1;
+                } else if outcome.was_running {
+                    running += 1;
+                }
+            }
+        }
+        (stopped, running)
+    }
+
     /// Stop every pool worker whose record names `owner`, and only those. The owner's
     /// daemon stops its workers itself when it shuts down; this also covers an owner that
     /// was killed or did not finish in time. Returns how many workers were running.
     pub fn stop_owned_by(&self, owner: &str) -> usize {
-        self.owned_records(owner)
-            .into_iter()
-            .filter(|record| self.stop(&record.session_id).unwrap_or(false))
-            .count()
+        self.stop_owned_by_with(owner, Instant::now() + STOP_GRACE, true)
+            .0
     }
 
     pub fn restart(&self, session_id: &str) -> Result<SessionStatus> {

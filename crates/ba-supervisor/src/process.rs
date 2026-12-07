@@ -167,6 +167,15 @@ pub fn terminate_pid(pid: u32, grace: Duration) -> bool {
     !pid_alive(pid)
 }
 
+/// True when `/proc/<pid>/cmdline` is non-empty (a live process that has not yet dropped
+/// its argv on exit).
+pub fn process_has_cmdline(pid: u32) -> bool {
+    if pid == 0 {
+        return false;
+    }
+    std::fs::read(format!("/proc/{pid}/cmdline")).is_ok_and(|raw| !raw.is_empty())
+}
+
 /// Guard against PID reuse: only treat a process as our daemon when its argv
 /// still names our socket path. Never kill a foreign process after a reboot.
 pub fn process_is_our_daemon(pid: u32, socket_path: &Path) -> bool {

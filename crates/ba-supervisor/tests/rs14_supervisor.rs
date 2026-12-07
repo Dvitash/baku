@@ -1414,3 +1414,93 @@ fn stopping_an_owner_stops_its_workers_and_nobody_elses() {
     assert!(manager.status("bystander.pool-0").unwrap().healthy);
     assert!(manager.status("boss.pool-9").unwrap().healthy);
 }
+
+#[test]
+fn stop_with_kill_never_signals_unrelated_reused_pid_and_no_kill_spares_workers() {
+    let dir = TempDir::new("pid-reuse-and-no-kill");
+    let manager = SessionManager::new(
+        Some(dir.path().to_path_buf()),
+        ba_supervisor::ba_protocol::BaConfig::default(),
+    );
+
+    // Spawn an unrelated process whose start time is right now (within record_running's window)
+    // and write a stale session record pointing at its PID.
+    let mut foreign = std::process::Command::new("sleep")
+        .arg("60")
+        .spawn()
+        .expect("spawn sleep");
+    let foreign_pid = foreign.id();
+    std::fs::create_dir_all(&manager.sessions_dir).unwrap();
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_secs_f64();
+    let fake_record = serde_json::json!({
+        "session_id": "reused",
+        "pid": foreign_pid,
+        "socket_path": manager.socket_path("reused").unwrap(),
+        "token": "tok",
+        "started_at": now,
+        "log_file": manager.log_path("reused").unwrap(),
+    });
+    std::fs::write(
+        manager.sessions_dir.join("reused.json"),
+        serde_json::to_string(&fake_record).unwrap(),
+    )
+    .unwrap();
+    assert!(manager.read_record("reused").is_some());
+
+    let out = manager
+        .stop_with("reused", Duration::from_millis(200), true)
+        .unwrap();
+    assert!(
+        !out.was_running,
+        "reused foreign PID must not count as running: {out:?}"
+    );
+    assert!(
+        ba_supervisor::pid_alive(foreign_pid),
+        "unrelated process was killed on PID reuse!"
+    );
+    let _ = foreign.kill();
+    let _ = foreign.wait();
+
+    // A pool worker whose process ignores SIGTERM must NOT be SIGKILLed when kill=false.
+    let worker_sock = manager.socket_path("boss.pool-0").unwrap();
+    let mut stubborn = std::process::Command::new("bash")
+        .args([
+            "-c",
+            "trap '' TERM; while true; do sleep 1; done",
+            "stub-worker",
+            &worker_sock.to_string_lossy(),
+        ])
+        .spawn()
+        .expect("spawn stubborn worker");
+    std::thread::sleep(Duration::from_millis(50));
+    let worker_pid = stubborn.id();
+    let worker_record = serde_json::json!({
+        "session_id": "boss.pool-0",
+        "pid": worker_pid,
+        "socket_path": worker_sock,
+        "token": "tok",
+        "started_at": now,
+        "log_file": manager.log_path("boss.pool-0").unwrap(),
+        "owner": "boss",
+    });
+    std::fs::write(
+        manager.sessions_dir.join("boss.pool-0.json"),
+        serde_json::to_string(&worker_record).unwrap(),
+    )
+    .unwrap();
+    assert!(manager.read_record("boss.pool-0").is_some());
+
+    let no_kill = manager
+        .stop_with("boss", Duration::from_millis(150), false)
+        .unwrap();
+    assert_eq!(no_kill.workers_running, 1, "{no_kill:?}");
+    assert!(
+        ba_supervisor::pid_alive(worker_pid),
+        "stop_with(..., kill=false) killed an owned worker!"
+    );
+    let _ = stubborn.kill();
+    let _ = stubborn.wait();
+}
