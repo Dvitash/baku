@@ -1644,42 +1644,12 @@ fn mode_engine(mode: &str, simplify_override: Option<i32>) -> Result<(String, i3
         "eevee_full" => ("BLENDER_EEVEE", SIMPLIFY_OFF),
         other => {
             return Err(invalid(
-                format!("Unknown preview_mode '{}'", other),
+                format!("Unknown preset '{}'", other),
                 format!("Use one of: {}.", PREVIEW_MODES.join(", ")),
             ));
         }
     };
     Ok((engine.to_string(), simplify_override.unwrap_or(simplify)))
-}
-
-/// Pick engine/simplify from an explicit `engine`, an explicit `preview_mode`, or a
-/// package default. `default_mode = None` keeps the scene's engine and simplify settings.
-fn choose_engine(
-    params: &Value,
-    default_mode: Option<&str>,
-) -> Result<(Option<String>, i32), CommandError> {
-    let simplify_override = get_i32(params, "simplify_subdiv")?;
-    if let Some(simplify) = simplify_override {
-        check_range("simplify_subdiv", simplify, -1, 12)?;
-    }
-    if let Some(engine) = get_str(params, "engine")? {
-        if !ALLOWED_ENGINES.contains(&engine) {
-            return Err(invalid(
-                format!("Unknown render engine '{}'", engine),
-                format!("Use one of: {}.", ALLOWED_ENGINES.join(", ")),
-            ));
-        }
-        return Ok((Some(engine.to_string()), simplify_override.unwrap_or(-1)));
-    }
-    if let Some(mode) = get_str(params, "preview_mode")? {
-        let (engine, simplify) = mode_engine(mode, simplify_override)?;
-        return Ok((Some(engine), simplify));
-    }
-    if let Some(mode) = default_mode {
-        let (engine, simplify) = mode_engine(mode, simplify_override)?;
-        return Ok((Some(engine), simplify));
-    }
-    Ok((None, simplify_override.unwrap_or(-1)))
 }
 
 // --------------------------------------------------------------------------- //
@@ -4178,8 +4148,8 @@ pub fn handle_sequence(
     if samples != 0 {
         check_range("samples", samples, 1, SAMPLES_MAX)?;
     }
-    // Sequences use the scene's own engine/samples unless an override is supplied.
-    let (engine, simplify) = choose_engine(params, None)?;
+    // Sequences render with the scene's own engine and Simplify (samples and size may be overridden).
+    let (engine, simplify): (Option<String>, i32) = (None, -1);
     ensure_cycles_default_device(ctx, engine.as_deref())?;
 
     let mut pool_warnings = Vec::new();
@@ -4698,7 +4668,7 @@ mod tests {
     }
 
     #[test]
-    fn preview_mode_mapping_matches_measured_fast_paths() {
+    fn preset_mapping_matches_measured_fast_paths() {
         assert_eq!(
             mode_engine("workbench", None).unwrap(),
             ("BLENDER_WORKBENCH".into(), 0)
