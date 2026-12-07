@@ -4,19 +4,19 @@
 //! - default (rich): one embedded-Python data-gather call extracts Blender facts that
 //!   the C ABI does not expose yet (collections, per-object modifier/constraint/material
 //!   detail, evaluated bounds). All filtering, rounding, bbox math and shaping is Rust.
-//! - compact: pure FFI over `ba_scene_inspect_json` + `ba_scene_state_digest_json` plus a
-//!   couple of RNA reads. No Python and no per-object walk, so it stays sub-millisecond
-//!   on 100+ object scenes. Detail arrays are omitted; counts are still reported.
+//! - compact: pure FFI over `ba_scene_inspect_json` plus a couple of RNA reads. No Python
+//!   and no per-object walk, so it stays sub-millisecond on 100+ object scenes. Detail arrays
+//!   are omitted; counts are still reported.
 //!
-//! `scene.validate` rules are 100% Rust. It reads the C scene digest for objects, drivers
-//! and transforms and one small Python fact gather (images/lights/mesh counts/samples).
+//! `scene.validate` rules are 100% Rust. It reads `ba_scene_inspect_json` for objects and
+//! the shared health facts (drivers, images, lights, mesh counts, samples).
+#![allow(dead_code)]
 
 use crate::{CommandContext, HandlerRegistry};
 use ba_protocol::{CommandError, ErrorCode};
 use blender_sys::BlenderEngine;
 use serde_json::{Map, Value, json};
 
-use super::escape::{cli_line, command_hint, suggest_target_path};
 use super::health::health_facts;
 use super::session::map_shim_err;
 
@@ -214,6 +214,61 @@ pub(crate) fn object_type(engine: &BlenderEngine, name: &str) -> Option<String> 
     rna_opt(engine, &format!("{}.type", rna_key(name))).and_then(|v| v.as_str().map(str::to_string))
 }
 
+#[derive(Debug, Clone)]
+pub(crate) struct SceneObject {
+    pub name: String,
+    pub ty: String,
+}
+
+/// Snapshot of the objects in the active scene, from `ba_scene_inspect_json`.
+#[derive(Debug, Clone)]
+pub(crate) struct SceneView {
+    pub camera: Option<String>,
+    pub objects: Vec<SceneObject>,
+}
+
+impl SceneView {
+    pub(crate) fn get(&self, name: &str) -> Option<&SceneObject> {
+        self.objects.iter().find(|o| o.name == name)
+    }
+
+    pub(crate) fn of_type(&self, ty: &str) -> Vec<&SceneObject> {
+        self.objects.iter().filter(|o| o.ty == ty).collect()
+    }
+}
+
+pub(crate) fn scene_view(engine: &BlenderEngine) -> Result<SceneView, CommandError> {
+    let raw = engine.scene_inspect_json().map_err(shim_err)?;
+    let parsed: Value = serde_json::from_str(&raw).map_err(|e| {
+        CommandError::new(
+            ErrorCode::InternalError,
+            format!("scene.inspect returned invalid JSON: {e}"),
+        )
+    })?;
+    let camera = parsed
+        .get("camera")
+        .and_then(Value::as_str)
+        .map(str::to_string);
+    let mut objects = Vec::new();
+    if let Some(list) = parsed.get("objects").and_then(Value::as_array) {
+        for item in list {
+            objects.push(SceneObject {
+                name: item
+                    .get("name")
+                    .and_then(Value::as_str)
+                    .unwrap_or_default()
+                    .to_string(),
+                ty: item
+                    .get("type")
+                    .and_then(Value::as_str)
+                    .unwrap_or_default()
+                    .to_string(),
+            });
+        }
+    }
+    Ok(SceneView { camera, objects })
+}
+
 /// Names of the objects currently in the file (bounded for error details).
 pub(crate) fn available_objects(engine: &BlenderEngine) -> Vec<String> {
     let mut out: Vec<String> = engine
@@ -238,9 +293,7 @@ pub(crate) fn require_object(engine: &BlenderEngine, name: &str) -> Result<Strin
         Some(t) => Ok(t),
         None => Err(
             CommandError::new(ErrorCode::NotFound, format!("Object '{name}' not found"))
-                .with_hint(
-                    "Run `scene.inspect` to list object names, or `object.create` to make one.",
-                )
+                .with_hint("Run `scene.inspect` to list object names.")
                 .with_details(json!({"object": name, "available": available_objects(engine)})),
         ),
     }
@@ -601,66 +654,18 @@ fn attach_bounds(engine: &BlenderEngine, rows: &mut [Value]) -> Result<(), Comma
     Ok(())
 }
 
-/// End offset (exclusive) of a JSON string token starting at its opening quote.
-fn json_string_end(bytes: &[u8], start: usize) -> Option<usize> {
-    let mut i = start + 1;
-    while i < bytes.len() {
-        match bytes[i] {
-            b'\\' => i += 2,
-            b'"' => return Some(i + 1),
-            _ => i += 1,
-        }
-    }
-    None
-}
-
-/// Extract material names from the shim's scene digest without deserialising the whole
-/// document (the digest is emitted deterministically and ends with its materials block).
-fn digest_material_names(doc: &str) -> Option<Vec<String>> {
-    let marker = "\"materials\":{";
-    let start = doc.rfind(marker)? + marker.len();
-    let bytes = doc.as_bytes();
-    let mut i = start;
-    let mut depth = 1usize;
-    let mut names = Vec::new();
-    while i < bytes.len() {
-        match bytes[i] {
-            b'"' => {
-                let end = json_string_end(bytes, i)?;
-                if depth == 1 {
-                    let token = &doc[i..end];
-                    let name: String = serde_json::from_str(token).ok()?;
-                    names.push(name);
-                }
-                i = end;
-            }
-            b'{' => {
-                depth += 1;
-                i += 1;
-            }
-            b'}' => {
-                depth -= 1;
-                if depth == 0 {
-                    return Some(names);
-                }
-                i += 1;
-            }
-            _ => i += 1,
-        }
-    }
-    None
-}
-
-fn scene_material_names(digest_raw: &str) -> Vec<String> {
-    if let Some(mut names) = digest_material_names(digest_raw) {
-        names.sort();
-        return names;
-    }
-    let digest: Value = serde_json::from_str(digest_raw).unwrap_or(Value::Null);
-    let mut names: Vec<String> = digest
-        .get("materials")
-        .and_then(Value::as_object)
-        .map(|m| m.keys().cloned().collect())
+/// Sorted material names, read as one RNA collection (the digest no longer carries them).
+fn scene_material_names(engine: &BlenderEngine) -> Vec<String> {
+    let mut names: Vec<String> = rna_opt(engine, "data.materials")
+        .and_then(|value| {
+            value.as_array().map(|items| {
+                items
+                    .iter()
+                    .filter_map(Value::as_str)
+                    .map(str::to_string)
+                    .collect()
+            })
+        })
         .unwrap_or_default();
     names.sort();
     names
@@ -675,7 +680,6 @@ fn gather_scene_compact(engine: &BlenderEngine, params: &Value) -> Result<Value,
     let mut base: Value = serde_json::from_str(&base_raw).map_err(|e| {
         CommandError::new(ErrorCode::InternalError, format!("scene inspect JSON: {e}"))
     })?;
-    let digest_raw = engine.scene_state_digest_json().map_err(shim_err)?;
     let include_bounds = params
         .get("include_bounds")
         .and_then(Value::as_bool)
@@ -704,7 +708,7 @@ fn gather_scene_compact(engine: &BlenderEngine, params: &Value) -> Result<Value,
         attach_bounds(engine, &mut rows)?;
     }
 
-    let materials = scene_material_names(&digest_raw);
+    let materials = scene_material_names(engine);
 
     let mut out = Map::new();
     for key in [
@@ -1009,7 +1013,7 @@ fn health_items<'a>(health: &'a Value, key: &str) -> impl Iterator<Item = &'a Va
 }
 
 /// scene.validate issues for the shared health facts (see handlers::health).
-pub(crate) fn push_health_issues(engine: &BlenderEngine, issues: &mut Vec<Value>, health: &Value) {
+pub(crate) fn push_health_issues(_engine: &BlenderEngine, issues: &mut Vec<Value>, health: &Value) {
     let s = |v: &Value, k: &str| v.get(k).and_then(Value::as_str).unwrap_or("").to_string();
     for drv in health_items(health, "invalid_drivers") {
         let (id, path, reason) = (s(drv, "id"), s(drv, "data_path"), s(drv, "reason"));
@@ -1042,11 +1046,9 @@ pub(crate) fn push_health_issues(engine: &BlenderEngine, issues: &mut Vec<Value>
             drv.get("rna_path").and_then(Value::as_str),
             issues.last_mut(),
         ) {
-            let (hint, fix) = driver_fix(engine, &reason, rna_path, drv.get("target"));
-            issue["fix_hint"] = json!(hint);
-            if let Some(fix) = fix {
-                issue["fix"] = fix;
-            }
+            issue["fix_hint"] = json!(format!(
+                "Repair {rna_path} from script.run (the D/C binding), then run scene.validate."
+            ));
         }
     }
     for cycle in health_items(health, "cycles") {
@@ -1116,12 +1118,9 @@ pub(crate) fn push_health_issues(engine: &BlenderEngine, issues: &mut Vec<Value>
         };
         push_issue(issues, "warning", code, Some(&name), message);
         if let Some(issue) = issues.last_mut() {
-            issue["fix_hint"] = json!(format!("compositor.configure {params}"));
-            issue["fix"] = json!({
-                "command": "compositor.configure",
-                "params": params,
-                "cli": cli_line("compositor.configure", &params),
-            });
+            issue["fix_hint"] = json!(format!(
+                "Set {params} on the scene from script.run (the D/C binding), then run scene.validate."
+            ));
         }
     }
     for item in health_items(health, "zero_scale") {
@@ -1171,86 +1170,6 @@ fn target_text(target: &Value) -> String {
     format!("targets {shown}, which does not resolve")
 }
 
-/// The command that repairs an invalid driver in place; `rna_path` (from the health facts) is
-/// the rna.get / rna.set path of the broken driver, variable or target. Where one rna.set repairs
-/// it, the fix is also returned as ready-to-send `{command, params}`; the value is derived when a
-/// close resolving target path exists, else it is a placeholder in <angle brackets>.
-fn driver_fix(
-    engine: &BlenderEngine,
-    reason: &str,
-    rna_path: &str,
-    target: Option<&Value>,
-) -> (String, Option<Value>) {
-    let field = |k: &str| {
-        target
-            .and_then(|t| t.get(k))
-            .and_then(Value::as_str)
-            .filter(|s| !s.is_empty())
-    };
-    let set = |leaf: &str, value: Value, then: &str| {
-        let params = json!({"path": format!("{rna_path}.{leaf}"), "value": value});
-        let placeholder = value.as_str().is_some_and(|v| v.starts_with('<'));
-        let replace = if placeholder {
-            " Replace the <placeholder> first."
-        } else {
-            ""
-        };
-        let hint = format!("{}{replace} Then {then}", command_hint("rna.set", &params));
-        (
-            hint,
-            Some(
-                json!({"command": "rna.set", "params": params, "cli": cli_line("rna.set", &params)}),
-            ),
-        )
-    };
-    match reason {
-        "invalid_target" if target.is_none() => (
-            format!(
-                "rna.get path='{rna_path}' to inspect the driver, then rna.set the setting that \
-                 does not resolve; rig.drive replaces the whole driver."
-            ),
-            None,
-        ),
-        "invalid_target" if field("id").is_none() => {
-            set("id", json!("<datablock name>"), "run scene.validate.")
-        }
-        "invalid_target" if field("data_path").is_none() && field("bone").is_some() => {
-            set("bone_target", json!("<bone name>"), "run scene.validate.")
-        }
-        "invalid_target" => {
-            let value = field("data_path")
-                .and_then(|dp| suggest_target_path(engine, rna_path, dp))
-                .unwrap_or_else(|| {
-                    "<property path on the target, e.g. [\"prop\"] or location[0]>".to_string()
-                });
-            set(
-                "data_path",
-                json!(value),
-                "run scene.validate; the driver and its other settings stay as they are.",
-            )
-        }
-        "invalid_variable" => (
-            format!(
-                "rna.get path='{rna_path}' to see the variable, then rna.set its name/type (e.g. \
-                 path='{rna_path}.name'); rig.drive replaces the whole driver."
-            ),
-            None,
-        ),
-        "invalid_data_path" | "invalid_array_index" => (
-            format!(
-                "rna.set path='{rna_path}.data_path' (or .array_index) to a property that exists, \
-                 or remove the driver with rig.undrive."
-            ),
-            None,
-        ),
-        _ => set(
-            "expression",
-            json!("<expression using the declared variables>"),
-            "run scene.validate; rig.drive replaces the expression and variables in place.",
-        ),
-    }
-}
-
 fn push_issue(
     issues: &mut Vec<Value>,
     severity: &str,
@@ -1272,15 +1191,25 @@ pub fn handle_validate(
 ) -> Result<Value, CommandError> {
     // Drivers, cycles, images, zero scale and missing materials: the same facts python runs report.
     let health = health_facts(ctx.engine, 0)?;
-    let digest: Value = serde_json::from_str(
-        &ctx.engine.scene_state_digest_json().map_err(shim_err)?,
-    )
-    .map_err(|e| CommandError::new(ErrorCode::InternalError, format!("scene digest JSON: {e}")))?;
+    let inspect: Value = serde_json::from_str(&ctx.engine.scene_inspect_json().map_err(shim_err)?)
+        .map_err(|e| {
+            CommandError::new(ErrorCode::InternalError, format!("scene inspect JSON: {e}"))
+        })?;
     let facts = validate_facts(ctx.engine)?;
     let mut issues: Vec<Value> = Vec::new();
 
     let camera_name = facts.get("camera").and_then(Value::as_str);
-    let objects = digest.get("objects").and_then(Value::as_object);
+    let objects: Vec<&Value> = inspect
+        .get("objects")
+        .and_then(Value::as_array)
+        .map(|rows| rows.iter().collect())
+        .unwrap_or_default();
+    let find = |name: &str| {
+        objects
+            .iter()
+            .copied()
+            .find(|row| row.get("name").and_then(Value::as_str) == Some(name))
+    };
 
     match camera_name {
         None => push_issue(
@@ -1291,8 +1220,7 @@ pub fn handle_validate(
             "Scene has no active camera; rendering will fail".to_string(),
         ),
         Some(cam) => {
-            let cam_type = objects
-                .and_then(|o| o.get(cam))
+            let cam_type = find(cam)
                 .and_then(|row| row.get("type"))
                 .and_then(Value::as_str);
             if cam_type != Some("CAMERA") {
@@ -1310,64 +1238,39 @@ pub fn handle_validate(
         }
     }
 
-    if let Some(objects) = objects {
-        for (name, row) in objects {
-            if let Some(drivers) = row.get("drivers").and_then(Value::as_array) {
-                for drv in drivers {
-                    let path = drv.get("data_path").and_then(Value::as_str).unwrap_or("");
-                    let index = drv.get("index").and_then(Value::as_i64).unwrap_or(0);
-                    let label = format!("{name}.{path}[{index}]");
-                    let simple = drv
-                        .get("is_simple")
-                        .or_else(|| drv.get("is_simple_expression"))
-                        .and_then(Value::as_bool)
-                        .unwrap_or(false);
-                    if !simple {
-                        push_issue(
-                            &mut issues,
-                            "warning",
-                            "non_simple_driver",
-                            Some(name),
-                            format!(
-                                "Driver {label} uses a Python expression; it evaluates only with auto-exec enabled"
-                            ),
-                        );
-                    }
-                }
-            }
-
-            let kind = row.get("type").and_then(Value::as_str).unwrap_or("");
-            if kind == "LIGHT"
-                && let Some(energy) = facts
-                    .get("lights")
-                    .and_then(|l| l.get(name))
-                    .and_then(Value::as_f64)
-                && energy <= 0.0
-            {
+    for row in objects {
+        let name = row.get("name").and_then(Value::as_str).unwrap_or("");
+        let kind = row.get("type").and_then(Value::as_str).unwrap_or("");
+        if kind == "LIGHT"
+            && let Some(energy) = facts
+                .get("lights")
+                .and_then(|l| l.get(name))
+                .and_then(Value::as_f64)
+            && energy <= 0.0
+        {
+            push_issue(
+                &mut issues,
+                "warning",
+                "zero_energy_light",
+                Some(name),
+                format!("Light '{name}' has energy {energy} and contributes no light"),
+            );
+        }
+        if kind == "MESH"
+            && let Some(stats) = facts.get("meshes").and_then(|m| m.get(name))
+            && let Some(arr) = stats.as_array()
+            && arr.len() >= 2
+        {
+            let verts = arr[0].as_u64().unwrap_or(0);
+            let polys = arr[1].as_u64().unwrap_or(0);
+            if verts == 0 && polys == 0 {
                 push_issue(
                     &mut issues,
                     "warning",
-                    "zero_energy_light",
+                    "empty_mesh",
                     Some(name),
-                    format!("Light '{name}' has energy {energy} and contributes no light"),
+                    format!("Mesh object '{name}' has no geometry"),
                 );
-            }
-            if kind == "MESH"
-                && let Some(stats) = facts.get("meshes").and_then(|m| m.get(name))
-                && let Some(arr) = stats.as_array()
-                && arr.len() >= 2
-            {
-                let verts = arr[0].as_u64().unwrap_or(0);
-                let polys = arr[1].as_u64().unwrap_or(0);
-                if verts == 0 && polys == 0 {
-                    push_issue(
-                        &mut issues,
-                        "warning",
-                        "empty_mesh",
-                        Some(name),
-                        format!("Mesh object '{name}' has no geometry"),
-                    );
-                }
             }
         }
     }

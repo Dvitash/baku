@@ -19,7 +19,7 @@ fn clock() -> &'static Instant {
 /// finished. The daemon's idle shutdown and `idle_seconds` measure from here.
 ///
 /// Liveness and monitoring calls are deliberately not work: `session.ping`,
-/// `config.get`, `pool.status` and `job.*` are answered on the control plane and
+/// `config.get` and `job.*` are answered on the control plane and
 /// never reach this, so polling `ba daemon status` / `ba daemon list` neither keeps
 /// an unused session (and its VRAM) alive nor reports it as freshly used.
 pub fn mark_work() {
@@ -91,10 +91,9 @@ fn handle_info(ctx: &mut CommandContext<'_>, params: &Value) -> Result<Value, Co
         "commands": ctx.registered_commands,
         "dirty": ctx.state.dirty,
         "filepath": ctx.state.filepath,
-        "current_branch": ctx.state.current_branch,
         "current_snapshot": ctx.state.current_snapshot,
         "snapshots_count": ctx.state.snapshots.len(),
-        "python": ctx.state.python_calls.summary(),
+        "snapshots": crate::handlers::snapshot::snapshot_rows(ctx.state),
         "build": build_info(),
     });
     if let Some(file) = saved_file_state(&ctx.state.filepath) {
@@ -127,7 +126,7 @@ fn saved_file_state(path: &str) -> Option<Value> {
 /// The contact-sheet tile cache's content digest of the scene (crate::blend_digest): one
 /// hash for the scene and one per camera digested on its own, as 16 hex digits.
 fn scene_digest(ctx: &CommandContext<'_>) -> Result<Value, CommandError> {
-    let cameras: Vec<String> = crate::handlers::modifier::shim::scene_view(ctx.engine)?
+    let cameras: Vec<String> = crate::handlers::scene::scene_view(ctx.engine)?
         .of_type("CAMERA")
         .into_iter()
         .map(|camera| camera.name.clone())
@@ -186,7 +185,6 @@ fn handle_reset(ctx: &mut CommandContext<'_>, params: &Value) -> Result<Value, C
     }
     ctx.state.filepath.clear();
     ctx.state.dirty = false;
-    ctx.state.health_baseline = None;
     Ok(json!({
         "object_count": 0,
         "engine": "BLENDER_EEVEE",
@@ -207,7 +205,6 @@ fn handle_open(ctx: &mut CommandContext<'_>, params: &Value) -> Result<Value, Co
         .map_err(map_shim_err)?;
     ctx.state.filepath = path.to_string();
     ctx.state.dirty = false;
-    ctx.state.health_baseline = None;
     Ok(json!({"path": path, "object_count": objects}))
 }
 

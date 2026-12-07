@@ -3,10 +3,8 @@
 
 pub mod blend_digest;
 pub mod compact;
-pub mod diff;
 pub mod eval;
 pub mod handlers;
-pub mod python_calls;
 pub mod shots;
 pub mod state;
 
@@ -136,8 +134,6 @@ impl Default for HandlerRegistry {
 fn is_dry_run(cmd: &str, params: &Value) -> bool {
     match cmd {
         "camera.fit" => params.get("apply").and_then(Value::as_bool) != Some(true),
-        // render.configure without params only reports the current settings.
-        "render.configure" => params.as_object().is_some_and(|p| p.is_empty()),
         _ => false,
     }
 }

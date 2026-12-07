@@ -1,21 +1,16 @@
 use crate::schema::{CommandExample, CommandPlane, CommandSpec};
 use serde_json::{Value, json};
 
-const CONFIG_KEYS: [&str; 21] = [
+const CONFIG_KEYS: [&str; 16] = [
     "gpu",
     "default_engine",
     "cycles_device",
-    "pool_size",
-    "max_workers",
-    "prewarm_shaders",
     "cache_dir",
     "default_timeout_ms",
-    "python_timeout_ms",
     "idle_shutdown_secs",
     "log_level",
     "inline_thumbnail_max_dim",
     "gl_shader_cache_size",
-    "python_health",
     "gpu_slots",
     "gpu_min_free_mib",
     "gpu_slot_prefix",
@@ -42,23 +37,6 @@ fn config_properties() -> Value {
             "enum": ["AUTO", "CPU", "CUDA", "OPTIX", "HIP", "METAL", "ONEAPI"],
             "default": "AUTO", "description": "Cycles compute device type, resolved at session start and reported as session.info gpu.cycles_device. AUTO picks the first backend with a usable device in the order OPTIX, CUDA, HIP, ONEAPI, METAL, then CPU. OPTIX/CUDA need NVIDIA, HIP AMD, ONEAPI Intel, METAL Apple silicon. Which device a render uses is scene.cycles.device."
         },
-        "pool_size": {
-            "type": "integer",
-            "minimum": 0,
-            "maximum": 64,
-            "description": "Pool size last set by pool.scale; written to the config file only by pool.scale with its persist true. Informational: no daemon spawns workers from this value at start, so a config file never allocates VRAM. To change the pool, call pool.scale."
-        },
-        "max_workers": {
-            "type": "integer",
-            "minimum": 1,
-            "maximum": 64,
-            "default": 8,
-            "description": "Cap on warm worker daemons one session may run; pool.scale, pool.prewarm and render.sequence worker counts are clamped to it with a warning. Env BLENDER_AGENT_MAX_WORKERS."
-        },
-        "prewarm_shaders": {
-            "type": "boolean",
-            "description": "Compile GPU and Cycles shaders when a worker starts instead of on the first render."
-        },
         "cache_dir": {
             "type": ["string", "null"],
             "minLength": 1,
@@ -69,12 +47,6 @@ fn config_properties() -> Value {
             "minimum": 1,
             "maximum": 86400000,
             "description": "Default client/job timeout."
-        },
-        "python_timeout_ms": {
-            "type": "integer",
-            "minimum": 1,
-            "maximum": 86400000,
-            "description": "Timeout for python.run_file."
         },
         "idle_shutdown_secs": {
             "type": "integer",
@@ -100,17 +72,12 @@ fn config_properties() -> Value {
             "default": 4294967296u64,
             "description": "NVIDIA shader disk cache budget in bytes, exported to new daemons as __GL_SHADER_DISK_CACHE_SIZE when that variable is unset and an NVIDIA driver is present. 0 leaves the driver default."
         },
-        "python_health": {
-            "type": "boolean",
-            "default": true,
-            "description": "Add the health summary (invalid drivers, dependency cycles, missing images, objects without materials, zero scale, datablock counts, diff against the previous run) to python.run_file results; its health param overrides it per call. Env BLENDER_AGENT_PYTHON_HEALTH."
-        },
         "gpu_slots": {
             "type": "integer",
             "minimum": 0,
             "maximum": 64,
             "default": 2,
-            "description": "Machine-wide GPU slots, shared by every process with the same gpu_slot_prefix. A GPU session holds one only while a command renders (its pool workers render under it); when all are taken, renders queue and report gpu_wait_ms. 0 turns admission off. Env BLENDER_AGENT_GPU_SLOTS."
+            "description": "Machine-wide GPU slots, shared by every process with the same gpu_slot_prefix. A GPU session holds one only while a command renders; when all are taken, renders queue and report gpu_wait_ms. 0 turns admission off. Env BLENDER_AGENT_GPU_SLOTS."
         },
         "gpu_min_free_mib": {
             "type": "integer",
@@ -176,8 +143,8 @@ pub fn specs() -> Vec<CommandSpec> {
         CommandSpec {
             name: "config.get".into(),
             category: "config".into(),
-            summary: "Return the effective daemon configuration and the built-in defaults. Use pool.status for live worker-pool state.".into(),
-            description: "Use config.set to change a value, config.reset to restore defaults.".into(),
+            summary: "Return the effective daemon configuration and the built-in defaults. Use session.info for live session state.".into(),
+            description: "Use config.set to change a value.".into(),
             side_effects: "".into(),
             cost_hint: "Cheap.".into(),
             params_schema: json!({"type": "object", "properties": {}, "additionalProperties": false}),
@@ -199,10 +166,10 @@ pub fn specs() -> Vec<CommandSpec> {
         CommandSpec {
             name: "config.set".into(),
             category: "config".into(),
-            summary: "Sets this session daemon's configuration (timeouts, GPU slots, worker caps, ...); persist also saves them for future daemons. Use render.configure for the scene's own render settings.".into(),
-            description: "Values are validated against documented types and ranges.\nRuntime effect by key: timeouts, log_level and inline_thumbnail_max_dim apply now; pool_size and prewarm_shaders act on the warm pool; cache_dir, idle_shutdown_secs, default_engine and cycles_device reach only new daemons through the file.\ndefault_engine does not retarget the open scene's render engine.\npool.scale changes pool size immediately; config.reset undoes overrides.".into(),
-            side_effects: "Live config of this session daemon, the set keys in the user config file (e.g. ~/.config/blender-agent/config.json) when persist, and pool workers started or stopped; never scene data.".into(),
-            cost_hint: "Cheap; pool changes may start or stop workers.".into(),
+            summary: "Sets this session daemon's configuration (timeouts, GPU slots, script limits, ...); persist also saves them for future daemons. Use script.run for the scene's own render settings.".into(),
+            description: "Values are validated against documented types and ranges.\nRuntime effect by key: timeouts, log_level and inline_thumbnail_max_dim and the GPU admission keys apply now; cache_dir, idle_shutdown_secs, default_engine and cycles_device reach only new daemons through the file.\ndefault_engine does not retarget the open scene's render engine.".into(),
+            side_effects: "Live config of this session daemon and the set keys in the user config file (e.g. ~/.config/blender-agent/config.json) when persist; never scene data.".into(),
+            cost_hint: "Cheap.".into(),
             params_schema: {
                 let mut props = match config_properties() {
                     Value::Object(map) => map,
@@ -251,45 +218,7 @@ pub fn specs() -> Vec<CommandSpec> {
             }),
             examples: vec![
                 CommandExample { params: json!({"values": {"log_level": "debug", "inline_thumbnail_max_dim": 512}}), note: "Verbose logs and larger inline thumbnails.".into() },
-                CommandExample { params: json!({"values": {"python_timeout_ms": 1800000, "idle_shutdown_secs": 0}}), note: "Allow 30-minute Python jobs and keep the daemon alive.".into() },
-            ],
-            mutating: true,
-            returns_image: false,
-            plane: CommandPlane::Scene,
-        },
-        CommandSpec {
-            name: "config.reset".into(),
-            category: "config".into(),
-            summary: "Reset given configuration keys, or all of them, to the built-in defaults. Use config.set to set explicit values.".into(),
-            description: "Environment overrides outrank the file: a key can stay at its environment value after a reset, as reported in the effective config.\nPool and timeout changes take effect as for config.set.\nUse config.get to read effective values without changing them.".into(),
-            side_effects: "Mutates the live config; with persist removes the reset keys from the user config file; delete_file deletes that file. Does not touch scene data, snapshots, or running jobs.".into(),
-            cost_hint: "Cheap.".into(),
-            params_schema: json!({
-                "type": "object",
-                "properties": {
-                    "keys": {
-                        "type": "array",
-                        "description": "Config keys to reset; omit to reset every key.",
-                        "items": {"type": "string", "enum": key_enum.clone()},
-                        "minItems": 1,
-                        "uniqueItems": true
-                    },
-                    "persist": {"type": "boolean", "default": false, "description": "Also remove the reset keys from the user config file, so new daemons use the defaults for them."},
-                    "delete_file": {"type": "boolean", "default": false, "description": "Delete the user config file."}
-                },
-                "additionalProperties": false
-            }),
-            result_schema: json!({
-                "type": "object",
-                "properties": {
-                    "reset": {"type": "array", "items": {"type": "string", "enum": key_enum.clone()}, "description": "Keys that were reset."},
-                    "config": config_object()
-                },
-                "required": ["reset", "config"]
-            }),
-            examples: vec![
-                CommandExample { params: json!({}), note: "Reset every configuration key to defaults.".into() },
-                CommandExample { params: json!({"keys": ["log_level", "python_timeout_ms"]}), note: "Reset only the log level and Python timeout.".into() },
+                CommandExample { params: json!({"values": {"default_timeout_ms": 1800000, "idle_shutdown_secs": 0}}), note: "Allow 30-minute commands and keep the daemon alive.".into() },
             ],
             mutating: true,
             returns_image: false,

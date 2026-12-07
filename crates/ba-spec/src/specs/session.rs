@@ -7,7 +7,7 @@ const GPU_INFO: &str = r#"{
     "properties": {
         "enabled": {"type": "boolean", "description": "Daemon uses the GPU (--gpu, BLENDER_AGENT_GPU or config.gpu, auto by default). false: GPU-free, so EEVEE/Workbench renders and GPU Cycles are refused."},
         "backend": {"type": "string", "description": "NONE when GPU-free; 'lazy' until the GPU module initialises (init_gpu or the first GPU render); 'failed' when init_gpu could not initialise it; then VULKAN, OPENGL or METAL."},
-        "cycles_device": {"type": "string", "description": "Cycles compute device type: OPTIX, CUDA, HIP, ONEAPI, METAL or CPU. Resolved at session start from config.cycles_device (AUTO takes the first usable of OPTIX, CUDA, HIP, ONEAPI, METAL). Which device a render uses is scene.cycles.device: GPU means this one, CPU means the CPU and takes no GPU slot. A .blend carries its own scene.cycles.device, so a file saved with CPU renders on the CPU even in a GPU session; set the property (rna.set) or pass render.frame's device. Which devices of the type are used is Blender's own list, preferences.addons[\"cycles\"].preferences.devices, filled at session start with use set: switch one off there to leave that device out, and Cycles renders on the CPU when none is left on. CPU in a GPU-free session, and when the machine has no usable compute device, which reason then says."},
+        "cycles_device": {"type": "string", "description": "Cycles compute device type: OPTIX, CUDA, HIP, ONEAPI, METAL or CPU. Resolved at session start from config.cycles_device (AUTO takes the first usable of OPTIX, CUDA, HIP, ONEAPI, METAL). Which device a render uses is scene.cycles.device: GPU means this one, CPU means the CPU and takes no GPU slot. A .blend carries its own scene.cycles.device, so a file saved with CPU renders on the CPU even in a GPU session; set the property from script.run (D and C) or pass render.frame's device. Which devices of the type are used is Blender's own list, preferences.addons[\"cycles\"].preferences.devices, filled at session start with use set: switch one off there to leave that device out, and Cycles renders on the CPU when none is left on. CPU in a GPU-free session, and when the machine has no usable compute device, which reason then says."},
         "reason": {"type": "string", "description": "Why the session has the GPU or not, e.g. 'config gpu=false', 'env BLENDER_AGENT_GPU=0', 'config gpu=auto: no usable GPU device', 'init failed: ...'. Present whenever the daemon recorded it (always for ba-daemon)."},
         "vendor": {"type": "string", "description": "Present once the GPU module is initialised."},
         "renderer": {"type": "string", "description": "Present once the GPU module is initialised."}
@@ -43,7 +43,7 @@ pub fn specs() -> Vec<CommandSpec> {
                     "session_id": {"type": "string"},
                     "blender_version": {"type": "string", "description": "For example '5.3.0'."},
                     "uptime_s": {"type": "number", "description": "Since daemon start."},
-                    "idle_seconds": {"type": "number", "minimum": 0, "description": "Since this session last ran a command or finished a job. Liveness and monitoring calls (session.ping, config.get, pool.status, job.*) do not count, so polling does not reset it; the idle shutdown measures the same clock."},
+                    "idle_seconds": {"type": "number", "minimum": 0, "description": "Since this session last ran a command or finished a job. Liveness and monitoring calls (session.ping, config.get, job.*) do not count, so polling does not reset it; the idle shutdown measures the same clock."},
                     "gpu": gpu_info
                 },
                 "required": ["pong", "session_id", "blender_version", "uptime_s", "idle_seconds", "gpu"]
@@ -59,8 +59,8 @@ pub fn specs() -> Vec<CommandSpec> {
         CommandSpec {
             name: "session.info".into(),
             category: "session".into(),
-            summary: "Returns this session's metadata: pid, uptime, open file and its size and modification time, dirty flag, snapshot head, build, GPU state, python usage and command list. Use session.ping for a minimal health check.".into(),
-            description: "file reports the saved .blend's size and modification time: compare them with an earlier call's to tell whether another session or tool saved over it, without reading the scene.\nCompare two digests to detect whether anything that reaches a render changed.\nThe digest is the contact sheet's tile cache key.\nUse snapshot.list for the full snapshot history, scene.inspect for scene contents.".into(),
+            summary: "Returns this session's metadata: pid, uptime, open file and its size and modification time, dirty flag, snapshot list, build, GPU state and command list. Use session.ping for a minimal health check.".into(),
+            description: "file reports the saved .blend's size and modification time: compare them with an earlier call's to tell whether another session or tool saved over it, without reading the scene.\nCompare two digests to detect whether anything that reaches a render changed.\nThe digest is the contact sheet's tile cache key.\nsnapshots lists the checkpoints in creation order; use scene.inspect for scene contents.".into(),
             side_effects: "".into(),
             cost_hint: "Cheap; digest=true costs a scene save.".into(),
             params_schema: json!({
@@ -79,7 +79,7 @@ pub fn specs() -> Vec<CommandSpec> {
                     "uptime_s": {"type": "number", "description": "Since daemon start."},
                     "idle_seconds": {"type": "number", "minimum": 0, "description": "As session.ping reports it; this call is itself a command, so it reports the gap before it."},
                     "gpu": gpu_info.clone(),
-                    "command_count": {"type": "integer", "description": "Commands successfully executed in this session; session.ping, job.*, config.* and pool.* are not counted."},
+                    "command_count": {"type": "integer", "description": "Commands successfully executed in this session; session.ping, job.* and config.* are not counted."},
                     "registered_commands": {"type": "integer"},
                     "commands": {"type": "array", "items": {"type": "string"}, "description": "Registered command names."},
                     "dirty": {"type": "boolean", "description": "Scene has unsaved edits."},
@@ -93,9 +93,25 @@ pub fn specs() -> Vec<CommandSpec> {
                         },
                         "required": ["size", "mtime"]
                     },
-                    "current_branch": {"type": "string"},
                     "current_snapshot": {"type": ["string", "null"]},
                     "snapshots_count": {"type": "integer"},
+                    "snapshots": {
+                        "type": "array",
+                        "description": "Every snapshot in creation order.",
+                        "items": {
+                            "type": "object",
+                            "properties": {
+                                "name": {"type": "string"},
+                                "note": {"type": ["string", "null"]},
+                                "created_at": {"type": "string", "description": "Creation time as an ISO-8601 UTC string."},
+                                "bytes": {"type": "integer", "minimum": 0},
+                                "object_count": {"type": "integer", "minimum": 0},
+                                "current": {"type": "boolean", "description": "The snapshot the session is on."}
+                            },
+                            "required": ["name", "note", "created_at", "bytes", "object_count", "current"],
+                            "additionalProperties": false
+                        }
+                    },
                     "build": {
                         "type": "object",
                         "description": "Which daemon build and shim are running.",
@@ -106,28 +122,6 @@ pub fn specs() -> Vec<CommandSpec> {
                             "lib_patch": {"type": ["string", "null"], "description": "First 12 hex digits of the sha256 of the shim patch; null when the lib dir has no .ba-lib-patch record."}
                         },
                         "required": ["commit", "date", "lib", "lib_patch"]
-                    },
-                    "python": {
-                        "type": "object",
-                        "description": "This session's python.run_file usage.",
-                        "properties": {
-                            "total": {"type": "integer", "minimum": 0},
-                            "script_attempts": {"type": "integer", "minimum": 0, "description": "Python attempts refused inside script.run."},
-                            "top": {
-                                "type": "array",
-                                "items": {
-                                    "type": "object",
-                                    "properties": {
-                                        "fingerprint": {"type": "string", "description": "First code line that is not an import or comment, plus a hash."},
-                                        "command": {"type": "string"},
-                                        "count": {"type": "integer", "minimum": 1}
-                                    },
-                                    "required": ["fingerprint", "command", "count"]
-                                }
-                            },
-                            "log": {"type": "string", "description": "python-calls.jsonl in the state dir; records each python call."}
-                        },
-                        "required": ["total", "script_attempts", "top", "log"]
                     },
                     "digest": {
                         "type": "object",
@@ -143,7 +137,7 @@ pub fn specs() -> Vec<CommandSpec> {
                 "required": [
                     "session_id", "pid", "blender_version", "uptime_s", "idle_seconds", "command_count",
                     "registered_commands", "commands", "dirty", "filepath",
-                    "current_branch", "current_snapshot", "snapshots_count", "build", "gpu", "python"
+                    "current_snapshot", "snapshots_count", "snapshots", "build", "gpu"
                 ]
             }),
             examples: vec![
@@ -158,7 +152,7 @@ pub fn specs() -> Vec<CommandSpec> {
             name: "session.reset".into(),
             category: "session".into(),
             summary: "Loads Blender factory settings as an empty scene, then applies render resolution, EEVEE samples and FPS. Use snapshot.restore to return to a checkpoint.".into(),
-            description: "Discards every object and datablock in memory, including unsaved edits, scene settings, compositor, markers and view layers.\nClears the active filepath.\nOn-disk snapshots survive unless clear_snapshots=true.\nsession.open loads an existing .blend; render.configure changes render settings without discarding the scene.".into(),
+            description: "Discards every object and datablock in memory, including unsaved edits, scene settings, compositor, markers and view layers.\nClears the active filepath.\nOn-disk snapshots survive unless clear_snapshots=true.\nsession.open loads an existing .blend; script.run sets the scene's render settings without discarding it.".into(),
             side_effects: "Destroys all in-memory objects/datablocks and undo history, and resets the active filepath and dirty flag.".into(),
             cost_hint: "Independent of scene size: a factory-settings reload.".into(),
             params_schema: json!({
@@ -168,7 +162,7 @@ pub fn specs() -> Vec<CommandSpec> {
                     "height": {"type": "integer", "minimum": 4, "maximum": 65536, "default": 1080, "description": "Render height in pixels."},
                     "samples": {"type": "integer", "minimum": 1, "maximum": 16777216, "default": 16, "description": "EEVEE taa_render_samples."},
                     "fps": {"type": "integer", "minimum": 1, "maximum": 32767, "default": 24, "description": "Scene frame rate in frames per second."},
-                    "clear_snapshots": {"type": "boolean", "default": false, "description": "Also delete this session's RAM-backed snapshots and branches."}
+                    "clear_snapshots": {"type": "boolean", "default": false, "description": "Also delete this session's RAM-backed snapshots."}
                 },
                 "additionalProperties": false
             }),
@@ -259,7 +253,7 @@ pub fn specs() -> Vec<CommandSpec> {
             name: "session.shutdown".into(),
             category: "session".into(),
             summary: "Stops this session's daemon and workers and deletes its RAM-backed snapshots. Use session.reset to clear the scene without stopping the process.".into(),
-            description: "Answers before stopping the socket server, removing its snapshot files and socket, and shutting Blender down; the connection closes immediately after.\nDoes not wait for jobs: a running job is asked to stop at its next safe point, queued jobs are cancelled.\nUnsaved changes are lost; call session.save or snapshot.save first.\npool.scale size=0 drops warm workers while keeping the session.".into(),
+            description: "Answers before stopping the socket server, removing its snapshot files and socket, and shutting Blender down; the connection closes immediately after.\nDoes not wait for jobs: a running job is asked to stop at its next safe point, queued jobs are cancelled.\nUnsaved changes are lost; call session.save or snapshot.save first.".into(),
             side_effects: "Terminates the daemon process and deletes its RAM-backed snapshots; irreversible for unsaved scene changes.".into(),
             cost_hint: "Cheap; through ba or MCP, blocks until the process exits.".into(),
             params_schema: json!({"type": "object", "properties": {}, "additionalProperties": false}),

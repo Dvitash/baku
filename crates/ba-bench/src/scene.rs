@@ -1,12 +1,90 @@
 //! Toy scene construction and camera math for `ba-bench`.
 //!
-//! The toy scene is built entirely through the in-process C ABI
-//! (`ba_file_reset`, `ba_object_create`, `ba_mesh_upload`,
-//! `ba_object_transform`, `ba_rna_set_f64`): no operators, no Python, no
-//! subprocess. It exercises the same primitives the command handlers use.
+//! The toy scene is built through the in-process C ABI: `ba_op_call_json` for object
+//! creation, `ba_mesh_upload` for geometry, `ba_rna_set_*` for transforms and the
+//! custom-property op for control properties. No Python and no subprocess.
 
 use blender_sys::BlenderEngine;
+use serde_json::{Value, json};
 use std::time::Instant;
+
+fn quoted(name: &str) -> String {
+    serde_json::to_string(name).unwrap_or_else(|_| "\"\"".to_string())
+}
+
+/// Add one object of `type_name` (MESH, EMPTY, CAMERA, LIGHT, ...) under `name`.
+pub fn add_object(eng: &BlenderEngine, type_name: &str, name: &str) -> Result<(), String> {
+    let raw = eng
+        .op_call_json(
+            "OBJECT_OT_add",
+            &json!({"type": type_name}).to_string(),
+            None,
+        )
+        .map_err(|e| e.to_string())?;
+    let value: Value = serde_json::from_str(&raw).map_err(|e| e.to_string())?;
+    if value.get("ok").and_then(Value::as_bool) != Some(true) {
+        return Err(format!("object add {type_name} failed: {raw}"));
+    }
+    let created = value
+        .get("active_object")
+        .and_then(Value::as_str)
+        .ok_or_else(|| format!("object add {type_name} named no active object"))?;
+    if created != name {
+        eng.rna_set_str(&format!("objects[{}].name", quoted(created)), name)
+            .map_err(|e| e.to_string())?;
+    }
+    Ok(())
+}
+
+/// Set an object's location, rotation (XYZ euler, radians) and/or scale.
+pub fn set_transform(
+    eng: &BlenderEngine,
+    name: &str,
+    loc: Option<[f32; 3]>,
+    rot: Option<[f32; 3]>,
+    scale: Option<[f32; 3]>,
+) -> Result<(), String> {
+    let q = quoted(name);
+    if let Some(v) = loc {
+        eng.rna_set_f32_array(&format!("objects[{q}].location"), &v)
+            .map_err(|e| e.to_string())?;
+    }
+    if let Some(v) = rot {
+        eng.rna_set_f32_array(&format!("objects[{q}].rotation_euler"), &v)
+            .map_err(|e| e.to_string())?;
+    }
+    if let Some(v) = scale {
+        eng.rna_set_f32_array(&format!("objects[{q}].scale"), &v)
+            .map_err(|e| e.to_string())?;
+    }
+    Ok(())
+}
+
+/// Set one float custom property through the custom-property op.
+pub fn set_custom_prop(
+    eng: &BlenderEngine,
+    object: &str,
+    prop: &str,
+    value: f64,
+) -> Result<(), String> {
+    eng.custom_props_op_json("apply", object, &json!({prop: value}).to_string())
+        .map(|_| ())
+        .map_err(|e| e.to_string())
+}
+
+/// Read one float custom property (0.0 when absent).
+#[allow(dead_code)]
+pub fn get_custom_prop(eng: &BlenderEngine, object: &str, prop: &str) -> Result<f64, String> {
+    let raw = eng
+        .custom_props_op_json("inspect", object, "{}")
+        .map_err(|e| e.to_string())?;
+    let value: Value = serde_json::from_str(&raw).map_err(|e| e.to_string())?;
+    Ok(value
+        .get(prop)
+        .and_then(|p| p.get("value"))
+        .and_then(Value::as_f64)
+        .unwrap_or(0.0))
+}
 
 /// Number of hero spheres in the toy scene.
 pub const TOY_OBJECTS: usize = 24;
@@ -36,15 +114,15 @@ pub fn build_toy_scene(eng: &BlenderEngine) -> Result<ToyBuild, String> {
     let t = Instant::now();
     for i in 0..TOY_OBJECTS {
         let name = format!("Toy_{i:02}");
-        eng.object_create("MESH", &name)
-            .map_err(|e| e.to_string())?;
+        add_object(eng, "MESH", &name)?;
         eng.mesh_upload(&name, &verts, &faces, &sizes, true)
             .map_err(|e| e.to_string())?;
         let angle = (i as f64) * std::f64::consts::TAU / (TOY_OBJECTS as f64);
         let radius = 2.4;
         let z = 0.35 + 0.25 * (i as f64 * 0.9).sin();
         let scale = 0.28 + 0.05 * ((i % 3) as f32);
-        eng.object_transform(
+        set_transform(
+            eng,
             &name,
             Some([
                 (angle.cos() * radius) as f32,
@@ -53,16 +131,13 @@ pub fn build_toy_scene(eng: &BlenderEngine) -> Result<ToyBuild, String> {
             ]),
             None,
             Some([scale, scale, scale]),
-            false,
-        )
-        .map_err(|e| e.to_string())?;
+        )?;
     }
     let build_ms = elapsed_ms(t);
     let per_object_ms = build_ms / TOY_OBJECTS as f64;
 
     let t = Instant::now();
-    eng.object_create("MESH", "Toy_Ground")
-        .map_err(|e| e.to_string())?;
+    add_object(eng, "MESH", "Toy_Ground")?;
     eng.mesh_upload(
         "Toy_Ground",
         &plane_verts,
@@ -71,27 +146,23 @@ pub fn build_toy_scene(eng: &BlenderEngine) -> Result<ToyBuild, String> {
         false,
     )
     .map_err(|e| e.to_string())?;
-    eng.object_transform(
+    set_transform(
+        eng,
         "Toy_Ground",
         Some([0.0, 0.0, -1.0]),
         None,
         Some([1.0, 1.0, 1.0]),
-        false,
-    )
-    .map_err(|e| e.to_string())?;
+    )?;
 
-    eng.object_create("EMPTY", "Controls_Toy")
-        .map_err(|e| e.to_string())?;
-    eng.custom_prop_set_f64("Controls_Toy", "amount", 0.0)
-        .map_err(|e| e.to_string())?;
-    eng.custom_prop_set_f64("Controls_Toy", "offset", 0.0)
-        .map_err(|e| e.to_string())?;
+    add_object(eng, "EMPTY", "Controls_Toy")?;
+    set_custom_prop(eng, "Controls_Toy", "amount", 0.0)?;
+    set_custom_prop(eng, "Controls_Toy", "offset", 0.0)?;
 
     let camera_pos = [5.8, -5.8, 4.2];
     let euler = look_at_euler(camera_pos, [0.0, 0.0, 0.0], [0.0, 0.0, 1.0]);
-    eng.object_create("CAMERA", "Toy_Cam")
-        .map_err(|e| e.to_string())?;
-    eng.object_transform(
+    add_object(eng, "CAMERA", "Toy_Cam")?;
+    set_transform(
+        eng,
         "Toy_Cam",
         Some([
             camera_pos[0] as f32,
@@ -100,9 +171,7 @@ pub fn build_toy_scene(eng: &BlenderEngine) -> Result<ToyBuild, String> {
         ]),
         Some(euler),
         None,
-        false,
-    )
-    .map_err(|e| e.to_string())?;
+    )?;
     if let Err(e) = eng.rna_set_f64("objects[\"Toy_Cam\"].data.lens", 50.0) {
         notes.push(format!("camera lens RNA set skipped: {e}"));
     }
@@ -112,16 +181,14 @@ pub fn build_toy_scene(eng: &BlenderEngine) -> Result<ToyBuild, String> {
         ("Fill", [-4.0, -2.5, 3.0], 500.0, 2.5),
         ("Rim", [0.0, 4.0, 4.5], 800.0, 1.5),
     ] {
-        eng.object_create("LIGHT", name)
-            .map_err(|e| e.to_string())?;
-        eng.object_transform(
+        add_object(eng, "LIGHT", name)?;
+        set_transform(
+            eng,
             name,
             Some([pos[0] as f32, pos[1] as f32, pos[2] as f32]),
             None,
             None,
-            false,
-        )
-        .map_err(|e| e.to_string())?;
+        )?;
         let path = format!("objects[\"{name}\"].data.energy");
         if let Err(e) = eng.rna_set_f64(&path, energy) {
             notes.push(format!("{name} energy RNA set skipped: {e}"));

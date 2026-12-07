@@ -1,5 +1,4 @@
-//! Spatial queries: camera projection, visibility and framing, ray casts, dropping objects onto
-//! surfaces and object overlaps.
+//! Spatial queries: camera projection, visibility and framing, and object overlaps.
 //!
 //! The shim gathers evaluated facts in one call per query (per-frame camera data, object world
 //! matrices and local bounds, camera-space extents of evaluated mesh vertices) and runs the BVH
@@ -7,6 +6,7 @@
 //! (sensor fit, pixel aspect, lens shift, perspective/orthographic) and, like
 //! `bpy_extras.object_utils.world_to_camera_view`, maps the frame to 0..1 with (0, 0) at the
 //! bottom-left. Framing, overlap and placement logic is Rust.
+#![allow(dead_code)]
 
 use crate::shots;
 use crate::{CommandContext, HandlerRegistry};
@@ -16,8 +16,7 @@ use serde_json::{Map, Value, json};
 use std::collections::HashMap;
 
 use super::scene::{
-    gather_scene_full, identity4, invert4, mat4_mul, matrix_to_rna, object_world_matrix, r5,
-    require_object, rna_key, round_vec3, shim_err,
+    gather_scene_full, identity4, invert4, matrix_to_rna, r5, rna_key, round_vec3, shim_err,
 };
 
 type V3 = [f64; 3];
@@ -431,7 +430,7 @@ fn gather_err(e: blender_sys::ShimError) -> CommandError {
     }
     if err.message == "Scene has no active camera" {
         return CommandError::new(ErrorCode::NotFound, err.message)
-            .with_hint("Pass 'camera', or set one with camera.configure set_active=true.");
+            .with_hint("Pass 'camera', or name the camera object.");
     }
     err
 }
@@ -540,7 +539,7 @@ fn current_frame(engine: &BlenderEngine) -> Vec<i64> {
 }
 
 /// Without 'camera', the camera Blender renders each of `frames` with when timeline markers
-/// bind cameras (the marker.shots rule), as (camera, frames) groups in first-use order. None
+/// bind cameras (the shot rule), as (camera, frames) groups in first-use order. None
 /// when 'camera' is passed or no marker binds a camera (the scene camera is used).
 fn marker_cameras(
     engine: &BlenderEngine,
@@ -1169,7 +1168,7 @@ impl Summary {
 fn frame_camera<'a>(frame: &'a Frame, name: &str) -> Result<&'a Camera, CommandError> {
     let cam = frame.camera.as_ref().ok_or_else(|| {
         CommandError::new(ErrorCode::NotFound, "Scene has no active camera")
-            .with_hint("Pass 'camera', or set one with camera.configure set_active=true.")
+            .with_hint("Pass 'camera', or name the camera object.")
     })?;
     if cam.kind != "PERSP" && cam.kind != "ORTHO" {
         return Err(CommandError::new(
@@ -1179,7 +1178,7 @@ fn frame_camera<'a>(frame: &'a Frame, name: &str) -> Result<&'a Camera, CommandE
                 cam.kind
             ),
         )
-        .with_hint("Switch the camera type with camera.configure, or use another camera."));
+        .with_hint("Use another camera object."));
     }
     Ok(cam)
 }
@@ -1856,7 +1855,7 @@ pub fn handle_fit(ctx: &mut CommandContext<'_>, params: &Value) -> Result<Value,
                 "Timeline markers switch cameras over these frames ({}); camera.fit frames one camera",
                 used.join(", ")
             ))
-            .with_hint("Pass 'camera', or fit each shot's frames separately (marker.shots lists the shots)."));
+            .with_hint("Pass 'camera', or fit each shot's frames separately (scene.inspect lists the objects)."));
         }
         payload.insert("camera".into(), json!(groups[0].0));
     }
@@ -2157,199 +2156,6 @@ fn fit_distance(
     Ok((loc, false))
 }
 
-// ---------------------------------------------------------------------------
-// scene.raycast and object.drop
-// ---------------------------------------------------------------------------
-
-fn raycast(engine: &BlenderEngine, payload: Value) -> Result<Vec<Value>, CommandError> {
-    let raw = engine
-        .inspect_op_json("spatial_raycast", &payload.to_string())
-        .map_err(shim_err)?;
-    let v = parse_shim(&raw, "spatial_raycast")?;
-    check_missing(&v)?;
-    Ok(v.get("hits")
-        .and_then(Value::as_array)
-        .cloned()
-        .unwrap_or_default())
-}
-
-fn hit_json(hit: &Value) -> Value {
-    if hit.get("hit").and_then(Value::as_bool) != Some(true) {
-        return json!({"hit": false, "object": null, "location": null, "normal": null, "face_index": null, "distance": null});
-    }
-    let v = |k: &str| v3_of(hit.get(k)).map(round_vec3).unwrap_or(Value::Null);
-    json!({
-        "hit": true,
-        "object": hit.get("object").cloned().unwrap_or(Value::Null),
-        "location": v("location"),
-        "normal": v("normal"),
-        "face_index": hit.get("face_index").cloned().unwrap_or(Value::Null),
-        "distance": r5(num(hit, "distance")),
-    })
-}
-
-fn surface_payload(params: &Value, rays: Vec<Value>) -> Map<String, Value> {
-    let mut payload = Map::new();
-    payload.insert("rays".into(), Value::Array(rays));
-    if let Some(objects) = str_list(params, "objects") {
-        payload.insert("objects".into(), json!(objects));
-    }
-    payload.insert(
-        "exclude".into(),
-        json!(str_list(params, "exclude").unwrap_or_default()),
-    );
-    payload
-}
-
-pub fn handle_raycast(ctx: &mut CommandContext<'_>, params: &Value) -> Result<Value, CommandError> {
-    let origin = vec3_param(params, "origin")?
-        .ok_or_else(|| validation("scene.raycast requires 'origin'"))?;
-    let direction = vec3_param(params, "direction")?
-        .ok_or_else(|| validation("scene.raycast requires 'direction'"))?;
-    if length(direction) < EPS {
-        return Err(validation("'direction' must be non-zero"));
-    }
-    let mut ray = json!({"origin": origin, "direction": direction});
-    if let Some(d) = params.get("max_distance").and_then(Value::as_f64) {
-        ray["max_distance"] = json!(d);
-    }
-    let hits = raycast(
-        ctx.engine,
-        Value::Object(surface_payload(params, vec![ray])),
-    )?;
-    Ok(hit_json(hits.first().unwrap_or(&Value::Null)))
-}
-
-pub fn handle_drop(ctx: &mut CommandContext<'_>, params: &Value) -> Result<Value, CommandError> {
-    let name = params
-        .get("name")
-        .and_then(Value::as_str)
-        .ok_or_else(|| validation("object.drop requires 'name'"))?;
-    require_object(ctx.engine, name)?;
-    let align = bool_param(params, "align_to_normal");
-    let offset = params.get("offset").and_then(Value::as_f64).unwrap_or(0.0);
-    let g = gather(ctx.engine, json!({"objects": [name]}))?;
-    let obj = &g.frames[0].objects[0];
-    let before = translation(&obj.matrix);
-    let (lo, hi) = aabb_of(&obj.corners());
-    // Rays start just above the lowest point, at the bottom-face centre and its four corners
-    // (pulled in slightly so they do not graze the object's own silhouette).
-    let lift = length(sub(hi, lo)).max(1e-3) * 1e-4;
-    let inset = [(hi[0] - lo[0]) * 1e-4, (hi[1] - lo[1]) * 1e-4];
-    let z = lo[2] + lift;
-    let mid = [(lo[0] + hi[0]) * 0.5, (lo[1] + hi[1]) * 0.5];
-    let (xa, xb, ya, yb) = (
-        lo[0] + inset[0],
-        hi[0] - inset[0],
-        lo[1] + inset[1],
-        hi[1] - inset[1],
-    );
-    let rays = [mid, [xa, ya], [xb, ya], [xa, yb], [xb, yb]]
-        .iter()
-        .map(|s| {
-            let mut ray = json!({"origin": [s[0], s[1], z], "direction": [0.0, 0.0, -1.0]});
-            if let Some(d) = params.get("max_distance").and_then(Value::as_f64) {
-                ray["max_distance"] = json!(d + lift);
-            }
-            ray
-        })
-        .collect();
-    let mut payload = surface_payload(params, rays);
-    payload.insert("exclude_children".into(), json!(true));
-    if let Some(Value::Array(exclude)) = payload.get_mut("exclude") {
-        exclude.push(json!(name));
-    }
-    let hits = raycast(ctx.engine, Value::Object(payload))?;
-    let best = hits
-        .iter()
-        .filter(|h| h.get("hit").and_then(Value::as_bool) == Some(true))
-        .min_by(|a, b| num(a, "distance").total_cmp(&num(b, "distance")));
-    let Some(best) = best else {
-        return Ok(json!({
-            "name": name,
-            "moved": false,
-            "reason": "no surface below the object",
-            "hit": hit_json(&Value::Null),
-            "delta": [0.0, 0.0, 0.0],
-            "location_before": round_vec3(before),
-            "location_after": round_vec3(before),
-            "aligned": false,
-        }));
-    };
-    let drop = num(best, "distance") - lift - offset;
-    let mut world = mat4_mul(translation_matrix([0.0, 0.0, -drop]), obj.matrix);
-    let mut aligned = false;
-    if align && let Some(normal) = v3_of(best.get("normal")) {
-        // Tilt local +Z onto the surface normal, pivoting on the contact point.
-        let contact = v3_of(best.get("location")).unwrap_or(before);
-        let rot = rotation_between([0.0, 0.0, 1.0], normalize(normal));
-        world = mat4_mul(
-            translation_matrix(contact),
-            mat4_mul(
-                rot,
-                mat4_mul(translation_matrix(scale(contact, -1.0)), world),
-            ),
-        );
-        aligned = true;
-    }
-    // Already resting (and already aligned): nothing to write.
-    let tol = 1e-5 * (1.0 + length(before) + length(sub(hi, lo)));
-    let unchanged = (0..4).all(|r| (0..4).all(|c| (world[r][c] - obj.matrix[r][c]).abs() <= tol));
-    if unchanged {
-        return Ok(json!({
-            "name": name,
-            "moved": false,
-            "reason": "already resting on the surface below",
-            "hit": hit_json(best),
-            "delta": [0.0, 0.0, 0.0],
-            "location_before": round_vec3(before),
-            "location_after": round_vec3(before),
-            "aligned": aligned,
-        }));
-    }
-    // A plain drop only translates: keep rotation and scale exactly, since Blender's matrix
-    // decomposition turns an unrotated matrix into a -0.0 Euler angle.
-    let local = |prop: &str| {
-        let raw = ctx
-            .engine
-            .rna_get_json(&format!("{}.{prop}", rna_key(name)));
-        v3_of(
-            raw.ok()
-                .and_then(|s| serde_json::from_str(&s).ok())
-                .as_ref(),
-        )
-        .map(|v| v.map(|x| x as f32))
-    };
-    let kept = (!aligned).then(|| (local("rotation_euler"), local("scale")));
-    ctx.engine
-        .rna_set_f32_array(
-            &format!("{}.matrix_world", rna_key(name)),
-            &matrix_to_rna(world),
-        )
-        .map_err(shim_err)?;
-    if let Some((Some(rotation), Some(scale))) = kept {
-        ctx.engine
-            .object_transform(name, None, Some(rotation), Some(scale), false)
-            .map_err(shim_err)?;
-    }
-    ctx.engine.depsgraph_update().map_err(shim_err)?;
-    let after = translation(&object_world_matrix(ctx.engine, name)?);
-    Ok(json!({
-        "name": name,
-        "moved": true,
-        "reason": null,
-        "hit": hit_json(best),
-        "delta": round_vec3(sub(after, before)),
-        "location_before": round_vec3(before),
-        "location_after": round_vec3(after),
-        "aligned": aligned,
-    }))
-}
-
-// ---------------------------------------------------------------------------
-// scene.overlaps
-// ---------------------------------------------------------------------------
-
 struct Candidate {
     a: usize,
     b: usize,
@@ -2560,8 +2366,6 @@ pub fn handle_overlaps(
 pub fn register(reg: &mut HandlerRegistry) {
     reg.register("camera.project", handle_project);
     reg.register("camera.fit", handle_fit);
-    reg.register("scene.raycast", handle_raycast);
-    reg.register("object.drop", handle_drop);
     reg.register("scene.overlaps", handle_overlaps);
 }
 

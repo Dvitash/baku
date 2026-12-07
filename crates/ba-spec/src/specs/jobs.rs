@@ -29,7 +29,7 @@ fn job_fields() -> serde_json::Map<String, Value> {
         "job_id": {"type": "string", "minLength": 1, "description": "Opaque job id returned by the command that enqueued the job."},
         "name": {"type": "string", "description": "Caller-supplied job_name from submit; \"\" when unnamed."},
         "cmd": {"type": "string", "description": "Command name the job runs."},
-        "kind": {"type": "string", "enum": ["command", "prewarm", "selftest"], "description": "Job flavour: a normal command, a pool.prewarm job, or a daemon.selftest job."},
+        "kind": {"type": "string", "enum": ["command", "selftest"], "description": "Job flavour: a normal command, or a daemon.selftest job."},
         "state": {"type": "string", "enum": JOB_STATUSES, "description": "State flow: queued -> running -> succeeded | failed | cancelled. Terminal states are sticky."},
         "queue_position": {"type": ["integer", "null"], "minimum": 0, "description": "0 when the job is next to run; null once running or finished."},
         "progress": {"type": "number", "minimum": 0, "maximum": 1, "description": "Fraction complete, frame- or step-based."},
@@ -123,7 +123,7 @@ pub fn specs() -> Vec<CommandSpec> {
             name: "job.list".into(),
             category: "job".into(),
             summary: "Lists background jobs with state, progress and timing, newest-submitted first. Use job.status for one job's result and job.wait to block until a job finishes.".into(),
-            description: "Queued jobs run in submission order.\nAnswered at once even while a job runs or others are queued; a synchronous scene-plane command instead runs only after every job queued before it.\nTerminal jobs stay listed until the daemon restarts or its job history is trimmed.\njob.cancel stops a job; pool.status for warm worker health.".into(),
+            description: "Queued jobs run in submission order.\nAnswered at once even while a job runs or others are queued; a synchronous scene-plane command instead runs only after every job queued before it.\nTerminal jobs stay listed until the daemon restarts or its job history is trimmed.\njob.cancel stops a job; session.info reports the session.".into(),
             side_effects: "".into(),
             cost_hint: "Cheap; answered while jobs run.".into(),
             params_schema: json!({
@@ -222,7 +222,7 @@ pub fn specs() -> Vec<CommandSpec> {
             name: "job.cancel".into(),
             category: "job".into(),
             summary: "Requests cancellation of a queued or running background job. Use job.wait to get a job's result, job.list to find job ids.".into(),
-            description: "Queued jobs are marked cancelled immediately; running jobs stop at their next checkpoint (in-flight frame, finish callback, or Blender's render cancel).\nCooperative: renders, sequences and frame/step loops have checkpoints; a running python.run_file, object.* or other checkpointless command runs to completion and reports succeeded.\nTerminal jobs are left untouched.\nScene edits already applied by the job are not rolled back. For a hung daemon, use session.shutdown.".into(),
+            description: "Queued jobs are marked cancelled immediately; running jobs stop at their next checkpoint (in-flight frame, finish callback, or Blender's render cancel).\nCooperative: renders, sequences and frame/step loops have checkpoints; a running command without checkpoints runs to completion and reports succeeded.\nTerminal jobs are left untouched.\nScene edits already applied by the job are not rolled back. For a hung daemon, use session.shutdown.".into(),
             side_effects: "Changes job state; a running job may write partial output files before stopping. Does not kill worker daemons.".into(),
             cost_hint: "Cheap.".into(),
             params_schema: json!({

@@ -3,7 +3,7 @@
 //! All daemons and pool workers are spawned with the same XDG_CACHE_HOME, so
 //! Blender's vk-spirv-cache, vk-pipeline-cache and Cycles caches are shared.
 //! This is what turns a cold 44.5 s first 1080p frame into a 1.55 s warm-cache
-//! frame; a prewarmed worker pays 0 s because it compiled during prewarm.
+//! frame; a warm daemon pays 0 s because it compiled on its first render.
 
 use crate::error::{Result, SupervisorError};
 use crate::paths::ensure_private_dir;

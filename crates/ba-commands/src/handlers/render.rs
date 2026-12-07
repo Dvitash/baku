@@ -12,8 +12,7 @@
 //!   uncompressed `TARGA_RAW` still/sequence (the shim can write any Blender image format via
 //!   RNA when `png_compression < 0`) and decoding it in pure Rust. The final PNG is written by
 //!   the small pure-Rust encoder below, so no Python and no extra crates are involved.
-//! - `render.sequence` renders chunk-by-chunk with `ba_render_anim`; `workers > 1` is accepted
-//!   but executed serially in-process (parallel workers belong to the supervisor pool).
+//! - `render.sequence` renders chunk-by-chunk with `ba_render_anim` in this session.
 //!
 // Possible future C entry points (not needed today; the current paths are pure Rust):
 // - `ba_render_result_pixels(filepath, out_rgba, out_width, out_height, out_bytes)` would
@@ -80,7 +79,6 @@ const ALLOWED_FORMATS: &[&str] = &[
     "HDR",
     "AVIF",
 ];
-const ALLOWED_COLOR_MODES: &[&str] = &["BW", "RGB", "RGBA"];
 const PREVIEW_MODES: &[&str] = &["workbench", "eevee_fast", "eevee_full"];
 /// Render-call simplify_subdiv that turns Simplify off for the call (eevee_full); -1 keeps the
 /// scene's own Simplify settings and >= 0 turns it on at that subdivision level.
@@ -115,7 +113,7 @@ fn render_err(e: ShimError) -> CommandError {
     if no_camera {
         err = err.with_hint(
             "The scene has no active camera. Open a .blend with a scene camera or configure \
-             one first (camera.configure), then render again.",
+             one first (camera.fit), then render again.",
         );
     }
     err
@@ -139,7 +137,7 @@ fn with_gpu_free_retry(err: CommandError, cmd: &str) -> CommandError {
     } else {
         "This command has no GPU-free override; render.frame {\"frame\": <n>, \"engine\": \"CYCLES\"} \
          renders a still on the CPU in this session and leaves the scene's engine as it is \
-         (render.configure would change it persistently)."
+         "
     };
     err.with_hint(format!("{retry} Or: {GPU_OPT_IN_HINT}"))
 }
@@ -218,6 +216,7 @@ fn get_i32(params: &Value, key: &str) -> Result<Option<i32>, CommandError> {
     }
 }
 
+#[allow(dead_code)]
 fn get_f64(params: &Value, key: &str) -> Result<Option<f64>, CommandError> {
     match params.get(key) {
         None | Some(Value::Null) => Ok(None),
@@ -275,6 +274,7 @@ fn check_range(name: &str, value: i32, min: i32, max: i32) -> Result<i32, Comman
     Ok(value)
 }
 
+#[allow(dead_code)]
 fn check_frange(name: &str, value: f64, min: f64, max: f64) -> Result<f64, CommandError> {
     if !value.is_finite() || value < min || value > max {
         return Err(invalid(
@@ -308,8 +308,8 @@ thread_local! {
     static FRAME_MARKS: RefCell<Vec<Instant>> = const { RefCell::new(Vec::new()) };
 }
 
-/// Cycles device last activated by render.configure (a preference, not saved in the .blend;
-/// pool workers get it after they open the session's state).
+/// Cycles device last activated by config.set or render.frame (a preference, not saved in the .blend;
+/// later calls inherit it).
 static LAST_CYCLES_DEVICE: Mutex<Option<(String, Option<String>)>> = Mutex::new(None);
 
 pub(crate) fn last_cycles_device() -> Option<String> {
@@ -440,7 +440,7 @@ pub(crate) fn cycles_uses_gpu(eng: &BlenderEngine) -> bool {
 }
 
 /// Before a Cycles render in a GPU process: when no compute device has been chosen yet (no
-/// device set by render.configure / config.set, and the Cycles preference still NONE), apply
+/// device set by config.set, and the Cycles preference still NONE), apply
 /// the configured default (config cycles_device, AUTO by default). The device is a
 /// preference, not saved in the .blend, so a file that opens already on Cycles would
 /// otherwise render on the CPU. GPU-free processes are pinned to the CPU by
@@ -666,46 +666,6 @@ fn current_frame(eng: &BlenderEngine) -> i32 {
 
 fn film_transparent(eng: &BlenderEngine) -> bool {
     rna_bool(eng, "scene.render.film_transparent").unwrap_or(false)
-}
-
-/// Snapshot of the render-related scene state, returned by `render.configure`.
-fn scene_config(eng: &BlenderEngine) -> Value {
-    let engine = rna_str(eng, "scene.render.engine").unwrap_or_else(|| "BLENDER_EEVEE".into());
-    let eevee_samples = rna_i32(eng, "scene.eevee.taa_render_samples");
-    let cycles_samples = rna_i32(eng, "scene.cycles.samples");
-    let samples = if engine == "CYCLES" {
-        cycles_samples.or(eevee_samples)
-    } else {
-        eevee_samples.or(cycles_samples)
-    };
-    json!({
-        "engine": engine,
-        "resolution": [
-            rna_i32(eng, "scene.render.resolution_x").unwrap_or(1920),
-            rna_i32(eng, "scene.render.resolution_y").unwrap_or(1080),
-            rna_i32(eng, "scene.render.resolution_percentage").unwrap_or(100),
-        ],
-        "samples": samples.unwrap_or(0),
-        "eevee_samples": eevee_samples,
-        "cycles_samples": cycles_samples,
-        "fps": rna_i32(eng, "scene.render.fps").unwrap_or(24),
-        "fps_base": rna_f64(eng, "scene.render.fps_base").unwrap_or(1.0),
-        "frame_start": rna_i32(eng, "scene.frame_start").unwrap_or(1),
-        "frame_end": rna_i32(eng, "scene.frame_end").unwrap_or(250),
-        "frame_step": rna_i32(eng, "scene.frame_step").unwrap_or(1),
-        "file_format": rna_str(eng, "scene.render.image_settings.file_format").unwrap_or_else(|| "PNG".into()),
-        "color_mode": rna_str(eng, "scene.render.image_settings.color_mode").unwrap_or_else(|| "RGBA".into()),
-        "file_extension": rna_bool(eng, "scene.render.use_file_extension").unwrap_or(true),
-        "film_transparent": rna_bool(eng, "scene.render.film_transparent").unwrap_or(false),
-        "view_transform": rna_str(eng, "scene.view_settings.view_transform").unwrap_or_else(|| "AgX".into()),
-        "look": rna_str(eng, "scene.view_settings.look").unwrap_or_else(|| "None".into()),
-        "exposure": rna_f64(eng, "scene.view_settings.exposure").unwrap_or(0.0),
-        "gamma": rna_f64(eng, "scene.view_settings.gamma").unwrap_or(1.0),
-        "use_shadows": rna_bool(eng, "scene.eevee.use_shadows").unwrap_or(false),
-        "use_raytracing": rna_bool(eng, "scene.eevee.use_raytracing").unwrap_or(false),
-        "use_simplify": rna_bool(eng, "scene.render.use_simplify").unwrap_or(false),
-        "simplify_subdiv": rna_i32(eng, "scene.render.simplify_subdivision_render").unwrap_or(0),
-    })
 }
 
 /// Restores the scene image format / color mode / extension behaviour after a raw render.
@@ -1897,166 +1857,6 @@ fn render_thumb_png(
 }
 
 // --------------------------------------------------------------------------- //
-// render.configure
-// --------------------------------------------------------------------------- //
-
-/// Configure engine, Cycles device, resolution, samples, color management and output format.
-///
-/// Public so tests and direct callers can invoke it without the spec registry (render specs
-/// are owned by RS-05); the registry registers the same function pointer.
-pub fn handle_configure(
-    ctx: &mut CommandContext<'_>,
-    params: &Value,
-) -> Result<Value, CommandError> {
-    let eng = ctx.engine;
-    let mut warnings: Vec<String> = Vec::new();
-    let mut shader_recompile_risk = false;
-
-    let requested_engine = get_str(params, "engine")?;
-    if let Some(engine) = requested_engine {
-        if !ALLOWED_ENGINES.contains(&engine) {
-            return Err(invalid(
-                format!("Unknown render engine '{}'", engine),
-                format!(
-                    "Use one of: {}. EEVEE is fastest for look-dev; CYCLES for final path tracing.",
-                    ALLOWED_ENGINES.join(", ")
-                ),
-            ));
-        }
-        eng.rna_set_str("scene.render.engine", engine)
-            .map_err(|e| {
-                err_hint(
-                    e,
-                    "Could not activate the requested engine in this Blender build.",
-                )
-            })?;
-    }
-
-    // The session resolved its Cycles compute device at start (config.cycles_device); which
-    // device a render uses is scene.cycles.device, Blender's own property, and render.frame's
-    // per-call device overrides it for one render.
-    if let Some(width) = get_i32(params, "width")? {
-        check_range("width", width, RES_MIN, RES_MAX)?;
-        eng.rna_set_i32("scene.render.resolution_x", width)
-            .map_err(|e| err_hint(e, "Resolution width must be between 4 and 65536 pixels."))?;
-    }
-    if let Some(height) = get_i32(params, "height")? {
-        check_range("height", height, RES_MIN, RES_MAX)?;
-        eng.rna_set_i32("scene.render.resolution_y", height)
-            .map_err(|e| err_hint(e, "Resolution height must be between 4 and 65536 pixels."))?;
-    }
-    if let Some(percentage) = get_i32(params, "percentage")? {
-        check_range("percentage", percentage, 1, PERCENTAGE_MAX)?;
-        eng.rna_set_i32("scene.render.resolution_percentage", percentage)
-            .map_err(|e| err_hint(e, "Resolution percentage must be between 1 and 32767."))?;
-    }
-    if let Some(samples) = get_i32(params, "samples")? {
-        check_range("samples", samples, 1, SAMPLES_MAX)?;
-        if let Err(e) = eng.rna_set_i32("scene.eevee.taa_render_samples", samples) {
-            warnings.push(format!("Could not set EEVEE samples: {}", e));
-        }
-        if let Err(e) = eng.rna_set_i32("scene.cycles.samples", samples) {
-            warnings.push(format!("Could not set Cycles samples: {}", e));
-        }
-    }
-    if let Some(fps) = get_i32(params, "fps")? {
-        check_range("fps", fps, 1, FPS_MAX)?;
-        eng.rna_set_i32("scene.render.fps", fps)
-            .map_err(|e| err_hint(e, "FPS must be between 1 and 240."))?;
-        eng.rna_set_f64("scene.render.fps_base", 1.0)
-            .map_err(|e| err_hint(e, "Could not reset the fps base."))?;
-    }
-    if let Some(v) = get_i32(params, "frame_start")? {
-        check_range("frame_start", v, -MAX_FRAME, MAX_FRAME)?;
-        eng.rna_set_i32("scene.frame_start", v)
-            .map_err(|e| err_hint(e, "Frame numbers must be between -1048574 and 1048574."))?;
-    }
-    if let Some(v) = get_i32(params, "frame_end")? {
-        check_range("frame_end", v, -MAX_FRAME, MAX_FRAME)?;
-        eng.rna_set_i32("scene.frame_end", v)
-            .map_err(|e| err_hint(e, "Frame numbers must be between -1048574 and 1048574."))?;
-    }
-    if let Some(v) = get_i32(params, "frame_step")? {
-        check_range("frame_step", v, 1, MAX_FRAME)?;
-        eng.rna_set_i32("scene.frame_step", v)
-            .map_err(|e| err_hint(e, "Frame step must be between 1 and 1000."))?;
-    }
-    if let Some(format) = get_str(params, "file_format")? {
-        set_format(eng, format)?;
-    }
-    if let Some(mode) = get_str(params, "color_mode")? {
-        if !ALLOWED_COLOR_MODES.contains(&mode) {
-            return Err(invalid(
-                format!("Unknown color mode '{}'", mode),
-                "Use BW, RGB or RGBA.",
-            ));
-        }
-        set_color_mode(eng, mode)?;
-    }
-    if let Some(v) = get_bool(params, "film_transparent")? {
-        eng.rna_set_bool("scene.render.film_transparent", v)
-            .map_err(|e| err_hint(e, "Could not change film_transparent."))?;
-    }
-    if let Some(v) = get_str(params, "view_transform")? {
-        eng.rna_set_str("scene.view_settings.view_transform", v)
-            .map_err(|e| err_hint(e, "Could not set the view transform."))?;
-    }
-    if let Some(v) = get_str(params, "look")? {
-        eng.rna_set_str("scene.view_settings.look", v)
-            .map_err(|e| err_hint(e, "Unknown look for the active view transform; try 'None'."))?;
-    }
-    if let Some(v) = get_f64(params, "exposure")? {
-        check_frange("exposure", v, -20.0, 20.0)?;
-        eng.rna_set_f64("scene.view_settings.exposure", v)
-            .map_err(|e| err_hint(e, "Exposure must be between -20 and 20."))?;
-    }
-    if let Some(v) = get_f64(params, "gamma")? {
-        check_frange("gamma", v, 0.01, 10.0)?;
-        eng.rna_set_f64("scene.view_settings.gamma", v)
-            .map_err(|e| err_hint(e, "Gamma must be between 0.01 and 10."))?;
-    }
-    if let Some(v) = get_bool(params, "use_shadows")? {
-        let previous = rna_bool(eng, "scene.eevee.use_shadows");
-        if previous != Some(v) {
-            eng.rna_set_bool("scene.eevee.use_shadows", v)
-                .map_err(|e| err_hint(e, "Could not change EEVEE shadows."))?;
-            shader_recompile_risk = true;
-        }
-    }
-    if let Some(v) = get_bool(params, "use_raytracing")? {
-        let previous = rna_bool(eng, "scene.eevee.use_raytracing");
-        if previous != Some(v) {
-            eng.rna_set_bool("scene.eevee.use_raytracing", v)
-                .map_err(|e| err_hint(e, "Could not change EEVEE ray tracing."))?;
-            shader_recompile_risk = true;
-        }
-    }
-    if let Some(v) = get_i32(params, "simplify_subdiv")? {
-        check_range("simplify_subdiv", v, -1, 12)?;
-        let enabled = v >= 0;
-        eng.rna_set_bool("scene.render.use_simplify", enabled)
-            .map_err(|e| err_hint(e, "Could not change render simplification."))?;
-        if enabled {
-            eng.rna_set_i32("scene.render.simplify_subdivision_render", v)
-                .map_err(|e| err_hint(e, "simplify_subdiv must be between 0 and 12."))?;
-        }
-    }
-
-    if shader_recompile_risk {
-        warnings.push(
-            "Changing use_shadows/use_raytracing on a warm EEVEE scene can force a ~3.3 s \
-             shader recompile. Preview modes intentionally never touch these switches."
-                .to_string(),
-        );
-    }
-
-    let mut out = scene_config(eng);
-    out["warnings"] = json!(warnings);
-    out["shader_recompile_risk"] = json!(shader_recompile_risk);
-    Ok(out)
-}
-
-// --------------------------------------------------------------------------- //
 // render.frame
 // --------------------------------------------------------------------------- //
 
@@ -2887,7 +2687,7 @@ fn sheet_source(
     if end >= start && !crate::shots::scene_shots(eng, start, end).0.is_empty() {
         return Ok((Some(with("shots", json!(true))), "shots", Vec::new()));
     }
-    let mut cameras: Vec<String> = super::modifier::shim::scene_view(eng)?
+    let mut cameras: Vec<String> = super::scene::scene_view(eng)?
         .of_type("CAMERA")
         .into_iter()
         .map(|o| o.name.clone())
@@ -3375,7 +3175,7 @@ fn contact_sheet_from_images(
                 if picked.is_empty() {
                     return Err(invalid(
                         "No image falls in any shot",
-                        "Check the shots with marker.shots and the frame numbers of the images.",
+                        "Check the shots (scene.inspect) and the frame numbers of the images.",
                     ));
                 }
                 (picked, Some(labels), Some(meta))
@@ -3593,7 +3393,7 @@ fn plan_shot_tiles(
         if params.get(key).is_some_and(|v| !v.is_null()) {
             return Err(invalid(
                 format!("'{key}' cannot be combined with shots=true"),
-                "With shots the tiles come from the shot list (see marker.shots); use per_shot for more frames per shot and frame_start/frame_end to limit the range.",
+                "With shots the tiles come from the timeline's camera-bound markers; use per_shot for more frames per shot and frame_start/frame_end to limit the range.",
             ));
         }
     }
@@ -3612,7 +3412,7 @@ fn plan_shot_tiles(
             ErrorCode::InvalidState,
             format!("No shots in frames {start}..{end}: no timeline marker has a renderable camera bound"),
         )
-        .with_hint("Bind cameras to markers with marker.add {\"name\", \"frame\", \"camera\"} or marker.bind_camera; marker.shots explains why markers are skipped.")
+        .with_hint("Markers exist only in the scene: bind a camera to a timeline marker from script.run (D and C); scene.inspect lists the objects and cameras.")
         .with_details(json!({"skipped_markers": skipped.len()})));
     }
     let mut tiles = Vec::new();
@@ -4190,12 +3990,7 @@ pub fn handle_sequence(
         1,
         10000,
     )? as usize;
-    // Default: the live pool size (pool.scale), 1 without a pool.
-    let workers = match get_i32(params, "workers")? {
-        Some(w) => check_range("workers", w, 1, 64)? as usize,
-        None => super::pool::pool_size().clamp(1, 16),
-    };
-    let mut warnings = Vec::new();
+    let warnings: Vec<String> = Vec::new();
 
     let width = get_i32(params, "width")?.unwrap_or(0);
     let height = get_i32(params, "height")?.unwrap_or(0);
@@ -4220,71 +4015,30 @@ pub fn handle_sequence(
     // requested device (the result's device says which).
     let _device = DeviceOverride::apply(ctx, params, engine.as_deref(), "the scene's engine")?;
 
-    let mut pool_warnings = Vec::new();
-    let mut parallel = None;
-    if workers > 1 && frames.len() > 1 {
-        let probe = super::pool::VramProbe {
-            frame: Some(frames[0]),
-            width,
-            height,
-        };
-        let (rendered, structured) = super::pool::render_sequence_parallel(
-            ctx, params, &frames, step, &out_dir, workers, probe,
-        )?;
-        for w in &structured {
-            if let Some(message) = w["message"].as_str() {
-                warnings.push(message.to_string());
-            }
-        }
-        if rendered.is_none() {
-            warnings.push(format!(
-                "{workers} workers requested but fewer than two pool workers are available; rendered in this session."
-            ));
-        }
-        pool_warnings = structured;
-        parallel = rendered;
-    }
-
     let mut chunks = Vec::new();
     let mut chunk_intervals: Vec<Vec<f64>> = Vec::new();
     let mut total_frames = 0i32;
-    if let Some(par) = &parallel {
-        chunks = par.chunks.clone();
-        total_frames = par.frames_rendered;
-        warnings.extend(par.warnings.iter().cloned());
-    } else {
-        render_chunks(
-            eng,
-            &engine,
-            &frames,
-            chunk_size,
-            step,
-            [width, height, percentage, samples, simplify],
-            &out_dir,
-            &mut chunks,
-            &mut chunk_intervals,
-            &mut total_frames,
-        )?;
-    }
+    render_chunks(
+        eng,
+        &engine,
+        &frames,
+        chunk_size,
+        step,
+        [width, height, percentage, samples, simplify],
+        &out_dir,
+        &mut chunks,
+        &mut chunk_intervals,
+        &mut total_frames,
+    )?;
     // Every frame is rendered: the image statistics and the MP4 encode need no GPU.
     super::gpu::release_slot();
     let engine_name = engine
         .clone()
         .unwrap_or_else(|| rna_str(eng, "scene.render.engine").unwrap_or_default());
-    let (timing, first_render_in_session) = match &parallel {
-        Some(par) => (
-            par.first_frame_ms.map(|first| FrameTiming {
-                first_frame_ms: first,
-                steady_frame_ms: par.steady_frame_ms,
-                warmup_ms: par.steady_frame_ms.map(|s| (first - s).max(0.0)),
-            }),
-            par.first_render_in_session,
-        ),
-        None => (
-            frame_timing(&chunk_intervals),
-            note_engine_render(&engine_name),
-        ),
-    };
+    let (timing, first_render_in_session) = (
+        frame_timing(&chunk_intervals),
+        note_engine_render(&engine_name),
+    );
     note_gpu_backend(eng);
     let (first_frame_ms, steady_frame_ms, warmup_ms) = timing_fields(timing);
     // The settings the frames rendered with: overrides, else the scene's own.
@@ -4374,12 +4128,10 @@ pub fn handle_sequence(
         "frames": frame_rows,
         "chunks": chunks,
         "chunk_size": chunk_size,
-        "workers": parallel.as_ref().map_or(1, |p| p.workers),
         "engine": engine_name,
         "samples": effective_samples,
         "resolution": resolution,
         "device": device,
-        "pool_warnings": pool_warnings,
         "first_frame_ms": first_frame_ms,
         "steady_frame_ms": steady_frame_ms,
         "warmup_ms": warmup_ms,
@@ -4394,23 +4146,7 @@ pub fn handle_sequence(
 // Registration
 // --------------------------------------------------------------------------- //
 
-/// A render.sequence that ran out of GPU memory reports how many workers it asked for and
-/// how many the pool had.
-fn with_workers_on_out_of_memory(mut error: CommandError, params: &Value) -> CommandError {
-    if let Some(details) = error.details.as_mut().and_then(Value::as_object_mut)
-        && details.get("gpu_out_of_memory") == Some(&json!(true))
-    {
-        details.insert(
-            "workers_requested".into(),
-            params.get("workers").cloned().unwrap_or(Value::Null),
-        );
-        details.insert("pool_size".into(), json!(super::pool::pool_size()));
-    }
-    error
-}
-
 pub fn register(reg: &mut HandlerRegistry) {
-    reg.register("render.configure", handle_configure);
     reg.register("render.frame", |ctx, p| {
         run_captured(|| handle_frame(ctx, p)).map_err(|e| with_gpu_free_retry(e, "render.frame"))
     });
@@ -4420,7 +4156,6 @@ pub fn register(reg: &mut HandlerRegistry) {
     });
     reg.register("render.sequence", |ctx, p| {
         run_captured(|| handle_sequence(ctx, p))
-            .map_err(|e| with_workers_on_out_of_memory(e, p))
             .map_err(|e| with_gpu_free_retry(e, "render.sequence"))
     });
 }

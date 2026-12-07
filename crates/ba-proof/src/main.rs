@@ -8,13 +8,56 @@
 //! - a 16-frame EEVEE animation range via ONE RE_RenderAnim call
 //! - one Cycles frame per GPU backend that activates on this machine (OptiX, CUDA, HIP, Metal,
 //!   oneAPI), reporting the others as unavailable
-//! - an embedded Python capability check (ba_python_exec)
+//! - a custom-property capability check through the in-process ABI
 
 use blender_sys::BlenderEngine;
+use serde_json::{Value, json};
 use std::env;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Instant;
+
+fn quoted(name: &str) -> String {
+    serde_json::to_string(name).unwrap_or_else(|_| "\"\"".to_string())
+}
+
+fn add_object(eng: &BlenderEngine, type_name: &str, name: &str) -> Result<(), String> {
+    let raw = eng
+        .op_call_json(
+            "OBJECT_OT_add",
+            &json!({"type": type_name}).to_string(),
+            None,
+        )
+        .map_err(|e| e.to_string())?;
+    let value: Value = serde_json::from_str(&raw).map_err(|e| e.to_string())?;
+    let created = value
+        .get("active_object")
+        .and_then(Value::as_str)
+        .ok_or_else(|| format!("object add {type_name} named no active object"))?;
+    if created != name {
+        eng.rna_set_str(&format!("objects[{}].name", quoted(created)), name)
+            .map_err(|e| e.to_string())?;
+    }
+    Ok(())
+}
+
+fn set_prop(eng: &BlenderEngine, object: &str, prop: &str, value: f64) -> Result<(), String> {
+    eng.custom_props_op_json("apply", object, &json!({prop: value}).to_string())
+        .map(|_| ())
+        .map_err(|e| e.to_string())
+}
+
+fn get_prop(eng: &BlenderEngine, object: &str, prop: &str) -> Result<f64, String> {
+    let raw = eng
+        .custom_props_op_json("inspect", object, "{}")
+        .map_err(|e| e.to_string())?;
+    let value: Value = serde_json::from_str(&raw).map_err(|e| e.to_string())?;
+    Ok(value
+        .get(prop)
+        .and_then(|p| p.get("value"))
+        .and_then(Value::as_f64)
+        .unwrap_or(0.0))
+}
 
 unsafe extern "C" fn on_progress(
     _frame: i32,
@@ -80,26 +123,24 @@ fn main() {
     let open_ms = t_open.elapsed().as_secs_f64() * 1000.0;
 
     // 3. Measure custom property set latency on a control empty (median of 100)
-    eng.object_create("EMPTY", CONTROL)
-        .expect("create control empty");
-    eng.custom_prop_set_f64(CONTROL, PROP, 0.0)
-        .expect("create control property");
-    let prop_before = eng.custom_prop_get_f64(CONTROL, PROP).expect("get prop");
+    add_object(&eng, "EMPTY", CONTROL).expect("create control empty");
+    set_prop(&eng, CONTROL, PROP, 0.0).expect("create control property");
+    let prop_before = get_prop(&eng, CONTROL, PROP).expect("get prop");
     let mut set_us = Vec::with_capacity(100);
     for i in 0..100 {
         let v = (i as f64) / 100.0;
         let t0 = Instant::now();
-        eng.custom_prop_set_f64(CONTROL, PROP, v).expect("set prop");
+        set_prop(&eng, CONTROL, PROP, v).expect("set prop");
         set_us.push(t0.elapsed().as_secs_f64() * 1_000_000.0);
     }
     set_us.sort_by(|a, b| a.partial_cmp(b).unwrap());
     let prop_set_median_us = set_us[50];
 
-    eng.custom_prop_set_f64(CONTROL, PROP, 0.92).unwrap();
+    set_prop(&eng, CONTROL, PROP, 0.92).unwrap();
     let t_dg = Instant::now();
     eng.depsgraph_update().unwrap();
     let dg_update_ms = t_dg.elapsed().as_secs_f64() * 1000.0;
-    let prop_after = eng.custom_prop_get_f64(CONTROL, PROP).unwrap();
+    let prop_after = get_prop(&eng, CONTROL, PROP).unwrap();
 
     // 4. Compact scene inspect latency
     let t_insp = Instant::now();
@@ -254,8 +295,10 @@ fn main() {
         cycles.insert(backend.to_lowercase(), entry);
     }
 
-    // 10. Prove embedded Python agent capability (ba_python_exec)
-    let py_res = eng.python_exec("import bpy; print('hello from embedded python'); result = {'objects': len(bpy.data.objects)}").unwrap();
+    // 10. Prove custom-property inspection on the control empty
+    let custom_props = eng
+        .custom_props_op_json("inspect", CONTROL, "{}")
+        .unwrap_or_else(|_| "{}".to_string());
 
     let report = serde_json::json!({
         "blender_version": eng.version(),
@@ -289,7 +332,7 @@ fn main() {
             "per_frame_ms": ((anim16_1080.total_ms / anim16_1080.frames_rendered as f64) * 100.0).round() / 100.0,
         },
         "cycles": cycles,
-        "python_exec": serde_json::from_str::<serde_json::Value>(&py_res).unwrap_or(serde_json::Value::String(py_res)),
+        "custom_props": serde_json::from_str::<serde_json::Value>(&custom_props).unwrap_or(serde_json::Value::Null),
     });
 
     println!("PROOF_JSON_START");

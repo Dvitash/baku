@@ -35,12 +35,10 @@ Scripts
     paths are readable).
   lookup: ba.describe(name), ba.search(words).
   atomic: a failed run rolls the scene back; atomic: false keeps the changes.
-  steps: await ba.step('name', fn, inputs?) checkpoints the scene after fn; a later run
-    skips unchanged steps and resumes at the first edited or failed one. Make scene
-    changes inside steps, and take D and C handles inside them.
   result: a digest. summary, your return value (8 KiB unless full_result: true), changed
-    objects and materials, problems (top issues with their fix), files (image and video
-    paths; images are never attached), first_error; detail: true adds per-call logs.
+    objects, materials and other datablocks, problems (top issues with their fix), files
+    (image and video paths; images are never attached), first_error; detail: true adds
+    per-call logs.
     Return counts, names and paths, not whole results.
 
 Results
@@ -50,11 +48,11 @@ Results
 
 The loop (stills, product shots, turntables, animation alike)
   open    session.open {path}, or session.reset {width, height, fps}
-  build   script.run with D and C, in ba.step blocks
+  build   script.run with D and C
   check   the run's problems; scene.validate (issues carry a fix); scene.object_inspect
           (one object, or many objects at many frames); camera.project (framing, cropping,
-          occlusion; without objects: everything in frame); scene.overlaps; object.drop to
-          rest objects on surfaces; camera.fit to frame them
+          occlusion; without objects: everything in frame); scene.overlaps; camera.fit to
+          frame them
   look    render.contact_sheet: one labelled image of whatever the scene has (its shots,
           cameras, sampled frames or a still; or the frames you name, or existing images),
           with per-tile luma in cells. render.frame with preset workbench, eevee_fast or
@@ -114,7 +112,7 @@ Errors
     apply it instead of re-reading docs.
   retry: unchanged only when retryable.
   coercion: an unambiguous string ("true", "320") is read as the schema's type.
-  in scripts: at most three lines. file:line:col (and step), message, hint.
+  in scripts: at most three lines. file:line:col, message, hint.
   exit codes: {exit_codes}.
   every code: ba describe --errors.
 
@@ -126,7 +124,7 @@ Long work, sessions, GPU
   gpu: a session uses the GPU when the machine has one (config gpu auto;
     BLENDER_AGENT_GPU=1/0 forces it). A GPU-free session renders Cycles on the CPU and
     refuses EEVEE and Workbench; session.info says why.
-  device: Cycles runs where the scene's cycles.device says (CPU or GPU, set with rna.set);
+  device: Cycles runs where the scene's cycles.device says (CPU or GPU, set from a script);
     GPU means gpu.cycles_device, the compute device the session resolved. render.frame
     device CPU|GPU overrides it for one render.
   slots: renders that use the card wait for a GPU slot themselves; a Cycles render on the

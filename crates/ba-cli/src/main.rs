@@ -4,7 +4,7 @@
 //!   * typed flag coercion from the ba-spec registry
 //!   * commands / describe / search from the local registry
 //!   * daemon start/stop/status/restart/list (named sessions)
-//!   * job / pool / config passthrough aliases
+//!   * job / config passthrough aliases
 //!   * mcp stdio handoff
 
 mod client;
@@ -177,7 +177,7 @@ fn run_command(globals: &Globals, command: &str, tokens: &[String]) -> i32 {
         Err(client::CallError::NoReply(error)) if spec.mutating => {
             let error = error
                 .with_hint(
-                    "The daemon dropped the connection after receiving this mutating command, so it may or may not have run; it was not retried. The next ba command restarts the session and restores the last snapshot: check the scene (scene.inspect, snapshot.list) before repeating it.",
+                    "The daemon dropped the connection after receiving this mutating command, so it may or may not have run; it was not retried. The next ba command restarts the session and restores the last snapshot: check the scene (scene.inspect, session.info) before repeating it.",
                 )
                 .with_details(serde_json::json!({
                     "session": resolved.session_id,

@@ -265,7 +265,7 @@ pub fn extract_job_options(params: &Value) -> (JobOptions, Value) {
 }
 
 /// Validate control-plane params against the command's spec when one is
-/// registered (the daemon answers `config.*`/`pool.*` without going through
+/// registered (the daemon answers `config.*` without going through
 /// `HandlerRegistry::dispatch`, so it calls this first).
 pub fn validate_control(
     ctx: &CommandContext<'_>,

@@ -4,7 +4,7 @@
 //! Each connection runs on its own thread; it can only *ask* the main-thread actor
 //! to execute Blender work. Control-plane commands (`CommandPlane::Control` in the
 //! spec: job control, `session.ping`, `session.shutdown`, `config.get`,
-//! `pool.status`) are answered here from shared state, so they stay responsive
+//! `config.get`) are answered here from shared state, so they stay responsive
 //! while a long render occupies the actor or jobs are queued. They are liveness and
 //! monitoring calls, not work: they leave the idle clock alone (`Shared::touch` runs
 //! when a command or job has finished), so polling them cannot keep an unused
@@ -53,6 +53,8 @@ pub(crate) struct Shared {
     pub stop_requested: AtomicBool,
     pub started: Instant,
     pub blender_version: String,
+    /// Whether this daemon was started with the GPU backend.
+    pub gpu: bool,
     /// The actor's config, published for control-plane reads. `None` until the
     /// actor has loaded it; those reads then go through the actor.
     pub config: Mutex<Option<BaConfig>>,
@@ -63,6 +65,7 @@ impl Shared {
         session_id: String,
         queue: Arc<crate::jobs::JobQueue>,
         blender_version: String,
+        gpu: bool,
     ) -> Self {
         // The idle window of a daemon that is never used starts at its start.
         handlers::session::mark_work();
@@ -77,6 +80,7 @@ impl Shared {
             stop_requested: AtomicBool::new(false),
             started: Instant::now(),
             blender_version,
+            gpu,
             config: Mutex::new(None),
         }
     }
@@ -416,7 +420,7 @@ fn control_plane(
         return None;
     }
     let config = match req.cmd.as_str() {
-        "config.get" | "pool.status" => Some(shared.config_snapshot()?),
+        "config.get" => Some(shared.config_snapshot()?),
         _ => None,
     };
     if let Err(error) = validate_job_params(&req.cmd, &params) {
@@ -429,7 +433,7 @@ fn control_plane(
             "blender_version": shared.blender_version,
             "uptime_s": (shared.started.elapsed().as_secs_f64() * 1000.0).round() / 1000.0,
             "idle_seconds": handlers::session::idle_seconds(),
-            "gpu": handlers::gpu::state(handlers::pool::gpu_enabled(), false),
+            "gpu": handlers::gpu::state(shared.gpu, false),
         })),
         ("session.shutdown", _) => {
             // Queued jobs are cancelled when the actor exits; the running one is
@@ -441,9 +445,6 @@ fn control_plane(
             Ok(json!({"bye": true, "session_id": shared.session_id, "pid": std::process::id()}))
         }
         ("config.get", Some(config)) => Ok(handlers::config::get_result(&config)),
-        ("pool.status", Some(config)) => {
-            Ok(handlers::pool::status_result(&config, &shared.session_id))
-        }
         _ => return None,
     };
     Some(respond(req.id.clone(), result, started))
@@ -463,7 +464,6 @@ fn submit_job(
     }
     let cmd = req.cmd.clone();
     let kind = match cmd.as_str() {
-        "pool.prewarm" => JobKind::Prewarm,
         "daemon.selftest" => {
             let steps = params
                 .get("steps")
@@ -480,7 +480,6 @@ fn submit_job(
         _ => JobKind::Command,
     };
     let total_frames = match &kind {
-        JobKind::Prewarm => params.get("frames").and_then(|v| v.as_i64()).unwrap_or(2) as i32,
         JobKind::SelfTest { steps, .. } => *steps,
         JobKind::Command => 0,
     };
@@ -516,7 +515,7 @@ fn submit_job(
             "cmd": record.cmd,
             "state": record.state.as_str(),
             "session": shared.session_id,
-            "hint": format!("Call job.wait {{\"job_id\": \"{}\"}} when you need the result (stream_progress: true adds per-frame ProgressEvent frames); job.status only for a one-off peek. Jobs run on this session's actor: its later scene commands wait until the job is done (job.*, session.ping, config.get and pool.status still answer), so do other scene work in another session meanwhile; job calls for this job go to this session.", record.id),
+            "hint": format!("Call job.wait {{\"job_id\": \"{}\"}} when you need the result (stream_progress: true adds per-frame ProgressEvent frames); job.status only for a one-off peek. Jobs run on this session's actor: its later scene commands wait until the job is done (job.*, session.ping and config.get still answer), so do other scene work in another session meanwhile; job calls for this job go to this session.", record.id),
             // CLI-only form (ba-mcp drops it and names its own session switch).
             "cli": format!("ba --session <other> <command> works in another session meanwhile; ba --session {} job.wait --job_id {} waits for this job.", shared.session_id, record.id),
         }),

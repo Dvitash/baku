@@ -103,8 +103,8 @@ pub fn measure_toy(
     for i in 0..prop_runs {
         let value = (i % 100) as f64 / 100.0;
         let t = Instant::now();
-        if let Err(e) = eng.custom_prop_set_f64("Controls_Toy", "amount", value) {
-            report.add(Metric::skipped("toy", "custom_prop_set", e.to_string()));
+        if let Err(e) = scene::set_custom_prop(eng, "Controls_Toy", "amount", value) {
+            report.add(Metric::skipped("toy", "custom_prop_set", e));
             return;
         }
         prop_us.push(t.elapsed().as_secs_f64() * 1_000_000.0);
@@ -133,27 +133,6 @@ pub fn measure_toy(
         Err(e) => report.add(Metric::skipped("toy", "scene_inspect", e)),
     }
 
-    let mut digest_bytes = 0usize;
-    match median_ms(repeat, || {
-        eng.scene_state_digest_json().map(|s| {
-            digest_bytes = s.len();
-        })
-    }) {
-        Ok(ms) => report.add(
-            Metric::ms("toy", "state_digest", round3(ms))
-                .with_note("C++ state digest consumed by pure-Rust snapshot.diff"),
-        ),
-        Err(e) => report.add(Metric::skipped("toy", "state_digest", e)),
-    }
-    if digest_bytes > 0 {
-        report.add(Metric::bytes(
-            "toy",
-            "state_digest_bytes",
-            digest_bytes as f64,
-        ));
-    }
-
-    measure_diff_input(eng, "toy", "Controls_Toy", "amount", 2.0, repeat, report);
     measure_snapshots(eng, out_dir, "toy", report);
 
     if gpu {
@@ -230,11 +209,9 @@ pub fn measure_scene(
     );
 
     // The scene gets its own control empty, so any .blend works.
-    let mut prop_error = eng
-        .object_create("EMPTY", BENCH_CONTROL)
-        .and_then(|_| eng.custom_prop_set_f64(BENCH_CONTROL, BENCH_PROP, 0.0))
-        .err()
-        .map(|e| e.to_string());
+    let mut prop_error = scene::add_object(eng, "EMPTY", BENCH_CONTROL)
+        .and_then(|_| scene::set_custom_prop(eng, BENCH_CONTROL, BENCH_PROP, 0.0))
+        .err();
     let mut prop_us = Vec::with_capacity(200);
     for i in 0..200 {
         if prop_error.is_some() {
@@ -242,10 +219,10 @@ pub fn measure_scene(
         }
         let value = (i % 100) as f64 / 100.0;
         let t = Instant::now();
-        match eng.custom_prop_set_f64(BENCH_CONTROL, BENCH_PROP, value) {
+        match scene::set_custom_prop(eng, BENCH_CONTROL, BENCH_PROP, value) {
             Ok(()) => prop_us.push(t.elapsed().as_secs_f64() * 1_000_000.0),
             Err(e) => {
-                prop_error = Some(e.to_string());
+                prop_error = Some(e);
                 break;
             }
         }
@@ -283,28 +260,6 @@ pub fn measure_scene(
         Err(e) => report.add(Metric::skipped("scene", "scene_inspect", e)),
     }
 
-    let mut digest_bytes = 0usize;
-    match median_ms(repeat, || {
-        eng.scene_state_digest_json().map(|s| {
-            digest_bytes = s.len();
-        })
-    }) {
-        Ok(ms) => report.add(
-            Metric::ms("scene", "state_digest", round3(ms))
-                .at_most(2.0)
-                .with_note("snapshot.diff input (drivers, layered fcurves, materials)"),
-        ),
-        Err(e) => report.add(Metric::skipped("scene", "state_digest", e)),
-    }
-    if digest_bytes > 0 {
-        report.add(Metric::bytes(
-            "scene",
-            "state_digest_bytes",
-            digest_bytes as f64,
-        ));
-    }
-
-    measure_diff_input(eng, "scene", BENCH_CONTROL, BENCH_PROP, 2.0, repeat, report);
     measure_snapshots(eng, out_dir, "scene", report);
 
     if !gpu {
@@ -666,135 +621,6 @@ fn ipc_samples(
         samples.push(t.elapsed().as_secs_f64() * 1_000_000.0);
     }
     Ok(samples)
-}
-
-/// Parse two state digests and count differing leaves: the CPU cost model for
-/// snapshot.diff. The canonical diff (drivers, layered fcurves, materials) lives in
-/// ba-commands/src/diff.rs (RS-10); this measures the digest the diff consumes.
-fn measure_diff_input(
-    eng: &BlenderEngine,
-    scene_name: &'static str,
-    control: &str,
-    prop: &str,
-    target_ms: f64,
-    repeat: usize,
-    report: &mut Report,
-) {
-    let before = match eng.scene_state_digest_json() {
-        Ok(s) => s,
-        Err(e) => {
-            report.add(Metric::skipped(
-                scene_name,
-                "snapshot_diff_estimate",
-                format!("digest before change failed: {e}"),
-            ));
-            return;
-        }
-    };
-    let current = match eng.custom_prop_get_f64(control, prop) {
-        Ok(v) => v,
-        Err(e) => {
-            report.add(Metric::skipped(
-                scene_name,
-                "snapshot_diff_estimate",
-                format!("{control}.{prop} unavailable: {e}"),
-            ));
-            return;
-        }
-    };
-    let bumped = if current >= 0.5 { 0.1 } else { 0.9 };
-    if let Err(e) = eng.custom_prop_set_f64(control, prop, bumped) {
-        report.add(Metric::skipped(
-            scene_name,
-            "snapshot_diff_estimate",
-            format!("changing {control}.{prop} failed: {e}"),
-        ));
-        return;
-    }
-    let after = match eng.scene_state_digest_json() {
-        Ok(s) => s,
-        Err(e) => {
-            report.add(Metric::skipped(
-                scene_name,
-                "snapshot_diff_estimate",
-                format!("digest after change failed: {e}"),
-            ));
-            return;
-        }
-    };
-
-    let runs = repeat.max(1);
-    let mut samples = Vec::with_capacity(runs);
-    let mut changed = 0usize;
-    for _ in 0..runs {
-        let t = Instant::now();
-        let a: Value = match serde_json::from_str(&before) {
-            Ok(v) => v,
-            Err(e) => {
-                report.add(Metric::skipped(
-                    scene_name,
-                    "snapshot_diff_estimate",
-                    format!("digest parse failed: {e}"),
-                ));
-                return;
-            }
-        };
-        let b: Value = match serde_json::from_str(&after) {
-            Ok(v) => v,
-            Err(e) => {
-                report.add(Metric::skipped(
-                    scene_name,
-                    "snapshot_diff_estimate",
-                    format!("digest parse failed: {e}"),
-                ));
-                return;
-            }
-        };
-        changed = json_diff_leaves(&a, &b);
-        samples.push(elapsed_ms(t));
-    }
-    // Leave the scene as it was found so later measurements (renders) use the
-    // original control value.
-    let _ = eng.custom_prop_set_f64(control, prop, current);
-    report.add(
-        Metric::ms(
-            scene_name,
-            "snapshot_diff_estimate",
-            round3(median(samples)),
-        )
-        .at_most(target_ms)
-        .with_note(format!(
-            "parse + walk of two state digests; {changed} changed leaves; canonical diff in RS-10"
-        )),
-    );
-}
-
-/// Count differing leaves between two JSON values (objects by key, arrays by
-/// index, scalars by value).
-pub fn json_diff_leaves(a: &Value, b: &Value) -> usize {
-    match (a, b) {
-        (Value::Object(x), Value::Object(y)) => {
-            let mut changed = 0;
-            for (key, left) in x {
-                match y.get(key) {
-                    Some(right) => changed += json_diff_leaves(left, right),
-                    None => changed += 1,
-                }
-            }
-            changed + y.keys().filter(|k| !x.contains_key(*k)).count()
-        }
-        (Value::Array(x), Value::Array(y)) => {
-            let mut changed = 0;
-            for i in 0..x.len().max(y.len()) {
-                match (x.get(i), y.get(i)) {
-                    (Some(left), Some(right)) => changed += json_diff_leaves(left, right),
-                    _ => changed += 1,
-                }
-            }
-            changed
-        }
-        _ => usize::from(a != b),
-    }
 }
 
 fn summarize_device(raw: &str) -> String {

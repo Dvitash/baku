@@ -21,12 +21,10 @@ pub const LONG_RUNNING_COMMANDS: &[&str] = &[
     "render.contact_sheet",
     "render.sequence",
     "bake.physics",
-    "python.run_file",
     "asset.export",
     "session.open",
     "session.save",
-    "pool.prewarm",
-    "ops.call",
+    "script.run",
 ];
 
 /// Whether `cmd` can be submitted as a background job.

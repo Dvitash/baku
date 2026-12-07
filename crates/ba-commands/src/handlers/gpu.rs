@@ -3,7 +3,7 @@
 //!
 //! `HandlerRegistry::dispatch` and the daemon's control path wrap every command in
 //! [`run_command`]. Render entry points (the raw render calls in render.rs, the GPU shader
-//! prewarm, ops.call render/bake operators) call [`acquire`]. One slot covers all of one
+//! operators, bake) call [`acquire`]. One slot covers all of one
 //! command's renders - the frames of a sequence or a contact sheet share it instead of
 //! queueing one by one - and the render commands give it back with [`release_slot`] as soon as
 //! their last frame is rendered, so the encode, the image statistics and the files are written
@@ -13,7 +13,7 @@
 //! render.* call with `device`: CPU renders on the CPU and needs no admission).
 //!
 //! A session's worker pool counts as one GPU job: the session holds its slot while its workers
-//! render (render.sequence slices, pool.prewarm, the pool's VRAM probe frame), and workers take
+//! render, and a script's bpy.ops render takes one too.
 //! no slot of their own. How many workers start is limited by the pool's VRAM guard.
 //!
 //! External schedulers: a call made while an outside scheduler already holds GPU admission for
@@ -150,7 +150,7 @@ pub struct Settings {
 
 /// Admission settings for a command in this daemon, or None when its renders take no slot.
 pub fn settings(config: &BaConfig, gpu_engine: bool) -> Option<Settings> {
-    settings_for(config, gpu_engine, super::pool::worker_index().is_some()).map(|mut s| {
+    settings_for(config, gpu_engine, false).map(|mut s| {
         s.external = externally_admitted();
         s
     })

@@ -5,10 +5,6 @@ fn vec3(description: &str) -> Value {
     json!({"type": "array", "items": {"type": "number"}, "minItems": 3, "maxItems": 3, "description": description})
 }
 
-fn nullable_vec3(description: &str) -> Value {
-    json!({"anyOf": [vec3(description), {"type": "null"}], "description": description})
-}
-
 fn names(description: &str) -> Value {
     json!({"type": "array", "items": {"type": "string", "minLength": 1}, "description": description})
 }
@@ -53,7 +49,7 @@ fn edges(description: &str) -> Value {
 }
 
 fn camera_param() -> Value {
-    json!({"type": "string", "minLength": 1, "description": "Camera object name. Defaults to the camera Blender renders the frame with: the timeline marker's bound camera (as marker.shots resolves it), else the scene's active camera."})
+    json!({"type": "string", "minLength": 1, "description": "Camera object name. Defaults to the camera Blender renders the frame with: the timeline marker's bound camera, else the scene's active camera."})
 }
 
 fn exact_param() -> Value {
@@ -131,21 +127,6 @@ fn projection_row() -> Value {
             "occlusion": {"anyOf": [occluded(true), {"type": "null"}], "description": "occlusion: how much of the object other objects hide, and which."}
         },
         "required": ["name", "type", "in_frame", "visible_fraction", "frame_coverage", "bounds", "pixels", "cropped", "distance", "depth", "clipped", "source"]
-    })
-}
-
-fn hit_result() -> Value {
-    json!({
-        "type": "object",
-        "properties": {
-            "hit": {"type": "boolean"},
-            "object": {"type": ["string", "null"], "description": "Object whose surface was hit."},
-            "location": nullable_vec3("World-space hit point."),
-            "normal": nullable_vec3("World-space unit face normal at the hit; geometric, not smoothed."),
-            "face_index": {"type": ["integer", "null"], "description": "Polygon index in the evaluated mesh."},
-            "distance": {"type": ["number", "null"], "description": "Distance from the ray origin to the hit."}
-        },
-        "required": ["hit", "object", "location", "normal", "face_index", "distance"]
     })
 }
 
@@ -338,67 +319,10 @@ pub fn specs() -> Vec<CommandSpec> {
             plane: CommandPlane::Scene,
         },
         CommandSpec {
-            name: "scene.raycast".into(),
-            category: "scene".into(),
-            summary: "Casts a world-space ray against evaluated mesh surfaces and returns the nearest hit. Use object.drop to rest an object on the surface below it.".into(),
-            description: "Hit-tests evaluated meshes (modifiers and viewport settings applied).\nCurves, text and other objects that evaluate to a mesh are included; instances (collection, geometry-node) are never hit.\nhit=false with null fields when nothing is hit.\nUse scene.overlaps for intersections between objects.".into(),
-            side_effects: "".into(),
-            cost_hint: "Cheap; the first query on a changed mesh builds its BVH.".into(),
-            params_schema: json!({
-                "type": "object",
-                "properties": raycast_props,
-                "required": ["origin", "direction"],
-                "additionalProperties": false
-            }),
-            result_schema: hit_result(),
-            examples: vec![
-                CommandExample { params: json!({"origin": [0.0, 0.0, 10.0], "direction": [0.0, 0.0, -1.0]}), note: "What is straight below (0, 0, 10)?".into() },
-                CommandExample { params: json!({"origin": [0.0, -5.0, 1.0], "direction": [0.0, 1.0, 0.0], "max_distance": 20.0, "exclude": ["Cube"]}), note: "First surface along +Y, ignoring the cube.".into() },
-            ],
-            mutating: false,
-            returns_image: false,
-            plane: CommandPlane::Scene,
-        },
-        CommandSpec {
-            name: "object.drop".into(),
-            category: "object".into(),
-            summary: "Moves an object straight down until its bounding box rests on the surface below. Use scene.raycast to only query a surface, object.transform for explicit moves.".into(),
-            description: "Casts five rays down (world -Z) from above the object's lowest world bounding-box point: bottom-face centre and corners.\nHit-tests evaluated meshes; the object and its children are never hit. Lands on the highest surface under the footprint.\nApplied as a world matrix, so parented objects keep their parent.\nNot moved when nothing is below or it already rests there: moved=false with reason.".into(),
-            side_effects: "The object's transform (location, plus rotation with align_to_normal); children move with it.".into(),
-            cost_hint: "Cheap.".into(),
-            params_schema: json!({
-                "type": "object",
-                "properties": drop_props,
-                "required": ["name"],
-                "additionalProperties": false
-            }),
-            result_schema: json!({
-                "type": "object",
-                "properties": {
-                    "name": {"type": "string"},
-                    "moved": {"type": "boolean"},
-                    "reason": {"type": ["string", "null"], "description": "Why the object was not moved."},
-                    "hit": hit_result(),
-                    "delta": vec3("World-space change of the object's origin."),
-                    "location_before": vec3("World-space origin before."),
-                    "location_after": vec3("World-space origin after."),
-                    "aligned": {"type": "boolean"}
-                },
-                "required": ["name", "moved", "reason", "hit", "delta", "location_before", "location_after", "aligned"]
-            }),
-            examples: vec![
-                CommandExample { params: json!({"name": "Cube"}), note: "Rest the cube on whatever is below it.".into() },
-                CommandExample { params: json!({"name": "Statue", "objects": ["Terrain"], "align_to_normal": true}), note: "Place the statue on the terrain, tilted to the slope.".into() },
-            ],
-            mutating: true,
-            returns_image: false,
-            plane: CommandPlane::Scene,
-        },
-        CommandSpec {
             name: "scene.overlaps".into(),
             category: "scene".into(),
-            summary: "Find pairs of objects that overlap, by world bounding boxes or, with exact, by mesh intersection. Use scene.raycast for point and line-of-sight queries.".into(),
-            description: "exact only tests pairs whose bounding boxes already overlap (BVH overlap plus triangle-triangle).\nSurfaces that only touch, and overlaps confined to coplanar faces, are not counted.\nContainment is decided by ray parity; meshes should be closed.\nobject.drop rests an object on a surface.".into(),
+            summary: "Find pairs of objects that overlap, by world bounding boxes or, with exact, by mesh intersection. Use scene.inspect for object positions and camera.project for framing.".into(),
+            description: "exact only tests pairs whose bounding boxes already overlap (BVH overlap plus triangle-triangle).\nSurfaces that only touch, and overlaps confined to coplanar faces, are not counted.\nContainment is decided by ray parity; meshes should be closed.".into(),
             side_effects: "".into(),
             cost_hint: "Cheap with bounding boxes; grows with triangle counts when exact.".into(),
             params_schema: json!({

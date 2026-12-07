@@ -6,7 +6,7 @@
 //! itself uses with the parameter left out; config.set's documented defaults are checked
 //! against `BaConfig::default()`.
 
-use super::{jobs, python, schema, script};
+use super::{jobs, schema, script};
 use ba_protocol::BaConfig;
 use ba_spec::specs::all_specs;
 use serde_json::{Value, json};
@@ -19,9 +19,6 @@ fn effective_default(command: &str, param: &str, config: &BaConfig) -> Option<Va
         // The daemon answers job.wait with the same default (server.rs handle_job_wait).
         ("job.wait", "timeout_ms") => {
             json!(jobs::wait_timeout_from_params(&none, jobs::DEFAULT_WAIT_MS).as_millis() as u64)
-        }
-        ("python.run_file", "timeout_ms") => {
-            json!(python::param_timeout(&none, python::default_timeout(config)).unwrap())
         }
         ("schema.search", "limit") => json!(schema::search_limit(&none).unwrap()),
         ("script.run", "timeout_ms") => json!(script::timeout_ms(&none, config)),

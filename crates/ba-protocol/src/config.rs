@@ -19,17 +19,12 @@ pub const ENV_OVERRIDES: &[&str] = &[
     "BLENDER_AGENT_GPU",
     "BLENDER_AGENT_DEFAULT_ENGINE",
     "BLENDER_AGENT_CYCLES_DEVICE",
-    "BLENDER_AGENT_POOL_SIZE",
-    "BLENDER_AGENT_MAX_WORKERS",
-    "BLENDER_AGENT_PREWARM_SHADERS",
     "BLENDER_AGENT_CACHE_DIR",
     "BLENDER_AGENT_DEFAULT_TIMEOUT_MS",
-    "BLENDER_AGENT_PYTHON_TIMEOUT_MS",
     "BLENDER_AGENT_IDLE_SHUTDOWN_SECS",
     "BLENDER_AGENT_LOG_LEVEL",
     "BLENDER_AGENT_INLINE_THUMBNAIL_MAX_DIM",
     "BLENDER_AGENT_GL_SHADER_CACHE_SIZE",
-    "BLENDER_AGENT_PYTHON_HEALTH",
     "BLENDER_AGENT_GPU_SLOTS",
     "BLENDER_AGENT_GPU_MIN_FREE_MIB",
     "BLENDER_AGENT_GPU_SLOT_PREFIX",
@@ -46,10 +41,7 @@ pub const DEFAULT_GPU_SLOTS: usize = 2;
 /// alike (config gpu_wait_timeout_ms).
 pub const DEFAULT_GPU_WAIT_TIMEOUT_MS: u64 = 60_000;
 
-/// Default cap on warm worker daemons per session (config max_workers).
-pub const DEFAULT_MAX_WORKERS: usize = 8;
-
-/// Cycles device names accepted by config.cycles_device and render.configure. AUTO picks the
+/// Cycles device names accepted by config.cycles_device. AUTO picks the
 /// first entry of [`CYCLES_AUTO_ORDER`] that has a usable device on this machine.
 pub const CYCLES_DEVICES: &[&str] = &["AUTO", "CPU", "CUDA", "OPTIX", "HIP", "METAL", "ONEAPI"];
 
@@ -152,18 +144,10 @@ pub struct BaConfig {
     /// Cycles compute device preference: AUTO (first available GPU backend, else CPU), CPU, CUDA,
     /// OPTIX, HIP, METAL or ONEAPI.
     pub cycles_device: String,
-    /// Number of warm daemon workers the supervisor may keep alive.
-    pub pool_size: usize,
-    /// Cap on warm worker daemons one session may run (pool.scale, render.sequence workers).
-    pub max_workers: usize,
-    /// Compile GPU/Cycles shaders during worker startup instead of first use.
-    pub prewarm_shaders: bool,
     /// Shared cache root (exported as XDG_CACHE_HOME) for GPU pipeline and Cycles kernel caches.
     pub cache_dir: Option<PathBuf>,
     /// Default command timeout in milliseconds (0 means no client timeout).
     pub default_timeout_ms: u64,
-    /// Default timeout for agent-supplied Python in milliseconds.
-    pub python_timeout_ms: u64,
     /// Stop an idle daemon after this many seconds (0 disables idle shutdown).
     pub idle_shutdown_secs: u64,
     /// Daemon log filter (error, warn, info, debug, trace).
@@ -173,8 +157,6 @@ pub struct BaConfig {
     /// Bytes daemons export as __GL_SHADER_DISK_CACHE_SIZE when it is unset and an NVIDIA driver is
     /// present (0 = driver default; ignored on other GPUs).
     pub gl_shader_cache_size: u64,
-    /// Add a scene health summary to python.run_file results.
-    pub python_health: bool,
     /// Machine-wide GPU slots: at most this many processes using the same slot prefix render on
     /// the GPU at once; the others queue (0 = no admission).
     pub gpu_slots: usize,
@@ -203,17 +185,12 @@ impl Default for BaConfig {
             gpu_env: None,
             default_engine: "BLENDER_EEVEE".to_string(),
             cycles_device: "AUTO".to_string(),
-            pool_size: 0,
-            max_workers: DEFAULT_MAX_WORKERS,
-            prewarm_shaders: false,
             cache_dir: None,
             default_timeout_ms: 600_000,
-            python_timeout_ms: 300_000,
             idle_shutdown_secs: 600,
             log_level: "info".to_string(),
             inline_thumbnail_max_dim: 320,
             gl_shader_cache_size: DEFAULT_GL_SHADER_CACHE_SIZE,
-            python_health: true,
             gpu_slots: DEFAULT_GPU_SLOTS,
             gpu_min_free_mib: 0,
             gpu_slot_prefix: None,
@@ -418,15 +395,6 @@ impl BaConfig {
         if let Some(value) = clean(&mut get, "BLENDER_AGENT_CYCLES_DEVICE") {
             self.cycles_device = require_non_empty("BLENDER_AGENT_CYCLES_DEVICE", value)?;
         }
-        if let Some(value) = clean(&mut get, "BLENDER_AGENT_POOL_SIZE") {
-            self.pool_size = parse_env("BLENDER_AGENT_POOL_SIZE", &value)?;
-        }
-        if let Some(value) = clean(&mut get, "BLENDER_AGENT_MAX_WORKERS") {
-            self.max_workers = parse_env("BLENDER_AGENT_MAX_WORKERS", &value)?;
-        }
-        if let Some(value) = clean(&mut get, "BLENDER_AGENT_PREWARM_SHADERS") {
-            self.prewarm_shaders = parse_bool("BLENDER_AGENT_PREWARM_SHADERS", &value)?;
-        }
         if let Some(value) = clean(&mut get, "BLENDER_AGENT_CACHE_DIR") {
             self.cache_dir = if value.is_empty() {
                 None
@@ -436,9 +404,6 @@ impl BaConfig {
         }
         if let Some(value) = clean(&mut get, "BLENDER_AGENT_DEFAULT_TIMEOUT_MS") {
             self.default_timeout_ms = parse_env("BLENDER_AGENT_DEFAULT_TIMEOUT_MS", &value)?;
-        }
-        if let Some(value) = clean(&mut get, "BLENDER_AGENT_PYTHON_TIMEOUT_MS") {
-            self.python_timeout_ms = parse_env("BLENDER_AGENT_PYTHON_TIMEOUT_MS", &value)?;
         }
         if let Some(value) = clean(&mut get, "BLENDER_AGENT_IDLE_SHUTDOWN_SECS") {
             self.idle_shutdown_secs = parse_env("BLENDER_AGENT_IDLE_SHUTDOWN_SECS", &value)?;
@@ -452,9 +417,6 @@ impl BaConfig {
         }
         if let Some(value) = clean(&mut get, "BLENDER_AGENT_GL_SHADER_CACHE_SIZE") {
             self.gl_shader_cache_size = parse_env("BLENDER_AGENT_GL_SHADER_CACHE_SIZE", &value)?;
-        }
-        if let Some(value) = clean(&mut get, "BLENDER_AGENT_PYTHON_HEALTH") {
-            self.python_health = parse_bool("BLENDER_AGENT_PYTHON_HEALTH", &value)?;
         }
         if let Some(value) = clean(&mut get, "BLENDER_AGENT_GPU_SLOTS") {
             self.gpu_slots = parse_env("BLENDER_AGENT_GPU_SLOTS", &value)?;

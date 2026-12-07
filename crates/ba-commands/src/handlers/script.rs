@@ -37,10 +37,6 @@ pub fn max_output_bytes(params: &Value) -> u64 {
         .max(1)
 }
 
-/// At most this many ba.step checkpoints are kept per session (least recently used dropped).
-pub const MAX_CHECKPOINTS: usize = 64;
-/// At most this many bytes of ba.step checkpoints are kept per session.
-pub const MAX_CHECKPOINT_BYTES: u64 = 4 << 30;
 /// Default cap on the bytes of a run's compact JSON return value in its result.
 pub const DEFAULT_MAX_RESULT_BYTES: u64 = 8 << 10;
 
@@ -51,34 +47,6 @@ pub fn max_result_bytes(params: &Value) -> u64 {
         .and_then(Value::as_u64)
         .unwrap_or(DEFAULT_MAX_RESULT_BYTES)
         .max(1)
-}
-
-/// The scene after each ba.step of a session's programs, in RAM-backed .blend files keyed by
-/// the step's key, with the step's return value.
-#[derive(Default)]
-#[cfg_attr(not(feature = "script"), allow(dead_code))]
-pub struct Checkpoints {
-    entries: std::collections::HashMap<String, Checkpoint>,
-    clock: u64,
-}
-
-#[cfg_attr(not(feature = "script"), allow(dead_code))]
-struct Checkpoint {
-    path: std::path::PathBuf,
-    result: Value,
-    is_undefined: bool,
-    bytes: u64,
-    used: u64,
-}
-
-impl Checkpoints {
-    /// Steps kept and their bytes.
-    pub fn usage(&self) -> (usize, u64) {
-        (
-            self.entries.len(),
-            self.entries.values().map(|c| c.bytes).sum(),
-        )
-    }
 }
 
 /// Whether `op` names a Python-running operator refused inside `script.run`, after
@@ -128,11 +96,16 @@ mod vm {
     const MAX_VALUE_DEPTH: usize = 128;
     /// How long to wait for the program when it is not ready (a timeout or slice wakes it).
     const CANCEL_POLL: Duration = Duration::from_millis(5);
-    /// Operators that run Python, refused inside a script like python.* itself.
-    const PYTHON_OPERATORS: [&str; 3] = [
+    /// Operators that run Python, refused inside a script.
+    const PYTHON_OPERATORS: [&str; 8] = [
         "script.python_file_run",
         "script.execute_preset",
+        "script.execute_file",
+        "script.reload",
         "text.run_script",
+        "console.execute",
+        "preferences.addon_install",
+        "extensions.package_install_files",
     ];
 
     /// The JavaScript side of the RNA binding (D, C): one accessor prototype per RNA type,
@@ -420,44 +393,21 @@ __rna.global("bpy", Object.freeze({ data: __D, context: __C, ops: __rna.hi(Objec
     }
 
     /// What a run does with the scene besides its calls: the pre-run snapshot that a failure
-    /// rolls back to, the checkpoint of skipped steps still to restore, and the steps.
-    struct ActiveStep {
-        name: String,
-        key: String,
-        chain_before: u64,
-        chain_after: u64,
-    }
-
+    /// rolls back to and the datablock hashes that say what it changed.
     #[derive(Default)]
     struct RunState {
         atomic: bool,
         prerun: Option<std::path::PathBuf>,
         prerun_filepath: Option<String>,
         prerun_dirty: Option<bool>,
-        pending: Option<String>,
-        chain: u64,
-        steps: Vec<(String, &'static str)>,
-        /// Active nested ba.step stack (empty between steps).
-        active_steps: Vec<ActiveStep>,
-        /// Innermost step that threw (step name, error text), cleared on next step.
-        last_step_error: Option<(String, String)>,
-        /// A skipped step's checkpoint was loaded: RNA handles from before it are stale.
-        restored: bool,
-        /// The scene digest before the run's first change, for what it changed.
-        before: Option<Value>,
-        /// Every datablock's hash before the run's first change (crate::blend_digest), for the
-        /// changes the scene digest cannot see.
+        /// The run changed the scene (or was about to): report what changed.
+        touched: bool,
+        /// Every datablock's hash before the run's first change (crate::blend_digest).
         before_ids: Option<BTreeMap<(String, String), u64>>,
         /// The pre-run datablock hashes could not be read: the run must say "not verified".
         ids_unverified: bool,
         warnings: Vec<String>,
         files: Vec<String>,
-    }
-
-    impl RunState {
-        fn current_step(&self) -> Option<&str> {
-            self.active_steps.last().map(|s| s.name.as_str())
-        }
     }
 
     thread_local! {
@@ -509,12 +459,10 @@ __rna.global("bpy", Object.freeze({ data: __D, context: __C, ops: __rna.hi(Objec
         Some(f(ctx, &mut active.run, modules))
     }
 
-    /// Before the run's first change to the scene: its digest (for what the run changed) and,
-    /// when atomic, a saved copy that a failure rolls back to.
+    /// Before the run's first change to the scene: every datablock's hash (for what the run
+    /// changed) and, when atomic, a saved copy that a failure rolls back to.
     fn save_prerun(ctx: &mut CommandContext<'_>, run: &mut RunState) -> Result<(), CommandError> {
-        if run.before.is_none() {
-            run.before = Some(crate::handlers::health::digest(ctx.engine).unwrap_or(Value::Null));
-        }
+        run.touched = true;
         if run.atomic && run.prerun.is_none() {
             let path = ctx.state.shm_dir.join("script-prerun.blend");
             save_scene(ctx, &path)?;
@@ -522,8 +470,7 @@ __rna.global("bpy", Object.freeze({ data: __D, context: __C, ops: __rna.hi(Objec
             run.prerun_filepath = Some(ctx.state.filepath.clone());
             run.prerun_dirty = Some(ctx.state.dirty);
         }
-        // Every datablock's hash before the first change: the scene digest above sees only
-        // objects, materials and a few scene fields, and the run must not claim "unchanged"
+        // Every datablock's hash before the first change: the run must not claim "unchanged"
         // about a light, camera, modifier, mesh, timeline marker or scene setting.
         if run.before_ids.is_none() && !run.ids_unverified {
             let saved = run.prerun.clone();
@@ -574,33 +521,9 @@ __rna.global("bpy", Object.freeze({ data: __D, context: __C, ops: __rna.hi(Objec
         hashes
     }
 
-    /// Restore the checkpoint of the last skipped step, before anything else uses the scene.
-    fn flush(ctx: &mut CommandContext<'_>, run: &mut RunState) -> Result<(), CommandError> {
-        let Some(key) = run.pending.take() else {
-            return Ok(());
-        };
-        save_prerun(ctx, run)?;
-        let path = ctx
-            .state
-            .script_checkpoints
-            .entries
-            .get(&key)
-            .map(|c| c.path.clone());
-        run.restored = true;
-        match path {
-            Some(path) => open_scene(ctx, &path),
-            None => Err(CommandError::new(
-                ErrorCode::InternalError,
-                "a ba.step checkpoint disappeared before it was restored",
-            )),
-        }
-    }
-
-    /// Before the program uses the scene (a ba call, RNA): the skipped steps' checkpoint is
-    /// restored; before it changes the scene, the pre-run state is kept.
+    /// Before the program changes the scene, the pre-run state is kept.
     fn prepare(write: bool) -> Result<(), CommandError> {
         with_run(|ctx, run, _| {
-            flush(ctx, run)?;
             if write {
                 save_prerun(ctx, run)?;
             }
@@ -609,132 +532,29 @@ __rna.global("bpy", Object.freeze({ data: __D, context: __C, ops: __rna.hi(Objec
         .unwrap_or(Ok(()))
     }
 
-    fn step_begin(
-        ctx: &mut CommandContext<'_>,
-        run: &mut RunState,
-        modules: u64,
-        name: String,
-        source: &str,
-        inputs: &str,
-    ) -> Result<Value, CommandError> {
-        run.last_step_error = None;
-        let chain_before = run.chain;
-        let key = step_key(chain_before, modules, &name, source, inputs);
-        let key_text = format!("{key:016x}");
-        run.chain = key;
-        let cache = &mut ctx.state.script_checkpoints;
-        cache.clock += 1;
-        let clock = cache.clock;
-        if let Some(hit) = cache.entries.get_mut(&key_text)
-            && hit.path.is_file()
-        {
-            hit.used = clock;
-            let result = hit.result.clone();
-            let is_undefined = hit.is_undefined;
-            run.pending = Some(key_text);
-            run.steps.push((name, "skipped"));
-            return Ok(json!({"cached": true, "result": result, "undefined": is_undefined}));
-        }
-        flush(ctx, run)?;
-        run.active_steps.push(ActiveStep {
-            name: name.clone(),
-            key: key_text.clone(),
-            chain_before,
-            chain_after: key,
-        });
-        run.steps.push((name, "run"));
-        Ok(json!({"cached": false, "key": key_text}))
-    }
-
-    fn step_abort(run: &mut RunState, key: &str, err_msg: String) -> Result<Value, CommandError> {
-        if run.active_steps.last().is_some_and(|s| s.key == key)
-            && let Some(active) = run.active_steps.pop()
-        {
-            run.chain = active.chain_before;
-            if run.last_step_error.is_none() {
-                run.last_step_error = Some((active.name, err_msg));
-            }
-        }
-        Ok(Value::Null)
-    }
-
-    fn step_end(
-        ctx: &mut CommandContext<'_>,
-        run: &mut RunState,
-        key: String,
-        result: Value,
-        is_undefined: bool,
-    ) -> Result<Value, CommandError> {
-        let valid_hex = key.len() == 16 && key.bytes().all(|b| b.is_ascii_hexdigit());
-        let matches_active = run.active_steps.last().is_some_and(|s| s.key == key);
-        if !valid_hex || !matches_active {
-            return Err(CommandError::new(
-                ErrorCode::ValidationError,
-                "ba.step: invalid or inactive step key",
-            ));
-        }
-        let active = run.active_steps.pop().expect("checked above");
-        run.chain = active.chain_after;
-        let path = ctx.state.shm_dir.join("steps").join(format!("{key}.blend"));
-        let bytes = save_scene(ctx, &path)?;
-        let cache = &mut ctx.state.script_checkpoints;
-        cache.clock += 1;
-        let used = cache.clock;
-        cache.entries.insert(
-            key,
-            super::Checkpoint {
-                path,
-                result,
-                is_undefined,
-                bytes,
-                used,
-            },
-        );
-        // Least recently used first out, past the count or byte bound.
-        loop {
-            let (count, total) = cache.usage();
-            if count <= super::MAX_CHECKPOINTS && total <= super::MAX_CHECKPOINT_BYTES {
-                break;
-            }
-            let Some(oldest) = cache
-                .entries
-                .iter()
-                .min_by_key(|(_, c)| c.used)
-                .map(|(k, _)| k.clone())
-            else {
-                break;
-            };
-            if let Some(old) = cache.entries.remove(&oldest) {
-                let _ = std::fs::remove_file(old.path);
-            }
-        }
-        Ok(Value::Null)
-    }
-
-    /// After the program: on success the skipped steps' checkpoint is restored and the digest
-    /// added; on failure the scene is rolled back (atomic) or what was kept is reported.
+    /// After the program: on success the digest is added; on failure the scene is rolled back
+    /// (atomic) or what was kept is reported.
     fn after_run(
         ctx: &mut CommandContext<'_>,
         run: &mut RunState,
         result: Result<Value, CommandError>,
     ) -> Result<Value, CommandError> {
         let result = match result {
-            Ok(mut value) => flush(ctx, run).and_then(|()| {
+            Ok(mut value) => {
                 // Still inside the RNA table: a property an earlier write overrode that an
                 // F-curve animates makes the run a failure (atomic runs roll back).
                 if let Err(writes) = rna::check_animated_writes() {
                     return Err(animated_writes_error(&writes));
                 }
-                if run.before.is_some() {
+                if run.touched {
                     digest_into(ctx, run, &mut value);
                 }
                 Ok(value)
-            }),
+            }
             Err(error) => Err(error),
         };
         let result = match result {
             Err(mut error) => {
-                run.pending = None;
                 let mut rolled = false;
                 if run.atomic
                     && let Some(path) = run.prerun.clone()
@@ -760,7 +580,7 @@ __rna.global("bpy", Object.freeze({ data: __D, context: __C, ops: __rna.hi(Objec
                     }
                 }
                 // Kept changes (atomic: false, or a rollback that failed): say what they were.
-                if !rolled && run.before.is_some() {
+                if !rolled && run.touched {
                     let changed = describe_changes(ctx, run);
                     error.details.get_or_insert_with(|| json!({}))["changed"] = changed;
                 }
@@ -1063,34 +883,11 @@ __rna.global("bpy", Object.freeze({ data: __D, context: __C, ops: __rna.hi(Objec
         value["changed"] = describe_changes(ctx, run);
     }
 
-    /// What the run changed. The scene digest covers objects, materials and a few scene
-    /// fields; the datablock digest covers the rest (lights, cameras, modifiers, meshes,
-    /// timeline markers, scene settings). A change the scene digest cannot see is reported
-    /// here, never silently left out; when the datablock hashes could not be read on a run
-    /// that changed the scene, the result says "touched, not verified" instead of "unchanged".
+    /// What the run changed: every datablock is hashed before the first change and again
+    /// after the program, and the difference is grouped by kind. When the hashes could not be
+    /// read on a run that changed the scene, the result says "touched, not verified".
     fn describe_changes(ctx: &mut CommandContext<'_>, run: &RunState) -> Value {
-        use crate::handlers::health;
-        let Some(before) = &run.before else {
-            return json!({});
-        };
         let mut changed = json!({});
-        let mut modified_objects = std::collections::BTreeSet::new();
-        let mut modified_materials = std::collections::BTreeSet::new();
-        if !before.is_null()
-            && let Ok(after) = health::digest(ctx.engine)
-        {
-            let diff = crate::diff::compute_digest_diff(before, &after);
-            let names = |value: Option<&Value>| -> std::collections::BTreeSet<String> {
-                value
-                    .and_then(Value::as_object)
-                    .map(|map| map.keys().cloned().collect())
-                    .unwrap_or_default()
-            };
-            modified_objects = names(diff.get("modified"));
-            modified_materials = names(diff.get("materials").and_then(|m| m.get("modified")));
-            changed = Value::Object(health::compact_diff(&diff));
-        }
-
         let after_ids = if run.before_ids.is_some() {
             capture_ids_now(ctx)
         } else {
@@ -1099,100 +896,45 @@ __rna.global("bpy", Object.freeze({ data: __D, context: __C, ops: __rna.hi(Objec
         match (&run.before_ids, after_ids) {
             (Some(before_ids), Some(after_ids)) => {
                 let diff = crate::blend_digest::diff_id_digests(before_ids, &after_ids);
-                merge_id_diff(
-                    &mut changed,
-                    &diff,
-                    &modified_objects,
-                    &modified_materials,
-                    health::HEALTH_LIST_CAP as usize,
-                );
+                merge_id_diff(&mut changed, &diff, 10);
             }
             _ => changed["status"] = json!("touched, not verified"),
         }
         changed
     }
 
-    /// Fold a datablock diff into the compact `changed` block. Object and material changes the
-    /// scene digest missed are added to its existing sections; every other datablock kind goes
-    /// under `datablocks`.
-    fn merge_id_diff(
-        changed: &mut Value,
-        diff: &crate::blend_digest::IdDigestDiff,
-        modified_objects: &std::collections::BTreeSet<String>,
-        modified_materials: &std::collections::BTreeSet<String>,
-        cap: usize,
-    ) {
-        fn ensure_section<'a>(changed: &'a mut Value, key: &str) -> &'a mut Map<String, Value> {
-            if !changed.get(key).is_some_and(Value::is_object) {
-                changed[key] = json!({"added": 0, "removed": 0, "renamed": 0, "changed": 0});
-            }
-            changed[key]
-                .as_object_mut()
-                .expect("section just made an object")
-        }
-        fn push_names(section: &mut Map<String, Value>, key: &str, names: &[String], cap: usize) {
-            let mut listed: Vec<String> = section
-                .get(key)
-                .and_then(Value::as_array)
-                .map(|a| {
-                    a.iter()
-                        .filter_map(Value::as_str)
-                        .map(String::from)
-                        .collect()
-                })
-                .unwrap_or_default();
-            for name in names {
-                if listed.len() < cap && !listed.iter().any(|n| n == name) {
-                    listed.push(name.clone());
-                }
-            }
-            if !listed.is_empty() {
-                section.insert(key.into(), json!(listed));
-            }
-        }
-
-        let mut datablocks = Map::new();
-        for (category, names) in &diff.categories {
-            if category == &"objects" || category == &"materials" {
-                let known = if category == &"objects" {
-                    modified_objects
-                } else {
-                    modified_materials
-                };
-                let had_section = changed.get(*category).is_some_and(Value::is_object);
-                let section = ensure_section(changed, category);
-                if !had_section {
-                    // The scene digest could not be read: take the whole datablock change.
-                    section.insert("added".into(), json!(names.added.len()));
-                    section.insert("removed".into(), json!(names.removed.len()));
-                    section.insert("changed".into(), json!(names.changed.len()));
-                    push_names(section, "added_names", &names.added, cap);
-                    push_names(section, "removed_names", &names.removed, cap);
-                    push_names(section, "changed_names", &names.changed, cap);
-                    continue;
-                }
-                let missed: Vec<String> = names
-                    .changed
-                    .iter()
-                    .filter(|name| !known.contains(*name))
-                    .cloned()
-                    .collect();
-                if missed.is_empty() {
-                    continue;
-                }
-                let count = section.get("changed").and_then(Value::as_u64).unwrap_or(0);
-                section.insert("changed".into(), json!(count + missed.len() as u64));
-                push_names(section, "changed_names", &missed, cap);
-                continue;
-            }
+    /// Fold a datablock diff into the compact `changed` block: objects and materials with
+    /// counts and capped names, every other kind under `datablocks`.
+    fn merge_id_diff(changed: &mut Value, diff: &crate::blend_digest::IdDigestDiff, cap: usize) {
+        fn section(names: Option<&crate::blend_digest::IdDigestCategory>, cap: usize) -> Value {
+            let names = names.cloned().unwrap_or_default();
+            let listed = |values: &[String]| -> Value {
+                json!(values.iter().take(cap).cloned().collect::<Vec<_>>())
+            };
             let mut block = Map::new();
             block.insert("added".into(), json!(names.added.len()));
             block.insert("removed".into(), json!(names.removed.len()));
             block.insert("changed".into(), json!(names.changed.len()));
-            push_names(&mut block, "added_names", &names.added, cap);
-            push_names(&mut block, "removed_names", &names.removed, cap);
-            push_names(&mut block, "changed_names", &names.changed, cap);
-            datablocks.insert((*category).into(), Value::Object(block));
+            if !names.added.is_empty() {
+                block.insert("added_names".into(), listed(&names.added));
+            }
+            if !names.removed.is_empty() {
+                block.insert("removed_names".into(), listed(&names.removed));
+            }
+            if !names.changed.is_empty() {
+                block.insert("changed_names".into(), listed(&names.changed));
+            }
+            Value::Object(block)
+        }
+
+        changed["objects"] = section(diff.category("objects"), cap);
+        changed["materials"] = section(diff.category("materials"), cap);
+        let mut datablocks = Map::new();
+        for (category, names) in &diff.categories {
+            if category == &"objects" || category == &"materials" {
+                continue;
+            }
+            datablocks.insert((*category).into(), section(Some(names), cap));
         }
         if !datablocks.is_empty() {
             changed["datablocks"] = Value::Object(datablocks);
@@ -1235,13 +977,6 @@ __rna.global("bpy", Object.freeze({ data: __D, context: __C, ops: __rna.hi(Objec
         // Every RNA handle the program holds is checked again before its next use.
         rna::sync(true);
         Ok(())
-    }
-
-    fn step_key(chain: u64, modules: u64, name: &str, source: &str, inputs: &str) -> u64 {
-        use std::hash::{Hash, Hasher};
-        let mut h = std::collections::hash_map::DefaultHasher::new();
-        (chain, modules, name, source, inputs).hash(&mut h);
-        h.finish()
     }
 
     /// Warnings and written files of a call's result, for the run's compact summary.
@@ -1290,15 +1025,6 @@ __rna.global("bpy", Object.freeze({ data: __D, context: __C, ops: __rna.hi(Objec
         stats: &mut Stats,
     ) -> Result<Value, CommandError> {
         let started = Instant::now();
-        if let Some(fingerprint) = python_fingerprint(cmd, &params) {
-            let state = &mut *ctx.state;
-            state
-                .python_calls
-                .record(&state.session_id, cmd, &fingerprint, true);
-            let result = Err(no_python(cmd));
-            record(stats, cmd, &result, location, started);
-            return result;
-        }
         let result = ba_spec::deprecated::canonicalize(cmd, &mut params)
             .map_err(|message| {
                 CommandError::new(
@@ -1348,30 +1074,6 @@ __rna.global("bpy", Object.freeze({ data: __D, context: __C, ops: __rna.hi(Objec
         PYTHON_OPERATORS.contains(&op.as_str())
     }
 
-    /// The fingerprint of a call that would run Python: python.run_file, or ops.call of an
-    /// operator that runs a Python file or text block.
-    fn python_fingerprint(cmd: &str, params: &Value) -> Option<String> {
-        let text = |key: &str| params.get(key).and_then(Value::as_str).unwrap_or("");
-        match cmd {
-            "python.run_file" => Some(crate::handlers::python::run_file_fingerprint(text("path"))),
-            "ops.call" => {
-                let op = canonical_operator(text("op"));
-                PYTHON_OPERATORS
-                    .contains(&op.as_str())
-                    .then(|| format!("ops.call {op}"))
-            }
-            _ => None,
-        }
-    }
-
-    fn no_python(cmd: &str) -> CommandError {
-        CommandError::new(
-            ErrorCode::InvalidState,
-            format!("{cmd} cannot run inside script.run: scripts replace Python, so needing it here means a command is missing"),
-        )
-        .with_hint("Use existing commands (ba search <words>), or D and C for data edits.")
-    }
-
     fn cancelled() -> CommandError {
         CommandError::new(ErrorCode::JobCancelled, "script.run cancelled")
     }
@@ -1408,7 +1110,7 @@ __rna.global("bpy", Object.freeze({ data: __D, context: __C, ops: __rna.hi(Objec
     }
 
     /// Replace a mesh object's geometry from flat arrays (xyz per vertex; face vertex
-    /// indices and per-face sizes), as mesh.from_data does without JSON.
+    /// indices and per-face sizes), without JSON.
     fn mesh_upload(ctx: &mut CommandContext<'_>, mesh: &MeshArrays) -> Result<Value, CommandError> {
         let invalid = |message: &str| {
             CommandError::new(ErrorCode::ValidationError, format!("bulk.mesh_upload: {message}"))
@@ -1465,13 +1167,9 @@ __rna.global("bpy", Object.freeze({ data: __D, context: __C, ops: __rna.hi(Objec
         // Also ba.bulk: agents look for everything under ba.
         if let HostValue::Object(entries) = &mut ba {
             entries.push(("bulk".into(), bulk.clone()));
-            entries.push(("step".into(), HostValue::Function(step_fn())));
             entries.push(("describe".into(), HostValue::Function(describe_fn())));
             entries.push(("search".into(), HostValue::Function(search_fn())));
         }
-        let step_begin = HostValue::Function(step_begin_fn());
-        let step_end = HostValue::Function(step_end_fn());
-        let step_abort = HostValue::Function(step_abort_fn());
         let data = HostValue::from_json(&data);
         let (rna, prelude) = if with_rna {
             (rna_functions(), prelude())
@@ -1495,9 +1193,6 @@ __rna.global("bpy", Object.freeze({ data: __D, context: __C, ops: __rna.hi(Objec
                     ("params", data.clone()),
                     ("__rna", rna.clone()),
                     ("fs", fs.clone()),
-                    ("__ba_step_begin", step_begin.clone()),
-                    ("__ba_step_end", step_end.clone()),
-                    ("__ba_step_abort", step_abort.clone()),
                     (crate::handlers::script_modules::IMPORT_FN, import.clone()),
                     (
                         crate::handlers::script_modules::MODULES_GLOBAL,
@@ -1517,54 +1212,6 @@ __rna.global("bpy", Object.freeze({ data: __D, context: __C, ops: __rna.hi(Objec
             Ok(RunOutcome::Done(outcome)) => Some(outcome),
             Ok(RunOutcome::Suspended(_)) | Err(_) => None,
         }
-    }
-
-    /// ba.step in JavaScript: the step's source and inputs make its key (with the steps before
-    /// it and the imported modules); a step whose checkpoint exists is skipped and gives its
-    /// recorded value, any other runs and is checkpointed.
-    const STEP_PRELUDE: &str = r#"
-const begin = __ba_step_begin, end = __ba_step_end, abort = __ba_step_abort;
-async function step(name, fn, inputs) {
-  if (typeof name !== "string" || typeof fn !== "function") {
-    throw new TypeError("ba.step(name, fn, inputs?): name is a string, fn an (async) function");
-  }
-  const b = begin(name, String(fn), inputs === undefined ? "__undefined__" : JSON.stringify(inputs));
-  if (b.cached) return b.undefined ? undefined : b.result;
-  try {
-    const out = await fn(inputs);
-    end(b.key, out === undefined ? null : out, out === undefined);
-    return out;
-  } catch (e) {
-    abort(b.key, e && e.message !== undefined ? String(e.message) : String(e));
-    throw e;
-  }
-}
-return { step };
-"#;
-
-    fn step_prelude() -> &'static psychoscript::CompiledModule {
-        static PRELUDE: OnceLock<psychoscript::CompiledModule> = OnceLock::new();
-        PRELUDE.get_or_init(|| {
-            Runtime::make()
-                .compile_module(STEP_PRELUDE, "ba.step")
-                .expect("the ba.step prelude compiles")
-        })
-    }
-
-    /// ba.step(name, fn, inputs?): runs the prelude's step, loaded once per run.
-    fn step_fn() -> HostFunction {
-        use crate::handlers::script_modules::MODULES_GLOBAL;
-        HostFunction::direct(move |ctx, args| {
-            let memo = ctx.get_global(MODULES_GLOBAL)?;
-            let mut runtime = ctx.get(memo, "\u{0}step")?;
-            if runtime.is_undefined() {
-                runtime = ctx.eval_compiled(step_prelude())?;
-                ctx.set(memo, "\u{0}step", runtime)?;
-            }
-            let step = ctx.get(runtime, "step")?;
-            let values: Vec<_> = (0..args.len()).map(|i| args.get(i)).collect();
-            ctx.call(step, psychoscript::Val::undefined(), &values)
-        })
     }
 
     fn specs() -> &'static ba_spec::SpecRegistry {
@@ -1641,64 +1288,6 @@ return { step };
                 value["nearest"] = json!(ba_spec::search::nearest(registry, &query));
             }
             Ok(HostValue::from_json(&value))
-        })
-    }
-
-    fn step_reply(result: Option<Result<Value, CommandError>>) -> Result<HostValue, HostValue> {
-        match result {
-            Some(Ok(value)) => Ok(HostValue::from_json(&value)),
-            Some(Err(error)) if error.code == ErrorCode::JobCancelled => Err(HostValue::Interrupt),
-            Some(Err(error)) => Err(error_value("ba.step", &error)),
-            None => Err(not_serving("ba.step")),
-        }
-    }
-
-    fn step_begin_fn() -> HostFunction {
-        HostFunction::new(move |args, _| {
-            let text = |i: usize| match args.get(i) {
-                Some(HostValue::String(s)) => s.to_string_lossy().into_owned(),
-                _ => String::new(),
-            };
-            let (name, source, inputs) = (text(0), text(1), text(2));
-            step_reply(with_run(|ctx, run, modules| {
-                if crate::handlers::jobs::is_cancelled() {
-                    return Err(cancelled());
-                }
-                step_begin(ctx, run, modules, name, &source, &inputs)
-            }))
-        })
-    }
-
-    fn step_end_fn() -> HostFunction {
-        HostFunction::new(move |args, _| {
-            let key = match args.first() {
-                Some(HostValue::String(s)) => s.to_string_lossy().into_owned(),
-                _ => String::new(),
-            };
-            let result = args
-                .get(1)
-                .and_then(HostValue::to_json)
-                .unwrap_or(Value::Null);
-            let is_undefined = matches!(args.get(2), Some(HostValue::Bool(true)));
-            step_reply(with_run(|ctx, run, _| {
-                // The checkpoint holds the step's RNA writes too.
-                note_rna_writes(ctx);
-                step_end(ctx, run, key, result, is_undefined)
-            }))
-        })
-    }
-
-    fn step_abort_fn() -> HostFunction {
-        HostFunction::new(move |args, _| {
-            let key = match args.first() {
-                Some(HostValue::String(s)) => s.to_string_lossy().into_owned(),
-                _ => String::new(),
-            };
-            let err_msg = match args.get(1) {
-                Some(HostValue::String(s)) => s.to_string_lossy().into_owned(),
-                _ => String::new(),
-            };
-            step_reply(with_run(|_, run, _| step_abort(run, &key, err_msg)))
         })
     }
 
@@ -1981,7 +1570,7 @@ return { step };
                 call.location(),
                 Box::new(move |ctx| {
                     let (object, groups, remove, clear) = parsed?;
-                    crate::handlers::armature::apply_vertex_groups(
+                    crate::handlers::mesh::apply_vertex_groups(
                         ctx.engine, &object, &groups, &remove, clear,
                     )
                     .map(Reply::Json)
@@ -2014,7 +1603,7 @@ return { step };
                             "'object' must be a mesh object name",
                         )
                     })?;
-                    let listed = crate::handlers::armature::apply_vertex_groups(
+                    let listed = crate::handlers::mesh::apply_vertex_groups(
                         ctx.engine,
                         &object,
                         &[],
@@ -2031,7 +1620,7 @@ return { step };
                             .filter_map(|g| g["name"].as_str().map(str::to_string))
                             .collect(),
                     };
-                    let mut groups = Vec::with_capacity(names.len());
+                    let mut groups: Vec<(String, Vec<f32>)> = Vec::with_capacity(names.len());
                     for name in names {
                         let weights = ctx
                             .engine
@@ -2065,7 +1654,7 @@ return { step };
 
     type VertexGroupArgs = (
         String,
-        Vec<crate::handlers::armature::GroupWeights>,
+        Vec<crate::handlers::mesh::GroupWeights>,
         Vec<String>,
         bool,
     );
@@ -2111,7 +1700,7 @@ return { step };
                     None => default_mode,
                     value => mode_of(value)?,
                 };
-                groups.push(crate::handlers::armature::GroupWeights {
+                groups.push(crate::handlers::mesh::GroupWeights {
                     name,
                     indices,
                     weights,
@@ -2384,7 +1973,7 @@ return { step };
                             if !on_session_thread() {
                                 return Err(cx.string("RNA access outside the script's run"));
                             }
-                            // Skipped steps' checkpoint first; the pre-run state before a write.
+                            // The pre-run state is kept before a write, for rollback and the changed block.
                             let write = match name {
                                 "global" | "type" => None,
                                 "set" | "seti" | "call" | "kf" | "ps" | "drvadd" | "drvrem"
@@ -2628,10 +2217,161 @@ return { step };
         Ok(Val::undefined())
     }
 
-    /// bpy.ops.<module>.<op>(kwargs, override): ops.call, run now. Its status as an array of strings (bpy gives a
-    /// set); a failed poll throws, as bpy does. kwargs null: only the poll (op.poll()), whether it can run.
+    /// Whether an operator renders (and so takes a GPU slot when one is configured).
+    fn renders_on_gpu(op: &str) -> bool {
+        matches!(
+            op,
+            "render.render" | "render.opengl" | "object.bake" | "object.bake_image"
+        )
+    }
+
+    /// Run one Blender operator in place without dispatching a command:
+    /// public command: bpy.ops calls it from inside the program with its own kwargs.
+    fn op_call(
+        ctx: &mut CommandContext<'_>,
+        op: &str,
+        args: Value,
+        override_value: Value,
+    ) -> Result<Value, CommandError> {
+        let (category, name) = op.split_once('.').unwrap_or(("", ""));
+        let valid_ident = |text: &str| {
+            !text.is_empty()
+                && text.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_')
+                && !text.as_bytes()[0].is_ascii_digit()
+        };
+        if !valid_ident(category) || !valid_ident(name) {
+            return Err(CommandError::new(
+                ErrorCode::ValidationError,
+                format!("Operator must be a 'category.name' identifier, got '{op}'"),
+            )
+            .with_hint(
+                "Example: mesh.primitive_cube_add. Use schema.search category=operator to find ids.",
+            ));
+        }
+        let args = match args {
+            Value::Null => json!({}),
+            value @ Value::Object(_) => value,
+            _ => {
+                return Err(CommandError::new(
+                    ErrorCode::ValidationError,
+                    "args must be a JSON object",
+                )
+                .with_hint("Operator kwargs go in args, e.g. {\"size\": 2.0}."));
+            }
+        };
+        let override_value = match override_value {
+            Value::Null => json!({}),
+            value @ Value::Object(_) => value,
+            _ => {
+                return Err(CommandError::new(
+                    ErrorCode::ValidationError,
+                    "context_override must be a JSON object",
+                )
+                .with_hint("Supported keys: active_object, object, selected_objects."));
+            }
+        };
+        if let Some(fields) = override_value.as_object() {
+            for key in fields.keys() {
+                if !["active_object", "object", "selected_objects"].contains(&key.as_str()) {
+                    return Err(CommandError::new(
+                        ErrorCode::ValidationError,
+                        format!("context_override key '{key}' is not supported"),
+                    )
+                    .with_hint(
+                        "context_override accepts active_object, object and selected_objects.",
+                    ));
+                }
+            }
+        }
+        let has_override = override_value
+            .as_object()
+            .is_some_and(|object| !object.is_empty());
+        let polled = ctx.engine.op_poll(op).map_err(|e| {
+            let mut mapped = crate::handlers::session::map_shim_err(e);
+            mapped.message = format!("Operator '{}': {}", op, mapped.message);
+            mapped.with_hint("Use schema.search category=operator to find a valid operator id.")
+        })?;
+        if !polled && !has_override {
+            return Err(CommandError::new(
+                ErrorCode::InvalidState,
+                format!("Operator '{}' poll() is false in this headless context", op),
+            )
+            .with_hint("Prefer a curated command or bpy.data; alternatively supply context_override with active_object/object/selected_objects.")
+            .with_details(json!({"op": op, "context_override": override_value})));
+        }
+        if renders_on_gpu(op) {
+            crate::handlers::gpu::acquire()?;
+        }
+        let started = Instant::now();
+        let raw = ctx
+            .engine
+            .op_call_json(op, &args.to_string(), Some(&override_value.to_string()))
+            .map_err(crate::handlers::scene::shim_err)?;
+        let outcome: Value = serde_json::from_str(&raw).map_err(|e| {
+            CommandError::new(
+                ErrorCode::InternalError,
+                format!("Invalid op_call JSON: {e}"),
+            )
+        })?;
+        let elapsed_ms = round3(started.elapsed().as_secs_f64() * 1000.0);
+        if outcome.get("ok").and_then(Value::as_bool) != Some(true) {
+            let kind = outcome
+                .get("error")
+                .and_then(Value::as_str)
+                .unwrap_or("operator_failed");
+            let message = outcome
+                .get("message")
+                .and_then(Value::as_str)
+                .unwrap_or("operator failed");
+            return match kind {
+                "object_not_found" => Err(CommandError::new(
+                    ErrorCode::NotFound,
+                    format!("Operator '{}': {}", op, message),
+                )
+                .with_hint("Create/select the object first, or edit through D and C in script.run.")),
+                "operator_not_found" => Err(CommandError::new(
+                    ErrorCode::NotFound,
+                    format!("Operator '{}' not found", op),
+                )
+                .with_hint("Use schema.search category=operator to find a headless-safe operator.")),
+                _ => Err(CommandError::new(
+                    ErrorCode::BlenderError,
+                    format!("Operator '{}' failed: {}", op, message),
+                )
+                .with_hint("Prefer bpy.data APIs or a curated command; operators can depend on UI context.")),
+            };
+        }
+        if outcome.get("polled").and_then(Value::as_bool) != Some(true) {
+            return Err(CommandError::new(
+                ErrorCode::InvalidState,
+                format!("Operator '{}' poll() is false in this context", op),
+            )
+            .with_hint("Supply context_override with active_object/object/selected_objects, or use a curated command.")
+            .with_details(json!({
+                "op": op,
+                "context_override": override_value,
+                "poll_error": outcome.get("poll_error").cloned().unwrap_or(Value::Null),
+            })));
+        }
+        Ok(json!({
+            "op": op,
+            "polled": true,
+            "status": outcome.get("status").cloned().unwrap_or_else(|| json!([])),
+            "elapsed_ms": elapsed_ms,
+            "active_object": outcome.get("active_object").cloned().unwrap_or(Value::Null),
+        }))
+    }
+
+    /// bpy.ops.<module>.<op>(kwargs, override): the operator runs in place; its status as an
+    /// array of strings (bpy gives a set); a failed poll throws, as bpy does. kwargs null:
+    /// only the poll (op.poll()), whether it can run.
     fn rna_operator<'a>(cx: &mut HostCtx<'a>, args: Args<'a>) -> Result<Val<'a>, Val<'a>> {
         let op = text_arg(cx, &args, 0)?;
+        if is_python_operator(&op) {
+            return Err(cx.error(&format!(
+                "bpy.ops.{op} runs Python, which script.run does not allow: use commands, D and C"
+            )));
+        }
         let parse = |cx: &mut HostCtx<'a>, index: usize| -> Option<Value> {
             cx.text(args.get(index))
                 .and_then(|t| serde_json::from_str(&t).ok())
@@ -2644,13 +2384,13 @@ return { step };
                 None => Err(cx.error("bpy.ops: the session is no longer serving this script")),
             };
         }
-        let mut params = json!({"op": op, "args": parse(cx, 1).unwrap_or_else(|| json!({}))});
-        if let Some(override_) = parse(cx, 2) {
-            params["context_override"] = override_;
-        }
+        let op_args = parse(cx, 1).unwrap_or_else(|| json!({}));
+        let override_ = parse(cx, 2).unwrap_or(Value::Null);
         let result = with_session(|ctx, stats| {
             note_rna_writes(ctx);
-            let result = self::call(ctx, "ops.call", params, None, stats);
+            let started = Instant::now();
+            let result = op_call(ctx, &op, op_args, override_);
+            record(stats, &format!("bpy.ops.{op}"), &result, None, started);
             rna::sync(true);
             result
         });
@@ -2664,14 +2404,6 @@ return { step };
             }
             None => return Err(cx.error("bpy.ops: the session is no longer serving this script")),
         };
-        if value.get("polled").and_then(Value::as_bool) == Some(false) {
-            let thrown = cx.error(&format!(
-                "Operator bpy.ops.{op}.poll() failed, context is incorrect"
-            ));
-            let code = cx.string("RNA_CALL");
-            let _ = cx.set(thrown, "code", code);
-            return Err(thrown);
-        }
         let status: Vec<Val<'a>> = value
             .get("status")
             .and_then(Value::as_array)
@@ -2988,17 +2720,12 @@ return { step };
         let elapsed_ms = round3(started.elapsed().as_secs_f64() * 1000.0);
         let logs: Vec<String> = outcome.log_lines();
         let errors: u64 = stats.commands.values().map(|c| c.1).sum();
-        let steps_run = run.steps.iter().filter(|s| s.1 == "run").count();
-        let mut summary = json!({
+        let summary = json!({
             "calls": stats.count,
             "errors": errors,
             "logs": logs.len(),
             "elapsed_ms": elapsed_ms,
         });
-        if !run.steps.is_empty() {
-            summary["steps_run"] = json!(steps_run);
-            summary["steps_skipped"] = json!(run.steps.len() - steps_run);
-        }
         let detail = || {
             let mut commands = Map::new();
             for (name, (count, errors, ms)) in &stats.commands {
@@ -3010,7 +2737,6 @@ return { step };
             let mut d = json!({
                 "logs": logs,
                 "calls": {"count": stats.count, "elapsed_ms": round3(stats.ms), "commands": commands},
-                "steps": run.steps.iter().map(|(name, how)| json!({"name": name, "how": how})).collect::<Vec<_>>(),
             });
             if modules.loaded > 0 {
                 d["modules"] = json!({"loaded": modules.loaded, "cache_hits": modules.cache_hits, "compile_ms": round3(modules.compile_ms)});
@@ -3065,29 +2791,7 @@ return { step };
                     ),
                     _ => (ErrorCode::ScriptError, None),
                 };
-                let hint = hint.or_else(|| name_hint(&message)).or_else(|| {
-                    (run.restored && message.contains("has been removed")).then(|| {
-                        "Skipped steps restored their checkpoint, which replaces Blender's data: take D/C handles again after the steps (or inside each step) instead of keeping them from before.".to_string()
-                    })
-                });
-                let failing_step = run.current_step().map(str::to_string).or_else(|| {
-                    run.last_step_error
-                        .as_ref()
-                        .filter(|(_, msg)| !msg.is_empty() && message.contains(msg.as_str()))
-                        .map(|(name, _)| name.clone())
-                });
-                // In a step: the steps before it are checkpointed, so a re-run resumes there.
-                let hint = match &failing_step {
-                    Some(step) => {
-                        let resume =
-                            format!("Fix it and re-run: the run resumes at step '{step}'.");
-                        Some(match hint {
-                            Some(hint) => format!("{} {resume}", hint.trim_end()),
-                            None => resume,
-                        })
-                    }
-                    None => hint,
-                };
+                let hint = hint.or_else(|| name_hint(&message));
                 // file:line:col of the innermost frame (a module's file when it is one).
                 let location = program_location(diagnostic.location);
                 let file_at = module_location(&message);
@@ -3099,9 +2803,6 @@ return { step };
                 // One line: the message without its stack (the stack goes in details).
                 let first_line = message.lines().next().unwrap_or("").trim().to_string();
                 let mut details = json!({"kind": diagnostic.kind.name(), "summary": summary});
-                if let Some(step) = &failing_step {
-                    details["step"] = json!(step);
-                }
                 if let Some((file, line, column)) = &file_at {
                     details["file"] = json!(file);
                     details["line"] = json!(line);
@@ -3131,10 +2832,6 @@ return { step };
                 if shape.detail {
                     details["detail"] = detail();
                 }
-                let at = match &failing_step {
-                    Some(step) => format!("{at} (step '{step}')"),
-                    None => at,
-                };
                 let mut error =
                     CommandError::new(code, format!("{at}: {first_line}")).with_details(details);
                 if let Some(hint) = hint {
@@ -3219,8 +2916,7 @@ return { step };
             let column = parts.next()?.parse().ok()?;
             let line = parts.next()?.parse().ok()?;
             let file = parts.next()?.to_string();
-            (!file.is_empty() && file != "<program>" && file != "ba.step")
-                .then_some((file, line, column))
+            (!file.is_empty() && file != "<program>").then_some((file, line, column))
         };
         if let Some(rest) = message.split("import failed: ").nth(1) {
             let head: String = rest.splitn(4, ':').take(3).collect::<Vec<_>>().join(":");

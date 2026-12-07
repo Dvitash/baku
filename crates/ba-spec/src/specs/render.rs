@@ -10,6 +10,28 @@
 use crate::schema::{CommandExample, CommandPlane, CommandSpec};
 use serde_json::{Value, json};
 
+/// A timeline-marker shot (the frames a marker's camera renders).
+fn shot() -> Value {
+    json!({
+        "type": "object",
+        "properties": {
+            "name": {"type": "string", "description": "Name of the marker that starts the shot."},
+            "index": {"type": "integer", "description": "Marker's index in scene.timeline_markers."},
+            "marker_frame": {"type": "integer", "description": "Marker's frame; may lie before frame_start."},
+            "frame_start": {"type": "integer", "description": "First frame of the shot inside the range."},
+            "frame_end": {"type": "integer", "description": "Last frame of the shot inside the range."},
+            "frame_count": {"type": "integer"},
+            "camera": {"type": "string", "description": "Camera object these frames render from."}
+        },
+        "required": ["name", "index", "marker_frame", "frame_start", "frame_end", "frame_count", "camera"],
+        "additionalProperties": false
+    })
+}
+
+fn shot_schema() -> Value {
+    shot()
+}
+
 /// Pixel luminance statistics computed by `ba-imaging`.
 fn stats_schema() -> Value {
     json!({
@@ -70,9 +92,9 @@ fn still_result_schema(thumbnail: bool, extra: Value) -> Value {
     })
 }
 
-/// A shot of marker.shots plus which of its tile frames were reused or rendered.
+/// A shot (a timeline marker bound to a camera) plus which of its tile frames were reused or rendered.
 fn shot_tile_schema() -> Value {
-    let mut shot = crate::specs::marker::shot_schema();
+    let mut shot = shot_schema();
     shot["properties"]["reused_frames"] = json!({"type": "array", "items": {"type": "integer"}, "description": "Tile frames taken from the session cache."});
     shot["properties"]["rendered_frames"] = json!({"type": "array", "items": {"type": "integer"}, "description": "Tile frames rendered by this call."});
     shot["required"] = json!([
@@ -109,7 +131,7 @@ fn shot_cache_schema() -> Value {
 }
 
 fn render_warnings_schema() -> Value {
-    json!({"type": "array", "items": {"type": "string"}, "description": "Warnings and errors Blender printed during the render (e.g. EEVEE 'Shadow buffer full', 'Too many lights'), plus notes about the request itself (e.g. stats not decoded for a file format, fewer pool workers than requested). No judgement of image content: read stats for that. GPU allocation failures (e.g. 'Could not allocate shadow atlas. Most likely out of GPU memory.') instead fail the call with BLENDER_ERROR, details.gpu_out_of_memory=true, details.gpu_messages and the would-be result in details.result."})
+    json!({"type": "array", "items": {"type": "string"}, "description": "Warnings and errors Blender printed during the render (e.g. EEVEE 'Shadow buffer full', 'Too many lights'), plus notes about the request itself (e.g. stats not decoded for a file format). No judgement of image content: read stats for that. GPU allocation failures (e.g. 'Could not allocate shadow atlas. Most likely out of GPU memory.') instead fail the call with BLENDER_ERROR, details.gpu_out_of_memory=true, details.gpu_messages and the would-be result in details.result."})
 }
 
 fn first_render_schema() -> Value {
@@ -165,110 +187,6 @@ fn inline_thumbnail_result() -> Value {
 
 pub fn specs() -> Vec<CommandSpec> {
     vec![
-        CommandSpec {
-            name: "render.configure".into(),
-            category: "render".into(),
-            summary: "Sets the active scene's persistent render settings: engine, resolution, samples, frame range, colour management and output format. Use render.frame overrides or presets for one render.".into(),
-            description: "Only supplied parameters change; a call with no params reports the current settings unchanged.\nWhich device a Cycles render uses is scene.cycles.device (Blender's own property, CPU or GPU; set it with rna.set): GPU means the session's compute device, session.info gpu.cycles_device, resolved at session start from config cycles_device.\nA GPU-free session has no compute device, so Cycles runs on the CPU whatever the scene asks.\nrender.frame's device overrides the processor for one render.".into(),
-            side_effects: "Switches the active engine, writes scene.render, scene.view_settings and scene.display_settings, and marks the scene dirty.".into(),
-            cost_hint: "Cheap.".into(),
-            params_schema: json!({
-                "type": "object",
-                "properties": {
-                    "engine": {
-                        "type": "string",
-                        "enum": ["BLENDER_EEVEE", "BLENDER_WORKBENCH", "CYCLES"],
-                        "description": "Render engine to activate."
-                    },
-                    "width": {"type": "integer", "minimum": 4, "maximum": 65536, "description": "Render width in pixels."},
-                    "height": {"type": "integer", "minimum": 4, "maximum": 65536, "description": "Render height in pixels."},
-                    "percentage": {"type": "integer", "minimum": 1, "maximum": 32767, "description": "Resolution scale applied on top of width/height."},
-                    "samples": {"type": "integer", "minimum": 1, "maximum": 16777216, "description": "Sample budget; sets both EEVEE taa_render_samples and Cycles samples."},
-                    "fps": {"type": "integer", "minimum": 1, "maximum": 32767, "description": "Scene frame rate in frames per second."},
-                    "frame_start": {"type": "integer", "minimum": -1048574, "maximum": 1048574, "description": "Scene frame range start."},
-                    "frame_end": {"type": "integer", "minimum": -1048574, "maximum": 1048574, "description": "Scene frame range end."},
-                    "frame_step": {"type": "integer", "minimum": 1, "maximum": 1048574, "description": "Scene frame range step."},
-                    "file_format": {"type": "string", "enum": ["PNG", "JPEG", "OPEN_EXR"], "description": "Still-image output format."},
-                    "color_mode": {"type": "string", "enum": ["BW", "RGB", "RGBA"], "description": "Output colour channels."},
-                    "film_transparent": {"type": "boolean", "description": "Render transparent film (alpha background)."},
-                    "view_transform": {"type": "string", "enum": ["AgX", "Standard", "Filmic"], "description": "Colour-management view transform."},
-                    "look": {"type": "string", "description": "Colour-management look name, e.g. 'AgX - Medium High Contrast' or 'None'."},
-                    "exposure": {"type": "number", "minimum": -20.0, "maximum": 20.0, "description": "Colour-management exposure in stops."},
-                    "gamma": {"type": "number", "minimum": 0.01, "maximum": 10.0, "description": "Colour-management gamma."},
-                    "use_shadows": {"type": "boolean", "description": "EEVEE shadows, ignored by Cycles and Workbench; changing it can trigger a shader recompile."}
-                },
-                "additionalProperties": false
-            }),
-            result_schema: json!({
-                "type": "object",
-                "properties": {
-                    "engine": {"type": "string"},
-                    "resolution": {
-                        "type": "array",
-                        "items": {"type": "integer"},
-                        "minItems": 3,
-                        "maxItems": 3,
-                        "description": "[width, height, percentage]."
-                    },
-                    "samples": {"type": "integer", "description": "Sample count of the active engine."},
-                    "eevee_samples": {"type": ["integer", "null"]},
-                    "cycles_samples": {"type": ["integer", "null"]},
-                    "fps": {"type": "integer"},
-                    "fps_base": {"type": "number", "description": "FPS multiplier."},
-                    "frame_start": {"type": "integer"},
-                    "frame_end": {"type": "integer"},
-                    "frame_step": {"type": "integer"},
-                    "file_format": {"type": "string"},
-                    "color_mode": {"type": "string"},
-                    "file_extension": {"type": "boolean", "description": "Whether the output path gets the format extension."},
-                    "film_transparent": {"type": "boolean"},
-                    "view_transform": {"type": "string"},
-                    "look": {"type": "string"},
-                    "exposure": {"type": "number"},
-                    "gamma": {"type": "number"},
-                    "use_shadows": {"type": "boolean"},
-                    "use_raytracing": {"type": "boolean"},
-                    "use_simplify": {"type": "boolean"},
-                    "simplify_subdiv": {"type": "integer", "description": "Render subdivision level used when use_simplify is on."},
-                    "warnings": {"type": "array", "items": {"type": "string"}, "description": "Non-fatal problems, such as a Cycles device that could not be activated."},
-                    "shader_recompile_risk": {"type": "boolean", "description": "True when this call changed an EEVEE switch that can trigger a shader recompile."},
-                    "cycles": {"type": "object", "description": "Raw ba_cycles_set_device info, naming the device AUTO resolved to; present only when this call configured a Cycles device."}
-                },
-                "required": ["engine", "resolution", "samples", "eevee_samples", "cycles_samples", "fps", "fps_base", "frame_start", "frame_end", "frame_step", "file_format", "color_mode", "file_extension", "film_transparent", "view_transform", "look", "exposure", "gamma", "use_shadows", "use_raytracing", "use_simplify", "simplify_subdiv", "warnings", "shader_recompile_risk"],
-                "additionalProperties": false
-            }),
-            examples: vec![
-                CommandExample {
-                    params: json!({
-                        "engine": "BLENDER_EEVEE",
-                        "width": 1920,
-                        "height": 1080,
-                        "samples": 16,
-                        "view_transform": "AgX",
-                        "film_transparent": false
-                    }),
-                    note: "Production-quality EEVEE still with AgX color management".into()
-                },
-                CommandExample {
-                    params: json!({
-                        "engine": "CYCLES",
-                        "width": 1280,
-                        "height": 720,
-                        "samples": 64,
-                        "file_format": "OPEN_EXR",
-                        "color_mode": "RGBA"
-                    }),
-                    note: "Cycles on the best available GPU backend, EXR output for compositing".into()
-                },
-                CommandExample {
-                    params: json!({"width": 320, "height": 180, "percentage": 100, "samples": 4}),
-                    note: "Fast draft resolution for agent observe loops".into()
-                }
-            ],
-            mutating: true,
-            returns_image: false,
-            plane: CommandPlane::Scene,
-        },
         CommandSpec {
             name: "render.frame".into(),
             category: "render".into(),
@@ -381,7 +299,7 @@ pub fn specs() -> Vec<CommandSpec> {
                     },
                     "frame_start": {"type": "integer", "description": "Start of the sampling range, or of the range shots are resolved over. Defaults to scene.frame_start."},
                     "frame_end": {"type": "integer", "description": "End of the sampling range, or of the range shots are resolved over. Defaults to scene.frame_end."},
-                    "shots": {"type": "boolean", "default": false, "description": "One tile per marker.shots shot (or per_shot tiles), labelled \"shot / camera\", reusing cached tiles whose inputs did not change. Not combinable with frames, count or labels_from_markers."},
+                    "shots": {"type": "boolean", "default": false, "description": "One tile per timeline-marker shot (or per_shot tiles), labelled \"shot / camera\", reusing cached tiles whose inputs did not change. Not combinable with frames, count or labels_from_markers."},
                     "per_shot": {"type": "integer", "minimum": 1, "maximum": 64, "default": 1, "description": "With shots: frames per shot, taken at the centres of equal parts of the shot (1 = the middle frame); one row per shot when above 1."},
                     "cache": {"type": "boolean", "default": true, "description": "With shots: reuse and store tiles in the session tile cache; false renders every tile and stores none."},
                     "cols": {"type": "integer", "minimum": 1, "maximum": 32, "description": "Grid columns. Defaults to ceil(sqrt(frame_count)), or to per_shot with shots and per_shot > 1."},
@@ -454,7 +372,7 @@ pub fn specs() -> Vec<CommandSpec> {
                     "inline_thumbnail": inline_thumbnail_result(),
                     "shots": {
                         "type": "array",
-                        "description": "With shots: each shot as marker.shots reports it, plus the tile frames reused and rendered.",
+                        "description": "With shots: each timeline-marker shot, plus the tile frames reused and rendered.",
                         "items": shot_tile_schema()
                     },
                     "cache": shot_cache_schema(),
@@ -515,9 +433,9 @@ pub fn specs() -> Vec<CommandSpec> {
         CommandSpec {
             name: "render.sequence".into(),
             category: "render".into(),
-            summary: "Render a frame range to numbered PNG files in out_dir, optionally split across pool workers and encoded to MP4. Use render.contact_sheet for quick motion review, render.frame for one still.".into(),
-            description: "Chunks are contiguous; one ba_render_anim call per chunk reuses the render depsgraph and compiled shaders. Every expected frame file is verified to exist.\nworkers>1: the pool grows if needed (clamped by max_workers and, in GPU sessions, the VRAM guard; see pool_warnings), each worker opens a copy of the session's current state and renders one slice, output is identical to a workers=1 render, and job.cancel cancels every slice.\nOccupies this session even as a background job; use another session for other scene work meanwhile and job.wait for the result.\nQueues for its own GPU slot (gpu_wait_ms); do not wrap it in a GPU lock script.\nThe compact result leaves the per-frame rows and per-chunk timings out, since they grow with the range, and keeps the frames ba found blank.".into(),
-            side_effects: "Writes one PNG per rendered frame into out_dir (overwriting existing frame_####.png) plus the optional MP4, temporarily overrides resolution/samples/engine and restores them, and with workers>1 may start pool workers and writes a temporary scene copy for them (removed afterwards).".into(),
+            summary: "Render a frame range to numbered PNG files in out_dir, optionally encoded to MP4. Use render.contact_sheet for quick motion review, render.frame for one still.".into(),
+            description: "Chunks are contiguous; one ba_render_anim call per chunk reuses the render depsgraph and compiled shaders. Every expected frame file is verified to exist.\nRenders in this session, one contiguous slice at a time; output is identical whatever the chunk size, and job.cancel cancels the remaining frames.\nOccupies this session even as a background job; use another session for other scene work meanwhile and job.wait for the result.\nQueues for its own GPU slot (gpu_wait_ms); do not wrap it in a GPU lock script.\nThe compact result leaves the per-frame rows and per-chunk timings out, since they grow with the range, and keeps the frames ba found blank.".into(),
+            side_effects: "Writes one PNG per rendered frame into out_dir (overwriting existing frame_####.png) plus the optional MP4, and temporarily overrides resolution/samples/engine before restoring them.".into(),
             cost_hint: "One full render per frame; grows with frames and samples. Use background:true with job.wait.".into(),
             params_schema: json!({
                 "type": "object",
@@ -530,8 +448,7 @@ pub fn specs() -> Vec<CommandSpec> {
                         "minLength": 1,
                         "description": "Directory that receives the frame_####.png files; created when missing."
                     },
-                    "chunk_size": {"type": "integer", "minimum": 1, "maximum": 10000, "default": 10, "description": "Frames per chunk, per worker when workers>1."},
-                    "workers": {"type": "integer", "minimum": 1, "maximum": 64, "description": "Warm pool daemons to split the frames across as contiguous slices; defaults to the current pool size from pool.scale, or 1 (this session daemon) without a pool. Fewer than two available workers falls back to rendering here with a warning."},
+                    "chunk_size": {"type": "integer", "minimum": 1, "maximum": 10000, "default": 10, "description": "Frames per chunk."},
                     "width": {"type": "integer", "minimum": 4, "maximum": 65536, "description": "Render width override in pixels."},
                     "height": {"type": "integer", "minimum": 4, "maximum": 65536, "description": "Render height override in pixels."},
                     "percentage": {"type": "integer", "minimum": 1, "maximum": 32767, "description": "Resolution percentage override."},
@@ -555,7 +472,7 @@ pub fn specs() -> Vec<CommandSpec> {
                     "out_dir": {"type": "string"},
                     "frames_rendered": {"type": "integer"},
                     "frame_count": {"type": "integer", "minimum": 1, "description": "Frames the range selects."},
-                    "chunk_size": {"type": "integer", "minimum": 1, "description": "Frames per ba_render_anim call, per worker when workers>1."},
+                    "chunk_size": {"type": "integer", "minimum": 1, "description": "Frames per ba_render_anim call."},
                     "frames": {
                         "type": "array",
                         "description": "Every written frame in frame order, each with its file and image stats (as render.frame); stats absent when the file could not be read.",
@@ -581,8 +498,7 @@ pub fn specs() -> Vec<CommandSpec> {
                                 "frame_end": {"type": "integer"},
                                 "elapsed_ms": {"type": "number"},
                                 "frame_count": {"type": "integer"},
-                                "first_frame_ms": {"type": ["number", "null"], "description": "First frame of the chunk, including its render setup and shader compilation."},
-                                "worker": {"type": "integer", "description": "Worker index that rendered the chunk; present when workers>1."}
+                                "first_frame_ms": {"type": ["number", "null"], "description": "First frame of the chunk, including its render setup and shader compilation."}
                             },
                             "required": ["frame_start", "frame_end", "elapsed_ms"],
                             "additionalProperties": false
@@ -594,21 +510,15 @@ pub fn specs() -> Vec<CommandSpec> {
                     "first_render_in_session": {"type": "boolean", "description": "True when this was the first render with this engine in this daemon process."},
                     "elapsed_ms": {"type": "number", "description": "Wall time of the whole call."},
                     "video_path": {"type": ["string", "null"]},
-                    "workers": {"type": "integer", "minimum": 1, "description": "Daemons that rendered the frames (1 = this session daemon)."},
                     "engine": {"type": "string"},
                     "samples": {"type": ["integer", "null"], "description": "Samples per frame (override, else the scene's); null for Workbench."},
                     "resolution": {"type": "array", "items": {"type": "integer"}, "minItems": 3, "maxItems": 3, "description": "[width, height, percentage] the frames rendered at (overrides, else the scene's)."},
                     "device": {"type": "string", "description": "Cycles compute backend (CPU, CUDA, OPTIX, ...), or GPU for EEVEE and Workbench."},
-                    "pool_warnings": {
-                        "type": "array",
-                        "description": "Structured reasons fewer workers than requested rendered (MAX_WORKERS, VRAM_LIMIT, VRAM_UNKNOWN; see pool.scale); their messages also appear in warnings.",
-                        "items": {"type": "object", "required": ["code", "requested", "granted", "message"]}
-                    },
                     "warnings": render_warnings_schema(),
                     "blank_frames": {"type": "array", "items": {"type": "integer"}, "description": "Frames whose image has no variance (nothing rendered, or a flat frame): the ones worth looking at. Absent when none are."},
                     "more": {"type": "object", "description": "What the compact result left out and the call that returns it."}
                 },
-                "required": ["out_dir", "frames_rendered", "elapsed_ms", "workers", "engine", "samples", "resolution", "device"],
+                "required": ["out_dir", "frames_rendered", "elapsed_ms", "engine", "samples", "resolution", "device"],
                 "additionalProperties": false
             }),
             examples: vec![
@@ -622,10 +532,9 @@ pub fn specs() -> Vec<CommandSpec> {
                         "frame_end": 96,
                         "out_dir": "/tmp/shot",
                         "chunk_size": 12,
-                        "workers": 4,
                         "encode_mp4": "/tmp/shot/sequence.mp4"
                     }),
-                    note: "Parallel warm-worker chunks plus MP4 encode".into()
+                    note: "Chunked sequence plus MP4 encode".into()
                 }
             ],
             mutating: false,

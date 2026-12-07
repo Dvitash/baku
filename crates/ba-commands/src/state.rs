@@ -1,6 +1,5 @@
 use ba_protocol::shm::shm_base_dir;
 use serde::{Deserialize, Serialize};
-use serde_json::Value;
 use std::collections::BTreeMap;
 use std::path::PathBuf;
 use std::time::Instant;
@@ -9,23 +8,14 @@ use std::time::Instant;
 pub struct SnapshotMeta {
     pub name: String,
     pub path: PathBuf,
-    pub branch: String,
     pub parent: Option<String>,
     pub note: String,
     pub created_at: f64,
     pub bytes: u64,
     pub objects: usize,
-    #[serde(skip)]
-    pub digest: Value,
-}
-
-/// Scene state remembered after a health-enabled python run, diffed by the next one.
-#[derive(Debug, Clone)]
-pub struct HealthBaseline {
-    pub digest: Value,
-    pub counts: Value,
-    /// Captured just before a run (no earlier health-enabled run in this scene).
-    pub before_run: bool,
+    /// Hash of every datablock in the snapshot's uncompressed .blend, keyed by ID code and
+    /// name (crate::blend_digest::digest_blend_ids).
+    pub id_digest: BTreeMap<(String, String), u64>,
 }
 
 pub struct SessionState {
@@ -38,18 +28,11 @@ pub struct SessionState {
     pub filepath: String,
     pub snapshots: BTreeMap<String, SnapshotMeta>,
     pub snapshot_order: Vec<String>,
-    pub branches: BTreeMap<String, Option<String>>,
-    pub current_branch: String,
     pub current_snapshot: Option<String>,
     pub snapshot_seq: u64,
-    pub oracle_cache: Option<Value>,
-    pub health_baseline: Option<HealthBaseline>,
+    pub oracle_cache: Option<serde_json::Value>,
     /// Per-shot contact-sheet tiles (render.contact_sheet shots=true).
     pub shot_tiles: crate::shots::TileCache,
-    /// python.* calls of this session, reported by session.info.
-    pub python_calls: crate::python_calls::PythonCalls,
-    /// script.run's ba.step checkpoints.
-    pub script_checkpoints: crate::handlers::script::Checkpoints,
     /// Depsgraph evaluation left for the next command that needs it (see `eval`).
     pub eval_pending: Option<crate::eval::Pending>,
 }
@@ -60,8 +43,6 @@ impl SessionState {
         let pid = std::process::id();
         let shm_dir = shm_base_dir().join(format!("{}-{}", session_id, pid));
         let _ = std::fs::create_dir_all(&shm_dir);
-        let mut branches = BTreeMap::new();
-        branches.insert("main".to_string(), None);
         Self {
             session_id,
             started_at: Instant::now(),
@@ -72,15 +53,10 @@ impl SessionState {
             filepath: String::new(),
             snapshots: BTreeMap::new(),
             snapshot_order: Vec::new(),
-            branches,
-            current_branch: "main".to_string(),
             current_snapshot: None,
             snapshot_seq: 0,
             oracle_cache: None,
-            health_baseline: None,
             shot_tiles: Default::default(),
-            python_calls: crate::python_calls::PythonCalls::new(crate::python_calls::default_log()),
-            script_checkpoints: Default::default(),
             eval_pending: None,
         }
     }
@@ -91,9 +67,6 @@ impl SessionState {
         }
         self.snapshots.clear();
         self.snapshot_order.clear();
-        self.branches.clear();
-        self.branches.insert("main".to_string(), None);
-        self.current_branch = "main".to_string();
         self.current_snapshot = None;
         self.snapshot_seq = 0;
     }

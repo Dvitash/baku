@@ -19,7 +19,7 @@
 //!     after a global flag; if a command ever needs a literal parameter with a
 //!     matching name, pass it via `--json '{...}'` or after `--`.
 //!   * `--params` is an alias of `--json` except on commands that declare a
-//!     parameter named `params` (python.run_file, object.create),
+//!     parameter named `params` (script.run, custom properties),
 //!     where it is that parameter's typed flag; see `params.rs`.
 
 use crate::error::CliError;
@@ -315,7 +315,7 @@ pub fn parse(argv: &[String]) -> Result<Parsed, CliError> {
         "script" => script_invocation(rest)?,
         "mcp" => Invocation::Mcp(parse_mcp_args(&rest)?),
         "version" => Invocation::Version,
-        "job" | "pool" | "config" => {
+        "job" | "config" => {
             let (sub, tail) = rest.split_first().ok_or_else(|| {
                 CliError::parse(format!("'ba {command}' needs a subcommand")).with_hint(format!(
                     "Example: ba {command} {}.",
@@ -385,14 +385,9 @@ fn subcommand_help(command: &str, first: Option<&String>) -> Option<&'static str
             "Deprecated shorthand (use ba job.<sub>) for job.list, job.status, job.wait and job.cancel; ba describe job.wait\n",
             "shows a subcommand's parameters.\n"
         ),
-        "pool" if bare => concat!(
-            "Usage: ba pool <status|scale|prewarm> [--param value ...]\n\n",
-            "Deprecated shorthand (use ba pool.<sub>) for pool.status, pool.scale and pool.prewarm; ba describe pool.scale\n",
-            "shows a subcommand's parameters.\n"
-        ),
         "config" if bare => concat!(
             "Usage: ba config <get|set|reset> [--param value ...]\n\n",
-            "Deprecated shorthand (use ba config.<sub>) for config.get, config.set and config.reset; ba describe config.set\n",
+            "Deprecated shorthand (use ba config.<sub>) for config.get and config.set; ba describe config.set\n",
             "shows a subcommand's parameters.\n"
         ),
         _ => return None,
@@ -499,7 +494,6 @@ fn absolute(path: &str) -> std::path::PathBuf {
 fn default_subcommand(command: &str) -> &'static str {
     match command {
         "job" => "list",
-        "pool" => "status",
         _ => "get",
     }
 }
@@ -740,7 +734,7 @@ mod tests {
             other => panic!("unexpected: {other:?}"),
         }
 
-        // job / pool / config / mcp with trailing globals
+        // job / config / mcp with trailing globals
         let pj = parsed_for(&["job", "list", "--session", "s1"]);
         assert_eq!(pj.globals.session.as_deref(), Some("s1"));
         assert!(matches!(pj.invocation, Invocation::Run { ref cmd, .. } if cmd == "job.list"));
@@ -802,10 +796,6 @@ mod tests {
                 assert_eq!(cmd, "job.wait");
                 assert_eq!(args, vec!["--job-id".to_string(), "j1".to_string()]);
             }
-            other => panic!("unexpected invocation: {other:?}"),
-        }
-        match parsed_for(&["pool", "scale"]).invocation {
-            Invocation::Run { cmd, .. } => assert_eq!(cmd, "pool.scale"),
             other => panic!("unexpected invocation: {other:?}"),
         }
         let err = parse(&["job".to_string()]).expect_err("missing subcommand");

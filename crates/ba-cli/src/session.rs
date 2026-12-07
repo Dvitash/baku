@@ -165,7 +165,7 @@ pub fn ensure_session(paths: &Paths, name: &str, allow_start: bool) -> Result<Se
     })
 }
 
-/// `stopped: true` only once the daemon and its pool workers have exited; a daemon still
+/// `stopped: true` only once the daemon has exited; a daemon still
 /// exiting when the wait ends is reported as `state: "stopping"` with its pid.
 fn stop_json(name: &str, outcome: &StopOutcome, how: StopWait) -> Value {
     let mut out = json!({

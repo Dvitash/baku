@@ -366,7 +366,7 @@ pub struct Stats {
     pub cache_hits: u64,
     pub compile_ms: f64,
     /// Order-independent hash of every module file loaded (path, size, mtime): part of a
-    /// ba.step's key, so editing an imported module re-runs the steps.
+    /// The module's content fingerprint, reported in a run's detail block.
     pub fingerprint: u64,
 }
 

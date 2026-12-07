@@ -15,7 +15,7 @@ pub fn specs() -> Vec<CommandSpec> {
         name: "script.run".into(),
         category: "script".into(),
         summary: "Runs a JavaScript program in-process that edits Blender data via bpy (D, C) and calls ba commands as awaitable functions, returning one result.".into(),
-        description: "Globals: ba, bulk, bpy, D, C, globalThis, fs, params and console.\nD and C are bpy.data and bpy.context, with RNA properties, collections, ops and ID properties as in bpy.\nCollection members win over item names: use .get(name) for clashing or computed names. RNA functions take positional args or one trailing {name: value}.\nba.step(name, fn, args) checkpoints a step; a re-run skips unchanged steps.\nbulk (also ba.bulk) takes typed arrays without JSON: bulk.mesh_upload({object, positions, face_vertices, face_sizes, smooth}), bulk.vertex_groups({object, groups, mode, remove, clear}), bulk.vertex_group_weights({object, groups}).\nfs works under root (read and write) and the module paths (read only), by a relative path or an absolute one inside the base: fs.read and fs.write are UTF-8 text, fs.list, fs.exists and fs.stat work for any file, a .blend included.\nNo Python inside a script: python.run_file and ops.call of a Python operator fail with INVALID_STATE; session.info counts the attempts.\nThe program comes one way: code with the source, or path with its file, which the daemon reads (path is how MCP or the socket runs a file, and it needs no shell, so a program with quotes or $' stays intact).\nConfined VM (psychoscript) in the daemon; ba calls make no socket round trip. INVALID_STATE on a ba-daemon built with --no-default-features.".into(),
+        description: "Globals: ba, bulk, bpy, D, C, globalThis, fs, params and console.\nD and C are bpy.data and bpy.context, with RNA properties, collections, ops and ID properties as in bpy.\nCollection members win over item names: use .get(name) for clashing or computed names. RNA functions take positional args or one trailing {name: value}.\nbulk (also ba.bulk) takes typed arrays without JSON: bulk.mesh_upload({object, positions, face_vertices, face_sizes, smooth}), bulk.vertex_groups({object, groups, mode, remove, clear}), bulk.vertex_group_weights({object, groups}).\nfs works under root (read and write) and the module paths (read only), by a relative path or an absolute one inside the base: fs.read and fs.write are UTF-8 text, fs.list, fs.exists and fs.stat work for any file, a .blend included.\nPython is not available inside a script: the VM has no Python runtime, and bpy.ops operators that run Python are refused.\nThe program comes one way: code with the source, or path with its file, which the daemon reads (path is how MCP or the socket runs a file, and it needs no shell, so a program with quotes or $' stays intact).\nConfined VM (psychoscript) in the daemon; ba calls make no socket round trip. INVALID_STATE on a ba-daemon built with --no-default-features.".into(),
         side_effects: "Whatever the called commands and direct bpy writes change.".into(),
         cost_hint: "The called commands' own time plus small per-call VM overhead.".into(),
         params_schema: json!({
@@ -71,7 +71,7 @@ pub fn specs() -> Vec<CommandSpec> {
                 "detail": {
                     "type": "boolean",
                     "default": false,
-                    "description": "Include logs, per-command call counts and times, steps and modules."
+                    "description": "Include logs, per-command call counts and times, and modules."
                 },
                 "full_result": {
                     "type": "boolean",
@@ -97,9 +97,7 @@ pub fn specs() -> Vec<CommandSpec> {
                         "calls": {"type": "integer", "minimum": 0, "description": "ba calls made."},
                         "errors": {"type": "integer", "minimum": 0, "description": "ba calls that failed, caught or not."},
                         "logs": {"type": "integer", "minimum": 0, "description": "console lines, in detail.logs."},
-                        "elapsed_ms": {"type": "number", "description": "Wall time of the whole program."},
-                        "steps_run": {"type": "integer", "minimum": 0, "description": "ba.step steps run; present when there were steps."},
-                        "steps_skipped": {"type": "integer", "minimum": 0, "description": "ba.step steps skipped from their checkpoint."}
+                        "elapsed_ms": {"type": "number", "description": "Wall time of the whole program."}
                     },
                     "required": ["calls", "errors", "logs", "elapsed_ms"]
                 },
@@ -110,8 +108,8 @@ pub fn specs() -> Vec<CommandSpec> {
                 "files": {"type": "array", "items": {"type": "string"}, "description": "Image, video and .blend paths the commands wrote or returned plus files fs.write wrote; at most 20 from commands."},
                 "changed": {
                     "type": "object",
-                    "description": "Present when the run changed the scene: objects and materials, each {added, removed, renamed, changed} counts with up to 10 names.",
-                    "properties": {"objects": {"type": "object"}, "materials": {"type": "object"}}
+                    "description": "Present when the run changed the scene: objects and materials with added/removed/changed counts and up to 10 names; every other datablock kind under datablocks.",
+                    "properties": {"objects": {"type": "object"}, "materials": {"type": "object"}, "datablocks": {"type": "object"}}
                 },
                 "problems": {
                     "type": "object",
@@ -164,7 +162,6 @@ pub fn specs() -> Vec<CommandSpec> {
                             },
                             "required": ["count", "elapsed_ms", "commands"]
                         },
-                        "steps": {"type": "array", "items": {"type": "object", "properties": {"name": {"type": "string"}, "how": {"enum": ["run", "skipped"]}}, "required": ["name", "how"]}},
                         "modules": {
                             "type": "object",
                             "description": "Present when the program imported module files.",
@@ -176,7 +173,7 @@ pub fn specs() -> Vec<CommandSpec> {
                             "required": ["loaded", "cache_hits", "compile_ms"]
                         }
                     },
-                    "required": ["logs", "calls", "steps"]
+                    "required": ["logs", "calls"]
                 }
             },
             "required": ["summary", "result", "truncated"],
@@ -188,16 +185,16 @@ pub fn specs() -> Vec<CommandSpec> {
                 note: "Read the scene and return the mesh names".into(),
             },
             CommandExample {
-                params: json!({"code": "for (const [i, name] of params.names.entries()) {\n  await ba.object.create({type: 'cube', name, location: [i * 2, 0, 0]});\n}\nreturn (await ba.scene.inspect({})).objects.length;", "params": {"names": ["A", "B", "C"]}}),
-                note: "Create objects in a loop from caller data".into(),
+                params: json!({"code": "for (const [i, name] of params.names.entries()) {\n  const ob = D.objects[name];\n  ob.location[0] = i * 2;\n}\nreturn (await ba.scene.inspect({})).objects.length;", "params": {"names": ["A", "B", "C"]}}),
+                note: "Edit objects in a loop from caller data through D".into(),
             },
             CommandExample {
                 params: json!({"code": "try {\n  await ba.scene.object_inspect({name: 'Missing'});\n} catch (e) {\n  return {code: e.code, hint: e.fix_hint};\n}"}),
                 note: "Branch on a command's error code".into(),
             },
             CommandExample {
-                params: json!({"code": "await ba.step('blockout', async () => {\n  for (const name of ['A', 'B']) await ba.object.create({type: 'cube', name});\n});\nawait ba.step('materials', async (m) => {\n  await ba.material.create({name: m.name});\n}, {name: 'Red'});\nreturn 'ok';"}),
-                note: "Checkpointed steps: a re-run skips the unchanged steps".into(),
+                params: json!({"code": "await ba.snapshot.save({name: 'before'});\nD.objects['Cube'].location[2] = 1;\nawait ba.session.save({path: '/tmp/out.blend'});\nreturn 'ok';"}),
+                note: "Checkpoint, edit data in place, then save".into(),
             },
         ],
         mutating: true,

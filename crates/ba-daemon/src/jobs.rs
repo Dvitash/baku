@@ -75,8 +75,6 @@ impl JobState {
 pub enum JobKind {
     /// Any registered command, dispatched exactly like a synchronous request.
     Command,
-    /// `pool.prewarm`: tiny render to warm Vulkan/Cycles pipelines.
-    Prewarm,
     /// `daemon.selftest`: CPU-only, stepwise job used to exercise the queue.
     SelfTest { steps: i32, step_ms: u64 },
 }
@@ -85,7 +83,6 @@ impl JobKind {
     pub fn label(&self) -> &'static str {
         match self {
             JobKind::Command => "command",
-            JobKind::Prewarm => "prewarm",
             JobKind::SelfTest { .. } => "selftest",
         }
     }

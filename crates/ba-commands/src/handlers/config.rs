@@ -1,4 +1,4 @@
-//! `config.get` / `config.set` / `config.reset`: inspect and persist BaConfig (RS-15).
+//! `config.get` / `config.set`: inspect and persist BaConfig (RS-15).
 //!
 //! The daemon owns one live `BaConfig` for the whole session, so these handlers are
 //! the only supported way to change session defaults (cycles_device, timeouts,
@@ -27,22 +27,17 @@ use std::path::{Path, PathBuf};
 use std::sync::RwLock;
 use std::sync::atomic::{AtomicU64, Ordering};
 
-/// Every key accepted by `config.set` / `config.reset`.
+/// Every key accepted by `config.set`.
 pub const KEYS: &[&str] = &[
     "gpu",
     "default_engine",
     "cycles_device",
-    "pool_size",
-    "max_workers",
-    "prewarm_shaders",
     "cache_dir",
     "default_timeout_ms",
-    "python_timeout_ms",
     "idle_shutdown_secs",
     "log_level",
     "inline_thumbnail_max_dim",
     "gl_shader_cache_size",
-    "python_health",
     "gpu_slots",
     "gpu_min_free_mib",
     "gpu_slot_prefix",
@@ -57,12 +52,8 @@ pub const ENV_KEYS: &[(&str, &str)] = &[
     ("BLENDER_AGENT_GPU", "gpu"),
     ("BLENDER_AGENT_DEFAULT_ENGINE", "default_engine"),
     ("BLENDER_AGENT_CYCLES_DEVICE", "cycles_device"),
-    ("BLENDER_AGENT_POOL_SIZE", "pool_size"),
-    ("BLENDER_AGENT_MAX_WORKERS", "max_workers"),
-    ("BLENDER_AGENT_PREWARM_SHADERS", "prewarm_shaders"),
     ("BLENDER_AGENT_CACHE_DIR", "cache_dir"),
     ("BLENDER_AGENT_DEFAULT_TIMEOUT_MS", "default_timeout_ms"),
-    ("BLENDER_AGENT_PYTHON_TIMEOUT_MS", "python_timeout_ms"),
     ("BLENDER_AGENT_IDLE_SHUTDOWN_SECS", "idle_shutdown_secs"),
     ("BLENDER_AGENT_LOG_LEVEL", "log_level"),
     (
@@ -70,7 +61,6 @@ pub const ENV_KEYS: &[(&str, &str)] = &[
         "inline_thumbnail_max_dim",
     ),
     ("BLENDER_AGENT_GL_SHADER_CACHE_SIZE", "gl_shader_cache_size"),
-    ("BLENDER_AGENT_PYTHON_HEALTH", "python_health"),
     ("BLENDER_AGENT_GPU_SLOTS", "gpu_slots"),
     ("BLENDER_AGENT_GPU_MIN_FREE_MIB", "gpu_min_free_mib"),
     ("BLENDER_AGENT_GPU_SLOT_PREFIX", "gpu_slot_prefix"),
@@ -210,10 +200,7 @@ fn parse_env_value(key: &str, raw: &str) -> Option<Value> {
                 .map(|p| p.to_string_lossy().into_owned())
                 .collect::<Vec<_>>()
         )),
-        "pool_size"
-        | "max_workers"
-        | "default_timeout_ms"
-        | "python_timeout_ms"
+        "default_timeout_ms"
         | "idle_shutdown_secs"
         | "inline_thumbnail_max_dim"
         | "gl_shader_cache_size"
@@ -222,13 +209,11 @@ fn parse_env_value(key: &str, raw: &str) -> Option<Value> {
         | "gpu_wait_timeout_ms"
         | "script_max_source_bytes" => raw.trim().parse::<u64>().ok().map(|n| json!(n)),
         "gpu" => ba_protocol::GpuMode::parse(raw).map(ba_protocol::GpuMode::to_json),
-        "prewarm_shaders" | "python_health" | "gpu_slots_for_cpu_renders" => {
-            match raw.trim().to_ascii_lowercase().as_str() {
-                "1" | "true" | "yes" | "on" => Some(json!(true)),
-                "0" | "false" | "no" | "off" => Some(json!(false)),
-                _ => None,
-            }
-        }
+        "gpu_slots_for_cpu_renders" => match raw.trim().to_ascii_lowercase().as_str() {
+            "1" | "true" | "yes" | "on" => Some(json!(true)),
+            "0" | "false" | "no" | "off" => Some(json!(false)),
+            _ => None,
+        },
         "cache_dir" | "gpu_slot_prefix" => {
             if raw.trim().is_empty() {
                 Some(Value::Null)
@@ -300,10 +285,6 @@ pub fn apply_update(cfg: &mut BaConfig, key: &str, value: &Value) -> Result<(), 
             )?
         }
         "cycles_device" => cfg.cycles_device = as_choice(key, value, ba_protocol::CYCLES_DEVICES)?,
-        "pool_size" => cfg.pool_size = as_number(key, value, 0, 64)? as usize,
-        "max_workers" => cfg.max_workers = as_number(key, value, 1, 64)? as usize,
-        "prewarm_shaders" => cfg.prewarm_shaders = as_boolean(key, value)?,
-        "python_health" => cfg.python_health = as_boolean(key, value)?,
         "script_module_paths" => {
             let list = value
                 .as_array()
@@ -321,7 +302,6 @@ pub fn apply_update(cfg: &mut BaConfig, key: &str, value: &Value) -> Result<(), 
             }
         }
         "default_timeout_ms" => cfg.default_timeout_ms = as_number(key, value, 1, 86_400_000)?,
-        "python_timeout_ms" => cfg.python_timeout_ms = as_number(key, value, 1, 86_400_000)?,
         "idle_shutdown_secs" => cfg.idle_shutdown_secs = as_number(key, value, 0, 604_800)?,
         "log_level" => {
             cfg.log_level = as_choice(key, value, &["trace", "debug", "info", "warn", "error"])?
@@ -368,12 +348,12 @@ pub fn apply_update(cfg: &mut BaConfig, key: &str, value: &Value) -> Result<(), 
 /// Every documented form is accepted:
 ///
 /// ```json
-/// {"values": {"pool_size": 4}}
-/// {"key": "pool_size", "value": 4}
-/// {"pool_size": 4}
+/// {"values": {"gpu_slots": 4}}
+/// {"key": "gpu_slots", "value": 4}
+/// {"gpu_slots": 4}
 /// ```
 ///
-/// `{"config": {"pool_size": 4}}` is an undocumented alias of `values` kept
+/// `{"config": {"gpu_slots": 4}}` is an undocumented alias of `values` kept
 /// for backwards compatibility.
 pub fn parse_updates(params: &Value) -> Result<BTreeMap<String, Value>, CommandError> {
     let mut updates = BTreeMap::new();
@@ -398,7 +378,7 @@ pub fn parse_updates(params: &Value) -> Result<BTreeMap<String, Value>, CommandE
                 ErrorCode::ValidationError,
                 "config.value is required when config.key is set",
             )
-            .with_hint("Example: {\"key\": \"pool_size\", \"value\": 4}")
+            .with_hint("Example: {\"key\": \"gpu_slots\", \"value\": 4}")
         })?;
         updates.insert(key.to_string(), value);
     }
@@ -458,7 +438,7 @@ pub fn persist_keys_to(
             Ok(Value::Object(map)) => map,
             Ok(_) | Err(_) => {
                 return Err(format!(
-                    "{} is not a JSON object; fix it or delete it with config.reset delete_file: true",
+                    "{} is not a JSON object; fix or remove it",
                     path.display()
                 ));
             }
@@ -549,6 +529,7 @@ pub fn persist_config(
     Ok((path, bytes))
 }
 
+#[allow(dead_code)]
 fn reset_keys(cfg: &mut BaConfig, keys: Option<&[String]>) -> Result<(), CommandError> {
     let Some(keys) = keys else {
         *cfg = BaConfig::default();
@@ -666,53 +647,9 @@ fn handle_set(ctx: &mut CommandContext<'_>, params: &Value) -> Result<Value, Com
     }))
 }
 
-fn handle_reset(ctx: &mut CommandContext<'_>, params: &Value) -> Result<Value, CommandError> {
-    let keys: Option<Vec<String>> = params.get("keys").and_then(|v| v.as_array()).map(|list| {
-        list.iter()
-            .filter_map(|v| v.as_str().map(str::to_string))
-            .collect()
-    });
-    let mut next = ctx.config.clone();
-    reset_keys(&mut next, keys.as_deref())?;
-    *ctx.config = next;
-
-    let delete_file = params
-        .get("delete_file")
-        .and_then(|v| v.as_bool())
-        .unwrap_or(false);
-    let mut deleted = false;
-    if delete_file {
-        let path = config_path();
-        if path.exists() {
-            fs::remove_file(&path).map_err(|e| {
-                CommandError::new(
-                    ErrorCode::InternalError,
-                    format!("Failed to delete {}: {}", path.display(), e),
-                )
-            })?;
-            deleted = true;
-        }
-    }
-    let persist = !delete_file && params.get("persist").and_then(Value::as_bool) == Some(true);
-    let reset: Vec<&str> = match &keys {
-        Some(keys) => keys.iter().map(String::as_str).collect(),
-        None => KEYS.to_vec(),
-    };
-    let (persisted, path, bytes, persist_error) = persist_outcome(ctx.config, persist, &[], &reset);
-    Ok(json!({
-        "config": ctx.config,
-        "reset": reset,
-        "deleted": deleted,
-        "persisted": persisted,
-        "path": path,
-        "bytes": bytes,
-        "persist_error": persist_error,
-    }))
-}
-
 /// True for the commands this module owns.
 pub fn is_control(cmd: &str) -> bool {
-    matches!(cmd, "config.get" | "config.set" | "config.reset")
+    matches!(cmd, "config.get" | "config.set")
 }
 
 /// Daemon-side entry point: validates against the spec when one is registered,
@@ -731,7 +668,6 @@ pub fn control(
     Some(match cmd {
         "config.get" => handle_get(ctx, params),
         "config.set" => handle_set(ctx, params),
-        "config.reset" => handle_reset(ctx, params),
         _ => unreachable!(),
     })
 }
@@ -739,7 +675,6 @@ pub fn control(
 pub fn register(reg: &mut HandlerRegistry) {
     reg.register("config.get", handle_get);
     reg.register("config.set", handle_set);
-    reg.register("config.reset", handle_reset);
 }
 
 #[cfg(test)]

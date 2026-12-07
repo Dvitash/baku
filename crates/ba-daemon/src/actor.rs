@@ -16,7 +16,7 @@
 //! job), with no request in flight and no job queued or running, the loop returns,
 //! the engine is dropped (`ba_shutdown`) and VRAM is released; the socket file is
 //! removed by `serve_session_with`. Liveness and monitoring calls answered on the
-//! control plane (`session.ping`, `config.get`, `pool.status`, `job.*`) are not
+//! control plane (`session.ping`, `config.get`, `job.*`) are not
 //! work and an open but silent connection is not either, so neither `ba daemon
 //! status`/`ba daemon list` polling nor a connected-but-unused client keeps a
 //! session (and its VRAM) alive.
@@ -90,42 +90,39 @@ impl Actor {
         } else {
             req.params.clone()
         };
-        let result =
-            if handlers::config::is_control(&req.cmd) || handlers::pool::is_control(&req.cmd) {
-                // Pool commands hand the scene to workers: evaluate what is pending first.
-                if let Err(error) = ba_commands::eval::flush(&self.engine, &mut self.state) {
-                    let elapsed = started.elapsed().as_secs_f64() * 1000.0;
-                    return Response::err(req.id.clone(), error.to_body(), elapsed);
-                }
-                let names = self.handlers.names();
-                let gpu = handlers::gpu::settings(&self.config, self.engine.gpu_enabled());
-                let mut ctx = CommandContext {
-                    engine: &self.engine,
-                    state: &mut self.state,
-                    config: &mut self.config,
-                    registry: &self.specs,
-                    registered_commands: &names,
-                };
-                handlers::gpu::run_command(gpu, || {
-                    handlers::config::control(&req.cmd, &mut ctx, &params)
-                        .or_else(|| handlers::pool::control(&req.cmd, &mut ctx, &params))
-                        .unwrap_or_else(|| {
-                            Err(CommandError::new(
-                                ErrorCode::InternalError,
-                                format!("No control handler for '{}'", req.cmd),
-                            ))
-                        })
-                })
-            } else {
-                self.handlers.dispatch(
-                    &req.cmd,
-                    &params,
-                    &self.engine,
-                    &mut self.state,
-                    &mut self.config,
-                    &self.specs,
-                )
+        let result = if handlers::config::is_control(&req.cmd) {
+            // Config commands may consult scene state: evaluate what is pending first.
+            if let Err(error) = ba_commands::eval::flush(&self.engine, &mut self.state) {
+                let elapsed = started.elapsed().as_secs_f64() * 1000.0;
+                return Response::err(req.id.clone(), error.to_body(), elapsed);
+            }
+            let names = self.handlers.names();
+            let gpu = handlers::gpu::settings(&self.config, self.engine.gpu_enabled());
+            let mut ctx = CommandContext {
+                engine: &self.engine,
+                state: &mut self.state,
+                config: &mut self.config,
+                registry: &self.specs,
+                registered_commands: &names,
             };
+            handlers::gpu::run_command(gpu, || {
+                handlers::config::control(&req.cmd, &mut ctx, &params).unwrap_or_else(|| {
+                    Err(CommandError::new(
+                        ErrorCode::InternalError,
+                        format!("No control handler for '{}'", req.cmd),
+                    ))
+                })
+            })
+        } else {
+            self.handlers.dispatch(
+                &req.cmd,
+                &params,
+                &self.engine,
+                &mut self.state,
+                &mut self.config,
+                &self.specs,
+            )
+        };
         let elapsed = started.elapsed().as_secs_f64() * 1000.0;
         match result {
             Ok(value) => Response::ok(req.id.clone(), value, elapsed),
@@ -137,15 +134,6 @@ impl Actor {
         match &job.kind {
             JobKind::Command => self.handlers.dispatch(
                 &job.cmd,
-                &job.params,
-                &self.engine,
-                &mut self.state,
-                &mut self.config,
-                &self.specs,
-            ),
-            // Through the handler, so a background prewarm warms the pool's workers too.
-            JobKind::Prewarm => self.handlers.dispatch(
-                "pool.prewarm",
                 &job.params,
                 &self.engine,
                 &mut self.state,
@@ -222,19 +210,6 @@ impl Actor {
         self.queue.finish(&job_id, outcome);
         log(&format!("job {} {} in {:.1} ms", job_id, label, elapsed));
     }
-
-    fn submit_startup_prewarm(&self) {
-        let job = self.queue.submit(crate::jobs::NewJob {
-            cmd: "pool.prewarm".to_string(),
-            name: Some("startup prewarm".to_string()),
-            params: json!({"mode": "workbench", "frames": 1, "force": true}),
-            kind: JobKind::Prewarm,
-            session_id: self.state.session_id.clone(),
-            total_frames: 1,
-            gpu_admitted: false,
-        });
-        log(&format!("queued startup prewarm as {}", job.id));
-    }
 }
 
 fn stopping(actor: &Actor, shared: &Shared) -> bool {
@@ -291,8 +266,6 @@ pub(crate) fn run(
             error
         ));
     }
-    handlers::pool::set_worker_index(opts.pool_index);
-    handlers::pool::set_gpu_enabled(opts.gpu);
     // Session start: resolve Cycles' compute device type, so scene.cycles.device decides every
     // Cycles render from the first call. It takes no GPU slot.
     handlers::render::init_cycles_device(&engine, &config);
@@ -308,17 +281,13 @@ pub(crate) fn run(
         opts: opts.clone(),
     };
     log(&format!(
-        "session '{}' ready (gpu={}, idle_shutdown={:?}, pool_index={:?}, config={})",
+        "session '{}' ready (gpu={}, idle_shutdown={:?}, config={})",
         opts.session_id,
         opts.gpu,
         actor.idle_limit(),
-        opts.pool_index,
         status.path.display()
     ));
     shared.publish_config(&actor.config);
-    if opts.prewarm_on_start && opts.gpu {
-        actor.submit_startup_prewarm();
-    }
 
     let reason: &str = loop {
         match rx.recv_timeout(Duration::from_millis(200)) {
@@ -350,8 +319,6 @@ pub(crate) fn run(
             JobOutcome::Cancelled("Daemon shut down before the job could run".to_string()),
         );
     }
-    // Workers stop with their session (the engine is still alive: nothing here renders).
-    handlers::pool::shutdown_workers();
     // Stop honouring cross-thread cancel before the engine is dropped below.
     cmd_jobs::set_engine_ready(false);
     log(&format!(

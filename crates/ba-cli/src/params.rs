@@ -14,8 +14,8 @@
 //!   or `@file`. Several of them deep-merge in argv order, the later one winning per key.
 //! * Typed flags override that object per key wherever they stand on the line, and every other
 //!   key of the object is kept.
-//! * On a command that declares a parameter named `params` (python.run_file,
-//!   object.create), `--params` is that parameter's typed flag; pass the whole object with `--json`.
+//! * On a command that declares a parameter named `params` (script.run, session.open),
+//!   `--params` is that parameter's typed flag; pass the whole object with `--json`.
 //! * Flag names are the schema's parameter names, snake_case (`--full_result`, `--module_paths`);
 //!   a hyphenated spelling is refused with a hint naming the snake_case flag.
 //!
@@ -396,7 +396,7 @@ fn unknown_parameter(spec: &CommandSpec, key: &str, supplied: &Map<String, Value
         .and_then(Value::as_object);
     // Every parameter the caller has not supplied, the closest to the unknown key first.
     let available = ba_spec::accepted_params(key, properties, Some(supplied));
-    // A key of a nested object (object.create's params) passed at the top level.
+    // A key of a nested object (script.run's params) passed at the top level.
     let name = key.split('.').next().unwrap_or(key);
     let owner = spec
         .params_schema

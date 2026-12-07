@@ -19,17 +19,6 @@ pub fn compact(cmd: &str, params: &Value, out: &mut Value) {
         // compact: true only skips the string walk in the handler; the result is shaped like
         // the default one, so a summary call never costs more bytes than no flag at all.
         "scene.inspect" => scene_inspect(obj, params),
-        "object.create" | "object.set" => object_summary(obj),
-        "object.duplicate" => {
-            obj.remove("source");
-            drop_unset(obj, &["linked", "data", "vertices", "polygons"]);
-            drop_default(obj, "location", &json!([0, 0, 0]));
-        }
-        "nodegraph.apply" | "compositor.apply" => graph_apply(obj, params),
-        "material.create" => material_create(obj),
-        "camera.configure" => camera_configure(obj),
-        "light.configure" => light_configure(obj),
-        "rig.define_controls" => define_controls(obj),
         "render.contact_sheet" => contact_sheet(obj, params),
         "render.sequence" => sequence(obj, params),
         _ => {}
@@ -118,156 +107,6 @@ fn transform_defaults(obj: &mut Map<String, Value>) {
     drop_default(obj, "scale", &json!([1, 1, 1]));
 }
 
-/// object.create / object.set: no echoed primitive, unset fields, default transform, rotation
-/// mode or collection, nor a collections list that only repeats collection.
-fn object_summary(obj: &mut Map<String, Value>) {
-    obj.remove("primitive");
-    if obj.get("collections") == obj.get("collection").map(|c| json!([c])).as_ref() {
-        obj.remove("collections");
-    }
-    drop_unset(
-        obj,
-        &[
-            "parent",
-            "parent_bone",
-            "hide_render",
-            "hide_viewport",
-            "data",
-            "smooth",
-            "materials",
-            "custom_props",
-        ],
-    );
-    transform_defaults(obj);
-    drop_default(obj, "rotation_mode", &json!("XYZ"));
-    drop_default(obj, "collection", &json!("Scene Collection"));
-}
-
-/// The tree's name, node and link counts and what the call created, updated or removed; no
-/// node, link or interface listing (nodegraph.inspect reads them), nothing that repeats the
-/// request.
-fn graph_apply(obj: &mut Map<String, Value>, params: &Value) {
-    for key in [
-        "nodes",
-        "links",
-        "interface",
-        "node_tree_type",
-        "mode",
-        "target_type",
-    ] {
-        obj.remove(key);
-    }
-    if obj.get("target") == params.get("target") || obj.get("target") == obj.get("node_tree") {
-        obj.remove("target");
-    }
-    drop_unset(obj, &["created_nodes", "updated_nodes"]);
-    for key in ["object", "modifier"] {
-        drop_default(obj, key, &json!(""));
-    }
-    drop_default(obj, "removed_nodes", &json!(0));
-    if let Some(tree) = obj.get("node_tree").and_then(Value::as_str) {
-        let target_type = params
-            .get("target_type")
-            .and_then(Value::as_str)
-            .unwrap_or("compositor");
-        let target = params.get("target").and_then(Value::as_str).unwrap_or(tree);
-        let mut call = json!({"target_type": target_type, "target": target});
-        if target_type == "geometry_nodes"
-            && let Some(modifier) = obj
-                .get("modifier")
-                .or_else(|| params.get("modifier"))
-                .and_then(Value::as_str)
-                .filter(|m| !m.is_empty())
-        {
-            call["modifier"] = json!(modifier);
-        }
-        more(
-            obj,
-            "the node, link and interface listing",
-            "nodegraph.inspect",
-            call,
-        );
-    }
-}
-
-/// Principled values that differ from the BSDF's defaults, bump settings only when enabled.
-fn material_create(obj: &mut Map<String, Value>) {
-    if obj.get("bump").is_some_and(|b| b["enabled"] != json!(true)) {
-        obj.remove("bump");
-    }
-    drop_unset(obj, &["objects"]);
-    if let Some(Value::Object(principled)) = obj.get_mut("principled") {
-        for (key, default) in [
-            ("alpha", json!(1)),
-            ("coat_weight", json!(0)),
-            ("emission_color", json!([1, 1, 1, 1])),
-            ("emission_strength", json!(0)),
-            ("ior", json!(1.5)),
-            ("metallic", json!(0)),
-            ("roughness", json!(0.5)),
-            ("subsurface_weight", json!(0)),
-        ] {
-            drop_default(principled, key, &default);
-        }
-        // Blender's default 0.005 comes back as its f32 value.
-        if principled
-            .get("subsurface_scale")
-            .and_then(Value::as_f64)
-            .is_some_and(|v| (v - 0.005).abs() < 1e-6)
-        {
-            principled.remove("subsurface_scale");
-        }
-    }
-}
-
-/// Camera settings that differ from a new camera's, depth of field only when enabled.
-fn camera_configure(obj: &mut Map<String, Value>) {
-    if obj.get("camera") == obj.get("name") {
-        obj.remove("camera");
-    }
-    if obj.get("dof").is_some_and(|d| d["enabled"] != json!(true)) {
-        obj.remove("dof");
-    }
-    drop_unset(obj, &["created"]);
-    for (key, default) in [
-        ("type", json!("PERSP")),
-        ("clip_start", json!(0.1)),
-        ("clip_end", json!(1000)),
-        ("sensor_width", json!(36)),
-        ("ortho_scale", json!(6)),
-        ("shift_x", json!(0)),
-        ("shift_y", json!(0)),
-    ] {
-        drop_default(obj, key, &default);
-    }
-    transform_defaults(obj);
-}
-
-/// Light settings without unset ones or defaults.
-fn light_configure(obj: &mut Map<String, Value>) {
-    if obj.get("light") == obj.get("name") {
-        obj.remove("light");
-    }
-    drop_unset(
-        obj,
-        &[
-            "created",
-            "angle_degrees",
-            "shape",
-            "size",
-            "size_y",
-            "spot_blend",
-            "spot_size_degrees",
-        ],
-    );
-    drop_default(obj, "color", &json!([1, 1, 1]));
-    drop_default(obj, "use_shadow", &json!(true));
-    transform_defaults(obj);
-}
-
-/// The sheet, its cells.json sidecar (labels, shots, cameras, per-cell luminance), what it shows
-/// and how long it took; render timings, layout settings, sheet statistics and the shot and
-/// cache reports only with detail.
 fn contact_sheet(obj: &mut Map<String, Value>, params: &Value) {
     const KEEP: [&str; 11] = [
         "path",
@@ -331,7 +170,7 @@ fn sequence(obj: &mut Map<String, Value>, params: &Value) {
     if !blank.is_empty() {
         obj.insert("blank_frames".into(), json!(blank));
     }
-    drop_unset(obj, &["warnings", "pool_warnings", "video_path"]);
+    drop_unset(obj, &["warnings", "video_path"]);
     if obj
         .get("gpu_wait_ms")
         .and_then(Value::as_f64)
@@ -351,35 +190,6 @@ fn sequence(obj: &mut Map<String, Value>, params: &Value) {
 
 /// Each control without default UI metadata (step 1, subtype NONE, precision 3, soft limits
 /// equal to the hard ones, a value equal to the default); no empty lists or echoed object.
-fn define_controls(obj: &mut Map<String, Value>) {
-    obj.remove("object");
-    drop_unset(obj, &["updated", "created", "created_object"]);
-    if let Some(Value::Array(controls)) = obj.get_mut("controls") {
-        for control in controls.iter_mut().filter_map(Value::as_object_mut) {
-            drop_default(control, "step", &json!(1));
-            drop_default(control, "subtype", &json!("NONE"));
-            drop_default(control, "precision", &json!(3));
-            for (soft, hard) in [("soft_min", "min"), ("soft_max", "max")] {
-                if control
-                    .get(soft)
-                    .zip(control.get(hard))
-                    .is_some_and(|(a, b)| same(a, b))
-                {
-                    control.remove(soft);
-                }
-            }
-            if control
-                .get("value")
-                .zip(control.get("default"))
-                .is_some_and(|(a, b)| same(a, b))
-            {
-                control.remove("value");
-            }
-        }
-    }
-}
-
-/// Whether the caller asked for the full result.
 pub fn wants_detail(params: &Value) -> bool {
     params.get("detail").and_then(Value::as_bool) == Some(true)
 }

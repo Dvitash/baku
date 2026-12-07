@@ -10,7 +10,7 @@
 //! * **Spawn** (RS-14 supervisor, RS-16 CLI):
 //!   ```text
 //!   ba-daemon --socket PATH --session NAME [--token T] [--gpu] [--idle-shutdown SECS]
-//!             [--pool-index N] [--owner-pid PID] [--config PATH] [--warm] [--max-jobs N]
+//!             [--config PATH] [--max-jobs N]
 //!   ```
 //!   Prints `READY <socket>` once the socket is bound (before serving). The socket
 //!   directory is created 0700 and the socket is 0600.
@@ -31,17 +31,12 @@
 //! * **GPU when available**: `--gpu` (ba-daemon decides from BLENDER_AGENT_GPU, else config
 //!   gpu, auto by default = when a usable GPU device exists). Without it Blender is
 //!   initialised with `init_gpu = 0`: no Vulkan device, no OptiX context. With it the GPU
-//!   module still initialises lazily, so an idle daemon holds no VRAM. `pool.status.gpu` and
-//!   session.info gpu (with its reason) report the choice, and `pool.prewarm` declines to warm
-//!   shaders in a GPU-less daemon.
+//!   module still initialises lazily, so an idle daemon holds no VRAM. session.info gpu (with
+//!   its reason) reports the choice.
 //!
 //! `daemon.selftest` is an internal, spec-less diagnostic job (submit with
 //! `"background": true`): it sleeps in steps, publishes progress and honours
 //! cancellation, which lets queue/progress/cancel be tested without a GPU.
-//! * **Worker pool**: `pool.scale` makes this daemon start warm worker daemons through
-//!   ba-supervisor (see `ba_commands::handlers::pool`). Workers run with
-//!   `--pool-index N --owner-pid <this pid>`; a worker whose owner pid disappears shuts
-//!   itself down, and this daemon stops its workers before it exits.
 //! * **Idle shutdown**: with `idle_shutdown_secs > 0` (config, or
 //!   `--idle-shutdown`), no client connections and no queued/running jobs, the
 //!   actor returns, the engine is dropped (`ba_shutdown`) releasing VRAM, and the
@@ -79,15 +74,8 @@ pub struct ServerOptions {
     pub gpu: bool,
     /// Overrides `config.idle_shutdown_secs`; `Some(Duration::ZERO)` disables idle shutdown.
     pub idle_shutdown: Option<Duration>,
-    /// Warm worker slot in the supervisor's pool (`--pool-index`).
-    pub pool_index: Option<usize>,
-    /// Session daemon that owns this pool worker (`--owner-pid`): when that process is
-    /// gone, this daemon shuts itself down.
-    pub owner_pid: Option<u32>,
     /// Config file to load/persist instead of the user default.
     pub config_path: Option<PathBuf>,
-    /// Queue a small shader prewarm job after startup (requires `gpu = true`).
-    pub prewarm_on_start: bool,
     /// Finished jobs kept for `job.list` / `job.status` before trimming.
     pub max_jobs_retained: usize,
     /// Optional log level override applied before the config file is loaded.
@@ -102,10 +90,7 @@ impl Default for ServerOptions {
             token: None,
             gpu: false,
             idle_shutdown: None,
-            pool_index: None,
-            owner_pid: None,
             config_path: None,
-            prewarm_on_start: false,
             max_jobs_retained: 256,
             log_level: None,
         }
@@ -164,7 +149,7 @@ pub fn gl_shader_cache_size_default(
 /// Serve one session on `socket_path` with the classic four-argument API.
 ///
 /// `init_gpu` maps to [`ServerOptions::gpu`]; every other option takes its
-/// default (idle timeout from `BaConfig`, user config file, no pool slot).
+/// default (idle timeout from `BaConfig`, user config file).
 pub fn serve_session(
     socket_path: &Path,
     session_id: &str,
@@ -213,13 +198,11 @@ pub fn serve_session_with(opts: ServerOptions) -> Result<(), String> {
         session_id.clone(),
         queue.clone(),
         engine.version(),
+        opts.gpu,
     ));
     ba_commands::handlers::jobs::install_backend(Arc::new(DaemonBackend::new(queue)));
 
     let (tx, rx) = mpsc::channel::<ActorMsg>();
-    if let Some(owner) = opts.owner_pid {
-        watch_owner(owner, Arc::clone(&shared), tx.clone(), socket_path.clone());
-    }
     let accept_shared = Arc::clone(&shared);
     let accept_tx = tx.clone();
     let accept_opts = Arc::new(opts.clone());
@@ -260,58 +243,10 @@ fn runtime_root_from_socket(socket_path: &Path) -> Option<PathBuf> {
     dir.parent().map(Path::to_path_buf)
 }
 
-/// Start time of `pid` in clock ticks since boot (field 22 of /proc/<pid>/stat), so a
-/// reused pid is not mistaken for the owner.
-fn process_start_ticks(pid: u32) -> Option<u64> {
-    let raw = std::fs::read_to_string(format!("/proc/{pid}/stat")).ok()?;
-    let (_, rest) = raw.rsplit_once(')')?;
-    rest.split_whitespace().nth(19)?.parse().ok()
-}
-
-/// True while the owner process (same pid and start time) is alive and not a zombie.
-fn owner_alive(pid: u32, started: Option<u64>) -> bool {
-    ba_supervisor::pid_alive(pid) && started.is_some() && process_start_ticks(pid) == started
-}
-
-/// Pool worker side of the ownership contract: shut down when the session daemon that
-/// spawned this worker is gone (crash, SIGKILL), like session.shutdown, and exit hard if
-/// a render ignores the cancel for 10 s.
-fn watch_owner(owner: u32, shared: Arc<Shared>, tx: mpsc::Sender<ActorMsg>, socket: PathBuf) {
-    let started = process_start_ticks(owner);
-    thread::spawn(move || {
-        while owner_alive(owner, started) {
-            if shared.shutdown.load(Ordering::SeqCst) {
-                return;
-            }
-            thread::sleep(Duration::from_millis(250));
-        }
-        eprintln!("[ba-daemon] owner pid {owner} is gone; shutting this pool worker down");
-        shared.stop_requested.store(true, Ordering::SeqCst);
-        shared.queue.cancel_running();
-        ba_commands::handlers::gpu::interrupt_waits();
-        let _ = tx.send(ActorMsg::Wake);
-        thread::sleep(Duration::from_secs(10));
-        let _ = std::fs::remove_file(&socket);
-        std::process::exit(0);
-    });
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
     use std::ffi::OsStr;
-
-    #[test]
-    fn owner_liveness_checks_pid_and_start_time() {
-        let me = std::process::id();
-        let started = process_start_ticks(me);
-        assert!(started.is_some());
-        assert!(owner_alive(me, started));
-        // Same pid, different start time: a reused pid is not the owner.
-        assert!(!owner_alive(me, started.map(|t| t + 1)));
-        assert!(!owner_alive(me, None));
-        assert!(!owner_alive(0, started));
-    }
 
     #[test]
     fn a_socket_under_a_runtime_root_names_that_root() {

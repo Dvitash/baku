@@ -49,7 +49,7 @@ const MAX_MESSAGES: usize = 20;
 
 const OUT_OF_MEMORY_HINT: &str = "The GPU ran out of memory during the render, so lights, shadows or geometry may be missing. Check free VRAM (nvidia-smi on NVIDIA, the vendor tool elsewhere), wait for other GPU jobs to finish or lower resolution, samples, shadow resolution or volume quality, then render again. Do not use this image.";
 
-const FAILED_OUT_OF_MEMORY_HINT: &str = "The GPU ran out of memory (details.free_vram_mib; other processes count). Wait for other GPU jobs to finish, render with fewer parallel workers (render.sequence workers: 1), lower resolution or samples, or render Cycles on the CPU (render.configure cycles_device CPU).";
+const FAILED_OUT_OF_MEMORY_HINT: &str = "The GPU ran out of memory (details.free_vram_mib; other processes count). Wait for other GPU jobs to finish, lower resolution or samples, or render Cycles on the CPU (<engine> device CPU or config.cycles_device CPU).";
 
 /// A failed render's message names a memory failure (Cycles also says "Error: out of memory"
 /// or "System is out of GPU memory").

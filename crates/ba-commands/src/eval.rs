@@ -11,6 +11,7 @@
 //! command in `PASSES` that reads or writes original properties of an ID with animation data
 //! flushes first (`flush_if_animated`, `flush_if_path_animated`), so a postponed evaluation
 //! never overwrites a value it wrote and it never reads one that evaluation would have changed.
+#![allow(dead_code)]
 
 use crate::SessionState;
 use crate::handlers::scene::{rna_key, rna_opt};
@@ -29,19 +30,7 @@ pub enum Pending {
 
 /// Commands that run without the pending evaluation: they neither read evaluated state nor
 /// write what it would change (or flush themselves when they would).
-const PASSES: &[&str] = &[
-    "material.assign",
-    "mesh.bmesh_ops",
-    "mesh.from_data",
-    "modifier.add",
-    "object.create",
-    "object.delete",
-    "object.duplicate",
-    "object.set",
-    "object.transform",
-    "rig.drive",
-    "rna.set",
-];
+const PASSES: &[&str] = &["mesh.bmesh_ops"];
 
 pub fn passes(cmd: &str) -> bool {
     PASSES.contains(&cmd)

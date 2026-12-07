@@ -256,6 +256,7 @@ impl SessionClient {
 pub(crate) struct EnsureOutcome {
     pub client: SessionClient,
     pub recovery: Option<Value>,
+    #[allow(dead_code)]
     pub started: bool,
 }
 
@@ -699,7 +700,7 @@ impl SessionManager {
     /// Spawn contract with RS-15's ba-daemon:
     ///
     ///   ba-daemon --socket PATH --session ID --token TOKEN
-    ///             [--idle-timeout SECS] [--prewarm] [--init-gpu]
+    ///             [--idle-timeout SECS] [--init-gpu]
     ///
     /// env: BLENDER_AGENT_TOKEN, XDG_CACHE_HOME (one shared shader cache),
     /// BLENDER_AGENT_RUNTIME_DIR, BLENDER_AGENT_GPU (+ BLENDER_AGENT_GPU_REASON), BLENDER_AGENT_IDLE_SHUTDOWN_SECS,
@@ -715,7 +716,6 @@ impl SessionManager {
         token: &str,
         socket_path: &Path,
         log_file: &Path,
-        prewarm: bool,
     ) -> Result<u32> {
         let program = self.resolve_daemon_program()?;
         self.shader_cache.ensure()?;
@@ -756,9 +756,6 @@ impl SessionManager {
             command
                 .arg("--idle-shutdown")
                 .arg(self.config.idle_shutdown_secs.to_string());
-        }
-        if prewarm {
-            command.arg("--prewarm");
         }
         let gpu = self.gpu_decision();
         if gpu.enabled {
@@ -865,8 +862,7 @@ impl SessionManager {
         let token = random_token();
         let socket_path = self.socket_path(session_id)?;
         let log_file = self.log_path(session_id)?;
-        let prewarm = self.config.prewarm_shaders;
-        let pid = self.spawn_daemon(session_id, &token, &socket_path, &log_file, prewarm)?;
+        let pid = self.spawn_daemon(session_id, &token, &socket_path, &log_file)?;
         let record = SessionRecord {
             session_id: session_id.to_string(),
             pid,
