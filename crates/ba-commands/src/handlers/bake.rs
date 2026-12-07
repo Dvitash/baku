@@ -24,12 +24,22 @@
 //! scene range is set to the request for the bake and restored afterwards.
 //! A bake that matched caches but baked none of them fails instead of reporting
 //! an empty success, and kind=FLUID without a fluid domain is INVALID_STATE.
+//! One point cache can have several owners (the rigid-body world is a single scene-level
+//! cache every rigid body reports), so the shim bakes each distinct cache once and lists its
+//! owners; a baked row's `objects` carries them.
+//! to_keyframes writes the baked rigid-body motion as location/rotation keys and removes the
+//! baked bodies, like Blender's RIGIDBODY_OT_bake_to_keyframes (which cannot run headless:
+//! its keying-set operator polls false without a window).
 
+use super::objects::{axis_angle_from_quat, decompose, mat3_from_quat, mat3_to_euler};
+use super::scene::{identity4, invert4, mat4_mul};
 use crate::handlers::session::map_shim_err;
 use crate::{CommandContext, HandlerRegistry};
 use ba_protocol::{CommandError, ErrorCode};
 use blender_sys::BlenderEngine;
 use serde_json::{Value, json};
+use std::collections::BTreeMap;
+use std::f64::consts::{PI, TAU};
 use std::time::Instant;
 
 const BAKE_TYPES: [&str; 6] = [
@@ -76,6 +86,17 @@ struct BakeRequest<'a> {
     frame_end: i64,
     frame_step: i64,
     overwrite: bool,
+}
+
+/// Sampled frames of a request: frame_start, then every frame_step up to frame_end.
+fn request_frames(request: &BakeRequest<'_>) -> Vec<f64> {
+    let mut frames = Vec::new();
+    let mut frame = request.frame_start;
+    while frame <= request.frame_end {
+        frames.push(frame as f64);
+        frame += request.frame_step;
+    }
+    frames
 }
 
 struct ClearRequest<'a> {
@@ -305,6 +326,7 @@ fn bake_physics_via_blender(
             .flatten()
         {
             let object = c.get("object").and_then(Value::as_str).unwrap_or("");
+            let owners = c.get("objects").cloned().unwrap_or_else(|| json!([object]));
             let kind = kind_of_pt_type(c.get("type").and_then(Value::as_i64).unwrap_or(-1));
             if c.get("skipped").and_then(Value::as_bool) == Some(true) {
                 skipped.push(json!({"object": object, "kind": kind, "reason": "already_baked"}));
@@ -316,6 +338,7 @@ fn bake_physics_via_blender(
             }
             baked.push(json!({
                 "object": object,
+                "objects": owners,
                 "kind": kind,
                 "frame_start": request.frame_start,
                 "frame_end": request.frame_end,
@@ -342,6 +365,7 @@ fn bake_physics_via_blender(
             match outcome {
                 Ok(Ok(raw)) if op_finished(&raw) => baked.push(json!({
                     "object": name,
+                    "objects": [name],
                     "kind": "GEONODES",
                     "frame_start": request.frame_start,
                     "frame_end": request.frame_end,
@@ -576,6 +600,7 @@ fn bake_fluid(
         }
         baked.push(json!({
             "object": object,
+            "objects": [object],
             "kind": "FLUID",
             "frame_start": request.frame_start,
             "frame_end": request.frame_end,
@@ -584,6 +609,297 @@ fn bake_fluid(
         }));
     }
     Ok(())
+}
+
+// ---------------------------------------------------------------------------
+// Rigid-body motion as keyframes
+// ---------------------------------------------------------------------------
+
+/// Members of the scene's rigid-body world (empty when the scene has none).
+fn rigidbody_world_objects(engine: &BlenderEngine) -> Vec<String> {
+    rna_value(engine, "scene.rigidbody_world.collection.objects")
+        .as_array()
+        .map(|names| {
+            names
+                .iter()
+                .filter_map(|name| name.as_str().map(str::to_string))
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+/// Rigid bodies the filter selects whose body is ACTIVE. A PASSIVE body follows its own
+/// animation, so keying it would overwrite that animation; Blender's bake-to-keyframes drops
+/// those from the selection too.
+fn active_rigid_bodies(engine: &BlenderEngine, filter: &[String]) -> Vec<String> {
+    rigidbody_world_objects(engine)
+        .into_iter()
+        .filter(|name| filter.is_empty() || filter.iter().any(|o| o == name))
+        .filter(|name| {
+            rna_value(
+                engine,
+                &format!("objects[{}].rigid_body.type", rna_key(name)),
+            ) == "ACTIVE"
+        })
+        .collect()
+}
+
+/// A 4x4 matrix from the row form of evaluated transforms.
+fn matrix_from_rows(value: &Value) -> Option<[[f64; 4]; 4]> {
+    let rows = value.as_array()?;
+    if rows.len() != 4 {
+        return None;
+    }
+    let mut matrix = [[0.0f64; 4]; 4];
+    for (r, row) in rows.iter().enumerate() {
+        let cols = row.as_array()?;
+        if cols.len() != 4 {
+            return None;
+        }
+        for (c, value) in cols.iter().enumerate() {
+            matrix[r][c] = value.as_f64()?;
+        }
+    }
+    Some(matrix)
+}
+
+/// Euler angles of `q` in `order`, in the branch and winding nearest `prev`: of the two
+/// equivalent Euler solutions, each wound to within half a turn of `prev`, the closer one.
+/// Sampled rotations otherwise jump by a full turn or between the two solutions mid-curve
+/// (bpy: Matrix.to_euler(order, previous)).
+fn continuous_euler(q: [f64; 4], order: &str, prev: Option<[f64; 3]>) -> [f64; 3] {
+    let first = mat3_to_euler(mat3_from_quat(q), order);
+    let Some(prev) = prev else {
+        return first;
+    };
+    // Order "ABC" has a second solution A + pi, pi - B, C + pi in the axis slots of A, B, C.
+    let axis = |position: usize| match order.chars().nth(position) {
+        Some('X') => 0,
+        Some('Y') => 1,
+        _ => 2,
+    };
+    let mut second = first;
+    second[axis(0)] = first[axis(0)] + PI;
+    second[axis(1)] = PI - first[axis(1)];
+    second[axis(2)] = first[axis(2)] + PI;
+    let wind = |mut euler: [f64; 3]| {
+        for component in 0..3 {
+            while euler[component] - prev[component] > PI {
+                euler[component] -= TAU;
+            }
+            while euler[component] - prev[component] < -PI {
+                euler[component] += TAU;
+            }
+        }
+        euler
+    };
+    let (first, second) = (wind(first), wind(second));
+    let distance = |e: [f64; 3]| (0..3).map(|i| (e[i] - prev[i]).abs()).sum::<f64>();
+    if distance(second) < distance(first) {
+        second
+    } else {
+        first
+    }
+}
+
+/// Evaluated world matrices by object name, for one frame.
+type FrameMatrices = BTreeMap<String, [[f64; 4]; 4]>;
+
+/// Evaluated world matrices of `objects` at each frame, in frame order.
+fn world_matrices(
+    engine: &BlenderEngine,
+    objects: &[String],
+    frames: &[f64],
+) -> Result<Vec<FrameMatrices>, CommandError> {
+    let rows = crate::handlers::anim::evaluate_rows(engine, Some(objects), frames, false)?;
+    let mut out = Vec::with_capacity(frames.len());
+    for frame in rows
+        .get("frames")
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+    {
+        let mut matrices = BTreeMap::new();
+        for row in frame
+            .get("objects")
+            .and_then(Value::as_array)
+            .into_iter()
+            .flatten()
+        {
+            let Some(name) = row.get("name").and_then(Value::as_str) else {
+                continue;
+            };
+            let Some(matrix) = row.get("matrix_world").and_then(matrix_from_rows) else {
+                continue;
+            };
+            matrices.insert(name.to_string(), matrix);
+        }
+        out.push(matrices);
+    }
+    if out.len() != frames.len() {
+        return Err(CommandError::new(
+            ErrorCode::InternalError,
+            format!(
+                "Evaluated {} of {} frames while baking to keyframes",
+                out.len(),
+                frames.len()
+            ),
+        ));
+    }
+    Ok(out)
+}
+
+/// Write the baked motion of `objects` as location and rotation keys on every sampled frame
+/// and remove their rigid bodies, so the keys drive the objects afterwards (an ACTIVE body
+/// keeps overriding them). Keys are LINEAR, one per sampled frame, in the object's rotation
+/// mode and in parent space. The scene frame is left where it was.
+fn write_keyframes(
+    engine: &BlenderEngine,
+    request: &BakeRequest<'_>,
+    objects: &[String],
+) -> Result<Value, CommandError> {
+    let frames = request_frames(request);
+    // A key is in parent space, so each parent's evaluated matrix is needed per frame too.
+    let mut parents: BTreeMap<String, Option<String>> = BTreeMap::new();
+    let mut evaluated: Vec<String> = objects.to_vec();
+    for name in objects {
+        let parent = rna_value(engine, &format!("objects[{}].parent", rna_key(name)))
+            .as_str()
+            .map(str::to_string);
+        if let Some(parent) = &parent
+            && !evaluated.iter().any(|e| e == parent)
+        {
+            evaluated.push(parent.clone());
+        }
+        parents.insert(name.clone(), parent);
+    }
+    let sampled = world_matrices(engine, &evaluated, &frames)?;
+
+    let mut tracks: Vec<Value> = Vec::new();
+    let mut keyed: Vec<Value> = Vec::new();
+    for name in objects {
+        let mode = super::objects::rotation_mode(engine, name)?;
+        let parent_inverse = match parents.get(name).and_then(Option::as_ref) {
+            Some(_) => super::scene::object_parent_inverse(engine, name)?,
+            None => identity4(),
+        };
+        let mut locations: Vec<Vec<Value>> = vec![Vec::new(); 3];
+        let mut rotations: Vec<Vec<Value>> = vec![Vec::new(); 4];
+        let mut previous_euler: Option<[f64; 3]> = None;
+        let mut previous_quat: Option<[f64; 4]> = None;
+        for (position, frame) in frames.iter().enumerate() {
+            let world = sampled[position].get(name).copied().ok_or_else(|| {
+                CommandError::new(
+                    ErrorCode::InternalError,
+                    format!("No evaluated transform for '{name}' at frame {frame}"),
+                )
+            })?;
+            let basis = match parents.get(name).and_then(Option::as_ref) {
+                None => world,
+                Some(parent) => {
+                    let parent_world = sampled[position].get(parent).copied().ok_or_else(|| {
+                        CommandError::new(
+                            ErrorCode::InternalError,
+                            format!("No evaluated transform for parent '{parent}' of '{name}'"),
+                        )
+                    })?;
+                    let inverse = invert4(mat4_mul(parent_world, parent_inverse)).ok_or_else(|| {
+                        CommandError::new(
+                            ErrorCode::InvalidState,
+                            format!("Parent '{parent}' of '{name}' has a non-invertible world matrix at frame {frame}"),
+                        )
+                        .with_hint("Clear the parent's zero scale, then bake again.")
+                    })?;
+                    mat4_mul(inverse, world)
+                }
+            };
+            let (location, quat, _) = decompose(basis);
+            for (component, value) in location.iter().enumerate() {
+                locations[component]
+                    .push(json!({"frame": frame, "value": value, "interpolation": "LINEAR"}));
+            }
+            let rotation: Vec<f64> = match mode.as_str() {
+                "QUATERNION" => {
+                    // Keep the sign continuous: -q is the same rotation but reads as a flip.
+                    let flip = previous_quat
+                        .is_some_and(|p| (0..4).map(|i| p[i] * quat[i]).sum::<f64>() < 0.0);
+                    let quat = if flip {
+                        [-quat[0], -quat[1], -quat[2], -quat[3]]
+                    } else {
+                        quat
+                    };
+                    previous_quat = Some(quat);
+                    quat.to_vec()
+                }
+                "AXIS_ANGLE" => axis_angle_from_quat(quat).to_vec(),
+                order => {
+                    let euler = continuous_euler(quat, order, previous_euler);
+                    previous_euler = Some(euler);
+                    euler.to_vec()
+                }
+            };
+            for (component, value) in rotation.iter().enumerate() {
+                rotations[component]
+                    .push(json!({"frame": frame, "value": value, "interpolation": "LINEAR"}));
+            }
+        }
+        let rotation_path = match mode.as_str() {
+            "QUATERNION" => "rotation_quaternion",
+            "AXIS_ANGLE" => "rotation_axis_angle",
+            _ => "rotation_euler",
+        };
+        let mut channels = 0;
+        for (component, keys) in locations.into_iter().enumerate() {
+            tracks.push(
+                json!({"object": name, "data_path": "location", "index": component, "keys": keys}),
+            );
+            channels += 1;
+        }
+        for (component, keys) in rotations.into_iter().enumerate() {
+            if keys.is_empty() {
+                continue;
+            }
+            tracks.push(json!({"object": name, "data_path": rotation_path, "index": component, "keys": keys}));
+            channels += 1;
+        }
+        keyed.push(json!({
+            "object": name,
+            "rotation_mode": mode,
+            "channels": channels,
+            "keys": channels * frames.len(),
+        }));
+    }
+
+    // The bodies must go before the keys can drive the objects; Blender's operator does the same.
+    engine
+        .op_call_json(
+            "RIGIDBODY_OT_objects_remove",
+            "{}",
+            Some(
+                &json!({"selected_objects": objects, "active_object": objects[0]}).to_string(),
+            ),
+        )
+        .map_err(|error| {
+            map_shim_err(error).with_hint("Rigid bodies could not be removed, so the keys would be overridden by the simulation; bake without to_keyframes to keep the cache instead.")
+        })?;
+
+    let raw = engine
+        .anim_op_json(
+            "keyframe",
+            &json!({"tracks": tracks, "evaluate": true}).to_string(),
+        )
+        .map_err(map_shim_err)?;
+    let result: Value = serde_json::from_str(&raw).map_err(|e| {
+        CommandError::new(
+            ErrorCode::InternalError,
+            format!("Invalid keyframe JSON while baking to keyframes: {e}"),
+        )
+    })?;
+    Ok(json!({
+        "keys_inserted": result.get("keys_inserted").cloned().unwrap_or_else(|| json!(0)),
+        "keyed": keyed,
+        "keyed_frames": frames.len(),
+    }))
 }
 
 fn round_ms(ms: f64) -> f64 {
@@ -680,6 +996,10 @@ fn bake_clear_via_blender(
 pub fn handle_physics(ctx: &mut CommandContext<'_>, params: &Value) -> Result<Value, CommandError> {
     let started = Instant::now();
     let (types, objects, frame_start, frame_end, frame_step) = bake_common(ctx, params)?;
+    let to_keyframes = params
+        .get("to_keyframes")
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
     let request = BakeRequest {
         types: &types,
         objects: &objects,
@@ -691,7 +1011,39 @@ pub fn handle_physics(ctx: &mut CommandContext<'_>, params: &Value) -> Result<Va
             .and_then(Value::as_bool)
             .unwrap_or(true),
     };
+    if to_keyframes && types != ["rigidbody"] {
+        return Err(invalid(
+            "to_keyframes bakes rigid bodies only",
+            "Pass kind: \"RIGIDBODY\" with to_keyframes, or drop to_keyframes to bake caches.",
+        )
+        .with_details(json!({"fix": {"param": "kind", "accepted": ["RIGIDBODY"]}})));
+    }
+    let keyed_objects = if to_keyframes {
+        let found = active_rigid_bodies(ctx.engine, &objects);
+        if found.is_empty() {
+            return Err(CommandError::new(
+                ErrorCode::InvalidState,
+                "to_keyframes found no ACTIVE rigid body to key",
+            )
+            .with_hint("Add the objects to the scene's rigid-body world with an ACTIVE body (a PASSIVE body keeps its own animation), or omit objects to key every ACTIVE body.")
+            .with_details(json!({
+                "requested_objects": objects,
+                "rigidbody_world_objects": rigidbody_world_objects(ctx.engine),
+            })));
+        }
+        found
+    } else {
+        Vec::new()
+    };
     let mut result = bake_physics_via_blender(ctx.engine, &request)?;
+    if to_keyframes {
+        let keys = write_keyframes(ctx.engine, &request, &keyed_objects)?;
+        if let (Some(obj), Some(keys)) = (result.as_object_mut(), keys.as_object()) {
+            for (name, value) in keys {
+                obj.insert(name.clone(), value.clone());
+            }
+        }
+    }
     if let Some(obj) = result.as_object_mut() {
         obj.insert("types".to_string(), json!(types));
         obj.insert("requested_objects".to_string(), json!(objects));
@@ -731,4 +1083,54 @@ pub fn handle_clear(ctx: &mut CommandContext<'_>, params: &Value) -> Result<Valu
 pub fn register(reg: &mut HandlerRegistry) {
     reg.register("bake.physics", handle_physics);
     reg.register("bake.clear", handle_clear);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::handlers::objects::euler_to_quat;
+
+    const ORDERS: [&str; 6] = ["XYZ", "XZY", "YXZ", "YZX", "ZXY", "ZYX"];
+
+    fn same_rotation(a: [f64; 4], b: [f64; 4]) -> bool {
+        let dot: f64 = (0..4).map(|i| a[i] * b[i]).sum();
+        (dot.abs() - 1.0).abs() < 1e-9
+    }
+
+    #[test]
+    fn both_euler_solutions_are_the_same_rotation_in_every_order() {
+        for order in ORDERS {
+            for (x, y, z) in [(0.3, 0.7, -1.1), (-2.0, 0.2, 1.9), (1.4, -1.5, 0.6)] {
+                let quat = euler_to_quat([x, y, z], order);
+                // Next to a far-away previous key the second solution is the one picked.
+                let far = continuous_euler(quat, order, Some([x + PI, PI - y, z + PI]));
+                assert!(
+                    same_rotation(euler_to_quat(far, order), quat),
+                    "{order} {x} {y} {z} -> {far:?}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn sampled_rotation_keys_stay_continuous_across_a_full_turn() {
+        for order in ORDERS {
+            let mut previous: Option<[f64; 3]> = None;
+            for step in 0..60 {
+                let angle = step as f64 * TAU / 30.0;
+                let euler =
+                    continuous_euler(euler_to_quat([angle, 0.4, 0.2], order), order, previous);
+                if let Some(previous) = previous {
+                    let jump = (0..3)
+                        .map(|i| (euler[i] - previous[i]).abs())
+                        .fold(0.0f64, f64::max);
+                    assert!(
+                        jump < PI,
+                        "{order} step {step}: jump {jump} {previous:?} -> {euler:?}"
+                    );
+                }
+                previous = Some(euler);
+            }
+        }
+    }
 }

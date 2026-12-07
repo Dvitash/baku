@@ -1,9 +1,8 @@
 //! Physics and simulation bake specs.
 //!
-//! Handler contract (RS-12): bake through Blender's point-cache operators per object
-//! (`bpy.ops.ptcache.bake` / `free`), scoped to the requested frame range, and report
-//! per-object timings. A future `ba_bake_*` C ABI helper should replace the temporary
-//! in-process Python shim; all orchestration and validation stays in Rust.
+//! Handler contract: bake each distinct point cache the request selects once, scoped to the
+//! requested frame range, and report its owners and timings. Orchestration and validation
+//! stay in Rust; the bake itself runs through the shim's `ba_bake_op_json`.
 
 use crate::schema::{CommandExample, CommandPlane, CommandSpec};
 use serde_json::{Value, json};
@@ -32,14 +31,15 @@ fn baked_item_schema() -> Value {
     json!({
         "type": "object",
         "properties": {
-            "object": {"type": "string"},
+            "object": {"type": "string", "description": "First owner of the cache."},
+            "objects": {"type": "array", "items": {"type": "string"}, "description": "Every object this cache belongs to: the rigid-body world is one scene-level cache shared by all its bodies."},
             "kind": {"type": "string", "enum": BAKE_KINDS},
             "frame_start": {"type": "integer"},
             "frame_end": {"type": "integer"},
             "frame_count": {"type": "integer", "description": "Cached frames: (frame_end - frame_start) / frame_step + 1 for point caches; FLUID and GEONODES simulations cache every frame of the range (frame_step does not apply)."},
             "elapsed_ms": {"type": "number", "description": "Bake wall time for this object/cache in milliseconds."}
         },
-        "required": ["object", "kind", "frame_start", "frame_end", "frame_count", "elapsed_ms"],
+        "required": ["object", "objects", "kind", "frame_start", "frame_end", "frame_count", "elapsed_ms"],
         "additionalProperties": false
     })
 }
@@ -50,7 +50,7 @@ pub fn specs() -> Vec<CommandSpec> {
             name: "bake.physics".into(),
             category: "bake".into(),
             summary: "Bake rigid-body, cloth, fluid, particle and geometry-nodes simulations over a frame range so playback and renders are deterministic. Use bake.clear to free the caches.".into(),
-            description: "Runs Blender's simulation bake for the requested objects and frame range: rigid-body world, cloth, fluid, particle systems, generic point caches and geometry-nodes simulation zones. The baked state is stored in Blender's point cache so playback, evaluation and rendering are deterministic and fast afterwards. With kind=AUTO each selected object is baked through every simulation it actually owns; specify a kind to bake only that family. Frame start/end default to the scene frame range, and frame_step controls cache sampling (1 = every frame). Existing caches for the same object and kind are cleared first when overwrite=true, which is the safe default because stale caches otherwise shadow the new bake. Baking can take seconds to minutes; it is the expensive precursor to stable physics renders.".into(),
+            description: "Runs Blender's simulation bake for the requested objects and frame range: rigid-body world, cloth, fluid, particle systems, generic point caches and geometry-nodes simulation zones. The baked state is stored in Blender's point cache so playback, evaluation and rendering are deterministic and fast afterwards. With kind=AUTO each selected object is baked through every simulation it actually owns; specify a kind to bake only that family. Frame start/end default to the scene frame range, and frame_step controls cache sampling (1 = every frame). Existing caches for the same object and kind are cleared first when overwrite=true, which is the safe default because stale caches otherwise shadow the new bake. The rigid-body world is one scene-level cache shared by every body in it: it is baked once and the baked row lists its owners in objects. to_keyframes additionally turns the baked rigid-body motion into location/rotation keys and removes those bodies. Baking can take seconds to minutes; it is the expensive precursor to stable physics renders.".into(),
             when_to_use: "Use before rendering any scene that depends on simulation (rigid bodies, cloth, fluid, particles, geonodes sim zones) so every frame is deterministic. Use bake.clear to free caches, and scene.object_inspect with objects/frames to inspect results without rendering.".into(),
             side_effects: "Runs the simulation and writes point-cache files (usually next to the .blend or under the Blender cache directory), may clear prior caches, evaluates the dependency graph, and marks the scene dirty. The session blocks for the duration of the bake.".into(),
             cost_hint: "Expensive: grows with frame count, substeps and simulation complexity; consider background:true.".into(),
@@ -70,6 +70,11 @@ pub fn specs() -> Vec<CommandSpec> {
                         "type": "boolean",
                         "default": true,
                         "description": "Clear an existing cache for the same object/kind before baking."
+                    },
+                    "to_keyframes": {
+                        "type": "boolean",
+                        "default": false,
+                        "description": "kind=RIGIDBODY only: after baking, write the motion of the ACTIVE bodies as LINEAR location/rotation keys (one key per sampled frame, in each object's rotation mode and parent space) and remove those rigid bodies, so the keys drive the objects. PASSIVE bodies keep their own animation. VALIDATION_ERROR with another kind, INVALID_STATE without an ACTIVE body."
                     }
                 },
                 "additionalProperties": false
@@ -100,7 +105,24 @@ pub fn specs() -> Vec<CommandSpec> {
                     "total_frames": {"type": "integer", "minimum": 0, "description": "Sum of frame_count over baked rows."},
                     "elapsed_ms": {"type": "number", "minimum": 0},
                     "types": {"type": "array", "items": {"type": "string"}, "description": "Simulation families the kind selected (lowercase internal names)."},
-                    "requested_objects": {"type": "array", "items": {"type": "string"}, "description": "Object filter from the request; empty means every object."}
+                    "requested_objects": {"type": "array", "items": {"type": "string"}, "description": "Object filter from the request; empty means every object."},
+                    "keys_inserted": {"type": "integer", "minimum": 0, "description": "Keys written by to_keyframes."},
+                    "keyed_frames": {"type": "integer", "minimum": 0, "description": "Frames sampled by to_keyframes."},
+                    "keyed": {
+                        "type": "array",
+                        "description": "One row per object keyed by to_keyframes.",
+                        "items": {
+                            "type": "object",
+                            "properties": {
+                                "object": {"type": "string"},
+                                "rotation_mode": {"type": "string"},
+                                "channels": {"type": "integer", "minimum": 0, "description": "F-curves written: 3 location + 3 or 4 rotation components."},
+                                "keys": {"type": "integer", "minimum": 0}
+                            },
+                            "required": ["object", "rotation_mode", "channels", "keys"],
+                            "additionalProperties": false
+                        }
+                    }
                 },
                 "required": ["count", "baked", "skipped", "errors", "frame_start", "frame_end", "frame_step", "total_frames", "elapsed_ms", "types", "requested_objects"],
                 "additionalProperties": false
@@ -117,6 +139,10 @@ pub fn specs() -> Vec<CommandSpec> {
                 CommandExample {
                     params: json!({"objects": ["Debris"], "kind": "GEONODES", "frame_start": 1, "frame_end": 96, "frame_step": 2}),
                     note: "Bake a geometry-nodes simulation every other frame".into()
+                },
+                CommandExample {
+                    params: json!({"kind": "RIGIDBODY", "frame_start": 1, "frame_end": 48, "to_keyframes": true}),
+                    note: "Bake the rigid-body world to location/rotation keys and remove the bodies".into()
                 }
             ],
             mutating: true,
@@ -157,7 +183,8 @@ pub fn specs() -> Vec<CommandSpec> {
                         "items": {
                             "type": "object",
                             "properties": {
-                                "object": {"type": "string"},
+                                "object": {"type": "string", "description": "First owner of the cache."},
+                                "objects": {"type": "array", "items": {"type": "string"}, "description": "Every object this cache belongs to."},
                                 "type": {"type": "integer", "description": "Blender PTCacheID type id."},
                                 "cleared": {"type": "boolean"}
                             },

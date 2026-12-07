@@ -162,7 +162,7 @@ pub fn specs() -> Vec<CommandSpec> {
                             "selected_objects": {
                                 "type": "array",
                                 "items": {"type": "string"},
-                                "description": "Object names to place in selected_objects."
+                                "description": "Object names to select for the call: exactly these are selected while it runs (NOT_FOUND for an unknown name), and the previous selection and active object are restored afterwards."
                             },
                             "mode": {"type": "string", "description": "Context mode string, for example 'EDIT' or 'OBJECT'."}
                         },

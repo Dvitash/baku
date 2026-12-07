@@ -59,6 +59,15 @@ The loop (stills, product shots, turntables, animation alike)
   snapshot.save before a risky edit outside scripts; snapshot.diff shows what changed,
   snapshot.restore goes back.
 
+Physics
+  bake.physics {kind: AUTO|RIGIDBODY|CLOTH|PARTICLE|FLUID|GEONODES, objects?, frame_start,
+  frame_end, frame_step=1, overwrite=true} bakes the simulation over the range and leaves the
+  scene frame where it was; the rigid-body world is one cache shared by its bodies, baked once
+  (the baked row lists them in objects). to_keyframes: true (RIGIDBODY) instead writes LINEAR
+  location/rotation keys on every sampled frame for the ACTIVE bodies and removes those bodies;
+  PASSIVE bodies keep their own animation. bake.clear frees caches.
+  A simulation only advances over consecutive frames, so bake before inspecting or rendering.
+
 Key commands
 {signatures}
 Errors and exit codes

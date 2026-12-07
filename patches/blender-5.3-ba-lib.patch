@@ -5035,10 +5035,10 @@ index 00000000..63f358ae
 +}  // extern "C"
 diff --git a/source/creator/ba_shim_extra.cc b/source/creator/ba_shim_extra.cc
 new file mode 100644
-index 00000000..bde41108
+index 00000000..cce6d056
 --- /dev/null
 +++ b/source/creator/ba_shim_extra.cc
-@@ -0,0 +1,1182 @@
+@@ -0,0 +1,1261 @@
 +/* SPDX-FileCopyrightText: 2026 blender-agent contributors
 + * SPDX-License-Identifier: GPL-3.0-or-later
 + *
@@ -5052,6 +5052,7 @@ index 00000000..bde41108
 +#include <chrono>
 +#include <cmath>
 +#include <cstring>
++#include <map>
 +#include <set>
 +#include <string>
 +#include <sys/stat.h>
@@ -5879,8 +5880,61 @@ index 00000000..bde41108
 +  Main *bmain = CTX_data_main(C);
 +  Scene *scene = CTX_data_scene(C);
 +  ViewLayer *vl = CTX_data_view_layer(C);
++  /* "selected_objects" replaces the view layer's selection for this call only: operators that
++   * read CTX_data_selected_objects (rigidbody.objects_remove, object.join, ...) would otherwise
++   * act on whatever was selected before. The previous selection is restored by object name, so
++   * an operator that deletes objects cannot leave a freed Base behind. */
++  bool selection_overridden = false;
++  std::set<std::string> saved_selected;
++  std::string saved_active;
++  struct SelectionRestore {
++    const bool &overridden;
++    const std::set<std::string> &selected;
++    const std::string &active;
++    Main *bmain;
++    Scene *scene;
++    ViewLayer *vl;
++    ~SelectionRestore()
++    {
++      if (!overridden) return;
++      BKE_view_layer_synced_ensure(*bmain, scene, vl);
++      vl->basact = nullptr;
++      for (Base &base : *BKE_view_layer_object_bases_get(vl)) {
++        const char *name = base.object->id.name + 2;
++        if (selected.count(name)) base.flag |= BASE_SELECTED;
++        else base.flag &= ~BASE_SELECTED;
++        BKE_scene_object_base_flag_sync_from_base(&base);
++        if (active == name) vl->basact = &base;
++      }
++      DEG_id_tag_update(&scene->id, ID_RECALC_SELECT);
++    }
++  } selection_restore{selection_overridden, saved_selected, saved_active, bmain, scene, vl};
 +  auto ov_parsed = parse_json_str(override_json);
 +  if (const auto *ov = ov_parsed ? ov_parsed->as_dictionary_value() : nullptr) {
++    if (const auto *sel_l = ov->lookup("selected_objects")) {
++      if (const auto *sa = (*sel_l)->as_array_value(); sa && vl) {
++        std::set<std::string> wanted;
++        for (const auto &el : sa->elements()) {
++          if (auto *sv = el->as_string_value()) {
++            if (!find_object(bmain, sv->value().c_str())) {
++              set_error("selected_objects: object not found: " + sv->value());
++              return BA_ERR_NOT_FOUND;
++            }
++            wanted.insert(sv->value());
++          }
++        }
++        BKE_view_layer_synced_ensure(*bmain, scene, vl);
++        if (vl->basact) saved_active = vl->basact->object->id.name + 2;
++        for (Base &base : *BKE_view_layer_object_bases_get(vl)) {
++          if (base.flag & BASE_SELECTED) saved_selected.insert(base.object->id.name + 2);
++          if (wanted.count(base.object->id.name + 2)) base.flag |= BASE_SELECTED;
++          else base.flag &= ~BASE_SELECTED;
++          BKE_scene_object_base_flag_sync_from_base(&base);
++        }
++        selection_overridden = true;
++        DEG_id_tag_update(&scene->id, ID_RECALC_SELECT);
++      }
++    }
 +    if (auto act_name = ov->lookup_str("active_object")) {
 +      Object *ob = find_object(bmain, act_name->c_str());
 +      if (!ob) {
@@ -5891,6 +5945,7 @@ index 00000000..bde41108
 +      if (Base *base = BKE_view_layer_base_find(vl, ob)) {
 +        vl->basact = base;
 +        base->flag |= BASE_SELECTED;
++        BKE_scene_object_base_flag_sync_from_base(base);
 +      }
 +    }
 +  }
@@ -5933,6 +5988,9 @@ index 00000000..bde41108
 +  if (st & OPERATOR_CANCELLED) st_arr->append_str("CANCELLED");
 +  if (st & OPERATOR_RUNNING_MODAL) st_arr->append_str("RUNNING_MODAL");
 +  if (st & OPERATOR_PASS_THROUGH) st_arr->append_str("PASS_THROUGH");
++  /* The active object the operator left behind (before any selection override is undone). */
++  BKE_view_layer_synced_ensure(*bmain, scene, vl);
++  if (vl && vl->basact) out->append_str("active_object", vl->basact->object->id.name + 2);
 +  *out_json = dup_cstr(serialize_json_val(*out));
 +  return BA_OK;
 +}
@@ -5977,62 +6035,83 @@ index 00000000..bde41108
 +  auto caches_arr = out->append_array("caches");
 +  int processed = 0;
 +
++  /* One point cache can belong to several objects: the rigid-body world is a single scene-level
++   * cache that every rigid body in it reports. Collect the distinct caches first and bake each
++   * one exactly once - baking a shared cache per owner re-ran the simulation from the state the
++   * previous run left the objects in, which blows a rigid-body sim up. */
++  struct CacheJob {
++    PTCacheID pid;
++    std::vector<std::string> owners;
++  };
++  std::vector<CacheJob> jobs;
++  std::map<PointCache *, size_t> by_cache;
 +  for (Object &ob : bmain->objects) {
 +    if (!filter_objs.empty() && !filter_objs.count(ob.id.name + 2)) continue;
 +    ListBaseT<PTCacheID> pidlist{};
 +    BKE_ptcache_ids_from_object(&pidlist, &ob, scene, 0);
 +    for (PTCacheID &pid : pidlist) {
 +      if (has_type_filter && !filter_types.count(int(pid.type))) continue;
-+      if (pid.cache) {
-+        if (std::strcmp(op, "bake") == 0) {
-+          if (pid.cache->flag & PTCACHE_BAKED) {
-+            if (!overwrite) {
-+              auto cd = caches_arr->append_dict();
-+              cd->append_str("object", ob.id.name + 2);
-+              cd->append_int("type", pid.type);
-+              cd->append_bool("baked", false);
-+              cd->append_bool("skipped", true);
-+              continue;
-+            }
-+            /* overwrite: drop the stale bake, otherwise BKE_ptcache_bake keeps it. */
-+            BKE_ptcache_id_clear(&pid, PTCACHE_CLEAR_ALL, 0);
-+            pid.cache->flag &= ~PTCACHE_BAKED;
-+          }
-+          const auto t0 = std::chrono::steady_clock::now();
-+          pid.cache->startframe = fstart;
-+          pid.cache->endframe = fend;
-+          pid.cache->step = std::max(1, fstep);
-+          PTCacheBaker baker{};
-+          baker.bmain = bmain;
-+          baker.scene = scene;
-+          baker.depsgraph = CTX_data_ensure_evaluated_depsgraph(C);
-+          baker.pid = pid;
-+          baker.bake = true;
-+          baker.render = false;
-+          baker.anim_init = false;
-+          baker.quick_step = std::max(1, fstep);
-+          BKE_ptcache_bake(&baker);
-+          const double ms =
-+              std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
-+          auto cd = caches_arr->append_dict();
-+          cd->append_str("object", ob.id.name + 2);
-+          cd->append_int("type", pid.type);
-+          cd->append_bool("baked", (pid.cache->flag & PTCACHE_BAKED) != 0);
-+          cd->append_double("ms", ms);
-+          processed++;
-+        }
-+        else if (std::strcmp(op, "clear") == 0) {
-+          BKE_ptcache_id_reset(scene, &pid, PTCACHE_RESET_OUTDATED);
-+          pid.cache->flag &= ~PTCACHE_BAKED;
-+          auto cd = caches_arr->append_dict();
-+          cd->append_str("object", ob.id.name + 2);
-+          cd->append_int("type", pid.type);
-+          cd->append_bool("cleared", true);
-+          processed++;
-+        }
++      if (!pid.cache) continue;
++      const auto found = by_cache.find(pid.cache);
++      if (found != by_cache.end()) {
++        jobs[found->second].owners.emplace_back(ob.id.name + 2);
++        continue;
 +      }
++      by_cache.emplace(pid.cache, jobs.size());
++      CacheJob job{pid, {std::string(ob.id.name + 2)}};
++      job.pid.next = nullptr;
++      job.pid.prev = nullptr;
++      jobs.push_back(std::move(job));
 +    }
 +    BLI_freelistN(&pidlist);
++  }
++
++  for (CacheJob &job : jobs) {
++    PTCacheID &pid = job.pid;
++    auto cd = caches_arr->append_dict();
++    cd->append_str("object", job.owners.front());
++    cd->append_int("type", pid.type);
++    /* Every object this cache belongs to, so a scene-level cache reports honestly. */
++    auto owners = cd->append_array("objects");
++    for (const std::string &name : job.owners) owners->append_str(name);
++    if (std::strcmp(op, "bake") == 0) {
++      if (pid.cache->flag & PTCACHE_BAKED) {
++        if (!overwrite) {
++          cd->append_bool("baked", false);
++          cd->append_bool("skipped", true);
++          continue;
++        }
++        /* overwrite: drop the stale bake, otherwise BKE_ptcache_bake keeps it. */
++        BKE_ptcache_id_clear(&pid, PTCACHE_CLEAR_ALL, 0);
++        pid.cache->flag &= ~PTCACHE_BAKED;
++      }
++      const auto t0 = std::chrono::steady_clock::now();
++      pid.cache->startframe = fstart;
++      pid.cache->endframe = fend;
++      pid.cache->step = std::max(1, fstep);
++      PTCacheBaker baker{};
++      baker.bmain = bmain;
++      baker.scene = scene;
++      baker.view_layer = CTX_data_view_layer(C);
++      baker.depsgraph = CTX_data_ensure_evaluated_depsgraph(C);
++      baker.pid = pid;
++      baker.bake = true;
++      baker.render = false;
++      baker.anim_init = false;
++      baker.quick_step = std::max(1, fstep);
++      BKE_ptcache_bake(&baker);
++      const double ms =
++          std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
++      cd->append_bool("baked", (pid.cache->flag & PTCACHE_BAKED) != 0);
++      cd->append_double("ms", ms);
++      processed++;
++    }
++    else if (std::strcmp(op, "clear") == 0) {
++      BKE_ptcache_id_reset(scene, &pid, PTCACHE_RESET_OUTDATED);
++      pid.cache->flag &= ~PTCACHE_BAKED;
++      cd->append_bool("cleared", true);
++      processed++;
++    }
 +  }
 +
 +  ba_mark_scene_mutated(true);

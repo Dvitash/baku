@@ -143,8 +143,8 @@ fn pint(params: &Value, key: &str, default: i64) -> i64 {
 // Vector / quaternion / matrix math (Blender conventions: quat = w,x,y,z)
 // ---------------------------------------------------------------------------
 
-type V3 = [f64; 3];
-type M3 = [[f64; 3]; 3];
+pub(crate) type V3 = [f64; 3];
+pub(crate) type M3 = [[f64; 3]; 3];
 
 fn v_add(a: V3, b: V3) -> V3 {
     [a[0] + b[0], a[1] + b[1], a[2] + b[2]]
@@ -176,7 +176,7 @@ fn v_norm(a: V3) -> Option<V3> {
     Some(v_scale(a, 1.0 / l))
 }
 
-fn mat3_from_quat(q: [f64; 4]) -> M3 {
+pub(crate) fn mat3_from_quat(q: [f64; 4]) -> M3 {
     let [w, x, y, z] = q;
     [
         [
@@ -279,7 +279,7 @@ fn mat3_mul(a: M3, b: M3) -> M3 {
     out
 }
 
-fn euler_to_quat(e: V3, order: &str) -> [f64; 4] {
+pub(crate) fn euler_to_quat(e: V3, order: &str) -> [f64; 4] {
     let mut m = [[1.0f64, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]];
     // Blender applies the axes in string order: "XYZ" = Rz * Ry * Rx.
     for (idx, axis) in order.chars().enumerate() {
@@ -299,7 +299,7 @@ fn clamp_unit(v: f64) -> f64 {
 }
 
 /// Inverse of `euler_to_quat`: Blender's order "ABC" is R = Rc * Rb * Ra.
-fn mat3_to_euler(m: M3, order: &str) -> V3 {
+pub(crate) fn mat3_to_euler(m: M3, order: &str) -> V3 {
     let (m11, m12, m13) = (m[0][0], m[0][1], m[0][2]);
     let (m21, m22, m23) = (m[1][0], m[1][1], m[1][2]);
     let (m31, m32, m33) = (m[2][0], m[2][1], m[2][2]);
@@ -412,7 +412,7 @@ fn quat_from_axis_angle(v: [f64; 4]) -> [f64; 4] {
     [c, n[0] * s, n[1] * s, n[2] * s]
 }
 
-fn axis_angle_from_quat(q: [f64; 4]) -> [f64; 4] {
+pub(crate) fn axis_angle_from_quat(q: [f64; 4]) -> [f64; 4] {
     let w = clamp_unit(q[0]);
     let angle = 2.0 * w.acos();
     let s = (1.0 - w * w).sqrt();
@@ -423,7 +423,7 @@ fn axis_angle_from_quat(q: [f64; 4]) -> [f64; 4] {
     }
 }
 
-fn decompose(m: [[f64; 4]; 4]) -> (V3, [f64; 4], V3) {
+pub(crate) fn decompose(m: [[f64; 4]; 4]) -> (V3, [f64; 4], V3) {
     let t = [m[0][3], m[1][3], m[2][3]];
     let mut c0 = [m[0][0], m[1][0], m[2][0]];
     let mut c1 = [m[0][1], m[1][1], m[2][1]];
@@ -457,7 +457,7 @@ fn decompose(m: [[f64; 4]; 4]) -> (V3, [f64; 4], V3) {
 // Rotation application
 // ---------------------------------------------------------------------------
 
-fn rotation_mode(engine: &BlenderEngine, name: &str) -> Result<String, CommandError> {
+pub(crate) fn rotation_mode(engine: &BlenderEngine, name: &str) -> Result<String, CommandError> {
     Ok(rna_opt(engine, &format!("{}.rotation_mode", rna_key(name)))
         .and_then(|v| v.as_str().map(str::to_string))
         .unwrap_or_else(|| "XYZ".to_string()))
