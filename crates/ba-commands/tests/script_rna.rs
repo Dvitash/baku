@@ -416,3 +416,193 @@ fn rna_runs_on_blenders_thread_while_computing() {
         assert_eq!(out, json!([true, 19]));
     });
 }
+
+/// bpy's spellings: collections by key and index, globalThis, bpy.data/context/ops as the same objects.
+#[test]
+fn bpy_spellings_work() {
+    shared_engine(false, |eng| {
+        if !rna_available() {
+            return;
+        }
+        let mut s = Session::new(eng);
+        let out = s.run(
+            r#"
+            for (const name of ["A", "Cube", "Z"]) C.scene.collection.objects.link(D.objects.new(name, D.meshes.new(name)));
+            const ob = D.objects["Cube"];
+            ob.modifiers.new("Sub", "SUBSURF");
+            globalThis.answer = 42;
+            const fail = (f) => { try { f(); return "no error"; } catch (e) { return [e.message, e.code]; } };
+            return {
+              same: [globalThis.D === D, globalThis.C === C, bpy.data === D, bpy.context === C],
+              answer, keyed: ob.name, first: D.objects[0].name, last: D.objects[-1].name,
+              missing: D.objects["nope"] === undefined, mod: [ob.modifiers[0].name, ob.modifiers["Sub"].levels],
+              names: [...D.objects].map((o) => o.name), len: D.objects.length,
+              attr: fail(() => { ob.not_a_property = 1; }),
+              assign: fail(() => { D.objects["x"] = ob; })[0].includes("through their functions"),
+            };
+            "#,
+        );
+        assert_eq!(out["same"], json!([true, true, true, true]), "{out}");
+        assert_eq!(out["answer"], json!(42));
+        assert_eq!(out["keyed"], json!("Cube"));
+        assert_eq!(out["first"], json!("A"));
+        assert_eq!(out["last"], json!("Z"));
+        assert_eq!(out["missing"], json!(true));
+        assert_eq!(out["mod"], json!(["Sub", 1]));
+        assert_eq!(out["names"], json!(["A", "Cube", "Z"]));
+        assert_eq!(out["len"], json!(3));
+        assert_eq!(
+            out["attr"],
+            json!([
+                "'Object' object has no attribute 'not_a_property'",
+                "RNA_TYPE"
+            ])
+        );
+        assert_eq!(out["assign"], json!(true));
+    });
+}
+
+/// A bpy snippet ported with its spelling kept: data, a modifier, a keyframe and an operator.
+#[test]
+fn a_ported_bpy_snippet_runs() {
+    shared_engine(false, |eng| {
+        if !rna_available() {
+            return;
+        }
+        let mut s = Session::new(eng);
+        let out = s.run(
+            r#"
+            const mesh = bpy.data.meshes.new("Ported");
+            const obj = bpy.data.objects.new("Ported", mesh);
+            bpy.context.scene.collection.objects.link(obj);
+            obj.modifiers.new("Bevel", "BEVEL");
+            obj.location = [0, 0, 2];
+            obj.keyframe_insert("location", -1, 1);
+            const status = bpy.ops.mesh.primitive_cube_add({size: 1, location: [3, 0, 0]});
+            return {
+              status, poll: bpy.ops.object.mode_set.poll(), objects: bpy.data.objects.length,
+              added: bpy.data.objects["Cube"].location.toArray(), keyed: obj.animation_data !== null,
+            };
+            "#,
+        );
+        assert_eq!(out["status"], json!(["FINISHED"]), "{out}");
+        assert_eq!(out["poll"], json!(true));
+        assert_eq!(out["objects"], json!(2));
+        assert_eq!(out["added"], json!([3, 0, 0]));
+        assert_eq!(out["keyed"], json!(true));
+    });
+}
+
+/// Handles stay valid across what bpy's do: other IDs created and removed, mode switches, ba commands,
+/// evaluation, arrays growing; only the removal of their own data, or a reset, ends them, with an error.
+#[test]
+fn handles_survive_other_edits_and_end_only_with_their_data() {
+    shared_engine(false, |eng| {
+        if !rna_available() {
+            return;
+        }
+        let mut s = Session::new(eng);
+        let out = s.run(
+            r#"
+            const me = D.meshes.new("held_me"); me.vertices.add(8);
+            const ob = D.objects.new("held", me); C.scene.collection.objects.link(ob);
+            const other = D.objects.new("other", null); C.scene.collection.objects.link(other);
+            ob.modifiers.new("Sub", "SUBSURF");
+            ob.location = [1, 2, 3]; ob.keyframe_insert("location", -1, 1); ob.keyframe_insert("location", -1, 10);
+            const mod = ob.modifiers["Sub"], render = C.scene.render, vert = me.vertices[2];
+            const fcurve = ob.animation_data.action.layers[0].strips[0].channelbags[0].fcurves[0];
+            const point = fcurve.keyframe_points[0];
+            const reads = () => [ob.name, me.name, mod.levels, render.resolution_x > 0, vert.co.length, fcurve.data_path, point.co[0]];
+            const steps = [];
+            const step = (name) => { try { reads(); steps.push(name); } catch (e) { steps.push(name + ": " + e.message); } };
+            for (let i = 0; i < 100; i++) C.scene.collection.objects.link(D.objects.new("n" + i, null));
+            step("creations");
+            D.objects.remove(other);
+            step("removal of another");
+            bpy.ops.object.mode_set({mode: "EDIT"}, {active_object: ob});
+            bpy.ops.object.mode_set({mode: "OBJECT"}, {active_object: ob});
+            step("mode switch");
+            await ba.object.transform({name: "held", location: [4, 5, 6]});
+            step("ba command");
+            await ba.scene.inspect({});
+            C.evaluated_depsgraph_get();
+            step("evaluation");
+            me.vertices.add(100);
+            ob.keyframe_insert("location", -1, 20);
+            step("arrays grow");
+            const kept = ob.location.toArray();
+            D.objects.remove(ob);
+            let removed;
+            try { ob.name; } catch (e) { removed = [e.message, e.code]; }
+            return {steps, kept, removed, me: me.name};
+            "#,
+        );
+        assert_eq!(
+            out["steps"],
+            json!([
+                "creations",
+                "removal of another",
+                "mode switch",
+                "ba command",
+                "evaluation",
+                "arrays grow"
+            ]),
+            "{out}"
+        );
+        // The location is keyed: evaluation writes the animated value back, as in bpy.
+        assert_eq!(out["kept"], json!([1, 2, 3]));
+        assert_eq!(
+            out["removed"],
+            json!(["StructRNA of type Object has been removed", "RNA_REMOVED"])
+        );
+        assert_eq!(out["me"], json!("held_me"));
+        // A reset replaces every ID: handles kept across it raise.
+        let out = s.run(
+            r#"
+            const ob = D.objects.new("before_reset", null);
+            await ba.session.reset({});
+            try { return ob.name; } catch (e) { return e.code; }
+            "#,
+        );
+        assert_eq!(out, json!("RNA_REMOVED"));
+    });
+}
+
+/// Data a function makes or hands back stays reachable: AnimData of an embedded node tree, a Key after its
+/// own animation_data_create, an evaluated object across to_mesh and to_mesh_clear.
+#[test]
+fn function_results_and_evaluated_data_stay_valid() {
+    shared_engine(false, |eng| {
+        if !rna_available() {
+            return;
+        }
+        let mut s = Session::new(eng);
+        let out = s.run(
+            r#"
+            const nt = D.materials.new("M").node_tree;
+            nt.nodes.new("ShaderNodeBsdfPrincipled");
+            const ad = nt.animation_data_create();
+            const before = ad.drivers.find('nodes["Principled BSDF"].inputs[2].default_value', 0);
+            const driver = ad.drivers.new('nodes["Principled BSDF"].inputs[2].default_value', 0);
+            const me = D.meshes.new("k"); me.vertices.add(3);
+            const ob = D.objects.new("K", me); C.scene.collection.objects.link(ob);
+            ob.shape_key_add("Basis", false);
+            const key = ob.data.shape_keys;
+            key.animation_data_create();
+            const cube = D.objects.new("E", D.meshes.new("E")); C.scene.collection.objects.link(cube);
+            cube.data.vertices.add(8);
+            const ev = cube.evaluated_get(C.evaluated_depsgraph_get());
+            const temp = ev.to_mesh();
+            const n = temp.vertices.length;
+            ev.to_mesh_clear();
+            let cleared;
+            try { temp.vertices.length; } catch (e) { cleared = e.code; }
+            return {before, driver: driver.data_path, key: [key.name, key.animation_data !== null], n, cleared, ev: ev.name};
+            "#,
+        );
+        assert_eq!(
+            out,
+            json!({"before": null, "driver": "nodes[\"Principled BSDF\"].inputs[2].default_value", "key": ["Key", true], "n": 8, "cleared": "RNA_REMOVED", "ev": "E"})
+        );
+    });
+}

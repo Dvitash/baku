@@ -14,7 +14,7 @@ serde = { workspace = true }
 serde_json = { workspace = true }
 libc = { workspace = true }
 # dev with anomalyco/psychoscript#258 (serde_json's preserve_order behind a default feature) until a release has it.
-psychoscript = { git = "https://github.com/anomalyco/psychoscript", rev = "aae9ce908f7be337dece4172c1462a345637e05b", default-features = false, optional = true }
+psychoscript = { path = "/home/kmdr/work/ps-hook/psychoscript/rust/crates/psychoscript", default-features = false, optional = true }
 # script.run's module imports: the same oxc release psychoscript parses with.
 oxc_allocator = { version = "0.159", optional = true }
 oxc_ast = { version = "0.159", optional = true }
