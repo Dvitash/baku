@@ -134,7 +134,7 @@ fn config_properties() -> Value {
             "minimum": 0,
             "maximum": 86400000,
             "default": 60000,
-            "description": "Longest a synchronous render waits for a GPU slot or gpu_min_free_mib before failing with TIMEOUT (details.reason GPU_BUSY, free vs required MiB). Background jobs keep waiting (stage gpu_wait) until job.cancel. 0 = only default_timeout_ms. Env BLENDER_AGENT_GPU_WAIT_TIMEOUT_MS."
+            "description": "Longest a render waits for a GPU slot or gpu_min_free_mib before failing with TIMEOUT (details.reason GPU_BUSY, free vs required MiB, the sessions holding the slots). It bounds background jobs (stage gpu_wait) too, so a job that cannot be admitted fails instead of pinning its daemon; a synchronous request is also capped by default_timeout_ms. 0 = no bound of its own (a synchronous request still ends at default_timeout_ms, a job queues until job.cancel). Env BLENDER_AGENT_GPU_WAIT_TIMEOUT_MS."
         },
         "script_max_source_bytes": {
             "type": "integer",

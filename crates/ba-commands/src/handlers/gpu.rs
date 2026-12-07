@@ -17,11 +17,14 @@
 //! `gpu_slot.mode = "external"`. Admission is per call: a daemon auto-started by such a client
 //! does not inherit the variable, so its later unwrapped calls queue for slots as usual.
 //!
-//! Waiting honours job.cancel (background jobs), daemon shutdown ([`interrupt_waits`]) and, for
-//! synchronous requests, config.gpu_wait_timeout_ms (capped by default_timeout_ms): they fail
-//! with TIMEOUT, details.reason GPU_BUSY, instead of holding the session's actor (config.set
-//! and scene commands queue behind it; session.ping and config.get still answer). Results of
-//! commands that took a slot get `gpu_wait_ms` and a `gpu_slot` object.
+//! Waiting is always bounded by config.gpu_wait_timeout_ms (0 = wait until cancelled), for a
+//! synchronous request capped by default_timeout_ms as well; it also honours job.cancel
+//! (background jobs) and daemon shutdown ([`interrupt_waits`]). A wait that runs out fails
+//! the request or the job with TIMEOUT, details.reason GPU_BUSY and the holders of the slots.
+//! A synchronous request that waits holds the session's actor meanwhile (config.set and scene
+//! commands queue behind it; session.ping and config.get still answer); a background job that
+//! gives up leaves its daemon idle, so it can shut down on its own. Results of commands that
+//! took a slot get `gpu_wait_ms` and a `gpu_slot` object.
 
 use super::jobs as cmd_jobs;
 use ba_protocol::{BaConfig, CommandError, ErrorCode};
@@ -99,6 +102,8 @@ pub struct Settings {
     prefix: PathBuf,
     /// Longest wait of a synchronous request (None = no limit) and the config key that set it.
     timeout: Option<(Duration, &'static str)>,
+    /// Longest wait of a background job (None = no limit) and the config key that set it.
+    job_timeout: Option<(Duration, &'static str)>,
     /// An external scheduler admitted this call: take no slot.
     external: bool,
     /// Free VRAM probe (MiB).
@@ -151,6 +156,7 @@ pub fn settings_for(config: &BaConfig, gpu_engine: bool, pool_worker: bool) -> O
         min_free_mib: config.gpu_min_free_mib,
         prefix,
         timeout: sync_wait_bound(config),
+        job_timeout: job_wait_bound(config),
         external: false,
         probe: gpu_slot::system_free_mib,
     })
@@ -166,6 +172,17 @@ fn sync_wait_bound(config: &BaConfig) -> Option<(Duration, &'static str)> {
     .filter(|(ms, _)| *ms > 0)
     .min_by_key(|(ms, _)| *ms)
     .map(|(ms, key)| (Duration::from_millis(ms), key))
+}
+
+/// A background job's bound: config.gpu_wait_timeout_ms only (0 = wait until job.cancel).
+/// default_timeout_ms bounds a request waiting on a socket, which a queued job is not.
+fn job_wait_bound(config: &BaConfig) -> Option<(Duration, &'static str)> {
+    (config.gpu_wait_timeout_ms > 0).then(|| {
+        (
+            Duration::from_millis(config.gpu_wait_timeout_ms),
+            "gpu_wait_timeout_ms",
+        )
+    })
 }
 
 struct Scope {
@@ -263,10 +280,15 @@ pub fn acquire() -> Result<(), CommandError> {
         return Ok(());
     }
     let mut request = SlotRequest::new(settings.slots, settings.min_free_mib, &settings.prefix);
-    // Background jobs wait until cancelled; a synchronous request gives up at its timeout.
-    if cmd_jobs::current_scope().is_none() {
-        request.deadline = settings.timeout.map(|(t, _)| Instant::now() + t);
-    }
+    // A background job gets its own bound, so a job that cannot be admitted fails instead of
+    // pinning its daemon; a synchronous request gives up at its (possibly shorter) timeout.
+    let in_job = cmd_jobs::current_scope().is_some();
+    let bound = if in_job {
+        settings.job_timeout
+    } else {
+        settings.timeout
+    };
+    request.deadline = bound.map(|(t, _)| Instant::now() + t);
     let mut probe = settings.probe;
     let result = gpu_slot::acquire(
         &request,
@@ -276,7 +298,7 @@ pub fn acquire() -> Result<(), CommandError> {
     );
     let admission = match result {
         Ok(admission) => admission,
-        Err(error) => return Err(acquire_error(error, &settings)),
+        Err(error) => return Err(acquire_error(error, &settings, bound, in_job)),
     };
     let mut warnings = Vec::new();
     if admission.vram_check == VramCheck::Unknown
@@ -313,7 +335,12 @@ pub fn acquire() -> Result<(), CommandError> {
     Ok(())
 }
 
-fn acquire_error(error: AcquireError, settings: &Settings) -> CommandError {
+fn acquire_error(
+    error: AcquireError,
+    settings: &Settings,
+    bound: Option<(Duration, &'static str)>,
+    in_job: bool,
+) -> CommandError {
     let prefix = settings.prefix.display();
     match error {
         AcquireError::Cancelled {
@@ -347,13 +374,16 @@ fn acquire_error(error: AcquireError, settings: &Settings) -> CommandError {
                     settings.slots
                 ),
             };
-            let key = settings
-                .timeout
-                .map_or("default_timeout_ms", |(_, key)| key);
+            let key = bound.map_or("gpu_wait_timeout_ms", |(_, key)| key);
             let lower = if vram {
                 " Lower config.gpu_min_free_mib (persist: false) if this render needs less VRAM."
             } else {
                 ""
+            };
+            let retry = if in_job {
+                "Other processes hold the GPU. Resubmit the job later, or raise                  config.gpu_wait_timeout_ms (0 = queue until job.cancel) if it may wait longer."
+            } else {
+                "Other processes hold the GPU. Retry later, or resend with background: true and                  job.wait (a job queues in stage gpu_wait up to the same                  config.gpu_wait_timeout_ms, 0 = until job.cancel) and keep working in another                  session."
             };
             CommandError::new(
                 ErrorCode::Timeout,
@@ -362,7 +392,7 @@ fn acquire_error(error: AcquireError, settings: &Settings) -> CommandError {
                     waited.as_millis()
                 ),
             )
-            .with_hint(format!("Other processes hold the GPU. Retry later, or resend with background: true and job.wait (a job waits in stage gpu_wait until admitted or job.cancel) and keep working in another session.{lower} A GPU-free session (gpu false) renders Cycles on the CPU without admission. Do not kill daemons to free the GPU."))
+            .with_hint(format!("{retry}{lower} A GPU-free session (gpu false) renders Cycles on the CPU without admission. Do not kill daemons to free the GPU."))
             .with_details(json!({
                 "reason": "GPU_BUSY",
                 "gpu_wait_ms": waited.as_millis() as u64,
@@ -424,6 +454,7 @@ mod tests {
             min_free_mib: 0,
             prefix: dir.join("slot"),
             timeout: Some((Duration::from_millis(timeout_ms), "gpu_wait_timeout_ms")),
+            job_timeout: Some((Duration::from_millis(timeout_ms), "gpu_wait_timeout_ms")),
             external: false,
             probe: || None,
         }
@@ -611,8 +642,69 @@ mod tests {
     }
 
     #[test]
+    fn job_wait_bound_is_gpu_wait_timeout_ms_alone() {
+        let bound = |gpu_wait_timeout_ms, default_timeout_ms| {
+            job_wait_bound(&BaConfig {
+                gpu_wait_timeout_ms,
+                default_timeout_ms,
+                ..BaConfig::default()
+            })
+        };
+        assert_eq!(
+            job_wait_bound(&BaConfig::default()),
+            Some((Duration::from_millis(60_000), "gpu_wait_timeout_ms"))
+        );
+        assert_eq!(
+            bound(60_000, 5_000),
+            Some((Duration::from_millis(60_000), "gpu_wait_timeout_ms")),
+            "a queued job waits on no socket, so default_timeout_ms does not bound it"
+        );
+        assert_eq!(bound(0, 600_000), None, "0 = queue until job.cancel");
+    }
+
+    /// A queued background job gives up at config.gpu_wait_timeout_ms instead of waiting
+    /// forever, so its daemon ends up idle rather than pinned in stage gpu_wait.
+    #[test]
+    fn queued_job_gives_up_at_its_bound() {
+        let s = test_settings("job-timeout", 1, 150);
+        let _other = gpu_slot::try_acquire(&s.prefix, 1).unwrap().unwrap();
+        let scope = std::sync::Arc::new(cmd_jobs::JobScope::new(
+            "job-1",
+            std::sync::Arc::new(AtomicBool::new(false)),
+            |_| {},
+        ));
+        let started = Instant::now();
+        let error = cmd_jobs::with_job_scope(scope, || {
+            run_command(Some(s), || {
+                acquire()?;
+                Ok(json!({}))
+            })
+        })
+        .unwrap_err();
+        assert!(started.elapsed() >= Duration::from_millis(140));
+        assert!(started.elapsed() < Duration::from_secs(10), "bounded");
+        assert_eq!(error.code, ErrorCode::Timeout, "{}", error.message);
+        assert!(error.message.starts_with("GPU busy"), "{}", error.message);
+        assert!(
+            error.message.contains("gpu_wait_timeout_ms"),
+            "{}",
+            error.message
+        );
+        let hint = error.fix_hint.clone().unwrap_or_default();
+        assert!(hint.contains("Resubmit the job later"), "{hint}");
+        assert!(!hint.contains("background: true"), "already a job: {hint}");
+        let details = error.details.expect("details");
+        assert_eq!(details["reason"], "GPU_BUSY");
+        assert_eq!(details["slots_taken"], 1);
+    }
+
+    #[test]
     fn queued_job_is_cancelled_by_its_scope() {
-        let s = test_settings("cancel", 1, 1);
+        let s = Settings {
+            // gpu_wait_timeout_ms 0: the job queues until cancelled.
+            job_timeout: None,
+            ..test_settings("cancel", 1, 1)
+        };
         let _other = gpu_slot::try_acquire(&s.prefix, 1).unwrap().unwrap();
         let flag = std::sync::Arc::new(AtomicBool::new(false));
         let scope = std::sync::Arc::new(cmd_jobs::JobScope::new(
@@ -625,7 +717,7 @@ mod tests {
             std::thread::sleep(Duration::from_millis(250));
             f.store(true, Ordering::SeqCst);
         });
-        // A job ignores the 1 ms synchronous timeout and waits until cancelled.
+        // A job ignores the 1 ms synchronous timeout and, unbounded, waits until cancelled.
         let error = cmd_jobs::with_job_scope(scope, || {
             run_command(Some(s), || {
                 acquire()?;

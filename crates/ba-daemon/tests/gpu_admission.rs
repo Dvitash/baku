@@ -1,9 +1,10 @@
 //! GPU admission end to end, GPU-free: two real daemons share one machine-wide GPU slot
 //! (config gpu_slots = 1, gpu_slots_for_cpu_renders so their Cycles CPU renders take slots like
 //! GPU renders do). A render queues while another process holds the slot, reports gpu_wait_ms,
-//! a queued background render is cancellable with job.cancel, a synchronous one gives up at
-//! config.gpu_wait_timeout_ms (or a shorter default_timeout_ms) with GPU_BUSY details while
-//! session.ping still answers, and the slot is free again as soon as a render returns.
+//! a queued background render is cancellable with job.cancel and gives up at
+//! config.gpu_wait_timeout_ms (leaving its daemon idle, not pinned), a synchronous one at that
+//! timeout or a shorter default_timeout_ms, with GPU_BUSY details while session.ping still
+//! answers, and the slot is free again as soon as a render returns.
 
 use ba_spec::SpecRegistry;
 use ba_supervisor::gpu_slot;
@@ -40,11 +41,15 @@ fn manager(root: &Path, config: Value) -> SessionManager {
 }
 
 fn manager_with(root: &Path, config: Value, gpu: bool) -> SessionManager {
+    manager_full(root, config, gpu, 120)
+}
+
+fn manager_full(root: &Path, config: Value, gpu: bool, idle_shutdown_secs: u64) -> SessionManager {
     let config_file = root.join("config.json");
     std::fs::write(&config_file, config.to_string()).unwrap();
     let base = ba_supervisor::ba_protocol::BaConfig {
         cache_dir: Some(root.join("cache")),
-        idle_shutdown_secs: 120,
+        idle_shutdown_secs,
         ..Default::default()
     };
     let mut manager = SessionManager::new(Some(root.join("rt")), base);
@@ -605,6 +610,113 @@ fn external_admission_is_per_call() {
     );
     assert_eq!(value["error"]["code"], "TIMEOUT", "{value}");
     let _ = ba_cmd(false, &["daemon", "stop"]);
+}
+
+/// Short enough for a fast test, long enough that a slow host cannot mistake a started
+/// daemon for an idle one.
+const IDLE_SECS: u64 = 3;
+
+/// A queued background render must give up at config.gpu_wait_timeout_ms instead of waiting
+/// for admission forever: the job fails with TIMEOUT / GPU_BUSY naming free vs required VRAM
+/// and the taken slots, job.cancel still stops a queued job before that, and the daemon is
+/// left idle afterwards, so its idle shutdown fires instead of the job pinning it.
+#[test]
+fn queued_background_render_gives_up_and_leaves_the_daemon_idle() {
+    let root = std::env::temp_dir().join(format!("ba-gpu-admission-bg-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&root);
+    std::fs::create_dir_all(&root).unwrap();
+    let tmp = Tmp(root);
+    let prefix = tmp.0.join("slots").join("gpu-slot");
+    let manager = manager_full(
+        &tmp.0,
+        json!({
+            "gpu_slots": 1,
+            "gpu_slots_for_cpu_renders": true,
+            "gpu_slot_prefix": prefix,
+            "gpu_min_free_mib": 1000,
+        }),
+        false,
+        IDLE_SECS,
+    );
+    let _cleanup = Cleanup(manager.clone());
+    let session = format!("{PREFIX}-bg");
+    let a = manager.ensure_running(&session).expect("daemon");
+    let pid = manager.read_record(&session).expect("record").pid;
+    call(&a, "python.exec", json!({"code": scene(1)}));
+    let out = |name: &str| tmp.0.join(name).to_string_lossy().into_owned();
+    let held = gpu_slot::try_acquire(&prefix, 1)
+        .unwrap()
+        .expect("slot free");
+
+    // job.cancel keeps working: with the default minute-long bound, the job is still queued.
+    let job = call(
+        &a,
+        "render.frame",
+        json!({"path": out("cancelled.png"), "background": true}),
+    );
+    let id = job["job_id"].as_str().unwrap().to_string();
+    let deadline = Instant::now() + Duration::from_secs(30);
+    loop {
+        let view = job_state(&a, &id);
+        if view["stage"] == "gpu_wait" {
+            break;
+        }
+        assert!(Instant::now() < deadline, "the job never queued: {view}");
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    call(&a, "job.cancel", json!({"job_id": id}));
+    let done = call(&a, "job.wait", json!({"job_id": id, "timeout_ms": 20000}));
+    assert_eq!(done["state"], "cancelled", "{done}");
+
+    // Nobody cancels this one: it fails at the bound instead of pinning the daemon.
+    call(
+        &a,
+        "config.set",
+        json!({"values": {"gpu_wait_timeout_ms": 1200}, "persist": false}),
+    );
+    let job = call(
+        &a,
+        "render.frame",
+        json!({"path": out("queued.png"), "background": true}),
+    );
+    let id = job["job_id"].as_str().unwrap().to_string();
+    let started = Instant::now();
+    let done = call(&a, "job.wait", json!({"job_id": id, "timeout_ms": 30000}));
+    let waited = started.elapsed();
+    assert_eq!(done["state"], "failed", "{done}");
+    assert_eq!(done["error"]["code"], "TIMEOUT", "{done}");
+    assert!(
+        done["error"]["message"]
+            .as_str()
+            .unwrap_or_default()
+            .starts_with("GPU busy"),
+        "{done}"
+    );
+    let details = &done["error"]["details"];
+    assert_eq!(details["reason"], "GPU_BUSY", "{details}");
+    assert_eq!(details["slots"], 1, "{details}");
+    assert_eq!(details["slots_taken"], 1, "{details}");
+    assert_eq!(details["min_free_mib"], 1000, "{details}");
+    assert_eq!(details["timeout_key"], "gpu_wait_timeout_ms", "{details}");
+    let hint = done["error"]["fix_hint"].as_str().unwrap_or_default();
+    assert!(hint.contains("Resubmit the job later"), "{hint}");
+    assert!(
+        waited >= Duration::from_millis(1100) && waited < Duration::from_secs(25),
+        "{waited:?}"
+    );
+    assert!(!Path::new(&out("queued.png")).exists(), "nothing rendered");
+    drop(held);
+
+    // The failed job left the session idle: its idle shutdown fires.
+    let bound = Duration::from_secs(10 * IDLE_SECS);
+    let gone = Instant::now() + bound;
+    while pid_alive(pid) {
+        assert!(
+            Instant::now() < gone,
+            "daemon {pid} still runs {bound:?} after the failed job, with a {IDLE_SECS}s idle limit"
+        );
+        std::thread::sleep(Duration::from_millis(250));
+    }
 }
 
 fn ba_commands_terminal(view: &Value) -> bool {

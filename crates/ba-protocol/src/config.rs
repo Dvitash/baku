@@ -42,7 +42,8 @@ pub const ENV_OVERRIDES: &[&str] = &[
 /// Default number of machine-wide GPU slots (config gpu_slots).
 pub const DEFAULT_GPU_SLOTS: usize = 2;
 
-/// Default bound on a synchronous request's GPU admission wait (config gpu_wait_timeout_ms).
+/// Default bound on a GPU admission wait, for a synchronous request and a background job
+/// alike (config gpu_wait_timeout_ms).
 pub const DEFAULT_GPU_WAIT_TIMEOUT_MS: u64 = 60_000;
 
 /// Default cap on warm worker daemons per session (config max_workers).
