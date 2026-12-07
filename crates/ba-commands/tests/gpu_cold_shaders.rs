@@ -75,7 +75,7 @@ return true;
 /// New shader code for every object (a noise-tinted band), so the next render compiles again.
 fn restyle(step: u32) -> String {
     let template = r#"
-for (const ob of [...D.objects].filter((o) => o.name.startsWith('S'))) {
+for (const ob of [...D.objects].filter((o) => o.type === 'MESH' && o.name.startsWith('S'))) {
   const m = ob.data.materials.get(0);
   const nt = m.node_tree;
   const tex = nt.nodes.new('ShaderNodeTexNoise');

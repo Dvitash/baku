@@ -161,6 +161,8 @@ pub fn build_toy_scene(eng: &BlenderEngine) -> Result<ToyBuild, String> {
     let camera_pos = [5.8, -5.8, 4.2];
     let euler = look_at_euler(camera_pos, [0.0, 0.0, 0.0], [0.0, 0.0, 1.0]);
     add_object(eng, "CAMERA", "Toy_Cam")?;
+    eng.rna_set_any_json("scene.camera", &quoted("Toy_Cam"))
+        .map_err(|e| e.to_string())?;
     set_transform(
         eng,
         "Toy_Cam",
