@@ -160,6 +160,48 @@ fn client_scenario(socket: &Path) {
         json!({"type": "light", "params": {"light_type": "AREA"}}),
     );
     assert!(created.ok, "{:?}", created.error);
+    // A value Blender clamps to the property's hard range is a failure, not a quiet write:
+    // the property kept nothing the caller asked for.
+    let camera = call(
+        &mut stream,
+        "object.create",
+        json!({"type": "camera", "name": "ClampCam"}),
+    );
+    assert!(camera.ok, "{:?}", camera.error);
+    let before = call(
+        &mut stream,
+        "rna.get",
+        json!({"path": "cameras[\"ClampCam\"].lens"}),
+    );
+    let lens_before = before.result.expect("lens reads")["value"].clone();
+    let clamped = call(
+        &mut stream,
+        "rna.set",
+        json!({"path": "cameras[\"ClampCam\"].lens", "value": -5}),
+    );
+    let error = clamped.error.expect("a clamped write fails");
+    assert_eq!(error.code, ErrorCode::ValidationError, "{error:?}");
+    let details = error.details.expect("details");
+    assert_eq!(details["requested"], json!(-5), "{details}");
+    assert_eq!(details["restored"], json!(true), "{details}");
+    assert_eq!(
+        details["fix"]["params"]["value"], details["stored"],
+        "{details}"
+    );
+    // Restored: the failed call left the property as it was.
+    let after = call(
+        &mut stream,
+        "rna.get",
+        json!({"path": "cameras[\"ClampCam\"].lens"}),
+    );
+    assert_eq!(after.result.expect("lens reads")["value"], lens_before);
+    // An in-range write still works, float storage and all.
+    let kept = call(
+        &mut stream,
+        "rna.set",
+        json!({"path": "cameras[\"ClampCam\"].lens", "value": 35.5}),
+    );
+    assert!(kept.ok, "{:?}", kept.error);
 }
 
 #[test]

@@ -1117,6 +1117,31 @@ fn set_value(ctx: &mut CommandContext<'_>, params: &Value) -> Result<Value, Comm
         .ok()
         .and_then(|raw| serde_json::from_str::<Value>(&raw).ok())
         .unwrap_or_else(|| value.clone());
+    // Blender clamps a write to the property's hard range without saying so, so a successful
+    // call would claim a value the property does not hold: report it as a failure, with the
+    // stored value as the call that works.
+    if !stored_as_written(&value, &new_value) {
+        let restored = ctx
+            .engine
+            .rna_set_any_json(&rna, &previous.to_string())
+            .is_ok();
+        return Err(CommandError::new(
+            ErrorCode::ValidationError,
+            format!(
+                "'{path}' is out of range: {value} was stored as {new_value} (Blender clamped it)"
+            ),
+        )
+        .with_hint(
+            "Send a value the property accepts; details.fix is this call with the value it would keep.",
+        )
+        .with_details(json!({
+            "path": path,
+            "requested": value,
+            "stored": new_value,
+            "restored": restored,
+            "fix": {"cmd": "rna.set", "params": {"path": path, "value": new_value}},
+        })));
+    }
     let type_name = rna_type
         .clone()
         .unwrap_or_else(|| infer_type(&new_value).to_string());
@@ -1131,6 +1156,23 @@ fn set_value(ctx: &mut CommandContext<'_>, params: &Value) -> Result<Value, Comm
     })))
 }
 
+/// Whether a property kept the value written to it. Floats are stored as f32, so a
+/// round-trip difference in the last bits is the same value; anything else (Blender clamping
+/// to the hard range) is not.
+fn stored_as_written(written: &Value, stored: &Value) -> bool {
+    match (written, stored) {
+        (Value::Number(a), Value::Number(b)) => match (a.as_f64(), b.as_f64()) {
+            (Some(a), Some(b)) => (a - b).abs() <= 1e-6 * a.abs().max(b.abs()),
+            _ => a == b,
+        },
+        (Value::Array(a), Value::Array(b)) => {
+            a.len() == b.len() && a.iter().zip(b).all(|(a, b)| stored_as_written(a, b))
+        }
+        // A pointer write stores a datablock, not the name it was given; the shim path
+        // reports those, and anything else compares as itself.
+        _ => written == stored || !written.is_number() && !written.is_array(),
+    }
+}
 /// The text to suggest for a JSON array or object sent to a STRING property. On a driver
 /// target's data_path the candidate that resolves on the target wins (the text ["lift"] for a
 /// custom property, or the nearest resolving path); otherwise a one-element string array's
