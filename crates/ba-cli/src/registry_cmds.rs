@@ -246,10 +246,24 @@ pub fn describe(globals: &Globals, args: &[String]) -> i32 {
     };
 
     let registry = SpecRegistry::load_all();
-    let Some(spec) = registry
+    let spec = registry
         .get(&name)
-        .or_else(|| registry.get_by_mcp_name(&name))
-    else {
+        .or_else(|| registry.get_by_mcp_name(&name));
+    if spec.is_none()
+        && let Some(deprecated) = ba_spec::deprecated::describe_deprecated(&name)
+    {
+        if as_json {
+            output::print_json(&deprecated, globals.pretty);
+        } else {
+            output::print_text(&format!(
+                "{}\nRun \"ba describe {}\" for its parameters.\n",
+                deprecated["message"].as_str().unwrap_or_default(),
+                deprecated["replacement"].as_str().unwrap_or_default()
+            ));
+        }
+        return 0;
+    }
+    let Some(spec) = spec else {
         let error = unknown_command(&name);
         output::print_error(&error, globals.pretty);
         return error.exit;

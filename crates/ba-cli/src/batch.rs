@@ -250,7 +250,8 @@ fn prepare(line: &str, index: usize, token: Option<&str>) -> Option<Entry> {
         Err((id, message)) => return Some(Entry::Local(error_response(id, message))),
     };
     let id = Value::String(request.id.clone().unwrap_or_default());
-    let Some(spec) = ba_spec::SpecRegistry::find_command(&request.cmd) else {
+    let canonical = ba_spec::deprecated::replacement(&request.cmd).unwrap_or(&request.cmd);
+    let Some(spec) = ba_spec::SpecRegistry::find_command(canonical) else {
         let error = crate::registry_cmds::unknown_command(&request.cmd);
         return Some(Entry::Local(local_error(id, error.to_value())));
     };

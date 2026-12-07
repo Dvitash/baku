@@ -70,7 +70,10 @@ fn run_command(globals: &Globals, command: &str, tokens: &[String]) -> i32 {
         return registry_cmds::describe(globals, &[command.to_string()]);
     }
 
-    let Some(spec) = ba_spec::SpecRegistry::find_command(command) else {
+    // A deprecated command is checked as its replacement but sent under its own name, so the
+    // daemon runs the replacement, warns and counts it exactly as for MCP or scripts.
+    let canonical = ba_spec::deprecated::replacement(command).unwrap_or(command);
+    let Some(spec) = ba_spec::SpecRegistry::find_command(canonical) else {
         let error = registry_cmds::unknown_command(command);
         out::print_error(&error, globals.pretty);
         return error.exit;

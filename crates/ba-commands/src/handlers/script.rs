@@ -299,6 +299,12 @@ __rna.global("C", __wrap(__rna.root(1)));
             .into_iter()
             .filter(|name| ctx.registered_commands.contains(name))
             .filter(|name| name != "script.run" && !name.starts_with("job."))
+            // Deprecated names stay callable as ba.<old>(...), running the replacement.
+            .chain(
+                ba_spec::deprecated::DEPRECATED_COMMANDS
+                    .iter()
+                    .map(|(old, _)| old.to_string()),
+            )
             .collect();
 
         let started = Instant::now();
@@ -356,6 +362,11 @@ __rna.global("C", __wrap(__rna.root(1)));
             record(stats, cmd, &result, location, started);
             return result;
         }
+        let alias = ba_spec::deprecated::resolve_command(cmd, &mut params);
+        if let Some((replacement, _)) = &alias {
+            crate::python_calls::record_deprecated(&ctx.state.session_id, cmd, replacement);
+        }
+        let cmd = alias.as_ref().map_or(cmd, |(replacement, _)| replacement);
         let result = ba_spec::deprecated::canonicalize(cmd, &mut params)
             .map_err(|message| {
                 CommandError::new(
@@ -367,6 +378,11 @@ __rna.global("C", __wrap(__rna.root(1)));
                 ))
             })
             .and_then(|warnings| {
+                let warnings: Vec<String> = alias
+                    .map(|(_, warning)| warning)
+                    .into_iter()
+                    .chain(warnings)
+                    .collect();
                 let mut value = handlers().dispatch(
                     cmd,
                     &params,

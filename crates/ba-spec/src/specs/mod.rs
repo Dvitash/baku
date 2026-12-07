@@ -114,7 +114,10 @@ pub fn all_specs() -> Vec<CommandSpec> {
 /// [`crate::deprecated`]); the daemon reports each old name used there.
 fn with_deprecation_warnings(mut spec: CommandSpec) -> CommandSpec {
     // Job-key entries ("*") answer with a job record when they submit one, not this result.
-    if !crate::deprecated::for_command(&spec.name).any(|entry| entry.command != "*") {
+    let replaces = crate::deprecated::DEPRECATED_COMMANDS
+        .iter()
+        .any(|(_, new)| *new == spec.name);
+    if !replaces && !crate::deprecated::for_command(&spec.name).any(|entry| entry.command != "*") {
         return spec;
     }
     let schema = &mut spec.result_schema;

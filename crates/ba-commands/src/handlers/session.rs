@@ -57,6 +57,7 @@ fn handle_info(ctx: &mut CommandContext<'_>, _params: &Value) -> Result<Value, C
         "snapshots_count": ctx.state.snapshots.len(),
         "python": ctx.state.python_calls.summary(),
         "build": build_info(),
+        "deprecated_commands": crate::python_calls::deprecated_summary(),
     }))
 }
 

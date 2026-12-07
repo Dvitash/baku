@@ -132,6 +132,63 @@ pub const DEPRECATED_PARAMS: &[DeprecatedParam] = &[
     ),
 ];
 
+/// Whole commands replaced by another: (old, replacement). Only the replacement is listed
+/// (`ba commands`, `ba search`, MCP tools/list, the specs); the old name stays callable as a
+/// hidden alias that runs the replacement with the old parameters mapped
+/// ([`resolve_command`]), and the result carries a warning naming the replacement. The
+/// daemon counts each use by name (session.info).
+pub const DEPRECATED_COMMANDS: &[(&str, &str)] = &[];
+
+/// The command that replaces deprecated command `command` (dotted, or its MCP tool name).
+pub fn replacement(command: &str) -> Option<&'static str> {
+    deprecated_command(command).map(|(_, new)| new)
+}
+
+/// The (old, replacement) entry of deprecated command `name` (dotted, or its MCP tool name).
+pub fn deprecated_command(name: &str) -> Option<(&'static str, &'static str)> {
+    DEPRECATED_COMMANDS
+        .iter()
+        .find(|(old, _)| *old == name || old.replace('.', "_") == name)
+        .copied()
+}
+
+/// What `ba describe` and the MCP describe tool say for a deprecated command name.
+pub fn describe_deprecated(name: &str) -> Option<Value> {
+    let (old, new) = deprecated_command(name)?;
+    Some(json!({
+        "command": old,
+        "deprecated": true,
+        "replacement": new,
+        "message": command_warning(old, new),
+    }))
+}
+
+/// The old command's parameters as its replacement takes them.
+fn alias_params(old: &str, params: &mut Map<String, Value>) {
+    let _ = (old, params);
+}
+
+/// The warning for a call of deprecated command `old`.
+pub fn command_warning(old: &str, replacement: &str) -> String {
+    format!("'{old}' is deprecated; call '{replacement}' instead.")
+}
+
+/// When `command` is a deprecated alias: rewrite `params` for its replacement and return
+/// (replacement, warning). Callers dispatch the replacement and attach the warning.
+pub fn resolve_command(command: &str, params: &mut Value) -> Option<(&'static str, String)> {
+    let (old, new) = DEPRECATED_COMMANDS
+        .iter()
+        .find(|(old, _)| *old == command)
+        .copied()?;
+    if params.is_null() {
+        *params = json!({});
+    }
+    if let Some(object) = params.as_object_mut() {
+        alias_params(old, object);
+    }
+    Some((new, command_warning(old, new)))
+}
+
 /// A result key that was renamed so each concept has one name. Results carry only the
 /// canonical key (nothing rewrites them); the table exists so specs and docs can be checked
 /// for the old name.

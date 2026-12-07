@@ -239,10 +239,19 @@ fn connection_loop(
             continue;
         }
 
-        // Old parameter names become canonical before anything reads them; each one used
-        // is reported in the result's warnings.
+        // A deprecated command name runs its replacement, and old parameter names become
+        // canonical, before anything reads them; each one used is reported in the warnings.
+        let alias = ba_spec::deprecated::resolve_command(&req.cmd, &mut req.params);
+        if let Some((replacement, _)) = &alias {
+            ba_commands::python_calls::record_deprecated(&shared.session_id, &req.cmd, replacement);
+            req.cmd = replacement.to_string();
+        }
         let deprecations = match ba_spec::deprecated::canonicalize(&req.cmd, &mut req.params) {
-            Ok(warnings) => warnings,
+            Ok(warnings) => alias
+                .map(|(_, warning)| warning)
+                .into_iter()
+                .chain(warnings)
+                .collect::<Vec<String>>(),
             Err(message) => {
                 let error = CommandError::new(
                     ErrorCode::ValidationError,
