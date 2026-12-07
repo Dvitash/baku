@@ -240,6 +240,7 @@ fn config_json_roundtrip_defaults_and_env_overrides() {
         gpu_slot_prefix: Some(dir.join("gpu-slot")),
         gpu_slots_for_cpu_renders: true,
         gpu_wait_timeout_ms: 9000,
+        script_max_source_bytes: 2 << 20,
     };
     custom.save_to(&path).unwrap();
 

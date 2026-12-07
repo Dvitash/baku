@@ -489,3 +489,29 @@ fn whole_numbers_keep_float_properties_float() {
         assert_eq!(err.code.as_str(), "VALIDATION_ERROR", "{err:?}");
     });
 }
+
+/// Programs far past psychoscript's 256 KiB default run: the cap is config.script_max_source_bytes
+/// (64 MiB); a program over it is a VALIDATION_ERROR naming the key.
+#[test]
+fn programs_over_a_megabyte_run_by_default() {
+    shared_engine(false, |eng| {
+        let mut s = Session::new(eng);
+        let mut code = String::new();
+        for i in 0..16000 {
+            code.push_str(&format!(
+                "function kit_part_{i}(a, b) {{ const v = [a, b, {i}]; return v.reduce((x, y) => x + y, 0) - {i}; }}\n"
+            ));
+        }
+        code.push_str("let total = 0; for (let i = 0; i < 10; i++) total += kit_part_15999(i, 1); return total;");
+        assert!(code.len() > 1 << 20, "{}", code.len());
+        let out = s.ok("script.run", json!({"code": code}));
+        assert_eq!(out["result"], json!(55), "{out}");
+        s.cfg.script_max_source_bytes = 1000;
+        let err = s.call("script.run", json!({"code": code})).unwrap_err();
+        assert_eq!(err.code.as_str(), "VALIDATION_ERROR", "{err:?}");
+        assert!(
+            err.message.contains("config.script_max_source_bytes"),
+            "{err:?}"
+        );
+    });
+}

@@ -54,6 +54,11 @@ pub const CYCLES_DEVICES: &[&str] = &["AUTO", "CPU", "CUDA", "OPTIX", "HIP", "ME
 /// The order AUTO tries Cycles backends in (GPU backends first, CPU last).
 pub const CYCLES_AUTO_ORDER: &[&str] = &["OPTIX", "CUDA", "HIP", "METAL", "ONEAPI", "CPU"];
 
+/// Default cap on a script.run program's source (config script_max_source_bytes): a sanity limit.
+pub const DEFAULT_SCRIPT_MAX_SOURCE_BYTES: u64 = 64 << 20;
+/// Hard ceiling for config script_max_source_bytes.
+pub const SCRIPT_MAX_SOURCE_BYTES_CEILING: u64 = 1 << 30;
+
 /// Default NVIDIA shader disk cache budget daemons request (4 GiB; the driver default is 1 GiB).
 pub const DEFAULT_GL_SHADER_CACHE_SIZE: u64 = 4 * 1024 * 1024 * 1024;
 
@@ -106,6 +111,8 @@ pub struct BaConfig {
     /// A synchronous request gives up waiting for a GPU slot / free VRAM after this many
     /// milliseconds (0 = only default_timeout_ms applies); background jobs keep waiting.
     pub gpu_wait_timeout_ms: u64,
+    /// Cap in bytes on a script.run program's source.
+    pub script_max_source_bytes: u64,
 }
 
 impl Default for BaConfig {
@@ -131,6 +138,7 @@ impl Default for BaConfig {
             gpu_slot_prefix: None,
             gpu_slots_for_cpu_renders: false,
             gpu_wait_timeout_ms: DEFAULT_GPU_WAIT_TIMEOUT_MS,
+            script_max_source_bytes: DEFAULT_SCRIPT_MAX_SOURCE_BYTES,
         }
     }
 }
@@ -357,6 +365,10 @@ impl BaConfig {
         }
         if let Some(value) = clean(&mut get, "BLENDER_AGENT_GPU_WAIT_TIMEOUT_MS") {
             self.gpu_wait_timeout_ms = parse_env("BLENDER_AGENT_GPU_WAIT_TIMEOUT_MS", &value)?;
+        }
+        if let Some(value) = clean(&mut get, "BLENDER_AGENT_SCRIPT_MAX_SOURCE_BYTES") {
+            self.script_max_source_bytes =
+                parse_env("BLENDER_AGENT_SCRIPT_MAX_SOURCE_BYTES", &value)?;
         }
         Ok(())
     }

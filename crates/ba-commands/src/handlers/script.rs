@@ -165,11 +165,24 @@ mod vm {
             .unwrap_or_default()
             .to_string();
         let data = params.get("params").cloned().unwrap_or_else(|| json!({}));
+        let max_source = ctx.config.script_max_source_bytes as usize;
+        if code.len() > max_source {
+            return Err(CommandError::new(
+                ErrorCode::ValidationError,
+                format!(
+                    "script.run: the program is {} bytes, over config.script_max_source_bytes {max_source}",
+                    code.len()
+                ),
+            )
+            .with_hint("Raise config.script_max_source_bytes.")
+            .with_details(json!({"bytes": code.len(), "script_max_source_bytes": max_source})));
+        }
         let limits = Limits {
             timeout_ms: Some(super::timeout_ms(params, ctx.config)),
             max_heap_bytes: Some(super::max_heap_mb(params) << 20),
             max_output_bytes: Some(super::max_output_bytes(params) as usize),
             max_value_depth: Some(MAX_VALUE_DEPTH),
+            max_source_bytes: Some(max_source),
             ..Limits::default()
         };
         // Every command with a handler, except those that need the socket or would recurse.
