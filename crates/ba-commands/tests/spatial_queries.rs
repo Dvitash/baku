@@ -1,4 +1,4 @@
-//! Spatial queries against known geometry: camera.project / camera.visible / camera.fit,
+//! Spatial queries against known geometry: camera.project / camera.fit,
 //! scene.raycast, object.drop and scene.overlaps. Projection is checked against analytic values
 //! and cross-checked with Blender's own bpy_extras.object_utils.world_to_camera_view (through
 //! python.exec in this test only). Prints per-query latency. GPU-free.
@@ -298,8 +298,8 @@ fn spatial_queries_match_analytic_geometry_and_blender() {
     let scene = t.ok("scene.inspect", json!({"compact": true}));
     assert_eq!(scene["frame_current"], 1, "frame restored");
 
-    // --- camera.visible: in-frame renderable objects, largest coverage first.
-    let vis = t.ok("camera.visible", json!({}));
+    // --- camera.project without objects: in-frame renderable objects, largest coverage first.
+    let vis = t.ok("camera.project", json!({}));
     let names: Vec<&str> = vis["objects"]
         .as_array()
         .unwrap()
@@ -308,8 +308,16 @@ fn spatial_queries_match_analytic_geometry_and_blender() {
         .collect();
     assert_eq!(names, vec!["Box", "Edge"]);
     assert_eq!(vis["candidates"], 4);
+    // Over a range: in frame at any frame, by largest coverage; limit keeps the count.
+    let range = t.ok(
+        "camera.project",
+        json!({"frame_start": 1, "frame_end": 3, "limit": 1}),
+    );
+    assert_eq!(range["visible_count"], 2);
+    assert_eq!(range["objects"].as_array().unwrap().len(), 1);
+    assert_eq!(range["objects"][0]["name"], "Box");
     t.ok("object.set", json!({"name": "Edge", "hide_render": true}));
-    let vis = t.ok("camera.visible", json!({}));
+    let vis = t.ok("camera.project", json!({}));
     assert_eq!(vis["visible_count"], 1);
     t.ok("object.set", json!({"name": "Edge", "hide_render": false}));
 
@@ -717,7 +725,7 @@ fn spatial_queries_match_analytic_geometry_and_blender() {
         "camera.project",
         json!({"objects": ["Box"], "frame_start": 1, "frame_end": 11}),
     );
-    t.lat("camera.visible", json!({}));
+    t.lat("camera.project", json!({}));
     t.lat("camera.fit", json!({"objects": ["Box"]}));
     t.lat(
         "scene.raycast",

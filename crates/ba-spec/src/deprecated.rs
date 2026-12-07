@@ -137,7 +137,7 @@ pub const DEPRECATED_PARAMS: &[DeprecatedParam] = &[
 /// hidden alias that runs the replacement with the old parameters mapped
 /// ([`resolve_command`]), and the result carries a warning naming the replacement. The
 /// daemon counts each use by name (session.info).
-pub const DEPRECATED_COMMANDS: &[(&str, &str)] = &[];
+pub const DEPRECATED_COMMANDS: &[(&str, &str)] = &[("camera.visible", "camera.project")];
 
 /// The command that replaces deprecated command `command` (dotted, or its MCP tool name).
 pub fn replacement(command: &str) -> Option<&'static str> {

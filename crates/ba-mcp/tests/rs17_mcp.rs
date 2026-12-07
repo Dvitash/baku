@@ -715,6 +715,42 @@ fn ba_describe_answers_the_short_form_by_default() {
     assert_eq!(responses[0]["result"]["structuredContent"], short);
 }
 
+/// A deprecated command is no tool, but tools/call under its old name (dotted or underscored)
+/// reaches the daemon under that name (which runs the replacement and warns), and
+/// ba_describe names the replacement.
+#[test]
+fn deprecated_commands_are_hidden_but_callable() {
+    for (old, new) in ba_spec::deprecated::DEPRECATED_COMMANDS {
+        let fake = FakeClient::ok(json!({"warnings": ["deprecated"]}));
+        let mut mcp = McpServer::try_new(Box::new(fake.clone()), SpecRegistry::load_all()).unwrap();
+        let call = |id: i64, name: &str, arguments: Value| json!({"jsonrpc": "2.0", "id": id, "method": "tools/call", "params": {"name": name, "arguments": arguments}});
+        let responses = roundtrip(
+            &mut mcp,
+            &[
+                json!({"jsonrpc": "2.0", "id": 1, "method": "tools/list", "params": {}}),
+                call(2, old, json!({})),
+                call(3, &old.replace('.', "_"), json!({})),
+                call(4, DESCRIBE_TOOL, json!({"command": old})),
+            ],
+        );
+        let names: Vec<&str> = responses[0]["result"]["tools"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|tool| tool["name"].as_str().unwrap())
+            .collect();
+        assert!(!names.contains(&old.replace('.', "_").as_str()));
+        assert!(names.contains(&new.replace('.', "_").as_str()));
+        assert_eq!(responses[1]["result"]["isError"], false, "{}", responses[1]);
+        assert_eq!(responses[2]["result"]["isError"], false, "{}", responses[2]);
+        let calls: Vec<String> = fake.calls().into_iter().map(|(cmd, _)| cmd).collect();
+        assert_eq!(calls, vec![old.to_string(), old.to_string()]);
+        let described = text_payload(&responses[3]);
+        assert_eq!(described["deprecated"], true);
+        assert_eq!(described["replacement"], *new);
+    }
+}
+
 /// ba_describe {"errors": true} lists the error codes, typed by the tool's outputSchema.
 #[test]
 fn ba_describe_lists_error_codes() {

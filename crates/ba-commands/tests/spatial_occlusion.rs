@@ -1,4 +1,4 @@
-//! camera.project / camera.visible occlusion=true: the shim's CPU depth + object-index pass.
+//! camera.project occlusion=true: the shim's CPU depth + object-index pass.
 //! An orthographic camera makes every expected fraction analytic (pixel edges line up with the
 //! cube edges at the default 512 buffer). GPU-free.
 
@@ -230,8 +230,8 @@ fn occlusion_fractions_and_occluders() {
         "frame 25",
     );
 
-    // camera.visible lists the hidden face as in frame and says it is not seen.
-    let v = t.ok("camera.visible", json!({"occlusion": true, "frame": 1}));
+    // camera.project without objects lists the hidden face as in frame and says it is not seen.
+    let v = t.ok("camera.project", json!({"occlusion": true, "frame": 1}));
     close(
         &row(&v, "Face")["occlusion"]["unoccluded_fraction"],
         0.0,

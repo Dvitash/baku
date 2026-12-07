@@ -1,6 +1,6 @@
 //! Spatial queries over several frames: camera.fit across a frame range (one camera for the
 //! union, per-frame report), exact (evaluated vertex) fitting against camera.project exact,
-//! camera.project / camera.visible through marker-bound cameras, and object.drop on an object
+//! camera.project (with and without objects) through marker-bound cameras, and object.drop on an object
 //! already resting. GPU-free.
 
 use ba_commands::{HandlerRegistry, SessionState};
@@ -322,7 +322,7 @@ fn spatial_queries_across_frames_and_marker_cameras() {
             "frame {frame} goes through {cam}"
         );
     }
-    let v = t.ok("camera.visible", json!({"frame": 40}));
+    let v = t.ok("camera.project", json!({"frame": 40}));
     assert_eq!(v["camera"], "Far");
     let e = t
         .call("camera.fit", with(json!({"objects": ["Ball"]})))

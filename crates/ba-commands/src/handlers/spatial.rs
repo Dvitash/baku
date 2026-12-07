@@ -1589,6 +1589,17 @@ pub fn handle_project(ctx: &mut CommandContext<'_>, params: &Value) -> Result<Va
             })
             .collect();
     }
+    // Without objects: what the camera sees, largest first.
+    let shot = listed.is_none().then(|| {
+        let candidates = objects.len();
+        let visible = in_shot(&mut objects, params);
+        for frame in &mut frame_rows {
+            if let Some(rows) = frame["objects"].as_array_mut() {
+                in_shot(rows, params);
+            }
+        }
+        (candidates, visible)
+    });
     let mut out = json!({
         "camera": camera,
         "resolution": [g.width, g.height],
@@ -1597,6 +1608,10 @@ pub fn handle_project(ctx: &mut CommandContext<'_>, params: &Value) -> Result<Va
         "frame_count": g.frames.len(),
         "objects": objects,
     });
+    if let Some((candidates, visible)) = shot {
+        out["candidates"] = json!(candidates);
+        out["visible_count"] = json!(visible);
+    }
     if cameras.len() > 1 {
         out["cameras"] = cameras
             .iter()
@@ -1617,61 +1632,29 @@ pub fn handle_project(ctx: &mut CommandContext<'_>, params: &Value) -> Result<Va
     Ok(out)
 }
 
-// ---------------------------------------------------------------------------
-// camera.visible
-// ---------------------------------------------------------------------------
-
-pub fn handle_visible(ctx: &mut CommandContext<'_>, params: &Value) -> Result<Value, CommandError> {
-    let frames = frames_param(ctx.engine, params)?;
-    let g = gather_frames(ctx.engine, params, camera_payload(params), frames)?;
-    let camera = g.camera.clone().unwrap_or_default();
-    let frame = &g.frames[0];
-    let cam = frame_camera(frame, &camera)?;
+/// Keep the rows in frame (at any evaluated frame) that cover at least min_coverage of it,
+/// largest coverage first (ties: nearest), at most limit; returns how many were in frame.
+/// Range rows compare their largest coverage and smallest distance.
+fn in_shot(rows: &mut Vec<Value>, params: &Value) -> usize {
+    let value = |row: &Value, key: &str, end: &str| {
+        let v = &row[key];
+        v.as_f64().or_else(|| v[end].as_f64()).unwrap_or(0.0)
+    };
     let min_coverage = params
         .get("min_coverage")
         .and_then(Value::as_f64)
         .unwrap_or(0.0);
-    let mut rows: Vec<Row> = frame
-        .objects
-        .iter()
-        .map(|o| project_object(cam, o))
-        .filter(|r| r.in_frame() && r.proj.coverage() >= min_coverage)
-        .collect();
+    rows.retain(|r| r["in_frame"] == true && value(r, "frame_coverage", "max") >= min_coverage);
     rows.sort_by(|a, b| {
-        b.proj
-            .coverage()
-            .total_cmp(&a.proj.coverage())
-            .then_with(|| a.distance.total_cmp(&b.distance))
+        value(b, "frame_coverage", "max")
+            .total_cmp(&value(a, "frame_coverage", "max"))
+            .then_with(|| value(a, "distance", "min").total_cmp(&value(b, "distance", "min")))
     });
     let visible = rows.len();
     if let Some(limit) = params.get("limit").and_then(Value::as_u64) {
         rows.truncate(limit as usize);
     }
-    let mut objects: Vec<Value> = rows
-        .iter()
-        .map(|r| row_json(r, g.width, g.height))
-        .collect();
-    let mut out = json!({
-        "camera": camera,
-        "frame": frame.frame,
-        "resolution": [g.width, g.height],
-        "candidates": frame.objects.len(),
-        "visible_count": visible,
-    });
-    if bool_param(params, "occlusion") {
-        let targets: Vec<Vec<String>> = rows.iter().map(|r| vec![r.name.clone()]).collect();
-        let occ = occlusion(ctx.engine, params, &targets, &[frame.frame])?;
-        let occ_rows = occ.frames.get(&frame.frame);
-        for (i, j) in objects.iter_mut().enumerate() {
-            j["occlusion"] = occ_rows
-                .and_then(|r| r.get(i))
-                .map(OccRow::json)
-                .unwrap_or(Value::Null);
-        }
-        out["occlusion_buffer"] = json!(occ.buffer);
-    }
-    out["objects"] = Value::Array(objects);
-    Ok(out)
+    visible
 }
 
 // ---------------------------------------------------------------------------
@@ -2576,7 +2559,6 @@ pub fn handle_overlaps(
 
 pub fn register(reg: &mut HandlerRegistry) {
     reg.register("camera.project", handle_project);
-    reg.register("camera.visible", handle_visible);
     reg.register("camera.fit", handle_fit);
     reg.register("scene.raycast", handle_raycast);
     reg.register("object.drop", handle_drop);
