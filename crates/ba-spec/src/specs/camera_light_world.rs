@@ -67,6 +67,7 @@ pub fn specs() -> Vec<CommandSpec> {
             params_schema: json!({
                 "type": "object",
                 "properties": {
+                    "detail": crate::detail_param("settings equal to a new camera's (perspective, clip 0.1..1000 m, 36 mm sensor, ortho scale 6, no shift, zero location and rotation), depth of field unless enabled, created: false and a camera that repeats name are left out."),
                     "name": {
                         "type": "string",
                         "minLength": 1,
@@ -132,7 +133,7 @@ pub fn specs() -> Vec<CommandSpec> {
                         "required": ["enabled", "focus_distance", "focus_object", "aperture_fstop"]
                     }
                 },
-                "required": ["name", "camera", "created", "active", "type", "location", "rotation_euler", "lens", "clip_start", "clip_end", "dof"]
+                "required": ["name", "active", "lens"]
             }),
             examples: vec![
                 CommandExample {
@@ -185,6 +186,7 @@ pub fn specs() -> Vec<CommandSpec> {
             params_schema: json!({
                 "type": "object",
                 "properties": {
+                    "detail": crate::detail_param("unset settings, white colour, use_shadow true, a zero location and rotation, created: false and a light that repeats name are left out."),
                     "name": {
                         "type": "string",
                         "minLength": 1,
@@ -238,7 +240,7 @@ pub fn specs() -> Vec<CommandSpec> {
                     "spot_blend": {"type": ["number", "null"]},
                     "angle_degrees": {"type": ["number", "null"]}
                 },
-                "required": ["name", "light", "created", "light_type", "location", "rotation_euler", "energy", "color", "use_shadow"]
+                "required": ["name", "light_type", "energy"]
             }),
             examples: vec![
                 CommandExample {

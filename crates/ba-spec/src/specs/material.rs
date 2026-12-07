@@ -22,7 +22,7 @@ fn color_schema(description: &str) -> Value {
 fn principled_result() -> Value {
     json!({
         "type": "object",
-        "description": "Final Principled BSDF values after the update.",
+        "description": "Final Principled BSDF values after the update; a compact result lists only those that differ from the BSDF's defaults.",
         "properties": {
             "base_color": {"type": "array", "items": {"type": "number"}, "minItems": 4, "maxItems": 4, "description": "Linear RGBA base colour."},
             "metallic": {"type": "number"},
@@ -35,10 +35,7 @@ fn principled_result() -> Value {
             "emission_color": {"type": "array", "items": {"type": "number"}, "minItems": 4, "maxItems": 4, "description": "Linear RGBA emission colour."},
             "emission_strength": {"type": "number"}
         },
-        "required": [
-            "base_color", "metallic", "roughness", "ior", "alpha", "subsurface_weight",
-            "subsurface_scale", "coat_weight", "emission_color", "emission_strength"
-        ]
+        "required": ["base_color"]
     })
 }
 
@@ -88,6 +85,7 @@ pub fn specs() -> Vec<CommandSpec> {
             params_schema: json!({
                 "type": "object",
                 "properties": {
+                    "detail": crate::detail_param("principled lists only values that differ from the Principled BSDF's defaults, bump only when enabled, and an empty objects list is left out."),
                     "name": {"type": "string", "minLength": 1, "description": "Material datablock name."},
                     "base_color": color_schema("Base colour as linear [r, g, b] or [r, g, b, a] in 0..1, or an sRGB hex string such as '#ff6600'."),
                     "roughness": {"type": "number", "minimum": 0.0, "maximum": 1.0, "description": "Surface roughness, 0 = mirror and 1 = fully diffuse."},
@@ -127,7 +125,7 @@ pub fn specs() -> Vec<CommandSpec> {
                     "principled": principled_result(),
                     "bump": bump_result()
                 },
-                "required": ["name", "created", "node_count", "objects", "principled", "bump"]
+                "required": ["name", "created", "node_count", "principled"]
             }),
             examples: vec![
                 CommandExample {

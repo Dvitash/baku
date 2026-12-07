@@ -166,6 +166,7 @@ pub fn specs() -> Vec<CommandSpec> {
             params_schema: json!({
                 "type": "object",
                 "properties": {
+                    "detail": crate::detail_param("controls leave out default UI metadata (step 1, subtype NONE, precision 3, soft limits equal to min and max, a value equal to the default), and empty lists, created_object: false and the echoed object are left out."),
                     "object": {
                         "type": "string",
                         "minLength": 1,
@@ -212,12 +213,12 @@ pub fn specs() -> Vec<CommandSpec> {
                                 "description": {"type": ["string", "null"]},
                                 "subtype": {"type": ["string", "null"]}
                             },
-                            "required": ["name", "value"],
+                            "required": ["name"],
                             "additionalProperties": false
                         }
                     }
                 },
-                "required": ["object", "object_type", "created_object", "created", "updated", "controls"],
+                "required": ["object_type", "controls"],
                 "additionalProperties": false
             }),
             examples: vec![

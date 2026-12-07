@@ -838,6 +838,13 @@ __rna.global("C", __wrap(__rna.root(1)));
                     .into_iter()
                     .chain(warnings)
                     .collect();
+                // The program gets full results; a call can still ask for the compact one.
+                if params.get("detail").is_none()
+                    && ctx.registry.get(cmd).is_some_and(ba_spec::accepts_detail)
+                    && let Some(map) = params.as_object_mut()
+                {
+                    map.insert("detail".into(), Value::Bool(true));
+                }
                 let mut value = handlers().dispatch(
                     cmd,
                     &params,

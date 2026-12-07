@@ -159,7 +159,8 @@ pub fn specs() -> Vec<CommandSpec> {
                     "interface": {
                         "type": "array",
                         "description": "Optional compositor node-group interface sockets."
-                    }
+                    },
+                    "detail": crate::detail_param("the result is the tree's name, node and link counts and what this call created, updated or removed: no node, link or interface listing (nodegraph.inspect reads them), and nothing that repeats the request.")
                 },
                 "additionalProperties": false
             }),

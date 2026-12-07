@@ -2,6 +2,7 @@
 
 pub mod deprecated;
 pub mod describe;
+pub mod detail;
 pub mod job_options;
 pub mod registry;
 pub mod schema;
@@ -9,6 +10,7 @@ pub mod search;
 pub mod specs;
 pub mod validator;
 
+pub use detail::{accepts_detail, detail_param, more_schema};
 pub use registry::SpecRegistry;
 pub use schema::{CommandExample, CommandPlane, CommandSpec};
 pub use validator::{

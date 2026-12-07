@@ -108,6 +108,13 @@ fn compact_object_summary() -> Value {
     })
 }
 
+/// Object row of a compact scene.inspect: a full row without its unset and default fields.
+fn compact_row() -> Value {
+    let mut row = object_summary();
+    row["required"] = json!(["name", "type"]);
+    row
+}
+
 fn custom_prop_detail() -> Value {
     json!({
         "type": "object",
@@ -296,7 +303,8 @@ pub fn specs() -> Vec<CommandSpec> {
             },
             "name_prefix": {"type": "string", "description": "Only include objects whose name starts with this prefix."},
             "limit": {"type": "integer", "minimum": 0, "description": "Maximum number of objects to return after filtering (0 returns none)."},
-            "include_bounds": {"type": "boolean", "default": false, "description": "Evaluate the depsgraph and include each object's world_bbox (min/max/center/dimensions and eight corners)."}
+            "include_bounds": {"type": "boolean", "default": false, "description": "Evaluate the depsgraph and include each object's world_bbox (min/max/center/dimensions and eight corners)."},
+            "detail": crate::detail_param("the result has no collections and materials lists and no unset camera or world, rows leave out unset and default fields (parent, render and viewport visibility, empty modifier, constraint, material and custom property lists, zero location and rotation, unit scale), and without a limit at most 100 rows are listed (objects_omitted counts the rest).")
         },
         "additionalProperties": false
     });
@@ -306,7 +314,7 @@ pub fn specs() -> Vec<CommandSpec> {
             name: "scene.inspect".into(),
             category: "scene".into(),
             summary: "Return an overview of the scene and every object (type, transform, parent, modifiers, materials; bounds optional). Use it first to find names; scene.object_inspect for one object in depth.".into(),
-            description: "Reads bpy.data without changing it. Returns render settings (engine, resolution, samples, frames, FPS), active camera and world, collections, material names, and one summary row per object: type, local transform, parent, render visibility, modifiers, constraints, material slots and custom properties. Optional filters narrow the object list by type, name prefix and count. include_bounds=true adds depsgraph-evaluated world-space bounding boxes for the returned objects.".into(),
+            description: "Reads bpy.data without changing it. Returns render settings (engine, resolution, samples, frames, FPS), active camera and world, collections, material names, and one summary row per object: type, local transform, parent, render visibility, modifiers, constraints, material slots and custom properties. By default the result is compact (see detail); detail: true gives every field of every row. Optional filters narrow the object list by type, name prefix and count. include_bounds=true adds depsgraph-evaluated world-space bounding boxes for the returned objects.".into(),
             when_to_use: "Use first when you need a map of the scene or to find object names before editing. Use scene.object_inspect for one object's deep detail (drivers, fcurves, mesh stats, exact bounds); use scene.validate to find health problems rather than to describe content; use snapshot.diff to see changes against a baseline.".into(),
             side_effects: "None. include_bounds=true forces a depsgraph evaluation but does not persist anything.".into(),
             cost_hint: "Cheap; include_bounds:true adds an evaluation.".into(),
@@ -340,12 +348,14 @@ pub fn specs() -> Vec<CommandSpec> {
                     "objects": {
                         "type": "array",
                         "description": "Full rows, or with compact=true compact rows (modifiers_count and drivers_count instead of hide_render, modifiers, constraints and materials).",
-                        "items": {"anyOf": [object_summary(), compact_object_summary()]}
+                        "items": {"anyOf": [object_summary(), compact_object_summary(), compact_row()]}
                     },
                     "objects_total": {"type": "integer", "description": "Object count in the scene before filters."},
+                    "objects_omitted": {"type": "integer", "description": "Compact results without a limit: rows past the first 100 that were left out."},
+                    "more": crate::more_schema(),
                     "compact": {"type": "boolean", "const": true, "description": "Present on compact results; collections is then empty."}
                 },
-                "required": ["scene_name", "frame_current", "frame_start", "frame_end", "fps", "engine", "resolution", "samples", "camera", "world", "collections", "materials", "objects"]
+                "required": ["scene_name", "frame_current", "frame_start", "frame_end", "fps", "engine", "resolution", "samples", "objects"]
             }),
             examples: vec![
                 CommandExample { params: json!({}), note: "Whole-scene overview.".into() },

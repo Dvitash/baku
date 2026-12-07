@@ -2,6 +2,7 @@
 //! Every handler executes on Blender main thread with direct FFI access to BlenderEngine.
 
 pub mod blend_digest;
+pub mod compact;
 pub mod diff;
 pub mod eval;
 pub mod handlers;
@@ -110,8 +111,11 @@ impl HandlerRegistry {
             registered_commands: &self.names,
         };
         match handlers::gpu::run_command(gpu, || handler(&mut ctx, &clean_params)) {
-            Ok(val) => {
+            Ok(mut val) => {
                 ctx.state.command_count += 1;
+                if ba_spec::accepts_detail(spec) && !compact::wants_detail(&clean_params) {
+                    compact::compact(cmd, &clean_params, &mut val);
+                }
                 Ok(val)
             }
             Err(e) => {

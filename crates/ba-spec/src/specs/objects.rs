@@ -2,6 +2,9 @@ use crate::schema::{CommandExample, CommandPlane, CommandSpec};
 use serde_json::{Value, json};
 
 /// Object kinds accepted by object.create.
+/// What a compact object summary leaves out (object.create, object.set).
+const COMPACT_SUMMARY: &str = "the summary leaves out the requested primitive, unset fields (parent, parent bone, visibility flags, data, smooth shading, empty material and custom property lists), a zero location and rotation, unit scale, rotation mode XYZ, the Scene Collection, and collections when it only repeats collection.";
+
 const OBJECT_TYPES: [&str; 16] = [
     "cube",
     "ico_sphere",
@@ -349,7 +352,8 @@ pub fn specs() -> Vec<CommandSpec> {
                     "props": {
                         "type": "object",
                         "description": "RNA properties of the new object's data (mesh, camera, light, curve, text, armature) by name, e.g. {display_type: 'BBONE'} on an armature; datablock pointers take a name. 'armature' creates an empty armature: add bones with armature.bones."
-                    }
+                    },
+                    "detail": crate::detail_param(COMPACT_SUMMARY)
                 },
                 "required": ["type"],
                 "additionalProperties": false
@@ -358,7 +362,7 @@ pub fn specs() -> Vec<CommandSpec> {
                 json!({
                     "primitive": {"type": "string", "description": "The requested primitive kind from params.type."}
                 }),
-                &["name", "type", "primitive"]
+                &["name", "type"]
             ),
             examples: vec![
                 CommandExample {
@@ -561,7 +565,8 @@ pub fn specs() -> Vec<CommandSpec> {
                         "type": "boolean",
                         "description": "Smooth (true) or flat (false) shade every polygon; mesh objects only."
                     },
-                    "custom_props": custom_props_schema()
+                    "custom_props": custom_props_schema(),
+                    "detail": crate::detail_param(COMPACT_SUMMARY)
                 },
                 "required": ["name"],
                 "additionalProperties": false
@@ -688,7 +693,8 @@ pub fn specs() -> Vec<CommandSpec> {
                         "description": "Share the source data-block instead of copying it (default false)."
                     },
                     "location": vec3("Absolute location in metres for the copy (defaults to the source location)."),
-                    "offset": vec3("Offset in metres added to the copy's location after 'location'.")
+                    "offset": vec3("Offset in metres added to the copy's location after 'location'."),
+                    "detail": crate::detail_param("the result leaves out what repeats the request (source, linked: false), unset data and mesh counts, and a zero location.")
                 },
                 "required": ["name"],
                 "additionalProperties": false
@@ -705,7 +711,7 @@ pub fn specs() -> Vec<CommandSpec> {
                     "vertices": {"type": "integer", "minimum": 0},
                     "polygons": {"type": "integer", "minimum": 0}
                 },
-                "required": ["name", "source", "linked"]
+                "required": ["name"]
             }),
             examples: vec![
                 CommandExample {

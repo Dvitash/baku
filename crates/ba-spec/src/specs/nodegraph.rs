@@ -241,14 +241,11 @@ pub(crate) fn apply_result_schema() -> Value {
     props.insert("updated_nodes".into(), json!({"type": "array", "items": {"type": "string"}, "description": "Existing nodes updated by this call."}));
     props.insert("removed_nodes".into(), json!({"type": "integer", "minimum": 0, "description": "Number of nodes removed in replace mode."}));
     props.insert("enabled".into(), json!({"type": "boolean", "description": "Compositor apply: render-time compositing state after the call."}));
+    props.insert("more".into(), crate::more_schema());
     json!({
         "type": "object",
         "properties": Value::Object(props),
-        "required": [
-            "target_type", "target", "node_tree", "node_tree_type", "mode",
-            "nodes", "links", "interface", "node_count", "link_count",
-            "created_nodes", "updated_nodes", "removed_nodes"
-        ],
+        "required": ["node_tree", "node_count", "link_count"],
         "additionalProperties": false
     })
 }
@@ -365,7 +362,8 @@ pub fn specs() -> Vec<CommandSpec> {
                         "type": "array",
                         "items": apply_interface_schema(),
                         "description": "Group interface sockets for node_group, geometry_nodes and compositor trees."
-                    }
+                    },
+                    "detail": crate::detail_param("the result is the tree's name, node and link counts and what this call created, updated or removed: no node, link or interface listing (nodegraph.inspect reads them), and nothing that repeats the request.")
                 },
                 "required": ["target_type"],
                 "additionalProperties": false
