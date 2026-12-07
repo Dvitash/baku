@@ -300,6 +300,8 @@ __rna.global("bpy", Object.freeze({ data: __D, context: __C, ops: __rna.hi(Objec
     struct RunState {
         atomic: bool,
         prerun: Option<std::path::PathBuf>,
+        prerun_filepath: Option<String>,
+        prerun_dirty: Option<bool>,
         pending: Option<String>,
         chain: u64,
         steps: Vec<(String, &'static str)>,
@@ -380,6 +382,8 @@ __rna.global("bpy", Object.freeze({ data: __D, context: __C, ops: __rna.hi(Objec
             let path = ctx.state.shm_dir.join("script-prerun.blend");
             save_scene(ctx, &path)?;
             run.prerun = Some(path);
+            run.prerun_filepath = Some(ctx.state.filepath.clone());
+            run.prerun_dirty = Some(ctx.state.dirty);
         }
         Ok(())
     }
@@ -545,6 +549,14 @@ __rna.global("bpy", Object.freeze({ data: __D, context: __C, ops: __rna.hi(Objec
                     && let Some(path) = run.prerun.clone()
                 {
                     rolled = open_scene(ctx, &path).is_ok();
+                    if rolled {
+                        if let Some(fp) = run.prerun_filepath.take() {
+                            ctx.state.filepath = fp;
+                        }
+                        if let Some(dirty) = run.prerun_dirty.take() {
+                            ctx.state.dirty = dirty;
+                        }
+                    }
                     let details = error.details.get_or_insert_with(|| json!({}));
                     details["rolled_back"] = json!(rolled);
                     if rolled {
@@ -1927,7 +1939,8 @@ return { step };
                             // Skipped steps' checkpoint first; the pre-run state before a write.
                             let write = match name {
                                 "global" | "type" => None,
-                                "set" | "seti" | "call" | "kf" => Some(true),
+                                "set" | "seti" | "call" | "kf" | "ps" => Some(true),
+                                "op" => Some(!args.get(1).is_null()),
                                 "foreach" => Some(args.get(3).as_bool().unwrap_or(false)),
                                 _ => Some(false),
                             };

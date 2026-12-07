@@ -491,3 +491,68 @@ fn step_end_refuses_forged_keys_and_preserves_state_on_caught_nested_and_undefin
         assert_eq!(run_skipped(&n2), (0, 2), "{n2}");
     });
 }
+
+#[test]
+fn atomic_rollback_covers_idprops_bpy_ops_and_filepath() {
+    shared_engine(false, |eng| {
+        let mut s = Session::new(eng);
+        s.ok("object.create", json!({"type": "cube", "name": "BaseBox"}));
+
+        // ID property write + bpy.ops followed by a ba.* write and throw: all must roll back.
+        let err = s
+            .call(
+                "script.run",
+                json!({
+                    "code": "D.objects['BaseBox']['poison'] = 'stayed'; bpy.ops.mesh.primitive_uv_sphere_add(); await ba.object.create({type: 'cube', name: 'TempCube'}); throw new Error('boom');"
+                }),
+            )
+            .unwrap_err();
+        assert_eq!(
+            err.details.as_ref().unwrap()["rolled_back"],
+            json!(true),
+            "{err:?}"
+        );
+        let after = s.ok(
+            "script.run",
+            json!({"code": "return {objects: D.objects.keys(), poison: D.objects['BaseBox']['poison']};"}),
+        );
+        assert_eq!(after["result"]["objects"], json!(["BaseBox"]), "{after}");
+        assert_eq!(after["result"]["poison"], json!(null), "{after}");
+
+        // Standalone ID property write & bpy.ops on success report changed.
+        let id_ok = s.ok(
+            "script.run",
+            json!({"code": "D.objects['BaseBox']['ok_prop'] = 42; return 'ok';"}),
+        );
+        assert!(id_ok.get("changed").is_some(), "expected changed digest: {id_ok}");
+
+        // Failed script that called session.open restores pre-run filepath and dirty flag.
+        let dir = std::env::temp_dir().join(format!("ba-rollback-fp-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let file_b = dir.join("b.blend");
+        s.ok("session.save", json!({"path": file_b}));
+        s.ok("session.reset", json!({}));
+        assert_eq!(s.state.filepath, "");
+        assert!(!s.state.dirty);
+        let err = s
+            .call(
+                "script.run",
+                json!({
+                    "code": format!(
+                        "await ba.session.open({{path: {:?}}}); throw new Error('abort_open');",
+                        file_b.to_string_lossy()
+                    )
+                }),
+            )
+            .unwrap_err();
+        assert_eq!(
+            err.details.as_ref().unwrap()["rolled_back"],
+            json!(true),
+            "{err:?}"
+        );
+        assert_eq!(s.state.filepath, "", "filepath leaked past rollback");
+        assert!(!s.state.dirty, "dirty flag leaked past rollback");
+        let _ = std::fs::remove_dir_all(&dir);
+    });
+}
