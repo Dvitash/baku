@@ -231,6 +231,53 @@ fn issue() -> Value {
     })
 }
 
+/// One object's row of scene.object_inspect's objects/frames form.
+fn evaluated_row() -> Value {
+    json!({
+        "type": "object",
+        "properties": {
+            "name": {"type": "string"},
+            "type": {"type": "string"},
+            "location": {"type": "array", "items": {"type": "number"}, "description": "World-space translation in meters."},
+            "rotation_euler": {"type": "array", "items": {"type": "number"}, "description": "World-space rotation as Euler XYZ in radians."},
+            "scale": {"type": "array", "items": {"type": "number"}, "description": "World-space scale."},
+            "local_location": {"type": "array", "items": {"type": "number"}},
+            "local_rotation_euler": {"type": "array", "items": {"type": "number"}},
+            "local_scale": {"type": "array", "items": {"type": "number"}},
+            "matrix_world": {"type": "array", "items": {"type": "array"}},
+            "world_bbox": {
+                "type": ["object", "null"],
+                "properties": {
+                    "min": {"type": "array", "items": {"type": "number"}},
+                    "max": {"type": "array", "items": {"type": "number"}},
+                    "center": {"type": "array", "items": {"type": "number"}},
+                    "dimensions": {"type": "array", "items": {"type": "number"}}
+                },
+                "required": ["min", "max", "center", "dimensions"],
+                "additionalProperties": false
+            },
+            "custom_props": {"type": "object"},
+            "bones": {
+                "type": "array",
+                "description": "bones=true, armatures: every pose bone in world space.",
+                "items": {
+                    "type": "object",
+                    "properties": {
+                        "name": {"type": "string"},
+                        "head": {"type": "array", "items": {"type": "number"}},
+                        "tail": {"type": "array", "items": {"type": "number"}},
+                        "matrix_world": {"type": "array", "items": {"type": "array"}}
+                    },
+                    "required": ["name", "head", "tail", "matrix_world"],
+                    "additionalProperties": false
+                }
+            }
+        },
+        "required": ["name", "type", "location", "rotation_euler", "scale", "custom_props"],
+        "additionalProperties": false
+    })
+}
+
 pub fn specs() -> Vec<CommandSpec> {
     let inspect_schema = json!({
         "type": "object",
@@ -312,21 +359,23 @@ pub fn specs() -> Vec<CommandSpec> {
         CommandSpec {
             name: "scene.object_inspect".into(),
             category: "scene".into(),
-            summary: "Return one object's full detail at a frame: world matrix, evaluated bounds, mesh stats, custom properties, drivers and F-curves. Use it instead of Python probe scripts.".into(),
-            description: "Returns one object's raw local transform (radians and degrees), evaluated 4x4 world matrix, depsgraph world-space bounding box, mesh statistics, custom properties with their UI metadata (min/max/default/description), modifiers, constraints, material slots, drivers and fcurves. frame=N evaluates the object at that frame and restores the scene's current frame before returning.".into(),
-            when_to_use: "Use when you need exact geometry, evaluated bounds, driver expressions or keyframe data for a single object, for example to debug a driver or verify a placement. Use scene.inspect for a whole-scene overview; use rna.get for arbitrary RNA properties not covered here; use anim.pose_eval to evaluate poses without inspecting.".into(),
-            side_effects: "With frame=N the scene frame is temporarily changed and restored; no persistent scene change. Evaluates the depsgraph to obtain world matrix and bounds.".into(),
+            summary: "Return one object's full detail at a frame (world matrix, evaluated bounds, mesh stats, custom properties, drivers, F-curves), or evaluated transforms of many objects at many frames (objects/frames, pose bones with bones:true). Use it instead of Python probe scripts.".into(),
+            description: "Returns one object's raw local transform (radians and degrees), evaluated 4x4 world matrix, depsgraph world-space bounding box, mesh statistics, custom properties with their UI metadata (min/max/default/description), modifiers, constraints, material slots, drivers and fcurves. frame=N evaluates the object at that frame and restores the scene's current frame before returning. With objects, frames or bones (or without name) it returns evaluated rows instead: for each frame in frames (subframes allowed; default the current frame) and each object in objects (or name; default every object), the evaluated world location, rotation (Euler XYZ radians) and scale, local transform, world matrix, world bounding box and custom properties; bones=true adds every pose bone of an armature in world space (head, tail, matrix_world). The frame is restored afterwards. Use it to verify timing, driver, constraint or physics results, or read a rig's pose over a shot in one call.".into(),
+            when_to_use: "Use when you need exact geometry, evaluated bounds, driver expressions or keyframe data for a single object, for example to debug a driver or verify a placement. Use scene.inspect for a whole-scene overview; use rna.get for arbitrary RNA properties not covered here; use objects/frames for many objects or frames at once.".into(),
+            side_effects: "With frame or frames the scene frame is temporarily changed and restored; no persistent scene change. Evaluates the depsgraph to obtain world matrix and bounds.".into(),
             cost_hint: "Cheap.".into(),
             params_schema: json!({
                 "type": "object",
                 "properties": {
-                    "name": {"type": "string", "minLength": 1, "description": "Object name (exact, case-sensitive)."},
-                    "frame": {"type": "integer", "description": "Evaluate the object at this frame, then restore the scene frame."}
+                    "name": {"type": "string", "minLength": 1, "description": "Object name (exact, case-sensitive). Alone (with frame): its full detail."},
+                    "frame": {"type": "integer", "description": "Evaluate at this frame, then restore the scene frame."},
+                    "objects": {"type": "array", "items": {"type": "string", "minLength": 1}, "description": "Evaluated rows of these objects (empty or omitted, without name: every object)."},
+                    "frames": {"type": "array", "items": {"type": "number"}, "minItems": 1, "description": "Evaluated rows at each of these frames (subframes allowed)."},
+                    "bones": {"type": "boolean", "default": false, "description": "Evaluated rows: add every pose bone of an armature in world space (head, tail, matrix_world)."}
                 },
-                "required": ["name"],
                 "additionalProperties": false
             }),
-            result_schema: json!({
+            result_schema: json!({"type": "object", "oneOf": [{
                 "type": "object",
                 "properties": {
                     "name": {"type": "string"},
@@ -408,10 +457,30 @@ pub fn specs() -> Vec<CommandSpec> {
                     "fcurves": {"type": "array", "items": fcurve_summary()}
                 },
                 "required": ["name", "type", "frame", "parent", "transform", "world_matrix", "world_bbox", "mesh", "custom_props", "modifiers", "constraints", "materials", "drivers", "fcurves"]
-            }),
+            }, {
+                "type": "object",
+                "description": "With objects, frames or bones (or without name): evaluated rows per frame.",
+                "properties": {
+                    "frames": {
+                        "type": "array",
+                        "items": {
+                            "type": "object",
+                            "properties": {
+                                "frame": {"type": "number"},
+                                "objects": {"type": "array", "description": "One row per object, in name order.", "items": evaluated_row()}
+                            },
+                            "required": ["frame", "objects"],
+                            "additionalProperties": false
+                        }
+                    }
+                },
+                "required": ["frames"]
+            }]}),
             examples: vec![
                 CommandExample { params: json!({"name": "HeroHead"}), note: "Inspect an object at the current frame.".into() },
                 CommandExample { params: json!({"name": "HeroHead", "frame": 48}), note: "Inspect evaluated geometry at frame 48 without leaving the scene on that frame.".into() },
+                CommandExample { params: json!({"objects": ["Ball", "Paddle"], "frames": [1, 12, 24]}), note: "World transforms and bounds of two objects at three frames.".into() },
+                CommandExample { params: json!({"objects": ["Rig"], "frames": [1, 2, 3], "bones": true}), note: "A rig's pose bones in world space over three frames.".into() },
             ],
             mutating: false,
             returns_image: false,

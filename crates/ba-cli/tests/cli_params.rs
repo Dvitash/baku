@@ -399,7 +399,7 @@ fn rna_set_value_flag_reads_json_then_raw_text() {
 #[test]
 fn an_unknown_flag_names_the_parameter_it_probably_meant() {
     let error = rejected(
-        run("anim.pose_eval", &["--frames", "[1, 2]"]),
+        run("render.frame", &["--frames", "[1, 2]"]),
         Some("--frame"),
     );
     assert!(

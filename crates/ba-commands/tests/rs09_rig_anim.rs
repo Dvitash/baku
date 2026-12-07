@@ -43,7 +43,7 @@ fn call(
         "rig.undrive" => rig::handle_undrive(&mut ctx, &params),
         "anim.keyframe" => anim::handle_keyframe(&mut ctx, &params),
         "anim.fmodifier" => anim::handle_fmodifier(&mut ctx, &params),
-        "anim.pose_eval" => anim::handle_pose_eval(&mut ctx, &params),
+        "scene.object_inspect" => scene::handle_object_inspect(&mut ctx, &params),
         "python.exec" => python::handle_exec(&mut ctx, &params),
         "scene.validate" => scene::handle_validate(&mut ctx, &params),
         other => panic!("unexpected command in test: {other}"),
@@ -99,7 +99,7 @@ fn approx(actual: f64, expected: f64, eps: f64, what: &str) {
     );
 }
 
-/// The row of `name` in an anim.pose_eval objects list.
+/// The row of `name` in one frame of scene.object_inspect's evaluated rows.
 fn obj<'a>(pose: &'a Value, name: &str) -> &'a Value {
     pose["objects"]
         .as_array()
@@ -145,13 +145,9 @@ fn pose(
     cfg: &mut BaConfig,
     frame: f64,
     objects: &[&str],
-    keep: bool,
 ) -> Value {
-    let mut params = json!({"frame": frame, "keep_frame": keep});
-    if !objects.is_empty() {
-        params["objects"] = json!(objects);
-    }
-    ok("anim.pose_eval", params, engine, state, cfg)
+    let params = json!({"frames": [frame], "objects": objects});
+    ok("scene.object_inspect", params, engine, state, cfg)["frames"][0].clone()
 }
 
 fn local_rot_z(pose: &Value, object: &str) -> f64 {
@@ -179,7 +175,6 @@ fn rs09_rig_and_anim_in_process() {
         "rig.undrive",
         "anim.keyframe",
         "anim.fmodifier",
-        "anim.pose_eval",
     ] {
         assert!(
             names.iter().any(|n| n == expected),
@@ -467,7 +462,7 @@ fn rs09_rig_and_anim_in_process() {
         &mut cfg,
     );
     engine.depsgraph_update().unwrap();
-    let jaw_pose = pose(&engine, &mut state, &mut cfg, 1.0, &["Jaw"], false);
+    let jaw_pose = pose(&engine, &mut state, &mut cfg, 1.0, &["Jaw"]);
     approx(
         num(&obj(&jaw_pose, "Jaw")["local_rotation_euler"][0]),
         -0.45,
@@ -849,7 +844,7 @@ fn rs09_rig_and_anim_in_process() {
     assert_eq!(rot_diff["is_simple_expression"], true);
     assert_eq!(rot_diff["is_valid"], true);
 
-    let t_pose = pose(&engine, &mut state, &mut cfg, 1.0, &["T"], false);
+    let t_pose = pose(&engine, &mut state, &mut cfg, 1.0, &["T"]);
     let t_rot = nums(&obj(&t_pose, "T")["local_rotation_euler"]);
     approx(t_rot[0], 0.5, 1e-3, "TRANSFORMS LOC_X");
     approx(t_rot[1].abs(), 0.5, 1e-3, "LOC_DIFF");
@@ -985,14 +980,7 @@ fn rs09_rig_and_anim_in_process() {
     assert_eq!(custom_drivers.len(), 1);
     assert_eq!(custom_drivers[0]["data_path"], "[\"placeholder\"]");
     assert_eq!(custom_drivers[0]["index"], 0);
-    let prop_pose = pose(
-        &engine,
-        &mut state,
-        &mut cfg,
-        1.0,
-        &["Driver_On_Prop"],
-        false,
-    );
+    let prop_pose = pose(&engine, &mut state, &mut cfg, 1.0, &["Driver_On_Prop"]);
     approx(
         num(&obj(&prop_pose, "Driver_On_Prop")["custom_props"]["placeholder"]),
         1.5,
@@ -1077,7 +1065,7 @@ fn rs09_rig_and_anim_in_process() {
         "include_all_fcurves=true must return all fcurves on the object: {all_fcs:?}"
     );
 
-    let mid = pose(&engine, &mut state, &mut cfg, 6.0, &["Cube"], false);
+    let mid = pose(&engine, &mut state, &mut cfg, 6.0, &["Cube"]);
     let cube = &obj(&mid, "Cube");
     approx(num(&cube["location"][2]), 1.0, 1e-4, "cube world z at 6");
     approx(
@@ -1097,9 +1085,8 @@ fn rs09_rig_and_anim_in_process() {
     approx(dims[0], 1.0, 1e-4, "bbox x");
     approx(dims[1], 1.0, 1e-4, "bbox y");
     approx(dims[2], 1.0, 1e-4, "bbox z");
-    assert_eq!(mid["restored_frame"], mid["previous_frame"]);
 
-    let start = pose(&engine, &mut state, &mut cfg, 1.0, &["Cube"], false);
+    let start = pose(&engine, &mut state, &mut cfg, 1.0, &["Cube"]);
     approx(
         num(&obj(&start, "Cube")["location"][2]),
         0.0,
@@ -1134,7 +1121,7 @@ fn rs09_rig_and_anim_in_process() {
         (11.0, 1.0),
         (20.0, 1.0),
     ] {
-        let p = pose(&engine, &mut state, &mut cfg, frame, &["Ball"], false);
+        let p = pose(&engine, &mut state, &mut cfg, frame, &["Ball"]);
         approx(local_rot_z(&p, "Ball"), expected, 1e-5, "CONSTANT ball");
     }
 
@@ -1183,14 +1170,7 @@ fn rs09_rig_and_anim_in_process() {
 
     let mut values = Vec::new();
     for frame in 1..=7 {
-        let p = pose(
-            &engine,
-            &mut state,
-            &mut cfg,
-            frame as f64,
-            &["Ball"],
-            false,
-        );
+        let p = pose(&engine, &mut state, &mut cfg, frame as f64, &["Ball"]);
         values.push(local_loc_z(&p, "Ball"));
     }
     approx(values[0], 0.0, 1e-5, "step f1");
@@ -1240,14 +1220,14 @@ fn rs09_rig_and_anim_in_process() {
     );
     assert_eq!(bezier["keys_inserted"], 2);
     assert_eq!(bezier["stepped"], false);
-    let bez_mid = pose(&engine, &mut state, &mut cfg, 6.0, &["Bezier_Test"], false);
+    let bez_mid = pose(&engine, &mut state, &mut cfg, 6.0, &["Bezier_Test"]);
     approx(
         local_loc_z(&bez_mid, "Bezier_Test"),
         0.5,
         1e-3,
         "BEZIER midpoint",
     );
-    let bez_early = pose(&engine, &mut state, &mut cfg, 2.0, &["Bezier_Test"], false);
+    let bez_early = pose(&engine, &mut state, &mut cfg, 2.0, &["Bezier_Test"]);
     assert!(
         local_loc_z(&bez_early, "Bezier_Test") < 0.05,
         "BEZIER should ease out of the first key (linear would be 0.1)"
@@ -1470,8 +1450,8 @@ fn rs09_rig_and_anim_in_process() {
         .collect();
     assert_eq!(batch_names, BTreeSet::from(["Cube", "Ball"]));
 
-    let batch_pose = pose(&engine, &mut state, &mut cfg, 6.0, &["Cube", "Ball"], false);
-    assert_eq!(batch_pose["count"], 2);
+    let batch_pose = pose(&engine, &mut state, &mut cfg, 6.0, &["Cube", "Ball"]);
+    assert_eq!(batch_pose["objects"].as_array().unwrap().len(), 2);
     approx(
         num(&obj(&batch_pose, "Cube")["local_location"][2]),
         1.5,
@@ -1497,7 +1477,7 @@ fn rs09_rig_and_anim_in_process() {
         "batch ball z",
     );
 
-    // ================= anim.pose_eval: keep_frame + errors =================
+    // ================= scene.object_inspect rows: frames, restore, errors =================
     ok(
         "anim.keyframe",
         json!({
@@ -1510,68 +1490,66 @@ fn rs09_rig_and_anim_in_process() {
         &mut state,
         &mut cfg,
     );
-    let kept = pose(&engine, &mut state, &mut cfg, 6.0, &["Ball"], true);
-    assert_eq!(kept["keep_frame"], true);
-    assert_eq!(kept["restored_frame"], Value::Null);
-    approx(
-        num(&obj(&kept, "Ball")["local_location"][0]),
-        2.5,
-        1e-4,
-        "kept ball x",
-    );
-    let again = ok(
-        "anim.pose_eval",
-        json!({"frame": 6, "objects": ["Ball"], "keep_frame": true}),
+    engine.scene_set_frame(6).unwrap();
+    let rows = ok(
+        "scene.object_inspect",
+        json!({"objects": ["Ball"], "frames": [1, 3.5, 11]}),
         &engine,
         &mut state,
         &mut cfg,
     );
-    approx(
-        num(&again["previous_frame"]),
-        6.0,
-        1e-9,
-        "keep_frame previous",
-    );
-    approx(
-        num(&obj(&again, "Ball")["local_location"][0]),
-        2.5,
-        1e-4,
-        "kept ball x again",
-    );
-
-    let restored = pose(&engine, &mut state, &mut cfg, 11.0, &["Ball"], false);
-    approx(
-        num(&restored["restored_frame"]),
-        6.0,
-        1e-9,
-        "restored frame",
-    );
-    let at_six = pose(&engine, &mut state, &mut cfg, 6.0, &["Ball"], false);
-    approx(
-        num(&obj(&at_six, "Ball")["local_location"][0]),
-        2.5,
-        1e-4,
-        "ball x after restore",
-    );
-    // No frame: the scene's current frame (6, kept above), like scene.object_inspect.
+    let frames: Vec<&Value> = rows["frames"].as_array().unwrap().iter().collect();
+    assert_eq!(frames.len(), 3);
+    assert_eq!(frames[0]["frame"], 1);
+    assert_eq!(frames[1]["frame"], 3.5);
+    for (frame, x) in frames.iter().zip([0.0, 1.25, 5.0]) {
+        approx(
+            num(&obj(frame, "Ball")["local_location"][0]),
+            x,
+            1e-4,
+            "ball x per frame",
+        );
+    }
+    // The scene stays on its frame; no frame means the current frame (6).
     let current = ok(
-        "anim.pose_eval",
+        "scene.object_inspect",
         json!({"objects": ["Ball"]}),
         &engine,
         &mut state,
         &mut cfg,
     );
-    approx(num(&current["frame"]), 6.0, 1e-9, "default frame");
     approx(
-        num(&obj(&current, "Ball")["local_location"][0]),
+        num(&current["frames"][0]["frame"]),
+        6.0,
+        1e-9,
+        "default frame",
+    );
+    approx(
+        num(&obj(&current["frames"][0], "Ball")["local_location"][0]),
         2.5,
         1e-4,
         "ball x at the current frame",
     );
+    // The deprecated anim.pose_eval maps onto these rows.
+    let mut alias = json!({"frame": 11, "objects": ["Ball"], "keep_frame": true});
+    let (command, _) = ba_spec::deprecated::resolve_command("anim.pose_eval", &mut alias).unwrap();
+    let mapped = ok(command, alias, &engine, &mut state, &mut cfg);
+    assert!(
+        mapped["warnings"][0]
+            .as_str()
+            .is_some_and(|w| w.contains("keep_frame")),
+        "{mapped}"
+    );
+    approx(
+        num(&obj(&mapped["frames"][0], "Ball")["local_location"][0]),
+        5.0,
+        1e-4,
+        "alias ball x",
+    );
 
     expect_err(
-        "anim.pose_eval",
-        json!({"frame": 3, "objects": ["MissingObject"]}),
+        "scene.object_inspect",
+        json!({"frames": [3], "objects": ["MissingObject"]}),
         &engine,
         &mut state,
         &mut cfg,
@@ -1657,9 +1635,12 @@ fn rs09_rig_and_anim_in_process() {
         let object_count = scene_digest["objects"].as_object().unwrap().len();
         assert_eq!(count as usize, object_count);
         let t0 = Instant::now();
-        let scene_pose = pose(&engine, &mut state, &mut cfg, 1.0, &[], false);
+        let scene_pose = pose(&engine, &mut state, &mut cfg, 1.0, &[]);
         scene_pose_ms = Some(t0.elapsed());
-        assert_eq!(scene_pose["count"].as_u64().unwrap() as usize, object_count);
+        assert_eq!(
+            scene_pose["objects"].as_array().unwrap().len(),
+            object_count
+        );
         let drivers: usize = scene_digest["objects"]
             .as_object()
             .unwrap()

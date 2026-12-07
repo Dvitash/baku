@@ -4025,10 +4025,10 @@ index 00000000..3cd98934
 +#endif /* BA_SHIM_H */
 diff --git a/source/creator/ba_shim_anim.cc b/source/creator/ba_shim_anim.cc
 new file mode 100644
-index 00000000..674deb6f
+index 00000000..63f358ae
 --- /dev/null
 +++ b/source/creator/ba_shim_anim.cc
-@@ -0,0 +1,989 @@
+@@ -0,0 +1,996 @@
 +/* SPDX-FileCopyrightText: 2026 blender-agent contributors
 + * SPDX-License-Identifier: GPL-3.0-or-later
 + *
@@ -4853,17 +4853,22 @@ index 00000000..674deb6f
 +  }
 +
 +  if (std::strcmp(op, "pose_eval") == 0) {
-+    int frame = static_cast<int>(d->lookup_int("frame_whole").value_or(
-+        d->lookup_int("frame").value_or(scene ? scene->r.cfra : 1)));
-+    float subframe = static_cast<float>(d->lookup_double("frame_subframe").value_or(0.0));
-+    bool keep_frame = d->lookup_bool("keep_frame").value_or(false);
-+    int prev_frame = scene ? scene->r.cfra : 1;
-+    float prev_subframe = scene ? scene->r.subframe : 0.0f;
-+
-+    scene->r.cfra = frame;
-+    scene->r.subframe = subframe;
-+    Depsgraph *dg = CTX_data_ensure_evaluated_depsgraph(C);
-+    BKE_scene_graph_update_for_newframe(dg);
++    /* Evaluated transforms (and with "bones", pose bones in world space) of the given objects
++     * (default every object) at each of "frames" (subframes allowed, default the current
++     * frame), then the previous frame is restored. */
++    const int prev_frame = scene->r.cfra;
++    const float prev_subframe = scene->r.subframe;
++    const bool bones = d->lookup_bool("bones").value_or(false);
++    std::vector<double> frames;
++    if (const auto *fl = d->lookup("frames")) {
++      if (const auto *fa = (*fl)->as_array_value()) {
++        for (const auto &el : fa->elements()) {
++          if (const auto *iv = el->as_int_value()) frames.push_back(double(iv->value()));
++          else if (const auto *dv = el->as_double_value()) frames.push_back(dv->value());
++        }
++      }
++    }
++    if (frames.empty()) frames.push_back(prev_frame + prev_subframe);
 +
 +    std::vector<Object *> targets;
 +    if (const auto *op_l = d->lookup("objects")) {
@@ -4872,10 +4877,6 @@ index 00000000..674deb6f
 +          if (auto *sv = el->as_string_value()) {
 +            Object *ob = find_object(bmain, sv->value().c_str());
 +            if (!ob) {
-+              if (!keep_frame) {
-+                scene->r.cfra = prev_frame;
-+                BKE_scene_graph_update_for_newframe(dg);
-+              }
 +              set_error("Object not found: " + sv->value());
 +              return BA_ERR_NOT_FOUND;
 +            }
@@ -4887,90 +4888,96 @@ index 00000000..674deb6f
 +    if (targets.empty()) {
 +      for (Object &ob : bmain->objects) targets.push_back(&ob);
 +    }
++    Depsgraph *dg = CTX_data_ensure_evaluated_depsgraph(C);
 +    /* Viewport-hidden targets (and their parents / constraint targets) are evaluated too. */
 +    HiddenObjectsEvalScope hidden_scope(C, targets);
-+    BKE_scene_graph_update_tagged(dg, bmain);
 +
 +    auto out = std::make_shared<DictionaryValue>();
-+    out->append_int("frame", frame);
 +    out->append_int("previous_frame", prev_frame);
-+    out->append_bool("keep_frame", keep_frame);
-+    out->append_int("count", static_cast<int>(targets.size()));
-+    auto objs_dict = out->append_dict("objects");
-+
-+    for (Object *ob : targets) {
-+      const Object *ev = DEG_get_evaluated(dg, ob);
-+      const float4x4 &wm = ev->object_to_world();
-+      float3 wl_v, ws_v;
-+      math::EulerXYZ wr_v;
-+      math::to_loc_rot_scale_safe<true>(wm, wl_v, wr_v, ws_v);
-+      float wloc[3] = {wl_v.x, wl_v.y, wl_v.z};
-+      float wrot[3] = {wr_v.x().radian(), wr_v.y().radian(), wr_v.z().radian()};
-+      float wsc[3] = {ws_v.x, ws_v.y, ws_v.z};
-+
-+      auto od = objs_dict->append_dict(ob->id.name + 2);
-+      od->append_str("type", object_type_name(ob->type));
-+      auto loc_a = od->append_array("location");
-+      auto rot_a = od->append_array("rotation_euler");
-+      auto sc_a = od->append_array("scale");
-+      auto wl = od->append_array("world_location");
-+      auto wr = od->append_array("world_rotation_euler");
-+      auto ws = od->append_array("world_scale");
-+      auto ll = od->append_array("local_location");
-+      auto lr = od->append_array("local_rotation_euler");
-+      auto ls = od->append_array("local_scale");
-+      for (int i = 0; i < 3; ++i) {
-+        loc_a->append_double(wloc[i]);
-+        rot_a->append_double(wrot[i]);
-+        sc_a->append_double(wsc[i]);
-+        wl->append_double(wloc[i]);
-+        wr->append_double(wrot[i]);
-+        ws->append_double(wsc[i]);
-+        ll->append_double(ev->loc[i]);
-+        lr->append_double(ev->rot[i]);
-+        ls->append_double(ev->scale[i]);
-+      }
-+      auto wma = od->append_array("world_matrix");
++    auto frames_a = out->append_array("frames");
++    auto fill_m4 = [](ArrayValue &rows, const float4x4 &m) {
 +      for (int r = 0; r < 4; ++r) {
-+        auto row = wma->append_array();
-+        for (int c = 0; c < 4; ++c) row->append_double(wm[c][r]);
++        auto row = rows.append_array();
++        for (int c = 0; c < 4; ++c) row->append_double(m[c][r]);
 +      }
-+      if (const auto bounds = BKE_object_boundbox_get(const_cast<Object *>(ev))) {
-+        auto corners = od->append_array("world_bbox_corners");
-+        for (int ix = 0; ix < 2; ++ix) {
-+          for (int iy = 0; iy < 2; ++iy) {
-+            for (int iz = 0; iz < 2; ++iz) {
-+              float3 c(ix ? bounds->max.x : bounds->min.x,
-+                       iy ? bounds->max.y : bounds->min.y,
-+                       iz ? bounds->max.z : bounds->min.z);
-+              float3 wc = math::transform_point(wm, c);
-+              auto pt = corners->append_array();
-+              pt->append_double(wc.x);
-+              pt->append_double(wc.y);
-+              pt->append_double(wc.z);
++    };
++    auto append_v3 = [](DictionaryValue &parent, const char *key, const float3 &v) {
++      auto a = parent.append_array(key);
++      for (int i = 0; i < 3; ++i) a->append_double(v[i]);
++    };
++
++    for (const double f : frames) {
++      const double whole = std::floor(f);
++      scene->r.cfra = int(whole);
++      scene->r.subframe = float(f - whole);
++      BKE_scene_graph_update_for_newframe(dg);
++      BKE_scene_graph_update_tagged(dg, bmain);
++      auto fd = frames_a->append_dict();
++      fd->append_double("frame", f);
++      auto objs_dict = fd->append_dict("objects");
++
++      for (Object *ob : targets) {
++        const Object *ev = DEG_get_evaluated(dg, ob);
++        const float4x4 &wm = ev->object_to_world();
++        float3 wl_v, ws_v;
++        math::EulerXYZ wr_v;
++        math::to_loc_rot_scale_safe<true>(wm, wl_v, wr_v, ws_v);
++
++        auto od = objs_dict->append_dict(ob->id.name + 2);
++        od->append_str("type", object_type_name(ob->type));
++        append_v3(*od, "location", wl_v);
++        append_v3(*od, "rotation_euler",
++                  float3(wr_v.x().radian(), wr_v.y().radian(), wr_v.z().radian()));
++        append_v3(*od, "scale", ws_v);
++        append_v3(*od, "local_location", float3(ev->loc));
++        append_v3(*od, "local_rotation_euler", float3(ev->rot));
++        append_v3(*od, "local_scale", float3(ev->scale));
++        fill_m4(*od->append_array("matrix_world"), wm);
++        if (const auto bounds = BKE_object_boundbox_get(const_cast<Object *>(ev))) {
++          auto corners = od->append_array("world_bbox_corners");
++          for (int ix = 0; ix < 2; ++ix) {
++            for (int iy = 0; iy < 2; ++iy) {
++              for (int iz = 0; iz < 2; ++iz) {
++                float3 c(ix ? bounds->max.x : bounds->min.x,
++                         iy ? bounds->max.y : bounds->min.y,
++                         iz ? bounds->max.z : bounds->min.z);
++                float3 wc = math::transform_point(wm, c);
++                auto pt = corners->append_array();
++                pt->append_double(wc.x);
++                pt->append_double(wc.y);
++                pt->append_double(wc.z);
++              }
 +            }
 +          }
 +        }
-+      }
-+      auto cp_d = od->append_dict("custom_props");
-+      if (const IDProperty *grp = IDP_GetProperties(const_cast<ID *>(&ev->id))) {
-+        for (const IDProperty &p : grp->data.group) {
-+          if (std::strcmp(p.name, "_RNA_UI") == 0) continue;
-+          if (p.type == IDP_DOUBLE) cp_d->append_double(p.name, IDP_double_get(&p));
-+          else if (p.type == IDP_FLOAT) cp_d->append_double(p.name, IDP_float_get(&p));
-+          else if (p.type == IDP_INT) cp_d->append_int(p.name, IDP_int_get(&p));
-+          else if (p.type == IDP_BOOLEAN) cp_d->append_bool(p.name, IDP_bool_get(&p));
-+          else if (p.type == IDP_STRING) cp_d->append_str(p.name, IDP_string_get(&p));
++        auto cp_d = od->append_dict("custom_props");
++        if (const IDProperty *grp = IDP_GetProperties(const_cast<ID *>(&ev->id))) {
++          for (const IDProperty &p : grp->data.group) {
++            if (std::strcmp(p.name, "_RNA_UI") == 0) continue;
++            if (p.type == IDP_DOUBLE) cp_d->append_double(p.name, IDP_double_get(&p));
++            else if (p.type == IDP_FLOAT) cp_d->append_double(p.name, IDP_float_get(&p));
++            else if (p.type == IDP_INT) cp_d->append_int(p.name, IDP_int_get(&p));
++            else if (p.type == IDP_BOOLEAN) cp_d->append_bool(p.name, IDP_bool_get(&p));
++            else if (p.type == IDP_STRING) cp_d->append_str(p.name, IDP_string_get(&p));
++          }
++        }
++        /* Pose bones in world space: head, tail and the bone's world matrix. */
++        if (bones && ev->type == OB_ARMATURE && ev->pose) {
++          auto ba = od->append_array("bones");
++          for (const bPoseChannel &pchan : ev->pose->chanbase) {
++            auto bd = ba->append_dict();
++            bd->append_str("name", pchan.name);
++            append_v3(*bd, "head", math::transform_point(wm, float3(pchan.pose_head)));
++            append_v3(*bd, "tail", math::transform_point(wm, float3(pchan.pose_tail)));
++            fill_m4(*bd->append_array("matrix_world"), wm * float4x4(pchan.pose_mat));
++          }
 +        }
 +      }
 +    }
 +
-+    if (!keep_frame) {
-+      scene->r.cfra = prev_frame;
-+      scene->r.subframe = prev_subframe;
-+      BKE_scene_graph_update_for_newframe(dg);
-+    }
-+    out->append_int("restored_frame", scene->r.cfra);
++    scene->r.cfra = prev_frame;
++    scene->r.subframe = prev_subframe;
++    BKE_scene_graph_update_for_newframe(dg);
 +    *out_json = dup_cstr(serialize_json_val(*out));
 +    return BA_OK;
 +  }

@@ -286,7 +286,7 @@ fn an_unexpected_key_names_the_parameter_it_probably_meant() {
     // Close spelling, a shared word, or the parameter whose description names it.
     for (command, params, wanted) in [
         (
-            "anim.pose_eval",
+            "render.frame",
             json!({"frames": [1, 2]}),
             "params.frames: unexpected parameter (did you mean frame?)",
         ),

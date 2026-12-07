@@ -16,7 +16,6 @@ const EXPECTED: &[(&str, &str, bool, bool)] = &[
     ("rig.undrive", "rig", true, false),
     ("anim.keyframe", "animation", true, false),
     ("anim.fmodifier", "animation", true, false),
-    ("anim.pose_eval", "animation", false, false),
     ("render.configure", "render", true, false),
     ("render.frame", "render", false, true),
     ("render.contact_sheet", "render", false, true),
@@ -419,18 +418,14 @@ fn rs05_unknown_params_and_missing_required_are_rejected() {
     let inspect = registry
         .get("scene.object_inspect")
         .expect("scene.object_inspect");
-    let errs = validate_params(&serde_json::json!({"frame": 1}), &inspect.params_schema);
-    assert!(
-        errs.iter()
-            .any(|e| e.contains("missing required parameter") && e.contains("name")),
-        "scene.object_inspect without name must fail: {errs:?}"
-    );
-    let pose = registry.get("anim.pose_eval").expect("anim.pose_eval");
     let errs = validate_params(
         &serde_json::json!({"objects": ["Cube"]}),
-        &pose.params_schema,
+        &inspect.params_schema,
     );
-    assert!(errs.is_empty(), "anim.pose_eval defaults frame: {errs:?}");
+    assert!(
+        errs.is_empty(),
+        "object_inspect rows default the frame: {errs:?}"
+    );
     let export = registry.get("asset.export").expect("asset.export");
     let errs = validate_params(&serde_json::json!({}), &export.params_schema);
     assert!(

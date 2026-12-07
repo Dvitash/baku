@@ -786,10 +786,61 @@ pub fn handle_inspect(ctx: &mut CommandContext<'_>, params: &Value) -> Result<Va
 // scene.object_inspect
 // ---------------------------------------------------------------------------
 
+/// scene.object_inspect's objects/frames form: evaluated rows per object per frame.
+fn inspect_rows(ctx: &mut CommandContext<'_>, params: &Value) -> Result<Value, CommandError> {
+    let strings = |key: &str| -> Option<Vec<String>> {
+        params.get(key).and_then(Value::as_array).map(|list| {
+            list.iter()
+                .filter_map(Value::as_str)
+                .map(str::to_string)
+                .collect()
+        })
+    };
+    let objects = match (
+        params.get("name").and_then(Value::as_str),
+        strings("objects"),
+    ) {
+        (Some(_), Some(_)) => {
+            return Err(CommandError::new(
+                ErrorCode::ValidationError,
+                "Pass either 'name' (one object) or 'objects', not both",
+            )
+            .with_hint("Put every object in 'objects'."));
+        }
+        (Some(name), None) => Some(vec![name.to_string()]),
+        (None, objects) => objects.filter(|list| !list.is_empty()),
+    };
+    let frames: Vec<f64> = match (params.get("frame"), params.get("frames")) {
+        (Some(_), Some(_)) => {
+            return Err(CommandError::new(
+                ErrorCode::ValidationError,
+                "Pass either 'frame' or 'frames', not both",
+            )
+            .with_hint("Put every frame in 'frames'."));
+        }
+        (Some(frame), None) => frame.as_f64().into_iter().collect(),
+        (None, Some(frames)) => frames
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(Value::as_f64)
+            .collect(),
+        (None, None) => Vec::new(),
+    };
+    let bones = params.get("bones").and_then(Value::as_bool) == Some(true);
+    crate::handlers::anim::evaluate_rows(ctx.engine, objects.as_deref(), &frames, bones)
+}
+
 pub fn handle_object_inspect(
     ctx: &mut CommandContext<'_>,
     params: &Value,
 ) -> Result<Value, CommandError> {
+    let many = ["objects", "frames", "bones"]
+        .iter()
+        .any(|key| params.get(*key).is_some());
+    if many || params.get("name").is_none() {
+        return inspect_rows(ctx, params);
+    }
     let name = params.get("name").and_then(Value::as_str).ok_or_else(|| {
         CommandError::new(
             ErrorCode::ValidationError,

@@ -189,6 +189,44 @@ fn armature_bones_in_one_pass() {
     });
 }
 
+/// scene.object_inspect bones:true: every pose bone in world space at each frame, following the
+/// animated armature object; objects that are no armature carry no bones.
+#[test]
+fn pose_bones_in_world_space_over_frames() {
+    shared_engine(false, |eng| {
+        let mut s = Session::new(eng);
+        leg(&mut s);
+        s.ok("object.create", json!({"type": "empty", "name": "E"}));
+        s.ok(
+            "anim.keyframe",
+            json!({"object": "Rig", "data_path": "location", "index": 0,
+                   "keys": [[1, 0.0, "LINEAR"], [11, 10.0, "LINEAR"]]}),
+        );
+        let rows = s.ok(
+            "scene.object_inspect",
+            json!({"objects": ["Rig", "E"], "frames": [1, 11], "bones": true}),
+        );
+        let frames = rows["frames"].as_array().unwrap();
+        assert_eq!(frames.len(), 2, "{rows}");
+        for (frame, x) in frames.iter().zip([0.0, 10.0]) {
+            let objects = frame["objects"].as_array().unwrap();
+            let rig = objects.iter().find(|o| o["name"] == "Rig").unwrap();
+            let spine = bone(rig, "spine");
+            assert!(near(&spine["head"], &[x, 0.0, 1.0]), "{spine}");
+            assert!(near(&spine["tail"], &[x, 0.0, 1.4]), "{spine}");
+            let m = &spine["matrix_world"];
+            assert!(
+                near(&json!([m[0][3], m[1][3], m[2][3]]), &[x, 0.0, 1.0]),
+                "{m}"
+            );
+            assert_eq!(rig["bones"].as_array().unwrap().len(), 9);
+            let empty = objects.iter().find(|o| o["name"] == "E").unwrap();
+            assert!(empty.get("bones").is_none(), "{empty}");
+        }
+        assert_eq!(s.get("scene.frame_current"), json!(1), "frame restored");
+    });
+}
+
 #[test]
 fn pose_bone_constraints() {
     shared_engine(false, |eng| {

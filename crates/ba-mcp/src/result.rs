@@ -352,14 +352,14 @@ mod tests {
 
     #[test]
     fn hints_name_ba_describe_instead_of_the_cli() {
-        let hint = |text: &str| mcp_hint(text, Some("anim.pose_eval"));
+        let hint = |text: &str| mcp_hint(text, Some("scene.object_inspect"));
         assert_eq!(
             hint("Run 'ba describe <command>' to inspect fields."),
-            "Call ba_describe {\"command\": \"anim.pose_eval\"} to inspect fields."
+            "Call ba_describe {\"command\": \"scene.object_inspect\"} to inspect fields."
         );
         assert_eq!(
             hint("Check the array length in `ba describe` for this command."),
-            "Check the array length in ba_describe {\"command\": \"anim.pose_eval\"} for this command."
+            "Check the array length in ba_describe {\"command\": \"scene.object_inspect\"} for this command."
         );
         assert_eq!(
             hint("see \"ba describe config.set\"; then retry"),

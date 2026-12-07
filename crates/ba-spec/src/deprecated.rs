@@ -95,6 +95,12 @@ pub const DEPRECATED_PARAMS: &[DeprecatedParam] = &[
     rename("material.create", "assign_to", "objects"),
     rename("snapshot.branch", "branch", "name"),
     rename("job.list", "status", "state"),
+    convert(
+        "scene.object_inspect",
+        "keep_frame",
+        "frame",
+        Convert::Ignored,
+    ),
     rename("pool.prewarm", "preview_mode", "mode"),
     convert("pool.prewarm", "timeout_s", "background", Convert::Ignored),
     rename("pool.scale", "pool_size", "size"),
@@ -140,6 +146,7 @@ pub const DEPRECATED_PARAMS: &[DeprecatedParam] = &[
 pub const DEPRECATED_COMMANDS: &[(&str, &str)] = &[
     ("camera.visible", "camera.project"),
     ("render.preview", "render.frame"),
+    ("anim.pose_eval", "scene.object_inspect"),
 ];
 
 /// The command that replaces deprecated command `command` (dotted, or its MCP tool name).
@@ -176,6 +183,15 @@ fn alias_params(old: &str, params: &mut Map<String, Value>) {
         && !params.contains_key("preview_mode")
     {
         params.insert("preset".into(), json!("eevee_fast"));
+    }
+    // anim.pose_eval took one (sub)frame and always returned rows.
+    if old == "anim.pose_eval" {
+        let frame = params.remove("frame");
+        params.insert(
+            "frames".into(),
+            frame.map_or_else(|| json!([]), |f| json!([f])),
+        );
+        params.entry("objects").or_insert_with(|| json!([]));
     }
 }
 

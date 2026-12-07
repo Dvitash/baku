@@ -310,10 +310,15 @@ fn catalog_has_expected_core_commands() {
                 "{} result schema",
                 spec.name
             );
+            // One shape, or alternative shapes (oneOf) that each require fields.
+            let shapes = match spec.result_schema["oneOf"].as_array() {
+                Some(branches) => branches.iter().collect(),
+                None => vec![&spec.result_schema],
+            };
             assert!(
-                spec.result_schema["required"]
+                shapes.iter().all(|shape| shape["required"]
                     .as_array()
-                    .is_some_and(|required| !required.is_empty()),
+                    .is_some_and(|required| !required.is_empty())),
                 "{} result schema has no required fields",
                 spec.name
             );
@@ -434,10 +439,11 @@ fn core_command_parameter_contracts() {
     assert_err("scene.inspect", json!({"limit": -1}), "< minimum 0");
     assert_err(
         "scene.object_inspect",
-        json!({}),
-        "params.name: missing required parameter",
+        json!({"frames": []}),
+        "params.frames",
     );
     assert_ok("scene.object_inspect", json!({"name": "Cube", "frame": 48}));
+    assert_ok("scene.object_inspect", json!({}));
     assert_ok("scene.validate", json!({}));
 
     // config.*

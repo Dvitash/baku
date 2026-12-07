@@ -10,7 +10,6 @@
 // SHIM_TODO(ba_anim_path_inspect_json: int32_t ba_anim_path_inspect_json(const char *payload_json, char **out_json));
 // SHIM_TODO(ba_anim_keyframe_json:     int32_t ba_anim_keyframe_json(const char *payload_json, char **out_json));
 // SHIM_TODO(ba_anim_fmodifier_json:    int32_t ba_anim_fmodifier_json(const char *payload_json, char **out_json));
-// SHIM_TODO(ba_anim_pose_eval_json:    int32_t ba_anim_pose_eval_json(const char *payload_json, char **out_json));
 
 use crate::handlers::scene::{rna_key, rna_opt};
 use crate::handlers::session::map_shim_err;
@@ -804,88 +803,51 @@ pub fn handle_fmodifier(
     }))
 }
 
-/// `anim.pose_eval`: evaluate the depsgraph and report poses/bounds/controls.
-pub fn handle_pose_eval(
-    ctx: &mut CommandContext<'_>,
-    params: &Value,
+/// Evaluated transforms, world bounds and custom properties of `objects` (None: every object)
+/// at each of `frames` (empty: the current frame; subframes allowed), with pose bones in world
+/// space when `bones`; the scene frame is restored. Rows of scene.object_inspect's
+/// objects/frames form: {"frames": [{"frame", "objects": [row]}]}.
+pub(crate) fn evaluate_rows(
+    engine: &BlenderEngine,
+    objects: Option<&[String]>,
+    frames: &[f64],
+    bones: bool,
 ) -> Result<Value, CommandError> {
-    // Like scene.object_inspect, no frame means the scene's current frame.
-    let frame_value = match params.get("frame") {
-        Some(value) => value.clone(),
-        None => {
-            let frame = crate::handlers::scene::rna_opt(ctx.engine, "scene.frame_current")
-                .and_then(|v| v.as_f64())
-                .unwrap_or(0.0);
-            let subframe = crate::handlers::scene::rna_opt(ctx.engine, "scene.frame_subframe")
-                .and_then(|v| v.as_f64())
-                .unwrap_or(0.0);
-            json!(round5(frame + subframe))
-        }
-    };
-    let frame = finite_number(&frame_value).ok_or_else(|| {
-        validation("frame must be a finite number").with_details(json!({"frame": frame_value}))
-    })?;
-    let names: Option<Vec<String>> = match params.get("objects") {
-        None | Some(Value::Null) => None,
-        Some(value) => {
-            let list = value.as_array().ok_or_else(|| {
-                validation("Parameter 'objects' must be an array of object names")
-            })?;
-            let mut names = Vec::with_capacity(list.len());
-            for item in list {
-                match item.as_str() {
-                    Some(s) if !s.is_empty() => names.push(s.to_string()),
-                    _ => {
-                        return Err(validation(
-                            "Parameter 'objects' must contain non-empty object names",
-                        ));
-                    }
-                }
-            }
-            if names.is_empty() { None } else { Some(names) }
-        }
-    };
-    let keep_frame = optional_bool(params, "keep_frame", false);
-
-    let whole = frame.floor();
     let result = exec_pose_eval(
-        ctx.engine,
-        &json!({
-            "frame_whole": whole as i64,
-            "frame_subframe": frame - whole,
-            "objects": names,
-            "keep_frame": keep_frame,
-        }),
+        engine,
+        &json!({"objects": objects, "frames": frames, "bones": bones}),
     )?;
-    let previous = result
-        .get("previous_frame")
-        .and_then(Value::as_f64)
-        .unwrap_or(0.0);
-    let by_name = result
-        .get("objects")
-        .and_then(Value::as_object)
+    let frames: Vec<Value> = result
+        .get("frames")
+        .and_then(Value::as_array)
         .cloned()
-        .unwrap_or_default();
-    // Bounding-box arithmetic is pure Rust: the adapter only returns world corners.
-    let objects: Vec<Value> = by_name
+        .unwrap_or_default()
         .into_iter()
-        .map(|(name, mut entry)| {
-            shape_world_bbox(&mut entry);
-            if let Some(entry) = entry.as_object_mut() {
-                entry.insert("name".into(), json!(name));
-            }
-            entry
+        .map(|mut frame| {
+            let rows: Vec<Value> = frame
+                .get("objects")
+                .and_then(Value::as_object)
+                .cloned()
+                .unwrap_or_default()
+                .into_iter()
+                .map(|(name, mut row)| {
+                    shape_world_bbox(&mut row);
+                    row["name"] = json!(name);
+                    row
+                })
+                .collect();
+            // Whole frames read as integers, like every other frame in results.
+            let number = frame["frame"].as_f64().unwrap_or(0.0);
+            frame["frame"] = if number.fract() == 0.0 {
+                json!(number as i64)
+            } else {
+                json!(round5(number))
+            };
+            frame["objects"] = Value::Array(rows);
+            frame
         })
         .collect();
-    let count = objects.len();
-    Ok(json!({
-        "frame": frame_value,
-        "previous_frame": round5(previous),
-        "restored_frame": if keep_frame { Value::Null } else { json!(round5(previous)) },
-        "keep_frame": keep_frame,
-        "count": count,
-        "objects": objects,
-    }))
+    Ok(json!({"frames": frames}))
 }
 
 fn shape_world_bbox(entry: &mut Value) {
@@ -942,5 +904,4 @@ fn shape_world_bbox(entry: &mut Value) {
 pub fn register(reg: &mut HandlerRegistry) {
     reg.register("anim.keyframe", handle_keyframe);
     reg.register("anim.fmodifier", handle_fmodifier);
-    reg.register("anim.pose_eval", handle_pose_eval);
 }
