@@ -51,6 +51,25 @@ fn digest_follows_scene_and_camera_changes() {
         assert_eq!(cam["scene"], moved["scene"], "a camera-only change");
         assert_ne!(cam["cameras"]["CamA"], moved["cameras"]["CamA"]);
         assert_eq!(cam["cameras"]["CamB"], moved["cameras"]["CamB"]);
+        // Adding or removing timeline markers (bound or unbound) leaves the digest unchanged.
+        ok(
+            "marker.add",
+            json!({"name": "Shot1", "frame": 1, "camera": "CamA"}),
+        );
+        assert_eq!(
+            digest(&mut ok),
+            cam,
+            "bound marker add must not change digest"
+        );
+        ok("marker.add", json!({"name": "NoteOnly", "frame": 5}));
+        assert_eq!(
+            digest(&mut ok),
+            cam,
+            "unbound marker add must not change digest"
+        );
+        ok("marker.remove", json!({"name": "NoteOnly"}));
+        assert_eq!(digest(&mut ok), cam, "marker remove must not change digest");
+
         // Without digest the result has none.
         assert!(ok("session.info", json!({})).get("digest").is_none());
     });

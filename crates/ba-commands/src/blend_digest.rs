@@ -419,7 +419,7 @@ struct Canon<'a> {
     dna: &'a Sdna,
     groups: &'a [Group],
     id_by_old: &'a HashMap<u64, usize>,
-    local_by_old: &'a [HashMap<u64, usize>],
+    local_by_old: &'a [HashMap<u64, (usize, usize)>],
     layouts: HashMap<usize, Layout>,
     idp: Option<IdpLayout>,
     referrers: Vec<BTreeSet<usize>>,
@@ -432,7 +432,7 @@ impl Canon<'_> {
         if v == 0 {
             return 0;
         }
-        if let Some(&ordinal) = self.local_by_old[gi].get(&v) {
+        if let Some(&(ordinal, _)) = self.local_by_old[gi].get(&v) {
             return (1 << 63) | ordinal as u64;
         }
         match self.id_by_old.get(&v) {
@@ -449,8 +449,10 @@ impl Canon<'_> {
 
     /// The block of datablock `gi` that `v` points at.
     fn local_block(&self, gi: usize, v: u64) -> Option<usize> {
-        let ordinal = *self.local_by_old[gi].get(&v).filter(|_| v != 0)?;
-        Some(self.groups[gi].blocks.start + ordinal)
+        self.local_by_old[gi]
+            .get(&v)
+            .filter(|_| v != 0)
+            .map(|&(_, bi)| bi)
     }
 
     fn layout(&mut self, sdna: usize) -> &Layout {
@@ -666,12 +668,17 @@ pub fn digest_blend(bytes: &[u8], cameras: &[String]) -> Result<SceneDigest, Str
     // Saved addresses: of datablocks file-wide, of sub-data per datablock (Blender resolves
     // data pointers only among the blocks of the datablock being read).
     let mut id_by_old: HashMap<u64, usize> = HashMap::new();
-    let mut local_by_old: Vec<HashMap<u64, usize>> = Vec::with_capacity(groups.len());
+    let mut local_by_old: Vec<HashMap<u64, (usize, usize)>> = Vec::with_capacity(groups.len());
     for (gi, g) in groups.iter().enumerate() {
         id_by_old.entry(blocks[g.blocks.start].old).or_insert(gi);
         let mut local = HashMap::new();
-        for (ordinal, bi) in g.blocks.clone().enumerate() {
-            local.entry(blocks[bi].old).or_insert(ordinal);
+        let mut ordinal = 0usize;
+        for bi in g.blocks.clone() {
+            if dna.struct_name(blocks[bi].sdna) == "TimeMarker" {
+                continue;
+            }
+            local.entry(blocks[bi].old).or_insert((ordinal, bi));
+            ordinal += 1;
         }
         local_by_old.push(local);
     }
