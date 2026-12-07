@@ -9467,10 +9467,10 @@ index 00000000..b8361553
 +}  // extern "C"
 diff --git a/source/creator/ba_shim_rna.cc b/source/creator/ba_shim_rna.cc
 new file mode 100644
-index 00000000..1113e9f6
+index 00000000..50c91f32
 --- /dev/null
 +++ b/source/creator/ba_shim_rna.cc
-@@ -0,0 +1,1857 @@
+@@ -0,0 +1,1871 @@
 +/* SPDX-FileCopyrightText: 2026 blender-agent contributors
 + * SPDX-License-Identifier: GPL-3.0-or-later
 + *
@@ -9682,53 +9682,67 @@ index 00000000..1113e9f6
 +    ss << ",\"name\":" << json_escape(RNA_struct_identifier(srna))
 +       << ",\"is_id\":" << (RNA_struct_is_ID(srna) ? "true" : "false");
 +  }
-+  /* Properties, own and inherited: [name, kind, static array length (-1 dynamic), read-only]. */
-+  ss << ",\"props\":[";
-+  bool first = true;
++  /* Properties, own and inherited, each name once: a derived struct may define a property its base
++   * already has (every struct registered at runtime, a PropertyGroup of an add-on among them, gets
++   * its own editable `name` over PropertyGroup's read-only one), and the most derived one is what
++   * RNA_struct_find_property resolves to, so it is the one listed. Listing both would also define
++   * the accessor twice in the prelude, which throws (TypeError: Cannot redefine property). */
 +  /* A collection's own struct (LayerObjects: active, ...) has properties too. */
 +  if (srna) {
++    std::unordered_map<std::string, size_t> at;
 +    for (StructRNA *s : base_chain(srna)) {
 +      for (PropertyRNA &prop : *RNA_struct_type_properties(s)) {
 +        const char *ident = RNA_property_identifier(&prop);
 +        if (STREQ(ident, "rna_type")) {
 +          continue;
 +        }
-+        const PropertyType t = RNA_property_type(&prop);
-+        const int flag = RNA_property_flag(&prop);
-+        char kind = '?';
-+        switch (t) {
-+          case PROP_BOOLEAN:
-+            kind = 'b';
-+            break;
-+          case PROP_INT:
-+            kind = 'i';
-+            break;
-+          case PROP_FLOAT:
-+            kind = 'f';
-+            break;
-+          case PROP_STRING:
-+            kind = 's';
-+            break;
-+          case PROP_ENUM:
-+            kind = (flag & PROP_ENUM_FLAG) ? 'E' : 'e';
-+            break;
-+          case PROP_POINTER:
-+            kind = 'p';
-+            break;
-+          case PROP_COLLECTION:
-+            kind = 'c';
-+            break;
++        const auto [found, added] = at.emplace(ident, ti.props.size());
++        if (added) {
++          ti.props.push_back(&prop);
 +        }
-+        int len = 0;
-+        if (ELEM(t, PROP_BOOLEAN, PROP_INT, PROP_FLOAT) && RNA_property_array_check(&prop)) {
-+          len = (flag & PROP_DYNAMIC) ? -1 : int(RNA_property_array_length(nullptr, &prop));
++        else {
++          ti.props[found->second] = &prop;
 +        }
-+        ss << (first ? "" : ",") << "[" << json_escape(ident) << ",\"" << kind << "\"," << len
-+           << "," << ((flag & PROP_EDITABLE) ? 0 : 1) << "]";
-+        first = false;
-+        ti.props.push_back(&prop);
 +      }
 +    }
++  }
++  /* [name, kind, static array length (-1 dynamic), read-only] by property index. */
++  ss << ",\"props\":[";
++  bool first = true;
++  for (PropertyRNA *prop : ti.props) {
++    const PropertyType t = RNA_property_type(prop);
++    const int flag = RNA_property_flag(prop);
++    char kind = '?';
++    switch (t) {
++      case PROP_BOOLEAN:
++        kind = 'b';
++        break;
++      case PROP_INT:
++        kind = 'i';
++        break;
++      case PROP_FLOAT:
++        kind = 'f';
++        break;
++      case PROP_STRING:
++        kind = 's';
++        break;
++      case PROP_ENUM:
++        kind = (flag & PROP_ENUM_FLAG) ? 'E' : 'e';
++        break;
++      case PROP_POINTER:
++        kind = 'p';
++        break;
++      case PROP_COLLECTION:
++        kind = 'c';
++        break;
++    }
++    int len = 0;
++    if (ELEM(t, PROP_BOOLEAN, PROP_INT, PROP_FLOAT) && RNA_property_array_check(prop)) {
++      len = (flag & PROP_DYNAMIC) ? -1 : int(RNA_property_array_length(nullptr, prop));
++    }
++    ss << (first ? "" : ",") << "[" << json_escape(RNA_property_identifier(prop)) << ",\"" << kind
++       << "\"," << len << "," << ((flag & PROP_EDITABLE) ? 0 : 1) << "]";
++    first = false;
 +  }
 +  /* Functions: [name, [[parameter, required]...] (inputs), return kind: p pointer, a array,
 +   * v value, - none]. */

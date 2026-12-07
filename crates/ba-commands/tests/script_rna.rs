@@ -967,3 +967,93 @@ fn id_properties_refuse_evaluated_and_temporary_ids() {
         assert_eq!(out["dangling"], json!(true), "{out}");
     });
 }
+/// Pointer properties whose struct is registered at runtime (an add-on's PropertyGroup: every Cycles
+/// settings group) resolve like any other struct. Blender gives such a struct its own editable `name`
+/// over the read-only one it inherits from PropertyGroup, so the type's property table listed `name`
+/// twice and the prelude defined that accessor twice: "TypeError: Cannot redefine property: name"
+/// at the access, for Scene/Object/Mesh/Material/Light/Camera/World/ViewLayer alike.
+#[test]
+fn runtime_registered_structs_resolve_like_any_other() {
+    shared_engine(false, |eng| {
+        if !rna_available() {
+            return;
+        }
+        let mut s = Session::new(eng);
+        s.ok("object.create", json!({"type": "cube", "name": "PgCube"}));
+        let out = s.run(
+            r#"
+            const ob = D.objects["PgCube"];
+            if (C.scene.world === null) { C.scene.world = D.worlds.new("PgWorld"); }
+            const world = C.scene.world;
+
+            // An enum and an int of a runtime-registered group read and write.
+            const device_before = C.scene.cycles.device;
+            C.scene.cycles.device = "GPU";
+            const device = C.scene.cycles.device;
+            C.scene.cycles.device = device_before;
+            const samples_before = C.scene.cycles.samples;
+            C.scene.cycles.samples = 77;
+            const samples = C.scene.cycles.samples;
+
+            // name is the struct's own RNA name property (PropertyGroup has one), not a member's.
+            const name_type = typeof C.scene.cycles.name;
+            C.scene.cycles.name = "pg";
+            const name = C.scene.cycles.name;
+
+            // Every group that threw, and each type listing every property once.
+            const groups = {};
+            const dupes = {};
+            const probe = (label, o) => {
+              groups[label] = String(o);
+              const names = JSON.parse(__rna.type(o.__h % 65536)).props.map((d) => d[0]);
+              const twice = names.filter((n, i) => names.indexOf(n) !== i);
+              if (twice.length > 0) { dupes[label] = twice; }
+            };
+            probe("scene", C.scene.cycles);
+            probe("scene_curves", C.scene.cycles_curves);
+            probe("object", ob.cycles);
+            probe("mesh", ob.data.cycles);
+            probe("material", D.materials.new("PgMat").cycles);
+            probe("light", D.lights.new("PgLight", "POINT").cycles);
+            probe("camera", D.cameras.new("PgCam").cycles_custom);
+            probe("world", world.cycles);
+            probe("world_visibility", world.cycles_visibility);
+            probe("view_layer", C.view_layer.cycles);
+
+            // A collection of runtime-registered structs iterates, and its items' name is their
+            // RNA name, which is what the collection keys them by.
+            const devices = C.preferences.addons.get("cycles").preferences.devices;
+            const device_names = devices.map((d) => d.name);
+            return {
+              device, samples, samples_was_number: typeof samples_before === "number",
+              name, name_type, groups, dupes,
+              devices_len: devices.length, devices_iterated: [...devices].length,
+              device_names, device_keys: devices.keys(),
+              device_names_are_strings: device_names.every((n) => typeof n === "string" && n.length > 0),
+            };
+            "#,
+        );
+        assert_eq!(out["device"], json!("GPU"), "{out}");
+        assert_eq!(out["samples"], json!(77), "{out}");
+        assert_eq!(out["samples_was_number"], json!(true), "{out}");
+        assert_eq!(out["name"], json!("pg"), "{out}");
+        assert_eq!(out["name_type"], json!("string"), "{out}");
+        // No property of these types is listed (and so defined) twice.
+        assert_eq!(out["dupes"], json!({}), "{out}");
+        let groups = out["groups"].as_object().expect("groups");
+        assert_eq!(groups.len(), 10, "{out}");
+        assert_eq!(groups["scene"], json!("<CyclesRenderSettings>"), "{out}");
+        assert_eq!(groups["object"], json!("<CyclesObjectSettings>"), "{out}");
+        for (label, shown) in groups {
+            let shown = shown.as_str().unwrap_or_default();
+            assert!(
+                shown.starts_with('<') && shown.ends_with('>') && shown.len() > 2,
+                "{label} resolved to {shown}: {out}"
+            );
+        }
+        // The device list is this machine's (it may be empty); whatever is in it resolves.
+        assert_eq!(out["devices_iterated"], out["devices_len"], "{out}");
+        assert_eq!(out["device_names"], out["device_keys"], "{out}");
+        assert_eq!(out["device_names_are_strings"], json!(true), "{out}");
+    });
+}
