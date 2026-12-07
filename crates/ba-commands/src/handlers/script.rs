@@ -66,7 +66,7 @@ mod vm {
     use std::collections::BTreeMap;
     use std::sync::atomic::{AtomicBool, Ordering};
     use std::sync::mpsc::{self, RecvTimeoutError, Sender};
-    use std::sync::{Arc, OnceLock};
+    use std::sync::{Arc, Mutex, OnceLock};
     use std::task::{Context, Poll, Wake, Waker};
     use std::time::{Duration, Instant};
 
@@ -172,30 +172,28 @@ mod vm {
         let mut stats = Stats::default();
         let (tx, rx) = mpsc::channel::<Msg>();
         let cancel = Arc::new(AtomicBool::new(false));
-        let outcome = std::thread::scope(|scope| {
+        let outcome = {
             let program_tx = tx.clone();
             let program_cancel = Arc::clone(&cancel);
-            let spawned = std::thread::Builder::new()
-                .name("ba-script".into())
-                .stack_size(VM_STACK_BYTES)
-                .spawn_scoped(scope, move || {
-                    // A panic must not cross the scope into the actor thread.
-                    let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                        execute(
-                            &code,
-                            data,
-                            limits,
-                            commands,
-                            program_tx.clone(),
-                            &program_cancel,
-                        )
-                    }));
-                    let _ = program_tx.send(match outcome {
-                        Ok(Some(outcome)) => Msg::Done(outcome),
-                        Ok(None) => Msg::Cancelled,
-                        Err(_) => Msg::Panicked,
-                    });
-                });
+            let spawned = start_program(Box::new(move || {
+                // A panic must not reach the actor thread.
+                let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                    execute(
+                        &code,
+                        data,
+                        limits,
+                        commands,
+                        program_tx.clone(),
+                        &program_cancel,
+                    )
+                }));
+                let last = match outcome {
+                    Ok(Some(outcome)) => Msg::Done(outcome),
+                    Ok(None) => Msg::Cancelled,
+                    Err(_) => Msg::Panicked,
+                };
+                (program_tx, last)
+            }));
             drop(tx);
             if let Err(error) = spawned {
                 return Err(CommandError::new(
@@ -203,6 +201,8 @@ mod vm {
                     format!("could not start the script thread: {error}"),
                 ));
             }
+            // Every way out of this loop is the program's last message (or its thread gone),
+            // so nothing of the program runs after run returns.
             loop {
                 // job.cancel on a background script stops it at its next step or call.
                 if crate::handlers::jobs::is_cancelled() {
@@ -249,8 +249,61 @@ mod vm {
                     }
                 }
             }
-        })?;
+        }?;
         finish(outcome, stats, started)
+    }
+
+    /// A program for a script thread: runs it and returns the channel and the message that
+    /// end it, sent once the thread is ready for the next program.
+    type Program = Box<dyn FnOnce() -> (Sender<Msg>, Msg) + Send>;
+
+    /// Script threads kept for the next program: a thread with VM_STACK_BYTES of stack takes
+    /// longer to start than a small program runs. They only run the VM; Blender stays with
+    /// the actor thread.
+    const IDLE_THREADS: usize = 2;
+
+    fn idle_threads() -> &'static Mutex<Vec<Sender<Program>>> {
+        static IDLE: OnceLock<Mutex<Vec<Sender<Program>>>> = OnceLock::new();
+        IDLE.get_or_init(Mutex::default)
+    }
+
+    /// Run `program` on an idle script thread, or on a new one when none is idle.
+    fn start_program(program: Program) -> std::io::Result<()> {
+        let idle = idle_threads()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .pop();
+        let program = match idle {
+            Some(thread) => match thread.send(program) {
+                Ok(()) => return Ok(()),
+                Err(mpsc::SendError(program)) => program,
+            },
+            None => program,
+        };
+        let (thread, programs) = mpsc::channel::<Program>();
+        thread.send(program).expect("receiver is held here");
+        std::thread::Builder::new()
+            .name("ba-script".into())
+            .stack_size(VM_STACK_BYTES)
+            .spawn(move || {
+                for program in &programs {
+                    let (tx, last) = program();
+                    // Idle before the last message, so the next run finds this thread.
+                    let kept = {
+                        let mut idle = idle_threads().lock().unwrap_or_else(|e| e.into_inner());
+                        let keep = idle.len() < IDLE_THREADS;
+                        if keep {
+                            idle.push(thread.clone());
+                        }
+                        keep
+                    };
+                    let _ = tx.send(last);
+                    if !kept {
+                        break;
+                    }
+                }
+            })
+            .map(drop)
     }
 
     /// One ba call from the program, run here on the actor thread.

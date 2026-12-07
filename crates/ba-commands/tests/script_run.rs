@@ -400,3 +400,44 @@ fn timeout_during_calls_leaves_the_engine_serving() {
         assert!(out["result"].as_u64().unwrap() > 5, "{out}");
     });
 }
+
+/// Script threads are reused: after many runs, including ones that throw, time out or run out
+/// of heap, the process has no more of them than are kept idle (plus one ending), and each
+/// next run still works.
+#[cfg(target_os = "linux")]
+#[test]
+fn script_threads_are_reused() {
+    shared_engine(false, |eng| {
+        let mut s = Session::new(eng);
+        for i in 0..60 {
+            let outcome = match i % 4 {
+                0 => s.script("throw new Error('boom')").map(|_| ()),
+                1 => s
+                    .call("script.run", json!({"code": "while (true) {}", "timeout_ms": 20}))
+                    .map(|_| ()),
+                2 => s
+                    .call(
+                        "script.run",
+                        json!({"code": "const a = []; while (true) a.push('x'.repeat(1000));", "max_heap_mb": 4}),
+                    )
+                    .map(|_| ()),
+                _ => s.script("return 1").map(|out| assert_eq!(out["result"], json!(1))),
+            };
+            assert_eq!(outcome.is_ok(), i % 4 == 3, "run {i}: {outcome:?}");
+        }
+        let out = s
+            .script("return (await ba.session.ping({})) != null")
+            .expect("works");
+        assert_eq!(out["result"], json!(true), "{out}");
+    });
+    let threads = std::fs::read_dir("/proc/self/task")
+        .expect("tasks")
+        .flatten()
+        .filter(|task| {
+            std::fs::read_to_string(task.path().join("comm"))
+                .is_ok_and(|name| name.trim() == "ba-script")
+        })
+        .count();
+    assert!(threads <= 3, "{threads} script threads");
+}
+
