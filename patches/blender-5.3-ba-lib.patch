@@ -4103,10 +4103,10 @@ index 00000000..a8144b6d
 +}  // extern "C"
 diff --git a/source/creator/ba_shim.h b/source/creator/ba_shim.h
 new file mode 100644
-index 00000000..cd21fb4f
+index 00000000..d52cb612
 --- /dev/null
 +++ b/source/creator/ba_shim.h
-@@ -0,0 +1,316 @@
+@@ -0,0 +1,324 @@
 +/* SPDX-FileCopyrightText: 2026 blender-agent contributors
 + * SPDX-License-Identifier: GPL-3.0-or-later
 + *
@@ -4368,6 +4368,14 @@ index 00000000..cd21fb4f
 +/* foreach_get / foreach_set: raw_type is RNA's RawPropertyType, count elements of buf. */
 +BA_API int32_t ba_rna_foreach(
 +    uint64_t handle, const char *attr, int32_t set, void *buf, int32_t raw_type, uint32_t count);
++/* A struct's own array property (Image.pixels, ...): its length now (a dynamic array's live size),
++ * and bpy's property.foreach_get/set over count elements of RNA raw type raw_type in buf. */
++BA_API int32_t ba_rna_prop_len(uint64_t handle, uint32_t prop, uint32_t *out_len);
++BA_API int32_t ba_rna_prop_foreach(
++    uint64_t handle, uint32_t prop, int32_t set, void *buf, int32_t raw_type, uint32_t count);
++/* bpy.data.orphans_purge(...): unused data-blocks removed, as BKE_id_multi_tagged_delete counts. */
++BA_API int32_t ba_rna_orphans_purge(
++    int32_t do_local_ids, int32_t do_linked_ids, int32_t do_recursive, uint32_t *out_removed);
 +/* bpy's struct[key]: an ID property by name. get gives NONE when there is none (groups and lists are
 + * refused); set with NONE removes it; keys gives the names as a JSON array (valid until the next call). */
 +BA_API int32_t ba_rna_idprop_get(uint64_t handle, const char *key, BaRnaValue *out);
@@ -10231,10 +10239,10 @@ index 00000000..87d73816
 +}  // extern "C"
 diff --git a/source/creator/ba_shim_rna.cc b/source/creator/ba_shim_rna.cc
 new file mode 100644
-index 00000000..bb1f7739
+index 00000000..f376a217
 --- /dev/null
 +++ b/source/creator/ba_shim_rna.cc
-@@ -0,0 +1,3946 @@
+@@ -0,0 +1,4143 @@
 +/* SPDX-FileCopyrightText: 2026 blender-agent contributors
 + * SPDX-License-Identifier: GPL-3.0-or-later
 + *
@@ -10282,6 +10290,7 @@ index 00000000..bb1f7739
 +#include "BKE_fcurve.hh"
 +#include "BKE_idtype.hh"
 +#include "BKE_lib_id.hh"
++#include "BKE_lib_query.hh"
 +#include "BKE_nla.hh"
 +#include "BKE_object_types.hh"
 +#include "BKE_report.hh"
@@ -12705,6 +12714,202 @@ index 00000000..bb1f7739
 +    }
 +    g_mutated = true;
 +  }
++  return BA_OK;
++}
++
++/** bpy's array property foreach_get/foreach_set (bpy_rna_array.cc), for a struct's own array
++ * property rather than a collection of structs: Image.pixels, a shape key's co, ... A dynamic
++ * array's length is read live, so a large buffer is neither sized nor copied by the access. */
++BA_API int32_t ba_rna_prop_len(uint64_t handle, uint32_t prop, uint32_t *out_len)
++{
++  *out_len = 0;
++  Handle *h = resolve(handle);
++  if (!h) {
++    return BA_ERR_INVALID_STATE;
++  }
++  PropertyRNA *p = prop_of(*h, prop);
++  if (!p) {
++    return BA_ERR_INVALID_ARG;
++  }
++  if (!RNA_property_array_check(p)) {
++    return BA_OK;
++  }
++  PointerRNA target = target_ptr(*h);
++  *out_len = uint32_t(std::max(0, RNA_property_array_length(&target, p)));
++  return BA_OK;
++}
++
++BA_API int32_t ba_rna_prop_foreach(
++    uint64_t handle, uint32_t prop, int32_t set, void *buf, int32_t raw_type, uint32_t count)
++{
++  Handle *h = resolve(handle);
++  if (!h) {
++    return BA_ERR_INVALID_STATE;
++  }
++  PropertyRNA *p = prop_of(*h, prop);
++  if (!p) {
++    return BA_ERR_INVALID_ARG;
++  }
++  PointerRNA target = target_ptr(*h);
++  const PropertyType t = RNA_property_type(p);
++  const std::string label = prop_label(p, *h);
++  const char *const fn = set ? "foreach_set" : "foreach_get";
++  if (!RNA_property_array_check(p) || !ELEM(t, PROP_FLOAT, PROP_INT, PROP_BOOLEAN)) {
++    fail_code("RNA_TYPE",
++              label + ": " + fn + "() needs a float, int or boolean array property");
++    return BA_ERR_INVALID_ARG;
++  }
++  const bool raw_ok = t == PROP_FLOAT ? ELEM(raw_type, PROP_RAW_FLOAT, PROP_RAW_DOUBLE) :
++                      t == PROP_INT   ? raw_type == PROP_RAW_INT :
++                                        ELEM(raw_type, PROP_RAW_BOOLEAN, PROP_RAW_INT8, PROP_RAW_UINT8);
++  if (!raw_ok) {
++    fail_code("RNA_TYPE",
++              label + ": " + fn + "() got a typed array of another element type than the property's");
++    return BA_ERR_INVALID_ARG;
++  }
++  const int len = RNA_property_array_length(&target, p);
++  if (count != uint32_t(len)) {
++    fail_code("RNA_TYPE",
++              label + ": " + fn + "() expected sequence size " + std::to_string(len) + ", got " +
++                  std::to_string(count));
++    return BA_ERR_INVALID_ARG;
++  }
++  if (set && (h->readonly || denied_write(target.type) || !RNA_property_editable(&target, p))) {
++    fail_code("RNA_READ_ONLY", label + " is read-only");
++    return BA_ERR_INVALID_ARG;
++  }
++  if (count > 0 && set && t == PROP_FLOAT) {
++    /* A buffer of NaN/Infinity would poison the data and only show up later: refuse it. */
++    for (uint32_t i = 0; i < count; i++) {
++      const double value = raw_type == PROP_RAW_DOUBLE ?
++                               static_cast<const double *>(buf)[i] :
++                               double(static_cast<const float *>(buf)[i]);
++      if (!std::isfinite(value)) {
++        fail_code("RNA_VALUE",
++                  label + "[" + std::to_string(i) + "]: value " + fmt_num(value) +
++                      " is not finite");
++        return BA_ERR_INVALID_ARG;
++      }
++    }
++  }
++  if (count > 0) {
++    if (t == PROP_FLOAT) {
++      if (raw_type == PROP_RAW_FLOAT) {
++        if (set) {
++          RNA_property_float_set_array(&target, p, static_cast<const float *>(buf));
++        }
++        else {
++          RNA_property_float_get_array(&target, p, static_cast<float *>(buf));
++        }
++      }
++      else if (set) {
++        std::vector<float> values(static_cast<size_t>(count));
++        const double *src = static_cast<const double *>(buf);
++        for (uint32_t i = 0; i < count; i++) {
++          values[i] = float(src[i]);
++        }
++        RNA_property_float_set_array(&target, p, values.data());
++      }
++      else {
++        std::vector<float> values(static_cast<size_t>(count));
++        RNA_property_float_get_array(&target, p, values.data());
++        double *dst = static_cast<double *>(buf);
++        for (uint32_t i = 0; i < count; i++) {
++          dst[i] = double(values[i]);
++        }
++      }
++    }
++    else if (t == PROP_INT) {
++      if (set) {
++        RNA_property_int_set_array(&target, p, static_cast<const int *>(buf));
++      }
++      else {
++        RNA_property_int_get_array(&target, p, static_cast<int *>(buf));
++      }
++    }
++    else if (set) {
++      std::unique_ptr<bool[]> values(new bool[size_t(count)]);
++      if (raw_type == PROP_RAW_BOOLEAN) {
++        const bool *src = static_cast<const bool *>(buf);
++        for (uint32_t i = 0; i < count; i++) {
++          values[i] = src[i];
++        }
++      }
++      else if (raw_type == PROP_RAW_INT8) {
++        const int8_t *src = static_cast<const int8_t *>(buf);
++        for (uint32_t i = 0; i < count; i++) {
++          values[i] = src[i] != 0;
++        }
++      }
++      else {
++        const uint8_t *src = static_cast<const uint8_t *>(buf);
++        for (uint32_t i = 0; i < count; i++) {
++          values[i] = src[i] != 0;
++        }
++      }
++      RNA_property_boolean_set_array(&target, p, values.get());
++    }
++    else {
++      std::unique_ptr<bool[]> values(new bool[size_t(count)]);
++      RNA_property_boolean_get_array(&target, p, values.get());
++      if (raw_type == PROP_RAW_BOOLEAN) {
++        bool *dst = static_cast<bool *>(buf);
++        for (uint32_t i = 0; i < count; i++) {
++          dst[i] = values[i];
++        }
++      }
++      else if (raw_type == PROP_RAW_INT8) {
++        int8_t *dst = static_cast<int8_t *>(buf);
++        for (uint32_t i = 0; i < count; i++) {
++          dst[i] = values[i] ? 1 : 0;
++        }
++      }
++      else {
++        uint8_t *dst = static_cast<uint8_t *>(buf);
++        for (uint32_t i = 0; i < count; i++) {
++          dst[i] = values[i] ? 1 : 0;
++        }
++      }
++    }
++  }
++  if (set) {
++    RNA_property_update(ba_creator_context(), &target, p);
++    if (target.owner_id) {
++      DEG_id_tag_update(target.owner_id, ID_RECALC_PARAMETERS | ID_RECALC_SYNC_TO_EVAL);
++    }
++    g_epoch++;
++    g_mutated = true;
++  }
++  return BA_OK;
++}
++
++/** bpy.data.orphans_purge (bpy_rna_id_collection.cc): tag the unused IDs and delete them. Returns
++ * how many were removed, 0 when there was nothing to remove. */
++BA_API int32_t ba_rna_orphans_purge(
++    int32_t do_local_ids, int32_t do_linked_ids, int32_t do_recursive, uint32_t *out_removed)
++{
++  bContext *C = require_ctx();
++  if (!C) {
++    return BA_ERR_NOT_INIT;
++  }
++  Main *bmain = CTX_data_main(C);
++  *out_removed = 0;
++  if (!bmain) {
++    fail_code("RNA_CALL", "orphans_purge: there is no data to purge");
++    return BA_ERR_INVALID_STATE;
++  }
++  LibQueryUnusedIDsData unused;
++  unused.do_local_ids = do_local_ids != 0;
++  unused.do_linked_ids = do_linked_ids != 0;
++  unused.do_recursive = do_recursive != 0;
++  BKE_lib_query_unused_ids_tag(bmain, ID_TAG_DOIT, unused);
++  if (unused.num_total[INDEX_ID_NULL] == 0) {
++    return BA_OK;
++  }
++  *out_removed = uint32_t(BKE_id_multi_tagged_delete(bmain));
++  g_id_epoch++;
++  g_epoch++;
++  g_mutated = true;
 +  return BA_OK;
 +}
 +

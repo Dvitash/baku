@@ -1306,6 +1306,9 @@ pub mod rna {
         coll_items: unsafe extern "C" fn(u64, *mut *const f64, *mut i32) -> c_int,
         call: unsafe extern "C" fn(u64, u32, *const Value, u32, *mut Value) -> c_int,
         foreach: unsafe extern "C" fn(u64, *const c_char, i32, *mut c_void, i32, u32) -> c_int,
+        prop_len: unsafe extern "C" fn(u64, u32, *mut u32) -> c_int,
+        prop_foreach: unsafe extern "C" fn(u64, u32, i32, *mut c_void, i32, u32) -> c_int,
+        orphans_purge: unsafe extern "C" fn(i32, i32, i32, *mut u32) -> c_int,
         keyframe_insert: unsafe extern "C" fn(u64, *const c_char, i32, f64, i32) -> c_int,
         tuple_data: unsafe extern "C" fn(*mut u32) -> *const Value,
         id_data: unsafe extern "C" fn(u64, *mut Value) -> c_int,
@@ -1347,6 +1350,9 @@ pub mod rna {
                 coll_items: sym(c"ba_rna_coll_items")?,
                 call: sym(c"ba_rna_call")?,
                 foreach: sym(c"ba_rna_foreach")?,
+                prop_len: sym(c"ba_rna_prop_len")?,
+                prop_foreach: sym(c"ba_rna_prop_foreach")?,
+                orphans_purge: sym(c"ba_rna_orphans_purge")?,
                 keyframe_insert: sym(c"ba_rna_keyframe_insert")?,
                 tuple_data: sym(c"ba_rna_tuple_data")?,
                 id_data: sym(c"ba_rna_id_data")?,
@@ -1580,6 +1586,54 @@ pub mod rna {
                 count,
             )
         })
+    }
+
+    /// The live length of a struct's own array property (Image.pixels, a shape key's co); 0 when
+    /// the property is not an array.
+    pub fn prop_len(h: f64, prop: u32) -> Result<u32> {
+        let mut out = 0;
+        check(unsafe { (lib()?.prop_len)(handle(h), prop, &mut out) })?;
+        Ok(out)
+    }
+
+    /// foreach_get (set false) or foreach_set of a struct's own array property over count
+    /// elements of RNA raw type raw_type in buf.
+    pub fn prop_foreach(
+        h: f64,
+        prop: u32,
+        set: bool,
+        buf: &mut [u8],
+        raw_type: i32,
+        count: u32,
+    ) -> Result<()> {
+        check(unsafe {
+            (lib()?.prop_foreach)(
+                handle(h),
+                prop,
+                set as i32,
+                buf.as_mut_ptr().cast(),
+                raw_type,
+                count,
+            )
+        })
+    }
+
+    /// bpy.data.orphans_purge(...): the number of unused data-blocks removed.
+    pub fn orphans_purge(
+        do_local_ids: bool,
+        do_linked_ids: bool,
+        do_recursive: bool,
+    ) -> Result<u32> {
+        let mut out = 0;
+        check(unsafe {
+            (lib()?.orphans_purge)(
+                i32::from(do_local_ids),
+                i32::from(do_linked_ids),
+                i32::from(do_recursive),
+                &mut out,
+            )
+        })?;
+        Ok(out)
     }
 
     /// bpy's keyframe_insert: index -1 keys every element; frame None is the current frame.

@@ -181,6 +181,33 @@ const __VB = {
 };
 [["x", 0], ["y", 1], ["z", 2], ["w", 3], ["r", 0], ["g", 1], ["b", 2], ["a", 3]].forEach(([k, n]) => { Object.defineProperty(__VB, k, { get() { return __rna.geti(this.__o, this.__i, n); }, set(v) { __rna.seti(this.__o, this.__i, n, v); } }); });
 function __vec(o, i, len, key) { let p = __VP.get(key); if (p === undefined) { p = Object.create(__VB); for (let n = 0; n < len; n++) { Object.defineProperty(p, n, { get() { return __rna.geti(this.__o, this.__i, n); }, set(v) { __rna.seti(this.__o, this.__i, n, v); } }); } Object.defineProperty(p, "length", { value: len }); __VP.set(key, p); } const v = Object.create(p); v.__o = o; v.__i = i; return Object.preventExtensions(v); }
+const __DB = {
+  toArray() { return __rna.get(this.__o, this.__i); },
+  [Symbol.iterator]() { return this.toArray()[Symbol.iterator](); },
+  toJSON() { return this.toArray(); },
+  toString() { return "[" + this.toArray().join(", ") + "]"; },
+  foreach_get(arr) { __rna.pf(this.__o, this.__i, arr, false, __kind(arr)); },
+  foreach_set(arr) { __rna.pf(this.__o, this.__i, arr, true, __kind(arr)); },
+  map(f) { return this.toArray().map(f); },
+  forEach(f) { this.toArray().forEach(f); },
+  filter(f) { return this.toArray().filter(f); },
+  find(f) { return this.toArray().find(f); },
+  slice(a, b) { return this.toArray().slice(a, b); },
+  join(s) { return this.toArray().join(s); },
+  indexOf(v) { return this.toArray().indexOf(v); },
+  includes(v) { return this.toArray().includes(v); },
+  reduce(f, init) { return init === undefined ? this.toArray().reduce(f) : this.toArray().reduce(f, init); },
+  some(f) { return this.toArray().some(f); },
+  every(f) { return this.toArray().every(f); },
+  keys() { return this.toArray().keys(); },
+  values() { return this.toArray().values(); },
+  entries() { return this.toArray().entries(); },
+};
+Object.defineProperty(__DB, "length", { get() { return __rna.plen(this.__o, this.__i); } });
+function __dyn_index(k) { const n = +k; return String(n) === k && n >= 0 ? n : -1; }
+function __dyn_get(k) { const n = __dyn_index(k); return n < 0 || n >= __rna.plen(this.__o, this.__i) ? undefined : __rna.geti(this.__o, this.__i, n); }
+function __dyn_set(k, v) { const n = __dyn_index(k); if (n >= 0) { __rna.seti(this.__o, this.__i, n, v); } }
+function __dvec(o, i) { const v = __rna.hi(__DB, __dyn_get, __dyn_set); Object.defineProperty(v, "__o", { value: o }); Object.defineProperty(v, "__i", { value: i }); return v; }
 const __CB = {
   get length() { return __rna.len(this.__h); },
   get(k, d) { const e = typeof k === "number" ? __rna.at(this.__h, k) : __rna.key(this.__h, String(k)); return e < 0 ? (d === undefined ? null : d) : __wrap(e); },
@@ -218,6 +245,7 @@ function __proto(t) {
     const kind = d[1]; const len = d[2]; let get;
     if (kind === "p" || kind === "c") { get = function () { return __wrap(__rna.get(this.__h, i)); }; }
     else if (len > 0) { const key = t * 65536 + i; get = function () { return __vec(this.__h, i, len, key); }; }
+    else if (len < 0) { get = function () { return __dvec(this.__h, i); }; }
     else { get = function () { return __rna.get(this.__h, i); }; }
     Object.defineProperty(p, d[0], { get, set(v) { __rna.set(this.__h, i, __un(v)); } });
   });
@@ -271,6 +299,8 @@ const __D = __wrap(__rna.root(0));
 const __C = __wrap(__rna.root(1));
 __rna.global("D", __D);
 __rna.global("C", __C);
+function __orphans_purge(opts) { const o = opts || {}; return __rna.purge(o.do_local_ids === undefined ? true : !!o.do_local_ids, o.do_linked_ids === undefined ? true : !!o.do_linked_ids, o.do_recursive === undefined ? false : !!o.do_recursive); }
+Object.defineProperty(__D, "orphans_purge", { configurable: true, get() { return __orphans_purge; }, set() { throw new TypeError("cannot overwrite member 'orphans_purge'"); } });
 __rna.global("globalThis", __rna.hi(Object.prototype, __rna.gget, __rna.gset));
 const __OM = new Map();
 function __nm(v) { return v !== null && typeof v === "object" && v.__h !== undefined ? v.name : Array.isArray(v) ? v.map(__nm) : v; }
@@ -2307,7 +2337,7 @@ return { step };
     type Direct = for<'a> fn(&mut HostCtx<'a>, Args<'a>) -> Result<Val<'a>, Val<'a>>;
 
     fn rna_functions() -> HostValue {
-        let functions: [(&str, Direct); 32] = [
+        let functions: [(&str, Direct); 35] = [
             ("pg", rna_idprop_get),
             ("ps", rna_idprop_set),
             ("pk", rna_idprop_keys),
@@ -2329,6 +2359,9 @@ return { step };
             ("items", rna_items),
             ("call", rna_call),
             ("foreach", rna_foreach),
+            ("plen", rna_prop_len),
+            ("pf", rna_prop_foreach),
+            ("purge", rna_orphans_purge),
             ("kf", rna_keyframe_insert),
             ("idd", rna_id_data),
             ("links", rna_socket_links),
@@ -2360,7 +2393,8 @@ return { step };
                                 "lib" => {
                                     Some(cx.text(args.get(0)).as_deref() == Some("asset.load"))
                                 }
-                                "foreach" => Some(args.get(3).as_bool().unwrap_or(false)),
+                                "foreach" | "pf" => Some(args.get(3).as_bool().unwrap_or(false)),
+                                "purge" => Some(true),
                                 _ => Some(false),
                             };
                             if let Some(write) = write
@@ -2814,6 +2848,42 @@ return { step };
         };
         shim(cx, result)?;
         Ok(Val::undefined())
+    }
+
+    /// The live length of a struct's own array property (Image.pixels, ...).
+    fn rna_prop_len<'a>(cx: &mut HostCtx<'a>, args: Args<'a>) -> Result<Val<'a>, Val<'a>> {
+        let (h, prop) = (number(cx, &args, 0)?, number(cx, &args, 1)? as u32);
+        Ok(Val::num(f64::from(shim(cx, rna::prop_len(h, prop))?)))
+    }
+
+    /// foreach_get / foreach_set of a struct's own array property (bpy's array.foreach_*).
+    fn rna_prop_foreach<'a>(cx: &mut HostCtx<'a>, args: Args<'a>) -> Result<Val<'a>, Val<'a>> {
+        let (h, prop) = (number(cx, &args, 0)?, number(cx, &args, 1)? as u32);
+        let set = args.get(3).as_bool().unwrap_or(false);
+        let raw_type = number(cx, &args, 4)? as i32;
+        let Some(size) = raw_size(raw_type) else {
+            return Err(rna_error(cx, "foreach: unsupported typed array"));
+        };
+        let result = match cx.bytes_mut(args.get(2)) {
+            Some(bytes) => {
+                let count = (bytes.len() / size) as u32;
+                rna::prop_foreach(h, prop, set, bytes, raw_type, count)
+            }
+            None => return Err(rna_error(cx, "foreach: expected a typed array")),
+        };
+        shim(cx, result)?;
+        Ok(Val::undefined())
+    }
+
+    /// bpy.data.orphans_purge: the number of unused data-blocks removed.
+    fn rna_orphans_purge<'a>(cx: &mut HostCtx<'a>, args: Args<'a>) -> Result<Val<'a>, Val<'a>> {
+        let local = args.get(0).as_bool().unwrap_or(true);
+        let linked = args.get(1).as_bool().unwrap_or(true);
+        let recursive = args.get(2).as_bool().unwrap_or(false);
+        Ok(Val::num(f64::from(shim(
+            cx,
+            rna::orphans_purge(local, linked, recursive),
+        )?)))
     }
 
     fn rna_keyframe_insert<'a>(cx: &mut HostCtx<'a>, args: Args<'a>) -> Result<Val<'a>, Val<'a>> {
