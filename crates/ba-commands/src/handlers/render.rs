@@ -2371,6 +2371,8 @@ pub fn handle_frame(ctx: &mut CommandContext<'_>, params: &Value) -> Result<Valu
             &ctx.state.shm_dir,
             alpha,
         )?;
+        // Rendered: the PNG encode, the statistics and the thumbnail need no GPU.
+        super::gpu::release_slot();
         let png = encode_png(&image, alpha);
         write_bytes(&out, &png)?;
         let stats = image_stats_json(&out)?;
@@ -2430,6 +2432,8 @@ pub fn handle_frame(ctx: &mut CommandContext<'_>, params: &Value) -> Result<Valu
         } else {
             Value::Null
         };
+        // Rendered (the thumbnail of a non-PNG still renders too): the rest needs no GPU.
+        super::gpu::release_slot();
         (res.width, res.height, res.render_ms, bytes, stats, thumb)
     };
     let engine_name = engine
@@ -2699,6 +2703,8 @@ pub fn handle_contact_sheet(
     })();
     drop(guard);
     render_result?;
+    // Every tile is rendered: decoding, tiling, labelling and writing need no GPU.
+    super::gpu::release_slot();
 
     let shot_images = match (&shot_plan, &mut shot_render) {
         (Some(plan), Some(sr)) => {
@@ -4366,6 +4372,8 @@ pub fn handle_sequence(
             &mut total_frames,
         )?;
     }
+    // Every frame is rendered: the image statistics and the MP4 encode need no GPU.
+    super::gpu::release_slot();
     let engine_name = engine
         .clone()
         .unwrap_or_else(|| rna_str(eng, "scene.render.engine").unwrap_or_default());

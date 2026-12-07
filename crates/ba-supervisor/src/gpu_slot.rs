@@ -28,8 +28,9 @@ use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-/// Default poll interval while every slot is taken.
-pub const SLOT_POLL: Duration = Duration::from_millis(100);
+/// Default poll interval while every slot is taken: short, because it is what a queued render
+/// adds on top of the render it waits for (one flock attempt per slot is a syscall).
+pub const SLOT_POLL: Duration = Duration::from_millis(20);
 
 /// Default interval between VRAM readings while free VRAM is below the minimum (each
 /// reading may start a probe process such as `nvidia-smi`).

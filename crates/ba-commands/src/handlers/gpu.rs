@@ -3,7 +3,11 @@
 //!
 //! `HandlerRegistry::dispatch` and the daemon's control path wrap every command in
 //! [`run_command`]. Render entry points (the raw render calls in render.rs, the GPU shader
-//! prewarm, ops.call render/bake operators) call [`acquire`]. It does nothing outside a
+//! prewarm, ops.call render/bake operators) call [`acquire`]. One slot covers all of one
+//! command's renders - the frames of a sequence or a contact sheet share it instead of
+//! queueing one by one - and the render commands give it back with [`release_slot`] as soon as
+//! their last frame is rendered, so the encode, the image statistics and the files are written
+//! without it. It does nothing outside a
 //! command, in a GPU-free daemon (unless config.gpu_slots_for_cpu_renders), with
 //! config.gpu_slots = 0, when the command already holds its slot, or after [`skip_slot`] (a
 //! render.* call with `device`: CPU renders on the CPU and needs no admission).
@@ -201,6 +205,8 @@ struct Scope {
     held: Option<Admission>,
     waited: Duration,
     report: Option<Map<String, Value>>,
+    /// An external scheduler admitted this call: it needs no slot at all.
+    external_admitted: bool,
 }
 
 thread_local! {
@@ -241,6 +247,7 @@ pub fn run_command(
             held: None,
             waited: Duration::ZERO,
             report: None,
+            external_admitted: false,
         })
     });
     let guard = ScopeGuard;
@@ -262,16 +269,27 @@ pub fn run_command(
     }
 }
 
-/// Render the rest of the current command without the GPU: it takes no slot, never queues
-/// for admission, and its result carries no gpu_slot (render.* `device`: CPU). Does nothing
-/// once the command has taken its slot.
+/// This command's renders do not use the GPU, so they take no slot and never queue for
+/// admission, and the result carries no gpu_slot. The one place for that rule: call it from
+/// wherever it is decided that the rendering runs on the CPU (render.* `device`: CPU, a Cycles
+/// render with no usable compute device). A slot already in hand is kept until the command
+/// ends.
 pub fn skip_slot() {
     SCOPE.with(|s| {
-        if let Some(scope) = s.borrow_mut().as_mut()
-            && scope.held.is_none()
-            && scope.report.is_none()
-        {
+        if let Some(scope) = s.borrow_mut().as_mut() {
             scope.settings = None;
+        }
+    });
+}
+
+/// Give the command's GPU slot back now: its rendering is done, so the result's encode, stats
+/// and files are written without holding the GPU. The result still reports the slot it had and
+/// how long it queued. Call it after the command's last render; another render after it queues
+/// for admission again.
+pub fn release_slot() {
+    SCOPE.with(|s| {
+        if let Some(scope) = s.borrow_mut().as_mut() {
+            drop(scope.held.take());
         }
     });
 }
@@ -279,7 +297,10 @@ pub fn skip_slot() {
 /// Take a GPU slot for the rest of the current command, queueing until one is free.
 pub fn acquire() -> Result<(), CommandError> {
     let pending = SCOPE.with(|s| match s.borrow().as_ref() {
-        Some(scope) if scope.held.is_none() && scope.report.is_none() => scope.settings.clone(),
+        // A slot in hand covers the command's renders until [`release_slot`]; an external
+        // admission covers the whole call. A render after a release queues again rather than
+        // rendering unadmitted.
+        Some(scope) if scope.held.is_none() && !scope.external_admitted => scope.settings.clone(),
         _ => None,
     });
     let Some(settings) = pending else {
@@ -300,6 +321,7 @@ pub fn acquire() -> Result<(), CommandError> {
         SCOPE.with(|s| {
             if let (Some(scope), Value::Object(report)) = (s.borrow_mut().as_mut(), report) {
                 scope.report = Some(report);
+                scope.external_admitted = true;
             }
         });
         return Ok(());
@@ -735,6 +757,58 @@ mod tests {
         assert!(
             gpu_slot::try_acquire(&prefix, 1).unwrap().is_some(),
             "released when the command ended"
+        );
+    }
+
+    /// The slot is given back after the command's last render, so the result's encode, stats
+    /// and files are written without it; a render after that queues for admission again.
+    #[test]
+    fn release_slot_hands_it_back_before_the_command_ends() {
+        let (s, _dir) = test_settings("release", 1, 1000);
+        let prefix = s.prefix.clone();
+        let result = run_command(Some(s), || {
+            acquire()?;
+            assert!(gpu_slot::try_acquire(&prefix, 1).unwrap().is_none());
+            super::release_slot();
+            assert!(
+                gpu_slot::try_acquire(&prefix, 1).unwrap().is_some(),
+                "free while the result is written"
+            );
+            // A later render in the same command takes a slot again.
+            acquire()?;
+            assert!(gpu_slot::try_acquire(&prefix, 1).unwrap().is_none());
+            Ok(json!({}))
+        })
+        .unwrap();
+        assert_eq!(result["gpu_slot"]["slot"], 1, "{result}");
+        assert!(gpu_slot::try_acquire(&prefix, 1).unwrap().is_some());
+    }
+
+    /// Nothing leaks a slot: a failing command, and one whose handler panics, both give it back.
+    #[test]
+    fn a_failed_or_panicking_command_leaves_no_slot_held() {
+        let (s, _dir) = test_settings("failure", 1, 1000);
+        let prefix = s.prefix.clone();
+        let error = run_command(Some(s.clone()), || {
+            acquire()?;
+            Err(CommandError::new(ErrorCode::BlenderError, "render failed"))
+        })
+        .unwrap_err();
+        assert_eq!(error.code, ErrorCode::BlenderError);
+        assert!(
+            gpu_slot::try_acquire(&prefix, 1).unwrap().is_some(),
+            "a failed render holds nothing"
+        );
+        let panicked = std::panic::catch_unwind(|| {
+            run_command(Some(s), || {
+                acquire()?;
+                panic!("render blew up");
+            })
+        });
+        assert!(panicked.is_err());
+        assert!(
+            gpu_slot::try_acquire(&prefix, 1).unwrap().is_some(),
+            "a panicking render holds nothing"
         );
     }
 

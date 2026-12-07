@@ -279,14 +279,12 @@ fn two_daemons_share_one_gpu_slot() {
         std::thread::sleep(Duration::from_millis(20));
     }
     let queued = call(&b, "render.frame", json!({"path": out("b2.png")}));
-    let a_view = job_state(&a, &a_id);
-    assert_eq!(
-        a_view["state"], "succeeded",
-        "b rendered while a held the only slot: {a_view}"
-    );
+    // b could not render until a's frames were done. It may get in while a writes its result:
+    // the slot comes back when a's last frame is rendered, not when its command returns.
     assert_eq!(queued["gpu_slot"]["waited_for"], "slot", "{queued}");
-    assert!(queued["gpu_wait_ms"].as_f64().unwrap() > 50.0, "{queued}");
-    let a_result = call(&a, "job.wait", json!({"job_id": a_id, "timeout_ms": 5000}));
+    assert!(queued["gpu_wait_ms"].as_f64().unwrap() > 0.0, "{queued}");
+    let a_result = call(&a, "job.wait", json!({"job_id": a_id, "timeout_ms": 30000}));
+    assert_eq!(a_result["state"], "succeeded", "{a_result}");
     assert_eq!(a_result["result"]["gpu_slot"]["slot"], 1, "{a_result}");
     assert!(gpu_slot::try_acquire(&prefix, 1).unwrap().is_some());
 }
@@ -437,13 +435,13 @@ sc.render.resolution_x, sc.render.resolution_y = 320, 180"}),
         std::thread::sleep(Duration::from_millis(10));
     }
     let queued = preview("queued.png");
-    let a_view = job_state(&a, &a_id);
-    assert_eq!(a_view["state"], "succeeded", "{a_view}");
+    // As above: b waited for a's frames, and may have got in while a wrote its result.
     assert_eq!(queued["gpu_slot"]["waited_for"], "slot", "{queued}");
+    let a_result = call(&a, "job.wait", json!({"job_id": a_id}));
+    assert_eq!(a_result["state"], "succeeded", "{a_result}");
     eprintln!(
         "GPU_ADMISSION_BENCH queued preview gpu_wait_ms {} behind a {} ms sequence",
-        queued["gpu_wait_ms"],
-        call(&a, "job.wait", json!({"job_id": a_id}))["result"]["elapsed_ms"]
+        queued["gpu_wait_ms"], a_result["result"]["elapsed_ms"]
     );
 }
 
@@ -610,6 +608,164 @@ fn external_admission_is_per_call() {
     );
     assert_eq!(value["error"]["code"], "TIMEOUT", "{value}");
     let _ = ba_cmd(false, &["daemon", "stop"]);
+}
+
+/// No path leaves a slot behind, and a session that renders without the GPU never takes one:
+/// a render cancelled while it holds the slot frees it, and a GPU-free session (the default,
+/// without gpu_slots_for_cpu_renders) renders with no admission at all.
+#[test]
+fn a_cancelled_render_frees_its_slot_and_gpu_free_takes_none() {
+    let root = std::env::temp_dir().join(format!("ba-gpu-admission-free-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&root);
+    std::fs::create_dir_all(&root).unwrap();
+    let tmp = Tmp(root);
+    let prefix = tmp.0.join("slots").join("gpu-slot");
+    let out = |name: &str| tmp.0.join(name).to_string_lossy().into_owned();
+    let manager = manager(
+        &tmp.0,
+        json!({
+            "gpu_slots": 1,
+            "gpu_slots_for_cpu_renders": true,
+            "gpu_slot_prefix": prefix,
+        }),
+    );
+    let _cleanup = Cleanup(manager.clone());
+    let a = manager
+        .ensure_running(&format!("{PREFIX}-cancel"))
+        .expect("daemon");
+    // Adaptive sampling off, so the frame renders long enough to be cancelled mid-render.
+    call(
+        &a,
+        "python.exec",
+        json!({"code": format!("{}\nsc.cycles.use_adaptive_sampling = False", scene(8192))}),
+    );
+    let job = call(
+        &a,
+        "render.sequence",
+        json!({"out_dir": out("seq"), "frame_start": 1, "frame_end": 4, "background": true}),
+    );
+    let id = job["job_id"].as_str().unwrap().to_string();
+    let deadline = Instant::now() + Duration::from_secs(60);
+    loop {
+        let view = job_state(&a, &id);
+        if view["state"] == "running" && gpu_slot::try_acquire(&prefix, 1).unwrap().is_none() {
+            break;
+        }
+        assert!(
+            !ba_commands_terminal(&view),
+            "the render finished before it could be cancelled: {view}"
+        );
+        assert!(
+            Instant::now() < deadline,
+            "the render never started: {view}"
+        );
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    call(&a, "job.cancel", json!({"job_id": id}));
+    let done = call(&a, "job.wait", json!({"job_id": id, "timeout_ms": 60000}));
+    assert_eq!(done["state"], "cancelled", "{done}");
+    assert!(
+        gpu_slot::try_acquire(&prefix, 1).unwrap().is_some(),
+        "a cancelled render leaves no slot held"
+    );
+
+    // A GPU-free session renders Cycles on the CPU and takes no slot: its result has no
+    // admission fields, and it renders while another process holds every slot.
+    let free_root = tmp.0.join("free");
+    std::fs::create_dir_all(&free_root).unwrap();
+    let free = manager_full(
+        &free_root,
+        json!({"gpu_slots": 1, "gpu_slot_prefix": prefix}),
+        false,
+        120,
+    );
+    let _free_cleanup = Cleanup(free.clone());
+    let b = free
+        .ensure_running(&format!("{PREFIX}-gpu-free"))
+        .expect("GPU-free daemon");
+    call(&b, "python.exec", json!({"code": scene(1)}));
+    let held = gpu_slot::try_acquire(&prefix, 1)
+        .unwrap()
+        .expect("slot free");
+    let frame = call(&b, "render.frame", json!({"path": out("free.png")}));
+    assert!(frame.get("gpu_slot").is_none(), "no slot taken: {frame}");
+    assert!(frame.get("gpu_wait_ms").is_none(), "no wait: {frame}");
+    assert!(Path::new(&out("free.png")).is_file());
+    drop(held);
+}
+
+/// Two slots, three sessions rendering: each render waits for a slot of a running render, not
+/// for the sessions' lifetime, and all three finish. The waits are printed, not asserted.
+#[test]
+fn renders_queue_one_render_deep_not_one_session_deep() {
+    let root = std::env::temp_dir().join(format!("ba-gpu-admission-three-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&root);
+    std::fs::create_dir_all(&root).unwrap();
+    let tmp = Tmp(root);
+    let prefix = tmp.0.join("slots").join("gpu-slot");
+    let manager = manager(
+        &tmp.0,
+        json!({
+            "gpu_slots": 2,
+            "gpu_slots_for_cpu_renders": true,
+            "gpu_slot_prefix": prefix,
+        }),
+    );
+    let _cleanup = Cleanup(manager.clone());
+    let sessions: Vec<SessionClient> = (0..3)
+        .map(|index| {
+            let client = manager
+                .ensure_running(&format!("{PREFIX}-three-{index}"))
+                .expect("daemon");
+            call(
+                &client,
+                "python.exec",
+                json!({"code": format!("{}\nsc.cycles.use_adaptive_sampling = False", scene(256))}),
+            );
+            // Warm: the first render of a session loads kernels, which is not what is measured.
+            call(
+                &client,
+                "render.frame",
+                json!({"path": tmp.0.join(format!("warm{index}.png"))}),
+            );
+            client
+        })
+        .collect();
+
+    let results: Vec<Value> = std::thread::scope(|scope| {
+        let handles: Vec<_> = sessions
+            .iter()
+            .enumerate()
+            .map(|(index, client)| {
+                let path = tmp.0.join(format!("three{index}.png"));
+                scope.spawn(move || {
+                    client
+                        .call("render.frame", json!({"path": path}))
+                        .expect("render")
+                })
+            })
+            .collect();
+        handles.into_iter().map(|h| h.join().unwrap()).collect()
+    });
+    for (index, result) in results.iter().enumerate() {
+        eprintln!(
+            "SLOT_QUEUE session {index}: gpu_wait_ms {} waited_for {} render_ms {} elapsed_ms {}",
+            result["gpu_wait_ms"],
+            result["gpu_slot"]["waited_for"],
+            result["render_ms"],
+            result["elapsed_ms"]
+        );
+        assert_eq!(result["gpu_slot"]["mode"], "slot", "{result}");
+    }
+    let waited = results
+        .iter()
+        .filter(|r| r["gpu_slot"]["waited_for"] == "slot")
+        .count();
+    assert!(waited <= 1, "two slots admit two of the three at once");
+    assert!(
+        gpu_slot::try_acquire(&prefix, 2).unwrap().is_some(),
+        "the slots are free once the renders returned"
+    );
 }
 
 /// render.frame's per-call device: CPU renders on the CPU, so it takes no GPU slot and never
