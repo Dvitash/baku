@@ -2,7 +2,7 @@ use crate::schema::{CommandExample, CommandPlane, CommandSpec};
 use serde_json::{Value, json};
 
 /// Object kinds accepted by object.create.
-const OBJECT_TYPES: [&str; 15] = [
+const OBJECT_TYPES: [&str; 16] = [
     "cube",
     "ico_sphere",
     "uv_sphere",
@@ -18,6 +18,7 @@ const OBJECT_TYPES: [&str; 15] = [
     "curve",
     "text",
     "mesh",
+    "armature",
 ];
 
 fn vec3(description: &str) -> Value {
@@ -343,7 +344,11 @@ pub fn specs() -> Vec<CommandSpec> {
                         "minLength": 1,
                         "description": "Target collection name; created under the scene collection if missing. Defaults to the view layer's active collection, which is the scene collection after session.reset (Blender's factory startup scene makes 'Collection' active)."
                     },
-                    "params": primitive_params()
+                    "params": primitive_params(),
+                    "props": {
+                        "type": "object",
+                        "description": "RNA properties of the new object's data (mesh, camera, light, curve, text, armature) by name, e.g. {display_type: 'BBONE'} on an armature; datablock pointers take a name. 'armature' creates an empty armature: add bones with armature.bones."
+                    }
                 },
                 "required": ["type"],
                 "additionalProperties": false
@@ -536,9 +541,13 @@ pub fn specs() -> Vec<CommandSpec> {
                         "type": ["string", "null"],
                         "description": "Parent object name, or null to unparent."
                     },
+                    "parent_bone": {
+                        "type": ["string", "null"],
+                        "description": "With parent (an armature): parent to this bone instead of the object (parent_type BONE); null parents to the object. With keep_transform the world transform is kept against the rest pose, so the object follows the bone from where it stands."
+                    },
                     "keep_transform": {
                         "type": "boolean",
-                        "description": "Preserve the object's world transform when reparenting (default true)."
+                        "description": "Preserve the object's world transform when reparenting (default true): the parent inverse becomes the inverted parent world matrix, as bpy's keep-transform parenting."
                     },
                     "collection": {
                         "type": "string",
@@ -556,7 +565,7 @@ pub fn specs() -> Vec<CommandSpec> {
                 "required": ["name"],
                 "additionalProperties": false
             }),
-            result_schema: summary_result(json!({}), &["name", "type"]),
+            result_schema: summary_result(json!({"parent_bone": {"type": ["string", "null"], "description": "Bone the object is parented to (parent_type BONE), else null."}}), &["name", "type"]),
             examples: vec![
                 CommandExample {
                     params: json!({"name": "Cube", "parent": "Empty"}),

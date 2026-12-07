@@ -84,6 +84,7 @@ const FIXTURE_OBJECTS: &[(&str, &str)] = &[
     ("Hero_Eye", "cube"),
     ("Light", "light"),
     ("OldCube", "cube"),
+    ("Rig", "armature"),
     ("Statue", "cube"),
     ("Suzanne", "cube"),
     ("Terrain", "cube"),

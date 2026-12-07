@@ -50,7 +50,7 @@ pub(crate) mod shim {
     }
 
     /// Quote a datablock name for an RNA path: `data.objects["Name"]`.
-    fn rna_name(name: &str) -> String {
+    pub(crate) fn rna_name(name: &str) -> String {
         let escaped = name.replace('\\', "\\\\").replace('"', "\\\"");
         format!("[\"{escaped}\"]")
     }
@@ -118,8 +118,22 @@ pub(crate) mod shim {
         object_ref(object).coll("modifiers", modifier)
     }
 
-    pub(crate) fn constraint_ref(object: &str, constraint: &str) -> Ref {
-        object_ref(object).coll("constraints", constraint)
+    /// A constraint of the object's stack, or of its pose bone `bone`.
+    pub(crate) fn constraint_ref(object: &str, bone: Option<&str>, constraint: &str) -> Ref {
+        match bone {
+            Some(bone) => object_ref(object)
+                .field("pose")
+                .coll("bones", bone)
+                .coll("constraints", constraint),
+            None => object_ref(object).coll("constraints", constraint),
+        }
+    }
+
+    fn stack_payload(object: &str, bone: Option<&str>) -> Value {
+        match bone {
+            Some(bone) => json!({"object": object, "bone": bone}),
+            None => json!({"object": object}),
+        }
     }
 
     fn rna_error(err: blender_sys::ShimError, path: &str) -> CommandError {
@@ -473,9 +487,10 @@ pub(crate) mod shim {
     pub(crate) fn constraint_names(
         eng: &BlenderEngine,
         object: &str,
+        bone: Option<&str>,
     ) -> Result<Vec<String>, CommandError> {
         let raw = eng
-            .constraint_op_json("list", &json!({"object": object}).to_string())
+            .constraint_op_json("list", &stack_payload(object, bone).to_string())
             .map_err(map_shim_err)?;
         let out: Value = serde_json::from_str(&raw).unwrap_or(json!([]));
         Ok(out
@@ -491,13 +506,17 @@ pub(crate) mod shim {
     pub(crate) fn constraint_add(
         eng: &BlenderEngine,
         object: &str,
+        bone: Option<&str>,
         type_id: &str,
+        name: Option<&str>,
     ) -> Result<Option<String>, CommandError> {
+        let mut payload = stack_payload(object, bone);
+        payload["type"] = json!(type_id);
+        if let Some(name) = name {
+            payload["name"] = json!(name);
+        }
         let raw = eng
-            .constraint_op_json(
-                "add",
-                &json!({"object": object, "type": type_id}).to_string(),
-            )
+            .constraint_op_json("add", &payload.to_string())
             .map_err(map_shim_err)?;
         let out: Value = serde_json::from_str(&raw).unwrap_or(Value::Null);
         Ok(out.get("name").and_then(Value::as_str).map(str::to_string))
@@ -506,12 +525,12 @@ pub(crate) mod shim {
     pub(crate) fn constraint_remove(
         eng: &BlenderEngine,
         object: &str,
+        bone: Option<&str>,
         name: &str,
     ) -> Result<bool, CommandError> {
-        match eng.constraint_op_json(
-            "remove",
-            &json!({"object": object, "name": name}).to_string(),
-        ) {
+        let mut payload = stack_payload(object, bone);
+        payload["name"] = json!(name);
+        match eng.constraint_op_json("remove", &payload.to_string()) {
             Ok(_) => Ok(true),
             Err(e) if e.code == blender_sys::BA_ERR_NOT_FOUND => Ok(false),
             Err(e) => Err(map_shim_err(e)),
@@ -785,7 +804,81 @@ enum Assign {
     IntArray(Vec<i32>),
     BoolArray(Vec<bool>),
     Object(Option<String>),
+    /// Any other datablock pointer: its RNA type, bpy.data collection and name (None clears).
+    Id {
+        fixed_type: String,
+        collection: &'static str,
+        name: Option<String>,
+    },
 }
+
+/// bpy.data collection holding datablocks of an RNA pointer type, for pointers set by name.
+fn id_collection(fixed_type: &str) -> Option<&'static str> {
+    Some(match fixed_type {
+        "Mesh" => "meshes",
+        "Material" => "materials",
+        "Texture"
+        | "ImageTexture"
+        | "CloudsTexture"
+        | "NoiseTexture"
+        | "VoronoiTexture"
+        | "MarbleTexture"
+        | "WoodTexture"
+        | "MusgraveTexture"
+        | "StucciTexture"
+        | "BlendTexture"
+        | "MagicTexture"
+        | "DistortedNoiseTexture" => "textures",
+        "Image" => "images",
+        "World" => "worlds",
+        "Camera" => "cameras",
+        "Light" | "PointLight" | "SunLight" | "SpotLight" | "AreaLight" => "lights",
+        "Collection" => "collections",
+        "NodeTree" | "ShaderNodeTree" | "GeometryNodeTree" | "CompositorNodeTree"
+        | "TextureNodeTree" => "node_groups",
+        "Action" => "actions",
+        "Armature" => "armatures",
+        "Curve" | "TextCurve" | "SurfaceCurve" => "curves",
+        "Scene" => "scenes",
+        "Text" => "texts",
+        "VectorFont" => "fonts",
+        "MovieClip" => "movieclips",
+        "Sound" => "sounds",
+        "ParticleSettings" => "particles",
+        "Key" => "shape_keys",
+        "Lattice" => "lattices",
+        "Speaker" => "speakers",
+        "CacheFile" => "cache_files",
+        "Palette" => "palettes",
+        "Mask" => "masks",
+        "LightProbe" => "lightprobes",
+        "GreasePencil" => "grease_pencils",
+        "PointCloud" => "pointclouds",
+        "Volume" => "volumes",
+        "Curves" => "hair_curves",
+        _ => return None,
+    })
+}
+
+/// Collections searched to name the actual type of a datablock passed to the wrong pointer.
+const ID_COLLECTIONS: [(&str, &str); 16] = [
+    ("objects", "Object"),
+    ("meshes", "Mesh"),
+    ("materials", "Material"),
+    ("textures", "Texture"),
+    ("images", "Image"),
+    ("node_groups", "NodeTree"),
+    ("collections", "Collection"),
+    ("actions", "Action"),
+    ("worlds", "World"),
+    ("cameras", "Camera"),
+    ("lights", "Light"),
+    ("armatures", "Armature"),
+    ("curves", "Curve"),
+    ("texts", "Text"),
+    ("fonts", "VectorFont"),
+    ("scenes", "Scene"),
+];
 
 /// Validate and coerce one JSON value against the live RNA metadata.
 fn coerce_prop(
@@ -866,17 +959,21 @@ fn coerce_prop(
 
     match meta.ty.as_str() {
         "POINTER" => {
-            if meta.fixed_type != "Object" {
-                return Err(CommandError::new(
-                    ErrorCode::ValidationError,
-                    format!(
-                        "{label}: only Object references are supported, got a {} reference",
-                        meta.fixed_type
-                    ),
-                )
-                .with_hint("Set object-valued RNA properties with an object name or null.")
-                .with_details(json!({"property": key, "fixed_type": meta.fixed_type})));
-            }
+            let collection = if meta.fixed_type == "Object" {
+                None
+            } else {
+                Some(id_collection(&meta.fixed_type).ok_or_else(|| {
+                    CommandError::new(
+                        ErrorCode::ValidationError,
+                        format!(
+                            "{label}: a {} reference is not a datablock and cannot be set by name",
+                            meta.fixed_type
+                        ),
+                    )
+                    .with_hint("Pointer properties take datablock names (objects, materials, images, node groups, actions, ...).")
+                    .with_details(json!({"property": key, "fixed_type": meta.fixed_type}))
+                })?)
+            };
             let name = match value {
                 Value::Null => None,
                 Value::String(name) => Some(name.as_str()),
@@ -885,11 +982,19 @@ fn coerce_prop(
                     .or_else(|| map.get("name"))
                     .and_then(Value::as_str),
                 _ => {
-                    return Err(bad_type(
-                        "an object name string, an {\"object\": name} map, or null",
-                    ));
+                    return Err(bad_type(&format!(
+                        "a {} name string, a {{\"name\": name}} map, or null",
+                        meta.fixed_type
+                    )));
                 }
             };
+            if let Some(collection) = collection {
+                return Ok(Assign::Id {
+                    fixed_type: meta.fixed_type.clone(),
+                    collection,
+                    name: name.filter(|n| !n.is_empty()).map(str::to_string),
+                });
+            }
             let target = match name {
                 None | Some("") => None,
                 Some(name) => {
@@ -966,7 +1071,74 @@ fn assign_prop(
         Assign::Object(name) => {
             shim::set_pointer(eng, &owner.py, key, "object", name.as_deref()).map_err(context)
         }
+        Assign::Id {
+            fixed_type,
+            collection,
+            name,
+        } => {
+            if let Some(name) = &name {
+                require_id(eng, &fixed_type, collection, name).map_err(context)?;
+            }
+            let value = match &name {
+                None => Value::Null,
+                Some(name) => json!({"id_kind": fixed_type, "name": name}),
+            };
+            eng.rna_set_any_json(&path, &value.to_string())
+                .map_err(|e| context(crate::handlers::scene::shim_err(e)))?;
+            // Blender ignores a pointer of the wrong type; read it back so that never passes silently.
+            let now = shim::opt_text(eng, &path).ok().flatten();
+            if now.as_deref() != name.as_deref() {
+                return Err(context(
+                    CommandError::new(
+                        ErrorCode::BlenderError,
+                        format!("Blender did not accept {fixed_type} '{}' for '{key}'", name.as_deref().unwrap_or("")),
+                    )
+                    .with_hint("The property refused this datablock (Blender's poll or type check); pick another datablock of the right kind."),
+                ));
+            }
+            Ok(())
+        }
     }
+}
+
+/// NOT_FOUND for a datablock name that does not exist, naming its actual type when the name
+/// belongs to another kind of datablock.
+fn require_id(
+    eng: &BlenderEngine,
+    fixed_type: &str,
+    collection: &str,
+    name: &str,
+) -> Result<(), CommandError> {
+    let exists = |coll: &str| {
+        eng.rna_get_json(&format!("data.{coll}{}", shim::rna_name(name)))
+            .is_ok()
+    };
+    if exists(collection) {
+        return Ok(());
+    }
+    let actual: Vec<&str> = ID_COLLECTIONS
+        .iter()
+        .filter(|(coll, _)| *coll != collection && exists(coll))
+        .map(|(_, ty)| *ty)
+        .collect();
+    let error = if actual.is_empty() {
+        CommandError::new(
+            ErrorCode::NotFound,
+            format!("{fixed_type} '{name}' not found"),
+        )
+        .with_hint(format!(
+            "Create it first, or check the name in bpy.data.{collection}."
+        ))
+    } else {
+        CommandError::new(
+            ErrorCode::ValidationError,
+            format!("'{name}' is a {}, not a {fixed_type}", actual.join(" / ")),
+        )
+        .with_hint(format!(
+            "This property takes a {fixed_type} (bpy.data.{collection})."
+        ))
+    };
+    Err(error.with_details(json!({"name": name, "expected": fixed_type, "found": actual})))
 }
 
 /// Validate `props` against `owner` and assign them; returns the number written.
@@ -1218,6 +1390,21 @@ fn configure_added(
         shim::set_bool(eng, &owner.prop("show_render"), value)?;
     }
 
+    let mut index = index;
+    if let Some(raw) = params.get("index").filter(|v| !v.is_null()) {
+        let wanted = raw.as_u64().filter(|i| *i as usize <= index).ok_or_else(|| {
+            CommandError::new(
+                ErrorCode::ValidationError,
+                format!("'index' must be an integer from 0 to {index} (the stack has {index} other modifier(s))"),
+            )
+            .with_hint("0 puts the modifier first; leave index out to append it.")
+            .with_details(json!({"index": raw, "count": index}))
+        })? as usize;
+        if wanted != index {
+            shim::modifier_move(eng, object, index, wanted)?;
+            index = wanted;
+        }
+    }
     modifier_result(eng, object, mod_name, index, created_texture.as_deref())
 }
 

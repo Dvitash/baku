@@ -688,7 +688,7 @@ index 293f1cd3..63f229f2 100644
  {
    /* Ensure within GPU render boundary. */
 diff --git a/source/creator/CMakeLists.txt b/source/creator/CMakeLists.txt
-index 75b66379..ac47a192 100644
+index 75b66379..c64da210 100644
 --- a/source/creator/CMakeLists.txt
 +++ b/source/creator/CMakeLists.txt
 @@ -11,10 +11,17 @@ set(INC
@@ -709,7 +709,7 @@ index 75b66379..ac47a192 100644
    PRIVATE bf::blenlib
    PRIVATE bf::bmesh
    bf_compositor
-@@ -298,7 +305,28 @@ endif()
+@@ -298,7 +305,29 @@ endif()
  add_c_and_cxx_flags_custom_test(blender)
  
  # message(STATUS "Configuring blender")
@@ -724,6 +724,7 @@ index 75b66379..ac47a192 100644
 +    ba_shim_extra.cc
 +    ba_shim_spatial.cc
 +    ba_shim_health.cc
++    ba_shim_rig.cc
 +    ba_shim.h
 +    ba_shim_internal.hh
 +  )
@@ -739,7 +740,7 @@ index 75b66379..ac47a192 100644
    add_definitions(-DWITH_PYTHON_MODULE)
  
    # Creates `./bpy/__init__.so` which can be imported as a Python module.
-@@ -854,6 +882,10 @@ if(UNIX AND NOT APPLE)
+@@ -854,6 +883,10 @@ if(UNIX AND NOT APPLE)
        DESTINATION "."
      )
  
@@ -3718,10 +3719,10 @@ index 00000000..6b0e04a4
 +}  // extern "C"
 diff --git a/source/creator/ba_shim.h b/source/creator/ba_shim.h
 new file mode 100644
-index 00000000..1b646d90
+index 00000000..528949f3
 --- /dev/null
 +++ b/source/creator/ba_shim.h
-@@ -0,0 +1,193 @@
+@@ -0,0 +1,212 @@
 +/* SPDX-FileCopyrightText: 2026 blender-agent contributors
 + * SPDX-License-Identifier: GPL-3.0-or-later
 + *
@@ -3858,6 +3859,25 @@ index 00000000..1b646d90
 +/* --- Modifiers, constraints, textures, images & world --- */
 +BA_API int32_t ba_modifier_op_json(const char *op, const char *payload_json, char **out_json);
 +BA_API int32_t ba_constraint_op_json(const char *op, const char *payload_json, char **out_json);
++/* Rig ops (ba_shim_rig.cc): "armature_create", "bones" (one edit pass), "bones_inspect",
++ * "vgroup_list", "vgroup_remove", "vgroup_clear". */
++BA_API int32_t ba_rig_op_json(const char *op, const char *payload_json, char **out_json);
++/* Assign weights to a vertex group (created when missing). With num_indices 0, weights holds one
++ * value per vertex and 0 unassigns; else weights is one value or one per index. mode 0 replace,
++ * 1 add, 2 subtract (at 0 or below the vertex leaves the group). */
++BA_API int32_t ba_vertex_group_assign(const char *obj_name,
++                                      const char *group,
++                                      const int32_t *indices,
++                                      uint32_t num_indices,
++                                      const float *weights,
++                                      uint32_t num_weights,
++                                      int32_t mode,
++                                      int32_t *out_assigned);
++/* One weight per vertex of a vertex group (0 where unassigned). */
++BA_API int32_t ba_vertex_group_weights(const char *obj_name,
++                                       const char *group,
++                                       float *out_weights,
++                                       uint32_t num_verts);
 +BA_API int32_t ba_datablock_op_json(const char *op, const char *payload_json, char **out_json);
 +
 +/* --- Unified materials, node graphs, geometry nodes & compositor --- */
@@ -8598,12 +8618,583 @@ index 00000000..311a54f7
 +}
 +
 +}  // extern "C"
+diff --git a/source/creator/ba_shim_rig.cc b/source/creator/ba_shim_rig.cc
+new file mode 100644
+index 00000000..b8361553
+--- /dev/null
++++ b/source/creator/ba_shim_rig.cc
+@@ -0,0 +1,565 @@
++/* SPDX-FileCopyrightText: 2026 blender-agent contributors
++ *
++ * SPDX-License-Identifier: GPL-2.0-or-later */
++
++/** \file
++ * blender-agent rig ops: armatures and edit bones in one edit pass, bone readout, and
++ * vertex-group weights from flat arrays. No operators, no selection, no mode switch. */
++
++#include "ba_shim_internal.hh"
++
++#include <cstring>
++#include <string>
++#include <vector>
++
++#include "BLI_listbase.hh"
++#include "BLI_math_vector_c.hh"
++#include "BLI_string.hh"
++
++#include "DNA_armature_types.h"
++#include "DNA_mesh_types.h"
++#include "DNA_meshdata_types.h"
++#include "DNA_object_types.h"
++#include "DNA_scene_types.h"
++
++#include "BKE_action.hh"
++#include "BKE_armature.hh"
++#include "BKE_context.hh"
++#include "BKE_deform.hh"
++#include "BKE_layer.hh"
++#include "BKE_object.hh"
++#include "BKE_object_deform.h"
++
++#include "DEG_depsgraph.hh"
++#include "DEG_depsgraph_build.hh"
++
++#include "ED_armature.hh"
++
++#include "RNA_access.hh"
++#include "RNA_prototypes.hh"
++
++namespace blender::ba_internal {
++
++using io::serialize::ArrayValue;
++using io::serialize::DictionaryValue;
++using io::serialize::NullValue;
++using io::serialize::Value;
++
++static const Value *val(const DictionaryValue *d, StringRef key)
++{
++  const std::shared_ptr<Value> *v = d->lookup(key);
++  return v ? v->get() : nullptr;
++}
++
++static bool read_vec3(const Value *v, float out[3])
++{
++  const ArrayValue *arr = v ? v->as_array_value() : nullptr;
++  if (!arr || arr->elements().size() != 3) {
++    return false;
++  }
++  for (int i = 0; i < 3; i++) {
++    const Value &e = *arr->elements()[i];
++    if (const auto *d = e.as_double_value()) {
++      out[i] = float(d->value());
++    }
++    else if (const auto *n = e.as_int_value()) {
++      out[i] = float(n->value());
++    }
++    else {
++      return false;
++    }
++  }
++  return true;
++}
++
++static Object *require_armature(Main *bmain, const std::string &name)
++{
++  Object *ob = find_object(bmain, name.c_str());
++  if (!ob) {
++    set_error("Object not found: " + name);
++    return nullptr;
++  }
++  if (ob->type != OB_ARMATURE || !ob->data) {
++    set_error("Object '" + name + "' is not an armature");
++    return nullptr;
++  }
++  return ob;
++}
++
++/** Apply one bone's props through EditBone RNA; EditBone pointers (parent, custom B-Bone
++ * handles) take a bone name, or null to clear. */
++static bool apply_bone_props(bContext *C,
++                             bArmature *arm,
++                             EditBone *eb,
++                             const DictionaryValue &props,
++                             std::string &err)
++{
++  PointerRNA ptr = RNA_pointer_create_discrete(&arm->id, RNA_EditBone, eb);
++  for (const auto &item : props.elements()) {
++    const std::string &key = item.first;
++    const Value &val = *item.second;
++    PropertyRNA *prop = RNA_struct_find_property(&ptr, key.c_str());
++    if (!prop) {
++      err = "Unknown bone property '" + key + "'";
++      return false;
++    }
++    if (RNA_property_type(prop) == PROP_POINTER &&
++        RNA_property_pointer_type(&ptr, prop) == RNA_EditBone)
++    {
++      PointerRNA target{};
++      if (const auto *s = val.as_string_value()) {
++        EditBone *other = ED_armature_ebone_find_name(arm->edbo, s->value().c_str());
++        if (!other) {
++          err = "Bone '" + s->value() + "' for '" + key + "' not found";
++          return false;
++        }
++        target = RNA_pointer_create_discrete(&arm->id, RNA_EditBone, other);
++      }
++      else if (val.type() != io::serialize::eValueType::Null) {
++        err = "'" + key + "' takes a bone name or null";
++        return false;
++      }
++      RNA_property_pointer_set(&ptr, prop, target, nullptr);
++      RNA_property_update(C, &ptr, prop);
++      continue;
++    }
++    std::string why;
++    if (!apply_json_to_rna_prop(C, &ptr, prop, -1, val, why)) {
++      err = "Bone property '" + key + "': " + why;
++      return false;
++    }
++  }
++  return true;
++}
++
++static int32_t bones_op(bContext *C, const DictionaryValue *d, char **out_json)
++{
++  Main *bmain = CTX_data_main(C);
++  Object *ob = require_armature(bmain, std::string(d->lookup_str("object").value_or("")));
++  if (!ob) {
++    return BA_ERR_NOT_FOUND;
++  }
++  bArmature *arm = reinterpret_cast<bArmature *>(ob->data);
++  const ArrayValue *bones = nullptr;
++  if (const Value *v = val(d, "bones")) {
++    bones = v->as_array_value();
++  }
++  const ArrayValue *remove = nullptr;
++  if (const Value *v = val(d, "remove")) {
++    remove = v->as_array_value();
++  }
++
++  ED_armature_to_edit(arm);
++  auto out = std::make_shared<DictionaryValue>();
++  auto *created = out->append_array("created").get();
++  auto *updated = out->append_array("updated").get();
++  auto *removed = out->append_array("removed").get();
++  std::string err;
++  auto fail = [&](int32_t code) {
++    /* Nothing reaches the armature: the edit data is dropped unwritten. */
++    ED_armature_edit_free(arm);
++    set_error(err);
++    return code;
++  };
++
++  if (remove) {
++    for (const auto &v : remove->elements()) {
++      const auto *s = v->as_string_value();
++      EditBone *eb = s ? ED_armature_ebone_find_name(arm->edbo, s->value().c_str()) : nullptr;
++      if (!eb) {
++        err = "Bone to remove not found: " + (s ? s->value() : std::string("?"));
++        return fail(BA_ERR_NOT_FOUND);
++      }
++      ED_armature_ebone_remove(arm, eb);
++      removed->append_str(s->value());
++    }
++  }
++
++  /* Pass 1: create or find every bone and place it, so parents may come in any order. */
++  std::vector<EditBone *> ebs;
++  if (bones) {
++    for (const auto &v : bones->elements()) {
++      const DictionaryValue *b = v->as_dictionary_value();
++      const std::string name = b ? std::string(b->lookup_str("name").value_or("")) : "";
++      if (name.empty()) {
++        err = "Every bone needs a name";
++        return fail(BA_ERR_INVALID_ARG);
++      }
++      EditBone *eb = ED_armature_ebone_find_name(arm->edbo, name.c_str());
++      if (eb) {
++        updated->append_str(name);
++      }
++      else {
++        eb = ED_armature_ebone_add(arm, name.c_str());
++        created->append_str(eb->name);
++      }
++      float v3[3];
++      if (const Value *h = val(b, "head")) {
++        if (!read_vec3(h, v3)) {
++          err = "Bone '" + name + "': head must be 3 numbers";
++          return fail(BA_ERR_INVALID_ARG);
++        }
++        copy_v3_v3(eb->head, v3);
++      }
++      if (const Value *t = val(b, "tail")) {
++        if (!read_vec3(t, v3)) {
++          err = "Bone '" + name + "': tail must be 3 numbers";
++          return fail(BA_ERR_INVALID_ARG);
++        }
++        copy_v3_v3(eb->tail, v3);
++      }
++      if (auto roll = b->lookup_double("roll")) {
++        eb->roll = float(*roll);
++      }
++      else if (auto roll_i = b->lookup_int("roll")) {
++        eb->roll = float(*roll_i);
++      }
++      ebs.push_back(eb);
++    }
++    /* Pass 2: parents, then props (use_connect after its parent, as bpy). */
++    for (size_t i = 0; i < ebs.size(); i++) {
++      const DictionaryValue *b = bones->elements()[i]->as_dictionary_value();
++      EditBone *eb = ebs[i];
++      if (const Value *p = val(b, "parent")) {
++        if (const auto *s = p->as_string_value()) {
++          EditBone *parent = ED_armature_ebone_find_name(arm->edbo, s->value().c_str());
++          if (!parent) {
++            err = std::string("Parent bone '") + s->value() + "' of '" + eb->name + "' not found";
++            return fail(BA_ERR_NOT_FOUND);
++          }
++          for (EditBone *up = parent; up; up = up->parent) {
++            if (up == eb) {
++              err = std::string("Parenting '") + eb->name + "' to '" + s->value() +
++                    "' would create a cycle";
++              return fail(BA_ERR_INVALID_ARG);
++            }
++          }
++          eb->parent = parent;
++        }
++        else {
++          eb->parent = nullptr;
++          eb->flag &= ~BONE_CONNECTED;
++        }
++      }
++    }
++    for (size_t i = 0; i < ebs.size(); i++) {
++      const DictionaryValue *b = bones->elements()[i]->as_dictionary_value();
++      if (const Value *p = val(b, "props")) {
++        const DictionaryValue *props = p->as_dictionary_value();
++        if (!props) {
++          err = std::string("Bone '") + ebs[i]->name + "': props must be an object";
++          return fail(BA_ERR_INVALID_ARG);
++        }
++        if (!apply_bone_props(C, arm, ebs[i], *props, err)) {
++          err = std::string("Bone '") + ebs[i]->name + "': " + err;
++          return fail(BA_ERR_INVALID_ARG);
++        }
++      }
++    }
++  }
++
++  ED_armature_from_edit(bmain, arm);
++  ED_armature_edit_free(arm);
++  BKE_pose_rebuild(bmain, ob, arm, true);
++  DEG_relations_tag_update(bmain);
++  DEG_id_tag_update(&arm->id, ID_RECALC_GEOMETRY);
++  DEG_id_tag_update(&ob->id, ID_RECALC_GEOMETRY | ID_RECALC_TRANSFORM);
++  ba_mark_scene_mutated(false);
++  out->append_int("bones", BKE_armature_bonelist_count(&arm->bonebase));
++  if (out_json) {
++    *out_json = dup_cstr(serialize_json_val(*out));
++  }
++  return BA_OK;
++}
++
++static void append_bone(ArrayValue &arr, const Bone *bone)
++{
++  auto row = arr.append_dict();
++  row->append_str("name", bone->name);
++  auto vec = [&](const char *key, const float v[3]) {
++    auto a = row->append_array(key);
++    for (int i = 0; i < 3; i++) {
++      a->append_double(v[i]);
++    }
++  };
++  vec("head", bone->arm_head);
++  vec("tail", bone->arm_tail);
++  row->append_double("roll", bone->arm_roll);
++  if (bone->parent) {
++    row->append_str("parent", bone->parent->name);
++  }
++  else {
++    row->append("parent", std::make_shared<NullValue>());
++  }
++  row->append_bool("connect", (bone->flag & BONE_CONNECTED) != 0);
++  row->append_bool("deform", (bone->flag & BONE_NO_DEFORM) == 0);
++  row->append_int("bbone_segments", bone->segments);
++}
++
++static void collect_bones(ArrayValue &arr, const ListBaseT<Bone> &list, const std::vector<std::string> &only)
++{
++  for (const Bone &bone : list) {
++    bool wanted = only.empty();
++    for (const std::string &name : only) {
++      wanted = wanted || name == bone.name;
++    }
++    if (wanted) {
++      append_bone(arr, &bone);
++    }
++    collect_bones(arr, bone.childbase, only);
++  }
++}
++
++static int32_t bones_inspect_op(bContext *C, const DictionaryValue *d, char **out_json)
++{
++  Main *bmain = CTX_data_main(C);
++  Object *ob = require_armature(bmain, std::string(d->lookup_str("object").value_or("")));
++  if (!ob) {
++    return BA_ERR_NOT_FOUND;
++  }
++  std::vector<std::string> only;
++  if (const Value *v = val(d, "bones")) {
++    if (const ArrayValue *a = v->as_array_value()) {
++      for (const auto &e : a->elements()) {
++        if (const auto *s = e->as_string_value()) {
++          only.push_back(s->value());
++        }
++      }
++    }
++  }
++  auto arr = std::make_shared<ArrayValue>();
++  collect_bones(*arr, reinterpret_cast<bArmature *>(ob->data)->bonebase, only);
++  *out_json = dup_cstr(serialize_json_val(*arr));
++  return BA_OK;
++}
++
++static int32_t armature_create_op(bContext *C, const DictionaryValue *d, char **out_json)
++{
++  Main *bmain = CTX_data_main(C);
++  Scene *scene = CTX_data_scene(C);
++  ViewLayer *vl = CTX_data_view_layer(C);
++  const std::string name = std::string(d->lookup_str("name").value_or(""));
++  Object *ob = BKE_object_add(bmain, scene, vl, OB_ARMATURE, name.empty() ? nullptr : name.c_str());
++  if (!ob) {
++    set_error("BKE_object_add failed");
++    return BA_ERR_BLENDER;
++  }
++  DEG_relations_tag_update(bmain);
++  ba_mark_scene_mutated(false);
++  auto out = std::make_shared<DictionaryValue>();
++  out->append_str("name", ob->id.name + 2);
++  out->append_str("data", ob->data->name + 2);
++  *out_json = dup_cstr(serialize_json_val(*out));
++  return BA_OK;
++}
++
++static Object *require_mesh(Main *bmain, const char *name)
++{
++  Object *ob = find_object(bmain, name);
++  if (!ob) {
++    set_error(std::string("Object not found: ") + (name ? name : ""));
++    return nullptr;
++  }
++  if (ob->type != OB_MESH || !ob->data) {
++    set_error(std::string("Object '") + name + "' is not a mesh");
++    return nullptr;
++  }
++  return ob;
++}
++
++static int32_t vgroup_op(bContext *C, const char *op, const DictionaryValue *d, char **out_json)
++{
++  Main *bmain = CTX_data_main(C);
++  const std::string name = std::string(d->lookup_str("object").value_or(""));
++  Object *ob = require_mesh(bmain, name.c_str());
++  if (!ob) {
++    return BA_ERR_NOT_FOUND;
++  }
++  Mesh *me = reinterpret_cast<Mesh *>(ob->data);
++  if (std::strcmp(op, "vgroup_remove") == 0) {
++    const std::string group = std::string(d->lookup_str("group").value_or(""));
++    bDeformGroup *dg = BKE_object_defgroup_find_name(ob, group);
++    if (!dg) {
++      set_error("Vertex group not found: " + group);
++      return BA_ERR_NOT_FOUND;
++    }
++    BKE_object_defgroup_remove(ob, dg);
++  }
++  else if (std::strcmp(op, "vgroup_clear") == 0) {
++    while (bDeformGroup *dg = me->vertex_group_names.first()) {
++      BKE_object_defgroup_remove(ob, dg);
++    }
++  }
++  /* vgroup_list falls through to the listing every op returns. */
++  DEG_id_tag_update(&me->id, ID_RECALC_GEOMETRY);
++  DEG_id_tag_update(&ob->id, ID_RECALC_GEOMETRY);
++  if (std::strcmp(op, "vgroup_list") != 0) {
++    ba_mark_scene_mutated(false);
++  }
++  auto out = std::make_shared<DictionaryValue>();
++  out->append_int("vertices", me->verts_num);
++  auto groups = out->append_array("groups");
++  int index = 0;
++  const Span<MDeformVert> dverts = me->deform_verts();
++  for (const bDeformGroup &dg : me->vertex_group_names) {
++    int assigned = 0;
++    for (const MDeformVert &dv : dverts) {
++      assigned += BKE_defvert_find_index(&dv, index) ? 1 : 0;
++    }
++    auto row = groups->append_dict();
++    row->append_str("name", dg.name);
++    row->append_int("index", index);
++    row->append_int("assigned", assigned);
++    index++;
++  }
++  *out_json = dup_cstr(serialize_json_val(*out));
++  return BA_OK;
++}
++
++}  // namespace blender::ba_internal
++
++using namespace blender;
++using namespace blender::ba_internal;
++
++extern "C" {
++
++BA_API int32_t ba_rig_op_json(const char *op, const char *payload_json, char **out_json)
++{
++  bContext *C = require_ctx();
++  if (!C) {
++    return BA_ERR_NOT_INIT;
++  }
++  auto parsed = parse_json_str(payload_json);
++  const auto *d = parsed ? parsed->as_dictionary_value() : nullptr;
++  if (!d || !op) {
++    set_error("rig op needs an op name and a JSON object payload");
++    return BA_ERR_INVALID_ARG;
++  }
++  if (std::strcmp(op, "armature_create") == 0) {
++    return armature_create_op(C, d, out_json);
++  }
++  if (std::strcmp(op, "bones") == 0) {
++    return bones_op(C, d, out_json);
++  }
++  if (std::strcmp(op, "bones_inspect") == 0) {
++    return bones_inspect_op(C, d, out_json);
++  }
++  if (std::strncmp(op, "vgroup_", 7) == 0) {
++    return vgroup_op(C, op, d, out_json);
++  }
++  set_error(std::string("Unknown rig op: ") + op);
++  return BA_ERR_INVALID_ARG;
++}
++
++BA_API int32_t ba_vertex_group_assign(const char *obj_name,
++                                      const char *group,
++                                      const int32_t *indices,
++                                      uint32_t num_indices,
++                                      const float *weights,
++                                      uint32_t num_weights,
++                                      int32_t mode,
++                                      int32_t *out_assigned)
++{
++  bContext *C = require_ctx();
++  if (!C) {
++    return BA_ERR_NOT_INIT;
++  }
++  Main *bmain = CTX_data_main(C);
++  Object *ob = require_mesh(bmain, obj_name);
++  if (!ob) {
++    return BA_ERR_NOT_FOUND;
++  }
++  Mesh *me = reinterpret_cast<Mesh *>(ob->data);
++  const int verts = me->verts_num;
++  /* Dense: one weight per vertex, 0 leaves (or makes) it unassigned in REPLACE mode. */
++  const bool dense = num_indices == 0;
++  const uint32_t count = dense ? uint32_t(verts) : num_indices;
++  if (dense ? num_weights != uint32_t(verts) : (num_weights != 1 && num_weights != num_indices)) {
++    set_error(dense ? "weights alone must have one value per vertex (" + std::to_string(verts) + ")" :
++                      std::string("weights must be one number or one per index"));
++    return BA_ERR_INVALID_ARG;
++  }
++  for (uint32_t i = 0; i < num_indices; i++) {
++    if (indices[i] < 0 || indices[i] >= verts) {
++      set_error("vertex index " + std::to_string(indices[i]) + " is outside the mesh's " +
++                std::to_string(verts) + " vertices");
++      return BA_ERR_INVALID_ARG;
++    }
++  }
++  if (!group || !group[0]) {
++    set_error("vertex group name is empty");
++    return BA_ERR_INVALID_ARG;
++  }
++  bDeformGroup *dg = BKE_object_defgroup_find_name(ob, group);
++  if (!dg) {
++    dg = BKE_object_defgroup_add_name(ob, group);
++  }
++  const int def_nr = BKE_id_defgroup_name_index(&me->id, group);
++  MutableSpan<MDeformVert> dverts = me->deform_verts_for_write();
++  int assigned = 0;
++  for (uint32_t i = 0; i < count; i++) {
++    const int v = dense ? int(i) : indices[i];
++    const float w = weights[num_weights == 1 && !dense ? 0 : i];
++    MDeformVert *dv = &dverts[v];
++    MDeformWeight *dw = BKE_defvert_find_index(dv, def_nr);
++    float next = w;
++    if (mode == 1) {
++      next = (dw ? dw->weight : 0.0f) + w;
++    }
++    else if (mode == 2) {
++      next = (dw ? dw->weight : 0.0f) - w;
++    }
++    next = std::min(1.0f, next);
++    if (next <= 0.0f && (mode == 2 || dense)) {
++      if (dw) {
++        BKE_defvert_remove_group(dv, dw);
++      }
++      continue;
++    }
++    if (mode == 2 && !dw) {
++      continue;
++    }
++    BKE_defvert_ensure_index(dv, def_nr)->weight = std::max(0.0f, next);
++    assigned++;
++  }
++  DEG_id_tag_update(&me->id, ID_RECALC_GEOMETRY);
++  DEG_id_tag_update(&ob->id, ID_RECALC_GEOMETRY);
++  ba_mark_scene_mutated(false);
++  if (out_assigned) {
++    *out_assigned = assigned;
++  }
++  return BA_OK;
++}
++
++BA_API int32_t ba_vertex_group_weights(const char *obj_name,
++                                       const char *group,
++                                       float *out_weights,
++                                       uint32_t num_verts)
++{
++  bContext *C = require_ctx();
++  if (!C) {
++    return BA_ERR_NOT_INIT;
++  }
++  Object *ob = require_mesh(CTX_data_main(C), obj_name);
++  if (!ob) {
++    return BA_ERR_NOT_FOUND;
++  }
++  Mesh *me = reinterpret_cast<Mesh *>(ob->data);
++  if (num_verts != uint32_t(me->verts_num)) {
++    set_error("buffer must hold one weight per vertex (" + std::to_string(me->verts_num) + ")");
++    return BA_ERR_INVALID_ARG;
++  }
++  const int def_nr = BKE_id_defgroup_name_index(&me->id, group ? group : "");
++  if (def_nr < 0) {
++    set_error(std::string("Vertex group not found: ") + (group ? group : ""));
++    return BA_ERR_NOT_FOUND;
++  }
++  const Span<MDeformVert> dverts = me->deform_verts();
++  for (int v = 0; v < me->verts_num; v++) {
++    const MDeformWeight *dw = dverts.is_empty() ? nullptr : BKE_defvert_find_index(&dverts[v], def_nr);
++    out_weights[v] = dw ? dw->weight : 0.0f;
++  }
++  return BA_OK;
++}
++
++}  // extern "C"
 diff --git a/source/creator/ba_shim_scene.cc b/source/creator/ba_shim_scene.cc
 new file mode 100644
-index 00000000..ebf49ca7
+index 00000000..6f95533e
 --- /dev/null
 +++ b/source/creator/ba_shim_scene.cc
-@@ -0,0 +1,1491 @@
+@@ -0,0 +1,1509 @@
 +/* SPDX-FileCopyrightText: 2026 blender-agent contributors
 + * SPDX-License-Identifier: GPL-3.0-or-later
 + *
@@ -8631,6 +9222,7 @@ index 00000000..ebf49ca7
 +
 +#include "DNA_camera_types.h"
 +#include "DNA_collection_types.h"
++#include "DNA_action_types.h"
 +#include "DNA_constraint_types.h"
 +#include "DNA_curve_types.h"
 +#include "DNA_image_types.h"
@@ -8644,6 +9236,7 @@ index 00000000..ebf49ca7
 +#include "DNA_texture_types.h"
 +#include "DNA_world_types.h"
 +
++#include "BKE_action.hh"
 +#include "BKE_attribute.hh"
 +#include "BKE_collection.hh"
 +#include "BKE_constraint.h"
@@ -9821,10 +10414,24 @@ index 00000000..ebf49ca7
 +    set_error("Object not found: " + obj_name);
 +    return BA_ERR_NOT_FOUND;
 +  }
++  /* With "bone": the pose bone's constraint stack instead of the object's. */
++  bPoseChannel *pchan = nullptr;
++  if (auto bone = d->lookup_str("bone")) {
++    if (ob->type != OB_ARMATURE || !ob->pose) {
++      set_error("Object '" + obj_name + "' has no pose bones (not an armature)");
++      return BA_ERR_INVALID_ARG;
++    }
++    pchan = BKE_pose_channel_find_name(ob->pose, std::string(*bone).c_str());
++    if (!pchan) {
++      set_error("Bone not found: " + std::string(*bone));
++      return BA_ERR_NOT_FOUND;
++    }
++  }
++  ListBaseT<bConstraint> &stack = pchan ? pchan->constraints : ob->constraints;
 +
 +  if (std::strcmp(op, "list") == 0) {
 +    auto arr = std::make_shared<ArrayValue>();
-+    for (const bConstraint &con : ob->constraints) {
++    for (const bConstraint &con : stack) {
 +      auto item = arr->append_dict();
 +      item->append_str("name", con.name);
 +      item->append_int("type_int", con.type);
@@ -9843,10 +10450,12 @@ index 00000000..ebf49ca7
 +      set_error("Unknown constraint type: " + type_str);
 +      return BA_ERR_INVALID_ARG;
 +    }
-+    bConstraint *con = BKE_constraint_add_for_object(
-+        ob, name_str.empty() ? nullptr : name_str.c_str(), static_cast<eBConstraint_Types>(ctype));
++    const char *cname = name_str.empty() ? nullptr : name_str.c_str();
++    bConstraint *con =
++        pchan ? BKE_constraint_add_for_pose(ob, pchan, cname, static_cast<eBConstraint_Types>(ctype)) :
++                BKE_constraint_add_for_object(ob, cname, static_cast<eBConstraint_Types>(ctype));
 +    if (!con) {
-+      set_error("BKE_constraint_add_for_object failed");
++      set_error("BKE_constraint_add failed");
 +      return BA_ERR_BLENDER;
 +    }
 +    DEG_relations_tag_update(bmain);
@@ -9856,7 +10465,7 @@ index 00000000..ebf49ca7
 +      auto out = std::make_shared<DictionaryValue>();
 +      out->append_str("name", con->name);
 +      out->append_str("type", type_str);
-+      out->append_int("index", BLI_findindex(&ob->constraints, con));
++      out->append_int("index", BLI_findindex(&stack, con));
 +      *out_json = dup_cstr(serialize_json_val(*out));
 +    }
 +    return BA_OK;
@@ -9864,12 +10473,12 @@ index 00000000..ebf49ca7
 +
 +  if (std::strcmp(op, "remove") == 0) {
 +    std::string cname = std::string(d->lookup_str("name").value_or(""));
-+    bConstraint *con = BKE_constraints_find_name(&ob->constraints, cname.c_str());
++    bConstraint *con = BKE_constraints_find_name(&stack, cname.c_str());
 +    if (!con) {
 +      set_error("Constraint not found: " + cname);
 +      return BA_ERR_NOT_FOUND;
 +    }
-+    BKE_constraint_remove_ex(&ob->constraints, ob, con);
++    BKE_constraint_remove_ex(&stack, ob, con);
 +    DEG_relations_tag_update(bmain);
 +    DEG_id_tag_update(&ob->id, ID_RECALC_TRANSFORM | ID_RECALC_PARAMETERS | ID_RECALC_SYNC_TO_EVAL);
 +    ba_mark_scene_mutated(false);

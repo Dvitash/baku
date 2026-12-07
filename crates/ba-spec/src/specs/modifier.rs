@@ -88,6 +88,11 @@ pub fn specs() -> Vec<CommandSpec> {
                         "type": "boolean",
                         "default": true,
                         "description": "Evaluate the modifier when rendering (default true)."
+                    },
+                    "index": {
+                        "type": "integer",
+                        "minimum": 0,
+                        "description": "Stack position for the new modifier (0 = first, evaluated first, e.g. ARMATURE ahead of WEIGHTED_NORMAL); default last. modifier.set index moves an existing one."
                     }
                 },
                 "required": ["object", "type"],

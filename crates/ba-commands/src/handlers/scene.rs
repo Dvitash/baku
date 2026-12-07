@@ -195,7 +195,7 @@ pub(crate) fn object_parent_inverse(
     })
 }
 
-fn matrix_from_flat(value: &Value) -> Option<[[f64; 4]; 4]> {
+pub(crate) fn matrix_from_flat(value: &Value) -> Option<[[f64; 4]; 4]> {
     let flat: Vec<f64> = value.as_array()?.iter().filter_map(Value::as_f64).collect();
     if flat.len() != 16 {
         return None;

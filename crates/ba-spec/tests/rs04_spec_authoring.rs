@@ -69,6 +69,7 @@ fn spec_set_is_complete_and_categorised() {
         "material.list",
         "mesh.bmesh_ops",
         "mesh.from_data",
+        "mesh.vertex_groups",
         "modifier.add",
         "modifier.apply",
         "modifier.remove",
@@ -83,8 +84,8 @@ fn spec_set_is_complete_and_categorised() {
         "object.transform",
         "world.configure",
     ];
-    assert_eq!(names, expected, "RS-04 owns exactly 25 commands");
-    assert_eq!(specs.len(), 25);
+    assert_eq!(names, expected, "RS-04 owns exactly 26 commands");
+    assert_eq!(specs.len(), 26);
 
     for (name, category) in [
         ("object.create", "object"),
@@ -296,7 +297,8 @@ fn object_contracts_are_stable() {
             "light",
             "curve",
             "text",
-            "mesh"
+            "mesh",
+            "armature"
         ]
     );
     assert!(p["params"]["properties"]["light_type"]["enum"].is_array());

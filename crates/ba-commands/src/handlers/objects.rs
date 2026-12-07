@@ -54,6 +54,7 @@ const ALL_TYPES: &[&str] = &[
     "curve",
     "text",
     "mesh",
+    "armature",
 ];
 
 const LIGHT_TYPES: &[&str] = &["POINT", "SUN", "SPOT", "AREA"];
@@ -600,7 +601,7 @@ fn current_world_matrix(engine: &BlenderEngine, name: &str) -> Result<[[f64; 4];
     let parent_type = rna_opt(engine, &format!("{}.parent_type", rna_key(name)))
         .and_then(|v| v.as_str().map(str::to_string))
         .unwrap_or_else(|| "OBJECT".to_string());
-    let constrained = !super::modifier::shim::constraint_names(engine, name)?.is_empty();
+    let constrained = !super::modifier::shim::constraint_names(engine, name, None)?.is_empty();
     let curve_parent = parent
         .as_deref()
         .is_some_and(|p| super::scene::object_type(engine, p).as_deref() == Some("CURVE"));
@@ -1212,6 +1213,7 @@ fn default_name(kind: &str) -> &'static str {
         "light" => "Light",
         "curve" => "Curve",
         "text" => "Text",
+        "armature" => "Armature",
         _ => "Mesh",
     }
 }
@@ -1492,6 +1494,15 @@ pub fn handle_create(ctx: &mut CommandContext<'_>, params: &Value) -> Result<Val
                 build_curve(engine, &created, &primitive)?;
                 created
             }
+            "armature" => {
+                let raw = engine
+                    .rig_op_json("armature_create", &json!({"name": &name}).to_string())
+                    .map_err(shim_err)?;
+                serde_json::from_str::<Value>(&raw)
+                    .ok()
+                    .and_then(|v| v.get("name").and_then(Value::as_str).map(str::to_string))
+                    .unwrap_or(name.clone())
+            }
             _ => unreachable!("kind validated above"),
         }
     };
@@ -1525,6 +1536,16 @@ pub fn handle_create(ctx: &mut CommandContext<'_>, params: &Value) -> Result<Val
     }
     if let Some(collection) = params.get("collection").and_then(Value::as_str) {
         move_to_collection(engine, &actual, collection)?;
+    }
+    let props = super::modifier::props_of(params)?;
+    if !props.is_empty() {
+        let view = super::modifier::shim::LiveObjects(engine);
+        let owner = super::modifier::shim::object_ref(&actual).field("data");
+        if let Err(err) = super::modifier::apply_props(engine, &view, &owner, &props, "object data")
+        {
+            let _ = engine.object_delete(&actual, true);
+            return Err(err);
+        }
     }
     // A new object has no animation: its evaluated transform is its own.
     let row = super::scene::object_summary_unevaluated(engine, ctx.state, &actual)?;
@@ -1789,8 +1810,12 @@ pub fn handle_set(ctx: &mut CommandContext<'_>, params: &Value) -> Result<Value,
                 engine
                     .object_set_parent(&current, Some(parent))
                     .map_err(shim_err)?;
+                let bone = parent_bone(engine, &current, parent, params.get("parent_bone"))?;
                 let inverse = if keep {
-                    let parent_world = current_world_matrix(engine, parent)?;
+                    let parent_world = match &bone {
+                        Some(bone_world) => *bone_world,
+                        None => current_world_matrix(engine, parent)?,
+                    };
                     invert4(parent_world).ok_or_else(|| {
                         CommandError::new(
                             ErrorCode::InvalidState,
@@ -1804,6 +1829,9 @@ pub fn handle_set(ctx: &mut CommandContext<'_>, params: &Value) -> Result<Value,
                 super::scene::set_parent_inverse(engine, &current, inverse)?;
             }
             None if parent_value.is_null() => {
+                if params.get("parent_bone").is_some_and(|b| !b.is_null()) {
+                    return Err(validation("'parent_bone' needs 'parent' (the armature)"));
+                }
                 engine.object_set_parent(&current, None).map_err(shim_err)?;
                 super::scene::set_parent_inverse(engine, &current, identity4())?;
             }
@@ -1847,9 +1875,83 @@ pub fn handle_set(ctx: &mut CommandContext<'_>, params: &Value) -> Result<Value,
         apply_custom_props(engine, &current, &planned)?;
     }
 
+    if params.get("parent").is_none() && params.get("parent_bone").is_some() {
+        return Err(validation("'parent_bone' needs 'parent' (the armature)")
+            .with_hint("Pass parent with the armature's name and parent_bone with the bone."));
+    }
+
     engine.depsgraph_update().map_err(shim_err)?;
     let row = object_summary(engine, &current)?;
-    Ok(shape_object_summary(row, None))
+    let mut out = shape_object_summary(row, None);
+    let bone = (rna_opt(engine, &format!("{}.parent_type", rna_key(&current)))
+        .as_ref()
+        .and_then(Value::as_str)
+        == Some("BONE"))
+    .then(|| rna_opt(engine, &format!("{}.parent_bone", rna_key(&current))))
+    .flatten()
+    .filter(|b| b.as_str().is_some_and(|s| !s.is_empty()));
+    out["parent_bone"] = bone.unwrap_or(Value::Null);
+    Ok(out)
+}
+
+/// Point the object at `parent_bone` of the armature `parent` (or back at the object), and
+/// return the bone's rest world matrix at its tail, the frame a BONE parent applies.
+fn parent_bone(
+    engine: &BlenderEngine,
+    object: &str,
+    parent: &str,
+    value: Option<&Value>,
+) -> Result<Option<[[f64; 4]; 4]>, CommandError> {
+    let key = rna_key(object);
+    let bone = match value {
+        None | Some(Value::Null) => {
+            rna_set_str(engine, &format!("{key}.parent_type"), "OBJECT")?;
+            return Ok(None);
+        }
+        Some(Value::String(bone)) if !bone.is_empty() => bone.as_str(),
+        Some(other) => {
+            return Err(validation("'parent_bone' must be a bone name or null")
+                .with_details(json!({"parent_bone": other})));
+        }
+    };
+    let kind = super::scene::object_type(engine, parent).unwrap_or_default();
+    if kind != "ARMATURE" {
+        return Err(CommandError::new(
+            ErrorCode::InvalidState,
+            format!("parent_bone needs an armature parent, '{parent}' is {kind}"),
+        )
+        .with_hint("Parent to the armature object that owns the bone."));
+    }
+    let bone_key = format!(
+        "{}.data.bones{}",
+        rna_key(parent),
+        super::modifier::shim::rna_name(bone)
+    );
+    let matrix_local = rna_opt(engine, &format!("{bone_key}.matrix_local")).ok_or_else(|| {
+        CommandError::new(
+            ErrorCode::NotFound,
+            format!("Bone '{bone}' not found in armature '{parent}'"),
+        )
+        .with_hint("List the bones with armature.inspect.")
+        .with_details(json!({"armature": parent, "bone": bone}))
+    })?;
+    let length = rna_opt(engine, &format!("{bone_key}.length"))
+        .and_then(|v| v.as_f64())
+        .unwrap_or(0.0);
+    rna_set_str(engine, &format!("{key}.parent_type"), "BONE")?;
+    rna_set_str(engine, &format!("{key}.parent_bone"), bone)?;
+    let rest = super::scene::matrix_from_flat(&matrix_local).ok_or_else(|| {
+        CommandError::new(
+            ErrorCode::InternalError,
+            format!("Bone '{bone}' has no rest matrix"),
+        )
+    })?;
+    let mut at_tail = identity4();
+    at_tail[1][3] = length;
+    Ok(Some(mat4_mul(
+        mat4_mul(current_world_matrix(engine, parent)?, rest),
+        at_tail,
+    )))
 }
 
 pub fn handle_delete(ctx: &mut CommandContext<'_>, params: &Value) -> Result<Value, CommandError> {
