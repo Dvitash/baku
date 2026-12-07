@@ -798,6 +798,14 @@ fn parse_variables(params: &Value) -> Result<Vec<Value>, CommandError> {
         if let Some(t2) = target2 {
             entry.insert("target2".into(), json!(t2));
         }
+        if let Some(id_type) = optional_str(spec, "id_type").filter(|t| *t != "OBJECT") {
+            if var_type != "SINGLE_PROP" {
+                return Err(validation(format!(
+                    "Variable '{name}': {var_type} reads objects; id_type {id_type} needs type SINGLE_PROP"
+                )));
+            }
+            entry.insert("id_type".into(), json!(id_type));
+        }
         if let Some(v) = spec.get("bone_target") {
             if !v.is_string() {
                 return Err(validation(format!(
@@ -882,9 +890,34 @@ fn parse_variables(params: &Value) -> Result<Vec<Value>, CommandError> {
     Ok(out)
 }
 
+/// The driver owner of rig.drive / rig.undrive: `object`, or `owner` {id_type, name}. Returns
+/// the shim payload fields, a label for messages, and the object name when it is an object.
+fn driver_owner(params: &Value) -> Result<(Value, String, Option<String>), CommandError> {
+    match (params.get("object").and_then(Value::as_str), params.get("owner")) {
+        (Some(object), None) => Ok((json!({"object": object}), object.to_string(), Some(object.to_string()))),
+        (None, Some(owner)) => {
+            let id_type = owner.get("id_type").and_then(Value::as_str).unwrap_or("OBJECT");
+            let name = owner.get("name").and_then(Value::as_str).unwrap_or_default();
+            let object = (id_type == "OBJECT").then(|| name.to_string());
+            Ok((json!({"id_type": id_type, "name": name}), format!("{id_type}:{name}"), object))
+        }
+        _ => Err(validation("Give exactly one of 'object' and 'owner'")
+            .with_hint("object names an object; owner {id_type, name} any other datablock (MATERIAL, NODETREE, WORLD, LIGHT, SCENE, KEY, ...).")),
+    }
+}
+
+fn with_owner(owner: &Value, extra: Value) -> Value {
+    let mut out = owner.clone();
+    if let (Some(o), Some(e)) = (out.as_object_mut(), extra.as_object()) {
+        o.extend(e.clone());
+    }
+    out
+}
+
 /// `rig.drive`: attach a guarded driver, rejecting non-simple expressions.
 pub fn handle_drive(ctx: &mut CommandContext<'_>, params: &Value) -> Result<Value, CommandError> {
-    let object = required_str(params, "object")?;
+    let (owner, owner_label, owner_object) = driver_owner(params)?;
+    let object = owner_label.as_str();
     let data_path = required_str(params, "data_path")?;
     let index = params.get("index").and_then(Value::as_i64).unwrap_or(-1);
     if index < -1 {
@@ -898,11 +931,12 @@ pub fn handle_drive(ctx: &mut CommandContext<'_>, params: &Value) -> Result<Valu
     let label = driver_label(object, data_path, index);
     check_expression_length(&label, expression)?;
 
+    // Objects are checked here for their name lists; other datablocks by the shim.
     let check = exec_driver_check(
         ctx.engine,
         &json!({
-            "object": object,
-            "variables": variables.iter().map(|v| json!({
+            "object": owner_object,
+            "variables": variables.iter().filter(|v| v.get("id_type").and_then(Value::as_str).unwrap_or("OBJECT") == "OBJECT").map(|v| json!({
                 "name": v.get("name"),
                 "target": v.get("target"),
                 "target2": v.get("target2"),
@@ -910,7 +944,7 @@ pub fn handle_drive(ctx: &mut CommandContext<'_>, params: &Value) -> Result<Valu
         }),
     )?;
     let available = check.get("available").cloned().unwrap_or_else(|| json!([]));
-    if check.get("object_exists").and_then(Value::as_bool) != Some(true) {
+    if owner_object.is_some() && check.get("object_exists").and_then(Value::as_bool) != Some(true) {
         return Err(object_not_found(
             object,
             &available,
@@ -949,16 +983,18 @@ pub fn handle_drive(ctx: &mut CommandContext<'_>, params: &Value) -> Result<Valu
     // evaluates the new driver alone and reports is_valid_after_eval.
     let applied = match exec_driver_set(
         ctx.engine,
-        &json!({
-            "object": object,
-            "data_path": data_path,
-            "index": index,
-            "expression": expression,
-            "variables": variables,
-            "allow_python_expr": allow_python_expr,
-            "unsafe_hint": DRIVER_UNSAFE_HINT,
-            "evaluate": false,
-        }),
+        &with_owner(
+            &owner,
+            json!({
+                "data_path": data_path,
+                "index": index,
+                "expression": expression,
+                "variables": variables,
+                "allow_python_expr": allow_python_expr,
+                "unsafe_hint": DRIVER_UNSAFE_HINT,
+                "evaluate": false,
+            }),
+        ),
     ) {
         Ok(applied) => applied,
         // Not a simple expression: report a syntax error as such instead of "unsafe".
@@ -1009,10 +1045,24 @@ pub fn handle_drive(ctx: &mut CommandContext<'_>, params: &Value) -> Result<Valu
         python_blocked =
             !is_simple && unknown.is_empty() && check.as_ref().is_some_and(|c| !c.autoexec);
     }
+    // The driver's actual owner and path: a path into an embedded node tree moved it there.
+    let final_owner = applied.get("owner").cloned().unwrap_or(Value::Null);
+    let final_path = applied
+        .get("data_path")
+        .and_then(Value::as_str)
+        .unwrap_or(data_path)
+        .to_string();
+    let final_payload = match (final_owner.get("id_type"), final_owner.get("name")) {
+        (Some(t), Some(n)) => json!({"id_type": t, "name": n}),
+        _ => owner.clone(),
+    };
     if !is_valid && !python_blocked {
         exec_driver_remove(
             ctx.engine,
-            &json!({"object": object, "all": false, "data_path": data_path, "index": applied_index}),
+            &with_owner(
+                &final_payload,
+                json!({"all": false, "data_path": final_path, "index": applied_index}),
+            ),
         )?;
         let unknown = check_expression_python(ctx.engine, expression, &variables)
             .map(|c| c.unknown_names)
@@ -1037,21 +1087,25 @@ pub fn handle_drive(ctx: &mut CommandContext<'_>, params: &Value) -> Result<Valu
                 "driver_flag_invalid": true,
             })));
     }
-    Ok(json!({
-        "object": object,
-        "data_path": data_path,
+    let mut out = json!({
+        "owner": final_owner,
+        "data_path": final_path,
         "index": index,
         "expression": expression,
         "is_simple_expression": is_simple,
         "is_valid": is_valid,
         "python_blocked": python_blocked,
         "variables_count": applied.get("variables_count").cloned().unwrap_or_else(|| json!(0)),
-    }))
+    });
+    if let Some(object) = applied.get("object") {
+        out["object"] = object.clone();
+    }
+    Ok(out)
 }
 
 /// `rig.undrive`: remove drivers by path/index or all drivers on an object.
 pub fn handle_undrive(ctx: &mut CommandContext<'_>, params: &Value) -> Result<Value, CommandError> {
-    let object = required_str(params, "object")?;
+    let (owner, object, _) = driver_owner(params)?;
     let all = optional_bool(params, "all", false);
     let data_path = optional_str(params, "data_path").filter(|s| !s.is_empty());
     let index = params.get("index").and_then(Value::as_i64).unwrap_or(-1);
@@ -1070,24 +1124,30 @@ pub fn handle_undrive(ctx: &mut CommandContext<'_>, params: &Value) -> Result<Va
 
     let removed = exec_driver_remove(
         ctx.engine,
-        &json!({
-            "object": object,
-            "all": all,
-            "data_path": data_path,
-            "index": index,
-        }),
+        &with_owner(
+            &owner,
+            json!({
+                "all": all,
+                "data_path": data_path,
+                "index": index,
+            }),
+        ),
     )?;
     let list = removed
         .get("removed")
         .and_then(Value::as_array)
         .cloned()
         .unwrap_or_default();
-    Ok(json!({
-        "object": object,
+    let mut out = json!({
+        "owner": removed.get("owner").cloned().unwrap_or(Value::Null),
         "removed": list,
         "removed_count": list.len(),
         "remaining_count": removed.get("remaining_count").cloned().unwrap_or_else(|| json!(0)),
-    }))
+    });
+    if let Some(object) = removed.get("object") {
+        out["object"] = object.clone();
+    }
+    Ok(out)
 }
 
 pub fn register(reg: &mut HandlerRegistry) {

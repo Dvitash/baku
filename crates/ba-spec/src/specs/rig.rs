@@ -49,6 +49,54 @@ const PROPERTY_SUBTYPES: &[&str] = &[
     "LAYER_MEMBER",
 ];
 
+/// Blender's ID type identifiers (DriverTarget.id_type) a driver owner or variable target takes.
+const ID_TYPES: [&str; 22] = [
+    "OBJECT",
+    "MATERIAL",
+    "NODETREE",
+    "WORLD",
+    "LIGHT",
+    "CAMERA",
+    "SCENE",
+    "KEY",
+    "MESH",
+    "CURVE",
+    "ARMATURE",
+    "LATTICE",
+    "TEXTURE",
+    "IMAGE",
+    "ACTION",
+    "COLLECTION",
+    "SPEAKER",
+    "LIGHT_PROBE",
+    "PARTICLE",
+    "GREASEPENCIL_V3",
+    "VOLUME",
+    "LINESTYLE",
+];
+
+fn owner_schema(verb: &str) -> Value {
+    json!({
+        "type": "object",
+        "description": format!("The datablock whose drivers are {verb} when it is not an object: {{id_type, name}}, e.g. {{id_type: 'MATERIAL', name: 'Skin'}} (also unassigned materials), NODETREE, WORLD, LIGHT, CAMERA, SCENE, KEY (shape keys). A path into an embedded node tree (a material's node_tree.nodes[...]) puts the driver on that node tree, as Blender does. Give object or owner."),
+        "properties": {
+            "id_type": {"type": "string", "enum": ID_TYPES, "description": "Blender ID type identifier."},
+            "name": {"type": "string", "minLength": 1, "description": "Datablock name."}
+        },
+        "required": ["id_type", "name"],
+        "additionalProperties": false
+    })
+}
+
+fn owner_result() -> Value {
+    json!({
+        "type": "object",
+        "description": "The datablock that owns the drivers (where an embedded node tree's driver went).",
+        "properties": {"id_type": {"type": "string"}, "name": {"type": "string"}},
+        "required": ["id_type", "name"]
+    })
+}
+
 fn driver_variable_schema() -> Value {
     json!({
         "type": "object",
@@ -67,7 +115,13 @@ fn driver_variable_schema() -> Value {
             "target": {
                 "type": "string",
                 "minLength": 1,
-                "description": "Target object name (first target for LOC_DIFF / ROTATION_DIFF)."
+                "description": "Target datablock name: an object unless id_type says otherwise (first target for LOC_DIFF / ROTATION_DIFF)."
+            },
+            "id_type": {
+                "type": "string",
+                "enum": ID_TYPES,
+                "default": "OBJECT",
+                "description": "ID type of target for SINGLE_PROP (MATERIAL, NODETREE, WORLD, SCENE, KEY, ...); TRANSFORMS and *_DIFF read objects."
             },
             "target2": {
                 "type": "string",
@@ -273,8 +327,9 @@ pub fn specs() -> Vec<CommandSpec> {
                     "object": {
                         "type": "string",
                         "minLength": 1,
-                        "description": "Object that owns the driven property."
+                        "description": "Object that owns the driven property. Give object or owner."
                     },
+                    "owner": owner_schema("added"),
                     "data_path": {
                         "type": "string",
                         "minLength": 1,
@@ -302,14 +357,15 @@ pub fn specs() -> Vec<CommandSpec> {
                         "description": "Explicitly allow non-simple (Python) driver expressions. Such drivers require Python auto-execution when the .blend is loaded, so this is opt-in."
                     }
                 },
-                "required": ["object", "data_path", "expression"],
+                "required": ["data_path", "expression"],
                 "additionalProperties": false
             }),
             result_schema: json!({
                 "type": "object",
                 "properties": {
-                    "object": {"type": "string"},
-                    "data_path": {"type": "string"},
+                    "object": {"type": "string", "description": "The owner when it is an object."},
+                    "owner": owner_result(),
+                    "data_path": {"type": "string", "description": "The driven path on owner (relative to an embedded node tree when the driver moved there)."},
                     "index": {"type": "integer"},
                     "expression": {"type": "string"},
                     "is_simple_expression": {"type": "boolean"},
@@ -317,7 +373,7 @@ pub fn specs() -> Vec<CommandSpec> {
                     "python_blocked": {"type": "boolean", "description": "True when a Python driver (allow_python_expr) was kept although Blender blocked it because Python auto-execution is disabled."},
                     "variables_count": {"type": "integer"}
                 },
-                "required": ["object", "data_path", "index", "expression", "is_simple_expression", "is_valid", "python_blocked", "variables_count"],
+                "required": ["owner", "data_path", "index", "expression", "is_simple_expression", "is_valid", "python_blocked", "variables_count"],
                 "additionalProperties": false
             }),
             examples: vec![
@@ -375,8 +431,9 @@ pub fn specs() -> Vec<CommandSpec> {
                     "object": {
                         "type": "string",
                         "minLength": 1,
-                        "description": "Object whose drivers are removed."
+                        "description": "Object whose drivers are removed. Give object or owner."
                     },
+                    "owner": owner_schema("removed"),
                     "data_path": {
                         "type": "string",
                         "minLength": 1,
@@ -394,13 +451,14 @@ pub fn specs() -> Vec<CommandSpec> {
                         "description": "Remove every driver on the object."
                     }
                 },
-                "required": ["object"],
+                "required": [],
                 "additionalProperties": false
             }),
             result_schema: json!({
                 "type": "object",
                 "properties": {
                     "object": {"type": "string"},
+                    "owner": owner_result(),
                     "removed": {
                         "type": "array",
                         "items": {
@@ -416,7 +474,7 @@ pub fn specs() -> Vec<CommandSpec> {
                     "removed_count": {"type": "integer"},
                     "remaining_count": {"type": "integer"}
                 },
-                "required": ["object", "removed", "removed_count", "remaining_count"],
+                "required": ["owner", "removed", "removed_count", "remaining_count"],
                 "additionalProperties": false
             }),
             examples: vec![
