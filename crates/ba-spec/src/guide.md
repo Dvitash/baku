@@ -25,7 +25,8 @@ Which layer
 
 One call per step: scripts
   ba script build.js [--params '{...}'] [--module-paths a:b] runs a JavaScript file in the
-  daemon (MCP and scripts: script.run {code | path, params}). Imports: './lib/x.js'
+  daemon (MCP and the socket: script.run {path} runs the file, {code} the source, exactly one
+  of them; path needs no shell, so a program with quotes or $' stays intact). Imports: './lib/x.js'
   (relative to the importing file) or 'pkg/x.js' under the module paths, read-only.
   fs.read / fs.write / fs.list / fs.exists work on text files under root (and read the
   module paths). ba.describe(name) and ba.search(words) look commands up from inside.

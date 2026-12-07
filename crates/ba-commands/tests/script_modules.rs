@@ -195,40 +195,42 @@ fn the_entry_file_imports_next_to_it_and_names_itself_in_errors() {
         let main = root.join("main.js");
         let code = "import { x } from './lib/x.js';\nreturn x();";
         fs::write(&main, code).unwrap();
-        // No module paths: the entry file's directory serves its relative imports.
-        let out = s
-            .call("script.run", json!({"code": code, "path": main}))
-            .unwrap();
+        // No module paths: the entry file's directory serves its relative imports. path runs
+        // the file, so the source is sent once.
+        let out = s.call("script.run", json!({"path": main})).unwrap();
         assert_eq!(out["result"], json!("x"), "{out}");
+        // The program comes one way: code with the source, or path with its file.
+        let err = s
+            .call("script.run", json!({"code": code, "path": main}))
+            .unwrap_err();
+        assert!(err.message.contains("both given"), "{err:?}");
         // Without path, inline code has no module paths, as before.
         let err = s.call("script.run", json!({"code": code})).unwrap_err();
         assert!(err.message.contains("no module paths"), "{err:?}");
 
+        fs::write(root.join("boom.js"), "const a = 1;\nnull.boom;").unwrap();
         let err = s
-            .call(
-                "script.run",
-                json!({"code": "const a = 1;\nnull.boom;", "path": main}),
-            )
+            .call("script.run", json!({"path": root.join("boom.js")}))
             .unwrap_err();
+        let boom = root.join("boom.js");
         assert!(
-            err.message.starts_with(&format!("{}:2:", main.display())),
+            err.message.starts_with(&format!("{}:2:", boom.display())),
             "{err:?}"
         );
         assert_eq!(
             err.details.as_ref().unwrap()["file"],
-            json!(main),
+            json!(boom),
             "{err:?}"
         );
         // Still confined: '..' out of the entry's directory is refused.
+        fs::write(root.join("up.js"), "import a from '../a.js';").unwrap();
         let err = s
-            .call(
-                "script.run",
-                json!({"code": "import a from '../a.js';", "path": main}),
-            )
+            .call("script.run", json!({"path": root.join("up.js")}))
             .unwrap_err();
         assert_eq!(err.code.as_str(), "VALIDATION_ERROR", "{err:?}");
+        // A relative path without a root has no base to resolve under.
         let err = s
-            .call("script.run", json!({"code": "1", "path": "relative.js"}))
+            .call("script.run", json!({"path": "relative.js"}))
             .unwrap_err();
         assert_eq!(err.code.as_str(), "VALIDATION_ERROR", "{err:?}");
         let _ = fs::remove_dir_all(&root);
