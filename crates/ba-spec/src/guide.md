@@ -77,7 +77,8 @@ Long work, sessions, GPU
   the machine has one (config gpu auto; BLENDER_AGENT_GPU=1/0 forces it); GPU-free sessions
   render Cycles on the CPU and refuse EEVEE and Workbench, and session.info says why.
   Renders wait for a GPU slot themselves. Stop sessions you started: ba daemon stop
-  --session NAME.
+  --session NAME; an unused one shuts itself down (config idle_shutdown_secs) and
+  ba daemon status/list report idle_seconds and gpu per session.
 
 Scripts versus bpy (same spelling otherwise: coll['name'], coll[0], ob['prop'], bpy.ops.x.y(...))
   bpy                          here

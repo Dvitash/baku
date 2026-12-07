@@ -131,6 +131,16 @@ pub struct SessionStatus {
     pub objects_count: Option<i64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub idle_timeout_secs: Option<u64>,
+    /// Seconds since the session last ran a command or job, from its `session.ping`
+    /// (the probe itself does not reset it): a long uptime with a small
+    /// `idle_seconds` is in use, with a large one it is only waiting to time out.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub idle_seconds: Option<f64>,
+    /// The session's live GPU state as `session.info`/`session.ping` report it
+    /// (`{enabled, backend, reason}`), so a GPU-free session is not read off an
+    /// older line of its append-only log.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub gpu: Option<Value>,
 }
 
 fn env_boot_timeout() -> Option<Duration> {
@@ -1014,6 +1024,8 @@ impl SessionManager {
             uptime_s: None,
             objects_count: None,
             idle_timeout_secs: Some(self.config.idle_shutdown_secs),
+            idle_seconds: None,
+            gpu: None,
         }
     }
 
@@ -1052,6 +1064,8 @@ impl SessionManager {
             uptime_s: None,
             objects_count: None,
             idle_timeout_secs: Some(self.config.idle_shutdown_secs),
+            idle_seconds: None,
+            gpu: None,
         };
         if alive && let Some(info) = self.probe(&record, probe_timeout, Some(session_id)) {
             status.running = true;
@@ -1064,6 +1078,8 @@ impl SessionManager {
                 .map(str::to_string);
             status.uptime_s = info.get("uptime_s").and_then(Value::as_f64);
             status.objects_count = info.get("objects_count").and_then(Value::as_i64);
+            status.idle_seconds = info.get("idle_seconds").and_then(Value::as_f64);
+            status.gpu = info.get("gpu").cloned();
         }
         Ok(status)
     }

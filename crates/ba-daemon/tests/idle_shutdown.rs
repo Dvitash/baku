@@ -221,6 +221,53 @@ fn idle_shutdown_zero_never_fires() {
     assert_eq!(st["idle_timeout_secs"], json!(0), "{st}");
 }
 
+/// `ba daemon status` / `ba daemon list` answer how long a session has really been
+/// unused and what its GPU state is, in `session.info`'s shape.
+#[test]
+fn status_reports_idle_seconds_and_the_gpu_state() {
+    let tmp = Tmp::new("fields");
+    let manager = manager(&tmp.0, 600, false);
+    let _cleanup = Cleanup(manager.clone());
+    let session = format!("{PREFIX}-fields");
+    let client = manager.ensure_running(&session).expect("session daemon");
+
+    let info = call(&client, "session.info", json!({}));
+    let fresh = status(&manager, &session);
+    assert_eq!(
+        fresh["gpu"], info["gpu"],
+        "daemon status gpu must be session.info's gpu, not a second shape: {fresh}"
+    );
+    assert_eq!(fresh["gpu"]["enabled"], json!(false), "{fresh}");
+    assert_eq!(fresh["gpu"]["backend"], json!("NONE"), "{fresh}");
+    assert!(
+        fresh["gpu"]["reason"].is_string(),
+        "a GPU-free session says why: {fresh}"
+    );
+    let first = fresh["idle_seconds"].as_f64().expect("idle_seconds");
+    assert!(first < 5.0, "a freshly used session is not idle: {fresh}");
+
+    // Monitoring does not count as use, so idleness grows while only status polls.
+    std::thread::sleep(Duration::from_secs(2));
+    let grown = status(&manager, &session)["idle_seconds"]
+        .as_f64()
+        .expect("idle_seconds");
+    assert!(
+        grown >= first + 1.5,
+        "idle_seconds must grow while the session is only polled: {first} -> {grown}"
+    );
+
+    // A command is use: idleness drops back.
+    call(&client, "session.info", json!({}));
+    let after = status(&manager, &session)["idle_seconds"]
+        .as_f64()
+        .expect("idle_seconds");
+    assert!(
+        after < grown,
+        "idle_seconds must drop after a command: {grown} -> {after}"
+    );
+    assert!(after < 2.0, "idle_seconds right after a command: {after}");
+}
+
 /// A long-lived client that keeps its connection open between calls (the MCP server)
 /// must survive the idle shutdown of the daemon it was talking to: its next call goes
 /// to a fresh one instead of failing.

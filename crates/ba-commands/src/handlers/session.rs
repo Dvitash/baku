@@ -32,6 +32,11 @@ pub fn idle_for() -> Duration {
     Duration::from_millis(now.saturating_sub(LAST_WORK_MS.load(Ordering::SeqCst)))
 }
 
+/// [`idle_for`] in seconds, rounded like `uptime_s`.
+pub fn idle_seconds() -> f64 {
+    (idle_for().as_secs_f64() * 1000.0).round() / 1000.0
+}
+
 pub fn map_shim_err(e: ShimError) -> CommandError {
     let code = match e.code {
         BA_ERR_NOT_FOUND => ErrorCode::NotFound,
@@ -68,6 +73,7 @@ fn handle_ping(ctx: &mut CommandContext<'_>, params: &Value) -> Result<Value, Co
         "session_id": ctx.state.session_id,
         "blender_version": ctx.engine.version(),
         "uptime_s": (ctx.state.started_at.elapsed().as_secs_f64() * 1000.0).round() / 1000.0,
+        "idle_seconds": idle_seconds(),
         "gpu": gpu,
     }))
 }
@@ -78,6 +84,7 @@ fn handle_info(ctx: &mut CommandContext<'_>, params: &Value) -> Result<Value, Co
         "pid": std::process::id(),
         "blender_version": ctx.engine.version(),
         "uptime_s": (ctx.state.started_at.elapsed().as_secs_f64() * 1000.0).round() / 1000.0,
+        "idle_seconds": idle_seconds(),
         "gpu": crate::handlers::gpu::state(ctx.engine.gpu_enabled(), false),
         "command_count": ctx.state.command_count,
         "registered_commands": ctx.registered_commands.len(),

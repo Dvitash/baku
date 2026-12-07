@@ -1564,16 +1564,19 @@ impl App {
 }
 
 /// Fields a door legitimately reports differently on two calls of the same read-only command:
-/// uptime counts wall time and command_count counts the calls themselves; pid is the process
-/// (documented in "ba describe session.ping" / "session.info"). Everything else must match.
+/// uptime and idle_seconds count wall time and command_count counts the calls themselves; pid is
+/// the process (documented in "ba describe session.ping" / "session.info"). Everything else must
+/// match.
 fn normalize(cmd: &str, mut value: Value) -> Value {
     if let Some(obj) = value.as_object_mut() {
         match cmd {
             "session.ping" => {
-                obj.remove("uptime_s");
+                for key in ["uptime_s", "idle_seconds"] {
+                    obj.remove(key);
+                }
             }
             "session.info" => {
-                for key in ["pid", "uptime_s", "command_count"] {
+                for key in ["pid", "uptime_s", "command_count", "idle_seconds"] {
                     obj.remove(key);
                 }
             }

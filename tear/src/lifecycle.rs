@@ -876,6 +876,7 @@ impl Lifecycle {
             IdleMode::Client | IdleMode::Monitor => {
                 let busy = ctx.bug("life2-busy-while-idle");
                 let monitor = matches!(mode, IdleMode::Monitor);
+                let mut idle_seen: Vec<f64> = Vec::new();
                 // The plant keeps the daemon up for good, so wait only as long as the
                 // host's per-act budget allows and report the property, not a timeout.
                 let bound = if busy {
@@ -888,7 +889,10 @@ impl Lifecycle {
                         c.ok("session.info", json!({}))?;
                     }
                     if monitor {
-                        ba_ok(&d, "M-LIFE-2@monitor", &["daemon", "status"])?;
+                        let st = ba_ok(&d, "M-LIFE-2@monitor", &["daemon", "status"])?;
+                        if let Some(idle) = st["idle_seconds"].as_f64() {
+                            idle_seen.push(idle);
+                        }
                     }
                     Ok(())
                 })?;
@@ -915,6 +919,21 @@ impl Lifecycle {
                              idle limit)"
                         ),
                     ));
+                }
+                if monitor {
+                    let grew = idle_seen.first().zip(idle_seen.last());
+                    match grew {
+                        Some((first, last)) if last > first => {}
+                        _ => {
+                            return Err(Failure::assert(
+                                "M-LIFE-2@idle_seconds",
+                                format!(
+                                    "ba daemon status must report idle_seconds growing while the \
+                                     session is only polled, saw {idle_seen:?}"
+                                ),
+                            ));
+                        }
+                    }
                 }
                 drop(c);
                 if monitor {

@@ -21,7 +21,7 @@ pub fn specs() -> Vec<CommandSpec> {
             name: "session.ping".into(),
             category: "session".into(),
             summary: "Check the daemon is alive and report Blender version, uptime and GPU status. Use session.info for file, dirty and snapshot details.".into(),
-            description: "Cheap liveness probe that never touches scene data. Without init_gpu it is a control-plane command: the daemon answers it at once, even while a job runs or others are queued. Returns the session id, the Blender version string (for example \"5.3.0\"), seconds since the daemon started, and the GPU state: gpu.enabled says whether this session has the GPU at all (python.* health blocks repeat it). With init_gpu=true it first initializes Blender's GPU module and reports backend, vendor and renderer; the call then costs several hundred milliseconds, binds VRAM and, like scene commands, runs after the jobs queued before it.".into(),
+            description: "Cheap liveness probe that never touches scene data. Without init_gpu it is a control-plane command: the daemon answers it at once, even while a job runs or others are queued. Returns the session id, the Blender version string (for example \"5.3.0\"), seconds since the daemon started, idle_seconds since the session last ran a command or job (this call does not reset it, so a monitor can tell an unused session from a busy one; the idle shutdown uses the same clock), and the GPU state: gpu.enabled says whether this session has the GPU at all (python.* health blocks repeat it). With init_gpu=true it first initializes Blender's GPU module and reports backend, vendor and renderer; the call then costs several hundred milliseconds, binds VRAM and, like scene commands, runs after the jobs queued before it.".into(),
             when_to_use: "Use as the first call of a workflow, after a transport timeout or reconnect, or before rendering to confirm the GPU is ready. Use session.info instead when you also need scene, file, snapshot, or command-metadata details; use scene.inspect or scene.validate when the question is about scene content rather than daemon health.".into(),
             side_effects: "None with init_gpu=false. init_gpu=true initializes the GPU/offscreen render context in the daemon (VRAM stays allocated until shutdown) and is a no-op if already initialized.".into(),
             cost_hint: "Cheap; init_gpu:true pays GPU setup on the first call.".into(),
@@ -43,9 +43,10 @@ pub fn specs() -> Vec<CommandSpec> {
                     "session_id": {"type": "string"},
                     "blender_version": {"type": "string", "description": "Blender version, for example '5.3.0'."},
                     "uptime_s": {"type": "number", "description": "Seconds since daemon start."},
+                    "idle_seconds": {"type": "number", "minimum": 0, "description": "Seconds since this session last ran a command or finished a job. Liveness and monitoring calls (session.ping, config.get, pool.status, job.*) do not count, so polling this does not reset it; the daemon's idle shutdown measures the same clock."},
                     "gpu": gpu_info
                 },
-                "required": ["pong", "session_id", "blender_version", "uptime_s", "gpu"]
+                "required": ["pong", "session_id", "blender_version", "uptime_s", "idle_seconds", "gpu"]
             }),
             examples: vec![
                 CommandExample { params: json!({}), note: "Liveness check without touching the GPU.".into() },
@@ -77,6 +78,7 @@ pub fn specs() -> Vec<CommandSpec> {
                     "pid": {"type": "integer", "description": "OS process id of the daemon."},
                     "blender_version": {"type": "string"},
                     "uptime_s": {"type": "number", "description": "Seconds since daemon start."},
+                    "idle_seconds": {"type": "number", "minimum": 0, "description": "Seconds since this session last ran a command or finished a job, as session.ping and ba daemon status report it (this call is itself a command, so it reports the gap before it)."},
                     "gpu": gpu_info.clone(),
                     "command_count": {"type": "integer", "description": "Commands successfully executed in this session; session.ping, job.*, config.* and pool.* are not counted."},
                     "registered_commands": {"type": "integer"},
@@ -131,7 +133,7 @@ pub fn specs() -> Vec<CommandSpec> {
                     },
                 },
                 "required": [
-                    "session_id", "pid", "blender_version", "uptime_s", "command_count",
+                    "session_id", "pid", "blender_version", "uptime_s", "idle_seconds", "command_count",
                     "registered_commands", "commands", "dirty", "filepath",
                     "current_branch", "current_snapshot", "snapshots_count", "build", "gpu", "python"
                 ]

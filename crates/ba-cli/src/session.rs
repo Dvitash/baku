@@ -83,6 +83,8 @@ fn status_json(st: &SessionStatus) -> Value {
         "started_at": st.started_at,
         "blender_version": st.blender_version,
         "uptime_s": st.uptime_s,
+        "idle_seconds": st.idle_seconds,
+        "gpu": st.gpu,
     })
 }
 
