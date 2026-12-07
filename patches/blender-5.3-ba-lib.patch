@@ -754,10 +754,10 @@ index 75b66379..a1e98c36 100644
          TARGETS blender_cpu_check
 diff --git a/source/creator/ba_shim.cc b/source/creator/ba_shim.cc
 new file mode 100644
-index 00000000..542dfddc
+index 00000000..f782aa7d
 --- /dev/null
 +++ b/source/creator/ba_shim.cc
-@@ -0,0 +1,2994 @@
+@@ -0,0 +1,2997 @@
 +/* SPDX-FileCopyrightText: 2026 blender-agent contributors
 + * SPDX-License-Identifier: GPL-3.0-or-later
 + */
@@ -1261,6 +1261,26 @@ index 00000000..542dfddc
 +  return out;
 +}
 +
++template<typename T> static std::string json_num_impl(T v)
++{
++  if (!std::isfinite(v)) {
++    return "null";
++  }
++  char buf[32];
++  const std::to_chars_result res = std::to_chars(buf, buf + sizeof(buf), v);
++  return std::string(buf, res.ptr);
++}
++
++std::string json_num(double v)
++{
++  return json_num_impl(v);
++}
++
++std::string json_num(float v)
++{
++  return json_num_impl(v);
++}
++
 +bContext *require_ctx()
 +{
 +  if (!g_initialized) {
@@ -1437,26 +1457,12 @@ index 00000000..542dfddc
 +    case IDP_INT:
 +      ss << IDP_int_get(prop);
 +      break;
-+    case IDP_FLOAT: {
-+      double v = static_cast<double>(IDP_float_get(prop));
-+      if (std::isfinite(v)) {
-+        ss << v;
-+      }
-+      else {
-+        ss << "null";
-+      }
++    case IDP_FLOAT:
++      ss << json_num(IDP_float_get(prop));
 +      break;
-+    }
-+    case IDP_DOUBLE: {
-+      double v = IDP_double_get(prop);
-+      if (std::isfinite(v)) {
-+        ss << v;
-+      }
-+      else {
-+        ss << "null";
-+      }
++    case IDP_DOUBLE:
++      ss << json_num(IDP_double_get(prop));
 +      break;
-+    }
 +    case IDP_BOOLEAN:
 +      ss << (IDP_bool_get(prop) ? "true" : "false");
 +      break;
@@ -1472,26 +1478,19 @@ index 00000000..542dfddc
 +      const void *data = IDP_array_voidp_get(prop);
 +      for (int i = 0; i < prop->len; ++i) {
 +        if (i) ss << ",";
-+        double v = 0.0;
 +        switch (prop->subtype) {
 +          case IDP_INT:
 +            ss << static_cast<const int *>(data)[i];
-+            continue;
++            break;
 +          case IDP_BOOLEAN:
 +            ss << (static_cast<const int8_t *>(data)[i] ? "true" : "false");
-+            continue;
++            break;
 +          case IDP_FLOAT:
-+            v = static_cast<const float *>(data)[i];
++            ss << json_num(static_cast<const float *>(data)[i]);
 +            break;
 +          default:
-+            v = static_cast<const double *>(data)[i];
++            ss << json_num(static_cast<const double *>(data)[i]);
 +            break;
-+        }
-+        if (std::isfinite(v)) {
-+          ss << v;
-+        }
-+        else {
-+          ss << "null";
 +        }
 +      }
 +      ss << "]";
@@ -2964,9 +2963,7 @@ index 00000000..542dfddc
 +
 +BA_API int32_t ba_rna_set_f64(const char *path, double value)
 +{
-+  std::ostringstream ss;
-+  ss << value;
-+  return ba_rna_set_any_json(path, ss.str().c_str(), nullptr);
++  return ba_rna_set_any_json(path, json_num(value).c_str(), nullptr);
 +}
 +
 +BA_API int32_t ba_rna_set_i32(const char *path, int32_t value)
@@ -2995,7 +2992,7 @@ index 00000000..542dfddc
 +  ss << "[";
 +  for (uint32_t i = 0; i < len; ++i) {
 +    if (i > 0) ss << ",";
-+    ss << values[i];
++    ss << json_num(values[i]);
 +  }
 +  ss << "]";
 +  return ba_rna_set_any_json(path, ss.str().c_str(), nullptr);
@@ -3062,9 +3059,12 @@ index 00000000..542dfddc
 +    ss << "{"
 +       << "\"name\":" << json_escape(ob->id.name + 2) << ","
 +       << "\"type\":" << json_escape(object_type_name(ob->type)) << ","
-+       << "\"location\":[" << ob->loc[0] << "," << ob->loc[1] << "," << ob->loc[2] << "],"
-+       << "\"rotation_euler\":[" << ob->rot[0] << "," << ob->rot[1] << "," << ob->rot[2] << "],"
-+       << "\"scale\":[" << ob->scale[0] << "," << ob->scale[1] << "," << ob->scale[2] << "],"
++       << "\"location\":[" << json_num(ob->loc[0]) << "," << json_num(ob->loc[1]) << ","
++       << json_num(ob->loc[2]) << "],"
++       << "\"rotation_euler\":[" << json_num(ob->rot[0]) << "," << json_num(ob->rot[1]) << ","
++       << json_num(ob->rot[2]) << "],"
++       << "\"scale\":[" << json_num(ob->scale[0]) << "," << json_num(ob->scale[1]) << ","
++       << json_num(ob->scale[2]) << "],"
 +       << "\"parent\":" << (ob->parent ? json_escape(ob->parent->id.name + 2) : "null") << ","
 +       << "\"modifiers_count\":" << BLI_listbase_count(&ob->modifiers) << ","
 +       << "\"drivers_count\":" << (ob->adt ? BLI_listbase_count(&ob->adt->drivers) : 0) << ","
@@ -3117,9 +3117,12 @@ index 00000000..542dfddc
 +       << "\"type\":" << json_escape(object_type_name(ob->type)) << ","
 +       << "\"data\":"
 +       << (ob->data ? json_escape(static_cast<const ID *>(ob->data)->name + 2) : "null") << ","
-+       << "\"location\":[" << ob->loc[0] << "," << ob->loc[1] << "," << ob->loc[2] << "],"
-+       << "\"rotation_euler\":[" << ob->rot[0] << "," << ob->rot[1] << "," << ob->rot[2] << "],"
-+       << "\"scale\":[" << ob->scale[0] << "," << ob->scale[1] << "," << ob->scale[2] << "],"
++       << "\"location\":[" << json_num(ob->loc[0]) << "," << json_num(ob->loc[1]) << ","
++       << json_num(ob->loc[2]) << "],"
++       << "\"rotation_euler\":[" << json_num(ob->rot[0]) << "," << json_num(ob->rot[1]) << ","
++       << json_num(ob->rot[2]) << "],"
++       << "\"scale\":[" << json_num(ob->scale[0]) << "," << json_num(ob->scale[1]) << ","
++       << json_num(ob->scale[2]) << "],"
 +       << "\"parent\":" << (ob->parent ? json_escape(ob->parent->id.name + 2) : "null") << ","
 +       << "\"hide_viewport\":" << ((ob->visibility_flag & OB_HIDE_VIEWPORT) ? "true" : "false") << ","
 +       << "\"hide_render\":" << ((ob->visibility_flag & OB_HIDE_RENDER) ? "true" : "false") << ",";
@@ -6754,10 +6757,10 @@ index 00000000..2f168b0f
 +}  // namespace blender::ba_internal
 diff --git a/source/creator/ba_shim_internal.hh b/source/creator/ba_shim_internal.hh
 new file mode 100644
-index 00000000..014b2f14
+index 00000000..68df86c3
 --- /dev/null
 +++ b/source/creator/ba_shim_internal.hh
-@@ -0,0 +1,100 @@
+@@ -0,0 +1,104 @@
 +/* SPDX-FileCopyrightText: 2026 blender-agent contributors
 + * SPDX-License-Identifier: GPL-3.0-or-later
 + */
@@ -6766,6 +6769,7 @@ index 00000000..014b2f14
 +
 +#include "ba_shim.h"
 +
++#include <charconv>
 +#include <cmath>
 +#include <cstdio>
 +#include <cstdlib>
@@ -6795,6 +6799,9 @@ index 00000000..014b2f14
 +void set_error(const std::string &msg);
 +char *dup_cstr(const std::string &s);
 +std::string json_escape(const char *raw);
++/** Shortest round-trip JSON number (a whole value as an integer, 3.0 as 3); null if not finite. */
++std::string json_num(double v);
++std::string json_num(float v);
 +bContext *require_ctx();
 +Object *find_object(Main *bmain, const char *name);
 +const char *object_type_name(short type);
