@@ -9388,10 +9388,10 @@ index 00000000..b8361553
 +}  // extern "C"
 diff --git a/source/creator/ba_shim_rna.cc b/source/creator/ba_shim_rna.cc
 new file mode 100644
-index 00000000..205280bb
+index 00000000..1113e9f6
 --- /dev/null
 +++ b/source/creator/ba_shim_rna.cc
-@@ -0,0 +1,1837 @@
+@@ -0,0 +1,1857 @@
 +/* SPDX-FileCopyrightText: 2026 blender-agent contributors
 + * SPDX-License-Identifier: GPL-3.0-or-later
 + *
@@ -10469,8 +10469,17 @@ index 00000000..205280bb
 +  *out = {};
 +  const PropertyType t = RNA_property_type(parm);
 +  const int flag = RNA_property_flag(parm);
-+  if (RNA_property_array_check(parm) && !(flag & PROP_DYNAMIC)) {
-+    const int len = RNA_property_array_length(self, parm);
++  /* A dynamic output (a string or an array the function sizes) is a ParameterDynAlloc: the length
++   * and the buffer the function allocated, which RNA_parameter_list_free releases after the call. */
++  const bool dynamic = (flag & PROP_DYNAMIC) != 0;
++  int dyn_len = 0;
++  if (dynamic) {
++    const ParameterDynAlloc *alloc = static_cast<const ParameterDynAlloc *>(data);
++    dyn_len = int(alloc->array_tot);
++    data = alloc->array;
++  }
++  if (RNA_property_array_check(parm)) {
++    const int len = data ? (dynamic ? dyn_len : RNA_property_array_length(self, parm)) : 0;
 +    g_arr.resize(static_cast<size_t>(len));
 +    for (int i = 0; i < len; i++) {
 +      switch (t) {
@@ -10506,8 +10515,10 @@ index 00000000..205280bb
 +      out->num = *static_cast<float *>(data);
 +      break;
 +    case PROP_STRING: {
-+      const char *s = (flag & PROP_THICK_WRAP) ? static_cast<const char *>(data) :
-+                                                *static_cast<const char **>(data);
++      /* Dynamic: data is the string the function allocated, not a pointer to it. */
++      const char *s = (dynamic || (flag & PROP_THICK_WRAP)) ?
++                          static_cast<const char *>(data) :
++                          (data ? *static_cast<const char **>(data) : nullptr);
 +      g_str = s ? s : "";
 +      out->tag = BA_RNA_STRING;
 +      out->str = g_str.c_str();
@@ -11180,13 +11191,22 @@ index 00000000..205280bb
 +        return BA_ERR_INVALID_STATE;
 +      }
 +      if (target->coll || !target->ptr.type || !RNA_struct_is_ID(target->ptr.type) ||
-+          !is_main_id(target->ptr))
++          !target->ptr.data)
 +      {
 +        fail(type_name(*h) + "['" + key + "'] = ...: only data-blocks (IDs) can be stored, not " +
 +             type_name(*target));
 +        return BA_ERR_INVALID_ARG;
 +      }
-+      t.id = static_cast<ID *>(target->ptr.data);
++      ID *id = static_cast<ID *>(target->ptr.data);
++      /* An ID property keeps a bare ID *: an evaluated copy, a temporary (to_mesh) or an embedded
++       * ID would dangle as soon as its owner drops it, so only IDs in this file can be stored. */
++      if (outside_main(id)) {
++        fail(type_name(*h) + "['" + key + "'] = ...: " + type_name(*target) +
++             " is evaluated, temporary or embedded data, not a data-block of this file; store the "
++             "original instead");
++        return BA_ERR_INVALID_ARG;
++      }
++      t.id = id;
 +      made = IDP_New(IDP_ID, &t, key);
 +      break;
 +    }

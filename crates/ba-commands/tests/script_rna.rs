@@ -887,3 +887,83 @@ fn rna_shim_safety_uaf_type_confusion_preferences_files_and_eval_collections() {
         assert_eq!(out["insp_loc"], json!([7, 8, 9]), "{out}");
     });
 }
+
+/// Outputs RNA sizes at call time (dynamic strings and arrays) come back whole: the shim read the
+/// length of their ParameterDynAlloc as a pointer, which closed the daemon's socket.
+#[test]
+fn dynamic_string_and_array_outputs() {
+    shared_engine(false, |eng| {
+        if !rna_available() {
+            return;
+        }
+        let mut s = Session::new(eng);
+        let out = s.run(
+            r#"
+            const t = D.texts.new("DynText");
+            t.from_string("hello");
+            const me = D.meshes.new("dyn_me");
+            me.vertices.add(4);
+            const ob = D.objects.new("dyn_ob", me);
+            C.scene.collection.objects.link(ob);
+            const basis = ob.shape_key_add({name: "Basis"});
+            const normals = basis.normals_vertex_get();
+            return {
+              text: t.as_string(),
+              lines: t.lines.length,
+              normals_len: normals.length,
+              normals_numbers: normals.every((n) => typeof n === "number"),
+            };
+            "#,
+        );
+        assert_eq!(out["text"], json!("hello"), "{out}");
+        assert_eq!(out["lines"], json!(1), "{out}");
+        // 3 floats per vertex, not one scalar read out of the dynamic allocation's header.
+        assert_eq!(out["normals_len"], json!(12), "{out}");
+        assert_eq!(out["normals_numbers"], json!(true), "{out}");
+    });
+}
+
+/// An ID property holds a bare ID pointer, so only data-blocks of this file can be stored: an
+/// evaluated copy or a to_mesh() result would dangle as soon as its owner dropped it.
+#[test]
+fn id_properties_refuse_evaluated_and_temporary_ids() {
+    shared_engine(false, |eng| {
+        if !rna_available() {
+            return;
+        }
+        let mut s = Session::new(eng);
+        let out = s.run(
+            r#"
+            const me = D.meshes.new("idp_me");
+            me.vertices.add(3);
+            const cube = D.objects.new("idp_ob", me);
+            C.scene.collection.objects.link(cube);
+            const fail = (f) => { try { f(); return "no error"; } catch (e) { return [e.code, e.message]; } };
+            const dg = C.evaluated_depsgraph_get();
+            const ev = cube.evaluated_get(dg);
+            const tmp = ev.to_mesh();
+            const temp_mesh = fail(() => { cube["bad"] = tmp; });
+            const evaluated = fail(() => { cube["also"] = ev; });
+            ev.to_mesh_clear();
+            cube["ok"] = me;
+            return {
+              temp_mesh_code: temp_mesh[0], temp_mesh_msg: temp_mesh[1],
+              evaluated_code: evaluated[0],
+              keys: cube.keys(), stored: cube["ok"].name, dangling: cube["bad"] === undefined,
+            };
+            "#,
+        );
+        assert_eq!(out["temp_mesh_code"], json!("RNA_TYPE"), "{out}");
+        assert!(
+            out["temp_mesh_msg"]
+                .as_str()
+                .unwrap_or_default()
+                .contains("temporary"),
+            "{out}"
+        );
+        assert_eq!(out["evaluated_code"], json!("RNA_TYPE"), "{out}");
+        assert_eq!(out["keys"], json!(["ok"]), "{out}");
+        assert_eq!(out["stored"], json!("idp_me"), "{out}");
+        assert_eq!(out["dangling"], json!(true), "{out}");
+    });
+}
