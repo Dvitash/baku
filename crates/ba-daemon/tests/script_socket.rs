@@ -1,6 +1,7 @@
 //! script.run over the daemon socket (cargo feature "script"): one request runs many
 //! commands in-process; a background script.run is a job; an uncaught command error keeps
-//! its code. GPU-free: the daemon runs on this test's main thread with init_gpu = false.
+//! its code; concurrent clients, plain requests and mid-call cancels share one session.
+//! GPU-free: the daemon runs on this test's main thread with init_gpu = false.
 #![cfg(feature = "script")]
 
 use ba_daemon::ServerOptions;
@@ -129,7 +130,88 @@ fn client_scenario(socket: &Path) {
     }
     // The session still serves requests afterwards.
     ok(&mut stream, "scene.object_inspect", json!({"name": "E2"}));
+    concurrent_clients(socket);
+    ok(&mut stream, "scene.object_inspect", json!({"name": "E2"}));
     ok(&mut stream, "session.shutdown", json!({}));
+}
+
+/// A background script whose every call is a large `bulk.mesh_upload`, so a cancel mostly
+/// lands while one of its calls is running on the actor.
+const SLOW_CALLS: &str = "await ba.object.create({type: 'plane', name: params.name});
+const n = 300, positions = new Float32Array((n + 1) * (n + 1) * 3);
+for (let y = 0; y <= n; y++) for (let x = 0; x <= n; x++) positions.set([x, y, 0], (y * (n + 1) + x) * 3);
+const face_vertices = new Int32Array(n * n * 4), face_sizes = new Int32Array(n * n).fill(4);
+for (let y = 0; y < n; y++) for (let x = 0; x < n; x++) {
+  const v = y * (n + 1) + x;
+  face_vertices.set([v, v + 1, v + n + 2, v + n + 1], (y * n + x) * 4);
+}
+while (true) await bulk.mesh_upload({object: params.name, positions, face_vertices, face_sizes});";
+
+/// Several connections at once: foreground scripts from four clients, plain requests from
+/// another while they run, and background scripts cancelled mid-call from a third. Every
+/// script keeps its own result and the session keeps serving.
+fn concurrent_clients(socket: &Path) {
+    let mut workers: Vec<thread::JoinHandle<()>> = (0..4)
+        .map(|client| {
+            let socket = socket.to_path_buf();
+            thread::spawn(move || {
+                let mut stream = connect(&socket);
+                for round in 0..3 {
+                    let out = ok(
+                        &mut stream,
+                        "script.run",
+                        json!({
+                            "code": "for (let k = 0; k < 10; k++) await ba.object.create({type: 'empty', name: params.prefix + k});\nreturn (await ba.scene.inspect({})).objects.filter(o => o.name.startsWith(params.prefix)).length",
+                            "params": {"prefix": format!("C{client}_{round}_")}
+                        }),
+                    );
+                    assert_eq!(out["result"], json!(10), "{out}");
+                    assert_eq!(out["calls"]["count"], json!(11), "{out}");
+                }
+            })
+        })
+        .collect();
+    let plain_socket = socket.to_path_buf();
+    workers.push(thread::spawn(move || {
+        let mut stream = connect(&plain_socket);
+        for k in 0..20 {
+            let name = format!("P{k}");
+            ok(
+                &mut stream,
+                "object.create",
+                json!({"type": "empty", "name": name}),
+            );
+            let found = ok(&mut stream, "scene.object_inspect", json!({"name": name}));
+            assert_eq!(found["name"], json!(name));
+        }
+    }));
+    let cancel_socket = socket.to_path_buf();
+    workers.push(thread::spawn(move || {
+        let mut stream = connect(&cancel_socket);
+        // Building the arrays takes about half a second in a debug build; cancel after that.
+        for (round, delay_ms) in [600u64, 800, 1000].into_iter().enumerate() {
+            let job = ok(
+                &mut stream,
+                "script.run",
+                json!({"code": SLOW_CALLS, "params": {"name": format!("Grid{round}")}, "background": true}),
+            );
+            thread::sleep(Duration::from_millis(delay_ms));
+            ok(&mut stream, "job.cancel", json!({"job_id": job["job_id"]}));
+            let done = ok(
+                &mut stream,
+                "job.wait",
+                json!({"job_id": job["job_id"], "timeout_ms": 15000}),
+            );
+            assert_eq!(done["state"], json!("cancelled"), "{done}");
+        }
+    }));
+    let panics: Vec<_> = workers
+        .into_iter()
+        .filter_map(|worker| worker.join().err())
+        .collect();
+    if let Some(panic) = panics.into_iter().next() {
+        std::panic::resume_unwind(panic);
+    }
 }
 
 #[test]

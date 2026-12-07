@@ -1,25 +1,26 @@
 //! script.run: a JavaScript program calls ba commands in-process (cargo feature "script"),
-//! with the socket's validation and errors, counted calls, logs and limits. GPU-free.
+//! with the socket's validation and errors, counted calls, logs and limits. GPU-free. Tests run
+//! on parallel harness threads against the process's one engine (blender_sys::shared_engine).
 #![cfg(feature = "script")]
 
 use ba_commands::{HandlerRegistry, SessionState};
 use ba_protocol::{BaConfig, CommandError};
 use ba_spec::SpecRegistry;
-use blender_sys::BlenderEngine;
+use blender_sys::{BlenderEngine, shared_engine};
 use serde_json::{Value, json};
 
-struct Session {
-    eng: BlenderEngine,
+struct Session<'a> {
+    eng: &'a BlenderEngine,
     handlers: HandlerRegistry,
     specs: SpecRegistry,
     state: SessionState,
     cfg: BaConfig,
 }
 
-impl Session {
-    fn new() -> Self {
+impl<'a> Session<'a> {
+    fn new(eng: &'a BlenderEngine) -> Self {
         let mut session = Self {
-            eng: BlenderEngine::init_default(false).expect("ba_init failed"),
+            eng,
             handlers: HandlerRegistry::new(),
             specs: SpecRegistry::load_all(),
             state: SessionState::new("teartest-script-run"),
@@ -36,7 +37,7 @@ impl Session {
         self.handlers.dispatch(
             cmd,
             &params,
-            &self.eng,
+            self.eng,
             &mut self.state,
             &mut self.cfg,
             &self.specs,
@@ -55,7 +56,11 @@ impl Session {
 
 #[test]
 fn script_run_calls_commands_reports_calls_and_errors() {
-    let mut s = Session::new();
+    shared_engine(false, calls_commands_reports_calls_and_errors);
+}
+
+fn calls_commands_reports_calls_and_errors(eng: &BlenderEngine) {
+    let mut s = Session::new(eng);
 
     // Loop over caller data, read back, log; every call is counted per command.
     let out = s.ok(
@@ -298,4 +303,53 @@ fn script_run_calls_commands_reports_calls_and_errors() {
         .script("const [a, b] = await Promise.all([ba.scene.object_inspect({name: 'A'}), ba.scene.object_inspect({name: 'B'})]); return [a.name, b.name]")
         .expect("Promise.all");
     assert_eq!(out["result"], json!(["A", "B"]), "{out}");
+}
+
+/// Scripts started together from several threads all run on the one engine, one at a time,
+/// each with its own result.
+#[test]
+fn concurrent_scripts_share_one_engine() {
+    let workers: Vec<_> = (0..8)
+        .map(|i| {
+            std::thread::spawn(move || {
+                shared_engine(false, move |eng| {
+                    Session::new(eng).ok(
+                        "script.run",
+                        json!({
+                            "code": "for (let k = 0; k < 10; k++) await ba.object.create({type: 'empty', name: params.prefix + k});\nreturn (await ba.scene.inspect({})).objects.filter(o => o.name.startsWith(params.prefix)).length",
+                            "params": {"prefix": format!("W{i}_")}
+                        }),
+                    )
+                })
+            })
+        })
+        .collect();
+    for worker in workers {
+        let out = worker.join().expect("worker");
+        assert_eq!(out["result"], json!(10), "{out}");
+        assert_eq!(out["calls"]["count"], json!(11), "{out}");
+    }
+}
+
+/// A timeout that lands while the program is in the middle of its calls ends the run with
+/// TIMEOUT; the engine keeps serving afterwards.
+#[test]
+fn timeout_during_calls_leaves_the_engine_serving() {
+    shared_engine(false, |eng| {
+        let mut s = Session::new(eng);
+        for _ in 0..5 {
+            let err = s
+                .call(
+                    "script.run",
+                    json!({"code": "while (true) await ba.object.create({type: 'cube'});", "timeout_ms": 150}),
+                )
+                .expect_err("timeout");
+            assert_eq!(err.code.as_str(), "TIMEOUT", "{err:?}");
+        }
+        let out = s.ok(
+            "script.run",
+            json!({"code": "return (await ba.scene.inspect({type_filter: ['MESH']})).objects.length"}),
+        );
+        assert!(out["result"].as_u64().unwrap() > 5, "{out}");
+    });
 }

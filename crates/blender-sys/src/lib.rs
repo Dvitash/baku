@@ -358,17 +358,58 @@ unsafe fn take_owned_string(ptr: *mut c_char) -> String {
 /// Whether `ba_init` was asked to bring up the GPU backend (Vulkan/Cycles GPU devices).
 static GPU_ENABLED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
-/// Safe RAII handle to the in-process Blender engine (main thread only).
+/// Where this process is in Blender's one life: `ba_init` is not reentrant, and Blender
+/// cannot be brought up again after `ba_shutdown`.
+#[derive(Clone, Copy, PartialEq)]
+enum EngineLife {
+    Fresh,
+    Live,
+    ShutDown,
+}
+
+static ENGINE_LIFE: std::sync::Mutex<EngineLife> = std::sync::Mutex::new(EngineLife::Fresh);
+
+fn engine_life() -> std::sync::MutexGuard<'static, EngineLife> {
+    ENGINE_LIFE
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+}
+
+/// Safe RAII handle to the in-process Blender engine: one per process, used and dropped on
+/// the thread that created it (neither `Send` nor `Sync`).
 pub struct BlenderEngine {
-    _private: (),
+    _thread_bound: std::marker::PhantomData<*const ()>,
 }
 
 impl BlenderEngine {
+    /// Bring Blender up on this thread. Concurrent calls are serialised; a second engine while
+    /// one is live, or any engine after one was dropped, is refused with BA_ERR_INVALID_STATE.
     pub fn init(program_path: impl AsRef<Path>, init_gpu: bool) -> Result<Self> {
+        let mut life = engine_life();
+        let refused = |message: &str| ShimError {
+            code: BA_ERR_INVALID_STATE,
+            message: message.to_string(),
+        };
+        match *life {
+            EngineLife::Live => {
+                return Err(refused(
+                    "a BlenderEngine is already live in this process; Blender runs once per process, so share that engine (blender_sys::shared_engine in tests)",
+                ));
+            }
+            EngineLife::ShutDown => {
+                return Err(refused(
+                    "this process already shut Blender down; it cannot be initialised again in the same process",
+                ));
+            }
+            EngineLife::Fresh => {}
+        }
         let c_prog = cstr(&program_path.as_ref().to_string_lossy())?;
         check(unsafe { ba_init(c_prog.as_ptr(), if init_gpu { 1 } else { 0 }) })?;
+        *life = EngineLife::Live;
         GPU_ENABLED.store(init_gpu, std::sync::atomic::Ordering::Relaxed);
-        Ok(Self { _private: () })
+        Ok(Self {
+            _thread_bound: std::marker::PhantomData,
+        })
     }
 
     /// Whether this process was initialised with the GPU (`init(.., true)`).
@@ -938,6 +979,98 @@ impl BlenderEngine {
 
 impl Drop for BlenderEngine {
     fn drop(&mut self) {
+        let mut life = engine_life();
         unsafe { ba_shutdown() };
+        *life = EngineLife::ShutDown;
+    }
+}
+
+/// Run `f` with this process's shared engine, for test binaries whose tests run in parallel:
+/// one engine, created by the first call and kept by one thread for the rest of the process,
+/// so Blender keeps the thread it was initialised on and calls run one at a time. A panic in
+/// `f` resumes on the caller. Every call must ask for the same `init_gpu`. The engine shuts
+/// down on its thread when the process exits.
+pub fn shared_engine<R, F>(init_gpu: bool, f: F) -> R
+where
+    R: Send + 'static,
+    F: FnOnce(&BlenderEngine) -> R + Send + 'static,
+{
+    use std::sync::OnceLock;
+    use std::sync::mpsc::{self, Sender};
+    use std::time::Duration;
+    enum Msg {
+        Run(Box<dyn FnOnce(&BlenderEngine) + Send>),
+        Exit(Sender<()>),
+    }
+    type Shared = std::result::Result<(Sender<Msg>, bool), String>;
+    static SHARED: OnceLock<Shared> = OnceLock::new();
+
+    extern "C" fn shut_down_at_exit() {
+        if let Some(Ok((tasks, _))) = SHARED.get() {
+            let (done, exited) = mpsc::channel();
+            if tasks.send(Msg::Exit(done)).is_ok() {
+                let _ = exited.recv_timeout(Duration::from_secs(30));
+            }
+        }
+    }
+
+    let shared = SHARED.get_or_init(|| {
+        let (tasks, queue) = mpsc::channel::<Msg>();
+        let (ready, started) = mpsc::channel();
+        let spawned = std::thread::Builder::new()
+            .name("blender".into())
+            .spawn(move || match BlenderEngine::init_default(init_gpu) {
+                Ok(engine) => {
+                    let _ = ready.send(Ok(()));
+                    for msg in queue {
+                        match msg {
+                            Msg::Run(task) => task(&engine),
+                            Msg::Exit(done) => {
+                                drop(engine);
+                                let _ = done.send(());
+                                // Never end this thread: its thread-local destructors would
+                                // race the exiting process's static ones.
+                                loop {
+                                    std::thread::park();
+                                }
+                            }
+                        }
+                    }
+                }
+                Err(error) => {
+                    let _ = ready.send(Err(error.to_string()));
+                }
+            });
+        match spawned.map_err(|e| e.to_string()).and_then(|_| {
+            started
+                .recv()
+                .unwrap_or_else(|_| Err("the engine thread ended".into()))
+        }) {
+            Ok(()) => {
+                // Registered after ba_init, so it runs before Blender's own exit handlers.
+                unsafe { libc::atexit(shut_down_at_exit) };
+                Ok((tasks, init_gpu))
+            }
+            Err(error) => Err(format!("shared engine: ba_init failed: {error}")),
+        }
+    });
+    let (tasks, shared_gpu) = match shared {
+        Ok(shared) => shared,
+        Err(error) => panic!("{error}"),
+    };
+    assert_eq!(
+        *shared_gpu, init_gpu,
+        "the shared engine was initialised with init_gpu = {shared_gpu}; run tests that need the other setting in their own process (GPU tests with --ignored)"
+    );
+    let (reply, answer) = mpsc::channel();
+    tasks
+        .send(Msg::Run(Box::new(move |engine: &BlenderEngine| {
+            let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| f(engine)));
+            let _ = reply.send(outcome);
+        })))
+        .expect("the shared engine thread is gone");
+    match answer.recv().expect("the shared engine thread is gone") {
+        Ok(value) => value,
+        Err(panic) => std::panic::resume_unwind(panic),
     }
 }
