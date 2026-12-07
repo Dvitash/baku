@@ -527,6 +527,102 @@ fn numbers_equal(x: &serde_json::Number, y: &serde_json::Number) -> bool {
     }
 }
 
+/// Values a run set that an existing F-curve or driver overrides: the datablock holds them now,
+/// but the next evaluation (a render, a frame change, a reopened save) replaces them with the
+/// animated value, so a run that reported success would leave the scene in another state.
+///
+/// Reported for objects that existed before the run (an object the run created cannot have had
+/// a curve before it) and only for a channel whose curve the run did not touch, so the
+/// write-then-key idiom (set a value, then key it) is not flagged. The caller skips the check
+/// when the run left the scene on another frame: animation then writes every animated channel
+/// of its own accord and the diff cannot tell those values from the run's.
+pub fn overridden_writes(diff: &Value, after: &Value) -> Vec<Value> {
+    let mut out = Vec::new();
+    let Some(modified) = diff.get("modified").and_then(Value::as_object) else {
+        return out;
+    };
+    for (name, fields) in modified {
+        let Some(fields) = fields.as_object() else {
+            continue;
+        };
+        let object = after
+            .get("objects")
+            .and_then(|objects| objects.get(name))
+            .unwrap_or(&Value::Null);
+        for (field, change) in fields {
+            let Some((data_path, indices)) = written_channel(field, change) else {
+                continue;
+            };
+            // The run keyed or drove this channel itself: its value is the one it asked for.
+            if fields.keys().any(|touched| {
+                touched
+                    .strip_prefix("fcurves.")
+                    .or_else(|| touched.strip_prefix("drivers."))
+                    .is_some_and(|key| curve_key_path(key) == data_path)
+            }) {
+                continue;
+            }
+            for kind in ["fcurves", "drivers"] {
+                if let Some(index) = overriding_curve(object.get(kind), &data_path, &indices) {
+                    out.push(json!({
+                        "object": name,
+                        "field": field,
+                        "data_path": data_path,
+                        "index": index,
+                        "overridden_by": if kind == "drivers" { "driver" } else { "fcurve" },
+                        "after": change.get("after").cloned().unwrap_or(Value::Null),
+                    }));
+                    break;
+                }
+            }
+        }
+    }
+    out
+}
+
+/// A changed digest field as an RNA data path and the array indices whose value changed
+/// (empty for a scalar). None for fields that are not a written value (the curve lists, the
+/// object's type, its parent, its mesh counts, ...).
+fn written_channel(field: &str, change: &Value) -> Option<(String, Vec<i64>)> {
+    let data_path = match field {
+        "location" | "rotation_euler" | "scale" => field.to_string(),
+        _ => format!("[\"{}\"]", field.strip_prefix("custom_props.")?),
+    };
+    let mut indices = Vec::new();
+    if let (Some(before), Some(after)) = (
+        change.get("before").and_then(Value::as_array),
+        change.get("after").and_then(Value::as_array),
+    ) {
+        for (index, (a, b)) in before.iter().zip(after).enumerate() {
+            if !values_equal(a, b) {
+                indices.push(index as i64);
+            }
+        }
+        if indices.is_empty() {
+            return None;
+        }
+    }
+    Some((data_path, indices))
+}
+
+/// The array index of a curve on `data_path` that covers one of `indices` (-1 when the curve
+/// covers every index, or the changed value is a scalar), else None.
+fn overriding_curve(curves: Option<&Value>, data_path: &str, indices: &[i64]) -> Option<i64> {
+    curves
+        .and_then(Value::as_array)?
+        .iter()
+        .filter(|curve| curve.get("data_path").and_then(Value::as_str) == Some(data_path))
+        .map(|curve| curve.get("index").and_then(Value::as_i64).unwrap_or(-1))
+        .find(|index| *index < 0 || indices.is_empty() || indices.contains(index))
+}
+
+/// The data path of a `curve_map` key ('location[2]' -> 'location').
+fn curve_key_path(key: &str) -> &str {
+    key.split_once('[')
+        .filter(|(path, _)| !path.is_empty())
+        .map_or(key, |(path, _)| path)
+}
+
 #[cfg(test)]
 mod tests {
     use super::compute_digest_diff;
@@ -775,5 +871,59 @@ mod tests {
         );
         assert_eq!(diff["summary"]["material_field_changes"], 1);
         assert_eq!(diff["summary"]["total_changes"], 1);
+    }
+
+    /// A value an existing F-curve overrides is reported; the write-then-key idiom is not.
+    #[test]
+    fn overridden_writes_reports_what_animation_replaces() {
+        let before = json!({"objects": {"a": {"location": [0.0, 0.0, 0.0], "fcurves": [{"data_path": "location", "index": 2, "keys": 3, "digest": 1}]}}});
+        let after = json!({"objects": {"a": {"location": [0.0, 0.0, 9.0], "fcurves": [{"data_path": "location", "index": 2, "keys": 3, "digest": 1}]}}});
+        let diff = compute_digest_diff(&before, &after);
+        let overridden = super::overridden_writes(&diff, &after);
+        assert_eq!(overridden.len(), 1, "{overridden:?}");
+        assert_eq!(overridden[0]["object"], json!("a"));
+        assert_eq!(overridden[0]["data_path"], json!("location"));
+        assert_eq!(overridden[0]["overridden_by"], json!("fcurve"));
+        assert_eq!(overridden[0]["index"], json!(2));
+    }
+
+    /// Another index of the same channel is not covered by the curve.
+    #[test]
+    fn overridden_writes_ignores_an_unanimated_index() {
+        let before = json!({"objects": {"a": {"location": [0.0, 0.0, 0.0], "fcurves": [{"data_path": "location", "index": 2, "keys": 3, "digest": 1}]}}});
+        let after = json!({"objects": {"a": {"location": [5.0, 0.0, 0.0], "fcurves": [{"data_path": "location", "index": 2, "keys": 3, "digest": 1}]}}});
+        let diff = compute_digest_diff(&before, &after);
+        assert!(super::overridden_writes(&diff, &after).is_empty());
+    }
+
+    /// Keying the channel in the same run is the fix, not the bug: not reported.
+    #[test]
+    fn overridden_writes_allows_write_then_key() {
+        let before = json!({"objects": {"a": {"location": [0.0, 0.0, 0.0], "fcurves": []}}});
+        let after = json!({"objects": {"a": {"location": [0.0, 0.0, 9.0], "fcurves": [{"data_path": "location", "index": 2, "keys": 1, "digest": 7}]}}});
+        let diff = compute_digest_diff(&before, &after);
+        assert!(super::overridden_writes(&diff, &after).is_empty());
+    }
+
+    /// A driven custom property reports the driver.
+    #[test]
+    fn overridden_writes_reports_a_driven_custom_property() {
+        let curve = json!([{"data_path": "[\"rot\"]", "index": 0, "expression": "v", "is_simple": true, "is_valid": true}]);
+        let before = json!({"objects": {"c": {"custom_props": {"rot": 180.0}, "drivers": curve}}});
+        let after = json!({"objects": {"c": {"custom_props": {"rot": 42.0}, "drivers": curve}}});
+        let diff = compute_digest_diff(&before, &after);
+        let overridden = super::overridden_writes(&diff, &after);
+        assert_eq!(overridden.len(), 1, "{overridden:?}");
+        assert_eq!(overridden[0]["field"], json!("custom_props.rot"));
+        assert_eq!(overridden[0]["overridden_by"], json!("driver"));
+    }
+
+    /// An object the run created cannot have had a curve before it: nothing to report.
+    #[test]
+    fn overridden_writes_ignores_new_objects() {
+        let before = json!({"objects": {}});
+        let after = json!({"objects": {"n": {"location": [1.0, 2.0, 3.0], "fcurves": [{"data_path": "location", "index": 2, "keys": 2, "digest": 3}]}}});
+        let diff = compute_digest_diff(&before, &after);
+        assert!(super::overridden_writes(&diff, &after).is_empty());
     }
 }

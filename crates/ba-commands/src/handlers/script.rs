@@ -317,6 +317,9 @@ __rna.global("bpy", Object.freeze({ data: __D, context: __C, ops: __rna.hi(Objec
         restored: bool,
         /// The scene digest before the run's first change, for what it changed.
         before: Option<Value>,
+        /// The frame before the run's first change: animation writes every animated channel
+        /// when the frame moves, so a run that ends on another frame reports no overrides.
+        before_frame: Option<i32>,
         warnings: Vec<String>,
         files: Vec<String>,
     }
@@ -381,6 +384,7 @@ __rna.global("bpy", Object.freeze({ data: __D, context: __C, ops: __rna.hi(Objec
     fn save_prerun(ctx: &mut CommandContext<'_>, run: &mut RunState) -> Result<(), CommandError> {
         if run.before.is_none() {
             run.before = Some(crate::handlers::health::digest(ctx.engine).unwrap_or(Value::Null));
+            run.before_frame = frame_current(ctx.engine);
         }
         if run.atomic && run.prerun.is_none() {
             let path = ctx.state.shm_dir.join("script-prerun.blend");
@@ -537,11 +541,16 @@ __rna.global("bpy", Object.freeze({ data: __D, context: __C, ops: __rna.hi(Objec
         result: Result<Value, CommandError>,
     ) -> Result<Value, CommandError> {
         let result = match result {
-            Ok(mut value) => flush(ctx, run).map(|()| {
-                if let Some(before) = &run.before {
-                    digest_into(ctx.engine, before, &mut value);
+            Ok(mut value) => flush(ctx, run).and_then(|()| {
+                let overridden = match &run.before {
+                    Some(before) => digest_into(ctx.engine, before, run.before_frame, &mut value),
+                    None => Vec::new(),
+                };
+                if overridden.is_empty() {
+                    Ok(value)
+                } else {
+                    Err(overridden_error(&overridden))
                 }
-                value
             }),
             Err(error) => Err(error),
         };
@@ -575,7 +584,7 @@ __rna.global("bpy", Object.freeze({ data: __D, context: __C, ops: __rna.hi(Objec
                 // Kept changes (atomic: false, or a rollback that failed): say what they were.
                 if !rolled && let Some(before) = &run.before {
                     let mut changed = json!({});
-                    digest_changed(ctx.engine, before, &mut changed);
+                    digest_changed(ctx.engine, before, None, &mut changed);
                     if let Some(changed) = changed.get_mut("changed") {
                         error.details.get_or_insert_with(|| json!({}))["changed"] = changed.take();
                     }
@@ -779,16 +788,21 @@ __rna.global("bpy", Object.freeze({ data: __D, context: __C, ops: __rna.hi(Objec
     /// What a run that changed the scene changed (objects and materials: counts, a few names)
     /// and the scene's problems after it, most severe first, each with its fix when one is
     /// known (the facts scene.validate reports).
-    fn digest_into(engine: &blender_sys::BlenderEngine, before: &Value, value: &mut Value) {
+    fn digest_into(
+        engine: &blender_sys::BlenderEngine,
+        before: &Value,
+        before_frame: Option<i32>,
+        value: &mut Value,
+    ) -> Vec<Value> {
         use crate::handlers::health;
-        digest_changed(engine, before, value);
+        let overridden = digest_changed(engine, before, before_frame, value);
         let Ok(facts) = health::health_facts(engine, health::HEALTH_LIST_CAP) else {
-            return;
+            return overridden;
         };
         let mut issues = Vec::new();
         crate::handlers::scene::push_health_issues(engine, &mut issues, &facts);
         if issues.is_empty() {
-            return;
+            return overridden;
         }
         let rank = |issue: &Value| match issue["severity"].as_str() {
             Some("error") => 0,
@@ -811,16 +825,70 @@ __rna.global("bpy", Object.freeze({ data: __D, context: __C, ops: __rna.hi(Objec
             "top": issues.iter().take(shown.min(3)).collect::<Vec<_>>(),
             "more": "scene.validate lists all of them",
         });
+        overridden
     }
 
-    fn digest_changed(engine: &blender_sys::BlenderEngine, before: &Value, value: &mut Value) {
+    /// The scene's current frame, for the override check (the state digest has the frame
+    /// range, not the frame).
+    fn frame_current(engine: &blender_sys::BlenderEngine) -> Option<i32> {
+        engine
+            .rna_get_json("scene.frame_current")
+            .ok()
+            .and_then(|json| serde_json::from_str::<i64>(&json).ok())
+            .and_then(|frame| i32::try_from(frame).ok())
+    }
+
+    /// What the run changed, and the values an existing F-curve or driver overrides (empty
+    /// when the run left the scene on another frame: animation writes every animated channel
+    /// then, and the diff cannot tell those values from the run's).
+    fn digest_changed(
+        engine: &blender_sys::BlenderEngine,
+        before: &Value,
+        before_frame: Option<i32>,
+        value: &mut Value,
+    ) -> Vec<Value> {
         use crate::handlers::health;
+        let mut overridden = Vec::new();
         if let Ok(after) = health::digest(engine)
             && !before.is_null()
         {
             let diff = crate::diff::compute_digest_diff(before, &after);
+            if before_frame.is_none() || before_frame == frame_current(engine) {
+                overridden = crate::diff::overridden_writes(&diff, &after);
+            }
             value["changed"] = Value::Object(health::compact_diff(&diff));
         }
+        overridden
+    }
+
+    /// A run whose values an F-curve or driver overrides did not leave the scene as it says:
+    /// fail it, so the caller never reads a successful result for a state the scene does not
+    /// hold. The channel's own curve is the fix, not another write.
+    fn overridden_error(overridden: &[Value]) -> CommandError {
+        let say = |write: &Value| {
+            format!(
+                "{}.{} (an {} on {})",
+                write["object"].as_str().unwrap_or_default(),
+                write["field"].as_str().unwrap_or_default(),
+                write["overridden_by"].as_str().unwrap_or_default(),
+                write["data_path"].as_str().unwrap_or_default(),
+            )
+        };
+        let first = overridden.first().map(say).unwrap_or_default();
+        let rest = match overridden.len() {
+            1 => String::new(),
+            n => format!(" and {} more value(s)", n - 1),
+        };
+        CommandError::new(
+            ErrorCode::InvalidState,
+            format!(
+                "The run set {first}{rest}: animation overrides those values, so the scene does not keep them"
+            ),
+        )
+        .with_hint(
+            "Key or drive the channel instead of writing it (anim.keyframe, or fcurve_ensure_for_datablock + keyframe_points in the program), or remove the animation first. details.overridden lists every value.",
+        )
+        .with_details(json!({"overridden": overridden}))
     }
 
     /// How the result is shaped: compact by default.

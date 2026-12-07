@@ -126,6 +126,7 @@ fn client_scenario(socket: &Path) {
     ok(&mut stream, "scene.object_inspect", json!({"name": "E2"}));
     concurrent_clients(socket);
     ok(&mut stream, "scene.object_inspect", json!({"name": "E2"}));
+    overridden_writes_fail_the_run(socket);
     ok(&mut stream, "session.shutdown", json!({}));
 }
 
@@ -237,4 +238,67 @@ fn script_run_over_the_socket() {
         std::panic::resume_unwind(panic);
     }
     let _ = fs::remove_dir_all(&root);
+}
+
+/// A run that leaves a value animation overrides must fail and roll back: an agent reads a
+/// successful result as the state the scene is in. Keying the channel in the same run, and a
+/// run that ends on another frame, must still succeed.
+fn overridden_writes_fail_the_run(socket: &Path) {
+    let mut stream = connect(socket);
+    ok(&mut stream, "session.reset", json!({}));
+    ok(
+        &mut stream,
+        "script.run",
+        json!({"code": "await ba.object.create({type: 'cube', name: 'Keyed'});\nawait ba.anim.keyframe({object: 'Keyed', data_path: 'location', index: 2, keys: [[1, 0], [24, 5]]});"}),
+    );
+
+    // Writing the keyed channel: the datablock holds it now, the next evaluation does not.
+    let failed = call(
+        &mut stream,
+        "script.run",
+        json!({"code": "D.objects['Keyed'].location = [9, 9, 9];"}),
+    );
+    let error = failed
+        .error
+        .expect("a write animation overrides fails the run");
+    assert_eq!(error.code, ErrorCode::InvalidState, "{error:?}");
+    let details = error.details.as_ref().expect("details");
+    assert_eq!(details["rolled_back"], json!(true), "{details}");
+    let overridden = details["overridden"].as_array().expect("overridden list");
+    assert_eq!(overridden.len(), 1, "{details}");
+    assert_eq!(overridden[0]["object"], json!("Keyed"));
+    assert_eq!(overridden[0]["field"], json!("location"));
+    assert_eq!(overridden[0]["overridden_by"], json!("fcurve"));
+    // Rolled back: the write is gone, not kept half-applied.
+    let after = ok(
+        &mut stream,
+        "scene.object_inspect",
+        json!({"name": "Keyed"}),
+    );
+    assert_eq!(
+        after["transform"]["location"],
+        json!([0.0, 0.0, 0.0]),
+        "{after}"
+    );
+
+    // Write, then key the channel: the value is the one the run asked for.
+    ok(
+        &mut stream,
+        "script.run",
+        json!({"code": "const ob = D.objects['Keyed'];\nob.location = [0, 0, 7];\nob.keyframe_insert('location', 2, 1);"}),
+    );
+
+    // A run that ends on another frame: animation wrote those values, not the run.
+    ok(
+        &mut stream,
+        "script.run",
+        json!({"code": "C.scene.frame_set(24); return C.scene.frame_current;"}),
+    );
+
+    // An object the run created, keyed in the same run, is not an override either.
+    ok(
+        &mut stream,
+        "script.run",
+        json!({"code": "await ba.object.create({type: 'cube', name: 'Fresh', location: [1, 2, 3]});\nawait ba.anim.keyframe({object: 'Fresh', data_path: 'location', index: 0, keys: [[1, 1], [24, 4]]});"}),
+    );
 }
