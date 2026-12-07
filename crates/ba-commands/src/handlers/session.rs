@@ -3,6 +3,34 @@ use ba_protocol::{CommandError, ErrorCode};
 use blender_sys::{BA_ERR_NOT_FOUND, ShimError};
 use serde_json::{Value, json};
 use std::path::Path;
+use std::sync::OnceLock;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::{Duration, Instant};
+
+/// Milliseconds on [`clock`] when this session last did work for a client.
+static LAST_WORK_MS: AtomicU64 = AtomicU64::new(0);
+
+fn clock() -> &'static Instant {
+    static CLOCK: OnceLock<Instant> = OnceLock::new();
+    CLOCK.get_or_init(Instant::now)
+}
+
+/// Note that the session did work for a client: a command ran on the actor or a job
+/// finished. The daemon's idle shutdown and `idle_seconds` measure from here.
+///
+/// Liveness and monitoring calls are deliberately not work: `session.ping`,
+/// `config.get`, `pool.status` and `job.*` are answered on the control plane and
+/// never reach this, so polling `ba daemon status` / `ba daemon list` neither keeps
+/// an unused session (and its VRAM) alive nor reports it as freshly used.
+pub fn mark_work() {
+    LAST_WORK_MS.store(clock().elapsed().as_millis() as u64, Ordering::SeqCst);
+}
+
+/// How long this session has been idle: no command and no job since then.
+pub fn idle_for() -> Duration {
+    let now = clock().elapsed().as_millis() as u64;
+    Duration::from_millis(now.saturating_sub(LAST_WORK_MS.load(Ordering::SeqCst)))
+}
 
 pub fn map_shim_err(e: ShimError) -> CommandError {
     let code = match e.code {

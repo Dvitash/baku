@@ -12,9 +12,14 @@
 //! still behind it in the channel. Control-plane commands never get here; the
 //! connection threads answer them (see `server.rs`).
 //!
-//! Idle: with no client connections and no jobs, after `idle_shutdown_secs` the loop
-//! returns, the engine is dropped (`ba_shutdown`) and VRAM is released; the socket
-//! file is removed by `serve_session_with`.
+//! Idle: `idle_shutdown_secs` after the last work (a command on this thread or a
+//! job), with no request in flight and no job queued or running, the loop returns,
+//! the engine is dropped (`ba_shutdown`) and VRAM is released; the socket file is
+//! removed by `serve_session_with`. Liveness and monitoring calls answered on the
+//! control plane (`session.ping`, `config.get`, `pool.status`, `job.*`) are not
+//! work and an open but silent connection is not either, so neither `ba daemon
+//! status`/`ba daemon list` polling nor a connected-but-unused client keeps a
+//! session (and its VRAM) alive.
 
 use crate::ServerOptions;
 use crate::jobs::{JobKind, JobOutcome, JobQueue, JobRecord};
@@ -65,7 +70,7 @@ impl Actor {
         if limit.is_zero() {
             return false;
         }
-        if shared.connections.load(Ordering::SeqCst) > 0 {
+        if shared.in_flight.load(Ordering::SeqCst) > 0 {
             return false;
         }
         if self.queue.pending() > 0 || self.queue.running() > 0 {
@@ -245,6 +250,8 @@ fn drain_jobs(actor: &mut Actor, shared: &Shared) {
             break;
         };
         actor.run_job(job);
+        // The idle window starts when the job finished, not when it was queued.
+        shared.touch();
         shared.publish_config(&actor.config);
     }
 }

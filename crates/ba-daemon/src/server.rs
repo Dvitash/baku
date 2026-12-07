@@ -5,7 +5,10 @@
 //! to execute Blender work. Control-plane commands (`CommandPlane::Control` in the
 //! spec: job control, `session.ping`, `session.shutdown`, `config.get`,
 //! `pool.status`) are answered here from shared state, so they stay responsive
-//! while a long render occupies the actor or jobs are queued.
+//! while a long render occupies the actor or jobs are queued. They are liveness and
+//! monitoring calls, not work: they leave the idle clock alone (`Shared::touch` runs
+//! when a command or job has finished), so polling them cannot keep an unused
+//! session alive (see `actor`'s idle shutdown).
 
 use crate::ServerOptions;
 use crate::jobs::{JobKind, NewJob};
@@ -39,7 +42,9 @@ pub(crate) struct Shared {
     pub queue: Arc<crate::jobs::JobQueue>,
     pub shutdown: AtomicBool,
     pub connections: AtomicUsize,
-    pub last_activity: Mutex<Instant>,
+    /// Requests being handled on connection threads. An open but silent connection
+    /// does not hold the session up; one waiting for a reply does.
+    pub in_flight: AtomicUsize,
     pub streams: Mutex<BTreeMap<u64, Stream>>,
     pub next_conn: AtomicU64,
     pub session_id: String,
@@ -59,11 +64,13 @@ impl Shared {
         queue: Arc<crate::jobs::JobQueue>,
         blender_version: String,
     ) -> Self {
+        // The idle window of a daemon that is never used starts at its start.
+        handlers::session::mark_work();
         Self {
             queue,
             shutdown: AtomicBool::new(false),
             connections: AtomicUsize::new(0),
-            last_activity: Mutex::new(Instant::now()),
+            in_flight: AtomicUsize::new(0),
             streams: Mutex::new(BTreeMap::new()),
             next_conn: AtomicU64::new(0),
             session_id,
@@ -85,15 +92,14 @@ impl Shared {
             .clone()
     }
 
+    /// The session did work for a client: restart the idle window (see
+    /// [`handlers::session::mark_work`]; monitoring calls are not work).
     pub fn touch(&self) {
-        *self.last_activity.lock().unwrap_or_else(|e| e.into_inner()) = Instant::now();
+        handlers::session::mark_work();
     }
 
     pub fn idle_for(&self) -> Duration {
-        self.last_activity
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .elapsed()
+        handlers::session::idle_for()
     }
 }
 
@@ -179,7 +185,6 @@ fn connection_loop(
     opts: Arc<ServerOptions>,
 ) {
     shared.connections.fetch_add(1, Ordering::SeqCst);
-    shared.touch();
     let _ = writer.set_write_timeout(Some(Duration::from_secs(30)));
 
     let mut reader = match writer.try_clone() {
@@ -221,7 +226,9 @@ fn connection_loop(
             }
             Err(_) => break,
         };
-        shared.touch();
+        // Held until this request has been answered, so the actor cannot idle-shut
+        // down under a client that is waiting for a reply.
+        let _in_flight = InFlight::new(&shared);
         let started = Instant::now();
         let request_id = req.id.clone();
 
@@ -309,6 +316,8 @@ fn connection_loop(
         }
         match reply_rx.recv() {
             Ok(resp) => {
+                // The command ran: the idle window starts when the work finished.
+                shared.touch();
                 let resp = with_deprecations(resp, &deprecations);
                 if write_frame(&mut writer, &resp).is_err() {
                     break;
@@ -335,7 +344,22 @@ fn connection_loop(
         .unwrap_or_else(|e| e.into_inner())
         .remove(&conn_id);
     shared.connections.fetch_sub(1, Ordering::SeqCst);
-    shared.touch();
+}
+
+/// One request being handled on a connection thread (see [`Shared::in_flight`]).
+struct InFlight<'a>(&'a Shared);
+
+impl<'a> InFlight<'a> {
+    fn new(shared: &'a Shared) -> Self {
+        shared.in_flight.fetch_add(1, Ordering::SeqCst);
+        Self(shared)
+    }
+}
+
+impl Drop for InFlight<'_> {
+    fn drop(&mut self) {
+        self.0.in_flight.fetch_sub(1, Ordering::SeqCst);
+    }
 }
 
 fn specs() -> &'static SpecRegistry {

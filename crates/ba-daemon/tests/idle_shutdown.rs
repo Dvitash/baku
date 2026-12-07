@@ -1,0 +1,304 @@
+//! Idle shutdown end to end, GPU-free except the last test: real supervised daemons
+//! with a short `idle_shutdown_secs` must drop Blender (and its VRAM) on their own.
+//!
+//! Regression (the VRAM leak this file exists for): every socket connection used to
+//! restart the idle window and an open connection used to block the shutdown, so the
+//! liveness probe `ba daemon status` / `ba daemon list` sends (`session.ping`, to
+//! every session in `list`'s case) kept every session on the machine alive as long as
+//! anyone polled more often than `idle_shutdown_secs`, and a client that stayed
+//! connected pinned its session forever. Monitoring is not work: only a command on the
+//! actor or a job is.
+
+use ba_supervisor::{SessionClient, SessionManager, pid_alive, wait_pid_exit};
+use serde_json::{Value, json};
+use std::path::{Path, PathBuf};
+use std::time::{Duration, Instant};
+
+const PREFIX: &str = "teartest-idle-shutdown";
+/// Short enough for a fast test, long enough that a slow host cannot mistake a
+/// started daemon for an idle one.
+const IDLE_SECS: u64 = 3;
+
+struct Tmp(PathBuf);
+
+impl Tmp {
+    fn new(tag: &str) -> Self {
+        let dir =
+            std::env::temp_dir().join(format!("ba-idle-shutdown-{tag}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        Self(dir)
+    }
+}
+
+impl Drop for Tmp {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
+/// Stops every session of the test's runtime dir, even on panic.
+struct Cleanup(SessionManager);
+
+impl Drop for Cleanup {
+    fn drop(&mut self) {
+        for record in self.0.list_records() {
+            let _ = self.0.stop(&record.session_id);
+            if pid_alive(record.pid) {
+                ba_supervisor::terminate_pid(record.pid, Duration::from_secs(2));
+            }
+        }
+    }
+}
+
+fn manager(root: &Path, idle_shutdown_secs: u64, gpu: bool) -> SessionManager {
+    let config_file = root.join("config.json");
+    std::fs::write(
+        &config_file,
+        json!({"idle_shutdown_secs": idle_shutdown_secs, "gpu": gpu}).to_string(),
+    )
+    .unwrap();
+    let base = ba_supervisor::ba_protocol::BaConfig {
+        cache_dir: Some(root.join("cache")),
+        idle_shutdown_secs,
+        ..Default::default()
+    };
+    let mut manager = SessionManager::new(Some(root.join("rt")), base);
+    manager.set_daemon_launcher(
+        ba_supervisor::DaemonLauncher::new(env!("CARGO_BIN_EXE_ba-daemon"))
+            .env("BLENDER_AGENT_CONFIG", config_file.as_os_str()),
+    );
+    manager.set_init_gpu(gpu);
+    manager.set_boot_timeout(Duration::from_secs(60));
+    manager.set_call_timeout(Duration::from_secs(300));
+    manager
+}
+
+fn call(client: &SessionClient, cmd: &str, params: Value) -> Value {
+    client
+        .call(cmd, params.clone())
+        .unwrap_or_else(|e| panic!("{cmd} {params}: {e}"))
+}
+
+/// `ba daemon status` on one session: the supervisor's liveness probe.
+fn status(manager: &SessionManager, session: &str) -> Value {
+    serde_json::to_value(manager.status(session).expect("status")).expect("status json")
+}
+
+fn log_of(manager: &SessionManager, session: &str) -> String {
+    let path = manager.read_record(session).expect("record").log_file;
+    std::fs::read_to_string(path).unwrap_or_default()
+}
+
+/// Waits for `pid` while polling `ba daemon status`, as a monitoring agent does.
+/// Returns how long it took, or `None` when the daemon was still running.
+fn wait_gone_while_polling(
+    manager: &SessionManager,
+    session: &str,
+    pid: u32,
+    bound: Duration,
+) -> Option<Duration> {
+    let started = Instant::now();
+    while started.elapsed() < bound {
+        let _ = status(manager, session);
+        if !pid_alive(pid) {
+            return Some(started.elapsed());
+        }
+        std::thread::sleep(Duration::from_millis(250));
+    }
+    None
+}
+
+/// The regression: polling `ba daemon status` (its `session.ping` probe) must not
+/// keep an unused session alive, however often it is polled.
+#[test]
+fn idle_shutdown_fires_while_a_monitor_polls() {
+    let tmp = Tmp::new("poll");
+    let manager = manager(&tmp.0, IDLE_SECS, false);
+    let _cleanup = Cleanup(manager.clone());
+    let session = format!("{PREFIX}-poll");
+    let client = manager.ensure_running(&session).expect("session daemon");
+    let pid = manager.read_record(&session).unwrap().pid;
+    // A command, so the idle window measured below starts here and not at boot.
+    call(&client, "session.info", json!({}));
+    drop(client);
+
+    let bound = Duration::from_secs(10 * IDLE_SECS);
+    let took = wait_gone_while_polling(&manager, &session, pid, bound).unwrap_or_else(|| {
+        panic!(
+            "daemon {pid} was still running {bound:?} after its last command with a {IDLE_SECS}s \
+             idle limit, polled by ba daemon status meanwhile"
+        )
+    });
+    assert!(
+        took >= Duration::from_secs(IDLE_SECS),
+        "the daemon went away after {took:?}, before its {IDLE_SECS}s idle limit"
+    );
+    assert!(
+        log_of(&manager, &session).contains("idle timeout"),
+        "the daemon must log why it shut down: {}",
+        log_of(&manager, &session)
+    );
+    let after = status(&manager, &session);
+    assert_eq!(after["running"], json!(false), "{after}");
+}
+
+/// A client that stays connected without sending anything is not work either: it used
+/// to pin its session (and its VRAM) for as long as it lived.
+#[test]
+fn an_open_connection_does_not_hold_an_idle_session() {
+    let tmp = Tmp::new("conn");
+    let manager = manager(&tmp.0, IDLE_SECS, false);
+    let _cleanup = Cleanup(manager.clone());
+    let session = format!("{PREFIX}-conn");
+    let client = manager.ensure_running(&session).expect("session daemon");
+    let record = manager.read_record(&session).unwrap();
+    let pid = record.pid;
+    call(&client, "session.info", json!({}));
+    // A connection of its own, open and silent for longer than the idle limit, as a
+    // long-lived client (the MCP server) holds one between calls.
+    let held = std::os::unix::net::UnixStream::connect(&record.socket_path).expect("connect");
+    drop(client);
+
+    assert!(
+        wait_pid_exit(pid, Duration::from_secs(10 * IDLE_SECS)),
+        "daemon {pid} outlived its {IDLE_SECS}s idle limit while a client held an idle connection"
+    );
+    drop(held);
+}
+
+/// Work restarts the idle window: a session used every second stays up well past the
+/// limit, and shuts down only once the work stops.
+#[test]
+fn work_restarts_the_idle_window() {
+    let tmp = Tmp::new("busy");
+    let manager = manager(&tmp.0, IDLE_SECS, false);
+    let _cleanup = Cleanup(manager.clone());
+    let session = format!("{PREFIX}-busy");
+    let client = manager.ensure_running(&session).expect("session daemon");
+    let pid = manager.read_record(&session).unwrap().pid;
+
+    let busy_until = Instant::now() + Duration::from_secs(2 * IDLE_SECS + 1);
+    let mut last_call = Instant::now();
+    while Instant::now() < busy_until {
+        assert!(
+            pid_alive(pid),
+            "the daemon shut down while commands kept coming ({IDLE_SECS}s idle limit)"
+        );
+        call(&client, "session.info", json!({}));
+        last_call = Instant::now();
+        std::thread::sleep(Duration::from_millis(500));
+    }
+    drop(client);
+    assert!(
+        wait_pid_exit(pid, Duration::from_secs(10 * IDLE_SECS)),
+        "daemon {pid} never shut down after the work stopped"
+    );
+    assert!(
+        last_call.elapsed() >= Duration::from_secs(IDLE_SECS),
+        "the daemon was gone {:?} after the last command ({IDLE_SECS}s idle limit)",
+        last_call.elapsed()
+    );
+}
+
+/// `idle_shutdown_secs = 0` (`--idle-shutdown 0`) means never.
+#[test]
+fn idle_shutdown_zero_never_fires() {
+    let tmp = Tmp::new("never");
+    let manager = manager(&tmp.0, 0, false);
+    let _cleanup = Cleanup(manager.clone());
+    let session = format!("{PREFIX}-never");
+    let client = manager.ensure_running(&session).expect("session daemon");
+    let pid = manager.read_record(&session).unwrap().pid;
+    drop(client);
+
+    assert!(
+        !wait_pid_exit(pid, Duration::from_secs(3 * IDLE_SECS)),
+        "daemon {pid} shut down although idle shutdown is disabled"
+    );
+    let st = status(&manager, &session);
+    assert_eq!(st["running"], json!(true), "{st}");
+    assert_eq!(st["idle_timeout_secs"], json!(0), "{st}");
+}
+
+/// A long-lived client that keeps its connection open between calls (the MCP server)
+/// must survive the idle shutdown of the daemon it was talking to: its next call goes
+/// to a fresh one instead of failing.
+#[test]
+fn an_mcp_client_reconnects_after_the_idle_shutdown() {
+    use ba_mcp::{RpcClient, SessionClient, SessionClientOptions};
+
+    let tmp = Tmp::new("mcp");
+    let manager = manager(&tmp.0, IDLE_SECS, false);
+    let _cleanup = Cleanup(manager.clone());
+    let session = format!("{PREFIX}-mcp");
+    // The session daemon has the test's short idle limit; the MCP client only joins it
+    // (and starts one itself when it is gone, with its own launch config).
+    let started = manager.ensure_running(&session).expect("session daemon");
+    let first = manager.read_record(&session).expect("record").pid;
+    drop(started);
+    let mut client = SessionClient::new(SessionClientOptions {
+        session_id: session.clone(),
+        runtime_dir: Some(manager.runtime_root.clone()),
+        daemon_bin: Some(PathBuf::from(env!("CARGO_BIN_EXE_ba-daemon"))),
+        respect_env: false,
+        ..SessionClientOptions::default()
+    });
+    let joined = client
+        .call("session.info", json!({}))
+        .expect("first call joins the running daemon");
+    assert_eq!(
+        joined["pid"].as_u64().expect("pid") as u32,
+        first,
+        "the MCP client must join the running session: {joined}"
+    );
+
+    assert!(
+        wait_pid_exit(first, Duration::from_secs(10 * IDLE_SECS)),
+        "daemon {first} outlived its {IDLE_SECS}s idle limit while the MCP client stayed connected"
+    );
+    let info = client
+        .call("session.info", json!({}))
+        .expect("the next call reconnects instead of failing");
+    let second = info["pid"].as_u64().expect("pid") as u32;
+    assert_ne!(second, first, "the call must run on a fresh daemon: {info}");
+    client.close();
+}
+
+/// What the old log line promises: an idle GPU session drops Blender and gives its
+/// VRAM back.
+///
+///   cargo test -p ba-daemon --test idle_shutdown -- --ignored --test-threads=1
+#[test]
+#[ignore = "needs the GPU"]
+fn gpu_idle_shutdown_releases_vram() {
+    let tmp = Tmp::new("gpuvram");
+    let manager = manager(&tmp.0, IDLE_SECS, true);
+    let _cleanup = Cleanup(manager.clone());
+    let session = format!("{PREFIX}-gpu");
+    let client = manager
+        .ensure_running(&session)
+        .expect("GPU session daemon");
+    let pid = manager.read_record(&session).unwrap().pid;
+
+    let ping = call(&client, "session.ping", json!({"init_gpu": true}));
+    assert_eq!(ping["gpu"]["enabled"], json!(true), "{ping}");
+    let held = ba_supervisor::vram::process_vram_mib()
+        .and_then(|used| used.get(&pid).copied())
+        .unwrap_or(0);
+    drop(client);
+
+    assert!(
+        wait_pid_exit(pid, Duration::from_secs(10 * IDLE_SECS)),
+        "GPU daemon {pid} outlived its {IDLE_SECS}s idle limit (holding {held} MiB)"
+    );
+    assert!(
+        log_of(&manager, &session).contains("idle timeout"),
+        "{}",
+        log_of(&manager, &session)
+    );
+    let left = ba_supervisor::vram::process_vram_mib()
+        .and_then(|used| used.get(&pid).copied())
+        .unwrap_or(0);
+    assert_eq!(left, 0, "the exited daemon still holds {left} MiB of VRAM");
+}

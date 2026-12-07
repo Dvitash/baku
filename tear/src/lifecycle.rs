@@ -20,9 +20,11 @@
 //!   the last stop. A mutating `ba` command sent right after the SIGKILL either succeeds on the
 //!   recovered session or, when the dying daemon dropped it, fails with `CONNECTION_ERROR` and
 //!   `details.retried: false` without running; the next command then recovers.
-//! - **M-LIFE-2** a daemon with `--idle-shutdown N` stays up while a client connection is open
-//!   (for longer than N) and while a job is queued or running; with neither it exits within a
-//!   generous bound and its socket is gone. It is never gone before N seconds of quiet.
+//! - **M-LIFE-2** a daemon with `--idle-shutdown N` stays up while a job is queued or running and
+//!   while a request is in flight; it exits within a generous bound once no work is left, even
+//!   while a client holds an idle connection open and even while `ba daemon status` polls it
+//!   (neither is work, so monitoring cannot keep a session and its VRAM alive), and its socket is
+//!   gone. It is never gone before N seconds of quiet, and `idle_seconds` grows with that quiet.
 //! - **M-LIFE-3** after a stop the daemon process has exited and the session's socket, lock and
 //!   every `/dev/shm/blender-agent/<session>-*` snapshot dir are gone, the record too when the
 //!   supervisor stopped it, and `ba daemon status` / `ba daemon list` report it not running.
@@ -92,8 +94,10 @@ pub enum StartHow {
 
 #[derive(Debug, Clone, Copy, Serialize, Deserialize)]
 pub enum IdleMode {
-    /// An open (silent) client connection holds the daemon.
+    /// An open but silent client connection does not hold the daemon.
     Client,
+    /// `ba daemon status` polling (its `session.ping` probe) does not hold it either.
+    Monitor,
     /// A running background job holds the daemon.
     Job,
     /// Nothing holds it.
@@ -379,6 +383,24 @@ fn wait_threads_gone(pid: u32, timeout: Duration) -> bool {
 
 fn wait_gone(pid: u32, extra: Duration) -> bool {
     wait_pid_exit(pid, EXIT_GRACE + extra)
+}
+
+/// Waits for `pid` to go away, running `each` between polls (what the trial keeps
+/// doing meanwhile). Returns how long it took, or `None` while it still runs.
+fn wait_gone_while(
+    pid: u32,
+    bound: Duration,
+    mut each: impl FnMut() -> Result<(), Failure>,
+) -> Result<Option<Duration>, Failure> {
+    let started = Instant::now();
+    while started.elapsed() < bound {
+        each()?;
+        if !pid_alive(pid) {
+            return Ok(Some(started.elapsed()));
+        }
+        std::thread::sleep(Duration::from_millis(250));
+    }
+    Ok(None)
 }
 
 /// Adds what object.create made to the model.
@@ -842,31 +864,64 @@ impl Lifecycle {
         let pid = d.pid();
         let up = |d: &Daemon| pid_alive(pid) && d.socket().exists();
         let mut c = d.client()?;
-        c.ok("session.ping", json!({}))?;
+        // A command, not a ping: the idle window restarts on work, so the lower-bound
+        // checks below need a request that counts as one.
+        c.ok("session.info", json!({}))?;
         let last = Instant::now();
         let note = match mode {
-            IdleMode::Client => {
-                let held = if ctx.bug("life2-ignore-client") {
-                    // Planted: a daemon that doesn't count our connection.
-                    drop(c);
-                    None
+            // An idle connection and a liveness probe are not work: the daemon must
+            // shut down under both, or a connected client and a monitoring agent keep
+            // every session (and its VRAM) alive. Planted: a trial that keeps working
+            // while it claims to be quiet, so the daemon legitimately stays up.
+            IdleMode::Client | IdleMode::Monitor => {
+                let busy = ctx.bug("life2-busy-while-idle");
+                let monitor = matches!(mode, IdleMode::Monitor);
+                // The plant keeps the daemon up for good, so wait only as long as the
+                // host's per-act budget allows and report the property, not a timeout.
+                let bound = if busy {
+                    n + Duration::from_secs(2)
                 } else {
-                    Some(c)
+                    n + Duration::from_secs(IDLE_SECS + 3)
                 };
-                std::thread::sleep(n + Duration::from_secs(2));
-                if !up(&d) {
+                let gone = wait_gone_while(pid, bound, || {
+                    if busy {
+                        c.ok("session.info", json!({}))?;
+                    }
+                    if monitor {
+                        ba_ok(&d, "M-LIFE-2@monitor", &["daemon", "status"])?;
+                    }
+                    Ok(())
+                })?;
+                if gone.is_none() {
                     return Err(Failure::assert(
-                        "M-LIFE-2@client",
+                        "M-LIFE-2@fire",
                         format!(
-                            "the daemon shut down while a client connection was open \
-                             ({IDLE_SECS}s idle limit)"
+                            "no idle shutdown {bound:?} after the daemon went quiet ({IDLE_SECS}s idle limit, {})",
+                            if monitor {
+                                "ba daemon status polled it"
+                            } else {
+                                "a client held an idle connection"
+                            }
                         ),
                     ));
                 }
-                if let Some(mut c) = held {
-                    c.ok("session.ping", json!({}))?;
+                if let Some(gone) = gone
+                    && gone < n
+                {
+                    return Err(Failure::assert(
+                        "M-LIFE-2@early",
+                        format!(
+                            "the daemon was gone {gone:?} after the last request ({IDLE_SECS}s \
+                             idle limit)"
+                        ),
+                    ));
                 }
-                "client held it"
+                drop(c);
+                if monitor {
+                    "monitor polled it"
+                } else {
+                    "client connection open"
+                }
             }
             IdleMode::Job => {
                 let steps = (IDLE_SECS + 3) * 4;
@@ -985,7 +1040,7 @@ impl AppTest for Lifecycle {
             "idle",
             g::object([(
                 "Idle",
-                g::object([("mode", g::element(["Client", "Job", "Quiet"]))]),
+                g::object([("mode", g::element(["Client", "Monitor", "Job", "Quiet"]))]),
             )]),
         ));
         if !app.up {

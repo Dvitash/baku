@@ -548,6 +548,17 @@ impl RpcClient for SessionClient {
         params: Value,
         progress: &mut dyn FnMut(Value),
     ) -> Result<Value, ClientError> {
+        // This client keeps its connection open between calls, so the daemon it
+        // belongs to may have exited meanwhile (idle shutdown releases its VRAM and
+        // removes the socket). Reconnect before sending rather than after a failed
+        // request, so nothing can run twice.
+        if self
+            .conn
+            .as_ref()
+            .is_some_and(|conn| !conn.socket_path().exists())
+        {
+            self.conn = None;
+        }
         if self.conn.is_none() {
             self.connect()?;
         }
