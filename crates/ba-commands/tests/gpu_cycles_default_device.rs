@@ -1,7 +1,7 @@
-//! In a GPU process, a Cycles render with no compute device chosen yet applies the configured
-//! default (config cycles_device, AUTO) instead of rendering on the CPU: the device is a
-//! preference, not saved in the .blend, so a file that opens already on Cycles used to
-//! render on the CPU. A device chosen through render.configure is kept. Also: the preview
+//! In a GPU process the session's Cycles compute device type is resolved up front (config
+//! cycles_device, AUTO), so Blender's own `scene.cycles.device` decides where a Cycles render
+//! runs: GPU uses that device, CPU uses the CPU. The type is a preference, not saved in the
+//! .blend, so without it a file that opens on Cycles renders on the CPU. Also: the preview
 //! modes still override the scene's Simplify per call (eevee_full turns it off).
 //!
 //! Run with the GPU free: cargo test -p ba-commands --test gpu_cycles_default_device -- --ignored
@@ -55,6 +55,8 @@ fn cycles_renders_apply_the_default_device_and_previews_override_simplify() {
         cycles_device: "AUTO".into(),
         ..BaConfig::default()
     };
+    // This process resolves the compute device type like a daemon at session start.
+    ba_commands::handlers::render::init_cycles_device(&eng, &cfg);
     let mut ok = |cmd: &str, params: Value| -> Value {
         handlers
             .dispatch(cmd, &params, &eng, &mut state, &mut cfg, &specs)
@@ -64,32 +66,89 @@ fn cycles_renders_apply_the_default_device_and_previews_override_simplify() {
     let _ = std::fs::remove_dir_all(&dir);
     std::fs::create_dir_all(&dir).unwrap();
 
-    // A .blend saved on Cycles, opened without render.configure: no device chosen yet.
+    let chosen = device(&eng)["compute_device_type"]
+        .as_str()
+        .unwrap_or_default()
+        .to_string();
+    assert!(
+        !matches!(chosen.as_str(), "" | "NONE"),
+        "AUTO should pick this machine's GPU backend: {:?}",
+        device(&eng)
+    );
+
+    // bpy's own view tells the truth: the add-on's device list holds this machine's devices of
+    // the chosen type, switched on, as it would after the add-on's UI filled it. An agent
+    // reading preferences.addons["cycles"].preferences.devices sees the card, not [].
+    let raw = eng
+        .python_exec(
+            "import bpy\n\
+             ap = bpy.context.preferences.addons[\"cycles\"].preferences\n\
+             result = [[d.name, d.type, d.use] for d in ap.devices]",
+        )
+        .expect("read ap.devices");
+    let listed: Value = serde_json::from_str(&raw).unwrap_or(Value::Null);
+    let rows = listed["result"].as_array().cloned().unwrap_or_default();
+    assert!(
+        rows.iter().any(|d| d[1] == chosen.as_str() && d[2] == true),
+        "ap.devices must list an enabled {chosen} device: {listed}"
+    );
+    assert!(
+        rows.iter().any(|d| d[1] == "CPU" && d[2] == false),
+        "the CPU is listed and off, as the add-on lists it: {listed}"
+    );
+
+    // A .blend saved on Cycles with the scene asking for the GPU renders on that device.
     ok("session.reset", json!({}));
     let setup = eng.python_exec(SCENE).expect("scene setup");
     assert!(!setup.contains("Traceback"), "scene setup failed: {setup}");
     let blend = dir.join("cycles.blend");
     ok("session.save", json!({"path": blend}));
     ok("session.open", json!({"path": blend}));
-    let before = device(&eng);
+    let opened = device(&eng);
+    assert_eq!(opened["compute_device_type"], chosen.as_str(), "{opened}");
+    assert_eq!(opened["scene_device"], "GPU", "{opened}");
+    let on_gpu = ok("render.frame", json!({"path": dir.join("f1.png")}));
+    assert_eq!(on_gpu["device"], chosen.as_str(), "{on_gpu}");
+
+    // Blender's own property is the one spelling, and it is honoured: CPU renders on the CPU
+    // and takes no GPU slot, without the compute device type changing.
+    ok(
+        "rna.set",
+        json!({"path": "scene.cycles.device", "value": "CPU"}),
+    );
+    let on_cpu = ok("render.frame", json!({"path": dir.join("f2.png")}));
+    assert_eq!(on_cpu["device"], "CPU", "{on_cpu}");
+    assert!(on_cpu.get("gpu_slot").is_none(), "{on_cpu}");
+    assert_eq!(device(&eng)["compute_device_type"], chosen.as_str());
+    ok(
+        "rna.set",
+        json!({"path": "scene.cycles.device", "value": "GPU"}),
+    );
+
+    // The render follows the device list, as it does in Blender: switching the card off in the
+    // add-on's preferences renders on the CPU and takes no slot, so an agent can pick devices
+    // through bpy without ba offering a second mechanism.
+    let toggle = |use_gpu: bool| {
+        let code = format!(
+            "import bpy\n\
+             ap = bpy.context.preferences.addons[\"cycles\"].preferences\n\
+             for d in ap.devices:\n    \
+                 d.use = {} if d.type != 'CPU' else False\n\
+             result = [d.use for d in ap.devices]",
+            if use_gpu { "True" } else { "False" }
+        );
+        eng.python_exec(&code).expect("toggle ap.devices");
+    };
+    toggle(false);
+    let unchecked = ok("render.frame", json!({"path": dir.join("f3.png")}));
     assert_eq!(
-        before,
-        json!({"override": "", "compute_device_type": "NONE"})
+        unchecked["device"], "CPU",
+        "with every device of the type switched off, Cycles renders on the CPU: {unchecked}"
     );
-
-    ok("render.frame", json!({"path": dir.join("f1.png")}));
-    let after = device(&eng);
-    let chosen = after["override"].as_str().unwrap().to_string();
-    assert!(
-        !chosen.is_empty() && chosen != "CPU",
-        "AUTO should pick this machine's GPU backend: {after}"
-    );
-    assert_eq!(after["compute_device_type"], chosen.as_str(), "{after}");
-
-    // A device chosen explicitly is kept, CPU included.
-    ok("render.configure", json!({"cycles_device": "CPU"}));
-    ok("render.frame", json!({"path": dir.join("f2.png")}));
-    assert_eq!(device(&eng)["override"], "CPU");
+    assert!(unchecked.get("gpu_slot").is_none(), "{unchecked}");
+    toggle(true);
+    let rechecked = ok("render.frame", json!({"path": dir.join("f4.png")}));
+    assert_eq!(rechecked["device"], chosen.as_str(), "{rechecked}");
 
     // Preview modes override the scene's Simplify (on, max subdivision 0) per call:
     // eevee_full renders as if Simplify were off, eevee_fast at subdivision 0.

@@ -11,7 +11,7 @@ index 99491051..a766dfa6 100644
  Enable building as a Python module which runs without a user interface, \
  like running regular Blender in background mode. \
 diff --git a/intern/cycles/blender/CCL_api.h b/intern/cycles/blender/CCL_api.h
-index 8f7b3c44..47759fc8 100644
+index 8f7b3c44..0dfec054 100644
 --- a/intern/cycles/blender/CCL_api.h
 +++ b/intern/cycles/blender/CCL_api.h
 @@ -5,6 +5,7 @@
@@ -22,107 +22,60 @@ index 8f7b3c44..47759fc8 100644
  
  namespace blender {
  
-@@ -16,6 +17,10 @@ void *CCL_python_module_init();
+@@ -16,6 +17,15 @@ void *CCL_python_module_init();
  void CCL_log_init();
  void CCL_implicit_sharing_init();
  
-+/* Direct C++ Cycles device selection (pure C++, no Python needed). */
-+bool CCL_set_device_override(const char *device_type);
-+std::vector<std::string> CCL_available_device_names(const char *device_type);
++/* Direct C++ Cycles device enumeration (pure C++, no Python needed): what the Cycles add-on's
++ * Python UI would list for a compute device type, as the add-on's device entries need it. */
++struct CCL_DeviceEntry {
++  std::string id;
++  std::string name;
++  std::string type;
++};
++std::vector<CCL_DeviceEntry> CCL_available_devices(const char *device_type);
 +
  /* Texture cache generation. */
  
  bool CCL_resolve_texture_cache(const Image *image,
-diff --git a/intern/cycles/blender/device.cpp b/intern/cycles/blender/device.cpp
-index 7148d007..ebde71d2 100644
---- a/intern/cycles/blender/device.cpp
-+++ b/intern/cycles/blender/device.cpp
-@@ -187,6 +187,12 @@ DeviceInfo blender_device_info(blender::UserDef &b_preferences,
-       device = Device::get_multi_device(devices, threads, background);
-     }
-     adjust_device_info(device, cpreferences, preview);
-+    /* blender-agent: the override chooses the compute device, so GPU denoising runs on it
-+     * too. Otherwise the denoise device comes from the preference device list, which only
-+     * the Cycles add-on's Python UI fills in, and stays the CPU in a headless process. */
-+    if (!devices.empty()) {
-+      preferences_device = device;
-+    }
-   }
-   else {
-     /* 1 is a "GPU compute" in properties.py for Scene settings. */
 diff --git a/intern/cycles/blender/python.cpp b/intern/cycles/blender/python.cpp
-index 5f9f3a04..b65b6a6e 100644
+index 5f9f3a04..7770cb96 100644
 --- a/intern/cycles/blender/python.cpp
 +++ b/intern/cycles/blender/python.cpp
-@@ -955,6 +955,75 @@ static struct PyModuleDef module = {
+@@ -955,6 +955,40 @@ static struct PyModuleDef module = {
  
  CCL_NAMESPACE_END
  
-+bool blender::CCL_set_device_override(const char *device_type)
++std::vector<blender::CCL_DeviceEntry> blender::CCL_available_devices(const char *device_type)
 +{
 +  using namespace ccl;
-+  if (!device_type || !device_type[0]) {
-+    BlenderSession::device_override = DEVICE_MASK_ALL;
-+    return true;
-+  }
-+  std::string ov(device_type);
-+  bool include_cpu = false;
-+  const std::string cpu_suffix = "+CPU";
-+  if (ov.size() > cpu_suffix.size() &&
-+      ov.compare(ov.size() - cpu_suffix.size(), cpu_suffix.size(), cpu_suffix) == 0)
-+  {
-+    include_cpu = true;
-+    ov = ov.substr(0, ov.size() - cpu_suffix.size());
-+  }
-+  if (ov == "CPU") {
-+    BlenderSession::device_override = DEVICE_MASK_CPU;
-+  }
-+  else if (ov == "CUDA") {
-+    BlenderSession::device_override = DEVICE_MASK_CUDA;
-+  }
-+  else if (ov == "OPTIX") {
-+    BlenderSession::device_override = DEVICE_MASK_OPTIX;
-+  }
-+  else if (ov == "HIP") {
-+    BlenderSession::device_override = DEVICE_MASK_HIP;
-+  }
-+  else if (ov == "METAL") {
-+    BlenderSession::device_override = DEVICE_MASK_METAL;
-+  }
-+  else if (ov == "ONEAPI") {
-+    BlenderSession::device_override = DEVICE_MASK_ONEAPI;
-+  }
-+  else if (ov == "NONE" || ov == "ALL") {
-+    BlenderSession::device_override = DEVICE_MASK_ALL;
-+  }
-+  else {
-+    return false;
-+  }
-+  if (include_cpu) {
-+    BlenderSession::device_override = (DeviceTypeMask)(BlenderSession::device_override |
-+                                                       DEVICE_MASK_CPU);
-+  }
-+  return true;
-+}
-+
-+std::vector<std::string> blender::CCL_available_device_names(const char *device_type)
-+{
-+  using namespace ccl;
-+  std::vector<std::string> out;
++  std::vector<CCL_DeviceEntry> out;
++  const std::string dt = device_type ? device_type : "CPU";
++  /* The CPU is always listed, as the add-on's own device list has it. */
 +  uint mask = DEVICE_MASK_CPU;
-+  std::string dt = device_type ? device_type : "CPU";
-+  if (dt == "CUDA") mask = DEVICE_MASK_CUDA;
-+  else if (dt == "OPTIX") mask = DEVICE_MASK_OPTIX;
-+  else if (dt == "HIP") mask = DEVICE_MASK_HIP;
-+  else if (dt == "METAL") mask = DEVICE_MASK_METAL;
-+  else if (dt == "ONEAPI") mask = DEVICE_MASK_ONEAPI;
-+  else if (dt == "CPU") mask = DEVICE_MASK_CPU;
-+  else mask = DEVICE_MASK_ALL;
-+  const ccl::vector<ccl::DeviceInfo> devs = ccl::Device::available_devices(mask);
-+  for (const DeviceInfo &d : devs) {
-+    if (d.meets_driver_requirement) {
-+      out.push_back(d.description);
++  if (dt == "CUDA") mask |= DEVICE_MASK_CUDA;
++  else if (dt == "OPTIX") mask |= DEVICE_MASK_OPTIX;
++  else if (dt == "HIP") mask |= DEVICE_MASK_HIP;
++  else if (dt == "METAL") mask |= DEVICE_MASK_METAL;
++  else if (dt == "ONEAPI") mask |= DEVICE_MASK_ONEAPI;
++  else if (dt != "CPU" && dt != "NONE") mask = DEVICE_MASK_ALL;
++  for (const DeviceInfo &d : ccl::Device::available_devices(mask)) {
++    /* Devices below their driver requirement are enumerated for UI reporting only. */
++    if (!d.meets_driver_requirement) {
++      continue;
 +    }
++    const char *type = nullptr;
++    switch (d.type) {
++      case DEVICE_CPU: type = "CPU"; break;
++      case DEVICE_CUDA: type = "CUDA"; break;
++      case DEVICE_OPTIX: type = "OPTIX"; break;
++      case DEVICE_HIP: type = "HIP"; break;
++      case DEVICE_METAL: type = "METAL"; break;
++      case DEVICE_ONEAPI: type = "ONEAPI"; break;
++      /* Multi, dummy and HIP-RT devices are not add-on device entries. */
++      default: continue;
++    }
++    out.push_back({std::string(d.id.c_str()), std::string(d.description.c_str()), type});
 +  }
 +  return out;
 +}
@@ -754,10 +707,10 @@ index 75b66379..a1e98c36 100644
          TARGETS blender_cpu_check
 diff --git a/source/creator/ba_shim.cc b/source/creator/ba_shim.cc
 new file mode 100644
-index 00000000..107004bd
+index 00000000..afc51fbc
 --- /dev/null
 +++ b/source/creator/ba_shim.cc
-@@ -0,0 +1,3187 @@
+@@ -0,0 +1,3265 @@
 +/* SPDX-FileCopyrightText: 2026 blender-agent contributors
 + * SPDX-License-Identifier: GPL-3.0-or-later
 + */
@@ -3811,16 +3764,54 @@ index 00000000..107004bd
 +    RE_FreePersistentData(nullptr);
 +    g_last_cycles_device = device_type;
 +  }
-+  std::vector<std::string> active_devs;
++  std::vector<CCL_DeviceEntry> active_devs;
 +#ifdef WITH_CYCLES
-+  if (!CCL_set_device_override(device_type)) {
-+    set_error(std::string("Unsupported Cycles device: ") + device_type);
-+    return BA_ERR_INVALID_ARG;
-+  }
-+  active_devs = CCL_available_device_names(device_type);
-+  if (!is_cpu && active_devs.empty()) {
++  active_devs = CCL_available_devices(device_type);
++  const bool have_gpu = std::any_of(active_devs.begin(), active_devs.end(), [](const auto &d) {
++    return d.type != "CPU";
++  });
++  if (!is_cpu && !have_gpu) {
 +    set_error(std::string("No Cycles ") + device_type + " GPU devices available");
 +    return BA_ERR_INVALID_STATE;
++  }
++  /* The Cycles add-on's Python UI fills its preference device list, and
++   * blender_device_info() renders only on devices listed there, so in a headless process
++   * Cycles would fall back to the CPU however scene.cycles.device is set. Fill it the way the
++   * UI does, so bpy reads the truth: addons["cycles"].preferences.devices lists this machine's
++   * devices of the chosen type with use set, and an agent can toggle one off like in Blender.
++   * Entries that already exist are left alone, so a deliberate choice survives. */
++  PointerRNA dptr{};
++  PropertyRNA *dprop = nullptr;
++  if (RNA_path_resolve_property_full(
++          &uptr, "addons[\"cycles\"].preferences.devices", &dptr, &dprop, &idx) &&
++      dprop)
++  {
++    std::set<std::string> listed;
++    CollectionPropertyIterator iter;
++    for (RNA_property_collection_begin(&dptr, dprop, &iter); iter.valid;
++         RNA_property_collection_next(&iter))
++    {
++      char buf[512] = {0};
++      RNA_string_get(&iter.ptr, "id", buf);
++      listed.insert(buf);
++    }
++    RNA_property_collection_end(&iter);
++    for (const CCL_DeviceEntry &dev : active_devs) {
++      if (listed.count(dev.id)) {
++        continue;
++      }
++      PointerRNA item{};
++      RNA_property_collection_add(&dptr, dprop, &item);
++      if (!item.data) {
++        continue;
++      }
++      RNA_string_set(&item, "id", dev.id.c_str());
++      RNA_string_set(&item, "name", dev.name.c_str());
++      RNA_enum_set_identifier(C, &item, "type", dev.type.c_str());
++      /* The add-on's own default: render on the GPUs, not on the CPU beside them. */
++      RNA_boolean_set(&item, "use", dev.type != "CPU");
++    }
++    RNA_property_update(C, &dptr, dprop);
 +  }
 +#endif
 +  if (out_json) {
@@ -3828,8 +3819,10 @@ index 00000000..107004bd
 +    out->append_str("device_type", device_type);
 +    out->append_str("scene_device", is_cpu ? "CPU" : "GPU");
 +    auto darr = out->append_array("devices");
-+    for (const auto &dn : active_devs) {
-+      darr->append_str(dn);
++    for (const CCL_DeviceEntry &dev : active_devs) {
++      auto obj = darr->append_dict();
++      obj->append_str("name", dev.name);
++      obj->append_str("type", dev.type);
 +    }
 +    *out_json = dup_cstr(serialize_json_val(*out));
 +  }
@@ -3845,7 +3838,6 @@ index 00000000..107004bd
 +    return BA_ERR_INVALID_ARG;
 +  }
 +  auto out = std::make_shared<DictionaryValue>();
-+  out->append_str("override", g_last_cycles_device);
 +  PointerRNA uptr = RNA_pointer_create_discrete(nullptr, RNA_Preferences, &U);
 +  PointerRNA aptr{};
 +  PropertyRNA *aprop = nullptr;
@@ -3862,6 +3854,45 @@ index 00000000..107004bd
 +        C, &aptr, aprop, RNA_property_enum_get(&aptr, aprop), &pref);
 +  }
 +  out->append_str("compute_device_type", pref ? pref : "");
++  /* scene.cycles.device (CPU or GPU) decides whether a Cycles render uses that device. */
++  Scene *scene = CTX_data_scene(C);
++  PointerRNA sptr = RNA_id_pointer_create(&scene->id);
++  PointerRNA cptr{};
++  PropertyRNA *cprop = nullptr;
++  const char *scene_dev = "";
++  if (RNA_path_resolve_property_full(&sptr, "cycles.device", &cptr, &cprop, &idx) && cprop) {
++    RNA_property_enum_identifier(
++        C, &cptr, cprop, RNA_property_enum_get(&cptr, cprop), &scene_dev);
++  }
++  out->append_str("scene_device", scene_dev ? scene_dev : "");
++  /* How many devices of that type are switched on in the add-on's preferences: a render uses
++   * the card only while at least one is, exactly as blender_device_info() selects them, so
++   * unchecking every device renders on the CPU. */
++  int enabled = 0;
++  PointerRNA dptr{};
++  PropertyRNA *dprop = nullptr;
++  if (pref && pref[0] && std::strcmp(pref, "NONE") != 0 &&
++      RNA_path_resolve_property_full(
++          &uptr, "addons[\"cycles\"].preferences.devices", &dptr, &dprop, &idx) &&
++      dprop)
++  {
++    CollectionPropertyIterator iter;
++    for (RNA_property_collection_begin(&dptr, dprop, &iter); iter.valid;
++         RNA_property_collection_next(&iter))
++    {
++      PropertyRNA *tprop = RNA_struct_find_property(&iter.ptr, "type");
++      const char *entry_type = "";
++      if (tprop) {
++        RNA_property_enum_identifier(
++            C, &iter.ptr, tprop, RNA_property_enum_get(&iter.ptr, tprop), &entry_type);
++      }
++      if (entry_type && std::strcmp(entry_type, pref) == 0 && RNA_boolean_get(&iter.ptr, "use")) {
++        enabled++;
++      }
++    }
++    RNA_property_collection_end(&iter);
++  }
++  out->append_int("gpu_devices_enabled", enabled);
 +  *out_json = dup_cstr(serialize_json_val(*out));
 +  return BA_OK;
 +}
@@ -3947,10 +3978,10 @@ index 00000000..107004bd
 +}  // extern "C"
 diff --git a/source/creator/ba_shim.h b/source/creator/ba_shim.h
 new file mode 100644
-index 00000000..97d5203a
+index 00000000..ba0112ae
 --- /dev/null
 +++ b/source/creator/ba_shim.h
-@@ -0,0 +1,270 @@
+@@ -0,0 +1,272 @@
 +/* SPDX-FileCopyrightText: 2026 blender-agent contributors
 + * SPDX-License-Identifier: GPL-3.0-or-later
 + *
@@ -4141,8 +4172,10 @@ index 00000000..97d5203a
 +                                       BaRenderResult *out_res);
 +BA_API void ba_render_cancel(void);
 +BA_API int32_t ba_cycles_set_device(const char *device_type, char **out_json);
-+/* The Cycles device chosen in this process: {"override": device set by ba_cycles_set_device
-+ * ("" when none), "compute_device_type": the Cycles add-on preference ("NONE" = CPU)}. */
++/* The Cycles device of this process: {"compute_device_type": the Cycles add-on preference
++ * ("NONE" = CPU only), "scene_device": scene.cycles.device ("CPU" or "GPU")}. A Cycles render
++ * uses the compute device type's devices when the scene asks for "GPU", as stock Blender does
++ * with the preference set in the UI. */
 +BA_API int32_t ba_cycles_get_device(char **out_json);
 +
 +/* --- Native operators, physics bakes & asset IO --- */

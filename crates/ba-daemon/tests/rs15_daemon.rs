@@ -212,7 +212,7 @@ fn client_scenario(socket: &Path, config_path: &Path) {
     );
     assert_eq!(
         ping["gpu"],
-        json!({"enabled": false, "backend": "NONE", "reason": "started without --gpu"}),
+        json!({"enabled": false, "backend": "NONE", "cycles_device": "CPU", "reason": "started without --gpu"}),
         "a GPU-free session says so and stays uninitialised"
     );
 

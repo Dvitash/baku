@@ -111,7 +111,10 @@ fn python_results_carry_health_and_scene_validate_agrees() {
     );
     assert!(health["elapsed_ms"].as_f64().unwrap() >= 0.0);
     // A GPU-free session says so before its first render.
-    assert_eq!(health["gpu"], json!({"enabled": false, "backend": "NONE"}));
+    assert_eq!(
+        health["gpu"],
+        json!({"enabled": false, "backend": "NONE", "cycles_device": "CPU"})
+    );
 
     let drivers = &health["invalid_drivers"];
     assert_eq!(drivers["total"], 3, "{drivers}");

@@ -293,6 +293,9 @@ pub(crate) fn run(
     }
     handlers::pool::set_worker_index(opts.pool_index);
     handlers::pool::set_gpu_enabled(opts.gpu);
+    // Session start: resolve Cycles' compute device type, so scene.cycles.device decides every
+    // Cycles render from the first call. It takes no GPU slot.
+    handlers::render::init_cycles_device(&engine, &config);
     cmd_jobs::set_engine_ready(true);
 
     let mut actor = Actor {
