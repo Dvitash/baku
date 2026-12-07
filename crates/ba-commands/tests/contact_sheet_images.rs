@@ -234,6 +234,38 @@ fn sheets_from_images_on_disk() {
     // Shot middles: 1..6 -> 4, 7..12 -> 10.
     assert_eq!(out["frames"], json!([4, 10]), "{out}");
     assert_eq!(out["labels"], json!(["open / CamA", "close / CamB"]));
+    let cells_text = std::fs::read_to_string(out["cells"].as_str().unwrap()).unwrap();
+    let cells_json: Value = serde_json::from_str(&cells_text).unwrap();
+    assert_eq!(
+        cells_json["cells"][0]["shot"],
+        json!("open"),
+        "{cells_json}"
+    );
+    assert_eq!(
+        cells_json["cells"][0]["camera"],
+        json!("CamA"),
+        "{cells_json}"
+    );
+    assert!(cells_json["cells"][0].get("time").is_some(), "{cells_json}");
+    assert_eq!(
+        cells_json["cells"][1]["shot"],
+        json!("close"),
+        "{cells_json}"
+    );
+    assert_eq!(
+        cells_json["cells"][1]["camera"],
+        json!("CamB"),
+        "{cells_json}"
+    );
+
+    // Non-image dot suffix path (e.g. shot.v1) writes PNG and computes stats cleanly.
+    let dot_sheet = dir.join("shot.v1");
+    let dot_out = ok!(
+        "render.contact_sheet",
+        json!({"images": [frames_dir.join("frame_0002.png")], "path": dot_sheet, "inline_thumbnail": true})
+    );
+    assert_eq!(dot_out["path"], json!(dot_sheet));
+    assert!(dot_sheet.is_file());
     // A shot without images is reported, not invented.
     let out = ok!(
         "render.contact_sheet",

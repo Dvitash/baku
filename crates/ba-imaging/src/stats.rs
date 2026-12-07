@@ -35,7 +35,11 @@ fn round4(value: f64) -> f32 {
 /// Compute luminance statistics for an image file (PNG/JPEG supported by the
 /// workspace's image features).
 pub fn compute_image_stats(path: &Path) -> Result<ImageStats, String> {
-    let img = image::open(path)
+    let img = image::ImageReader::open(path)
+        .map_err(|e| format!("failed to open image {}: {e}", path.display()))?
+        .with_guessed_format()
+        .map_err(|e| format!("failed to open image {}: {e}", path.display()))?
+        .decode()
         .map_err(|e| format!("failed to open image {}: {e}", path.display()))?
         .to_rgb8();
     Ok(compute_image_stats_from_rgb8(&img))

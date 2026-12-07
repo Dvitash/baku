@@ -2407,7 +2407,7 @@ pub fn handle_contact_sheet(
     // Unset tile sizes fill a sheet SHEET_WIDTH wide with tiles of the scene's aspect.
     let tile_width = match get_i32(params, "tile_width")? {
         Some(width) => check_range("tile_width", width, 16, 2048)? as u32,
-        None => ((SHEET_WIDTH - border * (cols + 1)) / cols).clamp(16, 2048),
+        None => (SHEET_WIDTH.saturating_sub(border * (cols + 1)) / cols).clamp(16, 2048),
     };
     let tile_height = match get_i32(params, "tile_height")? {
         Some(height) => check_range("tile_height", height, 16, 2048)? as u32,
@@ -3299,38 +3299,46 @@ fn contact_sheet_from_images(
     // With shots, each shot tile shows the image nearest its frame within the shot.
     let scene_start = rna_i32(eng, "scene.frame_start").unwrap_or(1);
     let scene_end = rna_i32(eng, "scene.frame_end").unwrap_or(250);
-    let (images, shot_labels) = match plan_shot_tiles(eng, params, scene_start, scene_end)? {
-        Some(plan) => {
-            let mut picked = Vec::new();
-            let mut labels = Vec::new();
-            for (tile, label) in plan.tiles.iter().zip(plan.labels()) {
-                let shot = &plan.shots[tile.shot];
-                let nearest = all
-                    .iter()
-                    .filter(|im| im.frame >= shot.start && im.frame <= shot.end)
-                    .min_by_key(|im| (im.frame - tile.frame).abs());
-                match nearest {
-                    Some(im) if picked.last().is_none_or(|p: &SheetImage| p.path != im.path) => {
-                        picked.push(im.clone());
-                        labels.push(label);
+    let (images, shot_labels, shot_meta) =
+        match plan_shot_tiles(eng, params, scene_start, scene_end)? {
+            Some(plan) => {
+                let mut picked = Vec::new();
+                let mut labels = Vec::new();
+                let mut meta: Vec<(Option<String>, Option<String>)> = Vec::new();
+                for (tile, label) in plan.tiles.iter().zip(plan.labels()) {
+                    let shot = &plan.shots[tile.shot];
+                    let nearest = all
+                        .iter()
+                        .filter(|im| im.frame >= shot.start && im.frame <= shot.end)
+                        .min_by_key(|im| (im.frame - tile.frame).abs());
+                    match nearest {
+                        Some(im)
+                            if picked.last().is_none_or(|p: &SheetImage| p.path != im.path) =>
+                        {
+                            picked.push(im.clone());
+                            labels.push(label);
+                            meta.push((
+                                Some(shot.name.clone()),
+                                (!shot.camera.is_empty()).then(|| shot.camera.clone()),
+                            ));
+                        }
+                        Some(_) => {}
+                        None => warnings.push(format!(
+                            "No image in shot '{}' (frames {}..{}); it has no tile.",
+                            shot.name, shot.start, shot.end
+                        )),
                     }
-                    Some(_) => {}
-                    None => warnings.push(format!(
-                        "No image in shot '{}' (frames {}..{}); it has no tile.",
-                        shot.name, shot.start, shot.end
-                    )),
                 }
+                if picked.is_empty() {
+                    return Err(invalid(
+                        "No image falls in any shot",
+                        "Check the shots with marker.shots and the frame numbers of the images.",
+                    ));
+                }
+                (picked, Some(labels), Some(meta))
             }
-            if picked.is_empty() {
-                return Err(invalid(
-                    "No image falls in any shot",
-                    "Check the shots with marker.shots and the frame numbers of the images.",
-                ));
-            }
-            (picked, Some(labels))
-        }
-        None => (select_sheet_images(params, all)?, None),
-    };
+            None => (select_sheet_images(params, all)?, None, None),
+        };
     let frames: Vec<i32> = images.iter().map(|im| im.frame).collect();
     let labels = match shot_labels {
         Some(labels) if params.get("labels").is_none_or(Value::is_null) => labels,
@@ -3422,16 +3430,24 @@ fn contact_sheet_from_images(
     let cells: Vec<Cell> = labels
         .iter()
         .zip(&frames)
-        .map(|(label, frame)| Cell {
-            frame: *frame,
-            label: label
-                .clone()
-                .unwrap_or_else(|| ba_imaging::frame_label(*frame as i64)),
-            shot: None,
-            camera: None,
+        .enumerate()
+        .map(|(idx, (label, frame))| {
+            let (shot, camera) = shot_meta
+                .as_ref()
+                .and_then(|m| m.get(idx))
+                .cloned()
+                .unwrap_or((None, None));
+            Cell {
+                frame: *frame,
+                label: label
+                    .clone()
+                    .unwrap_or_else(|| ba_imaging::frame_label(*frame as i64)),
+                shot,
+                camera,
+            }
         })
         .collect();
-    let cells_path = write_cells(None, &out, &cells, &info.cells, cols)?;
+    let cells_path = write_cells(Some(eng), &out, &cells, &info.cells, cols)?;
     let mut result = json!({
         "path": out.to_string_lossy(),
         "cells": cells_path.to_string_lossy(),
@@ -3899,12 +3915,10 @@ fn encode_mp4(
             .arg("-i")
             .arg(audio)
             .args(["-map", "0:v", "-map", "1:a", "-af", "apad", "-c:a", "aac"])
-            .args([
-                "-t",
-                &format!("{seconds:.6}"),
-                "-movie_timescale",
-                &num.to_string(),
-            ]);
+            .args(["-t", &format!("{seconds:.6}")]);
+        if num <= i32::MAX as u64 {
+            command.args(["-movie_timescale", &num.to_string()]);
+        }
     }
     let output = command
         .args([

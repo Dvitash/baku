@@ -46,7 +46,11 @@ pub fn thumbnail_dimensions(width: u32, height: u32, max_dim: u32) -> Result<(u3
 
 /// Load, downscale and return a thumbnail as an in-memory RGB image.
 pub fn make_thumbnail_rgb8(path: &Path, max_dim: u32) -> Result<RgbImage, String> {
-    let img = image::open(path)
+    let img = image::ImageReader::open(path)
+        .map_err(|e| format!("failed to open image {}: {e}", path.display()))?
+        .with_guessed_format()
+        .map_err(|e| format!("failed to open image {}: {e}", path.display()))?
+        .decode()
         .map_err(|e| format!("failed to open image {}: {e}", path.display()))?
         .to_rgb8();
     let (w, h) = img.dimensions();

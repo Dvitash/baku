@@ -368,7 +368,7 @@ pub fn specs() -> Vec<CommandSpec> {
                         "items": {"type": "integer"},
                         "minItems": 1,
                         "maxItems": 256,
-                        "description": "Explicit frame numbers to render, in grid order. Ignored when count is supplied."
+                        "description": "Explicit frame numbers to render, in grid order. Takes precedence over count."
                     },
                     "count": {
                         "type": "integer",
