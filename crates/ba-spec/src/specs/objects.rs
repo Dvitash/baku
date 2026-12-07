@@ -533,9 +533,13 @@ pub fn specs() -> Vec<CommandSpec> {
                         "type": ["string", "null"],
                         "description": "Parent object name, or null to unparent."
                     },
+                    "parent_bone": {
+                        "type": ["string", "null"],
+                        "description": "With parent (an armature): parent to this bone instead of the object (parent_type BONE); null parents to the object. With keep_transform the world transform is kept against the rest pose, so the object follows the bone from where it stands."
+                    },
                     "keep_transform": {
                         "type": "boolean",
-                        "description": "Preserve the object's world transform when reparenting (default true)."
+                        "description": "Preserve the object's world transform when reparenting (default true): the parent inverse becomes the inverted parent world matrix, as bpy's keep-transform parenting."
                     },
                     "collection": {
                         "type": "string",
@@ -553,7 +557,7 @@ pub fn specs() -> Vec<CommandSpec> {
                 "required": ["name"],
                 "additionalProperties": false
             }),
-            result_schema: summary_result(json!({}), &["name", "type"]),
+            result_schema: summary_result(json!({"parent_bone": {"type": ["string", "null"], "description": "Bone the object is parented to (parent_type BONE), else null."}}), &["name", "type"]),
             examples: vec![
                 CommandExample {
                     params: json!({"name": "Cube", "parent": "Empty"}),
