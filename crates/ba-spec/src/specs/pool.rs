@@ -141,7 +141,7 @@ pub fn specs() -> Vec<CommandSpec> {
                     "stopped": {"type": "integer", "minimum": 0, "description": "Worker processes stopped by this call."},
                     "gpu": {"type": "boolean", "description": "Workers have GPU init (same as this session)."},
                     "workers": worker_rows_schema(),
-                    "warnings": {"type": "array", "items": {"type": "string"}, "description": "Messages of pool_warnings, plus a note for each deprecated parameter name used."},
+                    "warnings": {"type": "array", "items": {"type": "string"}, "description": "Messages of pool_warnings."},
                     "pool_warnings": pool_warnings_schema(),
                     "persisted": {"type": "boolean", "description": "True when the config file was written (persist true)."},
                     "path": {"type": ["string", "null"], "description": "Config file that was written, or null when not persisted."},

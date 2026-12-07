@@ -7,7 +7,7 @@
 //! `object.set` adding the job's own custom property to the holder empty `J0` (a scene edit
 //! whose effect commutes with every other job's), and `object.set` on a missing object (a job
 //! that fails with NOT_FOUND). Steps also poll `job.status` / `job.list` (with the documented
-//! `state` / `status` filters), `job.wait` (with and without `stream_progress`), `job.cancel`
+//! `state` filter), `job.wait` (with and without `stream_progress`), `job.cancel`
 //! queued and running jobs, make synchronous scene edits on the empties `A`, `B`, `C`, and send
 //! invalid requests.
 //!
@@ -53,7 +53,7 @@
 //! whether a job.wait times out) differs between runs and a replay token may not reproduce a
 //! race. Every check holds for any interleaving; the model follows what the replies say happened.
 //!
-//! job.wait is driven with `timeout_ms` 30000 and 0, the deprecated `timeout_s` 0 and no timeout
+//! job.wait is driven with `timeout_ms` 30000 and 0 and with no timeout
 //! (the 600 s default): every reply carries a boolean `timed_out`, true exactly when the job isn't
 //! terminal; a wait with the default never times out on this test's short jobs; `timeout_ms` 0 and 200 on a
 //! 20×100 ms selftest return at once with `timed_out` true. (That the default is 600 s rather than
@@ -126,7 +126,7 @@ pub enum Edit {
 
 #[derive(Serialize, Deserialize, Debug, Clone)]
 pub struct Filter {
-    /// "state", or the deprecated "status" (the same filter, answered with a warning).
+    /// "state".
     key: String,
     /// One state or a list of states.
     value: Value,
@@ -158,7 +158,7 @@ pub enum Op {
         client: usize,
         job: usize,
         stream: bool,
-        /// 0: timeout_ms 30000, 1: timeout_ms 0, 2: deprecated timeout_s 0, 3: no timeout (default 600 s).
+        /// 0: timeout_ms 30000, 1: timeout_ms 0, 2: no timeout (default 600 s).
         mode: i64,
     },
     Edit {
@@ -562,7 +562,6 @@ fn execute(c: &mut Client, plan: &Plan) -> Result<Out, Failure> {
             match mode {
                 0 => params["timeout_ms"] = json!(30_000),
                 1 => params["timeout_ms"] = json!(0),
-                2 => params["timeout_s"] = json!(0),
                 _ => {}
             }
             out.replies.push(call(c, "job.wait", params)?);
@@ -1335,7 +1334,7 @@ impl Jobs {
                 // timed_out is always there, true exactly when the job isn't terminal; with the
                 // 600 s default a wait on this test's short jobs never times out.
                 if timed_out != Some(!is_terminal(&state))
-                    || (*mode == 3 && timed_out != Some(false))
+                    || (*mode == 2 && timed_out != Some(false))
                 {
                     return Err(fail(
                         "M-JOB-1@wait",
@@ -1798,7 +1797,7 @@ impl AppTest for Jobs {
                     vec![(
                         "filter",
                         g::option(g::object([
-                            ("key", g::element(["state", "status"])),
+                            ("key", g::element(["state"])),
                             (
                                 "value",
                                 g::one_of([
@@ -1866,7 +1865,7 @@ impl AppTest for Jobs {
                             ("client", client_gen()),
                             ("job", job_gen(n)),
                             ("stream", g::boolean()),
-                            ("mode", g::int(0, 3)),
+                            ("mode", g::int(0, 2)),
                         ],
                     ),
                 )

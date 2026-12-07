@@ -461,7 +461,7 @@ fn client_scenario(socket: &Path, config_path: &Path) {
     let high = job_id_from(&ok(
         keeper.call(
             "daemon.selftest",
-            json!({ "steps": 8, "step_ms": 10, "background": true, "priority": "high" }),
+            json!({ "steps": 8, "step_ms": 10, "background": true }),
         ),
         "submit high",
     ));
@@ -479,7 +479,7 @@ fn client_scenario(socket: &Path, config_path: &Path) {
         .iter()
         .find(|job| job["job_id"] == low.as_str())
         .expect("low queued");
-    // A deprecated priority is ignored: the queue runs in submission order.
+    // The queue runs in submission order.
     assert_eq!(low_view["queue_position"], 0, "first submitted runs first");
     assert_eq!(high_view["queue_position"], 1);
 
@@ -540,7 +540,7 @@ fn client_scenario(socket: &Path, config_path: &Path) {
     assert_eq!(blocker_final["state"], "cancelled");
     assert!(blocker_final["progress"].as_f64().unwrap() < 1.0);
 
-    // The first submitted job ran first, despite the other's old priority.
+    // The first submitted job ran first.
     let high_final = ok(
         keeper.call("job.wait", json!({ "job_id": high, "timeout_ms": 10_000 })),
         "job.wait high",
@@ -641,38 +641,30 @@ fn client_scenario(socket: &Path, config_path: &Path) {
     assert_eq!(by_cmd["count"], by_cmd["matched"]);
     assert!(by_cmd["count"].as_u64().unwrap() >= 4);
 
-    let by_status = ok(
-        keeper.call(
-            "job.list",
-            json!({ "status": ["succeeded", "cancelled"], "limit": 1000 }),
-        ),
-        "job.list status array",
-    );
-    assert!(by_status["count"].as_u64().unwrap() >= 3);
-    assert!(
-        by_status["jobs"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .all(|job| { matches!(job["state"].as_str(), Some("succeeded" | "cancelled")) }),
-        "status array must be honoured: {}",
-        by_status
-    );
-    let alias_status = ok(
+    let by_state = ok(
         keeper.call(
             "job.list",
             json!({ "state": ["succeeded", "cancelled"], "limit": 1000 }),
         ),
-        "job.list state array alias",
+        "job.list state array",
     );
-    assert_eq!(alias_status["count"], by_status["count"]);
+    assert!(by_state["count"].as_u64().unwrap() >= 3);
+    assert!(
+        by_state["jobs"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|job| { matches!(job["state"].as_str(), Some("succeeded" | "cancelled")) }),
+        "state array must be honoured: {}",
+        by_state
+    );
     let none = ok(
-        keeper.call("job.list", json!({ "status": ["queued", "failed"] })),
-        "job.list unmatched status",
+        keeper.call("job.list", json!({ "state": ["queued", "failed"] })),
+        "job.list unmatched state",
     );
     assert_eq!(
         none["count"], 0,
-        "a status filter matching nothing must return an empty list: {}",
+        "a state filter matching nothing must return an empty list: {}",
         none
     );
     assert_eq!(none["matched"], 0);

@@ -117,7 +117,7 @@ fn with_deprecation_warnings(mut spec: CommandSpec) -> CommandSpec {
     let replaces = crate::deprecated::DEPRECATED_COMMANDS
         .iter()
         .any(|(_, new)| *new == spec.name);
-    if !replaces && !crate::deprecated::for_command(&spec.name).any(|entry| entry.command != "*") {
+    if !replaces && crate::deprecated::for_command(&spec.name).next().is_none() {
         return spec;
     }
     let schema = &mut spec.result_schema;

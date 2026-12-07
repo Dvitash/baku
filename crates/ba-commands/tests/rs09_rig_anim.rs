@@ -1180,30 +1180,6 @@ fn rs09_rig_and_anim_in_process() {
     approx(values[4], 4.0, 1e-4, "step f5");
     approx(values[4], values[5], 1e-5, "step f5==f6");
 
-    // Deprecated alias: stepped_on_2s still means frame_step 2, with a warning.
-    engine.object_create("EMPTY", "Alias_Test").unwrap();
-    let alias = ok(
-        "anim.keyframe",
-        json!({
-            "object": "Alias_Test",
-            "data_path": "location",
-            "index": 2,
-            "keys": [[1, 0.0], [11, 1.0]],
-            "stepped_on_2s": true
-        }),
-        &engine,
-        &mut state,
-        &mut cfg,
-    );
-    assert_eq!(alias["stepped"], true);
-    approx(num(&alias["frame_step"]), 2.0, 1e-9, "alias frame step");
-    assert!(
-        alias["warnings"][0]
-            .as_str()
-            .is_some_and(|w| w.contains("frame_step")),
-        "{alias}"
-    );
-
     // Default interpolation is BEZIER (eased), and explicit frame_step implies stepping.
     engine.object_create("EMPTY", "Bezier_Test").unwrap();
     let bezier = ok(
@@ -1531,15 +1507,9 @@ fn rs09_rig_and_anim_in_process() {
         "ball x at the current frame",
     );
     // The deprecated anim.pose_eval maps onto these rows.
-    let mut alias = json!({"frame": 11, "objects": ["Ball"], "keep_frame": true});
+    let mut alias = json!({"frame": 11, "objects": ["Ball"]});
     let (command, _) = ba_spec::deprecated::resolve_command("anim.pose_eval", &mut alias).unwrap();
     let mapped = ok(command, alias, &engine, &mut state, &mut cfg);
-    assert!(
-        mapped["warnings"][0]
-            .as_str()
-            .is_some_and(|w| w.contains("keep_frame")),
-        "{mapped}"
-    );
     approx(
         num(&obj(&mapped["frames"][0], "Ball")["local_location"][0]),
         5.0,

@@ -357,7 +357,6 @@ fn rs05_keyframe_supports_single_and_batch_shapes() {
             Some(&serde_json::json!(false))
         );
         assert!(branch["properties"].get("frame_step").is_some());
-        assert!(branch["properties"].get("stepped_on_2s").is_none());
     }
 }
 

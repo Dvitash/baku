@@ -2,7 +2,7 @@
 //!
 //! Covers three contract bugs found by the tear 'jobs' MBT:
 //! * job.wait honours the documented timeout_ms (milliseconds, default 600000,
-//!   0 = non-blocking poll), with the deprecated timeout_s converted and warned about;
+//!   0 = non-blocking poll);
 //! * a job.* call without job_id is a VALIDATION_ERROR that names params.job_id
 //!   (spec validation on the daemon control path);
 //! * every real job.list/job.status/job.wait/job.cancel result validates
@@ -220,27 +220,21 @@ fn client_scenario(socket: &Path) {
     assert_eq!(poll["timed_out"], true);
     validate_result(&registry, "job.wait", &poll);
 
-    // The deprecated timeout_s (seconds) still works, converted to milliseconds, with a warning.
+    // A short timeout_ms waits roughly that long and reports the job still running.
     let started = Instant::now();
-    let alias = ok(
-        client.call("job.wait", json!({ "job_id": job, "timeout_s": 0.1 })),
-        "job.wait deprecated timeout_s",
+    let short = ok(
+        client.call("job.wait", json!({ "job_id": job, "timeout_ms": 100 })),
+        "job.wait timeout_ms 100",
     );
     assert!(
         started.elapsed() >= Duration::from_millis(80)
             && started.elapsed() < Duration::from_millis(1100),
-        "timeout_s 0.1 must wait roughly 100 ms (took {:?})",
+        "timeout_ms 100 must wait roughly 100 ms (took {:?})",
         started.elapsed()
     );
-    assert_eq!(alias["state"], "running");
-    assert_eq!(alias["timed_out"], true);
-    assert!(
-        alias["warnings"]
-            .to_string()
-            .contains("pass 'timeout_ms' instead"),
-        "{alias}"
-    );
-    validate_result(&registry, "job.wait", &alias);
+    assert_eq!(short["state"], "running");
+    assert_eq!(short["timed_out"], true);
+    validate_result(&registry, "job.wait", &short);
 
     // A completed wait reports timed_out=false and the full record.
     let done = ok(

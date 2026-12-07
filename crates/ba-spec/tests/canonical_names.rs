@@ -1,7 +1,7 @@
 //! One canonical name per concept: deprecated parameter names (crate::deprecated) are never
 //! listed in a spec, and every spec lists only canonical names.
 
-use ba_spec::deprecated::{DEPRECATED_PARAMS, RENAMED_RESULT_KEYS};
+use ba_spec::deprecated::DEPRECATED_PARAMS;
 use ba_spec::specs::all_specs;
 use serde_json::Value;
 
@@ -40,39 +40,11 @@ fn property<'a>(schema: &'a Value, name: &str, out: &mut Vec<&'a Value>) {
 fn deprecated_names_are_hidden_and_point_at_listed_names() {
     let specs = all_specs();
     for entry in DEPRECATED_PARAMS {
-        let Some(spec) = specs.iter().find(|spec| spec.name == entry.command) else {
-            assert_eq!(entry.command, "*", "{} is not a command", entry.command);
-            // An old key inside an object parameter: the object itself is gone.
-            let hidden = entry.in_object.unwrap_or(entry.old);
-            for spec in specs.iter().filter(|spec| !spec.name.starts_with("job.")) {
-                assert!(
-                    !declares(&spec.params_schema, hidden),
-                    "{} lists '{}'",
-                    spec.name,
-                    hidden
-                );
-                assert!(
-                    declares(&spec.params_schema, entry.canonical),
-                    "{} lacks '{}'",
-                    spec.name,
-                    entry.canonical
-                );
-            }
-            continue;
-        };
-        let schemas: Vec<&Value> = match entry.items_of {
-            None => vec![&spec.params_schema],
-            Some(list) => {
-                let mut lists = Vec::new();
-                property(&spec.params_schema, list, &mut lists);
-                assert!(
-                    !lists.is_empty(),
-                    "{}: no '{list}' parameter",
-                    entry.command
-                );
-                lists.iter().filter_map(|list| list.get("items")).collect()
-            }
-        };
+        let spec = specs
+            .iter()
+            .find(|spec| spec.name == entry.command)
+            .unwrap_or_else(|| panic!("{} is not a command", entry.command));
+        let schemas: Vec<&Value> = vec![&spec.params_schema];
         assert!(
             schemas.iter().all(|schema| !declares(schema, entry.old)),
             "{}: deprecated '{}' must not be listed",
@@ -183,54 +155,6 @@ fn specs_list_one_name_per_concept() {
         offenders.is_empty(),
         "second names for one concept (keep the canonical one; old parameter names go in ba_spec::deprecated): {offenders:?}"
     );
-}
-
-/// The schema at dotted `path` below a result root ("chunks[].ms"), in any anyOf/oneOf branch.
-fn result_property<'a>(schema: &'a Value, path: &str, out: &mut Vec<&'a Value>) {
-    let (head, rest) = match path.split_once('.') {
-        Some((head, rest)) => (head, Some(rest)),
-        None => (path, None),
-    };
-    let (name, items) = match head.strip_suffix("[]") {
-        Some(name) => (name, true),
-        None => (head, false),
-    };
-    let mut found = Vec::new();
-    property(schema, name, &mut found);
-    for value in found {
-        let value = if items { &value["items"] } else { value };
-        match rest {
-            Some(rest) => result_property(value, rest, out),
-            None => out.push(value),
-        }
-    }
-}
-
-#[test]
-fn renamed_result_keys_are_gone_and_their_canonical_keys_listed() {
-    let specs = all_specs();
-    for entry in RENAMED_RESULT_KEYS {
-        for command in entry.commands {
-            let spec = specs
-                .iter()
-                .find(|spec| spec.name == *command)
-                .unwrap_or_else(|| panic!("{command} is not a command"));
-            let mut old = Vec::new();
-            result_property(&spec.result_schema, entry.old, &mut old);
-            assert!(
-                old.is_empty(),
-                "{command} result still lists '{}'",
-                entry.old
-            );
-            let mut canonical = Vec::new();
-            result_property(&spec.result_schema, entry.canonical, &mut canonical);
-            assert!(
-                !canonical.is_empty(),
-                "{command} result lacks '{}'",
-                entry.canonical
-            );
-        }
-    }
 }
 
 /// One unit and one timing vocabulary: request timeouts are `timeout_ms` (like the config's

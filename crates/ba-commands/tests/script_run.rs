@@ -340,7 +340,7 @@ fn calls_commands_reports_calls_and_errors(eng: &BlenderEngine) {
         .expect("ba.bulk");
     assert_eq!(out["result"], json!("function"));
 
-    // Promise.all over ba calls and deprecated parameter names behave as on the socket.
+    // Promise.all over ba calls behaves as on the socket.
     let out = s
         .script("const [a, b] = await Promise.all([ba.scene.object_inspect({name: 'A'}), ba.scene.object_inspect({name: 'B'})]); return [a.name, b.name]")
         .expect("Promise.all");

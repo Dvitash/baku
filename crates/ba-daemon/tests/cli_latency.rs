@@ -322,16 +322,10 @@ fn cli_and_mcp_submit_background_jobs() {
     let (code, flagged) = ba_json(
         &ba_bin,
         &daemon,
-        &["scene.inspect", "--background", "--priority", "high"],
+        &["scene.inspect", "--background", "--job_name", "cli-flag"],
     );
     assert_eq!(code, 0, "{flagged}");
-    // priority is gone (jobs run in submission order): accepted, dropped, warned about.
-    assert!(
-        flagged["warnings"][0]
-            .as_str()
-            .is_some_and(|w| w.contains("'priority'")),
-        "{flagged}"
-    );
+    assert_eq!(flagged["state"], "queued", "{flagged}");
 
     let wait = json!({"job_id": job_id, "timeout_ms": 60000}).to_string();
     let (code, done) = ba_json(&ba_bin, &daemon, &["job.wait", "--json", &wait]);
@@ -612,123 +606,4 @@ fn session_shutdown_returns_after_the_daemon_exited() {
         exited(daemon.pid()),
         "daemon still running after the MCP call returned"
     );
-}
-
-/// One request on the guard's socket.
-fn socket_call(daemon: &DaemonGuard, cmd: &str, params: Value) -> Response {
-    let req = Request {
-        id: Some(cmd.into()),
-        cmd: cmd.into(),
-        params,
-        token: Some(daemon.token().to_string()),
-        gpu_admitted: false,
-    };
-    let mut s = UnixStream::connect(daemon.socket()).expect("connect");
-    write_frame(&mut s, &req).expect("write");
-    read_frame(&mut s).expect("read").expect("frame")
-}
-
-#[test]
-fn deprecated_param_names_answer_alike_over_socket_cli_and_mcp() {
-    let daemon_bin = PathBuf::from(env!("CARGO_BIN_EXE_ba-daemon"));
-    let Some(ba_bin) = find_ba_cli(&daemon_bin) else {
-        eprintln!("skipping: the ba binary is not built next to ba-daemon");
-        return;
-    };
-    let daemon = DaemonGuard::start("deprecated");
-    daemon.write_session_record();
-    for name in ["ViaSocket", "ViaCli", "ViaMcp"] {
-        let created = socket_call(
-            &daemon,
-            "object.create",
-            json!({"type": "empty", "name": name}),
-        );
-        assert!(created.ok, "{created:?}");
-    }
-    let warning = "'names' is deprecated; pass 'objects' instead.";
-    let expected =
-        |name: &str| json!({"deleted": [name], "count": 1, "purged": 0, "warnings": [warning]});
-
-    let direct = socket_call(&daemon, "object.delete", json!({"names": ["ViaSocket"]}));
-    assert_eq!(direct.result, Some(expected("ViaSocket")), "{direct:?}");
-    // Old and canonical name together are ambiguous.
-    let both = socket_call(
-        &daemon,
-        "object.delete",
-        json!({"names": ["ViaCli"], "objects": ["ViaCli"]}),
-    );
-    let error = both.error.expect("both names rejected");
-    assert!(
-        error.message.contains("pass only 'objects'"),
-        "{}",
-        error.message
-    );
-
-    let (code, cli) = ba_json(
-        &ba_bin,
-        &daemon,
-        &["object.delete", "--names", r#"["ViaCli"]"#],
-    );
-    assert_eq!(code, 0, "{cli}");
-    assert_eq!(cli, expected("ViaCli"));
-    let (code, cli_both) = ba_json(
-        &ba_bin,
-        &daemon,
-        &[
-            "object.delete",
-            "--names",
-            r#"["X"]"#,
-            "--objects",
-            r#"["X"]"#,
-        ],
-    );
-    assert_eq!(code, 2, "{cli_both}");
-    assert_eq!(cli_both["error"]["code"], "VALIDATION_ERROR", "{cli_both}");
-
-    let mut mcp = Command::new(&ba_bin)
-        .args(["--session", "lat-test", "--no-start", "mcp"])
-        .env("BLENDER_AGENT_RUNTIME_DIR", daemon.runtime_dir())
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::null())
-        .spawn()
-        .expect("spawn ba mcp");
-    {
-        use std::io::Write;
-        let mut stdin = mcp.stdin.take().expect("mcp stdin");
-        for message in [
-            json!({"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {"protocolVersion": "2025-06-18", "capabilities": {}, "clientInfo": {"name": "deprecated", "version": "0"}}}),
-            json!({"jsonrpc": "2.0", "method": "notifications/initialized"}),
-            json!({"jsonrpc": "2.0", "id": 2, "method": "tools/list"}),
-            json!({"jsonrpc": "2.0", "id": 3, "method": "tools/call", "params": {"name": "object_delete", "arguments": {"names": ["ViaMcp"]}}}),
-        ] {
-            writeln!(stdin, "{message}").expect("write mcp");
-        }
-    }
-    let out = mcp.wait_with_output().expect("ba mcp output");
-    let responses: Vec<Value> = String::from_utf8_lossy(&out.stdout)
-        .lines()
-        .filter_map(|line| serde_json::from_str(line).ok())
-        .collect();
-    let by_id = |id: i64| {
-        responses
-            .iter()
-            .find(|r| r["id"] == id)
-            .unwrap_or_else(|| panic!("no MCP response {id}: {responses:?}"))
-    };
-    let tools = by_id(2)["result"]["tools"].as_array().expect("tools");
-    let delete = tools
-        .iter()
-        .find(|t| t["name"] == "object_delete")
-        .expect("object_delete");
-    assert!(delete["inputSchema"]["properties"]["objects"].is_object());
-    assert!(
-        delete["inputSchema"]["properties"]["names"].is_null(),
-        "old names stay hidden"
-    );
-    let call = by_id(3);
-    assert_ne!(call["result"]["isError"], true, "{call}");
-    let text = call["result"]["content"][0]["text"].as_str().expect("text");
-    let via_mcp: Value = serde_json::from_str(text).expect("tool result json");
-    assert_eq!(via_mcp, expected("ViaMcp"));
 }

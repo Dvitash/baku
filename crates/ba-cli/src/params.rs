@@ -307,19 +307,9 @@ fn branches(schema: &Value) -> impl Iterator<Item = &Value> {
         .flatten()
 }
 
-/// The slot of a deprecated parameter name: the canonical key's, or the old value's own type
-/// when the old name converts its value (see [`ba_spec::deprecated`]).
+/// The slot of a deprecated parameter name: its canonical key's (see [`ba_spec::deprecated`]).
 fn deprecated_slot<'a>(spec: &'a CommandSpec, path: &[String]) -> Option<Slot<'a>> {
-    // An old field of an object parameter (--job.name): the top-level canonical key's slot.
-    if let [object, old] = path
-        && let Some(entry) = ba_spec::deprecated::lookup_in_object(&spec.name, object, old)
-    {
-        return resolve_slot(&spec.params_schema, &[entry.canonical.to_string()]);
-    }
     let entry = ba_spec::deprecated::lookup(&spec.name, path.first()?)?;
-    if let Some(schema) = ba_spec::deprecated::old_value_schema(entry) {
-        return (path.len() == 1).then_some(Slot::Known(schema));
-    }
     let mut canonical = path.to_vec();
     canonical[0] = entry.canonical.to_string();
     resolve_slot(&spec.params_schema, &canonical)
@@ -873,43 +863,30 @@ mod tests {
 
     #[test]
     fn deprecated_names_validate_as_canonical_and_pass_through() {
-        let spec = ba_spec::SpecRegistry::find_command("object.delete").unwrap();
-        let params = coerce_params(&spec, &tokens(&["--names", r#"["A"]"#])).unwrap();
+        let spec = ba_spec::SpecRegistry::find_command("render.frame").unwrap();
+        let params = coerce_params(&spec, &tokens(&["--preview_mode", "eevee_fast"])).unwrap();
         assert_eq!(
             params,
-            json!({"names": ["A"]}),
+            json!({"preview_mode": "eevee_fast"}),
             "the daemon rewrites and warns"
         );
         let both = coerce_params(
             &spec,
-            &tokens(&["--names", r#"["A"]"#, "--objects", r#"["A"]"#]),
+            &tokens(&["--preview_mode", "eevee_fast", "--preset", "workbench"]),
         )
         .unwrap_err();
         assert!(
-            both.message.contains("pass only 'objects'"),
+            both.message.contains("pass only 'preset'"),
             "{}",
             both.message
         );
         let wrong_type =
-            coerce_params(&spec, &tokens(&["--json", r#"{"names": "A"}"#])).unwrap_err();
+            coerce_params(&spec, &tokens(&["--json", r#"{"preview_mode": 3}"#])).unwrap_err();
         assert!(
-            wrong_type.message.contains("params.objects"),
+            wrong_type.message.contains("params.preset"),
             "{}",
             wrong_type.message
         );
-        // Old fields of the job object take their top-level key's type and go out as given.
-        let spec = ba_spec::SpecRegistry::find_command("render.frame").unwrap();
-        let params = coerce_params(
-            &spec,
-            &tokens(&["--job.name", "shot", "--job.background", "true"]),
-        )
-        .unwrap();
-        assert_eq!(params, json!({"job": {"name": "shot", "background": true}}));
-        // Seconds for job.wait are converted for validation only.
-        let spec = ba_spec::SpecRegistry::find_command("job.wait").unwrap();
-        let params =
-            coerce_params(&spec, &tokens(&["--job_id", "j", "--timeout_s", "1.5"])).unwrap();
-        assert_eq!(params, json!({"job_id": "j", "timeout_s": 1.5}));
     }
 
     fn tokens(list: &[&str]) -> Vec<String> {

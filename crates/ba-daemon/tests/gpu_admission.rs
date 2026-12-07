@@ -585,7 +585,7 @@ fn external_admission_is_per_call() {
     let (ok, value) = ba_cmd(true, &["python.exec", "--code", &code]);
     assert!(ok, "{value}");
     let render_out = out("cli.png");
-    let (ok, value) = ba_cmd(true, &["render.frame", "--out", &render_out]);
+    let (ok, value) = ba_cmd(true, &["render.frame", "--path", &render_out]);
     assert!(ok, "{value}");
     assert_eq!(value["gpu_slot"]["mode"], "external", "{value}");
     let (ok, _) = ba_cmd(
@@ -598,7 +598,7 @@ fn external_admission_is_per_call() {
     );
     assert!(ok);
     let plain_out = out("cli-plain.png");
-    let (ok, value) = ba_cmd(false, &["render.frame", "--out", &plain_out]);
+    let (ok, value) = ba_cmd(false, &["render.frame", "--path", &plain_out]);
     assert!(
         !ok,
         "an unflagged call must queue for the held slot: {value}"

@@ -10,8 +10,6 @@ use crate::schema::CommandSpec;
 use serde_json::{Map, Value, json};
 
 /// Top-level keys the daemon removes from a command's params before dispatch.
-/// (The old nested `job: {background, name}` object and the dropped `priority` are
-/// rewritten by crate::deprecated before anything reads the params.)
 pub const JOB_OPTION_KEYS: [&str; 2] = ["background", "job_name"];
 
 /// Commands whose run time grows with frames, samples, file size, operator or user

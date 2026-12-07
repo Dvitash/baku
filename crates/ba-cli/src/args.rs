@@ -111,10 +111,7 @@ impl Globals {
         if command != "job.wait" {
             return base;
         }
-        // Mirrors ba-commands' wait_timeout_from_params (default 600 s); params go out
-        // unchanged, so a deprecated timeout_s is converted here as the daemon will.
-        let mut params = params.clone();
-        let _ = ba_spec::deprecated::canonicalize(command, &mut params);
+        // Mirrors ba-commands' wait_timeout_from_params (default 600 s).
         let wait_ms = params
             .get("timeout_ms")
             .and_then(serde_json::Value::as_f64)
@@ -840,11 +837,6 @@ mod tests {
         // A wait longer than the request timeout gets its own deadline + grace.
         assert_eq!(
             globals.timeout_for("job.wait", &serde_json::json!({"timeout_ms": 1_200_000})),
-            Duration::from_secs(1205)
-        );
-        // The deprecated seconds name counts the same.
-        assert_eq!(
-            globals.timeout_for("job.wait", &serde_json::json!({"timeout_s": 1200})),
             Duration::from_secs(1205)
         );
         assert_eq!(

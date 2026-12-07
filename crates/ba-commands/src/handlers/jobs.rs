@@ -233,8 +233,7 @@ pub struct JobOptions {
 
 /// Split job-control keys out of a command's params.
 ///
-/// Recognised keys (all optional; the old nested `job` object is rewritten to them by
-/// ba_spec::deprecated at the daemon's request entry):
+/// Recognised keys (all optional):
 ///
 /// ```json
 /// {"background": true, "job_name": "shot03"}

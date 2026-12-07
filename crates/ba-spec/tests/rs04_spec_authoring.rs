@@ -339,7 +339,7 @@ fn mesh_bmesh_pipeline_contract_is_stable() {
         let op = &properties["op"]["enum"][0];
         assert!(
             !properties.contains_key("type"),
-            "'type' is a deprecated name for op"
+            "the key is 'op', not 'type'"
         );
         assert_eq!(variant["additionalProperties"], Value::Bool(false));
         assert!(properties.contains_key("selection"));
