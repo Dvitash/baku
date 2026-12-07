@@ -1,11 +1,14 @@
 //! Scene inspection, deep object introspection, and pure-Rust health validation.
 //!
-//! `scene.inspect` has two data paths:
-//! - default (rich): one embedded-Python data-gather call extracts Blender facts that
-//!   the C ABI does not expose yet (collections, per-object modifier/constraint/material
-//!   detail, evaluated bounds). All filtering, rounding, bbox math and shaping is Rust.
+//! `scene.inspect` has three data paths:
+//! - overview (no object-selecting parameter): the structural digest of the file, from one
+//!   `scene_overview` shim walk plus the scene's own render, output, marker and shot facts.
+//!   Objects are grouped (counts, the collection tree, the parent forest) instead of listed
+//!   one row each, so a thousand-object scene still reads as a structure.
+//! - rows (`detail`, a filter or `include_bounds`): one summary row per object from the
+//!   `scene_full` shim walk. All filtering, rounding, bbox math and shaping is Rust.
 //! - compact: pure FFI over `ba_scene_inspect_json` + `ba_scene_state_digest_json` plus a
-//!   couple of RNA reads. No Python and no per-object walk, so it stays sub-millisecond
+//!   couple of RNA reads. No per-object walk, so it stays sub-millisecond
 //!   on 100+ object scenes. Detail arrays are omitted; counts are still reported.
 //!
 //! `scene.validate` rules are 100% Rust. It reads the C scene digest for objects, drivers
@@ -731,6 +734,252 @@ fn gather_scene_compact(engine: &BlenderEngine, params: &Value) -> Result<Value,
     Ok(Value::Object(out))
 }
 
+// ---------------------------------------------------------------------------
+// scene.inspect overview
+// ---------------------------------------------------------------------------
+
+/// Object names a collection node of the overview lists per type; past this the node reports
+/// names_omitted and `more` points at the filtered scene.inspect that lists them all.
+const OVERVIEW_NAMES: usize = 2000;
+
+/// The shim's one-pass structural walk of the file (counts, collections, parents, armatures,
+/// actions, cameras, lights, materials, custom properties, libraries).
+fn gather_scene_overview(engine: &BlenderEngine) -> Result<Value, CommandError> {
+    let raw = engine
+        .inspect_op_json("scene_overview", "{}")
+        .map_err(shim_err)?;
+    serde_json::from_str(&raw).map_err(|e| {
+        CommandError::new(
+            ErrorCode::InternalError,
+            format!("Invalid scene_overview JSON: {e}"),
+        )
+    })
+}
+
+/// Nest the shim's flat collection list (each node with its parent) into the scene's tree,
+/// capping the name lists of very large collections. Returns the tree and how many names
+/// were left out.
+fn collection_tree(flat: Vec<Value>) -> (Vec<Value>, usize) {
+    let mut omitted = 0;
+    let mut nodes: Vec<(Option<String>, Value)> = Vec::with_capacity(flat.len());
+    for mut node in flat {
+        let parent = node
+            .get("parent")
+            .and_then(Value::as_str)
+            .map(str::to_string);
+        if let Some(map) = node.as_object_mut() {
+            map.remove("parent");
+            if map.get("objects").and_then(Value::as_i64) == Some(0) {
+                map.remove("objects");
+            }
+            if let Some(names) = map.get_mut("names").and_then(Value::as_object_mut) {
+                for list in names.values_mut() {
+                    if let Some(list) = list.as_array_mut()
+                        && list.len() > OVERVIEW_NAMES
+                    {
+                        omitted += list.len() - OVERVIEW_NAMES;
+                        list.truncate(OVERVIEW_NAMES);
+                    }
+                }
+                if names.is_empty() {
+                    map.remove("names");
+                }
+            }
+        }
+        nodes.push((parent, node));
+    }
+    // Deepest first, so a node already carries its own children when it is attached.
+    let mut roots: Vec<Value> = Vec::new();
+    while let Some((parent, node)) = nodes.pop() {
+        match parent {
+            None => roots.push(node),
+            Some(parent) => match nodes.iter_mut().find(|(_, n)| n["name"] == parent.as_str()) {
+                Some((_, holder)) => holder
+                    .as_object_mut()
+                    .expect("collection node")
+                    .entry("children")
+                    .or_insert_with(|| json!([]))
+                    .as_array_mut()
+                    .expect("children array")
+                    .insert(0, node),
+                // A parent the walk did not reach: keep the node rather than drop it.
+                None => roots.push(node),
+            },
+        }
+    }
+    roots.reverse();
+    (roots, omitted)
+}
+
+/// The overview's grouped sections: the shim's structural walk, shaped and without its empty
+/// classes, plus the scene's output settings, markers and shots.
+fn overview_sections(
+    engine: &BlenderEngine,
+    frame_start: i64,
+    frame_end: i64,
+) -> Result<(Map<String, Value>, usize), CommandError> {
+    let mut raw = gather_scene_overview(engine)?;
+    let mut out = Map::new();
+    let mut omitted_names = 0;
+    if let Some(map) = raw.as_object_mut() {
+        if let Some(Value::Array(flat)) = map.remove("collections") {
+            let (tree, omitted) = collection_tree(flat);
+            omitted_names = omitted;
+            if !tree.is_empty() {
+                out.insert("collections".into(), Value::Array(tree));
+            }
+        }
+        for (key, value) in std::mem::take(map) {
+            let empty = match &value {
+                Value::Array(items) => items.is_empty(),
+                Value::Object(fields) => fields.is_empty(),
+                _ => false,
+            };
+            if !empty {
+                out.insert(key, value);
+            }
+        }
+    }
+    let mut output = Map::new();
+    if let Some(path) = rna_opt(engine, "scene.render.filepath").filter(|v| v.as_str() != Some(""))
+    {
+        output.insert("path".into(), path);
+    }
+    if let Some(format) = rna_opt(engine, "scene.render.image_settings.file_format") {
+        output.insert("format".into(), format);
+    }
+    if rna_opt(engine, "scene.render.film_transparent")
+        .as_ref()
+        .and_then(Value::as_bool)
+        == Some(true)
+    {
+        output.insert("film_transparent".into(), json!(true));
+    }
+    if !output.is_empty() {
+        out.insert("output".into(), Value::Object(output));
+    }
+    // Only a non-integer frame rate needs its base (fps 24000 with base 1001 is 23.976).
+    if let Some(base) = rna_opt(engine, "scene.render.fps_base")
+        .as_ref()
+        .and_then(Value::as_f64)
+        && (base - 1.0).abs() > 1e-6
+    {
+        out.insert("fps_base".into(), json!(r5(base)));
+    }
+    let markers = crate::shots::read_markers(engine);
+    if !markers.is_empty() {
+        out.insert(
+            "markers".into(),
+            json!(
+                markers
+                    .iter()
+                    .map(crate::shots::Marker::to_json)
+                    .collect::<Vec<_>>()
+            ),
+        );
+    }
+    let (shots, _) = crate::shots::scene_shots(engine, frame_start as i32, frame_end as i32);
+    if !shots.is_empty() {
+        out.insert(
+            "shots".into(),
+            json!(
+                shots
+                    .iter()
+                    .map(crate::shots::Shot::to_json)
+                    .collect::<Vec<_>>()
+            ),
+        );
+    }
+    for entry in out
+        .get_mut("custom_props")
+        .and_then(Value::as_array_mut)
+        .into_iter()
+        .flatten()
+    {
+        if let Some(props) = entry.get_mut("props") {
+            shape_control_props(props);
+        }
+    }
+    for control in out
+        .get_mut("armatures")
+        .and_then(Value::as_array_mut)
+        .into_iter()
+        .flatten()
+        .filter_map(|arm| arm.get_mut("controls"))
+        .filter_map(Value::as_array_mut)
+        .flatten()
+    {
+        if let Some(props) = control.get_mut("props") {
+            shape_control_props(props);
+        }
+    }
+    let mut sections = Value::Object(out);
+    round_json_value(&mut sections);
+    drop_unset_deep(&mut sections);
+    let Value::Object(out) = sections else {
+        unreachable!("sections stay an object")
+    };
+    Ok((out, omitted_names))
+}
+
+/// Bounds this far out are Blender's "no limit" sentinels, not a range an agent can drive.
+const NO_BOUND: f64 = 1e30;
+
+/// A control property as the overview reports it: what it takes to drive it (value, bounds,
+/// default, description, subtype), without the UI-only step and precision, without soft
+/// bounds that repeat the hard ones, without an unset bound and without a default that
+/// repeats the value.
+fn shape_control_props(props: &mut Value) {
+    let Some(props) = props.as_object_mut() else {
+        return;
+    };
+    for prop in props.values_mut() {
+        let Some(prop) = prop.as_object_mut() else {
+            continue;
+        };
+        prop.remove("step");
+        prop.remove("precision");
+        if prop.get("subtype").and_then(Value::as_str) == Some("NONE") {
+            prop.remove("subtype");
+        }
+        if prop.get("type").and_then(Value::as_str) == Some("FLOAT") {
+            prop.remove("type");
+        }
+        for (soft, hard) in [("soft_min", "min"), ("soft_max", "max")] {
+            if prop.get(soft) == prop.get(hard) {
+                prop.remove(soft);
+            }
+        }
+        for key in ["min", "max", "soft_min", "soft_max"] {
+            if prop
+                .get(key)
+                .and_then(Value::as_f64)
+                .is_some_and(|v| v.abs() >= NO_BOUND)
+            {
+                prop.remove(key);
+            }
+        }
+        if prop.get("default") == prop.get("value") {
+            prop.remove("default");
+        }
+    }
+}
+
+/// Drop the nulls and empty lists a shaped section carries (an unbound marker's camera).
+fn drop_unset_deep(value: &mut Value) {
+    match value {
+        Value::Array(items) => items.iter_mut().for_each(drop_unset_deep),
+        Value::Object(fields) => {
+            fields.retain(|_, v| !matches!(v, Value::Null));
+            fields.values_mut().for_each(drop_unset_deep);
+        }
+        _ => {}
+    }
+}
+
+/// Parameters that pick objects, so the result lists object rows instead of the overview.
+const ROW_PARAMS: [&str; 3] = ["type_filter", "name_prefix", "limit"];
+
 pub fn handle_inspect(ctx: &mut CommandContext<'_>, params: &Value) -> Result<Value, CommandError> {
     let compact = params
         .get("compact")
@@ -740,6 +989,53 @@ pub fn handle_inspect(ctx: &mut CommandContext<'_>, params: &Value) -> Result<Va
         .get("include_bounds")
         .and_then(Value::as_bool)
         .unwrap_or(false);
+    // Rows are what the call asks for with detail, compact's lightweight row form, a filter
+    // or bounds to attach; a call that selects no objects gets the overview.
+    let rows = crate::compact::wants_detail(params)
+        || compact
+        || include_bounds
+        || ROW_PARAMS.iter().any(|key| params.get(*key).is_some());
+
+    if !rows {
+        let base_raw = ctx.engine.scene_inspect_json().map_err(shim_err)?;
+        let base: Value = serde_json::from_str(&base_raw).map_err(|e| {
+            CommandError::new(ErrorCode::InternalError, format!("scene inspect JSON: {e}"))
+        })?;
+        let mut out = Map::new();
+        for key in [
+            "scene_name",
+            "frame_current",
+            "frame_start",
+            "frame_end",
+            "fps",
+            "engine",
+            "resolution",
+        ] {
+            if let Some(value) = base.get(key) {
+                out.insert(key.to_string(), value.clone());
+            }
+        }
+        if let Some(camera) = base.get("camera").filter(|v| !v.is_null()) {
+            out.insert("camera".into(), camera.clone());
+        }
+        let world = scene_world(ctx.engine);
+        if !world.is_null() {
+            out.insert("world".into(), world);
+        }
+        let frame_start = base.get("frame_start").and_then(Value::as_i64).unwrap_or(1);
+        let frame_end = base.get("frame_end").and_then(Value::as_i64).unwrap_or(250);
+        let (sections, omitted_names) = overview_sections(ctx.engine, frame_start, frame_end)?;
+        out.extend(sections);
+        let engine_id = out.get("engine").and_then(Value::as_str).unwrap_or("");
+        out.insert(
+            "samples".into(),
+            json!(scene_samples(ctx.engine, engine_id).unwrap_or(0)),
+        );
+        if omitted_names > 0 {
+            out.insert("names_omitted".into(), json!(omitted_names));
+        }
+        return Ok(Value::Object(out));
+    }
 
     let mut out = if compact {
         gather_scene_compact(ctx.engine, params)?
@@ -769,6 +1065,9 @@ pub fn handle_inspect(ctx: &mut CommandContext<'_>, params: &Value) -> Result<Va
         let mut value = raw;
         if let Some(obj) = value.as_object_mut() {
             obj.insert("objects".into(), Value::Array(rows));
+            // The scene's collections are reported as the overview's tree, which a whole-scene
+            // call gets below; the flat per-collection object lists are not a second shape.
+            obj.remove("collections");
         }
         value
     };
@@ -778,6 +1077,17 @@ pub fn handle_inspect(ctx: &mut CommandContext<'_>, params: &Value) -> Result<Va
         let engine_id = obj.get("engine").and_then(Value::as_str).unwrap_or("");
         let samples = scene_samples(ctx.engine, engine_id).unwrap_or(0);
         obj.insert("samples".into(), json!(samples));
+        // detail on the whole scene is everything: the overview's grouped sections next to
+        // the rows. A call that already picked objects stays the rows it asked for.
+        if !compact && !include_bounds && !ROW_PARAMS.iter().any(|key| params.get(*key).is_some()) {
+            let frame_start = obj.get("frame_start").and_then(Value::as_i64).unwrap_or(1);
+            let frame_end = obj.get("frame_end").and_then(Value::as_i64).unwrap_or(250);
+            let (sections, omitted_names) = overview_sections(ctx.engine, frame_start, frame_end)?;
+            obj.extend(sections);
+            if omitted_names > 0 {
+                obj.insert("names_omitted".into(), json!(omitted_names));
+            }
+        }
     }
     Ok(out)
 }

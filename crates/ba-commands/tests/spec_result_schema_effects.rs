@@ -423,19 +423,30 @@ fn side_effecting_results_match_their_result_schema() {
           bpy.data.objects['RBCube'].constraints.new('COPY_LOCATION')\n\
           result = True");
     let scene = h.checked("scene.inspect", json!({"detail": true}));
-    let parent = |name: &str| -> Value {
-        scene["collections"]
+    // The collection tree nests each collection under its parent; one the scene does not use
+    // is named in collections_unlinked instead.
+    fn child<'a>(node: &'a Value, name: &str) -> &'a Value {
+        node["children"]
+            .as_array()
+            .map(|kids| kids.as_slice())
+            .unwrap_or_default()
+            .iter()
+            .find(|kid| kid["name"] == name)
+            .unwrap_or_else(|| panic!("collection {name} missing under {}", node["name"]))
+    }
+    let roots = scene["collections"].as_array().unwrap();
+    assert_eq!(roots.len(), 1, "{}", scene["collections"]);
+    let master = &roots[0];
+    assert_eq!(master["name"], "Scene Collection");
+    assert_eq!(child(child(master, "Outer"), "Inner")["name"], "Inner");
+    assert!(
+        scene["collections_unlinked"]
             .as_array()
             .unwrap()
-            .iter()
-            .find(|row| row["name"] == name)
-            .unwrap_or_else(|| panic!("collection {name} missing: {}", scene["collections"]))["parent"]
-            .clone()
-    };
-    assert_eq!(parent("Scene Collection"), Value::Null);
-    assert_eq!(parent("Outer"), "Scene Collection");
-    assert_eq!(parent("Inner"), "Outer");
-    assert_eq!(parent("Orphan"), Value::Null);
+            .contains(&json!("Orphan")),
+        "{}",
+        scene["collections_unlinked"]
+    );
     let row = |name: &str| -> Value {
         scene["objects"]
             .as_array()

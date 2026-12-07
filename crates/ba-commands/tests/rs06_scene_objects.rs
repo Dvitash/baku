@@ -555,18 +555,25 @@ fn rs06_scene_objects_mesh() {
     );
     assert_eq!(inc["collection"], "CollB");
     let with_collections = h.ok(scene::handle_inspect, json!({}));
-    let coll_a = with_collections["collections"]
+    let roots = with_collections["collections"].as_array().unwrap();
+    let scene_collection = roots
+        .iter()
+        .find(|c| c["name"] == "Scene Collection")
+        .expect("master collection");
+    let coll_a = scene_collection["children"]
         .as_array()
         .unwrap()
         .iter()
         .find(|c| c["name"] == "CollA")
-        .expect("CollA in collection tree");
+        .unwrap_or_else(|| panic!("CollA under the scene collection: {scene_collection}"));
     assert!(
-        coll_a["objects"]
-            .as_array()
+        coll_a["names"]
+            .as_object()
             .unwrap()
-            .iter()
-            .any(|o| o == "Kid")
+            .values()
+            .flat_map(|names| names.as_array().unwrap())
+            .any(|o| o == "Kid"),
+        "{coll_a}"
     );
 
     // Quaternion-mode rotations are computed in Rust and written through RNA.
@@ -640,7 +647,7 @@ fn rs06_scene_objects_mesh() {
     assert!(purged["purged"].as_u64().is_some());
 
     // --- scene.inspect ----------------------------------------------------
-    let full = h.ok(scene::handle_inspect, json!({}));
+    let full = h.ok(scene::handle_inspect, json!({"detail": true}));
     assert_eq!(full["camera"], "Cam");
     assert!(full["objects"].as_array().unwrap().len() >= 10);
     assert!(full["objects_total"].as_u64().unwrap() >= 10);
@@ -834,7 +841,7 @@ fn rs06_scene_objects_mesh() {
             .as_str()
             .expect("first object name")
             .to_string();
-        let _ = h.ok(scene::handle_inspect, json!({}));
+        let _ = h.ok(scene::handle_inspect, json!({"detail": true}));
         let _ = h.ok(scene::handle_object_inspect, json!({"name": first}));
         let _ = h.ok(scene::handle_validate, json!({}));
 
@@ -850,7 +857,7 @@ fn rs06_scene_objects_mesh() {
         let t = Instant::now();
         let mut full = Value::Null;
         for _ in 0..5 {
-            full = h.ok(scene::handle_inspect, json!({}));
+            full = h.ok(scene::handle_inspect, json!({"detail": true}));
         }
         let full_ms = t.elapsed().as_secs_f64() * 1000.0 / 5.0;
         assert_eq!(full["objects"].as_array().unwrap().len(), count);

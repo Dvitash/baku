@@ -229,7 +229,7 @@ fn shim_contracts(h: &mut Harness) {
     );
     let row = h.ok(scene::handle_object_inspect, json!({"name": "N"}));
     assert_eq!(row["materials"], json!([null, null, "M1"]));
-    let inspect = h.ok(scene::handle_inspect, json!({}));
+    let inspect = h.ok(scene::handle_inspect, json!({"detail": true}));
     let n = inspect["objects"]
         .as_array()
         .unwrap()

@@ -115,6 +115,25 @@ fn compact_row() -> Value {
     row
 }
 
+/// One node of scene.inspect's collection tree.
+fn collection_node() -> Value {
+    json!({
+        "type": "object",
+        "properties": {
+            "name": {"type": "string"},
+            "objects": {"type": "integer", "description": "Objects linked into this collection directly."},
+            "names": {
+                "type": "object",
+                "description": "The collection's own object names per Blender type.",
+                "additionalProperties": {"type": "array", "items": {"type": "string"}}
+            },
+            "hide_render": {"type": "boolean", "description": "Present when the collection is excluded from renders."},
+            "children": {"type": "array", "items": {"type": "object"}}
+        },
+        "required": ["name"]
+    })
+}
+
 fn custom_prop_detail() -> Value {
     json!({
         "type": "object",
@@ -285,6 +304,262 @@ fn evaluated_row() -> Value {
     })
 }
 
+/// One entry of scene.inspect's parent forest.
+fn parent_entry() -> Value {
+    json!({
+        "type": "object",
+        "properties": {
+            "name": {"type": "string"},
+            "children": {"type": "array", "items": {"type": "string"}},
+            "bones": {
+                "type": "object",
+                "description": "Bone-parented children, by the bone they follow.",
+                "additionalProperties": {"type": "array", "items": {"type": "string"}}
+            }
+        },
+        "required": ["name"]
+    })
+}
+
+/// One armature of scene.inspect's overview.
+fn armature_summary() -> Value {
+    json!({
+        "type": "object",
+        "properties": {
+            "name": {"type": "string"},
+            "bones": {"type": "integer"},
+            "bone_names": {"type": "array", "description": "Pose bones in hierarchy order.", "items": {"type": "string"}},
+            "controls": {
+                "type": "array",
+                "description": "Bones carrying custom properties, with each property's value and UI range.",
+                "items": {
+                    "type": "object",
+                    "properties": {
+                        "bone": {"type": "string"},
+                        "props": {"type": "object", "additionalProperties": custom_prop_detail()}
+                    },
+                    "required": ["bone", "props"]
+                }
+            },
+            "action": {"type": "string"},
+            "drivers": {"type": "integer"}
+        },
+        "required": ["name", "bones"]
+    })
+}
+
+/// One action of scene.inspect's overview.
+fn action_summary() -> Value {
+    json!({
+        "type": "object",
+        "properties": {
+            "name": {"type": "string"},
+            "frame_start": {"type": "number"},
+            "frame_end": {"type": "number"},
+            "fcurves": {"type": "integer"},
+            "users": {"type": "array", "items": {"type": "string"}}
+        },
+        "required": ["name", "frame_start", "frame_end"]
+    })
+}
+
+/// One camera of scene.inspect's overview.
+fn camera_summary() -> Value {
+    json!({
+        "type": "object",
+        "properties": {
+            "name": {"type": "string"},
+            "type": {"type": "string", "description": "PERSP, ORTHO or PANO."},
+            "lens": {"type": "number", "description": "Focal length in mm (PERSP and PANO)."},
+            "ortho_scale": {"type": "number"},
+            "dof": {
+                "type": "object",
+                "description": "Present when depth of field is enabled.",
+                "properties": {
+                    "focus_object": {"type": "string"},
+                    "focus_distance": {"type": "number"},
+                    "aperture_fstop": {"type": "number"}
+                }
+            }
+        },
+        "required": ["name", "type"]
+    })
+}
+
+/// One light of scene.inspect's overview.
+fn light_summary() -> Value {
+    json!({
+        "type": "object",
+        "properties": {
+            "name": {"type": "string"},
+            "type": {"type": "string", "description": "POINT, SUN, SPOT or AREA."},
+            "energy": {"type": "number"}
+        },
+        "required": ["name", "type", "energy"]
+    })
+}
+
+/// One object's custom properties in scene.inspect's overview.
+fn control_object() -> Value {
+    json!({
+        "type": "object",
+        "properties": {
+            "object": {"type": "string"},
+            "props": {"type": "object", "additionalProperties": custom_prop_detail()}
+        },
+        "required": ["object", "props"]
+    })
+}
+
+/// One timeline marker of scene.inspect's overview.
+fn marker_row() -> Value {
+    json!({
+        "type": "object",
+        "properties": {
+            "index": {"type": "integer"},
+            "name": {"type": "string"},
+            "frame": {"type": "integer"},
+            "camera": {"type": "string"}
+        },
+        "required": ["index", "name", "frame"]
+    })
+}
+
+/// One shot of scene.inspect's overview.
+fn shot_row() -> Value {
+    json!({
+        "type": "object",
+        "properties": {
+            "name": {"type": "string"},
+            "index": {"type": "integer"},
+            "marker_frame": {"type": "integer"},
+            "frame_start": {"type": "integer"},
+            "frame_end": {"type": "integer"},
+            "frame_count": {"type": "integer"},
+            "camera": {"type": "string"}
+        },
+        "required": ["name", "camera", "frame_start", "frame_end"]
+    })
+}
+
+/// Where a render would be written.
+fn output_settings() -> Value {
+    json!({
+        "type": "object",
+        "description": "Where a render would be written: the output path and image format, and film_transparent when the film is transparent.",
+        "properties": {
+            "path": {"type": "string"},
+            "format": {"type": "string"},
+            "film_transparent": {"type": "boolean"}
+        }
+    })
+}
+
+/// scene.inspect's result without the overview's grouped sections: the scene facts, the
+/// material list and the object rows a filtered or detailed call returns.
+fn inspect_result_schema() -> Value {
+    json!({
+        "type": "object",
+        "properties": {
+            "scene_name": {"type": "string"},
+            "frame_current": {"type": "integer"},
+            "frame_start": {"type": "integer"},
+            "frame_end": {"type": "integer"},
+            "fps": {"type": "integer"},
+            "engine": {"type": "string"},
+            "resolution": {"type": "array", "description": "[width, height, percentage].", "items": {"type": "integer"}, "minItems": 3, "maxItems": 3},
+            "samples": {"type": "integer", "description": "Render samples of the engine in 'engine' (Cycles samples for CYCLES, EEVEE taa_render_samples otherwise), as render.configure reports them."},
+            "camera": {"type": ["string", "null"], "description": "Active camera object name."},
+            "world": {"type": ["string", "null"], "description": "Active world datablock name."},
+            "materials": {
+                "type": "array",
+                "description": "Every material in the file: in the overview with the number of object material slots using it (0 for an unused one), with compact: true as plain names.",
+                "items": {"anyOf": [material_use(), {"type": "string"}]}
+            },
+            "objects": {
+                "type": "array",
+                "description": "Object rows, returned instead of the overview's grouped sections when the call selects objects (detail, type_filter, name_prefix, limit, compact or include_bounds); with compact=true compact rows (modifiers_count and drivers_count instead of hide_render, modifiers, constraints and materials).",
+                "items": {"anyOf": [object_summary(), compact_object_summary(), compact_row()]}
+            },
+            "objects_total": {"type": "integer", "description": "Object count in the scene before filters."},
+            "objects_omitted": {"type": "integer", "description": "Compact row results without a limit: rows past the first 100 that were left out."},
+            "more": crate::more_schema(),
+            "compact": {"type": "boolean", "const": true, "description": "Present on compact results; collections is then empty."}
+        },
+        "required": ["scene_name", "frame_current", "frame_start", "frame_end", "fps", "engine", "resolution", "samples"]
+    })
+}
+
+/// One material and how many object slots use it.
+fn material_use() -> Value {
+    json!({
+        "type": "object",
+        "properties": {
+            "name": {"type": "string"},
+            "slots": {"type": "integer"}
+        },
+        "required": ["name", "slots"]
+    })
+}
+
+/// The grouped sections scene.inspect's overview reports: how the scene is organised.
+fn overview_structure() -> Value {
+    json!({
+        "collections": {
+            "type": "array",
+            "description": "The scene's collection tree: each node with the objects linked into it directly, grouped by type, and its child collections nested under it. Only a whole-scene call reports it; a call that selects objects returns rows instead.",
+            "items": collection_node()
+        },
+        "collections_unlinked": {"type": "array", "description": "Collections in the file that this scene does not use (asset collections ready to instance).", "items": {"type": "string"}},
+        "counts": {"type": "object", "description": "Object count per Blender type.", "additionalProperties": {"type": "integer"}},
+        "modifiers": {"type": "object", "description": "How many objects carry a modifier of each type.", "additionalProperties": {"type": "integer"}},
+        "parents": {
+            "type": "array",
+            "description": "The parent forest: one entry per object that has children, bone-parented children under the bone they follow.",
+            "items": parent_entry()
+        },
+        "objects_unlinked": {"type": "array", "description": "Objects in the file that no collection of this scene links.", "items": {"type": "string"}},
+        "names_omitted": {"type": "integer", "description": "Object names left out of the collection tree because one type group in a collection was larger than the listing cap; scene.inspect with type_filter lists them."},
+        "libraries": {"type": "array", "description": "The .blend files this file links datablocks from.", "items": {"type": "string"}}
+    })
+}
+
+/// The grouped sections scene.inspect's overview reports: what the scene can pose, animate
+/// and render.
+fn overview_contents() -> Value {
+    json!({
+        "armatures": {
+            "type": "array",
+            "description": "Rigs: their bones, the bones carrying custom properties (the rig's controls) with the properties' UI ranges, the assigned action and the driver count.",
+            "items": armature_summary()
+        },
+        "actions": {
+            "type": "array",
+            "description": "Every action in the file with the frame range it covers and what it is assigned to (an object, its data, or the scene). An action with no users is still listed.",
+            "items": action_summary()
+        },
+        "cameras": {"type": "array", "items": camera_summary()},
+        "lights": {"type": "array", "items": light_summary()},
+        "custom_props": {
+            "type": "array",
+            "description": "The scene's control surface: every object carrying custom properties, with each property's value and UI range (what rig.define_controls writes and rig.drive drives).",
+            "items": control_object()
+        },
+        "markers": {
+            "type": "array",
+            "description": "Timeline markers with their frames and bound cameras, as marker.list reports them.",
+            "items": marker_row()
+        },
+        "shots": {
+            "type": "array",
+            "description": "The shots the camera-bound markers define over the scene frame range, as marker.shots reports them.",
+            "items": shot_row()
+        },
+        "output": output_settings(),
+        "fps_base": {"type": "number", "description": "Present when the frame rate is not a whole number: the true rate is fps / fps_base."}
+    })
+}
+
 pub fn specs() -> Vec<CommandSpec> {
     let inspect_schema = json!({
         "type": "object",
@@ -304,61 +579,31 @@ pub fn specs() -> Vec<CommandSpec> {
             "name_prefix": {"type": "string", "description": "Only include objects whose name starts with this prefix."},
             "limit": {"type": "integer", "minimum": 0, "description": "Maximum objects returned after type_filter and name_prefix; 0 returns none."},
             "include_bounds": {"type": "boolean", "default": false, "description": "Evaluate the depsgraph and include each object's world_bbox."},
-            "detail": crate::detail_param("the collections and materials lists, an unset camera or world, unset and default row fields (parent, visibility, empty modifier, constraint, material and custom property lists, a zero location and rotation, unit scale), and rows past 100 without a limit (objects_omitted counts them).")
+            "detail": crate::detail_param("the per-object rows of a whole-scene call, and for a call that selects objects the materials list, an unset camera or world, unset and default row fields (parent, visibility, empty modifier, constraint, material and custom property lists, a zero location and rotation, unit scale), and rows past 100 without a limit (objects_omitted counts them).")
         },
         "additionalProperties": false
     });
+
+    let mut inspect_result = inspect_result_schema();
+    for sections in [overview_structure(), overview_contents()] {
+        for (key, schema) in sections.as_object().expect("sections object") {
+            inspect_result["properties"][key] = schema.clone();
+        }
+    }
 
     vec![
         CommandSpec {
             name: "scene.inspect".into(),
             category: "scene".into(),
-            summary: "Return scene render settings plus one summary row per object (type, local transform, parent, modifiers, materials). Use scene.object_inspect for one object in depth.".into(),
-            description: "Rows cover render visibility, constraints, material slots and custom properties.\nscene.validate for health problems; snapshot.diff for changes against a baseline.".into(),
+            summary: "Return what the scene holds: its collection tree, object counts, rigs and their controls, actions and their ranges, cameras, markers and shots, materials, render and output settings. Use scene.object_inspect for one object in depth.".into(),
+            description: "A whole-scene call groups the scene instead of listing a row per object: counts per type and modifier use, the collection tree with each collection's own object names by type, the parent forest (bone-parented children under their bone), armatures with their bones and their control bones' custom properties and ranges, every action with its frame range and users, cameras, lights, the objects carrying custom properties, materials with the slots using them, markers and the shots they bind, output settings and linked libraries. A class the scene has nothing of is left out.\nSelecting objects (type_filter, name_prefix, limit, compact, include_bounds) returns one summary row per object instead; detail returns the groups and every field of every row.\nscene.validate for health problems; snapshot.diff for changes against a baseline; session.info's file to tell whether the saved .blend changed under you.".into(),
             side_effects: "".into(),
             cost_hint: "Cheap; include_bounds adds a depsgraph evaluation.".into(),
             params_schema: inspect_schema,
-            result_schema: json!({
-                "type": "object",
-                "properties": {
-                    "scene_name": {"type": "string"},
-                    "frame_current": {"type": "integer"},
-                    "frame_start": {"type": "integer"},
-                    "frame_end": {"type": "integer"},
-                    "fps": {"type": "integer"},
-                    "engine": {"type": "string"},
-                    "resolution": {"type": "array", "description": "[width, height, percentage].", "items": {"type": "integer"}, "minItems": 3, "maxItems": 3},
-                    "samples": {"type": "integer", "description": "Render samples for the reported engine: Cycles samples for CYCLES, EEVEE taa_render_samples otherwise, matching render.configure."},
-                    "camera": {"type": ["string", "null"], "description": "Active camera object name."},
-                    "world": {"type": ["string", "null"], "description": "Active world datablock name."},
-                    "collections": {
-                        "type": "array",
-                        "items": {
-                            "type": "object",
-                            "properties": {
-                                "name": {"type": "string"},
-                                "parent": {"type": ["string", "null"]},
-                                "objects": {"type": "array", "items": {"type": "string"}}
-                            },
-                            "required": ["name", "parent", "objects"]
-                        }
-                    },
-                    "materials": {"type": "array", "items": {"type": "string"}},
-                    "objects": {
-                        "type": "array",
-                        "description": "Compact rows carry modifiers_count and drivers_count in place of hide_render, modifiers, constraints and materials.",
-                        "items": {"anyOf": [object_summary(), compact_object_summary(), compact_row()]}
-                    },
-                    "objects_total": {"type": "integer", "description": "Object count in the scene before filters."},
-                    "objects_omitted": {"type": "integer", "description": "Rows past the first 100 left out of a compact result with no limit."},
-                    "more": crate::more_schema(),
-                    "compact": {"type": "boolean", "const": true, "description": "Present on compact results; collections is then empty."}
-                },
-                "required": ["scene_name", "frame_current", "frame_start", "frame_end", "fps", "engine", "resolution", "samples", "objects"]
-            }),
+            result_schema: inspect_result,
             examples: vec![
-                CommandExample { params: json!({}), note: "Whole-scene overview.".into() },
-                CommandExample { params: json!({"type_filter": ["MESH"], "name_prefix": "Hero", "limit": 20}), note: "First 20 hero meshes only.".into() },
+                CommandExample { params: json!({}), note: "What is in this scene: structure, rigs, actions, cameras, markers, render settings.".into() },
+                CommandExample { params: json!({"type_filter": ["MESH"], "name_prefix": "Hero", "limit": 20}), note: "Rows of the first 20 hero meshes instead.".into() },
                 CommandExample { params: json!({"include_bounds": true}), note: "Add evaluated world bounding boxes for layout checks.".into() },
             ],
             mutating: false,

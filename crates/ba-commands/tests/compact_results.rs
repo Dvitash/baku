@@ -115,23 +115,45 @@ fn compact_results_detail_and_more() {
         "{compact} {full}"
     );
 
-    // scene.inspect: rows capped at 100 without a limit, lists left out, both named in more.
+    // scene.inspect without a filter: the overview, no object rows, and more says so.
     let (compact, full, followed) = h.both("scene.inspect", json!({}));
     let total = full["objects"].as_array().unwrap().len();
-    assert_eq!(compact["objects"].as_array().unwrap().len(), 100);
-    assert_eq!(compact["objects_omitted"], json!(total - 100));
-    assert!(compact.get("collections").is_none() && full["collections"].is_array());
+    assert!(compact.get("objects").is_none(), "{compact}");
+    assert!(
+        compact["collections"].is_array() && compact["counts"].is_object(),
+        "{compact}"
+    );
     let more = compact["more"].clone();
     assert!(
-        more["omitted"].as_str().unwrap().contains("object rows"),
+        more["omitted"].as_str().unwrap().contains("own row"),
         "{more}"
     );
     assert_eq!(followed["objects"].as_array().unwrap().len(), total);
     assert!(followed["collections"].is_array());
+    // A filtered call lists rows: capped at 100 without a limit, lists left out, in more.
+    let (compact, _, followed) = h.both("scene.inspect", json!({"type_filter": ["EMPTY"]}));
+    assert_eq!(compact["objects"].as_array().unwrap().len(), 100);
+    let empties = followed["objects"].as_array().unwrap().len();
+    assert_eq!(compact["objects_omitted"], json!(empties - 100));
+    assert!(compact.get("collections").is_none(), "{compact}");
+    assert!(
+        compact["more"]["omitted"]
+            .as_str()
+            .unwrap()
+            .contains("object rows"),
+        "{}",
+        compact["more"]
+    );
     let rows = compact["objects"].as_array().unwrap();
     let row = rows.iter().find(|r| r["name"] == "E000").expect("E000 row");
     assert_eq!(keys(row), vec!["name", "type"], "{row}");
-    let cam = rows.iter().find(|r| r["name"] == "Cam").expect("Cam row");
+    let cam = h.ok("scene.inspect", json!({"type_filter": ["CAMERA"]}))["objects"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|r| r["name"] == "Cam")
+        .cloned()
+        .expect("Cam row");
     assert_eq!(cam["parent"], "Root", "{cam}");
     // A limit is respected without a cap.
     let limited = h.ok("scene.inspect", json!({"limit": 3}));
@@ -271,7 +293,7 @@ fn compact_results_detail_and_more() {
     // Inside script.run calls get full results, unless a call passes detail: false.
     let out = h.ok(
         "script.run",
-        json!({"code": "const a = await ba.scene.inspect({}); const b = await ba.scene.inspect({detail: false}); return [a.objects.length, a.collections ? 1 : 0, b.objects.length, b.collections ? 1 : 0];"}),
+        json!({"code": "const a = await ba.scene.inspect({}); const b = await ba.scene.inspect({detail: false}); return [a.objects.length, a.collections ? 1 : 0, b.objects ? 1 : 0, b.collections ? 1 : 0];"}),
     );
-    assert_eq!(out["result"], json!([total, 1, 100, 0]), "{out}");
+    assert_eq!(out["result"], json!([total, 1, 0, 1]), "{out}");
 }

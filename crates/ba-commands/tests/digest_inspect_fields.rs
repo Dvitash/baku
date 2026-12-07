@@ -77,7 +77,7 @@ fn digest_and_inspect_report_visibility_mesh_counts_and_array_props() {
         "object.set: {set}"
     );
 
-    let inspect = h.ok("scene.inspect", json!({}));
+    let inspect = h.ok("scene.inspect", json!({"detail": true}));
     let a = inspect_object(&inspect, "A");
     assert_eq!(
         a["custom_props"]["v"],

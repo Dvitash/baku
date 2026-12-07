@@ -58,8 +58,8 @@ pub fn specs() -> Vec<CommandSpec> {
         CommandSpec {
             name: "session.info".into(),
             category: "session".into(),
-            summary: "Returns this session's metadata: pid, uptime, open file, dirty flag, snapshot head, build, GPU state, python usage and command list. Use session.ping for a minimal health check.".into(),
-            description: "Compare two digests to detect whether anything that reaches a render changed.\nThe digest is the contact sheet's tile cache key.\nUse snapshot.list for the full snapshot history, scene.inspect for scene contents.".into(),
+            summary: "Returns this session's metadata: pid, uptime, open file and its size and modification time, dirty flag, snapshot head, build, GPU state, python usage and command list. Use session.ping for a minimal health check.".into(),
+            description: "file reports the saved .blend's size and modification time: compare them with an earlier call's to tell whether another session or tool saved over it, without reading the scene.\nCompare two digests to detect whether anything that reaches a render changed.\nThe digest is the contact sheet's tile cache key.\nUse snapshot.list for the full snapshot history, scene.inspect for scene contents.".into(),
             side_effects: "".into(),
             cost_hint: "Cheap; digest=true costs a scene save.".into(),
             params_schema: json!({
@@ -83,6 +83,15 @@ pub fn specs() -> Vec<CommandSpec> {
                     "commands": {"type": "array", "items": {"type": "string"}, "description": "Registered command names."},
                     "dirty": {"type": "boolean", "description": "Scene has unsaved edits."},
                     "filepath": {"type": "string", "description": "Active .blend path; empty string when the scene was never opened or saved."},
+                    "file": {
+                        "type": "object",
+                        "description": "Size in bytes and modification time (Unix seconds) of the file in filepath; present while it exists on disk.",
+                        "properties": {
+                            "size": {"type": "integer"},
+                            "mtime": {"type": "number"}
+                        },
+                        "required": ["size", "mtime"]
+                    },
                     "current_branch": {"type": "string"},
                     "current_snapshot": {"type": ["string", "null"]},
                     "snapshots_count": {"type": "integer"},

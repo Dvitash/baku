@@ -35,14 +35,28 @@ pub fn compact(cmd: &str, params: &Value, out: &mut Value) {
     }
 }
 
-/// No collection and material lists, no unset camera or world, rows without unset or default
-/// fields, and at most COMPACT_ROWS rows unless a limit was given (objects_omitted counts the
-/// rest).
+/// The overview form (no object rows) keeps its grouped sections and only names the rows it
+/// left out. A row form has no collection and material lists, no unset camera or world, rows
+/// without unset or default fields, and at most COMPACT_ROWS rows unless a limit was given
+/// (objects_omitted counts the rest).
 fn scene_inspect(obj: &mut Map<String, Value>, params: &Value) {
-    let lists = ["collections", "materials"]
+    if !obj.contains_key("objects") {
+        // The overview is already grouped and empty-class free; only the rows are left out.
+        more(
+            obj,
+            "each object's own row (transform, parent, modifiers, constraints, material slots \
+             and custom properties); scene.object_inspect reads one object in depth",
+            "scene.inspect",
+            with_detail(params),
+        );
+        return;
+    }
+    let lists: Vec<&str> = ["collection", "material"]
         .into_iter()
-        .filter(|key| obj.remove(*key).is_some_and(|v| !is_unset(&v)))
-        .count();
+        .zip(["collections", "materials"])
+        .filter(|(_, key)| obj.remove(*key).is_some_and(|v| !is_unset(&v)))
+        .map(|(what, _)| what)
+        .collect();
     drop_unset(obj, &["camera", "world"]);
     let mut omitted = 0;
     if let Some(Value::Array(rows)) = obj.get_mut("objects") {
@@ -67,8 +81,8 @@ fn scene_inspect(obj: &mut Map<String, Value>, params: &Value) {
         }
     }
     let mut left_out = Vec::new();
-    if lists > 0 {
-        left_out.push("the collection and material lists".to_string());
+    if !lists.is_empty() {
+        left_out.push(format!("the {} list", lists.join(" and the ")));
     }
     if omitted > 0 {
         obj.insert("objects_omitted".into(), json!(omitted));

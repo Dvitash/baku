@@ -334,7 +334,7 @@ fn cli_and_mcp_submit_background_jobs() {
     assert_eq!(done["timed_out"], false, "{done}");
     assert_eq!(done["name"], "cli-bg", "{done}");
     assert_eq!(done["params"], json!({}), "job keys are stripped: {done}");
-    assert!(done["result"]["objects"].is_array(), "{done}");
+    assert!(done["result"]["counts"].is_object(), "{done}");
 
     // Synchronous calls may carry background=false; wrong types fail locally.
     let (code, sync) = ba_json(
@@ -343,7 +343,7 @@ fn cli_and_mcp_submit_background_jobs() {
         &["scene.inspect", "--json", r#"{"background": false}"#],
     );
     assert_eq!(code, 0, "{sync}");
-    assert!(sync["objects"].is_array(), "{sync}");
+    assert!(sync["counts"].is_object(), "{sync}");
     let (code, bad) = ba_json(
         &ba_bin,
         &daemon,

@@ -601,7 +601,15 @@ pub fn inspect_view(inspect: &Value, details: &BTreeMap<String, Value>) -> Value
         );
         objs.insert(name, Value::Object(v));
     }
-    json!({ "objects": objs, "materials": inspect["materials"] })
+    // The overview lists each material with the slots using it; the model knows the names.
+    let mut materials: Vec<Value> = inspect["materials"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .map(|m| m.get("name").unwrap_or(m).clone())
+        .collect();
+    materials.sort_by_key(Value::to_string);
+    json!({ "objects": objs, "materials": materials })
 }
 
 /// The probe's result in [`Scene::view`]'s Probe shape (data names become `shares_data`).
