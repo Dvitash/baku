@@ -2,6 +2,9 @@
 //! (read only). Paths are relative; absolute paths, '..' above the base and symlinks leading
 //! out are refused, as for imports. Text only (UTF-8), each file at most
 //! config.script_max_source_bytes; writes go to a temporary file renamed over the target.
+//!
+//! Names are names: [`Roots::list`] and [`Roots::exists`] see every file, a .blend included;
+//! only reading and writing are text, and the read error says so and names session.open.
 
 use std::path::{Component, Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -96,7 +99,11 @@ impl Roots {
             ));
         }
         let bytes = std::fs::read(&full).map_err(|e| format!("fs.read '{path}': {e}"))?;
-        String::from_utf8(bytes).map_err(|_| format!("fs.read '{path}' is not UTF-8 text"))
+        String::from_utf8(bytes).map_err(|_| {
+            format!(
+                "fs.read '{path}' is not UTF-8 text: fs reads and writes text files only. Open a                  .blend with session.open; fs.list and fs.exists work for any file."
+            )
+        })
     }
 
     /// Write text atomically (a temporary file renamed over the target), creating parent

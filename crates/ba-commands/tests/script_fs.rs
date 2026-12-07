@@ -214,6 +214,52 @@ return {path, back: JSON.parse(fs.read('out/report.json')), list: fs.list(), out
     });
 }
 
+/// A .blend under the root is a file like any other: fs.list and fs.exists see it, while
+/// fs.read and fs.write stay text-only and the read error says so and names session.open.
+#[test]
+fn fs_sees_a_blend_by_name_and_reads_text_only() {
+    shared_engine(false, |eng| {
+        let mut s = Session::new(eng);
+        let root = temp_dir("blend");
+        fs::create_dir_all(root.join("shots")).unwrap();
+        let blend = root.join("shots/hero.blend");
+        s.ok("session.save", json!({"path": blend}));
+        assert!(fs::metadata(&blend).unwrap().len() > 0);
+        let run = |s: &mut Session<'_>, code: &str| {
+            s.call("script.run", json!({"code": code, "root": root}))
+        };
+
+        let out = run(
+            &mut s,
+            "const o = {list: fs.list('shots'), has: fs.exists('shots/hero.blend'),
+  missing: fs.exists('shots/nope.blend')};
+try { fs.read('shots/hero.blend') } catch (e) { o.read = [e.code, e.message] }
+o.wrote = fs.write('shots/notes.blend', 'a name is just a name');
+return o;",
+        )
+        .unwrap();
+        let result = &out["result"];
+        assert_eq!(result["list"], json!(["hero.blend"]), "{out}");
+        assert_eq!(result["has"], json!(true), "{out}");
+        assert_eq!(result["missing"], json!(false), "{out}");
+        assert_eq!(result["read"][0], json!("VALIDATION_ERROR"), "{out}");
+        let message = result["read"][1].as_str().unwrap_or_default();
+        assert!(message.contains("is not UTF-8 text"), "{message}");
+        assert!(message.contains("text files only"), "{message}");
+        assert!(message.contains("session.open"), "{message}");
+        assert_eq!(
+            result["wrote"],
+            json!(root.join("shots/notes.blend")),
+            "{out}"
+        );
+        assert_eq!(
+            fs::read_to_string(root.join("shots/notes.blend")).unwrap(),
+            "a name is just a name"
+        );
+        let _ = fs::remove_dir_all(&root);
+    });
+}
+
 #[test]
 fn a_run_returns_what_changed_and_the_problems_with_fixes() {
     shared_engine(false, |eng| {
