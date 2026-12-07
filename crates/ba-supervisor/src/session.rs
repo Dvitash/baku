@@ -995,6 +995,16 @@ impl SessionManager {
         })
     }
 
+    /// [`Self::status`] with its own probe timeout, for callers that want a quick answer or
+    /// none (a GPU-wait error naming the sessions that hold the slots).
+    pub fn status_within(
+        &self,
+        session_id: &str,
+        probe_timeout: Duration,
+    ) -> Result<SessionStatus> {
+        self.status_with_timeout(session_id, probe_timeout)
+    }
+
     pub fn status(&self, session_id: &str) -> Result<SessionStatus> {
         validate_session_id(session_id)?;
         self.status_with_timeout(session_id, Duration::from_secs(2))

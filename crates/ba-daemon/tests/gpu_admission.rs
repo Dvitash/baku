@@ -612,6 +612,86 @@ fn external_admission_is_per_call() {
     let _ = ba_cmd(false, &["daemon", "stop"]);
 }
 
+/// The GPU_BUSY error names the session holding the slot, with its idle time read like
+/// `ba daemon list` does, so nobody needs to look for lock files to find out who to ask.
+#[test]
+fn gpu_busy_error_names_the_holding_session() {
+    let root = std::env::temp_dir().join(format!("ba-gpu-admission-who-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&root);
+    std::fs::create_dir_all(&root).unwrap();
+    let tmp = Tmp(root);
+    let prefix = tmp.0.join("slots").join("gpu-slot");
+    let manager = manager(
+        &tmp.0,
+        json!({
+            "gpu_slots": 1,
+            "gpu_slots_for_cpu_renders": true,
+            "gpu_slot_prefix": prefix,
+            "gpu_wait_timeout_ms": 700,
+        }),
+    );
+    let _cleanup = Cleanup(manager.clone());
+    let holder_session = format!("{PREFIX}-holder");
+    let a = manager.ensure_running(&holder_session).expect("daemon a");
+    let b = manager
+        .ensure_running(&format!("{PREFIX}-waiter"))
+        .expect("daemon b");
+    let out = |name: &str| tmp.0.join(name).to_string_lossy().into_owned();
+    // Adaptive sampling off, so a's first frame really renders its samples and outlasts b's
+    // wait; the job is cancelled below.
+    call(
+        &a,
+        "python.exec",
+        json!({"code": format!("{}\nsc.cycles.use_adaptive_sampling = False", scene(4096))}),
+    );
+    call(&b, "python.exec", json!({"code": scene(1)}));
+
+    let job = call(
+        &a,
+        "render.sequence",
+        json!({"out_dir": out("seq-a"), "frame_start": 1, "frame_end": 8, "background": true}),
+    );
+    let a_id = job["job_id"].as_str().unwrap().to_string();
+    let deadline = Instant::now() + Duration::from_secs(30);
+    loop {
+        let view = job_state(&a, &a_id);
+        if view["state"] == "running" && gpu_slot::try_acquire(&prefix, 1).unwrap().is_none() {
+            break;
+        }
+        assert!(Instant::now() < deadline, "a never took the slot: {view}");
+        std::thread::sleep(Duration::from_millis(20));
+    }
+
+    let error = remote_error(b.call("render.frame", json!({"path": out("busy.png")})));
+    let details = error.details.clone().expect("details");
+    let holders = details["holders"].as_array().expect("holders");
+    assert_eq!(holders.len(), 1, "{details}");
+    let holder = &holders[0];
+    assert_eq!(holder["slot"], 1, "{details}");
+    assert_eq!(holder["session_id"], holder_session.as_str(), "{details}");
+    assert_eq!(
+        holder["pid"],
+        manager.read_record(&holder_session).unwrap().pid,
+        "{details}"
+    );
+    assert!(holder["held_s"].is_number(), "{details}");
+    assert!(
+        holder["idle_seconds"].is_number(),
+        "the holder's idle time comes from its own session.ping: {details}"
+    );
+    assert_eq!(holder["gpu"]["enabled"], false, "{details}");
+    assert!(
+        error
+            .message
+            .contains(&format!("session '{holder_session}'")),
+        "{}",
+        error.message
+    );
+    call(&a, "job.cancel", json!({"job_id": a_id}));
+    let a_result = call(&a, "job.wait", json!({"job_id": a_id, "timeout_ms": 60000}));
+    assert_eq!(a_result["state"], "cancelled", "{a_result}");
+}
+
 /// Short enough for a fast test, long enough that a slow host cannot mistake a started
 /// daemon for an idle one.
 const IDLE_SECS: u64 = 3;

@@ -20,7 +20,8 @@
 //! Waiting is always bounded by config.gpu_wait_timeout_ms (0 = wait until cancelled), for a
 //! synchronous request capped by default_timeout_ms as well; it also honours job.cancel
 //! (background jobs) and daemon shutdown ([`interrupt_waits`]). A wait that runs out fails
-//! the request or the job with TIMEOUT, details.reason GPU_BUSY and the holders of the slots.
+//! the request or the job with TIMEOUT, details.reason GPU_BUSY and details.holders: the
+//! sessions holding the slots, with their idle time, as `ba daemon list` reports them.
 //! A synchronous request that waits holds the session's actor meanwhile (config.set and scene
 //! commands queue behind it; session.ping and config.get still answer); a background job that
 //! gives up leaves its daemon idle, so it can shut down on its own. Results of commands that
@@ -42,6 +43,15 @@ static GPU_INFO: OnceLock<Value> = OnceLock::new();
 /// Keep the GPU module info session.ping init_gpu read, for later [`state`] reports.
 pub fn remember_info(info: &Value) {
     let _ = GPU_INFO.set(info.clone());
+}
+
+/// This daemon's session id, written into the GPU slot it holds so other processes can name
+/// it (ba-daemon sets it at start; in-process library use leaves it unset).
+static SESSION: OnceLock<String> = OnceLock::new();
+
+/// Record the session id GPU slots are held under; the first call wins.
+pub fn remember_session(session_id: impl Into<String>) {
+    let _ = SESSION.set(session_id.into());
 }
 
 /// Why this daemon has the GPU or not (config, environment, device probe), set once at start.
@@ -280,6 +290,7 @@ pub fn acquire() -> Result<(), CommandError> {
         return Ok(());
     }
     let mut request = SlotRequest::new(settings.slots, settings.min_free_mib, &settings.prefix);
+    request.holder = SESSION.get().cloned();
     // A background job gets its own bound, so a job that cannot be admitted fails instead of
     // pinning its daemon; a synchronous request gives up at its (possibly shorter) timeout.
     let in_job = cmd_jobs::current_scope().is_some();
@@ -294,7 +305,10 @@ pub fn acquire() -> Result<(), CommandError> {
         &request,
         &mut probe,
         || cmd_jobs::is_cancelled() || INTERRUPTED.load(Ordering::SeqCst),
-        |_| cmd_jobs::stage("gpu_wait"),
+        |reason| {
+            cmd_jobs::stage("gpu_wait");
+            note_wait(reason, &settings);
+        },
     );
     let admission = match result {
         Ok(admission) => admission,
@@ -335,6 +349,143 @@ pub fn acquire() -> Result<(), CommandError> {
     Ok(())
 }
 
+/// Who holds the GPU slots right now, for the GPU_BUSY error and the waiting log: one row per
+/// taken slot with the holding session and, read like `ba daemon list` does, how long it has
+/// been idle and its GPU state. Best effort and cheap: a holder that left no record (an flock
+/// wrapper) is reported as a taken slot alone, and a session whose record or probe cannot be
+/// read keeps only what was readable. With `probe_sessions` it also asks each holding session
+/// for its idle time and GPU state; the probes run together and give up at
+/// [`HOLDER_PROBE`], so a failing render's error costs one of them at worst. The log written
+/// when a wait starts probes nobody.
+fn holders(settings: &Settings, probe_sessions: bool) -> Vec<Value> {
+    let own = SESSION.get().map(String::as_str);
+    let mut rows: Vec<Map<String, Value>> = gpu_slot::slot_states(&settings.prefix, settings.slots)
+        .into_iter()
+        .filter(|state| state.taken)
+        .map(|state| {
+            let mut row = Map::new();
+            row.insert("slot".into(), json!(state.index));
+            if let Some(holder) = state.holder {
+                row.insert("pid".into(), json!(holder.pid));
+                if let Some(held) = holder.held_s {
+                    row.insert("held_s".into(), json!(held));
+                }
+                if let Some(session) = &holder.session {
+                    row.insert("session_id".into(), json!(session));
+                    if Some(session.as_str()) == own {
+                        row.insert("self".into(), json!(true));
+                    }
+                }
+            }
+            row
+        })
+        .collect();
+    if probe_sessions {
+        let names: Vec<(usize, String)> = rows
+            .iter()
+            .enumerate()
+            .filter(|(_, row)| !row.contains_key("self"))
+            .filter_map(|(index, row)| Some((index, row.get("session_id")?.as_str()?.to_string())))
+            .collect();
+        for (index, status) in probe_holders(&names) {
+            let row = &mut rows[index];
+            if let Some(idle) = status.idle_seconds {
+                row.insert("idle_seconds".into(), json!(idle));
+            }
+            if let Some(gpu) = status.gpu {
+                row.insert("gpu".into(), gpu);
+            }
+        }
+    }
+    rows.into_iter().map(Value::Object).collect()
+}
+
+/// Longest a holder's `session.ping` probe may take. A session answers it on the control plane
+/// even while it renders, so a slow one is a session worth leaving out rather than waiting for.
+const HOLDER_PROBE: Duration = Duration::from_millis(300);
+
+/// Each holder's `ba daemon status` line, probed in parallel; sessions this runtime directory
+/// does not know, and ones that do not answer in time, are left out.
+fn probe_holders(names: &[(usize, String)]) -> Vec<(usize, ba_supervisor::SessionStatus)> {
+    if names.is_empty() {
+        return Vec::new();
+    }
+    let manager = ba_supervisor::SessionManager::new(None, BaConfig::default());
+    std::thread::scope(|scope| {
+        let probes: Vec<_> = names
+            .iter()
+            .map(|(index, session)| {
+                let manager = &manager;
+                scope.spawn(move || {
+                    manager.read_record(session)?;
+                    let status = manager.status_within(session, HOLDER_PROBE).ok()?;
+                    Some((*index, status))
+                })
+            })
+            .collect();
+        probes
+            .into_iter()
+            .filter_map(|probe| probe.join().ok().flatten())
+            .collect()
+    })
+}
+
+/// [`holders`] in one line for a message: "slot 1 session 'shots' (pid 12, held 94 s, idle 0 s)".
+fn holders_text(rows: &[Value]) -> String {
+    let parts: Vec<String> = rows
+        .iter()
+        .map(|row| {
+            let mut text = format!("slot {}", row["slot"]);
+            if let Some(session) = row.get("session_id").and_then(Value::as_str) {
+                text.push_str(&format!(" session '{session}'"));
+            }
+            let mut facts = Vec::new();
+            if let Some(pid) = row.get("pid") {
+                facts.push(format!("pid {pid}"));
+            }
+            if let Some(held) = row.get("held_s") {
+                facts.push(format!("held {held} s"));
+            }
+            if let Some(idle) = row.get("idle_seconds") {
+                facts.push(format!("idle {idle} s"));
+            }
+            if facts.is_empty() {
+                facts.push("holder unknown".into());
+            }
+            format!("{text} ({})", facts.join(", "))
+        })
+        .collect();
+    parts.join("; ")
+}
+
+/// Log what a render is waiting for and who holds the slots, so the daemon log says it
+/// without anyone having to look for lock files.
+fn note_wait(reason: gpu_slot::WaitReason, settings: &Settings) {
+    let held = holders(settings, false);
+    let who = if held.is_empty() {
+        "no holder recorded".to_string()
+    } else {
+        holders_text(&held)
+    };
+    let bound = match (
+        cmd_jobs::current_scope().is_some(),
+        settings.job_timeout,
+        settings.timeout,
+    ) {
+        (true, Some((t, key)), _) | (false, _, Some((t, key))) => {
+            format!("up to {} ms (config.{key})", t.as_millis())
+        }
+        (true, None, _) => "until job.cancel".to_string(),
+        (false, _, None) => "unbounded".to_string(),
+    };
+    eprintln!(
+        "[blender-agent] waiting {bound} for a GPU {} ({} slots, {}-<n>.lock): {who}",
+        reason.as_str(),
+        settings.slots,
+        settings.prefix.display()
+    );
+}
+
 fn acquire_error(
     error: AcquireError,
     settings: &Settings,
@@ -364,6 +515,7 @@ fn acquire_error(
             free_mib,
         } => {
             let vram = waiting_for == gpu_slot::WaitReason::Vram;
+            let held = holders(settings, true);
             let why = match free_mib {
                 Some(free) if vram => format!(
                     "free VRAM stayed at {free} MiB, below the required {} MiB (config.gpu_min_free_mib)",
@@ -373,6 +525,11 @@ fn acquire_error(
                     "all {} GPU slots ({prefix}-<n>.lock) stayed taken by other renders",
                     settings.slots
                 ),
+            };
+            let who = if held.is_empty() {
+                String::new()
+            } else {
+                format!("; held by {}", holders_text(&held))
             };
             let key = bound.map_or("gpu_wait_timeout_ms", |(_, key)| key);
             let lower = if vram {
@@ -388,7 +545,7 @@ fn acquire_error(
             CommandError::new(
                 ErrorCode::Timeout,
                 format!(
-                    "GPU busy: no GPU admission within {} ms (config.{key}): {why}",
+                    "GPU busy: no GPU admission within {} ms (config.{key}): {why}{who}",
                     waited.as_millis()
                 ),
             )
@@ -403,6 +560,7 @@ fn acquire_error(
                 "min_free_mib": settings.min_free_mib,
                 "free_vram_mib": free_mib,
                 "timeout_key": key,
+                "holders": held,
             }))
         }
         AcquireError::Io(error) => CommandError::new(
@@ -585,6 +743,35 @@ mod tests {
             (details["slots"].clone(), details["slots_taken"].clone()),
             (json!(1), json!(1))
         );
+    }
+
+    /// The GPU_BUSY error names who holds the slots, so nobody has to go looking for lock
+    /// files to find out.
+    #[test]
+    fn the_busy_error_names_the_holding_session() {
+        let s = test_settings("holders", 2, 150);
+        let _one = gpu_slot::try_acquire_as(&s.prefix, 2, Some("shots-a"))
+            .unwrap()
+            .unwrap();
+        let _two = gpu_slot::try_acquire(&s.prefix, 2).unwrap().unwrap();
+        let error = run_command(Some(s), || {
+            acquire()?;
+            Ok(json!({}))
+        })
+        .unwrap_err();
+        assert!(
+            error.message.contains("held by slot 1 session 'shots-a'"),
+            "{}",
+            error.message
+        );
+        let holders = error.details.expect("details")["holders"].clone();
+        assert_eq!(holders[0]["slot"], 1, "{holders}");
+        assert_eq!(holders[0]["session_id"], "shots-a", "{holders}");
+        assert_eq!(holders[0]["pid"], std::process::id(), "{holders}");
+        assert!(holders[0]["held_s"].is_number(), "{holders}");
+        // The second slot is held by a process that recorded no session (an flock wrapper).
+        assert_eq!(holders[1]["slot"], 2, "{holders}");
+        assert_eq!(holders[1]["session_id"], Value::Null, "{holders}");
     }
 
     #[test]

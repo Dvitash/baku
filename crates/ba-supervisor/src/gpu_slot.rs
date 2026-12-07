@@ -10,6 +10,11 @@
 //! The files are compatible with wrappers that run `flock` on `<prefix>-<n>.lock` (such as a
 //! `gpu-slot.sh` script): with the same prefix and slot count, both count against one budget.
 //!
+//! A holder writes who it is into its lock file ([`Holder`]) and clears it on release, so a
+//! process that cannot get in can name the holders ([`slot_states`]) instead of sending anyone
+//! looking for lock files. A wrapper's slot has no record, and neither has one whose holder was
+//! killed; both are reported as taken by an unknown process.
+//!
 //! With `min_free_mib > 0`, a process that got a slot also waits (holding it, like the
 //! wrappers) until the card reports at least that much free VRAM. Readings come from
 //! [`crate::vram`]; where the probe is unknown (no supported backend) the check is skipped and
@@ -19,8 +24,9 @@
 
 use std::fs::{File, OpenOptions};
 use std::io;
+use std::io::Write;
 use std::path::{Path, PathBuf};
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 /// Default poll interval while every slot is taken.
 pub const SLOT_POLL: Duration = Duration::from_millis(100);
@@ -42,6 +48,9 @@ pub struct SlotRequest {
     pub vram_poll: Duration,
     /// Give up at this instant (None = wait until cancelled).
     pub deadline: Option<Instant>,
+    /// Session id written into the slot's lock file while it is held, so waiting processes can
+    /// name the holder (None = only this process's pid).
+    pub holder: Option<String>,
 }
 
 impl SlotRequest {
@@ -53,6 +62,7 @@ impl SlotRequest {
             slot_poll: SLOT_POLL,
             vram_poll: VRAM_POLL,
             deadline: None,
+            holder: None,
         }
     }
 }
@@ -91,8 +101,31 @@ pub struct GpuSlot {
 
 impl Drop for GpuSlot {
     fn drop(&mut self) {
+        // Clear the holder record first: the next holder writes its own, and a reader must
+        // never see a released slot's.
+        let _ = self.file.set_len(0);
         unlock(&self.file);
     }
+}
+
+/// Who holds a slot, as its lock file records it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Holder {
+    /// The holding session, when it named one.
+    pub session: Option<String>,
+    pub pid: u32,
+    /// Seconds it has held the slot (None when the clock reading failed).
+    pub held_s: Option<u64>,
+}
+
+/// One slot as another process sees it from outside.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SlotState {
+    /// 1-based slot number.
+    pub index: usize,
+    pub taken: bool,
+    /// The holder of a taken slot, when its record is readable and its process still alive.
+    pub holder: Option<Holder>,
 }
 
 /// Outcome of the free-VRAM check.
@@ -243,8 +276,83 @@ fn unlock(file: &File) {
     let _ = file.unlock();
 }
 
+/// Write who holds the slot into its lock file; a read-only lock file (another user's) keeps
+/// no record.
+fn write_holder(file: &File, session: Option<&str>) {
+    let since = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |d| d.as_secs());
+    let record = serde_json::json!({
+        "session": session,
+        "pid": std::process::id(),
+        "since": since,
+    });
+    let mut handle = file;
+    let _ = handle.set_len(0);
+    let _ = handle.write_all(record.to_string().as_bytes());
+    let _ = handle.flush();
+}
+
+/// Who holds the lock file, from the record write_holder left; None when there is none, it
+/// does not parse, or its process is gone (a killed holder leaves its record behind).
+fn read_holder(path: &Path) -> Option<Holder> {
+    let text = std::fs::read_to_string(path).ok()?;
+    let record: serde_json::Value = serde_json::from_str(text.trim()).ok()?;
+    let pid = u32::try_from(record.get("pid")?.as_u64()?).ok()?;
+    if !crate::pid_alive(pid) {
+        return None;
+    }
+    let now = SystemTime::now().duration_since(UNIX_EPOCH).ok()?.as_secs();
+    Some(Holder {
+        session: record
+            .get("session")
+            .and_then(serde_json::Value::as_str)
+            .map(str::to_string),
+        pid,
+        held_s: record
+            .get("since")
+            .and_then(serde_json::Value::as_u64)
+            .map(|since| now.saturating_sub(since)),
+    })
+}
+
+/// What each slot of `prefix` looks like right now: taken or free, and who holds a taken one.
+/// Best effort, for error messages and logs: a slot an flock wrapper holds, or one whose
+/// holder was killed, is taken with no holder.
+pub fn slot_states(prefix: &Path, slots: usize) -> Vec<SlotState> {
+    (1..=slots)
+        .map(|index| {
+            let path = lock_path(prefix, index);
+            // Locking it ourselves would make it look taken to everyone else for an instant,
+            // so probe and release at once.
+            let taken = match open_lock_file(&path).map(|file| (try_lock(&file), file)) {
+                Ok((Ok(true), file)) => {
+                    unlock(&file);
+                    false
+                }
+                Ok((Ok(false), _)) => true,
+                Ok((Err(_), _)) | Err(_) => false,
+            };
+            SlotState {
+                index,
+                taken,
+                holder: taken.then(|| read_holder(&path)).flatten(),
+            }
+        })
+        .collect()
+}
+
 /// Take the first free slot of `prefix`-1..=`slots` without waiting.
 pub fn try_acquire(prefix: &Path, slots: usize) -> io::Result<Option<GpuSlot>> {
+    try_acquire_as(prefix, slots, None)
+}
+
+/// [`try_acquire`], recording `session` as the slot's holder.
+pub fn try_acquire_as(
+    prefix: &Path,
+    slots: usize,
+    session: Option<&str>,
+) -> io::Result<Option<GpuSlot>> {
     if let Some(parent) = prefix.parent().filter(|p| !p.as_os_str().is_empty()) {
         std::fs::create_dir_all(parent)?;
     }
@@ -252,6 +360,7 @@ pub fn try_acquire(prefix: &Path, slots: usize) -> io::Result<Option<GpuSlot>> {
         let path = lock_path(prefix, index);
         let file = open_lock_file(&path)?;
         if try_lock(&file)? {
+            write_holder(&file, session);
             return Ok(Some(GpuSlot { file, index, path }));
         }
     }
@@ -307,7 +416,10 @@ pub fn acquire(
         vram_check,
     };
     loop {
-        if let Some(slot) = try_acquire(&request.prefix, request.slots).map_err(AcquireError::Io)? {
+        if let Some(slot) =
+            try_acquire_as(&request.prefix, request.slots, request.holder.as_deref())
+                .map_err(AcquireError::Io)?
+        {
             if request.min_free_mib == 0 {
                 return Ok(granted(slot, waiting_for, None, VramCheck::Off));
             }
@@ -393,6 +505,37 @@ mod tests {
 
     fn no_vram() -> impl FnMut() -> Option<u64> {
         || None
+    }
+
+    #[test]
+    fn slot_states_name_the_holder_and_clear_on_release() {
+        let prefix = prefix("states");
+        let free = slot_states(&prefix, 2);
+        assert!(
+            free.iter().all(|s| !s.taken && s.holder.is_none()),
+            "{free:?}"
+        );
+        let held = try_acquire_as(&prefix, 2, Some("shots"))
+            .unwrap()
+            .expect("slot 1");
+        let anon = try_acquire(&prefix, 2).unwrap().expect("slot 2");
+        let states = slot_states(&prefix, 2);
+        assert!(states[0].taken && states[1].taken, "{states:?}");
+        let holder = states[0].holder.clone().expect("holder of slot 1");
+        assert_eq!(holder.session.as_deref(), Some("shots"));
+        assert_eq!(holder.pid, std::process::id());
+        assert!(holder.held_s.unwrap() < 60, "{holder:?}");
+        // A wrapper's flock leaves no session, only the pid of whoever locked it.
+        let anon_holder = states[1].holder.clone().expect("holder of slot 2");
+        assert_eq!(anon_holder.session, None);
+        assert_eq!(anon_holder.pid, std::process::id());
+        drop(held);
+        drop(anon);
+        let after = slot_states(&prefix, 2);
+        assert!(
+            after.iter().all(|s| !s.taken && s.holder.is_none()),
+            "a released slot keeps no holder record: {after:?}"
+        );
     }
 
     #[test]
