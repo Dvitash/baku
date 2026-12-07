@@ -3754,10 +3754,10 @@ index 00000000..542dfddc
 +}  // extern "C"
 diff --git a/source/creator/ba_shim.h b/source/creator/ba_shim.h
 new file mode 100644
-index 00000000..6981a208
+index 00000000..3cd98934
 --- /dev/null
 +++ b/source/creator/ba_shim.h
-@@ -0,0 +1,262 @@
+@@ -0,0 +1,265 @@
 +/* SPDX-FileCopyrightText: 2026 blender-agent contributors
 + * SPDX-License-Identifier: GPL-3.0-or-later
 + *
@@ -3993,6 +3993,9 @@ index 00000000..6981a208
 +BA_API int32_t ba_rna_invalidate(int32_t scene_changed);
 +/* root 0 = BlendData (bpy.data), 1 = Context (bpy.context). */
 +BA_API int32_t ba_rna_root(int32_t root, double *out_handle);
++/* The kind of the last ba_rna_* failure: RNA_REMOVED, RNA_READ_ONLY, RNA_TYPE, RNA_CALL,
++ * RNA_DENIED, RNA_THREAD, RNA_INVALID. */
++BA_API const char *ba_rna_error_code(void);
 +BA_API int32_t ba_rna_type_json(uint32_t type, const char **out_json);
 +BA_API int32_t ba_rna_get(uint64_t handle, uint32_t prop, BaRnaValue *out);
 +BA_API int32_t ba_rna_get_index(uint64_t handle, uint32_t prop, int32_t index, double *out);
@@ -9366,10 +9369,10 @@ index 00000000..b8361553
 +}  // extern "C"
 diff --git a/source/creator/ba_shim_rna.cc b/source/creator/ba_shim_rna.cc
 new file mode 100644
-index 00000000..4151ebc5
+index 00000000..d5402233
 --- /dev/null
 +++ b/source/creator/ba_shim_rna.cc
-@@ -0,0 +1,1387 @@
+@@ -0,0 +1,1412 @@
 +/* SPDX-FileCopyrightText: 2026 blender-agent contributors
 + * SPDX-License-Identifier: GPL-3.0-or-later
 + *
@@ -9395,6 +9398,8 @@ index 00000000..4151ebc5
 +#include <unordered_map>
 +
 +#include "MEM_guardedalloc.h"
++
++#include "BLI_threads.hh"
 +
 +#include "DNA_anim_types.h"
 +
@@ -9474,8 +9479,20 @@ index 00000000..4151ebc5
 +    "MovieClip.reload",
 +};
 +
++/** The kind of the last failure, for the program's Error.code. */
++const char *g_code = "RNA_ERROR";
++
++bool fail_code(const char *code, const std::string &msg)
++{
++  g_code = code;
++  set_error(msg);
++  return false;
++}
++
++/** Most failures are a value of the wrong type or shape. */
 +bool fail(const std::string &msg)
 +{
++  g_code = "RNA_TYPE";
 +  set_error(msg);
 +  return false;
 +}
@@ -9721,15 +9738,19 @@ index 00000000..4151ebc5
 +/** The handle, checked for this epoch; nullptr (error set) when it is gone. */
 +Handle *resolve(uint64_t hi)
 +{
++  if (!BLI_thread_is_main()) {
++    fail_code("RNA_THREAD", "RNA access off Blender's main thread");
++    return nullptr;
++  }
 +  if (hi >= g_handles.size()) {
-+    fail("invalid RNA handle");
++    fail_code("RNA_INVALID", "invalid RNA handle");
 +    return nullptr;
 +  }
 +  Handle *h = &g_handles[hi];
 +  auto removed = [&]() -> Handle * {
 +    h = &g_handles[hi];
 +    h->dead = true;
-+    set_error("StructRNA of type " + type_name(*h) + " has been removed");
++    fail_code("RNA_REMOVED", "StructRNA of type " + type_name(*h) + " has been removed");
 +    return nullptr;
 +  };
 +  if (h->dead) {
@@ -9805,7 +9826,8 @@ index 00000000..4151ebc5
 +      }
 +    }
 +    else {
-+      set_error("StructRNA of type " + type_name(*h) +
++      fail_code("RNA_REMOVED",
++                "StructRNA of type " + type_name(*h) +
 +                " may have moved since the last RNA function call; get it again from its owner");
 +      return nullptr;
 +    }
@@ -9829,7 +9851,7 @@ index 00000000..4151ebc5
 +{
 +  TypeInfo &ti = type_of(h);
 +  if (h.coll || pi >= ti.props.size()) {
-+    fail("invalid property index for " + type_name(h));
++    fail_code("RNA_INVALID", "invalid property index for " + type_name(h));
 +    return nullptr;
 +  }
 +  return ti.props[pi];
@@ -10005,7 +10027,7 @@ index 00000000..4151ebc5
 +  PointerRNA *ptr = &h.ptr;
 +  const std::string label = prop_label(prop, h);
 +  if (!RNA_property_editable(ptr, prop) || denied_write(ptr->type)) {
-+    return fail(label + " is read-only");
++    return fail_code("RNA_READ_ONLY", label + " is read-only");
 +  }
 +  const PropertyType t = RNA_property_type(prop);
 +  const int len = RNA_property_array_check(prop) ? RNA_property_array_length(ptr, prop) : 0;
@@ -10127,7 +10149,7 @@ index 00000000..4151ebc5
 +        }
 +        BKE_reports_free(&reports);
 +        if (!msg.empty()) {
-+          return fail(label + ": " + msg);
++          return fail_code("RNA_CALL", label + ": " + msg);
 +        }
 +        break;
 +      }
@@ -10356,7 +10378,7 @@ index 00000000..4151ebc5
 +{
 +  Handle *h = resolve(handle);
 +  if (h && !h->coll) {
-+    set_error(type_name(*h) + " is not a collection");
++    fail(type_name(*h) + " is not a collection");
 +    return nullptr;
 +  }
 +  return h;
@@ -10419,10 +10441,15 @@ index 00000000..4151ebc5
 +  return BA_OK;
 +}
 +
++BA_API const char *ba_rna_error_code(void)
++{
++  return g_code;
++}
++
 +BA_API int32_t ba_rna_type_json(uint32_t type, const char **out_json)
 +{
 +  if (type >= g_types.size()) {
-+    set_error("invalid RNA type id");
++    fail_code("RNA_INVALID", "invalid RNA type id");
 +    return BA_ERR_INVALID_ARG;
 +  }
 +  *out_json = g_types[type].json.c_str();
@@ -10470,7 +10497,7 @@ index 00000000..4151ebc5
 +  }
 +  const int len = RNA_property_array_check(p) ? RNA_property_array_length(&h->ptr, p) : 0;
 +  if (index < 0 || index >= len) {
-+    set_error(prop_label(p, *h) + ": index " + std::to_string(index) + " out of range");
++    fail(prop_label(p, *h) + ": index " + std::to_string(index) + " out of range");
 +    return BA_ERR_INVALID_ARG;
 +  }
 +  switch (RNA_property_type(p)) {
@@ -10578,7 +10605,7 @@ index 00000000..4151ebc5
 +  }
 +  TypeInfo &ti = type_of(*h);
 +  if (func >= ti.funcs.size()) {
-+    set_error("invalid function index for " + type_name(*h));
++    fail_code("RNA_INVALID", "invalid function index for " + type_name(*h));
 +    return BA_ERR_INVALID_ARG;
 +  }
 +  FunctionRNA *fn = ti.funcs[func];
@@ -10586,7 +10613,7 @@ index 00000000..4151ebc5
 +  if (h->coll) {
 +    std::optional<PointerRNA> cptr = RNA_property_collection_type_get(&h->ptr, h->coll);
 +    if (!cptr) {
-+      set_error("collection has no functions");
++      fail("collection has no functions");
 +      return BA_ERR_INVALID_ARG;
 +    }
 +    self = *cptr;
@@ -10594,7 +10621,8 @@ index 00000000..4151ebc5
 +  const std::string fname = std::string(ti.srna ? RNA_struct_identifier(ti.srna) : "") + "." +
 +                            RNA_function_identifier(fn);
 +  if (denied_function(ti.srna, fn)) {
-+    set_error(fname + " touches files and cannot run inside a script; use the ba command for it");
++    fail_code("RNA_DENIED",
++              fname + " touches files and cannot run inside a script; use the ba command for it");
 +    return BA_ERR_INVALID_STATE;
 +  }
 +  ParameterList parms;
@@ -10620,13 +10648,13 @@ index 00000000..4151ebc5
 +    const bool given = i < num_args && args[i].tag != BA_RNA_UNSET;
 +    if (given) {
 +      if (!write_parm(C, &self, iter.parm, iter.data, args[i], strings, ptr_parms)) {
-+        set_error(fname + "(): " + ba_last_error());
++        fail_code(g_code, fname + "(): " + ba_last_error());
 +        ok = false;
 +        break;
 +      }
 +    }
 +    else if (pflag & PARM_REQUIRED) {
-+      set_error(fname + "(): required parameter '" + RNA_property_identifier(iter.parm) +
++      fail(fname + "(): required parameter '" + RNA_property_identifier(iter.parm) +
 +                "' missing");
 +      ok = false;
 +      break;
@@ -10640,7 +10668,7 @@ index 00000000..4151ebc5
 +    RNA_function_call(C, &reports, &self, fn, &parms);
 +    char *err = BKE_reports_string(&reports, RPT_ERROR);
 +    if (err) {
-+      set_error(fname + "(): " + err);
++      fail_code("RNA_CALL", fname + "(): " + err);
 +      MEM_delete(err);
 +      ok = false;
 +    }
@@ -10695,7 +10723,7 @@ index 00000000..4151ebc5
 +  }
 +  BKE_reports_free(&reports);
 +  if (!ok) {
-+    set_error(std::string(set ? "foreach_set" : "foreach_get") + "('" + attr +
++    fail(std::string(set ? "foreach_set" : "foreach_get") + "('" + attr +
 +              "'): " + (msg.empty() ? "length or type mismatch" : msg));
 +    return BA_ERR_INVALID_ARG;
 +  }
@@ -10721,14 +10749,14 @@ index 00000000..4151ebc5
 +    return BA_ERR_INVALID_STATE;
 +  }
 +  if (h->coll || !h->ptr.owner_id) {
-+    set_error("keyframe_insert needs a struct inside an ID");
++    fail("keyframe_insert needs a struct inside an ID");
 +    return BA_ERR_INVALID_ARG;
 +  }
 +  std::string path = data_path;
 +  if (h->ptr.data != h->ptr.owner_id) {
 +    std::optional<std::string> prefix = RNA_path_from_ID_to_struct(&h->ptr);
 +    if (!prefix) {
-+      set_error("keyframe_insert: no path from the ID to this struct");
++      fail("keyframe_insert: no path from the ID to this struct");
 +      return BA_ERR_INVALID_ARG;
 +    }
 +    path = *prefix + "." + path;
@@ -10752,7 +10780,7 @@ index 00000000..4151ebc5
 +  g_epoch++;
 +  g_mutated = true;
 +  if (result.get_count(animrig::SingleKeyingResult::SUCCESS) == 0) {
-+    set_error("keyframe_insert: could not insert a key for '" + path + "'");
++    fail_code("RNA_CALL", "keyframe_insert: could not insert a key for '" + path + "'");
 +    return BA_ERR_BLENDER;
 +  }
 +  return BA_OK;

@@ -1049,8 +1049,14 @@ __rna.global("C", __wrap(__rna.root(1)));
         cx.error(message)
     }
 
+    /// A failed shim call as an Error with the failure's code.
     fn shim<'a, T>(cx: &mut HostCtx<'a>, result: blender_sys::Result<T>) -> Result<T, Val<'a>> {
-        result.map_err(|e| rna_error(cx, &e.message))
+        result.map_err(|e| {
+            let error = cx.error(&e.message);
+            let code = cx.string(&rna::error_code());
+            let _ = cx.set(error, "code", code);
+            error
+        })
     }
 
     fn number<'a>(cx: &mut HostCtx<'a>, args: &Args<'a>, index: usize) -> Result<f64, Val<'a>> {

@@ -360,3 +360,59 @@ fn modules_see_d_and_c() {
         let _ = std::fs::remove_dir_all(&dir);
     });
 }
+
+/// RNA failures are Errors with a code the program can branch on.
+#[test]
+fn rna_errors_carry_codes() {
+    shared_engine(false, |eng| {
+        if !rna_available() {
+            return;
+        }
+        let mut s = Session::new(eng);
+        let out = s.run(
+            r#"
+            const code = (f) => { try { f(); return "no error"; } catch (e) { return e.code; } };
+            const ob = D.objects.new("codes", null);
+            const img = D.images.new("codes_img", 4, 4);
+            const out = {
+              read_only: code(() => { ob.type = "MESH"; }),
+              type: code(() => { ob.rotation_mode = "NOPE"; }),
+              call: code(() => { C.scene.collection.objects.link(ob); C.scene.collection.objects.link(ob); }),
+              denied: code(() => img.save()),
+            };
+            D.objects.remove(ob);
+            out.removed = code(() => ob.name);
+            return out;
+            "#,
+        );
+        assert_eq!(
+            out,
+            json!({"read_only": "RNA_READ_ONLY", "type": "RNA_TYPE", "call": "RNA_CALL", "denied": "RNA_DENIED", "removed": "RNA_REMOVED"})
+        );
+    });
+}
+
+/// Every RNA access runs on Blender's main thread, also after the program computes longer than
+/// psychoscript's offload threshold (1 ms): with offload on, such an access would run on the
+/// VM's worker thread and fail with RNA_THREAD.
+#[test]
+fn rna_runs_on_blenders_thread_while_computing() {
+    shared_engine(false, |eng| {
+        if !rna_available() {
+            return;
+        }
+        let mut s = Session::new(eng);
+        let out = s.run(
+            r#"
+            const ob = D.objects.new("busy", null);
+            let x = 0;
+            for (let k = 0; k < 20; k++) {
+              for (let i = 0; i < 100000; i++) x += i % 7;
+              ob.pass_index = k;
+            }
+            return [x > 0, ob.pass_index];
+            "#,
+        );
+        assert_eq!(out, json!([true, 19]));
+    });
+}

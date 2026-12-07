@@ -1310,6 +1310,21 @@ pub mod rna {
         fns().is_some()
     }
 
+    /// The kind of the last failure (RNA_REMOVED, RNA_READ_ONLY, RNA_TYPE, RNA_CALL, RNA_DENIED,
+    /// RNA_THREAD, RNA_INVALID); RNA_ERROR from a library that does not tell.
+    pub fn error_code() -> String {
+        type CodeFn = unsafe extern "C" fn() -> *const c_char;
+        static CODE: OnceLock<Option<CodeFn>> = OnceLock::new();
+        // SAFETY: the signature ba_shim.h declares for ba_rna_error_code.
+        let code = CODE.get_or_init(|| unsafe { sym(c"ba_rna_error_code") });
+        match code {
+            Some(f) => unsafe { CStr::from_ptr(f()) }
+                .to_string_lossy()
+                .into_owned(),
+            None => "RNA_ERROR".into(),
+        }
+    }
+
     fn lib() -> Result<&'static Fns> {
         fns().ok_or_else(|| ShimError {
             code: BA_ERR_INVALID_STATE,
