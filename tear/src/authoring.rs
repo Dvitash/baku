@@ -46,6 +46,10 @@ const BUG_LINKED: &str = "linked-as-deep";
 const BUG_CODE: &str = "wrong-error-code";
 const BUG_HINT: &str = "drop-fix-hint";
 const BUG_LEAK: &str = "leak-mesh-buffer";
+/// Planted: the last requested frame is not keyed, so the channel is missing it.
+const BUG_KEYS: &str = "key-skips-last";
+/// Planted: the F-modifier is added twice, so each curve carries one more than the model knows.
+const BUG_FMOD: &str = "fmod-added-twice";
 const MAX_OBJECTS: usize = 8;
 
 const COLLECTIONS: [&str; 2] = ["ColA", "ColB"];
@@ -231,6 +235,19 @@ pub enum Op {
         obj: i64,
         index: Option<i64>,
     },
+    /// Keys color[index] at `frames` (value 0.5), through the bpy binding's bulk path;
+    /// `stepped` adds the channel's STEPPED F-modifier.
+    Key {
+        obj: i64,
+        index: i64,
+        frames: Vec<i64>,
+        stepped: bool,
+    },
+    /// Adds an F-modifier to every F-curve of the object's action.
+    FMod {
+        obj: i64,
+        kind: String,
+    },
 }
 
 pub struct App {
@@ -261,6 +278,52 @@ fn tup(lo: i64, hi: i64) -> GenDesc {
 
 fn op(tag: &str, fields: Vec<(&str, GenDesc)>) -> GenDesc {
     g::object([(tag, g::object(fields))])
+}
+
+/// `script.run` params that key `name`'s color[index] the bulk way `ba guide` shows. The
+/// object's action is kept (a linked copy shares it), so the channel's existing points are read
+/// back with `foreach_get` and written again together with `add` in one `foreach_set`, then the
+/// curve is updated once. `stepped` adds the channel's STEPPED modifier.
+fn key_color(name: &str, index: i64, add: &[i64], stepped: bool) -> Value {
+    let mut code = format!(
+        "const ob = D.objects.get('{name}')\n\
+         ob.animation_data_create()\n\
+         if (!ob.animation_data.action) ob.animation_data.action = D.actions.new('{name}Anim')\n\
+         const fc = ob.animation_data.action.fcurve_ensure_for_datablock(ob, 'color', {{index: {index}}})"
+    );
+    if !add.is_empty() {
+        let n = add.len();
+        let co = add
+            .iter()
+            .map(|f| format!("{f}, 0.5"))
+            .collect::<Vec<_>>()
+            .join(", ");
+        code.push_str(&format!(
+            "\nconst have = fc.keyframe_points.length\n\
+             const co = new Float32Array((have + {n}) * 2)\n\
+             if (have) fc.keyframe_points.foreach_get('co', co.subarray(0, have * 2))\n\
+             co.set([{co}], have * 2)\n\
+             fc.keyframe_points.add({n})\n\
+             fc.keyframe_points.foreach_set('co', co)\n\
+             fc.update()"
+        ));
+    }
+    if stepped {
+        code.push_str("\nfc.modifiers.new('STEPPED')");
+    }
+    json!({ "code": code })
+}
+
+/// `script.run` params that add `times` F-modifiers of `kind` to every F-curve of `name`'s action.
+fn fmod_all(name: &str, kind: &str, times: usize) -> Value {
+    json!({"code": format!(
+        "const ob = D.objects.get('{name}')\n\
+         const ad = ob.animation_data\n\
+         const act = ad ? ad.action : null\n\
+         if (act) {{\n\
+         for (const fc of act.fcurves) for (let i = 0; i < {times}; i++) fc.modifiers.new('{kind}')\n\
+         }}"
+    )})
 }
 
 fn strs(v: &[&str]) -> GenDesc {
@@ -1201,6 +1264,26 @@ impl AppTest for AuthoringTest {
                     vec![("obj", idx()), ("index", g::option(g::int(0, 3)))],
                 ),
             ),
+            Choice::generated(
+                "key",
+                op(
+                    "Key",
+                    vec![
+                        ("obj", idx()),
+                        ("index", g::int(0, 3)),
+                        ("frames", g::array(g::int(1, 30)).min_len(1).max_len(4)),
+                        ("stepped", g::boolean()),
+                    ],
+                ),
+            )
+            .weight(2),
+            Choice::generated(
+                "fmod",
+                op(
+                    "FMod",
+                    vec![("obj", idx()), ("kind", strs(&["NOISE", "CYCLES"]))],
+                ),
+            ),
         ]);
         c
     }
@@ -1211,6 +1294,8 @@ impl AppTest for AuthoringTest {
         }
         let bug_rename = ctx.bug(BUG);
         let bug_linked = ctx.bug(BUG_LINKED);
+        let plant_keys = ctx.bug(BUG_KEYS);
+        let plant_fmod = ctx.bug(BUG_FMOD);
         let before = ctx.state.clone();
         let s = &before;
         let names = names_of(s);
@@ -1628,6 +1713,39 @@ impl AppTest for AuthoringTest {
                 ),
                 None => ("rig.undrive", json!({"object": get(*obj), "all": true})),
             },
+            Op::Key {
+                obj,
+                index,
+                frames,
+                stepped,
+            } => {
+                let n = get(*obj);
+                let channel = s.objects.get(&n).and_then(|o| {
+                    o.fcurves
+                        .iter()
+                        .find(|f| f.data_path == "color" && f.index == *index)
+                });
+                let have = channel.map(|f| &f.frames);
+                let mut add: Vec<i64> = frames
+                    .iter()
+                    .copied()
+                    .filter(|f| !have.is_some_and(|h| h.contains(f)))
+                    .collect();
+                add.sort_unstable();
+                add.dedup();
+                if plant_keys {
+                    add.pop();
+                }
+                let want_stepped = *stepped
+                    && !channel.is_some_and(|f| f.modifiers.iter().any(|m| m == "STEPPED"));
+                ("script.run", key_color(&n, *index, &add, want_stepped))
+            }
+            Op::FMod { obj, kind } => (
+                "script.run",
+                // Planted: the same modifier is added twice, which Blender allows and the model
+                // does not expect.
+                fmod_all(&get(*obj), kind, if plant_fmod { 2 } else { 1 }),
+            ),
         };
         if let Some(why) = skip
             && expect.is_none()
@@ -2052,6 +2170,50 @@ impl AppTest for AuthoringTest {
                 let o = s.objects.get_mut(&get(obj)).unwrap();
                 o.drivers
                     .retain(|d| !(d.data_path == "color" && index.is_none_or(|x| x == d.index)));
+            }
+            Op::Key {
+                obj,
+                index,
+                frames,
+                stepped,
+            } => {
+                let n = get(obj);
+                if s.objects[&n].action.is_none() {
+                    s.next_data += 1;
+                    let id = s.next_data;
+                    s.objects.get_mut(&n).unwrap().action = Some(id);
+                }
+                let o = s.objects.get_mut(&n).unwrap();
+                let i = match o
+                    .fcurves
+                    .iter()
+                    .position(|f| f.data_path == "color" && f.index == index)
+                {
+                    Some(i) => i,
+                    None => {
+                        o.fcurves.push(FCurve {
+                            data_path: "color".into(),
+                            index,
+                            frames: Default::default(),
+                            modifiers: Vec::new(),
+                        });
+                        o.fcurves.len() - 1
+                    }
+                };
+                o.fcurves[i].frames.extend(frames);
+                // stepped configures the channel's STEPPED modifier, adding one only when the
+                // channel has none.
+                if stepped && !o.fcurves[i].modifiers.iter().any(|m| m == "STEPPED") {
+                    o.fcurves[i].modifiers.push("STEPPED".into());
+                }
+                share_action(s, &n);
+            }
+            Op::FMod { obj, kind } => {
+                let n = get(obj);
+                for f in &mut s.objects.get_mut(&n).unwrap().fcurves {
+                    f.modifiers.push(kind.clone());
+                }
+                share_action(s, &n);
             }
         }
         s.gc_datas();

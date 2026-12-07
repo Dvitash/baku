@@ -4,7 +4,7 @@
 //! custom props (any value type per key, array values, null deletes) and hide_viewport /
 //! hide_render, rna.set of the render-visibility properties (visible_shadow, is_holdout, ...)
 //! and of a material's Principled Roughness socket, object.delete, material.create +
-//! material.assign
+//! material.assign, two keys on rotation_euler written through the bpy binding
 //! on rotation_euler, rig.drive on `color`, mesh.from_data replacing a mesh's geometry) with the
 //! snapshot commands (snapshot.save named, auto-named and re-saved, snapshot.restore by name, by
 //! undo alias `-1`/`undo`/`previous`/`prev`, by `steps` and the current snapshot,
@@ -79,6 +79,8 @@ const BUG_DIFF: &str = "diff-ignores-custom-props";
 const BUG_LIST: &str = "resave-takes-head-parent";
 const BUG_OPEN: &str = "open-keeps-live";
 const BUG_FILES: &str = "delete-keeps-file";
+/// Planted: only the first of the two keys is written, so the channel is missing f2.
+const BUG_KEYS: &str = "keys-one-frame";
 
 // Known bugs (masked unless --masks run); each is in ~/work/ba-tear-bugs/mbt-snapshots.md.
 
@@ -164,6 +166,15 @@ pub enum Op {
         name: String,
         mat: String,
         slot: u32,
+    },
+    /// Keys rotation_euler[index] at frame 1 (v1) and f2 (v2), tenths of a radian, through the
+    /// bpy binding's bulk path.
+    Keyframe {
+        name: String,
+        index: i64,
+        v1: i64,
+        f2: i64,
+        v2: i64,
     },
     Drive {
         name: String,
@@ -967,6 +978,27 @@ fn names_gen(live: &Live) -> GenDesc {
     }
 }
 
+/// `script.run` params that key `name`'s rotation_euler[index], the bulk way `ba guide` writes
+/// keys: a fresh action per call (so the channel holds exactly these keys),
+/// `fcurve_ensure_for_datablock`, `keyframe_points.add`, one `foreach_set('co')`, one `update()`.
+fn key_rotation(name: &str, index: i64, keys: &[(i64, f64)]) -> Value {
+    let n = keys.len();
+    let co = keys
+        .iter()
+        .map(|(f, v)| format!("{f}, {v}"))
+        .collect::<Vec<_>>()
+        .join(", ");
+    json!({"code": format!(
+        "const ob = D.objects.get('{name}')\n\
+         ob.animation_data_create()\n\
+         ob.animation_data.action = D.actions.new('{name}Anim')\n\
+         const fc = ob.animation_data.action.fcurve_ensure_for_datablock(ob, '{ROT}', {{index: {index}}})\n\
+         fc.keyframe_points.add({n})\n\
+         fc.keyframe_points.foreach_set('co', new Float32Array([{co}]))\n\
+         fc.update()"
+    )})
+}
+
 fn vec3(min: i64, max: i64) -> GenDesc {
     g::tuple([g::int(min, max), g::int(min, max), g::int(min, max)])
 }
@@ -983,7 +1015,13 @@ impl SnapshotsTest {
     }
 
     /// Applies a scene edit to the daemon and the model. Returns the reply.
-    fn scene_op(&self, app: &mut App, m: &mut Model, op: &Op) -> Result<Value, Failure> {
+    fn scene_op(
+        &self,
+        app: &mut App,
+        m: &mut Model,
+        op: &Op,
+        plant_keys: bool,
+    ) -> Result<Value, Failure> {
         let live = &mut m.live;
         let exists = live.scene.objects.contains_key(match op {
             Op::Create { name, .. }
@@ -993,6 +1031,7 @@ impl SnapshotsTest {
             | Op::Vis { name, .. }
             | Op::Delete { name }
             | Op::Material { name, .. }
+            | Op::Keyframe { name, .. }
             | Op::Drive { name, .. }
             | Op::Remesh { name, .. } => name.as_str(),
             // Addresses a material, not an object.
@@ -1040,7 +1079,8 @@ impl SnapshotsTest {
                     };
                     let data = mesh.map(|c| live.scene.new_data(Some(c)));
                     if let Some(id) = data {
-                        live.data_names.insert(id, free_data_name(&live.data_names, name));
+                        live.data_names
+                            .insert(id, free_data_name(&live.data_names, name));
                     }
                     let mut o = Obj::new(t, data);
                     o.location = tenths(*loc);
@@ -1189,6 +1229,42 @@ impl SnapshotsTest {
                         slots.resize(s + 1, None);
                     }
                     slots[s] = Some(mat.clone());
+                }
+                Ok(v)
+            }
+            Op::Keyframe {
+                name,
+                index,
+                v1,
+                f2,
+                v2,
+            } => {
+                let (a, b) = (*v1 as f64 / 10.0, *v2 as f64 / 10.0);
+                let keys: Vec<(i64, f64)> = if plant_keys {
+                    vec![(1, a)]
+                } else {
+                    vec![(1, a), (*f2, b)]
+                };
+                let r = app
+                    .c
+                    .call("script.run", key_rotation(name, *index, &keys))?;
+                let v = expect("model", r, &found)?;
+                if exists {
+                    // A fresh action per call: the object's keys are exactly this channel's two.
+                    let per_object = live.keys.entry(name.clone()).or_default();
+                    per_object.clear();
+                    let k = per_object.entry(*index).or_default();
+                    k.insert(1, *v1);
+                    k.insert(*f2, *v2);
+                    live.sync_fcurves(name);
+                    // The scene stays on frame 1, where the first key puts the rotation. A
+                    // viewport-hidden object keeps its own value instead: script.run only tags
+                    // the depsgraph and a tagged update skips objects disabled in viewports, so
+                    // only the evaluated read (scene.object_inspect) sees the key there
+                    // (~/work/ba-r2-keys-hidden-objects.md).
+                    if !live.scene.objects[name].hide_viewport {
+                        live.scene.objects.get_mut(name).unwrap().rotation[*index as usize] = a;
+                    }
                 }
                 Ok(v)
             }
@@ -1751,6 +1827,20 @@ impl AppTest for SnapshotsTest {
                 )
                 .weight(2),
                 Choice::generated(
+                    "keyframe",
+                    op(
+                        "Keyframe",
+                        vec![
+                            ("name", names.clone()),
+                            ("index", g::int(0, 2)),
+                            ("v1", g::int(-30, 30)),
+                            ("f2", g::int(2, 20)),
+                            ("v2", g::int(-30, 30)),
+                        ],
+                    ),
+                )
+                .weight(2),
+                Choice::generated(
                     "drive",
                     op(
                         "Drive",
@@ -1784,11 +1874,12 @@ impl AppTest for SnapshotsTest {
     }
 
     fn act(&self, app: &mut App, op: Op, ctx: &mut Ctx<St>) -> Result<Value, Failure> {
+        let plant_keys = ctx.bug(BUG_KEYS);
         let m = &mut ctx.state.0;
         let (v, live_prop) = if op.is_snapshot_op() {
             self.snapshot_op(app, m, &op)?
         } else {
-            (self.scene_op(app, m, &op)?, "model")
+            (self.scene_op(app, m, &op, plant_keys)?, "model")
         };
         self.verify(app, m, live_prop)?;
         Ok(v)
