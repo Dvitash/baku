@@ -64,7 +64,12 @@ fn manager(root: &Path, config: Value) -> SessionManager {
     manager
 }
 
-fn call(client: &SessionClient, cmd: &str, params: Value) -> Value {
+fn call(client: &SessionClient, cmd: &str, mut params: Value) -> Value {
+    // These cases compare the per-frame rows of two sequences, which the compact result
+    // leaves out.
+    if cmd == "render.sequence" && params.get("detail").is_none() {
+        params["detail"] = json!(true);
+    }
     let result = client
         .call(cmd, params.clone())
         .unwrap_or_else(|e| panic!("{cmd} {params}: {e}"));

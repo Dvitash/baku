@@ -504,8 +504,41 @@ fn note_engine_render(engine: &str) -> bool {
         .unwrap_or(false)
 }
 
+thread_local! {
+    /// The frames written before the running render call and the whole range's total, set
+    /// while a render is split into several calls (render.sequence's chunks): Blender counts
+    /// the frames of the call it is in, which would report a chunk's progress as the job's.
+    static PROGRESS_SPAN: std::cell::Cell<(i32, i32)> = const { std::cell::Cell::new((0, 0)) };
+}
+
+/// Reports whole-range progress while it lives, and restores the previous span after it.
+struct ProgressSpan(Option<(i32, i32)>);
+
+impl ProgressSpan {
+    /// A range rendered in several calls: `total` frames, none written yet.
+    fn of(total: i32) -> Self {
+        let previous = PROGRESS_SPAN.replace((0, total));
+        Self(Some(previous))
+    }
+
+    /// Count a finished call's frames, so the next one continues the range.
+    fn advance(&self, done: i32) {
+        let (written, total) = PROGRESS_SPAN.get();
+        PROGRESS_SPAN.set((written + done, total));
+    }
+}
+
+impl Drop for ProgressSpan {
+    fn drop(&mut self) {
+        if let Some(previous) = self.0.take() {
+            PROGRESS_SPAN.set(previous);
+        }
+    }
+}
+
 /// Progress callback for every multi-frame render: timestamps each written frame, then
-/// forwards it to the active job (progress events / cancellation) when there is one.
+/// forwards it to the active job (progress events / cancellation) when there is one, counting
+/// the whole range when this render is one call of several.
 unsafe extern "C" fn on_timed_frame(
     frame: i32,
     frames_done: i32,
@@ -514,6 +547,13 @@ unsafe extern "C" fn on_timed_frame(
     user_data: *mut c_void,
 ) {
     FRAME_MARKS.with(|m| m.borrow_mut().push(Instant::now()));
+    let (frames_done, total_frames, progress) = match PROGRESS_SPAN.get() {
+        (written, total) if total > 0 => {
+            let done = written + frames_done;
+            (done, total, done as f32 / total as f32)
+        }
+        _ => (frames_done, total_frames, progress),
+    };
     if let Some(job_cb) = super::jobs::render_progress_cb() {
         unsafe { job_cb(frame, frames_done, total_frames, progress, user_data) };
     }
@@ -4203,6 +4243,7 @@ fn render_chunks(
 ) -> Result<(), CommandError> {
     let guard = SceneFormatGuard::capture(eng);
     let pattern = out_dir.join("frame_####");
+    let span = ProgressSpan::of(frames.len() as i32);
     let render_result: Result<(), CommandError> = (|| {
         set_use_file_extension(eng, true)?;
         for (chunk_start, chunk_end) in chunk_ranges(frames, chunk_size) {
@@ -4229,10 +4270,12 @@ fn render_chunks(
                 "first_frame_ms": intervals.first().map(|v| round2(*v)),
             }));
             chunk_intervals.push(intervals);
+            span.advance(res.frames_rendered);
             *total_frames += res.frames_rendered;
         }
         Ok(())
     })();
+    drop(span);
     drop(guard);
     render_result
 }
