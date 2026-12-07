@@ -35,8 +35,11 @@ One call per step: scripts
   steps, and take D/C handles inside them (a skipped step restores the scene).
   The result is a digest: summary, your return value (8 KiB unless full_result: true),
   changed objects and materials, problems (top issues with their fix), files (image and
-  video paths; images are never attached) and first_error; detail: true adds per-call logs.
+  video paths) and first_error; detail: true adds per-call logs.
   Return counts, names and paths, not whole results.
+  images: true also returns the run's renders as PNG data in images, so one call can
+  render and look. A run that sets a value an existing F-curve or driver overrides fails
+  (details.overridden): key the channel instead of writing it.
 
 Results
   Commands with a compact form return it by default: unset fields, defaults and long
@@ -52,8 +55,9 @@ The loop (stills, product shots, turntables, animation alike)
           object.drop to rest objects on surfaces, camera.fit to frame them
   look    render.contact_sheet: one labelled image of whatever the scene has (its shots,
           cameras, sampled frames or a still; or the frames you name, or existing images),
-          with per-tile luma in cells; render.frame with preset workbench / eevee_fast /
-          eevee_full for one fast frame
+          with per-tile luma in cells (labels: one per tile, gutter: the pixels between
+          them); render.frame with preset workbench / eevee_fast / eevee_full for one fast
+          frame. Both fit 1536x1300 unless you pass a size, which is used exactly.
   render  render.frame (preset scene) for a still, render.sequence {out_dir} for a range
   save    session.save {path}
   snapshot.save before a risky edit outside scripts; snapshot.diff shows what changed,
@@ -101,6 +105,11 @@ Scripts versus bpy (same spelling otherwise: coll['name'], coll[0], ob['prop'], 
   bpy.ops.x.y(k=v) {'FINISHED'} bpy.ops.x.y({k: v}, override) gives ['FINISHED']; Python ones refused
   temp_override(...)           the override object of the operator call: {active_object: ob, ...}
   Image.save, library load     refused: save and render with ba commands
+  me.from_pydata(v, [], f)     ba.mesh.from_data, or bulk.mesh_upload for typed arrays:
+                               from_pydata is bpy's own Python, not an RNA function
+  sc.render.use_border, and      yours to reset: Blender keeps a render border for the
+  sc.render.use_crop_to_border   session's life, so every later render of that session stays
+                                 cropped (ba itself never sets one)
   A text that looks like JSON stays a string.
 
 Find more
