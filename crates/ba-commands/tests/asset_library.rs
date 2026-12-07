@@ -107,6 +107,8 @@ fn main_test(eng: &BlenderEngine) {
     link_with_override_is_editable(&mut s, &path);
     a_material_and_a_light_append_by_name(&mut s, &path);
     a_missing_name_is_not_found(&mut s, &path);
+    a_load_with_nothing_to_load_raises(&mut s, &path);
+    what_no_scene_has_is_reported(&mut s, &path);
     the_load_flags_do_what_they_say(&mut s, &path, &dir);
     catalogs_are_assigned_by_path(&mut s, &dir);
     loading_a_blend_has_one_way(&mut s);
@@ -373,6 +375,211 @@ fn a_missing_name_is_not_found(s: &mut Session<'_>, path: &str) {
     assert!(error.message.contains("NoSuchObject"), "{error:?}");
     let names = s.script("return D.objects.keys();", json!({}));
     assert_eq!(names, json!([]), "nothing was loaded: {names}");
+}
+
+/// A load with nothing selected raises instead of quietly listing the library: an empty
+/// selector, a selector naming nothing, only the flags a load reads, and an unknown key. A
+/// bare load(path) is the listing, and so is one narrowed by the listing's own filters
+/// (assets_only, types).
+fn a_load_with_nothing_to_load_raises(s: &mut Session<'_>, path: &str) {
+    s.ok("session.reset", json!({}));
+    let tried = s.script(
+        "const out = {};
+         function attempt(label, options) {
+           try { D.libraries.load(params.path, options); out[label] = 'loaded'; }
+           catch (e) { out[label] = String(e); }
+         }
+         attempt('empty_selector', {});
+         attempt('no_names', {collections: []});
+         attempt('link_only', {link: true});
+         attempt('load_flags', {link: true, override: true, relative: true, reuse_local: true});
+         attempt('unknown_type', {collection: ['HeroRig']});
+         attempt('unknown_key', {bogus: 1});
+         out.loaded_nothing = D.objects.length + D.collections.length;
+         return out;",
+        json!({"path": path}),
+    );
+    for refused in ["empty_selector", "no_names", "link_only", "load_flags"] {
+        let message = tried[refused].as_str().unwrap_or("loaded");
+        assert!(
+            message.contains("nothing to load") && message.contains("collections"),
+            "{refused} should name the selectors: {message}"
+        );
+    }
+    // A selector naming a collection bpy.data has not got reaches asset.load, which says so;
+    // an unknown key is refused too, neither passing for a flag.
+    assert!(
+        tried["unknown_type"]
+            .as_str()
+            .unwrap_or_default()
+            .contains("Unknown data-block type"),
+        "{tried}"
+    );
+    assert_ne!(tried["unknown_key"], json!("loaded"), "{tried}");
+    assert_eq!(
+        tried["loaded_nothing"],
+        json!(0),
+        "nothing came in: {tried}"
+    );
+
+    // The listing form is unchanged, its type keys are bpy.data's collection names, and
+    // types the library has nothing of are left out rather than present as empty arrays.
+    // assets_only narrows the same listing to the library's assets (it is not a load with
+    // nothing selected), and types narrows it to the collections named.
+    let listing = s.script(
+        "const listed = D.libraries.load(params.path);
+         const fixed = ['path', 'version', 'assets', 'catalogs'];
+         const types = Object.keys(listed).filter((key) => !fixed.includes(key));
+         const assets = D.libraries.load(params.path, {assets_only: true});
+         const typed = D.libraries.load(params.path, {types: ['objects']});
+         return {
+           types: types.sort(),
+           all_are_bpy_data_collections: types.every((key) => D[key] !== undefined && typeof D[key].keys === 'function'),
+           none_empty: types.every((key) => listed[key].length > 0),
+           absent: ['cameras', 'images', 'worlds'].filter((key) => listed[key] !== undefined),
+           objects: listed.objects,
+           asset_objects: assets.objects,
+           asset_types: Object.keys(assets).filter((key) => !fixed.includes(key)).sort(),
+           typed_objects: typed.objects,
+           typed_types: Object.keys(typed).filter((key) => !fixed.includes(key)).sort(),
+         };",
+        json!({"path": path}),
+    );
+    assert_eq!(
+        listing["all_are_bpy_data_collections"],
+        json!(true),
+        "{listing}"
+    );
+    assert_eq!(listing["none_empty"], json!(true), "{listing}");
+    assert_eq!(listing["absent"], json!([]), "{listing}");
+    assert_eq!(
+        listing["types"],
+        json!([
+            "actions",
+            "armatures",
+            "collections",
+            "lights",
+            "materials",
+            "meshes",
+            "objects",
+            "scenes",
+            "workspaces"
+        ]),
+        "{listing}"
+    );
+    // assets_only lists, filtered: objects keeps only the object marked as an asset, and the
+    // types with no assets are left out.
+    assert_eq!(listing["asset_objects"], json!(["KeyLight"]), "{listing}");
+    assert!(
+        !listing["asset_types"]
+            .as_array()
+            .unwrap()
+            .contains(&json!("armatures")),
+        "{listing}"
+    );
+    for want in ["collections", "materials", "objects"] {
+        assert!(
+            listing["asset_types"]
+                .as_array()
+                .unwrap()
+                .contains(&json!(want)),
+            "assets_only keeps {want}: {listing}"
+        );
+    }
+    // types lists the collections named, with the same names as the whole listing.
+    assert_eq!(listing["typed_objects"], listing["objects"], "{listing}");
+    assert_eq!(listing["typed_types"], json!(["objects"]), "{listing}");
+}
+
+/// Loaded data is file-level: a collection or object no scene references is reported in
+/// not_in_scene, which is absent once everything loaded is in a scene.
+fn what_no_scene_has_is_reported(s: &mut Session<'_>, path: &str) {
+    let load = |s: &mut Session<'_>, params: Value| -> Value {
+        let result = s.ok("asset.load", params);
+        s.assert_schema("asset.load", &result);
+        result
+    };
+
+    // A collection, loaded and not linked: in the file, in no scene.
+    s.ok("session.reset", json!({}));
+    let loaded = load(
+        s,
+        json!({"path": path, "datablocks": {"collections": ["HeroRig"]}}),
+    );
+    assert_eq!(
+        loaded["not_in_scene"],
+        json!([{"type": "collections", "name": "HeroRig"}]),
+        "{loaded}"
+    );
+
+    // Linked into the scene, that collection is no longer reported; the second append is a
+    // new copy, and that one is.
+    let linked = s.script(
+        "C.scene.collection.children.link(D.collections.get('HeroRig'));
+         return C.scene.collection.children.keys();",
+        json!({}),
+    );
+    assert_eq!(linked, json!(["HeroRig"]), "{linked}");
+    let again = load(
+        s,
+        json!({"path": path, "datablocks": {"collections": ["HeroRig"]}}),
+    );
+    assert_eq!(
+        again["not_in_scene"],
+        json!([{"type": "collections", "name": "HeroRig.001"}]),
+        "only the copy no scene has: {again}"
+    );
+
+    // An object loaded on its own behaves the same.
+    s.ok("session.reset", json!({}));
+    let object = load(
+        s,
+        json!({"path": path, "datablocks": {"objects": ["KeyLight"]}}),
+    );
+    assert_eq!(
+        object["not_in_scene"],
+        json!([{"type": "objects", "name": "KeyLight"}]),
+        "{object}"
+    );
+    s.script(
+        "C.scene.collection.objects.link(D.objects.get('KeyLight'));",
+        json!({}),
+    );
+    let object_again = load(
+        s,
+        json!({"path": path, "datablocks": {"objects": ["KeyLight"]}}),
+    );
+    assert_eq!(
+        object_again["not_in_scene"],
+        json!([{"type": "objects", "name": "KeyLight.001"}]),
+        "{object_again}"
+    );
+
+    // Absent when everything loaded is in a scene: an override is instantiated, and a
+    // material belongs to the file by nature.
+    s.ok("session.reset", json!({}));
+    let overridden = load(
+        s,
+        json!({
+            "path": path,
+            "datablocks": {"collections": ["HeroRig"]},
+            "link": true,
+            "override": true,
+        }),
+    );
+    assert!(
+        overridden.get("not_in_scene").is_none(),
+        "an override is in the scene: {overridden}"
+    );
+    s.ok("session.reset", json!({}));
+    let material = load(
+        s,
+        json!({"path": path, "datablocks": {"materials": ["HeroSkin"]}}),
+    );
+    assert!(
+        material.get("not_in_scene").is_none(),
+        "a material is used through a reference, not a scene: {material}"
+    );
 }
 
 /// reuse_local appends an already appended data-block once, assets_only sees only assets, and

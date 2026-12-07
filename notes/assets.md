@@ -28,7 +28,10 @@ material and custom properties. What makes them unfit as the interface:
   brought `Hero` in.
 
 `asset.load` uses one link/append context for the whole request instead, checks every name
-against the library index first, and reports the final names. The operators are left exactly as
+against the library index first, reports the final names, and lists in `not_in_scene` whatever
+it loaded that no scene references (a collection's parents walked with
+`BKE_collection_is_in_scene`, not a scene walk), since data-only loading is bpy's semantics and
+a forgotten link line otherwise shows up only as an empty render. The operators are left exactly as
 stock Blender has them: not wrapped, not changed, not taught.
 
 ## Library overrides

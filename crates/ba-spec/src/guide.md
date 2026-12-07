@@ -72,8 +72,12 @@ Assets and libraries (data from another .blend)
   reuse_local}) appends, or with link links, those data-blocks with their dependencies: a
   rigged character keeps its action, drivers, constraints, modifiers, vertex groups, materials
   and custom properties. It returns them keyed the same way, under their final names (Blender
-  suffixes a name that is taken), and a name the library has not got is an error. As in bpy
-  nothing is instantiated, so link what you got or it is in the file but not in the scene:
+  suffixes a name that is taken), and a name the library has not got is an error. A load with
+  nothing selected raises: {} or a list naming nothing, and the load's own flags alone (link,
+  override, relative, reuse_local); assets_only and types only narrow a listing, so
+  D.libraries.load(path, {assets_only: true}) lists the library's assets. As in bpy nothing is
+  instantiated: loaded data is file-level, so link it into a scene collection or it will not
+  render, and whatever no scene references comes back in not_in_scene:
     const got = D.libraries.load(LIB, {collections: ['Hero']});
     C.scene.collection.children.link(got.collections[0]);
   Linked data is read-only. {link: true, override: true} also creates a fully editable library

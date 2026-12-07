@@ -302,6 +302,15 @@ pub fn handle_load(ctx: &mut CommandContext<'_>, params: &Value) -> Result<Value
     if let Some(object) = result.as_object_mut() {
         object.remove("missing");
         object.remove("missing_count");
+        // Loaded data is in the file; what no scene references would not render, and the
+        // field is there only when that is the case.
+        if object
+            .get("not_in_scene")
+            .and_then(Value::as_array)
+            .is_some_and(|entries| entries.is_empty())
+        {
+            object.remove("not_in_scene");
+        }
         object.insert("elapsed_ms".to_string(), elapsed_ms(started));
     }
     Ok(result)

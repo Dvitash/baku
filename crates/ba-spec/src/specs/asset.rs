@@ -38,6 +38,16 @@ fn asset_entry() -> Value {
     })
 }
 
+/// A data-block by its bpy.data collection and name.
+fn datablock_ref() -> Value {
+    json!({
+        "type": "object",
+        "properties": {"type": {"type": "string"}, "name": {"type": "string"}},
+        "required": ["type", "name"],
+        "additionalProperties": false
+    })
+}
+
 /// A catalog of a library's blender_assets.cats.txt.
 fn catalog_entry() -> Value {
     json!({
@@ -58,7 +68,7 @@ pub fn specs() -> Vec<CommandSpec> {
             name: "asset.library".into(),
             category: "asset".into(),
             summary: "Lists a library .blend's data-blocks, its assets and its catalogs, without opening the file. Use asset.load to bring data-blocks in.".into(),
-            description: "Reads the file's index only; the session's data is untouched.\ndatablocks holds the names per bpy.data collection ('objects', 'collections', 'materials', 'actions', ...); types limits it to the collections named.\nassets lists the data-blocks marked as assets with description, author, license, tags and catalog; assets_only drops everything else.\ncatalogs lists what the library's blender_assets.cats.txt defines.\nIn a script: D.libraries.load(path) returns the same listing.".into(),
+            description: "Reads the file's index only; the session's data is untouched.\ndatablocks holds the names per bpy.data collection ('objects', 'collections', 'materials', 'actions', ...); types limits it to the collections named.\nassets lists the data-blocks marked as assets with description, author, license, tags and catalog; assets_only drops everything else.\ncatalogs lists what the library's blender_assets.cats.txt defines.\nIn a script: D.libraries.load(path) returns the same listing, and D.libraries.load(path, {assets_only: true}) the same one filtered to assets.".into(),
             side_effects: "None.".into(),
             cost_hint: "One file-index read, independent of scene size.".into(),
             params_schema: json!({
@@ -120,7 +130,7 @@ pub fn specs() -> Vec<CommandSpec> {
             name: "asset.load".into(),
             category: "asset".into(),
             summary: "Appends or links named data-blocks from a library .blend, optionally as an editable library override. Use asset.library to see what a library offers.".into(),
-            description: "datablocks names what to load per bpy.data collection: {\"collections\": [\"Hero\"], \"materials\": [\"Skin\"]}.\nDependencies come along once, so a rigged character keeps its armature, meshes, actions, drivers, constraints, modifiers, materials and custom properties.\nNothing is instantiated: the result holds the data-blocks under their final names and the caller links what it needs into a collection, as bpy.data.libraries.load does.\nA name the library has not got raises NotFound and loads nothing.\nLinked data is read-only; override: true (link only) creates a fully editable library override of each named data-block's hierarchy, puts it in the scene collection and returns the overrides instead.\nIn a script: D.libraries.load(path, {collections: ['Hero'], link: true, override: true}).".into(),
+            description: "datablocks names what to load per bpy.data collection: {\"collections\": [\"Hero\"], \"materials\": [\"Skin\"]}.\nDependencies come along once, so a rigged character keeps its armature, meshes, actions, drivers, constraints, modifiers, materials and custom properties.\nNothing is instantiated: loaded data is file-level, so link it into a scene collection to see or render it (C.scene.collection.children.link / .objects.link), as bpy.data.libraries.load does, and what no scene references comes back in not_in_scene.\nA name the library has not got raises NotFound and loads nothing.\nLinked data is read-only; override: true (link only) creates a fully editable library override of each named data-block's hierarchy, puts it in the scene collection and returns the overrides instead.\nIn a script: D.libraries.load(path, {collections: ['Hero'], link: true, override: true}).".into(),
             side_effects: "Adds the data-blocks and their dependencies; link adds a Library entry; override adds local override data-blocks to the scene collection. Marks the scene dirty. An override Blender refuses for a data-block type leaves the linked data loaded and names it in the error.".into(),
             cost_hint: "Grows with the data-blocks loaded and their dependencies; one file read.".into(),
             params_schema: json!({
@@ -184,13 +194,13 @@ pub fn specs() -> Vec<CommandSpec> {
                     "loaded_count": {"type": "integer", "minimum": 0},
                     "shadowed": {
                         "type": "array",
-                        "items": json!({
-                            "type": "object",
-                            "properties": {"type": {"type": "string"}, "name": {"type": "string"}},
-                            "required": ["type", "name"],
-                            "additionalProperties": false
-                        }),
+                        "items": datablock_ref(),
                         "description": "Loaded data-blocks whose name another data-block of that type also uses, so a lookup by name may find the other one."
+                    },
+                    "not_in_scene": {
+                        "type": "array",
+                        "items": datablock_ref(),
+                        "description": "Loaded collections and objects that no scene references, so they are in the file but would not render; link them into a collection. Absent when everything loaded is in a scene."
                     },
                     "libraries": {"type": "array", "items": {"type": "string"}, "description": "Absolute paths of the libraries this session links data from."},
                     "elapsed_ms": {"type": "number"}

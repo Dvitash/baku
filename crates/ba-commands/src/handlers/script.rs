@@ -233,15 +233,40 @@ function __names(o) { if (o === undefined || o === null) return null; const r = 
 function __opfn(id) { const f = function (kw, override) { return __rna.op(id, __names(kw === undefined ? {} : kw), __names(override)); }; f.poll = function () { return __rna.op(id, null, null); }; return f; }
 function __opmod(m) { let o = __OM.get(m); if (o === undefined) { const fns = new Map(); o = __rna.hi(Object.prototype, function (n) { let f = fns.get(n); if (f === undefined) { f = __opfn(m + "." + n); fns.set(n, f); } return f; }, undefined); __OM.set(m, o); } return o; }
 const __LIBFLAGS = ["link", "override", "relative", "assets_only", "reuse_local"];
+// What only a listing reads: they narrow what it lists, so on their own they are not a load.
+const __LIBLIST = ["assets_only", "types"];
 function __libcall(cmd, params) { return JSON.parse(__rna.lib(cmd, JSON.stringify(params))); }
+function __libnothing(given) {
+  const e = new TypeError("D.libraries.load(path, {" + Object.keys(given).join(", ") + "}): nothing to load. Name data-blocks per bpy.data collection, e.g. {collections: ['Hero'], objects: ['Prop'], materials: ['Skin']}, or call D.libraries.load(path) without options to list the library");
+  e.code = "RNA_TYPE";
+  return e;
+}
 function __libload(path, options) {
-  const given = options === undefined || options === null ? {} : options;
-  const flags = {}; const datablocks = {};
-  for (const key of Object.keys(given)) { if (__LIBFLAGS.includes(key)) { flags[key] = given[key]; } else { datablocks[key] = given[key]; } }
+  const bare = options === undefined || options === null;
+  const given = bare ? {} : options;
+  const flags = {}; const datablocks = {}; let listingTypes = [];
+  for (const key of Object.keys(given)) {
+    if (key === 'types') { listingTypes = Array.isArray(given[key]) ? given[key] : []; }
+    else if (__LIBFLAGS.includes(key)) { flags[key] = given[key]; }
+    else { datablocks[key] = given[key]; }
+  }
   const types = Object.keys(datablocks);
-  if (types.length === 0) { const listed = __libcall("asset.library", { path: path, assets_only: flags.assets_only === true }); const out = { path: listed.path, version: listed.version, assets: listed.assets, catalogs: listed.catalogs }; for (const type of Object.keys(listed.datablocks)) { out[type] = listed.datablocks[type]; } return out; }
+  const keys = Object.keys(given);
+  // No data-block collection named: a listing, which the listing's own filters narrow. A call
+  // with an empty selector ({}) or only flags a load reads (link, override, relative,
+  // reuse_local) has nothing to load, so it raises rather than quietly listing the library.
+  if (types.length === 0) {
+    if (!bare && !(keys.length > 0 && keys.every((key) => __LIBLIST.includes(key)))) { throw __libnothing(given); }
+    const listed = __libcall("asset.library", { path: path, assets_only: flags.assets_only === true, types: listingTypes });
+    const out = { path: listed.path, version: listed.version, assets: listed.assets, catalogs: listed.catalogs };
+    for (const type of Object.keys(listed.datablocks)) { out[type] = listed.datablocks[type]; }
+    return out;
+  }
+  // The selectors named nothing: the same as no selector at all.
+  if (types.every((type) => Array.isArray(datablocks[type]) && datablocks[type].length === 0)) { throw __libnothing(given); }
   const got = __libcall("asset.load", Object.assign({ path: path, datablocks: datablocks }, flags));
   const out = { path: got.path, link: got.link, override: got.override, shadowed: got.shadowed, libraries: got.libraries };
+  if (got.not_in_scene !== undefined) { out.not_in_scene = got.not_in_scene; }
   for (const type of Object.keys(got.datablocks)) { out[type] = got.datablocks[type].map((name) => __D[type].get(name)); }
   return out;
 }
