@@ -183,6 +183,30 @@ fn compact_results_detail_and_more() {
         compact["controls"][0].get("step").is_none() && full["controls"][0].get("step").is_some()
     );
 
+    // render.contact_sheet: the sheet, its cells and what it shows; the rest via more.
+    let dir = std::env::temp_dir().join(format!("ba_compact_sheet_{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    for frame in 1..=2 {
+        image::RgbImage::from_pixel(32, 18, image::Rgb([200, 100, 50]))
+            .save(dir.join(format!("f_{frame:04}.png")))
+            .unwrap();
+    }
+    let sheet = json!({"images": dir, "path": dir.join("sheet.png")});
+    let (compact, full, followed) = h.both("render.contact_sheet", sheet);
+    assert!(
+        compact["cells"].is_string() && compact["frames"] == json!([1, 2]),
+        "{compact}"
+    );
+    assert!(
+        compact.get("tile_width").is_none() && full["tile_width"].is_number(),
+        "{compact}"
+    );
+    assert!(
+        followed["tile_width"].is_number() && followed["labels"].is_array(),
+        "{followed}"
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+
     // Inside script.run calls get full results, unless a call passes detail: false.
     let out = h.ok(
         "script.run",

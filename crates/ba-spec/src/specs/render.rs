@@ -103,7 +103,7 @@ fn shot_cache_schema() -> Value {
             "entries": {"type": "integer", "description": "Tiles held by the session cache after this call."},
             "bytes": {"type": "integer", "description": "Bytes held by the session cache after this call (bounded at 256 MiB)."}
         },
-        "required": ["enabled", "reason", "tiles_reused", "tiles_rendered", "digest_ms", "isolated_cameras", "entries", "bytes"],
+        "required": ["tiles_reused", "tiles_rendered"],
         "additionalProperties": false
     })
 }
@@ -347,6 +347,7 @@ pub fn specs() -> Vec<CommandSpec> {
             params_schema: json!({
                 "type": "object",
                 "properties": {
+                    "detail": crate::detail_param("the result is the sheet's path, its cells.json sidecar (per cell: frame, time, label, shot, camera, pixel rectangle, mean luma, clipped and near-black shares, blank), source, size, grid and frames, tiles rendered and reused by the shot cache, the elapsed time, a GPU wait over 1 ms and warnings; render timings, tile layout, sheet statistics, the shot report and the rest of the cache report are left out (more names the call that returns them)."),
                     "images": {
                         "anyOf": [
                             {"type": "string", "minLength": 1},
@@ -453,9 +454,11 @@ pub fn specs() -> Vec<CommandSpec> {
                         "items": shot_tile_schema()
                     },
                     "cache": shot_cache_schema(),
-                    "warnings": render_warnings_schema()
+                    "warnings": render_warnings_schema(),
+                    "cells": {"type": "string", "description": "The cells.json sidecar next to the sheet: per cell its index, row, col, pixel rect [x, y, w, h], frame, time (seconds from the scene start), label, shot and camera when it has them, and the tile's luma: mean_luma (0..1), clipped (share of pixels with luma >= 250/255), near_black (share <= 5/255) and blank."},
+                    "more": crate::more_schema()
                 },
-                "required": ["path", "width", "height", "cols", "rows", "frames", "elapsed_ms", "bytes"],
+                "required": ["path", "cells", "width", "height", "cols", "rows", "frames", "elapsed_ms"],
                 "additionalProperties": false
             }),
             examples: vec![

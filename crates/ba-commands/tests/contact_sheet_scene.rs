@@ -78,7 +78,11 @@ fn contact_sheet_renders_like_render_frame_and_results_carry_plain_stats() {
         cycles_device: "CPU".into(),
         ..BaConfig::default()
     };
-    let mut ok = |cmd: &str, params: Value| -> Value {
+    // These tests check the sheet's full report.
+    let mut ok = |cmd: &str, mut params: Value| -> Value {
+        if cmd == "render.contact_sheet" && params.get("detail").is_none() {
+            params["detail"] = json!(true);
+        }
         handlers
             .dispatch(cmd, &params, &eng, &mut state, &mut cfg, &specs)
             .unwrap_or_else(|e| panic!("{cmd} failed: {e:?}"))

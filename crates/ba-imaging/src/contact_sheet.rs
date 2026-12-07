@@ -117,6 +117,17 @@ pub struct ContactSheetInfo {
     pub rows: u32,
     pub tiles: usize,
     pub bytes: u64,
+    /// Each tile in order: where it landed and its luma, measured on its pixels while composing.
+    #[serde(default)]
+    pub cells: Vec<CellInfo>,
+}
+
+/// One tile of a composed sheet.
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+pub struct CellInfo {
+    /// Pixel rectangle of the tile image on the sheet: [x, y, width, height].
+    pub rect: [u32; 4],
+    pub luma: crate::stats::TileLuma,
 }
 
 /// Layout and styling options for compose_contact_sheet_with.
@@ -368,6 +379,7 @@ fn compose_frames(
         );
     }
 
+    let mut cells = Vec::with_capacity(frames.len());
     for (index, (text, frame)) in texts.iter().zip(frames).enumerate() {
         let row = index / cols;
         let col = index % cols;
@@ -379,6 +391,10 @@ fn compose_frames(
         let px = cell_x + (cell_w - frame.width()) / 2;
         let py = cell_y + (cell_h - frame.height()) / 2;
         image::imageops::replace(&mut canvas, frame, px as i64, py as i64);
+        cells.push(CellInfo {
+            rect: [px, py, frame.width(), frame.height()],
+            luma: crate::stats::tile_luma(frame),
+        });
 
         if draw_labels {
             // Above: the label is drawn and clipped inside its own band.
@@ -418,6 +434,7 @@ fn compose_frames(
         rows: rows as u32,
         tiles: frames.len(),
         bytes: png.len() as u64,
+        cells,
     })
 }
 

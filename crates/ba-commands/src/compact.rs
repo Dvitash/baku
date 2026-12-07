@@ -30,6 +30,7 @@ pub fn compact(cmd: &str, params: &Value, out: &mut Value) {
         "camera.configure" => camera_configure(obj),
         "light.configure" => light_configure(obj),
         "rig.define_controls" => define_controls(obj),
+        "render.contact_sheet" => contact_sheet(obj, params),
         _ => {}
     }
 }
@@ -245,6 +246,52 @@ fn light_configure(obj: &mut Map<String, Value>) {
     drop_default(obj, "color", &json!([1, 1, 1]));
     drop_default(obj, "use_shadow", &json!(true));
     transform_defaults(obj);
+}
+
+/// The sheet, its cells.json sidecar (labels, shots, cameras, per-cell luminance), what it shows
+/// and how long it took; render timings, layout settings, sheet statistics and the shot and
+/// cache reports only with detail.
+fn contact_sheet(obj: &mut Map<String, Value>, params: &Value) {
+    const KEEP: [&str; 11] = [
+        "path",
+        "cells",
+        "source",
+        "width",
+        "height",
+        "cols",
+        "rows",
+        "frames",
+        "elapsed_ms",
+        "gpu_wait_ms",
+        "warnings",
+    ];
+    let before = obj.len();
+    // What the shot tile cache saved: tiles rendered and reused.
+    let cache = obj
+        .get("cache")
+        .map(|c| json!({"tiles_rendered": c["tiles_rendered"], "tiles_reused": c["tiles_reused"]}));
+    obj.retain(|key, value| {
+        KEEP.contains(&key.as_str()) || key == "inline_thumbnail" && !value.is_null()
+    });
+    if let Some(cache) = cache {
+        obj.insert("cache".into(), cache);
+    }
+    drop_unset(obj, &["warnings"]);
+    if obj
+        .get("gpu_wait_ms")
+        .and_then(Value::as_f64)
+        .is_some_and(|ms| ms < 1.0)
+    {
+        obj.remove("gpu_wait_ms");
+    }
+    if obj.len() < before {
+        more(
+            obj,
+            "render timings, tile layout, sheet statistics, the shot report and the rest of the cache report (labels and per-cell luminance are in cells)",
+            "render.contact_sheet",
+            with_detail(params),
+        );
+    }
 }
 
 /// Each control without default UI metadata (step 1, subtype NONE, precision 3, soft limits

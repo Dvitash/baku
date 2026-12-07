@@ -24,6 +24,10 @@ pub struct ImageStats {
     pub is_blank: bool,
 }
 
+fn round4_f64(value: f64) -> f64 {
+    (value * 10_000.0).round() / 10_000.0
+}
+
 fn round4(value: f64) -> f32 {
     (value * 10_000.0).round() as f32 / 10_000.0
 }
@@ -35,6 +39,52 @@ pub fn compute_image_stats(path: &Path) -> Result<ImageStats, String> {
         .map_err(|e| format!("failed to open image {}: {e}", path.display()))?
         .to_rgb8();
     Ok(compute_image_stats_from_rgb8(&img))
+}
+
+/// Luma of one contact-sheet tile, on its 8-bit pixels (luma = 0.2126 R + 0.7152 G + 0.0722 B).
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+pub struct TileLuma {
+    /// Mean luma in 0..1 (4 decimals).
+    pub mean_luma: f64,
+    /// Share of pixels with luma >= 250/255, near white (4 decimals).
+    pub clipped: f64,
+    /// Share of pixels with luma <= 5/255, near black (4 decimals).
+    pub near_black: f64,
+    /// Essentially uniform black or without variance, as ImageStats::is_blank.
+    pub blank: bool,
+}
+
+/// Luma of a tile in one pass over its pixels.
+pub fn tile_luma(img: &RgbImage) -> TileLuma {
+    let n = img.width() as f64 * img.height() as f64;
+    if n == 0.0 {
+        return TileLuma {
+            mean_luma: 0.0,
+            clipped: 0.0,
+            near_black: 0.0,
+            blank: true,
+        };
+    }
+    let (mut sum, mut sum_sq, mut max) = (0.0f64, 0.0f64, 0.0f64);
+    let (mut clipped, mut black) = (0u64, 0u64);
+    for px in img.pixels() {
+        let l = 0.2126 * px[0] as f64 + 0.7152 * px[1] as f64 + 0.0722 * px[2] as f64;
+        sum += l;
+        sum_sq += l * l;
+        max = max.max(l);
+        clipped += (l >= 250.0) as u64;
+        black += (l <= 5.0) as u64;
+    }
+    let mean = sum / n / 255.0;
+    let std = ((sum_sq / n) / (255.0 * 255.0) - mean * mean)
+        .max(0.0)
+        .sqrt();
+    TileLuma {
+        mean_luma: round4_f64(mean),
+        clipped: round4_f64(clipped as f64 / n),
+        near_black: round4_f64(black as f64 / n),
+        blank: max / 255.0 < 0.002 || std < 1e-5,
+    }
 }
 
 /// Compute luminance statistics from an already decoded RGB image. Useful for

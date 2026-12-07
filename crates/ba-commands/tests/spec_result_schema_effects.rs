@@ -422,7 +422,7 @@ fn side_effecting_results_match_their_result_schema() {
           bpy.data.collections.new('Orphan')\n\
           bpy.data.objects['RBCube'].constraints.new('COPY_LOCATION')\n\
           result = True");
-    let scene = h.checked("scene.inspect", json!({}));
+    let scene = h.checked("scene.inspect", json!({"detail": true}));
     let parent = |name: &str| -> Value {
         scene["collections"]
             .as_array()

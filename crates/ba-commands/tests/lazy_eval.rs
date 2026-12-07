@@ -44,7 +44,12 @@ impl Harness {
         self.call("session.reset", &json!({}));
         let mut out = Vec::new();
         for (cmd, params) in steps {
-            out.push(json!({"cmd": cmd, "result": self.call(cmd, params)}));
+            // Calls inside script.run get full results; so do these.
+            let mut params = params.clone();
+            if self.specs.get(cmd).is_some_and(ba_spec::accepts_detail) {
+                params["detail"] = json!(true);
+            }
+            out.push(json!({"cmd": cmd, "result": self.call(cmd, &params)}));
             if eager {
                 self.get("scene.frame_current");
             }

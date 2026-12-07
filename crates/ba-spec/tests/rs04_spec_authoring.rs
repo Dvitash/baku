@@ -385,13 +385,7 @@ fn material_contracts_are_stable() {
         "unknown material.create parameters get the generic validation error"
     );
     assert!(p.contains_key("objects"));
-    assert!(
-        create.result_schema["required"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .any(|v| v == "objects")
-    );
+    assert!(create.result_schema["properties"]["objects"].is_object());
 
     let assign = spec("material.assign");
     assert_eq!(

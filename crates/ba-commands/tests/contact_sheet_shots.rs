@@ -86,7 +86,11 @@ fn markers_define_shots_and_shot_sheets_reuse_only_unchanged_tiles() {
         cycles_device: "CPU".into(),
         ..BaConfig::default()
     };
-    let mut call = |cmd: &str, params: Value| -> Result<Value, CommandError> {
+    // These tests check the sheet's full report.
+    let mut call = |cmd: &str, mut params: Value| -> Result<Value, CommandError> {
+        if cmd == "render.contact_sheet" && params.get("detail").is_none() {
+            params["detail"] = json!(true);
+        }
         let out = handlers.dispatch(cmd, &params, &eng, &mut state, &mut cfg, &specs)?;
         let errors = ba_spec::validate_params(&out, &specs.get(cmd).unwrap().result_schema);
         assert!(

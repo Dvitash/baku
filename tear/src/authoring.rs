@@ -688,7 +688,7 @@ fn verify_graphs(app: &mut App, s: &Scene, prop: Option<&str>) -> Result<(), Fai
 /// Compares the model with both oracles; prop names the failure for each (M-AUTH-1 for inspect
 /// and M-AUTH-2 for the probe, or M-AUTH-3 for both after an invalid op).
 fn verify(app: &mut App, s: &Scene, prop: Option<&str>) -> Result<(), Failure> {
-    let ins = app.c.ok("scene.inspect", json!({}))?;
+    let ins = app.c.ok("scene.inspect", json!({"detail": true}))?;
     let mut details = BTreeMap::new();
     for row in ins["objects"].as_array().into_iter().flatten() {
         let n = row["name"].as_str().unwrap_or_default().to_string();

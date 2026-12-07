@@ -1029,7 +1029,7 @@ fn allowed(job: &Job) -> Vec<&'static str> {
 /// The scene as scene.inspect + scene.object_inspect and as the bpy probe report it.
 fn read_scene(c: &mut Client) -> Result<(Value, Value), Failure> {
     let inspect = c
-        .call("scene.inspect", json!({}))?
+        .call("scene.inspect", json!({"detail": true}))?
         .expect_ok("scene-read")?;
     let mut details = BTreeMap::new();
     for row in inspect["objects"].as_array().into_iter().flatten() {
@@ -1742,7 +1742,7 @@ impl AppTest for Jobs {
             .collect::<Result<Vec<_>, _>>()?;
         obs.ok("session.reset", json!({}))?;
         obs.ok("object.create", json!({"type": "empty", "name": HOLDER}))?;
-        let inspect = obs.ok("scene.inspect", json!({}))?;
+        let inspect = obs.ok("scene.inspect", json!({"detail": true}))?;
         let m = &mut ctx.state;
         m.scene
             .objects

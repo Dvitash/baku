@@ -20,12 +20,14 @@ mod thumbnail;
 
 pub use compare::{PixelDiff, PixelTolerance, diff_rgba8};
 pub use contact_sheet::{
-    ContactSheetInfo, ContactSheetOptions, ContactSheetTile, DEFAULT_BACKGROUND,
+    CellInfo, ContactSheetInfo, ContactSheetOptions, ContactSheetTile, DEFAULT_BACKGROUND,
     DEFAULT_LABEL_COLOR, DEFAULT_LABEL_PLATE, DEFAULT_MAX_PIXELS, LabelPosition, RgbTile,
     auto_cols, auto_label_scale, compose_contact_sheet, compose_contact_sheet_rgb8,
     compose_contact_sheet_with, frame_label, label_band_height, title_strip_height,
 };
-pub use stats::{ImageStats, compute_image_stats, compute_image_stats_from_rgb8};
+pub use stats::{
+    ImageStats, TileLuma, compute_image_stats, compute_image_stats_from_rgb8, tile_luma,
+};
 pub use thumbnail::{
     THUMBNAIL_FILTER, decode_rgba8, encode_base64, encode_png_rgb8, fit_image_rgb8,
     image_dimensions, make_thumbnail_base64, make_thumbnail_png, make_thumbnail_rgb8,

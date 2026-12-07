@@ -50,7 +50,11 @@ fn sheets_from_images_on_disk() {
         gpu: ba_protocol::GpuMode::Off,
         ..BaConfig::default()
     };
-    let mut call = |cmd: &str, params: Value| -> Result<Value, CommandError> {
+    // These tests check the sheet's full report.
+    let mut call = |cmd: &str, mut params: Value| -> Result<Value, CommandError> {
+        if cmd == "render.contact_sheet" && params.get("detail").is_none() {
+            params["detail"] = json!(true);
+        }
         let out = handlers.dispatch(cmd, &params, &eng, &mut state, &mut cfg, &specs)?;
         let errors = ba_spec::validate_params(&out, &specs.get(cmd).unwrap().result_schema);
         assert!(
@@ -105,6 +109,66 @@ fn sheets_from_images_on_disk() {
             "tile {i}"
         );
     }
+    // cells.json next to the sheet: one cell per tile, in grid order, each rectangle on its
+    // tile (its centre has the tile's colour), with the frame and label of that tile.
+    let cells_path = out["cells"].as_str().expect("cells path");
+    let cells: Value = serde_json::from_slice(&std::fs::read(cells_path).unwrap()).unwrap();
+    let cells = cells["cells"].as_array().unwrap();
+    assert_eq!(cells.len(), 12);
+    let img = image::open(&sheet).unwrap().to_rgb8();
+    for (i, cell) in cells.iter().enumerate() {
+        assert_eq!(cell["index"], i, "{cell}");
+        assert_eq!(
+            (cell["row"].as_u64(), cell["col"].as_u64()),
+            (Some(i as u64 / 4), Some(i as u64 % 4))
+        );
+        assert_eq!(cell["frame"], i + 1, "{cell}");
+        assert_eq!(cell["label"], out["labels"][i], "{cell}");
+        let r: Vec<u32> = serde_json::from_value(cell["rect"].clone()).unwrap();
+        assert_eq!((r[2], r[3]), (32, 18), "{cell}");
+        let px = img.get_pixel(r[0] + r[2] / 2, r[1] + r[3] / 2).0;
+        assert_eq!(
+            (0..3).max_by_key(|c| px[*c]).unwrap(),
+            channel(i as i32 + 1),
+            "{cell}"
+        );
+        // The tiles are single colours: lit, but without variance, so blank.
+        assert!(cell["mean_luma"].as_f64().unwrap() > 0.0, "{cell}");
+        assert_eq!(cell["blank"], true, "{cell}");
+    }
+
+    // Per-cell luma: a white frame is all clipped (luma >= 250/255), a black one all near
+    // black (<= 5/255), a mid-grey one neither.
+    let luma_dir = dir.join("luma");
+    std::fs::create_dir_all(&luma_dir).unwrap();
+    for (frame, v) in [(1, 255u8), (2, 0), (3, 128)] {
+        RgbImage::from_pixel(32, 18, Rgb([v, v, v]))
+            .save(luma_dir.join(format!("l_{frame:04}.png")))
+            .unwrap();
+    }
+    let out = ok!(
+        "render.contact_sheet",
+        json!({"images": luma_dir, "path": dir.join("luma.png"), "label_position": "none"})
+    );
+    let cells: Value =
+        serde_json::from_slice(&std::fs::read(out["cells"].as_str().unwrap()).unwrap()).unwrap();
+    let share = |i: usize, key: &str| cells["cells"][i][key].as_f64().unwrap();
+    assert!(
+        share(0, "clipped") > 0.99 && share(0, "near_black") < 0.01,
+        "{cells}"
+    );
+    assert!(
+        share(1, "near_black") > 0.99 && share(1, "clipped") < 0.01,
+        "{cells}"
+    );
+    assert!(
+        share(2, "clipped") < 0.01 && share(2, "near_black") < 0.01,
+        "{cells}"
+    );
+    assert!(
+        (share(2, "mean_luma") - 128.0 / 255.0).abs() < 0.01,
+        "{cells}"
+    );
 
     // A pattern with count: evenly sampled within frame_start..frame_end.
     let out = ok!(

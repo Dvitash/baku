@@ -136,7 +136,7 @@ fn compositor_apply_binds_its_tree() {
         let plain = mean_luma(&out);
 
         let applied = s.ok("compositor.apply", invert_graph("Inv"));
-        assert_eq!(applied["target"], "Inv");
+        assert_eq!(applied["node_tree"], "Inv", "{applied}");
         assert_eq!(s.get("scene.compositing_node_group"), json!("Inv"));
         assert!(s.issues("compositor_unbound").is_empty());
         s.ok("render.frame", json!({"path": out}));

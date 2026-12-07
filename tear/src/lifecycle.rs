@@ -305,7 +305,7 @@ fn shm_dirs(session: &str) -> Vec<PathBuf> {
 /// The scene as the probe and as scene.inspect + scene.object_inspect see it.
 fn observe(c: &mut Client) -> Result<(Value, Value), Failure> {
     let p = model::probe_view(&probe(c)?);
-    let insp = c.ok("scene.inspect", json!({}))?;
+    let insp = c.ok("scene.inspect", json!({"detail": true}))?;
     let mut details = BTreeMap::new();
     for row in insp["objects"].as_array().into_iter().flatten() {
         let name = row["name"].as_str().unwrap_or_default().to_string();

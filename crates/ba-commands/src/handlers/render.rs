@@ -2603,7 +2603,7 @@ pub fn handle_contact_sheet(
         .is_some_and(|b| b.starts_with(&[0x89, b'P', b'N', b'G']));
 
     let compose_start = Instant::now();
-    let (sheet_w_out, sheet_h_out, png_len) = if let Some(images) = &shot_images {
+    let (sheet_w_out, sheet_h_out, png_len, sheet_cells) = if let Some(images) = &shot_images {
         let info = compose_tiles(
             images,
             &labels,
@@ -2616,7 +2616,7 @@ pub fn handle_contact_sheet(
             title,
             &out,
         )?;
-        (info.width, info.height, info.bytes)
+        (info.width, info.height, info.bytes, info.cells)
     } else if first_is_png {
         let imaging_tiles: Vec<ba_imaging::ContactSheetTile> = tile_paths
             .iter()
@@ -2644,7 +2644,7 @@ pub fn handle_contact_sheet(
                 )
             },
         )?;
-        (info.width, info.height, info.bytes)
+        (info.width, info.height, info.bytes, info.cells)
     } else {
         let mut tiles = Vec::with_capacity(tile_paths.len());
         for (frame, path) in &tile_paths {
@@ -2681,11 +2681,32 @@ pub fn handle_contact_sheet(
             title,
             &out,
         )?;
-        (info.width, info.height, info.bytes)
+        (info.width, info.height, info.bytes, info.cells)
     };
     let compose_ms = ms_since(compose_start);
     let stats = image_stats_json(&out)?;
     let thumbnail = sheet_thumbnail(ctx, &out, inline_thumbnail)?;
+    let cells: Vec<Cell> = frames
+        .iter()
+        .zip(&labels)
+        .enumerate()
+        .map(|(index, (frame, label))| {
+            let shot = shot_plan
+                .as_ref()
+                .and_then(|plan| plan.tiles.get(index).map(|t| &plan.shots[t.shot]));
+            Cell {
+                frame: *frame,
+                label: label
+                    .clone()
+                    .unwrap_or_else(|| ba_imaging::frame_label(*frame as i64)),
+                shot: shot.map(|s| s.name.clone()),
+                camera: shot
+                    .map(|s| s.camera.clone())
+                    .or_else(|| cameras.get(index).cloned()),
+            }
+        })
+        .collect();
+    let cells_path = write_cells(Some(eng), &out, &cells, &sheet_cells, cols)?;
 
     let requested = frames.len() as f64;
     // Per-frame times come from the frame-write callbacks; fall back to the call average if
@@ -2718,6 +2739,7 @@ pub fn handle_contact_sheet(
 
     let mut result = json!({
         "path": out.to_string_lossy(),
+        "cells": cells_path.to_string_lossy(),
         "source": source,
         "width": sheet_w_out,
         "height": sheet_h_out,
@@ -2758,6 +2780,72 @@ pub fn handle_contact_sheet(
         result["cache"] = cache_report(sr, &ctx.state.shot_tiles);
     }
     Ok(result)
+}
+
+/// What a sheet's cell shows, for its cells.json sidecar.
+struct Cell {
+    frame: i32,
+    label: String,
+    shot: Option<String>,
+    camera: Option<String>,
+}
+
+/// Write `<sheet>.cells.json` next to the sheet: per cell its index, row and column, pixel
+/// rectangle on the sheet, frame, time in seconds from the scene start, label, shot and camera
+/// when it has them, and the luma composing measured on its tile: mean, the share of clipped
+/// (luma >= 250/255) and near-black (<= 5/255) pixels, and whether it is blank.
+fn write_cells(
+    eng: Option<&BlenderEngine>,
+    sheet: &Path,
+    cells: &[Cell],
+    composed: &[ba_imaging::CellInfo],
+    cols: u32,
+) -> Result<PathBuf, CommandError> {
+    let fps = eng.and_then(|eng| {
+        let fps = rna_f64(eng, "scene.render.fps")?;
+        let base = rna_f64(eng, "scene.render.fps_base").unwrap_or(1.0);
+        (fps > 0.0 && base > 0.0).then_some(fps / base)
+    });
+    let start = eng.and_then(|eng| rna_i32(eng, "scene.frame_start"));
+    let rows: Vec<Value> = cells
+        .iter()
+        .zip(composed)
+        .enumerate()
+        .map(|(index, (cell, composed))| {
+            let luma = composed.luma;
+            let mut row = json!({
+                "index": index,
+                "row": index as u32 / cols.max(1),
+                "col": index as u32 % cols.max(1),
+                "rect": composed.rect,
+                "frame": cell.frame,
+                "label": cell.label,
+                "mean_luma": luma.mean_luma,
+                "clipped": luma.clipped,
+                "near_black": luma.near_black,
+                "blank": luma.blank,
+            });
+            if let (Some(fps), Some(start)) = (fps, start) {
+                row["time"] = json!(round2((cell.frame - start) as f64 / fps));
+            }
+            if let Some(shot) = &cell.shot {
+                row["shot"] = json!(shot);
+            }
+            if let Some(camera) = &cell.camera {
+                row["camera"] = json!(camera);
+            }
+            row
+        })
+        .collect();
+    let path = sheet.with_extension("cells.json");
+    let body = json!({"sheet": sheet.to_string_lossy(), "cells": rows});
+    std::fs::write(&path, serde_json::to_vec_pretty(&body).unwrap_or_default()).map_err(|e| {
+        io_err(
+            format!("Could not write {}: {e}", path.display()),
+            "Check free space next to the sheet.",
+        )
+    })?;
+    Ok(path)
 }
 
 /// Sheet width a contact sheet's unset tile sizes fill.
@@ -3361,8 +3449,22 @@ fn contact_sheet_from_images(
     let compose_ms = ms_since(compose_start);
     let stats = image_stats_json(&out)?;
     let thumbnail = sheet_thumbnail(ctx, &out, inline_thumbnail)?;
+    let cells: Vec<Cell> = labels
+        .iter()
+        .zip(&frames)
+        .map(|(label, frame)| Cell {
+            frame: *frame,
+            label: label
+                .clone()
+                .unwrap_or_else(|| ba_imaging::frame_label(*frame as i64)),
+            shot: None,
+            camera: None,
+        })
+        .collect();
+    let cells_path = write_cells(None, &out, &cells, &info.cells, cols)?;
     let mut result = json!({
         "path": out.to_string_lossy(),
+        "cells": cells_path.to_string_lossy(),
         "width": info.width,
         "height": info.height,
         "cols": cols,
