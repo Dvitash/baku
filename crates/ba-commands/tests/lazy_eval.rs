@@ -84,6 +84,15 @@ fn drive(object: &str, index: i64, expression: &str) -> Step {
     )
 }
 
+/// Keys on the custom property "lift".
+fn prop_keys(object: &str, values: [f64; 2]) -> Step {
+    (
+        "anim.keyframe",
+        json!({"object": object, "data_path": "[\"lift\"]",
+               "keys": [[1, values[0], "LINEAR"], [11, values[1], "LINEAR"]]}),
+    )
+}
+
 fn keys(object: &str, index: i64, values: [f64; 2]) -> Step {
     (
         "anim.keyframe",
@@ -189,6 +198,78 @@ fn sequences() -> Vec<Sequence> {
             vec!["Ctl", "A", "B"],
         ),
         (
+            "object.set, delete, duplicate and mesh edits; drivers on keyed controls",
+            vec![
+                ("object.create", json!({"type": "empty", "name": "Ctl"})),
+                (
+                    "object.set",
+                    json!({"name": "Ctl", "custom_props": {"lift": 0.5}}),
+                ),
+                prop_keys("Ctl", [0.5, 2.5]),
+                (
+                    "object.create",
+                    json!({"type": "empty", "name": "P", "location": [0.0, 0.0, 2.0]}),
+                ),
+                keys("P", 0, [1.0, 5.0]),
+                (
+                    "object.create",
+                    json!({"type": "cube", "name": "C", "location": [1.0, 0.0, 0.0]}),
+                ),
+                (
+                    "object.set",
+                    json!({"name": "C", "parent": "P", "keep_transform": false}),
+                ),
+                (
+                    "object.set",
+                    json!({"name": "C", "custom_props": {"w": 1.5}}),
+                ),
+                drive("C", 2, "lift * 2"),
+                prop_keys("Ctl", [1.5, 3.5]),
+                // Divides by zero only with the re-keyed value (1.0 at frame 1).
+                prop_keys("Ctl", [1.0, 3.0]),
+                drive("C", 0, "1 / (lift - 1)"),
+                ("object.create", json!({"type": "cube", "name": "D"})),
+                drive("D", 1, "lift + 1"),
+                (
+                    "object.set",
+                    json!({"name": "D", "hide_render": true, "new_name": "D2"}),
+                ),
+                ("object.set", json!({"name": "D2", "parent": "P"})),
+                (
+                    "object.duplicate",
+                    json!({"name": "D2", "new_name": "Dup", "offset": [0.0, 3.0, 0.0]}),
+                ),
+                ("object.duplicate", json!({"name": "C", "new_name": "CDup"})),
+                (
+                    "object.create",
+                    json!({"type": "cube", "name": "E", "parent": "D2", "location": [2.0, 2.0, 0.0]}),
+                ),
+                ("object.delete", json!({"name": "D2"})),
+                (
+                    "mesh.from_data",
+                    json!({"name": "M", "vertices": [[0, 0, 0], [1, 0, 0], [0, 1, 0]], "faces": [[0, 1, 2]], "location": [0.0, 0.0, 4.0]}),
+                ),
+                (
+                    "mesh.bmesh_ops",
+                    json!({"object": "C", "ops": [{"op": "subdivide", "cuts": 1}]}),
+                ),
+                (
+                    "modifier.add",
+                    json!({"object": "C", "type": "BEVEL", "name": "Bev"}),
+                ),
+                (
+                    "modifier.set",
+                    json!({"object": "C", "name": "Bev", "props": {"width": 0.1}}),
+                ),
+                (
+                    "constraint.add",
+                    json!({"object": "E", "type": "COPY_LOCATION", "target": "P"}),
+                ),
+                ("modifier.remove", json!({"object": "C", "name": "Bev"})),
+            ],
+            vec!["Ctl", "P", "C", "Dup", "CDup", "E", "M"],
+        ),
+        (
             "writes to animated and driven objects",
             vec![
                 ("object.create", json!({"type": "empty", "name": "Ctl"})),
@@ -291,7 +372,8 @@ fn lazy_matches_eager(h: &mut Harness) {
             .iter()
             .filter(|row| !row["result"]["error"].is_null())
             .collect();
-        let expected = usize::from(label == "drivers and keyframes");
+        let expected =
+            usize::from(label.starts_with("drivers") || label.ends_with("keyed controls"));
         assert_eq!(failed.len(), expected, "{label}: {failed:#?}");
     }
 }

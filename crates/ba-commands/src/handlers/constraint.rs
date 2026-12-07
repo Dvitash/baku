@@ -7,7 +7,7 @@
 //! `handlers::modifier::shim` behind `// SHIM_TODO` signatures, currently marked
 //! `// TEMP_PY_ADAPTER` for the lead to swap.
 
-use crate::handlers::modifier::shim::{self, missing_param, number_f64, round5};
+use crate::handlers::modifier::shim::{self, Objects, missing_param, number_f64, round5};
 use crate::handlers::modifier::{apply_props, props_of};
 use crate::{CommandContext, HandlerRegistry};
 use ba_protocol::{CommandError, ErrorCode};
@@ -50,7 +50,7 @@ fn require_property(
     .with_details(json!({"property": key})))
 }
 
-fn target_value(view: &shim::SceneView, value: &Value) -> Result<Option<String>, CommandError> {
+fn target_value(view: &dyn shim::Objects, value: &Value) -> Result<Option<String>, CommandError> {
     let name = match value {
         Value::Null => None,
         Value::String(name) => Some(name.as_str()),
@@ -70,7 +70,7 @@ fn target_value(view: &shim::SceneView, value: &Value) -> Result<Option<String>,
     match name {
         None | Some("") => Ok(None),
         Some(name) => {
-            view.require(name)?;
+            view.require_type(name)?;
             Ok(Some(name.to_string()))
         }
     }
@@ -79,7 +79,7 @@ fn target_value(view: &shim::SceneView, value: &Value) -> Result<Option<String>,
 /// Apply `target / subtarget / influence / mute / props` to an existing constraint.
 fn apply_common(
     eng: &BlenderEngine,
-    view: &shim::SceneView,
+    view: &dyn shim::Objects,
     owner: &shim::Ref,
     params: &Value,
 ) -> Result<(), CommandError> {
@@ -204,12 +204,12 @@ fn constraint_result(
 /// `constraint.add`: create a constraint and optionally point it at a target.
 pub fn handle_add(ctx: &mut CommandContext<'_>, params: &Value) -> Result<Value, CommandError> {
     let eng = ctx.engine;
-    let view = shim::scene_view(eng)?;
+    let view = shim::LiveObjects(eng);
     let object = params
         .get("object")
         .and_then(Value::as_str)
         .ok_or_else(|| missing_param("object", "Object that receives the constraint."))?;
-    view.require(object)?;
+    view.require_type(object)?;
     let ctype = params.get("type").and_then(Value::as_str).ok_or_else(|| {
         missing_param(
             "type",
@@ -280,12 +280,12 @@ pub fn handle_add(ctx: &mut CommandContext<'_>, params: &Value) -> Result<Value,
 /// `constraint.set`: update target, subtarget, influence, mute or RNA properties.
 pub fn handle_set(ctx: &mut CommandContext<'_>, params: &Value) -> Result<Value, CommandError> {
     let eng = ctx.engine;
-    let view = shim::scene_view(eng)?;
+    let view = shim::LiveObjects(eng);
     let object = params
         .get("object")
         .and_then(Value::as_str)
         .ok_or_else(|| missing_param("object", "Object that owns the constraint."))?;
-    view.require(object)?;
+    view.require_type(object)?;
     let name = params
         .get("name")
         .and_then(Value::as_str)
@@ -305,12 +305,12 @@ pub fn handle_set(ctx: &mut CommandContext<'_>, params: &Value) -> Result<Value,
 /// `constraint.remove`: delete one constraint from the object's stack.
 pub fn handle_remove(ctx: &mut CommandContext<'_>, params: &Value) -> Result<Value, CommandError> {
     let eng = ctx.engine;
-    let view = shim::scene_view(eng)?;
+    let view = shim::LiveObjects(eng);
     let object = params
         .get("object")
         .and_then(Value::as_str)
         .ok_or_else(|| missing_param("object", "Object that owns the constraint."))?;
-    view.require(object)?;
+    view.require_type(object)?;
     let name = params
         .get("name")
         .and_then(Value::as_str)

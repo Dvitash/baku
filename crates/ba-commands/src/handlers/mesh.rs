@@ -461,7 +461,7 @@ pub fn handle_from_data(
             )
             .map_err(shim_err)?;
     }
-    engine.depsgraph_update().map_err(shim_err)?;
+    crate::eval::mark(ctx.state, crate::eval::Pending::Tagged);
     Ok(json!({
         "object": object_name,
         "vertices": verts_out,
@@ -579,7 +579,7 @@ pub fn handle_bmesh_ops(
         let rounded = round_bbox(&bbox);
         obj.insert("bbox".into(), rounded);
     }
-    ctx.engine.depsgraph_update().map_err(shim_err)?;
+    crate::eval::mark(ctx.state, crate::eval::Pending::Tagged);
     Ok(out)
 }
 

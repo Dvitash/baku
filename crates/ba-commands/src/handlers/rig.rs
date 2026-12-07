@@ -112,8 +112,9 @@ fn exec_control_inspect(engine: &BlenderEngine, payload: &Value) -> Result<Value
                 .collect()
         })
         .unwrap_or_default();
-    let available = scene_objects_list(engine)?;
-    if !available.iter().any(|n| n == object) {
+    // The scene's object names only go into the NOT_FOUND details.
+    if super::scene::object_type(engine, object).is_none() {
+        let available = scene_objects_list(engine)?;
         return Ok(json!({
             "exists": false,
             "available": available.into_iter().take(50).collect::<Vec<_>>(),
@@ -140,7 +141,7 @@ fn exec_control_inspect(engine: &BlenderEngine, payload: &Value) -> Result<Value
     }
     Ok(json!({
         "exists": true,
-        "available": available.into_iter().take(50).collect::<Vec<_>>(),
+        "available": [],
         "controls": Value::Object(controls),
     }))
 }
@@ -273,29 +274,67 @@ fn exec_driver_check(engine: &BlenderEngine, payload: &Value) -> Result<Value, C
 }
 
 /// Whether the driver's value, and so its validity after evaluation, can depend on state a
-/// pending evaluation would change: anything but custom properties of objects without
-/// animation data.
-fn variables_read_evaluated(engine: &BlenderEngine, variables: &[Value]) -> bool {
+/// pending evaluation would change: anything but custom properties that evaluation would not
+/// write (see `custom_prop_stale`).
+fn variables_read_evaluated(
+    engine: &BlenderEngine,
+    pending: Option<crate::eval::Pending>,
+    variables: &[Value],
+) -> bool {
     variables.iter().any(|v| {
-        let custom_prop = v
+        let custom_prop = (v
             .get("type")
             .and_then(Value::as_str)
             .unwrap_or("SINGLE_PROP")
-            == "SINGLE_PROP"
-            && v.get("data_path")
-                .and_then(Value::as_str)
-                .is_some_and(|p| p.starts_with("[\"") && p.ends_with("\"]") && !p.contains("]["));
-        let animated = ["target", "target2"].iter().any(|key| {
-            v.get(*key).and_then(Value::as_str).is_some_and(|t| {
-                super::scene::rna_opt(
-                    engine,
-                    &format!("{}.animation_data", super::scene::rna_key(t)),
-                )
-                .is_some_and(|a| !a.is_null())
-            })
-        });
-        !custom_prop || animated
+            == "SINGLE_PROP")
+            .then(|| v.get("data_path").and_then(Value::as_str))
+            .flatten()
+            .filter(|p| p.starts_with("[\"") && p.ends_with("\"]") && !p.contains("]["));
+        match (custom_prop, v.get("target").and_then(Value::as_str)) {
+            (Some(path), Some(target)) => custom_prop_stale(engine, pending, target, path),
+            _ => true,
+        }
     })
+}
+
+/// Whether the pending evaluation can change `object`'s custom property at `path`
+/// (`["name"]`): a driver of the object on that path or an NLA track can; an F-curve of its
+/// action only when keys were inserted since the last evaluation (Pending::NewFrame), since
+/// the last evaluation already wrote its value at the current frame.
+fn custom_prop_stale(
+    engine: &BlenderEngine,
+    pending: Option<crate::eval::Pending>,
+    object: &str,
+    path: &str,
+) -> bool {
+    let key = super::scene::rna_key(object);
+    if super::scene::rna_opt(engine, &format!("{key}.animation_data")).is_none_or(|a| a.is_null()) {
+        return false;
+    }
+    if super::scene::rna_opt(engine, &format!("{key}.animation_data.nla_tracks[0].name")).is_some()
+    {
+        return true;
+    }
+    let detail = engine
+        .inspect_op_json(
+            "object_detail",
+            &json!({"name": object, "evaluate": false}).to_string(),
+        )
+        .ok()
+        .and_then(|raw| serde_json::from_str::<Value>(&raw).ok());
+    let Some(detail) = detail else {
+        return true;
+    };
+    let on_path = |list: &str, source: Option<&str>| {
+        detail[list].as_array().is_none_or(|items| {
+            items.iter().any(|item| {
+                item["data_path"].as_str() == Some(path)
+                    && source.is_none_or(|s| item["source"].as_str() == Some(s))
+            })
+        })
+    };
+    on_path("drivers", Some("object"))
+        || (pending == Some(crate::eval::Pending::NewFrame) && on_path("fcurves", None))
 }
 
 fn exec_driver_set(engine: &BlenderEngine, payload: &Value) -> Result<Value, CommandError> {
@@ -942,7 +981,8 @@ pub fn handle_drive(ctx: &mut CommandContext<'_>, params: &Value) -> Result<Valu
         return Err(invalid_expression(&label, expression, &compile_error));
     }
 
-    if ctx.state.eval_pending.is_some() && variables_read_evaluated(ctx.engine, &variables) {
+    let pending = ctx.state.eval_pending;
+    if pending.is_some() && variables_read_evaluated(ctx.engine, pending, &variables) {
         crate::eval::flush(ctx.engine, ctx.state)?;
     }
     // evaluate: false leaves the depsgraph to the next command that needs it; the shim then

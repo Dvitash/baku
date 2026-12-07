@@ -1748,7 +1748,23 @@ pub fn handle_set(ctx: &mut CommandContext<'_>, params: &Value) -> Result<Value,
     let name = require_str(params, "name")?;
     require_object(ctx.engine, name)?;
     let engine = ctx.engine;
-    engine.depsgraph_update().map_err(shim_err)?;
+    // keep_transform reads the world matrices of the object and its new parent, so their
+    // chains count too.
+    let keep = params.get("parent").is_some()
+        && params
+            .get("keep_transform")
+            .and_then(Value::as_bool)
+            .unwrap_or(true);
+    let mut chain = vec![name.to_string()];
+    if keep {
+        chain = super::scene::object_and_ancestors(engine, name);
+        if let Some(parent) = params.get("parent").and_then(Value::as_str) {
+            chain.extend(super::scene::object_and_ancestors(engine, parent));
+        }
+    }
+    // Evaluation writes an animated object's own properties, so its summary is read after
+    // evaluating at once, as before; otherwise the evaluation is left pending.
+    let animated = crate::eval::flush_if_animated(engine, ctx.state, &chain)?;
     let mut current = name.to_string();
 
     if let Some(new_name) = params.get("new_name").and_then(Value::as_str)
@@ -1880,8 +1896,12 @@ pub fn handle_set(ctx: &mut CommandContext<'_>, params: &Value) -> Result<Value,
             .with_hint("Pass parent with the armature's name and parent_bone with the bone."));
     }
 
-    engine.depsgraph_update().map_err(shim_err)?;
-    let row = object_summary(engine, &current)?;
+    let row = if animated {
+        engine.depsgraph_update().map_err(shim_err)?;
+        object_summary(engine, &current)?
+    } else {
+        super::scene::object_summary_unevaluated(engine, ctx.state, &current)?
+    };
     let mut out = shape_object_summary(row, None);
     let bone = (rna_opt(engine, &format!("{}.parent_type", rna_key(&current)))
         .as_ref()
@@ -1999,14 +2019,14 @@ pub fn handle_delete(ctx: &mut CommandContext<'_>, params: &Value) -> Result<Val
         .get("purge_orphans")
         .and_then(Value::as_bool)
         .unwrap_or(false);
-    remove_keeping_children(engine, &unique, || {
+    remove_keeping_children(engine, ctx.state, &unique, || {
         for name in &unique {
             engine.object_delete(name, purge).map_err(shim_err)?;
         }
         Ok(())
     })?;
     let purged = if purge { purge_orphans(engine)? } else { 0 };
-    engine.depsgraph_update().map_err(shim_err)?;
+    crate::eval::mark(ctx.state, crate::eval::Pending::Tagged);
     Ok(json!({
         "deleted": unique,
         "count": unique.len(),
@@ -2019,10 +2039,10 @@ pub fn handle_delete(ctx: &mut CommandContext<'_>, params: &Value) -> Result<Val
 /// and restore it as the child's own local transform afterwards.
 fn remove_keeping_children<T>(
     engine: &BlenderEngine,
+    state: &mut crate::SessionState,
     removed: &[String],
     remove: impl FnOnce() -> Result<T, CommandError>,
 ) -> Result<T, CommandError> {
-    engine.depsgraph_update().map_err(shim_err)?;
     let rows: Value = serde_json::from_str(&engine.scene_inspect_json().map_err(shim_err)?)
         .unwrap_or(Value::Null);
     let mut orphaned: Vec<(String, [[f64; 4]; 4])> = Vec::new();
@@ -2039,6 +2059,8 @@ fn remove_keeping_children<T>(
             continue;
         };
         if removed.iter().any(|n| n == parent) && !removed.iter().any(|n| n == object) {
+            let chain = super::scene::object_and_ancestors(engine, object);
+            crate::eval::flush_if_animated(engine, state, &chain)?;
             let world = current_world_matrix(engine, object)?;
             orphaned.push((object.to_string(), world));
         }
@@ -2087,13 +2109,25 @@ pub fn handle_duplicate(
     let location = opt_vec3(params, "location")?;
     let offset = opt_vec3(params, "offset")?;
     let engine = ctx.engine;
-    let mut out = duplicate_object(engine, name, new_name, linked, location, offset)?;
+    // A copy of an animated object is animated too: its summary is read after evaluating.
+    let chain = super::scene::object_and_ancestors(engine, name);
+    let animated = crate::eval::flush_if_animated(engine, ctx.state, &chain)?;
+    let state = &mut *ctx.state;
+    let mut out = duplicate_object(engine, name, new_name, linked, location, offset, |dup| {
+        if animated {
+            super::scene::object_summary(engine, dup)
+        } else {
+            super::scene::object_summary_unevaluated(engine, state, dup)
+        }
+    })?;
     if let Some(obj) = out.as_object_mut()
         && let Some(loc) = obj.get("location").and_then(as_vec3)
     {
         obj.insert("location".into(), round_vec3(loc));
     }
-    engine.depsgraph_update().map_err(shim_err)?;
+    if animated {
+        engine.depsgraph_update().map_err(shim_err)?;
+    }
     Ok(out)
 }
 
@@ -2106,6 +2140,7 @@ fn duplicate_object(
     linked: bool,
     location: Option<[f64; 3]>,
     offset: Option<[f64; 3]>,
+    summarize: impl FnOnce(&str) -> Result<Value, CommandError>,
 ) -> Result<Value, CommandError> {
     let raw = engine
         .object_op_json(
@@ -2147,7 +2182,7 @@ fn duplicate_object(
             )
             .map_err(shim_err)?;
     }
-    let summary = super::scene::object_summary(engine, &dup_name)?;
+    let summary = summarize(&dup_name)?;
     Ok(json!({
         "name": dup_name,
         "source": name,
@@ -2222,7 +2257,7 @@ pub fn handle_join(ctx: &mut CommandContext<'_>, params: &Value) -> Result<Value
     let out = super::scene::with_viewport_enabled(engine, &participants, || {
         if remove_sources {
             // Like object.delete: the removed sources' children stay in place.
-            remove_keeping_children(engine, &sources, || {
+            remove_keeping_children(engine, ctx.state, &sources, || {
                 join_objects(engine, target, &sources, remove_sources)
             })
         } else {

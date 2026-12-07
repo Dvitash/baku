@@ -1431,12 +1431,12 @@ fn modifier_result(
 /// `modifier.set`: update properties, toggle flags, or reorder a modifier.
 pub fn handle_set(ctx: &mut CommandContext<'_>, params: &Value) -> Result<Value, CommandError> {
     let eng = ctx.engine;
-    let view = shim::scene_view(eng)?;
+    let view = shim::LiveObjects(eng);
     let object = params
         .get("object")
         .and_then(Value::as_str)
         .ok_or_else(|| missing_param("object", "Name of the target object."))?;
-    view.require(object)?;
+    view.require_type(object)?;
     let name = params
         .get("name")
         .and_then(Value::as_str)
@@ -1502,12 +1502,12 @@ pub fn handle_set(ctx: &mut CommandContext<'_>, params: &Value) -> Result<Value,
 /// `modifier.remove`: drop one modifier from the stack.
 pub fn handle_remove(ctx: &mut CommandContext<'_>, params: &Value) -> Result<Value, CommandError> {
     let eng = ctx.engine;
-    let view = shim::scene_view(eng)?;
+    let view = shim::LiveObjects(eng);
     let object = params
         .get("object")
         .and_then(Value::as_str)
         .ok_or_else(|| missing_param("object", "Name of the target object."))?;
-    view.require(object)?;
+    view.require_type(object)?;
     let name = params
         .get("name")
         .and_then(Value::as_str)
@@ -1534,24 +1534,21 @@ pub fn handle_remove(ctx: &mut CommandContext<'_>, params: &Value) -> Result<Val
 /// `modifier.apply`: bake the evaluated mesh headlessly (depsgraph, no bpy.ops).
 pub fn handle_apply(ctx: &mut CommandContext<'_>, params: &Value) -> Result<Value, CommandError> {
     let eng = ctx.engine;
-    let view = shim::scene_view(eng)?;
+    let view = shim::LiveObjects(eng);
     let object = params
         .get("object")
         .and_then(Value::as_str)
         .ok_or_else(|| missing_param("object", "Name of the target object."))?;
-    let obj = view.require(object)?;
-    if obj.ty != "MESH" {
+    let ty = view.require_type(object)?;
+    if ty != "MESH" {
         return Err(CommandError::new(
             ErrorCode::InvalidState,
-            format!(
-                "modifier.apply requires a MESH object; '{object}' is {}",
-                obj.ty
-            ),
+            format!("modifier.apply requires a MESH object; '{object}' is {ty}"),
         )
         .with_hint(
             "Convert the object to a mesh first (object.create + mesh.from_data), then apply.",
         )
-        .with_details(json!({"object": object, "type": obj.ty})));
+        .with_details(json!({"object": object, "type": ty})));
     }
 
     let all = params.get("all").and_then(Value::as_bool).unwrap_or(false);

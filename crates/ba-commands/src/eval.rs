@@ -32,8 +32,13 @@ pub enum Pending {
 const PASSES: &[&str] = &[
     "anim.keyframe",
     "material.assign",
+    "mesh.bmesh_ops",
+    "mesh.from_data",
     "modifier.add",
     "object.create",
+    "object.delete",
+    "object.duplicate",
+    "object.set",
     "object.transform",
     "rig.drive",
     "rna.set",
@@ -88,20 +93,19 @@ fn current_frame(engine: &BlenderEngine) -> Option<i32> {
 }
 
 /// Flush when an evaluation is pending and one of `objects` has animation data, whose
-/// evaluation writes into the object's original properties.
+/// evaluation writes into the object's original properties. Returns whether one has.
 pub(crate) fn flush_if_animated(
     engine: &BlenderEngine,
     state: &mut SessionState,
     objects: &[String],
-) -> Result<(), CommandError> {
-    if state.eval_pending.is_some()
-        && objects
-            .iter()
-            .any(|name| animated(engine, &format!("{}.animation_data", rna_key(name))))
-    {
+) -> Result<bool, CommandError> {
+    let any = objects
+        .iter()
+        .any(|name| animated(engine, &format!("{}.animation_data", rna_key(name))));
+    if any {
         flush(engine, state)?;
     }
-    Ok(())
+    Ok(any)
 }
 
 /// Flush when an evaluation is pending and an ID on the way to the RNA `path` has animation

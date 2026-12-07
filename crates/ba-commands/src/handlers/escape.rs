@@ -752,6 +752,10 @@ pub fn handle_set(ctx: &mut CommandContext<'_>, params: &Value) -> Result<Value,
     let path = params.get("path").and_then(Value::as_str).unwrap_or("");
     crate::eval::flush_if_path_animated(ctx.engine, ctx.state, path)?;
     let mut out = set_value(ctx, params)?;
+    // A write into an action changes keyed values the last evaluation wrote, as new keys do.
+    if path.starts_with("actions[") || path.starts_with("data.actions[") {
+        crate::eval::mark(ctx.state, crate::eval::Pending::NewFrame);
+    }
     if parse_rna_path(path).is_ok_and(|segments| canonical_path(&segments) == "scene.frame_current")
     {
         out["camera"] = frame_change(ctx.engine)?;
