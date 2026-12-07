@@ -24,6 +24,13 @@ Bulk keying (ob.keyframe_insert recalculates the curve's handles on every key)
   fc.keyframe_points.foreach_set('co', co);   // 2n floats: frame, value per key
   fc.update();                                // handles recalculated once, at the end
   Written handle_left / handle_right survive update only with the handle types FREE.
+  Slots: fcurve_ensure_for_datablock makes the action's slot and binds it
+  (animation_data.action_slot). Assigning an action that already has slots binds none, so set
+  animation_data.action_slot = act.slots[0] yourself (action_suitable_slots lists the candidates);
+  a slot keeps the name of the object it was made on, which is history, not a binding.
+  Keys come out BEZIER, and CONSTANT on boolean channels; set keyframe_points[i].interpolation
+  for anything else.
+  Hiding over time: key hide_render (what renders obey) or hide_viewport, not scale.
 
 Scripts
   run: ba script build.js [--params '{...}'] [--module-paths a:b]; script.run
@@ -125,6 +132,19 @@ Long work, sessions, GPU
   stop: ba daemon stop --session NAME, for the sessions you started. An unused session
     shuts itself down (config idle_shutdown_secs); ba daemon status and ba daemon list
     report idle_seconds and gpu per session.
+
+Blender 5.3 itself (the same from bpy)
+  sockets: by name, never by index. 5.x renamed them (Subsurface Weight, Specular IOR Level,
+    Emission Color, Emission Strength, which defaults to 0), and type-polymorphic nodes repeat a
+    name, where the identifier picks one: a Mix node's A_Color / B_Color / Result_Color /
+    Factor_Float.
+  matrix_world: stale after writing location, rotation or scale until C.view_layer.update().
+  EEVEE refraction (glass, water): needs the material's use_raytrace_refraction and
+    C.scene.eevee.use_raytracing both on; with either off the surface renders black.
+  drivers: rig.drive checks the expression (at most 255 bytes, compiles, and a simple expression,
+    because Python auto-execution is off, so a Python one never evaluates). From the binding,
+    animation_data.drivers.new makes an AVERAGE driver that ignores its expression until
+    driver.type = 'SCRIPTED'.
 
 Scripts versus bpy (same spelling otherwise: coll['name'], coll[0], ob['prop'], bpy.ops.x.y(...))
   bpy                          here

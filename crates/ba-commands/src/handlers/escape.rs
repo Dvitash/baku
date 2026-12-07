@@ -665,6 +665,81 @@ fn shell_quote(text: &str) -> String {
     }
 }
 
+/// The driver struct whose `expression` a path writes: `...drivers[N].driver.expression`.
+fn driver_expression_path(segments: &[RnaSeg]) -> Option<String> {
+    let canonical = canonical_path(segments);
+    let driver = canonical.strip_suffix(".expression")?;
+    driver.ends_with(".driver").then(|| driver.to_string())
+}
+
+/// Checks a driver-expression write before it lands, so a dead driver is never stored silently:
+/// only a SCRIPTED driver reads its expression, and the text must fit Blender's limit and compile.
+/// Returns the driver's path, for the simple-expression check after the write.
+fn driver_expression_write(
+    ctx: &mut CommandContext<'_>,
+    path: &str,
+    params: &Value,
+) -> Result<Option<String>, CommandError> {
+    let Ok(segments) = parse_rna_path(path) else {
+        return Ok(None);
+    };
+    let Some(driver) = driver_expression_path(&segments) else {
+        return Ok(None);
+    };
+    let Some(expression) = params.get("value").and_then(Value::as_str) else {
+        return Ok(None);
+    };
+    let kind = shots::rna_value(ctx.engine, &format!("{driver}.type"))
+        .and_then(|value| value.as_str().map(str::to_string));
+    if let Some(kind) = kind.filter(|kind| kind != "SCRIPTED") {
+        let fix = json!({"cmd": "rna.set", "params": {"path": format!("{driver}.type"), "value": "SCRIPTED"}});
+        return Err(CommandError::new(
+            ErrorCode::ValidationError,
+            format!("Driver {driver} is a {kind} driver, which ignores its expression"),
+        )
+        .with_hint(format!(
+            "Set {driver}.type to SCRIPTED first (animation_data.drivers.new makes an AVERAGE              driver), or create the driver with rig.drive, which sets the type."
+        ))
+        .with_details(json!({"driver": driver, "type": kind, "fix": fix})));
+    }
+    crate::handlers::rig::check_driver_expression(ctx.engine, &driver, expression)?;
+    Ok(Some(driver))
+}
+
+/// A non-simple expression never evaluates while Python auto-execution is off, which it is in this
+/// daemon: restore the previous expression and fail instead of leaving a driver that does nothing.
+fn reject_unevaluable_expression(
+    ctx: &mut CommandContext<'_>,
+    driver: &str,
+    out: &Value,
+) -> Result<(), CommandError> {
+    let simple = shots::rna_value(ctx.engine, &format!("{driver}.is_simple_expression"));
+    if simple != Some(Value::Bool(false)) {
+        return Ok(());
+    }
+    let expression = out["value"].as_str().unwrap_or_default().to_string();
+    let previous = out.get("previous").cloned().unwrap_or(Value::Null);
+    let restored = ctx
+        .engine
+        .rna_set_any_json(&format!("{driver}.expression"), &previous.to_string())
+        .is_ok();
+    Err(CommandError::new(
+        ErrorCode::DriverUnsafe,
+        format!(
+            "Driver expression for {driver} is not a Blender simple expression, so it never              evaluates with Python auto-execution off: {expression}"
+        ),
+    )
+    .with_hint(
+        "Write a simple expression (arithmetic, comparisons, if/else, math functions and the          driver's variables), or install a Python driver deliberately with rig.drive          allow_python_expr=true.",
+    )
+    .with_details(json!({
+        "driver": driver,
+        "expression": expression,
+        "restored": restored,
+        "previous": previous,
+    })))
+}
+
 fn shim_set(
     ctx: &mut CommandContext<'_>,
     path: &str,
@@ -751,7 +826,11 @@ fn shim_set(
 pub fn handle_set(ctx: &mut CommandContext<'_>, params: &Value) -> Result<Value, CommandError> {
     let path = params.get("path").and_then(Value::as_str).unwrap_or("");
     crate::eval::flush_if_path_animated(ctx.engine, ctx.state, path)?;
+    let driver = driver_expression_write(ctx, path, params)?;
     let mut out = set_value(ctx, params)?;
+    if let Some(driver) = driver {
+        reject_unevaluable_expression(ctx, &driver, &out)?;
+    }
     // A write into an action changes keyed values the last evaluation wrote, as new keys do.
     if path.starts_with("actions[") || path.starts_with("data.actions[") {
         crate::eval::mark(ctx.state, crate::eval::Pending::NewFrame);

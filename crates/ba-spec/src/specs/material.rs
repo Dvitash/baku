@@ -72,7 +72,7 @@ pub fn specs() -> Vec<CommandSpec> {
                     "roughness": {"type": "number", "minimum": 0.0, "maximum": 1.0, "description": "Surface roughness; 0 is mirror."},
                     "metallic": {"type": "number", "minimum": 0.0, "maximum": 1.0, "description": "Metallic weight; 1 is metal."},
                     "ior": {"type": "number", "minimum": 0.0, "maximum": 1000.0, "default": 1.45, "description": "Index of refraction for dielectrics."},
-                    "alpha": {"type": "number", "minimum": 0.0, "maximum": 1.0, "description": "Opacity; below 1 switches the material to blended transparency."},
+                    "alpha": {"type": "number", "minimum": 0.0, "maximum": 1.0, "description": "Opacity; below 1 renders transparent as it is. How EEVEE blends it is Material.surface_render_method, untouched here: DITHERED (Blender's default) is stochastic and resolves with samples, BLENDED sorts and blends. blend_method is a deprecated alias of it (BLEND = BLENDED, every other value = DITHERED)."},
                     "subsurface_weight": {"type": "number", "minimum": 0.0, "maximum": 1.0, "description": "Subsurface scattering weight."},
                     "subsurface_scale": {"type": "number", "minimum": 0.0, "description": "Subsurface radius scale in metres."},
                     "coat_weight": {"type": "number", "minimum": 0.0, "maximum": 1.0, "description": "Clear-coat layer weight."},

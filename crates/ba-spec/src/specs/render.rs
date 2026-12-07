@@ -178,7 +178,7 @@ pub fn specs() -> Vec<CommandSpec> {
                     "engine": {
                         "type": "string",
                         "enum": ["BLENDER_EEVEE", "BLENDER_WORKBENCH", "CYCLES"],
-                        "description": "Render engine to activate."
+                        "description": "Render engine to activate. BLENDER_EEVEE rasterises in real time; CYCLES path-traces what EEVEE approximates (raytraced refraction, light through volumes, bounce in dark interiors) at a multiple of EEVEE's frame cost; BLENDER_WORKBENCH shades solid geometry without materials or lights."
                     },
                     "cycles_device": {
                         "type": "string",

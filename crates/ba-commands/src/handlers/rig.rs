@@ -401,6 +401,20 @@ fn check_expression_length(label: &str, expression: &str) -> Result<(), CommandE
     })))
 }
 
+/// Reject a driver expression before it reaches `ChannelDriver.expression`: Blender's length
+/// limit (silent truncation) and whether it compiles. `label` names the driver in the error.
+pub(crate) fn check_driver_expression(
+    engine: &BlenderEngine,
+    label: &str,
+    expression: &str,
+) -> Result<(), CommandError> {
+    check_expression_length(label, expression)?;
+    match check_expression_python(engine, expression, &[])?.compile_error {
+        Some(compile_error) => Err(invalid_expression(label, expression, &compile_error)),
+        None => Ok(()),
+    }
+}
+
 /// Compile `expression` with Blender's Python.
 fn check_expression_python(
     engine: &BlenderEngine,
