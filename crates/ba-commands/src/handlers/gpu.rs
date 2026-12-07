@@ -58,24 +58,41 @@ pub fn remember_init_error(message: impl Into<String>) {
     let _ = INIT_ERROR.set(message.into());
 }
 
-/// The session's GPU state: enabled (the daemon initialised the GPU, --gpu / config.gpu) and
-/// backend: NONE when GPU-free, "lazy" until session.ping init_gpu, "failed" when that failed,
-/// then as Blender reports it with vendor and renderer. reason says why (always when there is
-/// no usable GPU). `compact` keeps only enabled, backend, renderer and a GPU-free reason.
+/// The session's GPU state: enabled (the daemon initialised the GPU, --gpu / config.gpu),
+/// backend (NONE when GPU-free, "lazy" until session.ping init_gpu, "failed" when that failed,
+/// then as Blender reports it with vendor and renderer) and cycles_device, the Cycles compute
+/// device this session renders with ("lazy" until something could render and so resolved it,
+/// CPU when it has none, which only takes CPU time and no GPU slot). reason says why (always
+/// when there is no usable GPU or no compute device). `compact` keeps only enabled, backend,
+/// renderer, cycles_device and a GPU-free reason.
 pub fn state(enabled: bool, compact: bool) -> Value {
-    let reason = REASON.get().cloned();
+    let cycles_device = super::render::last_cycles_device()
+        .unwrap_or_else(|| if enabled { "lazy".into() } else { "CPU".into() });
+    let mut reason = REASON.get().cloned();
+    if enabled && let Some(why) = super::render::cycles_device_reason() {
+        reason = Some(match reason {
+            Some(before) => format!("{before}; {why}"),
+            None => why,
+        });
+    }
     if !enabled {
-        let mut out = json!({"enabled": false, "backend": "NONE"});
+        let mut out = json!({"enabled": false, "backend": "NONE", "cycles_device": "CPU"});
         if let Some(reason) = reason {
             out["reason"] = json!(reason);
         }
         return out;
     }
     if let Some(error) = INIT_ERROR.get() {
-        return json!({"enabled": true, "backend": "failed", "reason": format!("init failed: {error}")});
+        return json!({
+            "enabled": true,
+            "backend": "failed",
+            "cycles_device": cycles_device,
+            "reason": format!("init failed: {error}"),
+        });
     }
     let mut out = Map::new();
     out.insert("enabled".into(), json!(true));
+    out.insert("cycles_device".into(), json!(cycles_device));
     if !compact && let Some(reason) = reason {
         out.insert("reason".into(), json!(reason));
     }
@@ -101,6 +118,8 @@ pub struct Settings {
     timeout: Option<(Duration, &'static str)>,
     /// An external scheduler admitted this call: take no slot.
     external: bool,
+    /// config.gpu_slots_for_cpu_renders: a render that stays on the CPU takes a slot too.
+    cpu_renders: bool,
     /// Free VRAM probe (MiB).
     probe: fn() -> Option<u64>,
 }
@@ -152,6 +171,7 @@ pub fn settings_for(config: &BaConfig, gpu_engine: bool, pool_worker: bool) -> O
         prefix,
         timeout: sync_wait_bound(config),
         external: false,
+        cpu_renders: config.gpu_slots_for_cpu_renders,
         probe: gpu_slot::system_free_mib,
     })
 }
@@ -232,6 +252,23 @@ pub fn run_command(
         }
         (result, _) => result,
     }
+}
+
+/// [`acquire`] for one render, skipping admission when the render does not use the card
+/// (Cycles with no usable compute device, or pinned to the CPU) unless
+/// config.gpu_slots_for_cpu_renders asks for a slot anyway: such a render must neither take
+/// the card nor wait for it.
+pub fn acquire_for_render(uses_gpu: bool) -> Result<(), CommandError> {
+    let cpu_renders = SCOPE.with(|s| {
+        s.borrow()
+            .as_ref()
+            .and_then(|scope| scope.settings.as_ref())
+            .is_some_and(|settings| settings.cpu_renders)
+    });
+    if !uses_gpu && !cpu_renders {
+        return Ok(());
+    }
+    acquire()
 }
 
 /// Take a GPU slot for the rest of the current command, queueing until one is free.
@@ -389,28 +426,51 @@ mod tests {
 
     #[test]
     fn gpu_state_says_whether_the_session_has_the_gpu() {
+        // A GPU-free session renders Cycles on the CPU, full stop; a GPU session has not
+        // resolved its device until something could render, and says so rather than guessing.
         assert_eq!(
             state(false, true),
-            json!({"enabled": false, "backend": "NONE"})
+            json!({"enabled": false, "backend": "NONE", "cycles_device": "CPU"})
         );
         assert_eq!(
             state(true, false),
-            json!({"enabled": true, "backend": "lazy"})
+            json!({"enabled": true, "backend": "lazy", "cycles_device": "lazy"})
         );
         set_reason("config gpu=false");
         assert_eq!(
             state(false, true),
-            json!({"enabled": false, "backend": "NONE", "reason": "config gpu=false"})
+            json!({"enabled": false, "backend": "NONE", "cycles_device": "CPU", "reason": "config gpu=false"})
         );
         remember_info(
             &json!({"backend": "VULKAN", "vendor": "V", "renderer": "R", "version": "1"}),
         );
         assert_eq!(
             state(true, true),
-            json!({"enabled": true, "backend": "VULKAN", "renderer": "R"})
+            json!({"enabled": true, "backend": "VULKAN", "renderer": "R", "cycles_device": "lazy"})
         );
         assert_eq!(state(true, false)["vendor"], "V");
         assert_eq!(state(false, false)["backend"], "NONE");
+
+        // A resolved compute device is reported under one name, in compact form too.
+        super::super::render::record_cycles_device("OPTIX", None);
+        assert_eq!(state(true, true)["cycles_device"], "OPTIX");
+        assert_eq!(state(true, false)["cycles_device"], "OPTIX");
+        assert_eq!(state(true, false)["reason"], "config gpu=false");
+
+        // A GPU session without a usable compute device says so in reason, next to the
+        // reason it has the GPU at all; a GPU-free session keeps its own reason only.
+        super::super::render::record_cycles_device(
+            "CPU",
+            Some("no usable Cycles compute device (OPTIX: none; CUDA: none)".into()),
+        );
+        let reason = state(true, false)["reason"].as_str().unwrap().to_string();
+        assert!(reason.starts_with("config gpu=false; "), "{reason}");
+        assert!(
+            reason.contains("no usable Cycles compute device"),
+            "{reason}"
+        );
+        assert_eq!(state(true, false)["cycles_device"], "CPU");
+        assert_eq!(state(false, false)["reason"], "config gpu=false");
     }
 
     fn test_settings(tag: &str, slots: usize, timeout_ms: u64) -> Settings {
@@ -425,6 +485,7 @@ mod tests {
             prefix: dir.join("slot"),
             timeout: Some((Duration::from_millis(timeout_ms), "gpu_wait_timeout_ms")),
             external: false,
+            cpu_renders: false,
             probe: || None,
         }
     }

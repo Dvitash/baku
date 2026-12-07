@@ -53,7 +53,7 @@ pub const DEFAULT_MAX_WORKERS: usize = 8;
 pub const CYCLES_DEVICES: &[&str] = &["AUTO", "CPU", "CUDA", "OPTIX", "HIP", "METAL", "ONEAPI"];
 
 /// The order AUTO tries Cycles backends in (GPU backends first, CPU last).
-pub const CYCLES_AUTO_ORDER: &[&str] = &["OPTIX", "CUDA", "HIP", "METAL", "ONEAPI", "CPU"];
+pub const CYCLES_AUTO_ORDER: &[&str] = &["OPTIX", "CUDA", "HIP", "ONEAPI", "METAL", "CPU"];
 
 /// Whether daemons initialise Blender's GPU backend (config `gpu`). JSON: `"auto"`, `true` or
 /// `false`.

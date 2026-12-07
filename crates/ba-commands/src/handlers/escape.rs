@@ -1301,7 +1301,7 @@ pub fn handle_ops_call(
     }
 
     if renders_on_gpu(op) {
-        super::gpu::acquire()?;
+        super::gpu::acquire_for_render(super::render::operator_uses_gpu(ctx.engine, ctx.config))?;
     }
     let started = Instant::now();
     let outcome = adapter_missing_primitive(

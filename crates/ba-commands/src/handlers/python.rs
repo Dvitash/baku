@@ -445,6 +445,9 @@ fn finish(
 }
 
 pub fn handle_exec(ctx: &mut CommandContext<'_>, params: &Value) -> Result<Value, CommandError> {
+    // The code may render with Cycles itself (bpy.ops.render.render), which uses this process's
+    // device override, so resolve it first.
+    crate::handlers::render::ensure_cycles_device(ctx.engine, ctx.config);
     let code = params.get("code").and_then(Value::as_str).unwrap_or("");
     let fingerprint = crate::python_calls::fingerprint(code);
     ctx.state
@@ -539,6 +542,7 @@ pub fn handle_run_file(
     ctx: &mut CommandContext<'_>,
     params: &Value,
 ) -> Result<Value, CommandError> {
+    crate::handlers::render::ensure_cycles_device(ctx.engine, ctx.config);
     let path = params.get("path").and_then(Value::as_str).unwrap_or("");
     let fingerprint = run_file_fingerprint(path);
     ctx.state.python_calls.record(

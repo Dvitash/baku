@@ -8,10 +8,11 @@ const GPU_INFO: &str = r#"{
         "enabled": {"type": "boolean", "description": "The daemon uses the GPU (--gpu, BLENDER_AGENT_GPU or config.gpu, auto by default). false: GPU-free, so EEVEE/Workbench renders and GPU Cycles are refused."},
         "backend": {"type": "string", "description": "NONE when GPU-free, 'lazy' until the GPU module initialises (init_gpu or the first GPU render), 'failed' when init_gpu could not initialise it, then VULKAN, OPENGL or METAL."},
         "reason": {"type": "string", "description": "Why the session has the GPU or not, e.g. 'config gpu=false', 'env BLENDER_AGENT_GPU=0', 'config gpu=auto: no usable GPU device' or 'init failed: ...'. Present whenever the daemon recorded it (always for ba-daemon)."},
+        "cycles_device": {"type": "string", "description": "Cycles compute device this session renders with: OPTIX, CUDA, HIP, ONEAPI, METAL or CPU, and 'lazy' while a GPU session has not resolved it yet (resolving enumerates the card, so it waits for the first call that could render: a Cycles render, session.ping init_gpu, python.exec/run_file, an ops.call render operator). Resolved from config.cycles_device (AUTO takes the first usable of OPTIX, CUDA, HIP, ONEAPI, METAL); render.configure cycles_device changes it. CPU in a GPU-free session and when the machine has no usable compute device, which reason then says; a Cycles render on the CPU takes no GPU slot."},
         "vendor": {"type": "string"},
         "renderer": {"type": "string"}
     },
-    "required": ["enabled", "backend"]
+    "required": ["enabled", "backend", "cycles_device"]
 }"#;
 
 pub fn specs() -> Vec<CommandSpec> {

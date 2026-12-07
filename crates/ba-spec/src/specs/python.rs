@@ -74,9 +74,10 @@ pub(crate) fn health_schema() -> Value {
                     "enabled": {"type": "boolean"},
                     "backend": {"type": "string", "description": "NONE, 'lazy' (not initialised yet), 'failed', VULKAN, OPENGL or METAL."},
                     "renderer": {"type": "string"},
-                    "reason": {"type": "string", "description": "Why the session has no usable GPU (as session.info gpu.reason)."}
+                    "cycles_device": {"type": "string", "description": "Cycles compute device of this session (as session.info gpu.cycles_device): OPTIX, CUDA, HIP, ONEAPI, METAL, CPU, or 'lazy' when not resolved yet."},
+                    "reason": {"type": "string", "description": "Why the session has no usable GPU or no Cycles compute device (as session.info gpu.reason)."}
                 },
-                "required": ["enabled", "backend"],
+                "required": ["enabled", "backend", "cycles_device"],
                 "additionalProperties": false
             },
             "counts": {

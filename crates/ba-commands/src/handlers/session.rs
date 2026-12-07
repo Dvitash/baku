@@ -66,6 +66,9 @@ fn handle_ping(ctx: &mut CommandContext<'_>, params: &Value) -> Result<Value, Co
             map_shim_err(e)
         })?;
         crate::handlers::gpu::remember_info(&serde_json::from_str(&raw).unwrap_or(json!({})));
+        // The GPU is open now, so resolving Cycles' compute device costs nothing extra and the
+        // reported gpu block names it instead of "lazy".
+        crate::handlers::render::ensure_cycles_device(ctx.engine, ctx.config);
     }
     let gpu = crate::handlers::gpu::state(ctx.engine.gpu_enabled(), false);
     Ok(json!({

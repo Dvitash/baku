@@ -40,7 +40,7 @@ fn config_properties() -> Value {
         "cycles_device": {
             "type": "string",
             "enum": ["AUTO", "CPU", "CUDA", "OPTIX", "HIP", "METAL", "ONEAPI"],
-            "description": "Cycles device preference. AUTO (default) picks the first backend with a usable device in the order OPTIX, CUDA, HIP, METAL, ONEAPI, then CPU. OPTIX/CUDA need NVIDIA, HIP AMD, METAL Apple silicon, ONEAPI Intel."
+            "description": "Cycles device preference, resolved when a session initialises its GPU. AUTO (default) picks the first backend with a usable device in the order OPTIX, CUDA, HIP, ONEAPI, METAL, then CPU. OPTIX/CUDA need NVIDIA, HIP AMD, ONEAPI Intel, METAL Apple silicon."
         },
         "pool_size": {
             "type": "integer",

@@ -85,7 +85,10 @@ Long work, sessions, GPU
   another one (ba --session NAME, MCP ba_session_use) meanwhile. Sessions use the GPU when
   the machine has one (config gpu auto; BLENDER_AGENT_GPU=1/0 forces it); GPU-free sessions
   render Cycles on the CPU and refuse EEVEE and Workbench, and session.info says why.
-  Renders wait for a GPU slot themselves. Stop sessions you started: ba daemon stop
+  gpu.cycles_device names the Cycles compute device (OPTIX/CUDA/HIP/ONEAPI/METAL, or CPU
+  with a reason); render.configure {cycles_device} changes it. Renders that use the card
+  wait for a GPU slot themselves; a Cycles render on the CPU takes none.
+  Stop sessions you started: ba daemon stop
   --session NAME; an unused one shuts itself down (config idle_shutdown_secs) and
   ba daemon status/list report idle_seconds and gpu per session.
 

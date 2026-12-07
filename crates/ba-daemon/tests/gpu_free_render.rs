@@ -141,6 +141,15 @@ fn client_scenario(socket: &Path, root: &Path) {
     let out = root.join("out.png").to_string_lossy().into_owned();
     let seq = root.join("seq").to_string_lossy().into_owned();
 
+    // The gpu state names the Cycles device of this session (the CPU) and why it has no GPU.
+    let gpu = ok(&mut stream, "session.ping", json!({}))["gpu"].clone();
+    assert_eq!(gpu["enabled"], false, "{gpu}");
+    assert_eq!(gpu["cycles_device"], "CPU", "{gpu}");
+    assert!(
+        gpu["reason"].as_str().is_some_and(|r| !r.is_empty()),
+        "a GPU-free session must say why: {gpu}"
+    );
+
     // Workbench / EEVEE need Vulkan: refused, never lazily initialised.
     for mode in ["workbench", "eevee_fast", "eevee_full"] {
         let hint = expect_gpu_free_error(
@@ -270,6 +279,10 @@ fn client_scenario(socket: &Path, root: &Path) {
         cycles_device(&mut stream),
         "GPU",
         "render must not rewrite the scene device"
+    );
+    assert!(
+        frame.get("gpu_slot").is_none() && frame.get("gpu_wait_ms").is_none(),
+        "a CPU render must not take or wait for a GPU slot: {frame}"
     );
 
     let devices = open_gpu_devices();

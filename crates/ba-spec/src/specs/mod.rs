@@ -179,7 +179,7 @@ fn with_gpu_admission(mut spec: CommandSpec) -> CommandSpec {
             "gpu_wait_ms".into(),
             serde_json::json!({
                 "type": "number",
-                "description": "Present when the call took a machine-wide GPU slot (GPU sessions, config.gpu_slots > 0): milliseconds it queued for the slot and for free VRAM before rendering."
+                "description": "Present when the call took a machine-wide GPU slot (a GPU session with config.gpu_slots > 0, rendering on the card; a Cycles render on the CPU takes none): milliseconds it queued for the slot and for free VRAM before rendering."
             }),
         );
         props.insert(
