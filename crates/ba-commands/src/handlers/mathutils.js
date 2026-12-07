@@ -22,7 +22,8 @@ function __hsv_to_rgb(h, s, v) { const i = Math.floor(h * 6), f = h * 6 - i, p =
 
 class __Vector {
   constructor(a, b, c, d) {
-    let s = a, n = a === undefined || a === null ? 3 : typeof a === "number" ? (arguments.length > 1 ? (s = [a, b, c, d], arguments.length) : 1) : a.v !== undefined && typeof a.v.length === "number" ? a.v.length : typeof a.toArray === "function" && !ArrayBuffer.isView(a) && typeof a.length !== "number" ? a.toArray().length : typeof a.length === "number" ? a.length : 0;
+    if (typeof a === "number" && arguments.length === 1) throw new TypeError("Vector expects an array or numbers, got " + a + "; pass a sequence, e.g. Vector([1, 2, 3])");
+    let s = a, n = a === undefined || a === null ? 3 : typeof a === "number" ? (s = [a, b, c, d], arguments.length) : a.v !== undefined && typeof a.v.length === "number" ? a.v.length : typeof a.toArray === "function" && !ArrayBuffer.isView(a) && typeof a.length !== "number" ? a.toArray().length : typeof a.length === "number" ? a.length : 0;
     if (n === 0 && s !== undefined && s !== null) while (n < 4 && typeof s[n] === "number") n++;
     this.v = __arr(n);
     if (s !== undefined && s !== null) { if (typeof s === "number") this.v[0] = s; else if (s.v !== undefined && typeof s.v.length === "number") this.v.set(s.v); else if (typeof s.toArray === "function" && s.c === undefined && s.q === undefined && !ArrayBuffer.isView(s)) this.v.set(s.toArray()); else if (typeof s.set === "function") this.v.set(s); else for (let i = 0; i < n; i++) this.v[i] = s[i]; }
@@ -107,6 +108,8 @@ class __Matrix {
   to_tuple() { return this.toArray(); } toJSON() { return this.toArray(); }
   toString() { return "Matrix(" + JSON.stringify(this.toArray()) + ")"; } copy() { return __Matrix.of(__copyOf(this.m), this.n); }
   get translation() { const n = this.n, m = this.m; return n < 4 ? new __Vector([0, 0, 0]) : new __Vector([m[12], m[13], m[14]]); }
+  to_translation() { return this.translation; }
+  to_scale() { return this.decompose()[2]; }
   set translation(v) { if (this.n < 4) throw new Error("mathutils: Matrix.translation needs a 4x4 matrix"); const t = __seq(v), m = this.m; m[12] = t[0]; m[13] = t[1]; m[14] = t[2]; }
   transposed() { const n = this.n, a = this.m, r = __arr(n * n); for (let c = 0; c < n; c++) for (let row = 0; row < n; row++) r[n * row + c] = a[n * c + row]; return __Matrix.of(r, n); }
   determinant() {
@@ -123,7 +126,10 @@ class __Matrix {
     return det;
   }
   matmul(o) {
-    if (!(o instanceof __Matrix)) return this.mulv(o);
+    if (!(o instanceof __Matrix)) {
+      if (o !== null && o !== undefined && typeof o === "object" && (o instanceof __Vector || typeof o.length === "number" || o.v !== undefined)) return this.mulv(o);
+      throw new TypeError("mathutils: Matrix.matmul(): expected a Matrix or a vector, got " + (o === null ? "null" : typeof o));
+    }
     const n = this.n, a = this.m, b = o.m, r = __arr(n * n);
     for (let c = 0; c < n; c++) for (let row = 0; row < n; row++) { let s = 0; for (let k = 0; k < n; k++) s += a[n * k + row] * b[n * c + k]; r[n * c + row] = s; }
     return __Matrix.of(r, n);

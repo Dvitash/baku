@@ -38,9 +38,9 @@ pub fn max_output_bytes(params: &Value) -> u64 {
 }
 
 /// Default cap on the bytes of a run's compact JSON return value in its result.
-pub const DEFAULT_MAX_RESULT_BYTES: u64 = 8 << 10;
+pub const DEFAULT_MAX_RESULT_BYTES: u64 = 32 << 10;
 
-/// The cap on the bytes of the return value shown: max_result_bytes, else 8 KiB (~2k tokens).
+/// The cap on the bytes of the return value shown: max_result_bytes, else 32 KiB (~8k tokens).
 pub fn max_result_bytes(params: &Value) -> u64 {
     params
         .get("max_result_bytes")
@@ -128,7 +128,16 @@ const __SS = function (k, v) {
 };
 function __wrap(e) { if (e === null || e === undefined || e < 0) return null; const t = e % 65536; const p = __proto(t); const c = __CK[t]; const o = __rna.hi(p, c ? __CG : __SG, c ? __CS : __SS); Object.defineProperty(o, "__h", { value: e }); return o; }
 function __unwrap(v) { if (v !== null && typeof v === "object") { if (v.__h !== undefined && v.__o === undefined) return v; if (typeof v.toFlat === "function") return v.toFlat(); if (typeof v.toArray === "function") return v.toArray(); } return v; }
-function __kind(a) { const n = a && a.constructor ? a.constructor.name : ""; const k = { Int32Array: 0, Int16Array: 1, Float64Array: 4, Float32Array: 5, Uint8Array: 6, Uint16Array: 7, BigInt64Array: 8, BigUint64Array: 9, Int8Array: 10 }[n]; if (k === undefined) { throw new TypeError("foreach_get/foreach_set take a typed array, got " + (n || typeof a)); } return k; }
+const __RAW = { Int32Array: 0, Int16Array: 1, Float64Array: 4, Float32Array: 5, Uint8Array: 6, Uint16Array: 7, BigInt64Array: 8, BigUint64Array: 9, Int8Array: 10 };
+const __CTOR = { 0: Int32Array, 1: Int16Array, 4: Float64Array, 5: Float32Array, 6: Uint8Array, 7: Uint16Array, 8: BigInt64Array, 9: BigUint64Array, 10: Int8Array };
+const __AK = new Map();
+const __TI = new Map();
+function __kind(a) { const n = a && a.constructor ? a.constructor.name : ""; const k = __RAW[n]; if (k === undefined) { throw new TypeError("foreach_get/foreach_set take a typed array (e.g. new Float32Array([...])) or a plain array, got " + (n || typeof a)); } return k; }
+function __ta(a, k) { const t = new __CTOR[k](a.length); if (k === 8 || k === 9) { for (let i = 0; i < a.length; i++) { const v = a[i]; t[i] = typeof v === "bigint" ? v : BigInt(Math.trunc(Number(v))); } } else { for (let i = 0; i < a.length; i++) { t[i] = a[i]; } } return t; }
+function __info(t) { let i = __TI.get(t); if (i === undefined) { i = JSON.parse(__rna.type(t)); __TI.set(t, i); } return i; }
+function __rawkind(kind) { return kind === "f" ? 5 : kind === "i" ? 0 : kind === "b" ? 6 : -1; }
+function __ckind(h, attr) { const key = "a" + (h % 65536) + ":" + attr; let k = __AK.get(key); if (k === undefined) { const ih = __rna.at(h, 0); k = -1; if (ih >= 0) { const d = __info(ih % 65536).props.find((x) => x[0] === attr); if (d !== undefined) { k = __rawkind(d[1]); } } if (k < 0) { throw new TypeError("foreach: '" + attr + "' is not a float, int or boolean array property"); } __AK.set(key, k); } return k; }
+function __pkind(o, i) { const key = "p" + (o % 65536) + ":" + i; let k = __AK.get(key); if (k === undefined) { const d = __info(o % 65536).props[i]; k = d === undefined ? -1 : __rawkind(d[1]); if (k < 0) { throw new TypeError("foreach: property " + i + " is not a float, int or boolean array"); } __AK.set(key, k); } return k; }
 const __SB = {
   get(k, d) { const v = __rna.pg(this.__h, String(k)); return v === undefined ? (d === undefined ? null : d) : v; },
   keys() { return JSON.parse(__rna.pk(this.__h)); },
@@ -160,8 +169,8 @@ const __DB = {
   [Symbol.iterator]() { return this.toArray()[Symbol.iterator](); },
   toJSON() { return this.toArray(); },
   toString() { return "[" + this.toArray().join(", ") + "]"; },
-  foreach_get(arr) { __rna.pf(this.__o, this.__i, arr, false, __kind(arr)); },
-  foreach_set(arr) { __rna.pf(this.__o, this.__i, arr, true, __kind(arr)); },
+  foreach_get(arr) { if (ArrayBuffer.isView(arr)) { __rna.pf(this.__o, this.__i, arr, false, __kind(arr)); return; } if (!Array.isArray(arr)) { __kind(arr); } const k = __pkind(this.__o, this.__i); const t = new __CTOR[k](arr.length); __rna.pf(this.__o, this.__i, t, false, k); for (let i = 0; i < arr.length; i++) { arr[i] = (k === 6 || k === 10) ? t[i] !== 0 : t[i]; } },
+  foreach_set(arr) { if (ArrayBuffer.isView(arr)) { __rna.pf(this.__o, this.__i, arr, true, __kind(arr)); return; } if (!Array.isArray(arr)) { __kind(arr); } const k = __pkind(this.__o, this.__i); __rna.pf(this.__o, this.__i, __ta(arr, k), true, k); },
   map(f) { return this.toArray().map(f); },
   forEach(f) { this.toArray().forEach(f); },
   filter(f) { return this.toArray().filter(f); },
@@ -194,8 +203,8 @@ const __CB = {
   map(f) { return this.values().map(f); },
   filter(f) { return this.values().filter(f); },
   find(f) { if (typeof f === "function") { return this.values().find(f); } return this.keys().indexOf(f); },
-  foreach_get(attr, arr) { __rna.foreach(this.__h, attr, arr, false, __kind(arr)); },
-  foreach_set(attr, arr) { __rna.foreach(this.__h, attr, arr, true, __kind(arr)); },
+  foreach_get(attr, arr) { if (ArrayBuffer.isView(arr)) { __rna.foreach(this.__h, attr, arr, false, __kind(arr)); return; } if (!Array.isArray(arr)) { __kind(arr); } if (this.length === 0) { if (arr.length !== 0) { throw new TypeError("foreach_get('" + attr + "'): expected 0 items, got " + arr.length); } return; } const k = __ckind(this.__h, attr); const t = new __CTOR[k](arr.length); __rna.foreach(this.__h, attr, t, false, k); for (let i = 0; i < arr.length; i++) { arr[i] = (k === 6 || k === 10) ? t[i] !== 0 : t[i]; } },
+  foreach_set(attr, arr) { if (ArrayBuffer.isView(arr)) { __rna.foreach(this.__h, attr, arr, true, __kind(arr)); return; } if (!Array.isArray(arr)) { __kind(arr); } if (this.length === 0) { if (arr.length !== 0) { throw new TypeError("foreach_set('" + attr + "'): expected 0 items, got " + arr.length); } return; } const k = __ckind(this.__h, attr); __rna.foreach(this.__h, attr, __ta(arr, k), true, k); },
   toString() { return "<" + this.__type + ">"; },
 };
 __ro(__CB);
@@ -221,7 +230,7 @@ function __proto(t) {
     else if (len > 0) { const key = t * 65536 + i; get = function () { return __vec(this.__h, i, len, key); }; }
     else if (len < 0) { get = function () { return __dvec(this.__h, i); }; }
     else { get = function () { return __rna.get(this.__h, i); }; }
-    Object.defineProperty(p, d[0], { get, set(v) { __rna.set(this.__h, i, __unwrap(v)); } });
+    Object.defineProperty(p, d[0], { configurable: true, get, set(v) { __rna.set(this.__h, i, __unwrap(v)); } });
   });
   info.funcs.forEach((d, fi) => {
     const name = d[0]; const names = d[1].map((x) => x[0]); const ret = d[2];
@@ -229,6 +238,7 @@ function __proto(t) {
     Object.defineProperty(p, name, { configurable: true, get() { return fn; }, set() { throw new TypeError("cannot overwrite member '" + name + "'"); } });
   });
   if (!info.coll && info.name === "Mesh") { __mesh_members(p); }
+  if (!info.coll && info.name === "Object") { const bbi = info.props.findIndex((d) => d[0] === "bound_box"); if (bbi >= 0) { const bbs = Object.getOwnPropertyDescriptor(p, "bound_box").set; Object.defineProperty(p, "bound_box", { configurable: true, get() { const b = __rna.get(this.__h, bbi); const c = []; for (let i = 0; i < 8; i++) { c.push([b[i * 3], b[i * 3 + 1], b[i * 3 + 2]]); } return c; }, set: bbs }); } Object.defineProperty(p, "children", { configurable: true, get() { return __D.objects.filter((o) => { const par = o.parent; return par !== null && par.name === this.name; }); }, set() { throw new TypeError("cannot overwrite member 'children'"); } }); }
   if (!info.coll && typeof info.name === "string" && info.name.startsWith("NodeSocket") && !Object.prototype.hasOwnProperty.call(p, "links")) { Object.defineProperty(p, "links", { configurable: true, get() { return __rna.links(this.__h).map(__wrap); }, set() { throw new TypeError("cannot overwrite member 'links'"); } }); }
   if (!info.coll && info.name === "Context") {
     const ctx_ro = (name, fn) => { if (!Object.prototype.hasOwnProperty.call(p, name)) { Object.defineProperty(p, name, { configurable: true, get: fn, set() { throw new TypeError("cannot overwrite member '" + name + "'"); } }); } };

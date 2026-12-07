@@ -341,3 +341,53 @@ fn a_program_failure_keeps_the_programs_own_line() {
         );
     });
 }
+
+/// bpy's `Matrix.to_translation()` and `.to_scale()`, `m.matmul(v)` with a Vector, an array
+/// or a live location proxy (all mulv), and `Vector(number)`: refused with a clear message
+/// rather than a one-element vector that only fails later.
+#[test]
+fn matrix_translation_scale_and_vector_products() {
+    shared_engine(false, |eng| {
+        let mut s = Session::new(eng, "teartest-script-math-affine");
+        let out = s.script(
+            r#"const m = Matrix.Translation([1, 2, 3]).matmul(Matrix.Diagonal([2, 3, 4]).to_4x4());
+const ob = D.objects.new('affine_probe', null);
+C.scene.collection.objects.link(ob);
+ob.location = [1, 0, 0];
+const by_vector = m.matmul(Vector([1, 0, 0]));
+const by_array = m.matmul([1, 0, 0]);
+const by_proxy = m.matmul(ob.location);
+let scalar = null;
+try { Vector(3); } catch (e) { scalar = e.message; }
+let bad = null;
+try { m.matmul(2); } catch (e) { bad = e.message; }
+return {
+  translation: m.to_translation().toArray(),
+  scale: m.to_scale().toArray(),
+  by_vector: by_vector.toArray(),
+  by_array: by_array.toArray(),
+  by_proxy: by_proxy.toArray(),
+  numbers: Vector(1, 2, 3).toArray(),
+  scalar,
+  bad,
+};"#,
+        );
+        assert_floats(&out, "translation", &[1.0, 2.0, 3.0], 1e-6);
+        assert_floats(&out, "scale", &[2.0, 3.0, 4.0], 1e-6);
+        // 2 * X plus the translation.
+        assert_floats(&out, "by_vector", &[3.0, 2.0, 3.0], 1e-6);
+        assert_floats(&out, "by_array", &[3.0, 2.0, 3.0], 1e-6);
+        assert_floats(&out, "by_proxy", &[3.0, 2.0, 3.0], 1e-6);
+        assert_floats(&out, "numbers", &[1.0, 2.0, 3.0], 0.0);
+        let scalar = out["scalar"].as_str().unwrap_or_else(|| panic!("{out}"));
+        assert!(
+            scalar.contains("Vector expects an array or numbers") && scalar.contains("got 3"),
+            "Vector(3): {out}"
+        );
+        let bad = out["bad"].as_str().unwrap_or_else(|| panic!("{out}"));
+        assert!(
+            bad.contains("expected a Matrix or a vector"),
+            "matmul(2): {out}"
+        );
+    });
+}

@@ -47,7 +47,7 @@ program sees:
 
 Since stage 4 the result is compact: `{summary: {calls, errors, logs, elapsed_ms, steps_run?,
 steps_skipped?}, result, result_truncated?, truncated, changed?, problems?, warnings?, files?,
-first_error?}`; the return value is cut past `max_result_bytes` (8 KiB) unless
+first_error?}`; the return value is cut past `max_result_bytes` (32 KiB) unless
 `full_result: true`, and `detail: true` adds logs, per-command calls, steps and modules.
 `changed` and `problems` come from the scene digest diff and scene.validate's facts for runs
 that changed the scene. Errors are one line `file:line:col (step 'x'): message` plus one hint

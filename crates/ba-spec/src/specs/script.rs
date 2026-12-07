@@ -81,7 +81,7 @@ pub fn specs() -> Vec<CommandSpec> {
                 "max_result_bytes": {
                     "type": "integer",
                     "minimum": 1,
-                    "default": 8192,
+                    "default": 32768,
                     "description": "Bytes of the return value's JSON shown; past it the result is cut and result_truncated says so."
                 }
             },

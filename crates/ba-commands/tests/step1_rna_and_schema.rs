@@ -999,3 +999,224 @@ fn the_gallium_review_fixes_stay_fixed() {
         );
     });
 }
+
+/// The members a fresh agent reached for: `Object.children`, iterating a live vector proxy,
+/// a plain array through `foreach_set`/`foreach_get`, and ShaderNodeMix's polymorphic sockets
+/// (`.get('A_Color')` is null; the enabled `.get('A')` is A_Color).
+#[test]
+fn object_children_vectors_and_mix_socket_identifiers() {
+    shared_engine(false, |eng| {
+        if !rna_available() {
+            return;
+        }
+        let mut s = Session::new(eng, "teartest-step1-rna-children");
+        let out = s.run(
+            r#"
+            const parent = D.objects.new("kids_parent", null);
+            C.scene.collection.objects.link(parent);
+            const a = D.objects.new("kids_a", null);
+            const b = D.objects.new("kids_b", null);
+            const other = D.objects.new("kids_other", null);
+            C.scene.collection.objects.link(a);
+            C.scene.collection.objects.link(b);
+            C.scene.collection.objects.link(other);
+            a.parent = parent;
+            b.parent = parent;
+            parent.location = [1, 2, 3];
+            const children = parent.children.map((o) => o.name).sort();
+            const no_children = other.children.length;
+            const spread = [...parent.location];
+            const iterated = [];
+            for (const x of parent.location) iterated.push(x);
+
+            const mesh = D.meshes.new("kids_me");
+            mesh.from_pydata([[0, 0, 0], [1, 0, 0], [0, 1, 0]], [], [[0, 1, 2]]);
+            const co = new Array(mesh.vertices.length * 3).fill(0);
+            const set_return = mesh.vertices.foreach_set("co", [0, 0, 0, 2, 0, 0, 0, 2, 0]);
+            const get_return = mesh.vertices.foreach_get("co", co);
+            const plain = co.map((n) => Math.round(n * 1000) / 1000);
+            const image = D.images.new("kids_img", 2, 2);
+            image.pixels[0] = 0.5;
+            const pixels = [...image.pixels];
+
+            const material = D.materials.new("kids_mat");
+            material.use_nodes = true;
+            const mix = material.node_tree.nodes.new("ShaderNodeMix");
+            mix.data_type = "RGBA";
+            mix.inputs.get("A").default_value = [0.25, 0.5, 0.75, 1];
+            const stored = mix.inputs.get("A").default_value;
+            return {
+              children, no_children, spread, iterated, plain,
+              returns: [set_return === undefined, get_return === undefined],
+              pixels: [pixels.length, pixels[0]],
+              identifier: mix.inputs.get("A").identifier,
+              by_get: mix.inputs.get("A_Color"),
+              output: mix.outputs.get("Result").identifier,
+              stored: [stored[0], stored[1], stored[2], stored[3]],
+            };
+            "#,
+        );
+        assert_eq!(out["children"], json!(["kids_a", "kids_b"]), "{out}");
+        assert_eq!(out["no_children"], json!(0), "{out}");
+        assert_eq!(out["spread"], json!([1, 2, 3]), "{out}");
+        assert_eq!(out["iterated"], json!([1, 2, 3]), "{out}");
+        assert_eq!(
+            out["plain"],
+            json!([0, 0, 0, 2, 0, 0, 0, 2, 0]),
+            "a plain array sets and gets through in place: {out}"
+        );
+        assert_eq!(out["returns"], json!([true, true]), "{out}");
+        assert_eq!(
+            out["pixels"][0],
+            json!(16),
+            "a dynamic array iterates too: {out}"
+        );
+        assert!(
+            (out["pixels"][1].as_f64().expect("number") - 0.5).abs() < 0.01,
+            "a dynamic array reads back: {out}"
+        );
+        assert_eq!(out["identifier"], json!("A_Color"), "{out}");
+        assert_eq!(out["output"], json!("Result_Color"), "{out}");
+        assert_eq!(out["by_get"], Value::Null, "{out}");
+        assert_eq!(out["stored"], json!([0.25, 0.5, 0.75, 1]), "{out}");
+    });
+}
+
+/// Stock bpy's sequence forms: `foreach_get`/`foreach_set` take a plain JS array as well as a
+/// typed array (the array is filled in place and the call returns undefined), `Object.bound_box`
+/// is 8 `[x, y, z]` corners, and a ShaderNodeMix's polymorphic sockets are read by name.
+#[test]
+fn plain_arrays_foreach_and_bound_box_and_mix_sockets_match_bpy() {
+    shared_engine(false, |eng| {
+        if !rna_available() {
+            return;
+        }
+        let mut s = Session::new(eng, "teartest-step1-rna-plain");
+        let out = s.run(
+            r#"
+            const code = (f) => { try { f(); return "no error"; } catch (e) { return (e.code ? e.code : e.name) + ": " + e.message; } };
+            const me = D.meshes.new("plain_me");
+            me.from_pydata([[-1, -1, 0], [1, -1, 0], [1, 1, 0], [-1, 1, 0]], [], [[0, 1, 2], [0, 2, 3]]);
+
+            me.vertices.foreach_set("co", [-1, -1, 0, 2, -1, 0, 2, 3, 0, -1, 3, 0]);
+            const co = new Array(me.vertices.length * 3).fill(0);
+            const co_ret = me.vertices.foreach_get("co", co);
+
+            const ob = D.objects.new("plain_ob", me);
+            C.scene.collection.objects.link(ob);
+
+            me.polygons.foreach_set("material_index", [0, 1]);
+            const indices = new Array(me.polygons.length).fill(0);
+            const indices_ret = me.polygons.foreach_get("material_index", indices);
+
+            me.polygons.foreach_set("use_smooth", [false, true]);
+            const smooth = new Array(me.polygons.length).fill(false);
+            me.polygons.foreach_get("use_smooth", smooth);
+
+            const img = D.images.new("plain_img", 2, 2);
+            img.pixels.foreach_set([1, 0, 0, 0.5, 0, 1, 0, 0.5, 0, 0, 1, 0.5, 1, 1, 1, 0.5]);
+            const pixels = new Array(img.pixels.length).fill(0);
+            const pixels_ret = img.pixels.foreach_get(pixels);
+
+            ob.animation_data_create();
+            ob.animation_data.action = D.actions.new("plain_act");
+            const fc = ob.animation_data.action.fcurve_ensure_for_datablock(ob, "location", {index: 0});
+            fc.keyframe_points.add(2);
+            fc.keyframe_points.foreach_set("co", [1, 0, 24, 3]);
+            const keys = new Array(fc.keyframe_points.length * 2).fill(0);
+            fc.keyframe_points.foreach_get("co", keys);
+
+            const nan = code(() => me.vertices.foreach_set("co", [0, 0, NaN, 1, 0, 0, 0, 1, 0, 0, 0, 0]));
+            const inf = code(() => img.pixels.foreach_set([0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, Infinity]));
+            const not_seq = [
+              code(() => me.vertices.foreach_set("co", 5)),
+              code(() => me.vertices.foreach_get("co", {})),
+              code(() => img.pixels.foreach_set("nope")),
+              code(() => me.polygons.foreach_get("use_smooth", null)),
+            ];
+
+            const cube = D.meshes.new("bb_me");
+            cube.from_pydata(
+              [[-1, -1, -1], [-1, -1, 1], [-1, 1, 1], [-1, 1, -1],
+               [1, -1, -1], [1, -1, 1], [1, 1, 1], [1, 1, -1]],
+              [],
+              [[0, 1, 2, 3], [4, 7, 6, 5], [0, 4, 5, 1], [1, 5, 6, 2], [2, 6, 7, 3], [3, 7, 4, 0]]);
+            const box = D.objects.new("bb_ob", cube);
+            C.scene.collection.objects.link(box);
+            box.location = [10, 20, 30];
+            C.view_layer.update();
+            const bb = box.bound_box;
+            const corner = Matrix(box.matrix_world).matmul(Vector(bb[0]));
+
+            return {
+              co, co_ret: co_ret === undefined,
+              indices, indices_ret: indices_ret === undefined,
+              smooth,
+              pixels: pixels.map((n) => Math.round(n * 100) / 100), pixels_ret: pixels_ret === undefined,
+              keys,
+              nan, inf, not_seq,
+              bb_len: bb.length,
+              bb_corner_lens: bb.map((c) => c.length),
+              bb_corners: bb.map((c) => c.map((n) => Math.round(n * 1000) / 1000)),
+              corner: [corner.x, corner.y, corner.z],
+            };
+            "#,
+        );
+        assert_eq!(
+            out["co"],
+            json!([-1, -1, 0, 2, -1, 0, 2, 3, 0, -1, 3, 0]),
+            "float vertices: {out}"
+        );
+        assert_eq!(out["co_ret"], json!(true), "{out}");
+        assert_eq!(out["indices"], json!([0, 1]), "int material_index: {out}");
+        assert_eq!(out["indices_ret"], json!(true), "{out}");
+        assert_eq!(
+            out["smooth"],
+            json!([false, true]),
+            "bool use_smooth: {out}"
+        );
+        assert_eq!(
+            out["pixels"],
+            json!([1, 0, 0, 0.5, 0, 1, 0, 0.5, 0, 0, 1, 0.5, 1, 1, 1, 0.5]),
+            "dynamic Image.pixels: {out}"
+        );
+        assert_eq!(out["pixels_ret"], json!(true), "{out}");
+        assert_eq!(out["keys"], json!([1, 0, 24, 3]), "fcurve co: {out}");
+        assert!(
+            out["nan"].as_str().unwrap_or("").starts_with("RNA_VALUE"),
+            "NaN in a plain float array is refused: {out}"
+        );
+        assert!(
+            out["inf"].as_str().unwrap_or("").starts_with("RNA_VALUE"),
+            "Infinity in a plain float array is refused: {out}"
+        );
+        for message in out["not_seq"].as_array().expect("not_seq") {
+            let message = message.as_str().unwrap_or_else(|| panic!("{out}"));
+            assert!(
+                message.starts_with("TypeError: "),
+                "a non-sequence raises TypeError: {out}"
+            );
+        }
+        assert_eq!(out["bb_len"], json!(8), "8 bound_box corners: {out}");
+        assert_eq!(
+            out["bb_corner_lens"],
+            json!([3, 3, 3, 3, 3, 3, 3, 3]),
+            "{out}"
+        );
+        assert_eq!(
+            out["bb_corners"],
+            json!([
+                [-1, -1, -1],
+                [-1, -1, 1],
+                [-1, 1, 1],
+                [-1, 1, -1],
+                [1, -1, -1],
+                [1, -1, 1],
+                [1, 1, 1],
+                [1, 1, -1]
+            ]),
+            "Blender's unit-cube corner order: {out}"
+        );
+        assert_eq!(out["corner"], json!([9, 19, 29]), "{out}");
+    });
+}

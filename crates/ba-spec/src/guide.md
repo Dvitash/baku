@@ -1,5 +1,7 @@
 blender-agent (ba): reference
 
+Never write a .js file (not even in /tmp or a scratchpad) or reopen a source .blend twice: pipe inline via ba --session <name> script - <<'EOF' and edit the live session or saved .blend.
+
 Model
   One warm Blender 5.3 per named session, started by the first call. Same names, params,
   results and errors on CLI (ba render.frame --frame 12), MCP (render_frame, dots become _)
@@ -36,12 +38,15 @@ The loop
   open   session.open {path} | session.reset {width, height, fps}
   read   scene.inspect (counts, collections, cameras, lights, markers/shots, actions and ranges,
          armatures and controls, anchors, libraries; filters or detail: true for rows);
-         scene.object_inspect for one object (matrix, bounds, properties, drivers, F-curves)
+         scene.object_inspect for one object (matrix, bounds, properties, drivers, F-curves; no
+         detail param)
   append D.libraries.load | edit script.run (one per turn) | save session.save {path}
   look   render.contact_sheet {path}: labelled grid (default: the scene's shots, cameras or
-         sampled frames; cells.json says which; gutter = gap px)
+         sampled frames; cells.json says which; tile_width / tile_height, not width / height;
+         gutter = gap px)
   still  render.frame {path, preset: scene}, never downscaled
-  clip   render.sequence {out_dir, frame_start, frame_end, encode_mp4?}
+  clip   render.sequence {out_dir, frame_start, frame_end, encode_mp4: "clip.mp4"} — encode_mp4
+         is a string path, not a bool
   undo   snapshot.save before a risky edit | snapshot.diff | snapshot.restore
 
 Key signatures
@@ -71,7 +76,8 @@ Actions, slots, keys
   Hiding over time: key hide_render (what renders obey) or hide_viewport, not scale.
 
 Append from a library .blend
-  D.libraries.load(LIB)                      // names per collection, .catalogs, .assets
+  D.libraries.load(LIB)                      // names per collection, .catalogs, .assets; no 2nd
+                                             // arg to list, never {}
   const got = D.libraries.load(LIB, {collections: ['Hero']});
   C.scene.collection.children.link(got.collections[0]);   // nothing is instantiated for you
   {link: true, override: true} links and returns an editable override already in the scene: the
@@ -83,8 +89,9 @@ Append from a library .blend
 
 Blender 5.3 itself
   sockets: by name, never index. 5.x renamed: Subsurface Weight, Specular IOR Level, Emission
-  Color, Emission Strength (default 0). A polymorphic node repeats a name; the identifier picks
-  one: Mix A_Color / B_Color / Result_Color / Factor_Float.
+  Color, Emission Strength (default 0). A polymorphic node repeats a name: set
+  mix.data_type = 'RGBA', then mix.inputs.get('A') / .get('B') / outputs.get('Result') give the
+  enabled socket (A_Color, B_Color, Result_Color); .get('A_Color') is null.
   matrix_world: stale after location, rotation or scale writes until C.view_layer.update().
   EEVEE refraction (glass, water): material.use_raytrace_refraction and
   C.scene.eevee.use_raytracing both on; either off renders the surface black.
@@ -113,9 +120,9 @@ bpy to JS (same spelling otherwise: coll['name'], coll[0], ob['prop'], bpy.ops.x
   del ob['k']              ob['k'] = null
   ob['k'] = 2.0            new property INT; an existing FLOAT stays FLOAT
   ctrl['k'] = v            auto-tags the owner for drivers
-  foreach_get/_set         typed arrays on vertices, UVs, shape keys, Image.pixels,
-                           fcurve.keyframe_points (co = [f0, v0, ...]); bulk.mesh_upload,
-                           bulk.vertex_groups, bulk.vertex_group_weights
+  foreach_get/_set         typed arrays (fast path) or plain JS arrays, on vertices, UVs, shape
+                           keys, Image.pixels, fcurve.keyframe_points (co = [f0, v0, ...])
+  bulk.*                   bulk.mesh_upload, bulk.vertex_groups, bulk.vertex_group_weights
   CLI flags                snake_case as in the schema (--module_paths, --tile_width)
 
 Commands (34)
@@ -133,4 +140,5 @@ Errors and jobs
   Every command but job.* takes background: true, returns a job_id; job.wait blocks — never
   sleep or poll. A job holds its session; use another named one. A session uses the GPU when
   there is one; without it Cycles runs on the CPU and EEVEE/Workbench are refused (session.info
-  says why). Renders wait for a slot. Stop what you started (session.shutdown).
+  says why). Renders wait for a slot. Stop what you started: session.shutdown {} (no name
+  param).

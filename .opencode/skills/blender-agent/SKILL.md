@@ -5,6 +5,8 @@ description: Drive Blender 5.3 through blender-agent (ba) — open a .blend once
 
 # blender-agent
 
+Never write a `.js` file (not even in `/tmp` or a scratchpad) or reopen a source `.blend` twice: pipe inline via `ba --session <name> script - <<'EOF'` and edit the live session or saved `.blend`.
+
 `ba guide` is the reference; `ba describe <command>` and `ba search <words>` look commands up.
 The saved .blend is the source of truth: open a look once, append and pose, `session.save`,
 render, inspect the images; every later turn edits the live session (or reopens the saved
@@ -42,18 +44,21 @@ for an existing file or ESM module.
   1 open    session.open {path}; session.reset {width, height, fps} for an empty scene
   2 read    scene.inspect (counts, collections, cameras, lights, markers/shots, actions and
             ranges, armatures and controls, anchors, libraries; filters or detail: true for rows);
-            scene.object_inspect for one object (matrix, bounds, properties, drivers, F-curves)
+            scene.object_inspect for one object (matrix, bounds, properties, drivers, F-curves;
+            no detail param)
   3 append  D.libraries.load (below) — never bpy.ops.wm.append
   4 edit    one script.run per turn, D and C for bpy.data and bpy.context
   5 save    session.save {path}
   6 look    render.contact_sheet {path}: labelled grid (without frames/count/shots, the scene's
-            shots, cameras or sampled frames; cells.json says which; gutter = gap px)
+            shots, cameras or sampled frames; cells.json says which; tile_width/tile_height,
+            not width/height; gutter = gap px)
   7 still   render.frame {path, preset: scene}, never downscaled
-    clip    render.sequence {out_dir, frame_start, frame_end, encode_mp4?}
+    clip    render.sequence {out_dir, frame_start, frame_end, encode_mp4: "clip.mp4"} —
+            encode_mp4 is a string path, not a bool
 
 Read on open, or when session.info's file: {size, mtime} changed. After a successful edit do
 not re-read. Every command but job.* takes background: true and returns a job_id; job.wait
-blocks — never sleep or poll. Stop what you started: session.shutdown.
+blocks — never sleep or poll. Stop what you started: session.shutdown {} (no name param).
 
 An error carries {code, message, fix_hint, retryable, details?}; details.fix is the corrected
 call {cmd, params} or the accepted values {param, accepted}: apply it. A silent no-op fails at
@@ -70,8 +75,9 @@ const over = D.libraries.load(LIB, {collections: ['Hero'], link: true, override:
 // the reference; not_in_scene names what stayed in the file only
 ```
 
-Always name what to load (`collections`, `objects`, `materials`, ...); options alone list the
-file and load nothing, and an empty or flag-only selector throws. `{assets_only: true}` lists
+Always name what to load (`collections`, `objects`, `materials`, ...); `D.libraries.load(path)`
+with NO second arg lists, never `{}`. Options alone list the file and load nothing, and an
+empty or flag-only selector throws. `{assets_only: true}` lists
 filtered assets. `D.libraries.catalog(asset, 'cast/ada')` sets a catalog and returns
 `{id, path, simple_name, created}`; `D.libraries.catalog(asset)` reads it back, null when
 unmarked. Catalogs live in a file beside the .blend: save first, mark, save again.
@@ -97,8 +103,9 @@ Hide over time with hide_render (what renders obey) or hide_viewport, never scal
 ## Blender 5.3
 
   sockets by name, never by index. 5.x renamed: Subsurface Weight, Specular IOR Level, Emission
-  Color, Emission Strength (default 0). A polymorphic node repeats a name; the identifier picks
-  one: Mix A_Color / B_Color / Result_Color / Factor_Float.
+  Color, Emission Strength (default 0). A polymorphic node repeats a name: set
+  mix.data_type = 'RGBA', then mix.inputs.get('A') / .get('B') / outputs.get('Result') give the
+  enabled socket (A_Color, B_Color, Result_Color); .get('A_Color') is null.
   matrix_world: stale after location, rotation or scale writes until C.view_layer.update().
   EEVEE refraction (glass, water): material.use_raytrace_refraction and
   C.scene.eevee.use_raytracing both on; either off renders the surface black.
@@ -119,8 +126,9 @@ Hide over time with hide_render (what renders obey) or hide_viewport, never scal
   ob.matrix_world          flat 16 floats, column-major; Matrix(...) for m[r][c]
   f(k=v)                   f({k: v}): {index: 0, frame: 10}
   no overloading           v.add(u), v.sub(u), v.mul(s), v.dot(u), v.cross(u), m.matmul(n)
-  foreach_get/_set         typed arrays on vertices, UVs, shape keys, Image.pixels,
-                           fcurve.keyframe_points; bulk.mesh_upload, bulk.vertex_groups
+  foreach_get/_set         typed arrays (fast path) or plain JS arrays, on vertices, UVs, shape
+                           keys, Image.pixels, fcurve.keyframe_points
+  bulk.*                   bulk.mesh_upload, bulk.vertex_groups
   ctrl['k'] = v            auto-tags the owner for drivers
   CLI flags                snake_case as in the schema (--module_paths, --tile_width)
 
