@@ -218,7 +218,7 @@ fn fake_handle(
             }
             "render.frame" | "render.sequence" | "pool.prewarm" => Response::ok(
                 request.id.clone(),
-                json!({"ok": true, "worker_session": session_id, "preview_mode": "eevee_fast"}),
+                json!({"ok": true, "worker_session": session_id, "preset": "eevee_fast"}),
                 0.0,
             ),
             other => {

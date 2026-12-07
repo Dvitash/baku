@@ -200,7 +200,6 @@ fn config_json_roundtrip_defaults_and_env_overrides() {
         python_timeout_ms: 5678,
         idle_shutdown_secs: 42,
         log_level: "debug".into(),
-        preview_mode: "workbench".into(),
         inline_thumbnail_max_dim: 640,
         gl_shader_cache_size: 0,
         python_health: false,
@@ -259,7 +258,6 @@ fn config_json_roundtrip_defaults_and_env_overrides() {
         ("BLENDER_AGENT_PYTHON_TIMEOUT_MS", "12000"),
         ("BLENDER_AGENT_IDLE_SHUTDOWN_SECS", "0"),
         ("BLENDER_AGENT_LOG_LEVEL", "trace"),
-        ("BLENDER_AGENT_PREVIEW_MODE", "eevee_full"),
         ("BLENDER_AGENT_INLINE_THUMBNAIL_MAX_DIM", "512"),
     ];
     let mut config = BaConfig::default();
@@ -300,7 +298,6 @@ fn config_json_roundtrip_defaults_and_env_overrides() {
     assert_eq!(config.python_timeout_ms, 12000);
     assert_eq!(config.idle_shutdown_secs, 0);
     assert_eq!(config.log_level, "trace");
-    assert_eq!(config.preview_mode, "eevee_full");
     assert_eq!(config.inline_thumbnail_max_dim, 512);
 
     // An empty cache dir disables the cache; whitespace is trimmed.
@@ -369,7 +366,7 @@ fn config_json_roundtrip_defaults_and_env_overrides() {
     assert!(config.gpu_slots_for_cpu_renders);
     assert_eq!(config.gpu_wait_timeout_ms, 5000);
 
-    assert_eq!(ENV_OVERRIDES.len(), 22);
+    assert_eq!(ENV_OVERRIDES.len(), 21);
     assert!(BaConfig::config_path().ends_with("config.json"));
 
     let _ = fs::remove_dir_all(&dir);

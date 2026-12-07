@@ -415,21 +415,13 @@ impl McpServer {
         if name == SESSION_TOOL && self.sessions.is_some() {
             return Ok(self.use_session(object.get("arguments")));
         }
-        // A deprecated command name goes to the daemon unchanged, which runs its replacement
-        // and warns; the result is shaped by the replacement's tool.
-        let deprecated = ba_spec::deprecated::deprecated_command(name);
-        let entry = deprecated
-            .and_then(|(_, replacement)| self.tools.resolve(replacement))
-            .or_else(|| self.tools.resolve(name))
-            .ok_or_else(|| {
-                let error = self.unknown_command(name);
-                ProtocolError::invalid_params(format!("Unknown tool: {name}"))
-                    .with_data(error_value(&error, None))
-            })?;
+        let entry = self.tools.resolve(name).ok_or_else(|| {
+            let error = self.unknown_command(name);
+            ProtocolError::invalid_params(format!("Unknown tool: {name}"))
+                .with_data(error_value(&error, None))
+        })?;
         let spec = entry.spec.clone();
-        let command = deprecated
-            .map_or(spec.name.as_str(), |(old, _)| old)
-            .to_string();
+        let command = spec.name.clone();
 
         let arguments = match object.get("arguments") {
             None | Some(Value::Null) => json!({}),
@@ -578,7 +570,6 @@ impl McpServer {
                     }
                 })
                 .or_else(|| server_tool_describe(&name.replace('.', "_")))
-                .or_else(|| ba_spec::deprecated::describe_deprecated(name))
         };
         match lookup(command).or_else(|| command.strip_prefix("ba_").and_then(lookup)) {
             Some(value) => tool_text(&value),

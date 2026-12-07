@@ -61,7 +61,6 @@ fn handle_info(ctx: &mut CommandContext<'_>, params: &Value) -> Result<Value, Co
         "snapshots_count": ctx.state.snapshots.len(),
         "python": ctx.state.python_calls.summary(),
         "build": build_info(),
-        "deprecated_commands": crate::python_calls::deprecated_summary(),
     });
     if params.get("digest").and_then(Value::as_bool) == Some(true) {
         info["digest"] = scene_digest(ctx)?;

@@ -27,7 +27,6 @@ pub const ENV_OVERRIDES: &[&str] = &[
     "BLENDER_AGENT_PYTHON_TIMEOUT_MS",
     "BLENDER_AGENT_IDLE_SHUTDOWN_SECS",
     "BLENDER_AGENT_LOG_LEVEL",
-    "BLENDER_AGENT_PREVIEW_MODE",
     "BLENDER_AGENT_INLINE_THUMBNAIL_MAX_DIM",
     "BLENDER_AGENT_GL_SHADER_CACHE_SIZE",
     "BLENDER_AGENT_PYTHON_HEALTH",
@@ -168,8 +167,6 @@ pub struct BaConfig {
     pub idle_shutdown_secs: u64,
     /// Daemon log filter (error, warn, info, debug, trace).
     pub log_level: String,
-    /// Default preview fidelity: workbench, eevee_fast or eevee_full.
-    pub preview_mode: String,
     /// Maximum edge length for inline base64 PNG thumbnails.
     pub inline_thumbnail_max_dim: u32,
     /// Bytes daemons export as __GL_SHADER_DISK_CACHE_SIZE when it is unset and an NVIDIA driver is
@@ -213,7 +210,6 @@ impl Default for BaConfig {
             python_timeout_ms: 300_000,
             idle_shutdown_secs: 600,
             log_level: "info".to_string(),
-            preview_mode: "eevee_fast".to_string(),
             inline_thumbnail_max_dim: 320,
             gl_shader_cache_size: DEFAULT_GL_SHADER_CACHE_SIZE,
             python_health: true,
@@ -448,9 +444,6 @@ impl BaConfig {
         }
         if let Some(value) = clean(&mut get, "BLENDER_AGENT_LOG_LEVEL") {
             self.log_level = require_non_empty("BLENDER_AGENT_LOG_LEVEL", value)?;
-        }
-        if let Some(value) = clean(&mut get, "BLENDER_AGENT_PREVIEW_MODE") {
-            self.preview_mode = require_non_empty("BLENDER_AGENT_PREVIEW_MODE", value)?;
         }
         if let Some(value) = clean(&mut get, "BLENDER_AGENT_INLINE_THUMBNAIL_MAX_DIM") {
             self.inline_thumbnail_max_dim =

@@ -462,7 +462,7 @@ fn core_command_parameter_contracts() {
     assert_err("config.set", json!({"values": []}), "expected type object");
     assert_ok(
         "config.set",
-        json!({"values": {"pool_size": 4, "preview_mode": "workbench"}}),
+        json!({"values": {"pool_size": 4, "log_level": "debug"}}),
     );
     assert_err("config.reset", json!({"keys": ["nope"]}), "must be one of");
     assert_err(
@@ -470,7 +470,7 @@ fn core_command_parameter_contracts() {
         json!({"keys": ["log_level", "log_level"]}),
         "duplicate item",
     );
-    assert_ok("config.reset", json!({"keys": ["preview_mode"]}));
+    assert_ok("config.reset", json!({"keys": ["log_level"]}));
     assert_ok("config.reset", json!({}));
 
     // job.*

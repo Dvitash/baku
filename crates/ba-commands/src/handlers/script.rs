@@ -695,12 +695,6 @@ __rna.global("bpy", Object.freeze({ data: __D, context: __C, ops: __rna.hi(Objec
             .into_iter()
             .filter(|name| ctx.registered_commands.contains(name))
             .filter(|name| name != "script.run" && !name.starts_with("job."))
-            // Deprecated names stay callable as ba.<old>(...), running the replacement.
-            .chain(
-                ba_spec::deprecated::DEPRECATED_COMMANDS
-                    .iter()
-                    .map(|(old, _)| old.to_string()),
-            )
             .collect();
 
         let shape = Shape {
@@ -916,8 +910,6 @@ __rna.global("bpy", Object.freeze({ data: __D, context: __C, ops: __rna.hi(Objec
             record(stats, cmd, &result, location, started);
             return result;
         }
-        let alias = crate::resolve_deprecated(&ctx.state.session_id, cmd, &mut params, ctx.config);
-        let cmd = alias.as_ref().map_or(cmd, |(replacement, _)| replacement);
         let result = ba_spec::deprecated::canonicalize(cmd, &mut params)
             .map_err(|message| {
                 CommandError::new(
@@ -929,11 +921,6 @@ __rna.global("bpy", Object.freeze({ data: __D, context: __C, ops: __rna.hi(Objec
                 ))
             })
             .and_then(|warnings| {
-                let warnings: Vec<String> = alias
-                    .map(|(_, warning)| warning)
-                    .into_iter()
-                    .chain(warnings)
-                    .collect();
                 // The program gets full results; a call can still ask for the compact one.
                 if params.get("detail").is_none()
                     && ctx.registry.get(cmd).is_some_and(ba_spec::accepts_detail)

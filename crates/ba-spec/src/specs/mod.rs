@@ -113,11 +113,7 @@ pub fn all_specs() -> Vec<CommandSpec> {
 /// Declare the result's `warnings` on commands that accept deprecated parameter names (see
 /// [`crate::deprecated`]); the daemon reports each old name used there.
 fn with_deprecation_warnings(mut spec: CommandSpec) -> CommandSpec {
-    // Job-key entries ("*") answer with a job record when they submit one, not this result.
-    let replaces = crate::deprecated::DEPRECATED_COMMANDS
-        .iter()
-        .any(|(_, new)| *new == spec.name);
-    if !replaces && crate::deprecated::for_command(&spec.name).next().is_none() {
+    if crate::deprecated::for_command(&spec.name).next().is_none() {
         return spec;
     }
     let schema = &mut spec.result_schema;

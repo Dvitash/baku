@@ -40,7 +40,6 @@ pub const KEYS: &[&str] = &[
     "python_timeout_ms",
     "idle_shutdown_secs",
     "log_level",
-    "preview_mode",
     "inline_thumbnail_max_dim",
     "gl_shader_cache_size",
     "python_health",
@@ -66,7 +65,6 @@ pub const ENV_KEYS: &[(&str, &str)] = &[
     ("BLENDER_AGENT_PYTHON_TIMEOUT_MS", "python_timeout_ms"),
     ("BLENDER_AGENT_IDLE_SHUTDOWN_SECS", "idle_shutdown_secs"),
     ("BLENDER_AGENT_LOG_LEVEL", "log_level"),
-    ("BLENDER_AGENT_PREVIEW_MODE", "preview_mode"),
     (
         "BLENDER_AGENT_INLINE_THUMBNAIL_MAX_DIM",
         "inline_thumbnail_max_dim",
@@ -327,9 +325,6 @@ pub fn apply_update(cfg: &mut BaConfig, key: &str, value: &Value) -> Result<(), 
         "idle_shutdown_secs" => cfg.idle_shutdown_secs = as_number(key, value, 0, 604_800)?,
         "log_level" => {
             cfg.log_level = as_choice(key, value, &["trace", "debug", "info", "warn", "error"])?
-        }
-        "preview_mode" => {
-            cfg.preview_mode = as_choice(key, value, &["workbench", "eevee_fast", "eevee_full"])?
         }
         "inline_thumbnail_max_dim" => {
             cfg.inline_thumbnail_max_dim = as_number(key, value, 16, 2048)? as u32
@@ -866,7 +861,7 @@ mod tests {
         let mode = fs::metadata(&path).unwrap().permissions().mode() & 0o777;
         assert_eq!(mode, 0o600);
 
-        let writers: Vec<_> = ["max_workers", "gpu_slots", "preview_mode", "log_level"]
+        let writers: Vec<_> = ["max_workers", "gpu_slots", "log_level"]
             .into_iter()
             .map(|key| {
                 let (path, cfg) = (path.clone(), cfg.clone());
@@ -885,7 +880,7 @@ mod tests {
             assert!(on_disk.get(key).is_some(), "{key} lost: {on_disk}");
         }
         assert_eq!(on_disk["gpu_slots"], 4);
-        assert_eq!(on_disk["preview_mode"], json!(cfg.preview_mode));
+        assert_eq!(on_disk["log_level"], json!(cfg.log_level));
 
         persist_keys_to(&path, &cfg, &[], &["pool_size", "max_workers"]).unwrap();
         let on_disk: Value = serde_json::from_str(&fs::read_to_string(&path).unwrap()).unwrap();
@@ -919,13 +914,13 @@ mod tests {
             "BLENDER_AGENT_POOL_SIZE" => Some("9".to_string()),
             "BLENDER_AGENT_IDLE_SHUTDOWN_SECS" => Some("0".to_string()),
             "BLENDER_AGENT_PREWARM_SHADERS" => Some("yes".to_string()),
-            "BLENDER_AGENT_PREVIEW_MODE" => Some("workbench".to_string()),
+            "BLENDER_AGENT_LOG_LEVEL" => Some("debug".to_string()),
             _ => None,
         });
         assert_eq!(cfg.pool_size, 9);
         assert_eq!(cfg.idle_shutdown_secs, 0);
         assert!(cfg.prewarm_shaders);
-        assert_eq!(cfg.preview_mode, "workbench");
+        assert_eq!(cfg.log_level, "debug");
         assert_eq!(applied["BLENDER_AGENT_POOL_SIZE"], "9");
         assert_eq!(applied.len(), 4);
     }
@@ -934,10 +929,10 @@ mod tests {
     fn updates_parse_all_documented_forms() {
         // The documented multi-key form ("values") is the one the daemon used to reject.
         let values = parse_updates(&json!({
-            "values": {"preview_mode": "workbench", "inline_thumbnail_max_dim": 512}
+            "values": {"log_level": "debug", "inline_thumbnail_max_dim": 512}
         }))
         .unwrap();
-        assert_eq!(values["preview_mode"], json!("workbench"));
+        assert_eq!(values["log_level"], json!("debug"));
         assert_eq!(values["inline_thumbnail_max_dim"], json!(512));
         assert_eq!(values.len(), 2);
 
@@ -994,14 +989,14 @@ mod tests {
     fn reset_keys_restores_selected_defaults() {
         let mut cfg = BaConfig {
             pool_size: 12,
-            preview_mode: "workbench".into(),
+            log_level: "debug".into(),
             ..BaConfig::default()
         };
         reset_keys(&mut cfg, Some(&["pool_size".to_string()])).unwrap();
         assert_eq!(cfg.pool_size, BaConfig::default().pool_size);
-        assert_eq!(cfg.preview_mode, "workbench");
+        assert_eq!(cfg.log_level, "debug");
         reset_keys(&mut cfg, None).unwrap();
-        assert_eq!(cfg.preview_mode, BaConfig::default().preview_mode);
+        assert_eq!(cfg.log_level, BaConfig::default().log_level);
         assert!(reset_keys(&mut cfg, Some(&["bogus".to_string()])).is_err());
     }
 
@@ -1017,11 +1012,11 @@ mod tests {
     fn persist_reset_empty_file_parent_perms_and_mixed_updates() {
         let mixed = parse_updates(&json!({
             "values": {"pool_size": 3},
-            "preview_mode": "workbench",
+            "log_level": "debug",
         }))
         .unwrap();
         assert_eq!(mixed.get("pool_size"), Some(&json!(3)));
-        assert_eq!(mixed.get("preview_mode"), Some(&json!("workbench")));
+        assert_eq!(mixed.get("log_level"), Some(&json!("debug")));
 
         let dir = std::env::temp_dir().join(format!("ba-cfg-edge-{}", std::process::id()));
         let _ = fs::remove_dir_all(&dir);
@@ -1030,7 +1025,7 @@ mod tests {
         let path = dir.join("config.json");
 
         // Removing keys from a non-existent file does not create a file.
-        let bytes = persist_keys_to(&path, &BaConfig::default(), &[], &["preview_mode"]).unwrap();
+        let bytes = persist_keys_to(&path, &BaConfig::default(), &[], &["log_level"]).unwrap();
         assert_eq!(bytes, 0);
         assert!(!path.exists());
 

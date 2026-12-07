@@ -1,6 +1,6 @@
 //! Every command the guide names exists: a dotted name whose first part is a command group
-//! (render.frame, ba.render.frame) must be a registered command and not a deprecated one, and
-//! every config key it names (after "config ") must be one config.get returns.
+//! (render.frame, ba.render.frame) must be a registered command, and every config key it names
+//! (after "config ") must be one config.get returns.
 
 use ba_spec::SpecRegistry;
 use ba_spec::guide::{config_keys, guide};
@@ -22,8 +22,7 @@ fn every_command_the_guide_names_exists() {
         let Some((group, _)) = name.split_once('.') else {
             continue;
         };
-        let deprecated = ba_spec::deprecated::deprecated_command(name).is_some();
-        if (groups.contains(&group) || deprecated) && (registry.get(name).is_none() || deprecated) {
+        if groups.contains(&group) && registry.get(name).is_none() {
             missing.push(name.to_string());
         }
     }

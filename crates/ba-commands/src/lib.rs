@@ -132,28 +132,6 @@ impl Default for HandlerRegistry {
     }
 }
 
-/// A deprecated command name (ba_spec::deprecated::DEPRECATED_COMMANDS) as the daemon runs it:
-/// `params` mapped to the replacement's, the use counted for session.info, and
-/// (replacement, warning) returned. None for every other command.
-pub fn resolve_deprecated(
-    session: &str,
-    cmd: &str,
-    params: &mut Value,
-    config: &BaConfig,
-) -> Option<(&'static str, String)> {
-    // render.preview without a mode rendered config.preview_mode.
-    if cmd == "render.preview"
-        && let Some(object) = params.as_object_mut()
-        && !object.contains_key("preset")
-        && !object.contains_key("preview_mode")
-    {
-        object.insert("preset".into(), Value::String(config.preview_mode.clone()));
-    }
-    let alias = ba_spec::deprecated::resolve_command(cmd, params)?;
-    python_calls::record_deprecated(session, cmd, alias.0);
-    Some(alias)
-}
-
 /// A mutating command called in its report-only mode leaves the session clean.
 fn is_dry_run(cmd: &str, params: &Value) -> bool {
     match cmd {
@@ -161,30 +139,5 @@ fn is_dry_run(cmd: &str, params: &Value) -> bool {
         // render.configure without params only reports the current settings.
         "render.configure" => params.as_object().is_some_and(|p| p.is_empty()),
         _ => false,
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use serde_json::json;
-
-    #[test]
-    fn render_preview_alias_renders_a_preview_preset() {
-        let config = BaConfig {
-            preview_mode: "workbench".into(),
-            ..BaConfig::default()
-        };
-        let mut params = json!({"width": 64});
-        let (replacement, _) =
-            resolve_deprecated("s", "render.preview", &mut params, &config).unwrap();
-        assert_eq!(replacement, "render.frame");
-        assert_eq!(params, json!({"width": 64, "preset": "workbench"}));
-        // An explicit mode wins and becomes the preset.
-        let mut params = json!({"preview_mode": "eevee_full"});
-        resolve_deprecated("s", "render.preview", &mut params, &config).unwrap();
-        ba_spec::deprecated::canonicalize(replacement, &mut params).unwrap();
-        assert_eq!(params, json!({"preset": "eevee_full"}));
-        assert!(resolve_deprecated("s", "render.frame", &mut params, &config).is_none());
     }
 }

@@ -72,31 +72,6 @@ impl PythonCalls {
     }
 }
 
-/// Calls of deprecated command names (ba_spec::deprecated::DEPRECATED_COMMANDS) in this
-/// process (one daemon = one session), by old name. Recorded where the alias is resolved, before
-/// the replacement runs.
-static DEPRECATED: std::sync::Mutex<BTreeMap<String, u64>> = std::sync::Mutex::new(BTreeMap::new());
-
-/// Count one call of deprecated command `command` and append its record to the log.
-pub fn record_deprecated(session: &str, command: &str, replacement: &str) {
-    *DEPRECATED
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .entry(command.to_string())
-        .or_default() += 1;
-    let ts = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map(|d| (d.as_secs_f64() * 1000.0).round() / 1000.0)
-        .unwrap_or(0.0);
-    let line = json!({"ts": ts, "session": session, "command": command, "deprecated": replacement});
-    append(&default_log(), &line);
-}
-
-/// Deprecated command names called in this session, with counts.
-pub fn deprecated_summary() -> Value {
-    json!(*DEPRECATED.lock().unwrap_or_else(|e| e.into_inner()))
-}
-
 /// The log file: `python-calls.jsonl` in the persistent state dir
 /// ([`ba_protocol::platform::state_dir`], e.g. `~/.local/state/blender-agent`), so it survives reboots.
 pub fn default_log() -> PathBuf {

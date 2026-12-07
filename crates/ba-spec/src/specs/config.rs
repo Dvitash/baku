@@ -1,7 +1,7 @@
 use crate::schema::{CommandExample, CommandPlane, CommandSpec};
 use serde_json::{Value, json};
 
-const CONFIG_KEYS: [&str; 22] = [
+const CONFIG_KEYS: [&str; 21] = [
     "gpu",
     "default_engine",
     "cycles_device",
@@ -13,7 +13,6 @@ const CONFIG_KEYS: [&str; 22] = [
     "python_timeout_ms",
     "idle_shutdown_secs",
     "log_level",
-    "preview_mode",
     "inline_thumbnail_max_dim",
     "gl_shader_cache_size",
     "python_health",
@@ -87,11 +86,6 @@ fn config_properties() -> Value {
             "type": "string",
             "enum": ["error", "warn", "info", "debug", "trace"],
             "description": "Daemon log verbosity."
-        },
-        "preview_mode": {
-            "type": "string",
-            "enum": ["workbench", "eevee_fast", "eevee_full"],
-            "description": "Preset of the deprecated render.preview alias when it passes none: workbench (solid shading, fastest), eevee_fast (EEVEE, subdivision simplified), eevee_full (production fidelity)."
         },
         "inline_thumbnail_max_dim": {
             "type": "integer",
@@ -206,9 +200,9 @@ pub fn specs() -> Vec<CommandSpec> {
         CommandSpec {
             name: "config.set".into(),
             category: "config".into(),
-            summary: "Set this session daemon's configuration values (preview mode, timeouts, GPU slots, pool size, ...); persist: true also saves them for future daemons. Use render.configure for the scene's own render settings.".into(),
-            description: "Applies a partial map of configuration keys to the running daemon. By default the change lasts for this session only and the config file is untouched; persist: true also merges just the keys set here into the user config file (other keys in the file stay as they are) so newly spawned daemons on this machine inherit them. Unlisted keys are unchanged; values are validated against the documented types and ranges. Runtime effects depend on the key: timeouts/log level/preview mode/thumbnail size apply immediately, pool_size and prewarm_shaders affect the supervisor's warm pool, and cache_dir/idle_shutdown_secs/default engine/device only reach new daemons through the file (persist: true). Changing default_engine does NOT retarget the currently open scene's render engine.".into(),
-            when_to_use: "Use to tune the environment once (for example preview_mode=workbench, python_timeout_ms=1800000) rather than repeating per-command parameters. Use render.configure for the active scene's engine/resolution/samples; use pool.scale to change pool size right now; use config.reset to undo overrides.".into(),
+            summary: "Set this session daemon's configuration values (timeouts, GPU slots, pool size, ...); persist: true also saves them for future daemons. Use render.configure for the scene's own render settings.".into(),
+            description: "Applies a partial map of configuration keys to the running daemon. By default the change lasts for this session only and the config file is untouched; persist: true also merges just the keys set here into the user config file (other keys in the file stay as they are) so newly spawned daemons on this machine inherit them. Unlisted keys are unchanged; values are validated against the documented types and ranges. Runtime effects depend on the key: timeouts/log level/thumbnail size apply immediately, pool_size and prewarm_shaders affect the supervisor's warm pool, and cache_dir/idle_shutdown_secs/default engine/device only reach new daemons through the file (persist: true). Changing default_engine does NOT retarget the currently open scene's render engine.".into(),
+            when_to_use: "Use to tune the environment once (for example python_timeout_ms=1800000, gpu_slots=2) rather than repeating per-command parameters. Use render.configure for the active scene's engine/resolution/samples; use pool.scale to change pool size right now; use config.reset to undo overrides.".into(),
             side_effects: "Mutates the live config of this session daemon. With persist: true, also writes the set keys into the user config file (for example ~/.config/blender-agent/config.json), where they outlive this daemon and apply to every new daemon on the machine. Some changes (pool size, prewarm, cache dir) trigger supervisor work or only affect future daemons; none of them alter scene data.".into(),
             cost_hint: "Cheap; changing pool settings may start or stop workers.".into(),
             params_schema: {
@@ -258,7 +252,7 @@ pub fn specs() -> Vec<CommandSpec> {
                 "required": ["updated", "config"]
             }),
             examples: vec![
-                CommandExample { params: json!({"values": {"preview_mode": "workbench", "inline_thumbnail_max_dim": 512}}), note: "Faster previews and larger inline thumbnails.".into() },
+                CommandExample { params: json!({"values": {"log_level": "debug", "inline_thumbnail_max_dim": 512}}), note: "Verbose logs and larger inline thumbnails.".into() },
                 CommandExample { params: json!({"values": {"python_timeout_ms": 1800000, "idle_shutdown_secs": 0}}), note: "Allow 30-minute Python jobs and keep the daemon alive.".into() },
             ],
             mutating: true,
@@ -298,7 +292,7 @@ pub fn specs() -> Vec<CommandSpec> {
             }),
             examples: vec![
                 CommandExample { params: json!({}), note: "Reset every configuration key to defaults.".into() },
-                CommandExample { params: json!({"keys": ["preview_mode", "python_timeout_ms"]}), note: "Reset only the preview mode and Python timeout.".into() },
+                CommandExample { params: json!({"keys": ["log_level", "python_timeout_ms"]}), note: "Reset only the log level and Python timeout.".into() },
             ],
             mutating: true,
             returns_image: false,

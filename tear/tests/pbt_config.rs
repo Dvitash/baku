@@ -5,9 +5,9 @@
 //! - BaConfig is JSON with every field defaulted: save_to then load_file round-trips any config,
 //!   the file is pretty JSON with a trailing newline, a missing/blank file is the default, a
 //!   missing field takes its default and an unknown field is ignored.
-//! - ENV_OVERRIDES lists, in order, the 22 canonical BLENDER_AGENT_* variables mapped by name to
+//! - ENV_OVERRIDES lists, in order, the 21 canonical BLENDER_AGENT_* variables mapped by name to
 //!   gpu, default_engine, cycles_device, pool_size, max_workers, prewarm_shaders, cache_dir,
-//!   default_timeout_ms, python_timeout_ms, idle_shutdown_secs, log_level, preview_mode,
+//!   default_timeout_ms, python_timeout_ms, idle_shutdown_secs, log_level,
 //!   inline_thumbnail_max_dim, gl_shader_cache_size, python_health, gpu_slots,
 //!   gpu_min_free_mib, gpu_slot_prefix, gpu_slots_for_cpu_renders, gpu_wait_timeout_ms,
 //!   script_max_source_bytes and script_module_paths (the platform's path list, empty entries
@@ -115,7 +115,6 @@ const KEYS: &[KeySpec] = &[
         Kind::U64,
     ),
     key("BLENDER_AGENT_LOG_LEVEL", "log_level", Kind::Text),
-    key("BLENDER_AGENT_PREVIEW_MODE", "preview_mode", Kind::Text),
     key(
         "BLENDER_AGENT_INLINE_THUMBNAIL_MAX_DIM",
         "inline_thumbnail_max_dim",
@@ -205,7 +204,6 @@ fn reference_default(env: &str) -> RefValue {
         "BLENDER_AGENT_PYTHON_TIMEOUT_MS" => RefValue::UInt(300_000),
         "BLENDER_AGENT_IDLE_SHUTDOWN_SECS" => RefValue::UInt(600),
         "BLENDER_AGENT_LOG_LEVEL" => RefValue::Text("info".to_string()),
-        "BLENDER_AGENT_PREVIEW_MODE" => RefValue::Text("eevee_fast".to_string()),
         "BLENDER_AGENT_INLINE_THUMBNAIL_MAX_DIM" => RefValue::UInt(320),
         "BLENDER_AGENT_GL_SHADER_CACHE_SIZE" => RefValue::UInt(4 * 1024 * 1024 * 1024),
         "BLENDER_AGENT_PYTHON_HEALTH" => RefValue::Bool(true),
@@ -233,7 +231,6 @@ fn field(config: &BaConfig, env: &str) -> RefValue {
         "BLENDER_AGENT_PYTHON_TIMEOUT_MS" => RefValue::UInt(config.python_timeout_ms),
         "BLENDER_AGENT_IDLE_SHUTDOWN_SECS" => RefValue::UInt(config.idle_shutdown_secs),
         "BLENDER_AGENT_LOG_LEVEL" => RefValue::Text(config.log_level.clone()),
-        "BLENDER_AGENT_PREVIEW_MODE" => RefValue::Text(config.preview_mode.clone()),
         "BLENDER_AGENT_INLINE_THUMBNAIL_MAX_DIM" => {
             RefValue::UInt(u64::from(config.inline_thumbnail_max_dim))
         }
@@ -463,7 +460,6 @@ fn config_gen() -> Gen<BaConfig> {
         r#gen::tuple((
             r#gen::u64_range(0..=u64::MAX),
             text(),
-            text(),
             r#gen::u32_range(0..=u32::MAX),
         )),
         r#gen::tuple((
@@ -484,7 +480,7 @@ fn config_gen() -> Gen<BaConfig> {
         |(
             (gpu, default_engine, cycles_device, pool_size, max_workers),
             (prewarm_shaders, cache_dir, default_timeout_ms, python_timeout_ms),
-            (idle_shutdown_secs, log_level, preview_mode, inline_thumbnail_max_dim),
+            (idle_shutdown_secs, log_level, inline_thumbnail_max_dim),
             (gl_shader_cache_size, python_health, gpu_wait_timeout_ms),
             (
                 gpu_slots,
@@ -507,7 +503,6 @@ fn config_gen() -> Gen<BaConfig> {
             python_timeout_ms,
             idle_shutdown_secs,
             log_level,
-            preview_mode,
             inline_thumbnail_max_dim,
             gl_shader_cache_size,
             python_health,

@@ -863,7 +863,7 @@ mod tests {
 
     #[test]
     fn deprecated_names_validate_as_canonical_and_pass_through() {
-        let spec = ba_spec::SpecRegistry::find_command("render.frame").unwrap();
+        let spec = ba_spec::SpecRegistry::find_command("render.contact_sheet").unwrap();
         let params = coerce_params(&spec, &tokens(&["--preview_mode", "eevee_fast"])).unwrap();
         assert_eq!(
             params,

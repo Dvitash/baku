@@ -87,7 +87,7 @@ fn all_93_specs_match_handlers_and_dispatch_gpu_free() {
         ("session.info", json!({})),
         ("session.reset", json!({})),
         ("config.get", json!({})),
-        ("config.set", json!({"preview_mode": "eevee_fast"})),
+        ("config.set", json!({"log_level": "debug"})),
         ("config.reset", json!({})),
         ("schema.search", json!({"query": "Principled", "limit": 5})),
         (

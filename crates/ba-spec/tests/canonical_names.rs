@@ -80,30 +80,6 @@ fn deprecated_names_are_hidden_and_point_at_listed_names() {
     }
 }
 
-#[test]
-fn deprecated_commands_are_hidden_aliases_of_listed_commands() {
-    let specs = all_specs();
-    for (old, new) in ba_spec::deprecated::DEPRECATED_COMMANDS {
-        assert!(
-            specs.iter().all(|spec| spec.name != *old),
-            "deprecated {old} is still listed"
-        );
-        let spec = specs
-            .iter()
-            .find(|spec| spec.name == *new)
-            .unwrap_or_else(|| panic!("{old}: replacement {new} is not a command"));
-        assert_eq!(ba_spec::deprecated::replacement(old), Some(*new));
-        let mut params = serde_json::json!({});
-        let (replacement, warning) =
-            ba_spec::deprecated::resolve_command(old, &mut params).expect("alias");
-        assert_eq!(replacement, *new);
-        assert!(warning.contains(new), "{warning}");
-        let mut warnings = Vec::new();
-        property(&spec.result_schema, "warnings", &mut warnings);
-        assert!(!warnings.is_empty(), "{new}: result needs warnings");
-    }
-}
-
 /// Every property schema under `schema` with its dotted path.
 fn walk<'a>(schema: &'a Value, path: String, out: &mut Vec<(String, &'a Value)>) {
     if let Some(properties) = schema.get("properties").and_then(Value::as_object) {

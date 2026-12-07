@@ -1506,17 +1506,6 @@ fn rs09_rig_and_anim_in_process() {
         1e-4,
         "ball x at the current frame",
     );
-    // The deprecated anim.pose_eval maps onto these rows.
-    let mut alias = json!({"frame": 11, "objects": ["Ball"]});
-    let (command, _) = ba_spec::deprecated::resolve_command("anim.pose_eval", &mut alias).unwrap();
-    let mapped = ok(command, alias, &engine, &mut state, &mut cfg);
-    approx(
-        num(&obj(&mapped["frames"][0], "Ball")["local_location"][0]),
-        5.0,
-        1e-4,
-        "alias ball x",
-    );
-
     expect_err(
         "scene.object_inspect",
         json!({"frames": [3], "objects": ["MissingObject"]}),

@@ -79,18 +79,10 @@ fn scenario(socket: &Path, config_path: &Path) {
     assert_eq!(live["config"]["gpu_slot_prefix"], "/tmp/env-prefix");
 
     // Default: session-scoped, the file stays byte-identical.
-    let set = call(
-        &mut client,
-        "config.set",
-        json!({"preview_mode": "workbench"}),
-    );
+    let set = call(&mut client, "config.set", json!({"log_level": "debug"}));
     assert_eq!(set["persisted"], false);
-    assert_eq!(set["config"]["preview_mode"], "workbench");
-    let reset = call(
-        &mut client,
-        "config.reset",
-        json!({"keys": ["preview_mode"]}),
-    );
+    assert_eq!(set["config"]["log_level"], "debug");
+    let reset = call(&mut client, "config.reset", json!({"keys": ["log_level"]}));
     assert_eq!(reset["persisted"], false);
     let all = call(&mut client, "config.reset", json!({}));
     assert_eq!(all["persisted"], false);

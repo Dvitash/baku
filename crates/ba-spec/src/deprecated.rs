@@ -28,88 +28,8 @@ const fn rename(
 }
 
 /// Still accepted because the kit calls them; nothing else is.
-pub const DEPRECATED_PARAMS: &[DeprecatedParam] = &[
-    rename("render.frame", "preview_mode", "preset"),
-    rename("render.contact_sheet", "preview_mode", "preset"),
-];
-
-/// Whole commands replaced by another: (old, replacement). Only the replacement is listed
-/// (`ba commands`, `ba search`, MCP tools/list, the specs); the old name stays callable as a
-/// hidden alias that runs the replacement with the old parameters mapped
-/// ([`resolve_command`]), and the result carries a warning naming the replacement. The
-/// daemon counts each use by name (session.info).
-pub const DEPRECATED_COMMANDS: &[(&str, &str)] = &[
-    ("camera.visible", "camera.project"),
-    ("render.preview", "render.frame"),
-    ("anim.pose_eval", "scene.object_inspect"),
-];
-
-/// The command that replaces deprecated command `command` (dotted, or its MCP tool name).
-pub fn replacement(command: &str) -> Option<&'static str> {
-    deprecated_command(command).map(|(_, new)| new)
-}
-
-/// The (old, replacement) entry of deprecated command `name` (dotted, or its MCP tool name).
-pub fn deprecated_command(name: &str) -> Option<(&'static str, &'static str)> {
-    DEPRECATED_COMMANDS
-        .iter()
-        .find(|(old, _)| *old == name || old.replace('.', "_") == name)
-        .copied()
-}
-
-/// What `ba describe` and the MCP describe tool say for a deprecated command name.
-pub fn describe_deprecated(name: &str) -> Option<Value> {
-    let (old, new) = deprecated_command(name)?;
-    Some(json!({
-        "command": old,
-        "deprecated": true,
-        "replacement": new,
-        "message": command_warning(old, new),
-    }))
-}
-
-/// The old command's parameters as its replacement takes them (renamed keys are in
-/// [`DEPRECATED_PARAMS`] of the replacement).
-fn alias_params(old: &str, params: &mut Map<String, Value>) {
-    // render.preview always rendered a preview preset; without one, eevee_fast (the daemon
-    // passes config.preview_mode instead, see ba_commands::resolve_deprecated).
-    if old == "render.preview"
-        && !params.contains_key("preset")
-        && !params.contains_key("preview_mode")
-    {
-        params.insert("preset".into(), json!("eevee_fast"));
-    }
-    // anim.pose_eval took one (sub)frame and always returned rows.
-    if old == "anim.pose_eval" {
-        let frame = params.remove("frame");
-        params.insert(
-            "frames".into(),
-            frame.map_or_else(|| json!([]), |f| json!([f])),
-        );
-        params.entry("objects").or_insert_with(|| json!([]));
-    }
-}
-
-/// The warning for a call of deprecated command `old`.
-pub fn command_warning(old: &str, replacement: &str) -> String {
-    format!("'{old}' is deprecated; call '{replacement}' instead.")
-}
-
-/// When `command` is a deprecated alias: rewrite `params` for its replacement and return
-/// (replacement, warning). Callers dispatch the replacement and attach the warning.
-pub fn resolve_command(command: &str, params: &mut Value) -> Option<(&'static str, String)> {
-    let (old, new) = DEPRECATED_COMMANDS
-        .iter()
-        .find(|(old, _)| *old == command)
-        .copied()?;
-    if params.is_null() {
-        *params = json!({});
-    }
-    if let Some(object) = params.as_object_mut() {
-        alias_params(old, object);
-    }
-    Some((new, command_warning(old, new)))
-}
+pub const DEPRECATED_PARAMS: &[DeprecatedParam] =
+    &[rename("render.contact_sheet", "preview_mode", "preset")];
 
 /// The deprecated names of `command`.
 pub fn for_command(command: &str) -> impl Iterator<Item = &'static DeprecatedParam> + '_ {
@@ -180,7 +100,7 @@ mod tests {
     #[test]
     fn renames_and_warns() {
         let mut params = json!({"preview_mode": "eevee_fast"});
-        let warnings = canonicalize("render.frame", &mut params).unwrap();
+        let warnings = canonicalize("render.contact_sheet", &mut params).unwrap();
         assert_eq!(params, json!({"preset": "eevee_fast"}));
         assert_eq!(
             warnings,
@@ -191,7 +111,7 @@ mod tests {
     #[test]
     fn both_names_is_an_error() {
         let mut params = json!({"preview_mode": "eevee_fast", "preset": "workbench"});
-        let error = canonicalize("render.frame", &mut params).unwrap_err();
+        let error = canonicalize("render.contact_sheet", &mut params).unwrap_err();
         assert!(error.contains("pass only 'preset'"), "{error}");
     }
 
@@ -199,18 +119,14 @@ mod tests {
     fn canonical_names_pass_untouched() {
         let mut params = json!({"preset": "workbench"});
         assert!(
-            canonicalize("render.frame", &mut params)
+            canonicalize("render.contact_sheet", &mut params)
                 .unwrap()
                 .is_empty()
         );
         assert_eq!(params, json!({"preset": "workbench"}));
         // Another command's old name is not rewritten here.
         let mut other = json!({"preview_mode": "workbench"});
-        assert!(
-            canonicalize("render.sequence", &mut other)
-                .unwrap()
-                .is_empty()
-        );
+        assert!(canonicalize("render.frame", &mut other).unwrap().is_empty());
         assert_eq!(other, json!({"preview_mode": "workbench"}));
     }
 
