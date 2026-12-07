@@ -70,10 +70,7 @@ fn diff_samples_and_frame_camera() {
     assert_eq!(fields, ["location"], "{diff}");
 
     // scene.inspect / scene.validate: the samples of the active engine.
-    ok(
-        "render.configure",
-        json!({"engine": "CYCLES", "cycles_device": "CPU"}),
-    );
+    ok("render.configure", json!({"engine": "CYCLES"}));
     ok(
         "rna.set",
         json!({"path": "scene.cycles.samples", "value": 512}),

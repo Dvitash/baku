@@ -918,13 +918,9 @@ fn sync_scene(
         ))
     })?;
     set_worker_state(indices, "syncing", Some("session.open"));
-    let mut rounds = vec![("session.open", json!({"path": path}))];
-    if ctx.engine.gpu_enabled()
-        && let Some(device) = crate::handlers::render::last_cycles_device()
-    {
-        // The Cycles device is a preference, not part of the .blend.
-        rounds.push(("render.configure", json!({"cycles_device": device})));
-    }
+    // Workers resolve their own Cycles compute device at start from the same config; the
+    // device a render uses is scene.cycles.device, which travels in the .blend they open.
+    let rounds = vec![("session.open", json!({"path": path}))];
     let mut failure = None;
     for (cmd, params) in rounds {
         let jobs = indices

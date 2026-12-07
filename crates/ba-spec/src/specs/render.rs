@@ -132,7 +132,7 @@ fn device_schema() -> Value {
         "type": "string",
         "enum": ["AUTO", "GPU", "CPU"],
         "default": "AUTO",
-        "description": "Processor this Cycles render runs on, whatever the session's device (config cycles_device, render.configure) is. AUTO: that device. CPU: render on the CPU, taking no GPU slot and not waiting for GPU admission, so it goes ahead while other sessions hold the slots. GPU: a Cycles GPU backend (OPTIX, CUDA, HIP, METAL, ONEAPI), INVALID_STATE when none is usable. Cycles only: with EEVEE or Workbench (GPU engines) anything but AUTO fails. The scene's own device and the session's are restored after the call; switching device drops Blender's persistent render data, so the next render in the session prepares the scene again."
+        "description": "Processor this Cycles render runs on, whatever the session's device (config cycles_device, session.info gpu.cycles_device) and the scene's cycles.device are. AUTO: that device. CPU: render on the CPU, taking no GPU slot and not waiting for GPU admission, so it goes ahead while other sessions hold the slots. GPU: a Cycles GPU backend (OPTIX, CUDA, HIP, METAL, ONEAPI), INVALID_STATE when none is usable. Cycles only: with EEVEE or Workbench (GPU engines) anything but AUTO fails. The scene's own device and the session's are restored after the call; switching device drops Blender's persistent render data, so the next render in the session prepares the scene again."
     })
 }
 
@@ -168,10 +168,10 @@ pub fn specs() -> Vec<CommandSpec> {
         CommandSpec {
             name: "render.configure".into(),
             category: "render".into(),
-            summary: "Sets the active scene's persistent render settings: engine, Cycles device, resolution, samples, frame range, colour management and output format. Use render.frame overrides or presets for one render.".into(),
-            description: "Only supplied parameters change; a call with no params reports the current settings unchanged.\nThe Cycles compute backend is a daemon preference, not .blend data: switching engine to CYCLES without cycles_device applies the config cycles_device default (AUTO), and later calls without cycles_device keep the current device.\nIn a GPU session a Cycles render with no device chosen yet applies that default; a device chosen earlier, CPU included, is kept.\nGPU denoising runs on the chosen device.".into(),
-            side_effects: "Switches the active engine and Cycles device, writes scene.render, scene.view_settings and scene.display_settings, and marks the scene dirty.".into(),
-            cost_hint: "Cheap; switching the Cycles device takes longer.".into(),
+            summary: "Sets the active scene's persistent render settings: engine, resolution, samples, frame range, colour management and output format. Use render.frame overrides or presets for one render.".into(),
+            description: "Only supplied parameters change; a call with no params reports the current settings unchanged.\nWhich device a Cycles render uses is scene.cycles.device (Blender's own property, CPU or GPU; set it with rna.set): GPU means the session's compute device, session.info gpu.cycles_device, resolved at session start from config cycles_device.\nA GPU-free session has no compute device, so Cycles runs on the CPU whatever the scene asks.\nrender.frame's device overrides the processor for one render.".into(),
+            side_effects: "Switches the active engine, writes scene.render, scene.view_settings and scene.display_settings, and marks the scene dirty.".into(),
+            cost_hint: "Cheap.".into(),
             params_schema: json!({
                 "type": "object",
                 "properties": {
@@ -179,11 +179,6 @@ pub fn specs() -> Vec<CommandSpec> {
                         "type": "string",
                         "enum": ["BLENDER_EEVEE", "BLENDER_WORKBENCH", "CYCLES"],
                         "description": "Render engine to activate."
-                    },
-                    "cycles_device": {
-                        "type": "string",
-                        "enum": ["AUTO", "CPU", "CUDA", "OPTIX", "HIP", "METAL", "ONEAPI"],
-                        "description": "Cycles compute backend, applied to engine=CYCLES only; AUTO tries OPTIX, CUDA, HIP, METAL, ONEAPI, then CPU, and resolves to CPU in a GPU-free session (see session.info gpu.reason), where a GPU backend request fails with INVALID_STATE."
                     },
                     "width": {"type": "integer", "minimum": 4, "maximum": 65536, "description": "Render width in pixels."},
                     "height": {"type": "integer", "minimum": 4, "maximum": 65536, "description": "Render height in pixels."},
@@ -257,7 +252,6 @@ pub fn specs() -> Vec<CommandSpec> {
                 CommandExample {
                     params: json!({
                         "engine": "CYCLES",
-                        "cycles_device": "AUTO",
                         "width": 1280,
                         "height": 720,
                         "samples": 64,

@@ -291,7 +291,7 @@ fn a_render_does_not_change_the_digest() {
         s.ok("object.create", json!({"type": "light", "name": "Key"}));
         s.ok(
             "render.configure",
-            json!({"engine": "CYCLES", "cycles_device": "CPU", "width": 32, "height": 32, "samples": 1}),
+            json!({"engine": "CYCLES", "width": 32, "height": 32, "samples": 1}),
         );
 
         // Rendering evaluates the node tree and the object's visibility; neither is authored

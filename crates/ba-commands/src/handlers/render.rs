@@ -2145,34 +2145,7 @@ pub fn handle_configure(
     let eng = ctx.engine;
     let mut warnings: Vec<String> = Vec::new();
     let mut shader_recompile_risk = false;
-    let mut cycles_info: Option<Value> = None;
 
-    let requested_device = get_str(params, "cycles_device")?;
-    if let Some(device) = requested_device {
-        let upper = device.to_uppercase();
-        if !ba_protocol::CYCLES_DEVICES.contains(&upper.as_str()) {
-            return Err(invalid(
-                format!("Unknown Cycles device '{}'", device),
-                format!(
-                    "Use one of: {}. AUTO picks the first available GPU backend, else CPU.",
-                    ba_protocol::CYCLES_DEVICES.join(", ")
-                ),
-            ));
-        }
-        if !matches!(upper.as_str(), "CPU" | "AUTO") && !eng.gpu_enabled() {
-            return Err(CommandError::new(
-                ErrorCode::InvalidState,
-                format!(
-                    "Cycles device '{}' needs the GPU, but this daemon was started without GPU \
-                     init (gpu = false)",
-                    upper
-                ),
-            )
-            .with_hint(GPU_OPT_IN_HINT));
-        }
-    }
-
-    let engine_before = rna_str(eng, "scene.render.engine").unwrap_or_default();
     let requested_engine = get_str(params, "engine")?;
     if let Some(engine) = requested_engine {
         if !ALLOWED_ENGINES.contains(&engine) {
@@ -2193,37 +2166,9 @@ pub fn handle_configure(
             })?;
     }
 
-    // Only supplied parameters change: the configured default device (config.cycles_device)
-    // is applied when this call switches the scene to Cycles, never on unrelated incremental
-    // calls. A GPU-free daemon defaults to the CPU.
-    let switched_to_cycles = requested_engine == Some("CYCLES") && engine_before != "CYCLES";
-    let device = match requested_device {
-        Some(d) => Some(d.to_uppercase()),
-        None if switched_to_cycles && eng.gpu_enabled() => Some(ctx.config.cycles_device.clone()),
-        None if switched_to_cycles => Some("CPU".to_string()),
-        None => None,
-    };
-    if let Some(device) = device {
-        let upper = device.to_uppercase();
-        match activate_cycles_device(eng, &upper) {
-            Ok((_, raw)) => {
-                cycles_info = Some(serde_json::from_str(&raw).unwrap_or_else(|_| json!(raw)));
-            }
-            Err(e) if requested_device.is_some() => {
-                return Err(err_hint(
-                    e,
-                    "Pick CPU (or AUTO) on machines without a supported GPU, or install the GPU \
-                     driver the backend needs (OPTIX/CUDA: NVIDIA, HIP: AMD, METAL: Apple, \
-                     ONEAPI: Intel).",
-                ));
-            }
-            Err(e) => warnings.push(format!(
-                "Could not activate the configured Cycles device '{}': {}",
-                upper, e
-            )),
-        }
-    }
-
+    // The session resolved its Cycles compute device at start (config.cycles_device); which
+    // device a render uses is scene.cycles.device, Blender's own property, and render.frame's
+    // per-call device overrides it for one render.
     if let Some(width) = get_i32(params, "width")? {
         check_range("width", width, RES_MIN, RES_MAX)?;
         eng.rna_set_i32("scene.render.resolution_x", width)
@@ -2342,9 +2287,6 @@ pub fn handle_configure(
     let mut out = scene_config(eng);
     out["warnings"] = json!(warnings);
     out["shader_recompile_risk"] = json!(shader_recompile_risk);
-    if let Some(info) = cycles_info {
-        out["cycles"] = info;
-    }
     Ok(out)
 }
 

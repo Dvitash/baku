@@ -490,11 +490,6 @@ fn gpu_pool_workers_render_like_one_daemon() {
         "python.exec",
         json!({"code": "sc = bpy.context.scene\nsc.render.engine = 'CYCLES'\nsc.cycles.device = 'GPU'\nsc.cycles.samples = 16\nsc.cycles.use_denoising = True\nsc.cycles.denoiser = 'OPENIMAGEDENOISE'\nsc.cycles.denoising_use_gpu = True\nsc.render.resolution_x, sc.render.resolution_y = 640, 360\nsc.frame_end = 12"}),
     );
-    call(
-        &client,
-        "render.configure",
-        json!({"cycles_device": "AUTO"}),
-    );
     let seq = |name: &str, workers: u32| {
         call(
             &client,

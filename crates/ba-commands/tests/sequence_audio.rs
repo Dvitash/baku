@@ -95,7 +95,7 @@ fn audio_is_muxed_frame_exact_at_the_scene_frame_rate() {
         assert!(!setup.contains("Traceback"), "scene setup failed: {setup}");
         call(
             "render.configure",
-            json!({"engine": "CYCLES", "cycles_device": "CPU", "samples": 1}),
+            json!({"engine": "CYCLES", "samples": 1}),
         )
         .unwrap();
         // 23.976 fps: 12 frames last 12 * 1001 / 24000 s.

@@ -113,7 +113,7 @@ fn markers_define_shots_and_shot_sheets_reuse_only_unchanged_tiles() {
     assert!(!setup.contains("Traceback"), "scene setup failed: {setup}");
     ok!(
         "render.configure",
-        json!({"engine": "CYCLES", "cycles_device": "CPU", "samples": 1, "view_transform": "Standard"})
+        json!({"engine": "CYCLES", "samples": 1, "view_transform": "Standard"})
     );
 
     // marker.* basics.

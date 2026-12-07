@@ -234,14 +234,14 @@ fn rs11_gpu_render_suite() {
         seq["elapsed_ms"], seq["chunks"][0]["elapsed_ms"]
     );
 
-    // Cycles OptiX (tiny) proves GPU device switching end-to-end.
+    // Cycles on the session's compute device (resolved at start) proves GPU rendering
+    // end-to-end; scene.cycles.device is what selects it.
     let cycles_cfg = handle_configure(
         &mut ctx,
-        &json!({"engine": "CYCLES", "cycles_device": "OPTIX", "width": 160, "height": 90, "samples": 2}),
+        &json!({"engine": "CYCLES", "width": 160, "height": 90, "samples": 2}),
     )
-    .expect("Cycles OptiX configure failed");
+    .expect("Cycles configure failed");
     assert_eq!(cycles_cfg["engine"], "CYCLES");
-    assert_eq!(cycles_cfg["cycles"]["device_type"], "OPTIX");
     let cycles_frame = handle_frame(
         &mut ctx,
         &json!({
