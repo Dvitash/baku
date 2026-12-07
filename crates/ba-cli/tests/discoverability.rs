@@ -243,7 +243,7 @@ const RULES: &[(&str, Place, &str)] = &[
     (
         "many commands in one call",
         Help,
-        "Many commands in one call: ba batch",
+        "ba batch sends a fixed JSONL list",
     ),
     (
         "many commands in one call",
@@ -253,13 +253,12 @@ const RULES: &[(&str, Place, &str)] = &[
     (
         "loops and dependent steps: script.run, no Python inside",
         Help,
-        "ba script
-  FILE for loops and dependent steps",
+        "Compose many commands in one call with ba script FILE",
     ),
     (
         "loops and dependent steps: script.run, no Python inside",
         Mcp,
-        "script_run runs a JavaScript program that calls the commands",
+        "prefer script_run: a JavaScript program that calls the commands",
     ),
     (
         "loops and dependent steps: script.run, no Python inside",

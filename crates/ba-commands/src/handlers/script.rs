@@ -4,7 +4,7 @@
 //! `'static`, so the program runs on a scoped thread of its own while this thread
 //! serves its ba calls over a channel: each call goes through the same deprecated-name
 //! canonicalisation, validation and dispatch as a socket request, without the socket.
-//! Without the `script` cargo feature the command reports that it is not built in.
+//! A ba-daemon built with --no-default-features leaves the VM out; the command then says so.
 
 use crate::{CommandContext, HandlerRegistry};
 use ba_protocol::{BaConfig, CommandError, ErrorCode};
@@ -45,9 +45,9 @@ pub fn register(reg: &mut HandlerRegistry) {
 fn run(_ctx: &mut CommandContext<'_>, _params: &Value) -> Result<Value, CommandError> {
     Err(CommandError::new(
         ErrorCode::InvalidState,
-        "script.run is not built into this ba-daemon (cargo feature 'script')",
+        "script.run is not built into this ba-daemon (built with --no-default-features)",
     )
-    .with_hint("Rebuild with `cargo build --release -p ba-daemon --features script`, or chain commands with ba batch."))
+    .with_hint("Rebuild ba-daemon with its default features, or chain commands with ba batch."))
 }
 
 #[cfg(feature = "script")]

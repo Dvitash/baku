@@ -1,9 +1,9 @@
 # psychoscript in blender-agent: `script.run` (spike)
 
-Status: on main behind the off-by-default cargo feature `script` of `ba-daemon` (which
-turns on `ba-commands/script`), with psychoscript pinned to anomalyco/psychoscript#258.
-A default build is unchanged except for the `script.run` spec, its stub handler, the
-`SCRIPT_ERROR` code and the python.* counter.
+Status: on main and built by default: `script` is a default feature of `ba-daemon` (it turns on
+`ba-commands/script`); psychoscript is pinned to dev commit aae9ce9 (anomalyco/psychoscript#258
+merged) until a crates.io release has it. `cargo build -p ba-daemon --no-default-features` leaves
+the VM out, and script.run then returns INVALID_STATE.
 
 ## What it is
 
@@ -77,7 +77,7 @@ calls: both end `cancelled` well within 2 s and the session keeps serving.
 | | |
 |---|---|
 | Toolchain | psychoscript: edition 2024, `rust-version = 1.99.1` (enforced by cargo). blender-agent: edition 2024, no toolchain file or MSRV; linux's default stable is 1.99.1. No change needed there; any other builder needs rustc >= 1.99.1. Adding `rust-version = "1.99.1"` to the workspace would make that explicit. |
-| Dependency | git dependency on anomalyco/psychoscript#258 (rev cd054fc), `default-features = false`: no ICU4X locale tables (~5 MB) and no serde_json `preserve_order` (the PR's default-on `preserve-order` feature). Switch to the released crate once #258 is in a release. |
+| Dependency | git dependency on psychoscript dev aae9ce9 (#258 merged), `default-features = false`: no ICU4X locale tables (~5 MB) and no serde_json `preserve_order` (the PR's default-on `preserve-order` feature). Switch to the released crate once #258 is in a release. |
 | Dependency tree | 99 crates (normal + build) without `locale`, 121 with. oxc 0.159 parser stack, regress, num-bigint, url/idna, tz-rs, icu_locale_core, unicode-normalization, serde_json (`preserve_order`, `float_roundtrip`), libc. No C, no cc/cmake/bindgen, no `-sys` crates; build scripts are pure Rust. `#![deny(unsafe_code)]` except one module of OS clock calls. |
 | Licenses | MIT, Apache-2.0, Unicode-3.0, Zlib, Unlicense; `self_cell` is Apache-2.0 OR GPL-2.0-only (Apache applies). All GPL-3.0-compatible. |
 | Binary | ba-daemon +11.7 MB (9.18 to 20.89 MB; libm was already linked through Blender). Linked into `ba` it would cost +11.3 MB, 2.9k to 16.9k relocations, a libm.so.6 NEEDED and about +110 us on `ba --version` (369-382 to 481-526 us medians under load) even with lazy construction, which is why it lives in the daemon only. |

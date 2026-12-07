@@ -23,7 +23,7 @@ fn script_run_without_the_feature_says_how_to_get_it() {
         )
         .expect_err("not built in");
     assert_eq!(error.code, ErrorCode::InvalidState);
-    assert!(error.fix_hint.unwrap().contains("--features script"));
+    assert!(error.fix_hint.unwrap().contains("default features"));
     assert!(
         !state.dirty,
         "a refused script.run leaves the session clean"

@@ -16,8 +16,8 @@ Start here:
   Params: typed flags or one JSON object, --json @params.json or --json - (stdin heredoc), so
   nothing is shell-quoted. Values are typed: a text that looks like JSON stays a JSON string
   (the driver path [\"lift\"] is \"[\\\"lift\\\"]\").
-  Many commands in one call: ba batch (JSONL, one result per line) for a fixed list; ba script
-  FILE for loops and dependent steps (JavaScript calling ba.<cat>.<cmd> in the daemon).
+  Compose many commands in one call with ba script FILE: JavaScript calling ba.<cat>.<cmd> in
+  the daemon (loops, dependent steps, no Python); ba batch sends a fixed JSONL list.
   Long work: --background returns a job_id; ba job.wait --job_id ID blocks until done (no sleep
   loops). The job holds its session: do other scene work with --session OTHER meanwhile.
   Ask ba, not Python: scene.object_inspect, camera.project, marker.shots, scene.validate;
