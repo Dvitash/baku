@@ -142,8 +142,7 @@ pub struct Settings {
     job_timeout: Option<(Duration, &'static str)>,
     /// An external scheduler admitted this call: take no slot.
     external: bool,
-    /// config.gpu_slots_for_cpu_renders: renders that stay on the CPU take a slot as well, so
-    /// [`skip_slot`] does not apply to them.
+    /// config.gpu_slots_for_cpu_renders: renders that stay on the CPU queue like GPU ones.
     cpu_renders: bool,
     /// Free VRAM probe (MiB).
     probe: fn() -> Option<u64>,
@@ -298,19 +297,26 @@ pub fn run_command(
 /// admission, and the result carries no gpu_slot. The one place for that rule: call it from
 /// wherever it is decided that the rendering runs on the CPU (render.* `device`: CPU, a Cycles
 /// render whose compute device is the CPU, in a GPU session or because there is none). A slot
-/// already in hand is kept until the command ends, and config.gpu_slots_for_cpu_renders -
-/// which exists to make CPU renders queue like GPU ones - keeps its slot.
+/// already in hand is kept until the command ends.
 pub fn skip_slot() {
     SCOPE.with(|s| {
-        if let Some(scope) = s.borrow_mut().as_mut()
-            && !scope
-                .settings
-                .as_ref()
-                .is_some_and(|settings| settings.cpu_renders)
-        {
+        if let Some(scope) = s.borrow_mut().as_mut() {
             scope.settings = None;
         }
     });
+}
+
+/// Whether this machine asks renders that stay on the CPU to queue for a GPU slot like the
+/// GPU ones (config.gpu_slots_for_cpu_renders). A caller that decided to render on the CPU
+/// asks this before [`skip_slot`], so the setting keeps its meaning; a per-call `device`: CPU
+/// overrides it, because that parameter promises not to wait.
+pub fn cpu_renders_queue() -> bool {
+    SCOPE.with(|s| {
+        s.borrow()
+            .as_ref()
+            .and_then(|scope| scope.settings.as_ref())
+            .is_some_and(|settings| settings.cpu_renders)
+    })
 }
 
 /// Give the command's GPU slot back now: its rendering is done, so the result's encode, stats
@@ -674,31 +680,9 @@ mod tests {
     }
 
     #[test]
-    fn a_cpu_render_keeps_its_slot_when_cpu_renders_are_admitted_too() {
-        // skip_slot is the one place that drops admission, and config.gpu_slots_for_cpu_renders
-        // exists to make CPU renders queue like GPU ones, so it must survive the skip.
-        let (settings, _tmp) = test_settings("skip-cpu-renders", 1, 1000);
-        let prefix = settings.prefix.clone();
-        let result = run_command(
-            Some(Settings {
-                cpu_renders: true,
-                ..settings
-            }),
-            || {
-                skip_slot();
-                acquire()?;
-                assert!(
-                    gpu_slot::try_acquire(&prefix, 1).unwrap().is_none(),
-                    "the slot is held during the command"
-                );
-                Ok(json!({}))
-            },
-        )
-        .unwrap();
-        assert_eq!(result["gpu_slot"]["mode"], "slot", "{result}");
-
-        // Without it, a render that does not use the card takes no slot and reports none.
-        let (settings, _tmp2) = test_settings("skip-default", 1, 1000);
+    fn skipping_admission_takes_no_slot_and_the_cpu_setting_decides_who_asks() {
+        // skip_slot states that this command's rendering takes no GPU slot and waits for none.
+        let (settings, _tmp) = test_settings("skip-default", 1, 1000);
         let prefix = settings.prefix.clone();
         let result = run_command(Some(settings), || {
             skip_slot();
@@ -711,6 +695,44 @@ mod tests {
         })
         .unwrap();
         assert_eq!(result, json!({"path": "/x.png"}), "{result}");
+
+        // A slot already in hand is kept until the command ends.
+        let (settings, _tmp2) = test_settings("skip-after-hold", 1, 1000);
+        let prefix = settings.prefix.clone();
+        run_command(Some(settings), || {
+            acquire()?;
+            skip_slot();
+            assert!(
+                gpu_slot::try_acquire(&prefix, 1).unwrap().is_none(),
+                "the slot it took is held to the end of the command"
+            );
+            Ok(json!({}))
+        })
+        .unwrap();
+
+        // config.gpu_slots_for_cpu_renders asks CPU renders to queue like GPU ones, so a
+        // caller that only noticed the rendering is on the CPU asks first and leaves it alone.
+        let (settings, _tmp3) = test_settings("skip-cpu-queue", 1, 1000);
+        let queued = run_command(
+            Some(Settings {
+                cpu_renders: true,
+                ..settings
+            }),
+            || {
+                assert!(cpu_renders_queue(), "the setting is visible to the caller");
+                acquire()?;
+                Ok(json!({}))
+            },
+        )
+        .unwrap();
+        assert_eq!(queued["gpu_slot"]["mode"], "slot", "{queued}");
+        // Without it, nobody is asked to queue.
+        let (settings, _tmp4) = test_settings("skip-cpu-noqueue", 1, 1000);
+        run_command(Some(settings), || {
+            assert!(!cpu_renders_queue());
+            Ok(json!({}))
+        })
+        .unwrap();
     }
 
     /// The test's slot directory, removed when the test ends (also on panic), so the suite

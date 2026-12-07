@@ -162,7 +162,10 @@ fn ensure_render_device(eng: &BlenderEngine, engine: Option<&str>) -> Result<(),
         let effective = engine
             .map(str::to_string)
             .or_else(|| rna_str(eng, "scene.render.engine"));
-        if effective.as_deref() == Some("CYCLES") && !cycles_uses_gpu(eng) {
+        if effective.as_deref() == Some("CYCLES")
+            && !cycles_uses_gpu(eng)
+            && !super::gpu::cpu_renders_queue()
+        {
             super::gpu::skip_slot();
         }
         return super::gpu::acquire();
@@ -863,8 +866,10 @@ impl<'a> DeviceOverride<'a> {
         if requested == "CPU" {
             activate_cycles_device(eng, "CPU")
                 .map_err(|e| err_hint(e, "Could not pin Cycles to the CPU for this render."))?;
-            // It takes no slot and waits for none: ensure_render_device reads that from the
-            // device this just set, so the rule stays in one place.
+            // A CPU render uses no GPU, so it neither takes a slot nor waits for one. Said
+            // here because this call decided it, through the one function for that rule;
+            // ensure_render_device says the same for a scene that asks for the CPU.
+            super::gpu::skip_slot();
         } else {
             if !eng.gpu_enabled() {
                 return Err(CommandError::new(
