@@ -41,8 +41,8 @@ fn handle_ping(ctx: &mut CommandContext<'_>, params: &Value) -> Result<Value, Co
     }))
 }
 
-fn handle_info(ctx: &mut CommandContext<'_>, _params: &Value) -> Result<Value, CommandError> {
-    Ok(json!({
+fn handle_info(ctx: &mut CommandContext<'_>, params: &Value) -> Result<Value, CommandError> {
+    let mut info = json!({
         "session_id": ctx.state.session_id,
         "pid": std::process::id(),
         "blender_version": ctx.engine.version(),
@@ -58,7 +58,30 @@ fn handle_info(ctx: &mut CommandContext<'_>, _params: &Value) -> Result<Value, C
         "python": ctx.state.python_calls.summary(),
         "build": build_info(),
         "deprecated_commands": crate::python_calls::deprecated_summary(),
-    }))
+    });
+    if params.get("digest").and_then(Value::as_bool) == Some(true) {
+        info["digest"] = scene_digest(ctx)?;
+    }
+    Ok(info)
+}
+
+/// The contact-sheet tile cache's content digest of the scene (crate::blend_digest): one
+/// hash for the scene and one per camera digested on its own, as 16 hex digits.
+fn scene_digest(ctx: &CommandContext<'_>) -> Result<Value, CommandError> {
+    let cameras: Vec<String> = crate::handlers::modifier::shim::scene_view(ctx.engine)?
+        .of_type("CAMERA")
+        .into_iter()
+        .map(|camera| camera.name.clone())
+        .collect();
+    let digest = crate::shots::scene_digest(ctx.engine, &ctx.state.shm_dir, &cameras)
+        .map_err(|message| CommandError::new(ErrorCode::BlenderError, message))?;
+    let cameras: serde_json::Map<String, Value> = digest
+        .cameras
+        .iter()
+        .filter(|(_, camera)| camera.isolated)
+        .map(|(name, camera)| (name.clone(), json!(format!("{:016x}", camera.local))))
+        .collect();
+    Ok(json!({"scene": format!("{:016x}", digest.global), "cameras": cameras}))
 }
 
 /// Daemon commit/date and the loaded lib with its patch hash: ba-release.sh writes

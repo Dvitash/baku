@@ -58,11 +58,17 @@ pub fn specs() -> Vec<CommandSpec> {
             name: "session.info".into(),
             category: "session".into(),
             summary: "Return this session's metadata: PID, uptime, open file, dirty flag, snapshot head and command list. Use session.ping for a minimal health check.".into(),
-            description: "Inspects the warm in-process session without modifying it. Reports process id, uptime, how many commands have been executed, the registered command names, whether the scene has unsaved edits, the .blend path last opened or saved (empty string for an unsaved scene), the current snapshot branch and snapshot, how many snapshots exist, build: which daemon commit and shim patch are running, and python: this session's python.exec/python.run_file calls and refused python attempts from script.run, with the most frequent code fingerprints (first code line that is not an import or comment, plus a hash) and the local JSONL log that records each one (the commands scripts still lack, ranked), and deprecated_commands: deprecated command names called and how often.".into(),
+            description: "Inspects the warm in-process session without modifying it. Reports process id, uptime, how many commands have been executed, the registered command names, whether the scene has unsaved edits, the .blend path last opened or saved (empty string for an unsaved scene), the current snapshot branch and snapshot, how many snapshots exist, build: which daemon commit and shim patch are running, and python: this session's python.exec/python.run_file calls and refused python attempts from script.run, with the most frequent code fingerprints (first code line that is not an import or comment, plus a hash) and the local JSONL log that records each one (the commands scripts still lack, ranked), and deprecated_commands: deprecated command names called and how often. digest=true adds the scene's content digest (the contact sheet's tile cache key): compare two digests to tell whether anything that reaches a render changed.".into(),
             when_to_use: "Use at workflow start, after crash recovery, or before saving/restoring to learn which file and snapshot branch are active. Use session.ping for a minimal health check; use snapshot.list to inspect the full undo history; use scene.inspect for scene contents.".into(),
             side_effects: "None.".into(),
             cost_hint: "Cheap.".into(),
-            params_schema: json!({"type": "object", "properties": {}, "additionalProperties": false}),
+            params_schema: json!({
+                "type": "object",
+                "properties": {
+                    "digest": {"type": "boolean", "default": false, "description": "Also return the scene's content digest (saves a copy of the scene to hash it, so it costs a save)."}
+                },
+                "additionalProperties": false
+            }),
             result_schema: json!({
                 "type": "object",
                 "properties": {
@@ -111,6 +117,16 @@ pub fn specs() -> Vec<CommandSpec> {
                         },
                         "required": ["total", "script_attempts", "top", "log"]
                     },
+                    "digest": {
+                        "type": "object",
+                        "description": "digest=true: content hashes (16 hex digits) of everything the saved scene holds that can reach a render: every datablock byte for byte (animation, drivers, materials, node values, world, render and colour settings, modifiers, packed data). Left out: UI datablocks (window manager, screens, workspaces), the active camera, timeline markers, the current frame, the output path, evaluation caches, and the contents of external files (images, caches, libraries are referenced by path only). cameras holds the cameras nothing else references (no children, constraint, driver, modifier or node pointing at them, not instanced), each hashed on its own with the camera data and actions only it uses; their edits change only their own hash. Other cameras are part of scene.",
+                        "properties": {
+                            "scene": {"type": "string"},
+                            "cameras": {"type": "object", "additionalProperties": {"type": "string"}}
+                        },
+                        "required": ["scene", "cameras"],
+                        "additionalProperties": false
+                    },
                     "deprecated_commands": {
                         "type": "object",
                         "additionalProperties": {"type": "integer", "minimum": 1},
@@ -124,7 +140,10 @@ pub fn specs() -> Vec<CommandSpec> {
                     "deprecated_commands"
                 ]
             }),
-            examples: vec![CommandExample { params: json!({}), note: "Inspect the warm daemon before starting work.".into() }],
+            examples: vec![
+                CommandExample { params: json!({}), note: "Inspect the warm daemon before starting work.".into() },
+                CommandExample { params: json!({"digest": true}), note: "The scene's content digest, to compare with a later one.".into() },
+            ],
             mutating: false,
             returns_image: false,
             plane: CommandPlane::Scene,
