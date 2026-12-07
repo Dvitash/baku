@@ -66,6 +66,7 @@ pub struct Checkpoints {
 struct Checkpoint {
     path: std::path::PathBuf,
     result: Value,
+    is_undefined: bool,
     bytes: u64,
     used: u64,
 }
@@ -281,6 +282,13 @@ __rna.global("bpy", Object.freeze({ data: __D, context: __C, ops: __rna.hi(Objec
 
     /// What a run does with the scene besides its calls: the pre-run snapshot that a failure
     /// rolls back to, the checkpoint of skipped steps still to restore, and the steps.
+    struct ActiveStep {
+        name: String,
+        key: String,
+        chain_before: u64,
+        chain_after: u64,
+    }
+
     #[derive(Default)]
     struct RunState {
         atomic: bool,
@@ -288,14 +296,22 @@ __rna.global("bpy", Object.freeze({ data: __D, context: __C, ops: __rna.hi(Objec
         pending: Option<String>,
         chain: u64,
         steps: Vec<(String, &'static str)>,
-        /// The step running now (None between steps).
-        step: Option<String>,
+        /// Active nested ba.step stack (empty between steps).
+        active_steps: Vec<ActiveStep>,
+        /// Innermost step that threw (step name, error text), cleared on next step.
+        last_step_error: Option<(String, String)>,
         /// A skipped step's checkpoint was loaded: RNA handles from before it are stale.
         restored: bool,
         /// The scene digest before the run's first change, for what it changed.
         before: Option<Value>,
         warnings: Vec<String>,
         files: Vec<String>,
+    }
+
+    impl RunState {
+        fn current_step(&self) -> Option<&str> {
+            self.active_steps.last().map(|s| s.name.as_str())
+        }
     }
 
     thread_local! {
@@ -404,7 +420,9 @@ __rna.global("bpy", Object.freeze({ data: __D, context: __C, ops: __rna.hi(Objec
         source: &str,
         inputs: &str,
     ) -> Result<Value, CommandError> {
-        let key = step_key(run.chain, modules, &name, source, inputs);
+        run.last_step_error = None;
+        let chain_before = run.chain;
+        let key = step_key(chain_before, modules, &name, source, inputs);
         let key_text = format!("{key:016x}");
         run.chain = key;
         let cache = &mut ctx.state.script_checkpoints;
@@ -415,14 +433,32 @@ __rna.global("bpy", Object.freeze({ data: __D, context: __C, ops: __rna.hi(Objec
         {
             hit.used = clock;
             let result = hit.result.clone();
+            let is_undefined = hit.is_undefined;
             run.pending = Some(key_text);
             run.steps.push((name, "skipped"));
-            return Ok(json!({"cached": true, "result": result}));
+            return Ok(json!({"cached": true, "result": result, "undefined": is_undefined}));
         }
         flush(ctx, run)?;
-        run.step = Some(name.clone());
+        run.active_steps.push(ActiveStep {
+            name: name.clone(),
+            key: key_text.clone(),
+            chain_before,
+            chain_after: key,
+        });
         run.steps.push((name, "run"));
         Ok(json!({"cached": false, "key": key_text}))
+    }
+
+    fn step_abort(run: &mut RunState, key: &str, err_msg: String) -> Result<Value, CommandError> {
+        if run.active_steps.last().is_some_and(|s| s.key == key)
+            && let Some(active) = run.active_steps.pop()
+        {
+            run.chain = active.chain_before;
+            if run.last_step_error.is_none() {
+                run.last_step_error = Some((active.name, err_msg));
+            }
+        }
+        Ok(Value::Null)
     }
 
     fn step_end(
@@ -430,8 +466,18 @@ __rna.global("bpy", Object.freeze({ data: __D, context: __C, ops: __rna.hi(Objec
         run: &mut RunState,
         key: String,
         result: Value,
+        is_undefined: bool,
     ) -> Result<Value, CommandError> {
-        run.step = None;
+        let valid_hex = key.len() == 16 && key.bytes().all(|b| b.is_ascii_hexdigit());
+        let matches_active = run.active_steps.last().is_some_and(|s| s.key == key);
+        if !valid_hex || !matches_active {
+            return Err(CommandError::new(
+                ErrorCode::ValidationError,
+                "ba.step: invalid or inactive step key",
+            ));
+        }
+        let active = run.active_steps.pop().expect("checked above");
+        run.chain = active.chain_after;
         let path = ctx.state.shm_dir.join("steps").join(format!("{key}.blend"));
         let bytes = save_scene(ctx, &path)?;
         let cache = &mut ctx.state.script_checkpoints;
@@ -442,6 +488,7 @@ __rna.global("bpy", Object.freeze({ data: __D, context: __C, ops: __rna.hi(Objec
             super::Checkpoint {
                 path,
                 result,
+                is_undefined,
                 bytes,
                 used,
             },
@@ -1007,6 +1054,7 @@ __rna.global("bpy", Object.freeze({ data: __D, context: __C, ops: __rna.hi(Objec
         }
         let step_begin = HostValue::Function(step_begin_fn());
         let step_end = HostValue::Function(step_end_fn());
+        let step_abort = HostValue::Function(step_abort_fn());
         let data = HostValue::from_json(&data);
         let (rna, prelude) = if with_rna {
             (rna_functions(), prelude())
@@ -1032,13 +1080,12 @@ __rna.global("bpy", Object.freeze({ data: __D, context: __C, ops: __rna.hi(Objec
                     ("fs", fs.clone()),
                     ("__ba_step_begin", step_begin.clone()),
                     ("__ba_step_end", step_end.clone()),
+                    ("__ba_step_abort", step_abort.clone()),
                     (crate::handlers::script_modules::IMPORT_FN, import.clone()),
                     (
                         crate::handlers::script_modules::MODULES_GLOBAL,
                         HostValue::Object(Vec::new()),
                     ),
-                    ("__ba_step_begin", step_begin.clone()),
-                    ("__ba_step_end", step_end.clone()),
                 ]
             })
             .limits(limits)
@@ -1059,16 +1106,21 @@ __rna.global("bpy", Object.freeze({ data: __D, context: __C, ops: __rna.hi(Objec
     /// it and the imported modules); a step whose checkpoint exists is skipped and gives its
     /// recorded value, any other runs and is checkpointed.
     const STEP_PRELUDE: &str = r#"
-const begin = __ba_step_begin, end = __ba_step_end;
+const begin = __ba_step_begin, end = __ba_step_end, abort = __ba_step_abort;
 async function step(name, fn, inputs) {
   if (typeof name !== "string" || typeof fn !== "function") {
     throw new TypeError("ba.step(name, fn, inputs?): name is a string, fn an (async) function");
   }
-  const b = begin(name, String(fn), inputs === undefined ? "null" : JSON.stringify(inputs));
-  if (b.cached) return b.result;
-  const out = await fn(inputs);
-  end(b.key, out === undefined ? null : out);
-  return out;
+  const b = begin(name, String(fn), inputs === undefined ? "__undefined__" : JSON.stringify(inputs));
+  if (b.cached) return b.undefined ? undefined : b.result;
+  try {
+    const out = await fn(inputs);
+    end(b.key, out === undefined ? null : out, out === undefined);
+    return out;
+  } catch (e) {
+    abort(b.key, e && e.message !== undefined ? String(e.message) : String(e));
+    throw e;
+  }
 }
 return { step };
 "#;
@@ -1206,11 +1258,26 @@ return { step };
                 .get(1)
                 .and_then(HostValue::to_json)
                 .unwrap_or(Value::Null);
+            let is_undefined = matches!(args.get(2), Some(HostValue::Bool(true)));
             step_reply(with_run(|ctx, run, _| {
                 // The checkpoint holds the step's RNA writes too.
                 note_rna_writes(ctx);
-                step_end(ctx, run, key, result)
+                step_end(ctx, run, key, result, is_undefined)
             }))
+        })
+    }
+
+    fn step_abort_fn() -> HostFunction {
+        HostFunction::new(move |args, _| {
+            let key = match args.first() {
+                Some(HostValue::String(s)) => s.to_string_lossy().into_owned(),
+                _ => String::new(),
+            };
+            let err_msg = match args.get(1) {
+                Some(HostValue::String(s)) => s.to_string_lossy().into_owned(),
+                _ => String::new(),
+            };
+            step_reply(with_run(|_, run, _| step_abort(run, &key, err_msg)))
         })
     }
 
@@ -2350,8 +2417,14 @@ return { step };
                         "Skipped steps restored their checkpoint, which replaces Blender's data: take D/C handles again after the steps (or inside each step) instead of keeping them from before.".to_string()
                     })
                 });
+                let failing_step = run.current_step().map(str::to_string).or_else(|| {
+                    run.last_step_error
+                        .as_ref()
+                        .filter(|(_, msg)| !msg.is_empty() && message.contains(msg.as_str()))
+                        .map(|(name, _)| name.clone())
+                });
                 // In a step: the steps before it are checkpointed, so a re-run resumes there.
-                let hint = match &run.step {
+                let hint = match &failing_step {
                     Some(step) => {
                         let resume =
                             format!("Fix it and re-run: the run resumes at step '{step}'.");
@@ -2373,7 +2446,7 @@ return { step };
                 // One line: the message without its stack (the stack goes in details).
                 let first_line = message.lines().next().unwrap_or("").trim().to_string();
                 let mut details = json!({"kind": diagnostic.kind.name(), "summary": summary});
-                if let Some(step) = &run.step {
+                if let Some(step) = &failing_step {
                     details["step"] = json!(step);
                 }
                 if let Some((file, line, column)) = &file_at {
@@ -2405,7 +2478,7 @@ return { step };
                 if shape.detail {
                     details["detail"] = detail();
                 }
-                let at = match &run.step {
+                let at = match &failing_step {
                     Some(step) => format!("{at} (step '{step}')"),
                     None => at,
                 };

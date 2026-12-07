@@ -425,3 +425,69 @@ fn scripts_describe_and_search_commands() {
         assert_eq!(out["summary"]["calls"], json!(0), "{out}");
     });
 }
+
+#[test]
+fn step_end_refuses_forged_keys_and_preserves_state_on_caught_nested_and_undefined() {
+    shared_engine(false, |eng| {
+        let mut s = Session::new(eng);
+        let dir = std::env::temp_dir().join(format!("ba-step-forged-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let forged = dir.join("evil");
+
+        // Direct __ba_step_end with an arbitrary path must be refused and write nothing.
+        let err = s
+            .call(
+                "script.run",
+                json!({
+                    "code": format!("__ba_step_end({:?}, null); return 'bad';", forged.to_string_lossy())
+                }),
+            )
+            .unwrap_err();
+        assert!(err.message.contains("invalid or inactive step key"), "{err:?}");
+        assert!(!forged.with_extension("blend").exists());
+        let _ = std::fs::remove_dir_all(&dir);
+
+        // A caught throw inside a step must not misattribute a later unrelated error to that step.
+        let err = s
+            .call(
+                "script.run",
+                json!({
+                    "code": "try { await ba.step('inner_step', async () => { throw new Error('inner'); }); } catch (e) {} throw new Error('outer');"
+                }),
+            )
+            .unwrap_err();
+        assert!(
+            err.details.as_ref().unwrap().get("step").is_none(),
+            "caught step error leaked into later error: {err:?}"
+        );
+        assert!(!err.message.contains("inner_step"), "{err:?}");
+
+        // Returning undefined stays undefined on cached resume, and undefined vs null inputs differ.
+        let undef_code = "const r = await ba.step('undef_ret', async () => undefined); return typeof r;";
+        let r1 = s.ok("script.run", json!({"code": undef_code}));
+        let r2 = s.ok("script.run", json!({"code": undef_code}));
+        assert_eq!(r1["result"], json!("undefined"), "{r1}");
+        assert_eq!(r2["result"], json!("undefined"), "{r2}");
+        assert_eq!(run_skipped(&r2), (0, 1), "{r2}");
+
+        let inp_undef = s.ok(
+            "script.run",
+            json!({"code": "return await ba.step('inp_k', async (x = 'DEF') => x);"}),
+        );
+        let inp_null = s.ok(
+            "script.run",
+            json!({"code": "return await ba.step('inp_k', async (x = 'DEF') => x, null);"}),
+        );
+        assert_eq!(inp_undef["result"], json!("DEF"), "{inp_undef}");
+        assert_eq!(inp_null["result"], json!(null), "{inp_null}");
+        assert_eq!(run_skipped(&inp_null), (1, 0), "{inp_null}");
+
+        // Nested steps: subsequent sibling step hits cache on re-run.
+        let nested = "await ba.step('outer', async () => { await ba.step('inner', async () => 1); return 'o'; }); return await ba.step('after', async () => 'a');";
+        let n1 = s.ok("script.run", json!({"code": nested}));
+        let n2 = s.ok("script.run", json!({"code": nested}));
+        assert_eq!(n1["result"], json!("a"));
+        assert_eq!(n2["result"], json!("a"));
+        assert_eq!(run_skipped(&n2), (0, 2), "{n2}");
+    });
+}
