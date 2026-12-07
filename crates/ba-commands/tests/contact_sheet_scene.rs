@@ -103,7 +103,7 @@ fn contact_sheet_renders_like_render_frame_and_results_carry_plain_stats() {
     let sheet_path = dir.join("sheet.png");
     let sheet = ok(
         "render.contact_sheet",
-        json!({"frames": [1, 2], "cols": 2, "tile_width": W, "tile_height": H, "border": BORDER,
+        json!({"frames": [1, 2], "cols": 2, "tile_width": W, "tile_height": H, "gutter": BORDER,
                "label_position": "none", "inline_thumbnail": true, "path": sheet_path}),
     );
     // Every field it returns is documented.
@@ -188,5 +188,35 @@ fn contact_sheet_renders_like_render_frame_and_results_carry_plain_stats() {
         .collect();
     assert_eq!(frames, [1, 3], "{stepped}");
 
+    // A render nobody sized fits the look budget with the scene aspect kept, and the
+    // reported size is the file's; an explicit size is rendered exactly, over the budget
+    // included; a scene smaller than the budget is never upscaled.
+    ok(
+        "render.configure",
+        json!({"width": 3840, "height": 2160, "samples": 1}),
+    );
+    let fit_path = dir.join("fit.png");
+    let fitted = ok("render.frame", json!({"path": fit_path}));
+    assert_eq!(fitted["fitted_from"], json!([3840, 2160]), "{fitted}");
+    assert_eq!(fitted["width"], 1536, "{fitted}");
+    assert_eq!(fitted["height"], 864, "{fitted}");
+    assert_eq!(
+        image::image_dimensions(&fit_path).unwrap(),
+        (1536, 864),
+        "the reported size is the file's"
+    );
+    let exact_path = dir.join("exact.png");
+    let exact = ok(
+        "render.frame",
+        json!({"width": 1920, "height": 1080, "path": exact_path}),
+    );
+    assert!(exact.get("fitted_from").is_none(), "{exact}");
+    assert_eq!(exact["width"], 1920, "{exact}");
+    assert_eq!(exact["height"], 1080, "{exact}");
+    ok("render.configure", json!({"width": W, "height": H}));
+    let small = ok("render.frame", json!({"path": dir.join("small.png")}));
+    assert!(small.get("fitted_from").is_none(), "{small}");
+    assert_eq!(small["width"], W, "{small}");
+    assert_eq!(small["height"], H, "{small}");
     let _ = std::fs::remove_dir_all(&dir);
 }
