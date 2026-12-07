@@ -23,7 +23,6 @@ pub const LONG_RUNNING_COMMANDS: &[&str] = &[
     "bake.physics",
     "python.exec",
     "python.run_file",
-    "asset.import",
     "asset.export",
     "session.open",
     "session.save",

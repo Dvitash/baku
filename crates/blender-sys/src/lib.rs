@@ -301,6 +301,11 @@ unsafe extern "C" {
         payload_json: *const c_char,
         out_json: *mut *mut c_char,
     ) -> c_int;
+    pub fn ba_library_json(
+        op: *const c_char,
+        payload_json: *const c_char,
+        out_json: *mut *mut c_char,
+    ) -> c_int;
 }
 
 #[derive(Debug, Clone)]
@@ -1068,6 +1073,15 @@ impl BlenderEngine {
         let c_p = cstr(payload)?;
         let mut out: *mut c_char = std::ptr::null_mut();
         check(unsafe { ba_asset_io_json(c_op.as_ptr(), c_p.as_ptr(), &mut out) })?;
+        Ok(unsafe { take_owned_string(out) })
+    }
+
+    /// Library .blend access: op "list" (contents of a .blend) and "load" (append/link).
+    pub fn library_json(&self, op: &str, payload: &str) -> Result<String> {
+        let c_op = cstr(op)?;
+        let c_p = cstr(payload)?;
+        let mut out: *mut c_char = std::ptr::null_mut();
+        check(unsafe { ba_library_json(c_op.as_ptr(), c_p.as_ptr(), &mut out) })?;
         Ok(unsafe { take_owned_string(out) })
     }
 }

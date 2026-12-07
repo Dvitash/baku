@@ -22,7 +22,9 @@ const EXPECTED: &[(&str, &str, bool, bool)] = &[
     ("bake.clear", "bake", true, false),
     ("compositor.configure", "compositor", true, false),
     ("compositor.apply", "compositor", true, false),
-    ("asset.import", "asset", true, false),
+    ("asset.library", "asset", false, false),
+    ("asset.load", "asset", true, false),
+    ("asset.catalog", "asset", false, false),
     ("asset.export", "asset", false, false),
     ("schema.search", "schema", false, false),
     ("schema.describe", "schema", false, false),
@@ -338,29 +340,37 @@ fn rs05_rig_driver_guard_defaults_off() {
 }
 
 #[test]
-fn rs05_asset_import_export_formats_match_contract() {
+fn rs05_asset_export_formats_match_contract() {
     let registry = SpecRegistry::load_all();
-    let import = registry.get("asset.import").expect("asset.import");
     let export = registry.get("asset.export").expect("asset.export");
-    let formats = [
-        "AUTO", "GLTF", "USD", "ALEMBIC", "OBJ", "STL", "FBX", "BLEND",
-    ];
-    for spec in [import, export] {
-        let format = param_property(spec, "format");
-        let listed = format
-            .get("enum")
-            .and_then(|v| v.as_array())
-            .expect("format enum");
-        let listed: Vec<&str> = listed.iter().filter_map(|v| v.as_str()).collect();
-        for f in formats {
-            assert!(listed.contains(&f), "{}: missing format {f}", spec.name);
-        }
-        assert_eq!(format.get("default"), Some(&serde_json::json!("AUTO")));
+    // Exchange formats only: .blend data-blocks come in through asset.load and a .blend file
+    // is written by session.save.
+    let format = param_property(export, "format");
+    let listed = format
+        .get("enum")
+        .and_then(|v| v.as_array())
+        .expect("format enum");
+    let listed: Vec<&str> = listed.iter().filter_map(|v| v.as_str()).collect();
+    for f in ["AUTO", "GLTF", "USD", "ALEMBIC", "OBJ", "STL", "FBX"] {
+        assert!(listed.contains(&f), "asset.export: missing format {f}");
     }
-    assert!(param_property(import, "path").get("minLength").is_some());
+    assert!(!listed.contains(&"BLEND"), "asset.export writes no .blend");
+    assert_eq!(format.get("default"), Some(&serde_json::json!("AUTO")));
+    assert!(param_property(export, "path").get("minLength").is_some());
     assert_eq!(
         param_property(export, "apply_modifiers").get("type"),
         Some(&serde_json::json!("boolean"))
+    );
+    // The way in, with its own contract.
+    let load = registry.get("asset.load").expect("asset.load");
+    assert!(
+        param_property(load, "datablocks")
+            .get("minProperties")
+            .is_some()
+    );
+    assert!(
+        registry.get("asset.import").is_none(),
+        "asset.import is gone"
     );
 }
 

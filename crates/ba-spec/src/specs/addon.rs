@@ -89,7 +89,7 @@ pub fn specs() -> Vec<CommandSpec> {
             name: "addon.enable".into(),
             category: "addon".into(),
             summary: "Enables an installed legacy add-on module or extension package, registering its operators, panels, node types and importers/exporters. Use addon.install to add one first.".into(),
-            description: "Idempotent: enabling an already-enabled module succeeds.\nUnknown module returns NOT_FOUND with close matches; dependency or version failure returns BLENDER_ERROR with warnings.\nAffects the running session only unless save_userpref=true.\nUse addon.disable for the reverse, ops.call, schema.search, asset.import and asset.export for the add-on's operators and importers/exporters once enabled.".into(),
+            description: "Idempotent: enabling an already-enabled module succeeds.\nUnknown module returns NOT_FOUND with close matches; dependency or version failure returns BLENDER_ERROR with warnings.\nAffects the running session only unless save_userpref=true.\nUse addon.disable for the reverse, ops.call, schema.search and asset.export for the add-on's operators and exporters once enabled.".into(),
             side_effects: "Imports and runs the add-on's Python registration code, adding operators/panels/node types and handlers to the session; writes the user preferences file when save_userpref=true; marks the scene dirty.".into(),
             cost_hint: "Cheap; grows with the add-on's registration work.".into(),
             params_schema: json!({
@@ -188,7 +188,7 @@ pub fn specs() -> Vec<CommandSpec> {
             name: "addon.install".into(),
             category: "addon".into(),
             summary: "Installs an add-on or extension from a local .py file or .zip bundle, optionally enabling it. Use addon.enable for modules that are already installed.".into(),
-            description: "Download repository packages to disk first; no URLs.\nUse addon.list to confirm, asset.import for plain asset files.".into(),
+            description: "Download repository packages to disk first; no URLs.\nUse addon.list to confirm.".into(),
             side_effects: "Writes files into Blender's add-on/extension directories, persisting across sessions; with enable=true runs the module's registration code.".into(),
             cost_hint: "Cheap; grows with archive size and the module's registration work.".into(),
             params_schema: json!({

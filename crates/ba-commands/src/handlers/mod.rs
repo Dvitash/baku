@@ -2,6 +2,7 @@ pub mod addon;
 pub mod anim;
 pub mod armature;
 pub mod asset;
+pub mod asset_library;
 pub mod bake;
 pub mod camera_light_world;
 pub mod compositor;
@@ -77,6 +78,7 @@ pub fn register_all(reg: &mut HandlerRegistry) {
     render::register(reg);
     bake::register(reg);
     asset::register(reg);
+    asset_library::register(reg);
     schema::register(reg);
     python::register(reg);
     script::register(reg);

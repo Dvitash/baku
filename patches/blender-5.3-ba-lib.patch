@@ -688,7 +688,7 @@ index 293f1cd3..63f229f2 100644
  {
    /* Ensure within GPU render boundary. */
 diff --git a/source/creator/CMakeLists.txt b/source/creator/CMakeLists.txt
-index 75b66379..a1e98c36 100644
+index 75b66379..ed21b2d2 100644
 --- a/source/creator/CMakeLists.txt
 +++ b/source/creator/CMakeLists.txt
 @@ -11,10 +11,17 @@ set(INC
@@ -709,7 +709,7 @@ index 75b66379..a1e98c36 100644
    PRIVATE bf::blenlib
    PRIVATE bf::bmesh
    bf_compositor
-@@ -298,7 +305,30 @@ endif()
+@@ -298,7 +305,31 @@ endif()
  add_c_and_cxx_flags_custom_test(blender)
  
  # message(STATUS "Configuring blender")
@@ -724,6 +724,7 @@ index 75b66379..a1e98c36 100644
 +    ba_shim_extra.cc
 +    ba_shim_spatial.cc
 +    ba_shim_health.cc
++    ba_shim_library.cc
 +    ba_shim_rig.cc
 +    ba_shim_rna.cc
 +    ba_shim.h
@@ -741,7 +742,7 @@ index 75b66379..a1e98c36 100644
    add_definitions(-DWITH_PYTHON_MODULE)
  
    # Creates `./bpy/__init__.so` which can be imported as a Python module.
-@@ -854,6 +884,10 @@ if(UNIX AND NOT APPLE)
+@@ -854,6 +885,10 @@ if(UNIX AND NOT APPLE)
        DESTINATION "."
      )
  
@@ -3947,10 +3948,10 @@ index 00000000..107004bd
 +}  // extern "C"
 diff --git a/source/creator/ba_shim.h b/source/creator/ba_shim.h
 new file mode 100644
-index 00000000..97d5203a
+index 00000000..9b1ffee4
 --- /dev/null
 +++ b/source/creator/ba_shim.h
-@@ -0,0 +1,270 @@
+@@ -0,0 +1,273 @@
 +/* SPDX-FileCopyrightText: 2026 blender-agent contributors
 + * SPDX-License-Identifier: GPL-3.0-or-later
 + *
@@ -4153,6 +4154,9 @@ index 00000000..97d5203a
 +                               char **out_json);
 +BA_API int32_t ba_bake_op_json(const char *op, const char *payload_json, char **out_json);
 +BA_API int32_t ba_asset_io_json(const char *op, const char *payload_json, char **out_json);
++/* Library .blend access (ba_shim_library.cc): op "list" reports what a .blend offers without
++ * opening it as a scene, op "load" appends or links named data-blocks from it. */
++BA_API int32_t ba_library_json(const char *op, const char *payload_json, char **out_json);
 +
 +/* --- Handle-based RNA access for scripts (ba_shim_rna.cc) ---
 + * Handles live from ba_rna_begin to ba_rna_end. Struct/collection handles cross as one double:
@@ -5225,10 +5229,10 @@ index 00000000..63f358ae
 +}  // extern "C"
 diff --git a/source/creator/ba_shim_extra.cc b/source/creator/ba_shim_extra.cc
 new file mode 100644
-index 00000000..cce6d056
+index 00000000..91d286b0
 --- /dev/null
 +++ b/source/creator/ba_shim_extra.cc
-@@ -0,0 +1,1261 @@
+@@ -0,0 +1,1186 @@
 +/* SPDX-FileCopyrightText: 2026 blender-agent contributors
 + * SPDX-License-Identifier: GPL-3.0-or-later
 + *
@@ -6323,76 +6327,11 @@ index 00000000..cce6d056
 +  std::string path = std::string(d->lookup_str("path").value_or(""));
 +  std::string fmt = std::string(d->lookup_str("format").value_or(""));
 +
-+  std::set<std::string> before_objs;
-+  for (Object &ob : bmain->objects) before_objs.insert(ob.id.name + 2);
-+
 +  std::string wm_op;
 +  auto args = std::make_shared<DictionaryValue>();
 +  args->append_str("filepath", path);
 +
-+  if (std::strcmp(op, "import") == 0) {
-+    if (fmt == "obj") wm_op = "WM_OT_obj_import";
-+    else if (fmt == "stl") wm_op = "WM_OT_stl_import";
-+    else if (fmt == "ply") wm_op = "WM_OT_ply_import";
-+    else if (fmt == "usd" || fmt == "usda" || fmt == "usdc" || fmt == "usdz") wm_op = "WM_OT_usd_import";
-+    else if (fmt == "abc" || fmt == "alembic") wm_op = "WM_OT_alembic_import";
-+    else if (fmt == "glb" || fmt == "gltf") wm_op = "IMPORT_SCENE_OT_gltf";
-+    else if (fmt == "fbx") wm_op = "IMPORT_SCENE_OT_fbx";
-+    else if (fmt == "blend") {
-+      std::string mode = std::string(d->lookup_str("mode").value_or("append"));
-+      std::string blend_op = (mode == "link") ? "WM_OT_link" : "WM_OT_append";
-+      std::vector<std::string> requested;
-+      if (const auto *ol = d->lookup("objects")) {
-+        if (const auto *oa = (*ol)->as_array_value()) {
-+          for (const auto &el : oa->elements()) {
-+            if (auto *sv = el->as_string_value()) requested.push_back(sv->value());
-+          }
-+        }
-+      }
-+      if (requested.empty()) {
-+        BlendFileReadReport rpt{};
-+        BlendHandle *bh = BLO_blendhandle_from_file(path.c_str(), &rpt);
-+        if (!bh) {
-+          set_error("Cannot open blend file: " + path);
-+          return BA_ERR_IO;
-+        }
-+        int tot = 0;
-+        LinkNode *names = BLO_blendhandle_get_datablock_names(bh, ID_OB, false, &tot);
-+        for (LinkNode *ln = names; ln; ln = ln->next) {
-+          if (ln->link) requested.emplace_back(static_cast<const char *>(ln->link));
-+        }
-+        BLI_linklist_free(names, MEM_delete_void);
-+        BLO_blendhandle_close(bh);
-+      }
-+      for (const std::string &oname : requested) {
-+        auto bargs = std::make_shared<DictionaryValue>();
-+        bargs->append_str("filepath", path + "/Object/" + oname);
-+        bargs->append_str("directory", path + "/Object/");
-+        bargs->append_str("filename", oname);
-+        std::string astr = serialize_json_val(*bargs);
-+        char *ores = nullptr;
-+        ba_op_call_json(blend_op.c_str(), astr.c_str(), nullptr, &ores);
-+        if (ores) std::free(ores);
-+      }
-+      auto out = std::make_shared<DictionaryValue>();
-+      out->append_str("path", path);
-+      out->append_str("format", "blend");
-+      out->append_str("mode", mode);
-+      auto imported = out->append_array("imported_objects");
-+      for (Object &ob : bmain->objects) {
-+        std::string n(ob.id.name + 2);
-+        if (!before_objs.count(n)) imported->append_str(n);
-+      }
-+      *out_json = dup_cstr(serialize_json_val(*out));
-+      ba_mark_scene_mutated(true);
-+      return BA_OK;
-+    }
-+    else {
-+      set_error("Unsupported import format: " + fmt);
-+      return BA_ERR_INVALID_ARG;
-+    }
-+  }
-+  else if (std::strcmp(op, "export") == 0) {
++  if (std::strcmp(op, "export") == 0) {
 +    if (fmt == "obj") wm_op = "WM_OT_obj_export";
 +    else if (fmt == "stl") wm_op = "WM_OT_stl_export";
 +    else if (fmt == "ply") wm_op = "WM_OT_ply_export";
@@ -6421,7 +6360,6 @@ index 00000000..cce6d056
 +
 +  /* An export with an objects list selects exactly those objects for the exporter's
 +   * selection option; the previous selection and active object are restored afterwards. */
-+  const bool exporting = std::strcmp(op, "export") == 0;
 +  std::set<std::string> export_objs;
 +  if (const auto *ol = d->lookup("objects")) {
 +    if (const auto *oa = (*ol)->as_array_value()) {
@@ -6434,7 +6372,7 @@ index 00000000..cce6d056
 +  ViewLayer *vl = CTX_data_view_layer(C);
 +  std::vector<std::pair<Base *, bool>> saved_select;
 +  Base *saved_active = vl ? vl->basact : nullptr;
-+  if (exporting && !export_objs.empty() && vl) {
++  if (!export_objs.empty() && vl) {
 +    BKE_view_layer_synced_ensure(*bmain, scene, vl);
 +    for (Base &base : *BKE_view_layer_object_bases_get(vl)) {
 +      saved_select.emplace_back(&base, (base.flag & BASE_SELECTED) != 0);
@@ -6445,7 +6383,7 @@ index 00000000..cce6d056
 +    DEG_id_tag_update(&scene->id, ID_RECALC_SELECT);
 +  }
 +  std::vector<std::string> selected_names;
-+  if (exporting && vl) {
++  if (vl) {
 +    BKE_view_layer_synced_ensure(*bmain, scene, vl);
 +    for (Base &base : *BKE_view_layer_object_bases_get(vl)) {
 +      if (base.flag & BASE_SELECTED) selected_names.emplace_back(base.object->id.name + 2);
@@ -6470,17 +6408,8 @@ index 00000000..cce6d056
 +  auto out = std::make_shared<DictionaryValue>();
 +  out->append_str("path", path);
 +  out->append_str("format", fmt);
-+  if (exporting) {
-+    auto selected = out->append_array("selected_objects");
-+    for (const std::string &n : selected_names) selected->append_str(n);
-+  }
-+  auto imported = out->append_array("imported_objects");
-+  if (std::strcmp(op, "import") == 0) {
-+    for (Object &ob : bmain->objects) {
-+      std::string n(ob.id.name + 2);
-+      if (!before_objs.count(n)) imported->append_str(n);
-+    }
-+  }
++  auto selected = out->append_array("selected_objects");
++  for (const std::string &n : selected_names) selected->append_str(n);
 +  struct stat st;
 +  if (stat(path.c_str(), &st) == 0) {
 +    out->append_int("bytes", static_cast<int64_t>(st.st_size));
@@ -7139,6 +7068,451 @@ index 00000000..68df86c3
 +};
 +
 +}  // namespace blender::ba_internal
+diff --git a/source/creator/ba_shim_library.cc b/source/creator/ba_shim_library.cc
+new file mode 100644
+index 00000000..b8c4411a
+--- /dev/null
++++ b/source/creator/ba_shim_library.cc
+@@ -0,0 +1,439 @@
++/* SPDX-FileCopyrightText: 2026 blender-agent authors
++ *
++ * SPDX-License-Identifier: GPL-2.0-or-later */
++
++/* Library .blend access for blender-agent (ba_library_json):
++ * - "list": what a .blend offers, without opening it as a scene (data-block names per
++ *   bpy.data collection, plus the asset metadata of the ones marked as assets).
++ * - "load": append or link named data-blocks from it, the C side of bpy.data.libraries.load,
++ *   optionally creating a fully editable library override of each linked one.
++ * Like bpy's loader, "load" does not instantiate anything: the caller links what it got into a
++ * collection. Validation and shaping happen in Rust. */
++
++#include "ba_shim_internal.hh"
++
++#include "MEM_guardedalloc.h"
++
++#include "BLI_linklist.hh"
++#include "BLI_map.hh"
++#include "BLI_set.hh"
++#include "BLI_vector.hh"
++#include "BLI_math_vector_types.hh"
++#include "BLI_path_utils.hh"
++#include "BLI_uuid.hh"
++
++#include "DNA_asset_types.h"
++#include "DNA_layer_types.h"
++#include "DNA_space_types.h" /* FILE_LINK, FILE_RELPATH, FILE_ASSETS_ONLY */
++#include "DNA_uuid_types.h"
++
++#include "BKE_blendfile_link_append.hh"
++#include "BKE_collection.hh"
++#include "BKE_idtype.hh"
++#include "BKE_lib_id.hh"
++#include "BKE_lib_override.hh"
++#include "BKE_library.hh"
++#include "BKE_report.hh"
++
++#include "BLO_readfile.hh"
++
++#include "DEG_depsgraph.hh"
++#include "DEG_depsgraph_build.hh"
++
++using namespace blender;
++using namespace blender::io::serialize;
++using namespace blender::ba_internal;
++
++namespace {
++
++/** The idcode of a bpy.data collection name ("objects", "collections"); 0 when there is none. */
++short idcode_of_plural(const std::string &plural)
++{
++  int i = 0;
++  short code;
++  while ((code = BKE_idtype_idcode_iter_step(&i))) {
++    if (code == ID_LI || !BKE_idtype_idcode_is_linkable(code)) {
++      continue;
++    }
++    if (plural == BKE_idtype_idcode_to_name_plural(code)) {
++      return code;
++    }
++  }
++  return 0;
++}
++
++/** Every bpy.data collection name a library can offer, for an error message. */
++std::string linkable_plurals()
++{
++  std::string out;
++  int i = 0;
++  short code;
++  while ((code = BKE_idtype_idcode_iter_step(&i))) {
++    if (code == ID_LI || !BKE_idtype_idcode_is_linkable(code)) {
++      continue;
++    }
++    if (!out.empty()) {
++      out += ", ";
++    }
++    out += BKE_idtype_idcode_to_name_plural(code);
++  }
++  return out;
++}
++
++/** A payload path made absolute and normalized, relative paths against the open .blend. */
++std::string abs_path(Main *bmain, const std::string &path)
++{
++  char buf[FILE_MAX];
++  BLI_strncpy(buf, path.c_str(), sizeof(buf));
++  BLI_path_abs(buf, BKE_main_blendfile_path(bmain));
++  BLI_path_normalize(buf);
++  return std::string(buf);
++}
++
++/** One data-block's asset metadata: what the asset system stores besides the name. */
++std::shared_ptr<Value> asset_json(const char *name,
++                                  const char *plural,
++                                  const AssetMetaData &meta)
++{
++  auto d = std::make_shared<DictionaryValue>();
++  d->append_str("type", plural);
++  d->append_str("name", name);
++  d->append_str("description", meta.description ? meta.description : "");
++  d->append_str("author", meta.author ? meta.author : "");
++  d->append_str("license", meta.license ? meta.license : "");
++  char uuid[UUID_STRING_SIZE];
++  BLI_uuid_format(uuid, meta.catalog_id);
++  d->append_str("catalog_id", uuid);
++  d->append_str("catalog", meta.catalog_simple_name);
++  auto tags = d->append_array("tags");
++  for (const AssetTag &tag : meta.tags) {
++    tags->append_str(tag.name);
++  }
++  return d;
++}
++
++/** Whether another data-block of this type and name is already in Main (so a lookup by name in
++ * bpy.data may find that one instead of the freshly linked ID). */
++bool name_taken(Main *bmain, short idcode, const char *name, const ID *except)
++{
++  ListBaseT<ID> *lb = which_libbase(bmain, idcode);
++  if (!lb) {
++    return false;
++  }
++  for (ID &id : *lb) {
++    if (&id != except && STREQ(id.name + 2, name)) {
++      return true;
++    }
++  }
++  return false;
++}
++
++int32_t library_list(Main *bmain, const DictionaryValue *d, char **out_json)
++{
++  const std::string path = abs_path(bmain, std::string(d->lookup_str("path").value_or("")));
++  const bool assets_only = d->lookup_bool("assets_only").value_or(false);
++
++  /* Empty: every linkable type. */
++  Set<short> only_types;
++  if (const auto *types = d->lookup("types")) {
++    if (const ArrayValue *arr = (*types)->as_array_value()) {
++      for (const auto &el : arr->elements()) {
++        const StringValue *name = el->as_string_value();
++        if (!name) {
++          continue;
++        }
++        const short idcode = idcode_of_plural(name->value());
++        if (idcode == 0) {
++          set_error("Unknown data-block type '" + name->value() + "'; one of: " + linkable_plurals());
++          return BA_ERR_INVALID_ARG;
++        }
++        only_types.add(idcode);
++      }
++    }
++  }
++
++  ReportList reports;
++  BKE_reports_init(&reports, RPT_STORE);
++  BlendFileReadReport bf_reports{};
++  bf_reports.reports = &reports;
++  BlendHandle *bh = BLO_blendhandle_from_file(path.c_str(), &bf_reports);
++  if (!bh) {
++    BKE_reports_free(&reports);
++    set_error("Cannot read .blend library: " + path);
++    return BA_ERR_IO;
++  }
++
++  auto out = std::make_shared<DictionaryValue>();
++  out->append_str("path", path);
++  const int3 version = BLO_blendhandle_get_version(bh);
++  auto version_arr = out->append_array("version");
++  for (int i = 0; i < 3; i++) {
++    version_arr->append_int(version[i]);
++  }
++  auto blocks = out->append_dict("datablocks");
++  auto assets = out->append_array("assets");
++  int total = 0;
++  int asset_total = 0;
++
++  int step = 0;
++  short code;
++  while ((code = BKE_idtype_idcode_iter_step(&step))) {
++    if (code == ID_LI || !BKE_idtype_idcode_is_linkable(code)) {
++      continue;
++    }
++    if (!only_types.is_empty() && !only_types.contains(code)) {
++      continue;
++    }
++    const char *plural = BKE_idtype_idcode_to_name_plural(code);
++    int count = 0;
++    LinkNode *infos = BLO_blendhandle_get_datablock_info(bh, code, assets_only, &count);
++    std::shared_ptr<ArrayValue> names;
++    for (LinkNode *l = infos; l; l = l->next) {
++      const auto *info = static_cast<const BLODataBlockInfo *>(l->link);
++      if (!names) {
++        names = blocks->append_array(plural);
++      }
++      names->append_str(info->name);
++      total++;
++      if (info->asset_data) {
++        assets->append(asset_json(info->name, plural, *info->asset_data));
++        asset_total++;
++      }
++    }
++    if (infos) {
++      BLO_datablock_info_linklist_free(infos);
++    }
++  }
++
++  BLO_blendhandle_close(bh);
++  BKE_reports_free(&reports);
++  out->append_int("datablock_count", total);
++  out->append_int("asset_count", asset_total);
++  *out_json = dup_cstr(serialize_json_val(*out));
++  return BA_OK;
++}
++
++/** One requested data-block, and what the link/append brought in for it. */
++struct Request {
++  short idcode;
++  const char *plural;
++  std::string name;
++  BlendfileLinkAppendContextItem *item;
++};
++
++int32_t library_load(bContext *C, const DictionaryValue *d, char **out_json)
++{
++  Main *bmain = CTX_data_main(C);
++  Scene *scene = CTX_data_scene(C);
++  ViewLayer *view_layer = CTX_data_view_layer(C);
++  const std::string path = abs_path(bmain, std::string(d->lookup_str("path").value_or("")));
++  const bool link = d->lookup_bool("link").value_or(false);
++  const bool make_override = d->lookup_bool("override").value_or(false);
++  const bool relative = d->lookup_bool("relative").value_or(false);
++  const bool assets_only = d->lookup_bool("assets_only").value_or(false);
++  const bool reuse_local = d->lookup_bool("reuse_local").value_or(false);
++
++  std::vector<Request> requests;
++  const DictionaryValue *selection = nullptr;
++  if (const auto *sel = d->lookup("datablocks")) {
++    selection = (*sel)->as_dictionary_value();
++  }
++  if (!selection) {
++    set_error("datablocks required: names per bpy.data collection, e.g. {\"objects\": [\"Hero\"]}");
++    return BA_ERR_INVALID_ARG;
++  }
++  for (const auto &entry : selection->elements()) {
++    const short idcode = idcode_of_plural(entry.first);
++    if (idcode == 0) {
++      set_error("Unknown data-block type '" + entry.first + "'; one of: " + linkable_plurals());
++      return BA_ERR_INVALID_ARG;
++    }
++    const ArrayValue *names = entry.second->as_array_value();
++    if (!names) {
++      set_error("datablocks." + entry.first + " must be an array of names");
++      return BA_ERR_INVALID_ARG;
++    }
++    for (const auto &el : names->elements()) {
++      if (const auto *name = el->as_string_value()) {
++        requests.push_back({idcode, BKE_idtype_idcode_to_name_plural(idcode), name->value(), nullptr});
++      }
++    }
++  }
++  if (requests.empty()) {
++    set_error("No data-block names to load");
++    return BA_ERR_INVALID_ARG;
++  }
++
++  /* FILE_ACTIVE_COLLECTION: instantiated data goes into the view layer's active collection
++   * (the scene collection here) instead of a new "Linked Data" collection. */
++  int flag = FILE_ACTIVE_COLLECTION;
++  if (link) {
++    flag |= FILE_LINK;
++  }
++  if (relative) {
++    flag |= FILE_RELPATH;
++  }
++  if (assets_only) {
++    flag |= FILE_ASSETS_ONLY;
++  }
++  if (reuse_local) {
++    flag |= BLO_LIBLINK_APPEND_LOCAL_ID_REUSE;
++  }
++
++  ReportList reports;
++  BKE_reports_init(&reports, RPT_STORE);
++  BKE_main_id_tag_all(bmain, ID_TAG_PRE_EXISTING, true);
++
++  LibraryLink_Params params;
++  BLO_library_link_params_init_with_context(&params, bmain, flag, 0, scene, view_layer, nullptr);
++  BlendfileLinkAppendContext *lapp = BKE_blendfile_link_append_context_new(&params);
++  BKE_blendfile_link_append_context_library_add(lapp, path.c_str(), nullptr);
++  for (Request &request : requests) {
++    request.item = BKE_blendfile_link_append_context_item_add(
++        lapp, request.name.c_str(), request.idcode, nullptr);
++    BKE_blendfile_link_append_context_item_library_index_enable(lapp, request.item, 0);
++  }
++  BKE_blendfile_link_append_context_init_done(lapp);
++
++  BKE_blendfile_link(lapp, &reports);
++  if (!link) {
++    BKE_blendfile_append(lapp, &reports);
++  }
++  /* A library override is only possible for data instantiated in the scene (an uninstantiated
++   * linked ID has no users and BKE_lib_override_library_create refuses it), so an override run
++   * links the loaded data into the scene collection first, as Blender's own link does. */
++  if (link && make_override) {
++    BKE_blendfile_link_append_instantiate_loose(lapp, &reports);
++  }
++  BKE_blendfile_link_append_context_finalize(lapp);
++
++  auto out = std::make_shared<DictionaryValue>();
++  out->append_str("path", path);
++  out->append_bool("link", link);
++  out->append_bool("override", make_override);
++  auto loaded = out->append_dict("datablocks");
++  Map<std::string, std::shared_ptr<ArrayValue>> loaded_arrays;
++  auto missing = out->append_array("missing");
++  auto shadowed = out->append_array("shadowed");
++  int loaded_count = 0;
++  int missing_count = 0;
++
++  std::vector<std::pair<Request *, ID *>> loaded_ids;
++  for (Request &request : requests) {
++    ID *id = BKE_blendfile_link_append_context_item_newid_get(lapp, request.item);
++    if (id == nullptr) {
++      auto entry = missing->append_dict();
++      entry->append_str("type", request.plural);
++      entry->append_str("name", request.name);
++      missing_count++;
++      continue;
++    }
++    loaded_ids.emplace_back(&request, id);
++  }
++
++  BKE_blendfile_link_append_context_free(lapp);
++  BKE_main_id_tag_all(bmain, ID_TAG_PRE_EXISTING, false);
++  BKE_reports_free(&reports);
++
++  for (auto &[request, id] : loaded_ids) {
++    if (link && make_override) {
++      BKE_main_id_tag_all(bmain, ID_TAG_DOIT, false);
++      ID *id_override = nullptr;
++      if (ID_IS_OVERRIDABLE_LIBRARY(id)) {
++        BKE_lib_override_library_create(
++            bmain, scene, view_layer, nullptr, id, id, nullptr, &id_override, true);
++      }
++      if (id_override == nullptr) {
++        set_error("Cannot create a library override of " + std::string(request->plural) + " '" +
++                  request->name +
++                  "': Blender overrides linked collections, objects and object data");
++        return BA_ERR_INVALID_STATE;
++      }
++      /* The override is instantiated next to the linked data it was made from, which would
++       * leave the scene with both under one name. The linked ID stays in the file as the
++       * override's reference, but only the override belongs in the scene. */
++      if (scene) {
++        if (GS(id->name) == ID_GR) {
++          BKE_collection_child_remove(
++              bmain, scene->master_collection, reinterpret_cast<Collection *>(id));
++        }
++        else if (GS(id->name) == ID_OB) {
++          BKE_collection_object_remove(
++              bmain, scene->master_collection, reinterpret_cast<Object *>(id), false);
++        }
++      }
++      id = id_override;
++    }
++    std::shared_ptr<ArrayValue> &names = loaded_arrays.lookup_or_add_cb(
++        request->plural, [&]() { return loaded->append_array(request->plural); });
++    names->append_str(id->name + 2);
++    loaded_count++;
++    if (name_taken(bmain, GS(id->name), id->name + 2, id)) {
++      auto entry = shadowed->append_dict();
++      entry->append_str("type", request->plural);
++      entry->append_str("name", id->name + 2);
++    }
++  }
++
++  /* An append makes every loaded ID local and leaves its source Library behind with nothing
++   * in it. Blender drops such a library when the file is saved; the session should not keep
++   * it in bpy.data.libraries either. */
++  {
++    Set<Library *> used;
++    ID *id_iter;
++    FOREACH_MAIN_ID_BEGIN (bmain, id_iter) {
++      if (id_iter->lib) {
++        used.add(id_iter->lib);
++      }
++    }
++    FOREACH_MAIN_ID_END;
++    Vector<Library *> unused;
++    for (Library &library : bmain->libraries) {
++      if (!used.contains(&library)) {
++        unused.append(&library);
++      }
++    }
++    for (Library *library : unused) {
++      BKE_id_delete(bmain, library);
++    }
++  }
++
++  auto libraries = out->append_array("libraries");
++  for (Library &library : bmain->libraries) {
++    libraries->append_str(library.runtime->filepath_abs);
++  }
++  out->append_int("loaded_count", loaded_count);
++  out->append_int("missing_count", missing_count);
++
++  DEG_relations_tag_update(bmain);
++  ba_mark_scene_mutated(true);
++  *out_json = dup_cstr(serialize_json_val(*out));
++  return BA_OK;
++}
++
++}  // namespace
++
++extern "C" {
++
++BA_API int32_t ba_library_json(const char *op, const char *payload_json, char **out_json)
++{
++  bContext *C = require_ctx();
++  if (!C) {
++    return BA_ERR_NOT_INIT;
++  }
++  auto parsed = parse_json_str(payload_json);
++  const auto *d = parsed ? parsed->as_dictionary_value() : nullptr;
++  if (!op || !d) {
++    return BA_ERR_INVALID_ARG;
++  }
++  if (std::strcmp(op, "list") == 0) {
++    return library_list(CTX_data_main(C), d, out_json);
++  }
++  if (std::strcmp(op, "load") == 0) {
++    return library_load(C, d, out_json);
++  }
++  set_error(std::string("Unknown library op: ") + op);
++  return BA_ERR_INVALID_ARG;
++}
++
++}  // extern "C"
 diff --git a/source/creator/ba_shim_nodes.cc b/source/creator/ba_shim_nodes.cc
 new file mode 100644
 index 00000000..6a56f72f

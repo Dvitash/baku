@@ -232,6 +232,34 @@ function __nm(v) { return v !== null && typeof v === "object" && v.__h !== undef
 function __names(o) { if (o === undefined || o === null) return null; const r = {}; for (const k of Object.keys(o)) { r[k] = __nm(o[k]); } return JSON.stringify(r); }
 function __opfn(id) { const f = function (kw, override) { return __rna.op(id, __names(kw === undefined ? {} : kw), __names(override)); }; f.poll = function () { return __rna.op(id, null, null); }; return f; }
 function __opmod(m) { let o = __OM.get(m); if (o === undefined) { const fns = new Map(); o = __rna.hi(Object.prototype, function (n) { let f = fns.get(n); if (f === undefined) { f = __opfn(m + "." + n); fns.set(n, f); } return f; }, undefined); __OM.set(m, o); } return o; }
+const __LIBFLAGS = ["link", "override", "relative", "assets_only", "reuse_local"];
+function __libcall(cmd, params) { return JSON.parse(__rna.lib(cmd, JSON.stringify(params))); }
+function __libload(path, options) {
+  const given = options === undefined || options === null ? {} : options;
+  const flags = {}; const datablocks = {};
+  for (const key of Object.keys(given)) { if (__LIBFLAGS.includes(key)) { flags[key] = given[key]; } else { datablocks[key] = given[key]; } }
+  const types = Object.keys(datablocks);
+  if (types.length === 0) { const listed = __libcall("asset.library", { path: path, assets_only: flags.assets_only === true }); const out = { path: listed.path, version: listed.version, assets: listed.assets, catalogs: listed.catalogs }; for (const type of Object.keys(listed.datablocks)) { out[type] = listed.datablocks[type]; } return out; }
+  const got = __libcall("asset.load", Object.assign({ path: path, datablocks: datablocks }, flags));
+  const out = { path: got.path, link: got.link, override: got.override, shadowed: got.shadowed, libraries: got.libraries };
+  for (const type of Object.keys(got.datablocks)) { out[type] = got.datablocks[type].map((name) => __D[type].get(name)); }
+  return out;
+}
+function __libmember(proto, name, fn) { Object.defineProperty(proto, name, { configurable: true, get() { return fn; }, set() { throw new TypeError("cannot overwrite member '" + name + "'"); } }); }
+function __libfile() { const path = __D.filepath; if (!path) { const e = new Error("D.libraries.catalog: this file has no path yet, and catalogs live in blender_assets.cats.txt beside it; save it first (await ba.session.save({path}))"); e.code = "RNA_CALL"; throw e; } return path; }
+function __libcatalog(datablock, catalog_path) {
+  if (datablock === null || datablock === undefined || datablock.__h === undefined) { const e = new TypeError("D.libraries.catalog(datablock, 'character/hero'): first argument must be a data-block, e.g. D.collections.get('Hero')"); e.code = "RNA_TYPE"; throw e; }
+  if (catalog_path === undefined) { const current = datablock.asset_data; if (current === null) { return null; } const id = current.catalog_id; const found = __libcall("asset.catalog", { path: __libfile() }).catalogs.find((entry) => entry.id === id); return found === undefined ? null : found; }
+  const want = String(catalog_path).replace(/^\/+/, "").replace(/\/+$/, "");
+  const answer = __libcall("asset.catalog", { path: __libfile(), create: [want] });
+  const found = answer.catalogs.find((entry) => entry.path === want);
+  if (datablock.asset_data === null) { datablock.asset_mark(); }
+  datablock.asset_data.catalog_id = found.id;
+  return { id: found.id, path: found.path, simple_name: found.simple_name, created: answer.created.includes(want) };
+}
+const __LIBP = Object.getPrototypeOf(__D.libraries);
+__libmember(__LIBP, "load", __libload);
+__libmember(__LIBP, "catalog", __libcatalog);
 __rna.global("bpy", Object.freeze({ data: __D, context: __C, ops: __rna.hi(Object.prototype, __opmod, undefined) }));
 "#;
 
@@ -1911,7 +1939,7 @@ return { step };
     type Direct = for<'a> fn(&mut HostCtx<'a>, Args<'a>) -> Result<Val<'a>, Val<'a>>;
 
     fn rna_functions() -> HostValue {
-        let functions: [(&str, Direct); 21] = [
+        let functions: [(&str, Direct); 22] = [
             ("pg", rna_idprop_get),
             ("ps", rna_idprop_set),
             ("pk", rna_idprop_keys),
@@ -1920,6 +1948,7 @@ return { step };
             ("gget", rna_global_get),
             ("gset", rna_global_set),
             ("op", rna_operator),
+            ("lib", rna_library),
             ("type", rna_type),
             ("root", rna_root),
             ("get", rna_get),
@@ -1949,6 +1978,9 @@ return { step };
                                 "global" | "type" => None,
                                 "set" | "seti" | "call" | "kf" | "ps" => Some(true),
                                 "op" => Some(!args.get(1).is_null()),
+                                "lib" => {
+                                    Some(cx.text(args.get(0)).as_deref() == Some("asset.load"))
+                                }
                                 "foreach" => Some(args.get(3).as_bool().unwrap_or(false)),
                                 _ => Some(false),
                             };
@@ -2227,6 +2259,37 @@ return { step };
             .map(|s| cx.string(s))
             .collect();
         Ok(cx.array(&status))
+    }
+
+    /// D.libraries.load / .catalog / .catalogs: the asset.load, asset.library and asset.catalog
+    /// commands under bpy's spelling, since bpy's own loader is a Python context manager and
+    /// catalogs have no API at all. The result comes back as JSON for the prelude to shape.
+    fn rna_library<'a>(cx: &mut HostCtx<'a>, args: Args<'a>) -> Result<Val<'a>, Val<'a>> {
+        let cmd = text_arg(cx, &args, 0)?;
+        let params: Value = cx
+            .text(args.get(1))
+            .and_then(|text| serde_json::from_str(&text).ok())
+            .unwrap_or_else(|| json!({}));
+        let result = with_session(|ctx, stats| {
+            note_rna_writes(ctx);
+            let result = self::call(ctx, &cmd, params, None, stats);
+            rna::sync(true);
+            result
+        });
+        match result {
+            Some(Ok(value)) => Ok(cx.string(&value.to_string())),
+            Some(Err(error)) => {
+                let thrown = cx.error(&format!("D.libraries: {}", error.message));
+                let code = cx.string(error.code.as_str());
+                let _ = cx.set(thrown, "code", code);
+                if let Some(hint) = &error.fix_hint {
+                    let hint = cx.string(hint);
+                    let _ = cx.set(thrown, "fix_hint", hint);
+                }
+                Err(thrown)
+            }
+            None => Err(cx.error("D.libraries: the session is no longer serving this script")),
+        }
     }
 
     fn rna_type<'a>(cx: &mut HostCtx<'a>, args: Args<'a>) -> Result<Val<'a>, Val<'a>> {

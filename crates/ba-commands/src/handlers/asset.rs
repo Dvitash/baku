@@ -1,25 +1,15 @@
-//! Asset import/export handlers ("asset.import", "asset.export").
+//! Exchange-format export ("asset.export"): geometry for another tool. .blend data comes in
+//! through asset_library.rs (asset.load) and a .blend is written by session.save.
 //!
-//! Blender's glTF/FBX importers are Python operators and its OBJ/STL/USD/
-//! Alembic/appenders are C operators. All path/format/mode/scale validation,
-//! extension detection and object-name checks are pure Rust. The one missing
-//! execution step per operation is isolated in an adapter function.
-//!
-//! SHIM_TODO(ba_asset_import: int32_t ba_asset_import(const char *path, const char *format, const char *mode, const char *objects_json, double scale, char **out_json))
-//! The import adapter would use BLO_library_append_* for .blend and the RNA
-//! operators otherwise. .blend export uses the ba_file_save C primitive directly;
-//! the other formats run their exporter operator through ba_asset_io_json, with the
-//! generic selection/modifier/animation parameters mapped to that exporter's own
-//! option names here (exporter_options).
+//! Blender's glTF/FBX exporters are Python operators and its OBJ/STL/USD/Alembic ones are C
+//! operators. All path/format validation and extension detection is pure Rust; the exporter
+//! runs through ba_asset_io_json, with the generic selection/modifier/animation parameters
+//! mapped to that exporter's own option names here (exporter_options).
 //!
 //! Parameter contract assumed for the RS-05 specs:
-//!   asset.import: {path: string (required), format: enum(auto|blend|glb|gltf|usd|
-//!                  usdz|abc|obj|stl|fbx), mode: append|link (blend only),
-//!                  objects: [string] (blend name filter),
-//!                  scale: number > 0 (not glTF/GLB/.blend)}
 //!   asset.export: {path: string (required), format: enum(auto|...), objects: [string],
 //!                  selected_only: bool, apply_modifiers: bool, export_animations: bool,
-//!                  frame_start/frame_end: int, compress: bool (.blend only)}
+//!                  frame_start/frame_end: int}
 
 use crate::handlers::session::map_shim_err;
 use crate::{CommandContext, HandlerRegistry};
@@ -29,11 +19,10 @@ use serde_json::{Map, Value, json};
 use std::path::{Path, PathBuf};
 use std::time::Instant;
 
-const FORMATS: &str = "blend, glb, gltf, usd, usdz, abc, obj, stl, fbx";
+const FORMATS: &str = "glb, gltf, usd, usdz, abc, obj, stl, fbx";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum AssetFormat {
-    Blend,
     Glb,
     Gltf,
     Usd,
@@ -47,7 +36,6 @@ enum AssetFormat {
 impl AssetFormat {
     fn name(self) -> &'static str {
         match self {
-            Self::Blend => "blend",
             Self::Glb => "glb",
             Self::Gltf => "gltf",
             Self::Usd => "usd",
@@ -61,7 +49,6 @@ impl AssetFormat {
 
     fn from_token(token: &str) -> Option<Self> {
         match token.trim().to_ascii_lowercase().as_str() {
-            "blend" | "blender" => Some(Self::Blend),
             "glb" => Some(Self::Glb),
             "gltf" => Some(Self::Gltf),
             "usd" | "usda" | "usdc" => Some(Self::Usd),
@@ -77,7 +64,6 @@ impl AssetFormat {
     fn from_path(path: &Path) -> Option<Self> {
         let ext = path.extension()?.to_str()?.to_ascii_lowercase();
         match ext.as_str() {
-            "blend" => Some(Self::Blend),
             "glb" => Some(Self::Glb),
             "gltf" => Some(Self::Gltf),
             "usd" | "usda" | "usdc" => Some(Self::Usd),
@@ -89,14 +75,6 @@ impl AssetFormat {
             _ => None,
         }
     }
-}
-
-struct ImportRequest {
-    path: String,
-    format: AssetFormat,
-    objects: Vec<String>,
-    scale: f64,
-    mode: String,
 }
 
 struct ExportRequest {
@@ -205,7 +183,6 @@ fn exporter_options(
                 set("bake_anim", json!(animate));
             }
         }
-        AssetFormat::Blend => {}
     }
     Ok(options)
 }
@@ -277,27 +254,6 @@ fn bool_param(params: &Value, key: &str, default: bool) -> Result<bool, CommandE
         Some(value) => value
             .as_bool()
             .ok_or_else(|| invalid(format!("'{}' must be a boolean", key), "Use true or false.")),
-    }
-}
-
-fn scale_param(params: &Value) -> Result<f64, CommandError> {
-    match params.get("scale") {
-        None | Some(Value::Null) => Ok(1.0),
-        Some(value) => {
-            let Some(scale) = value.as_f64() else {
-                return Err(invalid(
-                    "'scale' must be a number",
-                    "Use 1.0 for asset units unchanged.",
-                ));
-            };
-            if !scale.is_finite() || scale <= 0.0 {
-                return Err(invalid(
-                    format!("'scale' must be a positive finite number, got {}", scale),
-                    "Use 1.0 for unchanged units, 0.01 to convert centimetres to metres, etc.",
-                ));
-            }
-            Ok(scale)
-        }
     }
 }
 
@@ -407,38 +363,6 @@ fn ensure_export_parent(path: &Path) -> Result<(), CommandError> {
     Ok(())
 }
 
-// SHIM_TODO(ba_asset_import: int32_t ba_asset_import(const char *path, const char *format, const char *mode, const char *objects_json, double scale, char **out_json))
-// TEMP_PY_ADAPTER: the only execution step missing from the C ABI. Path/format/
-// mode/scale validation and name checks already run in Rust.
-fn import_asset_via_blender(
-    engine: &BlenderEngine,
-    request: &ImportRequest,
-) -> Result<Value, CommandError> {
-    let payload = json!({
-        "path": request.path,
-        "format": request.format.name(),
-        "objects": request.objects,
-        "scale": request.scale,
-        "mode": request.mode,
-    });
-    let raw = engine
-        .asset_io_json("import", &payload.to_string())
-        .map_err(map_shim_err)?;
-    let mut val: Value = serde_json::from_str(&raw).map_err(|e| {
-        CommandError::new(
-            ErrorCode::InternalError,
-            format!("Invalid ba_asset_io_json output: {e}"),
-        )
-    })?;
-    let total_objs = scene_object_names(engine).len();
-    if let Some(obj) = val.as_object_mut() {
-        let imported = obj.remove("imported_objects").unwrap_or_else(|| json!([]));
-        obj.insert("objects".to_string(), imported);
-        obj.insert("object_count".to_string(), json!(total_objs));
-    }
-    Ok(val)
-}
-
 // SHIM_TODO(ba_asset_export: int32_t ba_asset_export(const char *path, const char *format, const char *objects_json, int32_t apply_modifiers, char **out_json))
 // TEMP_PY_ADAPTER: only for the operator-backed formats; .blend export already
 // uses the existing ba_file_save C primitive directly in handle_export.
@@ -490,78 +414,6 @@ fn export_asset_via_blender(
     Ok(val)
 }
 
-/// asset.import - import a 3D asset into the current scene.
-pub fn handle_import(ctx: &mut CommandContext<'_>, params: &Value) -> Result<Value, CommandError> {
-    let started = Instant::now();
-    let (path_text, path) = required_path(params)?;
-    let metadata = std::fs::metadata(&path).map_err(|e| {
-        CommandError::new(
-            ErrorCode::NotFound,
-            format!("Asset file not found: '{}' ({})", path.display(), e),
-        )
-        .with_hint(format!(
-            "Check the path. asset.import supports existing {} files.",
-            FORMATS
-        ))
-    })?;
-    if !metadata.is_file() {
-        return Err(invalid(
-            format!("Asset path is not a file: '{}'", path.display()),
-            "Pass a file path, not a directory.",
-        ));
-    }
-
-    let format = resolve_format(params, &path)?;
-    let objects = string_list(params, &["objects"])?;
-    let scale = scale_param(params)?;
-    if (scale - 1.0).abs() > f64::EPSILON
-        && matches!(
-            format,
-            AssetFormat::Glb | AssetFormat::Gltf | AssetFormat::Blend
-        )
-    {
-        return Err(invalid(
-            format!("scale is not supported for {} imports", format.name()),
-            "Import at native scale, then use object.transform with delta: true to rescale the roots.",
-        ));
-    }
-
-    let link = bool_param(params, "link", false)?;
-    let mode = if format == AssetFormat::Blend {
-        if link { "link" } else { "append" }.to_string()
-    } else {
-        if params.get("link").is_some() {
-            return Err(invalid(
-                "'link' only applies to .blend assets",
-                format!(
-                    "Remove 'link' for {} imports (only .blend supports append/link).",
-                    format.name()
-                ),
-            ));
-        }
-        String::new()
-    };
-
-    let request = ImportRequest {
-        path: path_text,
-        format,
-        objects,
-        scale,
-        mode,
-    };
-    let mut result = import_asset_via_blender(ctx.engine, &request)?;
-    if let Some(obj) = result.as_object_mut() {
-        obj.insert("path".to_string(), json!(request.path));
-        obj.insert("format".to_string(), json!(format.name()));
-        obj.insert("scale".to_string(), json!(scale));
-        obj.insert(
-            "elapsed_ms".to_string(),
-            json!((started.elapsed().as_secs_f64() * 1000.0 * 1000.0).round() / 1000.0),
-        );
-    }
-    Ok(result)
-}
-
 /// asset.export - export the current scene or selected objects to a 3D asset.
 pub fn handle_export(ctx: &mut CommandContext<'_>, params: &Value) -> Result<Value, CommandError> {
     let started = Instant::now();
@@ -575,7 +427,6 @@ pub fn handle_export(ctx: &mut CommandContext<'_>, params: &Value) -> Result<Val
     let format = resolve_format(params, &path)?;
     let objects = string_list(params, &["objects"])?;
     let apply_modifiers = bool_param(params, "apply_modifiers", true)?;
-    let compress = bool_param(params, "compress", false)?;
     let selected_only = bool_param(params, "selected_only", false)?;
     let export_animations = match params.get("export_animations") {
         None | Some(Value::Null) => None,
@@ -587,20 +438,6 @@ pub fn handle_export(ctx: &mut CommandContext<'_>, params: &Value) -> Result<Val
             super::bake::scene_frame(ctx.engine, "scene.frame_end", 250),
         )
     })?;
-    if format == AssetFormat::Blend && !objects.is_empty() {
-        return Err(invalid(
-            "The objects filter is not supported for .blend export",
-            "asset.export writes the whole current file for .blend; export to glb/obj/usd/fbx for a selected-object asset.",
-        ));
-    }
-    if format == AssetFormat::Blend
-        && (selected_only || export_animations.is_some() || frame_range.is_some())
-    {
-        return Err(invalid(
-            "selected_only, export_animations and frame_start/frame_end do not apply to .blend export",
-            "asset.export writes the whole current file for .blend; omit them, or export to glb/fbx/usd/abc/obj.",
-        ));
-    }
     if !objects.is_empty() && selected_only {
         return Err(invalid(
             "Pass either objects or selected_only, not both",
@@ -636,22 +473,6 @@ pub fn handle_export(ctx: &mut CommandContext<'_>, params: &Value) -> Result<Val
         }
     }
 
-    if format == AssetFormat::Blend {
-        let bytes = ctx
-            .engine
-            .file_save(&path, true, compress)
-            .map_err(map_shim_err)?;
-        let names = scene_object_names(ctx.engine);
-        return Ok(json!({
-            "path": path_text,
-            "format": format.name(),
-            "bytes": bytes,
-            "objects": names,
-            "compress": compress,
-            "elapsed_ms": (started.elapsed().as_secs_f64() * 1000.0 * 1000.0).round() / 1000.0,
-        }));
-    }
-
     let gltf_format = match format {
         AssetFormat::Glb => "GLB",
         AssetFormat::Gltf => "GLTF_SEPARATE",
@@ -681,7 +502,6 @@ pub fn handle_export(ctx: &mut CommandContext<'_>, params: &Value) -> Result<Val
 }
 
 pub fn register(reg: &mut HandlerRegistry) {
-    reg.register("asset.import", handle_import);
     reg.register("asset.export", handle_export);
 }
 

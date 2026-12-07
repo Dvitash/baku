@@ -1,4 +1,4 @@
-//! RS-12: bake + asset import/export in-process integration test.
+//! RS-12: bake + asset export in-process integration test.
 //!
 //! Blender is initialized exactly once for this test binary; every sub-case
 //! resets the file instead of re-initializing. Run with --test-threads=1.
@@ -154,7 +154,6 @@ fn bake_and_assets_in_process() {
 
     assert!(names.iter().any(|n| n == "bake.physics"));
     assert!(names.iter().any(|n| n == "bake.clear"));
-    assert!(names.iter().any(|n| n == "asset.import"));
     assert!(names.iter().any(|n| n == "asset.export"));
 
     let root = std::env::temp_dir().join(format!("ba_rs12_{}", std::process::id()));
@@ -163,286 +162,47 @@ fn bake_and_assets_in_process() {
     let out = |name: &str| root.join(name);
     let out_str = |name: &str| out(name).to_string_lossy().into_owned();
 
-    // ---------------------------------------------------------------- assets
+    // ---------------------------------------------------------------- exports
     reset(&eng);
-    let cube_a = add_cube(&eng, "CubeA", -1.0);
-    let cube_b = add_cube(&eng, "CubeB", 1.0);
-    assert_eq!(cube_a, "CubeA");
-    assert_eq!(cube_b, "CubeB");
+    assert_eq!(add_cube(&eng, "CubeA", -1.0), "CubeA");
+    assert_eq!(add_cube(&eng, "CubeB", 1.0), "CubeB");
 
-    // OBJ export + import (native C exporter/importer via shim).
-    let obj = out("scene.obj");
-    let exported = call(
-        &eng,
-        &mut state,
-        &mut cfg,
-        &specs,
-        &names,
-        asset::handle_export,
-        json!({"path": obj, "format": "auto"}),
-    )
-    .expect("obj export");
-    assert_result_schema(&specs, "asset.export", &exported);
-    assert_eq!(exported["format"], "obj");
-    assert_eq!(exported["objects"].as_array().unwrap().len(), 2);
-    assert!(exported["bytes"].as_u64().unwrap() > 0);
-    assert!(obj.is_file());
+    // Every exchange format writes a file through its own exporter (C ones for OBJ, STL,
+    // USD and Alembic; the Python add-ons for glTF and FBX). Reading data back is
+    // asset.load's job for .blend data and nobody's for exchange files.
+    for (file, format) in [
+        ("scene.obj", "obj"),
+        ("scene.glb", "glb"),
+        ("scene.gltf", "gltf"),
+        ("scene.stl", "stl"),
+        ("scene.usda", "usd"),
+        ("scene.abc", "abc"),
+        ("scene.fbx", "fbx"),
+    ] {
+        let path = out(file);
+        let exported = call(
+            &eng,
+            &mut state,
+            &mut cfg,
+            &specs,
+            &names,
+            asset::handle_export,
+            json!({"path": path}),
+        )
+        .unwrap_or_else(|e| panic!("{file} export: {e:?}"));
+        assert_result_schema(&specs, "asset.export", &exported);
+        assert_eq!(exported["format"], format, "{exported}");
+        assert_eq!(
+            exported["objects"].as_array().unwrap().len(),
+            2,
+            "{exported}"
+        );
+        assert!(exported["bytes"].as_u64().unwrap() > 0, "{exported}");
+        assert!(path.is_file(), "{file} not written");
+    }
 
-    reset(&eng);
-    let imported = call(
-        &eng,
-        &mut state,
-        &mut cfg,
-        &specs,
-        &names,
-        asset::handle_import,
-        json!({"path": out_str("scene.obj")}),
-    )
-    .expect("obj import");
-    assert_result_schema(&specs, "asset.import", &imported);
-    assert_eq!(imported["format"], "obj");
-    assert_eq!(
-        imported["objects"].as_array().unwrap().len(),
-        2,
-        "obj result: {}",
-        imported
-    );
-    assert_eq!(imported["object_count"], 2);
-
-    // GLB round-trip (Python glTF addon via shim).
-    let glb = out("scene.glb");
-    let exported = call(
-        &eng,
-        &mut state,
-        &mut cfg,
-        &specs,
-        &names,
-        asset::handle_export,
-        json!({"path": glb, "objects": ["CubeA", "CubeB"]}),
-    )
-    .expect("glb export");
-    assert_result_schema(&specs, "asset.export", &exported);
-    assert!(glb.is_file());
-    reset(&eng);
-    let imported = call(
-        &eng,
-        &mut state,
-        &mut cfg,
-        &specs,
-        &names,
-        asset::handle_import,
-        json!({"path": out_str("scene.glb")}),
-    )
-    .expect("glb import");
-    assert_result_schema(&specs, "asset.import", &imported);
-    assert_eq!(imported["format"], "glb");
-    assert_eq!(
-        imported["objects"].as_array().unwrap().len(),
-        2,
-        "glb result: {}",
-        imported
-    );
-
-    // STL round-trip with an explicit object filter.
-    reset(&eng);
-    add_cube(&eng, "StlCube", 0.0);
-    let exported = call(
-        &eng,
-        &mut state,
-        &mut cfg,
-        &specs,
-        &names,
-        asset::handle_export,
-        json!({"path": out("one.stl"), "objects": ["StlCube"]}),
-    )
-    .expect("stl export");
-    assert_result_schema(&specs, "asset.export", &exported);
-    reset(&eng);
-    let imported = call(
-        &eng,
-        &mut state,
-        &mut cfg,
-        &specs,
-        &names,
-        asset::handle_import,
-        json!({"path": out_str("one.stl")}),
-    )
-    .expect("stl import");
-    assert_result_schema(&specs, "asset.import", &imported);
-    assert_eq!(
-        imported["objects"].as_array().unwrap().len(),
-        1,
-        "stl result: {}",
-        imported
-    );
-
-    // USD round-trip.
-    reset(&eng);
-    add_cube(&eng, "UsdCube", 0.0);
-    let exported = call(
-        &eng,
-        &mut state,
-        &mut cfg,
-        &specs,
-        &names,
-        asset::handle_export,
-        json!({"path": out("one.usda")}),
-    )
-    .expect("usd export");
-    assert_result_schema(&specs, "asset.export", &exported);
-    reset(&eng);
-    let imported = call(
-        &eng,
-        &mut state,
-        &mut cfg,
-        &specs,
-        &names,
-        asset::handle_import,
-        json!({"path": out_str("one.usda")}),
-    )
-    .expect("usd import");
-    assert_result_schema(&specs, "asset.import", &imported);
-    assert_eq!(
-        imported["objects"].as_array().unwrap().len(),
-        1,
-        "usd result: {}",
-        imported
-    );
-
-    // Alembic round-trip.
-    reset(&eng);
-    add_cube(&eng, "AbcCube", 0.0);
-    let exported = call(
-        &eng,
-        &mut state,
-        &mut cfg,
-        &specs,
-        &names,
-        asset::handle_export,
-        json!({"path": out("one.abc")}),
-    )
-    .expect("abc export");
-    assert_result_schema(&specs, "asset.export", &exported);
-    reset(&eng);
-    let imported = call(
-        &eng,
-        &mut state,
-        &mut cfg,
-        &specs,
-        &names,
-        asset::handle_import,
-        json!({"path": out_str("one.abc")}),
-    )
-    .expect("abc import");
-    assert_result_schema(&specs, "asset.import", &imported);
-    assert_eq!(
-        imported["objects"].as_array().unwrap().len(),
-        1,
-        "abc result: {}",
-        imported
-    );
-
-    // FBX round-trip (native wm.fbx_import / python exporter).
-    reset(&eng);
-    add_cube(&eng, "FbxCube", 0.0);
-    let exported = call(
-        &eng,
-        &mut state,
-        &mut cfg,
-        &specs,
-        &names,
-        asset::handle_export,
-        json!({"path": out("one.fbx")}),
-    )
-    .expect("fbx export");
-    assert_result_schema(&specs, "asset.export", &exported);
-    reset(&eng);
-    let imported = call(
-        &eng,
-        &mut state,
-        &mut cfg,
-        &specs,
-        &names,
-        asset::handle_import,
-        json!({"path": out_str("one.fbx")}),
-    )
-    .expect("fbx import");
-    assert_result_schema(&specs, "asset.import", &imported);
-    assert_eq!(
-        imported["objects"].as_array().unwrap().len(),
-        1,
-        "fbx result: {}",
-        imported
-    );
-
-    // Blend export + append + link.
-    reset(&eng);
-    add_cube(&eng, "BlendCube", 0.0);
-    let blend = out("asset.blend");
-    let exported = call(
-        &eng,
-        &mut state,
-        &mut cfg,
-        &specs,
-        &names,
-        asset::handle_export,
-        json!({"path": blend, "compress": true}),
-    )
-    .expect("blend export");
-    assert_result_schema(&specs, "asset.export", &exported);
-    assert_eq!(exported["format"], "blend");
-    assert!(exported["bytes"].as_u64().unwrap() > 1000);
-    assert!(blend.is_file());
-
-    reset(&eng);
-    let imported = call(
-        &eng,
-        &mut state,
-        &mut cfg,
-        &specs,
-        &names,
-        asset::handle_import,
-        json!({"path": out_str("asset.blend")}),
-    )
-    .expect("blend append");
-    assert_result_schema(&specs, "asset.import", &imported);
-    assert_eq!(
-        imported["objects"].as_array().unwrap().len(),
-        1,
-        "append result: {}",
-        imported
-    );
-    assert_eq!(imported["mode"], "append");
-
-    reset(&eng);
-    let linked = call(
-        &eng,
-        &mut state,
-        &mut cfg,
-        &specs,
-        &names,
-        asset::handle_import,
-        json!({"path": out_str("asset.blend"), "link": true, "objects": ["BlendCube"]}),
-    )
-    .expect("blend link");
-    assert_result_schema(&specs, "asset.import", &linked);
-    assert_eq!(
-        linked["objects"].as_array().unwrap().len(),
-        1,
-        "link result: {}",
-        linked
-    );
-    assert_eq!(linked["mode"], "link");
-    let is_linked = eng
-        .python_exec("import bpy\nresult = bool(bpy.data.objects['BlendCube'].library)")
-        .unwrap();
-    assert!(
-        is_linked.contains("\"result\": true"),
-        "expected library link: {}",
-        is_linked
-    );
-
-    let blend_filter = expect_err(
+    // A .blend is session.save's job, so it is not an export format any more.
+    let blend_format = expect_err(
         call(
             &eng,
             &mut state,
@@ -450,59 +210,20 @@ fn bake_and_assets_in_process() {
             &specs,
             &names,
             asset::handle_export,
-            json!({"path": out("filtered.blend"), "objects": ["BlendCube"]}),
+            json!({"path": out("asset.blend")}),
         ),
         ba_protocol::ErrorCode::ValidationError,
     );
     assert!(
-        blend_filter
+        blend_format
             .fix_hint
             .as_deref()
             .unwrap_or("")
-            .contains(".blend")
+            .contains("Supported formats"),
+        "{blend_format:?}"
     );
 
-    let bad_scale = expect_err(
-        call(
-            &eng,
-            &mut state,
-            &mut cfg,
-            &specs,
-            &names,
-            asset::handle_import,
-            json!({"path": out_str("scene.glb"), "scale": 2.0}),
-        ),
-        ba_protocol::ErrorCode::ValidationError,
-    );
-    assert!(
-        bad_scale
-            .fix_hint
-            .as_deref()
-            .unwrap_or("")
-            .contains("object.transform")
-    );
-
-    // Errors: missing file, unsupported extension, bad filter, bad format.
-    let missing = expect_err(
-        call(
-            &eng,
-            &mut state,
-            &mut cfg,
-            &specs,
-            &names,
-            asset::handle_import,
-            json!({"path": out_str("nope.obj")}),
-        ),
-        ba_protocol::ErrorCode::NotFound,
-    );
-    assert!(
-        missing
-            .fix_hint
-            .as_deref()
-            .unwrap_or("")
-            .contains("supports existing")
-    );
-
+    // Errors: unsupported extension, no extension, a filter naming nothing.
     let junk = out("junk.xyz");
     std::fs::write(&junk, b"not a model").unwrap();
     let unsupported = expect_err(
@@ -512,7 +233,7 @@ fn bake_and_assets_in_process() {
             &mut cfg,
             &specs,
             &names,
-            asset::handle_import,
+            asset::handle_export,
             json!({"path": out_str("junk.xyz")}),
         ),
         ba_protocol::ErrorCode::ValidationError,
@@ -626,10 +347,6 @@ fn bake_and_assets_in_process() {
         (
             json!({"path": out("x.usd"), "apply_modifiers": false}),
             "always writes modifier results",
-        ),
-        (
-            json!({"path": out("x.blend"), "selected_only": true}),
-            "do not apply to .blend",
         ),
         (
             json!({"path": out("x.glb"), "objects": ["CubeA"], "selected_only": true}),

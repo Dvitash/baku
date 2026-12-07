@@ -183,7 +183,7 @@ pub fn specs() -> Vec<CommandSpec> {
         CommandSpec {
             name: "session.open".into(),
             category: "session".into(),
-            summary: "Opens a .blend file in-process, replacing all current scene data. Use asset.import to add a file's contents to the current scene.".into(),
+            summary: "Opens a .blend file in-process, replacing all current scene data. Use asset.load to add another .blend's data-blocks to the current scene.".into(),
             description: "In-memory changes that were not saved or snapshotted are lost.\nUpdates the active filepath and dirty flag.\nUse snapshot.restore for RAM-backed undo within this session; session.reset for an empty scene.".into(),
             side_effects: "Replaces all scene data and the active filepath.".into(),
             cost_hint: "Grows with file size and datablock count.".into(),

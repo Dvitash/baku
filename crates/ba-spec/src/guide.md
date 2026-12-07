@@ -63,6 +63,35 @@ The loop (stills, product shots, turntables, animation alike)
   undo    snapshot.save before a risky edit outside scripts; snapshot.diff shows what
           changed, snapshot.restore goes back
 
+Assets and libraries (data from another .blend)
+  D.libraries.load(path) lists what a library offers: data-block names per bpy.data
+  collection, plus its assets with description, author, catalog and tags. It reads the file's
+  index, never opens it as a scene (asset.library outside a script).
+  D.libraries.load(path, {<collection>: [names], link, override, relative, assets_only,
+  reuse_local}) appends, or with link links, those data-blocks with their dependencies: a
+  rigged character keeps its action, drivers, constraints, modifiers, vertex groups, materials
+  and custom properties. It returns them keyed the same way, under their final names (Blender
+  suffixes a name that is taken), and a name the library has not got is an error. As in bpy
+  nothing is instantiated, so link what you got or it is in the file but not in the scene:
+    const got = D.libraries.load(LIB, {collections: ['Hero']});
+    C.scene.collection.children.link(got.collections[0]);
+  Linked data is read-only. {link: true, override: true} also creates a fully editable library
+  override of each data-block's hierarchy, puts it in the scene collection and returns the
+  overrides, so the rig poses while the library stays the reference. For data linked earlier:
+  id.override_hierarchy_create(C.scene, C.view_layer, null, true) — without that last argument
+  every property of the override stays read-only, and an uninstantiated linked ID gives null.
+  Marking is RNA: id.asset_mark(); id.asset_data.description = '...', .author, .tags.new('x').
+  A catalog goes on one asset at a time, by path, in the file being authored (save it first,
+  since catalogs live in blender_assets.cats.txt beside it):
+    D.libraries.catalog(D.collections.get('ada'), 'cast/ada');
+  which creates that catalog if the file has not got it, marks the data-block as an asset if it
+  is not one, sets its catalog_id, and returns {id, path, simple_name, created}. The same path
+  twice is one catalog; lines already in the file are kept as they are.
+  D.libraries.catalog(id) with no path reads that asset's catalog back (null when it has none),
+  and D.libraries.load(path).catalogs lists a library's catalogs. ba owns that file
+  (asset.catalog): Blender's own catalog operator needs an asset browser.
+  asset.export writes glTF/USD/FBX/OBJ/STL/Alembic for other tools; it is the only way out of ba.
+
 Physics
   bake.physics {kind: AUTO|RIGIDBODY|CLOTH|PARTICLE|FLUID|GEONODES, objects?, frame_start,
   frame_end, frame_step=1, overwrite=true} bakes the simulation over the range and leaves the
@@ -108,8 +137,11 @@ Scripts versus bpy (same spelling otherwise: coll['name'], coll[0], ob['prop'], 
   ob.location (Vector)         ob.location writes through; .toArray() copies
   bpy.ops.x.y(k=v) {'FINISHED'} bpy.ops.x.y({k: v}, override) gives ['FINISHED']; Python ones refused
   temp_override(...)           the override object of the operator call: {active_object: ob, ...}
-  Image.save, library load     refused: save and render with ba commands
+  Image.save                   refused: save and render with ba commands
   A text that looks like JSON stays a string.
+  Python syntax with no JS spelling:
+  with libraries.load(...)     JS has no with: D.libraries.load(path, {collections: [...], link,
+                               override}) does it in one call and returns what it loaded
 
 Find more
   ba search <words>: exact name first, then ranked; nearest names when nothing matches.
