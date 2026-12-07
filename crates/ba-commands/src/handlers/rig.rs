@@ -319,50 +319,12 @@ fn variables_read_evaluated(
             .flatten()
             .filter(|p| p.starts_with("[\"") && p.ends_with("\"]") && !p.contains("]["));
         match (custom_prop, v.get("target").and_then(Value::as_str)) {
-            (Some(path), Some(target)) => custom_prop_stale(engine, pending, target, path),
+            (Some(path), Some(target)) => {
+                crate::eval::custom_prop_stale(engine, pending, target, path)
+            }
             _ => true,
         }
     })
-}
-
-/// Whether the pending evaluation can change `object`'s custom property at `path`
-/// (`["name"]`): a driver of the object on that path or an NLA track can; an F-curve of its
-/// action only when keys were inserted since the last evaluation (Pending::NewFrame), since
-/// the last evaluation already wrote its value at the current frame.
-fn custom_prop_stale(
-    engine: &BlenderEngine,
-    pending: Option<crate::eval::Pending>,
-    object: &str,
-    path: &str,
-) -> bool {
-    let key = super::scene::rna_key(object);
-    if super::scene::rna_opt(engine, &format!("{key}.animation_data")).is_none_or(|a| a.is_null()) {
-        return false;
-    }
-    if super::scene::rna_opt(engine, &format!("{key}.animation_data.nla_tracks[0].name")).is_some()
-    {
-        return true;
-    }
-    let detail = engine
-        .inspect_op_json(
-            "object_detail",
-            &json!({"name": object, "evaluate": false}).to_string(),
-        )
-        .ok()
-        .and_then(|raw| serde_json::from_str::<Value>(&raw).ok());
-    let Some(detail) = detail else {
-        return true;
-    };
-    let on_path = |list: &str, source: Option<&str>| {
-        detail[list].as_array().is_none_or(|items| {
-            items.iter().any(|item| {
-                item["data_path"].as_str() == Some(path)
-                    && source.is_none_or(|s| item["source"].as_str() == Some(s))
-            })
-        })
-    };
-    on_path("drivers", Some("object"))
-        || (pending == Some(crate::eval::Pending::NewFrame) && on_path("fcurves", None))
 }
 
 fn exec_driver_set(engine: &BlenderEngine, payload: &Value) -> Result<Value, CommandError> {

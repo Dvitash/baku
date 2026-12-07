@@ -3971,10 +3971,10 @@ index 00000000..528949f3
 +#endif /* BA_SHIM_H */
 diff --git a/source/creator/ba_shim_anim.cc b/source/creator/ba_shim_anim.cc
 new file mode 100644
-index 00000000..0d7caa7a
+index 00000000..674deb6f
 --- /dev/null
 +++ b/source/creator/ba_shim_anim.cc
-@@ -0,0 +1,963 @@
+@@ -0,0 +1,989 @@
 +/* SPDX-FileCopyrightText: 2026 blender-agent contributors
 + * SPDX-License-Identifier: GPL-3.0-or-later
 + *
@@ -4415,6 +4415,32 @@ index 00000000..0d7caa7a
 +  if (!op || !d) {
 +    set_error("Invalid args to ba_anim_op_json");
 +    return BA_ERR_INVALID_ARG;
++  }
++
++  if (std::strcmp(op, "evaluate_object") == 0) {
++    /* One object's own animation onto its original data at the current frame, as the
++     * depsgraph evaluates it (action F-curves, then drivers), without evaluating the scene.
++     * The caller knows nothing else it reads is pending. */
++    std::string obj_name = std::string(d->lookup_str("object").value_or(""));
++    Object *ob = find_object(bmain, obj_name.c_str());
++    if (!ob) {
++      set_error("Object not found: " + obj_name);
++      return BA_ERR_NOT_FOUND;
++    }
++    if (AnimData *adt = ob->adt) {
++      const AnimationEvalContext anim_eval_context = BKE_animsys_eval_context_construct(
++          CTX_data_depsgraph_pointer(C), BKE_scene_ctime_get(scene));
++      BKE_animsys_evaluate_animdata(&ob->id, adt, &anim_eval_context, ADT_RECALC_ANIM, false);
++      for (FCurve &fcu : adt->drivers) {
++        if (fcu.driver) eval_driver_on_original(C, &ob->id, &fcu);
++      }
++      DEG_id_tag_update(&ob->id, ID_RECALC_TRANSFORM | ID_RECALC_PARAMETERS | ID_RECALC_SYNC_TO_EVAL);
++    }
++    auto out = std::make_shared<DictionaryValue>();
++    out->append_str("object", ob->id.name + 2);
++    out->append_bool("evaluated", false);
++    *out_json = dup_cstr(serialize_json_val(*out));
++    return BA_OK;
 +  }
 +
 +  if (std::strcmp(op, "path_inspect") == 0) {

@@ -145,6 +145,124 @@ pub(crate) fn flush_if_path_animated(
     Ok(())
 }
 
+/// Whether the pending evaluation can change `object`'s custom property at `path`
+/// (`["name"]`): a driver of the object on that path or an NLA track can; an F-curve of its
+/// action only when keys were inserted since the last evaluation (Pending::NewFrame), since
+/// the last evaluation already wrote its value at the current frame.
+pub(crate) fn custom_prop_stale(
+    engine: &BlenderEngine,
+    pending: Option<Pending>,
+    object: &str,
+    path: &str,
+) -> bool {
+    let key = rna_key(object);
+    if rna_opt(engine, &format!("{key}.animation_data")).is_none_or(|a| a.is_null()) {
+        return false;
+    }
+    if rna_opt(engine, &format!("{key}.animation_data.nla_tracks[0].name")).is_some() {
+        return true;
+    }
+    let detail = engine
+        .inspect_op_json(
+            "object_detail",
+            &serde_json::json!({"name": object, "evaluate": false}).to_string(),
+        )
+        .ok()
+        .and_then(|raw| serde_json::from_str::<serde_json::Value>(&raw).ok());
+    let Some(detail) = detail else {
+        return true;
+    };
+    let on_path = |list: &str, source: Option<&str>| {
+        detail[list].as_array().is_none_or(|items| {
+            items.iter().any(|item| {
+                item["data_path"].as_str() == Some(path)
+                    && source.is_none_or(|s| item["source"].as_str() == Some(s))
+            })
+        })
+    };
+    on_path("drivers", Some("object"))
+        || (pending == Some(Pending::NewFrame) && on_path("fcurves", None))
+}
+
+/// An object's own animation data read without evaluating (F-curves, drivers with their
+/// variables, as scene.object_inspect reports them); None when it cannot be read.
+fn own_animation(engine: &BlenderEngine, object: &str) -> Option<serde_json::Value> {
+    let raw = engine
+        .inspect_op_json(
+            "object_detail",
+            &serde_json::json!({"name": object, "evaluate": false}).to_string(),
+        )
+        .ok()?;
+    serde_json::from_str(&raw).ok()
+}
+
+/// Whether the object's own animation can be evaluated alone, exactly as the pending scene
+/// evaluation would set it (shim op evaluate_object): no NLA tracks, and every driver of the
+/// object reads only custom properties that are not stale (`custom_prop_stale`). Its action's
+/// F-curves depend on the frame alone.
+pub(crate) fn evaluable_alone(
+    engine: &BlenderEngine,
+    pending: Option<Pending>,
+    object: &str,
+) -> bool {
+    let key = rna_key(object);
+    if rna_opt(engine, &format!("{key}.animation_data.nla_tracks[0].name")).is_some() {
+        return false;
+    }
+    let Some(detail) = own_animation(engine, object) else {
+        return false;
+    };
+    let Some(drivers) = detail["drivers"].as_array() else {
+        return false;
+    };
+    drivers
+        .iter()
+        .filter(|driver| driver["source"].as_str() == Some("object"))
+        .all(|driver| {
+            driver["variables"].as_array().is_some_and(|variables| {
+                variables.iter().all(|variable| {
+                    variable["type"].as_str() == Some("SINGLE_PROP")
+                        && variable["targets"].as_array().is_some_and(|targets| {
+                            targets.iter().take(1).all(|target| {
+                                let path = target["data_path"].as_str().unwrap_or("");
+                                target["id_type"].as_str() == Some("OBJECT")
+                                    && path.starts_with("[\"")
+                                    && path.ends_with("\"]")
+                                    && !path.contains("][")
+                                    && target["id"].as_str().is_some_and(|id| {
+                                        !custom_prop_stale(engine, pending, id, path)
+                                    })
+                            })
+                        })
+                })
+            })
+        })
+}
+
+/// Evaluate the object's own animation onto its data (`evaluable_alone` said it is exact)
+/// and leave the scene evaluation pending. False when the library has no such op.
+pub(crate) fn evaluate_alone(
+    engine: &BlenderEngine,
+    state: &mut SessionState,
+    object: &str,
+) -> bool {
+    let done = engine
+        .anim_op_json(
+            "evaluate_object",
+            &serde_json::json!({"object": object}).to_string(),
+        )
+        .is_ok();
+    if done {
+        mark(state, Pending::Tagged);
+    }
+    done
+}
+
+/// Whether the object has animation data (an action, drivers or NLA tracks).
+pub(crate) fn has_animation(engine: &BlenderEngine, object: &str) -> bool {
+    animated(engine, &format!("{}.animation_data", rna_key(object)))
+}
+
 fn animated(engine: &BlenderEngine, animation_data_path: &str) -> bool {
     rna_opt(engine, animation_data_path).is_some_and(|v| !v.is_null())
 }

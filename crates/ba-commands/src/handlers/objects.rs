@@ -1808,8 +1808,13 @@ pub fn handle_set(ctx: &mut CommandContext<'_>, params: &Value) -> Result<Value,
         }
     }
     // Evaluation writes an animated object's own properties, so its summary is read after
-    // evaluating at once, as before; otherwise the evaluation is left pending.
-    let animated = crate::eval::flush_if_animated(engine, ctx.state, &chain)?;
+    // evaluating them: the object's animation alone when that is exact (see
+    // eval::evaluable_alone), else the whole scene at once, as before. Otherwise the
+    // evaluation is left pending.
+    let alone = !keep
+        && crate::eval::has_animation(engine, name)
+        && crate::eval::evaluable_alone(engine, ctx.state.eval_pending, name);
+    let animated = alone || crate::eval::flush_if_animated(engine, ctx.state, &chain)?;
     let mut current = name.to_string();
 
     if let Some(new_name) = params.get("new_name").and_then(Value::as_str)
@@ -1941,7 +1946,10 @@ pub fn handle_set(ctx: &mut CommandContext<'_>, params: &Value) -> Result<Value,
             .with_hint("Pass parent with the armature's name and parent_bone with the bone."));
     }
 
-    let row = if animated {
+    let row = if alone && crate::eval::evaluate_alone(engine, ctx.state, &current) {
+        super::scene::object_summary_unevaluated(engine, ctx.state, &current)?
+    } else if animated {
+        crate::eval::flush(engine, ctx.state)?;
         engine.depsgraph_update().map_err(shim_err)?;
         object_summary(engine, &current)?
     } else {

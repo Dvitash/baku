@@ -270,6 +270,59 @@ fn sequences() -> Vec<Sequence> {
             vec!["Ctl", "P", "C", "Dup", "CDup", "E", "M"],
         ),
         (
+            "object.set on keyed and driven objects",
+            vec![
+                ("object.create", json!({"type": "empty", "name": "Ctl"})),
+                (
+                    "object.set",
+                    json!({"name": "Ctl", "custom_props": {"lift": 0.5}}),
+                ),
+                ("object.create", json!({"type": "cube", "name": "K"})),
+                keys("K", 0, [2.0, 6.0]),
+                ("object.create", json!({"type": "cube", "name": "N1"})),
+                (
+                    "object.set",
+                    json!({"name": "K", "collection": "Group", "custom_props": {"w": 1.5}}),
+                ),
+                // Location written by hand is overwritten by the keys when evaluated.
+                (
+                    "rna.set",
+                    json!({"path": "objects[\"K\"].location", "value": [9.0, 9.0, 9.0]}),
+                ),
+                ("object.set", json!({"name": "K", "hide_render": true})),
+                ("object.create", json!({"type": "cube", "name": "D"})),
+                drive("D", 2, "lift * 2"),
+                keys("D", 0, [1.0, 3.0]),
+                (
+                    "rna.set",
+                    json!({"path": "objects[\"Ctl\"][\"lift\"]", "value": 1.5}),
+                ),
+                ("object.set", json!({"name": "D", "collection": "Group"})),
+                // A keyed control re-keyed since the last evaluation: D's driver input is stale.
+                prop_keys("Ctl", [0.5, 2.5]),
+                (
+                    "object.set",
+                    json!({"name": "D", "custom_props": {"q": 2.5}}),
+                ),
+                prop_keys("Ctl", [3.5, 4.5]),
+                ("object.set", json!({"name": "D", "hide_viewport": false})),
+                // A TRANSFORMS variable: evaluated with the whole scene.
+                ("object.create", json!({"type": "cube", "name": "T"})),
+                (
+                    "rig.drive",
+                    json!({"object": "T", "data_path": "location", "index": 1, "expression": "z + 1",
+                    "variables": [{"name": "z", "type": "TRANSFORMS", "target": "K", "transform_type": "LOC_Z"}]}),
+                ),
+                // Moves K's unkeyed Z, which T's variable reads.
+                (
+                    "object.transform",
+                    json!({"name": "K", "location": [2.0, 0.0, 3.0]}),
+                ),
+                ("object.set", json!({"name": "T", "new_name": "T2"})),
+            ],
+            vec!["Ctl", "K", "D", "T2"],
+        ),
+        (
             "writes to animated and driven objects",
             vec![
                 ("object.create", json!({"type": "empty", "name": "Ctl"})),
