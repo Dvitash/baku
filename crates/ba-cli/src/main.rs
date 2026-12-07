@@ -413,21 +413,5 @@ fn run_mcp(globals: &Globals, args: McpArgs) -> i32 {
             std::env::set_var("BLENDER_AGENT_RUNTIME_DIR", runtime_dir);
         }
     }
-    match args.listen {
-        Some(listen) => ba_mcp::run_mcp_http(
-            &session,
-            ba_mcp::HttpOptions {
-                listen,
-                allow_remote: args.allow_remote,
-                token_file: args.token_file,
-                // With --session-per-client an explicit --session is the name prefix.
-                per_client_prefix: args
-                    .session_per_client
-                    .then(|| globals.session.clone().unwrap_or_else(|| "mcp".to_string())),
-                max_sessions: args.max_sessions.unwrap_or(ba_mcp::DEFAULT_MAX_SESSIONS),
-                output_schema: !args.no_output_schema,
-            },
-        ),
-        None => ba_mcp::run_mcp_stdio(&session, !args.no_output_schema),
-    }
+    ba_mcp::run_mcp_stdio(&session, !args.no_output_schema)
 }

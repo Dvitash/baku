@@ -40,8 +40,7 @@ called from the script inside `execute`.
   for one command (params as one JSON object on stdin, nothing shell-quoted), `ba batch` for
   many (one JSON line in and one result line out per command, then a summary). Results and
   errors are JSON; errors carry `code`, `message`, `fix_hint`, `retryable`.
-- **MCP.** `ba mcp --session NAME` over stdio, or `ba mcp --listen 127.0.0.1:8765
-  --session-per-client --token-file PATH` over HTTP for agents elsewhere (`ba mcp --help`).
+- **MCP.** `ba mcp --session NAME` over stdio (`ba mcp --help`).
   Tools are `tools.ba.<command with _>`; `ba_describe` serves the short form,
   `ba_describe {command, full: true}` the full spec.
 

@@ -138,52 +138,20 @@ pub enum Invocation {
     },
 }
 
-/// "ba mcp" flags; without --listen it serves stdio.
+/// "ba mcp" flags (it serves stdio).
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct McpArgs {
-    pub listen: Option<String>,
-    pub token_file: Option<PathBuf>,
-    pub allow_remote: bool,
-    pub session_per_client: bool,
-    pub max_sessions: Option<usize>,
     /// Leave each tool's outputSchema out of tools/list.
     pub no_output_schema: bool,
 }
 
-const MCP_USAGE: &str = "Usage: ba mcp [--session NAME] [--runtime-dir PATH] [--no-output-schema] [--listen ADDR [--token-file PATH] [--session-per-client] [--max-sessions N] [--allow-remote]]";
+const MCP_USAGE: &str = "Usage: ba mcp [--session NAME] [--runtime-dir PATH] [--no-output-schema]";
 
 fn parse_mcp_args(rest: &[String]) -> Result<McpArgs, CliError> {
     let mut args = McpArgs::default();
-    let mut iter = rest.iter();
-    while let Some(arg) = iter.next() {
-        let (flag, inline) = match arg.split_once('=') {
-            Some((flag, value)) if flag.starts_with("--") => (flag, Some(value.to_string())),
-            _ => (arg.as_str(), None),
-        };
-        let mut value = || {
-            inline
-                .clone()
-                .or_else(|| iter.next().cloned())
-                .ok_or_else(|| {
-                    CliError::parse(format!("{flag} needs a value")).with_hint(MCP_USAGE)
-                })
-        };
-        match flag {
-            "--listen" => args.listen = Some(value()?),
-            "--token-file" => args.token_file = Some(PathBuf::from(value()?)),
-            "--allow-remote" if inline.is_none() => args.allow_remote = true,
-            "--session-per-client" if inline.is_none() => args.session_per_client = true,
-            "--max-sessions" => {
-                let raw = value()?;
-                let max = raw.parse::<usize>().ok().filter(|max| *max > 0);
-                args.max_sessions = Some(max.ok_or_else(|| {
-                    CliError::parse(format!(
-                        "--max-sessions needs a positive integer, got '{raw}'"
-                    ))
-                    .with_hint(MCP_USAGE)
-                })?);
-            }
-            "--no-output-schema" if inline.is_none() => args.no_output_schema = true,
+    for arg in rest {
+        match arg.as_str() {
+            "--no-output-schema" => args.no_output_schema = true,
             _ => {
                 return Err(
                     CliError::parse(format!("unexpected argument '{arg}' for mcp"))
@@ -191,17 +159,6 @@ fn parse_mcp_args(rest: &[String]) -> Result<McpArgs, CliError> {
                 );
             }
         }
-    }
-    if args.listen.is_none()
-        && (args.token_file.is_some()
-            || args.allow_remote
-            || args.session_per_client
-            || args.max_sessions.is_some())
-    {
-        return Err(CliError::parse(
-            "--token-file, --session-per-client, --max-sessions and --allow-remote need --listen",
-        )
-        .with_hint(MCP_USAGE));
     }
     Ok(args)
 }
@@ -377,21 +334,12 @@ fn subcommand_help(command: &str, first: Option<&String>) -> Option<&'static str
     let bare = first.is_none_or(|arg| arg.starts_with('-'));
     Some(match command {
         "mcp" => concat!(
-            "Usage: ba mcp [--session NAME] [--no-output-schema]\n",
-            "              [--listen ADDR [--token-file PATH] [--session-per-client] [--max-sessions N] [--allow-remote]]\n\n",
-            "Serve the command registry as MCP tools (scene.inspect -> scene_inspect, plus\n",
-            "ba_describe and ba_session_use): over stdio by default, or over Streamable HTTP at\n",
-            "http://ADDR/mcp with --listen. The session's daemon starts on first use, with the GPU\n",
-            "when BLENDER_AGENT_GPU=1 is set. Keep the outputSchemas for code mode;\n",
-            "--no-output-schema halves tools/list for direct-MCP clients.\n\n",
-            "HTTP: every request needs Authorization: Bearer <token>, read from --token-file\n",
-            "(created 0600 when missing), else $BLENDER_AGENT_MCP_HTTP_TOKEN, else a fresh file in\n",
-            "the runtime dir. --session-per-client gives each MCP session its own scene\n",
-            "(<prefix>-<client>-<hex>); the X-Blender-Agent-Session header on initialize, or\n",
-            "ba_session_use {\"name\": ...}, binds one by name. At most --max-sessions (default 4)\n",
-            "daemons run at once (SESSION_LIMIT); unused sessions stop after idle_shutdown_secs.\n",
-            "It binds loopback; a non-loopback ADDR needs --allow-remote (plain HTTP: forward the\n",
-            "port instead, e.g. ssh -L).\n"
+            "Usage: ba mcp [--session NAME] [--no-output-schema]\n\n",
+            "Serve the command registry as MCP tools over stdio (scene.inspect -> scene_inspect,\n",
+            "plus ba_describe and ba_session_use, which switches the session this server drives).\n",
+            "The session's daemon starts on first use, with the GPU when BLENDER_AGENT_GPU=1 is\n",
+            "set. Keep the outputSchemas for code mode; --no-output-schema halves tools/list for\n",
+            "direct-MCP clients.\n"
         ),
         "daemon" => concat!(
             "Usage: ba daemon <start|stop|status|restart|list> [NAME] [--session NAME] [--all]\n\n",
@@ -745,45 +693,9 @@ mod tests {
         assert_eq!(pm.globals.session.as_deref(), Some("m1"));
         assert!(matches!(pm.invocation, Invocation::Mcp(ref a) if a == &McpArgs::default()));
 
-        let ph = parsed_for(&[
-            "mcp",
-            "--listen",
-            "127.0.0.1:0",
-            "--session",
-            "m1",
-            "--token-file=/tmp/t",
-        ]);
-        assert_eq!(ph.globals.session.as_deref(), Some("m1"));
-        match ph.invocation {
-            Invocation::Mcp(args) => {
-                assert_eq!(args.listen.as_deref(), Some("127.0.0.1:0"));
-                assert_eq!(args.token_file, Some(PathBuf::from("/tmp/t")));
-                assert!(!args.allow_remote);
-            }
-            other => panic!("unexpected: {other:?}"),
-        }
         let flag = parse_mcp_args(&["--no-output-schema".to_string()]).unwrap();
-        assert!(flag.no_output_schema && flag.listen.is_none());
+        assert!(flag.no_output_schema);
         assert!(parse_mcp_args(&["--no-output-schema=1".to_string()]).is_err());
-        assert!(parse_mcp_args(&["--allow-remote".to_string()]).is_err());
-        let per_client: Vec<String> = [
-            "--listen",
-            "127.0.0.1:0",
-            "--session-per-client",
-            "--max-sessions=3",
-        ]
-        .iter()
-        .map(|s| s.to_string())
-        .collect();
-        let per_client = parse_mcp_args(&per_client).unwrap();
-        assert!(per_client.session_per_client);
-        assert_eq!(per_client.max_sessions, Some(3));
-        let zero: Vec<String> = ["--listen", "x:1", "--max-sessions", "0"]
-            .iter()
-            .map(|s| s.to_string())
-            .collect();
-        assert!(parse_mcp_args(&zero).is_err());
-        assert!(parse_mcp_args(&["--session-per-client".to_string()]).is_err());
         assert!(parse_mcp_args(&["--listen".to_string()]).is_err());
         assert!(parse_mcp_args(&["--bogus".to_string()]).is_err());
     }

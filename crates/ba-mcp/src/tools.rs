@@ -479,7 +479,7 @@ pub fn session_tool_definition() -> Value {
     json!({
         "name": SESSION_TOOL,
         "title": "ba session use",
-        "description": "Show or switch the blender-agent session (the Blender scene and daemon) this MCP connection drives. Without name it returns the current session; with name every later tool call of this connection goes to that session, started on first use. Use it to keep working while a background job holds the current session (job_wait for that job needs its session). Connections that use the same name share its scene. Over HTTP a session no connection uses any more is stopped; over stdio it keeps running and idles out like any daemon.",
+        "description": "Show or switch the blender-agent session (the Blender scene and daemon) this MCP connection drives. Without name it returns the current session; with name every later tool call of this connection goes to that session, started on first use. Use it to keep working while a background job holds the current session (job_wait for that job needs its session). Connections that use the same name share its scene. A session switched away from keeps running and idles out like any daemon.",
         "inputSchema": {
             "type": "object",
             "properties": {"name": {"type": "string", "description": "Session name: 1-64 of [A-Za-z0-9._-], starting alphanumeric"}}

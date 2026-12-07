@@ -71,7 +71,7 @@ pub(crate) fn session_name(session_id: &str) -> String {
 }
 
 /// Daemon client options from the BLENDER_AGENT_* environment, shared by the
-/// stdio and HTTP transports.
+/// stdio transport.
 pub(crate) fn session_client_options(session: &str) -> SessionClientOptions {
     let runtime_dir = std::env::var_os("BLENDER_AGENT_RUNTIME_DIR").map(PathBuf::from);
     let socket_path = std::env::var_os("BLENDER_AGENT_SOCKET").map(PathBuf::from);

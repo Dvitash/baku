@@ -46,7 +46,7 @@ pub fn help(globals: &Globals) -> i32 {
     );
     text.push_str("  ba daemon <start|stop|status|restart|list> [NAME | --all]\n");
     text.push_str("  ba job <list|status|wait|cancel> | pool <status|scale|prewarm> | config <get|set|reset>\n");
-    text.push_str("  ba mcp [--no-output-schema] [--listen ADDR [--token-file PATH] [--session-per-client] [--max-sessions N] [--allow-remote]]\n\n");
+    text.push_str("  ba mcp [--no-output-schema]\n\n");
     text.push_str("Parameters:\n");
     text.push_str("  --NAME VALUE, --NAME=VALUE  one typed flag per parameter, read as its schema type: a bare\n");
     text.push_str("                              boolean flag is true, --a.b nests, null where allowed, a union\n");

@@ -67,9 +67,8 @@ impl fmt::Display for ClientError {
 impl std::error::Error for ClientError {}
 
 /// Anything that can execute a blender-agent command. Tests inject fakes; the
-/// process uses SessionClient. Send so the HTTP transport can pool clients
-/// across connection threads.
-pub trait RpcClient: Send {
+/// process uses SessionClient.
+pub trait RpcClient {
     fn call(&mut self, cmd: &str, params: Value) -> Result<Value, ClientError>;
 
     /// Like [`RpcClient::call`], handing each ProgressEvent the daemon streams
