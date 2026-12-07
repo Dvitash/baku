@@ -278,3 +278,103 @@ fn direct_ba_import_cannot_escape_module_paths() {
         let _ = fs::remove_dir_all(&root);
     });
 }
+
+#[test]
+fn dotted_module_names_symlink_retargeting_shadowing_and_spaced_paths() {
+    shared_engine(false, |eng| {
+        let mut s = Session::new(eng);
+        let root = temp_dir("mod-edge");
+        let m1 = root.join("m1");
+        let m2 = root.join("m2");
+        let spaced = m1.join("my dir");
+        fs::create_dir_all(&spaced).unwrap();
+        fs::create_dir_all(&m2).unwrap();
+
+        // Dotted module name: './foo.v2' must resolve foo.v2.js, never foo.js.
+        fs::write(m1.join("foo.js"), "export const which = 'WRONG_FOO';\n").unwrap();
+        fs::write(m1.join("foo.v2.js"), "export const which = 'RIGHT_V2';\n").unwrap();
+        let out = s
+            .run(&m1, "import { which } from './foo.v2';\nreturn which;")
+            .unwrap();
+        assert_eq!(out["result"], json!("RIGHT_V2"), "{out}");
+
+        // Symlink retargeting invalidates cached importer bytecode.
+        #[cfg(unix)]
+        {
+            fs::write(m1.join("v1.js"), "export const v = 1;\n").unwrap();
+            fs::write(m1.join("v2.js"), "export const v = 2;\n").unwrap();
+            let link = m1.join("cur.js");
+            std::os::unix::fs::symlink(m1.join("v1.js"), &link).unwrap();
+            fs::write(
+                m1.join("entry.js"),
+                "import { v } from './cur.js';\nexport const out = v;\n",
+            )
+            .unwrap();
+            let r1 = s
+                .run(&m1, "import { out } from 'entry.js';\nreturn out;")
+                .unwrap();
+            assert_eq!(r1["result"], json!(1), "{r1}");
+            fs::remove_file(&link).unwrap();
+            std::os::unix::fs::symlink(m1.join("v2.js"), &link).unwrap();
+            let r2 = s
+                .run(&m1, "import { out } from 'entry.js';\nreturn out;")
+                .unwrap();
+            assert_eq!(r2["result"], json!(2), "{r2}");
+        }
+
+        // Bare-import shadowing when an earlier module_path gains a matching file.
+        fs::write(m2.join("shared.js"), "export const where = 'm2';\n").unwrap();
+        fs::write(
+            m2.join("user.js"),
+            "import { where } from 'shared';\nexport const w = where;\n",
+        )
+        .unwrap();
+        let s1 = s
+            .call(
+                "script.run",
+                json!({
+                    "code": "import { w } from 'user.js'; return w;",
+                    "module_paths": [&m1, &m2],
+                }),
+            )
+            .unwrap();
+        assert_eq!(s1["result"], json!("m2"), "{s1}");
+        fs::write(m1.join("shared.js"), "export const where = 'm1';\n").unwrap();
+        let s2 = s
+            .call(
+                "script.run",
+                json!({
+                    "code": "import { w } from 'user.js'; return w;",
+                    "module_paths": [&m1, &m2],
+                }),
+            )
+            .unwrap();
+        assert_eq!(s2["result"], json!("m1"), "{s2}");
+
+        // Module path containing spaces keeps full path in error details.
+        fs::write(
+            spaced.join("lib.js"),
+            "export function fail() { throw new Error('in_spaced'); }\n",
+        )
+        .unwrap();
+        let err = s
+            .run(&m1, "import { fail } from './my dir/lib.js';\nfail();")
+            .unwrap_err();
+        assert_eq!(
+            err.details.as_ref().unwrap()["file"],
+            json!("my dir/lib.js"),
+            "{err:?}"
+        );
+
+        // Escape traversal to non-existent file gives same refusal as existing outside file.
+        let esc = s
+            .run(
+                &m1,
+                "import x from '../../../../../etc/definitely_missing_999';",
+            )
+            .unwrap_err();
+        assert!(esc.message.contains("outside the module paths"), "{esc:?}");
+
+        let _ = fs::remove_dir_all(&root);
+    });
+}

@@ -74,6 +74,27 @@ impl Roots {
     }
 }
 
+fn append_ext(path: &Path, ext: &str) -> PathBuf {
+    let mut s = path.as_os_str().to_os_string();
+    s.push(ext);
+    PathBuf::from(s)
+}
+
+fn lexical_normalize(path: &Path) -> PathBuf {
+    use std::path::Component;
+    let mut out = PathBuf::new();
+    for comp in path.components() {
+        match comp {
+            Component::CurDir => {}
+            Component::ParentDir => {
+                out.pop();
+            }
+            other => out.push(other.as_os_str()),
+        }
+    }
+    out
+}
+
 /// Resolve `spec` imported from `from` (None: the program). `Ok(None)`: not a module file (a
 /// global such as `url`, left to psychoscript).
 fn resolve(spec: &str, from: Option<&Path>, roots: &Roots) -> Result<Option<PathBuf>, String> {
@@ -98,10 +119,16 @@ fn resolve(spec: &str, from: Option<&Path>, roots: &Roots) -> Result<Option<Path
     };
     for base in bases {
         let path = base.join(spec);
+        let lex = lexical_normalize(&path);
+        if !roots.0.iter().any(|root| lex.starts_with(root)) {
+            return Err(format!(
+                "import '{spec}' resolves outside the module paths and is refused"
+            ));
+        }
         let candidates = [
             path.clone(),
-            path.with_extension("js"),
-            path.with_extension("mjs"),
+            append_ext(&path, ".js"),
+            append_ext(&path, ".mjs"),
             path.join("index.js"),
         ];
         let Some(found) = candidates.iter().find(|c| c.is_file()) else {
@@ -131,6 +158,15 @@ pub fn rewrite(
     roots: &Roots,
     module: bool,
 ) -> Result<String, String> {
+    rewrite_with_deps(source, from, roots, module).map(|(code, _)| code)
+}
+
+fn rewrite_with_deps(
+    source: &str,
+    from: Option<&Path>,
+    roots: &Roots,
+    module: bool,
+) -> Result<(String, Vec<(String, PathBuf)>), String> {
     let allocator = Allocator::default();
     let parsed = Parser::new(&allocator, source, SourceType::mjs())
         .with_options(ParseOptions {
@@ -139,9 +175,10 @@ pub fn rewrite(
         })
         .parse();
     if !parsed.diagnostics.is_empty() {
-        return Ok(source.to_string());
+        return Ok((source.to_string(), Vec::new()));
     }
     let mut edits: Vec<(u32, u32, String)> = Vec::new();
+    let mut deps: Vec<(String, PathBuf)> = Vec::new();
     let mut exports: Vec<(String, String)> = Vec::new();
     let mut spreads: Vec<String> = Vec::new();
     let mut temp = 0;
@@ -153,10 +190,11 @@ pub fn rewrite(
     for statement in &parsed.program.body {
         match statement {
             Statement::ImportDeclaration(decl) => {
-                let Some(path) = resolve(decl.source.value.as_str().unwrap_or(""), from, roots)?
-                else {
+                let spec = decl.source.value.as_str().unwrap_or("");
+                let Some(path) = resolve(spec, from, roots)? else {
                     continue;
                 };
+                deps.push((spec.to_string(), path.clone()));
                 let specifiers: &[ImportDeclarationSpecifier] = match &decl.specifiers {
                     Some(list) => list,
                     None => &[],
@@ -246,13 +284,10 @@ pub fn rewrite(
                 }
             }
             Statement::ExportFromDeclaration(decl) if module => {
-                let path = resolve(decl.source.value.as_str().unwrap_or(""), from, roots)?
-                    .ok_or_else(|| {
-                        format!(
-                            "export from '{}': not a module file",
-                            decl.source.value.as_str().unwrap_or("")
-                        )
-                    })?;
+                let spec = decl.source.value.as_str().unwrap_or("");
+                let path = resolve(spec, from, roots)?
+                    .ok_or_else(|| format!("export from '{spec}': not a module file"))?;
+                deps.push((spec.to_string(), path.clone()));
                 let m = next_temp();
                 edits.push((
                     decl.span.start,
@@ -267,13 +302,10 @@ pub fn rewrite(
                 }
             }
             Statement::ExportAllDeclaration(decl) if module => {
-                let path = resolve(decl.source.value.as_str().unwrap_or(""), from, roots)?
-                    .ok_or_else(|| {
-                        format!(
-                            "export * from '{}': not a module file",
-                            decl.source.value.as_str().unwrap_or("")
-                        )
-                    })?;
+                let spec = decl.source.value.as_str().unwrap_or("");
+                let path = resolve(spec, from, roots)?
+                    .ok_or_else(|| format!("export * from '{spec}': not a module file"))?;
+                deps.push((spec.to_string(), path.clone()));
                 let m = next_temp();
                 edits.push((
                     decl.span.start,
@@ -311,13 +343,14 @@ pub fn rewrite(
         );
         out.push_str(&format!("\nreturn {{{}}};", fields.join(", ")));
     }
-    Ok(out)
+    Ok((out, deps))
 }
 
 struct Cached {
     size: u64,
     modified: Option<SystemTime>,
     roots: Roots,
+    deps: Vec<(String, PathBuf)>,
     module: CompiledModule,
 }
 
@@ -358,16 +391,23 @@ pub fn load(
     let name = roots.display(path);
     let meta = std::fs::metadata(path).map_err(|e| format!("{name}: {e}"))?;
     let (size, modified) = (meta.len(), meta.modified().ok());
-    if let Some(hit) = cache().lock().unwrap_or_else(|e| e.into_inner()).get(path)
-        && hit.size == size
-        && hit.modified == modified
-        && &hit.roots == roots
+    let cached = {
+        let guard = cache().lock().unwrap_or_else(|e| e.into_inner());
+        guard.get(path).and_then(|hit| {
+            (hit.size == size && hit.modified == modified && &hit.roots == roots)
+                .then(|| (hit.module.clone(), hit.deps.clone()))
+        })
+    };
+    if let Some((module, deps)) = cached
+        && deps.iter().all(|(spec, expected)| {
+            resolve(spec, Some(path), roots).ok().flatten().as_deref() == Some(expected.as_path())
+        })
     {
         let mut s = stats.lock().unwrap_or_else(|e| e.into_inner());
         s.loaded += 1;
         s.cache_hits += 1;
         s.fingerprint ^= file_hash(path, size, modified);
-        return Ok(hit.module.clone());
+        return Ok(module);
     }
     if size as usize > max_source_bytes {
         return Err(format!(
@@ -376,7 +416,8 @@ pub fn load(
     }
     let started = Instant::now();
     let source = std::fs::read_to_string(path).map_err(|e| format!("{name}: {e}"))?;
-    let code = rewrite(&source, Some(path), roots, true).map_err(|e| format!("{name}: {e}"))?;
+    let (code, deps) =
+        rewrite_with_deps(&source, Some(path), roots, true).map_err(|e| format!("{name}: {e}"))?;
     let module = Runtime::make()
         .limits(Limits {
             max_source_bytes: Some(max_source_bytes.max(code.len())),
@@ -402,6 +443,7 @@ pub fn load(
             size,
             modified,
             roots: roots.clone(),
+            deps,
             module: module.clone(),
         },
     );

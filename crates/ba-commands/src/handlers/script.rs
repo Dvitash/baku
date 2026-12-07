@@ -681,7 +681,7 @@ __rna.global("bpy", Object.freeze({ data: __D, context: __C, ops: __rna.hi(Objec
             max_heap_bytes: Some(super::max_heap_mb(params) << 20),
             max_output_bytes: Some(super::max_output_bytes(params) as usize),
             max_value_depth: Some(MAX_VALUE_DEPTH),
-            max_source_bytes: Some(max_source + prelude().len() + 1),
+            max_source_bytes: Some(max_source.max(code.len()) + prelude().len() + 1),
             ..Limits::default()
         };
         // Every command with a handler, except those that need the socket or would recurse.
@@ -2596,11 +2596,17 @@ return { step };
     /// is not the program, or the location a failed import reported.
     fn module_location(message: &str) -> Option<(String, u32, u32)> {
         let parse = |text: &str| -> Option<(String, u32, u32)> {
-            let mut parts = text.trim().rsplitn(3, ':');
-            let column = parts.next()?.trim_end_matches(')').parse().ok()?;
+            let trimmed = text.trim();
+            let inner = trimmed
+                .strip_prefix('(')
+                .and_then(|s| s.strip_suffix(')'))
+                .unwrap_or(trimmed);
+            let mut parts = inner.rsplitn(3, ':');
+            let column = parts.next()?.parse().ok()?;
             let line = parts.next()?.parse().ok()?;
-            let file = parts.next()?.trim_start_matches('(').to_string();
-            (!file.is_empty() && file != "<program>").then_some((file, line, column))
+            let file = parts.next()?.to_string();
+            (!file.is_empty() && file != "<program>" && file != "ba.step")
+                .then_some((file, line, column))
         };
         if let Some(rest) = message.split("import failed: ").nth(1) {
             let head: String = rest.splitn(4, ':').take(3).collect::<Vec<_>>().join(":");
@@ -2608,12 +2614,22 @@ return { step };
                 return Some(found);
             }
         }
-        let frame = message
-            .lines()
-            .map(str::trim)
-            .find(|l| l.starts_with("at "))?;
-        let location = frame.trim_start_matches("at ").rsplit(' ').next()?;
-        parse(location)
+        for line in message.lines().map(str::trim) {
+            let Some(rest) = line.strip_prefix("at ") else {
+                continue;
+            };
+            let location = match rest.find('(') {
+                Some(start) => &rest[start..],
+                None => rest,
+            };
+            if let Some(found) = parse(location) {
+                return Some(found);
+            }
+            if location.contains("<program>:") {
+                return None;
+            }
+        }
+        None
     }
 
     fn round3(value: f64) -> f64 {
