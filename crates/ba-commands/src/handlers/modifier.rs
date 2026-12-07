@@ -118,8 +118,22 @@ pub(crate) mod shim {
         object_ref(object).coll("modifiers", modifier)
     }
 
-    pub(crate) fn constraint_ref(object: &str, constraint: &str) -> Ref {
-        object_ref(object).coll("constraints", constraint)
+    /// A constraint of the object's stack, or of its pose bone `bone`.
+    pub(crate) fn constraint_ref(object: &str, bone: Option<&str>, constraint: &str) -> Ref {
+        match bone {
+            Some(bone) => object_ref(object)
+                .field("pose")
+                .coll("bones", bone)
+                .coll("constraints", constraint),
+            None => object_ref(object).coll("constraints", constraint),
+        }
+    }
+
+    fn stack_payload(object: &str, bone: Option<&str>) -> Value {
+        match bone {
+            Some(bone) => json!({"object": object, "bone": bone}),
+            None => json!({"object": object}),
+        }
     }
 
     fn rna_error(err: blender_sys::ShimError, path: &str) -> CommandError {
@@ -473,9 +487,10 @@ pub(crate) mod shim {
     pub(crate) fn constraint_names(
         eng: &BlenderEngine,
         object: &str,
+        bone: Option<&str>,
     ) -> Result<Vec<String>, CommandError> {
         let raw = eng
-            .constraint_op_json("list", &json!({"object": object}).to_string())
+            .constraint_op_json("list", &stack_payload(object, bone).to_string())
             .map_err(map_shim_err)?;
         let out: Value = serde_json::from_str(&raw).unwrap_or(json!([]));
         Ok(out
@@ -491,13 +506,17 @@ pub(crate) mod shim {
     pub(crate) fn constraint_add(
         eng: &BlenderEngine,
         object: &str,
+        bone: Option<&str>,
         type_id: &str,
+        name: Option<&str>,
     ) -> Result<Option<String>, CommandError> {
+        let mut payload = stack_payload(object, bone);
+        payload["type"] = json!(type_id);
+        if let Some(name) = name {
+            payload["name"] = json!(name);
+        }
         let raw = eng
-            .constraint_op_json(
-                "add",
-                &json!({"object": object, "type": type_id}).to_string(),
-            )
+            .constraint_op_json("add", &payload.to_string())
             .map_err(map_shim_err)?;
         let out: Value = serde_json::from_str(&raw).unwrap_or(Value::Null);
         Ok(out.get("name").and_then(Value::as_str).map(str::to_string))
@@ -506,12 +525,12 @@ pub(crate) mod shim {
     pub(crate) fn constraint_remove(
         eng: &BlenderEngine,
         object: &str,
+        bone: Option<&str>,
         name: &str,
     ) -> Result<bool, CommandError> {
-        match eng.constraint_op_json(
-            "remove",
-            &json!({"object": object, "name": name}).to_string(),
-        ) {
+        let mut payload = stack_payload(object, bone);
+        payload["name"] = json!(name);
+        match eng.constraint_op_json("remove", &payload.to_string()) {
             Ok(_) => Ok(true),
             Err(e) if e.code == blender_sys::BA_ERR_NOT_FOUND => Ok(false),
             Err(e) => Err(map_shim_err(e)),

@@ -432,6 +432,76 @@ pub fn specs() -> Vec<CommandSpec> {
             mutating: true,
             returns_image: false,
             plane: CommandPlane::Scene
+        },
+        CommandSpec {
+            name: "mesh.vertex_groups".into(),
+            category: "mesh".into(),
+            summary: "Create vertex groups and set their weights in bulk (sparse indices + weights, or one weight per vertex), remove or clear groups. Use with modifier.add ARMATURE to skin a mesh; in script.run, bulk.vertex_groups takes typed arrays.".into(),
+            description: "Each group entry names a vertex group, created when missing. Sparse: indices (vertex indices) with weights of the same length, or one number for all of them. Dense: weights alone, one per vertex; 0 leaves (or makes) the vertex unassigned. mode REPLACE (default) sets the weights, ADD adds to them, SUBTRACT subtracts and drops vertices that reach 0; weights are clamped to 0..1. remove deletes groups, clear deletes every group first. No operators or selection.".into(),
+            when_to_use: "Use for skin weights (an ARMATURE modifier with use_vertex_groups deforms by groups named like the bones) or any per-vertex mask (modifier and geometry-node vertex-group inputs). In script.run use bulk.vertex_groups for thousands of weights and bulk.vertex_group_weights to read them.".into(),
+            side_effects: "Changes the mesh's vertex groups and weights; the scene is marked dirty.".into(),
+            cost_hint: "Cheap; linear in the number of weights.".into(),
+            params_schema: json!({
+                "type": "object",
+                "properties": {
+                    "object": {"type": "string", "minLength": 1, "description": "Mesh object."},
+                    "groups": {
+                        "type": "array",
+                        "items": {
+                            "type": "object",
+                            "properties": {
+                                "name": {"type": "string", "minLength": 1},
+                                "indices": {"type": "array", "items": {"type": "integer", "minimum": 0}, "description": "Vertex indices; omit for one weight per vertex."},
+                                "weights": {"type": ["array", "number"], "items": {"type": "number"}, "description": "One weight per index (or per vertex without indices), or one number for every index."},
+                                "mode": {"type": "string", "enum": ["REPLACE", "ADD", "SUBTRACT"], "default": "REPLACE"}
+                            },
+                            "required": ["name", "weights"],
+                            "additionalProperties": false
+                        }
+                    },
+                    "remove": {"type": "array", "items": {"type": "string"}, "description": "Vertex groups to delete."},
+                    "clear": {"type": "boolean", "description": "Delete every vertex group first."}
+                },
+                "required": ["object"],
+                "additionalProperties": false
+            }),
+            result_schema: json!({
+                "type": "object",
+                "properties": {
+                    "object": {"type": "string"},
+                    "vertices": {"type": "integer", "minimum": 0},
+                    "groups": {
+                        "type": "array",
+                        "description": "Every vertex group of the mesh afterwards.",
+                        "items": {
+                            "type": "object",
+                            "properties": {
+                                "name": {"type": "string"},
+                                "index": {"type": "integer", "minimum": 0},
+                                "assigned": {"type": "integer", "minimum": 0, "description": "Vertices in the group."}
+                            },
+                            "required": ["name", "index", "assigned"],
+                            "additionalProperties": false
+                        }
+                    },
+                    "removed": {"type": "array", "items": {"type": "string"}}
+                },
+                "required": ["object", "vertices", "groups", "removed"],
+                "additionalProperties": false
+            }),
+            examples: vec![
+                CommandExample {
+                    params: json!({"object": "Body", "groups": [{"name": "thigh.L", "indices": [0, 1, 2, 3], "weights": [1, 1, 0.5, 0.25]}, {"name": "spine", "indices": [4, 5], "weights": 1}]}),
+                    note: "Sparse weights for two bones' groups".into(),
+                },
+                CommandExample {
+                    params: json!({"object": "Body", "remove": ["old"]}),
+                    note: "Delete a vertex group".into(),
+                },
+            ],
+            mutating: true,
+            returns_image: false,
+            plane: CommandPlane::Scene,
         }
     ]
 }

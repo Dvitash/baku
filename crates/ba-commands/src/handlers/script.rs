@@ -60,7 +60,7 @@ mod vm {
     use super::*;
     use psychoscript::{
         DiagnosticKind, HostError, HostFunction, HostValue, Limits, Outcome, ProgramOptions,
-        Runtime, TypedKind,
+        Runtime, TypedArray, TypedKind,
     };
     use serde_json::{Map, json};
     use std::collections::BTreeMap;
@@ -111,15 +111,29 @@ mod vm {
             location: Option<(u32, u32)>,
             reply: Sender<Result<Value, CommandError>>,
         },
-        /// `bulk.mesh_upload`: typed-array geometry for `ba_mesh_upload`, without JSON.
-        MeshUpload {
-            mesh: Result<MeshArrays, CommandError>,
+        /// A `bulk.*` call: work run on the actor thread with the session, typed arrays in and
+        /// out without JSON.
+        Host {
+            name: &'static str,
+            work: HostWork,
             location: Option<(u32, u32)>,
-            reply: Sender<Result<Value, CommandError>>,
+            reply: Sender<Result<Reply, CommandError>>,
         },
         Done(Outcome),
         Cancelled,
         Panicked,
+    }
+
+    type HostWork = Box<dyn FnOnce(&mut CommandContext<'_>) -> Result<Reply, CommandError> + Send>;
+
+    /// What a `bulk.*` call gives back to the program.
+    enum Reply {
+        Json(Value),
+        /// Dense per-vertex weights of named vertex groups.
+        Weights {
+            vertices: usize,
+            groups: Vec<(String, Vec<f32>)>,
+        },
     }
 
     struct MeshArrays {
@@ -222,14 +236,20 @@ mod vm {
                         };
                         let _ = reply.send(result);
                     }
-                    Ok(Msg::MeshUpload {
-                        mesh,
+                    Ok(Msg::Host {
+                        name,
+                        work,
                         location,
                         reply,
                     }) => {
                         let started = Instant::now();
-                        let result = mesh.and_then(|mesh| mesh_upload(ctx, &mesh));
-                        record(&mut stats, "bulk.mesh_upload", &result, location, started);
+                        let result = if cancel.load(Ordering::Relaxed) {
+                            Err(cancelled())
+                        } else {
+                            ctx.state.dirty = true;
+                            work(ctx)
+                        };
+                        record(&mut stats, name, &result, location, started);
                         let _ = reply.send(result);
                     }
                     Ok(Msg::Done(outcome)) => break Ok(outcome),
@@ -323,10 +343,10 @@ mod vm {
         CommandError::new(ErrorCode::JobCancelled, "script.run cancelled")
     }
 
-    fn record(
+    fn record<T>(
         stats: &mut Stats,
         cmd: &str,
-        result: &Result<Value, CommandError>,
+        result: &Result<T, CommandError>,
         location: Option<(u32, u32)>,
         started: Instant,
     ) {
@@ -506,27 +526,231 @@ mod vm {
     }
 
     /// The `bulk` global: calls that take typed arrays, read in place by the program's thread.
-    fn bulk(tx: Sender<Msg>) -> HostValue {
-        let upload = HostFunction::new(move |args, call| {
-            let mesh = mesh_arrays(args.first());
-            let (reply, answer) = mpsc::channel();
-            let sent = tx.send(Msg::MeshUpload {
-                mesh,
-                location: call.location(),
-                reply,
-            });
-            match sent.ok().and_then(|()| answer.recv().ok()) {
-                Some(Ok(value)) => Ok(HostValue::from_json(&value)),
-                Some(Err(error)) => Err(error_value("bulk.mesh_upload", &error)),
-                None => Err(HostValue::Error(Box::new(HostError::new(
-                    "bulk.mesh_upload: the session is no longer serving this script",
-                )))),
-            }
+    /// Send `work` to the actor thread and turn its reply into the program's value.
+    fn host_call(
+        tx: &Sender<Msg>,
+        name: &'static str,
+        location: Option<(u32, u32)>,
+        work: HostWork,
+    ) -> Result<HostValue, HostValue> {
+        let (reply, answer) = mpsc::channel();
+        let sent = tx.send(Msg::Host {
+            name,
+            work,
+            location,
+            reply,
         });
-        HostValue::Object(vec![("mesh_upload".into(), HostValue::Function(upload))])
+        match sent.ok().and_then(|()| answer.recv().ok()) {
+            Some(Ok(Reply::Json(value))) => Ok(HostValue::from_json(&value)),
+            Some(Ok(Reply::Weights { vertices, groups })) => Ok(HostValue::Object(vec![
+                ("vertices".into(), HostValue::from(vertices as f64)),
+                (
+                    "groups".into(),
+                    HostValue::Array(
+                        groups
+                            .into_iter()
+                            .map(|(group, weights)| {
+                                Some(HostValue::Object(vec![
+                                    ("name".into(), HostValue::from(group.as_str())),
+                                    (
+                                        "weights".into(),
+                                        HostValue::TypedArray(TypedArray::from_f32(&weights)),
+                                    ),
+                                ]))
+                            })
+                            .collect(),
+                    ),
+                ),
+            ])),
+            Some(Err(error)) if error.code == ErrorCode::JobCancelled => Err(HostValue::Interrupt),
+            Some(Err(error)) => Err(error_value(name, &error)),
+            None => Err(HostValue::Error(Box::new(HostError::new(format!(
+                "{name}: the session is no longer serving this script"
+            ))))),
+        }
     }
 
-    /// The arguments of `bulk.mesh_upload`, each typed array copied out of the program once.
+    /// The `bulk` global: calls that take or give typed arrays.
+    fn bulk(tx: Sender<Msg>) -> HostValue {
+        let upload_tx = tx.clone();
+        let upload = HostFunction::new(move |args, call| {
+            let mesh = mesh_arrays(args.first());
+            host_call(
+                &upload_tx,
+                "bulk.mesh_upload",
+                call.location(),
+                Box::new(move |ctx| {
+                    mesh.and_then(|mesh| mesh_upload(ctx, &mesh))
+                        .map(Reply::Json)
+                }),
+            )
+        });
+        let groups_tx = tx.clone();
+        let vertex_groups = HostFunction::new(move |args, call| {
+            let parsed = vertex_group_arrays(args.first());
+            host_call(
+                &groups_tx,
+                "bulk.vertex_groups",
+                call.location(),
+                Box::new(move |ctx| {
+                    let (object, groups, remove, clear) = parsed?;
+                    crate::handlers::armature::apply_vertex_groups(
+                        ctx.engine, &object, &groups, &remove, clear,
+                    )
+                    .map(Reply::Json)
+                }),
+            )
+        });
+        let weights = HostFunction::new(move |args, call| {
+            let arg = args.first();
+            let object = string_field(arg, "object");
+            let only: Option<Vec<String>> = match arg.and_then(|a| a.get("groups")) {
+                Some(HostValue::Array(items)) => Some(
+                    items
+                        .iter()
+                        .flatten()
+                        .filter_map(|v| match v {
+                            HostValue::String(s) => Some(s.to_string_lossy().into_owned()),
+                            _ => None,
+                        })
+                        .collect(),
+                ),
+                _ => None,
+            };
+            host_call(
+                &tx,
+                "bulk.vertex_group_weights",
+                call.location(),
+                Box::new(move |ctx| {
+                    let object = object.ok_or_else(|| {
+                        bulk_invalid(
+                            "bulk.vertex_group_weights",
+                            "'object' must be a mesh object name",
+                        )
+                    })?;
+                    let listed = crate::handlers::armature::apply_vertex_groups(
+                        ctx.engine,
+                        &object,
+                        &[],
+                        &[],
+                        false,
+                    )?;
+                    let vertices = listed["vertices"].as_u64().unwrap_or(0) as usize;
+                    let names: Vec<String> = match only {
+                        Some(names) => names,
+                        None => listed["groups"]
+                            .as_array()
+                            .into_iter()
+                            .flatten()
+                            .filter_map(|g| g["name"].as_str().map(str::to_string))
+                            .collect(),
+                    };
+                    let mut groups = Vec::with_capacity(names.len());
+                    for name in names {
+                        let weights = ctx
+                            .engine
+                            .vertex_group_weights(&object, &name, vertices)
+                            .map_err(crate::handlers::scene::shim_err)?;
+                        groups.push((name, weights));
+                    }
+                    Ok(Reply::Weights { vertices, groups })
+                }),
+            )
+        });
+        HostValue::Object(vec![
+            ("mesh_upload".into(), HostValue::Function(upload)),
+            ("vertex_groups".into(), HostValue::Function(vertex_groups)),
+            ("vertex_group_weights".into(), HostValue::Function(weights)),
+        ])
+    }
+
+    fn bulk_invalid(name: &str, message: &str) -> CommandError {
+        CommandError::new(ErrorCode::ValidationError, format!("{name}: {message}")).with_hint(
+            format!("Run ba describe script.run for {name}'s arguments."),
+        )
+    }
+
+    fn string_field(arg: Option<&HostValue>, key: &str) -> Option<String> {
+        match arg.and_then(|a| a.get(key)) {
+            Some(HostValue::String(s)) => Some(s.to_string_lossy().into_owned()),
+            _ => None,
+        }
+    }
+
+    type VertexGroupArgs = (
+        String,
+        Vec<crate::handlers::armature::GroupWeights>,
+        Vec<String>,
+        bool,
+    );
+
+    /// The arguments of `bulk.vertex_groups`: weights a Float32Array (or one number with
+    /// indices), indices an Int32Array (omit for one weight per vertex).
+    fn vertex_group_arrays(arg: Option<&HostValue>) -> Result<VertexGroupArgs, CommandError> {
+        const NAME: &str = "bulk.vertex_groups";
+        let object = string_field(arg, "object")
+            .ok_or_else(|| bulk_invalid(NAME, "'object' must be a mesh object name"))?;
+        let mode_of = |value: Option<&HostValue>| match value {
+            None => Ok(0),
+            Some(HostValue::String(s)) => match s.to_string_lossy().as_ref() {
+                "REPLACE" => Ok(0),
+                "ADD" => Ok(1),
+                "SUBTRACT" => Ok(2),
+                _ => Err(bulk_invalid(NAME, "mode must be REPLACE, ADD or SUBTRACT")),
+            },
+            Some(_) => Err(bulk_invalid(NAME, "mode must be a string")),
+        };
+        let default_mode = mode_of(arg.and_then(|a| a.get("mode")))?;
+        let mut groups = Vec::new();
+        if let Some(HostValue::Array(items)) = arg.and_then(|a| a.get("groups")) {
+            for item in items.iter().flatten() {
+                let name = string_field(Some(item), "name")
+                    .ok_or_else(|| bulk_invalid(NAME, "every group needs a name"))?;
+                let indices = match item.get("indices") {
+                    None | Some(HostValue::Undefined) => Vec::new(),
+                    value => typed(value, TypedKind::I32, i32::from_le_bytes).ok_or_else(|| {
+                        bulk_invalid(
+                            NAME,
+                            &format!("group '{name}': indices must be an Int32Array"),
+                        )
+                    })?,
+                };
+                let weights = match item.get("weights") {
+                    Some(HostValue::Number(n)) if !indices.is_empty() => vec![*n as f32],
+                    value => typed(value, TypedKind::F32, f32::from_le_bytes).ok_or_else(|| {
+                        bulk_invalid(NAME, &format!("group '{name}': weights must be a Float32Array (or one number with indices)"))
+                    })?,
+                };
+                let mode = match item.get("mode") {
+                    None => default_mode,
+                    value => mode_of(value)?,
+                };
+                groups.push(crate::handlers::armature::GroupWeights {
+                    name,
+                    indices,
+                    weights,
+                    mode,
+                });
+            }
+        }
+        let remove = match arg.and_then(|a| a.get("remove")) {
+            Some(HostValue::Array(items)) => items
+                .iter()
+                .flatten()
+                .filter_map(|v| match v {
+                    HostValue::String(s) => Some(s.to_string_lossy().into_owned()),
+                    _ => None,
+                })
+                .collect(),
+            _ => Vec::new(),
+        };
+        let clear = matches!(
+            arg.and_then(|a| a.get("clear")),
+            Some(HostValue::Bool(true))
+        );
+        Ok((object, groups, remove, clear))
+    }
+
     fn mesh_arrays(arg: Option<&HostValue>) -> Result<MeshArrays, CommandError> {
         let field = |key: &str| arg.and_then(|a| a.get(key));
         let invalid = |message: &str| {

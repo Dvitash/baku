@@ -54,6 +54,7 @@ const ALL_TYPES: &[&str] = &[
     "curve",
     "text",
     "mesh",
+    "armature",
 ];
 
 const LIGHT_TYPES: &[&str] = &["POINT", "SUN", "SPOT", "AREA"];
@@ -600,7 +601,7 @@ fn current_world_matrix(engine: &BlenderEngine, name: &str) -> Result<[[f64; 4];
     let parent_type = rna_opt(engine, &format!("{}.parent_type", rna_key(name)))
         .and_then(|v| v.as_str().map(str::to_string))
         .unwrap_or_else(|| "OBJECT".to_string());
-    let constrained = !super::modifier::shim::constraint_names(engine, name)?.is_empty();
+    let constrained = !super::modifier::shim::constraint_names(engine, name, None)?.is_empty();
     let curve_parent = parent
         .as_deref()
         .is_some_and(|p| super::scene::object_type(engine, p).as_deref() == Some("CURVE"));
@@ -1212,6 +1213,7 @@ fn default_name(kind: &str) -> &'static str {
         "light" => "Light",
         "curve" => "Curve",
         "text" => "Text",
+        "armature" => "Armature",
         _ => "Mesh",
     }
 }
@@ -1471,6 +1473,15 @@ pub fn handle_create(ctx: &mut CommandContext<'_>, params: &Value) -> Result<Val
                 build_curve(engine, &created, &primitive)?;
                 created
             }
+            "armature" => {
+                let raw = engine
+                    .rig_op_json("armature_create", &json!({"name": &name}).to_string())
+                    .map_err(shim_err)?;
+                serde_json::from_str::<Value>(&raw)
+                    .ok()
+                    .and_then(|v| v.get("name").and_then(Value::as_str).map(str::to_string))
+                    .unwrap_or(name.clone())
+            }
             _ => unreachable!("kind validated above"),
         }
     };
@@ -1504,6 +1515,16 @@ pub fn handle_create(ctx: &mut CommandContext<'_>, params: &Value) -> Result<Val
     }
     if let Some(collection) = params.get("collection").and_then(Value::as_str) {
         move_to_collection(engine, &actual, collection)?;
+    }
+    let props = super::modifier::props_of(params)?;
+    if !props.is_empty() {
+        let view = super::modifier::shim::LiveObjects(engine);
+        let owner = super::modifier::shim::object_ref(&actual).field("data");
+        if let Err(err) = super::modifier::apply_props(engine, &view, &owner, &props, "object data")
+        {
+            let _ = engine.object_delete(&actual, true);
+            return Err(err);
+        }
     }
     // A new object has no animation: its evaluated transform is its own.
     let row = super::scene::object_summary_unevaluated(engine, ctx.state, &actual)?;

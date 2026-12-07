@@ -31,6 +31,9 @@ fn constraint_result_schema() -> Value {
         "type": "object",
         "properties": {
             "object": {"type": "string", "description": "Constrained object name."},
+            "bone": {"type": ["string", "null"], "description": "Pose bone that owns the constraint, or null for the object."},
+            "pole_target": {"type": ["string", "null"], "description": "IK pole target object (IK only), else null."},
+            "pole_subtarget": {"type": "string", "description": "IK pole target bone (empty when unused)."},
             "name": {"type": "string", "description": "Constraint name after creation or update."},
             "type": {"type": "string", "description": "Constraint type identifier, e.g. TRACK_TO."},
             "target": {"type": ["string", "null"], "description": "Target object name, or null when the constraint has no target."},
@@ -41,12 +44,25 @@ fn constraint_result_schema() -> Value {
             "count": {"type": "integer", "minimum": 0, "description": "Total number of constraints on the object."},
             "evaluated": evaluated_schema()
         },
-        "required": ["object", "name", "type", "target", "subtarget", "influence", "mute", "index", "count", "evaluated"]
+        "required": ["object", "bone", "name", "type", "target", "subtarget", "influence", "mute", "index", "count", "evaluated"]
     })
 }
 
 fn common_properties() -> Value {
     json!({
+        "bone": {
+            "type": "string",
+            "minLength": 1,
+            "description": "Pose bone of the armature object that owns the constraint (IK, DAMPED_TRACK, COPY_ROTATION, ... on a bone); omit for the object's own stack."
+        },
+        "pole_target": {
+            "type": ["string", "null"],
+            "description": "IK only: pole target object (an armature for a pole bone); null clears."
+        },
+        "pole_subtarget": {
+            "type": "string",
+            "description": "IK only: pole target bone."
+        },
         "target": {
             "type": ["string", "null"],
             "description": "Target object name. Pass null or an empty string to clear the target."
@@ -70,7 +86,7 @@ fn common_properties() -> Value {
             "description": (
                 "Arbitrary constraint RNA properties keyed by name, e.g. {track_axis: 'TRACK_NEGATIVE_Z', \
                  up_axis: 'UP_Y'} for TRACK_TO or {use_min_x: true, min_x: 1.5} for LIMIT_LOCATION. \
-                 Object-valued properties accept an object name or {object: name}."
+                 Datablock-valued properties take a name (objects, actions, ...)."
             )
         }
     })
@@ -221,6 +237,7 @@ pub fn specs() -> Vec<CommandSpec> {
                 "type": "object",
                 "properties": {
                     "object": {"type": "string", "minLength": 1, "description": "Object that owns the constraint."},
+                    "bone": {"type": "string", "minLength": 1, "description": "Pose bone that owns the constraint; omit for the object's stack."},
                     "name": {"type": "string", "minLength": 1, "description": "Name of the constraint to remove."}
                 },
                 "required": ["object", "name"],
@@ -230,6 +247,7 @@ pub fn specs() -> Vec<CommandSpec> {
                 "type": "object",
                 "properties": {
                     "object": {"type": "string"},
+                    "bone": {"type": ["string", "null"]},
                     "name": {"type": "string"},
                     "removed": {"type": "boolean"},
                     "remaining": {"type": "integer", "minimum": 0, "description": "Constraints left on the object."}

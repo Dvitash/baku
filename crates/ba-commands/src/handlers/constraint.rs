@@ -22,7 +22,7 @@ fn require_constraint(
     constraints.iter().position(|c| c == name).ok_or_else(|| {
         CommandError::new(
             ErrorCode::NotFound,
-            format!("Constraint '{name}' not found on object '{object}'"),
+            format!("Constraint '{name}' not found on '{object}'"),
         )
         .with_hint("Use constraint.add to create it, or inspect the object's constraint stack.")
         .with_details(json!({"object": object, "constraint": name, "available": constraints}))
@@ -92,6 +92,16 @@ fn apply_common(
         require_property(eng, owner, "subtarget", "A subtarget")?;
         let subtarget = value.as_str().unwrap_or("").to_string();
         shim::set_str(eng, &owner.prop("subtarget"), &subtarget)?;
+    }
+    if let Some(value) = params.get("pole_target") {
+        require_property(eng, owner, "pole_target", "A pole target (IK only)")?;
+        let target = target_value(view, value)?;
+        shim::set_pointer(eng, &owner.py, "pole_target", "object", target.as_deref())?;
+    }
+    if let Some(value) = params.get("pole_subtarget") {
+        require_property(eng, owner, "pole_subtarget", "A pole subtarget (IK only)")?;
+        let subtarget = value.as_str().unwrap_or("").to_string();
+        shim::set_str(eng, &owner.prop("pole_subtarget"), &subtarget)?;
     }
     if let Some(value) = params.get("influence") {
         let influence = number_f64(value).ok_or_else(|| {
@@ -164,12 +174,20 @@ fn evaluated_json(eng: &BlenderEngine, object: &str) -> Result<Value, CommandErr
     }))
 }
 
-fn constraint_result(eng: &BlenderEngine, object: &str, name: &str) -> Result<Value, CommandError> {
-    let owner = shim::constraint_ref(object, name);
-    let names = shim::constraint_names(eng, object)?;
+fn constraint_result(
+    eng: &BlenderEngine,
+    object: &str,
+    bone: Option<&str>,
+    name: &str,
+) -> Result<Value, CommandError> {
+    let owner = shim::constraint_ref(object, bone, name);
+    let names = shim::constraint_names(eng, object, bone)?;
     let index = names.iter().position(|c| c == name).unwrap_or(0);
     Ok(json!({
         "object": object,
+        "bone": bone,
+        "pole_target": shim::opt_text(eng, &owner.prop("pole_target"))?,
+        "pole_subtarget": shim::opt_text(eng, &owner.prop("pole_subtarget"))?.unwrap_or_default(),
         "name": name,
         "type": shim::text(eng, &owner.prop("type"))?,
         "target": shim::opt_text(eng, &owner.prop("target"))?,
@@ -208,7 +226,8 @@ pub fn handle_add(ctx: &mut CommandContext<'_>, params: &Value) -> Result<Value,
         .with_details(json!({"type": ctype, "available": types})));
     }
 
-    let existing = shim::constraint_names(eng, object)?;
+    let bone = bone_of(eng, object, params)?;
+    let existing = shim::constraint_names(eng, object, bone)?;
     let requested_name = params
         .get("name")
         .and_then(Value::as_str)
@@ -218,38 +237,44 @@ pub fn handle_add(ctx: &mut CommandContext<'_>, params: &Value) -> Result<Value,
     {
         return Err(CommandError::new(
             ErrorCode::InvalidState,
-            format!("Constraint '{name}' already exists on object '{object}'"),
+            format!(
+                "Constraint '{name}' already exists on '{}'",
+                owner_label(object, bone)
+            ),
         )
         .with_hint("Use constraint.set to update it instead of adding a duplicate.")
         .with_details(json!({"object": object, "constraint": name})));
     }
 
-    let actual = shim::constraint_add(eng, object, ctype)?.ok_or_else(|| {
-        CommandError::new(
-            ErrorCode::ValidationError,
-            format!("Cannot add constraint type '{ctype}'"),
-        )
-        .with_hint("Pick a constraint type from the available list for this Blender build.")
-        .with_details(json!({"type": ctype, "available": types}))
-    })?;
+    let actual =
+        shim::constraint_add(eng, object, bone, ctype, requested_name)?.ok_or_else(|| {
+            CommandError::new(
+                ErrorCode::ValidationError,
+                format!("Cannot add constraint type '{ctype}'"),
+            )
+            .with_hint("Pick a constraint type from the available list for this Blender build.")
+            .with_details(json!({"type": ctype, "available": types}))
+        })?;
 
     let outcome = (|| -> Result<(), CommandError> {
-        let owner = if let Some(name) = requested_name {
-            let owner = shim::constraint_ref(object, &actual);
+        // An explicit name is kept exactly (drivers address constraints by name).
+        let owner = shim::constraint_ref(object, bone, &actual);
+        if let Some(name) = requested_name
+            && name != actual
+        {
             shim::set_str(eng, &owner.prop("name"), name)?;
-            shim::constraint_ref(object, name)
-        } else {
-            shim::constraint_ref(object, &actual)
-        };
+        }
+        let owner = shim::constraint_ref(object, bone, requested_name.unwrap_or(&actual));
         apply_common(eng, &view, &owner, params)
     })();
     if let Err(err) = outcome {
         // Never leave a half-configured constraint behind.
-        let _ = shim::constraint_remove(eng, object, &actual);
+        let _ = shim::constraint_remove(eng, object, bone, requested_name.unwrap_or(&actual));
+        let _ = shim::constraint_remove(eng, object, bone, &actual);
         return Err(err);
     }
 
-    constraint_result(eng, object, requested_name.unwrap_or(&actual))
+    constraint_result(eng, object, bone, requested_name.unwrap_or(&actual))
 }
 
 /// `constraint.set`: update target, subtarget, influence, mute or RNA properties.
@@ -266,10 +291,15 @@ pub fn handle_set(ctx: &mut CommandContext<'_>, params: &Value) -> Result<Value,
         .and_then(Value::as_str)
         .ok_or_else(|| missing_param("name", "Name of the existing constraint to update."))?;
 
-    require_constraint(object, &shim::constraint_names(eng, object)?, name)?;
-    let owner = shim::constraint_ref(object, name);
+    let bone = bone_of(eng, object, params)?;
+    require_constraint(
+        &owner_label(object, bone),
+        &shim::constraint_names(eng, object, bone)?,
+        name,
+    )?;
+    let owner = shim::constraint_ref(object, bone, name);
     apply_common(eng, &view, &owner, params)?;
-    constraint_result(eng, object, name)
+    constraint_result(eng, object, bone, name)
 }
 
 /// `constraint.remove`: delete one constraint from the object's stack.
@@ -286,21 +316,69 @@ pub fn handle_remove(ctx: &mut CommandContext<'_>, params: &Value) -> Result<Val
         .and_then(Value::as_str)
         .ok_or_else(|| missing_param("name", "Name of the constraint to remove."))?;
 
-    require_constraint(object, &shim::constraint_names(eng, object)?, name)?;
-    if !shim::constraint_remove(eng, object, name)? {
+    let bone = bone_of(eng, object, params)?;
+    require_constraint(
+        &owner_label(object, bone),
+        &shim::constraint_names(eng, object, bone)?,
+        name,
+    )?;
+    if !shim::constraint_remove(eng, object, bone, name)? {
         return Err(CommandError::new(
             ErrorCode::NotFound,
             format!("Constraint '{name}' not found on object '{object}'"),
         )
         .with_hint("Use constraint.add before removing, or check the constraint name."));
     }
-    let remaining = shim::constraint_names(eng, object)?;
+    let remaining = shim::constraint_names(eng, object, bone)?;
     Ok(json!({
         "object": object,
+        "bone": bone,
         "name": name,
         "removed": true,
         "remaining": remaining.len(),
     }))
+}
+
+/// The `bone` param: a pose bone of the armature `object` whose stack is meant.
+fn bone_of<'p>(
+    eng: &BlenderEngine,
+    object: &str,
+    params: &'p Value,
+) -> Result<Option<&'p str>, CommandError> {
+    let Some(bone) = params.get("bone").and_then(Value::as_str) else {
+        return Ok(None);
+    };
+    let kind = super::scene::object_type(eng, object).unwrap_or_default();
+    if kind != "ARMATURE" {
+        return Err(CommandError::new(
+            ErrorCode::InvalidState,
+            format!("'bone' needs an armature object, '{object}' is {kind}"),
+        )
+        .with_hint(
+            "Pose-bone constraints live on armature objects; omit bone for the object's own stack.",
+        ));
+    }
+    let path = format!(
+        "{}.pose.bones{}.name",
+        shim::object_ref(object).rna,
+        shim::rna_name(bone)
+    );
+    if eng.rna_get_json(&path).is_err() {
+        return Err(CommandError::new(
+            ErrorCode::NotFound,
+            format!("Bone '{bone}' not found in armature '{object}'"),
+        )
+        .with_hint("List the bones with armature.inspect.")
+        .with_details(json!({"object": object, "bone": bone})));
+    }
+    Ok(Some(bone))
+}
+
+fn owner_label(object: &str, bone: Option<&str>) -> String {
+    match bone {
+        Some(bone) => format!("{object}:{bone}"),
+        None => object.to_string(),
+    }
 }
 
 pub fn register(reg: &mut HandlerRegistry) {

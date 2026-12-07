@@ -2,7 +2,7 @@ use crate::schema::{CommandExample, CommandPlane, CommandSpec};
 use serde_json::{Value, json};
 
 /// Object kinds accepted by object.create.
-const OBJECT_TYPES: [&str; 15] = [
+const OBJECT_TYPES: [&str; 16] = [
     "cube",
     "ico_sphere",
     "uv_sphere",
@@ -18,6 +18,7 @@ const OBJECT_TYPES: [&str; 15] = [
     "curve",
     "text",
     "mesh",
+    "armature",
 ];
 
 fn vec3(description: &str) -> Value {
@@ -340,7 +341,11 @@ pub fn specs() -> Vec<CommandSpec> {
                         "minLength": 1,
                         "description": "Target collection name; created under the scene collection if missing. Defaults to the view layer's active collection, which is the scene collection after session.reset (Blender's factory startup scene makes 'Collection' active)."
                     },
-                    "params": primitive_params()
+                    "params": primitive_params(),
+                    "props": {
+                        "type": "object",
+                        "description": "RNA properties of the new object's data (mesh, camera, light, curve, text, armature) by name, e.g. {display_type: 'BBONE'} on an armature; datablock pointers take a name. 'armature' creates an empty armature: add bones with armature.bones."
+                    }
                 },
                 "required": ["type"],
                 "additionalProperties": false

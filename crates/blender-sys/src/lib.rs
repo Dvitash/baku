@@ -221,6 +221,27 @@ unsafe extern "C" {
         payload_json: *const c_char,
         out_json: *mut *mut c_char,
     ) -> c_int;
+    pub fn ba_rig_op_json(
+        op: *const c_char,
+        payload_json: *const c_char,
+        out_json: *mut *mut c_char,
+    ) -> c_int;
+    pub fn ba_vertex_group_assign(
+        obj_name: *const c_char,
+        group: *const c_char,
+        indices: *const i32,
+        num_indices: u32,
+        weights: *const c_float,
+        num_weights: u32,
+        mode: i32,
+        out_assigned: *mut i32,
+    ) -> c_int;
+    pub fn ba_vertex_group_weights(
+        obj_name: *const c_char,
+        group: *const c_char,
+        out_weights: *mut c_float,
+        num_verts: u32,
+    ) -> c_int;
     pub fn ba_datablock_op_json(
         op: *const c_char,
         payload_json: *const c_char,
@@ -798,6 +819,65 @@ impl BlenderEngine {
         let mut out: *mut c_char = std::ptr::null_mut();
         check(unsafe { ba_constraint_op_json(c_op.as_ptr(), c_p.as_ptr(), &mut out) })?;
         Ok(unsafe { take_owned_string(out) })
+    }
+
+    /// Rig ops: armature_create, bones (one edit pass), bones_inspect, vgroup_list/remove/clear.
+    pub fn rig_op_json(&self, op: &str, payload: &str) -> Result<String> {
+        let c_op = cstr(op)?;
+        let c_p = cstr(payload)?;
+        let mut out: *mut c_char = std::ptr::null_mut();
+        check(unsafe { ba_rig_op_json(c_op.as_ptr(), c_p.as_ptr(), &mut out) })?;
+        Ok(unsafe { take_owned_string(out) })
+    }
+
+    /// Assign weights to a vertex group (created when missing); returns how many vertices hold
+    /// the group afterwards among those given. Empty `indices`: one weight per vertex, 0
+    /// unassigns. `mode`: 0 replace, 1 add, 2 subtract.
+    pub fn vertex_group_assign(
+        &self,
+        object: &str,
+        group: &str,
+        indices: &[i32],
+        weights: &[f32],
+        mode: i32,
+    ) -> Result<i32> {
+        let c_obj = cstr(object)?;
+        let c_group = cstr(group)?;
+        let mut assigned = 0;
+        check(unsafe {
+            ba_vertex_group_assign(
+                c_obj.as_ptr(),
+                c_group.as_ptr(),
+                indices.as_ptr(),
+                indices.len() as u32,
+                weights.as_ptr(),
+                weights.len() as u32,
+                mode,
+                &mut assigned,
+            )
+        })?;
+        Ok(assigned)
+    }
+
+    /// One weight per vertex of a vertex group, 0 where unassigned.
+    pub fn vertex_group_weights(
+        &self,
+        object: &str,
+        group: &str,
+        vertices: usize,
+    ) -> Result<Vec<f32>> {
+        let c_obj = cstr(object)?;
+        let c_group = cstr(group)?;
+        let mut out = vec![0.0f32; vertices];
+        check(unsafe {
+            ba_vertex_group_weights(
+                c_obj.as_ptr(),
+                c_group.as_ptr(),
+                out.as_mut_ptr(),
+                vertices as u32,
+            )
+        })?;
+        Ok(out)
     }
 
     pub fn datablock_op_json(&self, op: &str, payload: &str) -> Result<String> {
