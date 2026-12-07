@@ -488,11 +488,39 @@ mod tests {
     use std::sync::atomic::{AtomicBool, Ordering};
     use std::sync::{Arc, mpsc};
 
-    fn prefix(tag: &str) -> PathBuf {
-        let dir =
-            std::env::temp_dir().join(format!("ba-gpu-slot-unit-{}-{tag}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&dir);
-        dir.join("slot")
+    /// A slot prefix in its own temporary directory, removed when the test ends (also on
+    /// panic), so the suite leaves nothing behind in the temp directory.
+    struct Prefix {
+        dir: PathBuf,
+        path: PathBuf,
+    }
+
+    impl Prefix {
+        fn new(tag: &str) -> Self {
+            let dir =
+                std::env::temp_dir().join(format!("ba-gpu-slot-unit-{}-{tag}", std::process::id()));
+            let _ = std::fs::remove_dir_all(&dir);
+            let path = dir.join("slot");
+            Self { dir, path }
+        }
+    }
+
+    impl std::ops::Deref for Prefix {
+        type Target = Path;
+
+        fn deref(&self) -> &Path {
+            &self.path
+        }
+    }
+
+    impl Drop for Prefix {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.dir);
+        }
+    }
+
+    fn prefix(tag: &str) -> Prefix {
+        Prefix::new(tag)
     }
 
     fn fast(slots: usize, min_free_mib: u64, prefix: &Path) -> SlotRequest {
@@ -505,6 +533,19 @@ mod tests {
 
     fn no_vram() -> impl FnMut() -> Option<u64> {
         || None
+    }
+
+    /// Every test's slot prefix goes with the test, so repeated runs of the suite leave
+    /// nothing behind in the temp directory (640 stale directories had accumulated).
+    #[test]
+    fn slot_prefix_directories_do_not_outlive_the_test() {
+        let dir = {
+            let prefix = prefix("cleanup");
+            let _slot = try_acquire(&prefix, 1).unwrap().expect("slot 1");
+            assert!(lock_path(&prefix, 1).is_file());
+            prefix.dir.clone()
+        };
+        assert!(!dir.exists(), "{} outlived its test", dir.display());
     }
 
     #[test]
@@ -610,7 +651,7 @@ mod tests {
         let prefix = prefix("queue");
         let held = try_acquire(&prefix, 1).unwrap().unwrap();
         let (tx, rx) = mpsc::channel();
-        let p = prefix.clone();
+        let p = prefix.to_path_buf();
         let waiter = std::thread::spawn(move || {
             let mut reasons = Vec::new();
             let admission = acquire(
@@ -647,7 +688,7 @@ mod tests {
         let _held = try_acquire(&prefix, 1).unwrap().unwrap();
         let flag = Arc::new(AtomicBool::new(false));
         let f = Arc::clone(&flag);
-        let p = prefix.clone();
+        let p = prefix.to_path_buf();
         let waiter = std::thread::spawn(move || {
             acquire(
                 &fast(1, 0, &p),

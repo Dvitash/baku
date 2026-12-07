@@ -26,7 +26,9 @@ impl<'a> Session<'a> {
             state: SessionState::new("teartest-script-run"),
             cfg: BaConfig::default(),
         };
-        session.state.python_calls.log = std::env::temp_dir()
+        // Under the cargo state dir (target/test-state, see .cargo/config.toml), so the test
+        // leaves nothing in the temp directory.
+        session.state.python_calls.log = ba_protocol::platform::state_dir()
             .join(format!("ba-script-run-{}", std::process::id()))
             .join("python-calls.jsonl");
         session.ok("session.reset", json!({}));

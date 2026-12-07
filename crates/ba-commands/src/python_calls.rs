@@ -155,11 +155,20 @@ mod tests {
         );
     }
 
+    /// The test's log directory, removed when the test ends (also on panic).
+    struct Tmp(PathBuf);
+
+    impl Drop for Tmp {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
     #[test]
     fn records_count_rank_and_rotate() {
-        let dir = std::env::temp_dir().join(format!("ba-python-calls-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&dir);
-        let log = dir.join("python-calls.jsonl");
+        let tmp = Tmp(std::env::temp_dir().join(format!("ba-python-calls-{}", std::process::id())));
+        let _ = std::fs::remove_dir_all(&tmp.0);
+        let log = tmp.0.join("python-calls.jsonl");
         let mut calls = PythonCalls::new(log.clone());
         calls.record("s", "python.exec", "a #1", false);
         calls.record("s", "python.exec", "b #2", false);
@@ -182,8 +191,7 @@ mod tests {
 
         std::fs::write(&log, vec![b'x'; LOG_MAX_BYTES as usize]).unwrap();
         calls.record("s", "python.run_file", "c #3", false);
-        assert!(dir.join("python-calls.jsonl.1").is_file());
+        assert!(tmp.0.join("python-calls.jsonl.1").is_file());
         assert_eq!(std::fs::read_to_string(&log).unwrap().lines().count(), 1);
-        let _ = std::fs::remove_dir_all(&dir);
     }
 }

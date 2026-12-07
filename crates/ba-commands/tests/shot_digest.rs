@@ -41,7 +41,10 @@ fn cams() -> Vec<String> {
 }
 
 fn digest(eng: &BlenderEngine) -> SceneDigest {
-    let dir = std::env::temp_dir().join(format!("ba-shot-digest-{}", std::process::id()));
+    // Under the cargo state dir (target/test-state), not the temp directory, so the .blend
+    // copies these tests save go with target/.
+    let dir =
+        ba_protocol::platform::state_dir().join(format!("ba-shot-digest-{}", std::process::id()));
     std::fs::create_dir_all(&dir).unwrap();
     let path = dir.join("scene.blend");
     eng.file_save(&path, true, false).expect("save copy");
@@ -208,7 +211,9 @@ fn digest_tracks_render_inputs_and_isolates_shot_cameras() {
 }
 
 fn save(eng: &BlenderEngine) -> std::path::PathBuf {
-    let path = std::env::temp_dir().join(format!("ba-shot-digest-{}-x.blend", std::process::id()));
+    let dir = ba_protocol::platform::state_dir();
+    std::fs::create_dir_all(&dir).unwrap();
+    let path = dir.join(format!("ba-shot-digest-{}-x.blend", std::process::id()));
     eng.file_save(&path, true, false).expect("save copy");
     path
 }

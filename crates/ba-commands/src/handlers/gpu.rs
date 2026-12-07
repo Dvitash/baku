@@ -601,13 +601,23 @@ mod tests {
         assert_eq!(state(false, false)["backend"], "NONE");
     }
 
-    fn test_settings(tag: &str, slots: usize, timeout_ms: u64) -> Settings {
+    /// The test's slot directory, removed when the test ends (also on panic), so the suite
+    /// leaves nothing behind in the temp directory.
+    struct Tmp(PathBuf);
+
+    impl Drop for Tmp {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    fn test_settings(tag: &str, slots: usize, timeout_ms: u64) -> (Settings, Tmp) {
         let dir = std::env::temp_dir().join(format!(
             "ba-gpu-admission-unit-{}-{tag}",
             std::process::id()
         ));
         let _ = std::fs::remove_dir_all(&dir);
-        Settings {
+        let settings = Settings {
             slots,
             min_free_mib: 0,
             prefix: dir.join("slot"),
@@ -615,14 +625,16 @@ mod tests {
             job_timeout: Some((Duration::from_millis(timeout_ms), "gpu_wait_timeout_ms")),
             external: false,
             probe: || None,
-        }
+        };
+        (settings, Tmp(dir))
     }
 
     #[test]
     fn externally_admitted_calls_take_no_slot() {
+        let (base, _dir) = test_settings("external", 1, 100);
         let s = Settings {
             external: true,
-            ..test_settings("external", 1, 100)
+            ..base
         };
         let prefix = s.prefix.clone();
         let _other = gpu_slot::try_acquire(&prefix, 1).unwrap().unwrap();
@@ -686,7 +698,7 @@ mod tests {
 
     #[test]
     fn command_holds_one_slot_until_it_ends_and_reports_it() {
-        let s = test_settings("holds", 1, 1000);
+        let (s, _dir) = test_settings("holds", 1, 1000);
         let prefix = s.prefix.clone();
         let result = run_command(Some(s), || {
             acquire()?;
@@ -713,14 +725,14 @@ mod tests {
 
     #[test]
     fn commands_without_renders_get_no_gpu_fields() {
-        let s = test_settings("no-render", 1, 1000);
+        let (s, _dir) = test_settings("no-render", 1, 1000);
         let result = run_command(Some(s), || Ok(json!({"ok": 1}))).unwrap();
         assert_eq!(result, json!({"ok": 1}));
     }
 
     #[test]
     fn synchronous_wait_times_out_with_a_clear_error() {
-        let s = test_settings("timeout", 1, 150);
+        let (s, _dir) = test_settings("timeout", 1, 150);
         let _other = gpu_slot::try_acquire(&s.prefix, 1).unwrap().unwrap();
         let started = Instant::now();
         let error = run_command(Some(s), || {
@@ -749,7 +761,7 @@ mod tests {
     /// files to find out.
     #[test]
     fn the_busy_error_names_the_holding_session() {
-        let s = test_settings("holders", 2, 150);
+        let (s, _dir) = test_settings("holders", 2, 150);
         let _one = gpu_slot::try_acquire_as(&s.prefix, 2, Some("shots-a"))
             .unwrap()
             .unwrap();
@@ -776,10 +788,11 @@ mod tests {
 
     #[test]
     fn vram_wait_is_bounded_and_names_free_vs_required() {
+        let (base, _dir) = test_settings("vram", 2, 300);
         let s = Settings {
             min_free_mib: 4000,
             probe: || Some(1500),
-            ..test_settings("vram", 2, 300)
+            ..base
         };
         let started = Instant::now();
         let error = run_command(Some(s), || {
@@ -853,7 +866,7 @@ mod tests {
     /// forever, so its daemon ends up idle rather than pinned in stage gpu_wait.
     #[test]
     fn queued_job_gives_up_at_its_bound() {
-        let s = test_settings("job-timeout", 1, 150);
+        let (s, _dir) = test_settings("job-timeout", 1, 150);
         let _other = gpu_slot::try_acquire(&s.prefix, 1).unwrap().unwrap();
         let scope = std::sync::Arc::new(cmd_jobs::JobScope::new(
             "job-1",
@@ -887,10 +900,11 @@ mod tests {
 
     #[test]
     fn queued_job_is_cancelled_by_its_scope() {
+        let (base, _dir) = test_settings("cancel", 1, 1);
         let s = Settings {
             // gpu_wait_timeout_ms 0: the job queues until cancelled.
             job_timeout: None,
-            ..test_settings("cancel", 1, 1)
+            ..base
         };
         let _other = gpu_slot::try_acquire(&s.prefix, 1).unwrap().unwrap();
         let flag = std::sync::Arc::new(AtomicBool::new(false));
