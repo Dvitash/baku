@@ -1296,7 +1296,7 @@ impl Render {
         let n = ctx.state.renders;
         let out = app.a.dir().join(format!("sheet-{n}.png"));
         let mut p = json!({ "preset": mode, "frames": frames, "tile_width": tw, "tile_height": th,
-                            "border": border, "samples": samples, "label_position": "none", "path": out });
+                            "gutter": border, "samples": samples, "label_position": "none", "path": out });
         if let Some(k) = cols {
             p["cols"] = json!(k);
         }
@@ -1695,7 +1695,7 @@ impl AppTest for Render {
                             ("mode", g::int(0, MODES.len() as i64 - 1)),
                             ("frames", g::array(g::int(1, 6)).min_len(1).max_len(5)),
                             ("size", size()),
-                            ("border", g::int(0, 4)),
+                            ("gutter", g::int(0, 4)),
                             ("cols", g::option(g::int(1, 4))),
                             ("samples", g::int(1, 4)),
                         ],

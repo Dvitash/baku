@@ -197,7 +197,7 @@ fn markers_define_shots_and_shot_sheets_reuse_only_unchanged_tiles() {
 
     let sheet_args = |name: &str, cache: bool| {
         json!({"shots": true, "preset": "scene", "tile_width": W, "tile_height": H,
-               "cols": 3, "border": BORDER, "label_position": "none", "cache": cache,
+               "cols": 3, "gutter": BORDER, "label_position": "none", "cache": cache,
                "path": dir.join(format!("{name}.png"))})
     };
     let fresh = |call: &mut dyn FnMut(&str, Value) -> Result<Value, CommandError>, name: &str| {

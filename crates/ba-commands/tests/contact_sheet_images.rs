@@ -277,6 +277,68 @@ fn sheets_from_images_on_disk() {
         "{out}"
     );
 
+    // Per-tile labels on the images path, in grid order, and one spelling for them: a label
+    // on an images row is refused rather than ignored.
+    let labelled = ok!(
+        "render.contact_sheet",
+        json!({"images": frames_dir, "frames": [1, 2, 3], "cols": 3, "path": sheet,
+               "labels": ["alpha", "beta", "gamma"], "tile_width": 32})
+    );
+    assert_eq!(
+        labelled["labels"],
+        json!(["alpha", "beta", "gamma"]),
+        "{labelled}"
+    );
+    let cells_path = labelled["cells"].as_str().expect("cells path");
+    let cells: Value = serde_json::from_slice(&std::fs::read(cells_path).unwrap()).unwrap();
+    for (i, want) in ["alpha", "beta", "gamma"].iter().enumerate() {
+        assert_eq!(cells["cells"][i]["label"], json!(want), "tile {i}");
+    }
+
+    // Tiles nobody sized fit the look budget, with the image aspect kept and the reported
+    // size the file's own.
+    let fitted = ok!(
+        "render.contact_sheet",
+        json!({"images": frames_dir, "cols": 1, "path": sheet, "label_position": "none"})
+    );
+    let (w, h) = (
+        fitted["width"].as_u64().unwrap(),
+        fitted["height"].as_u64().unwrap(),
+    );
+    assert!(w <= 1536 && h <= 1300, "{fitted}");
+    let (fw, fh) = image::image_dimensions(&sheet).unwrap();
+    assert_eq!(
+        (fw as u64, fh as u64),
+        (w, h),
+        "reported size is the file's"
+    );
+    let (tw, th) = (
+        fitted["tile_width"].as_u64().unwrap(),
+        fitted["tile_height"].as_u64().unwrap(),
+    );
+    assert!(
+        (tw as f64 / th as f64 - 64.0 / 36.0).abs() < 0.1,
+        "aspect kept: {tw}x{th}"
+    );
+    // 12 rows of one tile: the tiles came from the grid and the budget, not a fixed size.
+    assert_eq!(fitted["rows"], 12, "{fitted}");
+
+    // A size the caller asked for is used exactly, over the budget included.
+    let exact = ok!(
+        "render.contact_sheet",
+        json!({"images": frames_dir, "cols": 1, "path": sheet, "tile_width": 900,
+               "label_position": "none"})
+    );
+    assert_eq!(exact["tile_width"], 900, "{exact}");
+    assert!(exact["height"].as_u64().unwrap() > 1300, "{exact}");
+
+    // Small images are never upscaled to fill the budget.
+    let small = ok!(
+        "render.contact_sheet",
+        json!({"images": frames_dir, "frames": [1, 2], "cols": 2, "path": sheet,
+               "label_position": "none"})
+    );
+    assert_eq!(small["tile_width"], 320, "{small}");
     // Errors.
     let mut err = |params: Value| call("render.contact_sheet", params).unwrap_err();
     let e = err(json!({"images": frames_dir, "preset": "workbench"}));
@@ -291,5 +353,17 @@ fn sheets_from_images_on_disk() {
     let e = err(json!({"images": dir.join("frames/*.exr")}));
     assert_eq!(e.code, ErrorCode::ValidationError, "{e:?}");
 
+    // The images row form that carries a label is refused, naming the one spelling.
+    let e = err(json!({"images": [{"path": frames_dir.join("frame_0001.png"), "label": "x"}]}));
+    assert_eq!(e.code, ErrorCode::ValidationError, "{e:?}");
+    assert!(e.message.contains("label is not read"), "{e:?}");
+    assert!(
+        e.fix_hint.unwrap_or_default().contains("labels"),
+        "names the one spelling"
+    );
+    // A label list of the wrong length errors instead of truncating.
+    let e = err(json!({"images": frames_dir, "frames": [1, 2], "labels": ["only-one"]}));
+    assert_eq!(e.code, ErrorCode::ValidationError, "{e:?}");
+    assert!(e.message.contains("1 entries"), "{e:?}");
     let _ = std::fs::remove_dir_all(&dir);
 }

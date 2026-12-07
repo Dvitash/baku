@@ -1674,7 +1674,7 @@ fn compose_tiles(
     tile_width: u32,
     tile_height: u32,
     cols: u32,
-    border: u32,
+    gutter: u32,
     label_scale: u32,
     label_position: ba_imaging::LabelPosition,
     title: Option<&str>,
@@ -1721,7 +1721,7 @@ fn compose_tiles(
     }
     let options = ba_imaging::ContactSheetOptions {
         cols: cols as usize,
-        border,
+        border: gutter,
         label_scale,
         cell: Some((tile_width, tile_height)),
         max_pixels: MAX_CONTACT_PIXELS,
@@ -2629,7 +2629,7 @@ pub fn handle_contact_sheet(
         None if mode == "scene" => 0,
         None => 4,
     };
-    let border = check_range("border", get_i32(params, "border")?.unwrap_or(2), 0, 32)? as u32;
+    let gutter = check_range("gutter", get_i32(params, "gutter")?.unwrap_or(2), 0, 32)? as u32;
 
     let requested_cols = get_i32(params, "cols")?.unwrap_or(0);
     let auto_cols = match &shot_plan {
@@ -2648,7 +2648,7 @@ pub fn handle_contact_sheet(
     // Unset tile sizes fill a sheet SHEET_WIDTH wide with tiles of the scene's aspect.
     let tile_width = match get_i32(params, "tile_width")? {
         Some(width) => check_range("tile_width", width, 16, 2048)? as u32,
-        None => (SHEET_WIDTH.saturating_sub(border * (cols + 1)) / cols).clamp(16, 2048),
+        None => (SHEET_WIDTH.saturating_sub(gutter * (cols + 1)) / cols).clamp(16, 2048),
     };
     let tile_height = match get_i32(params, "tile_height")? {
         Some(height) => check_range("tile_height", height, 16, 2048)? as u32,
@@ -2664,14 +2664,26 @@ pub fn handle_contact_sheet(
             ((tile_width as f64 * y as f64 / x as f64).round() as u32).clamp(16, 2048)
         }
     };
-
-    let label_scale = sheet_label_scale(params, tile_width, tile_height)?;
     let label_position = sheet_label_position(params)?;
+    // Tiles nobody sized fit the look budget however many rows the grid has.
+    let (tile_width, tile_height) = match asked_for_tile_size(params) {
+        true => (tile_width, tile_height),
+        false => fit_sheet_tiles(
+            cols,
+            rows,
+            (tile_width, tile_height),
+            gutter,
+            title,
+            sheet_label_scale(params, tile_width, tile_height)?,
+            label_position,
+        ),
+    };
+    let label_scale = sheet_label_scale(params, tile_width, tile_height)?;
     check_sheet_pixels(
         cols,
         rows,
         (tile_width, tile_height),
-        border,
+        gutter,
         title,
         label_scale,
         label_position,
@@ -2830,7 +2842,7 @@ pub fn handle_contact_sheet(
             tile_width,
             tile_height,
             cols,
-            border,
+            gutter,
             label_scale,
             label_position,
             title,
@@ -2849,7 +2861,7 @@ pub fn handle_contact_sheet(
             .collect();
         let options = ba_imaging::ContactSheetOptions {
             cols: cols as usize,
-            border,
+            border: gutter,
             label_scale,
             max_pixels: MAX_CONTACT_PIXELS,
             title: title.map(str::to_string),
@@ -2895,7 +2907,7 @@ pub fn handle_contact_sheet(
             tile_width,
             tile_height,
             cols,
-            border,
+            gutter,
             label_scale,
             label_position,
             title,
@@ -3072,6 +3084,48 @@ fn write_cells(
 /// Sheet width a contact sheet's unset tile sizes fill.
 const SHEET_WIDTH: u32 = 1024;
 
+/// The largest image a model reads at full resolution: past it the image is downscaled before
+/// it is read, so the extra pixels cost tokens and show nothing. A sheet whose tile size nobody
+/// asked for fits inside this; a tile_width or tile_height the caller passes is used exactly,
+/// and a final still (render.frame) is never resized.
+const LOOK_MAX_WIDTH: u32 = 1536;
+const LOOK_MAX_HEIGHT: u32 = 1300;
+
+/// Whether the caller sized the tiles itself, so the sheet is composed exactly as asked.
+fn asked_for_tile_size(params: &Value) -> bool {
+    ["tile_width", "tile_height"]
+        .iter()
+        .any(|key| params.get(*key).is_some_and(|v| !v.is_null()))
+}
+
+/// Tile size scaled down so the composed sheet fits the look budget: the gutters, the title
+/// strip and the label bands take their space first, and the tiles share what is left, with
+/// their aspect kept. Unchanged when the sheet already fits.
+fn fit_sheet_tiles(
+    cols: u32,
+    rows: u32,
+    (tile_width, tile_height): (u32, u32),
+    gutter: u32,
+    title: Option<&str>,
+    label_scale: u32,
+    label_position: ba_imaging::LabelPosition,
+) -> (u32, u32) {
+    let fixed_height = ba_imaging::title_strip_height(title, label_scale)
+        + rows * ba_imaging::label_band_height(label_position, label_scale)
+        + (rows + 1) * gutter;
+    let avail_width = LOOK_MAX_WIDTH.saturating_sub((cols + 1) * gutter);
+    let avail_height = LOOK_MAX_HEIGHT.saturating_sub(fixed_height);
+    let (max_tile_w, max_tile_h) = (avail_width / cols.max(1), avail_height / rows.max(1));
+    let scale = (max_tile_w as f64 / tile_width.max(1) as f64)
+        .min(max_tile_h as f64 / tile_height.max(1) as f64)
+        .min(1.0);
+    if scale >= 1.0 {
+        return (tile_width, tile_height);
+    }
+    let fit = |v: u32| ((v as f64 * scale).round() as u32).clamp(16, 2048);
+    (fit(tile_width), fit(tile_height))
+}
+
 /// Frames of an automatic sheet of an animated range without shots or several cameras.
 const AUTO_SHEET_FRAMES: i32 = 8;
 
@@ -3188,15 +3242,15 @@ fn check_sheet_pixels(
     cols: u32,
     rows: u32,
     (tile_width, tile_height): (u32, u32),
-    border: u32,
+    gutter: u32,
     title: Option<&str>,
     label_scale: u32,
     label_position: ba_imaging::LabelPosition,
 ) -> Result<(), CommandError> {
-    let sheet_w = cols * tile_width + (cols + 1) * border;
+    let sheet_w = cols * tile_width + (cols + 1) * gutter;
     let sheet_h = ba_imaging::title_strip_height(title, label_scale)
         + rows * (ba_imaging::label_band_height(label_position, label_scale) + tile_height)
-        + (rows + 1) * border;
+        + (rows + 1) * gutter;
     if sheet_w as u64 * sheet_h as u64 > MAX_CONTACT_PIXELS {
         return Err(invalid(
             format!(
@@ -3377,9 +3431,26 @@ fn resolve_sheet_images(value: &Value) -> Result<Vec<SheetImage>, CommandError> 
                 let (raw, frame) = match item {
                     Value::String(s) => (s.as_str(), None),
                     Value::Object(row) => (
-                        row.get("path").and_then(Value::as_str).ok_or_else(|| {
-                            invalid(format!("images[{i}] has no string 'path'"), usage)
-                        })?,
+                        {
+                            // One spelling for a tile's label: 'labels', aligned with the
+                            // images. A label on the row would be read by nothing. A row's
+                            // other fields are ignored on purpose, so render.sequence's
+                            // frames rows can be passed straight back.
+                            if let Some(key) = row
+                                .keys()
+                                .find(|key| ["label", "labels"].contains(&key.as_str()))
+                            {
+                                return Err(invalid(
+                                    format!(
+                                        "images[{i}].{key} is not read: a row is {{path, frame}}"
+                                    ),
+                                    "Label the tiles with 'labels', one per image in their order.",
+                                ));
+                            }
+                            row.get("path").and_then(Value::as_str).ok_or_else(|| {
+                                invalid(format!("images[{i}] has no string 'path'"), usage)
+                            })?
+                        },
                         match row.get("frame") {
                             None | Some(Value::Null) => None,
                             Some(f) => {
@@ -3598,7 +3669,7 @@ fn contact_sheet_from_images(
     let inline_thumbnail = get_bool(params, "inline_thumbnail")?.unwrap_or(false);
     let title = sheet_title(params)?;
     let (tile_width, tile_height) = sheet_image_tile_size(params, &images[0].path)?;
-    let border = check_range("border", get_i32(params, "border")?.unwrap_or(2), 0, 32)? as u32;
+    let gutter = check_range("gutter", get_i32(params, "gutter")?.unwrap_or(2), 0, 32)? as u32;
     let auto_cols = (frames.len() as f64).sqrt().ceil() as i32;
     let cols = match get_i32(params, "cols")?.unwrap_or(0) {
         n if n > 0 => n,
@@ -3608,13 +3679,26 @@ fn contact_sheet_from_images(
         .min(frames.len() as u32)
         .max(1);
     let rows = (frames.len() as u32).div_ceil(cols).max(1);
-    let label_scale = sheet_label_scale(params, tile_width, tile_height)?;
     let label_position = sheet_label_position(params)?;
+    // Tiles nobody sized fit the look budget however many rows the grid has.
+    let (tile_width, tile_height) = match asked_for_tile_size(params) {
+        true => (tile_width, tile_height),
+        false => fit_sheet_tiles(
+            cols,
+            rows,
+            (tile_width, tile_height),
+            gutter,
+            title,
+            sheet_label_scale(params, tile_width, tile_height)?,
+            label_position,
+        ),
+    };
+    let label_scale = sheet_label_scale(params, tile_width, tile_height)?;
     check_sheet_pixels(
         cols,
         rows,
         (tile_width, tile_height),
-        border,
+        gutter,
         title,
         label_scale,
         label_position,
@@ -3661,7 +3745,7 @@ fn contact_sheet_from_images(
     }
     let options = ba_imaging::ContactSheetOptions {
         cols: cols as usize,
-        border,
+        border: gutter,
         label_scale,
         cell: Some((tile_width, tile_height)),
         max_pixels: MAX_CONTACT_PIXELS,

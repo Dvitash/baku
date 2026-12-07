@@ -344,7 +344,7 @@ pub fn specs() -> Vec<CommandSpec> {
             name: "render.contact_sheet".into(),
             category: "render".into(),
             summary: "Render one labelled grid image of the scene's shots, cameras, sampled frames or still, or of the frames you ask for; with images it tiles existing frame files. Use render.sequence to write every frame.".into(),
-            description: "Source order without shots/frames/count/labels_from_markers: shots when timeline markers have cameras bound; else, when the scene has several cameras, one tile per camera at the current frame, labelled with the camera; else 8 frames sampled across the frame range when an action exists; else the current frame.\nVariant grids: one variant per frame, camera switched by camera-bound timeline markers, properties keyed CONSTANT.\nTiles are rendered with as few render calls as possible; tiling and labels are composed in Rust.\nUse render.frame for a single still.".into(),
+            description: "Source order without shots/frames/count/labels_from_markers: shots when timeline markers have cameras bound; else, when the scene has several cameras, one tile per camera at the current frame, labelled with the camera; else 8 frames sampled across the frame range when an action exists; else the current frame.\nVariant grids: one variant per frame, camera switched by camera-bound timeline markers, properties keyed CONSTANT.\nTiles are rendered with as few render calls as possible; tiling and labels are composed in Rust.\nUnset tile_width and tile_height make the sheet 1024 pixels wide with tiles of the scene's aspect, and the tiles shrink so the composed sheet fits 1536x1300 however many rows the grid has (past that an image is downscaled before it is read, so the pixels cost tokens and show nothing); a tile_width or tile_height you pass is used exactly.\nUse render.frame for a single still.".into(),
             side_effects: "Writes the sheet PNG, its cells.json sidecar and temporary per-tile files; overrides resolution (and samples, engine, simplify in the preview presets) and the current frame during the call, then restores them.".into(),
             cost_hint: "One render per tile; grows with tile count, tile size and preset.".into(),
             params_schema: json!({
@@ -394,7 +394,7 @@ pub fn specs() -> Vec<CommandSpec> {
                         "default": "scene",
                         "description": "How tiles render: scene = the scene's engine, samples, Simplify, colour management and compositor, matching render.frame of that frame at the tile size; workbench, eevee_fast and eevee_full are render.frame's preview presets. Defaults to eevee_fast when shots is true."
                     },
-                    "border": {"type": "integer", "minimum": 0, "maximum": 32, "default": 2, "description": "Dark gutter thickness between and around tiles in pixels."},
+                    "gutter": {"type": "integer", "minimum": 0, "maximum": 32, "default": 2, "description": "Gutter between the tiles, in pixels (nothing to do with a render border, which ba never sets)."},
                     "label_scale": {"type": "integer", "minimum": 0, "maximum": 16, "description": "Pixel-font scale; 0 auto-sizes from the tile dimensions. Custom labels shrink to half, then clip with '..' to fit the tile width."},
                     "labels": {
                         "type": "array",

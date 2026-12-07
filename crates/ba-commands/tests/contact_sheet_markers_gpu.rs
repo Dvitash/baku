@@ -69,7 +69,7 @@ fn contact_sheet_tiles_follow_camera_markers_and_label_from_markers() {
         &mut ctx,
         &json!({
             "frames": [1, 2, 3], "cols": 3, "tile_width": 160, "tile_height": 90,
-            "border": 2, "preset": "workbench", "samples": 1,
+            "gutter": 2, "preset": "workbench", "samples": 1,
             "labels_from_markers": true, "title": "Camera markers",
             "path": out.to_string_lossy()
         }),
@@ -108,7 +108,7 @@ fn contact_sheet_tiles_follow_camera_markers_and_label_from_markers() {
         &mut ctx,
         &json!({
             "frames": [1, 2], "cols": 2, "tile_width": 160, "tile_height": 90,
-            "border": 2, "preset": "workbench", "samples": 1,
+            "gutter": 2, "preset": "workbench", "samples": 1,
             "labels": ["a", "b"], "label_scale": 2, "label_position": "above",
             "path": above_out.to_string_lossy()
         }),
