@@ -89,6 +89,11 @@ impl Globals {
         Duration::from_millis(self.timeout_ms.max(1))
     }
 
+    /// The timeout when `--timeout` was passed on this command line.
+    pub fn explicit_timeout(&self) -> Option<Duration> {
+        self.timeout_explicit.then(|| self.timeout())
+    }
+
     /// Socket timeout for one request.
     ///
     /// `job.wait` legitimately blocks for its own `timeout_ms` (default 600 s,

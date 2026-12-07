@@ -46,7 +46,8 @@ pub fn help(globals: &Globals) -> i32 {
     text.push_str(
         "  ba commands | search <words> | describe <cmd> [--full] [--json] | describe --errors\n",
     );
-    text.push_str("  ba daemon <start|stop|status|restart|list> [NAME | --all]\n");
+    text.push_str("  ba daemon <start|stop|status|restart|list> [NAME | --all]   stop waits until the processes\n");
+    text.push_str("    exited (--timeout, default 15 s; --kill then SIGTERMs/SIGKILLs the session's own processes)\n");
     text.push_str("  ba job <list|status|wait|cancel> | pool <status|scale|prewarm> | config <get|set|reset>\n");
     text.push_str("  ba mcp [--no-output-schema]\n\n");
     text.push_str("Parameters:\n");

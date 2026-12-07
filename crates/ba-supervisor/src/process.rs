@@ -34,6 +34,71 @@ fn proc_state(pid: u32) -> Option<String> {
     rest.split_whitespace().next().map(ToString::to_string)
 }
 
+/// True until every thread of pid has exited. Unlike pid_alive, a leader that already
+/// exited (zombie) while other threads still tear down counts as running: the process
+/// still holds its memory, GPU and files until the last thread is gone.
+pub fn process_running(pid: u32) -> bool {
+    if pid == 0 {
+        return false;
+    }
+    match proc_state(pid).as_deref() {
+        None => false,
+        Some("Z" | "X" | "x") => {
+            let threads = std::fs::read_dir(format!("/proc/{pid}/task"))
+                .map(|tasks| tasks.count())
+                .unwrap_or(0);
+            if threads > 1 {
+                return true;
+            }
+            reap_pid(pid);
+            false
+        }
+        Some(_) => true,
+    }
+}
+
+/// Wall-clock start time of pid in unix seconds (field 22 of /proc/<pid>/stat plus the
+/// boot time).
+pub fn process_started_unix(pid: u32) -> Option<f64> {
+    let stat = std::fs::read_to_string(format!("/proc/{pid}/stat")).ok()?;
+    let (_, rest) = stat.rsplit_once(')')?;
+    let ticks: f64 = rest.split_whitespace().nth(19)?.parse().ok()?;
+    let btime: f64 = std::fs::read_to_string("/proc/stat")
+        .ok()?
+        .lines()
+        .find_map(|line| line.strip_prefix("btime "))?
+        .trim()
+        .parse()
+        .ok()?;
+    let hz = unsafe { libc::sysconf(libc::_SC_CLK_TCK) };
+    (hz > 0).then(|| btime + ticks / hz as f64)
+}
+
+/// SIGTERM pid's whole thread group, escalating to SIGKILL after grace; works on a
+/// process whose leader already exited. Returns true when every thread is gone.
+pub fn terminate_process(pid: u32, grace: Duration) -> bool {
+    let wait = |timeout: Duration| {
+        let deadline = Instant::now() + timeout;
+        while process_running(pid) && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        !process_running(pid)
+    };
+    if !process_running(pid) {
+        return true;
+    }
+    unsafe {
+        libc::kill(pid as libc::pid_t, libc::SIGTERM);
+    }
+    if wait(grace) {
+        return true;
+    }
+    unsafe {
+        libc::kill(pid as libc::pid_t, libc::SIGKILL);
+    }
+    wait(Duration::from_secs(2))
+}
+
 /// Best-effort non-blocking reap. Returns true when the child was reaped or is
 /// not our direct child (ECHILD); false while the process is still exiting.
 fn reap_pid(pid: u32) -> bool {

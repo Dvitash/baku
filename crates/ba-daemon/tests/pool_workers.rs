@@ -347,6 +347,63 @@ fn pool_workers_idle_out_with_their_session() {
     wait_dead(worker, "worker of the idle session");
 }
 
+#[test]
+fn stop_waits_for_busy_pool_workers() {
+    let tmp = Tmp::new("stopwait");
+    let manager = manager(&tmp.0, json!({"max_workers": 2, "idle_shutdown_secs": 120}));
+    let _cleanup = Cleanup(manager.clone());
+    let session = format!("{PREFIX}-stop");
+    let client = manager.ensure_running(&session).expect("session daemon");
+    call(&client, "python.exec", json!({"code": SCENE}));
+    // Long enough that the workers are mid-render when the stop arrives; one thread each.
+    call(
+        &client,
+        "python.exec",
+        json!({"code": "sc = bpy.context.scene
+sc.frame_end = 2000
+sc.render.threads_mode = 'FIXED'
+sc.render.threads = 1"}),
+    );
+    let pids = worker_pids(&call(&client, "pool.scale", json!({"size": 2})));
+    let owner = manager.read_record(&session).unwrap().pid;
+    let job = client
+        .call(
+            "render.sequence",
+            json!({"out_dir": tmp.0.join("busy"), "workers": 2, "background": true}),
+        )
+        .unwrap();
+    assert_eq!(job["accepted"], true, "{job}");
+    let deadline = std::time::Instant::now() + Duration::from_secs(60);
+    while !call(&client, "pool.status", json!({}))["workers"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .all(|w| !w["current_job"].is_null())
+    {
+        assert!(
+            std::time::Instant::now() < deadline,
+            "workers never got busy"
+        );
+        std::thread::sleep(Duration::from_millis(100));
+    }
+
+    let outcome = manager
+        .stop_with(&session, Duration::from_secs(15), false)
+        .unwrap();
+    assert!(outcome.was_running, "{outcome:?}");
+    assert!(outcome.stopped, "{outcome:?}");
+    assert_eq!(outcome.pid, Some(owner));
+    assert_eq!(outcome.workers_stopped, 2, "{outcome:?}");
+    assert_eq!(outcome.workers_running, 0, "{outcome:?}");
+    for pid in pids.iter().chain([&owner]) {
+        assert!(
+            !Path::new(&format!("/proc/{pid}")).exists(),
+            "pid {pid} still runs after stopped: true"
+        );
+    }
+    assert!(manager.list_records().is_empty());
+}
+
 /// SIGKILL without a libc dependency in this test crate.
 unsafe fn libc_kill(pid: u32) {
     let status = std::process::Command::new("kill")

@@ -6,9 +6,20 @@
 use crate::args::Globals;
 use crate::error::CliError;
 use ba_protocol::{BaConfig, ErrorCode};
-use ba_supervisor::{SessionManager, SessionStatus, SupervisorError};
+use ba_supervisor::{SessionManager, SessionStatus, StopOutcome, SupervisorError};
 use serde_json::{Value, json};
 use std::path::{Path, PathBuf};
+use std::time::Duration;
+
+/// How long `ba daemon stop` waits for a session's processes to exit (`--timeout` overrides).
+pub const STOP_WAIT: Duration = Duration::from_secs(15);
+
+/// How `ba daemon stop` waits: up to `wait`, then SIGTERM/SIGKILL with `kill`.
+#[derive(Debug, Clone, Copy)]
+pub struct StopWait {
+    pub wait: Duration,
+    pub kill: bool,
+}
 
 pub struct Paths {
     pub root: Option<PathBuf>,
@@ -152,23 +163,54 @@ pub fn ensure_session(paths: &Paths, name: &str, allow_start: bool) -> Result<Se
     })
 }
 
-pub fn stop_session(paths: &Paths, name: &str) -> Result<Value, CliError> {
-    let mgr = paths.manager();
-    let stopped = mgr.stop(name).map_err(map_sup_err)?;
-    Ok(json!({
+/// `stopped: true` only once the daemon and its pool workers have exited; a daemon still
+/// exiting when the wait ends is reported as `state: "stopping"` with its pid.
+fn stop_json(name: &str, outcome: &StopOutcome, how: StopWait) -> Value {
+    let mut out = json!({
         "session_id": name,
-        "stopped": stopped,
-    }))
+        "stopped": outcome.stopped,
+    });
+    if outcome.workers_stopped > 0 {
+        out["workers_stopped"] = outcome.workers_stopped.into();
+    }
+    if outcome.was_running {
+        out["elapsed_ms"] = ((outcome.elapsed.as_secs_f64() * 10_000.0).round() / 10.0).into();
+    }
+    if outcome.was_running && !outcome.stopped {
+        out["state"] = "stopping".into();
+        out["pid"] = outcome.pid.into();
+        if outcome.workers_running > 0 {
+            out["workers_running"] = outcome.workers_running.into();
+        }
+        let kill = if how.kill {
+            String::new()
+        } else {
+            " or add --kill to SIGTERM, then SIGKILL its processes".to_string()
+        };
+        out["hint"] = format!(
+            "Session '{name}' is still exiting after {:.0} s. Run 'ba daemon stop --session {name}' again to keep waiting{kill}.",
+            how.wait.as_secs_f64()
+        )
+        .into();
+    }
+    out
 }
 
-pub fn stop_default_or_hint(paths: &Paths) -> Result<Value, CliError> {
+pub fn stop_session(paths: &Paths, name: &str, how: StopWait) -> Result<Value, CliError> {
     let mgr = paths.manager();
-    let stopped = mgr.stop("default").map_err(map_sup_err)?;
-    if stopped {
-        return Ok(json!({
-            "session_id": "default",
-            "stopped": true,
-        }));
+    let outcome = mgr
+        .stop_with(name, how.wait, how.kill)
+        .map_err(map_sup_err)?;
+    Ok(stop_json(name, &outcome, how))
+}
+
+pub fn stop_default_or_hint(paths: &Paths, how: StopWait) -> Result<Value, CliError> {
+    let mgr = paths.manager();
+    let outcome = mgr
+        .stop_with("default", how.wait, how.kill)
+        .map_err(map_sup_err)?;
+    if outcome.was_running {
+        return Ok(stop_json("default", &outcome, how));
     }
     let running: Vec<String> = mgr
         .list_sessions()
@@ -194,19 +236,18 @@ pub fn stop_default_or_hint(paths: &Paths) -> Result<Value, CliError> {
     }))
 }
 
-pub fn stop_all_sessions(paths: &Paths) -> Result<Value, CliError> {
+pub fn stop_all_sessions(paths: &Paths, how: StopWait) -> Result<Value, CliError> {
     let mgr = paths.manager();
     let mut results = Vec::new();
     let mut stopped_count = 0usize;
     for rec in mgr.list_records() {
-        let stopped = mgr.stop(&rec.session_id).map_err(map_sup_err)?;
-        if stopped {
+        let outcome = mgr
+            .stop_with(&rec.session_id, how.wait, how.kill)
+            .map_err(map_sup_err)?;
+        if outcome.stopped {
             stopped_count += 1;
         }
-        results.push(json!({
-            "session_id": rec.session_id,
-            "stopped": stopped,
-        }));
+        results.push(stop_json(&rec.session_id, &outcome, how));
     }
     Ok(json!({
         "all": true,

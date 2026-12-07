@@ -1240,6 +1240,7 @@ fn main() {
         .expect("nonblocking stub listener");
     let pid = std::process::id();
     let mut opened = String::from("null");
+    let mut ignore_shutdown = false;
     let mut last_activity = Instant::now();
     loop {
         let mut stream = match listener.accept() {
@@ -1275,6 +1276,12 @@ fn main() {
                     respond(&mut stream, &id, &format!(
                         "{{\"name\":\"snap-0001\",\"path\":\"{}\"}}", path.display()));
                 }
+                // A daemon stuck in its shutdown: it says bye and keeps running.
+                "test.ignore_shutdown" => {
+                    ignore_shutdown = true;
+                    respond(&mut stream, &id, "{}");
+                }
+                "session.shutdown" if ignore_shutdown => respond(&mut stream, &id, "{\"bye\":true}"),
                 "session.shutdown" => {
                     respond(&mut stream, &id, "{\"bye\":true}");
                     let _ = std::fs::remove_file(&socket);
@@ -1583,6 +1590,95 @@ fn cli_recovers_when_the_dying_daemon_drops_the_first_request() {
 
     let stop = ok_json(&run(&["--session", &session, "daemon", "stop"]));
     assert_eq!(stop["stopped"], true);
+}
+
+#[test]
+fn daemon_stop_reports_stopped_only_once_the_process_is_gone() {
+    let runtime = TempDir::new("stopwait");
+    let run = stub_runner(runtime.path());
+    let session = format!("teartest-fix-r2-daemon-stop{}", std::process::id());
+    let _daemons = StubDaemons::new(runtime.path()).session(&session);
+
+    // A plain session: stopped once its process has exited, with how long that took.
+    ok_json(&run(&["--session", &session, "daemon", "start"]));
+    let pid = record_pid(runtime.path(), &session);
+    let stop = ok_json(&run(&["daemon", "stop", "--session", &session]));
+    assert_eq!(stop["stopped"], true, "{stop}");
+    assert!(stop["elapsed_ms"].as_f64().unwrap() >= 0.0, "{stop}");
+    assert!(stop.get("workers_stopped").is_none(), "{stop}");
+    assert!(stop.get("state").is_none(), "{stop}");
+    assert!(
+        !Path::new(&format!("/proc/{pid}")).exists(),
+        "pid {pid} still runs"
+    );
+
+    // A daemon that ignores session.shutdown: still "stopping" when the wait ends, its
+    // record kept for the next stop; --kill then ends it.
+    ok_json(&run(&["--session", &session, "daemon", "start"]));
+    let stuck = record_pid(runtime.path(), &session);
+    raw_call(runtime.path(), &session, "test.ignore_shutdown");
+    let started = Instant::now();
+    let stop = ok_json(&run(&[
+        "daemon",
+        "stop",
+        "--session",
+        &session,
+        "--timeout",
+        "1s",
+    ]));
+    assert!(
+        started.elapsed() < Duration::from_secs(8),
+        "the wait is bounded"
+    );
+    assert_eq!(stop["stopped"], false, "{stop}");
+    assert_eq!(stop["state"], "stopping", "{stop}");
+    assert_eq!(stop["pid"], stuck, "{stop}");
+    assert!(stop["hint"].as_str().unwrap().contains("--kill"), "{stop}");
+    assert!(Path::new(&format!("/proc/{stuck}")).exists());
+    assert_eq!(record_pid(runtime.path(), &session), stuck);
+    let killed = ok_json(&run(&[
+        "daemon",
+        "stop",
+        "--session",
+        &session,
+        "--timeout",
+        "1s",
+        "--kill",
+    ]));
+    assert_eq!(killed["stopped"], true, "{killed}");
+    assert!(!Path::new(&format!("/proc/{stuck}")).exists());
+
+    // A daemon already exiting (leader thread gone, another one still tearing down) no
+    // longer answers a ping and used to be reported as not running: it is "stopping"
+    // until its last thread is gone.
+    ok_json(&run(&["--session", &session, "daemon", "start"]));
+    let exiting = record_pid(runtime.path(), &session);
+    raw_call(runtime.path(), &session, "test.zombie");
+    assert!(
+        wait_dead(exiting, Duration::from_secs(5)),
+        "leader not a zombie"
+    );
+    let stop = ok_json(&run(&[
+        "daemon",
+        "stop",
+        "--session",
+        &session,
+        "--timeout",
+        "500ms",
+    ]));
+    assert_eq!(stop["state"], "stopping", "{stop}");
+    assert_eq!(stop["pid"], exiting, "{stop}");
+    let killed = ok_json(&run(&["daemon", "stop", "--session", &session, "--kill"]));
+    assert_eq!(killed["stopped"], true, "{killed}");
+    assert!(!Path::new(&format!("/proc/{exiting}")).exists());
+
+    // Nothing left: not running, nothing to wait for.
+    let again = ok_json(&run(&["daemon", "stop", "--session", &session]));
+    assert_eq!(again, json!({"session_id": session, "stopped": false}));
+    assert_eq!(
+        error_code(&run(&["daemon", "status", "--session", &session, "--kill"])),
+        "PARSE_ERROR"
+    );
 }
 
 #[test]

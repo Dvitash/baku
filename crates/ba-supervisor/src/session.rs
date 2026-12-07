@@ -18,7 +18,10 @@ use crate::paths::{
     ensure_private_dir, resolve_runtime_root, short_socket_root, socket_path_for, tail_file,
     validate_session_id,
 };
-use crate::process::{FileLock, pid_alive, process_is_our_daemon, terminate_pid, wait_pid_exit};
+use crate::process::{
+    FileLock, pid_alive, process_is_our_daemon, process_running, process_started_unix,
+    terminate_pid, terminate_process,
+};
 use ba_protocol::shm::shm_base_dir;
 use ba_protocol::transport::{self, Stream};
 use ba_protocol::{BaConfig, CommandError, ErrorCode, Request, Response, read_frame, write_frame};
@@ -40,6 +43,8 @@ pub const DEFAULT_SESSION: &str = "default";
 const DEFAULT_BOOT_TIMEOUT: Duration = Duration::from_secs(20);
 const DEFAULT_CALL_TIMEOUT: Duration = Duration::from_secs(120);
 const LOG_TAIL_BYTES: usize = 4000;
+/// How long stop() waits for a session to exit before it terminates what is left.
+const STOP_GRACE: Duration = Duration::from_secs(5);
 
 static UNIQUE: AtomicU64 = AtomicU64::new(1);
 
@@ -61,6 +66,22 @@ pub struct SessionRecord {
     /// Session that owns this worker: stopping the owner stops it too.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub owner: Option<String>,
+}
+
+/// What SessionManager::stop_with did.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct StopOutcome {
+    /// A daemon for the session was running (or still exiting) when the stop began.
+    pub was_running: bool,
+    /// The daemon and every pool worker it had have exited.
+    pub stopped: bool,
+    /// The daemon's pid, when one was running.
+    pub pid: Option<u32>,
+    /// Pool workers of the session that were running and have exited.
+    pub workers_stopped: usize,
+    /// Pool workers still running when the wait ended.
+    pub workers_running: usize,
+    pub elapsed: Duration,
 }
 
 /// Lifecycle state reported by SessionManager::status.
@@ -1014,56 +1035,126 @@ impl SessionManager {
     }
 
     pub fn stop(&self, session_id: &str) -> Result<bool> {
+        self.stop_with(session_id, STOP_GRACE, true)
+            .map(|outcome| outcome.was_running)
+    }
+
+    /// Stop a session and wait up to `wait` until its daemon and its pool workers have
+    /// all exited. The daemon is asked to shut down (it cancels its running job and stops
+    /// its workers); with `kill`, whatever still runs when `wait` expires gets SIGTERM,
+    /// then SIGKILL. A daemon that is still exiting keeps its record, so the next stop
+    /// finds and waits for it again.
+    pub fn stop_with(&self, session_id: &str, wait: Duration, kill: bool) -> Result<StopOutcome> {
         validate_session_id(session_id)?;
         let _lock = self.lock(session_id)?;
-        self.stop_unlocked(session_id)
+        self.stop_unlocked_with(session_id, wait, kill)
     }
 
     fn stop_unlocked(&self, session_id: &str) -> Result<bool> {
+        self.stop_unlocked_with(session_id, STOP_GRACE, true)
+            .map(|outcome| outcome.was_running)
+    }
+
+    fn stop_unlocked_with(
+        &self,
+        session_id: &str,
+        wait: Duration,
+        kill: bool,
+    ) -> Result<StopOutcome> {
+        let started = Instant::now();
         if let Ok(mut snapshots) = self.snapshots.lock() {
             snapshots.remove(session_id);
         }
         let Some(record) = self.read_record(session_id) else {
             self.remove_dead_shm_dirs(session_id);
-            self.stop_owned_by(session_id);
-            return Ok(false);
+            let workers_stopped = self.stop_owned_by(session_id);
+            return Ok(StopOutcome {
+                workers_stopped,
+                elapsed: started.elapsed(),
+                ..StopOutcome::default()
+            });
         };
-        let alive = pid_alive(record.pid);
-        let healthy = alive
+        // An exiting daemon (socket gone, leader thread a zombie) no longer answers a
+        // ping but still runs until its last thread has torn down.
+        let running = self.record_running(&record);
+        let healthy = running
             && self
                 .probe(&record, Duration::from_secs(1), Some(session_id))
                 .is_some();
-        let ours = alive && process_is_our_daemon(record.pid, &record.socket_path);
-        let was_running = healthy || ours;
-
-        if was_running {
-            if healthy {
-                let _ = exchange_value(
-                    &record.socket_path,
-                    &record.token,
-                    "session.shutdown",
-                    json!({}),
-                    Duration::from_secs(3),
-                );
-            }
-            let grace = if healthy { 5.0 } else { 2.0 };
-            if !wait_pid_exit(record.pid, Duration::from_secs_f64(grace)) && ours {
-                terminate_pid(record.pid, Duration::from_secs(3));
+        let workers: Vec<u32> = self
+            .owned_records(session_id)
+            .iter()
+            .filter(|worker| self.record_running(worker))
+            .map(|worker| worker.pid)
+            .collect();
+        if healthy {
+            let _ = exchange_value(
+                &record.socket_path,
+                &record.token,
+                "session.shutdown",
+                json!({}),
+                Duration::from_secs(3),
+            );
+        }
+        let deadline = started + wait;
+        let mut exited = !running || wait_until(deadline, || !process_running(record.pid));
+        if !exited && kill {
+            exited = terminate_process(record.pid, Duration::from_secs(3));
+        }
+        if exited {
+            self.cleanup_files(&record, false);
+            self.remove_dead_shm_dirs(session_id);
+            // The daemon stops its workers as it exits; this covers one that could not.
+            self.stop_owned_by(session_id);
+            wait_until(deadline, || {
+                !workers.iter().any(|pid| process_running(*pid))
+            });
+            if kill {
+                for pid in &workers {
+                    terminate_process(*pid, Duration::from_secs(3));
+                }
             }
         }
-        self.cleanup_files(&record, false);
-        self.remove_dead_shm_dirs(session_id);
-        self.stop_owned_by(session_id);
-        Ok(was_running)
+        let workers_left = workers.iter().filter(|pid| process_running(**pid)).count();
+        Ok(StopOutcome {
+            was_running: running || healthy,
+            stopped: (running || healthy) && exited && workers_left == 0,
+            pid: running.then_some(record.pid),
+            workers_stopped: workers.len() - workers_left,
+            workers_running: workers_left,
+            elapsed: started.elapsed(),
+        })
+    }
+
+    /// The record's pid still runs and is the daemon the record names: its argv names
+    /// the record's socket, or (once an exiting process has dropped its argv) it started
+    /// when the record was written, so a reused pid is never mistaken for it.
+    fn record_running(&self, record: &SessionRecord) -> bool {
+        if !process_running(record.pid) {
+            return false;
+        }
+        if process_is_our_daemon(record.pid, &record.socket_path) {
+            return true;
+        }
+        let slack = self.boot_timeout.as_secs_f64() + 30.0;
+        process_started_unix(record.pid).is_some_and(|started| {
+            started <= record.started_at + 30.0 && started >= record.started_at - slack
+        })
+    }
+
+    fn owned_records(&self, owner: &str) -> Vec<SessionRecord> {
+        self.list_records()
+            .into_iter()
+            .filter(|record| record.owner.as_deref() == Some(owner) && record.session_id != owner)
+            .collect()
     }
 
     /// Stop every pool worker whose record names `owner`, and only those. The owner's
     /// daemon stops its workers itself when it shuts down; this also covers an owner that
     /// was killed or did not finish in time. Returns how many workers were running.
     pub fn stop_owned_by(&self, owner: &str) -> usize {
-        self.list_records()
+        self.owned_records(owner)
             .into_iter()
-            .filter(|record| record.owner.as_deref() == Some(owner) && record.session_id != owner)
             .filter(|record| self.stop(&record.session_id).unwrap_or(false))
             .count()
     }
@@ -1380,6 +1471,19 @@ fn hex(bytes: &[u8]) -> String {
         let _ = write!(out, "{byte:02x}");
     }
     out
+}
+
+/// Poll `done` every 10 ms until it holds or `deadline` passes; returns its last value.
+fn wait_until(deadline: Instant, mut done: impl FnMut() -> bool) -> bool {
+    loop {
+        if done() {
+            return true;
+        }
+        if Instant::now() >= deadline {
+            return false;
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    }
 }
 
 fn now_unix() -> f64 {

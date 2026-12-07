@@ -241,6 +241,7 @@ fn run_daemon(globals: &Globals, args: &[String]) -> i32 {
     let mut operation: Option<String> = None;
     let mut name: Option<String> = None;
     let mut all = false;
+    let mut kill = false;
     for arg in args {
         if arg == "--json" {
             continue;
@@ -249,9 +250,13 @@ fn run_daemon(globals: &Globals, args: &[String]) -> i32 {
             all = true;
             continue;
         }
+        if arg == "--kill" {
+            kill = true;
+            continue;
+        }
         if arg.starts_with('-') {
             let error = CliError::parse(format!("unknown flag '{arg}' for daemon")).with_hint(
-                "Usage: ba daemon <start|stop|status|restart|list> [NAME] [--session NAME] [--all]",
+                "Usage: ba daemon <start|stop|status|restart|list> [NAME] [--session NAME] [--all] [--kill]",
             );
             out::print_error(&error, globals.pretty);
             return error.exit;
@@ -300,21 +305,34 @@ fn run_daemon(globals: &Globals, args: &[String]) -> i32 {
         }
     }
 
+    if kill && operation != "stop" {
+        let error = CliError::parse(format!(
+            "--kill is only supported for 'ba daemon stop', not '{operation}'"
+        ));
+        out::print_error(&error, globals.pretty);
+        return error.exit;
+    }
+
     let explicit_session = name.is_some() || globals.has_explicit_session();
     let name = name.unwrap_or_else(|| globals.session_name());
+    let how = session::StopWait {
+        wait: globals.explicit_timeout().unwrap_or(session::STOP_WAIT),
+        kill,
+    };
 
     let result: Result<Value, CliError> = match operation.as_str() {
         "list" => Ok(session::list_sessions(&paths)),
         "start" => session::ensure_session(&paths, &name, true)
             .and_then(|_| session::session_status(&paths, &name)),
         "status" => session::session_status(&paths, &name),
-        "stop" if all => session::stop_all_sessions(&paths),
-        "stop" if !explicit_session => session::stop_default_or_hint(&paths),
-        "stop" => session::stop_session(&paths, &name),
-        "restart" => session::stop_session(&paths, &name).and_then(|_| {
-            session::ensure_session(&paths, &name, true)
-                .and_then(|_| session::session_status(&paths, &name))
-        }),
+        "stop" if all => session::stop_all_sessions(&paths, how),
+        "stop" if !explicit_session => session::stop_default_or_hint(&paths, how),
+        "stop" => session::stop_session(&paths, &name, how),
+        "restart" => session::stop_session(&paths, &name, session::StopWait { kill: true, ..how })
+            .and_then(|_| {
+                session::ensure_session(&paths, &name, true)
+                    .and_then(|_| session::session_status(&paths, &name))
+            }),
         other => Err(
             CliError::parse(format!("unknown daemon operation '{other}'"))
                 .with_hint("Use start, stop, status, restart or list."),
