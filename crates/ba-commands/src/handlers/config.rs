@@ -44,6 +44,7 @@ pub const KEYS: &[&str] = &[
     "gpu_slot_prefix",
     "gpu_slots_for_cpu_renders",
     "gpu_wait_timeout_ms",
+    "script_max_source_bytes",
 ];
 
 /// Environment variable -> config key overrides, applied on top of the file.
@@ -74,6 +75,10 @@ pub const ENV_KEYS: &[(&str, &str)] = &[
         "gpu_slots_for_cpu_renders",
     ),
     ("BLENDER_AGENT_GPU_WAIT_TIMEOUT_MS", "gpu_wait_timeout_ms"),
+    (
+        "BLENDER_AGENT_SCRIPT_MAX_SOURCE_BYTES",
+        "script_max_source_bytes",
+    ),
 ];
 
 /// Upper bound for config.gl_shader_cache_size (64 GiB).
@@ -195,7 +200,8 @@ fn parse_env_value(key: &str, raw: &str) -> Option<Value> {
         | "gl_shader_cache_size"
         | "gpu_slots"
         | "gpu_min_free_mib"
-        | "gpu_wait_timeout_ms" => raw.trim().parse::<u64>().ok().map(|n| json!(n)),
+        | "gpu_wait_timeout_ms"
+        | "script_max_source_bytes" => raw.trim().parse::<u64>().ok().map(|n| json!(n)),
         "prewarm_shaders" | "python_health" | "gpu_slots_for_cpu_renders" => {
             match raw.trim().to_ascii_lowercase().as_str() {
                 "1" | "true" | "yes" | "on" => Some(json!(true)),
@@ -307,6 +313,14 @@ pub fn apply_update(cfg: &mut BaConfig, key: &str, value: &Value) -> Result<(), 
         }
         "gpu_slots_for_cpu_renders" => cfg.gpu_slots_for_cpu_renders = as_boolean(key, value)?,
         "gpu_wait_timeout_ms" => cfg.gpu_wait_timeout_ms = as_number(key, value, 0, 86_400_000)?,
+        "script_max_source_bytes" => {
+            cfg.script_max_source_bytes = as_number(
+                key,
+                value,
+                1,
+                ba_protocol::config::SCRIPT_MAX_SOURCE_BYTES_CEILING,
+            )?
+        }
         other => {
             return Err(CommandError::new(
                 ErrorCode::ValidationError,

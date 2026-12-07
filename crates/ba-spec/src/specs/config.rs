@@ -1,7 +1,7 @@
 use crate::schema::{CommandExample, CommandPlane, CommandSpec};
 use serde_json::{Value, json};
 
-const CONFIG_KEYS: [&str; 20] = [
+const CONFIG_KEYS: [&str; 21] = [
     "gpu",
     "default_engine",
     "cycles_device",
@@ -22,6 +22,7 @@ const CONFIG_KEYS: [&str; 20] = [
     "gpu_slot_prefix",
     "gpu_slots_for_cpu_renders",
     "gpu_wait_timeout_ms",
+    "script_max_source_bytes",
 ];
 
 fn config_properties() -> Value {
@@ -139,6 +140,13 @@ fn config_properties() -> Value {
             "maximum": 86400000,
             "default": 60000,
             "description": "Longest a synchronous render waits for a GPU slot or gpu_min_free_mib before failing with TIMEOUT (details.reason GPU_BUSY, free vs required MiB). Background jobs keep waiting (stage gpu_wait) until job.cancel. 0 = only default_timeout_ms. Env BLENDER_AGENT_GPU_WAIT_TIMEOUT_MS."
+        },
+        "script_max_source_bytes": {
+            "type": "integer",
+            "minimum": 1,
+            "maximum": 8388608,
+            "default": 1048576,
+            "description": "Default cap in bytes on a script.run program's source (UTF-8), up to 8 MiB; script.run max_source_bytes overrides it per call. Env BLENDER_AGENT_SCRIPT_MAX_SOURCE_BYTES."
         }
     })
 }

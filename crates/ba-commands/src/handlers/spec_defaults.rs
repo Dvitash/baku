@@ -27,6 +27,7 @@ fn effective_default(command: &str, param: &str, config: &BaConfig) -> Option<Va
         ("script.run", "timeout_ms") => json!(script::timeout_ms(&none, config)),
         ("script.run", "max_heap_mb") => json!(script::max_heap_mb(&none)),
         ("script.run", "max_output_bytes") => json!(script::max_output_bytes(&none)),
+        ("script.run", "max_source_bytes") => json!(script::max_source_bytes(&none, config)),
         _ => return None,
     })
 }

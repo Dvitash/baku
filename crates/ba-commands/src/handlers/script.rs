@@ -28,6 +28,16 @@ pub fn max_heap_mb(params: &Value) -> u64 {
         .max(1)
 }
 
+/// The cap on the program's source in bytes: max_source_bytes, else
+/// config.script_max_source_bytes.
+pub fn max_source_bytes(params: &Value, config: &BaConfig) -> u64 {
+    params
+        .get("max_source_bytes")
+        .and_then(Value::as_u64)
+        .unwrap_or(config.script_max_source_bytes)
+        .clamp(1, ba_protocol::config::SCRIPT_MAX_SOURCE_BYTES_CEILING)
+}
+
 /// The cap on the bytes of logs and result kept.
 pub fn max_output_bytes(params: &Value) -> u64 {
     params
@@ -165,11 +175,33 @@ mod vm {
             .unwrap_or_default()
             .to_string();
         let data = params.get("params").cloned().unwrap_or_else(|| json!({}));
+        let max_source = super::max_source_bytes(params, ctx.config);
+        if code.len() as u64 > max_source {
+            let configured = params.get("max_source_bytes").is_some();
+            return Err(CommandError::new(
+                ErrorCode::ValidationError,
+                format!(
+                    "script.run: the program is {} bytes, over max_source_bytes {max_source}{}",
+                    code.len(),
+                    if configured {
+                        ""
+                    } else {
+                        " (config.script_max_source_bytes)"
+                    }
+                ),
+            )
+            .with_hint(format!(
+                "Pass max_source_bytes (up to {}) or raise config.script_max_source_bytes.",
+                ba_protocol::config::SCRIPT_MAX_SOURCE_BYTES_CEILING
+            ))
+            .with_details(json!({"bytes": code.len(), "max_source_bytes": max_source})));
+        }
         let limits = Limits {
             timeout_ms: Some(super::timeout_ms(params, ctx.config)),
             max_heap_bytes: Some(super::max_heap_mb(params) << 20),
             max_output_bytes: Some(super::max_output_bytes(params) as usize),
             max_value_depth: Some(MAX_VALUE_DEPTH),
+            max_source_bytes: Some(max_source as usize),
             ..Limits::default()
         };
         // Every command with a handler, except those that need the socket or would recurse.
