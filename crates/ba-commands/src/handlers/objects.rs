@@ -1262,6 +1262,50 @@ fn typed_number(key: &str, ty: &Value, value: &Value) -> Result<Value, CommandEr
     }
 }
 
+/// UI bounds a custom property keeps only in its own number type (Blender reads FLOAT bounds as
+/// doubles and INT bounds as integers, and drops the others), so they are sent in the
+/// property's type. A property is FLOAT when its type says so, or without a type when its
+/// value or a bound is not a whole number (bounds of -0.5 make no sense on an INT); INT bounds
+/// must be whole.
+pub(crate) fn fit_bounds(
+    key: &str,
+    value: Value,
+    mut meta: serde_json::Map<String, Value>,
+    explicit: Option<&str>,
+) -> Result<(Value, Value), CommandError> {
+    const BOUNDS: [&str; 4] = ["min", "max", "soft_min", "soft_max"];
+    let Some(number) = value.as_f64() else {
+        return Ok((value, Value::Object(meta)));
+    };
+    let fractional = |v: &Value| v.as_f64().is_some_and(|f| f.fract() != 0.0);
+    let float = match explicit {
+        Some(ty) => ty == "FLOAT",
+        None => {
+            value.is_f64() && value.as_i64().is_none()
+                || BOUNDS.iter().any(|b| meta.get(*b).is_some_and(fractional))
+        }
+    };
+    for bound in BOUNDS {
+        let Some(v) = meta.get(bound).and_then(Value::as_f64) else {
+            continue;
+        };
+        let fitted = if float {
+            json!(v)
+        } else if v.fract() == 0.0 {
+            json!(v as i64)
+        } else {
+            return Err(validation(format!(
+                "Custom property '{key}': {bound} {v} is not a whole number, but the property is INT"
+            ))
+            .with_hint("Give the property type \"FLOAT\", or whole-number bounds.")
+            .with_details(json!({"key": key, bound: v})));
+        };
+        meta.insert(bound.to_string(), fitted);
+    }
+    let value = if float { json!(number) } else { value };
+    Ok((value, Value::Object(meta)))
+}
+
 fn plan_custom_props(props: &Value) -> Result<Vec<CustomProp>, CommandError> {
     let obj = props.as_object().ok_or_else(|| {
         validation("'custom_props' must be an object of name -> value").with_hint(
@@ -1289,7 +1333,8 @@ fn plan_custom_props(props: &Value) -> Result<Vec<CustomProp>, CommandError> {
                     None => value,
                     Some(ty) => typed_number(key, ty, &value)?,
                 };
-                (value, Value::Object(meta))
+                let explicit = map.get("type").and_then(Value::as_str);
+                fit_bounds(key, value, meta, explicit)?
             } else {
                 (raw.clone(), json!({}))
             }

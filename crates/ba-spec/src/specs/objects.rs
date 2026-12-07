@@ -276,9 +276,10 @@ fn custom_props_schema() -> Value {
              To also publish UI metadata, supply an object {default|value, min?, max?, soft_min?, \
              soft_max?, description?, subtype?, step?, precision?, type?}; it is stored on an IDProperty \
              group so rig controls and drivers can read it. A new property takes its type from the \
-             value, so a whole number such as 2 makes an INT; type \"FLOAT\" (or \"INT\") sets it \
-             explicitly, e.g. {\"lift\": {\"value\": 2, \"type\": \"FLOAT\"}}. An existing FLOAT \
-             property stays FLOAT. A null value deletes the property."
+             value, so a whole number such as 2 makes an INT unless a bound is fractional; type \
+             \"FLOAT\" (or \"INT\") sets it explicitly, e.g. {\"lift\": {\"value\": 2, \"type\": \
+             \"FLOAT\"}}; INT bounds must be whole. An existing FLOAT property stays FLOAT. A null \
+             value deletes the property."
         ),
         "additionalProperties": {
             "type": ["number", "boolean", "string", "array", "object", "null"]

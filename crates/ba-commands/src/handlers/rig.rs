@@ -173,6 +173,12 @@ fn exec_control_define(engine: &BlenderEngine, payload: &Value) -> Result<Value,
         .and_then(Value::as_array)
         .cloned()
         .unwrap_or_default();
+    // Controls whose value stays keep their type, which their bounds must match.
+    let existing: Value = engine
+        .custom_props_op_json("inspect", &actual_name, "{}")
+        .ok()
+        .and_then(|raw| serde_json::from_str(&raw).ok())
+        .unwrap_or(Value::Null);
     let mut apply_map = Map::new();
     for item in &plan {
         let Some(name) = item.get("name").and_then(Value::as_str) else {
@@ -207,6 +213,28 @@ fn exec_control_define(engine: &BlenderEngine, payload: &Value) -> Result<Value,
                 spec.insert(key.into(), v.clone());
             }
         }
+        let spec = match spec.remove("default") {
+            Some(value) => {
+                let (value, meta) = super::objects::fit_bounds(name, value, spec, None)?;
+                let mut spec = meta.as_object().cloned().unwrap_or_default();
+                spec.insert("default".into(), value);
+                spec
+            }
+            None => {
+                let ty = existing[name]["type"].as_str();
+                let current = if ty == Some("FLOAT") {
+                    json!(0.5)
+                } else {
+                    json!(0)
+                };
+                let explicit = ty.filter(|t| *t == "FLOAT" || *t == "INT");
+                super::objects::fit_bounds(name, current, spec, explicit)?
+                    .1
+                    .as_object()
+                    .cloned()
+                    .unwrap_or_default()
+            }
+        };
         apply_map.insert(name.to_string(), Value::Object(spec));
     }
     engine
