@@ -59,6 +59,10 @@ fn occluders(occ: &Value) -> Vec<&str> {
 /// Mover (1 m wide, 4 m tall) slides from x=-8 at frame 1 to x=8 at frame 33, linearly.
 const MOVER: &str = "import bpy\no = bpy.data.objects['Mover']\nfor x, fr in ((-8.0, 1), (8.0, 33)):\n    o.location = (x, -6.0, 0.0)\n    o.keyframe_insert('location', frame=fr)\nfor fc in o.animation_data.action.fcurves if hasattr(o.animation_data.action, 'fcurves') else []:\n    for k in fc.keyframe_points:\n        k.interpolation = 'LINEAR'\nfor layer in getattr(o.animation_data.action, 'layers', []):\n    for strip in layer.strips:\n        for bag in strip.channelbags:\n            for fc in bag.fcurves:\n                for k in fc.keyframe_points:\n                    k.interpolation = 'LINEAR'\nbpy.context.scene.frame_set(1)\nresult = True";
 
+/// Two boxes with one material each: Haze renders only as a volume (Volume linked, Surface not),
+/// Solid has a surface.
+const MATERIALS: &str = "import bpy\nfor ob, socket, node in (('Haze', 'Volume', 'ShaderNodeVolumePrincipled'), ('Solid', 'Surface', 'ShaderNodeBsdfPrincipled')):\n    m = bpy.data.materials.new(ob + 'Mat')\n    if m.node_tree is None:\n        m.use_nodes = True\n    nt = m.node_tree\n    nt.nodes.clear()\n    out = nt.nodes.new('ShaderNodeOutputMaterial')\n    nt.links.new(nt.nodes.new(node).outputs[0], out.inputs[socket])\n    bpy.data.objects[ob].data.materials.append(m)\nresult = True";
+
 #[test]
 fn occlusion_fractions_and_occluders() {
     let mut t = T {
@@ -93,6 +97,11 @@ fn occlusion_fractions_and_occluders() {
         // Nothing in front.
         ("Lone", [5.0, 0.0, 0.0], [1.0, 1.0, 1.0]),
         ("Mover", [-8.0, -6.0, 0.0], [0.5, 0.5, 2.0]),
+        // Faces behind a volume-only box and behind the same box with a surface.
+        ("HazeFace", [0.0, 0.0, -3.2], [1.0, 1.0, 1.0]),
+        ("Haze", [0.0, -4.0, -3.2], [1.2, 1.2, 1.2]),
+        ("SolidFace", [5.0, 0.0, -3.2], [1.0, 1.0, 1.0]),
+        ("Solid", [5.0, -4.0, -3.2], [1.2, 1.2, 1.2]),
         // A small figure: a lens covering a quarter of its head.
         ("FigHead", [5.0, 0.0, 3.0], [0.5, 0.5, 0.5]),
         ("FigLens", [5.0, -2.0, 3.25], [0.25, 0.25, 0.25]),
@@ -104,6 +113,7 @@ fn occlusion_fractions_and_occluders() {
         t.ok("object.create", p);
     }
     t.ok("python.exec", json!({"code": MOVER}));
+    t.ok("python.exec", json!({"code": MATERIALS}));
 
     let p = t.ok(
         "camera.project",
@@ -138,6 +148,22 @@ fn occlusion_fractions_and_occluders() {
     close(&lone["unoccluded_fraction"], 1.0, 1e-9, "clean shot");
     assert_eq!(occluders(lone), Vec::<&str>::new());
     assert!(p.get("hint").is_some());
+    // Volume-only materials do not occlude; the same box with a surface does.
+    let v = t.ok(
+        "camera.project",
+        json!({"objects": ["HazeFace", "SolidFace"], "occlusion": true, "frame": 1}),
+    );
+    let haze = &row(&v, "HazeFace")["occlusion"];
+    close(&haze["unoccluded_fraction"], 1.0, 1e-9, "face behind haze");
+    assert_eq!(occluders(haze), Vec::<&str>::new());
+    let solid = &row(&v, "SolidFace")["occlusion"];
+    close(
+        &solid["unoccluded_fraction"],
+        0.0,
+        1e-9,
+        "face behind a solid box",
+    );
+    assert_eq!(occluders(solid), ["Solid"]);
     let plain = t.ok("camera.project", json!({"objects": ["Face"]}));
     assert!(row(&plain, "Face").get("occlusion").is_none());
     assert!(plain.get("occlusion_buffer").is_none());

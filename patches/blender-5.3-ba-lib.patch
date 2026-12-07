@@ -12302,10 +12302,10 @@ index 00000000..6f95533e
 +}  // extern "C"
 diff --git a/source/creator/ba_shim_spatial.cc b/source/creator/ba_shim_spatial.cc
 new file mode 100644
-index 00000000..3edf5cbf
+index 00000000..d59f21cd
 --- /dev/null
 +++ b/source/creator/ba_shim_spatial.cc
-@@ -0,0 +1,958 @@
+@@ -0,0 +1,994 @@
 +/* SPDX-FileCopyrightText: 2026 blender-agent contributors
 + * SPDX-License-Identifier: GPL-3.0-or-later
 + *
@@ -12333,6 +12333,8 @@ index 00000000..3edf5cbf
 +#include "BLI_math_vector.hh"
 +
 +#include "DNA_camera_types.h"
++#include "DNA_material_types.h"
++#include "DNA_node_types.h"
 +#include "DNA_layer_types.h"
 +#include "DNA_mesh_types.h"
 +#include "DNA_object_types.h"
@@ -12340,7 +12342,10 @@ index 00000000..3edf5cbf
 +
 +#include "BKE_bvh.hh"
 +#include "BKE_camera.h"
++#include "BKE_attribute.hh"
 +#include "BKE_layer.hh"
++#include "BKE_material.hh"
++#include "BKE_node_legacy_types.hh"
 +#include "BKE_mesh.hh"
 +#include "BKE_object.hh"
 +#include "BKE_scene.hh"
@@ -12689,6 +12694,21 @@ index 00000000..3edf5cbf
 +  float4x4 view;
 +};
 +
++/** A material that renders only as a volume: no Material Output has Surface linked and one has
++ * Volume linked (a haze box). Its faces are not surfaces, so they neither occlude nor count. */
++bool volume_only(const Material *ma)
++{
++  if (!ma || !ma->nodetree) return false;
++  bool volume = false;
++  for (const bNodeLink &link : ma->nodetree->links) {
++    if ((link.flag & NODE_LINK_MUTED) || !link.tonode || !link.tosock) continue;
++    if (link.tonode->type_legacy != SH_NODE_OUTPUT_MATERIAL) continue;
++    if (STREQ(link.tosock->identifier, "Surface")) return false;
++    if (STREQ(link.tosock->identifier, "Volume")) volume = true;
++  }
++  return volume;
++}
++
 +/** Rasterize an evaluated mesh: fn(pixel, key) per covered pixel center, where key grows
 + * towards the camera (1 / depth for perspective cameras, -depth for orthographic ones).
 + * Triangles are clipped to the near and far planes in camera space. */
@@ -12701,6 +12721,19 @@ index 00000000..3edf5cbf
 +  std::vector<float3> cam(pos.size());
 +  for (const int i : pos.index_range()) cam[i] = math::transform_point(m, pos[i]);
 +  const Span<int> corner_verts = me->corner_verts();
++  /* Faces with volume-only materials are skipped (per material slot, as the renderer assigns them). */
++  const int slots = BKE_id_material_used_with_fallback_eval(me->id);
++  std::vector<bool> skip(slots);
++  bool any_skip = false, all_skip = true;
++  for (int i = 0; i < slots; ++i) {
++    skip[i] = volume_only(BKE_object_material_get_eval(*ev, me->id, short(i + 1)));
++    any_skip |= skip[i];
++    all_skip &= skip[i];
++  }
++  if (all_skip) return;
++  const VArraySpan<int> material_index = *me->attributes().lookup_or_default<int>(
++      "material_index", bke::AttrDomain::Face, 0);
++  const Span<int> tri_faces = me->corner_tri_faces();
 +  const float4x4 winmat = b.persmat;
 +  auto key_of = [&](float depth) { return b.perspective ? 1.0f / depth : -depth; };
 +  auto draw = [&](const float3 *poly, int n) {
@@ -12734,7 +12767,10 @@ index 00000000..3edf5cbf
 +      }
 +    }
 +  };
-+  for (const int3 &tri : me->corner_tris()) {
++  const Span<int3> corner_tris = me->corner_tris();
++  for (const int t : corner_tris.index_range()) {
++    if (any_skip && skip[std::clamp(material_index[tri_faces[t]], 0, slots - 1)]) continue;
++    const int3 &tri = corner_tris[t];
 +    float3 in[8] = {cam[corner_verts[tri[0]]], cam[corner_verts[tri[1]]], cam[corner_verts[tri[2]]]};
 +    int n = 3;
 +    /* Sutherland-Hodgman against depth >= near and depth <= far (depth = -z). */

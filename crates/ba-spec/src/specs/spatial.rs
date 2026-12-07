@@ -65,7 +65,7 @@ fn include_children_param(what: &str) -> Value {
 }
 
 fn occlusion_param() -> Value {
-    json!({"type": "boolean", "default": false, "description": "Also report what hides each object (row field occlusion): the scene's renderable geometry goes into a small CPU depth buffer (no GPU), giving the share of the object's in-frame pixels not hidden by other objects and the objects hiding it. Geometric: materials and transparency are ignored (glass occludes); hide_render and camera-invisible objects do not occlude; instances occlude under their instancer's name."})
+    json!({"type": "boolean", "default": false, "description": "Also report what hides each object (row field occlusion): the scene's renderable geometry goes into a small CPU depth buffer (no GPU), giving the share of the object's in-frame pixels not hidden by other objects and the objects hiding it. Geometric occlusion: transparency is ignored (glass occludes), but faces whose material is volume-only (Volume linked, Surface not, e.g. haze) do not occlude; hide_render and camera-invisible objects do not occlude; instances occlude under their instancer's name."})
 }
 
 fn occlusion_resolution_param() -> Value {
