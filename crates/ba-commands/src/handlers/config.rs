@@ -45,6 +45,7 @@ pub const KEYS: &[&str] = &[
     "gpu_slots_for_cpu_renders",
     "gpu_wait_timeout_ms",
     "script_max_source_bytes",
+    "script_module_paths",
 ];
 
 /// Environment variable -> config key overrides, applied on top of the file.
@@ -79,6 +80,7 @@ pub const ENV_KEYS: &[(&str, &str)] = &[
         "BLENDER_AGENT_SCRIPT_MAX_SOURCE_BYTES",
         "script_max_source_bytes",
     ),
+    ("BLENDER_AGENT_SCRIPT_MODULE_PATHS", "script_module_paths"),
 ];
 
 /// Upper bound for config.gl_shader_cache_size (64 GiB).
@@ -191,6 +193,11 @@ pub fn apply_env_overrides(
 
 fn parse_env_value(key: &str, raw: &str) -> Option<Value> {
     match key {
+        "script_module_paths" => Some(json!(
+            std::env::split_paths(raw)
+                .map(|p| p.to_string_lossy().into_owned())
+                .collect::<Vec<_>>()
+        )),
         "pool_size"
         | "max_workers"
         | "default_timeout_ms"
@@ -280,6 +287,15 @@ pub fn apply_update(cfg: &mut BaConfig, key: &str, value: &Value) -> Result<(), 
         "max_workers" => cfg.max_workers = as_number(key, value, 1, 64)? as usize,
         "prewarm_shaders" => cfg.prewarm_shaders = as_boolean(key, value)?,
         "python_health" => cfg.python_health = as_boolean(key, value)?,
+        "script_module_paths" => {
+            let list = value
+                .as_array()
+                .ok_or_else(|| invalid(key, "expected an array of directory paths"))?;
+            cfg.script_module_paths = list
+                .iter()
+                .map(|p| as_string(key, p).map(|p| ba_protocol::platform::expand_home(&p)))
+                .collect::<Result<_, _>>()?;
+        }
         "cache_dir" => {
             if value.is_null() {
                 cfg.cache_dir = None;

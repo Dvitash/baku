@@ -28,16 +28,6 @@ pub fn max_heap_mb(params: &Value) -> u64 {
         .max(1)
 }
 
-/// The cap on the program's source in bytes: max_source_bytes, else
-/// config.script_max_source_bytes.
-pub fn max_source_bytes(params: &Value, config: &BaConfig) -> u64 {
-    params
-        .get("max_source_bytes")
-        .and_then(Value::as_u64)
-        .unwrap_or(config.script_max_source_bytes)
-        .clamp(1, ba_protocol::config::SCRIPT_MAX_SOURCE_BYTES_CEILING)
-}
-
 /// The cap on the bytes of logs and result kept.
 pub fn max_output_bytes(params: &Value) -> u64 {
     params
@@ -175,33 +165,36 @@ mod vm {
             .unwrap_or_default()
             .to_string();
         let data = params.get("params").cloned().unwrap_or_else(|| json!({}));
-        let max_source = super::max_source_bytes(params, ctx.config);
-        if code.len() as u64 > max_source {
-            let configured = params.get("max_source_bytes").is_some();
+        let max_source = ctx.config.script_max_source_bytes as usize;
+        if code.len() > max_source {
             return Err(CommandError::new(
                 ErrorCode::ValidationError,
                 format!(
-                    "script.run: the program is {} bytes, over max_source_bytes {max_source}{}",
-                    code.len(),
-                    if configured {
-                        ""
-                    } else {
-                        " (config.script_max_source_bytes)"
-                    }
+                    "script.run: the program is {} bytes, over config.script_max_source_bytes {max_source}",
+                    code.len()
                 ),
             )
-            .with_hint(format!(
-                "Pass max_source_bytes (up to {}) or raise config.script_max_source_bytes.",
-                ba_protocol::config::SCRIPT_MAX_SOURCE_BYTES_CEILING
-            ))
-            .with_details(json!({"bytes": code.len(), "max_source_bytes": max_source})));
+            .with_hint("Raise config.script_max_source_bytes, or split the program into modules (module_paths).")
+            .with_details(json!({"bytes": code.len(), "script_max_source_bytes": max_source})));
         }
+        let roots = module_roots(params, ctx.config)?;
+        let code = crate::handlers::script_modules::rewrite(&code, None, &roots, false)
+            .map_err(|message| {
+                CommandError::new(ErrorCode::ValidationError, format!("script.run: {message}"))
+                    .with_hint("Imports load files under module_paths (or config.script_module_paths): import './x.js' or 'dir/x.js', never an absolute path or one leaving them.")
+            })?;
+        let loader = Arc::new(crate::handlers::script_modules::Loader {
+            roots,
+            max_source_bytes: max_source,
+            stats: Default::default(),
+        });
+        let module_stats = Arc::clone(&loader.stats);
         let limits = Limits {
             timeout_ms: Some(super::timeout_ms(params, ctx.config)),
             max_heap_bytes: Some(super::max_heap_mb(params) << 20),
             max_output_bytes: Some(super::max_output_bytes(params) as usize),
             max_value_depth: Some(MAX_VALUE_DEPTH),
-            max_source_bytes: Some(max_source as usize),
+            max_source_bytes: Some(max_source),
             ..Limits::default()
         };
         // Every command with a handler, except those that need the socket or would recurse.
@@ -229,6 +222,7 @@ mod vm {
                         data,
                         limits,
                         commands,
+                        loader,
                         program_tx.clone(),
                         &program_cancel,
                     )
@@ -302,7 +296,11 @@ mod vm {
                 }
             }
         }?;
-        finish(outcome, stats, started)
+        let modules = module_stats
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone();
+        finish(outcome, stats, modules, started)
     }
 
     /// A program for a script thread: runs it and returns the channel and the message that
@@ -506,9 +504,11 @@ mod vm {
         data: Value,
         limits: Limits,
         commands: Arc<Vec<String>>,
+        loader: Arc<crate::handlers::script_modules::Loader>,
         tx: Sender<Msg>,
         cancel: &AtomicBool,
     ) -> Option<Outcome> {
+        let import = HostValue::Function(import_fn(loader));
         let bulk = bulk(tx.clone());
         let mut ba = namespace("", &commands, &tx);
         // Also ba.bulk: agents look for everything under ba.
@@ -522,6 +522,11 @@ mod vm {
                     ("ba", ba.clone()),
                     ("bulk", bulk.clone()),
                     ("params", data.clone()),
+                    (crate::handlers::script_modules::IMPORT_FN, import.clone()),
+                    (
+                        crate::handlers::script_modules::MODULES_GLOBAL,
+                        HostValue::Object(Vec::new()),
+                    ),
                 ]
             })
             .limits(limits)
@@ -529,6 +534,65 @@ mod vm {
         // Compute past a millisecond moves to the run's worker, so this thread can watch for
         // a cancel; dropping the future interrupts the run.
         block_on(program.run_async(), cancel)?.ok()
+    }
+
+    /// Marks a module whose top level is running, to report an import cycle instead of looping.
+    const LOADING: &str = "\u{0}loading";
+
+    /// The module paths: module_paths, else config.script_module_paths.
+    fn module_roots(
+        params: &Value,
+        config: &ba_protocol::BaConfig,
+    ) -> Result<crate::handlers::script_modules::Roots, CommandError> {
+        let paths: Vec<std::path::PathBuf> =
+            match params.get("module_paths").and_then(Value::as_array) {
+                Some(list) => list
+                    .iter()
+                    .filter_map(Value::as_str)
+                    .map(ba_protocol::platform::expand_home)
+                    .collect(),
+                None => config.script_module_paths.clone(),
+            };
+        crate::handlers::script_modules::Roots::new(&paths).map_err(|message| {
+            CommandError::new(ErrorCode::ValidationError, format!("script.run: {message}"))
+                .with_hint(
+                    "module_paths (or config.script_module_paths) must name existing directories.",
+                )
+        })
+    }
+
+    /// `__ba_import`: run a module file once per run and give its exports.
+    fn import_fn(loader: Arc<crate::handlers::script_modules::Loader>) -> HostFunction {
+        use crate::handlers::script_modules::{MODULES_GLOBAL, load};
+        HostFunction::direct(move |ctx, args| {
+            let key = ctx
+                .text(args.get(0))
+                .map(|t| t.into_owned())
+                .unwrap_or_default();
+            let memo = ctx.get_global(MODULES_GLOBAL)?;
+            let have = ctx.get(memo, &key)?;
+            if !have.is_undefined() {
+                if ctx.text(have).as_deref() == Some(LOADING) {
+                    let name = loader.roots.display(std::path::Path::new(&key));
+                    return Err(ctx.error(&format!("import cycle through {name}")));
+                }
+                return Ok(have);
+            }
+            let module = match load(
+                std::path::Path::new(&key),
+                &loader.roots,
+                loader.max_source_bytes,
+                &loader.stats,
+            ) {
+                Ok(module) => module,
+                Err(message) => return Err(ctx.error(&format!("import failed: {message}"))),
+            };
+            let loading = ctx.string(LOADING);
+            ctx.set(memo, &key, loading)?;
+            let exports = ctx.eval_compiled(&module)?;
+            ctx.set(memo, &key, exports)?;
+            Ok(exports)
+        })
     }
 
     struct Unpark(std::thread::Thread);
@@ -895,7 +959,15 @@ mod vm {
         HostValue::Error(Box::new(thrown))
     }
 
-    fn finish(outcome: Outcome, stats: Stats, started: Instant) -> Result<Value, CommandError> {
+    fn finish(
+        outcome: Outcome,
+        stats: Stats,
+        modules: crate::handlers::script_modules::Stats,
+        started: Instant,
+    ) -> Result<Value, CommandError> {
+        let modules_json = (modules.loaded > 0).then(|| {
+            json!({"loaded": modules.loaded, "cache_hits": modules.cache_hits, "compile_ms": round3(modules.compile_ms)})
+        });
         let elapsed_ms = started.elapsed().as_secs_f64() * 1000.0;
         let logs: Vec<String> = outcome.log_lines();
         let mut commands = Map::new();
@@ -919,6 +991,9 @@ mod vm {
                 if let Some(first) = stats.first_error {
                     value["first_error"] = first;
                 }
+                if let Some(modules) = modules_json {
+                    value["modules"] = modules;
+                }
                 Ok(value)
             }
             Err(diagnostic) => {
@@ -937,19 +1012,32 @@ mod vm {
                     ),
                     _ => (ErrorCode::ScriptError, None),
                 };
-                let at = diagnostic
-                    .location
-                    .map(|(line, column)| format!(" (line {line}, column {column})"))
-                    .unwrap_or_default();
+                // An error in an imported module names its file (innermost stack frame, or the
+                // module a failed import named).
+                let file_at = module_location(&message);
+                let at = match (&file_at, diagnostic.location) {
+                    (Some((file, line, column)), _) => {
+                        format!(" ({file}, line {line}, column {column})")
+                    }
+                    (None, Some((line, column))) => format!(" (line {line}, column {column})"),
+                    (None, None) => String::new(),
+                };
                 let mut details = json!({
                     "kind": diagnostic.kind.name(),
                     "logs": logs,
                     "calls": calls,
                     "elapsed_ms": round3(elapsed_ms),
                 });
-                if let Some((line, column)) = diagnostic.location {
+                if let Some((file, line, column)) = &file_at {
+                    details["file"] = json!(file);
                     details["line"] = json!(line);
                     details["column"] = json!(column);
+                } else if let Some((line, column)) = diagnostic.location {
+                    details["line"] = json!(line);
+                    details["column"] = json!(column);
+                }
+                if let Some(modules) = modules_json {
+                    details["modules"] = modules;
                 }
                 if let Some(first) = stats.first_error {
                     details["first_error"] = first;
@@ -962,6 +1050,30 @@ mod vm {
                 Err(error)
             }
         }
+    }
+
+    /// (file, line, column) of an error raised in a module file: the innermost stack frame that
+    /// is not the program, or the location a failed import reported.
+    fn module_location(message: &str) -> Option<(String, u32, u32)> {
+        let parse = |text: &str| -> Option<(String, u32, u32)> {
+            let mut parts = text.trim().rsplitn(3, ':');
+            let column = parts.next()?.trim_end_matches(')').parse().ok()?;
+            let line = parts.next()?.parse().ok()?;
+            let file = parts.next()?.trim_start_matches('(').to_string();
+            (!file.is_empty() && file != "<program>").then_some((file, line, column))
+        };
+        if let Some(rest) = message.split("import failed: ").nth(1) {
+            let head: String = rest.splitn(4, ':').take(3).collect::<Vec<_>>().join(":");
+            if let Some(found) = parse(&head) {
+                return Some(found);
+            }
+        }
+        let frame = message
+            .lines()
+            .map(str::trim)
+            .find(|l| l.starts_with("at "))?;
+        let location = frame.trim_start_matches("at ").rsplit(' ').next()?;
+        parse(location)
     }
 
     fn round3(value: f64) -> f64 {
