@@ -18,6 +18,7 @@ mod jobs;
 mod lifecycle;
 mod model;
 mod render;
+mod script;
 mod snapshots;
 
 fn tests() -> Vec<Box<dyn tear_host::ErasedTest>> {
@@ -27,6 +28,7 @@ fn tests() -> Vec<Box<dyn tear_host::ErasedTest>> {
     tests.extend(frontdoors::tests());
     tests.extend(lifecycle::tests());
     tests.extend(render::tests());
+    tests.extend(script::tests());
     tests.extend(snapshots::tests());
     tests.extend(jobs::tests());
     tests
