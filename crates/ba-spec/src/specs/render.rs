@@ -512,7 +512,7 @@ pub fn specs() -> Vec<CommandSpec> {
             name: "render.sequence".into(),
             category: "render".into(),
             summary: "Render a frame range to numbered PNG files in out_dir, optionally split across pool workers and encoded to MP4. Use render.contact_sheet for quick motion review, render.frame for one still.".into(),
-            description: "Chunks are contiguous; one ba_render_anim call per chunk reuses the render depsgraph and compiled shaders. Every expected frame file is verified to exist.\nworkers>1: the pool grows if needed (clamped by max_workers and, in GPU sessions, the VRAM guard; see pool_warnings), each worker opens a copy of the session's current state and renders one slice, output is identical to a workers=1 render, and job.cancel cancels every slice.\nOccupies this session even as a background job; use another session for other scene work meanwhile and job.wait for the result.\nQueues for its own GPU slot (gpu_wait_ms); do not wrap it in a GPU lock script.".into(),
+            description: "Chunks are contiguous; one ba_render_anim call per chunk reuses the render depsgraph and compiled shaders. Every expected frame file is verified to exist.\nworkers>1: the pool grows if needed (clamped by max_workers and, in GPU sessions, the VRAM guard; see pool_warnings), each worker opens a copy of the session's current state and renders one slice, output is identical to a workers=1 render, and job.cancel cancels every slice.\nOccupies this session even as a background job; use another session for other scene work meanwhile and job.wait for the result.\nQueues for its own GPU slot (gpu_wait_ms); do not wrap it in a GPU lock script.\nThe compact result leaves the per-frame rows and per-chunk timings out, since they grow with the range, and keeps the frames ba found blank.".into(),
             side_effects: "Writes one PNG per rendered frame into out_dir (overwriting existing frame_####.png) plus the optional MP4, temporarily overrides resolution/samples/engine and restores them, and with workers>1 may start pool workers and writes a temporary scene copy for them (removed afterwards).".into(),
             cost_hint: "One full render per frame; grows with frames and samples. Use background:true with job.wait.".into(),
             params_schema: json!({
@@ -539,7 +539,8 @@ pub fn specs() -> Vec<CommandSpec> {
                         "type": "string",
                         "minLength": 1,
                         "description": "MP4 output path (H.264, yuv420p); relative paths resolve inside out_dir, and ffmpeg must be on PATH."
-                    }
+                    },
+                    "detail": crate::detail_param("the result is the output directory, the frame and chunk counts, the timings, the engine, samples, resolution and device, the video path, the frames ba found blank and warnings; the per-frame rows (frame, path, luminance) and the per-chunk timings are left out (more names the call that returns them)."),
                 },
                 "required": ["out_dir"],
                 "additionalProperties": false
@@ -599,9 +600,11 @@ pub fn specs() -> Vec<CommandSpec> {
                         "description": "Structured reasons fewer workers than requested rendered (MAX_WORKERS, VRAM_LIMIT, VRAM_UNKNOWN; see pool.scale); their messages also appear in warnings.",
                         "items": {"type": "object", "required": ["code", "requested", "granted", "message"]}
                     },
-                    "warnings": render_warnings_schema()
+                    "warnings": render_warnings_schema(),
+                    "blank_frames": {"type": "array", "items": {"type": "integer"}, "description": "Frames whose image has no variance (nothing rendered, or a flat frame): the ones worth looking at. Absent when none are."},
+                    "more": {"type": "object", "description": "What the compact result left out and the call that returns it."}
                 },
-                "required": ["out_dir", "frames_rendered", "frames", "chunks", "elapsed_ms", "video_path", "workers", "engine", "samples", "resolution", "device"],
+                "required": ["out_dir", "frames_rendered", "elapsed_ms", "workers", "engine", "samples", "resolution", "device"],
                 "additionalProperties": false
             }),
             examples: vec![

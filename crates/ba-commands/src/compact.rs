@@ -31,6 +31,7 @@ pub fn compact(cmd: &str, params: &Value, out: &mut Value) {
         "light.configure" => light_configure(obj),
         "rig.define_controls" => define_controls(obj),
         "render.contact_sheet" => contact_sheet(obj, params),
+        "render.sequence" => sequence(obj, params),
         _ => {}
     }
 }
@@ -298,6 +299,44 @@ fn contact_sheet(obj: &mut Map<String, Value>, params: &Value) {
             obj,
             "render timings, tile layout, sheet statistics, the shot report and the rest of the cache report (labels and per-cell luminance are in cells)",
             "render.contact_sheet",
+            with_detail(params),
+        );
+    }
+}
+
+/// render.sequence: no per-frame row (a range of them says the same thing as its count and
+/// its directory, and grows with the range) and no per-chunk timing; the frames ba found
+/// blank stay, because they are the ones worth looking at.
+fn sequence(obj: &mut Map<String, Value>, params: &Value) {
+    let before = obj.len();
+    let blank: Vec<Value> = obj
+        .get("frames")
+        .and_then(Value::as_array)
+        .map(|rows| {
+            rows.iter()
+                .filter(|row| row["is_blank"] == json!(true))
+                .map(|row| row["frame"].clone())
+                .collect()
+        })
+        .unwrap_or_default();
+    obj.remove("frames");
+    obj.remove("chunks");
+    if !blank.is_empty() {
+        obj.insert("blank_frames".into(), json!(blank));
+    }
+    drop_unset(obj, &["warnings", "pool_warnings", "video_path"]);
+    if obj
+        .get("gpu_wait_ms")
+        .and_then(Value::as_f64)
+        .is_some_and(|ms| ms < 1.0)
+    {
+        obj.remove("gpu_wait_ms");
+    }
+    if obj.len() < before {
+        more(
+            obj,
+            "the per-frame rows (frame, path, luminance) and the per-chunk timings",
+            "render.sequence",
             with_detail(params),
         );
     }
