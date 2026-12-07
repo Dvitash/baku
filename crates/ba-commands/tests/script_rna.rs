@@ -714,3 +714,59 @@ fn members_win_and_programs_may_shadow_d_and_c() {
         );
     });
 }
+
+#[test]
+fn non_integer_keys_frozen_prototypes_null_group_delete_and_forged_handles() {
+    shared_engine(false, |eng| {
+        if !rna_available() {
+            return;
+        }
+        let mut s = Session::new(eng);
+        s.ok("object.create", json!({"type": "cube", "name": "Cube"}));
+        // Add an IDP_GROUP via python.exec to confirm ob['my_grp'] = null deletes it.
+        s.ok(
+            "python.exec",
+            json!({"code": "import bpy; bpy.data.objects['Cube']['my_grp'] = {'a': 1}"}),
+        );
+        let out = s.run(
+            r#"
+            const o1 = D.objects.new("1.5", null);
+            const o2 = D.objects.new("NaN", null);
+            const by_1_5 = D.objects["1.5"]?.name ?? null;
+            const by_nan = D.objects["NaN"]?.name ?? null;
+            const by_half = D.objects["0.5"]?.name ?? null;
+            D.objects.remove(o1);
+            D.objects.remove(o2);
+
+            let coll_write_err = null;
+            try { D.objects["get"] = 123; } catch (e) { coll_write_err = e.name; }
+            let struct_write_err = null;
+            try { D.objects["Cube"]["keys"] = 456; } catch (e) { struct_write_err = e.name; }
+
+            // Deleting an existing IDP_GROUP with null works.
+            D.objects["Cube"]["my_grp"] = null;
+            const after_del = D.objects["Cube"].keys();
+
+            // Negative / NaN handles are rejected instead of mapping to handle 0 (BlendData).
+            let neg_err = null;
+            try { __rna.get(-65536, 0); } catch (e) { neg_err = e.code || e.message; }
+            let nan_err = null;
+            try { __rna.get(NaN, 0); } catch (e) { nan_err = e.code || e.message; }
+
+            return {
+              by_1_5, by_nan, by_half,
+              coll_write_err, struct_write_err,
+              after_del, neg_err, nan_err,
+            };
+            "#,
+        );
+        assert_eq!(out["by_1_5"], json!("1.5"), "{out}");
+        assert_eq!(out["by_nan"], json!("NaN"), "{out}");
+        assert_eq!(out["by_half"], json!(null), "{out}");
+        assert_eq!(out["coll_write_err"], json!("TypeError"), "{out}");
+        assert_eq!(out["struct_write_err"], json!("TypeError"), "{out}");
+        assert_eq!(out["after_del"], json!([]), "{out}");
+        assert_eq!(out["neg_err"], json!("RNA_INVALID"), "{out}");
+        assert_eq!(out["nan_err"], json!("RNA_INVALID"), "{out}");
+    });
+}

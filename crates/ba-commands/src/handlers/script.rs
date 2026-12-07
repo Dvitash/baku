@@ -144,12 +144,12 @@ mod vm {
 const __T = [];
 const __VP = new Map();
 const __CK = [];
-const __CG = function (k) { const n = +k; const e = String(n) === k ? __rna.at(this.__h, n) : __rna.key(this.__h, k); return e < 0 ? undefined : __wrap(e); };
+const __CG = function (k) { const n = +k; const e = Number.isInteger(n) && n >= -2147483648 && n <= 2147483647 && String(n) === k ? __rna.at(this.__h, n) : __rna.key(this.__h, k); return e < 0 ? undefined : __wrap(e); };
 const __CS = function (k) { throw new TypeError(this.__type + "['" + k + "'] = ...: collections are changed through their functions (new, link, remove, ...)"); };
 const __SG = function (k) { return __rna.pg(this.__h, k); };
 function __near(a, b) { if (Math.abs(a.length - b.length) > 2) return false; let p = Array.from({ length: b.length + 1 }, (_, j) => j); for (let i = 1; i <= a.length; i++) { const q = [i]; for (let j = 1; j <= b.length; j++) q[j] = Math.min(p[j] + 1, q[j - 1] + 1, p[j - 1] + (a[i - 1] === b[j - 1] ? 0 : 1)); p = q; } return p[b.length] <= 2; }
 const __SS = function (k, v) {
-  if (k.length > 3 && __rna.pg(this.__h, k) === undefined) { const m = this.__names.find((n) => __near(k, n)); if (m !== undefined) { const e = new TypeError("'" + this.__type + "' object has no attribute '" + k + "' (did you mean '" + m + "'? A new name this close to a property name is refused: it would silently become an ID property)"); e.code = "RNA_TYPE"; throw e; } }
+  if (v !== null && k.length > 3 && __rna.pg(this.__h, k) === undefined) { const m = this.__names.find((n) => __near(k, n)); if (m !== undefined) { const e = new TypeError("'" + this.__type + "' object has no attribute '" + k + "' (did you mean '" + m + "'? A new name this close to a property name is refused: it would silently become an ID property)"); e.code = "RNA_TYPE"; throw e; } }
   __rna.ps(this.__h, k, __un(v));
 };
 function __wrap(e) { if (e === null || e === undefined || e < 0) return null; const t = e % 65536; const p = __proto(t); const c = __CK[t]; const o = __rna.hi(p, c ? __CG : __SG, c ? __CS : __SS); Object.defineProperty(o, "__h", { value: e }); return o; }
@@ -164,6 +164,8 @@ const __SB = {
   keyframe_insert(data_path, index, frame) { if (index !== null && typeof index === "object") { frame = index.frame; index = index.index; } __rna.kf(this.__h, data_path, index === undefined ? -1 : index, frame === undefined ? null : frame); return true; },
   toString() { return "<" + this.__type + ">"; },
 };
+function __ro(o) { for (const k of Object.keys(o)) { const d = Object.getOwnPropertyDescriptor(o, k); if (d && "value" in d) { const val = d.value; Object.defineProperty(o, k, { get() { return val; }, set() { throw new TypeError("cannot overwrite member '" + k + "'"); } }); } } return o; }
+__ro(__SB);
 const __VB = {
   toArray() { return __rna.get(this.__o, this.__i); },
   [Symbol.iterator]() { return this.toArray()[Symbol.iterator](); },
@@ -188,6 +190,7 @@ const __CB = {
   foreach_set(attr, arr) { __rna.foreach(this.__h, attr, arr, true, __kind(arr)); },
   toString() { return "<" + this.__type + ">"; },
 };
+__ro(__CB);
 function __args(name, names, args) {
   let n = args.length; let kw = null;
   if (n > 0) { const last = args[n - 1]; if (last !== null && typeof last === "object" && !Array.isArray(last) && last.__h === undefined && last.__o === undefined && !ArrayBuffer.isView(last)) { kw = last; n--; } }
@@ -213,7 +216,8 @@ function __proto(t) {
   });
   info.funcs.forEach((d, fi) => {
     const name = d[0]; const names = d[1].map((x) => x[0]); const ret = d[2];
-    p[name] = function (...args) { const r = __rna.call(this.__h, fi, __args(name, names, args)); return ret === "p" ? __wrap(r) : r; };
+    const fn = function (...args) { const r = __rna.call(this.__h, fi, __args(name, names, args)); return ret === "p" ? __wrap(r) : r; };
+    Object.defineProperty(p, name, { configurable: true, get() { return fn; }, set() { throw new TypeError("cannot overwrite member '" + name + "'"); } });
   });
   __T[t] = p; return p;
 }

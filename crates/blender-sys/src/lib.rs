@@ -1398,6 +1398,9 @@ pub mod rna {
 
     /// Encoded handles are handle * 65536 + type id.
     fn handle(encoded: f64) -> u64 {
+        if !encoded.is_finite() || encoded < 0.0 || encoded >= ((u64::MAX - 1) as f64) {
+            return u64::MAX;
+        }
         (encoded / 65536.0) as u64
     }
 
