@@ -47,8 +47,16 @@ fn main() {
     let root = Path::new(&manifest).join("../..");
     let commit = match git(&root, &["rev-parse", "--short=7", "HEAD"]) {
         Some(hash) if !hash.is_empty() => {
-            let dirty = git(&root, &["status", "--porcelain", "--untracked-files=no"])
-                .is_some_and(|status| !status.is_empty());
+            let dirty = git(
+                &root,
+                &[
+                    "--no-optional-locks",
+                    "status",
+                    "--porcelain",
+                    "--untracked-files=no",
+                ],
+            )
+            .is_some_and(|status| !status.is_empty());
             if dirty { format!("{hash}-dirty") } else { hash }
         }
         _ => "unknown".to_string(),
@@ -65,7 +73,7 @@ fn main() {
 
     // Re-run on a new commit/checkout and on source edits (for "-dirty"); outside git only
     // the source directories are watched.
-    for path in ["HEAD", "index"] {
+    for path in ["HEAD", "index", "packed-refs"] {
         watch_git_path(&root, path);
     }
     if let Some(head_ref) = git(&root, &["symbolic-ref", "-q", "HEAD"]) {
