@@ -64,6 +64,48 @@ fn include_children_param(what: &str) -> Value {
     json!({"type": "boolean", "default": false, "description": format!("Treat each listed object as itself plus its descendants: {what}. Members are those with geometry (descendants hidden from render skipped), so an armature or empty stands for its meshes.")})
 }
 
+fn occlusion_param() -> Value {
+    json!({"type": "boolean", "default": false, "description": "Also report what hides each object (row field occlusion): the scene's renderable geometry goes into a small CPU depth buffer (no GPU), giving the share of the object's in-frame pixels not hidden by other objects and the objects hiding it. Geometric: materials and transparency are ignored (glass occludes); hide_render and camera-invisible objects do not occlude; instances occlude under their instancer's name."})
+}
+
+fn occlusion_resolution_param() -> Value {
+    json!({"type": "integer", "minimum": 16, "maximum": 4096, "default": 512, "description": "Long side of the occlusion buffer in pixels (the frame's aspect is kept). Raise it for subjects only a few pixels across (occlusion.pixels)."})
+}
+
+fn occluded(parts: bool) -> Value {
+    let mut props = json!({
+        "unoccluded_fraction": number_or_range("Share of the object's in-frame pixels not hidden by other objects (1 = nothing in front); null when no pixel is in frame. Over a range {min, max} of the frames it is in frame."),
+        "pixels": number_or_range("Pixels the object covers in the occlusion buffer (occlusion_buffer); few pixels mean a coarse fraction."),
+        "min_frame": {"type": ["integer", "null"], "description": "Range rows: the frame with the smallest unoccluded_fraction."},
+        "occluders": {
+            "type": "array",
+            "description": "Objects in front of it, most hiding first (at most five).",
+            "items": {
+                "type": "object",
+                "properties": {
+                    "name": {"type": "string"},
+                    "fraction": {"type": "number", "description": "Share of the object's in-frame pixels this one hides (range rows: its largest share)."},
+                    "peak_frame": {"type": "integer", "description": "Range rows: frame of that largest share."},
+                    "frames": {"type": "integer", "description": "Range rows: frames in which it hides any pixel."},
+                    "frame_start": {"type": "integer", "description": "Range rows: first frame it hides any pixel."},
+                    "frame_end": {"type": "integer", "description": "Range rows: last frame it hides any pixel."}
+                },
+                "required": ["name", "fraction"]
+            }
+        }
+    });
+    if parts {
+        props["parts"] = json!({
+            "type": "array",
+            "description": "include_children: members partly hidden by anything, own group included (a lens over an eye), least visible first.",
+            "items": occluded(false)
+        });
+    } else {
+        props["name"] = json!({"type": "string"});
+    }
+    json!({"type": "object", "properties": props, "required": ["unoccluded_fraction", "pixels", "occluders"]})
+}
+
 fn projection_row() -> Value {
     json!({
         "type": "object",
@@ -85,7 +127,8 @@ fn projection_row() -> Value {
             "clipped": {"type": "array", "items": {"type": "string", "enum": ["near", "far"]}, "description": "The object crosses the near clip plane (part is behind the camera) or extends past clip_end."},
             "source": {"type": "string", "enum": ["bounds", "mesh", "origin", "hierarchy_bounds", "hierarchy_exact"], "description": "What was projected: bounding-box corners, evaluated mesh vertices (exact), the origin of an object without bounds, or (include_children) the union of the members' bounds or exact extents."},
             "included_count": {"type": "integer", "description": "include_children: objects projected as this one unit."},
-            "note": {"type": "string", "description": "Present when the object crosses a perspective camera's near plane (in any frame of a range): its bounds and pixels extend past the frame, so read visible_fraction and frame_coverage."}
+            "note": {"type": "string", "description": "Present when the object crosses a perspective camera's near plane (in any frame of a range): its bounds and pixels extend past the frame, so read visible_fraction and frame_coverage."},
+            "occlusion": {"anyOf": [occluded(true), {"type": "null"}], "description": "occlusion=true: how much of the object other objects hide, and which."}
         },
         "required": ["name", "type", "in_frame", "visible_fraction", "frame_coverage", "bounds", "pixels", "cropped", "distance", "depth", "clipped", "source"]
     })
@@ -155,11 +198,11 @@ pub fn specs() -> Vec<CommandSpec> {
         CommandSpec {
             name: "camera.project".into(),
             category: "camera".into(),
-            summary: "Report where given objects land in a camera's frame (screen bounds, coverage, cropping, behind the camera) at one frame or across a range, without rendering. Use camera.visible to list everything in shot.".into(),
-            description: "Projects objects through a camera using Blender's view plane (resolution and pixel aspect, sensor fit, lens shift, perspective or orthographic) and reports per object the frame-space and pixel bounds, the share of its projected extent inside the frame, the share of the frame it covers, which frame edges crop it, its distance and depth, and whether it is behind the camera or crosses the clip range. Frame coordinates follow bpy_extras.object_utils.world_to_camera_view (0..1, bottom-left origin); pixels use the image's top-left origin. By default the eight world bounding-box corners are projected (parts behind the camera are clipped at the near plane); exact=true projects every evaluated mesh vertex, plus where mesh edges cross the near plane. frame evaluates one frame; include_children=true projects each listed object together with its descendants as one unit (the evaluated geometry of the object and every descendant with geometry, so an armature reads as the meshes it deforms rather than its bones), reported under the listed name with source hierarchy_bounds or hierarchy_exact and included_count. frame_start/frame_end/frame_step evaluate a range and return one min/max summary row per object, plus per-frame rows with per_frame=true. Without camera, each frame goes through the camera Blender renders it with, so ranges follow marker camera switches (cameras lists them). Geometry is evaluated with viewport settings; occlusion is not considered.".into(),
+            summary: "Report where given objects land in a camera's frame (screen bounds, coverage, cropping, behind the camera; with occlusion:true what hides them) at one frame or across a range, without rendering. Use camera.visible to list everything in shot.".into(),
+            description: "Projects objects through a camera using Blender's view plane (resolution and pixel aspect, sensor fit, lens shift, perspective or orthographic) and reports per object the frame-space and pixel bounds, the share of its projected extent inside the frame, the share of the frame it covers, which frame edges crop it, its distance and depth, and whether it is behind the camera or crosses the clip range. Frame coordinates follow bpy_extras.object_utils.world_to_camera_view (0..1, bottom-left origin); pixels use the image's top-left origin. By default the eight world bounding-box corners are projected (parts behind the camera are clipped at the near plane); exact=true projects every evaluated mesh vertex, plus where mesh edges cross the near plane. frame evaluates one frame; include_children=true projects each listed object together with its descendants as one unit (the evaluated geometry of the object and every descendant with geometry, so an armature reads as the meshes it deforms rather than its bones), reported under the listed name with source hierarchy_bounds or hierarchy_exact and included_count. frame_start/frame_end/frame_step evaluate a range and return one min/max summary row per object, plus per-frame rows with per_frame=true. Without camera, each frame goes through the camera Blender renders it with, so ranges follow marker camera switches (cameras lists them). Geometry is evaluated with viewport settings. occlusion=true adds per row how much of the object other objects hide and which (faces behind props, one figure in front of another); with include_children, parts lists members hidden by anything, their own group included; over a range the fractions become {min, max} with min_frame, and each occluder says when it is in front.".into(),
             when_to_use: "Use to check framing without rendering: is the subject in shot, cropped, too small, or behind the camera across a shot. Use camera.visible to list what a camera sees, camera.fit to compute a framing, and scene.object_inspect for raw world bounds.".into(),
             side_effects: "None. A frame or range temporarily changes the scene frame for evaluation and restores it.".into(),
-            cost_hint: "Cheap per frame; each extra frame is one scene evaluation; exact:true walks mesh vertices.".into(),
+            cost_hint: "Cheap per frame; each extra frame is one scene evaluation; exact:true walks mesh vertices; occlusion:true rasterizes the scene's triangles per frame.".into(),
             params_schema: json!({
                 "type": "object",
                 "properties": {
@@ -171,7 +214,9 @@ pub fn specs() -> Vec<CommandSpec> {
                     "frame_step": {"type": "integer", "minimum": 1, "default": 1, "description": "Step through the range."},
                     "per_frame": {"type": "boolean", "default": false, "description": "With a range, also return one row per object per frame."},
                     "exact": exact_param(),
-                    "include_children": include_children_param("one row per listed object for the union of its members (needs objects)")
+                    "include_children": include_children_param("one row per listed object for the union of its members (needs objects)"),
+                    "occlusion": occlusion_param(),
+                    "occlusion_resolution": occlusion_resolution_param()
                 },
                 "additionalProperties": false
             }),
@@ -202,6 +247,7 @@ pub fn specs() -> Vec<CommandSpec> {
                             "required": ["frame", "camera", "objects"]
                         }
                     },
+                    "occlusion_buffer": {"type": "array", "items": {"type": "integer"}, "minItems": 2, "maxItems": 2, "description": "occlusion=true: size of the occlusion buffer [width, height]."},
                     "hint": {"type": "string", "description": "Present without exact=true: bounding-box corners were projected."}
                 },
                 "required": ["camera", "resolution", "frame_start", "frame_end", "frame_count", "objects"]
@@ -210,6 +256,7 @@ pub fn specs() -> Vec<CommandSpec> {
                 CommandExample { params: json!({"objects": ["Cube"]}), note: "Where the cube sits in the active camera's frame now.".into() },
                 CommandExample { params: json!({"camera": "Camera", "objects": ["Cube"], "frame_start": 1, "frame_end": 48, "exact": true}), note: "Min/max framing of the cube's mesh over frames 1-48.".into() },
                 CommandExample { params: json!({"objects": ["Rig"], "include_children": true, "exact": true}), note: "Framing of a rigged figure: the deformed meshes under the armature as one unit.".into() },
+                CommandExample { params: json!({"objects": ["Hero", "Villain"], "include_children": true, "occlusion": true, "frame_start": 1, "frame_end": 120, "frame_step": 4}), note: "How much of each figure is hidden over the shot, by what and when; parts names hidden faces or eyes.".into() },
             ],
             mutating: false,
             returns_image: false,
@@ -219,10 +266,10 @@ pub fn specs() -> Vec<CommandSpec> {
             name: "camera.visible".into(),
             category: "camera".into(),
             summary: "List the renderable objects inside a camera's frame, largest coverage first. Use camera.project for specific objects or frame ranges and render.preview to see pixels.".into(),
-            description: "Projects every renderable geometry object of the view layer (render-enabled collection and object) through the camera, keeps those with some part inside the frame and in front of the camera, and orders them by the share of the frame they cover (ties: nearest first). Rows have the same fields as camera.project. min_coverage drops small objects and limit caps the list. Uses bounding-box corners unless exact=true. Each renderable object is its own row (there is no include_children here: an armature or empty is not renderable, its meshes are listed); use camera.project with include_children to treat a hierarchy as one subject. Occlusion is not considered: an object hidden behind a wall still counts as in frame.".into(),
+            description: "Projects every renderable geometry object of the view layer (render-enabled collection and object) through the camera, keeps those with some part inside the frame and in front of the camera, and orders them by the share of the frame they cover (ties: nearest first). Rows have the same fields as camera.project. min_coverage drops small objects and limit caps the list. Uses bounding-box corners unless exact=true. Each renderable object is its own row (there is no include_children here: an armature or empty is not renderable, its meshes are listed); use camera.project with include_children to treat a hierarchy as one subject. In frame ignores occlusion (an object behind a wall still counts); occlusion=true adds what hides each listed row.".into(),
             when_to_use: "Use to learn what a shot contains, find stray objects in frame, or pick the dominant subject. Use camera.project for specific objects or frame ranges, and render.preview to see the actual image.".into(),
             side_effects: "None. frame temporarily changes the scene frame and restores it.".into(),
-            cost_hint: "Cheap; exact:true walks every mesh's vertices.".into(),
+            cost_hint: "Cheap; exact:true walks every mesh's vertices; occlusion:true rasterizes the scene's triangles.".into(),
             params_schema: json!({
                 "type": "object",
                 "properties": {
@@ -230,7 +277,9 @@ pub fn specs() -> Vec<CommandSpec> {
                     "frame": {"type": "integer", "description": "Evaluate at this frame (default: the current frame)."},
                     "min_coverage": {"type": "number", "minimum": 0.0, "maximum": 1.0, "default": 0.0, "description": "Only list objects covering at least this share of the frame."},
                     "limit": {"type": "integer", "minimum": 0, "description": "Return at most this many rows (visible_count still counts all)."},
-                    "exact": exact_param()
+                    "exact": exact_param(),
+                    "occlusion": occlusion_param(),
+                    "occlusion_resolution": occlusion_resolution_param()
                 },
                 "additionalProperties": false
             }),
@@ -242,6 +291,7 @@ pub fn specs() -> Vec<CommandSpec> {
                     "resolution": {"type": "array", "items": {"type": "integer"}, "minItems": 2, "maxItems": 2},
                     "candidates": {"type": "integer", "description": "Renderable geometry objects tested."},
                     "visible_count": {"type": "integer", "description": "Objects in frame (before limit)."},
+                    "occlusion_buffer": {"type": "array", "items": {"type": "integer"}, "minItems": 2, "maxItems": 2, "description": "occlusion=true: size of the occlusion buffer [width, height]."},
                     "objects": {"type": "array", "items": projection_row()}
                 },
                 "required": ["camera", "frame", "resolution", "candidates", "visible_count", "objects"]
@@ -249,6 +299,7 @@ pub fn specs() -> Vec<CommandSpec> {
             examples: vec![
                 CommandExample { params: json!({}), note: "Everything the active camera sees now.".into() },
                 CommandExample { params: json!({"camera": "Camera", "frame": 24, "min_coverage": 0.01, "limit": 10}), note: "The ten largest objects in frame at frame 24.".into() },
+                CommandExample { params: json!({"occlusion": true}), note: "Everything in frame now and how much of each is actually seen.".into() },
             ],
             mutating: false,
             returns_image: false,

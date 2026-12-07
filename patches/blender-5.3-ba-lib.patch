@@ -9977,15 +9977,16 @@ index 00000000..ebf49ca7
 +}  // extern "C"
 diff --git a/source/creator/ba_shim_spatial.cc b/source/creator/ba_shim_spatial.cc
 new file mode 100644
-index 00000000..bbbdf0f6
+index 00000000..3edf5cbf
 --- /dev/null
 +++ b/source/creator/ba_shim_spatial.cc
-@@ -0,0 +1,632 @@
+@@ -0,0 +1,958 @@
 +/* SPDX-FileCopyrightText: 2026 blender-agent contributors
 + * SPDX-License-Identifier: GPL-3.0-or-later
 + *
 + * Spatial query facts: per-frame camera data and object world bounds, camera-space extents of
-+ * evaluated mesh vertices, ray casts against evaluated meshes and mesh-mesh intersection tests.
++ * evaluated mesh vertices, ray casts against evaluated meshes, mesh-mesh intersection tests and a
++ * CPU depth buffer for occlusion.
 + * Projection, framing and overlap logic live in Rust; this file only gathers evaluated data and
 + * runs the BVH queries.
 + */
@@ -10013,6 +10014,7 @@ index 00000000..bbbdf0f6
 +#include "DNA_scene_types.h"
 +
 +#include "BKE_bvh.hh"
++#include "BKE_camera.h"
 +#include "BKE_layer.hh"
 +#include "BKE_mesh.hh"
 +#include "BKE_object.hh"
@@ -10339,6 +10341,153 @@ index 00000000..bbbdf0f6
 +  return (hits % 2) == 1;
 +}
 +
++
++/* ---------------------------------------------------------------------------------------------
++ * Occlusion: a CPU depth + object-index buffer at a low resolution. Every object that renders
++ * (instances included, attributed to their instancer) is rasterized with a z-buffer through the
++ * render camera's window matrix; each target is then rasterized alone and its pixels compared
++ * with the buffer. Geometric only: materials, transparency and holdouts are ignored. */
++
++/** Something drawn into the occlusion buffer. */
++struct OccItem {
++  std::string name;
++  /** Original object (nullptr for instances, which only occlude). */
++  const Object *orig;
++  const Object *ev;
++};
++
++struct OccBuffer {
++  int w = 0, h = 0;
++  float4x4 persmat;
++  bool perspective = true;
++  float near = 0.1f, far = 100.0f;
++  float4x4 view;
++};
++
++/** Rasterize an evaluated mesh: fn(pixel, key) per covered pixel center, where key grows
++ * towards the camera (1 / depth for perspective cameras, -depth for orthographic ones).
++ * Triangles are clipped to the near and far planes in camera space. */
++template<typename Fn> void occ_raster(const OccBuffer &b, const Object *ev, Fn &&fn)
++{
++  const Mesh *me = BKE_object_get_evaluated_mesh(ev);
++  if (!me || me->faces_num == 0) return;
++  const float4x4 m = b.view * ev->object_to_world();
++  const Span<float3> pos = me->vert_positions();
++  std::vector<float3> cam(pos.size());
++  for (const int i : pos.index_range()) cam[i] = math::transform_point(m, pos[i]);
++  const Span<int> corner_verts = me->corner_verts();
++  const float4x4 winmat = b.persmat;
++  auto key_of = [&](float depth) { return b.perspective ? 1.0f / depth : -depth; };
++  auto draw = [&](const float3 *poly, int n) {
++    float sx[8], sy[8], sk[8];
++    for (int i = 0; i < n; ++i) {
++      const float4 c = winmat * float4(poly[i], 1.0f);
++      sx[i] = (c.x / c.w * 0.5f + 0.5f) * float(b.w);
++      sy[i] = (c.y / c.w * 0.5f + 0.5f) * float(b.h);
++      sk[i] = key_of(-poly[i].z);
++    }
++    for (int t = 1; t + 1 < n; ++t) {
++      const int i0 = 0, i1 = t, i2 = t + 1;
++      const float area = (sx[i1] - sx[i0]) * (sy[i2] - sy[i0]) -
++                         (sx[i2] - sx[i0]) * (sy[i1] - sy[i0]);
++      if (std::fabs(area) < 1e-12f) continue;
++      const int x0 = std::max(0, int(std::floor(std::min({sx[i0], sx[i1], sx[i2]}) - 0.5f)));
++      const int x1 = std::min(b.w - 1, int(std::ceil(std::max({sx[i0], sx[i1], sx[i2]}) - 0.5f)));
++      const int y0 = std::max(0, int(std::floor(std::min({sy[i0], sy[i1], sy[i2]}) - 0.5f)));
++      const int y1 = std::min(b.h - 1, int(std::ceil(std::max({sy[i0], sy[i1], sy[i2]}) - 0.5f)));
++      const float inv = 1.0f / area;
++      for (int y = y0; y <= y1; ++y) {
++        const float py = float(y) + 0.5f;
++        for (int x = x0; x <= x1; ++x) {
++          const float px = float(x) + 0.5f;
++          const float w0 = ((sx[i1] - px) * (sy[i2] - py) - (sx[i2] - px) * (sy[i1] - py)) * inv;
++          const float w1 = ((sx[i2] - px) * (sy[i0] - py) - (sx[i0] - px) * (sy[i2] - py)) * inv;
++          const float w2 = 1.0f - w0 - w1;
++          if (w0 < 0.0f || w1 < 0.0f || w2 < 0.0f) continue;
++          fn(y * b.w + x, w0 * sk[i0] + w1 * sk[i1] + w2 * sk[i2]);
++        }
++      }
++    }
++  };
++  for (const int3 &tri : me->corner_tris()) {
++    float3 in[8] = {cam[corner_verts[tri[0]]], cam[corner_verts[tri[1]]], cam[corner_verts[tri[2]]]};
++    int n = 3;
++    /* Sutherland-Hodgman against depth >= near and depth <= far (depth = -z). */
++    for (int plane = 0; plane < 2 && n > 0; ++plane) {
++      auto inside = [&](const float3 &p) {
++        return plane == 0 ? -p.z >= b.near : -p.z <= b.far;
++      };
++      const float limit = plane == 0 ? b.near : b.far;
++      float3 out[8];
++      int k = 0;
++      for (int i = 0; i < n; ++i) {
++        const float3 &p = in[i], &q = in[(i + 1) % n];
++        const bool ip = inside(p), iq = inside(q);
++        if (ip) out[k++] = p;
++        if (ip != iq) {
++          const float t = (limit - -p.z) / (-q.z - -p.z);
++          out[k++] = math::interpolate(p, q, t);
++        }
++      }
++      n = k;
++      std::copy(out, out + k, in);
++    }
++    if (n >= 3) draw(in, n);
++  }
++}
++
++/** Per-pixel scratch depth of one target with a generation stamp, so nothing is cleared between
++ * targets. */
++struct OccScratch {
++  std::vector<float> key;
++  std::vector<int> stamp;
++  std::vector<int> pixels;
++  int gen = 0;
++  void begin(int n)
++  {
++    if (int(key.size()) != n) {
++      key.assign(n, 0.0f);
++      stamp.assign(n, 0);
++    }
++    gen++;
++    pixels.clear();
++  }
++  void put(int p, float k)
++  {
++    if (stamp[p] != gen) {
++      stamp[p] = gen;
++      key[p] = k;
++      pixels.push_back(p);
++    }
++    else if (k > key[p]) {
++      key[p] = k;
++    }
++  }
++};
++
++/** Counts for one target: covered pixels, pixels seen, and pixels hidden per occluder name. */
++struct OccCount {
++  int pixels = 0;
++  int visible = 0;
++  std::map<std::string, int> occluders;
++};
++
++void append_occ_count(DictionaryValue &d, const OccCount &c)
++{
++  d.append_int("pixels", c.pixels);
++  d.append_int("visible", c.visible);
++  std::vector<std::pair<std::string, int>> rows(c.occluders.begin(), c.occluders.end());
++  std::sort(rows.begin(), rows.end(), [](const auto &a, const auto &b) {
++    return a.second != b.second ? a.second > b.second : a.first < b.first;
++  });
++  auto oa = d.append_array("occluders");
++  for (const auto &[name, n] : rows) {
++    auto od = oa->append_dict();
++    od->append_str("name", name);
++    od->append_int("pixels", n);
++  }
++}
++
 +}  // namespace
 +
 +namespace blender::ba_internal {
@@ -10603,6 +10752,183 @@ index 00000000..bbbdf0f6
 +      }
 +      if (contained) row->append_str("contained", contained);
 +      else row->append("contained", std::make_shared<NullValue>());
++    }
++    *out_json = dup_cstr(serialize_json_val(*out));
++    return BA_OK;
++  }
++
++  if (std::strcmp(op, "spatial_occlusion") == 0) {
++    /* targets: [[member, ...], ...]; one row per target, plus per-member rows ("parts") for
++     * targets with more than one member. */
++    const ArrayValue *ta = get_array(d, "targets");
++    if (!ta) {
++      set_error("spatial_occlusion needs targets");
++      return BA_ERR_INVALID_ARG;
++    }
++    std::vector<std::string> missing;
++    std::vector<std::vector<Object *>> targets;
++    for (const auto &tv : ta->elements()) {
++      std::vector<Object *> members;
++      if (const auto *ma = tv->as_array_value()) {
++        for (const auto &mv : ma->elements()) {
++          const auto *s = mv->as_string_value();
++          if (!s) continue;
++          if (Object *ob = find_object(bmain, s->value().c_str())) members.push_back(ob);
++          else missing.push_back(s->value());
++        }
++      }
++      targets.push_back(std::move(members));
++    }
++    Object *cam_ob = scene->camera;
++    if (auto cn = d->lookup_str("camera")) {
++      cam_ob = find_object(bmain, std::string(*cn).c_str());
++      if (!cam_ob) {
++        set_error("Camera object not found: " + std::string(*cn));
++        return BA_ERR_NOT_FOUND;
++      }
++    }
++    if (!cam_ob || cam_ob->type != OB_CAMERA) {
++      set_error(cam_ob ? std::string("Not a camera object: ") + (cam_ob->id.name + 2) :
++                         std::string("Scene has no active camera"));
++      return cam_ob ? BA_ERR_INVALID_ARG : BA_ERR_NOT_FOUND;
++    }
++    std::vector<int> frames;
++    if (const ArrayValue *fa = get_array(d, "frames")) {
++      for (const auto &e : fa->elements()) frames.push_back(int(num(e.get(), scene->r.cfra)));
++    }
++    if (frames.empty()) frames.push_back(scene->r.cfra);
++    const int long_side = std::clamp(int(num(get(d, "resolution"), 512.0)), 16, 8192);
++
++    /* Objects that render: base enabled for render, hide_render and camera ray visibility off. */
++    BKE_view_layer_synced_ensure(*bmain, scene, vl);
++    std::set<const Object *> renders;
++    std::vector<Object *> scope_objects;
++    for (Base &base : *BKE_view_layer_object_bases_get(vl)) {
++      Object *ob = base.object;
++      if (!ob || (base.flag & BASE_ENABLED_RENDER) == 0) continue;
++      if (ob->visibility_flag & (OB_HIDE_RENDER | OB_HIDE_CAMERA)) continue;
++      renders.insert(ob);
++      scope_objects.push_back(ob);
++    }
++    for (const auto &members : targets) {
++      scope_objects.insert(scope_objects.end(), members.begin(), members.end());
++    }
++    scope_objects.push_back(cam_ob);
++    HiddenObjectsEvalScope hidden_scope(C, scope_objects);
++    Depsgraph *dg = CTX_data_ensure_evaluated_depsgraph(C);
++    BKE_scene_graph_update_tagged(dg, bmain);
++
++    const float aspect = float(scene->r.xsch) * scene->r.xasp /
++                         std::max(1e-6f, float(scene->r.ysch) * scene->r.yasp);
++    OccBuffer b;
++    b.w = aspect >= 1.0f ? long_side : std::max(1, int(std::lround(long_side * aspect)));
++    b.h = aspect >= 1.0f ? std::max(1, int(std::lround(long_side / aspect))) : long_side;
++    const int npix = b.w * b.h;
++
++    auto out = std::make_shared<DictionaryValue>();
++    out->append_str("camera", cam_ob->id.name + 2);
++    out->append_int("width", b.w);
++    out->append_int("height", b.h);
++    auto miss = out->append_array("missing");
++    for (const std::string &n : missing) miss->append_str(n);
++
++    std::vector<float> zkey(npix);
++    std::vector<int> zid(npix);
++    OccScratch part_scratch, group_scratch;
++    FrameScope frame_scope(scene, dg);
++    auto fa = out->append_array("frames");
++    for (const int frame : frames) {
++      frame_scope.go(frame);
++      const Object *cev = DEG_get_evaluated(dg, cam_ob);
++      CameraParams params;
++      BKE_camera_params_init(&params);
++      BKE_camera_params_from_object(&params, cev);
++      BKE_camera_params_compute_viewplane(
++          &params, scene->r.xsch, scene->r.ysch, scene->r.xasp, scene->r.yasp);
++      BKE_camera_params_compute_matrix(&params);
++      b.view = math::invert(math::normalize(cev->object_to_world()));
++      b.persmat = float4x4(params.winmat);
++      b.perspective = !params.is_ortho;
++      b.near = params.clip_start;
++      b.far = params.clip_end;
++
++      /* The scene's depth + object-index buffer. */
++      std::vector<OccItem> items;
++      std::fill(zkey.begin(), zkey.end(), -FLT_MAX);
++      std::fill(zid.begin(), zid.end(), -1);
++      DEGObjectIterSettings settings{};
++      settings.depsgraph = dg;
++      settings.flags = DEG_ITER_OBJECT_FLAG_LINKED_DIRECTLY | DEG_ITER_OBJECT_FLAG_LINKED_VIA_SET |
++                       DEG_ITER_OBJECT_FLAG_DUPLI;
++      DEG_OBJECT_ITER_BEGIN (&settings, instance) {
++        if (instance->base_flag & BASE_FROM_DUPLI) {
++          const Object *parent = data_.dupli_parent ? DEG_get_original(data_.dupli_parent) :
++                                                      nullptr;
++          if (!parent || !renders.count(parent)) continue;
++          if (instance->visibility_flag & (OB_HIDE_RENDER | OB_HIDE_CAMERA)) continue;
++          items.push_back({parent->id.name + 2, nullptr, instance});
++        }
++        else {
++          const Object *orig = DEG_get_original(instance);
++          if (!renders.count(orig)) continue;
++          if (!(BKE_object_visibility(instance, DAG_EVAL_RENDER) & OB_VISIBLE_SELF)) continue;
++          items.push_back({orig->id.name + 2, orig, instance});
++        }
++        /* Dupli objects are temporary: rasterize while the iterator holds them. */
++        const int id = int(items.size()) - 1;
++        occ_raster(b, instance, [&](int p, float k) {
++          if (k > zkey[p]) {
++            zkey[p] = k;
++            zid[p] = id;
++          }
++        });
++      }
++      DEG_OBJECT_ITER_END;
++
++      /* Whether the buffer's front surface at p is the target, else who hides it. */
++      auto judge = [&](int p, float k, const std::set<const Object *> &self, OccCount &c) {
++        c.pixels++;
++        const int id = zid[p];
++        const float tol = 1e-5f * std::max(1.0f, std::fabs(k));
++        if (id < 0 || (items[id].orig && self.count(items[id].orig)) || zkey[p] <= k + tol) {
++          c.visible++;
++        }
++        else {
++          c.occluders[items[id].name]++;
++        }
++      };
++      auto fd = fa->append_dict();
++      fd->append_int("frame", frame);
++      auto rows = fd->append_array("targets");
++      for (const auto &members : targets) {
++        const std::set<const Object *> group(members.begin(), members.end());
++        auto row = rows->append_dict();
++        OccCount whole;
++        std::vector<OccCount> parts(members.size());
++        group_scratch.begin(npix);
++        for (size_t i = 0; i < members.size(); ++i) {
++          const Object *ev = DEG_get_evaluated(dg, members[i]);
++          part_scratch.begin(npix);
++          occ_raster(b, ev, [&](int p, float k) {
++            part_scratch.put(p, k);
++            group_scratch.put(p, k);
++          });
++          if (members.size() > 1) {
++            const std::set<const Object *> self = {members[i]};
++            for (const int p : part_scratch.pixels) judge(p, part_scratch.key[p], self, parts[i]);
++          }
++        }
++        for (const int p : group_scratch.pixels) judge(p, group_scratch.key[p], group, whole);
++        append_occ_count(*row, whole);
++        if (members.size() > 1) {
++          auto pa = row->append_array("parts");
++          for (size_t i = 0; i < members.size(); ++i) {
++            auto pd = pa->append_dict();
++            pd->append_str("name", members[i]->id.name + 2);
++            append_occ_count(*pd, parts[i]);
++          }
++        }
++      }
 +    }
 +    *out_json = dup_cstr(serialize_json_val(*out));
 +    return BA_OK;

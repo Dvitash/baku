@@ -1195,6 +1195,285 @@ fn camera_payload(params: &Value) -> Map<String, Value> {
 }
 
 // ---------------------------------------------------------------------------
+// Occlusion (occlusion=true)
+// ---------------------------------------------------------------------------
+
+/// Long side of the occlusion buffer in pixels when occlusion_resolution is not given.
+const OCCLUSION_RESOLUTION: i64 = 512;
+/// Occluders listed per row, most hiding first.
+const MAX_OCCLUDERS: usize = 5;
+
+/// One target's pixels at one frame from the shim's depth + object-index pass.
+#[derive(Clone, Default)]
+struct OccCount {
+    pixels: u64,
+    visible: u64,
+    /// Pixels hidden per occluder, most first.
+    occluders: Vec<(String, u64)>,
+}
+
+impl OccCount {
+    fn parse(v: &Value) -> Self {
+        let n = |k: &str| v.get(k).and_then(Value::as_u64).unwrap_or(0);
+        OccCount {
+            pixels: n("pixels"),
+            visible: n("visible"),
+            occluders: v
+                .get("occluders")
+                .and_then(Value::as_array)
+                .into_iter()
+                .flatten()
+                .map(|o| {
+                    let name = o.get("name").and_then(Value::as_str).unwrap_or("");
+                    let px = o.get("pixels").and_then(Value::as_u64).unwrap_or(0);
+                    (name.to_string(), px)
+                })
+                .collect(),
+        }
+    }
+
+    /// Share of the target's in-frame pixels not hidden by other objects; None out of frame.
+    fn unoccluded(&self) -> Option<f64> {
+        (self.pixels > 0).then(|| self.visible as f64 / self.pixels as f64)
+    }
+
+    fn share(&self, px: u64) -> f64 {
+        px as f64 / self.pixels.max(1) as f64
+    }
+
+    fn json(&self) -> Value {
+        json!({
+            "unoccluded_fraction": self.unoccluded().map(r5),
+            "pixels": self.pixels,
+            "occluders": self.occluders.iter().take(MAX_OCCLUDERS)
+                .map(|(name, px)| json!({"name": name, "fraction": r5(self.share(*px))}))
+                .collect::<Vec<_>>(),
+        })
+    }
+}
+
+/// Occlusion of one row at one frame; parts are the members of an include_children group, each
+/// hidden by anything else, its own group included.
+#[derive(Clone, Default)]
+struct OccRow {
+    whole: OccCount,
+    parts: Vec<(String, OccCount)>,
+}
+
+impl OccRow {
+    fn json(&self) -> Value {
+        let mut out = self.whole.json();
+        if self.parts.is_empty() {
+            return out;
+        }
+        let mut parts: Vec<&(String, OccCount)> = self
+            .parts
+            .iter()
+            .filter(|(_, c)| c.unoccluded().is_some_and(|f| f < 1.0))
+            .collect();
+        parts.sort_by(|a, b| {
+            let f = |c: &OccCount| c.unoccluded().unwrap_or(1.0);
+            f(&a.1).total_cmp(&f(&b.1))
+        });
+        out["parts"] = parts
+            .iter()
+            .map(|(name, c)| {
+                let mut p = c.json();
+                p["name"] = json!(name);
+                p
+            })
+            .collect();
+        out
+    }
+}
+
+/// An occluder over a frame range: its largest share, where, and the frames it hides anything in.
+struct OccSpan {
+    name: String,
+    fraction: f64,
+    peak_frame: i64,
+    frames: u64,
+    frame_start: i64,
+    frame_end: i64,
+}
+
+/// Occlusion of one row over a frame range.
+#[derive(Default)]
+struct OccSummary {
+    unoccluded: Option<(f64, f64)>,
+    min_frame: Option<i64>,
+    pixels: Option<(f64, f64)>,
+    occluders: Vec<OccSpan>,
+    parts: Vec<(String, OccSummary)>,
+}
+
+impl OccSummary {
+    fn add_count(&mut self, frame: i64, c: &OccCount) {
+        let Some(f) = c.unoccluded() else {
+            return;
+        };
+        if self.unoccluded.is_none_or(|(lo, _)| f < lo) {
+            self.min_frame = Some(frame);
+        }
+        widen(&mut self.unoccluded, f, f);
+        widen(&mut self.pixels, c.pixels as f64, c.pixels as f64);
+        for (name, px) in &c.occluders {
+            let share = c.share(*px);
+            match self.occluders.iter_mut().find(|s| s.name == *name) {
+                Some(s) => {
+                    if share > s.fraction {
+                        s.fraction = share;
+                        s.peak_frame = frame;
+                    }
+                    s.frames += 1;
+                    s.frame_end = frame;
+                }
+                None => self.occluders.push(OccSpan {
+                    name: name.clone(),
+                    fraction: share,
+                    peak_frame: frame,
+                    frames: 1,
+                    frame_start: frame,
+                    frame_end: frame,
+                }),
+            }
+        }
+    }
+
+    fn add(&mut self, frame: i64, row: &OccRow) {
+        self.add_count(frame, &row.whole);
+        for (i, (name, c)) in row.parts.iter().enumerate() {
+            if self.parts.len() <= i {
+                self.parts.push((name.clone(), OccSummary::default()));
+            }
+            self.parts[i].1.add_count(frame, c);
+        }
+    }
+
+    fn json(&self) -> Value {
+        let range = |r: Option<(f64, f64)>| {
+            r.map(|(a, b)| json!({"min": r5(a), "max": r5(b)}))
+                .unwrap_or(Value::Null)
+        };
+        let mut occluders: Vec<&OccSpan> = self.occluders.iter().collect();
+        occluders.sort_by(|a, b| b.fraction.total_cmp(&a.fraction));
+        let mut out = json!({
+            "unoccluded_fraction": range(self.unoccluded),
+            "min_frame": self.min_frame,
+            "pixels": range(self.pixels),
+            "occluders": occluders.iter().take(MAX_OCCLUDERS).map(|s| json!({
+                "name": s.name,
+                "fraction": r5(s.fraction),
+                "peak_frame": s.peak_frame,
+                "frames": s.frames,
+                "frame_start": s.frame_start,
+                "frame_end": s.frame_end,
+            })).collect::<Vec<_>>(),
+        });
+        if !self.parts.is_empty() {
+            let mut parts: Vec<&(String, OccSummary)> = self
+                .parts
+                .iter()
+                .filter(|(_, s)| s.unoccluded.is_some_and(|(lo, _)| lo < 1.0))
+                .collect();
+            parts.sort_by(|a, b| {
+                let lo = |s: &OccSummary| s.unoccluded.map_or(1.0, |(lo, _)| lo);
+                lo(&a.1).total_cmp(&lo(&b.1))
+            });
+            out["parts"] = parts
+                .iter()
+                .map(|(name, s)| {
+                    let mut p = s.json();
+                    p["name"] = json!(name);
+                    p
+                })
+                .collect();
+        }
+        out
+    }
+}
+
+/// Occlusion pass result: rows per frame (in the targets' order) and the buffer size.
+struct Occlusion {
+    frames: HashMap<i64, Vec<OccRow>>,
+    buffer: [i64; 2],
+}
+
+fn occlusion_resolution(params: &Value) -> i64 {
+    params
+        .get("occlusion_resolution")
+        .and_then(Value::as_i64)
+        .unwrap_or(OCCLUSION_RESOLUTION)
+}
+
+/// Rasterize the scene's renderable geometry into a depth + object-index buffer at each frame
+/// (through the frame's camera, marker switches included) and measure how much of each target
+/// (a list of member objects) is hidden and by what.
+fn occlusion(
+    engine: &BlenderEngine,
+    params: &Value,
+    targets: &[Vec<String>],
+    frames: &[i64],
+) -> Result<Occlusion, CommandError> {
+    let groups = marker_cameras(engine, params, frames).unwrap_or_else(|| {
+        let camera = params.get("camera").and_then(Value::as_str).unwrap_or("");
+        vec![(camera.to_string(), frames.to_vec())]
+    });
+    let mut out = Occlusion {
+        frames: HashMap::new(),
+        buffer: [0, 0],
+    };
+    for (camera, fs) in groups {
+        let mut payload = json!({
+            "targets": targets,
+            "frames": fs,
+            "resolution": occlusion_resolution(params),
+        });
+        if !camera.is_empty() {
+            payload["camera"] = json!(camera);
+        }
+        let raw = engine
+            .inspect_op_json("spatial_occlusion", &payload.to_string())
+            .map_err(gather_err)?;
+        let v = parse_shim(&raw, "spatial_occlusion")?;
+        check_missing(&v)?;
+        out.buffer = [
+            v.get("width").and_then(Value::as_i64).unwrap_or(0),
+            v.get("height").and_then(Value::as_i64).unwrap_or(0),
+        ];
+        for fr in v
+            .get("frames")
+            .and_then(Value::as_array)
+            .into_iter()
+            .flatten()
+        {
+            let rows = fr
+                .get("targets")
+                .and_then(Value::as_array)
+                .into_iter()
+                .flatten()
+                .map(|t| OccRow {
+                    whole: OccCount::parse(t),
+                    parts: t
+                        .get("parts")
+                        .and_then(Value::as_array)
+                        .into_iter()
+                        .flatten()
+                        .map(|p| {
+                            let name = p.get("name").and_then(Value::as_str).unwrap_or("");
+                            (name.to_string(), OccCount::parse(p))
+                        })
+                        .collect(),
+                })
+                .collect();
+            let frame = fr.get("frame").and_then(Value::as_i64).unwrap_or(0);
+            out.frames.insert(frame, rows);
+        }
+    }
+    Ok(out)
+}
+
+// ---------------------------------------------------------------------------
 // camera.project
 // ---------------------------------------------------------------------------
 
@@ -1222,6 +1501,21 @@ pub fn handle_project(ctx: &mut CommandContext<'_>, params: &Value) -> Result<Va
     let exact = bool_param(params, "exact");
     let per_frame = bool_param(params, "per_frame");
     let range = g.frames.len() > 1;
+    let occ = if bool_param(params, "occlusion") {
+        let targets: Vec<Vec<String>> = if groups.is_empty() {
+            g.frames
+                .first()
+                .map(|f| f.objects.iter().map(|o| vec![o.name.clone()]).collect())
+                .unwrap_or_default()
+        } else {
+            groups.iter().map(|(_, _, m)| m.clone()).collect()
+        };
+        let frames: Vec<i64> = g.frames.iter().map(|f| f.frame).collect();
+        Some(occlusion(ctx.engine, params, &targets, &frames)?)
+    } else {
+        None
+    };
+    let mut occ_summaries: Vec<OccSummary> = Vec::new();
     let mut summaries: Vec<(String, Summary)> = Vec::new();
     let mut objects = Vec::new();
     let mut frame_rows = Vec::new();
@@ -1254,15 +1548,25 @@ pub fn handle_project(ctx: &mut CommandContext<'_>, params: &Value) -> Result<Va
                 .collect()
         };
         let mut rows = Vec::new();
+        let occ_rows = occ.as_ref().and_then(|o| o.frames.get(&frame.frame));
         for (i, row) in projected.iter().enumerate() {
+            let occ_row = occ_rows.and_then(|r| r.get(i));
             if range {
                 if summaries.len() <= i {
                     summaries.push((row.name.clone(), Summary::default()));
+                    occ_summaries.push(OccSummary::default());
                 }
                 summaries[i].1.add(row);
+                if let Some(o) = occ_row {
+                    occ_summaries[i].add(frame.frame, o);
+                }
             }
             if per_frame || !range {
-                rows.push(row_json(row, g.width, g.height));
+                let mut j = row_json(row, g.width, g.height);
+                if occ.is_some() {
+                    j["occlusion"] = occ_row.map(OccRow::json).unwrap_or(Value::Null);
+                }
+                rows.push(j);
             }
         }
         if per_frame {
@@ -1275,7 +1579,14 @@ pub fn handle_project(ctx: &mut CommandContext<'_>, params: &Value) -> Result<Va
     if range {
         objects = summaries
             .iter()
-            .map(|(name, s)| s.json(name, g.width, g.height))
+            .zip(&occ_summaries)
+            .map(|((name, s), o)| {
+                let mut j = s.json(name, g.width, g.height);
+                if occ.is_some() {
+                    j["occlusion"] = o.json();
+                }
+                j
+            })
             .collect();
     }
     let mut out = json!({
@@ -1294,6 +1605,9 @@ pub fn handle_project(ctx: &mut CommandContext<'_>, params: &Value) -> Result<Va
     }
     if per_frame {
         out["per_frame"] = Value::Array(frame_rows);
+    }
+    if let Some(o) = &occ {
+        out["occlusion_buffer"] = json!(o.buffer);
     }
     if !exact && !g.frames.is_empty() && out["objects"].as_array().is_some_and(|o| !o.is_empty()) {
         out["hint"] = json!(
@@ -1333,14 +1647,31 @@ pub fn handle_visible(ctx: &mut CommandContext<'_>, params: &Value) -> Result<Va
     if let Some(limit) = params.get("limit").and_then(Value::as_u64) {
         rows.truncate(limit as usize);
     }
-    Ok(json!({
+    let mut objects: Vec<Value> = rows
+        .iter()
+        .map(|r| row_json(r, g.width, g.height))
+        .collect();
+    let mut out = json!({
         "camera": camera,
         "frame": frame.frame,
         "resolution": [g.width, g.height],
         "candidates": frame.objects.len(),
         "visible_count": visible,
-        "objects": rows.iter().map(|r| row_json(r, g.width, g.height)).collect::<Vec<_>>(),
-    }))
+    });
+    if bool_param(params, "occlusion") {
+        let targets: Vec<Vec<String>> = rows.iter().map(|r| vec![r.name.clone()]).collect();
+        let occ = occlusion(ctx.engine, params, &targets, &[frame.frame])?;
+        let occ_rows = occ.frames.get(&frame.frame);
+        for (i, j) in objects.iter_mut().enumerate() {
+            j["occlusion"] = occ_rows
+                .and_then(|r| r.get(i))
+                .map(OccRow::json)
+                .unwrap_or(Value::Null);
+        }
+        out["occlusion_buffer"] = json!(occ.buffer);
+    }
+    out["objects"] = Value::Array(objects);
+    Ok(out)
 }
 
 // ---------------------------------------------------------------------------
