@@ -752,10 +752,10 @@ index 75b66379..ac47a192 100644
          TARGETS blender_cpu_check
 diff --git a/source/creator/ba_shim.cc b/source/creator/ba_shim.cc
 new file mode 100644
-index 00000000..cae5d53c
+index 00000000..6b0e04a4
 --- /dev/null
 +++ b/source/creator/ba_shim.cc
-@@ -0,0 +1,2894 @@
+@@ -0,0 +1,2960 @@
 +/* SPDX-FileCopyrightText: 2026 blender-agent contributors
 + * SPDX-License-Identifier: GPL-3.0-or-later
 + */
@@ -1320,6 +1320,55 @@ index 00000000..cae5d53c
 +  }
 +}
 +
++enum class MainIdPrefix { Other, Found, Missing };
++
++/* A path into a bpy.data collection by name (`objects["Cube"].location`): find the ID with a
++ * plain name compare in list order, which is what RNA's collection lookup does too, but without
++ * allocating every name it compares. Sets the ID pointer and the rest after `].` when Found;
++ * Missing when no such ID exists (no other resolution can succeed then). */
++static MainIdPrefix resolve_main_id_prefix(Main *bmain,
++                                           const char *path,
++                                           PointerRNA *r_ptr,
++                                           const char **r_rest)
++{
++  static const struct {
++    const char *collection;
++    short code;
++  } collections[] = {
++      {"objects", ID_OB},   {"materials", ID_MA},   {"meshes", ID_ME},  {"node_groups", ID_NT},
++      {"actions", ID_AC},   {"collections", ID_GR}, {"cameras", ID_CA}, {"lights", ID_LA},
++      {"worlds", ID_WO},    {"images", ID_IM},      {"textures", ID_TE}, {"curves", ID_CU_LEGACY},
++      {"scenes", ID_SCE},
++  };
++  for (const auto &entry : collections) {
++    const size_t len = std::strlen(entry.collection);
++    if (std::strncmp(path, entry.collection, len) != 0 || path[len] != '[' || path[len + 1] != '"')
++    {
++      continue;
++    }
++    std::string name;
++    const char *p = path + len + 2;
++    for (; *p && *p != '"'; ++p) {
++      if (*p == '\\' && (p[1] == '"' || p[1] == '\\')) {
++        ++p;
++      }
++      name.push_back(*p);
++    }
++    if (p[0] != '"' || p[1] != ']' || p[2] != '.') {
++      return MainIdPrefix::Other;
++    }
++    for (ID &id : *which_libbase(bmain, entry.code)) {
++      if (std::strcmp(id.name + 2, name.c_str()) == 0) {
++        *r_ptr = RNA_id_pointer_create(&id);
++        *r_rest = p + 3;
++        return MainIdPrefix::Found;
++      }
++    }
++    return MainIdPrefix::Missing;
++  }
++  return MainIdPrefix::Other;
++}
++
 +bool resolve_rna_root_and_path(bContext *C,
 +                               const char *full_path,
 +                               PointerRNA *r_ptr,
@@ -1343,6 +1392,23 @@ index 00000000..cae5d53c
 +    root = RNA_main_pointer_create(bmain);
 +  }
 +
++  *r_index = -1;
++  PointerRNA id_root{};
++  const char *id_subpath = nullptr;
++  if (std::strncmp(full_path, "scene.", 6) != 0) {
++    switch (resolve_main_id_prefix(bmain, subpath, &id_root, &id_subpath)) {
++      case MainIdPrefix::Found:
++        if (RNA_path_resolve_property_full(&id_root, id_subpath, r_ptr, r_prop, r_index)) {
++          return true;
++        }
++        break;
++      /* Neither bpy.data nor the scene (whose objects are all in bpy.data) has it. */
++      case MainIdPrefix::Missing:
++        return false;
++      case MainIdPrefix::Other:
++        break;
++    }
++  }
 +  *r_index = -1;
 +  if (RNA_path_resolve_property_full(&root, subpath, r_ptr, r_prop, r_index)) {
 +    return true;
@@ -3851,10 +3917,10 @@ index 00000000..1b646d90
 +#endif /* BA_SHIM_H */
 diff --git a/source/creator/ba_shim_anim.cc b/source/creator/ba_shim_anim.cc
 new file mode 100644
-index 00000000..c824c820
+index 00000000..0d7caa7a
 --- /dev/null
 +++ b/source/creator/ba_shim_anim.cc
-@@ -0,0 +1,923 @@
+@@ -0,0 +1,963 @@
 +/* SPDX-FileCopyrightText: 2026 blender-agent contributors
 + * SPDX-License-Identifier: GPL-3.0-or-later
 + *
@@ -4019,6 +4085,28 @@ index 00000000..c824c820
 +
 +extern "C" {
 +
++/* Evaluate one driver on the original data the way the depsgraph's BKE_animsys_eval_driver
++ * does, writing its value and status flags there, without evaluating the scene. */
++static bool eval_driver_on_original(bContext *C, ID *id, FCurve *fcu)
++{
++  ChannelDriver *driver = fcu->driver;
++  if ((fcu->flag & (FCURVE_MUTED | FCURVE_DISABLED)) == 0 && !(driver->flag & DRIVER_FLAG_INVALID))
++  {
++    PointerRNA id_ptr = RNA_id_pointer_create(id);
++    PathResolvedRNA anim_rna;
++    if (BKE_animsys_rna_path_resolve(&id_ptr, fcu->rna_path_parsed(), fcu->array_index, &anim_rna))
++    {
++      const AnimationEvalContext anim_eval_context = BKE_animsys_eval_context_construct(
++          CTX_data_depsgraph_pointer(C), BKE_scene_ctime_get(CTX_data_scene(C)));
++      const float curval = calculate_fcurve(&anim_rna, fcu, &anim_eval_context);
++      if (!BKE_animsys_write_to_rna_path(&anim_rna, curval)) {
++        driver->flag |= DRIVER_FLAG_INVALID;
++      }
++    }
++  }
++  return (driver->flag & DRIVER_FLAG_INVALID) == 0;
++}
++
 +BA_API int32_t ba_driver_op_json(const char *op, const char *payload_json, char **out_json)
 +{
 +  bContext *C = require_ctx();
@@ -4175,8 +4263,17 @@ index 00000000..c824c820
 +    DEG_relations_tag_update(bmain);
 +    DEG_id_tag_update(&ob->id, ID_RECALC_ANIMATION | ID_RECALC_TRANSFORM | ID_RECALC_PARAMETERS | ID_RECALC_SYNC_TO_EVAL);
 +    ba_mark_scene_mutated(false);
-+    Depsgraph *dg = CTX_data_ensure_evaluated_depsgraph(C);
-+    BKE_scene_graph_update_tagged(dg, bmain);
++    /* evaluate: false leaves the scene evaluation to the caller and evaluates this driver
++     * alone, so its validity is known now. */
++    const bool evaluate = d->lookup_bool("evaluate").value_or(true);
++    bool valid_after_eval = true;
++    if (evaluate) {
++      Depsgraph *dg = CTX_data_ensure_evaluated_depsgraph(C);
++      BKE_scene_graph_update_tagged(dg, bmain);
++    }
++    else {
++      valid_after_eval = eval_driver_on_original(C, &ob->id, fcu);
++    }
 +
 +    auto out = std::make_shared<DictionaryValue>();
 +    out->append_str("object", ob->id.name + 2);
@@ -4186,6 +4283,10 @@ index 00000000..c824c820
 +    out->append_bool("is_simple_expression", is_simple);
 +    out->append_bool("is_valid", is_valid);
 +    out->append_int("variables_count", var_count);
++    if (!evaluate) {
++      out->append_bool("evaluated", false);
++      out->append_bool("is_valid_after_eval", valid_after_eval);
++    }
 +    *out_json = dup_cstr(serialize_json_val(*out));
 +    return BA_OK;
 +  }
@@ -4424,11 +4525,16 @@ index 00000000..c824c820
 +
 +    DEG_relations_tag_update(bmain);
 +    ba_mark_scene_mutated(false);
-+    Depsgraph *dg = CTX_data_ensure_evaluated_depsgraph(C);
-+    BKE_scene_graph_update_for_newframe(dg);
++    /* evaluate: false leaves the frame re-evaluation to the caller. */
++    const bool evaluate = d->lookup_bool("evaluate").value_or(true);
++    if (evaluate) {
++      Depsgraph *dg = CTX_data_ensure_evaluated_depsgraph(C);
++      BKE_scene_graph_update_for_newframe(dg);
++    }
 +
 +    auto out = std::make_shared<DictionaryValue>();
 +    out->append_int("keys_inserted", total_keys);
++    if (!evaluate) out->append_bool("evaluated", false);
 +    out->append_double("previous_frame", scene ? (double(scene->r.cfra) + double(scene->r.subframe)) : 1.0);
 +    auto objs_rep = out->append_dict("objects");
 +    std::vector<std::string> seen_objs;
@@ -4780,10 +4886,10 @@ index 00000000..c824c820
 +}  // extern "C"
 diff --git a/source/creator/ba_shim_extra.cc b/source/creator/ba_shim_extra.cc
 new file mode 100644
-index 00000000..fe7b0b51
+index 00000000..bde41108
 --- /dev/null
 +++ b/source/creator/ba_shim_extra.cc
-@@ -0,0 +1,1168 @@
+@@ -0,0 +1,1182 @@
 +/* SPDX-FileCopyrightText: 2026 blender-agent contributors
 + * SPDX-License-Identifier: GPL-3.0-or-later
 + *
@@ -5113,16 +5219,25 @@ index 00000000..fe7b0b51
 +      scene->r.cfra = static_cast<int>(*f);
 +      changed_frame = true;
 +    }
-+    HiddenObjectsEvalScope hidden_scope(C, {ob});
-+    Depsgraph *dg = CTX_data_ensure_evaluated_depsgraph(C);
-+    if (changed_frame) BKE_scene_graph_update_for_newframe(dg);
-+    else BKE_scene_graph_update_tagged(dg, bmain);
-+    const Object *ev = DEG_get_evaluated(dg, ob);
++    /* evaluate: false reads the original object and leaves the depsgraph alone (no world
++     * matrix or bounds then); the caller evaluates later. */
++    const bool evaluate = d->lookup_bool("evaluate").value_or(true) || changed_frame;
++    std::optional<HiddenObjectsEvalScope> hidden_scope;
++    Depsgraph *dg = nullptr;
++    const Object *ev = ob;
++    if (evaluate) {
++      hidden_scope.emplace(C, std::vector<Object *>{ob});
++      dg = CTX_data_ensure_evaluated_depsgraph(C);
++      if (changed_frame) BKE_scene_graph_update_for_newframe(dg);
++      else BKE_scene_graph_update_tagged(dg, bmain);
++      ev = DEG_get_evaluated(dg, ob);
++    }
 +
 +    auto out = std::make_shared<DictionaryValue>();
 +    out->append_str("name", ob->id.name + 2);
 +    out->append_str("type", object_type_name(ob->type));
 +    out->append_int("frame", scene->r.cfra);
++    if (!evaluate) out->append_bool("evaluated", false);
 +    if (ob->parent) out->append_str("parent", ob->parent->id.name + 2);
 +    else out->append("parent", std::make_shared<NullValue>());
 +    out->append_bool("hide_viewport", (ob->visibility_flag & OB_HIDE_VIEWPORT) != 0);
@@ -5150,13 +5265,18 @@ index 00000000..fe7b0b51
 +      s->append_double(ev->scale[i]);
 +    }
 +
-+    const float4x4 &wm = ev->object_to_world();
-+    auto wma = out->append_array("world_matrix");
-+    for (int row_i = 0; row_i < 4; ++row_i) {
-+      auto row = wma->append_array();
-+      for (int col_i = 0; col_i < 4; ++col_i) row->append_double(wm[col_i][row_i]);
++    if (evaluate) {
++      const float4x4 &wm = ev->object_to_world();
++      auto wma = out->append_array("world_matrix");
++      for (int row_i = 0; row_i < 4; ++row_i) {
++        auto row = wma->append_array();
++        for (int col_i = 0; col_i < 4; ++col_i) row->append_double(wm[col_i][row_i]);
++      }
 +    }
-+    if (auto bb = eval_world_bbox(ev)) out->append("world_bbox", bb);
++    else {
++      out->append("world_matrix", std::make_shared<NullValue>());
++    }
++    if (auto bb = evaluate ? eval_world_bbox(ev) : nullptr) out->append("world_bbox", bb);
 +    else out->append("world_bbox", std::make_shared<NullValue>());
 +
 +    auto cols_arr = out->append_array("collections");
