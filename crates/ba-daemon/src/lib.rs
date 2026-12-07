@@ -2,7 +2,7 @@
 //!
 //! One `ba-daemon` process owns one in-process Blender 5.3 context (initialised on
 //! the main thread), serves many Unix-socket clients, and executes commands through
-//! a single main-thread actor. Long work runs as background jobs in a priority
+//! a single main-thread actor. Long work runs as background jobs in a FIFO
 //! queue with live per-frame progress and cancellation.
 //!
 //! # Integration contract
@@ -19,7 +19,7 @@
 //! * **Auth**: when `--token` (or `BLENDER_AGENT_TOKEN`) is set, every request must carry
 //!   the same `token`; otherwise it gets `AUTH_ERROR`.
 //! * **Background jobs**: any command's params may add
-//!   `{"background": true, "priority": "high"|int, "job_name": "..."}`.
+//!   `{"background": true, "job_name": "..."}`.
 //!   The daemon strips those keys, answers `{"job_id": ..., "state": "queued"}`
 //!   immediately, and runs the command later on the actor.
 //! * **Progress streaming** (RS-16 CLI, RS-17 MCP): `job.wait` with

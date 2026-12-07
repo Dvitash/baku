@@ -10,27 +10,9 @@ use crate::schema::CommandSpec;
 use serde_json::{Map, Value, json};
 
 /// Top-level keys the daemon removes from a command's params before dispatch.
-/// (The old nested `job: {background, priority, name}` object is rewritten to these by
-/// crate::deprecated before anything reads the params.)
-pub const JOB_OPTION_KEYS: [&str; 3] = ["background", "priority", "job_name"];
-
-/// Priority labels and their queue rank (higher runs first).
-pub const PRIORITY_LABELS: [(&str, i32); 11] = [
-    ("critical", 20),
-    ("urgent", 20),
-    ("now", 20),
-    ("high", 10),
-    ("interactive", 10),
-    ("normal", 5),
-    ("default", 5),
-    ("low", 0),
-    ("batch", 0),
-    ("background", 0),
-    ("idle", 0),
-];
-
-/// Integer priorities are clamped to this range.
-pub const PRIORITY_RANGE: (i64, i64) = (-100, 100);
+/// (The old nested `job: {background, name}` object and the dropped `priority` are
+/// rewritten by crate::deprecated before anything reads the params.)
+pub const JOB_OPTION_KEYS: [&str; 2] = ["background", "job_name"];
 
 /// Commands whose run time grows with frames, samples, file size, operator or user
 /// code, so they are the ones worth submitting as background jobs. The daemon takes
@@ -56,28 +38,12 @@ pub fn accepts_job_options(cmd: &str) -> bool {
     !cmd.starts_with("job.")
 }
 
-fn priority_schema(description: &str) -> Value {
-    let labels: Vec<&str> = PRIORITY_LABELS.iter().map(|(label, _)| *label).collect();
-    json!({
-        "anyOf": [
-            {"type": "integer"},
-            {"type": "string", "enum": labels},
-            {"type": "null"}
-        ],
-        "description": description
-    })
-}
-
 /// Schemas of the job-submission keys, keyed by name.
 pub fn properties() -> Map<String, Value> {
     let mut props = Map::new();
     props.insert(
         "background".into(),
         json!({"type": "boolean", "default": false, "description": "Run as a background job: returns {job_id} at once; then job.wait."}),
-    );
-    props.insert(
-        "priority".into(),
-        priority_schema("Job priority, higher first: a label or an integer clamped to -100..100 (critical 20, high 10, normal 5 = default, low 0). Background only."),
     );
     props.insert(
         "job_name".into(),
@@ -141,9 +107,7 @@ mod tests {
     fn accepts_every_documented_form() {
         for params in [
             json!({"frames": 2, "background": true}),
-            json!({"background": true, "priority": "high", "job_name": "shot03"}),
-            json!({"background": true, "priority": -120}),
-            json!({"background": true, "priority": null}),
+            json!({"background": true, "job_name": "shot03"}),
             json!({"background": false}),
         ] {
             assert_eq!(
@@ -158,9 +122,6 @@ mod tests {
     fn rejects_wrong_types() {
         for (params, path) in [
             (json!({"background": "yes"}), "params.background"),
-            (json!({"priority": "soon"}), "params.priority"),
-            (json!({"priority": 1.5}), "params.priority"),
-            (json!({"priority": [1]}), "params.priority"),
             (json!({"job_name": 3}), "params.job_name"),
             (json!({"job": {"when": "now"}}), "params.job"),
         ] {

@@ -456,10 +456,6 @@ fn submit_job(
     if let Err(error) = validate_job_params(&req.cmd, &request_params(req)) {
         return Response::err(req.id.clone(), error.to_body(), ms(started));
     }
-    let (priority, priority_label) = match cmd_jobs::parse_priority(options.priority.as_ref()) {
-        Ok(parsed) => parsed,
-        Err(error) => return Response::err(req.id.clone(), error.to_body(), ms(started)),
-    };
     let cmd = req.cmd.clone();
     let kind = match cmd.as_str() {
         "pool.prewarm" => JobKind::Prewarm,
@@ -488,8 +484,6 @@ fn submit_job(
         name: options.name.clone(),
         params,
         kind,
-        priority,
-        priority_label: priority_label.clone(),
         session_id: shared.session_id.clone(),
         total_frames,
         gpu_admitted: req.gpu_admitted,
@@ -516,8 +510,6 @@ fn submit_job(
             "job_id": record.id,
             "cmd": record.cmd,
             "state": record.state.as_str(),
-            "priority": priority,
-            "priority_label": priority_label,
             "session": shared.session_id,
             "hint": format!("Call job.wait {{\"job_id\": \"{}\"}} when you need the result (stream_progress: true adds per-frame ProgressEvent frames); job.status only for a one-off peek. Jobs run on this session's actor: its later scene commands wait until the job is done (job.*, session.ping, config.get and pool.status still answer), so do other scene work in another session meanwhile; job calls for this job go to this session.", record.id),
             // CLI-only form (ba-mcp drops it and names its own session switch).

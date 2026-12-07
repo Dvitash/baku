@@ -1,11 +1,11 @@
-//! Priority job queue, live progress fan-out and cancellation (RS-15).
+//! FIFO job queue, live progress fan-out and cancellation (RS-15).
 //!
 //! The daemon's main-thread actor executes exactly one Blender command at a time;
 //! this queue decides *which* command runs next and gives clients a thread-safe
 //! view of everything queued, running and finished.
 //!
-//! * `submit` creates a record (state `queued`) and pushes it on a max-heap ordered by
-//!   priority then submission sequence (FIFO within a priority).
+//! * `submit` creates a record (state `queued`) and appends it to the queue; jobs run in
+//!   submission order.
 //! * `take_next` is called only by the actor: it marks the winner
 //!   `running` and hands back the record.
 //! * `progress_event` updates the record and fans the event out to every
@@ -22,8 +22,7 @@ use ba_commands::handlers::jobs as cmd_jobs;
 use ba_protocol::error::ErrorBody;
 use ba_protocol::{CommandError, ErrorCode, ProgressEvent};
 use serde_json::{Value, json};
-use std::cmp::Ordering as CmpOrdering;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, VecDeque};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Receiver, Sender};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard};
@@ -99,8 +98,6 @@ pub struct NewJob {
     pub name: Option<String>,
     pub params: Value,
     pub kind: JobKind,
-    pub priority: i32,
-    pub priority_label: String,
     pub session_id: String,
     /// Optional total for progress views before the first event arrives.
     pub total_frames: i32,
@@ -115,8 +112,6 @@ pub struct JobRecord {
     pub name: String,
     pub cmd: String,
     pub session_id: String,
-    pub priority: i32,
-    pub priority_label: String,
     pub state: JobState,
     pub params: Value,
     pub kind: JobKind,
@@ -158,36 +153,6 @@ pub struct CancelInfo {
     pub already_terminal: bool,
 }
 
-#[derive(Debug)]
-struct Pending {
-    priority: i32,
-    seq: u64,
-    job_id: String,
-}
-
-impl PartialEq for Pending {
-    fn eq(&self, other: &Self) -> bool {
-        self.job_id == other.job_id
-    }
-}
-
-impl Eq for Pending {}
-
-impl PartialOrd for Pending {
-    fn partial_cmp(&self, other: &Self) -> Option<CmpOrdering> {
-        Some(self.cmp(other))
-    }
-}
-
-impl Ord for Pending {
-    fn cmp(&self, other: &Self) -> CmpOrdering {
-        // Max-heap: highest priority first, then lowest submission sequence.
-        self.priority
-            .cmp(&other.priority)
-            .then_with(|| other.seq.cmp(&self.seq))
-    }
-}
-
 struct Subscriber {
     job_id: Option<String>,
     tx: Sender<ProgressEvent>,
@@ -196,7 +161,8 @@ struct Subscriber {
 struct Inner {
     jobs: BTreeMap<String, JobRecord>,
     order: Vec<String>,
-    pending: std::collections::BinaryHeap<Pending>,
+    /// Queued job ids in submission order.
+    pending: VecDeque<String>,
     next_id: u64,
     next_seq: u64,
     cancel_flags: BTreeMap<String, Arc<AtomicBool>>,
@@ -232,7 +198,7 @@ impl JobQueue {
             inner: Mutex::new(Inner {
                 jobs: BTreeMap::new(),
                 order: Vec::new(),
-                pending: std::collections::BinaryHeap::new(),
+                pending: VecDeque::new(),
                 next_id: 0,
                 next_seq: 0,
                 cancel_flags: BTreeMap::new(),
@@ -261,8 +227,6 @@ impl JobQueue {
             name: job.name.unwrap_or_else(|| job.cmd.clone()),
             cmd: job.cmd.clone(),
             session_id: job.session_id,
-            priority: job.priority,
-            priority_label: job.priority_label,
             state: JobState::Queued,
             params: job.params,
             kind: job.kind,
@@ -283,11 +247,7 @@ impl JobQueue {
         };
         g.jobs.insert(id.clone(), record.clone());
         g.order.push(id.clone());
-        g.pending.push(Pending {
-            priority: record.priority,
-            seq,
-            job_id: id.clone(),
-        });
+        g.pending.push_back(id.clone());
         g.cancel_flags
             .insert(id.clone(), Arc::new(AtomicBool::new(false)));
         let event = ProgressEvent {
@@ -336,7 +296,7 @@ impl JobQueue {
         loop {
             let job_id = {
                 let mut g = self.lock();
-                g.pending.pop()?.job_id
+                g.pending.pop_front()?
             };
             let mut g = self.lock();
             let Some(job) = g.jobs.get_mut(&job_id) else {
@@ -679,11 +639,7 @@ fn queue_position(g: &Inner, job: &JobRecord) -> Option<usize> {
     let ahead = g
         .jobs
         .values()
-        .filter(|other| {
-            other.state == JobState::Queued
-                && (other.priority > job.priority
-                    || (other.priority == job.priority && other.seq < job.seq))
-        })
+        .filter(|other| other.state == JobState::Queued && other.seq < job.seq)
         .count();
     Some(ahead)
 }
@@ -703,8 +659,6 @@ fn job_view(job: &JobRecord, detailed: bool, position: Option<usize>) -> Value {
         "cmd": job.cmd,
         "kind": job.kind.label(),
         "state": job.state.as_str(),
-        "priority": job.priority,
-        "priority_label": job.priority_label,
         "queue_position": position,
         "progress": round3(job.progress as f64),
         "frames_done": job.frames_done,
@@ -785,7 +739,7 @@ impl cmd_jobs::JobBackend for DaemonBackend {
 mod tests {
     use super::*;
 
-    fn new_job(cmd: &str, priority: i32) -> NewJob {
+    fn new_job(cmd: &str) -> NewJob {
         NewJob {
             cmd: cmd.to_string(),
             name: None,
@@ -794,8 +748,6 @@ mod tests {
                 steps: 3,
                 step_ms: 1,
             },
-            priority,
-            priority_label: "test".to_string(),
             session_id: "test".to_string(),
             total_frames: 3,
             gpu_admitted: false,
@@ -803,21 +755,12 @@ mod tests {
     }
 
     #[test]
-    fn priority_then_fifo_order() {
+    fn submission_order() {
         let queue = JobQueue::new(32);
-        let low = queue.submit(new_job("low", 0));
-        let high = queue.submit(new_job("high", 10));
-        let mid = queue.submit(new_job("mid", 5));
-        let mid2 = queue.submit(new_job("mid2", 5));
-
-        assert_eq!(queue.take_next().unwrap().id, high.id);
-        assert_eq!(
-            queue.take_next().unwrap().id,
-            mid.id,
-            "FIFO within a priority"
-        );
-        assert_eq!(queue.take_next().unwrap().id, mid2.id);
-        assert_eq!(queue.take_next().unwrap().id, low.id);
+        let jobs: Vec<JobRecord> = ["a", "b", "c"].map(|c| queue.submit(new_job(c))).into();
+        for job in &jobs {
+            assert_eq!(queue.take_next().unwrap().id, job.id);
+        }
         assert!(queue.take_next().is_none());
         assert_eq!(queue.pending(), 0);
     }
@@ -825,8 +768,8 @@ mod tests {
     #[test]
     fn cancel_queued_job_never_runs() {
         let queue = JobQueue::new(32);
-        let first = queue.submit(new_job("first", 5));
-        let second = queue.submit(new_job("second", 5));
+        let first = queue.submit(new_job("first"));
+        let second = queue.submit(new_job("second"));
 
         let (view, info) = queue.cancel(&second.id).unwrap();
         assert!(info.was_queued);
@@ -846,7 +789,7 @@ mod tests {
     #[test]
     fn cancel_running_sets_flag_and_finishes_cancelled() {
         let queue = JobQueue::new(32);
-        let job = queue.submit(new_job("running", 5));
+        let job = queue.submit(new_job("running"));
         let running = queue.take_next().unwrap();
         assert_eq!(running.state, JobState::Running);
         assert_eq!(queue.running(), 1);
@@ -874,7 +817,7 @@ mod tests {
     #[test]
     fn progress_updates_record_and_streams_to_waiters() {
         let queue = Arc::new(JobQueue::new(32));
-        let job = queue.submit(new_job("render.sequence", 5));
+        let job = queue.submit(new_job("render.sequence"));
         let (backlog, rx) = queue.subscribe(&job.id).unwrap();
         assert_eq!(backlog.len(), 1, "queued event is replayed");
 
@@ -904,7 +847,7 @@ mod tests {
     #[test]
     fn wait_wakes_on_terminal_and_times_out() {
         let queue = Arc::new(JobQueue::new(32));
-        let job = queue.submit(new_job("render.frame", 5));
+        let job = queue.submit(new_job("render.frame"));
         let timed = queue.wait(&job.id, Duration::from_millis(20)).unwrap();
         assert_eq!(timed["timed_out"], true);
         assert_eq!(timed["state"], "queued");
@@ -927,12 +870,12 @@ mod tests {
     #[test]
     fn list_filters_limits_and_orders_newest_first() {
         let queue = JobQueue::new(64);
-        let a = queue.submit(new_job("render.sequence", 5));
+        let a = queue.submit(new_job("render.sequence"));
         let b = queue.submit(NewJob {
             cmd: "bake.physics".to_string(),
-            ..new_job("bake.physics", 0)
+            ..new_job("bake.physics")
         });
-        let finished = queue.submit(new_job("render.frame", 5));
+        let finished = queue.submit(new_job("render.frame"));
         for _ in 0..3 {
             let job = queue.take_next().expect("queued job");
             queue.finish(&job.id, JobOutcome::Succeeded(json!({})));
@@ -973,15 +916,15 @@ mod tests {
     #[test]
     fn list_honours_status_and_state_filters_string_and_array() {
         let queue = JobQueue::new(64);
-        let running = queue.submit(new_job("render.frame", 5));
+        let running = queue.submit(new_job("render.frame"));
         queue.take_next().expect("take running job");
-        let succeeded = queue.submit(new_job("render.frame", 5));
+        let succeeded = queue.submit(new_job("render.frame"));
         let taken = queue.take_next().expect("take succeeded job");
         assert_eq!(taken.id, succeeded.id);
         queue.finish(&succeeded.id, JobOutcome::Succeeded(json!({})));
-        let cancelled = queue.submit(new_job("render.frame", 5));
+        let cancelled = queue.submit(new_job("render.frame"));
         queue.cancel(&cancelled.id).unwrap();
-        let queued = queue.submit(new_job("render.frame", 5));
+        let queued = queue.submit(new_job("render.frame"));
 
         // String form, as in the spec's "state": "running" example.
         let filter = cmd_jobs::JobFilter::from_params(&json!({"state": "queued"}));
@@ -1029,7 +972,7 @@ mod tests {
     fn finished_jobs_are_trimmed_to_capacity() {
         let queue = JobQueue::new(8);
         for _ in 0..20 {
-            let job = queue.submit(new_job("render.frame", 5));
+            let job = queue.submit(new_job("render.frame"));
             queue.take_next();
             queue.finish(&job.id, JobOutcome::Succeeded(json!({})));
         }
@@ -1043,7 +986,7 @@ mod tests {
     fn cancelling_queued_jobs_keeps_finished_records_within_capacity() {
         let queue = JobQueue::new(8);
         let jobs: Vec<_> = (0..14)
-            .map(|_| queue.submit(new_job("render.frame", 5)))
+            .map(|_| queue.submit(new_job("render.frame")))
             .collect();
 
         // Every record is still queued (active), so submit alone cannot trim.
@@ -1073,7 +1016,7 @@ mod tests {
     #[test]
     fn failed_jobs_keep_the_error_and_do_not_reach_full_progress() {
         let queue = JobQueue::new(32);
-        let job = queue.submit(new_job("render.frame", 5));
+        let job = queue.submit(new_job("render.frame"));
         queue.take_next();
         queue.progress_event(ProgressEvent {
             job_id: job.id.clone(),

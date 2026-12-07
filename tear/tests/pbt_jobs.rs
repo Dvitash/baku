@@ -1,10 +1,10 @@
-//! P-JOB: the daemon's priority job queue (`ba_daemon::JobQueue`) under a generated sequence
+//! P-JOB: the daemon's FIFO job queue (`ba_daemon::JobQueue`) under a generated sequence
 //! of queue operations, checked after every operation against a small independent reference.
 //!
 //! Covered properties (see tear/PROPERTIES.md):
 //!
-//! * **P-JOB-1** `take_next` order is priority descending, FIFO within a priority, for any
-//!   interleaving of submits and takes (and `status.queue_position` is that same rank).
+//! * **P-JOB-1** `take_next` order is submission order (FIFO) for any interleaving of submits
+//!   and takes (and `status.queue_position` is that same rank).
 //! * **P-JOB-2** Cancel: a queued job becomes terminal `cancelled`, is never taken, and reports
 //!   `was_queued`; a running job only gets its cancel flag (`was_running`, state stays running,
 //!   stage "cancelling") and a later `finish` applies the actor's own outcome (a job that
@@ -20,7 +20,7 @@
 //!   truncates) first.
 //!
 //! The reference is a submission-ordered list with a state per job. The queue's ordering
-//! (priority, sequence, insertion order) is the thing under test, so the reference recomputes
+//! (sequence, insertion order) is the thing under test, so the reference recomputes
 //! it from the operations instead of copying any queue-internal structure. After every
 //! operation the test also compares the queue's observed states with the previous observation,
 //! so an illegal transition is caught even if the reference happened to predict the same wrong
@@ -94,7 +94,6 @@ impl MState {
 struct MJob {
     id: String,
     seq: u64,
-    priority: i32,
     cmd: &'static str,
     params: Value,
     state: MState,
@@ -137,12 +136,12 @@ impl Model {
             .count()
     }
 
-    /// P-JOB-1: highest priority first, then lowest submission sequence.
+    /// P-JOB-1: lowest submission sequence first.
     fn next_queued(&self) -> Option<&MJob> {
         self.jobs
             .iter()
             .filter(|j| j.state == MState::Queued)
-            .max_by(|a, b| a.priority.cmp(&b.priority).then_with(|| b.seq.cmp(&a.seq)))
+            .min_by_key(|j| j.seq)
     }
 
     /// P-JOB-1: how many queued jobs rank ahead of this one.
@@ -154,11 +153,7 @@ impl Model {
         Some(
             self.jobs
                 .iter()
-                .filter(|other| {
-                    other.state == MState::Queued
-                        && (other.priority > job.priority
-                            || (other.priority == job.priority && other.seq < job.seq))
-                })
+                .filter(|other| other.state == MState::Queued && other.seq < job.seq)
                 .count(),
         )
     }
@@ -229,7 +224,6 @@ enum Op {
     Submit {
         /// A burst of back-to-back submits, so retention pressure is reachable.
         count: usize,
-        priority: i32,
         kind: KindTag,
         named: bool,
     },
@@ -254,10 +248,9 @@ enum Op {
     },
 }
 
-fn submit_op(priority: i32, kind: KindTag, named: bool) -> Op {
+fn submit_op(kind: KindTag, named: bool) -> Op {
     Op::Submit {
         count: 1,
-        priority,
         kind,
         named,
     }
@@ -271,16 +264,10 @@ fn op_gen() -> Gen<Op> {
     ]);
     let submit = r#gen::tuple((
         count,
-        r#gen::i32_range(-3..=3),
         r#gen::constant_from([KindTag::SelfTest, KindTag::RenderFrame, KindTag::Prewarm]),
         r#gen::bool(),
     ))
-    .map(|(count, priority, kind, named)| Op::Submit {
-        count,
-        priority,
-        kind,
-        named,
-    });
+    .map(|(count, kind, named)| Op::Submit { count, kind, named });
 
     let finish = r#gen::tuple((
         r#gen::usize_range(0..=7),
@@ -434,14 +421,9 @@ fn check_all(q: &JobQueue, model: &Model, observed: &mut BTreeMap<String, MState
             job.id
         );
         assert_eq!(
-            status["priority"], job.priority,
-            "P-JOB-1 {} priority changed",
-            job.id
-        );
-        assert_eq!(
             status["queue_position"],
             position_json(model.position(&job.id)),
-            "P-JOB-1 {} queue_position is not its priority/FIFO rank",
+            "P-JOB-1 {} queue_position is not its FIFO rank",
             job.id
         );
         assert_eq!(
@@ -544,7 +526,7 @@ fn check_all(q: &JobQueue, model: &Model, observed: &mut BTreeMap<String, MState
 
 // --- operations --------------------------------------------------------------------------
 
-fn do_submit(q: &JobQueue, model: &mut Model, priority: i32, kind: KindTag, named: bool) {
+fn do_submit(q: &JobQueue, model: &mut Model, kind: KindTag, named: bool) {
     let (cmd, job_kind, total_frames) = kind.job();
     let params = json!({ "submit": model.next_seq + 1 });
     let record = q.submit(NewJob {
@@ -552,14 +534,6 @@ fn do_submit(q: &JobQueue, model: &mut Model, priority: i32, kind: KindTag, name
         name: named.then(|| format!("named-{}", model.next_seq + 1)),
         params: params.clone(),
         kind: job_kind,
-        priority,
-        priority_label: if priority > 0 {
-            "high".to_string()
-        } else if priority < 0 {
-            "low".to_string()
-        } else {
-            "normal".to_string()
-        },
         session_id: "tear-pbt-jobs".to_string(),
         total_frames,
         gpu_admitted: false,
@@ -575,7 +549,6 @@ fn do_submit(q: &JobQueue, model: &mut Model, priority: i32, kind: KindTag, name
         JobState::Queued,
         "P-JOB-3 a fresh job is not queued"
     );
-    assert_eq!(record.priority, priority, "P-JOB-1 priority not kept");
     assert_eq!(MState::of(record.state), MState::Queued);
     assert!(
         record.started_at.is_none() && record.finished_at.is_none(),
@@ -595,7 +568,6 @@ fn do_submit(q: &JobQueue, model: &mut Model, priority: i32, kind: KindTag, name
     model.jobs.push(MJob {
         id: record.id,
         seq: record.seq,
-        priority,
         cmd,
         params,
         state: MState::Queued,
@@ -984,10 +956,6 @@ fn do_list(
             "job.list state disagrees for {id}"
         );
         assert_eq!(
-            view["priority"], job.priority,
-            "job.list priority disagrees for {id}"
-        );
-        assert_eq!(
             view["queue_position"],
             position_json(model.position(id)),
             "P-JOB-1 job.list queue_position for {id}"
@@ -1002,15 +970,10 @@ fn run_scenario(q: &JobQueue, model: &mut Model, ops: &[Op], cx: &mut PropCx<'_>
     for op in ops {
         let before: BTreeSet<String> = model.jobs.iter().map(|job| job.id.clone()).collect();
         match op {
-            Op::Submit {
-                count,
-                priority,
-                kind,
-                named,
-            } => {
+            Op::Submit { count, kind, named } => {
                 cx.collect("op:submit");
                 for _ in 0..(*count).max(1) {
-                    do_submit(q, model, *priority, *kind, *named);
+                    do_submit(q, model, *kind, *named);
                 }
             }
             Op::Take => {
@@ -1081,12 +1044,12 @@ fn p_job_queue_order_cancel_transitions() {
 fn p_job_queue_model() {
     use FinishTag::{Cancelled, Succeeded};
 
-    // P-JOB-1: priority descending, FIFO within a priority.
-    let priority_fifo: Vec<Op> = vec![
-        submit_op(0, KindTag::SelfTest, false),
-        submit_op(5, KindTag::RenderFrame, true),
-        submit_op(5, KindTag::Prewarm, false),
-        submit_op(-1, KindTag::SelfTest, false),
+    // P-JOB-1: submission order.
+    let fifo: Vec<Op> = vec![
+        submit_op(KindTag::SelfTest, false),
+        submit_op(KindTag::RenderFrame, true),
+        submit_op(KindTag::Prewarm, false),
+        submit_op(KindTag::SelfTest, false),
         Op::Take,
         Op::Take,
         Op::Take,
@@ -1097,15 +1060,15 @@ fn p_job_queue_model() {
     // P-JOB-2: a queued cancel never runs; a running cancel only flags, and a later finish
     // still applies the actor's outcome (here: the job honoured the flag).
     let cancel_semantics: Vec<Op> = vec![
-        submit_op(0, KindTag::SelfTest, false),
-        submit_op(0, KindTag::RenderFrame, false),
+        submit_op(KindTag::SelfTest, false),
+        submit_op(KindTag::RenderFrame, false),
         Op::Cancel {
             slot: 1,
             unknown: false,
         },
         Op::Take,
         Op::Take,
-        submit_op(0, KindTag::Prewarm, false),
+        submit_op(KindTag::Prewarm, false),
         Op::Take,
         Op::Cancel {
             slot: 2,
@@ -1131,7 +1094,7 @@ fn p_job_queue_model() {
     // and the newest submissions stay.
     let mut retention: Vec<Op> = Vec::new();
     for _ in 0..8 {
-        retention.push(submit_op(0, KindTag::RenderFrame, false));
+        retention.push(submit_op(KindTag::RenderFrame, false));
     }
     for _ in 0..8 {
         retention.push(Op::Take);
@@ -1140,18 +1103,18 @@ fn p_job_queue_model() {
             tag: Succeeded,
         });
     }
-    retention.push(submit_op(0, KindTag::SelfTest, false));
-    retention.push(submit_op(0, KindTag::SelfTest, false));
+    retention.push(submit_op(KindTag::SelfTest, false));
+    retention.push(submit_op(KindTag::SelfTest, false));
 
     // P-JOB-3: every finish outcome on a running job; a failed job keeps progress below 1.
     let outcomes: Vec<Op> = vec![
-        submit_op(1, KindTag::RenderFrame, false),
+        submit_op(KindTag::RenderFrame, false),
         Op::Take,
         Op::Finish {
             slot: 0,
             tag: FinishTag::Failed,
         },
-        submit_op(1, KindTag::RenderFrame, false),
+        submit_op(KindTag::RenderFrame, false),
         Op::Take,
         Op::Finish {
             slot: 0,
@@ -1161,7 +1124,7 @@ fn p_job_queue_model() {
 
     // P-JOB-2: a running job that ignores the cancel flag still finishes with its own outcome.
     let ignored_flag: Vec<Op> = vec![
-        submit_op(0, KindTag::SelfTest, false),
+        submit_op(KindTag::SelfTest, false),
         Op::Take,
         Op::Cancel {
             slot: 0,
@@ -1179,14 +1142,12 @@ fn p_job_queue_model() {
     let overfull_active: Vec<Op> = vec![
         Op::Submit {
             count: 6,
-            priority: 0,
             kind: KindTag::SelfTest,
             named: false,
         },
         Op::Take,
         Op::Submit {
             count: 3,
-            priority: 0,
             kind: KindTag::Prewarm,
             named: false,
         },
@@ -1201,13 +1162,11 @@ fn p_job_queue_model() {
     let mut overcap_cancel: Vec<Op> = vec![
         Op::Submit {
             count: 7,
-            priority: 0,
             kind: KindTag::SelfTest,
             named: false,
         },
         Op::Submit {
             count: 7,
-            priority: 0,
             kind: KindTag::SelfTest,
             named: false,
         },
@@ -1220,7 +1179,7 @@ fn p_job_queue_model() {
     }
 
     property(scenario_gen(), run_property)
-        .example((12, priority_fifo))
+        .example((12, fifo))
         .example((12, cancel_semantics))
         .example((8, retention))
         .example((12, outcomes))

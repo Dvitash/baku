@@ -325,7 +325,13 @@ fn cli_and_mcp_submit_background_jobs() {
         &["scene.inspect", "--background", "--priority", "high"],
     );
     assert_eq!(code, 0, "{flagged}");
-    assert_eq!(flagged["priority_label"], "high", "{flagged}");
+    // priority is gone (jobs run in submission order): accepted, dropped, warned about.
+    assert!(
+        flagged["warnings"][0]
+            .as_str()
+            .is_some_and(|w| w.contains("'priority'")),
+        "{flagged}"
+    );
 
     let wait = json!({"job_id": job_id, "timeout_ms": 60000}).to_string();
     let (code, done) = ba_json(&ba_bin, &daemon, &["job.wait", "--json", &wait]);
@@ -356,7 +362,7 @@ fn cli_and_mcp_submit_background_jobs() {
     let req = Request {
         id: Some("bad".into()),
         cmd: "scene.inspect".into(),
-        params: json!({"background": true, "priority": "soon"}),
+        params: json!({"background": true, "job_name": 3}),
         token: Some(daemon.token().to_string()),
         gpu_admitted: false,
     };
@@ -367,7 +373,7 @@ fn cli_and_mcp_submit_background_jobs() {
     let error = resp.error.expect("error body");
     assert_eq!(error.code, ba_protocol::error::ErrorCode::ValidationError);
     assert!(
-        error.message.contains("params.priority"),
+        error.message.contains("params.job_name"),
         "{}",
         error.message
     );
@@ -413,7 +419,7 @@ fn cli_and_mcp_submit_background_jobs() {
             .map(|t| t["inputSchema"].clone())
             .unwrap_or_else(|| panic!("tool {name} missing"))
     };
-    for key in ["background", "priority", "job_name"] {
+    for key in ["background", "job_name"] {
         assert!(
             schema_of("render_sequence")["properties"][key].is_object(),
             "render_sequence inputSchema lacks {key}"

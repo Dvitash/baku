@@ -4,7 +4,7 @@
 //! by the `ba-daemon` main-thread actor, which owns the only Blender context in the
 //! process. This module is the process-wide bridge to that actor:
 //!
-//! * the daemon installs a [`JobBackend`] implementation (backed by its priority
+//! * the daemon installs a [`JobBackend`] implementation (backed by its FIFO
 //!   queue) at startup via [`install_backend`];
 //! * `job.list`, `job.status`, `job.wait` and `job.cancel` handlers read through
 //!   that backend, so they stay responsive while a render is in flight;
@@ -223,58 +223,11 @@ pub fn cancel_job(params: &Value) -> Result<Value, CommandError> {
     }
 }
 
-/// Priority as a numeric rank plus its agent-facing label.
-///
-/// Higher runs first. Labels: `critical` 20, `high` 10, `normal` 5, `low` 0.
-/// Integers are clamped to -100..=100 so a caller can express relative ordering.
-pub fn parse_priority(value: Option<&Value>) -> Result<(i32, String), CommandError> {
-    let Some(v) = value else {
-        return Ok((5, "normal".to_string()));
-    };
-    if let Some(n) = v.as_i64() {
-        let rank = n.clamp(job_options::PRIORITY_RANGE.0, job_options::PRIORITY_RANGE.1) as i32;
-        return Ok((rank, priority_label(rank).to_string()));
-    }
-    let label = v.as_str().unwrap_or("").trim().to_ascii_lowercase();
-    let (min, max) = job_options::PRIORITY_RANGE;
-    let rank = match job_options::PRIORITY_LABELS
-        .iter()
-        .find(|(name, _)| *name == label)
-    {
-        Some((_, rank)) => *rank,
-        None if label.is_empty() => 5,
-        None => {
-            if let Ok(n) = label.parse::<i64>() {
-                let rank = n.clamp(min, max) as i32;
-                return Ok((rank, priority_label(rank).to_string()));
-            }
-            return Err(CommandError::new(
-                ErrorCode::ValidationError,
-                format!("Unknown job priority '{}'", label),
-            )
-            .with_hint(
-                "Use \"critical\", \"high\", \"normal\", \"low\" or an integer -100..=100.",
-            ));
-        }
-    };
-    Ok((rank, priority_label(rank).to_string()))
-}
-
-fn priority_label(rank: i32) -> &'static str {
-    match rank {
-        r if r >= 15 => "critical",
-        r if r >= 8 => "high",
-        r if r >= 3 => "normal",
-        _ => "low",
-    }
-}
-
 /// Job-control keys an agent may add to any command's params to run it in the
 /// background. They are stripped before the command's own handler sees them.
 #[derive(Debug, Clone, Default)]
 pub struct JobOptions {
     pub background: bool,
-    pub priority: Option<Value>,
     pub name: Option<String>,
 }
 
@@ -284,7 +237,7 @@ pub struct JobOptions {
 /// ba_spec::deprecated at the daemon's request entry):
 ///
 /// ```json
-/// {"background": true, "priority": "high", "job_name": "shot03"}
+/// {"background": true, "job_name": "shot03"}
 /// ```
 ///
 /// The returned params never contain the control keys (also for synchronous
@@ -297,17 +250,12 @@ pub fn extract_job_options(params: &Value) -> (JobOptions, Value) {
         .get("background")
         .and_then(|v| v.as_bool())
         .unwrap_or(false);
-    let priority = obj.get("priority").cloned();
     let name = obj
         .get("job_name")
         .and_then(|v| v.as_str())
         .map(str::to_string);
 
-    let opts = JobOptions {
-        background,
-        priority,
-        name,
-    };
+    let opts = JobOptions { background, name };
     let mut stripped: Map<String, Value> = obj.clone();
     for key in job_options::JOB_OPTION_KEYS {
         stripped.remove(key);
@@ -553,53 +501,17 @@ mod tests {
     use serde_json::json;
 
     #[test]
-    fn priority_parses_labels_and_integers() {
-        assert_eq!(
-            parse_priority(Some(&json!("high"))).unwrap(),
-            (10, "high".into())
-        );
-        assert_eq!(
-            parse_priority(Some(&json!("URGENT"))).unwrap(),
-            (20, "critical".into())
-        );
-        assert_eq!(
-            parse_priority(Some(&json!("batch"))).unwrap(),
-            (0, "low".into())
-        );
-        assert_eq!(
-            parse_priority(Some(&json!(7))).unwrap(),
-            (7, "normal".into())
-        );
-        assert_eq!(
-            parse_priority(Some(&json!(-400))).unwrap(),
-            (-100, "low".into())
-        );
-        assert_eq!(parse_priority(None).unwrap(), (5, "normal".into()));
-        assert_eq!(parse_priority(Some(&json!("7"))).unwrap().0, 7);
-        assert!(parse_priority(Some(&json!("sideways"))).is_err());
-        for (label, rank) in job_options::PRIORITY_LABELS {
-            assert_eq!(
-                parse_priority(Some(&json!(label))).unwrap().0,
-                rank,
-                "{label}"
-            );
-        }
-    }
-
-    #[test]
     fn job_options_are_split_and_stripped() {
         let (opts, cleaned) = extract_job_options(&json!({
             "frames": [1, 4],
             "background": true,
-            "priority": "high",
             "job_name": "shot03"
         }));
         assert!(opts.background);
-        assert_eq!(opts.priority, Some(json!("high")));
         assert_eq!(opts.name.as_deref(), Some("shot03"));
         assert_eq!(cleaned, json!({"frames": [1, 4]}));
 
-        let (opts, cleaned) = extract_job_options(&json!({"priority": "low", "x": 1}));
+        let (opts, cleaned) = extract_job_options(&json!({"job_name": "a", "x": 1}));
         assert!(!opts.background);
         // Synchronous calls drop the job keys too, so handlers never see them.
         assert_eq!(cleaned, json!({"x": 1}));

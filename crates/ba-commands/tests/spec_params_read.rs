@@ -11,7 +11,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
 
 /// (command, param, why the handler's code does not name it).
-/// Job options (background, priority, job_name), which every spec lists, are the daemon's.
+/// Job options (background, job_name), which every spec lists, are the daemon's.
 const HANDLED_ELSEWHERE: &[(&str, &str, &str)] = &[(
     "job.wait",
     "stream_progress",

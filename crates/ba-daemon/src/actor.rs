@@ -4,8 +4,8 @@
 //! initialises it on its main thread and this loop is the only caller of command
 //! handlers. Client threads deliver `ActorMsg::Dispatch` and wait for a reply.
 //!
-//! Jobs: the actor drains the queue, running each queued job (highest priority
-//! first) to completion with a `JobScope` installed. The scope fans progress events
+//! Jobs: the actor drains the queue, running each queued job (in submission
+//! order) to completion with a `JobScope` installed. The scope fans progress events
 //! out to `job.wait` subscribers and lets cancel requests interrupt a render.
 //! Before each synchronous (scene-plane) request the queue is drained, so the
 //! request runs after every job queued before it, even when that job's `Wake` is
@@ -189,10 +189,7 @@ impl Actor {
             })
             .with_total_frames(job.total_frames),
         );
-        log(&format!(
-            "job {} started: {} ({}, priority {})",
-            job_id, job.cmd, job.priority_label, job.priority
-        ));
+        log(&format!("job {} started: {}", job_id, job.cmd));
         let started = Instant::now();
         let outcome = cmd_jobs::with_job_scope(Arc::clone(&scope), || {
             handlers::gpu::with_admitted(job.gpu_admitted, || self.execute_kind(&job))
@@ -227,8 +224,6 @@ impl Actor {
             name: Some("startup prewarm".to_string()),
             params: json!({"mode": "workbench", "frames": 1, "force": true}),
             kind: JobKind::Prewarm,
-            priority: 0,
-            priority_label: "low".to_string(),
             session_id: self.state.session_id.clone(),
             total_frames: 1,
             gpu_admitted: false,

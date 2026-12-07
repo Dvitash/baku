@@ -82,7 +82,16 @@ const fn convert(
 pub const DEPRECATED_PARAMS: &[DeprecatedParam] = &[
     rename("*", "async", "background"),
     job_object("background", "background"),
-    job_object("priority", "priority"),
+    // Jobs run in submission order; priority no longer exists.
+    DeprecatedParam {
+        command: "*",
+        items_of: None,
+        in_object: Some("job"),
+        old: "priority",
+        canonical: "background",
+        convert: Convert::Ignored,
+    },
+    convert("*", "priority", "background", Convert::Ignored),
     job_object("name", "job_name"),
     rename("object.delete", "names", "objects"),
     rename("render.sequence", "step", "frame_step"),
@@ -309,8 +318,11 @@ pub fn lookup_in_object(
 pub fn old_value_schema(entry: &DeprecatedParam) -> Option<&'static Value> {
     static BOOLEAN: std::sync::OnceLock<Value> = std::sync::OnceLock::new();
     static NUMBER: std::sync::OnceLock<Value> = std::sync::OnceLock::new();
+    static ANY: std::sync::OnceLock<Value> = std::sync::OnceLock::new();
     match entry.convert {
-        Convert::Rename | Convert::Ignored => None,
+        Convert::Rename => None,
+        // Dropped whatever it holds.
+        Convert::Ignored => Some(ANY.get_or_init(|| json!({}))),
         Convert::IfTrue(_) => Some(BOOLEAN.get_or_init(|| json!({"type": "boolean"}))),
         Convert::Scale(_) => Some(NUMBER.get_or_init(|| json!({"type": "number"}))),
     }
@@ -481,17 +493,13 @@ mod tests {
     fn job_object_moves_to_top_level_keys() {
         let mut params = json!({"x": 1, "job": {"name": "shot03", "priority": 10}});
         let warnings = canonicalize("render.frame", &mut params).unwrap();
-        assert_eq!(
-            params,
-            json!({"x": 1, "job_name": "shot03", "priority": 10})
-        );
-        assert_eq!(
-            warnings,
-            vec![
-                "'job.priority' is deprecated; pass 'priority' instead.".to_string(),
-                "'job.name' is deprecated; pass 'job_name' instead.".to_string(),
-            ]
-        );
+        assert_eq!(params, json!({"x": 1, "job_name": "shot03"}));
+        assert_eq!(warnings.len(), 2, "{warnings:?}");
+        // priority is accepted and dropped (jobs run in submission order), with a warning.
+        let mut params = json!({"background": true, "priority": "high"});
+        let warnings = canonicalize("render.frame", &mut params).unwrap();
+        assert_eq!(params, json!({"background": true}));
+        assert!(warnings[0].contains("'priority'"), "{warnings:?}");
         // Unknown fields stay under job, which the schema then rejects.
         let mut params = json!({"job": {"background": true, "when": "now"}});
         canonicalize("render.frame", &mut params).unwrap();

@@ -42,7 +42,7 @@ text: a line starting with the code (\"NOT_FOUND: ...\"), then that object as JS
 throws it as the Error message); follow fix_hint and retry unchanged only when retryable. \
 Values are typed JSON: a text that looks like JSON stays a string (the driver path [\"lift\"] \
 is the string \"[\\\"lift\\\"]\"). Long work: any tool except job_* takes background: true \
-(plus priority, job_name) and returns {background: true, job_id}; then job_wait blocks until \
+(plus job_name) and returns {background: true, job_id}; then job_wait blocks until \
 it ends (never sleep or poll job_status). To compose many commands in one call (loops, dependent steps), prefer script_run: a JavaScript program that calls the commands as await ba.<category>.<command>(params) inside the daemon (no Python there; ba_describe script.run). Ask ba before Python: scene_object_inspect, \
 camera_project, marker_shots, scene_validate; place with object_drop and frame with \
 camera_fit (one framing for a frame range); python_exec results carry a health block. \

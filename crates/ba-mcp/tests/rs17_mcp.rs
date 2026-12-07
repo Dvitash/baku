@@ -343,7 +343,7 @@ fn every_output_schema_is_plain_json_schema_2020_12() {
 /// in ba-commands' spec_result_schema.
 #[test]
 fn output_schemas_accept_the_job_acceptance_on_every_job_accepting_tool() {
-    let accepted = |cmd: &str| json!({"accepted": true, "background": true, "job_id": "job-000001", "cmd": cmd, "state": "queued", "priority": 5, "priority_label": "normal", "hint": "Call job.wait"});
+    let accepted = |cmd: &str| json!({"accepted": true, "background": true, "job_id": "job-000001", "cmd": cmd, "state": "queued", "hint": "Call job.wait"});
     let registry = SpecRegistry::load_all();
     let mut checked = 0;
     for spec in registry.all() {
@@ -479,7 +479,7 @@ fn every_spec_param_is_in_the_mcp_schema_with_a_compatible_type() {
             }
         }
         let long = LONG_RUNNING_COMMANDS.contains(&spec.name.as_str());
-        for key in ["background", "priority", "job_name"] {
+        for key in ["background", "job_name"] {
             assert_eq!(props[key].is_object(), long, "{}.{key}", spec.name);
         }
     }
@@ -895,7 +895,7 @@ fn job_options_are_listed_on_long_running_tools_and_pass_through_everywhere() {
         &mut mcp,
         &[
             json!({"jsonrpc": "2.0", "id": 1, "method": "tools/list"}),
-            json!({"jsonrpc": "2.0", "id": 2, "method": "tools/call", "params": {"name": "render_sequence", "arguments": {"background": true, "priority": "high", "job_name": "seq"}}}),
+            json!({"jsonrpc": "2.0", "id": 2, "method": "tools/call", "params": {"name": "render_sequence", "arguments": {"background": true, "job_name": "seq"}}}),
             json!({"jsonrpc": "2.0", "id": 3, "method": "tools/call", "params": {"name": "scene_inspect", "arguments": {"async": true, "job": {"name": "x"}}}}),
         ],
     );
@@ -903,7 +903,7 @@ fn job_options_are_listed_on_long_running_tools_and_pass_through_everywhere() {
     let props = |name: &str| {
         tools.iter().find(|t| t["name"] == name).unwrap()["inputSchema"]["properties"].clone()
     };
-    for key in ["background", "priority", "job_name"] {
+    for key in ["background", "job_name"] {
         assert!(props("render_sequence")[key].is_object(), "{key}");
         assert!(props("scene_inspect")[key].is_null(), "{key}");
         assert!(props("job_wait")[key].is_null(), "{key}");
@@ -918,7 +918,7 @@ fn job_options_are_listed_on_long_running_tools_and_pass_through_everywhere() {
         vec![
             (
                 "render.sequence".to_string(),
-                json!({"background": true, "priority": "high", "job_name": "seq"})
+                json!({"background": true, "job_name": "seq"})
             ),
             (
                 "scene.inspect".to_string(),

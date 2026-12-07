@@ -1,7 +1,7 @@
 //! The `jobs` test (tear/PROPERTIES.md **M-JOB-1..4**, GPU-free): background jobs on one direct
 //! daemon driven by three clients plus an observer connection.
 //!
-//! Jobs are submitted the documented way (`{"background": true, "priority": …, "job_name": …}`,
+//! Jobs are submitted the documented way (`{"background": true, "job_name": …}`,
 //! crates/ba-daemon/src/lib.rs) on GPU-free commands: `daemon.selftest` (steps × step_ms,
 //! a progress event per step, honours cancel between steps), `python.exec` sleeping a few ms,
 //! `object.set` adding the job's own custom property to the holder empty `J0` (a scene edit
@@ -17,10 +17,8 @@
 //!   changes; at quiet (the Drain action and Finish) every job is terminal. A job's progress
 //!   events (job.wait with stream_progress replays them all) follow the same path: `queued`,
 //!   then either `cancelled`, or `running`, work stages and one terminal stage, which is the
-//!   job's final state. Priority: the reported rank is the documented one
-//!   (crates/ba-commands/src/handlers/jobs.rs `parse_priority`: critical 20, high 10, normal 5
-//!   (the default), low 0, integers clamped to -100..=100), and among jobs seen queued together
-//!   (one job.list snapshot) the higher rank, then the earlier submission, starts first
+//!   job's final state. Among jobs seen queued together (one job.list snapshot) the earlier
+//!   submission starts first
 //!   (`started_at`; the actor runs one job at a time, so start order is execution order).
 //!   job.list filters return only jobs in the asked states.
 //! - **M-JOB-2** a cancel that finds the job queued ends it `cancelled` without it ever running
@@ -47,7 +45,7 @@
 //!   (no time bound); the selftest is 3 s long so the few calls fit in it even on a loaded host.
 //!
 //! The world state tear records holds only what the actions and submit replies determine (job
-//! ids, specs, ranks, names, the scene); everything a poll happened to see lives in skipped
+//! ids, specs, names, the scene); everything a poll happened to see lives in skipped
 //! fields, so `--twice` compares like with like.
 //!
 //! Nondeterminism: concurrent steps run on real threads and jobs run in real time, so the
@@ -78,8 +76,8 @@ const OBJS: [&str; 3] = ["A", "B", "C"];
 const HOLDER: &str = "J0";
 const CLIENTS: usize = 3;
 const STATES: [&str; 5] = ["queued", "running", "succeeded", "failed", "cancelled"];
-/// The planted bug: submissions send the opposite priority to the one the model expects.
-const PLANT: &str = "priority_inverted";
+/// The planted bug: named submissions send another job_name than the model expects.
+const PLANT: &str = "job_name_swapped";
 /// job.list's documented default limit.
 const LIST_DEFAULT_LIMIT: usize = 50;
 /// The limit the observer's job.list asks for (above any trial's job count).
@@ -139,13 +137,12 @@ pub enum Op {
     Submit {
         client: usize,
         spec: Spec,
-        prio: Option<Value>,
         named: bool,
     },
     /// A 6×40 ms selftest, then the given jobs right behind it (so they queue together).
     Burst {
         client: usize,
-        jobs: Vec<(Spec, Option<Value>)>,
+        jobs: Vec<Spec>,
     },
     Status {
         job: usize,
@@ -211,7 +208,6 @@ pub struct Job {
     /// The numeric part of the id: the daemon's submission sequence.
     seq: u64,
     spec: Spec,
-    rank: i64,
     name: String,
     /// Prop jobs: the property they add to J0.
     key: Option<String>,
@@ -269,20 +265,6 @@ pub struct App {
 
 struct Jobs;
 
-/// The documented rank of a priority (parse_priority's doc comment).
-fn rank(label: &Option<Value>) -> i64 {
-    match label {
-        None => 5,
-        Some(Value::String(s)) => match s.as_str() {
-            "critical" => 20,
-            "high" => 10,
-            "normal" => 5,
-            _ => 0,
-        },
-        Some(v) => v.as_i64().unwrap_or(5).clamp(-100, 100),
-    }
-}
-
 fn is_terminal(s: &str) -> bool {
     matches!(s, "succeeded" | "failed" | "cancelled")
 }
@@ -327,14 +309,6 @@ fn spec_gen() -> GenDesc {
             g::object([("Prop", g::object([("value", g::int(0, 9))]))]),
         ),
         (1, g::constant("Fail")),
-    ])
-}
-
-fn prio_gen() -> GenDesc {
-    g::one_of([
-        g::constant(Value::Null),
-        g::element(["critical", "high", "normal", "low"]),
-        g::int(-120, 120),
     ])
 }
 
@@ -402,9 +376,8 @@ enum Plan {
 #[derive(Clone, Debug)]
 struct SubmitPlan {
     spec: Spec,
-    rank: i64,
-    /// The priority sent (the planted bug sends another one than the model expects).
-    sent: Option<Value>,
+    /// The job_name sent (the planted bug sends another one than the model expects).
+    sent: String,
     name: String,
     named: bool,
     key: Option<String>,
@@ -423,11 +396,8 @@ impl SubmitPlan {
             Spec::Fail => json!({"name": "Missing", "custom_props": {"x": 1}}),
         };
         params["background"] = json!(true);
-        if let Some(p) = &self.sent {
-            params["priority"] = p.clone();
-        }
         if self.named {
-            params["job_name"] = json!(self.name);
+            params["job_name"] = json!(self.sent);
         }
         (self.cmd().to_string(), params)
     }
@@ -678,7 +648,7 @@ fn f64_of(v: &Value) -> f64 {
 }
 
 /// Records one view of job `idx` (job.status / job.list / job.cancel / job.wait) and checks
-/// M-JOB-1 (transitions, priority, name), M-JOB-2 (a queued cancel never runs, JOB_CANCELLED)
+/// M-JOB-1 (transitions, name), M-JOB-2 (a queued cancel never runs, JOB_CANCELLED)
 /// and M-JOB-3 (monotone progress, complete when succeeded) on it.
 fn observe(m: &mut Model, idx: usize, view: &Value) -> Result<(), Failure> {
     let job = &mut m.jobs[idx];
@@ -716,16 +686,9 @@ fn observe(m: &mut Model, idx: usize, view: &Value) -> Result<(), Failure> {
         }
         job.seen.push(state.clone());
     }
-    if view.get("priority").is_none() {
+    if view.get("name").is_none() {
         // A state-only view (job.cancel's status).
         return Ok(());
-    }
-    if view["priority"] != json!(job.rank) {
-        return Err(Failure::mismatch(
-            "M-JOB-1@priority",
-            json!(job.rank),
-            view["priority"].clone(),
-        ));
     }
     if view["name"] != json!(job.name) {
         return Err(Failure::mismatch(
@@ -1178,17 +1141,15 @@ impl Jobs {
                 Some((i, m.jobs[i].id.clone()))
             }
         };
-        let mut submit = |spec: &Spec, prio: &Option<Value>, named: bool| {
+        let mut submit = |spec: &Spec, named: bool| {
             let n = m.jobs.len() + *pending;
             *pending += 1;
-            let r = rank(prio);
             let mut s = SubmitPlan {
                 spec: spec.clone(),
-                rank: r,
                 sent: if ctx.bug(PLANT) {
-                    Some(json!(-r))
+                    format!("tear-{n}-swapped")
                 } else {
-                    prio.clone()
+                    format!("tear-{n}")
                 },
                 name: format!("tear-{n}"),
                 named,
@@ -1200,17 +1161,15 @@ impl Jobs {
             s
         };
         match op {
-            Op::Submit {
-                spec, prio, named, ..
-            } => Plan::Submit(vec![submit(spec, prio, *named)]),
+            Op::Submit { spec, named, .. } => Plan::Submit(vec![submit(spec, *named)]),
             Op::Burst { jobs, .. } => {
                 let blocker = Spec::SelfTest {
                     steps: 6,
                     step_ms: 40,
                 };
-                let mut subs = vec![submit(&blocker, &None, false)];
-                for (s, p) in jobs {
-                    subs.push(submit(s, p, true));
+                let mut subs = vec![submit(&blocker, false)];
+                for s in jobs {
+                    subs.push(submit(s, true));
                 }
                 Plan::Submit(subs)
             }
@@ -1219,7 +1178,7 @@ impl Jobs {
                     steps: 20,
                     step_ms: 100,
                 };
-                Plan::WaitTimeoutS(submit(&long, &Some(json!("critical")), false))
+                Plan::WaitTimeoutS(submit(&long, false))
             }
             Op::CancelRunning {
                 steps, step_ms, at, ..
@@ -1228,16 +1187,16 @@ impl Jobs {
                     steps: *steps,
                     step_ms: *step_ms,
                 };
-                Plan::CancelRunning(submit(&spec, &Some(json!("critical")), false), *at)
+                Plan::CancelRunning(submit(&spec, false), *at)
             }
             Op::ControlWhileRunning { .. } => {
                 let spec = Spec::SelfTest {
                     steps: LONG_STEPS,
                     step_ms: LONG_STEP_MS,
                 };
-                Plan::ControlWhileRunning(submit(&spec, &Some(json!("critical")), false))
+                Plan::ControlWhileRunning(submit(&spec, false))
             }
-            Op::SyncProbe => Plan::SyncProbe(submit(&Spec::Prop { value: 1 }, &None, true)),
+            Op::SyncProbe => Plan::SyncProbe(submit(&Spec::Prop { value: 1 }, true)),
             Op::Status { job } => match resolve(*job) {
                 Some((job, id)) => Plan::Status { job, id },
                 None => Plan::Nothing,
@@ -1284,13 +1243,6 @@ impl Jobs {
                 format!("submit reply {} ({} known jobs)", r.result, m.jobs.len()),
             ));
         }
-        if r.result["priority"] != json!(s.rank) {
-            return Err(Failure::mismatch(
-                "M-JOB-1@priority",
-                json!(s.rank),
-                r.result["priority"].clone(),
-            ));
-        }
         let seq = id
             .trim_start_matches("job-")
             .parse::<u64>()
@@ -1299,7 +1251,6 @@ impl Jobs {
             id,
             seq,
             spec: s.spec.clone(),
-            rank: s.rank,
             name: s.name.clone(),
             key: s.key.clone(),
             seen: vec!["queued".into()],
@@ -1709,16 +1660,14 @@ impl Jobs {
             for &x in &snap {
                 for &y in &snap {
                     let (a, b) = (&m.jobs[x], &m.jobs[y]);
-                    let a_first =
-                        (a.rank, std::cmp::Reverse(a.seq)) > (b.rank, std::cmp::Reverse(b.seq));
-                    if let (true, Some(sa), Some(sb)) = (a_first, a.started_at, b.started_at)
+                    if let (true, Some(sa), Some(sb)) = (a.seq < b.seq, a.started_at, b.started_at)
                         && sa > sb
                     {
                         return Err(fail(
-                            "M-JOB-1@priority-order",
+                            "M-JOB-1@fifo-order",
                             format!(
-                                "{} (rank {}) and {} (rank {}) were queued together but the second started first ({sb} < {sa})",
-                                a.id, a.rank, b.id, b.rank
+                                "{} and {} were queued together in that order but the second started first ({sb} < {sa})",
+                                a.id, b.id
                             ),
                         ));
                     }
@@ -1821,7 +1770,6 @@ impl AppTest for Jobs {
                     vec![
                         ("client", client_gen()),
                         ("spec", spec_gen()),
-                        ("prio", prio_gen()),
                         ("named", g::boolean()),
                     ],
                 ),
@@ -1833,12 +1781,7 @@ impl AppTest for Jobs {
                     "Burst",
                     vec![
                         ("client", client_gen()),
-                        (
-                            "jobs",
-                            g::array(g::tuple([spec_gen(), prio_gen()]))
-                                .min_len(2)
-                                .max_len(4),
-                        ),
+                        ("jobs", g::array(spec_gen()).min_len(2).max_len(4)),
                     ],
                 ),
             )
@@ -2034,14 +1977,5 @@ mod tests {
         assert_eq!(p.len(), 6);
         let set: std::collections::BTreeSet<_> = p.into_iter().collect();
         assert_eq!(set.len(), 6);
-    }
-
-    #[test]
-    fn documented_ranks() {
-        assert_eq!(rank(&None), 5);
-        assert_eq!(rank(&Some(json!("critical"))), 20);
-        assert_eq!(rank(&Some(json!("low"))), 0);
-        assert_eq!(rank(&Some(json!(-120))), -100);
-        assert_eq!(rank(&Some(json!(120))), 100);
     }
 }

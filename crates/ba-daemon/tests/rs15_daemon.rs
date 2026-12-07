@@ -1,5 +1,5 @@
 //! RS-15 daemon end-to-end test: multi-client socket server, auth, config.*,
-//! pool.*, async jobs, priority ordering, live progress streaming, cancellation,
+//! pool.*, async jobs, FIFO ordering, live progress streaming, cancellation,
 //! job.wait timeouts and idle shutdown.
 //!
 //! GPU-free by design: Blender is initialised with init_gpu = false and every job
@@ -363,7 +363,6 @@ fn client_scenario(socket: &Path, config_path: &Path) {
                 "steps": 6,
                 "step_ms": 40,
                 "background": true,
-                "priority": "high",
                 "job_name": "progress-smoke"
             }),
         ),
@@ -372,7 +371,6 @@ fn client_scenario(socket: &Path, config_path: &Path) {
     assert_eq!(submitted["accepted"], true);
     assert_eq!(submitted["background"], true);
     assert_eq!(submitted["state"], "queued");
-    assert_eq!(submitted["priority_label"], "high");
     let progress_job = job_id_from(&submitted);
     let accept_hint = submitted["hint"].as_str().unwrap_or("");
     assert!(
@@ -442,7 +440,7 @@ fn client_scenario(socket: &Path, config_path: &Path) {
         events.len()
     );
 
-    // --- priority ordering + queue positions ------------------------------
+    // --- submission order + queue positions ------------------------------
     let blocker = job_id_from(&ok(
         keeper.call(
             "daemon.selftest",
@@ -455,7 +453,7 @@ fn client_scenario(socket: &Path, config_path: &Path) {
     let low = job_id_from(&ok(
         keeper.call(
             "daemon.selftest",
-            json!({ "steps": 8, "step_ms": 10, "background": true, "priority": "low" }),
+            json!({ "steps": 8, "step_ms": 10, "background": true }),
         ),
         "submit low",
     ));
@@ -480,9 +478,9 @@ fn client_scenario(socket: &Path, config_path: &Path) {
         .iter()
         .find(|job| job["job_id"] == low.as_str())
         .expect("low queued");
-    assert_eq!(high_view["queue_position"], 0, "high priority runs first");
-    assert_eq!(low_view["queue_position"], 1);
-    assert_eq!(high_view["priority_label"], "high");
+    // A deprecated priority is ignored: the queue runs in submission order.
+    assert_eq!(low_view["queue_position"], 0, "first submitted runs first");
+    assert_eq!(high_view["queue_position"], 1);
 
     // Cancel a job while it is still queued: it must never start.
     let doomed = job_id_from(&ok(
@@ -541,7 +539,7 @@ fn client_scenario(socket: &Path, config_path: &Path) {
     assert_eq!(blocker_final["state"], "cancelled");
     assert!(blocker_final["progress"].as_f64().unwrap() < 1.0);
 
-    // High priority job ran before the low priority one.
+    // The first submitted job ran first, despite the other's old priority.
     let high_final = ok(
         keeper.call("job.wait", json!({ "job_id": high, "timeout_ms": 10_000 })),
         "job.wait high",
@@ -553,17 +551,17 @@ fn client_scenario(socket: &Path, config_path: &Path) {
     assert_eq!(high_final["state"], "succeeded");
     assert_eq!(low_final["state"], "succeeded");
     assert!(
-        high_final["started_at"].as_f64().unwrap() <= low_final["started_at"].as_f64().unwrap(),
-        "high ({}) must start before low ({})",
-        high_final["started_at"],
-        low_final["started_at"]
+        low_final["started_at"].as_f64().unwrap() <= high_final["started_at"].as_f64().unwrap(),
+        "low ({}) must start before high ({})",
+        low_final["started_at"],
+        high_final["started_at"]
     );
 
     // --- cancel a running job --------------------------------------------
     let long = job_id_from(&ok(
         keeper.call(
             "daemon.selftest",
-            json!({ "steps": 200, "step_ms": 10, "background": true, "priority": "high" }),
+            json!({ "steps": 200, "step_ms": 10, "background": true }),
         ),
         "submit long",
     ));

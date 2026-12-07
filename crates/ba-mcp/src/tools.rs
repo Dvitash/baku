@@ -190,7 +190,7 @@ pub fn validate_tool_name(name: &str) -> Result<(), String> {
 ///   its first occurrence.
 /// - The result is plain JSON Schema 2020-12 (a tuple `items` list becomes the
 ///   union of its element types).
-/// - Job options (background/priority/job_name) are listed only on
+/// - Job options (background/job_name) are listed only on
 ///   [`LONG_RUNNING_COMMANDS`]; the daemon accepts them on every non-`job.*` tool.
 pub fn input_schema(spec: &CommandSpec) -> Value {
     let mut root = match &spec.params_schema {
@@ -213,10 +213,6 @@ pub fn input_schema(spec: &CommandSpec) -> Value {
         props.insert(
             "background".into(),
             json!({"type": "boolean", "description": "Run as a job: returns job_id; then job_wait"}),
-        );
-        props.insert(
-            "priority".into(),
-            json!({"type": ["integer", "string"], "description": "Job priority: high, normal, low or -100..100"}),
         );
         props.insert("job_name".into(), json!({"type": "string"}));
     }
