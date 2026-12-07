@@ -163,7 +163,16 @@ fn graph_apply(obj: &mut Map<String, Value>, params: &Value) {
             .and_then(Value::as_str)
             .unwrap_or("compositor");
         let target = params.get("target").and_then(Value::as_str).unwrap_or(tree);
-        let call = json!({"target_type": target_type, "target": target});
+        let mut call = json!({"target_type": target_type, "target": target});
+        if target_type == "geometry_nodes"
+            && let Some(modifier) = obj
+                .get("modifier")
+                .or_else(|| params.get("modifier"))
+                .and_then(Value::as_str)
+                .filter(|m| !m.is_empty())
+        {
+            call["modifier"] = json!(modifier);
+        }
         more(
             obj,
             "the node, link and interface listing",
@@ -381,5 +390,27 @@ mod tests {
         assert_eq!(Value::Object(obj), json!({"e": 0, "f": "", "h": [1, 0]}));
         assert!(wants_detail(&json!({"detail": true})));
         assert!(!wants_detail(&json!({})));
+    }
+
+    #[test]
+    fn nodegraph_apply_more_preserves_geometry_nodes_modifier() {
+        let mut out = json!({
+            "node_tree": "Cube_GeoB",
+            "object": "Cube",
+            "modifier": "GeoB",
+            "node_count": 4,
+            "link_count": 0,
+            "nodes": [],
+            "links": [],
+        });
+        compact(
+            "nodegraph.apply",
+            &json!({"target_type": "geometry_nodes", "target": "Cube", "modifier": "GeoB"}),
+            &mut out,
+        );
+        assert_eq!(
+            out["more"]["params"],
+            json!({"target_type": "geometry_nodes", "target": "Cube", "modifier": "GeoB"})
+        );
     }
 }
