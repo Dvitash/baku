@@ -3,15 +3,15 @@
 use crate::args::Globals;
 use crate::error::CliError;
 use crate::output;
-use ba_spec::{CommandSpec, SpecRegistry};
+use ba_spec::{CommandSpec, SpecRegistry, describe};
 use serde_json::{Value, json};
 
 /// What an agent needs before its first call; the rest comes from describe, results and hints.
 const INTRO: &str = "\
 Start here:
   A session (--session NAME) is one warm daemon holding one scene; the first call starts it.
-  Discover: ba commands, ba search <words>, ba describe <cmd> --json (params, result,
-  examples). Never guess a parameter. Errors are JSON {code, message, fix_hint, retryable,
+  Discover: ba commands, ba search <words>, ba describe <cmd> (signature with units and
+  defaults, an example; --full for all). Never guess a parameter. Errors are JSON {code, message, fix_hint, retryable,
   params}: follow fix_hint; ba describe --errors lists the codes.
   Params: typed flags or one JSON object, --json @params.json or --json - (stdin heredoc), so
   nothing is shell-quoted. Values are typed: a text that looks like JSON stays a JSON string
@@ -41,7 +41,9 @@ pub fn help(globals: &Globals) -> i32 {
     text.push_str("Usage:\n");
     text.push_str("  ba [GLOBAL FLAGS] <command> [--param value ...]\n");
     text.push_str("  ba [GLOBAL FLAGS] batch [--stop-on-error] [--file PATH | -]\n");
-    text.push_str("  ba commands | search <words> | describe <cmd> [--json] | describe --errors\n");
+    text.push_str(
+        "  ba commands | search <words> | describe <cmd> [--full] [--json] | describe --errors\n",
+    );
     text.push_str("  ba daemon <start|stop|status|restart|list> [NAME | --all]\n");
     text.push_str("  ba job <list|status|wait|cancel> | pool <status|scale|prewarm> | config <get|set|reset>\n");
     text.push_str("  ba mcp [--no-output-schema] [--listen ADDR [--token-file PATH] [--session-per-client] [--max-sessions N] [--allow-remote]]\n\n");
@@ -123,14 +125,20 @@ pub fn help(globals: &Globals) -> i32 {
     0
 }
 
+/// `ba commands`: one line per category with its commands' names; --full adds each command's
+/// summary (text) or its whole spec (--json).
 pub fn commands(globals: &Globals, args: &[String]) -> i32 {
     let mut as_json = false;
+    let mut full = false;
     let mut category: Option<String> = None;
     let mut index = 0;
     while index < args.len() {
         let arg = &args[index];
         if arg == "--json" {
             as_json = true;
+            index += 1;
+        } else if arg == "--full" {
+            full = true;
             index += 1;
         } else if arg == "--category" || arg == "-c" {
             match args.get(index + 1) {
@@ -151,44 +159,70 @@ pub fn commands(globals: &Globals, args: &[String]) -> i32 {
     }
 
     let registry = SpecRegistry::load_all();
-    let specs: Vec<&CommandSpec> = match &category {
-        Some(name) => registry
-            .all()
-            .into_iter()
-            .filter(|spec| &spec.category == name)
-            .collect(),
-        None => registry.all(),
-    };
+    let groups: Vec<(String, Vec<&CommandSpec>)> = registry
+        .by_category()
+        .into_iter()
+        .filter(|(name, _)| category.as_ref().is_none_or(|wanted| wanted == name))
+        .collect();
+    let specs: Vec<&CommandSpec> = groups.iter().flat_map(|(_, specs)| specs.clone()).collect();
 
-    if as_json {
-        let commands: Vec<Value> = specs.iter().map(|spec| spec_value(spec)).collect();
-        let names: Vec<&str> = specs.iter().map(|spec| spec.name.as_str()).collect();
-        output::print_json(
-            &json!({ "count": commands.len(), "names": names, "commands": commands }),
-            globals.pretty,
-        );
-    } else {
-        let mut text = String::new();
-        for spec in &specs {
-            text.push_str(&format!(
-                "{}\t{}\t{}\n",
-                spec.name,
-                spec.category,
-                one_line(&spec.summary)
-            ));
+    match (full, as_json) {
+        (true, true) => {
+            let commands: Vec<Value> = specs.iter().map(|spec| spec_value(spec)).collect();
+            let names: Vec<&str> = specs.iter().map(|spec| spec.name.as_str()).collect();
+            output::print_json(
+                &json!({ "count": commands.len(), "names": names, "commands": commands }),
+                globals.pretty,
+            );
         }
-        output::print_text(&text);
+        (false, true) => {
+            let categories: serde_json::Map<String, Value> = groups
+                .iter()
+                .map(|(name, specs)| {
+                    let names: Vec<&str> = specs.iter().map(|spec| spec.name.as_str()).collect();
+                    (name.clone(), json!(names))
+                })
+                .collect();
+            output::print_json(
+                &json!({ "count": specs.len(), "categories": categories }),
+                globals.pretty,
+            );
+        }
+        (true, false) => {
+            let mut text = String::new();
+            for spec in &specs {
+                text.push_str(&format!(
+                    "{}\t{}\t{}\n",
+                    spec.name,
+                    spec.category,
+                    one_line(&spec.summary)
+                ));
+            }
+            output::print_text(&text);
+        }
+        (false, false) => {
+            let mut text = String::new();
+            for (name, specs) in &groups {
+                let names: Vec<&str> = specs.iter().map(|spec| spec.name.as_str()).collect();
+                text.push_str(&format!("{name}: {}\n", names.join(" ")));
+            }
+            text.push_str("ba describe <command> for one; ba commands --full for every summary\n");
+            output::print_text(&text);
+        }
     }
     0
 }
 
 pub fn describe(globals: &Globals, args: &[String]) -> i32 {
     let mut as_json = false;
+    let mut full = false;
     let mut errors = false;
     let mut name: Option<String> = None;
     for arg in args {
         if arg == "--json" {
             as_json = true;
+        } else if arg == "--full" {
+            full = true;
         } else if arg == "--errors" {
             errors = true;
         } else if arg == "--help" || arg == "-h" {
@@ -221,66 +255,87 @@ pub fn describe(globals: &Globals, args: &[String]) -> i32 {
         return error.exit;
     };
 
-    if as_json {
-        output::print_json(&spec_value(spec), globals.pretty);
-    } else {
-        output::print_text(&describe_text(spec));
+    let more = format!(
+        "More: ba describe {} --full{}",
+        spec.name,
+        if as_json { " --json" } else { "" }
+    );
+    match (full, as_json) {
+        (true, true) => output::print_json(&spec_value(spec), globals.pretty),
+        (true, false) => output::print_text(&describe_text(spec)),
+        (false, true) => output::print_json(&describe::short_value(spec, &more), globals.pretty),
+        (false, false) => output::print_text(&describe::short_text(spec, &more)),
     }
     0
 }
 
+/// `ba search <words>`: an exact command (or MCP tool) name is the one hit; otherwise
+/// [`ba_spec::search`]'s ranking, one line per hit. No hit: the nearest names, exit 3.
 pub fn search(globals: &Globals, args: &[String]) -> i32 {
     let mut as_json = false;
+    let mut full = false;
     let mut words: Vec<String> = Vec::new();
     for arg in args {
         if arg == "--json" {
             as_json = true;
+        } else if arg == "--full" {
+            full = true;
         } else if arg.starts_with('-') && arg != "-" {
             return usage(&format!("unknown flag '{arg}' for search"));
         } else {
-            words.extend(
-                arg.to_lowercase()
-                    .split_whitespace()
-                    .map(|word| word.to_string()),
-            );
+            words.extend(arg.split_whitespace().map(str::to_string));
         }
     }
     if words.is_empty() {
         return usage("search needs at least one query word, e.g. \"ba search render\"");
     }
+    let query = words.join(" ");
     let registry = SpecRegistry::load_all();
-    let matches: Vec<&CommandSpec> = registry
-        .all()
-        .into_iter()
-        .filter(|spec| {
-            let haystack = format!(
-                "{} {} {} {} {}",
-                spec.name, spec.category, spec.summary, spec.description, spec.when_to_use
-            )
-            .to_lowercase();
-            words.iter().all(|word| haystack.contains(word))
-        })
-        .collect();
-
+    let found = ba_spec::search::search(&registry, &query);
+    let nearest = if found.is_empty() {
+        ba_spec::search::nearest(&registry, &query)
+    } else {
+        Vec::new()
+    };
     if as_json {
-        let values: Vec<Value> = matches.iter().map(|spec| spec_value(spec)).collect();
-        output::print_json(
-            &json!({ "query": words.join(" "), "count": values.len(), "matches": values }),
-            globals.pretty,
-        );
+        let row = |spec: &&CommandSpec| {
+            if full {
+                spec_value(spec)
+            } else {
+                json!({"name": spec.name, "category": spec.category, "summary": ba_spec::describe::first_sentence(&spec.summary)})
+            }
+        };
+        let mut value = json!({
+            "query": query,
+            "count": found.len(),
+            "matches": found.iter().map(row).collect::<Vec<_>>(),
+        });
+        if found.is_empty() {
+            value["nearest"] = json!(nearest);
+        }
+        output::print_json(&value, globals.pretty);
+    } else if found.is_empty() {
+        output::print_text(&format!(
+            "no match for '{query}'; nearest: {}\n",
+            nearest.join(", ")
+        ));
     } else {
         let mut text = String::new();
-        for spec in &matches {
+        for spec in &found {
             text.push_str(&format!(
                 "{}\t{}\t{}\n",
                 spec.name,
                 spec.category,
-                one_line(&spec.summary)
+                ba_spec::describe::first_sentence(&spec.summary)
             ));
         }
         output::print_text(&text);
     }
-    0
+    if found.is_empty() {
+        ba_mcp::result::EXIT_NOT_FOUND
+    } else {
+        0
+    }
 }
 
 /// `ba describe --errors`: every error code with its meaning, typical fix and retryability.
@@ -291,14 +346,15 @@ fn describe_errors(globals: &Globals, as_json: bool) -> i32 {
         return 0;
     }
     let mut text = String::from(
-        "Errors are {code, message, fix_hint, retryable, params?, details?}; fix_hint is specific\nto the call. Retry unchanged only when retryable.\n\n",
+        "Errors are {code, message, fix_hint, retryable, params?, details?}; fix_hint is specific\nto the call, details.fix (when derivable) is the corrected call {cmd, params} or the\naccepted values {param, accepted}. Retry unchanged only when retryable.\nExit codes: 0 ok, 1 failure, 2 usage, 3 not found, 5 state or conflict, 6 check failed\n(the command ran and its result says ok: false, as scene.validate with errors).\n\n",
     );
     for entry in catalog["errors"].as_array().into_iter().flatten() {
         text.push_str(&format!(
-            "{}{}\n  {}\n  Fix: {}\n",
+            "{} (exit {}{})\n  {}\n  Fix: {}\n",
             entry["code"].as_str().unwrap_or_default(),
+            entry["exit"],
             if entry["retryable"] == true {
-                " (retryable)"
+                ", retryable"
             } else {
                 ""
             },

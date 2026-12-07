@@ -411,13 +411,13 @@ fn subcommand_help(command: &str, first: Option<&String>) -> Option<&'static str
         "script" => concat!(
             "Usage: ba script <FILE | -> [--params OBJ] [--timeout_ms N]\n\n",
             "Run a JavaScript file (or stdin) with script.run in the session's daemon and\n",
-            "print its result; ba describe script.run shows the program's globals.\n"
+            "print its result; ba describe script.run --full shows the program's globals.\n"
         ),
         "commands" => {
             "Usage: ba commands [--json] [--category NAME]\n\nList every command with its category and summary.\n"
         }
         "describe" | "help" => {
-            "Usage: ba describe <command> [--json]\n       ba describe --errors [--json]\n\nPrint a command's description, parameters, result and examples, or every error code\nwith its meaning, fix and retryability.\n"
+            "Usage: ba describe <command> [--full] [--json]\n       ba describe --errors [--json]\n\nPrint a command's signature (parameters with types, units and defaults, result keys)\nand one example; --full adds the full description, parameter texts, result schema and\nevery example. --errors lists every error code with its meaning, fix and retryability.\n"
         }
         "search" => {
             "Usage: ba search <term> [--json]\n\nFind commands whose name, summary or description matches.\n"

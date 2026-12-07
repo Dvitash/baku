@@ -10,8 +10,9 @@
 //!   a mutating command one door rejects fails with the same code when the socket runs it.
 //! - **M-FD-2** the CLI exit status and the JSON error code on stderr, and MCP isError plus the
 //!   tool error's code, agree with the socket's error code, following the documented mapping
-//!   (crates/ba-cli/src/error.rs: exit 2 = the CLI rejected the invocation itself, 1 = the
-//!   daemon answered an error; an unknown command is an unknown MCP tool, JSON-RPC -32602).
+//!   (ba_mcp::result::exit_code: 2 usage, 3 not found, 5 state, 1 other failures; a success
+//!   whose result says ok: false, scene.validate with errors, exits 6; an unknown command is an
+//!   unknown MCP tool, JSON-RPC -32602).
 //! - **M-FD-3** after a mutating command through the CLI or MCP, the scene (a bpy probe through
 //!   python.exec) equals what the socket path would have produced: the reference model's view.
 //!
@@ -1362,21 +1363,31 @@ impl App {
         }
     }
 
-    /// The CLI call must be a success, returning its JSON result.
+    /// The CLI call must be a success, returning its JSON result: exit 0, or 6 for a check
+    /// whose result says ok: false.
     fn expect_success(&self, cmd: &str, cli: &CliCall) -> Result<Value, Failure> {
-        if cli.exit != Some(0) {
+        let out = cli.out_json().ok_or_else(|| {
+            Failure::assert(
+                format!("M-FD-2@{cmd}.cli-stdout"),
+                format!(
+                    "exit {:?} but stdout isn't JSON: {:?}",
+                    cli.exit, cli.stdout
+                ),
+            )
+        })?;
+        let expected = if out.get("ok") == Some(&Value::Bool(false)) {
+            ba_protocol::error::EXIT_CHECK_FAILED
+        } else {
+            0
+        };
+        if cli.exit != Some(expected) {
             return Err(Failure::mismatch(
                 format!("M-FD-2@{cmd}.cli-exit"),
-                Some(0),
+                Some(expected),
                 cli.exit,
             ));
         }
-        cli.out_json().ok_or_else(|| {
-            Failure::assert(
-                format!("M-FD-2@{cmd}.cli-stdout"),
-                format!("exit 0 but stdout isn't JSON: {:?}", cli.stdout),
-            )
-        })
+        Ok(out)
     }
 
     /// M-FD-2 and M-FD-1 for one CLI call against the socket's outcome.
@@ -1424,8 +1435,9 @@ impl App {
                         got.unwrap_or_else(|| "<none>".into()),
                     ));
                 }
-                let local = cli.local_rejection().unwrap_or(false);
-                let mut expected = if local { 2 } else { 1 };
+                let mut expected = serde_json::from_value::<ba_protocol::ErrorCode>(json!(code))
+                    .map(ba_protocol::ErrorCode::exit_code)
+                    .unwrap_or(ba_protocol::error::EXIT_FAILURE);
                 if self.plant.as_deref() == Some("fd-exit") {
                     expected = if expected == 2 { 1 } else { 2 };
                 }

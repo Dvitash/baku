@@ -1,6 +1,6 @@
 # Making a film in a pack: the agent workflow
 
-The fast path with blender-agent (`ba`), the review loop at strip size, and the production template. Command names are blender-agent's: `ba --help` starts you, `ba search <words>` finds a command and `ba describe <cmd> --json` prints its contract. SKILL.md "blender-agent fast path" lists the commands this page uses.
+The fast path with blender-agent (`ba`), the review loop at strip size, and the production template. Command names are blender-agent's: `ba --help` starts you, `ba search <words>` finds a command and `ba describe <cmd>` prints its signature and an example (`--full` the full contract). SKILL.md "blender-agent fast path" lists the commands this page uses.
 
 ## Where agent time went (why this workflow)
 

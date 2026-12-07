@@ -88,7 +88,7 @@ fn mcp_job_accepted(accepted: &mut Value) {
 }
 
 /// A failed tool call. `command` is the called command; a validation error then
-/// names [`DESCRIBE_TOOL`] for the full schema the compact inputSchema leaves out.
+/// names [`DESCRIBE_TOOL`] for the parameter types and defaults the compact inputSchema leaves out.
 pub fn tool_error_result(error: &ClientError, command: Option<&str>) -> Value {
     let structured = error_value(error, command);
     let text = format!("{}\n{structured}", error_line(&structured));
@@ -128,7 +128,7 @@ pub fn error_value(error: &ClientError, command: Option<&str>) -> Value {
         out.insert(
             "describe".into(),
             json!(format!(
-                "Call {DESCRIBE_TOOL} {{\"command\": \"{command}\"}} for the full parameter schema (code mode: await tools.ba.{DESCRIBE_TOOL}({{command: \"{command}\"}}))."
+                "Call {DESCRIBE_TOOL} {{\"command\": \"{command}\"}} for every parameter with its type and default (code mode: await tools.ba.{DESCRIBE_TOOL}({{command: \"{command}\"}}))."
             )),
         );
     }
@@ -216,6 +216,7 @@ pub fn error_catalog() -> Value {
                 "meaning": code.meaning(),
                 "fix": code.fix_hint(),
                 "retryable": code.is_retryable(),
+                "exit": exit_code(code.as_str()),
             })
         })
         .collect();
@@ -237,11 +238,29 @@ pub fn error_catalog() -> Value {
         ),
     ] {
         codes.push(
-            json!({"code": code, "meaning": meaning, "fix": fix, "retryable": retryable(code)}),
+            json!({"code": code, "meaning": meaning, "fix": fix, "retryable": retryable(code), "exit": exit_code(code)}),
         );
     }
-    json!({ "errors": codes })
+    json!({
+        "errors": codes,
+        "exit_codes": {"0": "ok", "1": "failure", "2": "usage", "3": "not found", "5": "state or conflict", "6": "check failed (result ok: false)"},
+    })
 }
+
+/// The ba CLI's exit status for an error code (`ba describe --errors`): the daemon's codes
+/// map themselves ([`ErrorCode::exit_code`]); of the client's own, SESSION_LIMIT is a state
+/// and the rest (connection, daemon start, protocol, client timeout) are failures.
+pub fn exit_code(code: &str) -> i32 {
+    match serde_json::from_value::<ErrorCode>(json!(code)) {
+        Ok(code) => code.exit_code(),
+        Err(_) if code == "SESSION_LIMIT" => EXIT_STATE,
+        Err(_) => EXIT_FAILURE,
+    }
+}
+
+pub use ba_protocol::error::{
+    EXIT_CHECK_FAILED, EXIT_FAILURE, EXIT_NOT_FOUND, EXIT_STATE, EXIT_USAGE,
+};
 
 /// Whether the same call may succeed when retried unchanged: the daemon's codes
 /// say so themselves; of the MCP client's own codes, a timeout or a lost

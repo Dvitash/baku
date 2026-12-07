@@ -155,11 +155,20 @@ fn run_command(globals: &Globals, command: &str, tokens: &[String]) -> i32 {
             }
             let value = attach_recovery(value, resolved.recovery.take());
             out::print_json(&value, globals.pretty);
-            0
+            // A check that ran and failed (scene.validate with errors).
+            if value.get("ok") == Some(&Value::Bool(false)) {
+                ba_mcp::result::EXIT_CHECK_FAILED
+            } else {
+                0
+            }
         }
         Ok(response) => {
             out::print_response_error(&response, globals.pretty);
-            1
+            response
+                .error
+                .as_ref()
+                .map(|error| ba_mcp::result::exit_code(error.code.as_str()))
+                .unwrap_or(ba_mcp::result::EXIT_FAILURE)
         }
         Err(client::CallError::NoReply(error)) if spec.mutating => {
             let error = error

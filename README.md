@@ -25,7 +25,8 @@ Workbench and GPU Cycles.
 ba --session demo session.ping     # the first call starts the session's warm daemon
 ba --help                          # what ba is, the rules that matter, every command
 ba search camera framing           # find a command
-ba describe camera.fit --json      # its parameters, result, examples and cost
+ba describe camera.fit             # its signature (types, units, defaults) and an example
+ba describe camera.fit --full      # everything: parameter texts, result, examples, cost
 ba describe --errors               # every error code
 ba daemon stop --session demo
 ```
@@ -41,7 +42,8 @@ called from the script inside `execute`.
   errors are JSON; errors carry `code`, `message`, `fix_hint`, `retryable`.
 - **MCP.** `ba mcp --session NAME` over stdio, or `ba mcp --listen 127.0.0.1:8765
   --session-per-client --token-file PATH` over HTTP for agents elsewhere (`ba mcp --help`).
-  Tools are `tools.ba.<command with _>`; `ba_describe` serves the full spec.
+  Tools are `tools.ba.<command with _>`; `ba_describe` serves the short form,
+  `ba_describe {command, full: true}` the full spec.
 
 OpenCode, MCP over stdio (`opencode.json`):
 

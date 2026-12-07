@@ -164,10 +164,12 @@ pub fn coerce_params_with_stdin(
             spec.name
         )));
     }
+    ba_spec::coerce_params(&mut checked, &spec.params_schema);
     let mut errors = ba_spec::validate_params(&checked, &spec.params_schema);
     if errors.is_empty() {
         return Ok(root);
     }
+    let fix = ba_spec::fix_for(&spec.name, &checked, &spec.params_schema);
     // A failed root anyOf/oneOf only says "no variant matched": add the problems of the
     // alternative that came closest, so the message and hint name the offending flag.
     let closest = if errors.iter().any(|error| error.starts_with("params: ")) {
@@ -179,13 +181,17 @@ pub fn coerce_params_with_stdin(
     if !closest.is_empty() {
         errors.push(format!("closest alternative: {}", closest.join("; ")));
     }
+    let mut details = json!({ "command": spec.name, "errors": errors });
+    if let Some(fix) = fix {
+        details["fix"] = fix;
+    }
     Err(CliError::validation(format!(
         "Invalid parameters for '{}': {}",
         spec.name,
         errors.join("; ")
     ))
     .with_hint(hint)
-    .with_details(json!({ "command": spec.name, "errors": errors })))
+    .with_details(details))
 }
 
 /// The validation problems of the root anyOf/oneOf alternative with the fewest of them (each
@@ -363,12 +369,13 @@ fn descend<'a>(schema: &'a Value, segment: &str) -> Option<Slot<'a>> {
 }
 
 fn unknown_parameter(spec: &CommandSpec, key: &str) -> CliError {
-    let available: Vec<String> = spec
-        .params_schema
-        .get("properties")
-        .and_then(|value| value.as_object())
-        .map(|properties| properties.keys().cloned().collect())
-        .unwrap_or_default();
+    // Every parameter, the closest to the unknown key first.
+    let available = ba_spec::accepted_params(
+        key,
+        spec.params_schema
+            .get("properties")
+            .and_then(|value| value.as_object()),
+    );
     // A key of a nested object (object.create's params) passed at the top level.
     let name = key.split('.').next().unwrap_or(key);
     let owner = spec
@@ -420,13 +427,21 @@ fn unknown_parameter(spec: &CommandSpec, key: &str) -> CliError {
     };
     CliError::validation(message)
         .with_hint(hint)
-        .with_details(json!({ "command": spec.name, "parameter": key, "available": available }))
+        .with_details(json!({
+            "command": spec.name,
+            "parameter": key,
+            "available": available,
+            "fix": {"param": format!("params.{key}"), "accepted": available},
+        }))
 }
 
 /// Hint for failed schema validation: which flag to change and how, from the first problem
 /// (for a failed root alternative, from the closest alternative's first problem).
 fn validation_hint(spec: &CommandSpec, errors: &[String], closest: &[String]) -> String {
-    let describe = format!("Run \"ba describe {}\" for the full schema.", spec.name);
+    let describe = format!(
+        "Run \"ba describe {}\" for every parameter with its type and default.",
+        spec.name
+    );
     let only_missing = !closest.is_empty()
         && closest
             .iter()

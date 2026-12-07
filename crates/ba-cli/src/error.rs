@@ -14,50 +14,50 @@ pub struct CliError {
     pub details: Option<Value>,
     /// Overrides the code's own retryability (see [`complete_error_body`]).
     pub retryable: Option<bool>,
-    /// Process exit status this error maps to (1 = runtime/RPC failure, 2 = usage).
+    /// Process exit status, from the code (`ba_mcp::result::exit_code`).
     pub exit: i32,
 }
 
 impl CliError {
-    pub fn new(code: &'static str, exit: i32, message: impl Into<String>) -> Self {
+    pub fn new(code: &'static str, message: impl Into<String>) -> Self {
         Self {
             code,
             message: message.into(),
             fix_hint: None,
             details: None,
             retryable: None,
-            exit,
+            exit: ba_mcp::result::exit_code(code),
         }
     }
 
     /// Bad arguments, unknown parameters, failed local schema validation.
     pub fn validation(message: impl Into<String>) -> Self {
-        Self::new("VALIDATION_ERROR", 2, message)
+        Self::new("VALIDATION_ERROR", message)
     }
 
     /// Malformed argv / JSONL framing.
     pub fn parse(message: impl Into<String>) -> Self {
-        Self::new("PARSE_ERROR", 2, message)
+        Self::new("PARSE_ERROR", message)
     }
 
     pub fn unknown_command(message: impl Into<String>) -> Self {
-        Self::new("UNKNOWN_COMMAND", 2, message)
+        Self::new("UNKNOWN_COMMAND", message)
     }
 
     pub fn connection(message: impl Into<String>) -> Self {
-        Self::new("CONNECTION_ERROR", 1, message)
+        Self::new("CONNECTION_ERROR", message)
     }
 
     pub fn timeout(message: impl Into<String>) -> Self {
-        Self::new("TIMEOUT", 1, message)
+        Self::new("TIMEOUT", message)
     }
 
     pub fn not_found(message: impl Into<String>) -> Self {
-        Self::new("NOT_FOUND", 1, message)
+        Self::new("NOT_FOUND", message)
     }
 
     pub fn internal(message: impl Into<String>) -> Self {
-        Self::new("INTERNAL_ERROR", 1, message)
+        Self::new("INTERNAL_ERROR", message)
     }
 
     pub fn with_hint(mut self, hint: impl Into<String>) -> Self {

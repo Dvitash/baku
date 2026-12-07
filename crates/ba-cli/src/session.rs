@@ -44,7 +44,7 @@ fn map_sup_err(err: SupervisorError) -> CliError {
             CliError::parse(format!("invalid session id '{session_id}'")).with_hint(hint)
         }
         SupervisorError::Remote(body) => {
-            let mut out = CliError::new("DAEMON_ERROR", 1, body.message);
+            let mut out = CliError::new("DAEMON_ERROR", body.message);
             if let Some(h) = body.fix_hint {
                 out = out.with_hint(h);
             }

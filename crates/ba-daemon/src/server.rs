@@ -109,6 +109,16 @@ fn normalized(params: &Value) -> Value {
     }
 }
 
+/// The request's params with unambiguous strings read as their schema types
+/// (`ba_spec::coerce_params`), as dispatch does for scene commands.
+fn request_params(req: &Request) -> Value {
+    let mut params = normalized(&req.params);
+    if let Some(spec) = specs().get(&req.cmd) {
+        ba_spec::coerce_params(&mut params, &spec.params_schema);
+    }
+    params
+}
+
 /// Add the deprecated-parameter warnings of the request to a successful result.
 fn with_deprecations(mut resp: Response, warnings: &[String]) -> Response {
     if let Some(result) = resp.result.as_mut() {
@@ -339,23 +349,15 @@ fn validate_job_params(cmd: &str, params: &Value) -> Result<(), CommandError> {
     let Some(spec) = specs().get(cmd) else {
         return Ok(());
     };
-    let errs = ba_spec::validate_params(params, &spec.params_schema);
-    if errs.is_empty() {
-        return Ok(());
-    }
-    Err(CommandError::new(
-        ErrorCode::ValidationError,
-        format!("Invalid parameters for '{}': {}", cmd, errs.join("; ")),
-    )
-    .with_hint(format!(
-        "Run `ba describe {}` to inspect required fields and types.",
-        cmd
-    ))
-    .with_details(json!({"command": cmd, "errors": errs})))
+    ba_spec::check(cmd, params, &spec.params_schema).map_err(|invalid| {
+        CommandError::new(ErrorCode::ValidationError, invalid.message)
+            .with_hint(invalid.hint)
+            .with_details(invalid.details)
+    })
 }
 
 fn job_control(req: &Request, started: Instant) -> Response {
-    let params = normalized(&req.params);
+    let params = request_params(req);
     if let Err(error) = validate_job_params(&req.cmd, &params) {
         return Response::err(req.id.clone(), error.to_body(), ms(started));
     }
@@ -384,7 +386,7 @@ fn control_plane(
     if specs().get(&req.cmd)?.plane != CommandPlane::Control {
         return None;
     }
-    let params = normalized(&req.params);
+    let params = request_params(req);
     let wants_gpu = params.get("init_gpu").and_then(Value::as_bool) == Some(true);
     if req.cmd == "session.ping" && wants_gpu {
         return None;
@@ -431,7 +433,7 @@ fn submit_job(
     params: Value,
     started: Instant,
 ) -> Response {
-    if let Err(error) = validate_job_params(&req.cmd, &normalized(&req.params)) {
+    if let Err(error) = validate_job_params(&req.cmd, &request_params(req)) {
         return Response::err(req.id.clone(), error.to_body(), ms(started));
     }
     let (priority, priority_label) = match cmd_jobs::parse_priority(options.priority.as_ref()) {
@@ -512,7 +514,7 @@ fn handle_job_wait(
     deprecations: &[String],
     started: Instant,
 ) -> io::Result<()> {
-    let params = normalized(&req.params);
+    let params = request_params(req);
     if let Err(error) = validate_job_params(&req.cmd, &params) {
         return write_frame(
             stream,

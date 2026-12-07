@@ -10,7 +10,7 @@ pub mod shots;
 pub mod state;
 
 use ba_protocol::{BaConfig, CommandError, ErrorCode};
-use ba_spec::{SpecRegistry, validate_params};
+use ba_spec::{SpecRegistry, check, coerce_params};
 use blender_sys::BlenderEngine;
 use serde_json::Value;
 use std::collections::BTreeMap;
@@ -74,22 +74,18 @@ impl HandlerRegistry {
             )
         })?;
 
-        let clean_params = if params.is_null() {
+        let mut clean_params = if params.is_null() {
             serde_json::json!({})
         } else {
             params.clone()
         };
-        let errs = validate_params(&clean_params, &spec.params_schema);
-        if !errs.is_empty() {
-            return Err(CommandError::new(
-                ErrorCode::ValidationError,
-                format!("Invalid parameters for '{}': {}", cmd, errs.join("; ")),
-            )
-            .with_hint(format!(
-                "Run `ba describe {}` to inspect required fields and types.",
-                cmd
-            ))
-            .with_details(serde_json::json!({"command": cmd, "errors": errs})));
+        coerce_params(&mut clean_params, &spec.params_schema);
+        if let Err(invalid) = check(cmd, &clean_params, &spec.params_schema) {
+            return Err(
+                CommandError::new(ErrorCode::ValidationError, invalid.message)
+                    .with_hint(invalid.hint)
+                    .with_details(invalid.details),
+            );
         }
         // Job-submission keys are the daemon's; the handler sees only its own params.
         let (_, clean_params) = handlers::jobs::extract_job_options(&clean_params);

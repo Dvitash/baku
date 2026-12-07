@@ -82,7 +82,7 @@ fn one_of_siblings_are_checked() {
     let errs = validate_params(&json!({"a": "x", "zz": 1}), &schema);
     assert!(
         errs.iter()
-            .any(|e| e == "params.a: expected type integer, got string"),
+            .any(|e| e.starts_with("params.a: expected type integer, got string")),
         "{errs:?}"
     );
     assert!(

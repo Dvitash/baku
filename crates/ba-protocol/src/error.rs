@@ -25,6 +25,13 @@ pub enum ErrorCode {
     InternalError,
 }
 
+/// CLI exit statuses ([`ErrorCode::exit_code`]).
+pub const EXIT_FAILURE: i32 = 1;
+pub const EXIT_USAGE: i32 = 2;
+pub const EXIT_NOT_FOUND: i32 = 3;
+pub const EXIT_STATE: i32 = 5;
+pub const EXIT_CHECK_FAILED: i32 = 6;
+
 impl ErrorCode {
     /// Every code, in declaration order (`ba describe --errors` lists each).
     pub const ALL: [ErrorCode; 12] = [
@@ -130,6 +137,23 @@ impl ErrorCode {
             }
             Self::InternalError => {
                 "Retry once; if it persists, report the command name and daemon log excerpt."
+            }
+        }
+    }
+
+    /// The ba CLI's exit status for this code: 2 usage (bad parameters, unknown command,
+    /// malformed request, token), 3 not found, 5 state (the scene or session doesn't allow it
+    /// now, cancelled), 1 anything else. 0 is success and 6 a check that ran and failed (a
+    /// result with ok: false, such as scene.validate with errors).
+    pub fn exit_code(self) -> i32 {
+        match self {
+            Self::ParseError | Self::ValidationError | Self::UnknownCommand | Self::AuthError => {
+                EXIT_USAGE
+            }
+            Self::NotFound => EXIT_NOT_FOUND,
+            Self::InvalidState | Self::DriverUnsafe | Self::JobCancelled => EXIT_STATE,
+            Self::BlenderError | Self::Timeout | Self::ScriptError | Self::InternalError => {
+                EXIT_FAILURE
             }
         }
     }

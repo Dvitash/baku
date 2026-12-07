@@ -324,19 +324,11 @@ pub fn validate_control(
     params: &Value,
 ) -> Option<CommandError> {
     let spec = ctx.registry.get(cmd)?;
-    let errs = ba_spec::validate_params(params, &spec.params_schema);
-    if errs.is_empty() {
-        return None;
-    }
+    let invalid = ba_spec::check(cmd, params, &spec.params_schema).err()?;
     Some(
-        CommandError::new(
-            ErrorCode::ValidationError,
-            format!("Invalid parameters for '{}': {}", cmd, errs.join("; ")),
-        )
-        .with_hint(format!(
-            "Run 'ba describe {}' for the accepted fields.",
-            cmd
-        )),
+        CommandError::new(ErrorCode::ValidationError, invalid.message)
+            .with_hint(invalid.hint)
+            .with_details(invalid.details),
     )
 }
 

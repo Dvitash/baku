@@ -4,10 +4,10 @@
 //! tool, its description is the registry summary verbatim (what it does and
 //! which neighbour to use instead), its inputSchema is a compact projection of
 //! the registry parameter schema (see [`input_schema`]) and its outputSchema the
-//! same projection of the result schema (see [`output_schema`]). The full spec (long
+//! same projection of the result schema (see [`output_schema`]). The full spec (full
 //! description, per-parameter text, examples, result schema) stays one call away
 //! in the server-answered [`DESCRIBE_TOOL`], the MCP equivalent of
-//! `ba describe --json`, so tools/list stays small. The daemon still validates
+//! `ba describe --full --json`, so tools/list stays small. The daemon still validates
 //! every call against the full schema.
 
 use ba_spec::job_options::{JOB_OPTION_KEYS, LONG_RUNNING_COMMANDS, accepts_job_options};
@@ -465,11 +465,12 @@ fn describe_tool_definition() -> Value {
     json!({
         "name": DESCRIBE_TOOL,
         "title": "ba describe",
-        "description": "Describe a blender-agent command or tool: its full parameter schema (every parameter's description, type, default and limits), examples and result schema. Call it with {\"command\": \"camera.fit\"} before guessing parameters or after a validation error; {\"errors\": true} lists every error code with its meaning, fix and retryability.",
+        "description": "Describe a blender-agent command or tool: its signature (every parameter with type, unit and default, the result's keys) and an example; full: true adds the full parameter texts, result schema and all examples. Call it with {\"command\": \"camera.fit\"} before guessing parameters or after a validation error; {\"errors\": true} lists every error code with its meaning, fix and retryability.",
         "inputSchema": {
             "type": "object",
             "properties": {
                 "command": {"type": "string", "description": "Command or tool name, e.g. render.frame"},
+                "full": {"type": "boolean", "description": "true: the full spec instead of the short form"},
                 "errors": {"type": "boolean", "description": "true: list the error codes instead"}
             }
         },
@@ -503,7 +504,8 @@ pub fn server_tool_describe(name: &str) -> Option<Value> {
         DESCRIBE_TOOL => (
             describe_tool_definition(),
             json!([
-                {"params": {"command": "camera.fit"}, "note": "Full spec of camera.fit."},
+                {"params": {"command": "camera.fit"}, "note": "Signature and an example of camera.fit."},
+                {"params": {"command": "camera.fit", "full": true}, "note": "Full spec of camera.fit."},
                 {"params": {"errors": true}, "note": "Every error code with its meaning, fix and retryability."}
             ]),
         ),
@@ -542,7 +544,7 @@ pub(crate) fn check_session_name(name: &str) -> Result<(), crate::client::Client
     })
 }
 
-/// The keys of [`describe_value`] a script reads (the spec's other fields pass through), or
+/// The keys of the short form and of [`describe_value`] (`full: true`) a script reads (the spec's other fields pass through), or
 /// `errors`, the error catalog `{"errors": true}` returns instead.
 pub fn describe_output_schema() -> Value {
     json!({
@@ -550,7 +552,10 @@ pub fn describe_output_schema() -> Value {
         "properties": {
             "name": {"type": "string"},
             "mcp_name": {"type": "string"},
+            "signature": {"type": "string"},
             "summary": {"type": "string"},
+            "example": {"type": "object"},
+            "more": {"type": "string"},
             "description": {"type": "string"},
             "params_schema": {"type": "object"},
             "result_schema": {"type": "object"},
@@ -573,7 +578,7 @@ pub fn describe_output_schema() -> Value {
     })
 }
 
-/// [`DESCRIBE_TOOL`]'s answer: the command's spec as `ba describe --json` prints it.
+/// [`DESCRIBE_TOOL`]'s answer with `full: true`: the spec as `ba describe --full --json` prints it.
 pub fn describe_value(spec: &CommandSpec) -> Value {
     let mut value = serde_json::to_value(spec).unwrap_or(Value::Null);
     if let Value::Object(object) = &mut value {

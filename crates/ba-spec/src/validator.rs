@@ -31,6 +31,235 @@ pub fn validate_params(params: &Value, schema: &Value) -> Vec<String> {
     errs
 }
 
+/// Read unambiguous strings as the type the schema asks for, in place: "true"/"false"/"1"/"0"
+/// for a boolean, "110" for an integer, "0.5" for a number, wherever the schema doesn't also
+/// accept a string (agents and shells send numbers and flags as text). Anything else is left
+/// for [`validate_params`] to refuse with an example.
+pub fn coerce_params(params: &mut Value, schema: &Value) {
+    let Some(schema) = schema.as_object() else {
+        return;
+    };
+    match params {
+        Value::String(text) => {
+            let types: Vec<&str> = match schema.get("type") {
+                Some(Value::String(name)) => vec![name.as_str()],
+                Some(Value::Array(names)) => names.iter().filter_map(Value::as_str).collect(),
+                _ => return,
+            };
+            if types.contains(&"string") {
+                return;
+            }
+            let text = text.trim();
+            let read = types.iter().find_map(|name| match *name {
+                "boolean" => match text {
+                    "true" | "1" => Some(Value::Bool(true)),
+                    "false" | "0" => Some(Value::Bool(false)),
+                    _ => None,
+                },
+                "integer" => text.parse::<i64>().ok().map(Value::from),
+                "number" => text
+                    .parse::<f64>()
+                    .ok()
+                    .filter(|number| number.is_finite())
+                    .and_then(serde_json::Number::from_f64)
+                    .map(Value::Number),
+                _ => None,
+            });
+            if let Some(read) = read {
+                *params = read;
+            }
+        }
+        Value::Object(object) => {
+            let Some(properties) = schema.get("properties").and_then(Value::as_object) else {
+                return;
+            };
+            for (key, child) in object.iter_mut() {
+                if let Some(child_schema) = properties.get(key) {
+                    coerce_params(child, child_schema);
+                }
+            }
+        }
+        Value::Array(items) => {
+            if let Some(item_schema) = schema.get("items").filter(|items| items.is_object()) {
+                for item in items {
+                    coerce_params(item, item_schema);
+                }
+            }
+        }
+        _ => {}
+    }
+}
+
+/// A failed validation, as every entry point reports it (VALIDATION_ERROR).
+#[derive(Debug, Clone)]
+pub struct Invalid {
+    pub message: String,
+    pub hint: String,
+    /// `{command, errors, fix?}`: `fix` is [`fix_for`]'s answer when it has one.
+    pub details: Value,
+}
+
+/// [`validate_params`] for command `cmd`, with the message, hint and details every entry point
+/// (daemon, job control, CLI) puts in its VALIDATION_ERROR.
+pub fn check(cmd: &str, params: &Value, schema: &Value) -> Result<(), Invalid> {
+    let errs = validate_params(params, schema);
+    if errs.is_empty() {
+        return Ok(());
+    }
+    let fix = fix_for(cmd, params, schema);
+    let hint = match fix
+        .as_ref()
+        .and_then(|fix| fix.get("accepted").map(|a| (fix, a)))
+    {
+        Some((fix, accepted)) => format!(
+            "{} is not accepted; use one of: {}. Run `ba describe {cmd}` for types and defaults.",
+            fix["param"].as_str().unwrap_or("the value"),
+            accepted
+                .as_array()
+                .into_iter()
+                .flatten()
+                .map(|value| value
+                    .as_str()
+                    .map(str::to_string)
+                    .unwrap_or_else(|| compact(value)))
+                .collect::<Vec<_>>()
+                .join(", ")
+        ),
+        None if fix.is_some() => format!(
+            "Retry with details.fix.params (the same call with the names corrected). Run `ba describe {cmd}` for types and defaults."
+        ),
+        None => format!("Run `ba describe {cmd}` to inspect required fields and types."),
+    };
+    let mut details = serde_json::json!({"command": cmd, "errors": errs});
+    if let Some(fix) = fix {
+        details["fix"] = fix;
+    }
+    Err(Invalid {
+        message: format!("Invalid parameters for '{cmd}': {}", errs.join("; ")),
+        hint,
+        details,
+    })
+}
+
+/// The fix for invalid `params` as data, when one can be derived from the schema:
+/// `{cmd, params}`, the corrected call, when renaming unknown keys to their closest parameter
+/// (or moving them into the nested object that declares them) makes the params valid; else
+/// `{param, accepted}` for the first unknown key (every parameter name, closest first) or the
+/// first value outside an enum (its values).
+pub fn fix_for(cmd: &str, params: &Value, schema: &Value) -> Option<Value> {
+    let object = params.as_object()?;
+    let properties = schema.get("properties").and_then(Value::as_object);
+    let unknown: Vec<&String> = object
+        .keys()
+        .filter(|key| properties.is_none_or(|properties| !properties.contains_key(*key)))
+        .collect();
+    if schema.get("additionalProperties") == Some(&Value::Bool(false)) && !unknown.is_empty() {
+        let mut corrected = object.clone();
+        for key in &unknown {
+            let value = corrected.remove(*key).unwrap_or(Value::Null);
+            if let Some(owner) = nested_owner(properties, key) {
+                let nested = corrected
+                    .entry(owner.to_string())
+                    .or_insert_with(|| Value::Object(Default::default()));
+                if let Some(nested) = nested.as_object_mut() {
+                    nested.insert((*key).clone(), value);
+                    continue;
+                }
+                return None;
+            }
+            match similar_params(key, properties).first() {
+                Some(name) if !corrected.contains_key(*name) => {
+                    corrected.insert(name.to_string(), value);
+                }
+                _ => {
+                    return Some(serde_json::json!({
+                        "param": format!("params.{key}"),
+                        "accepted": accepted_params(key, properties),
+                    }));
+                }
+            }
+        }
+        let corrected = Value::Object(corrected);
+        return validate_params(&corrected, schema)
+            .is_empty()
+            .then(|| serde_json::json!({"cmd": cmd, "params": corrected}));
+    }
+    for (key, value) in object {
+        let Some(values) = properties
+            .and_then(|properties| properties.get(key))
+            .and_then(|property| property.get("enum"))
+            .and_then(Value::as_array)
+        else {
+            continue;
+        };
+        if !values.contains(value) {
+            return Some(serde_json::json!({"param": format!("params.{key}"), "accepted": values}));
+        }
+    }
+    None
+}
+
+/// Every declared parameter name, the closest to `key` first.
+pub fn accepted_params(
+    key: &str,
+    properties: Option<&serde_json::Map<String, Value>>,
+) -> Vec<String> {
+    let similar = similar_params(key, properties);
+    let mut names: Vec<&String> = properties.map(|p| p.keys().collect()).unwrap_or_default();
+    let key = key.to_lowercase();
+    names.sort_by_key(|name| {
+        (
+            similar
+                .iter()
+                .position(|similar| similar == name)
+                .unwrap_or(similar.len()),
+            edit_distance(&key, &name.to_lowercase()),
+        )
+    });
+    names.into_iter().cloned().collect()
+}
+
+/// A value the schema accepts, for "send …" in a type error: its default, an example from its
+/// enum, else one per type.
+fn example_value(schema: &serde_json::Map<String, Value>) -> Value {
+    if let Some(default) = schema.get("default") {
+        return default.clone();
+    }
+    if let Some(first) = schema
+        .get("enum")
+        .and_then(Value::as_array)
+        .and_then(|e| e.first())
+    {
+        return first.clone();
+    }
+    let name = match schema.get("type") {
+        Some(Value::String(name)) => name.as_str(),
+        Some(Value::Array(names)) => names
+            .iter()
+            .filter_map(Value::as_str)
+            .find(|name| *name != "null")
+            .unwrap_or("null"),
+        _ => "null",
+    };
+    let minimum = schema.get("minimum").cloned();
+    match name {
+        "boolean" => Value::Bool(true),
+        "integer" => minimum.filter(Value::is_i64).unwrap_or(Value::from(1)),
+        "number" => minimum.unwrap_or(Value::from(1.0)),
+        "string" => Value::from("text"),
+        "array" => {
+            let item = schema
+                .get("items")
+                .and_then(Value::as_object)
+                .map(example_value)
+                .unwrap_or(Value::Null);
+            Value::Array(vec![item])
+        }
+        "object" => Value::Object(Default::default()),
+        _ => Value::Null,
+    }
+}
+
 /// The sibling object property whose own properties declare `key`, if any.
 fn nested_owner<'a>(
     properties: Option<&'a serde_json::Map<String, Value>>,
@@ -90,9 +319,10 @@ fn validate_value(value: &Value, schema: &Value, path: &str, errs: &mut Vec<Stri
         && !matches_type(value, expected)
     {
         errs.push(format!(
-            "{path}: expected type {}, got {}",
+            "{path}: expected type {}, got {}: send {}",
             describe_expected_type(expected),
-            value_type_name(value)
+            value_type_name(value),
+            compact(&example_value(schema_obj))
         ));
         return;
     }

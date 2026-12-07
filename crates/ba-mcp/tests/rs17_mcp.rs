@@ -662,7 +662,7 @@ fn every_input_schema_is_plain_json_schema_2020_12() {
 fn ba_describe_serves_the_full_spec_without_the_daemon() {
     let fake = FakeClient::ok(json!({}));
     let mut mcp = McpServer::try_new(Box::new(fake.clone()), SpecRegistry::load_all()).unwrap();
-    let describe = |id: i64, command: &str| json!({"jsonrpc": "2.0", "id": id, "method": "tools/call", "params": {"name": DESCRIBE_TOOL, "arguments": {"command": command}}});
+    let describe = |id: i64, command: &str| json!({"jsonrpc": "2.0", "id": id, "method": "tools/call", "params": {"name": DESCRIBE_TOOL, "arguments": {"command": command, "full": true}}});
     let responses = roundtrip(
         &mut mcp,
         &[
@@ -693,6 +693,26 @@ fn ba_describe_serves_the_full_spec_without_the_daemon() {
         fake.calls().is_empty(),
         "ba_describe never reaches the daemon"
     );
+}
+
+/// Without full, ba_describe answers the short form: signature, summary, one example and how
+/// to get the full form, as `ba describe X --json` prints it.
+#[test]
+fn ba_describe_answers_the_short_form_by_default() {
+    let fake = FakeClient::ok(json!({}));
+    let mut mcp = McpServer::try_new(Box::new(fake.clone()), SpecRegistry::load_all()).unwrap();
+    let responses = roundtrip(
+        &mut mcp,
+        &[
+            json!({"jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": {"name": DESCRIBE_TOOL, "arguments": {"command": "camera.fit"}}}),
+        ],
+    );
+    assert_eq!(responses[0]["result"]["isError"], false);
+    let short = text_payload(&responses[0]);
+    assert_eq!(short["name"], "camera.fit");
+    assert!(short["signature"].is_string());
+    assert!(short.get("params_schema").is_none());
+    assert_eq!(responses[0]["result"]["structuredContent"], short);
 }
 
 /// ba_describe {"errors": true} lists the error codes, typed by the tool's outputSchema.
@@ -1043,7 +1063,7 @@ fn tool_errors_are_iserror_with_hint_and_server_survives() {
     ));
     assert_eq!(
         payload["describe"],
-        "Call ba_describe {\"command\": \"session.reset\"} for the full parameter schema (code mode: await tools.ba.ba_describe({command: \"session.reset\"}))."
+        "Call ba_describe {\"command\": \"session.reset\"} for every parameter with its type and default (code mode: await tools.ba.ba_describe({command: \"session.reset\"}))."
     );
 
     fake.set_result(json!({"pong": true}));

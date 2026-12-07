@@ -1,12 +1,17 @@
 //! Single source of truth for all blender-agent commands, schemas, docs, and validation.
 
 pub mod deprecated;
+pub mod describe;
 pub mod job_options;
 pub mod registry;
 pub mod schema;
+pub mod search;
 pub mod specs;
 pub mod validator;
 
 pub use registry::SpecRegistry;
 pub use schema::{CommandExample, CommandPlane, CommandSpec};
-pub use validator::{edit_distance, similar_params, validate_params};
+pub use validator::{
+    Invalid, accepted_params, check, coerce_params, edit_distance, fix_for, similar_params,
+    validate_params,
+};

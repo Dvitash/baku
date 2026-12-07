@@ -275,6 +275,11 @@ fn reply(stream: &mut std::os::unix::net::UnixStream, request: &Request) -> bool
             0.01,
         ),
         "session.shutdown" => Response::ok(request.id.clone(), json!({ "bye": true }), 0.01),
+        "scene.validate" => Response::ok(
+            request.id.clone(),
+            json!({"ok": false, "error_count": 1, "warning_count": 0, "info_count": 0, "issues": []}),
+            0.01,
+        ),
         _ => Response::ok(
             request.id.clone(),
             json!({
@@ -305,7 +310,27 @@ fn help_and_registry_commands() {
         stderr_text(&help)
     );
 
-    let commands = ba(runtime.path(), &["commands", "--json"]);
+    // By default an index: each category with its command names.
+    let index = stdout_json(&ba(runtime.path(), &["commands", "--json"]));
+    let registry = ba_spec::SpecRegistry::load_all();
+    assert_eq!(index["count"].as_u64(), Some(registry.all().len() as u64));
+    assert!(
+        index["categories"]["session"]
+            .as_array()
+            .unwrap()
+            .contains(&json!("session.ping"))
+    );
+    assert!(index.get("commands").is_none());
+    let index_text = stdout_text(&ba(runtime.path(), &["commands"]));
+    assert!(
+        index_text
+            .lines()
+            .any(|line| line.starts_with("session: ") && line.contains("session.ping")),
+        "{index_text}"
+    );
+
+    // --full: every spec.
+    let commands = ba(runtime.path(), &["commands", "--full", "--json"]);
     assert_eq!(
         commands.status.code(),
         Some(0),
@@ -334,7 +359,10 @@ fn help_and_registry_commands() {
     assert!(ping["result_schema"].is_object());
     assert!(!ping["examples"].as_array().unwrap().is_empty());
 
-    let tsv = ba(runtime.path(), &["commands", "--category", "session"]);
+    let tsv = ba(
+        runtime.path(),
+        &["commands", "--full", "--category", "session"],
+    );
     assert_eq!(tsv.status.code(), Some(0));
     let tsv_text = stdout_text(&tsv);
     assert!(!tsv_text.is_empty());
@@ -348,7 +376,7 @@ fn help_and_registry_commands() {
 
     let filtered = ba(
         runtime.path(),
-        &["commands", "--category", "session", "--json"],
+        &["commands", "--full", "--category", "session", "--json"],
     );
     let filtered_payload = stdout_json(&filtered);
     assert!(filtered_payload["count"].as_u64().unwrap() > 0);
@@ -361,7 +389,10 @@ fn help_and_registry_commands() {
 fn describe_search_and_unknown_command() {
     let runtime = TempDir::new("describe");
 
-    let described = ba(runtime.path(), &["describe", "session.ping", "--json"]);
+    let described = ba(
+        runtime.path(),
+        &["describe", "session.ping", "--full", "--json"],
+    );
     assert_eq!(
         described.status.code(),
         Some(0),
@@ -374,7 +405,15 @@ fn describe_search_and_unknown_command() {
     assert!(spec["params_schema"]["properties"]["init_gpu"].is_object());
     assert!(!spec["examples"].as_array().unwrap().is_empty());
 
-    let human = ba(runtime.path(), &["describe", "session.ping"]);
+    let short = ba(runtime.path(), &["describe", "session.ping", "--json"]);
+    assert_eq!(short.status.code(), Some(0));
+    let short = stdout_json(&short);
+    assert_eq!(short["name"], "session.ping");
+    assert_eq!(short["mcp_name"], "session_ping");
+    assert!(short["signature"].is_string());
+    assert!(short.get("params_schema").is_none());
+
+    let human = ba(runtime.path(), &["describe", "session.ping", "--full"]);
     assert_eq!(human.status.code(), Some(0));
     let text = stdout_text(&human);
     assert!(text.contains("session.ping"));
@@ -384,7 +423,10 @@ fn describe_search_and_unknown_command() {
 
     let help_cmd = ba(runtime.path(), &["help", "session.ping"]);
     assert_eq!(help_cmd.status.code(), Some(0));
-    assert!(stdout_text(&help_cmd).contains("Parameters:"));
+    assert_eq!(
+        help_cmd.stdout,
+        ba(runtime.path(), &["describe", "session.ping"]).stdout
+    );
 
     let missing = ba(runtime.path(), &["describe", "no.such.command"]);
     assert_eq!(missing.status.code(), Some(2));
@@ -405,6 +447,29 @@ fn describe_search_and_unknown_command() {
     let search_text = ba(runtime.path(), &["search", "session"]);
     assert_eq!(search_text.status.code(), Some(0));
     assert!(stdout_text(&search_text).contains("session.ping"));
+
+    // Nothing matches: the nearest names and exit 3 (not found).
+    let none = ba(runtime.path(), &["search", "zzqx", "--json"]);
+    assert_eq!(none.status.code(), Some(3));
+    let none = stdout_json(&none);
+    assert_eq!(none["count"], 0);
+    assert!(!none["nearest"].as_array().unwrap().is_empty());
+
+    // Exit codes are documented with the error codes.
+    let errors = stdout_json(&ba(runtime.path(), &["describe", "--errors", "--json"]));
+    let exit_of = |code: &str| {
+        errors["errors"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|entry| entry["code"] == code)
+            .unwrap()["exit"]
+            .clone()
+    };
+    assert_eq!(exit_of("VALIDATION_ERROR"), 2);
+    assert_eq!(exit_of("NOT_FOUND"), 3);
+    assert_eq!(exit_of("INVALID_STATE"), 5);
+    assert_eq!(exit_of("BLENDER_ERROR"), 1);
 }
 
 // ---------------------------------------------------------------------------
@@ -547,8 +612,13 @@ fn typed_flags_json_stdin_and_rpc_errors() {
             "/missing.blend",
         ],
     );
-    assert_eq!(rpc_error.status.code(), Some(1));
+    // Exit codes follow the error code: 3 = not found.
+    assert_eq!(rpc_error.status.code(), Some(3));
     assert_eq!(error_code(&rpc_error), "NOT_FOUND");
+    // A check that ran and failed prints its result and exits 6.
+    let failed_check = ba(runtime.path(), &["--socket", &socket, "scene.validate"]);
+    assert_eq!(failed_check.status.code(), Some(6));
+    assert_eq!(stdout_json(&failed_check)["error_count"], 1);
 
     let before = daemon.requests().len();
     let invalid = ba_with_stdin(

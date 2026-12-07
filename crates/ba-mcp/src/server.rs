@@ -33,8 +33,8 @@ daemon, one scene) through one tool per command (title = command name; dots beco
 camera.project is camera_project). In code mode call them inside execute as \
 await tools.ba.<tool>(args); the ba CLI over tools.shell is the same interface. Find tools with \
 the client's tool search; tool schemas are compact: call ba_describe {\"command\": \"<name>\"} \
-for a command's full parameter text, examples, result schema, side effects and cost before \
-guessing parameters, and ba_describe {\"errors\": true} for every error code. Every tool \
+for a command's signature (types, units, defaults, result keys) and an example (full: true \
+for its full text, result schema, side effects and cost) before guessing parameters, and ba_describe {\"errors\": true} for every error code. Every tool \
 returns structuredContent (typed by the tool's outputSchema unless the server runs with \
 --no-output-schema) and the same JSON as text; renders add an inline PNG. A failed call has \
 isError true, structuredContent {code, message, retryable, fix_hint, params, details}, and \
@@ -556,12 +556,24 @@ impl McpServer {
             .and_then(|arguments| arguments.get("command"))
             .and_then(Value::as_str)
             .unwrap_or_default();
+        let full =
+            arguments.and_then(|arguments| arguments.get("full")) == Some(&Value::Bool(true));
         // Command (x.y) or tool (x_y) names, the server's own tools, and names with a client's
         // "ba_" server prefix (ba_scene_inspect).
         let lookup = |name: &str| {
             self.tools
                 .resolve(name)
-                .map(|entry| describe_value(&entry.spec))
+                .map(|entry| {
+                    if full {
+                        describe_value(&entry.spec)
+                    } else {
+                        let more = format!(
+                            "More: {DESCRIBE_TOOL} {{\"command\": \"{}\", \"full\": true}}",
+                            entry.spec.name
+                        );
+                        ba_spec::describe::short_value(&entry.spec, &more)
+                    }
+                })
                 .or_else(|| server_tool_describe(&name.replace('.', "_")))
         };
         match lookup(command).or_else(|| command.strip_prefix("ba_").and_then(lookup)) {

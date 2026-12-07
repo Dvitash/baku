@@ -93,7 +93,7 @@ Ranked by how much time they saved or would have saved.
 
 ## blender-agent fast path
 
-On blender-agent main; `ba describe <cmd>` prints the contract, `ba search <words>` finds a command before you write Python (MCP: the `ba_describe` tool).
+On blender-agent main; `ba describe <cmd>` prints its signature and an example (`--full` the full contract), `ba search <words>` finds a command before you write Python (MCP: the `ba_describe` tool).
 
 - **Health after a build:** read the `health` block of `python.run_file` / `python.exec` (counts, invalid drivers, dependency cycles, missing images, no material, zero scale, a `diff` against the previous run) and `scene.validate`, whose `invalid_driver` issues name the unresolved target with a ready-to-send `fix` (`rna.set` params; `rna.set` on a driver path returns `driver.is_valid`). `scene.object_inspect --name X --frame F` lists each driver's variables and targets with `is_valid`. Keep `bkit.audit_drivers()` in the build for non-simple expressions.
 - **Markers and shots:** the build writes the cut list as camera-bound markers (`marker.add --name 01_wide --frame 1 --camera CAM_wide`; `marker.list`, `marker.move`, `marker.bind_camera`, `marker.remove`); `marker.shots` lists each shot's start, end and camera as Blender switches them. `render.contact_sheet --shots --path /abs/shots.png` renders one tile per shot (`--per_shot 3` for a row of three), cached per shot, so a re-run renders only the shots that changed; `render.sequence` with the shot's `frame_start`/`frame_end` re-renders one shot.

@@ -87,7 +87,7 @@ fn validator_types_required_and_bounds() {
     let errs = validate_params(&json!({"name": "ab", "count": 1.5}), &schema);
     assert_eq!(
         errs,
-        vec!["params.count: expected type integer, got number"]
+        vec!["params.count: expected type integer, got number: send 1"]
     );
     // JSON Schema treats an integral float as an integer.
     assert!(validate_params(&json!({"name": "ab", "count": 3.0}), &schema).is_empty());
@@ -110,7 +110,7 @@ fn validator_types_required_and_bounds() {
     );
     assert_eq!(
         errs,
-        vec!["params.tags[1]: expected type string, got integer"]
+        vec!["params.tags[1]: expected type string, got integer: send \"text\""]
     );
 
     let errs = validate_params(&json!({"name": "ab", "count": 1, "nested": {}}), &schema);
@@ -193,7 +193,7 @@ fn validator_variants_maps_and_tuples() {
     assert!(validate_params(&json!({"a": "ok"}), &map_schema).is_empty());
     assert_eq!(
         validate_params(&json!({"a": 1}), &map_schema),
-        vec!["params.a: expected type string, got integer"]
+        vec!["params.a: expected type string, got integer: send \"text\""]
     );
 
     let tuple_schema = json!({

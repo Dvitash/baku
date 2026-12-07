@@ -40,7 +40,7 @@ pub(crate) mod shim {
             format!("Missing required parameter '{param}'"),
         )
         .with_hint(format!(
-            "{description} Run `ba describe` on this command for the full schema."
+            "{description} Run `ba describe` on this command for every parameter with its type and default."
         ))
         .with_details(json!({"parameter": param}))
     }
