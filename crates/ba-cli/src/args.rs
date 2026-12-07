@@ -342,9 +342,9 @@ fn subcommand_help(command: &str, first: Option<&String>) -> Option<&'static str
             "Usage: ba mcp [--session NAME] [--no-output-schema]\n\n",
             "Serve the command registry as MCP tools over stdio (scene.inspect -> scene_inspect,\n",
             "plus ba_describe and ba_session_use, which switches the session this server drives).\n",
-            "The session's daemon starts on first use, with the GPU when BLENDER_AGENT_GPU=1 is\n",
-            "set. Keep the outputSchemas for code mode; --no-output-schema halves tools/list for\n",
-            "direct-MCP clients.\n"
+            "The session's daemon starts on first use, with the GPU when the machine has one\n",
+            "(BLENDER_AGENT_GPU=1/0 forces it). Keep the outputSchemas for code mode;\n",
+            "--no-output-schema halves tools/list for direct-MCP clients.\n"
         ),
         "daemon" => concat!(
             "Usage: ba daemon <start|stop|status|restart|list> [NAME] [--session NAME] [--all]\n\n",

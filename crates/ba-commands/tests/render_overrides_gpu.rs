@@ -57,7 +57,7 @@ fn preview_camera_override_is_per_call() {
     let specs = SpecRegistry::load_all();
     let mut state = SessionState::new("teartest-r2-preview-camera");
     let mut cfg = BaConfig {
-        gpu: true,
+        gpu: ba_protocol::GpuMode::On,
         ..BaConfig::default()
     };
     let out = std::env::temp_dir()

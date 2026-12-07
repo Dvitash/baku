@@ -16,7 +16,7 @@ use ba_mcp::client::{
 use ba_mcp::tools::{DESCRIBE_TOOL, input_schema, json_types, output_schema};
 use ba_mcp::{McpServer, SERVER_NAME, SERVER_VERSION, tool_count};
 use ba_protocol::error::{ErrorBody, ErrorCode};
-use ba_protocol::{Request, Response, read_frame, write_frame};
+use ba_protocol::{GpuMode, Request, Response, read_frame, write_frame};
 use ba_spec::job_options::{JOB_OPTION_KEYS, LONG_RUNNING_COMMANDS, accepts_job_options};
 use ba_spec::validate_params;
 use ba_spec::{CommandExample, CommandPlane, CommandSpec, SpecRegistry};
@@ -1407,22 +1407,30 @@ fn session_target_reads_supervisor_record() {
 fn autostarted_daemon_honours_blender_agent_gpu() {
     let env = |name: &str| (name == "BLENDER_AGENT_GPU").then(|| "1".to_string());
     let config = launch_config(true, env);
-    assert!(
+    assert_eq!(
         config.gpu,
+        GpuMode::On,
         "ba mcp must read BLENDER_AGENT_GPU like the ba CLI"
     );
     let root = temp_dir("gpu-env");
     let manager = ba_supervisor::SessionManager::new(Some(root.clone()), config);
+    let decision = manager.gpu_decision();
     assert!(
-        manager.init_gpu,
+        decision.enabled,
         "the supervisor spawns the daemon with --gpu"
     );
+    assert_eq!(decision.reason, "env BLENDER_AGENT_GPU=1");
     let _ = std::fs::remove_dir_all(root);
-    assert!(
-        !launch_config(false, env).gpu,
+    assert_eq!(
+        launch_config(false, env).gpu,
+        GpuMode::Auto,
         "respect_env false ignores the environment"
     );
-    assert!(!launch_config(true, |_: &str| None).gpu, "GPU stays opt-in");
+    assert_eq!(
+        launch_config(true, |_: &str| None).gpu,
+        GpuMode::Auto,
+        "without the environment the config default (auto) decides"
+    );
 }
 
 #[test]

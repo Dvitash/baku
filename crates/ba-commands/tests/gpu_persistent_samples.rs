@@ -29,7 +29,7 @@ fn gpu_warm_render_after_samples_change_equals_cold() {
     let specs = SpecRegistry::load_all();
     let mut state = SessionState::new("teartest-fix-cycles-persistent-samples-gpu");
     let mut cfg = BaConfig {
-        gpu: true,
+        gpu: ba_protocol::GpuMode::On,
         cycles_device: "CPU".into(),
         ..BaConfig::default()
     };

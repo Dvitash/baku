@@ -17,7 +17,7 @@ fn in_process_skeleton_smoke_gpu_free() {
     let handlers = HandlerRegistry::new();
     let mut state = SessionState::new("test-skeleton");
     let mut cfg = BaConfig::default();
-    assert!(!cfg.gpu);
+    assert_eq!(cfg.gpu, ba_protocol::GpuMode::Auto);
     assert_eq!(cfg.pool_size, 0);
 
     let ping = handlers

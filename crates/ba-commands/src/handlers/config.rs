@@ -190,6 +190,9 @@ pub fn apply_env_overrides(
             continue;
         };
         if apply_update(cfg, key, &value).is_ok() {
+            if *key == "gpu" {
+                cfg.gpu_env = Some(format!("{env_name}={}", raw.trim()));
+            }
             applied.insert((*env_name).to_string(), raw);
         }
     }
@@ -214,6 +217,7 @@ fn parse_env_value(key: &str, raw: &str) -> Option<Value> {
         | "gpu_min_free_mib"
         | "gpu_wait_timeout_ms"
         | "script_max_source_bytes" => raw.trim().parse::<u64>().ok().map(|n| json!(n)),
+        "gpu" => ba_protocol::GpuMode::parse(raw).map(ba_protocol::GpuMode::to_json),
         "prewarm_shaders" | "python_health" | "gpu_slots_for_cpu_renders" => {
             match raw.trim().to_ascii_lowercase().as_str() {
                 "1" | "true" | "yes" | "on" => Some(json!(true)),
@@ -280,6 +284,10 @@ fn as_choice(key: &str, value: &Value, choices: &[&str]) -> Result<String, Comma
 /// Validate and apply a single config key to `cfg` in memory.
 pub fn apply_update(cfg: &mut BaConfig, key: &str, value: &Value) -> Result<(), CommandError> {
     match key {
+        "gpu" => {
+            cfg.gpu = ba_protocol::GpuMode::from_json(value)
+                .ok_or_else(|| invalid(key, "expected \"auto\", true or false"))?
+        }
         "default_engine" => {
             cfg.default_engine = as_choice(
                 key,
@@ -963,6 +971,11 @@ mod tests {
         apply_update(&mut cfg, "cache_dir", &json!("/tmp/cache")).unwrap();
         assert_eq!(cfg.cache_dir.as_deref(), Some(Path::new("/tmp/cache")));
         assert!(apply_update(&mut cfg, "unknown", &json!(1)).is_err());
+        apply_update(&mut cfg, "gpu", &json!(false)).unwrap();
+        assert_eq!(cfg.gpu, ba_protocol::GpuMode::Off);
+        apply_update(&mut cfg, "gpu", &json!("auto")).unwrap();
+        assert_eq!(cfg.gpu, ba_protocol::GpuMode::Auto);
+        assert!(apply_update(&mut cfg, "gpu", &json!("sometimes")).is_err());
     }
 
     #[test]

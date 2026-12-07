@@ -46,8 +46,8 @@ is the string \"[\\\"lift\\\"]\"). Long work: any tool except job_* takes backgr
 it ends (never sleep or poll job_status). To compose many commands in one call (loops, dependent steps), prefer script_run: a JavaScript program that calls the commands as await ba.<category>.<command>(params) inside the daemon (no Python there; ba_describe script.run). Ask ba before Python: scene_object_inspect, \
 camera_project, marker_shots, scene_validate; place with object_drop and frame with \
 camera_fit (one framing for a frame range); python_exec results carry a health block. \
-Sessions are GPU-free by default (Cycles on the CPU; EEVEE and Workbench need a GPU \
-session, see session_ping gpu); render tools queue for a GPU slot themselves, so call them \
+Sessions use the GPU when the machine has one (config gpu auto; GPU-free sessions render \
+Cycles on the CPU and refuse EEVEE/Workbench, session_ping gpu.reason says why); render tools queue for a GPU slot themselves, so call them \
 directly, not through python_exec. snapshot_save before risky edits; snapshot_diff and \
 snapshot_restore after.";
 

@@ -79,7 +79,7 @@ fn scene_simplify_renders_like_stock_blender() {
     let specs = SpecRegistry::load_all();
     let mut state = SessionState::new("teartest-fix-scene-simplify");
     let mut cfg = BaConfig {
-        gpu: false,
+        gpu: ba_protocol::GpuMode::Off,
         cycles_device: "CPU".into(),
         ..BaConfig::default()
     };

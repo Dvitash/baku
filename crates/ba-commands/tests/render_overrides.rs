@@ -55,7 +55,7 @@ fn render_overrides_leave_the_scene_unchanged() {
     let specs = SpecRegistry::load_all();
     let mut state = SessionState::new("teartest-r2-render-overrides");
     let mut cfg = BaConfig {
-        gpu: false,
+        gpu: ba_protocol::GpuMode::Off,
         cycles_device: "CPU".into(),
         ..BaConfig::default()
     };

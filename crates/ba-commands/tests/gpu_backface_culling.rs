@@ -69,7 +69,7 @@ fn eevee_honours_backface_culling_on_inverted_hull() {
     let specs = SpecRegistry::load_all();
     let mut state = SessionState::new("gpu-backface-culling");
     let mut cfg = BaConfig {
-        gpu: true,
+        gpu: ba_protocol::GpuMode::On,
         ..BaConfig::default()
     };
     let dir = std::env::temp_dir().join(format!("ba_gpu_bfc_{}", std::process::id()));

@@ -29,9 +29,9 @@ const CONFIG_KEYS: [&str; 22] = [
 fn config_properties() -> Value {
     json!({
         "gpu": {
-            "type": "boolean",
-            "default": false,
-            "description": "Initialise Blender's GPU backend (Vulkan, Metal or OpenGL, whichever this Blender build uses on this platform; false = GPU-free mode)."
+            "enum": ["auto", true, false],
+            "default": "auto",
+            "description": "Whether new daemons use Blender's GPU backend (Vulkan, Metal or OpenGL, whichever this Blender build uses on this platform). auto: when this machine has a usable GPU device; false: GPU-free mode (Cycles on the CPU). The GPU module initialises lazily and renders still queue for GPU slots. Env BLENDER_AGENT_GPU (auto, 1 or 0) wins; session.info gpu.reason says which applied."
         },
         "default_engine": {
             "type": "string",

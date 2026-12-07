@@ -47,7 +47,7 @@ fn sheets_from_images_on_disk() {
     let specs = SpecRegistry::load_all();
     let mut state = SessionState::new("teartest-r2-sheet-images");
     let mut cfg = BaConfig {
-        gpu: false,
+        gpu: ba_protocol::GpuMode::Off,
         ..BaConfig::default()
     };
     let mut call = |cmd: &str, params: Value| -> Result<Value, CommandError> {

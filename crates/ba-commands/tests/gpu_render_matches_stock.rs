@@ -40,7 +40,7 @@ fn gpu_renders_match_stock_blender() {
     let specs = SpecRegistry::load_all();
     let mut state = SessionState::new("teartest-fix-render-stock-parity-gpu");
     let mut cfg = BaConfig {
-        gpu: true,
+        gpu: ba_protocol::GpuMode::On,
         ..BaConfig::default()
     };
     let mut ok = |cmd: &str, params: Value| -> Value {

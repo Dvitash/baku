@@ -5,8 +5,9 @@ const GPU_INFO: &str = r#"{
     "type": "object",
     "description": "Whether this session has the GPU, and the GPU module status.",
     "properties": {
-        "enabled": {"type": "boolean", "description": "The daemon initialised the GPU (--gpu / config.gpu). false: GPU-free, so EEVEE/Workbench renders and GPU Cycles are refused."},
-        "backend": {"type": "string", "description": "NONE when GPU-free, 'lazy' until init_gpu initialises the GPU module, then VULKAN, OPENGL or METAL."},
+        "enabled": {"type": "boolean", "description": "The daemon uses the GPU (--gpu, BLENDER_AGENT_GPU or config.gpu, auto by default). false: GPU-free, so EEVEE/Workbench renders and GPU Cycles are refused."},
+        "backend": {"type": "string", "description": "NONE when GPU-free, 'lazy' until the GPU module initialises (init_gpu or the first GPU render), 'failed' when init_gpu could not initialise it, then VULKAN, OPENGL or METAL."},
+        "reason": {"type": "string", "description": "Why the session has the GPU or not, e.g. 'config gpu=false', 'env BLENDER_AGENT_GPU=0', 'config gpu=auto: no usable GPU device' or 'init failed: ...'. Present whenever the daemon recorded it (always for ba-daemon)."},
         "vendor": {"type": "string"},
         "renderer": {"type": "string"}
     },
@@ -58,7 +59,7 @@ pub fn specs() -> Vec<CommandSpec> {
             name: "session.info".into(),
             category: "session".into(),
             summary: "Return this session's metadata: PID, uptime, open file, dirty flag, snapshot head and command list. Use session.ping for a minimal health check.".into(),
-            description: "Inspects the warm in-process session without modifying it. Reports process id, uptime, how many commands have been executed, the registered command names, whether the scene has unsaved edits, the .blend path last opened or saved (empty string for an unsaved scene), the current snapshot branch and snapshot, how many snapshots exist, build: which daemon commit and shim patch are running, and python: this session's python.exec/python.run_file calls and refused python attempts from script.run, with the most frequent code fingerprints (first code line that is not an import or comment, plus a hash) and the local JSONL log that records each one (the commands scripts still lack, ranked), and deprecated_commands: deprecated command names called and how often. digest=true adds the scene's content digest (the contact sheet's tile cache key): compare two digests to tell whether anything that reaches a render changed.".into(),
+            description: "Inspects the warm in-process session without modifying it. Reports process id, uptime, how many commands have been executed, the registered command names, whether the scene has unsaved edits, the .blend path last opened or saved (empty string for an unsaved scene), the current snapshot branch and snapshot, how many snapshots exist, build: which daemon commit and shim patch are running, the GPU state (gpu.enabled, and gpu.reason saying why, e.g. config gpu=false or no usable GPU device), and python: this session's python.exec/python.run_file calls and refused python attempts from script.run, with the most frequent code fingerprints (first code line that is not an import or comment, plus a hash) and the local JSONL log that records each one (the commands scripts still lack, ranked), and deprecated_commands: deprecated command names called and how often. digest=true adds the scene's content digest (the contact sheet's tile cache key): compare two digests to tell whether anything that reaches a render changed.".into(),
             when_to_use: "Use at workflow start, after crash recovery, or before saving/restoring to learn which file and snapshot branch are active. Use session.ping for a minimal health check; use snapshot.list to inspect the full undo history; use scene.inspect for scene contents.".into(),
             side_effects: "None.".into(),
             cost_hint: "Cheap.".into(),
@@ -76,6 +77,7 @@ pub fn specs() -> Vec<CommandSpec> {
                     "pid": {"type": "integer", "description": "OS process id of the daemon."},
                     "blender_version": {"type": "string"},
                     "uptime_s": {"type": "number", "description": "Seconds since daemon start."},
+                    "gpu": gpu_info.clone(),
                     "command_count": {"type": "integer", "description": "Commands successfully executed in this session; session.ping, job.*, config.* and pool.* are not counted."},
                     "registered_commands": {"type": "integer"},
                     "commands": {"type": "array", "items": {"type": "string"}, "description": "Registered command names."},
@@ -136,7 +138,7 @@ pub fn specs() -> Vec<CommandSpec> {
                 "required": [
                     "session_id", "pid", "blender_version", "uptime_s", "command_count",
                     "registered_commands", "commands", "dirty", "filepath",
-                    "current_branch", "current_snapshot", "snapshots_count", "build", "python",
+                    "current_branch", "current_snapshot", "snapshots_count", "build", "gpu", "python",
                     "deprecated_commands"
                 ]
             }),

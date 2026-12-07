@@ -225,7 +225,11 @@ fn every_safe_command_result_matches_its_result_schema() {
     let engine = BlenderEngine::init_default(false).expect("ba_init(gpu=false)");
     let mut state = SessionState::new("spec-results");
     let mut cfg = BaConfig::default();
-    assert!(!cfg.gpu, "results must be checked in a GPU-free session");
+    assert_ne!(
+        cfg.gpu,
+        ba_protocol::GpuMode::On,
+        "results must be checked in a GPU-free session"
+    );
 
     let mut checked = 0usize;
     let mut results = 0usize;

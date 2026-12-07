@@ -124,8 +124,8 @@ fn render_err(e: ShimError) -> CommandError {
 }
 
 /// How to opt in to the GPU, for errors raised by a GPU-free (`gpu = false`) daemon.
-pub(crate) const GPU_OPT_IN_HINT: &str = "This session runs GPU-free (gpu = false, the default) and never \
-     takes VRAM. Restart it with the GPU when the card is free: BLENDER_AGENT_GPU=1 ba --session \
+pub(crate) const GPU_OPT_IN_HINT: &str = "This session runs GPU-free (session.info gpu.reason says why) and \
+     never takes VRAM. Restart it with the GPU when the card is free: BLENDER_AGENT_GPU=1 ba --session \
      <name> daemon restart (ba-daemon --gpu when launching the daemon directly). GPU-free \
      sessions can still render with Cycles on the CPU (engine CYCLES).";
 

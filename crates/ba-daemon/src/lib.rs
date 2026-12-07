@@ -28,12 +28,12 @@
 //!   read frames until one has `ok`.
 //! * **job.list / job.status / job.cancel** are answered from the thread-safe queue,
 //!   never through the actor, so they work while a render is in flight.
-//! * **GPU is opt-in**: `gpu = false` (the default, `--gpu` opts in) means Blender is
-//!   initialised with `init_gpu = 0`: no Vulkan device, no OptiX context, no VRAM
-//!   held while the daemon is idle. `pool.status.gpu` reports the choice and
-//!   `pool.prewarm` declines to warm shaders in a GPU-less daemon. Render/preview
-//!   workers (render.*, bake.*, contact sheets) must be spawned with `--gpu`;
-//!   data-only sessions should keep the default so the GPU stays free.
+//! * **GPU when available**: `--gpu` (ba-daemon decides from BLENDER_AGENT_GPU, else config
+//!   gpu, auto by default = when a usable GPU device exists). Without it Blender is
+//!   initialised with `init_gpu = 0`: no Vulkan device, no OptiX context. With it the GPU
+//!   module still initialises lazily, so an idle daemon holds no VRAM. `pool.status.gpu` and
+//!   session.info gpu (with its reason) report the choice, and `pool.prewarm` declines to warm
+//!   shaders in a GPU-less daemon.
 //!
 //! `daemon.selftest` is an internal, spec-less diagnostic job (submit with
 //! `"background": true`): it sleeps in steps, publishes progress and honours
@@ -192,6 +192,11 @@ pub fn serve_session_with(opts: ServerOptions) -> Result<(), String> {
     let socket_path = opts.socket_path.clone();
     prepare_socket_path(&socket_path)?;
 
+    ba_commands::handlers::gpu::set_reason(if opts.gpu {
+        "started with --gpu"
+    } else {
+        "started without --gpu"
+    });
     // MAIN THREAD: single-init rule. Every later Blender call happens on this thread.
     let engine =
         BlenderEngine::init_default(opts.gpu).map_err(|e| format!("ba_init failed: {}", e))?;

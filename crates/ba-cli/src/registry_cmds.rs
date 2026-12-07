@@ -23,7 +23,8 @@ Start here:
   Ask ba, not Python: scene.object_inspect, camera.project, marker.shots, scene.validate;
   place with object.drop, frame with camera.fit (one framing for a frame range). python.*
   results carry a health block. Checkpoint with snapshot.save / snapshot.diff / snapshot.restore.
-  GPU-free by default: Cycles renders on the CPU; EEVEE and Workbench need BLENDER_AGENT_GPU=1.
+  Sessions use the GPU when the machine has one; GPU-free ones render Cycles on the CPU and
+  refuse EEVEE/Workbench (session.info gpu.reason says why; BLENDER_AGENT_GPU=1/0 forces it).
   Render commands queue for a GPU slot themselves: call them directly, never inside lock
   scripts or python.exec. Stop what you start: ba daemon stop --session NAME.
   Code mode: run ba with tools.shell inside execute, or use ba mcp's tools as tools.ba.*.
@@ -96,7 +97,7 @@ pub fn help(globals: &Globals) -> i32 {
     text.push_str("  --no-start          never auto-start a daemon\n");
     text.push_str("  -h, --help          show this help; --version prints the version\n\n");
     text.push_str("Environment:\n");
-    text.push_str("  BLENDER_AGENT_GPU=1              spawn the daemon with a GPU backend, also from ba mcp (default: 0 / no GPU)\n");
+    text.push_str("  BLENDER_AGENT_GPU=auto|1|0       spawn the daemon with or without a GPU backend, also from ba mcp\n                                   (default: config gpu, auto = when a usable GPU device exists)\n");
     text.push_str(
         "  BLENDER_AGENT_DAEMON_BIN         daemon binary to spawn (default: sibling of ba)\n",
     );

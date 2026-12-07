@@ -23,7 +23,7 @@ fn gpu_prewarm_results_match_their_result_schema() {
     let specs = SpecRegistry::load_all();
     let mut state = SessionState::new("teartest-fix-result-schema-drift-gpu");
     let mut cfg = BaConfig {
-        gpu: true,
+        gpu: ba_protocol::GpuMode::On,
         ..BaConfig::default()
     };
     let mut checked = |cmd: &str, params: Value| -> Value {

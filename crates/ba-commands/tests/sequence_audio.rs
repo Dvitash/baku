@@ -80,7 +80,7 @@ fn audio_is_muxed_frame_exact_at_the_scene_frame_rate() {
         let specs = SpecRegistry::load_all();
         let mut state = SessionState::new("teartest-sequence-audio");
         let mut cfg = BaConfig {
-            gpu: false,
+            gpu: ba_protocol::GpuMode::Off,
             cycles_device: "CPU".into(),
             ..BaConfig::default()
         };

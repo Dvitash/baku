@@ -23,7 +23,7 @@
 //! never a cleanup. Drop only cleans (SIGKILL by exact, argv-verified PID; files removed).
 
 use super::client::Client;
-use ba_protocol::BaConfig;
+use ba_protocol::{BaConfig, GpuMode};
 use ba_supervisor::{
     DaemonLauncher, SessionManager, ShaderCache, pid_alive, process_is_our_daemon,
     resolve_runtime_root, socket_path_for, validate_session_id, wait_pid_exit,
@@ -294,7 +294,7 @@ impl Daemon {
             }
             Launch::Supervisor => {
                 let mut cfg = BaConfig {
-                    gpu: opts.gpu,
+                    gpu: if opts.gpu { GpuMode::On } else { GpuMode::Off },
                     idle_shutdown_secs: opts.idle_shutdown_secs.unwrap_or(0),
                     ..BaConfig::default()
                 };

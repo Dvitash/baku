@@ -123,7 +123,7 @@ fn light_accumulation_materials_lit_on_every_render() {
     let specs = SpecRegistry::load_all();
     let mut state = SessionState::new("gpu-light-accumulation");
     let mut cfg = BaConfig {
-        gpu: true,
+        gpu: ba_protocol::GpuMode::On,
         ..BaConfig::default()
     };
     let mut run = |cmd: &str, params: Value| -> Value {

@@ -24,7 +24,10 @@ use crate::process::{
 };
 use ba_protocol::shm::shm_base_dir;
 use ba_protocol::transport::{self, Stream};
-use ba_protocol::{BaConfig, CommandError, ErrorCode, Request, Response, read_frame, write_frame};
+use ba_protocol::{
+    BaConfig, CommandError, ErrorCode, GpuDecision, GpuMode, Request, Response, read_frame,
+    write_frame,
+};
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
 use std::collections::HashMap;
@@ -258,7 +261,9 @@ pub struct SessionManager {
     pub boot_timeout: Duration,
     pub call_timeout: Duration,
     pub daemon: DaemonLauncher,
-    pub init_gpu: bool,
+    /// Some: the caller chose GPU or GPU-free ([`Self::set_init_gpu`]); None: decided when a
+    /// daemon starts ([`Self::gpu_decision`]).
+    pub init_gpu: Option<bool>,
     pub init_error: Option<String>,
     /// Recorded as the owner of every session this manager starts (pool workers).
     pub owner: Option<String>,
@@ -292,7 +297,6 @@ impl SessionManager {
     fn assemble(runtime_dir: Option<PathBuf>, config: BaConfig) -> Self {
         let runtime_root = resolve_runtime_root(runtime_dir.as_deref());
         let shader_cache = ShaderCache::resolve(&config);
-        let init_gpu = config.gpu;
         let boot_timeout = env_boot_timeout().unwrap_or(DEFAULT_BOOT_TIMEOUT);
         Self {
             sessions_dir: runtime_root.join("sessions"),
@@ -304,7 +308,7 @@ impl SessionManager {
             boot_timeout,
             call_timeout: DEFAULT_CALL_TIMEOUT,
             daemon: DaemonLauncher::default(),
-            init_gpu,
+            init_gpu: None,
             init_error: None,
             owner: None,
             shader_cache,
@@ -346,7 +350,34 @@ impl SessionManager {
     }
 
     pub fn set_init_gpu(&mut self, init_gpu: bool) {
-        self.init_gpu = init_gpu;
+        self.init_gpu = Some(init_gpu);
+    }
+
+    /// Whether the daemons this manager starts get the GPU, and why: the caller's choice
+    /// ([`Self::set_init_gpu`]), else this manager's config (environment overrides included),
+    /// where gpu = auto defers to the user config file and then to a usable GPU device. Reads
+    /// the file and probes only when called (daemon start), never on the request path.
+    pub fn gpu_decision(&self) -> GpuDecision {
+        match self.init_gpu {
+            Some(true) => GpuDecision {
+                enabled: true,
+                reason: "requested by the caller (--gpu)".to_string(),
+            },
+            Some(false) => GpuDecision {
+                enabled: false,
+                reason: "requested GPU-free by the caller (--no-gpu)".to_string(),
+            },
+            None => {
+                let mut config = self.config.clone();
+                if config.gpu_env.is_none()
+                    && config.gpu == GpuMode::Auto
+                    && let Ok(file) = BaConfig::load_file(BaConfig::config_path())
+                {
+                    config.gpu = file.gpu;
+                }
+                config.gpu_decision(ba_protocol::platform::usable_gpu_device)
+            }
+        }
     }
 
     pub fn set_idle_shutdown_secs(&mut self, secs: u64) {
@@ -661,7 +692,8 @@ impl SessionManager {
     ///             [--idle-timeout SECS] [--prewarm] [--init-gpu]
     ///
     /// env: BLENDER_AGENT_TOKEN, XDG_CACHE_HOME (one shared shader cache),
-    /// BLENDER_AGENT_RUNTIME_DIR, BLENDER_AGENT_GPU, BLENDER_AGENT_IDLE_SHUTDOWN_SECS, BLENDER_AGENT_SESSION.
+    /// BLENDER_AGENT_RUNTIME_DIR, BLENDER_AGENT_GPU (+ BLENDER_AGENT_GPU_REASON), BLENDER_AGENT_IDLE_SHUTDOWN_SECS,
+    /// BLENDER_AGENT_SESSION.
     ///
     /// The daemon must bind PATH with mode 0600, answer session.ping with
     /// pong/session_id, implement session.info/session.shutdown, and use the
@@ -718,12 +750,14 @@ impl SessionManager {
         if prewarm {
             command.arg("--prewarm");
         }
-        if self.init_gpu {
+        let gpu = self.gpu_decision();
+        if gpu.enabled {
             command.arg("--gpu");
         }
         command
             .env("BLENDER_AGENT_TOKEN", token)
-            .env("BLENDER_AGENT_GPU", if self.init_gpu { "1" } else { "0" })
+            .env("BLENDER_AGENT_GPU", if gpu.enabled { "1" } else { "0" })
+            .env(ba_protocol::platform::ENV_GPU_REASON, &gpu.reason)
             .env("XDG_CACHE_HOME", &self.shader_cache.root)
             .env("BLENDER_AGENT_RUNTIME_DIR", &self.runtime_root)
             .env(

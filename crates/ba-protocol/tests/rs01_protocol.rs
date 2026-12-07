@@ -188,7 +188,8 @@ fn config_json_roundtrip_defaults_and_env_overrides() {
     let path = dir.join("nested").join("config.json");
 
     let custom = BaConfig {
-        gpu: false,
+        gpu: GpuMode::Off,
+        gpu_env: None,
         default_engine: "CYCLES".into(),
         cycles_device: "CUDA".into(),
         pool_size: 4,
@@ -276,7 +277,8 @@ fn config_json_roundtrip_defaults_and_env_overrides() {
     legacy_gpu_cfg
         .apply_env_overrides_with(|name| (name == "BA_INIT_GPU").then(|| "1".to_string()))
         .unwrap();
-    assert!(legacy_gpu_cfg.gpu);
+    assert_eq!(legacy_gpu_cfg.gpu, GpuMode::On);
+    assert_eq!(legacy_gpu_cfg.gpu_env.as_deref(), Some("BA_INIT_GPU=1"));
     // Canonical BLENDER_AGENT_GPU takes precedence over deprecated BA_INIT_GPU.
     let mut prec_cfg = BaConfig::default();
     prec_cfg
@@ -286,7 +288,7 @@ fn config_json_roundtrip_defaults_and_env_overrides() {
             _ => None,
         })
         .unwrap();
-    assert!(!prec_cfg.gpu);
+    assert_eq!(prec_cfg.gpu, GpuMode::Off);
     assert_eq!(config.cycles_device, "OPTIX");
     assert_eq!(config.pool_size, 8);
     assert!(config.prewarm_shaders);
@@ -709,4 +711,89 @@ fn gpu_admitted_is_optional_on_the_wire() {
     );
     let back: Request = serde_json::from_value(admitted).unwrap();
     assert!(back.gpu_admitted);
+}
+
+#[test]
+fn gpu_mode_defaults_to_auto_and_explains_its_decision() {
+    let device = || Some("GPU render node /dev/dri/renderD128".to_string());
+    let no_device = || None;
+
+    let auto = BaConfig::default();
+    assert_eq!(auto.gpu, GpuMode::Auto);
+    assert_eq!(
+        auto.gpu_decision(device),
+        GpuDecision {
+            enabled: true,
+            reason: "config gpu=auto: GPU render node /dev/dri/renderD128".into()
+        }
+    );
+    assert_eq!(
+        auto.gpu_decision(no_device),
+        GpuDecision {
+            enabled: false,
+            reason: "config gpu=auto: no usable GPU device".into()
+        }
+    );
+
+    // Explicit config never probes.
+    let off = BaConfig {
+        gpu: GpuMode::Off,
+        ..BaConfig::default()
+    };
+    let decision = off.gpu_decision(|| panic!("gpu=false must not probe"));
+    assert_eq!(decision.reason, "config gpu=false");
+    assert!(!decision.enabled);
+
+    // BLENDER_AGENT_GPU wins over the file, either way.
+    let mut env_off = BaConfig {
+        gpu: GpuMode::On,
+        ..BaConfig::default()
+    };
+    env_off
+        .apply_env_overrides_with(|name| (name == "BLENDER_AGENT_GPU").then(|| "0".to_string()))
+        .unwrap();
+    let decision = env_off.gpu_decision(device);
+    assert!(!decision.enabled);
+    assert_eq!(decision.reason, "env BLENDER_AGENT_GPU=0");
+    let mut env_on = BaConfig {
+        gpu: GpuMode::Off,
+        ..BaConfig::default()
+    };
+    env_on
+        .apply_env_overrides_with(|name| (name == "BLENDER_AGENT_GPU").then(|| "1".to_string()))
+        .unwrap();
+    assert!(env_on.gpu_decision(no_device).enabled);
+    let mut env_auto = BaConfig {
+        gpu: GpuMode::Off,
+        ..BaConfig::default()
+    };
+    env_auto
+        .apply_env_overrides_with(|name| (name == "BLENDER_AGENT_GPU").then(|| "auto".to_string()))
+        .unwrap();
+    assert_eq!(
+        env_auto.gpu_decision(no_device).reason,
+        "env BLENDER_AGENT_GPU=auto: no usable GPU device"
+    );
+
+    // JSON: "auto", true or false; older files with a boolean still load.
+    for (json, mode) in [
+        (r#"{"gpu": "auto"}"#, GpuMode::Auto),
+        (r#"{"gpu": true}"#, GpuMode::On),
+        (r#"{"gpu": false}"#, GpuMode::Off),
+        ("{}", GpuMode::Auto),
+    ] {
+        let cfg: BaConfig = serde_json::from_str(json).unwrap();
+        assert_eq!(cfg.gpu, mode, "{json}");
+    }
+    assert!(serde_json::from_str::<BaConfig>(r#"{"gpu": "sometimes"}"#).is_err());
+    assert_eq!(
+        serde_json::to_value(BaConfig::default()).unwrap()["gpu"],
+        serde_json::json!("auto")
+    );
+    assert!(
+        serde_json::to_value(BaConfig::default())
+            .unwrap()
+            .get("gpu_env")
+            .is_none()
+    );
 }

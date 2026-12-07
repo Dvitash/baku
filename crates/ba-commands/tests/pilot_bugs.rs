@@ -24,7 +24,7 @@ impl<'a> Session<'a> {
             specs: SpecRegistry::load_all(),
             state: SessionState::new("teartest-r2-pilot-bugs"),
             cfg: BaConfig {
-                gpu: false,
+                gpu: ba_protocol::GpuMode::Off,
                 cycles_device: "CPU".into(),
                 ..BaConfig::default()
             },

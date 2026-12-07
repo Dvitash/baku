@@ -15,14 +15,15 @@
 //! - Precedence is environment over file over default. Values are trimmed first. Booleans accept
 //!   1/true/yes/on and 0/false/no/off case-insensitively; integer fields parse as integers of
 //!   their field type (Rust's FromStr: decimal digits, optional '+'); text fields reject an
-//!   empty value; cache_dir and gpu_slot_prefix map empty to None.
+//!   empty value; cache_dir and gpu_slot_prefix map empty to None. gpu also accepts auto (its
+//!   default; JSON "auto", true or false).
 //! - An invalid value is ConfigError::InvalidEnv naming the variable. BA_INIT_GPU is a deprecated
 //!   alias for BLENDER_AGENT_GPU and loses when both are set.
 //!
 //! Overrides go through apply_env_overrides_with and a closure only; the process environment is
 //! never read or written.
 
-use ba_protocol::{BaConfig, ConfigError, ENV_OVERRIDES};
+use ba_protocol::{BaConfig, ConfigError, ENV_OVERRIDES, GpuMode};
 use serde_json::{Map, Value};
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -63,6 +64,8 @@ impl Drop for TempDir {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Kind {
     Bool,
+    /// gpu: auto or a boolean word.
+    Gpu,
     Usize,
     U64,
     U32,
@@ -85,7 +88,7 @@ const fn key(env: &'static str, json: &'static str, kind: Kind) -> KeySpec {
 }
 
 const KEYS: &[KeySpec] = &[
-    key("BLENDER_AGENT_GPU", "gpu", Kind::Bool),
+    key("BLENDER_AGENT_GPU", "gpu", Kind::Gpu),
     key("BLENDER_AGENT_DEFAULT_ENGINE", "default_engine", Kind::Text),
     key("BLENDER_AGENT_CYCLES_DEVICE", "cycles_device", Kind::Text),
     key("BLENDER_AGENT_POOL_SIZE", "pool_size", Kind::Usize),
@@ -160,6 +163,7 @@ const KEYS: &[KeySpec] = &[
 #[derive(Clone, Debug, PartialEq)]
 enum RefValue {
     Bool(bool),
+    Gpu(GpuMode),
     UInt(u64),
     Text(String),
     CacheDir(Option<PathBuf>),
@@ -170,6 +174,9 @@ impl RefValue {
     fn to_json(&self) -> Value {
         match self {
             RefValue::Bool(v) => Value::Bool(*v),
+            RefValue::Gpu(GpuMode::Auto) => Value::String("auto".to_string()),
+            RefValue::Gpu(GpuMode::On) => Value::Bool(true),
+            RefValue::Gpu(GpuMode::Off) => Value::Bool(false),
             RefValue::UInt(v) => Value::from(*v),
             RefValue::Text(v) => Value::String(v.clone()),
             RefValue::CacheDir(Some(path)) => Value::String(path.display().to_string()),
@@ -187,7 +194,8 @@ impl RefValue {
 /// The documented defaults, written out independently of BaConfig::default().
 fn reference_default(env: &str) -> RefValue {
     match env {
-        "BLENDER_AGENT_GPU" | "BLENDER_AGENT_PREWARM_SHADERS" => RefValue::Bool(false),
+        "BLENDER_AGENT_GPU" => RefValue::Gpu(GpuMode::Auto),
+        "BLENDER_AGENT_PREWARM_SHADERS" => RefValue::Bool(false),
         "BLENDER_AGENT_DEFAULT_ENGINE" => RefValue::Text("BLENDER_EEVEE".to_string()),
         "BLENDER_AGENT_CYCLES_DEVICE" => RefValue::Text("AUTO".to_string()),
         "BLENDER_AGENT_POOL_SIZE" => RefValue::UInt(0),
@@ -214,7 +222,7 @@ fn reference_default(env: &str) -> RefValue {
 
 fn field(config: &BaConfig, env: &str) -> RefValue {
     match env {
-        "BLENDER_AGENT_GPU" => RefValue::Bool(config.gpu),
+        "BLENDER_AGENT_GPU" => RefValue::Gpu(config.gpu),
         "BLENDER_AGENT_DEFAULT_ENGINE" => RefValue::Text(config.default_engine.clone()),
         "BLENDER_AGENT_CYCLES_DEVICE" => RefValue::Text(config.cycles_device.clone()),
         "BLENDER_AGENT_POOL_SIZE" => RefValue::UInt(config.pool_size as u64),
@@ -253,6 +261,13 @@ fn parse_ref(kind: Kind, raw: &str) -> Result<RefValue, ()> {
             "1" | "true" | "yes" | "on" => Ok(RefValue::Bool(true)),
             "0" | "false" | "no" | "off" => Ok(RefValue::Bool(false)),
             _ => Err(()),
+        },
+        Kind::Gpu => match trimmed.to_ascii_lowercase().as_str() {
+            "auto" => Ok(RefValue::Gpu(GpuMode::Auto)),
+            other => match parse_ref(Kind::Bool, other)? {
+                RefValue::Bool(true) => Ok(RefValue::Gpu(GpuMode::On)),
+                _ => Ok(RefValue::Gpu(GpuMode::Off)),
+            },
         },
         Kind::Usize => trimmed
             .parse::<usize>()
@@ -317,12 +332,21 @@ fn text() -> Gen<String> {
 fn file_value(kind: Kind) -> Gen<RefValue> {
     match kind {
         Kind::Bool => r#gen::bool().map(RefValue::Bool),
+        Kind::Gpu => gpu_mode().map(RefValue::Gpu),
         Kind::Usize | Kind::U64 => r#gen::u64_range(0..=u64::MAX).map(RefValue::UInt),
         Kind::U32 => r#gen::u32_range(0..=u32::MAX).map(|n| RefValue::UInt(u64::from(n))),
         Kind::Text => text().map(RefValue::Text),
         Kind::CacheDir => r#gen::option(text().map(PathBuf::from)).map(RefValue::CacheDir),
         Kind::PathList => path_list().map(RefValue::Paths),
     }
+}
+
+fn gpu_mode() -> Gen<GpuMode> {
+    r#gen::constant_from(vec![GpuMode::Auto, GpuMode::On, GpuMode::Off])
+}
+
+fn gpu_from(on: bool) -> GpuMode {
+    if on { GpuMode::On } else { GpuMode::Off }
 }
 
 /// Up to three paths, as a JSON file may list them.
@@ -344,6 +368,13 @@ fn padded(raw: String, pad: u8) -> String {
 fn env_raw(kind: Kind, valid_only: bool) -> Gen<String> {
     let valid = match kind {
         Kind::Bool => bool_case().map(|(raw, _)| raw.to_string()),
+        Kind::Gpu => r#gen::frequency([
+            (3, bool_case().map(|(raw, _)| raw.to_string())),
+            (
+                1,
+                r#gen::constant_from(vec!["auto", "AUTO", " Auto\t"]).map(str::to_string),
+            ),
+        ]),
         Kind::Usize | Kind::U64 => r#gen::u64_range(0..=u64::MAX).map(|n| n.to_string()),
         Kind::U32 => r#gen::u32_range(0..=u32::MAX).map(|n| n.to_string()),
         Kind::Text | Kind::CacheDir => text(),
@@ -417,7 +448,7 @@ fn layers_with(valid_only: bool) -> Gen<Layers> {
 fn config_gen() -> Gen<BaConfig> {
     r#gen::tuple((
         r#gen::tuple((
-            r#gen::bool(),
+            gpu_mode(),
             text(),
             text(),
             r#gen::u64_range(0..=u64::MAX).map(|n| n as usize),
@@ -465,6 +496,7 @@ fn config_gen() -> Gen<BaConfig> {
             ),
         )| BaConfig {
             gpu,
+            gpu_env: None,
             default_engine,
             cycles_device,
             pool_size,
@@ -665,6 +697,7 @@ fn p_cfg_2_env_beats_file_beats_default() {
 fn invalid_raw(kind: Kind) -> &'static [&'static str] {
     match kind {
         Kind::Bool => &["", "maybe", "2", "true false", "yesno"],
+        Kind::Gpu => &["", "maybe", "2", "true false", "automatic"],
         Kind::Usize | Kind::U64 | Kind::U32 => &[
             "",
             "   ",
@@ -737,7 +770,7 @@ fn p_cfg_2_deprecated_gpu_alias_loses() {
             });
             let alias_raw = if primary { "0" } else { "1" };
             let start = BaConfig {
-                gpu: file_gpu,
+                gpu: gpu_from(file_gpu),
                 ..BaConfig::default()
             };
 
@@ -750,7 +783,7 @@ fn p_cfg_2_deprecated_gpu_alias_loses() {
                     _ => None,
                 })
                 .expect("two valid booleans are accepted");
-            prop_assert_eq!(config.gpu, primary);
+            prop_assert_eq!(config.gpu, gpu_from(primary));
 
             // The deprecated alias still beats the file when the canonical variable is absent.
             let mut config = start.clone();
@@ -759,7 +792,7 @@ fn p_cfg_2_deprecated_gpu_alias_loses() {
                     (name == "BA_INIT_GPU").then(|| alias_raw.to_string())
                 })
                 .expect("the alias is accepted on its own");
-            prop_assert_eq!(config.gpu, !primary);
+            prop_assert_eq!(config.gpu, gpu_from(!primary));
 
             // A bad alias value names the alias.
             let mut config = start.clone();

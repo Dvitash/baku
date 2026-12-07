@@ -212,7 +212,7 @@ fn client_scenario(socket: &Path, config_path: &Path) {
     );
     assert_eq!(
         ping["gpu"],
-        json!({"enabled": false, "backend": "NONE"}),
+        json!({"enabled": false, "backend": "NONE", "reason": "started without --gpu"}),
         "a GPU-free session says so and stays uninitialised"
     );
 
@@ -220,7 +220,8 @@ fn client_scenario(socket: &Path, config_path: &Path) {
     let config = ok(keeper.call("config.get", json!({})), "config.get");
     assert_eq!(config["path"], config_path.to_string_lossy().as_ref());
     assert_eq!(config["config"]["pool_size"], 0);
-    assert_eq!(config["config"]["gpu"], false);
+    // The configured mode; whether this daemon has the GPU is session.ping gpu.enabled.
+    assert_eq!(config["config"]["gpu"], "auto");
     assert_eq!(config["config"]["idle_shutdown_secs"], 600);
     assert_eq!(config["exists"], false);
 

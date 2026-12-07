@@ -70,7 +70,11 @@ fn all_93_specs_match_handlers_and_dispatch_gpu_free() {
     engine.file_reset(160, 90, 2, 24).expect("file_reset");
     let mut state = SessionState::new("spec-contract");
     let mut cfg = BaConfig::default();
-    assert!(!cfg.gpu, "BaConfig::default().gpu must be false");
+    assert_eq!(
+        cfg.gpu,
+        ba_protocol::GpuMode::Auto,
+        "BaConfig::default().gpu must be auto"
+    );
     assert_eq!(cfg.pool_size, 0, "BaConfig::default().pool_size must be 0");
 
     let mut dispatch = |cmd: &str, params: Value| {

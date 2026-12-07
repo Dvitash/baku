@@ -1,8 +1,9 @@
 //! `ba-daemon` command line (RS-15).
 //!
 //! Spawned by `ba-supervisor` / `ba daemon start`. Prints `READY <socket>` once
-//! bound. GPU init is opt-in (`--gpu` or `BLENDER_AGENT_GPU=1`) so an idle daemon
-//! never holds VRAM needed by other workloads.
+//! bound. GPU: `--gpu` / `--no-gpu`, else BLENDER_AGENT_GPU, else config gpu (default
+//! auto: on when this machine has a usable GPU device). The GPU module itself initialises
+//! lazily, so an idle daemon holds no VRAM.
 
 use ba_daemon::ServerOptions;
 use std::path::PathBuf;
@@ -25,9 +26,10 @@ fn usage() {
            --socket PATH            Unix socket to listen on (default /tmp/ba-default.sock)\n\
            --session NAME           Session id reported by session.info (default 'default')\n\
            --token TOKEN            Required request token (or BLENDER_AGENT_TOKEN)\n\
-           --gpu | --init-gpu       Initialise Blender's GPU backend (Vulkan, Metal or OpenGL) and Cycles GPU devices.\n\
-                                    Default is OFF: no VRAM is held while idle.\n\
-           --no-gpu                 Force GPU init off\n\
+           --gpu | --init-gpu       Use Blender's GPU backend (Vulkan, Metal or OpenGL) and Cycles GPU devices.\n\
+                                    Default: BLENDER_AGENT_GPU, else config gpu (auto = when a usable GPU\n\
+                                    device exists). Initialised lazily: no VRAM is held while idle.\n\
+           --no-gpu                 Force GPU-free mode\n\
            --idle-shutdown SECS     Exit after SECS idle with no clients/jobs (0 disables)\n\
            --no-idle                Disable idle shutdown\n\
            --pool-index N           Warm worker slot in the session's pool\n\
@@ -49,11 +51,13 @@ fn main() {
             .filter(|token| !token.is_empty()),
         ..ServerOptions::default()
     };
-    if let Ok(raw) = std::env::var("BLENDER_AGENT_GPU") {
-        opts.gpu = parse_bool(&raw);
-    } else if let Ok(raw) = std::env::var("BA_INIT_GPU") {
+    // --gpu / --no-gpu, or the deprecated BA_INIT_GPU; otherwise the config decides below.
+    let mut gpu_flag: Option<(bool, String)> = None;
+    if std::env::var_os("BLENDER_AGENT_GPU").is_none()
+        && let Ok(raw) = std::env::var("BA_INIT_GPU")
+    {
         eprintln!("[ba-daemon] warning: BA_INIT_GPU is deprecated; use BLENDER_AGENT_GPU instead");
-        opts.gpu = parse_bool(&raw);
+        gpu_flag = Some((parse_bool(&raw), format!("env BA_INIT_GPU={}", raw.trim())));
     }
     if let Ok(raw) = std::env::var("BLENDER_AGENT_IDLE_SHUTDOWN_SECS")
         && let Ok(secs) = raw.trim().parse::<u64>()
@@ -82,11 +86,11 @@ fn main() {
                 index += 2;
             }
             "--gpu" | "--init-gpu" => {
-                opts.gpu = true;
+                gpu_flag = Some((true, "--gpu".to_string()));
                 index += 1;
             }
             "--no-gpu" => {
-                opts.gpu = false;
+                gpu_flag = Some((false, "--no-gpu".to_string()));
                 index += 1;
             }
             "--idle-shutdown" | "--idle-shutdown-secs" | "--idle-timeout"
@@ -171,6 +175,18 @@ fn main() {
         ba_commands::handlers::config::set_config_path_override(Some(path.clone()));
     }
     let (config, _) = ba_commands::handlers::config::load_config();
+    let mut gpu = match gpu_flag {
+        Some((enabled, reason)) => ba_protocol::GpuDecision { enabled, reason },
+        None => config.gpu_decision(ba_protocol::platform::usable_gpu_device),
+    };
+    // A supervisor already decided (and passed --gpu and BLENDER_AGENT_GPU to match): keep its why.
+    if let Ok(reason) = std::env::var(ba_protocol::platform::ENV_GPU_REASON)
+        && !reason.trim().is_empty()
+    {
+        gpu.reason = reason;
+    }
+    opts.gpu = gpu.enabled;
+    ba_commands::handlers::gpu::set_reason(gpu.reason);
     let current = std::env::var_os(ba_daemon::GL_SHADER_CACHE_SIZE_ENV);
     if let Some(size) = ba_daemon::gl_shader_cache_size_default(
         current.as_deref(),

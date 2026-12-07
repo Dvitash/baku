@@ -148,6 +148,56 @@ pub fn nvidia_driver_present() -> bool {
     false
 }
 
+/// Why a supervisor started a daemon with or without the GPU (the daemon reports it as gpu.reason).
+pub const ENV_GPU_REASON: &str = "BLENDER_AGENT_GPU_REASON";
+
+/// Environment override for [`usable_gpu_device`]: `none` (no usable device) or `present`.
+pub const ENV_GPU_DEVICE_PROBE: &str = "BLENDER_AGENT_GPU_DEVICE_PROBE";
+
+/// A usable GPU device on this machine, described for gpu.reason, or None. Decides config
+/// `gpu = "auto"`. Cheap (a directory listing or a stat) and side-effect free: it never loads a
+/// GPU library, so it cannot take VRAM.
+///
+/// Linux: a DRM render node (`/dev/dri/renderD*`) or the NVIDIA driver. Windows: the Vulkan
+/// loader that GPU drivers install (`vulkan-1.dll` in System32) or the NVIDIA driver. macOS:
+/// always (Metal).
+pub fn usable_gpu_device() -> Option<String> {
+    match std::env::var(ENV_GPU_DEVICE_PROBE)
+        .ok()
+        .as_deref()
+        .map(str::trim)
+    {
+        Some("none") => return None,
+        Some("present") => return Some(format!("{ENV_GPU_DEVICE_PROBE}=present")),
+        _ => {}
+    }
+    if cfg!(target_os = "macos") {
+        return Some("Metal".to_string());
+    }
+    if cfg!(target_os = "linux")
+        && let Ok(entries) = std::fs::read_dir("/dev/dri")
+    {
+        let mut nodes: Vec<String> = entries
+            .filter_map(|entry| entry.ok())
+            .map(|entry| entry.file_name().to_string_lossy().into_owned())
+            .filter(|name| name.starts_with("renderD"))
+            .collect();
+        nodes.sort();
+        if let Some(node) = nodes.first() {
+            return Some(format!("GPU render node /dev/dri/{node}"));
+        }
+    }
+    if cfg!(windows) {
+        let root = non_empty(std::env::var_os("SystemRoot"))
+            .map(PathBuf::from)
+            .unwrap_or_else(|| PathBuf::from(r"C:\Windows"));
+        if root.join("System32").join("vulkan-1.dll").exists() {
+            return Some("Vulkan loader (vulkan-1.dll)".to_string());
+        }
+    }
+    nvidia_driver_present().then(|| "NVIDIA driver".to_string())
+}
+
 /// Whether driver tuning for `vendor` applies on this machine.
 pub fn gpu_vendor_present(vendor: GpuVendor) -> bool {
     match vendor {

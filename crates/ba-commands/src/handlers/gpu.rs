@@ -41,18 +41,48 @@ pub fn remember_info(info: &Value) {
     let _ = GPU_INFO.set(info.clone());
 }
 
+/// Why this daemon has the GPU or not (config, environment, device probe), set once at start.
+static REASON: OnceLock<String> = OnceLock::new();
+
+/// Why GPU initialisation failed, once it did.
+static INIT_ERROR: OnceLock<String> = OnceLock::new();
+
+/// Record why this daemon has the GPU or not; the first call wins (ba-daemon's decision over
+/// an embedder's default).
+pub fn set_reason(reason: impl Into<String>) {
+    let _ = REASON.set(reason.into());
+}
+
+/// Record a failed GPU initialisation for later [`state`] reports.
+pub fn remember_init_error(message: impl Into<String>) {
+    let _ = INIT_ERROR.set(message.into());
+}
+
 /// The session's GPU state: enabled (the daemon initialised the GPU, --gpu / config.gpu) and
-/// backend: NONE when GPU-free, "lazy" until session.ping init_gpu, then as Blender reports
-/// it with vendor and renderer. `compact` keeps only enabled, backend and renderer.
+/// backend: NONE when GPU-free, "lazy" until session.ping init_gpu, "failed" when that failed,
+/// then as Blender reports it with vendor and renderer. reason says why (always when there is
+/// no usable GPU). `compact` keeps only enabled, backend, renderer and a GPU-free reason.
 pub fn state(enabled: bool, compact: bool) -> Value {
+    let reason = REASON.get().cloned();
     if !enabled {
-        return json!({"enabled": false, "backend": "NONE"});
+        let mut out = json!({"enabled": false, "backend": "NONE"});
+        if let Some(reason) = reason {
+            out["reason"] = json!(reason);
+        }
+        return out;
     }
-    let Some(Value::Object(info)) = GPU_INFO.get() else {
-        return json!({"enabled": true, "backend": "lazy"});
-    };
+    if let Some(error) = INIT_ERROR.get() {
+        return json!({"enabled": true, "backend": "failed", "reason": format!("init failed: {error}")});
+    }
     let mut out = Map::new();
     out.insert("enabled".into(), json!(true));
+    if !compact && let Some(reason) = reason {
+        out.insert("reason".into(), json!(reason));
+    }
+    let Some(Value::Object(info)) = GPU_INFO.get() else {
+        out.insert("backend".into(), json!("lazy"));
+        return Value::Object(out);
+    };
     for (key, value) in info {
         if !compact || key == "backend" || key == "renderer" {
             out.insert(key.clone(), value.clone());
@@ -366,6 +396,11 @@ mod tests {
         assert_eq!(
             state(true, false),
             json!({"enabled": true, "backend": "lazy"})
+        );
+        set_reason("config gpu=false");
+        assert_eq!(
+            state(false, true),
+            json!({"enabled": false, "backend": "NONE", "reason": "config gpu=false"})
         );
         remember_info(
             &json!({"backend": "VULKAN", "vendor": "V", "renderer": "R", "version": "1"}),

@@ -82,7 +82,7 @@ fn markers_define_shots_and_shot_sheets_reuse_only_unchanged_tiles() {
     let specs = SpecRegistry::load_all();
     let mut state = SessionState::new("teartest-r2-shots");
     let mut cfg = BaConfig {
-        gpu: false,
+        gpu: ba_protocol::GpuMode::Off,
         cycles_device: "CPU".into(),
         ..BaConfig::default()
     };

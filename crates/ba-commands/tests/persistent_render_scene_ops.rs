@@ -140,7 +140,7 @@ fn warm_render_picks_up_objects_from_every_create_path() {
     let _ = std::fs::remove_dir_all(&dir);
     std::fs::create_dir_all(&dir).expect("mkdir");
     let cfg = BaConfig {
-        gpu: false,
+        gpu: ba_protocol::GpuMode::Off,
         cycles_device: "CPU".into(),
         ..BaConfig::default()
     };

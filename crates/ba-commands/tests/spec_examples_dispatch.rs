@@ -79,7 +79,11 @@ fn documented_examples_are_not_rejected_as_invalid_params() {
     engine.file_reset(160, 90, 2, 24).expect("file_reset");
     let mut state = SessionState::new("spec-examples");
     let mut cfg = BaConfig::default();
-    assert!(!cfg.gpu, "examples must run in a GPU-free session");
+    assert_ne!(
+        cfg.gpu,
+        ba_protocol::GpuMode::On,
+        "examples must run in a GPU-free session"
+    );
 
     let mut checked = 0usize;
     let mut skipped = 0usize;

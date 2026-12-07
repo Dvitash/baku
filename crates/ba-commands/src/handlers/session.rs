@@ -28,7 +28,10 @@ fn handle_ping(ctx: &mut CommandContext<'_>, params: &Value) -> Result<Value, Co
             )
             .with_hint(crate::handlers::render::GPU_OPT_IN_HINT));
         }
-        let raw = ctx.engine.gpu_info_json().map_err(map_shim_err)?;
+        let raw = ctx.engine.gpu_info_json().map_err(|e| {
+            crate::handlers::gpu::remember_init_error(e.message.clone());
+            map_shim_err(e)
+        })?;
         crate::handlers::gpu::remember_info(&serde_json::from_str(&raw).unwrap_or(json!({})));
     }
     let gpu = crate::handlers::gpu::state(ctx.engine.gpu_enabled(), false);
@@ -47,6 +50,7 @@ fn handle_info(ctx: &mut CommandContext<'_>, params: &Value) -> Result<Value, Co
         "pid": std::process::id(),
         "blender_version": ctx.engine.version(),
         "uptime_s": (ctx.state.started_at.elapsed().as_secs_f64() * 1000.0).round() / 1000.0,
+        "gpu": crate::handlers::gpu::state(ctx.engine.gpu_enabled(), false),
         "command_count": ctx.state.command_count,
         "registered_commands": ctx.registered_commands.len(),
         "commands": ctx.registered_commands,

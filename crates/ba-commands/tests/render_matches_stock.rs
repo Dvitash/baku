@@ -34,7 +34,7 @@ fn render_frame_matches_stock_blender() {
     let specs = SpecRegistry::load_all();
     let mut state = SessionState::new("teartest-fix-render-stock-parity");
     let mut cfg = BaConfig {
-        gpu: false,
+        gpu: ba_protocol::GpuMode::Off,
         cycles_device: "CPU".into(),
         ..BaConfig::default()
     };

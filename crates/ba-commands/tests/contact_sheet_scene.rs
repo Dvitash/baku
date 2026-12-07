@@ -74,7 +74,7 @@ fn contact_sheet_renders_like_render_frame_and_results_carry_plain_stats() {
     let specs = SpecRegistry::load_all();
     let mut state = SessionState::new("teartest-fix-fable-gaps");
     let mut cfg = BaConfig {
-        gpu: false,
+        gpu: ba_protocol::GpuMode::Off,
         cycles_device: "CPU".into(),
         ..BaConfig::default()
     };

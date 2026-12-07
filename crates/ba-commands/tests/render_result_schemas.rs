@@ -27,7 +27,7 @@ fn render_frame_results_match_their_result_schema() {
     let specs = SpecRegistry::load_all();
     let mut state = SessionState::new("teartest-fix-render-result-schemas");
     let mut cfg = BaConfig {
-        gpu: false,
+        gpu: ba_protocol::GpuMode::Off,
         cycles_device: "CPU".into(),
         ..BaConfig::default()
     };

@@ -49,7 +49,7 @@ fn shot_sheet_defaults_to_eevee_fast_and_reuses_tiles_exactly() {
     let specs = SpecRegistry::load_all();
     let mut state = SessionState::new("contact-sheet-shots-gpu");
     let mut cfg = BaConfig {
-        gpu: true,
+        gpu: ba_protocol::GpuMode::On,
         ..BaConfig::default()
     };
     let mut ok = |cmd: &str, params: Value| -> Value {

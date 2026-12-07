@@ -56,6 +56,80 @@ pub const CYCLES_DEVICES: &[&str] = &["AUTO", "CPU", "CUDA", "OPTIX", "HIP", "ME
 /// The order AUTO tries Cycles backends in (GPU backends first, CPU last).
 pub const CYCLES_AUTO_ORDER: &[&str] = &["OPTIX", "CUDA", "HIP", "METAL", "ONEAPI", "CPU"];
 
+/// Whether daemons initialise Blender's GPU backend (config `gpu`). JSON: `"auto"`, `true` or
+/// `false`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum GpuMode {
+    /// Use the GPU when this machine has a usable GPU device ([`crate::platform::usable_gpu_device`]).
+    #[default]
+    Auto,
+    On,
+    Off,
+}
+
+impl GpuMode {
+    /// `auto` or a boolean word (true/false, 1/0, yes/no, on/off).
+    pub fn parse(raw: &str) -> Option<Self> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "auto" => Some(Self::Auto),
+            "1" | "true" | "yes" | "on" => Some(Self::On),
+            "0" | "false" | "no" | "off" => Some(Self::Off),
+            _ => None,
+        }
+    }
+
+    /// The JSON value: "auto", true or false.
+    pub fn to_json(self) -> serde_json::Value {
+        match self {
+            Self::Auto => serde_json::Value::from("auto"),
+            Self::On => serde_json::Value::Bool(true),
+            Self::Off => serde_json::Value::Bool(false),
+        }
+    }
+
+    /// Mode from a JSON value: "auto", a boolean, or a boolean word.
+    pub fn from_json(value: &serde_json::Value) -> Option<Self> {
+        match value {
+            serde_json::Value::Bool(true) => Some(Self::On),
+            serde_json::Value::Bool(false) => Some(Self::Off),
+            serde_json::Value::String(raw) => Self::parse(raw),
+            _ => None,
+        }
+    }
+}
+
+impl std::fmt::Display for GpuMode {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(match self {
+            Self::Auto => "auto",
+            Self::On => "true",
+            Self::Off => "false",
+        })
+    }
+}
+
+impl Serialize for GpuMode {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        self.to_json().serialize(serializer)
+    }
+}
+
+impl<'de> Deserialize<'de> for GpuMode {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        let value = serde_json::Value::deserialize(deserializer)?;
+        Self::from_json(&value).ok_or_else(|| {
+            serde::de::Error::custom(format!("gpu must be \"auto\", true or false (got {value})"))
+        })
+    }
+}
+
+/// Whether a daemon gets the GPU, and why (reported as gpu.reason by session.info).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct GpuDecision {
+    pub enabled: bool,
+    pub reason: String,
+}
+
 /// Default cap on a script.run program's source (config script_max_source_bytes).
 pub const DEFAULT_SCRIPT_MAX_SOURCE_BYTES: u64 = 64 << 20;
 /// Hard ceiling for config script_max_source_bytes.
@@ -67,8 +141,12 @@ pub const DEFAULT_GL_SHADER_CACHE_SIZE: u64 = 4 * 1024 * 1024 * 1024;
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct BaConfig {
-    /// Whether GPU rendering / the GPU backend (Vulkan, Metal or OpenGL) is initialised (false = GPU-free mode).
-    pub gpu: bool,
+    /// Whether GPU rendering / the GPU backend (Vulkan, Metal or OpenGL) is initialised: auto
+    /// (when a usable GPU device exists), true, or false (GPU-free mode).
+    pub gpu: GpuMode,
+    /// The environment override that set `gpu` (`NAME=value`), for [`BaConfig::gpu_decision`].
+    #[serde(skip)]
+    pub gpu_env: Option<String>,
     /// Default render engine name passed to Blender (BLENDER_EEVEE or CYCLES).
     pub default_engine: String,
     /// Cycles compute device preference: AUTO (first available GPU backend, else CPU), CPU, CUDA,
@@ -123,7 +201,8 @@ pub struct BaConfig {
 impl Default for BaConfig {
     fn default() -> Self {
         Self {
-            gpu: false,
+            gpu: GpuMode::Auto,
+            gpu_env: None,
             default_engine: "BLENDER_EEVEE".to_string(),
             cycles_device: "AUTO".to_string(),
             pool_size: 0,
@@ -286,6 +365,35 @@ impl BaConfig {
         Ok(())
     }
 
+    /// Whether a daemon started with this config gets the GPU, and why. `probe` names the usable
+    /// GPU device for `auto` (None = no usable device); it is only called for `auto`.
+    pub fn gpu_decision(&self, probe: impl FnOnce() -> Option<String>) -> GpuDecision {
+        let source = match &self.gpu_env {
+            Some(env) => format!("env {env}"),
+            None => format!("config gpu={}", self.gpu),
+        };
+        match self.gpu {
+            GpuMode::On => GpuDecision {
+                enabled: true,
+                reason: source,
+            },
+            GpuMode::Off => GpuDecision {
+                enabled: false,
+                reason: source,
+            },
+            GpuMode::Auto => match probe() {
+                Some(device) => GpuDecision {
+                    enabled: true,
+                    reason: format!("{source}: {device}"),
+                },
+                None => GpuDecision {
+                    enabled: false,
+                    reason: format!("{source}: no usable GPU device"),
+                },
+            },
+        }
+    }
+
     /// Apply all BLENDER_AGENT_* overrides to this config.
     pub fn apply_env_overrides(&mut self) -> Result<(), ConfigError> {
         self.apply_env_overrides_with(|name| std::env::var(name).ok())
@@ -298,12 +406,14 @@ impl BaConfig {
         F: FnMut(&str) -> Option<String>,
     {
         if let Some(value) = clean(&mut get, "BLENDER_AGENT_GPU") {
-            self.gpu = parse_bool("BLENDER_AGENT_GPU", &value)?;
+            self.gpu = parse_gpu("BLENDER_AGENT_GPU", &value)?;
+            self.gpu_env = Some(format!("BLENDER_AGENT_GPU={value}"));
         } else if let Some(value) = clean(&mut get, "BA_INIT_GPU") {
             eprintln!(
                 "[blender-agent] warning: BA_INIT_GPU is deprecated; use BLENDER_AGENT_GPU instead"
             );
-            self.gpu = parse_bool("BA_INIT_GPU", &value)?;
+            self.gpu = parse_gpu("BA_INIT_GPU", &value)?;
+            self.gpu_env = Some(format!("BA_INIT_GPU={value}"));
         }
         if let Some(value) = clean(&mut get, "BLENDER_AGENT_DEFAULT_ENGINE") {
             self.default_engine = require_non_empty("BLENDER_AGENT_DEFAULT_ENGINE", value)?;
@@ -419,6 +529,14 @@ where
         var,
         value: value.to_string(),
         reason: format!("expected a {}", std::any::type_name::<T>()),
+    })
+}
+
+fn parse_gpu(var: &'static str, value: &str) -> Result<GpuMode, ConfigError> {
+    GpuMode::parse(value).ok_or_else(|| ConfigError::InvalidEnv {
+        var,
+        value: value.to_string(),
+        reason: "expected auto or one of true/false, 1/0, yes/no, on/off".to_string(),
     })
 }
 

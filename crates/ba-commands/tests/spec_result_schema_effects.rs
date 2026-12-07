@@ -117,7 +117,11 @@ fn side_effecting_results_match_their_result_schema() {
         handlers: HandlerRegistry::new(),
         specs: SpecRegistry::load_all(),
     };
-    assert!(!h.cfg.gpu, "this test must stay GPU-free");
+    assert_ne!(
+        h.cfg.gpu,
+        ba_protocol::GpuMode::On,
+        "this test must stay GPU-free"
+    );
 
     // ------------------------------------------------------------ pool.scale
     // Size 0 without a pool starts nothing; real workers are covered by ba-daemon's

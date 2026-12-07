@@ -72,8 +72,9 @@ pub(crate) fn health_schema() -> Value {
                 "description": "Whether this session has the GPU, as session.ping reports it (enabled false: GPU-free, EEVEE/Workbench renders are refused).",
                 "properties": {
                     "enabled": {"type": "boolean"},
-                    "backend": {"type": "string", "description": "NONE, 'lazy' (not initialised yet), VULKAN, OPENGL or METAL."},
-                    "renderer": {"type": "string"}
+                    "backend": {"type": "string", "description": "NONE, 'lazy' (not initialised yet), 'failed', VULKAN, OPENGL or METAL."},
+                    "renderer": {"type": "string"},
+                    "reason": {"type": "string", "description": "Why the session has no usable GPU (as session.info gpu.reason)."}
                 },
                 "required": ["enabled", "backend"],
                 "additionalProperties": false

@@ -129,7 +129,7 @@ fn cold_renders_wait_for_eevee_shaders() {
     let specs = SpecRegistry::load_all();
     let mut state = SessionState::new("gpu-cold-shaders");
     let mut cfg = BaConfig {
-        gpu: true,
+        gpu: ba_protocol::GpuMode::On,
         ..BaConfig::default()
     };
     let (w, h, b) = (160u32, 90u32, 2u32);

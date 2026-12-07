@@ -129,7 +129,7 @@ impl Harness {
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).expect("mkdir test dir");
         let cfg = BaConfig {
-            gpu: true,
+            gpu: ba_protocol::GpuMode::On,
             ..BaConfig::default()
         };
         Self {

@@ -51,7 +51,7 @@ fn cycles_renders_apply_the_default_device_and_previews_override_simplify() {
     let specs = SpecRegistry::load_all();
     let mut state = SessionState::new("teartest-fix-cycles-default-device");
     let mut cfg = BaConfig {
-        gpu: true,
+        gpu: ba_protocol::GpuMode::On,
         cycles_device: "AUTO".into(),
         ..BaConfig::default()
     };

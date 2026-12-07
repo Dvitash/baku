@@ -57,6 +57,8 @@ fn manager(root: &Path, config: Value) -> SessionManager {
         ba_supervisor::DaemonLauncher::new(env!("CARGO_BIN_EXE_ba-daemon"))
             .env("BLENDER_AGENT_CONFIG", config_file.as_os_str()),
     );
+    // GPU-free unless a test asks for the GPU (the default would follow this machine's device).
+    manager.set_init_gpu(false);
     manager.set_boot_timeout(Duration::from_secs(60));
     manager.set_call_timeout(Duration::from_secs(300));
     manager
