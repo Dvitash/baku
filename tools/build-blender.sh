@@ -10,13 +10,18 @@
 # - USD, Alembic, OpenVDB, OpenSubdiv, OIDN, MaterialX, Fluid/Bullet/Jolt all ON.
 #
 # Measured clean build time on 32-core Linux (28 Ninja jobs + ld.lld): ~6m 27s.
+#
+# Overrides: BLENDER_DIR (source tree, e.g. a git worktree), BLENDER_BUILD_DIR, BLENDER_LIBDIR
+# (precompiled libs, to share one checkout between trees), CCACHE (compiler launcher),
+# BLENDER_CONFIGURE_ONLY=1 (stop after cmake).
 set -euo pipefail
 
 REPO_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 SRC_ROOT="${BLENDER_SRC_ROOT:-$HOME/src}"
-BLENDER_DIR="${SRC_ROOT}/blender"
+BLENDER_DIR="${BLENDER_DIR:-${SRC_ROOT}/blender}"
 OPTIX_DIR="${SRC_ROOT}/optix-dev"
-BUILD_DIR="${SRC_ROOT}/build-blender-agent"
+BUILD_DIR="${BLENDER_BUILD_DIR:-${SRC_ROOT}/build-blender-agent}"
+LIBDIR="${BLENDER_LIBDIR:-${BLENDER_DIR}/lib/linux_x64}"
 INSTALL_DIR="${BLENDER_AGENT_LIB_DIR:-$HOME/opt/blender-agent-lib}"
 PORTABLE_BLENDER="${PORTABLE_BLENDER_DIR:-$HOME/opt/blender}"
 JOBS="${JOBS:-28}"
@@ -27,7 +32,7 @@ OPTIX_TAG="v8.1.0"
 export PATH="$HOME/.local/bin:$PATH"
 mkdir -p "${SRC_ROOT}"
 
-if [ ! -d "${BLENDER_DIR}/.git" ]; then
+if [ ! -e "${BLENDER_DIR}/.git" ]; then
   git clone --depth 1 --branch "${BLENDER_TAG}" https://projects.blender.org/blender/blender.git "${BLENDER_DIR}"
 fi
 ACTUAL_COMMIT="$(git -C "${BLENDER_DIR}" rev-parse HEAD)"
@@ -35,8 +40,16 @@ if [ "${ACTUAL_COMMIT}" != "${BLENDER_COMMIT}" ]; then
   echo "WARNING: Blender HEAD is ${ACTUAL_COMMIT}, expected pinned ${BLENDER_COMMIT}" >&2
 fi
 
-if [ ! -d "${BLENDER_DIR}/lib/linux_x64/.git" ]; then
-  git clone --depth 1 --branch blender-v5.3-release https://projects.blender.org/blender/lib-linux_x64.git "${BLENDER_DIR}/lib/linux_x64"
+if [ ! -e "${LIBDIR}/.git" ]; then
+  git clone --depth 1 --branch blender-v5.3-release https://projects.blender.org/blender/lib-linux_x64.git "${LIBDIR}"
+fi
+
+EXTRA_ARGS=()
+if [ -n "${BLENDER_LIBDIR:-}" ]; then
+  EXTRA_ARGS+=("-DLIBDIR=${LIBDIR}")
+fi
+if [ -n "${CCACHE:-}" ]; then
+  EXTRA_ARGS+=("-DCMAKE_C_COMPILER_LAUNCHER=${CCACHE}" "-DCMAKE_CXX_COMPILER_LAUNCHER=${CCACHE}")
 fi
 
 if [ ! -d "${OPTIX_DIR}/.git" ]; then
@@ -75,7 +88,12 @@ cmake -S "${BLENDER_DIR}" -B "${BUILD_DIR}" -G Ninja \
   -DWITH_BLENDER_THUMBNAILER=OFF \
   -DWITH_DOC_MANPAGE=OFF \
   -DCMAKE_SHARED_LINKER_FLAGS="-fuse-ld=lld" \
-  -DCMAKE_EXE_LINKER_FLAGS="-fuse-ld=lld"
+  -DCMAKE_EXE_LINKER_FLAGS="-fuse-ld=lld" \
+  "${EXTRA_ARGS[@]}"
+
+if [ -n "${BLENDER_CONFIGURE_ONLY:-}" ]; then
+  exit 0
+fi
 
 ninja -C "${BUILD_DIR}" -j "${JOBS}" install
 
