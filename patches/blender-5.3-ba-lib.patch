@@ -754,10 +754,10 @@ index 75b66379..a1e98c36 100644
          TARGETS blender_cpu_check
 diff --git a/source/creator/ba_shim.cc b/source/creator/ba_shim.cc
 new file mode 100644
-index 00000000..f782aa7d
+index 00000000..107004bd
 --- /dev/null
 +++ b/source/creator/ba_shim.cc
-@@ -0,0 +1,2997 @@
+@@ -0,0 +1,3187 @@
 +/* SPDX-FileCopyrightText: 2026 blender-agent contributors
 + * SPDX-License-Identifier: GPL-3.0-or-later
 + */
@@ -1177,6 +1177,191 @@ index 00000000..f782aa7d
 +  }
 +  return h;
 +}
++
++static uint64_t fnv1a_u64(uint64_t h, uint64_t v)
++{
++  for (int i = 0; i < 8; ++i) {
++    h ^= (v >> (i * 8)) & 0xff;
++    h *= 1099511628211ULL;
++  }
++  return h;
++}
++
++/** Hashes the string and a terminator, so "ab" + "c" differs from "a" + "bc". */
++static uint64_t fnv1a_str(uint64_t h, const char *s)
++{
++  for (const char *c = s ? s : ""; *c; ++c) {
++    h ^= static_cast<unsigned char>(*c);
++    h *= 1099511628211ULL;
++  }
++  h ^= 0xffULL;
++  h *= 1099511628211ULL;
++  return h;
++}
++
++/** A socket's authored default_value, by socket type: what a render reads where nothing is
++ * linked (and, on an output, the value a Value or RGB node emits). */
++static uint64_t socket_value_hash(uint64_t h, const bNodeSocket &sock)
++{
++  h = fnv1a_u64(h, static_cast<uint64_t>(sock.type));
++  const void *dv = sock.default_value;
++  if (!dv) {
++    return h;
++  }
++  switch (sock.type) {
++    case SOCK_FLOAT:
++      return fnv1a_f32(h, static_cast<const bNodeSocketValueFloat *>(dv)->value);
++    case SOCK_INT:
++      return fnv1a_u64(
++          h, static_cast<uint32_t>(static_cast<const bNodeSocketValueInt *>(dv)->value));
++    case SOCK_BOOLEAN:
++      return fnv1a_u64(h, static_cast<const bNodeSocketValueBoolean *>(dv)->value ? 1 : 0);
++    case SOCK_MENU:
++      return fnv1a_u64(
++          h, static_cast<uint32_t>(static_cast<const bNodeSocketValueMenu *>(dv)->value));
++    case SOCK_VECTOR: {
++      const auto *v = static_cast<const bNodeSocketValueVector *>(dv);
++      h = fnv1a_u64(h, static_cast<uint64_t>(v->dimensions));
++      for (const float c : v->value) h = fnv1a_f32(h, c);
++      return h;
++    }
++    case SOCK_INT_VECTOR: {
++      const auto *v = static_cast<const bNodeSocketValueIntVector *>(dv);
++      h = fnv1a_u64(h, static_cast<uint64_t>(v->dimensions));
++      for (const int c : v->value) h = fnv1a_u64(h, static_cast<uint32_t>(c));
++      return h;
++    }
++    case SOCK_RGBA:
++      for (const float c : static_cast<const bNodeSocketValueRGBA *>(dv)->value)
++        h = fnv1a_f32(h, c);
++      return h;
++    case SOCK_ROTATION:
++      for (const float c : static_cast<const bNodeSocketValueRotation *>(dv)->value_euler)
++        h = fnv1a_f32(h, c);
++      return h;
++    case SOCK_STRING:
++      return fnv1a_str(h, static_cast<const bNodeSocketValueString *>(dv)->value);
++    /* Every ID-valued socket stores one ID pointer: hash what it points at by name. */
++    case SOCK_OBJECT:
++    case SOCK_IMAGE:
++    case SOCK_COLLECTION:
++    case SOCK_TEXTURE:
++    case SOCK_MATERIAL:
++    case SOCK_FONT:
++    case SOCK_SCENE:
++    case SOCK_TEXT_ID:
++    case SOCK_MASK:
++    case SOCK_SOUND: {
++      const ID *id = *static_cast<const ID *const *>(dv);
++      return fnv1a_str(h, id ? id->name : "");
++    }
++    default:
++      /* SHADER, GEOMETRY, MATRIX, BUNDLE, CLOSURE and custom sockets carry no authored value. */
++      return h;
++  }
++}
++
++/** The authored content of a node tree: each node's type, name, mute state, mode values and
++ * referenced datablock, every socket's default_value, every link's endpoints, and the trees
++ * of the node groups it uses (each tree once). Evaluation-only state (selection, the active
++ * node, runtime caches, socket link pointers) is left out, so an unchanged tree hashes the
++ * same on every call. The walk is the one the digest already does to count nodes and links. */
++static uint64_t nodetree_hash(uint64_t h,
++                              const bNodeTree *tree,
++                              std::set<const bNodeTree *> &seen)
++{
++  if (!tree || !seen.insert(tree).second) {
++    return h;
++  }
++  for (const bNode &nd : tree->nodes) {
++    h = fnv1a_str(h, nd.idname);
++    h = fnv1a_str(h, nd.name);
++    h = fnv1a_u64(h, (nd.flag & NODE_MUTED) ? 1 : 0);
++    h = fnv1a_u64(h, static_cast<uint64_t>(static_cast<uint16_t>(nd.custom1)));
++    h = fnv1a_u64(h, static_cast<uint64_t>(static_cast<uint16_t>(nd.custom2)));
++    h = fnv1a_f32(h, nd.custom3);
++    h = fnv1a_f32(h, nd.custom4);
++    h = fnv1a_str(h, nd.id ? nd.id->name : "");
++    for (const bNodeSocket &sk : nd.inputs) {
++      h = fnv1a_str(h, sk.identifier);
++      h = socket_value_hash(h, sk);
++    }
++    for (const bNodeSocket &sk : nd.outputs) {
++      h = fnv1a_str(h, sk.identifier);
++      h = socket_value_hash(h, sk);
++    }
++  }
++  for (const bNodeLink &lk : tree->links) {
++    h = fnv1a_str(h, lk.fromnode ? lk.fromnode->name : "");
++    h = fnv1a_str(h, lk.fromsock ? lk.fromsock->identifier : "");
++    h = fnv1a_str(h, lk.tonode ? lk.tonode->name : "");
++    h = fnv1a_str(h, lk.tosock ? lk.tosock->identifier : "");
++  }
++  for (const bNode &nd : tree->nodes) {
++    if (nd.id && GS(nd.id->name) == ID_NT) {
++      h = nodetree_hash(h, reinterpret_cast<const bNodeTree *>(nd.id), seen);
++    }
++  }
++  return h;
++}
++
++/** The material's own saved render settings; its node tree is hashed by nodetree_hash.
++ * Dope-sheet/preview/texture-paint UI state and runtime caches are left out. */
++static uint64_t material_settings_hash(uint64_t h, const Material &mat)
++{
++  for (const float v : {mat.r,
++                        mat.g,
++                        mat.b,
++                        mat.a,
++                        mat.specr,
++                        mat.specg,
++                        mat.specb,
++                        mat.spec,
++                        mat.roughness,
++                        mat.metallic,
++                        mat.alpha_threshold,
++                        mat.refract_depth,
++                        mat.inflate_bounds}) {
++    h = fnv1a_f32(h, v);
++  }
++  for (const float v : mat.line_col) h = fnv1a_f32(h, v);
++  for (const uint64_t v : {static_cast<uint64_t>(mat.surface_render_method),
++                           static_cast<uint64_t>(mat.displacement_method),
++                           static_cast<uint64_t>(mat.thickness_mode),
++                           static_cast<uint64_t>(mat.blend_method),
++                           static_cast<uint64_t>(mat.blend_shadow),
++                           static_cast<uint64_t>(mat.blend_flag),
++                           static_cast<uint64_t>(mat.volume_intersection_method),
++                           static_cast<uint64_t>(static_cast<uint16_t>(mat.index)),
++                           static_cast<uint64_t>(static_cast<uint16_t>(mat.line_priority)),
++                           static_cast<uint64_t>(static_cast<uint16_t>(mat.vcol_alpha))}) {
++    h = fnv1a_u64(h, v);
++  }
++  return h;
++}
++
++/** The Object.visibility_flag bits a render reads, named as the RNA property agents set.
++ * A set bit is always the non-default state, so the digest lists only the properties
++ * switched away from their default and an ordinary object costs two bytes. */
++struct ObVisibilityProp {
++  const char *name;
++  int bit;
++  /** True when a clear bit means the property is true (the visible_* properties). */
++  bool default_true;
++};
++static const ObVisibilityProp ob_visibility_props[] = {
++    {"visible_camera", OB_HIDE_CAMERA, true},
++    {"visible_diffuse", OB_HIDE_DIFFUSE, true},
++    {"visible_glossy", OB_HIDE_GLOSSY, true},
++    {"visible_transmission", OB_HIDE_TRANSMISSION, true},
++    {"visible_volume_scatter", OB_HIDE_VOLUME_SCATTER, true},
++    {"visible_shadow", OB_HIDE_SHADOW, true},
++    {"is_holdout", OB_HOLDOUT, false},
++    {"is_shadow_catcher", OB_SHADOW_CATCHER, false},
++    {"hide_probe_volume", OB_HIDE_PROBE_VOLUME, false},
++    {"hide_probe_sphere", OB_HIDE_PROBE_CUBEMAP, false},
++    {"hide_probe_plane", OB_HIDE_PROBE_PLANAR, false},
++};
 +
 +static double val_as_double(const Value &v, bool *ok)
 +{
@@ -3125,7 +3310,16 @@ index 00000000..f782aa7d
 +       << json_num(ob->scale[2]) << "],"
 +       << "\"parent\":" << (ob->parent ? json_escape(ob->parent->id.name + 2) : "null") << ","
 +       << "\"hide_viewport\":" << ((ob->visibility_flag & OB_HIDE_VIEWPORT) ? "true" : "false") << ","
-+       << "\"hide_render\":" << ((ob->visibility_flag & OB_HIDE_RENDER) ? "true" : "false") << ",";
++       << "\"hide_render\":" << ((ob->visibility_flag & OB_HIDE_RENDER) ? "true" : "false") << ","
++       << "\"visibility\":{";
++    bool fvis = true;
++    for (const ObVisibilityProp &vp : ob_visibility_props) {
++      if ((ob->visibility_flag & vp.bit) == 0) continue;
++      if (!fvis) ss << ",";
++      fvis = false;
++      ss << json_escape(vp.name) << ":" << (vp.default_true ? "false" : "true");
++    }
++    ss << "},";
 +    if (ob->type == OB_MESH && ob->data) {
 +      const Mesh *me = reinterpret_cast<const Mesh *>(ob->data);
 +      ss << "\"vertex_count\":" << me->verts_num << ","
@@ -3213,16 +3407,12 @@ index 00000000..f782aa7d
 +    fmat = false;
 +    int node_count = 0;
 +    int link_count = 0;
-+    uint64_t node_hash = 14695981039346656037ULL;
++    uint64_t node_hash = material_settings_hash(14695981039346656037ULL, *mat);
 +    if (mat->nodetree) {
 +      node_count = BLI_listbase_count(&mat->nodetree->nodes);
 +      link_count = BLI_listbase_count(&mat->nodetree->links);
-+      for (const bNode &nd : mat->nodetree->nodes) {
-+        for (const char *c = nd.name; *c; ++c) {
-+          node_hash ^= static_cast<unsigned char>(*c);
-+          node_hash *= 1099511628211ULL;
-+        }
-+      }
++      std::set<const bNodeTree *> seen;
++      node_hash = nodetree_hash(node_hash, mat->nodetree, seen);
 +    }
 +    ss << json_escape(mat->id.name + 2) << ":{"
 +       << "\"nodes\":" << node_count << ","

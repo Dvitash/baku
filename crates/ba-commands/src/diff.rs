@@ -16,7 +16,10 @@ use std::collections::{BTreeMap, BTreeSet};
 /// Object fields that are plain scalars or string arrays and are compared as a
 /// whole. `custom_props`, `drivers` and `fcurves` are diffed structurally.
 /// `vertex_count`/`polygon_count` are present for mesh objects only.
-const WHOLE_FIELDS: [&str; 12] = [
+/// `visibility` holds the render-visibility properties (`visible_shadow`,
+/// `is_holdout`, …) that are away from their default, so it is `{}` for an
+/// ordinary object and compares as a whole like the string-array fields.
+const WHOLE_FIELDS: [&str; 13] = [
     "type",
     "location",
     "rotation_euler",
@@ -24,6 +27,7 @@ const WHOLE_FIELDS: [&str; 12] = [
     "parent",
     "hide_viewport",
     "hide_render",
+    "visibility",
     "vertex_count",
     "polygon_count",
     "materials",
@@ -36,8 +40,10 @@ const WHOLE_FIELDS: [&str; 12] = [
 const DATA_FIELD: &str = "data";
 
 /// Material fields compared as a whole. `digest` is an FNV-1a hash over the
-/// material's node names: it changes when a node is renamed or swapped while
-/// `nodes`/`links` counts stay equal.
+/// material's own saved render settings and the authored content of its node tree
+/// (node types, names, mute, mode values, socket `default_value`s and links,
+/// node groups included): it changes when a node is renamed, swapped, muted,
+/// re-wired or given another socket value while `nodes`/`links` counts stay equal.
 const MATERIAL_WHOLE_FIELDS: [&str; 3] = ["nodes", "links", "digest"];
 
 /// Compute a rich diff between two scene-state digests.
