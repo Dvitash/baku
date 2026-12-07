@@ -5,6 +5,8 @@
 //!
 //! cargo test -p ba-commands --test render_overrides_gpu -- --ignored --test-threads=1
 
+#![cfg(feature = "script")]
+
 use ba_commands::{HandlerRegistry, SessionState};
 use ba_protocol::BaConfig;
 use ba_spec::SpecRegistry;
@@ -13,31 +15,30 @@ use serde_json::json;
 
 /// Three emissive planes far apart (red, green, blue), a camera above each, black world.
 const SCENE: &str = r#"
-import bpy
-sc = bpy.context.scene
-for o in list(bpy.data.objects):
-    bpy.data.objects.remove(o, do_unlink=True)
-sc.world = sc.world or bpy.data.worlds.new("World")
-sc.world.use_nodes = True
-sc.world.node_tree.nodes["Background"].inputs["Strength"].default_value = 0.0
-for name, x, color in [("R", 0, (1, 0, 0, 1)), ("G", 100, (0, 1, 0, 1)), ("B", 200, (0, 0, 1, 1))]:
-    me = bpy.data.meshes.new(name)
-    me.from_pydata([(-6, -6, 0), (6, -6, 0), (6, 6, 0), (-6, 6, 0)], [], [(0, 1, 2, 3)])
-    ob = bpy.data.objects.new(name, me)
-    sc.collection.objects.link(ob)
-    ob.location.x = x
-    mat = bpy.data.materials.new(name)
-    nt = mat.node_tree
-    nt.nodes.clear()
-    em = nt.nodes.new("ShaderNodeEmission")
-    em.inputs["Color"].default_value = color
-    out = nt.nodes.new("ShaderNodeOutputMaterial")
-    nt.links.new(em.outputs[0], out.inputs[0])
-    me.materials.append(mat)
-    cam = bpy.data.objects.new("Cam" + name, bpy.data.cameras.new("Cam" + name))
-    sc.collection.objects.link(cam)
-    cam.location = (x, 0, 10)
-sc.camera = bpy.data.objects["CamR"]
+const sc = C.scene;
+for (const o of [...D.objects]) D.objects.remove(o, {do_unlink: true});
+sc.world = sc.world || D.worlds.new("World");
+sc.world.use_nodes = true;
+sc.world.node_tree.nodes["Background"].inputs["Strength"].default_value = 0;
+for (const [name, x, color] of [["R", 0, [1, 0, 0, 1]], ["G", 100, [0, 1, 0, 1]], ["B", 200, [0, 0, 1, 1]]]) {
+  const me = D.meshes.new(name);
+  me.from_pydata([[-6, -6, 0], [6, -6, 0], [6, 6, 0], [-6, 6, 0]], [], [[0, 1, 2, 3]]);
+  const ob = D.objects.new(name, me);
+  sc.collection.objects.link(ob);
+  ob.location.x = x;
+  const mat = D.materials.new(name);
+  const nt = mat.node_tree;
+  nt.nodes.clear();
+  const em = nt.nodes.new("ShaderNodeEmission");
+  em.inputs["Color"].default_value = color;
+  const out = nt.nodes.new("ShaderNodeOutputMaterial");
+  nt.links.new(em.outputs[0], out.inputs[0]);
+  me.materials.append(mat);
+  const cam = D.objects.new("Cam" + name, D.cameras.new("Cam" + name));
+  sc.collection.objects.link(cam);
+  cam.location = [x, 0, 10];
+}
+sc.camera = D.objects.get("CamR");
 "#;
 
 /// Dominant channel (0 = red, 1 = green, 2 = blue) at the image centre.
@@ -77,8 +78,7 @@ fn preview_camera_override_is_per_call() {
     };
 
     ok("session.reset", json!({}));
-    let setup = eng.python_exec(SCENE).expect("scene setup");
-    assert!(!setup.contains("Traceback"), "scene setup failed: {setup}");
+    ok("script.run", json!({"code": SCENE}));
     let preview = ok(
         "render.frame",
         json!({"preset": "eevee_fast", "path": out, "camera": "CamB", "width": 32, "height": 18}),
@@ -89,7 +89,10 @@ fn preview_camera_override_is_per_call() {
     );
     assert_eq!(centre_colour(&out), 2, "rendered through CamB");
     assert_eq!(
-        ok("rna.get", json!({"path": "scene.camera"}))["value"],
+        ok(
+            "script.run",
+            json!({"code": "return C.scene.camera ? C.scene.camera.name : null"})
+        )["result"],
         "CamR"
     );
     let preview = ok(

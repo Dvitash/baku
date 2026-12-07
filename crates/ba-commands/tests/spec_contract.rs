@@ -1,5 +1,5 @@
 //! Contract test: verifies 100% 1:1 parity between ba-spec and ba-commands
-//! HandlerRegistry (every command), spec metadata hygiene, and GPU-free
+//! HandlerRegistry (every one of the 34 commands), spec metadata hygiene, and GPU-free
 //! in-process dispatch across command families against the real Blender 5.3 engine.
 
 use ba_commands::handlers::config::set_config_path_override;
@@ -10,12 +10,59 @@ use blender_sys::BlenderEngine;
 use serde_json::{Value, json};
 use std::collections::BTreeSet;
 
+/// The whole command plane after the 34-command cut.
+const COMMANDS: &[&str] = &[
+    "session.open",
+    "session.save",
+    "session.reset",
+    "session.info",
+    "session.ping",
+    "session.shutdown",
+    "script.run",
+    "render.frame",
+    "render.contact_sheet",
+    "render.sequence",
+    "scene.inspect",
+    "scene.object_inspect",
+    "scene.validate",
+    "scene.overlaps",
+    "camera.project",
+    "camera.fit",
+    "asset.library",
+    "asset.load",
+    "asset.catalog",
+    "asset.export",
+    "bake.physics",
+    "bake.clear",
+    "snapshot.save",
+    "snapshot.restore",
+    "snapshot.diff",
+    "job.list",
+    "job.status",
+    "job.wait",
+    "job.cancel",
+    "schema.search",
+    "schema.describe",
+    "mesh.bmesh_ops",
+    "config.get",
+    "config.set",
+];
+
 #[test]
-fn all_93_specs_match_handlers_and_dispatch_gpu_free() {
+fn all_34_specs_match_handlers_and_dispatch_gpu_free() {
     let specs = SpecRegistry::load_all();
     let handlers = HandlerRegistry::new();
 
     let spec_names: BTreeSet<String> = specs.names().into_iter().collect();
+    assert_eq!(
+        spec_names.len(),
+        34,
+        "the command plane is exactly 34 commands"
+    );
+    for name in COMMANDS {
+        assert!(spec_names.contains(*name), "{name} is missing");
+    }
+
     let handler_names: BTreeSet<String> = handlers
         .names()
         .into_iter()
@@ -52,8 +99,7 @@ fn all_93_specs_match_handlers_and_dispatch_gpu_free() {
         );
     }
 
-    // The sweep runs config.set/config.reset: keep them off the user's real config even if one
-    // persisted.
+    // The sweep runs config.set: keep it off the user's real config even if one persisted.
     let dir = std::env::temp_dir().join(format!(
         "ba-spec-contract-{}-{}",
         std::process::id(),
@@ -65,7 +111,7 @@ fn all_93_specs_match_handlers_and_dispatch_gpu_free() {
     std::fs::create_dir_all(&dir).unwrap();
     set_config_path_override(Some(dir.join("config.json")));
 
-    // Initialize Blender once in strict GPU-free mode (gpu=false, pool_size=0).
+    // Initialize Blender once in strict GPU-free mode.
     let engine = BlenderEngine::init_default(false).expect("ba_init(gpu=false)");
     engine.file_reset(160, 90, 2, 24).expect("file_reset");
     let mut state = SessionState::new("spec-contract");
@@ -75,172 +121,85 @@ fn all_93_specs_match_handlers_and_dispatch_gpu_free() {
         ba_protocol::GpuMode::Auto,
         "BaConfig::default().gpu must be auto"
     );
-    assert_eq!(cfg.pool_size, 0, "BaConfig::default().pool_size must be 0");
+    assert_eq!(
+        cfg.gpu_slots,
+        ba_protocol::config::DEFAULT_GPU_SLOTS,
+        "BaConfig::default().gpu_slots must be the built-in default"
+    );
 
     let mut dispatch = |cmd: &str, params: Value| {
         handlers.dispatch(cmd, &params, &engine, &mut state, &mut cfg, &specs)
     };
 
-    // Representative GPU-free dispatch sweep across all non-render/non-pool/non-external-file families:
-    #[allow(unused_mut)] // script.run is pushed only with the "script" feature
+    // Representative GPU-free dispatch sweep across the commands that need no render, no
+    // external file and no session open/save.
+    #[allow(unused_mut)] // the script-driven calls are pushed only with the "script" feature
     let mut calls: Vec<(&str, Value)> = vec![
         ("session.ping", json!({})),
         ("session.info", json!({})),
         ("session.reset", json!({})),
         ("config.get", json!({})),
-        ("config.set", json!({"log_level": "debug"})),
-        ("config.reset", json!({})),
+        ("config.set", json!({"values": {"log_level": "debug"}})),
         ("schema.search", json!({"query": "Principled", "limit": 5})),
         (
             "schema.describe",
             json!({"kind": "shader_node", "id": "ShaderNodeBsdfPrincipled"}),
         ),
-        (
-            "object.create",
-            json!({"type": "cube", "name": "ContractCube"}),
-        ),
-        (
-            "object.transform",
-            json!({"name": "ContractCube", "location": [1.0, 0.0, 0.5]}),
-        ),
-        (
-            "object.set",
-            json!({"name": "ContractCube", "smooth": true}),
-        ),
-        (
-            "object.duplicate",
-            json!({"name": "ContractCube", "new_name": "ContractCube2"}),
-        ),
-        (
-            "mesh.from_data",
-            json!({"name": "ContractTri", "vertices": [[0,0,0],[1,0,0],[0,1,0]], "faces": [[0,1,2]]}),
-        ),
-        (
+        ("scene.inspect", json!({"detail": true})),
+        ("scene.validate", json!({})),
+        ("bake.clear", json!({})),
+        ("job.list", json!({})),
+        ("snapshot.save", json!({"name": "s1"})),
+        ("snapshot.diff", json!({"name": "s1"})),
+        ("snapshot.restore", json!({"name": "s1"})),
+    ];
+    // A build without the "script" feature has no VM; script.run and the bpy-built fixtures
+    // say so instead, so they are skipped there.
+    #[cfg(feature = "script")]
+    {
+        calls.push((
+            "script.run",
+            json!({"code": r#"
+const cube = D.objects.new("ContractCube", D.meshes.new("ContractCubeMe"));
+cube.data.from_pydata(
+  [[-1,-1,-1],[1,-1,-1],[1,1,-1],[-1,1,-1],[-1,-1,1],[1,-1,1],[1,1,1],[-1,1,1]], [],
+  [[0,1,2,3],[4,7,6,5],[0,4,5,1],[1,5,6,2],[2,6,7,3],[3,7,4,0]]);
+C.scene.collection.objects.link(cube);
+const tri = D.objects.new("ContractTri", D.meshes.new("ContractTriMe"));
+tri.data.from_pydata([[0,0,0],[1,0,0],[0,1,0]], [], [[0,1,2]]);
+C.scene.collection.objects.link(tri);
+const cam = D.cameras.new("ContractCam");
+const camOb = D.objects.new("ContractCam", cam);
+camOb.location = [0, -5, 2];
+C.scene.collection.objects.link(camOb);
+C.scene.camera = camOb;
+const light = D.lights.new("ContractKey", "AREA");
+light.energy = 250;
+C.scene.collection.objects.link(D.objects.new("ContractKey", light));
+return 40 + 2;
+"#}),
+        ));
+        calls.push((
             "mesh.bmesh_ops",
             json!({"object": "ContractTri", "ops": [{"op": "subdivide", "cuts": 1}]}),
-        ),
-        (
-            "object.join",
-            json!({"name": "ContractCube", "objects": ["ContractCube2"]}),
-        ),
-        (
-            "modifier.add",
-            json!({"object": "ContractCube", "type": "SUBSURF", "name": "Sub"}),
-        ),
-        (
-            "modifier.set",
-            json!({"object": "ContractCube", "name": "Sub", "props": {"levels": 1}}),
-        ),
-        (
-            "modifier.apply",
-            json!({"object": "ContractCube", "name": "Sub"}),
-        ),
-        (
-            "modifier.add",
-            json!({"object": "ContractCube", "type": "BEVEL", "name": "Bev"}),
-        ),
-        (
-            "modifier.remove",
-            json!({"object": "ContractCube", "name": "Bev"}),
-        ),
-        (
-            "camera.configure",
-            json!({"name": "ContractCam", "location": [0.0, -5.0, 2.0], "lens": 50.0}),
-        ),
-        (
-            "light.configure",
-            json!({"name": "ContractKey", "light_type": "AREA", "energy": 250.0}),
-        ),
-        (
-            "world.configure",
-            json!({"color": [0.1, 0.1, 0.12], "strength": 1.0}),
-        ),
-        (
-            "constraint.add",
-            json!({"object": "ContractCam", "type": "TRACK_TO", "target": "ContractCube"}),
-        ),
-        (
-            "constraint.set",
-            json!({"object": "ContractCam", "name": "Track To", "influence": 0.9}),
-        ),
-        (
-            "constraint.remove",
-            json!({"object": "ContractCam", "name": "Track To"}),
-        ),
-        (
-            "material.create",
-            json!({"name": "ContractMatte", "roughness": 0.65, "noise_scale": 9.0, "objects": ["ContractCube"]}),
-        ),
-        (
-            "material.assign",
-            json!({"material": "ContractMatte", "object": "ContractTri"}),
-        ),
-        ("material.list", json!({})),
-        (
-            "nodegraph.inspect",
-            json!({"target_type": "material", "target": "ContractMatte"}),
-        ),
-        (
-            "nodegraph.apply",
-            json!({"target_type": "material", "target": "ContractMat", "mode": "replace", "nodes": [{"name": "P", "type": "ShaderNodeBsdfPrincipled"}, {"name": "O", "type": "ShaderNodeOutputMaterial"}], "links": [{"from": "P.BSDF", "to": "O.Surface"}]}),
-        ),
-        (
-            "compositor.configure",
-            json!({"enabled": false, "device": "CPU"}),
-        ),
-        (
-            "compositor.apply",
-            json!({"target": "ContractComp", "nodes": [{"name": "RL", "type": "CompositorNodeRLayers"}, {"name": "V", "type": "CompositorNodeViewer"}], "links": [{"from": "RL.Image", "to": "V.Image"}]}),
-        ),
-        (
-            "geonodes.apply",
-            json!({"object": "ContractCube", "node_group": "ContractGN", "nodes": [{"name": "Smooth", "type": "GeometryNodeSetShadeSmooth"}]}),
-        ),
-        ("geonodes.inspect", json!({"object": "ContractCube"})),
-        (
-            "rig.define_controls",
-            json!({"object": "Controls_Contract", "create_empty_if_missing": true, "controls": [{"name": "lift", "default": 0.0, "min": -2.0, "max": 2.0}]}),
-        ),
-        (
-            "rig.drive",
-            json!({"object": "ContractCube", "data_path": "location", "index": 2, "expression": "v", "variables": [{"name": "v", "type": "SINGLE_PROP", "target": "Controls_Contract", "data_path": "[\"lift\"]"}]}),
-        ),
-        (
-            "rig.undrive",
-            json!({"object": "ContractCube", "all": true}),
-        ),
-        (
+        ));
+        calls.push((
+            "camera.project",
+            json!({"objects": ["ContractCube", "ContractTri"]}),
+        ));
+        calls.push((
+            "camera.fit",
+            json!({"objects": ["ContractCube"], "fill": 0.5}),
+        ));
+        calls.push((
+            "scene.overlaps",
+            json!({"objects": ["ContractCube", "ContractTri"]}),
+        ));
+        calls.push((
             "scene.object_inspect",
             json!({"frames": [5], "objects": ["ContractCube"]}),
-        ),
-        ("scene.inspect", json!({"compact": true})),
-        ("scene.object_inspect", json!({"name": "ContractCube"})),
-        ("scene.validate", json!({})),
-        ("snapshot.save", json!({"name": "s1"})),
-        ("snapshot.list", json!({})),
-        ("snapshot.diff", json!({})),
-        (
-            "snapshot.branch",
-            json!({"name": "alt", "action": "create"}),
-        ),
-        ("snapshot.restore", json!({"name": "s1"})),
-        (
-            "render.configure",
-            json!({"engine": "BLENDER_EEVEE", "width": 320, "height": 180, "samples": 2}),
-        ),
-        ("rna.get", json!({"path": "scene.render.resolution_x"})),
-        (
-            "rna.set",
-            json!({"path": "scene.render.resolution_x", "value": 320}),
-        ),
-        ("bake.clear", json!({})),
-        ("addon.list", json!({})),
-        ("job.list", json!({})),
-        ("object.delete", json!({"name": "ContractTri"})),
-    ];
-    // A build without the "script" feature has no VM, and script.run says so instead.
-    #[cfg(feature = "script")]
-    calls.push(("script.run", json!({"code": "return 40 + 2;"})));
+        ));
+    }
 
     let mut failures = Vec::new();
     for (cmd, params) in calls {
@@ -260,7 +219,7 @@ fn all_93_specs_match_handlers_and_dispatch_gpu_free() {
     );
     assert!(
         !dir.join("config.json").exists(),
-        "config.set/config.reset without persist: true must not write the config file"
+        "config.set without persist: true must not write the config file"
     );
     let _ = std::fs::remove_dir_all(&dir);
 }

@@ -6,6 +6,8 @@
 //!
 //! Run with: `cargo test -p ba-commands --test gpu_backface_culling -- --ignored`
 
+#![cfg(feature = "script")]
+
 use ba_commands::{HandlerRegistry, SessionState};
 use ba_protocol::BaConfig;
 use ba_spec::SpecRegistry;
@@ -13,36 +15,38 @@ use blender_sys::BlenderEngine;
 use serde_json::json;
 
 const SCENE: &str = r#"
-import bpy
-for o in list(bpy.data.objects):
-    bpy.data.objects.remove(o)
-bpy.ops.mesh.primitive_uv_sphere_add(radius=1, segments=48, ring_count=24)
-s = bpy.context.active_object
-def emission(name, color):
-    m = bpy.data.materials.new(name)
-    nt = m.node_tree
-    nt.nodes.clear()
-    e = nt.nodes.new("ShaderNodeEmission")
-    e.inputs["Color"].default_value = color
-    out = nt.nodes.new("ShaderNodeOutputMaterial")
-    nt.links.new(e.outputs[0], out.inputs[0])
-    return m
-s.data.materials.append(emission("body", (0.9, 0.2, 0.1, 1)))
-ink = emission("ink", (0, 0, 0, 1))
-ink.use_backface_culling = True
-s.data.materials.append(ink)
-mod = s.modifiers.new("ink", "SOLIDIFY")
-mod.thickness = 0.06
-mod.offset = 1.0
-mod.use_flip_normals = True
-mod.use_rim = False
-mod.material_offset = 1
-bpy.ops.object.camera_add(location=(0, -6, 0), rotation=(1.5708, 0, 0))
-bpy.context.scene.camera = bpy.context.active_object
-w = bpy.context.scene.world or bpy.data.worlds.new("W")
-bpy.context.scene.world = w
-w.node_tree.nodes["Background"].inputs[1].default_value = 0.3
-bpy.context.scene.render.engine = "BLENDER_EEVEE"
+for (const o of [...D.objects]) D.objects.remove(o);
+await bpy.ops.mesh.primitive_uv_sphere_add({radius: 1, segments: 48, ring_count: 24});
+const s = C.active_object;
+const emission = (name, color) => {
+  const m = D.materials.new(name);
+  m.use_nodes = true;
+  const nt = m.node_tree;
+  nt.nodes.clear();
+  const e = nt.nodes.new('ShaderNodeEmission');
+  e.inputs.get('Color').default_value = color;
+  const out = nt.nodes.new('ShaderNodeOutputMaterial');
+  nt.links.new(e.outputs.get(0), out.inputs.get(0));
+  return m;
+};
+s.data.materials.append(emission('body', [0.9, 0.2, 0.1, 1]));
+const ink = emission('ink', [0, 0, 0, 1]);
+ink.use_backface_culling = true;
+s.data.materials.append(ink);
+const mod = s.modifiers.new('ink', 'SOLIDIFY');
+mod.thickness = 0.06;
+mod.offset = 1.0;
+mod.use_flip_normals = true;
+mod.use_rim = false;
+mod.material_offset = 1;
+await bpy.ops.object.camera_add({location: [0, -6, 0], rotation: [1.5708, 0, 0]});
+const sc = C.scene;
+sc.camera = C.active_object;
+if (!sc.world) sc.world = D.worlds.new('W');
+sc.world.use_nodes = true;
+sc.world.node_tree.nodes.get('Background').inputs.get(1).default_value = 0.3;
+sc.render.engine = 'BLENDER_EEVEE';
+return true;
 "#;
 
 /// (center RGB, darkest luma on the center row) of a rendered PNG.
@@ -64,7 +68,6 @@ fn probe(path: &str) -> ([u8; 3], u8) {
 #[ignore = "needs GPU; run after training"]
 fn eevee_honours_backface_culling_on_inverted_hull() {
     let eng = BlenderEngine::init_default(true).expect("ba_init(gpu=true)");
-    eng.python_exec(SCENE).expect("build scene");
     let handlers = HandlerRegistry::new();
     let specs = SpecRegistry::load_all();
     let mut state = SessionState::new("gpu-backface-culling");
@@ -72,6 +75,16 @@ fn eevee_honours_backface_culling_on_inverted_hull() {
         gpu: ba_protocol::GpuMode::On,
         ..BaConfig::default()
     };
+    handlers
+        .dispatch(
+            "script.run",
+            &json!({"code": SCENE}),
+            &eng,
+            &mut state,
+            &mut cfg,
+            &specs,
+        )
+        .unwrap_or_else(|e| panic!("build scene failed: {e:?}"));
     let dir = std::env::temp_dir().join(format!("ba_gpu_bfc_{}", std::process::id()));
     std::fs::create_dir_all(&dir).unwrap();
 

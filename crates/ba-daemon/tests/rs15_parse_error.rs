@@ -122,10 +122,7 @@ fn daemon_answers_parse_error_for_non_object_body() {
         token: None,
         gpu: false,
         idle_shutdown: Some(Duration::from_secs(1)),
-        pool_index: Some(1),
-        owner_pid: None,
         config_path: Some(config_path),
-        prewarm_on_start: false,
         max_jobs_retained: 8,
         log_level: Some("error".to_string()),
     });

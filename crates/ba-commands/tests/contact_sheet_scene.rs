@@ -4,6 +4,8 @@
 //! are darker than an earlier render or than their neighbours. Cycles CPU, so it runs
 //! without a GPU.
 
+#![cfg(feature = "script")]
+
 use ba_commands::{HandlerRegistry, SessionState};
 use ba_protocol::BaConfig;
 use ba_spec::SpecRegistry;
@@ -14,42 +16,42 @@ use std::path::Path;
 /// An emissive plane (strength 1.0 on frame 1, 0.3 from frame 2) in front of a black world,
 /// with a compositor that inverts the render.
 const SCENE: &str = r#"
-import bpy
-sc = bpy.context.scene
-for o in list(bpy.data.objects):
-    bpy.data.objects.remove(o, do_unlink=True)
-sc.world = sc.world or bpy.data.worlds.new("World")
-sc.world.use_nodes = True
-sc.world.node_tree.nodes["Background"].inputs["Strength"].default_value = 0.0
-me = bpy.data.meshes.new("Plane")
-me.from_pydata([(-1, -1, 0), (1, -1, 0), (1, 1, 0), (-1, 1, 0)], [], [(0, 1, 2, 3)])
-ob = bpy.data.objects.new("Plane", me)
-sc.collection.objects.link(ob)
-mat = bpy.data.materials.new("Glow")
-nt = mat.node_tree
-nt.nodes.clear()
-em = nt.nodes.new("ShaderNodeEmission")
-em.inputs["Color"].default_value = (0.6, 0.3, 0.1, 1)
-out = nt.nodes.new("ShaderNodeOutputMaterial")
-nt.links.new(em.outputs[0], out.inputs[0])
-me.materials.append(mat)
-cam = bpy.data.objects.new("Cam", bpy.data.cameras.new("Cam"))
-sc.collection.objects.link(cam)
-cam.location = (0.5, 0, 4)
-sc.camera = cam
-for frame, strength in [(1, 1.0), (2, 0.3)]:
-    em.inputs["Strength"].default_value = strength
-    em.inputs["Strength"].keyframe_insert("default_value", frame=frame)
-sc.frame_start, sc.frame_end = 1, 3
-ng = bpy.data.node_groups.new("Comp", "CompositorNodeTree")
-ng.interface.new_socket("Image", in_out="OUTPUT", socket_type="NodeSocketColor")
-rl = ng.nodes.new("CompositorNodeRLayers")
-inv = ng.nodes.new("CompositorNodeInvert")
-go = ng.nodes.new("NodeGroupOutput")
-ng.links.new(rl.outputs["Image"], inv.inputs["Color"])
-ng.links.new(inv.outputs[0], go.inputs[0])
-sc.compositing_node_group = ng
-sc.render.use_compositing = True
+const sc = C.scene;
+for (const o of [...D.objects]) D.objects.remove(o, {do_unlink: true});
+sc.world = sc.world || D.worlds.new("World");
+sc.world.use_nodes = true;
+sc.world.node_tree.nodes["Background"].inputs["Strength"].default_value = 0;
+const me = D.meshes.new("Plane");
+me.from_pydata([[-1, -1, 0], [1, -1, 0], [1, 1, 0], [-1, 1, 0]], [], [[0, 1, 2, 3]]);
+const ob = D.objects.new("Plane", me);
+sc.collection.objects.link(ob);
+const mat = D.materials.new("Glow");
+const nt = mat.node_tree;
+nt.nodes.clear();
+const em = nt.nodes.new("ShaderNodeEmission");
+em.inputs["Color"].default_value = [0.6, 0.3, 0.1, 1];
+const out = nt.nodes.new("ShaderNodeOutputMaterial");
+nt.links.new(em.outputs[0], out.inputs[0]);
+me.materials.append(mat);
+const cam = D.objects.new("Cam", D.cameras.new("Cam"));
+sc.collection.objects.link(cam);
+cam.location = [0.5, 0, 4];
+sc.camera = cam;
+for (const [frame, strength] of [[1, 1], [2, 0.3]]) {
+  em.inputs["Strength"].default_value = strength;
+  em.inputs["Strength"].keyframe_insert("default_value", {frame: frame});
+}
+sc.frame_start = 1;
+sc.frame_end = 3;
+const ng = D.node_groups.new("Comp", "CompositorNodeTree");
+ng.interface.new_socket({name: "Image", in_out: "OUTPUT", socket_type: "NodeSocketColor"});
+const rl = ng.nodes.new("CompositorNodeRLayers");
+const inv = ng.nodes.new("CompositorNodeInvert");
+const go = ng.nodes.new("NodeGroupOutput");
+ng.links.new(rl.outputs["Image"], inv.inputs["Color"]);
+ng.links.new(inv.outputs[0], go.inputs[0]);
+sc.compositing_node_group = ng;
+sc.render.use_compositing = true;
 "#;
 
 const W: u32 = 32;
@@ -92,11 +94,10 @@ fn contact_sheet_renders_like_render_frame_and_results_carry_plain_stats() {
     std::fs::create_dir_all(&dir).unwrap();
 
     ok("session.reset", json!({"width": W, "height": H}));
-    let setup = eng.python_exec(SCENE).expect("scene setup");
-    assert!(!setup.contains("Traceback"), "scene setup failed: {setup}");
+    ok("script.run", json!({"code": SCENE}));
     ok(
-        "render.configure",
-        json!({"engine": "CYCLES", "samples": 2, "view_transform": "Standard"}),
+        "script.run",
+        json!({"code": "const r = C.scene.render;\nr.engine = 'CYCLES';\nC.scene.cycles.samples = 2;\nC.scene.view_settings.view_transform = 'Standard'"}),
     );
 
     // The default contact sheet uses the scene's engine, samples and compositor.
@@ -143,8 +144,8 @@ fn contact_sheet_renders_like_render_frame_and_results_carry_plain_stats() {
     // The compositor really ran: without it frame 1 is different (and darker, which is
     // reported as plain stats, not as a warning).
     ok(
-        "rna.set",
-        json!({"path": "scene.render.use_compositing", "value": false}),
+        "script.run",
+        json!({"code": "C.scene.render.use_compositing = false"}),
     );
     let raw_path = dir.join("frame_1_raw.png");
     let raw = ok(
@@ -210,8 +211,8 @@ fn contact_sheet_renders_like_render_frame_and_results_carry_plain_stats() {
     // A final still is never resized: with no width, height or percentage it renders at the
     // scene's own size, however far past 1536x1300 that is, and fitted_from is not reported.
     ok(
-        "render.configure",
-        json!({"width": 1600, "height": 900, "samples": 1}),
+        "script.run",
+        json!({"code": "const r = C.scene.render;\nr.resolution_x = 1600;\nr.resolution_y = 900;\nr.resolution_percentage = 100;\nC.scene.cycles.samples = 1"}),
     );
     let full_path = dir.join("full.png");
     let full = ok("render.frame", json!({"path": full_path}));
@@ -231,7 +232,10 @@ fn contact_sheet_renders_like_render_frame_and_results_carry_plain_stats() {
     assert!(exact.get("fitted_from").is_none(), "{exact}");
     assert_eq!(exact["width"], 1920, "{exact}");
     assert_eq!(exact["height"], 1080, "{exact}");
-    ok("render.configure", json!({"width": W, "height": H}));
+    ok(
+        "script.run",
+        json!({"code": format!("const r = C.scene.render;\nr.resolution_x = {W};\nr.resolution_y = {H};\nr.resolution_percentage = 100")}),
+    );
     let small = ok("render.frame", json!({"path": dir.join("small.png")}));
     assert!(small.get("fitted_from").is_none(), "{small}");
     assert_eq!(small["width"], W, "{small}");

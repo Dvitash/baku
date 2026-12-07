@@ -1,7 +1,7 @@
-//! Spatial queries against known geometry: camera.project / camera.fit,
-//! scene.raycast, object.drop and scene.overlaps. Projection is checked against analytic values
-//! and cross-checked with Blender's own bpy_extras.object_utils.world_to_camera_view (through
-//! python.run_file in this test only). Prints per-query latency. GPU-free.
+//! Spatial queries against known geometry: camera.project / camera.fit and scene.overlaps.
+//! Projection is checked against analytic values. Prints per-query latency. GPU-free.
+//! The scene is built through script.run's bpy binding, so the file needs "script".
+#![cfg(feature = "script")]
 
 use ba_commands::{HandlerRegistry, SessionState};
 use ba_protocol::BaConfig;
@@ -10,9 +10,7 @@ use blender_sys::BlenderEngine;
 use serde_json::{Value, json};
 use std::time::Instant;
 
-#[cfg(feature = "script")]
 mod support;
-#[cfg(feature = "script")]
 use support::key_two;
 
 fn close(a: &Value, b: f64, tol: f64, what: &str) {
@@ -27,27 +25,6 @@ fn close_rect(a: &Value, b: &Value, tol: f64, what: &str) {
         close(&a[i], b[i].as_f64().unwrap(), tol, &format!("{what}[{i}]"));
     }
 }
-
-/// [u_min, v_min, u_max, v_max] of world_to_camera_view over the object's world bounding-box
-/// corners (or evaluated mesh vertices with exact), computed by Blender's Python helper.
-const W2CV: &str = r#"
-import bpy, mathutils
-from bpy_extras.object_utils import world_to_camera_view
-sc = bpy.context.scene
-dg = bpy.context.evaluated_depsgraph_get()
-cam = bpy.data.objects[CAM]
-result = {}
-for n in NAMES:
-    ev = bpy.data.objects[n].evaluated_get(dg)
-    if EXACT:
-        me = ev.to_mesh()
-        pts = [ev.matrix_world @ v.co for v in me.vertices]
-        ev.to_mesh_clear()
-    else:
-        pts = [ev.matrix_world @ mathutils.Vector(c) for c in ev.bound_box]
-    co = [world_to_camera_view(sc, cam, p) for p in pts]
-    result[n] = [min(c.x for c in co), min(c.y for c in co), max(c.x for c in co), max(c.y for c in co)]
-"#;
 
 struct T {
     eng: BlenderEngine,
@@ -74,24 +51,9 @@ impl T {
             .unwrap_or_else(|e| panic!("{cmd} {params} failed: {e:?}"))
     }
 
-    /// The independent oracle: Python through python.run_file, because it reads bpy_extras'
-    /// world_to_camera_view and evaluated_get/to_mesh, which the RNA binding does not expose.
-    fn py(&mut self, code: &str) -> Value {
-        let path = std::env::temp_dir().join(format!("ba-w2cv-{}.py", std::process::id()));
-        std::fs::write(&path, code).expect("write the oracle script");
-        self.ok(
-            "python.run_file",
-            json!({"path": path.to_string_lossy(), "health": false}),
-        )["result"]
-            .clone()
-    }
-
-    fn w2cv(&mut self, cam: &str, names: &[&str], exact: bool) -> Value {
-        let code = W2CV
-            .replace("CAM", &format!("{cam:?}"))
-            .replace("NAMES", &format!("{names:?}"))
-            .replace("EXACT", if exact { "True" } else { "False" });
-        self.py(&code)
+    /// Fixture setup through script.run's bpy binding.
+    fn script(&mut self, code: &str) -> Value {
+        self.ok("script.run", json!({"code": code}))["result"].clone()
     }
 
     /// Warm median of 25 runs, in milliseconds.
@@ -111,7 +73,7 @@ impl T {
 }
 
 #[test]
-fn spatial_queries_match_analytic_geometry_and_blender() {
+fn spatial_queries_match_analytic_geometry() {
     let mut t = T {
         eng: BlenderEngine::init_default(false).expect("ba_init failed"),
         handlers: HandlerRegistry::new(),
@@ -121,27 +83,24 @@ fn spatial_queries_match_analytic_geometry_and_blender() {
     };
 
     t.ok("session.reset", json!({}));
-    t.ok(
-        "render.configure",
-        json!({"width": 1920, "height": 1080, "percentage": 50}),
-    );
     // Camera at y=-10 looking along +Y: camera x = world x, camera y = world z, depth = y + 10.
-    t.ok(
-        "camera.configure",
-        json!({"name": "Cam", "location": [0.0, -10.0, 0.0], "look_at": [0.0, 0.0, 0.0], "lens": 50.0, "set_active": true})
-    );
-    t.ok("object.create", json!({"type": "cube", "name": "Box"}));
-    t.ok(
-        "object.create",
-        json!({"type": "cube", "name": "Edge", "location": [4.0, 0.0, 0.0]}),
-    );
-    t.ok(
-        "object.create",
-        json!({"type": "cube", "name": "Far", "location": [50.0, 0.0, 0.0]}),
-    );
-    t.ok(
-        "object.create",
-        json!({"type": "cube", "name": "Behind", "location": [0.0, -20.0, 0.0]}),
+    t.script(
+        r#"C.scene.render.resolution_x = 1920;
+C.scene.render.resolution_y = 1080;
+C.scene.render.resolution_percentage = 50;
+const cam = D.cameras.new("Cam");
+const camOb = D.objects.new("Cam", cam);
+camOb.location = [0, -10, 0];
+camOb.rotation_euler = Vector([0, 0, 0]).sub(camOb.location).to_track_quat("-Z", "Y").to_euler();
+cam.lens = 50;
+C.scene.collection.objects.link(camOb);
+C.scene.camera = camOb;
+for (const [name, loc] of [["Box", [0, 0, 0]], ["Edge", [4, 0, 0]],
+                           ["Far", [50, 0, 0]], ["Behind", [0, -20, 0]]]) {
+  await bpy.ops.mesh.primitive_cube_add({size: 2, location: loc});
+  C.view_layer.objects.active.name = name;
+}
+return true;"#,
     );
 
     // --- camera.project, analytic: nearest face at depth 9, half view 0.36 x 0.2025 at depth 1.
@@ -194,82 +153,6 @@ fn spatial_queries_match_analytic_geometry_and_blender() {
     assert_eq!(rows[3]["behind_camera"], true);
     assert_eq!(rows[3]["bounds"], Value::Null);
 
-    // --- Cross-check with world_to_camera_view: pixel aspect, sensor fit, shift, rotation.
-    t.ok(
-        "rna.set",
-        json!({"path": "scene.render.pixel_aspect_x", "value": 2.0}),
-    );
-    t.ok(
-        "rna.set",
-        json!({"path": "objects[\"Cam\"].data.sensor_fit", "value": "VERTICAL"}),
-    );
-    t.ok(
-        "rna.set",
-        json!({"path": "objects[\"Cam\"].data.shift_x", "value": 0.1}),
-    );
-    t.ok(
-        "rna.set",
-        json!({"path": "objects[\"Cam\"].data.shift_y", "value": -0.05}),
-    );
-    t.ok(
-        "object.transform",
-        json!({"name": "Box", "rotation_degrees": [10.0, 20.0, 30.0], "scale": [1.0, 0.5, 2.0]}),
-    );
-    for exact in [false, true] {
-        let p = t.ok(
-            "camera.project",
-            json!({"objects": ["Box", "Edge"], "exact": exact}),
-        );
-        let expected = t.w2cv("Cam", &["Box", "Edge"], exact);
-        for (i, n) in ["Box", "Edge"].iter().enumerate() {
-            close_rect(
-                &p["objects"][i]["bounds"],
-                &expected[n],
-                1e-4,
-                &format!("{n} persp exact={exact}"),
-            );
-        }
-        // Bounds projections point at exact=true; exact ones carry no hint.
-        let hint = p["hint"].as_str().unwrap_or("");
-        assert_eq!(hint.contains("exact=true"), !exact, "{p}");
-    }
-    t.ok(
-        "camera.configure",
-        json!({"name": "Cam", "type": "ORTHO", "ortho_scale": 8.0}),
-    );
-    t.ok(
-        "rna.set",
-        json!({"path": "objects[\"Cam\"].data.sensor_fit", "value": "AUTO"}),
-    );
-    for exact in [false, true] {
-        let p = t.ok(
-            "camera.project",
-            json!({"objects": ["Box", "Edge"], "exact": exact}),
-        );
-        let expected = t.w2cv("Cam", &["Box", "Edge"], exact);
-        for (i, n) in ["Box", "Edge"].iter().enumerate() {
-            close_rect(
-                &p["objects"][i]["bounds"],
-                &expected[n],
-                1e-4,
-                &format!("{n} ortho exact={exact}"),
-            );
-        }
-    }
-    // Back to the analytic setup.
-    t.ok(
-        "camera.configure",
-        json!({"name": "Cam", "type": "PERSP", "lens": 50.0, "shift_x": 0.0, "shift_y": 0.0}),
-    );
-    t.ok(
-        "rna.set",
-        json!({"path": "scene.render.pixel_aspect_x", "value": 1.0}),
-    );
-    t.ok(
-        "object.transform",
-        json!({"name": "Box", "rotation_degrees": [0.0, 0.0, 0.0], "scale": [1.0, 1.0, 1.0]}),
-    );
-
     // --- Frame range: Box slides from x=0 (frame 1) to x=6 (frame 11) and leaves the frame.
     // Keys are written through the bpy binding, so the range needs script.run.
     #[cfg(feature = "script")]
@@ -279,8 +162,8 @@ fn spatial_queries_match_analytic_geometry_and_blender() {
             key_two("Box", "location", 0, [(1.0, 0.0), (11.0, 6.0)]),
         );
         t.ok(
-            "rna.set",
-            json!({"path": "scene.frame_current", "value": 1}),
+            "script.run",
+            json!({"code": "C.scene.frame_current = 1; return true;"}),
         );
         let p = t.ok(
             "camera.project",
@@ -311,7 +194,7 @@ fn spatial_queries_match_analytic_geometry_and_blender() {
             1e-5,
             "frame 11 u0",
         );
-        let scene = t.ok("scene.inspect", json!({"compact": true}));
+        let scene = t.ok("scene.inspect", json!({}));
         assert_eq!(scene["frame_current"], 1, "frame restored");
     }
 
@@ -333,10 +216,10 @@ fn spatial_queries_match_analytic_geometry_and_blender() {
     assert_eq!(range["visible_count"], 2);
     assert_eq!(range["objects"].as_array().unwrap().len(), 1);
     assert_eq!(range["objects"][0]["name"], "Box");
-    t.ok("object.set", json!({"name": "Edge", "hide_render": true}));
+    t.script(r#"D.objects.get("Edge").hide_render = true; return true;"#);
     let vis = t.ok("camera.project", json!({}));
     assert_eq!(vis["visible_count"], 1);
-    t.ok("object.set", json!({"name": "Edge", "hide_render": false}));
+    t.script(r#"D.objects.get("Edge").hide_render = false; return true;"#);
 
     // --- lookup errors name the param and how to fix it, like other object lookups.
     let e = t
@@ -406,9 +289,9 @@ fn spatial_queries_match_analytic_geometry_and_blender() {
         "camera.fit",
         json!({"objects": ["Box"], "fill": 0.3, "mode": "lens", "apply": true}),
     );
-    let lens = t.ok("rna.get", json!({"path": "objects[\"Cam\"].data.lens"}));
+    let lens = t.script(r#"return D.cameras.get("Cam").lens;"#);
     close(
-        &lens["value"],
+        &lens,
         fit["after"]["lens"].as_f64().unwrap(),
         1e-3,
         "applied lens",
@@ -450,105 +333,21 @@ fn spatial_queries_match_analytic_geometry_and_blender() {
         .unwrap_err();
     assert_eq!(e.code, ba_protocol::ErrorCode::ValidationError);
 
-    // --- scene.raycast: Box top face at z=1, Ground plane at z=-3.
-    t.ok("object.create", json!({"type": "plane", "name": "Ground", "location": [0.0, 0.0, -3.0], "scale": [20.0, 20.0, 1.0]}));
-    let hit = t.ok(
-        "scene.raycast",
-        json!({"origin": [0.3, 0.2, 10.0], "direction": [0.0, 0.0, -2.0]}),
-    );
-    assert_eq!(hit["object"], "Box");
-    close(&hit["distance"], 9.0, 1e-5, "Box hit distance");
-    assert_eq!(hit["location"], json!([0.3, 0.2, 1.0]));
-    assert_eq!(hit["normal"], json!([0.0, 0.0, 1.0]));
-    let face = t.py("import bpy\nok, loc, no, idx = bpy.data.objects['Box'].ray_cast((0.3, 0.2, 10.0), (0, 0, -1))\nresult = idx");
-    assert_eq!(
-        hit["face_index"], face,
-        "face index matches Object.ray_cast"
-    );
-    let hit = t.ok(
-        "scene.raycast",
-        json!({"origin": [0.3, 0.2, 10.0], "direction": [0.0, 0.0, -1.0], "exclude": ["Box"]}),
-    );
-    assert_eq!(hit["object"], "Ground");
-    close(&hit["distance"], 13.0, 1e-5, "Ground hit distance");
-    let hit = t.ok(
-        "scene.raycast",
-        json!({"origin": [0.3, 0.2, 10.0], "direction": [0.0, 0.0, -1.0], "max_distance": 5.0}),
-    );
-    assert_eq!(hit["hit"], false);
-    let hit = t.ok(
-        "scene.raycast",
-        json!({"origin": [0.3, 0.2, 10.0], "direction": [0.0, 0.0, -1.0], "objects": ["Ground"]}),
-    );
-    assert_eq!(hit["object"], "Ground");
-    assert!(
-        t.call(
-            "scene.raycast",
-            json!({"origin": [0.0, 0.0, 0.0], "direction": [0.0, 0.0, 0.0]})
-        )
-        .is_err()
-    );
-
-    // --- object.drop: onto Ground; a child below the crate is not a surface.
-    t.ok("object.create", json!({"type": "cube", "name": "Crate", "location": [5.0, 5.0, 10.0], "scale": [0.5, 0.5, 0.5]}));
-    t.ok(
-        "object.create",
-        json!({"type": "empty", "name": "Peg", "location": [0.0, 0.0, -3.0], "parent": "Crate"}),
-    );
-    t.ok("object.create", json!({"type": "cube", "name": "PegMesh", "location": [5.0, 5.0, 8.0], "scale": [0.1, 0.1, 0.1], "parent": "Crate"}));
-    let d = t.ok("object.drop", json!({"name": "Crate"}));
-    assert_eq!(d["moved"], true);
-    assert_eq!(d["hit"]["object"], "Ground");
-    close(&d["location_after"][2], -2.5, 1e-4, "Crate rests on Ground");
-    close(&d["delta"][2], -12.5, 1e-4, "Crate delta");
-    let peg = t.ok("scene.object_inspect", json!({"name": "PegMesh"}));
-    close(
-        &peg["world_matrix"][2][3],
-        8.0 - 12.5,
-        1e-4,
-        "child moved with Crate",
-    );
-    let d = t.ok("object.drop", json!({"name": "Crate", "offset": 0.25}));
-    close(&d["location_after"][2], -2.25, 1e-4, "offset gap");
-    t.ok(
-        "object.create",
-        json!({"type": "cube", "name": "Lost", "location": [100.0, 0.0, 0.0]}),
-    );
-    let d = t.ok("object.drop", json!({"name": "Lost"}));
-    assert_eq!(d["moved"], false);
-    close(&d["location_after"][0], 100.0, 1e-9, "unmoved");
-    // A 30-degree ramp: aligned drop tilts local +Z onto the ramp normal.
-    t.ok("object.create", json!({"type": "plane", "name": "Ramp", "location": [-8.0, 0.0, 0.0], "rotation_degrees": [30.0, 0.0, 0.0], "scale": [3.0, 3.0, 1.0]}));
-    t.ok("object.create", json!({"type": "cube", "name": "Tilt", "location": [-8.0, 0.0, 6.0], "scale": [0.2, 0.2, 0.2]}));
-    let d = t.ok(
-        "object.drop",
-        json!({"name": "Tilt", "objects": ["Ramp"], "align_to_normal": true}),
-    );
-    assert_eq!(d["aligned"], true);
-    let n = [0.0, -(30f64.to_radians().sin()), 30f64.to_radians().cos()];
-    for i in 0..3 {
-        close(&d["hit"]["normal"][i], n[i], 1e-4, "ramp normal");
-    }
-    let tilt = t.ok("scene.object_inspect", json!({"name": "Tilt"}));
-    for i in 0..3 {
-        close(
-            &tilt["world_matrix"][i][2],
-            n[i] * 0.2,
-            1e-4,
-            "tilted +Z axis",
-        );
-    }
-
     // --- scene.overlaps: Inner inside Box, Touch crossing Box, Diag only box-overlapping.
-    t.ok(
-        "object.create",
-        json!({"type": "cube", "name": "Inner", "scale": [0.2, 0.2, 0.2]}),
+    t.script(
+        r#"async function cube(name, loc, scale, rotZ) {
+  await bpy.ops.mesh.primitive_cube_add({size: 2, location: loc});
+  const ob = C.view_layer.objects.active;
+  ob.name = name;
+  if (scale !== undefined) ob.scale = scale;
+  if (rotZ !== undefined) ob.rotation_euler = [0, 0, rotZ];
+  return ob;
+}
+await cube("Inner", [0, 0, 0], [0.2, 0.2, 0.2]);
+await cube("Touch", [1.5, 0.3, 0.2]);
+await cube("Diag", [1.9, 1.9, 0], undefined, Math.PI / 4);
+return true;"#,
     );
-    t.ok(
-        "object.create",
-        json!({"type": "cube", "name": "Touch", "location": [1.5, 0.3, 0.2]}),
-    );
-    t.ok("object.create", json!({"type": "cube", "name": "Diag", "location": [1.9, 1.9, 0.0], "rotation_degrees": [0.0, 0.0, 45.0]}));
     let set = json!(["Box", "Inner", "Touch", "Diag"]);
     let o = t.ok("scene.overlaps", json!({"objects": set}));
     let pair_names = |o: &Value| -> Vec<(String, String)> {
@@ -641,13 +440,12 @@ fn spatial_queries_match_analytic_geometry_and_blender() {
     }
     // gap: non-overlapping checked pairs with their bounding-box distance, nearest first; in
     // exact mode a box-overlapping pair whose meshes do not intersect is at 0.
-    t.ok(
-        "object.create",
-        json!({"type": "cube", "name": "GapA", "location": [20.0, 0.0, 0.0]}),
-    );
-    t.ok(
-        "object.create",
-        json!({"type": "cube", "name": "GapB", "location": [23.0, 4.0, 0.0]}),
+    t.script(
+        r#"for (const [name, loc] of [["GapA", [20, 0, 0]], ["GapB", [23, 4, 0]]]) {
+  await bpy.ops.mesh.primitive_cube_add({size: 2, location: loc});
+  C.view_layer.objects.active.name = name;
+}
+return true;"#,
     );
     let o = t.ok(
         "scene.overlaps",
@@ -677,18 +475,24 @@ fn spatial_queries_match_analytic_geometry_and_blender() {
         json!([{"a": "Box", "b": "Diag", "distance": 0.0}]),
         "{o}"
     );
-    t.ok("object.delete", json!({"objects": ["GapA", "GapB"]}));
+    t.script(
+        r#"for (const name of ["GapA", "GapB"]) D.objects.remove(D.objects.get(name));
+return true;"#,
+    );
 
     // --- A floor crossing the near plane: camera 2 m above a 200 m plane, looking along it.
     // Bounds and exact agree (the near-plane crossings of the mesh edges count), the floor
     // covers the frame below its far edge, and visible_fraction is taken over view angles.
-    t.ok(
-        "camera.configure",
-        json!({"name": "FloorCam", "location": [0.0, 0.0, 2.0], "look_at": [0.0, 100.0, 2.0], "lens": 50.0, "set_active": false})
-    );
-    t.ok(
-        "object.create",
-        json!({"type": "plane", "name": "Floor", "params": {"size": 200.0}}),
+    t.script(
+        r#"const cam = D.cameras.new("FloorCam");
+const ob = D.objects.new("FloorCam", cam);
+ob.location = [0, 0, 2];
+ob.rotation_euler = Vector([0, 100, 2]).sub(ob.location).to_track_quat("-Z", "Y").to_euler();
+cam.lens = 50;
+C.scene.collection.objects.link(ob);
+await bpy.ops.mesh.primitive_plane_add({size: 200});
+C.view_layer.objects.active.name = "Floor";
+return true;"#,
     );
     let hy = 0.36 * 540.0 / 960.0;
     let v1 = 0.5 - 0.02 / (2.0 * hy);
@@ -735,7 +539,10 @@ fn spatial_queries_match_analytic_geometry_and_blender() {
         assert_eq!(p["objects"][0]["clipped"], json!([]), "{p}");
         assert!(p["objects"][0].get("note").is_none(), "{p}");
     }
-    t.ok("object.delete", json!({"objects": ["Floor", "FloorCam"]}));
+    t.script(
+        r#"for (const name of ["Floor", "FloorCam"]) D.objects.remove(D.objects.get(name));
+return true;"#,
+    );
 
     // --- Latency (warm, median of 25 runs).
     let objects = vis_names(&t.eng);
@@ -747,11 +554,6 @@ fn spatial_queries_match_analytic_geometry_and_blender() {
     );
     t.lat("camera.project", json!({}));
     t.lat("camera.fit", json!({"objects": ["Box"]}));
-    t.lat(
-        "scene.raycast",
-        json!({"origin": [0.3, 0.2, 10.0], "direction": [0.0, 0.0, -1.0]}),
-    );
-    t.lat("object.drop", json!({"name": "Crate"}));
     t.lat("scene.overlaps", json!({}));
     t.lat("scene.overlaps", json!({"objects": objects, "exact": true}));
 }

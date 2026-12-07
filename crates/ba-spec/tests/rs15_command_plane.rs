@@ -16,7 +16,6 @@ const CONTROL: &[&str] = &[
     "job.list",
     "job.status",
     "job.wait",
-    "pool.status",
     "session.ping",
     "session.shutdown",
 ];
@@ -52,6 +51,6 @@ fn plane_is_serialized_in_lowercase() {
     let spec = SpecRegistry::find_command("session.ping").expect("session.ping");
     let value = serde_json::to_value(&spec).expect("spec serializes");
     assert_eq!(value["plane"], "control");
-    let spec = SpecRegistry::find_command("object.set").expect("object.set");
+    let spec = SpecRegistry::find_command("scene.inspect").expect("scene.inspect");
     assert_eq!(serde_json::to_value(&spec).expect("spec")["plane"], "scene");
 }

@@ -8,15 +8,15 @@
 //!
 //! cargo test -p ba-commands --test contact_sheet_auto_gpu -- --ignored --test-threads=1
 
+#![cfg(feature = "script")]
+
 use ba_commands::{HandlerRegistry, SessionState};
 use ba_protocol::BaConfig;
 use ba_spec::SpecRegistry;
 use blender_sys::BlenderEngine;
 use serde_json::{Value, json};
 
-#[cfg(feature = "script")]
 mod support;
-#[cfg(feature = "script")]
 use support::key_two;
 
 #[test]
@@ -41,24 +41,25 @@ fn contact_sheet_chooses_what_the_scene_has() {
             .unwrap_or_else(|e| panic!("{cmd} {params} failed: {e:?}"))
     };
     ok("session.reset", json!({"width": 640, "height": 480}));
-    ok("object.create", json!({"type": "cube", "name": "Cube"}));
     ok(
-        "object.create",
-        json!({"type": "light", "name": "Sun", "params": {"light_type": "SUN"}}),
+        "script.run",
+        json!({"code": r#"
+const sc = C.scene;
+bpy.ops.mesh.primitive_cube_add();
+C.active_object.name = "Cube";
+sc.collection.objects.link(D.objects.new("Sun", D.lights.new("Sun", "SUN")));
+const camera = (name, at) => {
+  const ob = D.objects.new(name, D.cameras.new(name));
+  sc.collection.objects.link(ob);
+  ob.location = at;
+  ob.rotation_euler = Vector([0, 0, 0]).sub(Vector(ob.location)).to_track_quat("-Z", "Y").to_euler().toArray();
+  return ob;
+};
+camera("CamA", [7, -7, 5]);
+sc.camera = D.objects.get("CamA");
+sc.frame_end = 48;
+"#}),
     );
-    let camera = |ok: &mut dyn FnMut(&str, Value) -> Value, name: &str, at: [f64; 3]| {
-        ok(
-            "object.create",
-            json!({"type": "camera", "name": name, "location": at}),
-        );
-        ok(
-            "object.transform",
-            json!({"name": name, "look_at": [0.0, 0.0, 0.0]}),
-        );
-    };
-    camera(&mut ok, "CamA", [7.0, -7.0, 5.0]);
-    ok("rna.set", json!({"path": "scene.camera", "value": "CamA"}));
-    ok("rna.set", json!({"path": "scene.frame_end", "value": 48}));
 
     let sheet = ok("render.contact_sheet", json!({}));
     assert_eq!(sheet["source"], "still", "{sheet}");
@@ -71,7 +72,6 @@ fn contact_sheet_chooses_what_the_scene_has() {
     );
 
     // An animated scene samples frames; keys are written through the bpy binding.
-    #[cfg(feature = "script")]
     {
         ok(
             "script.run",
@@ -82,8 +82,21 @@ fn contact_sheet_chooses_what_the_scene_has() {
         assert_eq!(sheet["frames"].as_array().map(Vec::len), Some(8), "{sheet}");
     }
 
-    camera(&mut ok, "CamB", [-7.0, -7.0, 3.0]);
-    camera(&mut ok, "CamC", [0.0, 9.0, 2.0]);
+    ok(
+        "script.run",
+        json!({"code": r#"
+const sc = C.scene;
+const camera = (name, at) => {
+  const ob = D.objects.new(name, D.cameras.new(name));
+  sc.collection.objects.link(ob);
+  ob.location = at;
+  ob.rotation_euler = Vector([0, 0, 0]).sub(Vector(ob.location)).to_track_quat("-Z", "Y").to_euler().toArray();
+  return ob;
+};
+camera("CamB", [-7, -7, 3]);
+camera("CamC", [0, 9, 2]);
+"#}),
+    );
     let sheet = ok("render.contact_sheet", json!({}));
     assert_eq!(sheet["source"], "cameras", "{sheet}");
     assert_eq!(sheet["labels"], json!(["CamA", "CamB", "CamC"]), "{sheet}");
@@ -107,18 +120,20 @@ fn contact_sheet_chooses_what_the_scene_has() {
     };
     assert_ne!(tile(0), tile(1), "CamA and CamB tiles are the same picture");
     assert_eq!(
-        ok("rna.get", json!({"path": "scene.camera"}))["value"],
+        ok(
+            "script.run",
+            json!({"code": "return C.scene.camera ? C.scene.camera.name : null"})
+        )["result"],
         "CamA",
         "scene camera restored"
     );
 
     ok(
-        "marker.add",
-        json!({"name": "one", "frame": 1, "camera": "CamA"}),
-    );
-    ok(
-        "marker.add",
-        json!({"name": "two", "frame": 24, "camera": "CamC"}),
+        "script.run",
+        json!({"code": r#"
+C.scene.timeline_markers.new("one", {frame: 1}).camera = D.objects.get("CamA");
+C.scene.timeline_markers.new("two", {frame: 24}).camera = D.objects.get("CamC");
+"#}),
     );
     let sheet = ok("render.contact_sheet", json!({}));
     assert_eq!(sheet["source"], "shots", "{sheet}");

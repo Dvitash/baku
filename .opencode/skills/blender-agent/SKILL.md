@@ -1,0 +1,129 @@
+---
+name: blender-agent
+description: Drive Blender 5.3 through blender-agent (ba) — open a .blend once, edit the live session with bpy-identical JavaScript, save, render, inspect the images. Use for any still, product shot, turntable, animation, asset append or library work that goes through ba.
+---
+
+# blender-agent
+
+`ba guide` is the reference; `ba describe <command>` and `ba search <words>` look commands up.
+The saved .blend is the source of truth: open a look once, append and pose, `session.save`,
+render, inspect the images; every later turn edits the live session (or reopens the saved
+.blend), saves, renders again.
+
+## Every turn: Code Mode, CLI route
+
+```js
+// @input: js <<'END'
+await ba.session.open({path: '/path/to/shot.blend'});
+const ob = D.objects.get('Hero');
+ob.location = [1, 0, 0];
+await ba.session.save({path: '/path/to/shot.blend'});
+return await ba.render.contact_sheet({path: '/path/to/sheet.png', frames: [1, 24, 48]});
+END
+const run = await tools.shell({
+  workdir: "linux:/path/to",
+  command: "ba --session s1 script - <<'EOF'\n" + inputs.js + "\nEOF",
+});
+const out = JSON.parse(run.output);
+if (!out.files?.length) return out;
+for (const p of out.files.filter(f => /\.(png|jpe?g)$/i.test(f))) {
+  await tools.read({path: "linux:" + p});
+}
+return out;
+```
+
+`script -` reads the run from stdin; `out.files` holds the images — read them and judge the
+picture, never to confirm an edit landed.
+MCP: `tools.ba.script_run({code: inputs.js})` — inline code is the one taught way; `path` only
+for an existing file or ESM module.
+
+## Order of work
+
+  1 open    session.open {path}; session.reset {width, height, fps} for an empty scene
+  2 read    scene.inspect (counts, collections, cameras, lights, markers/shots, actions and
+            ranges, armatures and controls, anchors, libraries; filters or detail: true for rows);
+            scene.object_inspect for one object (matrix, bounds, properties, drivers, F-curves)
+  3 append  D.libraries.load (below) — never bpy.ops.wm.append
+  4 edit    one script.run per turn, D and C for bpy.data and bpy.context
+  5 save    session.save {path}
+  6 look    render.contact_sheet {path}: labelled grid (without frames/count/shots, the scene's
+            shots, cameras or sampled frames; cells.json says which; gutter = gap px)
+  7 still   render.frame {path, preset: scene}, never downscaled
+    clip    render.sequence {out_dir, frame_start, frame_end, encode_mp4?}
+
+Read on open, or when session.info's file: {size, mtime} changed. After a successful edit do
+not re-read. Every command but job.* takes background: true and returns a job_id; job.wait
+blocks — never sleep or poll. Stop what you started: session.shutdown.
+
+An error carries {code, message, fix_hint, retryable, details?}; details.fix is the corrected
+call {cmd, params} or the accepted values {param, accepted}: apply it. A silent no-op fails at
+write time: RNA_LINKED, RNA_DRIVEN, RNA_ANIMATED (unkeyed write to an animated property),
+RNA_RANGE, RNA_VALUE, RNA_READ_ONLY, VALIDATION_ERROR.
+
+## Append or link from a library .blend
+
+```js
+const got = D.libraries.load(LIB, {collections: ['Hero']});   // editable copies
+C.scene.collection.children.link(got.collections[0]);          // nothing is instantiated
+const over = D.libraries.load(LIB, {collections: ['Hero'], link: true, override: true});
+// linked plus an editable override already in the scene: the rig poses, the library stays
+// the reference; not_in_scene names what stayed in the file only
+```
+
+Always name what to load (`collections`, `objects`, `materials`, ...); options alone list the
+file and load nothing, and an empty or flag-only selector throws. `{assets_only: true}` lists
+filtered assets. `D.libraries.catalog(asset, 'cast/ada')` sets a catalog and returns
+`{id, path, simple_name, created}`; `D.libraries.catalog(asset)` reads it back, null when
+unmarked. Catalogs live in a file beside the .blend: save first, mark, save again.
+
+## Edit: actions, slots, keys
+
+```js
+ob.animation_data_create();
+ob.animation_data.action = D.actions.new('a');
+const fc = ob.animation_data.action.fcurve_ensure_for_datablock(ob, 'location', {index: 2});
+fc.keyframe_points.add(n);
+fc.keyframe_points.foreach_set('co', co);   // 2n floats: frame, value per key
+fc.update();                                // handles recalculated once, at the end
+```
+
+`fcurve_ensure_for_datablock` makes the action's slot and binds it (animation_data.action_slot).
+An action that already has slots binds none: set animation_data.action_slot = act.slots[0];
+action_suitable_slots lists candidates. A slot's name is the object it was made on — history,
+not a binding. New keys are BEZIER, CONSTANT on booleans; set keyframe_points[i].interpolation
+for anything else. Written handle_left/handle_right survive update only as FREE handles.
+Hide over time with hide_render (what renders obey) or hide_viewport, never scale.
+
+## Blender 5.3
+
+  sockets by name, never by index. 5.x renamed: Subsurface Weight, Specular IOR Level, Emission
+  Color, Emission Strength (default 0). A polymorphic node repeats a name; the identifier picks
+  one: Mix A_Color / B_Color / Result_Color / Factor_Float.
+  matrix_world: stale after location, rotation or scale writes until C.view_layer.update().
+  EEVEE refraction (glass, water): material.use_raytrace_refraction and
+  C.scene.eevee.use_raytracing both on; either off renders the surface black.
+  drivers: expression ≤ 255 bytes, simple only (Python auto-exec off); drivers.new makes an
+  AVERAGE driver that ignores it until driver.type = 'SCRIPTED'.
+  whole-number ID props: JS 0.0 === 0 creates an IDP_INT; initialize a float rig control
+  non-integer, or check id_properties_ui.
+
+## bpy to JS essentials
+
+  bpy.data / bpy.context   D / C; bpy.ops in scope
+  mathutils                Vector([1,2,3]), Matrix(ob.matrix_world), Euler([0,0,1]),
+                           Quaternion([1,0,0,0]), Color([1,0,0]), mathutils.Vector:
+                           call them without new (a wrapper is a plain function, and the VM
+                           rejects new on those)
+  coll.get(name)           collection methods win (keys, get, find, new, length)
+  temp_override(...)       2nd arg {active_object | object, selected_objects}; mode rejected
+  ob.matrix_world          flat 16 floats, column-major; Matrix(...) for m[r][c]
+  f(k=v)                   f({k: v}): {index: 0, frame: 10}
+  no overloading           v.add(u), v.sub(u), v.mul(s), v.dot(u), v.cross(u), m.matmul(n)
+  foreach_get/_set         typed arrays on vertices, UVs, shape keys, Image.pixels,
+                           fcurve.keyframe_points; bulk.mesh_upload, bulk.vertex_groups
+  ctrl['k'] = v            auto-tags the owner for drivers
+  CLI flags                snake_case as in the schema (--module_paths, --tile_width)
+
+A run is atomic: a failure rolls the scene back. Return counts, names and paths, not whole
+results. One session holds one warm Blender: name it (`ba --session s1`), and a job holds its
+session, so use another named one meanwhile.

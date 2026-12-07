@@ -255,46 +255,57 @@ fn persistent_render_matches_cold_across_all_mutation_kinds() {
         json!({"width": 320, "height": 180, "samples": 4, "fps": 24}),
     );
     h.ok(
-        "camera.configure",
-        json!({"name": "Cam", "location": [0.0, -6.0, 1.5], "look_at": [0.0, 0.0, 0.5], "lens": 45.0}),
-    );
-    h.ok(
-        "light.configure",
-        json!({"name": "Key", "light_type": "AREA", "location": [3.0, -3.0, 4.0], "energy": 600.0}),
-    );
-    h.ok(
-        "world.configure",
-        json!({"color": [0.08, 0.09, 0.12], "strength": 1.0}),
-    );
-    h.ok(
-        "object.create",
-        json!({"type": "cube", "name": "Hero", "location": [0.0, 0.0, 0.0]}),
-    );
-    h.ok(
-        "material.create",
-        json!({"name": "HeroMat", "base_color": [0.8, 0.2, 0.15], "roughness": 0.4, "objects": ["Hero"]}),
-    );
-    h.ok(
-        "modifier.add",
-        json!({"object": "Hero", "type": "DISPLACE", "name": "Disp", "props": {"strength": 0.0}}),
-    );
-    h.ok(
-        "rig.define_controls",
-        json!({
-            "object": "CTRL",
-            "create_empty_if_missing": true,
-            "controls": [{"name": "lift", "default": 0.0, "min": -3.0, "max": 3.0}]
-        }),
-    );
-    h.ok(
-        "rig.drive",
-        json!({
-            "object": "Hero",
-            "data_path": "location",
-            "index": 2,
-            "expression": "v",
-            "variables": [{"name": "v", "type": "SINGLE_PROP", "target": "CTRL", "data_path": "[\"lift\"]"}]
-        }),
+        "script.run",
+        json!({"code": r#"
+const sc = C.scene;
+const look = (ob, at) => {
+  const d = Vector(at).sub(ob.location);
+  const back = d.mul(-1 / d.length);
+  const right = Vector([0, 0, 1]).cross(back).normalized();
+  const up = back.cross(right);
+  ob.rotation_euler = Matrix([[right.x, up.x, back.x], [right.y, up.y, back.y], [right.z, up.z, back.z]]).to_euler('XYZ').toArray();
+};
+const cam = D.objects.new('Cam', D.cameras.new('Cam'));
+sc.collection.objects.link(cam);
+cam.location = [0.0, -6.0, 1.5];
+look(cam, [0.0, 0.0, 0.5]);
+cam.data.lens = 45.0;
+sc.camera = cam;
+const key = D.lights.new('Key', 'AREA');
+const keyObject = D.objects.new('Key', key);
+sc.collection.objects.link(keyObject);
+key.energy = 600.0;
+keyObject.location = [3.0, -3.0, 4.0];
+if (!sc.world) sc.world = D.worlds.new('World');
+sc.world.use_nodes = true;
+const background = sc.world.node_tree.nodes.get('Background');
+background.inputs.get('Color').default_value = [0.08, 0.09, 0.12, 1];
+background.inputs.get('Strength').default_value = 1.0;
+await bpy.ops.mesh.primitive_cube_add({size: 2});
+C.active_object.name = 'Hero';
+const hero = D.objects.get('Hero');
+const material = D.materials.new('HeroMat');
+material.use_nodes = true;
+const principled = material.node_tree.nodes.get('Principled BSDF');
+principled.inputs.get('Base Color').default_value = [0.8, 0.2, 0.15, 1];
+principled.inputs.get('Roughness').default_value = 0.4;
+hero.data.materials.append(material);
+const displace = hero.modifiers.new('Disp', 'DISPLACE');
+displace.strength = 0.0;
+const control = D.objects.new('CTRL', null);
+sc.collection.objects.link(control);
+control['lift'] = 0.0;
+control.id_properties_ui('lift').update({min: -3.0, max: 3.0, default: 0.0});
+const drive = hero.driver_add('location', 2);
+drive.driver.type = 'SCRIPTED';
+drive.driver.expression = 'v';
+const variable = drive.driver.variables.new();
+variable.name = 'v';
+variable.type = 'SINGLE_PROP';
+variable.targets[0].id = control;
+variable.targets[0].data_path = '["lift"]';
+return true;
+"#}),
     );
 
     // Baseline render (populates persistent EEVEE engine & render depsgraph).
@@ -307,10 +318,10 @@ fn persistent_render_matches_cold_across_all_mutation_kinds() {
         "unchanged repeat must be bit-exact"
     );
 
-    // 1. Custom prop driving a driver (rna.set on CTRL["lift"]).
+    // 1. Custom prop driving a driver (a binding write to CTRL["lift"]).
     h.ok(
-        "rna.set",
-        json!({"path": "objects[\"CTRL\"][\"lift\"]", "value": 1.25}),
+        "script.run",
+        json!({"code": "D.objects.get('CTRL')['lift'] = 1.25; return true;"}),
     );
     let after_cp = h.verify_mutation("01_custom_prop_driver", &base, 1, 320, 180);
 
@@ -345,48 +356,59 @@ fn persistent_render_matches_cold_across_all_mutation_kinds() {
     let before_frame = h.render_to("04_before_frame", 10, 320, 180);
     let _after_frame = h.verify_mutation("04_frame_change", &before_frame, 1, 320, 180);
 
-    // 5. Object transform (move Hero along X).
+    // 5. Object transform (move Hero along X; its Z stays with the driver).
     let before_xform = h.render_to("05_before_xform", 1, 320, 180);
     h.ok(
-        "object.transform",
-        json!({"name": "Hero", "location": [1.4, 0.0, 0.0], "rotation_degrees": [0.0, 0.0, 35.0]}),
+        "script.run",
+        json!({"code": "const hero = D.objects.get('Hero');\n\
+             hero.location[0] = 1.4;\n\
+             hero.location[1] = 0.0;\n\
+             hero.rotation_euler[2] = 35 * Math.PI / 180;\n\
+             return true;"}),
     );
     let _after_xform = h.verify_mutation("05_transform", &before_xform, 1, 320, 180);
 
     // 6. Modifier property (change Displace strength from 0.0 -> 0.85).
     let before_mod = h.render_to("06_before_mod", 1, 320, 180);
     h.ok(
-        "modifier.set",
-        json!({"object": "Hero", "name": "Disp", "props": {"strength": 0.85}}),
+        "script.run",
+        json!({"code": "D.objects.get('Hero').modifiers.get('Disp').strength = 0.85; return true;"}),
     );
     let _after_mod = h.verify_mutation("06_modifier_prop", &before_mod, 1, 320, 180);
 
     // 7. Material socket (change Base Color to bright cyan).
     let before_mat = h.render_to("07_before_mat", 1, 320, 180);
     h.ok(
-        "material.create",
-        json!({"name": "HeroMat", "base_color": [0.05, 0.9, 0.95], "roughness": 0.15}),
+        "script.run",
+        json!({"code": "const principled = D.materials.get('HeroMat').node_tree.nodes.get('Principled BSDF');\n\
+             principled.inputs.get('Base Color').default_value = [0.05, 0.9, 0.95, 1];\n\
+             principled.inputs.get('Roughness').default_value = 0.15;\n\
+             return true;"}),
     );
     let _after_mat = h.verify_mutation("07_material_socket", &before_mat, 1, 320, 180);
 
     // 8. Node link (wire a high-contrast Checker texture into Principled Base Color).
     let before_link = h.render_to("08_before_link", 1, 320, 180);
     h.ok(
-        "nodegraph.apply",
-        json!({
-            "target_type": "material",
-            "target": "HeroMat",
-            "mode": "replace",
-            "nodes": [
-                {"name": "Chk", "type": "ShaderNodeTexChecker", "inputs": {"Scale": 6.0, "Color1": [1.0, 0.9, 0.0, 1.0], "Color2": [0.05, 0.05, 0.15, 1.0]}},
-                {"name": "P", "type": "ShaderNodeBsdfPrincipled", "inputs": {"Roughness": 0.3}},
-                {"name": "Out", "type": "ShaderNodeOutputMaterial"}
-            ],
-            "links": [
-                {"from": "Chk.Color", "to": "P.Base Color"},
-                {"from": "P.BSDF", "to": "Out.Surface"}
-            ]
-        }),
+        "script.run",
+        json!({"code": r#"
+const material = D.materials.get('HeroMat');
+const nt = material.node_tree;
+nt.nodes.clear();
+const checker = nt.nodes.new('ShaderNodeTexChecker');
+checker.name = 'Chk';
+checker.inputs.get('Scale').default_value = 6.0;
+checker.inputs.get('Color1').default_value = [1.0, 0.9, 0.0, 1.0];
+checker.inputs.get('Color2').default_value = [0.05, 0.05, 0.15, 1.0];
+const principled = nt.nodes.new('ShaderNodeBsdfPrincipled');
+principled.name = 'P';
+principled.inputs.get('Roughness').default_value = 0.3;
+const out = nt.nodes.new('ShaderNodeOutputMaterial');
+out.name = 'Out';
+nt.links.new(checker.outputs.get('Color'), principled.inputs.get('Base Color'));
+nt.links.new(principled.outputs.get('BSDF'), out.inputs.get('Surface'));
+return true;
+"#}),
     );
     let _after_link = h.verify_mutation("08_node_link", &before_link, 1, 320, 180);
 
@@ -404,18 +426,20 @@ return true;"}),
     // 9b. Setting a custom property WITHOUT calling update_tag()
     //     must still refresh drivers on next frame_set / render!
     h.ok(
-        "rig.define_controls",
-        json!({"object": "Controls_PY", "create_empty_if_missing": true, "controls": [{"name": "shift_x", "default": 0.0}]}),
-    );
-    h.ok(
-        "rig.drive",
-        json!({
-            "object": "Hero",
-            "data_path": "location",
-            "index": 0,
-            "expression": "v",
-            "variables": [{"name": "v", "type": "SINGLE_PROP", "target": "Controls_PY", "data_path": "[\"shift_x\"]"}]
-        }),
+        "script.run",
+        json!({"code": "const control = D.objects.new('Controls_PY', null);\n\
+             C.scene.collection.objects.link(control);\n\
+             control['shift_x'] = 0.0;\n\
+             const hero = D.objects.get('Hero');\n\
+             const drive = hero.driver_add('location', 0);\n\
+             drive.driver.type = 'SCRIPTED';\n\
+             drive.driver.expression = 'v';\n\
+             const variable = drive.driver.variables.new();\n\
+             variable.name = 'v';\n\
+             variable.type = 'SINGLE_PROP';\n\
+             variable.targets[0].id = control;\n\
+             variable.targets[0].data_path = '[\"shift_x\"]';\n\
+             return true;"}),
     );
     let before_py_cp = h.render_to("09b_before_py_cp", 1, 320, 180);
     h.ok(

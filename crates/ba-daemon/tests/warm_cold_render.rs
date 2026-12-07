@@ -108,36 +108,30 @@ fn a_warm_render_equals_a_cold_render_after_the_object_set_changed() {
     call(&warm, "session.reset", json!({"width": 32, "height": 18}));
     call(
         &warm,
-        "render.configure",
-        json!({"engine": "CYCLES", "samples": 4, "view_transform": "Standard"}),
-    );
-    for (path, value) in [
-        ("scene.cycles.use_denoising", json!(false)),
-        ("scene.cycles.seed", json!(0)),
-        ("scene.cycles.use_animated_seed", json!(false)),
-        ("scene.render.dither_intensity", json!(0.0)),
-    ] {
-        call(&warm, "rna.set", json!({"path": path, "value": value}));
-    }
-    call(
-        &warm,
-        "camera.configure",
-        json!({"name": "Cam", "location": [5.0, -5.0, 3.5], "look_at": [0.0, 0.0, 0.0], "set_active": true}),
-    );
-    call(
-        &warm,
-        "object.create",
-        json!({"type": "monkey", "name": "Base"}),
-    );
-    call(
-        &warm,
-        "light.configure",
-        json!({"name": "Key", "light_type": "POINT", "energy": 800.0, "location": [3.0, -2.0, 4.0]}),
-    );
-    call(
-        &warm,
-        "world.configure",
-        json!({"color": [0.05, 0.06, 0.08]}),
+        "script.run",
+        json!({"code": "const sc = C.scene;\n\
+            sc.render.engine = 'CYCLES';\n\
+            sc.cycles.samples = 4;\n\
+            sc.view_settings.view_transform = 'Standard';\n\
+            sc.cycles.use_denoising = false;\n\
+            sc.cycles.seed = 0;\n\
+            sc.cycles.use_animated_seed = false;\n\
+            sc.render.dither_intensity = 0.0;\n\
+            const cam = D.objects.new('Cam', D.cameras.new('Cam'));\n\
+            C.scene.collection.objects.link(cam);\n\
+            cam.location = [5, -5, 3.5];\n\
+            cam.rotation_euler = Vector([0, 0, 0]).sub(cam.location).to_track_quat('-Z', 'Y').to_euler();\n\
+            sc.camera = cam;\n\
+            bpy.ops.mesh.primitive_monkey_add();\n\
+            C.active_object.name = 'Base';\n\
+            const key = D.objects.new('Key', D.lights.new('Key', 'POINT'));\n\
+            C.scene.collection.objects.link(key);\n\
+            key.data.energy = 800;\n\
+            key.location = [3, -2, 4];\n\
+            if (!sc.world) sc.world = D.worlds.new('World');\n\
+            sc.world.use_nodes = true;\n\
+            sc.world.node_tree.nodes.get('Background').inputs.get('Color').default_value = [0.05, 0.06, 0.08, 1];\n\
+            return true;"}),
     );
 
     // The trigger: a render, then the only mesh hidden and a second light added, a second render
@@ -145,21 +139,27 @@ fn a_warm_render_equals_a_cold_render_after_the_object_set_changed() {
     render(&warm, &tmp.0.join("r1.png"));
     call(
         &warm,
-        "object.set",
-        json!({"name": "Base", "hide_render": true}),
+        "script.run",
+        json!({"code": "D.objects.get('Base').hide_render = true;\nreturn true;"}),
     );
     call(
         &warm,
-        "light.configure",
-        json!({"name": "L0", "light_type": "POINT", "energy": 100.0, "color": [0.1, 0.1, 0.1],
-               "location": [3.0, 0.0, 0.0], "look_at": [0.0, 0.0, 0.0]}),
+        "script.run",
+        json!({"code": "const light = D.objects.new('L0', D.lights.new('L0', 'POINT'));\n\
+            C.scene.collection.objects.link(light);\n\
+            light.data.energy = 100;\n\
+            light.data.color = [0.1, 0.1, 0.1];\n\
+            light.location = [3, 0, 0];\n\
+            return true;"}),
     );
     render(&warm, &tmp.0.join("r2.png"));
     call(
         &warm,
-        "object.create",
-        json!({"type": "cube", "name": "O1", "location": [0.0, 0.0, 0.0], "scale": [0.3, 0.3, 0.3],
-               "smooth": false}),
+        "script.run",
+        json!({"code": "bpy.ops.mesh.primitive_cube_add({size: 2});\n\
+            C.active_object.name = 'O1';\n\
+            C.active_object.scale = [0.3, 0.3, 0.3];\n\
+            return true;"}),
     );
 
     let warm_path = tmp.0.join("warm.png");
@@ -172,8 +172,8 @@ fn a_warm_render_equals_a_cold_render_after_the_object_set_changed() {
     call(&cold, "session.open", json!({"path": &blend}));
     call(
         &cold,
-        "rna.set",
-        json!({"path": "scene.cycles.device", "value": "CPU"}),
+        "script.run",
+        json!({"code": "C.scene.cycles.device = 'CPU';\nreturn C.scene.cycles.device;"}),
     );
     let (cold_width, cold_px) = render(&cold, &tmp.0.join("cold.png"));
 

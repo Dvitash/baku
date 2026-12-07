@@ -1,7 +1,6 @@
 //! Spatial queries over several frames: camera.fit across a frame range (one camera for the
-//! union, per-frame report), exact (evaluated vertex) fitting against camera.project exact,
-//! camera.project (with and without objects) through marker-bound cameras, and object.drop on an object
-//! already resting. GPU-free.
+//! union, per-frame report), exact (evaluated vertex) fitting against camera.project exact, and
+//! camera.project (with and without objects) through marker-bound cameras. GPU-free.
 //!
 //! The ball's keys are written through the bpy binding in `script.run` (cargo feature
 //! "script"), so the whole file needs it.
@@ -43,8 +42,18 @@ impl T {
 
     fn reset_cam(&mut self) {
         self.ok(
-            "camera.configure",
-            json!({"name": "Cam", "location": [0.0, -10.0, 0.0], "look_at": [0.0, 0.0, 0.0], "lens": 50.0, "set_active": true}),
+            "script.run",
+            json!({"code": r#"let ob = D.objects.get("Cam");
+if (ob === null) {
+  ob = D.objects.new("Cam", D.cameras.new("Cam"));
+  C.scene.collection.objects.link(ob);
+}
+ob.location = [0, -10, 0];
+ob.rotation_euler = Vector([0, 0, 0]).sub(ob.location).to_track_quat("-Z", "Y").to_euler();
+ob.data.type = "PERSP";
+ob.data.lens = 50;
+C.scene.camera = ob;
+return true;"#}),
         );
     }
 }
@@ -88,23 +97,24 @@ fn spatial_queries_across_frames_and_marker_cameras() {
     };
     t.ok("session.reset", json!({}));
     t.ok(
-        "render.configure",
-        json!({"width": 1920, "height": 1080, "percentage": 50}),
+        "script.run",
+        json!({"code": r#"C.scene.render.resolution_x = 1920;
+C.scene.render.resolution_y = 1080;
+C.scene.render.resolution_percentage = 50;
+await bpy.ops.mesh.primitive_uv_sphere_add({radius: 1});
+C.view_layer.objects.active.name = "Ball";
+return true;"#}),
     );
     t.reset_cam();
     // A unit-radius ball moving from x=-2 (frame 1) to x=+2 (frame 48).
-    t.ok(
-        "object.create",
-        json!({"type": "uv_sphere", "name": "Ball"}),
-    );
     // Keys are written through the bpy binding, so this test needs script.run.
     t.ok(
         "script.run",
         key_two("Ball", "location", 0, [(1.0, -2.0), (48.0, 2.0)]),
     );
     t.ok(
-        "rna.set",
-        json!({"path": "scene.frame_current", "value": 1}),
+        "script.run",
+        json!({"code": "C.scene.frame_current = 1; return true;"}),
     );
     let ends = json!({"frame_start": 1, "frame_end": 48, "frame_step": 47});
     let with = |extra: Value| {
@@ -305,16 +315,16 @@ fn spatial_queries_across_frames_and_marker_cameras() {
     // --- Marker-bound cameras: frames from 30 on render through Far.
     t.reset_cam();
     t.ok(
-        "camera.configure",
-        json!({"name": "Far", "location": [0.0, -25.0, 3.0], "look_at": [0.0, 0.0, 0.0], "lens": 35.0}),
-    );
-    t.ok(
-        "marker.add",
-        json!({"name": "A", "frame": 1, "camera": "Cam"}),
-    );
-    t.ok(
-        "marker.add",
-        json!({"name": "B", "frame": 30, "camera": "Far"}),
+        "script.run",
+        json!({"code": r#"const cam = D.cameras.new("Far");
+const far = D.objects.new("Far", cam);
+far.location = [0, -25, 3];
+far.rotation_euler = Vector([0, 0, 0]).sub(far.location).to_track_quat("-Z", "Y").to_euler();
+cam.lens = 35;
+C.scene.collection.objects.link(far);
+C.scene.timeline_markers.new("A", {frame: 1}).camera = D.objects.get("Cam");
+C.scene.timeline_markers.new("B", {frame: 30}).camera = far;
+return true;"#}),
     );
     let p = t.ok(
         "camera.project",
@@ -351,17 +361,4 @@ fn spatial_queries_across_frames_and_marker_cameras() {
     let fit = t.ok("camera.fit", json!({"objects": ["Ball"], "frame": 40}));
     assert_eq!(fit["camera"], "Far");
     assert!(fit.get("per_frame").is_none());
-
-    // --- object.drop on an object that already rests: not moved.
-    t.ok("object.create", json!({"type": "plane", "name": "Ground", "location": [0.0, 0.0, -3.0], "scale": [20.0, 20.0, 1.0]}));
-    t.ok("object.create", json!({"type": "cube", "name": "Crate", "location": [5.0, 5.0, 4.0], "scale": [0.5, 0.5, 0.5]}));
-    let d = t.ok("object.drop", json!({"name": "Crate"}));
-    assert_eq!(d["moved"], true);
-    close(&d["location_after"][2], -2.5, 1e-4, "Crate rests on Ground");
-    t.state.dirty = false;
-    let d = t.ok("object.drop", json!({"name": "Crate"}));
-    assert_eq!(d["moved"], false, "{d}");
-    assert_eq!(d["reason"], "already resting on the surface below");
-    assert_eq!(d["delta"], json!([0.0, 0.0, 0.0]));
-    assert_eq!(d["hit"]["object"], "Ground");
 }

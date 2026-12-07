@@ -16,7 +16,81 @@ use serde_json::{Value, json};
 /// Builds the library: a rigged character collection (armature with an action, a mesh with an
 /// armature modifier, vertex groups, a material and a constraint, a driver reading a control
 /// custom property), a light, and three data-blocks marked as assets in one catalog.
-const BUILD_LIBRARY: &str = "const out = {};\nawait ba.session.reset({});\nconst coll = D.collections.new('HeroRig');\nC.scene.collection.children.link(coll);\nconst arm = D.armatures.new('HeroArm');\nconst hero = D.objects.new('Hero', arm);\ncoll.objects.link(hero);\nawait ba.armature.bones({object: 'Hero', bones: [\n  {name: 'root', head: [0, 0, 0], tail: [0, 0, 1]},\n  {name: 'spine', head: [0, 0, 1], tail: [0, 0, 2], parent: 'root', connect: true},\n]});\nawait ba.object.create({type: 'cube', name: 'HeroBody'});\nconst body = D.objects.get('HeroBody');\nC.scene.collection.objects.unlink(body);\ncoll.objects.link(body);\nbody.parent = hero;\nconst md = body.modifiers.new('Armature', 'ARMATURE');\nmd.object = hero;\nawait ba.mesh.vertex_groups({object: 'HeroBody', groups: [{name: 'spine', indices: [0, 1, 2, 3, 4, 5, 6, 7], weights: 1}]});\nawait ba.material.create({name: 'HeroSkin', base_color: [0.8, 0.4, 0.2, 1.0]});\nawait ba.material.assign({object: 'HeroBody', material: 'HeroSkin'});\nawait ba.constraint.add({object: 'HeroBody', type: 'COPY_ROTATION', target: 'Hero', name: 'FollowRig'});\nconst pb = hero.pose.bones.get('spine');\npb.rotation_mode = 'XYZ';\npb.rotation_euler = [0, 0, 0];\npb.keyframe_insert('rotation_euler', {frame: 1});\npb.rotation_euler = [0.6, 0, 0];\npb.keyframe_insert('rotation_euler', {frame: 12});\nhero.animation_data.action.name = 'HeroWave';\nawait ba.rig.define_controls({object: 'Hero', controls: [{name: 'lift', default: 0.5, min: 0, max: 2}]});\nhero['rig_version'] = '1.2';\nhero['limits'] = [1, 2, 3];\nawait ba.rig.drive({object: 'HeroBody', data_path: 'location', index: 2, expression: 'lift * 2',\n  variables: [{name: 'lift', type: 'SINGLE_PROP', target: 'Hero', data_path: '[\"lift\"]'}]});\nconst ld = D.lights.new('KeyLightData', 'AREA');\nld.energy = 500;\nconst lo = D.objects.new('KeyLight', ld);\ncoll.objects.link(lo);\n// Catalogs live beside the file, so the library gets its path first.\nawait ba.session.save({path: params.path});\nfunction mark(id, description) {\n  const catalog = D.libraries.catalog(id, 'character/hero');\n  id.asset_data.description = description;\n  id.asset_data.author = 'test';\n  return catalog;\n}\nout.catalog = mark(coll, 'Rigged hero character');\nmark(D.materials.get('HeroSkin'), 'Hero skin shader');\nmark(lo, 'Area key light');\nD.materials.get('HeroSkin').asset_data.tags.new('skin');\nout.saved = await ba.session.save({path: params.path});\nreturn out;";
+const BUILD_LIBRARY: &str = r#"const out = {};
+await ba.session.reset({});
+const coll = D.collections.new('HeroRig');
+C.scene.collection.children.link(coll);
+const arm = D.armatures.new('HeroArm');
+const hero = D.objects.new('Hero', arm);
+coll.objects.link(hero);
+C.view_layer.objects.active = hero;
+hero.select_set(true);
+await bpy.ops.object.mode_set({mode: 'EDIT'}, {object: hero});
+const root = arm.edit_bones.new('root');
+root.head = [0, 0, 0];
+root.tail = [0, 0, 1];
+const spine = arm.edit_bones.new('spine');
+spine.head = [0, 0, 1];
+spine.tail = [0, 0, 2];
+spine.parent = root;
+spine.use_connect = true;
+await bpy.ops.object.mode_set({mode: 'OBJECT'}, {object: hero});
+const bodyMesh = D.meshes.new('HeroBodyMe');
+bodyMesh.from_pydata([[-1, -1, -1], [1, -1, -1], [1, 1, -1], [-1, 1, -1],
+                      [-1, -1, 1], [1, -1, 1], [1, 1, 1], [-1, 1, 1]], [],
+                     [[0, 1, 2, 3], [4, 7, 6, 5], [0, 4, 5, 1], [1, 5, 6, 2],
+                      [2, 6, 7, 3], [3, 7, 4, 0]]);
+const body = D.objects.new('HeroBody', bodyMesh);
+coll.objects.link(body);
+body.parent = hero;
+const md = body.modifiers.new('Armature', 'ARMATURE');
+md.object = hero;
+body.vertex_groups.new({name: 'spine'});
+await bulk.vertex_groups({object: 'HeroBody', groups: [{name: 'spine', indices: new Int32Array([0, 1, 2, 3, 4, 5, 6, 7]), weights: 1}]});
+const skin = D.materials.new('HeroSkin');
+skin.use_nodes = true;
+skin.node_tree.nodes.get('Principled BSDF').inputs.get('Base Color').default_value = [0.8, 0.4, 0.2, 1.0];
+bodyMesh.materials.append(skin);
+const follow = body.constraints.new('COPY_ROTATION');
+follow.name = 'FollowRig';
+follow.target = hero;
+const pb = hero.pose.bones.get('spine');
+pb.rotation_mode = 'XYZ';
+pb.rotation_euler = [0, 0, 0];
+pb.keyframe_insert('rotation_euler', {frame: 1});
+pb.rotation_euler = [0.6, 0, 0];
+pb.keyframe_insert('rotation_euler', {frame: 12});
+hero.animation_data.action.name = 'HeroWave';
+hero['lift'] = 0.5;
+hero.id_properties_ui('lift').update({min: 0.0, max: 2.0});
+hero['rig_version'] = '1.2';
+hero['limits'] = [1, 2, 3];
+const drive = body.driver_add('location', 2);
+drive.driver.type = 'SCRIPTED';
+drive.driver.expression = 'lift * 2';
+const variable = drive.driver.variables.new();
+variable.name = 'lift';
+variable.type = 'SINGLE_PROP';
+variable.targets[0].id = hero;
+variable.targets[0].data_path = '["lift"]';
+const ld = D.lights.new('KeyLightData', 'AREA');
+ld.energy = 500;
+const lo = D.objects.new('KeyLight', ld);
+coll.objects.link(lo);
+// Catalogs live beside the file, so the library gets its path first.
+await ba.session.save({path: params.path});
+function mark(id, description) {
+  const catalog = D.libraries.catalog(id, 'character/hero');
+  id.asset_data.description = description;
+  id.asset_data.author = 'test';
+  return catalog;
+}
+out.catalog = mark(coll, 'Rigged hero character');
+mark(D.materials.get('HeroSkin'), 'Hero skin shader');
+mark(lo, 'Area key light');
+D.materials.get('HeroSkin').asset_data.tags.new('skin');
+out.saved = await ba.session.save({path: params.path});
+return out;"#;
 
 /// What must survive an append: the rig, its action, the driver, the constraint and the
 /// custom properties.
@@ -39,9 +113,6 @@ impl<'a> Session<'a> {
             state: SessionState::new("teartest-asset-library"),
             cfg: BaConfig::default(),
         };
-        session.state.python_calls.log = std::env::temp_dir()
-            .join(format!("ba-asset-library-{}", std::process::id()))
-            .join("python-calls.jsonl");
         session.ok("session.reset", json!({}));
         session
     }
@@ -669,8 +740,18 @@ fn catalogs_are_assigned_by_path(s: &mut Session<'_>, dir: &std::path::Path) {
 
     s.ok("session.reset", json!({}));
     let marked = s.script(
-        "await ba.object.create({type: 'cube', name: 'Crate'});
-         await ba.object.create({type: 'cylinder', name: 'Barrel'});
+        "const crateMesh = D.meshes.new('CrateMe');
+         crateMesh.from_pydata([[-1, -1, -1], [1, -1, -1], [1, 1, -1], [-1, 1, -1],
+                                [-1, -1, 1], [1, -1, 1], [1, 1, 1], [-1, 1, 1]], [],
+                               [[0, 1, 2, 3], [4, 7, 6, 5], [0, 4, 5, 1], [1, 5, 6, 2],
+                                [2, 6, 7, 3], [3, 7, 4, 0]]);
+         C.scene.collection.objects.link(D.objects.new('Crate', crateMesh));
+         const barrelMesh = D.meshes.new('BarrelMe');
+         barrelMesh.from_pydata([[-1, -1, -1], [1, -1, -1], [1, 1, -1], [-1, 1, -1],
+                                 [-1, -1, 1], [1, -1, 1], [1, 1, 1], [-1, 1, 1]], [],
+                                [[0, 1, 2, 3], [4, 7, 6, 5], [0, 4, 5, 1], [1, 5, 6, 2],
+                                 [2, 6, 7, 3], [3, 7, 4, 0]]);
+         C.scene.collection.objects.link(D.objects.new('Barrel', barrelMesh));
          const out = {};
          try { D.libraries.catalog(D.objects.get('Crate'), 'prop/set/crate'); } catch (e) { out.unsaved = String(e); }
          await ba.session.save({path: params.path});

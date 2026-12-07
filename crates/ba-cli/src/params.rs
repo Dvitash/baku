@@ -1101,14 +1101,10 @@ mod tests {
         let hint = err.fix_hint.clone().unwrap_or_default();
         assert!(!hint.contains("use one of: path,"), "{err:?}");
 
-        let spec = ba_spec::SpecRegistry::find_command("nodegraph.inspect").unwrap();
-        let err = coerce_params(
-            &spec,
-            &tokens(&["--target_type", "material", "--target_name", "Foo"]),
-        )
-        .unwrap_err();
+        let spec = ba_spec::SpecRegistry::find_command("scene.object_inspect").unwrap();
+        let err = coerce_params(&spec, &tokens(&["--framez", "10"])).unwrap_err();
         assert!(
-            err.message.ends_with("(did you mean target?)"),
+            err.message.ends_with("(did you mean frame or frames?)"),
             "{}",
             err.message
         );

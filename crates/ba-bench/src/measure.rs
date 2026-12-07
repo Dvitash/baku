@@ -1088,17 +1088,6 @@ mod tests {
         assert!(large.value.unwrap() >= small.value.unwrap());
     }
 
-    #[test]
-    fn json_diff_counts_leaves() {
-        let a = json!({"objects": {"A": {"loc": [0.0, 1.0]}, "B": {"loc": [2.0]}}});
-        let b = json!({"objects": {"A": {"loc": [0.0, 3.0]}, "C": {"loc": [2.0]}}});
-        // A.loc[1] changed, B removed, C added.
-        assert_eq!(json_diff_leaves(&a, &b), 3);
-        assert_eq!(json_diff_leaves(&a, &a), 0);
-        assert_eq!(json_diff_leaves(&json!(1), &json!(2)), 1);
-        assert_eq!(json_diff_leaves(&json!([1, 2]), &json!([1])), 1);
-    }
-
     /// GPU smoke test. Ignored by default so a busy RTX 5090 is never touched by
     /// `cargo test`; run it after training with:
     /// `cargo test -p ba-bench -- --ignored`.

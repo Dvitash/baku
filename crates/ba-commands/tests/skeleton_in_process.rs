@@ -18,7 +18,7 @@ fn in_process_skeleton_smoke_gpu_free() {
     let mut state = SessionState::new("test-skeleton");
     let mut cfg = BaConfig::default();
     assert_eq!(cfg.gpu, ba_protocol::GpuMode::Auto);
-    assert_eq!(cfg.pool_size, 0);
+    assert_eq!(cfg.gpu_slots, 2);
 
     let ping = handlers
         .dispatch(
@@ -61,8 +61,20 @@ fn in_process_skeleton_smoke_gpu_free() {
     let verts: [f32; 9] = [0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0, 0.0];
     eng.mesh_upload("Tri", &verts, &[0, 1, 2], &[3], true)
         .unwrap();
-    eng.custom_prop_set_f64("Tri", "jaw_open", 0.75).unwrap();
-    assert!((eng.custom_prop_get_f64("Tri", "jaw_open").unwrap() - 0.75).abs() < 1e-6);
+    #[cfg(feature = "script")]
+    {
+        let r = handlers
+            .dispatch(
+                "script.run",
+                &json!({"code": "const o = D.objects.get('Tri'); o['jaw_open'] = 0.75; return o['jaw_open'];"}),
+                &eng,
+                &mut state,
+                &mut cfg,
+                &specs,
+            )
+            .unwrap();
+        assert!((r["result"].as_f64().unwrap() - 0.75).abs() < 1e-6);
+    }
 
     let tmp = std::env::temp_dir().join("ba_rs_skeleton_test.blend");
     let saved = handlers
@@ -91,21 +103,11 @@ fn in_process_skeleton_smoke_gpu_free() {
 
     if let Some(scene) = test_scene() {
         let count = eng.file_open(&scene, false).unwrap();
-        let digest: serde_json::Value =
-            serde_json::from_str(&eng.scene_state_digest_json().unwrap()).unwrap();
-        let objs = digest["objects"].as_object().unwrap();
-        assert_eq!(objs.len(), count as usize, "digest covers every object");
-        let total_drivers: usize = objs
-            .values()
-            .map(|o| o["drivers"].as_array().map(|a| a.len()).unwrap_or(0))
-            .sum();
-        let total_fcurves: usize = objs
-            .values()
-            .map(|o| o["fcurves"].as_array().map(|a| a.len()).unwrap_or(0))
-            .sum();
-        eprintln!(
-            "BA_TEST_SCENE: {count} objects, {total_drivers} drivers, {total_fcurves} fcurves"
-        );
+        let inspected: serde_json::Value =
+            serde_json::from_str(&eng.scene_inspect_json().unwrap()).unwrap();
+        let objs = inspected["objects"].as_array().unwrap();
+        assert_eq!(objs.len(), count as usize, "inspect covers every object");
+        eprintln!("BA_TEST_SCENE: {count} objects");
     }
 }
 

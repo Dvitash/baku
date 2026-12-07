@@ -44,27 +44,29 @@ fn short_describe_shows_where_the_output_goes() {
 
 #[test]
 fn an_unknown_key_is_not_suggested_to_the_caller_who_gave_it() {
-    // target_type is required and already given, so the only useful suggestion is target.
-    let schema = SpecRegistry::find_command("nodegraph.inspect")
+    // camera is given, so a misspelt camera parameter is not suggested back as camera.
+    let schema = SpecRegistry::find_command("camera.project")
         .unwrap()
         .params_schema;
-    let params = json!({"target_type": "material", "target_name": "Foo"});
+    let params = json!({"camera": "Cam", "object": ["Hero"]});
     assert_eq!(
         ba_spec::validate_params(&params, &schema),
-        vec!["params.target_name: unexpected parameter (did you mean target?)"]
+        vec!["params.object: unexpected parameter (did you mean objects?)"]
     );
-    // The fix is the corrected call, not a second target_type.
+    // The fix is the corrected call, not a second camera.
     assert_eq!(
-        ba_spec::fix_for("nodegraph.inspect", &params, &schema).unwrap()["params"],
-        json!({"target_type": "material", "target": "Foo"})
+        ba_spec::fix_for("camera.project", &params, &schema).unwrap()["params"],
+        json!({"camera": "Cam", "objects": ["Hero"]})
     );
-    let error = ba_spec::check("nodegraph.inspect", &params, &schema).unwrap_err();
+    let error = ba_spec::check("camera.project", &params, &schema).unwrap_err();
     assert!(
-        error.message.contains("did you mean target?"),
+        error.message.contains("did you mean objects?"),
         "{}",
         error.message
     );
-    assert!(!error.hint.contains("target_type"), "{}", error.hint);
+    // The hint names the command (camera.project) but must not offer the camera parameter.
+    let hint = error.hint.replace("camera.project", "");
+    assert!(!hint.contains("camera"), "{}", error.hint);
 }
 
 #[test]

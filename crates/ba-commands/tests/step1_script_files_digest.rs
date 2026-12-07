@@ -30,9 +30,6 @@ impl<'a> Session<'a> {
             state: SessionState::new("teartest-step1-script-digest"),
             cfg: BaConfig::default(),
         };
-        session.state.python_calls.log = ba_protocol::platform::state_dir()
-            .join(format!("ba-step1-script-digest-{}", std::process::id()))
-            .join("python-calls.jsonl");
         session.ok("session.reset", json!({"width": 32, "height": 18}));
         session
     }
@@ -65,16 +62,37 @@ fn count(value: &Value, key: &str) -> u64 {
     value[key].as_u64().unwrap_or(0)
 }
 
+/// A cube to look at, a point light, a camera and a subdivision modifier, through the binding.
+const SETUP_LIGHT_CAMERA_MODIFIER: &str = r#"const me = D.meshes.new('BoxMe');
+me.from_pydata([[-1, -1, -1], [1, -1, -1], [1, 1, -1], [-1, 1, -1],
+                [-1, -1, 1], [1, -1, 1], [1, 1, 1], [-1, 1, 1]], [],
+               [[0, 1, 2, 3], [4, 7, 6, 5], [0, 4, 5, 1], [1, 5, 6, 2],
+                [2, 6, 7, 3], [3, 7, 4, 0]]);
+const box = D.objects.new('Box', me);
+C.scene.collection.objects.link(box);
+const light = D.lights.new('Key', 'POINT');
+light.energy = 100;
+C.scene.collection.objects.link(D.objects.new('Key', light));
+const camera = D.cameras.new('Cam');
+camera.lens = 50;
+const cameraObject = D.objects.new('Cam', camera);
+C.scene.collection.objects.link(cameraObject);
+cameraObject.location = [4, -4, 3];
+const smooth = box.modifiers.new('Smooth', 'SUBSURF');
+smooth.levels = 1;
+return 'set up';"#;
+
 #[test]
 fn removing_a_timeline_marker_reports_a_change() {
     shared_engine(false, |eng| {
         let mut s = Session::new(eng);
-        s.ok("object.create", json!({"type": "cube", "name": "Box"}));
-        s.ok("marker.add", json!({"name": "shot_a", "frame": 10}));
-        s.ok("marker.add", json!({"name": "shot_b", "frame": 20}));
+        s.ok(
+            "script.run",
+            json!({"code": "const me = D.meshes.new('BoxMe');\nme.from_pydata([[-1, -1, -1], [1, -1, -1], [1, 1, -1], [-1, 1, -1],\n                [-1, -1, 1], [1, -1, 1], [1, 1, 1], [-1, 1, 1]], [],\n               [[0, 1, 2, 3], [4, 7, 6, 5], [0, 4, 5, 1], [1, 5, 6, 2],\n                [2, 6, 7, 3], [3, 7, 4, 0]]);\nC.scene.collection.objects.link(D.objects.new('Box', me));\nC.scene.timeline_markers.new('shot_a', {frame: 10});\nC.scene.timeline_markers.new('shot_b', {frame: 20});"}),
+        );
         let out = s.ok(
             "script.run",
-            json!({"code": "await ba.marker.remove({name: 'shot_a'}); return 'removed'"}),
+            json!({"code": "C.scene.timeline_markers.remove(C.scene.timeline_markers.get('shot_a')); return 'removed'"}),
         );
         assert_eq!(out["result"], json!("removed"), "{out}");
         assert!(
@@ -93,22 +111,10 @@ fn removing_a_timeline_marker_reports_a_change() {
 fn light_camera_and_modifier_changes_report_a_change() {
     shared_engine(false, |eng| {
         let mut s = Session::new(eng);
-        s.ok("object.create", json!({"type": "cube", "name": "Box"}));
-        s.ok(
-            "light.configure",
-            json!({"name": "Key", "light_type": "POINT", "energy": 100.0}),
-        );
-        s.ok(
-            "camera.configure",
-            json!({"name": "Cam", "location": [4.0, -4.0, 3.0], "look_at": [0.0, 0.0, 1.0], "lens": 50.0}),
-        );
-        s.ok(
-            "modifier.add",
-            json!({"object": "Box", "type": "SUBSURF", "name": "Smooth", "props": {"levels": 1}}),
-        );
+        s.ok("script.run", json!({"code": SETUP_LIGHT_CAMERA_MODIFIER}));
         let out = s.ok(
             "script.run",
-            json!({"code": "await ba.light.configure({name: 'Key', energy: 500});\nawait ba.camera.configure({name: 'Cam', lens: 85});\nawait ba.modifier.set({object: 'Box', name: 'Smooth', props: {levels: 3}});\nreturn 'tuned'"}),
+            json!({"code": "D.lights['Key'].energy = 500;\nD.cameras['Cam'].lens = 85;\nD.objects['Box'].modifiers['Smooth'].levels = 3;\nreturn 'tuned'"}),
         );
         assert_eq!(out["result"], json!("tuned"), "{out}");
         let changed = &out["changed"];
@@ -127,7 +133,10 @@ fn light_camera_and_modifier_changes_report_a_change() {
 fn a_read_only_script_reports_no_changes() {
     shared_engine(false, |eng| {
         let mut s = Session::new(eng);
-        s.ok("object.create", json!({"type": "empty", "name": "Before"}));
+        s.ok(
+            "script.run",
+            json!({"code": "C.scene.collection.objects.link(D.objects.new('Before', null));"}),
+        );
         let out = s.ok(
             "script.run",
             json!({"code": "return (await ba.scene.inspect({})).objects.length"}),
@@ -154,14 +163,9 @@ fn files_include_written_outputs_and_exclude_inputs() {
             .output()
             .is_ok_and(|out| out.status.success());
 
-        s.ok("object.create", json!({"type": "cube", "name": "Box"}));
         s.ok(
-            "camera.configure",
-            json!({"name": "Cam", "location": [4.0, -4.0, 3.0], "look_at": [0.0, 0.0, 1.0], "set_active": true}),
-        );
-        s.ok(
-            "render.configure",
-            json!({"engine": "CYCLES", "samples": 1}),
+            "script.run",
+            json!({"code": "const me = D.meshes.new('BoxMe');\nme.from_pydata([[-1, -1, -1], [1, -1, -1], [1, 1, -1], [-1, 1, -1],\n                [-1, -1, 1], [1, -1, 1], [1, 1, 1], [-1, 1, 1]], [],\n               [[0, 1, 2, 3], [4, 7, 6, 5], [0, 4, 5, 1], [1, 5, 6, 2],\n                [2, 6, 7, 3], [3, 7, 4, 0]]);\nconst box = D.objects.new('Box', me);\nC.scene.collection.objects.link(box);\nconst camera = D.cameras.new('Cam');\nconst cameraObject = D.objects.new('Cam', camera);\nC.scene.collection.objects.link(cameraObject);\ncameraObject.location = [4, -4, 3];\nC.scene.camera = cameraObject;\nC.scene.render.engine = 'CYCLES';\nC.scene.cycles.samples = 1;"}),
         );
         s.ok("session.save", json!({"path": theirs.to_str().unwrap()}));
 

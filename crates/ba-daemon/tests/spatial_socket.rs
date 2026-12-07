@@ -1,6 +1,6 @@
-//! Spatial queries over the daemon socket: camera.project, camera.fit, scene.raycast,
-//! object.drop and scene.overlaps answer through a real daemon, and their params are validated
-//! there. GPU-free: the daemon runs on this test's main thread with init_gpu = false.
+//! Spatial queries over the daemon socket: camera.project, camera.fit and scene.overlaps
+//! answer through a real daemon, and their params are validated there. GPU-free: the daemon
+//! runs on this test's main thread with init_gpu = false.
 
 use ba_daemon::ServerOptions;
 use ba_protocol::{ErrorCode, Request, Response, read_frame, write_frame};
@@ -69,18 +69,20 @@ fn client_scenario(socket: &Path) {
     ok(&mut s, "session.reset", json!({}));
     ok(
         &mut s,
-        "camera.configure",
-        json!({"name": "Cam", "location": [0.0, -10.0, 0.0], "look_at": [0.0, 0.0, 0.0], "set_active": true}),
-    );
-    ok(
-        &mut s,
-        "object.create",
-        json!({"type": "cube", "name": "Box"}),
-    );
-    ok(
-        &mut s,
-        "object.create",
-        json!({"type": "plane", "name": "Floor", "location": [0.0, 0.0, -4.0], "scale": [10.0, 10.0, 1.0]}),
+        "script.run",
+        json!({"code": "const cam = D.objects.new('Cam', D.cameras.new('Cam'));\n\
+            C.scene.collection.objects.link(cam);\n\
+            cam.location = [0, -10, 0];\n\
+            cam.rotation_euler = Vector([0, 0, 0]).sub(cam.location).to_track_quat('-Z', 'Y').to_euler();\n\
+            C.scene.camera = cam;\n\
+            bpy.ops.mesh.primitive_cube_add({size: 2});\n\
+            C.active_object.name = 'Box';\n\
+            bpy.ops.mesh.primitive_plane_add({size: 2});\n\
+            const floor = C.active_object;\n\
+            floor.name = 'Floor';\n\
+            floor.location = [0, 0, -4];\n\
+            floor.scale = [10, 10, 1];\n\
+            return true;"}),
     );
 
     let p = ok(&mut s, "camera.project", json!({"objects": ["Box"]}));
@@ -95,32 +97,14 @@ fn client_scenario(socket: &Path) {
     assert_eq!(fit["applied"], false);
     assert_eq!(fit["after"]["fill"], 0.5);
 
-    let hit = ok(
-        &mut s,
-        "scene.raycast",
-        json!({"origin": [0.0, 0.0, 5.0], "direction": [0.0, 0.0, -1.0]}),
-    );
-    assert_eq!(hit["object"], "Box");
-    assert_eq!(hit["distance"], 4.0);
-
-    let dropped = ok(&mut s, "object.drop", json!({"name": "Box"}));
-    assert_eq!(dropped["moved"], true);
-    assert_eq!(dropped["location_after"], json!([0.0, 0.0, -3.0]));
-
     let o = ok(&mut s, "scene.overlaps", json!({"exact": true}));
     assert_eq!(
         o["overlap_count"], 0,
-        "resting on the floor is touching, not intersecting"
+        "the box is above the floor, not intersecting it"
     );
 
     for (cmd, params, needle) in [
         ("camera.fit", json!({"fill": 0.5}), "objects"),
-        ("scene.raycast", json!({"origin": [0.0, 0.0]}), "origin"),
-        (
-            "object.drop",
-            json!({"name": "Box", "align_to_normal": "yes"}),
-            "align_to_normal",
-        ),
         ("camera.project", json!({"frame_step": 0}), "frame_step"),
     ] {
         let error = call(&mut s, cmd, params.clone())
@@ -149,10 +133,7 @@ fn spatial_queries_answer_on_the_socket() {
         token: None,
         gpu: false,
         idle_shutdown: Some(Duration::from_secs(1)),
-        pool_index: Some(1),
-        owner_pid: None,
         config_path: Some(root.join("config.json")),
-        prewarm_on_start: false,
         max_jobs_retained: 16,
         log_level: Some("error".to_string()),
     });

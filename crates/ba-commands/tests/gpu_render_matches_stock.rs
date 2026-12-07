@@ -6,6 +6,8 @@
 //!
 //! Run with the GPU free: cargo test -p ba-commands --test gpu_render_matches_stock -- --ignored
 
+#![cfg(feature = "script")]
+
 use ba_commands::{HandlerRegistry, SessionState};
 use ba_imaging::{PixelTolerance, diff_rgba8};
 use ba_protocol::BaConfig;
@@ -14,6 +16,43 @@ use blender_sys::BlenderEngine;
 use serde_json::{Value, json};
 use std::path::{Path, PathBuf};
 use std::process::Command;
+
+const SCENE: &str = r#"
+const sc = C.scene;
+sc.render.engine = 'BLENDER_EEVEE';
+sc.eevee.taa_render_samples = 4;
+sc.render.dither_intensity = 0.0;
+sc.view_settings.view_transform = 'Standard';
+const look = (ob, at) => {
+  const d = Vector(at).sub(ob.location);
+  const back = d.mul(-1 / d.length);
+  const right = Vector([0, 0, 1]).cross(back).normalized();
+  const up = back.cross(right);
+  ob.rotation_euler = Matrix([[right.x, up.x, back.x], [right.y, up.y, back.y], [right.z, up.z, back.z]]).to_euler('XYZ').toArray();
+};
+const cam = D.objects.new('Cam', D.cameras.new('Cam'));
+sc.collection.objects.link(cam);
+cam.location = [5.0, -5.0, 3.5];
+look(cam, [0, 0, 0]);
+sc.camera = cam;
+await bpy.ops.mesh.primitive_monkey_add();
+const base = C.active_object;
+base.name = 'Base';
+const key = D.lights.new('Key', 'POINT');
+const keyObject = D.objects.new('Key', key);
+sc.collection.objects.link(keyObject);
+key.energy = 800.0;
+keyObject.location = [3.0, -2.0, 4.0];
+if (!sc.world) sc.world = D.worlds.new('World');
+sc.world.use_nodes = true;
+const background = sc.world.node_tree.nodes.get('Background');
+background.inputs.get('Color').default_value = [0.05, 0.06, 0.08, 1];
+background.inputs.get('Strength').default_value = 1.0;
+const sub = base.modifiers.new('S', 'SUBSURF');
+sub.levels = 0;
+sub.render_levels = 2;
+return true;
+"#;
 
 fn read_rgba(path: &Path) -> (u32, Vec<u8>) {
     let img = image::open(path)
@@ -53,28 +92,7 @@ fn gpu_renders_match_stock_blender() {
     std::fs::create_dir_all(&dir).expect("mkdir");
 
     ok("session.reset", json!({"width": 32, "height": 18}));
-    ok(
-        "render.configure",
-        json!({"engine": "BLENDER_EEVEE", "samples": 4, "view_transform": "Standard"}),
-    );
-    ok(
-        "rna.set",
-        json!({"path": "scene.render.dither_intensity", "value": 0.0}),
-    );
-    ok(
-        "camera.configure",
-        json!({"name": "Cam", "location": [5.0, -5.0, 3.5], "look_at": [0.0, 0.0, 0.0], "set_active": true}),
-    );
-    ok("object.create", json!({"type": "monkey", "name": "Base"}));
-    ok(
-        "light.configure",
-        json!({"name": "Key", "light_type": "POINT", "energy": 800.0, "location": [3.0, -2.0, 4.0]}),
-    );
-    ok("world.configure", json!({"color": [0.05, 0.06, 0.08]}));
-    ok(
-        "modifier.add",
-        json!({"object": "Base", "type": "SUBSURF", "name": "S", "props": {"levels": 0, "render_levels": 2}}),
-    );
+    ok("script.run", json!({"code": SCENE}));
 
     let mut checked = 0;
     for (label, levels, render_levels, view) in [
@@ -83,10 +101,20 @@ fn gpu_renders_match_stock_blender() {
         ("agx_subsurf_1_1", 1, 1, "AgX"),
     ] {
         ok(
-            "modifier.set",
-            json!({"object": "Base", "name": "S", "props": {"levels": levels, "render_levels": render_levels}}),
+            "script.run",
+            json!({"code": format!(
+                "const sub = D.objects.get('Base').modifiers.get('S');\n\
+                 sub.levels = {levels};\n\
+                 sub.render_levels = {render_levels};\n\
+                 return true;"
+            )}),
         );
-        ok("render.configure", json!({"view_transform": view}));
+        ok(
+            "script.run",
+            json!({"code": format!(
+                "C.scene.view_settings.view_transform = '{view}'; return true;"
+            )}),
+        );
         for engine in ["BLENDER_EEVEE", "BLENDER_WORKBENCH"] {
             let tag = format!("{label}_{engine}");
             let ours = dir.join(format!("ours_{tag}.png"));
@@ -94,7 +122,12 @@ fn gpu_renders_match_stock_blender() {
                 "render.frame",
                 json!({"engine": engine, "frame": 1, "path": ours.to_string_lossy()}),
             );
-            ok("render.configure", json!({"engine": engine}));
+            ok(
+                "script.run",
+                json!({"code": format!(
+                    "C.scene.render.engine = '{engine}'; return true;"
+                )}),
+            );
             let blend = dir.join(format!("scene_{tag}.blend"));
             ok(
                 "session.save",

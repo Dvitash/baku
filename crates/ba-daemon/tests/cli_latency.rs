@@ -334,7 +334,7 @@ fn cli_and_mcp_submit_background_jobs() {
     assert_eq!(done["timed_out"], false, "{done}");
     assert_eq!(done["name"], "cli-bg", "{done}");
     assert_eq!(done["params"], json!({}), "job keys are stripped: {done}");
-    assert!(done["result"]["objects"].is_array(), "{done}");
+    assert!(done["result"]["counts"].is_object(), "{done}");
 
     // Synchronous calls may carry background=false; wrong types fail locally.
     let (code, sync) = ba_json(
@@ -343,7 +343,7 @@ fn cli_and_mcp_submit_background_jobs() {
         &["scene.inspect", "--json", r#"{"background": false}"#],
     );
     assert_eq!(code, 0, "{sync}");
-    assert!(sync["objects"].is_array(), "{sync}");
+    assert!(sync["counts"].is_object(), "{sync}");
     let (code, bad) = ba_json(
         &ba_bin,
         &daemon,
@@ -464,7 +464,7 @@ fn mcp_call(ba_bin: &Path, daemon: &DaemonGuard, tool: &str, arguments: &Value) 
 }
 
 #[test]
-fn invalid_driver_fix_hint_runs_verbatim_from_cli_and_mcp() {
+fn invalid_driver_repair_runs_from_cli_and_mcp() {
     let daemon_bin = PathBuf::from(env!("CARGO_BIN_EXE_ba-daemon"));
     let Some(ba_bin) = find_ba_cli(&daemon_bin) else {
         eprintln!("skipping: the ba binary is not built next to ba-daemon");
@@ -472,10 +472,21 @@ fn invalid_driver_fix_hint_runs_verbatim_from_cli_and_mcp() {
     };
     let daemon = DaemonGuard::start("drvfix");
     daemon.write_session_record();
-    let build = json!({"code": "const o = D.objects.new('Crate', null);\n\
-        C.scene.collection.objects.link(o);\no['lift'] = 0.5;\n\
-        await ba.rig.drive({object: 'Crate', data_path: 'location', index: 2,\n\
-          expression: 'lift', variables: [{name: 'lift', target: 'Crate', data_path: '[\"lift\"]'}]});\n\
+    // Crate.location[2] = lift, with the variable's target path misspelled, so scene.validate
+    // reports it as invalid_driver.
+    let build = json!({"code": "const mesh = D.meshes.new('CrateMesh');\n\
+        mesh.from_pydata([[0, 0, 0], [1, 0, 0], [1, 1, 0]], [], [[0, 1, 2]]);\n\
+        const o = D.objects.new('Crate', mesh);\n\
+        C.scene.collection.objects.link(o);\n\
+        o['lift'] = 0.5;\n\
+        const d = o.driver_add('location', 2).driver;\n\
+        d.type = 'SCRIPTED';\n\
+        d.expression = 'lift';\n\
+        const v = d.variables.new();\n\
+        v.name = 'lift';\n\
+        v.type = 'SINGLE_PROP';\n\
+        v.targets[0].id = o;\n\
+        v.targets[0].data_path = '[\"lfit\"]';\n\
         return true;"});
     let (code, built) = ba_json(
         &ba_bin,
@@ -483,18 +494,12 @@ fn invalid_driver_fix_hint_runs_verbatim_from_cli_and_mcp() {
         &["script.run", "--json", &build.to_string()],
     );
     assert_eq!(code, 0, "{built}");
-    let invalid_hint = || {
-        // Misspell the variable's data path: the same write the fix's own rna.set line undoes.
-        let misspell = json!({
-            "path": "objects[\"Crate\"].animation_data.drivers[0].driver.variables[0].targets[0].data_path",
-            "value": "[\"lfit\"]"
-        });
-        let (code, out) = ba_json(
-            &ba_bin,
-            &daemon,
-            &["rna.set", "--json", &misspell.to_string()],
-        );
-        assert_eq!(code, 0, "{out}");
+    assert_eq!(built["result"], true, "{built}");
+
+    // The hint names the driver target's RNA path and the binding it is repaired from; the
+    // old fix.cli line (rna.set) is gone with the command.
+    let target = "objects[\"Crate\"].animation_data.drivers[0].driver.variables[0].targets[0]";
+    let invalid_issue = || {
         let (_, report) = ba_json(&ba_bin, &daemon, &["scene.validate"]);
         report["issues"]
             .as_array()
@@ -513,54 +518,55 @@ fn invalid_driver_fix_hint_runs_verbatim_from_cli_and_mcp() {
             .filter(|i| i["code"] == "invalid_driver")
             .count()
     };
+    let misspell = json!({"code": "D.objects.get('Crate').animation_data.drivers[0].driver.variables[0].targets[0].data_path = '[\"lfit\"]';\nreturn true;"});
+    let repair = json!({"code": "D.objects.get('Crate').animation_data.drivers[0].driver.variables[0].targets[0].data_path = '[\"lift\"]';\nreturn true;"});
 
-    // CLI: the fix's "ba rna.set --json '...'" line, run by a shell exactly as printed.
-    let issue = invalid_hint();
-    let line = issue["fix"]["cli"].as_str().expect("fix.cli");
-    assert!(line.starts_with("ba rna.set --json '"), "{line}");
-    let path = format!(
-        "{}:{}",
-        ba_bin.parent().unwrap().display(),
-        std::env::var("PATH").unwrap_or_default()
+    // CLI: the hint names script.run and the RNA path; running the repair through the CLI
+    // clears the issue.
+    let issue = invalid_issue();
+    let hint = issue["fix_hint"].as_str().expect("fix_hint");
+    assert!(hint.contains("script.run"), "{hint}");
+    assert!(hint.contains(target), "{hint}");
+    assert!(issue.get("fix").is_none(), "{issue}");
+    let (code, out) = ba_json(
+        &ba_bin,
+        &daemon,
+        &["script.run", "--json", &repair.to_string()],
     );
-    let out = Command::new("sh")
-        .args(["-c", line])
-        .env("PATH", path)
-        .env("BLENDER_AGENT_SESSION", "lat-test")
-        .env("BLENDER_AGENT_RUNTIME_DIR", daemon.runtime_dir())
-        .stdin(Stdio::null())
-        .output()
-        .expect("run the hint's CLI line");
-    assert!(out.status.success(), "{line}: {out:?}");
-    let set: Value = serde_json::from_slice(&out.stdout).expect("rna.set JSON");
-    assert_eq!(set["value"], "[\"lift\"]", "{set}");
-    assert_eq!(set["driver"]["is_valid"], true, "{set}");
+    assert_eq!(code, 0, "{out}");
+    assert_eq!(out["result"], true, "{out}");
     assert_eq!(driver_issues(), 0);
 
-    // MCP: the hint's params object as the rna_set tool's arguments, unchanged; the hint has no
-    // CLI quoting and MCP's scene_validate drops fix.cli.
-    let issue = invalid_hint();
-    let hint = issue["fix_hint"].as_str().unwrap();
-    assert!(!hint.contains("--json"), "{hint}");
-    let start = hint.find("Send rna.set params ").expect("params") + "Send rna.set params ".len();
-    let end = start + hint[start..].find(". Then ").expect("params end");
-    let arguments: Value = serde_json::from_str(&hint[start..end]).expect("params JSON");
+    // MCP: invalidate again, then repair through the script_run tool the same way; the hint
+    // has no CLI quoting and scene_validate reports no invalid driver.
+    let (code, out) = ba_json(
+        &ba_bin,
+        &daemon,
+        &["script.run", "--json", &misspell.to_string()],
+    );
+    assert_eq!(code, 0, "{out}");
     let report = mcp_call(&ba_bin, &daemon, "scene_validate", &json!({}));
-    let fix = report["issues"]
+    let reported = report["issues"]
         .as_array()
         .unwrap()
         .iter()
         .find(|i| i["code"] == "invalid_driver")
-        .map(|i| i["fix"].clone())
         .unwrap_or_else(|| panic!("no invalid_driver: {report}"));
-    assert_eq!(
-        fix,
-        json!({"command": "rna.set", "params": arguments}),
+    let hint = reported["fix_hint"].as_str().expect("fix_hint");
+    assert!(hint.contains("script.run"), "{hint}");
+    assert!(!hint.contains("--json"), "{hint}");
+    let set = mcp_call(&ba_bin, &daemon, "script_run", &repair);
+    assert_eq!(set["result"], true, "{set}");
+    assert_eq!(driver_issues(), 0);
+    let report = mcp_call(&ba_bin, &daemon, "scene_validate", &json!({}));
+    assert!(
+        !report["issues"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|i| i["code"] == "invalid_driver"),
         "{report}"
     );
-    let set = mcp_call(&ba_bin, &daemon, "rna_set", &arguments);
-    assert_eq!(set["driver"]["is_valid"], true, "{set}");
-    assert_eq!(driver_issues(), 0);
 }
 
 /// A process that exited is gone or a zombie waiting for this test to reap it.

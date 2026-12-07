@@ -1,6 +1,6 @@
 //! Sessions get the GPU by default when the machine has a usable GPU device (config gpu =
-//! "auto"), BLENDER_AGENT_GPU and an explicit config gpu win, and session.info / session.ping /
-//! the python health block say why a session has no GPU.
+//! "auto"), BLENDER_AGENT_GPU and an explicit config gpu win, and session.info / session.ping
+//! say why a session has no GPU.
 //!
 //! The device probe is faked through BLENDER_AGENT_GPU_DEVICE_PROBE, so this runs the same on
 //! every machine. A GPU-enabled daemon initialises the GPU module lazily: nothing here renders,
@@ -84,23 +84,6 @@ fn gpu_is_on_by_default_when_a_device_exists_and_says_why_not() {
     assert_eq!(gpu["enabled"], false, "{gpu}");
     assert_eq!(gpu["backend"], "NONE");
     assert_eq!(gpu["reason"], "config gpu=auto: no usable GPU device");
-    // A Python run's health block reports the same state.
-    let script = root.join("probe.py");
-    std::fs::write(
-        &script,
-        "result = 1
-",
-    )
-    .unwrap();
-    let run = m
-        .call(
-            "no-device",
-            "python.run_file",
-            json!({"path": script.to_string_lossy()}),
-        )
-        .unwrap();
-    assert_eq!(run["health"]["gpu"]["enabled"], false, "{run}");
-    assert_eq!(run["health"]["gpu"]["reason"], gpu["reason"]);
     m.stop("no-device").unwrap();
 
     // auto with a device: the GPU, initialised lazily (no backend yet).

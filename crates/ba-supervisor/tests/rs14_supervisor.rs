@@ -1,4 +1,4 @@
-//! RS-14 supervisor, crash recovery, shared cache and warm worker pool tests.
+//! RS-14 supervisor, crash recovery and shared cache tests.
 //!
 //! All daemons here are a tiny in-process fake: the test binary re-executes
 //! itself with BA_FAKE_DAEMON=1 and serves the real ba_protocol framing, so the
@@ -10,9 +10,8 @@ use ba_supervisor::ba_protocol::{
 };
 use ba_supervisor::serde_json::{self, Value, json};
 use ba_supervisor::{
-    DaemonLauncher, PoolJob, SessionManager, SessionRecord, SessionState, SupervisorError,
-    WorkerPool, pid_alive, process_is_our_daemon, resolve_runtime_root, terminate_pid,
-    validate_session_id, wait_pid_exit,
+    DaemonLauncher, SessionManager, SessionRecord, SessionState, SupervisorError, pid_alive,
+    process_is_our_daemon, resolve_runtime_root, terminate_pid, validate_session_id, wait_pid_exit,
 };
 use std::ffi::OsString;
 use std::fs;
@@ -216,7 +215,7 @@ fn fake_handle(
                 object.insert("worker_pid".to_string(), json!(std::process::id()));
                 Response::ok(request.id.clone(), Value::Object(object), 0.0)
             }
-            "render.frame" | "render.sequence" | "pool.prewarm" => Response::ok(
+            "render.frame" | "render.sequence" => Response::ok(
                 request.id.clone(),
                 json!({"ok": true, "worker_session": session_id, "preset": "eevee_fast"}),
                 0.0,
@@ -1017,11 +1016,10 @@ fn concurrent_ensure_is_serialized_by_flock() {
 // ---------------------------------------------------------------------------
 
 #[test]
-fn daemon_receives_idle_timeout_cache_env_and_prewarm_flag() {
+fn daemon_receives_idle_timeout_and_cache_env() {
     let tmp = TempDir::new("argv");
     let argv_file = tmp.path().join("argv.json");
     let mut manager = test_manager(tmp.path());
-    manager.config.prewarm_shaders = true;
     manager.set_daemon_launcher(fake_launcher(Some(&argv_file)));
     let _guard = SessionCleanup {
         manager: manager.clone(),
@@ -1047,7 +1045,6 @@ fn daemon_receives_idle_timeout_cache_env_and_prewarm_flag() {
         "token must pass via env, not argv"
     );
     assert_eq!(value_after("--idle-shutdown"), Some("321"));
-    assert!(args.contains(&"--prewarm"));
     assert_eq!(
         payload["xdg_cache_home"].as_str(),
         Some(manager.shader_cache().root.to_string_lossy().as_ref())
@@ -1113,59 +1110,6 @@ fn missing_daemon_reports_actionable_error() {
     assert!(!manager.record_path("nodmn").unwrap().exists());
 }
 
-// ---------------------------------------------------------------------------
-// Warm worker pool
-// ---------------------------------------------------------------------------
-
-#[test]
-fn worker_pool_cold_start_vs_warm_reuse() {
-    let tmp = TempDir::new("pool");
-    let manager = test_manager(tmp.path());
-    let _guard = SessionCleanup {
-        manager: manager.clone(),
-    };
-    // One no-GPU test-double worker only; the GPU rule keeps real pools at 0.
-    let mut pool = WorkerPool::new(manager.clone(), 1);
-    assert!(!pool.gpu_enabled(), "GPU use must be opt-in");
-
-    let cold_started = Instant::now();
-    let status = pool.ensure().expect("cold pool ensure");
-    let cold_ms = cold_started.elapsed().as_secs_f64() * 1000.0;
-    assert_eq!(status.size, 1);
-    assert_eq!(status.ready, 1, "the worker must answer ping");
-    assert_eq!(status.workers.len(), 1);
-    assert!(!status.gpu);
-    let cold_pid = status.workers[0].status.pid.expect("worker pid");
-    assert!(pid_alive(cold_pid));
-    let boot_ms = status.workers[0]
-        .boot_ms
-        .expect("cold start records boot time");
-
-    let warm_started = Instant::now();
-    let warm = pool.ensure().expect("warm pool ensure");
-    let warm_ms = warm_started.elapsed().as_secs_f64() * 1000.0;
-    assert_eq!(
-        warm.workers[0].status.pid,
-        Some(cold_pid),
-        "warm ensure reuses the daemon"
-    );
-    assert_eq!(warm.ready, 1);
-
-    println!(
-        "RS14_COLD_WORKER_START_MS={cold_ms:.2} warm_reuse_ms={warm_ms:.2} worker_boot_ms={boot_ms:.2}"
-    );
-
-    // Scaling is tested with a second short-lived test double (still no GPU).
-    let scaled = pool.scale(2).expect("scale up");
-    assert_eq!(scaled.ready, 2);
-    let second_pid = scaled.workers[1].status.pid.expect("second pid");
-    let shrunk = pool.scale(1).expect("scale down");
-    assert_eq!(shrunk.size, 1);
-    wait_dead(second_pid);
-    assert_eq!(pool.shutdown().expect("shutdown"), 1);
-    assert_eq!(pool.status().ready, 0);
-}
-
 #[test]
 #[ignore = "starts one short-lived no-GPU ba-daemon; run manually after cargo build -p ba-daemon"]
 fn real_daemon_cold_vs_warm_boot() {
@@ -1199,223 +1143,6 @@ fn real_daemon_cold_vs_warm_boot() {
 }
 
 #[test]
-fn pool_defaults_to_zero_workers_and_gpu_off() {
-    let tmp = TempDir::new("pooldefault");
-    let manager = test_manager(tmp.path());
-    let _guard = SessionCleanup {
-        manager: manager.clone(),
-    };
-    let pool = WorkerPool::from_config(manager.clone());
-    assert_eq!(
-        pool.size(),
-        0,
-        "pool_size from config must not allocate workers"
-    );
-    assert!(!pool.gpu_enabled(), "GPU must be off by default");
-    assert_eq!(pool.status().ready, 0);
-    assert!(
-        manager.list_sessions().is_empty(),
-        "no daemon may be spawned"
-    );
-}
-
-#[test]
-fn worker_pool_parallel_chunks() {
-    let tmp = TempDir::new("pooljobs");
-    let manager = test_manager(tmp.path());
-    let _guard = SessionCleanup {
-        manager: manager.clone(),
-    };
-    // Two no-GPU test doubles: proves parallel dispatch without touching VRAM.
-    let mut pool = WorkerPool::new(manager.clone(), 2).with_prefix("render");
-
-    let results = pool
-        .run_chunks(
-            "test.echo",
-            &json!({"tag": "shot-a"}),
-            vec![
-                json!({"chunk": 0, "frame_start": 1, "frame_end": 4}),
-                json!({"chunk": 1, "frame_start": 5, "frame_end": 8}),
-                json!({"chunk": 2, "frame_start": 9, "frame_end": 12}),
-                json!({"chunk": 3, "frame_start": 13, "frame_end": 16}),
-            ],
-        )
-        .expect("run chunks");
-    assert_eq!(results.len(), 4);
-    assert!(
-        results.iter().all(|result| result.is_ok()),
-        "jobs: {results:?}"
-    );
-    let workers: Vec<usize> = results.iter().map(|result| result.worker).collect();
-    assert_eq!(workers, vec![0, 1, 0, 1]);
-    for (index, result) in results.iter().enumerate() {
-        let value = result.result.as_ref().unwrap();
-        assert_eq!(value["chunk"], index);
-        assert_eq!(value["tag"], "shot-a");
-        assert_eq!(value["worker_session"], format!("render-{}", index % 2));
-    }
-
-    let explicit = pool
-        .run_parallel(vec![
-            PoolJob::new("test.echo", json!({"n": 1})),
-            PoolJob::new("test.echo", json!({"n": 2})).on_worker(1),
-            PoolJob::new("test.echo", json!({"n": 3})).on_worker(1),
-        ])
-        .expect("explicit workers");
-    assert_eq!(
-        explicit.iter().map(|r| r.worker).collect::<Vec<_>>(),
-        vec![0, 1, 1]
-    );
-    assert_eq!(pool.shutdown().unwrap(), 2);
-}
-
-#[test]
-fn pool_gpu_policy_is_forwarded_to_workers() {
-    let tmp = TempDir::new("poolgpuenv");
-    let argv_file = tmp.path().join("argv.json");
-    let mut manager = test_manager(tmp.path());
-    manager.set_daemon_launcher(fake_launcher(Some(&argv_file)));
-    let _guard = SessionCleanup {
-        manager: manager.clone(),
-    };
-    let mut pool = WorkerPool::new(manager.clone(), 1);
-    pool.set_max_vram_mb(Some(4096));
-    pool.ensure().expect("pool ensure");
-    let payload: Value = serde_json::from_slice(&fs::read(&argv_file).unwrap()).unwrap();
-    assert_eq!(payload["pool_gpu"].as_str(), Some("0"));
-    assert_eq!(payload["max_vram_mb"].as_str(), Some("4096"));
-
-    assert_eq!(pool.shutdown().unwrap(), 1);
-    pool.set_gpu_enabled(true);
-    pool.ensure().expect("pool ensure with gpu");
-    let payload: Value = serde_json::from_slice(&fs::read(&argv_file).unwrap()).unwrap();
-    assert_eq!(payload["pool_gpu"].as_str(), Some("1"));
-    assert_eq!(pool.shutdown().unwrap(), 1);
-}
-
-#[test]
-fn prewarm_is_refused_while_gpu_is_reserved() {
-    let tmp = TempDir::new("poolgpuoff");
-    let manager = test_manager(tmp.path());
-    let _guard = SessionCleanup {
-        manager: manager.clone(),
-    };
-    let mut pool = WorkerPool::new(manager.clone(), 1);
-    let error = pool
-        .prewarm()
-        .expect_err("prewarm must be refused with GPU off");
-    assert!(matches!(error, SupervisorError::InvalidArgument(_)));
-    assert!(error.to_string().contains("reserved for training"));
-    assert!(
-        manager.list_sessions().is_empty(),
-        "refusal must not spawn a worker"
-    );
-}
-
-#[test]
-#[ignore = "needs GPU; run after training"]
-fn worker_pool_prewarms_shaders() {
-    let tmp = TempDir::new("poolprewarm");
-    let manager = test_manager(tmp.path());
-    let _guard = SessionCleanup {
-        manager: manager.clone(),
-    };
-    let mut pool = WorkerPool::new(manager.clone(), 1);
-    pool.set_gpu_enabled(true);
-    let report = pool.prewarm().expect("prewarm");
-    assert_eq!(report.workers.len(), 1);
-    assert!(
-        report.workers.iter().all(|worker| worker.ok),
-        "prewarm: {report:?}"
-    );
-    assert!(report.total_ms >= 0.0);
-    assert_eq!(report.workers[0].session_id, "pool-0");
-    assert_eq!(pool.shutdown().unwrap(), 1);
-}
-
-#[test]
-fn zero_size_pool_is_safe_and_jobs_are_rejected() {
-    let tmp = TempDir::new("poolzero");
-    let manager = test_manager(tmp.path());
-    let _guard = SessionCleanup {
-        manager: manager.clone(),
-    };
-    let mut pool = WorkerPool::new(manager, 0);
-    let status = pool.ensure().expect("empty pool");
-    assert_eq!(status.size, 0);
-    assert!(status.workers.is_empty());
-    let error = pool
-        .run_parallel(vec![PoolJob::new("session.ping", json!({}))])
-        .expect_err("no workers");
-    assert!(matches!(error, SupervisorError::InvalidArgument(_)));
-}
-
-#[test]
-fn stopping_an_owner_stops_its_workers_and_nobody_elses() {
-    let tmp = TempDir::new("poolowner");
-    let argv_file = tmp.path().join("argv.json");
-    let manager = test_manager(tmp.path());
-    let _guard = SessionCleanup {
-        manager: manager.clone(),
-    };
-    manager.start("boss").expect("owner session");
-    manager.start("bystander").expect("unrelated session");
-
-    let mut owned = manager.clone();
-    owned.owner = Some("boss".to_string());
-    owned.set_daemon_launcher(fake_launcher(Some(&argv_file)));
-    let mut pool = WorkerPool::new(owned, 2).with_prefix("boss.pool");
-    let status = pool.ensure().expect("workers");
-    assert_eq!(status.ready, 2);
-    let worker_pids: Vec<u32> = status
-        .workers
-        .iter()
-        .map(|w| w.status.pid.expect("worker pid"))
-        .collect();
-    assert_eq!(
-        manager.read_record("boss.pool-0").unwrap().owner.as_deref(),
-        Some("boss")
-    );
-    // Workers learn their slot from --pool-index (the last spawned one wrote argv.json).
-    let payload: Value = serde_json::from_slice(&fs::read(&argv_file).unwrap()).unwrap();
-    let args: Vec<String> = serde_json::from_value(payload["args"].clone()).unwrap();
-    let slot = arg_value(&args, "--pool-index").expect("--pool-index");
-    assert!(slot == "0" || slot == "1", "{args:?}");
-
-    // A worker of another owner, and a session whose name only looks like a worker.
-    let mut other = manager.clone();
-    other.owner = Some("bystander".to_string());
-    other.start("bystander.pool-0").expect("foreign worker");
-    manager
-        .start("boss.pool-9")
-        .expect("lookalike without owner");
-
-    assert!(manager.stop("boss").unwrap());
-    for pid in &worker_pids {
-        wait_dead(*pid);
-    }
-    assert!(manager.read_record("boss.pool-0").is_none());
-    assert!(manager.read_record("boss.pool-1").is_none());
-    for survivor in ["bystander", "bystander.pool-0", "boss.pool-9"] {
-        assert!(
-            manager.status(survivor).unwrap().healthy,
-            "{survivor} must keep running"
-        );
-    }
-
-    // Stopping an owner that is not running (crashed, or already gone) still stops its
-    // leftover workers.
-    let mut ghost = manager.clone();
-    ghost.owner = Some("ghost".to_string());
-    ghost.start("ghost.pool-0").expect("orphaned worker");
-    let orphan = manager.read_record("ghost.pool-0").unwrap().pid;
-    assert!(!manager.stop("ghost").unwrap());
-    wait_dead(orphan);
-    assert!(manager.status("bystander.pool-0").unwrap().healthy);
-    assert!(manager.status("boss.pool-9").unwrap().healthy);
-}
-
-#[test]
 fn stop_with_kill_never_signals_unrelated_reused_pid_and_no_kill_spares_workers() {
     let dir = TempDir::new("pid-reuse-and-no-kill");
     let manager = SessionManager::new(
@@ -1430,6 +1157,22 @@ fn stop_with_kill_never_signals_unrelated_reused_pid_and_no_kill_spares_workers(
         .spawn()
         .expect("spawn sleep");
     let foreign_pid = foreign.id();
+    // spawn returns once exec started, but /proc/<pid>/cmdline can still read empty for a
+    // moment while the new image is installed; record_running's start-time fallback would then
+    // take the live child for the daemon. Wait until the child's own argv is observable.
+    let argv = format!("/proc/{foreign_pid}/cmdline");
+    let exec_deadline = Instant::now() + Duration::from_secs(5);
+    loop {
+        let exec_done = std::fs::read_to_string(&argv).is_ok_and(|line| line.starts_with("sleep"));
+        if exec_done {
+            break;
+        }
+        assert!(
+            Instant::now() < exec_deadline,
+            "the foreign process never finished exec'ing"
+        );
+        std::thread::sleep(Duration::from_millis(1));
+    }
     std::fs::create_dir_all(&manager.sessions_dir).unwrap();
     let now = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)

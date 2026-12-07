@@ -349,9 +349,17 @@ impl Sdna {
 }
 
 /// Fields that only cache evaluation results: (struct, member, bits kept).
-const EVALUATION_FIELDS: [(&str, &str, u8); 6] = [
+const EVALUATION_FIELDS: [(&str, &str, u8); 11] = [
     ("Object", "base_flag", 0),
     ("Object", "base_local_view_bits", 0),
+    // A view-layer Base caches what the depsgraph last saw: every flag but the user's
+    // selection (bit 0) and the outliner's hide toggle (bit 8) is evaluation output, and the
+    // collection-derived flags, local-view and local-collection bits are runtime state.
+    ("Base", "flag", 0x01),
+    ("Base", "flag_from_collection", 0),
+    ("Base", "local_view_bits", 0),
+    ("Base", "local_collections_bits", 0),
+    ("LayerCollection", "runtime_flag", 0),
     ("ChannelDriver", "curval", 0),
     ("DriverVar", "curval", 0),
     // ME/CU_TEXSPACE_FLAG_AUTO_EVALUATED; the file SDNA still calls texspace_flag texflag

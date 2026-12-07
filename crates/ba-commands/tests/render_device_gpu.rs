@@ -6,6 +6,8 @@
 //!
 //! cargo test -p ba-commands --test render_device_gpu -- --ignored --test-threads=1
 
+#![cfg(feature = "script")]
+
 use ba_commands::{HandlerRegistry, SessionState};
 use ba_protocol::BaConfig;
 use ba_spec::SpecRegistry;
@@ -15,29 +17,27 @@ use std::time::{Duration, Instant};
 
 /// One emissive plane in front of a camera, black world: any render of it is bright.
 const SCENE: &str = r#"
-import bpy
-sc = bpy.context.scene
-for o in list(bpy.data.objects):
-    bpy.data.objects.remove(o, do_unlink=True)
-sc.world = sc.world or bpy.data.worlds.new("World")
-sc.world.use_nodes = True
-sc.world.node_tree.nodes["Background"].inputs["Strength"].default_value = 0.0
-me = bpy.data.meshes.new("Plane")
-me.from_pydata([(-6, -6, 0), (6, -6, 0), (6, 6, 0), (-6, 6, 0)], [], [(0, 1, 2, 3)])
-ob = bpy.data.objects.new("Plane", me)
-sc.collection.objects.link(ob)
-mat = bpy.data.materials.new("Emit")
-nt = mat.node_tree
-nt.nodes.clear()
-em = nt.nodes.new("ShaderNodeEmission")
-em.inputs["Strength"].default_value = 5.0
-out = nt.nodes.new("ShaderNodeOutputMaterial")
-nt.links.new(em.outputs[0], out.inputs[0])
-me.materials.append(mat)
-cam = bpy.data.objects.new("Cam", bpy.data.cameras.new("Cam"))
-sc.collection.objects.link(cam)
-cam.location = (0, 0, 10)
-sc.camera = cam
+const sc = C.scene;
+for (const o of [...D.objects]) D.objects.remove(o, {do_unlink: true});
+sc.world = sc.world || D.worlds.new("World");
+sc.world.use_nodes = true;
+sc.world.node_tree.nodes["Background"].inputs["Strength"].default_value = 0;
+const me = D.meshes.new("Plane");
+me.from_pydata([[-6, -6, 0], [6, -6, 0], [6, 6, 0], [-6, 6, 0]], [], [[0, 1, 2, 3]]);
+const ob = D.objects.new("Plane", me);
+sc.collection.objects.link(ob);
+const mat = D.materials.new("Emit");
+const nt = mat.node_tree;
+nt.nodes.clear();
+const em = nt.nodes.new("ShaderNodeEmission");
+em.inputs["Strength"].default_value = 5;
+const out = nt.nodes.new("ShaderNodeOutputMaterial");
+nt.links.new(em.outputs[0], out.inputs[0]);
+me.materials.append(mat);
+const cam = D.objects.new("Cam", D.cameras.new("Cam"));
+sc.collection.objects.link(cam);
+cam.location = [0, 0, 10];
+sc.camera = cam;
 "#;
 
 /// With every GPU slot held, device CPU renders at once (no slot, no admission wait) where the
@@ -73,18 +73,17 @@ fn a_cpu_render_in_a_gpu_session_needs_no_admission() {
     }
 
     ok!("session.reset", json!({"width": 64, "height": 36}));
-    let setup = eng.python_exec(SCENE).expect("scene setup");
-    assert!(!setup.contains("Traceback"), "scene setup failed: {setup}");
+    ok!("script.run", json!({"code": SCENE}));
     ok!(
-        "render.configure",
-        json!({"engine": "CYCLES", "samples": 1, "width": 64, "height": 36})
-    );
-    ok!(
-        "rna.set",
-        json!({"path": "scene.cycles.device", "value": "GPU"})
+        "script.run",
+        json!({"code": "const r = C.scene.render;\nr.engine = 'CYCLES';\nC.scene.cycles.samples = 1;\nr.resolution_x = 64;\nr.resolution_y = 36;\nC.scene.cycles.device = 'GPU'"})
     );
     let before = eng.cycles_get_device().expect("cycles device");
-    let scene_device = ok!("rna.get", json!({"path": "scene.cycles.device"}))["value"].clone();
+    let scene_device = ok!(
+        "script.run",
+        json!({"code": "return C.scene.cycles.device"})
+    )["result"]
+        .clone();
 
     let prefix = dir.join("gpu-slot");
     let _one = ba_supervisor::gpu_slot::try_acquire(&prefix, 2)
@@ -117,7 +116,10 @@ fn a_cpu_render_in_a_gpu_session_needs_no_admission() {
         "the session's Cycles device is restored"
     );
     assert_eq!(
-        ok!("rna.get", json!({"path": "scene.cycles.device"}))["value"],
+        ok!(
+            "script.run",
+            json!({"code": "return C.scene.cycles.device"})
+        )["result"],
         scene_device
     );
     let _ = std::fs::remove_dir_all(&dir);

@@ -71,20 +71,20 @@ fn one_of_needs_exactly_one_branch() {
 
 #[test]
 fn union_types_accept_every_member() {
+    // images takes one path or a list of paths.
     run(
-        "compositor.apply",
-        &[
-            "--json",
-            r#"{"links":[{"from_socket":0,"to_socket":"Image"}]}"#,
-        ],
+        "render.contact_sheet",
+        &["--json", r#"{"images":["/tmp/a.png","/tmp/b.png"]}"#],
     )
-    .expect("to_socket is string|integer");
-    let controls = r#"[{"name":"jaw","default":false},{"name":"tag","default":"a"}]"#;
+    .expect("images is string|array");
+    run("render.contact_sheet", &["--images", "/tmp/a.png"]).expect("one path");
+    // type_filter takes one Blender type or a list of them.
+    run("scene.inspect", &["--type_filter", "MESH"]).expect("string|array");
     run(
-        "rig.define_controls",
-        &["--object", "Hero", "--controls", controls],
+        "scene.inspect",
+        &["--json", r#"{"type_filter":["MESH","LIGHT"]}"#],
     )
-    .expect("default is number|boolean|string");
+    .expect("a list of types");
 }
 
 #[test]
@@ -109,8 +109,22 @@ fn union_flag_text_tries_types_in_declared_order() {
 
 #[test]
 fn alternatives_hint_says_what_is_accepted() {
+    // No shipped spec has an array-or-pattern colour any more, so the alternatives hint is
+    // checked on a schema with that shape.
+    let spec = synthetic(json!({
+        "type": "object",
+        "properties": {
+            "base_color": {
+                "anyOf": [
+                    {"type": "array", "items": {"type": "number"}, "minItems": 3, "maxItems": 3},
+                    {"type": "string", "pattern": "^#[0-9a-f]{6}$"}
+                ]
+            }
+        },
+        "additionalProperties": false
+    }));
     let error = rejected(
-        run("material.create", &["--name", "M", "--base_color", "#zz"]),
+        run_spec(&spec, &["--base_color", "#zz"]),
         Some("--base_color"),
     );
     let hint = error.fix_hint.unwrap_or_default();
@@ -123,8 +137,8 @@ fn alternatives_hint_says_what_is_accepted() {
 #[test]
 fn numeric_exclusive_bounds_are_checked() {
     rejected(
-        run("camera.configure", &["--clip_end", "0"]),
-        Some("--clip_end"),
+        run("camera.fit", &["--objects", r#"["Hero"]"#, "--fill", "0"]),
+        Some("--fill"),
     );
 }
 
@@ -138,8 +152,16 @@ fn object_and_array_keywords_are_checked() {
         Some("--values"),
     );
     rejected(
-        run("config.reset", &["--keys", r#"["gpu","gpu"]"#]),
-        Some("--keys"),
+        run(
+            "asset.load",
+            &[
+                "--path",
+                "/tmp/library.blend",
+                "--json",
+                r#"{"datablocks":{}}"#,
+            ],
+        ),
+        Some("--datablocks"),
     );
     // additionalProperties given as a schema: no command declares one that rejects a
     // value, so the validator's handling of it is checked on its own schema.
@@ -171,32 +193,36 @@ fn object_and_array_keywords_are_checked() {
         Some("--keys.0"),
     );
     // Tuple items.
+    let tuple = synthetic(json!({
+        "type": "object",
+        "properties": {
+            "pair": {"type": "array", "items": [{"type": "integer"}, {"type": "string"}]}
+        },
+        "additionalProperties": false
+    }));
     rejected(
-        run(
-            "compositor.apply",
-            &["--json", r#"{"links":[{"to":[5,0]}]}"#],
-        ),
-        Some("--links.0.to"),
+        run_spec(&tuple, &["--json", r#"{"pair":["x","y"]}"#]),
+        Some("--pair.0"),
     );
 }
 
 #[test]
 fn untyped_parameters_accept_null() {
     assert_eq!(
-        run(
-            "rna.set",
-            &["--path", "scene.render.fps", "--value", "null"]
-        )
-        .unwrap(),
-        json!({"path": "scene.render.fps", "value": null})
+        run("config.set", &["--key", "log_level", "--value", "null"]).unwrap(),
+        json!({"key": "log_level", "value": null})
     );
-    run("rna.set", &["--json", r#"{"path":"x","value":null}"#]).expect("null via --json");
+    run(
+        "config.set",
+        &["--json", r#"{"key":"log_level","value":null}"#],
+    )
+    .expect("null via --json");
 }
 
 #[test]
 fn root_any_of_keeps_flags_typed_and_checks_alternatives() {
     // Two alternative sources plus shared options (no shipped spec has such a root anyOf now).
-    let mut install = spec("addon.install");
+    let mut install = spec("render.frame");
     install.params_schema = json!({
         "type": "object",
         "properties": {
@@ -209,25 +235,25 @@ fn root_any_of_keeps_flags_typed_and_checks_alternatives() {
     });
     let run = |_: &str, tokens: &[&str]| run_spec(&install, tokens);
     assert_eq!(
-        run("addon.install", &["--path", "/tmp/a.zip", "--enable=false"]).unwrap(),
+        run("demo.apply", &["--path", "/tmp/a.zip", "--enable=false"]).unwrap(),
         json!({"path": "/tmp/a.zip", "enable": false})
     );
-    let error = rejected(run("addon.install", &["--enable=false"]), None);
+    let error = rejected(run("demo.apply", &["--enable=false"]), None);
     let hint = error.fix_hint.unwrap_or_default();
     assert!(
         hint.contains("--path") && hint.contains("--package"),
         "{hint}"
     );
     rejected(
-        run("addon.install", &["--path", "/tmp/a.zip", "--enable=zza"]),
+        run("demo.apply", &["--path", "/tmp/a.zip", "--enable=zza"]),
         Some("--enable"),
     );
     assert_eq!(
-        run("addon.install", &["--path", "/tmp/a.zip", "--enable"]).unwrap(),
+        run("demo.apply", &["--path", "/tmp/a.zip", "--enable"]).unwrap(),
         json!({"path": "/tmp/a.zip", "enable": true})
     );
     rejected(
-        run("addon.install", &["--json", r#"{"path":7}"#]),
+        run("demo.apply", &["--json", r#"{"path":7}"#]),
         Some("--path"),
     );
 }
@@ -236,28 +262,28 @@ fn root_any_of_keeps_flags_typed_and_checks_alternatives() {
 fn a_parameter_named_params_takes_the_params_flag() {
     assert_eq!(
         run(
-            "object.create",
-            &["--type", "uv_sphere", "--params", r#"{"segments":48}"#]
+            "script.run",
+            &["--code", "return params", "--params", r#"{"segments":48}"#]
         )
         .unwrap(),
-        json!({"type": "uv_sphere", "params": {"segments": 48}})
+        json!({"code": "return params", "params": {"segments": 48}})
     );
     assert_eq!(
         run(
-            "python.run_file",
-            &["--json", r#"{"path":"/tmp/x.py"}"#, "--params={}"]
+            "script.run",
+            &["--json", r#"{"code":"return 1"}"#, "--params={}"]
         )
         .unwrap(),
-        json!({"path": "/tmp/x.py", "params": {}})
+        json!({"code": "return 1", "params": {}})
     );
     rejected(
-        run("python.run_file", &["--path", "x", "--params", "[1]"]),
+        run("script.run", &["--code", "return 1", "--params", "[1]"]),
         Some("--params"),
     );
     // Commands without a 'params' parameter keep --params as the whole-object source.
     assert_eq!(
-        run("addon.disable", &["--params", r#"{"module":"m"}"#]).unwrap(),
-        json!({"module": "m"})
+        run("scene.inspect", &["--params", r#"{"detail":true}"#]).unwrap(),
+        json!({"detail": true})
     );
 }
 
@@ -265,7 +291,7 @@ fn a_parameter_named_params_takes_the_params_flag() {
 fn typed_flags_beat_json_wherever_they_stand() {
     assert_eq!(
         run(
-            "config.reset",
+            "config.set",
             &["--persist=false", "--json", r#"{"persist":true}"#]
         )
         .unwrap(),
@@ -273,29 +299,29 @@ fn typed_flags_beat_json_wherever_they_stand() {
     );
     assert_eq!(
         run(
-            "object.delete",
+            "scene.overlaps",
             &[
                 r#"--objects=["Keep"]"#,
                 "--json",
-                r#"{"objects":["Drop","Gone"],"purge_orphans":true}"#
+                r#"{"objects":["Drop","Gone"],"gap":true}"#
             ]
         )
         .unwrap(),
-        json!({"objects": ["Keep"], "purge_orphans": true})
+        json!({"objects": ["Keep"], "gap": true})
     );
     // Two whole-object sources deep-merge, the later one winning per key.
     assert_eq!(
         run(
-            "camera.configure",
+            "render.frame",
             &[
                 "--json",
-                r#"{"name":"A","lens":35}"#,
+                r#"{"path":"/tmp/a.png","frame":35}"#,
                 "--params",
-                r#"{"lens":50}"#
+                r#"{"frame":50}"#
             ]
         )
         .unwrap(),
-        json!({"name": "A", "lens": 50})
+        json!({"path": "/tmp/a.png", "frame": 50})
     );
 }
 
@@ -337,27 +363,41 @@ fn usage_errors_carry_a_hint_naming_the_flag() {
         Some("--json"),
     );
     rejected(run("render.frame", &["--samples=0"]), Some("--samples"));
-    rejected(run("addon.disable", &["--module="]), Some("--module"));
+    rejected(run("config.set", &["--cache_dir="]), Some("--cache_dir"));
     rejected(
-        run("camera.configure", &["--name", "Cam", "--name.inner", "1"]),
-        Some("--name.inner"),
+        run(
+            "config.set",
+            &["--values.log_level", "debug", "--values.nope", "1"],
+        ),
+        Some("--values.nope"),
     );
     rejected(
         run(
-            "camera.configure",
-            &["--json", r#"{"location":5}"#, "--location.0", "1"],
+            "render.contact_sheet",
+            &["--json", r#"{"frames":5}"#, "--frames.0", "1"],
         ),
-        Some("--location.0"),
+        Some("--frames"),
     );
 }
 
 #[test]
 fn a_nested_key_passed_at_the_top_level_points_at_its_dotted_flag() {
+    // object.create carried light_type inside params; no shipped spec nests a parameter that
+    // way any more, so this checks the flag mapping on that schema shape.
+    let spec = synthetic(json!({
+        "type": "object",
+        "properties": {
+            "type": {"type": "string"},
+            "params": {
+                "type": "object",
+                "properties": {"light_type": {"type": "string"}},
+                "additionalProperties": false
+            }
+        },
+        "additionalProperties": false
+    }));
     let error = rejected(
-        run(
-            "object.create",
-            &["--type", "light", "--light_type", "AREA"],
-        ),
+        run_spec(&spec, &["--type", "light", "--light_type", "AREA"]),
         Some("--params.light_type"),
     );
     assert!(
@@ -373,8 +413,8 @@ fn a_nested_key_passed_at_the_top_level_points_at_its_dotted_flag() {
             .starts_with("--light_type is not a parameter here; pass --params.light_type VALUE"),
     );
     let error = rejected(
-        run(
-            "object.create",
+        run_spec(
+            &spec,
             &["--json", r#"{"type":"light","light_type":"AREA"}"#],
         ),
         Some("--params.light_type"),
@@ -386,21 +426,18 @@ fn a_nested_key_passed_at_the_top_level_points_at_its_dotted_flag() {
         "{error:?}"
     );
     assert_eq!(
-        run(
-            "object.create",
-            &["--type", "light", "--params.light_type", "AREA"]
-        )
-        .unwrap(),
+        run_spec(&spec, &["--type", "light", "--params.light_type", "AREA"]).unwrap(),
         json!({"type": "light", "params": {"light_type": "AREA"}})
     );
 }
 
 #[test]
-fn rna_set_value_flag_reads_json_then_raw_text() {
-    // rna.set value is untyped: JSON first (so '["lift"]' is an array, which the daemon rejects
-    // for a STRING property with the JSON-quoted form to send), else the raw text.
-    let value =
-        |text: &str| run("rna.set", &["--path", "p", "--value", text]).unwrap()["value"].clone();
+fn config_set_value_flag_reads_json_then_raw_text() {
+    // config.set value is untyped: JSON first (so '["lift"]' is an array, which the daemon
+    // rejects for a STRING key with the JSON-quoted form to send), else the raw text.
+    let value = |text: &str| {
+        run("config.set", &["--key", "log_level", "--value", text]).unwrap()["value"].clone()
+    };
     assert_eq!(value(r#"["lift"]"#), json!(["lift"]));
     assert_eq!(value(r#""[\"lift\"]""#), json!("[\"lift\"]"));
     assert_eq!(value("lift"), json!("lift"));

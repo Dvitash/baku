@@ -1,34 +1,76 @@
-//! Snapshot tree invariants: deleting a snapshot re-parents its children so a
-//! later save reusing the deleted name cannot form a parent cycle (undo must
-//! always reach a root), and defaulting to a missing current snapshot is a
-//! state error, not a params error.
+//! Snapshot tree invariants with the unified snapshot commands: a snapshot's parent is the
+//! current snapshot when it was saved, re-using a name keeps its parent, undo walks the parent
+//! chain, and defaulting to a missing current snapshot is a state error, not a params error.
+//! The scene is built through script.run's bpy binding, so this needs the crate's `script` feature.
+#![cfg(feature = "script")]
 
-use ba_commands::SessionState;
-use ba_commands::handlers::snapshot as snap;
-use ba_protocol::ErrorCode;
+use ba_commands::{HandlerRegistry, SessionState};
+use ba_protocol::{BaConfig, ErrorCode};
+use ba_spec::SpecRegistry;
 use blender_sys::BlenderEngine;
 use serde_json::{Value, json};
 
-fn parents(engine: &BlenderEngine, state: &SessionState) -> Vec<(String, Value)> {
-    snap::list(engine, state, &json!({})).unwrap()["snapshots"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .map(|s| (s["name"].as_str().unwrap().to_string(), s["parent"].clone()))
-        .collect()
+struct Harness {
+    eng: BlenderEngine,
+    handlers: HandlerRegistry,
+    specs: SpecRegistry,
+    state: SessionState,
+    cfg: BaConfig,
+}
+
+impl Harness {
+    fn new(name: &str) -> Self {
+        Self {
+            eng: BlenderEngine::init_default(false).expect("ba_init failed"),
+            handlers: HandlerRegistry::new(),
+            specs: SpecRegistry::load_all(),
+            state: SessionState::new(name),
+            cfg: BaConfig::default(),
+        }
+    }
+
+    fn call(&mut self, cmd: &str, params: Value) -> Result<Value, ba_protocol::CommandError> {
+        self.handlers.dispatch(
+            cmd,
+            &params,
+            &self.eng,
+            &mut self.state,
+            &mut self.cfg,
+            &self.specs,
+        )
+    }
+
+    fn ok(&mut self, cmd: &str, params: Value) -> Value {
+        self.call(cmd, params.clone())
+            .unwrap_or_else(|e| panic!("{cmd} {params} failed: {e:?}"))
+    }
+
+    /// (name, current) rows of session.info, in creation order.
+    fn rows(&mut self) -> Vec<(String, bool)> {
+        self.ok("session.info", json!({}))["snapshots"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|s| {
+                (
+                    s["name"].as_str().unwrap().to_string(),
+                    s["current"].as_bool().unwrap(),
+                )
+            })
+            .collect()
+    }
 }
 
 #[test]
-fn snapshot_tree_delete_reparents_and_no_current_is_state_error() {
-    let engine = BlenderEngine::init_default(false).expect("ba_init failed");
-    let mut state = SessionState::new("test-snapshot-tree");
-    engine.file_reset(64, 64, 1, 24).unwrap();
+fn snapshot_parent_chain_and_no_current_is_state_error() {
+    let mut h = Harness::new("test-snapshot-tree");
 
     // No current snapshot: schema-valid params, so INVALID_STATE with a hint.
-    for err in [
-        snap::restore(&engine, &mut state, &json!({})).unwrap_err(),
-        snap::diff(&engine, &state, &json!({})).unwrap_err(),
+    for (cmd, params) in [
+        ("snapshot.restore", json!({})),
+        ("snapshot.diff", json!({})),
     ] {
+        let err = h.call(cmd, params).unwrap_err();
         assert_eq!(err.code, ErrorCode::InvalidState, "{}", err.message);
         assert!(
             err.fix_hint.as_deref().unwrap().contains("snapshot.save"),
@@ -36,74 +78,60 @@ fn snapshot_tree_delete_reparents_and_no_current_is_state_error() {
             err.fix_hint
         );
     }
-    // Genuinely missing params stay VALIDATION_ERROR and name the path.
-    let err = snap::branch(&engine, &mut state, &json!({})).unwrap_err();
-    assert_eq!(err.code, ErrorCode::ValidationError);
-    assert!(err.message.starts_with("params.name:"), "{}", err.message);
 
-    // save s1; save (snap-0001, parent s1); delete s1; save s1.
-    engine.object_create("EMPTY", "Alpha").unwrap();
-    snap::save(&engine, &mut state, &json!({"name": "s1"})).unwrap();
-    let auto = snap::save(&engine, &mut state, &json!({})).unwrap();
+    // save s1; save (snap-0001, parent s1); a named snapshot chains the current one.
+    h.ok(
+        "script.run",
+        json!({"code": "C.scene.collection.objects.link(D.objects.new('Alpha', null)); return 1"}),
+    );
+    h.ok("snapshot.save", json!({"name": "s1"}));
+    let auto = h.ok("snapshot.save", json!({}));
     assert_eq!(auto["name"], "snap-0001");
     assert_eq!(auto["parent"], "s1");
-    let s1_path = state.snapshots["s1"].path.clone();
-    snap::branch(
-        &engine,
-        &mut state,
-        &json!({"action": "delete", "snapshot": "s1"}),
-    )
-    .unwrap();
-    assert!(!s1_path.exists(), "deleted snapshot's file left behind");
     assert_eq!(
-        parents(&engine, &state),
-        vec![("snap-0001".to_string(), Value::Null)],
-        "child of a deleted root must become a root"
+        h.rows(),
+        vec![("s1".to_string(), false), ("snap-0001".to_string(), true)]
     );
 
-    let resaved = snap::save(&engine, &mut state, &json!({"name": "s1"})).unwrap();
+    let s2 = h.ok("snapshot.save", json!({"name": "s2"}));
+    assert_eq!(s2["parent"], "snap-0001");
+    // Re-using a name overwrites it in place and keeps its parent.
+    let resaved = h.ok("snapshot.save", json!({"name": "s2"}));
     assert_eq!(resaved["parent"], "snap-0001");
     assert_eq!(
-        parents(&engine, &state),
+        h.rows(),
         vec![
-            ("snap-0001".to_string(), Value::Null),
-            ("s1".to_string(), json!("snap-0001")),
+            ("s1".to_string(), false),
+            ("snap-0001".to_string(), false),
+            ("s2".to_string(), true),
         ]
     );
 
-    // Undo from the re-saved s1 walks to the root, then NOT_FOUND.
-    let undone = snap::restore(&engine, &mut state, &json!({"name": "-1"})).unwrap();
+    // Undo walks parents: s2 -> snap-0001 -> s1, then NOT_FOUND.
+    let undone = h.ok("snapshot.restore", json!({"name": "-1"}));
     assert_eq!(undone["name"], "snap-0001");
-    let err = snap::restore(&engine, &mut state, &json!({"name": "-1"})).unwrap_err();
+    let undone = h.ok("snapshot.restore", json!({"steps": -1}));
+    assert_eq!(undone["name"], "s1");
+    let err = h
+        .call("snapshot.restore", json!({"name": "-1"}))
+        .unwrap_err();
     assert_eq!(err.code, ErrorCode::NotFound);
-    snap::restore(&engine, &mut state, &json!({"name": "s1"})).unwrap();
-    let err = snap::restore(&engine, &mut state, &json!({"steps": -2})).unwrap_err();
+    h.ok("snapshot.restore", json!({"name": "s2"}));
+    let err = h
+        .call("snapshot.restore", json!({"steps": -4}))
+        .unwrap_err();
     assert_eq!(err.code, ErrorCode::NotFound);
 
-    // Deleting a middle snapshot links its child to its own parent.
-    snap::save(&engine, &mut state, &json!({"name": "s2"})).unwrap();
-    snap::save(&engine, &mut state, &json!({"name": "s3"})).unwrap();
-    snap::branch(
-        &engine,
-        &mut state,
-        &json!({"action": "delete", "snapshot": "s2"}),
-    )
-    .unwrap();
-    assert_eq!(state.snapshots["s3"].parent.as_deref(), Some("s1"));
-    snap::save(&engine, &mut state, &json!({"name": "s2"})).unwrap();
-    assert_eq!(state.snapshots["s2"].parent.as_deref(), Some("s3"));
     // Every parent chain terminates.
-    for start in state.snapshots.keys() {
+    for start in h.state.snapshots.keys() {
         let mut cur = Some(start.clone());
         let mut hops = 0;
         while let Some(c) = cur {
             hops += 1;
-            assert!(hops <= state.snapshots.len(), "parent cycle from {start}");
-            cur = state.snapshots.get(&c).and_then(|m| m.parent.clone());
+            assert!(hops <= h.state.snapshots.len(), "parent cycle from {start}");
+            cur = h.state.snapshots.get(&c).and_then(|m| m.parent.clone());
         }
     }
-    let undone = snap::restore(&engine, &mut state, &json!({"steps": -3})).unwrap();
-    assert_eq!(undone["name"], "snap-0001");
 
-    state.clear_snapshots();
+    h.state.clear_snapshots();
 }

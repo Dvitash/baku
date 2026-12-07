@@ -406,7 +406,7 @@ fn shell_helpers_throw_the_cli_error() {
     std::fs::write(
         &probe,
         format!(
-            "{helpers}\nconst out = {{}}\ntry {{ await ba(\"object.transform\", {{ nme: \"x\" }}) }} catch (e) {{ out.single = {{ code: e.code, retryable: e.retryable, params: e.params, hint: !!e.fix_hint, message: e.message }} }}\ntry {{ await baMany([[\"session.ping\", {{}}], [\"scene.inspct\", {{}}], [\"session.ping\", {{}}]]) }} catch (e) {{ out.many = {{ code: e.code, message: e.message }} }}\nreturn out\n"
+            "{helpers}\nconst out = {{}}\ntry {{ await ba(\"render.frame\", {{ samples: 0 }}) }} catch (e) {{ out.single = {{ code: e.code, retryable: e.retryable, params: e.params, hint: !!e.fix_hint, message: e.message }} }}\ntry {{ await baMany([[\"session.ping\", {{}}], [\"scene.inspct\", {{}}], [\"session.ping\", {{}}]]) }} catch (e) {{ out.many = {{ code: e.code, message: e.message }} }}\nreturn out\n"
         ),
     )
     .unwrap();
@@ -417,7 +417,7 @@ fn shell_helpers_throw_the_cli_error() {
     assert_eq!(result["single"]["retryable"], false, "{result}");
     assert_eq!(
         result["single"]["params"],
-        serde_json::json!(["params.name", "params.nme"]),
+        serde_json::json!(["params.samples"]),
         "{result}"
     );
     assert_eq!(result["single"]["hint"], true, "{result}");

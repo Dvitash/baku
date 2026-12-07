@@ -1264,7 +1264,7 @@ fn globals_case() -> Gen<GlobalsCase> {
                 (units, tail, RefInv::Run { cmd, args })
             }
             1 => {
-                let base = pick(src, &["job", "pool", "config"])?.to_string();
+                let base = pick(src, &["job", "config"])?.to_string();
                 let sub = word(src)?;
                 let rest = command_units(src)?;
                 let tail = gen_tail(src)?;
@@ -1306,7 +1306,7 @@ fn globals_case() -> Gen<GlobalsCase> {
                     rest.push(vec![
                         pick(
                             src,
-                            &["object.create", "scene", "--check", "--stdout", "x y"],
+                            &["scene.inspect", "scene", "--check", "--stdout", "x y"],
                         )?
                         .to_string(),
                     ]);
@@ -2016,7 +2016,7 @@ const ATOMS: &[&str] = &[
     "--all",
     "mcp",
     "job",
-    "pool",
+    "snapshot",
     "config",
     "list",
     "describe",
@@ -2278,7 +2278,7 @@ fn bad_case() -> Gen<BadCase> {
             }
             7 => parse_error(
                 "alias without a subcommand",
-                s(&[pick(src, &["job", "pool", "config"])?]),
+                s(&[pick(src, &["job", "config"])?]),
             ),
             8 => parse_error("mcp with an argument", vec!["mcp".into(), word(src)?]),
             9 => {

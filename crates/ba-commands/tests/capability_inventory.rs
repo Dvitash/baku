@@ -534,7 +534,7 @@ fn drivers_on_objects_lights_sockets_and_custom_properties() {
             const customValue = driven.evaluated_get(C.evaluated_depsgraph_get())["out"];
             const issues = (await ba.scene.validate({})).issues
               .filter((issue) => issue.code.indexOf("driver") >= 0)
-              .map((issue) => [issue.severity, issue.code, issue.object]);
+              .map((issue) => [issue.severity, issue.code, issue.object, issue.message]);
 
             const removedScale = driven.driver_remove("scale", 1);
             const afterScale = driven.animation_data.drivers.length;
@@ -601,11 +601,20 @@ fn drivers_on_objects_lights_sockets_and_custom_properties() {
             "unsafe driver row: {out}"
         );
         let issues = out["issues"].as_array().expect("issues");
+        // Without a Python evaluator the recipe is invalid, so the driver that carries it is
+        // an invalid_driver with an error severity.
+        let flagged = issues
+            .iter()
+            .find(|issue| issue[1] == json!("invalid_driver") && issue[2] == json!("Drv"))
+            .unwrap_or_else(|| panic!("scene.validate flags the Python driver: {out}"));
+        assert_eq!(flagged[0], json!("error"), "{out}");
+        // Without the Python evaluator the recipe is blocked, and scene.validate says so.
         assert!(
-            issues
-                .iter()
-                .any(|issue| issue[1] == json!("non_simple_driver")),
-            "scene.validate flags the Python driver: {out}"
+            flagged[3]
+                .as_str()
+                .unwrap_or_default()
+                .contains("python_blocked"),
+            "{out}"
         );
         assert_eq!(out["removed"][0], json!(true), "driver_remove scale: {out}");
         assert_eq!(
@@ -1822,9 +1831,9 @@ fn inspect_snapshot_schema_and_cpu_render() {
                                                           samples: 1, gutter: 4, device: "CPU", path: params.sheet});
             const restored = await ba.snapshot.restore({name: "cap-base"});
             return {
-              snapshot: [snapshot.name, snapshot.branch, snapshot.object_count, snapshot.bytes],
+              snapshot: [snapshot.name, snapshot.parent, snapshot.object_count, snapshot.bytes],
               before: [before.filepath, before.dirty, before.commands.length],
-              diff: [diff.added, diff.removed, diff.unchanged, diff.snapshot],
+              diff: [diff.objects.added, diff.objects.removed, diff.unchanged, diff.snapshot],
               saved: [saved.path, saved.bytes],
               info: [info.filepath, info.dirty, info.file === undefined ? null : info.file.size,
                      info.file === undefined ? null : info.file.mtime, info.build.lib],
@@ -2011,5 +2020,384 @@ fn inspect_snapshot_schema_and_cpu_render() {
             json!(true),
             "Plate survives the restore: {out}"
         );
+    });
+}
+
+// ---------------------------------------------- 15. deleted commands' replacements
+
+/// Every deleted command whose replacement another test does not isolate by name: object.drop
+/// (a scene ray_cast placing a raised cube flush on a floor at z=0), object.transform plus
+/// transform_apply (the scale moved into the mesh data), object.set (rename, parent,
+/// hide_render, a custom property, and moving an object between collections), the marker.*
+/// commands (reading timeline_markers, moving a marker, the overview's markers and shots),
+/// render.configure and compositor.configure, armature.inspect, material.list, nodegraph and
+/// geonodes inspection (nodes, links, socket links, the interface tree), constraint.set,
+/// config.set restoring a default (config.reset), session.info's snapshots (snapshot.list) and
+/// D.orphans_purge. GPU-free, on the shared engine.
+#[test]
+fn every_deleted_command_replacement_proven() {
+    shared_engine(false, |eng| {
+        if !rna_available() {
+            return;
+        }
+        let mut s = Session::new(eng, "teartest-cap-replacements");
+
+        // object.drop: a ray from under the raised cube finds the floor at z=0; the cube is
+        // then placed so its underside sits on it.
+        let dropped = s.run(
+            r#"
+            const floorMesh = D.meshes.new("FloorMe");
+            floorMesh.from_pydata([[-5, -5, 0], [5, -5, 0], [5, 5, 0], [-5, 5, 0]], [], [[0, 1, 2, 3]]);
+            const floor = D.objects.new("Floor", floorMesh);
+            C.scene.collection.objects.link(floor);
+            const boxMesh = D.meshes.new("DropBoxMe");
+            boxMesh.from_pydata([[-1, -1, -1], [1, -1, -1], [1, 1, -1], [-1, 1, -1],
+                                 [-1, -1, 1], [1, -1, 1], [1, 1, 1], [-1, 1, 1]], [],
+                                [[0, 1, 2, 3], [4, 7, 6, 5], [0, 4, 5, 1], [1, 5, 6, 2],
+                                 [2, 6, 7, 3], [3, 7, 4, 0]]);
+            const box = D.objects.new("DropBox", boxMesh);
+            C.scene.collection.objects.link(box);
+            box.location = [0.25, 0.5, 2.0];
+            const hit = C.scene.ray_cast(C.evaluated_depsgraph_get(), [0.25, 0.5, 0.99], [0, 0, -1]);
+            box.location[2] = hit[1][2] + 1.0;
+            const top = C.scene.ray_cast(C.evaluated_depsgraph_get(), [0.25, 0.5, 4.0], [0, 0, -1]);
+            return {hit: [hit[0], hit[1][2], hit[4] === null ? null : hit[4].name],
+                    z: box.location[2], top: top[1][2],
+                    on: top[4] === null ? null : top[4].name};
+            "#,
+        );
+        assert_eq!(dropped["hit"][0], json!(true), "{dropped}");
+        assert!(
+            number(&dropped["hit"][1], "floor hit z").abs() < 1e-6,
+            "{dropped}"
+        );
+        assert_eq!(
+            text(&dropped["hit"][2], "floor hit object"),
+            "Floor",
+            "{dropped}"
+        );
+        close_to(&dropped["z"], 1.0, "the cube placed flush on the floor");
+        close_to(&dropped["top"], 2.0, "the placed cube's top face");
+        assert_eq!(
+            text(&dropped["on"], "ray hit object"),
+            "DropBox",
+            "{dropped}"
+        );
+
+        // object.transform + bpy.ops.object.transform_apply: the transform moves into the
+        // mesh data, which keeps the world placement the object had.
+        let transformed = s.run(
+            r#"
+            const mesh = D.meshes.new("StretchMe");
+            mesh.from_pydata([[-1, -1, -1], [1, -1, -1], [1, 1, -1], [-1, 1, -1],
+                              [-1, -1, 1], [1, -1, 1], [1, 1, 1], [-1, 1, 1]], [],
+                             [[0, 1, 2, 3], [4, 7, 6, 5], [0, 4, 5, 1], [1, 5, 6, 2],
+                              [2, 6, 7, 3], [3, 7, 4, 0]]);
+            const ob = D.objects.new("Stretch", mesh);
+            C.scene.collection.objects.link(ob);
+            ob.location = [1, 2, 3];
+            ob.scale = [2, 3, 4];
+            for (const other of D.objects) { other.select_set(false); }
+            ob.select_set(true);
+            C.view_layer.objects.active = ob;
+            const status = await bpy.ops.object.transform_apply({scale: true}, {object: ob});
+            const co = new Float32Array(mesh.vertices.length * 3);
+            mesh.vertices.foreach_get("co", co);
+            const extent = [0, 0, 0];
+            for (let i = 0; i < co.length; i++) { extent[i % 3] = Math.max(extent[i % 3], Math.abs(co[i])); }
+            return {status, scale: ob.scale.toArray(), location: ob.location.toArray(), extent};
+            "#,
+        );
+        assert_eq!(transformed["status"], json!(["FINISHED"]), "{transformed}");
+        assert_eq!(transformed["scale"], json!([1, 1, 1]), "{transformed}");
+        assert_eq!(transformed["location"], json!([0, 0, 0]), "{transformed}");
+        // The unit cube's corners, scaled by 2/3/4 and shifted by the old [1, 2, 3].
+        array_close(
+            &transformed["extent"],
+            &[3.0, 5.0, 7.0],
+            "the applied transform in the mesh data",
+        );
+
+        // object.set: its name, parent, render visibility, a custom property and its
+        // collection links, all written through the binding.
+        let set = s.run(
+            r#"
+            const parent = D.objects.new("SetParent", null);
+            C.scene.collection.objects.link(parent);
+            const child = D.objects.new("SetChild", D.meshes.new("SetChildMe"));
+            C.scene.collection.objects.link(child);
+            child.name = "SetRenamed";
+            child.parent = parent;
+            child.hide_render = true;
+            child["label"] = "hero";
+            const other = D.collections.new("SetOther");
+            C.scene.collection.children.link(other);
+            C.scene.collection.objects.unlink(child);
+            other.objects.link(child);
+            return {name: child.name, parent: child.parent.name, hide_render: child.hide_render,
+                    label: child["label"], linked: other.objects.keys(),
+                    in_scene: C.scene.collection.objects.get("SetRenamed") === null};
+            "#,
+        );
+        assert_eq!(text(&set["name"], "renamed object"), "SetRenamed", "{set}");
+        assert_eq!(text(&set["parent"], "parent"), "SetParent", "{set}");
+        assert_eq!(set["hide_render"], json!(true), "{set}");
+        assert_eq!(text(&set["label"], "custom property"), "hero", "{set}");
+        assert_eq!(set["linked"], json!(["SetRenamed"]), "{set}");
+        assert_eq!(
+            set["in_scene"],
+            json!(true),
+            "unlinked from the scene: {set}"
+        );
+
+        // marker.list / marker.move / marker.shots: the timeline markers, one moved, and the
+        // overview reporting both the markers and the shots they bind.
+        let markers = s.run(
+            r#"
+            C.scene.frame_start = 1;
+            C.scene.frame_end = 30;
+            for (const name of ["s010", "s020"]) {
+              const camera = D.cameras.new(name + "Cam");
+              C.scene.collection.objects.link(D.objects.new(name + "Cam", camera));
+            }
+            C.scene.timeline_markers.new("s010", {frame: 10}).camera = D.objects["s010Cam"];
+            C.scene.timeline_markers.new("s020", {frame: 20}).camera = D.objects["s020Cam"];
+            const listed = C.scene.timeline_markers.keys();
+            const moved = C.scene.timeline_markers.get("s020");
+            moved.frame = 25;
+            const overview = await ba.scene.inspect({});
+            return {listed,
+                    frames: C.scene.timeline_markers.values().map((m) => [m.name, m.frame]),
+                    markers: overview.markers.map((m) => [m.name, m.frame, m.camera]),
+                    shots: overview.shots.map((shot) => [shot.camera, shot.frame_start, shot.frame_end])};
+            "#,
+        );
+        assert_eq!(markers["listed"], json!(["s010", "s020"]), "{markers}");
+        assert_eq!(
+            markers["frames"],
+            json!([["s010", 10], ["s020", 25]]),
+            "{markers}"
+        );
+        assert_eq!(
+            markers["markers"],
+            json!([["s010", 10, "s010Cam"], ["s020", 25, "s020Cam"]]),
+            "{markers}"
+        );
+        assert_eq!(
+            markers["shots"],
+            json!([["s010Cam", 1, 24], ["s020Cam", 25, 30]]),
+            "{markers}"
+        );
+
+        // render.configure and compositor.configure: every setting the old commands took.
+        let render = s.run(
+            r#"
+            C.scene.render.engine = "CYCLES";
+            C.scene.render.resolution_x = 320;
+            C.scene.render.resolution_y = 180;
+            C.scene.render.resolution_percentage = 50;
+            C.scene.cycles.samples = 7;
+            C.scene.cycles.device = "CPU";
+            C.scene.eevee.taa_render_samples = 16;
+            C.scene.view_settings.view_transform = "Standard";
+            C.scene.render.use_compositing = true;
+            C.scene.render.compositor_device = "CPU";
+            return {engine: C.scene.render.engine,
+                    resolution: [C.scene.render.resolution_x, C.scene.render.resolution_y,
+                                 C.scene.render.resolution_percentage],
+                    samples: C.scene.cycles.samples, device: C.scene.cycles.device,
+                    eevee: C.scene.eevee.taa_render_samples,
+                    transform: C.scene.view_settings.view_transform,
+                    compositing: C.scene.render.use_compositing,
+                    compositor_device: C.scene.render.compositor_device};
+            "#,
+        );
+        assert_eq!(text(&render["engine"], "engine"), "CYCLES", "{render}");
+        assert_eq!(
+            nums(&render["resolution"]),
+            [320.0, 180.0, 50.0],
+            "{render}"
+        );
+        assert_eq!(
+            number(&render["samples"], "cycles samples"),
+            7.0,
+            "{render}"
+        );
+        assert_eq!(text(&render["device"], "cycles device"), "CPU", "{render}");
+        assert_eq!(number(&render["eevee"], "eevee samples"), 16.0, "{render}");
+        assert_eq!(
+            text(&render["transform"], "view transform"),
+            "Standard",
+            "{render}"
+        );
+        assert_eq!(render["compositing"], json!(true), "{render}");
+        assert_eq!(
+            text(&render["compositor_device"], "compositor device"),
+            "CPU",
+            "{render}"
+        );
+
+        // armature.inspect: the bones the data has and the pose bones that move them.
+        let armature = s.run(
+            r#"
+            const data = D.armatures.new("ProvenArm");
+            const rig = D.objects.new("ProvenRig", data);
+            C.scene.collection.objects.link(rig);
+            C.view_layer.objects.active = rig;
+            rig.select_set(true);
+            await bpy.ops.object.mode_set({mode: "EDIT"}, {object: rig});
+            const root = data.edit_bones.new("root");
+            root.head = [0, 0, 0];
+            root.tail = [0, 0, 1];
+            const tip = data.edit_bones.new("tip");
+            tip.head = [0, 0, 1];
+            tip.tail = [0, 0, 2];
+            tip.parent = root;
+            tip.use_connect = true;
+            await bpy.ops.object.mode_set({mode: "OBJECT"}, {object: rig});
+            return {bones: data.bones.keys(), pose: rig.pose.bones.keys()};
+            "#,
+        );
+        assert_eq!(armature["bones"], json!(["root", "tip"]), "{armature}");
+        assert_eq!(armature["pose"], json!(["root", "tip"]), "{armature}");
+
+        // material.list: D.materials by name.
+        let materials = s.run(r#"D.materials.new("ProvenMat"); return D.materials.keys();"#);
+        assert!(
+            materials
+                .as_array()
+                .is_some_and(|names| names.contains(&json!("ProvenMat"))),
+            "{materials}"
+        );
+
+        // nodegraph.inspect / geonodes.inspect: nodes, links, socket links and the interface.
+        let graphs = s.run(
+            r#"
+            const ng = D.node_groups.new("ProvenGeo", "GeometryNodeTree");
+            ng.interface.new_socket("Geometry", {in_out: "INPUT", socket_type: "NodeSocketGeometry"});
+            ng.interface.new_socket("Geometry", {in_out: "OUTPUT", socket_type: "NodeSocketGeometry"});
+            const input = ng.nodes.new("NodeGroupInput");
+            const output = ng.nodes.new("NodeGroupOutput");
+            const sphere = ng.nodes.new("GeometryNodeMeshIcoSphere");
+            const join = ng.nodes.new("GeometryNodeJoinGeometry");
+            ng.links.new(input.outputs.get(0), sphere.inputs.get(0));
+            ng.links.new(sphere.outputs.get(0), join.inputs.get(0));
+            ng.links.new(join.outputs.get(0), output.inputs.get(0));
+            return {nodes: ng.nodes.length, links: ng.links.length,
+                    sockets: ng.interface.items_tree.values()
+                      .map((sock) => [sock.in_out, sock.name, sock.socket_type])
+                      .sort((a, b) => (a[0] < b[0] ? -1 : 1)),
+                    fed: sphere.outputs.get(0).links.length,
+                    from: join.inputs.get(0).links[0].from_node.name,
+                    into: sphere.outputs.get(0).links[0].to_socket.identifier};
+            "#,
+        );
+        assert_eq!(number(&graphs["nodes"], "nodes"), 4.0, "{graphs}");
+        assert_eq!(number(&graphs["links"], "links"), 3.0, "{graphs}");
+        assert_eq!(
+            graphs["sockets"],
+            json!([
+                ["INPUT", "Geometry", "NodeSocketGeometry"],
+                ["OUTPUT", "Geometry", "NodeSocketGeometry"]
+            ]),
+            "{graphs}"
+        );
+        assert_eq!(number(&graphs["fed"], "sockets fed"), 1.0, "{graphs}");
+        assert_eq!(
+            text(&graphs["from"], "link source"),
+            "Ico Sphere",
+            "{graphs}"
+        );
+        assert_eq!(
+            text(&graphs["into"], "link destination"),
+            "Geometry",
+            "{graphs}"
+        );
+
+        // constraint.set: mutating a constraint's influence and reading it back.
+        let constraint = s.run(
+            r#"
+            const target = D.objects.new("FollowTarget", null);
+            C.scene.collection.objects.link(target);
+            const follower = D.objects.new("Follower", D.meshes.new("FollowerMe"));
+            C.scene.collection.objects.link(follower);
+            const copy = follower.constraints.new("COPY_LOCATION");
+            copy.name = "Follow";
+            copy.target = target;
+            copy.influence = 0.25;
+            return [copy.type, copy.name, copy.target.name, copy.influence];
+            "#,
+        );
+        assert_eq!(
+            constraint,
+            json!(["COPY_LOCATION", "Follow", "FollowTarget", 0.25]),
+            "{constraint}"
+        );
+
+        // config.set back to the documented default: what config.reset did.
+        let config = s.run(
+            r#"
+            const defaults = (await ba.config.get({})).defaults;
+            const key = "inline_thumbnail_max_dim";
+            const target = defaults[key] === 513 ? 512 : 513;
+            const changed = await ba.config.set({key, value: target});
+            const after = (await ba.config.get({})).config[key];
+            const restored = await ba.config.set({key, value: defaults[key]});
+            const back = (await ba.config.get({})).config[key];
+            return {updated: changed.updated.includes(key), target, after,
+                    default: defaults[key], back};
+            "#,
+        );
+        assert_eq!(config["updated"], json!(true), "{config}");
+        assert_eq!(config["after"], config["target"], "{config}");
+        assert!(
+            [512.0, 513.0].contains(&number(&config["target"], "target value")),
+            "{config}"
+        );
+        assert_eq!(
+            config["back"], config["default"],
+            "restored to the default: {config}"
+        );
+
+        // session.info's snapshots list: what snapshot.list used to return.
+        let snapshots = s.run(
+            r#"
+            await ba.snapshot.save({name: "proven-base"});
+            const info = await ba.session.info({});
+            return {names: info.snapshots.map((snap) => snap.name),
+                    current: info.current_snapshot, count: info.snapshots_count};
+            "#,
+        );
+        assert!(
+            snapshots["names"]
+                .as_array()
+                .is_some_and(|names| names.contains(&json!("proven-base"))),
+            "{snapshots}"
+        );
+        assert_eq!(
+            text(&snapshots["current"], "current snapshot"),
+            "proven-base",
+            "{snapshots}"
+        );
+        assert!(
+            number(&snapshots["count"], "snapshot count") >= 1.0,
+            "{snapshots}"
+        );
+
+        // D.orphans_purge: an unlinked mesh is unused and goes, and the count says so.
+        let purge = s.run(
+            r#"
+            D.meshes.new("OrphanMe");
+            const before = D.meshes.get("OrphanMe") !== null;
+            const removed = D.orphans_purge();
+            return [before, removed, D.meshes.get("OrphanMe") === null];
+            "#,
+        );
+        assert_eq!(purge[0], json!(true), "{purge}");
+        assert!(
+            number(&purge[1], "orphans removed") >= 1.0,
+            "orphans_purge removed nothing: {purge}"
+        );
+        assert_eq!(purge[2], json!(true), "the orphan mesh is gone: {purge}");
     });
 }

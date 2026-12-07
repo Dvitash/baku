@@ -38,30 +38,18 @@ fn script_call_overhead() {
             .unwrap_or_else(|e| panic!("{cmd} failed: {e:?}"))
     };
     ok("session.reset", &json!({}), &mut state, &mut cfg);
+    // A scene to read: one mesh object and the material it uses.
     ok(
-        "object.create",
-        &json!({"type": "cube", "name": "A"}),
-        &mut state,
-        &mut cfg,
-    );
-    ok(
-        "material.create",
-        &json!({"name": "M0"}),
+        "script.run",
+        &json!({"code": "const me = D.meshes.new('AMe');\nme.from_pydata([[-1, -1, -1], [1, -1, -1], [1, 1, -1], [-1, 1, -1],\n                [-1, -1, 1], [1, -1, 1], [1, 1, 1], [-1, 1, 1]], [],\n               [[0, 1, 2, 3], [4, 7, 6, 5], [0, 4, 5, 1], [1, 5, 6, 2],\n                [2, 6, 7, 3], [3, 7, 4, 0]]);\nconst ob = D.objects.new('A', me);\nC.scene.collection.objects.link(ob);\nme.materials.append(D.materials.new('M0'));"}),
         &mut state,
         &mut cfg,
     );
     let commands = [
         ("session.ping", json!({})),
-        ("rna.get", json!({"path": "scene.frame_end"})),
-        (
-            "rna.set",
-            json!({"path": "objects[\"A\"].location", "value": [0.5, 0.0, 0.0]}),
-        ),
-        (
-            "object.transform",
-            json!({"name": "A", "location": [0.5, 1.0, 0.0]}),
-        ),
-        ("material.assign", json!({"object": "A", "material": "M0"})),
+        ("scene.object_inspect", json!({"name": "A"})),
+        ("scene.inspect", json!({"type_filter": ["MESH"]})),
+        ("scene.validate", json!({})),
     ];
     println!(
         "{:<18} {:>9} {:>9} {:>9} {:>9} {:>9} {:>9}",
@@ -97,7 +85,7 @@ fn script_call_overhead() {
                     &specs,
                 )
                 .expect("script");
-            out["elapsed_ms"].as_f64().unwrap_or(f64::NAN) * 1000.0 / N as f64
+            out["summary"]["elapsed_ms"].as_f64().unwrap_or(f64::NAN) * 1000.0 / N as f64
         };
         let empty = run(
             "for (let i = 0; i < params.n; i++) {}".into(),

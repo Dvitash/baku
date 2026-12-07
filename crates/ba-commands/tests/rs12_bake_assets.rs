@@ -5,7 +5,9 @@
 //! The engine is initialized without the GPU and this test never renders, so
 //! it is safe to run while the RTX 5090 is busy with model training.
 
-use ba_commands::handlers::{asset, bake};
+#![cfg(feature = "script")]
+
+use ba_commands::handlers::{asset, bake, script};
 use ba_commands::{CommandContext, HandlerFn, HandlerRegistry, SessionState};
 use ba_protocol::{BaConfig, CommandError, ErrorCode};
 use ba_spec::SpecRegistry;
@@ -41,30 +43,40 @@ fn assert_result_schema(specs: &SpecRegistry, cmd: &str, result: &Value) {
     );
 }
 
-// Fixture setup only: `py` is the single scene-setup helper for this test and runs
-// Blender's embedded Python, because blender-sys has no modifier / rigid-body /
-// geometry-node setup primitive that matches what this test needs.
-fn py(eng: &BlenderEngine, code: &str) {
-    let code = format!("import bpy\n{}", code);
-    let raw = eng
-        .python_exec(&code)
-        .expect("python fixture failed to run");
-    let wrapper: Value = serde_json::from_str(&raw).expect("python wrapper json");
-    assert_eq!(
-        wrapper["ok"], true,
-        "python fixture failed:\n{}\nstdout={}\nstderr={}",
-        wrapper["traceback"], wrapper["stdout"], wrapper["stderr"]
-    );
+/// Run a scene-setup program through script.run and return its result: the modifier,
+/// rigid-body and geometry-node setup this test needs has no command of its own, so it is
+/// written through the bpy binding.
+fn js(
+    eng: &BlenderEngine,
+    state: &mut SessionState,
+    cfg: &mut BaConfig,
+    specs: &SpecRegistry,
+    names: &[String],
+    code: &str,
+) -> Value {
+    let out = call(
+        eng,
+        state,
+        cfg,
+        specs,
+        names,
+        script::handle_run,
+        json!({"code": code}),
+    )
+    .unwrap_or_else(|e| panic!("fixture script failed: {e:?}\n{code}"));
+    out["result"].clone()
 }
 
-/// The script's `result` (same fixture adapter as `py`).
-fn py_value(eng: &BlenderEngine, code: &str) -> Value {
-    let raw = eng
-        .python_exec(&format!("import bpy\n{code}"))
-        .expect("python fixture failed to run");
-    let wrapper: Value = serde_json::from_str(&raw).expect("python wrapper json");
-    assert_eq!(wrapper["ok"], true, "python fixture failed: {wrapper}");
-    wrapper["result"].clone()
+/// Run a scene-setup program for its effects.
+fn js_ok(
+    eng: &BlenderEngine,
+    state: &mut SessionState,
+    cfg: &mut BaConfig,
+    specs: &SpecRegistry,
+    names: &[String],
+    code: &str,
+) {
+    js(eng, state, cfg, specs, names, code);
 }
 
 /// The JSON chunk of a .glb file.
@@ -87,48 +99,73 @@ fn reset(eng: &BlenderEngine) {
     eng.file_reset(320, 180, 4, 24).unwrap();
 }
 
-fn add_cube(eng: &BlenderEngine, name: &str, x: f32) -> String {
-    let h = 0.5f32;
-    let verts: [f32; 24] = [
-        -h, -h, -h, h, -h, -h, h, h, -h, -h, h, -h, -h, -h, h, h, -h, h, h, h, h, -h, h, h,
-    ];
-    let faces: [i32; 24] = [
-        0, 1, 2, 3, 4, 7, 6, 5, 0, 4, 5, 1, 1, 5, 6, 2, 2, 6, 7, 3, 3, 7, 4, 0,
-    ];
-    let sizes: [i32; 6] = [4, 4, 4, 4, 4, 4];
-    let actual = eng.object_create("MESH", name).unwrap();
-    eng.mesh_upload(&actual, &verts, &faces, &sizes, false)
-        .unwrap();
-    eng.object_transform(&actual, Some([x, 0.0, 0.0]), None, None, false)
-        .unwrap();
-    actual
+fn add_cube(
+    eng: &BlenderEngine,
+    state: &mut SessionState,
+    cfg: &mut BaConfig,
+    specs: &SpecRegistry,
+    names: &[String],
+    name: &str,
+    x: f32,
+) -> String {
+    js_ok(
+        eng,
+        state,
+        cfg,
+        specs,
+        names,
+        &format!(
+            r#"
+const h = 0.5;
+const me = D.meshes.new("{name}");
+me.from_pydata(
+  [[-h, -h, -h], [h, -h, -h], [h, h, -h], [-h, h, -h],
+   [-h, -h, h], [h, -h, h], [h, h, h], [-h, h, h]],
+  [],
+  [[0, 1, 2, 3], [4, 7, 6, 5], [0, 4, 5, 1], [1, 5, 6, 2], [2, 6, 7, 3], [3, 7, 4, 0]]);
+const ob = D.objects.new("{name}", me);
+C.scene.collection.objects.link(ob);
+ob.location = [{x}, 0, 0];
+"#
+        ),
+    );
+    name.to_string()
 }
 
-fn add_grid(eng: &BlenderEngine, name: &str, x: f32) -> String {
-    let n = 4usize;
-    let mut verts = Vec::new();
-    for row in 0..=n {
-        for col in 0..=n {
-            let fx = col as f32 / n as f32 - 0.5;
-            let fy = row as f32 / n as f32 - 0.5;
-            verts.extend_from_slice(&[fx, fy, 1.0]);
-        }
-    }
-    let stride = (n + 1) as i32;
-    let mut faces = Vec::new();
-    for row in 0..n as i32 {
-        for col in 0..n as i32 {
-            let a = row * stride + col;
-            faces.extend_from_slice(&[a, a + 1, a + stride + 1, a + stride]);
-        }
-    }
-    let sizes = vec![4i32; n * n];
-    let actual = eng.object_create("MESH", name).unwrap();
-    eng.mesh_upload(&actual, &verts, &faces, &sizes, true)
-        .unwrap();
-    eng.object_transform(&actual, Some([x, 0.0, 0.0]), None, None, false)
-        .unwrap();
-    actual
+fn add_grid(
+    eng: &BlenderEngine,
+    state: &mut SessionState,
+    cfg: &mut BaConfig,
+    specs: &SpecRegistry,
+    names: &[String],
+    name: &str,
+    x: f32,
+) -> String {
+    js_ok(
+        eng,
+        state,
+        cfg,
+        specs,
+        names,
+        &format!(
+            r#"
+const n = 4;
+const verts = [], faces = [];
+for (let row = 0; row <= n; row++) for (let col = 0; col <= n; col++) verts.push([col / n - 0.5, row / n - 0.5, 1]);
+for (let row = 0; row < n; row++) for (let col = 0; col < n; col++) {{
+  const a = row * (n + 1) + col;
+  faces.push([a, a + 1, a + n + 2, a + n + 1]);
+}}
+const me = D.meshes.new("{name}");
+me.from_pydata(verts, [], faces, false);
+for (const poly of me.polygons) poly.use_smooth = true;
+const ob = D.objects.new("{name}", me);
+C.scene.collection.objects.link(ob);
+ob.location = [{x}, 0, 0];
+"#
+        ),
+    );
+    name.to_string()
 }
 
 fn expect_err(result: Result<Value, CommandError>, code: ba_protocol::ErrorCode) -> CommandError {
@@ -161,11 +198,16 @@ fn bake_and_assets_in_process() {
 
     // ---------------------------------------------------------------- exports
     reset(&eng);
-    assert_eq!(add_cube(&eng, "CubeA", -1.0), "CubeA");
-    assert_eq!(add_cube(&eng, "CubeB", 1.0), "CubeB");
+    assert_eq!(
+        add_cube(&eng, &mut state, &mut cfg, &specs, &names, "CubeA", -1.0),
+        "CubeA"
+    );
+    assert_eq!(
+        add_cube(&eng, &mut state, &mut cfg, &specs, &names, "CubeB", 1.0),
+        "CubeB"
+    );
 
-    // Every exchange format writes a file through its own exporter (C ones for OBJ, STL,
-    // USD and Alembic; the Python add-ons for glTF and FBX). Reading data back is
+    // Every exchange format writes a file through its own exporter. Reading data back is
     // asset.load's job for .blend data and nobody's for exchange files.
     for (file, format) in [
         ("scene.obj", "obj"),
@@ -275,49 +317,71 @@ fn bake_and_assets_in_process() {
     // objects / selected_only / export_animations / frame_start..frame_end reach each
     // exporter as its own options; the selection and scene range are left as they were.
     reset(&eng);
-    add_cube(&eng, "CubeA", -1.0);
-    add_cube(&eng, "CubeB", 1.0);
-    py(
+    add_cube(&eng, &mut state, &mut cfg, &specs, &names, "CubeA", -1.0);
+    add_cube(&eng, &mut state, &mut cfg, &specs, &names, "CubeB", 1.0);
+    js_ok(
         &eng,
-        "a = bpy.data.objects['CubeA']\nfor f, x in ((1, -1.0), (10, 2.0)):\n    a.location.x = x\n    a.keyframe_insert('location', frame=f)\nfor o in bpy.context.view_layer.objects:\n    o.select_set(o.name == 'CubeB')\nresult = True",
+        &mut state,
+        &mut cfg,
+        &specs,
+        &names,
+        r#"
+const a = D.objects.get("CubeA");
+for (const [f, x] of [[1, -1], [10, 2]]) {
+  a.location.x = x;
+  a.keyframe_insert("location", {frame: f});
+}
+for (const o of C.view_layer.objects) o.select_set(o.name === "CubeB");
+"#,
     );
-    let selected = |eng: &BlenderEngine| {
-        py_value(
-            eng,
-            "result = sorted(o.name for o in bpy.context.view_layer.objects if o.select_get())",
-        )
-    };
-    let mut export = |params: Value| {
-        call(
-            &eng,
-            &mut state,
-            &mut cfg,
-            &specs,
-            &names,
-            asset::handle_export,
-            params,
-        )
-    };
+    macro_rules! export {
+        ($params:expr) => {
+            call(
+                &eng,
+                &mut state,
+                &mut cfg,
+                &specs,
+                &names,
+                asset::handle_export,
+                $params,
+            )
+        };
+    }
     let only_a = out("only_a.glb");
     let exported =
-        export(json!({"path": only_a, "objects": ["CubeA"], "export_animations": false}))
+        export!(json!({"path": only_a, "objects": ["CubeA"], "export_animations": false}))
             .expect("objects export");
     assert_result_schema(&specs, "asset.export", &exported);
     assert_eq!(exported["objects"], json!(["CubeA"]));
     let gltf = glb_json(&only_a);
     assert_eq!(node_names(&gltf), vec!["CubeA"], "{gltf}");
     assert!(gltf.get("animations").is_none(), "{gltf}");
-    assert_eq!(selected(&eng), json!(["CubeB"]), "selection restored");
-
-    let scene_range = || {
-        py_value(
+    assert_eq!(
+        js(
             &eng,
-            "s = bpy.context.scene\nresult = [s.frame_start, s.frame_end]",
+            &mut state,
+            &mut cfg,
+            &specs,
+            &names,
+            "return [...C.view_layer.objects].filter(o => o.select_get()).map(o => o.name).sort()"
+        ),
+        json!(["CubeB"]),
+        "selection restored"
+    );
+
+    let scene_range = |state: &mut SessionState, cfg: &mut BaConfig| -> Value {
+        js(
+            &eng,
+            state,
+            cfg,
+            &specs,
+            &names,
+            "return [C.scene.frame_start, C.scene.frame_end]",
         )
     };
-    let range_before = scene_range();
+    let range_before = scene_range(&mut state, &mut cfg);
     let animated = out("animated.glb");
-    export(json!({"path": animated, "objects": ["CubeA"], "frame_start": 1, "frame_end": 5}))
+    export!(json!({"path": animated, "objects": ["CubeA"], "frame_start": 1, "frame_end": 5}))
         .expect("animated export");
     assert!(
         glb_json(&animated)["animations"]
@@ -325,10 +389,14 @@ fn bake_and_assets_in_process() {
             .is_some_and(|a| !a.is_empty()),
         "a frame range exports animation"
     );
-    assert_eq!(scene_range(), range_before, "scene range restored");
+    assert_eq!(
+        scene_range(&mut state, &mut cfg),
+        range_before,
+        "scene range restored"
+    );
 
     let selection = out("selection.obj");
-    let exported = export(json!({"path": selection, "selected_only": true})).expect("selection");
+    let exported = export!(json!({"path": selection, "selected_only": true})).expect("selection");
     assert_eq!(exported["objects"], json!(["CubeB"]));
     let text = std::fs::read_to_string(&selection).unwrap();
     assert!(
@@ -354,7 +422,7 @@ fn bake_and_assets_in_process() {
             "need export_animations",
         ),
     ] {
-        let error = expect_err(export(params.clone()), ErrorCode::ValidationError);
+        let error = expect_err(export!(params.clone()), ErrorCode::ValidationError);
         assert!(
             error.message.contains(needle),
             "{params}: {}",
@@ -365,11 +433,17 @@ fn bake_and_assets_in_process() {
     // ----------------------------------------------------------------- bakes
     // Cloth point cache, restricted to one object, tiny frame range.
     reset(&eng);
-    add_grid(&eng, "ClothA", -1.0);
-    add_grid(&eng, "ClothB", 1.0);
-    py(
+    add_grid(&eng, &mut state, &mut cfg, &specs, &names, "ClothA", -1.0);
+    add_grid(&eng, &mut state, &mut cfg, &specs, &names, "ClothB", 1.0);
+    js_ok(
         &eng,
-        "for name in ('ClothA', 'ClothB'):\n    bpy.data.objects[name].modifiers.new('Cloth', 'CLOTH')\nresult = True",
+        &mut state,
+        &mut cfg,
+        &specs,
+        &names,
+        r#"
+for (const name of ["ClothA", "ClothB"]) D.objects.get(name).modifiers.new("Cloth", "CLOTH");
+"#,
     );
 
     let baked = call(
@@ -431,15 +505,20 @@ fn bake_and_assets_in_process() {
 
     // Rigid body world point cache.
     reset(&eng);
-    add_cube(&eng, "RBCube", 0.0);
-    py(
+    add_cube(&eng, &mut state, &mut cfg, &specs, &names, "RBCube", 0.0);
+    js_ok(
         &eng,
-        "ob = bpy.data.objects['RBCube']\n\
-         bpy.context.view_layer.objects.active = ob\n\
-         ob.select_set(True)\n\
-         bpy.ops.rigidbody.world_add()\n\
-         bpy.ops.rigidbody.object_add()\n\
-         result = True",
+        &mut state,
+        &mut cfg,
+        &specs,
+        &names,
+        r#"
+const ob = D.objects.get("RBCube");
+C.view_layer.objects.active = ob;
+ob.select_set(true);
+bpy.ops.rigidbody.world_add();
+bpy.ops.rigidbody.object_add();
+"#,
     );
     let baked = call(
         &eng,
@@ -456,23 +535,28 @@ fn bake_and_assets_in_process() {
 
     // Geometry Nodes simulation cache.
     reset(&eng);
-    add_grid(&eng, "GNPlane", 0.0);
-    py(
+    add_grid(&eng, &mut state, &mut cfg, &specs, &names, "GNPlane", 0.0);
+    js_ok(
         &eng,
-        "ng = bpy.data.node_groups.new('SimTree', 'GeometryNodeTree')\n\
-         ng.interface.new_socket(name='Geometry', in_out='INPUT', socket_type='NodeSocketGeometry')\n\
-         ng.interface.new_socket(name='Geometry', in_out='OUTPUT', socket_type='NodeSocketGeometry')\n\
-         gi = ng.nodes.new('NodeGroupInput')\n\
-         go = ng.nodes.new('NodeGroupOutput')\n\
-         si = ng.nodes.new('GeometryNodeSimulationInput')\n\
-         so = ng.nodes.new('GeometryNodeSimulationOutput')\n\
-         si.pair_with_output(so)\n\
-         ng.links.new(gi.outputs[0], si.inputs[0])\n\
-         ng.links.new(si.outputs[0], so.inputs[0])\n\
-         ng.links.new(so.outputs[0], go.inputs[0])\n\
-         mod = bpy.data.objects['GNPlane'].modifiers.new('GN', 'NODES')\n\
-         mod.node_group = ng\n\
-         result = True",
+        &mut state,
+        &mut cfg,
+        &specs,
+        &names,
+        r#"
+const ng = D.node_groups.new("SimTree", "GeometryNodeTree");
+ng.interface.new_socket({name: "Geometry", in_out: "INPUT", socket_type: "NodeSocketGeometry"});
+ng.interface.new_socket({name: "Geometry", in_out: "OUTPUT", socket_type: "NodeSocketGeometry"});
+const gi = ng.nodes.new("NodeGroupInput");
+const go = ng.nodes.new("NodeGroupOutput");
+const si = ng.nodes.new("GeometryNodeSimulationInput");
+const so = ng.nodes.new("GeometryNodeSimulationOutput");
+si.pair_with_output(so);
+ng.links.new(gi.outputs[0], si.inputs[0]);
+ng.links.new(si.outputs[0], so.inputs[0]);
+ng.links.new(so.outputs[0], go.inputs[0]);
+const mod = D.objects.get("GNPlane").modifiers.new("GN", "NODES");
+mod.node_group = ng;
+"#,
     );
     let baked = call(
         &eng,

@@ -1,7 +1,8 @@
 //! Hierarchy options of the spatial queries on a small rigged figure: camera.project and
 //! camera.fit with include_children (an armature stands for the meshes it deforms) and
 //! scene.overlaps with include_children / ignore_same_hierarchy. Expected values are analytic.
-//! GPU-free. The rig is built through python.run_file in this test only (no armature command).
+//! GPU-free. The rig is built through script.run's bpy binding (no armature command survives).
+#![cfg(feature = "script")]
 
 use ba_commands::{HandlerRegistry, SessionState};
 use ba_protocol::BaConfig;
@@ -21,37 +22,39 @@ fn close(a: &Value, b: f64, tol: f64, what: &str) {
 /// cube far away); Set > Desk (6 x 6 x 1.2 slab, top at z 0.1, crossing Body's bottom).
 /// Upper is posed 1 m along +X, so the evaluated Head spans x 0..2.
 const RIG: &str = r#"
-import bpy, mathutils
-sc = bpy.context.scene
-vl = bpy.context.view_layer
-def child(name, parent):
-    ob = bpy.data.objects[name]
-    ob.parent = parent
-    ob.matrix_parent_inverse = mathutils.Matrix.Identity(4)
-    return ob
-arm = bpy.data.armatures.new("RigData")
-rig = bpy.data.objects.new("Rig", arm)
-sc.collection.objects.link(rig)
-vl.objects.active = rig
-bpy.ops.object.mode_set(mode='EDIT')
-for name, z0, z1 in (("Lower", 0.0, 2.0), ("Upper", 2.0, 4.0)):
-    b = arm.edit_bones.new(name)
-    b.head = (0.0, 0.0, z0)
-    b.tail = (0.0, 0.0, z1)
-bpy.ops.object.mode_set(mode='OBJECT')
-for name, bone in (("Body", "Lower"), ("Head", "Upper")):
-    ob = child(name, rig)
-    vg = ob.vertex_groups.new(name=bone)
-    vg.add(list(range(len(ob.data.vertices))), 1.0, 'REPLACE')
-    ob.modifiers.new("Armature", 'ARMATURE').object = rig
-child("Gizmo", rig).hide_render = True
-s = bpy.data.objects.new("Set", None)
-sc.collection.objects.link(s)
-child("Rig", s)
-child("Desk", s)
-pb = rig.pose.bones["Upper"]
-pb.matrix = mathutils.Matrix.Translation((1.0, 0.0, 0.0)) @ rig.data.bones["Upper"].matrix_local
-vl.update()
+const sc = C.scene;
+const vl = C.view_layer;
+function child(name, parent) {
+  const ob = D.objects.get(name);
+  ob.parent = parent;
+  ob.matrix_parent_inverse = Matrix.Identity(4);
+  return ob;
+}
+const arm = D.armatures.new("RigData");
+const rig = D.objects.new("Rig", arm);
+sc.collection.objects.link(rig);
+vl.objects.active = rig;
+rig.select_set(true);
+await bpy.ops.object.mode_set({mode: "EDIT"}, {object: rig});
+for (const [name, z0, z1] of [["Lower", 0, 2], ["Upper", 2, 4]]) {
+  const b = arm.edit_bones.new(name);
+  b.head = [0, 0, z0];
+  b.tail = [0, 0, z1];
+}
+await bpy.ops.object.mode_set({mode: "OBJECT"}, {object: rig});
+for (const [name, bone] of [["Body", "Lower"], ["Head", "Upper"]]) {
+  const ob = child(name, rig);
+  await bulk.vertex_groups({object: name, groups: [{name: bone, indices: new Int32Array([0, 1, 2, 3, 4, 5, 6, 7]), weights: 1}]});
+  ob.modifiers.new("Armature", "ARMATURE").object = rig;
+}
+child("Gizmo", rig).hide_render = true;
+const set = D.objects.new("Set", null);
+sc.collection.objects.link(set);
+child("Rig", set);
+child("Desk", set);
+const pb = rig.pose.bones.get("Upper");
+pb.matrix = Matrix.Translation([1, 0, 0]).matmul(Matrix(rig.data.bones.get("Upper").matrix_local));
+vl.update();
 "#;
 
 struct T {
@@ -78,15 +81,10 @@ impl T {
         self.call(cmd, params.clone())
             .unwrap_or_else(|e| panic!("{cmd} {params} failed: {e:?}"))
     }
-    /// Python setup through python.run_file: these fixtures use Python-only machinery
-    /// (edit-mode bones and mathutils) that the RNA binding does not expose.
-    fn py(&mut self, code: &str) -> Value {
-        let path = std::env::temp_dir().join(format!("ba-rig-{}.py", std::process::id()));
-        std::fs::write(&path, code).expect("write the setup script");
-        self.ok(
-            "python.run_file",
-            json!({"path": path.to_string_lossy(), "health": false}),
-        )
+    /// Fixture setup through script.run: the binding builds edit-mode bones, vertex groups
+    /// and mathutils transforms in place.
+    fn script(&mut self, code: &str) -> Value {
+        self.ok("script.run", json!({"code": code}))["result"].clone()
     }
 }
 
@@ -118,28 +116,33 @@ fn hierarchy_options_on_a_rigged_figure() {
         cfg: BaConfig::default(),
     };
     t.ok("session.reset", json!({}));
-    t.ok(
-        "render.configure",
-        json!({"width": 1920, "height": 1080, "percentage": 100}),
-    );
     // Camera at y=-20 looking along +Y: camera x = world x, camera y = world z, depth = y + 20;
     // half view 0.36 x 0.2025 at depth 1.
-    t.ok(
-        "camera.configure",
-        json!({"name": "Cam", "location": [0.0, -20.0, 0.0], "look_at": [0.0, 0.0, 0.0], "lens": 50.0, "set_active": true}),
+    t.script(
+        r#"C.scene.render.resolution_x = 1920;
+C.scene.render.resolution_y = 1080;
+C.scene.render.resolution_percentage = 100;
+const cam = D.cameras.new("Cam");
+const ob = D.objects.new("Cam", cam);
+ob.location = [0, -20, 0];
+ob.rotation_euler = Vector([0, 0, 0]).sub(ob.location).to_track_quat("-Z", "Y").to_euler();
+cam.lens = 50;
+C.scene.collection.objects.link(ob);
+C.scene.camera = ob;
+for (const [name, loc, scale] of [
+  ["Body", [0, 0, 1], [1, 1, 1]],
+  ["Head", [0, 0, 2.5], [1, 1, 1]],
+  ["Gizmo", [50, 0, 0], [1, 1, 1]],
+  ["Desk", [0, 0, -0.5], [3, 3, 0.6]],
+]) {
+  await bpy.ops.mesh.primitive_cube_add({size: 2, location: loc});
+  const cube = C.view_layer.objects.active;
+  cube.name = name;
+  cube.scale = scale;
+}
+return true;"#,
     );
-    for (name, loc, scale) in [
-        ("Body", [0.0, 0.0, 1.0], [1.0, 1.0, 1.0]),
-        ("Head", [0.0, 0.0, 2.5], [1.0, 1.0, 1.0]),
-        ("Gizmo", [50.0, 0.0, 0.0], [1.0, 1.0, 1.0]),
-        ("Desk", [0.0, 0.0, -0.5], [3.0, 3.0, 0.6]),
-    ] {
-        t.ok(
-            "object.create",
-            json!({"type": "cube", "name": name, "location": loc, "scale": scale}),
-        );
-    }
-    t.py(RIG);
+    t.script(RIG);
 
     // The evaluated figure: Body x -1..1, z 0..2; Head (posed) x 0..2, z 1.5..3.5; y -1..1.
     // Its union is x -1..2, z 0..3.5, nearest depth 19.

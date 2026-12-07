@@ -287,8 +287,8 @@ mod tests {
         let err = apply(failed, ConsoleReport::default()).unwrap_err();
         assert_eq!(err.code, ErrorCode::BlenderError);
         let hint = err.fix_hint.unwrap();
-        assert!(hint.contains("workers: 1"), "{hint}");
-        assert!(hint.contains("cycles_device CPU"), "{hint}");
+        assert!(hint.contains("lower resolution or samples"), "{hint}");
+        assert!(hint.contains("config.cycles_device CPU"), "{hint}");
         let details = err.details.unwrap();
         assert_eq!(details["gpu_out_of_memory"], true);
         assert!(details.get("free_vram_mib").is_some(), "{details}");
@@ -300,7 +300,12 @@ mod tests {
             ConsoleReport::default(),
         )
         .unwrap_err();
-        assert!(lower.fix_hint.unwrap().contains("workers: 1"));
+        assert!(
+            lower
+                .fix_hint
+                .unwrap()
+                .contains("lower resolution or samples")
+        );
 
         // Other failures and already-classified ones keep their hint.
         let other = apply(

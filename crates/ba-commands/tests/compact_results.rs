@@ -2,6 +2,7 @@
 //! listings unless asked with detail: true; whatever information they leave out is named in
 //! more, with a call that returns it; inside script.run their calls get the full result unless
 //! a call passes detail: false. GPU-free.
+#![cfg(feature = "script")]
 
 use ba_commands::{HandlerRegistry, SessionState};
 use ba_protocol::{BaConfig, CommandError};
@@ -79,113 +80,57 @@ fn compact_results_detail_and_more() {
         },
     };
     h.ok("session.reset", json!({}));
-    h.ok("object.create", json!({"type": "empty", "name": "Root"}));
-    for i in 0..105 {
-        h.ok(
-            "object.create",
-            json!({"type": "empty", "name": format!("E{i:03}")}),
-        );
-    }
     h.ok(
-        "object.create",
-        json!({"type": "camera", "name": "Cam", "location": [1.0, 2.0, 3.0]}),
-    );
-    h.ok("material.create", json!({"name": "Base"}));
-
-    // object.create: no echo, unset or default fields; the full summary with detail.
-    let (compact, full, _) = h.both("object.create", json!({"type": "cube", "name": "Box"}));
-    assert_eq!(
-        compact,
-        json!({"name": "Box", "type": "MESH", "data": "Box", "vertices": 8, "edges": 12, "polygons": 6})
-    );
-    assert_eq!(full["primitive"], "cube");
-    assert_eq!(full["scale"], json!([1.0, 1.0, 1.0]));
-    assert_eq!(full["parent"], Value::Null);
-    // A value that differs from its default stays.
-    let set = h.ok(
-        "object.set",
-        json!({"name": "Cam", "parent": "Root", "custom_props": {"k": 2.5}}),
-    );
-    assert_eq!(set["parent"], "Root", "{set}");
-    assert_eq!(set["custom_props"], json!({"k": 2.5}), "{set}");
-    assert_eq!(set["location"], json!([1.0, 2.0, 3.0]), "{set}");
-    let (compact, full, _) = h.both("object.duplicate", json!({"name": "Cam"}));
-    assert!(
-        compact.get("source").is_none() && full["source"] == "Cam",
-        "{compact} {full}"
+        "script.run",
+        json!({"code": r#"
+const root = D.objects.new("Root", null);
+C.scene.collection.objects.link(root);
+for (let i = 0; i < 105; i++) {
+  const ob = D.objects.new("E" + String(i).padStart(3, "0"), null);
+  C.scene.collection.objects.link(ob);
+}
+const cam = D.objects.new("Cam", D.cameras.new("Cam"));
+cam.location = [1, 2, 3];
+C.scene.collection.objects.link(cam);
+cam.parent = root;
+D.materials.new("Base");
+return "built";"#}),
     );
 
-    // scene.inspect: rows capped at 100 without a limit, lists left out, both named in more.
+    // scene.inspect: the overview groups the scene and names the rows it left out in more; the
+    // more call (detail: true) returns the rows and the collections together.
     let (compact, full, followed) = h.both("scene.inspect", json!({}));
     let total = full["objects"].as_array().unwrap().len();
-    assert_eq!(compact["objects"].as_array().unwrap().len(), 100);
-    assert_eq!(compact["objects_omitted"], json!(total - 100));
-    assert!(compact.get("collections").is_none() && full["collections"].is_array());
+    assert!(
+        compact.get("objects").is_none(),
+        "the overview must not list object rows: {compact}"
+    );
     let more = compact["more"].clone();
     assert!(
-        more["omitted"].as_str().unwrap().contains("object rows"),
+        more["omitted"]
+            .as_str()
+            .unwrap()
+            .contains("object's own row"),
         "{more}"
     );
     assert_eq!(followed["objects"].as_array().unwrap().len(), total);
     assert!(followed["collections"].is_array());
-    let rows = compact["objects"].as_array().unwrap();
-    let row = rows.iter().find(|r| r["name"] == "E000").expect("E000 row");
-    assert_eq!(keys(row), vec!["name", "type"], "{row}");
+    let rows = followed["objects"].as_array().unwrap();
     let cam = rows.iter().find(|r| r["name"] == "Cam").expect("Cam row");
     assert_eq!(cam["parent"], "Root", "{cam}");
+    // A row form is compacted too: rows keep only their set fields and the first 100; the
+    // rest is counted and named in more.
+    let compact_rows = h.ok("scene.inspect", json!({"type_filter": "EMPTY"}));
+    let rows = compact_rows["objects"].as_array().unwrap();
+    assert_eq!(rows.len(), 100, "{compact_rows}");
+    assert_eq!(compact_rows["objects_omitted"], json!(6));
+    let row = rows.iter().find(|r| r["name"] == "E000").expect("E000 row");
+    assert_eq!(keys(row), vec!["name", "type"], "{row}");
+    assert!(compact_rows.get("collections").is_none());
     // A limit is respected without a cap.
     let limited = h.ok("scene.inspect", json!({"limit": 3}));
     assert_eq!(limited["objects"].as_array().unwrap().len(), 3);
     assert!(limited.get("objects_omitted").is_none());
-
-    // nodegraph.apply: counts and what changed; the listing via nodegraph.inspect.
-    let request = json!({"target": "Base", "target_type": "material", "mode": "patch",
-        "nodes": [{"name": "Noise", "type": "ShaderNodeTexNoise"}]});
-    let (compact, full, followed) = h.both("nodegraph.apply", request);
-    assert_eq!(compact["created_nodes"], json!(["Noise"]), "{compact}");
-    assert!(compact.get("nodes").is_none() && full["nodes"].is_array());
-    let listing = followed;
-    assert!(
-        listing["nodes"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .any(|n| n["name"] == "Noise"),
-        "{listing}"
-    );
-
-    // material.create, camera.configure, light.configure, rig.define_controls: defaults left out.
-    let (compact, full, _) = h.both(
-        "material.create",
-        json!({"name": "Red", "base_color": [1.0, 0.0, 0.0, 1.0]}),
-    );
-    assert_eq!(
-        keys(&compact["principled"]),
-        vec!["base_color"],
-        "{compact}"
-    );
-    assert_eq!(full["principled"]["roughness"], json!(0.5));
-    let (compact, full, _) = h.both("camera.configure", json!({"name": "Cam", "lens": 35.0}));
-    assert_eq!(compact["lens"], json!(35.0));
-    assert!(
-        compact.get("clip_start").is_none() && full.get("clip_start").is_some(),
-        "{compact}"
-    );
-    let (compact, full, _) = h.both(
-        "light.configure",
-        json!({"name": "Key", "light_type": "POINT", "energy": 50.0}),
-    );
-    assert!(
-        compact.get("color").is_none() && full["color"].is_array(),
-        "{compact}"
-    );
-    let (compact, full, _) = h.both(
-        "rig.define_controls",
-        json!({"object": "Root", "controls": [{"name": "lift", "default": 0.5, "min": 0.0, "max": 1.0}]}),
-    );
-    assert!(
-        compact["controls"][0].get("step").is_none() && full["controls"][0].get("step").is_some()
-    );
 
     // render.contact_sheet: the sheet, its cells and what it shows; the rest via more.
     let dir = std::env::temp_dir().join(format!("ba_compact_sheet_{}", std::process::id()));
@@ -232,12 +177,13 @@ fn compact_results_detail_and_more() {
     // A rendered sheet (Cycles on the CPU, so this stays GPU-free) reports more than one composed
     // from images: what it rendered with and whether it was this session's first render. Those
     // are left out of the compact form, so the full report and the more call must carry them.
-    // The GPU sheet tests (contact_sheet_auto_gpu, contact_sheet_shots_gpu, gpu_cold_shaders) read
-    // them and are #[ignore]d, so nothing but this pins their shape in CI.
-    h.ok("rna.set", json!({"path": "scene.camera", "value": "Cam"}));
     h.ok(
-        "render.configure",
-        json!({"engine": "CYCLES", "samples": 1}),
+        "script.run",
+        json!({"code": r#"C.scene.camera = D.objects.get("Cam");
+C.scene.render.engine = "CYCLES";
+C.scene.cycles.device = "CPU";
+C.scene.cycles.samples = 1;
+return true;"#}),
     );
     let (compact, full, followed) = h.both(
         "render.contact_sheet",
@@ -268,10 +214,11 @@ fn compact_results_detail_and_more() {
     assert!(full["first_render_in_session"].is_boolean(), "{full}");
     let _ = std::fs::remove_dir_all(&dir);
 
-    // Inside script.run calls get full results, unless a call passes detail: false.
+    // Inside script.run calls get full results, unless a call passes detail: false; that call is
+    // the compact overview, so it has no object rows but keeps the grouped collections tree.
     let out = h.ok(
         "script.run",
-        json!({"code": "const a = await ba.scene.inspect({}); const b = await ba.scene.inspect({detail: false}); return [a.objects.length, a.collections ? 1 : 0, b.objects.length, b.collections ? 1 : 0];"}),
+        json!({"code": "const a = await ba.scene.inspect({}); const b = await ba.scene.inspect({detail: false}); return [a.objects.length, a.collections ? 1 : 0, b.objects === undefined, Array.isArray(b.collections)];"}),
     );
-    assert_eq!(out["result"], json!([total, 1, 100, 0]), "{out}");
+    assert_eq!(out["result"], json!([total, 1, true, true]), "{out}");
 }

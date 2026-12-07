@@ -2,8 +2,10 @@
 //! next command that needs it. Each sequence runs twice in a fresh scene, lazily and with a
 //! read after every command (which evaluates at once, as before), and every command result
 //! and the final state of every object must match. Covers parenting (matrix_world), hidden
-//! objects, drivers, writes to driven objects, and script.run.
-//! GPU-free.
+//! objects, drivers, duplicates and deletes, and mesh edits through mesh.bmesh_ops. The edits
+//! themselves go through script.run's bpy binding, the one write path left. GPU-free.
+//! The scene is built through script.run's bpy binding, so this needs the crate's `script` feature.
+#![cfg(feature = "script")]
 
 use ba_commands::{HandlerRegistry, SessionState};
 use ba_protocol::BaConfig;
@@ -34,38 +36,24 @@ impl Harness {
         }
     }
 
-    fn get(&mut self, path: &str) -> Value {
-        self.call("rna.get", &json!({"path": path}))["value"].clone()
-    }
-
     /// Run `steps` in a fresh scene; `eager` reads after every step. Returns every step's
-    /// result and the final state of `objects`.
+    /// result and the final scene.object_inspect of `objects`.
     fn run(&mut self, steps: &[Step], objects: &[&str], eager: bool) -> Vec<Value> {
         self.call("session.reset", &json!({}));
         let mut out = Vec::new();
         for (cmd, params) in steps {
-            // Calls inside script.run get full results; so do these.
-            let mut params = params.clone();
-            if self.specs.get(cmd).is_some_and(ba_spec::accepts_detail) {
-                params["detail"] = json!(true);
-            }
-            out.push(json!({"cmd": cmd, "result": self.call(cmd, &params)}));
+            out.push(stable(
+                &json!({"cmd": cmd, "result": self.call(cmd, params)}),
+            ));
             if eager {
-                self.get("scene.frame_current");
+                self.call("scene.inspect", &json!({}));
             }
         }
         for name in objects {
-            let key = format!("objects[{}]", json!(name));
-            let detail = self.call("scene.object_inspect", &json!({"name": name}));
-            out.push(json!({
+            out.push(stable(&json!({
                 "object": name,
-                "location": self.get(&format!("{key}.location")),
-                "rotation_euler": self.get(&format!("{key}.rotation_euler")),
-                "scale": self.get(&format!("{key}.scale")),
-                "matrix_world": self.get(&format!("{key}.matrix_world")),
-                "world_matrix": detail["world_matrix"],
-                "drivers": detail["drivers"],
-            }));
+                "detail": self.call("scene.object_inspect", &json!({"name": name})),
+            })));
         }
         out
     }
@@ -81,375 +69,207 @@ fn harness() -> Harness {
     }
 }
 
-fn drive(object: &str, index: i64, expression: &str) -> Step {
-    (
-        "rig.drive",
-        json!({"object": object, "data_path": "location", "index": index, "expression": expression,
-               "variables": [{"name": "lift", "type": "SINGLE_PROP", "target": "Ctl", "data_path": "[\"lift\"]"}]}),
-    )
-}
-
 /// A command and its params.
 type Step = (&'static str, Value);
 /// A label, its steps and the objects whose final state is compared.
 type Sequence = (&'static str, Vec<Step>, Vec<&'static str>);
+
+/// JSON without wall-clock times, so two runs compare equal.
+fn stable(value: &Value) -> Value {
+    match value {
+        Value::Object(map) => Value::Object(
+            map.iter()
+                .filter(|(key, _)| key.as_str() != "elapsed_ms")
+                .map(|(key, value)| (key.clone(), stable(value)))
+                .collect(),
+        ),
+        Value::Array(items) => Value::Array(items.iter().map(stable).collect()),
+        other => other.clone(),
+    }
+}
+
+fn script(code: &str) -> Step {
+    ("script.run", json!({"code": code}))
+}
+
+const CUBE: &str = "function cube(name) {\
+    const me = D.meshes.new(name);\
+    me.from_pydata([[-1,-1,-1],[1,-1,-1],[1,1,-1],[-1,1,-1],[-1,-1,1],[1,-1,1],[1,1,1],[-1,1,1]], [], [[0,3,2,1],[4,5,6,7],[0,1,5,4],[1,2,6,5],[2,3,7,6],[3,0,4,7]]);\
+    const ob = D.objects.new(name, me);\
+    C.scene.collection.objects.link(ob);\
+    return ob;\
+}";
 
 fn sequences() -> Vec<Sequence> {
     vec![
         (
             "parenting and matrix_world",
             vec![
-                (
-                    "object.create",
-                    json!({"type": "empty", "name": "P", "location": [1.0, 2.0, 3.0]}),
+                script(&format!(
+                    "{CUBE}\nconst P = D.objects.new('P', null); C.scene.collection.objects.link(P); P.location = [1, 2, 3]; return 1"
+                )),
+                script(&format!(
+                    "{CUBE}\nconst Cobj = cube('C'); Cobj.parent = D.objects.get('P'); Cobj.location = [0, 1, 0]; return 1"
+                )),
+                script(
+                    "const P = D.objects.get('P'); P.location = [5, 0, 0]; P.rotation_euler = [0, 0, 1.5707963267948966]; return 1",
                 ),
-                (
-                    "object.create",
-                    json!({"type": "cube", "name": "C", "parent": "P", "location": [0.0, 1.0, 0.0]}),
-                ),
-                (
-                    "object.transform",
-                    json!({"name": "P", "location": [5.0, 0.0, 0.0], "rotation_degrees": [0.0, 0.0, 90.0]}),
-                ),
-                (
-                    "object.create",
-                    json!({"type": "cube", "name": "G", "parent": "C", "location": [2.0, 2.0, 2.0]}),
-                ),
-                (
-                    "object.transform",
-                    json!({"name": "C", "scale": [2.0, 2.0, 2.0]}),
-                ),
-                (
-                    "rna.set",
-                    json!({"path": "objects[\"P\"].location", "value": [0.0, 0.0, 4.0]}),
-                ),
-                (
-                    "object.transform",
-                    json!({"name": "G", "look_at": [0.0, 0.0, 0.0]}),
-                ),
+                script(&format!(
+                    "{CUBE}\nconst G = cube('G'); G.parent = D.objects.get('C'); G.location = [2, 2, 2]; return 1"
+                )),
+                script("D.objects.get('C').scale = [2, 2, 2]; return 1"),
+                script("D.objects.get('P').location = [0, 0, 4]; return 1"),
+                script("D.objects.get('G').rotation_euler = [0.3, 0.2, 0.1]; return 1"),
             ],
             vec!["P", "C", "G"],
         ),
         (
             "hidden objects",
             vec![
-                ("object.create", json!({"type": "cube", "name": "H"})),
-                ("object.create", json!({"type": "empty", "name": "Ctl"})),
-                (
-                    "object.set",
-                    json!({"name": "Ctl", "custom_props": {"lift": 1.5}}),
+                script(&format!("{CUBE}\ncube('H'); return 1")),
+                script(
+                    "C.scene.collection.objects.link(D.objects.new('Ctl', null)); D.objects.get('Ctl')['lift'] = 1.5; return 1",
                 ),
-                ("object.set", json!({"name": "H", "hide_viewport": true})),
-                (
-                    "object.transform",
-                    json!({"name": "H", "location": [3.0, 0.0, 0.0]}),
+                script("D.objects.get('H').hide_viewport = true; return 1"),
+                script("D.objects.get('H').location = [3, 0, 0]; return 1"),
+                script(
+                    "const d = D.objects.get('H').driver_add('location', 2).driver;\
+                        d.type = 'SCRIPTED'; d.expression = 'lift * 2';\
+                        const v = d.variables.new(); v.name = 'lift'; v.type = 'SINGLE_PROP';\
+                        v.targets[0].id = D.objects.get('Ctl'); v.targets[0].data_path = '[\"lift\"]';\
+                        return 1",
                 ),
-                drive("H", 2, "lift * 2"),
-                (
-                    "object.create",
-                    json!({"type": "cube", "name": "K", "parent": "H", "location": [0.0, 0.0, 1.0]}),
-                ),
+                script(&format!(
+                    "{CUBE}\nconst K = cube('K'); K.parent = D.objects.get('H'); K.location = [0, 0, 1]; return 1"
+                )),
             ],
             vec!["H", "K"],
         ),
         (
             "drivers",
             vec![
-                ("object.create", json!({"type": "empty", "name": "Ctl"})),
-                (
-                    "object.set",
-                    json!({"name": "Ctl", "custom_props": {"lift": 0.5}}),
+                script(
+                    "C.scene.collection.objects.link(D.objects.new('Ctl', null)); D.objects.get('Ctl')['lift'] = 0.5; return 1",
                 ),
-                (
-                    "object.create",
-                    json!({"type": "cube", "name": "A", "location": [0.0, 0.0, 9.0]}),
-                ),
-                drive("A", 2, "lift * 2"),
-                (
-                    "rna.set",
-                    json!({"path": "objects[\"Ctl\"][\"lift\"]", "value": 3.5}),
-                ),
-                ("object.create", json!({"type": "cube", "name": "B"})),
-                drive("B", 1, "lift + 1"),
-                (
-                    "object.transform",
-                    json!({"name": "Ctl", "location": [1.0, 1.0, 1.0]}),
-                ),
-                (
-                    "rig.drive",
-                    json!({"object": "B", "data_path": "location", "index": 2, "expression": "1 / (zero - 1)",
-                    "variables": [{"name": "zero", "type": "TRANSFORMS", "target": "Ctl", "transform_type": "LOC_X"}]}),
+                script(&format!(
+                    "{CUBE}\nconst A = cube('A'); A.location = [0, 0, 9];\
+                     const d = A.driver_add('location', 2).driver;\
+                     d.type = 'SCRIPTED'; d.expression = 'lift * 2';\
+                     const v = d.variables.new(); v.name = 'lift'; v.type = 'SINGLE_PROP';\
+                     v.targets[0].id = D.objects.get('Ctl'); v.targets[0].data_path = '[\"lift\"]';\
+                     return 1"
+                )),
+                script("D.objects.get('Ctl')['lift'] = 3.5; return 1"),
+                script(&format!(
+                    "{CUBE}\nconst B = cube('B');\
+                     const d = B.driver_add('location', 1).driver;\
+                     d.type = 'SCRIPTED'; d.expression = 'lift + 1';\
+                     const v = d.variables.new(); v.name = 'lift'; v.type = 'SINGLE_PROP';\
+                     v.targets[0].id = D.objects.get('Ctl'); v.targets[0].data_path = '[\"lift\"]';\
+                     return 1"
+                )),
+                script("D.objects.get('Ctl').location = [1, 1, 1]; return 1"),
+                script(
+                    "const B = D.objects.get('B');\
+                        const d = B.driver_add('location', 2).driver;\
+                        d.type = 'SCRIPTED'; d.expression = 'zero + 1';\
+                        const v = d.variables.new(); v.name = 'zero'; v.type = 'TRANSFORMS';\
+                        v.targets[0].id = D.objects.get('Ctl'); v.targets[0].transform_type = 'LOC_X';\
+                        return 1",
                 ),
             ],
             vec!["Ctl", "A", "B"],
         ),
         (
-            "object.set, delete, duplicate and mesh edits; drivers on a written control",
+            "duplicate, delete, parenting and mesh edits",
             vec![
-                ("object.create", json!({"type": "empty", "name": "Ctl"})),
-                (
-                    "object.set",
-                    json!({"name": "Ctl", "custom_props": {"lift": 0.5}}),
+                script(
+                    "C.scene.collection.objects.link(D.objects.new('Ctl', null)); D.objects.get('Ctl')['lift'] = 0.5; return 1",
                 ),
-                (
-                    "object.create",
-                    json!({"type": "empty", "name": "P", "location": [0.0, 0.0, 2.0]}),
+                script(
+                    "const P = D.objects.new('P', null); C.scene.collection.objects.link(P); P.location = [0, 0, 2]; return 1",
                 ),
-                (
-                    "object.create",
-                    json!({"type": "cube", "name": "C", "location": [1.0, 0.0, 0.0]}),
+                script(&format!(
+                    "{CUBE}\nconst Cobj = cube('C'); Cobj.parent = D.objects.get('P'); Cobj.location = [1, 0, 0]; return 1"
+                )),
+                script("D.objects.get('C')['w'] = 1.5; return 1"),
+                script(
+                    "const Cobj = D.objects.get('C');\
+                        const d = Cobj.driver_add('location', 2).driver;\
+                        d.type = 'SCRIPTED'; d.expression = 'lift * 2';\
+                        const v = d.variables.new(); v.name = 'lift'; v.type = 'SINGLE_PROP';\
+                        v.targets[0].id = D.objects.get('Ctl'); v.targets[0].data_path = '[\"lift\"]';\
+                        return 1",
                 ),
-                (
-                    "object.set",
-                    json!({"name": "C", "parent": "P", "keep_transform": false}),
+                script("D.objects.get('Ctl')['lift'] = 1.0; return 1"),
+                script(&format!(
+                    "{CUBE}\nconst Dob = cube('D');\
+                     const d = Dob.driver_add('location', 1).driver;\
+                     d.type = 'SCRIPTED'; d.expression = 'lift + 1';\
+                     const v = d.variables.new(); v.name = 'lift'; v.type = 'SINGLE_PROP';\
+                     v.targets[0].id = D.objects.get('Ctl'); v.targets[0].data_path = '[\"lift\"]';\
+                     return 1"
+                )),
+                script(
+                    "const Dob = D.objects.get('D'); Dob.hide_render = true; Dob.name = 'D2'; return 1",
                 ),
-                (
-                    "object.set",
-                    json!({"name": "C", "custom_props": {"w": 1.5}}),
+                script("D.objects.get('D2').parent = D.objects.get('P'); return 1"),
+                script(
+                    // The duplicate inherits D2's location driver; remove it on the copy so the
+                    // placement below writes authored location instead of a driven property.
+                    "const src = D.objects.get('D2');\
+                        const dup = src.copy(); dup.data = src.data; dup.name = 'Dup';\
+                        dup.driver_remove('location', 1);\
+                        dup.location = [src.location[0], src.location[1] + 3, src.location[2]];\
+                        C.scene.collection.objects.link(dup);\
+                        return 1",
                 ),
-                drive("C", 2, "lift * 2"),
-                (
-                    "rna.set",
-                    json!({"path": "objects[\"Ctl\"][\"lift\"]", "value": 1.0}),
+                script(
+                    "const src = D.objects.get('C');\
+                        const dup = src.copy(); dup.data = src.data; dup.name = 'CDup';\
+                        C.scene.collection.objects.link(dup);\
+                        return 1",
                 ),
-                // Divides by zero with the written value, 1.0.
-                drive("C", 0, "1 / (lift - 1)"),
-                ("object.create", json!({"type": "cube", "name": "D"})),
-                drive("D", 1, "lift + 1"),
-                (
-                    "object.set",
-                    json!({"name": "D", "hide_render": true, "new_name": "D2"}),
-                ),
-                ("object.set", json!({"name": "D2", "parent": "P"})),
-                (
-                    "object.duplicate",
-                    json!({"name": "D2", "new_name": "Dup", "offset": [0.0, 3.0, 0.0]}),
-                ),
-                ("object.duplicate", json!({"name": "C", "new_name": "CDup"})),
-                (
-                    "object.create",
-                    json!({"type": "cube", "name": "E", "parent": "D2", "location": [2.0, 2.0, 0.0]}),
-                ),
-                ("object.delete", json!({"name": "D2"})),
-                (
-                    "mesh.from_data",
-                    json!({"name": "M", "vertices": [[0, 0, 0], [1, 0, 0], [0, 1, 0]], "faces": [[0, 1, 2]], "location": [0.0, 0.0, 4.0]}),
+                script(&format!(
+                    "{CUBE}\nconst E = cube('E'); E.parent = D.objects.get('D2'); E.location = [2, 2, 0]; return 1"
+                )),
+                script("D.objects.remove(D.objects.get('D2')); return 1"),
+                script(
+                    "const me = D.meshes.new('M');\
+                        me.from_pydata([[0,0,0],[1,0,0],[0,1,0]], [], [[0,1,2]]);\
+                        const ob = D.objects.new('M', me);\
+                        ob.location = [0, 0, 4];\
+                        C.scene.collection.objects.link(ob);\
+                        return 1",
                 ),
                 (
                     "mesh.bmesh_ops",
                     json!({"object": "C", "ops": [{"op": "subdivide", "cuts": 1}]}),
                 ),
-                (
-                    "modifier.add",
-                    json!({"object": "C", "type": "BEVEL", "name": "Bev"}),
+                script(
+                    "const c = D.objects.get('E').constraints.new('COPY_LOCATION'); c.target = D.objects.get('P'); return 1",
                 ),
-                (
-                    "modifier.set",
-                    json!({"object": "C", "name": "Bev", "props": {"width": 0.1}}),
-                ),
-                (
-                    "constraint.add",
-                    json!({"object": "E", "type": "COPY_LOCATION", "target": "P"}),
-                ),
-                ("modifier.remove", json!({"object": "C", "name": "Bev"})),
             ],
             vec!["Ctl", "P", "C", "Dup", "CDup", "E", "M"],
-        ),
-        (
-            "object.set on keyed and driven objects",
-            vec![
-                ("object.create", json!({"type": "empty", "name": "Ctl"})),
-                (
-                    "object.set",
-                    json!({"name": "Ctl", "custom_props": {"lift": 0.5}}),
-                ),
-                ("object.create", json!({"type": "cube", "name": "K"})),
-                ("object.create", json!({"type": "cube", "name": "N1"})),
-                (
-                    "object.set",
-                    json!({"name": "K", "collection": "Group", "custom_props": {"w": 1.5}}),
-                ),
-                (
-                    "rna.set",
-                    json!({"path": "objects[\"K\"].location", "value": [9.0, 9.0, 9.0]}),
-                ),
-                ("object.set", json!({"name": "K", "hide_render": true})),
-                ("object.create", json!({"type": "cube", "name": "D"})),
-                drive("D", 2, "lift * 2"),
-                (
-                    "rna.set",
-                    json!({"path": "objects[\"Ctl\"][\"lift\"]", "value": 1.5}),
-                ),
-                ("object.set", json!({"name": "D", "collection": "Group"})),
-                // A keyed control re-keyed since the last evaluation: D's driver input is stale.
-                (
-                    "object.set",
-                    json!({"name": "D", "custom_props": {"q": 2.5}}),
-                ),
-                ("object.set", json!({"name": "D", "hide_viewport": false})),
-                // A TRANSFORMS variable: evaluated with the whole scene.
-                ("object.create", json!({"type": "cube", "name": "T"})),
-                (
-                    "rig.drive",
-                    json!({"object": "T", "data_path": "location", "index": 1, "expression": "z + 1",
-                    "variables": [{"name": "z", "type": "TRANSFORMS", "target": "K", "transform_type": "LOC_Z"}]}),
-                ),
-                // Moves K's unkeyed Z, which T's variable reads.
-                (
-                    "object.transform",
-                    json!({"name": "K", "location": [2.0, 0.0, 3.0]}),
-                ),
-                ("object.set", json!({"name": "T", "new_name": "T2"})),
-            ],
-            vec!["Ctl", "K", "D", "T2"],
-        ),
-        (
-            "writes to animated and driven objects",
-            vec![
-                ("object.create", json!({"type": "empty", "name": "Ctl"})),
-                (
-                    "object.set",
-                    json!({"name": "Ctl", "custom_props": {"lift": 2.5}}),
-                ),
-                ("object.create", json!({"type": "cube", "name": "K"})),
-                (
-                    "object.transform",
-                    json!({"name": "K", "location": [1.0, 1.0, 1.0]}),
-                ),
-                ("object.create", json!({"type": "cube", "name": "D"})),
-                drive("D", 2, "lift * 2"),
-                (
-                    "rna.set",
-                    json!({"path": "objects[\"Ctl\"][\"lift\"]", "value": 4.5}),
-                ),
-                (
-                    "object.transform",
-                    json!({"name": "D", "location": [0.0, 0.0, 7.0]}),
-                ),
-                (
-                    "rna.set",
-                    json!({"path": "objects[\"D\"].location", "value": [1.0, 2.0, 3.0]}),
-                ),
-                (
-                    "modifier.add",
-                    json!({"object": "K", "type": "BEVEL", "props": {"width": 0.1}}),
-                ),
-                ("material.create", json!({"name": "M"})),
-                ("material.assign", json!({"object": "D", "material": "M"})),
-                (
-                    "object.create",
-                    json!({"type": "cube", "name": "Child", "parent": "K", "location": [0.0, 0.0, 2.0]}),
-                ),
-            ],
-            vec!["Ctl", "K", "D", "Child"],
         ),
     ]
 }
 
 /// One Blender per process: the checks share it.
 #[test]
-fn lazy_evaluation_matches_eager_and_scripts_match_single_commands() {
+fn lazy_evaluation_matches_eager() {
     let mut h = harness();
-    lazy_matches_eager(&mut h);
-    #[cfg(feature = "script")]
-    script_run_matches_single_commands(&mut h);
-    later_writes_are_evaluated_with_pending_changes(&mut h);
-}
-
-/// A write that never evaluated by itself (rna.set) after a deferred change is evaluated
-/// together with it: a driver reading the written value shows its new result, where
-/// evaluating at once left it stale until the next evaluation.
-fn later_writes_are_evaluated_with_pending_changes(h: &mut Harness) {
-    let steps = [
-        ("object.create", json!({"type": "empty", "name": "Ctl"})),
-        (
-            "object.set",
-            json!({"name": "Ctl", "custom_props": {"lift": 2.0}}),
-        ),
-        ("object.create", json!({"type": "cube", "name": "D"})),
-        drive("D", 2, "lift * 2"),
-        (
-            "object.transform",
-            json!({"name": "D", "location": [0.0, 0.0, 7.0]}),
-        ),
-        (
-            "rna.set",
-            json!({"path": "objects[\"Ctl\"][\"lift\"]", "value": 4.0}),
-        ),
-    ];
-    let lazy = h.run(&steps, &[], false);
-    let read = h.get("objects[\"D\"].location");
-    assert!(
-        lazy.iter().all(|row| row["result"]["error"].is_null()),
-        "{lazy:#?}"
-    );
-    assert_eq!(read, json!([0.0, 0.0, 8.0]), "lift 4 drives z to 8");
-    h.run(&steps, &[], true);
-    assert_eq!(
-        h.get("objects[\"D\"].location"),
-        json!([0.0, 0.0, 4.0]),
-        "eager: still lift 2"
-    );
-}
-
-fn lazy_matches_eager(h: &mut Harness) {
     for (label, steps, objects) in sequences() {
         let lazy = h.run(&steps, &objects, false);
         let eager = h.run(&steps, &objects, true);
         for (l, e) in lazy.iter().zip(&eager) {
             assert_eq!(l, e, "{label}: lazy and eager differ");
         }
-        // Every step ran, except the driver that divides by zero, which it only does with Ctl's
-        // new location.
+        // Every step ran.
         let failed: Vec<&Value> = lazy
             .iter()
             .filter(|row| !row["result"]["error"].is_null())
             .collect();
-        let expected =
-            usize::from(label.starts_with("drivers") || label.ends_with("a written control"));
-        assert_eq!(failed.len(), expected, "{label}: {failed:#?}");
-    }
-}
-
-/// Equal JSON, numbers compared by value (the script's JSON writes 1.0 as 1).
-#[cfg(feature = "script")]
-fn same(a: &Value, b: &Value) -> bool {
-    match (a, b) {
-        (Value::Number(x), Value::Number(y)) => x.as_f64() == y.as_f64(),
-        (Value::Array(x), Value::Array(y)) => {
-            x.len() == y.len() && x.iter().zip(y).all(|(x, y)| same(x, y))
-        }
-        (Value::Object(x), Value::Object(y)) => {
-            x.len() == y.len() && x.iter().all(|(k, v)| y.get(k).is_some_and(|w| same(v, w)))
-        }
-        _ => a == b,
-    }
-}
-
-#[cfg(feature = "script")]
-fn script_run_matches_single_commands(h: &mut Harness) {
-    for (label, steps, objects) in sequences() {
-        let single = h.run(&steps, &objects, false);
-        let calls: Vec<Value> = steps
-            .iter()
-            .map(|(cmd, params)| json!([cmd, params]))
-            .collect();
-        let code = "const out = [];\nfor (const [cmd, p] of params.calls) {\n  const [ns, name] = cmd.split('.');\n  try { out.push(await ba[ns][name](p)); } catch (e) { out.push({error: e.code, message: e.message.slice(cmd.length + 2)}); }\n}\nreturn out;";
-        h.call("session.reset", &json!({}));
-        let script = h.call(
-            "script.run",
-            &json!({"code": code, "params": {"calls": calls}}),
-        );
-        let results = script["result"]
-            .as_array()
-            .unwrap_or_else(|| panic!("{label}: {script}"));
-        for (i, result) in results.iter().enumerate() {
-            assert!(
-                same(result, &single[i]["result"]),
-                "{label}: step {i} ({}): {result} != {}",
-                steps[i].0,
-                single[i]["result"]
-            );
-        }
+        assert_eq!(failed.len(), 0, "{label}: {failed:#?}");
     }
 }

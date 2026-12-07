@@ -27,11 +27,6 @@ impl<'a> Session<'a> {
             state: SessionState::new("teartest-script-fs"),
             cfg: BaConfig::default(),
         };
-        // Under the cargo state dir (target/test-state, see .cargo/config.toml), so the test
-        // leaves nothing in the temp directory.
-        session.state.python_calls.log = ba_protocol::platform::state_dir()
-            .join(format!("ba-script-fs-{}", std::process::id()))
-            .join("python-calls.jsonl");
         session.ok("session.reset", json!({}));
         session
     }
@@ -329,7 +324,10 @@ return o;",
 fn a_run_returns_what_changed_and_the_problems_with_fixes() {
     shared_engine(false, |eng| {
         let mut s = Session::new(eng);
-        s.ok("object.create", json!({"type": "empty", "name": "Before"}));
+        s.ok(
+            "script.run",
+            json!({"code": "C.scene.collection.objects.link(D.objects.new('Before', null));"}),
+        );
 
         // A read-only run has nothing to report.
         let out = s.ok(
@@ -344,7 +342,7 @@ fn a_run_returns_what_changed_and_the_problems_with_fixes() {
         // A run that adds objects (one with a zero scale) says so, with the problem's fix.
         let out = s.ok(
             "script.run",
-            json!({"code": "for (const name of ['A', 'B']) await ba.object.create({type: 'cube', name});\nawait ba.object.transform({name: 'A', scale: [0, 1, 1]});\nawait ba.object.transform({name: 'Before', location: [1, 0, 0]});\nreturn 'built'"}),
+            json!({"code": "for (const name of ['A', 'B']) {\n  const me = D.meshes.new(name + 'Me');\n  me.from_pydata([[-1, -1, -1], [1, -1, -1], [1, 1, -1], [-1, 1, -1],\n                  [-1, -1, 1], [1, -1, 1], [1, 1, 1], [-1, 1, 1]], [],\n                 [[0, 1, 2, 3], [4, 7, 6, 5], [0, 4, 5, 1], [1, 5, 6, 2],\n                  [2, 6, 7, 3], [3, 7, 4, 0]]);\n  C.scene.collection.objects.link(D.objects.new(name, me));\n}\nD.objects['A'].scale = [0, 1, 1];\nD.objects['Before'].location = [1, 0, 0];\nreturn 'built'"}),
         );
         let objects = &out["changed"]["objects"];
         assert_eq!(objects["added"], json!(2), "{out}");
@@ -366,61 +364,5 @@ fn a_run_returns_what_changed_and_the_problems_with_fixes() {
             "{out}"
         );
         println!("digest: {}", out);
-    });
-}
-
-#[test]
-fn a_failure_names_the_step_and_a_fixed_re_run_resumes_there() {
-    shared_engine(false, |eng| {
-        let mut s = Session::new(eng);
-        let code = |broken: bool| {
-            format!(
-                "await ba.step('base', async () => {{ await ba.object.create({{type: 'empty', name: 'Base'}}); }});
-await ba.step('props', async () => {{
-  await ba.object.create({{type: 'empty', name: 'Prop'}});
-  await ba.object.transform({{name: '{}', location: [0, 0, 1]}});
-}});
-return 'done';",
-                if broken { "Prp" } else { "Prop" }
-            )
-        };
-        let err = s
-            .call("script.run", json!({"code": code(true)}))
-            .unwrap_err();
-        assert_eq!(err.code.as_str(), "NOT_FOUND", "{err:?}");
-        assert!(err.message.starts_with("<program>:4:"), "{err:?}");
-        assert!(err.message.contains("(step 'props')"), "{err:?}");
-        let hint = err.fix_hint.clone().unwrap();
-        assert!(hint.contains("resumes at step 'props'"), "{err:?}");
-        assert!(hint.contains("rolled back"), "{err:?}");
-        assert_eq!(
-            err.message.lines().count() + hint.lines().count(),
-            2,
-            "{err:?}"
-        );
-        let details = err.details.clone().unwrap();
-        assert_eq!(details["step"], json!("props"), "{err:?}");
-        assert_eq!(details["rolled_back"], json!(true), "{err:?}");
-
-        // The fix is one edit and one re-run: 'base' comes from its checkpoint.
-        let out = s.ok("script.run", json!({"code": code(false)}));
-        assert_eq!(out["summary"]["steps_skipped"], json!(1), "{out}");
-        assert_eq!(out["summary"]["steps_run"], json!(1), "{out}");
-        assert_eq!(out["changed"]["objects"]["added"], json!(2), "{out}");
-
-        // atomic: false keeps the changes up to the failure and says what they were.
-        s.ok("session.reset", json!({}));
-        let err = s
-            .call(
-                "script.run",
-                json!({"code": "await ba.object.create({type: 'empty', name: 'Kept'});\nthrow new Error('stop');", "atomic": false}),
-            )
-            .unwrap_err();
-        let details = err.details.unwrap();
-        assert_eq!(
-            details["changed"]["objects"]["added_names"],
-            json!(["Kept"]),
-            "{details}"
-        );
     });
 }

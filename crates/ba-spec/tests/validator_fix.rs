@@ -37,28 +37,28 @@ fn other_strings_are_refused_with_an_example() {
         "{errors:?}"
     );
     // A string parameter keeps a numeric-looking string.
-    let schema = self::schema("object.create");
-    let mut params = json!({"type": "cube", "name": "110"});
+    let schema = self::schema("asset.export");
+    let mut params = json!({"path": "110"});
     coerce_params(&mut params, &schema);
-    assert_eq!(params["name"], "110");
+    assert_eq!(params["path"], "110");
 }
 
 #[test]
 fn an_unknown_argument_gets_the_corrected_call_or_the_accepted_names() {
-    let schema = schema("object.transform");
+    let schema = schema("scene.object_inspect");
     let fix = fix_for(
-        "object.transform",
-        &json!({"nme": "Cube", "location": [1, 2, 3]}),
+        "scene.object_inspect",
+        &json!({"nme": "Cube", "frame": 48}),
         &schema,
     )
     .unwrap();
     assert_eq!(
         fix,
-        json!({"cmd": "object.transform", "params": {"name": "Cube", "location": [1, 2, 3]}})
+        json!({"cmd": "scene.object_inspect", "params": {"name": "Cube", "frame": 48}})
     );
 
     let fix = fix_for(
-        "object.transform",
+        "scene.object_inspect",
         &json!({"name": "Cube", "zzzz": 1}),
         &schema,
     )
@@ -69,20 +69,20 @@ fn an_unknown_argument_gets_the_corrected_call_or_the_accepted_names() {
     assert_eq!(accepted.len(), declared);
 
     let fix = fix_for(
-        "object.transform",
-        &json!({"name": "Cube", "locaton": [0, 0, 1]}),
+        "scene.object_inspect",
+        &json!({"name": "Cube", "fram": 48}),
         &schema,
     )
     .unwrap();
-    assert_eq!(fix["params"]["location"], json!([0, 0, 1]));
+    assert_eq!(fix["params"]["frame"], json!(48));
     let invalid = check(
-        "object.transform",
+        "scene.object_inspect",
         &json!({"name": "Cube", "zzzz": 1}),
         &schema,
     )
     .unwrap_err();
     assert_eq!(invalid.details["fix"]["param"], "params.zzzz");
-    assert!(invalid.hint.contains("location"), "{}", invalid.hint);
+    assert!(invalid.hint.contains("frame"), "{}", invalid.hint);
 }
 
 #[test]

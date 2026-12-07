@@ -69,10 +69,10 @@ fn client_scenario(socket: &Path) {
     let out = ok(
         &mut stream,
         "script.run",
-        json!({"code": "for (let i = 0; i < 20; i++) await ba.object.create({type: 'empty', name: 'E' + i});\nreturn (await ba.scene.inspect({})).objects.length"}),
+        json!({"code": "for (let i = 0; i < 20; i++) {\n  const ob = D.objects.new('E' + i, null);\n  C.scene.collection.objects.link(ob);\n}\nreturn (await ba.scene.inspect({detail: true})).objects.length"}),
     );
     assert_eq!(out["result"], json!(20), "{out}");
-    assert_eq!(out["summary"]["calls"], json!(21), "{out}");
+    assert_eq!(out["summary"]["calls"], json!(1), "{out}");
     // The objects persist in the session after the script.
     let scene = ok(&mut stream, "scene.object_inspect", json!({"name": "E19"}));
     assert_eq!(scene["name"], json!("E19"));
@@ -134,7 +134,8 @@ fn client_scenario(socket: &Path) {
 
 /// A background script whose every call is a large `bulk.mesh_upload`, so a cancel mostly
 /// lands while one of its calls is running on the actor.
-const SLOW_CALLS: &str = "await ba.object.create({type: 'plane', name: params.name});
+const SLOW_CALLS: &str = "const ob = D.objects.new(params.name, D.meshes.new(params.name));
+C.scene.collection.objects.link(ob);
 const n = 300, positions = new Float32Array((n + 1) * (n + 1) * 3);
 for (let y = 0; y <= n; y++) for (let x = 0; x <= n; x++) positions.set([x, y, 0], (y * (n + 1) + x) * 3);
 const face_vertices = new Int32Array(n * n * 4), face_sizes = new Int32Array(n * n).fill(4);
@@ -158,12 +159,12 @@ fn concurrent_clients(socket: &Path) {
                         &mut stream,
                         "script.run",
                         json!({
-                            "code": "for (let k = 0; k < 10; k++) await ba.object.create({type: 'empty', name: params.prefix + k});\nreturn (await ba.scene.inspect({})).objects.filter(o => o.name.startsWith(params.prefix)).length",
+                            "code": "for (let k = 0; k < 10; k++) {\n  const ob = D.objects.new(params.prefix + k, null);\n  C.scene.collection.objects.link(ob);\n}\nreturn (await ba.scene.inspect({detail: true})).objects.filter(o => o.name.startsWith(params.prefix)).length",
                             "params": {"prefix": format!("C{client}_{round}_")}
                         }),
                     );
                     assert_eq!(out["result"], json!(10), "{out}");
-                    assert_eq!(out["summary"]["calls"], json!(11), "{out}");
+                    assert_eq!(out["summary"]["calls"], json!(1), "{out}");
                 }
             })
         })
@@ -175,8 +176,8 @@ fn concurrent_clients(socket: &Path) {
             let name = format!("P{k}");
             ok(
                 &mut stream,
-                "object.create",
-                json!({"type": "empty", "name": name}),
+                "script.run",
+                json!({"code": format!("const ob = D.objects.new('{name}', null);\nC.scene.collection.objects.link(ob);\nreturn true;")}),
             );
             let found = ok(&mut stream, "scene.object_inspect", json!({"name": name}));
             assert_eq!(found["name"], json!(name));
@@ -223,10 +224,7 @@ fn script_run_over_the_socket() {
         token: None,
         gpu: false,
         idle_shutdown: Some(Duration::from_secs(1)),
-        pool_index: Some(1),
-        owner_pid: None,
         config_path: Some(root.join("config.json")),
-        prewarm_on_start: false,
         max_jobs_retained: 16,
         log_level: Some("error".to_string()),
     });
@@ -321,7 +319,8 @@ fn a_frame_read_is_evaluated_on_the_first_call(socket: &Path) {
         &mut stream,
         "script.run",
         json!({"code": "
-await ba.object.create({type: 'cube', name: 'V'});
+bpy.ops.mesh.primitive_cube_add();
+C.active_object.name = 'V';
 const ob = D.objects['V'];
 ob.hide_render = false; ob.keyframe_insert('hide_render', {frame: 1});
 ob.hide_render = true;  ob.keyframe_insert('hide_render', {frame: 10});
@@ -377,27 +376,38 @@ fn a_runs_edits_survive_save_and_reopen(socket: &Path) {
     let mut stream = connect(socket);
     ok(&mut stream, "session.reset", json!({}));
     let code = "
-await ba.step('build', async () => {
-  await ba.object.create({type: 'cube', name: 'Hero', location: [1, 2, 3]});
-  await ba.object.create({type: 'empty', name: 'Ctrl'});
-  await ba.object.set({name: 'Hero', parent: 'Ctrl', keep_transform: true});
-  await ba.rig.define_controls({object: 'Ctrl', controls: [{name: 'lift', default: 0.25, min: -1, max: 1, description: 'Lift'}]});
-  await ba.constraint.add({object: 'Hero', type: 'COPY_LOCATION', target: 'Ctrl', name: 'CL', influence: 0.5});
-  await ba.rig.drive({object: 'Hero', data_path: 'scale', index: 0, expression: 'max(0.1, v)', variables: [{name: 'v', target: 'Ctrl', data_path: '[\"lift\"]'}]});
-});
-await ba.step('keys', async () => {
-  const ob = D.objects['Ctrl'];
-  ob.animation_data_create();
-  ob.animation_data.action = D.actions.new('CtrlAction');
-  const fc = ob.animation_data.action.fcurve_ensure_for_datablock(ob, 'location', {index: 2});
-  const n = 400, co = new Float32Array(n * 2);
-  for (let i = 0; i < n; i++) { co[i * 2] = i + 1; co[i * 2 + 1] = Math.sin(i / 20); }
-  fc.keyframe_points.add(n);
-  fc.keyframe_points.foreach_set('co', co);
-  fc.update();
-  ob['audit_note'] = 'audit';
-  return fc.keyframe_points.length;
-});
+// Build: a cube parented to an empty control, a constraint, a driver on its scale, and the
+// control's lift property with its UI range.
+bpy.ops.mesh.primitive_cube_add({location: [1, 2, 3]});
+C.active_object.name = 'Hero';
+const hero = D.objects['Hero'];
+const ctrl = D.objects.new('Ctrl', null);
+C.scene.collection.objects.link(ctrl);
+hero.parent = ctrl;
+const copy = hero.constraints.new('COPY_LOCATION');
+copy.name = 'CL';
+copy.target = ctrl;
+copy.influence = 0.5;
+const driver = hero.driver_add('scale', 0);
+driver.driver.type = 'SCRIPTED';
+driver.driver.expression = 'max(0.1, v)';
+const variable = driver.driver.variables.new();
+variable.name = 'v';
+variable.type = 'SINGLE_PROP';
+variable.targets[0].id = ctrl;
+variable.targets[0].data_path = '[\"lift\"]';
+ctrl['lift'] = 0.25;
+ctrl.id_properties_ui('lift').update({min: -1, max: 1, description: 'Lift'});
+// Keys: 400 points written in one foreach_set, then one update.
+ctrl.animation_data_create();
+ctrl.animation_data.action = D.actions.new('CtrlAction');
+const fc = ctrl.animation_data.action.fcurve_ensure_for_datablock(ctrl, 'location', {index: 2});
+const n = 400, co = new Float32Array(n * 2);
+for (let i = 0; i < n; i++) { co[i * 2] = i + 1; co[i * 2 + 1] = Math.sin(i / 20); }
+fc.keyframe_points.add(n);
+fc.keyframe_points.foreach_set('co', co);
+fc.update();
+ctrl['audit_note'] = 'audit';
 return 'built';";
     let built = ok(&mut stream, "script.run", json!({"code": code}));
     assert_eq!(built["result"], json!("built"), "{built}");

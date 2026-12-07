@@ -111,13 +111,23 @@ fn job_state(client: &SessionClient, id: &str) -> Value {
 
 /// Cycles' adaptive sampling off, so a frame really renders its samples.
 fn no_adaptive() -> String {
-    "await ba.rna.set({path: 'scene.cycles.use_adaptive_sampling', value: false});\n".to_string()
+    "C.scene.cycles.use_adaptive_sampling = false;\n".to_string()
 }
 
 /// Cycles on the CPU at a tiny size; samples set how long one frame takes.
 fn scene(samples: u32) -> String {
     format!(
-        "await ba.render.configure({{engine: 'CYCLES', samples: {samples}, width: 64, height: 36, percentage: 100}});\nawait ba.rna.set({{path: 'scene.cycles.device', value: 'CPU'}});\nawait ba.rna.set({{path: 'scene.cycles.use_denoising', value: false}});\nC.scene.frame_start = 1; C.scene.frame_end = 8;\nreturn true;"
+        "const sc = C.scene;\n\
+         sc.render.engine = 'CYCLES';\n\
+         sc.cycles.samples = {samples};\n\
+         sc.cycles.device = 'CPU';\n\
+         sc.cycles.use_denoising = false;\n\
+         sc.render.resolution_x = 64;\n\
+         sc.render.resolution_y = 36;\n\
+         sc.render.resolution_percentage = 100;\n\
+         sc.frame_start = 1;\n\
+         sc.frame_end = 8;\n\
+         return true;"
     )
 }
 
@@ -302,68 +312,6 @@ fn two_daemons_share_one_gpu_slot() {
     assert!(gpu_slot::try_acquire(&prefix, 1).unwrap().is_some());
 }
 
-/// A session's pool counts as one GPU job: with one slot, two workers render a sequence under
-/// the session's slot (no deadlock, no second slot), and the slot is busy while they render.
-#[test]
-fn pool_workers_render_under_their_sessions_slot() {
-    let root = std::env::temp_dir().join(format!("ba-gpu-admission-pool-{}", std::process::id()));
-    let _ = std::fs::remove_dir_all(&root);
-    std::fs::create_dir_all(&root).unwrap();
-    let tmp = Tmp(root);
-    let prefix = tmp.0.join("slots").join("gpu-slot");
-    let manager = manager(
-        &tmp.0,
-        json!({
-            "gpu_slots": 1,
-            "gpu_slots_for_cpu_renders": true,
-            "gpu_slot_prefix": prefix,
-            "max_workers": 2,
-        }),
-    );
-    let _cleanup = Cleanup(manager.clone());
-    let a = manager
-        .ensure_running(&format!("{PREFIX}-pool"))
-        .expect("daemon");
-    call(
-        &a,
-        "script.run",
-        json!({"code": scene(1024), "timeout_ms": 120_000}),
-    );
-    call(&a, "pool.scale", json!({"size": 2}));
-    let job = call(
-        &a,
-        "render.sequence",
-        json!({"out_dir": tmp.0.join("seq"), "workers": 2, "background": true}),
-    );
-    let id = job["job_id"].as_str().unwrap().to_string();
-    let mut saw_busy = false;
-    let deadline = Instant::now() + Duration::from_secs(120);
-    let done = loop {
-        let view = job_state(&a, &id);
-        if view["state"] == "running" {
-            saw_busy |= gpu_slot::try_acquire(&prefix, 1).unwrap().is_none();
-        }
-        if ba_commands_terminal(&view) {
-            break view;
-        }
-        assert!(
-            Instant::now() < deadline,
-            "pool render never finished: {view}"
-        );
-        std::thread::sleep(Duration::from_millis(20));
-    };
-    assert_eq!(done["state"], "succeeded", "{done}");
-    let result = &done["result"];
-    assert_eq!(result["workers"], 2, "{result}");
-    assert_eq!(result["frames_rendered"], 8, "{result}");
-    assert_eq!(result["gpu_slot"]["slot"], 1, "{result}");
-    assert!(
-        saw_busy,
-        "the session held the slot while its workers rendered"
-    );
-    assert!(gpu_slot::try_acquire(&prefix, 1).unwrap().is_some());
-}
-
 /// Two GPU daemons, one slot, the machine's real VRAM probe: a GPU render queues behind the
 /// other daemon's, and the uncontended acquire cost (with and without the VRAM check) is printed.
 #[test]
@@ -426,8 +374,12 @@ fn gpu_daemons_queue_for_one_slot() {
     call(
         &a,
         "script.run",
-        json!({"code": "await ba.render.configure({engine: 'CYCLES', samples: 2048, width: 320, height: 180});
-await ba.rna.set({path: 'scene.cycles.use_denoising', value: false});
+        json!({"code": "const sc = C.scene;
+sc.render.engine = 'CYCLES';
+sc.cycles.samples = 2048;
+sc.cycles.use_denoising = false;
+sc.render.resolution_x = 320;
+sc.render.resolution_y = 180;
 return true;", "timeout_ms": 120_000}),
     );
     let job = call(

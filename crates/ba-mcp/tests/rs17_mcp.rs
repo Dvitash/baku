@@ -556,9 +556,9 @@ fn all_param_calls_built_from_mcp_schemas_pass_daemon_validation() {
         "render.frame",
         "render.sequence",
         "bake.physics",
-        "object.create",
-        "camera.configure",
-        "python.run_file",
+        "script.run",
+        "camera.project",
+        "scene.inspect",
     ] {
         let spec = registry.get(name).unwrap();
         let schema = input_schema(spec);
@@ -647,14 +647,6 @@ fn every_input_schema_is_plain_json_schema_2020_12() {
         check_2020_12(schema, tool["name"].as_str().unwrap(), &mut errs);
     }
     assert!(errs.is_empty(), "{errs:#?}");
-    // The registry's tuple (compositor link endpoints) becomes a plain array.
-    let spec = SpecRegistry::find_command("compositor.apply").unwrap();
-    let from = &input_schema(&spec)["properties"]["links"]["items"]["properties"]["from"];
-    assert_eq!(
-        from["anyOf"][1]["items"],
-        json!({"type": ["string", "integer"]})
-    );
-    assert_eq!(from["anyOf"][1]["minItems"], 2);
 }
 
 #[test]
@@ -1446,8 +1438,12 @@ fn duplicate_or_invalid_tool_names_are_rejected() {
 }
 
 #[test]
-fn rna_set_value_takes_any_json_and_reaches_the_daemon_unchanged() {
-    let spec = SpecRegistry::find_command("rna.set").expect("rna.set");
+fn config_set_value_takes_any_json_and_reaches_the_daemon_unchanged() {
+    // The calls below go to a fake client; persist: false keeps a real handler from writing
+    // the user's config.
+    let command = "config.set";
+    let base = json!({"key": "log_level", "persist": false});
+    let spec = SpecRegistry::find_command(command).expect(command);
     let value = &input_schema(&spec)["properties"]["value"];
     assert!(value.get("type").is_none(), "{value}");
 
@@ -1468,7 +1464,7 @@ fn rna_set_value_takes_any_json_and_reaches_the_daemon_unchanged() {
                 "jsonrpc": "2.0",
                 "id": id,
                 "method": "tools/call",
-                "params": {"name": "rna_set", "arguments": {"path": "scene.frame_current", "value": value}}
+                "params": {"name": "config_set", "arguments": {"key": base["key"], "persist": base["persist"], "value": value}}
             })
         })
         .collect();
@@ -1487,8 +1483,8 @@ fn rna_set_value_takes_any_json_and_reaches_the_daemon_unchanged() {
 #[test]
 fn mcp_drops_cli_lines_and_names_its_own_tools() {
     let error = ClientError::new("VALIDATION_ERROR", "'x' is a STRING property")
-        .with_hint("Send rna.set params {\"path\":\"x\",\"value\":\"[\\\"a\\\"]\"}. Run `ba describe test.cmd` for more.")
-        .with_details(json!({"path": "x", "cli": "ba rna.set --json '{}'"}));
+        .with_hint("Send config.set params {\"key\":\"log_level\",\"value\":\"debug\"}. Run `ba describe test.cmd` for more.")
+        .with_details(json!({"path": "x", "cli": "ba config.set --json '{}'"}));
     let mut mcp = server(
         FakeClient::err(error),
         vec![test_spec("test.cmd", false, true)],
@@ -1515,14 +1511,14 @@ fn mcp_drops_cli_lines_and_names_its_own_tools() {
 
     let fake = FakeClient::ok(json!({
         "ok": false,
-        "issues": [{"code": "invalid_driver", "fix": {"command": "rna.set", "params": {"path": "x", "value": 1}, "cli": "ba rna.set --json '{}'"}}]
+        "issues": [{"code": "invalid_driver", "fix": {"command": "config.set", "params": {"key": "log_level", "value": "debug", "persist": false}, "cli": "ba config.set --json '{}'"}}]
     }));
     let mut mcp = server(fake.clone(), vec![test_spec("test.cmd", false, false)]);
     let call = json!({"jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": {"name": "test_cmd", "arguments": {}}});
     let result = text_payload(&roundtrip(&mut mcp, std::slice::from_ref(&call))[0]);
     assert_eq!(
         result["issues"][0]["fix"],
-        json!({"command": "rna.set", "params": {"path": "x", "value": 1}})
+        json!({"command": "config.set", "params": {"key": "log_level", "value": "debug", "persist": false}})
     );
 
     fake.set_result(json!({

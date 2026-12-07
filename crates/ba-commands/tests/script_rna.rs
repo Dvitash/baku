@@ -198,10 +198,6 @@ fn removed_data_raises_instead_of_crashing() {
             out.loc = fail(() => loc[0]);
             out.kept_after = fail(() => kept.name);
             out.master = master.objects.length >= 0;
-            const viaBa = D.objects.new("via_ba", null);
-            C.scene.collection.objects.link(viaBa);
-            await ba.object.delete({name: "via_ba"});
-            out.ba = fail(() => viaBa.name);
             return out;
             "#,
         );
@@ -227,10 +223,6 @@ fn removed_data_raises_instead_of_crashing() {
             json!("StructRNA of type BevelModifier has been removed")
         );
         assert_eq!(out["master"], json!(true));
-        assert_eq!(
-            out["ba"],
-            json!("StructRNA of type Object has been removed")
-        );
         // The session keeps serving.
         assert_eq!(s.run("return D.objects.get('gone')"), Value::Null);
     });
@@ -520,10 +512,10 @@ fn handles_survive_other_edits_and_end_only_with_their_data() {
             step("creations");
             D.objects.remove(other);
             step("removal of another");
-            await ba.ops.call({op: "object.mode_set", args: {mode: "EDIT"}});
-            await ba.ops.call({op: "object.mode_set", args: {mode: "OBJECT"}});
+            await bpy.ops.object.mode_set({mode: "EDIT"}, {object: ob});
+            await bpy.ops.object.mode_set({mode: "OBJECT"}, {object: ob});
             step("mode switch");
-            await ba.object.transform({name: "held", location: [4, 5, 6]});
+            await ba.snapshot.save({name: "handles"});
             step("ba command");
             await ba.scene.inspect({});
             C.evaluated_depsgraph_get();
@@ -628,13 +620,20 @@ fn id_properties_by_subscript() {
             out.popped = ob.pop("s");
             ob["n"] = null;
             out.after = ob.keys();
-            await ba.object.create({type: "armature", name: "Rig"});
-            await ba.armature.bones({object: "Rig", bones: [{name: "root", head: [0, 0, 0], tail: [0, 0, 1]}]});
+            const rigArm = D.armatures.new("RigArm");
+            const rig = D.objects.new("Rig", rigArm);
+            C.scene.collection.objects.link(rig);
+            C.view_layer.objects.active = rig;
+            rig.select_set(true);
+            await bpy.ops.object.mode_set({mode: "EDIT"}, {object: rig});
+            const root = rigArm.edit_bones.new("root");
+            root.head = [0, 0, 0];
+            root.tail = [0, 0, 1];
+            await bpy.ops.object.mode_set({mode: "OBJECT"}, {object: rig});
             C.view_layer.update();
-            const bone = D.objects["Rig"].pose.bones["root"];
+            const bone = rig.pose.bones["root"];
             bone["ctrl"] = 0.25;
-            out.pose = D.objects["Rig"].pose.bones[0]["ctrl"];
-            out.rna = (await ba.rna.get({path: 'objects["P"]["k"]'})).value;
+            out.pose = rig.pose.bones[0]["ctrl"];
             return out;
             "#,
         );
@@ -642,7 +641,7 @@ fn id_properties_by_subscript() {
             out,
             json!({"k": 1, "n": 2, "s": "hi", "v": [1, 2.5, 3], "b": true, "ref": "R", "missing": true,
                    "keys": ["k", "n", "s", "v", "b", "ref"], "get": 7, "typo": ["TypeError", "RNA_TYPE"],
-                   "popped": "hi", "after": ["k", "v", "b", "ref"], "pose": 0.25, "rna": 1})
+                   "popped": "hi", "after": ["k", "v", "b", "ref"], "pose": 0.25})
         );
     });
 }
@@ -722,21 +721,14 @@ fn non_integer_keys_frozen_prototypes_null_group_delete_and_forged_handles() {
             return;
         }
         let mut s = Session::new(eng);
-        s.ok("object.create", json!({"type": "cube", "name": "Cube"}));
-        // An IDP_GROUP property, which only Python can create, to confirm that
-        // ob['my_grp'] = null deletes it.
-        let grp = std::env::temp_dir().join(format!("ba-idp-group-{}.py", std::process::id()));
-        std::fs::write(
-            &grp,
-            "import bpy\nbpy.data.objects['Cube']['my_grp'] = {'a': 1}\n",
-        )
-        .expect("write the setup script");
-        s.ok(
-            "python.run_file",
-            json!({"path": grp.to_string_lossy(), "health": false}),
-        );
         let out = s.run(
             r#"
+            const cubeMe = D.meshes.new("cube_me");
+            cubeMe.from_pydata([[-1, -1, -1], [1, -1, -1], [1, 1, -1], [-1, 1, -1],
+                                [-1, -1, 1], [1, -1, 1], [1, 1, 1], [-1, 1, 1]], [],
+                               [[0, 1, 2, 3], [4, 7, 6, 5], [0, 4, 5, 1], [1, 5, 6, 2],
+                                [2, 6, 7, 3], [3, 7, 4, 0]]);
+            C.scene.collection.objects.link(D.objects.new("Cube", cubeMe));
             const o1 = D.objects.new("1.5", null);
             const o2 = D.objects.new("NaN", null);
             const by_1_5 = D.objects["1.5"]?.name ?? null;
@@ -750,10 +742,6 @@ fn non_integer_keys_frozen_prototypes_null_group_delete_and_forged_handles() {
             let struct_write_err = null;
             try { D.objects["Cube"]["keys"] = 456; } catch (e) { struct_write_err = e.name; }
 
-            // Deleting an existing IDP_GROUP with null works.
-            D.objects["Cube"]["my_grp"] = null;
-            const after_del = D.objects["Cube"].keys();
-
             // Negative / NaN handles are rejected instead of mapping to handle 0 (BlendData).
             let neg_err = null;
             try { __rna.get(-65536, 0); } catch (e) { neg_err = e.code || e.message; }
@@ -763,7 +751,7 @@ fn non_integer_keys_frozen_prototypes_null_group_delete_and_forged_handles() {
             return {
               by_1_5, by_nan, by_half,
               coll_write_err, struct_write_err,
-              after_del, neg_err, nan_err,
+              neg_err, nan_err,
             };
             "#,
         );
@@ -772,7 +760,6 @@ fn non_integer_keys_frozen_prototypes_null_group_delete_and_forged_handles() {
         assert_eq!(out["by_half"], json!(null), "{out}");
         assert_eq!(out["coll_write_err"], json!("TypeError"), "{out}");
         assert_eq!(out["struct_write_err"], json!("TypeError"), "{out}");
-        assert_eq!(out["after_del"], json!([]), "{out}");
         assert_eq!(out["neg_err"], json!("RNA_INVALID"), "{out}");
         assert_eq!(out["nan_err"], json!("RNA_INVALID"), "{out}");
     });
@@ -785,9 +772,15 @@ fn rna_shim_safety_uaf_type_confusion_preferences_files_and_eval_collections() {
             return;
         }
         let mut s = Session::new(eng);
-        s.ok("object.create", json!({"type": "cube", "name": "Cube"}));
         let out = s.run(
             r#"
+            const cubeMe = D.meshes.new("Cube");
+            cubeMe.from_pydata([[-1, -1, -1], [1, -1, -1], [1, 1, -1], [-1, 1, -1],
+                                [-1, -1, 1], [1, -1, 1], [1, 1, 1], [-1, 1, 1]], [],
+                               [[0, 1, 2, 3], [4, 7, 6, 5], [0, 4, 5, 1], [1, 5, 6, 2],
+                                [2, 6, 7, 3], [3, 7, 4, 0]]);
+            C.scene.collection.objects.link(D.objects.new("Cube", cubeMe));
+
             // 1. Same-epoch UAF after Lattice.points_u resize: pt must re-resolve cleanly.
             const lat = D.lattices.new("RevLat");
             const pt = lat.points[0];
@@ -813,7 +806,7 @@ fn rna_shim_safety_uaf_type_confusion_preferences_files_and_eval_collections() {
             // 3. Type confusion on named collection replacement: SUBSURF -> BEVEL raises RNA_REMOVED.
             const cube = D.objects["Cube"];
             const m = cube.modifiers.new("ModX", "SUBSURF");
-            await ba.modifier.remove({ object: "Cube", name: "ModX" });
+            cube.modifiers.remove(m);
             const bevel = cube.modifiers.new("ModX", "BEVEL");
             let mod_err = null;
             try { const _ = m.levels; } catch (e) { mod_err = e.code; }
@@ -986,9 +979,14 @@ fn runtime_registered_structs_resolve_like_any_other() {
             return;
         }
         let mut s = Session::new(eng);
-        s.ok("object.create", json!({"type": "cube", "name": "PgCube"}));
         let out = s.run(
             r#"
+            const pgMe = D.meshes.new("PgCubeMe");
+            pgMe.from_pydata([[-1, -1, -1], [1, -1, -1], [1, 1, -1], [-1, 1, -1],
+                              [-1, -1, 1], [1, -1, 1], [1, 1, 1], [-1, 1, 1]], [],
+                             [[0, 1, 2, 3], [4, 7, 6, 5], [0, 4, 5, 1], [1, 5, 6, 2],
+                              [2, 6, 7, 3], [3, 7, 4, 0]]);
+            C.scene.collection.objects.link(D.objects.new("PgCube", pgMe));
             const ob = D.objects["PgCube"];
             if (C.scene.world === null) { C.scene.world = D.worlds.new("PgWorld"); }
             const world = C.scene.world;

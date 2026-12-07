@@ -3,6 +3,8 @@
 //! as stock renders the same .blend, and differs from the same scene with Simplify off.
 //! GPU-free; needs stock Blender (BA_STOCK_BLENDER, default ~/opt/blender/blender).
 
+#![cfg(feature = "script")]
+
 use ba_commands::{HandlerRegistry, SessionState};
 use ba_protocol::BaConfig;
 use ba_spec::SpecRegistry;
@@ -12,34 +14,34 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 
 const SCENE: &str = r#"
-import bpy
-sc = bpy.context.scene
-for o in list(bpy.data.objects):
-    bpy.data.objects.remove(o, do_unlink=True)
-bpy.ops.mesh.primitive_cube_add(size=2)
-cube = bpy.context.active_object
-cube.modifiers.new("S", "SUBSURF").render_levels = 2
-cam = bpy.data.objects.new("Cam", bpy.data.cameras.new("Cam"))
-sc.collection.objects.link(cam)
-cam.location = (4, -4, 3)
-cam.rotation_euler = (1.1, 0, 0.785)
-sc.camera = cam
-light = bpy.data.objects.new("Key", bpy.data.lights.new("Key", "SUN"))
-sc.collection.objects.link(light)
-light.rotation_euler = (0.6, 0.2, 0.4)
-sc.render.engine = "CYCLES"
-sc.cycles.device = "CPU"
-sc.cycles.samples = 2
-sc.cycles.seed = 0
-sc.cycles.use_denoising = False
-sc.render.resolution_x, sc.render.resolution_y = 64, 36
-sc.render.resolution_percentage = 100
-sc.render.dither_intensity = 0.0
-sc.view_settings.view_transform = "Standard"
-sc.render.image_settings.file_format = "PNG"
-sc.render.image_settings.color_mode = "RGB"
-sc.render.use_simplify = True
-sc.render.simplify_subdivision_render = 0
+const sc = C.scene;
+for (const o of [...D.objects]) D.objects.remove(o, {do_unlink: true});
+bpy.ops.mesh.primitive_cube_add({size: 2});
+const cube = C.active_object;
+cube.modifiers.new("S", "SUBSURF").render_levels = 2;
+const cam = D.objects.new("Cam", D.cameras.new("Cam"));
+sc.collection.objects.link(cam);
+cam.location = [4, -4, 3];
+cam.rotation_euler = [1.1, 0, 0.785];
+sc.camera = cam;
+const light = D.objects.new("Key", D.lights.new("Key", "SUN"));
+sc.collection.objects.link(light);
+light.rotation_euler = [0.6, 0.2, 0.4];
+const r = sc.render;
+r.engine = "CYCLES";
+sc.cycles.device = "CPU";
+sc.cycles.samples = 2;
+sc.cycles.seed = 0;
+sc.cycles.use_denoising = false;
+r.resolution_x = 64;
+r.resolution_y = 36;
+r.resolution_percentage = 100;
+r.dither_intensity = 0;
+sc.view_settings.view_transform = "Standard";
+r.image_settings.file_format = "PNG";
+r.image_settings.color_mode = "RGB";
+r.use_simplify = true;
+r.simplify_subdivision_render = 0;
 "#;
 
 fn rgb(path: &Path) -> Vec<u8> {
@@ -93,12 +95,11 @@ fn scene_simplify_renders_like_stock_blender() {
     std::fs::create_dir_all(&dir).unwrap();
 
     ok("session.reset", json!({}));
-    let setup = eng.python_exec(SCENE).expect("scene setup");
-    assert!(!setup.contains("Traceback"), "scene setup failed: {setup}");
+    ok("script.run", json!({"code": SCENE}));
     let mut render = |simplify: bool, name: &str| -> (Vec<u8>, Vec<u8>) {
         ok(
-            "rna.set",
-            json!({"path": "scene.render.use_simplify", "value": simplify}),
+            "script.run",
+            json!({"code": format!("C.scene.render.use_simplify = {simplify}")}),
         );
         let blend = dir.join(format!("{name}.blend"));
         ok("session.save", json!({"path": blend}));

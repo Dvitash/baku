@@ -3,23 +3,22 @@
 //! `result_schema`.
 //!
 //! The companion `spec_examples_dispatch.rs` proves documented examples are
-//! accepted; this test proves their real results are described. It is the cheap
-//! net behind the pool.status drift (83cc59d made pool.status answer on the
-//! daemon control plane, but its schema still described the supervisor's pool).
+//! accepted; this test proves their real results are described.
 //!
-//! Commands that need the GPU, external files, addons, spawned workers, the job
-//! queue, snapshots, the session file or arbitrary Python are skipped: they are
-//! not reproducible in-process without side effects. Every other command is
-//! dispatched with each documented example. Commands whose examples reference
-//! the guide's demo scene (HeroHead, Head, CameraRig, ...) are retried on a
-//! small generated fixture, so each safe command produces at least one real
-//! result to validate. The side-effecting pool and bake commands are validated
-//! by `spec_result_schema_effects.rs` (and `spec_result_schema_gpu.rs`); job.*,
-//! session.shutdown and addon.install by ba-daemon's `result_schema_socket.rs`.
+//! Commands that need the GPU, external files, the job queue, snapshots or the
+//! session file are skipped: they are not reproducible in-process without side
+//! effects. Every other command is dispatched with each documented example.
+//! Commands whose examples reference the guide's demo scene (HeroHead, Head,
+//! CameraRig, ...) are retried on a small generated fixture built through
+//! script.run's bpy binding, so each safe command produces at least one real
+//! result to validate.
 //!
 //! Each result is also wrapped as the MCP server returns it, and its
 //! `structuredContent` must validate against the tool's projected outputSchema
 //! (`ba_mcp::tools::output_schema`), which strict MCP clients enforce.
+//!
+//! The fixture is built through script.run's bpy binding, so the file needs the "script" feature.
+#![cfg(feature = "script")]
 
 use ba_commands::handlers::config::set_config_path_override;
 use ba_commands::{HandlerRegistry, SessionState};
@@ -33,9 +32,6 @@ use std::fs;
 /// Keep this list in sync with `spec_examples_dispatch.rs`; both tests answer
 /// "is this example safe to run in-process, GPU-free and side-effect-free?".
 const SIDE_EFFECTING: &[&str] = &[
-    "addon.disable",
-    "addon.enable",
-    "addon.install",
     "asset.catalog",
     "asset.export",
     "asset.library",
@@ -45,53 +41,16 @@ const SIDE_EFFECTING: &[&str] = &[
     "job.list",
     "job.status",
     "job.wait",
-    "ops.call",
-    "pool.prewarm",
-    "pool.scale",
-    "python.run_file",
     "render.contact_sheet",
     "render.frame",
     "render.sequence",
     "session.open",
     "session.save",
     "session.shutdown",
-    "snapshot.branch",
     "snapshot.diff",
-    "snapshot.list",
     "snapshot.restore",
     "snapshot.save",
 ];
-
-/// Objects and materials spec examples expect to exist (a small demo
-/// scene). Examples are retried on this fixture when a fresh scene has none.
-const FIXTURE_OBJECTS: &[(&str, &str)] = &[
-    ("ArmL", "cube"),
-    ("ArmR", "cube"),
-    ("Body", "cube"),
-    ("Camera", "camera"),
-    ("CamClose", "camera"),
-    ("CamWide", "camera"),
-    ("CameraRig", "empty"),
-    ("Controls_Column", "empty"),
-    ("Controls_Hero", "empty"),
-    ("Cube", "cube"),
-    ("Empty", "empty"),
-    ("Head", "cube"),
-    ("HeroBody", "cube"),
-    ("HeroCloth", "cube"),
-    ("HeroHead", "cube"),
-    ("Hero_Jaw", "cube"),
-    ("Hero_Eye", "cube"),
-    ("Light", "light"),
-    ("OldCube", "cube"),
-    ("Rig", "armature"),
-    ("Statue", "cube"),
-    ("Suzanne", "cube"),
-    ("Terrain", "cube"),
-    ("Wing", "cube"),
-];
-
-const FIXTURE_MATERIALS: &[&str] = &["BrushedCopper", "RoughStone", "SurfaceMat", "Eyes", "Mat"];
 
 fn example_is_safe(cmd: &str, params: &Value) -> bool {
     if SIDE_EFFECTING.contains(&cmd) {
@@ -118,8 +77,48 @@ fn reset_scene(engine: &BlenderEngine) {
     engine.file_reset(320, 180, 1, 24).expect("file_reset");
 }
 
+/// A small demo scene named the way the examples name things, built the only way left:
+/// through script.run's bpy binding.
+const FIXTURE: &str = r#"
+function cube(name, loc) {
+  const me = D.meshes.new(name + "Me");
+  me.from_pydata(
+    [[-1,-1,-1],[1,-1,-1],[1,1,-1],[-1,1,-1],[-1,-1,1],[1,-1,1],[1,1,1],[-1,1,1]], [],
+    [[0,1,2,3],[4,7,6,5],[0,4,5,1],[1,5,6,2],[2,6,7,3],[3,7,4,0]]);
+  const ob = D.objects.new(name, me);
+  C.scene.collection.objects.link(ob);
+  ob.location = loc;
+  return ob;
+}
+const cubes = ["ArmL","ArmR","Body","Cube","Head","HeroBody","HeroCloth","HeroHead",
+               "Hero_Jaw","Hero_Eye","OldCube","Statue","Suzanne","Terrain","Wing",
+               "Ball","Paddle","Floor","Wall","Hero","Villain"];
+for (let i = 0; i < cubes.length; i++) cube(cubes[i], [(i % 5) * 3, Math.floor(i / 5) * 3, 0]);
+for (const name of ["CameraRig","Controls_Column","Controls_Hero","Empty"]) {
+  const ob = D.objects.new(name, null);
+  C.scene.collection.objects.link(ob);
+}
+for (const name of ["Camera","CamClose","CamWide"]) {
+  const ob = D.objects.new(name, D.cameras.new(name));
+  C.scene.collection.objects.link(ob);
+}
+C.scene.collection.objects.link(D.objects.new("Light", D.lights.new("Light", "SUN")));
+C.scene.camera = D.objects.get("Camera");
+const arm = D.armatures.new("RigData");
+const rig = D.objects.new("Rig", arm);
+C.scene.collection.objects.link(rig);
+C.view_layer.objects.active = rig;
+rig.select_set(true);
+await bpy.ops.object.mode_set({mode: "EDIT"}, {object: rig});
+const bone = arm.edit_bones.new("root");
+bone.head = [0, 0, 0];
+bone.tail = [0, 0, 1];
+await bpy.ops.object.mode_set({mode: "OBJECT"}, {object: rig});
+for (const name of ["BrushedCopper","RoughStone","SurfaceMat","Eyes","Mat"]) D.materials.new(name);
+return "built";
+"#;
+
 fn build_fixture(
-    cmd: &str,
     engine: &BlenderEngine,
     state: &mut SessionState,
     cfg: &mut BaConfig,
@@ -127,54 +126,14 @@ fn build_fixture(
     specs: &SpecRegistry,
 ) {
     reset_scene(engine);
-    for (name, kind) in FIXTURE_OBJECTS {
-        let _ = handlers.dispatch(
-            "object.create",
-            &json!({"type": kind, "name": name}),
-            engine,
-            state,
-            cfg,
-            specs,
-        );
-    }
-    for name in FIXTURE_MATERIALS {
-        let _ = handlers.dispatch(
-            "material.create",
-            &json!({"name": name}),
-            engine,
-            state,
-            cfg,
-            specs,
-        );
-    }
-
-    // Some examples update or remove existing state rather than creating it, so
-    // add just what that command reads. constraint.add itself must start clean.
-    if matches!(cmd, "constraint.remove" | "constraint.set") {
-        let params = specs.get("constraint.add").unwrap().examples[0]
-            .params
-            .clone();
-        let _ = handlers.dispatch("constraint.add", &params, engine, state, cfg, specs);
-    }
-    if cmd.starts_with("marker.") {
-        let params = json!({"name": "close", "frame": 24, "camera": "Camera"});
-        let _ = handlers.dispatch("marker.add", &params, engine, state, cfg, specs);
-    }
-    if matches!(cmd, "modifier.apply" | "modifier.remove" | "modifier.set") {
-        for params in [
-            json!({"object": "Head", "type": "SUBSURF", "name": "Subdivision", "props": {"levels": 2}}),
-            json!({"object": "Head", "type": "BEVEL", "name": "Bevel"}),
-            json!({"object": "Terrain", "type": "SUBSURF", "name": "Subdivision"}),
-        ] {
-            let _ = handlers.dispatch("modifier.add", &params, engine, state, cfg, specs);
-        }
-    }
-    if cmd == "geonodes.inspect" {
-        let params = specs.get("geonodes.apply").unwrap().examples[0]
-            .params
-            .clone();
-        let _ = handlers.dispatch("geonodes.apply", &params, engine, state, cfg, specs);
-    }
+    let _ = handlers.dispatch(
+        "script.run",
+        &json!({"code": FIXTURE}),
+        engine,
+        state,
+        cfg,
+        specs,
+    );
 }
 
 /// Problems of `result` against the command's result_schema, then of its MCP
@@ -216,7 +175,7 @@ fn every_safe_command_result_matches_its_result_schema() {
             .as_nanos()
     ));
     fs::create_dir_all(&dir).unwrap();
-    // Never let config.set/config.reset examples touch the user's real config.
+    // Never let config.set examples touch the user's real config.
     set_config_path_override(Some(dir.join("config.json")));
 
     let specs = SpecRegistry::load_all();
@@ -259,7 +218,7 @@ fn every_safe_command_result_matches_its_result_schema() {
                 if command_results > 0 {
                     break;
                 }
-                build_fixture(&spec.name, &engine, &mut state, &mut cfg, &handlers, &specs);
+                build_fixture(&engine, &mut state, &mut cfg, &handlers, &specs);
             }
             for (index, example) in spec.examples.iter().enumerate() {
                 if !example_is_safe(&spec.name, &example.params) {
@@ -281,7 +240,8 @@ fn every_safe_command_result_matches_its_result_schema() {
                         let errs = schema_errors(spec, &result);
                         if !errs.is_empty() {
                             drift.entry(spec.name.clone()).or_default().push(format!(
-                                "example {index} {}: {}\n  result: {}",
+                                "example {index} {}: {}
+  result: {}",
                                 example.params,
                                 errs.join("; "),
                                 truncate(&result)
@@ -299,95 +259,85 @@ fn every_safe_command_result_matches_its_result_schema() {
         }
     }
 
-    // python.run_file, ops.call and session.save/open are listed as side-effecting
-    // above, so their documented examples are skipped; a harmless call must still produce a
-    // result that matches the published schema (this is where a missing
-    // `timed_out` went unseen).
-    let script = dir.join("probe.py");
-    fs::write(&script, "result = {'ok': True}\n").unwrap();
+    // session.save and session.open are listed as side-effecting above, so their
+    // documented examples are skipped; a harmless round trip must still produce
+    // results that match the published schemas.
     let blend = dir.join("probe.blend").to_string_lossy().into_owned();
     for (cmd, params) in [
-        (
-            "ops.call",
-            json!({"op": "mesh.primitive_cube_add", "args": {"size": 2.0}}),
-        ),
         ("session.save", json!({"path": blend})),
         ("session.open", json!({"path": blend})),
-        (
-            "python.run_file",
-            json!({"path": script.to_string_lossy(), "params": {"a": 1}}),
-        ),
     ] {
-        let spec = specs.get(cmd).expect("python spec");
+        let spec = specs.get(cmd).expect("session spec");
         let result = handlers
             .dispatch(cmd, &params, &engine, &mut state, &mut cfg, &specs)
             .unwrap_or_else(|error| panic!("{cmd} failed: {} ({:?})", error.message, error.code));
         let errs = schema_errors(spec, &result);
         assert!(
             errs.is_empty(),
-            "{cmd} result does not match its result_schema: {}\n  result: {}",
+            "{cmd} result does not match its result_schema: {}
+  result: {}",
             errs.join("; "),
             truncate(&result)
         );
         results += 1;
     }
 
-    // Documented examples cover only some scene.inspect variants: every combination of
-    // compact and include_bounds (and the filters) must match on a scene with the detail
-    // each row shape reports (modifier, constraint, material, parent).
+    // Documented examples cover only some scene.inspect variants: the overview and the row
+    // selections with their filters must all match on a scene with the detail each row shape
+    // reports (parent, custom props, material use).
     reset_scene(&engine);
-    for (cmd, params) in [
-        ("object.create", json!({"type": "cube", "name": "Body"})),
-        (
-            "object.create",
-            json!({"type": "empty", "name": "Rig", "parent": "Body"}),
-        ),
-        ("object.create", json!({"type": "camera", "name": "Camera"})),
-        ("modifier.add", json!({"object": "Body", "type": "SUBSURF"})),
-        (
-            "constraint.add",
-            json!({"object": "Camera", "type": "TRACK_TO", "target": "Body"}),
-        ),
-        ("material.create", json!({"name": "Mat"})),
-        (
-            "material.assign",
-            json!({"object": "Body", "material": "Mat"}),
-        ),
-    ] {
-        handlers
-            .dispatch(cmd, &params, &engine, &mut state, &mut cfg, &specs)
-            .unwrap_or_else(|error| panic!("{cmd} failed: {} ({:?})", error.message, error.code));
-    }
+    handlers
+        .dispatch(
+            "script.run",
+            &json!({"code": r#"
+const body = D.objects.new("Body", D.meshes.new("BodyMe"));
+body.data.from_pydata([[-1,-1,-1],[1,-1,-1],[1,1,-1],[-1,1,-1],[-1,-1,1],[1,-1,1],[1,1,1],[-1,1,1]], [],
+                      [[0,1,2,3],[4,7,6,5],[0,4,5,1],[1,5,6,2],[2,6,7,3],[3,7,4,0]]);
+C.scene.collection.objects.link(body);
+body.data.materials.append(D.materials.new("Mat"));
+const rig = D.objects.new("Rig", null);
+C.scene.collection.objects.link(rig);
+rig.parent = body;
+const cam = D.objects.new("Camera", D.cameras.new("Camera"));
+C.scene.collection.objects.link(cam);
+C.scene.camera = cam;
+body["label"] = "hero";
+return "built";
+"#}),
+            &engine,
+            &mut state,
+            &mut cfg,
+            &specs,
+        )
+        .expect("fixture");
     let spec = specs.get("scene.inspect").unwrap();
-    for compact in [false, true] {
-        for extra in [
-            json!({}),
-            json!({"include_bounds": true}),
-            json!({"type_filter": "MESH"}),
-            json!({"name_prefix": "R", "limit": 1}),
-            json!({"limit": 0}),
-        ] {
-            let mut params = extra.clone();
-            params["compact"] = json!(compact);
-            let result = handlers
-                .dispatch(
-                    "scene.inspect",
-                    &params,
-                    &engine,
-                    &mut state,
-                    &mut cfg,
-                    &specs,
-                )
-                .unwrap_or_else(|error| panic!("scene.inspect {params}: {}", error.message));
-            let errs = schema_errors(spec, &result);
-            assert!(
-                errs.is_empty(),
-                "scene.inspect {params} does not match its result_schema: {}\n  result: {}",
-                errs.join("; "),
-                truncate(&result)
-            );
-            results += 1;
-        }
+    for extra in [
+        json!({}),
+        json!({"detail": true}),
+        json!({"include_bounds": true}),
+        json!({"type_filter": "MESH"}),
+        json!({"name_prefix": "R", "limit": 1}),
+        json!({"limit": 0}),
+    ] {
+        let result = handlers
+            .dispatch(
+                "scene.inspect",
+                &extra,
+                &engine,
+                &mut state,
+                &mut cfg,
+                &specs,
+            )
+            .unwrap_or_else(|error| panic!("scene.inspect {extra}: {}", error.message));
+        let errs = schema_errors(spec, &result);
+        assert!(
+            errs.is_empty(),
+            "scene.inspect {extra} does not match its result_schema: {}
+  result: {}",
+            errs.join("; "),
+            truncate(&result)
+        );
+        results += 1;
     }
 
     set_config_path_override(None);
@@ -401,13 +351,19 @@ fn every_safe_command_result_matches_its_result_schema() {
     assert!(
         drift.is_empty(),
         "{checked} examples dispatched, {results} results validated, {skipped} side-effecting examples skipped; \
-         these results do not match their result_schema: {:?}\n{}",
+         these results do not match their result_schema: {:?}
+{}",
         drift.keys().collect::<Vec<_>>(),
-        details.join("\n")
+        details.join("
+")
     );
     assert!(
         no_result.is_empty(),
-        "no documented example produced a result for:\n{}",
-        no_result.join("\n")
+        "no documented example produced a result for:
+{}",
+        no_result.join(
+            "
+"
+        )
     );
 }

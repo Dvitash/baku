@@ -1,39 +1,46 @@
 //! The shot-cache scene digest (blend_digest) changes with everything a render can see and
 //! stays put otherwise; isolated shot cameras get their own digest. CPU only, no render.
 
+#![cfg(feature = "script")]
+
 use ba_commands::blend_digest::{SceneDigest, digest_blend};
+use ba_commands::handlers::script;
+use ba_commands::{CommandContext, HandlerRegistry, SessionState};
+use ba_protocol::BaConfig;
+use ba_spec::SpecRegistry;
 use blender_sys::BlenderEngine;
+use serde_json::json;
 
 const SCENE: &str = r#"
-import bpy
-sc = bpy.context.scene
-for o in list(bpy.data.objects):
-    bpy.data.objects.remove(o, do_unlink=True)
-me = bpy.data.meshes.new("Plane")
-me.from_pydata([(-1, -1, 0), (1, -1, 0), (1, 1, 0), (-1, 1, 0)], [], [(0, 1, 2, 3)])
-ob = bpy.data.objects.new("Plane", me)
-sc.collection.objects.link(ob)
-mat = bpy.data.materials.new("Mat")
-me.materials.append(mat)
-ob.keyframe_insert("location", frame=1)
-ob.location.x = 2
-ob.keyframe_insert("location", frame=10)
-ob.location.x = 0
-fc = ob.driver_add("scale", 2)
-fc.driver.expression = "1.0"
-ob["k"] = 1
-sc.world = sc.world or bpy.data.worlds.new("World")
-for n, x in [("CamA", 0), ("CamB", 10), ("CamC", 20)]:
-    c = bpy.data.objects.new(n, bpy.data.cameras.new(n))
-    sc.collection.objects.link(c)
-    c.location = (x, 0, 10)
-cb = bpy.data.objects["CamB"]
-cb.keyframe_insert("location", frame=1)
-sc.timeline_markers.new("s1", frame=1).camera = bpy.data.objects["CamA"]
-sc.timeline_markers.new("s2", frame=10).camera = cb
-sc.timeline_markers.new("s3", frame=20).camera = bpy.data.objects["CamC"]
-sc.camera = bpy.data.objects["CamA"]
-sc.frame_start, sc.frame_end = 1, 30
+for (const o of [...D.objects]) D.objects.remove(o, {do_unlink: true});
+const me = D.meshes.new("Plane");
+me.from_pydata([[-1, -1, 0], [1, -1, 0], [1, 1, 0], [-1, 1, 0]], [], [[0, 1, 2, 3]]);
+const ob = D.objects.new("Plane", me);
+sc.collection.objects.link(ob);
+const mat = D.materials.new("Mat");
+me.materials.append(mat);
+ob.keyframe_insert("location", {frame: 1});
+ob.location.x = 2;
+ob.keyframe_insert("location", {frame: 10});
+// Evaluate frame 1 so the raw property is back at the keyed value, as the save expects.
+sc.frame_set(1);
+const fc = ob.driver_add("scale", 2);
+fc.driver.expression = "1.0";
+ob["k"] = 1;
+sc.world = sc.world || D.worlds.new("World");
+for (const [n, x] of [["CamA", 0], ["CamB", 10], ["CamC", 20]]) {
+  const c = D.objects.new(n, D.cameras.new(n));
+  sc.collection.objects.link(c);
+  c.location = [x, 0, 10];
+}
+const cb = D.objects.get("CamB");
+cb.keyframe_insert("location", {frame: 1});
+sc.timeline_markers.new("s1", {frame: 1}).camera = D.objects.get("CamA");
+sc.timeline_markers.new("s2", {frame: 10}).camera = cb;
+sc.timeline_markers.new("s3", {frame: 20}).camera = D.objects.get("CamC");
+sc.camera = D.objects.get("CamA");
+sc.frame_start = 1;
+sc.frame_end = 30;
 "#;
 
 fn cams() -> Vec<String> {
@@ -52,17 +59,28 @@ fn digest(eng: &BlenderEngine) -> SceneDigest {
     digest_blend(&bytes, &cams()).expect("digest")
 }
 
-fn py(eng: &BlenderEngine, code: &str) {
-    let out = eng
-        .python_exec(&format!(
-            "import bpy\nsc = bpy.context.scene\nD = bpy.data\n{code}"
-        ))
-        .expect(code);
-    let out: serde_json::Value = serde_json::from_str(&out).unwrap();
-    assert!(
-        out["error"].is_null() && out["stderr"].as_str().unwrap_or("").is_empty(),
-        "{code}: {out}"
-    );
+#[allow(clippy::too_many_arguments)]
+fn py(
+    eng: &BlenderEngine,
+    state: &mut SessionState,
+    cfg: &mut BaConfig,
+    specs: &SpecRegistry,
+    names: &[String],
+    code: &str,
+) {
+    let mut ctx = CommandContext {
+        engine: eng,
+        state,
+        config: cfg,
+        registry: specs,
+        registered_commands: names,
+    };
+    let out = script::handle_run(
+        &mut ctx,
+        &json!({"code": format!("const sc = C.scene;\n{code}")}),
+    )
+    .unwrap_or_else(|e| panic!("{code}: {e:?}"));
+    assert_eq!(out["truncated"], false, "{code}: {out}");
 }
 
 fn local(d: &SceneDigest, cam: &str) -> u64 {
@@ -74,7 +92,17 @@ fn local(d: &SceneDigest, cam: &str) -> u64 {
 fn digest_tracks_render_inputs_and_isolates_shot_cameras() {
     let eng = BlenderEngine::init_default(false).expect("ba_init");
     eng.file_reset(64, 36, 1, 24).expect("file_reset");
-    py(&eng, SCENE);
+    let handlers = HandlerRegistry::new();
+    let names = handlers.names();
+    let specs = SpecRegistry::load_all();
+    let mut state = SessionState::new("shot-digest");
+    let mut cfg = BaConfig::default();
+    macro_rules! py {
+        ($code:expr) => {
+            py(&eng, &mut state, &mut cfg, &specs, &names, $code)
+        };
+    }
+    py!(SCENE);
 
     // The first save after creating datablocks may still order their IDProperties
     // differently (a one-off cache miss, never a false hit).
@@ -92,10 +120,8 @@ fn digest_tracks_render_inputs_and_isolates_shot_cameras() {
 
     // Active camera, markers and the frame number are carried by the shot key, not the
     // digest. (Animated values the current frame wrote back into the scene are part of it.)
-    py(
-        &eng,
-        "sc.camera = D.objects['CamC']\nsc.timeline_markers[1].frame = 12",
-    );
+    py!(r#"C.scene.camera = D.objects.get("CamC");
+C.scene.timeline_markers[1].frame = 12;"#);
     let moved = digest(&eng);
     assert_eq!(moved.global, base.global, "camera/marker edits");
     assert_eq!(moved.cameras, base.cameras);
@@ -111,43 +137,46 @@ fn digest_tracks_render_inputs_and_isolates_shot_cameras() {
 
     // Editing one isolated camera changes only its own digest.
     let before = digest(&eng);
-    py(&eng, "D.objects['CamA'].location.z = 11");
+    py!(r#"D.objects.get("CamA").location.z = 11"#);
     let after = digest(&eng);
     assert_eq!(after.global, before.global);
     assert_ne!(local(&after, "CamA"), local(&before, "CamA"));
     assert_eq!(local(&after, "CamB"), local(&before, "CamB"));
-    py(&eng, "D.cameras['CamC'].lens = 35");
+    py!(r#"D.cameras.get("CamC").lens = 35"#);
     let lens = digest(&eng);
     assert_eq!(lens.global, after.global);
     assert_ne!(local(&lens, "CamC"), local(&after, "CamC"));
     // A camera's own action is local to it.
-    py(
-        &eng,
-        "cb = D.objects['CamB']\ncb.location.y = 3\ncb.keyframe_insert('location', frame=15)",
-    );
+    py!(r#"const cb = D.objects.get("CamB");
+cb.location.y = 3;
+cb.keyframe_insert("location", {frame: 15});"#);
     let anim = digest(&eng);
     assert_eq!(anim.global, lens.global);
     assert_ne!(local(&anim, "CamB"), local(&lens, "CamB"));
 
     // Everything else a render sees changes the global digest.
     let edits = [
-        "D.materials['Mat'].diffuse_color = (1, 0, 0, 1)",
-        "D.materials['Mat'].use_nodes = True\nD.materials['Mat'].node_tree.nodes['Principled BSDF'].inputs['Roughness'].default_value = 0.123",
-        "sc.world.color = (0.2, 0.3, 0.4)",
-        "sc.render.resolution_x = 77",
-        "sc.view_settings.exposure = 0.5",
-        "sc.eevee.taa_render_samples = 3",
-        "ad = D.objects['Plane'].animation_data\nad.action.layers[0].strips[0].channelbag(ad.action_slot).fcurves[0].keyframe_points[1].co.y = 3",
-        "D.objects['Plane'].animation_data.drivers[0].driver.expression = '1.5'",
-        "D.meshes['Plane'].vertices[0].co.z = 0.25",
-        "D.objects['Plane'].hide_render = True",
-        "sc.frame_end = 40",
-        "D.objects['Plane']['k'] = 2",
-        "m = D.meshes['Plane']\nm.use_auto_texspace = False\nm.texspace_location = (1, 2, 3)",
+        r#"D.materials.get("Mat").diffuse_color = [1, 0, 0, 1]"#,
+        r#"D.materials.get("Mat").use_nodes = true;
+D.materials.get("Mat").node_tree.nodes["Principled BSDF"].inputs["Roughness"].default_value = 0.123"#,
+        r#"sc.world.color = [0.2, 0.3, 0.4]"#,
+        r#"sc.render.resolution_x = 77"#,
+        r#"sc.view_settings.exposure = 0.5"#,
+        r#"sc.eevee.taa_render_samples = 3"#,
+        r#"const ad = D.objects.get("Plane").animation_data;
+ad.action.layers[0].strips[0].channelbag(ad.action_slot).fcurves[0].keyframe_points[1].co.y = 3"#,
+        r#"D.objects.get("Plane").animation_data.drivers[0].driver.expression = "1.5""#,
+        r#"D.meshes.get("Plane").vertices[0].co.z = 0.25"#,
+        r#"D.objects.get("Plane").hide_render = true"#,
+        r#"sc.frame_end = 40"#,
+        r#"D.objects.get("Plane")["k"] = 2"#,
+        r#"const m = D.meshes.get("Plane");
+m.use_auto_texspace = false;
+m.texspace_location = [1, 2, 3]"#,
     ];
     for edit in edits {
         let before = digest(&eng);
-        py(&eng, edit);
+        py!(edit);
         let after = digest(&eng);
         assert_ne!(after.global, before.global, "edit not detected: {edit}");
         assert_eq!(
@@ -157,18 +186,15 @@ fn digest_tracks_render_inputs_and_isolates_shot_cameras() {
     }
 
     // Anything else pointing at a camera, or a scripted driver naming it, ends its isolation.
-    py(
-        &eng,
-        "c = D.objects.new('Child', None)\nsc.collection.objects.link(c)\nc.parent = D.objects['CamA']",
+    py!(r#"const c = D.objects.new("Child", null);
+sc.collection.objects.link(c);
+c.parent = D.objects.get("CamA");"#);
+    py!(
+        r#"const con = D.objects.get("Plane").constraints.new("COPY_LOCATION");
+con.target = D.objects.get("CamB");"#
     );
-    py(
-        &eng,
-        "con = D.objects['Plane'].constraints.new('COPY_LOCATION')\ncon.target = D.objects['CamB']",
-    );
-    py(
-        &eng,
-        "fc = D.objects['Plane'].driver_add('scale', 0)\nfc.driver.expression = \"bpy.data.objects['CamC'].location.x\"",
-    );
+    py!(r#"const fc = D.objects.get("Plane").driver_add("scale", 0);
+fc.driver.expression = "bpy.data.objects['CamC'].location.x";"#);
     let shared = digest(&eng);
     for cam in ["CamA", "CamB", "CamC"] {
         assert!(
@@ -177,36 +203,34 @@ fn digest_tracks_render_inputs_and_isolates_shot_cameras() {
         );
     }
     // ID properties pointing at a camera (as geometry-node inputs do) count as references.
-    py(
-        &eng,
-        "c = D.objects.new('CamE', D.cameras.new('CamE'))\nsc.collection.objects.link(c)",
-    );
+    py!(r#"const c = D.objects.new("CamE", D.cameras.new("CamE"));
+sc.collection.objects.link(c);"#);
     let cam_e = |eng: &BlenderEngine| {
         digest_blend(&std::fs::read(save(eng)).unwrap(), &["CamE".into()]).unwrap()
     };
     assert!(cam_e(&eng).cameras["CamE"].isolated);
-    py(&eng, "D.objects['Plane']['target'] = D.objects['CamE']");
+    py!(r#"D.objects.get("Plane")["target"] = D.objects.get("CamE")"#);
     assert!(!cam_e(&eng).cameras["CamE"].isolated);
     let before = digest(&eng);
-    py(&eng, "D.objects['CamA'].location.z = 12");
+    py!(r#"D.objects.get("CamA").location.z = 12"#);
     assert_ne!(digest(&eng).global, before.global);
 
     // A camera in an instanced collection is not isolated either.
-    py(
-        &eng,
-        "c = D.objects.new('CamD', D.cameras.new('CamD'))\ncol = D.collections.new('Rig')\nsc.collection.children.link(col)\ncol.objects.link(c)",
-    );
+    py!(r#"const c = D.objects.new("CamD", D.cameras.new("CamD"));
+const col = D.collections.new("Rig");
+sc.collection.children.link(col);
+col.objects.link(c);"#);
     let rig = digest_blend(&std::fs::read(save(&eng)).unwrap(), &["CamD".into()]).unwrap();
     assert!(rig.cameras["CamD"].isolated);
-    py(
-        &eng,
-        "e = D.objects.new('Inst', None)\nsc.collection.objects.link(e)\ne.instance_type = 'COLLECTION'\ne.instance_collection = D.collections['Rig']",
-    );
+    py!(r#"const e = D.objects.new("Inst", null);
+sc.collection.objects.link(e);
+e.instance_type = "COLLECTION";
+e.instance_collection = D.collections.get("Rig");"#);
     let inst = digest_blend(&std::fs::read(save(&eng)).unwrap(), &["CamD".into()]).unwrap();
     assert!(!inst.cameras["CamD"].isolated);
 
     // Physics caches make the scene uncacheable.
-    py(&eng, "D.objects['Plane'].modifiers.new('Cloth', 'CLOTH')");
+    py!(r#"D.objects.get("Plane").modifiers.new("Cloth", "CLOTH")"#);
     assert!(digest(&eng).uncacheable.is_some());
 }
 

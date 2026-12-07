@@ -78,8 +78,8 @@ fn gpu_state(stream: &mut UnixStream) -> Value {
 fn set_scene_device(stream: &mut UnixStream, device: &str) {
     ok(
         stream,
-        "rna.set",
-        json!({"path": "scene.cycles.device", "value": device}),
+        "script.run",
+        json!({"code": format!("C.scene.cycles.device = '{device}';\nreturn C.scene.cycles.device;")}),
     );
 }
 
@@ -132,14 +132,24 @@ fn client_scenario(socket: &Path, root: &Path) {
     );
     ok(
         &mut stream,
-        "camera.configure",
-        json!({"name": "Cam", "location": [4, -4, 3], "look_at": [0, 0, 0]}),
+        "script.run",
+        json!({"code": "const cam = D.objects.new('Cam', D.cameras.new('Cam'));\n\
+            C.scene.collection.objects.link(cam);\n\
+            cam.location = [4, -4, 3];\n\
+            cam.rotation_euler = Vector([0, 0, 0]).sub(cam.location).to_track_quat('-Z', 'Y').to_euler();\n\
+            C.scene.camera = cam;\n\
+            return true;"}),
     );
     // The scene's engine, so render.sequence (which has no engine override) renders Cycles too.
     ok(
         &mut stream,
-        "render.configure",
-        json!({"engine": "CYCLES", "samples": 2, "width": 64, "height": 36}),
+        "script.run",
+        json!({"code": "const sc = C.scene;\n\
+            sc.render.engine = 'CYCLES';\n\
+            sc.cycles.samples = 2;\n\
+            sc.render.resolution_x = 64;\n\
+            sc.render.resolution_y = 36;\n\
+            return sc.render.engine;"}),
     );
 
     if !on_card {
@@ -243,10 +253,7 @@ fn a_gpu_session_resolves_reports_and_admits_its_cycles_device() {
         token: None,
         gpu: true,
         idle_shutdown: Some(Duration::from_secs(1)),
-        pool_index: None,
-        owner_pid: None,
         config_path: Some(config_path),
-        prewarm_on_start: false,
         max_jobs_retained: 16,
         log_level: Some("error".to_string()),
     });

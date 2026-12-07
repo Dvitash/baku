@@ -1543,8 +1543,7 @@ impl Jobs {
                 .expect_ok("M-JOB-1")?;
             observe(m, i, &st)?;
             let state = st["state"].as_str().unwrap_or_default().to_string();
-            let code =
-                format!("return D.objects.get({HOLDER:?}).keys().includes({key:?});");
+            let code = format!("return D.objects.get({HOLDER:?}).keys().includes({key:?});");
             let pr = prober
                 .call(
                     "script.run",

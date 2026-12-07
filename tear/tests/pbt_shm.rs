@@ -1,7 +1,6 @@
 //! P-SHM: the /dev/shm mesh buffer codec (ba-protocol::shm).
 //!
-//! Independent reference rules (from the shm module docs, the mesh.from_data command docs and
-//! tear/PROPERTIES.md):
+//! Independent reference rules (from the shm module docs and tear/PROPERTIES.md):
 //! - A mesh is valid when the vertex array is a multiple of 3 floats, every face has at least 3
 //!   vertices (size >= 3), the face sizes sum exactly to the index count, and every index lies in
 //!   0..vertex_count. An empty mesh (no vertices, no faces) is valid.

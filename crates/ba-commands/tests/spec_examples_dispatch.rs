@@ -18,9 +18,6 @@ use std::fs;
 /// spawned workers, the job queue, arbitrary Python/operators or snapshot storage.
 /// Everything else mutates only the in-process scene or the temp config file.
 const SIDE_EFFECTING: &[&str] = &[
-    "addon.disable",
-    "addon.enable",
-    "addon.install",
     "asset.catalog",
     "asset.export",
     "asset.library",
@@ -30,19 +27,13 @@ const SIDE_EFFECTING: &[&str] = &[
     "job.list",
     "job.status",
     "job.wait",
-    "ops.call",
-    "pool.prewarm",
-    "pool.scale",
-    "python.run_file",
     "render.contact_sheet",
     "render.frame",
     "render.sequence",
     "session.open",
     "session.save",
     "session.shutdown",
-    "snapshot.branch",
     "snapshot.diff",
-    "snapshot.list",
     "snapshot.restore",
     "snapshot.save",
 ];

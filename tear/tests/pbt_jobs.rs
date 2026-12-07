@@ -182,7 +182,6 @@ impl Model {
 enum KindTag {
     SelfTest,
     RenderFrame,
-    Prewarm,
 }
 
 impl KindTag {
@@ -197,7 +196,6 @@ impl KindTag {
                 2,
             ),
             Self::RenderFrame => ("render.frame", JobKind::Command, 1),
-            Self::Prewarm => ("pool.prewarm", JobKind::Prewarm, 0),
         }
     }
 }
@@ -264,7 +262,7 @@ fn op_gen() -> Gen<Op> {
     ]);
     let submit = r#gen::tuple((
         count,
-        r#gen::constant_from([KindTag::SelfTest, KindTag::RenderFrame, KindTag::Prewarm]),
+        r#gen::constant_from([KindTag::SelfTest, KindTag::RenderFrame]),
         r#gen::bool(),
     ))
     .map(|(count, kind, named)| Op::Submit { count, kind, named });
@@ -305,7 +303,7 @@ fn op_gen() -> Gen<Op> {
             r#gen::constant_from([
                 Some("daemon.selftest"),
                 Some("render.frame"),
-                Some("pool.prewarm"),
+                Some("bake.physics"),
                 Some("not-a-command"),
             ]),
         ),
@@ -1048,7 +1046,7 @@ fn p_job_queue_model() {
     let fifo: Vec<Op> = vec![
         submit_op(KindTag::SelfTest, false),
         submit_op(KindTag::RenderFrame, true),
-        submit_op(KindTag::Prewarm, false),
+        submit_op(KindTag::RenderFrame, false),
         submit_op(KindTag::SelfTest, false),
         Op::Take,
         Op::Take,
@@ -1068,7 +1066,7 @@ fn p_job_queue_model() {
         },
         Op::Take,
         Op::Take,
-        submit_op(KindTag::Prewarm, false),
+        submit_op(KindTag::RenderFrame, false),
         Op::Take,
         Op::Cancel {
             slot: 2,
@@ -1148,7 +1146,7 @@ fn p_job_queue_model() {
         Op::Take,
         Op::Submit {
             count: 3,
-            kind: KindTag::Prewarm,
+            kind: KindTag::RenderFrame,
             named: false,
         },
         Op::Finish {

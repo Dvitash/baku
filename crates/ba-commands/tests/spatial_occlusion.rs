@@ -1,6 +1,7 @@
 //! camera.project occlusion=true: the shim's CPU depth + object-index pass.
 //! An orthographic camera makes every expected fraction analytic (pixel edges line up with the
 //! cube edges at the default 512 buffer). GPU-free.
+#![cfg(feature = "script")]
 
 use ba_commands::{HandlerRegistry, SessionState};
 use ba_protocol::BaConfig;
@@ -37,16 +38,10 @@ impl T {
             .unwrap_or_else(|e| panic!("{cmd} {params} failed: {e:?}"))
     }
 
-    /// Python setup through python.run_file: these fixtures use Python-only machinery
-    /// (from_pydata with non-finite coordinates, node-type scans, operator-built instancers)
-    /// that the RNA binding does not expose.
-    fn py(&mut self, code: &str) -> Value {
-        let path = std::env::temp_dir().join(format!("ba-occl-{}.py", std::process::id()));
-        std::fs::write(&path, code).expect("write the setup script");
-        self.ok(
-            "python.run_file",
-            json!({"path": path.to_string_lossy(), "health": false}),
-        )
+    /// Fixture setup through script.run: the binding builds the meshes, materials and node
+    /// groups the old python.run_file helpers did.
+    fn script(&mut self, code: &str) -> Value {
+        self.ok("script.run", json!({"code": code}))["result"].clone()
     }
 }
 
@@ -68,12 +63,61 @@ fn occluders(occ: &Value) -> Vec<&str> {
         .collect()
 }
 
+/// Cube primitives with an object scale, like the old object.create.
+const CUBES: &str = r#"
+async function cube(name, loc, scale, parent) {
+  await bpy.ops.mesh.primitive_cube_add({size: 2, location: loc});
+  const ob = C.view_layer.objects.active;
+  ob.name = name;
+  ob.scale = scale;
+  if (parent !== undefined) {
+    // Parent without moving: the children's locations above are world positions, as the old
+    // object.create(parent=...) kept them.
+    const p = D.objects.get(parent);
+    ob.parent = p;
+    ob.matrix_parent_inverse = Matrix(p.matrix_world).inverted();
+  }
+  return ob;
+}
+await cube("Face", [-5, 0, 0], [1, 1, 1]);
+await cube("Prop", [-5, -4, 0], [1.2, 1.2, 1.2]);
+await cube("Target", [0, 0, 0], [1, 1, 1]);
+await cube("Half", [1, -4, 0], [1, 1, 1]);
+await cube("Lone", [5, 0, 0], [1, 1, 1]);
+await cube("Mover", [-8, -6, 0], [0.5, 0.5, 2]);
+await cube("HazeFace", [0, 0, -3.2], [1, 1, 1]);
+await cube("Haze", [0, -4, -3.2], [1.2, 1.2, 1.2]);
+await cube("SolidFace", [5, 0, -3.2], [1, 1, 1]);
+await cube("Solid", [5, -4, -3.2], [1.2, 1.2, 1.2]);
+await cube("FigHead", [5, 0, 3], [0.5, 0.5, 0.5], "Fig");
+await cube("FigLens", [5, -2, 3.25], [0.25, 0.25, 0.25], "Fig");
+return "cubes";"#;
+
 /// Mover (1 m wide, 4 m tall) slides from x=-8 at frame 1 to x=8 at frame 33, linearly.
-const MOVER: &str = "import bpy\no = bpy.data.objects['Mover']\nfor x, fr in ((-8.0, 1), (8.0, 33)):\n    o.location = (x, -6.0, 0.0)\n    o.keyframe_insert('location', frame=fr)\nfor fc in o.animation_data.action.fcurves if hasattr(o.animation_data.action, 'fcurves') else []:\n    for k in fc.keyframe_points:\n        k.interpolation = 'LINEAR'\nfor layer in getattr(o.animation_data.action, 'layers', []):\n    for strip in layer.strips:\n        for bag in strip.channelbags:\n            for fc in bag.fcurves:\n                for k in fc.keyframe_points:\n                    k.interpolation = 'LINEAR'\nbpy.context.scene.frame_set(1)\nresult = True";
+const MOVER: &str = r#"const o = D.objects.get("Mover");
+o.animation_data_create();
+for (const [x, fr] of [[-8, 1], [8, 33]]) {
+  o.location = [x, -6, 0];
+  o.keyframe_insert("location", -1, fr);
+}
+for (const fc of o.animation_data.action.layers.get(0).strips.get(0).channelbags.get(0).fcurves)
+  for (const k of fc.keyframe_points) k.interpolation = "LINEAR";
+C.scene.frame_set(1);
+return true;"#;
 
 /// Two boxes with one material each: Haze renders only as a volume (Volume linked, Surface not),
 /// Solid has a surface.
-const MATERIALS: &str = "import bpy\nfor ob, socket, node in (('Haze', 'Volume', 'ShaderNodeVolumePrincipled'), ('Solid', 'Surface', 'ShaderNodeBsdfPrincipled')):\n    m = bpy.data.materials.new(ob + 'Mat')\n    if m.node_tree is None:\n        m.use_nodes = True\n    nt = m.node_tree\n    nt.nodes.clear()\n    out = nt.nodes.new('ShaderNodeOutputMaterial')\n    nt.links.new(nt.nodes.new(node).outputs[0], out.inputs[socket])\n    bpy.data.objects[ob].data.materials.append(m)\nresult = True";
+const MATERIALS: &str = r#"for (const [ob, socket, node] of [["Haze", "Volume", "ShaderNodeVolumePrincipled"],
+                                       ["Solid", "Surface", "ShaderNodeBsdfPrincipled"]]) {
+  const m = D.materials.new(ob + "Mat");
+  m.use_nodes = true;
+  const nt = m.node_tree;
+  nt.nodes.clear();
+  const out = nt.nodes.new("ShaderNodeOutputMaterial");
+  nt.links.new(nt.nodes.new(node).outputs.get(0), out.inputs.get(socket));
+  D.objects.get(ob).data.materials.append(m);
+}
+return true;"#;
 
 #[test]
 fn occlusion_fractions_and_occluders() {
@@ -85,47 +129,26 @@ fn occlusion_fractions_and_occluders() {
         cfg: BaConfig::default(),
     };
     t.ok("session.reset", json!({}));
-    t.ok(
-        "render.configure",
-        json!({"width": 1920, "height": 1080, "percentage": 100}),
+    t.script(
+        r#"C.scene.render.resolution_x = 1920;
+C.scene.render.resolution_y = 1080;
+C.scene.render.resolution_percentage = 100;
+const fig = D.objects.new("Fig", null);
+fig.location = [5, 0, 3];
+C.scene.collection.objects.link(fig);
+const cam = D.cameras.new("Cam");
+const camOb = D.objects.new("Cam", cam);
+camOb.location = [0, -20, 0];
+camOb.rotation_euler = Vector([0, 0, 0]).sub(camOb.location).to_track_quat("-Z", "Y").to_euler();
+cam.type = "ORTHO";
+cam.ortho_scale = 16;
+C.scene.collection.objects.link(camOb);
+C.scene.camera = camOb;
+return true;"#,
     );
-    // Orthographic camera at y=-20 looking along +Y: the frame spans x -8..8, z -4.5..4.5,
-    // 32 buffer pixels per metre (512 x 288).
-    t.ok(
-        "camera.configure",
-        json!({"name": "Cam", "type": "ORTHO", "ortho_scale": 16.0, "location": [0.0, -20.0, 0.0], "look_at": [0.0, 0.0, 0.0], "set_active": true}),
-    );
-    t.ok(
-        "object.create",
-        json!({"type": "empty", "name": "Fig", "location": [5.0, 0.0, 3.0]}),
-    );
-    for (name, loc, scale) in [
-        // A face fully behind a prop.
-        ("Face", [-5.0, 0.0, 0.0], [1.0, 1.0, 1.0]),
-        ("Prop", [-5.0, -4.0, 0.0], [1.2, 1.2, 1.2]),
-        // Half of Target (x -1..1) behind Half (x 0..2).
-        ("Target", [0.0, 0.0, 0.0], [1.0, 1.0, 1.0]),
-        ("Half", [1.0, -4.0, 0.0], [1.0, 1.0, 1.0]),
-        // Nothing in front.
-        ("Lone", [5.0, 0.0, 0.0], [1.0, 1.0, 1.0]),
-        ("Mover", [-8.0, -6.0, 0.0], [0.5, 0.5, 2.0]),
-        // Faces behind a volume-only box and behind the same box with a surface.
-        ("HazeFace", [0.0, 0.0, -3.2], [1.0, 1.0, 1.0]),
-        ("Haze", [0.0, -4.0, -3.2], [1.2, 1.2, 1.2]),
-        ("SolidFace", [5.0, 0.0, -3.2], [1.0, 1.0, 1.0]),
-        ("Solid", [5.0, -4.0, -3.2], [1.2, 1.2, 1.2]),
-        // A small figure: a lens covering a quarter of its head.
-        ("FigHead", [5.0, 0.0, 3.0], [0.5, 0.5, 0.5]),
-        ("FigLens", [5.0, -2.0, 3.25], [0.25, 0.25, 0.25]),
-    ] {
-        let mut p = json!({"type": "cube", "name": name, "location": loc, "scale": scale});
-        if name.starts_with("Fig") {
-            p["parent"] = json!("Fig");
-        }
-        t.ok("object.create", p);
-    }
-    t.py(MOVER);
-    t.py(MATERIALS);
+    t.script(CUBES);
+    t.script(MOVER);
+    t.script(MATERIALS);
 
     let p = t.ok(
         "camera.project",
@@ -258,10 +281,7 @@ fn occlusion_fractions_and_occluders() {
     );
 
     // Render-hidden objects do not occlude.
-    t.ok(
-        "rna.set",
-        json!({"path": "objects[\"Prop\"].hide_render", "value": true}),
-    );
+    t.script(r#"D.objects.get("Prop").hide_render = true; return true;"#);
     let p = t.ok(
         "camera.project",
         json!({"objects": ["Face"], "occlusion": true, "frame": 1}),
@@ -272,17 +292,13 @@ fn occlusion_fractions_and_occluders() {
         1e-9,
         "prop hidden from render",
     );
-    t.ok(
-        "rna.set",
-        json!({"path": "objects[\"Prop\"].hide_render", "value": false}),
-    );
+    t.script(r#"D.objects.get("Prop").hide_render = false; return true;"#);
 
     // Perspective camera from x=0: by parallax the face's right edge and its +X side (x/depth
     // -0.221..-0.1905 past the prop's side at -0.221) show beside the prop: 0.0305 / 0.1253 of
     // its width, its full height.
-    t.ok(
-        "camera.configure",
-        json!({"name": "Cam", "type": "PERSP", "lens": 35.0}),
+    t.script(
+        r#"const cam = D.cameras.get("Cam"); cam.type = "PERSP"; cam.lens = 35; return true;"#,
     );
     let p = t.ok(
         "camera.project",
@@ -303,26 +319,34 @@ fn occlusion_fractions_and_occluders() {
 
     // --- Regression tests: huge finite coords, NaN vertices, instancers, active/muted Material Output ---
     t.ok("session.reset", json!({"width": 128, "height": 128}));
-    t.ok(
-        "camera.configure",
-        json!({"name": "Cam2", "location": [0, -10, 0], "look_at": [0, 0, 0], "set_active": true}),
+    t.script(
+        r#"const cam = D.cameras.new("Cam2");
+const ob = D.objects.new("Cam2", cam);
+ob.location = [0, -10, 0];
+ob.rotation_euler = Vector([0, 0, 0]).sub(ob.location).to_track_quat("-Z", "Y").to_euler();
+C.scene.collection.objects.link(ob);
+C.scene.camera = ob;
+await bpy.ops.mesh.primitive_cube_add({size: 2});
+C.view_layer.objects.active.name = "BehindBig";
+return true;"#,
     );
-    t.ok(
-        "object.create",
-        json!({"type": "cube", "name": "BehindBig", "location": [0, 0, 0]}),
+    t.script(
+        r#"function wall(name, pts, faces) {
+  const me = D.meshes.new(name + "Me");
+  const ob = D.objects.new(name, me);
+  C.scene.collection.objects.link(ob);
+  // bulk.mesh_upload takes the raw Float32Array, so the deliberately non-finite vertex stays in
+  // the mesh (from_pydata/foreach_set refuse non-finite values).
+  const flat = [];
+  for (const p of pts) flat.push(p[0], p[1], p[2]);
+  const fv = [], fs = [];
+  for (const f of faces) { fs.push(f.length); for (const i of f) fv.push(i); }
+  bulk.mesh_upload({object: name, positions: new Float32Array(flat), face_vertices: new Int32Array(fv), face_sizes: new Int32Array(fs)});
+}
+wall("BigWall", [[-2,-4,-2], [1e10,-4,-2], [1e10,-4,2], [-2,-4,2]], [[0,1,2,3]]);
+wall("NanObj", [[-2,-4,-2], [2,-4,2], [NaN,-4,0]], [[0,1,2]]);
+return true;"#,
     );
-    t.py(r#"
-import bpy
-me = bpy.data.meshes.new("BigWall")
-me.from_pydata([(-2,-4,-2), (1e10,-4,-2), (1e10,-4,2), (-2,-4,2)], [], [(0,1,2,3)])
-ob = bpy.data.objects.new("BigWall", me)
-bpy.context.scene.collection.objects.link(ob)
-
-nan_me = bpy.data.meshes.new("NanObj")
-nan_me.from_pydata([(-2,-4,-2), (2,-4,2), (float("nan"),-4,0)], [], [(0,1,2)])
-nan_ob = bpy.data.objects.new("NanObj", nan_me)
-bpy.context.scene.collection.objects.link(nan_ob)
-"#);
     let p_big = t.ok(
         "camera.project",
         json!({"objects": ["BehindBig", "NanObj"], "occlusion": true}),
@@ -347,41 +371,47 @@ bpy.context.scene.collection.objects.link(nan_ob)
     // Geometry Nodes instancer must never report itself as its own occluder, and pure instancer
     // must report non-zero pixels as a target.
     t.ok("session.reset", json!({"width": 128, "height": 128}));
-    t.ok(
-        "camera.configure",
-        json!({"name": "Cam3", "location": [0, -10, 0], "look_at": [0, 0, 0], "set_active": true}),
+    t.script(
+        r#"const cam = D.cameras.new("Cam3");
+const ob = D.objects.new("Cam3", cam);
+ob.location = [0, -10, 0];
+ob.rotation_euler = Vector([0, 0, 0]).sub(ob.location).to_track_quat("-Z", "Y").to_euler();
+C.scene.collection.objects.link(ob);
+C.scene.camera = ob;
+return true;"#,
     );
-    t.py(r#"
-import bpy
-def make_inst(name, join_orig, x):
-    bpy.ops.mesh.primitive_cube_add(location=(x, 0, 0))
-    ob = bpy.context.active_object
-    ob.name = name
-    mod = ob.modifiers.new("GN", "NODES")
-    ng = bpy.data.node_groups.new("GN_" + name, "GeometryNodeTree")
-    ng.interface.new_socket("Geometry", in_out="INPUT", socket_type="NodeSocketGeometry")
-    ng.interface.new_socket("Geometry", in_out="OUTPUT", socket_type="NodeSocketGeometry")
-    mod.node_group = ng
-    gi = ng.nodes.new("NodeGroupInput")
-    go = ng.nodes.new("NodeGroupOutput")
-    cube = ng.nodes.new("GeometryNodeMeshCube")
-    cube.inputs["Size"].default_value = (2.0, 2.0, 2.0)
-    pt = ng.nodes.new("GeometryNodePoints")
-    pt.inputs["Position"].default_value = (0.0, -3.0, 0.0)
-    iop = ng.nodes.new("GeometryNodeInstanceOnPoints")
-    ng.links.new(pt.outputs["Points"], iop.inputs["Points"])
-    ng.links.new(cube.outputs["Mesh"], iop.inputs["Instance"])
-    if join_orig:
-        join = ng.nodes.new("GeometryNodeJoinGeometry")
-        ng.links.new(gi.outputs["Geometry"], join.inputs["Geometry"])
-        ng.links.new(iop.outputs["Instances"], join.inputs["Geometry"])
-        ng.links.new(join.outputs["Geometry"], go.inputs["Geometry"])
-    else:
-        ng.links.new(iop.outputs["Instances"], go.inputs["Geometry"])
-
-make_inst("SelfInst", True, -1.5)
-make_inst("PureInst", False, 1.5)
-"#);
+    t.script(
+        r#"async function makeInst(name, joinOrig, x) {
+  await bpy.ops.mesh.primitive_cube_add({location: [x, 0, 0]});
+  const ob = C.view_layer.objects.active;
+  ob.name = name;
+  const mod = ob.modifiers.new("GN", "NODES");
+  const ng = D.node_groups.new("GN_" + name, "GeometryNodeTree");
+  ng.interface.new_socket("Geometry", {in_out: "INPUT", socket_type: "NodeSocketGeometry"});
+  ng.interface.new_socket("Geometry", {in_out: "OUTPUT", socket_type: "NodeSocketGeometry"});
+  mod.node_group = ng;
+  const gi = ng.nodes.new("NodeGroupInput");
+  const go = ng.nodes.new("NodeGroupOutput");
+  const cube = ng.nodes.new("GeometryNodeMeshCube");
+  cube.inputs.get("Size").default_value = [2, 2, 2];
+  const pt = ng.nodes.new("GeometryNodePoints");
+  pt.inputs.get("Position").default_value = [0, -3, 0];
+  const iop = ng.nodes.new("GeometryNodeInstanceOnPoints");
+  ng.links.new(pt.outputs.get("Points"), iop.inputs.get("Points"));
+  ng.links.new(cube.outputs.get("Mesh"), iop.inputs.get("Instance"));
+  if (joinOrig) {
+    const join = ng.nodes.new("GeometryNodeJoinGeometry");
+    ng.links.new(gi.outputs.get("Geometry"), join.inputs.get("Geometry"));
+    ng.links.new(iop.outputs.get("Instances"), join.inputs.get("Geometry"));
+    ng.links.new(join.outputs.get("Geometry"), go.inputs.get("Geometry"));
+  } else {
+    ng.links.new(iop.outputs.get("Instances"), go.inputs.get("Geometry"));
+  }
+}
+await makeInst("SelfInst", true, -1.5);
+await makeInst("PureInst", false, 1.5);
+return true;"#,
+    );
     let p_inst = t.ok(
         "camera.project",
         json!({"objects": ["SelfInst", "PureInst"], "occlusion": true}),
@@ -402,41 +432,48 @@ make_inst("PureInst", False, 1.5)
 
     // volume_only respects active Material Output (NODE_DO_OUTPUT) and muted outputs (NODE_MUTED).
     t.ok("session.reset", json!({"width": 128, "height": 128}));
-    t.ok(
-        "camera.configure",
-        json!({"name": "Cam4", "type": "ORTHO", "ortho_scale": 12.0, "location": [0, -10, 0], "look_at": [0, 0, 0], "set_active": true}),
+    t.script(
+        r#"const cam = D.cameras.new("Cam4");
+const ob = D.objects.new("Cam4", cam);
+ob.location = [0, -10, 0];
+ob.rotation_euler = Vector([0, 0, 0]).sub(ob.location).to_track_quat("-Z", "Y").to_euler();
+cam.type = "ORTHO";
+cam.ortho_scale = 12;
+C.scene.collection.objects.link(ob);
+C.scene.camera = ob;
+return true;"#,
     );
-    t.py(r#"
-import bpy
-def pair(tag, x, mode):
-    bpy.ops.mesh.primitive_cube_add(size=0.8, location=(x, 2, 0))
-    bpy.context.active_object.name = "T_" + tag
-    bpy.ops.mesh.primitive_cube_add(size=1.2, location=(x, -2, 0))
-    box = bpy.context.active_object
-    box.name = "B_" + tag
-    mat = bpy.data.materials.new("M_" + tag)
-    mat.use_nodes = True
-    nt = mat.node_tree
-    out1 = [n for n in nt.nodes if n.type == "OUTPUT_MATERIAL"][0]
-    bsdf = [n for n in nt.nodes if n.type == "BSDF_PRINCIPLED"][0]
-    vol = nt.nodes.new("ShaderNodeVolumePrincipled")
-    nt.links.clear()
-    if mode == "active_vol_inactive_surf":
-        out1.is_active_output = True
-        nt.links.new(vol.outputs["Volume"], out1.inputs["Volume"])
-        out2 = nt.nodes.new("ShaderNodeOutputMaterial")
-        out2.is_active_output = False
-        nt.links.new(bsdf.outputs["BSDF"], out2.inputs["Surface"])
-    elif mode == "active_empty_inactive_vol":
-        out1.is_active_output = True
-        out2 = nt.nodes.new("ShaderNodeOutputMaterial")
-        out2.is_active_output = False
-        nt.links.new(vol.outputs["Volume"], out2.inputs["Volume"])
-    box.data.materials.append(mat)
-
-pair("Haze", -3.0, "active_vol_inactive_surf")
-pair("Solid", 3.0, "active_empty_inactive_vol")
-"#);
+    t.script(
+        r#"async function pair(tag, x, mode) {
+  await bpy.ops.mesh.primitive_cube_add({size: 0.8, location: [x, 2, 0]});
+  C.view_layer.objects.active.name = "T_" + tag;
+  await bpy.ops.mesh.primitive_cube_add({size: 1.2, location: [x, -2, 0]});
+  const box = C.view_layer.objects.active;
+  box.name = "B_" + tag;
+  const mat = D.materials.new("M_" + tag);
+  mat.use_nodes = true;
+  const nt = mat.node_tree;
+  nt.nodes.clear();
+  const out1 = nt.nodes.new("ShaderNodeOutputMaterial");
+  const out2 = nt.nodes.new("ShaderNodeOutputMaterial");
+  const bsdf = nt.nodes.new("ShaderNodeBsdfPrincipled");
+  const vol = nt.nodes.new("ShaderNodeVolumePrincipled");
+  if (mode === "active_vol_inactive_surf") {
+    out1.is_active_output = true;
+    nt.links.new(vol.outputs.get("Volume"), out1.inputs.get("Volume"));
+    out2.is_active_output = false;
+    nt.links.new(bsdf.outputs.get("BSDF"), out2.inputs.get("Surface"));
+  } else {
+    out1.is_active_output = true;
+    out2.is_active_output = false;
+    nt.links.new(vol.outputs.get("Volume"), out2.inputs.get("Volume"));
+  }
+  box.data.materials.append(mat);
+}
+await pair("Haze", -3, "active_vol_inactive_surf");
+await pair("Solid", 3, "active_empty_inactive_vol");
+return true;"#,
+    );
     let p_vol = t.ok(
         "camera.project",
         json!({"objects": ["T_Haze", "T_Solid"], "occlusion": true}),

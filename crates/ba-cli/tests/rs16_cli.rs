@@ -1473,7 +1473,6 @@ fn subcommand_help_prints_usage_and_exits_zero() {
         (&["daemon", "-h"], "Usage: ba daemon "),
         (&["daemon", "start", "--help"], "Usage: ba daemon "),
         (&["job", "--help"], "Usage: ba job "),
-        (&["pool", "-h"], "Usage: ba pool "),
         (&["config", "--help"], "Usage: ba config "),
         (&["commands", "--help"], "Usage: ba commands"),
         (&["describe", "--help"], "Usage: ba describe "),
@@ -1488,7 +1487,7 @@ fn subcommand_help_prints_usage_and_exits_zero() {
             stdout_text(&output)
         );
     }
-    // A registry command under job/pool/config prints its describe text instead.
+    // A registry command under job/config prints its describe text instead.
     let output = ba(runtime.path(), &["job", "list", "--help"]);
     assert_eq!(output.status.code(), Some(0), "{output:?}");
     assert!(stdout_text(&output).starts_with("job.list"), "{output:?}");

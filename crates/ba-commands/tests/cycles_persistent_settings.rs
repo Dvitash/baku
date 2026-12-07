@@ -1,7 +1,9 @@
 //! A warm (persistent-data) Cycles render after a Cycles settings change equals a cold render
-//! of the same saved state: sample count (render.configure and the render.frame override, and
+//! of the same saved state: sample count (the scene's samples and the render.frame override, and
 //! the restore after the override), adaptive sampling, seed, sampling pattern, bounces, denoise.
 //! Cycles CPU, so it runs without a GPU.
+
+#![cfg(feature = "script")]
 
 use ba_commands::{HandlerRegistry, SessionState};
 use ba_protocol::BaConfig;
@@ -12,6 +14,52 @@ use std::path::Path;
 
 /// The command runner the helpers take.
 type OkFn<'a> = dyn FnMut(&str, Value) -> Value + 'a;
+
+/// The scene every check starts from: deterministic Cycles CPU settings, a camera looking at the
+/// origin, a monkey and a point light.
+const SCENE: &str = r#"
+const sc = C.scene;
+sc.render.engine = 'CYCLES';
+sc.cycles.samples = 4;
+sc.cycles.use_denoising = false;
+sc.cycles.seed = 0;
+sc.cycles.use_animated_seed = false;
+sc.render.dither_intensity = 0.0;
+sc.view_settings.view_transform = 'Standard';
+const look = (ob, at) => {
+  const d = Vector(at).sub(ob.location);
+  const back = d.mul(-1 / d.length);
+  const right = Vector([0, 0, 1]).cross(back).normalized();
+  const up = back.cross(right);
+  ob.rotation_euler = Matrix([[right.x, up.x, back.x], [right.y, up.y, back.y], [right.z, up.z, back.z]]).to_euler('XYZ').toArray();
+};
+const cam = D.objects.new('Cam', D.cameras.new('Cam'));
+sc.collection.objects.link(cam);
+cam.location = [5.0, -5.0, 3.5];
+look(cam, [0, 0, 0]);
+sc.camera = cam;
+await bpy.ops.mesh.primitive_monkey_add();
+C.active_object.name = 'Base';
+const key = D.lights.new('Key', 'POINT');
+const keyObject = D.objects.new('Key', key);
+sc.collection.objects.link(keyObject);
+key.energy = 800.0;
+keyObject.location = [3.0, -2.0, 4.0];
+if (!sc.world) sc.world = D.worlds.new('World');
+sc.world.use_nodes = true;
+const background = sc.world.node_tree.nodes.get('Background');
+background.inputs.get('Color').default_value = [0.05, 0.06, 0.08, 1];
+background.inputs.get('Strength').default_value = 1.0;
+return true;
+"#;
+
+/// render.configure's samples write both engines' sample counts.
+const SET_SAMPLES: &str =
+    "C.scene.eevee.taa_render_samples = %samples%; C.scene.cycles.samples = %samples%;";
+
+fn samples(n: i32) -> String {
+    SET_SAMPLES.replace("%samples%", &n.to_string())
+}
 
 fn read_rgba(path: &Path) -> Vec<u8> {
     image::open(path)
@@ -27,6 +75,10 @@ fn max_diff(a: &[u8], b: &[u8]) -> u8 {
         .map(|(x, y)| x.abs_diff(*y))
         .max()
         .unwrap_or(0)
+}
+
+fn run(ok: &mut OkFn<'_>, code: &str) {
+    ok("script.run", json!({"code": code}));
 }
 
 #[test]
@@ -51,28 +103,7 @@ fn warm_cycles_render_after_settings_change_equals_cold() {
     let png = |name: &str| dir.join(format!("{name}.png"));
 
     ok("session.reset", json!({"width": 48, "height": 27}));
-    ok(
-        "render.configure",
-        json!({"engine": "CYCLES", "samples": 4, "view_transform": "Standard"}),
-    );
-    for (path, value) in [
-        ("scene.cycles.use_denoising", json!(false)),
-        ("scene.cycles.seed", json!(0)),
-        ("scene.cycles.use_animated_seed", json!(false)),
-        ("scene.render.dither_intensity", json!(0.0)),
-    ] {
-        ok("rna.set", json!({"path": path, "value": value}));
-    }
-    ok(
-        "camera.configure",
-        json!({"name": "Cam", "location": [5.0, -5.0, 3.5], "look_at": [0.0, 0.0, 0.0], "set_active": true}),
-    );
-    ok("object.create", json!({"type": "monkey", "name": "Base"}));
-    ok(
-        "light.configure",
-        json!({"name": "Key", "light_type": "POINT", "energy": 800.0, "location": [3.0, -2.0, 4.0]}),
-    );
-    ok("world.configure", json!({"color": [0.05, 0.06, 0.08]}));
+    ok("script.run", json!({"code": SCENE}));
 
     let mut failures = Vec::new();
     let check = |ok: &mut OkFn<'_>,
@@ -108,24 +139,20 @@ fn warm_cycles_render_after_settings_change_equals_cold() {
     };
     let rna = |path: &'static str, value: Value| {
         move |ok: &mut OkFn<'_>| {
-            ok("rna.set", json!({"path": path, "value": value.clone()}));
+            run(ok, &format!("C.scene.{} = {};", path, js_value(&value)));
         }
     };
 
     failures.extend(check(
         &mut ok,
         "samples_configure",
-        &|ok| {
-            ok("render.configure", json!({"samples": 1}));
-        },
+        &|ok| run(ok, &samples(1)),
         json!({}),
     ));
     failures.extend(check(
         &mut ok,
         "samples_configure_up",
-        &|ok| {
-            ok("render.configure", json!({"samples": 4}));
-        },
+        &|ok| run(ok, &samples(4)),
         json!({}),
     ));
     // render.frame's samples override: the warm render uses 2 spp, the saved scene keeps 4, so the
@@ -172,48 +199,43 @@ fn warm_cycles_render_after_settings_change_equals_cold() {
     failures.extend(check(
         &mut ok,
         "adaptive_threshold",
-        &rna("scene.cycles.adaptive_threshold", json!(0.5)),
+        &rna("cycles.adaptive_threshold", json!(0.5)),
         json!({}),
     ));
     failures.extend(check(
         &mut ok,
         "adaptive_off",
-        &rna("scene.cycles.use_adaptive_sampling", json!(false)),
+        &rna("cycles.use_adaptive_sampling", json!(false)),
         json!({}),
     ));
     failures.extend(check(
         &mut ok,
         "seed",
-        &rna("scene.cycles.seed", json!(7)),
+        &rna("cycles.seed", json!(7)),
         json!({}),
     ));
     failures.extend(check(
         &mut ok,
         "sampling_pattern",
-        &rna("scene.cycles.sampling_pattern", json!("BLUE_NOISE")),
+        &rna("cycles.sampling_pattern", json!("BLUE_NOISE")),
         json!({}),
     ));
     failures.extend(check(
         &mut ok,
         "max_bounces",
-        &rna("scene.cycles.max_bounces", json!(1)),
+        &rna("cycles.max_bounces", json!(1)),
         json!({}),
     ));
     failures.extend(check(
         &mut ok,
         "denoise_on",
-        &rna("scene.cycles.use_denoising", json!(true)),
+        &rna("cycles.use_denoising", json!(true)),
         json!({}),
     ));
     failures.extend(check(
         &mut ok,
         "rna_set_samples",
-        &|ok| {
-            ok(
-                "rna.set",
-                json!({"path": "scene.cycles.samples", "value": 3}),
-            );
-        },
+        &|ok| run(ok, "C.scene.cycles.samples = 3;"),
         json!({}),
     ));
     let _ = std::fs::remove_dir_all(&dir);
@@ -222,4 +244,12 @@ fn warm_cycles_render_after_settings_change_equals_cold() {
         "stale warm renders:\n{}",
         failures.join("\n")
     );
+}
+
+/// A JSON value as the JavaScript literal for it.
+fn js_value(value: &Value) -> String {
+    match value {
+        Value::String(text) => format!("'{}'", text.replace('\'', "\\'")),
+        other => other.to_string(),
+    }
 }

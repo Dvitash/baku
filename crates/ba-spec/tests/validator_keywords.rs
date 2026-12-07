@@ -14,14 +14,6 @@ fn validate(name: &str, params: Value) -> Vec<String> {
     validate_params(&params, &spec.params_schema)
 }
 
-fn assert_err(name: &str, params: Value, needle: &str) {
-    let errs = validate(name, params.clone());
-    assert!(
-        errs.iter().any(|err| err.contains(needle)),
-        "{name} {params} errors {errs:?} should mention {needle:?}"
-    );
-}
-
 #[test]
 fn any_of_siblings_are_checked() {
     // Two alternative sources plus shared options, checked together with the anyOf.
@@ -99,36 +91,6 @@ fn one_of_siblings_are_checked() {
 
 #[test]
 fn pattern_is_enforced() {
-    for colour in ["#ff6600", "#FF6600aa"] {
-        assert!(
-            validate(
-                "material.create",
-                json!({"name": "a", "base_color": colour})
-            )
-            .is_empty(),
-            "{colour} must be accepted"
-        );
-    }
-    assert!(
-        validate(
-            "material.create",
-            json!({"name": "a", "base_color": [1, 0, 0]})
-        )
-        .is_empty()
-    );
-    for colour in ["x", "#zz", "#ff660", "ff6600", "#ff6600a", " #ff6600"] {
-        assert_err(
-            "material.create",
-            json!({"name": "a", "base_color": colour}),
-            "params.base_color: value does not match any allowed schema variant",
-        );
-        assert_err(
-            "material.create",
-            json!({"name": "a", "emission_color": colour}),
-            "params.emission_color: value does not match any allowed schema variant",
-        );
-    }
-
     // Unanchored search, as in JSON Schema.
     let schema =
         json!({"type": "object", "properties": {"s": {"type": "string", "pattern": "b+"}}});
@@ -220,12 +182,9 @@ fn every_params_schema_keyword_is_implemented() {
     );
 
     // Each pattern used by a spec, with values it must accept and reject. A new
-    // pattern fails here until it gets cases of its own.
-    let cases: &[(&str, &[&str], &[&str])] = &[(
-        "^#(?:[0-9a-fA-F]{6}|[0-9a-fA-F]{8})$",
-        &["#a0B1c2", "#a0B1c2d3"],
-        &["", "#a0B1c", "#a0B1c2d", "a0B1c2", "#g0B1c2", "#a0B1c2\n"],
-    )];
+    // pattern fails here until it gets cases of its own. No kept command's params
+    // schema uses a pattern today (material.create was the last one).
+    let cases: &[(&str, &[&str], &[&str])] = &[];
     let known: BTreeSet<String> = cases.iter().map(|(p, _, _)| p.to_string()).collect();
     assert_eq!(patterns, known, "patterns used by specs vs. covered here");
     for (pattern, accept, reject) in cases {
@@ -243,28 +202,6 @@ fn every_params_schema_keyword_is_implemented() {
 
 #[test]
 fn a_nested_key_at_the_top_level_says_where_it_belongs() {
-    // object.create has a nested object named params: "params.light_type" alone reads like it.
-    assert_eq!(
-        validate(
-            "object.create",
-            json!({"type": "light", "light_type": "AREA"})
-        ),
-        vec![
-            "params.light_type: unexpected parameter (light_type is not a top-level parameter; \
-             pass it inside params: {\"light_type\": ...})"
-        ]
-    );
-    assert!(
-        validate(
-            "object.create",
-            json!({"type": "light", "params": {"light_type": "AREA"}})
-        )
-        .is_empty()
-    );
-    assert_eq!(
-        validate("object.create", json!({"type": "light", "zz_unknown": 1})),
-        vec!["params.zz_unknown: unexpected parameter"]
-    );
     let schema = json!({
         "type": "object",
         "properties": {"outer": {
@@ -299,11 +236,6 @@ fn an_unexpected_key_names_the_parameter_it_probably_meant() {
             "snapshot.diff",
             json!({"snapshot": "s1"}),
             "params.snapshot: unexpected parameter (did you mean name?)",
-        ),
-        (
-            "object.set",
-            json!({"name": "Box", "newname": "Crate"}),
-            "params.newname: unexpected parameter (did you mean new_name?)",
         ),
     ] {
         assert_eq!(validate(command, params), vec![wanted], "{command}");

@@ -3,6 +3,8 @@
 //! without inline_thumbnail. Cycles CPU, so it runs without a GPU. The preview presets
 //! need a GPU; their results are checked in spec_result_schema_gpu.rs.
 
+#![cfg(feature = "script")]
+
 use ba_commands::{HandlerRegistry, SessionState};
 use ba_protocol::BaConfig;
 use ba_spec::SpecRegistry;
@@ -10,14 +12,13 @@ use blender_sys::BlenderEngine;
 use serde_json::{Value, json};
 
 const SCENE: &str = r#"
-import bpy
-sc = bpy.context.scene
-bpy.ops.mesh.primitive_cube_add()
-cam = bpy.data.objects.new("Cam", bpy.data.cameras.new("Cam"))
-sc.collection.objects.link(cam)
-cam.location = (4, -4, 3)
-cam.rotation_euler = (1.1, 0, 0.785)
-sc.camera = cam
+const sc = C.scene;
+bpy.ops.mesh.primitive_cube_add();
+const cam = D.objects.new("Cam", D.cameras.new("Cam"));
+sc.collection.objects.link(cam);
+cam.location = [4, -4, 3];
+cam.rotation_euler = [1.1, 0, 0.785];
+sc.camera = cam;
 "#;
 
 #[test]
@@ -42,11 +43,10 @@ fn render_frame_results_match_their_result_schema() {
     std::fs::create_dir_all(&dir).unwrap();
 
     ok("session.reset", json!({"width": 32, "height": 18}));
-    let setup = eng.python_exec(SCENE).expect("scene setup");
-    assert!(!setup.contains("Traceback"), "scene setup failed: {setup}");
+    ok("script.run", json!({"code": SCENE}));
     ok(
-        "render.configure",
-        json!({"engine": "CYCLES", "samples": 1}),
+        "script.run",
+        json!({"code": "C.scene.render.engine = 'CYCLES'\nC.scene.cycles.samples = 1"}),
     );
     for format in ["PNG", "JPEG"] {
         for thumbnail in [false, true] {

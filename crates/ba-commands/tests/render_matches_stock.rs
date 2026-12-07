@@ -3,6 +3,8 @@
 //! film_transparent. Cycles CPU, so it runs without a GPU. Compares against
 //! `~/opt/blender/blender -b` (BA_STOCK_BLENDER overrides); skipped when stock Blender is missing.
 
+#![cfg(feature = "script")]
+
 use ba_commands::{HandlerRegistry, SessionState};
 use ba_protocol::BaConfig;
 use ba_spec::SpecRegistry;
@@ -11,11 +13,58 @@ use serde_json::{Value, json};
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
+const SCENE: &str = r#"
+const sc = C.scene;
+sc.render.engine = 'CYCLES';
+sc.cycles.samples = 4;
+sc.cycles.use_denoising = false;
+sc.cycles.seed = 0;
+sc.cycles.use_animated_seed = false;
+sc.view_settings.view_transform = 'Standard';
+const look = (ob, at) => {
+  const d = Vector(at).sub(ob.location);
+  const back = d.mul(-1 / d.length);
+  const right = Vector([0, 0, 1]).cross(back).normalized();
+  const up = back.cross(right);
+  ob.rotation_euler = Matrix([[right.x, up.x, back.x], [right.y, up.y, back.y], [right.z, up.z, back.z]]).to_euler('XYZ').toArray();
+};
+const cam = D.objects.new('Cam', D.cameras.new('Cam'));
+sc.collection.objects.link(cam);
+cam.location = [5.0, -5.0, 3.5];
+look(cam, [0, 0, 0]);
+sc.camera = cam;
+await bpy.ops.mesh.primitive_monkey_add();
+C.active_object.name = 'Base';
+const key = D.lights.new('Key', 'POINT');
+const keyObject = D.objects.new('Key', key);
+sc.collection.objects.link(keyObject);
+key.energy = 800.0;
+keyObject.location = [3.0, -2.0, 4.0];
+if (!sc.world) sc.world = D.worlds.new('World');
+sc.world.use_nodes = true;
+const background = sc.world.node_tree.nodes.get('Background');
+background.inputs.get('Color').default_value = [0.05, 0.06, 0.08, 1];
+background.inputs.get('Strength').default_value = 1.0;
+return true;
+"#;
+
 fn read_rgba(path: &Path) -> Vec<u8> {
     image::open(path)
         .unwrap_or_else(|e| panic!("failed to open {}: {e}", path.display()))
         .to_rgba8()
         .into_raw()
+}
+
+/// A JSON value as the JavaScript literal for it.
+fn js_value(value: &Value) -> String {
+    match value {
+        Value::String(text) => format!("'{}'", text.replace('\'', "\\'")),
+        other => other.to_string(),
+    }
+}
+
+fn run(ok: &mut impl FnMut(&str, Value) -> Value, code: &str) {
+    ok("script.run", json!({"code": code}));
 }
 
 #[test]
@@ -48,27 +97,7 @@ fn render_frame_matches_stock_blender() {
     std::fs::create_dir_all(&dir).expect("mkdir");
 
     ok("session.reset", json!({"width": 48, "height": 27}));
-    ok(
-        "render.configure",
-        json!({"engine": "CYCLES", "samples": 4, "view_transform": "Standard"}),
-    );
-    for (path, value) in [
-        ("scene.cycles.use_denoising", json!(false)),
-        ("scene.cycles.seed", json!(0)),
-        ("scene.cycles.use_animated_seed", json!(false)),
-    ] {
-        ok("rna.set", json!({"path": path, "value": value}));
-    }
-    ok(
-        "camera.configure",
-        json!({"name": "Cam", "location": [5.0, -5.0, 3.5], "look_at": [0.0, 0.0, 0.0], "set_active": true}),
-    );
-    ok("object.create", json!({"type": "monkey", "name": "Base"}));
-    ok(
-        "light.configure",
-        json!({"name": "Key", "light_type": "POINT", "energy": 800.0, "location": [3.0, -2.0, 4.0]}),
-    );
-    ok("world.configure", json!({"color": [0.05, 0.06, 0.08]}));
+    ok("script.run", json!({"code": SCENE}));
 
     // Each case changes the scene, then ours and stock render the same saved file.
     let cases: [(&str, Vec<(&str, Value)>); 5] = [
@@ -108,14 +137,51 @@ fn render_frame_matches_stock_blender() {
     for (label, steps) in cases {
         for (step, value) in steps {
             match step.strip_prefix("rna:") {
-                Some(path) => {
-                    ok("rna.set", json!({"path": path, "value": value}));
-                }
+                Some(path) => run(
+                    &mut ok,
+                    &format!("C.{} = {}; return true;", path, js_value(&value)),
+                ),
                 None if step == "configure" => {
-                    ok("render.configure", value);
+                    let params = value.as_object().expect("configure params");
+                    for (key, val) in params {
+                        match key.as_str() {
+                            "view_transform" => run(
+                                &mut ok,
+                                &format!(
+                                    "C.scene.view_settings.view_transform = '{}'; return true;",
+                                    val.as_str().expect("view transform")
+                                ),
+                            ),
+                            "film_transparent" => run(
+                                &mut ok,
+                                &format!("C.scene.render.film_transparent = {val}; return true;"),
+                            ),
+                            other => panic!("unknown configure key '{other}'"),
+                        }
+                    }
                 }
                 None => {
-                    ok("world.configure", value);
+                    let params = value.as_object().expect("world params");
+                    let color: Vec<f64> = params["color"]
+                        .as_array()
+                        .expect("world color")
+                        .iter()
+                        .map(|channel| channel.as_f64().expect("world channel"))
+                        .collect();
+                    let strength = params["strength"].as_f64().expect("world strength");
+                    run(
+                        &mut ok,
+                        &format!(
+                            "const sc = C.scene;\n\
+                             if (!sc.world) sc.world = D.worlds.new('World');\n\
+                             sc.world.use_nodes = true;\n\
+                             const background = sc.world.node_tree.nodes.get('Background');\n\
+                             background.inputs.get('Color').default_value = [{}, {}, {}, 1];\n\
+                             background.inputs.get('Strength').default_value = {strength};\n\
+                             return true;",
+                            color[0], color[1], color[2]
+                        ),
+                    );
                 }
             }
         }

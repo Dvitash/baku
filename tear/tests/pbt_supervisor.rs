@@ -6,19 +6,15 @@
 //!   P-SUP-2  socket_path_for is deterministic, at most MAX_SOCKET_PATH_BYTES, distinct for
 //!            distinct (root, session), uses <root>/sockets/<id>.sock while it fits, and the
 //!            short /tmp root otherwise.
-//!   P-SUP-3  record/log/lock paths live inside the runtime root and differ per session; pool
-//!            worker session ids are distinct valid ids.
+//!   P-SUP-3  record/log/lock paths live inside the runtime root and differ per session.
 //!
-//! Nothing here starts a daemon: SessionManager::new only creates private directories, and
-//! WorkerPool::new/session_id never call ensure().
+//! Nothing here starts a daemon: SessionManager::new only creates private directories.
 
 use ba_protocol::BaConfig;
 use ba_supervisor::paths::short_socket_root;
 use ba_supervisor::{
-    MAX_SOCKET_PATH_BYTES, SESSION_ID_MAX_LEN, SessionManager, WorkerPool, socket_path_for,
-    validate_session_id,
+    MAX_SOCKET_PATH_BYTES, SESSION_ID_MAX_LEN, SessionManager, socket_path_for, validate_session_id,
 };
-use std::collections::HashSet;
 use std::os::unix::ffi::OsStrExt;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -402,75 +398,5 @@ fn p_sup_3_manager_paths() {
     })
     .property_id("P-SUP-3")
     .title("session record, log, lock and socket paths stay inside the runtime root")
-    .check();
-}
-
-fn prefix_gen() -> Gen<String> {
-    r#gen::one_of(vec![
-        r#gen::string().max_len(70),
-        r#gen::alphanumeric().max_len(70),
-        r#gen::constant(String::new()),
-        r#gen::constant("pool".to_string()),
-        r#gen::constant("bad prefix/with:stuff".to_string()),
-        r#gen::constant("-leading-dash".to_string()),
-        r#gen::constant("x".repeat(100)),
-    ])
-}
-
-#[tear_pbt::test(profile = "pr")]
-fn p_sup_3_pool_session_ids() {
-    let case = r#gen::tuple((prefix_gen(), r#gen::usize_range(0..=1000)));
-    property(case, |cx, (prefix, index)| {
-        let dir = TempDir::new("pool");
-        let manager = SessionManager::new(Some(dir.path().to_path_buf()), BaConfig::default());
-        let pool = WorkerPool::new(manager, 8).with_prefix(&prefix);
-        assert!(
-            !pool.prefix().is_empty(),
-            "P-SUP-3: sanitized prefix is empty"
-        );
-        let id = pool.session_id(index);
-        assert!(
-            validate_session_id(&id).is_ok(),
-            "P-SUP-3: pool id {id:?} for prefix {prefix:?} is not valid"
-        );
-        assert_eq!(
-            pool.session_id(index),
-            id,
-            "P-SUP-3: pool id for index {index} is not deterministic"
-        );
-        assert_ne!(
-            pool.session_id(index),
-            pool.session_id(index.wrapping_add(1)),
-            "P-SUP-3: neighbouring pool ids collide for prefix {prefix:?}"
-        );
-
-        let ids: Vec<String> = (0..8).map(|i| pool.session_id(i)).collect();
-        let unique: HashSet<&String> = ids.iter().collect();
-        assert_eq!(
-            unique.len(),
-            ids.len(),
-            "P-SUP-3: pool ids are not distinct for prefix {prefix:?}: {ids:?}"
-        );
-        for id in &ids {
-            assert!(
-                validate_session_id(id).is_ok(),
-                "P-SUP-3: pool id {id:?} is not valid for prefix {prefix:?}"
-            );
-        }
-        cx.collect(if prefix.is_empty() {
-            "empty-prefix"
-        } else if prefix.len() > 48 {
-            "long-prefix"
-        } else {
-            "prefix"
-        });
-    })
-    .property_id("P-SUP-3")
-    .title("pool worker session ids are distinct valid ids")
-    .example((String::new(), 0))
-    .example(("pool".to_string(), 0))
-    .example(("bad prefix/with:stuff".to_string(), 7))
-    .example(("-leading-dash".to_string(), 3))
-    .example(("x".repeat(100), 1000))
     .check();
 }

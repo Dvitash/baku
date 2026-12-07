@@ -181,14 +181,19 @@ fn ensure_render_device(eng: &BlenderEngine, engine: Option<&str>) -> Result<(),
         .with_hint(GPU_OPT_IN_HINT));
     }
     let scene_device = rna_str(eng, "scene.cycles.device");
-    eng.cycles_set_device("CPU").map_err(|e| {
-        err_hint(
-            e,
-            "Could not pin Cycles to the CPU in this GPU-free session.",
-        )
-    })?;
-    if let Some(device) = scene_device.filter(|d| d != "CPU") {
-        let _ = eng.rna_set_str("scene.cycles.device", &device);
+    // A scene that already asks for the CPU needs no pinning, and pinning writes
+    // scene.cycles.device, which would materialise the Cycles property group on the scene
+    // (and its add-on defaults) even though nothing was authored there.
+    if scene_device.as_deref() != Some("CPU") {
+        eng.cycles_set_device("CPU").map_err(|e| {
+            err_hint(
+                e,
+                "Could not pin Cycles to the CPU in this GPU-free session.",
+            )
+        })?;
+        if let Some(device) = scene_device.filter(|d| d != "CPU") {
+            let _ = eng.rna_set_str("scene.cycles.device", &device);
+        }
     }
     super::gpu::acquire()
 }
@@ -692,17 +697,28 @@ impl<'a> SceneFormatGuard<'a> {
 
 impl Drop for SceneFormatGuard<'_> {
     fn drop(&mut self) {
-        if let Some(v) = &self.file_format {
+        // Only write back values that actually changed. Every RNA write runs the property's
+        // update path, and writing `file_format` re-derives `im_format.linear_colorspace_settings`
+        // (an empty colour-space name becomes that format's default, and RNA cannot set the name
+        // back to empty), so a no-op render must not touch it: the scene datablock has to stay
+        // byte-identical for the digest.
+        if let Some(v) = &self.file_format
+            && rna_str(self.eng, "scene.render.image_settings.file_format").as_deref() != Some(v)
+        {
             let _ = self
                 .eng
                 .rna_set_str("scene.render.image_settings.file_format", v);
         }
-        if let Some(v) = &self.color_mode {
+        if let Some(v) = &self.color_mode
+            && rna_str(self.eng, "scene.render.image_settings.color_mode").as_deref() != Some(v)
+        {
             let _ = self
                 .eng
                 .rna_set_str("scene.render.image_settings.color_mode", v);
         }
-        if let Some(v) = self.use_file_extension {
+        if let Some(v) = self.use_file_extension
+            && rna_bool(self.eng, "scene.render.use_file_extension") != Some(v)
+        {
             let _ = self.eng.rna_set_bool("scene.render.use_file_extension", v);
         }
     }
@@ -1699,9 +1715,11 @@ fn render_frame_rgba(
 ) -> Result<(RgbaImage, BaRenderResult), CommandError> {
     ensure_render_device(eng, engine)?;
     let guard = SceneFormatGuard::capture(eng);
-    set_format(eng, TGA_FORMAT)?;
+    // The pixel path reads the scene's colour mode but never writes a file, so it must not touch
+    // `file_format`: writing that property re-derives `im_format.linear_colorspace_settings`
+    // (an empty colour space becomes the format's default), which no restore can undo through
+    // RNA. Only the TARGA fallback that actually writes a file sets the output format.
     set_color_mode(eng, if alpha { "RGBA" } else { "RGB" })?;
-    set_use_file_extension(eng, false)?;
 
     let temp = TempFile(unique_path(temp_dir, "ba-render"));
     if percentage == 100
@@ -1721,6 +1739,8 @@ fn render_frame_rgba(
             res,
         ));
     }
+    set_format(eng, TGA_FORMAT)?;
+    set_use_file_extension(eng, false)?;
     let res = render_frame_raw(
         eng,
         engine,
@@ -4689,10 +4709,10 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
-    /// CPU-only in-process checks: parameter validation, RNA configure round-trip and the
-    /// scene-format guard. Deliberately performs NO render (the GPU is reserved for training).
+    /// CPU-only in-process checks: the scene-format guard and parameter validation.
+    /// Deliberately performs NO render (the GPU is reserved for training).
     #[test]
-    fn configuration_validation_and_format_guard_without_rendering() {
+    fn format_guard_and_param_validation_without_rendering() {
         use crate::SessionState;
         use ba_protocol::BaConfig;
         use ba_spec::SpecRegistry;
@@ -4711,46 +4731,15 @@ mod tests {
             registered_commands: no_cmds,
         };
 
-        let out = handle_configure(
-            &mut ctx,
-            &json!({
-                "engine": "BLENDER_EEVEE",
-                "width": 160,
-                "height": 90,
-                "percentage": 100,
-                "samples": 2,
-                "fps": 24,
-                "frame_start": 1,
-                "frame_end": 12,
-                "frame_step": 2,
-                "file_format": "PNG",
-                "color_mode": "RGB",
-                "film_transparent": false,
-                "view_transform": "AgX",
-                "exposure": 0.0,
-                "gamma": 1.0,
-            }),
-        )
-        .expect("configure failed");
-        assert_eq!(out["engine"], "BLENDER_EEVEE");
-        assert_eq!(out["resolution"][0], 160);
-        assert_eq!(out["resolution"][1], 90);
-        assert_eq!(out["samples"], 2);
-        assert_eq!(out["frame_end"], 12);
-        assert_eq!(out["frame_step"], 2);
-        assert_eq!(out["file_format"], "PNG");
-        assert_eq!(out["color_mode"], "RGB");
-        assert_eq!(out["shader_recompile_risk"], false);
-
-        let err = handle_configure(&mut ctx, &json!({"engine": "NOT_AN_ENGINE"})).unwrap_err();
-        assert_eq!(err.code, ErrorCode::ValidationError);
-        assert!(err.fix_hint.is_some());
-        let err = handle_configure(&mut ctx, &json!({"width": 3})).unwrap_err();
-        assert_eq!(err.code, ErrorCode::ValidationError);
-        let err = handle_configure(&mut ctx, &json!({"file_format": "GIF"})).unwrap_err();
-        assert_eq!(err.code, ErrorCode::ValidationError);
-        let err = handle_configure(&mut ctx, &json!({"color_mode": "CMYK"})).unwrap_err();
-        assert_eq!(err.code, ErrorCode::ValidationError);
+        // Setting the output format directly (script.run does this now) goes through the
+        // same writer a render uses.
+        set_format(&eng, "PNG").expect("PNG format");
+        set_color_mode(&eng, "RGB").unwrap();
+        set_use_file_extension(&eng, true).unwrap();
+        assert_eq!(
+            set_format(&eng, "GIF").unwrap_err().code,
+            ErrorCode::ValidationError
+        );
 
         // The scene format guard must restore format/color-mode/extension bookkeeping.
         assert_eq!(

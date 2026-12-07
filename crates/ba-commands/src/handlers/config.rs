@@ -604,7 +604,7 @@ fn handle_set(ctx: &mut CommandContext<'_>, params: &Value) -> Result<Value, Com
         return Err(
             CommandError::new(ErrorCode::ValidationError, "config.set received no keys")
                 .with_hint(format!(
-                    "Pass {{\"key\": \"pool_size\", \"value\": 4}}, a \"config\" object, or flat keys among: {}",
+                    "Pass {{\"key\": \"gpu_slots\", \"value\": 4}}, a \"config\" object, or flat keys among: {}",
                     KEYS.join(", ")
                 )),
         );
@@ -726,11 +726,11 @@ mod tests {
         let explicit = dir.join("explicit.json");
         let decoy = dir.join("decoy.json");
         let explicit_cfg = BaConfig {
-            pool_size: 3,
+            gpu_slots: 3,
             ..BaConfig::default()
         };
         let decoy_cfg = BaConfig {
-            pool_size: 9,
+            gpu_slots: 9,
             ..BaConfig::default()
         };
         persist_config_to(&explicit, &explicit_cfg).unwrap();
@@ -742,7 +742,7 @@ mod tests {
         let (cfg, status) = load_config_from(explicit.clone());
         assert_eq!(status.path, explicit);
         assert_eq!(
-            cfg.pool_size, 3,
+            cfg.gpu_slots, 3,
             "explicit path must win over the process-global override"
         );
         let _ = fs::remove_dir_all(&dir);
@@ -754,9 +754,9 @@ mod tests {
         let path = dir.join("config.json");
 
         let mut cfg = BaConfig::default();
-        apply_update(&mut cfg, "pool_size", &json!(7)).unwrap();
+        apply_update(&mut cfg, "gpu_slots", &json!(7)).unwrap();
         apply_update(&mut cfg, "default_engine", &json!("cycles")).unwrap();
-        assert_eq!(cfg.pool_size, 7);
+        assert_eq!(cfg.gpu_slots, 7);
         assert_eq!(cfg.default_engine, "CYCLES");
 
         let bytes = persist_config_to(&path, &cfg).unwrap();
@@ -767,7 +767,7 @@ mod tests {
         let (loaded, status) = load_config_from(path.clone());
         assert!(status.exists);
         assert_eq!(status.path, path);
-        assert_eq!(loaded.pool_size, 7);
+        assert_eq!(loaded.gpu_slots, 7);
         assert_eq!(loaded.default_engine, "CYCLES");
         assert!(status.parse_error.is_none());
 
@@ -782,21 +782,20 @@ mod tests {
         // The live config disagrees with the file on gpu_min_free_mib; only named keys are written.
         let cfg = BaConfig {
             gpu_min_free_mib: 0,
-            pool_size: 2,
-            max_workers: 3,
-            gpu_slots: 4,
+            gpu_slots: 2,
+            inline_thumbnail_max_dim: 3,
             ..BaConfig::default()
         };
-        persist_keys_to(&path, &cfg, &["pool_size"], &[]).unwrap();
+        persist_keys_to(&path, &cfg, &["gpu_slots"], &[]).unwrap();
         let on_disk: Value = serde_json::from_str(&fs::read_to_string(&path).unwrap()).unwrap();
         assert_eq!(
             on_disk,
-            json!({"gpu_min_free_mib": 4000, "future_key": [1], "pool_size": 2})
+            json!({"gpu_min_free_mib": 4000, "future_key": [1], "gpu_slots": 2})
         );
         let mode = fs::metadata(&path).unwrap().permissions().mode() & 0o777;
         assert_eq!(mode, 0o600);
 
-        let writers: Vec<_> = ["max_workers", "gpu_slots", "log_level"]
+        let writers: Vec<_> = ["inline_thumbnail_max_dim", "gpu_slots", "log_level"]
             .into_iter()
             .map(|key| {
                 let (path, cfg) = (path.clone(), cfg.clone());
@@ -811,20 +810,28 @@ mod tests {
             writer.join().unwrap();
         }
         let on_disk: Value = serde_json::from_str(&fs::read_to_string(&path).unwrap()).unwrap();
-        for key in ["gpu_min_free_mib", "future_key", "pool_size", "max_workers"] {
+        for key in [
+            "gpu_min_free_mib",
+            "future_key",
+            "gpu_slots",
+            "inline_thumbnail_max_dim",
+        ] {
             assert!(on_disk.get(key).is_some(), "{key} lost: {on_disk}");
         }
-        assert_eq!(on_disk["gpu_slots"], 4);
+        assert_eq!(on_disk["gpu_slots"], 2);
+        assert_eq!(on_disk["inline_thumbnail_max_dim"], 3);
         assert_eq!(on_disk["log_level"], json!(cfg.log_level));
 
-        persist_keys_to(&path, &cfg, &[], &["pool_size", "max_workers"]).unwrap();
+        persist_keys_to(&path, &cfg, &[], &["gpu_slots", "inline_thumbnail_max_dim"]).unwrap();
         let on_disk: Value = serde_json::from_str(&fs::read_to_string(&path).unwrap()).unwrap();
-        assert!(on_disk.get("pool_size").is_none() && on_disk.get("max_workers").is_none());
+        assert!(
+            on_disk.get("gpu_slots").is_none() && on_disk.get("inline_thumbnail_max_dim").is_none()
+        );
         assert_eq!(on_disk["gpu_min_free_mib"], 4000);
 
         // A file that is not a JSON object is reported, never replaced.
         fs::write(&path, b"{not json").unwrap();
-        assert!(persist_keys_to(&path, &cfg, &["pool_size"], &[]).is_err());
+        assert!(persist_keys_to(&path, &cfg, &["gpu_slots"], &[]).is_err());
         assert_eq!(fs::read(&path).unwrap(), b"{not json");
         let _ = fs::remove_dir_all(&dir);
     }
@@ -836,7 +843,7 @@ mod tests {
         fs::write(&path, b"{not json").unwrap();
         let (cfg, status) = load_config_from(path.clone());
         assert_eq!(status.path, path);
-        assert_eq!(cfg.pool_size, BaConfig::default().pool_size);
+        assert_eq!(cfg.gpu_slots, BaConfig::default().gpu_slots);
         assert!(status.exists);
         assert!(status.parse_error.is_some());
         let _ = fs::remove_dir_all(&dir);
@@ -846,17 +853,17 @@ mod tests {
     fn env_overrides_apply_and_are_reported() {
         let mut cfg = BaConfig::default();
         let applied = apply_env_overrides(&mut cfg, |key| match key {
-            "BLENDER_AGENT_POOL_SIZE" => Some("9".to_string()),
+            "BLENDER_AGENT_GPU_SLOTS" => Some("9".to_string()),
             "BLENDER_AGENT_IDLE_SHUTDOWN_SECS" => Some("0".to_string()),
-            "BLENDER_AGENT_PREWARM_SHADERS" => Some("yes".to_string()),
+            "BLENDER_AGENT_SCRIPT_MAX_SOURCE_BYTES" => Some("1024".to_string()),
             "BLENDER_AGENT_LOG_LEVEL" => Some("debug".to_string()),
             _ => None,
         });
-        assert_eq!(cfg.pool_size, 9);
+        assert_eq!(cfg.gpu_slots, 9);
         assert_eq!(cfg.idle_shutdown_secs, 0);
-        assert!(cfg.prewarm_shaders);
+        assert_eq!(cfg.script_max_source_bytes, 1024);
         assert_eq!(cfg.log_level, "debug");
-        assert_eq!(applied["BLENDER_AGENT_POOL_SIZE"], "9");
+        assert_eq!(applied["BLENDER_AGENT_GPU_SLOTS"], "9");
         assert_eq!(applied.len(), 4);
     }
 
@@ -871,35 +878,35 @@ mod tests {
         assert_eq!(values["inline_thumbnail_max_dim"], json!(512));
         assert_eq!(values.len(), 2);
 
-        let nested = parse_updates(&json!({"config": {"pool_size": 3}})).unwrap();
-        assert_eq!(nested["pool_size"], json!(3));
-        let pair = parse_updates(&json!({"key": "pool_size", "value": 3})).unwrap();
-        assert_eq!(pair["pool_size"], json!(3));
-        let flat = parse_updates(&json!({"pool_size": 3, "persist": false})).unwrap();
-        assert_eq!(flat["pool_size"], json!(3));
+        let nested = parse_updates(&json!({"config": {"gpu_slots": 3}})).unwrap();
+        assert_eq!(nested["gpu_slots"], json!(3));
+        let pair = parse_updates(&json!({"key": "gpu_slots", "value": 3})).unwrap();
+        assert_eq!(pair["gpu_slots"], json!(3));
+        let flat = parse_updates(&json!({"gpu_slots": 3, "persist": false})).unwrap();
+        assert_eq!(flat["gpu_slots"], json!(3));
         assert_eq!(flat.len(), 1);
 
         // "values" is control metadata, never a config key name.
         let with_flags = parse_updates(&json!({
-            "values": {"pool_size": 2}, "persist": false
+            "values": {"gpu_slots": 2}, "persist": false
         }))
         .unwrap();
         assert_eq!(with_flags.len(), 1);
-        assert_eq!(with_flags["pool_size"], json!(2));
+        assert_eq!(with_flags["gpu_slots"], json!(2));
 
         assert!(parse_updates(&json!({"values": []})).is_err());
         assert!(parse_updates(&json!({"values": {"nonsense": 1}})).is_err());
         assert!(parse_updates(&json!({"nonsense": 1})).is_err());
-        assert!(parse_updates(&json!({"key": "pool_size"})).is_err());
+        assert!(parse_updates(&json!({"key": "gpu_slots"})).is_err());
     }
 
     #[test]
     fn apply_update_validates_ranges_and_enums() {
         let mut cfg = BaConfig::default();
-        apply_update(&mut cfg, "pool_size", &json!(4)).unwrap();
-        assert_eq!(cfg.pool_size, 4);
-        assert!(apply_update(&mut cfg, "pool_size", &json!(65)).is_err());
-        assert!(apply_update(&mut cfg, "pool_size", &json!(-1)).is_err());
+        apply_update(&mut cfg, "gpu_slots", &json!(4)).unwrap();
+        assert_eq!(cfg.gpu_slots, 4);
+        assert!(apply_update(&mut cfg, "gpu_slots", &json!(65)).is_err());
+        assert!(apply_update(&mut cfg, "gpu_slots", &json!(-1)).is_err());
         assert!(apply_update(&mut cfg, "default_engine", &json!("vulkan")).is_err());
         apply_update(&mut cfg, "default_engine", &json!("blender_workbench")).unwrap();
         assert_eq!(cfg.default_engine, "BLENDER_WORKBENCH");
@@ -923,12 +930,12 @@ mod tests {
     #[test]
     fn reset_keys_restores_selected_defaults() {
         let mut cfg = BaConfig {
-            pool_size: 12,
+            gpu_slots: 12,
             log_level: "debug".into(),
             ..BaConfig::default()
         };
-        reset_keys(&mut cfg, Some(&["pool_size".to_string()])).unwrap();
-        assert_eq!(cfg.pool_size, BaConfig::default().pool_size);
+        reset_keys(&mut cfg, Some(&["gpu_slots".to_string()])).unwrap();
+        assert_eq!(cfg.gpu_slots, BaConfig::default().gpu_slots);
         assert_eq!(cfg.log_level, "debug");
         reset_keys(&mut cfg, None).unwrap();
         assert_eq!(cfg.log_level, BaConfig::default().log_level);
@@ -938,7 +945,7 @@ mod tests {
     #[test]
     fn control_names_are_exact() {
         assert!(is_control("config.get"));
-        assert!(is_control("config.reset"));
+        assert!(is_control("config.set"));
         assert!(!is_control("config"));
         assert!(!is_control("job.list"));
     }
@@ -946,11 +953,11 @@ mod tests {
     #[test]
     fn persist_reset_empty_file_parent_perms_and_mixed_updates() {
         let mixed = parse_updates(&json!({
-            "values": {"pool_size": 3},
+            "values": {"gpu_slots": 3},
             "log_level": "debug",
         }))
         .unwrap();
-        assert_eq!(mixed.get("pool_size"), Some(&json!(3)));
+        assert_eq!(mixed.get("gpu_slots"), Some(&json!(3)));
         assert_eq!(mixed.get("log_level"), Some(&json!("debug")));
 
         let dir = std::env::temp_dir().join(format!("ba-cfg-edge-{}", std::process::id()));
@@ -969,10 +976,10 @@ mod tests {
         let (_, status) = load_config_from(path.clone());
         assert!(status.parse_error.is_none(), "{status:?}");
         let cfg = BaConfig {
-            pool_size: 4,
+            gpu_slots: 4,
             ..BaConfig::default()
         };
-        persist_keys_to(&path, &cfg, &["pool_size"], &[]).unwrap();
+        persist_keys_to(&path, &cfg, &["gpu_slots"], &[]).unwrap();
         let mode = fs::metadata(&dir).unwrap().permissions().mode() & 0o777;
         assert_eq!(
             mode, 0o755,

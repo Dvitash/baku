@@ -1,7 +1,7 @@
 //! A GPU-free daemon (gpu = false, the default) never opens the GPU: Workbench/EEVEE
 //! renders, `session.ping {"init_gpu": true}` and CUDA/OptiX Cycles devices fail fast with
 //! INVALID_STATE, Cycles renders run on the CPU, and the process holds no NVIDIA device.
-//! Also covers render.configure keeping the Cycles device across incremental calls.
+//! Also covers scene.cycles.device surviving incremental engine and samples changes.
 
 use ba_daemon::ServerOptions;
 use ba_protocol::{ErrorCode, Request, Response, read_frame, write_frame};
@@ -93,8 +93,12 @@ fn ok(stream: &mut UnixStream, cmd: &str, params: Value) -> Value {
 }
 
 fn cycles_device(stream: &mut UnixStream) -> String {
-    let value = ok(stream, "rna.get", json!({"path": "scene.cycles.device"}));
-    value["value"].as_str().unwrap_or_default().to_string()
+    let value = ok(
+        stream,
+        "script.run",
+        json!({"code": "return C.scene.cycles.device;"}),
+    );
+    value["result"].as_str().unwrap_or_default().to_string()
 }
 
 /// Device nodes of the GPU this process has open (/dev/nvidia*, /dev/dri/*).
@@ -135,8 +139,13 @@ fn client_scenario(socket: &Path, root: &Path) {
     );
     ok(
         &mut stream,
-        "camera.configure",
-        json!({"name": "Cam", "location": [4, -4, 3], "look_at": [0, 0, 0]}),
+        "script.run",
+        json!({"code": "const cam = D.objects.new('Cam', D.cameras.new('Cam'));\n\
+            C.scene.collection.objects.link(cam);\n\
+            cam.location = [4, -4, 3];\n\
+            cam.rotation_euler = Vector([0, 0, 0]).sub(cam.location).to_track_quat('-Z', 'Y').to_euler();\n\
+            C.scene.camera = cam;\n\
+            return true;"}),
     );
     let out = root.join("out.png").to_string_lossy().into_owned();
     let seq = root.join("seq").to_string_lossy().into_owned();
@@ -160,8 +169,8 @@ fn client_scenario(socket: &Path, root: &Path) {
     );
     ok(
         &mut stream,
-        "render.configure",
-        json!({"engine": "BLENDER_EEVEE"}),
+        "script.run",
+        json!({"code": "C.scene.render.engine = 'BLENDER_EEVEE';\nreturn C.scene.render.engine;"}),
     );
     let hint = expect_gpu_free_error(
         &mut stream,
@@ -180,10 +189,10 @@ fn client_scenario(socket: &Path, root: &Path) {
     );
     let engine = ok(
         &mut stream,
-        "rna.get",
-        json!({"path": "scene.render.engine"}),
+        "script.run",
+        json!({"code": "return C.scene.render.engine;"}),
     );
-    assert_eq!(engine["value"], "BLENDER_EEVEE");
+    assert_eq!(engine["result"], "BLENDER_EEVEE");
     expect_gpu_free_error(
         &mut stream,
         "render.contact_sheet",
@@ -206,22 +215,30 @@ fn client_scenario(socket: &Path, root: &Path) {
     );
     expect_gpu_free_error(&mut stream, "session.ping", json!({"init_gpu": true}));
 
-    // render.configure no longer takes a device: scene.cycles.device is the one spelling, and
-    // render.configure keeps it as the scene has it.
+    // scene.cycles.device is the one spelling, and setting the engine or samples keeps it as
+    // the scene has it.
     ok(
         &mut stream,
-        "render.configure",
-        json!({"engine": "CYCLES", "samples": 2}),
+        "script.run",
+        json!({"code": "const sc = C.scene;\nsc.render.engine = 'CYCLES';\nsc.cycles.samples = 2;\nreturn sc.render.engine;"}),
     );
     assert_eq!(cycles_device(&mut stream), "CPU");
     ok(
         &mut stream,
-        "rna.set",
-        json!({"path": "scene.cycles.device", "value": "GPU"}),
+        "script.run",
+        json!({"code": "C.scene.cycles.device = 'GPU';\nreturn C.scene.cycles.device;"}),
     );
-    ok(&mut stream, "render.configure", json!({"samples": 3}));
+    ok(
+        &mut stream,
+        "script.run",
+        json!({"code": "C.scene.cycles.samples = 3;\nreturn C.scene.cycles.samples;"}),
+    );
     assert_eq!(cycles_device(&mut stream), "GPU");
-    ok(&mut stream, "render.configure", json!({"engine": "CYCLES"}));
+    ok(
+        &mut stream,
+        "script.run",
+        json!({"code": "C.scene.render.engine = 'CYCLES';\nreturn C.scene.render.engine;"}),
+    );
     assert_eq!(cycles_device(&mut stream), "GPU");
 
     // A GPU device preference is stored but not applied in a GPU-free session.
@@ -239,8 +256,8 @@ fn client_scenario(socket: &Path, root: &Path) {
     // Cycles renders run on the CPU even when the scene asks for the GPU.
     ok(
         &mut stream,
-        "rna.set",
-        json!({"path": "scene.cycles.device", "value": "GPU"}),
+        "script.run",
+        json!({"code": "C.scene.cycles.device = 'GPU';\nreturn C.scene.cycles.device;"}),
     );
     let frame = ok(
         &mut stream,
@@ -285,10 +302,7 @@ fn gpu_free_daemon_never_touches_the_gpu() {
         token: None,
         gpu: false,
         idle_shutdown: Some(Duration::from_secs(1)),
-        pool_index: None,
-        owner_pid: None,
         config_path: Some(config_path),
-        prewarm_on_start: false,
         max_jobs_retained: 16,
         log_level: Some("error".to_string()),
     });

@@ -128,7 +128,7 @@ fn client_scenario(socket: &Path, config_path: &Path) {
     assert_invalid(
         &mut stream,
         "config.set",
-        json!({"pool_size": 2, "persist": "no"}),
+        json!({"log_level": "debug", "persist": "no"}),
         &["params.persist: expected type boolean"],
     );
     assert_invalid(
@@ -140,27 +140,22 @@ fn client_scenario(socket: &Path, config_path: &Path) {
     assert_invalid(
         &mut stream,
         "config.set",
-        json!({"pool_size": 2, "apply_engine": 1}),
+        json!({"log_level": "debug", "apply_engine": 1}),
         &["params.apply_engine: expected type boolean"],
     );
+    // The worker pool is gone, so its key is not a config key any more.
     assert_invalid(
         &mut stream,
-        "config.reset",
-        json!({"persist": null}),
-        &["params.persist"],
-    );
-    assert_invalid(
-        &mut stream,
-        "config.reset",
-        json!({"delete_file": "yes"}),
-        &["params.delete_file: expected type boolean"],
+        "config.set",
+        json!({"pool_size": 2}),
+        &["pool_size"],
     );
     assert!(!config_path.exists(), "rejected requests must not persist");
 
     let set = call(
         &mut stream,
         "config.set",
-        json!({"pool_size": 2, "persist": false, "apply_engine": false}),
+        json!({"log_level": "debug", "persist": false, "apply_engine": false}),
     );
     assert!(set.ok, "{:?}", set.error);
     assert_eq!(set.result.unwrap()["persisted"], false);
@@ -183,10 +178,7 @@ fn job_and_config_params_are_validated_on_the_socket() {
         token: None,
         gpu: false,
         idle_shutdown: Some(Duration::from_secs(1)),
-        pool_index: Some(1),
-        owner_pid: None,
         config_path: Some(config_path),
-        prewarm_on_start: false,
         max_jobs_retained: 16,
         log_level: Some("error".to_string()),
     });

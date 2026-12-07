@@ -255,11 +255,14 @@ fn catalog_has_expected_core_commands() {
     let names = registry().names();
     for (prefix, expected) in [
         ("session.", 6usize),
-        ("snapshot.", 5),
-        ("scene.", 5),
-        ("config.", 3),
+        ("snapshot.", 3),
+        ("scene.", 4),
+        ("config.", 2),
         ("job.", 4),
-        ("pool.", 3),
+        ("camera.", 2),
+        ("render.", 3),
+        ("asset.", 4),
+        ("schema.", 2),
     ] {
         let count = names.iter().filter(|name| name.starts_with(prefix)).count();
         assert_eq!(count, expected, "category {prefix} has {count} commands");
@@ -276,7 +279,9 @@ fn catalog_has_expected_core_commands() {
         );
     }
 
-    for category in ["session", "snapshot", "scene", "config", "job", "pool"] {
+    for category in [
+        "session", "snapshot", "scene", "config", "job", "camera", "render", "asset", "schema",
+    ] {
         for spec in registry()
             .all()
             .into_iter()
@@ -358,16 +363,10 @@ fn catalog_has_expected_core_commands() {
             .iter()
             .filter(|spec| spec.category == "snapshot")
             .count(),
-        5
-    );
-    assert!(
-        registry()
-            .search("worker")
-            .iter()
-            .any(|spec| spec.name == "pool.scale")
+        3
     );
     let grouped = registry().by_category();
-    assert_eq!(grouped["config"].len(), 3);
+    assert_eq!(grouped["config"].len(), 2);
 }
 
 #[test]
@@ -412,15 +411,6 @@ fn core_command_parameter_contracts() {
     assert_err("snapshot.restore", json!({"steps": 0}), "> maximum -1");
     assert_ok("snapshot.restore", json!({"steps": -1}));
     assert_ok("snapshot.restore", json!({"name": "-1"}));
-    assert_err(
-        "snapshot.branch",
-        json!({"action": "frobnicate"}),
-        "must be one of",
-    );
-    assert_ok(
-        "snapshot.branch",
-        json!({"action": "delete", "snapshot": "snap-0007"}),
-    );
     assert_ok("snapshot.diff", json!({"name": "base"}));
 
     // scene.*
@@ -465,16 +455,8 @@ fn core_command_parameter_contracts() {
     assert_err("config.set", json!({"values": []}), "expected type object");
     assert_ok(
         "config.set",
-        json!({"values": {"pool_size": 4, "log_level": "debug"}}),
+        json!({"values": {"default_timeout_ms": 4, "log_level": "debug"}}),
     );
-    assert_err("config.reset", json!({"keys": ["nope"]}), "must be one of");
-    assert_err(
-        "config.reset",
-        json!({"keys": ["log_level", "log_level"]}),
-        "duplicate item",
-    );
-    assert_ok("config.reset", json!({"keys": ["log_level"]}));
-    assert_ok("config.reset", json!({}));
 
     // job.*
     assert_ok("job.list", json!({}));
@@ -509,55 +491,46 @@ fn core_command_parameter_contracts() {
     );
     assert_ok("job.wait", json!({"job_id": "j", "timeout_ms": 0}));
     assert_ok("job.cancel", json!({"job_id": "j"}));
-
-    // pool.*
-    assert_err("pool.scale", json!({"size": -1}), "< minimum 0");
-    assert_err("pool.scale", json!({"size": 65}), "> maximum 64");
-    assert_ok("pool.scale", json!({"size": 0}));
-    assert_ok("pool.scale", json!({"size": 4}));
-    assert_err("pool.prewarm", json!({"workers": 0}), "< minimum 1");
-    assert_ok("pool.prewarm", json!({"workers": 2}));
 }
 
 #[test]
 fn result_schemas_expose_documented_fields() {
-    let snapshot_list = registry().get("snapshot.list").unwrap();
-    for field in [
-        "current_branch",
-        "current_snapshot",
-        "branches",
-        "snapshots",
+    let diff = registry().get("snapshot.diff").unwrap();
+    for kind in ["objects", "materials"] {
+        let names = &diff.result_schema["properties"][kind];
+        for field in ["added", "removed", "changed"] {
+            assert!(
+                names["required"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .any(|value| value == field),
+                "snapshot.diff {kind} needs {field}"
+            );
+        }
+    }
+    let datablocks = &diff.result_schema["properties"]["datablocks"];
+    for kind in [
+        "scenes",
+        "lights",
+        "cameras",
+        "meshes",
+        "actions",
+        "worlds",
+        "collections",
+        "armatures",
+        "node_trees",
+        "other",
     ] {
         assert!(
-            snapshot_list.result_schema["required"]
-                .as_array()
-                .unwrap()
-                .iter()
-                .any(|value| value == field)
+            datablocks["properties"][kind].is_object(),
+            "snapshot.diff datablocks needs {kind}"
         );
     }
 
-    let diff = registry().get("snapshot.diff").unwrap();
-    let modified = &diff.result_schema["properties"]["modified"];
-    let field = &modified["items"]["properties"]["changes"]["additionalProperties"];
-    assert!(
-        field["required"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .any(|value| value == "before")
-    );
-    assert!(
-        field["required"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .any(|value| value == "after")
-    );
-
     let config_get = registry().get("config.get").unwrap();
     let config_props = &config_get.result_schema["properties"]["config"]["properties"];
-    assert!(config_props["python_timeout_ms"].is_object());
+    assert!(config_props["default_timeout_ms"].is_object());
     assert!(
         config_props["cache_dir"]["type"]
             .as_array()
@@ -593,33 +566,10 @@ fn result_schemas_expose_documented_fields() {
         "job.wait must not document a non-existent command field"
     );
 
-    // pool.status is the daemon's own slot report (83cc59d answers it on the
-    // control plane), not the supervisor's multi-process registry.
-    let pool_status = registry().get("pool.status").unwrap();
-    assert!(
-        pool_status.result_schema["properties"]["worker_index"]["type"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .any(|value| value == "null")
-    );
-    assert!(
-        pool_status.result_schema["required"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .any(|value| value == "session_id")
-    );
-
-    // Full, summary (compact: true) and compact-default object rows all carry world_bbox.
+    // Object rows carry world_bbox, whether the call asks for rows or the overview.
     let scene_inspect = registry().get("scene.inspect").unwrap();
-    let rows = scene_inspect.result_schema["properties"]["objects"]["items"]["anyOf"]
-        .as_array()
-        .unwrap();
-    assert_eq!(rows.len(), 3);
-    for row in rows {
-        assert!(row["properties"]["world_bbox"].is_object());
-    }
+    let row = &scene_inspect.result_schema["properties"]["objects"]["items"];
+    assert!(row["properties"]["world_bbox"].is_object(), "{row}");
 }
 
 #[test]
@@ -633,24 +583,34 @@ fn mutating_and_image_flags_are_accurate() {
         ("session.shutdown", true, false),
         ("snapshot.save", true, false),
         ("snapshot.restore", true, false),
-        ("snapshot.list", false, false),
-        ("snapshot.branch", true, false),
         ("snapshot.diff", false, false),
         ("scene.inspect", false, false),
         ("scene.object_inspect", false, false),
         ("scene.validate", false, false),
+        ("scene.overlaps", false, false),
+        ("camera.project", false, false),
+        ("camera.fit", true, false),
         ("config.get", false, false),
         ("config.set", true, false),
-        ("config.reset", true, false),
         ("job.list", false, false),
         ("job.status", false, false),
         ("job.wait", false, false),
         ("job.cancel", true, false),
-        ("pool.status", false, false),
-        ("pool.scale", true, false),
-        ("pool.prewarm", true, false),
+        ("mesh.bmesh_ops", true, false),
+        ("render.frame", false, true),
+        ("render.contact_sheet", false, true),
+        ("render.sequence", false, false),
+        ("bake.physics", true, false),
+        ("bake.clear", true, false),
+        ("asset.library", false, false),
+        ("asset.load", true, false),
+        ("asset.catalog", false, false),
+        ("asset.export", false, false),
+        ("schema.search", false, false),
+        ("schema.describe", false, false),
+        ("script.run", true, false),
     ];
-    assert_eq!(expectations.len(), 24);
+    assert_eq!(expectations.len(), 34);
     for (name, mutating, returns_image) in expectations {
         let spec = registry()
             .get(name)

@@ -23,14 +23,14 @@ fn temp_dir(tag: &str) -> PathBuf {
 #[test]
 fn framing_roundtrip_eof_and_limits() {
     let (mut a, mut b) = UnixStream::pair().unwrap();
-    let req = Request::new("object.create", json!({"name": "Cube", "type": "MESH"}))
+    let req = Request::new("script.run", json!({"code": "return 1"}))
         .with_id("req-1")
         .with_token("secret");
     write_frame(&mut a, &req).unwrap();
     let got: Request = read_frame(&mut b).unwrap().expect("one frame");
     assert_eq!(got.id.as_deref(), Some("req-1"));
-    assert_eq!(got.cmd, "object.create");
-    assert_eq!(got.params["name"], "Cube");
+    assert_eq!(got.cmd, "script.run");
+    assert_eq!(got.params["code"], "return 1");
     assert_eq!(got.token.as_deref(), Some("secret"));
 
     let resp = Response::ok(Some("req-1".into()), json!({"ok": true}), 1.23456);
@@ -143,12 +143,12 @@ fn envelopes_must_be_json_objects() {
     assert_eq!(got.token, None);
 
     let mut bytes =
-        frame(br#"{"id":"r1","cmd":"object.create","params":{"name":"Cube"},"token":"t"}"#);
+        frame(br#"{"id":"r1","cmd":"script.run","params":{"code":"return 1"},"token":"t"}"#);
     let got: Request = read_frame(&mut Cursor::new(&mut bytes))
         .unwrap()
         .expect("one frame");
     assert_eq!(got.id.as_deref(), Some("r1"));
-    assert_eq!(got.params["name"], "Cube");
+    assert_eq!(got.params["code"], "return 1");
     assert_eq!(got.token.as_deref(), Some("t"));
 
     // Response, ProgressEvent and ErrorBody have the same shape rule.
@@ -192,17 +192,12 @@ fn config_json_roundtrip_defaults_and_env_overrides() {
         gpu_env: None,
         default_engine: "CYCLES".into(),
         cycles_device: "CUDA".into(),
-        pool_size: 4,
-        max_workers: 3,
-        prewarm_shaders: true,
         cache_dir: Some(dir.join("cache")),
         default_timeout_ms: 1234,
-        python_timeout_ms: 5678,
         idle_shutdown_secs: 42,
         log_level: "debug".into(),
         inline_thumbnail_max_dim: 640,
         gl_shader_cache_size: 0,
-        python_health: false,
         gpu_slots: 1,
         gpu_min_free_mib: 4000,
         gpu_slot_prefix: Some(dir.join("gpu-slot")),
@@ -215,7 +210,7 @@ fn config_json_roundtrip_defaults_and_env_overrides() {
 
     let text = fs::read_to_string(&path).unwrap();
     assert!(text.ends_with('\n'));
-    assert!(text.contains("\"pool_size\": 4"));
+    assert!(text.contains("\"gpu_slots\": 1"));
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
@@ -227,9 +222,9 @@ fn config_json_roundtrip_defaults_and_env_overrides() {
 
     // Missing fields fall back to defaults through #[serde(default)].
     let partial = dir.join("partial.json");
-    fs::write(&partial, "{\"pool_size\": 7}").unwrap();
+    fs::write(&partial, "{\"gpu_slots\": 7}").unwrap();
     let loaded = BaConfig::load_file(&partial).unwrap();
-    assert_eq!(loaded.pool_size, 7);
+    assert_eq!(loaded.gpu_slots, 7);
     assert_eq!(loaded.default_engine, BaConfig::default().default_engine);
 
     // A missing or blank file is valid and yields defaults.
@@ -251,11 +246,8 @@ fn config_json_roundtrip_defaults_and_env_overrides() {
     let values = [
         ("BLENDER_AGENT_DEFAULT_ENGINE", "BLENDER_EEVEE_NEXT"),
         ("BLENDER_AGENT_CYCLES_DEVICE", "OPTIX"),
-        ("BLENDER_AGENT_POOL_SIZE", "8"),
-        ("BLENDER_AGENT_PREWARM_SHADERS", "YES"),
         ("BLENDER_AGENT_CACHE_DIR", "/tmp/ba-cache"),
         ("BLENDER_AGENT_DEFAULT_TIMEOUT_MS", "9000"),
-        ("BLENDER_AGENT_PYTHON_TIMEOUT_MS", "12000"),
         ("BLENDER_AGENT_IDLE_SHUTDOWN_SECS", "0"),
         ("BLENDER_AGENT_LOG_LEVEL", "trace"),
         ("BLENDER_AGENT_INLINE_THUMBNAIL_MAX_DIM", "512"),
@@ -288,14 +280,11 @@ fn config_json_roundtrip_defaults_and_env_overrides() {
         .unwrap();
     assert_eq!(prec_cfg.gpu, GpuMode::Off);
     assert_eq!(config.cycles_device, "OPTIX");
-    assert_eq!(config.pool_size, 8);
-    assert!(config.prewarm_shaders);
     assert_eq!(
         config.cache_dir.as_deref(),
         Some(std::path::Path::new("/tmp/ba-cache"))
     );
     assert_eq!(config.default_timeout_ms, 9000);
-    assert_eq!(config.python_timeout_ms, 12000);
     assert_eq!(config.idle_shutdown_secs, 0);
     assert_eq!(config.log_level, "trace");
     assert_eq!(config.inline_thumbnail_max_dim, 512);
@@ -313,20 +302,19 @@ fn config_json_roundtrip_defaults_and_env_overrides() {
     let mut config = BaConfig::default();
     let err = config
         .apply_env_overrides_with(|name| {
-            (name == "BLENDER_AGENT_POOL_SIZE").then(|| "many".to_string())
+            (name == "BLENDER_AGENT_GPU_SLOTS").then(|| "many".to_string())
         })
         .unwrap_err();
-    assert!(matches!(err, ConfigError::InvalidEnv { var, .. } if var == "BLENDER_AGENT_POOL_SIZE"));
+    assert!(matches!(err, ConfigError::InvalidEnv { var, .. } if var == "BLENDER_AGENT_GPU_SLOTS"));
     assert!(err.to_string().contains("expected a"));
 
     let err = config
         .apply_env_overrides_with(|name| {
-            (name == "BLENDER_AGENT_PREWARM_SHADERS").then(|| "sometimes".to_string())
+            (name == "BLENDER_AGENT_GPU_SLOTS_FOR_CPU_RENDERS").then(|| "sometimes".to_string())
         })
         .unwrap_err();
-    assert!(
-        matches!(err, ConfigError::InvalidEnv { var, .. } if var == "BLENDER_AGENT_PREWARM_SHADERS")
-    );
+    assert!(matches!(err, ConfigError::InvalidEnv { var, .. }
+            if var == "BLENDER_AGENT_GPU_SLOTS_FOR_CPU_RENDERS"));
 
     let mut config = BaConfig::default();
     assert_eq!(config.gl_shader_cache_size, 4 * 1024 * 1024 * 1024);
@@ -338,13 +326,12 @@ fn config_json_roundtrip_defaults_and_env_overrides() {
     assert_eq!(config.gl_shader_cache_size, 0);
 
     let mut config = BaConfig::default();
-    assert_eq!(config.max_workers, 8);
     config
         .apply_env_overrides_with(|name| {
-            (name == "BLENDER_AGENT_MAX_WORKERS").then(|| "2".to_string())
+            (name == "BLENDER_AGENT_SCRIPT_MAX_SOURCE_BYTES").then(|| "2048".to_string())
         })
         .unwrap();
-    assert_eq!(config.max_workers, 2);
+    assert_eq!(config.script_max_source_bytes, 2048);
 
     let mut config = BaConfig::default();
     assert_eq!((config.gpu_slots, config.gpu_min_free_mib), (2, 0));
@@ -366,7 +353,7 @@ fn config_json_roundtrip_defaults_and_env_overrides() {
     assert!(config.gpu_slots_for_cpu_renders);
     assert_eq!(config.gpu_wait_timeout_ms, 5000);
 
-    assert_eq!(ENV_OVERRIDES.len(), 21);
+    assert_eq!(ENV_OVERRIDES.len(), 16);
     assert!(BaConfig::config_path().ends_with("config.json"));
 
     let _ = fs::remove_dir_all(&dir);

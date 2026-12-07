@@ -486,8 +486,7 @@ impl Daemon {
 
 /// Commands the daemon answers without HandlerRegistry::dispatch (which validates every request):
 /// job.* on the connection thread (crates/ba-daemon/src/server.rs) and the config.* control
-/// handlers (crates/ba-daemon/src/actor.rs). pool.* also bypasses dispatch but can start workers
-/// and compile shaders, so it is left to code review.
+/// handlers (crates/ba-daemon/src/actor.rs).
 const DAEMON_DIRECT: &[&str] = &[
     "job.list",
     "job.status",
@@ -495,17 +494,14 @@ const DAEMON_DIRECT: &[&str] = &[
     "job.cancel",
     "config.get",
     "config.set",
-    "config.reset",
 ];
 
-/// config keys that could touch the GPU, the pool or the daemon's lifetime if a request with them
-/// were (wrongly) applied. Dropped from generated config.set params before mutating them.
+/// config keys that could touch the GPU or the daemon's lifetime if a request with them were
+/// (wrongly) applied. Dropped from generated config.set params before mutating them.
 const UNSAFE_CONFIG_KEYS: &[&str] = &[
     "gpu",
     "cycles_device",
     "default_engine",
-    "prewarm_shaders",
-    "pool_size",
     "idle_shutdown_secs",
 ];
 

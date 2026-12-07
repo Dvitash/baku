@@ -1,8 +1,10 @@
-//! marker.* commands and per-shot contact sheets with the session tile cache. Cycles on the
-//! CPU (preset scene), so it runs without a GPU.
+//! Timeline markers (made through the bpy binding) and per-shot contact sheets with the
+//! session tile cache. Cycles on the CPU (preset scene), so it runs without a GPU.
 //!
 //! The cache must never hand back a tile that differs from a fresh render: every reused sheet
 //! is compared with a cache=false render of the same state.
+
+#![cfg(feature = "script")]
 
 use ba_commands::{HandlerRegistry, SessionState};
 use ba_protocol::{BaConfig, CommandError, ErrorCode};
@@ -13,32 +15,32 @@ use std::path::Path;
 
 /// Three emissive planes far apart (red, green, blue), a camera above each, black world.
 const SCENE: &str = r#"
-import bpy
-sc = bpy.context.scene
-for o in list(bpy.data.objects):
-    bpy.data.objects.remove(o, do_unlink=True)
-sc.world = sc.world or bpy.data.worlds.new("World")
-sc.world.use_nodes = True
-sc.world.node_tree.nodes["Background"].inputs["Strength"].default_value = 0.0
-for name, x, color in [("R", 0, (1, 0, 0, 1)), ("G", 100, (0, 1, 0, 1)), ("B", 200, (0, 0, 1, 1))]:
-    me = bpy.data.meshes.new(name)
-    me.from_pydata([(-6, -6, 0), (6, -6, 0), (6, 6, 0), (-6, 6, 0)], [], [(0, 1, 2, 3)])
-    ob = bpy.data.objects.new(name, me)
-    sc.collection.objects.link(ob)
-    ob.location.x = x
-    mat = bpy.data.materials.new(name)
-    nt = mat.node_tree
-    nt.nodes.clear()
-    em = nt.nodes.new("ShaderNodeEmission")
-    em.inputs["Color"].default_value = color
-    out = nt.nodes.new("ShaderNodeOutputMaterial")
-    nt.links.new(em.outputs[0], out.inputs[0])
-    me.materials.append(mat)
-    cam = bpy.data.objects.new("Cam" + name, bpy.data.cameras.new("Cam" + name))
-    sc.collection.objects.link(cam)
-    cam.location = (x, 0, 10)
-sc.camera = bpy.data.objects["CamR"]
-sc.frame_start, sc.frame_end = 1, 30
+const sc = C.scene;
+for (const o of [...D.objects]) D.objects.remove(o, {do_unlink: true});
+sc.world = sc.world || D.worlds.new("World");
+sc.world.use_nodes = true;
+sc.world.node_tree.nodes["Background"].inputs["Strength"].default_value = 0;
+for (const [name, x, color] of [["R", 0, [1, 0, 0, 1]], ["G", 100, [0, 1, 0, 1]], ["B", 200, [0, 0, 1, 1]]]) {
+  const me = D.meshes.new(name);
+  me.from_pydata([[-6, -6, 0], [6, -6, 0], [6, 6, 0], [-6, 6, 0]], [], [[0, 1, 2, 3]]);
+  const ob = D.objects.new(name, me);
+  sc.collection.objects.link(ob);
+  ob.location.x = x;
+  const mat = D.materials.new(name);
+  const nt = mat.node_tree;
+  nt.nodes.clear();
+  const em = nt.nodes.new("ShaderNodeEmission");
+  em.inputs["Color"].default_value = color;
+  const out = nt.nodes.new("ShaderNodeOutputMaterial");
+  nt.links.new(em.outputs[0], out.inputs[0]);
+  me.materials.append(mat);
+  const cam = D.objects.new("Cam" + name, D.cameras.new("Cam" + name));
+  sc.collection.objects.link(cam);
+  cam.location = [x, 0, 10];
+}
+sc.camera = D.objects.get("CamR");
+sc.frame_start = 1;
+sc.frame_end = 30;
 "#;
 
 const W: u32 = 32;
@@ -109,91 +111,22 @@ fn markers_define_shots_and_shot_sheets_reuse_only_unchanged_tiles() {
     std::fs::create_dir_all(&dir).unwrap();
 
     ok!("session.reset", json!({"width": W, "height": H}));
-    let setup = eng.python_exec(SCENE).expect("scene setup");
-    assert!(!setup.contains("Traceback"), "scene setup failed: {setup}");
+    ok!("script.run", json!({"code": SCENE}));
     ok!(
-        "render.configure",
-        json!({"engine": "CYCLES", "samples": 1, "view_transform": "Standard"})
+        "script.run",
+        json!({"code": "const r = C.scene.render;\nr.engine = 'CYCLES';\nC.scene.cycles.samples = 1;\nC.scene.view_settings.view_transform = 'Standard'"})
     );
 
-    // marker.* basics.
+    // Three camera-bound markers: s1 cuts to CamR at 1, s2 to CamG at 11, s3 to CamB at 21.
+    // (The marker.* commands are gone; markers are scene data, made through the bpy binding.)
     ok!(
-        "marker.add",
-        json!({"name": "s1", "frame": 1, "camera": "CamR"})
+        "script.run",
+        json!({"code": r#"
+for (const [name, frame, cam] of [["s1", 1, "CamR"], ["s2", 11, "CamG"], ["s3", 21, "CamB"]]) {
+  C.scene.timeline_markers.new(name, {frame: frame}).camera = D.objects.get(cam);
+}
+"#})
     );
-    ok!(
-        "marker.add",
-        json!({"name": "s3", "frame": 21, "camera": "CamB"})
-    );
-    let added = ok!("marker.add", json!({"name": "s2", "frame": 11}));
-    assert_eq!(
-        added["marker"],
-        json!({"index": 2, "name": "s2", "frame": 11, "camera": null})
-    );
-    assert_eq!(added["count"], 3);
-    let bound = ok!(
-        "marker.bind_camera",
-        json!({"name": "s2", "camera": "CamG"})
-    );
-    assert_eq!(bound["previous_camera"], Value::Null);
-    assert_eq!(bound["marker"]["camera"], "CamG");
-    ok!("marker.add", json!({"name": "note", "frame": 5}));
-    ok!("marker.add", json!({"name": "dup", "frame": 7}));
-    ok!("marker.add", json!({"name": "dup", "frame": 8}));
-    let err = call("marker.move", json!({"name": "dup", "offset": 1})).unwrap_err();
-    assert_eq!(err.code, ErrorCode::ValidationError, "{err:?}");
-    let err = call(
-        "marker.bind_camera",
-        json!({"name": "s1", "camera": "Nope"}),
-    )
-    .unwrap_err();
-    assert_eq!(err.code, ErrorCode::NotFound, "{err:?}");
-    let err = call("marker.move", json!({"name": "s1"})).unwrap_err();
-    assert_eq!(err.code, ErrorCode::ValidationError, "{err:?}");
-    let removed = ok!("marker.remove", json!({"name": "dup", "index": 5}));
-    assert_eq!(removed["removed"]["frame"], 8);
-    ok!("marker.remove", json!({"name": "dup"}));
-    let moved = ok!("marker.move", json!({"name": "note", "offset": 1}));
-    assert_eq!(
-        (
-            moved["previous_frame"].clone(),
-            moved["marker"]["frame"].clone()
-        ),
-        (json!(5), json!(6))
-    );
-    let list = ok!("marker.list", json!({}));
-    let names: Vec<&str> = list["markers"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .map(|m| m["name"].as_str().unwrap())
-        .collect();
-    assert_eq!(names, ["s1", "s3", "s2", "note"]);
-
-    let shots = ok!("marker.shots", json!({}));
-    let spans: Vec<(String, i64, i64, String)> = shots["shots"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .map(|s| {
-            (
-                s["name"].as_str().unwrap().into(),
-                s["frame_start"].as_i64().unwrap(),
-                s["frame_end"].as_i64().unwrap(),
-                s["camera"].as_str().unwrap().into(),
-            )
-        })
-        .collect();
-    assert_eq!(
-        spans,
-        [
-            ("s1".into(), 1, 10, "CamR".into()),
-            ("s2".into(), 11, 20, "CamG".into()),
-            ("s3".into(), 21, 30, "CamB".into())
-        ]
-    );
-    assert_eq!(shots["skipped"][0]["name"], "note");
-    assert_eq!(shots["skipped"][0]["reason"], "no camera bound");
 
     let sheet_args = |name: &str, cache: bool| {
         json!({"shots": true, "preset": "scene", "tile_width": W, "tile_height": H,
@@ -233,8 +166,8 @@ fn markers_define_shots_and_shot_sheets_reuse_only_unchanged_tiles() {
 
     // Moving one shot camera re-renders only its shot.
     ok!(
-        "object.transform",
-        json!({"name": "CamG", "location": [103, 0, 10]})
+        "script.run",
+        json!({"code": "D.objects.get('CamG').location = [103, 0, 10]"})
     );
     let cam = ok!("render.contact_sheet", sheet_args("cam", true));
     assert_eq!(
@@ -252,8 +185,10 @@ fn markers_define_shots_and_shot_sheets_reuse_only_unchanged_tiles() {
     );
 
     // A material edit anywhere re-renders every shot.
-    eng.python_exec("import bpy\nbpy.data.materials['B'].node_tree.nodes['Emission'].inputs['Color'].default_value = (0, 0, 0.5, 1)")
-        .unwrap();
+    ok!(
+        "script.run",
+        json!({"code": "D.materials.get('B').node_tree.nodes.get('Emission').inputs.get('Color').default_value = [0, 0, 0.5, 1]"})
+    );
     let mat = ok!("render.contact_sheet", sheet_args("mat", true));
     assert_eq!(mat["cache"]["tiles_rendered"], 3, "{mat}");
     assert_eq!(
@@ -266,11 +201,13 @@ fn markers_define_shots_and_shot_sheets_reuse_only_unchanged_tiles() {
     image::RgbImage::from_pixel(2, 2, image::Rgb([255, 0, 0]))
         .save(&tex)
         .unwrap();
-    eng.python_exec(&format!(
-        "import bpy\nbpy.data.images.load({:?})",
-        tex.to_string_lossy()
-    ))
-    .unwrap();
+    ok!(
+        "script.run",
+        json!({"code": format!(
+            "D.images.load({})",
+            serde_json::to_string(&tex.to_string_lossy()).unwrap()
+        )})
+    );
     ok!("render.contact_sheet", sheet_args("tex", true));
     let tex_warm = ok!("render.contact_sheet", sheet_args("tex", true));
     assert_eq!(tex_warm["cache"]["tiles_reused"], 3, "{tex_warm}");
@@ -282,7 +219,10 @@ fn markers_define_shots_and_shot_sheets_reuse_only_unchanged_tiles() {
     assert_eq!(tex_edit["cache"]["tiles_rendered"], 3, "{tex_edit}");
 
     // Retiming a cut changes the two shots around it.
-    ok!("marker.move", json!({"name": "s3", "frame": 25}));
+    ok!(
+        "script.run",
+        json!({"code": "C.scene.timeline_markers.get('s3').frame = 25"})
+    );
     let cut = ok!("render.contact_sheet", sheet_args("cut", true));
     assert_eq!(cut["frames"], json!([6, 18, 28]), "{cut}");
     assert_eq!(
@@ -297,8 +237,8 @@ fn markers_define_shots_and_shot_sheets_reuse_only_unchanged_tiles() {
 
     // Rebinding a camera re-renders that shot from the new camera.
     ok!(
-        "marker.bind_camera",
-        json!({"name": "s1", "camera": "CamB"})
+        "script.run",
+        json!({"code": "C.scene.timeline_markers.get('s1').camera = D.objects.get('CamB')"})
     );
     let rebind = ok!("render.contact_sheet", sheet_args("rebind", true));
     assert_eq!(reused(&rebind)[0], ("s1".into(), 0, 1), "{rebind}");
@@ -327,9 +267,10 @@ fn markers_define_shots_and_shot_sheets_reuse_only_unchanged_tiles() {
     assert_eq!(err.code, ErrorCode::ValidationError, "{err:?}");
     let err = call("render.contact_sheet", json!({"per_shot": 2})).unwrap_err();
     assert_eq!(err.code, ErrorCode::ValidationError, "{err:?}");
-    for m in ["s1", "s2", "s3"] {
-        ok!("marker.bind_camera", json!({"name": m, "camera": null}));
-    }
+    ok!(
+        "script.run",
+        json!({"code": "for (const m of ['s1', 's2', 's3']) C.scene.timeline_markers.get(m).camera = null"})
+    );
     let err = call("render.contact_sheet", json!({"shots": true})).unwrap_err();
     assert_eq!(err.code, ErrorCode::InvalidState, "{err:?}");
 

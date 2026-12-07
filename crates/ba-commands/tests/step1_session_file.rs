@@ -2,12 +2,16 @@
 //! so an agent can tell whether anything saved over it since it last read the scene. Stable
 //! while the file does not change, different after another tool writes over it, absent for a
 //! session that has no file. GPU-free, on the shared engine.
+#![cfg(feature = "script")]
 
 use ba_commands::{HandlerRegistry, SessionState};
 use ba_protocol::BaConfig;
 use ba_spec::SpecRegistry;
 use blender_sys::shared_engine;
 use serde_json::{Value, json};
+
+/// Adds a cube mesh object named `name` through the bpy binding, the only way to make one.
+const CUBE_JS: &str = "const me = D.meshes.new(name + 'Me');\nme.from_pydata([[-1, -1, -1], [1, -1, -1], [1, 1, -1], [-1, 1, -1],\n                [-1, -1, 1], [1, -1, 1], [1, 1, 1], [-1, 1, 1]], [],\n               [[0, 1, 2, 3], [4, 7, 6, 5], [0, 4, 5, 1], [1, 5, 6, 2],\n                [2, 6, 7, 3], [3, 7, 4, 0]]);\nC.scene.collection.objects.link(D.objects.new(name, me));";
 
 #[test]
 fn file_state_follows_the_saved_blend() {
@@ -33,7 +37,10 @@ fn file_state_follows_the_saved_blend() {
             "an unsaved scene has no file"
         );
 
-        ok("object.create", json!({"type": "cube", "name": "Box"}));
+        ok(
+            "script.run",
+            json!({"code": format!("const name = 'Box';\n{CUBE_JS}")}),
+        );
         ok("session.save", json!({"path": mine.to_str().unwrap()}));
         let first = ok("session.info", json!({}))["file"].clone();
         assert!(
@@ -53,8 +60,8 @@ fn file_state_follows_the_saved_blend() {
         // the session's own scene is untouched, but the file state says the file changed.
         for i in 0..20 {
             ok(
-                "object.create",
-                json!({"type": "cube", "name": format!("Extra{i}")}),
+                "script.run",
+                json!({"code": format!("const name = 'Extra{i}';\n{CUBE_JS}")}),
             );
         }
         ok("session.save", json!({"path": theirs.to_str().unwrap()}));

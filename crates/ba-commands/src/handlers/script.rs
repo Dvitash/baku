@@ -112,7 +112,8 @@ mod vm {
     /// built from the type's description on first use, over the __rna host functions. Kept
     /// on its own first line (Runtime::program_lines), so the program's lines keep their
     /// numbers less one, and errors raised in it are located in the program. D and C are
-    /// globals, so imported modules see them too.
+    /// globals, so imported modules see them too. `mathutils` (Vector, Matrix, Euler,
+    /// Quaternion, Color) follows it as pure JavaScript, on the same line.
     const PRELUDE: &str = r#"
 const __T = [];
 const __VP = new Map();
@@ -123,10 +124,10 @@ const __SG = function (k) { return __rna.pg(this.__h, k); };
 function __near(a, b) { if (Math.abs(a.length - b.length) > 2) return false; let p = Array.from({ length: b.length + 1 }, (_, j) => j); for (let i = 1; i <= a.length; i++) { const q = [i]; for (let j = 1; j <= b.length; j++) q[j] = Math.min(p[j] + 1, q[j - 1] + 1, p[j - 1] + (a[i - 1] === b[j - 1] ? 0 : 1)); p = q; } return p[b.length] <= 2; }
 const __SS = function (k, v) {
   if (v !== null && k.length > 3 && __rna.pg(this.__h, k) === undefined) { const m = this.__names.find((n) => __near(k, n)); if (m !== undefined) { const e = new TypeError("'" + this.__type + "' object has no attribute '" + k + "' (did you mean '" + m + "'? A new name this close to a property name is refused: it would silently become an ID property)"); e.code = "RNA_TYPE"; throw e; } }
-  __rna.ps(this.__h, k, __un(v));
+  __rna.ps(this.__h, k, __unwrap(v));
 };
 function __wrap(e) { if (e === null || e === undefined || e < 0) return null; const t = e % 65536; const p = __proto(t); const c = __CK[t]; const o = __rna.hi(p, c ? __CG : __SG, c ? __CS : __SS); Object.defineProperty(o, "__h", { value: e }); return o; }
-function __un(v) { if (v !== null && typeof v === "object" && v.__o !== undefined) return v.toArray(); return v; }
+function __unwrap(v) { if (v !== null && typeof v === "object") { if (v.__h !== undefined && v.__o === undefined) return v; if (typeof v.toFlat === "function") return v.toFlat(); if (typeof v.toArray === "function") return v.toArray(); } return v; }
 function __kind(a) { const n = a && a.constructor ? a.constructor.name : ""; const k = { Int32Array: 0, Int16Array: 1, Float64Array: 4, Float32Array: 5, Uint8Array: 6, Uint16Array: 7, BigInt64Array: 8, BigUint64Array: 9, Int8Array: 10 }[n]; if (k === undefined) { throw new TypeError("foreach_get/foreach_set take a typed array, got " + (n || typeof a)); } return k; }
 const __SB = {
   get(k, d) { const v = __rna.pg(this.__h, String(k)); return v === undefined ? (d === undefined ? null : d) : v; },
@@ -179,7 +180,7 @@ const __DB = {
 Object.defineProperty(__DB, "length", { get() { return __rna.plen(this.__o, this.__i); } });
 function __dyn_index(k) { const n = +k; return String(n) === k && n >= 0 ? n : -1; }
 function __dyn_get(k) { const n = __dyn_index(k); return n < 0 || n >= __rna.plen(this.__o, this.__i) ? undefined : __rna.geti(this.__o, this.__i, n); }
-function __dyn_set(k, v) { const n = __dyn_index(k); if (n >= 0) { __rna.seti(this.__o, this.__i, n, v); } }
+function __dyn_set(k, v) { const n = __dyn_index(k); if (n >= 0) { __rna.seti(this.__o, this.__i, n, __unwrap(v)); } }
 function __dvec(o, i) { const v = __rna.hi(__DB, __dyn_get, __dyn_set); Object.defineProperty(v, "__o", { value: o }); Object.defineProperty(v, "__i", { value: i }); return v; }
 const __CB = {
   get length() { return __rna.len(this.__h); },
@@ -200,10 +201,10 @@ const __CB = {
 __ro(__CB);
 function __args(name, names, args) {
   let n = args.length; let kw = null;
-  if (n > 0) { const last = args[n - 1]; if (last !== null && typeof last === "object" && !Array.isArray(last) && last.__h === undefined && last.__o === undefined && !ArrayBuffer.isView(last)) { kw = last; n--; } }
+  if (n > 0) { const last = args[n - 1]; if (last !== null && typeof last === "object" && !Array.isArray(last) && last.__h === undefined && last.__o === undefined && typeof last.toArray !== "function" && typeof last.toFlat !== "function" && !ArrayBuffer.isView(last)) { kw = last; n--; } }
   if (n > names.length) { throw new TypeError(name + "() takes " + names.length + " arguments (" + names.join(", ") + "), got " + n); }
   const out = [];
-  for (let i = 0; i < names.length; i++) { out.push(i < n ? __un(args[i]) : (kw !== null && kw[names[i]] !== undefined ? __un(kw[names[i]]) : undefined)); }
+  for (let i = 0; i < names.length; i++) { out.push(i < n ? __unwrap(args[i]) : (kw !== null && kw[names[i]] !== undefined ? __unwrap(kw[names[i]]) : undefined)); }
   if (kw !== null) { for (const k of Object.keys(kw)) { if (!names.includes(k)) { throw new TypeError(name + "(): unexpected argument '" + k + "'; parameters: " + names.join(", ")); } } }
   return out;
 }
@@ -220,7 +221,7 @@ function __proto(t) {
     else if (len > 0) { const key = t * 65536 + i; get = function () { return __vec(this.__h, i, len, key); }; }
     else if (len < 0) { get = function () { return __dvec(this.__h, i); }; }
     else { get = function () { return __rna.get(this.__h, i); }; }
-    Object.defineProperty(p, d[0], { get, set(v) { __rna.set(this.__h, i, __un(v)); } });
+    Object.defineProperty(p, d[0], { get, set(v) { __rna.set(this.__h, i, __unwrap(v)); } });
   });
   info.funcs.forEach((d, fi) => {
     const name = d[0]; const names = d[1].map((x) => x[0]); const ret = d[2];
@@ -229,6 +230,12 @@ function __proto(t) {
   });
   if (!info.coll && info.name === "Mesh") { __mesh_members(p); }
   if (!info.coll && typeof info.name === "string" && info.name.startsWith("NodeSocket") && !Object.prototype.hasOwnProperty.call(p, "links")) { Object.defineProperty(p, "links", { configurable: true, get() { return __rna.links(this.__h).map(__wrap); }, set() { throw new TypeError("cannot overwrite member 'links'"); } }); }
+  if (!info.coll && info.name === "Context") {
+    const ctx_ro = (name, fn) => { if (!Object.prototype.hasOwnProperty.call(p, name)) { Object.defineProperty(p, name, { configurable: true, get: fn, set() { throw new TypeError("cannot overwrite member '" + name + "'"); } }); } };
+    ctx_ro("active_object", function () { const vl = this.view_layer; return vl ? vl.objects.active : null; });
+    ctx_ro("object", function () { const vl = this.view_layer; return vl ? vl.objects.active : null; });
+    ctx_ro("selected_objects", function () { const vl = this.view_layer; return vl ? vl.objects.filter((o) => o.select_get()) : []; });
+  }
   __T[t] = p; return p;
 }
 function __mesh_members(p) {
@@ -336,16 +343,37 @@ __libmember(__LIBP, "catalog", __libcatalog);
 __rna.global("bpy", Object.freeze({ data: __D, context: __C, ops: __rna.hi(Object.prototype, __opmod, undefined) }));
 "#;
 
+    /// Pure-JS `mathutils` (Vector, Matrix, Euler, Quaternion, Color), appended to the
+    /// prelude. No `//` comments and no blank line matter here: everything is collapsed.
+    const MATHUTILS: &str = include_str!("mathutils.js");
+
+    /// JavaScript on one line: one statement per line becomes one statement per space, so
+    /// the prelude keeps line 1 and the program's line numbers stay its own.
+    fn collapsed(js: &str) -> String {
+        js.lines()
+            .map(str::trim)
+            .filter(|line| !line.is_empty())
+            .collect::<Vec<_>>()
+            .join(" ")
+    }
+
+    /// A script's prelude on one line: the RNA binding and mathutils.
     fn prelude() -> &'static str {
         static LINE: OnceLock<String> = OnceLock::new();
-        LINE.get_or_init(|| {
-            PRELUDE
-                .lines()
-                .map(str::trim)
-                .filter(|line| !line.is_empty())
-                .collect::<Vec<_>>()
-                .join(" ")
-        })
+        LINE.get_or_init(|| format!("{} {}", collapsed(PRELUDE), mathutils()))
+    }
+
+    /// mathutils on its own line, collapsed: it needs no RNA, so a build without the binding
+    /// still has Vector, Matrix, Euler, Quaternion and Color.
+    fn mathutils() -> &'static str {
+        static LINE: OnceLock<String> = OnceLock::new();
+        LINE.get_or_init(|| collapsed(MATHUTILS))
+    }
+
+    /// A build without the RNA binding: D and C say they are missing, mathutils still works.
+    fn prelude_without_rna() -> &'static str {
+        static LINE: OnceLock<String> = OnceLock::new();
+        LINE.get_or_init(|| format!("const D = __rna.D; const C = __rna.C; {}", mathutils()))
     }
 
     /// A program location without the prelude's line.
@@ -542,14 +570,16 @@ __rna.global("bpy", Object.freeze({ data: __D, context: __C, ops: __rna.hi(Objec
         let result = match result {
             Ok(mut value) => {
                 // Still inside the RNA table: a property an earlier write overrode that an
-                // F-curve animates makes the run a failure (atomic runs roll back).
-                if let Err(writes) = rna::check_animated_writes() {
-                    return Err(animated_writes_error(&writes));
+                // F-curve animates makes the run a failure, rolled back like any other below.
+                match rna::check_animated_writes() {
+                    Err(writes) => Err(animated_writes_error(&writes)),
+                    Ok(()) => {
+                        if run.touched {
+                            digest_into(ctx, run, &mut value);
+                        }
+                        Ok(value)
+                    }
                 }
-                if run.touched {
-                    digest_into(ctx, run, &mut value);
-                }
-                Ok(value)
             }
             Err(error) => Err(error),
         };
@@ -1181,7 +1211,7 @@ __rna.global("bpy", Object.freeze({ data: __D, context: __C, ops: __rna.hi(Objec
                     ("D".into(), unavailable.clone()),
                     ("C".into(), unavailable),
                 ]),
-                "const D = __rna.D; const C = __rna.C;",
+                prelude_without_rna(),
             )
         };
         let source = format!("{prelude}\n{code}");
@@ -2275,7 +2305,7 @@ __rna.global("bpy", Object.freeze({ data: __D, context: __C, ops: __rna.hi(Objec
                 if !["active_object", "object", "selected_objects"].contains(&key.as_str()) {
                     return Err(CommandError::new(
                         ErrorCode::ValidationError,
-                        format!("context_override key '{key}' is not supported"),
+                        format!("context_override.{key} is not supported"),
                     )
                     .with_hint(
                         "context_override accepts active_object, object and selected_objects.",
@@ -2367,9 +2397,12 @@ __rna.global("bpy", Object.freeze({ data: __D, context: __C, ops: __rna.hi(Objec
     /// only the poll (op.poll()), whether it can run.
     fn rna_operator<'a>(cx: &mut HostCtx<'a>, args: Args<'a>) -> Result<Val<'a>, Val<'a>> {
         let op = text_arg(cx, &args, 0)?;
+        // The spelling is the user's, but a name with surrounding whitespace must not split the
+        // message across lines: trim it wherever it is named.
+        let shown = op.trim();
         if is_python_operator(&op) {
             return Err(cx.error(&format!(
-                "bpy.ops.{op} runs Python, which script.run does not allow: use commands, D and C"
+                "bpy.ops.{shown} runs Python, which script.run does not allow: use commands, D and C"
             )));
         }
         let parse = |cx: &mut HostCtx<'a>, index: usize| -> Option<Value> {
@@ -2380,7 +2413,7 @@ __rna.global("bpy", Object.freeze({ data: __D, context: __C, ops: __rna.hi(Objec
             let polled = with_session(|ctx, _| ctx.engine.op_poll(&op));
             return match polled {
                 Some(Ok(can_run)) => Ok(Val::bool(can_run)),
-                Some(Err(e)) => Err(cx.error(&format!("bpy.ops.{op}: {}", e.message))),
+                Some(Err(e)) => Err(cx.error(&format!("bpy.ops.{shown}: {}", e.message))),
                 None => Err(cx.error("bpy.ops: the session is no longer serving this script")),
             };
         }
@@ -2390,14 +2423,14 @@ __rna.global("bpy", Object.freeze({ data: __D, context: __C, ops: __rna.hi(Objec
             note_rna_writes(ctx);
             let started = Instant::now();
             let result = op_call(ctx, &op, op_args, override_);
-            record(stats, &format!("bpy.ops.{op}"), &result, None, started);
+            record(stats, &format!("bpy.ops.{shown}"), &result, None, started);
             rna::sync(true);
             result
         });
         let value = match result {
             Some(Ok(value)) => value,
             Some(Err(error)) => {
-                let thrown = cx.error(&format!("bpy.ops.{op}: {}", error.message));
+                let thrown = cx.error(&format!("bpy.ops.{shown}: {}", error.message));
                 let code = cx.string(error.code.as_str());
                 let _ = cx.set(thrown, "code", code);
                 return Err(thrown);

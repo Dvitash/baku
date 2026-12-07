@@ -10,6 +10,8 @@
 //!
 //! cargo test -p ba-commands --test gpu_slot_hold -- --ignored --test-threads=1
 
+#![cfg(feature = "script")]
+
 use ba_commands::{HandlerRegistry, SessionState};
 use ba_protocol::BaConfig;
 use ba_spec::SpecRegistry;
@@ -22,30 +24,31 @@ use std::time::{Duration, Instant};
 
 /// One emissive plane in front of a camera, black world: any render of it is bright.
 const SCENE: &str = r#"
-import bpy
-sc = bpy.context.scene
-for o in list(bpy.data.objects):
-    bpy.data.objects.remove(o, do_unlink=True)
-sc.world = sc.world or bpy.data.worlds.new("World")
-sc.world.use_nodes = True
-sc.world.node_tree.nodes["Background"].inputs["Strength"].default_value = 0.0
-me = bpy.data.meshes.new("Plane")
-me.from_pydata([(-6, -6, 0), (6, -6, 0), (6, 6, 0), (-6, 6, 0)], [], [(0, 1, 2, 3)])
-ob = bpy.data.objects.new("Plane", me)
-sc.collection.objects.link(ob)
-mat = bpy.data.materials.new("Emit")
-nt = mat.node_tree
-nt.nodes.clear()
-em = nt.nodes.new("ShaderNodeEmission")
-em.inputs["Strength"].default_value = 5.0
-out = nt.nodes.new("ShaderNodeOutputMaterial")
-nt.links.new(em.outputs[0], out.inputs[0])
-me.materials.append(mat)
-cam = bpy.data.objects.new("Cam", bpy.data.cameras.new("Cam"))
-sc.collection.objects.link(cam)
-cam.location = (0, 0, 10)
-sc.camera = cam
-sc.frame_start, sc.frame_end = 1, 3
+const sc = C.scene;
+for (const o of [...D.objects]) D.objects.remove(o);
+if (!sc.world) sc.world = D.worlds.new('World');
+sc.world.use_nodes = true;
+sc.world.node_tree.nodes.get('Background').inputs.get('Strength').default_value = 0.0;
+const me = D.meshes.new('Plane');
+me.from_pydata([[-6, -6, 0], [6, -6, 0], [6, 6, 0], [-6, 6, 0]], [], [[0, 1, 2, 3]]);
+const ob = D.objects.new('Plane', me);
+sc.collection.objects.link(ob);
+const mat = D.materials.new('Emit');
+mat.use_nodes = true;
+const nt = mat.node_tree;
+nt.nodes.clear();
+const emission = nt.nodes.new('ShaderNodeEmission');
+emission.inputs.get('Strength').default_value = 5.0;
+const out = nt.nodes.new('ShaderNodeOutputMaterial');
+nt.links.new(emission.outputs.get(0), out.inputs.get(0));
+me.materials.append(mat);
+const cam = D.objects.new('Cam', D.cameras.new('Cam'));
+sc.collection.objects.link(cam);
+cam.location = [0, 0, 10];
+sc.camera = cam;
+sc.frame_start = 1;
+sc.frame_end = 3;
+return true;
 "#;
 
 /// Watches the slots' holder records without locking anything.
@@ -147,11 +150,14 @@ fn a_render_holds_its_slot_only_while_it_renders() {
     }
 
     ok!("session.reset", json!({"width": 320, "height": 180}));
-    let setup = eng.python_exec(SCENE).expect("scene setup");
-    assert!(!setup.contains("Traceback"), "scene setup failed: {setup}");
+    ok!("script.run", json!({"code": SCENE}));
     ok!(
-        "render.configure",
-        json!({"engine": "BLENDER_EEVEE", "samples": 16, "width": 640, "height": 360})
+        "script.run",
+        json!({"code": "C.scene.render.engine = 'BLENDER_EEVEE';\n\
+            C.scene.eevee.taa_render_samples = 16;\n\
+            C.scene.render.resolution_x = 640;\n\
+            C.scene.render.resolution_y = 360;\n\
+            return true;"})
     );
     // Warm: the first render of a session compiles shaders, which is not the window we measure.
     ok!(

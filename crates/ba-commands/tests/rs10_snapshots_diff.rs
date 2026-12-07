@@ -1,128 +1,86 @@
-//! RS-10 integration tests: RAM-backed snapshots, undo, branches and the rich
-//! scene-state diff (transforms, custom properties, driver expressions,
-//! 5.x layered-action keyframes/fcurves and material node graphs).
+//! RS-10 integration tests: RAM-backed snapshots, undo, and the unified datablock diff.
+//!
+//! snapshot.diff hashes every datablock of the live scene and reports added, removed and changed
+//! names (objects and materials by name, every other kind by counts and names), so a transform,
+//! a custom property, a driver expression, new keyframes or a material node edit each show up as
+//! a changed datablock.
 //!
 //! Blender may only be initialized once per OS process, so every sub-case runs
-//! inside this one test against the same engine, using file_reset/file_open to
-//! move between scenes.
+//! inside this one test against the same engine, using session.reset between scenes.
+//! The scene is built through script.run's bpy binding, so this needs the crate's `script` feature.
+#![cfg(feature = "script")]
 
-use ba_commands::handlers::snapshot as snap;
 use ba_commands::{HandlerRegistry, SessionState};
-use ba_protocol::ErrorCode;
+use ba_protocol::{BaConfig, ErrorCode};
+use ba_spec::SpecRegistry;
 use blender_sys::BlenderEngine;
 use serde_json::{Value, json};
 use std::path::Path;
 use std::time::Instant;
 
-/// The changed fields of `name` in a snapshot.diff modified list.
-fn changes<'a>(rows: &'a Value, name: &str) -> &'a serde_json::Map<String, Value> {
-    rows.as_array()
-        .unwrap()
-        .iter()
-        .find(|row| row["name"] == name)
-        .unwrap_or_else(|| panic!("{name} is not modified: {rows}"))["changes"]
-        .as_object()
-        .unwrap()
+struct Harness {
+    eng: BlenderEngine,
+    handlers: HandlerRegistry,
+    specs: SpecRegistry,
+    state: SessionState,
+    cfg: BaConfig,
 }
 
-/// The head of branch `name` in snapshot.list / snapshot.branch rows, None when absent.
-fn head(rows: &Value, name: &str) -> Option<Value> {
-    rows.as_array()
-        .unwrap()
-        .iter()
-        .find(|row| row["name"] == name)
-        .map(|row| row["head"].clone())
-}
+impl Harness {
+    fn call(&mut self, cmd: &str, params: Value) -> Result<Value, ba_protocol::CommandError> {
+        self.handlers.dispatch(
+            cmd,
+            &params,
+            &self.eng,
+            &mut self.state,
+            &mut self.cfg,
+            &self.specs,
+        )
+    }
 
-fn num_array(value: &Value) -> Vec<f64> {
-    value
-        .as_array()
-        .map(|a| a.iter().filter_map(Value::as_f64).collect())
-        .unwrap_or_default()
-}
+    fn ok(&mut self, cmd: &str, params: Value) -> Value {
+        self.call(cmd, params.clone())
+            .unwrap_or_else(|e| panic!("{cmd} {params} failed: {e:?}"))
+    }
 
-fn assert_vec3(value: &Value, expected: [f64; 3]) {
-    let got = num_array(value);
-    assert_eq!(got.len(), 3, "expected 3 numbers, got {:?}", value);
-    for (i, (g, e)) in got.iter().zip(expected).enumerate() {
-        assert!(
-            (g - e).abs() < 1e-5,
-            "component {}: expected {}, got {} (full {:?})",
-            i,
-            e,
-            g,
-            value
-        );
+    /// Scene edits through the bpy binding (object.* and material.* are gone).
+    fn run(&mut self, code: &str) -> Value {
+        self.ok("script.run", json!({"code": code}))
     }
 }
 
-/// Python fixture: a neutral 122-object scene saved to `path` (119 boxes over 58 two-node
-/// materials, the first named 'ash' with its BSDF node named 'Group'; an empty 'Controls' with
-/// custom property blink = 0.25; an empty 'DriverHost' with a simple-expression location driver;
-/// a camera).
-fn big_scene_script(path: &Path) -> String {
-    format!(
-        r#"import bpy
-for ob in list(bpy.data.objects):
-    bpy.data.objects.remove(ob)
-scene = bpy.context.scene
-mats = []
-for i in range(58):
-    mat = bpy.data.materials.new('ash' if i == 0 else 'mat%02d' % i)
-    mat.use_nodes = True
-    tree = mat.node_tree
-    tree.nodes.clear()
-    bsdf = tree.nodes.new('ShaderNodeBsdfPrincipled')
-    bsdf.name = 'Group'
-    out = tree.nodes.new('ShaderNodeOutputMaterial')
-    tree.links.new(bsdf.outputs[0], out.inputs[0])
-    mats.append(mat)
-verts = [(x, y, z) for x in (-0.5, 0.5) for y in (-0.5, 0.5) for z in (-0.5, 0.5)]
-faces = [(0, 1, 3, 2), (4, 6, 7, 5), (0, 4, 5, 1), (2, 3, 7, 6), (0, 2, 6, 4), (1, 5, 7, 3)]
-for i in range(119):
-    me = bpy.data.meshes.new('Box%03d' % i)
-    me.from_pydata(verts, [], faces)
-    me.materials.append(mats[i % 58])
-    ob = bpy.data.objects.new('Box%03d' % i, me)
-    ob.location = ((i % 11) * 2.5, (i // 11) * 2.5, 0.0)
-    scene.collection.objects.link(ob)
-controls = bpy.data.objects.new('Controls', None)
-controls['blink'] = 0.25
-scene.collection.objects.link(controls)
-host = bpy.data.objects.new('DriverHost', None)
-scene.collection.objects.link(host)
-fc = host.driver_add('location', 0)
-fc.driver.type = 'SCRIPTED'
-fc.driver.expression = 'floor((frame-1)/2)*1.37'
-cam = bpy.data.objects.new('Camera', bpy.data.cameras.new('Camera'))
-scene.collection.objects.link(cam)
-scene.camera = cam
-bpy.ops.wm.save_as_mainfile(filepath={path:?}, copy=True)
-"#,
-        path = path.to_string_lossy()
-    )
-}
-
-fn assert_clean(diff: &Value, objects: u64) {
-    assert_eq!(
-        diff["added"],
-        json!([]),
-        "unexpected added: {}",
-        diff["added"]
-    );
-    assert_eq!(
-        diff["removed"],
-        json!([]),
-        "unexpected removed: {}",
-        diff["removed"]
-    );
-    assert_eq!(
-        diff["modified"],
-        json!([]),
-        "unexpected modifications: {}",
-        diff["modified"]
-    );
-    assert_eq!(diff["unchanged"], json!(objects));
+/// Objects and materials with no change at all, and a summary that says so.
+fn assert_clean(diff: &Value) {
+    for (kind, names) in [
+        ("objects", &diff["objects"]),
+        ("materials", &diff["materials"]),
+    ] {
+        assert_eq!(names["added"], json!([]), "{kind} added: {diff}");
+        assert_eq!(names["removed"], json!([]), "{kind} removed: {diff}");
+        assert_eq!(names["changed"], json!([]), "{kind} changed: {diff}");
+    }
+    let kinds = [
+        "scenes",
+        "lights",
+        "cameras",
+        "meshes",
+        "actions",
+        "worlds",
+        "collections",
+        "armatures",
+        "node_trees",
+        "other",
+    ];
+    for kind in kinds {
+        let block = &diff["datablocks"][kind];
+        assert_eq!(block["added"], json!(0), "{kind} added: {diff}");
+        assert_eq!(block["removed"], json!(0), "{kind} removed: {diff}");
+        assert_eq!(block["changed"], json!(0), "{kind} changed: {diff}");
+    }
+    assert_eq!(diff["summary"]["added"], json!(0), "{diff}");
+    assert_eq!(diff["summary"]["removed"], json!(0), "{diff}");
+    assert_eq!(diff["summary"]["changed"], json!(0), "{diff}");
+    assert!(diff["summary"]["unchanged"].as_u64().unwrap() > 0, "{diff}");
 }
 
 fn file_name(path: &str) -> String {
@@ -132,49 +90,72 @@ fn file_name(path: &str) -> String {
         .unwrap_or_default()
 }
 
-#[test]
-fn rs10_snapshots_and_rich_diff() {
-    let engine = BlenderEngine::init_default(false).expect("ba_init failed");
-    let mut state = SessionState::new("test-rs10");
+/// A neutral 122-object scene: 119 boxes over 58 two-node materials (the first named 'ash' with
+/// its Principled node renamed 'Group'), an empty 'Controls' with custom property blink = 0.25,
+/// an empty 'DriverHost' with a simple-expression location driver, and a camera.
+const BIG_SCENE: &str = r#"const V = [[-1,-1,-1],[1,-1,-1],[1,1,-1],[-1,1,-1],[-1,-1,1],[1,-1,1],[1,1,1],[-1,1,1]];
+const F = [[0,3,2,1],[4,5,6,7],[0,1,5,4],[1,2,6,5],[2,3,7,6],[3,0,4,7]];
+const mats = [];
+for (let i = 0; i < 58; i++) {
+  const mat = D.materials.new(i === 0 ? 'ash' : 'mat' + String(i).padStart(2, '0'));
+  mat.use_nodes = true;
+  mat.node_tree.nodes.get('Principled BSDF').name = 'Group';
+  mats.push(mat);
+}
+for (let i = 0; i < 119; i++) {
+  const name = 'Box' + String(i).padStart(3, '0');
+  const me = D.meshes.new(name);
+  me.from_pydata(V, [], F);
+  me.materials.append(mats[i % 58]);
+  const ob = D.objects.new(name, me);
+  ob.location = [(i % 11) * 2.5, Math.floor(i / 11) * 2.5, 0];
+  C.scene.collection.objects.link(ob);
+}
+const controls = D.objects.new('Controls', null);
+C.scene.collection.objects.link(controls);
+controls['blink'] = 0.25;
+const host = D.objects.new('DriverHost', null);
+C.scene.collection.objects.link(host);
+const d = host.driver_add('location', 0);
+d.driver.type = 'SCRIPTED';
+d.driver.expression = 'floor((frame-1)/2)*1.37';
+const cam = D.objects.new('Camera', D.cameras.new('Camera'));
+C.scene.collection.objects.link(cam);
+C.scene.camera = cam;
+return D.objects.length;"#;
 
-    // The snapshot handlers are registered even though the CommandSpecs are
-    // owned by RS-03 (dispatch needs both).
-    let registry = HandlerRegistry::new();
-    for name in [
-        "snapshot.save",
-        "snapshot.restore",
-        "snapshot.list",
-        "snapshot.branch",
-        "snapshot.diff",
-    ] {
+#[test]
+fn rs10_snapshots_and_datablock_diff() {
+    let engine = BlenderEngine::init_default(false).expect("ba_init failed");
+    let mut h = Harness {
+        eng: engine,
+        handlers: HandlerRegistry::new(),
+        specs: SpecRegistry::load_all(),
+        state: SessionState::new("test-rs10"),
+        cfg: BaConfig::default(),
+    };
+
+    // The snapshot handlers are registered (dispatch needs registry and spec).
+    for name in ["snapshot.save", "snapshot.restore", "snapshot.diff"] {
         assert!(
-            registry.names().iter().any(|n| n == name),
-            "{} handler not registered",
-            name
+            h.handlers.names().iter().any(|n| n == name),
+            "{name} handler not registered"
         );
     }
 
     // ------------------------------------------------------------------
     // 1. Toy scene: save, transform/custom-prop/object diff, restore, undo
     // ------------------------------------------------------------------
-    engine.file_reset(320, 180, 4, 24).unwrap();
-    engine.object_create("EMPTY", "Alpha").unwrap();
-    engine.object_create("EMPTY", "Beta").unwrap();
-    engine
-        .object_transform("Alpha", Some([1.0, 2.0, 3.0]), None, None, false)
-        .unwrap();
-    engine
-        .custom_prop_set_f64("Alpha", "jaw_open", 0.25)
-        .unwrap();
+    h.ok("session.reset", json!({}));
+    h.run(
+        "C.scene.collection.objects.link(D.objects.new('Alpha', null));         C.scene.collection.objects.link(D.objects.new('Beta', null));         D.objects.get('Alpha').location = [1, 2, 3];         D.objects.get('Alpha')['jaw_open'] = 0.25;         return 1",
+    );
 
-    let base = snap::save(
-        &engine,
-        &mut state,
-        &json!({"name": "base", "note": "clean blockout"}),
-    )
-    .unwrap();
+    let base = h.ok(
+        "snapshot.save",
+        json!({"name": "base", "note": "clean blockout"}),
+    );
     assert_eq!(base["name"], "base");
-    assert_eq!(base["branch"], "main");
     assert_eq!(base["parent"], Value::Null);
     assert_eq!(base["object_count"], 2);
     assert!(base["bytes"].as_u64().unwrap() > 1000);
@@ -190,230 +171,80 @@ fn rs10_snapshots_and_rich_diff() {
         created.contains('T') && created.ends_with('Z'),
         "created_at={created}"
     );
+    assert_eq!(
+        h.ok("session.info", json!({}))["snapshots"][0]["note"],
+        "clean blockout"
+    );
 
-    let clean = snap::diff(&engine, &state, &json!({})).unwrap();
+    let clean = h.ok("snapshot.diff", json!({}));
     assert_eq!(clean["snapshot"], "base");
-    assert_eq!(clean["branch"], "main");
-    assert_clean(&clean, 2);
-    assert_eq!(clean["materials"]["modified"], json!([]));
+    assert_clean(&clean);
 
-    engine
-        .object_transform("Alpha", Some([4.0, 5.0, 6.0]), None, None, false)
-        .unwrap();
-    engine
-        .custom_prop_set_f64("Alpha", "jaw_open", 0.75)
-        .unwrap();
-    engine.object_delete("Beta", true).unwrap();
-    engine.object_create("EMPTY", "Gamma").unwrap();
-
-    let second = snap::save(&engine, &mut state, &json!({"name": "second"})).unwrap();
+    h.run(
+        "D.objects.get('Alpha').location = [4, 5, 6];         D.objects.get('Alpha')['jaw_open'] = 0.75;         D.objects.remove(D.objects.get('Beta'));         C.scene.collection.objects.link(D.objects.new('Gamma', null));         return 1",
+    );
+    let second = h.ok("snapshot.save", json!({"name": "second"}));
     assert_eq!(second["parent"], "base");
-    assert_eq!(second["branch"], "main");
 
-    let diff = snap::diff(&engine, &state, &json!({"name": "base"})).unwrap();
-    assert_eq!(diff["added"], json!(["Gamma"]));
-    assert_eq!(diff["removed"], json!(["Beta"]));
-    assert_eq!(diff["unchanged"], 0);
-    let alpha = changes(&diff["modified"], "Alpha");
-    assert_vec3(&alpha["location"]["before"], [1.0, 2.0, 3.0]);
-    assert_vec3(&alpha["location"]["after"], [4.0, 5.0, 6.0]);
-    assert_eq!(alpha["custom_props.jaw_open"]["before"], 0.25);
-    assert_eq!(alpha["custom_props.jaw_open"]["after"], 0.75);
+    let diff = h.ok("snapshot.diff", json!({"name": "base"}));
+    assert_eq!(diff["objects"]["added"], json!(["Gamma"]), "{diff}");
+    assert_eq!(diff["objects"]["removed"], json!(["Beta"]), "{diff}");
+    assert_eq!(diff["objects"]["changed"], json!(["Alpha"]), "{diff}");
+    assert_eq!(diff["summary"]["added"], json!(1), "{diff}");
+    assert_eq!(diff["summary"]["removed"], json!(1), "{diff}");
+    // Two datablocks changed: Alpha, and the Scene itself, whose view-layer membership now
+    // lists Gamma instead of Beta. summary totals every kind, the Scene included.
+    assert_eq!(
+        diff["datablocks"]["scenes"]["changed_names"],
+        json!(["Scene"]),
+        "{diff}"
+    );
+    assert_eq!(diff["summary"]["changed"], json!(2), "{diff}");
 
     // Diffing against the current snapshot is the default and is clean.
-    let current = snap::diff(&engine, &state, &json!({})).unwrap();
+    let current = h.ok("snapshot.diff", json!({}));
     assert_eq!(current["snapshot"], "second");
-    assert_clean(&current, 2);
+    assert_clean(&current);
 
-    let listing = snap::list(&engine, &state, &json!({})).unwrap();
-    assert_eq!(listing["current_branch"], "main");
-    assert_eq!(listing["current_snapshot"], "second");
-    assert_eq!(head(&listing["branches"], "main"), Some(json!("second")));
-    let names: Vec<&str> = listing["snapshots"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .map(|s| s["name"].as_str().unwrap())
-        .collect();
-    assert_eq!(names, vec!["base", "second"]);
-    assert_eq!(listing["snapshots"][0]["objects"], json!(["Alpha", "Beta"]));
-    assert_eq!(listing["snapshots"][0]["note"], "clean blockout");
-    assert_eq!(
-        listing["snapshots"][1]["objects"],
-        json!(["Alpha", "Gamma"])
-    );
-
-    // Undo one step restores base and moves the branch head back.
-    let undone = snap::restore(&engine, &mut state, &json!({"steps": -1})).unwrap();
+    // Undo one step restores base, including the transform and the custom property.
+    let undone = h.ok("snapshot.restore", json!({"steps": -1}));
     assert_eq!(undone["name"], "base");
-    assert_eq!(undone["branch"], "main");
     assert_eq!(undone["object_count"], 2);
     assert!(undone["elapsed_ms"].as_f64().unwrap() >= 0.0);
-    assert!((engine.custom_prop_get_f64("Alpha", "jaw_open").unwrap() - 0.25).abs() < 1e-9);
-    assert_vec3(
-        &serde_json::from_str::<Value>(
-            &engine.rna_get_json("objects[\"Alpha\"].location").unwrap(),
-        )
-        .unwrap(),
-        [1.0, 2.0, 3.0],
+    let alpha =
+        h.run("const ob = D.objects.get('Alpha'); return [ob.location.toArray(), ob['jaw_open']];");
+    let restored = &alpha["result"];
+    let location = restored[0].as_array().unwrap();
+    for (i, want) in [1.0, 2.0, 3.0].iter().enumerate() {
+        assert!(
+            (location[i].as_f64().unwrap() - want).abs() < 1e-9,
+            "location[{i}] after undo: {restored}"
+        );
+    }
+    assert!(
+        (restored[1].as_f64().unwrap() - 0.25).abs() < 1e-12,
+        "jaw_open after undo: {restored}"
     );
-    let listing = snap::list(&engine, &state, &json!({})).unwrap();
-    assert_eq!(listing["current_snapshot"], "base");
-    assert_eq!(head(&listing["branches"], "main"), Some(json!("base")));
-    assert_clean(&snap::diff(&engine, &state, &json!({})).unwrap(), 2);
+    assert_clean(&h.ok("snapshot.diff", json!({})));
 
-    // base has no parent: another undo is NOT_FOUND.
-    let err = snap::restore(&engine, &mut state, &json!({"name": "-1"})).unwrap_err();
-    assert_eq!(err.code, ErrorCode::NotFound);
-    let err = snap::restore(&engine, &mut state, &json!({"steps": -1})).unwrap_err();
-    assert_eq!(err.code, ErrorCode::NotFound);
+    // base has no parent: another undo is NOT_FOUND both ways.
+    for params in [json!({"name": "-1"}), json!({"steps": -1})] {
+        assert_eq!(
+            h.call("snapshot.restore", params).unwrap_err().code,
+            ErrorCode::NotFound
+        );
+    }
 
-    // Unknown snapshot/branch + create-from-missing errors.
+    // Unknown snapshot names are NOT_FOUND.
     assert_eq!(
-        snap::diff(&engine, &state, &json!({"name": "does-not-exist"}))
-            .unwrap_err()
-            .code,
-        ErrorCode::NotFound
-    );
-    assert_eq!(
-        snap::branch(
-            &engine,
-            &mut state,
-            &json!({"action": "switch", "name": "ghost"})
-        )
-        .unwrap_err()
-        .code,
-        ErrorCode::NotFound
-    );
-    assert_eq!(
-        snap::branch(
-            &engine,
-            &mut state,
-            &json!({"action": "create", "name": "ghost", "from_snapshot": "nope"})
-        )
-        .unwrap_err()
-        .code,
-        ErrorCode::NotFound
-    );
-
-    // ------------------------------------------------------------------
-    // 2. Branches: create, diverge, switch (restores head), delete
-    // ------------------------------------------------------------------
-    let created = snap::branch(
-        &engine,
-        &mut state,
-        &json!({"action": "create", "name": "detail", "from_snapshot": "base"}),
-    )
-    .unwrap();
-    assert_eq!(created["action"], "create");
-    assert_eq!(created["branch"], "detail");
-    assert_eq!(created["snapshot"], "base");
-    assert_eq!(head(&created["branches"], "detail"), Some(json!("base")));
-    assert_eq!(head(&created["branches"], "main"), Some(json!("base")));
-    assert_eq!(created["restored"], false);
-
-    engine
-        .object_transform("Alpha", Some([9.0, 9.0, 9.0]), None, None, false)
-        .unwrap();
-    let detail = snap::save(&engine, &mut state, &json!({"name": "detail-1"})).unwrap();
-    assert_eq!(detail["branch"], "detail");
-    assert_eq!(detail["parent"], "base");
-
-    let switched = snap::branch(
-        &engine,
-        &mut state,
-        &json!({"action": "switch", "name": "main"}),
-    )
-    .unwrap();
-    assert_eq!(switched["snapshot"], "base");
-    assert_eq!(switched["restored"], true);
-    assert_clean(&snap::diff(&engine, &state, &json!({})).unwrap(), 2);
-
-    let switched = snap::branch(
-        &engine,
-        &mut state,
-        &json!({"action": "switch", "name": "detail"}),
-    )
-    .unwrap();
-    assert_eq!(switched["snapshot"], "detail-1");
-    assert_eq!(switched["restored"], true);
-    assert_vec3(
-        &serde_json::from_str::<Value>(
-            &engine.rna_get_json("objects[\"Alpha\"].location").unwrap(),
-        )
-        .unwrap(),
-        [9.0, 9.0, 9.0],
-    );
-
-    // Cannot delete the current branch or main.
-    assert_eq!(
-        snap::branch(
-            &engine,
-            &mut state,
-            &json!({"action": "delete", "name": "detail"})
-        )
-        .unwrap_err()
-        .code,
-        ErrorCode::InvalidState
-    );
-    snap::branch(
-        &engine,
-        &mut state,
-        &json!({"action": "switch", "name": "main"}),
-    )
-    .unwrap();
-    assert_eq!(
-        snap::branch(
-            &engine,
-            &mut state,
-            &json!({"action": "delete", "name": "main"})
-        )
-        .unwrap_err()
-        .code,
-        ErrorCode::InvalidState
-    );
-    let deleted = snap::branch(
-        &engine,
-        &mut state,
-        &json!({"action": "delete", "name": "detail"}),
-    )
-    .unwrap();
-    assert_eq!(deleted["action"], "delete");
-    assert!(head(&deleted["branches"], "detail").is_none());
-    assert_eq!(
-        snap::branch(
-            &engine,
-            &mut state,
-            &json!({"action": "switch", "name": "detail"})
-        )
-        .unwrap_err()
-        .code,
-        ErrorCode::NotFound
-    );
-
-    // Deleting a snapshot removes its file and metadata.
-    let detail_path = state
-        .snapshots
-        .get("detail-1")
-        .map(|m| m.path.clone())
-        .expect("detail-1 metadata");
-    let removed = snap::branch(
-        &engine,
-        &mut state,
-        &json!({"action": "delete", "snapshot": "detail-1"}),
-    )
-    .unwrap();
-    assert_eq!(removed["snapshot"], "detail-1");
-    assert!(!detail_path.exists());
-    assert_eq!(
-        snap::diff(&engine, &state, &json!({"name": "detail-1"}))
+        h.call("snapshot.diff", json!({"name": "does-not-exist"}))
             .unwrap_err()
             .code,
         ErrorCode::NotFound
     );
 
     // Snapshot names are sanitized for the .blend filename but kept verbatim.
-    let sanitized = snap::save(&engine, &mut state, &json!({"name": "hero/head"})).unwrap();
+    let sanitized = h.ok("snapshot.save", json!({"name": "hero/head"}));
     assert_eq!(sanitized["name"], "hero/head");
     assert_eq!(
         file_name(sanitized["path"].as_str().unwrap()),
@@ -422,175 +253,108 @@ fn rs10_snapshots_and_rich_diff() {
     assert!(Path::new(sanitized["path"].as_str().unwrap()).is_file());
 
     // Auto names are snap-NNNN and chain their parent.
-    state.clear_snapshots();
-    let auto1 = snap::save(&engine, &mut state, &json!({})).unwrap();
+    h.state.clear_snapshots();
+    let auto1 = h.ok("snapshot.save", json!({}));
     assert_eq!(auto1["name"], "snap-0001");
     assert_eq!(auto1["parent"], Value::Null);
-    let auto2 = snap::save(&engine, &mut state, &json!({})).unwrap();
+    let auto2 = h.ok("snapshot.save", json!({}));
     assert_eq!(auto2["name"], "snap-0002");
     assert_eq!(auto2["parent"], "snap-0001");
 
     // ------------------------------------------------------------------
-    // 3. A generated 122-object scene (boxes, 58 two-node materials, a control empty with a
-    //    custom property, a driven empty, a camera): an old Python diff reported
-    //    "unchanged: N" after new keyframes; we must catch them. Python builds the fixture
-    //    only; all diff logic under test is Rust over ba_scene_state_digest_json.
+    // 2. A generated 122-object scene: the diff must see keyframes, drivers and node edits.
     // ------------------------------------------------------------------
-    let big_path = std::env::temp_dir().join(format!("ba-rs10-big-{}.blend", std::process::id()));
-    let build = engine.python_exec(&big_scene_script(&big_path)).unwrap();
-    let build: Value = serde_json::from_str(&build).unwrap();
-    assert_eq!(build["ok"], true, "big scene fixture failed: {}", build);
-
-    state.clear_snapshots();
-    let objects = engine.file_open(&big_path, false).unwrap();
-    let _ = std::fs::remove_file(&big_path);
-    assert_eq!(objects, 122);
-    let big_base = snap::save(&engine, &mut state, &json!({"name": "big-base"})).unwrap();
+    h.ok("session.reset", json!({"clear_snapshots": true}));
+    let built = h.run(BIG_SCENE);
+    assert_eq!(built["result"], json!(122), "{built}");
+    let big_base = h.ok("snapshot.save", json!({"name": "big-base"}));
     assert_eq!(big_base["object_count"], 122);
     assert!(big_base["bytes"].as_u64().unwrap() > 10_000);
 
-    // Warm up once, then take the best of five clean diffs (includes reading
-    // and parsing the live scene digest, i.e. the real command cost).
-    let _ = snap::diff(&engine, &state, &json!({})).unwrap();
+    // Warm up once, then take the best of five clean diffs.
+    let _ = h.ok("snapshot.diff", json!({}));
     let mut best_ms = f64::MAX;
     let mut clean = Value::Null;
     for _ in 0..5 {
         let t0 = Instant::now();
-        let d = snap::diff(&engine, &state, &json!({})).unwrap();
+        let d = h.ok("snapshot.diff", json!({}));
         best_ms = best_ms.min(t0.elapsed().as_secs_f64() * 1000.0);
         clean = d;
     }
-    assert_clean(&clean, 122);
-    let materials_total = clean["materials"]["unchanged"].as_u64().unwrap();
-    assert!(materials_total >= 58, "{}", clean["materials"]);
+    assert_clean(&clean);
     eprintln!(
         "RS-10 122-object clean diff: {:.3} ms (best of 5, debug={})",
         best_ms,
         cfg!(debug_assertions)
     );
 
-    // Scene authoring below uses Blender's embedded Python ONLY as a test fixture:
-    // keys go through the bpy binding, drivers through rig.drive and node trees through
-    // nodegraph.apply. All diff logic under test is Rust over ba_scene_state_digest_json.
-    // 27 new keyframes on an object that had no animation data: the digest
-    // must expose new layered-action fcurves, not just transforms.
-    let keyframe_script = "import bpy\nob = bpy.data.objects['Box000']\nfor frame in range(1, 28):\n    ob.keyframe_insert(data_path='location', index=0, frame=frame)\nprint('keys', len(bpy.data.actions))\n";
-    let py = engine.python_exec(keyframe_script).unwrap();
-    let py: Value = serde_json::from_str(&py).unwrap();
-    assert_eq!(py["ok"], true, "keyframe fixture failed: {}", py);
-
-    let t0 = Instant::now();
-    let diff = snap::diff(&engine, &state, &json!({})).unwrap();
-    let keyframe_diff_ms = t0.elapsed().as_secs_f64() * 1000.0;
-    assert_eq!(diff["added"], json!([]));
-    assert_eq!(diff["removed"], json!([]));
+    // 27 new keyframes on an object that had no animation data.
+    h.run(
+        "const ob = D.objects.get('Box000');         for (let f = 1; f <= 27; f++) ob.keyframe_insert('location', {index: 0, frame: f});         return D.actions.length",
+    );
+    let diff = h.ok("snapshot.diff", json!({}));
+    assert_eq!(diff["objects"]["added"], json!([]), "{diff}");
+    assert_eq!(diff["objects"]["removed"], json!([]), "{diff}");
     assert_eq!(
-        diff["unchanged"], 121,
-        "27 new keyframes must modify exactly one object, diff={}",
-        diff["modified"]
+        diff["objects"]["changed"],
+        json!(["Box000"]),
+        "27 new keyframes must modify exactly one object: {diff}"
     );
-    let target = changes(&diff["modified"], "Box000");
-    let curve = target
-        .get("fcurves.location[0]")
-        .expect("new location fcurve on Box000 not reported");
-    assert_eq!(curve["before"], Value::Null);
-    assert_eq!(curve["after"]["keys"], 27);
-    assert!(curve["after"]["digest"].is_u64());
-    assert!(diff["summary"]["total_changes"].as_u64().unwrap() >= 1);
-    eprintln!(
-        "RS-10 122-object keyframe diff: {:.3} ms, unchanged={}, fcurves={}",
-        keyframe_diff_ms, diff["unchanged"], curve["after"]["keys"]
-    );
-
-    // Custom properties on the control object.
-    snap::save(&engine, &mut state, &json!({"name": "big-kf"})).unwrap();
-    engine
-        .custom_prop_set_f64("Controls", "blink", 0.9)
-        .unwrap();
-    let diff = snap::diff(&engine, &state, &json!({})).unwrap();
-    let controls = changes(&diff["modified"], "Controls");
-    let blink = controls
-        .get("custom_props.blink")
-        .expect("custom_props.blink not reported");
-    assert!((blink["before"].as_f64().unwrap() - 0.25).abs() < 1e-9);
-    assert!((blink["after"].as_f64().unwrap() - 0.9).abs() < 1e-9);
-    assert_eq!(diff["unchanged"], 121);
-
-    // Driver expressions.
-    snap::save(&engine, &mut state, &json!({"name": "big-prop"})).unwrap();
-    let driver_script = "import bpy\nad = bpy.data.objects['DriverHost'].animation_data\nfor drv in ad.drivers:\n    if drv.data_path == 'location' and drv.array_index == 0:\n        drv.driver.expression = 'floor((frame-1)/2)*2.0'\nprint('done')\n";
-    let py = engine.python_exec(driver_script).unwrap();
-    let py: Value = serde_json::from_str(&py).unwrap();
-    assert_eq!(py["ok"], true, "driver fixture failed: {}", py);
-    let diff = snap::diff(&engine, &state, &json!({})).unwrap();
-    let host = changes(&diff["modified"], "DriverHost");
-    let driver = host
-        .get("drivers.location[0]")
-        .expect("driver expression change not reported");
-    assert_eq!(driver["before"]["expression"], "floor((frame-1)/2)*1.37");
-    assert_eq!(driver["after"]["expression"], "floor((frame-1)/2)*2.0");
-    assert_eq!(driver["before"]["is_simple"], true);
-    assert_eq!(driver["after"]["is_valid"], true);
-    assert_eq!(diff["unchanged"], 121);
-
-    // Material node graphs: adding a node + link must be reported even though
-    // no object changed.
-    snap::save(&engine, &mut state, &json!({"name": "big-driver"})).unwrap();
-    let material_script = "import bpy\nmat = bpy.data.materials['ash']\ntree = mat.node_tree\nnode = tree.nodes.new('ShaderNodeValue')\ntree.links.new(node.outputs[0], tree.nodes['Group'].inputs[0])\nprint(len(tree.nodes), len(tree.links))\n";
-    let py = engine.python_exec(material_script).unwrap();
-    let py: Value = serde_json::from_str(&py).unwrap();
-    assert_eq!(py["ok"], true, "material fixture failed: {}", py);
-    let diff = snap::diff(&engine, &state, &json!({})).unwrap();
-    assert_eq!(
-        diff["unchanged"], 122,
-        "material-only change must not modify objects"
-    );
-    let ash = changes(&diff["materials"]["modified"], "ash");
-    assert_eq!(ash["nodes"]["before"], 2);
-    assert_eq!(ash["nodes"]["after"], 3);
-    assert_eq!(ash["links"]["before"], 1);
-    assert_eq!(ash["links"]["after"], 2);
-    assert_eq!(diff["materials"]["unchanged"], materials_total - 1);
-    assert!(diff["summary"]["total_changes"].as_u64().unwrap() >= 2);
-
-    // Renaming a node keeps the node/link counts but changes the node-graph
-    // digest; snapshot.diff must still report the material.
-    snap::save(&engine, &mut state, &json!({"name": "big-rename"})).unwrap();
-    let rename_script = "import bpy\nnode = bpy.data.materials['ash'].node_tree.nodes['Group']\nnode.name = 'GroupRenamed'\nprint(node.name)\n";
-    let py = engine.python_exec(rename_script).unwrap();
-    let py: Value = serde_json::from_str(&py).unwrap();
-    assert_eq!(py["ok"], true, "material rename fixture failed: {}", py);
-    let diff = snap::diff(&engine, &state, &json!({"name": "big-rename"})).unwrap();
-    let ash = changes(&diff["materials"]["modified"], "ash");
     assert!(
-        !ash.contains_key("nodes") && !ash.contains_key("links"),
-        "rename must not report unchanged counts: {:?}",
-        ash
+        diff["datablocks"]["actions"]["added"].as_u64().unwrap() >= 1,
+        "the new action must be reported: {diff}"
     );
-    let digest = ash.get("digest").expect("node digest change not reported");
-    assert_ne!(
-        digest["before"], digest["after"],
-        "node rename left the digest unchanged: {:?}",
-        digest
+
+    // A custom property on the control object.
+    h.ok("snapshot.save", json!({"name": "big-kf"}));
+    h.run("D.objects.get('Controls')['blink'] = 0.9; return 1");
+    let diff = h.ok("snapshot.diff", json!({}));
+    assert_eq!(diff["objects"]["changed"], json!(["Controls"]), "{diff}");
+    assert_eq!(diff["materials"]["changed"], json!([]), "{diff}");
+
+    // A driver expression.
+    h.ok("snapshot.save", json!({"name": "big-prop"}));
+    h.run(
+        "const ad = D.objects.get('DriverHost').animation_data;         for (const drv of ad.drivers) drv.driver.expression = 'floor((frame-1)/2)*2.0';         return 1",
     );
-    assert_eq!(diff["summary"]["materials_modified"], 1);
-    assert_eq!(diff["summary"]["material_field_changes"], 1);
-    assert_eq!(diff["summary"]["total_changes"], 1);
-    assert_eq!(diff["unchanged"], 122);
+    let diff = h.ok("snapshot.diff", json!({}));
+    assert_eq!(diff["objects"]["changed"], json!(["DriverHost"]), "{diff}");
+
+    // A material node graph: adding a node and a link must be reported even though no object
+    // changed.
+    h.ok("snapshot.save", json!({"name": "big-driver"}));
+    h.run(
+        "const tree = D.materials.get('ash').node_tree;         const node = tree.nodes.new('ShaderNodeValue');         tree.links.new(node.outputs[0], tree.nodes.get('Group').inputs[0]);         return tree.nodes.length",
+    );
+    let diff = h.ok("snapshot.diff", json!({}));
+    assert_eq!(
+        diff["objects"]["changed"],
+        json!([]),
+        "a material-only change must not modify objects: {diff}"
+    );
+    assert_eq!(diff["materials"]["changed"], json!(["ash"]), "{diff}");
+
+    // Renaming a node keeps the node count but changes the material's datablock hash.
+    h.ok("snapshot.save", json!({"name": "big-rename"}));
+    h.run("D.materials.get('ash').node_tree.nodes.get('Group').name = 'GroupRenamed'; return 1");
+    let diff = h.ok("snapshot.diff", json!({"name": "big-rename"}));
+    assert_eq!(diff["materials"]["changed"], json!(["ash"]), "{diff}");
+    assert_eq!(
+        diff["materials"]["added"],
+        json!([]),
+        "a rename is no addition: {diff}"
+    );
 
     // Restoring big-base brings back every piece of state in one open.
-    let restored = snap::restore(&engine, &mut state, &json!({"name": "big-base"})).unwrap();
+    let restored = h.ok("snapshot.restore", json!({"name": "big-base"}));
     assert_eq!(restored["object_count"], 122);
-    let diff = snap::diff(&engine, &state, &json!({})).unwrap();
-    assert_clean(&diff, 122);
-    assert_eq!(diff["materials"]["unchanged"], materials_total);
-    let digest: Value = serde_json::from_str(&engine.scene_state_digest_json().unwrap()).unwrap();
-    let target_curves = digest["objects"]["Box000"]["fcurves"].as_array().unwrap();
-    assert!(
-        target_curves.is_empty(),
-        "restore left Box000 fcurves: {:?}",
-        target_curves
+    assert_clean(&h.ok("snapshot.diff", json!({})));
+    let inspected = h.ok("scene.object_inspect", json!({"name": "Box000"}));
+    assert_eq!(
+        inspected["fcurves"],
+        json!([]),
+        "restore left Box000 fcurves: {inspected}"
     );
 
-    state.clear_snapshots();
+    h.state.clear_snapshots();
 }

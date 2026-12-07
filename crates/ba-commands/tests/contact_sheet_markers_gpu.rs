@@ -4,8 +4,10 @@
 //!
 //! cargo test -p ba-commands --test contact_sheet_markers_gpu -- --ignored --test-threads=1
 
+#![cfg(feature = "script")]
+
 use ba_commands::handlers::render::handle_contact_sheet;
-use ba_commands::{CommandContext, SessionState};
+use ba_commands::{CommandContext, HandlerRegistry, SessionState};
 use ba_protocol::BaConfig;
 use ba_spec::SpecRegistry;
 use blender_sys::BlenderEngine;
@@ -15,32 +17,35 @@ use std::path::PathBuf;
 /// Two flat-coloured planes far apart, one camera above each, and markers that switch
 /// scene.camera per frame: 1 = red, 2 = blue, 3 = red again.
 const SCENE: &str = r#"
-import bpy
-sc = bpy.context.scene
-for o in list(bpy.data.objects):
-    bpy.data.objects.remove(o, do_unlink=True)
-def plane(name, x, color):
-    me = bpy.data.meshes.new(name)
-    me.from_pydata([(-6, -6, 0), (6, -6, 0), (6, 6, 0), (-6, 6, 0)], [], [(0, 1, 2, 3)])
-    ob = bpy.data.objects.new(name, me)
-    sc.collection.objects.link(ob)
-    ob.location = (x, 0, 0)
-    ob.color = color
-def cam(name, x):
-    ob = bpy.data.objects.new(name, bpy.data.cameras.new(name))
-    sc.collection.objects.link(ob)
-    ob.location = (x, 0, 10)
-    return ob
-plane("Red", 0, (1, 0, 0, 1))
-plane("Blue", 100, (0, 0, 1, 1))
-red, blue = cam("CamRed", 0), cam("CamBlue", 100)
-sc.camera = red
-for frame, name, ob in [(1, "red cam", red), (2, "blue cam", blue), (3, "back to red", red)]:
-    sc.timeline_markers.new(name, frame=frame).camera = ob
-sc.display.shading.light = 'FLAT'
-sc.display.shading.color_type = 'OBJECT'
-sc.view_settings.view_transform = 'Standard'
-sc.frame_start, sc.frame_end = 1, 3
+const sc = C.scene;
+for (const o of [...D.objects]) D.objects.remove(o, {do_unlink: true});
+const plane = (name, x, color) => {
+  const me = D.meshes.new(name);
+  me.from_pydata([[-6, -6, 0], [6, -6, 0], [6, 6, 0], [-6, 6, 0]], [], [[0, 1, 2, 3]]);
+  const ob = D.objects.new(name, me);
+  sc.collection.objects.link(ob);
+  ob.location = [x, 0, 0];
+  ob.color = color;
+  return ob;
+};
+const cam = (name, x) => {
+  const ob = D.objects.new(name, D.cameras.new(name));
+  sc.collection.objects.link(ob);
+  ob.location = [x, 0, 10];
+  return ob;
+};
+plane("Red", 0, [1, 0, 0, 1]);
+plane("Blue", 100, [0, 0, 1, 1]);
+const red = cam("CamRed", 0), blue = cam("CamBlue", 100);
+sc.camera = red;
+for (const [frame, name, ob] of [[1, "red cam", red], [2, "blue cam", blue], [3, "back to red", red]]) {
+  sc.timeline_markers.new(name, {frame: frame}).camera = ob;
+}
+sc.display.shading.light = "FLAT";
+sc.display.shading.color_type = "OBJECT";
+sc.view_settings.view_transform = "Standard";
+sc.frame_start = 1;
+sc.frame_end = 3;
 "#;
 
 #[test]
@@ -48,20 +53,30 @@ sc.frame_start, sc.frame_end = 1, 3
 fn contact_sheet_tiles_follow_camera_markers_and_label_from_markers() {
     let eng = BlenderEngine::init_default(true).expect("ba_init(GPU) failed");
     eng.file_reset(320, 180, 1, 24).expect("file_reset");
-    eng.python_exec(SCENE).expect("scene setup");
 
     let out_dir = PathBuf::from("/tmp/opencode/contact-sheet-markers");
     std::fs::create_dir_all(&out_dir).unwrap();
     let specs = SpecRegistry::load_all();
     let mut state = SessionState::new("contact-sheet-markers");
     let mut cfg = BaConfig::default();
-    let no_cmds: &[String] = &[];
+    let handlers = HandlerRegistry::new();
+    handlers
+        .dispatch(
+            "script.run",
+            &json!({"code": SCENE}),
+            &eng,
+            &mut state,
+            &mut cfg,
+            &specs,
+        )
+        .expect("scene setup");
+    let names = handlers.names();
     let mut ctx = CommandContext {
         engine: &eng,
         state: &mut state,
         config: &mut cfg,
         registry: &specs,
-        registered_commands: no_cmds,
+        registered_commands: &names,
     };
 
     let out = out_dir.join("markers.png");

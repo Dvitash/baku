@@ -1,18 +1,13 @@
 //! Result-schema contract for the commands `spec_result_schema.rs` skips because
-//! they have side effects: pool.scale, pool.prewarm, bake.physics, bake.clear,
-//! addon.enable and addon.disable.
+//! they have side effects: bake.physics and bake.clear.
 //!
-//! Each runs here in a way that is safe in-process: pool.scale to 0 starts no
-//! worker and only writes the config file (redirected to a temp dir; real workers
-//! are covered by ba-daemon's pool_workers.rs), pool.prewarm is refused in this
-//! GPU-free process (its GPU result is checked by `spec_result_schema_gpu.rs`),
-//! the bakes run on tiny cloth/rigid-body/fluid/geometry-nodes scenes for a few
-//! frames, and the add-on calls toggle a bundled add-on with Blender's user
-//! config and scripts dirs redirected to a temp dir. Every result must validate
-//! against the command's published `result_schema`.
+//! Each runs here in a way that is safe in-process: the bakes run on tiny
+//! cloth/rigid-body/fluid/geometry-nodes scenes for a few frames, built through
+//! script.run's bpy binding. Every result must validate against the command's
+//! published `result_schema`.
 //! scene.inspect's collection hierarchy (`parent`) is pinned here as well.
+#![cfg(feature = "script")]
 
-use ba_commands::handlers::config::set_config_path_override;
 use ba_commands::{HandlerRegistry, SessionState};
 use ba_protocol::{BaConfig, CommandError, ErrorCode};
 use ba_spec::SpecRegistry;
@@ -64,14 +59,8 @@ impl Harness {
         result
     }
 
-    fn py(&mut self, code: &str) -> Value {
-        let path = std::env::temp_dir().join(format!("ba-effects-{}.py", std::process::id()));
-        std::fs::write(&path, code).expect("write the setup script");
-        self.call(
-            "python.run_file",
-            json!({"path": path.to_string_lossy(), "health": false}),
-        )["result"]
-            .clone()
+    fn script(&mut self, code: &str) -> Value {
+        self.call("script.run", json!({"code": code}))["result"].clone()
     }
 
     fn fails(&mut self, cmd: &str, params: Value) -> CommandError {
@@ -100,19 +89,6 @@ fn side_effecting_results_match_their_result_schema() {
             .as_nanos()
     ));
     fs::create_dir_all(&dir).unwrap();
-    let config_file = dir.join("config.json");
-    // pool.scale persists config; never let it touch the user's real config.
-    set_config_path_override(Some(config_file.clone()));
-    // addon.* with save_userpref must never touch the user's real preferences.
-    let user_config = dir.join("blender-config");
-    let user_scripts = dir.join("blender-scripts");
-    fs::create_dir_all(&user_config).unwrap();
-    fs::create_dir_all(&user_scripts).unwrap();
-    unsafe {
-        std::env::set_var("BLENDER_USER_CONFIG", &user_config);
-        std::env::set_var("BLENDER_USER_SCRIPTS", &user_scripts);
-    }
-    let userpref = user_config.join("userpref.blend");
 
     let engine = BlenderEngine::init_default(false).expect("ba_init(gpu=false)");
     engine.file_reset(320, 180, 1, 24).expect("file_reset");
@@ -129,48 +105,21 @@ fn side_effecting_results_match_their_result_schema() {
         "this test must stay GPU-free"
     );
 
-    // ------------------------------------------------------------ pool.scale
-    // Size 0 without a pool starts nothing; real workers are covered by ba-daemon's
-    // pool_workers.rs (it needs the ba-daemon binary).
-    let down = h.checked("pool.scale", json!({"size": 0}));
-    assert_eq!(down["previous_size"], 0, "{down}");
-    assert_eq!(
-        (down["size"].as_u64(), down["started"].as_u64()),
-        (Some(0), Some(0))
-    );
-    assert_eq!(down["persisted"], false, "not persisted by default: {down}");
-    assert!(
-        !config_file.exists(),
-        "pool.scale wrote the config file without persist"
-    );
-    let down = h.checked("pool.scale", json!({"size": 0, "persist": true}));
-    assert_eq!(down["persisted"], true, "{down}");
-    let written: Value = serde_json::from_str(&fs::read_to_string(&config_file).unwrap()).unwrap();
-    assert_eq!(written["pool_size"], 0, "config file: {written}");
-
-    // ---------------------------------------------------------- pool.prewarm
-    // GPU-free daemons refuse to warm shaders instead of allocating VRAM.
-    let refused = h.checked("pool.prewarm", json!({}));
-    assert_eq!(refused["prewarmed"], false, "{refused}");
-    assert_eq!(refused["reason"], "gpu_disabled");
-    h.checked(
-        "pool.prewarm",
-        json!({"mode": "eevee_fast", "frames": 1, "samples": 64, "force": true}),
-    );
-
     // ---------------------------------------------------- bake.physics/clear
-    h.py("import bpy\n\
-          for name, x in (('ClothA', -2.0), ('ClothB', 2.0)):\n\
-          \x20   bpy.ops.mesh.primitive_grid_add(x_subdivisions=4, y_subdivisions=4, location=(x, 0, 1))\n\
-          \x20   ob = bpy.context.active_object\n\
-          \x20   ob.name = name\n\
-          \x20   ob.modifiers.new('Cloth', 'CLOTH')\n\
-          bpy.ops.mesh.primitive_cube_add(location=(0, 0, 3))\n\
-          cube = bpy.context.active_object\n\
-          cube.name = 'RBCube'\n\
-          bpy.ops.rigidbody.world_add()\n\
-          bpy.ops.rigidbody.object_add()\n\
-          result = True");
+    h.script(
+        r#"for (const [name, x] of [["ClothA", -2.0], ["ClothB", 2.0]]) {
+  await bpy.ops.mesh.primitive_grid_add({x_subdivisions: 4, y_subdivisions: 4, location: [x, 0, 1]});
+  const ob = C.view_layer.objects.active;
+  ob.name = name;
+  ob.modifiers.new("Cloth", "CLOTH");
+}
+await bpy.ops.mesh.primitive_cube_add({location: [0, 0, 3]});
+const cube = C.view_layer.objects.active;
+cube.name = "RBCube";
+await bpy.ops.rigidbody.world_add();
+await bpy.ops.rigidbody.object_add({});
+return true;"#,
+    );
 
     // kind selects one family: a RIGIDBODY bake must not bake the cloth.
     let rigid = h.checked(
@@ -237,21 +186,21 @@ fn side_effecting_results_match_their_result_schema() {
         json!({"kind": "FLUID", "frame_start": 1, "frame_end": 3}),
     );
     assert_eq!(none.code, ErrorCode::InvalidState, "{none:?}");
-    h.py("import bpy\n\
-          bpy.ops.mesh.primitive_cube_add(size=2, location=(0, 10, 0))\n\
-          dom = bpy.context.active_object\n\
-          dom.name = 'FluidDomain'\n\
-          m = dom.modifiers.new('Fluid', 'FLUID')\n\
-          m.fluid_type = 'DOMAIN'\n\
-          m.domain_settings.resolution_max = 8\n\
-          bpy.ops.mesh.primitive_uv_sphere_add(radius=0.3, location=(0, 10, 0.5))\n\
-          flow = bpy.context.active_object\n\
-          flow.name = 'FluidFlow'\n\
-          flow.modifiers.new('Fluid', 'FLUID').fluid_type = 'FLOW'\n\
-          result = True");
-    let fluid_state = "import bpy\n\
-          s = bpy.data.objects['FluidDomain'].modifiers['Fluid'].domain_settings\n\
-          result = [s.has_cache_baked_any, s.cache_frame_start, s.cache_frame_end, s.cache_frame_pause_data]";
+    h.script(
+        r#"await bpy.ops.mesh.primitive_cube_add({size: 2, location: [0, 10, 0]});
+const dom = C.view_layer.objects.active;
+dom.name = "FluidDomain";
+const m = dom.modifiers.new("Fluid", "FLUID");
+m.fluid_type = "DOMAIN";
+m.domain_settings.resolution_max = 8;
+await bpy.ops.mesh.primitive_uv_sphere_add({radius: 0.3, location: [0, 10, 0.5]});
+const flow = C.view_layer.objects.active;
+flow.name = "FluidFlow";
+flow.modifiers.new("Fluid", "FLUID").fluid_type = "FLOW";
+return true;"#,
+    );
+    let fluid_state = r#"const s = D.objects.get("FluidDomain").modifiers.get("Fluid").domain_settings;
+return [s.has_cache_baked_any, s.cache_frame_start, s.cache_frame_end, s.cache_frame_pause_data];"#;
     // A flow object alone has nothing to bake: the domain owns the cache.
     let flow_only = h.fails(
         "bake.physics",
@@ -269,7 +218,7 @@ fn side_effecting_results_match_their_result_schema() {
     assert_eq!(fluid["baked"][0]["frame_end"], 4);
     assert_eq!(fluid["baked"][0]["frame_count"], 3);
     assert_eq!(
-        h.py(fluid_state),
+        h.script(fluid_state),
         json!([true, 2, 4, 4]),
         "domain after bake"
     );
@@ -281,43 +230,46 @@ fn side_effecting_results_match_their_result_schema() {
     assert_eq!(fluid_kept["skipped"][0]["kind"], "FLUID", "{fluid_kept}");
     let fluid_cleared = h.checked("bake.clear", json!({"kind": "FLUID"}));
     assert_eq!(fluid_cleared["cleared_count"], 1, "{fluid_cleared}");
-    assert_eq!(h.py(fluid_state)[0], false, "fluid cache after bake.clear");
-    h.py("import bpy\n\
-          for name in ('FluidDomain', 'FluidFlow'):\n\
-          \x20   bpy.data.objects.remove(bpy.data.objects[name])\n\
-          result = True");
+    assert_eq!(
+        h.script(fluid_state)[0],
+        false,
+        "fluid cache after bake.clear"
+    );
+    h.script(
+        r#"for (const name of ["FluidDomain", "FluidFlow"]) D.objects.remove(D.objects.get(name));
+return true;"#,
+    );
 
     // ------------------------------------------- geometry-nodes bake range
     // The requested range is baked, not the scene's, and the scene range survives.
     let gn_dir = dir.join("gn-bake");
-    h.py(&format!(
-        "import bpy\n\
-         scene = bpy.context.scene\n\
-         scene.frame_start = 1\n\
-         scene.frame_end = 40\n\
-         bpy.ops.mesh.primitive_cube_add(location=(0, -10, 0))\n\
-         ob = bpy.context.active_object\n\
-         ob.name = 'SimObj'\n\
-         tree = bpy.data.node_groups.new('SimTree', 'GeometryNodeTree')\n\
-         tree.interface.new_socket('Geometry', in_out='INPUT', socket_type='NodeSocketGeometry')\n\
-         tree.interface.new_socket('Geometry', in_out='OUTPUT', socket_type='NodeSocketGeometry')\n\
-         gi = tree.nodes.new('NodeGroupInput')\n\
-         go = tree.nodes.new('NodeGroupOutput')\n\
-         si = tree.nodes.new('GeometryNodeSimulationInput')\n\
-         so = tree.nodes.new('GeometryNodeSimulationOutput')\n\
-         si.pair_with_output(so)\n\
-         tr = tree.nodes.new('GeometryNodeTransform')\n\
-         tr.inputs['Translation'].default_value = (0, 0, 1)\n\
-         tree.links.new(gi.outputs[0], si.inputs[0])\n\
-         tree.links.new(si.outputs['Geometry'], tr.inputs['Geometry'])\n\
-         tree.links.new(tr.outputs['Geometry'], so.inputs['Geometry'])\n\
-         tree.links.new(so.outputs['Geometry'], go.inputs[0])\n\
-         mod = ob.modifiers.new('GN', 'NODES')\n\
-         mod.node_group = tree\n\
-         mod.bake_target = 'DISK'\n\
-         mod.bake_directory = {:?}\n\
-         result = True",
-        gn_dir.to_str().unwrap()
+    let gn_dir_js = serde_json::to_string(gn_dir.to_str().unwrap()).unwrap();
+    h.script(&format!(
+        r#"const scene = C.scene;
+scene.frame_start = 1;
+scene.frame_end = 40;
+await bpy.ops.mesh.primitive_cube_add({{location: [0, -10, 0]}});
+const ob = C.view_layer.objects.active;
+ob.name = "SimObj";
+const tree = D.node_groups.new("SimTree", "GeometryNodeTree");
+tree.interface.new_socket("Geometry", {{in_out: "INPUT", socket_type: "NodeSocketGeometry"}});
+tree.interface.new_socket("Geometry", {{in_out: "OUTPUT", socket_type: "NodeSocketGeometry"}});
+const gi = tree.nodes.new("NodeGroupInput");
+const go = tree.nodes.new("NodeGroupOutput");
+const si = tree.nodes.new("GeometryNodeSimulationInput");
+const so = tree.nodes.new("GeometryNodeSimulationOutput");
+si.pair_with_output(so);
+const tr = tree.nodes.new("GeometryNodeTransform");
+tr.inputs.get("Translation").default_value = [0, 0, 1];
+tree.links.new(gi.outputs.get(0), si.inputs.get(0));
+tree.links.new(si.outputs.get("Geometry"), tr.inputs.get("Geometry"));
+tree.links.new(tr.outputs.get("Geometry"), so.inputs.get("Geometry"));
+tree.links.new(so.outputs.get("Geometry"), go.inputs.get(0));
+const mod = ob.modifiers.new("GN", "NODES");
+mod.node_group = tree;
+mod.bake_target = "DISK";
+mod.bake_directory = {gn_dir_js};
+return true;"#
     ));
     let gn = h.checked(
         "bake.physics",
@@ -328,9 +280,10 @@ fn side_effecting_results_match_their_result_schema() {
     assert_eq!(gn["baked"][0]["frame_start"], 3, "{gn}");
     assert_eq!(gn["baked"][0]["frame_end"], 6, "{gn}");
     assert_eq!(gn["baked"][0]["frame_count"], 4, "{gn}");
-    let range = h.py("import bpy\n\
-          s = bpy.context.scene\n\
-          result = [s.frame_start, s.frame_end]");
+    let range = h.script(
+        r#"const s = C.scene;
+return [s.frame_start, s.frame_end];"#,
+    );
     assert_eq!(range, json!([1, 40]), "scene range must be restored");
     let mut baked_frames: Vec<String> = Vec::new();
     for bake in fs::read_dir(&gn_dir).unwrap() {
@@ -350,98 +303,53 @@ fn side_effecting_results_match_their_result_schema() {
         json!({"objects": ["SimObj"], "kind": "GEONODES"}),
     );
 
-    // --------------------------------------------------- addon.enable/disable
-    // node_wrangler is bundled and disabled in factory preferences.
-    let module = "node_wrangler";
-    let listed_enabled = |h: &mut Harness| -> bool {
-        let list = h.checked("addon.list", json!({}));
-        list["addons"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .find(|row| row["module"] == module)
-            .unwrap_or_else(|| panic!("{module} not listed: {list}"))["enabled"]
-            == true
-    };
-    h.checked("addon.disable", json!({"module": module}));
-    let enabled = h.checked("addon.enable", json!({"module": module}));
-    assert_eq!(enabled["module"], module, "{enabled}");
-    assert_eq!(enabled["name"], "Node Wrangler", "{enabled}");
-    assert!(enabled["version"].is_string(), "{enabled}");
-    assert_eq!(enabled["enabled"], true);
-    assert_eq!(enabled["changed"], true);
-    assert_eq!(enabled["userpref_saved"], false);
-    assert!(listed_enabled(&mut h));
-    let again = h.checked("addon.enable", json!({"module": module}));
-    assert_eq!(again["changed"], false, "enable is idempotent: {again}");
-    let disabled = h.checked("addon.disable", json!({"module": module}));
-    assert_eq!(disabled["enabled"], false, "{disabled}");
-    assert_eq!(disabled["changed"], true);
-    assert_eq!(disabled["userpref_saved"], false);
-    assert!(!listed_enabled(&mut h));
-    assert!(
-        !userpref.exists(),
-        "save_userpref defaults to false, yet {} was written",
-        userpref.display()
-    );
-    // save_userpref=true is the one switch that writes the preferences file.
-    let saved = h.checked(
-        "addon.enable",
-        json!({"module": module, "save_userpref": true}),
-    );
-    assert_eq!(saved["userpref_saved"], true, "{saved}");
-    assert!(
-        userpref.exists(),
-        "save_userpref=true wrote no {}",
-        userpref.display()
-    );
-    let saved_off = h.checked(
-        "addon.disable",
-        json!({"module": module, "save_userpref": true}),
-    );
-    assert_eq!(saved_off["userpref_saved"], true, "{saved_off}");
-    let missing = h.fails("addon.enable", json!({"module": "ba_no_such_addon"}));
-    assert_eq!(missing.code, ErrorCode::NotFound, "{missing:?}");
-    // save_userpref is the documented switch; the old persist flag is not.
-    let enable_params = &h.specs.get("addon.enable").unwrap().params_schema;
-    assert!(
-        ba_spec::validator::validate_params(
-            &json!({"module": module, "save_userpref": true}),
-            enable_params
-        )
-        .is_empty()
-    );
-    assert!(
-        !ba_spec::validator::validate_params(
-            &json!({"module": module, "persist": true}),
-            enable_params
-        )
-        .is_empty()
-    );
-
     // ---------------------------------------------- scene.inspect collections
-    h.py("import bpy\n\
-          outer = bpy.data.collections.new('Outer')\n\
-          inner = bpy.data.collections.new('Inner')\n\
-          bpy.context.scene.collection.children.link(outer)\n\
-          outer.children.link(inner)\n\
-          bpy.data.collections.new('Orphan')\n\
-          bpy.data.objects['RBCube'].constraints.new('COPY_LOCATION')\n\
-          result = True");
+    h.script(
+        r#"const outer = D.collections.new("Outer");
+const inner = D.collections.new("Inner");
+C.scene.collection.children.link(outer);
+outer.children.link(inner);
+D.collections.new("Orphan");
+D.objects.get("RBCube").constraints.new("COPY_LOCATION");
+return true;"#,
+    );
     let scene = h.checked("scene.inspect", json!({"detail": true}));
-    let parent = |name: &str| -> Value {
-        scene["collections"]
-            .as_array()
-            .unwrap()
+    // The overview's collections are the scene's tree: a node's parent is its enclosing node,
+    // and a collection linked to no scene is in no tree.
+    fn collect_parents(
+        rows: &[Value],
+        parent: Option<&str>,
+        out: &mut Vec<(String, Option<String>)>,
+    ) {
+        for row in rows {
+            let name = row["name"].as_str().expect("collection name");
+            out.push((name.to_string(), parent.map(str::to_string)));
+            if let Some(children) = row["children"].as_array() {
+                collect_parents(children, Some(name), out);
+            }
+        }
+    }
+    let mut parents = Vec::new();
+    collect_parents(
+        scene["collections"].as_array().expect("collections tree"),
+        None,
+        &mut parents,
+    );
+    let parent = |name: &str| -> Option<Option<String>> {
+        parents
             .iter()
-            .find(|row| row["name"] == name)
-            .unwrap_or_else(|| panic!("collection {name} missing: {}", scene["collections"]))["parent"]
-            .clone()
+            .find(|(collection, _)| collection.as_str() == name)
+            .map(|(_, parent)| parent.clone())
     };
-    assert_eq!(parent("Scene Collection"), Value::Null);
-    assert_eq!(parent("Outer"), "Scene Collection");
-    assert_eq!(parent("Inner"), "Outer");
-    assert_eq!(parent("Orphan"), Value::Null);
+    assert_eq!(parent("Scene Collection"), Some(None::<String>));
+    assert_eq!(parent("Outer"), Some(Some("Scene Collection".to_string())));
+    assert_eq!(parent("Inner"), Some(Some("Outer".to_string())));
+    assert_eq!(
+        parent("Orphan"),
+        None,
+        "an unlinked collection is not in the scene's tree: {}",
+        scene["collections"]
+    );
     let row = |name: &str| -> Value {
         scene["objects"]
             .as_array()
@@ -462,6 +370,5 @@ fn side_effecting_results_match_their_result_schema() {
     h.checked("scene.object_inspect", json!({"name": "ClothA"}));
     h.checked("scene.object_inspect", json!({"name": "RBCube"}));
 
-    set_config_path_override(None);
     let _ = fs::remove_dir_all(&dir);
 }

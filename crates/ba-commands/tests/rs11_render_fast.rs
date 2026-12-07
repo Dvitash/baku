@@ -9,14 +9,11 @@
 //! parameter validation and the CPU-only scene-format guard) lives in the render handler's
 //! unit tests and never touches the GPU.
 
-use ba_commands::handlers::render::{
-    handle_configure, handle_contact_sheet, handle_frame, handle_sequence,
-};
-use ba_commands::{CommandContext, SessionState};
+use ba_commands::{HandlerRegistry, SessionState};
 use ba_protocol::BaConfig;
 use ba_spec::SpecRegistry;
 use blender_sys::BlenderEngine;
-use serde_json::json;
+use serde_json::{Value, json};
 
 /// Optional external .blend (`BA_TEST_SCENE`) for checks on a larger scene of your own.
 fn test_scene() -> Option<std::path::PathBuf> {
@@ -38,44 +35,24 @@ fn rs11_gpu_render_suite() {
     std::fs::create_dir_all(&out_dir).unwrap();
     let p = |name: &str| out_dir.join(name).to_string_lossy().into_owned();
 
+    let handlers = HandlerRegistry::new();
     let specs = SpecRegistry::load_all();
     let mut state = SessionState::new("rs11-gpu-suite");
     let mut cfg = BaConfig::default();
-    let no_cmds: &[String] = &[];
-    let mut ctx = CommandContext {
-        engine: &eng,
-        state: &mut state,
-        config: &mut cfg,
-        registry: &specs,
-        registered_commands: no_cmds,
+    let mut ok = |cmd: &str, params: Value| -> Value {
+        handlers
+            .dispatch(cmd, &params, &eng, &mut state, &mut cfg, &specs)
+            .unwrap_or_else(|e| panic!("{cmd} {params} failed: {e:?}"))
     };
 
-    let configured = handle_configure(
-        &mut ctx,
-        &json!({
-            "engine": "BLENDER_EEVEE",
-            "width": 320,
-            "height": 180,
-            "percentage": 100,
-            "samples": 4,
-            "file_format": "PNG",
-            "color_mode": "RGB",
-            "film_transparent": false,
-        }),
-    )
-    .expect("render.configure failed");
-    assert_eq!(configured["engine"], "BLENDER_EEVEE");
-    assert_eq!(configured["resolution"][0], 320);
-
     // One warm EEVEE scene: all three preview modes on the 320x180 frame.
-    let workbench = handle_frame(
-        &mut ctx,
-        &json!({
+    let workbench = ok(
+        "render.frame",
+        json!({
             "preset": "workbench", "frame": 15, "width": 320, "height": 180,
             "samples": 1, "path": p("preview_workbench.png"), "inline_thumbnail": true
         }),
-    )
-    .expect("workbench preview failed");
+    );
     assert_eq!(workbench["width"], 320);
     assert_eq!(workbench["height"], 180);
     assert_eq!(
@@ -90,27 +67,25 @@ fn rs11_gpu_render_suite() {
         "inline thumbnail is not a base64 PNG"
     );
 
-    let eevee_fast = handle_frame(
-        &mut ctx,
-        &json!({
+    let eevee_fast = ok(
+        "render.frame",
+        json!({
             "preset": "eevee_fast", "frame": 15, "width": 320, "height": 180,
             "samples": 4, "path": p("preview_eevee_fast.png")
         }),
-    )
-    .expect("eevee_fast preview failed");
+    );
     assert_eq!(
         eevee_fast["stats"]["is_blank"], false,
         "EEVEE fast preview is blank"
     );
 
-    let eevee_full = handle_frame(
-        &mut ctx,
-        &json!({
+    let eevee_full = ok(
+        "render.frame",
+        json!({
             "preset": "eevee_full", "frame": 15, "width": 320, "height": 180,
             "samples": 4, "path": p("preview_eevee_full.png")
         }),
-    )
-    .expect("eevee_full preview failed");
+    );
     assert_eq!(
         eevee_full["stats"]["is_blank"], false,
         "EEVEE full preview is blank"
@@ -126,27 +101,25 @@ fn rs11_gpu_render_suite() {
     );
 
     // render.frame: tiny PNG (160x90) plus a JPEG variant with an inline thumbnail.
-    let frame = handle_frame(
-        &mut ctx,
-        &json!({
+    let frame = ok(
+        "render.frame",
+        json!({
             "frame": 15, "width": 160, "height": 90, "percentage": 100, "samples": 2,
-            "engine": "BLENDER_EEVEE", "simplify_subdiv": 0, "path": p("frame.png")
+            "engine": "BLENDER_EEVEE", "path": p("frame.png")
         }),
-    )
-    .expect("render.frame PNG failed");
+    );
     assert_eq!(frame["file_format"], "PNG");
     assert_eq!(frame["stats"]["is_blank"], false);
     assert_eq!(frame["width"], 160);
 
-    let jpeg = handle_frame(
-        &mut ctx,
-        &json!({
+    let jpeg = ok(
+        "render.frame",
+        json!({
             "frame": 15, "width": 160, "height": 90, "samples": 2,
-            "engine": "BLENDER_EEVEE", "simplify_subdiv": 0,
+            "engine": "BLENDER_EEVEE",
             "file_format": "JPEG", "path": p("frame_jpeg"), "inline_thumbnail": true
         }),
-    )
-    .expect("render.frame JPEG failed");
+    );
     assert_eq!(jpeg["file_format"], "JPEG");
     assert!(std::path::Path::new(jpeg["path"].as_str().unwrap()).is_file());
     assert!(
@@ -157,15 +130,14 @@ fn rs11_gpu_render_suite() {
     );
 
     // Contact sheet: six uniform stepped frames -> ONE ba_render_anim call.
-    let sheet = handle_contact_sheet(
-        &mut ctx,
-        &json!({
-            "count": 6, "frame_start": 1, "frame_end": 11,
+    let sheet = ok(
+        "render.contact_sheet",
+        json!({
+            "count": 6, "frame_start": 1, "frame_end": 11, "detail": true,
             "tile_width": 320, "tile_height": 180, "samples": 2,
             "preset": "eevee_fast", "path": p("sheet.png")
         }),
-    )
-    .expect("render.contact_sheet failed");
+    );
     assert_eq!(sheet["render_mode"], "anim");
     assert_eq!(sheet["frames"], json!([1, 3, 5, 7, 9, 11]));
     assert_eq!(sheet["anim_frames_rendered"], 6);
@@ -176,27 +148,28 @@ fn rs11_gpu_render_suite() {
     assert_eq!(sheet["stats"]["is_blank"], false);
 
     // Non-uniform key frames still use one anim call when the gcd stays tight.
-    let gcd_sheet = handle_contact_sheet(
-        &mut ctx,
-        &json!({
-            "frames": [1, 2, 4], "tile_width": 160, "tile_height": 90, "samples": 1,
+    let gcd_sheet = ok(
+        "render.contact_sheet",
+        json!({
+            "frames": [1, 2, 4], "detail": true,
+            "tile_width": 160, "tile_height": 90, "samples": 1,
             "preset": "workbench", "path": p("sheet_gcd.png")
         }),
-    )
-    .expect("gcd contact sheet failed");
+    );
     assert_eq!(gcd_sheet["render_mode"], "anim");
     assert_eq!(gcd_sheet["frames"], json!([1, 2, 4]));
 
     // Sequence: four stepped frames in one chunk -> ONE ba_render_anim call.
-    let seq = handle_sequence(
-        &mut ctx,
-        &json!({
+    eng.rna_set_str("scene.render.engine", "BLENDER_WORKBENCH")
+        .expect("scene engine");
+    let seq = ok(
+        "render.sequence",
+        json!({
             "frame_start": 1, "frame_end": 7, "frame_step": 2,
-            "out_dir": p("seq"), "chunk_size": 4,
-            "width": 160, "height": 90, "samples": 2, "engine": "BLENDER_WORKBENCH"
+            "out_dir": p("seq"), "chunk_size": 4, "detail": true,
+            "width": 160, "height": 90, "samples": 2
         }),
-    )
-    .expect("render.sequence failed");
+    );
     assert_eq!(seq["frames_rendered"], 4);
     assert_eq!(seq["chunks"].as_array().unwrap().len(), 1);
     assert_eq!(seq["chunks"][0]["frame_start"], 1);
@@ -208,16 +181,15 @@ fn rs11_gpu_render_suite() {
         .map(|o| o.status.success())
         .unwrap_or(false);
     if have_ffmpeg {
-        let seq_mp4 = handle_sequence(
-            &mut ctx,
-            &json!({
+        let seq_mp4 = ok(
+            "render.sequence",
+            json!({
                 "frame_start": 1, "frame_end": 5, "frame_step": 2,
                 "out_dir": p("seq_mp4"), "chunk_size": 3,
-                "width": 160, "height": 90, "samples": 1, "engine": "BLENDER_WORKBENCH",
+                "width": 160, "height": 90, "samples": 1,
                 "encode_mp4": "sequence.mp4", "fps": 12
             }),
-        )
-        .expect("render.sequence + ffmpeg failed");
+        );
         let video = seq_mp4["video_path"].as_str().expect("no video_path");
         assert!(std::path::Path::new(video).is_file());
         assert!(std::fs::metadata(video).unwrap().len() > 0);
@@ -236,20 +208,13 @@ fn rs11_gpu_render_suite() {
 
     // Cycles on the session's compute device (resolved at start) proves GPU rendering
     // end-to-end; scene.cycles.device is what selects it.
-    let cycles_cfg = handle_configure(
-        &mut ctx,
-        &json!({"engine": "CYCLES", "width": 160, "height": 90, "samples": 2}),
-    )
-    .expect("Cycles configure failed");
-    assert_eq!(cycles_cfg["engine"], "CYCLES");
-    let cycles_frame = handle_frame(
-        &mut ctx,
-        &json!({
+    let cycles_frame = ok(
+        "render.frame",
+        json!({
             "frame": 15, "width": 160, "height": 90, "percentage": 100, "samples": 2,
             "engine": "CYCLES", "path": p("cycles_optix.png")
         }),
-    )
-    .expect("Cycles OptiX frame failed");
+    );
     assert_eq!(
         cycles_frame["stats"]["is_blank"], false,
         "Cycles OptiX frame is blank"
@@ -258,13 +223,6 @@ fn rs11_gpu_render_suite() {
         "RS11_BENCH cycles_optix_160x90_ms={}",
         cycles_frame["render_ms"]
     );
-
-    // Leave the session on the production engine for downstream commands.
-    handle_configure(
-        &mut ctx,
-        &json!({"engine": "BLENDER_EEVEE", "width": 320, "height": 180, "samples": 4}),
-    )
-    .expect("restore EEVEE failed");
 
     let _ = std::fs::remove_dir_all(&out_dir);
 }

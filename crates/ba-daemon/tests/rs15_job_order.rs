@@ -2,12 +2,12 @@
 //!
 //! Covers BUG-4 from the tear 'jobs' MBT and the plane split it led to:
 //! * a scene command runs after every job queued before it: a background
-//!   object.set queued while another client's synchronous script.run occupies the
+//!   script.run queued while another client's synchronous script.run occupies the
 //!   actor is visible to a synchronous probe sent after it (the probe's request
 //!   used to overtake the job's wake-up in the actor channel);
 //! * control-plane commands (session.ping, job.status/list/cancel, config.get,
-//!   pool.status, session.shutdown) answer while a long job runs and others are
-//!   queued, instead of waiting behind the queue.
+//!   session.shutdown) answer while a long job runs and others are queued, instead
+//!   of waiting behind the queue.
 //!
 //! Blender can be initialised only once per process, so the daemon runs on the
 //! test's main thread and the scenario drives it from helper threads.
@@ -172,10 +172,10 @@ fn queued_write_is_visible(socket: &Path, trial: u32) -> bool {
     let key = format!("p{}", trial);
     let accepted = ok(
         b.call(
-            "object.set",
-            json!({"background": true, "name": "J0", "custom_props": {key.clone(): trial}}),
+            "script.run",
+            json!({"background": true, "code": format!("D.objects.get('J0')['{key}'] = {trial};\nreturn true;")}),
         ),
-        "background object.set",
+        "background script.run",
     );
     let job_id = job_id_from(&accepted);
     let raced = job_state(&mut b, &job_id) == "queued";
@@ -206,8 +206,11 @@ fn client_scenario(socket: &Path) {
     let registry = SpecRegistry::load_all();
     let mut client = Client::connect_retry(socket);
     ok(
-        client.call("object.create", json!({"type": "empty", "name": "J0"})),
-        "object.create",
+        client.call(
+            "script.run",
+            json!({"code": "const ob = D.objects.new('J0', null);\nC.scene.collection.objects.link(ob);\nreturn true;"}),
+        ),
+        "script.run",
     );
 
     // 1. Scene reads see writes queued before them.
@@ -241,9 +244,6 @@ fn client_scenario(socket: &Path) {
     control(&mut client, "job.list", json!({}));
     let config = control(&mut client, "config.get", json!({}));
     validate_result(&registry, "config.get", &config);
-    let pool = control(&mut client, "pool.status", json!({}));
-    assert_eq!(pool["session_id"], SESSION);
-    validate_result(&registry, "pool.status", &pool);
     let cancelled = control(&mut client, "job.cancel", json!({"job_id": long}));
     assert_eq!(cancelled["cancelled"], true, "{}", cancelled);
     let long_done = ok(
@@ -290,10 +290,7 @@ fn scene_requests_follow_queued_jobs_and_control_does_not_wait() {
         token: Some(TOKEN.to_string()),
         gpu: false,
         idle_shutdown: Some(Duration::from_secs(2)),
-        pool_index: Some(1),
-        owner_pid: None,
         config_path: Some(config_path),
-        prewarm_on_start: false,
         max_jobs_retained: 64,
         log_level: Some("error".to_string()),
     });

@@ -1,5 +1,5 @@
 //! RS-15 daemon end-to-end test: multi-client socket server, auth, config.*,
-//! pool.*, async jobs, FIFO ordering, live progress streaming, cancellation,
+//! async jobs, FIFO ordering, live progress streaming, cancellation,
 //! job.wait timeouts and idle shutdown.
 //!
 //! GPU-free by design: Blender is initialised with init_gpu = false and every job
@@ -216,10 +216,10 @@ fn client_scenario(socket: &Path, config_path: &Path) {
         "a GPU-free session says so and stays uninitialised"
     );
 
-    // --- config.get / set / reset ----------------------------------------
+    // --- config.get / set ------------------------------------------------
     let config = ok(keeper.call("config.get", json!({})), "config.get");
     assert_eq!(config["path"], config_path.to_string_lossy().as_ref());
-    assert_eq!(config["config"]["pool_size"], 0);
+    assert_eq!(config["config"]["gpu_slots"], 2);
     // The configured mode; whether this daemon has the GPU is session.ping gpu.enabled.
     assert_eq!(config["config"]["gpu"], "auto");
     assert_eq!(config["config"]["idle_shutdown_secs"], 600);
@@ -228,17 +228,17 @@ fn client_scenario(socket: &Path, config_path: &Path) {
     let set = ok(
         keeper.call(
             "config.set",
-            json!({ "key": "pool_size", "value": 3, "persist": true }),
+            json!({ "key": "gpu_slots", "value": 3, "persist": true }),
         ),
-        "config.set pool_size",
+        "config.set gpu_slots",
     );
-    assert_eq!(set["config"]["pool_size"], 3);
+    assert_eq!(set["config"]["gpu_slots"], 3);
     assert_eq!(set["persisted"], true);
     assert_eq!(set["path"], config_path.to_string_lossy().as_ref());
     let on_disk: Value =
         serde_json::from_str(&fs::read_to_string(config_path).expect("config written"))
             .expect("config JSON");
-    assert_eq!(on_disk["pool_size"], 3);
+    assert_eq!(on_disk["gpu_slots"], 3);
     let mode = fs::metadata(config_path).unwrap().permissions().mode() & 0o777;
     assert_eq!(mode, 0o600, "config file must be 0600");
 
@@ -261,93 +261,37 @@ fn client_scenario(socket: &Path, config_path: &Path) {
         "config.set without persist: true must leave the file byte-identical"
     );
 
-    let invalid = keeper.call("config.set", json!({ "pool_size": 999 }));
+    let invalid = keeper.call("config.set", json!({ "gpu_slots": 999 }));
     assert_eq!(err_code(invalid), ErrorCode::ValidationError);
     let unknown_key = keeper.call("config.set", json!({ "nope": 1 }));
     assert_eq!(err_code(unknown_key), ErrorCode::ValidationError);
     let unknown_config = keeper.call("config.set", json!({ "key": "nope", "value": 1 }));
     assert_eq!(err_code(unknown_config), ErrorCode::ValidationError);
 
-    let reset = ok(
-        keeper.call(
-            "config.reset",
-            json!({ "keys": ["pool_size"], "persist": false }),
-        ),
-        "config.reset",
-    );
-    assert_eq!(reset["config"]["pool_size"], 0);
-    assert_eq!(reset["config"]["default_engine"], "BLENDER_WORKBENCH");
-    assert_eq!(reset["persisted"], false);
-
-    // Every documented config.set / config.reset example must work through the
-    // real daemon front door. Regression: config.set documents a "values" object
-    // of several keys at once, which used to be rejected as Unknown config key.
+    // Every documented config.set example must work through the real daemon front
+    // door. Regression: config.set documents a "values" object of several keys at
+    // once, which used to be rejected as Unknown config key.
     let specs = ba_spec::SpecRegistry::load_all();
-    for cmd in ["config.set", "config.reset"] {
-        let spec = specs
-            .get(cmd)
-            .unwrap_or_else(|| panic!("missing spec for {cmd}"));
-        for (index, example) in spec.examples.iter().enumerate() {
-            let what = format!("{cmd} documented example {index}: {}", example.params);
-            let result = ok(keeper.call(cmd, example.params.clone()), &what);
-            if cmd == "config.set" {
-                let updated = result["updated"]
-                    .as_array()
-                    .unwrap_or_else(|| panic!("{what}: 'updated' must be an array: {result}"));
-                let documented = example
-                    .params
-                    .get("values")
-                    .and_then(Value::as_object)
-                    .or_else(|| example.params.get("config").and_then(Value::as_object));
-                if let Some(values) = documented {
-                    let mut expected: Vec<&str> = values.keys().map(String::as_str).collect();
-                    let mut got: Vec<&str> = updated.iter().filter_map(Value::as_str).collect();
-                    expected.sort_unstable();
-                    got.sort_unstable();
-                    assert_eq!(got, expected, "{what}: 'updated' must list the keys set");
-                }
-            } else {
-                let reset = result["reset"]
-                    .as_array()
-                    .unwrap_or_else(|| panic!("{what}: 'reset' must be an array: {result}"));
-                match example.params.get("keys").and_then(Value::as_array) {
-                    Some(keys) => {
-                        let expected: Vec<&str> = keys.iter().filter_map(Value::as_str).collect();
-                        let got: Vec<&str> = reset.iter().filter_map(Value::as_str).collect();
-                        assert_eq!(got, expected, "{what}: 'reset' must list the keys reset");
-                    }
-                    None => assert_eq!(
-                        reset.len(),
-                        ba_commands::handlers::config::KEYS.len(),
-                        "{what}: resetting every key must list every key"
-                    ),
-                }
-            }
+    let spec = specs.get("config.set").expect("config.set spec");
+    for (index, example) in spec.examples.iter().enumerate() {
+        let what = format!("config.set documented example {index}: {}", example.params);
+        let result = ok(keeper.call("config.set", example.params.clone()), &what);
+        let updated = result["updated"]
+            .as_array()
+            .unwrap_or_else(|| panic!("{what}: 'updated' must be an array: {result}"));
+        let documented = example
+            .params
+            .get("values")
+            .and_then(Value::as_object)
+            .or_else(|| example.params.get("config").and_then(Value::as_object));
+        if let Some(values) = documented {
+            let mut expected: Vec<&str> = values.keys().map(String::as_str).collect();
+            let mut got: Vec<&str> = updated.iter().filter_map(Value::as_str).collect();
+            expected.sort_unstable();
+            got.sort_unstable();
+            assert_eq!(got, expected, "{what}: 'updated' must list the keys set");
         }
     }
-
-    // --- pool -------------------------------------------------------------
-    let pool = ok(keeper.call("pool.status", json!({})), "pool.status");
-    assert_eq!(pool["gpu"], false, "daemon must honour gpu = false");
-    assert_eq!(pool["worker_index"], 1);
-    assert_eq!(pool["role"], "worker");
-    assert_eq!(pool["size"], 0);
-    assert_eq!(pool["prewarmed"], false);
-
-    // This daemon is pool slot 1: workers run no pools of their own (pool_workers.rs
-    // covers a session daemon's real workers).
-    let refused = keeper.call("pool.scale", json!({ "size": 4 }));
-    assert_eq!(err_code(refused), ErrorCode::InvalidState);
-    let too_big = keeper.call("pool.scale", json!({ "size": 65 }));
-    assert_eq!(err_code(too_big), ErrorCode::ValidationError);
-
-    // Prewarm must refuse to touch the GPU in a gpu = false daemon.
-    let prewarm = ok(
-        keeper.call("pool.prewarm", json!({ "frames": 1 })),
-        "pool.prewarm (gpu disabled)",
-    );
-    assert_eq!(prewarm["prewarmed"], false);
-    assert_eq!(prewarm["reason"], "gpu_disabled");
 
     // --- jobs: empty queue ------------------------------------------------
     let empty = ok(keeper.call("job.list", json!({})), "job.list");
@@ -684,7 +628,7 @@ fn client_scenario(socket: &Path, config_path: &Path) {
     assert!(info["command_count"].as_u64().unwrap() >= 1);
     assert!(
         info["registered_commands"].as_u64().unwrap() >= 10,
-        "session handlers + config/job/pool handlers must be registered"
+        "session handlers + config/job handlers must be registered"
     );
     // The daemon reports the commit it was built from and the loaded lib's patch record.
     let build = &info["build"];
@@ -756,10 +700,7 @@ fn rs15_daemon_end_to_end_without_gpu() {
         token: Some(TOKEN.to_string()),
         gpu: false,
         idle_shutdown: Some(Duration::from_secs(2)),
-        pool_index: Some(1),
-        owner_pid: None,
         config_path: Some(config_path),
-        prewarm_on_start: false,
         max_jobs_retained: 64,
         log_level: Some("error".to_string()),
     });

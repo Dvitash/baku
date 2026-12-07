@@ -1,8 +1,10 @@
-//! GPU: a warm EEVEE/Workbench render after a sample-count change (render.configure, the
+//! GPU: a warm EEVEE/Workbench render after a sample-count change (the scene's samples, the
 //! render.frame samples override and the restore after it) equals a cold render of the same saved
 //! state, and a Cycles render after an EEVEE detour with changed samples is not stale either.
 //!
 //! Run with the GPU free: cargo test -p ba-commands --test gpu_persistent_samples -- --ignored
+
+#![cfg(feature = "script")]
 
 use ba_commands::{HandlerRegistry, SessionState};
 use ba_protocol::BaConfig;
@@ -13,6 +15,52 @@ use std::path::Path;
 
 /// The command runner the helpers take.
 type OkFn<'a> = dyn FnMut(&str, Value) -> Value + 'a;
+
+/// The scene every comparison starts from: EEVEE at 8 samples with the Cycles fallback settings,
+/// a camera looking at the origin, a monkey and a point light.
+const SCENE: &str = r#"
+const sc = C.scene;
+sc.render.engine = 'BLENDER_EEVEE';
+sc.eevee.taa_render_samples = 8;
+sc.cycles.samples = 8;
+sc.cycles.use_denoising = false;
+sc.cycles.seed = 0;
+sc.render.dither_intensity = 0.0;
+sc.view_settings.view_transform = 'Standard';
+const look = (ob, at) => {
+  const d = Vector(at).sub(ob.location);
+  const back = d.mul(-1 / d.length);
+  const right = Vector([0, 0, 1]).cross(back).normalized();
+  const up = back.cross(right);
+  ob.rotation_euler = Matrix([[right.x, up.x, back.x], [right.y, up.y, back.y], [right.z, up.z, back.z]]).to_euler('XYZ').toArray();
+};
+const cam = D.objects.new('Cam', D.cameras.new('Cam'));
+sc.collection.objects.link(cam);
+cam.location = [5.0, -5.0, 3.5];
+look(cam, [0, 0, 0]);
+sc.camera = cam;
+await bpy.ops.mesh.primitive_monkey_add();
+C.active_object.name = 'Base';
+const key = D.lights.new('Key', 'POINT');
+const keyObject = D.objects.new('Key', key);
+sc.collection.objects.link(keyObject);
+key.energy = 800.0;
+keyObject.location = [3.0, -2.0, 4.0];
+if (!sc.world) sc.world = D.worlds.new('World');
+sc.world.use_nodes = true;
+const background = sc.world.node_tree.nodes.get('Background');
+background.inputs.get('Color').default_value = [0.05, 0.06, 0.08, 1];
+background.inputs.get('Strength').default_value = 1.0;
+return true;
+"#;
+
+/// render.configure's samples write both engines' sample counts.
+const SET_SAMPLES: &str =
+    "C.scene.eevee.taa_render_samples = %samples%; C.scene.cycles.samples = %samples%;";
+
+fn samples(n: i32) -> String {
+    SET_SAMPLES.replace("%samples%", &n.to_string())
+}
 
 fn read_rgba(path: &Path) -> Vec<u8> {
     image::open(path)
@@ -46,29 +94,11 @@ fn gpu_warm_render_after_samples_change_equals_cold() {
             .to_string_lossy()
             .into_owned()
     };
+    let script =
+        |ok: &mut OkFn<'_>, code: &str| -> Value { ok("script.run", json!({"code": code})) };
 
     ok("session.reset", json!({"width": 48, "height": 27}));
-    ok(
-        "render.configure",
-        json!({"engine": "BLENDER_EEVEE", "samples": 8, "view_transform": "Standard"}),
-    );
-    for (path, value) in [
-        ("scene.cycles.use_denoising", json!(false)),
-        ("scene.cycles.seed", json!(0)),
-        ("scene.render.dither_intensity", json!(0.0)),
-    ] {
-        ok("rna.set", json!({"path": path, "value": value}));
-    }
-    ok(
-        "camera.configure",
-        json!({"name": "Cam", "location": [5.0, -5.0, 3.5], "look_at": [0.0, 0.0, 0.0], "set_active": true}),
-    );
-    ok("object.create", json!({"type": "monkey", "name": "Base"}));
-    ok(
-        "light.configure",
-        json!({"name": "Key", "light_type": "POINT", "energy": 800.0, "location": [3.0, -2.0, 4.0]}),
-    );
-    ok("world.configure", json!({"color": [0.05, 0.06, 0.08]}));
+    script(&mut ok, SCENE);
 
     let mut failures = Vec::new();
     let mut compare_cold = |ok: &mut OkFn<'_>, label: &str, engine: &str, frame_params: Value| {
@@ -104,12 +134,12 @@ fn gpu_warm_render_after_samples_change_equals_cold() {
             p["path"] = json!(out);
             ok("render.frame", p);
         };
-        // render.configure samples change.
+        // samples change.
         frame(&mut ok, json!({}), png(&format!("{engine}_cfg_before")));
-        ok("render.configure", json!({"samples": 1}));
+        script(&mut ok, &samples(1));
         frame(&mut ok, json!({}), png(&format!("{engine}_cfg_warm")));
         compare_cold(&mut ok, &format!("{engine}_cfg"), engine, json!({}));
-        ok("render.configure", json!({"samples": 8}));
+        script(&mut ok, &samples(8));
         // Override, then the restore.
         frame(&mut ok, json!({}), png(&format!("{engine}_ovr_before")));
         frame(
@@ -131,10 +161,7 @@ fn gpu_warm_render_after_samples_change_equals_cold() {
         "render.frame",
         json!({"engine": "BLENDER_WORKBENCH", "frame": 1, "path": png("wb_aa_before")}),
     );
-    ok(
-        "rna.set",
-        json!({"path": "scene.display.render_aa", "value": "OFF"}),
-    );
+    script(&mut ok, "C.scene.display.render_aa = 'OFF'; return true;");
     ok(
         "render.frame",
         json!({"engine": "BLENDER_WORKBENCH", "frame": 1, "path": png("wb_aa_warm")}),
@@ -142,7 +169,7 @@ fn gpu_warm_render_after_samples_change_equals_cold() {
     compare_cold(&mut ok, "wb_aa", "BLENDER_WORKBENCH", json!({}));
 
     // Cycles at 4 spp, an EEVEE detour while samples drop to 1, Cycles again.
-    ok("render.configure", json!({"samples": 4}));
+    script(&mut ok, &samples(4));
     ok(
         "render.frame",
         json!({"engine": "CYCLES", "frame": 1, "path": png("mix_before")}),
@@ -151,7 +178,7 @@ fn gpu_warm_render_after_samples_change_equals_cold() {
         "render.frame",
         json!({"engine": "BLENDER_EEVEE", "frame": 1, "path": png("mix_eevee")}),
     );
-    ok("render.configure", json!({"samples": 1}));
+    script(&mut ok, &samples(1));
     ok(
         "render.frame",
         json!({"engine": "BLENDER_EEVEE", "frame": 1, "path": png("mix_eevee2")}),

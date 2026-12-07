@@ -446,7 +446,17 @@ fn animated_writes_need_keyframes() {
             return;
         }
         let mut s = Session::new(eng, "teartest-step1-rna-anim");
-        s.ok("object.create", json!({"type": "cube", "name": "Roll"}));
+        s.run(
+            r#"
+            const me = D.meshes.new("RollMe");
+            me.from_pydata([[-1, -1, -1], [1, -1, -1], [1, 1, -1], [-1, 1, -1],
+                            [-1, -1, 1], [1, -1, 1], [1, 1, 1], [-1, 1, 1]], [],
+                           [[0, 1, 2, 3], [4, 7, 6, 5], [0, 4, 5, 1], [1, 5, 6, 2],
+                            [2, 6, 7, 3], [3, 7, 4, 0]]);
+            C.scene.collection.objects.link(D.objects.new("Roll", me));
+            return "made";
+            "#,
+        );
 
         // The keyframe first, so a curve animates location from here on.
         let out = s.run(
@@ -904,7 +914,13 @@ fn the_gallium_review_fixes_stay_fixed() {
             const arm = D.armatures.new("gal_arm");
             const rig = D.objects.new("gal_rig", arm);
             C.scene.collection.objects.link(rig);
-            await ba.armature.bones({object: "gal_rig", bones: [{name: "Bone", head: [0, 0, 0], tail: [0, 0, 1]}]});
+            C.view_layer.objects.active = rig;
+            rig.select_set(true);
+            await bpy.ops.object.mode_set({mode: "EDIT"}, {object: rig});
+            const galBone = arm.edit_bones.new("Bone");
+            galBone.head = [0, 0, 0];
+            galBone.tail = [0, 0, 1];
+            await bpy.ops.object.mode_set({mode: "OBJECT"}, {object: rig});
             const bone = rig.pose.bones.get("Bone");
             bone["ctrl"] = 0.5;
             bone.keyframe_insert('["ctrl"]', -1, 1);

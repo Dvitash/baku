@@ -2,6 +2,8 @@
 //! cut to exactly the frames' length at the scene's rational frame rate (fps / fps_base), checked
 //! with ffprobe. Cycles CPU at 32x18, so it runs without a GPU; needs ffmpeg and ffprobe on PATH.
 
+#![cfg(feature = "script")]
+
 use ba_commands::{HandlerRegistry, SessionState};
 use ba_protocol::{BaConfig, CommandError, ErrorCode};
 use ba_spec::SpecRegistry;
@@ -10,14 +12,13 @@ use serde_json::{Value, json};
 use std::path::Path;
 
 const SCENE: &str = r#"
-import bpy
-sc = bpy.context.scene
-bpy.ops.mesh.primitive_cube_add()
-cam = bpy.data.objects.new("Cam", bpy.data.cameras.new("Cam"))
-sc.collection.objects.link(cam)
-cam.location = (4, -4, 3)
-cam.rotation_euler = (1.1, 0, 0.785)
-sc.camera = cam
+const sc = C.scene;
+bpy.ops.mesh.primitive_cube_add();
+const cam = D.objects.new("Cam", D.cameras.new("Cam"));
+sc.collection.objects.link(cam);
+cam.location = [4, -4, 3];
+cam.rotation_euler = [1.1, 0, 0.785];
+sc.camera = cam;
 "#;
 
 /// A mono 16-bit PCM WAV of `seconds` of a 440 Hz tone.
@@ -91,17 +92,16 @@ fn audio_is_muxed_frame_exact_at_the_scene_frame_rate() {
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
         call("session.reset", json!({"width": 32, "height": 18})).unwrap();
-        let setup = eng.python_exec(SCENE).expect("scene setup");
-        assert!(!setup.contains("Traceback"), "scene setup failed: {setup}");
+        call("script.run", json!({"code": SCENE})).unwrap();
         call(
-            "render.configure",
-            json!({"engine": "CYCLES", "samples": 1}),
+            "script.run",
+            json!({"code": "C.scene.render.engine = 'CYCLES'\nC.scene.cycles.samples = 1"}),
         )
         .unwrap();
         // 23.976 fps: 12 frames last 12 * 1001 / 24000 s.
         call(
-            "rna.set",
-            json!({"path": "scene.render.fps_base", "value": 1.001}),
+            "script.run",
+            json!({"code": "C.scene.render.fps_base = 1.001"}),
         )
         .unwrap();
         let expected = 12.0 * 1001.0 / 24000.0;

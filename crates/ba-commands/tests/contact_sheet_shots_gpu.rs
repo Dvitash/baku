@@ -5,6 +5,8 @@
 //!
 //! cargo test -p ba-commands --test contact_sheet_shots_gpu -- --ignored --test-threads=1
 
+#![cfg(feature = "script")]
+
 use ba_commands::{HandlerRegistry, SessionState};
 use ba_protocol::BaConfig;
 use ba_spec::SpecRegistry;
@@ -14,27 +16,26 @@ use std::path::Path;
 
 /// Three lit, differently coloured cubes far apart and a camera looking at each.
 const SCENE: &str = r#"
-import bpy
-sc = bpy.context.scene
-for o in list(bpy.data.objects):
-    bpy.data.objects.remove(o, do_unlink=True)
-for name, x, color in [("R", 0, (0.8, 0.1, 0.1, 1)), ("G", 100, (0.1, 0.8, 0.1, 1)), ("B", 200, (0.1, 0.1, 0.8, 1))]:
-    bpy.ops.mesh.primitive_cube_add(location=(x, 0, 0))
-    ob = bpy.context.object
-    ob.name = name
-    mat = bpy.data.materials.new(name)
-    mat.diffuse_color = color
-    mat.node_tree.nodes["Principled BSDF"].inputs["Base Color"].default_value = color
-    ob.data.materials.append(mat)
-    cam = bpy.data.objects.new("Cam" + name, bpy.data.cameras.new("Cam" + name))
-    sc.collection.objects.link(cam)
-    cam.location = (x + 4, -4, 3)
-    cam.rotation_euler = (1.1, 0, 0.785)
-    light = bpy.data.objects.new("Sun" + name, bpy.data.lights.new("Sun" + name, "SUN"))
-    sc.collection.objects.link(light)
-sc.camera = bpy.data.objects["CamR"]
-sc.frame_start, sc.frame_end = 1, 30
-sc.view_settings.view_transform = 'Standard'
+const sc = C.scene;
+for (const o of [...D.objects]) D.objects.remove(o, {do_unlink: true});
+for (const [name, x, color] of [["R", 0, [0.8, 0.1, 0.1, 1]], ["G", 100, [0.1, 0.8, 0.1, 1]], ["B", 200, [0.1, 0.1, 0.8, 1]]]) {
+  bpy.ops.mesh.primitive_cube_add({location: [x, 0, 0]});
+  const ob = C.active_object;
+  ob.name = name;
+  const mat = D.materials.new(name);
+  mat.diffuse_color = color;
+  mat.node_tree.nodes["Principled BSDF"].inputs["Base Color"].default_value = color;
+  ob.data.materials.append(mat);
+  const cam = D.objects.new("Cam" + name, D.cameras.new("Cam" + name));
+  sc.collection.objects.link(cam);
+  cam.location = [x + 4, -4, 3];
+  cam.rotation_euler = [1.1, 0, 0.785];
+  sc.collection.objects.link(D.objects.new("Sun" + name, D.lights.new("Sun" + name, "SUN")));
+}
+sc.camera = D.objects.get("CamR");
+sc.frame_start = 1;
+sc.frame_end = 30;
+sc.view_settings.view_transform = "Standard";
 "#;
 
 fn rgb(path: &Path) -> image::RgbImage {
@@ -65,18 +66,15 @@ fn shot_sheet_defaults_to_eevee_fast_and_reuses_tiles_exactly() {
     let dir = std::env::temp_dir().join(format!("ba_shots_gpu_{}", std::process::id()));
     std::fs::create_dir_all(&dir).unwrap();
     ok("session.reset", json!({"width": 320, "height": 180}));
-    let setup = eng.python_exec(SCENE).expect("scene setup");
-    assert!(!setup.contains("Traceback"), "{setup}");
-    for (name, frame, cam) in [
-        ("wide", 1, "CamR"),
-        ("mid", 11, "CamG"),
-        ("close", 21, "CamB"),
-    ] {
-        ok(
-            "marker.add",
-            json!({"name": name, "frame": frame, "camera": cam}),
-        );
-    }
+    ok("script.run", json!({"code": SCENE}));
+    ok(
+        "script.run",
+        json!({"code": r#"
+for (const [name, frame, cam] of [["wide", 1, "CamR"], ["mid", 11, "CamG"], ["close", 21, "CamB"]]) {
+  C.scene.timeline_markers.new(name, {frame: frame}).camera = D.objects.get(cam);
+}
+"#}),
+    );
     let sheet = |ok: &mut dyn FnMut(&str, Value) -> Value, name: &str, cache: bool| {
         let out = dir.join(format!("{name}.png"));
         let result = ok(
@@ -95,8 +93,8 @@ fn shot_sheet_defaults_to_eevee_fast_and_reuses_tiles_exactly() {
     assert_eq!(warm_img.as_raw(), cold_img.as_raw());
 
     ok(
-        "object.transform",
-        json!({"name": "CamG", "location": [103, -4.5, 3]}),
+        "script.run",
+        json!({"code": "D.objects.get('CamG').location = [103, -4.5, 3]"}),
     );
     let (one, one_img) = sheet(&mut ok, "one", true);
     assert_eq!(one["cache"]["tiles_rendered"], 1, "{one}");

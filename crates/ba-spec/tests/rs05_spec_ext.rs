@@ -9,33 +9,22 @@ use ba_spec::schema::CommandSpec;
 use ba_spec::{SpecRegistry, validate_params};
 use serde_json::Value;
 
-/// (command, category, mutating, returns_image) for every RS-05 command.
+/// (command, category, mutating, returns_image) for every RS-05 command still kept: the
+/// render, bake, asset and schema families. rig.*, render.configure, compositor.*,
+/// python.run_file, addon.* and the rna/ops escape hatches were deleted; script.run and
+/// the bpy binding replace them.
 const EXPECTED: &[(&str, &str, bool, bool)] = &[
-    ("rig.define_controls", "rig", true, false),
-    ("rig.drive", "rig", true, false),
-    ("rig.undrive", "rig", true, false),
-    ("render.configure", "render", true, false),
     ("render.frame", "render", false, true),
     ("render.contact_sheet", "render", false, true),
     ("render.sequence", "render", false, false),
     ("bake.physics", "bake", true, false),
     ("bake.clear", "bake", true, false),
-    ("compositor.configure", "compositor", true, false),
-    ("compositor.apply", "compositor", true, false),
     ("asset.library", "asset", false, false),
     ("asset.load", "asset", true, false),
     ("asset.catalog", "asset", false, false),
     ("asset.export", "asset", false, false),
     ("schema.search", "schema", false, false),
     ("schema.describe", "schema", false, false),
-    ("python.run_file", "python", true, false),
-    ("addon.list", "addon", false, false),
-    ("addon.enable", "addon", true, false),
-    ("addon.disable", "addon", true, false),
-    ("addon.install", "addon", true, false),
-    ("rna.get", "escape", false, false),
-    ("rna.set", "escape", true, false),
-    ("ops.call", "escape", true, false),
 ];
 
 fn rs05_specs() -> Vec<CommandSpec> {
@@ -291,56 +280,6 @@ fn rs05_render_preview_semantics() {
 }
 
 #[test]
-fn rs05_configure_covers_every_engine_and_no_device_of_its_own() {
-    let registry = SpecRegistry::load_all();
-    let configure = registry.get("render.configure").expect("render.configure");
-    let engine = param_property(configure, "engine");
-    assert_eq!(
-        engine.get("enum"),
-        Some(&serde_json::json!([
-            "BLENDER_EEVEE",
-            "BLENDER_WORKBENCH",
-            "CYCLES"
-        ]))
-    );
-    // scene.cycles.device is the one spelling for the processor a Cycles render uses, and
-    // config.cycles_device for the compute device type: render.configure has neither.
-    assert!(
-        configure.params_schema["properties"]
-            .get("cycles_device")
-            .is_none(),
-        "render.configure must not take a device of its own"
-    );
-}
-
-#[test]
-fn rs05_python_timeout_is_not_capped_at_60_seconds() {
-    let registry = SpecRegistry::load_all();
-    {
-        let name = "python.run_file";
-        let spec = registry.get(name).expect(name);
-        let timeout = param_property(spec, "timeout_ms");
-        let maximum = timeout.get("maximum").and_then(|v| v.as_u64()).unwrap();
-        assert!(
-            maximum >= 3_600_000,
-            "{name}: timeout max {maximum} ms is too small; long scripts must be possible"
-        );
-        assert_eq!(timeout.get("minimum"), Some(&serde_json::json!(1)));
-    }
-}
-
-#[test]
-fn rs05_rig_driver_guard_defaults_off() {
-    let registry = SpecRegistry::load_all();
-    let drive = registry.get("rig.drive").expect("rig.drive");
-    let allow = param_property(drive, "allow_python_expr");
-    assert_eq!(allow.get("type"), Some(&serde_json::json!("boolean")));
-    assert_eq!(allow.get("default"), Some(&serde_json::json!(false)));
-    let undrive = registry.get("rig.undrive").expect("rig.undrive");
-    assert!(param_property(undrive, "all").get("type").is_some());
-}
-
-#[test]
 fn rs05_asset_export_formats_match_contract() {
     let registry = SpecRegistry::load_all();
     let export = registry.get("asset.export").expect("asset.export");
@@ -372,24 +311,6 @@ fn rs05_asset_export_formats_match_contract() {
     assert!(
         registry.get("asset.import").is_none(),
         "asset.import is gone"
-    );
-}
-
-#[test]
-fn rs05_addon_install_requires_a_source() {
-    let registry = SpecRegistry::load_all();
-    let install = registry.get("addon.install").expect("addon.install");
-    // Only local files install: no repository params the handler would ignore.
-    assert_eq!(
-        install.params_schema.get("required"),
-        Some(&serde_json::json!(["path"]))
-    );
-    for gone in ["package", "repo"] {
-        assert!(install.params_schema["properties"].get(gone).is_none());
-    }
-    assert_eq!(
-        install.params_schema.get("additionalProperties"),
-        Some(&serde_json::json!(false))
     );
 }
 
@@ -452,25 +373,4 @@ fn rs05_specs_serialize_round_trip() {
         assert_eq!(decoded.mutating, spec.mutating);
         assert_eq!(decoded.returns_image, spec.returns_image);
     }
-}
-
-#[test]
-fn rs05_escape_and_python_commands_exist() {
-    let registry = SpecRegistry::load_all();
-    // v2 name: python.run_file, not the old script.exec.
-    assert!(registry.get("python.run_file").is_some());
-    assert!(
-        registry.get("script.exec").is_none(),
-        "python.run_file supersedes script.exec"
-    );
-    for name in ["rna.get", "rna.set", "ops.call"] {
-        assert!(registry.get(name).is_some(), "{name}");
-    }
-    let ops = registry.get("ops.call").expect("ops.call");
-    assert!(
-        param_property(ops, "context_override")
-            .get("properties")
-            .is_some()
-    );
-    assert!(param_property(ops, "args").get("type").is_some());
 }

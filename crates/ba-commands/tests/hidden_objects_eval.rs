@@ -1,8 +1,10 @@
 //! Viewport-hidden objects (hide_viewport) are skipped by the viewport depsgraph, so their
-//! evaluated transform went stale. scene.object_inspect (world_matrix, world_bbox), scene.inspect
-//! include_bounds, geonodes.inspect evaluated bounds and object_inspect rows (objects/frames) report the current state
-//! of hidden objects, of children of hidden parents and of objects constrained to hidden
-//! targets, and the hidden objects stay hidden. GPU-free.
+//! evaluated transform went stale. scene.object_inspect (world_matrix, world_bbox, evaluated
+//! rows) and scene.inspect include_bounds report the current state of hidden objects, of
+//! children of hidden parents and of objects constrained to hidden targets, and the hidden
+//! objects stay hidden. GPU-free.
+//! The scene is built through script.run's bpy binding, so this needs the crate's `script` feature.
+#![cfg(feature = "script")]
 
 use ba_commands::{HandlerRegistry, SessionState};
 use ba_protocol::BaConfig;
@@ -17,62 +19,52 @@ fn close(a: &Value, b: f64, what: &str) {
     assert!((v - b).abs() < 1e-4, "{what}: {v} != {b}");
 }
 
+const BUILD: &str = r#"function cube(name) {
+  const me = D.meshes.new(name);
+  me.from_pydata([[-1,-1,-1],[1,-1,-1],[1,1,-1],[-1,1,-1],[-1,-1,1],[1,-1,1],[1,1,1],[-1,1,1]], [], [[0,3,2,1],[4,5,6,7],[0,1,5,4],[1,2,6,5],[2,3,7,6],[3,0,4,7]]);
+  const ob = D.objects.new(name, me);
+  C.scene.collection.objects.link(ob);
+  return ob;
+}
+// H: a hidden cube moved after hiding. P: hidden parent of a visible child K.
+// T: hidden target of K2's COPY_LOCATION.
+const H = cube('H');
+const P = D.objects.new('P', null);
+C.scene.collection.objects.link(P);
+const K = cube('K');
+K.parent = P;
+K.location = [0, 2, 0];
+const T = D.objects.new('T', null);
+C.scene.collection.objects.link(T);
+const K2 = cube('K2');
+K2.constraints.new('COPY_LOCATION').target = T;
+for (const name of ['H', 'P', 'T']) D.objects.get(name).hide_viewport = true;
+return D.objects.length;"#;
+
 #[test]
 fn hidden_objects_report_current_world_state() {
     let eng = BlenderEngine::init_default(false).expect("ba_init failed");
     let handlers = HandlerRegistry::new();
     let specs = SpecRegistry::load_all();
     let mut state = SessionState::new("teartest-fix-shim-linked-hidden");
-    let mut cfg = BaConfig::default();
+    let mut cfg = BaConfig {
+        gpu: ba_protocol::GpuMode::Off,
+        cycles_device: "CPU".into(),
+        ..BaConfig::default()
+    };
     let mut ok = |cmd: &str, params: Value| -> Value {
         handlers
             .dispatch(cmd, &params, &eng, &mut state, &mut cfg, &specs)
             .unwrap_or_else(|e| panic!("{cmd} {params} failed: {e:?}"))
     };
     ok("session.reset", json!({}));
+    ok("script.run", json!({"code": BUILD}));
 
-    // H: a hidden cube moved after hiding. P: hidden parent of a visible child K.
-    // T: hidden target of K2's COPY_LOCATION.
-    ok("object.create", json!({"type": "cube", "name": "H"}));
-    ok("object.create", json!({"type": "empty", "name": "P"}));
-    ok(
-        "object.create",
-        json!({"type": "cube", "name": "K", "parent": "P", "location": [0.0, 2.0, 0.0]}),
-    );
-    ok("object.create", json!({"type": "empty", "name": "T"}));
-    ok("object.create", json!({"type": "cube", "name": "K2"}));
-    ok(
-        "constraint.add",
-        json!({"object": "K2", "type": "COPY_LOCATION", "target": "T"}),
-    );
-    // A pass-through Geometry Nodes modifier on H for geonodes.inspect's evaluated bounds.
-    ok(
-        "modifier.add",
-        json!({"object": "H", "type": "NODES", "name": "GN"}),
-    );
-    ok(
-        "geonodes.apply",
-        json!({"object": "H", "modifier": "GN", "node_group": "Pass",
-               "interface_inputs": [{"name": "Geometry", "socket_type": "NodeSocketGeometry"}],
-               "interface_outputs": [{"name": "Geometry", "socket_type": "NodeSocketGeometry"}],
-               "links": [{"from": "Group Input.Geometry", "to": "Group Output.Geometry"}]}),
-    );
-    for name in ["H", "P", "T"] {
-        ok("object.set", json!({"name": name, "hide_viewport": true}));
-    }
     // Inspect once while hidden so the evaluated copies exist, then move the hidden objects.
     ok("scene.inspect", json!({"include_bounds": true}));
     ok(
-        "object.transform",
-        json!({"name": "H", "location": [3.0, 0.0, 0.0]}),
-    );
-    ok(
-        "object.transform",
-        json!({"name": "P", "location": [0.0, 0.0, 5.0]}),
-    );
-    ok(
-        "object.transform",
-        json!({"name": "T", "location": [-4.0, 1.0, 0.0]}),
+        "script.run",
+        json!({"code": "D.objects.get('H').location = [3, 0, 0]; D.objects.get('P').location = [0, 0, 5]; D.objects.get('T').location = [-4, 1, 0]; return 1"}),
     );
 
     // scene.object_inspect: world matrix and bounds.
@@ -121,14 +113,6 @@ fn hidden_objects_report_current_world_state() {
         "inspect K2 bbox center x",
     );
 
-    // geonodes.inspect evaluated bounds of the hidden object.
-    let gn = ok("geonodes.inspect", json!({"object": "H", "modifier": "GN"}));
-    close(
-        &gn["evaluated"]["world_bbox"]["center"][0],
-        3.0,
-        "geonodes H bbox center x",
-    );
-
     // scene.object_inspect evaluated rows.
     let pose = ok(
         "scene.object_inspect",
@@ -149,29 +133,34 @@ fn hidden_objects_report_current_world_state() {
 
     // Inspecting hidden objects leaves warm renders correct: render, inspect, render again.
     ok(
-        "render.configure",
-        json!({"engine": "CYCLES", "samples": 2, "width": 32, "height": 18}),
-    );
-    ok(
-        "rna.set",
-        json!({"path": "scene.cycles.use_denoising", "value": false}),
-    );
-    ok(
-        "camera.configure",
-        json!({"name": "Cam", "location": [6.0, -8.0, 6.0], "look_at": [0.0, 0.0, 1.0], "set_active": true}),
+        "script.run",
+        json!({"code": r#"const aim = D.objects.new('Aim', null);
+        C.scene.collection.objects.link(aim);
+        aim.location = [0, 0, 1];
+        const cam = D.objects.new('Cam', D.cameras.new('Cam'));
+        C.scene.collection.objects.link(cam);
+        cam.location = [6, -8, 6];
+        const dir = Vector([0, 0, 1]).sub(Vector([6, -8, 6]));
+        cam.rotation_euler = dir.to_track_quat('-Z', 'Y').to_euler().toArray();
+        C.scene.camera = cam;
+        C.scene.render.engine = 'CYCLES';
+        C.scene.cycles.device = 'CPU';
+        C.scene.cycles.samples = 2;
+        C.scene.cycles.use_denoising = false;
+        return 1;"#}),
     );
     let dir = std::env::temp_dir().join(format!("ba_hidden_eval_{}", std::process::id()));
     std::fs::create_dir_all(&dir).expect("mkdir");
     let png = |n: &str| dir.join(format!("{n}.png")).to_string_lossy().into_owned();
     ok(
         "render.frame",
-        json!({"engine": "CYCLES", "frame": 1, "path": png("a")}),
+        json!({"engine": "CYCLES", "frame": 1, "path": png("a"), "width": 32, "height": 18}),
     );
     ok("scene.object_inspect", json!({"name": "K"}));
     ok("scene.inspect", json!({"include_bounds": true}));
     ok(
         "render.frame",
-        json!({"engine": "CYCLES", "frame": 1, "path": png("b")}),
+        json!({"engine": "CYCLES", "frame": 1, "path": png("b"), "width": 32, "height": 18}),
     );
     let blend = dir.join("hidden.blend");
     ok(
@@ -181,7 +170,7 @@ fn hidden_objects_report_current_world_state() {
     ok("session.open", json!({"path": blend.to_string_lossy()}));
     ok(
         "render.frame",
-        json!({"engine": "CYCLES", "frame": 1, "path": png("cold")}),
+        json!({"engine": "CYCLES", "frame": 1, "path": png("cold"), "width": 32, "height": 18}),
     );
     let img = |n: &str| image::open(png(n)).unwrap().to_rgba8().into_raw();
     assert_eq!(
@@ -197,11 +186,10 @@ fn hidden_objects_report_current_world_state() {
     let _ = std::fs::remove_dir_all(&dir);
 
     // The hidden objects stay hidden.
-    for name in ["H", "P", "T"] {
-        let v = ok(
-            "rna.get",
-            json!({"path": format!("objects[\"{name}\"].hide_viewport")}),
-        );
-        assert_eq!(v["value"], json!(true), "{name} no longer hidden: {v}");
-    }
+    let hidden = ok(
+        "script.run",
+        json!({"code": "return ['H', 'P', 'T'].map((n) => D.objects.get(n).hide_viewport)"}),
+    )["result"]
+        .clone();
+    assert_eq!(hidden, json!([true, true, true]), "{hidden}");
 }

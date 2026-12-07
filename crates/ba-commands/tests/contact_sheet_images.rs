@@ -1,6 +1,8 @@
 //! render.contact_sheet with images tiles PNG/JPEG files already on disk: no render, so it
 //! runs in a GPU-free session. The images are made here.
 
+#![cfg(feature = "script")]
+
 use ba_commands::{HandlerRegistry, SessionState};
 use ba_protocol::{BaConfig, CommandError, ErrorCode};
 use ba_spec::SpecRegistry;
@@ -208,19 +210,16 @@ fn sheets_from_images_on_disk() {
     assert_eq!(out["title"], "From disk");
 
     // Markers label tiles; camera-bound markers make shots, each showing its nearest image.
-    let setup = eng
-        .python_exec(
-        "import bpy\nsc = bpy.context.scene\nsc.frame_start, sc.frame_end = 1, 12\nfor n in ('A', 'B'):\n    sc.collection.objects.link(bpy.data.objects.new('Cam' + n, bpy.data.cameras.new('Cam' + n)))\n",
-        )
-        .expect("scene setup");
-    assert!(!setup.contains("Traceback"), "{setup}");
     ok!(
-        "marker.add",
-        json!({"name": "open", "frame": 1, "camera": "CamA"})
-    );
-    ok!(
-        "marker.add",
-        json!({"name": "close", "frame": 7, "camera": "CamB"})
+        "script.run",
+        json!({"code": r#"
+const sc = C.scene;
+sc.frame_start = 1;
+sc.frame_end = 12;
+for (const n of ["A", "B"]) sc.collection.objects.link(D.objects.new("Cam" + n, D.cameras.new("Cam" + n)));
+sc.timeline_markers.new("open", {frame: 1}).camera = D.objects.get("CamA");
+sc.timeline_markers.new("close", {frame: 7}).camera = D.objects.get("CamB");
+"#})
     );
     let out = ok!(
         "render.contact_sheet",

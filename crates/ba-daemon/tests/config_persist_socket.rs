@@ -1,5 +1,5 @@
-//! config.set / config.reset only change the machine config file on request, and then only
-//! the keys they name. Regression: a production agent's config.set (persisting by default)
+//! config.set only changes the machine config file on request (persist: true), and then only
+//! the keys it names. Regression: a production agent's config.set (persisting by default)
 //! wrote its daemon's whole live config over the file, dropping the machine's GPU keys.
 //!
 //! GPU-free; the daemon runs on the test's main thread (Blender initialises once per process).
@@ -82,25 +82,21 @@ fn scenario(socket: &Path, config_path: &Path) {
     let set = call(&mut client, "config.set", json!({"log_level": "debug"}));
     assert_eq!(set["persisted"], false);
     assert_eq!(set["config"]["log_level"], "debug");
-    let reset = call(&mut client, "config.reset", json!({"keys": ["log_level"]}));
-    assert_eq!(reset["persisted"], false);
-    let all = call(&mut client, "config.reset", json!({}));
-    assert_eq!(all["persisted"], false);
     assert_eq!(
         fs::read(config_path).unwrap(),
         original,
-        "config.set/config.reset without persist: true must not touch the file"
+        "config.set without persist: true must not touch the file"
     );
 
     // persist: true merges only the keys set; the file's other keys and unknown keys stay.
     let set = call(
         &mut client,
         "config.set",
-        json!({"values": {"python_timeout_ms": 1800000}, "persist": true}),
+        json!({"values": {"default_timeout_ms": 1800000}, "persist": true}),
     );
     assert_eq!(set["persisted"], true, "{set}");
     let on_disk = file(config_path);
-    assert_eq!(on_disk["python_timeout_ms"], 1800000);
+    assert_eq!(on_disk["default_timeout_ms"], 1800000);
     assert_eq!(on_disk["gpu_min_free_mib"], 4000);
     assert_eq!(on_disk["gpu_slot_prefix"], "/tmp/file-prefix");
     assert_eq!(on_disk["future_key"], json!({"kept": true}));
@@ -108,22 +104,6 @@ fn scenario(socket: &Path, config_path: &Path) {
         on_disk.as_object().unwrap().len(),
         4,
         "only the set key may be added: {on_disk}"
-    );
-
-    // reset with persist removes just the reset keys.
-    let reset = call(
-        &mut client,
-        "config.reset",
-        json!({"keys": ["python_timeout_ms"], "persist": true}),
-    );
-    assert_eq!(reset["persisted"], true, "{reset}");
-    assert_eq!(
-        file(config_path),
-        json!({
-            "gpu_min_free_mib": 4000,
-            "gpu_slot_prefix": "/tmp/file-prefix",
-            "future_key": {"kept": true}
-        })
     );
 
     // Two clients persisting different keys at once: neither write is lost.
@@ -150,6 +130,7 @@ fn scenario(socket: &Path, config_path: &Path) {
     let on_disk = file(config_path);
     assert_eq!(on_disk["idle_shutdown_secs"], 0);
     assert_eq!(on_disk["inline_thumbnail_max_dim"], 512);
+    assert_eq!(on_disk["default_timeout_ms"], 1800000);
     assert_eq!(on_disk["gpu_min_free_mib"], 4000);
     assert_eq!(on_disk["gpu_slot_prefix"], "/tmp/file-prefix");
     assert_eq!(on_disk["future_key"], json!({"kept": true}));
@@ -179,10 +160,7 @@ fn config_writes_touch_only_the_named_keys() {
         token: Some(TOKEN.to_string()),
         gpu: false,
         idle_shutdown: Some(Duration::from_secs(30)),
-        pool_index: Some(1),
-        owner_pid: None,
         config_path: Some(config_path),
-        prewarm_on_start: false,
         max_jobs_retained: 16,
         log_level: Some("error".to_string()),
     });
