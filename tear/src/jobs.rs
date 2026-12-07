@@ -3,7 +3,7 @@
 //!
 //! Jobs are submitted the documented way (`{"background": true, "job_name": …}`,
 //! crates/ba-daemon/src/lib.rs) on GPU-free commands: `daemon.selftest` (steps × step_ms,
-//! a progress event per step, honours cancel between steps), `python.exec` sleeping a few ms,
+//! a progress event per step, honours cancel between steps), `script.run` busy for a few ms,
 //! `object.set` adding the job's own custom property to the holder empty `J0` (a scene edit
 //! whose effect commutes with every other job's), and `object.set` on a missing object (a job
 //! that fails with NOT_FOUND). Steps also poll `job.status` / `job.list` (with the documented
@@ -95,7 +95,7 @@ const CANCEL_POLLS: usize = 200_000;
 pub enum Spec {
     /// daemon.selftest: `steps` sleeps of `step_ms`, a progress event after each.
     SelfTest { steps: i64, step_ms: i64 },
-    /// python.exec sleeping `ms`.
+    /// script.run busy for `ms`.
     Sleep { ms: i64 },
     /// object.set adding the job's own custom property to J0.
     Prop { value: i64 },
@@ -388,7 +388,7 @@ impl SubmitPlan {
         let mut params = match &self.spec {
             Spec::SelfTest { steps, step_ms } => json!({"steps": steps, "step_ms": step_ms}),
             Spec::Sleep { ms } => {
-                json!({"code": format!("import time\ntime.sleep({})", *ms as f64 / 1000.0)})
+                json!({"code": format!("const t0 = Date.now();\nwhile (Date.now() - t0 < {ms}) {{}}\nreturn true;"), "timeout_ms": 120_000})
             }
             Spec::Prop { value } => {
                 json!({"name": HOLDER, "custom_props": {self.key.clone().unwrap_or_default(): value}})
@@ -405,7 +405,7 @@ impl SubmitPlan {
     fn cmd(&self) -> &'static str {
         match self.spec {
             Spec::SelfTest { .. } => "daemon.selftest",
-            Spec::Sleep { .. } => "python.exec",
+            Spec::Sleep { .. } => "script.run",
             Spec::Prop { .. } | Spec::Fail => "object.set",
         }
     }
@@ -1015,7 +1015,7 @@ fn allowed(job: &Job) -> Vec<&'static str> {
                 Spec::SelfTest { steps, .. } if c.frames_done <= steps - 2 => vec!["cancelled"],
                 // A command that fails with a cancel requested ends cancelled (actor run_job).
                 Spec::Fail => vec!["cancelled"],
-                // No cancellation point left, or none at all (python.exec, object.set): a cancel
+                // No cancellation point left, or none at all (script.run, object.set): a cancel
                 // that loses the race leaves the honest natural outcome (actor run_job).
                 _ => vec!["cancelled", natural],
             },
@@ -1527,8 +1527,8 @@ impl Jobs {
         let (i, state, saw) = std::thread::scope(|sc| -> Result<_, Failure> {
             let h = sc.spawn(move || {
                 busy.call(
-                    "python.exec",
-                    json!({"code": "import time\ntime.sleep(0.3)"}),
+                    "script.run",
+                    json!({"code": "const t0 = Date.now();\nwhile (Date.now() - t0 < 300) {}\nreturn true;", "timeout_ms": 120_000}),
                 )
             });
             // Give the busy request a head start to reach the actor (timing only affects
@@ -1544,9 +1544,12 @@ impl Jobs {
             observe(m, i, &st)?;
             let state = st["state"].as_str().unwrap_or_default().to_string();
             let code =
-                format!("import bpy\nresult = {key:?} in bpy.data.objects[{HOLDER:?}].keys()");
+                format!("return D.objects.get({HOLDER:?}).keys().includes({key:?});");
             let pr = prober
-                .call("python.exec", json!({ "code": code }))?
+                .call(
+                    "script.run",
+                    json!({ "code": code, "full_result": true, "timeout_ms": 120_000 }),
+                )?
                 .expect_ok("probe")?;
             h.join()
                 .map_err(|_| fail("round", "the busy client thread panicked"))??

@@ -2,7 +2,7 @@
 //! single-frame renders and stock Blender (M-REN-1..5, tear/PROPERTIES.md).
 //!
 //! Each trial runs a warm daemon A, where a random sequence of scene / material / modifier /
-//! light / camera / world / render.configure edits (and direct `python.exec`, `nodegraph.apply`
+//! light / camera / world / render.configure edits (and direct binding writes, `nodegraph.apply`
 //! and keyframe edits, the paths the stale-render fix eafe375 covered) is interleaved with
 //! renders, and a cold daemon B that only ever opens what A saved.
 //!
@@ -279,7 +279,7 @@ pub enum Op {
         transparent: Option<bool>,
         size: Option<usize>,
     },
-    PyEdit {
+    RnaEdit {
         obj: usize,
         what: usize,
         v: i64,
@@ -566,26 +566,32 @@ fn check_stats(reply: &Value, img: &Img, plant: bool) -> Result<(), Failure> {
 }
 
 const SETTINGS: &str = r#"
-import bpy
-s = bpy.context.scene; r = s.render; im = r.image_settings; v = s.view_settings
-result = {'engine': r.engine, 'res': [r.resolution_x, r.resolution_y, r.resolution_percentage],
-  'eevee_samples': s.eevee.taa_render_samples, 'cycles_samples': s.cycles.samples,
-  'use_simplify': r.use_simplify, 'simplify_subdivision': r.simplify_subdivision,
-  'simplify_subdivision_render': r.simplify_subdivision_render,
-  'film_transparent': r.film_transparent, 'format': [im.file_format, im.color_mode, im.color_depth],
-  'use_file_extension': r.use_file_extension, 'filepath': r.filepath, 'frame_current': s.frame_current,
-  'view': [v.view_transform, v.look, v.exposure, v.gamma], 'cycles_device': s.cycles.device,
-  'denoise': s.cycles.use_denoising, 'dither': r.dither_intensity,
-  'camera': s.camera.name if s.camera else None}
+const s = C.scene, r = s.render, im = r.image_settings, v = s.view_settings;
+const cycles = async (p) => (await ba.rna.get({path: 'scene.cycles.' + p})).value;
+return {engine: r.engine, res: [r.resolution_x, r.resolution_y, r.resolution_percentage],
+  eevee_samples: s.eevee.taa_render_samples, cycles_samples: await cycles('samples'),
+  use_simplify: r.use_simplify, simplify_subdivision: r.simplify_subdivision,
+  simplify_subdivision_render: r.simplify_subdivision_render,
+  film_transparent: r.film_transparent, format: [im.file_format, im.color_mode, im.color_depth],
+  use_file_extension: r.use_file_extension, filepath: r.filepath, frame_current: s.frame_current,
+  view: [v.view_transform, v.look, v.exposure, v.gamma], cycles_device: await cycles('device'),
+  denoise: await cycles('use_denoising'), dither: r.dither_intensity,
+  camera: s.camera ? s.camera.name : null};
 "#;
 
-fn py(c: &mut Client, code: &str) -> Result<Value, Failure> {
-    let r = c.call("python.exec", json!({ "code": code }))?.ok()?;
+/// Runs a program through script.run and returns its result.
+fn js(c: &mut Client, code: &str) -> Result<Value, Failure> {
+    let r = c
+        .call(
+            "script.run",
+            json!({ "code": code, "full_result": true, "timeout_ms": 120_000 }),
+        )?
+        .ok()?;
     Ok(r.get("result").cloned().unwrap_or(Value::Null))
 }
 
 fn settings(c: &mut Client) -> Result<Value, Failure> {
-    py(c, SETTINGS)
+    js(c, SETTINGS)
 }
 
 fn rna(c: &mut Client, path: &str, value: Value) -> Result<Value, Failure> {
@@ -706,10 +712,10 @@ fn feature(
                 json!({ "name": hull, "scale": [s, s, s], "delta": true }),
             )?
             .ok()?;
-            py(
+            js(
                 c,
                 &format!(
-                    "import bpy\no = bpy.data.objects[{hull:?}]\no.data = o.data.copy()\no.data.flip_normals()\no.data.update()\nresult = True"
+                    "const o = D.objects.get({hull:?});\no.data = o.data.copy();\no.data.flip_normals();\no.data.update();\nreturn true;"
                 ),
             )?;
             c.call(
@@ -1589,9 +1595,9 @@ impl AppTest for Render {
                 ),
             ),
             Choice::generated(
-                "py_edit",
+                "rna_edit",
                 op(
-                    "PyEdit",
+                    "RnaEdit",
                     vec![
                         ("obj", ix()),
                         ("what", g::int(0, 3)),
@@ -1967,27 +1973,27 @@ impl AppTest for Render {
                     ));
                 }
             }
-            Op::PyEdit { obj: i, what, v } => {
-                // Direct bpy writes, the way an agent's python.exec edits the scene.
+            Op::RnaEdit { obj: i, what, v } => {
+                // Direct writes through the binding, the way a script edits the scene.
                 let code = match (what % 4, obj(i, m), pick(&m.materials, i)) {
                     (0, Some(o), _) => format!(
-                        "import bpy\nbpy.data.objects[{o:?}].location.z = {}\nresult = True",
+                        "D.objects.get({o:?}).location[2] = {};\nreturn true;",
                         f(v, 10.0)
                     ),
                     (1, Some(o), _) => format!(
-                        "import bpy\nbpy.data.objects[{o:?}].scale = ({s}, {s}, {s})\nresult = True",
+                        "D.objects.get({o:?}).scale = [{s}, {s}, {s}];\nreturn true;",
                         s = 0.5 + f(v.abs(), 10.0)
                     ),
                     (2, _, Some(mat)) => format!(
-                        "import bpy\nn = bpy.data.materials[{mat:?}].node_tree.nodes.get('Principled BSDF')\nif n: n.inputs['Base Color'].default_value = ({}, 0.3, 0.6, 1.0)\nresult = True",
+                        "const n = D.materials.get({mat:?}).node_tree.nodes.get('Principled BSDF');\nif (n) n.inputs.get('Base Color').default_value = [{}, 0.3, 0.6, 1.0];\nreturn true;",
                         f(v.abs(), 10.0)
                     ),
                     _ => format!(
-                        "import bpy\nfor l in bpy.data.lights: l.energy = {}\nresult = True",
+                        "for (const l of D.lights) l.energy = {};\nreturn true;",
                         100.0 + 50.0 * v.abs() as f64
                     ),
                 };
-                py(c, &code)?;
+                js(c, &code)?;
             }
             Op::NodePatch { mat, color } => {
                 let Some(mat) = pick(&m.materials, mat).cloned() else {

@@ -14,7 +14,7 @@
 //!   whose result says ok: false, scene.validate with errors, exits 6; an unknown command is an
 //!   unknown MCP tool, JSON-RPC -32602).
 //! - **M-FD-3** after a mutating command through the CLI or MCP, the scene (a bpy probe through
-//!   python.exec) equals what the socket path would have produced: the reference model's view.
+//!   script.run) equals what the socket path would have produced: the reference model's view.
 //!
 //! The model is crate::model::Scene; mutations cover session.reset, object.create (cube,
 //! plane, empty), object.transform, object.delete, material.create/assign and modifier.add.

@@ -132,7 +132,7 @@ pub enum Op {
         hurry: bool,
     },
     /// SIGKILL the daemon and, without waiting, `ba object.create` (a mutating command the dying
-    /// daemon may accept and drop). busy: first park the actor in a 5 s python.exec, start `ba`,
+    /// daemon may accept and drop). busy: first park the actor in a 5 s script.run, start `ba`,
     /// and kill about a second later, so the daemon has most likely read the request but not run
     /// it (the documented CONNECTION_ERROR, details.retried=false path).
     CrashMutate {
@@ -676,7 +676,10 @@ impl Lifecycle {
             let mut c = app.client()?;
             let sleeper = std::thread::spawn(move || {
                 // Its connection dies with the daemon; the error is expected.
-                let _ = c.call("python.exec", json!({"code": "import time\ntime.sleep(5)"}));
+                let _ = c.call(
+                    "script.run",
+                    json!({"code": "const t0 = Date.now();\nwhile (Date.now() - t0 < 5000) {}\nreturn true;", "timeout_ms": 120_000}),
+                );
             });
             std::thread::sleep(Duration::from_millis(300));
             let child = ba_command(&app.d, &args)?
@@ -1028,7 +1031,7 @@ impl AppTest for Lifecycle {
         let name = format!("life{}-{:x}", std::process::id(), ctx.seed & 0xffff_ffff);
         let d = Daemon::start(&ctx.host, DaemonOpts::supervised(&name))?;
         let mut c = d.client()?;
-        // session.info first: python.exec (the probe) marks the scene dirty.
+        // session.info first: script.run (the probe) marks the scene dirty.
         let info = c.ok("session.info", json!({}))?;
         let (probe, inspect) = observe(&mut c)?;
         for n in NAMES {

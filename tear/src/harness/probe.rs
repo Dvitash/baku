@@ -1,6 +1,6 @@
-//! The independent oracle: a small python.exec script that reads bpy.data directly (not through
-//! any blender-agent handler) and returns the scene in the same shape as
-//! [`crate::model::Scene::view`]: objects by name with type, parent, local transform, visibility,
+//! The independent oracle: a small script.run program that reads Blender's data directly through
+//! the RNA binding (not through any blender-agent handler) and returns the scene in the same shape
+//! as [`crate::model::Scene::view`]: objects by name with type, parent, local transform, visibility,
 //! collections, material slots, modifiers, constraints, custom properties, drivers and F-curve
 //! key counts, plus mesh counts, material names and scene settings.
 
@@ -9,62 +9,80 @@ use serde_json::{Value, json};
 use tear_host::Failure;
 
 pub const SCRIPT: &str = r#"
-import bpy
-def plain(v):
-    if hasattr(v, 'to_dict'): return {k: plain(x) for k, x in v.to_dict().items()}
-    if hasattr(v, 'to_list'): return [plain(x) for x in v.to_list()]
-    if isinstance(v, (list, tuple)): return [plain(x) for x in v]
-    if isinstance(v, dict): return {k: plain(x) for k, x in v.items()}
-    return v
-def fcurves(ad):
-    if ad is None or ad.action is None: return []
-    act = ad.action
-    out = []
-    slot = getattr(ad, 'action_slot', None)
-    layers = getattr(act, 'layers', None)
-    if layers:
-        for layer in layers:
-            for strip in layer.strips:
-                bag = strip.channelbag(slot) if slot is not None else None
-                if bag is not None: out.extend(bag.fcurves)
-    elif hasattr(act, 'fcurves'):
-        out.extend(act.fcurves)
-    return out
-objs = {}
-for o in bpy.context.scene.objects:
-    ad = o.animation_data
-    me = o.data if o.type == 'MESH' else None
-    objs[o.name] = {
-        'type': o.type,
-        'parent': o.parent.name if o.parent else None,
-        'location': list(o.location), 'rotation_euler': list(o.rotation_euler), 'scale': list(o.scale),
-        'hide_viewport': o.hide_viewport, 'hide_render': o.hide_render,
-        'collections': sorted(c.name for c in o.users_collection),
-        'materials': [s.material.name if s.material else None for s in o.material_slots],
-        'modifiers': [{'name': m.name, 'type': m.type, 'show_viewport': m.show_viewport, 'show_render': m.show_render} for m in o.modifiers],
-        'constraints': [{'name': c.name, 'type': c.type, 'target': (c.target.name if getattr(c, 'target', None) else None), 'influence': c.influence, 'mute': c.mute} for c in o.constraints],
-        'custom_props': {k: plain(o[k]) for k in o.keys() if not k.startswith('_')},
-        'drivers': sorted(([d.data_path, d.array_index, d.driver.expression] for d in (ad.drivers if ad else [])), key=lambda x: (x[0], x[1])),
-        'fcurves': sorted(([f.data_path, f.array_index, len(f.keyframe_points), sorted(m.type for m in f.modifiers)] for f in fcurves(ad)), key=lambda x: (x[0], x[1])),
-        'data': o.data.name if o.data else None,
-        'mesh': [len(me.vertices), len(me.edges), len(me.polygons)] if me else None,
+const list = (c) => { const out = []; for (const x of c) out.push(x); return out; };
+const plain = (v) => {
+  if (v === null || v === undefined) return null;
+  if (typeof v !== 'object') return v;
+  if (typeof v.toArray === 'function') return Array.from(v.toArray()).map(plain);
+  if (Array.isArray(v)) return v.map(plain);
+  if (typeof v.keys === 'function') {
+    const out = {};
+    for (const k of v.keys()) out[k] = plain(v.get(k));
+    return out;
+  }
+  return v;
+};
+// Object.users_collection is not in the binding: read membership from the collection side.
+const collectionsOf = {};
+for (const coll of [C.scene.collection, ...list(D.collections)]) {
+  for (const o of coll.objects) (collectionsOf[o.name] ||= []).push(coll.name);
+}
+const fcurves = (ad) => {
+  if (!ad || !ad.action) return [];
+  const act = ad.action, out = [];
+  const slot = ad.action_slot !== undefined ? ad.action_slot : null;
+  if (act.layers && act.layers.length) {
+    for (const layer of act.layers) {
+      for (const strip of layer.strips) {
+        const bag = slot !== null ? strip.channelbag(slot) : null;
+        if (bag) out.push(...list(bag.fcurves));
+      }
     }
-s = bpy.context.scene
-result = {'objects': objs, 'materials': sorted(m.name for m in bpy.data.materials),
-          'scene': {'frame_start': s.frame_start, 'frame_end': s.frame_end, 'fps': s.render.fps,
-                    'resolution': [s.render.resolution_x, s.render.resolution_y], 'engine': s.render.engine}}
+  } else if (act.fcurves) {
+    out.push(...list(act.fcurves));
+  }
+  return out;
+};
+const byPath = (a, b) => (a[0] < b[0] ? -1 : a[0] > b[0] ? 1 : a[1] - b[1]);
+const objs = {};
+for (const o of C.scene.objects) {
+  const ad = o.animation_data;
+  const me = o.type === 'MESH' ? o.data : null;
+  objs[o.name] = {
+    type: o.type,
+    parent: o.parent ? o.parent.name : null,
+    location: o.location.toArray(), rotation_euler: o.rotation_euler.toArray(), scale: o.scale.toArray(),
+    hide_viewport: o.hide_viewport, hide_render: o.hide_render,
+    collections: (collectionsOf[o.name] || []).slice().sort(),
+    materials: list(o.material_slots).map((s) => (s.material ? s.material.name : null)),
+    modifiers: list(o.modifiers).map((m) => ({name: m.name, type: m.type, show_viewport: m.show_viewport, show_render: m.show_render})),
+    constraints: list(o.constraints).map((c) => ({name: c.name, type: c.type, target: (c.target ? c.target.name : null), influence: c.influence, mute: c.mute})),
+    custom_props: Object.fromEntries(o.keys().filter((k) => !k.startsWith('_')).map((k) => [k, plain(o.get(k))])),
+    drivers: (ad ? list(ad.drivers) : []).map((d) => [d.data_path, d.array_index, d.driver.expression]).sort(byPath),
+    fcurves: fcurves(ad).map((f) => [f.data_path, f.array_index, f.keyframe_points.length, list(f.modifiers).map((m) => m.type).sort()]).sort(byPath),
+    data: o.data ? o.data.name : null,
+    mesh: me ? [me.vertices.length, me.edges.length, me.polygons.length] : null,
+  };
+}
+const s = C.scene;
+return {objects: objs, materials: list(D.materials).map((m) => m.name).sort(),
+        scene: {frame_start: s.frame_start, frame_end: s.frame_end, fps: s.render.fps,
+                resolution: [s.render.resolution_x, s.render.resolution_y], engine: s.render.engine}};
 "#;
 
-/// Runs [`SCRIPT`] and returns its `result`. A failure here is `probe`, not a property.
+/// Runs [`SCRIPT`] and returns its result. A failure here is `probe`, not a property.
 pub fn probe(c: &mut Client) -> Result<Value, Failure> {
     let r = c
-        .call("python.exec", json!({ "code": SCRIPT }))?
+        .call(
+            "script.run",
+            json!({ "code": SCRIPT, "full_result": true, "timeout_ms": 120_000 }),
+        )?
         .expect_ok("probe")?;
-    if r.get("serializable").and_then(Value::as_bool) != Some(true) {
+    let Some(result) = r.get("result") else {
         return Err(Failure::assert(
             "probe",
-            format!("probe result isn't JSON: {r}"),
+            format!("probe returned no result: {r}"),
         ));
-    }
-    Ok(r.get("result").cloned().unwrap_or(Value::Null))
+    };
+    Ok(result.clone())
 }

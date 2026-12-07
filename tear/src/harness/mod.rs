@@ -17,7 +17,7 @@
 //!   ones) and are only ever signalled by their exact PID.
 //! - [`client`]: [`Client`], a raw socket client over ba-protocol framing with request ids.
 //!   Every error reply is checked for **M-ALL-2** before the caller sees it.
-//! - [`probe`]: the independent `bpy.data` oracle through `python.exec` (see [`crate::model`]
+//! - [`probe`]: the independent `bpy.data` oracle through `script.run` (see [`crate::model`]
 //!   for the comparison).
 //!
 //! A minimal test:

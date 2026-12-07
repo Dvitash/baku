@@ -4,7 +4,7 @@
 //! node trees) agree with the model (objects, types, local transforms, parents, collections,
 //! visibility, material slots, modifiers, constraints, custom props incl. arrays, drivers,
 //! keyframes, mesh counts, material node graphs). **M-AUTH-2** the independent bpy.data probe
-//! (python.exec) agrees with the model. **M-AUTH-3** an op the model knows is invalid fails with
+//! (script.run) agrees with the model. **M-AUTH-3** an op the model knows is invalid fails with
 //! the documented code and leaves the scene unchanged (both oracles). M-ALL-1/2/3 come from the
 //! harness. Every check is enforced: there are no known-bug masks.
 //!
@@ -604,14 +604,19 @@ fn graph_request(
 }
 
 const GRAPH_PROBE: &str = r#"
-import bpy
-result = {}
-for name in params['materials']:
-    m = bpy.data.materials.get(name)
-    t = m.node_tree if m else None
-    result[name] = None if t is None else {
-        'nodes': sorted(n.name for n in t.nodes),
-        'links': sorted(f'{l.from_node.name}.{l.from_socket.identifier}->{l.to_node.name}.{l.to_socket.identifier}' for l in t.links)}
+const out = {};
+for (const name of params.materials) {
+  const m = D.materials.get(name);
+  const t = m ? m.node_tree : null;
+  if (!t) { out[name] = null; continue; }
+  const nodes = [], links = [];
+  for (const n of t.nodes) nodes.push(n.name);
+  for (const l of t.links) {
+    links.push(l.from_node.name + '.' + l.from_socket.identifier + '->' + l.to_node.name + '.' + l.to_socket.identifier);
+  }
+  out[name] = {nodes: nodes.sort(), links: links.sort()};
+}
+return out;
 "#;
 
 /// Compares the known node graphs: nodegraph.inspect (M-AUTH-1) and a bpy probe (M-AUTH-2).
@@ -623,8 +628,8 @@ fn verify_graphs(app: &mut App, s: &Scene, prop: Option<&str>) -> Result<(), Fai
     let probe = app
         .c
         .call(
-            "python.exec",
-            json!({"code": GRAPH_PROBE, "params": {"materials": names}}),
+            "script.run",
+            json!({"code": GRAPH_PROBE, "params": {"materials": names}, "full_result": true, "timeout_ms": 120_000}),
         )?
         .expect_ok("probe")?;
     for (name, g) in &s.graphs {
