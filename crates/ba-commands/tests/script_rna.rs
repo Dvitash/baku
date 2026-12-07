@@ -549,3 +549,41 @@ fn unknown_keys_raise_instead_of_writing_nowhere() {
         assert_eq!(out, json!(["TypeError", "TypeError", "TypeError", null]));
     });
 }
+
+/// New objects stay valid where Blender reuses the addresses of freed data (evaluated meshes made and cleared
+/// in between): IDs are told apart by session_uid, not by address.
+#[test]
+fn new_ids_at_reused_addresses_are_valid() {
+    shared_engine(false, |eng| {
+        if !rna_available() {
+            return;
+        }
+        let mut s = Session::new(eng);
+        let out = s.run(
+            r#"
+            const out = {made: 0, failed: 0, first: null};
+            const ev = (n) => D.objects.get(n).evaluated_get(C.evaluated_depsgraph_get());
+            for (let r = 0; r < 40; r++) {
+              const names = [];
+              for (let i = 0; i < 10; i++) {
+                const me = D.meshes.new("m" + r + "_" + i);
+                me.vertices.add(3);
+                const o = D.objects.new("M" + r + "_" + i, me);
+                C.scene.collection.objects.link(o);
+                o.modifiers.new("S", "SUBSURF");
+                names.push(o.name);
+              }
+              C.scene.frame_set(1 + (r % 5));
+              for (const n of names) { const m = ev(n).to_mesh(); m.vertices.length; ev(n).to_mesh_clear(); }
+              for (let i = 0; i < 20; i++) {
+                const ob = D.objects.new("E" + r + "_" + i, null);
+                C.scene.collection.objects.link(ob);
+                try { ob.empty_display_size = 0.2; out.made++; } catch (e) { out.failed++; out.first = out.first || e.message; }
+              }
+            }
+            return out;
+            "#,
+        );
+        assert_eq!(out, json!({"made": 800, "failed": 0, "first": null}));
+    });
+}

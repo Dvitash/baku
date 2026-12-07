@@ -9369,10 +9369,10 @@ index 00000000..b8361553
 +}  // extern "C"
 diff --git a/source/creator/ba_shim_rna.cc b/source/creator/ba_shim_rna.cc
 new file mode 100644
-index 00000000..55e00c05
+index 00000000..765d86ae
 --- /dev/null
 +++ b/source/creator/ba_shim_rna.cc
-@@ -0,0 +1,1581 @@
+@@ -0,0 +1,1582 @@
 +/* SPDX-FileCopyrightText: 2026 blender-agent contributors
 + * SPDX-License-Identifier: GPL-3.0-or-later
 + *
@@ -9463,7 +9463,8 @@ index 00000000..55e00c05
 +uint32_t g_live_epoch = 0;
 +/** g_epoch when the live set was last rebuilt: an ID missing from it is looked for once per epoch. */
 +uint32_t g_live_seen = 0;
-+std::unordered_map<ID *, uint32_t> g_live;
++/** IDs in Main by session_uid, which Blender never reuses (addresses it does). */
++std::unordered_map<uint32_t, ID *> g_live;
 +bool g_mutated = false;
 +/* Strings and arrays handed out stay valid until the next call. */
 +std::string g_str;
@@ -9678,7 +9679,7 @@ index 00000000..55e00c05
 +  Main *bmain = CTX_data_main(C);
 +  ID *id;
 +  FOREACH_MAIN_ID_BEGIN (bmain, id) {
-+    g_live.emplace(id, id->session_uid);
++    g_live[id->session_uid] = id;
 +  }
 +  FOREACH_MAIN_ID_END;
 +  g_live_epoch = g_id_epoch;
@@ -9693,12 +9694,12 @@ index 00000000..55e00c05
 +  if (g_live_epoch != g_id_epoch) {
 +    rebuild_live();
 +  }
-+  auto it = g_live.find(id);
-+  if (it == g_live.end() && g_live_seen != g_epoch) {
++  auto it = g_live.find(uid);
++  if ((it == g_live.end() || it->second != id) && g_live_seen != g_epoch) {
 +    rebuild_live();
-+    it = g_live.find(id);
++    it = g_live.find(uid);
 +  }
-+  return it != g_live.end() && it->second == uid;
++  return it != g_live.end() && it->second == id;
 +}
 +
 +/** RNA functions that may free IDs, by name: the live set is rebuilt after them. */
@@ -9747,7 +9748,7 @@ index 00000000..55e00c05
 +  if (it != g_reuse.end()) {
 +    const Handle &e = g_handles[it->second];
 +    if (!e.dead && e.epoch == g_epoch && e.coll == h.coll && e.ptr.data == h.ptr.data &&
-+        e.ptr.type == h.ptr.type)
++        e.ptr.type == h.ptr.type && e.owner_uid == h.owner_uid)
 +    {
 +      return it->second;
 +    }
@@ -9993,7 +9994,7 @@ index 00000000..55e00c05
 +{
 +  Handle h = make_handle(np, -1);
 +  if (h.owner && h.ptr.data == h.owner) {
-+    g_live.emplace(h.owner, h.owner_uid);
++    g_live[h.owner_uid] = h.owner;
 +  }
 +  else if (np.owner_id) {
 +    if (std::optional<std::string> path = RNA_path_from_ID_to_struct(&np)) {
