@@ -175,12 +175,21 @@ fn main() {
         ba_commands::handlers::config::set_config_path_override(Some(path.clone()));
     }
     let (config, _) = ba_commands::handlers::config::load_config();
+    let cli_override = match &gpu_flag {
+        Some((false, flag)) if flag == "--no-gpu" => true,
+        Some((true, flag)) if flag == "--gpu" => {
+            std::env::var("BLENDER_AGENT_GPU").ok().as_deref() != Some("1")
+        }
+        _ => false,
+    };
     let mut gpu = match gpu_flag {
         Some((enabled, reason)) => ba_protocol::GpuDecision { enabled, reason },
         None => config.gpu_decision(ba_protocol::platform::usable_gpu_device),
     };
-    // A supervisor already decided (and passed --gpu and BLENDER_AGENT_GPU to match): keep its why.
-    if let Ok(reason) = std::env::var(ba_protocol::platform::ENV_GPU_REASON)
+    // A supervisor already decided (and passed --gpu and BLENDER_AGENT_GPU to match): keep its why,
+    // unless an explicit --no-gpu or contradicting --gpu flag overrode it.
+    if !cli_override
+        && let Ok(reason) = std::env::var(ba_protocol::platform::ENV_GPU_REASON)
         && !reason.trim().is_empty()
     {
         gpu.reason = reason;

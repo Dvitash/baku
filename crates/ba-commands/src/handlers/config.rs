@@ -132,6 +132,8 @@ pub struct ConfigStatus {
     pub exists: bool,
     pub parse_error: Option<String>,
     pub env_overrides: BTreeMap<String, String>,
+    /// Config parsed from the file before applying environment overrides.
+    pub file_config: Option<BaConfig>,
 }
 
 /// Load the config file, then apply `BLENDER_AGENT_*` environment overrides.
@@ -155,14 +157,17 @@ pub fn load_config_from(path: PathBuf) -> (BaConfig, ConfigStatus) {
     match fs::read_to_string(&path) {
         Ok(text) => {
             exists = true;
-            match serde_json::from_str::<BaConfig>(&text) {
-                Ok(parsed) => cfg = parsed,
-                Err(e) => parse_error = Some(e.to_string()),
+            if !text.trim().is_empty() {
+                match serde_json::from_str::<BaConfig>(&text) {
+                    Ok(parsed) => cfg = parsed,
+                    Err(e) => parse_error = Some(e.to_string()),
+                }
             }
         }
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
         Err(e) => parse_error = Some(e.to_string()),
     }
+    let file_config = exists.then(|| cfg.clone());
     let env_overrides = apply_env_overrides(&mut cfg, |key| std::env::var(key).ok());
     (
         cfg,
@@ -171,6 +176,7 @@ pub fn load_config_from(path: PathBuf) -> (BaConfig, ConfigStatus) {
             exists,
             parse_error,
             env_overrides,
+            file_config,
         },
     )
 }
@@ -595,7 +601,7 @@ fn handle_get(ctx: &mut CommandContext<'_>, _params: &Value) -> Result<Value, Co
 /// config.get's result for the session's in-memory config. The daemon also calls it
 /// off the actor (control plane), so it must not touch Blender.
 pub fn get_result(config: &BaConfig) -> Value {
-    let (file_cfg, status) = load_config();
+    let (_, status) = load_config();
     json!({
         "config": config,
         "defaults": BaConfig::default(),
@@ -604,7 +610,7 @@ pub fn get_result(config: &BaConfig) -> Value {
         "exists": status.exists,
         "parse_error": status.parse_error,
         "env_overrides": status.env_overrides,
-        "file_config": if status.exists { json!(file_cfg) } else { Value::Null },
+        "file_config": status.file_config.as_ref().map(|c| json!(c)).unwrap_or(Value::Null),
         "keys": KEYS,
         "hint": "Change values with config.set; idle_shutdown_secs = 0 disables idle shutdown.",
     })

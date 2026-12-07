@@ -33,7 +33,7 @@ impl Paths {
     }
 
     fn manager(&self) -> SessionManager {
-        let mut cfg = BaConfig::default();
+        let mut cfg = BaConfig::load_file(BaConfig::config_path()).unwrap_or_default();
         let _ = cfg.apply_env_overrides();
         SessionManager::new(self.root.clone(), cfg)
     }
