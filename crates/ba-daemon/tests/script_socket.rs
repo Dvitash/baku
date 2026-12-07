@@ -129,6 +129,7 @@ fn client_scenario(socket: &Path) {
     overridden_writes_fail_the_run(socket);
     images_come_back_in_the_run(socket);
     a_runs_edits_survive_save_and_reopen(socket);
+    a_frame_read_is_evaluated_on_the_first_call(socket);
     ok(&mut stream, "session.shutdown", json!({}));
 }
 
@@ -444,4 +445,65 @@ return 'built';";
     assert_eq!(ctrl["fcurves"][0]["data_path"], json!("location"), "{ctrl}");
     assert_eq!(ctrl["fcurves"][0]["keyframe_count"], json!(400), "{ctrl}");
     let _ = fs::remove_file(&blend);
+}
+
+/// A read of a frame reports that frame's evaluated values on the FIRST call, scene already
+/// on the frame included: a write that animation overrides is still in the original datablock
+/// until the frame is evaluated, and reporting it would be the frame's value for nobody.
+fn a_frame_read_is_evaluated_on_the_first_call(socket: &Path) {
+    let mut stream = connect(socket);
+    ok(&mut stream, "session.reset", json!({}));
+    // Key visibility and a transform, leaving the raw writes of the last edit behind.
+    ok(
+        &mut stream,
+        "script.run",
+        json!({"code": "
+await ba.object.create({type: 'cube', name: 'V'});
+const ob = D.objects['V'];
+ob.hide_render = false; ob.keyframe_insert('hide_render', {frame: 1});
+ob.hide_render = true;  ob.keyframe_insert('hide_render', {frame: 10});
+ob.location = [0, 0, 0]; ob.keyframe_insert('location', 2, 1);
+ob.location = [0, 0, 5]; ob.keyframe_insert('location', 2, 10);
+return C.scene.frame_current;"}),
+    );
+
+    // The scene is on frame 1, which is the first frame read: it must still be evaluated.
+    let first = ok(
+        &mut stream,
+        "scene.object_inspect",
+        json!({"name": "V", "frame": 1}),
+    );
+    assert_eq!(first["hide_render"], json!(false), "{first}");
+    assert_eq!(first["transform"]["location"][2], json!(0.0), "{first}");
+    // Another frame, then the same one again: every call agrees with the keys.
+    let ten = ok(
+        &mut stream,
+        "scene.object_inspect",
+        json!({"name": "V", "frame": 10}),
+    );
+    assert_eq!(ten["hide_render"], json!(true), "{ten}");
+    assert_eq!(ten["transform"]["location"][2], json!(5.0), "{ten}");
+    let again = ok(
+        &mut stream,
+        "scene.object_inspect",
+        json!({"name": "V", "frame": 1}),
+    );
+    assert_eq!(again["hide_render"], first["hide_render"], "{again}");
+    assert_eq!(
+        again["transform"]["location"][2], first["transform"]["location"][2],
+        "{again}"
+    );
+
+    // A raw write in a later run does not leak into the next frame read either.
+    ok(
+        &mut stream,
+        "script.run",
+        json!({"code": "const ob = D.objects['V'];\nob.location = [0, 0, 77];\nob.keyframe_insert('location', 2, 20);", "atomic": false}),
+    );
+    let after = ok(
+        &mut stream,
+        "scene.object_inspect",
+        json!({"name": "V", "frame": 1}),
+    );
+    assert_eq!(after["transform"]["location"][2], json!(0.0), "{after}");
 }

@@ -862,9 +862,11 @@ pub fn handle_object_inspect(
         .and_then(|v| v.get("frame_current").and_then(Value::as_i64))
         .unwrap_or(1) as i32;
     let changed = requested_frame.is_some_and(|f| f != previous_frame);
-    if let Some(frame) = requested_frame
-        && changed
-    {
+    // Setting the frame evaluates it, which writes animated and driven values into the
+    // original properties: a read of a frame does it even when the scene is on that frame
+    // already, or an unevaluated write (a raw property write, a keyframe just inserted)
+    // would be reported as the frame's value.
+    if let Some(frame) = requested_frame {
         ctx.engine.scene_set_frame(frame).map_err(shim_err)?;
     }
     let gathered = object_inspect_facts(ctx.engine, name);
