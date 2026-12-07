@@ -2,7 +2,7 @@
 //!
 //! tests/fixtures/code-mode-shots.js drives ba through MCP tools (`tools.ba.<tool>(...)`)
 //! and tests/fixtures/code-mode-shots-shell.js the same loop through the harness shell
-//! (`ba("<cmd>", {...})` per command, `["<cmd>", {...}]` rows for `ba batch`). Every call
+//! (`ba("<cmd>", {...})` per command, `["<cmd>", {...}]` rows for one `ba script` call). Every call
 //! must name a registered command and pass only its parameter names (canonical ones:
 //! deprecated names are not in the specs), with every required one present. The live tests
 //! run both through tests/fixtures/run-code-mode.mjs, which hands a script results and errors
@@ -62,8 +62,8 @@ fn tool_calls(source: &str) -> Vec<Call> {
     calls
 }
 
-/// The shell example's calls: `ba("<cmd>", {...})` and `["<cmd>", {...}]` batch rows, with
-/// the command's MCP tool name.
+/// The shell example's calls: `ba("<cmd>", {...})` and the `["<cmd>", {...}]` rows of a
+/// `ba script` run, with the command's MCP tool name.
 fn shell_calls(source: &str, registry: &SpecRegistry) -> Vec<Call> {
     let mut calls = Vec::new();
     for opener in ["ba(\"", "[\""] {
@@ -287,17 +287,14 @@ fn find_on_path(names: &[&str]) -> Option<PathBuf> {
 
 /// Runs `script` with the runner (`shell`: tools.shell only, else over `ba mcp`) in a
 /// fresh runtime dir and session, and returns its result.
-fn run_example(script: &str, shell: bool) -> Option<Value> {
+fn run_example(script: &str, shell: bool, label: &str) -> Option<Value> {
     let Some(js) = find_on_path(&["node", "bun"]) else {
         eprintln!("skipped: neither node nor bun is on PATH");
         return None;
     };
     let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
-    let tag = format!(
-        "{}-{}",
-        if shell { "shell" } else { "mcp" },
-        std::process::id()
-    );
+    // One session per test: the shell tests run in parallel and must not share a scene.
+    let tag = format!("{label}-{}", std::process::id());
     let runtime = std::env::temp_dir().join(format!("ba-code-mode-example-{tag}"));
     let _ = std::fs::remove_dir_all(&runtime);
     std::fs::create_dir_all(&runtime).unwrap();
@@ -364,20 +361,20 @@ fn check_result(result: &Value) {
 
 #[test]
 fn example_runs_through_ba_mcp() {
-    if let Some(result) = run_example(EXAMPLE, false) {
+    if let Some(result) = run_example(EXAMPLE, false, "mcp") {
         check_result(&result);
     }
 }
 
 #[test]
 fn example_runs_through_the_shell() {
-    if let Some(result) = run_example(SHELL_EXAMPLE, true) {
+    if let Some(result) = run_example(SHELL_EXAMPLE, true, "shell") {
         check_result(&result);
     }
 }
 
 /// The shell route's error path: a failing command throws with the CLI's error fields, and
-/// a batch reports the failing line.
+/// a script run names the call that failed.
 #[test]
 fn shell_helpers_throw_the_cli_error() {
     let helpers: String = repo_file(SHELL_EXAMPLE)
@@ -389,11 +386,11 @@ fn shell_helpers_throw_the_cli_error() {
     std::fs::write(
         &probe,
         format!(
-            "{helpers}\nconst out = {{}}\ntry {{ await ba(\"object.transform\", {{ nme: \"x\" }}) }} catch (e) {{ out.single = {{ code: e.code, retryable: e.retryable, params: e.params, hint: !!e.fix_hint, message: e.message }} }}\ntry {{ await baBatch([[\"session.ping\", {{}}], [\"scene.inspct\", {{}}], [\"session.ping\", {{}}]]) }} catch (e) {{ out.batch = {{ code: e.code, message: e.message }} }}\nreturn out\n"
+            "{helpers}\nconst out = {{}}\ntry {{ await ba(\"object.transform\", {{ nme: \"x\" }}) }} catch (e) {{ out.single = {{ code: e.code, retryable: e.retryable, params: e.params, hint: !!e.fix_hint, message: e.message }} }}\ntry {{ await baMany([[\"session.ping\", {{}}], [\"scene.inspct\", {{}}], [\"session.ping\", {{}}]]) }} catch (e) {{ out.many = {{ code: e.code, message: e.message }} }}\nreturn out\n"
         ),
     )
     .unwrap();
-    let result = run_example(probe.to_str().unwrap(), true);
+    let result = run_example(probe.to_str().unwrap(), true, "helpers");
     let _ = std::fs::remove_file(&probe);
     let Some(result) = result else { return };
     assert_eq!(result["single"]["code"], "VALIDATION_ERROR", "{result}");
@@ -410,12 +407,12 @@ fn shell_helpers_throw_the_cli_error() {
             .unwrap()
             .starts_with("VALIDATION_ERROR: ")
     );
-    assert_eq!(result["batch"]["code"], "UNKNOWN_COMMAND", "{result}");
+    assert_eq!(result["many"]["code"], "SCRIPT_ERROR", "{result}");
     assert!(
-        result["batch"]["message"]
+        result["many"]["message"]
             .as_str()
             .unwrap()
-            .starts_with("b1 UNKNOWN_COMMAND"),
+            .contains("scene.inspct"),
         "{result}"
     );
 }

@@ -71,10 +71,6 @@ impl Client {
             Err(error) => Err(CallError::Failed(io_error(error))),
         }
     }
-
-    pub fn try_clone(&self) -> io::Result<Stream> {
-        self.stream.try_clone()
-    }
 }
 
 /// Why a request on a connection failed.

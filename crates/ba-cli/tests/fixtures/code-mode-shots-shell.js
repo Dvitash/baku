@@ -1,6 +1,6 @@
 // The shot review loop of code-mode-shots.js through the harness shell instead of MCP tools:
 // ba runs one command per tools.shell call with its params as one JSON line on a quoted
-// heredoc (nothing in them is shell-expanded), and ba batch runs many in one call.
+// heredoc (nothing in them is shell-expanded), and baMany runs many in one ba script call.
 async function ba(cmd, params = {}) {
   const r = await tools.shell({ command: `ba ${cmd} --json - <<'BA_JSON'\n${JSON.stringify(params)}\nBA_JSON` })
   if (r.outputPath) throw new Error(`${cmd}: output truncated; ask for less (limit, compact, one object)`)
@@ -8,18 +8,18 @@ async function ba(cmd, params = {}) {
   if (r.exitCode !== 0) throw Object.assign(new Error(), reply.error, { message: `${reply.error.code}: ${reply.error.message} Fix: ${reply.error.fix_hint}` })
   return reply
 }
-async function baBatch(calls) {
-  const lines = calls.map(([cmd, params]) => JSON.stringify({ cmd, params })).join("\n")
-  const r = await tools.shell({ command: `ba batch --stop-on-error <<'BA_JSON'\n${lines}\nBA_JSON` })
-  if (r.outputPath) throw new Error("batch output truncated; ask for less")
-  const replies = r.output.trim().split("\n").map((line) => JSON.parse(line))
-  const failed = replies.find((reply) => reply.ok === false && reply.error)
-  if (failed) throw Object.assign(new Error(), failed.error, { message: `${failed.id} ${failed.error.code}: ${failed.error.message} Fix: ${failed.error.fix_hint}` })
-  return replies.slice(0, -1).map((reply) => reply.result)
+async function baMany(calls) {
+  const rows = calls.map(([cmd, params]) => `rows.push(await ba.${cmd}(${JSON.stringify(params)}))`).join("\n")
+  const code = `const rows = []\n${rows}\nreturn rows`
+  const r = await tools.shell({ command: `ba script - --max_result_bytes 1000000 <<'BA_JS'\n${code}\nBA_JS` })
+  if (r.outputPath) throw new Error("script output truncated; ask for less")
+  const reply = JSON.parse(r.output.trim().split("\n").pop())
+  if (r.exitCode !== 0) throw Object.assign(new Error(), reply.error, { message: `${reply.error.code}: ${reply.error.message} Fix: ${reply.error.fix_hint}` })
+  return reply.result
 }
 
 const subject = ["Hero"]
-await baBatch([
+await baMany([
   ["session.reset", {}],
   ["render.configure", { engine: "CYCLES", samples: 4, width: 320, height: 180, frame_start: 1, frame_end: 24 }],
   ["object.create", { type: "plane", name: "Ground", params: { size: 20 } }],
@@ -42,7 +42,7 @@ const framing = []
 for (const shot of shots) {
   const check = async () => {
     const frames = [shot.frame_start, shot.frame_end]
-    const projected = await baBatch(frames.map((frame) => ["camera.project", { camera: shot.camera, objects: subject, frame }]))
+    const projected = await baMany(frames.map((frame) => ["camera.project", { camera: shot.camera, objects: subject, frame }]))
     return projected.map((p, i) => {
       const row = p.objects[0]
       return { frame: frames[i], in_frame: row.in_frame, cropped: row.cropped, visible_fraction: row.visible_fraction }

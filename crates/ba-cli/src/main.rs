@@ -2,13 +2,11 @@
 //!
 //! Responsibilities:
 //!   * typed flag coercion from the ba-spec registry
-//!   * "ba batch" JSONL pipelining over ONE Unix-socket connection
 //!   * commands / describe / search from the local registry
 //!   * daemon start/stop/status/restart/list (named sessions)
 //!   * job / pool / config passthrough aliases
 //!   * mcp stdio handoff
 
-mod batch;
 mod client;
 mod output;
 mod registry_cmds;
@@ -20,8 +18,6 @@ use ba_protocol::Request;
 use error::CliError;
 use output as out;
 use serde_json::Value;
-use std::io::{BufRead, BufReader};
-use std::path::PathBuf;
 
 fn main() {
     std::process::exit(run());
@@ -60,7 +56,6 @@ fn run() -> i32 {
         Invocation::Commands(list) => registry_cmds::commands(&globals, &list),
         Invocation::Search(list) => registry_cmds::search(&globals, &list),
         Invocation::Daemon(list) => run_daemon(&globals, &list),
-        Invocation::Batch(list) => run_batch(&globals, &list),
         Invocation::Mcp(args) => run_mcp(&globals, args),
         Invocation::Run { cmd, args } => run_command(&globals, &cmd, &args),
     }
@@ -352,77 +347,6 @@ fn run_daemon(globals: &Globals, args: &[String]) -> i32 {
             error.exit
         }
     }
-}
-
-fn run_batch(globals: &Globals, args: &[String]) -> i32 {
-    let mut file: Option<PathBuf> = None;
-    let mut stop_on_error = false;
-    let mut index = 0;
-    while index < args.len() {
-        let arg = &args[index];
-        if arg == "-" {
-            index += 1;
-        } else if arg == "--stop-on-error" {
-            stop_on_error = true;
-            index += 1;
-        } else if arg == "--file" || arg == "-f" {
-            match args.get(index + 1) {
-                Some(value) => {
-                    file = Some(PathBuf::from(value));
-                    index += 2;
-                }
-                None => {
-                    let error = CliError::parse("--file expects a path");
-                    out::print_error(&error, globals.pretty);
-                    return error.exit;
-                }
-            }
-        } else if let Some(value) = arg.strip_prefix("--file=") {
-            file = Some(PathBuf::from(value));
-            index += 1;
-        } else {
-            let error = CliError::parse(format!("unexpected argument '{arg}' for batch"))
-                .with_hint("Usage: ba batch [--stop-on-error] [--file PATH | -] < requests.jsonl");
-            out::print_error(&error, globals.pretty);
-            return error.exit;
-        }
-    }
-
-    let resolved = match session::resolve_for_call(globals) {
-        Ok(resolved) => resolved,
-        Err(error) => {
-            out::print_error(&error, globals.pretty);
-            return error.exit;
-        }
-    };
-    let connection = match client::Client::connect(&resolved.socket_path, globals.timeout()) {
-        Ok(connection) => connection,
-        Err(error) => {
-            out::print_error(&error, globals.pretty);
-            return error.exit;
-        }
-    };
-    let input: Box<dyn BufRead> = match file.filter(|path| path.as_os_str() != "-") {
-        Some(path) => match std::fs::File::open(&path) {
-            Ok(file) => Box::new(BufReader::new(file)),
-            Err(error) => {
-                let error = CliError::not_found(format!(
-                    "cannot read batch file {}: {error}",
-                    path.display()
-                ));
-                out::print_error(&error, globals.pretty);
-                return error.exit;
-            }
-        },
-        None => Box::new(BufReader::new(std::io::stdin())),
-    };
-    batch::run(
-        &connection,
-        resolved.token.as_deref(),
-        input,
-        globals.timeout(),
-        stop_on_error,
-    )
 }
 
 fn run_mcp(globals: &Globals, args: McpArgs) -> i32 {

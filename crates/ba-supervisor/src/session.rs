@@ -227,7 +227,7 @@ impl SessionClient {
         self.call_simple("session.ping")
     }
 
-    /// Open a persistent stream for batched JSONL pipelining (ba batch). The
+    /// Open a persistent stream for several requests over one connection. The
     /// caller is responsible for writing length-prefixed frames with the
     /// session token in each request.
     pub fn open_stream(&self) -> Result<Stream> {

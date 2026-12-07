@@ -1,4 +1,4 @@
-//! RS-16 CLI tests: registry commands, typed flags, batch pipelining, daemon lifecycle.
+//! RS-16 CLI tests: registry commands, typed flags, daemon lifecycle.
 //!
 //! GPU POLICY: every test gets an isolated runtime dir and never touches a real
 //! Blender session or the GPU. Daemon lifecycle tests spawn a tiny rustc-built
@@ -11,14 +11,11 @@ use ba_protocol::{CommandError, ErrorCode, Request, Response, read_frame, write_
 use serde_json::{Value, json};
 use std::io::Write;
 
-/// ba batch's summary line warns that it is deprecated in favour of ba script.
-const BATCH_DEPRECATED: &str =
-    "'ba batch' is deprecated; use 'ba script FILE' (script.run) to run many commands in one call.";
 use std::os::unix::fs::PermissionsExt;
 use std::os::unix::net::UnixListener;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output, Stdio};
-use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
@@ -138,42 +135,30 @@ fn wait_dead(pid: u32, timeout: Duration) -> bool {
 // In-process fake daemon
 // ---------------------------------------------------------------------------
 
-#[derive(Clone, Copy)]
-enum Behaviour {
-    /// Reply immediately to every request.
-    Echo,
-    /// Wait for N requests on a connection before replying to any of them.
-    HoldReplies(usize),
-}
-
 struct FakeDaemon {
     socket: PathBuf,
     stop: Arc<AtomicBool>,
-    connections: Arc<AtomicUsize>,
     requests: Arc<Mutex<Vec<Value>>>,
     handle: Option<JoinHandle<()>>,
 }
 
 impl FakeDaemon {
-    fn start(dir: &Path, behaviour: Behaviour) -> Self {
+    fn start(dir: &Path) -> Self {
         let socket = dir.join("fake.sock");
         let listener = UnixListener::bind(&socket).expect("bind fake daemon");
         listener
             .set_nonblocking(true)
             .expect("nonblocking listener");
         let stop = Arc::new(AtomicBool::new(false));
-        let connections = Arc::new(AtomicUsize::new(0));
         let requests = Arc::new(Mutex::new(Vec::new()));
 
         let thread_stop = Arc::clone(&stop);
-        let thread_connections = Arc::clone(&connections);
         let thread_requests = Arc::clone(&requests);
         let handle = std::thread::spawn(move || {
             while !thread_stop.load(Ordering::SeqCst) {
                 match listener.accept() {
                     Ok((stream, _)) => {
-                        thread_connections.fetch_add(1, Ordering::SeqCst);
-                        handle_connection(stream, behaviour, &thread_stop, &thread_requests);
+                        handle_connection(stream, &thread_stop, &thread_requests);
                     }
                     Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
                         std::thread::sleep(Duration::from_millis(2));
@@ -186,7 +171,6 @@ impl FakeDaemon {
         Self {
             socket,
             stop,
-            connections,
             requests,
             handle: Some(handle),
         }
@@ -194,10 +178,6 @@ impl FakeDaemon {
 
     fn socket_arg(&self) -> String {
         self.socket.display().to_string()
-    }
-
-    fn connections(&self) -> usize {
-        self.connections.load(Ordering::SeqCst)
     }
 
     fn requests(&self) -> Vec<Value> {
@@ -218,12 +198,10 @@ impl Drop for FakeDaemon {
 
 fn handle_connection(
     mut stream: std::os::unix::net::UnixStream,
-    behaviour: Behaviour,
     stop: &AtomicBool,
     requests: &Mutex<Vec<Value>>,
 ) {
     let _ = stream.set_read_timeout(Some(Duration::from_millis(100)));
-    let mut held: Vec<Request> = Vec::new();
     loop {
         match read_frame::<_, Request>(&mut stream) {
             Ok(Some(request)) => {
@@ -231,33 +209,11 @@ fn handle_connection(
                     "cmd": request.cmd,
                     "params": request.params,
                 }));
-                match behaviour {
-                    Behaviour::Echo => {
-                        if !reply(&mut stream, &request) {
-                            break;
-                        }
-                    }
-                    Behaviour::HoldReplies(count) => {
-                        held.push(request);
-                        if held.len() >= count {
-                            for pending in std::mem::take(&mut held) {
-                                if !reply(&mut stream, &pending) {
-                                    return;
-                                }
-                            }
-                        }
-                    }
+                if !reply(&mut stream, &request) {
+                    break;
                 }
             }
-            Ok(None) => {
-                // Flush anything still held so a short pipelined batch is answered.
-                for pending in std::mem::take(&mut held) {
-                    if !reply(&mut stream, &pending) {
-                        break;
-                    }
-                }
-                break;
-            }
+            Ok(None) => break,
             Err(error)
                 if error.kind() == std::io::ErrorKind::WouldBlock
                     || error.kind() == std::io::ErrorKind::TimedOut =>
@@ -558,7 +514,7 @@ fn local_validation_never_starts_a_daemon() {
 #[test]
 fn typed_flags_json_stdin_and_rpc_errors() {
     let runtime = TempDir::new("typed");
-    let daemon = FakeDaemon::start(runtime.path(), Behaviour::Echo);
+    let daemon = FakeDaemon::start(runtime.path());
     let socket = daemon.socket_arg();
 
     let ping = ba(runtime.path(), &["--socket", &socket, "session.ping"]);
@@ -672,223 +628,6 @@ fn typed_flags_json_stdin_and_rpc_errors() {
     );
     assert_eq!(no_start.status.code(), Some(1));
     assert_eq!(error_code(&no_start), "CONNECTION_ERROR");
-}
-
-// ---------------------------------------------------------------------------
-// Batch pipelining
-// ---------------------------------------------------------------------------
-
-#[test]
-fn batch_pipelines_over_one_connection() {
-    let runtime = TempDir::new("batch-pipe");
-    let daemon = FakeDaemon::start(runtime.path(), Behaviour::HoldReplies(3));
-    let socket = daemon.socket_arg();
-
-    let batch_file = runtime.path().join("requests.jsonl");
-    std::fs::write(
-        &batch_file,
-        "{\"cmd\":\"session.ping\"}\n\"session.info\"\nsession.reset\n",
-    )
-    .unwrap();
-
-    let output = ba(
-        runtime.path(),
-        &[
-            "--socket",
-            &socket,
-            "batch",
-            "--file",
-            &batch_file.display().to_string(),
-        ],
-    );
-    assert_eq!(
-        output.status.code(),
-        Some(0),
-        "stderr: {}",
-        stderr_text(&output)
-    );
-    assert_eq!(
-        daemon.connections(),
-        1,
-        "batch must reuse one socket connection"
-    );
-    assert_eq!(daemon.requests().len(), 3);
-
-    let batch_stdout = stdout_text(&output);
-    let lines: Vec<&str> = batch_stdout
-        .lines()
-        .map(str::trim)
-        .filter(|l| !l.is_empty())
-        .collect();
-    assert_eq!(lines.len(), 4, "stdout: {batch_stdout}");
-    for (index, line) in lines[..3].iter().enumerate() {
-        let value: Value = serde_json::from_str(line).expect("response line");
-        assert_eq!(value["ok"], true);
-        assert_eq!(value["id"], format!("b{index}"));
-    }
-    let summary: Value = serde_json::from_str(lines[3]).expect("summary line");
-    assert_eq!(
-        summary,
-        json!({"ok": true, "summary": {"lines": 3, "succeeded": 3, "failed": 0, "skipped": 0}, "warnings": [BATCH_DEPRECATED]})
-    );
-
-    // stdin path, one shot with ids preserved
-    let via_stdin = ba_with_stdin(
-        runtime.path(),
-        &["--socket", &socket, "batch"],
-        "{\"cmd\":\"session.ping\",\"id\":\"a\"}\n{\"cmd\":\"session.info\",\"id\":\"b\"}\n",
-    );
-    assert_eq!(
-        via_stdin.status.code(),
-        Some(0),
-        "stderr: {}",
-        stderr_text(&via_stdin)
-    );
-    let ids: Vec<String> = stdout_text(&via_stdin)
-        .lines()
-        .filter(|line| !line.trim().is_empty() && !line.contains("\"summary\""))
-        .map(|line| {
-            serde_json::from_str::<Value>(line).unwrap()["id"]
-                .as_str()
-                .unwrap()
-                .to_string()
-        })
-        .collect();
-    assert_eq!(ids, vec!["a", "b"]);
-}
-
-#[test]
-fn batch_reports_malformed_lines() {
-    let runtime = TempDir::new("batch-bad");
-    let daemon = FakeDaemon::start(runtime.path(), Behaviour::Echo);
-    let socket = daemon.socket_arg();
-
-    let output = ba_with_stdin(
-        runtime.path(),
-        &["--socket", &socket, "batch"],
-        "{\"cmd\":\"session.ping\"}\n{not json\n{\"params\":{}}\n{\"cmd\":\"session.info\"}\n",
-    );
-    assert_eq!(
-        output.status.code(),
-        Some(2),
-        "stderr: {}",
-        stderr_text(&output)
-    );
-    let lines: Vec<Value> = stdout_text(&output)
-        .lines()
-        .filter(|line| !line.trim().is_empty())
-        .map(|line| serde_json::from_str(line).expect("response line"))
-        .collect();
-    assert_eq!(lines.len(), 5, "stdout: {}", stdout_text(&output));
-    // One line per input line, in input order, then the summary.
-    let codes: Vec<&Value> = lines.iter().map(|line| &line["error"]["code"]).collect();
-    assert_eq!(
-        codes,
-        [
-            &Value::Null,
-            &json!("PARSE_ERROR"),
-            &json!("PARSE_ERROR"),
-            &Value::Null,
-            &Value::Null
-        ]
-    );
-    assert_eq!(lines[0]["ok"], true);
-    assert_eq!(lines[3]["ok"], true);
-    assert_eq!(lines[1]["id"], "b1");
-    assert_eq!(lines[1]["error"]["retryable"], false);
-    assert_eq!(
-        lines[4],
-        json!({"ok": false, "summary": {"lines": 4, "succeeded": 2, "failed": 2, "skipped": 0}, "warnings": [BATCH_DEPRECATED]})
-    );
-
-    let empty = ba_with_stdin(
-        runtime.path(),
-        &["--socket", &socket, "batch"],
-        "\n# comment\n",
-    );
-    assert_eq!(empty.status.code(), Some(0));
-    assert_eq!(
-        serde_json::from_str::<Value>(stdout_text(&empty).trim()).unwrap(),
-        json!({"ok": true, "summary": {"lines": 0, "succeeded": 0, "failed": 0, "skipped": 0}, "warnings": [BATCH_DEPRECATED]})
-    );
-}
-
-#[test]
-fn batch_checks_lines_like_single_commands() {
-    let runtime = TempDir::new("batch-check");
-    let daemon = FakeDaemon::start(runtime.path(), Behaviour::Echo);
-    let socket = daemon.socket_arg();
-
-    // An unknown command and an unknown parameter are rejected locally with the errors a
-    // single call gives, and never sent; '-' reads stdin.
-    let output = ba_with_stdin(
-        runtime.path(),
-        &["--socket", &socket, "batch", "-"],
-        "{\"cmd\":\"scene.inspct\",\"id\":\"u\"}\n{\"cmd\":\"object.transform\",\"params\":{\"nme\":\"A\"},\"id\":\"v\"}\n{\"cmd\":\"object.transform\",\"params\":{\"name\":\"A\",\"location\":[1,2,3]},\"id\":\"w\"}\n",
-    );
-    assert_eq!(output.status.code(), Some(2), "{}", stderr_text(&output));
-    let lines: Vec<Value> = stdout_text(&output)
-        .lines()
-        .map(|line| serde_json::from_str(line).expect("json line"))
-        .collect();
-    assert_eq!(lines.len(), 4);
-    let single = ba(runtime.path(), &["--socket", &socket, "scene.inspct"]);
-    let single: Value = serde_json::from_str(stderr_text(&single).trim()).unwrap();
-    assert_eq!(lines[0]["id"], "u");
-    assert_eq!(lines[0]["error"], single["error"]);
-    assert_eq!(lines[1]["error"]["code"], "VALIDATION_ERROR");
-    assert_eq!(
-        lines[1]["error"]["params"],
-        json!(["params.name", "params.nme"])
-    );
-    assert!(lines[1]["error"]["fix_hint"].is_string());
-    assert_eq!(lines[2]["ok"], true);
-    assert_eq!(
-        lines[2]["result"]["echo"],
-        json!({"name": "A", "location": [1, 2, 3]})
-    );
-    assert_eq!(daemon.requests().len(), 1, "only the valid line is sent");
-}
-
-#[test]
-fn batch_stop_on_error_skips_the_rest() {
-    let runtime = TempDir::new("batch-stop");
-    let daemon = FakeDaemon::start(runtime.path(), Behaviour::Echo);
-    let socket = daemon.socket_arg();
-    let input = "session.ping\n{\"cmd\":\"session.open\",\"params\":{\"path\":\"/missing.blend\"}}\nsession.info\n# comment\nsession.ping\n";
-
-    let output = ba_with_stdin(
-        runtime.path(),
-        &["--socket", &socket, "batch", "--stop-on-error"],
-        input,
-    );
-    assert_eq!(output.status.code(), Some(1), "{}", stderr_text(&output));
-    let lines: Vec<Value> = stdout_text(&output)
-        .lines()
-        .map(|line| serde_json::from_str(line).expect("json line"))
-        .collect();
-    assert_eq!(lines.len(), 3, "{lines:?}");
-    assert_eq!(lines[0]["ok"], true);
-    assert_eq!(lines[1]["error"]["code"], "NOT_FOUND");
-    assert_eq!(lines[1]["error"]["retryable"], false);
-    assert_eq!(
-        lines[2],
-        json!({"ok": false, "summary": {"lines": 4, "succeeded": 1, "failed": 1, "skipped": 2}, "warnings": [BATCH_DEPRECATED]})
-    );
-    assert_eq!(
-        daemon.requests().len(),
-        2,
-        "nothing after the failure is sent"
-    );
-
-    // Without it every line runs.
-    let output = ba_with_stdin(runtime.path(), &["--socket", &socket, "batch"], input);
-    assert_eq!(output.status.code(), Some(1));
-    let last = stdout_text(&output).lines().last().unwrap().to_string();
-    assert_eq!(
-        serde_json::from_str::<Value>(&last).unwrap(),
-        json!({"ok": false, "summary": {"lines": 4, "succeeded": 3, "failed": 1, "skipped": 0}, "warnings": [BATCH_DEPRECATED]})
-    );
 }
 
 // ---------------------------------------------------------------------------
@@ -1733,7 +1472,6 @@ fn subcommand_help_prints_usage_and_exits_zero() {
         (&["mcp", "--help"][..], "Usage: ba mcp "),
         (&["daemon", "-h"], "Usage: ba daemon "),
         (&["daemon", "start", "--help"], "Usage: ba daemon "),
-        (&["batch", "--help"], "Usage: ba batch "),
         (&["job", "--help"], "Usage: ba job "),
         (&["pool", "-h"], "Usage: ba pool "),
         (&["config", "--help"], "Usage: ba config "),

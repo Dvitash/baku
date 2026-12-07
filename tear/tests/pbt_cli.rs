@@ -1006,7 +1006,6 @@ enum RefInv {
     Commands(Vec<String>),
     Search(Vec<String>),
     Daemon(Vec<String>),
-    Batch(Vec<String>),
     Mcp,
     SubHelp,
     Run { cmd: String, args: Vec<String> },
@@ -1021,7 +1020,6 @@ fn inv_of(invocation: &Invocation) -> RefInv {
         Invocation::Commands(v) => RefInv::Commands(v.clone()),
         Invocation::Search(v) => RefInv::Search(v.clone()),
         Invocation::Daemon(v) => RefInv::Daemon(v.clone()),
-        Invocation::Batch(v) => RefInv::Batch(v.clone()),
         Invocation::Mcp(_) => RefInv::Mcp,
         Invocation::SubHelp(_) => RefInv::SubHelp,
         Invocation::Run { cmd, args } => RefInv::Run {
@@ -1255,7 +1253,7 @@ fn globals_case() -> Gen<GlobalsCase> {
         let flat = |units: &[Vec<String>], tail: &[String]| -> Vec<String> {
             units.iter().flatten().chain(tail).cloned().collect()
         };
-        let (units, tail, invocation) = match below(src, 7)? {
+        let (units, tail, invocation) = match below(src, 6)? {
             0 => {
                 let cmd = pick(src, &SPECS)?.name.clone();
                 let rest = command_units(src)?;
@@ -1302,18 +1300,6 @@ fn globals_case() -> Gen<GlobalsCase> {
                 (units, tail, inv)
             }
             3 => {
-                let rest: Vec<Vec<String>> = match below(src, 4)? {
-                    0 => vec![],
-                    1 => vec![vec!["--file".into(), pick(src, PAYLOADS)?.to_string()]],
-                    2 => vec![vec!["-f".into(), pick(src, PAYLOADS)?.to_string()]],
-                    _ => vec![vec![format!("--file={}", pick(src, PLAIN)?)]],
-                };
-                let inv = RefInv::Batch(flat(&rest, &[]));
-                let mut units = vec![vec!["batch".to_string()]];
-                units.extend(rest);
-                (units, vec![], inv)
-            }
-            4 => {
                 let name = pick(src, &["describe", "help", "commands", "search"])?.to_string();
                 let mut rest = Vec::new();
                 for _ in 0..below(src, 3)? {
@@ -1336,7 +1322,7 @@ fn globals_case() -> Gen<GlobalsCase> {
                 units.extend(rest);
                 (units, tail, inv)
             }
-            5 => (vec![vec!["mcp".to_string()]], vec![], RefInv::Mcp),
+            4 => (vec![vec!["mcp".to_string()]], vec![], RefInv::Mcp),
             _ => (vec![vec!["version".to_string()]], vec![], RefInv::Version),
         };
         let (globals, expected) = gen_globals(src)?;
@@ -2028,7 +2014,6 @@ const ATOMS: &[&str] = &[
     "daemon",
     "stop",
     "--all",
-    "batch",
     "mcp",
     "job",
     "pool",
@@ -2146,7 +2131,6 @@ const CORES: &[&[&str]] = &[
     &["session.ping"],
     &["daemon", "stop"],
     &["scene.inspect", "--limit", "3"],
-    &["batch"],
 ];
 
 fn s(items: &[&str]) -> Vec<String> {

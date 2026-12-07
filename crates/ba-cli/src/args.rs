@@ -136,7 +136,6 @@ pub enum Invocation {
     Commands(Vec<String>),
     Search(Vec<String>),
     Daemon(Vec<String>),
-    Batch(Vec<String>),
     Mcp(McpArgs),
     Run {
         cmd: String,
@@ -316,7 +315,6 @@ pub fn parse(argv: &[String]) -> Result<Parsed, CliError> {
         "guide" => Invocation::Guide,
         "search" => Invocation::Search(rest),
         "daemon" => Invocation::Daemon(rest),
-        "batch" => Invocation::Batch(rest),
         "script" => script_invocation(rest)?,
         "mcp" => Invocation::Mcp(parse_mcp_args(&rest)?),
         "version" => Invocation::Version,
@@ -363,17 +361,6 @@ fn subcommand_help(command: &str, first: Option<&String>) -> Option<&'static str
             "Usage: ba daemon <start|stop|status|restart|list> [NAME] [--session NAME] [--all]\n\n",
             "Manage session daemons: start, stop, restart or report one session (NAME or\n",
             "--session, default \"default\"), list every session, or stop them all with --all.\n"
-        ),
-        "batch" => concat!(
-            "Usage: ba batch [--stop-on-error] [--file PATH | -] < requests.jsonl\n\n",
-            "Deprecated: use ba script FILE (script.run) to run many commands in one call.\n\n",
-            "Run one request per input line ({\"cmd\": ..., \"params\": {...}, \"id\": ...}, a\n",
-            "JSON command string, or a bare command name) over one connection. Each line is\n",
-            "checked like a single command; prints one JSON reply per line in input order\n",
-            "({id, ok, result} or {id, ok: false, error}), then a summary line\n",
-            "{ok, summary: {lines, succeeded, failed, skipped}}. Every line runs even after a\n",
-            "failure unless --stop-on-error, which sends one at a time and skips the rest\n",
-            "after the first failure. Exit 2 if a line was rejected locally, 1 if any failed.\n"
         ),
         "script" => concat!(
             "Usage: ba script <FILE | -> [--params OBJ] [--module-paths DIR:DIR] [--root DIR]\n",
@@ -762,17 +749,10 @@ mod tests {
             other => panic!("unexpected: {other:?}"),
         }
 
-        // job / pool / config / batch / mcp with trailing globals
+        // job / pool / config / mcp with trailing globals
         let pj = parsed_for(&["job", "list", "--session", "s1"]);
         assert_eq!(pj.globals.session.as_deref(), Some("s1"));
         assert!(matches!(pj.invocation, Invocation::Run { ref cmd, .. } if cmd == "job.list"));
-
-        let pb = parsed_for(&["batch", "--file", "in.jsonl", "--socket", "/tmp/b.sock"]);
-        assert_eq!(
-            pb.globals.socket.as_deref(),
-            Some(std::path::Path::new("/tmp/b.sock"))
-        );
-        assert!(matches!(pb.invocation, Invocation::Batch(ref a) if a == &["--file", "in.jsonl"]));
 
         let pm = parsed_for(&["mcp", "--session", "m1", "--runtime-dir", "/tmp/rt"]);
         assert_eq!(pm.globals.session.as_deref(), Some("m1"));

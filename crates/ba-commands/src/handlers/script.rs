@@ -98,7 +98,7 @@ fn run(_ctx: &mut CommandContext<'_>, _params: &Value) -> Result<Value, CommandE
         ErrorCode::InvalidState,
         "script.run is not built into this ba-daemon (built with --no-default-features)",
     )
-    .with_hint("Rebuild ba-daemon with its default features, or chain commands with ba batch."))
+    .with_hint("Rebuild ba-daemon with its default features to run scripts."))
 }
 
 #[cfg(feature = "script")]

@@ -119,8 +119,8 @@ pub fn read_frame_with_limit<R: Read, T: serde::de::DeserializeOwned>(
 
 /// Serialize a message into one complete length-prefixed frame.
 ///
-/// Kept public so callers that batch frames (for example `ba batch`) can build
-/// a byte buffer without a second copy at the socket layer.
+/// Kept public so callers that send several frames at once can build a byte
+/// buffer without a second copy at the socket layer.
 pub fn encode_frame<T: serde::Serialize>(msg: &T) -> io::Result<Vec<u8>> {
     let payload = serde_json::to_vec(msg)
         .map_err(|e| invalid_data(format!("could not serialize frame: {e}")))?;
