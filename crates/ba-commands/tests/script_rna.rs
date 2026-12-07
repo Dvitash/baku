@@ -530,3 +530,22 @@ fn function_results_and_evaluated_data_stay_valid() {
         );
     });
 }
+
+/// A key that is not a property of the struct is never written silently to the wrapper: it raises.
+#[test]
+fn unknown_keys_raise_instead_of_writing_nowhere() {
+    shared_engine(false, |eng| {
+        if !rna_available() {
+            return;
+        }
+        let mut s = Session::new(eng);
+        let out = s.run(
+            r#"
+            const ob = D.objects.new("ext", null);
+            const fail = (f) => { try { f(); return "no error"; } catch (e) { return e.name; } };
+            return [fail(() => { ob["k"] = 0.5; }), fail(() => { ob.not_a_property = 1; }), fail(() => { ob.location.q = 1; }), ob.k];
+            "#,
+        );
+        assert_eq!(out, json!(["TypeError", "TypeError", "TypeError", null]));
+    });
+}

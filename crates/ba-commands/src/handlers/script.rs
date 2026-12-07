@@ -92,7 +92,7 @@ mod vm {
     const PRELUDE: &str = r#"
 const __T = [];
 const __VP = new Map();
-function __wrap(e) { if (e === null || e === undefined || e < 0) return null; const o = Object.create(__proto(e % 65536)); o.__h = e; return o; }
+function __wrap(e) { if (e === null || e === undefined || e < 0) return null; const o = Object.create(__proto(e % 65536)); o.__h = e; return Object.preventExtensions(o); }
 function __un(v) { if (v !== null && typeof v === "object" && v.__o !== undefined) return v.toArray(); return v; }
 function __kind(a) { const n = a && a.constructor ? a.constructor.name : ""; const k = { Int32Array: 0, Int16Array: 1, Float64Array: 4, Float32Array: 5, Uint8Array: 6, Uint16Array: 7, BigInt64Array: 8, BigUint64Array: 9, Int8Array: 10 }[n]; if (k === undefined) { throw new TypeError("foreach_get/foreach_set take a typed array, got " + (n || typeof a)); } return k; }
 const __SB = {
@@ -106,7 +106,7 @@ const __VB = {
   toString() { return "[" + this.toArray().join(", ") + "]"; },
 };
 ["x", "y", "z", "w"].forEach((k, n) => { Object.defineProperty(__VB, k, { get() { return __rna.geti(this.__o, this.__i, n); }, set(v) { __rna.seti(this.__o, this.__i, n, v); } }); });
-function __vec(o, i, len, key) { let p = __VP.get(key); if (p === undefined) { p = Object.create(__VB); for (let n = 0; n < len; n++) { Object.defineProperty(p, n, { get() { return __rna.geti(this.__o, this.__i, n); }, set(v) { __rna.seti(this.__o, this.__i, n, v); } }); } Object.defineProperty(p, "length", { value: len }); __VP.set(key, p); } const v = Object.create(p); v.__o = o; v.__i = i; return v; }
+function __vec(o, i, len, key) { let p = __VP.get(key); if (p === undefined) { p = Object.create(__VB); for (let n = 0; n < len; n++) { Object.defineProperty(p, n, { get() { return __rna.geti(this.__o, this.__i, n); }, set(v) { __rna.seti(this.__o, this.__i, n, v); } }); } Object.defineProperty(p, "length", { value: len }); __VP.set(key, p); } const v = Object.create(p); v.__o = o; v.__i = i; return Object.preventExtensions(v); }
 const __CB = {
   get length() { return __rna.len(this.__h); },
   get(k, d) { const e = typeof k === "number" ? __rna.at(this.__h, k) : __rna.key(this.__h, String(k)); return e < 0 ? (d === undefined ? null : d) : __wrap(e); },
