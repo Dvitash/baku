@@ -210,15 +210,17 @@ function __proto(t) {
   __T[t] = p; return p;
 }
 __rna.global("__wrap", __wrap);
-__rna.global("D", __wrap(__rna.root(0)));
-__rna.global("C", __wrap(__rna.root(1)));
+const __D = __wrap(__rna.root(0));
+const __C = __wrap(__rna.root(1));
+__rna.global("D", __D);
+__rna.global("C", __C);
 __rna.global("globalThis", __rna.hi(Object.prototype, __rna.gget, __rna.gset));
 const __OM = new Map();
 function __nm(v) { return v !== null && typeof v === "object" && v.__h !== undefined ? v.name : Array.isArray(v) ? v.map(__nm) : v; }
 function __names(o) { if (o === undefined || o === null) return null; const r = {}; for (const k of Object.keys(o)) { r[k] = __nm(o[k]); } return JSON.stringify(r); }
 function __opfn(id) { const f = function (kw, override) { return __rna.op(id, __names(kw === undefined ? {} : kw), __names(override)); }; f.poll = function () { return __rna.op(id, null, null); }; return f; }
 function __opmod(m) { let o = __OM.get(m); if (o === undefined) { const fns = new Map(); o = __rna.hi(Object.prototype, function (n) { let f = fns.get(n); if (f === undefined) { f = __opfn(m + "." + n); fns.set(n, f); } return f; }, undefined); __OM.set(m, o); } return o; }
-__rna.global("bpy", Object.freeze({ data: D, context: C, ops: __rna.hi(Object.prototype, __opmod, undefined) }));
+__rna.global("bpy", Object.freeze({ data: __D, context: __C, ops: __rna.hi(Object.prototype, __opmod, undefined) }));
 "#;
 
     fn prelude() -> &'static str {

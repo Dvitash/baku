@@ -74,6 +74,8 @@ Long work, sessions, GPU
 Scripts versus bpy (same spelling otherwise: coll['name'], coll[0], ob['prop'], bpy.ops.x.y(...))
   bpy                          here
   coll['missing'] KeyError     undefined
+  coll['keys'] (object named)  collection members win (keys, get, find, new, length, ...): for names
+                               that may clash or come from data, use coll.get(name)
   ob['k'] = 2.0 (FLOAT)        2 is INT for a new property (one number type); an existing FLOAT stays FLOAT
   del ob['k']                  ob['k'] = null
   ob.typo = v AttributeError   makes an ID property, unless it is near a property name (refused)

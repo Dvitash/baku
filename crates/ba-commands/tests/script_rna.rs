@@ -684,3 +684,33 @@ fn new_ids_at_reused_addresses_are_valid() {
         assert_eq!(out, json!({"made": 800, "failed": 0, "first": null}));
     });
 }
+
+/// Collection members win over item names (an object named "keys" is reached with get), and a program may
+/// declare its own D and C without breaking bpy.
+#[test]
+fn members_win_and_programs_may_shadow_d_and_c() {
+    shared_engine(false, |eng| {
+        if !rna_available() {
+            return;
+        }
+        let mut s = Session::new(eng);
+        let out = s.run(
+            r#"
+            for (const n of ["keys", "find", "mug"]) bpy.context.scene.collection.objects.link(bpy.data.objects.new(n, null));
+            const C = 1;
+            const D = 2;
+            const objects = bpy.data.objects;
+            return {
+              keys: objects.keys(), find: objects.find("mug"), member: typeof objects["keys"],
+              by_get: [objects.get("keys").name, objects.get("find").name], keyed: objects["mug"].name,
+              scene: bpy.context.scene.name, shadowed: [C, D],
+            };
+            "#,
+        );
+        assert_eq!(
+            out,
+            json!({"keys": ["find", "keys", "mug"], "find": 2, "member": "function", "by_get": ["keys", "find"],
+                   "keyed": "mug", "scene": "Scene", "shadowed": [1, 2]})
+        );
+    });
+}
