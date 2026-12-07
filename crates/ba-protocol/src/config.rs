@@ -36,6 +36,7 @@ pub const ENV_OVERRIDES: &[&str] = &[
     "BLENDER_AGENT_GPU_SLOT_PREFIX",
     "BLENDER_AGENT_GPU_SLOTS_FOR_CPU_RENDERS",
     "BLENDER_AGENT_GPU_WAIT_TIMEOUT_MS",
+    "BLENDER_AGENT_SCRIPT_MAX_SOURCE_BYTES",
 ];
 
 /// Default number of machine-wide GPU slots (config gpu_slots).

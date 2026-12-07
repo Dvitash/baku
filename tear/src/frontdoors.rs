@@ -624,7 +624,14 @@ impl McpCall {
         if let Some(structured) = result.get("structuredContent") {
             return Some(structured.clone());
         }
-        parse_json(result.get("content")?.as_array()?.first()?.get("text")?.as_str()?)
+        parse_json(
+            result
+                .get("content")?
+                .as_array()?
+                .first()?
+                .get("text")?
+                .as_str()?,
+        )
     }
 
     fn protocol_code(&self) -> Option<i64> {

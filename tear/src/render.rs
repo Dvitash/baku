@@ -1099,7 +1099,10 @@ impl Render {
             .iter()
             .filter_map(|row| row["path"].as_str().map(String::from))
             .collect();
-        let stats: Vec<&Value> = rows.iter().filter(|row| row.get("mean_luma").is_some()).collect();
+        let stats: Vec<&Value> = rows
+            .iter()
+            .filter(|row| row.get("mean_luma").is_some())
+            .collect();
         if files.len() != frames.len()
             || r["frames_rendered"] != json!(frames.len())
             || stats.len() != frames.len()

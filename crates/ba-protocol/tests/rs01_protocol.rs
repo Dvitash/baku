@@ -398,7 +398,7 @@ fn config_json_roundtrip_defaults_and_env_overrides() {
     assert!(config.gpu_slots_for_cpu_renders);
     assert_eq!(config.gpu_wait_timeout_ms, 5000);
 
-    assert_eq!(ENV_OVERRIDES.len(), 20);
+    assert_eq!(ENV_OVERRIDES.len(), 21);
     assert!(BaConfig::config_path().ends_with("config.json"));
 
     let _ = fs::remove_dir_all(&dir);

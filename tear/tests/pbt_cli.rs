@@ -1312,8 +1312,7 @@ fn globals_case() -> Gen<GlobalsCase> {
                 (units, vec![], inv)
             }
             4 => {
-                let name =
-                    pick(src, &["describe", "help", "commands", "search"])?.to_string();
+                let name = pick(src, &["describe", "help", "commands", "search"])?.to_string();
                 let mut rest = Vec::new();
                 for _ in 0..below(src, 3)? {
                     rest.push(vec![

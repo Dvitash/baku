@@ -1328,7 +1328,12 @@ impl SnapshotsTest {
                     check_eq(p, "restore.name", json!(n), &v["name"])?;
                     check_eq(p, "restore.branch", json!(next.branch), &v["branch"])?;
                     let objects = next.live.scene.objects.len();
-                    check_eq(p, "restore.object_count", json!(objects), &v["object_count"])?;
+                    check_eq(
+                        p,
+                        "restore.object_count",
+                        json!(objects),
+                        &v["object_count"],
+                    )?;
                     *m = next;
                     return Ok((v, "M-SNAP-1"));
                 }
@@ -1365,7 +1370,12 @@ impl SnapshotsTest {
                     check_eq(p, "branch.branch", json!(out.branch), &v["branch"])?;
                     check_eq(p, "branch.snapshot", json!(out.snapshot), &v["snapshot"])?;
                     check_eq(p, "branch.restored", json!(out.restored), &v["restored"])?;
-                    check_eq(p, "branch.branches", branch_rows(&next.branches), &v["branches"])?;
+                    check_eq(
+                        p,
+                        "branch.branches",
+                        branch_rows(&next.branches),
+                        &v["branches"],
+                    )?;
                     let objects = next.live.scene.objects.len();
                     check_eq(p, "branch.object_count", json!(objects), &v["object_count"])?;
                     *m = next;
@@ -1411,7 +1421,12 @@ impl SnapshotsTest {
                     m.live = m.files[slot].clone();
                 }
                 let objects = m.live.scene.objects.len();
-                check_eq("M-SNAP-5", "open.object_count", json!(objects), &v["object_count"])?;
+                check_eq(
+                    "M-SNAP-5",
+                    "open.object_count",
+                    json!(objects),
+                    &v["object_count"],
+                )?;
                 Ok((v, "M-SNAP-5"))
             }
             _ => unreachable!("not a snapshot op"),

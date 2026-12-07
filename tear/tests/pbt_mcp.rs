@@ -455,7 +455,9 @@ fn check_tool_result(cmd: &str, args: &Value, result: &Value) -> Result<(), Stri
             .split_once('\n')
             .ok_or(format!("{cmd}: error text without a JSON line: {text}"))?;
         if !line.starts_with(&format!("{}: ", payload["code"].as_str().unwrap_or("?"))) {
-            return Err(format!("{cmd}: error line does not lead with the code: {line}"));
+            return Err(format!(
+                "{cmd}: error line does not lead with the code: {line}"
+            ));
         }
         json
     } else {
@@ -464,7 +466,9 @@ fn check_tool_result(cmd: &str, args: &Value, result: &Value) -> Result<(), Stri
     let parsed: Value = serde_json::from_str(json_text)
         .map_err(|e| format!("{cmd}: text is not JSON ({e}): {text}"))?;
     if parsed != payload {
-        return Err(format!("{cmd}: text and structuredContent differ: {result}"));
+        return Err(format!(
+            "{cmd}: text and structuredContent differ: {result}"
+        ));
     }
     if errs.is_empty() {
         if result["isError"] != json!(false) || payload != fake_result() {
