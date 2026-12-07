@@ -1789,7 +1789,8 @@ return { step };
     /// Paths fs.write wrote in a run, for its files.
     type Written = Arc<std::sync::Mutex<Vec<String>>>;
 
-    /// fs: read, write, list and exists on text files under root and the module paths.
+    /// fs: read, write, list, exists and stat under root and the module paths (read and write
+    /// are text; the others work for any file).
     fn fs_object(roots: Arc<crate::handlers::script_fs::Roots>, written: Written) -> HostValue {
         fn text(args: &[HostValue], i: usize) -> Option<String> {
             match args.get(i) {
@@ -1804,7 +1805,7 @@ return { step };
                 ErrorCode::ValidationError
             };
             let error = CommandError::new(code, message).with_hint(
-                "fs reads and writes UTF-8 text under script.run root (module paths read only), by relative path.",
+                "fs reads and writes UTF-8 text under script.run root (module paths read only); fs.list, fs.exists and fs.stat work for any file. Paths are relative to the root, or absolute inside it.",
             );
             with_session(|_, stats| {
                 stats.last_error = Some((error.message.clone(), error.clone()));
@@ -1865,18 +1866,27 @@ return { step };
                 .map(|names| HostValue::from_json(&json!(names)))
                 .map_err(|m| thrown("list", m))
         });
+        let exists_roots = Arc::clone(&roots);
         let exists = HostFunction::new(move |args, _| {
             let path = path_arg("exists", &args, None)?;
-            roots
+            exists_roots
                 .exists(&path)
                 .map(|b| HostValue::from_json(&json!(b)))
                 .map_err(|m| thrown("exists", m))
+        });
+        let stat = HostFunction::new(move |args, _| {
+            let path = path_arg("stat", &args, None)?;
+            roots
+                .stat(&path)
+                .map(|value| HostValue::from_json(&value))
+                .map_err(|m| thrown("stat", m))
         });
         HostValue::Object(vec![
             ("read".into(), HostValue::Function(read)),
             ("write".into(), HostValue::Function(write)),
             ("list".into(), HostValue::Function(list)),
             ("exists".into(), HostValue::Function(exists)),
+            ("stat".into(), HostValue::Function(stat)),
         ])
     }
 

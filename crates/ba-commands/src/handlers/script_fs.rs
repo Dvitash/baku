@@ -1,10 +1,12 @@
 //! script.run's fs: text files under the run's root (read and write) and its module paths
-//! (read only). Paths are relative; absolute paths, '..' above the base and symlinks leading
-//! out are refused, as for imports. Text only (UTF-8), each file at most
+//! (read only). A path is relative to the base, or absolute inside it (the paths commands
+//! return are absolute); anything outside, '..' above a base and symlinks leading out are
+//! refused, as for imports. Text only (UTF-8), each file at most
 //! config.script_max_source_bytes; writes go to a temporary file renamed over the target.
 //!
-//! Names are names: [`Roots::list`] and [`Roots::exists`] see every file, a .blend included;
-//! only reading and writing are text, and the read error says so and names session.open.
+//! Names are names: [`Roots::list`], [`Roots::exists`] and [`Roots::stat`] see every file, a
+//! .blend included; only reading and writing are text, and the read error says so and names
+//! session.open.
 
 use std::path::{Component, Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -37,6 +39,15 @@ impl Roots {
         Ok(canonical)
     }
 
+    /// The bases named for an error message: "the root /work" or "the root and module paths".
+    fn bases_text(&self, write: bool) -> String {
+        match (&self.root, write || self.modules.is_empty()) {
+            (Some(root), true) => format!("the root {}", root.display()),
+            (Some(root), false) => format!("the root {} and the module paths", root.display()),
+            (None, _) => "the module paths".to_string(),
+        }
+    }
+
     fn bases(&self, write: bool) -> Vec<&PathBuf> {
         let mut bases: Vec<&PathBuf> = self.root.iter().collect();
         if !write {
@@ -45,24 +56,10 @@ impl Roots {
         bases
     }
 
-    /// The file a relative path names: under the root, else (reading) the first module path
-    /// holding it. Checks it stays under that base, symlinks resolved.
+    /// The file a path names: under the root, else (reading) the first module path holding it.
+    /// A relative path is taken under each base; an absolute path must already be inside one.
+    /// Checks the result stays under that base, symlinks resolved.
     pub fn resolve(&self, op: &str, path: &str, write: bool) -> Result<PathBuf, String> {
-        let rel = Path::new(path);
-        if rel.is_absolute() || path.starts_with('/') || path.starts_with('\\') {
-            return Err(format!(
-                "fs.{op} '{path}': absolute paths are refused; use a path relative to the root"
-            ));
-        }
-        let mut parts = PathBuf::new();
-        for component in rel.components() {
-            match component {
-                Component::Normal(part) => parts.push(part),
-                Component::CurDir => {}
-                Component::ParentDir if parts.pop() => {}
-                _ => return Err(format!("fs.{op} '{path}' leaves the root and is refused")),
-            }
-        }
         let bases = self.bases(write);
         if bases.is_empty() {
             return Err(if write {
@@ -72,6 +69,36 @@ impl Roots {
                     "fs.{op} '{path}': no root or module paths; pass script.run root or module_paths"
                 )
             });
+        }
+        let raw = Path::new(path);
+        // An absolute path inside a base names the same file as the relative path under it, so
+        // a path a command returned can be passed straight back.
+        let (bases, rel) = if raw.is_absolute() || path.starts_with('/') || path.starts_with('\\') {
+            let real = resolved_prefix(raw);
+            match bases.iter().find_map(|base| {
+                real.strip_prefix(base)
+                    .ok()
+                    .map(|rel| (*base, rel.to_owned()))
+            }) {
+                Some((base, rel)) => (vec![base], rel),
+                None => {
+                    return Err(format!(
+                        "fs.{op} '{path}': outside {} and refused; pass a path under it (relative or absolute)",
+                        self.bases_text(write)
+                    ));
+                }
+            }
+        } else {
+            (bases, raw.to_owned())
+        };
+        let mut parts = PathBuf::new();
+        for component in rel.components() {
+            match component {
+                Component::Normal(part) => parts.push(part),
+                Component::CurDir => {}
+                Component::ParentDir if parts.pop() => {}
+                _ => return Err(format!("fs.{op} '{path}' leaves the root and is refused")),
+            }
         }
         let mut first = None;
         for base in bases {
@@ -163,6 +190,45 @@ impl Roots {
 
     pub fn exists(&self, path: &str) -> Result<bool, String> {
         Ok(self.resolve("exists", path, false)?.exists())
+    }
+
+    /// What a path is, for any file (a .blend included): its absolute path, kind ("file" or
+    /// "dir"), bytes (null for a directory) and modification time in epoch seconds.
+    pub fn stat(&self, path: &str) -> Result<serde_json::Value, String> {
+        let full = self.resolve("stat", path, false)?;
+        let meta = std::fs::metadata(&full).map_err(|e| format!("fs.stat '{path}': {e}"))?;
+        let modified = meta
+            .modified()
+            .ok()
+            .and_then(|at| at.duration_since(std::time::UNIX_EPOCH).ok())
+            .map(|since| (since.as_secs_f64() * 1000.0).round() / 1000.0);
+        Ok(serde_json::json!({
+            "path": full.to_string_lossy(),
+            "kind": if meta.is_dir() { "dir" } else { "file" },
+            "bytes": if meta.is_dir() { serde_json::Value::Null } else { serde_json::json!(meta.len()) },
+            "modified_at": modified,
+        }))
+    }
+}
+
+/// `path` with its existing leading part canonicalised, so a path through a symlinked
+/// directory (/tmp -> /private/tmp) still matches a canonical base.
+fn resolved_prefix(path: &Path) -> PathBuf {
+    let mut rest: Vec<std::ffi::OsString> = Vec::new();
+    let mut current = path;
+    loop {
+        if let Ok(real) = std::fs::canonicalize(current) {
+            let mut out = real;
+            out.extend(rest.iter().rev());
+            return out;
+        }
+        match (current.parent(), current.file_name()) {
+            (Some(parent), Some(name)) => {
+                rest.push(name.to_owned());
+                current = parent;
+            }
+            _ => return path.to_owned(),
+        }
     }
 }
 

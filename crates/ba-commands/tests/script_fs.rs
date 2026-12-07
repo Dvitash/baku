@@ -141,12 +141,61 @@ return {path, back: JSON.parse(fs.read('out/report.json')), list: fs.list(), out
             "mine"
         );
 
-        // Refused: absolute paths, '..' above the root, symlinks leading out, non-text.
+        // An absolute path inside a base names the same file as the relative path under it,
+        // so a path a command returned can be passed straight back.
+        let out = run(
+            &mut s,
+            &format!(
+                "return {{read: fs.read('{}'), card: fs.read('{}'), has: fs.exists('{}'),
+  list: fs.list('{}'), wrote: fs.write('{}', 'absolute')}};",
+                root.join("spec.json").display(),
+                kit.join("lib/card.md").display(),
+                root.join("spec.json").display(),
+                root.join("out").display(),
+                root.join("out/abs.json").display(),
+            ),
+        )
+        .unwrap();
+        assert_eq!(out["result"]["read"], json!(r#"{"shots": 3}"#), "{out}");
+        assert_eq!(out["result"]["card"], json!("# card\n"), "{out}");
+        assert_eq!(out["result"]["has"], json!(true), "{out}");
+        assert_eq!(out["result"]["list"], json!(["report.json"]), "{out}");
+        assert_eq!(
+            out["result"]["wrote"],
+            json!(root.join("out/abs.json")),
+            "{out}"
+        );
+        assert_eq!(
+            fs::read_to_string(root.join("out/abs.json")).unwrap(),
+            "absolute"
+        );
+        // Writes stay under the root: a module path's file is read-only by any form of path.
+        let refused = run(
+            &mut s,
+            &format!(
+                "try {{ fs.write('{}', 'x') }} catch (e) {{ return e.message }}",
+                kit.join("lib/card.md").display()
+            ),
+        )
+        .unwrap();
+        assert!(
+            refused["result"]
+                .as_str()
+                .unwrap()
+                .contains("pass a path under it"),
+            "{refused}"
+        );
+        assert_eq!(
+            fs::read_to_string(kit.join("lib/card.md")).unwrap(),
+            "# card\n"
+        );
+
+        // Refused: a path outside the bases, '..' above the root, symlinks leading out, non-text.
         for (code, needle) in [
-            ("fs.read('/etc/hostname')", "absolute paths are refused"),
+            ("fs.read('/etc/hostname')", "pass a path under it"),
             (
                 &*format!("fs.read('{}')", outside.join("secret.txt").display()),
-                "absolute paths are refused",
+                "pass a path under it",
             ),
             ("fs.read('../outside/secret.txt')", "leaves the root"),
             ("fs.write('a/../../outside/x.txt', 'x')", "leaves the root"),
@@ -232,8 +281,10 @@ fn fs_sees_a_blend_by_name_and_reads_text_only() {
         let out = run(
             &mut s,
             "const o = {list: fs.list('shots'), has: fs.exists('shots/hero.blend'),
-  missing: fs.exists('shots/nope.blend')};
+  missing: fs.exists('shots/nope.blend'), stat: fs.stat('shots/hero.blend'),
+  dir: fs.stat('shots')};
 try { fs.read('shots/hero.blend') } catch (e) { o.read = [e.code, e.message] }
+try { fs.stat('shots/nope.blend') } catch (e) { o.stat_missing = e.code }
 o.wrote = fs.write('shots/notes.blend', 'a name is just a name');
 return o;",
         )
@@ -256,6 +307,20 @@ return o;",
             fs::read_to_string(root.join("shots/notes.blend")).unwrap(),
             "a name is just a name"
         );
+
+        // fs.stat says what a file is without reading it.
+        let stat = &result["stat"];
+        assert_eq!(stat["path"], json!(blend), "{out}");
+        assert_eq!(stat["kind"], "file", "{out}");
+        assert_eq!(
+            stat["bytes"].as_u64(),
+            Some(fs::metadata(&blend).unwrap().len()),
+            "{out}"
+        );
+        assert!(stat["modified_at"].as_f64().unwrap_or(0.0) > 0.0, "{out}");
+        assert_eq!(result["dir"]["kind"], "dir", "{out}");
+        assert_eq!(result["dir"]["bytes"], Value::Null, "{out}");
+        assert_eq!(result["stat_missing"], json!("NOT_FOUND"), "{out}");
         let _ = fs::remove_dir_all(&root);
     });
 }
