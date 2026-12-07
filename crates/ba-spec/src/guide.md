@@ -81,8 +81,7 @@ Errors
   retry: unchanged only when retryable.
   coercion: an unambiguous string ("true", "320") is read as the schema's type.
   in scripts: at most three lines. file:line:col (and step), message, hint.
-  exit codes: 0 ok, 1 failure, 2 usage, 3 not found, 5 state, 6 check failed (the command
-    ran and its result says ok: false, as scene.validate with errors).
+  exit codes: {exit_codes}.
   every code: ba describe --errors.
 
 Long work, sessions, GPU

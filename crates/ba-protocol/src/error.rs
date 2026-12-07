@@ -32,6 +32,20 @@ pub const EXIT_NOT_FOUND: i32 = 3;
 pub const EXIT_STATE: i32 = 5;
 pub const EXIT_CHECK_FAILED: i32 = 6;
 
+/// Every exit status with its meaning, the one definition `ba guide` and
+/// `ba describe --errors` both print.
+pub const EXIT_CODES: [(i32, &str); 6] = [
+    (0, "ok"),
+    (EXIT_FAILURE, "failure"),
+    (EXIT_USAGE, "usage"),
+    (EXIT_NOT_FOUND, "not found"),
+    (EXIT_STATE, "state or conflict"),
+    (
+        EXIT_CHECK_FAILED,
+        "check failed (the command ran and its result says ok: false)",
+    ),
+];
+
 impl ErrorCode {
     /// Every code, in declaration order (`ba describe --errors` lists each).
     pub const ALL: [ErrorCode; 12] = [

@@ -27,6 +27,16 @@ pub fn guide() -> String {
     CORE.replace("{signatures}", &signatures(&registry))
         .replace("{commands}", &commands(&registry))
         .replace("{config_keys}", &config_keys(&registry).join(", "))
+        .replace("{exit_codes}", &exit_codes())
+}
+
+/// The exit statuses, from [`ba_protocol::error::EXIT_CODES`].
+fn exit_codes() -> String {
+    ba_protocol::error::EXIT_CODES
+        .iter()
+        .map(|(code, meaning)| format!("{code} {meaning}"))
+        .collect::<Vec<_>>()
+        .join(", ")
 }
 
 /// One line per key command: its short-form signature.

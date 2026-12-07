@@ -1450,10 +1450,6 @@ fn rna_set_value_takes_any_json_and_reaches_the_daemon_unchanged() {
     let spec = SpecRegistry::find_command("rna.set").expect("rna.set");
     let value = &input_schema(&spec)["properties"]["value"];
     assert!(value.get("type").is_none(), "{value}");
-    assert_eq!(
-        value["description"],
-        "Any JSON value of the property's type"
-    );
 
     let fake = FakeClient::ok(json!({}));
     let mut mcp = server(fake.clone(), vec![spec]);

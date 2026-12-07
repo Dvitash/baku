@@ -243,7 +243,10 @@ pub fn error_catalog() -> Value {
     }
     json!({
         "errors": codes,
-        "exit_codes": {"0": "ok", "1": "failure", "2": "usage", "3": "not found", "5": "state or conflict", "6": "check failed (result ok: false)"},
+        "exit_codes": ba_protocol::error::EXIT_CODES
+            .iter()
+            .map(|(code, meaning)| (code.to_string(), json!(meaning)))
+            .collect::<serde_json::Map<String, Value>>(),
     })
 }
 

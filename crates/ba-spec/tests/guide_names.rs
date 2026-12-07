@@ -32,6 +32,41 @@ fn every_command_the_guide_names_exists() {
     );
 }
 
+/// The guide's generated parts come from the registry and ba-protocol, not from the page:
+/// every placeholder is filled, and the exit statuses and key-command signatures are the ones
+/// the code defines.
+#[test]
+fn the_guide_generates_its_signatures_exit_codes_and_groups() {
+    let registry = SpecRegistry::load_all();
+    let text = guide();
+    for placeholder in [
+        "{signatures}",
+        "{commands}",
+        "{config_keys}",
+        "{exit_codes}",
+    ] {
+        assert!(
+            !text.contains(placeholder),
+            "{placeholder} was left unfilled"
+        );
+    }
+    for (code, meaning) in ba_protocol::error::EXIT_CODES {
+        assert!(
+            text.contains(&format!("{code} {meaning}")),
+            "the guide does not print exit status {code}"
+        );
+    }
+    for name in ba_spec::guide::KEY_COMMANDS {
+        let spec = registry.get(name).expect(name);
+        assert!(
+            text.contains(&ba_spec::describe::signature(spec, 220)),
+            "the guide does not print {name}'s generated signature"
+        );
+    }
+    let groups = ba_spec::guide::commands(&registry);
+    assert!(text.contains(groups.trim_end()), "command groups missing");
+}
+
 #[test]
 fn every_config_key_the_guide_names_exists() {
     let keys = config_keys(&SpecRegistry::load_all());

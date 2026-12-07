@@ -586,7 +586,7 @@ fn acquire_error(
                     waited.as_millis()
                 ),
             )
-            .with_hint(format!("{retry}{lower} A GPU-free session (gpu false) renders Cycles on the CPU without admission. Do not kill daemons to free the GPU."))
+            .with_hint(format!("{retry}{lower} A GPU-free session (gpu false) renders Cycles on the CPU without admission."))
             .with_details(json!({
                 "reason": "GPU_BUSY",
                 "gpu_wait_ms": waited.as_millis() as u64,

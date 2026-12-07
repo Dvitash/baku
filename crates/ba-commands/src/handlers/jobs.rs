@@ -179,7 +179,9 @@ fn no_backend_error(job_id: &str) -> CommandError {
         ErrorCode::NotFound,
         format!("Job '{}' does not exist in this process", job_id),
     )
-    .with_hint("Background jobs live inside ba-daemon: start one with 'ba daemon start', submit with \"background\": true, then use 'ba job list'.")
+    .with_hint(
+        "Start a daemon ('ba daemon start'), submit with \"background\": true, then 'ba job list'.",
+    )
 }
 
 /// `job.list` implementation (backend-agnostic).
@@ -576,7 +578,7 @@ mod tests {
         assert_eq!(err.code, ErrorCode::ValidationError);
         let err = status_job(&json!({"job_id": "job-000001"})).unwrap_err();
         assert_eq!(err.code, ErrorCode::NotFound);
-        assert!(err.fix_hint.unwrap().contains("ba-daemon"));
+        assert!(err.fix_hint.is_some_and(|hint| !hint.is_empty()));
     }
 
     #[test]

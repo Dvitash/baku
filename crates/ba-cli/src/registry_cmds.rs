@@ -288,8 +288,15 @@ fn describe_errors(globals: &Globals, as_json: bool) -> i32 {
         output::print_json(&catalog, globals.pretty);
         return 0;
     }
-    let mut text = String::from(
-        "Errors are {code, message, fix_hint, retryable, params?, details?}; fix_hint is specific\nto the call, details.fix (when derivable) is the corrected call {cmd, params} or the\naccepted values {param, accepted}. Retry unchanged only when retryable.\nExit codes: 0 ok, 1 failure, 2 usage, 3 not found, 5 state or conflict, 6 check failed\n(the command ran and its result says ok: false, as scene.validate with errors).\n\n",
+    let exits: Vec<String> = catalog["exit_codes"]
+        .as_object()
+        .into_iter()
+        .flatten()
+        .map(|(code, meaning)| format!("{code} {}", meaning.as_str().unwrap_or_default()))
+        .collect();
+    let mut text = format!(
+        "Error shape and retry rules: ba guide.\nExit codes: {}.\n\n",
+        exits.join(", ")
     );
     for entry in catalog["errors"].as_array().into_iter().flatten() {
         text.push_str(&format!(

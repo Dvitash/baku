@@ -981,7 +981,7 @@ __rna.global("bpy", Object.freeze({ data: __D, context: __C, ops: __rna.hi(Objec
             ErrorCode::InvalidState,
             format!("{cmd} cannot run inside script.run: scripts replace Python, so needing it here means a command is missing"),
         )
-        .with_hint("Use existing commands (ba search <words>), or call python.exec outside the script. The attempt is counted in session.info python.script_attempts.")
+        .with_hint("Use existing commands (ba search <words>), or call python.exec outside the script.")
     }
 
     fn cancelled() -> CommandError {
