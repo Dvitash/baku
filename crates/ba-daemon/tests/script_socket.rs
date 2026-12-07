@@ -128,6 +128,7 @@ fn client_scenario(socket: &Path) {
     ok(&mut stream, "scene.object_inspect", json!({"name": "E2"}));
     overridden_writes_fail_the_run(socket);
     images_come_back_in_the_run(socket);
+    a_runs_edits_survive_save_and_reopen(socket);
     ok(&mut stream, "session.shutdown", json!({}));
 }
 
@@ -375,4 +376,72 @@ fn base64_decode(text: &str) -> Vec<u8> {
         }
     }
     out
+}
+
+/// Many kinds of edit in one run survive a save and a reopen: the file is the state, so what
+/// a run reported must still be there after a round trip.
+fn a_runs_edits_survive_save_and_reopen(socket: &Path) {
+    let mut stream = connect(socket);
+    ok(&mut stream, "session.reset", json!({}));
+    let code = "
+await ba.step('build', async () => {
+  await ba.object.create({type: 'cube', name: 'Hero', location: [1, 2, 3]});
+  await ba.object.create({type: 'empty', name: 'Ctrl'});
+  await ba.object.set({name: 'Hero', parent: 'Ctrl', keep_transform: true});
+  await ba.rig.define_controls({object: 'Ctrl', controls: [{name: 'lift', default: 0.25, min: -1, max: 1, description: 'Lift'}]});
+  await ba.constraint.add({object: 'Hero', type: 'COPY_LOCATION', target: 'Ctrl', name: 'CL', influence: 0.5});
+  await ba.rig.drive({object: 'Hero', data_path: 'scale', index: 0, expression: 'max(0.1, v)', variables: [{name: 'v', target: 'Ctrl', data_path: '[\"lift\"]'}]});
+});
+await ba.step('keys', async () => {
+  const ob = D.objects['Ctrl'];
+  ob.animation_data_create();
+  ob.animation_data.action = D.actions.new('CtrlAction');
+  const fc = ob.animation_data.action.fcurve_ensure_for_datablock(ob, 'location', {index: 2});
+  const n = 400, co = new Float32Array(n * 2);
+  for (let i = 0; i < n; i++) { co[i * 2] = i + 1; co[i * 2 + 1] = Math.sin(i / 20); }
+  fc.keyframe_points.add(n);
+  fc.keyframe_points.foreach_set('co', co);
+  fc.update();
+  ob['audit_note'] = 'audit';
+  return fc.keyframe_points.length;
+});
+return 'built';";
+    let built = ok(&mut stream, "script.run", json!({"code": code}));
+    assert_eq!(built["result"], json!("built"), "{built}");
+
+    let blend =
+        std::env::temp_dir().join(format!("ba-script-roundtrip-{}.blend", std::process::id()));
+    let saved = ok(
+        &mut stream,
+        "session.save",
+        json!({"path": blend.to_string_lossy()}),
+    );
+    assert!(saved["bytes"].as_u64().unwrap_or(0) > 0, "{saved}");
+
+    // Reopen the file and read every edit back.
+    ok(
+        &mut stream,
+        "session.open",
+        json!({"path": blend.to_string_lossy()}),
+    );
+    let hero = ok(&mut stream, "scene.object_inspect", json!({"name": "Hero"}));
+    assert_eq!(hero["parent"], json!("Ctrl"), "{hero}");
+    assert_eq!(hero["constraints"][0]["name"], json!("CL"), "{hero}");
+    assert_eq!(hero["constraints"][0]["influence"], json!(0.5), "{hero}");
+    assert_eq!(hero["drivers"][0]["data_path"], json!("scale"), "{hero}");
+    let ctrl = ok(&mut stream, "scene.object_inspect", json!({"name": "Ctrl"}));
+    let lift = &ctrl["custom_props"]["lift"];
+    assert_eq!(lift["value"], json!(0.25), "{ctrl}");
+    // The control's UI metadata round-trips with it.
+    assert_eq!(lift["min"], json!(-1.0), "{ctrl}");
+    assert_eq!(lift["max"], json!(1.0), "{ctrl}");
+    assert_eq!(lift["description"], json!("Lift"), "{ctrl}");
+    assert_eq!(
+        ctrl["custom_props"]["audit_note"]["value"],
+        json!("audit"),
+        "{ctrl}"
+    );
+    assert_eq!(ctrl["fcurves"][0]["data_path"], json!("location"), "{ctrl}");
+    assert_eq!(ctrl["fcurves"][0]["keyframe_count"], json!(400), "{ctrl}");
+    let _ = fs::remove_file(&blend);
 }
