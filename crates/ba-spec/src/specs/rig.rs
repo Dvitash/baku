@@ -159,7 +159,7 @@ pub fn specs() -> Vec<CommandSpec> {
             name: "rig.define_controls".into(),
             category: "rig".into(),
             summary: "Create or update typed custom-property controls with UI metadata (bounds, defaults, tooltips) on an object. Use rig.drive to wire them to other properties.".into(),
-            description: "UI metadata is written through obj.id_properties_ui().\nExisting properties are updated in place.\nAnimate a control with anim.keyframe on '[\"control_name\"]'.\nPrefer this over rna.set for custom properties: it also sets bounds, subtype and tooltip.".into(),
+            description: "UI metadata is written through obj.id_properties_ui().\nExisting properties are updated in place.\nAnimate a control by keying '[\"control_name\"]' in script.run.\nPrefer this over rna.set for custom properties: it also sets bounds, subtype and tooltip.".into(),
             side_effects: "Creates or modifies custom properties and their UI metadata on the target object, may create an empty, and marks the scene dirty.".into(),
             cost_hint: "Cheap.".into(),
             params_schema: json!({
@@ -262,7 +262,7 @@ pub fn specs() -> Vec<CommandSpec> {
         CommandSpec {
             name: "rig.drive".into(),
             category: "rig".into(),
-            summary: "Adds or replaces a scripted driver so an object property follows an expression of controls or other objects' transforms. Use anim.keyframe for authored motion, constraint.add for standard relationships.".into(),
+            summary: "Adds or replaces a scripted driver so an object property follows an expression of controls or other objects' transforms. Use keys written in script.run for authored motion, constraint.add for standard relationships.".into(),
             description: "Expression that does not compile: VALIDATION_ERROR with the SyntaxError. Over 255 characters: VALIDATION_ERROR naming object.data_path[index], never truncated.\nThe driver is evaluated at once; one Blender marks invalid is removed and reported as BLENDER_ERROR.\nException: with allow_python_expr and Python auto-execution disabled, the driver is kept and returned with is_valid=false, python_blocked=true.".into(),
             side_effects: "Creates or replaces a driver F-curve on the object and re-evaluates the dependency graph.".into(),
             cost_hint: "Cheap per driver; drivers re-evaluate on every scene update.".into(),
@@ -363,7 +363,7 @@ pub fn specs() -> Vec<CommandSpec> {
         CommandSpec {
             name: "rig.undrive".into(),
             category: "rig".into(),
-            summary: "Removes driver F-curves from an object property, or all drivers on the object. Use constraint.remove for constraints, anim.fmodifier with action='clear' for F-curve modifiers.".into(),
+            summary: "Removes driver F-curves from an object property, or all drivers on the object. Use constraint.remove for constraints, and fcurve.modifiers in script.run for F-curve modifiers.".into(),
             description: "Idempotent: a missing driver yields removed_count=0, not an error.\nAn existing driver overrides keyframes; undrive before hand-keying a channel.".into(),
             side_effects: "Deletes driver F-curves and re-evaluates the dependency graph; the property holds its last evaluated value.".into(),
             cost_hint: "Cheap.".into(),

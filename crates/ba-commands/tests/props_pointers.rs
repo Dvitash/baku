@@ -8,6 +8,11 @@ use ba_spec::SpecRegistry;
 use blender_sys::{BlenderEngine, shared_engine};
 use serde_json::{Value, json};
 
+#[cfg(feature = "script")]
+mod support;
+#[cfg(feature = "script")]
+use support::key_two;
+
 struct Session<'a> {
     eng: &'a BlenderEngine,
     handlers: HandlerRegistry,
@@ -109,26 +114,30 @@ fn pointers_by_name_in_props() {
         assert_eq!(out["target"], json!("Aim"), "{out}");
 
         // A data prop: an ACTION constraint's Action pointer by name.
-        s.ok(
-            "anim.keyframe",
-            json!({"object": "Aim", "data_path": "location", "keys": [[1, [0, 0, 0]], [10, [1, 0, 0]]]}),
-        );
-        let action = s.get("objects[\"Aim\"].animation_data.action");
-        let action = action.as_str().expect("action name").to_string();
-        let out = s.ok(
+        // The action is written through the bpy binding, so this needs script.run.
+        #[cfg(feature = "script")]
+        {
+            s.ok(
+                "script.run",
+                key_two("Aim", "location", 0, [(1.0, 0.0), (10.0, 1.0)]),
+            );
+            let action = s.get("objects[\"Aim\"].animation_data.action");
+            let action = action.as_str().expect("action name").to_string();
+            let out = s.ok(
             "constraint.add",
             json!({"object": "Box", "type": "ACTION", "name": "Act", "props": {"action": action}}),
         );
-        let path = "objects[\"Box\"].constraints[\"Act\"].action";
-        assert_eq!(s.get(path), json!(action), "{out}");
-        let err = s
-            .call(
-                "constraint.set",
-                json!({"object": "Box", "name": "Act", "props": {"action": "Rock"}}),
-            )
-            .unwrap_err();
-        assert_eq!(err.code, ErrorCode::ValidationError, "{err:?}");
-        assert!(err.message.contains("Texture"), "{err:?}");
+            let path = "objects[\"Box\"].constraints[\"Act\"].action";
+            assert_eq!(s.get(path), json!(action), "{out}");
+            let err = s
+                .call(
+                    "constraint.set",
+                    json!({"object": "Box", "name": "Act", "props": {"action": "Rock"}}),
+                )
+                .unwrap_err();
+            assert_eq!(err.code, ErrorCode::ValidationError, "{err:?}");
+            assert!(err.message.contains("Texture"), "{err:?}");
+        }
     });
 }
 

@@ -114,7 +114,7 @@ pub fn specs() -> Vec<CommandSpec> {
             name: "constraint.add".into(),
             category: "constraint".into(),
             summary: "Adds an object or pose-bone constraint, optionally targeted, for a live relationship (track, copy, limit). Use object.transform look_at for a one-off aim.".into(),
-            description: "Resolves target/subtarget names, sets influence/mute, then applies props.\nErrors: unknown type or prop name -> VALIDATION_ERROR listing valid choices; missing object or target -> NOT_FOUND; duplicate name -> INVALID_STATE with the stack untouched.\nUse constraint.set to change an existing constraint, rig.drive for driver control, anim.keyframe to bake the relationship.".into(),
+            description: "Resolves target/subtarget names, sets influence/mute, then applies props.\nErrors: unknown type or prop name -> VALIDATION_ERROR listing valid choices; missing object or target -> NOT_FOUND; duplicate name -> INVALID_STATE with the stack untouched.\nUse constraint.set to change an existing constraint, rig.drive for driver control, and keys written in script.run to bake the relationship.".into(),
             side_effects: "Appends a constraint to the object's or bone's stack, changing the evaluated world transform of it and its children; local transforms unchanged.".into(),
             cost_hint: "Cheap, plus one scene evaluation.".into(),
             params_schema: params_schema(

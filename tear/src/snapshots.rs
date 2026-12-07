@@ -4,7 +4,7 @@
 //! custom props (any value type per key, array values, null deletes) and hide_viewport /
 //! hide_render, rna.set of the render-visibility properties (visible_shadow, is_holdout, ...)
 //! and of a material's Principled Roughness socket, object.delete, material.create +
-//! material.assign, anim.keyframe
+//! material.assign
 //! on rotation_euler, rig.drive on `color`, mesh.from_data replacing a mesh's geometry) with the
 //! snapshot commands (snapshot.save named, auto-named and re-saved, snapshot.restore by name, by
 //! undo alias `-1`/`undo`/`previous`/`prev`, by `steps` and the current snapshot,
@@ -165,14 +165,6 @@ pub enum Op {
         mat: String,
         slot: u32,
     },
-    /// Keys rotation_euler[index] at frame 1 (v1) and f2 (v2), tenths of a radian.
-    Keyframe {
-        name: String,
-        index: i64,
-        v1: i64,
-        f2: i64,
-        v2: i64,
-    },
     Drive {
         name: String,
         index: i64,
@@ -226,7 +218,7 @@ impl Op {
 // Model
 // ---------------------------------------------------------------------------
 
-/// A scene as the model knows it, plus the rotation keys anim.keyframe wrote (the F-curves'
+/// A scene as the model knows it, plus the rotation keys the model wrote (the F-curves'
 /// values, which the digest hashes).
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct Live {
@@ -1001,7 +993,6 @@ impl SnapshotsTest {
             | Op::Vis { name, .. }
             | Op::Delete { name }
             | Op::Material { name, .. }
-            | Op::Keyframe { name, .. }
             | Op::Drive { name, .. }
             | Op::Remesh { name, .. } => name.as_str(),
             // Addresses a material, not an object.
@@ -1198,35 +1189,6 @@ impl SnapshotsTest {
                         slots.resize(s + 1, None);
                     }
                     slots[s] = Some(mat.clone());
-                }
-                Ok(v)
-            }
-            Op::Keyframe {
-                name,
-                index,
-                v1,
-                f2,
-                v2,
-            } => {
-                let r = app.c.call(
-                    "anim.keyframe",
-                    json!({"object": name, "data_path": ROT, "index": index,
-                           "keys": [[1, *v1 as f64 / 10.0], [f2, *v2 as f64 / 10.0]]}),
-                )?;
-                let v = expect("model", r, &found)?;
-                if exists {
-                    let k = live
-                        .keys
-                        .entry(name.clone())
-                        .or_default()
-                        .entry(*index)
-                        .or_default();
-                    k.insert(1, *v1);
-                    k.insert(*f2, *v2);
-                    live.sync_fcurves(name);
-                    // The scene stays on frame 1, which anim.keyframe re-evaluates.
-                    live.scene.objects.get_mut(name).unwrap().rotation[*index as usize] =
-                        *v1 as f64 / 10.0;
                 }
                 Ok(v)
             }
@@ -1784,20 +1746,6 @@ impl AppTest for SnapshotsTest {
                             ("name", names.clone()),
                             ("mat", g::element(MATS)),
                             ("slot", g::int(0, 2)),
-                        ],
-                    ),
-                )
-                .weight(2),
-                Choice::generated(
-                    "keyframe",
-                    op(
-                        "Keyframe",
-                        vec![
-                            ("name", names.clone()),
-                            ("index", g::int(0, 2)),
-                            ("v1", g::int(-30, 30)),
-                            ("f2", g::int(2, 20)),
-                            ("v2", g::int(-30, 30)),
                         ],
                     ),
                 )

@@ -8,6 +8,11 @@ use ba_spec::SpecRegistry;
 use blender_sys::{BlenderEngine, shared_engine};
 use serde_json::{Value, json};
 
+#[cfg(feature = "script")]
+mod support;
+#[cfg(feature = "script")]
+use support::key_two;
+
 struct Session<'a> {
     eng: &'a BlenderEngine,
     handlers: HandlerRegistry,
@@ -190,7 +195,9 @@ fn armature_bones_in_one_pass() {
 }
 
 /// scene.object_inspect bones:true: every pose bone in world space at each frame, following the
-/// animated armature object; objects that are no armature carry no bones.
+/// animated armature object; objects that are no armature carry no bones. The keys come from
+/// the bpy binding, so this needs script.run.
+#[cfg(feature = "script")]
 #[test]
 fn pose_bones_in_world_space_over_frames() {
     shared_engine(false, |eng| {
@@ -198,9 +205,8 @@ fn pose_bones_in_world_space_over_frames() {
         leg(&mut s);
         s.ok("object.create", json!({"type": "empty", "name": "E"}));
         s.ok(
-            "anim.keyframe",
-            json!({"object": "Rig", "data_path": "location", "index": 0,
-                   "keys": [[1, 0.0, "LINEAR"], [11, 10.0, "LINEAR"]]}),
+            "script.run",
+            key_two("Rig", "location", 0, [(1.0, 0.0), (11.0, 10.0)]),
         );
         let rows = s.ok(
             "scene.object_inspect",

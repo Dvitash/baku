@@ -288,11 +288,6 @@ pub enum Op {
         mat: usize,
         color: [i64; 3],
     },
-    Key {
-        obj: usize,
-        frame: i64,
-        loc: [i64; 3],
-    },
     Render {
         engine: usize,
         frame: i64,
@@ -1609,17 +1604,6 @@ impl AppTest for Render {
                 op("NodePatch", vec![("mat", ix()), ("color", ints(3, 0, 10))]),
             ),
             Choice::generated(
-                "key",
-                op(
-                    "Key",
-                    vec![
-                        ("obj", ix()),
-                        ("frame", g::int(1, 5)),
-                        ("loc", ints(3, -15, 15)),
-                    ],
-                ),
-            ),
-            Choice::generated(
                 "render",
                 op("Render", vec![("engine", eng()), ("frame", g::int(1, 5))]),
             )
@@ -2020,16 +2004,6 @@ impl AppTest for Render {
                     &mat,
                     json!([{"name": "Principled BSDF", "inputs": {"Base Color": col}}]),
                 )?;
-            }
-            Op::Key { obj: i, frame, loc } => {
-                let Some(name) = obj(i, m) else {
-                    return skip();
-                };
-                c.call(
-                    "anim.keyframe",
-                    json!({ "object": name, "data_path": "location", "keys": [[frame, v3(loc, 10.0)]] }),
-                )?
-                .ok()?;
             }
             Op::Render { engine, frame: fr } => {
                 let e = self.engine(engine);

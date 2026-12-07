@@ -1,6 +1,6 @@
 //! GPU correctness regression suite for persistent render engine / depsgraph reuse.
 //!
-//! For EVERY mutation kind (custom prop driving a driver, keyframe insert,
+//! For EVERY mutation kind (custom prop driving a driver, keys,
 //! F-curve modifier, object transform, modifier property, material socket,
 //! node link, frame change, python.exec edit, plus an optional external production scene
 //! with custom-property controls, see `ExternalScene`), this test verifies:
@@ -9,7 +9,11 @@
 //!      same directory, dropping all persistent render data) within tiny tolerance.
 //!   3. Parallel GPU material preparation is deterministic across runs.
 //!
+//! Several mutation kinds are keys or F-curve modifiers, written through the bpy binding, so
+//! this suite needs the `script` feature (ba-daemon's default).
+//!
 //! Run with: `cargo test -p ba-commands --test gpu_persistent_correctness -- --ignored --nocapture`
+#![cfg(feature = "script")]
 
 use ba_commands::{HandlerRegistry, SessionState};
 use ba_protocol::BaConfig;
@@ -17,6 +21,9 @@ use ba_spec::SpecRegistry;
 use blender_sys::BlenderEngine;
 use serde_json::{Value, json};
 use std::path::{Path, PathBuf};
+
+mod support;
+use support::key_two_interp;
 
 /// An optional external .blend for section 10, configured through the environment:
 ///
@@ -307,29 +314,30 @@ fn persistent_render_matches_cold_across_all_mutation_kinds() {
     );
     let after_cp = h.verify_mutation("01_custom_prop_driver", &base, 1, 320, 180);
 
-    // 2. Keyframe insert (anim.keyframe driving CTRL["lift"] at frame 10).
+    // 2. Keys on the driving control CTRL["lift"], written through the bpy binding.
     let before_kf = h.render_to("02_before_kf", 10, 320, 180);
     h.ok(
-        "anim.keyframe",
-        json!({
-            "object": "CTRL",
-            "data_path": "[\"lift\"]",
-            "keys": [[1, 0.0, "CONSTANT"], [10, -1.1, "CONSTANT"]]
-        }),
+        "script.run",
+        key_two_interp(
+            "CTRL",
+            "[\"lift\"]",
+            0,
+            [(1.0, 0.0), (10.0, -1.1)],
+            "CONSTANT",
+        ),
     );
     let _after_kf = h.verify_mutation("02_keyframe_driver", &before_kf, 10, 320, 180);
 
-    // 3. F-curve modifier (LIMITS clamping CTRL["lift"] max_y=0.0 -> GENERATOR offset +1.6).
+    // 3. An additive GENERATOR F-curve modifier on that curve, likewise.
     let before_fmod = h.render_to("03_before_fmod", 10, 320, 180);
     h.ok(
-        "anim.fmodifier",
-        json!({
-            "object": "CTRL",
-            "action": "add",
-            "type": "GENERATOR",
-            "data_path": "[\"lift\"]",
-            "props": {"use_additive": true, "poly_order": 1}
-        }),
+        "script.run",
+        json!({"code": "const ob = D.objects.get('CTRL')\n\
+             const fc = ob.animation_data.action.fcurve_ensure_for_datablock(ob, '[\"lift\"]', {index: 0})\n\
+             const m = fc.modifiers.new('GENERATOR')\n\
+             m.use_additive = true\n\
+             m.poly_order = 1\n\
+             fc.update()"}),
     );
     let _after_fmod = h.verify_mutation("03_fcurve_modifier", &before_fmod, 10, 320, 180);
 
@@ -444,17 +452,37 @@ result = True"}),
             [frame + 1, 0.0],
             [frame + 3, 0.0]
         ]);
-        let paths: serde_json::Map<String, Value> = ext
+        // One script keys every listed control property, as a build script would.
+        let writes: String = ext
             .key_props
             .iter()
-            .map(|p| (format!("[\"{p}\"]"), keys.clone()))
+            .map(|p| {
+                format!(
+                    "key(ob, '[\"{p}\"]', [{}])\n",
+                    keys.as_array()
+                        .unwrap()
+                        .iter()
+                        .map(|k| format!("{}, {}", k[0], k[1]))
+                        .collect::<Vec<_>>()
+                        .join(", ")
+                )
+            })
             .collect();
         h.ok(
-            "anim.keyframe",
-            json!({
-                "batch": {ext.control.as_str(): paths},
-                "interpolation": "CONSTANT"
-            }),
+            "script.run",
+            json!({"code": format!(
+                "const ob = D.objects.get({:?})\n\
+                 ob.animation_data_create()\n\
+                 if (!ob.animation_data.action) ob.animation_data.action = D.actions.new('ExtAnim')\n\
+                 function key(ob, path, co) {{\n\
+                   const fc = ob.animation_data.action.fcurve_ensure_for_datablock(ob, path, {{index: 0}})\n\
+                   fc.keyframe_points.add(co.length / 2)\n\
+                   fc.keyframe_points.foreach_set('co', new Float32Array(co))\n\
+                   for (const k of fc.keyframe_points) k.interpolation = 'CONSTANT'\n\
+                   fc.update()\n\
+                 }}\n{writes}",
+                ext.control
+            )}),
         );
         let ext_warm = h.render_to("10_ext_warm", frame, 480, 270);
         let ext_changed = compare_png(&ext_before, &ext_warm);
@@ -482,7 +510,7 @@ result = True"}),
             "[10a_ext_batch_const] warm render diverged from cold render! diff={ext_vs_cold:?}"
         );
 
-        // 10b. python.exec followed by anim.keyframe on the same property.
+        // 10b. python.exec followed by keys on the same property.
         if let Some(prop) = &ext.py_prop {
             h.ok(
                 "python.exec",
@@ -492,13 +520,14 @@ result = True"}),
                 )}),
             );
             h.ok(
-                "anim.keyframe",
-                json!({
-                    "object": ext.control,
-                    "data_path": format!("[\"{prop}\"]"),
-                    "keys": [[frame - 1, 25.0], [frame + 1, 25.0]],
-                    "interpolation": "CONSTANT"
-                }),
+                "script.run",
+                key_two_interp(
+                    &ext.control,
+                    &format!("[\"{prop}\"]"),
+                    0,
+                    [(frame as f64 - 1.0, 25.0), (frame as f64 + 1.0, 25.0)],
+                    "CONSTANT",
+                ),
             );
             let ext_after_py = h.render_to("10b_ext_after_py", frame, 480, 270);
             let py_changed = compare_png(&ext_warm, &ext_after_py);

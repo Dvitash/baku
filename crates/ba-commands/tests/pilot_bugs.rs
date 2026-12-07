@@ -8,6 +8,11 @@ use ba_spec::SpecRegistry;
 use blender_sys::{BlenderEngine, shared_engine};
 use serde_json::{Value, json};
 
+#[cfg(feature = "script")]
+mod support;
+#[cfg(feature = "script")]
+use support::key_two;
+
 struct Session<'a> {
     eng: &'a BlenderEngine,
     handlers: HandlerRegistry,
@@ -226,9 +231,11 @@ fn session_reset_leaves_nothing_of_an_opened_file() {
         // custom render/frame/unit settings.
         s.ok("object.create", json!({"type": "camera", "name": "Cam"}));
         s.ok("object.create", json!({"type": "cube", "name": "Box"}));
+        // An action, written through the bpy binding, so session.reset must clear it too.
+        #[cfg(feature = "script")]
         s.ok(
-            "anim.keyframe",
-            json!({"object": "Box", "data_path": "location", "keys": [[3, [1, 2, 3]]]}),
+            "script.run",
+            key_two("Box", "location", 0, [(3.0, 1.0), (13.0, 2.0)]),
         );
         s.ok("compositor.apply", invert_graph("FX"));
         s.ok("nodegraph.apply", world_graph("Sky", 0.3));

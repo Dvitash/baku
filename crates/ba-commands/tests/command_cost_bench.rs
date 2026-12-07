@@ -63,10 +63,6 @@ fn commands() -> Vec<Measured> {
             json!({"object": format!("C{i}"), "data_path": "location", "index": 2, "expression": "lift * 2",
             "variables": [{"name": "lift", "type": "SINGLE_PROP", "target": "Ctl", "data_path": "[\"lift\"]"}]})
         }),
-        ("anim.keyframe (10 keys)", "anim.keyframe", |i| {
-            json!({"object": format!("F{i}"), "data_path": "location", "index": 1,
-            "keys": (0..10).map(|k| json!([1 + k * 5, k as f64 * 0.1, "BEZIER"])).collect::<Vec<_>>()})
-        }),
         (
             "material.assign",
             "material.assign",

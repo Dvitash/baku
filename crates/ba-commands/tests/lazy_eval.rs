@@ -2,7 +2,7 @@
 //! next command that needs it. Each sequence runs twice in a fresh scene, lazily and with a
 //! read after every command (which evaluates at once, as before), and every command result
 //! and the final state of every object must match. Covers parenting (matrix_world), hidden
-//! objects, drivers and keyframes, writes to animated and driven objects, and script.run.
+//! objects, drivers, writes to driven objects, and script.run.
 //! GPU-free.
 
 use ba_commands::{HandlerRegistry, SessionState};
@@ -89,23 +89,6 @@ fn drive(object: &str, index: i64, expression: &str) -> Step {
     )
 }
 
-/// Keys on the custom property "lift".
-fn prop_keys(object: &str, values: [f64; 2]) -> Step {
-    (
-        "anim.keyframe",
-        json!({"object": object, "data_path": "[\"lift\"]",
-               "keys": [[1, values[0], "LINEAR"], [11, values[1], "LINEAR"]]}),
-    )
-}
-
-fn keys(object: &str, index: i64, values: [f64; 2]) -> Step {
-    (
-        "anim.keyframe",
-        json!({"object": object, "data_path": "location", "index": index,
-               "keys": [[1, values[0], "LINEAR"], [11, values[1], "LINEAR"]]}),
-    )
-}
-
 /// A command and its params.
 type Step = (&'static str, Value);
 /// A label, its steps and the objects whose final state is compared.
@@ -161,7 +144,6 @@ fn sequences() -> Vec<Sequence> {
                     "object.transform",
                     json!({"name": "H", "location": [3.0, 0.0, 0.0]}),
                 ),
-                keys("H", 1, [4.0, 8.0]),
                 drive("H", 2, "lift * 2"),
                 (
                     "object.create",
@@ -171,7 +153,7 @@ fn sequences() -> Vec<Sequence> {
             vec!["H", "K"],
         ),
         (
-            "drivers and keyframes",
+            "drivers",
             vec![
                 ("object.create", json!({"type": "empty", "name": "Ctl"})),
                 (
@@ -188,7 +170,6 @@ fn sequences() -> Vec<Sequence> {
                     json!({"path": "objects[\"Ctl\"][\"lift\"]", "value": 3.5}),
                 ),
                 ("object.create", json!({"type": "cube", "name": "B"})),
-                keys("B", 0, [5.0, 15.0]),
                 drive("B", 1, "lift + 1"),
                 (
                     "object.transform",
@@ -203,19 +184,17 @@ fn sequences() -> Vec<Sequence> {
             vec!["Ctl", "A", "B"],
         ),
         (
-            "object.set, delete, duplicate and mesh edits; drivers on keyed controls",
+            "object.set, delete, duplicate and mesh edits; drivers on a written control",
             vec![
                 ("object.create", json!({"type": "empty", "name": "Ctl"})),
                 (
                     "object.set",
                     json!({"name": "Ctl", "custom_props": {"lift": 0.5}}),
                 ),
-                prop_keys("Ctl", [0.5, 2.5]),
                 (
                     "object.create",
                     json!({"type": "empty", "name": "P", "location": [0.0, 0.0, 2.0]}),
                 ),
-                keys("P", 0, [1.0, 5.0]),
                 (
                     "object.create",
                     json!({"type": "cube", "name": "C", "location": [1.0, 0.0, 0.0]}),
@@ -229,9 +208,11 @@ fn sequences() -> Vec<Sequence> {
                     json!({"name": "C", "custom_props": {"w": 1.5}}),
                 ),
                 drive("C", 2, "lift * 2"),
-                prop_keys("Ctl", [1.5, 3.5]),
-                // Divides by zero only with the re-keyed value (1.0 at frame 1).
-                prop_keys("Ctl", [1.0, 3.0]),
+                (
+                    "rna.set",
+                    json!({"path": "objects[\"Ctl\"][\"lift\"]", "value": 1.0}),
+                ),
+                // Divides by zero with the written value, 1.0.
                 drive("C", 0, "1 / (lift - 1)"),
                 ("object.create", json!({"type": "cube", "name": "D"})),
                 drive("D", 1, "lift + 1"),
@@ -283,13 +264,11 @@ fn sequences() -> Vec<Sequence> {
                     json!({"name": "Ctl", "custom_props": {"lift": 0.5}}),
                 ),
                 ("object.create", json!({"type": "cube", "name": "K"})),
-                keys("K", 0, [2.0, 6.0]),
                 ("object.create", json!({"type": "cube", "name": "N1"})),
                 (
                     "object.set",
                     json!({"name": "K", "collection": "Group", "custom_props": {"w": 1.5}}),
                 ),
-                // Location written by hand is overwritten by the keys when evaluated.
                 (
                     "rna.set",
                     json!({"path": "objects[\"K\"].location", "value": [9.0, 9.0, 9.0]}),
@@ -297,19 +276,16 @@ fn sequences() -> Vec<Sequence> {
                 ("object.set", json!({"name": "K", "hide_render": true})),
                 ("object.create", json!({"type": "cube", "name": "D"})),
                 drive("D", 2, "lift * 2"),
-                keys("D", 0, [1.0, 3.0]),
                 (
                     "rna.set",
                     json!({"path": "objects[\"Ctl\"][\"lift\"]", "value": 1.5}),
                 ),
                 ("object.set", json!({"name": "D", "collection": "Group"})),
                 // A keyed control re-keyed since the last evaluation: D's driver input is stale.
-                prop_keys("Ctl", [0.5, 2.5]),
                 (
                     "object.set",
                     json!({"name": "D", "custom_props": {"q": 2.5}}),
                 ),
-                prop_keys("Ctl", [3.5, 4.5]),
                 ("object.set", json!({"name": "D", "hide_viewport": false})),
                 // A TRANSFORMS variable: evaluated with the whole scene.
                 ("object.create", json!({"type": "cube", "name": "T"})),
@@ -336,7 +312,6 @@ fn sequences() -> Vec<Sequence> {
                     json!({"name": "Ctl", "custom_props": {"lift": 2.5}}),
                 ),
                 ("object.create", json!({"type": "cube", "name": "K"})),
-                keys("K", 0, [5.0, 15.0]),
                 (
                     "object.transform",
                     json!({"name": "K", "location": [1.0, 1.0, 1.0]}),
@@ -431,7 +406,7 @@ fn lazy_matches_eager(h: &mut Harness) {
             .filter(|row| !row["result"]["error"].is_null())
             .collect();
         let expected =
-            usize::from(label.starts_with("drivers") || label.ends_with("keyed controls"));
+            usize::from(label.starts_with("drivers") || label.ends_with("a written control"));
         assert_eq!(failed.len(), expected, "{label}: {failed:#?}");
     }
 }

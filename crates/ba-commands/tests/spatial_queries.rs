@@ -10,6 +10,11 @@ use blender_sys::BlenderEngine;
 use serde_json::{Value, json};
 use std::time::Instant;
 
+#[cfg(feature = "script")]
+mod support;
+#[cfg(feature = "script")]
+use support::key_two;
+
 fn close(a: &Value, b: f64, tol: f64, what: &str) {
     let v = a
         .as_f64()
@@ -258,45 +263,49 @@ fn spatial_queries_match_analytic_geometry_and_blender() {
     );
 
     // --- Frame range: Box slides from x=0 (frame 1) to x=6 (frame 11) and leaves the frame.
-    t.ok(
-        "anim.keyframe",
-        json!({"object": "Box", "data_path": "location", "index": 0, "keys": [[1, 0.0, "LINEAR"], [11, 6.0, "LINEAR"]]})
-    );
-    t.ok(
-        "rna.set",
-        json!({"path": "scene.frame_current", "value": 1}),
-    );
-    let p = t.ok(
-        "camera.project",
-        json!({"objects": ["Box"], "frame_start": 1, "frame_end": 11, "per_frame": true}),
-    );
-    assert_eq!(p["frame_count"], 11);
-    let s = &p["objects"][0];
-    close(
-        &s["visible_fraction"]["max"],
-        1.0,
-        1e-9,
-        "range visible max",
-    );
-    close(
-        &s["visible_fraction"]["min"],
-        0.0,
-        1e-9,
-        "range visible min",
-    );
-    close(&s["bounds"][0], 0.5 - u, 1e-5, "range union u0");
-    let in_frame = s["frames_in_frame"].as_u64().unwrap();
-    assert!((5..11).contains(&in_frame), "frames_in_frame {in_frame}");
-    assert_eq!(s["cropped"], json!(["right"]));
-    assert_eq!(p["per_frame"].as_array().unwrap().len(), 11);
-    close(
-        &p["per_frame"][10]["objects"][0]["bounds"][0],
-        0.5 + (5.0 / 11.0) / 0.72,
-        1e-5,
-        "frame 11 u0",
-    );
-    let scene = t.ok("scene.inspect", json!({"compact": true}));
-    assert_eq!(scene["frame_current"], 1, "frame restored");
+    // Keys are written through the bpy binding, so the range needs script.run.
+    #[cfg(feature = "script")]
+    {
+        t.ok(
+            "script.run",
+            key_two("Box", "location", 0, [(1.0, 0.0), (11.0, 6.0)]),
+        );
+        t.ok(
+            "rna.set",
+            json!({"path": "scene.frame_current", "value": 1}),
+        );
+        let p = t.ok(
+            "camera.project",
+            json!({"objects": ["Box"], "frame_start": 1, "frame_end": 11, "per_frame": true}),
+        );
+        assert_eq!(p["frame_count"], 11);
+        let s = &p["objects"][0];
+        close(
+            &s["visible_fraction"]["max"],
+            1.0,
+            1e-9,
+            "range visible max",
+        );
+        close(
+            &s["visible_fraction"]["min"],
+            0.0,
+            1e-9,
+            "range visible min",
+        );
+        close(&s["bounds"][0], 0.5 - u, 1e-5, "range union u0");
+        let in_frame = s["frames_in_frame"].as_u64().unwrap();
+        assert!((5..11).contains(&in_frame), "frames_in_frame {in_frame}");
+        assert_eq!(s["cropped"], json!(["right"]));
+        assert_eq!(p["per_frame"].as_array().unwrap().len(), 11);
+        close(
+            &p["per_frame"][10]["objects"][0]["bounds"][0],
+            0.5 + (5.0 / 11.0) / 0.72,
+            1e-5,
+            "frame 11 u0",
+        );
+        let scene = t.ok("scene.inspect", json!({"compact": true}));
+        assert_eq!(scene["frame_current"], 1, "frame restored");
+    }
 
     // --- camera.project without objects: in-frame renderable objects, largest coverage first.
     let vis = t.ok("camera.project", json!({}));
@@ -612,13 +621,16 @@ fn spatial_queries_match_analytic_geometry_and_blender() {
             .iter()
             .all(|r| r["a"] == "Touch" || r["b"] == "Touch")
     );
-    // Box is keyed to x=6 at frame 11, away from Touch.
-    let o = t.ok(
-        "scene.overlaps",
-        json!({"objects": ["Box", "Touch"], "frame": 11, "exact": true}),
-    );
-    assert_eq!(o["overlap_count"], 0);
-    assert!(o.get("gaps").is_none());
+    // Box is keyed to x=6 at frame 11, away from Touch (keys need script.run).
+    #[cfg(feature = "script")]
+    {
+        let o = t.ok(
+            "scene.overlaps",
+            json!({"objects": ["Box", "Touch"], "frame": 11, "exact": true}),
+        );
+        assert_eq!(o["overlap_count"], 0);
+        assert!(o.get("gaps").is_none());
+    }
     // gap: non-overlapping checked pairs with their bounding-box distance, nearest first; in
     // exact mode a box-overlapping pair whose meshes do not intersect is at 0.
     t.ok(

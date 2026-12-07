@@ -14,6 +14,11 @@ use ba_spec::SpecRegistry;
 use blender_sys::BlenderEngine;
 use serde_json::{Value, json};
 
+#[cfg(feature = "script")]
+mod support;
+#[cfg(feature = "script")]
+use support::key_two;
+
 #[test]
 #[ignore = "needs GPU"]
 fn contact_sheet_chooses_what_the_scene_has() {
@@ -65,13 +70,17 @@ fn contact_sheet_chooses_what_the_scene_has() {
         (json!(1020), json!(765))
     );
 
-    ok(
-        "anim.keyframe",
-        json!({"object": "Cube", "data_path": "rotation_euler", "index": 2, "keys": [[1, 0.0], [48, 6.0]]}),
-    );
-    let sheet = ok("render.contact_sheet", json!({}));
-    assert_eq!(sheet["source"], "frames", "{sheet}");
-    assert_eq!(sheet["frames"].as_array().map(Vec::len), Some(8), "{sheet}");
+    // An animated scene samples frames; keys are written through the bpy binding.
+    #[cfg(feature = "script")]
+    {
+        ok(
+            "script.run",
+            key_two("Cube", "rotation_euler", 2, [(1.0, 0.0), (48.0, 6.0)]),
+        );
+        let sheet = ok("render.contact_sheet", json!({}));
+        assert_eq!(sheet["source"], "frames", "{sheet}");
+        assert_eq!(sheet["frames"].as_array().map(Vec::len), Some(8), "{sheet}");
+    }
 
     camera(&mut ok, "CamB", [-7.0, -7.0, 3.0]);
     camera(&mut ok, "CamC", [0.0, 9.0, 2.0]);

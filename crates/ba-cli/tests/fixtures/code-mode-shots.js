@@ -7,7 +7,8 @@ await tools.ba.render_configure({ engine: "CYCLES", samples: 4, width: 320, heig
 await tools.ba.object_create({ type: "plane", name: "Ground", params: { size: 20 } })
 await tools.ba.object_create({ type: "cube", name: "Hero", location: [0, 0, 1] })
 await tools.ba.object_create({ type: "light", name: "Sun", params: { light_type: "SUN", energy: 3 }, rotation_degrees: [40, 0, 30] })
-await tools.ba.anim_keyframe({ object: "Hero", data_path: "location", keys: [[1, [0, 0, 1]], [24, [3, 0, 1]]] })
+// Keys go through the bpy binding in a script: add the points, write them in bulk, update once.
+await tools.ba.script_run({ code: "const ob = D.objects.get('Hero')\nob.animation_data_create()\nob.animation_data.action = D.actions.new('HeroMove')\nconst fc = ob.animation_data.action.fcurve_ensure_for_datablock(ob, 'location', {index: 0})\nfc.keyframe_points.add(2)\nfc.keyframe_points.foreach_set('co', new Float32Array([1, 0, 24, 3]))\nfc.update()\nreturn fc.keyframe_points.length" })
 await tools.ba.camera_configure({ name: "CamWide", location: [0, -12, 4], look_at: [1.5, 0, 1] })
 // CamClose starts too close: the cube leaves its frame as it moves.
 await tools.ba.camera_configure({ name: "CamClose", location: [0, -4, 1.5], look_at: [0, 0, 1], lens: 70 })

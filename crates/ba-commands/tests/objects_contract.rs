@@ -5,8 +5,8 @@
 //!   one (the JSON type decides) instead of truncating it.
 //! - material.assign on an object type without material slots (EMPTY) is INVALID_STATE
 //!   with a hint about object types, not the node-graph hint.
-//! - anim.keyframe re-evaluates objects disabled in viewports (hide_viewport) too, so the
-//!   keyed value at the current frame reaches the property.
+//! - a keyed object disabled in viewports (hide_viewport) is evaluated too, so
+//!   scene.object_inspect reports its keyed value at each frame.
 //!
 //! `shim_contracts` covers the parts that need the C++ shim: object.join
 //! appending source material slots, empty material slots reported as null, and a null
@@ -14,12 +14,19 @@
 //!
 //! Blender is initialised once without the GPU; nothing is rendered.
 
-use ba_commands::handlers::{anim, material, objects, scene};
+#[cfg(feature = "script")]
+use ba_commands::handlers::script;
+use ba_commands::handlers::{material, objects, scene};
 use ba_commands::{CommandContext, HandlerFn, SessionState};
 use ba_protocol::{BaConfig, CommandError, ErrorCode};
 use ba_spec::SpecRegistry;
 use blender_sys::BlenderEngine;
 use serde_json::{Value, json};
+
+#[cfg(feature = "script")]
+mod support;
+#[cfg(feature = "script")]
+use support::key_two;
 
 struct Harness {
     eng: BlenderEngine,
@@ -142,22 +149,34 @@ fn objects_contract() {
         "hint should name object types: {hint}"
     );
 
-    // --- anim.keyframe on a hidden object --------------------------------------
+    // --- keys on a hidden object (written through the bpy binding) ---------------
     h.ok(objects::handle_create, json!({"type": "cube", "name": "H"}));
     h.ok(
         objects::handle_set,
         json!({"name": "H", "hide_viewport": true}),
     );
-    h.ok(
-        anim::handle_keyframe,
-        json!({"object": "H", "data_path": "location", "index": 2,
-               "keys": [[1, 4.0, "LINEAR"], [11, 6.0, "LINEAR"]]}),
-    );
-    let loc: Vec<f64> = serde_json::from_value(h.rna("objects[\"H\"].location")).unwrap();
-    assert!(
-        (loc[2] - 4.0).abs() < 1e-5,
-        "hidden object keyed z stale: {loc:?}"
-    );
+    #[cfg(feature = "script")]
+    {
+        h.ok(
+            script::handle_run,
+            key_two("H", "location", 2, [(1.0, 4.0), (11.0, 6.0)]),
+        );
+        // The viewport depsgraph skips a hidden object, so its evaluated value is read with
+        // scene.object_inspect, which evaluates hidden objects too.
+        let rows = h.ok(
+            scene::handle_object_inspect,
+            json!({"objects": ["H"], "frames": [1, 11]}),
+        );
+        let z = |frame: usize| -> f64 {
+            rows["frames"][frame]["objects"][0]["local_location"][2]
+                .as_f64()
+                .unwrap_or_else(|| panic!("no evaluated z: {rows}"))
+        };
+        assert!(
+            (z(0) - 4.0).abs() < 1e-5 && (z(1) - 6.0).abs() < 1e-5,
+            "hidden object keys not evaluated: {rows}"
+        );
+    }
     assert_eq!(h.rna("objects[\"H\"].hide_viewport"), json!(true));
 
     shim_contracts(&mut h);

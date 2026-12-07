@@ -14,8 +14,6 @@ const EXPECTED: &[(&str, &str, bool, bool)] = &[
     ("rig.define_controls", "rig", true, false),
     ("rig.drive", "rig", true, false),
     ("rig.undrive", "rig", true, false),
-    ("anim.keyframe", "animation", true, false),
-    ("anim.fmodifier", "animation", true, false),
     ("render.configure", "render", true, false),
     ("render.frame", "render", false, true),
     ("render.contact_sheet", "render", false, true),
@@ -337,27 +335,6 @@ fn rs05_rig_driver_guard_defaults_off() {
     assert_eq!(allow.get("default"), Some(&serde_json::json!(false)));
     let undrive = registry.get("rig.undrive").expect("rig.undrive");
     assert!(param_property(undrive, "all").get("type").is_some());
-}
-
-#[test]
-fn rs05_keyframe_supports_single_and_batch_shapes() {
-    let registry = SpecRegistry::load_all();
-    let keyframe = registry.get("anim.keyframe").expect("anim.keyframe");
-    let branches = keyframe
-        .params_schema
-        .get("anyOf")
-        .and_then(|v| v.as_array())
-        .expect("anim.keyframe needs anyOf single/batch variants");
-    assert_eq!(branches.len(), 2);
-    assert!(branches[0]["properties"].get("object").is_some());
-    assert!(branches[1]["properties"].get("batch").is_some());
-    for branch in branches {
-        assert_eq!(
-            branch.get("additionalProperties"),
-            Some(&serde_json::json!(false))
-        );
-        assert!(branch["properties"].get("frame_step").is_some());
-    }
 }
 
 #[test]

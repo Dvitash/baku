@@ -16,12 +16,19 @@
 //!
 //! Blender is initialised once without the GPU; nothing is rendered.
 
-use ba_commands::handlers::{anim, constraint, mesh, objects};
+#[cfg(feature = "script")]
+use ba_commands::handlers::script;
+use ba_commands::handlers::{constraint, mesh, objects};
 use ba_commands::{CommandContext, HandlerFn, SessionState};
 use ba_protocol::{BaConfig, CommandError, ErrorCode};
 use ba_spec::SpecRegistry;
 use blender_sys::BlenderEngine;
 use serde_json::{Value, json};
+
+#[cfg(feature = "script")]
+mod support;
+#[cfg(feature = "script")]
+use support::key_two;
 
 struct Harness {
     eng: BlenderEngine,
@@ -303,19 +310,22 @@ for name, data in [
         );
     }
 
-    // Deep duplicates own their action.
+    // Deep duplicates own their action (keys written through the bpy binding).
     h.ok(objects::handle_create, json!({"type": "cube", "name": "K"}));
-    h.ok(
-        anim::handle_keyframe,
-        json!({"object": "K", "data_path": "location", "index": 0, "keys": [[1, 0.0], [10, 1.0]]}),
-    );
-    let copy = h.ok(objects::handle_duplicate, json!({"name": "K"}));
-    let copy = copy["name"].as_str().unwrap().to_string();
-    assert_ne!(
-        h.rna(&format!("objects[\"{copy}\"].animation_data.action.name")),
-        h.rna("objects[\"K\"].animation_data.action.name"),
-        "deep duplicate shares the action"
-    );
+    #[cfg(feature = "script")]
+    {
+        h.ok(
+            script::handle_run,
+            key_two("K", "location", 0, [(1.0, 0.0), (10.0, 1.0)]),
+        );
+        let copy = h.ok(objects::handle_duplicate, json!({"name": "K"}));
+        let copy = copy["name"].as_str().unwrap().to_string();
+        assert_ne!(
+            h.rna(&format!("objects[\"{copy}\"].animation_data.action.name")),
+            h.rna("objects[\"K\"].animation_data.action.name"),
+            "deep duplicate shares the action"
+        );
+    }
 
     // Wire edges next to faces are kept.
     let built = h.ok(

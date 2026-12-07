@@ -1,17 +1,27 @@
-//! RS-09 integration tests: rig controls/drivers and animation handlers.
+//! RS-09 integration tests: rig controls/drivers and evaluated poses.
+//!
+//! Keys are written through the bpy binding in `script.run` (`fcurve.keyframe_points`), so the
+//! sections that need animation are built on the `script` feature.
 //!
 //! Blender may only be initialised once per process, so every in-process case lives
 //! in this single `#[test]` (file_reset between sub-cases). Run with:
 //!   cargo test -p ba-commands --test rs09_rig_anim -- --test-threads=1
 
-use ba_commands::handlers::{anim, python, rig, scene};
+#[cfg(feature = "script")]
+use ba_commands::handlers::script;
+use ba_commands::handlers::{python, rig, scene};
 use ba_commands::{CommandContext, HandlerRegistry, SessionState};
 use ba_protocol::{BaConfig, CommandError, ErrorCode};
 use ba_spec::SpecRegistry;
 use blender_sys::BlenderEngine;
 use serde_json::{Value, json};
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeMap;
 use std::time::Instant;
+
+#[cfg(feature = "script")]
+mod support;
+#[cfg(feature = "script")]
+use support::key_two;
 
 fn call(
     name: &str,
@@ -41,8 +51,8 @@ fn call(
         "rig.define_controls" => rig::handle_define_controls(&mut ctx, &params),
         "rig.drive" => rig::handle_drive(&mut ctx, &params),
         "rig.undrive" => rig::handle_undrive(&mut ctx, &params),
-        "anim.keyframe" => anim::handle_keyframe(&mut ctx, &params),
-        "anim.fmodifier" => anim::handle_fmodifier(&mut ctx, &params),
+        #[cfg(feature = "script")]
+        "script.run" => script::handle_run(&mut ctx, &params),
         "scene.object_inspect" => scene::handle_object_inspect(&mut ctx, &params),
         "python.exec" => python::handle_exec(&mut ctx, &params),
         "scene.validate" => scene::handle_validate(&mut ctx, &params),
@@ -133,6 +143,7 @@ fn drivers_of<'a>(digest: &'a Value, object: &str) -> &'a Vec<Value> {
         .expect("object missing from digest")
 }
 
+#[cfg(feature = "script")]
 fn fcurves_of<'a>(digest: &'a Value, object: &str) -> &'a Vec<Value> {
     digest["objects"][object]["fcurves"]
         .as_array()
@@ -150,14 +161,6 @@ fn pose(
     ok("scene.object_inspect", params, engine, state, cfg)["frames"][0].clone()
 }
 
-fn local_rot_z(pose: &Value, object: &str) -> f64 {
-    num(&obj(pose, object)["local_rotation_euler"][2])
-}
-
-fn local_loc_z(pose: &Value, object: &str) -> f64 {
-    num(&obj(pose, object)["local_location"][2])
-}
-
 #[test]
 fn rs09_rig_and_anim_in_process() {
     // No GPU init: RS-09 covers rigging/animation state only, never rendering.
@@ -166,16 +169,10 @@ fn rs09_rig_and_anim_in_process() {
     let mut cfg = BaConfig::default();
     engine.file_reset(320, 180, 4, 24).unwrap();
 
-    // All six RS-09 commands are registered in the shared handler registry.
+    // Every RS-09 rig command is registered in the shared handler registry.
     let registry = HandlerRegistry::new();
     let names = registry.names();
-    for expected in [
-        "rig.define_controls",
-        "rig.drive",
-        "rig.undrive",
-        "anim.keyframe",
-        "anim.fmodifier",
-    ] {
+    for expected in ["rig.define_controls", "rig.drive", "rig.undrive"] {
         assert!(
             names.iter().any(|n| n == expected),
             "missing handler {expected}"
@@ -988,524 +985,58 @@ fn rs09_rig_and_anim_in_process() {
         "driven custom property",
     );
 
-    // ================= anim.keyframe: transform + custom property =================
-    let t0 = Instant::now();
-    let kf = ok(
-        "anim.keyframe",
-        json!({
-            "object": "Cube",
-            "data_path": "location",
-            "index": 2,
-            "keys": [[1, 0.0, "LINEAR"], [11, 2.0, "LINEAR"]]
-        }),
-        &engine,
-        &mut state,
-        &mut cfg,
-    );
-    let keyframe_ms = t0.elapsed();
-    assert_eq!(kf["keys_inserted"], 2);
-    assert_eq!(
-        (num(&kf["frame_start"]), num(&kf["frame_end"])),
-        (1.0, 11.0)
-    );
-    assert_eq!(kf["stepped"], false);
-    assert_eq!(kf["objects"][0]["name"], "Cube");
-    assert_eq!(kf["objects"][0]["layered_action"], true);
-    assert!(
-        kf["objects"][0]["fcurves"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .any(|fc| {
-                fc["data_path"] == "location" && fc["index"] == 2 && fc["keyframe_count"] == 2
-            }),
-        "{}",
-        kf["objects"][0]["fcurves"]
-    );
-
-    let custom_kf = ok(
-        "anim.keyframe",
-        json!({
-            "object": "Cube",
-            "data_path": "[\"jaw_open\"]",
-            "keys": [[1, 0.0, "LINEAR"], [11, 1.0, "LINEAR"]]
-        }),
-        &engine,
-        &mut state,
-        &mut cfg,
-    );
-    assert_eq!(custom_kf["keys_inserted"], 2);
-    // Default returns ONLY the fcurves touched by this call (not prior 'location' fcurves).
-    let touched_fcs = custom_kf["objects"][0]["fcurves"].as_array().unwrap();
-    assert_eq!(
-        touched_fcs.len(),
-        1,
-        "anim.keyframe must return only touched fcurves by default: {touched_fcs:?}"
-    );
-    assert_eq!(touched_fcs[0]["data_path"], "[\"jaw_open\"]");
-
-    // Opt-in include_all_fcurves=true returns every fcurve on the object's action.
-    let all_kf = ok(
-        "anim.keyframe",
-        json!({
-            "object": "Cube",
-            "data_path": "[\"jaw_open\"]",
-            "keys": [[1, 0.0, "LINEAR"], [11, 1.0, "LINEAR"]],
-            "include_all_fcurves": true
-        }),
-        &engine,
-        &mut state,
-        &mut cfg,
-    );
-    let all_fcs = all_kf["objects"][0]["fcurves"].as_array().unwrap();
-    assert!(
-        all_fcs.len() >= 2
-            && all_fcs.iter().any(|fc| fc["data_path"] == "location")
-            && all_fcs.iter().any(|fc| fc["data_path"] == "[\"jaw_open\"]"),
-        "include_all_fcurves=true must return all fcurves on the object: {all_fcs:?}"
-    );
-
-    let mid = pose(&engine, &mut state, &mut cfg, 6.0, &["Cube"]);
-    let cube = &obj(&mid, "Cube");
-    approx(num(&cube["location"][2]), 1.0, 1e-4, "cube world z at 6");
-    approx(
-        num(&cube["local_location"][2]),
-        1.0,
-        1e-4,
-        "cube local z at 6",
-    );
-    approx(
-        num(&cube["custom_props"]["jaw_open"]),
-        0.5,
-        1e-4,
-        "cube jaw at 6",
-    );
-    let bbox = &cube["world_bbox"];
-    let dims = nums(&bbox["dimensions"]);
-    approx(dims[0], 1.0, 1e-4, "bbox x");
-    approx(dims[1], 1.0, 1e-4, "bbox y");
-    approx(dims[2], 1.0, 1e-4, "bbox z");
-
-    let start = pose(&engine, &mut state, &mut cfg, 1.0, &["Cube"]);
-    approx(
-        num(&obj(&start, "Cube")["location"][2]),
-        0.0,
-        1e-5,
-        "cube z at 1",
-    );
-    approx(
-        num(&obj(&start, "Cube")["custom_props"]["jaw_open"]),
-        0.0,
-        1e-5,
-        "cube jaw at 1",
-    );
-
-    // ================= anim.keyframe: CONSTANT + stepped-on-2s =================
-    let constant = ok(
-        "anim.keyframe",
-        json!({
-            "object": "Ball",
-            "data_path": "rotation_euler",
-            "index": 2,
-            "keys": [[1, 0.0, "CONSTANT"], [11, 1.0, "CONSTANT"]]
-        }),
-        &engine,
-        &mut state,
-        &mut cfg,
-    );
-    assert_eq!(constant["keys_inserted"], 2);
-    for (frame, expected) in [
-        (1.0, 0.0),
-        (5.0, 0.0),
-        (10.0, 0.0),
-        (11.0, 1.0),
-        (20.0, 1.0),
-    ] {
-        let p = pose(&engine, &mut state, &mut cfg, frame, &["Ball"]);
-        approx(local_rot_z(&p, "Ball"), expected, 1e-5, "CONSTANT ball");
-    }
-
-    let stepped = ok(
-        "anim.keyframe",
-        json!({
-            "object": "Ball",
-            "data_path": "location",
-            "index": 2,
-            "keys": [[1, 0.0, "LINEAR"], [11, 10.0, "LINEAR"]],
-            "frame_step": 2
-        }),
-        &engine,
-        &mut state,
-        &mut cfg,
-    );
-    assert_eq!(stepped["stepped"], true);
-    approx(num(&stepped["frame_step"]), 2.0, 1e-9, "stepped frame step");
-    approx(
-        num(&stepped["frame_offset"]),
-        1.0,
-        1e-9,
-        "default frame offset",
-    );
-    assert!(stepped.get("warnings").is_none(), "{stepped}");
-    let stepped_fc = stepped["objects"][0]["fcurves"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .find(|fc| fc["data_path"] == "location" && fc["index"] == 2)
-        .expect("stepped fcurve");
-    let modifier = &stepped_fc["modifiers"][0];
-    assert_eq!(modifier["type"], "STEPPED");
-    approx(
-        num(&modifier["props"]["frame_step"]),
-        2.0,
-        1e-9,
-        "STEPPED frame_step",
-    );
-    approx(
-        num(&modifier["props"]["frame_offset"]),
-        1.0,
-        1e-9,
-        "STEPPED frame_offset",
-    );
-
-    let mut values = Vec::new();
-    for frame in 1..=7 {
-        let p = pose(&engine, &mut state, &mut cfg, frame as f64, &["Ball"]);
-        values.push(local_loc_z(&p, "Ball"));
-    }
-    approx(values[0], 0.0, 1e-5, "step f1");
-    approx(values[1], 0.0, 1e-5, "step f2");
-    approx(values[2], 2.0, 1e-4, "step f3");
-    approx(values[2], values[3], 1e-5, "step f3==f4");
-    approx(values[4], 4.0, 1e-4, "step f5");
-    approx(values[4], values[5], 1e-5, "step f5==f6");
-
-    // Default interpolation is BEZIER (eased), and explicit frame_step implies stepping.
-    engine.object_create("EMPTY", "Bezier_Test").unwrap();
-    let bezier = ok(
-        "anim.keyframe",
-        json!({
-            "object": "Bezier_Test",
-            "data_path": "location",
-            "index": 2,
-            "keys": [[1, 0.0], [11, 1.0]]
-        }),
-        &engine,
-        &mut state,
-        &mut cfg,
-    );
-    assert_eq!(bezier["keys_inserted"], 2);
-    assert_eq!(bezier["stepped"], false);
-    let bez_mid = pose(&engine, &mut state, &mut cfg, 6.0, &["Bezier_Test"]);
-    approx(
-        local_loc_z(&bez_mid, "Bezier_Test"),
-        0.5,
-        1e-3,
-        "BEZIER midpoint",
-    );
-    let bez_early = pose(&engine, &mut state, &mut cfg, 2.0, &["Bezier_Test"]);
-    assert!(
-        local_loc_z(&bez_early, "Bezier_Test") < 0.05,
-        "BEZIER should ease out of the first key (linear would be 0.1)"
-    );
-
-    let explicit_step = ok(
-        "anim.keyframe",
-        json!({
-            "object": "Bezier_Test",
-            "data_path": "location",
-            "index": 0,
-            "keys": [[1, 0.0], [11, 1.0]],
-            "frame_step": 3,
-            "frame_offset": 0
-        }),
-        &engine,
-        &mut state,
-        &mut cfg,
-    );
-    assert_eq!(explicit_step["stepped"], true);
-    approx(
-        num(&explicit_step["frame_step"]),
-        3.0,
-        1e-9,
-        "explicit step",
-    );
-    let explicit_fc = explicit_step["objects"][0]["fcurves"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .find(|fc| fc["data_path"] == "location" && fc["index"] == 0)
-        .expect("explicit-step fcurve");
-    let explicit_mod = &explicit_fc["modifiers"][0];
-    assert_eq!(explicit_mod["type"], "STEPPED");
-    approx(
-        num(&explicit_mod["props"]["frame_step"]),
-        3.0,
-        1e-9,
-        "explicit step prop",
-    );
-    approx(
-        num(&explicit_mod["props"]["frame_offset"]),
-        0.0,
-        1e-9,
-        "explicit offset prop",
-    );
-
-    // ================= anim.fmodifier =================
-    let added = ok(
-        "anim.fmodifier",
-        json!({
-            "object": "Cube",
-            "action": "add",
-            "type": "NOISE",
-            "data_path": "location",
-            "index": 2,
-            "props": {"strength": 0.3, "scale": 8.0}
-        }),
-        &engine,
-        &mut state,
-        &mut cfg,
-    );
-    assert_eq!(added["count"], 1);
-    assert_eq!(added["fcurves"][0]["modifiers"][0]["type"], "NOISE");
-    approx(
-        num(&added["fcurves"][0]["modifiers"][0]["props"]["strength"]),
-        0.3,
-        1e-6,
-        "noise strength",
-    );
-    approx(
-        num(&added["fcurves"][0]["modifiers"][0]["props"]["scale"]),
-        8.0,
-        1e-6,
-        "noise scale",
-    );
-
-    let listed = ok(
-        "anim.fmodifier",
-        json!({"object": "Cube", "action": "list", "data_path": "location", "index": 2, "type": "NOISE"}),
-        &engine,
-        &mut state,
-        &mut cfg,
-    );
-    assert_eq!(listed["count"], 1);
-    assert!(
-        listed["fcurves"][0]["modifiers"][0]["name"]
-            .as_str()
-            .unwrap()
-            .starts_with("Noise")
-    );
-
-    let cleared = ok(
-        "anim.fmodifier",
-        json!({"object": "Cube", "action": "clear", "data_path": "location", "index": 2, "type": "NOISE"}),
-        &engine,
-        &mut state,
-        &mut cfg,
-    );
-    assert_eq!(cleared["removed"], 1);
-    assert_eq!(cleared["count"], 1);
-    let empty = ok(
-        "anim.fmodifier",
-        json!({"object": "Cube", "action": "list", "data_path": "location", "index": 2, "type": "NOISE"}),
-        &engine,
-        &mut state,
-        &mut cfg,
-    );
-    assert_eq!(empty["fcurves"][0]["modifiers"], json!([]));
-
-    let stepped_mod = ok(
-        "anim.fmodifier",
-        json!({
-            "object": "Cube",
-            "action": "add",
-            "type": "STEPPED",
-            "data_path": "location",
-            "index": 2,
-            "props": {"frame_step": 3, "frame_offset": 1}
-        }),
-        &engine,
-        &mut state,
-        &mut cfg,
-    );
-    let stepped_info = &stepped_mod["fcurves"][0]["modifiers"][0];
-    assert_eq!(stepped_info["type"], "STEPPED");
-    approx(
-        num(&stepped_info["props"]["frame_step"]),
-        3.0,
-        1e-9,
-        "fmodifier step 3",
-    );
-    approx(
-        num(&stepped_info["props"]["frame_offset"]),
-        1.0,
-        1e-9,
-        "fmodifier offset 1",
-    );
-
-    expect_err(
-        "anim.fmodifier",
-        json!({"object": "Cube", "action": "add", "type": "NOISE", "data_path": "scale"}),
-        &engine,
-        &mut state,
-        &mut cfg,
-        ErrorCode::NotFound,
-    );
-    expect_err(
-        "anim.fmodifier",
-        json!({"object": "Nope", "action": "list"}),
-        &engine,
-        &mut state,
-        &mut cfg,
-        ErrorCode::NotFound,
-    );
-    expect_err(
-        "anim.fmodifier",
-        json!({"object": "Cube", "action": "add", "type": "BOGUS"}),
-        &engine,
-        &mut state,
-        &mut cfg,
-        ErrorCode::ValidationError,
-    );
-    expect_err(
-        "anim.fmodifier",
-        json!({"object": "Cube", "action": "add", "type": "NOISE", "props": {"bogus_prop": 1}}),
-        &engine,
-        &mut state,
-        &mut cfg,
-        ErrorCode::ValidationError,
-    );
-
-    // Fresh fixture semantics: strip leftover modifiers before the batch case.
-    for object in ["Cube", "Ball"] {
-        let cleared_all = ok(
-            "anim.fmodifier",
-            json!({"object": object, "action": "clear"}),
+    // ================= scene.object_inspect rows: frames, restore, errors =================
+    // The per-frame rows need animation, so the keys come from the bpy binding.
+    #[cfg(feature = "script")]
+    {
+        ok(
+            "script.run",
+            key_two("Ball", "location", 0, [(1.0, 0.0), (11.0, 5.0)]),
             &engine,
             &mut state,
             &mut cfg,
         );
-        assert!(cleared_all["removed"].as_i64().unwrap() >= 1, "{object}");
-    }
-
-    // ================= anim.keyframe: batch =================
-    let t0 = Instant::now();
-    let batch = ok(
-        "anim.keyframe",
-        json!({
-            "batch": {
-                "Cube": {
-                    "location": [[1, [0.0, 0.0, 0.0]], [11, [0.0, 0.0, 3.0]]],
-                    "[\"jaw_open\"]": [[1, 0.0], [11, 1.0]]
-                },
-                "Ball": {
-                    "rotation_euler": {
-                        "keys": [[1, [0.0, 0.0, 0.0]], [11, [0.0, 0.0, 1.0]]],
-                        "interpolation": "LINEAR"
-                    },
-                    "location": {"keys": [[1, 4.0], [11, 6.0]], "index": 2}
-                }
-            },
-            "interpolation": "LINEAR"
-        }),
-        &engine,
-        &mut state,
-        &mut cfg,
-    );
-    let batch_ms = t0.elapsed();
-    assert_eq!(batch["keys_inserted"], 16);
-    assert_eq!(
-        (num(&batch["frame_start"]), num(&batch["frame_end"])),
-        (1.0, 11.0)
-    );
-    let batch_names: BTreeSet<&str> = batch["objects"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .map(|entry| entry["name"].as_str().unwrap())
-        .collect();
-    assert_eq!(batch_names, BTreeSet::from(["Cube", "Ball"]));
-
-    let batch_pose = pose(&engine, &mut state, &mut cfg, 6.0, &["Cube", "Ball"]);
-    assert_eq!(batch_pose["objects"].as_array().unwrap().len(), 2);
-    approx(
-        num(&obj(&batch_pose, "Cube")["local_location"][2]),
-        1.5,
-        1e-4,
-        "batch cube z",
-    );
-    approx(
-        num(&obj(&batch_pose, "Cube")["custom_props"]["jaw_open"]),
-        0.5,
-        1e-4,
-        "batch jaw",
-    );
-    approx(
-        local_rot_z(&batch_pose, "Ball"),
-        0.5,
-        1e-4,
-        "batch ball rot",
-    );
-    approx(
-        num(&obj(&batch_pose, "Ball")["local_location"][2]),
-        5.0,
-        1e-4,
-        "batch ball z",
-    );
-
-    // ================= scene.object_inspect rows: frames, restore, errors =================
-    ok(
-        "anim.keyframe",
-        json!({
-            "object": "Ball",
-            "data_path": "location",
-            "index": 0,
-            "keys": [[1, 0.0, "LINEAR"], [11, 5.0, "LINEAR"]]
-        }),
-        &engine,
-        &mut state,
-        &mut cfg,
-    );
-    engine.scene_set_frame(6).unwrap();
-    let rows = ok(
-        "scene.object_inspect",
-        json!({"objects": ["Ball"], "frames": [1, 3.5, 11]}),
-        &engine,
-        &mut state,
-        &mut cfg,
-    );
-    let frames: Vec<&Value> = rows["frames"].as_array().unwrap().iter().collect();
-    assert_eq!(frames.len(), 3);
-    assert_eq!(frames[0]["frame"], 1);
-    assert_eq!(frames[1]["frame"], 3.5);
-    for (frame, x) in frames.iter().zip([0.0, 1.25, 5.0]) {
+        engine.scene_set_frame(6).unwrap();
+        let rows = ok(
+            "scene.object_inspect",
+            json!({"objects": ["Ball"], "frames": [1, 3.5, 11]}),
+            &engine,
+            &mut state,
+            &mut cfg,
+        );
+        let frames: Vec<&Value> = rows["frames"].as_array().unwrap().iter().collect();
+        assert_eq!(frames.len(), 3);
+        assert_eq!(frames[0]["frame"], 1);
+        assert_eq!(frames[1]["frame"], 3.5);
+        for (frame, x) in frames.iter().zip([0.0, 1.25, 5.0]) {
+            approx(
+                num(&obj(frame, "Ball")["local_location"][0]),
+                x,
+                1e-4,
+                "ball x per frame",
+            );
+        }
+        // The scene stays on its frame; no frame means the current frame (6).
+        let current = ok(
+            "scene.object_inspect",
+            json!({"objects": ["Ball"]}),
+            &engine,
+            &mut state,
+            &mut cfg,
+        );
         approx(
-            num(&obj(frame, "Ball")["local_location"][0]),
-            x,
+            num(&current["frames"][0]["frame"]),
+            6.0,
+            1e-9,
+            "default frame",
+        );
+        approx(
+            num(&obj(&current["frames"][0], "Ball")["local_location"][0]),
+            2.5,
             1e-4,
-            "ball x per frame",
+            "ball x at the current frame",
         );
     }
-    // The scene stays on its frame; no frame means the current frame (6).
-    let current = ok(
-        "scene.object_inspect",
-        json!({"objects": ["Ball"]}),
-        &engine,
-        &mut state,
-        &mut cfg,
-    );
-    approx(
-        num(&current["frames"][0]["frame"]),
-        6.0,
-        1e-9,
-        "default frame",
-    );
-    approx(
-        num(&obj(&current["frames"][0], "Ball")["local_location"][0]),
-        2.5,
-        1e-4,
-        "ball x at the current frame",
-    );
     expect_err(
         "scene.object_inspect",
         json!({"frames": [3], "objects": ["MissingObject"]}),
@@ -1515,57 +1046,16 @@ fn rs09_rig_and_anim_in_process() {
         ErrorCode::NotFound,
     );
 
-    // ================= anim.keyframe: validation errors =================
-    expect_err(
-        "anim.keyframe",
-        json!({"object": "Cube"}),
-        &engine,
-        &mut state,
-        &mut cfg,
-        ErrorCode::ValidationError,
-    );
-    expect_err(
-        "anim.keyframe",
-        json!({"object": "Cube", "data_path": "location", "keys": [[1, 0.0]], "interpolation": "WONKY"}),
-        &engine,
-        &mut state,
-        &mut cfg,
-        ErrorCode::ValidationError,
-    );
-    expect_err(
-        "anim.keyframe",
-        json!({"object": "Cube", "data_path": "[\"jaw_open\"]", "index": 2, "keys": [[1, 0.5]]}),
-        &engine,
-        &mut state,
-        &mut cfg,
-        ErrorCode::ValidationError,
-    );
-    expect_err(
-        "anim.keyframe",
-        json!({"object": "Missing", "data_path": "location", "keys": [[1, 0.0]]}),
-        &engine,
-        &mut state,
-        &mut cfg,
-        ErrorCode::NotFound,
-    );
-    expect_err(
-        "anim.keyframe",
-        json!({"object": "Cube", "data_path": "location", "keys": []}),
-        &engine,
-        &mut state,
-        &mut cfg,
-        ErrorCode::ValidationError,
-    );
-    expect_err(
-        "anim.keyframe",
-        json!({"object": "Cube", "data_path": "location", "keys": [[1]]}),
-        &engine,
-        &mut state,
-        &mut cfg,
-        ErrorCode::ValidationError,
-    );
-
     // ================= layered action survives save/open =================
+    // A custom property keyed through the bpy binding lands in a layered action.
+    #[cfg(feature = "script")]
+    ok(
+        "script.run",
+        key_two("Cube", "[\"jaw_open\"]", 0, [(1.0, 0.0), (11.0, 1.0)]),
+        &engine,
+        &mut state,
+        &mut cfg,
+    );
     let tmp_dir = std::path::PathBuf::from("/tmp/opencode");
     std::fs::create_dir_all(&tmp_dir).unwrap();
     let blend = tmp_dir.join(format!("ba_rs09_anim_{}.blend", std::process::id()));
@@ -1575,14 +1065,17 @@ fn rs09_rig_and_anim_in_process() {
         reopened >= 2,
         "expected the animated fixture objects to survive save/open"
     );
-    let saved_digest = digest(&engine);
-    assert!(
-        fcurves_of(&saved_digest, "Cube")
-            .iter()
-            .any(|fc| fc["data_path"] == "[\"jaw_open\"]" && fc["keys"].as_i64().unwrap() >= 2),
-        "layered fcurves missing after reopen: {}",
-        saved_digest["objects"]["Cube"]["fcurves"]
-    );
+    #[cfg(feature = "script")]
+    {
+        let saved_digest = digest(&engine);
+        assert!(
+            fcurves_of(&saved_digest, "Cube")
+                .iter()
+                .any(|fc| fc["data_path"] == "[\"jaw_open\"]" && fc["keys"].as_i64().unwrap() >= 2),
+            "layered fcurves missing after reopen: {}",
+            saved_digest["objects"]["Cube"]["fcurves"]
+        );
+    }
     let _ = std::fs::remove_file(&blend);
 
     // ================= numbers on an external scene (optional, BA_TEST_SCENE) =================
@@ -1619,6 +1112,6 @@ fn rs09_rig_and_anim_in_process() {
     }
 
     eprintln!(
-        "RS09 timings: define_controls(create,2)={create_ms:?} define_controls(update,1)={update_ms:?} drive={drive_us}us keyframe(2 keys)={keyframe_ms:?} batch(16 keys)={batch_ms:?} pose_eval_test_scene={scene_pose_ms:?}"
+        "RS09 timings: define_controls(create,2)={create_ms:?} define_controls(update,1)={update_ms:?} drive={drive_us}us pose_eval_test_scene={scene_pose_ms:?}"
     );
 }

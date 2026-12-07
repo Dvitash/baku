@@ -30,7 +30,6 @@ pub enum Pending {
 /// Commands that run without the pending evaluation: they neither read evaluated state nor
 /// write what it would change (or flush themselves when they would).
 const PASSES: &[&str] = &[
-    "anim.keyframe",
     "material.assign",
     "mesh.bmesh_ops",
     "mesh.from_data",

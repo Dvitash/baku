@@ -141,19 +141,32 @@ fn object_and_array_keywords_are_checked() {
         run("config.reset", &["--keys", r#"["gpu","gpu"]"#]),
         Some("--keys"),
     );
-    // additionalProperties given as a schema.
+    // additionalProperties given as a schema: no command declares one that rejects a
+    // value, so the validator's handling of it is checked on its own schema.
     rejected(
-        run("anim.keyframe", &["--json", r#"{"batch":{"ka":"zz"}}"#]),
+        run_spec(
+            &synthetic(json!({
+                "type": "object",
+                "properties": {
+                    "batch": {"type": "object", "additionalProperties": {"type": "array"}}
+                },
+                "additionalProperties": false
+            })),
+            &["--json", r#"{"batch":{"ka":"zz"}}"#],
+        ),
         Some("--batch.ka"),
     );
-    // minItems on an array schema without items.
+    // minItems on an array schema without items, likewise.
     rejected(
-        run(
-            "anim.keyframe",
-            &[
-                "--json",
-                r#"{"object":"Hero","data_path":"location","keys":[[1],[0,0]]}"#,
-            ],
+        run_spec(
+            &synthetic(json!({
+                "type": "object",
+                "properties": {
+                    "keys": {"type": "array", "items": {"type": "array", "minItems": 2}}
+                },
+                "additionalProperties": false
+            })),
+            &["--json", r#"{"keys":[[1],[0,0]]}"#],
         ),
         Some("--keys.0"),
     );
@@ -260,15 +273,15 @@ fn typed_flags_beat_json_wherever_they_stand() {
     );
     assert_eq!(
         run(
-            "anim.keyframe",
+            "object.delete",
             &[
-                "--keys=[[0,0]]",
+                r#"--objects=["Keep"]"#,
                 "--json",
-                r#"{"object":"Hero","data_path":"location","keys":[[0,0,0]]}"#
+                r#"{"objects":["Drop","Gone"],"purge_orphans":true}"#
             ]
         )
         .unwrap(),
-        json!({"object": "Hero", "data_path": "location", "keys": [[0, 0]]})
+        json!({"objects": ["Keep"], "purge_orphans": true})
     );
     // Two whole-object sources deep-merge, the later one winning per key.
     assert_eq!(

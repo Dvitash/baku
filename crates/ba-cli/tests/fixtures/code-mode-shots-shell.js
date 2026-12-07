@@ -25,13 +25,16 @@ await baMany([
   ["object.create", { type: "plane", name: "Ground", params: { size: 20 } }],
   ["object.create", { type: "cube", name: "Hero", location: [0, 0, 1] }],
   ["object.create", { type: "light", name: "Sun", params: { light_type: "SUN", energy: 3 }, rotation_degrees: [40, 0, 30] }],
-  ["anim.keyframe", { object: "Hero", data_path: "location", keys: [[1, [0, 0, 1]], [24, [3, 0, 1]]] }],
   ["camera.configure", { name: "CamWide", location: [0, -12, 4], look_at: [1.5, 0, 1] }],
   // CamClose starts too close: the cube leaves its frame as it moves.
   ["camera.configure", { name: "CamClose", location: [0, -4, 1.5], look_at: [0, 0, 1], lens: 70 }],
   ["marker.add", { name: "sh010", frame: 1, camera: "CamWide" }],
   ["marker.add", { name: "sh020", frame: 13, camera: "CamClose" }],
 ])
+
+// Keys go through the bpy binding in a script of its own (a script cannot nest script.run):
+// add the points, write them in bulk, update once.
+await ba("script.run", { code: "const ob = D.objects.get('Hero')\nob.animation_data_create()\nob.animation_data.action = D.actions.new('HeroMove')\nconst fc = ob.animation_data.action.fcurve_ensure_for_datablock(ob, 'location', {index: 0})\nfc.keyframe_points.add(2)\nfc.keyframe_points.foreach_set('co', new Float32Array([1, 0, 24, 3]))\nfc.update()\nreturn fc.keyframe_points.length" })
 
 const py = await ba("python.exec", { code: "import tempfile\nresult = tempfile.mkdtemp(prefix='ba-shots-')" })
 const outDir = py.result

@@ -1,5 +1,4 @@
 pub mod addon;
-pub mod anim;
 pub mod armature;
 pub mod asset;
 pub mod bake;
@@ -50,7 +49,6 @@ pub fn find_spec(name: &str) -> Option<CommandSpec> {
         "constraint" => constraint::specs(),
         "camera" | "light" | "world" => camera_light_world::specs(),
         "rig" => rig::specs(),
-        "anim" => anim::specs(),
         "marker" => marker::specs(),
         "armature" => armature::specs(),
         "render" => render::specs(),
@@ -90,7 +88,6 @@ pub fn all_specs() -> Vec<CommandSpec> {
     out.extend(constraint::specs());
     out.extend(camera_light_world::specs());
     out.extend(rig::specs());
-    out.extend(anim::specs());
     out.extend(marker::specs());
     out.extend(armature::specs());
     out.extend(render::specs());

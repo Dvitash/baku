@@ -72,7 +72,6 @@ pub fn register_all(reg: &mut HandlerRegistry) {
     constraint::register(reg);
     camera_light_world::register(reg);
     rig::register(reg);
-    anim::register(reg);
     armature::register(reg);
     marker::register(reg);
     render::register(reg);

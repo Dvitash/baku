@@ -8,7 +8,14 @@ await ba.render.configure({ engine: "CYCLES", samples: 4, width: 320, height: 18
 await ba.object.create({ type: "plane", name: "Ground", params: { size: 20 } })
 await ba.object.create({ type: "cube", name: "Hero", location: [0, 0, 1] })
 await ba.object.create({ type: "light", name: "Sun", params: { light_type: "SUN", energy: 3 }, rotation_degrees: [40, 0, 30] })
-await ba.anim.keyframe({ object: "Hero", data_path: "location", keys: [[1, [0, 0, 1]], [24, [3, 0, 1]]] })
+// Keys go through bpy: add the points, write them in bulk, update the curve once.
+const hero = D.objects.get("Hero")
+hero.animation_data_create()
+hero.animation_data.action = D.actions.new("HeroMove")
+const fc = hero.animation_data.action.fcurve_ensure_for_datablock(hero, "location", { index: 0 })
+fc.keyframe_points.add(2)
+fc.keyframe_points.foreach_set("co", new Float32Array([1, 0, 24, 3]))
+fc.update()
 await ba.camera.configure({ name: "CamWide", location: [0, -12, 4], look_at: [1.5, 0, 1] })
 // CamClose starts too close: the cube leaves its frame as it moves.
 await ba.camera.configure({ name: "CamClose", location: [0, -4, 1.5], look_at: [0, 0, 1], lens: 70 })

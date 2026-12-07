@@ -231,16 +231,6 @@ pub enum Op {
         obj: i64,
         index: Option<i64>,
     },
-    Key {
-        obj: i64,
-        index: i64,
-        frames: Vec<i64>,
-        stepped: bool,
-    },
-    FMod {
-        obj: i64,
-        kind: String,
-    },
 }
 
 pub struct App {
@@ -769,7 +759,6 @@ impl AuthoringTest {
         let with_con = filt(&|o| !o.constraints.is_empty());
         let with_mod = filt(&|o| !o.modifiers.is_empty());
         let no_slots = filt(&|o| !supports_materials(&o.kind));
-        let no_fc = filt(&|o| o.fcurves.is_empty());
         let a = (!names.is_empty()).then(|| at(&names, b.a));
         let bb = (!names.is_empty()).then(|| at(&names, b.b));
         let missing_code = if ctx.bug(BUG_CODE) {
@@ -847,11 +836,6 @@ impl AuthoringTest {
                 "rig.drive",
                 json!({"object": a, "data_path": "color", "index": 0, "expression": "__import__('os').getcwd()"}),
                 Some(ErrorCode::DriverUnsafe),
-            ),
-            (11, _, _) if !no_fc.is_empty() => (
-                "anim.fmodifier",
-                json!({"object": at(&no_fc, b.a), "action": "add", "type": "NOISE"}),
-                Some(ErrorCode::NotFound),
             ),
             (13, _, _) => (
                 "object.transform",
@@ -1210,26 +1194,6 @@ impl AppTest for AuthoringTest {
                 op(
                     "Undrive",
                     vec![("obj", idx()), ("index", g::option(g::int(0, 3)))],
-                ),
-            ),
-            Choice::generated(
-                "key",
-                op(
-                    "Key",
-                    vec![
-                        ("obj", idx()),
-                        ("index", g::int(0, 3)),
-                        ("frames", g::array(g::int(1, 30)).min_len(1).max_len(4)),
-                        ("stepped", g::boolean()),
-                    ],
-                ),
-            )
-            .weight(2),
-            Choice::generated(
-                "fmod",
-                op(
-                    "FMod",
-                    vec![("obj", idx()), ("kind", strs(&["NOISE", "CYCLES"]))],
                 ),
             ),
         ]);
@@ -1659,29 +1623,6 @@ impl AppTest for AuthoringTest {
                 ),
                 None => ("rig.undrive", json!({"object": get(*obj), "all": true})),
             },
-            Op::Key {
-                obj,
-                index,
-                frames,
-                stepped,
-            } => {
-                let keys: Vec<Value> = frames.iter().map(|f| json!([f, 0.5])).collect();
-                let mut params = json!({"object": get(*obj), "data_path": "color", "index": index, "keys": keys});
-                if *stepped {
-                    params["frame_step"] = json!(2);
-                }
-                ("anim.keyframe", params)
-            }
-            Op::FMod { obj, kind } => {
-                let n = get(*obj);
-                if s.objects[&n].fcurves.is_empty() {
-                    expect = Some(Some(ErrorCode::NotFound));
-                }
-                (
-                    "anim.fmodifier",
-                    json!({"object": n, "action": "add", "type": kind}),
-                )
-            }
         };
         if let Some(why) = skip
             && expect.is_none()
@@ -2106,50 +2047,6 @@ impl AppTest for AuthoringTest {
                 let o = s.objects.get_mut(&get(obj)).unwrap();
                 o.drivers
                     .retain(|d| !(d.data_path == "color" && index.is_none_or(|x| x == d.index)));
-            }
-            Op::Key {
-                obj,
-                index,
-                frames,
-                stepped,
-            } => {
-                let n = get(obj);
-                if s.objects[&n].action.is_none() {
-                    s.next_data += 1;
-                    let id = s.next_data;
-                    s.objects.get_mut(&n).unwrap().action = Some(id);
-                }
-                let o = s.objects.get_mut(&n).unwrap();
-                let i = match o
-                    .fcurves
-                    .iter()
-                    .position(|f| f.data_path == "color" && f.index == index)
-                {
-                    Some(i) => i,
-                    None => {
-                        o.fcurves.push(FCurve {
-                            data_path: "color".into(),
-                            index,
-                            frames: Default::default(),
-                            modifiers: Vec::new(),
-                        });
-                        o.fcurves.len() - 1
-                    }
-                };
-                o.fcurves[i].frames.extend(frames);
-                // frame_step configures the channel's STEPPED modifier, adding one only when
-                // the channel has none.
-                if stepped && !o.fcurves[i].modifiers.iter().any(|m| m == "STEPPED") {
-                    o.fcurves[i].modifiers.push("STEPPED".into());
-                }
-                share_action(s, &n);
-            }
-            Op::FMod { obj, kind } => {
-                let n = get(obj);
-                for f in &mut s.objects.get_mut(&n).unwrap().fcurves {
-                    f.modifiers.push(kind.clone());
-                }
-                share_action(s, &n);
             }
         }
         s.gc_datas();

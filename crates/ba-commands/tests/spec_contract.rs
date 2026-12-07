@@ -209,14 +209,6 @@ fn all_93_specs_match_handlers_and_dispatch_gpu_free() {
             json!({"object": "ContractCube", "all": true}),
         ),
         (
-            "anim.keyframe",
-            json!({"object": "ContractCube", "data_path": "location", "index": 2, "keys": [[1, 0.0], [10, 1.0]]}),
-        ),
-        (
-            "anim.fmodifier",
-            json!({"object": "ContractCube", "action": "add", "type": "STEPPED", "data_path": "location", "index": 2, "props": {"frame_step": 2}}),
-        ),
-        (
             "scene.object_inspect",
             json!({"frames": [5], "objects": ["ContractCube"]}),
         ),

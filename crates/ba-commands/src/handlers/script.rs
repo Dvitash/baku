@@ -89,11 +89,11 @@ pub fn is_python_operator(op: &str) -> bool {
 }
 
 pub fn register(reg: &mut HandlerRegistry) {
-    reg.register("script.run", run);
+    reg.register("script.run", handle_run);
 }
 
 #[cfg(not(feature = "script"))]
-fn run(_ctx: &mut CommandContext<'_>, _params: &Value) -> Result<Value, CommandError> {
+pub fn handle_run(_ctx: &mut CommandContext<'_>, _params: &Value) -> Result<Value, CommandError> {
     Err(CommandError::new(
         ErrorCode::InvalidState,
         "script.run is not built into this ba-daemon (built with --no-default-features)",
@@ -102,7 +102,7 @@ fn run(_ctx: &mut CommandContext<'_>, _params: &Value) -> Result<Value, CommandE
 }
 
 #[cfg(feature = "script")]
-fn run(ctx: &mut CommandContext<'_>, params: &Value) -> Result<Value, CommandError> {
+pub fn handle_run(ctx: &mut CommandContext<'_>, params: &Value) -> Result<Value, CommandError> {
     vm::run(ctx, params)
 }
 
