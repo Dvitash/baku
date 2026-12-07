@@ -421,6 +421,52 @@ fn scripts_describe_and_search_commands() {
         assert_eq!(r["none"], json!(0), "{out}");
         assert_eq!(r["nearest"], json!(true), "{out}");
         assert_eq!(r["missing"], json!(["NOT_FOUND", "object.create"]), "{out}");
+        // Uncaught ba.describe / fs.* errors preserve their ErrorCode and fix_hint.
+        let desc_err = s
+            .call(
+                "script.run",
+                json!({"code": "return ba.describe('object.cretae');"}),
+            )
+            .unwrap_err();
+        assert_eq!(desc_err.code.as_str(), "NOT_FOUND", "{desc_err:?}");
+        assert!(
+            desc_err
+                .fix_hint
+                .as_deref()
+                .unwrap_or("")
+                .contains("object.create"),
+            "{desc_err:?}"
+        );
+
+        let dir = std::env::temp_dir().join(format!("ba-fs-err-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let fs_esc = s
+            .call(
+                "script.run",
+                json!({"root": dir, "code": "return fs.read('../outside');"}),
+            )
+            .unwrap_err();
+        assert_eq!(fs_esc.code.as_str(), "VALIDATION_ERROR", "{fs_esc:?}");
+        let fs_miss = s
+            .call(
+                "script.run",
+                json!({"root": dir, "code": "return fs.read('missing.txt');"}),
+            )
+            .unwrap_err();
+        assert_eq!(fs_miss.code.as_str(), "NOT_FOUND", "{fs_miss:?}");
+        let _ = std::fs::remove_dir_all(&dir);
+
+        // A caught ba.* error must not hijack the code of a subsequent unrelated JS throw.
+        let wrapped = s
+            .call(
+                "script.run",
+                json!({
+                    "code": "let msg; try { await ba.scene.object_inspect({name: 'NoSuchObj'}); } catch (e) { msg = e.message; } throw new Error('wrapped: ' + msg);"
+                }),
+            )
+            .unwrap_err();
+        assert_eq!(wrapped.code.as_str(), "SCRIPT_ERROR", "{wrapped:?}");
+
         // Discovery is not a ba call.
         assert_eq!(out["summary"]["calls"], json!(0), "{out}");
     });
@@ -443,7 +489,10 @@ fn step_end_refuses_forged_keys_and_preserves_state_on_caught_nested_and_undefin
                 }),
             )
             .unwrap_err();
-        assert!(err.message.contains("invalid or inactive step key"), "{err:?}");
+        assert!(
+            err.message.contains("invalid or inactive step key"),
+            "{err:?}"
+        );
         assert!(!forged.with_extension("blend").exists());
         let _ = std::fs::remove_dir_all(&dir);
 
@@ -463,7 +512,8 @@ fn step_end_refuses_forged_keys_and_preserves_state_on_caught_nested_and_undefin
         assert!(!err.message.contains("inner_step"), "{err:?}");
 
         // Returning undefined stays undefined on cached resume, and undefined vs null inputs differ.
-        let undef_code = "const r = await ba.step('undef_ret', async () => undefined); return typeof r;";
+        let undef_code =
+            "const r = await ba.step('undef_ret', async () => undefined); return typeof r;";
         let r1 = s.ok("script.run", json!({"code": undef_code}));
         let r2 = s.ok("script.run", json!({"code": undef_code}));
         assert_eq!(r1["result"], json!("undefined"), "{r1}");
@@ -524,7 +574,10 @@ fn atomic_rollback_covers_idprops_bpy_ops_and_filepath() {
             "script.run",
             json!({"code": "D.objects['BaseBox']['ok_prop'] = 42; return 'ok';"}),
         );
-        assert!(id_ok.get("changed").is_some(), "expected changed digest: {id_ok}");
+        assert!(
+            id_ok.get("changed").is_some(),
+            "expected changed digest: {id_ok}"
+        );
 
         // Failed script that called session.open restores pre-run filepath and dirty flag.
         let dir = std::env::temp_dir().join(format!("ba-rollback-fp-{}", std::process::id()));

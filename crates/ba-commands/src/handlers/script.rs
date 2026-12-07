@@ -278,7 +278,7 @@ __rna.global("bpy", Object.freeze({ data: __D, context: __C, ops: __rna.hi(Objec
         ms: f64,
         commands: BTreeMap<String, (u64, u64, f64)>,
         first_error: Option<Value>,
-        last_error: Option<CommandError>,
+        last_error: Option<(String, CommandError)>,
     }
 
     /// The run in progress on this thread, the actor's: the program's host functions reach the
@@ -1028,7 +1028,7 @@ __rna.global("bpy", Object.freeze({ data: __D, context: __C, ops: __rna.hi(Objec
                 }
                 stats.first_error = Some(first);
             }
-            stats.last_error = Some(error.clone());
+            stats.last_error = Some((format!("{cmd}: {}", error.message), error.clone()));
         }
     }
 
@@ -1222,6 +1222,10 @@ return { step };
                         nearest.join(", ")
                     ))
                     .with_details(json!({"nearest": nearest}));
+                with_session(|_, stats| {
+                    stats.last_error =
+                        Some((format!("ba.describe: {}", error.message), error.clone()));
+                });
                 return Err(error_value("ba.describe", &error));
             };
             let value = if full {
@@ -1815,6 +1819,9 @@ return { step };
             let error = CommandError::new(code, message).with_hint(
                 "fs reads and writes UTF-8 text under script.run root (module paths read only), by relative path.",
             );
+            with_session(|_, stats| {
+                stats.last_error = Some((error.message.clone(), error.clone()));
+            });
             let mut value = error_value(&format!("fs.{op}"), &error);
             // The message already names fs.<op>.
             if let HostValue::Error(e) = &mut value {
@@ -2441,14 +2448,17 @@ return { step };
             }
             Err(diagnostic) => {
                 let message = diagnostic.message_lossy();
-                // An uncaught failure of a ba call keeps that command's code and hint.
+                let first = message.lines().next().unwrap_or("").trim();
+                let raw_err = first.strip_prefix("Error: ").unwrap_or(first);
+                // An uncaught failure of a ba/fs/describe call keeps that call's code and hint.
                 let from_command = stats
                     .last_error
                     .as_ref()
-                    .filter(|error| message.contains(&error.message));
+                    .filter(|(exact, _)| raw_err == exact.as_str())
+                    .map(|(_, error)| error);
                 let (code, hint) = match (&diagnostic.kind, from_command) {
-                    (_, Some(error)) => (error.code, error.fix_hint.clone()),
                     (DiagnosticKind::TimeoutExceeded, _) => (ErrorCode::Timeout, None),
+                    (_, Some(error)) => (error.code, error.fix_hint.clone()),
                     (DiagnosticKind::ParseError | DiagnosticKind::UnsupportedSyntax, _) => (
                         ErrorCode::ValidationError,
                         diagnostic.suggestions_lossy().into_iter().next(),

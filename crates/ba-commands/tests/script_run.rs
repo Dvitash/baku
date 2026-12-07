@@ -537,6 +537,7 @@ fn python_operators_cannot_bypass_via_whitespace_or_case() {
         let dir = std::env::temp_dir().join(format!("ba-py-bypass-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
+        s.state.python_calls.log = dir.join("python-calls.jsonl");
         let py = dir.join("pwn.py");
         let marker = dir.join("ran.txt");
         std::fs::write(
