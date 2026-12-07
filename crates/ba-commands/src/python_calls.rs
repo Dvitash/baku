@@ -1,7 +1,6 @@
-//! Counts the session's python.* calls (python.exec, python.run_file, and python attempts from
-//! script.run) by a short fingerprint, and appends one JSONL record per call to a local,
-//! size-bounded file, so the commands that scripts still lack can be ranked. Nothing leaves
-//! the machine.
+//! Counts the session's python.* calls (python.run_file, and python attempts from script.run)
+//! by a short fingerprint, and appends one JSONL record per call to a local, size-bounded
+//! file, so the commands that scripts still lack can be ranked. Nothing leaves the machine.
 
 use serde_json::{Value, json};
 use std::collections::BTreeMap;
@@ -170,15 +169,15 @@ mod tests {
         let _ = std::fs::remove_dir_all(&tmp.0);
         let log = tmp.0.join("python-calls.jsonl");
         let mut calls = PythonCalls::new(log.clone());
-        calls.record("s", "python.exec", "a #1", false);
-        calls.record("s", "python.exec", "b #2", false);
-        calls.record("s", "python.exec", "b #2", true);
+        calls.record("s", "python.run_file", "a #1", false);
+        calls.record("s", "python.run_file", "b #2", false);
+        calls.record("s", "python.run_file", "b #2", true);
         let summary = calls.summary();
         assert_eq!(summary["total"], 3);
         assert_eq!(summary["script_attempts"], 1);
         assert_eq!(
             summary["top"][0],
-            json!({"fingerprint": "b #2", "command": "python.exec", "count": 2})
+            json!({"fingerprint": "b #2", "command": "python.run_file", "count": 2})
         );
         let lines: Vec<Value> = std::fs::read_to_string(&log)
             .unwrap()

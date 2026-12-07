@@ -1,7 +1,7 @@
 //! Spatial queries against known geometry: camera.project / camera.fit,
 //! scene.raycast, object.drop and scene.overlaps. Projection is checked against analytic values
 //! and cross-checked with Blender's own bpy_extras.object_utils.world_to_camera_view (through
-//! python.exec in this test only). Prints per-query latency. GPU-free.
+//! python.run_file in this test only). Prints per-query latency. GPU-free.
 
 use ba_commands::{HandlerRegistry, SessionState};
 use ba_protocol::BaConfig;

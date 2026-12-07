@@ -14,7 +14,7 @@
 //!   or `@file`. Several of them deep-merge in argv order, the later one winning per key.
 //! * Typed flags override that object per key wherever they stand on the line, and every other
 //!   key of the object is kept.
-//! * On a command that declares a parameter named `params` (python.exec, python.run_file,
+//! * On a command that declares a parameter named `params` (python.run_file,
 //!   object.create), `--params` is that parameter's typed flag; pass the whole object with `--json`.
 //!
 //! Validation uses ba-spec's `validate_params`, the same validator the daemon runs, and every

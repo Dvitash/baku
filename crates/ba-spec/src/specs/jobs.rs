@@ -222,7 +222,7 @@ pub fn specs() -> Vec<CommandSpec> {
             name: "job.cancel".into(),
             category: "job".into(),
             summary: "Requests cancellation of a queued or running background job. Use job.wait to get a job's result, job.list to find job ids.".into(),
-            description: "Queued jobs are marked cancelled immediately; running jobs stop at their next checkpoint (in-flight frame, finish callback, or Blender's render cancel).\nCooperative: renders, sequences and frame/step loops have checkpoints; a running python.exec, object.* or other checkpointless command runs to completion and reports succeeded.\nTerminal jobs are left untouched.\nScene edits already applied by the job are not rolled back. For a hung daemon, use session.shutdown.".into(),
+            description: "Queued jobs are marked cancelled immediately; running jobs stop at their next checkpoint (in-flight frame, finish callback, or Blender's render cancel).\nCooperative: renders, sequences and frame/step loops have checkpoints; a running python.run_file, object.* or other checkpointless command runs to completion and reports succeeded.\nTerminal jobs are left untouched.\nScene edits already applied by the job are not rolled back. For a hung daemon, use session.shutdown.".into(),
             side_effects: "Changes job state; a running job may write partial output files before stopping. Does not kill worker daemons.".into(),
             cost_hint: "Cheap.".into(),
             params_schema: json!({

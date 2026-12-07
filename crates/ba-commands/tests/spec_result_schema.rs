@@ -299,9 +299,9 @@ fn every_safe_command_result_matches_its_result_schema() {
         }
     }
 
-    // python.exec / python.run_file, ops.call and session.save/open are listed as side-effecting
+    // python.run_file, ops.call and session.save/open are listed as side-effecting
     // above, so their documented examples are skipped; a harmless call must still produce a
-    // result that matches the published schema (this is where python.exec's missing
+    // result that matches the published schema (this is where a missing
     // `timed_out` went unseen).
     let script = dir.join("probe.py");
     fs::write(&script, "result = {'ok': True}\n").unwrap();

@@ -61,7 +61,7 @@ fn health_diff_section(what: &str) -> Value {
     })
 }
 
-/// The health block python.exec / python.run_file add after a successful run.
+/// The health block python.run_file adds after a successful run.
 pub(crate) fn health_schema() -> Value {
     json!({
         "type": "object",
@@ -173,68 +173,9 @@ fn timeout_schema(default_ms: u64) -> Value {
 pub fn specs() -> Vec<CommandSpec> {
     vec![
         CommandSpec {
-            name: "python.exec".into(),
-            category: "python".into(),
-            summary: "Runs a Python snippet in Blender's embedded interpreter and returns its result plus a scene health block. Use python.run_file for a script on disk.".into(),
-            description: "bpy, bmesh, mathutils, math and params are in scope (embedded CPython 3.13).\nPrecedence: typed commands, then rna.get/rna.set, then ops.call, then python.exec. Render with the render commands, not bpy.ops (takes no GPU slot).\nExceptions fail with BLENDER_ERROR carrying captured output and traceback; partial mutations are not rolled back, so snapshot.save first when risky.\nCounted in session.info python; logged to python-calls.jsonl in the state dir (~/.local/state/blender-agent).".into(),
-            side_effects: "Arbitrary: the script can mutate any Blender data, write files, load add-ons or start long computations; marks the scene dirty.".into(),
-            cost_hint: "The script's own work, plus one scene evaluation for the health block.".into(),
-            params_schema: json!({
-                "type": "object",
-                "properties": {
-                    "code": {
-                        "type": "string",
-                        "minLength": 1,
-                        "description": "Python source to execute; set a top-level 'result' variable to return structured data."
-                    },
-                    "params": {
-                        "type": "object",
-                        "additionalProperties": true,
-                        "description": "Dict exposed to the script as 'params'."
-                    },
-                    "timeout_ms": timeout_schema(300_000),
-                    "health": health_param()
-                },
-                "required": ["code"],
-                "additionalProperties": false
-            }),
-            result_schema: json!({
-                "type": "object",
-                "properties": {
-                    "stdout": {"type": "string"},
-                    "stderr": {"type": "string"},
-                    "result": {},
-                    "serializable": {"type": "boolean", "description": "False: 'result' was not JSON-serializable and carries a string representation instead."},
-                    "elapsed_ms": {"type": "number", "description": "Wall time of the script run; health gathering is timed separately in health.elapsed_ms."},
-                    "timed_out": {"type": "boolean"},
-                    "hint": {"type": "string", "description": "Present when result is null although the code assigned top-level names: names a few and says how to return a value."},
-                    "health": health_schema()
-                },
-                "required": ["stdout", "stderr", "result", "serializable", "elapsed_ms", "timed_out"],
-                "additionalProperties": false
-            }),
-            examples: vec![
-                CommandExample {
-                    params: json!({"code": "result = {'objects': len(bpy.data.objects)}"}),
-                    note: "Return a structured count from the live scene".into()
-                },
-                CommandExample {
-                    params: json!({"code": "result = params['a'] + params['b']", "params": {"a": 2, "b": 3}}),
-                    note: "Use caller-supplied params".into()
-                },
-                CommandExample {
-                    params: json!({"code": "bpy.ops.wm.save_mainfile()", "timeout_ms": 600000}),
-                    note: "A long operation with a 10-minute budget".into()
-                }
-            ],
-            mutating: true,
-            returns_image: false,
-            plane: CommandPlane::Scene,
-        },
-        CommandSpec {
             name: "python.run_file".into(),
             category: "python".into(),
-            summary: "Run a Python script file in Blender's embedded interpreter with argv and params; returns its result plus a scene health block. Use python.exec for inline snippets.".into(),
+            summary: "Run a Python script file in Blender's embedded interpreter with argv and params; returns its result plus a scene health block. Use script.run for inline programs.".into(),
             description: "Blender's embedded CPython 3.13; relative paths resolve against the daemon's working directory.\nIn the script: `__file__` = absolute script path, `__name__` = '__main__', script's directory inserted at sys.path[0], sys.argv = [absolute script path] + argv (no '--' separator; a `blender -P` script that slices after '--' must read sys.argv[1:]).\nsys.argv and sys.path, including entries the script added, are restored afterwards.\nSet a `result` variable to return a value; an uncaught exception returns BLENDER_ERROR with output and traceback.".into(),
             side_effects: "Arbitrary mutations via Blender's Python API plus any file/network access the script performs; marks the scene dirty, and partial mutations survive an exception or timeout.".into(),
             cost_hint: "The script's own work, plus one scene evaluation for the health block.".into(),

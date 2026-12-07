@@ -279,7 +279,7 @@ pub fn specs() -> Vec<CommandSpec> {
             name: "render.frame".into(),
             category: "render".into(),
             summary: "Renders one frame to an image file using scene render settings plus per-call overrides, or a small fast preview. Use render.contact_sheet for several frames and render.sequence for animation.".into(),
-            description: "Overrides (width, height, percentage, samples, engine, camera, file_format, film_transparent) and the rendered frame are restored after the call; persistent scene settings are unchanged.\nIn a GPU session the call takes a machine-wide GPU slot itself; call it directly, not inside a GPU lock script or python.exec.\nGPU allocation failure fails the call with BLENDER_ERROR, details.gpu_out_of_memory=true, details.gpu_messages and the would-be result in details.result.".into(),
+            description: "Overrides (width, height, percentage, samples, engine, camera, file_format, film_transparent) and the rendered frame are restored after the call; persistent scene settings are unchanged.\nIn a GPU session the call takes a machine-wide GPU slot itself; call it directly, not inside a GPU lock script.\nGPU allocation failure fails the call with BLENDER_ERROR, details.gpu_out_of_memory=true, details.gpu_messages and the would-be result in details.result.".into(),
             side_effects: "Writes one image file to disk.".into(),
             cost_hint: "Grows with resolution, samples and scene complexity; preview presets are cheap.".into(),
             params_schema: json!({

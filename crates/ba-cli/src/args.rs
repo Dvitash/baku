@@ -19,7 +19,7 @@
 //!     after a global flag; if a command ever needs a literal parameter with a
 //!     matching name, pass it via `--json '{...}'` or after `--`.
 //!   * `--params` is an alias of `--json` except on commands that declare a
-//!     parameter named `params` (python.exec, python.run_file, object.create),
+//!     parameter named `params` (python.run_file, object.create),
 //!     where it is that parameter's typed flag; see `params.rs`.
 
 use crate::error::CliError;

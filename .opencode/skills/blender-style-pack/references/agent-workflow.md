@@ -9,7 +9,7 @@ From 15 sessions, 40 wall hours, 1,655 tool calls:
 - 56 % of active time was the model generating; 24 % of calls were **reading** kit source and docs, re-reading after context compactions.
 - 19 % of active time was tool calls that only **slept or polled** for a render (198 calls); `job.wait` was used 0 times.
 - 136 calls went to **full rebuild and re-render for a small change** (one key, one camera).
-- ~30 `python.exec` probes asked for world transforms, bounds and driver values at a frame, which `scene.object_inspect {name, frame}` returns; 0 uses of `snapshot.*`.
+- ~30 embedded-Python probes asked for world transforms, bounds and driver values at a frame, which `scene.object_inspect {name, frame}` returns; 0 uses of `snapshot.*`.
 - 13 incidents of **reinvented helpers** (tile, sheet, sequence, luma scripts) standing in for `render.contact_sheet`, `render.sequence` and `job.wait`.
 - Builds themselves took 0.3–3 s. The cost is authoring and render turnaround, not build execution.
 

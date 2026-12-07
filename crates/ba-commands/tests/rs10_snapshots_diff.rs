@@ -469,7 +469,7 @@ fn rs10_snapshots_and_rich_diff() {
         cfg!(debug_assertions)
     );
 
-    // Scene authoring below uses Blender's embedded Python (python.exec) ONLY as
+    // Scene authoring below uses Blender's embedded Python ONLY as
     // a test fixture: no ba_* primitive exists yet for inserting keyframes,
     // setting driver expressions or editing node graphs. All diff logic under
     // test is Rust over ba_scene_state_digest_json.

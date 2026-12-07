@@ -498,7 +498,7 @@ pub fn specs() -> Vec<CommandSpec> {
             name: "scene.validate".into(),
             category: "scene".into(),
             summary: "Run read-only scene health checks (drivers, dependency cycles, missing images, missing materials, zero scale, render settings) and return errors, warnings and info notes.".into(),
-            description: "Every issue carries severity, code, the offending object/datablock and a message.\nDependency cycles are severity warning.\nDrivers, cycles, missing images, missing materials and zero scale are the same facts python.exec / python.run_file report in their health block.\nUse scene.inspect for settings and objects, scene.object_inspect for one reported object.".into(),
+            description: "Every issue carries severity, code, the offending object/datablock and a message.\nDependency cycles are severity warning.\nDrivers, cycles, missing images, missing materials and zero scale are the same facts python.run_file reports in its health block.\nUse scene.inspect for settings and objects, scene.object_inspect for one reported object.".into(),
             side_effects: "".into(),
             cost_hint: "Cheap; grows with drivers, F-curves and objects.".into(),
             params_schema: json!({"type": "object", "properties": {}, "additionalProperties": false}),

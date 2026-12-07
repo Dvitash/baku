@@ -20,7 +20,7 @@ fn effective_default(command: &str, param: &str, config: &BaConfig) -> Option<Va
         ("job.wait", "timeout_ms") => {
             json!(jobs::wait_timeout_from_params(&none, jobs::DEFAULT_WAIT_MS).as_millis() as u64)
         }
-        ("python.exec" | "python.run_file", "timeout_ms") => {
+        ("python.run_file", "timeout_ms") => {
             json!(python::param_timeout(&none, python::default_timeout(config)).unwrap())
         }
         ("schema.search", "limit") => json!(schema::search_limit(&none).unwrap()),

@@ -2,7 +2,7 @@
 //!
 //! Covers BUG-4 from the tear 'jobs' MBT and the plane split it led to:
 //! * a scene command runs after every job queued before it: a background
-//!   object.set queued while another client's synchronous python.exec occupies the
+//!   object.set queued while another client's synchronous script.run occupies the
 //!   actor is visible to a synchronous probe sent after it (the probe's request
 //!   used to overtake the job's wake-up in the actor channel);
 //! * control-plane commands (session.ping, job.status/list/cancel, config.get,

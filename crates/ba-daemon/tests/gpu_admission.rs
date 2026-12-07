@@ -109,6 +109,11 @@ fn job_state(client: &SessionClient, id: &str) -> Value {
     call(client, "job.status", json!({"job_id": id}))
 }
 
+/// Cycles' adaptive sampling off, so a frame really renders its samples.
+fn no_adaptive() -> String {
+    "await ba.rna.set({path: 'scene.cycles.use_adaptive_sampling', value: false});\n".to_string()
+}
+
 /// Cycles on the CPU at a tiny size; samples set how long one frame takes.
 fn scene(samples: u32) -> String {
     format!(
@@ -654,8 +659,8 @@ fn a_cancelled_render_frees_its_slot_and_gpu_free_takes_none() {
     // Adaptive sampling off, so the frame renders long enough to be cancelled mid-render.
     call(
         &a,
-        "python.exec",
-        json!({"code": format!("{}\nsc.cycles.use_adaptive_sampling = False", scene(8192))}),
+        "script.run",
+        json!({"code": format!("{}{}", no_adaptive(), scene(8192)), "timeout_ms": 120_000}),
     );
     let job = call(
         &a,
@@ -701,7 +706,11 @@ fn a_cancelled_render_frees_its_slot_and_gpu_free_takes_none() {
     let b = free
         .ensure_running(&format!("{PREFIX}-gpu-free"))
         .expect("GPU-free daemon");
-    call(&b, "python.exec", json!({"code": scene(1)}));
+    call(
+        &b,
+        "script.run",
+        json!({"code": scene(1), "timeout_ms": 120_000}),
+    );
     let held = gpu_slot::try_acquire(&prefix, 1)
         .unwrap()
         .expect("slot free");
@@ -737,8 +746,8 @@ fn renders_queue_one_render_deep_not_one_session_deep() {
                 .expect("daemon");
             call(
                 &client,
-                "python.exec",
-                json!({"code": format!("{}\nsc.cycles.use_adaptive_sampling = False", scene(256))}),
+                "script.run",
+                json!({"code": format!("{}{}", no_adaptive(), scene(256)), "timeout_ms": 120_000}),
             );
             // Warm: the first render of a session loads kernels, which is not what is measured.
             call(
@@ -809,7 +818,11 @@ fn a_cpu_render_needs_no_admission() {
     let a = manager
         .ensure_running(&format!("{PREFIX}-cpu"))
         .expect("daemon");
-    call(&a, "python.exec", json!({"code": scene(1)}));
+    call(
+        &a,
+        "script.run",
+        json!({"code": scene(1), "timeout_ms": 120_000}),
+    );
     let out = |name: &str| tmp.0.join(name).to_string_lossy().into_owned();
     let _held = gpu_slot::try_acquire(&prefix, 1)
         .unwrap()
@@ -884,10 +897,14 @@ fn gpu_busy_error_names_the_holding_session() {
     // wait; the job is cancelled below.
     call(
         &a,
-        "python.exec",
-        json!({"code": format!("{}\nsc.cycles.use_adaptive_sampling = False", scene(4096))}),
+        "script.run",
+        json!({"code": format!("{}{}", no_adaptive(), scene(4096)), "timeout_ms": 120_000}),
     );
-    call(&b, "python.exec", json!({"code": scene(1)}));
+    call(
+        &b,
+        "script.run",
+        json!({"code": scene(1), "timeout_ms": 120_000}),
+    );
 
     let job = call(
         &a,
@@ -965,7 +982,11 @@ fn queued_background_render_gives_up_and_leaves_the_daemon_idle() {
     let session = format!("{PREFIX}-bg");
     let a = manager.ensure_running(&session).expect("daemon");
     let pid = manager.read_record(&session).expect("record").pid;
-    call(&a, "python.exec", json!({"code": scene(1)}));
+    call(
+        &a,
+        "script.run",
+        json!({"code": scene(1), "timeout_ms": 120_000}),
+    );
     let out = |name: &str| tmp.0.join(name).to_string_lossy().into_owned();
     let held = gpu_slot::try_acquire(&prefix, 1)
         .unwrap()

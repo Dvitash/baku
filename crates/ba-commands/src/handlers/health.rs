@@ -1,4 +1,4 @@
-//! Post-run health summary for `python.exec` / `python.run_file` and the shared scene
+//! Post-run health summary for `python.run_file` and the shared scene
 //! facts behind `scene.validate`.
 //!
 //! One shim call (`ba_inspect_op_json("health_facts")`) gathers invalid drivers on any

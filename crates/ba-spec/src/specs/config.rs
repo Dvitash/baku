@@ -74,7 +74,7 @@ fn config_properties() -> Value {
             "type": "integer",
             "minimum": 1,
             "maximum": 86400000,
-            "description": "Timeout for python.exec / python.run_file."
+            "description": "Timeout for python.run_file."
         },
         "idle_shutdown_secs": {
             "type": "integer",
@@ -103,7 +103,7 @@ fn config_properties() -> Value {
         "python_health": {
             "type": "boolean",
             "default": true,
-            "description": "Add the health summary (invalid drivers, dependency cycles, missing images, objects without materials, zero scale, datablock counts, diff against the previous run) to python.exec / python.run_file results; their health param overrides it per call. Env BLENDER_AGENT_PYTHON_HEALTH."
+            "description": "Add the health summary (invalid drivers, dependency cycles, missing images, objects without materials, zero scale, datablock counts, diff against the previous run) to python.run_file results; its health param overrides it per call. Env BLENDER_AGENT_PYTHON_HEALTH."
         },
         "gpu_slots": {
             "type": "integer",

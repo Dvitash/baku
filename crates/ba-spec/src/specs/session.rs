@@ -99,7 +99,7 @@ pub fn specs() -> Vec<CommandSpec> {
                     },
                     "python": {
                         "type": "object",
-                        "description": "This session's python.exec/python.run_file usage.",
+                        "description": "This session's python.run_file usage.",
                         "properties": {
                             "total": {"type": "integer", "minimum": 0},
                             "script_attempts": {"type": "integer", "minimum": 0, "description": "Python attempts refused inside script.run."},

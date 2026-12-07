@@ -987,12 +987,11 @@ __rna.global("bpy", Object.freeze({ data: __D, context: __C, ops: __rna.hi(Objec
         PYTHON_OPERATORS.contains(&op.as_str())
     }
 
-    /// The fingerprint of a call that would run Python: python.*, or ops.call of an operator
-    /// that runs a Python file or text block.
+    /// The fingerprint of a call that would run Python: python.run_file, or ops.call of an
+    /// operator that runs a Python file or text block.
     fn python_fingerprint(cmd: &str, params: &Value) -> Option<String> {
         let text = |key: &str| params.get(key).and_then(Value::as_str).unwrap_or("");
         match cmd {
-            "python.exec" => Some(crate::python_calls::fingerprint(text("code"))),
             "python.run_file" => Some(crate::handlers::python::run_file_fingerprint(text("path"))),
             "ops.call" => {
                 let op = canonical_operator(text("op"));
@@ -1009,7 +1008,7 @@ __rna.global("bpy", Object.freeze({ data: __D, context: __C, ops: __rna.hi(Objec
             ErrorCode::InvalidState,
             format!("{cmd} cannot run inside script.run: scripts replace Python, so needing it here means a command is missing"),
         )
-        .with_hint("Use existing commands (ba search <words>), or call python.exec outside the script.")
+        .with_hint("Use existing commands (ba search <words>), or D and C for data edits.")
     }
 
     fn cancelled() -> CommandError {

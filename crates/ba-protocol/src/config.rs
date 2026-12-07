@@ -173,7 +173,7 @@ pub struct BaConfig {
     /// Bytes daemons export as __GL_SHADER_DISK_CACHE_SIZE when it is unset and an NVIDIA driver is
     /// present (0 = driver default; ignored on other GPUs).
     pub gl_shader_cache_size: u64,
-    /// Add a scene health summary to python.exec / python.run_file results.
+    /// Add a scene health summary to python.run_file results.
     pub python_health: bool,
     /// Machine-wide GPU slots: at most this many processes using the same slot prefix render on
     /// the GPU at once; the others queue (0 = no admission).

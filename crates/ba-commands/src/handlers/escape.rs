@@ -1324,7 +1324,7 @@ pub fn handle_ops_call(
                 ErrorCode::NotFound,
                 format!("Operator '{}': {}", op, message),
             )
-            .with_hint("Create/select the object first, or use bpy.data APIs via python.exec.")
+            .with_hint("Create/select the object first, or edit through D and C in script.run.")
             .with_details(json!({"op": op, "context_override": params.get("context_override").cloned().unwrap_or(Value::Null)}))),
             "operator_not_found" => Err(CommandError::new(
                 ErrorCode::NotFound,

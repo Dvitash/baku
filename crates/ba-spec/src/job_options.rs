@@ -21,7 +21,6 @@ pub const LONG_RUNNING_COMMANDS: &[&str] = &[
     "render.contact_sheet",
     "render.sequence",
     "bake.physics",
-    "python.exec",
     "python.run_file",
     "asset.export",
     "session.open",

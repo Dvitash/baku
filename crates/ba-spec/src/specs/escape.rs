@@ -13,7 +13,7 @@ pub fn specs() -> Vec<CommandSpec> {
             name: "rna.get".into(),
             category: "escape".into(),
             summary: "Read any Blender RNA value by path, with its RNA metadata. Use scene.inspect or scene.object_inspect for structured overviews, schema.describe to learn property names.".into(),
-            description: "Resolves paths without eval; never executes Python. No 'bpy.' or 'context.' prefix exists.\nCollections return item names and length; index the path to read an item.\nNOT_FOUND details name the first failing segment, the longest resolved prefix (resolved, rna_type) and the property identifiers or collection keys available there.\nEscape hatch: prefer a curated command when one covers the value; use python.exec when no path-based read expresses the query.".into(),
+            description: "Resolves paths without eval; never executes Python. No 'bpy.' or 'context.' prefix exists.\nCollections return item names and length; index the path to read an item.\nNOT_FOUND details name the first failing segment, the longest resolved prefix (resolved, rna_type) and the property identifiers or collection keys available there.\nEscape hatch: prefer a curated command when one covers the value; use script.run with D and C when no path-based read expresses the query.".into(),
             side_effects: "".into(),
             cost_hint: "Cheap.".into(),
             params_schema: json!({
@@ -134,7 +134,7 @@ pub fn specs() -> Vec<CommandSpec> {
         CommandSpec {
             name: "ops.call".into(),
             category: "escape".into(),
-            summary: "Calls any bpy.ops operator with optional kwargs and a temporary context override, running Operator.poll() first. Use python.exec for multi-step logic and rna.set for property writes.".into(),
+            summary: "Calls any bpy.ops operator with optional kwargs and a temporary context override, running Operator.poll() first. Use script.run for multi-step logic and rna.set for property writes.".into(),
             description: "Operator escape hatch; prefer curated commands and rna.get/rna.set when one covers the operation.\nschema.search with headless_only=true finds runnable operator ids.\nPoll failure returns INVALID_STATE with the poll explanation instead of running the operator.\nPartial failures are not rolled back; snapshot.save first for risky operators.".into(),
             side_effects: "Whatever the operator does (objects, mode, mesh data, files); marks the scene dirty.".into(),
             cost_hint: "Depends on the operator; mesh and boolean operators grow with data size.".into(),
