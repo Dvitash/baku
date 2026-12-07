@@ -381,6 +381,20 @@ fn ensure_cycles_default_device(
 /// Engines that already rendered once in this daemon process.
 static RENDERED_ENGINES: Mutex<BTreeSet<String>> = Mutex::new(BTreeSet::new());
 
+/// After a render, name the GPU module in the `gpu` block instead of leaving it "lazy": a
+/// render has brought it up, so reading it costs nothing. "lazy" then means what it says, that
+/// nothing has initialised it yet.
+fn note_gpu_backend(eng: &BlenderEngine) {
+    if !eng.gpu_enabled() || super::gpu::info_known() {
+        return;
+    }
+    if let Ok(raw) = eng.gpu_info_json()
+        && let Ok(info) = serde_json::from_str::<Value>(&raw)
+    {
+        super::gpu::remember_info(&info);
+    }
+}
+
 /// Record that `engine` rendered; true when it is the first render with it in this process
 /// (its time then includes one-off EEVEE shader compilation / Cycles kernel loading).
 fn note_engine_render(engine: &str) -> bool {
@@ -2445,6 +2459,7 @@ pub fn handle_frame(ctx: &mut CommandContext<'_>, params: &Value) -> Result<Valu
     drop(camera);
     drop(device);
     let first_render_in_session = note_engine_render(&engine_name);
+    note_gpu_backend(eng);
 
     let mut result = json!({
         "path": out.to_string_lossy(),
@@ -2859,6 +2874,7 @@ pub fn handle_contact_sheet(
         .clone()
         .unwrap_or_else(|| rna_str(eng, "scene.render.engine").unwrap_or_default());
     let first_render_in_session = note_engine_render(&engine_name) && !warmup;
+    note_gpu_backend(eng);
     let render_mode = match plan.mode {
         TilePlanMode::Anim => "anim",
         TilePlanMode::PerFrame => "anim_per_frame",
@@ -4391,6 +4407,7 @@ pub fn handle_sequence(
             note_engine_render(&engine_name),
         ),
     };
+    note_gpu_backend(eng);
     let (first_frame_ms, steady_frame_ms, warmup_ms) = timing_fields(timing);
     // The settings the frames rendered with: overrides, else the scene's own.
     let or_scene = |value: i32, path: &str, default: i32| {

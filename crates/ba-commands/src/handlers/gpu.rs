@@ -50,6 +50,11 @@ pub fn remember_info(info: &Value) {
     let _ = GPU_INFO.set(info.clone());
 }
 
+/// Whether the GPU module info has been read, so `backend` can name it.
+pub fn info_known() -> bool {
+    GPU_INFO.get().is_some()
+}
+
 /// This daemon's session id, written into the GPU slot it holds so other processes can name
 /// it (ba-daemon sets it at start; in-process library use leaves it unset).
 static SESSION: OnceLock<String> = OnceLock::new();
