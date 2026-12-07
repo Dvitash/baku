@@ -298,6 +298,53 @@ fn calls_commands_reports_calls_and_errors(eng: &BlenderEngine) {
     );
     assert_eq!(log.lines().count() as u64, info["total"].as_u64().unwrap());
 
+    // Every global and every call the spec names exists inside a script.
+    let spec = s.specs.get("script.run").unwrap().description.clone();
+    let globals = spec
+        .split("Globals: ")
+        .nth(1)
+        .and_then(|rest| rest.split('.').next())
+        .expect("the description lists its globals");
+    let mut names: Vec<String> = globals
+        .split([',', ' '])
+        .filter(|word| !word.is_empty() && *word != "and")
+        .map(str::to_string)
+        .collect();
+    assert!(names.len() >= 4, "{globals}");
+    for word in spec.split(|c: char| !(c.is_ascii_alphanumeric() || c == '.' || c == '_')) {
+        if (word.starts_with("ba.") || word.starts_with("bulk.") || word.starts_with("console."))
+            && word.matches('.').count() >= 1
+            && !word.ends_with('.')
+        {
+            names.push(word.to_string());
+        }
+    }
+    let code = format!(
+        "return {{{}}}",
+        names
+            .iter()
+            .map(|name| format!("{:?}: typeof {name}", name))
+            .collect::<Vec<_>>()
+            .join(", ")
+    );
+    let out = s.script(&code).expect("typeof globals");
+    for name in &names {
+        assert_ne!(
+            out["result"][name],
+            json!("undefined"),
+            "{name} is named in ba describe script.run: {out}"
+        );
+    }
+    assert_eq!(
+        out["result"]["bulk.mesh_upload"],
+        json!("function"),
+        "{out}"
+    );
+    let out = s
+        .script("return typeof ba.bulk.mesh_upload")
+        .expect("ba.bulk");
+    assert_eq!(out["result"], json!("function"));
+
     // Promise.all over ba calls and deprecated parameter names behave as on the socket.
     let out = s
         .script("const [a, b] = await Promise.all([ba.scene.object_inspect({name: 'A'}), ba.scene.object_inspect({name: 'B'})]); return [a.name, b.name]")

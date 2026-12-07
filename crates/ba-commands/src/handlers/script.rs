@@ -384,7 +384,11 @@ mod vm {
         cancel: &AtomicBool,
     ) -> Option<Outcome> {
         let bulk = bulk(tx.clone());
-        let ba = namespace("", &commands, &tx);
+        let mut ba = namespace("", &commands, &tx);
+        // Also ba.bulk: agents look for everything under ba.
+        if let HostValue::Object(entries) = &mut ba {
+            entries.push(("bulk".into(), bulk.clone()));
+        }
         let data = HostValue::from_json(&data);
         let program = Runtime::make()
             .globals(move |_| {
