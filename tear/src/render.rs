@@ -46,9 +46,10 @@
 //!   `render.sequence` (random start, length, step, chunk size, and 1 or 2 workers: with 2 the
 //!   frames are split across A's pool workers, which open A's saved state); B opens a saved
 //!   copy and renders each frame alone with `render.frame`. Every frame file must equal its cold
-//!   single render, `frames` (paths and stats) / `frames_rendered` must list exactly the
-//!   requested frames, and `workers` must report the daemons that rendered (2 when two or more
-//!   frames were asked of 2 workers, unless `pool_warnings` says why fewer ran).
+//!   single render, the full report's `frames` (paths and stats) and `frames_rendered` must
+//!   list exactly the requested frames, and `workers` must report the daemons that rendered
+//!   (2 when two or more frames were asked of 2 workers, unless `pool_warnings` says why
+//!   fewer ran).
 //!
 //! - **M-REN-6** (`render` only) `GpuFree`: a GPU-only request (Workbench/EEVEE preview, frame or
 //!   contact sheet, `session.ping init_gpu`, a CUDA/OPTIX Cycles device) fails with INVALID_STATE
@@ -1088,10 +1089,12 @@ impl Render {
         m.renders += 1;
         let n = m.renders;
         let dir = app.a.dir().join(format!("seq-{n}"));
+        // detail: the per-frame rows this property checks are the full report; the compact
+        // result keeps the counts, which do not grow with the range.
         let r = app.ca.call(
             "render.sequence",
             json!({ "frame_start": start, "frame_end": end, "frame_step": step, "chunk_size": chunk,
-                    "workers": workers, "out_dir": dir }),
+                    "workers": workers, "out_dir": dir, "detail": true }),
         )?;
         if gpu_oom_error(&r) {
             return Ok(json!(NO_VERDICT));
