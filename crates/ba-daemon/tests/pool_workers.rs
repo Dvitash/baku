@@ -496,11 +496,6 @@ fn gpu_pool_workers_render_like_one_daemon() {
         "script.run",
         json!({"code": "await ba.render.configure({engine: 'CYCLES', samples: 16, width: 640, height: 360});\nfor (const [k, v] of [['device', 'GPU'], ['use_denoising', true], ['denoiser', 'OPENIMAGEDENOISE'], ['denoising_use_gpu', true]]) {\n  await ba.rna.set({path: 'scene.cycles.' + k, value: v});\n}\nC.scene.frame_end = 12;\nreturn true;", "timeout_ms": 120_000}),
     );
-    call(
-        &client,
-        "render.configure",
-        json!({"cycles_device": "AUTO"}),
-    );
     let seq = |name: &str, workers: u32| {
         call(
             &client,

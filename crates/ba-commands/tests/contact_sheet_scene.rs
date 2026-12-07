@@ -96,7 +96,7 @@ fn contact_sheet_renders_like_render_frame_and_results_carry_plain_stats() {
     assert!(!setup.contains("Traceback"), "scene setup failed: {setup}");
     ok(
         "render.configure",
-        json!({"engine": "CYCLES", "cycles_device": "CPU", "samples": 2, "view_transform": "Standard"}),
+        json!({"engine": "CYCLES", "samples": 2, "view_transform": "Standard"}),
     );
 
     // The default contact sheet uses the scene's engine, samples and compositor.

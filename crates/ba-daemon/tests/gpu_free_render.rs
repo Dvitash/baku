@@ -205,21 +205,15 @@ fn client_scenario(socket: &Path, root: &Path) {
         json!({"frame_start": 1, "frame_end": 2, "out_dir": seq}),
     );
     expect_gpu_free_error(&mut stream, "session.ping", json!({"init_gpu": true}));
-    expect_gpu_free_error(
-        &mut stream,
-        "render.configure",
-        json!({"cycles_device": "OPTIX"}),
-    );
 
-    // Switching to Cycles defaults to the CPU here (config.cycles_device is OPTIX).
+    // render.configure no longer takes a device: scene.cycles.device is the one spelling, and
+    // render.configure keeps it as the scene has it.
     ok(
         &mut stream,
         "render.configure",
         json!({"engine": "CYCLES", "samples": 2}),
     );
     assert_eq!(cycles_device(&mut stream), "CPU");
-
-    // Incremental calls keep the device (they used to re-apply the config default).
     ok(
         &mut stream,
         "rna.set",
@@ -229,13 +223,6 @@ fn client_scenario(socket: &Path, root: &Path) {
     assert_eq!(cycles_device(&mut stream), "GPU");
     ok(&mut stream, "render.configure", json!({"engine": "CYCLES"}));
     assert_eq!(cycles_device(&mut stream), "GPU");
-    ok(
-        &mut stream,
-        "render.configure",
-        json!({"cycles_device": "CPU"}),
-    );
-    ok(&mut stream, "render.configure", json!({"width": 48}));
-    assert_eq!(cycles_device(&mut stream), "CPU");
 
     // A GPU device preference is stored but not applied in a GPU-free session.
     ok(
@@ -243,13 +230,11 @@ fn client_scenario(socket: &Path, root: &Path) {
         "config.set",
         json!({"cycles_device": "OPTIX", "persist": false}),
     );
-    ok(
-        &mut stream,
-        "render.configure",
-        json!({"engine": "BLENDER_EEVEE"}),
+    assert_eq!(
+        ok(&mut stream, "session.ping", json!({}))["gpu"]["cycles_device"],
+        "CPU",
+        "a GPU-free session has no compute device whatever the config prefers"
     );
-    ok(&mut stream, "render.configure", json!({"engine": "CYCLES"}));
-    assert_eq!(cycles_device(&mut stream), "CPU");
 
     // Cycles renders run on the CPU even when the scene asks for the GPU.
     ok(

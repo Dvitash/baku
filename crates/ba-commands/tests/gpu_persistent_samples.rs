@@ -50,7 +50,7 @@ fn gpu_warm_render_after_samples_change_equals_cold() {
     ok("session.reset", json!({"width": 48, "height": 27}));
     ok(
         "render.configure",
-        json!({"engine": "BLENDER_EEVEE", "cycles_device": "CPU", "samples": 8, "view_transform": "Standard"}),
+        json!({"engine": "BLENDER_EEVEE", "samples": 8, "view_transform": "Standard"}),
     );
     for (path, value) in [
         ("scene.cycles.use_denoising", json!(false)),

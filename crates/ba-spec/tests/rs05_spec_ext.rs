@@ -291,7 +291,7 @@ fn rs05_render_preview_semantics() {
 }
 
 #[test]
-fn rs05_configure_covers_workbench_and_cycles_devices() {
+fn rs05_configure_covers_every_engine_and_no_device_of_its_own() {
     let registry = SpecRegistry::load_all();
     let configure = registry.get("render.configure").expect("render.configure");
     let engine = param_property(configure, "engine");
@@ -303,12 +303,13 @@ fn rs05_configure_covers_workbench_and_cycles_devices() {
             "CYCLES"
         ]))
     );
-    let device = param_property(configure, "cycles_device");
-    assert_eq!(
-        device.get("enum"),
-        Some(&serde_json::json!([
-            "AUTO", "CPU", "CUDA", "OPTIX", "HIP", "METAL", "ONEAPI"
-        ]))
+    // scene.cycles.device is the one spelling for the processor a Cycles render uses, and
+    // config.cycles_device for the compute device type: render.configure has neither.
+    assert!(
+        configure.params_schema["properties"]
+            .get("cycles_device")
+            .is_none(),
+        "render.configure must not take a device of its own"
     );
 }
 

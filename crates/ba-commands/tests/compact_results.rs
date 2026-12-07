@@ -237,7 +237,7 @@ fn compact_results_detail_and_more() {
     h.ok("rna.set", json!({"path": "scene.camera", "value": "Cam"}));
     h.ok(
         "render.configure",
-        json!({"engine": "CYCLES", "cycles_device": "CPU", "samples": 1}),
+        json!({"engine": "CYCLES", "samples": 1}),
     );
     let (compact, full, followed) = h.both(
         "render.contact_sheet",

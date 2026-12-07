@@ -115,7 +115,7 @@ const FEATURES: [&str; 8] = [
     "node_mix",
 ];
 /// Requests a GPU-free daemon must refuse (M-REN-6): command and params.
-const GPU_ONLY: [(&str, &str); 9] = [
+const GPU_ONLY: [(&str, &str); 8] = [
     (
         "render.frame",
         r#"{"preset": "workbench", "width": 32, "height": 18}"#,
@@ -135,8 +135,10 @@ const GPU_ONLY: [(&str, &str); 9] = [
         r#"{"frames": [1, 2], "tile_width": 32, "tile_height": 18, "label_position": "none", "preset": "eevee_fast"}"#,
     ),
     ("session.ping", r#"{"init_gpu": true}"#),
-    ("render.configure", r#"{"cycles_device": "OPTIX"}"#),
-    ("render.configure", r#"{"cycles_device": "CUDA"}"#),
+    (
+        "rna.set",
+        r#"{"path": "scene.cycles.device", "value": "GPU"}"#,
+    ),
 ];
 
 /// The first /dev/nvidia* or /dev/dri/* device `pid` has open, if any.
@@ -169,10 +171,13 @@ impl Engine {
         }
     }
 
+    /// scene.cycles.device for this engine: the Cycles engines pick the processor, the GPU
+    /// engines have no such choice. Which compute device GPU means is the session's, resolved
+    /// at start from config.cycles_device.
     fn device(self) -> Option<&'static str> {
         match self {
             Engine::CyclesCpu => Some("CPU"),
-            Engine::CyclesGpu => Some("OPTIX"),
+            Engine::CyclesGpu => Some("GPU"),
             _ => None,
         }
     }
@@ -909,13 +914,12 @@ fn frame(
 
 const NO_VERDICT: &str = "GPU out of memory: no verdict";
 
-/// Selects the Cycles device the engine needs on A (a scene + preference edit like any other).
+/// Selects the processor the Cycles engine needs on A (a scene edit like any other).
 fn device(c: &mut Client, m: &mut M, e: Engine) -> Result<(), Failure> {
     if let Some(dev) = e.device()
         && m.device.as_deref() != Some(dev)
     {
-        c.call("render.configure", json!({ "cycles_device": dev }))?
-            .ok()?;
+        rna(c, "scene.cycles.device", json!(dev))?;
         m.device = Some(dev.to_string());
     }
     Ok(())
@@ -985,10 +989,8 @@ impl Render {
         app.cb
             .call("session.open", json!({ "path": blend }))?
             .ok()?;
-        if let Some(dev) = &m.device {
-            app.cb
-                .call("render.configure", json!({ "cycles_device": dev }))?
-                .ok()?;
+        if let Some(dev) = m.device.clone() {
+            rna(&mut app.cb, "scene.cycles.device", json!(dev))?;
         }
         m.renders += 1;
         let cold_path = app.a.dir().join(format!("cold-{}.png", m.renders));
@@ -1020,13 +1022,13 @@ impl Render {
         let plant_blank = ctx.bug(BUG_BLANK);
         let extra = if ctx.bug(BUG_STOCK) { 1 } else { 0 };
         let m = &mut ctx.state;
-        // Switching the engine to CYCLES applies config.cycles_device unless the call names one.
-        let mut p = json!({ "engine": e.id() });
-        if let Some(dev) = e.device() {
-            p["cycles_device"] = json!(dev);
-            m.device = Some(dev.to_string());
-        }
+        // The engine is the scene's; which processor Cycles uses is scene.cycles.device.
+        let p = json!({ "engine": e.id() });
         app.ca.call("render.configure", p)?.ok()?;
+        if let Some(dev) = e.device() {
+            m.device = Some(dev.to_string());
+            rna(&mut app.ca, "scene.cycles.device", json!(dev))?;
+        }
         if dither {
             rna(&mut app.ca, "scene.render.dither_intensity", json!(1.0))?;
         }
@@ -1075,12 +1077,12 @@ impl Render {
         let plant_seq = ctx.bug(BUG_SEQ);
         let m = &mut ctx.state;
         // render.sequence has no engine override: the scene's engine is set like Stock does.
-        let mut p = json!({ "engine": e.id() });
-        if let Some(dev) = e.device() {
-            p["cycles_device"] = json!(dev);
-            m.device = Some(dev.to_string());
-        }
+        let p = json!({ "engine": e.id() });
         app.ca.call("render.configure", p)?.ok()?;
+        if let Some(dev) = e.device() {
+            m.device = Some(dev.to_string());
+            rna(&mut app.ca, "scene.cycles.device", json!(dev))?;
+        }
         let end = start + (len - 1) * step;
         let frames: Vec<i64> = (0..len).map(|i| start + i * step).collect();
         m.renders += 1;
@@ -1132,10 +1134,8 @@ impl Render {
         app.cb
             .call("session.open", json!({ "path": blend }))?
             .ok()?;
-        if let Some(dev) = &m.device {
-            app.cb
-                .call("render.configure", json!({ "cycles_device": dev }))?
-                .ok()?;
+        if let Some(dev) = m.device.clone() {
+            rna(&mut app.cb, "scene.cycles.device", json!(dev))?;
         }
         let extra = if plant_seq {
             let s = settings(&mut app.cb)?;
@@ -1418,7 +1418,7 @@ impl AppTest for Render {
             .ok()?;
         ca.call(
             "render.configure",
-            json!({ "engine": "CYCLES", "cycles_device": "CPU", "samples": 4, "view_transform": "Standard" }),
+            json!({ "engine": "CYCLES", "samples": 4, "view_transform": "Standard" }),
         )?
         .ok()?;
         // A fixed, never animated seed, no denoiser and no dithering: see the module docs.
@@ -1957,7 +1957,7 @@ impl AppTest for Render {
                     p["height"] = json!(h);
                 }
                 c.call("render.configure", p)?.ok()?;
-                // Only supplied parameters change: the Cycles device stays (mbt-render.md #2).
+                // Only supplied parameters change: the scene's device stays (mbt-render.md #2).
                 let want = match m.device.as_deref() {
                     Some("CPU") | None => "CPU",
                     _ => "GPU",
@@ -1967,7 +1967,7 @@ impl AppTest for Render {
                     .ok()?;
                 if dev["value"] != json!(want) {
                     return Err(mismatch(
-                        "render.configure@cycles_device",
+                        "render.configure@scene_device",
                         json!(want),
                         dev["value"].clone(),
                     ));

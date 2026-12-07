@@ -150,7 +150,7 @@ fn hidden_objects_report_current_world_state() {
     // Inspecting hidden objects leaves warm renders correct: render, inspect, render again.
     ok(
         "render.configure",
-        json!({"engine": "CYCLES", "cycles_device": "CPU", "samples": 2, "width": 32, "height": 18}),
+        json!({"engine": "CYCLES", "samples": 2, "width": 32, "height": 18}),
     );
     ok(
         "rna.set",
