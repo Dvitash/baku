@@ -12,6 +12,10 @@ use std::path::{Path, PathBuf};
 /// buffers, auto-named renders).
 pub const ENV_SHM_DIR: &str = "BLENDER_AGENT_SHM_DIR";
 
+/// Environment variable overriding the directory for persistent local state (the python.* call
+/// log); tests point it at a temp dir.
+pub const ENV_STATE_DIR: &str = "BLENDER_AGENT_STATE_DIR";
+
 fn non_empty(value: Option<OsString>) -> Option<OsString> {
     value.filter(|v| !v.is_empty())
 }
@@ -54,6 +58,30 @@ pub fn config_dir() -> PathBuf {
     }
     if let Some(home) = home_dir() {
         return home.join(".config").join("blender-agent");
+    }
+    std::env::temp_dir().join("blender-agent")
+}
+
+/// The per-user directory for persistent local state that survives reboots (unlike the runtime
+/// dir), always ending in `blender-agent`.
+///
+/// `BLENDER_AGENT_STATE_DIR` wins (used as is). Linux and other Unix: `$XDG_STATE_HOME/blender-agent`,
+/// then `~/.local/state/blender-agent` (also on macOS, as for `config_dir`). Windows:
+/// `%LOCALAPPDATA%\blender-agent`. Falls back to the temp dir when no home is known.
+pub fn state_dir() -> PathBuf {
+    if let Some(dir) = non_empty(std::env::var_os(ENV_STATE_DIR)) {
+        return PathBuf::from(dir);
+    }
+    if let Some(dir) = non_empty(std::env::var_os("XDG_STATE_HOME")) {
+        return PathBuf::from(dir).join("blender-agent");
+    }
+    if cfg!(windows)
+        && let Some(dir) = non_empty(std::env::var_os("LOCALAPPDATA"))
+    {
+        return PathBuf::from(dir).join("blender-agent");
+    }
+    if let Some(home) = home_dir() {
+        return home.join(".local").join("state").join("blender-agent");
     }
     std::env::temp_dir().join("blender-agent")
 }

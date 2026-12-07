@@ -80,7 +80,7 @@ pub fn specs() -> Vec<CommandSpec> {
                     "snapshots_count": {"type": "integer"},
                     "python": {
                         "type": "object",
-                        "description": "python.* calls of this session: total, script_attempts (refused inside script.run), top fingerprints, and log (python-calls.jsonl in the runtime dir; one JSON line per call, rotated at 1 MiB, never sent anywhere).",
+                        "description": "python.* calls of this session: total, script_attempts (refused inside script.run), top fingerprints, and log (python-calls.jsonl in the state dir (~/.local/state/blender-agent); one JSON line per call, rotated at 1 MiB, never sent anywhere).",
                         "properties": {
                             "total": {"type": "integer", "minimum": 0},
                             "script_attempts": {"type": "integer", "minimum": 0},

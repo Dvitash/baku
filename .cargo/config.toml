@@ -3,3 +3,8 @@ rustflags = [
     "-C", "link-arg=-Wl,-rpath,/home/kmdr/opt/blender-agent-lib",
     "-C", "link-arg=-Wl,-rpath,/home/kmdr/opt/blender-agent-lib/lib",
 ]
+
+# Processes cargo runs (tests, cargo run) keep persistent state, such as the python.* call log, out of
+# the user's state dir.
+[env]
+BLENDER_AGENT_STATE_DIR = { value = "target/test-state", relative = true }

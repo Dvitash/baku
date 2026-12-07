@@ -53,12 +53,14 @@ script is counted per session and logged, to rank the commands scripts still lac
 
 - `session.info` gains `python: {total, script_attempts, top: [{fingerprint, command,
   count}] (5 most frequent), log}`.
-- One JSON line per call is appended to `python-calls.jsonl` in the runtime dir
-  (`BLENDER_AGENT_RUNTIME_DIR`, else `$XDG_RUNTIME_DIR/blender-agent`, else
-  `/tmp/blender-agent-<uid>`, next to the daemon logs and sockets):
-  `{"ts": <unix s>, "session": "<id>", "command": "python.exec", "fingerprint": "<line>
-  #<8 hex>", "via_script": false}`. It rotates to `python-calls.jsonl.1` at 1 MiB, so at
-  most 2 MiB are kept. Nothing leaves the machine.
+- One JSON line per call is appended to `python-calls.jsonl` in the persistent state dir
+  (`BLENDER_AGENT_STATE_DIR`, else `$XDG_STATE_HOME/blender-agent`, else
+  `~/.local/state/blender-agent`; `%LOCALAPPDATA%\blender-agent` on Windows), so it survives
+  reboots: `{"ts": <unix s>, "session": "<id>", "command": "python.exec", "fingerprint":
+  "<line> #<8 hex>", "via_script": false}`. It rotates to `python-calls.jsonl.1` at 1 MiB, so at
+  most 2 MiB are kept. Nothing leaves the machine. Processes cargo runs (tests, `cargo run`)
+  get `BLENDER_AGENT_STATE_DIR=target/test-state` from `.cargo/config.toml`, so tests never write
+  to the real log.
 - The fingerprint is the first code line that is not blank, a comment or an import, cut
   to 60 characters, plus an FNV-1a hash of the whole code; for `python.run_file` it is
   `file <name>: <fingerprint of the file>`; for operators `ops.call <op>`.

@@ -72,10 +72,10 @@ impl PythonCalls {
     }
 }
 
-/// The log file: `python-calls.jsonl` in the runtime dir (BLENDER_AGENT_RUNTIME_DIR, else
-/// XDG_RUNTIME_DIR/blender-agent, else /tmp/blender-agent-<uid>), next to the daemon logs.
+/// The log file: `python-calls.jsonl` in the persistent state dir
+/// ([`ba_protocol::platform::state_dir`], e.g. `~/.local/state/blender-agent`), so it survives reboots.
 pub fn default_log() -> PathBuf {
-    ba_supervisor::paths::resolve_runtime_root(None).join("python-calls.jsonl")
+    ba_protocol::platform::state_dir().join("python-calls.jsonl")
 }
 
 /// The first line of `code` that is not blank, a comment or an import, cut to a few dozen
@@ -141,6 +141,17 @@ mod tests {
         assert!(
             long.starts_with(&format!("{}... #", "x".repeat(LINE_CHARS))),
             "{long}"
+        );
+    }
+
+    #[test]
+    fn tests_log_under_the_cargo_state_dir_not_the_users() {
+        // .cargo/config.toml sets BLENDER_AGENT_STATE_DIR for processes cargo runs.
+        let log = default_log();
+        assert!(
+            log.ends_with("target/test-state/python-calls.jsonl"),
+            "{}",
+            log.display()
         );
     }
 
