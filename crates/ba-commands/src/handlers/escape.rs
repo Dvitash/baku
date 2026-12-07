@@ -415,7 +415,7 @@ fn shaped_result(path: &str, value: Value, info: Option<&Value>) -> Value {
         if let Some(length) = info.get("array_length").and_then(Value::as_u64) {
             out["array_length"] = json!(length);
         }
-        for key in ["enum", "min", "max", "fixed_type"] {
+        for key in ["enum", "min", "max", "fixed_type", "length"] {
             if let Some(field) = info.get(key)
                 && !field.is_null()
             {

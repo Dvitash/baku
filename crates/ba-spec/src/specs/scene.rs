@@ -210,7 +210,7 @@ fn issue() -> Value {
             "severity": {"type": "string", "enum": ["error", "warning", "info"], "description": "error makes ok false; warning and info never do. info is a plain fact about the scene (zero_scale, no_material) that is often intentional."},
             "code": {
                 "type": "string",
-                "description": "Machine-readable check code: missing_camera, non_simple_driver, invalid_driver, dependency_cycle, zero_energy_light, empty_mesh, missing_image, no_material, invalid_resolution, invalid_samples, zero_scale."
+                "description": "Machine-readable check code: missing_camera, non_simple_driver, invalid_driver, dependency_cycle, zero_energy_light, empty_mesh, missing_image, no_material, invalid_resolution, invalid_samples, zero_scale, compositor_unbound, compositor_disabled."
             },
             "object": {"type": ["string", "null"], "description": "Offending object or datablock name; null for scene-level issues."},
             "message": {"type": "string"},

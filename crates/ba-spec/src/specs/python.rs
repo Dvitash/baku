@@ -131,6 +131,15 @@ pub(crate) fn health_schema() -> Value {
             }), "File-backed images whose file is missing (packed and generated images excluded). Files are not decoded, so a corrupt file that exists is not caught."),
             "no_material": health_list(json!({"type": "string"}), "Render-visible mesh/curve/surface/text/metaball/hair/point-cloud objects with surface geometry and no material on any slot after evaluation; they render with the default material."),
             "zero_scale": health_list(json!({"type": "string"}), "Objects with a zero scale axis (info: often a deliberate way to hide; hide_render keeps the transform)."),
+            "compositor": health_list(json!({
+                "type": "object",
+                "properties": {
+                    "node_group": {"type": "string"},
+                    "reason": {"type": "string", "enum": ["unbound", "compositing_disabled"], "description": "unbound: no scene effect or group node uses the tree; compositing_disabled: bound, but compositing or the effect is off for renders."}
+                },
+                "required": ["node_group", "reason"],
+                "additionalProperties": false
+            }), "Compositor node trees with nodes that renders skip; compositor.configure binds or enables them."),
             "diff": {
                 "type": "object",
                 "description": "Change since the previous health-enabled python run in this session (since: previous_run), or since just before this run when there was none (since: before_run; also after session.open / session.reset). Other commands' changes in between are included.",

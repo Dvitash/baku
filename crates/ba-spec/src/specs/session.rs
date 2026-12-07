@@ -116,7 +116,7 @@ pub fn specs() -> Vec<CommandSpec> {
             name: "session.reset".into(),
             category: "session".into(),
             summary: "Replace the scene with a clean empty scene and default render settings. Use snapshot.restore to go back to a checkpoint instead.".into(),
-            description: "Loads Blender factory settings with an empty scene and configures render resolution, EEVEE samples and scene FPS. This discards every object and datablock in memory, including unsaved edits, and clears the active filepath. Snapshots on disk survive unless clear_snapshots=true.".into(),
+            description: "Loads Blender factory settings with an empty scene and configures render resolution, EEVEE samples and scene FPS. Nothing of the previous file survives (scene settings, compositor, markers, view layers included). This discards every object and datablock in memory, including unsaved edits, and clears the active filepath. Snapshots on disk survive unless clear_snapshots=true.".into(),
             when_to_use: "Use to start a brand-new scene deterministically. Use session.open to load an existing .blend instead; use snapshot.restore to undo back to a checkpoint instead; use render.configure to change render settings without discarding the scene.".into(),
             side_effects: "Destroys all in-memory objects/datablocks and the undo history inside Blender; resets the active filepath and dirty flag. clear_snapshots=true also deletes this session's RAM-backed snapshots and branches.".into(),
             cost_hint: "Reloads factory settings; independent of scene size.".into(),

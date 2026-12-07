@@ -98,6 +98,7 @@ pub(crate) fn summary(engine: &BlenderEngine, state: &mut SessionState) -> Value
         ("missing_images", "missing_images_total", "missing_images"),
         ("no_material", "no_material_total", "no_material"),
         ("zero_scale", "zero_scale_total", "zero_scale"),
+        ("compositor", "compositor_total", "compositor"),
     ] {
         let total = facts.get(total_key).and_then(Value::as_u64).unwrap_or(0);
         if total == 0 {

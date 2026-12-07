@@ -753,10 +753,10 @@ index 75b66379..c64da210 100644
          TARGETS blender_cpu_check
 diff --git a/source/creator/ba_shim.cc b/source/creator/ba_shim.cc
 new file mode 100644
-index 00000000..6b0e04a4
+index 00000000..542dfddc
 --- /dev/null
 +++ b/source/creator/ba_shim.cc
-@@ -0,0 +1,2960 @@
+@@ -0,0 +1,2994 @@
 +/* SPDX-FileCopyrightText: 2026 blender-agent contributors
 + * SPDX-License-Identifier: GPL-3.0-or-later
 + */
@@ -852,6 +852,7 @@ index 00000000..6b0e04a4
 +
 +#include "WM_api.hh"
 +#include "WM_types.hh"
++#include "wm_files.hh"
 +
 +#ifdef WITH_PYTHON
 +#  include "BPY_extern_run.hh"
@@ -1715,6 +1716,26 @@ index 00000000..6b0e04a4
 +      }
 +      return std::make_shared<StringValue>(RNA_struct_identifier(pval.type));
 +    }
++    case PROP_COLLECTION: {
++      /* Item names (the index for unnamed items), the first 1000; rna_prop_info "length" counts
++       * them all. Index or key into the collection to read an item. */
++      auto arr = std::make_shared<ArrayValue>();
++      int i = 0;
++      RNA_PROP_BEGIN (ptr, itemptr, prop) {
++        if (i >= 1000) break;
++        char *name = RNA_struct_name_get_alloc(&itemptr, nullptr, 0, nullptr);
++        if (name) {
++          arr->append_str(name);
++          MEM_delete(name);
++        }
++        else {
++          arr->append_int(i);
++        }
++        i++;
++      }
++      RNA_PROP_END;
++      return arr;
++    }
 +    default:
 +      return std::make_shared<NullValue>();
 +  }
@@ -2124,7 +2145,17 @@ index 00000000..6b0e04a4
 +  }
 +  RE_FreePersistentData(nullptr);
 +  g_last_render_scene = nullptr;
-+  BKE_blendfile_read_make_empty(C);
++  /* File > New with factory startup and no data (read_factory_settings(use_empty=True) without
++   * the preferences): deleting the datablocks alone kept the scene's compositor effects, markers,
++   * view layers and render/frame settings of a file opened before. */
++  ReportList reports;
++  BKE_reports_init(&reports, RPT_STORE);
++  wmHomeFileRead_Params params{};
++  params.use_data = true;
++  params.use_factory_settings = true;
++  params.use_empty_data = true;
++  wm_homefile_read(C, &params, &reports);
++  BKE_reports_free(&reports);
 +  Scene *scene = CTX_data_scene(C);
 +  if (scene) {
 +    STRNCPY(scene->r.engine, "BLENDER_EEVEE");
@@ -2875,6 +2906,9 @@ index 00000000..6b0e04a4
 +    StructRNA *ft = RNA_property_pointer_type(&ptr, prop);
 +    if (ft) {
 +      out->append_str("fixed_type", RNA_struct_identifier(ft));
++    }
++    if (ptype == PROP_COLLECTION) {
++      out->append_int("length", RNA_property_collection_length(&ptr, prop));
 +    }
 +  }
 +
@@ -6094,17 +6128,18 @@ index 00000000..bde41108
 +}  // extern "C"
 diff --git a/source/creator/ba_shim_health.cc b/source/creator/ba_shim_health.cc
 new file mode 100644
-index 00000000..a9d7be3c
+index 00000000..2f168b0f
 --- /dev/null
 +++ b/source/creator/ba_shim_health.cc
-@@ -0,0 +1,487 @@
+@@ -0,0 +1,533 @@
 +/* SPDX-FileCopyrightText: 2026 blender-agent authors
 + *
 + * SPDX-License-Identifier: GPL-2.0-or-later */
 +
 +/* Scene health facts for blender-agent (ba_inspect_op_json op "health_facts"): invalid drivers on
 + * any datablock, dependency cycles found by the depsgraph relations builder, zero-scale objects,
-+ * missing image files, render-visible geometry without a material and datablock counts.
++ * missing image files, render-visible geometry without a material, compositor trees renders skip
++ * and datablock counts.
 + * Shaping for agents happens in Rust; "limit" (0 = all) caps each list here so large scenes stay
 + * cheap. Expects an evaluated depsgraph (ba_depsgraph_update first). */
 +
@@ -6125,8 +6160,10 @@ index 00000000..a9d7be3c
 +#include "DNA_image_types.h"
 +#include "DNA_layer_types.h"
 +#include "DNA_mesh_types.h"
++#include "DNA_node_types.h"
 +
 +#include "BKE_anim_data.hh"
++#include "BKE_compositor.hh"
 +#include "BKE_fcurve_driver.h"
 +#include "RNA_prototypes.hh"
 +#include "BKE_idtype.hh"
@@ -6455,6 +6492,48 @@ index 00000000..a9d7be3c
 +  out.append_int("no_material_total", total);
 +}
 +
++/* Compositor node trees with nodes that renders skip: bound to no scene effect and used by no group
++ * node ("unbound"), or bound to the active scene while compositing or the effect is off for renders
++ * ("compositing_disabled"). */
++void add_compositor(Main *bmain, const Scene *scene, DictionaryValue &out, int64_t limit)
++{
++  auto items = out.append_array("compositor");
++  int64_t total = 0;
++  auto add = [&](const bNodeTree &nt, const char *reason) {
++    if (limit == 0 || total < limit) {
++      auto d = items->append_dict();
++      d->append_str("node_group", nt.id.name + 2);
++      d->append_str("reason", reason);
++    }
++    total++;
++  };
++  Set<const ID *> used;
++  for (const Scene &sce : bmain->scenes) {
++    for (const SceneCompositorEffect &effect : sce.compositor_effects) {
++      if (effect.node_group) used.add(&effect.node_group->id);
++    }
++  }
++  for (const bNodeTree &nt : bmain->nodetrees) {
++    for (const bNode &node : nt.nodes) {
++      if (node.id && GS(node.id->name) == ID_NT) used.add(node.id);
++    }
++  }
++  for (const bNodeTree &nt : bmain->nodetrees) {
++    if (nt.type == NTREE_COMPOSIT && !BLI_listbase_is_empty(&nt.nodes) && !used.contains(&nt.id)) {
++      add(nt, "unbound");
++    }
++  }
++  for (const SceneCompositorEffect &effect : scene->compositor_effects) {
++    if (effect.node_group && !BLI_listbase_is_empty(&effect.node_group->nodes) &&
++        ((scene->r.scemode & R_DOCOMP) == 0 ||
++         !bke::compositor::is_effect_enabled(effect, bke::compositor::ExecutionMode::Render)))
++    {
++      add(*effect.node_group, "compositing_disabled");
++    }
++  }
++  out.append_int("compositor_total", total);
++}
++
 +/* Datablock count per bpy.data collection name (non-empty ones only; UI datablocks skipped). */
 +void add_counts(Main *bmain, DictionaryValue &out)
 +{
@@ -6580,6 +6659,7 @@ index 00000000..a9d7be3c
 +  add_zero_scale(bmain, out, limit);
 +  add_missing_images(bmain, out, limit);
 +  add_no_material(bmain, scene, view_layer, depsgraph, out, limit);
++  add_compositor(bmain, scene, out, limit);
 +  *out_json = dup_cstr(serialize_json_val(out));
 +  return BA_OK;
 +}
@@ -6693,10 +6773,10 @@ index 00000000..014b2f14
 +}  // namespace blender::ba_internal
 diff --git a/source/creator/ba_shim_nodes.cc b/source/creator/ba_shim_nodes.cc
 new file mode 100644
-index 00000000..311a54f7
+index 00000000..6a56f72f
 --- /dev/null
 +++ b/source/creator/ba_shim_nodes.cc
-@@ -0,0 +1,1921 @@
+@@ -0,0 +1,1939 @@
 +/* SPDX-FileCopyrightText: 2026 blender-agent contributors
 + * SPDX-License-Identifier: GPL-3.0-or-later
 + *
@@ -6727,6 +6807,7 @@ index 00000000..311a54f7
 +#include "DNA_world_types.h"
 +
 +#include "BKE_attribute.hh"
++#include "BKE_compositor.hh"
 +#include "BKE_lib_id.hh"
 +#include "BKE_material.hh"
 +#include "BKE_mesh.hh"
@@ -7068,6 +7149,24 @@ index 00000000..311a54f7
 +  return out;
 +}
 +
++/* Blender 5.3 keeps the scene compositor in the effects stack: scene.compositing_node_group reads
++ * and writes the active effect's node group (the DNA field of that name is only for old files). */
++static bNodeTree *scene_compositor_tree(const Scene &scene)
++{
++  const SceneCompositorEffect *effect = bke::compositor::get_active_effect(scene);
++  return effect ? effect->node_group : nullptr;
++}
++
++/* Bind nt as the scene compositor through RNA (creates the effect if needed, syncs its inputs to
++ * the group interface and tags the depsgraph). Call again after the tree's interface changed. */
++static void bind_scene_compositor_tree(bContext *C, Scene *scene, bNodeTree *nt)
++{
++  PointerRNA sptr = RNA_id_pointer_create(&scene->id);
++  PropertyRNA *prop = RNA_struct_find_property(&sptr, "compositing_node_group");
++  RNA_property_pointer_set(&sptr, prop, RNA_id_pointer_create(&nt->id), nullptr);
++  RNA_property_update(C, &sptr, prop);
++}
++
 +static bool resolve_target_tree(bContext *C,
 +                                const DictionaryValue *d,
 +                                bool create_if_missing,
@@ -7177,7 +7276,7 @@ index 00000000..311a54f7
 +      }
 +    }
 +    else {
-+      nt = scene->compositing_node_group;
++      nt = scene_compositor_tree(*scene);
 +    }
 +    if (!nt) {
 +      if (!create_if_missing) {
@@ -7190,11 +7289,7 @@ index 00000000..311a54f7
 +          bmain, tgt.empty() ? "CompositorNodeTree" : tgt, "CompositorNodeTree");
 +    }
 +    if (create_if_missing) {
-+      if (scene->compositing_node_group != nt) {
-+        if (scene->compositing_node_group) id_us_min(&scene->compositing_node_group->id);
-+        scene->compositing_node_group = nt;
-+        id_us_plus(&nt->id);
-+      }
++      bind_scene_compositor_tree(C, scene, nt);
 +    }
 +    *r_nt = nt;
 +    *r_owner_id = &nt->id;
@@ -8404,16 +8499,15 @@ index 00000000..311a54f7
 +        *out_json = dup_cstr(make_err_json("not_found", "Compositor node group not found: " + gn, nullptr));
 +        return BA_OK;
 +      }
-+      if (scene->compositing_node_group != nt) {
-+        if (scene->compositing_node_group) id_us_min(&scene->compositing_node_group->id);
-+        scene->compositing_node_group = nt;
-+        id_us_plus(&nt->id);
++      if (std::strcmp(nt->idname, "CompositorNodeTree") != 0) {
++        *out_json = dup_cstr(make_err_json("invalid_state", "NodeTree '" + gn + "' is not a CompositorNodeTree", nullptr));
++        return BA_OK;
 +      }
++      bind_scene_compositor_tree(C, scene, nt);
 +    }
-+    else if (create && !scene->compositing_node_group) {
-+      bNodeTree *nt = bke::node_tree_add_tree(bmain, "CompositorNodeTree", "CompositorNodeTree");
-+      scene->compositing_node_group = nt;
-+      id_us_plus(&nt->id);
++    else if (create && !scene_compositor_tree(*scene)) {
++      bind_scene_compositor_tree(
++          C, scene, bke::node_tree_add_tree(bmain, "CompositorNodeTree", "CompositorNodeTree"));
 +    }
 +
 +    PointerRNA rptr = RNA_pointer_create_discrete(&scene->id, RNA_RenderSettings, &scene->r);
@@ -8436,9 +8530,9 @@ index 00000000..311a54f7
 +    out->append_bool("film_transparent", scene->r.alphamode == R_ALPHAPREMUL);
 +    out->append_str("device", dev_out);
 +    out->append_str("precision", prec_out);
-+    if (scene->compositing_node_group) {
-+      out->append_str("node_group", scene->compositing_node_group->id.name + 2);
-+      out->append_str("node_tree", scene->compositing_node_group->id.name + 2);
++    if (bNodeTree *bound = scene_compositor_tree(*scene)) {
++      out->append_str("node_group", bound->id.name + 2);
++      out->append_str("node_tree", bound->id.name + 2);
 +    }
 +    else {
 +      out->append("node_group", std::make_shared<NullValue>());
@@ -8578,6 +8672,10 @@ index 00000000..311a54f7
 +    if (!apply_graph_to_tree(C, *nt, owner, d, tt == "geometry_nodes", removed_nodes, created_nodes, updated_nodes, err_json)) {
 +      *out_json = dup_cstr(err_json);
 +      return BA_OK;
++    }
++    if (tt == "compositor" && create) {
++      /* The graph may have changed the group interface the effect's inputs mirror. */
++      bind_scene_compositor_tree(C, scene, nt);
 +    }
 +    if (gn_mod && gn_obj) {
 +      MOD_nodes_update_interface(*bmain, gn_obj, gn_mod);

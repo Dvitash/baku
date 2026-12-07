@@ -1039,6 +1039,35 @@ pub(crate) fn push_health_issues(engine: &BlenderEngine, issues: &mut Vec<Value>
             ),
         );
     }
+    for item in health_items(health, "compositor") {
+        let name = s(item, "node_group");
+        let (code, message, params) = if s(item, "reason") == "unbound" {
+            (
+                "compositor_unbound",
+                format!(
+                    "Compositor node tree '{name}' has nodes but no scene effect uses it, so                      renders skip it"
+                ),
+                json!({"node_group": name}),
+            )
+        } else {
+            (
+                "compositor_disabled",
+                format!(
+                    "Compositor node tree '{name}' is bound but compositing is off for renders"
+                ),
+                json!({"enabled": true}),
+            )
+        };
+        push_issue(issues, "warning", code, Some(&name), message);
+        if let Some(issue) = issues.last_mut() {
+            issue["fix_hint"] = json!(format!("compositor.configure {params}"));
+            issue["fix"] = json!({
+                "command": "compositor.configure",
+                "params": params,
+                "cli": cli_line("compositor.configure", &params),
+            });
+        }
+    }
     for item in health_items(health, "zero_scale") {
         let name = s(item, "object");
         let axes: Vec<&str> = ["X", "Y", "Z"]
