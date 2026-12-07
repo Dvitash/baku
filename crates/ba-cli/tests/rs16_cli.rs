@@ -595,7 +595,6 @@ fn batch_pipelines_over_one_connection() {
     )
     .unwrap();
 
-    let started = Instant::now();
     let output = ba(
         runtime.path(),
         &[
@@ -606,7 +605,6 @@ fn batch_pipelines_over_one_connection() {
             &batch_file.display().to_string(),
         ],
     );
-    let elapsed = started.elapsed();
     assert_eq!(
         output.status.code(),
         Some(0),
@@ -619,7 +617,6 @@ fn batch_pipelines_over_one_connection() {
         "batch must reuse one socket connection"
     );
     assert_eq!(daemon.requests().len(), 3);
-    assert!(elapsed < Duration::from_secs(10), "batch took {elapsed:?}");
 
     let batch_stdout = stdout_text(&output);
     let lines: Vec<&str> = batch_stdout

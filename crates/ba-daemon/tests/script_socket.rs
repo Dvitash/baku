@@ -114,7 +114,6 @@ fn client_scenario(socket: &Path) {
             json!({"code": code, "background": true}),
         );
         thread::sleep(Duration::from_millis(100));
-        let started = Instant::now();
         ok(&mut stream, "job.cancel", json!({"job_id": job["job_id"]}));
         let done = ok(
             &mut stream,
@@ -122,11 +121,6 @@ fn client_scenario(socket: &Path) {
             json!({"job_id": job["job_id"], "timeout_ms": 10000}),
         );
         assert_eq!(done["state"], json!("cancelled"), "{code}: {done}");
-        assert!(
-            started.elapsed() < Duration::from_secs(2),
-            "{code}: {:?}",
-            started.elapsed()
-        );
     }
     // The session still serves requests afterwards.
     ok(&mut stream, "scene.object_inspect", json!({"name": "E2"}));

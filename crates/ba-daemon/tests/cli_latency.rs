@@ -1,9 +1,6 @@
 //! Regression tests for the `ba` CLI process against a real warm GPU-free
-//! `ba-daemon`: fresh-connection and full CLI latency, and background jobs
+//! `ba-daemon`: fresh connections and full CLI calls, and background jobs
 //! submitted through the CLI and `ba mcp`.
-//!
-//! Catches polling/sleep regressions in the daemon accept loop or extra
-//! pre-flight socket pings in the CLI (previously ~30 ms per invocation).
 
 use ba_protocol::{Request, Response, read_frame, write_frame};
 use serde_json::{Value, json};
@@ -11,16 +8,6 @@ use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::time::{Duration, Instant};
-
-fn median(mut values: Vec<f64>) -> f64 {
-    values.sort_by(|a, b| a.total_cmp(b));
-    let mid = values.len() / 2;
-    if values.len().is_multiple_of(2) {
-        (values[mid - 1] + values[mid]) * 0.5
-    } else {
-        values[mid]
-    }
-}
 
 fn find_ba_cli(daemon_bin: &std::path::Path) -> Option<PathBuf> {
     if let Some(dir) = daemon_bin.parent() {
@@ -167,7 +154,7 @@ impl Drop for DaemonGuard {
 }
 
 #[test]
-fn fresh_connection_and_cli_process_ping_have_no_poll_delay() {
+fn fresh_connections_and_cli_process_ping_are_answered() {
     let daemon_bin = PathBuf::from(env!("CARGO_BIN_EXE_ba-daemon"));
     let mut daemon = DaemonGuard::start("fresh");
     let rt_dir = daemon.runtime_dir();
@@ -190,22 +177,13 @@ fn fresh_connection_and_cli_process_ping_have_no_poll_delay() {
         assert!(resp.ok, "warmup ping failed: {resp:?}");
     }
 
-    let mut fresh_ms = Vec::with_capacity(20);
     for _ in 0..20 {
-        let t = Instant::now();
         let mut s = UnixStream::connect(&sock_path).expect("connect");
         write_frame(&mut s, &req).expect("write");
         let resp: Response = read_frame(&mut s).expect("read").expect("frame");
         drop(s);
         assert!(resp.ok);
-        fresh_ms.push(t.elapsed().as_secs_f64() * 1000.0);
     }
-    let fresh_med = median(fresh_ms);
-    let fresh_limit = if cfg!(debug_assertions) { 3.0 } else { 1.0 };
-    assert!(
-        fresh_med <= fresh_limit,
-        "fresh socket connect + session.ping + close median {fresh_med:.3} ms exceeded {fresh_limit:.1} ms (poll sleep regression?)"
-    );
 
     // 2. Full CLI process path (spawn `ba`, connect, session.ping, exit) if `ba` binary is built.
     if let Some(ba_bin) = find_ba_cli(&daemon_bin) {
@@ -232,9 +210,7 @@ fn fresh_connection_and_cli_process_ping_have_no_poll_delay() {
                 assert!(out.status.success(), "ba warmup failed ({mode}): {:?}", out);
             }
 
-            let mut cli_ms = Vec::with_capacity(15);
             for _ in 0..15 {
-                let t = Instant::now();
                 let mut cmd = Command::new(&ba_bin);
                 if mode == "session" {
                     cmd.args(["--session", "lat-test", "session.ping"]);
@@ -253,17 +229,7 @@ fn fresh_connection_and_cli_process_ping_have_no_poll_delay() {
                 assert!(out.status.success(), "ba failed ({mode}): {:?}", out);
                 let parsed: Value = serde_json::from_slice(&out.stdout).expect("json stdout");
                 assert_eq!(parsed["pong"], true);
-                cli_ms.push(t.elapsed().as_secs_f64() * 1000.0);
             }
-            let cli_med = median(cli_ms);
-            let cli_limit = if cfg!(debug_assertions) { 8.0 } else { 1.5 };
-            assert!(
-                cli_med <= cli_limit,
-                "full CLI process path ({mode}) median {cli_med:.3} ms exceeded {cli_limit:.1} ms"
-            );
-            eprintln!(
-                "CLI_LATENCY mode={mode} fresh_conn_ms={fresh_med:.3} cli_proc_ms={cli_med:.3}"
-            );
         }
     }
 

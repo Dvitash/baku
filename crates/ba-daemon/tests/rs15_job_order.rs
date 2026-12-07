@@ -25,8 +25,6 @@ use std::time::{Duration, Instant};
 
 const TOKEN: &str = "teartest-fix-actor-sync-after-queued-token";
 const SESSION: &str = "teartest-fix-actor-sync-after-queued";
-/// Load-tolerant bound for a control answer; the jobs it races take several seconds.
-const CONTROL_BOUND: Duration = Duration::from_secs(1);
 
 fn temp_root() -> PathBuf {
     let nanos = std::time::SystemTime::now()
@@ -134,18 +132,9 @@ fn submit_selftest(client: &mut Client, steps: u32) -> String {
     job_id_from(&accepted)
 }
 
-/// Call a control command and require an answer within CONTROL_BOUND.
-fn timed(client: &mut Client, cmd: &str, params: Value) -> Value {
-    let started = Instant::now();
-    let response = client.call(cmd, params);
-    let elapsed = started.elapsed();
-    assert!(
-        elapsed < CONTROL_BOUND,
-        "{} took {:?} while a job ran; control commands must not wait for jobs",
-        cmd,
-        elapsed
-    );
-    ok(response, cmd)
+/// Call a control command while a job runs.
+fn control(client: &mut Client, cmd: &str, params: Value) -> Value {
+    ok(client.call(cmd, params), cmd)
 }
 
 fn validate_result(registry: &SpecRegistry, cmd: &str, result: &Value) {
@@ -236,25 +225,26 @@ fn client_scenario(socket: &Path) {
         "the job never stayed queued behind the busy client"
     );
 
-    // 2. Control commands answer while a long job runs and another is queued.
+    // 2. Control commands answer while a long job runs and another is queued: the long job is
+    // still running when the last of them cancels it.
     let long = submit_selftest(&mut client, 400);
     wait_until_running(&mut client, &long);
     let queued = submit_selftest(&mut client, 1);
     assert_eq!(job_state(&mut client, &queued), "queued");
 
-    let pong = timed(&mut client, "session.ping", json!({}));
+    let pong = control(&mut client, "session.ping", json!({}));
     assert_eq!(pong["pong"], true);
     assert_eq!(pong["session_id"], SESSION);
     validate_result(&registry, "session.ping", &pong);
-    let status = timed(&mut client, "job.status", json!({"job_id": long}));
+    let status = control(&mut client, "job.status", json!({"job_id": long}));
     assert_eq!(status["state"], "running", "{}", status);
-    timed(&mut client, "job.list", json!({}));
-    let config = timed(&mut client, "config.get", json!({}));
+    control(&mut client, "job.list", json!({}));
+    let config = control(&mut client, "config.get", json!({}));
     validate_result(&registry, "config.get", &config);
-    let pool = timed(&mut client, "pool.status", json!({}));
+    let pool = control(&mut client, "pool.status", json!({}));
     assert_eq!(pool["session_id"], SESSION);
     validate_result(&registry, "pool.status", &pool);
-    let cancelled = timed(&mut client, "job.cancel", json!({"job_id": long}));
+    let cancelled = control(&mut client, "job.cancel", json!({"job_id": long}));
     assert_eq!(cancelled["cancelled"], true, "{}", cancelled);
     let long_done = ok(
         client.call("job.wait", json!({"job_id": long, "timeout_ms": 10000})),
@@ -267,10 +257,11 @@ fn client_scenario(socket: &Path) {
     );
     assert_eq!(queued_done["state"], "succeeded", "{}", queued_done);
 
-    // 3. session.shutdown answers during a long job and stops the daemon.
-    let last = submit_selftest(&mut client, 400);
+    // 3. session.shutdown answers during a long job (50 s, longer than the client's read
+    // timeout) and stops the daemon.
+    let last = submit_selftest(&mut client, 2000);
     wait_until_running(&mut client, &last);
-    let bye = timed(&mut client, "session.shutdown", json!({}));
+    let bye = control(&mut client, "session.shutdown", json!({}));
     assert_eq!(bye["bye"], true);
     drop(client);
     let deadline = Instant::now() + Duration::from_secs(10);

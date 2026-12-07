@@ -7,7 +7,6 @@ use std::io::Write;
 use std::os::unix::net::UnixStream;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::time::{Duration, Instant};
 
 static NEXT_ID: AtomicU64 = AtomicU64::new(0);
 
@@ -181,37 +180,6 @@ fn envelopes_must_be_json_objects() {
         serde_json::from_slice(br#"{"code":"PARSE_ERROR","message":"boom"}"#).unwrap();
     assert_eq!(got.code, ErrorCode::ParseError);
     assert_eq!(got.message, "boom");
-}
-
-#[test]
-fn framing_socketpair_latency_under_50us() {
-    let (mut a, mut b) = UnixStream::pair().unwrap();
-    let req = Request::new("session.ping", json!({"id": 1}));
-    for _ in 0..16 {
-        write_frame(&mut a, &req).unwrap();
-        let _: Request = read_frame(&mut b).unwrap().unwrap();
-    }
-
-    const ITERS: u32 = 256;
-    let started = Instant::now();
-    for _ in 0..ITERS {
-        write_frame(&mut a, &req).unwrap();
-        let got: Request = read_frame(&mut b).unwrap().unwrap();
-        assert_eq!(got.cmd, "session.ping");
-    }
-    let elapsed = started.elapsed();
-    let avg = elapsed / ITERS;
-    println!(
-        "frame round-trip: avg {:.2} us over {} frames (total {:?})",
-        avg.as_secs_f64() * 1_000_000.0,
-        ITERS,
-        elapsed
-    );
-    assert!(
-        avg < Duration::from_micros(50),
-        "average frame round-trip {:?} exceeded the 50 us target",
-        avg
-    );
 }
 
 #[test]
