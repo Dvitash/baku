@@ -688,6 +688,138 @@ impl Drop for CameraOverride<'_> {
     }
 }
 
+/// render.*'s `device` for one call: which processor the Cycles render runs on, whatever the
+/// scene and the session are set to. AUTO (the default) changes nothing. CPU pins Cycles to the
+/// CPU for this call, which then takes no GPU slot and never waits for admission; GPU activates
+/// a Cycles GPU backend. The scene's own `scene.cycles.device` and the device this process had
+/// chosen are restored on drop.
+///
+/// `device` is about Cycles: EEVEE and Workbench render on the GPU only, so with them anything
+/// other than AUTO is refused instead of silently ignored.
+struct DeviceOverride<'a> {
+    eng: &'a BlenderEngine,
+    /// The device this process rendered Cycles with before the call.
+    previous: String,
+    /// scene.cycles.device as the scene has it (CPU or GPU).
+    scene_device: Option<String>,
+}
+
+impl<'a> DeviceOverride<'a> {
+    /// `engine` is the call's engine override (None = the scene's) and `engine_source` says
+    /// where it came from, for the refusal message.
+    fn apply(
+        ctx: &CommandContext<'a>,
+        params: &Value,
+        engine: Option<&str>,
+        engine_source: &str,
+    ) -> Result<Option<Self>, CommandError> {
+        let eng = ctx.engine;
+        let Some(requested) = get_str(params, "device")? else {
+            return Ok(None);
+        };
+        let requested = requested.to_uppercase();
+        if requested == "AUTO" {
+            return Ok(None);
+        }
+        if !matches!(requested.as_str(), "CPU" | "GPU") {
+            return Err(invalid(
+                format!("Unknown device '{requested}'"),
+                "Use AUTO (the scene's device), CPU or GPU.",
+            ));
+        }
+        let effective = engine
+            .map(str::to_string)
+            .or_else(|| rna_str(eng, "scene.render.engine"))
+            .unwrap_or_default();
+        if effective != "CYCLES" {
+            return Err(invalid(
+                format!(
+                    "device {requested} applies to Cycles renders, but this call renders with {} ({engine_source}), which runs on the GPU",
+                    if effective.is_empty() {
+                        "another engine"
+                    } else {
+                        effective.as_str()
+                    }
+                ),
+                "Drop device (or pass AUTO), or render with Cycles (engine CYCLES, or preset                  scene in a Cycles scene).",
+            ));
+        }
+        let guard = Self {
+            eng,
+            previous: Self::current_device(ctx),
+            scene_device: rna_str(eng, "scene.cycles.device"),
+        };
+        if requested == "CPU" {
+            activate_cycles_device(eng, "CPU")
+                .map_err(|e| err_hint(e, "Could not pin Cycles to the CPU for this render."))?;
+            // A CPU render uses no GPU, so it neither takes a slot nor waits for one.
+            super::gpu::skip_slot();
+        } else {
+            if !eng.gpu_enabled() {
+                return Err(CommandError::new(
+                    ErrorCode::InvalidState,
+                    "device GPU needs the GPU, but this daemon was started without GPU init (gpu = false)",
+                )
+                .with_hint(GPU_OPT_IN_HINT));
+            }
+            activate_cycles_gpu_device(eng)?;
+        }
+        Ok(Some(guard))
+    }
+
+    /// The device this process renders Cycles with now: the one activated last, else the Cycles
+    /// add-on preference, else the configured default (config cycles_device).
+    fn current_device(ctx: &CommandContext<'_>) -> String {
+        if let Some(device) = last_cycles_device() {
+            return device;
+        }
+        let chosen: Value = ctx
+            .engine
+            .cycles_get_device()
+            .ok()
+            .and_then(|raw| serde_json::from_str(&raw).ok())
+            .unwrap_or(Value::Null);
+        match chosen["compute_device_type"].as_str() {
+            Some(device) if device != "NONE" => device.to_string(),
+            _ => ctx.config.cycles_device.to_uppercase(),
+        }
+    }
+}
+
+impl Drop for DeviceOverride<'_> {
+    fn drop(&mut self) {
+        let _ = activate_cycles_device(self.eng, &self.previous);
+        // Activating a device also writes scene.cycles.device; the scene's own value is not
+        // ours to change.
+        if let Some(device) = &self.scene_device {
+            let _ = self.eng.rna_set_str("scene.cycles.device", device);
+        }
+    }
+}
+
+/// Activate a Cycles GPU backend ([`ba_protocol::CYCLES_AUTO_ORDER`] without the CPU
+/// fallback), for `device`: GPU.
+fn activate_cycles_gpu_device(eng: &BlenderEngine) -> Result<String, CommandError> {
+    let mut last = None;
+    for candidate in ba_protocol::CYCLES_AUTO_ORDER
+        .iter()
+        .filter(|device| **device != "CPU")
+    {
+        match activate_cycles_device(eng, candidate) {
+            Ok((device, _)) => return Ok(device),
+            Err(e) => last = Some(e),
+        }
+    }
+    let detail = last.map(|e| e.message).unwrap_or_default();
+    Err(CommandError::new(
+        ErrorCode::InvalidState,
+        format!("device GPU: no usable Cycles GPU device here ({detail})"),
+    )
+    .with_hint(
+        "Render with device CPU or AUTO. render.configure {\"cycles_device\": \"AUTO\"} reports          what this machine has.",
+    ))
+}
+
 /// The camera a render at `frame` goes through and where it comes from: the `camera` override,
 /// the camera-bound marker active at that frame, or scene.camera (null, null without any).
 fn camera_used(
@@ -2212,6 +2344,14 @@ pub fn handle_frame(ctx: &mut CommandContext<'_>, params: &Value) -> Result<Valu
     )? as u32;
 
     ensure_cycles_default_device(ctx, engine)?;
+    let engine_source = if preview.is_some() {
+        format!("preset {preset}")
+    } else if params.get("engine").is_some_and(|v| !v.is_null()) {
+        "the engine parameter".to_string()
+    } else {
+        "the scene's engine".to_string()
+    };
+    let device = DeviceOverride::apply(ctx, params, engine, &engine_source)?;
     let (camera_name, camera_source) = camera_used(eng, params, frame)?;
     let camera = CameraOverride::apply(eng, params)?;
     let film = FilmOverride::apply(eng, params)?;
@@ -2292,11 +2432,14 @@ pub fn handle_frame(ctx: &mut CommandContext<'_>, params: &Value) -> Result<Valu
         };
         (res.width, res.height, res.render_ms, bytes, stats, thumb)
     };
-    drop(film);
-    drop(camera);
     let engine_name = engine
         .map(str::to_string)
         .unwrap_or_else(|| rna_str(eng, "scene.render.engine").unwrap_or_default());
+    // Read before the overrides go away: device restores the scene's own device on drop.
+    let device_used = render_device(eng, &engine_name);
+    drop(film);
+    drop(camera);
+    drop(device);
     let first_render_in_session = note_engine_render(&engine_name);
 
     let mut result = json!({
@@ -2311,6 +2454,7 @@ pub fn handle_frame(ctx: &mut CommandContext<'_>, params: &Value) -> Result<Valu
         "file_format": format,
         "preset": preset,
         "engine": engine_name,
+        "device": device_used,
         "camera": camera_name,
         "camera_source": camera_source,
         "stats": stats,
@@ -2438,6 +2582,13 @@ pub fn handle_contact_sheet(
     let out = sheet_out_path(ctx, params)?;
 
     ensure_cycles_default_device(ctx, engine.as_deref())?;
+    let engine_source = if mode == "scene" {
+        "the scene's engine".to_string()
+    } else {
+        format!("preset {mode}")
+    };
+    // Held until the call ends: every tile renders on the requested device.
+    let _device = DeviceOverride::apply(ctx, params, engine.as_deref(), &engine_source)?;
     // With shots, cached tiles are reused and only the others rendered.
     let tile_options = TileOptions {
         engine: engine.as_deref(),
@@ -4165,6 +4316,9 @@ pub fn handle_sequence(
     // Sequences render with the scene's own engine and Simplify (samples and size may be overridden).
     let (engine, simplify): (Option<String>, i32) = (None, -1);
     ensure_cycles_default_device(ctx, engine.as_deref())?;
+    // Held until the call ends: every chunk, and every worker's slice, renders on the
+    // requested device (the result's device says which).
+    let _device = DeviceOverride::apply(ctx, params, engine.as_deref(), "the scene's engine")?;
 
     let mut pool_warnings = Vec::new();
     let mut parallel = None;

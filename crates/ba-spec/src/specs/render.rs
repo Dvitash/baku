@@ -126,6 +126,16 @@ fn preset_schema() -> Value {
     })
 }
 
+/// Per-call Cycles device of render.frame, render.contact_sheet and render.sequence.
+fn device_schema() -> Value {
+    json!({
+        "type": "string",
+        "enum": ["AUTO", "GPU", "CPU"],
+        "default": "AUTO",
+        "description": "Processor this Cycles render runs on, whatever the session's device (config cycles_device, render.configure) is. AUTO: that device. CPU: render on the CPU, taking no GPU slot and not waiting for GPU admission, so it goes ahead while other sessions hold the slots. GPU: a Cycles GPU backend (OPTIX, CUDA, HIP, METAL, ONEAPI), INVALID_STATE when none is usable. Cycles only: with EEVEE or Workbench (GPU engines) anything but AUTO fails. The scene's own device and the session's are restored after the call; switching device drops Blender's persistent render data, so the next render in the session prepares the scene again."
+    })
+}
+
 fn inline_thumbnail_schema() -> Value {
     json!({
         "type": "boolean",
@@ -292,6 +302,7 @@ pub fn specs() -> Vec<CommandSpec> {
                     "camera": {"type": "string", "minLength": 1, "description": "Render through this camera object for this call only; scene.camera and camera-bound markers are restored afterwards."},
                     "file_format": {"type": "string", "enum": ["PNG", "JPEG", "OPEN_EXR"], "description": "Optional output format override (preset scene only; the preview presets write PNG)."},
                     "film_transparent": {"type": "boolean", "description": "Optional transparent-film override."},
+                    "device": device_schema(),
                     "inline_thumbnail": inline_thumbnail_schema()
                 },
                 "additionalProperties": false
@@ -301,6 +312,7 @@ pub fn specs() -> Vec<CommandSpec> {
                 json!({
                     "preset": {"type": "string", "enum": ["scene", "workbench", "eevee_fast", "eevee_full"]},
                     "engine": {"type": "string", "description": "Render engine used."},
+                    "device": {"type": "string", "description": "Processor the frame rendered on: CPU, or the Cycles GPU backend (OPTIX, CUDA, HIP, METAL, ONEAPI); GPU for the GPU engines."},
                     "samples": {"type": "integer", "description": "Preview presets: samples rendered with."},
                     "simplify_subdiv": {"type": ["integer", "null"], "description": "Preview presets: Simplify subdivision level forced for this call, or null when the preset turned Simplify off."},
                     "file_format": {"type": "string", "description": "File format written (file_format param, else the scene's)."},
@@ -404,6 +416,7 @@ pub fn specs() -> Vec<CommandSpec> {
                     "labels_from_markers": {"type": "boolean", "default": false, "description": "When true and 'labels' is not given, label each tile with the name of the timeline marker at or before its frame (frame number before the first marker or for unnamed markers). Not combinable with shots=true, whose tiles are labelled \"shot / camera\"."},
                     "title": {"type": "string", "maxLength": 200, "description": "Optional title drawn centred in a dark header strip across the top of the sheet (adds 11 x label_scale pixels of height)."},
                     "warmup": {"type": "boolean", "default": false, "description": "Render the first frame once as a throwaway before the tiles, so shader compilation on a cold daemon is reported in warmup_render_ms instead of inflating frame_times_ms / frame_ms."},
+                    "device": device_schema(),
                     "path": {
                         "type": "string",
                         "minLength": 1,
@@ -531,6 +544,7 @@ pub fn specs() -> Vec<CommandSpec> {
                     "samples": {"type": "integer", "minimum": 1, "maximum": 16777216, "description": "Optional render-samples override."},
                     "fps": {"type": "integer", "minimum": 1, "maximum": 32767, "description": "FPS used when encoding MP4 (defaults to the scene's frame rate, fps / fps_base, e.g. 23.976)."},
                     "audio": {"type": "string", "minLength": 1, "description": "Audio file (any format ffmpeg reads) muxed into the encode_mp4 video as AAC, padded with silence or cut so it lasts exactly as long as the frames; no limiter or loudness normalisation. Needs encode_mp4."},
+                    "device": device_schema(),
                     "encode_mp4": {
                         "type": "string",
                         "minLength": 1,

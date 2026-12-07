@@ -612,6 +612,75 @@ fn external_admission_is_per_call() {
     let _ = ba_cmd(false, &["daemon", "stop"]);
 }
 
+/// render.frame's per-call device: CPU renders on the CPU, so it takes no GPU slot and never
+/// waits for admission - it goes ahead while every slot is held, where the same call without
+/// the override gives up with GPU_BUSY.
+#[test]
+fn a_cpu_render_needs_no_admission() {
+    let root = std::env::temp_dir().join(format!("ba-gpu-admission-cpu-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&root);
+    std::fs::create_dir_all(&root).unwrap();
+    let tmp = Tmp(root);
+    let prefix = tmp.0.join("slots").join("gpu-slot");
+    let manager = manager(
+        &tmp.0,
+        json!({
+            "gpu_slots": 1,
+            "gpu_slots_for_cpu_renders": true,
+            "gpu_slot_prefix": prefix,
+            "gpu_wait_timeout_ms": 700,
+        }),
+    );
+    let _cleanup = Cleanup(manager.clone());
+    let a = manager
+        .ensure_running(&format!("{PREFIX}-cpu"))
+        .expect("daemon");
+    call(&a, "python.exec", json!({"code": scene(1)}));
+    let out = |name: &str| tmp.0.join(name).to_string_lossy().into_owned();
+    let _held = gpu_slot::try_acquire(&prefix, 1)
+        .unwrap()
+        .expect("slot free");
+
+    // Without the override the render queues for the held slot and gives up.
+    let error = remote_error(a.call("render.frame", json!({"path": out("waited.png")})));
+    assert_eq!(
+        error.code,
+        ba_supervisor::ba_protocol::ErrorCode::Timeout,
+        "{error:?}"
+    );
+
+    // With device CPU it renders at once, and its result has no GPU admission fields.
+    let started = Instant::now();
+    let cpu = call(
+        &a,
+        "render.frame",
+        json!({"path": out("cpu.png"), "device": "CPU"}),
+    );
+    assert_eq!(cpu["device"], "CPU", "{cpu}");
+    assert!(cpu.get("gpu_slot").is_none(), "no slot taken: {cpu}");
+    assert!(cpu.get("gpu_wait_ms").is_none(), "no wait: {cpu}");
+    assert!(
+        started.elapsed() < Duration::from_millis(700),
+        "a CPU render must not wait for admission: {:?}",
+        started.elapsed()
+    );
+    assert!(Path::new(&out("cpu.png")).is_file());
+
+    // A background job is admitted the same way: no slot, no queueing.
+    let job = call(
+        &a,
+        "render.frame",
+        json!({"path": out("cpu-job.png"), "device": "CPU", "background": true}),
+    );
+    let done = call(
+        &a,
+        "job.wait",
+        json!({"job_id": job["job_id"], "timeout_ms": 30000}),
+    );
+    assert_eq!(done["state"], "succeeded", "{done}");
+    assert!(done["result"].get("gpu_slot").is_none(), "{done}");
+}
+
 /// The GPU_BUSY error names the session holding the slot, with its idle time read like
 /// `ba daemon list` does, so nobody needs to look for lock files to find out who to ask.
 #[test]

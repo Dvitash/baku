@@ -169,5 +169,85 @@ fn render_overrides_leave_the_scene_unchanged() {
     assert_eq!(seq["resolution"], json!([32, 18, 50]));
     assert_eq!(seq["device"], "CPU");
 
+    // device picks the processor for one Cycles render and restores the scene's own device.
+    // (Admission is a daemon matter: that device CPU takes no GPU slot and never waits is
+    // tested in ba-daemon's gpu_admission.)
+    ok!(
+        "rna.set",
+        json!({"path": "scene.cycles.device", "value": "GPU"})
+    );
+    let cpu = ok!("render.frame", json!({"path": out, "device": "CPU"}));
+    assert_eq!(cpu["device"], "CPU", "{cpu}");
+    let scene_device = ok!("rna.get", json!({"path": "scene.cycles.device"}));
+    assert_eq!(
+        scene_device["value"], "GPU",
+        "the scene's own device is restored"
+    );
+    let auto = ok!("render.frame", json!({"path": out, "device": "AUTO"}));
+    assert_eq!(auto["device"], "CPU", "AUTO is this session's device");
+    let seq = ok!(
+        "render.sequence",
+        json!({"frame_start": 1, "frame_end": 1, "out_dir": dir.join("seq-cpu").to_string_lossy(), "samples": 1, "device": "CPU"})
+    );
+    assert_eq!(seq["device"], "CPU", "{seq}");
+    assert_eq!(
+        ok!("rna.get", json!({"path": "scene.cycles.device"}))["value"],
+        "GPU"
+    );
+
+    // device is about Cycles: a GPU engine refuses anything but AUTO, naming where the engine
+    // came from. A GPU backend needs a GPU session.
+    let eevee = call(
+        "render.frame",
+        json!({"path": out, "engine": "BLENDER_EEVEE", "device": "CPU"}),
+        None,
+    )
+    .unwrap_err();
+    assert_eq!(eevee.code, ErrorCode::ValidationError, "{eevee:?}");
+    assert!(
+        eevee.message.contains("device CPU applies to Cycles")
+            && eevee
+                .message
+                .contains("BLENDER_EEVEE (the engine parameter)"),
+        "{}",
+        eevee.message
+    );
+    let preset = call(
+        "render.frame",
+        json!({"path": out, "preset": "eevee_fast", "device": "CPU"}),
+        None,
+    )
+    .unwrap_err();
+    assert!(
+        preset.message.contains("BLENDER_EEVEE (preset eevee_fast)"),
+        "{}",
+        preset.message
+    );
+    let sheet = call(
+        "render.contact_sheet",
+        json!({"frames": [1], "preset": "workbench", "device": "CPU"}),
+        None,
+    )
+    .unwrap_err();
+    assert!(
+        sheet
+            .message
+            .contains("BLENDER_WORKBENCH (preset workbench)"),
+        "{}",
+        sheet.message
+    );
+    let gpu = call("render.frame", json!({"path": out, "device": "GPU"}), None).unwrap_err();
+    assert_eq!(gpu.code, ErrorCode::InvalidState, "{gpu:?}");
+    assert!(gpu.message.contains("device GPU needs the GPU"), "{gpu:?}");
+    assert!(
+        gpu.fix_hint.as_deref().unwrap_or("").contains("gpu.reason"),
+        "{gpu:?}"
+    );
+    assert_eq!(
+        ok!("rna.get", json!({"path": "scene.cycles.device"}))["value"],
+        "GPU",
+        "a refused device leaves the scene alone"
+    );
+
     let _ = std::fs::remove_dir_all(&dir);
 }

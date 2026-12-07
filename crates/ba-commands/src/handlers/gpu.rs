@@ -5,7 +5,8 @@
 //! [`run_command`]. Render entry points (the raw render calls in render.rs, the GPU shader
 //! prewarm, ops.call render/bake operators) call [`acquire`]. It does nothing outside a
 //! command, in a GPU-free daemon (unless config.gpu_slots_for_cpu_renders), with
-//! config.gpu_slots = 0, or when the command already holds its slot.
+//! config.gpu_slots = 0, when the command already holds its slot, or after [`skip_slot`] (a
+//! render.* call with `device`: CPU renders on the CPU and needs no admission).
 //!
 //! A session's worker pool counts as one GPU job: the session holds its slot while its workers
 //! render (render.sequence slices, pool.prewarm, the pool's VRAM probe frame), and workers take
@@ -259,6 +260,20 @@ pub fn run_command(
         }
         (result, _) => result,
     }
+}
+
+/// Render the rest of the current command without the GPU: it takes no slot, never queues
+/// for admission, and its result carries no gpu_slot (render.* `device`: CPU). Does nothing
+/// once the command has taken its slot.
+pub fn skip_slot() {
+    SCOPE.with(|s| {
+        if let Some(scope) = s.borrow_mut().as_mut()
+            && scope.held.is_none()
+            && scope.report.is_none()
+        {
+            scope.settings = None;
+        }
+    });
 }
 
 /// Take a GPU slot for the rest of the current command, queueing until one is free.
