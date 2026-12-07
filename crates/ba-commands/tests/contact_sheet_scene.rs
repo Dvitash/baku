@@ -121,7 +121,7 @@ fn contact_sheet_renders_like_render_frame_and_results_carry_plain_stats() {
             .is_some_and(|b| !b.is_empty()),
         "{sheet}"
     );
-    assert_eq!(sheet["preview_mode"], "scene", "{sheet}");
+    assert_eq!(sheet["preset"], "scene", "{sheet}");
     assert_eq!(sheet["engine"], "CYCLES", "{sheet}");
     let sheet_img = rgb(&sheet_path);
     for (i, frame) in [1, 2].into_iter().enumerate() {

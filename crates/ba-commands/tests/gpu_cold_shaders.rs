@@ -148,7 +148,7 @@ fn cold_renders_wait_for_eevee_shaders() {
     let sheet = run(
         "render.contact_sheet",
         json!({"frames": [1, 2, 3, 4], "cols": 4, "tile_width": w, "tile_height": h,
-               "border": b, "samples": 4, "preview_mode": "eevee_full", "warmup": false,
+               "border": b, "samples": 4, "preset": "eevee_full", "warmup": false,
                "label_position": "none", "path": out("sheet.png").to_string_lossy()}),
     );
     assert_eq!(sheet["first_render_in_session"], true);

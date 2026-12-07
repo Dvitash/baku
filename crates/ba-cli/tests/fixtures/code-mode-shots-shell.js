@@ -63,7 +63,7 @@ for (const shot of shots) {
   framing.push({ shot: shot.name, camera: shot.camera, before, fixed: fit?.applied ?? false, after: fit ? await check() : before })
 }
 
-const sheet = await ba("render.contact_sheet", { shots: true, per_shot: 2, preview_mode: "scene", tile_width: 160, tile_height: 90, path: outDir + "/shots.png" })
+const sheet = await ba("render.contact_sheet", { shots: true, per_shot: 2, preset: "scene", tile_width: 160, tile_height: 90, path: outDir + "/shots.png" })
 const job = await ba("render.sequence", { out_dir: outDir + "/seq", frame_start: 1, frame_end: 24, frame_step: 4, background: true })
 const done = await ba("job.wait", { job_id: job.job_id, timeout_ms: 300000 })
 

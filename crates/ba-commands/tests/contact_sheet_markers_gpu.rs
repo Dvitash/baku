@@ -69,7 +69,7 @@ fn contact_sheet_tiles_follow_camera_markers_and_label_from_markers() {
         &mut ctx,
         &json!({
             "frames": [1, 2, 3], "cols": 3, "tile_width": 160, "tile_height": 90,
-            "border": 2, "preview_mode": "workbench", "samples": 1,
+            "border": 2, "preset": "workbench", "samples": 1,
             "labels_from_markers": true, "title": "Camera markers",
             "path": out.to_string_lossy()
         }),
@@ -108,7 +108,7 @@ fn contact_sheet_tiles_follow_camera_markers_and_label_from_markers() {
         &mut ctx,
         &json!({
             "frames": [1, 2], "cols": 2, "tile_width": 160, "tile_height": 90,
-            "border": 2, "preview_mode": "workbench", "samples": 1,
+            "border": 2, "preset": "workbench", "samples": 1,
             "labels": ["a", "b"], "label_scale": 2, "label_position": "above",
             "path": above_out.to_string_lossy()
         }),
@@ -127,7 +127,7 @@ fn contact_sheet_tiles_follow_camera_markers_and_label_from_markers() {
     }
     let bad = handle_contact_sheet(
         &mut ctx,
-        &json!({"frames": [1], "label_position": "below", "preview_mode": "workbench"}),
+        &json!({"frames": [1], "label_position": "below", "preset": "workbench"}),
     )
     .unwrap_err();
     assert_eq!(bad.code, ba_protocol::ErrorCode::ValidationError);
@@ -136,7 +136,7 @@ fn contact_sheet_tiles_follow_camera_markers_and_label_from_markers() {
     let explicit = handle_contact_sheet(
         &mut ctx,
         &json!({
-            "count": 3, "tile_width": 160, "tile_height": 90, "preview_mode": "workbench",
+            "count": 3, "tile_width": 160, "tile_height": 90, "preset": "workbench",
             "labels": ["18mm wide", "35mm f/2.8 h=0.9m 30°", ""],
             "labels_from_markers": true,
             "path": out_dir.join("explicit.png").to_string_lossy()
@@ -150,7 +150,7 @@ fn contact_sheet_tiles_follow_camera_markers_and_label_from_markers() {
 
     let mismatch = handle_contact_sheet(
         &mut ctx,
-        &json!({"frames": [1, 2], "labels": ["only one"], "preview_mode": "workbench"}),
+        &json!({"frames": [1, 2], "labels": ["only one"], "preset": "workbench"}),
     )
     .unwrap_err();
     assert_eq!(mismatch.code, ba_protocol::ErrorCode::ValidationError);

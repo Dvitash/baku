@@ -132,7 +132,7 @@ const GPU_ONLY: [(&str, &str); 9] = [
     ("render.frame", r#"{"engine": "BLENDER_WORKBENCH"}"#),
     (
         "render.contact_sheet",
-        r#"{"frames": [1, 2], "tile_width": 32, "tile_height": 18, "label_position": "none", "preview_mode": "eevee_fast"}"#,
+        r#"{"frames": [1, 2], "tile_width": 32, "tile_height": 18, "label_position": "none", "preset": "eevee_fast"}"#,
     ),
     ("session.ping", r#"{"init_gpu": true}"#),
     ("render.configure", r#"{"cycles_device": "OPTIX"}"#),
@@ -1291,7 +1291,7 @@ impl Render {
         ctx.state.renders += 1;
         let n = ctx.state.renders;
         let out = app.a.dir().join(format!("sheet-{n}.png"));
-        let mut p = json!({ "preview_mode": mode, "frames": frames, "tile_width": tw, "tile_height": th,
+        let mut p = json!({ "preset": mode, "frames": frames, "tile_width": tw, "tile_height": th,
                             "border": border, "samples": samples, "label_position": "none", "path": out });
         if let Some(k) = cols {
             p["cols"] = json!(k);

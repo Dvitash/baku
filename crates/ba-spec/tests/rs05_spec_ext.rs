@@ -267,7 +267,7 @@ fn rs05_render_preview_semantics() {
     let sheet = registry
         .get("render.contact_sheet")
         .expect("render.contact_sheet");
-    let sheet_mode = param_property(sheet, "preview_mode");
+    let sheet_mode = param_property(sheet, "preset");
     assert_eq!(sheet_mode["default"], "scene");
     assert_eq!(Some(&sheet_mode["enum"]), mode.get("enum"));
     assert!(

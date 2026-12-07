@@ -2394,14 +2394,14 @@ pub fn handle_contact_sheet(
     let inline_thumbnail = get_bool(params, "inline_thumbnail")?.unwrap_or(false);
     let title = sheet_title(params)?;
 
-    // preview_mode "scene" (the default) renders with the scene's own engine, samples and
+    // preset "scene" (the default) renders with the scene's own engine, samples and
     // settings, compositor included, as render.frame does; the others are fast previews.
     let default_mode = if shot_plan.is_some() {
         "eevee_fast"
     } else {
         "scene"
     };
-    let mode = get_str(params, "preview_mode")?.unwrap_or(default_mode);
+    let mode = get_str(params, "preset")?.unwrap_or(default_mode);
     let (engine, simplify) = if mode == "scene" {
         (None, -1)
     } else if PREVIEW_MODES.contains(&mode) {
@@ -2409,7 +2409,7 @@ pub fn handle_contact_sheet(
         (Some(engine), simplify)
     } else {
         return Err(invalid(
-            format!("Unknown preview_mode '{mode}'"),
+            format!("Unknown preset '{mode}'"),
             format!("Use scene or one of: {}.", PREVIEW_MODES.join(", ")),
         ));
     };
@@ -2770,7 +2770,7 @@ pub fn handle_contact_sheet(
         "anim_frames_rendered": rendered_count,
         "planned_frames": plan.rendered.len(),
         "engine": engine_name,
-        "preview_mode": mode,
+        "preset": mode,
         "stats": stats,
         "requested_frames": requested,
         "inline_thumbnail": thumbnail,
@@ -3045,7 +3045,7 @@ fn sheet_thumbnail(
 const SHEET_IMAGE_EXTENSIONS: [&str; 3] = ["png", "jpg", "jpeg"];
 
 /// Params that only steer rendering, so they have no meaning with 'images'.
-const RENDER_ONLY_SHEET_PARAMS: [&str; 4] = ["preview_mode", "samples", "warmup", "cache"];
+const RENDER_ONLY_SHEET_PARAMS: [&str; 4] = ["preset", "samples", "warmup", "cache"];
 
 /// One existing image to tile.
 #[derive(Debug, Clone)]

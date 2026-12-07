@@ -162,7 +162,7 @@ fn rs11_gpu_render_suite() {
         &json!({
             "count": 6, "frame_start": 1, "frame_end": 11,
             "tile_width": 320, "tile_height": 180, "samples": 2,
-            "preview_mode": "eevee_fast", "path": p("sheet.png")
+            "preset": "eevee_fast", "path": p("sheet.png")
         }),
     )
     .expect("render.contact_sheet failed");
@@ -180,7 +180,7 @@ fn rs11_gpu_render_suite() {
         &mut ctx,
         &json!({
             "frames": [1, 2, 4], "tile_width": 160, "tile_height": 90, "samples": 1,
-            "preview_mode": "workbench", "path": p("sheet_gcd.png")
+            "preset": "workbench", "path": p("sheet_gcd.png")
         }),
     )
     .expect("gcd contact sheet failed");

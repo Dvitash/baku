@@ -98,6 +98,7 @@ pub const DEPRECATED_PARAMS: &[DeprecatedParam] = &[
     rename("render.frame", "out", "path"),
     rename("render.frame", "preview_mode", "preset"),
     rename("render.contact_sheet", "out", "path"),
+    rename("render.contact_sheet", "preview_mode", "preset"),
     rename("bake.physics", "step", "frame_step"),
     rename("object.join", "target", "name"),
     rename("object.join", "sources", "objects"),
@@ -276,6 +277,7 @@ pub const RENAMED_RESULT_KEYS: &[RenamedResultKey] = &[
     renamed(&["pool.status", "pool.scale"], "pool_size", "size"),
     // Earlier renames (one name per concept).
     renamed(RENDER_IMAGES, "thumbnail_base64", "inline_thumbnail"),
+    renamed(&["render.contact_sheet"], "preview_mode", "preset"),
     renamed(&["render.sequence"], "frame_files", "frames"),
     renamed(&["render.sequence"], "frame_stats", "frames"),
     renamed(&["asset.import"], "imported_objects", "objects"),

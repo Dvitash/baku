@@ -99,7 +99,7 @@ fn sheets_from_images_on_disk() {
     assert_eq!(out["cols"], 4);
     assert_eq!(out["labels"][0], "F001");
     assert!(
-        out.get("gpu_slot").is_none() && out.get("preview_mode").is_none(),
+        out.get("gpu_slot").is_none() && out.get("preset").is_none(),
         "{out}"
     );
     for i in 0..12 {
@@ -247,9 +247,9 @@ fn sheets_from_images_on_disk() {
 
     // Errors.
     let mut err = |params: Value| call("render.contact_sheet", params).unwrap_err();
-    let e = err(json!({"images": frames_dir, "preview_mode": "workbench"}));
+    let e = err(json!({"images": frames_dir, "preset": "workbench"}));
     assert_eq!(e.code, ErrorCode::ValidationError, "{e:?}");
-    assert!(e.message.contains("preview_mode"), "{e:?}");
+    assert!(e.message.contains("preset"), "{e:?}");
     let e = err(json!({"images": [dir.join("missing_0001.png")]}));
     assert_eq!(e.code, ErrorCode::NotFound, "{e:?}");
     let e = err(json!({"images": [frames_dir.join("notes.png")]}));

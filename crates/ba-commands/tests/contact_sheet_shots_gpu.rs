@@ -82,7 +82,7 @@ fn shot_sheet_defaults_to_eevee_fast_and_reuses_tiles_exactly() {
     };
 
     let (cold, cold_img) = sheet(&mut ok, "cold", true);
-    assert_eq!(cold["preview_mode"], "eevee_fast", "{cold}");
+    assert_eq!(cold["preset"], "eevee_fast", "{cold}");
     assert_eq!(cold["engine"], "BLENDER_EEVEE", "{cold}");
     assert_eq!(cold["cache"]["tiles_rendered"], 3, "{cold}");
     let (warm, warm_img) = sheet(&mut ok, "warm", true);

@@ -1,5 +1,5 @@
 //! marker.* commands and per-shot contact sheets with the session tile cache. Cycles on the
-//! CPU (preview_mode scene), so it runs without a GPU.
+//! CPU (preset scene), so it runs without a GPU.
 //!
 //! The cache must never hand back a tile that differs from a fresh render: every reused sheet
 //! is compared with a cache=false render of the same state.
@@ -196,7 +196,7 @@ fn markers_define_shots_and_shot_sheets_reuse_only_unchanged_tiles() {
     assert_eq!(shots["skipped"][0]["reason"], "no camera bound");
 
     let sheet_args = |name: &str, cache: bool| {
-        json!({"shots": true, "preview_mode": "scene", "tile_width": W, "tile_height": H,
+        json!({"shots": true, "preset": "scene", "tile_width": W, "tile_height": H,
                "cols": 3, "border": BORDER, "label_position": "none", "cache": cache,
                "path": dir.join(format!("{name}.png"))})
     };
@@ -309,7 +309,7 @@ fn markers_define_shots_and_shot_sheets_reuse_only_unchanged_tiles() {
     // per_shot samples part centres, one row per shot.
     let multi = ok!(
         "render.contact_sheet",
-        json!({"shots": true, "per_shot": 2, "preview_mode": "scene", "tile_width": W, "tile_height": H})
+        json!({"shots": true, "per_shot": 2, "preset": "scene", "tile_width": W, "tile_height": H})
     );
     assert_eq!(multi["frames"], json!([3, 8, 14, 21, 26, 29]), "{multi}");
     assert_eq!(
