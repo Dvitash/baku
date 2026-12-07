@@ -884,7 +884,7 @@ dependencies = [
 [[package]]
 name = "psychoscript"
 version = "0.2.1"
-source = "git+https://github.com/anomalyco/psychoscript?rev=aae9ce908f7be337dece4172c1462a345637e05b#aae9ce908f7be337dece4172c1462a345637e05b"
+source = "git+https://github.com/anomalyco/psychoscript?rev=a93b715fb7f5cf0deb072fe5642027a8ee9b4983#a93b715fb7f5cf0deb072fe5642027a8ee9b4983"
 dependencies = [
  "icu_locale_core",
  "idna_adapter",

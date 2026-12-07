@@ -417,6 +417,82 @@ fn rna_runs_on_blenders_thread_while_computing() {
     });
 }
 
+/// bpy's spellings: collections by key and index, globalThis, bpy.data/context/ops as the same objects.
+#[test]
+fn bpy_spellings_work() {
+    shared_engine(false, |eng| {
+        if !rna_available() {
+            return;
+        }
+        let mut s = Session::new(eng);
+        let out = s.run(
+            r#"
+            for (const name of ["A", "Cube", "Z"]) C.scene.collection.objects.link(D.objects.new(name, D.meshes.new(name)));
+            const ob = D.objects["Cube"];
+            ob.modifiers.new("Sub", "SUBSURF");
+            globalThis.answer = 42;
+            const fail = (f) => { try { f(); return "no error"; } catch (e) { return [e.message, e.code]; } };
+            return {
+              same: [globalThis.D === D, globalThis.C === C, bpy.data === D, bpy.context === C],
+              answer, keyed: ob.name, first: D.objects[0].name, last: D.objects[-1].name,
+              missing: D.objects["nope"] === undefined, mod: [ob.modifiers[0].name, ob.modifiers["Sub"].levels],
+              names: [...D.objects].map((o) => o.name), len: D.objects.length,
+              attr: fail(() => { ob.locatoin = 1; }),
+              assign: fail(() => { D.objects["x"] = ob; })[0].includes("through their functions"),
+            };
+            "#,
+        );
+        assert_eq!(out["same"], json!([true, true, true, true]), "{out}");
+        assert_eq!(out["answer"], json!(42));
+        assert_eq!(out["keyed"], json!("Cube"));
+        assert_eq!(out["first"], json!("A"));
+        assert_eq!(out["last"], json!("Z"));
+        assert_eq!(out["missing"], json!(true));
+        assert_eq!(out["mod"], json!(["Sub", 1]));
+        assert_eq!(out["names"], json!(["A", "Cube", "Z"]));
+        assert_eq!(out["len"], json!(3));
+        assert_eq!(
+            out["attr"],
+            json!([
+                "'Object' object has no attribute 'locatoin' (did you mean 'location'? A new name this close to a property name is refused: it would silently become an ID property)",
+                "RNA_TYPE"
+            ])
+        );
+        assert_eq!(out["assign"], json!(true));
+    });
+}
+
+/// A bpy snippet ported with its spelling kept: data, a modifier, a keyframe and an operator.
+#[test]
+fn a_ported_bpy_snippet_runs() {
+    shared_engine(false, |eng| {
+        if !rna_available() {
+            return;
+        }
+        let mut s = Session::new(eng);
+        let out = s.run(
+            r#"
+            const mesh = bpy.data.meshes.new("Ported");
+            const obj = bpy.data.objects.new("Ported", mesh);
+            bpy.context.scene.collection.objects.link(obj);
+            obj.modifiers.new("Bevel", "BEVEL");
+            obj.location = [0, 0, 2];
+            obj.keyframe_insert("location", -1, 1);
+            const status = bpy.ops.mesh.primitive_cube_add({size: 1, location: [3, 0, 0]});
+            return {
+              status, poll: bpy.ops.object.mode_set.poll(), objects: bpy.data.objects.length,
+              added: bpy.data.objects["Cube"].location.toArray(), keyed: obj.animation_data !== null,
+            };
+            "#,
+        );
+        assert_eq!(out["status"], json!(["FINISHED"]), "{out}");
+        assert_eq!(out["poll"], json!(true));
+        assert_eq!(out["objects"], json!(2));
+        assert_eq!(out["added"], json!([3, 0, 0]));
+        assert_eq!(out["keyed"], json!(true));
+    });
+}
+
 /// Handles stay valid across what bpy's do: other IDs created and removed, mode switches, ba commands,
 /// evaluation, arrays growing; only the removal of their own data, or a reset, ends them, with an error.
 #[test]
@@ -531,9 +607,10 @@ fn function_results_and_evaluated_data_stay_valid() {
     });
 }
 
-/// A key that is not a property of the struct is never written silently to the wrapper: it raises.
+/// bpy's struct[key]: ID properties on IDs and pose bones, read and written by subscript, with the mapping
+/// methods; null removes one; a near-miss of a property name is refused instead of becoming one.
 #[test]
-fn unknown_keys_raise_instead_of_writing_nowhere() {
+fn id_properties_by_subscript() {
     shared_engine(false, |eng| {
         if !rna_available() {
             return;
@@ -541,12 +618,32 @@ fn unknown_keys_raise_instead_of_writing_nowhere() {
         let mut s = Session::new(eng);
         let out = s.run(
             r#"
-            const ob = D.objects.new("ext", null);
-            const fail = (f) => { try { f(); return "no error"; } catch (e) { return e.name; } };
-            return [fail(() => { ob["k"] = 0.5; }), fail(() => { ob.not_a_property = 1; }), fail(() => { ob.location.q = 1; }), ob.k];
+            const ob = D.objects.new("P", null); C.scene.collection.objects.link(ob);
+            ob["k"] = 0.5; ob["n"] = 2; ob["s"] = "hi"; ob["v"] = [1, 2.5, 3]; ob["b"] = true; ob["ref"] = D.objects.new("R", null);
+            ob["k"] = 1;
+            const out = {k: ob["k"], n: ob["n"], s: ob["s"], v: ob["v"], b: ob["b"], ref: ob["ref"].name, missing: ob["nope"] === undefined,
+                         keys: ob.keys(), get: ob.get("nope", 7)};
+            const fail = (f) => { try { f(); return "no error"; } catch (e) { return [e.name, e.code]; } };
+            out.typo = fail(() => { ob.locaton = [1, 2, 3]; });
+            out.popped = ob.pop("s");
+            ob["n"] = null;
+            out.after = ob.keys();
+            await ba.object.create({type: "armature", name: "Rig"});
+            await ba.armature.bones({object: "Rig", bones: [{name: "root", head: [0, 0, 0], tail: [0, 0, 1]}]});
+            C.view_layer.update();
+            const bone = D.objects["Rig"].pose.bones["root"];
+            bone["ctrl"] = 0.25;
+            out.pose = D.objects["Rig"].pose.bones[0]["ctrl"];
+            out.rna = (await ba.rna.get({path: 'objects["P"]["k"]'})).value;
+            return out;
             "#,
         );
-        assert_eq!(out, json!(["TypeError", "TypeError", "TypeError", null]));
+        assert_eq!(
+            out,
+            json!({"k": 1, "n": 2, "s": "hi", "v": [1, 2.5, 3], "b": true, "ref": "R", "missing": true,
+                   "keys": ["k", "n", "s", "v", "b", "ref"], "get": 7, "typo": ["TypeError", "RNA_TYPE"],
+                   "popped": "hi", "after": ["k", "v", "b", "ref"], "pose": 0.25, "rna": 1})
+        );
     });
 }
 

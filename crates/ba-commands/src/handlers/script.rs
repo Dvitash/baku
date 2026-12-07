@@ -135,10 +135,24 @@ mod vm {
     const PRELUDE: &str = r#"
 const __T = [];
 const __VP = new Map();
-function __wrap(e) { if (e === null || e === undefined || e < 0) return null; const o = Object.create(__proto(e % 65536)); o.__h = e; return Object.preventExtensions(o); }
+const __CK = [];
+const __CG = function (k) { const n = +k; const e = String(n) === k ? __rna.at(this.__h, n) : __rna.key(this.__h, k); return e < 0 ? undefined : __wrap(e); };
+const __CS = function (k) { throw new TypeError(this.__type + "['" + k + "'] = ...: collections are changed through their functions (new, link, remove, ...)"); };
+const __SG = function (k) { return __rna.pg(this.__h, k); };
+function __near(a, b) { if (Math.abs(a.length - b.length) > 2) return false; let p = Array.from({ length: b.length + 1 }, (_, j) => j); for (let i = 1; i <= a.length; i++) { const q = [i]; for (let j = 1; j <= b.length; j++) q[j] = Math.min(p[j] + 1, q[j - 1] + 1, p[j - 1] + (a[i - 1] === b[j - 1] ? 0 : 1)); p = q; } return p[b.length] <= 2; }
+const __SS = function (k, v) {
+  if (k.length > 3 && __rna.pg(this.__h, k) === undefined) { const m = this.__names.find((n) => __near(k, n)); if (m !== undefined) { const e = new TypeError("'" + this.__type + "' object has no attribute '" + k + "' (did you mean '" + m + "'? A new name this close to a property name is refused: it would silently become an ID property)"); e.code = "RNA_TYPE"; throw e; } }
+  __rna.ps(this.__h, k, __un(v));
+};
+function __wrap(e) { if (e === null || e === undefined || e < 0) return null; const t = e % 65536; const p = __proto(t); const c = __CK[t]; const o = __rna.hi(p, c ? __CG : __SG, c ? __CS : __SS); Object.defineProperty(o, "__h", { value: e }); return o; }
 function __un(v) { if (v !== null && typeof v === "object" && v.__o !== undefined) return v.toArray(); return v; }
 function __kind(a) { const n = a && a.constructor ? a.constructor.name : ""; const k = { Int32Array: 0, Int16Array: 1, Float64Array: 4, Float32Array: 5, Uint8Array: 6, Uint16Array: 7, BigInt64Array: 8, BigUint64Array: 9, Int8Array: 10 }[n]; if (k === undefined) { throw new TypeError("foreach_get/foreach_set take a typed array, got " + (n || typeof a)); } return k; }
 const __SB = {
+  get(k, d) { const v = __rna.pg(this.__h, String(k)); return v === undefined ? (d === undefined ? null : d) : v; },
+  keys() { return JSON.parse(__rna.pk(this.__h)); },
+  values() { return this.keys().map((k) => __rna.pg(this.__h, k)); },
+  items() { return this.keys().map((k) => [k, __rna.pg(this.__h, k)]); },
+  pop(k, d) { const v = __rna.pg(this.__h, String(k)); if (v === undefined) { if (d === undefined) { const e = new Error("KeyError: '" + k + "'"); e.code = "RNA_TYPE"; throw e; } return d; } __rna.ps(this.__h, String(k), null); return v; },
   keyframe_insert(data_path, index, frame) { if (index !== null && typeof index === "object") { frame = index.frame; index = index.index; } __rna.kf(this.__h, data_path, index === undefined ? -1 : index, frame === undefined ? null : frame); return true; },
   toString() { return "<" + this.__type + ">"; },
 };
@@ -179,6 +193,8 @@ function __proto(t) {
   const known = __T[t]; if (known !== undefined) { return known; }
   const info = JSON.parse(__rna.type(t));
   const p = Object.create(info.coll ? __CB : __SB);
+  __CK[t] = info.coll;
+  p.__names = info.props.map((d) => d[0]);
   p.__type = info.coll ? (info.name || info.item + " collection") : info.name;
   info.props.forEach((d, i) => {
     const kind = d[1]; const len = d[2]; let get;
@@ -193,8 +209,16 @@ function __proto(t) {
   });
   __T[t] = p; return p;
 }
+__rna.global("__wrap", __wrap);
 __rna.global("D", __wrap(__rna.root(0)));
 __rna.global("C", __wrap(__rna.root(1)));
+__rna.global("globalThis", __rna.hi(Object.prototype, __rna.gget, __rna.gset));
+const __OM = new Map();
+function __nm(v) { return v !== null && typeof v === "object" && v.__h !== undefined ? v.name : Array.isArray(v) ? v.map(__nm) : v; }
+function __names(o) { if (o === undefined || o === null) return null; const r = {}; for (const k of Object.keys(o)) { r[k] = __nm(o[k]); } return JSON.stringify(r); }
+function __opfn(id) { const f = function (kw, override) { return __rna.op(id, __names(kw === undefined ? {} : kw), __names(override)); }; f.poll = function () { return __rna.op(id, null, null); }; return f; }
+function __opmod(m) { let o = __OM.get(m); if (o === undefined) { const fns = new Map(); o = __rna.hi(Object.prototype, function (n) { let f = fns.get(n); if (f === undefined) { f = __opfn(m + "." + n); fns.set(n, f); } return f; }, undefined); __OM.set(m, o); } return o; }
+__rna.global("bpy", Object.freeze({ data: D, context: C, ops: __rna.hi(Object.prototype, __opmod, undefined) }));
 "#;
 
     fn prelude() -> &'static str {
@@ -1767,8 +1791,15 @@ return { step };
     type Direct = for<'a> fn(&mut HostCtx<'a>, Args<'a>) -> Result<Val<'a>, Val<'a>>;
 
     fn rna_functions() -> HostValue {
-        let functions: [(&str, Direct); 14] = [
+        let functions: [(&str, Direct); 21] = [
+            ("pg", rna_idprop_get),
+            ("ps", rna_idprop_set),
+            ("pk", rna_idprop_keys),
             ("global", rna_global),
+            ("hi", rna_host_items),
+            ("gget", rna_global_get),
+            ("gset", rna_global_set),
+            ("op", rna_operator),
             ("type", rna_type),
             ("root", rna_root),
             ("get", rna_get),
@@ -1963,6 +1994,118 @@ return { step };
         let name = text_arg(cx, &args, 0)?;
         cx.set_global(&name, args.get(1))?;
         Ok(Val::undefined())
+    }
+
+    /// struct[key]: the ID property, or undefined when there is none.
+    fn rna_idprop_get<'a>(cx: &mut HostCtx<'a>, args: Args<'a>) -> Result<Val<'a>, Val<'a>> {
+        let h = number(cx, &args, 0)?;
+        let key = text_arg(cx, &args, 1)?;
+        let value = shim(cx, rna::idprop_get(h, &key))?;
+        match value.tag {
+            rna::NONE => Ok(Val::undefined()),
+            // An ID reference: the struct object, made as the prelude makes every one.
+            rna::HANDLE => {
+                let wrap = cx.get_global("__wrap")?;
+                cx.call(wrap, Val::undefined(), &[Val::num(value.num)])
+            }
+            _ => Ok(out_value(cx, &value)),
+        }
+    }
+
+    /// struct[key] = value: sets the ID property; null removes it.
+    fn rna_idprop_set<'a>(cx: &mut HostCtx<'a>, args: Args<'a>) -> Result<Val<'a>, Val<'a>> {
+        let h = number(cx, &args, 0)?;
+        let key = text_arg(cx, &args, 1)?;
+        let mut owned = Owned::default();
+        let value = match in_value(cx, args.get(2), &mut owned) {
+            Ok(value) if value.tag != rna::UNSET => value,
+            Ok(_) => {
+                return Err(rna_error(
+                    cx,
+                    "cannot assign undefined to an ID property; null removes it",
+                ));
+            }
+            Err(want) => return Err(rna_error(cx, &format!("expected {want}"))),
+        };
+        shim(cx, rna::idprop_set(h, &key, &value))?;
+        Ok(Val::undefined())
+    }
+
+    fn rna_idprop_keys<'a>(cx: &mut HostCtx<'a>, args: Args<'a>) -> Result<Val<'a>, Val<'a>> {
+        let h = number(cx, &args, 0)?;
+        let keys = shim(cx, rna::idprop_keys(h))?;
+        Ok(cx.string(&keys))
+    }
+
+    fn rna_host_items<'a>(cx: &mut HostCtx<'a>, args: Args<'a>) -> Result<Val<'a>, Val<'a>> {
+        cx.host_items(args.get(0), args.get(1), args.get(2))
+    }
+
+    /// globalThis: its keys are the globals.
+    fn rna_global_get<'a>(cx: &mut HostCtx<'a>, args: Args<'a>) -> Result<Val<'a>, Val<'a>> {
+        let name = text_arg(cx, &args, 0)?;
+        cx.get_global(&name)
+    }
+
+    fn rna_global_set<'a>(cx: &mut HostCtx<'a>, args: Args<'a>) -> Result<Val<'a>, Val<'a>> {
+        let name = text_arg(cx, &args, 0)?;
+        cx.set_global(&name, args.get(1))?;
+        Ok(Val::undefined())
+    }
+
+    /// bpy.ops.<module>.<op>(kwargs, override): ops.call, run now. Its status as an array of strings (bpy gives a
+    /// set); a failed poll throws, as bpy does. kwargs null: only the poll (op.poll()), whether it can run.
+    fn rna_operator<'a>(cx: &mut HostCtx<'a>, args: Args<'a>) -> Result<Val<'a>, Val<'a>> {
+        let op = text_arg(cx, &args, 0)?;
+        let parse = |cx: &mut HostCtx<'a>, index: usize| -> Option<Value> {
+            cx.text(args.get(index))
+                .and_then(|t| serde_json::from_str(&t).ok())
+        };
+        if args.get(1).is_null() {
+            let polled = with_session(|ctx, _| ctx.engine.op_poll(&op));
+            return match polled {
+                Some(Ok(can_run)) => Ok(Val::bool(can_run)),
+                Some(Err(e)) => Err(cx.error(&format!("bpy.ops.{op}: {}", e.message))),
+                None => Err(cx.error("bpy.ops: the session is no longer serving this script")),
+            };
+        }
+        let mut params = json!({"op": op, "args": parse(cx, 1).unwrap_or_else(|| json!({}))});
+        if let Some(override_) = parse(cx, 2) {
+            params["context_override"] = override_;
+        }
+        let result = with_session(|ctx, stats| {
+            note_rna_writes(ctx);
+            let result = self::call(ctx, "ops.call", params, None, stats);
+            rna::sync(true);
+            result
+        });
+        let value = match result {
+            Some(Ok(value)) => value,
+            Some(Err(error)) => {
+                let thrown = cx.error(&format!("bpy.ops.{op}: {}", error.message));
+                let code = cx.string(error.code.as_str());
+                let _ = cx.set(thrown, "code", code);
+                return Err(thrown);
+            }
+            None => return Err(cx.error("bpy.ops: the session is no longer serving this script")),
+        };
+        if value.get("polled").and_then(Value::as_bool) == Some(false) {
+            let thrown = cx.error(&format!(
+                "Operator bpy.ops.{op}.poll() failed, context is incorrect"
+            ));
+            let code = cx.string("RNA_CALL");
+            let _ = cx.set(thrown, "code", code);
+            return Err(thrown);
+        }
+        let status: Vec<Val<'a>> = value
+            .get("status")
+            .and_then(Value::as_array)
+            .into_iter()
+            .flatten()
+            .filter_map(Value::as_str)
+            .map(|s| cx.string(s))
+            .collect();
+        Ok(cx.array(&status))
     }
 
     fn rna_type<'a>(cx: &mut HostCtx<'a>, args: Args<'a>) -> Result<Val<'a>, Val<'a>> {

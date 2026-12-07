@@ -6,7 +6,8 @@ the CLI (`ba render.frame --frame 12`), MCP tools (dots become _: render_frame) 
 scripts, `await ba.render.frame({frame: 12})`.
 
 Which layer
-  Build and edit in a script with D and C (bpy.data and bpy.context, on Blender's thread):
+  Build and edit in a script with bpy (bpy.data, bpy.context, bpy.ops; D and C are bpy.data and
+  bpy.context), on Blender's thread:
   D.meshes.new, D.objects.new, C.scene.collection.objects.link, ob.location = [0, 0, 1],
   ob.modifiers.new, tree.nodes.new / tree.links.new, ob.keyframe_insert, and
   coll.foreach_get / foreach_set with typed arrays for bulk data (vertices, weights).
@@ -70,13 +71,16 @@ Long work, sessions, GPU
   Renders wait for a GPU slot themselves. Stop sessions you started: ba daemon stop
   --session NAME.
 
-Scripts versus bpy
+Scripts versus bpy (same spelling otherwise: coll['name'], coll[0], ob['prop'], bpy.ops.x.y(...))
   bpy                          here
-  coll['name']                 coll.get('name') (null when missing)
+  coll['missing'] KeyError     undefined
+  ob['k'] = 2.0 (FLOAT)        2 is INT for a new property (one number type); an existing FLOAT stays FLOAT
+  del ob['k']                  ob['k'] = null
+  ob.typo = v AttributeError   makes an ID property, unless it is near a property name (refused)
   ob.location (Vector)         ob.location writes through; .toArray() copies
-  2.0 for a float property     a new custom property needs {value: 2, type: 'FLOAT'}
+  bpy.ops.x.y(k=v) {'FINISHED'} bpy.ops.x.y({k: v}, override) gives ['FINISHED']; Python ones refused
+  temp_override(...)           the override object of the operator call: {active_object: ob, ...}
   Image.save, library load     refused: save and render with ba commands
-  bpy.ops.x.y(...)             ba.ops.call (operators that run Python are refused)
   A text that looks like JSON stays a string.
 
 Find more

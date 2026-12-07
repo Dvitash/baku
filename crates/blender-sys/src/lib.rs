@@ -1325,6 +1325,52 @@ pub mod rna {
         fns().is_some()
     }
 
+    /// ID property access (bpy's struct[key]), present in newer libraries.
+    struct IdProps {
+        get: unsafe extern "C" fn(u64, *const c_char, *mut Value) -> c_int,
+        set: unsafe extern "C" fn(u64, *const c_char, *const Value) -> c_int,
+        keys: unsafe extern "C" fn(u64, *mut *const c_char) -> c_int,
+    }
+
+    fn idprops() -> Result<&'static IdProps> {
+        static FNS: OnceLock<Option<IdProps>> = OnceLock::new();
+        // SAFETY: each field's type is the signature ba_shim.h declares for its symbol.
+        let fns = FNS.get_or_init(|| unsafe {
+            Some(IdProps {
+                get: sym(c"ba_rna_idprop_get")?,
+                set: sym(c"ba_rna_idprop_set")?,
+                keys: sym(c"ba_rna_idprop_keys")?,
+            })
+        });
+        fns.as_ref().ok_or_else(|| ShimError {
+            code: BA_ERR_INVALID_STATE,
+            message: "this libblender_agent has no ID property access (struct[key]): restart the daemon once a newer library is installed".into(),
+        })
+    }
+
+    /// The ID property key of a struct (NONE when it has none).
+    pub fn idprop_get(h: f64, key: &str) -> Result<Value> {
+        let key = cstring(key)?;
+        let mut out = Value::default();
+        check(unsafe { (idprops()?.get)(handle(h), key.as_ptr(), &mut out) })?;
+        Ok(out)
+    }
+
+    /// Set, or with NONE remove, the ID property key of a struct.
+    pub fn idprop_set(h: f64, key: &str, value: &Value) -> Result<()> {
+        let key = cstring(key)?;
+        check(unsafe { (idprops()?.set)(handle(h), key.as_ptr(), value) })
+    }
+
+    /// The names of a struct's ID properties, as a JSON array.
+    pub fn idprop_keys(h: f64) -> Result<String> {
+        let mut out: *const c_char = std::ptr::null();
+        check(unsafe { (idprops()?.keys)(handle(h), &mut out) })?;
+        Ok(unsafe { CStr::from_ptr(out) }
+            .to_string_lossy()
+            .into_owned())
+    }
+
     /// The kind of the last failure (RNA_REMOVED, RNA_READ_ONLY, RNA_TYPE, RNA_CALL, RNA_DENIED,
     /// RNA_THREAD, RNA_INVALID); RNA_ERROR from a library that does not tell.
     pub fn error_code() -> String {

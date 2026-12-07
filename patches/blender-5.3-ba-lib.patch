@@ -3757,10 +3757,10 @@ index 00000000..f782aa7d
 +}  // extern "C"
 diff --git a/source/creator/ba_shim.h b/source/creator/ba_shim.h
 new file mode 100644
-index 00000000..3cd98934
+index 00000000..97d5203a
 --- /dev/null
 +++ b/source/creator/ba_shim.h
-@@ -0,0 +1,265 @@
+@@ -0,0 +1,270 @@
 +/* SPDX-FileCopyrightText: 2026 blender-agent contributors
 + * SPDX-License-Identifier: GPL-3.0-or-later
 + *
@@ -4014,6 +4014,11 @@ index 00000000..3cd98934
 +/* foreach_get / foreach_set: raw_type is RNA's RawPropertyType, count elements of buf. */
 +BA_API int32_t ba_rna_foreach(
 +    uint64_t handle, const char *attr, int32_t set, void *buf, int32_t raw_type, uint32_t count);
++/* bpy's struct[key]: an ID property by name. get gives NONE when there is none (groups and lists are
++ * refused); set with NONE removes it; keys gives the names as a JSON array (valid until the next call). */
++BA_API int32_t ba_rna_idprop_get(uint64_t handle, const char *key, BaRnaValue *out);
++BA_API int32_t ba_rna_idprop_set(uint64_t handle, const char *key, const BaRnaValue *value);
++BA_API int32_t ba_rna_idprop_keys(uint64_t handle, const char **out_json);
 +BA_API int32_t ba_rna_keyframe_insert(
 +    uint64_t handle, const char *data_path, int32_t index, double frame, int32_t use_frame);
 +
@@ -9383,10 +9388,10 @@ index 00000000..b8361553
 +}  // extern "C"
 diff --git a/source/creator/ba_shim_rna.cc b/source/creator/ba_shim_rna.cc
 new file mode 100644
-index 00000000..765d86ae
+index 00000000..16237361
 --- /dev/null
 +++ b/source/creator/ba_shim_rna.cc
-@@ -0,0 +1,1582 @@
+@@ -0,0 +1,1773 @@
 +/* SPDX-FileCopyrightText: 2026 blender-agent contributors
 + * SPDX-License-Identifier: GPL-3.0-or-later
 + *
@@ -10969,6 +10974,197 @@ index 00000000..765d86ae
 +  }
 +  return BA_OK;
 +}
++
++/** bpy's struct[key]: the ID property named key, as a value; NONE when there is none. */
++BA_API int32_t ba_rna_idprop_get(uint64_t handle, const char *key, BaRnaValue *out)
++{
++  *out = {};
++  Handle *h = resolve(handle);
++  if (!h) {
++    return BA_ERR_INVALID_STATE;
++  }
++  PointerRNA ptr = target_ptr(*h);
++  if (!ptr.type || !RNA_struct_idprops_check(ptr.type)) {
++    return BA_OK;
++  }
++  IDProperty *group = RNA_struct_idprops(&ptr, false);
++  IDProperty *p = group ? IDP_GetPropertyFromGroup(group, key) : nullptr;
++  if (!p) {
++    return BA_OK;
++  }
++  switch (p->type) {
++    case IDP_INT:
++    case IDP_FLOAT:
++    case IDP_DOUBLE:
++    case IDP_BOOLEAN:
++    case IDP_STRING:
++      value_from_prop(ba_creator_context(), &ptr, reinterpret_cast<PropertyRNA *>(p), -1, out);
++      return BA_OK;
++    case IDP_ARRAY:
++      if (ELEM(p->subtype, IDP_INT, IDP_FLOAT, IDP_DOUBLE, IDP_BOOLEAN)) {
++        value_from_prop(ba_creator_context(), &ptr, reinterpret_cast<PropertyRNA *>(p), -1, out);
++        return BA_OK;
++      }
++      break;
++    case IDP_ID:
++      if (ID *id = IDP_ID_get(p)) {
++        out->tag = BA_RNA_HANDLE;
++        out->num = encode(add_handle(make_handle(RNA_id_pointer_create(id), -1)));
++      }
++      return BA_OK;
++    default:
++      break;
++  }
++  fail(type_name(*h) + "['" + key + "']: ID properties of this kind (groups, lists) are not supported yet");
++  return BA_ERR_INVALID_ARG;
++}
++
++/** bpy's struct[key] = value: sets, or with NONE removes, the ID property named key. An existing property
++ * keeps its type where the value fits it (a FLOAT stays FLOAT for whole numbers); otherwise it is replaced. */
++BA_API int32_t ba_rna_idprop_set(uint64_t handle, const char *key, const BaRnaValue *value)
++{
++  Handle *h = resolve(handle);
++  if (!h) {
++    return BA_ERR_INVALID_STATE;
++  }
++  PointerRNA ptr = target_ptr(*h);
++  if (!ptr.type || !RNA_struct_idprops_check(ptr.type) || denied_write(ptr.type)) {
++    fail(type_name(*h) + "['" + key + "'] = ...: '" + type_name(*h) +
++         "' has no attribute '" + key + "' and does not support ID properties");
++    return BA_ERR_INVALID_ARG;
++  }
++  if (std::strlen(key) >= MAX_IDPROP_NAME) {
++    fail(std::string("ID property names are at most ") + std::to_string(MAX_IDPROP_NAME - 1) +
++         " bytes: '" + key + "'");
++    return BA_ERR_INVALID_ARG;
++  }
++  IDProperty *group = RNA_struct_idprops(&ptr, true);
++  IDProperty *existing = IDP_GetPropertyFromGroup(group, key);
++  const BaRnaValue &v = *value;
++  IDProperty *made = nullptr;
++  IDPropertyTemplate t = {0};
++  switch (v.tag) {
++    case BA_RNA_NONE:
++      if (existing) {
++        IDP_FreeFromGroup(group, existing);
++      }
++      break;
++    case BA_RNA_BOOL:
++      if (existing && existing->type == IDP_BOOLEAN) {
++        IDP_bool_set(existing, v.num != 0.0);
++      }
++      else {
++        t.i = v.num != 0.0;
++        made = IDP_New(IDP_BOOLEAN, &t, key);
++      }
++      break;
++    case BA_RNA_NUMBER:
++      if (existing && existing->type == IDP_DOUBLE) {
++        IDP_double_set(existing, v.num);
++      }
++      else if (existing && existing->type == IDP_FLOAT) {
++        IDP_float_set(existing, float(v.num));
++      }
++      else if (existing && existing->type == IDP_INT && v.num == std::floor(v.num)) {
++        IDP_int_set(existing, int(v.num));
++      }
++      else if (v.num == std::floor(v.num) && std::fabs(v.num) < 2147483648.0) {
++        t.i = int(v.num);
++        made = IDP_New(IDP_INT, &t, key);
++      }
++      else {
++        t.d = v.num;
++        made = IDP_New(IDP_DOUBLE, &t, key);
++      }
++      break;
++    case BA_RNA_STRING:
++      if (existing && existing->type == IDP_STRING) {
++        IDP_AssignString(existing, v.str);
++      }
++      else {
++        t.string.str = v.str;
++        t.string.len = int(std::strlen(v.str) + 1);
++        t.string.subtype = IDP_STRING_SUB_UTF8;
++        made = IDP_New(IDP_STRING, &t, key);
++      }
++      break;
++    case BA_RNA_ARRAY:
++    case BA_RNA_BOOL_ARRAY: {
++      bool whole = v.tag == BA_RNA_BOOL_ARRAY ||
++                   !(existing && existing->type == IDP_ARRAY &&
++                     ELEM(existing->subtype, IDP_FLOAT, IDP_DOUBLE));
++      for (int i = 0; whole && i < v.len; i++) {
++        whole = v.arr[i] == std::floor(v.arr[i]);
++      }
++      t.array.len = v.len;
++      t.array.type = whole ? IDP_INT : IDP_DOUBLE;
++      made = IDP_New(IDP_ARRAY, &t, key);
++      for (int i = 0; i < v.len; i++) {
++        if (whole) {
++          static_cast<int *>(IDP_array_voidp_get(made))[i] = int(v.arr[i]);
++        }
++        else {
++          static_cast<double *>(IDP_array_voidp_get(made))[i] = v.arr[i];
++        }
++      }
++      break;
++    }
++    case BA_RNA_HANDLE: {
++      Handle *target = resolve(decode(v.num));
++      h = &g_handles[handle];
++      if (!target) {
++        return BA_ERR_INVALID_STATE;
++      }
++      if (target->coll || !target->ptr.type || !RNA_struct_is_ID(target->ptr.type) ||
++          !is_main_id(target->ptr))
++      {
++        fail(type_name(*h) + "['" + key + "'] = ...: only data-blocks (IDs) can be stored, not " +
++             type_name(*target));
++        return BA_ERR_INVALID_ARG;
++      }
++      t.id = static_cast<ID *>(target->ptr.data);
++      made = IDP_New(IDP_ID, &t, key);
++      break;
++    }
++    default:
++      fail(type_name(*h) + "['" + key + "'] = ...: expected a number, boolean, string, array, data-block or null");
++      return BA_ERR_INVALID_ARG;
++  }
++  if (made) {
++    if (existing) {
++      IDP_FreeFromGroup(group, existing);
++    }
++    IDP_AddToGroup(group, made);
++  }
++  if (ptr.owner_id) {
++    DEG_id_tag_update(ptr.owner_id, ID_RECALC_PARAMETERS);
++  }
++  g_mutated = true;
++  return BA_OK;
++}
++
++/** The names of a struct's ID properties, as a JSON array (valid until the next call). */
++BA_API int32_t ba_rna_idprop_keys(uint64_t handle, const char **out_json)
++{
++  Handle *h = resolve(handle);
++  if (!h) {
++    return BA_ERR_INVALID_STATE;
++  }
++  PointerRNA ptr = target_ptr(*h);
++  IDProperty *group = (ptr.type && RNA_struct_idprops_check(ptr.type)) ?
++                          RNA_struct_idprops(&ptr, false) :
++                          nullptr;
++  g_str = "[";
++  if (group) {
++    for (const IDProperty &p : group->data.group) {
++      g_str += (g_str.size() > 1 ? "," : "") + json_escape(p.name);
++    }
++  }
++  g_str += "]";
++  *out_json = g_str.c_str();
++  return BA_OK;
++}
++
 diff --git a/source/creator/ba_shim_scene.cc b/source/creator/ba_shim_scene.cc
 new file mode 100644
 index 00000000..6f95533e
