@@ -363,9 +363,13 @@ fn subcommand_help(command: &str, first: Option<&String>) -> Option<&'static str
             "after the first failure. Exit 2 if a line was rejected locally, 1 if any failed.\n"
         ),
         "script" => concat!(
-            "Usage: ba script <FILE | -> [--params OBJ] [--timeout_ms N]\n\n",
+            "Usage: ba script <FILE | -> [--params OBJ] [--module-paths DIR:DIR] [--root DIR]\n",
+            "                 [--timeout_ms N]\n\n",
             "Run a JavaScript file (or stdin) with script.run in the session's daemon and\n",
-            "print its result; ba describe script.run --full shows the program's globals.\n"
+            "print its result; ba describe script.run --full shows the program's globals. FILE's\n",
+            "relative imports resolve next to it and errors name it. --module-paths takes a\n",
+            "path list like BLENDER_AGENT_SCRIPT_MODULE_PATHS (or a JSON array); relative\n",
+            "paths are made absolute.\n"
         ),
         "commands" => {
             "Usage: ba commands [--json] [--category NAME]\n\nList every command with its category and summary.\n"
@@ -404,6 +408,16 @@ fn script_invocation(rest: Vec<String>) -> Result<Invocation, CliError> {
     while let Some(token) = tokens.next() {
         if source.is_none() && (token == "-" || !token.starts_with('-')) {
             source = Some(token);
+        } else if let Some(key) = path_flag(&token) {
+            // Directories for the daemon, which has its own working directory.
+            let value = match token.split_once('=') {
+                Some((_, value)) => Some(value.to_string()),
+                None => tokens.next(),
+            };
+            let Some(value) = value else {
+                return Err(CliError::validation(format!("--{key} needs a value")));
+            };
+            args.push(format!("--{key}={}", path_value(key, &value)?));
         } else {
             // A flag takes the next token as its value, unless that is the program
             // (a bare boolean flag before the file or -).
@@ -432,11 +446,60 @@ fn script_invocation(rest: Vec<String>) -> Result<Invocation, CliError> {
             })?
         };
         args.insert(0, format!("--code={code}"));
+        if source != "-" {
+            let path = absolute(&source);
+            let path = std::fs::canonicalize(&path).unwrap_or(path);
+            args.insert(1, format!("--path={}", path.display()));
+        }
     }
     Ok(Invocation::Run {
         cmd: "script.run".to_string(),
         args,
     })
+}
+
+/// script.run's directory flags: --module-paths / --module_paths and --root.
+fn path_flag(token: &str) -> Option<&'static str> {
+    match token.split_once('=').map_or(token, |(name, _)| name) {
+        "--module-paths" | "--module_paths" => Some("module_paths"),
+        "--root" => Some("root"),
+        _ => None,
+    }
+}
+
+/// --root DIR, or --module-paths as a path list (the platform separator) or a JSON array,
+/// with relative paths made absolute.
+fn path_value(key: &str, value: &str) -> Result<String, CliError> {
+    if key == "root" {
+        return Ok(absolute(value).display().to_string());
+    }
+    let list: Vec<String> = if value.trim_start().starts_with('[') {
+        serde_json::from_str(value).map_err(|error| {
+            CliError::validation(format!("--module-paths: {error}"))
+                .with_hint("Pass a path list (a:b) or a JSON array of strings.")
+        })?
+    } else {
+        std::env::split_paths(value)
+            .filter(|path| !path.as_os_str().is_empty())
+            .map(|path| path.to_string_lossy().into_owned())
+            .collect()
+    };
+    let list: Vec<String> = list
+        .iter()
+        .map(|path| absolute(path).display().to_string())
+        .collect();
+    Ok(serde_json::to_string(&list).unwrap_or_default())
+}
+
+fn absolute(path: &str) -> std::path::PathBuf {
+    let path = ba_protocol::platform::expand_home(path);
+    if path.is_absolute() {
+        path
+    } else {
+        std::env::current_dir()
+            .map(|dir| dir.join(&path))
+            .unwrap_or(path)
+    }
 }
 
 fn default_subcommand(command: &str) -> &'static str {
@@ -811,10 +874,31 @@ mod tests {
         let file = path.to_string_lossy().to_string();
         let parsed = parsed_for(&["script", &file, "--timeout_ms", "50"]);
         let flag_first = parsed_for(&["script", "--background", &file]);
+        let with_paths = parsed_for(&["script", &file, "--module-paths", "/k1:rel/k2", "--root=r"]);
+        let path_flag = format!("--path={}", std::fs::canonicalize(&path).unwrap().display());
         std::fs::remove_file(&path).ok();
+        let cwd = std::env::current_dir().unwrap();
+        match with_paths.invocation {
+            Invocation::Run { args, .. } => {
+                assert_eq!(
+                    args[2..],
+                    [
+                        format!(
+                            "--module_paths={}",
+                            serde_json::json!(["/k1", cwd.join("rel/k2")])
+                        ),
+                        format!("--root={}", cwd.join("r").display()),
+                    ]
+                );
+            }
+            other => panic!("expected script.run, got {other:?}"),
+        }
         match flag_first.invocation {
             Invocation::Run { args, .. } => {
-                assert_eq!(args, vec!["--code=return 1 + 1 // a=b", "--background"]);
+                assert_eq!(
+                    args,
+                    vec!["--code=return 1 + 1 // a=b", &path_flag, "--background"]
+                );
             }
             other => panic!("expected script.run, got {other:?}"),
         }
@@ -823,7 +907,12 @@ mod tests {
                 assert_eq!(cmd, "script.run");
                 assert_eq!(
                     args,
-                    vec!["--code=return 1 + 1 // a=b", "--timeout_ms", "50"]
+                    vec![
+                        "--code=return 1 + 1 // a=b",
+                        &path_flag,
+                        "--timeout_ms",
+                        "50"
+                    ]
                 );
             }
             other => panic!("expected script.run, got {other:?}"),

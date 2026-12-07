@@ -184,3 +184,53 @@ fn import_chain_errors_cache_and_isolation() {
         let _ = fs::remove_dir_all(&outside);
     });
 }
+
+#[test]
+fn the_entry_file_imports_next_to_it_and_names_itself_in_errors() {
+    shared_engine(false, |eng| {
+        let mut s = Session::new(eng);
+        let root = temp_dir("entry");
+        fs::create_dir_all(root.join("lib")).unwrap();
+        fs::write(root.join("lib/x.js"), "export const x = () => 'x';\n").unwrap();
+        let main = root.join("main.js");
+        let code = "import { x } from './lib/x.js';\nreturn x();";
+        fs::write(&main, code).unwrap();
+        // No module paths: the entry file's directory serves its relative imports.
+        let out = s
+            .call("script.run", json!({"code": code, "path": main}))
+            .unwrap();
+        assert_eq!(out["result"], json!("x"), "{out}");
+        // Without path, inline code has no module paths, as before.
+        let err = s.call("script.run", json!({"code": code})).unwrap_err();
+        assert!(err.message.contains("no module paths"), "{err:?}");
+
+        let err = s
+            .call(
+                "script.run",
+                json!({"code": "const a = 1;\nnull.boom;", "path": main}),
+            )
+            .unwrap_err();
+        assert!(
+            err.message.starts_with(&format!("{}:2:", main.display())),
+            "{err:?}"
+        );
+        assert_eq!(
+            err.details.as_ref().unwrap()["file"],
+            json!(main),
+            "{err:?}"
+        );
+        // Still confined: '..' out of the entry's directory is refused.
+        let err = s
+            .call(
+                "script.run",
+                json!({"code": "import a from '../a.js';", "path": main}),
+            )
+            .unwrap_err();
+        assert_eq!(err.code.as_str(), "VALIDATION_ERROR", "{err:?}");
+        let err = s
+            .call("script.run", json!({"code": "1", "path": "relative.js"}))
+            .unwrap_err();
+        assert_eq!(err.code.as_str(), "VALIDATION_ERROR", "{err:?}");
+        let _ = fs::remove_dir_all(&root);
+    });
+}

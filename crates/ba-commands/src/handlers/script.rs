@@ -526,8 +526,34 @@ __rna.global("C", __wrap(__rna.root(1)));
             .with_hint("Raise config.script_max_source_bytes, or split the program into modules (module_paths).")
             .with_details(json!({"bytes": code.len(), "script_max_source_bytes": max_source})));
         }
-        let roots = module_roots(params, ctx.config)?;
-        let code = crate::handlers::script_modules::rewrite(&code, None, &roots, false)
+        // The program's own file: errors name it, and its directory is a module root for its
+        // relative imports.
+        let entry = match params.get("path").and_then(Value::as_str) {
+            Some(path) => {
+                let path = ba_protocol::platform::expand_home(path);
+                let canonical = path
+                    .is_absolute()
+                    .then(|| std::fs::canonicalize(&path).ok())
+                    .flatten()
+                    .filter(|p| p.is_file())
+                    .ok_or_else(|| {
+                        CommandError::new(
+                            ErrorCode::ValidationError,
+                            format!("script.run: path '{}' is not an absolute path to a readable file", path.display()),
+                        )
+                        .with_hint("path names the program's file (ba script FILE sends it); code still carries the program.")
+                    })?;
+                Some(canonical)
+            }
+            None => None,
+        };
+        let mut roots = module_roots(params, ctx.config)?;
+        if let Some(dir) = entry.as_deref().and_then(std::path::Path::parent)
+            && !roots.0.iter().any(|root| root == dir)
+        {
+            roots.0.push(dir.to_path_buf());
+        }
+        let code = crate::handlers::script_modules::rewrite(&code, entry.as_deref(), &roots, false)
             .map_err(|message| {
                 CommandError::new(ErrorCode::ValidationError, format!("script.run: {message}"))
                     .with_hint("Imports load files under module_paths (or config.script_module_paths): import './x.js' or 'dir/x.js', never an absolute path or one leaving them.")
@@ -591,6 +617,10 @@ __rna.global("C", __wrap(__rna.root(1)));
                 .and_then(Value::as_bool)
                 .unwrap_or(false),
             max_result_bytes: super::max_result_bytes(params) as usize,
+            program: entry
+                .as_ref()
+                .map(|path| path.to_string_lossy().into_owned())
+                .unwrap_or_else(|| "<program>".into()),
         };
         let started = Instant::now();
         // An older library has no RNA binding: the program runs without D and C.
@@ -708,6 +738,8 @@ __rna.global("C", __wrap(__rna.root(1)));
         detail: bool,
         full_result: bool,
         max_result_bytes: usize,
+        /// The program's name in errors: its file, else <program>.
+        program: String,
     }
 
     fn save_scene(
@@ -2178,8 +2210,8 @@ return { step };
                 let file_at = module_location(&message);
                 let at = match (&file_at, location) {
                     (Some((file, line, column)), _) => format!("{file}:{line}:{column}"),
-                    (None, Some((line, column))) => format!("<program>:{line}:{column}"),
-                    (None, None) => "<program>".to_string(),
+                    (None, Some((line, column))) => format!("{}:{line}:{column}", shape.program),
+                    (None, None) => shape.program.clone(),
                 };
                 // One line: the message without its stack (the stack goes in details).
                 let first_line = message.lines().next().unwrap_or("").trim().to_string();
@@ -2192,7 +2224,7 @@ return { step };
                     details["line"] = json!(line);
                     details["column"] = json!(column);
                 } else if let Some((line, column)) = location {
-                    details["file"] = json!("<program>");
+                    details["file"] = json!(shape.program);
                     details["line"] = json!(line);
                     details["column"] = json!(column);
                 }
@@ -2204,7 +2236,7 @@ return { step };
                     .skip(1)
                     .map(str::trim)
                     .filter(|l| !l.is_empty())
-                    .map(|l| program_frame(l, "<program>"))
+                    .map(|l| program_frame(l, &shape.program))
                     .collect();
                 if !stack.is_empty() {
                     details["stack"] = json!(stack);

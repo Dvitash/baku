@@ -56,6 +56,10 @@ pub fn specs() -> Vec<CommandSpec> {
                     "items": {"type": "string"},
                     "description": "Read-only directories to import module files from; defaults to config.script_module_paths."
                 },
+                "path": {
+                    "type": "string",
+                    "description": "Absolute path of the program's file (ba script FILE sends it): errors name it instead of <program>, and its directory is a module path, so its relative imports ('./lib/x.js') resolve next to it. code still carries the program."
+                },
                 "root": {
                     "type": "string",
                     "description": "Absolute path of an existing directory fs reads and writes text files under (the production root); module paths are readable too."
