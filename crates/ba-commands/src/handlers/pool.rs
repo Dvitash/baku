@@ -1017,7 +1017,14 @@ pub fn render_sequence_parallel(
     sync_scene(ctx, pool, &stale)?;
 
     let mut base: Map<String, Value> = params.as_object().cloned().unwrap_or_default();
-    for key in ["workers", "encode_mp4", "fps", "background", "job_name"] {
+    for key in [
+        "workers",
+        "encode_mp4",
+        "audio",
+        "fps",
+        "background",
+        "job_name",
+    ] {
         base.remove(key);
     }
     base.insert("out_dir".into(), json!(out_dir));

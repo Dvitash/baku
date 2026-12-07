@@ -3645,7 +3645,35 @@ fn chunk_ranges(frames: &[i32], chunk_size: usize) -> Vec<(i32, i32)> {
         .collect()
 }
 
-fn encode_mp4(out_dir: &Path, frames: &[i32], fps: i32, video: &Path) -> Result<(), CommandError> {
+/// The sequence's frame rate as a rational (num, den): the fps param, else the scene's
+/// fps / fps_base, so 23.976 is 24000/1001.
+fn frame_rate(eng: &BlenderEngine, params: &Value) -> Result<(u64, u64), CommandError> {
+    if let Some(fps) = get_i32(params, "fps")? {
+        return Ok((check_range("fps", fps, 1, FPS_MAX)? as u64, 1));
+    }
+    let fps = rna_i32(eng, "scene.render.fps").unwrap_or(24).max(1) as u64;
+    let base = rna_f64(eng, "scene.render.fps_base").unwrap_or(1.0);
+    let (mut num, mut den) = (fps * 1_000_000, ((base * 1e6).round() as u64).max(1));
+    let (mut a, mut b) = (num, den);
+    while b != 0 {
+        (a, b) = (b, a % b);
+    }
+    num /= a;
+    den /= a;
+    Ok((num, den))
+}
+
+/// Encode the frames to H.264 at `rate` frames per second (num/den). With `audio`, the
+/// file is muxed in as AAC, padded with silence or cut to last exactly as long as the frames
+/// (the movie timescale is the rate's numerator so MP4 edit lists keep that length); no
+/// loudness change.
+fn encode_mp4(
+    out_dir: &Path,
+    frames: &[i32],
+    (num, den): (u64, u64),
+    audio: Option<&Path>,
+    video: &Path,
+) -> Result<(), CommandError> {
     ensure_parent(video)?;
     let list_path = out_dir.join(format!(
         ".frames-{}-{}.txt",
@@ -3669,28 +3697,43 @@ fn encode_mp4(out_dir: &Path, frames: &[i32], fps: i32, video: &Path) -> Result<
         )
     })?;
 
-    let output = std::process::Command::new("ffmpeg")
-        .arg("-y")
-        .arg("-loglevel")
-        .arg("error")
-        .arg("-f")
-        .arg("concat")
-        .arg("-safe")
-        .arg("0")
-        .arg("-r")
-        .arg(fps.to_string())
-        .arg("-i")
-        .arg(&list_path)
-        .arg("-vf")
-        .arg("scale=trunc(iw/2)*2:trunc(ih/2)*2")
-        .arg("-c:v")
-        .arg("libx264")
-        .arg("-pix_fmt")
-        .arg("yuv420p")
-        .arg("-crf")
-        .arg("20")
-        .arg("-r")
-        .arg(fps.to_string())
+    let rate = format!("{num}/{den}");
+    let mut command = std::process::Command::new("ffmpeg");
+    command
+        .args([
+            "-y",
+            "-loglevel",
+            "error",
+            "-f",
+            "concat",
+            "-safe",
+            "0",
+            "-r",
+            &rate,
+            "-i",
+        ])
+        .arg(&list_path);
+    if let Some(audio) = audio {
+        let seconds = frames.len() as f64 * den as f64 / num as f64;
+        command
+            .arg("-i")
+            .arg(audio)
+            .args(["-map", "0:v", "-map", "1:a", "-af", "apad", "-c:a", "aac"])
+            .args([
+                "-t",
+                &format!("{seconds:.6}"),
+                "-movie_timescale",
+                &num.to_string(),
+            ]);
+    }
+    let output = command
+        .args([
+            "-vf",
+            "scale=trunc(iw/2)*2:trunc(ih/2)*2",
+            "-c:v",
+            "libx264",
+        ])
+        .args(["-pix_fmt", "yuv420p", "-crf", "20", "-r", &rate])
         .arg(video)
         .output();
     let _ = std::fs::remove_file(&list_path);
@@ -3864,6 +3907,27 @@ pub fn handle_sequence(
         ));
     }
     let out_dir = abs_path(out_dir_raw);
+    // Checked before rendering: audio is muxed into encode_mp4's video.
+    let audio = match get_str(params, "audio")? {
+        None => None,
+        Some(_) if get_str(params, "encode_mp4")?.is_none_or(str::is_empty) => {
+            return Err(invalid(
+                "'audio' is muxed into the encode_mp4 video, which is not requested",
+                "Pass encode_mp4 too, e.g. {\"encode_mp4\": \"shot.mp4\", \"audio\": \"music.wav\"}.",
+            ));
+        }
+        Some(raw) => {
+            let path = abs_path(raw);
+            if !path.is_file() {
+                return Err(CommandError::new(
+                    ErrorCode::NotFound,
+                    format!("Audio file not found: {}", path.display()),
+                )
+                .with_hint("Pass an existing audio file (any format ffmpeg reads)."));
+            }
+            Some(path)
+        }
+    };
     std::fs::create_dir_all(&out_dir).map_err(|e| {
         io_err(
             format!(
@@ -4045,14 +4109,8 @@ pub fn handle_sequence(
                 } else {
                     out_dir.join(requested)
                 };
-                let fps = check_range(
-                    "fps",
-                    get_i32(params, "fps")?
-                        .unwrap_or_else(|| rna_i32(eng, "scene.render.fps").unwrap_or(24)),
-                    1,
-                    FPS_MAX,
-                )?;
-                encode_mp4(&out_dir, &frames, fps, &video)?;
+                let rate = frame_rate(eng, params)?;
+                encode_mp4(&out_dir, &frames, rate, audio.as_deref(), &video)?;
                 json!(video.to_string_lossy())
             }
         }
