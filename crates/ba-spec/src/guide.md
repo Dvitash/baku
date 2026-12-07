@@ -11,6 +11,14 @@ Which layer
   D.meshes.new, D.objects.new, C.scene.collection.objects.link, ob.location = [0, 0, 1],
   ob.modifiers.new, tree.nodes.new / tree.links.new, ob.keyframe_insert, and
   coll.foreach_get / foreach_set with typed arrays for bulk data (vertices, weights).
+  ob.keyframe_insert recalculates the curve's handles on every key, so a long curve costs
+  quadratic time (as in bpy): key long curves in bulk instead.
+    ob.animation_data_create(); ob.animation_data.action = D.actions.new('a');  // if it has none
+    const fc = ob.animation_data.action.fcurve_ensure_for_datablock(ob, 'location', {index: 2});
+    fc.keyframe_points.add(n);
+    fc.keyframe_points.foreach_set('co', co);   // 2n floats: frame, value per key
+    fc.update();                                // handles recalculated once, at the end
+  Written handle_left / handle_right survive update only with the handle types FREE.
   Ask and produce with ba commands, which see the script's edits: inspect, validate,
   framing and occlusion, overlaps, renders, contact sheets, snapshots, sessions, files.
   Python is not available inside scripts.
