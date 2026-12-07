@@ -1,9 +1,9 @@
 //! script.run: runs a confined JavaScript program (psychoscript) that calls ba commands.
 //!
-//! Blender may only be touched from the actor thread, so the actor drives the program: its
-//! ba calls run there, one after the other, each through the same deprecated-name
-//! canonicalisation, validation and dispatch as a socket request, without the socket. A long
-//! stretch of compute moves to psychoscript's own worker, which hands host calls back.
+//! The actor thread, the only one that touches Blender, runs the program for its whole duration
+//! (psychoscript's offload off), so its host functions are direct calls: ba calls go through the
+//! same deprecated-name canonicalisation, validation and dispatch as a socket request, without
+//! the socket, and the RNA binding (D, C: bpy's layer) reaches Blender data in place.
 //! A ba-daemon built with --no-default-features leaves the VM out; the command then says so.
 
 use crate::{CommandContext, HandlerRegistry};
@@ -58,21 +58,24 @@ fn run(ctx: &mut CommandContext<'_>, params: &Value) -> Result<Value, CommandErr
 #[cfg(feature = "script")]
 mod vm {
     use super::*;
+    use crate::eval::Pending;
+    use blender_sys::rna;
     use psychoscript::{
-        DiagnosticKind, HostError, HostFunction, HostValue, Limits, Outcome, ProgramOptions,
-        Runtime, TypedArray, TypedKind,
+        Args, DiagnosticKind, HostCtx, HostError, HostFunction, HostValue, Limits, Outcome,
+        ProgramOptions, RunOutcome, Runtime, Suspender, TypedArray, TypedKind, Val,
     };
     use serde_json::{Map, json};
+    use std::cell::Cell;
     use std::collections::BTreeMap;
+    use std::ffi::CString;
     use std::sync::atomic::{AtomicBool, Ordering};
-    use std::sync::mpsc::{self, Sender};
     use std::sync::{Arc, OnceLock};
     use std::task::{Context, Poll, Wake, Waker};
     use std::time::{Duration, Instant};
 
     /// ba results nest deeper than the VM's default of 32 (scene graphs, node trees).
     const MAX_VALUE_DEPTH: usize = 128;
-    /// How often a background script checks for job.cancel while it computes or waits.
+    /// How long to wait for the program when it is not ready (a timeout or slice wakes it).
     const CANCEL_POLL: Duration = Duration::from_millis(5);
     /// Operators that run Python, refused inside a script like python.* itself.
     const PYTHON_OPERATORS: [&str; 3] = [
@@ -81,26 +84,96 @@ mod vm {
         "text.run_script",
     ];
 
-    enum Msg {
-        Call {
-            cmd: String,
-            params: Value,
-            location: Option<(u32, u32)>,
-            reply: Sender<Result<Value, CommandError>>,
-        },
-        /// A `bulk.*` call: work run on the actor thread with the session, typed arrays in and
-        /// out without JSON.
-        Host {
-            name: &'static str,
-            work: HostWork,
-            location: Option<(u32, u32)>,
-            reply: Sender<Result<Reply, CommandError>>,
-        },
+    /// The JavaScript side of the RNA binding (D, C): one accessor prototype per RNA type,
+    /// built from the type's description on first use, over the __rna host functions. Kept
+    /// on its own first line (Runtime::program_lines), so the program's lines keep their
+    /// numbers less one, and errors raised in it are located in the program. D and C are
+    /// globals, so imported modules see them too.
+    const PRELUDE: &str = r#"
+const __T = [];
+const __VP = new Map();
+function __wrap(e) { if (e === null || e === undefined || e < 0) return null; const o = Object.create(__proto(e % 65536)); o.__h = e; return o; }
+function __un(v) { if (v !== null && typeof v === "object" && v.__o !== undefined) return v.toArray(); return v; }
+function __kind(a) { const n = a && a.constructor ? a.constructor.name : ""; const k = { Int32Array: 0, Int16Array: 1, Float64Array: 4, Float32Array: 5, Uint8Array: 6, Uint16Array: 7, BigInt64Array: 8, BigUint64Array: 9, Int8Array: 10 }[n]; if (k === undefined) { throw new TypeError("foreach_get/foreach_set take a typed array, got " + (n || typeof a)); } return k; }
+const __SB = {
+  keyframe_insert(data_path, index, frame) { if (index !== null && typeof index === "object") { frame = index.frame; index = index.index; } __rna.kf(this.__h, data_path, index === undefined ? -1 : index, frame === undefined ? null : frame); return true; },
+  toString() { return "<" + this.__type + ">"; },
+};
+const __VB = {
+  toArray() { return __rna.get(this.__o, this.__i); },
+  [Symbol.iterator]() { return this.toArray()[Symbol.iterator](); },
+  toJSON() { return this.toArray(); },
+  toString() { return "[" + this.toArray().join(", ") + "]"; },
+};
+["x", "y", "z", "w"].forEach((k, n) => { Object.defineProperty(__VB, k, { get() { return __rna.geti(this.__o, this.__i, n); }, set(v) { __rna.seti(this.__o, this.__i, n, v); } }); });
+function __vec(o, i, len, key) { let p = __VP.get(key); if (p === undefined) { p = Object.create(__VB); for (let n = 0; n < len; n++) { Object.defineProperty(p, n, { get() { return __rna.geti(this.__o, this.__i, n); }, set(v) { __rna.seti(this.__o, this.__i, n, v); } }); } Object.defineProperty(p, "length", { value: len }); __VP.set(key, p); } const v = Object.create(p); v.__o = o; v.__i = i; return v; }
+const __CB = {
+  get length() { return __rna.len(this.__h); },
+  get(k, d) { const e = typeof k === "number" ? __rna.at(this.__h, k) : __rna.key(this.__h, String(k)); return e < 0 ? (d === undefined ? null : d) : __wrap(e); },
+  at(i) { return this.get(i); },
+  values() { return __rna.items(this.__h).map(__wrap); },
+  keys() { return this.values().map((o) => o.name); },
+  entries() { return this.values().map((o) => [o.name, o]); },
+  [Symbol.iterator]() { return this.values()[Symbol.iterator](); },
+  forEach(f) { this.values().forEach(f); },
+  map(f) { return this.values().map(f); },
+  filter(f) { return this.values().filter(f); },
+  find(f) { if (typeof f === "function") { return this.values().find(f); } return this.keys().indexOf(f); },
+  foreach_get(attr, arr) { __rna.foreach(this.__h, attr, arr, false, __kind(arr)); },
+  foreach_set(attr, arr) { __rna.foreach(this.__h, attr, arr, true, __kind(arr)); },
+  toString() { return "<" + this.__type + ">"; },
+};
+function __args(name, names, args) {
+  let n = args.length; let kw = null;
+  if (n > 0) { const last = args[n - 1]; if (last !== null && typeof last === "object" && !Array.isArray(last) && last.__h === undefined && last.__o === undefined && !ArrayBuffer.isView(last)) { kw = last; n--; } }
+  if (n > names.length) { throw new TypeError(name + "() takes " + names.length + " arguments (" + names.join(", ") + "), got " + n); }
+  const out = [];
+  for (let i = 0; i < names.length; i++) { out.push(i < n ? __un(args[i]) : (kw !== null && kw[names[i]] !== undefined ? __un(kw[names[i]]) : undefined)); }
+  if (kw !== null) { for (const k of Object.keys(kw)) { if (!names.includes(k)) { throw new TypeError(name + "(): unexpected argument '" + k + "'; parameters: " + names.join(", ")); } } }
+  return out;
+}
+function __proto(t) {
+  const known = __T[t]; if (known !== undefined) { return known; }
+  const info = JSON.parse(__rna.type(t));
+  const p = Object.create(info.coll ? __CB : __SB);
+  p.__type = info.coll ? (info.name || info.item + " collection") : info.name;
+  info.props.forEach((d, i) => {
+    const kind = d[1]; const len = d[2]; let get;
+    if (kind === "p" || kind === "c") { get = function () { return __wrap(__rna.get(this.__h, i)); }; }
+    else if (len > 0) { const key = t * 65536 + i; get = function () { return __vec(this.__h, i, len, key); }; }
+    else { get = function () { return __rna.get(this.__h, i); }; }
+    Object.defineProperty(p, d[0], { get, set(v) { __rna.set(this.__h, i, __un(v)); } });
+  });
+  info.funcs.forEach((d, fi) => {
+    const name = d[0]; const names = d[1].map((x) => x[0]); const ret = d[2];
+    p[name] = function (...args) { const r = __rna.call(this.__h, fi, __args(name, names, args)); return ret === "p" ? __wrap(r) : r; };
+  });
+  __T[t] = p; return p;
+}
+__rna.global("D", __wrap(__rna.root(0)));
+__rna.global("C", __wrap(__rna.root(1)));
+"#;
+
+    fn prelude() -> &'static str {
+        static LINE: OnceLock<String> = OnceLock::new();
+        LINE.get_or_init(|| {
+            PRELUDE
+                .lines()
+                .map(str::trim)
+                .filter(|line| !line.is_empty())
+                .collect::<Vec<_>>()
+                .join(" ")
+        })
     }
 
-    type HostWork = Box<dyn FnOnce(&mut CommandContext<'_>) -> Result<Reply, CommandError> + Send>;
+    /// A program location without the prelude's line.
+    fn program_location(location: Option<(u32, u32)>) -> Option<(u32, u32)> {
+        location.map(|(line, column)| (line.saturating_sub(1).max(1), column))
+    }
 
-    /// What a `bulk.*` call gives back to the program.
+    type HostWork = Box<dyn FnOnce(&mut CommandContext<'_>) -> Result<Reply, CommandError>>;
+
+    /// What a bulk.* call gives back to the program.
     enum Reply {
         Json(Value),
         /// Dense per-vertex weights of named vertex groups.
@@ -127,9 +200,57 @@ mod vm {
         last_error: Option<CommandError>,
     }
 
+    /// The run in progress on this thread, the actor's: the program's host functions reach the
+    /// session through it. Set only while run drives the program here, so a host function that
+    /// ran anywhere else would find it unset.
+    struct Active {
+        ctx: *mut CommandContext<'static>,
+        stats: Stats,
+    }
+
+    thread_local! {
+        static ACTIVE: Cell<*mut Active> = const { Cell::new(std::ptr::null_mut()) };
+    }
+
+    /// Clears ACTIVE when run ends, a panic included.
+    struct ActiveGuard;
+
+    impl Drop for ActiveGuard {
+        fn drop(&mut self) {
+            ACTIVE.with(|active| active.set(std::ptr::null_mut()));
+        }
+    }
+
+    /// Whether this thread is running a script: Blender (and the RNA binding) is reachable.
+    fn on_session_thread() -> bool {
+        !ACTIVE.with(Cell::get).is_null()
+    }
+
+    /// f with the session and stats of the script running on this thread.
+    fn with_session<R>(f: impl FnOnce(&mut CommandContext<'_>, &mut Stats) -> R) -> Option<R> {
+        let active = ACTIVE.with(Cell::get);
+        if active.is_null() {
+            return None;
+        }
+        // SAFETY: ACTIVE points at run's Active, alive while run drives the program on this
+        // thread; host functions run one at a time and none runs another, so this is the only
+        // reference meanwhile.
+        let active = unsafe { &mut *active };
+        let ctx = unsafe { &mut *active.ctx };
+        Some(f(ctx, &mut active.stats))
+    }
+
     fn handlers() -> &'static HandlerRegistry {
         static HANDLERS: OnceLock<HandlerRegistry> = OnceLock::new();
         HANDLERS.get_or_init(HandlerRegistry::new)
+    }
+
+    /// RNA writes are pending evaluation for the commands that read evaluated state.
+    fn note_rna_writes(ctx: &mut CommandContext<'_>) {
+        if rna::sync(false) {
+            ctx.state.dirty = true;
+            crate::eval::mark(ctx.state, Pending::Tagged);
+        }
     }
 
     pub(super) fn run(ctx: &mut CommandContext<'_>, params: &Value) -> Result<Value, CommandError> {
@@ -168,138 +289,52 @@ mod vm {
             max_heap_bytes: Some(super::max_heap_mb(params) << 20),
             max_output_bytes: Some(super::max_output_bytes(params) as usize),
             max_value_depth: Some(MAX_VALUE_DEPTH),
-            max_source_bytes: Some(max_source),
+            max_source_bytes: Some(max_source + prelude().len() + 1),
             ..Limits::default()
         };
         // Every command with a handler, except those that need the socket or would recurse.
-        let commands: Arc<Vec<String>> = Arc::new(
-            ctx.registry
-                .names()
-                .into_iter()
-                .filter(|name| ctx.registered_commands.contains(name))
-                .filter(|name| name != "script.run" && !name.starts_with("job."))
-                .collect(),
-        );
+        let commands: Vec<String> = ctx
+            .registry
+            .names()
+            .into_iter()
+            .filter(|name| ctx.registered_commands.contains(name))
+            .filter(|name| name != "script.run" && !name.starts_with("job."))
+            .collect();
 
         let started = Instant::now();
-        let cancel = Arc::new(AtomicBool::new(false));
-        let mut serving = Serving {
-            ctx,
+        // An older library has no RNA binding: the program runs without D and C.
+        let with_rna = rna::available();
+        if with_rna {
+            rna::begin().map_err(crate::handlers::scene::shim_err)?;
+        }
+        // The program runs on this thread, Blender's, so every RNA access is a direct call; its
+        // host functions reach ctx through ACTIVE while it runs.
+        let mut active = Active {
+            ctx: (ctx as *mut CommandContext<'_>).cast(),
             stats: Stats::default(),
-            cancel: Arc::clone(&cancel),
         };
         let outcome = {
-            let _serving = ServingGuard::set(&mut serving);
-            // A panic in the VM must not unwind through the actor.
+            let _guard = ActiveGuard;
+            ACTIVE.with(|slot| slot.set(&mut active));
             std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                execute(&code, data, limits, commands, loader, Server, &cancel)
+                execute(&code, data, limits, &commands, loader, with_rna)
             }))
         };
-        let outcome = match outcome {
-            Ok(Some(outcome)) => Ok(outcome),
+        if rna::end() {
+            ctx.state.dirty = true;
+            crate::eval::mark(ctx.state, Pending::Tagged);
+        }
+        let modules = module_stats
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone();
+        match outcome {
+            Ok(Some(outcome)) => finish(outcome, active.stats, modules, started),
             Ok(None) => Err(cancelled()),
             Err(_) => Err(CommandError::new(
                 ErrorCode::InternalError,
                 "the script VM panicked; the session is unaffected",
             )),
-        }?;
-        let modules = module_stats
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .clone();
-        finish(outcome, serving.stats, modules, started)
-    }
-
-    /// The session a run's ba calls go to, set on the actor thread for the run's duration.
-    struct Serving<'a, 'c> {
-        ctx: &'a mut CommandContext<'c>,
-        stats: Stats,
-        cancel: Arc<AtomicBool>,
-    }
-
-    impl Serving<'_, '_> {
-        fn serve(&mut self, msg: Msg) {
-            // job.cancel on a background script stops it at its next call, also when the
-            // program never pauses between calls.
-            if crate::handlers::jobs::is_cancelled() {
-                self.cancel.store(true, Ordering::Relaxed);
-            }
-            let cancelled_now = self.cancel.load(Ordering::Relaxed);
-            match msg {
-                Msg::Call {
-                    cmd,
-                    params,
-                    location,
-                    reply,
-                } => {
-                    let result = if cancelled_now {
-                        Err(cancelled())
-                    } else {
-                        call(self.ctx, &cmd, params, location, &mut self.stats)
-                    };
-                    let _ = reply.send(result);
-                }
-                Msg::Host {
-                    name,
-                    work,
-                    location,
-                    reply,
-                } => {
-                    let started = Instant::now();
-                    let result = if cancelled_now {
-                        Err(cancelled())
-                    } else {
-                        self.ctx.state.dirty = true;
-                        work(self.ctx)
-                    };
-                    record(&mut self.stats, name, &result, location, started);
-                    let _ = reply.send(result);
-                }
-            }
-        }
-    }
-
-    thread_local! {
-        static SERVING: std::cell::Cell<*mut Serving<'static, 'static>> =
-            const { std::cell::Cell::new(std::ptr::null_mut()) };
-    }
-
-    /// Points SERVING at a run's session until dropped.
-    struct ServingGuard;
-
-    impl ServingGuard {
-        fn set(serving: &mut Serving<'_, '_>) -> Self {
-            // The lifetimes are erased only while the guard, which run holds on this thread for
-            // the run, keeps the pointer set.
-            let erased: *mut Serving<'static, 'static> = (serving as *mut Serving<'_, '_>).cast();
-            SERVING.with(|cell| cell.set(erased));
-            ServingGuard
-        }
-    }
-
-    impl Drop for ServingGuard {
-        fn drop(&mut self) {
-            SERVING.with(|cell| cell.set(std::ptr::null_mut()));
-        }
-    }
-
-    /// Where the program's ba calls go. The program runs on the actor thread, which drives it
-    /// (psychoscript moves a long stretch of compute to a worker of its own and hands every host
-    /// call back to the driving thread), so a call is served at once, in-process, on the only
-    /// thread that touches Blender.
-    #[derive(Clone)]
-    struct Server;
-
-    impl Server {
-        fn send(&self, msg: Msg) -> Result<(), mpsc::SendError<Msg>> {
-            let serving = SERVING.with(std::cell::Cell::get);
-            if serving.is_null() {
-                return Err(mpsc::SendError(msg));
-            }
-            // SAFETY: set by ServingGuard for the run on this thread and reset after it; serving
-            // a call never starts another run, so the session is not borrowed twice.
-            unsafe { (*serving).serve(msg) };
-            Ok(())
         }
     }
 
@@ -450,25 +485,39 @@ mod vm {
         code: &str,
         data: Value,
         limits: Limits,
-        commands: Arc<Vec<String>>,
+        commands: &[String],
         loader: Arc<crate::handlers::script_modules::Loader>,
-        tx: Server,
-        cancel: &AtomicBool,
+        with_rna: bool,
     ) -> Option<Outcome> {
         let import = HostValue::Function(import_fn(loader));
-        let bulk = bulk(tx.clone());
-        let mut ba = namespace("", &commands, &tx);
+        let bulk = bulk();
+        let mut ba = namespace("", commands);
         // Also ba.bulk: agents look for everything under ba.
         if let HostValue::Object(entries) = &mut ba {
             entries.push(("bulk".into(), bulk.clone()));
         }
         let data = HostValue::from_json(&data);
+        let (rna, prelude) = if with_rna {
+            (rna_functions(), prelude())
+        } else {
+            let unavailable =
+                HostValue::Object(vec![("unavailable".into(), rna::UNAVAILABLE.into())]);
+            (
+                HostValue::Object(vec![
+                    ("D".into(), unavailable.clone()),
+                    ("C".into(), unavailable),
+                ]),
+                "const D = __rna.D; const C = __rna.C;",
+            )
+        };
+        let source = format!("{prelude}\n{code}");
         let program = Runtime::make()
             .globals(move |_| {
                 [
                     ("ba", ba.clone()),
                     ("bulk", bulk.clone()),
                     ("params", data.clone()),
+                    ("__rna", rna.clone()),
                     (crate::handlers::script_modules::IMPORT_FN, import.clone()),
                     (
                         crate::handlers::script_modules::MODULES_GLOBAL,
@@ -477,10 +526,17 @@ mod vm {
                 ]
             })
             .limits(limits)
-            .program(code, &ProgramOptions::default());
-        // Compute past a millisecond moves to the run's worker, so this thread can watch for
-        // a cancel; dropping the future interrupts the run.
-        block_on(program.run_async(), cancel)?.ok()
+            .offload(false)
+            .program_lines(2, u32::MAX)
+            .program(source.as_str(), &ProgramOptions::default());
+        // job.cancel of a background script: the program computes on this thread, so a watcher
+        // stops it at its next step; host calls check the flag themselves.
+        let _watch = crate::handlers::jobs::current_scope()
+            .map(|scope| CancelWatch::start(Arc::clone(&scope.cancel), program.suspender()));
+        match block_on(program.run_resumable_async())? {
+            Ok(RunOutcome::Done(outcome)) => Some(outcome),
+            Ok(RunOutcome::Suspended(_)) | Err(_) => None,
+        }
     }
 
     /// Marks a module whose top level is running, to report an import cycle instead of looping.
@@ -542,6 +598,41 @@ mod vm {
         })
     }
 
+    /// A thread that suspends the run once its job is cancelled; it ends with the run.
+    struct CancelWatch {
+        done: Arc<AtomicBool>,
+        thread: Option<std::thread::JoinHandle<()>>,
+    }
+
+    impl CancelWatch {
+        fn start(cancel: Arc<AtomicBool>, suspender: Suspender) -> Self {
+            let done = Arc::new(AtomicBool::new(false));
+            let watching = Arc::clone(&done);
+            let thread = std::thread::Builder::new()
+                .name("ba-script-cancel".into())
+                .spawn(move || {
+                    while !watching.load(Ordering::Relaxed) {
+                        // A suspend is refused while a host call runs; the call checks the flag.
+                        if cancel.load(Ordering::Relaxed) && suspender.suspend(None).is_ok() {
+                            return;
+                        }
+                        std::thread::sleep(CANCEL_POLL);
+                    }
+                })
+                .ok();
+            Self { done, thread }
+        }
+    }
+
+    impl Drop for CancelWatch {
+        fn drop(&mut self) {
+            self.done.store(true, Ordering::Relaxed);
+            if let Some(thread) = self.thread.take() {
+                let _ = thread.join();
+            }
+        }
+    }
+
     struct Unpark(std::thread::Thread);
 
     impl Wake for Unpark {
@@ -550,17 +641,13 @@ mod vm {
         }
     }
 
-    /// Drive the future on this thread; None once cancel is set.
-    fn block_on<F: Future>(future: F, cancel: &AtomicBool) -> Option<F::Output> {
+    /// Drive the future on this thread; None once the job is cancelled.
+    fn block_on<F: Future>(future: F) -> Option<F::Output> {
         let mut future = std::pin::pin!(future);
         let waker = Waker::from(Arc::new(Unpark(std::thread::current())));
         let mut cx = Context::from_waker(&waker);
         loop {
-            // job.cancel on a background script stops it at its next step or call.
             if crate::handlers::jobs::is_cancelled() {
-                cancel.store(true, Ordering::Relaxed);
-            }
-            if cancel.load(Ordering::Relaxed) {
                 return None;
             }
             if let Poll::Ready(output) = future.as_mut().poll(&mut cx) {
@@ -570,9 +657,9 @@ mod vm {
         }
     }
 
-    /// The `ba` global: `ba.<category>.<command>(params)` for every callable command, as plain
-    /// objects, so a name that is not a command reads as undefined.
-    fn namespace(prefix: &str, commands: &[String], tx: &Server) -> HostValue {
+    /// The `ba` global: `ba.<category>.<command>(params)` for every callable command, as
+    /// plain objects, so a name that is not a command reads as undefined.
+    fn namespace(prefix: &str, commands: &[String]) -> HostValue {
         let mut keys: Vec<&str> = commands
             .iter()
             .filter_map(|name| name.strip_prefix(prefix)?.split('.').next())
@@ -583,9 +670,9 @@ mod vm {
                 .map(|key| {
                     let name = format!("{prefix}{key}");
                     let value = if commands.contains(&name) {
-                        HostValue::Function(command_fn(name, tx.clone()))
+                        HostValue::Function(command_fn(name))
                     } else {
-                        namespace(&format!("{name}."), commands, tx)
+                        namespace(&format!("{name}."), commands)
                     };
                     (key.into(), value)
                 })
@@ -593,51 +680,68 @@ mod vm {
         )
     }
 
-    fn command_fn(cmd: String, tx: Server) -> HostFunction {
+    /// A command as a function of the program: it runs at the call, in order, and the program
+    /// gets a promise of its result.
+    fn command_fn(cmd: String) -> HostFunction {
         HostFunction::new(move |args, call| {
             let params = match args.first() {
                 None | Some(HostValue::Undefined) | Some(HostValue::Null) => json!({}),
                 Some(value) => value.to_json().unwrap_or(Value::Null),
             };
-            let (cmd, tx, location) = (cmd.clone(), tx.clone(), call.location());
-            psychoscript::Returned::Pending(Box::pin(async move {
-                let (reply, answer) = mpsc::channel();
-                let sent = tx.send(Msg::Call {
-                    cmd: cmd.clone(),
-                    params,
-                    location,
-                    reply,
-                });
-                let received = sent.ok().and_then(|()| answer.recv().ok());
-                match received {
-                    Some(Ok(value)) => Ok(HostValue::from_json(&value)),
-                    Some(Err(error)) if error.code == ErrorCode::JobCancelled => {
-                        Err(HostValue::Interrupt)
-                    }
-                    Some(Err(error)) => Err(error_value(&cmd, &error)),
-                    None => Err(HostValue::Error(Box::new(HostError::new(format!(
-                        "{cmd}: the session is no longer serving this script"
-                    ))))),
+            let location = program_location(call.location());
+            let result = with_session(|ctx, stats| {
+                if crate::handlers::jobs::is_cancelled() {
+                    return Err(cancelled());
                 }
-            }))
+                // The command sees the script's RNA writes; a mutating one may change or free
+                // anything the script holds handles to.
+                note_rna_writes(ctx);
+                let result = self::call(ctx, &cmd, params, location, stats);
+                if ctx.registry.get(&cmd).is_none_or(|spec| spec.mutating) {
+                    rna::sync(true);
+                }
+                result
+            });
+            let value = match result {
+                Some(Ok(value)) => Ok(HostValue::from_json(&value)),
+                Some(Err(error)) if error.code == ErrorCode::JobCancelled => {
+                    Err(HostValue::Interrupt)
+                }
+                Some(Err(error)) => Err(error_value(&cmd, &error)),
+                None => Err(not_serving(&cmd)),
+            };
+            psychoscript::Returned::Pending(Box::pin(std::future::ready(value)))
         })
     }
 
-    /// Run `work` with the session and turn its reply into the program's value.
+    fn not_serving(name: &str) -> HostValue {
+        HostValue::Error(Box::new(HostError::new(format!(
+            "{name}: the session is no longer serving this script"
+        ))))
+    }
+
+    /// Run a bulk.* call's work with the session and turn its reply into the program's value.
     fn host_call(
-        tx: &Server,
         name: &'static str,
         location: Option<(u32, u32)>,
         work: HostWork,
     ) -> Result<HostValue, HostValue> {
-        let (reply, answer) = mpsc::channel();
-        let sent = tx.send(Msg::Host {
-            name,
-            work,
-            location,
-            reply,
+        let location = program_location(location);
+        let result = with_session(|ctx, stats| {
+            let started = Instant::now();
+            let result = if crate::handlers::jobs::is_cancelled() {
+                Err(cancelled())
+            } else {
+                note_rna_writes(ctx);
+                ctx.state.dirty = true;
+                let result = work(ctx);
+                rna::sync(true);
+                result
+            };
+            record(stats, name, &result, location, started);
+            result
         });
-        match sent.ok().and_then(|()| answer.recv().ok()) {
+        match result {
             Some(Ok(Reply::Json(value))) => Ok(HostValue::from_json(&value)),
             Some(Ok(Reply::Weights { vertices, groups })) => Ok(HostValue::Object(vec![
                 ("vertices".into(), HostValue::from(vertices as f64)),
@@ -661,19 +765,15 @@ mod vm {
             ])),
             Some(Err(error)) if error.code == ErrorCode::JobCancelled => Err(HostValue::Interrupt),
             Some(Err(error)) => Err(error_value(name, &error)),
-            None => Err(HostValue::Error(Box::new(HostError::new(format!(
-                "{name}: the session is no longer serving this script"
-            ))))),
+            None => Err(not_serving(name)),
         }
     }
 
     /// The `bulk` global: calls that take or give typed arrays.
-    fn bulk(tx: Server) -> HostValue {
-        let upload_tx = tx.clone();
+    fn bulk() -> HostValue {
         let upload = HostFunction::new(move |args, call| {
             let mesh = mesh_arrays(args.first());
             host_call(
-                &upload_tx,
                 "bulk.mesh_upload",
                 call.location(),
                 Box::new(move |ctx| {
@@ -682,11 +782,9 @@ mod vm {
                 }),
             )
         });
-        let groups_tx = tx.clone();
         let vertex_groups = HostFunction::new(move |args, call| {
             let parsed = vertex_group_arrays(args.first());
             host_call(
-                &groups_tx,
                 "bulk.vertex_groups",
                 call.location(),
                 Box::new(move |ctx| {
@@ -715,7 +813,6 @@ mod vm {
                 _ => None,
             };
             host_call(
-                &tx,
                 "bulk.vertex_group_weights",
                 call.location(),
                 Box::new(move |ctx| {
@@ -907,6 +1004,338 @@ mod vm {
         HostValue::Error(Box::new(thrown))
     }
 
+    // --- RNA binding: host functions over blender_sys::rna, working on the program's values in
+    // place (HostFunction::direct). They run on this thread, Blender's: offload is off, so the
+    // program never computes elsewhere.
+
+    type Direct = for<'a> fn(&mut HostCtx<'a>, Args<'a>) -> Result<Val<'a>, Val<'a>>;
+
+    fn rna_functions() -> HostValue {
+        let functions: [(&str, Direct); 14] = [
+            ("global", rna_global),
+            ("type", rna_type),
+            ("root", rna_root),
+            ("get", rna_get),
+            ("geti", rna_get_index),
+            ("set", rna_set),
+            ("seti", rna_set_index),
+            ("len", rna_len),
+            ("at", rna_at),
+            ("key", rna_key),
+            ("items", rna_items),
+            ("call", rna_call),
+            ("foreach", rna_foreach),
+            ("kf", rna_keyframe_insert),
+        ];
+        HostValue::Object(
+            functions
+                .into_iter()
+                .map(|(name, f)| {
+                    (
+                        name.into(),
+                        HostValue::Function(HostFunction::direct(move |cx, args| {
+                            if !on_session_thread() {
+                                return Err(cx.string("RNA access outside the script's run"));
+                            }
+                            f(cx, args)
+                        })),
+                    )
+                })
+                .collect(),
+        )
+    }
+
+    fn rna_error<'a>(cx: &mut HostCtx<'a>, message: &str) -> Val<'a> {
+        cx.error(message)
+    }
+
+    fn shim<'a, T>(cx: &mut HostCtx<'a>, result: blender_sys::Result<T>) -> Result<T, Val<'a>> {
+        result.map_err(|e| rna_error(cx, &e.message))
+    }
+
+    fn number<'a>(cx: &mut HostCtx<'a>, args: &Args<'a>, index: usize) -> Result<f64, Val<'a>> {
+        args.get(index)
+            .as_f64()
+            .ok_or_else(|| rna_error(cx, "RNA binding: expected a number argument"))
+    }
+
+    fn text_arg<'a>(
+        cx: &mut HostCtx<'a>,
+        args: &Args<'a>,
+        index: usize,
+    ) -> Result<String, Val<'a>> {
+        match cx.text(args.get(index)) {
+            Some(text) => Ok(text.into_owned()),
+            None => Err(rna_error(cx, "RNA binding: expected a string argument")),
+        }
+    }
+
+    /// The program's value of an RNA value; handles stay encoded numbers (the prelude wraps them).
+    fn out_value<'a>(cx: &mut HostCtx<'a>, value: &rna::Value) -> Val<'a> {
+        match value.tag {
+            rna::BOOL => Val::bool(value.num != 0.0),
+            rna::NUMBER | rna::HANDLE => Val::num(value.num),
+            rna::STRING => {
+                let text = value.text();
+                cx.string(&text)
+            }
+            rna::FLAGS => {
+                let text = value.text().into_owned();
+                let items: Vec<Val<'a>> = text
+                    .split(',')
+                    .filter(|flag| !flag.is_empty())
+                    .map(|flag| cx.string(flag))
+                    .collect();
+                cx.array(&items)
+            }
+            rna::ARRAY => {
+                let items: Vec<Val<'a>> = value.numbers().iter().map(|n| Val::num(*n)).collect();
+                cx.array(&items)
+            }
+            rna::BOOL_ARRAY => {
+                let items: Vec<Val<'a>> = value
+                    .numbers()
+                    .iter()
+                    .map(|n| Val::bool(*n != 0.0))
+                    .collect();
+                cx.array(&items)
+            }
+            _ => Val::null(),
+        }
+    }
+
+    /// Strings and arrays the RNA values of one call point into.
+    #[derive(Default)]
+    struct Owned {
+        strings: Vec<CString>,
+        arrays: Vec<Vec<f64>>,
+    }
+
+    /// An RNA value of the program's value: undefined is UNSET, an object with __h a handle.
+    fn in_value<'a>(
+        cx: &mut HostCtx<'a>,
+        value: Val<'a>,
+        owned: &mut Owned,
+    ) -> Result<rna::Value, String> {
+        if value.is_undefined() {
+            return Ok(rna::Value::number(rna::UNSET, 0.0));
+        }
+        if value.is_null() {
+            return Ok(rna::Value::default());
+        }
+        if let Some(b) = value.as_bool() {
+            return Ok(rna::Value::number(rna::BOOL, f64::from(u8::from(b))));
+        }
+        if let Some(n) = value.as_f64() {
+            return Ok(rna::Value::number(rna::NUMBER, n));
+        }
+        if let Some(text) = cx.text(value) {
+            let text = CString::new(text.as_ref()).map_err(|_| "a string with a NUL character")?;
+            owned.strings.push(text);
+            let text = owned.strings.last().expect("pushed");
+            return Ok(rna::Value::text_of(rna::STRING, text));
+        }
+        if cx.is_array(value) || cx.bytes(value).is_some() {
+            let len = cx
+                .get(value, "length")
+                .ok()
+                .and_then(Val::as_f64)
+                .unwrap_or(0.0) as u32;
+            let mut numbers = Vec::with_capacity(len as usize);
+            let mut names: Vec<String> = Vec::new();
+            for i in 0..len {
+                let item = cx
+                    .get_index(value, i)
+                    .map_err(|_| "an unreadable element")?;
+                if let Some(n) = item.as_f64() {
+                    numbers.push(n);
+                } else if let Some(b) = item.as_bool() {
+                    numbers.push(f64::from(u8::from(b)));
+                } else if let Some(text) = cx.text(item) {
+                    names.push(text.into_owned());
+                } else if cx.is_array(item) {
+                    // Matrix rows.
+                    let row = cx
+                        .get(item, "length")
+                        .ok()
+                        .and_then(Val::as_f64)
+                        .unwrap_or(0.0);
+                    for j in 0..row as u32 {
+                        let n = cx.get_index(item, j).ok().and_then(Val::as_f64);
+                        numbers.push(n.ok_or("rows of numbers")?);
+                    }
+                } else {
+                    return Err("an array of numbers or of enum identifiers".into());
+                }
+            }
+            if !names.is_empty() {
+                let joined = CString::new(names.join(",")).map_err(|_| "a NUL character")?;
+                owned.strings.push(joined);
+                let joined = owned.strings.last().expect("pushed");
+                return Ok(rna::Value::text_of(rna::FLAGS, joined));
+            }
+            owned.arrays.push(numbers);
+            return Ok(rna::Value::array_of(owned.arrays.last().expect("pushed")));
+        }
+        if let Ok(handle) = cx.get(value, "__h")
+            && let Some(n) = handle.as_f64()
+        {
+            return Ok(rna::Value::number(rna::HANDLE, n));
+        }
+        Err("a number, string, boolean, array, RNA struct or null".into())
+    }
+
+    fn rna_global<'a>(cx: &mut HostCtx<'a>, args: Args<'a>) -> Result<Val<'a>, Val<'a>> {
+        let name = text_arg(cx, &args, 0)?;
+        cx.set_global(&name, args.get(1))?;
+        Ok(Val::undefined())
+    }
+
+    fn rna_type<'a>(cx: &mut HostCtx<'a>, args: Args<'a>) -> Result<Val<'a>, Val<'a>> {
+        let ty = number(cx, &args, 0)? as u32;
+        let json = shim(cx, rna::type_json(ty))?;
+        Ok(cx.string(&json))
+    }
+
+    fn rna_root<'a>(cx: &mut HostCtx<'a>, args: Args<'a>) -> Result<Val<'a>, Val<'a>> {
+        let root = number(cx, &args, 0)? as i32;
+        Ok(Val::num(shim(cx, rna::root(root))?))
+    }
+
+    fn rna_get<'a>(cx: &mut HostCtx<'a>, args: Args<'a>) -> Result<Val<'a>, Val<'a>> {
+        let (h, prop) = (number(cx, &args, 0)?, number(cx, &args, 1)? as u32);
+        let value = shim(cx, rna::get(h, prop))?;
+        Ok(out_value(cx, &value))
+    }
+
+    fn rna_get_index<'a>(cx: &mut HostCtx<'a>, args: Args<'a>) -> Result<Val<'a>, Val<'a>> {
+        let (h, prop) = (number(cx, &args, 0)?, number(cx, &args, 1)? as u32);
+        let index = number(cx, &args, 2)? as i32;
+        Ok(Val::num(shim(cx, rna::get_index(h, prop, index))?))
+    }
+
+    fn set_value<'a>(
+        cx: &mut HostCtx<'a>,
+        args: &Args<'a>,
+        index: i32,
+        value: Val<'a>,
+    ) -> Result<Val<'a>, Val<'a>> {
+        let (h, prop) = (number(cx, args, 0)?, number(cx, args, 1)? as u32);
+        let mut owned = Owned::default();
+        let value = match in_value(cx, value, &mut owned) {
+            Ok(value) if value.tag != rna::UNSET => value,
+            Ok(_) => return Err(rna_error(cx, "cannot assign undefined to an RNA property")),
+            Err(want) => return Err(rna_error(cx, &format!("expected {want}"))),
+        };
+        shim(cx, rna::set(h, prop, index, &value))?;
+        Ok(Val::undefined())
+    }
+
+    fn rna_set<'a>(cx: &mut HostCtx<'a>, args: Args<'a>) -> Result<Val<'a>, Val<'a>> {
+        set_value(cx, &args, -1, args.get(2))
+    }
+
+    fn rna_set_index<'a>(cx: &mut HostCtx<'a>, args: Args<'a>) -> Result<Val<'a>, Val<'a>> {
+        let index = number(cx, &args, 2)? as i32;
+        set_value(cx, &args, index, args.get(3))
+    }
+
+    fn rna_len<'a>(cx: &mut HostCtx<'a>, args: Args<'a>) -> Result<Val<'a>, Val<'a>> {
+        let h = number(cx, &args, 0)?;
+        Ok(Val::num(f64::from(shim(cx, rna::coll_len(h))?)))
+    }
+
+    fn rna_at<'a>(cx: &mut HostCtx<'a>, args: Args<'a>) -> Result<Val<'a>, Val<'a>> {
+        let (h, index) = (number(cx, &args, 0)?, number(cx, &args, 1)? as i32);
+        Ok(Val::num(
+            shim(cx, rna::coll_get(h, index, None))?.unwrap_or(-1.0),
+        ))
+    }
+
+    fn rna_key<'a>(cx: &mut HostCtx<'a>, args: Args<'a>) -> Result<Val<'a>, Val<'a>> {
+        let h = number(cx, &args, 0)?;
+        let name = text_arg(cx, &args, 1)?;
+        Ok(Val::num(
+            shim(cx, rna::coll_get(h, 0, Some(&name)))?.unwrap_or(-1.0),
+        ))
+    }
+
+    fn rna_items<'a>(cx: &mut HostCtx<'a>, args: Args<'a>) -> Result<Val<'a>, Val<'a>> {
+        let h = number(cx, &args, 0)?;
+        let items = shim(
+            cx,
+            rna::coll_items(h, |items| {
+                items.iter().map(|h| Val::num(*h)).collect::<Vec<_>>()
+            }),
+        )?;
+        Ok(cx.array(&items))
+    }
+
+    fn rna_call<'a>(cx: &mut HostCtx<'a>, args: Args<'a>) -> Result<Val<'a>, Val<'a>> {
+        let (h, func) = (number(cx, &args, 0)?, number(cx, &args, 1)? as u32);
+        let list = args.get(2);
+        let len = cx
+            .get(list, "length")
+            .ok()
+            .and_then(Val::as_f64)
+            .unwrap_or(0.0) as u32;
+        let mut owned = Owned::default();
+        let mut values = Vec::with_capacity(len as usize);
+        for i in 0..len {
+            let item = cx.get_index(list, i).unwrap_or(Val::undefined());
+            match in_value(cx, item, &mut owned) {
+                Ok(value) => values.push(value),
+                Err(want) => {
+                    return Err(rna_error(
+                        cx,
+                        &format!("argument {}: expected {want}", i + 1),
+                    ));
+                }
+            }
+        }
+        let value = shim(cx, rna::call(h, func, &values))?;
+        Ok(out_value(cx, &value))
+    }
+
+    /// Bytes per element of RNA's RawPropertyType.
+    fn raw_size(raw_type: i32) -> Option<usize> {
+        match raw_type {
+            0 | 5 => Some(4),
+            1 | 7 => Some(2),
+            2 | 3 | 6 | 10 => Some(1),
+            4 | 8 | 9 => Some(8),
+            _ => None,
+        }
+    }
+
+    fn rna_foreach<'a>(cx: &mut HostCtx<'a>, args: Args<'a>) -> Result<Val<'a>, Val<'a>> {
+        let h = number(cx, &args, 0)?;
+        let attr = text_arg(cx, &args, 1)?;
+        let set = args.get(3).as_bool().unwrap_or(false);
+        let raw_type = number(cx, &args, 4)? as i32;
+        let Some(size) = raw_size(raw_type) else {
+            return Err(rna_error(cx, "foreach: unsupported typed array"));
+        };
+        let result = match cx.bytes_mut(args.get(2)) {
+            Some(bytes) => {
+                let count = (bytes.len() / size) as u32;
+                rna::foreach(h, &attr, set, bytes, raw_type, count)
+            }
+            None => return Err(rna_error(cx, "foreach: expected a typed array")),
+        };
+        shim(cx, result)?;
+        Ok(Val::undefined())
+    }
+
+    fn rna_keyframe_insert<'a>(cx: &mut HostCtx<'a>, args: Args<'a>) -> Result<Val<'a>, Val<'a>> {
+        let h = number(cx, &args, 0)?;
+        let path = text_arg(cx, &args, 1)?;
+        let index = args.get(2).as_f64().unwrap_or(-1.0) as i32;
+        let frame = args.get(3).as_f64();
+        shim(cx, rna::keyframe_insert(h, &path, index, frame))?;
+        Ok(Val::bool(true))
+    }
+
     fn finish(
         outcome: Outcome,
         stats: Stats,
@@ -960,10 +1389,11 @@ mod vm {
                     ),
                     _ => (ErrorCode::ScriptError, None),
                 };
+                let location = program_location(diagnostic.location);
                 // An error in an imported module names its file (innermost stack frame, or the
                 // module a failed import named).
                 let file_at = module_location(&message);
-                let at = match (&file_at, diagnostic.location) {
+                let at = match (&file_at, location) {
                     (Some((file, line, column)), _) => {
                         format!(" ({file}, line {line}, column {column})")
                     }
@@ -980,7 +1410,7 @@ mod vm {
                     details["file"] = json!(file);
                     details["line"] = json!(line);
                     details["column"] = json!(column);
-                } else if let Some((line, column)) = diagnostic.location {
+                } else if let Some((line, column)) = location {
                     details["line"] = json!(line);
                     details["column"] = json!(column);
                 }

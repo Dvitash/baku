@@ -688,7 +688,7 @@ index 293f1cd3..63f229f2 100644
  {
    /* Ensure within GPU render boundary. */
 diff --git a/source/creator/CMakeLists.txt b/source/creator/CMakeLists.txt
-index 75b66379..c64da210 100644
+index 75b66379..a1e98c36 100644
 --- a/source/creator/CMakeLists.txt
 +++ b/source/creator/CMakeLists.txt
 @@ -11,10 +11,17 @@ set(INC
@@ -709,7 +709,7 @@ index 75b66379..c64da210 100644
    PRIVATE bf::blenlib
    PRIVATE bf::bmesh
    bf_compositor
-@@ -298,7 +305,29 @@ endif()
+@@ -298,7 +305,30 @@ endif()
  add_c_and_cxx_flags_custom_test(blender)
  
  # message(STATUS "Configuring blender")
@@ -725,6 +725,7 @@ index 75b66379..c64da210 100644
 +    ba_shim_spatial.cc
 +    ba_shim_health.cc
 +    ba_shim_rig.cc
++    ba_shim_rna.cc
 +    ba_shim.h
 +    ba_shim_internal.hh
 +  )
@@ -740,7 +741,7 @@ index 75b66379..c64da210 100644
    add_definitions(-DWITH_PYTHON_MODULE)
  
    # Creates `./bpy/__init__.so` which can be imported as a Python module.
-@@ -854,6 +883,10 @@ if(UNIX AND NOT APPLE)
+@@ -854,6 +884,10 @@ if(UNIX AND NOT APPLE)
        DESTINATION "."
      )
  
@@ -3753,10 +3754,10 @@ index 00000000..542dfddc
 +}  // extern "C"
 diff --git a/source/creator/ba_shim.h b/source/creator/ba_shim.h
 new file mode 100644
-index 00000000..528949f3
+index 00000000..6981a208
 --- /dev/null
 +++ b/source/creator/ba_shim.h
-@@ -0,0 +1,212 @@
+@@ -0,0 +1,262 @@
 +/* SPDX-FileCopyrightText: 2026 blender-agent contributors
 + * SPDX-License-Identifier: GPL-3.0-or-later
 + *
@@ -3959,6 +3960,56 @@ index 00000000..528949f3
 +                               char **out_json);
 +BA_API int32_t ba_bake_op_json(const char *op, const char *payload_json, char **out_json);
 +BA_API int32_t ba_asset_io_json(const char *op, const char *payload_json, char **out_json);
++
++/* --- Handle-based RNA access for scripts (ba_shim_rna.cc) ---
++ * Handles live from ba_rna_begin to ba_rna_end. Struct/collection handles cross as one double:
++ * handle * 65536 + type id (ba_rna_type_json describes the type: properties and functions by
++ * index). Strings and arrays in returned values stay valid until the next ba_rna_* call. */
++typedef enum BaRnaTag {
++  BA_RNA_UNSET = -1, /* argument not given */
++  BA_RNA_NONE = 0,   /* null */
++  BA_RNA_BOOL = 1,
++  BA_RNA_NUMBER = 2,
++  BA_RNA_STRING = 3, /* also enum identifiers */
++  BA_RNA_FLAGS = 4,  /* enum flag set: comma-separated identifiers */
++  BA_RNA_HANDLE = 5, /* encoded handle in num */
++  BA_RNA_ARRAY = 6,
++  BA_RNA_BOOL_ARRAY = 7,
++} BaRnaTag;
++
++typedef struct BaRnaValue {
++  int32_t tag;
++  int32_t len;
++  double num;
++  const char *str;
++  const double *arr;
++} BaRnaValue;
++
++BA_API int32_t ba_rna_begin(void);
++BA_API int32_t ba_rna_end(int32_t *out_mutated);
++/* Returns 1 when RNA writes happened since the last call (the scene is then marked changed).
++ * scene_changed: something outside the binding changed the scene, so every handle is checked
++ * again before its next use. */
++BA_API int32_t ba_rna_invalidate(int32_t scene_changed);
++/* root 0 = BlendData (bpy.data), 1 = Context (bpy.context). */
++BA_API int32_t ba_rna_root(int32_t root, double *out_handle);
++BA_API int32_t ba_rna_type_json(uint32_t type, const char **out_json);
++BA_API int32_t ba_rna_get(uint64_t handle, uint32_t prop, BaRnaValue *out);
++BA_API int32_t ba_rna_get_index(uint64_t handle, uint32_t prop, int32_t index, double *out);
++/* index >= 0 writes one element of an array property. */
++BA_API int32_t ba_rna_set(uint64_t handle, uint32_t prop, int32_t index, const BaRnaValue *value);
++BA_API int32_t ba_rna_coll_len(uint64_t handle, int32_t *out_len);
++/* By name when name is non-null, else by index (negative from the end); -1 when missing. */
++BA_API int32_t ba_rna_coll_get(uint64_t handle, int32_t index, const char *name, double *out_handle);
++BA_API int32_t ba_rna_coll_items(uint64_t handle, const double **out_items, int32_t *out_len);
++/* Positional arguments in parameter order (BA_RNA_UNSET = not given); the first output in out. */
++BA_API int32_t ba_rna_call(
++    uint64_t handle, uint32_t func, const BaRnaValue *args, uint32_t num_args, BaRnaValue *out);
++/* foreach_get / foreach_set: raw_type is RNA's RawPropertyType, count elements of buf. */
++BA_API int32_t ba_rna_foreach(
++    uint64_t handle, const char *attr, int32_t set, void *buf, int32_t raw_type, uint32_t count);
++BA_API int32_t ba_rna_keyframe_insert(
++    uint64_t handle, const char *data_path, int32_t index, double frame, int32_t use_frame);
 +
 +/* --- Agent-facing embedded Python capability ONLY (python.* & addon.*) --- */
 +BA_API int32_t ba_python_exec(const char *code, char **out_json);
@@ -9313,6 +9364,1399 @@ index 00000000..b8361553
 +}
 +
 +}  // extern "C"
+diff --git a/source/creator/ba_shim_rna.cc b/source/creator/ba_shim_rna.cc
+new file mode 100644
+index 00000000..4151ebc5
+--- /dev/null
++++ b/source/creator/ba_shim_rna.cc
+@@ -0,0 +1,1387 @@
++/* SPDX-FileCopyrightText: 2026 blender-agent contributors
++ * SPDX-License-Identifier: GPL-3.0-or-later
++ *
++ * Handle-based RNA access for scripts (psychoscript D / C), modelled on bpy_rna.cc: a script
++ * holds integer handles to PointerRNA (structs) and (PointerRNA, collection property) pairs,
++ * reads and writes properties by index into a per-type property table, calls RNA functions with
++ * parameter marshalling as pyrna_func_call does, and moves bulk data with
++ * RNA_property_collection_raw_get/set as foreach_get/set do.
++ *
++ * Safety: a handle never dereferences freed memory. bpy (without WITH_PYTHON_SAFETY) only
++ * invalidates the Python object passed to a remove function; other references dangle. Here every
++ * handle carries the epoch it was last checked in. Any RNA function call, or any outside change
++ * the caller reports (ba_rna_invalidate), starts a new epoch; a handle from an older epoch is
++ * checked before use: an ID handle against the set of live IDs (pointer + session_uid), a
++ * sub-data handle by deriving it again from its parent (collection item by name, or by index and
++ * data pointer, or its path from the ID). A handle that no longer resolves is dead and every use
++ * is an error.
++ */
++
++#include "ba_shim_internal.hh"
++
++#include <optional>
++#include <unordered_map>
++
++#include "MEM_guardedalloc.h"
++
++#include "DNA_anim_types.h"
++
++#include "ANIM_keyframing.hh"
++#include "BKE_animsys.hh"
++#include "BKE_report.hh"
++#include "DEG_depsgraph.hh"
++#include "DEG_depsgraph_query.hh"
++#include "RNA_prototypes.hh"
++
++namespace blender {
++bContext *ba_creator_context();
++}  // namespace blender
++
++using namespace blender;
++using namespace blender::ba_internal;
++
++namespace {
++
++struct Handle {
++  PointerRNA ptr;
++  /** ptr's type when made: a remove function clears ptr, errors still name it. */
++  StructRNA *type = nullptr;
++  /** Non-null: a collection handle, ptr is the collection's owner. */
++  PropertyRNA *coll = nullptr;
++  /** The owner ID when the handle is (or is inside) an ID, with its session_uid. */
++  ID *owner = nullptr;
++  uint32_t owner_uid = 0;
++  uint32_t epoch = 0;
++  /** How to derive it again: root kind (parent < 0), or parent + property / collection key. */
++  int64_t parent = -1;
++  PropertyRNA *via = nullptr;
++  int32_t root = -1;
++  int32_t index = -1;
++  std::string name;
++  /** For sub-data without a parent: its path from the owner ID. */
++  std::string path;
++  bool has_path = false;
++  bool dead = false;
++};
++
++struct TypeInfo {
++  StructRNA *srna = nullptr;
++  bool coll = false;
++  std::vector<PropertyRNA *> props;
++  std::vector<FunctionRNA *> funcs;
++  std::string json;
++};
++
++std::vector<Handle> g_handles;
++std::vector<TypeInfo> g_types;
++std::unordered_map<StructRNA *, uint32_t> g_struct_types;
++std::unordered_map<StructRNA *, uint32_t> g_coll_types;
++uint32_t g_epoch = 1;
++uint32_t g_id_epoch = 1;
++uint32_t g_live_epoch = 0;
++std::unordered_map<ID *, uint32_t> g_live;
++bool g_mutated = false;
++/* Strings and arrays handed out stay valid until the next call. */
++std::string g_str;
++std::vector<double> g_arr;
++
++/** RNA functions that touch files: refused (see the design note). */
++const char *const DENIED_FUNCTIONS[] = {
++    "Image.save",
++    "Image.save_render",
++    "Image.pack",
++    "Image.unpack",
++    "Image.reload",
++    "Sound.pack",
++    "Sound.unpack",
++    "VectorFont.pack",
++    "VectorFont.unpack",
++    "Library.reload",
++    "BlendDataLibraries.write",
++    "BlendDataLibraries.load",
++    "MovieClip.reload",
++};
++
++bool fail(const std::string &msg)
++{
++  set_error(msg);
++  return false;
++}
++
++bool denied_function(StructRNA *srna, FunctionRNA *func)
++{
++  const std::string key = std::string(srna ? RNA_struct_identifier(srna) : "") + "." +
++                          RNA_function_identifier(func);
++  for (const char *d : DENIED_FUNCTIONS) {
++    if (key == d) {
++      return true;
++    }
++  }
++  return false;
++}
++
++/** Preferences change the machine, not the scene: read-only from scripts. */
++bool denied_write(StructRNA *srna)
++{
++  for (StructRNA *s = srna; s; s = RNA_struct_base(s)) {
++    if (STRPREFIX(RNA_struct_identifier(s), "Preferences")) {
++      return true;
++    }
++  }
++  return false;
++}
++
++std::vector<StructRNA *> base_chain(StructRNA *srna)
++{
++  std::vector<StructRNA *> chain;
++  for (StructRNA *s = srna; s; s = RNA_struct_base(s)) {
++    chain.insert(chain.begin(), s);
++  }
++  return chain;
++}
++
++uint32_t type_id(StructRNA *srna, bool coll, PointerRNA *owner, PropertyRNA *coll_prop)
++{
++  auto &map = coll ? g_coll_types : g_struct_types;
++  /* Collections without a collection struct are keyed by their item type. */
++  StructRNA *key = srna;
++  StructRNA *item = coll ? RNA_property_pointer_type(owner, coll_prop) : nullptr;
++  if (coll && !srna) {
++    key = item;
++  }
++  auto it = map.find(key);
++  if (it != map.end()) {
++    return it->second;
++  }
++  TypeInfo ti;
++  ti.srna = srna;
++  ti.coll = coll;
++  std::ostringstream ss;
++  ss << "{\"id\":" << g_types.size() << ",\"coll\":" << (coll ? "true" : "false");
++  if (coll) {
++    ss << ",\"name\":" << json_escape(srna ? RNA_struct_identifier(srna) : "")
++       << ",\"item\":" << json_escape(item ? RNA_struct_identifier(item) : "");
++  }
++  else {
++    ss << ",\"name\":" << json_escape(RNA_struct_identifier(srna))
++       << ",\"is_id\":" << (RNA_struct_is_ID(srna) ? "true" : "false");
++  }
++  /* Properties, own and inherited: [name, kind, static array length (-1 dynamic), read-only]. */
++  ss << ",\"props\":[";
++  bool first = true;
++  if (!coll) {
++    for (StructRNA *s : base_chain(srna)) {
++      for (PropertyRNA &prop : *RNA_struct_type_properties(s)) {
++        const char *ident = RNA_property_identifier(&prop);
++        if (STREQ(ident, "rna_type")) {
++          continue;
++        }
++        const PropertyType t = RNA_property_type(&prop);
++        const int flag = RNA_property_flag(&prop);
++        char kind = '?';
++        switch (t) {
++          case PROP_BOOLEAN:
++            kind = 'b';
++            break;
++          case PROP_INT:
++            kind = 'i';
++            break;
++          case PROP_FLOAT:
++            kind = 'f';
++            break;
++          case PROP_STRING:
++            kind = 's';
++            break;
++          case PROP_ENUM:
++            kind = (flag & PROP_ENUM_FLAG) ? 'E' : 'e';
++            break;
++          case PROP_POINTER:
++            kind = 'p';
++            break;
++          case PROP_COLLECTION:
++            kind = 'c';
++            break;
++        }
++        int len = 0;
++        if (ELEM(t, PROP_BOOLEAN, PROP_INT, PROP_FLOAT) && RNA_property_array_check(&prop)) {
++          len = (flag & PROP_DYNAMIC) ? -1 : int(RNA_property_array_length(nullptr, &prop));
++        }
++        ss << (first ? "" : ",") << "[" << json_escape(ident) << ",\"" << kind << "\"," << len
++           << "," << ((flag & PROP_EDITABLE) ? 0 : 1) << "]";
++        first = false;
++        ti.props.push_back(&prop);
++      }
++    }
++  }
++  /* Functions: [name, [[parameter, required]...] (inputs), return kind: p pointer, a array,
++   * v value, - none]. */
++  ss << "],\"funcs\":[";
++  first = true;
++  if (srna) {
++    for (StructRNA *s : base_chain(srna)) {
++      for (const std::unique_ptr<FunctionRNA> &func : RNA_struct_type_functions(s)) {
++        ss << (first ? "" : ",") << "[" << json_escape(RNA_function_identifier(func.get()))
++           << ",[";
++        bool pf = true;
++        char ret = '-';
++        for (PropertyRNA &parm : *RNA_function_defined_parameters(func.get())) {
++          const int pflag = RNA_parameter_flag(&parm);
++          if (pflag & PARM_OUTPUT) {
++            if (ret == '-') {
++              const PropertyType pt = RNA_property_type(&parm);
++              ret = pt == PROP_POINTER ? 'p' : RNA_property_array_check(&parm) ? 'a' : 'v';
++            }
++            continue;
++          }
++          ss << (pf ? "" : ",") << "[" << json_escape(RNA_property_identifier(&parm)) << ","
++             << ((pflag & PARM_REQUIRED) ? 1 : 0) << "]";
++          pf = false;
++        }
++        ss << "],\"" << ret << "\"]";
++        first = false;
++        ti.funcs.push_back(func.get());
++      }
++    }
++  }
++  ss << "]}";
++  ti.json = ss.str();
++  const uint32_t id = uint32_t(g_types.size());
++  g_types.push_back(std::move(ti));
++  map.emplace(key, id);
++  return id;
++}
++
++uint32_t handle_type(Handle &h)
++{
++  if (h.coll) {
++    std::optional<PointerRNA> cptr = RNA_property_collection_type_get(&h.ptr, h.coll);
++    return type_id(cptr ? cptr->type : nullptr, true, &h.ptr, h.coll);
++  }
++  return type_id(h.ptr.type, false, nullptr, nullptr);
++}
++
++/** handle * 65536 + type: one JS number names a handle and its accessor type. */
++double encode(uint64_t h)
++{
++  return double(h) * 65536.0 + double(handle_type(g_handles[h]));
++}
++
++uint64_t decode(double v)
++{
++  return uint64_t(v / 65536.0);
++}
++
++void rebuild_live()
++{
++  g_live.clear();
++  bContext *C = ba_creator_context();
++  if (!C) {
++    return;
++  }
++  Main *bmain = CTX_data_main(C);
++  ID *id;
++  FOREACH_MAIN_ID_BEGIN (bmain, id) {
++    g_live.emplace(id, id->session_uid);
++  }
++  FOREACH_MAIN_ID_END;
++  g_live_epoch = g_id_epoch;
++}
++
++bool id_live(ID *id, uint32_t uid)
++{
++  if (g_live_epoch != g_id_epoch) {
++    rebuild_live();
++  }
++  auto it = g_live.find(id);
++  return it != g_live.end() && it->second == uid;
++}
++
++PointerRNA root_ptr(int32_t root)
++{
++  bContext *C = ba_creator_context();
++  if (root == 0) {
++    return RNA_main_pointer_create(CTX_data_main(C));
++  }
++  return RNA_pointer_create_discrete(nullptr, RNA_Context, C);
++}
++
++uint64_t add_handle(Handle h)
++{
++  h.epoch = g_epoch;
++  h.type = h.ptr.type;
++  g_handles.push_back(std::move(h));
++  return g_handles.size() - 1;
++}
++
++std::string type_name(const Handle &h)
++{
++  StructRNA *type = h.type ? h.type : h.ptr.type;
++  return type ? RNA_struct_identifier(type) : "?";
++}
++
++/** An ID in Main: checked against the live set. Embedded IDs (a scene's master collection, a
++ * material's node tree) are not in Main and are derived again from their parent instead. */
++bool is_main_id(const PointerRNA &ptr)
++{
++  return ptr.type && RNA_struct_is_ID(ptr.type) && ptr.data &&
++         !(static_cast<ID *>(ptr.data)->flag & ID_FLAG_EMBEDDED_DATA);
++}
++
++/** A handle to an ID, or to sub-data derived from parent. */
++Handle make_handle(const PointerRNA &np, int64_t parent)
++{
++  Handle h;
++  h.ptr = np;
++  if (is_main_id(np)) {
++    h.owner = static_cast<ID *>(np.data);
++    h.owner_uid = h.owner->session_uid;
++  }
++  else {
++    h.parent = parent;
++    if (np.owner_id && !(np.owner_id->flag & ID_FLAG_EMBEDDED_DATA)) {
++      h.owner = np.owner_id;
++      h.owner_uid = np.owner_id->session_uid;
++    }
++  }
++  return h;
++}
++
++/** The handle, checked for this epoch; nullptr (error set) when it is gone. */
++Handle *resolve(uint64_t hi)
++{
++  if (hi >= g_handles.size()) {
++    fail("invalid RNA handle");
++    return nullptr;
++  }
++  Handle *h = &g_handles[hi];
++  auto removed = [&]() -> Handle * {
++    h = &g_handles[hi];
++    h->dead = true;
++    set_error("StructRNA of type " + type_name(*h) + " has been removed");
++    return nullptr;
++  };
++  if (h->dead) {
++    return removed();
++  }
++  if (h->epoch == g_epoch) {
++    return h;
++  }
++  if (h->parent < 0 && h->root >= 0) {
++    h->ptr = root_ptr(h->root);
++    h->epoch = g_epoch;
++    return h;
++  }
++  if (h->owner && !id_live(h->owner, h->owner_uid)) {
++    return removed();
++  }
++  const bool is_id = !h->coll && h->owner && h->ptr.data == h->owner;
++  if (!is_id) {
++    PointerRNA np;
++    if (h->parent >= 0) {
++      const int64_t parent = h->parent;
++      Handle *p = resolve(uint64_t(parent));
++      h = &g_handles[hi];
++      if (!p) {
++        return removed();
++      }
++      if (h->coll) {
++        /* A collection of the parent struct. */
++        np = p->ptr;
++      }
++      else if (p->coll) {
++        /* An item of the parent collection. */
++        bool found = false;
++        if (!h->name.empty()) {
++          found = RNA_property_collection_lookup_string(&p->ptr, p->coll, h->name.c_str(), &np);
++        }
++        else {
++          found = RNA_property_collection_lookup_int(&p->ptr, p->coll, h->index, &np) &&
++                  np.data == h->ptr.data;
++          if (!found) {
++            /* Moved within the collection: find the same data. */
++            int i = 0;
++            RNA_PROP_BEGIN (&p->ptr, itemptr, p->coll) {
++              if (itemptr.data == h->ptr.data) {
++                np = itemptr;
++                h->index = i;
++                found = true;
++                break;
++              }
++              i++;
++            }
++            RNA_PROP_END;
++          }
++        }
++        if (!found || !np.data) {
++          return removed();
++        }
++      }
++      else if (h->via) {
++        np = RNA_property_pointer_get(&p->ptr, h->via);
++        if (!np.data || np.data != h->ptr.data) {
++          return removed();
++        }
++      }
++      else {
++        return removed();
++      }
++    }
++    else if (h->has_path && h->owner) {
++      PointerRNA idptr = RNA_id_pointer_create(h->owner);
++      if (!RNA_path_resolve(&idptr, h->path.c_str(), &np, nullptr) || !np.data) {
++        return removed();
++      }
++    }
++    else {
++      set_error("StructRNA of type " + type_name(*h) +
++                " may have moved since the last RNA function call; get it again from its owner");
++      return nullptr;
++    }
++    h->ptr = np;
++  }
++  h->epoch = g_epoch;
++  return h;
++}
++
++TypeInfo &type_of(Handle &h)
++{
++  return g_types[handle_type(h)];
++}
++
++std::string prop_label(PropertyRNA *prop, const Handle &h)
++{
++  return type_name(h) + "." + RNA_property_identifier(prop);
++}
++
++PropertyRNA *prop_of(Handle &h, uint32_t pi)
++{
++  TypeInfo &ti = type_of(h);
++  if (h.coll || pi >= ti.props.size()) {
++    fail("invalid property index for " + type_name(h));
++    return nullptr;
++  }
++  return ti.props[pi];
++}
++
++/** A sub-data or ID pointer without a known parent (function return values). */
++uint64_t loose_handle(const PointerRNA &np)
++{
++  Handle h = make_handle(np, -1);
++  if (h.owner && h.ptr.data == h.owner) {
++    g_live.emplace(h.owner, h.owner_uid);
++  }
++  else if (np.owner_id) {
++    if (std::optional<std::string> path = RNA_path_from_ID_to_struct(&np)) {
++      h.path = *path;
++      h.has_path = true;
++    }
++  }
++  return add_handle(std::move(h));
++}
++
++void value_from_prop(bContext *C, PointerRNA *ptr, PropertyRNA *prop, int64_t self, BaRnaValue *out)
++{
++  *out = {};
++  const PropertyType t = RNA_property_type(prop);
++  const int len = RNA_property_array_check(prop) ? RNA_property_array_length(ptr, prop) : 0;
++  if (len > 0) {
++    g_arr.resize(static_cast<size_t>(len));
++    out->tag = BA_RNA_ARRAY;
++    out->len = len;
++    switch (t) {
++      case PROP_FLOAT: {
++        std::vector<float> v(static_cast<size_t>(len));
++        RNA_property_float_get_array(ptr, prop, v.data());
++        for (int i = 0; i < len; i++) {
++          g_arr[i] = v[i];
++        }
++        break;
++      }
++      case PROP_INT: {
++        std::vector<int> v(static_cast<size_t>(len));
++        RNA_property_int_get_array(ptr, prop, v.data());
++        for (int i = 0; i < len; i++) {
++          g_arr[i] = v[i];
++        }
++        break;
++      }
++      case PROP_BOOLEAN: {
++        std::unique_ptr<bool[]> v(new bool[size_t(len)]);
++        RNA_property_boolean_get_array(ptr, prop, v.get());
++        for (int i = 0; i < len; i++) {
++          g_arr[i] = v[i] ? 1.0 : 0.0;
++        }
++        out->tag = BA_RNA_BOOL_ARRAY;
++        break;
++      }
++      default:
++        break;
++    }
++    out->arr = g_arr.data();
++    return;
++  }
++  switch (t) {
++    case PROP_BOOLEAN:
++      out->tag = BA_RNA_BOOL;
++      out->num = RNA_property_boolean_get(ptr, prop) ? 1 : 0;
++      break;
++    case PROP_INT:
++      out->tag = BA_RNA_NUMBER;
++      out->num = RNA_property_int_get(ptr, prop);
++      break;
++    case PROP_FLOAT:
++      out->tag = BA_RNA_NUMBER;
++      out->num = RNA_property_float_get(ptr, prop);
++      break;
++    case PROP_STRING:
++      g_str = RNA_property_string_get(ptr, prop);
++      out->tag = BA_RNA_STRING;
++      out->str = g_str.c_str();
++      out->len = int32_t(g_str.size());
++      break;
++    case PROP_ENUM: {
++      const int value = RNA_property_enum_get(ptr, prop);
++      if (RNA_property_flag(prop) & PROP_ENUM_FLAG) {
++        const char *flags[65] = {nullptr};
++        RNA_property_enum_bitflag_identifiers(C, ptr, prop, value, flags);
++        g_str.clear();
++        for (const char *f : flags) {
++          if (!f) {
++            break;
++          }
++          g_str += g_str.empty() ? "" : ",";
++          g_str += f;
++        }
++        out->tag = BA_RNA_FLAGS;
++      }
++      else {
++        const char *ident = "";
++        RNA_property_enum_identifier(C, ptr, prop, value, &ident);
++        g_str = ident ? ident : "";
++        out->tag = BA_RNA_STRING;
++      }
++      out->str = g_str.c_str();
++      out->len = int32_t(g_str.size());
++      break;
++    }
++    case PROP_POINTER: {
++      PointerRNA np = RNA_property_pointer_get(ptr, prop);
++      if (np.data) {
++        Handle h = make_handle(np, self);
++        h.via = prop;
++        out->tag = BA_RNA_HANDLE;
++        out->num = encode(add_handle(std::move(h)));
++      }
++      break;
++    }
++    case PROP_COLLECTION:
++      break;
++  }
++}
++
++bool enum_from_string(bContext *C, PointerRNA *ptr, PropertyRNA *prop, const char *s, int *r_value)
++{
++  if (RNA_property_flag(prop) & PROP_ENUM_FLAG) {
++    int v = 0;
++    const std::string all = s ? s : "";
++    size_t start = 0;
++    while (start <= all.size()) {
++      const size_t end = std::min(all.find(',', start), all.size());
++      const std::string one = all.substr(start, end - start);
++      if (!one.empty()) {
++        int bit = 0;
++        if (!RNA_property_enum_value(C, ptr, prop, one.c_str(), &bit)) {
++          return fail("enum \"" + one + "\" not found in '" + RNA_property_identifier(prop) + "'");
++        }
++        v |= bit;
++      }
++      start = end + 1;
++    }
++    *r_value = v;
++    return true;
++  }
++  if (!s || !RNA_property_enum_value(C, ptr, prop, s, r_value)) {
++    return fail(std::string("enum \"") + (s ? s : "") + "\" not found in '" +
++                RNA_property_identifier(prop) + "'");
++  }
++  return true;
++}
++
++Handle *handle_arg(const BaRnaValue &v, StructRNA *want, const std::string &what)
++{
++  if (v.tag != BA_RNA_HANDLE) {
++    fail(what + ": expected an RNA struct or null");
++    return nullptr;
++  }
++  Handle *h = resolve(decode(v.num));
++  if (!h) {
++    return nullptr;
++  }
++  if (h->coll) {
++    fail(what + ": expected a struct, got a collection");
++    return nullptr;
++  }
++  if (want && !RNA_struct_is_a(h->ptr.type, want)) {
++    fail(what + ": expected " + RNA_struct_identifier(want) + ", got " + type_name(*h));
++    return nullptr;
++  }
++  return h;
++}
++
++bool write_prop(bContext *C, Handle &h, PropertyRNA *prop, int index, const BaRnaValue &v)
++{
++  PointerRNA *ptr = &h.ptr;
++  const std::string label = prop_label(prop, h);
++  if (!RNA_property_editable(ptr, prop) || denied_write(ptr->type)) {
++    return fail(label + " is read-only");
++  }
++  const PropertyType t = RNA_property_type(prop);
++  const int len = RNA_property_array_check(prop) ? RNA_property_array_length(ptr, prop) : 0;
++  auto number = [&](double *r) {
++    if (!ELEM(v.tag, BA_RNA_NUMBER, BA_RNA_BOOL)) {
++      return fail(label + ": expected a number");
++    }
++    *r = v.num;
++    return true;
++  };
++  double n;
++  if (len > 0 && index < 0) {
++    if (!ELEM(v.tag, BA_RNA_ARRAY, BA_RNA_BOOL_ARRAY) || v.len != len) {
++      return fail(label + ": expected a sequence of " + std::to_string(len) + " numbers");
++    }
++    switch (t) {
++      case PROP_FLOAT: {
++        std::vector<float> a(static_cast<size_t>(len));
++        for (int i = 0; i < len; i++) {
++          a[i] = float(v.arr[i]);
++        }
++        RNA_property_float_set_array(ptr, prop, a.data());
++        break;
++      }
++      case PROP_INT: {
++        std::vector<int> a(static_cast<size_t>(len));
++        for (int i = 0; i < len; i++) {
++          a[i] = int(v.arr[i]);
++        }
++        RNA_property_int_set_array(ptr, prop, a.data());
++        break;
++      }
++      case PROP_BOOLEAN: {
++        std::unique_ptr<bool[]> a(new bool[size_t(len)]);
++        for (int i = 0; i < len; i++) {
++          a[i] = v.arr[i] != 0.0;
++        }
++        RNA_property_boolean_set_array(ptr, prop, a.get());
++        break;
++      }
++      default:
++        return fail(label + ": not an array");
++    }
++  }
++  else if (len > 0) {
++    if (index >= len) {
++      return fail(label + ": index " + std::to_string(index) + " out of range");
++    }
++    if (!number(&n)) {
++      return false;
++    }
++    switch (t) {
++      case PROP_FLOAT:
++        RNA_property_float_set_index(ptr, prop, index, float(n));
++        break;
++      case PROP_INT:
++        RNA_property_int_set_index(ptr, prop, index, int(n));
++        break;
++      case PROP_BOOLEAN:
++        RNA_property_boolean_set_index(ptr, prop, index, n != 0.0);
++        break;
++      default:
++        return fail(label + ": not an array");
++    }
++  }
++  else {
++    switch (t) {
++      case PROP_BOOLEAN:
++        if (!number(&n)) {
++          return false;
++        }
++        RNA_property_boolean_set(ptr, prop, n != 0.0);
++        break;
++      case PROP_INT:
++        if (!number(&n)) {
++          return false;
++        }
++        RNA_property_int_set(ptr, prop, int(n));
++        break;
++      case PROP_FLOAT:
++        if (!number(&n)) {
++          return false;
++        }
++        RNA_property_float_set(ptr, prop, float(n));
++        break;
++      case PROP_STRING:
++        if (v.tag != BA_RNA_STRING) {
++          return fail(label + ": expected a string");
++        }
++        RNA_property_string_set(ptr, prop, v.str);
++        break;
++      case PROP_ENUM: {
++        if (!ELEM(v.tag, BA_RNA_STRING, BA_RNA_FLAGS)) {
++          return fail(label + ": expected an enum identifier string");
++        }
++        int value = 0;
++        if (!enum_from_string(C, ptr, prop, v.str, &value)) {
++          return false;
++        }
++        RNA_property_enum_set(ptr, prop, value);
++        break;
++      }
++      case PROP_POINTER: {
++        PointerRNA value{};
++        if (v.tag != BA_RNA_NONE) {
++          Handle *p = handle_arg(v, RNA_property_pointer_type(ptr, prop), label);
++          if (!p) {
++            return false;
++          }
++          value = p->ptr;
++        }
++        ReportList reports;
++        BKE_reports_init(&reports, RPT_STORE);
++        RNA_property_pointer_set(ptr, prop, value, &reports);
++        char *err = BKE_reports_string(&reports, RPT_ERROR);
++        const std::string msg = err ? err : "";
++        if (err) {
++          MEM_delete(err);
++        }
++        BKE_reports_free(&reports);
++        if (!msg.empty()) {
++          return fail(label + ": " + msg);
++        }
++        break;
++      }
++      case PROP_COLLECTION:
++        return fail(label + ": a collection cannot be assigned");
++    }
++  }
++  RNA_property_update(C, ptr, prop);
++  g_mutated = true;
++  return true;
++}
++
++/** Write one function argument into its parameter slot (pyrna_py_to_prop's parameter path). */
++bool write_parm(bContext *C,
++                PointerRNA *self,
++                PropertyRNA *parm,
++                void *data,
++                const BaRnaValue &v,
++                std::vector<std::string> &strings,
++                std::vector<std::pair<uint64_t, PointerRNA *>> &ptr_parms)
++{
++  const std::string label = RNA_property_identifier(parm);
++  const PropertyType t = RNA_property_type(parm);
++  const int flag = RNA_property_flag(parm);
++  const int pflag = RNA_parameter_flag(parm);
++  if (RNA_property_array_check(parm)) {
++    if (flag & PROP_DYNAMIC) {
++      return fail(label + ": dynamic array parameters are not supported yet");
++    }
++    const int len = RNA_property_array_length(self, parm);
++    if (!ELEM(v.tag, BA_RNA_ARRAY, BA_RNA_BOOL_ARRAY) || v.len != len) {
++      return fail(label + ": expected a sequence of " + std::to_string(len) + " numbers");
++    }
++    for (int i = 0; i < len; i++) {
++      switch (t) {
++        case PROP_FLOAT:
++          static_cast<float *>(data)[i] = float(v.arr[i]);
++          break;
++        case PROP_INT:
++          static_cast<int *>(data)[i] = int(v.arr[i]);
++          break;
++        case PROP_BOOLEAN:
++          static_cast<bool *>(data)[i] = v.arr[i] != 0.0;
++          break;
++        default:
++          break;
++      }
++    }
++    return true;
++  }
++  switch (t) {
++    case PROP_BOOLEAN:
++      *static_cast<bool *>(data) = v.num != 0.0;
++      return ELEM(v.tag, BA_RNA_BOOL, BA_RNA_NUMBER) || fail(label + ": expected a boolean");
++    case PROP_INT:
++      *static_cast<int *>(data) = int(v.num);
++      return ELEM(v.tag, BA_RNA_BOOL, BA_RNA_NUMBER) || fail(label + ": expected a number");
++    case PROP_FLOAT:
++      *static_cast<float *>(data) = float(v.num);
++      return ELEM(v.tag, BA_RNA_BOOL, BA_RNA_NUMBER) || fail(label + ": expected a number");
++    case PROP_STRING:
++      if (v.tag != BA_RNA_STRING) {
++        return fail(label + ": expected a string");
++      }
++      strings.emplace_back(v.str);
++      if (flag & PROP_THICK_WRAP) {
++        BLI_strncpy(static_cast<char *>(data),
++                    strings.back().c_str(),
++                    size_t(RNA_property_string_maxlength(parm)));
++      }
++      else {
++        *static_cast<const char **>(data) = strings.back().c_str();
++      }
++      return true;
++    case PROP_ENUM: {
++      if (!ELEM(v.tag, BA_RNA_STRING, BA_RNA_FLAGS)) {
++        return fail(label + ": expected an enum identifier string");
++      }
++      int value = 0;
++      if (!enum_from_string(C, self, parm, v.str, &value)) {
++        return false;
++      }
++      *static_cast<int *>(data) = value;
++      return true;
++    }
++    case PROP_POINTER: {
++      if (v.tag == BA_RNA_NONE) {
++        if (flag & PROP_NEVER_NULL) {
++          return fail(label + ": may not be null");
++        }
++        return true;
++      }
++      Handle *h = handle_arg(v, RNA_property_pointer_type(self, parm), label);
++      if (!h) {
++        return false;
++      }
++      if (pflag & PARM_RNAPTR) {
++        if (flag & PROP_THICK_WRAP) {
++          *static_cast<PointerRNA *>(data) = h->ptr;
++          ptr_parms.emplace_back(decode(v.num), static_cast<PointerRNA *>(data));
++        }
++        else {
++          /* The handle's own pointer: a remove function invalidates it (RNA_POINTER_INVALIDATE). */
++          *static_cast<PointerRNA **>(data) = &h->ptr;
++          ptr_parms.emplace_back(decode(v.num), &h->ptr);
++        }
++      }
++      else {
++        *static_cast<void **>(data) = h->ptr.data;
++      }
++      return true;
++    }
++    case PROP_COLLECTION:
++      return fail(label + ": collection parameters are not supported yet");
++  }
++  return true;
++}
++
++/** A function's return value (pyrna_param_to_py). */
++void read_parm(bContext *C,
++               PointerRNA *self,
++               PropertyRNA *parm,
++               void *data,
++               BaRnaValue *out,
++               int64_t coll_handle)
++{
++  *out = {};
++  const PropertyType t = RNA_property_type(parm);
++  const int flag = RNA_property_flag(parm);
++  if (RNA_property_array_check(parm) && !(flag & PROP_DYNAMIC)) {
++    const int len = RNA_property_array_length(self, parm);
++    g_arr.resize(static_cast<size_t>(len));
++    for (int i = 0; i < len; i++) {
++      switch (t) {
++        case PROP_FLOAT:
++          g_arr[i] = static_cast<float *>(data)[i];
++          break;
++        case PROP_INT:
++          g_arr[i] = static_cast<int *>(data)[i];
++          break;
++        case PROP_BOOLEAN:
++          g_arr[i] = static_cast<bool *>(data)[i];
++          break;
++        default:
++          break;
++      }
++    }
++    out->tag = BA_RNA_ARRAY;
++    out->len = len;
++    out->arr = g_arr.data();
++    return;
++  }
++  switch (t) {
++    case PROP_BOOLEAN:
++      out->tag = BA_RNA_BOOL;
++      out->num = *static_cast<bool *>(data);
++      break;
++    case PROP_INT:
++      out->tag = BA_RNA_NUMBER;
++      out->num = *static_cast<int *>(data);
++      break;
++    case PROP_FLOAT:
++      out->tag = BA_RNA_NUMBER;
++      out->num = *static_cast<float *>(data);
++      break;
++    case PROP_STRING: {
++      const char *s = (flag & PROP_THICK_WRAP) ? static_cast<const char *>(data) :
++                                                *static_cast<const char **>(data);
++      g_str = s ? s : "";
++      out->tag = BA_RNA_STRING;
++      out->str = g_str.c_str();
++      out->len = int32_t(g_str.size());
++      break;
++    }
++    case PROP_ENUM: {
++      const char *ident = "";
++      RNA_property_enum_identifier(C, self, parm, *static_cast<int *>(data), &ident);
++      g_str = ident ? ident : "";
++      out->tag = BA_RNA_STRING;
++      out->str = g_str.c_str();
++      out->len = int32_t(g_str.size());
++      break;
++    }
++    case PROP_POINTER: {
++      PointerRNA np;
++      if (RNA_parameter_flag(parm) & PARM_RNAPTR) {
++        np = (flag & PROP_THICK_WRAP) ? *static_cast<PointerRNA *>(data) :
++                                        **static_cast<PointerRNA **>(data);
++      }
++      else {
++        void *d = *static_cast<void **>(data);
++        StructRNA *ptype = RNA_property_pointer_type(self, parm);
++        np = (d && RNA_struct_is_ID(ptype)) ? RNA_id_pointer_create(static_cast<ID *>(d)) :
++                                              RNA_pointer_create_with_parent(*self, ptype, d);
++      }
++      if (!np.data) {
++        break;
++      }
++      uint64_t h;
++      int index = -1;
++      if (coll_handle >= 0 && !RNA_struct_is_ID(np.type)) {
++        Handle &ch = g_handles[size_t(coll_handle)];
++        StructRNA *item_type = RNA_property_pointer_type(&ch.ptr, ch.coll);
++        if (RNA_struct_is_a(np.type, item_type)) {
++          index = RNA_property_collection_lookup_index(&ch.ptr, ch.coll, &np);
++        }
++      }
++      if (index >= 0) {
++        Handle item = make_handle(np, coll_handle);
++        item.index = index;
++        h = add_handle(std::move(item));
++      }
++      else {
++        h = loose_handle(np);
++      }
++      out->tag = BA_RNA_HANDLE;
++      out->num = encode(h);
++      break;
++    }
++    case PROP_COLLECTION:
++      break;
++  }
++}
++
++Handle *coll_handle(uint64_t handle)
++{
++  Handle *h = resolve(handle);
++  if (h && !h->coll) {
++    set_error(type_name(*h) + " is not a collection");
++    return nullptr;
++  }
++  return h;
++}
++
++}  // namespace
++
++BA_API int32_t ba_rna_begin(void)
++{
++  if (!require_ctx()) {
++    return BA_ERR_NOT_INIT;
++  }
++  g_handles.clear();
++  g_live.clear();
++  g_live_epoch = 0;
++  g_epoch++;
++  g_id_epoch++;
++  g_mutated = false;
++  return BA_OK;
++}
++
++BA_API int32_t ba_rna_end(int32_t *out_mutated)
++{
++  if (out_mutated) {
++    *out_mutated = g_mutated ? 1 : 0;
++  }
++  if (g_mutated) {
++    ba_mark_scene_mutated(false);
++  }
++  g_handles.clear();
++  g_handles.shrink_to_fit();
++  g_live.clear();
++  g_mutated = false;
++  return BA_OK;
++}
++
++BA_API int32_t ba_rna_invalidate(int32_t scene_changed)
++{
++  if (scene_changed) {
++    g_epoch++;
++    g_id_epoch++;
++  }
++  const bool mutated = g_mutated;
++  if (mutated) {
++    ba_mark_scene_mutated(false);
++    g_mutated = false;
++  }
++  return mutated ? 1 : 0;
++}
++
++BA_API int32_t ba_rna_root(int32_t root, double *out_handle)
++{
++  if (!require_ctx()) {
++    return BA_ERR_NOT_INIT;
++  }
++  Handle h;
++  h.ptr = root_ptr(root);
++  h.root = root;
++  *out_handle = encode(add_handle(std::move(h)));
++  return BA_OK;
++}
++
++BA_API int32_t ba_rna_type_json(uint32_t type, const char **out_json)
++{
++  if (type >= g_types.size()) {
++    set_error("invalid RNA type id");
++    return BA_ERR_INVALID_ARG;
++  }
++  *out_json = g_types[type].json.c_str();
++  return BA_OK;
++}
++
++BA_API int32_t ba_rna_get(uint64_t handle, uint32_t prop, BaRnaValue *out)
++{
++  Handle *h = resolve(handle);
++  if (!h) {
++    return BA_ERR_INVALID_STATE;
++  }
++  PropertyRNA *p = prop_of(*h, prop);
++  if (!p) {
++    return BA_ERR_INVALID_ARG;
++  }
++  if (RNA_property_type(p) == PROP_COLLECTION) {
++    Handle c;
++    c.ptr = h->ptr;
++    c.coll = p;
++    c.parent = int64_t(handle);
++    c.via = p;
++    if (h->ptr.owner_id && !(h->ptr.owner_id->flag & ID_FLAG_EMBEDDED_DATA)) {
++      c.owner = h->ptr.owner_id;
++      c.owner_uid = c.owner->session_uid;
++    }
++    *out = {};
++    out->tag = BA_RNA_HANDLE;
++    out->num = encode(add_handle(std::move(c)));
++    return BA_OK;
++  }
++  value_from_prop(ba_creator_context(), &h->ptr, p, int64_t(handle), out);
++  return BA_OK;
++}
++
++BA_API int32_t ba_rna_get_index(uint64_t handle, uint32_t prop, int32_t index, double *out)
++{
++  Handle *h = resolve(handle);
++  if (!h) {
++    return BA_ERR_INVALID_STATE;
++  }
++  PropertyRNA *p = prop_of(*h, prop);
++  if (!p) {
++    return BA_ERR_INVALID_ARG;
++  }
++  const int len = RNA_property_array_check(p) ? RNA_property_array_length(&h->ptr, p) : 0;
++  if (index < 0 || index >= len) {
++    set_error(prop_label(p, *h) + ": index " + std::to_string(index) + " out of range");
++    return BA_ERR_INVALID_ARG;
++  }
++  switch (RNA_property_type(p)) {
++    case PROP_FLOAT:
++      *out = RNA_property_float_get_index(&h->ptr, p, index);
++      break;
++    case PROP_INT:
++      *out = RNA_property_int_get_index(&h->ptr, p, index);
++      break;
++    case PROP_BOOLEAN:
++      *out = RNA_property_boolean_get_index(&h->ptr, p, index);
++      break;
++    default:
++      break;
++  }
++  return BA_OK;
++}
++
++BA_API int32_t ba_rna_set(uint64_t handle, uint32_t prop, int32_t index, const BaRnaValue *value)
++{
++  Handle *h = resolve(handle);
++  if (!h) {
++    return BA_ERR_INVALID_STATE;
++  }
++  PropertyRNA *p = prop_of(*h, prop);
++  if (!p) {
++    return BA_ERR_INVALID_ARG;
++  }
++  return write_prop(ba_creator_context(), *h, p, index, *value) ? BA_OK : BA_ERR_INVALID_ARG;
++}
++
++BA_API int32_t ba_rna_coll_len(uint64_t handle, int32_t *out_len)
++{
++  Handle *h = coll_handle(handle);
++  if (!h) {
++    return BA_ERR_INVALID_STATE;
++  }
++  *out_len = RNA_property_collection_length(&h->ptr, h->coll);
++  return BA_OK;
++}
++
++BA_API int32_t ba_rna_coll_get(uint64_t handle, int32_t index, const char *name, double *out_handle)
++{
++  Handle *h = coll_handle(handle);
++  if (!h) {
++    return BA_ERR_INVALID_STATE;
++  }
++  PointerRNA np;
++  bool found;
++  if (name) {
++    found = RNA_property_collection_lookup_string(&h->ptr, h->coll, name, &np);
++  }
++  else {
++    if (index < 0) {
++      index += RNA_property_collection_length(&h->ptr, h->coll);
++    }
++    found = RNA_property_collection_lookup_int(&h->ptr, h->coll, index, &np);
++  }
++  if (!found || !np.data) {
++    *out_handle = -1;
++    return BA_OK;
++  }
++  Handle item = make_handle(np, int64_t(handle));
++  item.index = index;
++  if (name) {
++    item.name = name;
++  }
++  *out_handle = encode(add_handle(std::move(item)));
++  return BA_OK;
++}
++
++/** Every item of a collection as encoded handles (one call for iteration). */
++BA_API int32_t ba_rna_coll_items(uint64_t handle, const double **out_items, int32_t *out_len)
++{
++  Handle *h = coll_handle(handle);
++  if (!h) {
++    return BA_ERR_INVALID_STATE;
++  }
++  std::vector<PointerRNA> items;
++  RNA_PROP_BEGIN (&h->ptr, itemptr, h->coll) {
++    items.push_back(itemptr);
++  }
++  RNA_PROP_END;
++  g_arr.clear();
++  for (size_t i = 0; i < items.size(); i++) {
++    Handle item = make_handle(items[i], int64_t(handle));
++    item.index = int32_t(i);
++    g_arr.push_back(encode(add_handle(std::move(item))));
++  }
++  *out_items = g_arr.data();
++  *out_len = int32_t(g_arr.size());
++  return BA_OK;
++}
++
++BA_API int32_t ba_rna_call(
++    uint64_t handle, uint32_t func, const BaRnaValue *args, uint32_t num_args, BaRnaValue *out)
++{
++  bContext *C = require_ctx();
++  if (!C) {
++    return BA_ERR_NOT_INIT;
++  }
++  Handle *h = resolve(handle);
++  if (!h) {
++    return BA_ERR_INVALID_STATE;
++  }
++  TypeInfo &ti = type_of(*h);
++  if (func >= ti.funcs.size()) {
++    set_error("invalid function index for " + type_name(*h));
++    return BA_ERR_INVALID_ARG;
++  }
++  FunctionRNA *fn = ti.funcs[func];
++  PointerRNA self = h->ptr;
++  if (h->coll) {
++    std::optional<PointerRNA> cptr = RNA_property_collection_type_get(&h->ptr, h->coll);
++    if (!cptr) {
++      set_error("collection has no functions");
++      return BA_ERR_INVALID_ARG;
++    }
++    self = *cptr;
++  }
++  const std::string fname = std::string(ti.srna ? RNA_struct_identifier(ti.srna) : "") + "." +
++                            RNA_function_identifier(fn);
++  if (denied_function(ti.srna, fn)) {
++    set_error(fname + " touches files and cannot run inside a script; use the ba command for it");
++    return BA_ERR_INVALID_STATE;
++  }
++  ParameterList parms;
++  RNA_parameter_list_create(&parms, &self, fn);
++  ParameterIterator iter;
++  std::vector<std::string> strings;
++  strings.reserve(num_args);
++  std::vector<std::pair<uint64_t, PointerRNA *>> ptr_parms;
++  PropertyRNA *ret = nullptr;
++  void *ret_data = nullptr;
++  uint32_t i = 0;
++  bool ok = true;
++  RNA_parameter_list_begin(&parms, &iter);
++  for (; iter.valid; RNA_parameter_list_next(&iter)) {
++    const int pflag = RNA_parameter_flag(iter.parm);
++    if (pflag & PARM_OUTPUT) {
++      if (!ret) {
++        ret = iter.parm;
++        ret_data = iter.data;
++      }
++      continue;
++    }
++    const bool given = i < num_args && args[i].tag != BA_RNA_UNSET;
++    if (given) {
++      if (!write_parm(C, &self, iter.parm, iter.data, args[i], strings, ptr_parms)) {
++        set_error(fname + "(): " + ba_last_error());
++        ok = false;
++        break;
++      }
++    }
++    else if (pflag & PARM_REQUIRED) {
++      set_error(fname + "(): required parameter '" + RNA_property_identifier(iter.parm) +
++                "' missing");
++      ok = false;
++      break;
++    }
++    i++;
++  }
++  RNA_parameter_list_end(&iter);
++  if (ok) {
++    ReportList reports;
++    BKE_reports_init(&reports, RPT_STORE);
++    RNA_function_call(C, &reports, &self, fn, &parms);
++    char *err = BKE_reports_string(&reports, RPT_ERROR);
++    if (err) {
++      set_error(fname + "(): " + err);
++      MEM_delete(err);
++      ok = false;
++    }
++    BKE_reports_free(&reports);
++    /* Data may have been freed or moved: every handle is checked again before use. */
++    g_epoch++;
++    g_mutated = true;
++    for (auto &[ph, pp] : ptr_parms) {
++      if (pp->data == nullptr) {
++        g_handles[ph].dead = true;
++        g_id_epoch++;
++      }
++    }
++    if (ok && ret) {
++      read_parm(C, &self, ret, ret_data, out, h->coll ? int64_t(handle) : -1);
++    }
++    else if (ok) {
++      *out = {};
++    }
++  }
++  RNA_parameter_list_free(&parms);
++  return ok ? BA_OK : BA_ERR_BLENDER;
++}
++
++BA_API int32_t ba_rna_foreach(
++    uint64_t handle, const char *attr, int32_t set, void *buf, int32_t raw_type, uint32_t count)
++{
++  Handle *h = coll_handle(handle);
++  if (!h) {
++    return BA_ERR_INVALID_STATE;
++  }
++  ReportList reports;
++  BKE_reports_init(&reports, RPT_STORE);
++  const int ok = set ? RNA_property_collection_raw_set(&reports,
++                                                       &h->ptr,
++                                                       h->coll,
++                                                       attr,
++                                                       buf,
++                                                       RawPropertyType(raw_type),
++                                                       int(count)) :
++                       RNA_property_collection_raw_get(&reports,
++                                                       &h->ptr,
++                                                       h->coll,
++                                                       attr,
++                                                       buf,
++                                                       RawPropertyType(raw_type),
++                                                       int(count));
++  char *err = BKE_reports_string(&reports, RPT_ERROR);
++  const std::string msg = err ? err : "";
++  if (err) {
++    MEM_delete(err);
++  }
++  BKE_reports_free(&reports);
++  if (!ok) {
++    set_error(std::string(set ? "foreach_set" : "foreach_get") + "('" + attr +
++              "'): " + (msg.empty() ? "length or type mismatch" : msg));
++    return BA_ERR_INVALID_ARG;
++  }
++  if (set) {
++    if (h->ptr.owner_id) {
++      DEG_id_tag_update(h->ptr.owner_id, ID_RECALC_GEOMETRY | ID_RECALC_SYNC_TO_EVAL);
++    }
++    g_mutated = true;
++  }
++  return BA_OK;
++}
++
++/** bpy_struct.keyframe_insert (bpy_rna_anim.cc): not an RNA function, so the binding adds it. */
++BA_API int32_t ba_rna_keyframe_insert(
++    uint64_t handle, const char *data_path, int32_t index, double frame, int32_t use_frame)
++{
++  bContext *C = require_ctx();
++  if (!C) {
++    return BA_ERR_NOT_INIT;
++  }
++  Handle *h = resolve(handle);
++  if (!h) {
++    return BA_ERR_INVALID_STATE;
++  }
++  if (h->coll || !h->ptr.owner_id) {
++    set_error("keyframe_insert needs a struct inside an ID");
++    return BA_ERR_INVALID_ARG;
++  }
++  std::string path = data_path;
++  if (h->ptr.data != h->ptr.owner_id) {
++    std::optional<std::string> prefix = RNA_path_from_ID_to_struct(&h->ptr);
++    if (!prefix) {
++      set_error("keyframe_insert: no path from the ID to this struct");
++      return BA_ERR_INVALID_ARG;
++    }
++    path = *prefix + "." + path;
++  }
++  Scene *scene = CTX_data_scene(C);
++  const float cfra = use_frame ? float(frame) : float(scene->r.cfra);
++  Depsgraph *depsgraph = CTX_data_depsgraph_pointer(C);
++  const AnimationEvalContext anim_eval_context = BKE_animsys_eval_context_construct(depsgraph,
++                                                                                    cfra);
++  PointerRNA id_pointer = RNA_id_pointer_create(h->ptr.owner_id);
++  const std::optional<int> idx = index >= 0 ? std::optional<int>(index) : std::nullopt;
++  animrig::CombinedKeyingResult result = animrig::insert_keyframes(CTX_data_main(C),
++                                                                   &id_pointer,
++                                                                   std::nullopt,
++                                                                   {{path, {}, idx}},
++                                                                   std::nullopt,
++                                                                   anim_eval_context,
++                                                                   BEZT_KEYTYPE_KEYFRAME,
++                                                                   INSERTKEY_NOFLAGS);
++  /* The action, F-curves and key arrays may be new or reallocated. */
++  g_epoch++;
++  g_mutated = true;
++  if (result.get_count(animrig::SingleKeyingResult::SUCCESS) == 0) {
++    set_error("keyframe_insert: could not insert a key for '" + path + "'");
++    return BA_ERR_BLENDER;
++  }
++  return BA_OK;
++}
 diff --git a/source/creator/ba_shim_scene.cc b/source/creator/ba_shim_scene.cc
 new file mode 100644
 index 00000000..6f95533e

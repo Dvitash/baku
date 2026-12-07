@@ -1154,3 +1154,317 @@ where
         Err(panic) => std::panic::resume_unwind(panic),
     }
 }
+
+/// Handle-based RNA access for scripts (ba_shim_rna.cc): bpy's layer without Python. Free
+/// functions rather than [BlenderEngine] methods, because a script's host functions cannot
+/// borrow the engine; like every shim call they must run on the engine's thread, between
+/// [rna::begin] and [rna::end]. The symbols are looked up when first used, so binaries still link
+/// and run against a library without them ([rna::available] is then false).
+pub mod rna {
+    use super::{BA_ERR_INVALID_ARG, BA_ERR_INVALID_STATE, Result, ShimError, check};
+    use libc::{c_char, c_int, c_void};
+    use std::ffi::{CStr, CString};
+    use std::sync::OnceLock;
+
+    pub const UNSET: i32 = -1;
+    pub const NONE: i32 = 0;
+    pub const BOOL: i32 = 1;
+    pub const NUMBER: i32 = 2;
+    pub const STRING: i32 = 3;
+    pub const FLAGS: i32 = 4;
+    pub const HANDLE: i32 = 5;
+    pub const ARRAY: i32 = 6;
+    pub const BOOL_ARRAY: i32 = 7;
+
+    /// A value crossing the RNA ABI. Strings and arrays the shim returns stay valid until the
+    /// next rna call; ones passed in must outlive the call.
+    #[repr(C)]
+    #[derive(Clone, Copy, Debug)]
+    pub struct Value {
+        pub tag: i32,
+        pub len: i32,
+        pub num: f64,
+        pub str_: *const c_char,
+        pub arr: *const f64,
+    }
+
+    impl Default for Value {
+        fn default() -> Self {
+            Self {
+                tag: NONE,
+                len: 0,
+                num: 0.0,
+                str_: std::ptr::null(),
+                arr: std::ptr::null(),
+            }
+        }
+    }
+
+    impl Value {
+        pub fn number(tag: i32, num: f64) -> Self {
+            Self {
+                tag,
+                num,
+                ..Self::default()
+            }
+        }
+
+        /// A STRING or FLAGS value of text, which must outlive the call it is passed to.
+        pub fn text_of(tag: i32, text: &CStr) -> Self {
+            Self {
+                tag,
+                len: text.count_bytes() as i32,
+                str_: text.as_ptr(),
+                ..Self::default()
+            }
+        }
+
+        /// An ARRAY value of numbers, which must outlive the call it is passed to.
+        pub fn array_of(numbers: &[f64]) -> Self {
+            Self {
+                tag: ARRAY,
+                len: numbers.len() as i32,
+                arr: numbers.as_ptr(),
+                ..Self::default()
+            }
+        }
+
+        /// The text of a STRING or FLAGS value the shim returned (until the next rna call).
+        pub fn text(&self) -> std::borrow::Cow<'_, str> {
+            if self.str_.is_null() {
+                return "".into();
+            }
+            // SAFETY: the shim keeps len bytes at str_ until the next rna call.
+            let bytes =
+                unsafe { std::slice::from_raw_parts(self.str_.cast::<u8>(), self.len as usize) };
+            String::from_utf8_lossy(bytes)
+        }
+
+        /// The numbers of an ARRAY or BOOL_ARRAY value the shim returned (until the next rna
+        /// call).
+        pub fn numbers(&self) -> &[f64] {
+            if self.arr.is_null() {
+                return &[];
+            }
+            // SAFETY: the shim keeps len doubles at arr until the next rna call.
+            unsafe { std::slice::from_raw_parts(self.arr, self.len as usize) }
+        }
+    }
+
+    /// The library's ba_rna_* functions.
+    struct Fns {
+        begin: unsafe extern "C" fn() -> c_int,
+        end: unsafe extern "C" fn(*mut i32) -> c_int,
+        invalidate: unsafe extern "C" fn(i32) -> c_int,
+        root: unsafe extern "C" fn(i32, *mut f64) -> c_int,
+        type_json: unsafe extern "C" fn(u32, *mut *const c_char) -> c_int,
+        get: unsafe extern "C" fn(u64, u32, *mut Value) -> c_int,
+        get_index: unsafe extern "C" fn(u64, u32, i32, *mut f64) -> c_int,
+        set: unsafe extern "C" fn(u64, u32, i32, *const Value) -> c_int,
+        coll_len: unsafe extern "C" fn(u64, *mut i32) -> c_int,
+        coll_get: unsafe extern "C" fn(u64, i32, *const c_char, *mut f64) -> c_int,
+        coll_items: unsafe extern "C" fn(u64, *mut *const f64, *mut i32) -> c_int,
+        call: unsafe extern "C" fn(u64, u32, *const Value, u32, *mut Value) -> c_int,
+        foreach: unsafe extern "C" fn(u64, *const c_char, i32, *mut c_void, i32, u32) -> c_int,
+        keyframe_insert: unsafe extern "C" fn(u64, *const c_char, i32, f64, i32) -> c_int,
+    }
+
+    /// A function of the loaded library by name.
+    ///
+    /// # Safety
+    /// F must be the function pointer type ba_shim.h declares for name.
+    unsafe fn sym<F: Copy>(name: &CStr) -> Option<F> {
+        let found = unsafe { libc::dlsym(libc::RTLD_DEFAULT, name.as_ptr()) };
+        (!found.is_null()).then(|| unsafe { std::mem::transmute_copy::<*mut c_void, F>(&found) })
+    }
+
+    fn lookup() -> Option<Fns> {
+        // SAFETY: each field's type is the signature ba_shim.h declares for its symbol.
+        unsafe {
+            Some(Fns {
+                begin: sym(c"ba_rna_begin")?,
+                end: sym(c"ba_rna_end")?,
+                invalidate: sym(c"ba_rna_invalidate")?,
+                root: sym(c"ba_rna_root")?,
+                type_json: sym(c"ba_rna_type_json")?,
+                get: sym(c"ba_rna_get")?,
+                get_index: sym(c"ba_rna_get_index")?,
+                set: sym(c"ba_rna_set")?,
+                coll_len: sym(c"ba_rna_coll_len")?,
+                coll_get: sym(c"ba_rna_coll_get")?,
+                coll_items: sym(c"ba_rna_coll_items")?,
+                call: sym(c"ba_rna_call")?,
+                foreach: sym(c"ba_rna_foreach")?,
+                keyframe_insert: sym(c"ba_rna_keyframe_insert")?,
+            })
+        }
+    }
+
+    fn fns() -> Option<&'static Fns> {
+        static FNS: OnceLock<Option<Fns>> = OnceLock::new();
+        FNS.get_or_init(lookup).as_ref()
+    }
+
+    /// Whether the loaded library has the RNA binding.
+    pub fn available() -> bool {
+        fns().is_some()
+    }
+
+    fn lib() -> Result<&'static Fns> {
+        fns().ok_or_else(|| ShimError {
+            code: BA_ERR_INVALID_STATE,
+            message: UNAVAILABLE.to_string(),
+        })
+    }
+
+    /// Why D and C are missing with an older library.
+    pub const UNAVAILABLE: &str = "this libblender_agent has no RNA binding (D, C): restart the daemon once a library from blender-agent with ba_shim_rna.cc is installed";
+
+    /// Encoded handles are handle * 65536 + type id.
+    fn handle(encoded: f64) -> u64 {
+        (encoded / 65536.0) as u64
+    }
+
+    fn cstring(s: &str) -> Result<CString> {
+        CString::new(s).map_err(|e| ShimError {
+            code: BA_ERR_INVALID_ARG,
+            message: e.to_string(),
+        })
+    }
+
+    /// Start a script's handle table.
+    pub fn begin() -> Result<()> {
+        check(unsafe { (lib()?.begin)() })
+    }
+
+    /// Drop the handle table; whether RNA writes happened (the scene is then marked changed).
+    pub fn end() -> bool {
+        let mut mutated = 0;
+        if let Some(f) = fns() {
+            unsafe { (f.end)(&mut mutated) };
+        }
+        mutated != 0
+    }
+
+    /// Whether RNA writes happened since the last call (the scene is then marked changed). With
+    /// scene_changed, something outside the binding changed the scene: every handle is checked
+    /// again before its next use.
+    pub fn sync(scene_changed: bool) -> bool {
+        fns().is_some_and(|f| unsafe { (f.invalidate)(i32::from(scene_changed)) != 0 })
+    }
+
+    /// An encoded handle to 0 = BlendData (bpy.data) or 1 = Context.
+    pub fn root(root: i32) -> Result<f64> {
+        let mut out = 0.0;
+        check(unsafe { (lib()?.root)(root, &mut out) })?;
+        Ok(out)
+    }
+
+    /// The JSON description of a type id: properties and functions by index.
+    pub fn type_json(ty: u32) -> Result<String> {
+        let mut out: *const c_char = std::ptr::null();
+        check(unsafe { (lib()?.type_json)(ty, &mut out) })?;
+        Ok(unsafe { CStr::from_ptr(out) }
+            .to_string_lossy()
+            .into_owned())
+    }
+
+    pub fn get(h: f64, prop: u32) -> Result<Value> {
+        let mut out = Value::default();
+        check(unsafe { (lib()?.get)(handle(h), prop, &mut out) })?;
+        Ok(out)
+    }
+
+    pub fn get_index(h: f64, prop: u32, index: i32) -> Result<f64> {
+        let mut out = 0.0;
+        check(unsafe { (lib()?.get_index)(handle(h), prop, index, &mut out) })?;
+        Ok(out)
+    }
+
+    /// Write a property, or one element of an array property when index >= 0.
+    pub fn set(h: f64, prop: u32, index: i32, value: &Value) -> Result<()> {
+        check(unsafe { (lib()?.set)(handle(h), prop, index, value) })
+    }
+
+    pub fn coll_len(h: f64) -> Result<i32> {
+        let mut out = 0;
+        check(unsafe { (lib()?.coll_len)(handle(h), &mut out) })?;
+        Ok(out)
+    }
+
+    /// An item by name, else by index (negative from the end): its encoded handle, or None.
+    pub fn coll_get(h: f64, index: i32, name: Option<&str>) -> Result<Option<f64>> {
+        let name = name.map(cstring).transpose()?;
+        let mut out = -1.0;
+        check(unsafe {
+            (lib()?.coll_get)(
+                handle(h),
+                index,
+                name.as_ref().map_or(std::ptr::null(), |n| n.as_ptr()),
+                &mut out,
+            )
+        })?;
+        Ok((out >= 0.0).then_some(out))
+    }
+
+    /// Every item's encoded handle.
+    pub fn coll_items<R>(h: f64, f: impl FnOnce(&[f64]) -> R) -> Result<R> {
+        let mut items: *const f64 = std::ptr::null();
+        let mut len = 0;
+        check(unsafe { (lib()?.coll_items)(handle(h), &mut items, &mut len) })?;
+        if items.is_null() {
+            return Ok(f(&[]));
+        }
+        // SAFETY: the shim keeps len doubles at items until the next rna call.
+        Ok(f(unsafe {
+            std::slice::from_raw_parts(items, len as usize)
+        }))
+    }
+
+    /// Call function func of the handle's type with arguments in parameter order (UNSET for one
+    /// not given); its first output.
+    pub fn call(h: f64, func: u32, args: &[Value]) -> Result<Value> {
+        let mut out = Value::default();
+        check(unsafe {
+            (lib()?.call)(handle(h), func, args.as_ptr(), args.len() as u32, &mut out)
+        })?;
+        Ok(out)
+    }
+
+    /// foreach_get (set false) or foreach_set of attr over count elements of RNA raw type
+    /// raw_type in buf.
+    pub fn foreach(
+        h: f64,
+        attr: &str,
+        set: bool,
+        buf: &mut [u8],
+        raw_type: i32,
+        count: u32,
+    ) -> Result<()> {
+        let attr = cstring(attr)?;
+        check(unsafe {
+            (lib()?.foreach)(
+                handle(h),
+                attr.as_ptr(),
+                set as i32,
+                buf.as_mut_ptr().cast(),
+                raw_type,
+                count,
+            )
+        })
+    }
+
+    /// bpy's keyframe_insert: index -1 keys every element; frame None is the current frame.
+    pub fn keyframe_insert(h: f64, data_path: &str, index: i32, frame: Option<f64>) -> Result<()> {
+        let path = cstring(data_path)?;
+        check(unsafe {
+            (lib()?.keyframe_insert)(
+                handle(h),
+                path.as_ptr(),
+                index,
+                frame.unwrap_or(0.0),
+                frame.is_some() as i32,
+            )
+        })
+    }
+}

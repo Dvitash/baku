@@ -104,13 +104,14 @@ calls: both end `cancelled` well within 2 s and the session keeps serving.
 ## Design
 
 `crates/ba-commands/src/handlers/script.rs`. Blender may be touched only from the actor
-thread, and psychoscript host functions are `Send + Sync + 'static`, so they cannot
-borrow the actor's `CommandContext`. The handler therefore runs the program on a scoped
-thread (64 MiB stack) and serves its calls on the actor thread over an mpsc channel:
-each `ba.*` call is a synchronous host function that sends `{cmd, params, location}` and
-blocks for the reply. No `unsafe`, no change to the actor, and nothing else runs on the
-actor thread meanwhile (the script is one scene-plane request). A panic in the VM thread
-is caught and returned as `INTERNAL_ERROR`.
+thread, so the actor runs the program for its whole duration with psychoscript's offload
+off: every host function runs there, a `ba.*` call dispatches in-process (its host function
+reaches the session through a thread-local set for the run), and the RNA binding (`D`, `C`,
+`ba_shim_rna.cc`; design and numbers in the runtime half of the architecture note) reads and
+writes Blender data in place with `HostFunction::direct`. `job.cancel` of a background script
+is checked at every call, and a watcher thread suspends a program that computes without
+calls. Nothing else runs on the actor thread meanwhile (the script is one scene-plane request).
+A panic in the VM is caught and returned as `INTERNAL_ERROR`.
 
 The spec lives in `crates/ba-spec/src/specs/script.rs` and is always present. Without the
 feature the handler returns `INVALID_STATE` with the rebuild command as fix hint, so the
