@@ -16,7 +16,7 @@ pub use client::{
     BlenderClient, ClientError, RpcClient, SessionClient, SessionClientOptions, SessionTarget,
     launch_config, resolve_session_target,
 };
-pub use image::{image_content, sniff_mime};
+pub use image::{image_content, image_contents, sniff_mime};
 pub use server::{
     DEFAULT_PROTOCOL_VERSION, MCP_INSTRUCTIONS, McpServer, SERVER_NAME, SERVER_VERSION,
     SUPPORTED_PROTOCOL_VERSIONS,

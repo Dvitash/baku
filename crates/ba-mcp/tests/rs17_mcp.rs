@@ -1603,3 +1603,35 @@ fn session_use_switches_and_parks_clients() {
     let responses = roundtrip(&mut plain, &[call(1, "ba_session_use", json!({}))]);
     assert!(responses[0]["error"].is_object(), "{}", responses[0]);
 }
+
+/// A result with several images (script.run returns a whole run's) attaches every one.
+#[test]
+fn a_run_of_images_attaches_all_of_them() {
+    let fake = FakeClient::ok(json!({
+        "summary": {"calls": 2},
+        "images": [
+            {"path": "/tmp/a.png", "width": 4, "height": 4, "mime": "image/png", "base64": PNG_B64},
+            {"path": "/tmp/b.png", "width": 4, "height": 4, "mime": "image/png", "base64": PNG_B64}
+        ]
+    }));
+    let mut mcp = server(fake, vec![test_spec("script.run", true, true)]);
+    let response = roundtrip(
+        &mut mcp,
+        &[json!({
+            "jsonrpc": "2.0",
+            "id": 32,
+            "method": "tools/call",
+            "params": {"name": "script_run", "arguments": {"code": "1", "images": true}}
+        })],
+    );
+    let content = response[0]["result"]["content"].as_array().unwrap();
+    assert_eq!(content.len(), 3, "text plus both images: {content:?}");
+    for image in &content[1..] {
+        assert_eq!(image["type"], "image");
+        assert_eq!(image["mimeType"], "image/png");
+        assert_eq!(
+            STANDARD.decode(image["data"].as_str().unwrap()).unwrap(),
+            png_bytes()
+        );
+    }
+}

@@ -711,6 +711,10 @@ __rna.global("bpy", Object.freeze({ data: __D, context: __C, ops: __rna.hi(Objec
                 .get("detail")
                 .and_then(Value::as_bool)
                 .unwrap_or(false),
+            images: params
+                .get("images")
+                .and_then(Value::as_bool)
+                .unwrap_or(false),
             full_result: params
                 .get("full_result")
                 .and_then(Value::as_bool)
@@ -891,9 +895,54 @@ __rna.global("bpy", Object.freeze({ data: __D, context: __C, ops: __rna.hi(Objec
         .with_details(json!({"overridden": overridden}))
     }
 
+    /// Image files a run attaches with images: true, so the program that rendered them can
+    /// look at them in the same call. The longest side a model reads at full resolution; a
+    /// larger file keeps its own size on disk.
+    const SCRIPT_IMAGE_MAX_DIM: u32 = 1536;
+
+    /// At most this many of a run's images come back, oldest first: the look of a run is a few
+    /// frames and a sheet, not every file it wrote.
+    const SCRIPT_IMAGE_CAP: usize = 8;
+
+    /// The run's image files as PNG data, and a warning for each one that could not be read.
+    fn attach_images(files: &[String]) -> (Vec<Value>, Vec<String>) {
+        let (mut images, mut failed) = (Vec::new(), Vec::new());
+        for path in files {
+            if images.len() >= SCRIPT_IMAGE_CAP {
+                break;
+            }
+            let lower = path.to_ascii_lowercase();
+            if !([".png", ".jpg", ".jpeg"].iter()).any(|ext| lower.ends_with(ext)) {
+                continue;
+            }
+            let file = std::path::Path::new(path);
+            match ba_imaging::make_thumbnail_base64(file, SCRIPT_IMAGE_MAX_DIM) {
+                Ok(base64) => {
+                    let (width, height) = ba_imaging::image_dimensions(file)
+                        .map(|(w, h)| {
+                            ba_imaging::thumbnail_dimensions(w, h, SCRIPT_IMAGE_MAX_DIM)
+                                .unwrap_or((w, h))
+                        })
+                        .unwrap_or((0, 0));
+                    images.push(json!({
+                        "path": path,
+                        "width": width,
+                        "height": height,
+                        "mime": "image/png",
+                        "base64": base64,
+                    }));
+                }
+                Err(error) => failed.push(format!("images: {path}: {error}")),
+            }
+        }
+        (images, failed)
+    }
+
     /// How the result is shaped: compact by default.
     struct Shape {
         detail: bool,
+        /// Attach the run's images as PNG data.
+        images: bool,
         full_result: bool,
         max_result_bytes: usize,
         /// The program's name in errors: its file, else <program>.
@@ -2502,6 +2551,19 @@ return { step };
                 }
                 if !run.files.is_empty() {
                     value["files"] = json!(run.files);
+                }
+                if shape.images {
+                    let (images, failed) = attach_images(&run.files);
+                    if !images.is_empty() {
+                        value["images"] = json!(images);
+                    }
+                    for warning in failed {
+                        let warnings = value["warnings"].as_array_mut();
+                        match warnings {
+                            Some(list) => list.push(json!(warning)),
+                            None => value["warnings"] = json!([warning]),
+                        }
+                    }
                 }
                 if let Some(first) = stats.first_error {
                     value["first_error"] = first;

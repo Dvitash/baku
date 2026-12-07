@@ -127,6 +127,7 @@ fn client_scenario(socket: &Path) {
     concurrent_clients(socket);
     ok(&mut stream, "scene.object_inspect", json!({"name": "E2"}));
     overridden_writes_fail_the_run(socket);
+    images_come_back_in_the_run(socket);
     ok(&mut stream, "session.shutdown", json!({}));
 }
 
@@ -301,4 +302,77 @@ fn overridden_writes_fail_the_run(socket: &Path) {
         "script.run",
         json!({"code": "await ba.object.create({type: 'cube', name: 'Fresh', location: [1, 2, 3]});\nawait ba.anim.keyframe({object: 'Fresh', data_path: 'location', index: 0, keys: [[1, 1], [24, 4]]});"}),
     );
+}
+
+/// images: true returns the run's rendered images as PNG data, so the program that rendered
+/// them can look at them in the same call. Cycles on the CPU: this daemon has no GPU.
+fn images_come_back_in_the_run(socket: &Path) {
+    let mut stream = connect(socket);
+    ok(
+        &mut stream,
+        "session.reset",
+        json!({"width": 64, "height": 36}),
+    );
+    ok(
+        &mut stream,
+        "object.create",
+        json!({"type": "camera", "name": "ImgCam", "location": [0, -4, 0]}),
+    );
+    ok(&mut stream, "camera.configure", json!({"name": "ImgCam"}));
+    ok(
+        &mut stream,
+        "render.configure",
+        json!({"engine": "CYCLES", "cycles_device": "CPU", "samples": 1}),
+    );
+    let code = "const f = await ba.render.frame({});\nconst s = await ba.render.contact_sheet({frames: [1], tile_width: 64});\nreturn [f.path, s.path];";
+
+    // Without asking, only the paths come back.
+    let paths = ok(&mut stream, "script.run", json!({"code": code}));
+    assert!(paths.get("images").is_none(), "{paths}");
+    assert_eq!(paths["files"].as_array().map(Vec::len), Some(2), "{paths}");
+
+    let out = ok(
+        &mut stream,
+        "script.run",
+        json!({"code": code, "images": true}),
+    );
+    let images = out["images"].as_array().expect("images").clone();
+    assert_eq!(images.len(), 2, "{out}");
+    for image in &images {
+        assert_eq!(image["mime"], json!("image/png"), "{image}");
+        assert!(image["width"].as_u64().unwrap_or(0) > 0, "{image}");
+        assert!(image["height"].as_u64().unwrap_or(0) > 0, "{image}");
+        let base64 = image["base64"].as_str().unwrap_or_default();
+        assert!(base64.len() > 64, "{image}");
+        // Real PNG bytes: the file's own magic, decoded from the base64.
+        let bytes = base64_decode(base64);
+        assert_eq!(&bytes[..8], b"\x89PNG\r\n\x1a\n", "{image}");
+        // The path is one of the run's files, so an agent can read the full-size file too.
+        assert!(
+            out["files"]
+                .as_array()
+                .unwrap()
+                .contains(&image["path"].clone()),
+            "{out}"
+        );
+    }
+}
+
+/// Minimal base64 decode for the PNG magic check (no dependency for one assertion).
+fn base64_decode(text: &str) -> Vec<u8> {
+    const ALPHABET: &[u8] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let mut out = Vec::new();
+    let (mut acc, mut bits) = (0u32, 0u32);
+    for byte in text.bytes().take_while(|b| *b != b'=') {
+        let Some(value) = ALPHABET.iter().position(|a| *a == byte) else {
+            continue;
+        };
+        acc = (acc << 6) | value as u32;
+        bits += 6;
+        if bits >= 8 {
+            bits -= 8;
+            out.push((acc >> bits) as u8);
+        }
+    }
+    out
 }

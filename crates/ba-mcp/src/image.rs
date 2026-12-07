@@ -18,6 +18,24 @@ const BASE64_FIELDS: &[&str] = &["image_base64", "thumbnail_base64", "png_base64
 const PATH_FIELDS: &[&str] = &["image_path", "thumbnail_path", "path"];
 const STRING_FIELDS: &[&str] = &["thumbnail", "image"];
 
+/// Every image a result carries: the rows of an `images` array (script.run returns the images
+/// of a whole run), else the one image [`image_content`] finds.
+pub fn image_contents(result: &Value) -> Vec<Value> {
+    if let Some(rows) = result.get("images").and_then(Value::as_array)
+        && !rows.is_empty()
+    {
+        let images: Vec<Value> = rows
+            .iter()
+            .filter_map(|row| row.get("base64").and_then(Value::as_str))
+            .filter_map(from_base64)
+            .collect();
+        if !images.is_empty() {
+            return images;
+        }
+    }
+    image_content(result).into_iter().collect()
+}
+
 pub fn image_content(result: &Value) -> Option<Value> {
     let object = result.as_object()?;
 

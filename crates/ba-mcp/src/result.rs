@@ -15,7 +15,7 @@
 use crate::client::{
     CODE_CONNECTION_ERROR, CODE_DAEMON_ERROR, CODE_PROTOCOL_ERROR, CODE_TIMEOUT, ClientError,
 };
-use crate::image::image_content;
+use crate::image::image_contents;
 use crate::tools::{DESCRIBE_TOOL, SESSION_TOOL};
 use ba_protocol::ErrorCode;
 use ba_spec::CommandSpec;
@@ -38,10 +38,8 @@ pub fn tool_result(spec: &CommandSpec, result: &Value) -> Value {
     drop_cli_lines(&mut structured);
     let text = serde_json::to_string(&structured).unwrap_or_else(|_| "null".to_string());
     let mut content = vec![json!({"type": "text", "text": text})];
-    if spec.returns_image
-        && let Some(image) = image_content(result)
-    {
-        content.push(image);
+    if spec.returns_image {
+        content.extend(image_contents(result));
     }
     json!({"content": content, "structuredContent": structured, "isError": false})
 }
