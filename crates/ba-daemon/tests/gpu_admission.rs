@@ -117,7 +117,7 @@ fn no_adaptive() -> String {
 /// Cycles on the CPU at a tiny size; samples set how long one frame takes.
 fn scene(samples: u32) -> String {
     format!(
-        "await ba.render.configure({{engine: 'CYCLES', cycles_device: 'CPU', samples: {samples}, width: 64, height: 36, percentage: 100}});\nawait ba.rna.set({{path: 'scene.cycles.use_denoising', value: false}});\nC.scene.frame_start = 1; C.scene.frame_end = 8;\nreturn true;"
+        "await ba.render.configure({{engine: 'CYCLES', samples: {samples}, width: 64, height: 36, percentage: 100}});\nawait ba.rna.set({{path: 'scene.cycles.device', value: 'CPU'}});\nawait ba.rna.set({{path: 'scene.cycles.use_denoising', value: false}});\nC.scene.frame_start = 1; C.scene.frame_end = 8;\nreturn true;"
     )
 }
 

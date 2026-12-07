@@ -303,9 +303,17 @@ fn link_with_override_is_editable(s: &mut Session<'_>, path: &str) {
            sources_linked: D.objects.filter((o) => o.library !== null).map((o) => o.name).sort(),
          };
          hero.location = [1, 0, 0];
-         hero.pose.bones.get('spine').rotation_euler = [0.3, 0, 0];
+         // The override's action is still the library's HeroWave: linked, so read-only and
+         // unkeyable. A pose written under it would not persist, so the override gets an
+         // action of its own and the pose is keyed into that.
+         const spine = hero.pose.bones.get('spine');
+         out.linked_action_editable = hero.animation_data.action.library === null;
+         hero.animation_data.action = D.actions.new('HeroWaveOverride');
+         spine.rotation_euler = [0.3, 0, 0];
+         spine.keyframe_insert('rotation_euler', {frame: 1});
+         out.posed_action = {name: hero.animation_data.action.name, local: hero.animation_data.action.library === null};
          out.moved = hero.location.toArray();
-         out.posed = hero.pose.bones.get('spine').rotation_euler.toArray()[0];
+         out.posed = spine.rotation_euler.toArray()[0];
          return out;",
         json!({}),
     );
@@ -317,6 +325,16 @@ fn link_with_override_is_editable(s: &mut Session<'_>, path: &str) {
         "the library's objects stay linked: {edited}"
     );
     assert_eq!(edited["moved"][0].as_f64(), Some(1.0), "{edited}");
+    assert_eq!(
+        edited["linked_action_editable"],
+        json!(false),
+        "the override keeps the library's linked action until it replaces it: {edited}"
+    );
+    assert_eq!(
+        edited["posed_action"],
+        json!({"name": "HeroWaveOverride", "local": true}),
+        "the pose is keyed into the override's own action: {edited}"
+    );
     assert!(
         (edited["posed"].as_f64().unwrap() - 0.3).abs() < 1e-6,
         "the override poses: {edited}"

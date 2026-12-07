@@ -11,7 +11,7 @@ index 99491051..a766dfa6 100644
  Enable building as a Python module which runs without a user interface, \
  like running regular Blender in background mode. \
 diff --git a/intern/cycles/blender/CCL_api.h b/intern/cycles/blender/CCL_api.h
-index 8f7b3c44..47759fc8 100644
+index 8f7b3c44..0dfec054 100644
 --- a/intern/cycles/blender/CCL_api.h
 +++ b/intern/cycles/blender/CCL_api.h
 @@ -5,6 +5,7 @@
@@ -22,107 +22,61 @@ index 8f7b3c44..47759fc8 100644
  
  namespace blender {
  
-@@ -16,6 +17,10 @@ void *CCL_python_module_init();
+@@ -16,6 +17,15 @@ void *CCL_python_module_init();
  void CCL_log_init();
  void CCL_implicit_sharing_init();
  
-+/* Direct C++ Cycles device selection (pure C++, no Python needed). */
-+bool CCL_set_device_override(const char *device_type);
-+std::vector<std::string> CCL_available_device_names(const char *device_type);
++/* Direct C++ Cycles device enumeration (pure C++, no Python needed): what the Cycles add-on's
++ * Python UI would list for a compute device type, as the add-on's device entries need it. */
++struct CCL_DeviceEntry {
++  std::string id;
++  std::string name;
++  std::string type;
++};
++std::vector<CCL_DeviceEntry> CCL_available_devices(const char *device_type);
 +
  /* Texture cache generation. */
  
  bool CCL_resolve_texture_cache(const Image *image,
-diff --git a/intern/cycles/blender/device.cpp b/intern/cycles/blender/device.cpp
-index 7148d007..ebde71d2 100644
---- a/intern/cycles/blender/device.cpp
-+++ b/intern/cycles/blender/device.cpp
-@@ -187,6 +187,12 @@ DeviceInfo blender_device_info(blender::UserDef &b_preferences,
-       device = Device::get_multi_device(devices, threads, background);
-     }
-     adjust_device_info(device, cpreferences, preview);
-+    /* blender-agent: the override chooses the compute device, so GPU denoising runs on it
-+     * too. Otherwise the denoise device comes from the preference device list, which only
-+     * the Cycles add-on's Python UI fills in, and stays the CPU in a headless process. */
-+    if (!devices.empty()) {
-+      preferences_device = device;
-+    }
-   }
-   else {
-     /* 1 is a "GPU compute" in properties.py for Scene settings. */
 diff --git a/intern/cycles/blender/python.cpp b/intern/cycles/blender/python.cpp
-index 5f9f3a04..b65b6a6e 100644
+index 5f9f3a04..2e51d5c7 100644
 --- a/intern/cycles/blender/python.cpp
 +++ b/intern/cycles/blender/python.cpp
-@@ -955,6 +955,75 @@ static struct PyModuleDef module = {
+@@ -955,6 +955,41 @@ static struct PyModuleDef module = {
  
  CCL_NAMESPACE_END
  
-+bool blender::CCL_set_device_override(const char *device_type)
++std::vector<blender::CCL_DeviceEntry> blender::CCL_available_devices(const char *device_type)
 +{
 +  using namespace ccl;
-+  if (!device_type || !device_type[0]) {
-+    BlenderSession::device_override = DEVICE_MASK_ALL;
-+    return true;
-+  }
-+  std::string ov(device_type);
-+  bool include_cpu = false;
-+  const std::string cpu_suffix = "+CPU";
-+  if (ov.size() > cpu_suffix.size() &&
-+      ov.compare(ov.size() - cpu_suffix.size(), cpu_suffix.size(), cpu_suffix) == 0)
-+  {
-+    include_cpu = true;
-+    ov = ov.substr(0, ov.size() - cpu_suffix.size());
-+  }
-+  if (ov == "CPU") {
-+    BlenderSession::device_override = DEVICE_MASK_CPU;
-+  }
-+  else if (ov == "CUDA") {
-+    BlenderSession::device_override = DEVICE_MASK_CUDA;
-+  }
-+  else if (ov == "OPTIX") {
-+    BlenderSession::device_override = DEVICE_MASK_OPTIX;
-+  }
-+  else if (ov == "HIP") {
-+    BlenderSession::device_override = DEVICE_MASK_HIP;
-+  }
-+  else if (ov == "METAL") {
-+    BlenderSession::device_override = DEVICE_MASK_METAL;
-+  }
-+  else if (ov == "ONEAPI") {
-+    BlenderSession::device_override = DEVICE_MASK_ONEAPI;
-+  }
-+  else if (ov == "NONE" || ov == "ALL") {
-+    BlenderSession::device_override = DEVICE_MASK_ALL;
-+  }
-+  else {
-+    return false;
-+  }
-+  if (include_cpu) {
-+    BlenderSession::device_override = (DeviceTypeMask)(BlenderSession::device_override |
-+                                                       DEVICE_MASK_CPU);
-+  }
-+  return true;
-+}
-+
-+std::vector<std::string> blender::CCL_available_device_names(const char *device_type)
-+{
-+  using namespace ccl;
-+  std::vector<std::string> out;
++  std::vector<CCL_DeviceEntry> out;
++  const std::string dt = device_type ? device_type : "CPU";
++  /* The CPU is always listed, as the add-on's own device list has it. */
 +  uint mask = DEVICE_MASK_CPU;
-+  std::string dt = device_type ? device_type : "CPU";
-+  if (dt == "CUDA") mask = DEVICE_MASK_CUDA;
-+  else if (dt == "OPTIX") mask = DEVICE_MASK_OPTIX;
-+  else if (dt == "HIP") mask = DEVICE_MASK_HIP;
-+  else if (dt == "METAL") mask = DEVICE_MASK_METAL;
-+  else if (dt == "ONEAPI") mask = DEVICE_MASK_ONEAPI;
-+  else if (dt == "CPU") mask = DEVICE_MASK_CPU;
-+  else mask = DEVICE_MASK_ALL;
-+  const ccl::vector<ccl::DeviceInfo> devs = ccl::Device::available_devices(mask);
-+  for (const DeviceInfo &d : devs) {
-+    if (d.meets_driver_requirement) {
-+      out.push_back(d.description);
++  if (dt == "CUDA") mask |= DEVICE_MASK_CUDA;
++  else if (dt == "OPTIX") mask |= DEVICE_MASK_OPTIX;
++  else if (dt == "HIP") mask |= DEVICE_MASK_HIP;
++  else if (dt == "METAL") mask |= DEVICE_MASK_METAL;
++  else if (dt == "ONEAPI") mask |= DEVICE_MASK_ONEAPI;
++  /* AUTO asks for every type; an unknown name lists only the CPU, never every device. */
++  else if (dt == "AUTO") mask = DEVICE_MASK_ALL;
++  for (const DeviceInfo &d : ccl::Device::available_devices(mask)) {
++    /* Devices below their driver requirement are enumerated for UI reporting only. */
++    if (!d.meets_driver_requirement) {
++      continue;
 +    }
++    const char *type = nullptr;
++    switch (d.type) {
++      case DEVICE_CPU: type = "CPU"; break;
++      case DEVICE_CUDA: type = "CUDA"; break;
++      case DEVICE_OPTIX: type = "OPTIX"; break;
++      case DEVICE_HIP: type = "HIP"; break;
++      case DEVICE_METAL: type = "METAL"; break;
++      case DEVICE_ONEAPI: type = "ONEAPI"; break;
++      /* Multi, dummy and HIP-RT devices are not add-on device entries. */
++      default: continue;
++    }
++    out.push_back({std::string(d.id.c_str()), std::string(d.description.c_str()), type});
 +  }
 +  return out;
 +}
@@ -755,10 +709,10 @@ index 75b66379..ed21b2d2 100644
          TARGETS blender_cpu_check
 diff --git a/source/creator/ba_shim.cc b/source/creator/ba_shim.cc
 new file mode 100644
-index 00000000..107004bd
+index 00000000..a8144b6d
 --- /dev/null
 +++ b/source/creator/ba_shim.cc
-@@ -0,0 +1,3187 @@
+@@ -0,0 +1,3388 @@
 +/* SPDX-FileCopyrightText: 2026 blender-agent contributors
 + * SPDX-License-Identifier: GPL-3.0-or-later
 + */
@@ -792,6 +746,7 @@ index 00000000..107004bd
 +#include "DNA_constraint_types.h"
 +#include "DNA_curve_types.h"
 +#include "DNA_image_types.h"
++#include "DNA_layer_types.h"
 +#include "DNA_light_types.h"
 +#include "DNA_material_types.h"
 +#include "DNA_mesh_types.h"
@@ -1014,18 +969,97 @@ index 00000000..107004bd
 +  return changed;
 +}
 +
++/* Identity, mesh data and visibility of every object at the last Cycles render. Cycles' persistent
++ * data re-syncs parameter edits (transforms, materials, light settings) exactly, but not a change to
++ * the set of objects a render sees: with two lights and the scene's only mesh hidden, adding one
++ * object left one pixel 1/255 off a cold render of the same file. Stock Blender reproduces that with
++ * use_persistent_data on and is exact without it, so it is Cycles' incremental sync and we turn
++ * persistent data on for every render, which makes it ours: a Cycles render whose object set differs
++ * from the one its persistent scene was built from starts cold. EEVEE's persistent data re-syncs the
++ * object set itself, so it is left alone: toggling per-cut object visibility keeps it warm. */
++static uint64_t g_last_cycles_structure = 0;
++
++/** Mix a node of a view layer's collection tree: which collection it holds and whether it is
++ * excluded from the view (or held out, or indirect only). */
++static void mix_layer_collections(uint64_t &h, const ListBaseT<LayerCollection> &collections)
++{
++  const auto mix = [&h](uint64_t v) { h = (h ^ v) * 1099511628211ull; };
++  for (const LayerCollection &lc : collections) {
++    mix(lc.collection ? lc.collection->id.session_uid : 0);
++    mix(uint64_t(lc.flag & (LAYER_COLLECTION_EXCLUDE | LAYER_COLLECTION_HOLDOUT |
++                            LAYER_COLLECTION_INDIRECT_ONLY)));
++    mix_layer_collections(h, lc.layer_collections);
++  }
++}
++
++/** Which collections and objects a render sees, and whether each collection renders. */
++static void mix_collection_links(uint64_t &h, const Collection &coll)
++{
++  const auto mix = [&h](uint64_t v) { h = (h ^ v) * 1099511628211ull; };
++  mix(coll.id.session_uid);
++  mix(uint64_t(coll.flag & COLLECTION_HIDE_RENDER));
++  for (const CollectionObject &cob : coll.gobject) {
++    mix(cob.ob ? cob.ob->id.session_uid : 0);
++  }
++  for (const CollectionChild &child : coll.children) {
++    mix(child.collection ? child.collection->id.session_uid : 0);
++  }
++}
++
++static uint64_t render_structure_signature(Main *bmain, Scene *scene)
++{
++  uint64_t h = 1469598103934665603ull;
++  const auto mix = [&h](uint64_t v) { h = (h ^ v) * 1099511628211ull; };
++  if (bmain) {
++    /* session_uid, not the address: Blender reuses addresses but never uids, so a deleted
++     * object replaced by a new one at the same address still changes the signature. */
++    for (Object &ob : bmain->objects) {
++      mix(ob.id.session_uid);
++      mix(ob.data ? static_cast<const ID *>(ob.data)->session_uid : 0u);
++      mix(uint64_t(ob.visibility_flag));
++    }
++    for (Collection &coll : bmain->collections) {
++      mix_collection_links(h, coll);
++    }
++  }
++  if (scene) {
++    /* The master collection is embedded, not in bmain->collections. */
++    if (Collection *master = scene->master_collection) {
++      mix_collection_links(h, *master);
++    }
++    /* Linking or unlinking an object, and hiding or excluding a collection, changes what a
++     * render sees without changing any object's data: Cycles must start cold then. */
++    for (const ViewLayer &vl : scene->view_layers) {
++      mix_layer_collections(h, vl.layer_collections);
++    }
++  }
++  return h;
++}
++
 +static void sync_persistent_simplify_state(Scene *scene)
 +{
 +  const bool simplify_on = (scene->r.mode & R_SIMPLIFY) != 0;
 +  const int subdiv = simplify_on ? scene->r.simplify_subsurf_render : -1;
 +  const bool cycles_changed = cycles_settings_changed(scene);
++  /* Only a Cycles render cares about the object set: EEVEE's persistent data syncs it itself, so
++   * the signature is taken and compared on Cycles renders only. */
++  const bool is_cycles = std::strcmp(scene->r.engine, "CYCLES") == 0;
++  uint64_t structure = g_last_cycles_structure;
++  if (is_cycles) {
++    bContext *C = ba_creator_context();
++    structure = render_structure_signature(C ? CTX_data_main(C) : nullptr, scene);
++  }
++  const bool structure_changed = is_cycles && g_last_cycles_structure != structure;
 +  if (g_last_render_scene != scene || g_last_simplify_on != simplify_on ||
-+      g_last_simplify_subdiv != subdiv || cycles_changed)
++      g_last_simplify_subdiv != subdiv || cycles_changed || structure_changed)
 +  {
 +    RE_FreePersistentData(scene);
 +    g_last_render_scene = scene;
 +    g_last_simplify_on = simplify_on;
 +    g_last_simplify_subdiv = subdiv;
++    if (is_cycles) {
++      g_last_cycles_structure = structure;
++    }
 +  }
 +}
 +
@@ -3776,12 +3810,59 @@ index 00000000..107004bd
 +{
 +  bContext *C = require_ctx();
 +  if (!C) return BA_ERR_NOT_INIT;
++  /* The names config.cycles_device and render.configure accept (ba_protocol::CYCLES_DEVICES).
++   * An unknown name must not reach CCL_available_devices(), which would list every device type
++   * and then silently leave the preference unset. */
 +  if (!device_type || !device_type[0]) {
-+    set_error("device_type is required (CPU, CUDA, OPTIX)");
++    set_error("device_type is required (AUTO, CPU, CUDA, OPTIX, HIP, METAL, ONEAPI)");
 +    return BA_ERR_INVALID_ARG;
 +  }
++  bool known = false;
++  for (const char *name : {"AUTO", "CPU", "CUDA", "OPTIX", "HIP", "METAL", "ONEAPI"}) {
++    known = known || std::strcmp(name, device_type) == 0;
++  }
++  if (!known) {
++    set_error(std::string("Unsupported Cycles device type '") + device_type +
++              "' (AUTO, CPU, CUDA, OPTIX, HIP, METAL, ONEAPI)");
++    return BA_ERR_INVALID_ARG;
++  }
++  /* What the add-on receives: AUTO is this machine's first usable GPU backend, in the order the
++   * daemon tries them, or the CPU when there is none. */
++  std::string resolved = device_type;
++  bool is_cpu = false;
++#ifdef WITH_CYCLES
++  std::vector<CCL_DeviceEntry> active_devs = CCL_available_devices(device_type);
++  if (resolved == "AUTO") {
++    resolved = "CPU";
++    for (const char *backend : {"OPTIX", "CUDA", "HIP", "ONEAPI", "METAL"}) {
++      if (std::any_of(active_devs.begin(), active_devs.end(), [backend](const auto &d) {
++            return d.type == backend;
++          }))
++      {
++        resolved = backend;
++        break;
++      }
++    }
++    active_devs = CCL_available_devices(resolved.c_str());
++  }
++  /* Query the machine before changing anything: a request for a GPU this machine does not have
++   * leaves the scene, the preferences and the persistent data as they were. */
++  const bool have_gpu = std::any_of(active_devs.begin(), active_devs.end(), [](const auto &d) {
++    return d.type != "CPU";
++  });
++  if (resolved != "CPU" && !have_gpu) {
++    set_error(std::string("No Cycles ") + resolved + " GPU devices available");
++    return BA_ERR_INVALID_STATE;
++  }
++#else
++  if (std::strcmp(device_type, "CPU") != 0) {
++    set_error("Blender was built without Cycles: no GPU device can be selected");
++    return BA_ERR_INVALID_STATE;
++  }
++  resolved = "CPU";
++#endif
++  is_cpu = (resolved == "CPU");
 +  /* Configure Cycles scene.cycles.device directly via RNA + addon prefs via RNA! */
-+  const bool is_cpu = (std::strcmp(device_type, "CPU") == 0);
 +  Scene *scene = CTX_data_scene(C);
 +  PointerRNA sptr = RNA_id_pointer_create(&scene->id);
 +  PointerRNA cptr{};
@@ -3802,36 +3883,67 @@ index 00000000..107004bd
 +  PropertyRNA *aprop = nullptr;
 +  if (RNA_path_resolve_property_full(&uptr, addon_path.c_str(), &aptr, &aprop, &idx) && aprop) {
 +    int eval = 0;
-+    const char *pref_val = is_cpu ? "NONE" : device_type;
++    const char *pref_val = is_cpu ? "NONE" : resolved.c_str();
 +    if (RNA_property_enum_value(C, &aptr, aprop, pref_val, &eval)) {
 +      RNA_property_enum_set(&aptr, aprop, eval);
 +      RNA_property_update(C, &aptr, aprop);
 +    }
 +  }
-+  if (g_last_cycles_device != device_type) {
++  if (g_last_cycles_device != resolved) {
 +    RE_FreePersistentData(nullptr);
-+    g_last_cycles_device = device_type;
++    g_last_cycles_device = resolved;
 +  }
-+  std::vector<std::string> active_devs;
 +#ifdef WITH_CYCLES
-+  if (!CCL_set_device_override(device_type)) {
-+    set_error(std::string("Unsupported Cycles device: ") + device_type);
-+    return BA_ERR_INVALID_ARG;
-+  }
-+  active_devs = CCL_available_device_names(device_type);
-+  if (!is_cpu && active_devs.empty()) {
-+    set_error(std::string("No Cycles ") + device_type + " GPU devices available");
-+    return BA_ERR_INVALID_STATE;
++  /* The Cycles add-on's Python UI fills its preference device list, and
++   * blender_device_info() renders only on devices listed there, so in a headless process
++   * Cycles would fall back to the CPU however scene.cycles.device is set. Fill it the way the
++   * UI does, so bpy reads the truth: addons["cycles"].preferences.devices lists this machine's
++   * devices of the chosen type with use set, and an agent can toggle one off like in Blender.
++   * Entries that already exist are left alone, so a deliberate choice survives. */
++  PointerRNA dptr{};
++  PropertyRNA *dprop = nullptr;
++  if (RNA_path_resolve_property_full(
++          &uptr, "addons[\"cycles\"].preferences.devices", &dptr, &dprop, &idx) &&
++      dprop)
++  {
++    std::set<std::string> listed;
++    CollectionPropertyIterator iter;
++    for (RNA_property_collection_begin(&dptr, dprop, &iter); iter.valid;
++         RNA_property_collection_next(&iter))
++    {
++      listed.insert(RNA_string_get(&iter.ptr, "id"));
++    }
++    RNA_property_collection_end(&iter);
++    for (const CCL_DeviceEntry &dev : active_devs) {
++      if (listed.count(dev.id)) {
++        continue;
++      }
++      PointerRNA item{};
++      RNA_property_collection_add(&dptr, dprop, &item);
++      if (!item.data) {
++        continue;
++      }
++      RNA_string_set(&item, "id", dev.id.c_str());
++      RNA_string_set(&item, "name", dev.name.c_str());
++      RNA_enum_set_identifier(C, &item, "type", dev.type.c_str());
++      /* The add-on's own default: render on the GPUs, not on the CPU beside them. */
++      RNA_boolean_set(&item, "use", dev.type != "CPU");
++    }
++    RNA_property_update(C, &dptr, dprop);
 +  }
 +#endif
 +  if (out_json) {
 +    auto out = std::make_shared<DictionaryValue>();
-+    out->append_str("device_type", device_type);
++    out->append_str("device_type", resolved);
 +    out->append_str("scene_device", is_cpu ? "CPU" : "GPU");
 +    auto darr = out->append_array("devices");
-+    for (const auto &dn : active_devs) {
-+      darr->append_str(dn);
++#ifdef WITH_CYCLES
++    for (const CCL_DeviceEntry &dev : active_devs) {
++      auto obj = darr->append_dict();
++      obj->append_str("name", dev.name);
++      obj->append_str("type", dev.type);
 +    }
++#endif
 +    *out_json = dup_cstr(serialize_json_val(*out));
 +  }
 +  return BA_OK;
@@ -3846,7 +3958,6 @@ index 00000000..107004bd
 +    return BA_ERR_INVALID_ARG;
 +  }
 +  auto out = std::make_shared<DictionaryValue>();
-+  out->append_str("override", g_last_cycles_device);
 +  PointerRNA uptr = RNA_pointer_create_discrete(nullptr, RNA_Preferences, &U);
 +  PointerRNA aptr{};
 +  PropertyRNA *aprop = nullptr;
@@ -3863,6 +3974,47 @@ index 00000000..107004bd
 +        C, &aptr, aprop, RNA_property_enum_get(&aptr, aprop), &pref);
 +  }
 +  out->append_str("compute_device_type", pref ? pref : "");
++  /* scene.cycles.device (CPU or GPU) decides whether a Cycles render uses that device. */
++  Scene *scene = CTX_data_scene(C);
++  const char *scene_dev = "";
++  if (scene) {
++    PointerRNA sptr = RNA_id_pointer_create(&scene->id);
++    PointerRNA cptr{};
++    PropertyRNA *cprop = nullptr;
++    if (RNA_path_resolve_property_full(&sptr, "cycles.device", &cptr, &cprop, &idx) && cprop) {
++      RNA_property_enum_identifier(
++          C, &cptr, cprop, RNA_property_enum_get(&cptr, cprop), &scene_dev);
++    }
++  }
++  out->append_str("scene_device", scene_dev ? scene_dev : "");
++  /* How many devices of that type are switched on in the add-on's preferences: a render uses
++   * the card only while at least one is, exactly as blender_device_info() selects them, so
++   * unchecking every device renders on the CPU. */
++  int enabled = 0;
++  PointerRNA dptr{};
++  PropertyRNA *dprop = nullptr;
++  if (pref && pref[0] && std::strcmp(pref, "NONE") != 0 &&
++      RNA_path_resolve_property_full(
++          &uptr, "addons[\"cycles\"].preferences.devices", &dptr, &dprop, &idx) &&
++      dprop)
++  {
++    CollectionPropertyIterator iter;
++    for (RNA_property_collection_begin(&dptr, dprop, &iter); iter.valid;
++         RNA_property_collection_next(&iter))
++    {
++      PropertyRNA *tprop = RNA_struct_find_property(&iter.ptr, "type");
++      const char *entry_type = "";
++      if (tprop) {
++        RNA_property_enum_identifier(
++            C, &iter.ptr, tprop, RNA_property_enum_get(&iter.ptr, tprop), &entry_type);
++      }
++      if (entry_type && std::strcmp(entry_type, pref) == 0 && RNA_boolean_get(&iter.ptr, "use")) {
++        enabled++;
++      }
++    }
++    RNA_property_collection_end(&iter);
++  }
++  out->append_int("gpu_devices_enabled", enabled);
 +  *out_json = dup_cstr(serialize_json_val(*out));
 +  return BA_OK;
 +}
@@ -3875,7 +4027,10 @@ index 00000000..107004bd
 +    set_error("Null arg to ba_op_poll");
 +    return BA_ERR_INVALID_ARG;
 +  }
-+  wmOperatorType *ot = WM_operatortype_find(op_idname, false);
++  /* Accept bpy's "mesh.primitive_cube_add" as well as the WM idname, as ba_op_call does: the
++   * poll of a dotted name was always "not found". */
++  const std::string wm_id = ba_internal::op_py_to_wm_idname(op_idname);
++  wmOperatorType *ot = WM_operatortype_find(wm_id.c_str(), false);
 +  if (!ot) {
 +    set_error(std::string("Operator not found: ") + op_idname);
 +    return BA_ERR_NOT_FOUND;
@@ -3948,10 +4103,10 @@ index 00000000..107004bd
 +}  // extern "C"
 diff --git a/source/creator/ba_shim.h b/source/creator/ba_shim.h
 new file mode 100644
-index 00000000..9b1ffee4
+index 00000000..cd21fb4f
 --- /dev/null
 +++ b/source/creator/ba_shim.h
-@@ -0,0 +1,273 @@
+@@ -0,0 +1,316 @@
 +/* SPDX-FileCopyrightText: 2026 blender-agent contributors
 + * SPDX-License-Identifier: GPL-3.0-or-later
 + *
@@ -4142,8 +4297,10 @@ index 00000000..9b1ffee4
 +                                       BaRenderResult *out_res);
 +BA_API void ba_render_cancel(void);
 +BA_API int32_t ba_cycles_set_device(const char *device_type, char **out_json);
-+/* The Cycles device chosen in this process: {"override": device set by ba_cycles_set_device
-+ * ("" when none), "compute_device_type": the Cycles add-on preference ("NONE" = CPU)}. */
++/* The Cycles device of this process: {"compute_device_type": the Cycles add-on preference
++ * ("NONE" = CPU only), "scene_device": scene.cycles.device ("CPU" or "GPU")}. A Cycles render
++ * uses the compute device type's devices when the scene asks for "GPU", as stock Blender does
++ * with the preference set in the UI. */
 +BA_API int32_t ba_cycles_get_device(char **out_json);
 +
 +/* --- Native operators, physics bakes & asset IO --- */
@@ -4172,6 +4329,7 @@ index 00000000..9b1ffee4
 +  BA_RNA_HANDLE = 5, /* encoded handle in num */
 +  BA_RNA_ARRAY = 6,
 +  BA_RNA_BOOL_ARRAY = 7,
++  BA_RNA_TUPLE = 8, /* a function's several outputs: ba_rna_tuple_data() */
 +} BaRnaTag;
 +
 +typedef struct BaRnaValue {
@@ -4191,7 +4349,9 @@ index 00000000..9b1ffee4
 +/* root 0 = BlendData (bpy.data), 1 = Context (bpy.context). */
 +BA_API int32_t ba_rna_root(int32_t root, double *out_handle);
 +/* The kind of the last ba_rna_* failure: RNA_REMOVED, RNA_READ_ONLY, RNA_TYPE, RNA_CALL,
-+ * RNA_DENIED, RNA_THREAD, RNA_INVALID. */
++ * RNA_DENIED, RNA_THREAD, RNA_INVALID, RNA_VALUE (NaN/Infinity), RNA_RANGE (outside the hard
++ * range), RNA_LINKED (a linked node socket), RNA_DRIVEN (a property a driver owns), RNA_ANIMATED
++ * (a property an F-curve still animates). */
 +BA_API const char *ba_rna_error_code(void);
 +BA_API int32_t ba_rna_type_json(uint32_t type, const char **out_json);
 +BA_API int32_t ba_rna_get(uint64_t handle, uint32_t prop, BaRnaValue *out);
@@ -4215,6 +4375,44 @@ index 00000000..9b1ffee4
 +BA_API int32_t ba_rna_idprop_keys(uint64_t handle, const char **out_json);
 +BA_API int32_t ba_rna_keyframe_insert(
 +    uint64_t handle, const char *data_path, int32_t index, double frame, int32_t use_frame);
++/* The values of a BA_RNA_TUPLE result, valid until the next ba_rna_* call. */
++BA_API const BaRnaValue *ba_rna_tuple_data(uint32_t *out_len);
++
++/* --- The parts of bpy a script needs beyond properties: ids, node socket links, drivers,
++ * keyframes, ID-property UI data and path resolving (ba_shim_rna.cc) --- */
++/* The ID a struct belongs to (an ID handle for an ID itself), NONE when it has none. */
++BA_API int32_t ba_rna_id_data(uint64_t handle, BaRnaValue *out);
++/* A NodeSocket's NodeLinks, as a BA_RNA_TUPLE of handles; an input socket's links come in
++ * multi-input order (last connected first), as bpy's socket.links does. */
++BA_API int32_t ba_rna_socket_links(uint64_t handle, BaRnaValue *out);
++/* bpy_struct.driver_add: one FCurve handle, or a tuple of them for index -1 on an array. */
++BA_API int32_t ba_rna_driver_add(
++    uint64_t handle, const char *data_path, int32_t index, BaRnaValue *out);
++/* bpy_struct.driver_remove: 1 when a driver was removed. */
++BA_API int32_t ba_rna_driver_remove(
++    uint64_t handle, const char *data_path, int32_t index, int32_t *out_removed);
++/* bpy_struct.keyframe_delete: 1 when a keyframe was deleted. */
++BA_API int32_t ba_rna_keyframe_delete(uint64_t handle,
++                                      const char *data_path,
++                                      int32_t index,
++                                      double frame,
++                                      int32_t use_frame,
++                                      int32_t *out_deleted);
++/* id_properties_ui(key).update(**spec): min, max, soft_min, soft_max, step, precision,
++ * default, description, subtype, id_type. Unknown keys are an error. */
++BA_API int32_t ba_rna_idprop_ui_update(uint64_t handle, const char *key, const char *spec_json);
++/* id_properties_ui(key).as_dict(): subtype, description, then the type's min/max/.../default. */
++BA_API int32_t ba_rna_idprop_ui_get(uint64_t handle, const char *key, char **out_json);
++BA_API int32_t ba_rna_idprop_ui_clear(uint64_t handle, const char *key);
++/* bpy_struct.is_property_set: an RNA property set explicitly, or a custom property present. */
++BA_API int32_t ba_rna_is_property_set(
++    uint64_t handle, const char *prop_name, int32_t *out_is_set);
++/* struct.path_resolve(path): the value when coerce, else a handle to the struct it ends at. */
++BA_API int32_t ba_rna_path_resolve(
++    uint64_t handle, const char *path, int32_t coerce, BaRnaValue *out);
++/* Properties an earlier write overrode that are still animated: an error when any remain. Called
++ * before saving and at script exit; edits that keyframe the property clear their entry. */
++BA_API int32_t ba_rna_check_animated_writes(char **out_json);
 +
 +/* --- Agent-facing embedded Python capability ONLY (python.* & addon.*) --- */
 +BA_API int32_t ba_python_exec(const char *code, char **out_json);
@@ -4227,15 +4425,15 @@ index 00000000..9b1ffee4
 +#endif /* BA_SHIM_H */
 diff --git a/source/creator/ba_shim_anim.cc b/source/creator/ba_shim_anim.cc
 new file mode 100644
-index 00000000..63f358ae
+index 00000000..990fd35b
 --- /dev/null
 +++ b/source/creator/ba_shim_anim.cc
-@@ -0,0 +1,996 @@
+@@ -0,0 +1,864 @@
 +/* SPDX-FileCopyrightText: 2026 blender-agent contributors
 + * SPDX-License-Identifier: GPL-3.0-or-later
 + *
 + * Pure C++ Driver (with BKE_driver_has_simple_expression guard), 5.x Layered Action
-+ * Keyframe, F-Curve Modifier, and Depsgraph Pose Eval primitives.
++ * Keyframe, evaluate/path inspect, Depsgraph Pose Eval and timeline marker primitives.
 + */
 +
 +#include "ba_shim_internal.hh"
@@ -4318,17 +4516,6 @@ index 00000000..63f358ae
 +  if (s == "EASE_OUT") return BEZT_IPO_EASE_OUT;
 +  if (s == "EASE_IN_OUT") return BEZT_IPO_EASE_IN_OUT;
 +  return BEZT_IPO_EASE_AUTO;
-+}
-+
-+static int parse_fmod_type(const std::string &s)
-+{
-+  if (s == "STEPPED") return FMODIFIER_TYPE_STEPPED;
-+  if (s == "NOISE") return FMODIFIER_TYPE_NOISE;
-+  if (s == "CYCLES") return FMODIFIER_TYPE_CYCLES;
-+  if (s == "LIMITS") return FMODIFIER_TYPE_LIMITS;
-+  if (s == "GENERATOR") return FMODIFIER_TYPE_GENERATOR;
-+  if (s == "ENVELOPE") return FMODIFIER_TYPE_ENVELOPE;
-+  return -1;
 +}
 +
 +static const char *fmod_type_name(short type)
@@ -4933,127 +5120,6 @@ index 00000000..63f358ae
 +    return BA_OK;
 +  }
 +
-+  if (std::strcmp(op, "fmodifier") == 0) {
-+    std::string obj_name = std::string(d->lookup_str("object").value_or(""));
-+    std::string action = std::string(d->lookup_str("action").value_or("add"));
-+    std::string dp_filter = std::string(d->lookup_str("data_path").value_or(""));
-+    int idx_filter = static_cast<int>(d->lookup_int("index").value_or(-1));
-+    std::string mtype_str = std::string(d->lookup_str("type").value_or(""));
-+
-+    Object *ob = find_object(bmain, obj_name.c_str());
-+    if (!ob) {
-+      set_error("Object not found: " + obj_name);
-+      return BA_ERR_NOT_FOUND;
-+    }
-+
-+    auto out = std::make_shared<DictionaryValue>();
-+    out->append_str("object", ob->id.name + 2);
-+    out->append_str("action", action);
-+    auto fcs_arr = out->append_array("fcurves");
-+    int count = 0;
-+    int removed = 0;
-+
-+    if (ob->adt && ob->adt->action) {
-+      animrig::Action &act = ob->adt->action->wrap();
-+      Span<FCurve *> fcurves = animrig::fcurves_for_action_slot(act, ob->adt->slot_handle);
-+      for (FCurve *fcu : fcurves) {
-+        if (!fcu) continue;
-+        if (!dp_filter.empty() && fcu->rna_path() != dp_filter) continue;
-+        if (idx_filter >= 0 && fcu->array_index != idx_filter) continue;
-+
-+        if (action == "add") {
-+          int mt = parse_fmod_type(mtype_str);
-+          if (mt < 0) {
-+            set_error("Unknown F-modifier type: " + mtype_str);
-+            return BA_ERR_INVALID_ARG;
-+          }
-+          FModifier *fm = add_fmodifier(&fcu->modifiers, mt, fcu);
-+          if (fm) {
-+            if (auto mname = d->lookup_str("name")) STRNCPY(fm->name, mname->c_str());
-+            if (const auto *pp = d->lookup("props")) {
-+              if (const auto *pd = (*pp)->as_dictionary_value()) {
-+                PointerRNA mptr = RNA_pointer_create_discrete(&act.id, RNA_FModifier, fm);
-+                for (const auto &pkv : pd->elements()) {
-+                  PropertyRNA *pr = RNA_struct_find_property(&mptr, pkv.first.c_str());
-+                  if (!pr) {
-+                    set_error("Unknown F-modifier property: " + pkv.first);
-+                    return BA_ERR_INVALID_ARG;
-+                  }
-+                  std::string perr;
-+                  if (!apply_json_to_rna_prop(C, &mptr, pr, -1, *pkv.second, perr)) {
-+                    set_error("Invalid value for F-modifier property '" + pkv.first + "': " + perr);
-+                    return BA_ERR_INVALID_ARG;
-+                  }
-+                }
-+              }
-+            }
-+            count++;
-+          }
-+        }
-+        else if (action == "clear") {
-+          int mt = mtype_str.empty() ? -1 : parse_fmod_type(mtype_str);
-+          std::vector<FModifier *> dead;
-+          for (FModifier &fm : fcu->modifiers) {
-+            if (mt < 0 || fm.type == mt) dead.push_back(&fm);
-+          }
-+          for (FModifier *fm : dead) {
-+            remove_fmodifier(&fcu->modifiers, fm);
-+            removed++;
-+          }
-+        }
-+
-+        auto fobj = fcs_arr->append_dict();
-+        fobj->append_str("data_path", fcu->rna_path().c_str());
-+        fobj->append_int("index", fcu->array_index);
-+        auto mods = fobj->append_array("modifiers");
-+        int list_type_filter = (action == "list" && !mtype_str.empty()) ? parse_fmod_type(mtype_str) : -1;
-+        for (const FModifier &fm : fcu->modifiers) {
-+          if (list_type_filter >= 0 && fm.type != list_type_filter) continue;
-+          auto md = mods->append_dict();
-+          md->append_str("name", fm.name);
-+          md->append_str("type", fmod_type_name(fm.type));
-+          md->append_bool("mute", (fm.flag & FMODIFIER_FLAG_MUTED) != 0);
-+          md->append_double("influence", fm.influence);
-+          auto mprops = md->append_dict("props");
-+          PointerRNA mptr = RNA_pointer_create_discrete(&act.id, RNA_FModifier, const_cast<FModifier *>(&fm));
-+          if (const ListBaseT<PropertyRNA> *plist = RNA_struct_type_properties(mptr.type)) {
-+            for (PropertyRNA &pr_ref : *plist) {
-+              PropertyRNA *pr = &pr_ref;
-+              const char *ident = RNA_property_identifier(pr);
-+              if (!ident || std::strcmp(ident, "rna_type") == 0 || std::strcmp(ident, "name") == 0 ||
-+                  std::strcmp(ident, "type") == 0 || std::strcmp(ident, "mute") == 0 ||
-+                  std::strcmp(ident, "influence") == 0 || std::strcmp(ident, "active") == 0 ||
-+                  std::strcmp(ident, "show_expanded") == 0 || std::strcmp(ident, "is_valid") == 0) continue;
-+              if (!RNA_property_editable(&mptr, pr) || RNA_property_array_length(&mptr, pr) > 0) continue;
-+              PropertyType pt = RNA_property_type(pr);
-+              if (pt != PROP_BOOLEAN && pt != PROP_INT && pt != PROP_FLOAT && pt != PROP_ENUM && pt != PROP_STRING) continue;
-+              mprops->append(ident, rna_prop_to_json(C, &mptr, pr, -1));
-+            }
-+          }
-+          if (action == "list") count++;
-+        }
-+      }
-+      if (action == "add" || action == "clear") {
-+        DEG_id_tag_update(&act.id, ID_RECALC_ANIMATION | ID_RECALC_SYNC_TO_EVAL);
-+        DEG_id_tag_update(&ob->id, ID_RECALC_ANIMATION | ID_RECALC_TRANSFORM | ID_RECALC_PARAMETERS | ID_RECALC_SYNC_TO_EVAL);
-+        DEG_relations_tag_update(bmain);
-+        ba_mark_scene_mutated(false);
-+      }
-+    }
-+
-+    if (action == "add" && count == 0) {
-+      set_error("No matching F-curves found on object '" + obj_name + "'");
-+      return BA_ERR_NOT_FOUND;
-+    }
-+    if (action == "clear") {
-+      count = static_cast<int>(fcs_arr->elements().size());
-+    }
-+    out->append_int("count", count);
-+    out->append_int("removed", removed);
-+    *out_json = dup_cstr(serialize_json_val(*out));
-+    return BA_OK;
-+  }
-+
 +  if (std::strcmp(op, "pose_eval") == 0) {
 +    /* Evaluated transforms (and with "bones", pose bones in world space) of the given objects
 +     * (default every object) at each of "frames" (subframes allowed, default the current
@@ -5229,10 +5295,10 @@ index 00000000..63f358ae
 +}  // extern "C"
 diff --git a/source/creator/ba_shim_extra.cc b/source/creator/ba_shim_extra.cc
 new file mode 100644
-index 00000000..91d286b0
+index 00000000..6b4a7c51
 --- /dev/null
 +++ b/source/creator/ba_shim_extra.cc
-@@ -0,0 +1,1186 @@
+@@ -0,0 +1,1284 @@
 +/* SPDX-FileCopyrightText: 2026 blender-agent contributors
 + * SPDX-License-Identifier: GPL-3.0-or-later
 + *
@@ -5355,16 +5421,6 @@ index 00000000..91d286b0
 +  return d;
 +}
 +
-+static std::string op_py_to_wm_idname(const std::string &op_name)
-+{
-+  if (op_name.find("_OT_") != std::string::npos) return op_name;
-+  size_t dot = op_name.find('.');
-+  if (dot == std::string::npos) return op_name;
-+  std::string cat = op_name.substr(0, dot);
-+  std::transform(cat.begin(), cat.end(), cat.begin(), ::toupper);
-+  return cat + "_OT_" + op_name.substr(dot + 1);
-+}
-+
 +static std::string wm_idname_to_py(const char *idname)
 +{
 +  if (!idname) return "";
@@ -5390,7 +5446,11 @@ index 00000000..91d286b0
 +  }
 +}
 +
-+static std::shared_ptr<DictionaryValue> dump_rna_prop_meta(bContext *C, PropertyRNA *prop)
++/* One property's metadata, with no instance bound to it (schema.describe of a struct type). The
++ * null PointerRNA below has no data, so only what RNA can say without data is reported: a dynamic
++ * enum's item_fn and a dynamic array's getlength both read the pointer (item_fn also ptr->type),
++ * and used to segfault here. */
++static std::shared_ptr<DictionaryValue> dump_rna_prop_meta(PropertyRNA *prop)
 +{
 +  auto d = std::make_shared<DictionaryValue>();
 +  PropertyType pt = RNA_property_type(prop);
@@ -5398,6 +5458,8 @@ index 00000000..91d286b0
 +  d->append_str("type", rna_type_name(pt));
 +  d->append_str("description", RNA_property_description(prop) ? RNA_property_description(prop) : "");
 +  PointerRNA null_ptr{};
++  /* Safe for a dynamic length: rna_ensure_property_array_length only calls getlength when the
++   * pointer has data, and reports the static totarraylength otherwise. */
 +  int arr_len = RNA_property_array_length(&null_ptr, prop);
 +  if (arr_len > 1) d->append_int("array_length", arr_len);
 +  d->append_bool("readonly", (RNA_property_flag(prop) & PROP_EDITABLE) == 0);
@@ -5405,7 +5467,8 @@ index 00000000..91d286b0
 +  if (pt == PROP_ENUM) {
 +    const EnumPropertyItem *items = nullptr;
 +    bool free_it = false;
-+    RNA_property_enum_items(C, &null_ptr, prop, &items, nullptr, &free_it);
++    /* use_static: report the enum's own items and never call its item_fn. */
++    RNA_property_enum_items_ex(nullptr, &null_ptr, prop, true, &items, nullptr, &free_it);
 +    auto ea = d->append_array("enum");
 +    if (items) {
 +      for (int i = 0; items[i].identifier != nullptr; ++i) {
@@ -5417,7 +5480,44 @@ index 00000000..91d286b0
 +  return d;
 +}
 +
++/** One RNA function as schema.describe reports it: name, description and its parameters, the
++ * shape of bpy's own function metadata. Parameters are the function's properties, with
++ * PARM_REQUIRED / PARM_OUTPUT in flag_parameter. */
++static std::shared_ptr<DictionaryValue> dump_rna_func_meta(FunctionRNA *func)
++{
++  auto d = std::make_shared<DictionaryValue>();
++  d->append_str("name", RNA_function_identifier(func));
++  const char *desc = RNA_function_ui_description(func);
++  d->append_str("description", desc ? desc : "");
++  auto params_a = d->append_array("parameters");
++  for (PropertyRNA &parm : func->cont.properties) {
++    auto pd = params_a->append_dict();
++    pd->append_str("name", RNA_property_identifier(&parm));
++    pd->append_str("type", rna_type_name(RNA_property_type(&parm)));
++    pd->append_bool("required", (parm.flag_parameter & PARM_REQUIRED) != 0);
++    pd->append_bool("output", (parm.flag_parameter & PARM_OUTPUT) != 0);
++  }
++  return d;
++}
++
 +}  // namespace
++
++namespace blender::ba_internal {
++
++std::string op_py_to_wm_idname(const std::string &op_name)
++{
++  /* Already a WM idname ("MESH_OT_primitive_cube_add"). */
++  if (op_name.find("_OT_") != std::string::npos) return op_name;
++  size_t dot = op_name.find('.');
++  if (dot == std::string::npos) return op_name;
++  std::string cat = op_name.substr(0, dot);
++  std::transform(cat.begin(), cat.end(), cat.begin(), [](char c) {
++    return char(std::toupper(static_cast<unsigned char>(c)));
++  });
++  return cat + "_OT_" + op_name.substr(dot + 1);
++}
++
++}  // namespace blender::ba_internal
 +
 +extern "C" {
 +
@@ -5959,7 +6059,7 @@ index 00000000..91d286b0
 +        if (props) {
 +          for (PropertyRNA &pr : *props) {
 +            if (std::strcmp(RNA_property_identifier(&pr), "rna_type") == 0) continue;
-+            params_a->append(dump_rna_prop_meta(C, &pr));
++            params_a->append(dump_rna_prop_meta(&pr));
 +          }
 +        }
 +      }
@@ -6012,7 +6112,7 @@ index 00000000..91d286b0
 +        if (props) {
 +          for (PropertyRNA &pr : *props) {
 +            if (std::strcmp(RNA_property_identifier(&pr), "rna_type") == 0) continue;
-+            props_a->append(dump_rna_prop_meta(C, &pr));
++            props_a->append(dump_rna_prop_meta(&pr));
 +          }
 +        }
 +      }
@@ -6041,10 +6141,15 @@ index 00000000..91d286b0
 +    if (props) {
 +      for (PropertyRNA &pr : *props) {
 +        if (std::strcmp(RNA_property_identifier(&pr), "rna_type") == 0) continue;
-+        props_a->append(dump_rna_prop_meta(C, &pr));
++        props_a->append(dump_rna_prop_meta(&pr));
 +      }
 +    }
-+    out->append_array("functions");
++    /* The type's own functions, like its properties above (RNA_struct_type_functions, like
++     * RNA_struct_type_properties, is the type's own list); a base's functions are on the base. */
++    auto funcs_a = out->append_array("functions");
++    for (const std::unique_ptr<FunctionRNA> &link : RNA_struct_type_functions(srna)) {
++      funcs_a->append(dump_rna_func_meta(link.get()));
++    }
 +    *out_json = dup_cstr(serialize_json_val(*out));
 +    return BA_OK;
 +  }
@@ -6104,35 +6209,94 @@ index 00000000..91d286b0
 +    }
 +  } selection_restore{selection_overridden, saved_selected, saved_active, bmain, scene, vl};
 +  auto ov_parsed = parse_json_str(override_json);
-+  if (const auto *ov = ov_parsed ? ov_parsed->as_dictionary_value() : nullptr) {
-+    if (const auto *sel_l = ov->lookup("selected_objects")) {
-+      if (const auto *sa = (*sel_l)->as_array_value(); sa && vl) {
-+        std::set<std::string> wanted;
-+        for (const auto &el : sa->elements()) {
-+          if (auto *sv = el->as_string_value()) {
-+            if (!find_object(bmain, sv->value().c_str())) {
-+              set_error("selected_objects: object not found: " + sv->value());
-+              return BA_ERR_NOT_FOUND;
-+            }
-+            wanted.insert(sv->value());
-+          }
++  const DictionaryValue *ov = ov_parsed ? ov_parsed->as_dictionary_value() : nullptr;
++  if (override_json && override_json[0] && !ov) {
++    set_error("context_override: expected a JSON object");
++    return BA_ERR_INVALID_ARG;
++  }
++  if (ov) {
++    /* Only these keys are applied; any other key (including unimplemented 'mode') is rejected
++     * instead of silently ignored. */
++    for (const auto &kv : ov->elements()) {
++      const std::string &key = kv.first;
++      if (key != "selected_objects" && key != "active_object" && key != "object") {
++        set_error("context_override: unsupported key '" + key +
++                  "' (supported: active_object, object, selected_objects)");
++        return BA_ERR_INVALID_ARG;
++      }
++    }
++    const auto *sel_lookup = ov->lookup("selected_objects");
++    const auto *act_lookup = ov->lookup("active_object");
++    const auto *obj_lookup = ov->lookup("object");
++    /* Any of the three acts on the view layer's selection or active object, which is restored
++     * by name afterwards: save both before the first change. */
++    if ((sel_lookup || act_lookup || obj_lookup) && vl) {
++      BKE_view_layer_synced_ensure(*bmain, scene, vl);
++      if (vl->basact) saved_active = vl->basact->object->id.name + 2;
++      for (Base &base : *BKE_view_layer_object_bases_get(vl)) {
++        if (base.flag & BASE_SELECTED) saved_selected.insert(base.object->id.name + 2);
++      }
++      selection_overridden = true;
++    }
++    if (sel_lookup) {
++      const ArrayValue *sel_array = (*sel_lookup)->as_array_value();
++      if (!sel_array) {
++        set_error("context_override: selected_objects must be an array of object names");
++        return BA_ERR_INVALID_ARG;
++      }
++      std::set<std::string> wanted;
++      for (const auto &el : sel_array->elements()) {
++        const StringValue *sv = el ? el->as_string_value() : nullptr;
++        if (!sv) {
++          set_error("context_override: selected_objects must be an array of object names");
++          return BA_ERR_INVALID_ARG;
 +        }
-+        BKE_view_layer_synced_ensure(*bmain, scene, vl);
-+        if (vl->basact) saved_active = vl->basact->object->id.name + 2;
++        if (!find_object(bmain, sv->value().c_str())) {
++          set_error("selected_objects: object not found: " + sv->value());
++          return BA_ERR_NOT_FOUND;
++        }
++        wanted.insert(sv->value());
++      }
++      if (vl) {
 +        for (Base &base : *BKE_view_layer_object_bases_get(vl)) {
-+          if (base.flag & BASE_SELECTED) saved_selected.insert(base.object->id.name + 2);
 +          if (wanted.count(base.object->id.name + 2)) base.flag |= BASE_SELECTED;
 +          else base.flag &= ~BASE_SELECTED;
 +          BKE_scene_object_base_flag_sync_from_base(&base);
 +        }
-+        selection_overridden = true;
 +        DEG_id_tag_update(&scene->id, ID_RECALC_SELECT);
 +      }
 +    }
-+    if (auto act_name = ov->lookup_str("active_object")) {
-+      Object *ob = find_object(bmain, act_name->c_str());
++    /* "object" is bpy's context_override name for the active object, so it is an alias of
++     * "active_object"; naming two different objects is ambiguous, not a preference. A value that
++     * is not a string is refused, not dropped as if the key were absent. */
++    const char *act_c = nullptr;
++    const char *obj_c = nullptr;
++    if (act_lookup) {
++      const StringValue *sv = (*act_lookup)->as_string_value();
++      if (!sv) {
++        set_error("context_override: active_object must be an object name string");
++        return BA_ERR_INVALID_ARG;
++      }
++      act_c = sv->value().c_str();
++    }
++    if (obj_lookup) {
++      const StringValue *sv = (*obj_lookup)->as_string_value();
++      if (!sv) {
++        set_error("context_override: object must be an object name string");
++        return BA_ERR_INVALID_ARG;
++      }
++      obj_c = sv->value().c_str();
++    }
++    if (act_c && obj_c && std::strcmp(act_c, obj_c) != 0) {
++      set_error("context_override: active_object '" + std::string(act_c) + "' and object '" +
++                std::string(obj_c) + "' differ");
++      return BA_ERR_INVALID_ARG;
++    }
++    const char *active = act_c ? act_c : obj_c;
++    if (active) {
++      Object *ob = find_object(bmain, active);
 +      if (!ob) {
-+        set_error("active_object not found: " + std::string(*act_name));
++        set_error("active_object not found: " + std::string(active));
 +        return BA_ERR_NOT_FOUND;
 +      }
 +      BKE_view_layer_synced_ensure(*bmain, scene, vl);
@@ -6421,13 +6585,12 @@ index 00000000..91d286b0
 +}  // extern "C"
 diff --git a/source/creator/ba_shim_health.cc b/source/creator/ba_shim_health.cc
 new file mode 100644
-index 00000000..2f168b0f
+index 00000000..5c040e03
 --- /dev/null
 +++ b/source/creator/ba_shim_health.cc
-@@ -0,0 +1,533 @@
-+/* SPDX-FileCopyrightText: 2026 blender-agent authors
-+ *
-+ * SPDX-License-Identifier: GPL-2.0-or-later */
+@@ -0,0 +1,532 @@
++/* SPDX-FileCopyrightText: 2026 blender-agent contributors
++ * SPDX-License-Identifier: GPL-3.0-or-later */
 +
 +/* Scene health facts for blender-agent (ba_inspect_op_json op "health_facts"): invalid drivers on
 + * any datablock, dependency cycles found by the depsgraph relations builder, zero-scale objects,
@@ -6960,10 +7123,10 @@ index 00000000..2f168b0f
 +}  // namespace blender::ba_internal
 diff --git a/source/creator/ba_shim_internal.hh b/source/creator/ba_shim_internal.hh
 new file mode 100644
-index 00000000..68df86c3
+index 00000000..cca461bf
 --- /dev/null
 +++ b/source/creator/ba_shim_internal.hh
-@@ -0,0 +1,104 @@
+@@ -0,0 +1,107 @@
 +/* SPDX-FileCopyrightText: 2026 blender-agent contributors
 + * SPDX-License-Identifier: GPL-3.0-or-later
 + */
@@ -7007,6 +7170,9 @@ index 00000000..68df86c3
 +std::string json_num(float v);
 +bContext *require_ctx();
 +Object *find_object(Main *bmain, const char *name);
++/** bpy's "mesh.primitive_cube_add" as its WM idname "MESH_OT_primitive_cube_add"; unchanged when
++ * it is already a WM idname or has no category. */
++std::string op_py_to_wm_idname(const std::string &op_name);
 +const char *object_type_name(short type);
 +bool resolve_rna_root_and_path(bContext *C,
 +                               const char *full_path,
@@ -7070,13 +7236,12 @@ index 00000000..68df86c3
 +}  // namespace blender::ba_internal
 diff --git a/source/creator/ba_shim_library.cc b/source/creator/ba_shim_library.cc
 new file mode 100644
-index 00000000..b8c4411a
+index 00000000..d1caa309
 --- /dev/null
 +++ b/source/creator/ba_shim_library.cc
-@@ -0,0 +1,439 @@
-+/* SPDX-FileCopyrightText: 2026 blender-agent authors
-+ *
-+ * SPDX-License-Identifier: GPL-2.0-or-later */
+@@ -0,0 +1,474 @@
++/* SPDX-FileCopyrightText: 2026 blender-agent contributors
++ * SPDX-License-Identifier: GPL-3.0-or-later */
 +
 +/* Library .blend access for blender-agent (ba_library_json):
 + * - "list": what a .blend offers, without opening it as a scene (data-block names per
@@ -7289,6 +7454,36 @@ index 00000000..b8c4411a
 +  return BA_OK;
 +}
 +
++/** Whether any scene has this collection or object: loaded data is file-level until the
++ * caller links it, and a scene is what renders. Walks the loaded ID's own parents, not the
++ * scenes' contents. */
++bool in_a_scene(Main *bmain, const ID *id)
++{
++  if (GS(id->name) == ID_GR) {
++    return BKE_collection_is_in_scene(const_cast<Collection *>(
++        reinterpret_cast<const Collection *>(id)));
++  }
++  if (GS(id->name) == ID_OB) {
++    Object *object = const_cast<Object *>(reinterpret_cast<const Object *>(id));
++    for (Collection &collection : bmain->collections) {
++      if (BKE_collection_has_object(&collection, object) &&
++          BKE_collection_is_in_scene(&collection))
++      {
++        return true;
++      }
++    }
++    for (Scene &scene : bmain->scenes) {
++      if (scene.master_collection && BKE_collection_has_object(scene.master_collection, object)) {
++        return true;
++      }
++    }
++    return false;
++  }
++  /* Everything else (materials, actions, node groups, ...) belongs to the file and is used
++   * through a reference, so being outside a scene says nothing. */
++  return true;
++}
++
 +/** One requested data-block, and what the link/append brought in for it. */
 +struct Request {
 +  short idcode;
@@ -7391,6 +7586,7 @@ index 00000000..b8c4411a
 +  Map<std::string, std::shared_ptr<ArrayValue>> loaded_arrays;
 +  auto missing = out->append_array("missing");
 +  auto shadowed = out->append_array("shadowed");
++  auto not_in_scene = out->append_array("not_in_scene");
 +  int loaded_count = 0;
 +  int missing_count = 0;
 +
@@ -7446,6 +7642,11 @@ index 00000000..b8c4411a
 +    loaded_count++;
 +    if (name_taken(bmain, GS(id->name), id->name + 2, id)) {
 +      auto entry = shadowed->append_dict();
++      entry->append_str("type", request->plural);
++      entry->append_str("name", id->name + 2);
++    }
++    if (!in_a_scene(bmain, id)) {
++      auto entry = not_in_scene->append_dict();
 +      entry->append_str("type", request->plural);
 +      entry->append_str("name", id->name + 2);
 +    }
@@ -9460,13 +9661,12 @@ index 00000000..6a56f72f
 +}  // extern "C"
 diff --git a/source/creator/ba_shim_rig.cc b/source/creator/ba_shim_rig.cc
 new file mode 100644
-index 00000000..b8361553
+index 00000000..87d73816
 --- /dev/null
 +++ b/source/creator/ba_shim_rig.cc
-@@ -0,0 +1,565 @@
+@@ -0,0 +1,564 @@
 +/* SPDX-FileCopyrightText: 2026 blender-agent contributors
-+ *
-+ * SPDX-License-Identifier: GPL-2.0-or-later */
++ * SPDX-License-Identifier: GPL-3.0-or-later */
 +
 +/** \file
 + * blender-agent rig ops: armatures and edit bones in one edit pass, bone readout, and
@@ -10031,10 +10231,10 @@ index 00000000..b8361553
 +}  // extern "C"
 diff --git a/source/creator/ba_shim_rna.cc b/source/creator/ba_shim_rna.cc
 new file mode 100644
-index 00000000..50c91f32
+index 00000000..bb1f7739
 --- /dev/null
 +++ b/source/creator/ba_shim_rna.cc
-@@ -0,0 +1,1871 @@
+@@ -0,0 +1,3946 @@
 +/* SPDX-FileCopyrightText: 2026 blender-agent contributors
 + * SPDX-License-Identifier: GPL-3.0-or-later
 + *
@@ -10056,6 +10256,9 @@ index 00000000..50c91f32
 +
 +#include "ba_shim_internal.hh"
 +
++#include <algorithm>
++#include <deque>
++#include <limits>
 +#include <optional>
 +#include <unordered_map>
 +
@@ -10064,13 +10267,30 @@ index 00000000..50c91f32
 +#include "BLI_threads.hh"
 +
 +#include "DNA_anim_types.h"
++#include "DNA_collection_types.h"
++#include "DNA_light_types.h"
++#include "DNA_material_types.h"
++#include "BKE_node_runtime.hh"
++#include "DNA_node_types.h"
++#include "DNA_scene_types.h"
++#include "DNA_world_types.h"
 +
++#include "ANIM_action.hh"
 +#include "ANIM_keyframing.hh"
++#include "BKE_anim_data.hh"
 +#include "BKE_animsys.hh"
++#include "BKE_fcurve.hh"
++#include "BKE_idtype.hh"
++#include "BKE_lib_id.hh"
++#include "BKE_nla.hh"
 +#include "BKE_object_types.hh"
 +#include "BKE_report.hh"
 +#include "DEG_depsgraph.hh"
++#include "DEG_depsgraph_build.hh"
 +#include "DEG_depsgraph_query.hh"
++#include "ED_keyframing.hh"
++#include "RNA_enum_types.hh"
++#include "RNA_path.hh"
 +#include "RNA_prototypes.hh"
 +
 +namespace blender {
@@ -10133,6 +10353,21 @@ index 00000000..50c91f32
 +/* Strings and arrays handed out stay valid until the next call. */
 +std::string g_str;
 +std::vector<double> g_arr;
++/* A BA_RNA_TUPLE result: the values, and the storage their strings and arrays point into. Deques,
++ * because pushing a later item must not invalidate earlier .c_str() / .data() pointers. */
++std::vector<BaRnaValue> g_tuple_vals;
++std::deque<std::string> g_tuple_strs;
++std::deque<std::vector<double>> g_tuple_arrs;
++
++/** A write this script made to a property an F-curve still animates: the keyframes no longer
++ * match the value, so the write is an error unless a keyframe is inserted for it. */
++struct PendingAnimWrite {
++  uint32_t owner_uid;
++  std::string id_label;
++  std::string data_path;
++  int index;
++};
++std::vector<PendingAnimWrite> g_pending_anim_writes;
 +
 +/** RNA functions that touch files: refused (see the design note). */
 +const char *const DENIED_FUNCTIONS[] = {
@@ -10308,8 +10543,9 @@ index 00000000..50c91f32
 +       << "\"," << len << "," << ((flag & PROP_EDITABLE) ? 0 : 1) << "]";
 +    first = false;
 +  }
-+  /* Functions: [name, [[parameter, required]...] (inputs), return kind: p pointer, a array,
-+   * v value, - none]. */
++  /* Functions: [name, [[parameter, required]...] (inputs), return kinds: one char per output in
++   * declaration order (p pointer, a array, v value), "-" when there is no output, and several
++   * chars for a multi-output function ("vaav": the call's result is a BA_RNA_TUPLE). */
 +  ss << "],\"funcs\":[";
 +  first = true;
 +  if (srna) {
@@ -10318,21 +10554,19 @@ index 00000000..50c91f32
 +        ss << (first ? "" : ",") << "[" << json_escape(RNA_function_identifier(func.get()))
 +           << ",[";
 +        bool pf = true;
-+        char ret = '-';
++        std::string ret;
 +        for (PropertyRNA &parm : *RNA_function_defined_parameters(func.get())) {
 +          const int pflag = RNA_parameter_flag(&parm);
 +          if (pflag & PARM_OUTPUT) {
-+            if (ret == '-') {
-+              const PropertyType pt = RNA_property_type(&parm);
-+              ret = pt == PROP_POINTER ? 'p' : RNA_property_array_check(&parm) ? 'a' : 'v';
-+            }
++            const PropertyType pt = RNA_property_type(&parm);
++            ret += pt == PROP_POINTER ? 'p' : RNA_property_array_check(&parm) ? 'a' : 'v';
 +            continue;
 +          }
 +          ss << (pf ? "" : ",") << "[" << json_escape(RNA_property_identifier(&parm)) << ","
 +             << ((pflag & PARM_REQUIRED) ? 1 : 0) << "]";
 +          pf = false;
 +        }
-+        ss << "],\"" << ret << "\"]";
++        ss << "],\"" << (ret.empty() ? "-" : ret) << "\"]";
 +        first = false;
 +        ti.funcs.push_back(func.get());
 +      }
@@ -10616,41 +10850,45 @@ index 00000000..50c91f32
 +        }
 +      }
 +      else if (p->coll) {
-+        /* An item of the parent collection: the same data where it was; else, for a named item, the item of
-+         * that name or the same data elsewhere (renamed); else the item at the same index, as the path
-+         * coll[index] would resolve after the array was reallocated. */
++        /* An item of the parent collection: the same data where it was; else, for a named item,
++         * the item of that name (it was renamed); else the same data elsewhere, its index having
++         * shifted (removing an earlier item shifts the ones behind it, which the scan finds); else
++         * the item at the same index, as coll[index] resolves after the array was reallocated (a
++         * mesh's vertices after adding one). */
 +        bool found = RNA_property_collection_lookup_int(&p->ptr, p->coll, h->index, &np) &&
 +                     np.data == h->ptr.data;
 +        if (!found && !h->name.empty()) {
 +          found = RNA_property_collection_lookup_string(&p->ptr, p->coll, h->name.c_str(), &np) &&
 +                  np.type == h->type;
-+          if (!found) {
-+            int i = 0;
-+            RNA_PROP_BEGIN (&p->ptr, itemptr, p->coll) {
-+              if (itemptr.data == h->ptr.data) {
-+                np = itemptr;
-+                h->index = i;
-+                found = true;
-+                break;
-+              }
-+              i++;
-+            }
-+            RNA_PROP_END;
-+          }
-+          if (found) {
-+            char *name = RNA_struct_name_get_alloc(&np, nullptr, 0, nullptr);
-+            h->name = name ? name : "";
-+            if (name) {
-+              MEM_delete(name);
-+            }
-+          }
 +        }
-+        else if (!found) {
++        if (!found) {
++          int i = 0;
++          RNA_PROP_BEGIN (&p->ptr, itemptr, p->coll) {
++            if (itemptr.data == h->ptr.data) {
++              np = itemptr;
++              h->index = i;
++              found = true;
++              break;
++            }
++            i++;
++          }
++          RNA_PROP_END;
++        }
++        if (!found && h->name.empty()) {
++          /* An unnamed item has no name to find it by; only the array case above, where its
++           * storage moved but its index did not, reaches this. */
 +          found = RNA_property_collection_lookup_int(&p->ptr, p->coll, h->index, &np) &&
 +                  np.type == h->type;
 +        }
 +        if (!found || !np.data || np.type != h->type) {
 +          return removed();
++        }
++        if (!h->name.empty() && RNA_struct_name_property(np.type)) {
++          char *name = RNA_struct_name_get_alloc(&np, nullptr, 0, nullptr);
++          h->name = name ? name : "";
++          if (name) {
++            MEM_delete(name);
++          }
 +        }
 +      }
 +      else {
@@ -10708,6 +10946,29 @@ index 00000000..50c91f32
 +      h.has_path = true;
 +    }
 +  }
++  return add_handle(std::move(h));
++}
++
++/** A collection property of a struct, as a handle: its items resolve through the owner. */
++uint64_t collection_handle(const PointerRNA &owner, PropertyRNA *coll, uint64_t parent)
++{
++  Handle c;
++  c.ptr = owner;
++  c.coll = coll;
++  c.parent = int64_t(parent);
++  if (owner.owner_id && !outside_main(owner.owner_id)) {
++    c.owner = owner.owner_id;
++    c.owner_uid = c.owner->session_uid;
++  }
++  return add_handle(std::move(c));
++}
++
++/** One item of a collection handle, found again by index and data pointer. */
++uint64_t collection_item_handle(uint64_t coll, int32_t index, const PointerRNA &item)
++{
++  Handle h = make_handle(item, int64_t(coll));
++  h.index = index;
++  name_item(h);
 +  return add_handle(std::move(h));
 +}
 +
@@ -10860,6 +11121,590 @@ index 00000000..50c91f32
 +  return h;
 +}
 +
++/** A number as error messages show it. */
++std::string fmt_num(double v)
++{
++  std::ostringstream ss;
++  ss << v;
++  return ss.str();
++}
++
++/** "Object 'Cube'": an ID's type and name, for error messages. */
++std::string id_desc(const ID *id)
++{
++  if (!id) {
++    return "an ID";
++  }
++  return std::string(BKE_idtype_idcode_to_name(GS(id->name))) + " '" + (id->name + 2) + "'";
++}
++
++/** A custom property's F-Curve data path: ["key"], after the struct's path inside its ID. */
++std::string idprop_data_path(PointerRNA &ptr, const char *key)
++{
++  std::string path;
++  if (!RNA_struct_is_ID(ptr.type)) {
++    const std::optional<std::string> prefix = RNA_path_from_ID_to_struct(&ptr);
++    if (!prefix) {
++      /* No path from the ID through this struct (an anonymous sub-data): its custom property
++       * cannot be matched against an F-Curve, so the caller skips the check rather than test a
++       * bare ["key"] that would match another property's curve. */
++      return {};
++    }
++    path = *prefix;
++  }
++  path += "[\"";
++  for (const char *p = key; *p; p++) {
++    if (*p == '\\' || *p == '"') {
++      path += '\\';
++    }
++    path += *p;
++  }
++  path += "\"]";
++  return path;
++}
++
++/** A path from a struct to a property of it: a custom property starts with '[', which follows
++ * the struct directly ("pose.bones[\"B\"][\"power\"]", not "pose.bones[\"B\"].[\"power\"]"). */
++std::string join_rna_path(const std::string &prefix, const std::string &path)
++{
++  return !path.empty() && path[0] == '[' ? prefix + path : prefix + "." + path;
++}
++
++/** An embedded node tree's outer ID (the Material, World, Scene, ... that owns it) and the RNA path
++ * from it to the tree ("node_tree"). bpy puts a driver on a node tree's property on either ID;
++ * nullptr when id is not an embedded node tree. */
++ID *embedded_owner_for_path(ID *id, std::string &r_prefix)
++{
++  if (!id || (id->flag & ID_FLAG_EMBEDDED_DATA) == 0 || GS(id->name) != ID_NT) {
++    return nullptr;
++  }
++  bNodeTree *ntree = reinterpret_cast<bNodeTree *>(id);
++  ID *outer = ntree->owner_id;
++  if (!outer || outside_main(outer)) {
++    return nullptr;
++  }
++  PointerRNA optr = RNA_id_pointer_create(outer);
++  RNA_STRUCT_BEGIN (&optr, prop) {
++    if (RNA_property_type(prop) == PROP_POINTER &&
++        RNA_property_pointer_get(&optr, prop).data == ntree)
++    {
++      r_prefix = RNA_property_identifier(prop);
++      return outer;
++    }
++  }
++  RNA_STRUCT_END;
++  return nullptr;
++}
++
++/** The IDs an ID embeds that can carry animation data: its node tree (Material, World, Light),
++ * or a scene's master collection. Either may be null. */
++void embedded_anim_ids(ID *id, bNodeTree **r_ntree, Collection **r_master)
++{
++  *r_ntree = nullptr;
++  *r_master = nullptr;
++  if (!id) {
++    return;
++  }
++  switch (GS(id->name)) {
++    case ID_MA:
++      *r_ntree = reinterpret_cast<Material *>(id)->nodetree;
++      break;
++    case ID_WO:
++      *r_ntree = reinterpret_cast<World *>(id)->nodetree;
++      break;
++    case ID_LA:
++      *r_ntree = reinterpret_cast<Light *>(id)->nodetree;
++      break;
++    case ID_SCE:
++      *r_master = reinterpret_cast<Scene *>(id)->master_collection;
++      break;
++    default:
++      break;
++  }
++}
++
++/** The handle for id among h's ancestors or itself; a fresh one for an ID the chain does not name,
++ * rooted at the outer ID through the pointer property that holds an embedded one (mat.node_tree),
++ * so that it survives the next epoch. */
++uint64_t handle_for_id(uint64_t handle, ID *id)
++{
++  const Handle &h = g_handles[handle];
++  if (!h.coll && h.ptr.data == id) {
++    return handle;
++  }
++  for (int64_t p = h.parent; p >= 0; p = g_handles[p].parent) {
++    const Handle &e = g_handles[p];
++    if (!e.coll && e.ptr.data == id) {
++      return uint64_t(p);
++    }
++  }
++  if (!outside_main(id)) {
++    return loose_handle(RNA_id_pointer_create(id));
++  }
++  std::string prefix;
++  if (ID *outer = embedded_owner_for_path(id, prefix)) {
++    PointerRNA optr = RNA_id_pointer_create(outer);
++    RNA_STRUCT_BEGIN (&optr, prop) {
++      if (RNA_property_type(prop) == PROP_POINTER &&
++          RNA_property_pointer_get(&optr, prop).data == id)
++      {
++        const uint64_t outer_handle = handle_for_id(handle, outer);
++        Handle embedded = make_handle(RNA_id_pointer_create(id), int64_t(outer_handle));
++        embedded.via = prop;
++        return add_handle(std::move(embedded));
++      }
++    }
++    RNA_STRUCT_END;
++  }
++  return loose_handle(RNA_id_pointer_create(id));
++}
++
++/** A driver F-Curve of the ID that matches the path and index, ignoring muted/disabled ones. */
++bool driver_fcurve_match(const FCurve &fcu, const std::string &data_path, int index)
++{
++  if ((fcu.flag & (FCURVE_MUTED | FCURVE_DISABLED)) != 0 || !fcu.driver) {
++    return false;
++  }
++  if (fcu.rna_path() != data_path) {
++    return false;
++  }
++  return index < 0 || fcu.array_index == index;
++}
++
++/** The driver's variables and their targets, e.g. "var 'power' <- Object 'CTRL'["power"]". */
++std::string driver_vars_desc(const ChannelDriver &driver)
++{
++  std::string out;
++  for (const DriverVar &var : driver.variables) {
++    for (int i = 0; i < int(var.num_targets); i++) {
++      const DriverTarget &target = var.targets[i];
++      if (!target.id) {
++        continue;
++      }
++      if (!out.empty()) {
++        out += ", ";
++      }
++      out += "var '" + std::string(var.name) + "' <- " + id_desc(target.id);
++      if (target.rna_path) {
++        out += std::string("[\"") + target.rna_path + "\"]";
++      }
++      else if (target.pchan_name[0]) {
++        out += " bone '" + std::string(target.pchan_name) + "'";
++      }
++    }
++  }
++  return out;
++}
++
++/** A property a driver owns may not be written: the driver would overwrite the value. */
++bool check_driven(ID *owner_id, const std::string &data_path, int index, const std::string &label)
++{
++  if (!owner_id) {
++    return true;
++  }
++  AnimData *adt = BKE_animdata_from_id(owner_id);
++  if (!adt) {
++    return true;
++  }
++  for (const FCurve &fcu : adt->drivers) {
++    if (!driver_fcurve_match(fcu, data_path, index)) {
++      continue;
++    }
++    const ChannelDriver &driver = *fcu.driver;
++    std::string msg = label + " is driven on " + id_desc(owner_id) + " (data_path '" + data_path +
++                      "'";
++    if (index >= 0) {
++      msg += ", index " + std::to_string(index);
++    }
++    msg += ")";
++    if (driver.type == DRIVER_TYPE_PYTHON && driver.expression[0]) {
++      msg += ", expression '" + std::string(driver.expression) + "'";
++    }
++    else {
++      static const char *const type_names[] = {
++          "Average", "Python expression", "Sum", "Minimum", "Maximum"};
++      const int type = int(driver.type);
++      msg += std::string(", ") + ((type >= 0 && type < 5) ? type_names[type] : "driver") +
++             " driver";
++    }
++    const std::string vars = driver_vars_desc(driver);
++    if (!vars.empty()) {
++      msg += ", " + vars;
++    }
++    msg += "; remove or mute the driver before setting it";
++    return fail_code("RNA_DRIVEN", msg);
++  }
++  return true;
++}
++
++/** A driver may live on the ID itself or, for a node tree's property, on the ID that owns the
++ * tree: both are checked. */
++bool check_driven_with_embedded(ID *owner_id,
++                                const std::string &data_path,
++                                int index,
++                                const std::string &label)
++{
++  if (!check_driven(owner_id, data_path, index, label)) {
++    return false;
++  }
++  std::string prefix;
++  if (ID *outer = embedded_owner_for_path(owner_id, prefix)) {
++    return check_driven(outer, join_rna_path(prefix, data_path), index, label);
++  }
++  return true;
++}
++
++/** An F-Curve of a playing action that still changes the path: an empty curve or one in a muted
++ * group overrides nothing, so a write over it is no error. */
++bool anim_fcurve_match(const FCurve &fcu, const std::string &data_path, int index)
++{
++  if ((fcu.flag & (FCURVE_MUTED | FCURVE_DISABLED)) != 0 ||
++      (fcu.grp && (fcu.grp->flag & AGRP_MUTED) != 0))
++  {
++    return false;
++  }
++  if (fcu.rna_path() != data_path || BKE_fcurve_is_empty(&fcu)) {
++    return false;
++  }
++  return index < 0 || fcu.array_index == index;
++}
++
++/** Whether an action's layers that still evaluate hold a curve for the path: a layer muted or at
++ * zero influence changes nothing. */
++bool action_animates(bAction *action,
++                     int32_t slot_handle,
++                     const std::string &data_path,
++                     int index)
++{
++  if (!action) {
++    return false;
++  }
++  animrig::Action &act = action->wrap();
++  for (const animrig::Layer *layer : act.layers()) {
++    if (layer->influence <= 0.0f) {
++      continue;
++    }
++    for (const animrig::Strip *strip : layer->strips()) {
++      if (strip->type() != animrig::Strip::Type::Keyframe) {
++        continue;
++      }
++      const animrig::StripKeyframeData &data = strip->data<animrig::StripKeyframeData>(act);
++      const animrig::Channelbag *bag = data.channelbag_for_slot(slot_handle);
++      if (!bag) {
++        continue;
++      }
++      for (const FCurve *fcu : bag->fcurves()) {
++        if (fcu && anim_fcurve_match(*fcu, data_path, index)) {
++          return true;
++        }
++      }
++    }
++  }
++  return false;
++}
++
++bool strip_animates(const NlaStrip &strip, const std::string &data_path, int index)
++{
++  if ((strip.flag & NLASTRIP_FLAG_MUTED) != 0) {
++    return false;
++  }
++  if (action_animates(strip.act, strip.action_slot_handle, data_path, index)) {
++    return true;
++  }
++  for (const NlaStrip &child : strip.strips) {
++    if (strip_animates(child, data_path, index)) {
++      return true;
++    }
++  }
++  return false;
++}
++
++/** The action that still animates the property, nullptr when none does. */
++bAction *active_fcurve_action(ID *owner_id, const std::string &data_path, int index)
++{
++  if (!owner_id) {
++    return nullptr;
++  }
++  AnimData *adt = BKE_animdata_from_id(owner_id);
++  if (!adt) {
++    return nullptr;
++  }
++  const bool nla_off = (adt->flag & ADT_NLA_EVAL_OFF) != 0;
++  const bool soloing = (adt->flag & ADT_NLA_SOLO_TRACK) != 0;
++  if (!nla_off) {
++    for (const NlaTrack &track : adt->nla_tracks) {
++      /* A disabled track is the one being tweaked and still plays; a muted one or, while a track
++       * is soloed, an unsoloed one does not. */
++      if ((track.flag & NLATRACK_DISABLED) != 0 || !BKE_nlatrack_is_enabled(*adt, track)) {
++        continue;
++      }
++      for (const NlaStrip &strip : track.strips) {
++        if (strip_animates(strip, data_path, index)) {
++          return strip.act;
++        }
++      }
++    }
++  }
++  /* The active action plays beside the NLA stack, except while another track is soloed. */
++  if (!soloing && action_animates(adt->action, adt->slot_handle, data_path, index)) {
++    return adt->action;
++  }
++  return nullptr;
++}
++
++/** The name of the action that still animates the property, empty when none does. */
++std::string find_active_fcurve_action(ID *owner_id, const std::string &data_path, int index)
++{
++  bAction *action = active_fcurve_action(owner_id, data_path, index);
++  return action ? std::string(action->id.name + 2) : std::string();
++}
++
++/** Remember a write that overrode an animated property, unless it is already remembered. */
++void track_anim_write(ID *owner_id, const std::string &data_path, int index)
++{
++  if (!active_fcurve_action(owner_id, data_path, index)) {
++    return;
++  }
++  for (const PendingAnimWrite &entry : g_pending_anim_writes) {
++    if (entry.owner_uid == owner_id->session_uid && entry.index == index &&
++        entry.data_path == data_path)
++    {
++      return;
++    }
++  }
++  g_pending_anim_writes.push_back({owner_id->session_uid, id_desc(owner_id), data_path, index});
++}
++
++/** IDs a pending anim write can name: every ID in Main and the IDs they embed (a material's node
++ * tree carries its own AnimData when a socket is keyed). */
++std::unordered_map<uint32_t, ID *> ids_by_session_uid(Main *bmain)
++{
++  std::unordered_map<uint32_t, ID *> ids;
++  ID *id;
++  FOREACH_MAIN_ID_BEGIN (bmain, id) {
++    ids[id->session_uid] = id;
++    bNodeTree *ntree = nullptr;
++    Collection *master = nullptr;
++    embedded_anim_ids(id, &ntree, &master);
++    if (ntree && ntree->id.session_uid != 0) {
++      ids[ntree->id.session_uid] = &ntree->id;
++    }
++    if (master && master->id.session_uid != 0) {
++      ids[master->id.session_uid] = &master->id;
++    }
++  }
++  FOREACH_MAIN_ID_END;
++  return ids;
++}
++
++/** Track the write on the ID whose animation actually plays it: for a node tree's property that
++ * can be the tree itself or the ID that owns it, so both are checked. */
++void track_anim_write_with_embedded(ID *owner_id, const std::string &data_path, int index)
++{
++  track_anim_write(owner_id, data_path, index);
++  std::string prefix;
++  if (ID *outer = embedded_owner_for_path(owner_id, prefix)) {
++    track_anim_write(outer, join_rna_path(prefix, data_path), index);
++  }
++}
++
++/** A keyframe now stores the value: the write it answers is no longer pending. Keying the whole
++ * array (index < 0) answers every element; keying a scalar property answers its single write. */
++void clear_pending_anim_writes(uint32_t owner_uid, const std::string &data_path, int index)
++{
++  std::erase_if(g_pending_anim_writes, [&](const PendingAnimWrite &entry) {
++    if (entry.owner_uid != owner_uid || entry.data_path != data_path) {
++      return false;
++    }
++    return index < 0 || entry.index == index || entry.index < 0;
++  });
++}
++
++/** Editing an action's curves fixes the writes it still animates: drop those entries. */
++void clear_pending_anim_writes_for_action(Main *bmain, bAction *action)
++{
++  if (!bmain || !action) {
++    return;
++  }
++  const std::unordered_map<uint32_t, ID *> ids = ids_by_session_uid(bmain);
++  std::erase_if(g_pending_anim_writes, [&](const PendingAnimWrite &entry) {
++    const auto found = ids.find(entry.owner_uid);
++    if (found == ids.end()) {
++      return true;
++    }
++    return active_fcurve_action(found->second, entry.data_path, entry.index) == action;
++  });
++}
++
++/** A property a driver owns may not be written: the driver would overwrite the value. */
++bool check_driven_prop(PointerRNA *ptr, PropertyRNA *prop, int index, const std::string &label)
++{
++  if (!ptr->owner_id) {
++    return true;
++  }
++  const std::optional<std::string> path = RNA_path_from_ID_to_property(ptr, prop);
++  if (!path) {
++    return true;
++  }
++  return check_driven_with_embedded(ptr->owner_id, *path, index, label);
++}
++
++/** After a successful write: remember it when an F-curve still animates the property. Reassigning
++ * AnimData.action is how an animated write is fixed, so that write is not tracked (the check at
++ * exit re-verifies what still animates). */
++void track_anim_writes(PointerRNA *ptr, PropertyRNA *prop, int index, int len)
++{
++  if (!ptr->owner_id || (ptr->owner_id->tag & (ID_TAG_COPIED_ON_EVAL | ID_TAG_NO_MAIN))) {
++    /* A write to evaluated or temporary data changes no saved animation. */
++    return;
++  }
++  if (ptr->type && RNA_struct_is_a(ptr->type, RNA_AnimData) &&
++      std::strcmp(RNA_property_identifier(prop), "action") == 0)
++  {
++    return;
++  }
++  const std::optional<std::string> path = RNA_path_from_ID_to_property(ptr, prop);
++  if (!path) {
++    return;
++  }
++  if (len > 0 && index < 0) {
++    for (int i = 0; i < len; i++) {
++      track_anim_write_with_embedded(ptr->owner_id, *path, i);
++    }
++  }
++  else {
++    track_anim_write_with_embedded(ptr->owner_id, *path, index);
++  }
++}
++
++/** A linked input socket's default_value is not what evaluates: bpy silently ignores the write,
++ * here it is an error naming what feeds the socket. */
++bool check_linked_socket(PointerRNA *ptr, PropertyRNA *prop, const std::string &label)
++{
++  if (!ptr->type || !RNA_struct_is_a(ptr->type, RNA_NodeSocket) ||
++      std::strcmp(RNA_property_identifier(prop), "default_value") != 0)
++  {
++    return true;
++  }
++  bNodeSocket *sock = static_cast<bNodeSocket *>(ptr->data);
++  if (!sock || sock->in_out != SOCK_IN || !ptr->owner_id ||
++      GS(ptr->owner_id->name) != ID_NT)
++  {
++    return true;
++  }
++  bNodeTree *ntree = reinterpret_cast<bNodeTree *>(ptr->owner_id);
++  /* NodeLink.is_muted updates only a flag (no RNA update callback in Blender), leaving the lazy
++   * topology cache stale until rebuilt; scan live links first so muted/unavailable links return
++   * immediately, then refresh topology only when a live link exists (catching dangling reroutes). */
++  bool has_used = false;
++  for (const bNodeLink &link : ntree->links) {
++    if (link.tosock == sock && link.is_used()) {
++      has_used = true;
++      break;
++    }
++  }
++  if (!has_used) {
++    return true;
++  }
++  ntree->ensure_topology_cache();
++  if (!sock->is_logically_linked()) {
++    return true;
++  }
++  const bNode *node = nullptr;
++  for (const bNode &n : ntree->nodes) {
++    for (const bNodeSocket &in : n.inputs) {
++      if (&in == sock) {
++        node = &n;
++      }
++    }
++  }
++  std::string msg = label + ": socket '" + sock->name + "'" +
++                    (node ? " of node '" + std::string(node->name) + "'" : "") +
++                    " in node tree '" + (ntree->id.name + 2) + "' is linked";
++  std::string upstream;
++  for (const bNodeLink &link : ntree->links) {
++    if (link.tosock != sock || !link.is_used()) {
++      continue;
++    }
++    if (!upstream.empty()) {
++      upstream += ", ";
++    }
++    upstream += link.fromnode ? std::string("'") + link.fromnode->name + "'" : "a node";
++    if (link.fromsock) {
++      upstream += "." + std::string(link.fromsock->name);
++    }
++  }
++  if (!upstream.empty()) {
++    msg += " from " + upstream;
++  }
++  msg += "; disconnect the link to set the default value";
++  return fail_code("RNA_LINKED", msg);
++}
++
++/** Whether an NLA strip, or one nested in a meta-strip, plays the action. */
++bool nla_strip_uses_action(const NlaStrip &strip, bAction *action)
++{
++  if (strip.act == action) {
++    return true;
++  }
++  for (const NlaStrip &child : strip.strips) {
++    if (nla_strip_uses_action(child, action)) {
++      return true;
++    }
++  }
++  return false;
++}
++
++/** Whether an ID's animation plays the action, directly, through a temporary action or in NLA. */
++bool id_uses_action(ID *id, bAction *action)
++{
++  AnimData *adt = BKE_animdata_from_id(id);
++  if (!adt) {
++    return false;
++  }
++  if (adt->action == action || adt->tmpact == action) {
++    return true;
++  }
++  for (const NlaTrack &track : adt->nla_tracks) {
++    for (const NlaStrip &strip : track.strips) {
++      if (nla_strip_uses_action(strip, action)) {
++        return true;
++      }
++    }
++  }
++  return false;
++}
++
++/** Tag every ID in Main that plays the action, so this script's edits evaluate without the user
++ * having to call update_tag() first. An embedded node tree (or a scene's master collection) plays
++ * it through its owner, which is the ID the depsgraph evaluates. */
++void tag_action_users(Main *bmain, bAction *action)
++{
++  if (!bmain || !action) {
++    return;
++  }
++  ID *id;
++  FOREACH_MAIN_ID_BEGIN (bmain, id) {
++    if (id == &action->id) {
++      continue;
++    }
++    bool uses = id_uses_action(id, action);
++    bNodeTree *ntree = nullptr;
++    Collection *master = nullptr;
++    embedded_anim_ids(id, &ntree, &master);
++    if (!uses && ntree) {
++      uses = id_uses_action(&ntree->id, action);
++    }
++    if (!uses && master) {
++      uses = id_uses_action(&master->id, action);
++    }
++    if (uses) {
++      DEG_id_tag_update(id, ID_RECALC_ANIMATION | ID_RECALC_SYNC_TO_EVAL);
++    }
++  }
++  FOREACH_MAIN_ID_END;
++}
++
 +bool write_prop(bContext *C, Handle &h, PropertyRNA *prop, int index, const BaRnaValue &v)
 +{
 +  PointerRNA target = target_ptr(h);
@@ -10870,23 +11715,83 @@ index 00000000..50c91f32
 +  }
 +  const PropertyType t = RNA_property_type(prop);
 +  const int len = RNA_property_array_check(prop) ? RNA_property_array_length(ptr, prop) : 0;
++  if (!check_linked_socket(ptr, prop, label)) {
++    return false;
++  }
++  auto check_int_range = [&](double value) {
++    if (t != PROP_INT) {
++      return true;
++    }
++    int hmin = 0, hmax = 0;
++    RNA_property_int_range(ptr, prop, &hmin, &hmax);
++    if (value < double(hmin) || value > double(hmax)) {
++      return fail_code("RNA_RANGE",
++                       label + ": value " + fmt_num(value) + " outside valid range [" +
++                           std::to_string(hmin) + ", " + std::to_string(hmax) + "]");
++    }
++    return true;
++  };
++  /* A property's range is stored as float, and a computed value such as cos(pi/2) or -1e-17
++   * lands a hair outside it; float32 noise that close to a bound is inside it, and is written as
++   * the bound, while -0.01, -5 or 1.5 are still out of range. */
++  auto float_bounds = [&](float *r_min, float *r_max) {
++    *r_min = 0;
++    *r_max = 0;
++    RNA_property_float_range(ptr, prop, r_min, r_max);
++  };
++  auto check_float_range = [&](double value) {
++    if (t != PROP_FLOAT) {
++      return true;
++    }
++    float fmin = 0, fmax = 0;
++    float_bounds(&fmin, &fmax);
++    const double tolerance =
++        1e-7 * std::max(1.0, std::max(std::fabs(double(fmin)), std::fabs(double(fmax))));
++    if (value < double(fmin) - tolerance || value > double(fmax) + tolerance) {
++      return fail_code("RNA_RANGE",
++                       label + ": value " + fmt_num(value) + " outside valid range [" +
++                           fmt_num(fmin) + ", " + fmt_num(fmax) + "]");
++    }
++    return true;
++  };
++  auto clamp_float = [&](double value) {
++    float fmin = 0, fmax = 0;
++    float_bounds(&fmin, &fmax);
++    return std::min(std::max(float(value), fmin), fmax);
++  };
 +  auto number = [&](double *r) {
 +    if (!ELEM(v.tag, BA_RNA_NUMBER, BA_RNA_BOOL)) {
 +      return fail(label + ": expected a number");
 +    }
++    if (!std::isfinite(v.num)) {
++      return fail_code("RNA_VALUE", label + ": value " + fmt_num(v.num) + " is not finite");
++    }
 +    *r = v.num;
-+    return true;
++    return check_int_range(*r) && check_float_range(*r);
 +  };
++  if (!check_driven_prop(ptr, prop, index, label)) {
++    return false;
++  }
 +  double n;
 +  if (len > 0 && index < 0) {
 +    if (!ELEM(v.tag, BA_RNA_ARRAY, BA_RNA_BOOL_ARRAY) || v.len != len) {
 +      return fail(label + ": expected a sequence of " + std::to_string(len) + " numbers");
 +    }
++    for (int i = 0; i < len; i++) {
++      if (!std::isfinite(v.arr[i])) {
++        return fail_code("RNA_VALUE",
++                         label + "[" + std::to_string(i) + "]: value " + fmt_num(v.arr[i]) +
++                             " is not finite");
++      }
++      if (!check_int_range(v.arr[i]) || !check_float_range(v.arr[i])) {
++        return false;
++      }
++    }
 +    switch (t) {
 +      case PROP_FLOAT: {
 +        std::vector<float> a(static_cast<size_t>(len));
 +        for (int i = 0; i < len; i++) {
-+          a[i] = float(v.arr[i]);
++          a[i] = clamp_float(v.arr[i]);
 +        }
 +        RNA_property_float_set_array(ptr, prop, a.data());
 +        break;
@@ -10920,7 +11825,7 @@ index 00000000..50c91f32
 +    }
 +    switch (t) {
 +      case PROP_FLOAT:
-+        RNA_property_float_set_index(ptr, prop, index, float(n));
++        RNA_property_float_set_index(ptr, prop, index, clamp_float(n));
 +        break;
 +      case PROP_INT:
 +        RNA_property_int_set_index(ptr, prop, index, int(n));
@@ -10950,7 +11855,7 @@ index 00000000..50c91f32
 +        if (!number(&n)) {
 +          return false;
 +        }
-+        RNA_property_float_set(ptr, prop, float(n));
++        RNA_property_float_set(ptr, prop, clamp_float(n));
 +        break;
 +      case PROP_STRING:
 +        if (v.tag != BA_RNA_STRING) {
@@ -11000,6 +11905,7 @@ index 00000000..50c91f32
 +        return fail(label + ": a collection cannot be assigned");
 +    }
 +  }
++  track_anim_writes(ptr, prop, index, len);
 +  RNA_property_update(C, ptr, prop);
 +  g_mutated = true;
 +  /* Property setters and update callbacks can resize/free sub-data (e.g. Lattice.points_u,
@@ -11029,6 +11935,15 @@ index 00000000..50c91f32
 +    if (!ELEM(v.tag, BA_RNA_ARRAY, BA_RNA_BOOL_ARRAY) || v.len != len) {
 +      return fail(label + ": expected a sequence of " + std::to_string(len) + " numbers");
 +    }
++    if (ELEM(t, PROP_FLOAT, PROP_INT, PROP_BOOLEAN)) {
++      for (int i = 0; i < len; i++) {
++        if (!std::isfinite(v.arr[i])) {
++          return fail_code("RNA_VALUE",
++                           label + "[" + std::to_string(i) + "]: value " + fmt_num(v.arr[i]) +
++                               " is not finite");
++        }
++      }
++    }
 +    for (int i = 0; i < len; i++) {
 +      switch (t) {
 +        case PROP_FLOAT:
@@ -11048,14 +11963,32 @@ index 00000000..50c91f32
 +  }
 +  switch (t) {
 +    case PROP_BOOLEAN:
++      if (!ELEM(v.tag, BA_RNA_BOOL, BA_RNA_NUMBER)) {
++        return fail(label + ": expected a boolean");
++      }
++      if (!std::isfinite(v.num)) {
++        return fail_code("RNA_VALUE", label + ": value " + fmt_num(v.num) + " is not finite");
++      }
 +      *static_cast<bool *>(data) = v.num != 0.0;
-+      return ELEM(v.tag, BA_RNA_BOOL, BA_RNA_NUMBER) || fail(label + ": expected a boolean");
++      return true;
 +    case PROP_INT:
++      if (!ELEM(v.tag, BA_RNA_BOOL, BA_RNA_NUMBER)) {
++        return fail(label + ": expected a number");
++      }
++      if (!std::isfinite(v.num)) {
++        return fail_code("RNA_VALUE", label + ": value " + fmt_num(v.num) + " is not finite");
++      }
 +      *static_cast<int *>(data) = int(v.num);
-+      return ELEM(v.tag, BA_RNA_BOOL, BA_RNA_NUMBER) || fail(label + ": expected a number");
++      return true;
 +    case PROP_FLOAT:
++      if (!ELEM(v.tag, BA_RNA_BOOL, BA_RNA_NUMBER)) {
++        return fail(label + ": expected a number");
++      }
++      if (!std::isfinite(v.num)) {
++        return fail_code("RNA_VALUE", label + ": value " + fmt_num(v.num) + " is not finite");
++      }
 +      *static_cast<float *>(data) = float(v.num);
-+      return ELEM(v.tag, BA_RNA_BOOL, BA_RNA_NUMBER) || fail(label + ": expected a number");
++      return true;
 +    case PROP_STRING:
 +      if (v.tag != BA_RNA_STRING) {
 +        return fail(label + ": expected a string");
@@ -11283,6 +12216,10 @@ index 00000000..50c91f32
 +  g_epoch++;
 +  g_id_epoch++;
 +  g_mutated = false;
++  g_tuple_vals.clear();
++  g_tuple_strs.clear();
++  g_tuple_arrs.clear();
++  g_pending_anim_writes.clear();
 +  return BA_OK;
 +}
 +
@@ -11299,6 +12236,10 @@ index 00000000..50c91f32
 +  g_handles.shrink_to_fit();
 +  g_live.clear();
 +  g_mutated = false;
++  g_tuple_vals.clear();
++  g_tuple_strs.clear();
++  g_tuple_arrs.clear();
++  g_pending_anim_writes.clear();
 +  return BA_OK;
 +}
 +
@@ -11535,18 +12476,22 @@ index 00000000..50c91f32
 +  std::vector<std::string> strings;
 +  strings.reserve(num_args);
 +  std::vector<std::pair<uint64_t, PointerRNA *>> ptr_parms;
-+  PropertyRNA *ret = nullptr;
-+  void *ret_data = nullptr;
++  /* Every output parameter, in declaration order: one is the result, several a tuple. */
++  std::vector<std::pair<PropertyRNA *, void *>> outs;
++  /* The call may free the ID whose struct this is (a remove function): snapshot what names it
++   * again before it runs. */
++  ID *const owner_id = h->ptr.owner_id;
++  const uint32_t owner_uid = owner_id ? owner_id->session_uid : 0;
++  const short owner_idcode = owner_id ? short(GS(owner_id->name)) : 0;
++  const bool owner_embedded = owner_id && outside_main(owner_id);
++  const bool self_is_coll = h->coll != nullptr;
 +  uint32_t i = 0;
 +  bool ok = true;
 +  RNA_parameter_list_begin(&parms, &iter);
 +  for (; iter.valid; RNA_parameter_list_next(&iter)) {
 +    const int pflag = RNA_parameter_flag(iter.parm);
 +    if (pflag & PARM_OUTPUT) {
-+      if (!ret) {
-+        ret = iter.parm;
-+        ret_data = iter.data;
-+      }
++      outs.emplace_back(iter.parm, iter.data);
 +      continue;
 +    }
 +    const bool given = i < num_args && args[i].tag != BA_RNA_UNSET;
@@ -11583,21 +12528,89 @@ index 00000000..50c91f32
 +      g_id_epoch++;
 +    }
 +    g_mutated = true;
++    /* owner_id may have been freed above: find the ID again by its session uid and idcode, and do
++     * not touch the old pointer. Embedded IDs die with their owner, not with a call on themselves. */
++    ID *live_owner = nullptr;
++    if (owner_id) {
++      live_owner = owner_embedded ?
++                       owner_id :
++                       BKE_libblock_find_session_uid(CTX_data_main(C), owner_idcode, owner_uid);
++    }
++    if (ok && live_owner) {
++      /* Creating an F-Curve or editing one in an action must evaluate in this script, and every
++       * ID that plays the action (an NLA strip included) must be tagged with it. */
++      const bool action_fn = std::strcmp(RNA_function_identifier(fn),
++                                         "fcurve_ensure_for_datablock") == 0;
++      if (action_fn || GS(live_owner->name) == ID_AC) {
++        DEG_id_tag_update(live_owner, ID_RECALC_ANIMATION | ID_RECALC_SYNC_TO_EVAL);
++        Main *bmain = CTX_data_main(C);
++        if (GS(live_owner->name) == ID_AC) {
++          tag_action_users(bmain, reinterpret_cast<bAction *>(live_owner));
++        }
++        DEG_relations_tag_update(bmain);
++      }
++    }
 +    for (auto &[ph, pp] : ptr_parms) {
 +      if (pp->data == nullptr) {
 +        g_handles[ph].dead = true;
 +        g_id_epoch++;
 +      }
 +    }
-+    if (ok && ret) {
-+      read_parm(C, &self, ret, ret_data, out, int64_t(handle), h->coll ? int64_t(handle) : -1);
-+    }
-+    else if (ok) {
-+      *out = {};
++    if (ok) {
++      if (outs.empty()) {
++        *out = {};
++      }
++      else if (outs.size() == 1) {
++        read_parm(C,
++                  &self,
++                  outs[0].first,
++                  outs[0].second,
++                  out,
++                  int64_t(handle),
++                  self_is_coll ? int64_t(handle) : -1);
++      }
++      else {
++        /* Several outputs: one tuple, with strings and arrays copied into storage that later
++         * pushes do not move. */
++        g_tuple_vals.clear();
++        g_tuple_strs.clear();
++        g_tuple_arrs.clear();
++        for (auto &[parm, data] : outs) {
++          BaRnaValue item;
++          read_parm(
++              C, &self, parm, data, &item, int64_t(handle), self_is_coll ? int64_t(handle) : -1);
++          if (ELEM(item.tag, BA_RNA_STRING, BA_RNA_FLAGS)) {
++            g_tuple_strs.emplace_back(item.str ? item.str : "");
++            item.str = g_tuple_strs.back().c_str();
++          }
++          else if (ELEM(item.tag, BA_RNA_ARRAY, BA_RNA_BOOL_ARRAY)) {
++            if (item.arr && item.len > 0) {
++              g_tuple_arrs.emplace_back(item.arr, item.arr + item.len);
++              item.arr = g_tuple_arrs.back().data();
++            }
++            else {
++              g_tuple_arrs.emplace_back();
++              item.arr = g_tuple_arrs.back().data();
++            }
++          }
++          g_tuple_vals.push_back(item);
++        }
++        *out = {};
++        out->tag = BA_RNA_TUPLE;
++        out->len = int32_t(g_tuple_vals.size());
++      }
 +    }
 +  }
 +  RNA_parameter_list_free(&parms);
 +  return ok ? BA_OK : BA_ERR_BLENDER;
++}
++
++BA_API const BaRnaValue *ba_rna_tuple_data(uint32_t *out_len)
++{
++  if (out_len) {
++    *out_len = uint32_t(g_tuple_vals.size());
++  }
++  return g_tuple_vals.data();
 +}
 +
 +BA_API int32_t ba_rna_foreach(
@@ -11610,6 +12623,20 @@ index 00000000..50c91f32
 +  if (set && (h->readonly || denied_write(h->ptr.type))) {
 +    fail_code("RNA_READ_ONLY", "Preferences collections are read-only");
 +    return BA_ERR_INVALID_STATE;
++  }
++  if (set && ELEM(raw_type, PROP_RAW_FLOAT, PROP_RAW_DOUBLE)) {
++    /* A buffer of NaN/Infinity would poison the data and only show up later: refuse it. */
++    for (uint32_t i = 0; i < count; i++) {
++      const double value = (raw_type == PROP_RAW_DOUBLE) ?
++                               static_cast<const double *>(buf)[i] :
++                               double(static_cast<const float *>(buf)[i]);
++      if (!std::isfinite(value)) {
++        fail_code("RNA_VALUE",
++                  std::string("foreach_set('") + attr + "')[" + std::to_string(i) +
++                      "]: value " + fmt_num(value) + " is not finite");
++        return BA_ERR_INVALID_ARG;
++      }
++    }
 +  }
 +  ReportList reports;
 +  BKE_reports_init(&reports, RPT_STORE);
@@ -11639,10 +12666,34 @@ index 00000000..50c91f32
 +    return BA_ERR_INVALID_ARG;
 +  }
 +  if (set) {
-+    const int recalc = ID_RECALC_TRANSFORM | ID_RECALC_GEOMETRY | ID_RECALC_PARAMETERS |
-+                       ID_RECALC_SYNC_TO_EVAL;
-+    if (h->ptr.owner_id) {
-+      DEG_id_tag_update(h->ptr.owner_id, recalc);
++    ID *const owner_id = h->ptr.owner_id;
++    /* Only animation data needs its animation re-evaluated: a mesh's vertices, a shape key's
++     * data or bpy.data.objects are geometry, not a change to what animates them. */
++    int recalc = ID_RECALC_TRANSFORM | ID_RECALC_GEOMETRY | ID_RECALC_PARAMETERS |
++                 ID_RECALC_SYNC_TO_EVAL;
++    const StructRNA *const type = h->ptr.type;
++    const bool anim_data =
++        (owner_id && GS(owner_id->name) == ID_AC) ||
++        (type && (RNA_struct_is_a(type, RNA_FCurve) || RNA_struct_is_a(type, RNA_Keyframe) ||
++                  RNA_struct_is_a(type, RNA_AnimData) ||
++                  RNA_struct_is_a(type, RNA_NlaTrack) || RNA_struct_is_a(type, RNA_NlaStrip)));
++    if (anim_data) {
++      recalc |= ID_RECALC_ANIMATION;
++    }
++    if (owner_id) {
++      DEG_id_tag_update(owner_id, recalc);
++      if (GS(owner_id->name) == ID_AC) {
++        /* An action's curves changed: every ID that plays it re-evaluates, and the write the
++         * edited curve answered is no longer pending. */
++        bContext *C = ba_creator_context();
++        Main *bmain = C ? CTX_data_main(C) : nullptr;
++        if (bmain) {
++          bAction *action = reinterpret_cast<bAction *>(owner_id);
++          tag_action_users(bmain, action);
++          clear_pending_anim_writes_for_action(bmain, action);
++          DEG_relations_tag_update(bmain);
++        }
++      }
 +    }
 +    else {
 +      RNA_PROP_BEGIN (&h->ptr, itemptr, h->coll) {
@@ -11673,6 +12724,7 @@ index 00000000..50c91f32
 +    fail("keyframe_insert needs a struct inside an ID");
 +    return BA_ERR_INVALID_ARG;
 +  }
++  ID *const owner_id = h->ptr.owner_id;
 +  std::string path = data_path;
 +  if (h->ptr.data != h->ptr.owner_id) {
 +    std::optional<std::string> prefix = RNA_path_from_ID_to_struct(&h->ptr);
@@ -11680,7 +12732,7 @@ index 00000000..50c91f32
 +      fail("keyframe_insert: no path from the ID to this struct");
 +      return BA_ERR_INVALID_ARG;
 +    }
-+    path = *prefix + "." + path;
++    path = join_rna_path(*prefix, path);
 +  }
 +  Scene *scene = CTX_data_scene(C);
 +  const float cfra = use_frame ? float(frame) : float(scene->r.cfra);
@@ -11704,6 +12756,20 @@ index 00000000..50c91f32
 +    fail_code("RNA_CALL", "keyframe_insert: could not insert a key for '" + path + "'");
 +    return BA_ERR_BLENDER;
 +  }
++  clear_pending_anim_writes(owner_id->session_uid, path, index);
++  /* A key on an embedded node tree also answers the write tracked on the ID that owns the tree. */
++  std::string prefix;
++  if (ID *outer = embedded_owner_for_path(owner_id, prefix)) {
++    clear_pending_anim_writes(outer->session_uid, join_rna_path(prefix, path), index);
++  }
++  /* The owner and its action must evaluate again for the new keys to show this script. */
++  DEG_id_tag_update(owner_id, ID_RECALC_ANIMATION | ID_RECALC_SYNC_TO_EVAL);
++  if (AnimData *adt = BKE_animdata_from_id(owner_id)) {
++    if (adt->action) {
++      DEG_id_tag_update(&adt->action->id, ID_RECALC_ANIMATION | ID_RECALC_SYNC_TO_EVAL);
++    }
++  }
++  DEG_relations_tag_update(CTX_data_main(C));
 +  return BA_OK;
 +}
 +
@@ -11760,10 +12826,14 @@ index 00000000..50c91f32
 +    return BA_ERR_INVALID_STATE;
 +  }
 +  PointerRNA ptr = target_ptr(*h);
-+  if (!ptr.type || !RNA_struct_idprops_check(ptr.type) || denied_write(ptr.type)) {
++  if (!ptr.type || !RNA_struct_idprops_check(ptr.type)) {
 +    fail(type_name(*h) + "['" + key + "'] = ...: '" + type_name(*h) +
 +         "' has no attribute '" + key + "' and does not support ID properties");
 +    return BA_ERR_INVALID_ARG;
++  }
++  if (h->readonly || denied_write(ptr.type)) {
++    fail_code("RNA_READ_ONLY", type_name(*h) + "['" + key + "'] = ...: read-only");
++    return BA_ERR_INVALID_STATE;
 +  }
 +  if (std::strlen(key) >= MAX_IDPROP_NAME) {
 +    fail(std::string("ID property names are at most ") + std::to_string(MAX_IDPROP_NAME - 1) +
@@ -11773,6 +12843,27 @@ index 00000000..50c91f32
 +  IDProperty *group = RNA_struct_idprops(&ptr, true);
 +  IDProperty *existing = IDP_GetPropertyFromGroup(group, key);
 +  const BaRnaValue &v = *value;
++  const std::string label = type_name(*h) + "['" + key + "']";
++  if (ELEM(v.tag, BA_RNA_NUMBER, BA_RNA_BOOL) && !std::isfinite(v.num)) {
++    fail_code("RNA_VALUE", label + " = ...: value " + fmt_num(v.num) + " is not finite");
++    return BA_ERR_INVALID_ARG;
++  }
++  if (ELEM(v.tag, BA_RNA_ARRAY, BA_RNA_BOOL_ARRAY)) {
++    for (int i = 0; i < v.len; i++) {
++      if (!std::isfinite(v.arr[i])) {
++        fail_code("RNA_VALUE",
++                  label + "[" + std::to_string(i) + "]: value " + fmt_num(v.arr[i]) +
++                      " is not finite");
++        return BA_ERR_INVALID_ARG;
++      }
++    }
++  }
++  const std::string idprop_path = idprop_data_path(ptr, key);
++  if ((existing || v.tag != BA_RNA_NONE) && ptr.owner_id && !idprop_path.empty() &&
++      !check_driven_with_embedded(ptr.owner_id, idprop_path, -1, label))
++  {
++    return BA_ERR_INVALID_ARG;
++  }
 +  IDProperty *made = nullptr;
 +  IDPropertyTemplate t = {0};
 +  switch (v.tag) {
@@ -11878,7 +12969,18 @@ index 00000000..50c91f32
 +    IDP_AddToGroup(group, made);
 +  }
 +  if (ptr.owner_id) {
-+    DEG_id_tag_update(ptr.owner_id, ID_RECALC_PARAMETERS);
++    if (v.tag != BA_RNA_NONE && !idprop_path.empty()) {
++      /* An array's elements are animated one curve each: keying index 0 answers index 0. */
++      if (ELEM(v.tag, BA_RNA_ARRAY, BA_RNA_BOOL_ARRAY) && v.len > 0) {
++        for (int i = 0; i < v.len; i++) {
++          track_anim_write_with_embedded(ptr.owner_id, idprop_path, i);
++        }
++      }
++      else {
++        track_anim_write_with_embedded(ptr.owner_id, idprop_path, -1);
++      }
++    }
++    DEG_id_tag_update(ptr.owner_id, ID_RECALC_PARAMETERS | ID_RECALC_SYNC_TO_EVAL);
 +  }
 +  g_mutated = true;
 +  return BA_OK;
@@ -11906,6 +13008,1179 @@ index 00000000..50c91f32
 +  return BA_OK;
 +}
 +
++/* -------------------------------------------------------------------- */
++/** \name bpy's struct surface beyond properties
++ * \{ */
++
++namespace {
++
++/** A JSON number, integer or floating point (a Python int is an IntValue, a float a DoubleValue). */
++bool json_number(const io::serialize::Value &value, double *r_value)
++{
++  if (const auto *int_value = value.as_int_value()) {
++    *r_value = double(int_value->value());
++    return true;
++  }
++  if (const auto *double_value = value.as_double_value()) {
++    *r_value = double_value->value();
++    return true;
++  }
++  return false;
++}
++
++/** A JSON number or boolean as a number (a Python True is 1). */
++bool json_number_or_bool(const io::serialize::Value &value, double *r_value)
++{
++  if (const auto *boolean_value = value.as_boolean_value()) {
++    *r_value = boolean_value->value() ? 1.0 : 0.0;
++    return true;
++  }
++  return json_number(value, r_value);
++}
++
++/** An array of numbers as doubles: false when an element is not a number or not finite. */
++bool json_numbers(const io::serialize::ArrayValue &array, std::vector<double> &r_values)
++{
++  r_values.clear();
++  for (const std::shared_ptr<io::serialize::Value> &element : array.elements()) {
++    double value = 0;
++    if (!element || !json_number_or_bool(*element, &value) || !std::isfinite(value)) {
++      return false;
++    }
++    r_values.push_back(value);
++  }
++  return true;
++}
++
++/** The IDProperty named key on a struct, or nullptr with the error set. */
++IDProperty *idprop_find(PointerRNA &ptr, const char *key, const char *what)
++{
++  if (!ptr.type || !RNA_struct_idprops_check(ptr.type)) {
++    fail_code("RNA_TYPE", std::string(what) + ": this struct has no ID properties");
++    return nullptr;
++  }
++  IDProperty *group = RNA_struct_idprops(&ptr, false);
++  IDProperty *prop = group ? IDP_GetPropertyFromGroup(group, key) : nullptr;
++  if (!prop) {
++    fail_code("RNA_TYPE", std::string(what) + ": '" + key + "' is not an ID property");
++    return nullptr;
++  }
++  if (!IDP_ui_data_supported(prop)) {
++    fail_code("RNA_TYPE", std::string(what) + ": ID property '" + key + "' does not support UI data");
++    return nullptr;
++  }
++  return prop;
++}
++
++}  // namespace
++
++BA_API int32_t ba_rna_id_data(uint64_t handle, BaRnaValue *out)
++{
++  *out = {};
++  Handle *h = resolve(handle);
++  if (!h) {
++    return BA_ERR_INVALID_STATE;
++  }
++  PointerRNA target = target_ptr(*h);
++  if (!target.owner_id) {
++    return BA_OK;
++  }
++  /* An embedded ID (mat.node_tree) or a temporary one keeps the handle chain that already leads
++   * to it; a loose handle would die at the next epoch. */
++  const bool readonly = h->readonly;
++  const uint64_t id_handle = handle_for_id(handle, target.owner_id);
++  if (readonly) {
++    g_handles[id_handle].readonly = true;
++  }
++  out->tag = BA_RNA_HANDLE;
++  out->num = encode(id_handle);
++  return BA_OK;
++}
++
++BA_API int32_t ba_rna_socket_links(uint64_t handle, BaRnaValue *out)
++{
++  *out = {};
++  Handle *h = resolve(handle);
++  if (!h) {
++    return BA_ERR_INVALID_STATE;
++  }
++  if (h->coll || !h->ptr.type || !RNA_struct_is_a(h->ptr.type, RNA_NodeSocket) ||
++      !h->ptr.data)
++  {
++    fail(type_name(*h) + " is not a node socket");
++    return BA_ERR_INVALID_ARG;
++  }
++  bNodeSocket *sock = static_cast<bNodeSocket *>(h->ptr.data);
++  ID *owner = h->ptr.owner_id;
++  if (!owner || GS(owner->name) != ID_NT) {
++    fail("node socket has no node tree");
++    return BA_ERR_INVALID_ARG;
++  }
++  bNodeTree *ntree = reinterpret_cast<bNodeTree *>(owner);
++  std::vector<bNodeLink *> links;
++  for (bNodeLink &link : ntree->links) {
++    if (link.fromsock == sock || link.tosock == sock) {
++      links.push_back(&link);
++    }
++  }
++  /* bpy's socket.links: an input socket's links come in multi-input order, last connected first
++   * (larger multi_input_sort_id first). */
++  if (sock->in_out == SOCK_IN) {
++    std::stable_sort(links.begin(), links.end(), [](const bNodeLink *a, const bNodeLink *b) {
++      return a->multi_input_sort_id > b->multi_input_sort_id;
++    });
++  }
++  /* RNA_NodeLink has no path: an item handle names the tree's links collection and its index, and
++   * that collection's handle keeps the chain to the (possibly embedded) node tree. */
++  const uint64_t tree_handle = handle_for_id(handle, &ntree->id);
++  PointerRNA tree_ptr = target_ptr(g_handles[tree_handle]);
++  PropertyRNA *links_prop = RNA_struct_find_property(&tree_ptr, "links");
++  if (!links_prop) {
++    fail("node tree has no links collection");
++    return BA_ERR_INVALID_ARG;
++  }
++  const uint64_t links_handle = collection_handle(tree_ptr, links_prop, tree_handle);
++  std::vector<double> handles;
++  for (bNodeLink *link : links) {
++    const PointerRNA link_ptr = RNA_pointer_create_discrete(owner, RNA_NodeLink, link);
++    const int i = RNA_property_collection_lookup_index(&tree_ptr, links_prop, &link_ptr);
++    PointerRNA found;
++    if (i < 0 || !RNA_property_collection_lookup_int(&tree_ptr, links_prop, i, &found)) {
++      continue;
++    }
++    handles.push_back(encode(collection_item_handle(links_handle, i, found)));
++  }
++  g_tuple_vals.clear();
++  g_tuple_strs.clear();
++  g_tuple_arrs.clear();
++  for (double value : handles) {
++    BaRnaValue item = {};
++    item.tag = BA_RNA_HANDLE;
++    item.num = value;
++    g_tuple_vals.push_back(item);
++  }
++  out->tag = BA_RNA_TUPLE;
++  out->len = int32_t(g_tuple_vals.size());
++  return BA_OK;
++}
++
++/** The F-Curve data path bpy's driver/keyframe calls use: data_path itself on an ID struct, else
++ * the path from the ID through this struct to the property. Resolves the property when r_prop is
++ * wanted (driver_add); otherwise only the path is made. */
++static bool anim_data_path(Handle &h,
++                           const char *data_path,
++                           std::string &r_full,
++                           std::string &r_error,
++                           PointerRNA &r_owner,
++                           PropertyRNA **r_prop)
++{
++  if (!h.ptr.type || !h.ptr.owner_id) {
++    r_error = "this struct is not inside an ID and cannot be animated";
++    return false;
++  }
++  if (r_prop) {
++    *r_prop = nullptr;
++  }
++  if (RNA_struct_is_ID(h.ptr.type)) {
++    if (r_prop) {
++      int path_index = -1;
++      if (!RNA_path_resolve_property_full(&h.ptr, data_path, &r_owner, r_prop, &path_index)) {
++        r_error = std::string("property \"") + data_path + "\" not found";
++        return false;
++      }
++      if (path_index != -1) {
++        r_error = "path includes an index; pass it as the index argument";
++        return false;
++      }
++      if (r_owner.owner_id != h.ptr.owner_id) {
++        r_error = "path spans ID blocks";
++        return false;
++      }
++    }
++    r_full = data_path;
++    return true;
++  }
++  PropertyRNA *prop = RNA_struct_find_property(&h.ptr, data_path);
++  if (!prop) {
++    r_error = std::string("property \"") + data_path + "\" not found";
++    return false;
++  }
++  if (!h.ptr.data) {
++    r_error = "this struct has no data";
++    return false;
++  }
++  const std::optional<std::string> full = RNA_path_from_ID_to_property(&h.ptr, prop);
++  if (!full) {
++    r_error = std::string("could not make a path to \"") + data_path + "\"";
++    return false;
++  }
++  r_owner = h.ptr;
++  r_full = *full;
++  if (r_prop) {
++    *r_prop = prop;
++  }
++  return true;
++}
++
++BA_API int32_t ba_rna_driver_add(uint64_t handle,
++                                 const char *data_path,
++                                 int32_t index,
++                                 BaRnaValue *out)
++{
++  *out = {};
++  bContext *C = require_ctx();
++  if (!C) {
++    return BA_ERR_NOT_INIT;
++  }
++  Handle *h = resolve(handle);
++  if (!h) {
++    return BA_ERR_INVALID_STATE;
++  }
++  if (h->coll) {
++    fail(type_name(*h) + " is a collection, not a struct");
++    return BA_ERR_INVALID_ARG;
++  }
++  if (h->readonly || denied_write(h->ptr.type)) {
++    fail_code("RNA_READ_ONLY", type_name(*h) + ".driver_add() is read-only");
++    return BA_ERR_INVALID_STATE;
++  }
++  int array_index = index;
++  std::string full_path;
++  std::string err;
++  PointerRNA resolved{};
++  PropertyRNA *prop = nullptr;
++  if (!anim_data_path(*h, data_path, full_path, err, resolved, &prop)) {
++    fail_code("RNA_TYPE", std::string("driver_add(): ") + err);
++    return BA_ERR_INVALID_ARG;
++  }
++  if (!prop || !RNA_property_animateable(&resolved, prop)) {
++    fail_code("RNA_TYPE", std::string("driver_add(): property \"") + data_path +
++                              "\" is not animatable");
++    return BA_ERR_INVALID_ARG;
++  }
++  if (RNA_property_array_check(prop)) {
++    const int array_len = RNA_property_array_length(&resolved, prop);
++    if (array_index < -1 || array_index >= array_len) {
++      fail_code("RNA_TYPE",
++                std::string("driver_add(): index out of range for \"") + data_path +
++                    "\" (array length " + std::to_string(array_len) + ")");
++      return BA_ERR_INVALID_ARG;
++    }
++  }
++  else {
++    if (array_index == -1) {
++      array_index = 0;
++    }
++    else if (array_index != 0) {
++      fail_code("RNA_TYPE", std::string("driver_add(): index ") + std::to_string(array_index) +
++                                " was given while property \"" + data_path + "\" is not an array");
++      return BA_ERR_INVALID_ARG;
++    }
++  }
++  ID *owner = h->ptr.owner_id;
++  ReportList reports;
++  BKE_reports_init(&reports, RPT_STORE);
++  const int result = ANIM_add_driver(
++      &reports, owner, full_path.c_str(), array_index, 0, DRIVER_TYPE_PYTHON);
++  char *error = BKE_reports_string(&reports, RPT_ERROR);
++  const std::string msg = error ? error : "";
++  if (error) {
++    MEM_delete(error);
++  }
++  BKE_reports_free(&reports);
++  if (!msg.empty()) {
++    fail_code("RNA_CALL", std::string("driver_add(): ") + msg);
++    return BA_ERR_BLENDER;
++  }
++  if (result == 0) {
++    fail_code("RNA_CALL", std::string("driver_add(): failed to add a driver for '") + full_path +
++                              "'");
++    return BA_ERR_BLENDER;
++  }
++  AnimData *adt = BKE_animdata_from_id(owner);
++  std::vector<FCurve *> curves;
++  if (adt) {
++    if (array_index == -1) {
++      for (int i = 0;; i++) {
++        FCurve *fcu = BKE_fcurve_find(&adt->drivers, full_path.c_str(), i);
++        if (!fcu) {
++          break;
++        }
++        curves.push_back(fcu);
++      }
++    }
++    else if (FCurve *fcu = BKE_fcurve_find(&adt->drivers, full_path.c_str(), array_index)) {
++      curves.push_back(fcu);
++    }
++  }
++  DEG_id_tag_update(owner, ID_RECALC_ANIMATION | ID_RECALC_SYNC_TO_EVAL);
++  DEG_relations_tag_update(CTX_data_main(C));
++  g_epoch++;
++  g_mutated = true;
++  if (array_index != -1 && curves.empty()) {
++    fail_code("RNA_CALL", std::string("driver_add(): no F-Curve was created for '") + full_path +
++                              "'");
++    return BA_ERR_BLENDER;
++  }
++  /* The curves are items of owner.animation_data.drivers: a handle derived that way names its
++   * curve again after an epoch bump, where an F-Curve's own path (empty for drivers in 5.3)
++   * would leave it dead. */
++  std::vector<double> handles;
++  if (adt) {
++    const uint64_t id_handle = handle_for_id(handle, owner);
++    PointerRNA id_ptr = RNA_id_pointer_create(owner);
++    PropertyRNA *adt_prop = RNA_struct_find_property(&id_ptr, "animation_data");
++    PointerRNA adt_ptr = adt_prop ? RNA_property_pointer_get(&id_ptr, adt_prop) : PointerRNA{};
++    PropertyRNA *drivers_prop = adt_ptr.data ?
++                                    RNA_struct_find_property(&adt_ptr, "drivers") :
++                                    nullptr;
++    if (adt_prop && adt_ptr.data && drivers_prop) {
++      Handle adt_h = make_handle(adt_ptr, int64_t(id_handle));
++      adt_h.via = adt_prop;
++      const uint64_t adt_handle = add_handle(std::move(adt_h));
++      const uint64_t drivers_handle = collection_handle(adt_ptr, drivers_prop, adt_handle);
++      for (FCurve *fcu : curves) {
++        const PointerRNA curve_ptr = RNA_pointer_create_discrete(owner, RNA_FCurve, fcu);
++        const int i = RNA_property_collection_lookup_index(&adt_ptr, drivers_prop, &curve_ptr);
++        PointerRNA found;
++        if (i < 0 || !RNA_property_collection_lookup_int(&adt_ptr, drivers_prop, i, &found)) {
++          continue;
++        }
++        handles.push_back(encode(collection_item_handle(drivers_handle, i, found)));
++      }
++    }
++  }
++  if (array_index != -1) {
++    if (handles.empty()) {
++      fail_code("RNA_CALL", std::string("driver_add(): no F-Curve was found for '") + full_path +
++                                "'");
++      return BA_ERR_BLENDER;
++    }
++    out->tag = BA_RNA_HANDLE;
++    out->num = handles[0];
++    return BA_OK;
++  }
++  g_tuple_vals.clear();
++  g_tuple_strs.clear();
++  g_tuple_arrs.clear();
++  for (double value : handles) {
++    BaRnaValue item = {};
++    item.tag = BA_RNA_HANDLE;
++    item.num = value;
++    g_tuple_vals.push_back(item);
++  }
++  out->tag = BA_RNA_TUPLE;
++  out->len = int32_t(g_tuple_vals.size());
++  return BA_OK;
++}
++
++BA_API int32_t ba_rna_driver_remove(uint64_t handle,
++                                    const char *data_path,
++                                    int32_t index,
++                                    int32_t *out_removed)
++{
++  if (out_removed) {
++    *out_removed = 0;
++  }
++  bContext *C = require_ctx();
++  if (!C) {
++    return BA_ERR_NOT_INIT;
++  }
++  Handle *h = resolve(handle);
++  if (!h) {
++    return BA_ERR_INVALID_STATE;
++  }
++  if (h->coll || !h->ptr.type || !h->ptr.owner_id) {
++    fail(type_name(*h) + " is not a struct inside an ID");
++    return BA_ERR_INVALID_ARG;
++  }
++  if (h->readonly || denied_write(h->ptr.type)) {
++    fail_code("RNA_READ_ONLY", type_name(*h) + ".driver_remove() is read-only");
++    return BA_ERR_INVALID_STATE;
++  }
++  std::string full_path;
++  if (RNA_struct_is_ID(h->ptr.type)) {
++    full_path = data_path;
++  }
++  else {
++    std::optional<std::string> path;
++    if (PropertyRNA *prop = RNA_struct_find_property(&h->ptr, data_path)) {
++      path = RNA_path_from_ID_to_property(&h->ptr, prop);
++    }
++    if (!path) {
++      if (const std::optional<std::string> prefix = RNA_path_from_ID_to_struct(&h->ptr)) {
++        path = join_rna_path(*prefix, data_path);
++      }
++    }
++    if (!path) {
++      fail_code("RNA_TYPE", std::string("driver_remove(): could not make a path to \"") +
++                                data_path + "\"");
++      return BA_ERR_INVALID_ARG;
++    }
++    full_path = *path;
++  }
++  ID *owner = h->ptr.owner_id;
++  const bool removed = ANIM_remove_driver(owner, full_path.c_str(), index);
++  DEG_id_tag_update(owner, ID_RECALC_ANIMATION | ID_RECALC_SYNC_TO_EVAL);
++  DEG_relations_tag_update(CTX_data_main(C));
++  g_epoch++;
++  g_mutated = true;
++  if (out_removed) {
++    *out_removed = removed ? 1 : 0;
++  }
++  return BA_OK;
++}
++
++BA_API int32_t ba_rna_keyframe_delete(uint64_t handle,
++                                      const char *data_path,
++                                      int32_t index,
++                                      double frame,
++                                      int32_t use_frame,
++                                      int32_t *out_deleted)
++{
++  if (out_deleted) {
++    *out_deleted = 0;
++  }
++  bContext *C = require_ctx();
++  if (!C) {
++    return BA_ERR_NOT_INIT;
++  }
++  Handle *h = resolve(handle);
++  if (!h) {
++    return BA_ERR_INVALID_STATE;
++  }
++  if (h->coll || !h->ptr.owner_id) {
++    fail("keyframe_delete needs a struct inside an ID");
++    return BA_ERR_INVALID_ARG;
++  }
++  const std::string name = type_name(*h);
++  if (h->readonly || denied_write(h->ptr.type)) {
++    fail_code("RNA_READ_ONLY", name + ".keyframe_delete() is read-only");
++    return BA_ERR_INVALID_STATE;
++  }
++  ID *owner = h->ptr.owner_id;
++  std::string path = data_path;
++  if (h->ptr.data != owner) {
++    const std::optional<std::string> prefix = RNA_path_from_ID_to_struct(&h->ptr);
++    if (!prefix) {
++      fail("keyframe_delete: no path from the ID to this struct");
++      return BA_ERR_INVALID_ARG;
++    }
++    path = join_rna_path(*prefix, path);
++  }
++  Scene *scene = CTX_data_scene(C);
++  const float cfra = use_frame ? float(frame) : float(scene->r.cfra);
++  RNAPath rna_path = {path, std::nullopt, index >= 0 ? std::optional<int>(index) : std::nullopt};
++  ReportList reports;
++  BKE_reports_init(&reports, RPT_STORE);
++  const int deleted = animrig::delete_keyframe(
++      CTX_data_main(C), &reports, owner, rna_path, cfra);
++  char *error = BKE_reports_string(&reports, RPT_ERROR);
++  const std::string msg = error ? error : "";
++  if (error) {
++    MEM_delete(error);
++  }
++  BKE_reports_free(&reports);
++  DEG_id_tag_update(owner, ID_RECALC_ANIMATION | ID_RECALC_SYNC_TO_EVAL);
++  g_epoch++;
++  g_mutated = true;
++  if (!msg.empty()) {
++    fail_code("RNA_CALL", "keyframe_delete(): " + msg);
++    return BA_ERR_BLENDER;
++  }
++  if (out_deleted) {
++    *out_deleted = deleted > 0 ? 1 : 0;
++  }
++  return BA_OK;
++}
++
++BA_API int32_t ba_rna_idprop_ui_update(uint64_t handle,
++                                       const char *key,
++                                       const char *spec_json)
++{
++  bContext *C = require_ctx();
++  if (!C) {
++    return BA_ERR_NOT_INIT;
++  }
++  Handle *h = resolve(handle);
++  if (!h) {
++    return BA_ERR_INVALID_STATE;
++  }
++  PointerRNA ptr = target_ptr(*h);
++  if (h->readonly || denied_write(ptr.type)) {
++    fail_code("RNA_READ_ONLY", type_name(*h) + "['" + key + "']: read-only");
++    return BA_ERR_INVALID_STATE;
++  }
++  const std::string what = "id_properties_ui('" + std::string(key) + "').update()";
++  IDProperty *prop = idprop_find(ptr, key, what.c_str());
++  if (!prop) {
++    return BA_ERR_INVALID_ARG;
++  }
++  const std::shared_ptr<io::serialize::Value> parsed = parse_json_str(spec_json);
++  const io::serialize::DictionaryValue *spec = parsed ? parsed->as_dictionary_value() : nullptr;
++  if (!spec) {
++    fail_code("RNA_TYPE", what + ": expected an object of UI settings");
++    return BA_ERR_INVALID_ARG;
++  }
++  const eIDPropertyUIDataType ui_type = IDP_ui_data_type(prop);
++  const bool array_prop = (prop->type == IDP_ARRAY);
++  auto is_one_of = [](const std::string &value, std::initializer_list<const char *> names) {
++    for (const char *name : names) {
++      if (value == name) {
++        return true;
++      }
++    }
++    return false;
++  };
++  /* A JSON number as a double, from a key of the spec: false when the key is absent. */
++  auto spec_number = [&](const char *name, double *r_value) {
++    const auto *found = spec->lookup(name);
++    return found && json_number(**found, r_value);
++  };
++  /* Checked before the cast: converting an out-of-range or fractional double to int is undefined. */
++  auto is_whole_int = [](double number) {
++    return number >= double(std::numeric_limits<int>::min()) &&
++           number <= double(std::numeric_limits<int>::max()) && std::floor(number) == number;
++  };
++  auto fits_int = [](int64_t value) {
++    return value >= int64_t(std::numeric_limits<int>::min()) &&
++           value <= int64_t(std::numeric_limits<int>::max());
++  };
++  /* Every key is checked before any of them is applied: no silent ignoring, no half update. */
++  for (const auto &item : spec->elements()) {
++    const std::string &name = item.first;
++    const io::serialize::Value &value = *item.second;
++    auto refuse = [&](const std::string &why) {
++      fail_code("RNA_TYPE", what + ": " + name + why);
++      return BA_ERR_INVALID_ARG;
++    };
++    bool allowed = (name == "subtype" || name == "description");
++    if (!allowed) {
++      switch (ui_type) {
++        case IDP_UI_DATA_TYPE_INT:
++          allowed = is_one_of(name, {"min", "max", "soft_min", "soft_max", "step", "default"});
++          break;
++        case IDP_UI_DATA_TYPE_FLOAT:
++          allowed = is_one_of(
++              name, {"min", "max", "soft_min", "soft_max", "step", "precision", "default"});
++          break;
++        case IDP_UI_DATA_TYPE_BOOLEAN:
++        case IDP_UI_DATA_TYPE_STRING:
++          allowed = (name == "default");
++          break;
++        case IDP_UI_DATA_TYPE_ID:
++          allowed = (name == "id_type");
++          break;
++        case IDP_UI_DATA_TYPE_UNSUPPORTED:
++          break;
++      }
++    }
++    if (!allowed) {
++      return refuse(" is not a UI setting of this ID property");
++    }
++    if (name == "subtype") {
++      const io::serialize::StringValue *string_value = value.as_string_value();
++      int subtype = PROP_NONE;
++      if (!string_value ||
++          !RNA_enum_value_from_id(
++              rna_enum_property_subtype_items, string_value->value().c_str(), &subtype))
++      {
++        return refuse(" expects a subtype identifier");
++      }
++      continue;
++    }
++    if (name == "description") {
++      if (!value.as_string_value()) {
++        return refuse(" expects a string");
++      }
++      continue;
++    }
++    if (name == "id_type") {
++      const io::serialize::StringValue *string_value = value.as_string_value();
++      int id_type = 0;
++      if (!string_value ||
++          !RNA_enum_value_from_id(rna_enum_id_type_items, string_value->value().c_str(), &id_type))
++      {
++        return refuse(" expects an ID type identifier");
++      }
++      continue;
++    }
++    if (name == "default") {
++      if (value.as_array_value()) {
++        if (!array_prop) {
++          return refuse(" expects a single value; only array properties take an array");
++        }
++        std::vector<double> numbers;
++        if (!json_numbers(*value.as_array_value(), numbers)) {
++          return refuse(" expects an array of finite numbers");
++        }
++        if (ui_type == IDP_UI_DATA_TYPE_INT) {
++          for (double number : numbers) {
++            if (!is_whole_int(number)) {
++              return refuse(" expects whole numbers in the int range");
++            }
++          }
++        }
++        continue;
++      }
++      if (value.as_string_value()) {
++        if (ui_type != IDP_UI_DATA_TYPE_STRING) {
++          return refuse(" expects a number");
++        }
++        continue;
++      }
++      if (value.as_boolean_value()) {
++        if (ui_type == IDP_UI_DATA_TYPE_STRING) {
++          return refuse(" expects a string");
++        }
++        continue;
++      }
++      double number = 0;
++      if (!json_number(value, &number) || !std::isfinite(number)) {
++        return refuse(" expects a finite number");
++      }
++      if (ui_type == IDP_UI_DATA_TYPE_STRING) {
++        return refuse(" expects a string");
++      }
++      if (ui_type == IDP_UI_DATA_TYPE_INT && !is_whole_int(number)) {
++        return refuse(" expects a whole number in the int range");
++      }
++      continue;
++    }
++    /* min, max, soft_min, soft_max, step and precision. */
++    if (ui_type == IDP_UI_DATA_TYPE_INT || name == "precision") {
++      const io::serialize::IntValue *int_value = value.as_int_value();
++      if (!int_value) {
++        return refuse(" expects a whole number");
++      }
++      if (!fits_int(int_value->value())) {
++        return refuse(" expects a value in the int range");
++      }
++    }
++    else {
++      double number = 0;
++      if (!json_number(value, &number) || !std::isfinite(number)) {
++        return refuse(" expects a finite number");
++      }
++    }
++  }
++  /* min above max is contradictory, whatever the current bounds are: refuse it rather than
++   * silently reconcile the caller's own two numbers. */
++  {
++    double min_number = 0, max_number = 0;
++    if ((ui_type == IDP_UI_DATA_TYPE_INT || ui_type == IDP_UI_DATA_TYPE_FLOAT) &&
++        spec_number("min", &min_number) && spec_number("max", &max_number) &&
++        min_number > max_number)
++    {
++      fail_code("RNA_VALUE", what + ": min must not be greater than max");
++      return BA_ERR_INVALID_ARG;
++    }
++  }
++
++  IDPropertyUIData *base = IDP_ui_data_ensure(prop);
++  if (!base) {
++    fail_code("RNA_TYPE", what + ": could not create UI data");
++    return BA_ERR_INVALID_ARG;
++  }
++  for (const auto &item : spec->elements()) {
++    const std::string &name = item.first;
++    const io::serialize::Value &value = *item.second;
++    if (name == "subtype") {
++      int subtype = PROP_NONE;
++      RNA_enum_value_from_id(
++          rna_enum_property_subtype_items, value.as_string_value()->value().c_str(), &subtype);
++      base->rna_subtype = subtype;
++      continue;
++    }
++    if (name == "description") {
++      if (base->description) {
++        MEM_delete(base->description);
++      }
++      base->description = BLI_strdup(value.as_string_value()->value().c_str());
++      continue;
++    }
++    if (name == "id_type") {
++      int id_type = 0;
++      RNA_enum_value_from_id(
++          rna_enum_id_type_items, value.as_string_value()->value().c_str(), &id_type);
++      reinterpret_cast<IDPropertyUIDataID *>(base)->id_type = short(id_type);
++      continue;
++    }
++    if (ui_type == IDP_UI_DATA_TYPE_INT) {
++      auto *ui = reinterpret_cast<IDPropertyUIDataInt *>(base);
++      if (name == "step") {
++        ui->step = int(value.as_int_value()->value());
++      }
++      else if (name == "default") {
++        if (const io::serialize::ArrayValue *array = value.as_array_value()) {
++          std::vector<double> numbers;
++          json_numbers(*array, numbers);
++          MEM_delete(ui->default_array);
++          ui->default_array = MEM_new_array_uninitialized<int>(numbers.size(), __func__);
++          for (size_t i = 0; i < numbers.size(); i++) {
++            ui->default_array[i] = int(numbers[i]);
++          }
++          ui->default_array_len = int(numbers.size());
++        }
++        else {
++          MEM_delete(ui->default_array);
++          ui->default_array = nullptr;
++          ui->default_array_len = 0;
++          double number = 0;
++          json_number_or_bool(value, &number);
++          ui->default_value = int(number);
++        }
++      }
++    }
++    else if (ui_type == IDP_UI_DATA_TYPE_FLOAT) {
++      auto *ui = reinterpret_cast<IDPropertyUIDataFloat *>(base);
++      double number = 0;
++      if (name == "precision") {
++        ui->precision = int(value.as_int_value()->value());
++      }
++      else if (name == "default" && value.as_array_value()) {
++        std::vector<double> numbers;
++        json_numbers(*value.as_array_value(), numbers);
++        MEM_delete(ui->default_array);
++        ui->default_array = MEM_new_array_uninitialized<double>(numbers.size(), __func__);
++        for (size_t i = 0; i < numbers.size(); i++) {
++          ui->default_array[i] = numbers[i];
++        }
++        ui->default_array_len = int(numbers.size());
++      }
++      else if (name == "step") {
++        json_number(value, &number);
++        ui->step = float(number);
++      }
++      else if (name == "default") {
++        json_number_or_bool(value, &number);
++        MEM_delete(ui->default_array);
++        ui->default_array = nullptr;
++        ui->default_array_len = 0;
++        ui->default_value = number;
++      }
++    }
++    else if (ui_type == IDP_UI_DATA_TYPE_BOOLEAN) {
++      auto *ui = reinterpret_cast<IDPropertyUIDataBool *>(base);
++      if (const io::serialize::ArrayValue *array = value.as_array_value()) {
++        std::vector<double> numbers;
++        json_numbers(*array, numbers);
++        MEM_delete(ui->default_array);
++        ui->default_array = MEM_new_array_uninitialized<int8_t>(numbers.size(), __func__);
++        for (size_t i = 0; i < numbers.size(); i++) {
++          ui->default_array[i] = numbers[i] != 0.0;
++        }
++        ui->default_array_len = int(numbers.size());
++      }
++      else {
++        MEM_delete(ui->default_array);
++        ui->default_array = nullptr;
++        ui->default_array_len = 0;
++        if (const auto *bool_value = value.as_boolean_value()) {
++          ui->default_value = bool_value->value() ? 1 : 0;
++        }
++        else {
++          double number = 0;
++          json_number(value, &number);
++          ui->default_value = number != 0.0 ? 1 : 0;
++        }
++      }
++    }
++    else if (ui_type == IDP_UI_DATA_TYPE_STRING && name == "default") {
++      auto *ui = reinterpret_cast<IDPropertyUIDataString *>(base);
++      if (ui->default_value) {
++        MEM_delete(ui->default_value);
++      }
++      ui->default_value = BLI_strdup(value.as_string_value()->value().c_str());
++    }
++  }
++  /* The hard bounds and the soft ones they contain, in bpy's own order whatever order the caller
++   * named them in: a min raises max, a max lowers min, and a soft bound stays inside the hard
++   * ones (idprop_py_ui_api.cc). */
++  double bound = 0;
++  if (ui_type == IDP_UI_DATA_TYPE_INT) {
++    auto *ui = reinterpret_cast<IDPropertyUIDataInt *>(base);
++    if (spec_number("min", &bound)) {
++      ui->min = int(bound);
++      ui->soft_min = std::max(ui->soft_min, ui->min);
++      ui->max = std::max(ui->min, ui->max);
++    }
++    if (spec_number("max", &bound)) {
++      ui->max = int(bound);
++      ui->soft_max = std::min(ui->soft_max, ui->max);
++      ui->min = std::min(ui->min, ui->max);
++    }
++    if (spec_number("soft_min", &bound)) {
++      ui->soft_min = int(bound);
++      ui->soft_min = std::max(ui->soft_min, ui->min);
++      ui->soft_max = std::max(ui->soft_min, ui->soft_max);
++    }
++    if (spec_number("soft_max", &bound)) {
++      ui->soft_max = int(bound);
++      ui->soft_max = std::min(ui->soft_max, ui->max);
++      ui->soft_min = std::min(ui->soft_min, ui->soft_max);
++    }
++  }
++  else if (ui_type == IDP_UI_DATA_TYPE_FLOAT) {
++    auto *ui = reinterpret_cast<IDPropertyUIDataFloat *>(base);
++    if (spec_number("min", &bound)) {
++      ui->min = bound;
++      ui->soft_min = std::max(ui->soft_min, ui->min);
++      ui->max = std::max(ui->min, ui->max);
++    }
++    if (spec_number("max", &bound)) {
++      ui->max = bound;
++      ui->soft_max = std::min(ui->soft_max, ui->max);
++      ui->min = std::min(ui->min, ui->max);
++    }
++    if (spec_number("soft_min", &bound)) {
++      ui->soft_min = bound;
++      ui->soft_min = std::max(ui->soft_min, ui->min);
++      ui->soft_max = std::max(ui->soft_min, ui->soft_max);
++    }
++    if (spec_number("soft_max", &bound)) {
++      ui->soft_max = bound;
++      ui->soft_max = std::min(ui->soft_max, ui->max);
++      ui->soft_min = std::min(ui->soft_min, ui->soft_max);
++    }
++  }
++  if (ptr.owner_id) {
++    DEG_id_tag_update(ptr.owner_id, ID_RECALC_PARAMETERS | ID_RECALC_SYNC_TO_EVAL);
++  }
++  g_mutated = true;
++  return BA_OK;
++}
++
++BA_API int32_t ba_rna_idprop_ui_get(uint64_t handle, const char *key, char **out_json)
++{
++  if (out_json) {
++    *out_json = nullptr;
++  }
++  Handle *h = resolve(handle);
++  if (!h) {
++    return BA_ERR_INVALID_STATE;
++  }
++  PointerRNA ptr = target_ptr(*h);
++  const std::string what = "id_properties_ui('" + std::string(key) + "').as_dict()";
++  IDProperty *prop = idprop_find(ptr, key, what.c_str());
++  if (!prop) {
++    return BA_ERR_INVALID_ARG;
++  }
++  const IDPropertyUIData *base = IDP_ui_data_ensure(prop);
++  if (!base) {
++    fail_code("RNA_TYPE", what + ": could not create UI data");
++    return BA_ERR_INVALID_ARG;
++  }
++  const char *subtype = nullptr;
++  if (!RNA_enum_identifier(rna_enum_property_subtype_items, base->rna_subtype, &subtype)) {
++    subtype = "NONE";
++  }
++  std::ostringstream ss;
++  ss << "{\"subtype\":" << json_escape(subtype);
++  if (base->description) {
++    ss << ",\"description\":" << json_escape(base->description);
++  }
++  switch (IDP_ui_data_type(prop)) {
++    case IDP_UI_DATA_TYPE_INT: {
++      const auto *ui = reinterpret_cast<const IDPropertyUIDataInt *>(base);
++      ss << ",\"min\":" << ui->min << ",\"max\":" << ui->max
++         << ",\"soft_min\":" << ui->soft_min << ",\"soft_max\":" << ui->soft_max
++         << ",\"step\":" << ui->step << ",\"default\":";
++      if (prop->type == IDP_ARRAY && ui->default_array) {
++        ss << "[";
++        for (int i = 0; i < ui->default_array_len; i++) {
++          ss << (i ? "," : "") << ui->default_array[i];
++        }
++        ss << "]";
++      }
++      else {
++        ss << ui->default_value;
++      }
++      break;
++    }
++    case IDP_UI_DATA_TYPE_FLOAT: {
++      const auto *ui = reinterpret_cast<const IDPropertyUIDataFloat *>(base);
++      ss << ",\"min\":" << json_num(ui->min) << ",\"max\":" << json_num(ui->max)
++         << ",\"soft_min\":" << json_num(ui->soft_min)
++         << ",\"soft_max\":" << json_num(ui->soft_max) << ",\"step\":" << json_num(ui->step)
++         << ",\"precision\":" << ui->precision << ",\"default\":";
++      if (prop->type == IDP_ARRAY && ui->default_array) {
++        ss << "[";
++        for (int i = 0; i < ui->default_array_len; i++) {
++          ss << (i ? "," : "") << json_num(ui->default_array[i]);
++        }
++        ss << "]";
++      }
++      else {
++        ss << json_num(ui->default_value);
++      }
++      break;
++    }
++    case IDP_UI_DATA_TYPE_BOOLEAN: {
++      const auto *ui = reinterpret_cast<const IDPropertyUIDataBool *>(base);
++      ss << ",\"default\":";
++      if (prop->type == IDP_ARRAY && ui->default_array) {
++        ss << "[";
++        for (int i = 0; i < ui->default_array_len; i++) {
++          ss << (i ? "," : "") << (ui->default_array[i] ? "true" : "false");
++        }
++        ss << "]";
++      }
++      else {
++        ss << (ui->default_value ? "true" : "false");
++      }
++      break;
++    }
++    case IDP_UI_DATA_TYPE_STRING: {
++      const auto *ui = reinterpret_cast<const IDPropertyUIDataString *>(base);
++      ss << ",\"default\":" << json_escape(ui->default_value ? ui->default_value : "");
++      break;
++    }
++    case IDP_UI_DATA_TYPE_ID: {
++      const auto *ui = reinterpret_cast<const IDPropertyUIDataID *>(base);
++      short id_type = ui->id_type;
++      if (id_type == 0) {
++        const ID *id = IDP_ID_get(prop);
++        id_type = id ? short(GS(id->name)) : short(ID_OB);
++      }
++      const char *identifier = nullptr;
++      if (!RNA_enum_identifier(rna_enum_id_type_items, id_type, &identifier) || !identifier) {
++        RNA_enum_identifier(rna_enum_id_type_items, ID_OB, &identifier);
++      }
++      ss << ",\"id_type\":" << json_escape(identifier ? identifier : "OBJECT");
++      break;
++    }
++    case IDP_UI_DATA_TYPE_UNSUPPORTED:
++      break;
++  }
++  ss << "}";
++  if (out_json) {
++    *out_json = dup_cstr(ss.str());
++  }
++  return BA_OK;
++}
++
++BA_API int32_t ba_rna_idprop_ui_clear(uint64_t handle, const char *key)
++{
++  Handle *h = resolve(handle);
++  if (!h) {
++    return BA_ERR_INVALID_STATE;
++  }
++  PointerRNA ptr = target_ptr(*h);
++  if (h->readonly || denied_write(ptr.type)) {
++    fail_code("RNA_READ_ONLY", type_name(*h) + "['" + key + "']: read-only");
++    return BA_ERR_INVALID_STATE;
++  }
++  IDProperty *prop = idprop_find(ptr, key, "id_properties_ui().clear()");
++  if (!prop) {
++    return BA_ERR_INVALID_ARG;
++  }
++  IDP_ui_data_free(prop);
++  if (ptr.owner_id) {
++    DEG_id_tag_update(ptr.owner_id, ID_RECALC_PARAMETERS | ID_RECALC_SYNC_TO_EVAL);
++  }
++  g_mutated = true;
++  return BA_OK;
++}
++
++BA_API int32_t ba_rna_is_property_set(uint64_t handle,
++                                      const char *prop_name,
++                                      int32_t *out_is_set)
++{
++  if (out_is_set) {
++    *out_is_set = 0;
++  }
++  Handle *h = resolve(handle);
++  if (!h) {
++    return BA_ERR_INVALID_STATE;
++  }
++  PointerRNA ptr = target_ptr(*h);
++  if (!ptr.type) {
++    return BA_OK;
++  }
++  if (PropertyRNA *prop = RNA_struct_find_property(&ptr, prop_name)) {
++    if (out_is_set) {
++      *out_is_set = RNA_property_is_set(&ptr, prop) ? 1 : 0;
++    }
++    return BA_OK;
++  }
++  if (RNA_struct_idprops_check(ptr.type)) {
++    IDProperty *group = RNA_struct_idprops(&ptr, false);
++    if (out_is_set) {
++      *out_is_set = (group && IDP_GetPropertyFromGroup(group, prop_name)) ? 1 : 0;
++    }
++  }
++  return BA_OK;
++}
++
++BA_API int32_t ba_rna_path_resolve(uint64_t handle,
++                                   const char *path,
++                                   int32_t coerce,
++                                   BaRnaValue *out)
++{
++  *out = {};
++  bContext *C = require_ctx();
++  if (!C) {
++    return BA_ERR_NOT_INIT;
++  }
++  Handle *h = resolve(handle);
++  if (!h) {
++    return BA_ERR_INVALID_STATE;
++  }
++  const PointerRNA target = target_ptr(*h);
++  const bool readonly = h->readonly || denied_write(target.type);
++  const std::string what = type_name(*h) + ".path_resolve(\"" + (path ? path : "") + "\")";
++  PointerRNA owner{};
++  PropertyRNA *prop = nullptr;
++  PointerRNA item{};
++  int index = -1;
++  /* As bpy's pyrna_struct_path_resolve: the item pointer is the collection item or the pointer
++   * value the path ends at, and a trailing null pointer is a result (None), not an error. */
++  if (!path || !RNA_path_resolve_property_and_item_pointer_full(
++                   &target, path, &owner, &prop, &index, &item))
++  {
++    fail_code("RNA_TYPE", what + ": path not found");
++    return BA_ERR_INVALID_ARG;
++  }
++  const auto mark = [&](uint64_t hi) {
++    if (readonly) {
++      g_handles[hi].readonly = true;
++    }
++    return hi;
++  };
++  /* The struct the path ends at, or names a property of: the handle this call started from when
++   * it is that struct, so the chain to the ID is kept. */
++  uint64_t base = handle;
++  if (owner.data != target.data || owner.type != target.type) {
++    base = loose_handle(owner);
++  }
++  if (prop && RNA_property_type(prop) == PROP_POINTER) {
++    value_from_prop(C, &owner, prop, int64_t(base), out);
++    if (out->tag == BA_RNA_HANDLE) {
++      out->num = encode(mark(decode(out->num)));
++    }
++    return BA_OK;
++  }
++  if (prop && RNA_property_type(prop) == PROP_COLLECTION) {
++    const uint64_t coll = mark(collection_handle(owner, prop, base));
++    if (!item.data) {
++      /* The path ends on the collection itself. */
++      out->tag = BA_RNA_HANDLE;
++      out->num = encode(coll);
++      return BA_OK;
++    }
++    const int i = RNA_property_collection_lookup_index(&owner, prop, &item);
++    if (i < 0) {
++      fail_code("RNA_TYPE", what + ": collection item not found");
++      return BA_ERR_INVALID_ARG;
++    }
++    out->tag = BA_RNA_HANDLE;
++    out->num = encode(mark(collection_item_handle(coll, i, item)));
++    return BA_OK;
++  }
++  if (!prop) {
++    /* No final property: the struct the path ends at, null as None. */
++    if (!owner.data) {
++      out->tag = BA_RNA_NONE;
++      return BA_OK;
++    }
++    out->tag = BA_RNA_HANDLE;
++    out->num = encode(mark(base));
++    return BA_OK;
++  }
++  if (index != -1) {
++    if (index < 0 || index >= RNA_property_array_length(&owner, prop)) {
++      fail_code("RNA_RANGE", what + ": index out of range");
++      return BA_ERR_INVALID_ARG;
++    }
++    switch (RNA_property_type(prop)) {
++      case PROP_FLOAT:
++        out->tag = BA_RNA_NUMBER;
++        out->num = RNA_property_float_get_index(&owner, prop, index);
++        return BA_OK;
++      case PROP_INT:
++        out->tag = BA_RNA_NUMBER;
++        out->num = RNA_property_int_get_index(&owner, prop, index);
++        return BA_OK;
++      case PROP_BOOLEAN:
++        out->tag = BA_RNA_BOOL;
++        out->num = RNA_property_boolean_get_index(&owner, prop, index) ? 1 : 0;
++        return BA_OK;
++      default:
++        break;
++    }
++  }
++  if (!coerce) {
++    /* bpy hands back the property object for a scalar; what a script can use here is the struct
++     * that holds it. */
++    out->tag = BA_RNA_HANDLE;
++    out->num = encode(mark(base));
++    return BA_OK;
++  }
++  value_from_prop(C, &owner, prop, int64_t(base), out);
++  return BA_OK;
++}
++
++BA_API int32_t ba_rna_check_animated_writes(char **out_json)
++{
++  if (out_json) {
++    *out_json = nullptr;
++  }
++  bContext *C = ba_creator_context();
++  if (!C || g_pending_anim_writes.empty()) {
++    g_pending_anim_writes.clear();
++    return BA_OK;
++  }
++  Main *bmain = CTX_data_main(C);
++  /* Embedded IDs too: a node tree's socket keyed on the tree is tracked on the tree. */
++  const std::unordered_map<uint32_t, ID *> live = ids_by_session_uid(bmain);
++  std::vector<PendingAnimWrite> remaining;
++  std::ostringstream details;
++  details << "[";
++  std::string message;
++  bool first = true;
++  for (const PendingAnimWrite &entry : g_pending_anim_writes) {
++    const auto found = live.find(entry.owner_uid);
++    if (found == live.end()) {
++      /* The ID is gone: its write no longer matters. */
++      continue;
++    }
++    const std::string action = find_active_fcurve_action(found->second, entry.data_path,
++                                                         entry.index);
++    if (action.empty()) {
++      /* The action, F-curve or NLA track that animated it is gone or muted: nothing overrides. */
++      continue;
++    }
++    remaining.push_back(entry);
++    if (!message.empty()) {
++      message += "; ";
++    }
++    message += entry.id_label + " '" + entry.data_path + "'";
++    if (entry.index >= 0) {
++      message += "[" + std::to_string(entry.index) + "]";
++    }
++    message += " (action '" + action + "')";
++    details << (first ? "" : ",") << "{\"id\":" << json_escape(entry.id_label.c_str())
++            << ",\"data_path\":" << json_escape(entry.data_path.c_str())
++            << ",\"index\":" << entry.index << ",\"action\":" << json_escape(action.c_str())
++            << "}";
++    first = false;
++  }
++  details << "]";
++  g_pending_anim_writes = std::move(remaining);
++  if (g_pending_anim_writes.empty()) {
++    return BA_OK;
++  }
++  fail_code("RNA_ANIMATED",
++            "these animated properties were overwritten without keyframes: " + message +
++                "; call keyframe_insert() or edit or remove the F-curve");
++  if (out_json) {
++    *out_json = dup_cstr(details.str());
++  }
++  return BA_ERR_INVALID_STATE;
++}
++
++/** \} */
 diff --git a/source/creator/ba_shim_scene.cc b/source/creator/ba_shim_scene.cc
 new file mode 100644
 index 00000000..6f95533e

@@ -276,6 +276,23 @@ fn key_parser_reads_literals() {
     assert!(calls[2].keys.is_none());
 }
 
+/// The daemon and the CLI run with a cleared environment, so they need the library search
+/// path the test was started with: without it the spawned `ba-daemon` resolves
+/// `libblender_agent.so` through the rpath baked in at build time (the installed library),
+/// which may predate this checkout's shim (no `ba_rna_*` symbols the new binding calls, so
+/// every `D.<collection>` comes back undefined). A lane run exports its own library here.
+fn forward_lib_env(command: &mut Command) {
+    for key in [
+        "LD_LIBRARY_PATH",
+        "DYLD_LIBRARY_PATH",
+        "BLENDER_AGENT_LIB_DIR",
+    ] {
+        if let Some(value) = std::env::var_os(key) {
+            command.env(key, value);
+        }
+    }
+}
+
 fn find_on_path(names: &[&str]) -> Option<PathBuf> {
     let path = std::env::var_os("PATH")?;
     names.iter().find_map(|name| {
@@ -313,20 +330,23 @@ fn run_example(script: &str, shell: bool, label: &str) -> Option<Value> {
     } else {
         command.args([script, "--session", &session]);
     }
-    let output = command
+    command
         .env_clear()
         .env("PATH", &path)
         .env("BA", ba)
         .env("BLENDER_AGENT_SESSION", &session)
-        .env("BLENDER_AGENT_RUNTIME_DIR", &runtime)
-        .output()
-        .unwrap();
-    let _ = Command::new(ba)
-        .args(["daemon", "stop", "--session", &session])
+        .env("BLENDER_AGENT_RUNTIME_DIR", &runtime);
+    // After env_clear: it drops what is set before it.
+    forward_lib_env(&mut command);
+    let output = command.output().unwrap();
+    let mut stop = Command::new(ba);
+    stop.args(["daemon", "stop", "--session", &session])
         .env_clear()
         .env("PATH", &path)
-        .env("BLENDER_AGENT_RUNTIME_DIR", &runtime)
-        .output();
+        .env("BLENDER_AGENT_RUNTIME_DIR", &runtime);
+    // After env_clear: it drops what is set before it.
+    forward_lib_env(&mut stop);
+    let _ = stop.output();
     let _ = std::fs::remove_dir_all(&runtime);
     let stdout = String::from_utf8_lossy(&output.stdout);
     let stderr = String::from_utf8_lossy(&output.stderr);

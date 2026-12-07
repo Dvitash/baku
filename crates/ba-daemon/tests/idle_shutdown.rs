@@ -85,8 +85,9 @@ fn status(manager: &SessionManager, session: &str) -> Value {
     serde_json::to_value(manager.status(session).expect("status")).expect("status json")
 }
 
-fn log_of(manager: &SessionManager, session: &str) -> String {
-    let path = manager.read_record(session).expect("record").log_file;
+/// The daemon's log, read from the path its record named before it exited: a clean
+/// shutdown removes that record, so looking it up afterwards finds nothing.
+fn log_at(path: &Path) -> String {
     std::fs::read_to_string(path).unwrap_or_default()
 }
 
@@ -118,7 +119,9 @@ fn idle_shutdown_fires_while_a_monitor_polls() {
     let _cleanup = Cleanup(manager.clone());
     let session = format!("{PREFIX}-poll");
     let client = manager.ensure_running(&session).expect("session daemon");
-    let pid = manager.read_record(&session).unwrap().pid;
+    let record = manager.read_record(&session).expect("record");
+    let pid = record.pid;
+    let log_file = record.log_file.clone();
     // A command, so the idle window measured below starts here and not at boot.
     call(&client, "session.info", json!({}));
     drop(client);
@@ -134,10 +137,16 @@ fn idle_shutdown_fires_while_a_monitor_polls() {
         took >= Duration::from_secs(IDLE_SECS),
         "the daemon went away after {took:?}, before its {IDLE_SECS}s idle limit"
     );
+    let log = log_at(&log_file);
     assert!(
-        log_of(&manager, &session).contains("idle timeout"),
-        "the daemon must log why it shut down: {}",
-        log_of(&manager, &session)
+        log.contains("idle timeout"),
+        "the daemon must log why it shut down: {log}"
+    );
+    // A clean exit drops the daemon's own registry entry (Bug #9): no stale record stays
+    // behind for the next `ba daemon status` / `list` to find dead.
+    assert!(
+        manager.read_record(&session).is_none(),
+        "an idle-shutdown daemon must remove its own session record"
     );
     let after = status(&manager, &session);
     assert_eq!(after["running"], json!(false), "{after}");
@@ -198,6 +207,10 @@ fn work_restarts_the_idle_window() {
         last_call.elapsed() >= Duration::from_secs(IDLE_SECS),
         "the daemon was gone {:?} after the last command ({IDLE_SECS}s idle limit)",
         last_call.elapsed()
+    );
+    assert!(
+        manager.read_record(&session).is_none(),
+        "an idle-shutdown daemon must remove its own session record"
     );
 }
 
@@ -326,7 +339,9 @@ fn gpu_idle_shutdown_releases_vram() {
     let client = manager
         .ensure_running(&session)
         .expect("GPU session daemon");
-    let pid = manager.read_record(&session).unwrap().pid;
+    let record = manager.read_record(&session).expect("record");
+    let pid = record.pid;
+    let log_file = record.log_file.clone();
 
     let ping = call(&client, "session.ping", json!({"init_gpu": true}));
     assert_eq!(ping["gpu"]["enabled"], json!(true), "{ping}");
@@ -339,10 +354,11 @@ fn gpu_idle_shutdown_releases_vram() {
         wait_pid_exit(pid, Duration::from_secs(10 * IDLE_SECS)),
         "GPU daemon {pid} outlived its {IDLE_SECS}s idle limit (holding {held} MiB)"
     );
+    let log = log_at(&log_file);
+    assert!(log.contains("idle timeout"), "{log}");
     assert!(
-        log_of(&manager, &session).contains("idle timeout"),
-        "{}",
-        log_of(&manager, &session)
+        manager.read_record(&session).is_none(),
+        "a clean idle shutdown must remove the session record"
     );
     let left = ba_supervisor::vram::process_vram_mib()
         .and_then(|used| used.get(&pid).copied())

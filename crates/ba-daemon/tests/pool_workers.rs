@@ -106,7 +106,8 @@ fn wait_dead(pid: u32, what: &str) {
 /// differs.
 const SCENE: &str = r#"
 for (const o of [...D.objects]) D.objects.remove(o);
-await ba.render.configure({engine: 'CYCLES', cycles_device: 'CPU', samples: 4, width: 48, height: 27, percentage: 100});
+await ba.render.configure({engine: 'CYCLES', samples: 4, width: 48, height: 27, percentage: 100});
+await ba.rna.set({path: 'scene.cycles.device', value: 'CPU'});
 for (const [k, v] of [['seed', 7], ['use_denoising', false]]) await ba.rna.set({path: 'scene.cycles.' + k, value: v});
 const sc = C.scene;
 if (!sc.world) sc.world = D.worlds.new('World');

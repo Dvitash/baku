@@ -1190,7 +1190,10 @@ where
 /// [rna::begin] and [rna::end]. The symbols are looked up when first used, so binaries still link
 /// and run against a library without them ([rna::available] is then false).
 pub mod rna {
-    use super::{BA_ERR_INVALID_ARG, BA_ERR_INVALID_STATE, Result, ShimError, check};
+    use super::{
+        BA_ERR_INVALID_ARG, BA_ERR_INVALID_STATE, Result, ShimError, check, last_error_msg,
+        take_owned_string,
+    };
     use libc::{c_char, c_int, c_void};
     use std::ffi::{CStr, CString};
     use std::sync::OnceLock;
@@ -1204,6 +1207,7 @@ pub mod rna {
     pub const HANDLE: i32 = 5;
     pub const ARRAY: i32 = 6;
     pub const BOOL_ARRAY: i32 = 7;
+    pub const TUPLE: i32 = 8;
 
     /// A value crossing the RNA ABI. Strings and arrays the shim returns stay valid until the
     /// next rna call; ones passed in must outlive the call.
@@ -1280,6 +1284,13 @@ pub mod rna {
         }
     }
 
+    /// Properties an earlier write overrode that an F-curve still animates: the shim's message,
+    /// and its JSON list of them: id, data_path, index and action per entry.
+    pub struct AnimatedWrites {
+        pub error: ShimError,
+        pub details: String,
+    }
+
     /// The library's ba_rna_* functions.
     struct Fns {
         begin: unsafe extern "C" fn() -> c_int,
@@ -1296,6 +1307,18 @@ pub mod rna {
         call: unsafe extern "C" fn(u64, u32, *const Value, u32, *mut Value) -> c_int,
         foreach: unsafe extern "C" fn(u64, *const c_char, i32, *mut c_void, i32, u32) -> c_int,
         keyframe_insert: unsafe extern "C" fn(u64, *const c_char, i32, f64, i32) -> c_int,
+        tuple_data: unsafe extern "C" fn(*mut u32) -> *const Value,
+        id_data: unsafe extern "C" fn(u64, *mut Value) -> c_int,
+        socket_links: unsafe extern "C" fn(u64, *mut Value) -> c_int,
+        driver_add: unsafe extern "C" fn(u64, *const c_char, i32, *mut Value) -> c_int,
+        driver_remove: unsafe extern "C" fn(u64, *const c_char, i32, *mut i32) -> c_int,
+        keyframe_delete: unsafe extern "C" fn(u64, *const c_char, i32, f64, i32, *mut i32) -> c_int,
+        idprop_ui_update: unsafe extern "C" fn(u64, *const c_char, *const c_char) -> c_int,
+        idprop_ui_get: unsafe extern "C" fn(u64, *const c_char, *mut *mut c_char) -> c_int,
+        idprop_ui_clear: unsafe extern "C" fn(u64, *const c_char) -> c_int,
+        is_property_set: unsafe extern "C" fn(u64, *const c_char, *mut i32) -> c_int,
+        path_resolve: unsafe extern "C" fn(u64, *const c_char, i32, *mut Value) -> c_int,
+        check_animated_writes: unsafe extern "C" fn(*mut *mut c_char) -> c_int,
     }
 
     /// A function of the loaded library by name.
@@ -1325,6 +1348,18 @@ pub mod rna {
                 call: sym(c"ba_rna_call")?,
                 foreach: sym(c"ba_rna_foreach")?,
                 keyframe_insert: sym(c"ba_rna_keyframe_insert")?,
+                tuple_data: sym(c"ba_rna_tuple_data")?,
+                id_data: sym(c"ba_rna_id_data")?,
+                socket_links: sym(c"ba_rna_socket_links")?,
+                driver_add: sym(c"ba_rna_driver_add")?,
+                driver_remove: sym(c"ba_rna_driver_remove")?,
+                keyframe_delete: sym(c"ba_rna_keyframe_delete")?,
+                idprop_ui_update: sym(c"ba_rna_idprop_ui_update")?,
+                idprop_ui_get: sym(c"ba_rna_idprop_ui_get")?,
+                idprop_ui_clear: sym(c"ba_rna_idprop_ui_clear")?,
+                is_property_set: sym(c"ba_rna_is_property_set")?,
+                path_resolve: sym(c"ba_rna_path_resolve")?,
+                check_animated_writes: sym(c"ba_rna_check_animated_writes")?,
             })
         }
     }
@@ -1558,6 +1593,139 @@ pub mod rna {
                 frame.unwrap_or(0.0),
                 frame.is_some() as i32,
             )
+        })
+    }
+
+    /// The values of a TUPLE result (a function's several outputs), in declaration order;
+    /// strings and arrays stay valid until the next rna call.
+    pub fn tuple_data() -> Vec<Value> {
+        let Some(f) = fns() else {
+            return Vec::new();
+        };
+        let mut len = 0;
+        let data = unsafe { (f.tuple_data)(&mut len) };
+        if data.is_null() || len == 0 {
+            return Vec::new();
+        }
+        // SAFETY: the shim keeps len values at data until the next rna call.
+        unsafe { std::slice::from_raw_parts(data, len as usize) }.to_vec()
+    }
+
+    /// The ID a struct belongs to (an ID handle for an ID itself); NONE when it has none.
+    pub fn id_data(h: f64) -> Result<Value> {
+        let mut out = Value::default();
+        check(unsafe { (lib()?.id_data)(handle(h), &mut out) })?;
+        Ok(out)
+    }
+
+    /// A NodeSocket's links, as a TUPLE of NodeLink handles; an input socket's links come in
+    /// multi-input order (last connected first), as bpy's socket.links does.
+    pub fn socket_links(h: f64) -> Result<Value> {
+        let mut out = Value::default();
+        check(unsafe { (lib()?.socket_links)(handle(h), &mut out) })?;
+        Ok(out)
+    }
+
+    /// bpy_struct.driver_add: one FCurve handle, or a TUPLE of them for index -1 on an array.
+    pub fn driver_add(h: f64, data_path: &str, index: i32) -> Result<Value> {
+        let path = cstring(data_path)?;
+        let mut out = Value::default();
+        check(unsafe { (lib()?.driver_add)(handle(h), path.as_ptr(), index, &mut out) })?;
+        Ok(out)
+    }
+
+    /// bpy_struct.driver_remove: whether a driver was removed.
+    pub fn driver_remove(h: f64, data_path: &str, index: i32) -> Result<bool> {
+        let path = cstring(data_path)?;
+        let mut removed = 0;
+        check(unsafe { (lib()?.driver_remove)(handle(h), path.as_ptr(), index, &mut removed) })?;
+        Ok(removed != 0)
+    }
+
+    /// bpy_struct.keyframe_delete: whether a keyframe was deleted. frame None is the current
+    /// frame.
+    pub fn keyframe_delete(
+        h: f64,
+        data_path: &str,
+        index: i32,
+        frame: Option<f64>,
+    ) -> Result<bool> {
+        let path = cstring(data_path)?;
+        let mut deleted = 0;
+        check(unsafe {
+            (lib()?.keyframe_delete)(
+                handle(h),
+                path.as_ptr(),
+                index,
+                frame.unwrap_or(0.0),
+                frame.is_some() as i32,
+                &mut deleted,
+            )
+        })?;
+        Ok(deleted != 0)
+    }
+
+    /// id_properties_ui(key).update(**spec): min, max, soft_min, soft_max, step, precision,
+    /// default, description, subtype, id_type; unknown keys are an error.
+    pub fn idprop_ui_update(h: f64, key: &str, spec_json: &str) -> Result<()> {
+        let key = cstring(key)?;
+        let spec = cstring(spec_json)?;
+        check(unsafe { (lib()?.idprop_ui_update)(handle(h), key.as_ptr(), spec.as_ptr()) })
+    }
+
+    /// id_properties_ui(key).as_dict(), as JSON.
+    pub fn idprop_ui_get(h: f64, key: &str) -> Result<String> {
+        let key = cstring(key)?;
+        let mut out: *mut c_char = std::ptr::null_mut();
+        check(unsafe { (lib()?.idprop_ui_get)(handle(h), key.as_ptr(), &mut out) })?;
+        Ok(unsafe { take_owned_string(out) })
+    }
+
+    /// id_properties_ui(key).clear(): drop the ID property's UI data.
+    pub fn idprop_ui_clear(h: f64, key: &str) -> Result<()> {
+        let key = cstring(key)?;
+        check(unsafe { (lib()?.idprop_ui_clear)(handle(h), key.as_ptr()) })
+    }
+
+    /// bpy_struct.is_property_set: an RNA property set explicitly, or a custom property present.
+    pub fn is_property_set(h: f64, prop_name: &str) -> Result<bool> {
+        let name = cstring(prop_name)?;
+        let mut is_set = 0;
+        check(unsafe { (lib()?.is_property_set)(handle(h), name.as_ptr(), &mut is_set) })?;
+        Ok(is_set != 0)
+    }
+
+    /// struct.path_resolve(path): the value when coerce, else a handle to the struct it ends
+    /// at.
+    pub fn path_resolve(h: f64, path: &str, coerce: bool) -> Result<Value> {
+        let path = cstring(path)?;
+        let mut out = Value::default();
+        check(unsafe {
+            (lib()?.path_resolve)(handle(h), path.as_ptr(), i32::from(coerce), &mut out)
+        })?;
+        Ok(out)
+    }
+
+    /// Properties an earlier write overrode that are still animated: an error (RNA_ANIMATED)
+    /// with the shim's list of them when any remain. Edits that keyframe the property clear
+    /// their entry. Called before saving and at script exit.
+    pub fn check_animated_writes() -> std::result::Result<(), AnimatedWrites> {
+        let Some(f) = fns() else {
+            return Ok(());
+        };
+        let mut out: *mut c_char = std::ptr::null_mut();
+        let rc = unsafe { (f.check_animated_writes)(&mut out) };
+        // On failure the shim also gives its list of them; free it either way.
+        let details = unsafe { take_owned_string(out) };
+        if rc == 0 {
+            return Ok(());
+        }
+        Err(AnimatedWrites {
+            error: ShimError {
+                code: rc,
+                message: last_error_msg(),
+            },
+            details,
         })
     }
 }

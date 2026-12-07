@@ -162,6 +162,13 @@ const __SB = {
   items() { return this.keys().map((k) => [k, __rna.pg(this.__h, k)]); },
   pop(k, d) { const v = __rna.pg(this.__h, String(k)); if (v === undefined) { if (d === undefined) { const e = new Error("KeyError: '" + k + "'"); e.code = "RNA_TYPE"; throw e; } return d; } __rna.ps(this.__h, String(k), null); return v; },
   keyframe_insert(data_path, index, frame) { if (index !== null && typeof index === "object") { frame = index.frame; index = index.index; } __rna.kf(this.__h, data_path, index === undefined ? -1 : index, frame === undefined ? null : frame); return true; },
+  get id_data() { return __wrap(__rna.idd(this.__h)); },
+  driver_add(data_path, index) { const r = __rna.drvadd(this.__h, data_path, index === undefined ? -1 : index); return Array.isArray(r) ? r.map(__wrap) : __wrap(r); },
+  driver_remove(data_path, index) { return __rna.drvrem(this.__h, data_path, index === undefined ? -1 : index); },
+  keyframe_delete(data_path, opts, frame) { let index = -1; if (opts !== undefined && opts !== null && typeof opts === "object") { index = opts.index === undefined ? -1 : opts.index; frame = opts.frame; } else if (typeof opts === "number") { index = opts; } return __rna.kfd(this.__h, data_path, index, frame === undefined ? null : frame); },
+  id_properties_ui(key) { const h = this.__h; return { update(spec) { __rna.uiu(h, key, JSON.stringify(spec || {})); }, as_dict() { return JSON.parse(__rna.uig(h, key)); }, clear() { __rna.uic(h, key); } }; },
+  is_property_set(prop_name) { return __rna.ipset(this.__h, prop_name); },
+  path_resolve(path, coerce) { const c = coerce === undefined ? true : !!coerce; const r = __rna.pr(this.__h, path, c); return r[0] ? __wrap(r[1]) : r[1]; },
   toString() { return "<" + this.__type + ">"; },
 };
 function __ro(o) { for (const k of Object.keys(o)) { const d = Object.getOwnPropertyDescriptor(o, k); if (d && "value" in d) { const val = d.value; Object.defineProperty(o, k, { get() { return val; }, set() { throw new TypeError("cannot overwrite member '" + k + "'"); } }); } } return o; }
@@ -172,7 +179,7 @@ const __VB = {
   toJSON() { return this.toArray(); },
   toString() { return "[" + this.toArray().join(", ") + "]"; },
 };
-["x", "y", "z", "w"].forEach((k, n) => { Object.defineProperty(__VB, k, { get() { return __rna.geti(this.__o, this.__i, n); }, set(v) { __rna.seti(this.__o, this.__i, n, v); } }); });
+[["x", 0], ["y", 1], ["z", 2], ["w", 3], ["r", 0], ["g", 1], ["b", 2], ["a", 3]].forEach(([k, n]) => { Object.defineProperty(__VB, k, { get() { return __rna.geti(this.__o, this.__i, n); }, set(v) { __rna.seti(this.__o, this.__i, n, v); } }); });
 function __vec(o, i, len, key) { let p = __VP.get(key); if (p === undefined) { p = Object.create(__VB); for (let n = 0; n < len; n++) { Object.defineProperty(p, n, { get() { return __rna.geti(this.__o, this.__i, n); }, set(v) { __rna.seti(this.__o, this.__i, n, v); } }); } Object.defineProperty(p, "length", { value: len }); __VP.set(key, p); } const v = Object.create(p); v.__o = o; v.__i = i; return Object.preventExtensions(v); }
 const __CB = {
   get length() { return __rna.len(this.__h); },
@@ -216,11 +223,49 @@ function __proto(t) {
   });
   info.funcs.forEach((d, fi) => {
     const name = d[0]; const names = d[1].map((x) => x[0]); const ret = d[2];
-    const fn = function (...args) { const r = __rna.call(this.__h, fi, __args(name, names, args)); return ret === "p" ? __wrap(r) : r; };
+    const fn = function (...args) { const r = __rna.call(this.__h, fi, __args(name, names, args)); if (typeof ret === "string" && ret.length > 1) { return r.map((x, i) => ret[i] === "p" ? __wrap(x) : x); } return ret === "p" ? __wrap(r) : r; };
     Object.defineProperty(p, name, { configurable: true, get() { return fn; }, set() { throw new TypeError("cannot overwrite member '" + name + "'"); } });
   });
+  if (!info.coll && info.name === "Mesh") { __mesh_members(p); }
+  if (!info.coll && typeof info.name === "string" && info.name.startsWith("NodeSocket") && !Object.prototype.hasOwnProperty.call(p, "links")) { Object.defineProperty(p, "links", { configurable: true, get() { return __rna.links(this.__h).map(__wrap); }, set() { throw new TypeError("cannot overwrite member 'links'"); } }); }
   __T[t] = p; return p;
 }
+function __mesh_members(p) {
+  const add = (name, fn) => { if (Object.prototype.hasOwnProperty.call(p, name)) { return; } Object.defineProperty(p, name, { configurable: true, get() { return fn; }, set() { throw new TypeError("cannot overwrite member '" + name + "'"); } }); };
+  add("shade_flat", function () { const n = this.polygons.length; if (n > 0) { this.polygons.foreach_set("use_smooth", new Uint8Array(n)); } });
+  add("from_pydata", function (vertices, edges, faces, shade_flat) {
+    const verts = vertices === undefined || vertices === null ? [] : vertices;
+    const edge_list = edges === undefined || edges === null ? [] : edges;
+    const face_list = faces === undefined || faces === null ? [] : faces;
+    const vlen = verts.length || 0; const elen = edge_list.length || 0; const flen = face_list.length || 0;
+    if (!vlen && !elen && !flen) { return; }
+    if (vlen) {
+      const co = new Float32Array(vlen * 3);
+      for (let i = 0; i < vlen; i++) { const v = verts[i]; if (!v || v.length !== 3) { throw __pydata_error("vertices[" + i + "] must be [x, y, z]"); } co[i * 3] = v[0]; co[i * 3 + 1] = v[1]; co[i * 3 + 2] = v[2]; }
+      this.vertices.add(vlen);
+      this.vertices.foreach_set("co", co);
+    }
+    if (elen) {
+      const pairs = new Int32Array(elen * 2);
+      for (let i = 0; i < elen; i++) { const e = edge_list[i]; if (!e || e.length !== 2) { throw __pydata_error("edges[" + i + "] must be [v0, v1]"); } pairs[i * 2] = e[0]; pairs[i * 2 + 1] = e[1]; }
+      this.edges.add(elen);
+      this.edges.foreach_set("vertices", pairs);
+    }
+    if (flen) {
+      const loop_start = new Int32Array(flen); let total = 0;
+      for (let i = 0; i < flen; i++) { const f = face_list[i]; if (!f || f.length < 3) { throw __pydata_error("faces[" + i + "] needs at least three vertices"); } loop_start[i] = total; total += f.length; }
+      const indices = new Int32Array(total); let at = 0;
+      for (let i = 0; i < flen; i++) { const f = face_list[i]; for (let j = 0; j < f.length; j++) { indices[at++] = f[j]; } }
+      this.loops.add(total);
+      this.polygons.add(flen);
+      this.polygons.foreach_set("loop_start", loop_start);
+      this.polygons.foreach_set("vertices", indices);
+    }
+    if (shade_flat !== false) { this.shade_flat(); }
+    this.update({ calc_edges: flen > 0, calc_edges_loose: elen > 0 });
+  });
+}
+function __pydata_error(message) { const e = new TypeError("from_pydata(): " + message); e.code = "RNA_VALUE"; return e; }
 __rna.global("__wrap", __wrap);
 const __D = __wrap(__rna.root(0));
 const __C = __wrap(__rna.root(1));
@@ -644,11 +689,16 @@ __rna.global("bpy", Object.freeze({ data: __D, context: __C, ops: __rna.hi(Objec
         result: Result<Value, CommandError>,
     ) -> Result<Value, CommandError> {
         let result = match result {
-            Ok(mut value) => flush(ctx, run).map(|()| {
+            Ok(mut value) => flush(ctx, run).and_then(|()| {
+                // Still inside the RNA table: a property an earlier write overrode that an
+                // F-curve animates makes the run a failure (atomic runs roll back).
+                if let Err(writes) = rna::check_animated_writes() {
+                    return Err(animated_writes_error(&writes));
+                }
                 if run.before.is_some() {
                     digest_into(ctx, run, &mut value);
                 }
-                value
+                Ok(value)
             }),
             Err(error) => Err(error),
         };
@@ -1777,6 +1827,14 @@ return { step };
                 Some(value) => value.to_json().unwrap_or(Value::Null),
             };
             let location = program_location(call.location());
+            // An animated property written without a keyframe must fail before the file is
+            // touched: session.save writes nothing, and an atomic run rolls back cleanly.
+            if cmd == "session.save"
+                && let Err(writes) = rna::check_animated_writes()
+            {
+                let value = Err(animated_writes_value(&cmd, &writes));
+                return psychoscript::Returned::Pending(Box::pin(std::future::ready(value)));
+            }
             let result = with_session(|ctx, _| {
                 if crate::handlers::jobs::is_cancelled() {
                     return Err(cancelled());
@@ -2212,6 +2270,36 @@ return { step };
         HostValue::Error(Box::new(thrown))
     }
 
+    /// Properties an earlier write overrode that an F-curve still animates, as the details both
+    /// a script's error and a failed run carry.
+    fn animated_writes_details(json: &str) -> Value {
+        let properties = serde_json::from_str::<Value>(json)
+            .ok()
+            .filter(Value::is_array)
+            .unwrap_or_else(|| json!([]));
+        json!({"code": "RNA_ANIMATED", "properties": properties})
+    }
+
+    /// The Error a script sees when it writes over an animated property it does not keyframe.
+    fn animated_writes_value(cmd: &str, writes: &rna::AnimatedWrites) -> HostValue {
+        let thrown = HostError::new(format!("{cmd}: {}", writes.error.message))
+            .with_field("code", "RNA_ANIMATED")
+            .with_field(
+                "details",
+                HostValue::from_json(&animated_writes_details(&writes.details)),
+            )
+            .with_field("command", cmd);
+        HostValue::Error(Box::new(thrown))
+    }
+
+    /// A run that leaves animated properties overwritten is a script failure: the message names
+    /// them, and an atomic run rolls back to before it.
+    fn animated_writes_error(writes: &rna::AnimatedWrites) -> CommandError {
+        CommandError::new(ErrorCode::ScriptError, writes.error.message.clone())
+            .with_details(animated_writes_details(&writes.details))
+            .with_hint("Call keyframe_insert() for each property after writing it (or edit or remove its F-curve), then run again.")
+    }
+
     // --- RNA binding: host functions over blender_sys::rna, working on the program's values in
     // place (HostFunction::direct). They run on this thread, Blender's: offload is off, so the
     // program never computes elsewhere.
@@ -2219,7 +2307,7 @@ return { step };
     type Direct = for<'a> fn(&mut HostCtx<'a>, Args<'a>) -> Result<Val<'a>, Val<'a>>;
 
     fn rna_functions() -> HostValue {
-        let functions: [(&str, Direct); 22] = [
+        let functions: [(&str, Direct); 32] = [
             ("pg", rna_idprop_get),
             ("ps", rna_idprop_set),
             ("pk", rna_idprop_keys),
@@ -2242,6 +2330,16 @@ return { step };
             ("call", rna_call),
             ("foreach", rna_foreach),
             ("kf", rna_keyframe_insert),
+            ("idd", rna_id_data),
+            ("links", rna_socket_links),
+            ("drvadd", rna_driver_add),
+            ("drvrem", rna_driver_remove),
+            ("kfd", rna_keyframe_delete),
+            ("uiu", rna_idprop_ui_update),
+            ("uig", rna_idprop_ui_get),
+            ("uic", rna_idprop_ui_clear),
+            ("ipset", rna_is_property_set),
+            ("pr", rna_path_resolve),
         ];
         HostValue::Object(
             functions
@@ -2256,7 +2354,8 @@ return { step };
                             // Skipped steps' checkpoint first; the pre-run state before a write.
                             let write = match name {
                                 "global" | "type" => None,
-                                "set" | "seti" | "call" | "kf" | "ps" => Some(true),
+                                "set" | "seti" | "call" | "kf" | "ps" | "drvadd" | "drvrem"
+                                | "kfd" | "uiu" | "uic" => Some(true),
                                 "op" => Some(!args.get(1).is_null()),
                                 "lib" => {
                                     Some(cx.text(args.get(0)).as_deref() == Some("asset.load"))
@@ -2335,6 +2434,15 @@ return { step };
                     .numbers()
                     .iter()
                     .map(|n| Val::bool(*n != 0.0))
+                    .collect();
+                cx.array(&items)
+            }
+            // A function's several outputs: an array, each item converted as a lone result
+            // (no nested tuples).
+            rna::TUPLE => {
+                let items: Vec<Val<'a>> = rna::tuple_data()
+                    .iter()
+                    .map(|item| out_value(cx, item))
                     .collect();
                 cx.array(&items)
             }
@@ -2715,6 +2823,88 @@ return { step };
         let frame = args.get(3).as_f64();
         shim(cx, rna::keyframe_insert(h, &path, index, frame))?;
         Ok(Val::bool(true))
+    }
+
+    /// bpy_struct.id_data: the ID a struct belongs to (null when it has none).
+    fn rna_id_data<'a>(cx: &mut HostCtx<'a>, args: Args<'a>) -> Result<Val<'a>, Val<'a>> {
+        let h = number(cx, &args, 0)?;
+        let value = shim(cx, rna::id_data(h))?;
+        Ok(out_value(cx, &value))
+    }
+
+    /// NodeSocket.links: a TUPLE of NodeLink handles, as the prelude's links getter wraps them.
+    fn rna_socket_links<'a>(cx: &mut HostCtx<'a>, args: Args<'a>) -> Result<Val<'a>, Val<'a>> {
+        let h = number(cx, &args, 0)?;
+        let value = shim(cx, rna::socket_links(h))?;
+        Ok(out_value(cx, &value))
+    }
+
+    /// bpy_struct.driver_add: one FCurve handle, or an array of them for index -1 on an array.
+    fn rna_driver_add<'a>(cx: &mut HostCtx<'a>, args: Args<'a>) -> Result<Val<'a>, Val<'a>> {
+        let h = number(cx, &args, 0)?;
+        let path = text_arg(cx, &args, 1)?;
+        let index = args.get(2).as_f64().unwrap_or(-1.0) as i32;
+        let value = shim(cx, rna::driver_add(h, &path, index))?;
+        Ok(out_value(cx, &value))
+    }
+
+    fn rna_driver_remove<'a>(cx: &mut HostCtx<'a>, args: Args<'a>) -> Result<Val<'a>, Val<'a>> {
+        let h = number(cx, &args, 0)?;
+        let path = text_arg(cx, &args, 1)?;
+        let index = args.get(2).as_f64().unwrap_or(-1.0) as i32;
+        Ok(Val::bool(shim(cx, rna::driver_remove(h, &path, index))?))
+    }
+
+    /// bpy_struct.keyframe_delete: whether a keyframe was deleted.
+    fn rna_keyframe_delete<'a>(cx: &mut HostCtx<'a>, args: Args<'a>) -> Result<Val<'a>, Val<'a>> {
+        let h = number(cx, &args, 0)?;
+        let path = text_arg(cx, &args, 1)?;
+        let index = args.get(2).as_f64().unwrap_or(-1.0) as i32;
+        let frame = args.get(3).as_f64();
+        Ok(Val::bool(shim(
+            cx,
+            rna::keyframe_delete(h, &path, index, frame),
+        )?))
+    }
+
+    fn rna_idprop_ui_update<'a>(cx: &mut HostCtx<'a>, args: Args<'a>) -> Result<Val<'a>, Val<'a>> {
+        let h = number(cx, &args, 0)?;
+        let key = text_arg(cx, &args, 1)?;
+        let spec = text_arg(cx, &args, 2)?;
+        shim(cx, rna::idprop_ui_update(h, &key, &spec))?;
+        Ok(Val::undefined())
+    }
+
+    /// id_properties_ui(key).as_dict(): its UI data as a JSON object.
+    fn rna_idprop_ui_get<'a>(cx: &mut HostCtx<'a>, args: Args<'a>) -> Result<Val<'a>, Val<'a>> {
+        let h = number(cx, &args, 0)?;
+        let key = text_arg(cx, &args, 1)?;
+        let json = shim(cx, rna::idprop_ui_get(h, &key))?;
+        Ok(cx.string(&json))
+    }
+
+    fn rna_idprop_ui_clear<'a>(cx: &mut HostCtx<'a>, args: Args<'a>) -> Result<Val<'a>, Val<'a>> {
+        let h = number(cx, &args, 0)?;
+        let key = text_arg(cx, &args, 1)?;
+        shim(cx, rna::idprop_ui_clear(h, &key))?;
+        Ok(Val::undefined())
+    }
+
+    fn rna_is_property_set<'a>(cx: &mut HostCtx<'a>, args: Args<'a>) -> Result<Val<'a>, Val<'a>> {
+        let h = number(cx, &args, 0)?;
+        let name = text_arg(cx, &args, 1)?;
+        Ok(Val::bool(shim(cx, rna::is_property_set(h, &name))?))
+    }
+
+    /// struct.path_resolve(path, coerce): [is a handle, the value], so the prelude can wrap a
+    /// struct result and leave a number, string or array alone.
+    fn rna_path_resolve<'a>(cx: &mut HostCtx<'a>, args: Args<'a>) -> Result<Val<'a>, Val<'a>> {
+        let h = number(cx, &args, 0)?;
+        let path = text_arg(cx, &args, 1)?;
+        let coerce = args.get(2).as_bool().unwrap_or(true);
+        let value = shim(cx, rna::path_resolve(h, &path, coerce))?;
+        let items = [Val::bool(value.tag == rna::HANDLE), out_value(cx, &value)];
+        Ok(cx.array(&items))
     }
 
     fn finish(
