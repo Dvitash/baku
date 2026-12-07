@@ -441,3 +441,51 @@ fn script_threads_are_reused() {
     assert!(threads <= 3, "{threads} script threads");
 }
 
+/// JavaScript writes 2.0 as 2: a FLOAT RNA property, an existing FLOAT custom property, float
+/// node sockets (material and geometry-node defaults) and a Geometry Nodes modifier's float input
+/// stay FLOAT (sockets and inputs are written through their typed RNA), a new custom property is
+/// FLOAT only with type FLOAT (INT otherwise). No command writes mesh attributes from values.
+#[test]
+fn whole_numbers_keep_float_properties_float() {
+    shared_engine(false, |eng| {
+        let mut s = Session::new(eng);
+        s.ok("object.create", json!({"type": "empty", "name": "Num"}));
+        s.ok(
+            "object.set",
+            json!({"name": "Num", "custom_props": {"f": 0.5}}),
+        );
+        let out = s
+            .script(
+                "await ba.rna.set({path: 'objects[\"Num\"].empty_display_size', value: 2.0});\n\
+                 await ba.rna.set({path: 'objects[\"Num\"][\"f\"]', value: 2.0});\n\
+                 await ba.object.set({name: 'Num', custom_props: {g: {value: 2.0, type: 'FLOAT'}, n: 2.0}});\n\
+                 await ba.object.set({name: 'Num', custom_props: {f: 3.0}});\n\
+                 const t = async (p) => (await ba.rna.get({path: 'objects[\"Num\"]' + p})).rna_type;\n\
+                 return [await t('.empty_display_size'), await t('[\"f\"]'), await t('[\"g\"]'), await t('[\"n\"]')];",
+            )
+            .expect("script");
+        assert_eq!(
+            out["result"],
+            json!(["FLOAT", "FLOAT", "FLOAT", "INT"]),
+            "{out}"
+        );
+        let props = s.ok("scene.object_inspect", json!({"name": "Num"}))["custom_props"].clone();
+        assert_eq!(
+            props["f"],
+            json!({"type": "FLOAT", "value": 3.0}),
+            "{props}"
+        );
+        assert_eq!(
+            props["g"],
+            json!({"type": "FLOAT", "value": 2.0}),
+            "{props}"
+        );
+        let err = s
+            .call(
+                "object.set",
+                json!({"name": "Num", "custom_props": {"h": {"value": 2.5, "type": "INT"}}}),
+            )
+            .expect_err("INT needs a whole number");
+        assert_eq!(err.code.as_str(), "VALIDATION_ERROR", "{err:?}");
+    });
+}

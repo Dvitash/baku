@@ -1243,6 +1243,23 @@ struct CustomProp {
     numeric_fast: bool,
 }
 
+/// A custom property value with an explicit `type`: FLOAT keeps a whole number such as 2 (all a
+/// script's 2.0 is once it is JSON) a float, INT needs a whole number.
+fn typed_number(key: &str, ty: &Value, value: &Value) -> Result<Value, CommandError> {
+    let number = value.as_f64();
+    match (ty.as_str(), number) {
+        (Some("FLOAT"), Some(v)) => Ok(json!(v)),
+        (Some("INT"), Some(v)) if v.fract() == 0.0 && v.abs() < 2_147_483_648.0 => {
+            Ok(json!(v as i64))
+        }
+        _ => Err(validation(format!(
+            "Custom property '{key}': type must be \"FLOAT\" or \"INT\" with a number value (a whole one for INT)"
+        ))
+        .with_hint("Example: {\"lift\": {\"value\": 2, \"type\": \"FLOAT\"}}.")
+        .with_details(json!({"key": key, "type": ty, "value": value}))),
+    }
+}
+
 fn plan_custom_props(props: &Value) -> Result<Vec<CustomProp>, CommandError> {
     let obj = props.as_object().ok_or_else(|| {
         validation("'custom_props' must be an object of name -> value").with_hint(
@@ -1263,9 +1280,13 @@ fn plan_custom_props(props: &Value) -> Result<Vec<CustomProp>, CommandError> {
                     .unwrap_or(Value::Null);
                 let meta: serde_json::Map<String, Value> = map
                     .iter()
-                    .filter(|(k, _)| k.as_str() != "value")
+                    .filter(|(k, _)| k.as_str() != "value" && k.as_str() != "type")
                     .map(|(k, v)| (k.clone(), v.clone()))
                     .collect();
+                let value = match map.get("type") {
+                    None => value,
+                    Some(ty) => typed_number(key, ty, &value)?,
+                };
                 (value, Value::Object(meta))
             } else {
                 (raw.clone(), json!({}))
