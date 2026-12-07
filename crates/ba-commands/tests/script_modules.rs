@@ -41,7 +41,10 @@ impl<'a> Session<'a> {
     }
 
     fn run(&mut self, root: &Path, code: &str) -> Result<Value, CommandError> {
-        self.call("script.run", json!({"code": code, "module_paths": [root]}))
+        self.call(
+            "script.run",
+            json!({"code": code, "module_paths": [root], "detail": true}),
+        )
     }
 }
 
@@ -95,16 +98,19 @@ fn import_chain_errors_cache_and_isolation() {
             .run(&root, "import seven, { a } from 'a.js';\nimport * as c from './c.js';\nreturn [a(), seven, c.twice(5)];")
             .unwrap();
         assert_eq!(cold["result"], json!(["ab42", 7, 10]), "{cold}");
-        assert_eq!(cold["modules"]["loaded"], json!(3), "{cold}");
+        assert_eq!(cold["detail"]["modules"]["loaded"], json!(3), "{cold}");
         // Warm: compiled modules come from the cache.
         let warm = s
             .run(&root, "import { a } from 'a.js';\nreturn a();")
             .unwrap();
         assert_eq!(
-            warm["modules"]["cache_hits"], warm["modules"]["loaded"],
+            warm["detail"]["modules"]["cache_hits"], warm["detail"]["modules"]["loaded"],
             "{warm}"
         );
-        println!("modules cold {} warm {}", cold["modules"], warm["modules"]);
+        println!(
+            "modules cold {} warm {}",
+            cold["detail"]["modules"], warm["detail"]["modules"]
+        );
 
         // A runtime error inside a module names the module, line and column.
         let err = s
@@ -126,7 +132,7 @@ fn import_chain_errors_cache_and_isolation() {
             .run(&root, "import { twice } from 'c.js';\nreturn twice(2);")
             .unwrap();
         assert_eq!(out["result"], json!(6), "{out}");
-        assert_eq!(out["modules"]["cache_hits"], json!(0), "{out}");
+        assert_eq!(out["detail"]["modules"]["cache_hits"], json!(0), "{out}");
 
         // A syntax error in a module names its file and line.
         fs::write(

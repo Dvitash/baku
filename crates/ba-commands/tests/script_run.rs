@@ -67,24 +67,26 @@ fn calls_commands_reports_calls_and_errors(eng: &BlenderEngine) {
         "script.run",
         json!({
             "code": "for (const [i, name] of params.names.entries()) {\n  await ba.object.create({type: 'cube', name, location: [i * 2, 0, 0]});\n}\nconst scene = await ba.scene.inspect({type_filter: ['MESH']});\nconsole.log('meshes', scene.objects.length);\nreturn scene.objects.map(o => [o.name, o.location[0]]);",
-            "params": {"names": ["A", "B", "C"]}
+            "params": {"names": ["A", "B", "C"]},
+            "detail": true
         }),
     );
     let result = out["result"].as_array().expect("result array");
     assert!(result.contains(&json!(["C", 4])), "{out}");
     assert_eq!(
-        out["logs"],
+        out["detail"]["logs"],
         json!([format!("meshes {}", result.len())]),
         "{out}"
     );
-    assert_eq!(out["calls"]["count"], json!(4), "{out}");
+    assert_eq!(out["summary"]["calls"], json!(4), "{out}");
+    assert_eq!(out["detail"]["calls"]["count"], json!(4), "{out}");
     assert_eq!(
-        out["calls"]["commands"]["object.create"]["count"],
+        out["detail"]["calls"]["commands"]["object.create"]["count"],
         json!(3),
         "{out}"
     );
     assert_eq!(
-        out["calls"]["commands"]["scene.inspect"]["errors"],
+        out["detail"]["calls"]["commands"]["scene.inspect"]["errors"],
         json!(0),
         "{out}"
     );
@@ -107,10 +109,7 @@ fn calls_commands_reports_calls_and_errors(eng: &BlenderEngine) {
     );
     assert_eq!(out["first_error"]["code"], json!("NOT_FOUND"), "{out}");
     assert_eq!(out["first_error"]["line"], json!(3), "{out}");
-    assert_eq!(
-        out["calls"]["commands"]["scene.object_inspect"]["errors"],
-        json!(1)
-    );
+    assert_eq!(out["summary"]["errors"], json!(1), "{out}");
 
     // Validation errors are the socket's: unknown parameter, wrong type.
     let out = s
@@ -128,8 +127,8 @@ fn calls_commands_reports_calls_and_errors(eng: &BlenderEngine) {
     assert!(err.fix_hint.is_some(), "{err:?}");
     let details = err.details.clone().expect("details");
     assert_eq!(details["line"], json!(2), "{err:?}");
-    assert_eq!(details["logs"], json!(["before"]), "{err:?}");
-    assert_eq!(details["calls"]["count"], json!(1), "{err:?}");
+    assert_eq!(details["logs_tail"], json!(["before"]), "{err:?}");
+    assert_eq!(details["summary"]["calls"], json!(1), "{err:?}");
 
     // The program's own errors: SCRIPT_ERROR; syntax the VM refuses: VALIDATION_ERROR.
     let err = s
@@ -207,11 +206,7 @@ fn calls_commands_reports_calls_and_errors(eng: &BlenderEngine) {
         json!({"object": "Bulk", "vertices": 5, "polygons": 2}),
         "{out}"
     );
-    assert_eq!(
-        out["calls"]["commands"]["bulk.mesh_upload"]["count"],
-        json!(1),
-        "{out}"
-    );
+    assert_eq!(out["summary"]["calls"], json!(3), "{out}");
     let err = s
         .script("await bulk.mesh_upload({object: 'Bulk', positions: new Float32Array([0, 0, 0]), face_vertices: new Int32Array([0, 1, 2]), face_sizes: new Int32Array([3])})")
         .expect_err("index out of range");
@@ -374,7 +369,7 @@ fn concurrent_scripts_share_one_engine() {
     for worker in workers {
         let out = worker.join().expect("worker");
         assert_eq!(out["result"], json!(10), "{out}");
-        assert_eq!(out["calls"]["count"], json!(11), "{out}");
+        assert_eq!(out["summary"]["calls"], json!(11), "{out}");
     }
 }
 
@@ -384,11 +379,30 @@ fn concurrent_scripts_share_one_engine() {
 fn timeout_during_calls_leaves_the_engine_serving() {
     shared_engine(false, |eng| {
         let mut s = Session::new(eng);
+        let meshes = "return (await ba.scene.inspect({type_filter: ['MESH']})).objects.length";
+        // Atomic by default: the timed-out run's cubes are rolled back.
+        let err = s
+            .call(
+                "script.run",
+                json!({"code": "while (true) await ba.object.create({type: 'cube'});", "timeout_ms": 150}),
+            )
+            .expect_err("timeout");
+        assert_eq!(err.code.as_str(), "TIMEOUT", "{err:?}");
+        assert_eq!(
+            err.details.as_ref().unwrap()["rolled_back"],
+            json!(true),
+            "{err:?}"
+        );
+        assert_eq!(
+            s.ok("script.run", json!({"code": meshes}))["result"],
+            json!(0)
+        );
+        // atomic: false keeps them.
         for _ in 0..5 {
             let err = s
                 .call(
                     "script.run",
-                    json!({"code": "while (true) await ba.object.create({type: 'cube'});", "timeout_ms": 150}),
+                    json!({"code": "while (true) await ba.object.create({type: 'cube'});", "timeout_ms": 150, "atomic": false}),
                 )
                 .expect_err("timeout");
             assert_eq!(err.code.as_str(), "TIMEOUT", "{err:?}");

@@ -1,0 +1,313 @@
+//! script.run's script layer: confined text files (fs), the digest a run returns (what changed,
+//! problems with fixes, files) and failures that say where and what to do next.
+#![cfg(feature = "script")]
+
+use ba_commands::{HandlerRegistry, SessionState};
+use ba_protocol::{BaConfig, CommandError};
+use ba_spec::SpecRegistry;
+use blender_sys::{BlenderEngine, shared_engine};
+use serde_json::{Value, json};
+use std::fs;
+use std::path::{Path, PathBuf};
+
+struct Session<'a> {
+    eng: &'a BlenderEngine,
+    handlers: HandlerRegistry,
+    specs: SpecRegistry,
+    state: SessionState,
+    cfg: BaConfig,
+}
+
+impl<'a> Session<'a> {
+    fn new(eng: &'a BlenderEngine) -> Self {
+        let mut session = Self {
+            eng,
+            handlers: HandlerRegistry::new(),
+            specs: SpecRegistry::load_all(),
+            state: SessionState::new("teartest-script-fs"),
+            cfg: BaConfig::default(),
+        };
+        session.state.python_calls.log = std::env::temp_dir()
+            .join(format!("ba-script-fs-{}", std::process::id()))
+            .join("python-calls.jsonl");
+        session.ok("session.reset", json!({}));
+        session
+    }
+
+    fn call(&mut self, cmd: &str, params: Value) -> Result<Value, CommandError> {
+        self.handlers.dispatch(
+            cmd,
+            &params,
+            self.eng,
+            &mut self.state,
+            &mut self.cfg,
+            &self.specs,
+        )
+    }
+
+    fn ok(&mut self, cmd: &str, params: Value) -> Value {
+        self.call(cmd, params.clone())
+            .unwrap_or_else(|e| panic!("{cmd} {params} failed: {e:?}"))
+    }
+}
+
+fn temp_dir(name: &str) -> PathBuf {
+    let dir = std::env::temp_dir().join(format!("ba-script-fs-{}-{name}", std::process::id()));
+    let _ = fs::remove_dir_all(&dir);
+    fs::create_dir_all(&dir).unwrap();
+    fs::canonicalize(&dir).unwrap()
+}
+
+fn leftovers(dir: &Path) -> Vec<String> {
+    fs::read_dir(dir)
+        .unwrap()
+        .filter_map(Result::ok)
+        .map(|e| e.file_name().to_string_lossy().into_owned())
+        .filter(|n| n.ends_with(".tmp"))
+        .collect()
+}
+
+#[test]
+fn fs_reads_writes_and_lists_text_inside_the_roots_only() {
+    shared_engine(false, |eng| {
+        let mut s = Session::new(eng);
+        let base = temp_dir("roots");
+        let (root, kit, outside) = (base.join("prod"), base.join("kit"), base.join("outside"));
+        for dir in [&root, &kit.join("lib"), &outside] {
+            fs::create_dir_all(dir).unwrap();
+        }
+        fs::write(root.join("spec.json"), r#"{"shots": 3}"#).unwrap();
+        fs::write(kit.join("lib/card.md"), "# card\n").unwrap();
+        fs::write(outside.join("secret.txt"), "no").unwrap();
+        fs::write(root.join("blob.bin"), [0xff, 0xfe, 0x00]).unwrap();
+        std::os::unix::fs::symlink(&outside, root.join("link")).unwrap();
+        std::os::unix::fs::symlink(outside.join("secret.txt"), root.join("secret-link.txt"))
+            .unwrap();
+        let run = |s: &mut Session<'_>, code: &str| {
+            s.call(
+                "script.run",
+                json!({"code": code, "root": root, "module_paths": [kit]}),
+            )
+        };
+
+        // Read the spec, write a report (parents created), list, read a module path's file.
+        let out = run(
+            &mut s,
+            "const spec = JSON.parse(fs.read('spec.json'));
+const path = fs.write('out/report.json', JSON.stringify({shots: spec.shots, ok: true}));
+return {path, back: JSON.parse(fs.read('out/report.json')), list: fs.list(), out: fs.list('out'),
+  card: fs.read('lib/card.md'), has: [fs.exists('spec.json'), fs.exists('nope.txt'), fs.exists('lib/card.md')]};",
+        )
+        .unwrap();
+        let report = root.join("out/report.json");
+        assert_eq!(out["result"]["path"], json!(report), "{out}");
+        assert_eq!(
+            out["result"]["back"],
+            json!({"shots": 3, "ok": true}),
+            "{out}"
+        );
+        assert_eq!(
+            out["result"]["list"],
+            json!(["blob.bin", "link/", "out/", "secret-link.txt", "spec.json"]),
+            "{out}"
+        );
+        assert_eq!(out["result"]["out"], json!(["report.json"]), "{out}");
+        assert_eq!(out["result"]["card"], json!("# card\n"), "{out}");
+        assert_eq!(out["result"]["has"], json!([true, false, true]), "{out}");
+        assert_eq!(
+            out["files"],
+            json!([report]),
+            "written files are listed: {out}"
+        );
+
+        // Overwriting is atomic: the new text replaces the old, no temporary file stays.
+        run(&mut s, "fs.write('out/report.json', 'second');").unwrap();
+        assert_eq!(fs::read_to_string(&report).unwrap(), "second");
+        assert!(leftovers(&root.join("out")).is_empty());
+        let err = run(&mut s, "fs.write('out', 'x');").unwrap_err();
+        assert!(err.message.contains("is a directory"), "{err:?}");
+        assert!(leftovers(&root).is_empty());
+
+        // Writes go under root only: a module path's file is never written.
+        run(&mut s, "fs.write('lib/card.md', 'mine');").unwrap();
+        assert_eq!(
+            fs::read_to_string(kit.join("lib/card.md")).unwrap(),
+            "# card\n"
+        );
+        assert_eq!(
+            fs::read_to_string(root.join("lib/card.md")).unwrap(),
+            "mine"
+        );
+
+        // Refused: absolute paths, '..' above the root, symlinks leading out, non-text.
+        for (code, needle) in [
+            ("fs.read('/etc/hostname')", "absolute paths are refused"),
+            (
+                &*format!("fs.read('{}')", outside.join("secret.txt").display()),
+                "absolute paths are refused",
+            ),
+            ("fs.read('../outside/secret.txt')", "leaves the root"),
+            ("fs.write('a/../../outside/x.txt', 'x')", "leaves the root"),
+            ("fs.read('link/secret.txt')", "outside the root"),
+            ("fs.write('link/new.txt', 'x')", "outside the root"),
+            ("fs.read('secret-link.txt')", "outside the root"),
+            ("fs.list('link')", "outside the root"),
+            ("fs.read('blob.bin')", "not UTF-8"),
+            ("fs.write('x.txt', 42)", "text is a string"),
+        ] {
+            let err = run(
+                &mut s,
+                &format!(
+                    "try {{ {code}; return 'allowed' }} catch (e) {{ return [e.code, e.message] }}"
+                ),
+            )
+            .unwrap();
+            assert_eq!(err["result"][0], json!("VALIDATION_ERROR"), "{code}: {err}");
+            assert!(
+                err["result"][1].as_str().unwrap().contains(needle),
+                "{code}: {err}"
+            );
+        }
+        assert!(!outside.join("new.txt").exists() && !outside.join("x.txt").exists());
+        let missing = run(
+            &mut s,
+            "try { fs.read('nope.txt') } catch (e) { return e.code }",
+        )
+        .unwrap();
+        assert_eq!(missing["result"], json!("NOT_FOUND"), "{missing}");
+
+        // Without root nothing is writable; module paths stay readable.
+        let out = s
+            .call(
+                "script.run",
+                json!({"code": "const card = fs.read('lib/card.md');\ntry { fs.write('x.txt', 'x') } catch (e) { return [card, e.message] }", "module_paths": [kit]}),
+            )
+            .unwrap();
+        assert_eq!(out["result"][0], json!("# card\n"), "{out}");
+        assert!(
+            out["result"][1].as_str().unwrap().contains("no root"),
+            "{out}"
+        );
+        let err = s
+            .call("script.run", json!({"code": "1", "root": "relative/dir"}))
+            .unwrap_err();
+        assert_eq!(err.code.as_str(), "VALIDATION_ERROR", "{err:?}");
+
+        // The cap on a file is config.script_max_source_bytes.
+        s.cfg.script_max_source_bytes = 200;
+        let err = run(
+            &mut s,
+            "try { fs.write('big.txt', 'x'.repeat(300)) } catch (e) { return e.message }",
+        )
+        .unwrap();
+        assert!(
+            err["result"]
+                .as_str()
+                .unwrap()
+                .contains("script_max_source_bytes"),
+            "{err}"
+        );
+        assert!(!root.join("big.txt").exists());
+        let _ = fs::remove_dir_all(&base);
+    });
+}
+
+#[test]
+fn a_run_returns_what_changed_and_the_problems_with_fixes() {
+    shared_engine(false, |eng| {
+        let mut s = Session::new(eng);
+        s.ok("object.create", json!({"type": "empty", "name": "Before"}));
+
+        // A read-only run has nothing to report.
+        let out = s.ok(
+            "script.run",
+            json!({"code": "return (await ba.scene.inspect({})).objects.length"}),
+        );
+        assert!(
+            out.get("changed").is_none() && out.get("problems").is_none(),
+            "{out}"
+        );
+
+        // A run that adds objects (one with a zero scale) says so, with the problem's fix.
+        let out = s.ok(
+            "script.run",
+            json!({"code": "for (const name of ['A', 'B']) await ba.object.create({type: 'cube', name});\nawait ba.object.transform({name: 'A', scale: [0, 1, 1]});\nawait ba.object.transform({name: 'Before', location: [1, 0, 0]});\nreturn 'built'"}),
+        );
+        let objects = &out["changed"]["objects"];
+        assert_eq!(objects["added"], json!(2), "{out}");
+        assert_eq!(objects["added_names"], json!(["A", "B"]), "{out}");
+        assert_eq!(objects["changed_names"], json!(["Before"]), "{out}");
+        let problems = &out["problems"];
+        // Only notes here (zero scale, no material), so they lead.
+        assert_eq!(problems["errors"], json!(0), "{out}");
+        assert!(problems["info"].as_u64().unwrap() >= 1, "{out}");
+        let zero = problems["top"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|p| p["code"] == "zero_scale")
+            .unwrap_or_else(|| panic!("zero_scale in {out}"));
+        assert_eq!(zero["object"], json!("A"), "{out}");
+        assert!(
+            zero["message"].as_str().unwrap().contains("hide_render"),
+            "{out}"
+        );
+        println!("digest: {}", out);
+    });
+}
+
+#[test]
+fn a_failure_names_the_step_and_a_fixed_re_run_resumes_there() {
+    shared_engine(false, |eng| {
+        let mut s = Session::new(eng);
+        let code = |broken: bool| {
+            format!(
+                "await ba.step('base', async () => {{ await ba.object.create({{type: 'empty', name: 'Base'}}); }});
+await ba.step('props', async () => {{
+  await ba.object.create({{type: 'empty', name: 'Prop'}});
+  await ba.object.transform({{name: '{}', location: [0, 0, 1]}});
+}});
+return 'done';",
+                if broken { "Prp" } else { "Prop" }
+            )
+        };
+        let err = s
+            .call("script.run", json!({"code": code(true)}))
+            .unwrap_err();
+        assert_eq!(err.code.as_str(), "NOT_FOUND", "{err:?}");
+        assert!(err.message.starts_with("<program>:4:"), "{err:?}");
+        assert!(err.message.contains("(step 'props')"), "{err:?}");
+        let hint = err.fix_hint.clone().unwrap();
+        assert!(hint.contains("resumes at step 'props'"), "{err:?}");
+        assert!(hint.contains("rolled back"), "{err:?}");
+        assert_eq!(
+            err.message.lines().count() + hint.lines().count(),
+            2,
+            "{err:?}"
+        );
+        let details = err.details.clone().unwrap();
+        assert_eq!(details["step"], json!("props"), "{err:?}");
+        assert_eq!(details["rolled_back"], json!(true), "{err:?}");
+
+        // The fix is one edit and one re-run: 'base' comes from its checkpoint.
+        let out = s.ok("script.run", json!({"code": code(false)}));
+        assert_eq!(out["summary"]["steps_skipped"], json!(1), "{out}");
+        assert_eq!(out["summary"]["steps_run"], json!(1), "{out}");
+        assert_eq!(out["changed"]["objects"]["added"], json!(2), "{out}");
+
+        // atomic: false keeps the changes up to the failure and says what they were.
+        s.ok("session.reset", json!({}));
+        let err = s
+            .call(
+                "script.run",
+                json!({"code": "await ba.object.create({type: 'empty', name: 'Kept'});\nthrow new Error('stop');", "atomic": false}),
+            )
+            .unwrap_err();
+        let details = err.details.unwrap();
+        assert_eq!(
+            details["changed"]["objects"]["added_names"],
+            json!(["Kept"]),
+            "{details}"
+        );
+    });
+}

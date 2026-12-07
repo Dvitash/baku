@@ -30,7 +30,28 @@ program sees:
 - `bulk.mesh_upload({object, positions: Float32Array, face_vertices: Int32Array,
   face_sizes: Int32Array, smooth?})`: typed arrays into `ba_mesh_upload` without JSON.
 - `params` (the caller's object) and `console` (lines returned in `logs`).
-- Nothing else: no file system, network, process, timers, `eval`/`Function`, imports.
+- `fs.read/write/list/exists`: UTF-8 text files under the `root` param (read and write) and
+  the module paths (read only), by relative path, refused outside them like imports; writes are
+  atomic (temporary file + rename) and listed in `files`.
+- `ba.step(name, fn, inputs?)`: runs `fn(inputs)` and checkpoints the scene in RAM (a .blend in
+  the session's shm dir), keyed by the previous step's key, the name, `String(fn)`, the inputs'
+  JSON and the imported module files. A re-run skips steps whose key has a checkpoint (their
+  recorded value comes back; the scene is restored lazily, before the next call that needs it)
+  and resumes at the first changed or failed step. At most 64 checkpoints or 4 GiB per session,
+  least recently used first out. Restoring a checkpoint replaces Blender's data (file open), so
+  D/C handles taken before skipped steps fail after them ("has been removed", with a hint): take
+  handles inside steps or after them. Re-resolving handles by name would need the RNA shim.
+- Atomic: the scene is saved in RAM before the run's first change; a failing run is rolled back
+  to it unless `atomic: false`.
+- Nothing else: no network, process, timers, `eval`/`Function`, other files.
+
+Since stage 4 the result is compact: `{summary: {calls, errors, logs, elapsed_ms, steps_run?,
+steps_skipped?}, result, result_truncated?, truncated, changed?, problems?, warnings?, files?,
+first_error?}`; the return value is cut past `max_result_bytes` (8 KiB) unless
+`full_result: true`, and `detail: true` adds logs, per-command calls, steps and modules.
+`changed` and `problems` come from the scene digest diff and scene.validate's facts for runs
+that changed the scene. Errors are one line `file:line:col (step 'x'): message` plus one hint
+line (the fix, "re-run resumes at step 'x'", "rolled back"). Before stage 4:
 
 The result is `{result, logs, truncated, calls: {count, elapsed_ms, commands: {name:
 {count, errors, elapsed_ms}}}, first_error?, elapsed_ms}`. `first_error` is the first failing call

@@ -72,7 +72,7 @@ fn client_scenario(socket: &Path) {
         json!({"code": "for (let i = 0; i < 20; i++) await ba.object.create({type: 'empty', name: 'E' + i});\nreturn (await ba.scene.inspect({})).objects.length"}),
     );
     assert_eq!(out["result"], json!(20), "{out}");
-    assert_eq!(out["calls"]["count"], json!(21), "{out}");
+    assert_eq!(out["summary"]["calls"], json!(21), "{out}");
     // The objects persist in the session after the script.
     let scene = ok(&mut stream, "scene.object_inspect", json!({"name": "E19"}));
     assert_eq!(scene["name"], json!("E19"));
@@ -160,7 +160,7 @@ fn concurrent_clients(socket: &Path) {
                         }),
                     );
                     assert_eq!(out["result"], json!(10), "{out}");
-                    assert_eq!(out["calls"]["count"], json!(11), "{out}");
+                    assert_eq!(out["summary"]["calls"], json!(11), "{out}");
                 }
             })
         })

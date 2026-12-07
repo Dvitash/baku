@@ -315,6 +315,18 @@ pub struct Stats {
     pub loaded: u64,
     pub cache_hits: u64,
     pub compile_ms: f64,
+    /// Order-independent hash of every module file loaded (path, size, mtime): part of a
+    /// ba.step's key, so editing an imported module re-runs the steps.
+    pub fingerprint: u64,
+}
+
+fn file_hash(path: &Path, size: u64, modified: Option<SystemTime>) -> u64 {
+    use std::hash::{Hash, Hasher};
+    let mut h = std::collections::hash_map::DefaultHasher::new();
+    path.hash(&mut h);
+    size.hash(&mut h);
+    modified.hash(&mut h);
+    h.finish()
 }
 
 /// The compiled module at `path` (canonical), from the cache when the file is unchanged.
@@ -335,6 +347,7 @@ pub fn load(
         let mut s = stats.lock().unwrap_or_else(|e| e.into_inner());
         s.loaded += 1;
         s.cache_hits += 1;
+        s.fingerprint ^= file_hash(path, size, modified);
         return Ok(hit.module.clone());
     }
     if size as usize > max_source_bytes {
@@ -362,6 +375,7 @@ pub fn load(
         let mut s = stats.lock().unwrap_or_else(|e| e.into_inner());
         s.loaded += 1;
         s.compile_ms += started.elapsed().as_secs_f64() * 1000.0;
+        s.fingerprint ^= file_hash(path, size, modified);
     }
     cache().lock().unwrap_or_else(|e| e.into_inner()).insert(
         path.to_path_buf(),
