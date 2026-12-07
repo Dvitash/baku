@@ -1,4 +1,4 @@
-//! python.exec / python.run_file health block: invalid drivers (any datablock, with reason),
+//! python.run_file's health block: invalid drivers (any datablock, with reason),
 //! dependency cycles, missing images, objects without materials, zero scale, datablock counts and
 //! the diff against the previous run; scene.validate reports the same facts. GPU-free.
 
@@ -38,8 +38,19 @@ impl Harness {
         out
     }
 
+    /// Runs `code` as a Python file: the health block belongs to python.run_file.
     fn exec(&mut self, code: &str) -> Value {
-        self.ok("python.exec", json!({"code": code}))
+        self.run(code, json!({}))
+    }
+
+    fn run(&mut self, code: &str, extra: Value) -> Value {
+        let path = std::env::temp_dir().join(format!("ba-python-health-{}.py", std::process::id()));
+        std::fs::write(&path, code).expect("write the script");
+        let mut params = json!({"path": path.to_string_lossy()});
+        for (k, v) in extra.as_object().into_iter().flatten() {
+            params[k] = v.clone();
+        }
+        self.ok("python.run_file", params)
     }
 }
 
@@ -226,17 +237,14 @@ fn python_results_carry_health_and_scene_validate_agrees() {
     );
 
     // Off per call, off by config, and the param wins over the config.
-    let off = h.ok(
-        "python.exec",
-        json!({"code": "result = 1", "health": false}),
-    );
+    let off = h.run("result = 1", json!({"health": false}));
     assert!(off.get("health").is_none(), "{off}");
     h.ok(
         "config.set",
         json!({"values": {"python_health": false}, "persist": false}),
     );
     assert!(h.exec("result = 1").get("health").is_none());
-    let on = h.ok("python.exec", json!({"code": "result = 1", "health": true}));
+    let on = h.run("result = 1", json!({"health": true}));
     assert!(on["health"]["counts"].is_object(), "{on}");
     h.ok(
         "config.set",

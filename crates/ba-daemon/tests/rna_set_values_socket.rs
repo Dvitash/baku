@@ -109,11 +109,12 @@ fn client_scenario(socket: &Path) {
     );
     assert_eq!(error.details.unwrap()["suggested_value"], "x");
 
-    let build = "o = bpy.data.objects.new('E', None)\nbpy.context.scene.collection.objects.link(o)\n\
-                 o['lift'] = 1.0\nd = o.driver_add('location', 0).driver\nv = d.variables.new()\n\
-                 v.name = 'lift'\nv.targets[0].id = o\nv.targets[0].data_path = '[\"lift\"]'\n\
-                 d.expression = 'lift'\nresult = True";
-    let built = call(&mut stream, "python.exec", json!({"code": build}));
+    let build = "const o = D.objects.new('E', null);\nC.scene.collection.objects.link(o);\n\
+                 o['lift'] = 1.0;\n\
+                 await ba.rig.drive({object: 'E', data_path: 'location', index: 0,\n\
+                   expression: 'lift', variables: [{name: 'lift', target: 'E', data_path: '[\"lift\"]'}]});\n\
+                 return true;";
+    let built = call(&mut stream, "script.run", json!({"code": build}));
     assert!(built.ok, "{:?}", built.error);
     let target =
         "objects[\"E\"].animation_data.drivers[0].driver.variables[0].targets[0].data_path";

@@ -112,7 +112,7 @@ fn job_state(client: &SessionClient, id: &str) -> Value {
 /// Cycles on the CPU at a tiny size; samples set how long one frame takes.
 fn scene(samples: u32) -> String {
     format!(
-        "import bpy\nsc = bpy.context.scene\nsc.render.engine = 'CYCLES'\nsc.cycles.device = 'CPU'\nsc.cycles.samples = {samples}\nsc.cycles.use_denoising = False\nsc.render.resolution_x, sc.render.resolution_y, sc.render.resolution_percentage = 64, 36, 100\nsc.frame_start, sc.frame_end = 1, 8"
+        "await ba.render.configure({{engine: 'CYCLES', cycles_device: 'CPU', samples: {samples}, width: 64, height: 36, percentage: 100}});\nawait ba.rna.set({{path: 'scene.cycles.use_denoising', value: false}});\nC.scene.frame_start = 1; C.scene.frame_end = 8;\nreturn true;"
     )
 }
 
@@ -139,8 +139,16 @@ fn two_daemons_share_one_gpu_slot() {
     let b = manager
         .ensure_running(&format!("{PREFIX}-b"))
         .expect("daemon b");
-    call(&a, "python.exec", json!({"code": scene(512)}));
-    call(&b, "python.exec", json!({"code": scene(1)}));
+    call(
+        &a,
+        "script.run",
+        json!({"code": scene(512), "timeout_ms": 120_000}),
+    );
+    call(
+        &b,
+        "script.run",
+        json!({"code": scene(1), "timeout_ms": 120_000}),
+    );
     let out = |name: &str| tmp.0.join(name).to_string_lossy().into_owned();
 
     // Uncontended: the render takes slot 1 at once and reports it; the probe is unknown, so the
@@ -311,7 +319,11 @@ fn pool_workers_render_under_their_sessions_slot() {
     let a = manager
         .ensure_running(&format!("{PREFIX}-pool"))
         .expect("daemon");
-    call(&a, "python.exec", json!({"code": scene(1024)}));
+    call(
+        &a,
+        "script.run",
+        json!({"code": scene(1024), "timeout_ms": 120_000}),
+    );
     call(&a, "pool.scale", json!({"size": 2}));
     let job = call(
         &a,
@@ -408,12 +420,10 @@ fn gpu_daemons_queue_for_one_slot() {
     // a's Cycles GPU sequence holds the slot; b's preview queues until it is done.
     call(
         &a,
-        "python.exec",
-        json!({"code": "sc = bpy.context.scene
-sc.render.engine = 'CYCLES'
-sc.cycles.samples = 2048
-sc.cycles.use_denoising = False
-sc.render.resolution_x, sc.render.resolution_y = 320, 180"}),
+        "script.run",
+        json!({"code": "await ba.render.configure({engine: 'CYCLES', samples: 2048, width: 320, height: 180});
+await ba.rna.set({path: 'scene.cycles.use_denoising', value: false});
+return true;", "timeout_ms": 120_000}),
     );
     let job = call(
         &a,
@@ -482,7 +492,11 @@ fn external_admission_is_per_call() {
     let a = manager
         .ensure_running(&format!("{PREFIX}-ext"))
         .expect("daemon");
-    call(&a, "python.exec", json!({"code": scene(1)}));
+    call(
+        &a,
+        "script.run",
+        json!({"code": scene(1), "timeout_ms": 120_000}),
+    );
     let _held = gpu_slot::try_acquire(&prefix, 1)
         .unwrap()
         .expect("slot free");
@@ -537,7 +551,11 @@ fn external_admission_is_per_call() {
     let b = env_manager
         .ensure_running(&format!("{PREFIX}-ext-env"))
         .expect("daemon");
-    call(&b, "python.exec", json!({"code": scene(1)}));
+    call(
+        &b,
+        "script.run",
+        json!({"code": scene(1), "timeout_ms": 120_000}),
+    );
     let env_admitted = call(&b, "render.frame", json!({"path": out("env.png")}));
     assert_eq!(
         env_admitted["gpu_slot"]["mode"], "external",
@@ -585,7 +603,7 @@ fn external_admission_is_per_call() {
         (output.status.success(), value)
     };
     let code = scene(1);
-    let (ok, value) = ba_cmd(true, &["python.exec", "--code", &code]);
+    let (ok, value) = ba_cmd(true, &["script.run", "--code", &code]);
     assert!(ok, "{value}");
     let render_out = out("cli.png");
     let (ok, value) = ba_cmd(true, &["render.frame", "--path", &render_out]);

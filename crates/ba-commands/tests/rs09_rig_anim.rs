@@ -9,7 +9,7 @@
 
 #[cfg(feature = "script")]
 use ba_commands::handlers::script;
-use ba_commands::handlers::{python, rig, scene};
+use ba_commands::handlers::{escape, rig, scene};
 use ba_commands::{CommandContext, HandlerRegistry, SessionState};
 use ba_protocol::{BaConfig, CommandError, ErrorCode};
 use ba_spec::SpecRegistry;
@@ -54,8 +54,8 @@ fn call(
         #[cfg(feature = "script")]
         "script.run" => script::handle_run(&mut ctx, &params),
         "scene.object_inspect" => scene::handle_object_inspect(&mut ctx, &params),
-        "python.exec" => python::handle_exec(&mut ctx, &params),
         "scene.validate" => scene::handle_validate(&mut ctx, &params),
+        "rna.set" => escape::handle_set(&mut ctx, &params),
         other => panic!("unexpected command in test: {other}"),
     };
     if let Ok(value) = result.as_mut() {
@@ -651,10 +651,11 @@ fn rs09_rig_and_anim_in_process() {
             .len(),
         200
     );
-    // scene.validate flags an invalid driver created behind ba's back (python.exec).
+    // scene.validate flags an expression written onto the driver behind ba's back.
     ok(
-        "python.exec",
-        json!({"code": "d = bpy.data.objects['Jaw_Expr'].driver_add('location', 1).driver\nd.type = 'SCRIPTED'\nd.expression = '1 +* 2'"}),
+        "rna.set",
+        json!({"path": "objects[\"Jaw_Expr\"].animation_data.drivers[0].driver.expression",
+               "value": "1 +* 2"}),
         &engine,
         &mut state,
         &mut cfg,
@@ -669,7 +670,7 @@ fn rs09_rig_and_anim_in_process() {
         invalid["message"]
             .as_str()
             .unwrap()
-            .contains("Jaw_Expr.location[1]"),
+            .contains("Jaw_Expr.location[0]"),
         "{invalid}"
     );
     assert_eq!(report["ok"], false);

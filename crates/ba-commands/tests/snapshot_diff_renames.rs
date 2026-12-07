@@ -58,9 +58,10 @@ fn snapshot_diff_reports_renames_once() {
     h.ok("session.reset", json!({}));
     h.ok("object.create", json!({"type": "cube", "name": "Box"}));
     h.ok("object.create", json!({"type": "empty", "name": "Marker"}));
+    h.ok("material.create", json!({"name": "Wood"}));
     h.ok(
-        "python.exec",
-        json!({"code": "import bpy\nm = bpy.data.materials.new('Wood')\nbpy.data.objects['Box'].data.materials.append(m)", "health": false}),
+        "material.assign",
+        json!({"material": "Wood", "object": "Box"}),
     );
     h.ok("snapshot.save", json!({"name": "base"}));
 
@@ -92,8 +93,8 @@ fn snapshot_diff_reports_renames_once() {
 
     // Material rename, and the slot that now names it.
     h.ok(
-        "python.exec",
-        json!({"code": "import bpy\nbpy.data.materials['Wood'].name = 'Oak'", "health": false}),
+        "rna.set",
+        json!({"path": "materials[\"Wood\"].name", "value": "Oak"}),
     );
     let diff = h.diff("base");
     assert_eq!(

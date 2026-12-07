@@ -82,7 +82,8 @@ fn all_93_specs_match_handlers_and_dispatch_gpu_free() {
     };
 
     // Representative GPU-free dispatch sweep across all non-render/non-pool/non-external-file families:
-    let calls: Vec<(&str, Value)> = vec![
+    #[allow(unused_mut)] // script.run is pushed only with the "script" feature
+    let mut calls: Vec<(&str, Value)> = vec![
         ("session.ping", json!({})),
         ("session.info", json!({})),
         ("session.reset", json!({})),
@@ -234,10 +235,12 @@ fn all_93_specs_match_handlers_and_dispatch_gpu_free() {
         ),
         ("bake.clear", json!({})),
         ("addon.list", json!({})),
-        ("python.exec", json!({"code": "result = 40 + 2"})),
         ("job.list", json!({})),
         ("object.delete", json!({"name": "ContractTri"})),
     ];
+    // A build without the "script" feature has no VM, and script.run says so instead.
+    #[cfg(feature = "script")]
+    calls.push(("script.run", json!({"code": "return 40 + 2;"})));
 
     let mut failures = Vec::new();
     for (cmd, params) in calls {

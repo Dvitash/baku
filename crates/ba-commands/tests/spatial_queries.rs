@@ -74,8 +74,16 @@ impl T {
             .unwrap_or_else(|e| panic!("{cmd} {params} failed: {e:?}"))
     }
 
+    /// The independent oracle: Python through python.run_file, because it reads bpy_extras'
+    /// world_to_camera_view and evaluated_get/to_mesh, which the RNA binding does not expose.
     fn py(&mut self, code: &str) -> Value {
-        self.ok("python.exec", json!({"code": code}))["result"].clone()
+        let path = std::env::temp_dir().join(format!("ba-w2cv-{}.py", std::process::id()));
+        std::fs::write(&path, code).expect("write the oracle script");
+        self.ok(
+            "python.run_file",
+            json!({"path": path.to_string_lossy(), "health": false}),
+        )["result"]
+            .clone()
     }
 
     fn w2cv(&mut self, cam: &str, names: &[&str], exact: bool) -> Value {

@@ -1,4 +1,4 @@
-//! python.exec / python.run_file health over the daemon socket: on by default, the health param
+//! python.run_file's health over the daemon socket: on by default, the health param
 //! is validated, and config.python_health turns it off. GPU-free: the daemon runs on this test's
 //! main thread with init_gpu = false.
 
@@ -64,10 +64,16 @@ fn ok(stream: &mut UnixStream, cmd: &str, params: Value) -> Value {
 fn client_scenario(socket: &Path, root: &Path) {
     let mut stream = connect(socket);
     ok(&mut stream, "session.reset", json!({}));
+    let build = root.join("build.py");
+    fs::write(
+        &build,
+        "m = bpy.data.meshes.new('M')\nm.from_pydata([(0,0,0),(1,0,0),(0,1,0)], [], [(0,1,2)])\nbpy.context.scene.collection.objects.link(bpy.data.objects.new('Tri', m))\n",
+    )
+    .unwrap();
     let built = ok(
         &mut stream,
-        "python.exec",
-        json!({"code": "m = bpy.data.meshes.new('M')\nm.from_pydata([(0,0,0),(1,0,0),(0,1,0)], [], [(0,1,2)])\nbpy.context.scene.collection.objects.link(bpy.data.objects.new('Tri', m))"}),
+        "python.run_file",
+        json!({"path": build.to_str().unwrap()}),
     );
     let health = &built["health"];
     assert_eq!(health["counts"]["objects"], 1, "{health}");
@@ -89,8 +95,8 @@ fn client_scenario(socket: &Path, root: &Path) {
 
     let rejected = call(
         &mut stream,
-        "python.exec",
-        json!({"code": "result = 1", "health": "no"}),
+        "python.run_file",
+        json!({"path": script.to_str().unwrap(), "health": "no"}),
     );
     let error = rejected.error.expect("health must be a boolean");
     assert_eq!(error.code, ErrorCode::ValidationError);
@@ -101,7 +107,11 @@ fn client_scenario(socket: &Path, root: &Path) {
         "config.set",
         json!({"python_health": false, "persist": false}),
     );
-    let quiet = ok(&mut stream, "python.exec", json!({"code": "result = 1"}));
+    let quiet = ok(
+        &mut stream,
+        "python.run_file",
+        json!({"path": script.to_str().unwrap()}),
+    );
     assert!(quiet.get("health").is_none(), "{quiet}");
     let config = ok(&mut stream, "config.get", json!({}));
     assert_eq!(config["config"]["python_health"], false);

@@ -33,7 +33,6 @@ const SIDE_EFFECTING: &[&str] = &[
     "ops.call",
     "pool.prewarm",
     "pool.scale",
-    "python.exec",
     "python.run_file",
     "render.contact_sheet",
     "render.frame",

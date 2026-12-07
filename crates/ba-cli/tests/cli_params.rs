@@ -244,14 +244,14 @@ fn a_parameter_named_params_takes_the_params_flag() {
     );
     assert_eq!(
         run(
-            "python.exec",
-            &["--json", r#"{"code":"result = params"}"#, "--params={}"]
+            "python.run_file",
+            &["--json", r#"{"path":"/tmp/x.py"}"#, "--params={}"]
         )
         .unwrap(),
-        json!({"code": "result = params", "params": {}})
+        json!({"path": "/tmp/x.py", "params": {}})
     );
     rejected(
-        run("python.exec", &["--code", "x", "--params", "[1]"]),
+        run("python.run_file", &["--path", "x", "--params", "[1]"]),
         Some("--params"),
     );
     // Commands without a 'params' parameter keep --params as the whole-object source.

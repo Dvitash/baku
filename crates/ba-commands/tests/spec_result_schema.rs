@@ -48,7 +48,6 @@ const SIDE_EFFECTING: &[&str] = &[
     "ops.call",
     "pool.prewarm",
     "pool.scale",
-    "python.exec",
     "python.run_file",
     "render.contact_sheet",
     "render.frame",
@@ -314,7 +313,6 @@ fn every_safe_command_result_matches_its_result_schema() {
         ),
         ("session.save", json!({"path": blend})),
         ("session.open", json!({"path": blend})),
-        ("python.exec", json!({"code": "result = {'ok': True}"})),
         (
             "python.run_file",
             json!({"path": script.to_string_lossy(), "params": {"a": 1}}),

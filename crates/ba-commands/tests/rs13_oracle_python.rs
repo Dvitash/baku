@@ -1,4 +1,4 @@
-//! RS-13 acceptance tests: RNA oracle, escape hatches, embedded Python and add-ons.
+//! RS-13 acceptance tests: RNA oracle, escape hatches, python.run_file and add-ons.
 //!
 //! Blender is initialised ONCE for the whole test binary (see Shared Rules) and without
 //! a GPU: every case here is API/introspection-only, so no render is required.
@@ -9,7 +9,7 @@ use ba_protocol::{BaConfig, CommandError, ErrorCode};
 use ba_spec::SpecRegistry;
 use blender_sys::BlenderEngine;
 use serde_json::{Value, json};
-use std::time::{Duration, Instant};
+use std::time::Instant;
 
 type Handler = fn(&mut CommandContext<'_>, &Value) -> Result<Value, CommandError>;
 
@@ -113,6 +113,19 @@ fn assert_value_near(actual: &Value, expected: f64) {
     );
 }
 
+/// Runs `code` as a Python file and returns its `result`: a probe for what only Python can
+/// see (sys.argv, sys.path, sys.modules).
+fn probe(harness: &mut Harness, path: &std::path::Path, code: &str) -> Value {
+    std::fs::write(path, code).expect("write the probe script");
+    harness
+        .call(
+            python::handle_run_file,
+            json!({"path": path.to_str().unwrap(), "timeout_ms": 5000}),
+        )
+        .expect("probe failed")["result"]
+        .clone()
+}
+
 #[test]
 fn rs13_oracle_python_addons() {
     let base = std::env::temp_dir().join(format!("ba_rs13_{}", std::process::id()));
@@ -132,7 +145,6 @@ fn rs13_oracle_python_addons() {
     for command in [
         "schema.search",
         "schema.describe",
-        "python.exec",
         "python.run_file",
         "addon.list",
         "addon.enable",
@@ -156,54 +168,8 @@ fn rs13_oracle_python_addons() {
         names,
     };
 
-    // ------------------------------------------------------------------ python.exec
-    let exec = harness
-        .call(
-            python::handle_exec,
-            json!({
-                "code": "print('hello from bpy')\nresult = {'sum': params['a'] + params['b'], 'objects': len(bpy.data.objects)}",
-                "params": {"a": 20, "b": 22},
-                "timeout_ms": 5000,
-            }),
-        )
-        .expect("python.exec failed");
-    assert_eq!(exec["result"]["sum"], 42);
-    assert_eq!(exec["result"]["objects"], 0);
-    assert_eq!(exec["stdout"], "hello from bpy\n");
-    assert_eq!(exec["serializable"], true);
-    assert!(exec["elapsed_ms"].as_f64().unwrap() >= 0.0);
-
-    let exec_error = harness
-        .call(
-            python::handle_exec,
-            json!({"code": "raise ValueError('rs13 boom')"}),
-        )
-        .unwrap_err();
-    assert_eq!(exec_error.code, ErrorCode::BlenderError);
-    assert!(
-        exec_error.message.contains("ValueError"),
-        "message: {}",
-        exec_error.message
-    );
-    assert!(exec_error.fix_hint.is_some());
-
-    let timeout_started = Instant::now();
-    let timeout = harness
-        .call(
-            python::handle_exec,
-            json!({"code": "while True:\n    pass\n", "timeout_ms": 120}),
-        )
-        .unwrap_err();
-    let timeout_elapsed = timeout_started.elapsed();
-    assert_eq!(timeout.code, ErrorCode::Timeout, "unexpected: {timeout:?}");
-    assert!(
-        timeout_elapsed < Duration::from_secs(10),
-        "timeout took {timeout_elapsed:?}"
-    );
-    let alive = harness
-        .call(python::handle_exec, json!({"code": "result = 'alive'"}))
-        .expect("session must survive a timeout");
-    assert_eq!(alive["result"], "alive");
+    // A Python probe reads what only Python can see (sys.argv, sys.path, sys.modules).
+    let probe_path = base.join("probe.py");
 
     // ----------------------------------------------------------------- python.run_file
     let recipe = base.join("recipe.py");
@@ -248,13 +214,13 @@ result = {'file': __file__, 'name': __name__,          'argv': sys.argv, 'path0'
 ",
     )
     .unwrap();
-    let argv_before = harness
-        .call(
-            python::handle_exec,
-            json!({"code": "import sys
-result = [list(sys.argv), list(sys.path)]"}),
-        )
-        .expect("python.exec sys.argv before");
+    let argv_before = probe(
+        &mut harness,
+        &probe_path,
+        "import sys
+result = [list(sys.argv), list(sys.path)]
+",
+    );
     let script_run = harness
         .call(
             python::handle_run_file,
@@ -272,18 +238,14 @@ result = [list(sys.argv), list(sys.path)]"}),
     assert_eq!(script_run["result"]["path0"], dir_str);
     assert_eq!(script_run["result"]["here"], dir_str);
     assert_eq!(script_run["result"]["sibling"], 7);
-    let argv_after = harness
-        .call(
-            python::handle_exec,
-            json!({"code": "import sys
-result = [list(sys.argv), list(sys.path)]"}),
-        )
-        .expect("python.exec sys.argv after");
-    assert_eq!(argv_after["result"], argv_before["result"]);
-    let exec_file = harness
-        .call(python::handle_exec, json!({"code": "result = __file__"}))
-        .expect("python.exec __file__");
-    assert_eq!(exec_file["result"], "<python.exec>");
+    let argv_after = probe(
+        &mut harness,
+        &probe_path,
+        "import sys
+result = [list(sys.argv), list(sys.path)]
+",
+    );
+    assert_eq!(argv_after, argv_before);
     let failing = script_dir.join("fails.py");
     std::fs::write(&failing, "x = 1\nraise ValueError('boom')\n").unwrap();
     let failing_err = harness
@@ -333,23 +295,27 @@ result = [list(sys.argv), list(sys.path)]"}),
     )
     .unwrap();
     // A module from the script dir imported before the call (e.g. by another session) stays.
+    // fresh_modules: false, so this run itself keeps what it imported.
+    std::fs::write(
+        &probe_path,
+        format!(
+            "import sys\nsys.path.insert(0, {d:?})\nimport rf_preloaded\nsys.path.remove({d:?})\nresult = id(rf_preloaded)\n",
+            d = fresh_dir.to_str().unwrap()
+        ),
+    )
+    .expect("write the probe script");
     let preloaded = harness
         .call(
-            python::handle_exec,
-            json!({"code": format!(
-                "import sys\nsys.path.insert(0, {d:?})\nimport rf_preloaded\nsys.path.remove({d:?})\nresult = id(rf_preloaded)",
-                d = fresh_dir.to_str().unwrap()
-            )}),
+            python::handle_run_file,
+            json!({"path": probe_path.to_str().unwrap(), "fresh_modules": false}),
         )
         .expect("preload module")["result"]
         .clone();
-    let path_before = harness
-        .call(
-            python::handle_exec,
-            json!({"code": "import sys\nresult = list(sys.path)"}),
-        )
-        .expect("sys.path before")["result"]
-        .clone();
+    let path_before = probe(
+        &mut harness,
+        &probe_path,
+        "import sys\nresult = list(sys.path)\n",
+    );
     let lib_str = fresh_lib.to_str().unwrap();
     let run_fresh = |harness: &mut Harness, extra: Value| {
         let mut params =
@@ -381,24 +347,20 @@ result = [list(sys.argv), list(sys.path)]"}),
     );
     assert_eq!(second["result"]["preloaded"], preloaded);
     assert_eq!(second["result"]["colorsys"], first["result"]["colorsys"]);
-    let path_after = harness
-        .call(
-            python::handle_exec,
-            json!({"code": "import sys\nresult = list(sys.path)"}),
-        )
-        .expect("sys.path after")["result"]
-        .clone();
+    let path_after = probe(
+        &mut harness,
+        &probe_path,
+        "import sys\nresult = list(sys.path)\n",
+    );
     assert_eq!(
         path_after, path_before,
         "sys.path entries added by the script must be removed"
     );
-    let leftover = harness
-        .call(
-            python::handle_exec,
-            json!({"code": "import sys\nresult = [m for m in ('rf_fsib', 'rf_pkg', 'rf_pkg.mod', 'rf_flib') if m in sys.modules]"}),
-        )
-        .expect("sys.modules after")["result"]
-        .clone();
+    let leftover = probe(
+        &mut harness,
+        &probe_path,
+        "import sys\nresult = [m for m in ('rf_fsib', 'rf_pkg', 'rf_pkg.mod', 'rf_flib') if m in sys.modules]\n",
+    );
     assert_eq!(leftover, json!([]));
     // Exception path evicts too.
     write_version(3);
@@ -830,11 +792,10 @@ result = [list(sys.argv), list(sys.path)]"}),
     assert_eq!(dir_zip.code, ErrorCode::ValidationError);
 
     eprintln!(
-        "RS13 metrics: index build {:.1} ms, cached search {:.1} us, python.exec {:.1} ms, timeout enforced in {:.0} ms",
+        "RS13 metrics: index build {:.1} ms, cached search {:.1} us, python.run_file {:.1} ms",
         first_elapsed.as_secs_f64() * 1000.0,
         cached_avg_us,
-        exec["elapsed_ms"].as_f64().unwrap_or(0.0),
-        timeout_elapsed.as_secs_f64() * 1000.0,
+        run_file["elapsed_ms"].as_f64().unwrap_or(0.0),
     );
 
     let engine = harness.engine;

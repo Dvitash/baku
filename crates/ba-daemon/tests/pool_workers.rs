@@ -100,45 +100,39 @@ fn wait_dead(pid: u32, what: &str) {
 /// drops to 10% at frame 4 (in worker 1's slice) and a moving lit cube so every frame
 /// differs.
 const SCENE: &str = r#"
-import bpy
-sc = bpy.context.scene
-for o in list(bpy.data.objects):
-    bpy.data.objects.remove(o, do_unlink=True)
-sc.render.engine = 'CYCLES'
-sc.cycles.device = 'CPU'
-sc.cycles.samples = 4
-sc.cycles.seed = 7
-sc.cycles.use_denoising = False
-sc.render.resolution_x, sc.render.resolution_y, sc.render.resolution_percentage = 48, 27, 100
-sc.world = sc.world or bpy.data.worlds.new("World")
-sc.world.use_nodes = True
-sc.world.node_tree.nodes["Background"].inputs["Strength"].default_value = 0.0
-me = bpy.data.meshes.new("Plate")
-me.from_pydata([(-8, -8, 0), (8, -8, 0), (8, 8, 0), (-8, 8, 0)], [], [(0, 1, 2, 3)])
-plate = bpy.data.objects.new("Plate", me)
-sc.collection.objects.link(plate)
-mat = bpy.data.materials.new("Glow")
-mat.use_nodes = True
-nt = mat.node_tree
-nt.nodes.clear()
-em = nt.nodes.new("ShaderNodeEmission")
-out = nt.nodes.new("ShaderNodeOutputMaterial")
-nt.links.new(em.outputs[0], out.inputs[0])
-me.materials.append(mat)
-for frame in range(1, 7):
-    em.inputs["Strength"].default_value = 1.0 if frame < 4 else 0.1
-    em.inputs["Strength"].keyframe_insert("default_value", frame=frame)
-bpy.ops.mesh.primitive_cube_add(size=2, location=(0, 0, 1))
-cube = bpy.context.active_object
-for frame, x in ((1, -3.0), (6, 3.0)):
-    cube.location.x = x
-    cube.keyframe_insert("location", frame=frame)
-cam = bpy.data.objects.new("Cam", bpy.data.cameras.new("Cam"))
-sc.collection.objects.link(cam)
-cam.location = (0, -12, 9)
-cam.rotation_euler = (0.9, 0, 0)
-sc.camera = cam
-sc.frame_start, sc.frame_end = 1, 6
+for (const o of [...D.objects]) D.objects.remove(o);
+await ba.render.configure({engine: 'CYCLES', cycles_device: 'CPU', samples: 4, width: 48, height: 27, percentage: 100});
+for (const [k, v] of [['seed', 7], ['use_denoising', false]]) await ba.rna.set({path: 'scene.cycles.' + k, value: v});
+const sc = C.scene;
+if (!sc.world) sc.world = D.worlds.new('World');
+sc.world.use_nodes = true;
+sc.world.node_tree.nodes.get('Background').inputs.get('Strength').default_value = 0.0;
+await ba.mesh.from_data({name: 'Plate', vertices: [[-8, -8, 0], [8, -8, 0], [8, 8, 0], [-8, 8, 0]], faces: [[0, 1, 2, 3]]});
+const mat = D.materials.new('Glow');
+mat.use_nodes = true;
+const nt = mat.node_tree;
+nt.nodes.clear();
+const em = nt.nodes.new('ShaderNodeEmission'), out = nt.nodes.new('ShaderNodeOutputMaterial');
+nt.links.new(em.outputs.get(0), out.inputs.get(0));
+D.objects.get('Plate').data.materials.append(mat);
+const strength = em.inputs.get('Strength');
+for (let frame = 1; frame < 7; frame++) {
+  strength.default_value = frame < 4 ? 1.0 : 0.1;
+  strength.keyframe_insert('default_value', -1, frame);
+}
+await ba.object.create({type: 'cube', name: 'Cube', location: [0, 0, 1]});
+const cube = D.objects.get('Cube');
+for (const [frame, x] of [[1, -3.0], [6, 3.0]]) {
+  cube.location[0] = x;
+  cube.keyframe_insert('location', -1, frame);
+}
+const cam = D.objects.new('Cam', D.cameras.new('Cam'));
+sc.collection.objects.link(cam);
+cam.location = [0, -12, 9];
+cam.rotation_euler = [0.9, 0, 0];
+sc.camera = cam;
+sc.frame_start = 1; sc.frame_end = 6;
+return true;
 "#;
 
 fn pixels(path: &str) -> (u32, Vec<u8>) {
@@ -186,7 +180,11 @@ fn pool_workers_render_like_one_daemon_and_stop_with_their_session() {
     let _cleanup = Cleanup(manager.clone());
     let session = format!("{PREFIX}-a");
     let client = manager.ensure_running(&session).expect("session daemon");
-    call(&client, "python.exec", json!({"code": SCENE}));
+    call(
+        &client,
+        "script.run",
+        json!({"code": SCENE, "timeout_ms": 120_000}),
+    );
 
     // No pool yet: workers default to 1.
     let empty = call(&client, "pool.status", json!({}));
@@ -240,8 +238,8 @@ fn pool_workers_render_like_one_daemon_and_stop_with_their_session() {
     );
     let objects = call(
         &worker,
-        "python.exec",
-        json!({"code": "result = sorted(o.name for o in bpy.data.objects)"}),
+        "script.run",
+        json!({"code": "const names = []; for (const o of D.objects) names.push(o.name); return names.sort();", "full_result": true}),
     );
     assert_eq!(
         objects["result"],
@@ -259,8 +257,8 @@ fn pool_workers_render_like_one_daemon_and_stop_with_their_session() {
     // Edits after the scale reach the workers: render.sequence re-syncs them.
     call(
         &client,
-        "python.exec",
-        json!({"code": "bpy.data.objects['Cube'].scale = (1.5, 1.0, 0.5)"}),
+        "script.run",
+        json!({"code": "D.objects.get('Cube').scale = [1.5, 1.0, 0.5]; return true;"}),
     );
     let single = call(
         &client,
@@ -314,7 +312,11 @@ fn pool_workers_render_like_one_daemon_and_stop_with_their_session() {
     // ba daemon stop --session X stops X's workers too, and nobody else's.
     let other = format!("{PREFIX}-b");
     let other_client = manager.ensure_running(&other).unwrap();
-    call(&other_client, "python.exec", json!({"code": SCENE}));
+    call(
+        &other_client,
+        "script.run",
+        json!({"code": SCENE, "timeout_ms": 120_000}),
+    );
     let other_pids = worker_pids(&call(&other_client, "pool.scale", json!({"size": 1})));
     assert!(manager.stop(&session).unwrap());
     wait_dead(pids[0], "worker of the stopped session");
@@ -356,15 +358,19 @@ fn stop_waits_for_busy_pool_workers() {
     let _cleanup = Cleanup(manager.clone());
     let session = format!("{PREFIX}-stop");
     let client = manager.ensure_running(&session).expect("session daemon");
-    call(&client, "python.exec", json!({"code": SCENE}));
+    call(
+        &client,
+        "script.run",
+        json!({"code": SCENE, "timeout_ms": 120_000}),
+    );
     // Long enough that the workers are mid-render when the stop arrives; one thread each.
     call(
         &client,
-        "python.exec",
-        json!({"code": "sc = bpy.context.scene
-sc.frame_end = 2000
-sc.render.threads_mode = 'FIXED'
-sc.render.threads = 1"}),
+        "script.run",
+        json!({"code": "C.scene.frame_end = 2000;
+C.scene.render.threads_mode = 'FIXED';
+C.scene.render.threads = 1;
+return true;"}),
     );
     let pids = worker_pids(&call(&client, "pool.scale", json!({"size": 2})));
     let owner = manager.read_record(&session).unwrap().pid;
@@ -433,13 +439,13 @@ fn gpu_pool_workers_render_like_one_daemon() {
         .expect("GPU session daemon");
     call(
         &client,
-        "python.exec",
-        json!({"code": SCENE.replace("'CYCLES'", "'BLENDER_EEVEE'")}),
+        "script.run",
+        json!({"code": SCENE.replace("'CYCLES'", "'BLENDER_EEVEE'"), "timeout_ms": 120_000}),
     );
     call(
         &client,
-        "python.exec",
-        json!({"code": "bpy.context.scene.eevee.taa_render_samples = 4"}),
+        "script.run",
+        json!({"code": "C.scene.eevee.taa_render_samples = 4; return true;"}),
     );
 
     let prewarm = call(
@@ -487,8 +493,8 @@ fn gpu_pool_workers_render_like_one_daemon() {
     // fall back to the CPU, ~9x slower per frame).
     call(
         &client,
-        "python.exec",
-        json!({"code": "sc = bpy.context.scene\nsc.render.engine = 'CYCLES'\nsc.cycles.device = 'GPU'\nsc.cycles.samples = 16\nsc.cycles.use_denoising = True\nsc.cycles.denoiser = 'OPENIMAGEDENOISE'\nsc.cycles.denoising_use_gpu = True\nsc.render.resolution_x, sc.render.resolution_y = 640, 360\nsc.frame_end = 12"}),
+        "script.run",
+        json!({"code": "await ba.render.configure({engine: 'CYCLES', samples: 16, width: 640, height: 360});\nfor (const [k, v] of [['device', 'GPU'], ['use_denoising', true], ['denoiser', 'OPENIMAGEDENOISE'], ['denoising_use_gpu', true]]) {\n  await ba.rna.set({path: 'scene.cycles.' + k, value: v});\n}\nC.scene.frame_end = 12;\nreturn true;", "timeout_ms": 120_000}),
     );
     call(
         &client,

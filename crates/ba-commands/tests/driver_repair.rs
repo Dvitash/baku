@@ -1,4 +1,4 @@
-//! Finding and repairing an invalid driver without python.exec: scene.object_inspect lists driver
+//! Finding and repairing an invalid driver without Python: scene.object_inspect lists driver
 //! variables and targets, scene.validate names the unresolved target and a fix_hint with the exact
 //! rna.set path, rna.get / rna.set resolve animation_data.drivers[...] paths (single-quoted keys
 //! included) and NOT_FOUND names the failing segment. GPU-free.
@@ -90,9 +90,14 @@ fn invalid_driver_is_found_inspected_and_repaired_in_place() {
         cfg: BaConfig::default(),
     };
     h.ok("session.reset", json!({}));
-    let built = h.ok("python.exec", json!({"code": BUILD, "health": true}));
+    let script = std::env::temp_dir().join(format!("ba-driver-repair-{}.py", std::process::id()));
+    std::fs::write(&script, BUILD).expect("write the setup script");
+    let built = h.ok(
+        "python.run_file",
+        json!({"path": script.to_string_lossy(), "health": true}),
+    );
 
-    // The python health block names the unresolved target and its rna.set path.
+    // The health block of the run names the unresolved target and its rna.set path.
     let items = &built["health"]["invalid_drivers"]["items"];
     assert_eq!(items.as_array().unwrap().len(), 1, "{built}");
     assert_eq!(items[0]["reason"], "invalid_target");

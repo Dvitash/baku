@@ -472,23 +472,27 @@ fn invalid_driver_fix_hint_runs_verbatim_from_cli_and_mcp() {
     };
     let daemon = DaemonGuard::start("drvfix");
     daemon.write_session_record();
-    let build = json!({"code": "o = bpy.data.objects.new('Crate', None)\n\
-        bpy.context.scene.collection.objects.link(o)\no['lift'] = 0.5\n\
-        d = o.driver_add('location', 2).driver\nd.expression = 'lift'\n\
-        v = d.variables.new()\nv.name = 'lift'\nv.targets[0].id = o\nresult = True"});
+    let build = json!({"code": "const o = D.objects.new('Crate', null);\n\
+        C.scene.collection.objects.link(o);\no['lift'] = 0.5;\n\
+        await ba.rig.drive({object: 'Crate', data_path: 'location', index: 2,\n\
+          expression: 'lift', variables: [{name: 'lift', target: 'Crate', data_path: '[\"lift\"]'}]});\n\
+        return true;"});
     let (code, built) = ba_json(
         &ba_bin,
         &daemon,
-        &["python.exec", "--json", &build.to_string()],
+        &["script.run", "--json", &build.to_string()],
     );
     assert_eq!(code, 0, "{built}");
     let invalid_hint = || {
-        let misspell = json!({"code": "bpy.data.objects['Crate'].animation_data.drivers[0]\
-            .driver.variables[0].targets[0].data_path = '[\"lfit\"]'"});
+        // Misspell the variable's data path: the same write the fix's own rna.set line undoes.
+        let misspell = json!({
+            "path": "objects[\"Crate\"].animation_data.drivers[0].driver.variables[0].targets[0].data_path",
+            "value": "[\"lfit\"]"
+        });
         let (code, out) = ba_json(
             &ba_bin,
             &daemon,
-            &["python.exec", "--json", &misspell.to_string()],
+            &["rna.set", "--json", &misspell.to_string()],
         );
         assert_eq!(code, 0, "{out}");
         let (_, report) = ba_json(&ba_bin, &daemon, &["scene.validate"]);

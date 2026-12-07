@@ -723,10 +723,17 @@ fn non_integer_keys_frozen_prototypes_null_group_delete_and_forged_handles() {
         }
         let mut s = Session::new(eng);
         s.ok("object.create", json!({"type": "cube", "name": "Cube"}));
-        // Add an IDP_GROUP via python.exec to confirm ob['my_grp'] = null deletes it.
+        // An IDP_GROUP property, which only Python can create, to confirm that
+        // ob['my_grp'] = null deletes it.
+        let grp = std::env::temp_dir().join(format!("ba-idp-group-{}.py", std::process::id()));
+        std::fs::write(
+            &grp,
+            "import bpy\nbpy.data.objects['Cube']['my_grp'] = {'a': 1}\n",
+        )
+        .expect("write the setup script");
         s.ok(
-            "python.exec",
-            json!({"code": "import bpy; bpy.data.objects['Cube']['my_grp'] = {'a': 1}"}),
+            "python.run_file",
+            json!({"path": grp.to_string_lossy(), "health": false}),
         );
         let out = s.run(
             r#"

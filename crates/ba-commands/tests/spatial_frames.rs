@@ -2,12 +2,19 @@
 //! union, per-frame report), exact (evaluated vertex) fitting against camera.project exact,
 //! camera.project (with and without objects) through marker-bound cameras, and object.drop on an object
 //! already resting. GPU-free.
+//!
+//! The ball's keys are written through the bpy binding in `script.run` (cargo feature
+//! "script"), so the whole file needs it.
+#![cfg(feature = "script")]
 
 use ba_commands::{HandlerRegistry, SessionState};
 use ba_protocol::{BaConfig, ErrorCode};
 use ba_spec::SpecRegistry;
 use blender_sys::BlenderEngine;
 use serde_json::{Value, json};
+
+mod support;
+use support::key_two;
 
 struct T {
     eng: BlenderEngine,
@@ -90,7 +97,15 @@ fn spatial_queries_across_frames_and_marker_cameras() {
         "object.create",
         json!({"type": "uv_sphere", "name": "Ball"}),
     );
-    t.ok("python.exec", json!({"code": "import bpy\no = bpy.data.objects['Ball']\nfor x, fr in ((-2.0, 1), (2.0, 48)):\n    o.location = (x, 0.0, 0.0)\n    o.keyframe_insert('location', frame=fr)\nbpy.context.scene.frame_set(1)\nresult = True"}));
+    // Keys are written through the bpy binding, so this test needs script.run.
+    t.ok(
+        "script.run",
+        key_two("Ball", "location", 0, [(1.0, -2.0), (48.0, 2.0)]),
+    );
+    t.ok(
+        "rna.set",
+        json!({"path": "scene.frame_current", "value": 1}),
+    );
     let ends = json!({"frame_start": 1, "frame_end": 48, "frame_step": 47});
     let with = |extra: Value| {
         let mut p = ends.clone();

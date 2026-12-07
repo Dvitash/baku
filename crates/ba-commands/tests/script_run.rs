@@ -232,10 +232,6 @@ fn calls_commands_reports_calls_and_errors(eng: &BlenderEngine) {
     let before = s.ok("session.info", json!({}))["python"].clone();
     for (code, cmd) in [
         (
-            "await ba.python.exec({code: 'import bpy\\nresult = len(bpy.data.objects)'})",
-            "python.exec",
-        ),
-        (
             "await ba.python.run_file({path: '/nonexistent/probe.py'})",
             "python.run_file",
         ),
@@ -255,7 +251,7 @@ fn calls_commands_reports_calls_and_errors(eng: &BlenderEngine) {
     let after = s.ok("session.info", json!({}))["python"].clone();
     assert_eq!(
         after["script_attempts"].as_u64().unwrap() - before["script_attempts"].as_u64().unwrap(),
-        3,
+        2,
         "{after}"
     );
     let top: Vec<&str> = after["top"]
@@ -264,17 +260,14 @@ fn calls_commands_reports_calls_and_errors(eng: &BlenderEngine) {
         .iter()
         .map(|row| row["fingerprint"].as_str().unwrap())
         .collect();
-    assert!(
-        top.iter()
-            .any(|f| f.starts_with("result = len(bpy.data.objects) #")),
-        "{after}"
-    );
     assert!(top.contains(&"ops.call script.python_file_run"), "{after}");
 
-    // Top-level python.exec is counted too, and every call is one JSON line in the log.
+    // A top-level Python run is counted too, and every call is one JSON line in the log.
+    let probe = std::env::temp_dir().join(format!("ba-script-run-probe-{}.py", std::process::id()));
+    std::fs::write(&probe, "# probe\nresult = 7\n").expect("write the probe script");
     s.ok(
-        "python.exec",
-        json!({"code": "# probe\nresult = 7", "health": false}),
+        "python.run_file",
+        json!({"path": probe.to_string_lossy(), "health": false}),
     );
     let info = s.ok("session.info", json!({}))["python"].clone();
     assert_eq!(
@@ -284,15 +277,8 @@ fn calls_commands_reports_calls_and_errors(eng: &BlenderEngine) {
     );
     let log = std::fs::read_to_string(info["log"].as_str().unwrap()).unwrap();
     let last: Value = serde_json::from_str(log.lines().last().unwrap()).unwrap();
-    assert_eq!(last["command"], json!("python.exec"));
+    assert_eq!(last["command"], json!("python.run_file"));
     assert_eq!(last["via_script"], json!(false));
-    assert!(
-        last["fingerprint"]
-            .as_str()
-            .unwrap()
-            .starts_with("result = 7 #"),
-        "{last}"
-    );
     assert_eq!(log.lines().count() as u64, info["total"].as_u64().unwrap());
 
     // Every global and every call the spec names exists inside a script.

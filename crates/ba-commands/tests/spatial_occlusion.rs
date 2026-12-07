@@ -36,6 +36,18 @@ impl T {
             )
             .unwrap_or_else(|e| panic!("{cmd} {params} failed: {e:?}"))
     }
+
+    /// Python setup through python.run_file: these fixtures use Python-only machinery
+    /// (from_pydata with non-finite coordinates, node-type scans, operator-built instancers)
+    /// that the RNA binding does not expose.
+    fn py(&mut self, code: &str) -> Value {
+        let path = std::env::temp_dir().join(format!("ba-occl-{}.py", std::process::id()));
+        std::fs::write(&path, code).expect("write the setup script");
+        self.ok(
+            "python.run_file",
+            json!({"path": path.to_string_lossy(), "health": false}),
+        )
+    }
 }
 
 fn row<'a>(out: &'a Value, name: &str) -> &'a Value {
@@ -112,8 +124,8 @@ fn occlusion_fractions_and_occluders() {
         }
         t.ok("object.create", p);
     }
-    t.ok("python.exec", json!({"code": MOVER}));
-    t.ok("python.exec", json!({"code": MATERIALS}));
+    t.py(MOVER);
+    t.py(MATERIALS);
 
     let p = t.ok(
         "camera.project",
@@ -299,10 +311,7 @@ fn occlusion_fractions_and_occluders() {
         "object.create",
         json!({"type": "cube", "name": "BehindBig", "location": [0, 0, 0]}),
     );
-    t.ok(
-        "python.exec",
-        json!({
-            "code": r#"
+    t.py(r#"
 import bpy
 me = bpy.data.meshes.new("BigWall")
 me.from_pydata([(-2,-4,-2), (1e10,-4,-2), (1e10,-4,2), (-2,-4,2)], [], [(0,1,2,3)])
@@ -313,9 +322,7 @@ nan_me = bpy.data.meshes.new("NanObj")
 nan_me.from_pydata([(-2,-4,-2), (2,-4,2), (float("nan"),-4,0)], [], [(0,1,2)])
 nan_ob = bpy.data.objects.new("NanObj", nan_me)
 bpy.context.scene.collection.objects.link(nan_ob)
-"#
-        }),
-    );
+"#);
     let p_big = t.ok(
         "camera.project",
         json!({"objects": ["BehindBig", "NanObj"], "occlusion": true}),
@@ -344,10 +351,7 @@ bpy.context.scene.collection.objects.link(nan_ob)
         "camera.configure",
         json!({"name": "Cam3", "location": [0, -10, 0], "look_at": [0, 0, 0], "set_active": true}),
     );
-    t.ok(
-        "python.exec",
-        json!({
-            "code": r#"
+    t.py(r#"
 import bpy
 def make_inst(name, join_orig, x):
     bpy.ops.mesh.primitive_cube_add(location=(x, 0, 0))
@@ -377,9 +381,7 @@ def make_inst(name, join_orig, x):
 
 make_inst("SelfInst", True, -1.5)
 make_inst("PureInst", False, 1.5)
-"#
-        }),
-    );
+"#);
     let p_inst = t.ok(
         "camera.project",
         json!({"objects": ["SelfInst", "PureInst"], "occlusion": true}),
@@ -404,10 +406,7 @@ make_inst("PureInst", False, 1.5)
         "camera.configure",
         json!({"name": "Cam4", "type": "ORTHO", "ortho_scale": 12.0, "location": [0, -10, 0], "look_at": [0, 0, 0], "set_active": true}),
     );
-    t.ok(
-        "python.exec",
-        json!({
-            "code": r#"
+    t.py(r#"
 import bpy
 def pair(tag, x, mode):
     bpy.ops.mesh.primitive_cube_add(size=0.8, location=(x, 2, 0))
@@ -437,9 +436,7 @@ def pair(tag, x, mode):
 
 pair("Haze", -3.0, "active_vol_inactive_surf")
 pair("Solid", 3.0, "active_empty_inactive_vol")
-"#
-        }),
-    );
+"#);
     let p_vol = t.ok(
         "camera.project",
         json!({"objects": ["T_Haze", "T_Solid"], "occlusion": true}),

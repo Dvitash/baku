@@ -12,13 +12,15 @@ use blender_sys::BlenderEngine;
 use serde_json::{Value, json};
 
 const STATS: &str = r#"
-import bpy
-def stats(name):
-    o = bpy.data.objects[name]
-    me = o.data
-    pts = sorted((round(v.co.x, 4), round(v.co.y, 4), round(v.co.z, 4)) for v in me.vertices)
-    return {"verts": len(me.vertices), "edges": len(me.edges), "polys": len(me.polygons),
-            "points": [list(p) for p in pts], "modifiers": [m.name for m in o.modifiers]}
+const r4 = (x) => Math.round(x * 1e4) / 1e4;
+const stats = (name) => {
+  const o = D.objects.get(name), me = o.data, pts = [], mods = [];
+  for (const v of me.vertices) pts.push([r4(v.co[0]), r4(v.co[1]), r4(v.co[2])]);
+  pts.sort((a, b) => (a[0] - b[0]) || (a[1] - b[1]) || (a[2] - b[2]));
+  for (const m of o.modifiers) mods.push(m.name);
+  return {verts: me.vertices.length, edges: me.edges.length, polys: me.polygons.length,
+          points: pts, modifiers: mods};
+};
 "#;
 
 #[test]
@@ -28,14 +30,30 @@ fn modifier_apply_matches_blender_apply() {
     let specs = SpecRegistry::load_all();
     let mut state = SessionState::new("teartest-fix-shim-subsurf-apply");
     let mut cfg = BaConfig::default();
+    // The reference reads every vertex position through script.run's binding, which a build
+    // without the "script" feature has no VM for.
+    if handlers
+        .dispatch(
+            "script.run",
+            &json!({"code": "return 1;"}),
+            &eng,
+            &mut state,
+            &mut cfg,
+            &specs,
+        )
+        .is_err()
+    {
+        eprintln!("skipping: ba-commands was built without the \"script\" feature");
+        return;
+    }
     let mut ok = |cmd: &str, params: Value| -> Value {
         handlers
             .dispatch(cmd, &params, &eng, &mut state, &mut cfg, &specs)
             .unwrap_or_else(|e| panic!("{cmd} {params} failed: {e:?}"))
     };
-    let py = |ok: &mut dyn FnMut(&str, Value) -> Value, code: String| -> Value {
-        let out = ok("python.exec", json!({"code": code}));
-        assert!(!out["result"].is_null(), "python failed: {out}");
+    let js = |ok: &mut dyn FnMut(&str, Value) -> Value, code: String| -> Value {
+        let out = ok("script.run", json!({"code": code, "full_result": true}));
+        assert!(!out["result"].is_null(), "script failed: {out}");
         out["result"].clone()
     };
     ok("session.reset", json!({}));
@@ -107,9 +125,9 @@ fn modifier_apply_matches_blender_apply() {
         };
         let names: Vec<String> = (0..=last).map(|i| format!("M{i}")).collect();
         let code = format!(
-            "{STATS}\no = bpy.data.objects['{reference}']\nfor n in {names:?}:\n    with bpy.context.temp_override(object=o, active_object=o, selected_objects=[o]):\n        bpy.ops.object.modifier_apply(modifier=n)\nresult = [stats('{ours}'), stats('{reference}')]"
+            "{STATS}\nconst o = D.objects.get('{reference}');\nfor (const n of {names:?}) {{\n  bpy.ops.object.modifier_apply({{modifier: n}}, {{active_object: o, selected_objects: [o]}});\n}}\nreturn [stats('{ours}'), stats('{reference}')];"
         );
-        let result = py(&mut ok, code);
+        let result = js(&mut ok, code);
         let (a, b) = (&result[0], &result[1]);
         for key in ["verts", "edges", "polys", "modifiers"] {
             assert_eq!(
@@ -122,9 +140,9 @@ fn modifier_apply_matches_blender_apply() {
         assert_eq!(applied["polygons"], a["polys"], "{label}: reply {applied}");
     }
     // The trailing SUBSURF case bakes viewport levels=1 on a cube: 26/48/24.
-    let s = py(
+    let s = js(
         &mut ok,
-        format!("{STATS}\nresult = stats('subsurf_last_ours')"),
+        format!("{STATS}\nreturn stats('subsurf_last_ours');"),
     );
     assert_eq!(
         (s["verts"].clone(), s["edges"].clone(), s["polys"].clone()),
@@ -137,20 +155,12 @@ fn modifier_apply_matches_blender_apply() {
         "modifier.add",
         json!({"object": "G", "type": "NODES", "name": "GN"}),
     );
-    py(
-        &mut ok,
-        r#"
-import bpy
-nt = bpy.data.node_groups.new('PassThrough', 'GeometryNodeTree')
-nt.interface.new_socket('Geometry', in_out='INPUT', socket_type='NodeSocketGeometry')
-nt.interface.new_socket('Geometry', in_out='OUTPUT', socket_type='NodeSocketGeometry')
-i = nt.nodes.new('NodeGroupInput')
-o = nt.nodes.new('NodeGroupOutput')
-nt.links.new(i.outputs[0], o.inputs[0])
-bpy.data.objects['G'].modifiers['GN'].node_group = nt
-result = True
-"#
-        .to_string(),
+    ok(
+        "geonodes.apply",
+        json!({"object": "G", "modifier": "GN", "node_group": "PassThrough",
+               "interface_inputs": [{"name": "Geometry", "socket_type": "NodeSocketGeometry"}],
+               "interface_outputs": [{"name": "Geometry", "socket_type": "NodeSocketGeometry"}],
+               "links": [{"from": "Group Input.Geometry", "to": "Group Output.Geometry"}]}),
     );
     ok(
         "modifier.add",

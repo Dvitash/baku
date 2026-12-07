@@ -37,9 +37,9 @@ impl Harness {
     fn scene(&mut self, n: usize) {
         self.ok("session.reset", json!({}));
         let code = format!(
-            "import bpy\nD = bpy.data\ncol = bpy.context.scene.collection\nme = D.meshes.new('M')\nme.from_pydata([(0,0,0),(1,0,0),(1,1,0),(0,1,0)], [], [(0,1,2,3)])\nfor i in range({n}):\n    ob = D.objects.new(f'F{{i}}', me.copy())\n    ob.location = (i % 50, i // 50, 0)\n    col.objects.link(ob)\nctl = D.objects.new('Ctl', None)\nctl['lift'] = 0.5\ncol.objects.link(ctl)\nD.materials.new('M0')\nresult = 1"
+            "await ba.object.create({{type: 'plane', name: 'Quad'}});\nconst src = D.objects.get('Quad');\nconst col = C.scene.collection;\nfor (let i = 0; i < {n}; i++) {{\n  const ob = D.objects.new('F' + i, src.data.copy());\n  ob.location = [i % 50, Math.floor(i / 50), 0];\n  col.objects.link(ob);\n}}\nconst ctl = D.objects.new('Ctl', null);\nctl['lift'] = 0.5;\ncol.objects.link(ctl);\nD.materials.new('M0');\nreturn 1;"
         );
-        self.ok("python.exec", json!({"code": code}));
+        self.ok("script.run", json!({"code": code, "timeout_ms": 120_000}));
         self.ok("scene.inspect", json!({}));
     }
 }

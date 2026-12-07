@@ -51,8 +51,11 @@ fn hidden_objects_report_current_world_state() {
         json!({"object": "H", "type": "NODES", "name": "GN"}),
     );
     ok(
-        "python.exec",
-        json!({"code": "import bpy\nnt = bpy.data.node_groups.new('Pass', 'GeometryNodeTree')\nnt.interface.new_socket('Geometry', in_out='INPUT', socket_type='NodeSocketGeometry')\nnt.interface.new_socket('Geometry', in_out='OUTPUT', socket_type='NodeSocketGeometry')\nnt.links.new(nt.nodes.new('NodeGroupInput').outputs[0], nt.nodes.new('NodeGroupOutput').inputs[0])\nbpy.data.objects['H'].modifiers['GN'].node_group = nt\nresult = 1"}),
+        "geonodes.apply",
+        json!({"object": "H", "modifier": "GN", "node_group": "Pass",
+               "interface_inputs": [{"name": "Geometry", "socket_type": "NodeSocketGeometry"}],
+               "interface_outputs": [{"name": "Geometry", "socket_type": "NodeSocketGeometry"}],
+               "links": [{"from": "Group Input.Geometry", "to": "Group Output.Geometry"}]}),
     );
     for name in ["H", "P", "T"] {
         ok("object.set", json!({"name": name, "hide_viewport": true}));

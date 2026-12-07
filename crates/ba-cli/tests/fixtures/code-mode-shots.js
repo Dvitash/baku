@@ -15,11 +15,11 @@ await tools.ba.camera_configure({ name: "CamClose", location: [0, -4, 1.5], look
 await tools.ba.marker_add({ name: "sh010", frame: 1, camera: "CamWide" })
 await tools.ba.marker_add({ name: "sh020", frame: 13, camera: "CamClose" })
 
-// Python only for what no command covers (here: a temp dir); read its health block
-// instead of writing a check script.
-const py = await tools.ba.python_exec({ code: "import tempfile\nresult = tempfile.mkdtemp(prefix='ba-shots-')" })
-const outDir = py.result
-const health = { no_material: py.health.no_material ?? null, invalid_drivers: py.health.invalid_drivers ?? null }
+// scene.validate reports the scene's facts; render commands create the output dir.
+const outDir = "/tmp/ba-shots-" + Date.now()
+const issues = (await tools.ba.scene_validate({})).issues ?? []
+const named = (code) => issues.filter((i) => i.code === code).map((i) => i.object)
+const health = { no_material: { items: named("no_material") }, invalid_drivers: { items: named("invalid_driver") } }
 
 const { shots } = await tools.ba.marker_shots({})
 const framing = []

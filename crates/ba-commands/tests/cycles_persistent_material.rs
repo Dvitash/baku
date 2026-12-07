@@ -86,7 +86,8 @@ fn warm_cycles_render_after_material_change_equals_cold() {
 
     type Step = Box<dyn Fn(&mut OkFn<'_>)>;
     // (label, setup before the warm-up render, change after it)
-    let cases: Vec<(&str, Step, Step)> = vec![
+    #[allow(unused_mut)] // the light-linking case is pushed only with the "script" feature
+    let mut cases: Vec<(&str, Step, Step)> = vec![
         (
             "sss_to_new_emissive_graph",
             Box::new(|ok| {
@@ -224,22 +225,25 @@ fn warm_cycles_render_after_material_change_equals_cold() {
                 );
             }),
         ),
-        (
-            "light_linking",
-            Box::new(|ok| {
-                ok(
-                    "object.create",
-                    json!({"type": "cube", "name": "Other", "location": [-2.0, 1.0, 0.0]}),
-                );
-            }),
-            Box::new(|ok| {
-                ok(
-                    "python.exec",
-                    json!({"code": "import bpy\nc = bpy.data.collections.new('Lit')\nc.objects.link(bpy.data.objects['Other'])\nbpy.data.objects['Key'].light_linking.receiver_collection = c\nresult = 1"}),
-                );
-            }),
-        ),
     ];
+    // Light linking needs a new collection, which only the binding can make, so this case
+    // runs where the VM is built in.
+    #[cfg(feature = "script")]
+    {
+        let setup: Step = Box::new(|ok: &mut OkFn<'_>| {
+            ok(
+                "object.create",
+                json!({"type": "cube", "name": "Other", "location": [-2.0, 1.0, 0.0]}),
+            );
+        });
+        let change: Step = Box::new(|ok: &mut OkFn<'_>| {
+            ok(
+                "script.run",
+                json!({"code": "const c = D.collections.new('Lit');\nc.objects.link(D.objects.get('Other'));\nD.objects.get('Key').light_linking.receiver_collection = c;\nreturn 1;"}),
+            );
+        });
+        cases.push(("light_linking", setup, change));
+    }
 
     let mut failures = Vec::new();
     for (label, setup, change) in &cases {

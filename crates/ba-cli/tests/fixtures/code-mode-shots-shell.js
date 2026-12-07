@@ -35,10 +35,10 @@ await baMany([
 // Keys go through the bpy binding in a script of its own (a script cannot nest script.run):
 // add the points, write them in bulk, update once.
 await ba("script.run", { code: "const ob = D.objects.get('Hero')\nob.animation_data_create()\nob.animation_data.action = D.actions.new('HeroMove')\nconst fc = ob.animation_data.action.fcurve_ensure_for_datablock(ob, 'location', {index: 0})\nfc.keyframe_points.add(2)\nfc.keyframe_points.foreach_set('co', new Float32Array([1, 0, 24, 3]))\nfc.update()\nreturn fc.keyframe_points.length" })
-
-const py = await ba("python.exec", { code: "import tempfile\nresult = tempfile.mkdtemp(prefix='ba-shots-')" })
-const outDir = py.result
-const health = { no_material: py.health.no_material ?? null, invalid_drivers: py.health.invalid_drivers ?? null }
+const outDir = (await tools.shell({ command: "mktemp -d /tmp/ba-shots-XXXXXX" })).output.trim()
+const issues = (await ba("scene.validate", {})).issues ?? []
+const named = (code) => issues.filter((i) => i.code === code).map((i) => i.object)
+const health = { no_material: { items: named("no_material") }, invalid_drivers: { items: named("invalid_driver") } }
 
 const { shots } = await ba("marker.shots", {})
 const framing = []

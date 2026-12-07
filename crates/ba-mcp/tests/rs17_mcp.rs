@@ -558,7 +558,7 @@ fn all_param_calls_built_from_mcp_schemas_pass_daemon_validation() {
         "bake.physics",
         "object.create",
         "camera.configure",
-        "python.exec",
+        "python.run_file",
     ] {
         let spec = registry.get(name).unwrap();
         let schema = input_schema(spec);

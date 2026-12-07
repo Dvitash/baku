@@ -1,7 +1,7 @@
 //! Hierarchy options of the spatial queries on a small rigged figure: camera.project and
 //! camera.fit with include_children (an armature stands for the meshes it deforms) and
 //! scene.overlaps with include_children / ignore_same_hierarchy. Expected values are analytic.
-//! GPU-free. The rig is built through python.exec in this test only (no armature command).
+//! GPU-free. The rig is built through python.run_file in this test only (no armature command).
 
 use ba_commands::{HandlerRegistry, SessionState};
 use ba_protocol::BaConfig;
@@ -78,6 +78,16 @@ impl T {
         self.call(cmd, params.clone())
             .unwrap_or_else(|e| panic!("{cmd} {params} failed: {e:?}"))
     }
+    /// Python setup through python.run_file: these fixtures use Python-only machinery
+    /// (edit-mode bones and mathutils) that the RNA binding does not expose.
+    fn py(&mut self, code: &str) -> Value {
+        let path = std::env::temp_dir().join(format!("ba-rig-{}.py", std::process::id()));
+        std::fs::write(&path, code).expect("write the setup script");
+        self.ok(
+            "python.run_file",
+            json!({"path": path.to_string_lossy(), "health": false}),
+        )
+    }
 }
 
 fn pairs(o: &Value) -> Vec<(String, String)> {
@@ -129,7 +139,7 @@ fn hierarchy_options_on_a_rigged_figure() {
             json!({"type": "cube", "name": name, "location": loc, "scale": scale}),
         );
     }
-    t.ok("python.exec", json!({"code": RIG}));
+    t.py(RIG);
 
     // The evaluated figure: Body x -1..1, z 0..2; Head (posed) x 0..2, z 1.5..3.5; y -1..1.
     // Its union is x -1..2, z 0..3.5, nearest depth 19.

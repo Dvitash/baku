@@ -48,9 +48,10 @@ fn gpu_prewarm_results_match_their_result_schema() {
     assert_eq!(no_camera["prewarmed"], false, "{no_camera}");
     assert_eq!(no_camera["reason"], "no_active_camera");
 
+    checked("object.create", json!({"type": "cube", "name": "Cube"}));
     checked(
-        "python.exec",
-        json!({"code": "import bpy\nbpy.ops.mesh.primitive_cube_add()\nbpy.ops.object.camera_add(location=(0, -6, 2), rotation=(1.3, 0, 0))\nbpy.context.scene.camera = bpy.context.active_object\nresult = True"}),
+        "camera.configure",
+        json!({"name": "Cam", "location": [0, -6, 2], "look_at": [0, 0, 0], "set_active": true}),
     );
     let warmed = checked("pool.prewarm", json!({"frames": 1}));
     assert_eq!(warmed["prewarmed"], true, "{warmed}");

@@ -174,7 +174,9 @@ fn compositor_apply_binds_its_tree() {
         assert_eq!(unbound.len(), 1, "{unbound:?}");
         assert_eq!(unbound[0]["object"], "Spare");
         assert_eq!(unbound[0]["fix"]["params"], json!({"node_group": "Spare"}));
-        let health = s.ok("python.exec", json!({"code": "result = 1"}));
+        let probe = std::env::temp_dir().join(format!("ba-pilot-health-{}.py", std::process::id()));
+        std::fs::write(&probe, "result = 1\n").expect("write the probe script");
+        let health = s.ok("python.run_file", json!({"path": probe.to_string_lossy()}));
         assert_eq!(health["health"]["compositor"]["total"], 1, "{health}");
         let _ = std::fs::remove_dir_all(&dir);
     });

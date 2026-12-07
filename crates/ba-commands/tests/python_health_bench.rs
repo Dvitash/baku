@@ -29,6 +29,17 @@ impl Harness {
             )
             .unwrap_or_else(|e| panic!("{cmd} failed: {e:?}"))
     }
+
+    /// Runs `code` as a Python file: the health block belongs to python.run_file.
+    fn run(&mut self, code: &str, extra: Value) -> Value {
+        let path = std::env::temp_dir().join(format!("ba-health-bench-{}.py", std::process::id()));
+        std::fs::write(&path, code).expect("write the script");
+        let mut params = json!({"path": path.to_string_lossy()});
+        for (k, v) in extra.as_object().into_iter().flatten() {
+            params[k] = v.clone();
+        }
+        self.ok("python.run_file", params)
+    }
 }
 
 /// n objects: meshes sharing 20 materials (a tenth with a subdivision modifier, a tenth keyed),
@@ -84,10 +95,7 @@ fn median(mut v: Vec<f64>) -> f64 {
 /// evaluation the next evaluating command pays after a run without health)
 fn measure(h: &mut Harness, n: usize) -> (f64, f64, f64, f64) {
     h.ok("session.reset", json!({}));
-    let built = h.ok(
-        "python.exec",
-        json!({"code": build(n), "timeout_ms": 120000}),
-    );
+    let built = h.run(&build(n), json!({"timeout_ms": 120000}));
     assert!(
         built["health"]["counts"]["objects"].as_u64().unwrap() >= n as u64,
         "{}",
@@ -98,13 +106,13 @@ fn measure(h: &mut Harness, n: usize) -> (f64, f64, f64, f64) {
         // A small edit each time, like an iteration loop.
         let code = format!("bpy.data.objects['Obj0000'].location.x = {i}");
         let t = Instant::now();
-        h.ok("python.exec", json!({"code": code, "health": false}));
+        h.run(&code, json!({"health": false}));
         off.push(t.elapsed().as_secs_f64() * 1000.0);
         let t = Instant::now();
         h.eng.depsgraph_update().unwrap();
         eval.push(t.elapsed().as_secs_f64() * 1000.0);
         let t = Instant::now();
-        let r = h.ok("python.exec", json!({"code": code}));
+        let r = h.run(&code, json!({}));
         on.push(t.elapsed().as_secs_f64() * 1000.0);
         inner.push(r["health"]["elapsed_ms"].as_f64().unwrap());
     }
@@ -126,7 +134,7 @@ fn health_block_cost_on_1000_objects() {
         // Python runs tag every datablock for re-evaluation; health evaluates the depsgraph, so
         // part of its cost is the evaluation the next render/inspect would otherwise pay.
         eprintln!(
-            "health bench {n} objects: python.exec {off:.2} ms without health, {on:.2} ms with \
+            "health bench {n} objects: python.run_file {off:.2} ms without health, {on:.2} ms with \
              (+{:.2} ms; health.ms {inner:.2}); depsgraph evaluation after a run without health \
              {eval:.2} ms",
             on - off

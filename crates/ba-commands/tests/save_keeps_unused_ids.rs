@@ -31,10 +31,23 @@ impl Harness {
 
     /// Users and fake-user flag of material `name`, or null when it does not exist.
     fn material_users(&mut self, name: &str) -> Value {
-        let code = format!(
-            "import bpy\nm = bpy.data.materials.get({name:?})\nresult = None if m is None else [m.users, m.use_fake_user]"
-        );
-        self.ok("python.exec", json!({"code": code}))["result"].clone()
+        let read = |h: &mut Self, field: &str| {
+            h.handlers
+                .dispatch(
+                    "rna.get",
+                    &json!({"path": format!("materials[{name:?}].{field}")}),
+                    &h.eng,
+                    &mut h.state,
+                    &mut h.cfg,
+                    &h.specs,
+                )
+                .ok()
+                .map(|r| r["value"].clone())
+        };
+        match (read(self, "users"), read(self, "use_fake_user")) {
+            (Some(users), Some(fake)) => json!([users, fake]),
+            _ => Value::Null,
+        }
     }
 
     fn assert_clean_diff(&mut self, snapshot: &str) {

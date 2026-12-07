@@ -207,11 +207,11 @@ fn warm_cycles_render_after_settings_change_equals_cold() {
     ));
     failures.extend(check(
         &mut ok,
-        "python_exec_samples",
+        "rna_set_samples",
         &|ok| {
             ok(
-                "python.exec",
-                json!({"code": "import bpy\nbpy.context.scene.cycles.samples = 3\nresult = 1"}),
+                "rna.set",
+                json!({"path": "scene.cycles.samples", "value": 3}),
             );
         },
         json!({}),

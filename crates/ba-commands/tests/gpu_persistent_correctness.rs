@@ -2,7 +2,7 @@
 //!
 //! For EVERY mutation kind (custom prop driving a driver, keys,
 //! F-curve modifier, object transform, modifier property, material socket,
-//! node link, frame change, python.exec edit, plus an optional external production scene
+//! node link, frame change, a binding edit, plus an optional external production scene
 //! with custom-property controls, see `ExternalScene`), this test verifies:
 //!   1. The warm render after the mutation ACTUALLY changes visually relative to before.
 //!   2. The warm render matches a fresh cold render (re-opened from disk in the
@@ -30,7 +30,7 @@ use support::key_two_interp;
 /// - `BA_TEST_SCENE`: path of the .blend (section 10 is skipped when unset or missing)
 /// - `BA_TEST_SCENE_CONTROL`: object holding the custom-property controls
 /// - `BA_TEST_SCENE_KEY_PROPS`: comma-separated properties keyed to 0 (CONSTANT) around the frame
-/// - `BA_TEST_SCENE_PY_PROP`: optional property set to 25 by python.exec, then keyed
+/// - `BA_TEST_SCENE_PY_PROP`: optional property set to 25 through the binding, then keyed
 /// - `BA_TEST_SCENE_FRAME`: frame to render (default 100)
 struct ExternalScene {
     path: PathBuf,
@@ -390,18 +390,18 @@ fn persistent_render_matches_cold_across_all_mutation_kinds() {
     );
     let _after_link = h.verify_mutation("08_node_link", &before_link, 1, 320, 180);
 
-    // 9. python.exec arbitrary edit (scale Hero and move camera).
+    // 9. An arbitrary edit through the binding (scale Hero and move it).
     let before_py = h.render_to("09_before_py", 1, 320, 180);
     h.ok(
-        "python.exec",
-        json!({"code": "import bpy
-bpy.data.objects['Hero'].scale = (1.6, 1.6, 0.5)
-bpy.data.objects['Hero'].location.x = -1.1
-result = True"}),
+        "script.run",
+        json!({"code": "const hero = D.objects.get('Hero');
+hero.scale = [1.6, 1.6, 0.5];
+hero.location[0] = -1.1;
+return true;"}),
     );
-    let _after_py = h.verify_mutation("09a_python_exec", &before_py, 1, 320, 180);
+    let _after_py = h.verify_mutation("09a_binding_edit", &before_py, 1, 320, 180);
 
-    // 9b. python.exec setting a custom property WITHOUT calling update_tag()
+    // 9b. Setting a custom property WITHOUT calling update_tag()
     //     must still refresh drivers on next frame_set / render!
     h.ok(
         "rig.define_controls",
@@ -419,10 +419,10 @@ result = True"}),
     );
     let before_py_cp = h.render_to("09b_before_py_cp", 1, 320, 180);
     h.ok(
-        "python.exec",
-        json!({"code": "import bpy\nbpy.data.objects['Controls_PY']['shift_x'] = 1.6\nresult = True"}),
+        "script.run",
+        json!({"code": "D.objects.get('Controls_PY')['shift_x'] = 1.6; return true;"}),
     );
-    let _after_py_cp = h.verify_mutation("09b_py_cprop_no_tag", &before_py_cp, 1, 320, 180);
+    let _after_py_cp = h.verify_mutation("09b_cprop_no_tag", &before_py_cp, 1, 320, 180);
     let _ = after_cp;
 
     // 10. Optional external-scene repro: a production .blend with animated custom-property
@@ -510,12 +510,12 @@ result = True"}),
             "[10a_ext_batch_const] warm render diverged from cold render! diff={ext_vs_cold:?}"
         );
 
-        // 10b. python.exec followed by keys on the same property.
+        // 10b. A binding write followed by keys on the same property.
         if let Some(prop) = &ext.py_prop {
             h.ok(
-                "python.exec",
+                "script.run",
                 json!({"code": format!(
-                    "import bpy\nbpy.data.objects[{:?}][{:?}] = 25.0\nresult = True",
+                    "D.objects.get({:?})[{:?}] = 25.0; return true;",
                     ext.control, prop
                 )}),
             );

@@ -84,8 +84,20 @@ fn gpu_is_on_by_default_when_a_device_exists_and_says_why_not() {
     assert_eq!(gpu["enabled"], false, "{gpu}");
     assert_eq!(gpu["backend"], "NONE");
     assert_eq!(gpu["reason"], "config gpu=auto: no usable GPU device");
+    // A Python run's health block reports the same state.
+    let script = root.join("probe.py");
+    std::fs::write(
+        &script,
+        "result = 1
+",
+    )
+    .unwrap();
     let run = m
-        .call("no-device", "python.exec", json!({"code": "x = 1"}))
+        .call(
+            "no-device",
+            "python.run_file",
+            json!({"path": script.to_string_lossy()}),
+        )
         .unwrap();
     assert_eq!(run["health"]["gpu"]["enabled"], false, "{run}");
     assert_eq!(run["health"]["gpu"]["reason"], gpu["reason"]);

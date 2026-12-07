@@ -65,7 +65,13 @@ impl Harness {
     }
 
     fn py(&mut self, code: &str) -> Value {
-        self.call("python.exec", json!({ "code": code }))["result"].clone()
+        let path = std::env::temp_dir().join(format!("ba-effects-{}.py", std::process::id()));
+        std::fs::write(&path, code).expect("write the setup script");
+        self.call(
+            "python.run_file",
+            json!({"path": path.to_string_lossy(), "health": false}),
+        )["result"]
+            .clone()
     }
 
     fn fails(&mut self, cmd: &str, params: Value) -> CommandError {

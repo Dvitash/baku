@@ -160,10 +160,10 @@ fn queued_write_is_visible(socket: &Path, trial: u32) -> bool {
         let mut a = Client::connect_retry(&busy_socket);
         ok(
             a.call(
-                "python.exec",
-                json!({"code": "import time; time.sleep(1.0)"}),
+                "script.run",
+                json!({"code": "const t0 = Date.now(); while (Date.now() - t0 < 1000) {} return true;", "timeout_ms": 120_000}),
             ),
-            "busy python.exec",
+            "busy script.run",
         );
     });
     thread::sleep(Duration::from_millis(200));
@@ -183,10 +183,10 @@ fn queued_write_is_visible(socket: &Path, trial: u32) -> bool {
     let mut c = Client::connect_retry(socket);
     let probe = ok(
         c.call(
-            "python.exec",
-            json!({"code": format!("import bpy\nresult = '{}' in bpy.data.objects['J0'].keys()", key)}),
+            "script.run",
+            json!({"code": format!("return D.objects.get('J0').keys().includes('{key}');"), "full_result": true}),
         ),
-        "probe python.exec",
+        "probe script.run",
     );
     busy.join().expect("busy client");
     let done = ok(

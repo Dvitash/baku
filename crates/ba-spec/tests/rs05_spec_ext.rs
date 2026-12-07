@@ -28,7 +28,6 @@ const EXPECTED: &[(&str, &str, bool, bool)] = &[
     ("asset.export", "asset", false, false),
     ("schema.search", "schema", false, false),
     ("schema.describe", "schema", false, false),
-    ("python.exec", "python", true, false),
     ("python.run_file", "python", true, false),
     ("addon.list", "addon", false, false),
     ("addon.enable", "addon", true, false),
@@ -316,7 +315,8 @@ fn rs05_configure_covers_workbench_and_cycles_devices() {
 #[test]
 fn rs05_python_timeout_is_not_capped_at_60_seconds() {
     let registry = SpecRegistry::load_all();
-    for name in ["python.exec", "python.run_file"] {
+    {
+        let name = "python.run_file";
         let spec = registry.get(name).expect(name);
         let timeout = param_property(spec, "timeout_ms");
         let maximum = timeout.get("maximum").and_then(|v| v.as_u64()).unwrap();
@@ -456,12 +456,11 @@ fn rs05_specs_serialize_round_trip() {
 #[test]
 fn rs05_escape_and_python_commands_exist() {
     let registry = SpecRegistry::load_all();
-    // v2 names: python.exec / python.run_file, not the old script.exec.
-    assert!(registry.get("python.exec").is_some());
+    // v2 name: python.run_file, not the old script.exec.
     assert!(registry.get("python.run_file").is_some());
     assert!(
         registry.get("script.exec").is_none(),
-        "python.exec supersedes script.exec"
+        "python.run_file supersedes script.exec"
     );
     for name in ["rna.get", "rna.set", "ops.call"] {
         assert!(registry.get(name).is_some(), "{name}");
