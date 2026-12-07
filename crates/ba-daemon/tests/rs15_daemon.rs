@@ -225,7 +225,10 @@ fn client_scenario(socket: &Path, config_path: &Path) {
     assert_eq!(config["exists"], false);
 
     let set = ok(
-        keeper.call("config.set", json!({ "key": "pool_size", "value": 3 })),
+        keeper.call(
+            "config.set",
+            json!({ "key": "pool_size", "value": 3, "persist": true }),
+        ),
         "config.set pool_size",
     );
     assert_eq!(set["config"]["pool_size"], 3);
@@ -238,6 +241,7 @@ fn client_scenario(socket: &Path, config_path: &Path) {
     let mode = fs::metadata(config_path).unwrap().permissions().mode() & 0o777;
     assert_eq!(mode, 0o600, "config file must be 0600");
 
+    let before = fs::read(config_path).expect("config written");
     let flat = ok(
         keeper.call(
             "config.set",
@@ -246,6 +250,15 @@ fn client_scenario(socket: &Path, config_path: &Path) {
         "config.set flat",
     );
     assert_eq!(flat["config"]["default_engine"], "BLENDER_WORKBENCH");
+    assert_eq!(
+        flat["persisted"], false,
+        "config.set is session-scoped by default"
+    );
+    assert_eq!(
+        fs::read(config_path).unwrap(),
+        before,
+        "config.set without persist: true must leave the file byte-identical"
+    );
 
     let invalid = keeper.call("config.set", json!({ "pool_size": 999 }));
     assert_eq!(err_code(invalid), ErrorCode::ValidationError);

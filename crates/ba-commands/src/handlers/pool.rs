@@ -358,7 +358,7 @@ fn handle_scale(ctx: &mut CommandContext<'_>, params: &Value) -> Result<Value, C
     let (persisted, path, persist_error) = if !persist {
         (false, None, None)
     } else {
-        match crate::handlers::config::persist_config(ctx.config) {
+        match crate::handlers::config::persist_config(ctx.config, &["pool_size"], &[]) {
             Ok((path, _bytes)) => (true, Some(path), None),
             Err(err) => (false, None, Some(err)),
         }

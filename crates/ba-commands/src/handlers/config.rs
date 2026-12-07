@@ -2,15 +2,19 @@
 //!
 //! The daemon owns one live `BaConfig` for the whole session, so these handlers are
 //! the only supported way to change session defaults (cycles_device, timeouts,
-//! idle shutdown, preview mode, ...) at runtime. Changes are applied immediately
-//! and, unless `persist` is false, written to the user config file:
+//! idle shutdown, preview mode, ...) at runtime. Changes apply to this session
+//! immediately and are written to the user config file only with `persist: true`
+//! (one agent's settings must not change the machine config for everyone):
 //!
 //!   $BLENDER_AGENT_CONFIG
 //!   $XDG_CONFIG_HOME/blender-agent/config.json
 //!   ~/.config/blender-agent/config.json   (default)
 //!
-//! The file is created atomically with mode 0600. Environment overrides
-//! (`BLENDER_AGENT_*`) win over the file and are listed by `config.get`.
+//! Only the keys a call changes are written: they are merged into the file's current
+//! content (other keys, unknown ones included, stay as they are), so a daemon whose live
+//! config came from defaults, the environment or another file never overwrites the
+//! machine's settings. The file is replaced atomically with mode 0600. Environment
+//! overrides (`BLENDER_AGENT_*`) win over the file and are listed by `config.get`.
 
 use crate::{CommandContext, HandlerRegistry};
 use ba_protocol::{BaConfig, CommandError, ErrorCode};
@@ -21,6 +25,7 @@ use std::io::Write;
 use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::sync::RwLock;
+use std::sync::atomic::{AtomicU64, Ordering};
 
 /// Every key accepted by `config.set` / `config.reset`.
 pub const KEYS: &[&str] = &[
@@ -412,21 +417,92 @@ pub fn parse_updates(params: &Value) -> Result<BTreeMap<String, Value>, CommandE
     Ok(updates)
 }
 
-/// Write `cfg` to `path` atomically (0600, same-directory temp file + rename).
+/// Write `cfg` to `path` atomically (0600, same-directory temp file + rename), replacing the
+/// whole file. Daemons persist through [`persist_config`], which merges only changed keys.
 pub fn persist_config_to(path: &Path, cfg: &BaConfig) -> Result<u64, String> {
+    let mut text = serde_json::to_string_pretty(cfg).map_err(|e| e.to_string())?;
+    text.push('\n');
+    write_atomic(path, &text)
+}
+
+/// Merge the live values of the `set` keys into the config file at `path` and drop the
+/// `remove` keys, leaving every other key in the file (unknown ones included) as it was.
+///
+/// The read-modify-write runs under an exclusive lock on a sibling `.<name>.lock` file, so
+/// daemons persisting different keys at the same time never lose each other's writes. A file
+/// that is not a JSON object is left untouched and reported.
+pub fn persist_keys_to(
+    path: &Path,
+    cfg: &BaConfig,
+    set: &[&str],
+    remove: &[&str],
+) -> Result<u64, String> {
+    ensure_parent(path)?;
+    let lock = fs::OpenOptions::new()
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .mode(0o600)
+        .open(sibling(path, "lock"))
+        .map_err(|e| e.to_string())?;
+    lock.lock().map_err(|e| e.to_string())?;
+    let mut file = match fs::read_to_string(path) {
+        Ok(text) => match serde_json::from_str::<Value>(&text) {
+            Ok(Value::Object(map)) => map,
+            Ok(_) | Err(_) => {
+                return Err(format!(
+                    "{} is not a JSON object; fix it or delete it with config.reset delete_file: true",
+                    path.display()
+                ));
+            }
+        },
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => serde_json::Map::new(),
+        Err(e) => return Err(e.to_string()),
+    };
+    let live = serde_json::to_value(cfg).map_err(|e| e.to_string())?;
+    for key in set {
+        if let Some(value) = live.get(*key) {
+            file.insert((*key).to_string(), value.clone());
+        }
+    }
+    for key in remove {
+        file.remove(*key);
+    }
+    let mut text = serde_json::to_string_pretty(&file).map_err(|e| e.to_string())?;
+    text.push('\n');
+    write_atomic(path, &text)
+}
+
+fn ensure_parent(path: &Path) -> Result<(), String> {
     if let Some(parent) = path.parent()
         && !parent.as_os_str().is_empty()
     {
         fs::create_dir_all(parent).map_err(|e| e.to_string())?;
         let _ = fs::set_permissions(parent, fs::Permissions::from_mode(0o700));
     }
-    let mut text = serde_json::to_string_pretty(cfg).map_err(|e| e.to_string())?;
-    text.push('\n');
+    Ok(())
+}
+
+/// `.<file name>.<suffix>` next to `path`.
+fn sibling(path: &Path, suffix: &str) -> PathBuf {
     let file_name = path
         .file_name()
         .and_then(|n| n.to_str())
         .unwrap_or("config.json");
-    let tmp = path.with_file_name(format!(".{}.tmp.{}", file_name, std::process::id()));
+    path.with_file_name(format!(".{}.{}", file_name, suffix))
+}
+
+fn write_atomic(path: &Path, text: &str) -> Result<u64, String> {
+    static TMP_SEQ: AtomicU64 = AtomicU64::new(0);
+    ensure_parent(path)?;
+    let tmp = sibling(
+        path,
+        &format!(
+            "tmp.{}.{}",
+            std::process::id(),
+            TMP_SEQ.fetch_add(1, Ordering::Relaxed)
+        ),
+    );
     {
         let mut file = fs::OpenOptions::new()
             .write(true)
@@ -446,10 +522,15 @@ pub fn persist_config_to(path: &Path, cfg: &BaConfig) -> Result<u64, String> {
     Ok(text.len() as u64)
 }
 
-/// Persist to the active config path.
-pub fn persist_config(cfg: &BaConfig) -> Result<(PathBuf, u64), String> {
+/// Persist the `set` keys' live values to the active config path and drop the `remove` keys
+/// (see [`persist_keys_to`]).
+pub fn persist_config(
+    cfg: &BaConfig,
+    set: &[&str],
+    remove: &[&str],
+) -> Result<(PathBuf, u64), String> {
     let path = config_path();
-    let bytes = persist_config_to(&path, cfg)?;
+    let bytes = persist_keys_to(&path, cfg, set, remove)?;
     Ok((path, bytes))
 }
 
@@ -487,11 +568,13 @@ fn reset_keys(cfg: &mut BaConfig, keys: Option<&[String]>) -> Result<(), Command
 fn persist_outcome(
     cfg: &BaConfig,
     persist: bool,
+    set: &[&str],
+    remove: &[&str],
 ) -> (bool, Option<PathBuf>, Option<u64>, Option<String>) {
     if !persist {
         return (false, None, None, None);
     }
-    match persist_config(cfg) {
+    match persist_config(cfg, set, remove) {
         Ok((path, bytes)) => (true, Some(path), Some(bytes), None),
         Err(err) => (false, None, None, Some(err)),
     }
@@ -530,10 +613,7 @@ fn handle_set(ctx: &mut CommandContext<'_>, params: &Value) -> Result<Value, Com
                 )),
         );
     }
-    let persist = params
-        .get("persist")
-        .and_then(|v| v.as_bool())
-        .unwrap_or(true);
+    let persist = params.get("persist").and_then(Value::as_bool) == Some(true);
     let apply_engine = params
         .get("apply_engine")
         .and_then(|v| v.as_bool())
@@ -559,7 +639,8 @@ fn handle_set(ctx: &mut CommandContext<'_>, params: &Value) -> Result<Value, Com
         })?;
     }
     *ctx.config = next;
-    let (persisted, path, bytes, persist_error) = persist_outcome(ctx.config, persist);
+    let set: Vec<&str> = updates.keys().map(String::as_str).collect();
+    let (persisted, path, bytes, persist_error) = persist_outcome(ctx.config, persist, &set, &[]);
     Ok(json!({
         "config": ctx.config,
         "updated": updates.keys().collect::<Vec<_>>(),
@@ -597,15 +678,12 @@ fn handle_reset(ctx: &mut CommandContext<'_>, params: &Value) -> Result<Value, C
             deleted = true;
         }
     }
-    let persist = params
-        .get("persist")
-        .and_then(|v| v.as_bool())
-        .unwrap_or(!delete_file);
-    let (persisted, path, bytes, persist_error) = persist_outcome(ctx.config, persist);
+    let persist = params.get("persist").and_then(Value::as_bool) == Some(true);
     let reset: Vec<&str> = match &keys {
         Some(keys) => keys.iter().map(String::as_str).collect(),
         None => KEYS.to_vec(),
     };
+    let (persisted, path, bytes, persist_error) = persist_outcome(ctx.config, persist, &[], &reset);
     Ok(json!({
         "config": ctx.config,
         "reset": reset,
@@ -743,6 +821,61 @@ mod tests {
         assert_eq!(loaded.default_engine, "CYCLES");
         assert!(status.parse_error.is_none());
 
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn persist_keys_merges_into_the_file_and_never_loses_concurrent_writes() {
+        let dir = temp_dir("merge");
+        let path = dir.join("config.json");
+        fs::write(&path, r#"{"gpu_min_free_mib": 4000, "future_key": [1]}"#).unwrap();
+        // The live config disagrees with the file on gpu_min_free_mib; only named keys are written.
+        let cfg = BaConfig {
+            gpu_min_free_mib: 0,
+            pool_size: 2,
+            max_workers: 3,
+            gpu_slots: 4,
+            ..BaConfig::default()
+        };
+        persist_keys_to(&path, &cfg, &["pool_size"], &[]).unwrap();
+        let on_disk: Value = serde_json::from_str(&fs::read_to_string(&path).unwrap()).unwrap();
+        assert_eq!(
+            on_disk,
+            json!({"gpu_min_free_mib": 4000, "future_key": [1], "pool_size": 2})
+        );
+        let mode = fs::metadata(&path).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode, 0o600);
+
+        let writers: Vec<_> = ["max_workers", "gpu_slots", "preview_mode", "log_level"]
+            .into_iter()
+            .map(|key| {
+                let (path, cfg) = (path.clone(), cfg.clone());
+                std::thread::spawn(move || {
+                    for _ in 0..20 {
+                        persist_keys_to(&path, &cfg, &[key], &[]).unwrap();
+                    }
+                })
+            })
+            .collect();
+        for writer in writers {
+            writer.join().unwrap();
+        }
+        let on_disk: Value = serde_json::from_str(&fs::read_to_string(&path).unwrap()).unwrap();
+        for key in ["gpu_min_free_mib", "future_key", "pool_size", "max_workers"] {
+            assert!(on_disk.get(key).is_some(), "{key} lost: {on_disk}");
+        }
+        assert_eq!(on_disk["gpu_slots"], 4);
+        assert_eq!(on_disk["preview_mode"], json!(cfg.preview_mode));
+
+        persist_keys_to(&path, &cfg, &[], &["pool_size", "max_workers"]).unwrap();
+        let on_disk: Value = serde_json::from_str(&fs::read_to_string(&path).unwrap()).unwrap();
+        assert!(on_disk.get("pool_size").is_none() && on_disk.get("max_workers").is_none());
+        assert_eq!(on_disk["gpu_min_free_mib"], 4000);
+
+        // A file that is not a JSON object is reported, never replaced.
+        fs::write(&path, b"{not json").unwrap();
+        assert!(persist_keys_to(&path, &cfg, &["pool_size"], &[]).is_err());
+        assert_eq!(fs::read(&path).unwrap(), b"{not json");
         let _ = fs::remove_dir_all(&dir);
     }
 

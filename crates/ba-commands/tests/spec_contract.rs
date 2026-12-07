@@ -55,7 +55,8 @@ fn all_93_specs_match_handlers_and_dispatch_gpu_free() {
         );
     }
 
-    // The sweep persists config.set/config.reset: keep it off the user's real config.
+    // The sweep runs config.set/config.reset: keep them off the user's real config even if one
+    // persisted.
     let dir = std::env::temp_dir().join(format!(
         "ba-spec-contract-{}-{}",
         std::process::id(),
@@ -262,8 +263,8 @@ fn all_93_specs_match_handlers_and_dispatch_gpu_free() {
         )
     );
     assert!(
-        dir.join("config.json").exists(),
-        "config.set must persist to the test config override"
+        !dir.join("config.json").exists(),
+        "config.set/config.reset without persist: true must not write the config file"
     );
     let _ = std::fs::remove_dir_all(&dir);
 }

@@ -206,10 +206,10 @@ pub fn specs() -> Vec<CommandSpec> {
         CommandSpec {
             name: "config.set".into(),
             category: "config".into(),
-            summary: "Set daemon configuration values (preview mode, timeouts, GPU slots, pool size, ...) and persist them for future daemons. Use render.configure for the scene's own render settings.".into(),
-            description: "Applies a partial map of configuration keys to the running daemon and saves the values to the user config file so newly spawned daemons inherit them. Unlisted keys are unchanged; values are validated against the documented types and ranges. Runtime effects depend on the key: timeouts/log level/preview mode/thumbnail size apply immediately, pool_size and prewarm_shaders affect the supervisor's warm pool, and cache_dir/idle_shutdown_secs/default engine/device apply to new daemons. Changing default_engine does NOT retarget the currently open scene's render engine.".into(),
+            summary: "Set this session daemon's configuration values (preview mode, timeouts, GPU slots, pool size, ...); persist: true also saves them for future daemons. Use render.configure for the scene's own render settings.".into(),
+            description: "Applies a partial map of configuration keys to the running daemon. By default the change lasts for this session only and the config file is untouched; persist: true also merges just the keys set here into the user config file (other keys in the file stay as they are) so newly spawned daemons on this machine inherit them. Unlisted keys are unchanged; values are validated against the documented types and ranges. Runtime effects depend on the key: timeouts/log level/preview mode/thumbnail size apply immediately, pool_size and prewarm_shaders affect the supervisor's warm pool, and cache_dir/idle_shutdown_secs/default engine/device only reach new daemons through the file (persist: true). Changing default_engine does NOT retarget the currently open scene's render engine.".into(),
             when_to_use: "Use to tune the environment once (for example preview_mode=workbench, python_timeout_ms=1800000) rather than repeating per-command parameters. Use render.configure for the active scene's engine/resolution/samples; use pool.scale to change pool size right now; use config.reset to undo overrides.".into(),
-            side_effects: "Writes the user config file (for example ~/.config/blender-agent/config.json) and mutates the live config. Persisted settings outlive this daemon. Some changes (pool size, prewarm, cache dir) trigger supervisor work or only affect future daemons; none of them alter scene data.".into(),
+            side_effects: "Mutates the live config of this session daemon. With persist: true, also writes the set keys into the user config file (for example ~/.config/blender-agent/config.json), where they outlive this daemon and apply to every new daemon on the machine. Some changes (pool size, prewarm, cache dir) trigger supervisor work or only affect future daemons; none of them alter scene data.".into(),
             cost_hint: "Cheap; changing pool settings may start or stop workers.".into(),
             params_schema: {
                 let mut props = match config_properties() {
@@ -236,7 +236,7 @@ pub fn specs() -> Vec<CommandSpec> {
                 );
                 props.insert(
                     "persist".into(),
-                    json!({"type": "boolean", "default": true, "description": "Persist changes to the user config file."}),
+                    json!({"type": "boolean", "default": false, "description": "Also write the keys set here into the user config file (merged; other keys in the file are kept), so every new daemon on this machine inherits them. Leave false for settings only this session needs."}),
                 );
                 props.insert(
                     "apply_engine".into(),
@@ -269,9 +269,9 @@ pub fn specs() -> Vec<CommandSpec> {
             name: "config.reset".into(),
             category: "config".into(),
             summary: "Reset given configuration keys, or all of them, to the built-in defaults. Use config.set to set explicit values.".into(),
-            description: "Removes persisted overrides for the listed keys and restores their built-in defaults, or resets every key when 'keys' is omitted. Returns the keys that changed and the resulting effective configuration. Environment overrides still win over the file, so a key can remain at its environment value after a reset; that is reported through the effective config.".into(),
+            description: "Restores the built-in defaults of the listed keys in this session daemon, or of every key when 'keys' is omitted. With persist: true it also removes those keys from the user config file (other keys in the file stay). Returns the keys that changed and the resulting effective configuration. Environment overrides still win over the file, so a key can remain at its environment value after a reset; that is reported through the effective config.".into(),
             when_to_use: "Use to undo a tuning experiment, recover from a bad persisted value, or return a machine to known defaults. Use config.set to set explicit values; use config.get to see effective values and defaults without changing anything.".into(),
-            side_effects: "Rewrites the user config file and mutates the live config. Does not touch scene data, snapshots, or running jobs. A pool or timeout change takes effect as described for config.set.".into(),
+            side_effects: "Mutates the live config; with persist: true removes the reset keys from the user config file, and delete_file deletes that file. Does not touch scene data, snapshots, or running jobs. A pool or timeout change takes effect as described for config.set.".into(),
             cost_hint: "Cheap; persisting writes one small file.".into(),
             params_schema: json!({
                 "type": "object",
@@ -283,8 +283,8 @@ pub fn specs() -> Vec<CommandSpec> {
                         "minItems": 1,
                         "uniqueItems": true
                     },
-                    "persist": {"type": "boolean", "description": "Persist reset to the config file. Defaults to true, or false when delete_file is true."},
-                    "delete_file": {"type": "boolean", "default": false, "description": "Delete the user config file instead of rewriting it."}
+                    "persist": {"type": "boolean", "default": false, "description": "Also remove the reset keys from the user config file, so new daemons use the defaults for them too."},
+                    "delete_file": {"type": "boolean", "default": false, "description": "Delete the user config file."}
                 },
                 "additionalProperties": false
             }),

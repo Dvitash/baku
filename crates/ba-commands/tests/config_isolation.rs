@@ -1,7 +1,7 @@
 //! Regression guard: tests must never write the user's real config
-//! (~/.config/blender-agent/config.json). config.set / config.reset persist by
-//! default, so spec_contract.rs once reset the machine's config to defaults on
-//! every `cargo test --workspace`.
+//! (~/.config/blender-agent/config.json). config.set / config.reset used to persist
+//! by default, so spec_contract.rs once reset the machine's config to defaults on
+//! every `cargo test --workspace`; the audit stays strict in case a call persists.
 //!
 //! Every test source (crates/*/tests, tear/src, tear/tests) that runs commands
 //! and can persist a config (names config.set / config.reset, calls
