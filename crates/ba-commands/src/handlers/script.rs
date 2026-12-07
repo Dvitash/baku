@@ -76,6 +76,27 @@ mod vm {
     const MAX_VALUE_DEPTH: usize = 128;
     /// How often a background script checks for job.cancel while it computes or waits.
     const CANCEL_POLL: Duration = Duration::from_millis(5);
+    /// How long each side of a ba call spins for the other before sleeping: a script's calls
+    /// follow each other within microseconds, and a sleep and wake-up costs about as much as a
+    /// cheap command.
+    const HANDOFF_SPIN: Duration = Duration::from_micros(50);
+
+    /// Receive like `recv_timeout`, spinning for HANDOFF_SPIN first.
+    fn recv_spinning<T>(rx: &mpsc::Receiver<T>, timeout: Duration) -> Result<T, RecvTimeoutError> {
+        let started = Instant::now();
+        loop {
+            match rx.try_recv() {
+                Ok(value) => return Ok(value),
+                Err(mpsc::TryRecvError::Disconnected) => {
+                    return Err(RecvTimeoutError::Disconnected);
+                }
+                Err(mpsc::TryRecvError::Empty) if started.elapsed() < HANDOFF_SPIN => {
+                    std::hint::spin_loop()
+                }
+                Err(mpsc::TryRecvError::Empty) => return rx.recv_timeout(timeout),
+            }
+        }
+    }
     /// Operators that run Python, refused inside a script like python.* itself.
     const PYTHON_OPERATORS: [&str; 3] = [
         "script.python_file_run",
@@ -187,7 +208,7 @@ mod vm {
                 if crate::handlers::jobs::is_cancelled() {
                     cancel.store(true, Ordering::Relaxed);
                 }
-                match rx.recv_timeout(CANCEL_POLL) {
+                match recv_spinning(&rx, CANCEL_POLL) {
                     Ok(Msg::Call {
                         cmd,
                         params,
@@ -467,7 +488,10 @@ mod vm {
                     location,
                     reply,
                 });
-                match sent.ok().and_then(|()| answer.recv().ok()) {
+                let received = sent
+                    .ok()
+                    .and_then(|()| recv_spinning(&answer, Duration::MAX).ok());
+                match received {
                     Some(Ok(value)) => Ok(HostValue::from_json(&value)),
                     Some(Err(error)) if error.code == ErrorCode::JobCancelled => {
                         Err(HostValue::Interrupt)
