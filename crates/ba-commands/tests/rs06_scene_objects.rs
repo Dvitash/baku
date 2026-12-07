@@ -892,6 +892,18 @@ fn rs06_scene_objects_mesh() {
         eprintln!("RS06_SCENE BA_TEST_SCENE not set; skipped external-scene measurements");
     }
 
+    // Explicit default bones: false with name keeps the single-object detail shape.
+    h.ok(
+        objects::handle_create,
+        json!({"type": "cube", "name": "BonesDefaultCube"}),
+    );
+    let single_default = h.ok(
+        scene::handle_object_inspect,
+        json!({"name": "BonesDefaultCube", "bones": false}),
+    );
+    assert_eq!(single_default["name"], json!("BonesDefaultCube"));
+    assert!(single_default.get("frames").is_none(), "{single_default}");
+
     let final_compact = h.ok(scene::handle_inspect, json!({"compact": true}));
     eprintln!(
         "RS06_TOY scene={} objects={}",

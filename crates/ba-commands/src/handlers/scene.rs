@@ -835,9 +835,9 @@ pub fn handle_object_inspect(
     ctx: &mut CommandContext<'_>,
     params: &Value,
 ) -> Result<Value, CommandError> {
-    let many = ["objects", "frames", "bones"]
-        .iter()
-        .any(|key| params.get(*key).is_some());
+    let many = params.get("objects").is_some()
+        || params.get("frames").is_some()
+        || params.get("bones").and_then(Value::as_bool) == Some(true);
     if many || params.get("name").is_none() {
         return inspect_rows(ctx, params);
     }
