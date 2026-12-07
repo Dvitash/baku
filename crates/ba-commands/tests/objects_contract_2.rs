@@ -50,7 +50,11 @@ impl Harness {
             registry: &self.specs,
             registered_commands: &[],
         };
-        handler(&mut ctx, &params)
+        let result = handler(&mut ctx, &params);
+        // Handlers are called and the scene read without dispatch: evaluate what they left
+        // pending, as the next dispatched command would.
+        ba_commands::eval::flush(&self.eng, &mut self.state)?;
+        result
     }
 
     fn ok(&mut self, handler: HandlerFn, params: Value) -> Value {

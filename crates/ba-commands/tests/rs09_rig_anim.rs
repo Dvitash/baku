@@ -23,6 +23,10 @@ fn call(
     let specs = SpecRegistry::load_all();
     let registry = HandlerRegistry::new();
     let names = registry.names();
+    // Handlers are called directly: run the evaluation dispatch runs before this command.
+    if !ba_commands::eval::passes(name) {
+        ba_commands::eval::flush(engine, state)?;
+    }
     let mut ctx = CommandContext {
         engine,
         state,

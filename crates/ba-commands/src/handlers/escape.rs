@@ -749,8 +749,9 @@ fn shim_set(
 }
 
 pub fn handle_set(ctx: &mut CommandContext<'_>, params: &Value) -> Result<Value, CommandError> {
-    let mut out = set_value(ctx, params)?;
     let path = params.get("path").and_then(Value::as_str).unwrap_or("");
+    crate::eval::flush_if_path_animated(ctx.engine, ctx.state, path)?;
+    let mut out = set_value(ctx, params)?;
     if parse_rna_path(path).is_ok_and(|segments| canonical_path(&segments) == "scene.frame_current")
     {
         out["camera"] = frame_change(ctx.engine)?;

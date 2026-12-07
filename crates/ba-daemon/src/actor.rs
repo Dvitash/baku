@@ -87,6 +87,11 @@ impl Actor {
         };
         let result =
             if handlers::config::is_control(&req.cmd) || handlers::pool::is_control(&req.cmd) {
+                // Pool commands hand the scene to workers: evaluate what is pending first.
+                if let Err(error) = ba_commands::eval::flush(&self.engine, &mut self.state) {
+                    let elapsed = started.elapsed().as_secs_f64() * 1000.0;
+                    return Response::err(req.id.clone(), error.to_body(), elapsed);
+                }
                 let names = self.handlers.names();
                 let gpu = handlers::gpu::settings(&self.config, self.engine.gpu_enabled());
                 let mut ctx = CommandContext {

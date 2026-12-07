@@ -340,15 +340,38 @@ pub(crate) fn set_parent_inverse(
 /// Compact per-object summary returned by mutating object commands.
 ///
 pub(crate) fn object_summary(engine: &BlenderEngine, name: &str) -> Result<Value, CommandError> {
+    summary_from_detail(engine, name, object_detail(engine, json!({"name": name}))?)
+}
+
+/// `object_summary` from the original object, leaving the depsgraph evaluation pending; the
+/// same as `object_summary` for an object without animation, drivers or constraints.
+pub(crate) fn object_summary_unevaluated(
+    engine: &BlenderEngine,
+    state: &mut crate::SessionState,
+    name: &str,
+) -> Result<Value, CommandError> {
+    let detail = object_detail(engine, json!({"name": name, "evaluate": false}))?;
+    crate::eval::mark_if_deferred(state, &detail, crate::eval::Pending::Tagged);
+    summary_from_detail(engine, name, detail)
+}
+
+fn object_detail(engine: &BlenderEngine, payload: Value) -> Result<Value, CommandError> {
     let raw = engine
-        .inspect_op_json("object_detail", &json!({"name": name}).to_string())
+        .inspect_op_json("object_detail", &payload.to_string())
         .map_err(shim_err)?;
-    let detail: Value = serde_json::from_str(&raw).map_err(|e| {
+    serde_json::from_str(&raw).map_err(|e| {
         CommandError::new(
             ErrorCode::InternalError,
             format!("Invalid object_detail JSON: {e}"),
         )
-    })?;
+    })
+}
+
+fn summary_from_detail(
+    engine: &BlenderEngine,
+    name: &str,
+    detail: Value,
+) -> Result<Value, CommandError> {
     let tr = detail.get("transform").cloned().unwrap_or(json!({}));
     let loc = tr
         .get("location")

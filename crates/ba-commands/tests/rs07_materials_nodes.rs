@@ -19,6 +19,10 @@ fn call(
     specs: &SpecRegistry,
 ) -> Result<Value, CommandError> {
     let names: Vec<String> = Vec::new();
+    // Handlers are called directly: run the evaluation dispatch runs before this command.
+    if !ba_commands::eval::passes(name) {
+        ba_commands::eval::flush(eng, state)?;
+    }
     let mut ctx = CommandContext {
         engine: eng,
         state,

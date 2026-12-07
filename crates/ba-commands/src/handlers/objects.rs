@@ -1485,9 +1485,10 @@ pub fn handle_create(ctx: &mut CommandContext<'_>, params: &Value) -> Result<Val
             false,
         )
         .map_err(shim_err)?;
-    engine.depsgraph_update().map_err(shim_err)?;
 
     if let Some(parent) = params.get("parent").and_then(Value::as_str) {
+        let chain = super::scene::object_and_ancestors(engine, parent);
+        crate::eval::flush_if_animated(engine, ctx.state, &chain)?;
         engine
             .object_set_parent(&actual, Some(parent))
             .map_err(shim_err)?;
@@ -1504,8 +1505,8 @@ pub fn handle_create(ctx: &mut CommandContext<'_>, params: &Value) -> Result<Val
     if let Some(collection) = params.get("collection").and_then(Value::as_str) {
         move_to_collection(engine, &actual, collection)?;
     }
-    engine.depsgraph_update().map_err(shim_err)?;
-    let row = object_summary(engine, &actual)?;
+    // A new object has no animation: its evaluated transform is its own.
+    let row = super::scene::object_summary_unevaluated(engine, ctx.state, &actual)?;
     Ok(shape_object_summary(row, Some(kind)))
 }
 
@@ -1515,6 +1516,8 @@ pub fn handle_transform(
 ) -> Result<Value, CommandError> {
     let name = require_str(params, "name")?;
     require_object(ctx.engine, name)?;
+    let chain = super::scene::object_and_ancestors(ctx.engine, name);
+    crate::eval::flush_if_animated(ctx.engine, ctx.state, &chain)?;
     let delta = params
         .get("delta")
         .and_then(Value::as_bool)
@@ -1622,7 +1625,7 @@ pub fn handle_transform(
         apply_transform_content(engine, name)?;
         applied = true;
     }
-    engine.depsgraph_update().map_err(shim_err)?;
+    crate::eval::mark(ctx.state, crate::eval::Pending::Tagged);
 
     let kind = super::scene::object_type(engine, name).unwrap_or_default();
     let location = super::scene::object_vec3(engine, name, "location")?;

@@ -3,6 +3,7 @@
 
 pub mod blend_digest;
 pub mod diff;
+pub mod eval;
 pub mod handlers;
 pub mod python_calls;
 pub mod shots;
@@ -28,12 +29,14 @@ pub type HandlerFn = fn(&mut CommandContext<'_>, &Value) -> Result<Value, Comman
 
 pub struct HandlerRegistry {
     handlers: BTreeMap<String, HandlerFn>,
+    names: Vec<String>,
 }
 
 impl HandlerRegistry {
     pub fn new() -> Self {
         let mut reg = Self {
             handlers: BTreeMap::new(),
+            names: Vec::new(),
         };
         handlers::register_all(&mut reg);
         reg
@@ -41,10 +44,11 @@ impl HandlerRegistry {
 
     pub fn register(&mut self, name: &str, f: HandlerFn) {
         self.handlers.insert(name.to_string(), f);
+        self.names = self.handlers.keys().cloned().collect();
     }
 
     pub fn names(&self) -> Vec<String> {
-        self.handlers.keys().cloned().collect()
+        self.names.clone()
     }
 
     pub fn dispatch(
@@ -90,7 +94,9 @@ impl HandlerRegistry {
         // Job-submission keys are the daemon's; the handler sees only its own params.
         let (_, clean_params) = handlers::jobs::extract_job_options(&clean_params);
 
-        let cmd_names = self.names();
+        if !eval::passes(cmd) {
+            eval::flush(engine, state)?;
+        }
         let gpu = handlers::gpu::settings(config, engine.gpu_enabled());
         let prev_dirty = state.dirty;
         if spec.mutating && !is_dry_run(cmd, &clean_params) {
@@ -101,7 +107,7 @@ impl HandlerRegistry {
             state,
             config,
             registry: specs,
-            registered_commands: &cmd_names,
+            registered_commands: &self.names,
         };
         match handlers::gpu::run_command(gpu, || handler(&mut ctx, &clean_params)) {
             Ok(val) => {

@@ -341,24 +341,22 @@ pub(crate) mod shim {
     }
 
     /// Modifier stack names, in evaluation order, from the existing C digest.
+    /// The object's modifier names in stack order, read one index at a time.
     pub(crate) fn modifier_names(
         eng: &BlenderEngine,
         object: &str,
     ) -> Result<Vec<String>, CommandError> {
-        let raw = eng.scene_state_digest_json().map_err(map_shim_err)?;
-        let digest: Value = serde_json::from_str(&raw)
-            .map_err(|e| internal(format!("state digest returned invalid JSON: {e}")))?;
-        Ok(digest
-            .get("objects")
-            .and_then(|o| o.get(object))
-            .and_then(|o| o.get("modifiers"))
-            .and_then(Value::as_array)
-            .map(|a| {
-                a.iter()
-                    .filter_map(|v| v.as_str().map(str::to_string))
-                    .collect()
-            })
-            .unwrap_or_default())
+        let owner = object_ref(object);
+        let mut names = Vec::new();
+        while let Ok(raw) =
+            eng.rna_get_json(&format!("{}.modifiers[{}].name", owner.rna, names.len()))
+        {
+            match serde_json::from_str::<Value>(&raw) {
+                Ok(Value::String(name)) => names.push(name),
+                _ => break,
+            }
+        }
+        Ok(names)
     }
 
     pub(crate) fn modifier_add(
@@ -619,6 +617,30 @@ pub(crate) mod shim {
         }
     }
 
+    /// Resolves object names for property validation.
+    pub(crate) trait Objects {
+        /// The object's type, or NOT_FOUND with the scene's object names.
+        fn require_type(&self, name: &str) -> Result<String, CommandError>;
+    }
+
+    impl Objects for SceneView {
+        fn require_type(&self, name: &str) -> Result<String, CommandError> {
+            self.require(name).map(|obj| obj.ty.clone())
+        }
+    }
+
+    /// Looks each name up in Blender instead of listing the scene first.
+    pub(crate) struct LiveObjects<'e>(pub &'e BlenderEngine);
+
+    impl Objects for LiveObjects<'_> {
+        fn require_type(&self, name: &str) -> Result<String, CommandError> {
+            match crate::handlers::scene::object_type(self.0, name) {
+                Some(ty) => Ok(ty),
+                None => scene_view(self.0)?.require_type(name),
+            }
+        }
+    }
+
     pub(crate) fn scene_view(eng: &BlenderEngine) -> Result<SceneView, CommandError> {
         let raw = eng.scene_inspect_json().map_err(map_shim_err)?;
         let parsed: Value = serde_json::from_str(&raw)
@@ -685,7 +707,7 @@ pub(crate) mod shim {
     }
 }
 
-use shim::{missing_param, number_f64, number_i64};
+use shim::{Objects, missing_param, number_f64, number_i64};
 
 /// Blender property names that must go through dedicated parameters.
 const FORBIDDEN_PROPS: [&str; 3] = ["name", "type", "rna_type"];
@@ -767,7 +789,7 @@ enum Assign {
 
 /// Validate and coerce one JSON value against the live RNA metadata.
 fn coerce_prop(
-    view: &shim::SceneView,
+    view: &dyn shim::Objects,
     meta: &shim::PropMeta,
     value: &Value,
     label: &str,
@@ -871,7 +893,7 @@ fn coerce_prop(
             let target = match name {
                 None | Some("") => None,
                 Some(name) => {
-                    view.require(name)?;
+                    view.require_type(name)?;
                     Some(name.to_string())
                 }
             };
@@ -951,7 +973,7 @@ fn assign_prop(
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn apply_props(
     eng: &BlenderEngine,
-    view: &shim::SceneView,
+    view: &dyn shim::Objects,
     owner: &shim::Ref,
     props: &Map<String, Value>,
     kind: &str,
@@ -1020,12 +1042,13 @@ fn require_modifier(object: &str, modifiers: &[String], name: &str) -> Result<us
 /// `modifier.add`: append a modifier and configure it from `props` + `texture`.
 pub fn handle_add(ctx: &mut CommandContext<'_>, params: &Value) -> Result<Value, CommandError> {
     let eng = ctx.engine;
-    let view = shim::scene_view(eng)?;
+    let view = shim::LiveObjects(eng);
     let object = params
         .get("object")
         .and_then(Value::as_str)
         .ok_or_else(|| missing_param("object", "Name of the target object."))?;
-    let obj = view.require(object)?;
+    let obj_ty = view.require_type(object)?;
+    crate::eval::flush_if_animated(eng, ctx.state, &[object.to_string()])?;
     let type_id = params
         .get("type")
         .and_then(Value::as_str)
@@ -1068,13 +1091,13 @@ pub fn handle_add(ctx: &mut CommandContext<'_>, params: &Value) -> Result<Value,
                 ErrorCode::InvalidState,
                 format!(
                     "Cannot add modifier type '{type_id}' to {} object '{object}'",
-                    obj.ty.to_lowercase()
+                    obj_ty.to_lowercase()
                 ),
             )
             .with_hint(
                 "The object type or its existing stack does not accept this modifier. Modifiers need a geometry object: MESH, CURVE, SURFACE, FONT, LATTICE, POINTCLOUD, VOLUME, CURVES or GREASEPENCIL; Empties accept only NODES (Geometry Nodes), while cameras, lights and armatures accept none. CLOTH, COLLISION, DYNAMIC_PAINT, FLUID and SOFTBODY allow only one per object.",
             )
-            .with_details(json!({"object": object, "object_type": obj.ty, "modifier_type": type_id})));
+            .with_details(json!({"object": object, "object_type": obj_ty, "modifier_type": type_id})));
         }
     };
     let owner = shim::modifier_ref(object, &mod_name);
@@ -1106,7 +1129,7 @@ pub fn handle_add(ctx: &mut CommandContext<'_>, params: &Value) -> Result<Value,
 #[allow(clippy::too_many_arguments)]
 fn configure_added(
     eng: &BlenderEngine,
-    view: &shim::SceneView,
+    view: &dyn shim::Objects,
     object: &str,
     mod_name: &str,
     owner: &shim::Ref,

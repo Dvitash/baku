@@ -240,30 +240,62 @@ fn exec_control_define(engine: &BlenderEngine, payload: &Value) -> Result<Value,
 }
 
 fn exec_driver_check(engine: &BlenderEngine, payload: &Value) -> Result<Value, CommandError> {
+    let exists = |name: &str| super::scene::object_type(engine, name).is_some();
     let object = payload.get("object").and_then(Value::as_str).unwrap_or("");
-    let available = scene_objects_list(engine)?;
-    let object_exists = available.iter().any(|n| n == object);
+    let object_exists = exists(object);
     let mut missing = Vec::new();
     if let Some(vars) = payload.get("variables").and_then(Value::as_array) {
         for v in vars {
             let vname = v.get("name").and_then(Value::as_str).unwrap_or("?");
             if let Some(t) = v.get("target").and_then(Value::as_str)
-                && !available.iter().any(|n| n == t)
+                && !exists(t)
             {
                 missing.push(json!({"variable": vname, "field": "target", "object": t}));
             }
             if let Some(t2) = v.get("target2").and_then(Value::as_str)
-                && !available.iter().any(|n| n == t2)
+                && !exists(t2)
             {
                 missing.push(json!({"variable": vname, "field": "target2", "object": t2}));
             }
         }
     }
+    // The scene's object names only go into the error details.
+    let available = if object_exists && missing.is_empty() {
+        Vec::new()
+    } else {
+        scene_objects_list(engine)?
+    };
     Ok(json!({
         "object_exists": object_exists,
         "missing": missing,
         "available": available.into_iter().take(50).collect::<Vec<_>>(),
     }))
+}
+
+/// Whether the driver's value, and so its validity after evaluation, can depend on state a
+/// pending evaluation would change: anything but custom properties of objects without
+/// animation data.
+fn variables_read_evaluated(engine: &BlenderEngine, variables: &[Value]) -> bool {
+    variables.iter().any(|v| {
+        let custom_prop = v
+            .get("type")
+            .and_then(Value::as_str)
+            .unwrap_or("SINGLE_PROP")
+            == "SINGLE_PROP"
+            && v.get("data_path")
+                .and_then(Value::as_str)
+                .is_some_and(|p| p.starts_with("[\"") && p.ends_with("\"]") && !p.contains("]["));
+        let animated = ["target", "target2"].iter().any(|key| {
+            v.get(*key).and_then(Value::as_str).is_some_and(|t| {
+                super::scene::rna_opt(
+                    engine,
+                    &format!("{}.animation_data", super::scene::rna_key(t)),
+                )
+                .is_some_and(|a| !a.is_null())
+            })
+        });
+        !custom_prop || animated
+    })
 }
 
 fn exec_driver_set(engine: &BlenderEngine, payload: &Value) -> Result<Value, CommandError> {
@@ -910,6 +942,11 @@ pub fn handle_drive(ctx: &mut CommandContext<'_>, params: &Value) -> Result<Valu
         return Err(invalid_expression(&label, expression, &compile_error));
     }
 
+    if ctx.state.eval_pending.is_some() && variables_read_evaluated(ctx.engine, &variables) {
+        crate::eval::flush(ctx.engine, ctx.state)?;
+    }
+    // evaluate: false leaves the depsgraph to the next command that needs it; the shim then
+    // evaluates the new driver alone and reports is_valid_after_eval.
     let applied = match exec_driver_set(
         ctx.engine,
         &json!({
@@ -920,6 +957,7 @@ pub fn handle_drive(ctx: &mut CommandContext<'_>, params: &Value) -> Result<Valu
             "variables": variables,
             "allow_python_expr": allow_python_expr,
             "unsafe_hint": DRIVER_UNSAFE_HINT,
+            "evaluate": false,
         }),
     ) {
         Ok(applied) => applied,
@@ -943,13 +981,17 @@ pub fn handle_drive(ctx: &mut CommandContext<'_>, params: &Value) -> Result<Valu
         .get("index")
         .and_then(Value::as_i64)
         .unwrap_or(index.max(0));
-    let is_valid = driver_is_valid_after_eval(ctx.engine, object, data_path, applied_index)?
-        .unwrap_or_else(|| {
-            applied
-                .get("is_valid")
-                .and_then(Value::as_bool)
-                .unwrap_or(false)
-        });
+    crate::eval::mark_if_deferred(ctx.state, &applied, crate::eval::Pending::Tagged);
+    let evaluated = match applied.get("is_valid_after_eval").and_then(Value::as_bool) {
+        Some(valid) => Some(valid),
+        None => driver_is_valid_after_eval(ctx.engine, object, data_path, applied_index)?,
+    };
+    let is_valid = evaluated.unwrap_or_else(|| {
+        applied
+            .get("is_valid")
+            .and_then(Value::as_bool)
+            .unwrap_or(false)
+    });
     let is_simple = applied
         .get("is_simple_expression")
         .and_then(Value::as_bool)

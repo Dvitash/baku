@@ -48,6 +48,8 @@ pub struct SessionState {
     pub shot_tiles: crate::shots::TileCache,
     /// python.* calls of this session, reported by session.info.
     pub python_calls: crate::python_calls::PythonCalls,
+    /// Depsgraph evaluation left for the next command that needs it (see `eval`).
+    pub eval_pending: Option<crate::eval::Pending>,
 }
 
 impl SessionState {
@@ -76,6 +78,7 @@ impl SessionState {
             health_baseline: None,
             shot_tiles: Default::default(),
             python_calls: crate::python_calls::PythonCalls::new(crate::python_calls::default_log()),
+            eval_pending: None,
         }
     }
 

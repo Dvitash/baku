@@ -112,8 +112,14 @@ fn exec_keyframe(engine: &BlenderEngine, payload: &Value) -> Result<Value, Comma
             hidden.push(obj.to_string());
         }
     }
+    // Without hidden objects the frame re-evaluation is left to the next command that needs
+    // it (evaluate: false); hidden ones are evaluated now, while enabled.
+    let evaluate = !hidden.is_empty();
     let result = engine
-        .anim_op_json("keyframe", &json!({"tracks": tracks}).to_string())
+        .anim_op_json(
+            "keyframe",
+            &json!({"tracks": tracks, "evaluate": evaluate}).to_string(),
+        )
         .map_err(map_shim_err);
     for obj in &hidden {
         engine
@@ -660,6 +666,7 @@ pub fn handle_keyframe(
         })
         .collect();
     let applied = exec_keyframe(ctx.engine, &json!({"jobs": apply_jobs}))?;
+    crate::eval::mark_if_deferred(ctx.state, &applied, crate::eval::Pending::NewFrame);
     let report = applied
         .get("objects")
         .and_then(Value::as_object)
