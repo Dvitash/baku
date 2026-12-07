@@ -416,3 +416,117 @@ fn rna_runs_on_blenders_thread_while_computing() {
         assert_eq!(out, json!([true, 19]));
     });
 }
+
+/// Handles stay valid across what bpy's do: other IDs created and removed, mode switches, ba commands,
+/// evaluation, arrays growing; only the removal of their own data, or a reset, ends them, with an error.
+#[test]
+fn handles_survive_other_edits_and_end_only_with_their_data() {
+    shared_engine(false, |eng| {
+        if !rna_available() {
+            return;
+        }
+        let mut s = Session::new(eng);
+        let out = s.run(
+            r#"
+            const me = D.meshes.new("held_me"); me.vertices.add(8);
+            const ob = D.objects.new("held", me); C.scene.collection.objects.link(ob);
+            const other = D.objects.new("other", null); C.scene.collection.objects.link(other);
+            ob.modifiers.new("Sub", "SUBSURF");
+            ob.location = [1, 2, 3]; ob.keyframe_insert("location", -1, 1); ob.keyframe_insert("location", -1, 10);
+            C.view_layer.objects.active = ob;
+            const mod = ob.modifiers.get("Sub"), render = C.scene.render, vert = me.vertices.get(2);
+            const fcurve = ob.animation_data.action.layers.get(0).strips.get(0).channelbags.get(0).fcurves.get(0);
+            const point = fcurve.keyframe_points.get(0);
+            const reads = () => [ob.name, me.name, mod.levels, render.resolution_x > 0, vert.co.length, fcurve.data_path, point.co[0]];
+            const steps = [];
+            const step = (name) => { try { reads(); steps.push(name); } catch (e) { steps.push(name + ": " + e.message); } };
+            for (let i = 0; i < 100; i++) C.scene.collection.objects.link(D.objects.new("n" + i, null));
+            step("creations");
+            D.objects.remove(other);
+            step("removal of another");
+            await ba.ops.call({op: "object.mode_set", args: {mode: "EDIT"}});
+            await ba.ops.call({op: "object.mode_set", args: {mode: "OBJECT"}});
+            step("mode switch");
+            await ba.object.transform({name: "held", location: [4, 5, 6]});
+            step("ba command");
+            await ba.scene.inspect({});
+            C.evaluated_depsgraph_get();
+            step("evaluation");
+            me.vertices.add(100);
+            ob.keyframe_insert("location", -1, 20);
+            step("arrays grow");
+            const active = C.view_layer.objects.active.name;
+            D.objects.remove(ob);
+            let removed;
+            try { ob.name; } catch (e) { removed = [e.message, e.code]; }
+            return {steps, active, removed, me: me.name};
+            "#,
+        );
+        assert_eq!(
+            out["steps"],
+            json!([
+                "creations",
+                "removal of another",
+                "mode switch",
+                "ba command",
+                "evaluation",
+                "arrays grow"
+            ]),
+            "{out}"
+        );
+        assert_eq!(out["active"], json!("held"));
+        assert_eq!(
+            out["removed"],
+            json!(["StructRNA of type Object has been removed", "RNA_REMOVED"])
+        );
+        assert_eq!(out["me"], json!("held_me"));
+        // A reset replaces every ID: handles kept across it raise.
+        let out = s.run(
+            r#"
+            const ob = D.objects.new("before_reset", null);
+            await ba.session.reset({});
+            try { return ob.name; } catch (e) { return e.code; }
+            "#,
+        );
+        assert_eq!(out, json!("RNA_REMOVED"));
+    });
+}
+
+/// Data a function makes or hands back stays reachable: AnimData of an embedded node tree, a Key after its
+/// own animation_data_create, an evaluated object across to_mesh and to_mesh_clear.
+#[test]
+fn function_results_and_evaluated_data_stay_valid() {
+    shared_engine(false, |eng| {
+        if !rna_available() {
+            return;
+        }
+        let mut s = Session::new(eng);
+        let out = s.run(
+            r#"
+            const nt = D.materials.new("M").node_tree;
+            nt.nodes.new("ShaderNodeBsdfPrincipled");
+            const ad = nt.animation_data_create();
+            const before = ad.drivers.find('nodes["Principled BSDF"].inputs[2].default_value', 0);
+            const driver = ad.drivers.new('nodes["Principled BSDF"].inputs[2].default_value', 0);
+            const me = D.meshes.new("k"); me.vertices.add(3);
+            const ob = D.objects.new("K", me); C.scene.collection.objects.link(ob);
+            ob.shape_key_add("Basis", false);
+            const key = ob.data.shape_keys;
+            key.animation_data_create();
+            const cube = D.objects.new("E", D.meshes.new("E")); C.scene.collection.objects.link(cube);
+            cube.data.vertices.add(8);
+            const ev = cube.evaluated_get(C.evaluated_depsgraph_get());
+            const temp = ev.to_mesh();
+            const n = temp.vertices.length;
+            ev.to_mesh_clear();
+            let cleared;
+            try { temp.vertices.length; } catch (e) { cleared = e.code; }
+            return {before, driver: driver.data_path, key: [key.name, key.animation_data !== null], n, cleared, ev: ev.name};
+            "#,
+        );
+        assert_eq!(
+            out,
+            json!({"before": null, "driver": "nodes[\"Principled BSDF\"].inputs[2].default_value", "key": ["Key", true], "n": 8, "cleared": "RNA_REMOVED", "ev": "E"})
+        );
+    });
+}

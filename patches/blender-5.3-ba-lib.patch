@@ -9369,10 +9369,10 @@ index 00000000..b8361553
 +}  // extern "C"
 diff --git a/source/creator/ba_shim_rna.cc b/source/creator/ba_shim_rna.cc
 new file mode 100644
-index 00000000..d5402233
+index 00000000..55e00c05
 --- /dev/null
 +++ b/source/creator/ba_shim_rna.cc
-@@ -0,0 +1,1412 @@
+@@ -0,0 +1,1581 @@
 +/* SPDX-FileCopyrightText: 2026 blender-agent contributors
 + * SPDX-License-Identifier: GPL-3.0-or-later
 + *
@@ -9405,6 +9405,7 @@ index 00000000..d5402233
 +
 +#include "ANIM_keyframing.hh"
 +#include "BKE_animsys.hh"
++#include "BKE_object_types.hh"
 +#include "BKE_report.hh"
 +#include "DEG_depsgraph.hh"
 +#include "DEG_depsgraph_query.hh"
@@ -9439,6 +9440,10 @@ index 00000000..d5402233
 +  std::string path;
 +  bool has_path = false;
 +  bool dead = false;
++  /** An evaluated copy (owner is its original): derived again from the depsgraph. */
++  bool evaluated = false;
++  /** An ID outside Main a function made (Object.to_mesh): valid while its parent holds it. */
++  bool temp = false;
 +};
 +
 +struct TypeInfo {
@@ -9456,6 +9461,8 @@ index 00000000..d5402233
 +uint32_t g_epoch = 1;
 +uint32_t g_id_epoch = 1;
 +uint32_t g_live_epoch = 0;
++/** g_epoch when the live set was last rebuilt: an ID missing from it is looked for once per epoch. */
++uint32_t g_live_seen = 0;
 +std::unordered_map<ID *, uint32_t> g_live;
 +bool g_mutated = false;
 +/* Strings and arrays handed out stay valid until the next call. */
@@ -9558,7 +9565,8 @@ index 00000000..d5402233
 +  /* Properties, own and inherited: [name, kind, static array length (-1 dynamic), read-only]. */
 +  ss << ",\"props\":[";
 +  bool first = true;
-+  if (!coll) {
++  /* A collection's own struct (LayerObjects: active, ...) has properties too. */
++  if (srna) {
 +    for (StructRNA *s : base_chain(srna)) {
 +      for (PropertyRNA &prop : *RNA_struct_type_properties(s)) {
 +        const char *ident = RNA_property_identifier(&prop);
@@ -9674,15 +9682,35 @@ index 00000000..d5402233
 +  }
 +  FOREACH_MAIN_ID_END;
 +  g_live_epoch = g_id_epoch;
++  g_live_seen = g_epoch;
 +}
 +
++/** Whether an ID is still in Main. The set is rebuilt when IDs may have been freed (g_id_epoch) and,
++ * once per epoch, when an ID is missing from it: a function may have made it (keyframe_insert makes an
++ * Action, shape_key_add a Key). */
 +bool id_live(ID *id, uint32_t uid)
 +{
 +  if (g_live_epoch != g_id_epoch) {
 +    rebuild_live();
 +  }
 +  auto it = g_live.find(id);
++  if (it == g_live.end() && g_live_seen != g_epoch) {
++    rebuild_live();
++    it = g_live.find(id);
++  }
 +  return it != g_live.end() && it->second == uid;
++}
++
++/** RNA functions that may free IDs, by name: the live set is rebuilt after them. */
++bool may_free_ids(FunctionRNA *func)
++{
++  const char *name = RNA_function_identifier(func);
++  for (const char *word : {"remove", "clear", "purge", "delete"}) {
++    if (strstr(name, word)) {
++      return true;
++    }
++  }
++  return false;
 +}
 +
 +PointerRNA root_ptr(int32_t root)
@@ -9694,11 +9722,40 @@ index 00000000..d5402233
 +  return RNA_pointer_create_discrete(nullptr, RNA_Context, C);
 +}
 +
++/** The handle last made for a (data, type or collection property) pair: a script reading the same data again in a
++ * loop reuses it while it is current, so the table grows with what the script reaches, not with its accesses. */
++struct ReuseKey {
++  const void *data;
++  const void *kind;
++  bool operator==(const ReuseKey &o) const
++  {
++    return data == o.data && kind == o.kind;
++  }
++};
++struct ReuseHash {
++  size_t operator()(const ReuseKey &k) const
++  {
++    return std::hash<const void *>()(k.data) * 31 + std::hash<const void *>()(k.kind);
++  }
++};
++std::unordered_map<ReuseKey, uint64_t, ReuseHash> g_reuse;
++
 +uint64_t add_handle(Handle h)
 +{
++  const ReuseKey key{h.ptr.data, h.coll ? static_cast<const void *>(h.coll) : h.ptr.type};
++  auto it = g_reuse.find(key);
++  if (it != g_reuse.end()) {
++    const Handle &e = g_handles[it->second];
++    if (!e.dead && e.epoch == g_epoch && e.coll == h.coll && e.ptr.data == h.ptr.data &&
++        e.ptr.type == h.ptr.type)
++    {
++      return it->second;
++    }
++  }
 +  h.epoch = g_epoch;
 +  h.type = h.ptr.type;
 +  g_handles.push_back(std::move(h));
++  g_reuse[key] = g_handles.size() - 1;
 +  return g_handles.size() - 1;
 +}
 +
@@ -9717,22 +9774,62 @@ index 00000000..d5402233
 +}
 +
 +/** A handle to an ID, or to sub-data derived from parent. */
++/** An ID that is not in Main: embedded, an evaluated copy, or made outside Main. */
++bool outside_main(const ID *id)
++{
++  return (id->flag & ID_FLAG_EMBEDDED_DATA) || (id->tag & (ID_TAG_COPIED_ON_EVAL | ID_TAG_NO_MAIN));
++}
++
 +Handle make_handle(const PointerRNA &np, int64_t parent)
 +{
 +  Handle h;
 +  h.ptr = np;
-+  if (is_main_id(np)) {
-+    h.owner = static_cast<ID *>(np.data);
++  ID *id = (np.type && RNA_struct_is_ID(np.type)) ? static_cast<ID *>(np.data) : nullptr;
++  if (id && (id->tag & ID_TAG_COPIED_ON_EVAL)) {
++    /* Valid while its original is; found again in the depsgraph. */
++    h.owner = DEG_get_original_id(id);
++    h.owner_uid = h.owner->session_uid;
++    h.evaluated = true;
++  }
++  else if (id && (id->tag & ID_TAG_NO_MAIN) && !(id->flag & ID_FLAG_EMBEDDED_DATA)) {
++    h.parent = parent;
++    h.temp = true;
++  }
++  else if (is_main_id(np)) {
++    h.owner = id;
 +    h.owner_uid = h.owner->session_uid;
 +  }
 +  else {
 +    h.parent = parent;
-+    if (np.owner_id && !(np.owner_id->flag & ID_FLAG_EMBEDDED_DATA)) {
++    if (np.owner_id && !outside_main(np.owner_id)) {
 +      h.owner = np.owner_id;
 +      h.owner_uid = np.owner_id->session_uid;
 +    }
 +  }
 +  return h;
++}
++
++/** A collection item with a name keeps it, to be found again when its collection is reallocated. */
++void name_item(Handle &item)
++{
++  if (!item.name.empty() || is_main_id(item.ptr) || !RNA_struct_name_property(item.ptr.type)) {
++    return;
++  }
++  if (char *name = RNA_struct_name_get_alloc(&item.ptr, nullptr, 0, nullptr)) {
++    item.name = name;
++    MEM_delete(name);
++  }
++}
++
++/** What a handle's properties belong to: the struct, or a collection's own struct. */
++PointerRNA target_ptr(const Handle &h)
++{
++  if (h.coll) {
++    std::optional<PointerRNA> cptr = RNA_property_collection_type_get(
++        const_cast<PointerRNA *>(&h.ptr), h.coll);
++    return cptr ? *cptr : PointerRNA{};
++  }
++  return h.ptr;
 +}
 +
 +/** The handle, checked for this epoch; nullptr (error set) when it is gone. */
@@ -9767,6 +9864,29 @@ index 00000000..d5402233
 +  if (h->owner && !id_live(h->owner, h->owner_uid)) {
 +    return removed();
 +  }
++  if (h->evaluated) {
++    ID *eval = DEG_get_evaluated_id(CTX_data_depsgraph_pointer(ba_creator_context()), h->owner);
++    if (!eval || !(eval->tag & ID_TAG_COPIED_ON_EVAL)) {
++      return removed();
++    }
++    h->ptr = RNA_id_pointer_create(eval);
++    h->epoch = g_epoch;
++    return h;
++  }
++  if (h->temp) {
++    Handle *p = h->parent >= 0 ? resolve(uint64_t(h->parent)) : nullptr;
++    h = &g_handles[hi];
++    const Object *ob = (p && !p->coll && p->ptr.type && RNA_struct_is_a(p->ptr.type, RNA_Object)) ?
++                           static_cast<const Object *>(p->ptr.data) :
++                           nullptr;
++    if (!ob || (static_cast<const void *>(ob->runtime->object_as_temp_mesh) != h->ptr.data &&
++                static_cast<const void *>(ob->runtime->object_as_temp_curve) != h->ptr.data))
++    {
++      return removed();
++    }
++    h->epoch = g_epoch;
++    return h;
++  }
 +  const bool is_id = !h->coll && h->owner && h->ptr.data == h->owner;
 +  if (!is_id) {
 +    PointerRNA np;
@@ -9779,19 +9899,25 @@ index 00000000..d5402233
 +      }
 +      if (h->coll) {
 +        /* A collection of the parent struct. */
-+        np = p->ptr;
++        np = target_ptr(*p);
++      }
++      else if (h->via) {
++        /* A pointer property of the parent: whatever it points to now, as bpy's path would. */
++        PointerRNA owner = target_ptr(*p);
++        np = RNA_property_pointer_get(&owner, h->via);
++        if (!np.data || np.type != h->type) {
++          return removed();
++        }
 +      }
 +      else if (p->coll) {
-+        /* An item of the parent collection. */
-+        bool found = false;
-+        if (!h->name.empty()) {
++        /* An item of the parent collection: the same data where it was; else, for a named item, the item of
++         * that name or the same data elsewhere (renamed); else the item at the same index, as the path
++         * coll[index] would resolve after the array was reallocated. */
++        bool found = RNA_property_collection_lookup_int(&p->ptr, p->coll, h->index, &np) &&
++                     np.data == h->ptr.data;
++        if (!found && !h->name.empty()) {
 +          found = RNA_property_collection_lookup_string(&p->ptr, p->coll, h->name.c_str(), &np);
-+        }
-+        else {
-+          found = RNA_property_collection_lookup_int(&p->ptr, p->coll, h->index, &np) &&
-+                  np.data == h->ptr.data;
 +          if (!found) {
-+            /* Moved within the collection: find the same data. */
 +            int i = 0;
 +            RNA_PROP_BEGIN (&p->ptr, itemptr, p->coll) {
 +              if (itemptr.data == h->ptr.data) {
@@ -9804,14 +9930,19 @@ index 00000000..d5402233
 +            }
 +            RNA_PROP_END;
 +          }
++          if (found) {
++            char *name = RNA_struct_name_get_alloc(&np, nullptr, 0, nullptr);
++            h->name = name ? name : "";
++            if (name) {
++              MEM_delete(name);
++            }
++          }
++        }
++        else if (!found) {
++          found = RNA_property_collection_lookup_int(&p->ptr, p->coll, h->index, &np) &&
++                  np.type == h->type;
 +        }
 +        if (!found || !np.data) {
-+          return removed();
-+        }
-+      }
-+      else if (h->via) {
-+        np = RNA_property_pointer_get(&p->ptr, h->via);
-+        if (!np.data || np.data != h->ptr.data) {
 +          return removed();
 +        }
 +      }
@@ -9850,7 +9981,7 @@ index 00000000..d5402233
 +PropertyRNA *prop_of(Handle &h, uint32_t pi)
 +{
 +  TypeInfo &ti = type_of(h);
-+  if (h.coll || pi >= ti.props.size()) {
++  if (pi >= ti.props.size()) {
 +    fail_code("RNA_INVALID", "invalid property index for " + type_name(h));
 +    return nullptr;
 +  }
@@ -10024,7 +10155,8 @@ index 00000000..d5402233
 +
 +bool write_prop(bContext *C, Handle &h, PropertyRNA *prop, int index, const BaRnaValue &v)
 +{
-+  PointerRNA *ptr = &h.ptr;
++  PointerRNA target = target_ptr(h);
++  PointerRNA *ptr = &target;
 +  const std::string label = prop_label(prop, h);
 +  if (!RNA_property_editable(ptr, prop) || denied_write(ptr->type)) {
 +    return fail_code("RNA_READ_ONLY", label + " is read-only");
@@ -10274,6 +10406,7 @@ index 00000000..d5402233
 +               PropertyRNA *parm,
 +               void *data,
 +               BaRnaValue *out,
++               int64_t self_handle,
 +               int64_t coll_handle)
 +{
 +  *out = {};
@@ -10357,10 +10490,37 @@ index 00000000..d5402233
 +          index = RNA_property_collection_lookup_index(&ch.ptr, ch.coll, &np);
 +        }
 +      }
++      PropertyRNA *via = nullptr;
++      const ID *id = RNA_struct_is_ID(np.type) ? static_cast<const ID *>(np.data) : nullptr;
++      if (index < 0 && !id) {
++        /* What the struct now holds in one of its pointers (animation_data_create gives
++         * animation_data): derived from that pointer, as reading it would be. */
++        Handle &sh = g_handles[size_t(self_handle)];
++        PointerRNA owner = target_ptr(sh);
++        RNA_STRUCT_BEGIN (&owner, prop) {
++          if (RNA_property_type(prop) == PROP_POINTER &&
++              RNA_property_pointer_get(&owner, prop).data == np.data)
++          {
++            via = prop;
++            break;
++          }
++        }
++        RNA_STRUCT_END;
++      }
 +      if (index >= 0) {
 +        Handle item = make_handle(np, coll_handle);
 +        item.index = index;
++        name_item(item);
 +        h = add_handle(std::move(item));
++      }
++      else if (via) {
++        Handle derived = make_handle(np, self_handle);
++        derived.via = via;
++        h = add_handle(std::move(derived));
++      }
++      else if (id && (id->tag & ID_TAG_NO_MAIN) && !(id->flag & ID_FLAG_EMBEDDED_DATA)) {
++        /* Object.to_mesh: the object holds it until to_mesh_clear. */
++        h = add_handle(make_handle(np, self_handle));
 +      }
 +      else {
 +        h = loose_handle(np);
@@ -10392,6 +10552,7 @@ index 00000000..d5402233
 +    return BA_ERR_NOT_INIT;
 +  }
 +  g_handles.clear();
++  g_reuse.clear();
 +  g_live.clear();
 +  g_live_epoch = 0;
 +  g_epoch++;
@@ -10409,6 +10570,7 @@ index 00000000..d5402233
 +    ba_mark_scene_mutated(false);
 +  }
 +  g_handles.clear();
++  g_reuse.clear();
 +  g_handles.shrink_to_fit();
 +  g_live.clear();
 +  g_mutated = false;
@@ -10468,7 +10630,7 @@ index 00000000..d5402233
 +  }
 +  if (RNA_property_type(p) == PROP_COLLECTION) {
 +    Handle c;
-+    c.ptr = h->ptr;
++    c.ptr = target_ptr(*h);
 +    c.coll = p;
 +    c.parent = int64_t(handle);
 +    c.via = p;
@@ -10481,7 +10643,8 @@ index 00000000..d5402233
 +    out->num = encode(add_handle(std::move(c)));
 +    return BA_OK;
 +  }
-+  value_from_prop(ba_creator_context(), &h->ptr, p, int64_t(handle), out);
++  PointerRNA target = target_ptr(*h);
++  value_from_prop(ba_creator_context(), &target, p, int64_t(handle), out);
 +  return BA_OK;
 +}
 +
@@ -10495,20 +10658,21 @@ index 00000000..d5402233
 +  if (!p) {
 +    return BA_ERR_INVALID_ARG;
 +  }
-+  const int len = RNA_property_array_check(p) ? RNA_property_array_length(&h->ptr, p) : 0;
++  PointerRNA target = target_ptr(*h);
++  const int len = RNA_property_array_check(p) ? RNA_property_array_length(&target, p) : 0;
 +  if (index < 0 || index >= len) {
 +    fail(prop_label(p, *h) + ": index " + std::to_string(index) + " out of range");
 +    return BA_ERR_INVALID_ARG;
 +  }
 +  switch (RNA_property_type(p)) {
 +    case PROP_FLOAT:
-+      *out = RNA_property_float_get_index(&h->ptr, p, index);
++      *out = RNA_property_float_get_index(&target, p, index);
 +      break;
 +    case PROP_INT:
-+      *out = RNA_property_int_get_index(&h->ptr, p, index);
++      *out = RNA_property_int_get_index(&target, p, index);
 +      break;
 +    case PROP_BOOLEAN:
-+      *out = RNA_property_boolean_get_index(&h->ptr, p, index);
++      *out = RNA_property_boolean_get_index(&target, p, index);
 +      break;
 +    default:
 +      break;
@@ -10562,6 +10726,7 @@ index 00000000..d5402233
 +  }
 +  Handle item = make_handle(np, int64_t(handle));
 +  item.index = index;
++  name_item(item);
 +  if (name) {
 +    item.name = name;
 +  }
@@ -10585,6 +10750,7 @@ index 00000000..d5402233
 +  for (size_t i = 0; i < items.size(); i++) {
 +    Handle item = make_handle(items[i], int64_t(handle));
 +    item.index = int32_t(i);
++    name_item(item);
 +    g_arr.push_back(encode(add_handle(std::move(item))));
 +  }
 +  *out_items = g_arr.data();
@@ -10675,6 +10841,9 @@ index 00000000..d5402233
 +    BKE_reports_free(&reports);
 +    /* Data may have been freed or moved: every handle is checked again before use. */
 +    g_epoch++;
++    if (may_free_ids(fn)) {
++      g_id_epoch++;
++    }
 +    g_mutated = true;
 +    for (auto &[ph, pp] : ptr_parms) {
 +      if (pp->data == nullptr) {
@@ -10683,7 +10852,7 @@ index 00000000..d5402233
 +      }
 +    }
 +    if (ok && ret) {
-+      read_parm(C, &self, ret, ret_data, out, h->coll ? int64_t(handle) : -1);
++      read_parm(C, &self, ret, ret_data, out, int64_t(handle), h->coll ? int64_t(handle) : -1);
 +    }
 +    else if (ok) {
 +      *out = {};
