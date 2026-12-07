@@ -401,12 +401,12 @@ fn timeout_during_calls_leaves_the_engine_serving() {
     });
 }
 
-/// Script threads are reused: after many runs, including ones that throw, time out or run out
-/// of heap, the process has no more of them than are kept idle (plus one ending), and each
-/// next run still works.
+/// The engine's thread drives the program, so runs start no thread of their own: after many
+/// runs, including ones that throw, time out or run out of heap, each next run still works
+/// and there are no script threads.
 #[cfg(target_os = "linux")]
 #[test]
-fn script_threads_are_reused() {
+fn scripts_run_on_the_engine_thread() {
     shared_engine(false, |eng| {
         let mut s = Session::new(eng);
         for i in 0..60 {
@@ -438,7 +438,7 @@ fn script_threads_are_reused() {
                 .is_ok_and(|name| name.trim() == "ba-script")
         })
         .count();
-    assert!(threads <= 3, "{threads} script threads");
+    assert_eq!(threads, 0, "{threads} script threads");
 }
 
 /// JavaScript writes 2.0 as 2: a FLOAT RNA property, an existing FLOAT custom property, float

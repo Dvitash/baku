@@ -1,9 +1,9 @@
 //! script.run: runs a confined JavaScript program (psychoscript) that calls ba commands.
 //!
-//! Blender may only be touched from the actor thread, and host functions must be
-//! `'static`, so the program runs on a scoped thread of its own while this thread
-//! serves its ba calls over a channel: each call goes through the same deprecated-name
-//! canonicalisation, validation and dispatch as a socket request, without the socket.
+//! Blender may only be touched from the actor thread, so the actor drives the program: its
+//! ba calls run there, one after the other, each through the same deprecated-name
+//! canonicalisation, validation and dispatch as a socket request, without the socket. A long
+//! stretch of compute moves to psychoscript's own worker, which hands host calls back.
 //! A ba-daemon built with --no-default-features leaves the VM out; the command then says so.
 
 use crate::{CommandContext, HandlerRegistry};
@@ -65,38 +65,15 @@ mod vm {
     use serde_json::{Map, json};
     use std::collections::BTreeMap;
     use std::sync::atomic::{AtomicBool, Ordering};
-    use std::sync::mpsc::{self, RecvTimeoutError, Sender};
-    use std::sync::{Arc, Mutex, OnceLock};
+    use std::sync::mpsc::{self, Sender};
+    use std::sync::{Arc, OnceLock};
     use std::task::{Context, Poll, Wake, Waker};
     use std::time::{Duration, Instant};
 
-    /// Stack for the program's thread: the VM recurses with the program's calls.
-    const VM_STACK_BYTES: usize = 64 << 20;
     /// ba results nest deeper than the VM's default of 32 (scene graphs, node trees).
     const MAX_VALUE_DEPTH: usize = 128;
     /// How often a background script checks for job.cancel while it computes or waits.
     const CANCEL_POLL: Duration = Duration::from_millis(5);
-    /// How long each side of a ba call spins for the other before sleeping: a script's calls
-    /// follow each other within microseconds, and a sleep and wake-up costs about as much as a
-    /// cheap command.
-    const HANDOFF_SPIN: Duration = Duration::from_micros(50);
-
-    /// Receive like `recv_timeout`, spinning for HANDOFF_SPIN first.
-    fn recv_spinning<T>(rx: &mpsc::Receiver<T>, timeout: Duration) -> Result<T, RecvTimeoutError> {
-        let started = Instant::now();
-        loop {
-            match rx.try_recv() {
-                Ok(value) => return Ok(value),
-                Err(mpsc::TryRecvError::Disconnected) => {
-                    return Err(RecvTimeoutError::Disconnected);
-                }
-                Err(mpsc::TryRecvError::Empty) if started.elapsed() < HANDOFF_SPIN => {
-                    std::hint::spin_loop()
-                }
-                Err(mpsc::TryRecvError::Empty) => return rx.recv_timeout(timeout),
-            }
-        }
-    }
     /// Operators that run Python, refused inside a script like python.* itself.
     const PYTHON_OPERATORS: [&str; 3] = [
         "script.python_file_run",
@@ -119,9 +96,6 @@ mod vm {
             location: Option<(u32, u32)>,
             reply: Sender<Result<Reply, CommandError>>,
         },
-        Done(Outcome),
-        Cancelled,
-        Panicked,
     }
 
     type HostWork = Box<dyn FnOnce(&mut CommandContext<'_>) -> Result<Reply, CommandError> + Send>;
@@ -196,147 +170,121 @@ mod vm {
         );
 
         let started = Instant::now();
-        let mut stats = Stats::default();
-        let (tx, rx) = mpsc::channel::<Msg>();
         let cancel = Arc::new(AtomicBool::new(false));
-        let outcome = {
-            let program_tx = tx.clone();
-            let program_cancel = Arc::clone(&cancel);
-            let spawned = start_program(Box::new(move || {
-                // A panic must not reach the actor thread.
-                let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                    execute(
-                        &code,
-                        data,
-                        limits,
-                        commands,
-                        program_tx.clone(),
-                        &program_cancel,
-                    )
-                }));
-                let last = match outcome {
-                    Ok(Some(outcome)) => Msg::Done(outcome),
-                    Ok(None) => Msg::Cancelled,
-                    Err(_) => Msg::Panicked,
-                };
-                (program_tx, last)
-            }));
-            drop(tx);
-            if let Err(error) = spawned {
-                return Err(CommandError::new(
-                    ErrorCode::InternalError,
-                    format!("could not start the script thread: {error}"),
-                ));
-            }
-            // Every way out of this loop is the program's last message (or its thread gone),
-            // so nothing of the program runs after run returns.
-            loop {
-                // job.cancel on a background script stops it at its next step or call.
-                if crate::handlers::jobs::is_cancelled() {
-                    cancel.store(true, Ordering::Relaxed);
-                }
-                match recv_spinning(&rx, CANCEL_POLL) {
-                    Ok(Msg::Call {
-                        cmd,
-                        params,
-                        location,
-                        reply,
-                    }) => {
-                        let result = if cancel.load(Ordering::Relaxed) {
-                            Err(cancelled())
-                        } else {
-                            call(ctx, &cmd, params, location, &mut stats)
-                        };
-                        let _ = reply.send(result);
-                    }
-                    Ok(Msg::Host {
-                        name,
-                        work,
-                        location,
-                        reply,
-                    }) => {
-                        let started = Instant::now();
-                        let result = if cancel.load(Ordering::Relaxed) {
-                            Err(cancelled())
-                        } else {
-                            ctx.state.dirty = true;
-                            work(ctx)
-                        };
-                        record(&mut stats, name, &result, location, started);
-                        let _ = reply.send(result);
-                    }
-                    Ok(Msg::Done(outcome)) => break Ok(outcome),
-                    Ok(Msg::Cancelled) => break Err(cancelled()),
-                    Err(RecvTimeoutError::Timeout) => {}
-                    Ok(Msg::Panicked) => {
-                        break Err(CommandError::new(
-                            ErrorCode::InternalError,
-                            "the script VM panicked; the session is unaffected",
-                        ));
-                    }
-                    Err(RecvTimeoutError::Disconnected) => {
-                        break Err(CommandError::new(
-                            ErrorCode::InternalError,
-                            "the script thread ended without an outcome",
-                        ));
-                    }
-                }
-            }
-        }?;
-        finish(outcome, stats, started)
-    }
-
-    /// A program for a script thread: runs it and returns the channel and the message that
-    /// end it, sent once the thread is ready for the next program.
-    type Program = Box<dyn FnOnce() -> (Sender<Msg>, Msg) + Send>;
-
-    /// Script threads kept for the next program: a thread with VM_STACK_BYTES of stack takes
-    /// longer to start than a small program runs. They only run the VM; Blender stays with
-    /// the actor thread.
-    const IDLE_THREADS: usize = 2;
-
-    fn idle_threads() -> &'static Mutex<Vec<Sender<Program>>> {
-        static IDLE: OnceLock<Mutex<Vec<Sender<Program>>>> = OnceLock::new();
-        IDLE.get_or_init(Mutex::default)
-    }
-
-    /// Run `program` on an idle script thread, or on a new one when none is idle.
-    fn start_program(program: Program) -> std::io::Result<()> {
-        let idle = idle_threads()
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .pop();
-        let program = match idle {
-            Some(thread) => match thread.send(program) {
-                Ok(()) => return Ok(()),
-                Err(mpsc::SendError(program)) => program,
-            },
-            None => program,
+        let mut serving = Serving {
+            ctx,
+            stats: Stats::default(),
+            cancel: Arc::clone(&cancel),
         };
-        let (thread, programs) = mpsc::channel::<Program>();
-        thread.send(program).expect("receiver is held here");
-        std::thread::Builder::new()
-            .name("ba-script".into())
-            .stack_size(VM_STACK_BYTES)
-            .spawn(move || {
-                for program in &programs {
-                    let (tx, last) = program();
-                    // Idle before the last message, so the next run finds this thread.
-                    let kept = {
-                        let mut idle = idle_threads().lock().unwrap_or_else(|e| e.into_inner());
-                        let keep = idle.len() < IDLE_THREADS;
-                        if keep {
-                            idle.push(thread.clone());
-                        }
-                        keep
+        let outcome = {
+            let _serving = ServingGuard::set(&mut serving);
+            // A panic in the VM must not unwind through the actor.
+            std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                execute(&code, data, limits, commands, Server, &cancel)
+            }))
+        };
+        let outcome = match outcome {
+            Ok(Some(outcome)) => Ok(outcome),
+            Ok(None) => Err(cancelled()),
+            Err(_) => Err(CommandError::new(
+                ErrorCode::InternalError,
+                "the script VM panicked; the session is unaffected",
+            )),
+        }?;
+        finish(outcome, serving.stats, started)
+    }
+
+    /// The session a run's ba calls go to, set on the actor thread for the run's duration.
+    struct Serving<'a, 'c> {
+        ctx: &'a mut CommandContext<'c>,
+        stats: Stats,
+        cancel: Arc<AtomicBool>,
+    }
+
+    impl Serving<'_, '_> {
+        fn serve(&mut self, msg: Msg) {
+            // job.cancel on a background script stops it at its next call, also when the
+            // program never pauses between calls.
+            if crate::handlers::jobs::is_cancelled() {
+                self.cancel.store(true, Ordering::Relaxed);
+            }
+            let cancelled_now = self.cancel.load(Ordering::Relaxed);
+            match msg {
+                Msg::Call {
+                    cmd,
+                    params,
+                    location,
+                    reply,
+                } => {
+                    let result = if cancelled_now {
+                        Err(cancelled())
+                    } else {
+                        call(self.ctx, &cmd, params, location, &mut self.stats)
                     };
-                    let _ = tx.send(last);
-                    if !kept {
-                        break;
-                    }
+                    let _ = reply.send(result);
                 }
-            })
-            .map(drop)
+                Msg::Host {
+                    name,
+                    work,
+                    location,
+                    reply,
+                } => {
+                    let started = Instant::now();
+                    let result = if cancelled_now {
+                        Err(cancelled())
+                    } else {
+                        self.ctx.state.dirty = true;
+                        work(self.ctx)
+                    };
+                    record(&mut self.stats, name, &result, location, started);
+                    let _ = reply.send(result);
+                }
+            }
+        }
+    }
+
+    thread_local! {
+        static SERVING: std::cell::Cell<*mut Serving<'static, 'static>> =
+            const { std::cell::Cell::new(std::ptr::null_mut()) };
+    }
+
+    /// Points SERVING at a run's session until dropped.
+    struct ServingGuard;
+
+    impl ServingGuard {
+        fn set(serving: &mut Serving<'_, '_>) -> Self {
+            // The lifetimes are erased only while the guard, which run holds on this thread for
+            // the run, keeps the pointer set.
+            let erased: *mut Serving<'static, 'static> = (serving as *mut Serving<'_, '_>).cast();
+            SERVING.with(|cell| cell.set(erased));
+            ServingGuard
+        }
+    }
+
+    impl Drop for ServingGuard {
+        fn drop(&mut self) {
+            SERVING.with(|cell| cell.set(std::ptr::null_mut()));
+        }
+    }
+
+    /// Where the program's ba calls go. The program runs on the actor thread, which drives it
+    /// (psychoscript moves a long stretch of compute to a worker of its own and hands every host
+    /// call back to the driving thread), so a call is served at once, in-process, on the only
+    /// thread that touches Blender.
+    #[derive(Clone)]
+    struct Server;
+
+    impl Server {
+        fn send(&self, msg: Msg) -> Result<(), mpsc::SendError<Msg>> {
+            let serving = SERVING.with(std::cell::Cell::get);
+            if serving.is_null() {
+                return Err(mpsc::SendError(msg));
+            }
+            // SAFETY: set by ServingGuard for the run on this thread and reset after it; serving
+            // a call never starts another run, so the session is not borrowed twice.
+            unsafe { (*serving).serve(msg) };
+            Ok(())
+        }
     }
 
     /// One ba call from the program, run here on the actor thread.
@@ -487,7 +435,7 @@ mod vm {
         data: Value,
         limits: Limits,
         commands: Arc<Vec<String>>,
-        tx: Sender<Msg>,
+        tx: Server,
         cancel: &AtomicBool,
     ) -> Option<Outcome> {
         let bulk = bulk(tx.clone());
@@ -526,6 +474,10 @@ mod vm {
         let waker = Waker::from(Arc::new(Unpark(std::thread::current())));
         let mut cx = Context::from_waker(&waker);
         loop {
+            // job.cancel on a background script stops it at its next step or call.
+            if crate::handlers::jobs::is_cancelled() {
+                cancel.store(true, Ordering::Relaxed);
+            }
             if cancel.load(Ordering::Relaxed) {
                 return None;
             }
@@ -538,7 +490,7 @@ mod vm {
 
     /// The `ba` global: `ba.<category>.<command>(params)` for every callable command, as plain
     /// objects, so a name that is not a command reads as undefined.
-    fn namespace(prefix: &str, commands: &[String], tx: &Sender<Msg>) -> HostValue {
+    fn namespace(prefix: &str, commands: &[String], tx: &Server) -> HostValue {
         let mut keys: Vec<&str> = commands
             .iter()
             .filter_map(|name| name.strip_prefix(prefix)?.split('.').next())
@@ -559,7 +511,7 @@ mod vm {
         )
     }
 
-    fn command_fn(cmd: String, tx: Sender<Msg>) -> HostFunction {
+    fn command_fn(cmd: String, tx: Server) -> HostFunction {
         HostFunction::new(move |args, call| {
             let params = match args.first() {
                 None | Some(HostValue::Undefined) | Some(HostValue::Null) => json!({}),
@@ -574,9 +526,7 @@ mod vm {
                     location,
                     reply,
                 });
-                let received = sent
-                    .ok()
-                    .and_then(|()| recv_spinning(&answer, Duration::MAX).ok());
+                let received = sent.ok().and_then(|()| answer.recv().ok());
                 match received {
                     Some(Ok(value)) => Ok(HostValue::from_json(&value)),
                     Some(Err(error)) if error.code == ErrorCode::JobCancelled => {
@@ -591,10 +541,9 @@ mod vm {
         })
     }
 
-    /// The `bulk` global: calls that take typed arrays, read in place by the program's thread.
-    /// Send `work` to the actor thread and turn its reply into the program's value.
+    /// Run `work` with the session and turn its reply into the program's value.
     fn host_call(
-        tx: &Sender<Msg>,
+        tx: &Server,
         name: &'static str,
         location: Option<(u32, u32)>,
         work: HostWork,
@@ -637,7 +586,7 @@ mod vm {
     }
 
     /// The `bulk` global: calls that take or give typed arrays.
-    fn bulk(tx: Sender<Msg>) -> HostValue {
+    fn bulk(tx: Server) -> HostValue {
         let upload_tx = tx.clone();
         let upload = HostFunction::new(move |args, call| {
             let mesh = mesh_arrays(args.first());
