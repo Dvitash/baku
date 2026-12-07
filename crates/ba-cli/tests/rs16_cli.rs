@@ -10,6 +10,10 @@
 use ba_protocol::{CommandError, ErrorCode, Request, Response, read_frame, write_frame};
 use serde_json::{Value, json};
 use std::io::Write;
+
+/// ba batch's summary line warns that it is deprecated in favour of ba script.
+const BATCH_DEPRECATED: &str =
+    "'ba batch' is deprecated; use 'ba script FILE' (script.run) to run many commands in one call.";
 use std::os::unix::fs::PermissionsExt;
 use std::os::unix::net::UnixListener;
 use std::path::{Path, PathBuf};
@@ -725,7 +729,7 @@ fn batch_pipelines_over_one_connection() {
     let summary: Value = serde_json::from_str(lines[3]).expect("summary line");
     assert_eq!(
         summary,
-        json!({"ok": true, "summary": {"lines": 3, "succeeded": 3, "failed": 0, "skipped": 0}})
+        json!({"ok": true, "summary": {"lines": 3, "succeeded": 3, "failed": 0, "skipped": 0}, "warnings": [BATCH_DEPRECATED]})
     );
 
     // stdin path, one shot with ids preserved
@@ -794,7 +798,7 @@ fn batch_reports_malformed_lines() {
     assert_eq!(lines[1]["error"]["retryable"], false);
     assert_eq!(
         lines[4],
-        json!({"ok": false, "summary": {"lines": 4, "succeeded": 2, "failed": 2, "skipped": 0}})
+        json!({"ok": false, "summary": {"lines": 4, "succeeded": 2, "failed": 2, "skipped": 0}, "warnings": [BATCH_DEPRECATED]})
     );
 
     let empty = ba_with_stdin(
@@ -805,7 +809,7 @@ fn batch_reports_malformed_lines() {
     assert_eq!(empty.status.code(), Some(0));
     assert_eq!(
         serde_json::from_str::<Value>(stdout_text(&empty).trim()).unwrap(),
-        json!({"ok": true, "summary": {"lines": 0, "succeeded": 0, "failed": 0, "skipped": 0}})
+        json!({"ok": true, "summary": {"lines": 0, "succeeded": 0, "failed": 0, "skipped": 0}, "warnings": [BATCH_DEPRECATED]})
     );
 }
 
@@ -869,7 +873,7 @@ fn batch_stop_on_error_skips_the_rest() {
     assert_eq!(lines[1]["error"]["retryable"], false);
     assert_eq!(
         lines[2],
-        json!({"ok": false, "summary": {"lines": 4, "succeeded": 1, "failed": 1, "skipped": 2}})
+        json!({"ok": false, "summary": {"lines": 4, "succeeded": 1, "failed": 1, "skipped": 2}, "warnings": [BATCH_DEPRECATED]})
     );
     assert_eq!(
         daemon.requests().len(),
@@ -883,7 +887,7 @@ fn batch_stop_on_error_skips_the_rest() {
     let last = stdout_text(&output).lines().last().unwrap().to_string();
     assert_eq!(
         serde_json::from_str::<Value>(&last).unwrap(),
-        json!({"ok": false, "summary": {"lines": 4, "succeeded": 3, "failed": 1, "skipped": 0}})
+        json!({"ok": false, "summary": {"lines": 4, "succeeded": 3, "failed": 1, "skipped": 0}, "warnings": [BATCH_DEPRECATED]})
     );
 }
 

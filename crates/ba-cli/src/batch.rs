@@ -12,7 +12,8 @@
 //!
 //! Output: one JSON line per request ({"id", "ok", "ms", "result"} or {"id", "ok": false,
 //! "error": {code, message, retryable, fix_hint?, params?, details?}}), then one summary
-//! line {"ok", "summary": {lines, succeeded, failed, skipped}} (it has no "id"). The exit
+//! line {"ok", "summary": {lines, succeeded, failed, skipped}, "warnings"} (it has no "id"; the
+//! warning says ba batch is deprecated in favour of ba script). The exit
 //! status is 2 when any line was rejected locally (malformed or invalid), 1 when any
 //! request failed, and 0 otherwise.
 
@@ -38,6 +39,10 @@ enum Slot {
     Local(Value),
     Remote(String),
 }
+
+/// The summary line's warning: ba batch is deprecated in favour of ba script.
+const DEPRECATED: &str =
+    "'ba batch' is deprecated; use 'ba script FILE' (script.run) to run many commands in one call.";
 
 /// Prints result lines and counts them for the summary.
 #[derive(Default)]
@@ -76,7 +81,8 @@ impl Tally {
                 "succeeded": self.succeeded,
                 "failed": self.failed,
                 "skipped": self.skipped,
-            }
+            },
+            "warnings": [DEPRECATED],
         });
         if serde_json::to_writer(&mut *out, &summary).is_ok() {
             let _ = out.write_all(b"\n");

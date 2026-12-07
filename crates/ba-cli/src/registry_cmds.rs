@@ -17,7 +17,7 @@ Start here:
   nothing is shell-quoted. Values are typed: a text that looks like JSON stays a JSON string
   (the driver path [\"lift\"] is \"[\\\"lift\\\"]\").
   Compose many commands in one call with ba script FILE: JavaScript calling ba.<cat>.<cmd> in
-  the daemon (loops, dependent steps, no Python); ba batch sends a fixed JSONL list.
+  the daemon (loops, dependent steps, no Python).
   Long work: --background returns a job_id; ba job.wait --job_id ID blocks until done (no sleep
   loops). The job holds its session: do other scene work with --session OTHER meanwhile.
   Ask ba, not Python: scene.object_inspect, camera.project, marker.shots, scene.validate;
@@ -40,7 +40,9 @@ pub fn help(globals: &Globals) -> i32 {
     text.push_str(INTRO);
     text.push_str("Usage:\n");
     text.push_str("  ba [GLOBAL FLAGS] <command> [--param value ...]\n");
-    text.push_str("  ba [GLOBAL FLAGS] batch [--stop-on-error] [--file PATH | -]\n");
+    text.push_str(
+        "  ba [GLOBAL FLAGS] batch [--stop-on-error] [--file PATH | -]   (deprecated: ba script)\n",
+    );
     text.push_str(
         "  ba commands | search <words> | describe <cmd> [--full] [--json] | describe --errors\n",
     );
@@ -108,7 +110,7 @@ pub fn help(globals: &Globals) -> i32 {
     text.push_str("  ba session.ping\n");
     text.push_str("  ba --session hero session.reset --width 320 --height 180\n");
     text.push_str("  ba describe session.ping\n");
-    text.push_str("  printf '%s\\n' '{\"cmd\":\"session.ping\"}' | ba batch\n\n");
+    text.push_str("  ba script build.js\n\n");
     text.push_str(&format!("Commands ({}):\n", registry.all().len()));
     for (category, specs) in registry.by_category() {
         text.push_str(&format!("  {category}:\n"));

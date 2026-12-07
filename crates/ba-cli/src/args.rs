@@ -348,6 +348,7 @@ fn subcommand_help(command: &str, first: Option<&String>) -> Option<&'static str
         ),
         "batch" => concat!(
             "Usage: ba batch [--stop-on-error] [--file PATH | -] < requests.jsonl\n\n",
+            "Deprecated: use ba script FILE (script.run) to run many commands in one call.\n\n",
             "Run one request per input line ({\"cmd\": ..., \"params\": {...}, \"id\": ...}, a\n",
             "JSON command string, or a bare command name) over one connection. Each line is\n",
             "checked like a single command; prints one JSON reply per line in input order\n",

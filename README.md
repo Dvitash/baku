@@ -2,7 +2,7 @@
 
 Agent-first headless Blender 5.3. A warm `ba-daemon` per named session runs Blender in the
 same process (scene, depsgraph, GPU device and shader caches stay warm between calls); `ba` is
-a small libc-only client: a CLI with typed commands, `ba batch` for many commands per call, and
+a small libc-only client: a CLI with typed commands, `ba script` for many commands per call, and
 `ba mcp`, the same commands as MCP tools. Every command carries its own description,
 parameter schema, result schema and examples, so an agent learns the tool from the tool.
 
@@ -37,8 +37,8 @@ Both routes are first-class and drive the same commands; in a code-mode harness 
 called from the script inside `execute`.
 
 - **CLI through the shell.** `tools.shell({command: "ba <cmd> --json - <<'EOF'\n{...}\nEOF"})`
-  for one command (params as one JSON object on stdin, nothing shell-quoted), `ba batch` for
-  many (one JSON line in and one result line out per command, then a summary). Results and
+  for one command (params as one JSON object on stdin, nothing shell-quoted), `ba script FILE`
+  for many (a JavaScript program calling `ba.<cat>.<cmd>` in the daemon). Results and
   errors are JSON; errors carry `code`, `message`, `fix_hint`, `retryable`.
 - **MCP.** `ba mcp --session NAME` over stdio (`ba mcp --help`).
   Tools are `tools.ba.<command with _>`; `ba_describe` serves the short form,
