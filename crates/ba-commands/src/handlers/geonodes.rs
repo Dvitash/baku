@@ -2,13 +2,8 @@
 //!
 //! These reuse the node-graph bridge helpers from nodegraph.rs. Rust validates the
 //! declarative request (modes, socket declarations, ranges, node/link/input shapes)
-//! and Blender 5.3's interface-socket + modifier.properties.inputs API is driven by
-//! a thin generated adapter.
-//!
-//! SHIM_TODO(ba_geonodes_apply_json):
-//!   int32_t ba_geonodes_apply_json(const char *payload_json, char **out_json);
-//! SHIM_TODO(ba_geonodes_inspect_json):
-//!   int32_t ba_geonodes_inspect_json(const char *payload_json, char **out_json);
+//! and Blender 5.3's interface-socket + modifier.properties.inputs API runs in C
+//! through `call_node_op` (`ba_node_tree_op_json("geonodes_apply" | "geonodes_inspect")`).
 
 use super::nodegraph::{
     call_node_op, param_array, param_bool, param_object, param_str, required_param_str,

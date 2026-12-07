@@ -363,9 +363,8 @@ fn ensure_export_parent(path: &Path) -> Result<(), CommandError> {
     Ok(())
 }
 
-// SHIM_TODO(ba_asset_export: int32_t ba_asset_export(const char *path, const char *format, const char *objects_json, int32_t apply_modifiers, char **out_json))
-// TEMP_PY_ADAPTER: only for the operator-backed formats; .blend export already
-// uses the existing ba_file_save C primitive directly in handle_export.
+// Every operator-backed format exports in C through one `ba_asset_io_json("export", ...)`
+// call; .blend export already uses the existing ba_file_save C primitive in handle_export.
 fn export_asset_via_blender(
     engine: &BlenderEngine,
     request: &ExportRequest,

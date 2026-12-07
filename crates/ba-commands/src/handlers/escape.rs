@@ -1,22 +1,11 @@
 //! Escape-hatch handlers: safe RNA paths (`rna.get` / `rna.set`), `ops.call`.
 //!
 //! Path parsing, type checking, readonly protection and result shaping are pure Rust.
-//! Values flow through the direct `ba_rna_*` C ABI whenever the C resolver supports the
-//! path; exotic cases (custom properties, pointer assignment, integer/bool arrays,
-//! numeric enum indices) use a temporary resolution shim until dedicated C functions
-//! exist.
-//!
-//! TEMP_PY_ADAPTER: adapter_missing_primitive is the only place this module reaches
-//! Blender's embedded Python (for rna_info, rna_set and ops_call raw execution).
-//!
-//! SHIM_TODO(ba_rna_info_json: int32_t ba_rna_info_json(const char *path, char **out_json))
-//! returns @BT@{value,type,rna_type,readonly,array_length,enum,min,max,fixed_type}@BT@ so
-//! @BT@rna.get@BT@ needs no Python at all.
-//! SHIM_TODO(ba_rna_set_any_json: int32_t ba_rna_set_any_json(const char *path, const char *value_json, char **out_json))
-//! covers IDProperty/custom-property creation and pointer assignment (subsumes
-//! @BT@ba_rna_set_id@BT@, @BT@ba_rna_set_i32_array@BT@ and @BT@ba_rna_set_enum_index@BT@).
-//! SHIM_TODO(ba_ops_call: int32_t ba_ops_call(const char *idname, const char *args_json, const char *override_json, char **out_json))
-//! so @BT@ops.call@BT@ can execute without touching Python.
+//! Every value flows through the C ABI: `ba_rna_prop_info_json` / `ba_rna_get_json`
+//! describe and read a path, `ba_rna_set_any_json` and the typed `ba_rna_set_*`
+//! primitives write it (custom properties, pointer assignment, arrays and enum
+//! indices included), and operators use `ba_op_poll` / `ba_op_call_json`. No embedded
+//! Python is involved.
 
 use crate::handlers::health::health_facts;
 use crate::handlers::scene::push_health_issues;

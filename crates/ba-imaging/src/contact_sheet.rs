@@ -472,7 +472,9 @@ fn text_width(chars: usize, scale: i64) -> i64 {
 
 /// Fit text into max_w pixels: shrink the scale down to half the requested
 /// one, then clip with a ".." suffix. Returns the visible text and its scale.
+/// The text is folded first, so measured and drawn characters are the same.
 fn fit_text(text: &str, max_w: i64, scale: u32) -> (String, u32) {
+    let text = font::normalize(text);
     let chars: Vec<char> = text.chars().collect();
     let min_scale = (scale / 2).max(1);
     let mut s = scale.max(1);
@@ -553,8 +555,8 @@ fn draw_label(
     plate: [u8; 3],
 ) {
     let (raw, strip) = match text {
-        TileText::Frame(t) => (t.as_str(), false),
-        TileText::Custom(t) => (t.as_str(), true),
+        TileText::Frame(t) => (font::normalize(t), false),
+        TileText::Custom(t) => (font::normalize(t), true),
     };
     if raw.is_empty() || scale == 0 {
         return;
@@ -568,7 +570,7 @@ fn draw_label(
     );
     let (text, scale) = if strip {
         let pad = (2 * scale as i64).max(2);
-        fit_text(raw, cell_w as i64 - 2 * pad, scale)
+        fit_text(&raw, cell_w as i64 - 2 * pad, scale)
     } else {
         (raw.to_string(), scale)
     };
@@ -609,5 +611,20 @@ mod tests {
         assert_eq!(s, 1);
         assert!(t.ends_with(".."), "{t}");
         assert!(super::text_width(t.chars().count(), 1) <= 60);
+    }
+
+    #[test]
+    fn typographic_text_folds_before_measuring_and_drawing() {
+        // What fit_text measures is what draw_glyphs stamps: the folded text.
+        assert_eq!(fit_text("café — 1×", 400, 4), ("cafe -- 1×".to_string(), 4));
+        assert_eq!(fit_text("—…→", 400, 4), ("--...->".to_string(), 4));
+        // '°' keeps its glyph; a snowman is unrenderable but never shifts a cell.
+        assert_eq!(
+            fit_text("30° \u{2603}", 400, 4),
+            ("30° \u{2603}".to_string(), 4)
+        );
+        let (t, s) = fit_text("—", 100, 2);
+        assert_eq!((t.as_str(), s), ("--", 2));
+        assert_eq!(super::text_width(t.chars().count(), s as i64), 22);
     }
 }

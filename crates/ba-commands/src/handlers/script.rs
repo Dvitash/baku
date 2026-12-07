@@ -233,7 +233,7 @@ function __names(o) { if (o === undefined || o === null) return null; const r = 
 function __opfn(id) { const f = function (kw, override) { return __rna.op(id, __names(kw === undefined ? {} : kw), __names(override)); }; f.poll = function () { return __rna.op(id, null, null); }; return f; }
 function __opmod(m) { let o = __OM.get(m); if (o === undefined) { const fns = new Map(); o = __rna.hi(Object.prototype, function (n) { let f = fns.get(n); if (f === undefined) { f = __opfn(m + "." + n); fns.set(n, f); } return f; }, undefined); __OM.set(m, o); } return o; }
 const __LIBFLAGS = ["link", "override", "relative", "assets_only", "reuse_local"];
-// What only a listing reads: they narrow what it lists, so on their own they are not a load.
+/* What only a listing reads: they narrow what it lists, so on their own they are not a load. */
 const __LIBLIST = ["assets_only", "types"];
 function __libcall(cmd, params) { return JSON.parse(__rna.lib(cmd, JSON.stringify(params))); }
 function __libnothing(given) {
@@ -252,9 +252,9 @@ function __libload(path, options) {
   }
   const types = Object.keys(datablocks);
   const keys = Object.keys(given);
-  // No data-block collection named: a listing, which the listing's own filters narrow. A call
-  // with an empty selector ({}) or only flags a load reads (link, override, relative,
-  // reuse_local) has nothing to load, so it raises rather than quietly listing the library.
+  /* No data-block collection named: a listing, which the listing's own filters narrow. A call
+     with an empty selector ({}) or only flags a load reads (link, override, relative,
+     reuse_local) has nothing to load, so it raises rather than quietly listing the library. */
   if (types.length === 0) {
     if (!bare && !(keys.length > 0 && keys.every((key) => __LIBLIST.includes(key)))) { throw __libnothing(given); }
     const listed = __libcall("asset.library", { path: path, assets_only: flags.assets_only === true, types: listingTypes });
@@ -262,7 +262,7 @@ function __libload(path, options) {
     for (const type of Object.keys(listed.datablocks)) { out[type] = listed.datablocks[type]; }
     return out;
   }
-  // The selectors named nothing: the same as no selector at all.
+  /* The selectors named nothing: the same as no selector at all. */
   if (types.every((type) => Array.isArray(datablocks[type]) && datablocks[type].length === 0)) { throw __libnothing(given); }
   const got = __libcall("asset.load", Object.assign({ path: path, datablocks: datablocks }, flags));
   const out = { path: got.path, link: got.link, override: got.override, shadowed: got.shadowed, libraries: got.libraries };
@@ -370,6 +370,11 @@ __rna.global("bpy", Object.freeze({ data: __D, context: __C, ops: __rna.hi(Objec
         restored: bool,
         /// The scene digest before the run's first change, for what it changed.
         before: Option<Value>,
+        /// Every datablock's hash before the run's first change (crate::blend_digest), for the
+        /// changes the scene digest cannot see.
+        before_ids: Option<BTreeMap<(String, String), u64>>,
+        /// The pre-run datablock hashes could not be read: the run must say "not verified".
+        ids_unverified: bool,
         warnings: Vec<String>,
         files: Vec<String>,
     }
@@ -442,7 +447,56 @@ __rna.global("bpy", Object.freeze({ data: __D, context: __C, ops: __rna.hi(Objec
             run.prerun_filepath = Some(ctx.state.filepath.clone());
             run.prerun_dirty = Some(ctx.state.dirty);
         }
+        // Every datablock's hash before the first change: the scene digest above sees only
+        // objects, materials and a few scene fields, and the run must not claim "unchanged"
+        // about a light, camera, modifier, mesh, timeline marker or scene setting.
+        if run.before_ids.is_none() && !run.ids_unverified {
+            let saved = run.prerun.clone();
+            run.before_ids = capture_ids(ctx, saved);
+            run.ids_unverified = run.before_ids.is_none();
+        }
         Ok(())
+    }
+
+    /// Hash every datablock of the pre-run scene. `saved` is the copy save_prerun already
+    /// wrote (atomic: true); otherwise a temporary copy is saved and removed.
+    fn capture_ids(
+        ctx: &mut CommandContext<'_>,
+        saved: Option<std::path::PathBuf>,
+    ) -> Option<BTreeMap<(String, String), u64>> {
+        let temporary = saved.is_none();
+        let path = match saved {
+            Some(path) => path,
+            None => {
+                let path = ctx.state.shm_dir.join("script-digest-before.blend");
+                if save_scene(ctx, &path).is_err() {
+                    let _ = std::fs::remove_file(&path);
+                    return None;
+                }
+                path
+            }
+        };
+        let hashes = std::fs::read(&path)
+            .ok()
+            .and_then(|bytes| crate::blend_digest::digest_blend_ids(&bytes).ok());
+        if temporary {
+            let _ = std::fs::remove_file(&path);
+        }
+        hashes
+    }
+
+    /// Hash every datablock of the live scene through a temporary uncompressed save.
+    fn capture_ids_now(ctx: &mut CommandContext<'_>) -> Option<BTreeMap<(String, String), u64>> {
+        let path = ctx.state.shm_dir.join("script-digest-after.blend");
+        if save_scene(ctx, &path).is_err() {
+            let _ = std::fs::remove_file(&path);
+            return None;
+        }
+        let hashes = std::fs::read(&path)
+            .ok()
+            .and_then(|bytes| crate::blend_digest::digest_blend_ids(&bytes).ok());
+        let _ = std::fs::remove_file(&path);
+        hashes
     }
 
     /// Restore the checkpoint of the last skipped step, before anything else uses the scene.
@@ -591,8 +645,8 @@ __rna.global("bpy", Object.freeze({ data: __D, context: __C, ops: __rna.hi(Objec
     ) -> Result<Value, CommandError> {
         let result = match result {
             Ok(mut value) => flush(ctx, run).map(|()| {
-                if let Some(before) = &run.before {
-                    digest_into(ctx.engine, before, &mut value);
+                if run.before.is_some() {
+                    digest_into(ctx, run, &mut value);
                 }
                 value
             }),
@@ -626,12 +680,9 @@ __rna.global("bpy", Object.freeze({ data: __D, context: __C, ops: __rna.hi(Objec
                     }
                 }
                 // Kept changes (atomic: false, or a rollback that failed): say what they were.
-                if !rolled && let Some(before) = &run.before {
-                    let mut changed = json!({});
-                    digest_changed(ctx.engine, before, &mut changed);
-                    if let Some(changed) = changed.get_mut("changed") {
-                        error.details.get_or_insert_with(|| json!({}))["changed"] = changed.take();
-                    }
+                if !rolled && run.before.is_some() {
+                    let changed = describe_changes(ctx, run);
+                    error.details.get_or_insert_with(|| json!({}))["changed"] = changed;
                 }
                 Err(error)
             }
@@ -869,6 +920,10 @@ __rna.global("bpy", Object.freeze({ data: __D, context: __C, ops: __rna.hi(Objec
                 .iter()
                 .cloned(),
         );
+        // A file named by a call and also written by fs.write is listed once, in first-seen
+        // order.
+        let mut seen = std::collections::BTreeSet::new();
+        run.files.retain(|file| seen.insert(file.clone()));
         let result = match outcome {
             Ok(Some(outcome)) => finish(outcome, active.stats, modules, &run, &shape, started),
             Ok(None) => Err(cancelled()),
@@ -886,16 +941,17 @@ __rna.global("bpy", Object.freeze({ data: __D, context: __C, ops: __rna.hi(Objec
         result
     }
 
-    /// What a run that changed the scene changed (objects and materials: counts, a few names)
-    /// and the scene's problems after it, most severe first, each with its fix when one is
-    /// known (the facts scene.validate reports).
-    fn digest_into(engine: &blender_sys::BlenderEngine, before: &Value, value: &mut Value) {
+    /// What a run that changed the scene changed (objects and materials: counts, a few names;
+    /// other datablocks under `datablocks`) and the scene's problems after it, most severe
+    /// first, each with its fix when one is known (the facts scene.validate reports).
+    fn digest_into(ctx: &mut CommandContext<'_>, run: &RunState, value: &mut Value) {
         use crate::handlers::health;
-        digest_changed(engine, before, value);
-        let Ok(facts) = health::health_facts(engine, health::HEALTH_LIST_CAP) else {
+        digest_changed(ctx, run, value);
+        let Ok(facts) = health::health_facts(ctx.engine, health::HEALTH_LIST_CAP) else {
             return;
         };
         let mut issues = Vec::new();
+        let engine = ctx.engine;
         crate::handlers::scene::push_health_issues(engine, &mut issues, &facts);
         if issues.is_empty() {
             return;
@@ -923,13 +979,143 @@ __rna.global("bpy", Object.freeze({ data: __D, context: __C, ops: __rna.hi(Objec
         });
     }
 
-    fn digest_changed(engine: &blender_sys::BlenderEngine, before: &Value, value: &mut Value) {
+    fn digest_changed(ctx: &mut CommandContext<'_>, run: &RunState, value: &mut Value) {
+        value["changed"] = describe_changes(ctx, run);
+    }
+
+    /// What the run changed. The scene digest covers objects, materials and a few scene
+    /// fields; the datablock digest covers the rest (lights, cameras, modifiers, meshes,
+    /// timeline markers, scene settings). A change the scene digest cannot see is reported
+    /// here, never silently left out; when the datablock hashes could not be read on a run
+    /// that changed the scene, the result says "touched, not verified" instead of "unchanged".
+    fn describe_changes(ctx: &mut CommandContext<'_>, run: &RunState) -> Value {
         use crate::handlers::health;
-        if let Ok(after) = health::digest(engine)
-            && !before.is_null()
+        let Some(before) = &run.before else {
+            return json!({});
+        };
+        let mut changed = json!({});
+        let mut modified_objects = std::collections::BTreeSet::new();
+        let mut modified_materials = std::collections::BTreeSet::new();
+        if !before.is_null()
+            && let Ok(after) = health::digest(ctx.engine)
         {
             let diff = crate::diff::compute_digest_diff(before, &after);
-            value["changed"] = Value::Object(health::compact_diff(&diff));
+            let names = |value: Option<&Value>| -> std::collections::BTreeSet<String> {
+                value
+                    .and_then(Value::as_object)
+                    .map(|map| map.keys().cloned().collect())
+                    .unwrap_or_default()
+            };
+            modified_objects = names(diff.get("modified"));
+            modified_materials = names(diff.get("materials").and_then(|m| m.get("modified")));
+            changed = Value::Object(health::compact_diff(&diff));
+        }
+
+        let after_ids = if run.before_ids.is_some() {
+            capture_ids_now(ctx)
+        } else {
+            None
+        };
+        match (&run.before_ids, after_ids) {
+            (Some(before_ids), Some(after_ids)) => {
+                let diff = crate::blend_digest::diff_id_digests(before_ids, &after_ids);
+                merge_id_diff(
+                    &mut changed,
+                    &diff,
+                    &modified_objects,
+                    &modified_materials,
+                    health::HEALTH_LIST_CAP as usize,
+                );
+            }
+            _ => changed["status"] = json!("touched, not verified"),
+        }
+        changed
+    }
+
+    /// Fold a datablock diff into the compact `changed` block. Object and material changes the
+    /// scene digest missed are added to its existing sections; every other datablock kind goes
+    /// under `datablocks`.
+    fn merge_id_diff(
+        changed: &mut Value,
+        diff: &crate::blend_digest::IdDigestDiff,
+        modified_objects: &std::collections::BTreeSet<String>,
+        modified_materials: &std::collections::BTreeSet<String>,
+        cap: usize,
+    ) {
+        fn ensure_section<'a>(changed: &'a mut Value, key: &str) -> &'a mut Map<String, Value> {
+            if !changed.get(key).is_some_and(Value::is_object) {
+                changed[key] = json!({"added": 0, "removed": 0, "renamed": 0, "changed": 0});
+            }
+            changed[key]
+                .as_object_mut()
+                .expect("section just made an object")
+        }
+        fn push_names(section: &mut Map<String, Value>, key: &str, names: &[String], cap: usize) {
+            let mut listed: Vec<String> = section
+                .get(key)
+                .and_then(Value::as_array)
+                .map(|a| {
+                    a.iter()
+                        .filter_map(Value::as_str)
+                        .map(String::from)
+                        .collect()
+                })
+                .unwrap_or_default();
+            for name in names {
+                if listed.len() < cap && !listed.iter().any(|n| n == name) {
+                    listed.push(name.clone());
+                }
+            }
+            if !listed.is_empty() {
+                section.insert(key.into(), json!(listed));
+            }
+        }
+
+        let mut datablocks = Map::new();
+        for (category, names) in &diff.categories {
+            if category == &"objects" || category == &"materials" {
+                let known = if category == &"objects" {
+                    modified_objects
+                } else {
+                    modified_materials
+                };
+                let had_section = changed.get(*category).is_some_and(Value::is_object);
+                let section = ensure_section(changed, category);
+                if !had_section {
+                    // The scene digest could not be read: take the whole datablock change.
+                    section.insert("added".into(), json!(names.added.len()));
+                    section.insert("removed".into(), json!(names.removed.len()));
+                    section.insert("changed".into(), json!(names.changed.len()));
+                    push_names(section, "added_names", &names.added, cap);
+                    push_names(section, "removed_names", &names.removed, cap);
+                    push_names(section, "changed_names", &names.changed, cap);
+                    continue;
+                }
+                let missed: Vec<String> = names
+                    .changed
+                    .iter()
+                    .filter(|name| !known.contains(*name))
+                    .cloned()
+                    .collect();
+                if missed.is_empty() {
+                    continue;
+                }
+                let count = section.get("changed").and_then(Value::as_u64).unwrap_or(0);
+                section.insert("changed".into(), json!(count + missed.len() as u64));
+                push_names(section, "changed_names", &missed, cap);
+                continue;
+            }
+            let mut block = Map::new();
+            block.insert("added".into(), json!(names.added.len()));
+            block.insert("removed".into(), json!(names.removed.len()));
+            block.insert("changed".into(), json!(names.changed.len()));
+            push_names(&mut block, "added_names", &names.added, cap);
+            push_names(&mut block, "removed_names", &names.removed, cap);
+            push_names(&mut block, "changed_names", &names.changed, cap);
+            datablocks.insert((*category).into(), Value::Object(block));
+        }
+        if !datablocks.is_empty() {
+            changed["datablocks"] = Value::Object(datablocks);
         }
     }
 
@@ -988,8 +1174,21 @@ __rna.global("bpy", Object.freeze({ data: __D, context: __C, ops: __rna.hi(Objec
                 }
             }
         }
+        // A call whose path is an input or internal scratch, not a file it wrote for the
+        // caller: session.open reads a .blend, snapshot.save writes one in the RAM dir.
+        const NOT_WRITTEN: [&str; 6] = [
+            "session.open",
+            "snapshot.save",
+            "snapshot.restore",
+            "asset.library",
+            "asset.load",
+            "asset.catalog",
+        ];
+        if NOT_WRITTEN.contains(&cmd) {
+            return;
+        }
         const FILES: [&str; 6] = [".png", ".jpg", ".jpeg", ".exr", ".mp4", ".blend"];
-        for key in ["path", "out_path", "mp4", "video"] {
+        for key in ["path", "out_path", "mp4", "video", "video_path"] {
             if let Some(path) = value.get(key).and_then(Value::as_str)
                 && FILES
                     .iter()

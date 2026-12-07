@@ -5,12 +5,8 @@
 //! `addon_utils`; this module drives that API through the embedded-Python shim and
 //! keeps filtering, sorting, naming, validation and error mapping in Rust.
 //!
-//! SHIM_TODO(ba_addon_list_json): add `int32_t ba_addon_list_json(int32_t refresh, char **out_json)`
-//! walking the C add-on/extension registry directly.
-//! SHIM_TODO(ba_addon_set_enabled): add
-//! `int32_t ba_addon_set_enabled(const char *module, int32_t enabled, int32_t save_userpref, char **out_json)`.
-//! SHIM_TODO(ba_addon_install): add
-//! `int32_t ba_addon_install(const char *zip_path, int32_t enable, int32_t overwrite, char **out_json)`.
+//! Blender exposes no C primitive for the add-on registry, so `addon_utils` is the
+//! implementation: every add-on command here runs Python through `python::shim_value`.
 
 use crate::handlers::python::shim_value;
 use crate::{CommandContext, HandlerRegistry};

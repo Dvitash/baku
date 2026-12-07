@@ -33,7 +33,7 @@
 //! Every restore by alias or steps lands where the model's history says, or fails NOT_FOUND at
 //! the root (**M-SNAP-3**).
 //!
-//! Known gaps the test does not flag (handlers/snapshot.rs SHIM_TODO): a node's `storage`
+//! Known gaps in ba_scene_state_digest_json the test does not flag: a node's `storage`
 //! struct (colour-ramp stops, curve widgets), object data, modifier settings and drivers on
 //! shape keys / node trees; none of the generated edits touch them. Everything else the docs
 //! list (render visibility, material node socket values, mesh vertex/polygon counts, array

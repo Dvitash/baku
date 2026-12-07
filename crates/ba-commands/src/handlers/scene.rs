@@ -666,7 +666,10 @@ fn scene_material_names(digest_raw: &str) -> Vec<String> {
     names
 }
 
-/// Compact fast path: pure FFI, no Python and no per-object walk.
+/// Compact fast path: pure FFI, no Python and no per-object walk. Rows already carry
+/// modifier and driver counts instead of the full arrays; dispatch's scene.inspect shaping
+/// still caps them at 100 when detail is not true, counts the rest in objects_omitted and
+/// leaves the materials list, collections and the echoed `compact` flag for `more`.
 fn gather_scene_compact(engine: &BlenderEngine, params: &Value) -> Result<Value, CommandError> {
     let base_raw = engine.scene_inspect_json().map_err(shim_err)?;
     let mut base: Value = serde_json::from_str(&base_raw).map_err(|e| {

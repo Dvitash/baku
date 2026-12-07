@@ -1,5 +1,5 @@
 //! ba script FILE against a live GPU-free daemon: the entry file's relative imports resolve
-//! next to it, --module-paths takes a path list (relative paths made absolute), and errors
+//! next to it, --module_paths takes a path list (relative paths made absolute), and errors
 //! name the file.
 
 use serde_json::Value;
@@ -35,7 +35,7 @@ fn script_file_imports_next_to_it_takes_module_paths_and_names_itself_in_errors(
     std::fs::write(prod.join("bad.js"), "const a = 1;\nnull.boom;\n").unwrap();
     let session = format!("script-file-{}", std::process::id());
 
-    // Relative FILE, relative --module-paths (a path list): both resolved in the CLI's directory.
+    // Relative FILE, relative --module_paths (a path list): both resolved in the CLI's directory.
     let out = ba(
         &base,
         &runtime,
@@ -43,7 +43,7 @@ fn script_file_imports_next_to_it_takes_module_paths_and_names_itself_in_errors(
         &[
             "script",
             "prod/main.js",
-            "--module-paths",
+            "--module_paths",
             "kit:does-not-matter-if-empty-entries::",
         ],
     );
@@ -59,7 +59,7 @@ fn script_file_imports_next_to_it_takes_module_paths_and_names_itself_in_errors(
         &base,
         &runtime,
         &session,
-        &["script", "prod/main.js", "--module-paths", "kit"],
+        &["script", "prod/main.js", "--module_paths", "kit"],
     );
     let stdout = String::from_utf8_lossy(&out.stdout);
     let stderr = String::from_utf8_lossy(&out.stderr);

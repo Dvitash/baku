@@ -9,10 +9,9 @@
 //!   configure: {enabled?, film_transparent?, device?, precision?, node_group?, create?}
 //!   apply:     {target?, mode?, nodes?, links?, interface?, enabled?, create?}
 //!
-//! SHIM_TODO(ba_compositor_configure_json):
-//!   int32_t ba_compositor_configure_json(const char *payload_json, char **out_json);
-//! SHIM_TODO(ba_compositor_apply_json):
-//!   int32_t ba_compositor_apply_json(const char *payload_json, char **out_json);
+//! Both operations run in C through nodegraph's `call_node_op`
+//! (`ba_node_tree_op_json("compositor_configure" | "apply", ...)`); no Python is
+//! involved.
 
 use super::nodegraph::{
     call_node_op, canonical_sockets, param_bool, param_str, validate_graph_request, validation,

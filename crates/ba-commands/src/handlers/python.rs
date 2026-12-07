@@ -7,13 +7,11 @@
 //! Rust supplies a small execution driver (stdout/stderr capture + wall-clock alarm)
 //! and accounts for the timeout itself.
 //!
-//! SHIM_TODO(ba_python_exec_timeout): add
-//! `int32_t ba_python_exec_timeout(const char *code, int32_t timeout_ms, char **out_json)`
-//! (and `ba_python_run_file_timeout`) in ba_shim.cc so the main-thread SIGALRM driver
-//! can be replaced by a C-level watchdog. The Rust handler API stays unchanged.
-//! SHIM_TODO(ba_python_exec_interrupt): expose a cooperative interrupt flag so runaway
-//! C-extension calls can be cancelled from another thread instead of only between
-//! Python bytecodes.
+//! A `ba_python_exec_timeout(code, timeout_ms, out_json)` (and a run-file variant) in
+//! ba_shim.cc would let a C-level watchdog replace the main-thread SIGALRM driver;
+//! a cooperative interrupt flag would let runaway C-extension calls be cancelled from
+//! another thread instead of only between Python bytecodes. Neither exists yet, so the
+//! Rust driver above remains the implementation.
 
 use super::health;
 use crate::{CommandContext, HandlerRegistry};

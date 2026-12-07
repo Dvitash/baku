@@ -7,14 +7,11 @@
 //! ba_scene_state_digest_json is stored alongside each snapshot so
 //! snapshot.diff never has to load a file or run Blender's dependency graph.
 //!
-//! SHIM_TODO(ba_scene_state_digest_json): include drivers/fcurves attached to
-//! shape keys, node trees and the scene (today only object-level animation data
-//! is covered).
-//! SHIM_TODO(ba_scene_state_digest_json): a node's `storage` struct is not in the
-//! material fingerprint, so colour-ramp stops and curve widgets are still invisible;
-//! Object.color and pass_index, object data (light energy, camera lens, mesh
-//! attributes), modifier settings, the world and the scene's render settings are not
-//! in the digest at all.
+//! Known gaps in `ba_scene_state_digest_json`: it covers object-level animation data
+//! only (not drivers/fcurves on shape keys, node trees or the scene); a node's `storage`
+//! struct is not in the material fingerprint, so colour-ramp stops and curve widgets are
+//! invisible; and Object.color/pass_index, object data (light energy, camera lens, mesh
+//! attributes), modifier settings, the world and the scene's render settings are absent.
 
 use crate::diff::compute_digest_diff;
 use crate::handlers::session::map_shim_err;

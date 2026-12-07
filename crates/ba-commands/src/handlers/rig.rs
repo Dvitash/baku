@@ -1,16 +1,11 @@
 //! Rigging handlers: typed custom-property controls and guarded drivers.
 //!
 //! All validation, decision logic, error mapping and result shaping is pure Rust.
-//! Blender-side execution that has no C ABI primitive yet is isolated behind one
-//! adapter function per operation (the `exec_*` functions below); each adapter is
-//! tagged SHIM_TODO + TEMP_PY_ADAPTER so the lead can replace it with the C call
-//! and delete the matching Python constant. No handler calls Python directly.
-//
-// SHIM_TODO(ba_rig_control_inspect_json: int32_t ba_rig_control_inspect_json(const char *payload_json, char **out_json));
-// SHIM_TODO(ba_rig_control_define_json:  int32_t ba_rig_control_define_json(const char *payload_json, char **out_json));
-// SHIM_TODO(ba_rig_driver_check_json:    int32_t ba_rig_driver_check_json(const char *payload_json, char **out_json));
-// SHIM_TODO(ba_rig_driver_set_json:      int32_t ba_rig_driver_set_json(const char *payload_json, char **out_json));
-// SHIM_TODO(ba_rig_driver_remove_json:   int32_t ba_rig_driver_remove_json(const char *payload_json, char **out_json));
+//! Blender-side execution goes through the C ABI: the `exec_*` adapters call
+//! `ba_custom_props_op_json`, `ba_driver_op_json` and `ba_inspect_op_json`.
+//! The one remaining Python call site is the driver-expression compile check
+//! (`check_expression_python`), because only Blender's Python can tell whether an
+//! expression compiles.
 
 use crate::handlers::python::shim_value;
 use crate::handlers::session::map_shim_err;

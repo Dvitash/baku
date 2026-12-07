@@ -1,17 +1,13 @@
 //! Modifier command handlers: `modifier.{add,set,remove,apply}`.
 //!
-//! Everything that Blender already exposes through the C ABI is called directly
-//! through `blender-sys`: property reads/writes use `ba_rna_get_json` /
-//! `ba_rna_set_*`, scene snapshots use `ba_scene_inspect_json`, modifier stack
-//! listings use `ba_scene_state_digest_json`, and object transforms use
-//! `ba_object_transform`. Validation, coercion, name resolution, error messages
-//! and result shaping are pure Rust.
-//!
-//! Blender has no C primitive for *creating* modifiers, constraints, textures or
-//! world node trees yet. Each such operation is isolated behind one small
-//! function in `shim` with its target C signature in a `// SHIM_TODO` comment;
-//! those functions currently carry a `// TEMP_PY_ADAPTER` marker and are the only
-//! place embedded Python is touched, so the lead can swap them one by one.
+//! Everything Blender exposes through the C ABI is called directly through
+//! `blender-sys`: property reads/writes use `ba_rna_get_json` / `ba_rna_set_*`,
+//! scene snapshots use `ba_scene_inspect_json`, modifier stack listings use
+//! `ba_scene_state_digest_json`, object transforms use `ba_object_transform`, and
+//! modifiers, constraints, textures and world node trees use `ba_modifier_op_json`,
+//! `ba_constraint_op_json` and `ba_datablock_op_json`. Validation, coercion, name
+//! resolution, error messages and result shaping are pure Rust, and no adapter
+//! below uses Python.
 //!
 //! `shim` is shared by all three RS-08 handler modules (`modifier`,
 //! `constraint`, `camera_light_world`), which the same work package owns.
@@ -24,7 +20,7 @@ use serde_json::{Map, Value, json};
 use std::collections::BTreeMap;
 use std::sync::OnceLock;
 
-/// RNA paths, scene snapshots and the isolated missing-primitive adapters.
+/// RNA paths, scene snapshots and the shared C ABI operation adapters.
 pub(crate) mod shim {
     use super::*;
 
@@ -61,8 +57,8 @@ pub(crate) mod shim {
     }
 
     /// A datablock address in both flavours the adapters need: an RNA path for
-    /// the `ba_rna_*` C primitives and an equivalent Python expression that the
-    /// temporary adapters evaluate.
+    /// the `ba_rna_*` C primitives and a `bpy.`-prefixed form, which `prop_info` /
+    /// `set_pointer` strip back down to the same RNA path (`owner_to_rna_prefix`).
     #[derive(Debug, Clone)]
     pub(crate) struct Ref {
         pub rna: String,

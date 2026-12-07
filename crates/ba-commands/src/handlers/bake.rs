@@ -1,14 +1,10 @@
 //! Physics/simulation bake handlers ("bake.physics", "bake.clear").
 //!
-//! Blender 5.3 exposes simulation caches only through operators; the C ABI shim
-//! does not export bake primitives yet. All parameter parsing, type/frame
-//! validation, object filtering and result assembly are pure Rust. The one
-//! missing execution step per operation is isolated in an adapter function.
-//!
-//! SHIM_TODO(ba_bake_physics: int32_t ba_bake_physics(const char *types_json, const char *objects_json, int32_t frame_start, int32_t frame_end, int32_t frame_step, char **out_json))
-//! SHIM_TODO(ba_bake_clear: int32_t ba_bake_clear(const char *types_json, const char *objects_json, char **out_json))
-//! Both adapters would walk BKE_ptcache_* / BKE_fluid_* / simulation caches
-//! directly; today they are TEMP_PY_ADAPTER-backed.
+//! Blender 5.3 exposes simulation caches only through operators. All parameter
+//! parsing, type/frame validation, object filtering and result assembly are pure
+//! Rust; the bakes themselves run in C through `ba_bake_op_json`, which walks
+//! BKE_ptcache_* / BKE_fluid_* / simulation caches directly
+//! (`bake_physics_via_blender`, `bake_clear_via_blender`).
 //!
 //! Parameter contract (ba-spec bake.physics / bake.clear):
 //!   bake.physics: {kind: AUTO|POINT_CACHE|RIGIDBODY|CLOTH|FLUID|PARTICLE|GEONODES,
@@ -280,9 +276,8 @@ fn bake_common(
     Ok((types, objects, frame_start, frame_end, frame_step))
 }
 
-// SHIM_TODO(ba_bake_physics: int32_t ba_bake_physics(const char *types_json, const char *objects_json, int32_t frame_start, int32_t frame_end, int32_t frame_step, char **out_json))
-// TEMP_PY_ADAPTER: the only execution step missing from the C ABI. Parsing,
-// type/frame validation, object filtering and result assembly already run in Rust.
+// `ba_bake_op_json("physics", ...)` bakes in C; parsing, type/frame validation,
+// object filtering and result assembly already ran in Rust above.
 fn bake_physics_via_blender(
     engine: &BlenderEngine,
     request: &BakeRequest<'_>,
@@ -906,8 +901,7 @@ fn round_ms(ms: f64) -> f64 {
     (ms * 1000.0).round() / 1000.0
 }
 
-// SHIM_TODO(ba_bake_clear: int32_t ba_bake_clear(const char *types_json, const char *objects_json, char **out_json))
-// TEMP_PY_ADAPTER: the only execution step missing from the C ABI.
+// `ba_bake_op_json("clear", ...)` clears the caches in C.
 fn bake_clear_via_blender(
     engine: &BlenderEngine,
     request: &ClearRequest<'_>,

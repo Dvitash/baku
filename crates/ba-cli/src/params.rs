@@ -16,6 +16,8 @@
 //!   key of the object is kept.
 //! * On a command that declares a parameter named `params` (python.run_file,
 //!   object.create), `--params` is that parameter's typed flag; pass the whole object with `--json`.
+//! * Flag names are the schema's parameter names, snake_case (`--full_result`, `--module_paths`);
+//!   a hyphenated spelling is refused with a hint naming the snake_case flag.
 //!
 //! Validation uses ba-spec's `validate_params`, the same validator the daemon runs, and every
 //! problem is reported locally as VALIDATION_ERROR (exit 2) before any daemon starts. Every such
@@ -119,7 +121,11 @@ pub fn coerce_params_with_stdin(
         let Some(slot) =
             resolve_slot(&spec.params_schema, &path).or_else(|| deprecated_slot(spec, &path))
         else {
-            return Err(unknown_parameter(spec, &key));
+            return Err(unknown_parameter(
+                spec,
+                &key,
+                &supplied_params(&root, tokens),
+            ));
         };
 
         let is_bool =
@@ -361,14 +367,35 @@ fn descend<'a>(schema: &'a Value, segment: &str) -> Option<Slot<'a>> {
     (objectish && !closed).then_some(Slot::Open)
 }
 
-fn unknown_parameter(spec: &CommandSpec, key: &str) -> CliError {
-    // Every parameter, the closest to the unknown key first.
-    let available = ba_spec::accepted_params(
-        key,
-        spec.params_schema
-            .get("properties")
-            .and_then(|value| value.as_object()),
-    );
+/// The parameter names a call already supplies: every flag on the line (parsed or not) and the
+/// root object's keys, so a suggestion never names a parameter the caller already gave.
+fn supplied_params(root: &Value, tokens: &[String]) -> Map<String, Value> {
+    let mut supplied = Map::new();
+    for token in tokens {
+        let Some(body) = token.strip_prefix("--") else {
+            continue;
+        };
+        let name = body.split_once('=').map_or(body, |(name, _)| name);
+        let name = name.split('.').next().unwrap_or(name);
+        if !name.is_empty() {
+            supplied.insert(name.to_string(), Value::Null);
+        }
+    }
+    if let Some(object) = root.as_object() {
+        for key in object.keys() {
+            supplied.insert(key.clone(), Value::Null);
+        }
+    }
+    supplied
+}
+
+fn unknown_parameter(spec: &CommandSpec, key: &str, supplied: &Map<String, Value>) -> CliError {
+    let properties = spec
+        .params_schema
+        .get("properties")
+        .and_then(Value::as_object);
+    // Every parameter the caller has not supplied, the closest to the unknown key first.
+    let available = ba_spec::accepted_params(key, properties, Some(supplied));
     // A key of a nested object (object.create's params) passed at the top level.
     let name = key.split('.').next().unwrap_or(key);
     let owner = spec
@@ -389,11 +416,27 @@ fn unknown_parameter(spec: &CommandSpec, key: &str) -> CliError {
         ))
         .with_details(json!({ "command": spec.name, "parameter": key, "inside": owner }));
     }
-    let properties = spec
-        .params_schema
-        .get("properties")
-        .and_then(Value::as_object);
-    let similar = ba_spec::similar_params(key, properties);
+    // A hyphenated flag whose snake_case spelling is a parameter: name it at once.
+    let snake = key.replace('-', "_");
+    if key.contains('-')
+        && !supplied.contains_key(&snake)
+        && properties.is_some_and(|properties| properties.contains_key(&snake))
+    {
+        return CliError::validation(format!(
+            "params.{key}: unknown parameter (command flags use snake_case: did you mean {snake}?)"
+        ))
+        .with_hint(format!(
+            "--{key} is not a parameter of '{}'; command flags use snake_case: did you mean --{snake}?",
+            spec.name
+        ))
+        .with_details(json!({
+            "command": spec.name,
+            "parameter": key,
+            "available": available,
+            "fix": {"param": format!("params.{key}"), "accepted": [snake]},
+        }));
+    }
+    let similar = ba_spec::similar_params(key, properties, Some(supplied));
     let hint = if available.is_empty() {
         format!("Remove --{key}: '{}' takes no parameters.", spec.name)
     } else if !similar.is_empty() {
@@ -1025,5 +1068,49 @@ mod tests {
         let err = coerce_params(&spec, &tokens(&["--mode", "c"])).expect_err("enum");
         assert_eq!(err.code, "VALIDATION_ERROR");
         assert!(err.message.contains("mode"));
+    }
+
+    #[test]
+    fn a_hyphenated_flag_names_its_snake_case_parameter() {
+        let spec = ba_spec::SpecRegistry::find_command("script.run").unwrap();
+        let err = coerce_params(&spec, &tokens(&["--full-result"])).unwrap_err();
+        assert_eq!(
+            err.message,
+            "params.full-result: unknown parameter (command flags use snake_case: did you mean full_result?)"
+        );
+        let hint = err.fix_hint.clone().unwrap_or_default();
+        assert!(
+            hint.contains("command flags use snake_case: did you mean --full_result?"),
+            "{err:?}"
+        );
+        // --module-paths is the same typo: --module_paths is the one spelling.
+        let err = coerce_params(&spec, &tokens(&["--module-paths", "kit"])).unwrap_err();
+        let hint = err.fix_hint.clone().unwrap_or_default();
+        assert!(hint.contains("did you mean --module_paths?"), "{err:?}");
+    }
+
+    #[test]
+    fn an_unknown_flag_does_not_suggest_a_parameter_already_given() {
+        let spec = ba_spec::SpecRegistry::find_command("render.frame").unwrap();
+        let err = coerce_params(
+            &spec,
+            &tokens(&["--path", "/tmp/a.png", "--pathh", "/tmp/b.png"]),
+        )
+        .unwrap_err();
+        assert_eq!(err.message, "params.pathh: unknown parameter");
+        let hint = err.fix_hint.clone().unwrap_or_default();
+        assert!(!hint.contains("use one of: path,"), "{err:?}");
+
+        let spec = ba_spec::SpecRegistry::find_command("nodegraph.inspect").unwrap();
+        let err = coerce_params(
+            &spec,
+            &tokens(&["--target_type", "material", "--target_name", "Foo"]),
+        )
+        .unwrap_err();
+        assert!(
+            err.message.ends_with("(did you mean target?)"),
+            "{}",
+            err.message
+        );
     }
 }

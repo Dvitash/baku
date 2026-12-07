@@ -46,9 +46,8 @@ impl Fixture {
     }
 }
 
-// Rigid-body world/object creation has no C ABI primitive yet, as in RS-12:
-// SHIM_TODO(ba_rigidbody_world_add: int32_t ba_rigidbody_world_add(char **out_json))
-// TEMP_PY_ADAPTER(test fixture): scene setup and independent probes for this test only.
+// Test fixture only: rigid-body world/object setup and the independent probes below run
+// through Blender's embedded Python, because no ba_* primitive covers them.
 fn py_value(eng: &BlenderEngine, code: &str) -> Value {
     let raw = eng
         .python_exec(&format!("import bpy\n{code}"))

@@ -1,15 +1,10 @@
 //! Rust-cached RNA / operator / node-socket search oracle (`schema.search`, `schema.describe`).
 //!
 //! The oracle index, tokenising, ranking, kind detection, suggestions, caching and
-//! payload assembly are pure Rust. Blender exposes no C enumeration for RNA/operator
-//! registries yet, so the temporary adapter below only extracts raw API facts; every
-//! agent-visible decision is made here.
-//!
-//! SHIM_TODO(ba_schema_introspect_json: int32_t ba_schema_introspect_json(const char *request_json, char **out_json))
-//! walks the RNA struct registry, operator registry and node registration directly in
-//! ba_shim.cc and returns the same raw facts, removing the temporary Python adapter.
-//! TEMP_PY_ADAPTER: adapter_introspect is the only call site of the temporary
-//! C++ C ABI introspection shim in this module.
+//! payload assembly are pure Rust. Blender exposes no C enumeration for the RNA,
+//! operator and node-socket registries, so `adapter_introspect` asks the C ABI
+//! (`ba_oracle_introspect_json`) for the raw facts only; every agent-visible decision
+//! is made here, and no Python is involved.
 
 use crate::{CommandContext, HandlerRegistry};
 use ba_protocol::{CommandError, ErrorCode};

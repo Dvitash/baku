@@ -107,25 +107,34 @@ pub fn check(cmd: &str, params: &Value, schema: &Value) -> Result<(), Invalid> {
         return Ok(());
     }
     let fix = fix_for(cmd, params, schema);
-    let hint = match fix
-        .as_ref()
-        .and_then(|fix| fix.get("accepted").map(|a| (fix, a)))
-    {
-        Some((fix, accepted)) => format!(
-            "{} is not accepted; use one of: {}. Run `ba describe {cmd}` for types and defaults.",
-            fix["param"].as_str().unwrap_or("the value"),
-            accepted
+    let hint = match fix.as_ref() {
+        Some(fix) if fix.get("accepted").is_some() => {
+            // The caller's own keys are not alternatives to offer back.
+            let options: Vec<String> = fix["accepted"]
                 .as_array()
                 .into_iter()
                 .flatten()
-                .map(|value| value
-                    .as_str()
-                    .map(str::to_string)
-                    .unwrap_or_else(|| compact(value)))
-                .collect::<Vec<_>>()
-                .join(", ")
-        ),
-        None if fix.is_some() => format!(
+                .filter(|value| value.as_str().is_none_or(|name| params.get(name).is_none()))
+                .map(|value| {
+                    value
+                        .as_str()
+                        .map(str::to_string)
+                        .unwrap_or_else(|| compact(value))
+                })
+                .collect();
+            let param = fix["param"].as_str().unwrap_or("the value");
+            if options.is_empty() {
+                format!(
+                    "{param} is not accepted; every other parameter is already given. Run `ba describe {cmd}` for types and defaults."
+                )
+            } else {
+                format!(
+                    "{param} is not accepted; use one of: {}. Run `ba describe {cmd}` for types and defaults.",
+                    options.join(", ")
+                )
+            }
+        }
+        Some(_) => format!(
             "Retry with details.fix.params (the same call with the names corrected). Run `ba describe {cmd}` for types and defaults."
         ),
         None => format!("Run `ba describe {cmd}` to inspect required fields and types."),
@@ -167,14 +176,14 @@ pub fn fix_for(cmd: &str, params: &Value, schema: &Value) -> Option<Value> {
                 }
                 return None;
             }
-            match similar_params(key, properties).first() {
+            match similar_params(key, properties, Some(object)).first() {
                 Some(name) if !corrected.contains_key(*name) => {
                     corrected.insert(name.to_string(), value);
                 }
                 _ => {
                     return Some(serde_json::json!({
                         "param": format!("params.{key}"),
-                        "accepted": accepted_params(key, properties),
+                        "accepted": accepted_params(key, properties, None),
                     }));
                 }
             }
@@ -199,13 +208,22 @@ pub fn fix_for(cmd: &str, params: &Value, schema: &Value) -> Option<Value> {
     None
 }
 
-/// Every declared parameter name, the closest to `key` first.
+/// Every declared parameter name the caller has not supplied (the closest to `key` first),
+/// or every declared name when `supplied` is `None`.
 pub fn accepted_params(
     key: &str,
     properties: Option<&serde_json::Map<String, Value>>,
+    supplied: Option<&serde_json::Map<String, Value>>,
 ) -> Vec<String> {
-    let similar = similar_params(key, properties);
-    let mut names: Vec<&String> = properties.map(|p| p.keys().collect()).unwrap_or_default();
+    let similar = similar_params(key, properties, supplied);
+    let mut names: Vec<&String> = properties
+        .map(|properties| {
+            properties
+                .keys()
+                .filter(|name| !supplied.is_some_and(|params| params.contains_key(*name)))
+                .collect()
+        })
+        .unwrap_or_default();
     let key = key.to_lowercase();
     names.sort_by_key(|name| {
         (
@@ -426,7 +444,7 @@ fn validate_value(value: &Value, schema: &Value, path: &str, errs: &mut Vec<Stri
                             "{child_path}: unexpected parameter (pass it inside {path}.{owner}: \
                              {{\"{key}\": ...}})"
                         )),
-                        None => match similar_params(key, properties).as_slice() {
+                        None => match similar_params(key, properties, Some(object)).as_slice() {
                             [] => errs.push(format!("{child_path}: unexpected parameter")),
                             similar => errs.push(format!(
                                 "{child_path}: unexpected parameter (did you mean {}?)",
@@ -448,14 +466,17 @@ fn validate_value(value: &Value, schema: &Value, path: &str, errs: &mut Vec<Stri
 /// The declared parameters an unexpected `key` probably meant, at most three: close spellings
 /// (`frames` -> `frame`; keys of three or more characters), else names sharing a whole word with it (`bounds` -> `include_bounds`,
 /// `new_name` -> `name`), else the parameters whose description's first sentence names it
-/// (`snapshot` -> `name`, "Snapshot to compare against").
+/// (`snapshot` -> `name`, "Snapshot to compare against"). Names in `supplied` (the caller's
+/// own params) are never suggested.
 pub fn similar_params<'a>(
     key: &str,
     properties: Option<&'a serde_json::Map<String, Value>>,
+    supplied: Option<&serde_json::Map<String, Value>>,
 ) -> Vec<&'a str> {
     let Some(properties) = properties else {
         return Vec::new();
     };
+    let unprovided = |name: &String| !supplied.is_some_and(|params| params.contains_key(name));
     let key = key.to_lowercase();
     // One edit per three characters: keys shorter than that (x, y) get no spelling match.
     let limit = key.chars().count() / 3;
@@ -486,7 +507,7 @@ pub fn similar_params<'a>(
     for rule in rules {
         let mut found: Vec<&str> = properties
             .iter()
-            .filter(|(name, schema)| rule(name, schema))
+            .filter(|(name, schema)| unprovided(name) && rule(name, schema))
             .map(|(name, _)| name.as_str())
             .collect();
         if !found.is_empty() {

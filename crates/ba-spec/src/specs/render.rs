@@ -467,6 +467,10 @@ pub fn specs() -> Vec<CommandSpec> {
             }),
             examples: vec![
                 CommandExample {
+                    params: json!({"path": "/tmp/sheet.png", "frames": [1, 24]}),
+                    note: "Two frames tiled into one review sheet".into()
+                },
+                CommandExample {
                     params: json!({
                         "frames": [1, 12, 24, 36],
                         "tile_width": 320,

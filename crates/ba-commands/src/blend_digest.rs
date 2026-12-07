@@ -424,6 +424,10 @@ struct Canon<'a> {
     idp: Option<IdpLayout>,
     referrers: Vec<BTreeSet<usize>>,
     scene_zero: Vec<(usize, usize)>,
+    /// Whether scene routing (camera, markers, timeline markers, frame) is part of the hash.
+    /// The shot cache leaves it out (its key carries the camera and frames); the datablock
+    /// digest used to report what a script changed includes it.
+    include_scene_routing: bool,
 }
 
 impl Canon<'_> {
@@ -560,7 +564,7 @@ impl Canon<'_> {
             }
             let b = &self.blocks[bi];
             let st = self.dna.struct_name(b.sdna);
-            if st == "TimeMarker" {
+            if st == "TimeMarker" && !self.include_scene_routing {
                 continue;
             }
             h.write(&b.code);
@@ -629,8 +633,21 @@ impl Canon<'_> {
     }
 }
 
-/// Digest a saved .blend (see the module docs). `cameras` are the shot camera object names.
-pub fn digest_blend(bytes: &[u8], cameras: &[String]) -> Result<SceneDigest, String> {
+/// The .blend structures both digests share: its blocks, SDNA and datablock grouping.
+struct Parsed<'a> {
+    blocks: Vec<Block<'a>>,
+    dna: Sdna,
+    groups: Vec<Group>,
+    /// Datablock each block belongs to; usize::MAX for the SDNA and other loose blocks.
+    owner: Vec<usize>,
+    /// Saved addresses of datablocks file-wide.
+    id_by_old: HashMap<u64, usize>,
+    /// Saved addresses of sub-data per datablock (Blender resolves data pointers only among
+    /// the blocks of the datablock being read).
+    local_by_old: Vec<HashMap<u64, (usize, usize)>>,
+}
+
+fn parse_scene(bytes: &[u8]) -> Result<Parsed<'_>, String> {
     let blocks = parse_blocks(bytes)?;
     let dna = blocks
         .iter()
@@ -664,9 +681,6 @@ pub fn digest_blend(bytes: &[u8], cameras: &[String]) -> Result<SceneDigest, Str
         }
         owner[i] = groups.len() - 1;
     }
-    let ui = |g: &Group| UI_CODES.iter().any(|c| **c == g.code);
-    // Saved addresses: of datablocks file-wide, of sub-data per datablock (Blender resolves
-    // data pointers only among the blocks of the datablock being read).
     let mut id_by_old: HashMap<u64, usize> = HashMap::new();
     let mut local_by_old: Vec<HashMap<u64, (usize, usize)>> = Vec::with_capacity(groups.len());
     for (gi, g) in groups.iter().enumerate() {
@@ -682,6 +696,30 @@ pub fn digest_blend(bytes: &[u8], cameras: &[String]) -> Result<SceneDigest, Str
         }
         local_by_old.push(local);
     }
+    Ok(Parsed {
+        blocks,
+        dna,
+        groups,
+        owner,
+        id_by_old,
+        local_by_old,
+    })
+}
+
+fn is_ui(g: &Group) -> bool {
+    UI_CODES.iter().any(|c| **c == g.code)
+}
+
+/// Digest a saved .blend (see the module docs). `cameras` are the shot camera object names.
+pub fn digest_blend(bytes: &[u8], cameras: &[String]) -> Result<SceneDigest, String> {
+    let Parsed {
+        blocks,
+        dna,
+        groups,
+        owner,
+        id_by_old,
+        local_by_old,
+    } = parse_scene(bytes)?;
 
     let mut uncacheable = None;
     let node_idname = dna.member("bNode", &["idname"]);
@@ -730,10 +768,11 @@ pub fn digest_blend(bytes: &[u8], cameras: &[String]) -> Result<SceneDigest, Str
         idp: IdpLayout::new(&dna),
         referrers: vec![BTreeSet::new(); groups.len()],
         scene_zero,
+        include_scene_routing: false,
     };
     let mut group_hash = vec![0u64; groups.len()];
     for (gi, g) in groups.iter().enumerate() {
-        group_hash[gi] = canon.hash_group(gi, !ui(g));
+        group_hash[gi] = canon.hash_group(gi, !is_ui(g));
     }
     let referrers = canon.referrers;
 
@@ -843,7 +882,7 @@ pub fn digest_blend(bytes: &[u8], cameras: &[String]) -> Result<SceneDigest, Str
     let mut global = DefaultHasher::new();
     let mut datablocks = 0;
     for (gi, g) in groups.iter().enumerate() {
-        if ui(g) || local.contains(&gi) {
+        if is_ui(g) || local.contains(&gi) {
             continue;
         }
         global.write_u64(group_hash[gi]);
@@ -897,6 +936,125 @@ pub fn digest_blend(bytes: &[u8], cameras: &[String]) -> Result<SceneDigest, Str
     })
 }
 
+/// What changed between two [`digest_blend_ids`] maps, grouped by datablock kind.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct IdDigestDiff {
+    /// Only the kinds that changed, keyed by "objects", "materials", "lights", "cameras",
+    /// "scenes", "meshes", "actions", "worlds", "node_trees", "collections", "armatures" or
+    /// "other".
+    pub categories: BTreeMap<&'static str, IdDigestCategory>,
+}
+
+impl IdDigestDiff {
+    pub fn category(&self, name: &str) -> Option<&IdDigestCategory> {
+        self.categories.get(name)
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.categories.values().all(IdDigestCategory::is_empty)
+    }
+}
+
+/// Added, removed and changed datablock names of one kind.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct IdDigestCategory {
+    pub added: Vec<String>,
+    pub removed: Vec<String>,
+    pub changed: Vec<String>,
+}
+
+impl IdDigestCategory {
+    pub fn is_empty(&self) -> bool {
+        self.added.is_empty() && self.removed.is_empty() && self.changed.is_empty()
+    }
+}
+
+/// The human-readable kind of a datablock, by its ID code.
+fn id_category(code: &str) -> &'static str {
+    match code {
+        "OB" => "objects",
+        "MA" => "materials",
+        "LA" => "lights",
+        "CA" => "cameras",
+        "SC" => "scenes",
+        "ME" => "meshes",
+        "AC" => "actions",
+        "WO" => "worlds",
+        "NT" => "node_trees",
+        "GR" => "collections",
+        "AR" => "armatures",
+        _ => "other",
+    }
+}
+
+/// Content digest of every datablock in a saved .blend, keyed by its ID code and name.
+///
+/// Unlike [`digest_blend`], this includes everything scene routing touches (timeline markers,
+/// `Scene.camera`, `Scene.markers`, the frame range and current frame) and never moves
+/// datablocks into the shot cache's isolated-camera digests: a change to a light, camera,
+/// modifier, mesh, material or scene setting is visible here. UI datablocks (window manager,
+/// screens, workspaces) are still left out: they never reach a render.
+pub fn digest_blend_ids(bytes: &[u8]) -> Result<BTreeMap<(String, String), u64>, String> {
+    let Parsed {
+        blocks,
+        dna,
+        groups,
+        id_by_old,
+        local_by_old,
+        ..
+    } = parse_scene(bytes)?;
+    let mut canon = Canon {
+        blocks: &blocks,
+        dna: &dna,
+        groups: &groups,
+        id_by_old: &id_by_old,
+        local_by_old: &local_by_old,
+        layouts: HashMap::new(),
+        idp: IdpLayout::new(&dna),
+        referrers: vec![BTreeSet::new(); groups.len()],
+        scene_zero: Vec::new(),
+        include_scene_routing: true,
+    };
+    let mut out = BTreeMap::new();
+    for (gi, group) in groups.iter().enumerate() {
+        if is_ui(group) {
+            continue;
+        }
+        let code = String::from_utf8_lossy(&group.code).into_owned();
+        let name = group.name.get(2..).unwrap_or(&group.name).to_owned();
+        out.insert((code, name), canon.hash_group(gi, true));
+    }
+    Ok(out)
+}
+
+/// What changed between two [`digest_blend_ids`] maps, as added, removed and changed names
+/// per datablock kind.
+pub fn diff_id_digests(
+    before: &BTreeMap<(String, String), u64>,
+    after: &BTreeMap<(String, String), u64>,
+) -> IdDigestDiff {
+    let mut diff = IdDigestDiff::default();
+    for (key, hash) in after {
+        let category = diff.categories.entry(id_category(&key.0)).or_default();
+        match before.get(key) {
+            None => category.added.push(key.1.clone()),
+            Some(old) if old != hash => category.changed.push(key.1.clone()),
+            Some(_) => {}
+        }
+    }
+    for key in before.keys() {
+        if !after.contains_key(key) {
+            diff.categories
+                .entry(id_category(&key.0))
+                .or_default()
+                .removed
+                .push(key.1.clone());
+        }
+    }
+    diff.categories.retain(|_, category| !category.is_empty());
+    diff
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -922,6 +1080,38 @@ mod tests {
         assert_eq!(dna.member("Thing", &["value"]), Some((14, 4)));
         assert_eq!(dna.member("Thing", &["func"]), None);
         assert_eq!(dna.member("Thing", &["missing"]), None);
+    }
+
+    #[test]
+    fn id_digests_group_changes_by_kind() {
+        let map = |rows: &[(&str, &str, u64)]| {
+            rows.iter()
+                .map(|(code, name, hash)| ((code.to_string(), name.to_string()), *hash))
+                .collect::<BTreeMap<_, _>>()
+        };
+        let before = map(&[
+            ("OB", "Box", 1),
+            ("OB", "Lamp", 2),
+            ("LA", "Key", 3),
+            ("SC", "Scene", 4),
+        ]);
+        let after = map(&[
+            ("OB", "Box", 9),
+            ("OB", "Crate", 2),
+            ("LA", "Key", 3),
+            ("SC", "Scene", 5),
+            ("CA", "Cam", 1),
+        ]);
+        let diff = diff_id_digests(&before, &after);
+        let objects = diff.category("objects").unwrap();
+        assert_eq!(objects.added, vec!["Crate"]);
+        assert_eq!(objects.removed, vec!["Lamp"]);
+        assert_eq!(objects.changed, vec!["Box"]);
+        let scenes = diff.category("scenes").unwrap();
+        assert_eq!(scenes.changed, vec!["Scene"]);
+        assert_eq!(diff.category("cameras").unwrap().added, vec!["Cam"]);
+        assert!(diff.category("lights").is_none());
+        assert!(!diff.is_empty());
     }
 
     #[test]

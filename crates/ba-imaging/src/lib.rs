@@ -29,7 +29,7 @@ pub use stats::{
     ImageStats, TileLuma, compute_image_stats, compute_image_stats_from_rgb8, tile_luma,
 };
 pub use thumbnail::{
-    THUMBNAIL_FILTER, decode_rgba8, encode_base64, encode_png_rgb8, fit_image_rgb8,
-    image_dimensions, make_thumbnail_base64, make_thumbnail_png, make_thumbnail_rgb8,
-    thumbnail_dimensions,
+    THUMBNAIL_FILTER, decode_rgba8, decode_tga, downscale_rgba8, encode_base64, encode_png_rgb8,
+    encode_png_rgba8, fit_image_rgb8, image_dimensions, make_thumbnail_base64, make_thumbnail_png,
+    make_thumbnail_rgb8, thumbnail_dimensions,
 };

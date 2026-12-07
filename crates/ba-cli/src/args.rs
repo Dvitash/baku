@@ -360,11 +360,11 @@ fn subcommand_help(command: &str, first: Option<&String>) -> Option<&'static str
             "--session, default \"default\"), list every session, or stop them all with --all.\n"
         ),
         "script" => concat!(
-            "Usage: ba script <FILE | -> [--params OBJ] [--module-paths DIR:DIR] [--root DIR]\n",
+            "Usage: ba script <FILE | -> [--params OBJ] [--module_paths DIR:DIR] [--root DIR]\n",
             "                 [--timeout_ms N]\n\n",
             "Run a JavaScript file (or stdin) with script.run in the session's daemon and\n",
             "print its result; ba describe script.run --full shows the program's globals. FILE's\n",
-            "relative imports resolve next to it and errors name it. --module-paths takes a\n",
+            "relative imports resolve next to it and errors name it. --module_paths takes a\n",
             "path list like BLENDER_AGENT_SCRIPT_MODULE_PATHS (or a JSON array); relative\n",
             "paths are made absolute.\n"
         ),
@@ -452,16 +452,16 @@ fn script_invocation(rest: Vec<String>) -> Result<Invocation, CliError> {
     })
 }
 
-/// script.run's directory flags: --module-paths / --module_paths and --root.
+/// script.run's directory flags: --module_paths and --root.
 fn path_flag(token: &str) -> Option<&'static str> {
     match token.split_once('=').map_or(token, |(name, _)| name) {
-        "--module-paths" | "--module_paths" => Some("module_paths"),
+        "--module_paths" => Some("module_paths"),
         "--root" => Some("root"),
         _ => None,
     }
 }
 
-/// --root DIR, or --module-paths as a path list (the platform separator) or a JSON array,
+/// --root DIR, or --module_paths as a path list (the platform separator) or a JSON array,
 /// with relative paths made absolute.
 fn path_value(key: &str, value: &str) -> Result<String, CliError> {
     if key == "root" {
@@ -469,7 +469,7 @@ fn path_value(key: &str, value: &str) -> Result<String, CliError> {
     }
     let list: Vec<String> = if value.trim_start().starts_with('[') {
         serde_json::from_str(value).map_err(|error| {
-            CliError::validation(format!("--module-paths: {error}"))
+            CliError::validation(format!("--module_paths: {error}"))
                 .with_hint("Pass a path list (a:b) or a JSON array of strings.")
         })?
     } else {
@@ -856,7 +856,7 @@ mod tests {
         let file = path.to_string_lossy().to_string();
         let parsed = parsed_for(&["script", &file, "--timeout_ms", "50"]);
         let flag_first = parsed_for(&["script", "--background", &file]);
-        let with_paths = parsed_for(&["script", &file, "--module-paths", "/k1:rel/k2", "--root=r"]);
+        let with_paths = parsed_for(&["script", &file, "--module_paths", "/k1:rel/k2", "--root=r"]);
         let path_flag = format!("--path={}", std::fs::canonicalize(&path).unwrap().display());
         std::fs::remove_file(&path).ok();
         let cwd = std::env::current_dir().unwrap();

@@ -41,12 +41,9 @@ fn assert_result_schema(specs: &SpecRegistry, cmd: &str, result: &Value) {
     );
 }
 
-// Fixture setup uses an isolated temporary adapter because blender-sys has no
-// modifier/rigid-body/geometry-node C primitive yet:
-// SHIM_TODO(ba_modifier_add: int32_t ba_modifier_add(const char *object_name, const char *type_name, const char *modifier_name, char **out_json))
-// SHIM_TODO(ba_rigidbody_world_add: int32_t ba_rigidbody_world_add(char **out_json))
-// SHIM_TODO(ba_geonodes_simulation_zone_add: int32_t ba_geonodes_simulation_zone_add(const char *object_name, const char *node_group_name, char **out_json))
-// TEMP_PY_ADAPTER(test fixture): the single scene-setup helper for this test.
+// Fixture setup only: `py` is the single scene-setup helper for this test and runs
+// Blender's embedded Python, because blender-sys has no modifier / rigid-body /
+// geometry-node setup primitive that matches what this test needs.
 fn py(eng: &BlenderEngine, code: &str) {
     let code = format!("import bpy\n{}", code);
     let raw = eng

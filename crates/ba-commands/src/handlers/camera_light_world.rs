@@ -8,10 +8,9 @@
 //! `-Z`-track / `Y`-up basis, extract the XYZ Euler, then apply it as a plain
 //! object rotation.
 //!
-//! Blender has no C primitive for creating a World node tree, enumerating its
-//! HDRI nodes, or loading images, so those steps are isolated in
-//! `handlers::modifier::shim` behind `// SHIM_TODO` signatures (currently
-//! `// TEMP_PY_ADAPTER`).
+//! World node trees, their HDRI nodes and image loading go through the shared
+//! `handlers::modifier::shim` adapters, which call C ABI operations
+//! (`ba_datablock_op_json`); no Python is involved.
 
 use crate::handlers::modifier::shim::{self, number_f64, round5};
 use crate::handlers::session::map_shim_err;

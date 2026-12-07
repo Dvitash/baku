@@ -1,19 +1,9 @@
 //! Material shorthand handlers: material.create, material.assign, material.list.
 //!
-//! Colour parsing (linear RGBA or sRGB hex), numeric
-//! range checks, target pre-validation and all error hints are pure Rust. The
-//! generated bpy adapter only performs the Principled-BSDF node edits that need
-//! Blender's node API.
-//!
-//! SHIM_TODO(ba_material_create_json):
-//!   int32_t ba_material_create_json(const char *payload_json, char **out_json);
-//! SHIM_TODO(ba_material_probe_json):
-//!   int32_t ba_material_probe_json(const char *payload_json, char **out_json);
-//! SHIM_TODO(ba_material_assign_json):
-//!   int32_t ba_material_assign_json(const char *payload_json, char **out_json);
-//! SHIM_TODO(ba_material_list_json):
-//!   int32_t ba_material_list_json(const char *payload_json, char **out_json);
-//! Promoting these into ba_shim.cc removes the Python bridge from this module.
+//! Colour parsing (linear RGBA or sRGB hex), numeric range checks, target
+//! pre-validation and all error hints are pure Rust. The Principled-BSDF node edits
+//! run in C through nodegraph's `call_node_op` (`ba_node_tree_op_json`); no Python
+//! is involved.
 
 use super::nodegraph::{
     call_node_op, param_array, param_f64, param_i64, required_param_str, validation,

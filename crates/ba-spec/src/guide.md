@@ -26,7 +26,7 @@ Bulk keying (ob.keyframe_insert recalculates the curve's handles on every key)
   Written handle_left / handle_right survive update only with the handle types FREE.
 
 Scripts
-  run: ba script build.js [--params '{...}'] [--module-paths a:b]; script.run
+  run: ba script build.js [--params '{...}'] [--module_paths a:b]; script.run
     {path} runs the file, {code} the source, exactly one of them, from MCP and from
     scripts; path needs no shell, so quotes and $' stay intact.
   imports: './lib/x.js' relative to the importing file, or 'pkg/x.js' under the module

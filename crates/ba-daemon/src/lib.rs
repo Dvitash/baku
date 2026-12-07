@@ -208,8 +208,9 @@ pub fn serve_session_with(opts: ServerOptions) -> Result<(), String> {
     println!("READY {}", socket_path.display());
 
     let queue = Arc::new(JobQueue::new(opts.max_jobs_retained));
+    let session_id = opts.session_id.clone();
     let shared = Arc::new(Shared::new(
-        opts.session_id.clone(),
+        session_id.clone(),
         queue.clone(),
         engine.version(),
     ));
@@ -234,7 +235,29 @@ pub fn serve_session_with(opts: ServerOptions) -> Result<(), String> {
     let _ = accept_handle.join();
     ba_commands::handlers::jobs::set_engine_ready(false);
     let _ = std::fs::remove_file(&socket_path);
+    // Clean exit (session.shutdown, idle timeout, owner gone): drop this daemon's registry
+    // entry, never one a restarted daemon wrote under the same session name. The entry lives
+    // in the runtime root this daemon serves, so take it from the socket a supervisor chose
+    // (`<root>/sockets/<id>.sock`), falling back to the env/default root a hand-started
+    // daemon shares with its clients.
+    let runtime_root = runtime_root_from_socket(&socket_path)
+        .unwrap_or_else(|| ba_supervisor::resolve_runtime_root(None));
+    ba_supervisor::session::remove_own_record(&runtime_root, &session_id, std::process::id());
     result
+}
+
+/// The runtime root a daemon's socket names: a supervisor binds `<root>/sockets/<id>.sock`
+/// (and sets BLENDER_AGENT_RUNTIME_DIR to the same root). `None` for a socket elsewhere,
+/// such as a supervisor's shortened /tmp path or a hand-set `--socket /tmp/x.sock`.
+fn runtime_root_from_socket(socket_path: &Path) -> Option<PathBuf> {
+    let dir = socket_path.parent()?;
+    if !matches!(
+        dir.file_name().and_then(|name| name.to_str()),
+        Some("sockets" | "sessions")
+    ) {
+        return None;
+    }
+    dir.parent().map(Path::to_path_buf)
 }
 
 /// Start time of `pid` in clock ticks since boot (field 22 of /proc/<pid>/stat), so a
@@ -288,6 +311,27 @@ mod tests {
         assert!(!owner_alive(me, started.map(|t| t + 1)));
         assert!(!owner_alive(me, None));
         assert!(!owner_alive(0, started));
+    }
+
+    #[test]
+    fn a_socket_under_a_runtime_root_names_that_root() {
+        assert_eq!(
+            runtime_root_from_socket(Path::new("/custom/sockets/hero.sock")),
+            Some(PathBuf::from("/custom"))
+        );
+        assert_eq!(
+            runtime_root_from_socket(Path::new("/rt/blender-agent/sockets/hero.sock")),
+            Some(PathBuf::from("/rt/blender-agent"))
+        );
+        // Not a supervisor layout (shortened path, or a hand-set socket file): no root.
+        assert_eq!(
+            runtime_root_from_socket(Path::new("/tmp/ba-501/0f2c.sock")),
+            None
+        );
+        assert_eq!(
+            runtime_root_from_socket(Path::new("/tmp/ba-default.sock")),
+            None
+        );
     }
 
     #[test]

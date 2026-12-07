@@ -1,16 +1,10 @@
 //! Declarative node-graph handlers: nodegraph.inspect and nodegraph.apply.
 //!
 //! Ports the Milestone-1 behaviour to Rust on top of blender-sys. All parameter
-//! validation, target policy, error classification and hints live in Rust; only the
-//! mechanical Blender bpy calls (instantiating nodes, setting sockets, wiring
-//! links, reading RNA) are executed through the in-process Python bridge.
-//!
-//! SHIM_TODO(ba_nodegraph_apply_json):
-//!   int32_t ba_nodegraph_apply_json(const char *payload_json, char **out_json);
-//! SHIM_TODO(ba_nodegraph_inspect_json):
-//!   int32_t ba_nodegraph_inspect_json(const char *payload_json, char **out_json);
-//! These two C entry points would replace run_bpy for this module and let the
-//! daemon drive node graphs with zero Python-compile overhead.
+//! validation, target policy, error classification and hints live in Rust; the
+//! mechanical Blender work (instantiating nodes, setting sockets, wiring links,
+//! reading RNA) runs in C through one `ba_node_tree_op_json` call per operation
+//! (`call_node_op`). No Python is involved.
 
 use crate::{CommandContext, HandlerRegistry};
 use ba_protocol::{CommandError, ErrorCode};

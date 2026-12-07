@@ -15,19 +15,17 @@
 //! - `render.sequence` renders chunk-by-chunk with `ba_render_anim`; `workers > 1` is accepted
 //!   but executed serially in-process (parallel workers belong to the supervisor pool).
 //!
-// SHIM_TODO(ba_render_result_pixels: int32_t ba_render_result_pixels(const char *filepath,
-//   uint8_t **out_rgba, int32_t *out_width, int32_t *out_height, uint64_t *out_bytes)):
-//   Returning the in-memory RenderResult RGBA directly would remove the TARGA_RAW file
-//   round-trip used for stats, thumbnails and contact-sheet tiles. Not blocking: the current
-//   path is pure Rust and uses only ba_render_frame/ba_render_anim + a Rust TGA decoder.
-// SHIM_TODO(ba_render_frames: int32_t ba_render_frames(const BaAnimOpts *opts,
-//   const int32_t *frames, int32_t frame_count, ba_progress_cb cb, void *user_data,
-//   BaAnimResult *out_res)):
-//   `ba_render_anim` only accepts a contiguous stepped range. Arbitrary contact-sheet lists
-//   currently use a gcd step or one call per frame (see `plan_tiles`); a frame-list primitive
-//   would make every selection exactly one RE_RenderAnim call.
-// There is no TEMP_PY_ADAPTER in this file: every operation is implemented with ba_* C
-// primitives (render/RNA/cycles device) plus pure-Rust imaging.
+// Possible future C entry points (not needed today; the current paths are pure Rust):
+// - `ba_render_result_pixels(filepath, out_rgba, out_width, out_height, out_bytes)` would
+//   return the in-memory RenderResult RGBA and remove the TARGA_RAW file round-trip used for
+//   stats, thumbnails and contact-sheet tiles. Today that path is pure Rust and uses only
+//   ba_render_frame/ba_render_anim + a Rust TGA decoder.
+// - `ba_render_frames(opts, frames, frame_count, cb, user_data, out_res)` would take an
+//   arbitrary frame list, where `ba_render_anim` only accepts a contiguous stepped range.
+//   Arbitrary contact-sheet lists currently use a gcd step or one call per frame (see
+//   `plan_tiles`); a frame-list primitive would make every selection one RE_RenderAnim call.
+// Every operation in this file is implemented with ba_* C primitives (render/RNA/cycles
+// device) plus pure-Rust imaging; no Python is involved.
 
 use super::render_console::run_captured;
 use crate::{CommandContext, HandlerRegistry};
@@ -1328,6 +1326,7 @@ impl RgbaImage {
         }
     }
 
+    #[cfg(test)]
     fn pixel(&self, x: u32, y: u32) -> [u8; 4] {
         let i = ((y as usize) * (self.width as usize) + (x as usize)) * 4;
         [
@@ -1338,324 +1337,41 @@ impl RgbaImage {
         ]
     }
 
+    #[cfg(test)]
     fn set_pixel(&mut self, x: u32, y: u32, color: [u8; 4]) {
         let i = ((y as usize) * (self.width as usize) + (x as usize)) * 4;
         self.data[i..i + 4].copy_from_slice(&color);
     }
-}
 
-fn u16_le(bytes: &[u8], at: usize) -> u16 {
-    u16::from_le_bytes([bytes[at], bytes[at + 1]])
-}
+    /// Decode a Blender TARGA/TARGA_RAW raster (24/32-bit, uncompressed or RLE).
+    fn from_tga(bytes: &[u8]) -> Result<Self, String> {
+        ba_imaging::decode_tga(bytes).map(|(width, height, data)| Self {
+            width,
+            height,
+            data,
+        })
+    }
 
-/// Decode a Blender TARGA/TARGA_RAW file into top-down RGBA8.
-fn decode_tga(bytes: &[u8]) -> Result<RgbaImage, String> {
-    if bytes.len() < 18 {
-        return Err("TGA file is shorter than its 18-byte header".to_string());
+    /// PNG bytes; with_alpha false writes RGB8 (alpha dropped), as a render with film
+    /// transparency off expects.
+    fn png(&self, with_alpha: bool) -> Result<Vec<u8>, CommandError> {
+        ba_imaging::encode_png_rgba8(self.width, self.height, &self.data, with_alpha).map_err(|e| {
+            CommandError::new(
+                ErrorCode::InternalError,
+                format!("Could not encode PNG: {e}"),
+            )
+        })
     }
-    let id_len = bytes[0] as usize;
-    let color_map_type = bytes[1];
-    let image_type = bytes[2];
-    if color_map_type != 0 {
-        return Err("TGA color-mapped images are not supported".to_string());
-    }
-    let width = u16_le(bytes, 12) as u32;
-    let height = u16_le(bytes, 14) as u32;
-    let bpp = bytes[16];
-    let descriptor = bytes[17];
-    if width == 0 || height == 0 {
-        return Err("TGA image has zero width or height".to_string());
-    }
-    if bpp != 24 && bpp != 32 {
-        return Err(format!(
-            "Unsupported TGA bit depth {} (expected 24 or 32)",
-            bpp
-        ));
-    }
-    let bytes_pp = (bpp / 8) as usize;
-    let mut offset = 18 + id_len;
-    let total = (width as usize) * (height as usize);
-    let mut pixels = vec![0u8; total * bytes_pp];
 
-    match image_type {
-        2 => {
-            let needed = total * bytes_pp;
-            if bytes.len() < offset + needed {
-                return Err(format!(
-                    "TGA pixel data truncated: need {} bytes, have {}",
-                    needed,
-                    bytes.len().saturating_sub(offset)
-                ));
-            }
-            pixels.copy_from_slice(&bytes[offset..offset + needed]);
-            offset += needed;
-            let _ = offset;
+    /// Box-filter downscale so the longest side is at most max_dim.
+    fn downscaled(&self, max_dim: u32) -> Self {
+        let (width, height, data) =
+            ba_imaging::downscale_rgba8(self.width, self.height, &self.data, max_dim);
+        Self {
+            width,
+            height,
+            data,
         }
-        10 => {
-            let mut written = 0usize;
-            while written < total {
-                if offset >= bytes.len() {
-                    return Err("TGA RLE stream ended early".to_string());
-                }
-                let packet = bytes[offset];
-                offset += 1;
-                let count = (packet & 0x7F) as usize + 1;
-                let run = packet & 0x80 != 0;
-                if written + count > total {
-                    return Err("TGA RLE packet overruns the image".to_string());
-                }
-                if run {
-                    if offset + bytes_pp > bytes.len() {
-                        return Err("TGA RLE run is truncated".to_string());
-                    }
-                    let value = &bytes[offset..offset + bytes_pp];
-                    for _ in 0..count {
-                        pixels[written * bytes_pp..(written + 1) * bytes_pp].copy_from_slice(value);
-                        written += 1;
-                    }
-                    offset += bytes_pp;
-                } else {
-                    let needed = count * bytes_pp;
-                    if offset + needed > bytes.len() {
-                        return Err("TGA RLE literal packet is truncated".to_string());
-                    }
-                    pixels[written * bytes_pp..written * bytes_pp + needed]
-                        .copy_from_slice(&bytes[offset..offset + needed]);
-                    offset += needed;
-                    written += count;
-                }
-            }
-        }
-        other => {
-            return Err(format!(
-                "Unsupported TGA image type {} (expected 2 or 10)",
-                other
-            ));
-        }
-    }
-
-    let top_origin = descriptor & 0x20 != 0;
-    let right_origin = descriptor & 0x10 != 0;
-    let mut out = vec![0u8; total * 4];
-    for y in 0..height {
-        let src_y = if top_origin { y } else { height - 1 - y };
-        for x in 0..width {
-            let src_x = if right_origin { width - 1 - x } else { x };
-            let si = ((src_y as usize) * (width as usize) + (src_x as usize)) * bytes_pp;
-            let di = ((y as usize) * (width as usize) + (x as usize)) * 4;
-            out[di] = pixels[si + 2];
-            out[di + 1] = pixels[si + 1];
-            out[di + 2] = pixels[si];
-            out[di + 3] = if bytes_pp == 4 { pixels[si + 3] } else { 255 };
-        }
-    }
-    Ok(RgbaImage {
-        width,
-        height,
-        data: out,
-    })
-}
-
-// --------------------------------------------------------------------------- //
-// Pure-Rust PNG encoder (8-bit RGB/RGBA, stored DEFLATE blocks, CRC32/Adler32)
-// --------------------------------------------------------------------------- //
-
-const CRC_TABLE: [u32; 256] = build_crc_table();
-
-const fn build_crc_table() -> [u32; 256] {
-    let mut table = [0u32; 256];
-    let mut n = 0usize;
-    while n < 256 {
-        let mut c = n as u32;
-        let mut k = 0;
-        while k < 8 {
-            c = if c & 1 != 0 {
-                0xEDB8_8320 ^ (c >> 1)
-            } else {
-                c >> 1
-            };
-            k += 1;
-        }
-        table[n] = c;
-        n += 1;
-    }
-    table
-}
-
-fn crc32(bytes: &[u8]) -> u32 {
-    let mut c = 0xFFFF_FFFFu32;
-    for &b in bytes {
-        c = CRC_TABLE[((c ^ b as u32) & 0xFF) as usize] ^ (c >> 8);
-    }
-    c ^ 0xFFFF_FFFF
-}
-
-fn adler32(bytes: &[u8]) -> u32 {
-    let mut a: u32 = 1;
-    let mut b: u32 = 0;
-    for &byte in bytes {
-        a = (a + byte as u32) % 65521;
-        b = (b + a) % 65521;
-    }
-    (b << 16) | a
-}
-
-fn push_be_u32(out: &mut Vec<u8>, v: u32) {
-    out.extend_from_slice(&v.to_be_bytes());
-}
-
-fn push_chunk(out: &mut Vec<u8>, kind: &[u8; 4], data: &[u8]) {
-    push_be_u32(out, data.len() as u32);
-    let mut crc_data = Vec::with_capacity(4 + data.len());
-    crc_data.extend_from_slice(kind);
-    crc_data.extend_from_slice(data);
-    out.extend_from_slice(&crc_data);
-    push_be_u32(out, crc32(&crc_data));
-}
-
-fn zlib_stored(raw: &[u8]) -> Vec<u8> {
-    let mut out = Vec::with_capacity(raw.len() + raw.len() / 65535 * 5 + 16);
-    out.push(0x78); // CMF: deflate, 32K window
-    out.push(0x01); // FLG: no dict, fastest, valid FCHECK
-    let mut offset = 0usize;
-    while offset < raw.len() {
-        let chunk = (raw.len() - offset).min(65535);
-        let final_block = offset + chunk == raw.len();
-        out.push(if final_block { 1 } else { 0 });
-        let len = chunk as u16;
-        out.extend_from_slice(&len.to_le_bytes());
-        out.extend_from_slice(&(!len).to_le_bytes());
-        out.extend_from_slice(&raw[offset..offset + chunk]);
-        offset += chunk;
-    }
-    if raw.is_empty() {
-        out.push(1);
-        out.extend_from_slice(&0u16.to_le_bytes());
-        out.extend_from_slice(&0xFFFFu16.to_le_bytes());
-    }
-    out.extend_from_slice(&adler32(raw).to_be_bytes());
-    out
-}
-
-/// Encode an RGBA8 image as PNG (color type 6 with alpha, or 2 without).
-fn encode_png(img: &RgbaImage, with_alpha: bool) -> Vec<u8> {
-    let color_type: u8 = if with_alpha { 6 } else { 2 };
-    let channels = if with_alpha { 4 } else { 3 };
-    let row_bytes = img.width as usize * channels;
-    let mut raw = Vec::with_capacity((row_bytes + 1) * img.height as usize);
-    for y in 0..img.height as usize {
-        raw.push(0); // filter: None
-        let row = &img.data[y * img.width as usize * 4..(y + 1) * img.width as usize * 4];
-        if with_alpha {
-            raw.extend_from_slice(row);
-        } else {
-            let (chunks, _) = row.as_chunks::<4>();
-            for px in chunks {
-                raw.extend_from_slice(&px[..3]);
-            }
-        }
-    }
-
-    let mut out = Vec::with_capacity(raw.len() + 1024);
-    out.extend_from_slice(&[0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A]);
-    let mut ihdr = Vec::with_capacity(13);
-    push_be_u32(&mut ihdr, img.width);
-    push_be_u32(&mut ihdr, img.height);
-    ihdr.extend_from_slice(&[8, color_type, 0, 0, 0]);
-    push_chunk(&mut out, b"IHDR", &ihdr);
-    push_chunk(&mut out, b"IDAT", &zlib_stored(&raw));
-    push_chunk(&mut out, b"IEND", &[]);
-    out
-}
-
-fn base64_encode(bytes: &[u8]) -> String {
-    const ALPHABET: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
-    let mut out = String::with_capacity(bytes.len().div_ceil(3) * 4);
-    for chunk in bytes.chunks(3) {
-        let b0 = chunk[0] as u32;
-        let b1 = *chunk.get(1).unwrap_or(&0) as u32;
-        let b2 = *chunk.get(2).unwrap_or(&0) as u32;
-        let n = (b0 << 16) | (b1 << 8) | b2;
-        out.push(ALPHABET[((n >> 18) & 63) as usize] as char);
-        out.push(ALPHABET[((n >> 12) & 63) as usize] as char);
-        if chunk.len() > 1 {
-            out.push(ALPHABET[((n >> 6) & 63) as usize] as char);
-        } else {
-            out.push('=');
-        }
-        if chunk.len() > 2 {
-            out.push(ALPHABET[(n & 63) as usize] as char);
-        } else {
-            out.push('=');
-        }
-    }
-    out
-}
-
-/// Box-filter downscale preserving aspect ratio; upscaling is a no-op.
-///
-/// Cross-package (RS-02): `ba_imaging::make_thumbnail_base64(path, max_dim)` can replace the
-/// downscale + PNG encode + base64 sequence once it lands; this path works directly on the
-/// decoded TARGA pixels and therefore needs no PNG decoder in ba-commands.
-fn downscale(img: &RgbaImage, max_dim: u32) -> RgbaImage {
-    let (w, h) = (img.width, img.height);
-    if w.max(h) <= max_dim || max_dim == 0 {
-        return img.clone();
-    }
-    let scale = max_dim as f64 / w.max(h) as f64;
-    let nw = ((w as f64 * scale).round() as u32).max(1);
-    let nh = ((h as f64 * scale).round() as u32).max(1);
-    let mut out = RgbaImage {
-        width: nw,
-        height: nh,
-        data: vec![0u8; (nw as usize) * (nh as usize) * 4],
-    };
-    for dy in 0..nh {
-        let sy0 = (dy as u64 * h as u64 / nh as u64) as u32;
-        let sy1 = (((dy as u64 + 1) * h as u64 / nh as u64) as u32)
-            .max(sy0 + 1)
-            .min(h);
-        for dx in 0..nw {
-            let sx0 = (dx as u64 * w as u64 / nw as u64) as u32;
-            let sx1 = (((dx as u64 + 1) * w as u64 / nw as u64) as u32)
-                .max(sx0 + 1)
-                .min(w);
-            let mut acc = [0u64; 4];
-            let mut count = 0u64;
-            for sy in sy0..sy1 {
-                for sx in sx0..sx1 {
-                    let p = img.pixel(sx, sy);
-                    for c in 0..4 {
-                        acc[c] += p[c] as u64;
-                    }
-                    count += 1;
-                }
-            }
-            let count = count.max(1);
-            out.set_pixel(
-                dx,
-                dy,
-                [
-                    (acc[0] / count) as u8,
-                    (acc[1] / count) as u8,
-                    (acc[2] / count) as u8,
-                    (acc[3] / count) as u8,
-                ],
-            );
-        }
-    }
-    out
-}
-
-fn thumb_dims(w: u32, h: u32, max_dim: u32) -> (u32, u32) {
-    if w.max(h) <= max_dim {
-        (w, h)
-    } else {
-        let scale = max_dim as f64 / w.max(h) as f64;
-        (
-            ((w as f64 * scale).round() as u32).max(1),
-            ((h as f64 * scale).round() as u32).max(1),
-        )
     }
 }
 
@@ -1855,7 +1571,7 @@ struct TilePlan {
 ///
 /// Uniform lists map exactly to one stepped range. Non-uniform lists use the gcd of the gaps
 /// when the number of extra frames stays small (<= 4x requested), otherwise one call per frame.
-/// SHIM_TODO(ba_render_frames) would make every list a single call.
+/// A frame-list C primitive (`ba_render_frames`) would make every list a single call.
 fn plan_tiles(frames: &[i32]) -> TilePlan {
     let mut sorted = frames.to_vec();
     sorted.sort_unstable();
@@ -2068,7 +1784,7 @@ fn render_frame_rgba(
         )
     })?;
     drop(guard);
-    let image = decode_tga(&bytes).map_err(|e| {
+    let image = RgbaImage::from_tga(&bytes).map_err(|e| {
         CommandError::new(
             ErrorCode::BlenderError,
             format!("Could not decode the rendered TARGA image: {}", e),
@@ -2140,7 +1856,7 @@ fn thumbnail_object(png: &[u8], width: u32, height: u32, max_dim: u32) -> Value 
         "width": width,
         "height": height,
         "bytes": png.len(),
-        "base64": base64_encode(png),
+        "base64": ba_imaging::encode_base64(png),
     })
 }
 
@@ -2157,7 +1873,12 @@ fn render_thumb_png(
     simplify_subdiv: i32,
     temp_dir: &Path,
 ) -> Result<(Vec<u8>, u32, u32), CommandError> {
-    let (tw, th) = thumb_dims(src_w, src_h, max_dim);
+    let (tw, th) = ba_imaging::thumbnail_dimensions(src_w, src_h, max_dim).map_err(|e| {
+        CommandError::new(
+            ErrorCode::InternalError,
+            format!("Could not size the thumbnail: {e}"),
+        )
+    })?;
     let alpha = film_transparent(eng);
     let (img, _) = render_frame_rgba(
         eng,
@@ -2171,7 +1892,7 @@ fn render_thumb_png(
         temp_dir,
         alpha,
     )?;
-    let png = encode_png(&img, alpha);
+    let png = img.png(alpha)?;
     Ok((png, img.width, img.height))
 }
 
@@ -2465,12 +2186,12 @@ pub fn handle_frame(ctx: &mut CommandContext<'_>, params: &Value) -> Result<Valu
         )?;
         // Rendered: the PNG encode, the statistics and the thumbnail need no GPU.
         super::gpu::release_slot();
-        let png = encode_png(&image, alpha);
+        let png = image.png(alpha)?;
         write_bytes(&out, &png)?;
         let stats = image_stats_json(&out)?;
         let thumb = if inline_thumbnail {
-            let t = downscale(&image, max_dim);
-            let tp = encode_png(&t, alpha);
+            let t = image.downscaled(max_dim);
+            let tp = t.png(alpha)?;
             thumbnail_object(&tp, t.width, t.height, max_dim)
         } else {
             Value::Null
@@ -2886,7 +2607,7 @@ pub fn handle_contact_sheet(
                     "Check the session scratch directory for free space.",
                 )
             })?;
-            let image = decode_tga(&bytes).map_err(|e| {
+            let image = RgbaImage::from_tga(&bytes).map_err(|e| {
                 CommandError::new(
                     ErrorCode::BlenderError,
                     format!(
@@ -4056,7 +3777,7 @@ fn finish_shot_tiles(
                         data,
                     })
                 } else {
-                    decode_tga(&bytes)
+                    RgbaImage::from_tga(&bytes)
                 }
                 .map_err(|e| {
                     CommandError::new(
@@ -4732,7 +4453,7 @@ mod tests {
         // bottom row: blue, green ; top row: red, white
         bytes.extend_from_slice(&[255, 0, 0, 0, 255, 0]);
         bytes.extend_from_slice(&[0, 0, 255, 255, 255, 255]);
-        let img = decode_tga(&bytes).unwrap();
+        let img = RgbaImage::from_tga(&bytes).unwrap();
         assert_eq!((img.width, img.height), (2, 2));
         assert_eq!(img.pixel(0, 0), [255, 0, 0, 255]);
         assert_eq!(img.pixel(1, 0), [255, 255, 255, 255]);
@@ -4749,7 +4470,7 @@ mod tests {
         bytes[17] = 0x28; // top-down + 8 alpha bits
         bytes.extend_from_slice(&[0x81, 0, 0, 255, 128]);
         bytes.extend_from_slice(&[0x01, 255, 0, 0, 255, 0, 255, 0, 200]);
-        let img = decode_tga(&bytes).unwrap();
+        let img = RgbaImage::from_tga(&bytes).unwrap();
         assert_eq!((img.width, img.height), (2, 2));
         assert_eq!(img.pixel(0, 0), [255, 0, 0, 128]);
         assert_eq!(img.pixel(1, 0), [255, 0, 0, 128]);
@@ -4762,7 +4483,7 @@ mod tests {
         let dir = temp_dir("png");
         let mut img = RgbaImage::filled(7, 5, [0, 0, 0, 255]);
         img.set_pixel(3, 2, [255, 128, 0, 255]);
-        let png = encode_png(&img, false);
+        let png = img.png(false).unwrap();
         assert_eq!(&png[..8], &[0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A]);
         let path = dir.join("test.png");
         std::fs::write(&path, &png).unwrap();
@@ -4778,7 +4499,7 @@ mod tests {
         let dir = temp_dir("png_rgba");
         let mut img = RgbaImage::filled(3, 2, [10, 20, 30, 128]);
         img.set_pixel(1, 1, [200, 100, 50, 255]);
-        let png = encode_png(&img, true);
+        let png = img.png(true).unwrap();
         let path = dir.join("rgba.png");
         std::fs::write(&path, &png).unwrap();
         let stats = ba_imaging::compute_image_stats(&path).unwrap();
@@ -4809,14 +4530,6 @@ mod tests {
         assert!(find_anim_file(&dir, "tile_", 99).is_none());
 
         let _ = std::fs::remove_dir_all(&dir);
-    }
-
-    #[test]
-    fn base64_matches_known_vector() {
-        assert_eq!(base64_encode(b"Man"), "TWFu");
-        assert_eq!(base64_encode(b"Ma"), "TWE=");
-        assert_eq!(base64_encode(b"M"), "TQ==");
-        assert_eq!(base64_encode(b""), "");
     }
 
     #[test]
@@ -4989,11 +4702,14 @@ mod tests {
     #[test]
     fn downscale_preserves_aspect_and_never_upscales() {
         let img = RgbaImage::filled(320, 180, [1, 2, 3, 255]);
-        let small = downscale(&img, 64);
+        let small = img.downscaled(64);
         assert_eq!((small.width, small.height), (64, 36));
-        let same = downscale(&img, 400);
+        let same = img.downscaled(400);
         assert_eq!((same.width, same.height), (320, 180));
-        assert_eq!(thumb_dims(1920, 1080, 320), (320, 180));
+        assert_eq!(
+            ba_imaging::thumbnail_dimensions(1920, 1080, 320).unwrap(),
+            (320, 180)
+        );
     }
 
     #[test]
@@ -5216,9 +4932,9 @@ mod tests {
     #[test]
     fn thumbnail_encoding_is_decodable_and_base64_wrapped() {
         let img = gradient_tile(640, 360, 90);
-        let thumb = downscale(&img, 320);
+        let thumb = img.downscaled(320);
         assert_eq!((thumb.width, thumb.height), (320, 180));
-        let png = encode_png(&thumb, false);
+        let png = thumb.png(false).unwrap();
         let obj = thumbnail_object(&png, thumb.width, thumb.height, 320);
         assert_eq!(obj["mime"], "image/png");
         assert_eq!(obj["encoding"], "base64");

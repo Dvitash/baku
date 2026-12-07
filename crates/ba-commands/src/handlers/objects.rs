@@ -7,11 +7,11 @@
 //! - transforms use `ba_object_transform` / `ba_object_set_parent`; look-at and
 //!   keep-transform reparenting are computed in Rust and applied through RNA
 //!
-//! Missing C primitives (monkey topology, curve splines, duplicates, bmesh join, smooth
-//! shading, collection moves, custom-property batches, mesh transform bake, orphan purge)
-//! are isolated in one small adapter per operation, marked SHIM_TODO with the exact C
-//! signature and TEMP_PY_ADAPTER. All validation, defaults and result shaping stay in
-//! Rust; the adapter only performs the missing Blender execution step.
+//! Operations Blender has no dedicated primitive for (monkey topology, curve splines,
+//! duplicates, joining, smooth shading, collection moves, custom-property batches, mesh
+//! transform bake, orphan purge) are isolated in one small adapter each, calling
+//! `ba_object_op_json`, `ba_custom_props_op_json` or `ba_rig_op_json`. All validation,
+//! defaults and result shaping stay in Rust; no adapter uses Python.
 
 use crate::{CommandContext, HandlerRegistry};
 use ba_protocol::{CommandError, ErrorCode};

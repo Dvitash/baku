@@ -97,10 +97,31 @@ fn handle_info(ctx: &mut CommandContext<'_>, params: &Value) -> Result<Value, Co
         "python": ctx.state.python_calls.summary(),
         "build": build_info(),
     });
+    if let Some(file) = saved_file_state(&ctx.state.filepath) {
+        info["file"] = file;
+    }
     if params.get("digest").and_then(Value::as_bool) == Some(true) {
         info["digest"] = scene_digest(ctx)?;
     }
     Ok(info)
+}
+
+/// Size and modification time of the .blend this session has open, read with one stat and
+/// without touching the scene: an agent compares them with what it saw to tell whether
+/// anything (another session, another tool) saved over the file since it last read it.
+/// None when the session has no file or the path is gone.
+fn saved_file_state(path: &str) -> Option<Value> {
+    if path.is_empty() {
+        return None;
+    }
+    let meta = std::fs::metadata(path).ok()?;
+    let mtime = meta
+        .modified()
+        .ok()?
+        .duration_since(std::time::UNIX_EPOCH)
+        .ok()?
+        .as_secs_f64();
+    Some(json!({"size": meta.len(), "mtime": (mtime * 1e6).round() / 1e6}))
 }
 
 /// The contact-sheet tile cache's content digest of the scene (crate::blend_digest): one

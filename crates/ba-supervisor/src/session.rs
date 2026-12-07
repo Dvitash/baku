@@ -1409,6 +1409,28 @@ impl SessionManager {
     }
 }
 
+/// Remove a daemon's own registry entry when it exits cleanly (session.shutdown, idle
+/// timeout, owner gone), so no stale record is left for the next `ba daemon status` /
+/// `list`. Only the record that names `pid` is removed: a record a restarted daemon wrote
+/// for the same session, or one belonging to another process, stays untouched.
+pub fn remove_own_record(runtime_root: &Path, session_id: &str, pid: u32) {
+    if validate_session_id(session_id).is_err() {
+        return;
+    }
+    let path = runtime_root
+        .join("sessions")
+        .join(format!("{session_id}.json"));
+    let Ok(raw) = std::fs::read_to_string(&path) else {
+        return;
+    };
+    let Ok(record) = serde_json::from_str::<SessionRecord>(&raw) else {
+        return;
+    };
+    if record.session_id == session_id && record.pid == pid {
+        let _ = std::fs::remove_file(path);
+    }
+}
+
 fn attach_recovery(result: Value, recovery: Option<Value>) -> Value {
     let Some(recovery) = recovery else {
         return result;

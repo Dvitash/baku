@@ -8,7 +8,8 @@ parameter schema, result schema and examples, so an agent learns the tool from t
 
 ## Install
 
-Linux x86_64 (macOS and Windows: notes/PLATFORMS.md), Rust 1.85+.
+Linux x86_64 (macOS and Windows: notes/PLATFORMS.md), Rust 1.88+ (edition 2024; the code uses
+let chains).
 
 ```bash
 tools/build-blender.sh      # builds libblender_agent from pinned Blender 5.3.0 into ~/opt/blender-agent-lib
@@ -16,8 +17,9 @@ cargo build --release       # ba and ba-daemon in target/release
 export PATH="$PWD/target/release:$PATH"
 ```
 
-Sessions are GPU-free by default (Cycles on the CPU); set `BLENDER_AGENT_GPU=1` for EEVEE,
-Workbench and GPU Cycles.
+A session uses the GPU when this machine has a usable GPU device (config `gpu: auto`, the
+default), so EEVEE, Workbench and Cycles render on it. `BLENDER_AGENT_GPU=0` (or config
+`gpu: false`) keeps Cycles on the CPU.
 
 ## Start
 
@@ -38,16 +40,19 @@ called from the script inside `execute`.
 
 - **CLI through the shell.** `tools.shell({command: "ba <cmd> --json - <<'EOF'\n{...}\nEOF"})`
   for one command (params as one JSON object on stdin, nothing shell-quoted), `ba script FILE`
-  for many (a JavaScript program calling `ba.<cat>.<cmd>` in the daemon). Results and
-  errors are JSON; errors carry `code`, `message`, `fix_hint`, `retryable`.
+  for many, or `ba script -` with the program on stdin (a JavaScript program calling
+  `ba.<cat>.<cmd>` in the daemon, with `bpy`, `D` (bpy.data) and `C` (bpy.context) bound to
+  the scene). Results and errors are JSON; errors carry `code`, `message`, `fix_hint`,
+  `retryable`.
 - **MCP.** `ba mcp --session NAME` over stdio (`ba mcp --help`).
-  Tools are `tools.ba.<command with _>`; `ba_describe` serves the short form,
-  `ba_describe {command, full: true}` the full spec.
+  Each MCP tool is the command's `spec.name` with every `.` replaced by `_`
+  (`render.contact_sheet` -> `render_contact_sheet`; the client prefixes the server name).
+  `ba_describe` serves the short form, `ba_describe {command, full: true}` the full spec.
 
 OpenCode, MCP over stdio (`opencode.json`):
 
 ```json
-{ "mcp": { "ba": { "type": "local", "command": ["ba", "mcp", "--session", "shots"], "environment": { "BLENDER_AGENT_GPU": "1" } } } }
+{ "mcp": { "ba": { "type": "local", "command": ["ba", "mcp", "--session", "shots"] } } }
 ```
 
 ## License

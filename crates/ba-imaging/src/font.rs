@@ -102,9 +102,49 @@ pub(crate) fn glyph(ch: char) -> Option<[u8; 7]> {
     })
 }
 
+/// Fold characters the 5x7 font has no glyph for onto ones it does: common
+/// typographic punctuation and Latin-1 accented letters. The folded string is what
+/// contact-sheet width calculation and drawing must both use, so centring and
+/// clipping stay in step with the stamped pixels. '×' and '°' already have glyphs
+/// and are left alone; anything else without one (for example '\u{2603}') stays as
+/// is and renders as '?'.
+pub(crate) fn normalize(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    for ch in text.chars() {
+        match ch {
+            '\u{2014}' => out.push_str("--"),
+            '\u{2013}' | '\u{2212}' => out.push('-'),
+            '\u{2018}' | '\u{2019}' => out.push('\''),
+            '\u{201c}' | '\u{201d}' => out.push('"'),
+            '\u{2026}' => out.push_str("..."),
+            '\u{2192}' => out.push_str("->"),
+            '\u{2190}' => out.push_str("<-"),
+            '\u{2194}' => out.push_str("<->"),
+            '\u{00b7}' | '\u{2022}' => out.push('.'),
+            '\u{00a0}' => out.push(' '),
+            'á' | 'à' | 'â' | 'ä' | 'ã' | 'å' => out.push('a'),
+            'Á' | 'À' | 'Â' | 'Ä' | 'Ã' | 'Å' => out.push('A'),
+            'é' | 'è' | 'ê' | 'ë' => out.push('e'),
+            'É' | 'È' | 'Ê' | 'Ë' => out.push('E'),
+            'í' | 'ì' | 'î' | 'ï' => out.push('i'),
+            'Í' | 'Ì' | 'Î' | 'Ï' => out.push('I'),
+            'ó' | 'ò' | 'ô' | 'ö' | 'õ' => out.push('o'),
+            'Ó' | 'Ò' | 'Ô' | 'Ö' | 'Õ' => out.push('O'),
+            'ú' | 'ù' | 'û' | 'ü' => out.push('u'),
+            'Ú' | 'Ù' | 'Û' | 'Ü' => out.push('U'),
+            'ñ' => out.push('n'),
+            'Ñ' => out.push('N'),
+            'ç' => out.push('c'),
+            'Ç' => out.push('C'),
+            other => out.push(other),
+        }
+    }
+    out
+}
+
 #[cfg(test)]
 mod tests {
-    use super::glyph;
+    use super::{glyph, normalize};
 
     #[test]
     fn known_glyphs_are_crisp_and_keep_case() {
@@ -130,5 +170,38 @@ mod tests {
                 assert!(rows.iter().all(|r| *r < 32), "{ch:?} overflows 5 columns");
             }
         }
+    }
+    #[test]
+    fn typographic_punctuation_folds_onto_ascii_glyphs() {
+        assert_eq!(normalize("a—b"), "a--b");
+        assert_eq!(normalize("1–2−3"), "1-2-3");
+        assert_eq!(normalize("it’s ‘quoted’"), "it's 'quoted'");
+        assert_eq!(normalize("“up”"), "\"up\"");
+        assert_eq!(normalize("wait…"), "wait...");
+        assert_eq!(normalize("A→B←C↔D"), "A->B<-C<->D");
+        assert_eq!(normalize("a·b•c\u{00a0}d"), "a.b.c d");
+        // Every folded character has a glyph, and width counting sees the same
+        // string: one 6px cell per rendered character.
+        for ch in normalize("a—b…c→d‘e’f“g”h·i•j\u{00a0}k").chars() {
+            assert!(glyph(ch).is_some(), "missing glyph for {ch:?}");
+        }
+    }
+
+    #[test]
+    fn latin1_letters_fold_and_special_glyphs_stay() {
+        assert_eq!(normalize("café"), "cafe");
+        assert_eq!(
+            normalize("ÁÀÂÄÃÅ ÉÈÊË ÍÌÎÏ ÓÒÔÖÕ ÚÙÛÜ Ñ Ç"),
+            "AAAAAA EEEE IIII OOOOO UUUU N C"
+        );
+        assert_eq!(
+            normalize("áàâäãå éèêë íìîï óòôöõ úùûü ñ ç"),
+            "aaaaaa eeee iiii ooooo uuuu n c"
+        );
+        // '×' and '°' keep their own glyphs; a snowman stays unrenderable.
+        assert_eq!(normalize("30° 2×"), "30° 2×");
+        assert!(glyph('×').is_some() && glyph('°').is_some());
+        assert!(glyph('\u{2603}').is_none());
+        assert_eq!(normalize("\u{2603}"), "\u{2603}");
     }
 }

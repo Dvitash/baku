@@ -1,11 +1,10 @@
 //! Object constraint handlers: `constraint.{add,set,remove}`.
 //!
-//! Constraint properties use the existing `ba_rna_*` C primitives (including
-//! element-wise writes for boolean/int arrays and `ba_rna_get_json` pointer
-//! serialization for `target`). Blender has no C primitive for creating,
-//! listing or removing constraints yet, so those three steps are isolated in
-//! `handlers::modifier::shim` behind `// SHIM_TODO` signatures, currently marked
-//! `// TEMP_PY_ADAPTER` for the lead to swap.
+//! Constraint properties use the `ba_rna_*` C primitives (including element-wise
+//! writes for boolean/int arrays and `ba_rna_get_json` pointer serialization for
+//! `target`). Creating, listing and removing constraints go through the shared
+//! `handlers::modifier::shim` adapters, which call `ba_constraint_op_json`; no
+//! Python is involved.
 
 use crate::handlers::modifier::shim::{self, Objects, missing_param, number_f64, round5};
 use crate::handlers::modifier::{apply_props, props_of};

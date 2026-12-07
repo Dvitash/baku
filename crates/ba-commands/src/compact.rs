@@ -16,9 +16,9 @@ pub fn compact(cmd: &str, params: &Value, out: &mut Value) {
         return;
     };
     match cmd {
-        "scene.inspect" if params.get("compact").and_then(Value::as_bool) != Some(true) => {
-            scene_inspect(obj, params)
-        }
+        // compact: true only skips the string walk in the handler; the result is shaped like
+        // the default one, so a summary call never costs more bytes than no flag at all.
+        "scene.inspect" => scene_inspect(obj, params),
         "object.create" | "object.set" => object_summary(obj),
         "object.duplicate" => {
             obj.remove("source");
@@ -44,6 +44,8 @@ fn scene_inspect(obj: &mut Map<String, Value>, params: &Value) {
         .into_iter()
         .filter(|key| obj.remove(*key).is_some_and(|v| !is_unset(&v)))
         .count();
+    // The flag is an echo of the request, not a result.
+    obj.remove("compact");
     drop_unset(obj, &["camera", "world"]);
     let mut omitted = 0;
     if let Some(Value::Array(rows)) = obj.get_mut("objects") {
@@ -64,6 +66,8 @@ fn scene_inspect(obj: &mut Map<String, Value>, params: &Value) {
                     "custom_props",
                 ],
             );
+            drop_default(row, "modifiers_count", &json!(0));
+            drop_default(row, "drivers_count", &json!(0));
             transform_defaults(row);
         }
     }
@@ -95,10 +99,13 @@ fn more(obj: &mut Map<String, Value>, omitted: &str, command: &str, params: Valu
     );
 }
 
-/// The request's own params with detail: true (job and output options left out).
+/// The request's own params with detail: true. `compact` only picks the handler's fast
+/// path, never the result shape, so it is not carried into the call that returns the full
+/// result and does not make it differ from the default one.
 fn with_detail(params: &Value) -> Value {
     let mut full = params.clone();
     if let Some(map) = full.as_object_mut() {
+        map.remove("compact");
         map.insert("detail".into(), json!(true));
     }
     full

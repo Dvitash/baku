@@ -469,13 +469,9 @@ fn rs10_snapshots_and_rich_diff() {
         cfg!(debug_assertions)
     );
 
-    // Scene authoring below uses Blender's embedded Python ONLY as
-    // a test fixture: no ba_* primitive exists yet for inserting keyframes,
-    // setting driver expressions or editing node graphs. All diff logic under
-    // test is Rust over ba_scene_state_digest_json.
-    // SHIM_TODO(ba_anim_keyframe_insert) / SHIM_TODO(ba_driver_set_expression) /
-    // SHIM_TODO(ba_node_tree_edit): keys go through the bpy binding, drivers through
-    // rig.drive and node trees through nodegraph.apply.
+    // Scene authoring below uses Blender's embedded Python ONLY as a test fixture:
+    // keys go through the bpy binding, drivers through rig.drive and node trees through
+    // nodegraph.apply. All diff logic under test is Rust over ba_scene_state_digest_json.
     // 27 new keyframes on an object that had no animation data: the digest
     // must expose new layered-action fcurves, not just transforms.
     let keyframe_script = "import bpy\nob = bpy.data.objects['Box000']\nfor frame in range(1, 28):\n    ob.keyframe_insert(data_path='location', index=0, frame=frame)\nprint('keys', len(bpy.data.actions))\n";
