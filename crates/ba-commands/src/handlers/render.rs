@@ -2379,6 +2379,8 @@ pub fn handle_contact_sheet(
 
     let scene_start = rna_i32(eng, "scene.frame_start").unwrap_or(1);
     let scene_end = rna_i32(eng, "scene.frame_end").unwrap_or(250);
+    let (chosen, source, cameras) = sheet_source(eng, params, scene_start, scene_end)?;
+    let params = chosen.as_ref().unwrap_or(params);
     let shot_plan = plan_shot_tiles(eng, params, scene_start, scene_end)?;
     let frames = match &shot_plan {
         Some(plan) => plan.tiles.iter().map(|t| t.frame).collect(),
@@ -2392,18 +2394,6 @@ pub fn handle_contact_sheet(
     let inline_thumbnail = get_bool(params, "inline_thumbnail")?.unwrap_or(false);
     let title = sheet_title(params)?;
 
-    let tile_width = check_range(
-        "tile_width",
-        get_i32(params, "tile_width")?.unwrap_or(320),
-        16,
-        2048,
-    )? as u32;
-    let tile_height = check_range(
-        "tile_height",
-        get_i32(params, "tile_height")?.unwrap_or(180),
-        16,
-        2048,
-    )? as u32;
     // preview_mode "scene" (the default) renders with the scene's own engine, samples and
     // settings, compositor included, as render.frame does; the others are fast previews.
     let default_mode = if shot_plan.is_some() {
@@ -2444,6 +2434,25 @@ pub fn handle_contact_sheet(
     let cols = check_range("cols", cols, 1, 32)? as u32;
     let cols = cols.min(frames.len() as u32).max(1);
     let rows = (frames.len() as u32).div_ceil(cols).max(1);
+    // Unset tile sizes fill a sheet SHEET_WIDTH wide with tiles of the scene's aspect.
+    let tile_width = match get_i32(params, "tile_width")? {
+        Some(width) => check_range("tile_width", width, 16, 2048)? as u32,
+        None => ((SHEET_WIDTH - border * (cols + 1)) / cols).clamp(16, 2048),
+    };
+    let tile_height = match get_i32(params, "tile_height")? {
+        Some(height) => check_range("tile_height", height, 16, 2048)? as u32,
+        None => {
+            let (x, y) = (
+                rna_i32(eng, "scene.render.resolution_x")
+                    .unwrap_or(16)
+                    .max(1),
+                rna_i32(eng, "scene.render.resolution_y")
+                    .unwrap_or(9)
+                    .max(1),
+            );
+            ((tile_width as f64 * y as f64 / x as f64).round() as u32).clamp(16, 2048)
+        }
+    };
 
     let label_scale = sheet_label_scale(params, tile_width, tile_height)?;
     let label_position = sheet_label_position(params)?;
@@ -2524,6 +2533,31 @@ pub fn handle_contact_sheet(
             )?;
             warmup_render_ms = Some(ms_since(t0));
         }
+        // One tile per camera: each renders the frame through its camera.
+        if !cameras.is_empty() {
+            for (index, camera) in cameras.iter().enumerate() {
+                let through = CameraOverride::apply(eng, &json!({"camera": camera}))?;
+                let rendered = render_frames_raw(
+                    eng,
+                    engine.as_deref(),
+                    &render_frames[index..=index],
+                    tile_width as i32,
+                    tile_height as i32,
+                    100,
+                    samples,
+                    simplify,
+                    -1,
+                    &tile_dir.path().join(format!("cam{index}_####")),
+                );
+                drop(through);
+                let (res, intervals) = rendered?;
+                anim_total_ms += res.total_ms;
+                anim_frames += res.frames_rendered;
+                rendered_count += res.frames_rendered.max(0) as usize;
+                per_frame_times.extend(intervals);
+            }
+            return Ok(());
+        }
         let (res, intervals) = render_frames_raw(
             eng,
             engine.as_deref(),
@@ -2555,8 +2589,12 @@ pub fn handle_contact_sheet(
     };
     let mut tile_paths = Vec::with_capacity(frames.len());
     if shot_images.is_none() {
-        for frame in &frames {
-            tile_paths.push((*frame, anim_file(tile_dir.path(), "tile_", *frame)?));
+        for (index, frame) in frames.iter().enumerate() {
+            let prefix = match cameras.is_empty() {
+                true => "tile_".to_string(),
+                false => format!("cam{index}_"),
+            };
+            tile_paths.push((*frame, anim_file(tile_dir.path(), &prefix, *frame)?));
         }
     }
     let first_is_png = tile_paths
@@ -2680,6 +2718,7 @@ pub fn handle_contact_sheet(
 
     let mut result = json!({
         "path": out.to_string_lossy(),
+        "source": source,
         "width": sheet_w_out,
         "height": sheet_h_out,
         "cols": cols,
@@ -2719,6 +2758,75 @@ pub fn handle_contact_sheet(
         result["cache"] = cache_report(sr, &ctx.state.shot_tiles);
     }
     Ok(result)
+}
+
+/// Sheet width a contact sheet's unset tile sizes fill.
+const SHEET_WIDTH: u32 = 1024;
+
+/// Frames of an automatic sheet of an animated range without shots or several cameras.
+const AUTO_SHEET_FRAMES: i32 = 8;
+
+/// What a sheet shows. Explicit shots, frames, count or labels_from_markers keep their meaning
+/// ("shots" / "frames"). Without them the scene decides: its shots when markers have cameras
+/// bound, else one tile per camera at the current frame when it has several cameras, else
+/// AUTO_SHEET_FRAMES frames sampled across an animated range, else the current frame ("still").
+/// Returns the params the sheet runs with (when the choice added some), the source, and the
+/// cameras of a per-camera sheet.
+fn sheet_source(
+    eng: &BlenderEngine,
+    params: &Value,
+    scene_start: i32,
+    scene_end: i32,
+) -> Result<(Option<Value>, &'static str, Vec<String>), CommandError> {
+    if get_bool(params, "shots")? == Some(true) {
+        return Ok((None, "shots", Vec::new()));
+    }
+    let explicit = [
+        "shots",
+        "per_shot",
+        "frames",
+        "count",
+        "labels_from_markers",
+    ]
+    .iter()
+    .any(|key| params.get(*key).is_some_and(|v| !v.is_null()));
+    if explicit {
+        return Ok((None, "frames", Vec::new()));
+    }
+    let start = get_i32(params, "frame_start")?.unwrap_or(scene_start);
+    let end = get_i32(params, "frame_end")?.unwrap_or(scene_end);
+    let with = |key: &str, value: Value| {
+        let mut chosen = params.clone();
+        chosen[key] = value;
+        chosen
+    };
+    if end >= start && !crate::shots::scene_shots(eng, start, end).0.is_empty() {
+        return Ok((Some(with("shots", json!(true))), "shots", Vec::new()));
+    }
+    let mut cameras: Vec<String> = super::modifier::shim::scene_view(eng)?
+        .of_type("CAMERA")
+        .into_iter()
+        .map(|o| o.name.clone())
+        .collect();
+    cameras.sort();
+    let current = rna_i32(eng, "scene.frame_current").unwrap_or(start);
+    if cameras.len() > 1 && cameras.len() <= MAX_CONTACT_FRAMES {
+        let mut chosen = with("frames", json!(vec![current; cameras.len()]));
+        if params.get("labels").is_none_or(Value::is_null) {
+            chosen["labels"] = json!(cameras);
+        }
+        return Ok((Some(chosen), "cameras", cameras));
+    }
+    let animated = end > start
+        && super::scene::rna_opt(eng, "data.actions[0].name").is_some_and(|v| !v.is_null());
+    if animated {
+        return Ok((
+            Some(with("count", json!(AUTO_SHEET_FRAMES))),
+            "frames",
+            Vec::new(),
+        ));
+    }
+    Ok((Some(with("frames", json!([current]))), "still", Vec::new()))
 }
 
 /// The optional sheet title, trimmed (None when empty).
