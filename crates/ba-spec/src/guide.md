@@ -27,7 +27,8 @@ Bulk keying (ob.keyframe_insert recalculates the curve's handles on every key)
 
 Scripts
   run: ba script build.js [--params '{...}'] [--module-paths a:b]; script.run
-    {code | path, params} from MCP and from scripts.
+    {path} runs the file, {code} the source, exactly one of them, from MCP and from
+    scripts; path needs no shell, so quotes and $' stay intact.
   imports: './lib/x.js' relative to the importing file, or 'pkg/x.js' under the module
     paths; read-only.
   files: fs.read / fs.write / fs.list / fs.exists, on text files under root (the module

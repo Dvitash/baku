@@ -631,14 +631,107 @@ __rna.global("bpy", Object.freeze({ data: __D, context: __C, ops: __rna.hi(Objec
         }
     }
 
+    /// The program file `path` names. With a root it resolves under it exactly as fs.read
+    /// does, relative or absolute, and a path outside the root is refused; without one, an
+    /// absolute path to a readable file (what `ba script FILE` sends). The module paths are
+    /// where its imports come from, not where the program itself has to live.
+    fn entry_path(
+        path: &str,
+        root: Option<&std::path::Path>,
+    ) -> Result<std::path::PathBuf, CommandError> {
+        let refused = |message: String| {
+            // fs's own wording, about the program's file rather than an fs call.
+            let message = message.replace("fs.script ", "path ");
+            CommandError::new(ErrorCode::ValidationError, format!("script.run: {message}"))
+                .with_hint(
+                    "path names the program's file: under root when one is set, else an absolute path to a readable file.",
+                )
+        };
+        if root.is_some() {
+            let bases = crate::handlers::script_fs::Roots {
+                root: root.map(std::path::Path::to_path_buf),
+                modules: Vec::new(),
+                max_bytes: u64::MAX,
+            };
+            let resolved = bases.resolve("script", path, false).map_err(refused)?;
+            if !resolved.is_file() {
+                return Err(refused(format!(
+                    "path {} is not a file",
+                    resolved.display()
+                )));
+            }
+            return Ok(std::fs::canonicalize(&resolved).unwrap_or(resolved));
+        }
+        let expanded = ba_protocol::platform::expand_home(path);
+        expanded
+            .is_absolute()
+            .then(|| std::fs::canonicalize(&expanded).ok())
+            .flatten()
+            .filter(|p| p.is_file())
+            .ok_or_else(|| {
+                refused(format!(
+                    "path {} is not an absolute path to a readable file",
+                    expanded.display()
+                ))
+            })
+    }
     pub(super) fn run(ctx: &mut CommandContext<'_>, params: &Value) -> Result<Value, CommandError> {
-        let code = params
-            .get("code")
-            .and_then(Value::as_str)
-            .unwrap_or_default()
-            .to_string();
         let data = params.get("params").cloned().unwrap_or_else(|| json!({}));
         let max_source = ctx.config.script_max_source_bytes as usize;
+        let root = match params.get("root").and_then(Value::as_str) {
+            Some(path) => Some(
+                crate::handlers::script_fs::Roots::root_param(
+                    &ba_protocol::platform::expand_home(path).to_string_lossy(),
+                )
+                .map_err(|message| {
+                    CommandError::new(ErrorCode::ValidationError, format!("script.run: {message}"))
+                        .with_hint("root is the existing directory fs reads and writes under.")
+                })?,
+            ),
+            None => None,
+        };
+        let mut roots = module_roots(params, ctx.config)?;
+        // The program's file: path runs it, errors name it, and its directory is a module root
+        // for its relative imports.
+        let entry = match params.get("path").and_then(Value::as_str) {
+            Some(path) => Some(entry_path(path, root.as_deref())?),
+            None => None,
+        };
+        // One way to pass the program: code, or the path of its file.
+        let code = match (params.get("code").and_then(Value::as_str), &entry) {
+            (Some(_), Some(path)) => {
+                return Err(CommandError::new(
+                    ErrorCode::ValidationError,
+                    format!(
+                        "script.run: code and path both given ('{}')",
+                        path.display()
+                    ),
+                )
+                .with_hint(
+                    "Pass the program one way: code with the source, or path with its file.",
+                ));
+            }
+            (Some(code), None) => code.to_string(),
+            (None, Some(path)) => std::fs::read_to_string(path).map_err(|error| {
+                CommandError::new(
+                    ErrorCode::ValidationError,
+                    format!(
+                        "script.run: path '{}' is not readable: {error}",
+                        path.display()
+                    ),
+                )
+                .with_hint("Pass a readable UTF-8 .js file.")
+            })?,
+            (None, None) => {
+                return Err(CommandError::new(
+                    ErrorCode::ValidationError,
+                    "script.run: no program: pass code or path",
+                )
+                .with_hint(
+                    "code carries the source; path names its file (ba script FILE sends it).",
+                ));
+            }
+        };
         if code.len() > max_source {
             return Err(CommandError::new(
                 ErrorCode::ValidationError,
@@ -650,28 +743,6 @@ __rna.global("bpy", Object.freeze({ data: __D, context: __C, ops: __rna.hi(Objec
             .with_hint("Raise config.script_max_source_bytes, or split the program into modules (module_paths).")
             .with_details(json!({"bytes": code.len(), "script_max_source_bytes": max_source})));
         }
-        // The program's own file: errors name it, and its directory is a module root for its
-        // relative imports.
-        let entry = match params.get("path").and_then(Value::as_str) {
-            Some(path) => {
-                let path = ba_protocol::platform::expand_home(path);
-                let canonical = path
-                    .is_absolute()
-                    .then(|| std::fs::canonicalize(&path).ok())
-                    .flatten()
-                    .filter(|p| p.is_file())
-                    .ok_or_else(|| {
-                        CommandError::new(
-                            ErrorCode::ValidationError,
-                            format!("script.run: path '{}' is not an absolute path to a readable file", path.display()),
-                        )
-                        .with_hint("path names the program's file (ba script FILE sends it); code still carries the program.")
-                    })?;
-                Some(canonical)
-            }
-            None => None,
-        };
-        let mut roots = module_roots(params, ctx.config)?;
         if let Some(dir) = entry.as_deref().and_then(std::path::Path::parent)
             && !roots.0.iter().any(|root| root == dir)
         {
@@ -689,21 +760,7 @@ __rna.global("bpy", Object.freeze({ data: __D, context: __C, ops: __rna.hi(Objec
         });
         let module_stats = Arc::clone(&loader.stats);
         let fs = Arc::new(crate::handlers::script_fs::Roots {
-            root: match params.get("root").and_then(Value::as_str) {
-                Some(path) => Some(
-                    crate::handlers::script_fs::Roots::root_param(
-                        &ba_protocol::platform::expand_home(path).to_string_lossy(),
-                    )
-                    .map_err(|message| {
-                        CommandError::new(
-                            ErrorCode::ValidationError,
-                            format!("script.run: {message}"),
-                        )
-                        .with_hint("root is the existing directory fs reads and writes under.")
-                    })?,
-                ),
-                None => None,
-            },
+            root,
             modules: loader.roots.0.clone(),
             max_bytes: max_source as u64,
         });

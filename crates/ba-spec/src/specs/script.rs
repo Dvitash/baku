@@ -15,7 +15,7 @@ pub fn specs() -> Vec<CommandSpec> {
         name: "script.run".into(),
         category: "script".into(),
         summary: "Runs a JavaScript program in-process that edits Blender data via bpy (D, C) and calls ba commands as awaitable functions, returning one result.".into(),
-        description: "Globals: ba, bulk, bpy, D, C, globalThis, fs, params and console.\nD and C are bpy.data and bpy.context, with RNA properties, collections, ops and ID properties as in bpy.\nCollection members win over item names: use .get(name) for clashing or computed names. RNA functions take positional args or one trailing {name: value}.\nba.step(name, fn, args) checkpoints a step; a re-run skips unchanged steps.\nbulk (also ba.bulk) takes typed arrays without JSON: bulk.mesh_upload({object, positions, face_vertices, face_sizes, smooth}), bulk.vertex_groups({object, groups, mode, remove, clear}), bulk.vertex_group_weights({object, groups}).\nfs works under root (read and write) and the module paths (read only), by a relative path or an absolute one inside the base: fs.read and fs.write are UTF-8 text, fs.list, fs.exists and fs.stat work for any file, a .blend included.\nNo Python inside a script: python.run_file and ops.call of a Python operator fail with INVALID_STATE; session.info counts the attempts.\nConfined VM (psychoscript) in the daemon; ba calls make no socket round trip. INVALID_STATE on a ba-daemon built with --no-default-features.".into(),
+        description: "Globals: ba, bulk, bpy, D, C, globalThis, fs, params and console.\nD and C are bpy.data and bpy.context, with RNA properties, collections, ops and ID properties as in bpy.\nCollection members win over item names: use .get(name) for clashing or computed names. RNA functions take positional args or one trailing {name: value}.\nba.step(name, fn, args) checkpoints a step; a re-run skips unchanged steps.\nbulk (also ba.bulk) takes typed arrays without JSON: bulk.mesh_upload({object, positions, face_vertices, face_sizes, smooth}), bulk.vertex_groups({object, groups, mode, remove, clear}), bulk.vertex_group_weights({object, groups}).\nfs works under root (read and write) and the module paths (read only), by a relative path or an absolute one inside the base: fs.read and fs.write are UTF-8 text, fs.list, fs.exists and fs.stat work for any file, a .blend included.\nNo Python inside a script: python.run_file and ops.call of a Python operator fail with INVALID_STATE; session.info counts the attempts.\nThe program comes one way: code with the source, or path with its file, which the daemon reads (path is how MCP or the socket runs a file, and it needs no shell, so a program with quotes or $' stays intact).\nConfined VM (psychoscript) in the daemon; ba calls make no socket round trip. INVALID_STATE on a ba-daemon built with --no-default-features.".into(),
         side_effects: "Whatever the called commands and direct bpy writes change.".into(),
         cost_hint: "The called commands' own time plus small per-call VM overhead.".into(),
         params_schema: json!({
@@ -24,7 +24,7 @@ pub fn specs() -> Vec<CommandSpec> {
                 "code": {
                     "type": "string",
                     "minLength": 1,
-                    "description": "JavaScript source, run as the body of an async function: use await and return."
+                    "description": "JavaScript source, run as the body of an async function: use await and return. Exactly one of code or path."
                 },
                 "params": {
                     "type": "object",
@@ -57,7 +57,7 @@ pub fn specs() -> Vec<CommandSpec> {
                 },
                 "path": {
                     "type": "string",
-                    "description": "Absolute path of the program's file (sent by ba script FILE): errors name it instead of <program>, and its directory is a module path so relative imports ('./lib/x.js') resolve next to it; code still carries the program."
+                    "description": "The program's file, run instead of code (exactly one of the two): the daemon reads it, errors name it instead of <program>, and its directory is a module path, so its relative imports ('./lib/x.js') resolve next to it. With root it resolves under it as fs.read does, relative or absolute, and a path outside the root is refused; without one it must be an absolute path to a readable file. ba script FILE sends it."
                 },
                 "root": {
                     "type": "string",
@@ -85,7 +85,7 @@ pub fn specs() -> Vec<CommandSpec> {
                     "description": "Bytes of the return value's JSON shown; past it the result is cut and result_truncated says so."
                 }
             },
-            "required": ["code"],
+            "required": [],
             "additionalProperties": false
         }),
         result_schema: json!({

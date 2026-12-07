@@ -432,24 +432,18 @@ fn script_invocation(rest: Vec<String>) -> Result<Invocation, CliError> {
         }
     }
     if let Some(source) = source {
-        let code = if source == "-" {
-            let mut text = String::new();
-            std::io::Read::read_to_string(&mut std::io::stdin(), &mut text)
-                .map_err(|error| {
-                    CliError::validation(format!("failed to read the script from stdin: {error}"))
-                })
-                .map(|_| text)?
+        // A file is the daemon's to read (script.run path), so one place reads it; stdin has
+        // no file, so its program goes as code.
+        if source == "-" {
+            let mut code = String::new();
+            std::io::Read::read_to_string(&mut std::io::stdin(), &mut code).map_err(|error| {
+                CliError::validation(format!("failed to read the script from stdin: {error}"))
+            })?;
+            args.insert(0, format!("--code={code}"));
         } else {
-            std::fs::read_to_string(&source).map_err(|error| {
-                CliError::validation(format!("failed to read script '{source}': {error}"))
-                    .with_hint("Pass a readable .js file, or - to read the program from stdin.")
-            })?
-        };
-        args.insert(0, format!("--code={code}"));
-        if source != "-" {
             let path = absolute(&source);
             let path = std::fs::canonicalize(&path).unwrap_or(path);
-            args.insert(1, format!("--path={}", path.display()));
+            args.insert(0, format!("--path={}", path.display()));
         }
     }
     Ok(Invocation::Run {
@@ -856,7 +850,7 @@ mod tests {
     }
 
     #[test]
-    fn script_reads_the_program_from_a_file_and_passes_flags() {
+    fn script_sends_the_file_as_path_and_passes_flags() {
         let path = std::env::temp_dir().join(format!("ba-script-args-{}.js", std::process::id()));
         std::fs::write(&path, "return 1 + 1 // a=b").unwrap();
         let file = path.to_string_lossy().to_string();
@@ -869,7 +863,7 @@ mod tests {
         match with_paths.invocation {
             Invocation::Run { args, .. } => {
                 assert_eq!(
-                    args[2..],
+                    args[1..],
                     [
                         format!(
                             "--module_paths={}",
@@ -883,25 +877,15 @@ mod tests {
         }
         match flag_first.invocation {
             Invocation::Run { args, .. } => {
-                assert_eq!(
-                    args,
-                    vec!["--code=return 1 + 1 // a=b", &path_flag, "--background"]
-                );
+                // The daemon reads the file: only its path is sent.
+                assert_eq!(args, vec![&path_flag, "--background"]);
             }
             other => panic!("expected script.run, got {other:?}"),
         }
         match parsed.invocation {
             Invocation::Run { cmd, args } => {
                 assert_eq!(cmd, "script.run");
-                assert_eq!(
-                    args,
-                    vec![
-                        "--code=return 1 + 1 // a=b",
-                        &path_flag,
-                        "--timeout_ms",
-                        "50"
-                    ]
-                );
+                assert_eq!(args, vec![&path_flag, "--timeout_ms", "50"]);
             }
             other => panic!("expected script.run, got {other:?}"),
         }

@@ -126,6 +126,7 @@ fn client_scenario(socket: &Path) {
     ok(&mut stream, "scene.object_inspect", json!({"name": "E2"}));
     concurrent_clients(socket);
     ok(&mut stream, "scene.object_inspect", json!({"name": "E2"}));
+    a_program_file_runs_through_path(socket, socket.parent().expect("socket dir"));
     ok(&mut stream, "session.shutdown", json!({}));
 }
 
@@ -237,4 +238,72 @@ fn script_run_over_the_socket() {
         std::panic::resume_unwind(panic);
     }
     let _ = fs::remove_dir_all(&root);
+}
+
+/// A program file runs through script.run {path}: the daemon reads it, so an MCP or code-mode
+/// caller needs no shell to ship a file, and the CLI maps onto the same parameter. Exactly
+/// one of code or path, and a path outside the root is refused with the reason.
+fn a_program_file_runs_through_path(socket: &Path, root: &Path) {
+    let mut stream = connect(socket);
+    let dir = root.join("progs");
+    fs::create_dir_all(&dir).unwrap();
+    let prog = dir.join("prog.js");
+    fs::write(
+        &prog,
+        "import { two } from './lib/x.js';\nreturn {n: 40 + two, p: params.p};",
+    )
+    .unwrap();
+    fs::create_dir_all(dir.join("lib")).unwrap();
+    fs::write(dir.join("lib/x.js"), "export const two = 2;").unwrap();
+
+    // path alone runs the file, with its relative imports resolving next to it.
+    let out = ok(
+        &mut stream,
+        "script.run",
+        json!({"path": prog.to_string_lossy(), "params": {"p": 7}}),
+    );
+    assert_eq!(out["result"], json!({"n": 42, "p": 7}), "{out}");
+
+    // Code with the same source is the other way to pass the same program.
+    let same = ok(
+        &mut stream,
+        "script.run",
+        json!({"code": "return {n: 42, p: params.p};", "params": {"p": 7}}),
+    );
+    assert_eq!(same["result"], out["result"], "{same}");
+
+    // Both: a validation error, not a precedence rule.
+    let both = call(
+        &mut stream,
+        "script.run",
+        json!({"path": prog.to_string_lossy(), "code": "return 1"}),
+    );
+    let error = both.error.expect("code and path together are refused");
+    assert_eq!(error.code, ErrorCode::ValidationError, "{error:?}");
+    assert!(error.message.contains("both given"), "{error:?}");
+
+    // Neither: also an error, naming both ways.
+    let none = call(&mut stream, "script.run", json!({}));
+    let error = none.error.expect("no program is refused");
+    assert_eq!(error.code, ErrorCode::ValidationError, "{error:?}");
+
+    // With a root, the file resolves under it as fs.read does, relative or absolute, and a
+    // path outside it is refused with the reason.
+    let under = ok(
+        &mut stream,
+        "script.run",
+        json!({"path": "progs/prog.js", "root": root.to_string_lossy(), "params": {"p": 1}}),
+    );
+    assert_eq!(under["result"]["n"], json!(42), "{under}");
+    let outside = std::env::temp_dir().join(format!("ba-outside-{}.js", std::process::id()));
+    fs::write(&outside, "return 1;").unwrap();
+    let refused = call(
+        &mut stream,
+        "script.run",
+        json!({"path": outside.to_string_lossy(), "root": root.to_string_lossy()}),
+    );
+    let error = refused.error.expect("a path outside the root is refused");
+    assert_eq!(error.code, ErrorCode::ValidationError, "{error:?}");
+    assert!(error.message.contains("outside"), "{error:?}");
+    let _ = fs::remove_file(&outside);
 }
