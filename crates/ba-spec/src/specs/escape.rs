@@ -75,6 +75,9 @@ pub fn specs() -> Vec<CommandSpec> {
             cost_hint: "Cheap.".into(),
             params_schema: json!({
                 "type": "object",
+                "anyOf": [
+                    {
+                "type": "object",
                 "properties": {
                     "path": {
                         "type": "string",
@@ -87,8 +90,40 @@ pub fn specs() -> Vec<CommandSpec> {
                 },
                 "required": ["path", "value"],
                 "additionalProperties": false
+            },
+                    {
+                        "type": "object",
+                        "properties": {
+                            "batch": {
+                                "type": "array",
+                                "minItems": 1,
+                                "items": {
+                "type": "object",
+                "properties": {
+                    "path": {
+                        "type": "string",
+                        "minLength": 1,
+                        "description": "Writable RNA path (attribute, collection index, or custom-property key)."
+                    },
+                    "value": {
+                        "description": "Any JSON value of the property's type. A number, string, boolean, null, vector/array, or an existing datablock name; a STRING property takes a JSON string (\"[\\\"prop\\\"]\" for the text [\"prop\"]). Numeric strings for INT/FLOAT and \"true\"/\"false\" for BOOLEAN are read as such, with a warning."
+                    }
+                },
+                "required": ["path", "value"],
+                "additionalProperties": false
+            },
+                                "description": "Many writes in one call, each {path, value} as in the single form, applied in order, all or nothing: paths are checked first, and when a write fails the earlier ones are undone and the error names batch[i]."
+                            }
+                        },
+                        "required": ["batch"],
+                        "additionalProperties": false
+                    }
+                ]
             }),
             result_schema: json!({
+                "type": "object",
+                "anyOf": [
+                    {
                 "type": "object",
                 "properties": {
                     "path": {"type": "string"},
@@ -114,6 +149,43 @@ pub fn specs() -> Vec<CommandSpec> {
                 },
                 "required": ["path", "previous", "value", "type", "changed"],
                 "additionalProperties": false
+            },
+                    {
+                        "type": "object",
+                        "properties": {
+                            "count": {"type": "integer", "minimum": 1},
+                            "results": {"type": "array", "items": {
+                "type": "object",
+                "properties": {
+                    "path": {"type": "string"},
+                    "previous": {},
+                    "value": {},
+                    "type": {"type": "string"},
+                    "rna_type": {"type": ["string", "null"]},
+                    "fixed_type": {"type": "string", "description": "POINTER properties: the struct they point to (Object, Material, ...)."},
+                    "changed": {"type": "boolean"},
+                    "driver": {
+                        "type": "object",
+                        "description": "Present when the path is inside animation_data.drivers[N]: that driver re-evaluated after the write. issues are scene.validate's invalid_driver issues for it (message, fix_hint, fix).",
+                        "properties": {
+                            "rna_path": {"type": "string"},
+                            "is_valid": {"type": "boolean"},
+                            "issues": {"type": "array", "items": {"type": "object"}}
+                        },
+                        "required": ["rna_path", "is_valid", "issues"],
+                        "additionalProperties": false
+                    },
+                    "warnings": {"type": "array", "items": {"type": "string"}, "description": "Non-fatal notes: the written driver still does not resolve (with the params that repair it), a string value was JSON-encoded twice (with the decoded params), or a string was read as a number or boolean."},
+                    "camera": {"type": ["string", "null"], "description": "Present after a write to scene.frame_current: the scene camera at the new frame. The write is a frame change: animation is evaluated for the frame and camera-bound timeline markers switch the scene camera, as playback and renders do."}
+                },
+                "required": ["path", "previous", "value", "type", "changed"],
+                "additionalProperties": false
+            }, "description": "One single-form result per batch entry, in order."}
+                        },
+                        "required": ["count", "results"],
+                        "additionalProperties": false
+                    }
+                ]
             }),
             examples: vec![
                 CommandExample {

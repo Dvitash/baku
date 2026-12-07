@@ -749,6 +749,82 @@ fn shim_set(
 }
 
 pub fn handle_set(ctx: &mut CommandContext<'_>, params: &Value) -> Result<Value, CommandError> {
+    match params.get("batch").and_then(Value::as_array) {
+        Some(batch) => set_batch(ctx, batch),
+        None => set_one(ctx, params),
+    }
+}
+
+/// rna.set batch: every write as a single rna.set would do it, all or nothing. Paths are
+/// parsed before anything is written; when a write fails, the earlier ones are undone in
+/// reverse (their previous values written back, custom properties they created removed) and
+/// the error names the failing entry.
+fn set_batch(ctx: &mut CommandContext<'_>, batch: &[Value]) -> Result<Value, CommandError> {
+    let entry_error = |index: usize, error: CommandError, rolled_back: usize| {
+        let path = batch[index]["path"].as_str().unwrap_or("");
+        let mut details = match error.details.clone() {
+            Some(Value::Object(map)) => map,
+            Some(other) => serde_json::Map::from_iter([("error".to_string(), other)]),
+            None => serde_json::Map::new(),
+        };
+        details.insert("batch_index".into(), json!(index));
+        details.insert("rolled_back".into(), json!(rolled_back));
+        let mut out = CommandError::new(
+            error.code,
+            format!("batch[{index}] {path}: {}", error.message),
+        )
+        .with_details(Value::Object(details));
+        if let Some(hint) = error.fix_hint {
+            out = out.with_hint(hint);
+        }
+        out
+    };
+    for (index, entry) in batch.iter().enumerate() {
+        let path = entry["path"].as_str().unwrap_or("");
+        if let Err(error) = parse_rna_path(path) {
+            return Err(entry_error(index, error, 0));
+        }
+    }
+    let mut results: Vec<Value> = Vec::with_capacity(batch.len());
+    for (index, entry) in batch.iter().enumerate() {
+        match set_one(ctx, entry) {
+            Ok(result) => results.push(result),
+            Err(error) => {
+                let rolled_back = undo(ctx, &results);
+                return Err(entry_error(index, error, rolled_back));
+            }
+        }
+    }
+    Ok(json!({"count": results.len(), "results": results}))
+}
+
+/// Undo applied batch writes, last first; returns how many were undone.
+fn undo(ctx: &mut CommandContext<'_>, applied: &[Value]) -> usize {
+    let mut undone = 0;
+    for result in applied.iter().rev() {
+        let path = result["path"].as_str().unwrap_or("");
+        let segments = parse_rna_path(path).unwrap_or_default();
+        let segments = match segments.split_first() {
+            Some((RnaSeg::Attr(root), rest)) if root == "data" => rest,
+            _ => &segments[..],
+        };
+        // A custom property of an object that the write created (it had no previous value).
+        let ok = match segments {
+            [RnaSeg::Attr(objects), RnaSeg::Key(object), RnaSeg::Key(key)]
+                if objects == "objects" && result["previous"].is_null() =>
+            {
+                ctx.engine
+                    .custom_props_op_json("apply", object, &json!({key: null}).to_string())
+                    .is_ok()
+            }
+            _ => set_one(ctx, &json!({"path": path, "value": result["previous"]})).is_ok(),
+        };
+        undone += usize::from(ok);
+    }
+    undone
+}
+
+fn set_one(ctx: &mut CommandContext<'_>, params: &Value) -> Result<Value, CommandError> {
     let path = params.get("path").and_then(Value::as_str).unwrap_or("");
     crate::eval::flush_if_path_animated(ctx.engine, ctx.state, path)?;
     let mut out = set_value(ctx, params)?;
