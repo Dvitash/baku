@@ -770,3 +770,120 @@ fn non_integer_keys_frozen_prototypes_null_group_delete_and_forged_handles() {
         assert_eq!(out["nan_err"], json!("RNA_INVALID"), "{out}");
     });
 }
+
+#[test]
+fn rna_shim_safety_uaf_type_confusion_preferences_files_and_eval_collections() {
+    shared_engine(false, |eng| {
+        if !rna_available() {
+            return;
+        }
+        let mut s = Session::new(eng);
+        s.ok("object.create", json!({"type": "cube", "name": "Cube"}));
+        let out = s.run(
+            r#"
+            // 1. Same-epoch UAF after Lattice.points_u resize: pt must re-resolve cleanly.
+            const lat = D.lattices.new("RevLat");
+            const pt = lat.points[0];
+            pt.co_deform = [1.25, 2.5, 3.75];
+            lat.points_u = 32; lat.points_v = 32; lat.points_w = 16;
+            const lat_after = pt.co_deform.toArray();
+            const lat_fresh = lat.points[0].co_deform.toArray();
+            D.lattices.remove(lat);
+
+            // 2. Same-epoch UAF after ShaderNodeGroup.node_tree = null: sock must raise RNA_REMOVED.
+            const grp = D.node_groups.new("RevGrp", "ShaderNodeTree");
+            grp.interface.new_socket("MySocket", { in_out: "INPUT", socket_type: "NodeSocketFloat" });
+            const mat = D.materials.new("RevMat"); mat.use_nodes = true;
+            const gn = mat.node_tree.nodes.new("ShaderNodeGroup");
+            gn.node_tree = grp;
+            const sock = gn.inputs[0];
+            gn.node_tree = null;
+            let sock_err = null;
+            try { const _ = sock.name; } catch (e) { sock_err = e.code; }
+            D.materials.remove(mat);
+            D.node_groups.remove(grp);
+
+            // 3. Type confusion on named collection replacement: SUBSURF -> BEVEL raises RNA_REMOVED.
+            const cube = D.objects["Cube"];
+            const m = cube.modifiers.new("ModX", "SUBSURF");
+            await ba.modifier.remove({ object: "Cube", name: "ModX" });
+            const bevel = cube.modifiers.new("ModX", "BEVEL");
+            let mod_err = null;
+            try { const _ = m.levels; } catch (e) { mod_err = e.code; }
+            cube.modifiers.remove(bevel);
+
+            // 4. Collection handles on evaluated / temp IDs survive unrelated epoch bumps.
+            const dg = C.evaluated_depsgraph_get();
+            const eval_ob = cube.evaluated_get(dg);
+            const eval_mods = eval_ob.modifiers;
+            const tmp = eval_ob.to_mesh();
+            const tmp_verts = tmp.vertices;
+            const x = D.objects.new("TmpEpoch", null); D.objects.remove(x);
+            const eval_mods_len = eval_mods.length;
+            const tmp_verts_len = tmp_verts.length;
+            eval_ob.to_mesh_clear();
+
+            // 5. File-touching RNA functions refused with RNA_DENIED.
+            let txt_load_err = null;
+            try { D.texts.load("/etc/hostname"); } catch (e) { txt_load_err = e.code; }
+            let gv_err = null;
+            try { C.evaluated_depsgraph_get().debug_relations_graphviz("/tmp/ba-should-not-write.dot"); } catch (e) { gv_err = e.code; }
+
+            // 6. Preferences sub-structs, calls and foreach_set are read-only.
+            let theme_err = null;
+            try { C.preferences.themes[0].view_3d.space.gradients.high_gradient = [0.5, 0.25, 0.1]; } catch (e) { theme_err = e.code; }
+            let pref_call_err = null;
+            try { C.preferences.filepaths.asset_libraries.new({ name: "nope", directory: "/tmp" }); } catch (e) { pref_call_err = e.code; }
+            let pref_fe_err = null;
+            try {
+              const repos = C.preferences.extensions.repos;
+              repos.foreach_set("enabled", new Uint8Array(repos.length));
+            } catch (e) { pref_fe_err = e.code; }
+
+            // 7. Enum flag set accepts [] to clear flags (matching bpy set()).
+            C.scene.tool_settings.snap_playhead_element = ["FRAME"];
+            C.scene.tool_settings.snap_playhead_element = [];
+            const snap_empty = C.scene.tool_settings.snap_playhead_element;
+
+            // 8. Forged huge handle (1e30) gives RNA_INVALID, not BlendData.
+            let huge_err = null;
+            try { cube.parent = { __h: 1e30 }; } catch (e) { huge_err = e.code; }
+
+            // 9. BlendData foreach_set tags depsgraph so ba.scene.object_inspect sees updated transform.
+            const locs = new Float32Array(D.objects.length * 3);
+            for (let i = 0; i < D.objects.length; i++) { locs[i * 3] = 7.0; locs[i * 3 + 1] = 8.0; locs[i * 3 + 2] = 9.0; }
+            D.objects.foreach_set("location", locs);
+            const insp = await ba.scene.object_inspect({ name: "Cube" });
+
+            return {
+              lat_same: JSON.stringify(lat_after) === JSON.stringify(lat_fresh),
+              sock_err,
+              mod_err,
+              eval_mods_len,
+              tmp_verts_len,
+              txt_load_err,
+              gv_err,
+              theme_err,
+              pref_call_err,
+              pref_fe_err,
+              snap_empty,
+              huge_err,
+              insp_loc: insp.transform.location,
+            };
+            "#,
+        );
+        assert_eq!(out["lat_same"], json!(true), "{out}");
+        assert_eq!(out["sock_err"], json!("RNA_REMOVED"), "{out}");
+        assert_eq!(out["mod_err"], json!("RNA_REMOVED"), "{out}");
+        assert_eq!(out["eval_mods_len"], json!(0), "{out}");
+        assert_eq!(out["tmp_verts_len"], json!(8), "{out}");
+        assert_eq!(out["txt_load_err"], json!("RNA_DENIED"), "{out}");
+        assert_eq!(out["gv_err"], json!("RNA_DENIED"), "{out}");
+        assert_eq!(out["theme_err"], json!("RNA_READ_ONLY"), "{out}");
+        assert_eq!(out["pref_call_err"], json!("RNA_READ_ONLY"), "{out}");
+        assert_eq!(out["pref_fe_err"], json!("RNA_READ_ONLY"), "{out}");
+        assert_eq!(out["snap_empty"], json!([]), "{out}");
+        assert_eq!(out["huge_err"], json!("RNA_INVALID"), "{out}");
+        assert_eq!(out["insp_loc"], json!([7, 8, 9]), "{out}");
+    });
+}

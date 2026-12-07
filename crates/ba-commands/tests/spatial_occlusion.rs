@@ -288,4 +288,172 @@ fn occlusion_fractions_and_occluders() {
         1e-9,
         "persp: lone",
     );
+
+    // --- Regression tests: huge finite coords, NaN vertices, instancers, active/muted Material Output ---
+    t.ok("session.reset", json!({"width": 128, "height": 128}));
+    t.ok(
+        "camera.configure",
+        json!({"name": "Cam2", "location": [0, -10, 0], "look_at": [0, 0, 0], "set_active": true}),
+    );
+    t.ok(
+        "object.create",
+        json!({"type": "cube", "name": "BehindBig", "location": [0, 0, 0]}),
+    );
+    t.ok(
+        "python.exec",
+        json!({
+            "code": r#"
+import bpy
+me = bpy.data.meshes.new("BigWall")
+me.from_pydata([(-2,-4,-2), (1e10,-4,-2), (1e10,-4,2), (-2,-4,2)], [], [(0,1,2,3)])
+ob = bpy.data.objects.new("BigWall", me)
+bpy.context.scene.collection.objects.link(ob)
+
+nan_me = bpy.data.meshes.new("NanObj")
+nan_me.from_pydata([(-2,-4,-2), (2,-4,2), (float("nan"),-4,0)], [], [(0,1,2)])
+nan_ob = bpy.data.objects.new("NanObj", nan_me)
+bpy.context.scene.collection.objects.link(nan_ob)
+"#
+        }),
+    );
+    let p_big = t.ok(
+        "camera.project",
+        json!({"objects": ["BehindBig", "NanObj"], "occlusion": true}),
+    );
+    close(
+        &row(&p_big, "BehindBig")["occlusion"]["unoccluded_fraction"],
+        0.0,
+        1e-9,
+        "huge wall occludes target",
+    );
+    assert_eq!(
+        row(&p_big, "BehindBig")["occlusion"]["occluders"][0]["name"],
+        json!("BigWall"),
+        "{p_big}"
+    );
+    assert_eq!(
+        row(&p_big, "NanObj")["occlusion"]["pixels"],
+        json!(0),
+        "NaN triangle must not rasterize fake pixels: {p_big}"
+    );
+
+    // Geometry Nodes instancer must never report itself as its own occluder, and pure instancer
+    // must report non-zero pixels as a target.
+    t.ok("session.reset", json!({"width": 128, "height": 128}));
+    t.ok(
+        "camera.configure",
+        json!({"name": "Cam3", "location": [0, -10, 0], "look_at": [0, 0, 0], "set_active": true}),
+    );
+    t.ok(
+        "python.exec",
+        json!({
+            "code": r#"
+import bpy
+def make_inst(name, join_orig, x):
+    bpy.ops.mesh.primitive_cube_add(location=(x, 0, 0))
+    ob = bpy.context.active_object
+    ob.name = name
+    mod = ob.modifiers.new("GN", "NODES")
+    ng = bpy.data.node_groups.new("GN_" + name, "GeometryNodeTree")
+    ng.interface.new_socket("Geometry", in_out="INPUT", socket_type="NodeSocketGeometry")
+    ng.interface.new_socket("Geometry", in_out="OUTPUT", socket_type="NodeSocketGeometry")
+    mod.node_group = ng
+    gi = ng.nodes.new("NodeGroupInput")
+    go = ng.nodes.new("NodeGroupOutput")
+    cube = ng.nodes.new("GeometryNodeMeshCube")
+    cube.inputs["Size"].default_value = (2.0, 2.0, 2.0)
+    pt = ng.nodes.new("GeometryNodePoints")
+    pt.inputs["Position"].default_value = (0.0, -3.0, 0.0)
+    iop = ng.nodes.new("GeometryNodeInstanceOnPoints")
+    ng.links.new(pt.outputs["Points"], iop.inputs["Points"])
+    ng.links.new(cube.outputs["Mesh"], iop.inputs["Instance"])
+    if join_orig:
+        join = ng.nodes.new("GeometryNodeJoinGeometry")
+        ng.links.new(gi.outputs["Geometry"], join.inputs["Geometry"])
+        ng.links.new(iop.outputs["Instances"], join.inputs["Geometry"])
+        ng.links.new(join.outputs["Geometry"], go.inputs["Geometry"])
+    else:
+        ng.links.new(iop.outputs["Instances"], go.inputs["Geometry"])
+
+make_inst("SelfInst", True, -1.5)
+make_inst("PureInst", False, 1.5)
+"#
+        }),
+    );
+    let p_inst = t.ok(
+        "camera.project",
+        json!({"objects": ["SelfInst", "PureInst"], "occlusion": true}),
+    );
+    close(
+        &row(&p_inst, "SelfInst")["occlusion"]["unoccluded_fraction"],
+        1.0,
+        1e-9,
+        "instancer must not self-occlude",
+    );
+    assert!(
+        row(&p_inst, "PureInst")["occlusion"]["pixels"]
+            .as_u64()
+            .unwrap_or(0)
+            > 0,
+        "pure instancer target must rasterize its instances: {p_inst}"
+    );
+
+    // volume_only respects active Material Output (NODE_DO_OUTPUT) and muted outputs (NODE_MUTED).
+    t.ok("session.reset", json!({"width": 128, "height": 128}));
+    t.ok(
+        "camera.configure",
+        json!({"name": "Cam4", "type": "ORTHO", "ortho_scale": 12.0, "location": [0, -10, 0], "look_at": [0, 0, 0], "set_active": true}),
+    );
+    t.ok(
+        "python.exec",
+        json!({
+            "code": r#"
+import bpy
+def pair(tag, x, mode):
+    bpy.ops.mesh.primitive_cube_add(size=0.8, location=(x, 2, 0))
+    bpy.context.active_object.name = "T_" + tag
+    bpy.ops.mesh.primitive_cube_add(size=1.2, location=(x, -2, 0))
+    box = bpy.context.active_object
+    box.name = "B_" + tag
+    mat = bpy.data.materials.new("M_" + tag)
+    mat.use_nodes = True
+    nt = mat.node_tree
+    out1 = [n for n in nt.nodes if n.type == "OUTPUT_MATERIAL"][0]
+    bsdf = [n for n in nt.nodes if n.type == "BSDF_PRINCIPLED"][0]
+    vol = nt.nodes.new("ShaderNodeVolumePrincipled")
+    nt.links.clear()
+    if mode == "active_vol_inactive_surf":
+        out1.is_active_output = True
+        nt.links.new(vol.outputs["Volume"], out1.inputs["Volume"])
+        out2 = nt.nodes.new("ShaderNodeOutputMaterial")
+        out2.is_active_output = False
+        nt.links.new(bsdf.outputs["BSDF"], out2.inputs["Surface"])
+    elif mode == "active_empty_inactive_vol":
+        out1.is_active_output = True
+        out2 = nt.nodes.new("ShaderNodeOutputMaterial")
+        out2.is_active_output = False
+        nt.links.new(vol.outputs["Volume"], out2.inputs["Volume"])
+    box.data.materials.append(mat)
+
+pair("Haze", -3.0, "active_vol_inactive_surf")
+pair("Solid", 3.0, "active_empty_inactive_vol")
+"#
+        }),
+    );
+    let p_vol = t.ok(
+        "camera.project",
+        json!({"objects": ["T_Haze", "T_Solid"], "occlusion": true}),
+    );
+    close(
+        &row(&p_vol, "T_Haze")["occlusion"]["unoccluded_fraction"],
+        1.0,
+        1e-9,
+        "active volume output with inactive surface does not occlude",
+    );
+    close(
+        &row(&p_vol, "T_Solid")["occlusion"]["unoccluded_fraction"],
+        0.0,
+        1e-9,
+        "active unlinked output with inactive volume occludes",
+    );
 }

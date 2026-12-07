@@ -9388,10 +9388,10 @@ index 00000000..b8361553
 +}  // extern "C"
 diff --git a/source/creator/ba_shim_rna.cc b/source/creator/ba_shim_rna.cc
 new file mode 100644
-index 00000000..16237361
+index 00000000..205280bb
 --- /dev/null
 +++ b/source/creator/ba_shim_rna.cc
-@@ -0,0 +1,1773 @@
+@@ -0,0 +1,1837 @@
 +/* SPDX-FileCopyrightText: 2026 blender-agent contributors
 + * SPDX-License-Identifier: GPL-3.0-or-later
 + *
@@ -9463,6 +9463,8 @@ index 00000000..16237361
 +  bool evaluated = false;
 +  /** An ID outside Main a function made (Object.to_mesh): valid while its parent holds it. */
 +  bool temp = false;
++  /** Inherited from Preferences: no writes, mutating calls or foreach_set through this handle. */
++  bool readonly = false;
 +};
 +
 +struct TypeInfo {
@@ -9496,6 +9498,7 @@ index 00000000..16237361
 +    "Image.pack",
 +    "Image.unpack",
 +    "Image.reload",
++    "ImagePackedFile.save",
 +    "Sound.pack",
 +    "Sound.unpack",
 +    "VectorFont.pack",
@@ -9503,7 +9506,25 @@ index 00000000..16237361
 +    "Library.reload",
 +    "BlendDataLibraries.write",
 +    "BlendDataLibraries.load",
++    "BlendDataTexts.load",
++    "BlendDataImages.load",
++    "BlendDataSounds.load",
++    "BlendDataFonts.load",
++    "BlendDataMovieClips.load",
 +    "MovieClip.reload",
++    "StudioLights.load",
++    "VolumeGrids.load",
++    "VolumeGrids.save",
++    "RenderResult.load_from_file",
++    "RenderLayer.load_from_file",
++    "Depsgraph.debug_relations_graphviz",
++    "Depsgraph.debug_stats_gnuplot",
++    "StripsTopLevel.new_image",
++    "StripsTopLevel.new_movie",
++    "StripsTopLevel.new_sound",
++    "StripsMeta.new_image",
++    "StripsMeta.new_movie",
++    "StripsMeta.new_sound",
 +};
 +
 +/** The kind of the last failure, for the program's Error.code. */
@@ -9685,6 +9706,9 @@ index 00000000..16237361
 +
 +uint64_t decode(double v)
 +{
++  if (!std::isfinite(v) || v < 0.0 || v >= 1.8e19) {
++    return UINT64_MAX;
++  }
 +  return uint64_t(v / 65536.0);
 +}
 +
@@ -9762,12 +9786,17 @@ index 00000000..16237361
 +
 +uint64_t add_handle(Handle h)
 +{
++  if (denied_write(h.ptr.type) ||
++      (h.parent >= 0 && uint64_t(h.parent) < g_handles.size() && g_handles[h.parent].readonly))
++  {
++    h.readonly = true;
++  }
 +  const ReuseKey key{h.ptr.data, h.coll ? static_cast<const void *>(h.coll) : h.ptr.type};
 +  auto it = g_reuse.find(key);
 +  if (it != g_reuse.end()) {
 +    const Handle &e = g_handles[it->second];
 +    if (!e.dead && e.epoch == g_epoch && e.coll == h.coll && e.ptr.data == h.ptr.data &&
-+        e.ptr.type == h.ptr.type && e.owner_uid == h.owner_uid)
++        e.ptr.type == h.ptr.type && e.owner_uid == h.owner_uid && e.readonly == h.readonly)
 +    {
 +      return it->second;
 +    }
@@ -9936,7 +9965,8 @@ index 00000000..16237361
 +        bool found = RNA_property_collection_lookup_int(&p->ptr, p->coll, h->index, &np) &&
 +                     np.data == h->ptr.data;
 +        if (!found && !h->name.empty()) {
-+          found = RNA_property_collection_lookup_string(&p->ptr, p->coll, h->name.c_str(), &np);
++          found = RNA_property_collection_lookup_string(&p->ptr, p->coll, h->name.c_str(), &np) &&
++                  np.type == h->type;
 +          if (!found) {
 +            int i = 0;
 +            RNA_PROP_BEGIN (&p->ptr, itemptr, p->coll) {
@@ -9962,7 +9992,7 @@ index 00000000..16237361
 +          found = RNA_property_collection_lookup_int(&p->ptr, p->coll, h->index, &np) &&
 +                  np.type == h->type;
 +        }
-+        if (!found || !np.data) {
++        if (!found || !np.data || np.type != h->type) {
 +          return removed();
 +        }
 +      }
@@ -10178,7 +10208,7 @@ index 00000000..16237361
 +  PointerRNA target = target_ptr(h);
 +  PointerRNA *ptr = &target;
 +  const std::string label = prop_label(prop, h);
-+  if (!RNA_property_editable(ptr, prop) || denied_write(ptr->type)) {
++  if (!RNA_property_editable(ptr, prop) || h.readonly || denied_write(ptr->type)) {
 +    return fail_code("RNA_READ_ONLY", label + " is read-only");
 +  }
 +  const PropertyType t = RNA_property_type(prop);
@@ -10272,6 +10302,10 @@ index 00000000..16237361
 +        RNA_property_string_set(ptr, prop, v.str);
 +        break;
 +      case PROP_ENUM: {
++        if (v.tag == BA_RNA_ARRAY && v.len == 0 && (RNA_property_flag(prop) & PROP_ENUM_FLAG)) {
++          RNA_property_enum_set(ptr, prop, 0);
++          break;
++        }
 +        if (!ELEM(v.tag, BA_RNA_STRING, BA_RNA_FLAGS)) {
 +          return fail(label + ": expected an enum identifier string");
 +        }
@@ -10311,6 +10345,9 @@ index 00000000..16237361
 +  }
 +  RNA_property_update(C, ptr, prop);
 +  g_mutated = true;
++  /* Property setters and update callbacks can resize/free sub-data (e.g. Lattice.points_u,
++   * ShaderNodeGroup.node_tree); bump g_epoch so existing sub-data handles re-resolve. */
++  g_epoch++;
 +  return true;
 +}
 +
@@ -10654,7 +10691,7 @@ index 00000000..16237361
 +    c.coll = p;
 +    c.parent = int64_t(handle);
 +    c.via = p;
-+    if (h->ptr.owner_id && !(h->ptr.owner_id->flag & ID_FLAG_EMBEDDED_DATA)) {
++    if (h->ptr.owner_id && !outside_main(h->ptr.owner_id)) {
 +      c.owner = h->ptr.owner_id;
 +      c.owner_uid = c.owner->session_uid;
 +    }
@@ -10710,7 +10747,16 @@ index 00000000..16237361
 +  if (!p) {
 +    return BA_ERR_INVALID_ARG;
 +  }
-+  return write_prop(ba_creator_context(), *h, p, index, *value) ? BA_OK : BA_ERR_INVALID_ARG;
++  if (!write_prop(ba_creator_context(), *h, p, index, *value)) {
++    return BA_ERR_INVALID_ARG;
++  }
++  /* A main ID is never freed by setting one of its properties: keep its epoch current so tight
++   * scalar write loops on an ID avoid re-checking g_live on every write. */
++  Handle &after = g_handles[handle];
++  if (!after.coll && after.owner && after.ptr.data == after.owner) {
++    after.epoch = g_epoch;
++  }
++  return BA_OK;
 +}
 +
 +BA_API int32_t ba_rna_coll_len(uint64_t handle, int32_t *out_len)
@@ -10806,6 +10852,10 @@ index 00000000..16237361
 +  }
 +  const std::string fname = std::string(ti.srna ? RNA_struct_identifier(ti.srna) : "") + "." +
 +                            RNA_function_identifier(fn);
++  if (h->readonly || denied_write(self.type)) {
++    fail_code("RNA_READ_ONLY", fname + " is read-only under Preferences");
++    return BA_ERR_INVALID_STATE;
++  }
 +  if (denied_function(ti.srna, fn)) {
 +    fail_code("RNA_DENIED",
 +              fname + " touches files and cannot run inside a script; use the ba command for it");
@@ -10889,6 +10939,10 @@ index 00000000..16237361
 +  if (!h) {
 +    return BA_ERR_INVALID_STATE;
 +  }
++  if (set && (h->readonly || denied_write(h->ptr.type))) {
++    fail_code("RNA_READ_ONLY", "Preferences collections are read-only");
++    return BA_ERR_INVALID_STATE;
++  }
 +  ReportList reports;
 +  BKE_reports_init(&reports, RPT_STORE);
 +  const int ok = set ? RNA_property_collection_raw_set(&reports,
@@ -10917,8 +10971,18 @@ index 00000000..16237361
 +    return BA_ERR_INVALID_ARG;
 +  }
 +  if (set) {
++    const int recalc = ID_RECALC_TRANSFORM | ID_RECALC_GEOMETRY | ID_RECALC_PARAMETERS |
++                       ID_RECALC_SYNC_TO_EVAL;
 +    if (h->ptr.owner_id) {
-+      DEG_id_tag_update(h->ptr.owner_id, ID_RECALC_GEOMETRY | ID_RECALC_SYNC_TO_EVAL);
++      DEG_id_tag_update(h->ptr.owner_id, recalc);
++    }
++    else {
++      RNA_PROP_BEGIN (&h->ptr, itemptr, h->coll) {
++        if (itemptr.owner_id) {
++          DEG_id_tag_update(itemptr.owner_id, recalc);
++        }
++      }
++      RNA_PROP_END;
 +    }
 +    g_mutated = true;
 +  }
@@ -12682,10 +12746,10 @@ index 00000000..6f95533e
 +}  // extern "C"
 diff --git a/source/creator/ba_shim_spatial.cc b/source/creator/ba_shim_spatial.cc
 new file mode 100644
-index 00000000..d59f21cd
+index 00000000..2d28664b
 --- /dev/null
 +++ b/source/creator/ba_shim_spatial.cc
-@@ -0,0 +1,994 @@
+@@ -0,0 +1,1032 @@
 +/* SPDX-FileCopyrightText: 2026 blender-agent contributors
 + * SPDX-License-Identifier: GPL-3.0-or-later
 + *
@@ -13074,15 +13138,27 @@ index 00000000..d59f21cd
 +  float4x4 view;
 +};
 +
-+/** A material that renders only as a volume: no Material Output has Surface linked and one has
-+ * Volume linked (a haze box). Its faces are not surfaces, so they neither occlude nor count. */
++/** A material that renders only as a volume: its active, unmuted Material Output has no Surface
++ * linked and has Volume linked (a haze box). Its faces are not surfaces, so they neither occlude
++ * nor count. */
 +bool volume_only(const Material *ma)
 +{
 +  if (!ma || !ma->nodetree) return false;
++  const bNode *active_out = nullptr;
++  const bNode *first_out = nullptr;
++  for (const bNode &node : ma->nodetree->nodes) {
++    if (node.type_legacy != SH_NODE_OUTPUT_MATERIAL) continue;
++    if (!first_out) first_out = &node;
++    if (node.flag & NODE_DO_OUTPUT) {
++      active_out = &node;
++      break;
++    }
++  }
++  const bNode *out = active_out ? active_out : first_out;
++  if (!out || (out->flag & NODE_MUTED)) return false;
 +  bool volume = false;
 +  for (const bNodeLink &link : ma->nodetree->links) {
-+    if ((link.flag & NODE_LINK_MUTED) || !link.tonode || !link.tosock) continue;
-+    if (link.tonode->type_legacy != SH_NODE_OUTPUT_MATERIAL) continue;
++    if ((link.flag & NODE_LINK_MUTED) || link.tonode != out || !link.tosock) continue;
 +    if (STREQ(link.tosock->identifier, "Surface")) return false;
 +    if (STREQ(link.tosock->identifier, "Volume")) volume = true;
 +  }
@@ -13120,19 +13196,29 @@ index 00000000..d59f21cd
 +    float sx[8], sy[8], sk[8];
 +    for (int i = 0; i < n; ++i) {
 +      const float4 c = winmat * float4(poly[i], 1.0f);
++      if (!std::isfinite(c.w) || std::fabs(c.w) < 1e-12f) return;
 +      sx[i] = (c.x / c.w * 0.5f + 0.5f) * float(b.w);
 +      sy[i] = (c.y / c.w * 0.5f + 0.5f) * float(b.h);
 +      sk[i] = key_of(-poly[i].z);
++      if (!std::isfinite(sx[i]) || !std::isfinite(sy[i]) || !std::isfinite(sk[i])) return;
 +    }
 +    for (int t = 1; t + 1 < n; ++t) {
 +      const int i0 = 0, i1 = t, i2 = t + 1;
 +      const float area = (sx[i1] - sx[i0]) * (sy[i2] - sy[i0]) -
 +                         (sx[i2] - sx[i0]) * (sy[i1] - sy[i0]);
-+      if (std::fabs(area) < 1e-12f) continue;
-+      const int x0 = std::max(0, int(std::floor(std::min({sx[i0], sx[i1], sx[i2]}) - 0.5f)));
-+      const int x1 = std::min(b.w - 1, int(std::ceil(std::max({sx[i0], sx[i1], sx[i2]}) - 0.5f)));
-+      const int y0 = std::max(0, int(std::floor(std::min({sy[i0], sy[i1], sy[i2]}) - 0.5f)));
-+      const int y1 = std::min(b.h - 1, int(std::ceil(std::max({sy[i0], sy[i1], sy[i2]}) - 0.5f)));
++      if (!std::isfinite(area) || std::fabs(area) < 1e-12f) continue;
++      const float fx0 = std::clamp(
++          std::floor(std::min({sx[i0], sx[i1], sx[i2]}) - 0.5f), 0.0f, float(b.w));
++      const float fx1 = std::clamp(
++          std::ceil(std::max({sx[i0], sx[i1], sx[i2]}) - 0.5f), -1.0f, float(b.w - 1));
++      const float fy0 = std::clamp(
++          std::floor(std::min({sy[i0], sy[i1], sy[i2]}) - 0.5f), 0.0f, float(b.h));
++      const float fy1 = std::clamp(
++          std::ceil(std::max({sy[i0], sy[i1], sy[i2]}) - 0.5f), -1.0f, float(b.h - 1));
++      const int x0 = int(fx0);
++      const int x1 = int(fx1);
++      const int y0 = int(fy0);
++      const int y1 = int(fy1);
 +      const float inv = 1.0f / area;
 +      for (int y = y0; y <= y1; ++y) {
 +        const float py = float(y) + 0.5f;
@@ -13595,6 +13681,7 @@ index 00000000..d59f21cd
 +
 +      /* The scene's depth + object-index buffer. */
 +      std::vector<OccItem> items;
++      std::set<const Object *> dupli_parents;
 +      std::fill(zkey.begin(), zkey.end(), -FLT_MAX);
 +      std::fill(zid.begin(), zid.end(), -1);
 +      DEGObjectIterSettings settings{};
@@ -13607,7 +13694,8 @@ index 00000000..d59f21cd
 +                                                      nullptr;
 +          if (!parent || !renders.count(parent)) continue;
 +          if (instance->visibility_flag & (OB_HIDE_RENDER | OB_HIDE_CAMERA)) continue;
-+          items.push_back({parent->id.name + 2, nullptr, instance});
++          dupli_parents.insert(parent);
++          items.push_back({parent->id.name + 2, parent, instance});
 +        }
 +        else {
 +          const Object *orig = DEG_get_original(instance);
@@ -13654,6 +13742,20 @@ index 00000000..d59f21cd
 +            part_scratch.put(p, k);
 +            group_scratch.put(p, k);
 +          });
++          if (dupli_parents.count(members[i])) {
++            DEG_OBJECT_ITER_BEGIN (&settings, instance) {
++              if (!(instance->base_flag & BASE_FROM_DUPLI)) continue;
++              const Object *parent = data_.dupli_parent ? DEG_get_original(data_.dupli_parent) :
++                                                          nullptr;
++              if (parent != members[i]) continue;
++              if (instance->visibility_flag & (OB_HIDE_RENDER | OB_HIDE_CAMERA)) continue;
++              occ_raster(b, instance, [&](int p, float k) {
++                part_scratch.put(p, k);
++                group_scratch.put(p, k);
++              });
++            }
++            DEG_OBJECT_ITER_END;
++          }
 +          if (members.size() > 1) {
 +            const std::set<const Object *> self = {members[i]};
 +            for (const int p : part_scratch.pixels) judge(p, part_scratch.key[p], self, parts[i]);
