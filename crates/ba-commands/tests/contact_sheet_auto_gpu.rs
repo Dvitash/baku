@@ -25,7 +25,12 @@ fn contact_sheet_chooses_what_the_scene_has() {
         gpu: ba_protocol::GpuMode::On,
         ..BaConfig::default()
     };
-    let mut ok = |cmd: &str, params: Value| -> Value {
+    // This test checks the sheet's full report (tile geometry and labels are left out of the
+    // compact one), like the GPU-free contact-sheet tests.
+    let mut ok = |cmd: &str, mut params: Value| -> Value {
+        if cmd == "render.contact_sheet" && params.get("detail").is_none() {
+            params["detail"] = json!(true);
+        }
         handlers
             .dispatch(cmd, &params, &eng, &mut state, &mut cfg, &specs)
             .unwrap_or_else(|e| panic!("{cmd} {params} failed: {e:?}"))

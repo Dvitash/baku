@@ -52,7 +52,12 @@ fn shot_sheet_defaults_to_eevee_fast_and_reuses_tiles_exactly() {
         gpu: ba_protocol::GpuMode::On,
         ..BaConfig::default()
     };
-    let mut ok = |cmd: &str, params: Value| -> Value {
+    // This test checks the sheet's full report (preset, engine and the shot report are left out
+    // of the compact one), like the GPU-free contact-sheet tests.
+    let mut ok = |cmd: &str, mut params: Value| -> Value {
+        if cmd == "render.contact_sheet" && params.get("detail").is_none() {
+            params["detail"] = json!(true);
+        }
         handlers
             .dispatch(cmd, &params, &eng, &mut state, &mut cfg, &specs)
             .unwrap_or_else(|e| panic!("{cmd} failed: {e:?}"))

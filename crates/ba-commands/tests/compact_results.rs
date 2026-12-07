@@ -72,7 +72,11 @@ fn compact_results_detail_and_more() {
         handlers: HandlerRegistry::new(),
         specs: SpecRegistry::load_all(),
         state: SessionState::new("teartest-compact-results"),
-        cfg: BaConfig::default(),
+        cfg: BaConfig {
+            gpu: ba_protocol::GpuMode::Off,
+            cycles_device: "CPU".into(),
+            ..BaConfig::default()
+        },
     };
     h.ok("session.reset", json!({}));
     h.ok("object.create", json!({"type": "empty", "name": "Root"}));
@@ -192,7 +196,7 @@ fn compact_results_detail_and_more() {
             .unwrap();
     }
     let sheet = json!({"images": dir, "path": dir.join("sheet.png")});
-    let (compact, full, followed) = h.both("render.contact_sheet", sheet);
+    let (compact, full, followed) = h.both("render.contact_sheet", sheet.clone());
     assert!(
         compact["cells"].is_string() && compact["frames"] == json!([1, 2]),
         "{compact}"
@@ -205,6 +209,63 @@ fn compact_results_detail_and_more() {
         followed["tile_width"].is_number() && followed["labels"].is_array(),
         "{followed}"
     );
+    // The projection itself only leaves things out (P-CMP-1 for the sheet): run it over the full
+    // report and every field it keeps still equals the full one, it invents no field and no null,
+    // and it leaves exactly the shape the dispatched compact call returned. cache is the one field
+    // it reduces, to the tiles rendered and reused.
+    let mut projected = full.clone();
+    ba_commands::compact::compact("render.contact_sheet", &sheet, &mut projected);
+    assert_eq!(keys(&projected), keys(&compact), "{projected}");
+    for key in keys(&projected) {
+        assert!(
+            key == "more" || key == "cache" || projected[key] == full[key],
+            "compaction changed {key}: {} != {}",
+            projected[key],
+            full[key]
+        );
+        assert!(
+            !projected[key].is_null(),
+            "compaction invented a null {key}: {projected}"
+        );
+    }
+
+    // A rendered sheet (Cycles on the CPU, so this stays GPU-free) reports more than one composed
+    // from images: what it rendered with and whether it was this session's first render. Those
+    // are left out of the compact form, so the full report and the more call must carry them.
+    // The GPU sheet tests (contact_sheet_auto_gpu, contact_sheet_shots_gpu, gpu_cold_shaders) read
+    // them and are #[ignore]d, so nothing but this pins their shape in CI.
+    h.ok("rna.set", json!({"path": "scene.camera", "value": "Cam"}));
+    h.ok(
+        "render.configure",
+        json!({"engine": "CYCLES", "cycles_device": "CPU", "samples": 1}),
+    );
+    let (compact, full, followed) = h.both(
+        "render.contact_sheet",
+        json!({"frames": [1], "cols": 1, "tile_width": 16, "tile_height": 16,
+               "label_position": "none", "path": dir.join("rendered.png")}),
+    );
+    for key in [
+        "preset",
+        "engine",
+        "first_render_in_session",
+        "tile_width",
+        "tile_height",
+        "labels",
+    ] {
+        assert!(compact.get(key).is_none(), "compact keeps {key}: {compact}");
+        assert!(
+            full.get(key).is_some_and(|v| !v.is_null()),
+            "detail: true must report {key}: {full}"
+        );
+        assert!(
+            followed.get(key).is_some_and(|v| !v.is_null()),
+            "more must return {key}: {followed}"
+        );
+    }
+    assert_eq!(full["preset"], "scene", "{full}");
+    assert_eq!(full["engine"], "CYCLES", "{full}");
+    // A boolean either way: the compact call above already rendered in this session.
+    assert!(full["first_render_in_session"].is_boolean(), "{full}");
     let _ = std::fs::remove_dir_all(&dir);
 
     // Inside script.run calls get full results, unless a call passes detail: false.
