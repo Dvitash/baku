@@ -77,13 +77,13 @@ fn eevee_honours_backface_culling_on_inverted_hull() {
 
     let cases = [
         (
-            "render.preview",
-            json!({"preview_mode": "eevee_full", "width": 160, "height": 90, "samples": 1}),
+            "render.frame",
+            json!({"preset": "eevee_full", "width": 160, "height": 90, "samples": 1}),
             "full",
         ),
         (
-            "render.preview",
-            json!({"preview_mode": "eevee_fast", "width": 160, "height": 90, "samples": 1}),
+            "render.frame",
+            json!({"preset": "eevee_fast", "width": 160, "height": 90, "samples": 1}),
             "fast",
         ),
         (

@@ -149,7 +149,6 @@ fn with_deprecation_warnings(mut spec: CommandSpec) -> CommandSpec {
 /// Commands that can render on the GPU, and so take a GPU slot in GPU sessions (see
 /// `ba_commands::handlers::gpu`; pool.scale renders a VRAM probe frame on a worker).
 pub const GPU_SLOT_COMMANDS: &[&str] = &[
-    "render.preview",
     "render.frame",
     "render.contact_sheet",
     "render.sequence",

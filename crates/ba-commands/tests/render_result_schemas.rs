@@ -1,7 +1,7 @@
 //! render.frame's real results match its published result_schema: PNG (pixels re-encoded
 //! here) and another format (written by Blender, thumbnail rendered separately), each with and
-//! without inline_thumbnail. Cycles CPU, so it runs without a GPU. render.preview only has GPU
-//! modes; its results are checked in spec_result_schema_gpu.rs.
+//! without inline_thumbnail. Cycles CPU, so it runs without a GPU. The preview presets
+//! need a GPU; their results are checked in spec_result_schema_gpu.rs.
 
 use ba_commands::{HandlerRegistry, SessionState};
 use ba_protocol::BaConfig;

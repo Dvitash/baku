@@ -159,14 +159,14 @@ fn light_accumulation_materials_lit_on_every_render() {
         run("render.frame", frame(&fr));
         let pv = out(&format!("preview{round}.png"));
         run(
-            "render.preview",
-            json!({"preview_mode": "eevee_full", "width": W, "height": H, "samples": 4,
+            "render.frame",
+            json!({"preset": "eevee_full", "width": W, "height": H, "samples": 4,
                    "path": pv.to_string_lossy()}),
         );
         for (what, path) in [
             ("bpy.ops.render.render", &ops),
             ("render.frame", &fr),
-            ("render.preview", &pv),
+            ("render.frame", &pv),
         ] {
             let d = ball_diffs(&rgb(path), &reference);
             assert!(

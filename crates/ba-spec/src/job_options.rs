@@ -37,7 +37,6 @@ pub const PRIORITY_RANGE: (i64, i64) = (-100, 100);
 /// the job options on every non-`job.*` command; the MCP tool list advertises them
 /// only on these to keep tools/list small.
 pub const LONG_RUNNING_COMMANDS: &[&str] = &[
-    "render.preview",
     "render.frame",
     "render.contact_sheet",
     "render.sequence",

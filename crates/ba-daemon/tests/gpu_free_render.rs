@@ -145,11 +145,11 @@ fn client_scenario(socket: &Path, root: &Path) {
     for mode in ["workbench", "eevee_fast", "eevee_full"] {
         let hint = expect_gpu_free_error(
             &mut stream,
-            "render.preview",
-            json!({"preview_mode": mode, "width": 32, "height": 18}),
+            "render.frame",
+            json!({"preset": mode, "width": 32, "height": 18}),
         );
         assert!(
-            hint.starts_with("This command has no GPU-free override; render.frame"),
+            hint.starts_with("Retry this call with {\"engine\": \"CYCLES\"}"),
             "the per-call alternative comes before the restart: {hint}"
         );
     }

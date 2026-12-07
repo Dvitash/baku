@@ -86,8 +86,8 @@ pub const DEPRECATED_PARAMS: &[DeprecatedParam] = &[
     job_object("name", "job_name"),
     rename("object.delete", "names", "objects"),
     rename("render.sequence", "step", "frame_step"),
-    rename("render.preview", "out", "path"),
     rename("render.frame", "out", "path"),
+    rename("render.frame", "preview_mode", "preset"),
     rename("render.contact_sheet", "out", "path"),
     rename("bake.physics", "step", "frame_step"),
     rename("object.join", "target", "name"),
@@ -137,7 +137,10 @@ pub const DEPRECATED_PARAMS: &[DeprecatedParam] = &[
 /// hidden alias that runs the replacement with the old parameters mapped
 /// ([`resolve_command`]), and the result carries a warning naming the replacement. The
 /// daemon counts each use by name (session.info).
-pub const DEPRECATED_COMMANDS: &[(&str, &str)] = &[("camera.visible", "camera.project")];
+pub const DEPRECATED_COMMANDS: &[(&str, &str)] = &[
+    ("camera.visible", "camera.project"),
+    ("render.preview", "render.frame"),
+];
 
 /// The command that replaces deprecated command `command` (dotted, or its MCP tool name).
 pub fn replacement(command: &str) -> Option<&'static str> {
@@ -163,9 +166,17 @@ pub fn describe_deprecated(name: &str) -> Option<Value> {
     }))
 }
 
-/// The old command's parameters as its replacement takes them.
+/// The old command's parameters as its replacement takes them (renamed keys are in
+/// [`DEPRECATED_PARAMS`] of the replacement).
 fn alias_params(old: &str, params: &mut Map<String, Value>) {
-    let _ = (old, params);
+    // render.preview always rendered a preview preset; without one, eevee_fast (the daemon
+    // passes config.preview_mode instead, see ba_commands::resolve_deprecated).
+    if old == "render.preview"
+        && !params.contains_key("preset")
+        && !params.contains_key("preview_mode")
+    {
+        params.insert("preset".into(), json!("eevee_fast"));
+    }
 }
 
 /// The warning for a call of deprecated command `old`.
@@ -201,7 +212,7 @@ pub struct RenamedResultKey {
     pub canonical: &'static str,
 }
 
-const RENDER_IMAGES: &[&str] = &["render.preview", "render.frame", "render.contact_sheet"];
+const RENDER_IMAGES: &[&str] = &["render.frame", "render.contact_sheet"];
 const JOB_RECORDS: &[&str] = &["job.status", "job.wait"];
 const PYTHON: &[&str] = &["python.exec", "python.run_file"];
 

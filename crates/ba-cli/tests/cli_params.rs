@@ -324,7 +324,7 @@ fn usage_errors_carry_a_hint_naming_the_flag() {
         ),
         Some("--json"),
     );
-    rejected(run("render.preview", &["--samples=0"]), Some("--samples"));
+    rejected(run("render.frame", &["--samples=0"]), Some("--samples"));
     rejected(run("addon.disable", &["--module="]), Some("--module"));
     rejected(
         run("camera.configure", &["--name", "Cam", "--name.inner", "1"]),

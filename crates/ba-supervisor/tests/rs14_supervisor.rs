@@ -216,7 +216,7 @@ fn fake_handle(
                 object.insert("worker_pid".to_string(), json!(std::process::id()));
                 Response::ok(request.id.clone(), Value::Object(object), 0.0)
             }
-            "render.preview" | "render.frame" | "render.sequence" | "pool.prewarm" => Response::ok(
+            "render.frame" | "render.sequence" | "pool.prewarm" => Response::ok(
                 request.id.clone(),
                 json!({"ok": true, "worker_session": session_id, "preview_mode": "eevee_fast"}),
                 0.0,

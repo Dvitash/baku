@@ -12,7 +12,7 @@
 //!   `Preview` / `Sheet`: the scene's render settings read through bpy before and after are equal.
 //! - **M-REN-3** `Sheet` (GPU): the contact sheet's size is `cols·tw + (cols+1)·border` by
 //!   `rows·th + (rows+1)·border`, gutters and empty cells are the plate colour, and each tile
-//!   equals `render.preview` of that frame with the same mode, size and samples
+//!   equals `render.frame` of that frame with the same preset, size and samples
 //!   (`label_position: "none"`, so no label covers pixels).
 //! - **M-REN-4** every render's `stats` agree with the PNG on disk (recomputed here from the
 //!   documented definition: Rec.709 luma of 8-bit sRGB values in 0..1, `clipped_pct` = share of
@@ -117,16 +117,16 @@ const FEATURES: [&str; 8] = [
 /// Requests a GPU-free daemon must refuse (M-REN-6): command and params.
 const GPU_ONLY: [(&str, &str); 9] = [
     (
-        "render.preview",
-        r#"{"preview_mode": "workbench", "width": 32, "height": 18}"#,
+        "render.frame",
+        r#"{"preset": "workbench", "width": 32, "height": 18}"#,
     ),
     (
-        "render.preview",
-        r#"{"preview_mode": "eevee_fast", "width": 32, "height": 18}"#,
+        "render.frame",
+        r#"{"preset": "eevee_fast", "width": 32, "height": 18}"#,
     ),
     (
-        "render.preview",
-        r#"{"preview_mode": "eevee_full", "width": 32, "height": 18}"#,
+        "render.frame",
+        r#"{"preset": "eevee_full", "width": 32, "height": 18}"#,
     ),
     ("render.frame", r#"{"engine": "BLENDER_EEVEE"}"#),
     ("render.frame", r#"{"engine": "BLENDER_WORKBENCH"}"#),
@@ -1199,8 +1199,8 @@ impl Render {
             .join(format!("preview-{}.png", ctx.state.renders));
         let r = c
             .call(
-                "render.preview",
-                json!({ "preview_mode": MODES[mode % MODES.len()], "width": w, "height": h,
+                "render.frame",
+                json!({ "preset": MODES[mode % MODES.len()], "width": w, "height": h,
                         "samples": samples, "frame": fr, "path": out }),
             )?
             .ok()?;
@@ -1349,7 +1349,7 @@ impl Render {
                 }
             }
         }
-        // Each tile equals render.preview of its frame alone.
+        // Each tile equals render.frame (same preset) of its frame alone.
         let shift = if ctx.bug(BUG_TILE) { 1 } else { 0 };
         // Sheet and previews come from the same daemon: exact.
         let tol = if mode == "workbench" {
@@ -1364,8 +1364,8 @@ impl Render {
             let single = app.a.dir().join(format!("sheet-{n}-{i}-f{fr}.png"));
             let pr = c
                 .call(
-                    "render.preview",
-                    json!({ "preview_mode": mode, "width": tw, "height": th, "samples": samples,
+                    "render.frame",
+                    json!({ "preset": mode, "width": tw, "height": th, "samples": samples,
                             "frame": fr, "path": single }),
                 )?
                 .ok()?;

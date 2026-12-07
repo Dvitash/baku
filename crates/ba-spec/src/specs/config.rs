@@ -91,7 +91,7 @@ fn config_properties() -> Value {
         "preview_mode": {
             "type": "string",
             "enum": ["workbench", "eevee_fast", "eevee_full"],
-            "description": "Default render.preview mode: workbench (solid shading, fastest), eevee_fast (EEVEE, subdivision simplified), eevee_full (production fidelity)."
+            "description": "Preset of the deprecated render.preview alias when it passes none: workbench (solid shading, fastest), eevee_fast (EEVEE, subdivision simplified), eevee_full (production fidelity)."
         },
         "inline_thumbnail_max_dim": {
             "type": "integer",

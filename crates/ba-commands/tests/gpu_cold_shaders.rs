@@ -3,7 +3,7 @@
 //! Cold daemon (fresh shader disk cache), cel-shaded materials (Diffuse -> Shader to RGB ->
 //! constant ramp -> Emission, one per object so the patch's parallel shader-tree prep runs).
 //! The first render.contact_sheet (warmup off) must match the same frames rendered one by one
-//! once everything is compiled, and render.frame / render.preview / render.sequence right after
+//! once everything is compiled, and render.frame (scene and preview presets) / render.sequence right after
 //! a material change (new shader code to compile) must match a second, warm render.
 //!
 //! Run with: `cargo test -p ba-commands --test gpu_cold_shaders -- --ignored`
@@ -140,7 +140,7 @@ fn cold_renders_wait_for_eevee_shaders() {
     };
     let out = |name: &str| -> PathBuf { root.join(name) };
     let preview = |frame: i32, path: &Path| {
-        json!({"frame": frame, "preview_mode": "eevee_full", "width": w, "height": h,
+        json!({"frame": frame, "preset": "eevee_full", "width": w, "height": h,
                "samples": 4, "path": path.to_string_lossy()})
     };
 
@@ -161,7 +161,7 @@ fn cold_renders_wait_for_eevee_shaders() {
     );
     for (i, frame) in (1..=4).enumerate() {
         let p = out(&format!("p{frame}.png"));
-        run("render.preview", preview(frame, &p));
+        run("render.frame", preview(frame, &p));
         let d = max_diff(&tile(i as u32), &rgb(&p));
         assert!(
             d <= 2,
@@ -183,14 +183,14 @@ fn cold_renders_wait_for_eevee_shaders() {
         "render.frame after a material change differs from the warm frame by {d}/255"
     );
 
-    // 3. render.preview right after another change.
+    // 3. a preview preset right after another change.
     eng.python_exec(&restyle(2)).expect("restyle 2");
-    run("render.preview", preview(3, &out("pv_cold.png")));
-    run("render.preview", preview(3, &out("pv_warm.png")));
+    run("render.frame", preview(3, &out("pv_cold.png")));
+    run("render.frame", preview(3, &out("pv_warm.png")));
     let d = max_diff(&rgb(&out("pv_cold.png")), &rgb(&out("pv_warm.png")));
     assert!(
         d <= 2,
-        "render.preview after a material change differs by {d}/255"
+        "preview preset after a material change differs by {d}/255"
     );
 
     // 4. render.sequence right after another change, against warm previews.

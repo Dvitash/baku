@@ -9,7 +9,7 @@ fn schema(command: &str) -> serde_json::Value {
 
 #[test]
 fn unambiguous_strings_are_read_as_their_types() {
-    let schema = schema("render.preview");
+    let schema = schema("render.frame");
     let mut params =
         json!({"width": "320", "height": " 180 ", "inline_thumbnail": "true", "samples": "1"});
     coerce_params(&mut params, &schema);
@@ -25,7 +25,7 @@ fn unambiguous_strings_are_read_as_their_types() {
 
 #[test]
 fn other_strings_are_refused_with_an_example() {
-    let schema = schema("render.preview");
+    let schema = schema("render.frame");
     let mut params = json!({"width": "wide", "inline_thumbnail": "yes please"});
     coerce_params(&mut params, &schema);
     assert_eq!(params["width"], "wide");
@@ -87,9 +87,9 @@ fn an_unknown_argument_gets_the_corrected_call_or_the_accepted_names() {
 
 #[test]
 fn a_value_outside_an_enum_gets_the_accepted_values() {
-    let schema = schema("render.preview");
-    let fix = fix_for("render.preview", &json!({"preview_mode": "fast"}), &schema).unwrap();
-    assert_eq!(fix["param"], "params.preview_mode");
+    let schema = schema("render.frame");
+    let fix = fix_for("render.frame", &json!({"preset": "fast"}), &schema).unwrap();
+    assert_eq!(fix["param"], "params.preset");
     assert!(
         fix["accepted"]
             .as_array()

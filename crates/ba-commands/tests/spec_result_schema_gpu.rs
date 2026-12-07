@@ -1,8 +1,8 @@
 //! GPU half of the pool.prewarm result-schema contract (the GPU-free refusal is
 //! checked in `spec_result_schema_effects.rs`): a real warm-up, the already-warm
 //! answer and a forced re-warm must each validate against the published
-//! `result_schema`. Frames are tiny (Workbench, 160x90). render.preview (GPU modes
-//! only) is validated here too, in every mode, with and without inline_thumbnail.
+//! `result_schema`. Frames are tiny (Workbench, 160x90). render.frame's preview presets (GPU
+//! only) are validated here too, in every preset, with and without inline_thumbnail.
 //!
 //! Run with the GPU free (through the shared GPU slot wrapper):
 //! cargo test -p ba-commands --test spec_result_schema_gpu -- --ignored
@@ -30,7 +30,7 @@ fn gpu_prewarm_results_match_their_result_schema() {
         let result = handlers
             .dispatch(cmd, &params, &eng, &mut state, &mut cfg, &specs)
             .unwrap_or_else(|e| panic!("{cmd} {params} failed: {e:?}"));
-        if matches!(cmd, "pool.prewarm" | "render.preview") {
+        if matches!(cmd, "pool.prewarm" | "render.frame") {
             let schema = &specs.get(cmd).unwrap().result_schema;
             let errors = ba_spec::validator::validate_params(&result, schema);
             assert!(
@@ -68,8 +68,8 @@ fn gpu_prewarm_results_match_their_result_schema() {
     for mode in ["workbench", "eevee_fast", "eevee_full"] {
         for thumbnail in [false, true] {
             let preview = checked(
-                "render.preview",
-                json!({"preview_mode": mode, "width": 64, "height": 36, "inline_thumbnail": thumbnail, "path": out}),
+                "render.frame",
+                json!({"preset": mode, "width": 64, "height": 36, "inline_thumbnail": thumbnail, "path": out}),
             );
             assert_eq!(
                 preview["inline_thumbnail"].is_object(),

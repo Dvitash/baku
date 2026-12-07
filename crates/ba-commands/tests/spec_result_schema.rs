@@ -50,7 +50,6 @@ const SIDE_EFFECTING: &[&str] = &[
     "python.run_file",
     "render.contact_sheet",
     "render.frame",
-    "render.preview",
     "render.sequence",
     "session.open",
     "session.save",

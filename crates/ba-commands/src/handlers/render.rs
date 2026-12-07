@@ -1,9 +1,10 @@
-//! Fast in-process render handlers (RS-11): configure, preview, frame, contact sheet, sequence.
+//! Fast in-process render handlers (RS-11): configure, frame (scene or preview presets),
+//! contact sheet, sequence.
 //!
 //! Design notes (measured on one 122-object example scene):
 //! - Ranges and stepped contact sheets go through **one** `ba_render_anim` call per range
 //!   (`RE_RenderAnim` builds the render depsgraph once instead of once per frame).
-//! - `render.preview` modes: `workbench` (~20 ms), `eevee_fast` (`simplify_subdiv = 0`,
+//! - `render.frame` preview presets: `workbench` (~20 ms), `eevee_fast` (`simplify_subdiv = 0`,
 //!   ~283 ms) and `eevee_full` (scene settings, 100% fidelity). Preview modes never touch
 //!   `use_shadows` / `use_raytracing`; toggling those on a warm EEVEE scene forces a ~3.3 s
 //!   shader recompile.
@@ -135,8 +136,8 @@ fn with_gpu_free_retry(err: CommandError, cmd: &str) -> CommandError {
         return err;
     }
     let retry = if cmd == "render.frame" {
-        "Retry this call with {\"engine\": \"CYCLES\"}: it renders on the CPU in this session and \
-         leaves the scene's engine as it is."
+        "Retry this call with {\"engine\": \"CYCLES\"} and no preview preset: it renders on the \
+         CPU in this session and leaves the scene's engine as it is."
     } else {
         "This command has no GPU-free override; render.frame {\"frame\": <n>, \"engine\": \"CYCLES\"} \
          renders a still on the CPU in this session and leaves the scene's engine as it is \
@@ -2141,119 +2142,41 @@ pub fn handle_configure(
 }
 
 // --------------------------------------------------------------------------- //
-// render.preview
-// --------------------------------------------------------------------------- //
-
-/// Render a fast preview PNG, return luminance stats and an optional inline base64 thumbnail.
-pub fn handle_preview(ctx: &mut CommandContext<'_>, params: &Value) -> Result<Value, CommandError> {
-    let started = Instant::now();
-    let eng = ctx.engine;
-
-    let mode = get_str(params, "preview_mode")?.unwrap_or(ctx.config.preview_mode.as_str());
-    let simplify_override = get_i32(params, "simplify_subdiv")?;
-    if let Some(v) = simplify_override {
-        check_range("simplify_subdiv", v, -1, 12)?;
-    }
-    let (engine, simplify) = mode_engine(mode, simplify_override)?;
-
-    let frame = get_i32(params, "frame")?.unwrap_or_else(|| current_frame(eng));
-    let width = check_range(
-        "width",
-        get_i32(params, "width")?.unwrap_or(320),
-        RES_MIN,
-        RES_MAX,
-    )?;
-    let height = check_range(
-        "height",
-        get_i32(params, "height")?.unwrap_or(180),
-        RES_MIN,
-        RES_MAX,
-    )?;
-    let samples = check_range(
-        "samples",
-        get_i32(params, "samples")?.unwrap_or(4),
-        1,
-        SAMPLES_MAX,
-    )?;
-
-    let out = resolve_output(
-        get_out_param(params)?,
-        "preview",
-        frame,
-        "PNG",
-        &ctx.state.shm_dir,
-    );
-    ensure_parent(&out)?;
-
-    let (camera_name, camera_source) = camera_used(eng, params, frame)?;
-    let camera = CameraOverride::apply(eng, params)?;
-    let alpha = film_transparent(eng);
-    let (image, res) = render_frame_rgba(
-        eng,
-        Some(&engine),
-        frame,
-        width,
-        height,
-        100,
-        samples,
-        simplify,
-        &ctx.state.shm_dir,
-        alpha,
-    )?;
-    drop(camera);
-    let first_render_in_session = note_engine_render(&engine);
-    let png = encode_png(&image, alpha);
-    write_bytes(&out, &png)?;
-    let stats = image_stats_json(&out)?;
-    let bytes = png.len() as u64;
-
-    let inline_thumbnail = if get_bool(params, "inline_thumbnail")?.unwrap_or(false) {
-        let max_dim = check_range(
-            "thumbnail_max_dim",
-            get_i32(params, "thumbnail_max_dim")?
-                .unwrap_or(ctx.config.inline_thumbnail_max_dim as i32),
-            16,
-            4096,
-        )? as u32;
-        let thumb = downscale(&image, max_dim);
-        let thumb_png = encode_png(&thumb, alpha);
-        thumbnail_object(&thumb_png, thumb.width, thumb.height, max_dim)
-    } else {
-        Value::Null
-    };
-
-    Ok(json!({
-        "path": out.to_string_lossy(),
-        "frame": frame,
-        "width": image.width,
-        "height": image.height,
-        "bytes": bytes,
-        "render_ms": round2(res.render_ms),
-        "first_render_in_session": first_render_in_session,
-        "elapsed_ms": ms_since(started),
-        "preview_mode": mode,
-        "engine": engine,
-        "samples": samples,
-        "simplify_subdiv": if simplify >= 0 { json!(simplify) } else { Value::Null },
-        "camera": camera_name,
-        "camera_source": camera_source,
-        "stats": stats,
-        "inline_thumbnail": inline_thumbnail,
-    }))
-}
-
-// --------------------------------------------------------------------------- //
 // render.frame
 // --------------------------------------------------------------------------- //
 
-/// Render one frame at scene or per-call settings. PNG outputs are re-encoded from raw pixels
-/// so thumbnails and stats need no extra render; other formats are written by Blender directly.
+/// Render one frame at scene or per-call settings, or as a small fast preview (preset). PNG
+/// outputs are re-encoded from raw pixels so thumbnails and stats need no extra render; other
+/// formats are written by Blender directly.
 pub fn handle_frame(ctx: &mut CommandContext<'_>, params: &Value) -> Result<Value, CommandError> {
     let started = Instant::now();
     let eng = ctx.engine;
 
     let frame = get_i32(params, "frame")?.unwrap_or_else(|| current_frame(eng));
-    let engine = get_str(params, "engine")?;
+    let preset = get_str(params, "preset")?.unwrap_or("scene");
+    let simplify_override = get_i32(params, "simplify_subdiv")?;
+    if let Some(simplify) = simplify_override {
+        check_range("simplify_subdiv", simplify, -1, 12)?;
+    }
+    // A preview preset picks engine and simplify and defaults to a small, cheap render.
+    let preview = match preset {
+        "scene" => None,
+        mode => Some(mode_engine(mode, simplify_override)?),
+    };
+    if preview.is_some() {
+        for key in ["engine", "file_format"] {
+            if params.get(key).is_some() {
+                return Err(invalid(
+                    format!("'{key}' applies to preset scene only, not '{preset}'"),
+                    format!("Drop '{key}', or pass preset scene to override it."),
+                ));
+            }
+        }
+    }
+    let engine = match &preview {
+        Some((engine, _)) => Some(engine.as_str()),
+        None => get_str(params, "engine")?,
+    };
     if let Some(e) = engine
         && !ALLOWED_ENGINES.contains(&e)
     {
@@ -2262,16 +2185,23 @@ pub fn handle_frame(ctx: &mut CommandContext<'_>, params: &Value) -> Result<Valu
             format!("Use one of: {}.", ALLOWED_ENGINES.join(", ")),
         ));
     }
-    let simplify = get_i32(params, "simplify_subdiv")?.unwrap_or(-1);
-    check_range("simplify_subdiv", simplify, -1, 12)?;
-    let samples = get_i32(params, "samples")?.unwrap_or(0);
+    let simplify = match &preview {
+        Some((_, simplify)) => *simplify,
+        None => simplify_override.unwrap_or(-1),
+    };
+    let samples = get_i32(params, "samples")?.unwrap_or(if preview.is_some() { 4 } else { 0 });
     if samples != 0 {
         check_range("samples", samples, 1, SAMPLES_MAX)?;
     }
 
-    let scene_w = rna_i32(eng, "scene.render.resolution_x").unwrap_or(1920);
-    let scene_h = rna_i32(eng, "scene.render.resolution_y").unwrap_or(1080);
-    let scene_pct = rna_i32(eng, "scene.render.resolution_percentage").unwrap_or(100);
+    let (scene_w, scene_h, scene_pct) = match preview {
+        Some(_) => (320, 180, 100),
+        None => (
+            rna_i32(eng, "scene.render.resolution_x").unwrap_or(1920),
+            rna_i32(eng, "scene.render.resolution_y").unwrap_or(1080),
+            rna_i32(eng, "scene.render.resolution_percentage").unwrap_or(100),
+        ),
+    };
     let width = get_i32(params, "width")?.unwrap_or(scene_w);
     let height = get_i32(params, "height")?.unwrap_or(scene_h);
     check_range("width", width, RES_MIN, RES_MAX)?;
@@ -2283,7 +2213,10 @@ pub fn handle_frame(ctx: &mut CommandContext<'_>, params: &Value) -> Result<Valu
 
     let format = get_str(params, "file_format")?
         .map(str::to_string)
-        .or_else(|| rna_str(eng, "scene.render.image_settings.file_format"))
+        .or_else(|| match preview {
+            Some(_) => None,
+            None => rna_str(eng, "scene.render.image_settings.file_format"),
+        })
         .unwrap_or_else(|| "PNG".to_string());
     if !ALLOWED_FORMATS.contains(&format.as_str()) {
         return Err(invalid(
@@ -2396,7 +2329,7 @@ pub fn handle_frame(ctx: &mut CommandContext<'_>, params: &Value) -> Result<Valu
         .unwrap_or_else(|| rna_str(eng, "scene.render.engine").unwrap_or_default());
     let first_render_in_session = note_engine_render(&engine_name);
 
-    Ok(json!({
+    let mut result = json!({
         "path": out.to_string_lossy(),
         "frame": frame,
         "width": width_px,
@@ -2406,12 +2339,23 @@ pub fn handle_frame(ctx: &mut CommandContext<'_>, params: &Value) -> Result<Valu
         "first_render_in_session": first_render_in_session,
         "elapsed_ms": ms_since(started),
         "file_format": format,
+        "preset": preset,
+        "engine": engine_name,
         "camera": camera_name,
         "camera_source": camera_source,
         "stats": stats,
         "inline_thumbnail": thumbnail,
         "warnings": warnings,
-    }))
+    });
+    if preview.is_some() {
+        result["samples"] = json!(samples);
+        result["simplify_subdiv"] = if simplify >= 0 {
+            json!(simplify)
+        } else {
+            Value::Null
+        };
+    }
+    Ok(result)
 }
 
 // --------------------------------------------------------------------------- //
@@ -4158,10 +4102,6 @@ fn with_workers_on_out_of_memory(mut error: CommandError, params: &Value) -> Com
 
 pub fn register(reg: &mut HandlerRegistry) {
     reg.register("render.configure", handle_configure);
-    reg.register("render.preview", |ctx, p| {
-        run_captured(|| handle_preview(ctx, p))
-            .map_err(|e| with_gpu_free_retry(e, "render.preview"))
-    });
     reg.register("render.frame", |ctx, p| {
         run_captured(|| handle_frame(ctx, p)).map_err(|e| with_gpu_free_retry(e, "render.frame"))
     });
@@ -4757,9 +4697,18 @@ mod tests {
 
         // Validation rejects bad input before any render call is reached.
         assert_eq!(
-            handle_preview(&mut ctx, &json!({"preview_mode": "cinematic"}))
+            handle_frame(&mut ctx, &json!({"preset": "cinematic"}))
                 .unwrap_err()
                 .code,
+            ErrorCode::ValidationError
+        );
+        assert_eq!(
+            handle_frame(
+                &mut ctx,
+                &json!({"preset": "workbench", "file_format": "JPEG"})
+            )
+            .unwrap_err()
+            .code,
             ErrorCode::ValidationError
         );
         assert_eq!(

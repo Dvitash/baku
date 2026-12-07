@@ -96,8 +96,8 @@ fn cycles_renders_apply_the_default_device_and_previews_override_simplify() {
     let preview = |ok: &mut dyn FnMut(&str, Value) -> Value, mode: &str, name: &str| {
         let out = dir.join(name);
         ok(
-            "render.preview",
-            json!({"preview_mode": mode, "width": 64, "height": 36, "samples": 4, "path": out}),
+            "render.frame",
+            json!({"preset": mode, "width": 64, "height": 36, "samples": 4, "path": out}),
         );
         rgb(&out)
     };

@@ -1,4 +1,4 @@
-//! render.preview's camera param renders through that camera for one call and restores
+//! render.frame's camera param with a preview preset renders through that camera for one call and restores
 //! scene.camera; the CPU-only cases (render.frame, markers) live in render_overrides.rs.
 //!
 //! GPU-backed, so #[ignore]d like the RS-11 suite. Run with:
@@ -80,8 +80,8 @@ fn preview_camera_override_is_per_call() {
     let setup = eng.python_exec(SCENE).expect("scene setup");
     assert!(!setup.contains("Traceback"), "scene setup failed: {setup}");
     let preview = ok(
-        "render.preview",
-        json!({"path": out, "camera": "CamB", "width": 32, "height": 18}),
+        "render.frame",
+        json!({"preset": "eevee_fast", "path": out, "camera": "CamB", "width": 32, "height": 18}),
     );
     assert_eq!(
         (&preview["camera"], &preview["camera_source"]),
@@ -93,8 +93,8 @@ fn preview_camera_override_is_per_call() {
         "CamR"
     );
     let preview = ok(
-        "render.preview",
-        json!({"path": out, "width": 32, "height": 18}),
+        "render.frame",
+        json!({"preset": "eevee_fast", "path": out, "width": 32, "height": 18}),
     );
     assert_eq!(
         (&preview["camera"], &preview["camera_source"]),

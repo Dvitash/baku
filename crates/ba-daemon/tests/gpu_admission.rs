@@ -370,8 +370,8 @@ fn gpu_daemons_queue_for_one_slot() {
     let preview = |name: &str| {
         call(
             &b,
-            "render.preview",
-            json!({"preview_mode": "workbench", "width": 320, "height": 180, "path": out(name)}),
+            "render.frame",
+            json!({"preset": "workbench", "width": 320, "height": 180, "path": out(name)}),
         )
     };
 

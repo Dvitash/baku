@@ -973,14 +973,14 @@ fn image_commands_attach_inline_base64_png() {
 
     let path_result = json!({"path": png_path.to_string_lossy(), "frame": 1});
     let fake = FakeClient::ok(path_result.clone());
-    let mut mcp = server(fake, vec![test_spec("render.preview", true, true)]);
+    let mut mcp = server(fake, vec![test_spec("render.frame", true, true)]);
     let response = roundtrip(
         &mut mcp,
         &[json!({
             "jsonrpc": "2.0",
             "id": 30,
             "method": "tools/call",
-            "params": {"name": "render_preview", "arguments": {"frame": 1}}
+            "params": {"name": "render_frame", "arguments": {"frame": 1}}
         })],
     );
     let result = &response[0]["result"];
@@ -997,14 +997,14 @@ fn image_commands_attach_inline_base64_png() {
     );
 
     let fake = FakeClient::ok(json!({"thumbnail_base64": PNG_B64}));
-    let mut mcp = server(fake, vec![test_spec("render.preview", true, true)]);
+    let mut mcp = server(fake, vec![test_spec("render.frame", true, true)]);
     let response = roundtrip(
         &mut mcp,
         &[json!({
             "jsonrpc": "2.0",
             "id": 31,
             "method": "tools/call",
-            "params": {"name": "render_preview", "arguments": {}}
+            "params": {"name": "render_frame", "arguments": {}}
         })],
     );
     assert_eq!(response[0]["result"]["content"][1]["mimeType"], "image/png");
@@ -1021,14 +1021,14 @@ fn image_commands_attach_inline_base64_png() {
 
     let data_url = format!("data:image/png;base64,{PNG_B64}");
     let fake = FakeClient::ok(json!({"thumbnail": data_url}));
-    let mut mcp = server(fake, vec![test_spec("render.preview", true, true)]);
+    let mut mcp = server(fake, vec![test_spec("render.frame", true, true)]);
     let response = roundtrip(
         &mut mcp,
         &[json!({
             "jsonrpc": "2.0",
             "id": 33,
             "method": "tools/call",
-            "params": {"name": "render_preview", "arguments": {}}
+            "params": {"name": "render_frame", "arguments": {}}
         })],
     );
     assert_eq!(response[0]["result"]["content"][1]["mimeType"], "image/png");
@@ -1045,14 +1045,14 @@ fn image_commands_attach_inline_base64_png() {
         (json!({"path": png_path.to_string_lossy()}), false),
     ] {
         let fake = FakeClient::ok(result);
-        let mut mcp = server(fake, vec![test_spec("render.preview", returns_image, true)]);
+        let mut mcp = server(fake, vec![test_spec("render.frame", returns_image, true)]);
         let response = roundtrip(
             &mut mcp,
             &[json!({
                 "jsonrpc": "2.0",
                 "id": 32,
                 "method": "tools/call",
-                "params": {"name": "render_preview", "arguments": {}}
+                "params": {"name": "render_frame", "arguments": {}}
             })],
         );
         let content = response[0]["result"]["content"].as_array().unwrap();

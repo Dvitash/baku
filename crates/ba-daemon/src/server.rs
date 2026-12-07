@@ -241,9 +241,20 @@ fn connection_loop(
 
         // A deprecated command name runs its replacement, and old parameter names become
         // canonical, before anything reads them; each one used is reported in the warnings.
-        let alias = ba_spec::deprecated::resolve_command(&req.cmd, &mut req.params);
+        let mut alias = None;
+        if ba_spec::deprecated::replacement(&req.cmd).is_some() {
+            if req.params.is_null() {
+                req.params = json!({});
+            }
+            let config = shared.config_snapshot().unwrap_or_default();
+            alias = ba_commands::resolve_deprecated(
+                &shared.session_id,
+                &req.cmd,
+                &mut req.params,
+                &config,
+            );
+        }
         if let Some((replacement, _)) = &alias {
-            ba_commands::python_calls::record_deprecated(&shared.session_id, &req.cmd, replacement);
             req.cmd = replacement.to_string();
         }
         let deprecations = match ba_spec::deprecated::canonicalize(&req.cmd, &mut req.params) {

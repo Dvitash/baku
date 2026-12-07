@@ -98,13 +98,13 @@ pub struct PrewarmRequest {
 impl Default for PrewarmRequest {
     fn default() -> Self {
         Self {
-            cmd: "render.preview".to_string(),
+            cmd: "render.frame".to_string(),
             params: json!({
                 "frame": 1,
                 "width": 160,
                 "height": 90,
                 "samples": 2,
-                "preview_mode": "eevee_fast",
+                "preset": "eevee_fast",
                 "simplify_subdiv": 0,
                 "inline_thumbnail": false,
             }),

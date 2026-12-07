@@ -362,10 +362,7 @@ __rna.global("C", __wrap(__rna.root(1)));
             record(stats, cmd, &result, location, started);
             return result;
         }
-        let alias = ba_spec::deprecated::resolve_command(cmd, &mut params);
-        if let Some((replacement, _)) = &alias {
-            crate::python_calls::record_deprecated(&ctx.state.session_id, cmd, replacement);
-        }
+        let alias = crate::resolve_deprecated(&ctx.state.session_id, cmd, &mut params, ctx.config);
         let cmd = alias.as_ref().map_or(cmd, |(replacement, _)| replacement);
         let result = ba_spec::deprecated::canonicalize(cmd, &mut params)
             .map_err(|message| {

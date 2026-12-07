@@ -10,7 +10,7 @@
 //! unit tests and never touches the GPU.
 
 use ba_commands::handlers::render::{
-    handle_configure, handle_contact_sheet, handle_frame, handle_preview, handle_sequence,
+    handle_configure, handle_contact_sheet, handle_frame, handle_sequence,
 };
 use ba_commands::{CommandContext, SessionState};
 use ba_protocol::BaConfig;
@@ -68,10 +68,10 @@ fn rs11_gpu_render_suite() {
     assert_eq!(configured["resolution"][0], 320);
 
     // One warm EEVEE scene: all three preview modes on the 320x180 frame.
-    let workbench = handle_preview(
+    let workbench = handle_frame(
         &mut ctx,
         &json!({
-            "preview_mode": "workbench", "frame": 15, "width": 320, "height": 180,
+            "preset": "workbench", "frame": 15, "width": 320, "height": 180,
             "samples": 1, "path": p("preview_workbench.png"), "inline_thumbnail": true
         }),
     )
@@ -90,10 +90,10 @@ fn rs11_gpu_render_suite() {
         "inline thumbnail is not a base64 PNG"
     );
 
-    let eevee_fast = handle_preview(
+    let eevee_fast = handle_frame(
         &mut ctx,
         &json!({
-            "preview_mode": "eevee_fast", "frame": 15, "width": 320, "height": 180,
+            "preset": "eevee_fast", "frame": 15, "width": 320, "height": 180,
             "samples": 4, "path": p("preview_eevee_fast.png")
         }),
     )
@@ -103,10 +103,10 @@ fn rs11_gpu_render_suite() {
         "EEVEE fast preview is blank"
     );
 
-    let eevee_full = handle_preview(
+    let eevee_full = handle_frame(
         &mut ctx,
         &json!({
-            "preview_mode": "eevee_full", "frame": 15, "width": 320, "height": 180,
+            "preset": "eevee_full", "frame": 15, "width": 320, "height": 180,
             "samples": 4, "path": p("preview_eevee_full.png")
         }),
     )

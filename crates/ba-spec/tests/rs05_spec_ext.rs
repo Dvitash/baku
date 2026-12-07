@@ -18,7 +18,6 @@ const EXPECTED: &[(&str, &str, bool, bool)] = &[
     ("anim.fmodifier", "animation", true, false),
     ("anim.pose_eval", "animation", false, false),
     ("render.configure", "render", true, false),
-    ("render.preview", "render", false, true),
     ("render.frame", "render", false, true),
     ("render.contact_sheet", "render", false, true),
     ("render.sequence", "render", false, false),
@@ -243,37 +242,35 @@ fn rs05_schemas_are_strict_and_required_fields_exist() {
 #[test]
 fn rs05_render_preview_semantics() {
     let registry = SpecRegistry::load_all();
-    let preview = registry.get("render.preview").expect("render.preview");
-    let mode = param_property(preview, "preview_mode");
+    let frame = registry.get("render.frame").expect("render.frame");
+    let mode = param_property(frame, "preset");
     assert_eq!(
         mode.get("enum"),
         Some(&serde_json::json!([
+            "scene",
             "workbench",
             "eevee_fast",
             "eevee_full"
         ])),
-        "preview_mode must expose the three documented modes"
     );
-    assert_eq!(mode.get("default"), Some(&serde_json::json!("eevee_fast")));
-    let thumb = param_property(preview, "inline_thumbnail");
+    assert_eq!(mode.get("default"), Some(&serde_json::json!("scene")));
+    let thumb = param_property(frame, "inline_thumbnail");
     assert_eq!(thumb.get("type"), Some(&serde_json::json!("boolean")));
-    let result_props = preview.result_schema.get("properties").unwrap();
-    for required in ["inline_thumbnail", "preview_mode"] {
+    let result_props = frame.result_schema.get("properties").unwrap();
+    for required in ["inline_thumbnail", "preset"] {
         assert!(
             result_props.get(required).is_some(),
             "preview result missing '{required}'"
         );
     }
-    // Contact sheet offers the same preview strategies plus "scene" (its default: the
-    // scene's own engine and settings), and the inline thumbnail contract.
+    // Contact sheet offers the same strategies ("scene", its default: the scene's own engine
+    // and settings), and the inline thumbnail contract.
     let sheet = registry
         .get("render.contact_sheet")
         .expect("render.contact_sheet");
     let sheet_mode = param_property(sheet, "preview_mode");
     assert_eq!(sheet_mode["default"], "scene");
-    let mut sheet_modes = sheet_mode["enum"].as_array().unwrap().clone();
-    assert_eq!(sheet_modes.remove(0), "scene");
-    assert_eq!(Some(&serde_json::json!(sheet_modes)), mode.get("enum"));
+    assert_eq!(Some(&sheet_mode["enum"]), mode.get("enum"));
     assert!(
         sheet.result_schema["properties"]
             .get("inline_thumbnail")
@@ -289,7 +286,7 @@ fn rs05_render_preview_semantics() {
     assert_eq!(param_property(sheet, "title")["type"], "string");
     assert!(sheet.result_schema["properties"].get("labels").is_some());
     // Production stills and previews are image-returning; sequences are not.
-    assert!(preview.returns_image);
+    assert!(frame.returns_image);
     assert!(registry.get("render.frame").unwrap().returns_image);
     assert!(sheet.returns_image);
     assert!(!registry.get("render.sequence").unwrap().returns_image);
@@ -413,11 +410,11 @@ fn rs05_addon_install_requires_a_source() {
 #[test]
 fn rs05_unknown_params_and_missing_required_are_rejected() {
     let registry = SpecRegistry::load_all();
-    let preview = registry.get("render.preview").expect("render.preview");
-    let errs = validate_params(&serde_json::json!({"bogus": 1}), &preview.params_schema);
+    let frame = registry.get("render.frame").expect("render.frame");
+    let errs = validate_params(&serde_json::json!({"bogus": 1}), &frame.params_schema);
     assert!(
         errs.iter().any(|e| e.contains("unexpected parameter")),
-        "unknown render.preview param must be rejected: {errs:?}"
+        "unknown render.frame param must be rejected: {errs:?}"
     );
     let inspect = registry
         .get("scene.object_inspect")
