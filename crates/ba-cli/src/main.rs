@@ -52,6 +52,10 @@ fn run() -> i32 {
             ));
             0
         }
+        Invocation::Guide => {
+            out::print_text(&ba_spec::guide::guide());
+            0
+        }
         Invocation::Describe(list) => registry_cmds::describe(&globals, &list),
         Invocation::Commands(list) => registry_cmds::commands(&globals, &list),
         Invocation::Search(list) => registry_cmds::search(&globals, &list),

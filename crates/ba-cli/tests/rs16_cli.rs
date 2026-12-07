@@ -351,7 +351,7 @@ fn help_and_registry_commands() {
     assert!(
         index_text
             .lines()
-            .any(|line| line.starts_with("session: ") && line.contains("session.ping")),
+            .any(|line| line.trim_start().starts_with("session: ") && line.contains("session.ping")),
         "{index_text}"
     );
 

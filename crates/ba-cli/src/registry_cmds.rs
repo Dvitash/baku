@@ -6,77 +6,27 @@ use crate::output;
 use ba_spec::{CommandSpec, SpecRegistry, describe};
 use serde_json::{Value, json};
 
-/// What an agent needs before its first call; the rest comes from describe, results and hints.
-const INTRO: &str = "\
-Start here:
-  A session (--session NAME) is one warm daemon holding one scene; the first call starts it.
-  Discover: ba commands, ba search <words>, ba describe <cmd> (signature with units and
-  defaults, an example; --full for all). Never guess a parameter. Errors are JSON {code, message, fix_hint, retryable,
-  params}: follow fix_hint; ba describe --errors lists the codes.
-  Params: typed flags or one JSON object, --json @params.json or --json - (stdin heredoc), so
-  nothing is shell-quoted. Values are typed: a text that looks like JSON stays a JSON string
-  (the driver path [\"lift\"] is \"[\\\"lift\\\"]\").
-  Compose many commands in one call with ba script FILE: JavaScript calling ba.<cat>.<cmd> in
-  the daemon (loops, dependent steps, no Python).
-  Long work: --background returns a job_id; ba job.wait --job_id ID blocks until done (no sleep
-  loops). The job holds its session: do other scene work with --session OTHER meanwhile.
-  Ask ba, not Python: scene.object_inspect, camera.project, marker.shots, scene.validate;
-  place with object.drop, frame with camera.fit (one framing for a frame range). python.*
-  results carry a health block. Checkpoint with snapshot.save / snapshot.diff / snapshot.restore.
-  Sessions use the GPU when the machine has one; GPU-free ones render Cycles on the CPU and
-  refuse EEVEE/Workbench (session.info gpu.reason says why; BLENDER_AGENT_GPU=1/0 forces it).
-  Render commands queue for a GPU slot themselves: call them directly, never inside lock
-  scripts or python.exec. Stop what you start: ba daemon stop --session NAME.
-  Code mode: run ba with tools.shell inside execute, or use ba mcp's tools as tools.ba.*.
-
-";
-
 pub fn help(globals: &Globals) -> i32 {
-    let registry = SpecRegistry::load_all();
     let mut text = String::new();
     text.push_str(&format!(
         "blender-agent CLI (ba {}) - agent-first control of an in-process Blender 5.3 daemon.\n\n",
         env!("CARGO_PKG_VERSION")
     ));
-    text.push_str(INTRO);
-    text.push_str("Usage:\n");
+    text.push_str(&ba_spec::guide::guide());
+    text.push_str("\nUsage:\n");
     text.push_str("  ba [GLOBAL FLAGS] <command> [--param value ...]\n");
-    text.push_str(
-        "  ba [GLOBAL FLAGS] batch [--stop-on-error] [--file PATH | -]   (deprecated: ba script)\n",
-    );
-    text.push_str(
-        "  ba commands | search <words> | describe <cmd> [--full] [--json] | describe --errors\n",
-    );
+    text.push_str("  ba [GLOBAL FLAGS] script <FILE | -> [--params OBJ] [--module-paths A:B]\n");
+    text.push_str("  ba guide | commands | search <words> | describe <cmd> [--full] [--json] | describe --errors\n");
     text.push_str("  ba daemon <start|stop|status|restart|list> [NAME | --all]   stop waits until the processes\n");
     text.push_str("    exited (--timeout, default 15 s; --kill then SIGTERMs/SIGKILLs the session's own processes)\n");
-    text.push_str("  ba job <list|status|wait|cancel> | pool <status|scale|prewarm> | config <get|set|reset>\n");
     text.push_str("  ba mcp [--no-output-schema]\n\n");
     text.push_str("Parameters:\n");
     text.push_str("  --NAME VALUE, --NAME=VALUE  one typed flag per parameter, read as its schema type: a bare\n");
     text.push_str("                              boolean flag is true, --a.b nests, null where allowed, a union\n");
     text.push_str("                              type tries its types in declared order\n");
-    text.push_str("  --json OBJ, --params OBJ    the whole params object; OBJ may be '-' (stdin) or '@file'\n");
+    text.push_str("  --json OBJ                  the whole params object; OBJ may be '-' (stdin) or '@file'\n");
     text.push_str("  Typed flags override that object per key wherever they stand; its other keys are kept.\n");
-    text.push_str(
-        "  Several --json/--params objects deep-merge in order, the later one winning per key.\n",
-    );
-    let own_params: Vec<&str> = registry
-        .all()
-        .into_iter()
-        .filter(|spec| {
-            spec.params_schema
-                .get("properties")
-                .and_then(|value| value.get("params"))
-                .is_some()
-        })
-        .map(|spec| spec.name.as_str())
-        .collect();
-    if !own_params.is_empty() {
-        text.push_str(&format!(
-            "  On {} --params sets their 'params' parameter; use --json there.\n",
-            own_params.join(", ")
-        ));
-    }
+    text.push_str("  Several --json objects deep-merge in order, the later one winning per key.\n");
     text.push_str(
         "  Bad params fail locally (VALIDATION_ERROR, exit 2) naming the flag and how to fix it.\n\n",
     );
@@ -108,22 +58,6 @@ pub fn help(globals: &Globals) -> i32 {
         "  BLENDER_AGENT_TIMEOUT_MS         default CLI request timeout in ms (default: 600000)\n",
     );
     text.push_str("  BLENDER_AGENT_CONFIG             config file path override\n\n");
-    text.push_str("Examples:\n");
-    text.push_str("  ba session.ping\n");
-    text.push_str("  ba --session hero session.reset --width 320 --height 180\n");
-    text.push_str("  ba describe session.ping\n");
-    text.push_str("  ba script build.js\n\n");
-    text.push_str(&format!("Commands ({}):\n", registry.all().len()));
-    for (category, specs) in registry.by_category() {
-        text.push_str(&format!("  {category}:\n"));
-        for spec in specs {
-            text.push_str(&format!(
-                "    {:<28} {}\n",
-                spec.name,
-                one_line(&spec.summary)
-            ));
-        }
-    }
     output::print_text(&text);
     let _ = globals;
     0
@@ -204,11 +138,16 @@ pub fn commands(globals: &Globals, args: &[String]) -> i32 {
             }
             output::print_text(&text);
         }
+        (false, false) if category.is_none() => {
+            let mut text = ba_spec::guide::commands(&registry);
+            text.push_str("ba describe <command> for one; ba commands --full for every summary\n");
+            output::print_text(&text);
+        }
         (false, false) => {
             let mut text = String::new();
             for (name, specs) in &groups {
                 let names: Vec<&str> = specs.iter().map(|spec| spec.name.as_str()).collect();
-                text.push_str(&format!("{name}: {}\n", names.join(" ")));
+                text.push_str(&format!("  {name}: {}\n", names.join(" ")));
             }
             text.push_str("ba describe <command> for one; ba commands --full for every summary\n");
             output::print_text(&text);
@@ -274,7 +213,7 @@ pub fn describe(globals: &Globals, args: &[String]) -> i32 {
     };
 
     let more = format!(
-        "More: ba describe {} --full{}",
+        "More: ba describe {} --full{}; ba guide",
         spec.name,
         if as_json { " --json" } else { "" }
     );
@@ -404,7 +343,7 @@ pub fn unknown_command(command: &str) -> CliError {
     }
     suggestions.truncate(8);
     let hint = if suggestions.is_empty() {
-        "Run \"ba commands\" to list every registered command.".to_string()
+        "Run \"ba commands\" to list every registered command, or \"ba guide\" for what to use when.".to_string()
     } else {
         format!("Did you mean: {}", suggestions.join(", "))
     };
@@ -414,8 +353,9 @@ pub fn unknown_command(command: &str) -> CliError {
 }
 
 fn usage(message: &str) -> i32 {
-    let error = CliError::parse(message.to_string())
-        .with_hint("Run \"ba --help\" for usage, or \"ba commands\" for the command list.");
+    let error = CliError::parse(message.to_string()).with_hint(
+        "Run \"ba --help\" for usage, \"ba guide\" for what to use when, or \"ba commands\" for the command list.",
+    );
     output::print_error(&error, false);
     error.exit
 }

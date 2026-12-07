@@ -28,28 +28,22 @@ pub const DEFAULT_PROTOCOL_VERSION: &str = "2025-11-25";
 pub const SUPPORTED_PROTOCOL_VERSIONS: &[&str] =
     &["2024-11-05", "2025-03-26", "2025-06-18", "2025-11-25"];
 
-pub const MCP_INSTRUCTIONS: &str = "blender-agent drives a warm Blender 5.3 session (one \
-daemon, one scene) through one tool per command (title = command name; dots become _, so \
-camera.project is camera_project). In code mode call them inside execute as \
-await tools.ba.<tool>(args); the ba CLI over tools.shell is the same interface. Find tools with \
-the client's tool search; tool schemas are compact: call ba_describe {\"command\": \"<name>\"} \
-for a command's signature (types, units, defaults, result keys) and an example (full: true \
-for its full text, result schema, side effects and cost) before guessing parameters, and ba_describe {\"errors\": true} for every error code. Every tool \
+/// What is MCP-specific; [`instructions`] adds the guide (`ba guide`), which is the same for
+/// every interface.
+pub const MCP_INSTRUCTIONS: &str = "blender-agent: one tool per command (title = command name; \
+dots become _, so camera.project is camera_project). In code mode call them inside execute as \
+await tools.ba.<tool>(args). ba_describe {\"command\": \"<name>\"} gives a command's signature \
+and an example (full: true for its full text), {\"errors\": true} every error code. Every tool \
 returns structuredContent (typed by the tool's outputSchema unless the server runs with \
 --no-output-schema) and the same JSON as text; renders add an inline PNG. A failed call has \
-isError true, structuredContent {code, message, retryable, fix_hint, params, details}, and \
-text: a line starting with the code (\"NOT_FOUND: ...\"), then that object as JSON (code mode \
-throws it as the Error message); follow fix_hint and retry unchanged only when retryable. \
-Values are typed JSON: a text that looks like JSON stays a string (the driver path [\"lift\"] \
-is the string \"[\\\"lift\\\"]\"). Long work: any tool except job_* takes background: true \
-(plus job_name) and returns {background: true, job_id}; then job_wait blocks until \
-it ends (never sleep or poll job_status). To compose many commands in one call (loops, dependent steps), prefer script_run: a JavaScript program that calls the commands as await ba.<category>.<command>(params) inside the daemon (no Python there; ba_describe script.run). Ask ba before Python: scene_object_inspect, \
-camera_project, marker_shots, scene_validate; place with object_drop and frame with \
-camera_fit (one framing for a frame range); python_exec results carry a health block. \
-Sessions use the GPU when the machine has one (config gpu auto; GPU-free sessions render \
-Cycles on the CPU and refuse EEVEE/Workbench, session_ping gpu.reason says why); render tools queue for a GPU slot themselves, so call them \
-directly, not through python_exec. snapshot_save before risky edits; snapshot_diff and \
-snapshot_restore after.";
+isError true and text starting with the code (\"NOT_FOUND: ...\"), then the error object as \
+JSON (code mode throws it as the Error message). Values are typed JSON: a text that looks like \
+JSON stays a string. Job-capable tools also take job_name with background: true.";
+
+/// The server's `instructions`: [`MCP_INSTRUCTIONS`], then the guide.
+pub fn instructions() -> String {
+    format!("{MCP_INSTRUCTIONS}\n\n{}", ba_spec::guide::guide())
+}
 
 const MAX_MESSAGE_BYTES: usize = 32 * 1024 * 1024;
 
@@ -101,7 +95,7 @@ impl McpServer {
             tools,
             initialized: false,
             protocol_version: DEFAULT_PROTOCOL_VERSION.to_string(),
-            instructions: MCP_INSTRUCTIONS.to_string(),
+            instructions: instructions(),
             progress: None,
             output_schema: true,
             sessions: None,

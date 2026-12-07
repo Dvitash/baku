@@ -130,6 +130,7 @@ pub enum Invocation {
     /// "ba <subcommand> --help": that subcommand's usage.
     SubHelp(&'static str),
     Version,
+    Guide,
     /// "ba describe" / "ba help" (no argument means help).
     Describe(Vec<String>),
     Commands(Vec<String>),
@@ -303,7 +304,16 @@ pub fn parse(argv: &[String]) -> Result<Parsed, CliError> {
 
     let invocation = match command.as_str() {
         "commands" => Invocation::Commands(rest),
-        "describe" | "help" => Invocation::Describe(rest),
+        "describe" => Invocation::Describe(rest),
+        "help" => {
+            if !rest.is_empty() {
+                eprintln!(
+                    "[ba] warning: ba help <command> is deprecated; use ba describe <command> instead"
+                );
+            }
+            Invocation::Describe(rest)
+        }
+        "guide" => Invocation::Guide,
         "search" => Invocation::Search(rest),
         "daemon" => Invocation::Daemon(rest),
         "batch" => Invocation::Batch(rest),
@@ -317,6 +327,9 @@ pub fn parse(argv: &[String]) -> Result<Parsed, CliError> {
                     default_subcommand(&command)
                 ))
             })?;
+            eprintln!(
+                "[ba] warning: ba {command} {sub} is deprecated; use ba {command}.{sub} instead"
+            );
             Invocation::Run {
                 cmd: format!("{command}.{sub}"),
                 args: tail.to_vec(),
@@ -371,8 +384,11 @@ fn subcommand_help(command: &str, first: Option<&String>) -> Option<&'static str
             "path list like BLENDER_AGENT_SCRIPT_MODULE_PATHS (or a JSON array); relative\n",
             "paths are made absolute.\n"
         ),
+        "guide" => {
+            "Usage: ba guide\n\nPrint the guide: what to use when, the workflow, errors, jobs and sessions.\n"
+        }
         "commands" => {
-            "Usage: ba commands [--json] [--category NAME]\n\nList every command with its category and summary.\n"
+            "Usage: ba commands [--full] [--json] [--category NAME]\n\nList each category with its commands; --full adds every summary (or every spec with --json).\n"
         }
         "describe" | "help" => {
             "Usage: ba describe <command> [--full] [--json]\n       ba describe --errors [--json]\n\nPrint a command's signature (parameters with types, units and defaults, result keys)\nand one example; --full adds the full description, parameter texts, result schema and\nevery example. --errors lists every error code with its meaning, fix and retryability.\n"
@@ -382,17 +398,17 @@ fn subcommand_help(command: &str, first: Option<&String>) -> Option<&'static str
         }
         "job" if bare => concat!(
             "Usage: ba job <list|status|wait|cancel> [--param value ...]\n\n",
-            "Shorthand for job.list, job.status, job.wait and job.cancel; ba describe job.wait\n",
+            "Deprecated shorthand (use ba job.<sub>) for job.list, job.status, job.wait and job.cancel; ba describe job.wait\n",
             "shows a subcommand's parameters.\n"
         ),
         "pool" if bare => concat!(
             "Usage: ba pool <status|scale|prewarm> [--param value ...]\n\n",
-            "Shorthand for pool.status, pool.scale and pool.prewarm; ba describe pool.scale\n",
+            "Deprecated shorthand (use ba pool.<sub>) for pool.status, pool.scale and pool.prewarm; ba describe pool.scale\n",
             "shows a subcommand's parameters.\n"
         ),
         "config" if bare => concat!(
             "Usage: ba config <get|set|reset> [--param value ...]\n\n",
-            "Shorthand for config.get, config.set and config.reset; ba describe config.set\n",
+            "Deprecated shorthand (use ba config.<sub>) for config.get, config.set and config.reset; ba describe config.set\n",
             "shows a subcommand's parameters.\n"
         ),
         _ => return None,

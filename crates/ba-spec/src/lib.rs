@@ -3,6 +3,7 @@
 pub mod deprecated;
 pub mod describe;
 pub mod detail;
+pub mod guide;
 pub mod job_options;
 pub mod registry;
 pub mod schema;

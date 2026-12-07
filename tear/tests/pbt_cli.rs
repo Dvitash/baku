@@ -1001,6 +1001,7 @@ fn agrees(expected: &Option<Value>, actual: &Result<Value, CliError>) -> Result<
 enum RefInv {
     Help,
     Version,
+    Guide,
     Describe(Vec<String>),
     Commands(Vec<String>),
     Search(Vec<String>),
@@ -1015,6 +1016,7 @@ fn inv_of(invocation: &Invocation) -> RefInv {
     match invocation {
         Invocation::Help => RefInv::Help,
         Invocation::Version => RefInv::Version,
+        Invocation::Guide => RefInv::Guide,
         Invocation::Describe(v) => RefInv::Describe(v.clone()),
         Invocation::Commands(v) => RefInv::Commands(v.clone()),
         Invocation::Search(v) => RefInv::Search(v.clone()),

@@ -74,6 +74,9 @@ pub fn coerce_params_with_stdin(
         }
 
         if key == "json" || (key == "params" && !params_is_parameter) {
+            if key == "params" {
+                eprintln!("[ba] warning: --params is deprecated; use --json instead");
+            }
             let raw = match inline {
                 Some(value) => value,
                 None => {
