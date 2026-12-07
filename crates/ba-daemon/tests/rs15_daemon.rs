@@ -695,6 +695,25 @@ fn client_scenario(socket: &Path, config_path: &Path) {
         info["registered_commands"].as_u64().unwrap() >= 10,
         "session handlers + config/job/pool handlers must be registered"
     );
+    // The daemon reports the commit it was built from and the loaded lib's patch record.
+    let build = &info["build"];
+    let commit = build["commit"].as_str().unwrap();
+    assert!(
+        commit.trim_end_matches("-dirty").len() >= 7
+            && commit
+                .trim_end_matches("-dirty")
+                .chars()
+                .all(|c| c.is_ascii_hexdigit()),
+        "build.commit is a git short hash: {build}"
+    );
+    assert!(
+        build["lib"].as_str().unwrap().contains("blender_agent"),
+        "{build}"
+    );
+    assert!(
+        build["lib_patch"].is_null() || build["lib_patch"].as_str().unwrap().len() == 12,
+        "{build}"
+    );
 
     // --- idle shutdown ----------------------------------------------------
     // Every client (including the keeper) closes; the daemon must exit and

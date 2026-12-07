@@ -185,6 +185,7 @@ pub fn serve_session(
 /// Returns `Ok(())` after the engine has been dropped and the socket removed;
 /// any initialisation or bind failure is returned as a human-readable message.
 pub fn serve_session_with(opts: ServerOptions) -> Result<(), String> {
+    let _ = ba_commands::BUILD.set((env!("BA_BUILD_COMMIT"), env!("BA_BUILD_DATE")));
     if let Some(path) = &opts.config_path {
         config::set_config_path_override(Some(path.clone()));
     }

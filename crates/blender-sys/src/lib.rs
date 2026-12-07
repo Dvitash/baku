@@ -338,6 +338,21 @@ pub fn default_lib_path() -> PathBuf {
     PathBuf::from(env!("BA_LINKED_LIB_DIR")).join(lib_file_name())
 }
 
+/// Path of the library this process actually loaded (the dynamic loader resolves it through the
+/// rpath, which may differ from `default_lib_path`); `default_lib_path` where that is unknown.
+pub fn loaded_lib_path() -> PathBuf {
+    #[cfg(unix)]
+    {
+        let mut info: libc::Dl_info = unsafe { std::mem::zeroed() };
+        let found = unsafe { libc::dladdr(ba_version as *const c_void, &mut info) } != 0;
+        if found && !info.dli_fname.is_null() {
+            let name = unsafe { CStr::from_ptr(info.dli_fname) }.to_string_lossy();
+            return std::fs::canonicalize(&*name).unwrap_or_else(|_| PathBuf::from(&*name));
+        }
+    }
+    default_lib_path()
+}
+
 fn cstr(s: &str) -> Result<CString> {
     CString::new(s).map_err(|e| ShimError {
         code: BA_ERR_INVALID_ARG,

@@ -299,6 +299,28 @@ fn reply(stream: &mut std::os::unix::net::UnixStream, request: &Request) -> bool
 // ---------------------------------------------------------------------------
 
 #[test]
+fn version_names_the_build_commit_and_date() {
+    let runtime = TempDir::new("version");
+    let output = ba(runtime.path(), &["--version"]);
+    assert!(output.status.success());
+    // "ba 0.2.0 (b4fe868 2026-12-07)", "-dirty" after the hash for an uncommitted tree.
+    let text = stdout_text(&output);
+    let inner = text
+        .trim()
+        .strip_prefix(&format!("ba {} (", env!("CARGO_PKG_VERSION")))
+        .and_then(|rest| rest.strip_suffix(')'))
+        .unwrap_or_else(|| panic!("unexpected version line: {text}"));
+    let (commit, date) = inner.split_once(' ').expect("commit and date");
+    let hash = commit.trim_end_matches("-dirty");
+    assert!(
+        hash.len() >= 7 && hash.chars().all(|c| c.is_ascii_hexdigit()),
+        "{text}"
+    );
+    assert_eq!(date.len(), 10, "{text}");
+    assert_eq!(&date[4..5], "-", "{text}");
+}
+
+#[test]
 fn help_and_registry_commands() {
     let runtime = TempDir::new("help");
 

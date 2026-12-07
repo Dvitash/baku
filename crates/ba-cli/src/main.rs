@@ -44,7 +44,12 @@ fn run() -> i32 {
             0
         }
         Invocation::Version => {
-            out::print_text(&format!("ba {}\n", env!("CARGO_PKG_VERSION")));
+            out::print_text(&format!(
+                "ba {} ({} {})\n",
+                env!("CARGO_PKG_VERSION"),
+                env!("BA_BUILD_COMMIT"),
+                env!("BA_BUILD_DATE")
+            ));
             0
         }
         Invocation::Describe(list) => registry_cmds::describe(&globals, &list),

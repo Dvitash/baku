@@ -56,7 +56,31 @@ fn handle_info(ctx: &mut CommandContext<'_>, _params: &Value) -> Result<Value, C
         "current_snapshot": ctx.state.current_snapshot,
         "snapshots_count": ctx.state.snapshots.len(),
         "python": ctx.state.python_calls.summary(),
+        "build": build_info(),
     }))
+}
+
+/// Daemon commit/date and the loaded lib with its patch hash: ba-release.sh writes
+/// "<sha256 of the patch> <commit>" to .ba-lib-patch next to the lib it installs.
+fn build_info() -> Value {
+    let (commit, date) = crate::BUILD
+        .get()
+        .copied()
+        .unwrap_or(("unknown", "unknown"));
+    let lib = blender_sys::loaded_lib_path();
+    let lib_patch = std::fs::read_to_string(lib.with_file_name(".ba-lib-patch"))
+        .ok()
+        .and_then(|text| {
+            text.split_whitespace()
+                .next()
+                .map(|hash| hash.chars().take(12).collect::<String>())
+        });
+    json!({
+        "commit": commit,
+        "date": date,
+        "lib": lib.to_string_lossy(),
+        "lib_patch": lib_patch,
+    })
 }
 
 fn handle_reset(ctx: &mut CommandContext<'_>, params: &Value) -> Result<Value, CommandError> {

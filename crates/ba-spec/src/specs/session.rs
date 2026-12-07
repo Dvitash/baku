@@ -58,7 +58,7 @@ pub fn specs() -> Vec<CommandSpec> {
             name: "session.info".into(),
             category: "session".into(),
             summary: "Return this session's metadata: PID, uptime, open file, dirty flag, snapshot head and command list. Use session.ping for a minimal health check.".into(),
-            description: "Inspects the warm in-process session without modifying it. Reports process id, uptime, how many commands have been executed, the registered command names, whether the scene has unsaved edits, the .blend path last opened or saved (empty string for an unsaved scene), the current snapshot branch and snapshot, how many snapshots exist, and python: this session's python.exec/python.run_file calls and refused python attempts from script.run, with the most frequent code fingerprints (first code line that is not an import or comment, plus a hash) and the local JSONL log that records each one (the commands scripts still lack, ranked).".into(),
+            description: "Inspects the warm in-process session without modifying it. Reports process id, uptime, how many commands have been executed, the registered command names, whether the scene has unsaved edits, the .blend path last opened or saved (empty string for an unsaved scene), the current snapshot branch and snapshot, how many snapshots exist, build: which daemon commit and shim patch are running, and python: this session's python.exec/python.run_file calls and refused python attempts from script.run, with the most frequent code fingerprints (first code line that is not an import or comment, plus a hash) and the local JSONL log that records each one (the commands scripts still lack, ranked).".into(),
             when_to_use: "Use at workflow start, after crash recovery, or before saving/restoring to learn which file and snapshot branch are active. Use session.ping for a minimal health check; use snapshot.list to inspect the full undo history; use scene.inspect for scene contents.".into(),
             side_effects: "None.".into(),
             cost_hint: "Cheap.".into(),
@@ -78,6 +78,17 @@ pub fn specs() -> Vec<CommandSpec> {
                     "current_branch": {"type": "string"},
                     "current_snapshot": {"type": ["string", "null"]},
                     "snapshots_count": {"type": "integer"},
+                    "build": {
+                        "type": "object",
+                        "description": "Which build is running: the daemon's git commit (\"-dirty\" when built from uncommitted changes) and build date, the loaded libblender_agent path and the first 12 hex digits of the sha256 of the shim patch it was built from (null when the lib dir has no .ba-lib-patch record).",
+                        "properties": {
+                            "commit": {"type": "string"},
+                            "date": {"type": "string"},
+                            "lib": {"type": "string"},
+                            "lib_patch": {"type": ["string", "null"]}
+                        },
+                        "required": ["commit", "date", "lib", "lib_patch"]
+                    },
                     "python": {
                         "type": "object",
                         "description": "python.* calls of this session: total, script_attempts (refused inside script.run), top fingerprints, and log (python-calls.jsonl in the state dir (~/.local/state/blender-agent); one JSON line per call, rotated at 1 MiB, never sent anywhere).",
@@ -104,7 +115,7 @@ pub fn specs() -> Vec<CommandSpec> {
                 "required": [
                     "session_id", "pid", "blender_version", "uptime_s", "command_count",
                     "registered_commands", "commands", "dirty", "filepath",
-                    "current_branch", "current_snapshot", "snapshots_count", "python"
+                    "current_branch", "current_snapshot", "snapshots_count", "build", "python"
                 ]
             }),
             examples: vec![CommandExample { params: json!({}), note: "Inspect the warm daemon before starting work.".into() }],
