@@ -865,6 +865,9 @@ __rna.global("bpy", Object.freeze({ data: __D, context: __C, ops: __rna.hi(Objec
         overridden
     }
 
+    /// Overridden values the error lists; overridden_total counts them all.
+    const OVERRIDDEN_SHOWN: usize = 10;
+
     /// A run whose values an F-curve or driver overrides did not leave the scene as it says:
     /// fail it, so the caller never reads a successful result for a state the scene does not
     /// hold. The channel's own curve is the fix, not another write.
@@ -890,9 +893,12 @@ __rna.global("bpy", Object.freeze({ data: __D, context: __C, ops: __rna.hi(Objec
             ),
         )
         .with_hint(
-            "Key or drive the channel instead of writing it (anim.keyframe, or fcurve_ensure_for_datablock + keyframe_points in the program), or remove the animation first. details.overridden lists every value.",
+            "Key or drive the channel instead of writing it (anim.keyframe, or fcurve_ensure_for_datablock + keyframe_points in the program), or remove the animation first. details.overridden lists them.",
         )
-        .with_details(json!({"overridden": overridden}))
+        .with_details(json!({
+            "overridden": &overridden[..overridden.len().min(OVERRIDDEN_SHOWN)],
+            "overridden_total": overridden.len(),
+        }))
     }
 
     /// Image files a run attaches with images: true, so the program that rendered them can
