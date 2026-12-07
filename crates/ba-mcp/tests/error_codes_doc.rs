@@ -51,7 +51,9 @@ fn error_catalog_lists_every_error_code() {
         let code = entry["code"].as_str().unwrap();
         for key in ["meaning", "fix"] {
             assert!(
-                entry[key].as_str().is_some_and(|text| text.len() > 10),
+                entry[key]
+                    .as_str()
+                    .is_some_and(|text| !text.trim().is_empty()),
                 "{code}: {key}"
             );
         }

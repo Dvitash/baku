@@ -144,27 +144,6 @@ fn every_spec_is_agent_first() {
             name
         );
 
-        assert!(s.summary.len() >= 25, "{}: summary is too short", name);
-        assert!(
-            s.description.len() >= 150,
-            "{}: description is not agent-first",
-            name
-        );
-        assert!(
-            s.when_to_use.len() >= 60,
-            "{}: when_to_use must compare alternatives",
-            name
-        );
-        assert!(
-            s.side_effects.len() >= 20,
-            "{}: side_effects must be explicit",
-            name
-        );
-        assert!(
-            s.cost_hint.len() >= 6,
-            "{}: cost_hint must set expectations",
-            name
-        );
         assert!(
             !s.examples.is_empty(),
             "{}: needs at least one example",

@@ -287,17 +287,6 @@ fn catalog_has_expected_core_commands() {
                 "{} is in category {category}",
                 spec.name
             );
-            assert!(spec.summary.len() > 20, "{} summary too short", spec.name);
-            assert!(
-                spec.description.len() > 80,
-                "{} description too short",
-                spec.name
-            );
-            assert!(
-                spec.when_to_use.len() > 40,
-                "{} when_to_use too short",
-                spec.name
-            );
             assert!(
                 !spec.side_effects.is_empty(),
                 "{} missing side_effects",

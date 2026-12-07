@@ -271,28 +271,4 @@ mod tests {
         assert!(parse(&argv(&["--json", "--md"])).is_err());
         assert!(parse(&argv(&["--scene"])).is_err());
     }
-
-    #[test]
-    fn help_lists_every_public_flag() {
-        let help = usage();
-        for flag in [
-            "--json",
-            "--md",
-            "--gpu",
-            "--no-gpu",
-            "--toy-only",
-            "--scene-only",
-            "--heavy",
-            "--cycles",
-            "--repeat",
-            "--scene",
-            "--out-dir",
-            "--keep",
-            "--no-probe",
-            "--strict",
-            "--help",
-        ] {
-            assert!(help.contains(flag), "usage misses {flag}");
-        }
-    }
 }

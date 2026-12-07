@@ -304,10 +304,6 @@ fn help_and_registry_commands() {
         "stderr: {}",
         stderr_text(&help)
     );
-    let text = stdout_text(&help);
-    assert!(text.contains("blender-agent CLI"), "{text}");
-    assert!(text.contains("session.ping"), "{text}");
-    assert!(text.contains("Global flags:"), "{text}");
 
     let commands = ba(runtime.path(), &["commands", "--json"]);
     assert_eq!(

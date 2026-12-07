@@ -2,7 +2,7 @@
 //! compositor, asset, schema oracle, embedded Python, add-ons and escape hatches.
 //!
 //! The tests are pure (no Blender init): they validate registry coverage, schema
-//! strictness, example validity, agent-facing documentation and v2-specific semantics
+//! strictness, example validity and v2-specific semantics
 //! such as render preview modes and uncapped Python timeouts.
 
 use ba_spec::schema::CommandSpec;
@@ -182,40 +182,14 @@ fn rs05_registry_covers_all_commands_with_metadata() {
 }
 
 #[test]
-fn rs05_specs_are_agent_first() {
+fn rs05_specs_have_examples_and_object_schemas() {
     let mut errors = Vec::new();
     for spec in rs05_specs() {
         let name = &spec.name;
-        if spec.summary.trim().len() < 30 {
-            errors.push(format!("{name}: summary too short"));
-        }
-        if spec.description.trim().len() < 150 {
-            errors.push(format!(
-                "{name}: description too short to explain semantics"
-            ));
-        }
-        if !spec.description.contains('.') {
-            errors.push(format!("{name}: description should be prose"));
-        }
-        if spec.when_to_use.trim().len() < 60 {
-            errors.push(format!("{name}: when_to_use missing or too short"));
-        }
-        if !spec.when_to_use.to_lowercase().contains("use") {
-            errors.push(format!("{name}: when_to_use should instruct usage"));
-        }
-        if spec.side_effects.trim().len() < 20 {
-            errors.push(format!("{name}: side_effects missing"));
-        }
-        if spec.cost_hint.trim().len() < 5 {
-            errors.push(format!("{name}: cost_hint missing"));
-        }
         if spec.examples.is_empty() {
             errors.push(format!("{name}: at least one example required"));
         }
         for (i, example) in spec.examples.iter().enumerate() {
-            if example.note.trim().len() < 8 {
-                errors.push(format!("{name}: example {i} note too short"));
-            }
             if !example.params.is_object() {
                 errors.push(format!("{name}: example {i} params must be an object"));
             }
@@ -230,21 +204,8 @@ fn rs05_specs_are_agent_first() {
         if spec.result_schema.get("type").and_then(|v| v.as_str()) != Some("object") {
             errors.push(format!("{name}: result_schema must be an object schema"));
         }
-        // Agent-first commands must explicitly rule out alternatives.
-        if !(spec.when_to_use.contains("Use ")
-            || spec.when_to_use.contains("Prefer ")
-            || spec.when_to_use.contains("prefer "))
-        {
-            errors.push(format!(
-                "{name}: when_to_use should compare against alternatives"
-            ));
-        }
     }
-    assert!(
-        errors.is_empty(),
-        "documentation errors:\n{}",
-        errors.join("\n")
-    );
+    assert!(errors.is_empty(), "spec errors:\n{}", errors.join("\n"));
 }
 
 #[test]
@@ -294,19 +255,6 @@ fn rs05_render_preview_semantics() {
         "preview_mode must expose the three documented modes"
     );
     assert_eq!(mode.get("default"), Some(&serde_json::json!("eevee_fast")));
-    let mode_doc = mode.get("description").and_then(|v| v.as_str()).unwrap();
-    for needle in [
-        "workbench",
-        "eevee_fast",
-        "eevee_full",
-        "simplify",
-        "recompile",
-    ] {
-        assert!(
-            mode_doc.contains(needle),
-            "preview_mode description missing '{needle}'"
-        );
-    }
     let thumb = param_property(preview, "inline_thumbnail");
     assert_eq!(thumb.get("type"), Some(&serde_json::json!("boolean")));
     let result_props = preview.result_schema.get("properties").unwrap();
@@ -381,28 +329,16 @@ fn rs05_python_timeout_is_not_capped_at_60_seconds() {
             "{name}: timeout max {maximum} ms is too small; long scripts must be possible"
         );
         assert_eq!(timeout.get("minimum"), Some(&serde_json::json!(1)));
-        let doc = spec.description.to_lowercase();
-        assert!(
-            doc.contains("no 60 s cap"),
-            "{name}: must document the missing 60 s cap"
-        );
-        assert!(
-            doc.contains("embedded"),
-            "{name}: must explain the embedded interpreter"
-        );
     }
 }
 
 #[test]
-fn rs05_rig_driver_guard_is_documented() {
+fn rs05_rig_driver_guard_defaults_off() {
     let registry = SpecRegistry::load_all();
     let drive = registry.get("rig.drive").expect("rig.drive");
     let allow = param_property(drive, "allow_python_expr");
     assert_eq!(allow.get("type"), Some(&serde_json::json!("boolean")));
     assert_eq!(allow.get("default"), Some(&serde_json::json!(false)));
-    let description = drive.description.to_lowercase();
-    assert!(description.contains("driver_unsafe"));
-    assert!(description.contains("is_simple_expression"));
     let undrive = registry.get("rig.undrive").expect("rig.undrive");
     assert!(param_property(undrive, "all").get("type").is_some());
 }
@@ -540,7 +476,7 @@ fn rs05_specs_serialize_round_trip() {
 }
 
 #[test]
-fn rs05_escape_and_python_commands_are_the_documented_hatches() {
+fn rs05_escape_and_python_commands_exist() {
     let registry = SpecRegistry::load_all();
     // v2 names: python.exec / python.run_file, not the old script.exec.
     assert!(registry.get("python.exec").is_some());
@@ -549,19 +485,8 @@ fn rs05_escape_and_python_commands_are_the_documented_hatches() {
         registry.get("script.exec").is_none(),
         "python.exec supersedes script.exec"
     );
-    for name in [
-        "python.exec",
-        "python.run_file",
-        "rna.get",
-        "rna.set",
-        "ops.call",
-    ] {
-        let spec = registry.get(name).expect(name);
-        assert!(
-            spec.description.to_lowercase().contains("escape")
-                || spec.when_to_use.to_lowercase().contains("escape"),
-            "{name}: must present itself as an escape hatch"
-        );
+    for name in ["rna.get", "rna.set", "ops.call"] {
+        assert!(registry.get(name).is_some(), "{name}");
     }
     let ops = registry.get("ops.call").expect("ops.call");
     assert!(

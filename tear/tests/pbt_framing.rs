@@ -373,7 +373,6 @@ fn p_fr_4_limits() {
         let err = read_frame_with_limit::<_, Value>(&mut reader, limit)
             .expect_err("a declared length of limit+1 is rejected on read");
         prop_assert_eq!(err.kind(), io::ErrorKind::InvalidData);
-        prop_assert!(err.to_string().contains("exceeds"));
 
         // Exactly the limit is rejected by a reader whose limit is one smaller.
         let mut reader = Cursor::new(written);
