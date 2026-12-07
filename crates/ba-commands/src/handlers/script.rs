@@ -1243,21 +1243,26 @@ return { step };
     fn import_fn(loader: Arc<crate::handlers::script_modules::Loader>) -> HostFunction {
         use crate::handlers::script_modules::{MODULES_GLOBAL, load};
         HostFunction::direct(move |ctx, args| {
-            let key = ctx
+            let raw = ctx
                 .text(args.get(0))
                 .map(|t| t.into_owned())
                 .unwrap_or_default();
+            let canonical = match loader.roots.confine(std::path::Path::new(&raw)) {
+                Ok(path) => path,
+                Err(message) => return Err(ctx.error(&format!("import failed: {message}"))),
+            };
+            let key = canonical.to_string_lossy().into_owned();
             let memo = ctx.get_global(MODULES_GLOBAL)?;
             let have = ctx.get(memo, &key)?;
             if !have.is_undefined() {
                 if ctx.text(have).as_deref() == Some(LOADING) {
-                    let name = loader.roots.display(std::path::Path::new(&key));
+                    let name = loader.roots.display(&canonical);
                     return Err(ctx.error(&format!("import cycle through {name}")));
                 }
                 return Ok(have);
             }
             let module = match load(
-                std::path::Path::new(&key),
+                &canonical,
                 &loader.roots,
                 loader.max_source_bytes,
                 &loader.stats,

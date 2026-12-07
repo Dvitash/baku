@@ -234,3 +234,47 @@ fn the_entry_file_imports_next_to_it_and_names_itself_in_errors() {
         let _ = fs::remove_dir_all(&root);
     });
 }
+
+#[test]
+fn direct_ba_import_cannot_escape_module_paths() {
+    shared_engine(false, |eng| {
+        let mut s = Session::new(eng);
+        let root = temp_dir("ba-import-escape");
+        let allowed = root.join("allowed");
+        let outside = root.join("outside.js");
+        fs::create_dir_all(&allowed).unwrap();
+        fs::write(&outside, "export const secret = 'leaked';\n").unwrap();
+        let code = format!("return __ba_import({:?});", outside.to_string_lossy());
+
+        // Without module_paths configured, direct __ba_import is refused.
+        let err = s.call("script.run", json!({"code": code})).unwrap_err();
+        assert!(err.message.contains("no module paths"), "{err:?}");
+
+        // With module_paths configured, outside paths and non-existent paths give the same refusal.
+        let err_outside = s
+            .call(
+                "script.run",
+                json!({"code": code, "module_paths": [allowed]}),
+            )
+            .unwrap_err();
+        assert!(
+            err_outside.message.contains("outside the module paths"),
+            "{err_outside:?}"
+        );
+        let missing = root.join("does-not-exist.js");
+        let err_missing = s
+            .call(
+                "script.run",
+                json!({
+                    "code": format!("return __ba_import({:?});", missing.to_string_lossy()),
+                    "module_paths": [allowed],
+                }),
+            )
+            .unwrap_err();
+        assert!(
+            err_missing.message.contains("outside the module paths"),
+            "{err_missing:?}"
+        );
+        let _ = fs::remove_dir_all(&root);
+    });
+}

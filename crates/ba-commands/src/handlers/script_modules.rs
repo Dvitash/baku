@@ -55,6 +55,23 @@ impl Roots {
             .map(|rel| rel.to_string_lossy().replace('\\', "/"))
             .unwrap_or_else(|| path.to_string_lossy().into_owned())
     }
+
+    /// Verify `path` names an existing file inside one of these module roots, returning its
+    /// canonical path. Refuses when no roots are configured or the path escapes all of them.
+    pub fn confine(&self, path: &Path) -> Result<PathBuf, String> {
+        if self.0.is_empty() {
+            return Err(
+                "no module paths are configured (script.run module_paths or config.script_module_paths)"
+                    .to_string(),
+            );
+        }
+        let canonical = std::fs::canonicalize(path)
+            .map_err(|_| "module resolves outside the module paths and is refused".to_string())?;
+        if !self.0.iter().any(|root| canonical.starts_with(root)) {
+            return Err("module resolves outside the module paths and is refused".to_string());
+        }
+        Ok(canonical)
+    }
 }
 
 /// Resolve `spec` imported from `from` (None: the program). `Ok(None)`: not a module file (a
@@ -336,6 +353,8 @@ pub fn load(
     max_source_bytes: usize,
     stats: &Mutex<Stats>,
 ) -> Result<CompiledModule, String> {
+    let canonical = roots.confine(path)?;
+    let path = canonical.as_path();
     let name = roots.display(path);
     let meta = std::fs::metadata(path).map_err(|e| format!("{name}: {e}"))?;
     let (size, modified) = (meta.len(), meta.modified().ok());
