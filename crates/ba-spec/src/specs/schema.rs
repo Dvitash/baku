@@ -98,7 +98,7 @@ fn search_item_schema() -> Value {
             "description": {"type": "string"},
             "headless_safe": {
                 "type": "boolean",
-                "description": "Operator only: whether op.poll() succeeded in this headless session."
+                "description": "Operators only: whether op.poll() succeeded in this headless session."
             },
             "sockets_preview": {
                 "type": "object",
@@ -119,18 +119,17 @@ pub fn specs() -> Vec<CommandSpec> {
         CommandSpec {
             name: "schema.search".into(),
             category: "schema".into(),
-            summary: "Search Blender's RNA structs, operators, node types, modifiers and constraints by keyword. Use schema.describe on a result for full detail.".into(),
-            description: "Searches a lazily-built, per-session cached index of the live Blender API: every bpy.types RNA struct, every bpy.ops operator (tagged with headless_safe from op.poll()), every instantiable Shader/Geometry/Compositor/Function node type with its live socket names, plus all modifiers and constraints. Matches are ranked (exact id > id prefix > name prefix > substring > description) and returned compactly. The index is built once on the first call and reused for the rest of the daemon's life, so index_build_ms is 0 on cached calls and index_cached is true. Use schema.describe to expand one result into its full typed properties, parameters or sockets.".into(),
-            when_to_use: "Use when you do not know the exact Blender identifier for a property, operator, node type, modifier or constraint. Use schema.describe once you have an id, and rna.get/rna.set for direct property access on known paths.".into(),
-            side_effects: "None. The first call builds and caches the index in memory; later calls read it.".into(),
-            cost_hint: "The first call builds an index; later calls are cheap.".into(),
+            summary: "Searches the live Blender API — bpy.types structs, operators, node types, modifiers, constraints — by keyword. Use schema.describe to expand one result.".into(),
+            description: "Index covers every bpy.types RNA struct, every bpy.ops operator, every instantiable Shader/Geometry/Compositor/Function node type with live socket names, all modifiers and constraints.\nBuilt lazily on first call, then cached per session.\nRanking: exact id > id prefix > name prefix > substring > description.\nUse rna.get/rna.set for direct property access on a known path.".into(),
+            side_effects: "".into(),
+            cost_hint: "First call builds the index; later calls are cheap.".into(),
             params_schema: json!({
                 "type": "object",
                 "properties": {
                     "query": {
                         "type": "string",
                         "minLength": 1,
-                        "description": "Case-insensitive search text. Multiple words must all match."
+                        "description": "Case-insensitive search text; every whitespace-separated word must match."
                     },
                     "category": {
                         "type": "string",
@@ -141,14 +140,14 @@ pub fn specs() -> Vec<CommandSpec> {
                     "headless_only": {
                         "type": "boolean",
                         "default": false,
-                        "description": "Drop operators whose poll() fails in this headless session. Non-operator items are unaffected because they have no poll()."
+                        "description": "Drop operators whose poll() fails in this headless session; non-operator items are unaffected."
                     },
                     "limit": {
                         "type": "integer",
                         "minimum": 1,
                         "maximum": 100,
                         "default": 20,
-                        "description": "Maximum number of ranked matches to return."
+                        "description": "Maximum ranked matches returned."
                     }
                 },
                 "required": ["query"],
@@ -158,11 +157,11 @@ pub fn specs() -> Vec<CommandSpec> {
                 "type": "object",
                 "properties": {
                     "query": {"type": "string"},
-                    "category": {"type": "string", "description": "Category filter used for this search ('all' when unrestricted)."},
+                    "category": {"type": "string"},
                     "total_matches": {"type": "integer", "description": "Matches before limit is applied."},
-                    "index_build_ms": {"type": "number", "description": "Milliseconds spent building the index during this call (0 when cached)."},
+                    "index_build_ms": {"type": "number", "description": "Time spent building the index during this call; 0 when cached."},
                     "index_cached": {"type": "boolean"},
-                    "blender_version": {"type": "string", "description": "Blender version whose API was indexed."},
+                    "blender_version": {"type": "string", "description": "Version whose API was indexed."},
                     "items": {"type": "array", "items": search_item_schema()}
                 },
                 "required": ["query", "category", "total_matches", "index_build_ms", "index_cached", "blender_version", "items"],
@@ -193,23 +192,22 @@ pub fn specs() -> Vec<CommandSpec> {
         CommandSpec {
             name: "schema.describe".into(),
             category: "schema".into(),
-            summary: "Describe one RNA struct, operator, node type, modifier or constraint: properties, types, enum values and ranges. Use schema.search first to find the id.".into(),
-            description: "Returns the exact typed schema for one API item. Structs, modifiers and constraints return their full property list (type, subtype, readonly, animatable, min/max, enum values, fixed pointer type, whether inherited) and functions. Operators return every parameter with type, default, enum and min/max plus headless_safe/poll_error. Node types return dynamically instantiated input/output sockets with identifiers and default values. The kind is auto-detected from the id unless kind is given explicitly. Unknown ids return NOT_FOUND with close matches so an agent can recover without guessing.".into(),
-            when_to_use: "Use after schema.search to learn exact property names, enum choices, ranges and socket names before rna.set, ops.call or nodegraph.apply. Prefer this over trial-and-error calls that fail validation.".into(),
-            side_effects: "None; reads the cached oracle index and instantiates a temporary node for socket inspection.".into(),
-            cost_hint: "Cheap once the index is built.".into(),
+            summary: "Describes one RNA struct, operator, node type, modifier or constraint: properties, parameters or sockets with types, enum values and ranges. Use schema.search to find the id.".into(),
+            description: "struct/modifier/constraint -> properties and functions; operator -> parameters, headless_safe, poll_error; node -> inputs/outputs.\nNode sockets are read from a temporarily instantiated node.\nUnknown id -> NOT_FOUND with close matches.\nRead before rna.set, ops.call or nodegraph.apply.".into(),
+            side_effects: "".into(),
+            cost_hint: "Cheap once the oracle index is built.".into(),
             params_schema: json!({
                 "type": "object",
                 "properties": {
                     "id": {
                         "type": "string",
                         "minLength": 1,
-                        "description": "RNA struct identifier, operator id ('mesh.primitive_cube_add'), node class name ('ShaderNodeBsdfPrincipled') or modifier/constraint name."
+                        "description": "RNA struct identifier, operator id, node class name, or modifier/constraint name."
                     },
                     "kind": {
                         "type": "string",
                         "enum": KINDS,
-                        "description": "Optional explicit kind; auto-detected when omitted."
+                        "description": "Disambiguates the id; auto-detected from the id when omitted."
                     }
                 },
                 "required": ["id"],
@@ -223,10 +221,10 @@ pub fn specs() -> Vec<CommandSpec> {
                     "name": {"type": "string"},
                     "description": {"type": "string"},
                     "blender_version": {"type": "string"},
-                    "base": {"type": ["string", "null"], "description": "Base RNA struct for structs/modifiers/constraints."},
+                    "base": {"type": ["string", "null"], "description": "Base RNA struct, for struct/modifier/constraint kinds."},
                     "properties": {"type": "array", "items": property_schema()},
                     "functions": {"type": "array", "items": function_schema()},
-                    "parameters": {"type": "array", "items": property_schema(), "description": "Operator parameters with defaults and enum choices."},
+                    "parameters": {"type": "array", "items": property_schema(), "description": "Operator parameters."},
                     "headless_safe": {"type": "boolean"},
                     "poll_error": {"type": ["string", "null"]},
                     "inputs": {"type": "array", "items": socket_schema()},

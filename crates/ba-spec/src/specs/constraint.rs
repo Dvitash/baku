@@ -4,22 +4,22 @@ use serde_json::{Map, Value, json};
 fn evaluated_schema() -> Value {
     json!({
         "type": "object",
-        "description": "Depsgraph-evaluated world transform of the constrained object after the change.",
+        "description": "Depsgraph-evaluated world transform after the change.",
         "properties": {
             "location": {
                 "type": "array",
                 "items": {"type": "number"},
-                "description": "Evaluated world-space translation [x, y, z] in metres."
+                "description": "World-space translation [x, y, z] in metres."
             },
             "rotation_euler": {
                 "type": "array",
                 "items": {"type": "number"},
-                "description": "Evaluated world-space rotation as XYZ Euler radians."
+                "description": "World-space XYZ Euler rotation in radians."
             },
             "matrix_world": {
                 "type": "array",
                 "items": {"type": "array", "items": {"type": "number"}},
-                "description": "Evaluated 4x4 world matrix as nested rows."
+                "description": "4x4 world matrix as nested rows."
             }
         },
         "required": ["location", "rotation_euler", "matrix_world"]
@@ -30,17 +30,17 @@ fn constraint_result_schema() -> Value {
     json!({
         "type": "object",
         "properties": {
-            "object": {"type": "string", "description": "Constrained object name."},
+            "object": {"type": "string"},
             "bone": {"type": ["string", "null"], "description": "Pose bone that owns the constraint, or null for the object."},
-            "pole_target": {"type": ["string", "null"], "description": "IK pole target object (IK only), else null."},
-            "pole_subtarget": {"type": "string", "description": "IK pole target bone (empty when unused)."},
-            "name": {"type": "string", "description": "Constraint name after creation or update."},
+            "pole_target": {"type": ["string", "null"], "description": "IK pole target object; null for non-IK constraints."},
+            "pole_subtarget": {"type": "string", "description": "Empty when unused."},
+            "name": {"type": "string"},
             "type": {"type": "string", "description": "Constraint type identifier, e.g. TRACK_TO."},
-            "target": {"type": ["string", "null"], "description": "Target object name, or null when the constraint has no target."},
-            "subtarget": {"type": "string", "description": "Target bone or sub-data name (empty when unused)."},
-            "influence": {"type": "number", "description": "Constraint influence in 0..1."},
-            "mute": {"type": "boolean", "description": "Whether the constraint is muted."},
-            "index": {"type": "integer", "minimum": 0, "description": "Position of the constraint in the object's stack."},
+            "target": {"type": ["string", "null"], "description": "Null when the constraint has no target."},
+            "subtarget": {"type": "string", "description": "Target bone or sub-data name; empty when unused."},
+            "influence": {"type": "number"},
+            "mute": {"type": "boolean"},
+            "index": {"type": "integer", "minimum": 0, "description": "Position in the object's constraint stack."},
             "count": {"type": "integer", "minimum": 0, "description": "Total number of constraints on the object."},
             "evaluated": evaluated_schema()
         },
@@ -53,11 +53,11 @@ fn common_properties() -> Value {
         "bone": {
             "type": "string",
             "minLength": 1,
-            "description": "Pose bone of the armature object that owns the constraint (IK, DAMPED_TRACK, COPY_ROTATION, ... on a bone); omit for the object's own stack."
+            "description": "Pose bone of the armature object that owns the constraint; omit for the object's own stack."
         },
         "pole_target": {
             "type": ["string", "null"],
-            "description": "IK only: pole target object (an armature for a pole bone); null clears."
+            "description": "IK only: pole target object; an armature for a pole bone. null clears."
         },
         "pole_subtarget": {
             "type": "string",
@@ -65,7 +65,7 @@ fn common_properties() -> Value {
         },
         "target": {
             "type": ["string", "null"],
-            "description": "Target object name. Pass null or an empty string to clear the target."
+            "description": "Target object name; null or empty string clears the target."
         },
         "subtarget": {
             "type": "string",
@@ -75,19 +75,15 @@ fn common_properties() -> Value {
             "type": "number",
             "minimum": 0,
             "maximum": 1,
-            "description": "Blend factor between the unconstrained result (0) and the full constraint (1)."
+            "description": "Blend factor: 0 = unconstrained result, 1 = full constraint."
         },
         "mute": {
             "type": "boolean",
-            "description": "Temporarily disable the constraint without removing it."
+            "description": "Disable the constraint without removing it."
         },
         "props": {
             "type": "object",
-            "description": (
-                "Arbitrary constraint RNA properties keyed by name, e.g. {track_axis: 'TRACK_NEGATIVE_Z', \
-                 up_axis: 'UP_Y'} for TRACK_TO or {use_min_x: true, min_x: 1.5} for LIMIT_LOCATION. \
-                 Datablock-valued properties take a name (objects, actions, ...)."
-            )
+            "description": "Constraint RNA properties keyed by name, e.g. {track_axis: 'TRACK_NEGATIVE_Z', up_axis: 'UP_Y'} for TRACK_TO, {use_min_x: true, min_x: 1.5} for LIMIT_LOCATION. Datablock-valued properties (objects, actions, ...) take a name."
         }
     })
 }
@@ -117,29 +113,9 @@ pub fn specs() -> Vec<CommandSpec> {
         CommandSpec {
             name: "constraint.add".into(),
             category: "constraint".into(),
-            summary: "Add a constraint to an object, optionally with a target, for a live relationship (track, copy, limit). Use object.transform look_at for a one-off aim.".into(),
-            description: (
-                "Creates any Blender object constraint (TRACK_TO, DAMPED_TRACK, LOCKED_TRACK, COPY_LOCATION, \
-                 COPY_ROTATION, COPY_SCALE, COPY_TRANSFORMS, STRETCH_TO, LIMIT_LOCATION, LIMIT_ROTATION, \
-                 LIMIT_DISTANCE, CHILD_OF, FLOOR, SHRINKWRAP, ...) on an object, resolving target and \
-                 subtarget names, setting influence/mute, and applying arbitrary type-specific RNA \
-                 properties from props. Returns the constraint metadata plus the depsgraph-evaluated world \
-                 transform so the caller can verify the effect immediately. Invalid constraint types and \
-                 property names raise VALIDATION_ERROR listing the available choices; missing objects or \
-                 targets raise NOT_FOUND. A name collision leaves the stack untouched and raises \
-                 INVALID_STATE (use constraint.set to update instead)."
-            ).into(),
-            when_to_use: (
-                "Use for live, non-destructive relationships (aiming, copying transforms, limits) that should \
-                 survive edits to either object. Use object.transform look_at for a one-off static aim, \
-                 rig.drive for value-level driver control, and anim.keyframe when the relationship must be \
-                 baked into animation."
-            ).into(),
-            side_effects: (
-                "Appends a constraint to the object's stack and changes its evaluated world transform on the \
-                 next depsgraph update (and therefore renders). Child objects and downstream constraints see \
-                 the new result. Does not modify either object's local transform."
-            ).into(),
+            summary: "Adds an object or pose-bone constraint, optionally targeted, for a live relationship (track, copy, limit). Use object.transform look_at for a one-off aim.".into(),
+            description: "Resolves target/subtarget names, sets influence/mute, then applies props.\nErrors: unknown type or prop name -> VALIDATION_ERROR listing valid choices; missing object or target -> NOT_FOUND; duplicate name -> INVALID_STATE with the stack untouched.\nUse constraint.set to change an existing constraint, rig.drive for driver control, anim.keyframe to bake the relationship.".into(),
+            side_effects: "Appends a constraint to the object's or bone's stack, changing the evaluated world transform of it and its children; local transforms unchanged.".into(),
             cost_hint: "Cheap, plus one scene evaluation.".into(),
             params_schema: params_schema(
                 json!({
@@ -147,9 +123,9 @@ pub fn specs() -> Vec<CommandSpec> {
                     "type": {
                         "type": "string",
                         "minLength": 1,
-                        "description": "Constraint type identifier such as TRACK_TO, DAMPED_TRACK, COPY_LOCATION, COPY_ROTATION, COPY_SCALE, COPY_TRANSFORMS, STRETCH_TO, LIMIT_LOCATION, LIMIT_ROTATION, CHILD_OF, FOLLOW_PATH, SHRINKWRAP, FLOOR or PIVOT."
+                        "description": "Constraint type identifier, e.g. TRACK_TO, DAMPED_TRACK, COPY_TRANSFORMS, STRETCH_TO, LIMIT_ROTATION, CHILD_OF, FOLLOW_PATH, SHRINKWRAP, FLOOR, PIVOT."
                     },
-                    "name": {"type": "string", "minLength": 1, "description": "Optional constraint name; defaults to Blender's generated type name, made unique with a .001-style suffix. An explicit name must be unique on the object: a duplicate is rejected with INVALID_STATE (use constraint.set to update the existing constraint)."}
+                    "name": {"type": "string", "minLength": 1, "description": "Constraint name; must be unique on the object. Defaults to Blender's generated type name with a .001-style suffix."}
                 }),
                 &["object", "type"]
             ),
@@ -172,25 +148,9 @@ pub fn specs() -> Vec<CommandSpec> {
         CommandSpec {
             name: "constraint.set".into(),
             category: "constraint".into(),
-            summary: "Change an existing constraint's target, influence, mute or type-specific properties. Use constraint.add for a new constraint.".into(),
-            description: (
-                "Updates a named constraint already on an object. 'target' resolves an object name and can be \
-                 null or empty to clear the target; 'subtarget' sets the target bone; influence and mute \
-                 control blending; props applies arbitrary constraint RNA properties (enums, numbers, \
-                 booleans, object references). Only supplied keys change. Returns the updated constraint \
-                 metadata plus the depsgraph-evaluated world transform of the constrained object. Missing \
-                 objects, targets or constraint names raise NOT_FOUND; unknown or invalid properties raise \
-                 VALIDATION_ERROR."
-            ).into(),
-            when_to_use: (
-                "Use to retarget, soften or re-tune an existing constraint. Use constraint.add for a new one and \
-                 constraint.remove to delete it; use rna.set only for properties this command does not \
-                 expose."
-            ).into(),
-            side_effects: (
-                "Mutates the constraint and the object's evaluated transform. Changing a target or influence \
-                 affects every dependent child and downstream constraint."
-            ).into(),
+            summary: "Updates target, influence, mute or type-specific properties of an existing constraint. Use constraint.add to create one, constraint.remove to delete it.".into(),
+            description: "Only supplied keys change.\nMissing object, target or constraint name raises NOT_FOUND; unknown or invalid property raises VALIDATION_ERROR.\nUse rna.set for properties this command does not expose.".into(),
+            side_effects: "Mutates the constraint and the evaluated transform of the object and every dependent child and downstream constraint.".into(),
             cost_hint: "Cheap, plus one scene evaluation.".into(),
             params_schema: params_schema(
                 json!({
@@ -217,27 +177,15 @@ pub fn specs() -> Vec<CommandSpec> {
         CommandSpec {
             name: "constraint.remove".into(),
             category: "constraint".into(),
-            summary: "Remove a named constraint from an object. Use constraint.set with mute:true to disable it reversibly.".into(),
-            description: (
-                "Removes a constraint by name from an object. The remaining constraints keep their order and \
-                 the object returns to its unconstrained transform for that slot. Returns the object name, \
-                 the removed constraint name, removed=true and the number of constraints left. A missing \
-                 object or constraint name raises NOT_FOUND."
-            ).into(),
-            when_to_use: (
-                "Use to delete a constraint permanently. Use constraint.set with mute=true to disable it \
-                 reversibly, or toggling influence to 0 when the stack should stay intact."
-            ).into(),
-            side_effects: (
-                "Changes the object's evaluated transform after the next depsgraph update. Does not change the \
-                 object's local transform or any other constraint."
-            ).into(),
+            summary: "Removes a named constraint from an object or pose bone stack. Use constraint.set with mute:true to disable it reversibly.".into(),
+            description: "Remaining constraints keep their order. Missing object or constraint name raises NOT_FOUND.".into(),
+            side_effects: "Changes the object's evaluated transform after the next depsgraph update; local transform and other constraints are untouched.".into(),
             cost_hint: "Cheap, plus one scene evaluation.".into(),
             params_schema: json!({
                 "type": "object",
                 "properties": {
                     "object": {"type": "string", "minLength": 1, "description": "Object that owns the constraint."},
-                    "bone": {"type": "string", "minLength": 1, "description": "Pose bone that owns the constraint; omit for the object's stack."},
+                    "bone": {"type": "string", "minLength": 1, "description": "Pose bone that owns the constraint; omit for the object's own stack."},
                     "name": {"type": "string", "minLength": 1, "description": "Name of the constraint to remove."}
                 },
                 "required": ["object", "name"],
@@ -250,7 +198,7 @@ pub fn specs() -> Vec<CommandSpec> {
                     "bone": {"type": ["string", "null"]},
                     "name": {"type": "string"},
                     "removed": {"type": "boolean"},
-                    "remaining": {"type": "integer", "minimum": 0, "description": "Constraints left on the object."}
+                    "remaining": {"type": "integer", "minimum": 0, "description": "Constraints left on the stack."}
                 },
                 "required": ["object", "name", "removed", "remaining"]
             }),

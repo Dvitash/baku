@@ -14,12 +14,12 @@ fn bone_row() -> Value {
             "name": {"type": "string"},
             "head": vec3("Rest head in armature space."),
             "tail": vec3("Rest tail in armature space."),
-            "roll": {"type": "number", "description": "Roll in radians."},
+            "roll": {"type": "number", "description": "Rest roll in radians."},
             "parent": {"type": ["string", "null"]},
             "connect": {"type": "boolean"},
             "deform": {"type": "boolean"},
             "bbone_segments": {"type": "integer"},
-            "rotation_mode": {"type": "string", "description": "The pose bone's rotation mode."}
+            "rotation_mode": {"type": "string", "description": "Pose bone rotation mode."}
         },
         "required": ["name", "head", "tail", "roll", "parent", "connect", "deform", "bbone_segments", "rotation_mode"],
         "additionalProperties": false
@@ -31,41 +31,40 @@ pub fn specs() -> Vec<CommandSpec> {
         CommandSpec {
             name: "armature.bones".into(),
             category: "armature".into(),
-            summary: "Create, update or remove many bones of an armature in one edit pass: head, tail, roll, parent, connect, deform, inherit scale, B-Bone settings and any other bone or pose-bone property. Use object.create type armature first; constraint.add with bone for IK and tracking.".into(),
-            description: "Edits the armature object's bones without operators, selection or mode switches, in one pass, so ~40 bones cost one call. Each entry names a bone: an existing one is updated (only the fields given), a new one is created (Blender's defaults: deform on, connect off, roll 0). head and tail are in armature space. Bones are created before any is parented, so the list may be in any order and may parent to bones that already exist. parent null unparents. connect true snaps the head to the parent's tail, as in Blender. inherit_scale, bbone_segments, bbone_handle_type_start and bbone_handle_type_end are the EditBone properties of the same names; props sets any other EditBone property by its RNA name (bbone_easein, bbone_custom_handle_start / bbone_custom_handle_end take a bone name, envelope_distance, use_inherit_rotation, ...), and pose_props any PoseBone property (ik_stretch, lock_ik_x, custom_shape by object name, ...). rotation_mode sets the pose bone's rotation mode, deforming or not. remove deletes bones first (their children are reparented to their parent). Any error (an unknown parent, a cycle, an unknown property) leaves the armature unchanged. Drivers on pose bones and their constraints go through rig.drive on the armature object (pose.bones[\"thigh.L\"].ik_stretch).".into(),
-            when_to_use: "Use to build or edit a rig's bones. Use armature.inspect to read them back, constraint.add with bone for pose-bone constraints, object.set parent_bone to parent an object to a bone, and modifier.add ARMATURE with mesh.vertex_groups to skin a mesh.".into(),
-            side_effects: "Changes the armature's rest bones and rebuilds its pose; pose-bone transforms and constraints of kept bones stay. The scene is marked dirty.".into(),
-            cost_hint: "Cheap: one edit pass for the whole list.".into(),
+            summary: "Create, update or remove bones of an armature in one edit pass, including any EditBone or PoseBone property. Use armature.inspect to read bones back and object.set parent_bone to parent an object to a bone.".into(),
+            description: "Existing bones update only the fields given; pose transforms and constraints of kept bones survive.\nAll bones are created before any parenting: list order is free, parents may be new or pre-existing.\nAny error (unknown parent, cycle, unknown property) leaves the armature unchanged.\nArmature object: object.create type armature first. Pose-bone constraints: constraint.add with bone. Pose-bone drivers: rig.drive on the armature object. Skinning: modifier.add ARMATURE plus mesh.vertex_groups.".into(),
+            side_effects: "Replaces the armature's rest bones, rebuilds its pose and marks the scene dirty.".into(),
+            cost_hint: "Cheap.".into(),
             params_schema: json!({
                 "type": "object",
                 "properties": {
                     "object": {"type": "string", "minLength": 1, "description": "Armature object."},
                     "bones": {
                         "type": "array",
-                        "description": "Bones to create or update.",
+                        "description": "Bone entries to create or update.",
                         "items": {
                             "type": "object",
                             "properties": {
                                 "name": {"type": "string", "minLength": 1},
-                                "head": vec3("Head in armature space (required for a new bone)."),
-                                "tail": vec3("Tail in armature space (required for a new bone)."),
-                                "roll": {"type": "number", "description": "Roll in radians (new bones: 0)."},
-                                "parent": {"type": ["string", "null"], "description": "Parent bone, or null for none."},
-                                "connect": {"type": "boolean", "description": "Connect to the parent: the head snaps to the parent's tail."},
-                                "deform": {"type": "boolean", "description": "Deform meshes through the ARMATURE modifier (new bones: true)."},
-                                "inherit_scale": {"type": "string", "enum": ["FULL", "FIX_SHEAR", "ALIGNED", "AVERAGE", "NONE", "NONE_LEGACY"], "description": "How the bone inherits its parent's scale."},
+                                "head": vec3("Head position in armature space; required for a new bone."),
+                                "tail": vec3("Tail position in armature space; required for a new bone."),
+                                "roll": {"type": "number", "default": 0, "description": "Rest roll in radians."},
+                                "parent": {"type": ["string", "null"], "description": "Parent bone name; null unparents."},
+                                "connect": {"type": "boolean", "description": "Snap the head to the parent's tail and connect to it (new bones: false)."},
+                                "deform": {"type": "boolean", "default": true, "description": "Whether the bone deforms meshes through the ARMATURE modifier."},
+                                "inherit_scale": {"type": "string", "enum": ["FULL", "FIX_SHEAR", "ALIGNED", "AVERAGE", "NONE", "NONE_LEGACY"], "description": "How the bone inherits the parent's scale."},
                                 "bbone_segments": {"type": "integer", "minimum": 1, "maximum": 32},
                                 "bbone_handle_type_start": {"type": "string", "enum": ["AUTO", "ABSOLUTE", "RELATIVE", "TANGENT"]},
                                 "bbone_handle_type_end": {"type": "string", "enum": ["AUTO", "ABSOLUTE", "RELATIVE", "TANGENT"]},
-                                "rotation_mode": {"type": "string", "enum": ["QUATERNION", "XYZ", "XZY", "YXZ", "YZX", "ZXY", "ZYX", "AXIS_ANGLE"], "description": "The pose bone's rotation mode."},
-                                "props": {"type": "object", "description": "Other EditBone properties by RNA name; bone pointers take a bone name."},
-                                "pose_props": {"type": "object", "description": "PoseBone properties by RNA name; datablock pointers take a name."}
+                                "rotation_mode": {"type": "string", "enum": ["QUATERNION", "XYZ", "XZY", "YXZ", "YZX", "ZXY", "ZYX", "AXIS_ANGLE"], "description": "Pose bone rotation mode."},
+                                "props": {"type": "object", "description": "Any other EditBone property by RNA name (bbone_easein, envelope_distance, use_inherit_rotation); bone pointers such as bbone_custom_handle_start and bbone_custom_handle_end take a bone name."},
+                                "pose_props": {"type": "object", "description": "Any PoseBone property by RNA name (ik_stretch, lock_ik_x); datablock pointers such as custom_shape take an object name."}
                             },
                             "required": ["name"],
                             "additionalProperties": false
                         }
                     },
-                    "remove": {"type": "array", "items": {"type": "string"}, "description": "Bones to delete before the others are applied."}
+                    "remove": {"type": "array", "items": {"type": "string"}, "description": "Bone names deleted before the rest of the pass; their children are reparented to their parent."}
                 },
                 "required": ["object"],
                 "additionalProperties": false
@@ -77,7 +76,7 @@ pub fn specs() -> Vec<CommandSpec> {
                     "created": {"type": "array", "items": {"type": "string"}},
                     "updated": {"type": "array", "items": {"type": "string"}},
                     "removed": {"type": "array", "items": {"type": "string"}},
-                    "bones": {"type": "integer", "minimum": 0, "description": "Bones in the armature afterwards."}
+                    "bones": {"type": "integer", "minimum": 0, "description": "Bone count in the armature afterwards."}
                 },
                 "required": ["object", "created", "updated", "removed", "bones"],
                 "additionalProperties": false
@@ -107,16 +106,15 @@ pub fn specs() -> Vec<CommandSpec> {
         CommandSpec {
             name: "armature.inspect".into(),
             category: "armature".into(),
-            summary: "List an armature's bones with rest head, tail, roll, parent, connect, deform, B-Bone segments and pose rotation mode. Use armature.bones to change them; scene.object_inspect for the object.".into(),
-            description: "Reads the armature's rest bones (armature space) in hierarchy order, optionally only the named ones, and each pose bone's rotation mode. Read-only.".into(),
-            when_to_use: "Use to check a rig after armature.bones or to find bone names for constraints, drivers and parent_bone.".into(),
-            side_effects: "None.".into(),
+            summary: "Lists an armature's bones with rest head, tail, roll, parent, connect, deform, B-Bone segments and pose rotation mode. Use armature.bones to change them.".into(),
+            description: "Rest bone data is read in armature space, in hierarchy order.\nUse scene.object_inspect for the armature object itself.".into(),
+            side_effects: "".into(),
             cost_hint: "Cheap.".into(),
             params_schema: json!({
                 "type": "object",
                 "properties": {
                     "object": {"type": "string", "minLength": 1, "description": "Armature object."},
-                    "bones": {"type": "array", "items": {"type": "string"}, "description": "Only these bones (default all)."}
+                    "bones": {"type": "array", "items": {"type": "string"}, "description": "Restrict output to these bone names. Defaults to all bones."}
                 },
                 "required": ["object"],
                 "additionalProperties": false

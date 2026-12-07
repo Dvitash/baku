@@ -22,9 +22,9 @@ fn color_schema(description: &str) -> Value {
 fn principled_result() -> Value {
     json!({
         "type": "object",
-        "description": "Final Principled BSDF values after the update; a compact result lists only those that differ from the BSDF's defaults.",
+        "description": "Final Principled BSDF values after the update.",
         "properties": {
-            "base_color": {"type": "array", "items": {"type": "number"}, "minItems": 4, "maxItems": 4, "description": "Linear RGBA base colour."},
+            "base_color": {"type": "array", "items": {"type": "number"}, "minItems": 4, "maxItems": 4, "description": "Linear RGBA."},
             "metallic": {"type": "number"},
             "roughness": {"type": "number"},
             "ior": {"type": "number"},
@@ -32,7 +32,7 @@ fn principled_result() -> Value {
             "subsurface_weight": {"type": "number"},
             "subsurface_scale": {"type": "number"},
             "coat_weight": {"type": "number"},
-            "emission_color": {"type": "array", "items": {"type": "number"}, "minItems": 4, "maxItems": 4, "description": "Linear RGBA emission colour."},
+            "emission_color": {"type": "array", "items": {"type": "number"}, "minItems": 4, "maxItems": 4, "description": "Linear RGBA."},
             "emission_strength": {"type": "number"}
         },
         "required": ["base_color"]
@@ -45,10 +45,10 @@ fn bump_result() -> Value {
         "description": "State of the material's procedural bump chain.",
         "properties": {
             "enabled": {"type": "boolean"},
-            "strength": {"type": ["number", "null"], "description": "Bump strength, or null when disabled."},
-            "source": {"type": ["string", "null"], "enum": ["noise", "voronoi", null], "description": "Procedural source feeding the Bump node."},
-            "scale": {"type": ["number", "null"], "description": "Texture scale, or null when disabled."},
-            "detail": {"type": ["number", "null"], "description": "Noise detail, or null when disabled."}
+            "strength": {"type": ["number", "null"], "description": "Null when disabled."},
+            "source": {"type": ["string", "null"], "enum": ["noise", "voronoi", null], "description": "Procedural source feeding the Bump node; null when disabled."},
+            "scale": {"type": ["number", "null"], "description": "Texture scale; null when disabled."},
+            "detail": {"type": ["number", "null"], "description": "Noise detail; null when disabled."}
         },
         "required": ["enabled", "strength", "source", "scale", "detail"]
     })
@@ -59,57 +59,38 @@ pub fn specs() -> Vec<CommandSpec> {
         CommandSpec {
             name: "material.create".into(),
             category: "material".into(),
-            summary: "Create or update a Principled BSDF material from shorthand values (colour, roughness, metallic, emission, bump, ...), optionally assigning it. Use nodegraph.apply for custom shader graphs.".into(),
-            description: (
-                "Creates a material, or updates the existing material with the same name, by driving a \
-                 Principled BSDF node directly in its node tree. Only explicitly supplied parameters change \
-                 on an existing material, so repeated calls are idempotent. Procedural bump shorthand builds \
-                 a Noise Texture -> Bump (or Voronoi Texture -> Bump) chain into the Principled Normal input; \
-                 supplying noise_scale, noise_detail or voronoi_scale enables it with a default strength of \
-                 0.2. There are no look presets: every value is explicit. Numeric colours are linear \
-                 scene-referred RGB/RGBA; hex strings are sRGB and are converted to linear. When alpha < 1 \
-                 the material switches to blended transparency. Optional 'objects' assigns the material \
-                 to slot 0 of those objects. For full node-graph control use nodegraph.apply instead."
-            ).into(),
-            when_to_use: (
-                "Use for the common case of one shaded surface with Principled controls. Use \
-                 nodegraph.apply for custom shader graphs beyond Principled/bump, and material.assign to \
-                 attach an existing material to an object or specific faces."
-            ).into(),
-            side_effects: (
-                "Creates or mutates the named material datablock and its node tree, and with 'objects' changes \
-                 slot 0 of the listed objects. Existing links to the material see the new shading immediately \
-                 on the next depsgraph/render evaluation."
-            ).into(),
+            summary: "Create or update a Principled BSDF material from shorthand values (colour, roughness, metallic, emission, bump), optionally assigning it. Use nodegraph.apply for custom shader graphs.".into(),
+            description: "Only explicitly supplied parameters change on an existing material of the same name.\nNumeric colours are linear scene-referred; hex strings are sRGB and converted to linear.\nnoise_scale, noise_detail or voronoi_scale build a Noise or Voronoi Texture -> Bump chain into the Principled Normal input, at strength 0.2 unless bump_strength is given.\nUse material.assign to attach an existing material to an object or to specific faces.".into(),
+            side_effects: "Creates or mutates the named material datablock and its node tree, and with 'objects' sets slot 0 of the listed objects.".into(),
             cost_hint: "Cheap.".into(),
             params_schema: json!({
                 "type": "object",
                 "properties": {
-                    "detail": crate::detail_param("principled lists only values that differ from the Principled BSDF's defaults, bump only when enabled, and an empty objects list is left out."),
+                    "detail": crate::detail_param("principled values equal to the Principled BSDF defaults, bump unless enabled, and an empty objects list."),
                     "name": {"type": "string", "minLength": 1, "description": "Material datablock name."},
-                    "base_color": color_schema("Base colour as linear [r, g, b] or [r, g, b, a] in 0..1, or an sRGB hex string such as '#ff6600'."),
-                    "roughness": {"type": "number", "minimum": 0.0, "maximum": 1.0, "description": "Surface roughness, 0 = mirror and 1 = fully diffuse."},
-                    "metallic": {"type": "number", "minimum": 0.0, "maximum": 1.0, "description": "Metallic weight, 0 = dielectric and 1 = metal."},
-                    "ior": {"type": "number", "minimum": 0.0, "maximum": 1000.0, "description": "Index of refraction for dielectrics (default 1.45)."},
-                    "alpha": {"type": "number", "minimum": 0.0, "maximum": 1.0, "description": "Opacity, 0 = transparent and 1 = opaque; values below 1 enable blended transparency."},
+                    "base_color": color_schema("Base colour as linear RGB/RGBA in 0..1, or an sRGB hex string such as '#ff6600'."),
+                    "roughness": {"type": "number", "minimum": 0.0, "maximum": 1.0, "description": "Surface roughness; 0 is mirror."},
+                    "metallic": {"type": "number", "minimum": 0.0, "maximum": 1.0, "description": "Metallic weight; 1 is metal."},
+                    "ior": {"type": "number", "minimum": 0.0, "maximum": 1000.0, "default": 1.45, "description": "Index of refraction for dielectrics."},
+                    "alpha": {"type": "number", "minimum": 0.0, "maximum": 1.0, "description": "Opacity; below 1 switches the material to blended transparency."},
                     "subsurface_weight": {"type": "number", "minimum": 0.0, "maximum": 1.0, "description": "Subsurface scattering weight."},
                     "subsurface_scale": {"type": "number", "minimum": 0.0, "description": "Subsurface radius scale in metres."},
                     "coat_weight": {"type": "number", "minimum": 0.0, "maximum": 1.0, "description": "Clear-coat layer weight."},
                     "emission_color": color_schema("Emission colour as linear RGBA in 0..1, or an sRGB hex string."),
-                    "emission_strength": {"type": "number", "minimum": 0.0, "description": "Emission strength, typically 0 for non-emissive surfaces and > 1 for bright emitters."},
+                    "emission_strength": {"type": "number", "minimum": 0.0, "description": "Emission strength of the Principled emission input."},
                     "bump_strength": {
                         "type": "number",
                         "minimum": 0.0,
                         "maximum": 10.0,
-                        "description": "Procedural bump strength; 0 removes the bump chain, omit to preserve the current chain."
+                        "description": "Procedural bump strength; 0 removes the bump chain, omit to keep the current chain."
                     },
-                    "noise_scale": {"type": "number", "exclusiveMinimum": 0.0, "description": "Noise texture scale in cycles per metre; implies a noise bump with default strength 0.2."},
-                    "noise_detail": {"type": "number", "minimum": 0.0, "maximum": 16.0, "description": "Noise texture detail (fractal octaves); implies a noise bump."},
+                    "noise_scale": {"type": "number", "exclusiveMinimum": 0.0, "description": "Noise texture scale in cycles per metre; enables a noise bump."},
+                    "noise_detail": {"type": "number", "minimum": 0.0, "maximum": 16.0, "description": "Noise texture fractal octaves; enables a noise bump."},
                     "voronoi_scale": {"type": "number", "exclusiveMinimum": 0.0, "description": "Voronoi cellular bump scale in cycles per metre; takes precedence over the noise bump."},
                     "objects": {
                         "type": "array",
                         "items": {"type": "string", "minLength": 1},
-                        "description": "Object names that should use this material in slot 0."
+                        "description": "Object names to receive this material in slot 0."
                     }
                 },
                 "required": ["name"],
@@ -120,7 +101,7 @@ pub fn specs() -> Vec<CommandSpec> {
                 "properties": {
                     "name": {"type": "string"},
                     "created": {"type": "boolean", "description": "True when the material did not exist before."},
-                    "node_count": {"type": "integer", "description": "Number of nodes in the material's node tree."},
+                    "node_count": {"type": "integer", "description": "Nodes in the material's node tree."},
                     "objects": {"type": "array", "items": {"type": "string"}, "description": "Objects that received the material in slot 0."},
                     "principled": principled_result(),
                     "bump": bump_result()
@@ -168,42 +149,26 @@ pub fn specs() -> Vec<CommandSpec> {
         CommandSpec {
             name: "material.assign".into(),
             category: "material".into(),
-            summary: "Assign an existing material to an object's slot, optionally to specific faces only. Use material.create with 'objects' when creating the material in the same step.".into(),
-            description: (
-                "Assigns an existing material datablock to an object's material slot. Slots are created or \
-                 appended as needed when slot_index is beyond the current slot count. When face_indices is \
-                 supplied the object must be a mesh and each listed polygon's material_index is set to \
-                 slot_index, enabling per-face materials (eyes, labels, decals). All indices and names are \
-                 validated before anything is mutated. Returns the slot table and the number of faces \
-                 assigned."
-            ).into(),
-            when_to_use: (
-                "Use to attach an existing material to an object or to paint specific faces with it. Use \
-                 material.create with 'objects' when you are creating the material in the same step, and \
-                 nodegraph.apply when the material's shader needs a custom graph."
-            ).into(),
-            side_effects: (
-                "Changes the object's material slots and/or polygon material indices; may append new empty \
-                 slots. Does not create the material or modify the shader. Repeated calls with the same \
-                 arguments are idempotent."
-            ).into(),
+            summary: "Assigns an existing material to an object's material slot, optionally only to listed faces. Use material.create with 'objects' to create the material in the same step.".into(),
+            description: "Material must already exist. Validates all indices and names before mutating. Idempotent. Use nodegraph.apply for the material's shader graph.".into(),
+            side_effects: "Writes the object's material slots and polygon material_index values; may append empty slots.".into(),
             cost_hint: "Cheap; grows with the number of faces given.".into(),
             params_schema: json!({
                 "type": "object",
                 "properties": {
-                    "material": {"type": "string", "minLength": 1, "description": "Existing material name."},
+                    "material": {"type": "string", "minLength": 1, "description": "Name of an existing material datablock."},
                     "object": {"type": "string", "minLength": 1, "description": "Object receiving the material."},
                     "slot_index": {
                         "type": "integer",
                         "minimum": 0,
                         "maximum": 127,
-                        "description": "Material slot to fill, starting at 0 (default 0); slots are appended when needed."
+                        "default": 0, "description": "Material slot to fill; slots are appended when the index is beyond the current slot count."
                     },
                     "face_indices": {
                         "type": "array",
                         "items": {"type": "integer", "minimum": 0},
                         "minItems": 1,
-                        "description": "Mesh polygon indices that should use slot_index. Omit to assign the slot without changing faces."
+                        "description": "Mesh polygon indices whose material_index is set to slot_index; object must be a mesh. Omit to assign the slot without changing faces."
                     }
                 },
                 "required": ["material", "object"],
@@ -215,10 +180,10 @@ pub fn specs() -> Vec<CommandSpec> {
                     "object": {"type": "string"},
                     "material": {"type": "string"},
                     "slot_index": {"type": "integer"},
-                    "slots": {"type": "integer", "description": "Total material slots on the object after the assignment."},
-                    "materials": {"type": "array", "items": {"type": ["string", "null"]}, "description": "Material name per slot, with null for empty slots."},
+                    "slots": {"type": "integer", "description": "Total material slots after the assignment."},
+                    "materials": {"type": "array", "items": {"type": ["string", "null"]}, "description": "Material name per slot, null for empty slots."},
                     "assigned_faces": {"type": "integer", "description": "Number of polygons whose material_index was written."},
-                    "face_indices": {"type": "array", "items": {"type": "integer"}, "description": "The face indices that were assigned."}
+                    "face_indices": {"type": "array", "items": {"type": "integer"}}
                 },
                 "required": ["object", "material", "slot_index", "slots", "materials", "assigned_faces"]
             }),
@@ -239,19 +204,10 @@ pub fn specs() -> Vec<CommandSpec> {
         CommandSpec {
             name: "material.list".into(),
             category: "material".into(),
-            summary: "List all materials with user counts, node counts and the object slots that use them. Use nodegraph.inspect to read one material's nodes.".into(),
-            description: (
-                "Returns every material datablock in the current file with its real user count, node count \
-                 (0 when the material has no node tree) and the object/slot pairs that reference it. \
-                 Materials are sorted by name for stable diffs, so the result can be compared across edits."
-            ).into(),
-            when_to_use: (
-                "Use to audit which materials exist and where they are used before assigning, deleting or \
-                 rebuilding shaders. Use nodegraph.inspect for one material's node graph and \
-                 scene.inspect for object-level detail."
-            ).into(),
-            side_effects: "None; pure read of the current file state.".into(),
-            cost_hint: "Cheap; grows with materials and slots.".into(),
+            summary: "Lists every material datablock with user count, node count and the object slots that reference it. Use nodegraph.inspect to read one material's nodes.".into(),
+            description: "Materials are sorted by name. Use scene.inspect for object-level detail.".into(),
+            side_effects: "".into(),
+            cost_hint: "Grows with materials and slots.".into(),
             params_schema: json!({
                 "type": "object",
                 "properties": {},
@@ -260,7 +216,7 @@ pub fn specs() -> Vec<CommandSpec> {
             result_schema: json!({
                 "type": "object",
                 "properties": {
-                    "count": {"type": "integer", "minimum": 0, "description": "Number of materials in the file."},
+                    "count": {"type": "integer", "minimum": 0},
                     "materials": {
                         "type": "array",
                         "items": {
@@ -268,7 +224,7 @@ pub fn specs() -> Vec<CommandSpec> {
                             "properties": {
                                 "name": {"type": "string"},
                                 "users": {"type": "integer", "minimum": 0, "description": "Blender's real user count for the datablock."},
-                                "node_count": {"type": "integer", "minimum": 0},
+                                "node_count": {"type": "integer", "minimum": 0, "description": "0 when the material has no node tree."},
                                 "assigned_objects": {"type": "array", "items": {"type": "string"}, "description": "Objects with this material in at least one slot."},
                                 "assigned_slots": {
                                     "type": "array",

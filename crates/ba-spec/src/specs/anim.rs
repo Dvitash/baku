@@ -30,7 +30,7 @@ fn key_item_schema() -> Value {
             {
                 "type": "object",
                 "properties": {
-                    "frame": {"type": "number", "description": "Frame number; subframes are allowed."},
+                    "frame": {"type": "number", "description": "Frame number; subframes allowed."},
                     "value": {
                         "description": "Scalar or vector value at this frame."
                     },
@@ -70,21 +70,21 @@ fn timing_props() -> Value {
             "type": "string",
             "enum": INTERPOLATIONS,
             "default": "BEZIER",
-            "description": "Default interpolation for keys that do not specify one."
+            "description": "Interpolation for keys that do not specify their own."
         },
         "frame_step": {
             "type": "number",
             "minimum": 1,
-            "description": "Hold each evaluated pose for this many frames by attaching (or updating) a STEPPED F-curve modifier on every touched channel. Omit for no stepping."
+            "description": "Hold duration of each evaluated pose, in frames, by attaching or updating a STEPPED F-curve modifier on every touched channel."
         },
         "frame_offset": {
             "type": "number",
-            "description": "STEPPED modifier frame offset, the frame the holds are aligned to (default 1). Only used with frame_step."
+            "default": 1, "description": "Frame the STEPPED holds are aligned to; only used with frame_step."
         },
         "include_all_fcurves": {
             "type": "boolean",
             "default": false,
-            "description": "When false (default), each object's fcurves list includes only the F-curves touched by this call; set true to return every F-curve on the object's action."
+            "description": "true: each object's fcurves list includes every F-curve on the object's action. false: only the F-curves touched by this call."
         }
     })
 }
@@ -98,11 +98,11 @@ fn keyframe_variants() -> Value {
                 "data_path": {
                     "type": "string",
                     "minLength": 1,
-                    "description": "Animatable RNA path relative to the object, for example 'location', 'rotation_euler', 'scale' or a custom property path like '[\"jaw_open\"]'."
+                    "description": "Animatable RNA path relative to the object."
                 },
                 "index": {
                     "type": "integer",
-                    "description": "Array component index for scalar keys on vector paths (-1 = scalar/auto)."
+                    "description": "Array component index for scalar keys on vector paths; -1 means scalar/auto."
                 },
                 "keys": {"type": "array", "minItems": 1, "items": key_item_schema()},
                 "interpolation": timing_props()["interpolation"].clone(),
@@ -118,7 +118,7 @@ fn keyframe_variants() -> Value {
             "properties": {
                 "batch": {
                     "type": "object",
-                    "description": "Declarative multi-object keyframing: {object_name: {data_path: keys}}. Each data path maps to a key list or to {keys, index, interpolation}.",
+                    "description": "Multi-object keyframing as {object_name: {data_path: keys}}, where each data path maps to a key list or to {keys, index, interpolation}.",
                     "additionalProperties": {
                         "type": "object",
                         "additionalProperties": batch_keys_schema()
@@ -140,16 +140,15 @@ pub fn specs() -> Vec<CommandSpec> {
         CommandSpec {
             name: "anim.keyframe".into(),
             category: "animation".into(),
-            summary: "Insert keyframes on one or many objects, with per-key interpolation, easing and optional stepped timing. Use object.transform or rna.set for a static pose and rig.drive for procedural motion.".into(),
-            description: "Inserts keyframes for a single object/path or declaratively for many objects in one call. Supports vector paths (location, rotation_euler, scale) with either a scalar value plus 'index' or a full 2/3/4-element value list, scalar RNA paths, and custom-property paths such as '[\"jaw_open\"]'. Keys are written through Blender 5.x layered actions/channelbags, so the result reports only the F-curves touched by this call (set include_all_fcurves=true to return every F-curve on the object's action), each with its keyframe count and modifiers. Per-key interpolation and easing may be supplied; a default interpolation applies otherwise. Set frame_step=N (and optionally frame_offset) to attach a STEPPED F-curve modifier so poses hold for N frames; omit it for continuous motion. The scene's current frame is re-evaluated after insertion, before any later command reads the scene, so no stale property values are seen.".into(),
-            when_to_use: "Use to author motion over time, including stepped (held) timing. Use rna.set or object.transform to pose the scene at a single moment with no animation; use rig.drive for a continuous procedural relationship instead of baked keys.".into(),
-            side_effects: "Creates or extends an action on each object, inserts keyframes, may attach a STEPPED F-curve modifier, and re-evaluates the dependency graph before any later command reads the scene. Marks the scene dirty; does not change the scene frame.".into(),
-            cost_hint: "Cheap; grows with objects and keys.".into(),
+            summary: "Insert keyframes on one or many objects with per-key interpolation, easing and optional stepped timing. Use rna.set or object.transform for a static pose, rig.drive for procedural motion.".into(),
+            description: "Accepts object+data_path+keys, or batch; not both.\nVector paths (location, rotation_euler, scale) take a scalar value plus index, or a full 2/3/4-element value list.\nCustom-property paths take the form [\"jaw_open\"].\nKeys are written through layered actions/channelbags.".into(),
+            side_effects: "Creates or extends an action on each object, inserts keyframes, may attach a STEPPED F-curve modifier, re-evaluates the dependency graph, marks the scene dirty; the scene frame is unchanged.".into(),
+            cost_hint: "Grows with objects and keys.".into(),
             params_schema: json!({ "type": "object", "anyOf": keyframe_variants() }),
             result_schema: json!({
                 "type": "object",
                 "properties": {
-                    "keys_inserted": {"type": "integer", "description": "Total keyframes written (vector components counted individually)."},
+                    "keys_inserted": {"type": "integer", "description": "Vector components counted individually."},
                     "objects": {
                         "type": "array",
                         "items": {
@@ -191,11 +190,11 @@ pub fn specs() -> Vec<CommandSpec> {
                             "additionalProperties": false
                         }
                     },
-                    "frame_start": {"type": ["number", "null"], "description": "First keyed frame, or null when nothing was keyed."},
-                    "frame_end": {"type": ["number", "null"], "description": "Last keyed frame, or null when nothing was keyed."},
-                    "stepped": {"type": "boolean", "description": "True when a STEPPED modifier was applied (frame_step given)."},
-                    "frame_step": {"type": ["number", "null"], "description": "STEPPED frame step applied, or null without stepping."},
-                    "frame_offset": {"type": ["number", "null"], "description": "STEPPED frame offset applied, or null without stepping."},
+                    "frame_start": {"type": ["number", "null"], "description": "First keyed frame; null when nothing was keyed."},
+                    "frame_end": {"type": ["number", "null"], "description": "Last keyed frame; null when nothing was keyed."},
+                    "stepped": {"type": "boolean", "description": "True when a STEPPED modifier was applied."},
+                    "frame_step": {"type": ["number", "null"], "description": "STEPPED step applied; null without stepping."},
+                    "frame_offset": {"type": ["number", "null"], "description": "STEPPED offset applied; null without stepping."},
                     "previous_frame": {"type": "number"},
                 },
                 "required": ["keys_inserted", "objects", "frame_start", "frame_end", "stepped", "previous_frame"],
@@ -242,10 +241,9 @@ pub fn specs() -> Vec<CommandSpec> {
         CommandSpec {
             name: "anim.fmodifier".into(),
             category: "animation".into(),
-            summary: "Add, list or clear F-curve modifiers (STEPPED, NOISE, CYCLES, LIMITS, GENERATOR) on an object's existing animation channels. Use anim.keyframe to create the keys first.".into(),
-            description: "Manages procedural modifiers on an object's F-curves. action='add' attaches one modifier of the requested type (STEPPED, NOISE, CYCLES, LIMITS or GENERATOR) to every matching fcurve and sets the supplied RNA properties; action='list' reports the modifiers on matching fcurves; action='clear' removes modifiers matching the optional name/type, or every modifier on matching fcurves when neither is supplied. Filtering by data_path and index narrows which fcurves are touched. The object must already be animated for add; no matching fcurve raises NOT_FOUND. Use anim.keyframe to create the underlying keys first.".into(),
-            when_to_use: "Use to layer procedural variation or hold timing on already-keyed channels (for example a NOISE wobble or a STEPPED hold). Use anim.keyframe with frame_step for stepped timing at authoring time, and rig.drive for transform relationships.".into(),
-            side_effects: "Adds or removes F-curve modifiers and re-evaluates the dependency graph. Marks the scene dirty.".into(),
+            summary: "Adds, lists or clears F-curve modifiers on an object's existing animation channels. Use anim.keyframe to create the keys first.".into(),
+            description: "add: attaches one modifier to every matching fcurve and sets props.\nclear: removes modifiers matching name/type, or all modifiers on matching fcurves when neither is given.\nObject must already be animated for add; no matching fcurve raises NOT_FOUND.\nUse rig.drive for transform relationships.".into(),
+            side_effects: "Adds or removes F-curve modifiers, re-evaluates the dependency graph and marks the scene dirty.".into(),
             cost_hint: "Cheap.".into(),
             params_schema: json!({
                 "type": "object",
@@ -260,7 +258,7 @@ pub fn specs() -> Vec<CommandSpec> {
                     "type": {
                         "type": "string",
                         "enum": ["STEPPED", "NOISE", "CYCLES", "LIMITS", "GENERATOR"],
-                        "description": "Modifier type; required for action='add'."
+                        "description": "Modifier type; required for action='add', optional filter for clear."
                     },
                     "data_path": {
                         "type": "string",
@@ -268,16 +266,16 @@ pub fn specs() -> Vec<CommandSpec> {
                     },
                     "index": {
                         "type": "integer",
-                        "description": "Only affect this array index (-1 or omitted = all)."
+                        "description": "Only affect this array index; -1 or omitted affects all indices."
                     },
                     "name": {
                         "type": "string",
-                        "description": "Modifier name to target for add/list/clear."
+                        "description": "Modifier name to target."
                     },
                     "props": {
                         "type": "object",
                         "additionalProperties": true,
-                        "description": "F-curve modifier RNA properties to set, for example {'frame_step': 2, 'frame_offset': 1} for STEPPED or {'strength': 0.4, 'scale': 12.0, 'phase': 3.0} for NOISE."
+                        "description": "F-curve modifier RNA properties to set, e.g. {'frame_step': 2, 'frame_offset': 1} for STEPPED, {'strength': 0.4, 'scale': 12.0, 'phase': 3.0} for NOISE."
                     }
                 },
                 "required": ["object"],
@@ -288,7 +286,7 @@ pub fn specs() -> Vec<CommandSpec> {
                 "properties": {
                     "object": {"type": "string"},
                     "action": {"type": "string"},
-                    "count": {"type": "integer", "description": "Matching fcurves (add/list) or modifiers removed (clear)."},
+                    "count": {"type": "integer", "description": "Matching fcurves for add/list, modifiers removed for clear."},
                     "removed": {"type": "integer"},
                     "fcurves": {
                         "type": "array",

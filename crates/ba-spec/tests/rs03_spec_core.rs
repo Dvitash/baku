@@ -287,9 +287,12 @@ fn catalog_has_expected_core_commands() {
                 "{} is in category {category}",
                 spec.name
             );
+            // A mutating command says what it changes. A read-only one states side
+            // effects only when it has an effect outside the scene (a file written, VRAM
+            // held, the frame restored afterwards), else nothing: the flag already says it.
             assert!(
-                !spec.side_effects.is_empty(),
-                "{} missing side_effects",
+                !spec.mutating || !spec.side_effects.is_empty(),
+                "{} mutates and must state its side_effects",
                 spec.name
             );
             assert!(

@@ -354,20 +354,32 @@ pub fn spec_value(spec: &CommandSpec) -> Value {
     value
 }
 
+/// The long form (`ba describe X --full`): the generated header, the summary, the facts the
+/// schema cannot carry, then the parameter and result tables and the examples. Empty fields
+/// print no section, so nothing says twice what the header or a table already says.
 fn describe_text(spec: &CommandSpec) -> String {
     let mut text = String::new();
-    text.push_str(&format!("{}  [{}]\n", spec.name, spec.category));
-    text.push_str(&format!("{}\n\n", spec.summary));
-    text.push_str(&format!("{}\n\n", spec.description));
-    text.push_str(&format!("When to use: {}\n", spec.when_to_use));
-    text.push_str(&format!("Side effects: {}\n", spec.side_effects));
-    text.push_str(&format!("Cost: {}\n", spec.cost_hint));
     text.push_str(&format!(
-        "Mutating: {}   Returns image: {}   Plane: {}\n\n",
-        if spec.mutating { "yes" } else { "no" },
-        if spec.returns_image { "yes" } else { "no" },
+        "{}  [{}]  {}{}  plane: {}\n",
+        spec.name,
+        spec.category,
+        if spec.mutating {
+            "mutating"
+        } else {
+            "read-only"
+        },
+        if spec.returns_image { "  image" } else { "" },
         spec.plane.as_str()
     ));
+    text.push_str(&format!("{}\n", spec.summary));
+    if !spec.description.is_empty() {
+        text.push_str(&format!("\n{}\n", spec.description));
+    }
+    text.push('\n');
+    if !spec.side_effects.is_empty() {
+        text.push_str(&format!("Side effects: {}\n", spec.side_effects));
+    }
+    text.push_str(&format!("Cost: {}\n\n", spec.cost_hint));
 
     text.push_str("Parameters:\n");
     text.push_str(&schema_table(&spec.params_schema, true));
@@ -438,37 +450,45 @@ fn schema_table(schema: &Value, expand_nested: bool) -> String {
         .min(32);
     let mut text = String::new();
     for (name, property, is_required) in rows {
-        let kind = property_type(property);
-        let required_mark = if is_required { " (required)" } else { "" };
+        // Every constraint the schema states, next to the type; the description only adds
+        // what the schema cannot say.
+        let mut facts = vec![property_type(property)];
+        if is_required {
+            facts.push("required".to_string());
+        }
+        if let Some(default) = property.get("default") {
+            facts.push(format!("default={default}"));
+        }
+        if let Some(allowed) = property.get("enum").and_then(|value| value.as_array()) {
+            let options: Vec<String> = allowed.iter().map(|item| item.to_string()).collect();
+            facts.push(format!("one of [{}]", options.join(", ")));
+        }
+        for (keyword, label) in [
+            ("minimum", "min"),
+            ("maximum", "max"),
+            ("minLength", "minLength"),
+            ("maxLength", "maxLength"),
+            ("minItems", "minItems"),
+            ("maxItems", "maxItems"),
+            ("pattern", "pattern"),
+        ] {
+            if let Some(value) = property.get(keyword) {
+                facts.push(format!("{label}={value}"));
+            }
+        }
         let description = property
             .get("description")
             .and_then(|value| value.as_str())
             .unwrap_or("");
-        let mut extra = String::new();
-        if let Some(allowed) = property.get("enum").and_then(|value| value.as_array()) {
-            let options: Vec<String> = allowed.iter().map(|item| item.to_string()).collect();
-            extra.push_str(&format!(" one of [{}]", options.join(", ")));
-        }
-        if let Some(default) = property.get("default") {
-            extra.push_str(&format!(" default={default}"));
-        }
-        if let Some(minimum) = property.get("minimum") {
-            extra.push_str(&format!(" min={minimum}"));
-        }
-        if let Some(maximum) = property.get("maximum") {
-            extra.push_str(&format!(" max={maximum}"));
-        }
         text.push_str(&format!(
-            "  {:<width$}  {}{}{}{}\n",
+            "  {:<width$}  {}{}\n",
             name,
-            kind,
-            required_mark,
+            facts.join("  "),
             if description.is_empty() {
                 String::new()
             } else {
-                format!(" - {description}")
+                format!("  - {description}")
             },
-            extra,
             width = width
         ));
     }

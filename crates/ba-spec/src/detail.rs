@@ -4,14 +4,13 @@
 use crate::schema::CommandSpec;
 use serde_json::{Value, json};
 
-/// The `detail` property; `compact` says what the default result leaves out.
+/// The `detail` property; `compact` names what the compact result omits (lower case, one
+/// sentence). That scripts default to `detail: true` is stated once, in `ba guide`.
 pub fn detail_param(compact: &str) -> Value {
     json!({
         "type": "boolean",
         "default": false,
-        "description": format!(
-            "Return the full result. Without it {compact} Calls from script.run default to detail: true."
-        )
+        "description": format!("Return the full result. Compact omits {compact}")
     })
 }
 
@@ -20,7 +19,7 @@ pub fn detail_param(compact: &str) -> Value {
 pub fn more_schema() -> Value {
     json!({
         "type": "object",
-        "description": "Present when the compact result left information out: what was omitted, and the command and params that return it.",
+        "description": "What the compact result omitted, and the call that returns it.",
         "properties": {
             "omitted": {"type": "string"},
             "command": {"type": "string"},

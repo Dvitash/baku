@@ -11,6 +11,13 @@ fn vec3(description: &str) -> Value {
     })
 }
 
+/// [`vec3`] with a static default.
+fn vec3_default(description: &str, default: Value) -> Value {
+    let mut schema = vec3(description);
+    schema["default"] = default;
+    schema
+}
+
 fn scalar_or_vec3(description: &str) -> Value {
     json!({
         "anyOf": [
@@ -21,6 +28,13 @@ fn scalar_or_vec3(description: &str) -> Value {
     })
 }
 
+/// [`scalar_or_vec3`] with a static default.
+fn scalar_or_vec3_default(description: &str, default: Value) -> Value {
+    let mut schema = scalar_or_vec3(description);
+    schema["default"] = default;
+    schema
+}
+
 fn selection() -> Value {
     json!({
         "anyOf": [
@@ -28,19 +42,16 @@ fn selection() -> Value {
             {
                 "type": "object",
                 "properties": {
-                    "verts": {"type": "array", "items": {"type": "integer", "minimum": 0}, "description": "Vertex indices to affect."},
-                    "edges": {"type": "array", "items": {"type": "integer", "minimum": 0}, "description": "Edge indices to affect."},
-                    "faces": {"type": "array", "items": {"type": "integer", "minimum": 0}, "description": "Polygon/face indices to affect."},
-                    "indices": {"type": "array", "items": {"type": "integer", "minimum": 0}, "description": "Generic index list, interpreted against the operation's primary element kind."}
+                    "verts": {"type": "array", "items": {"type": "integer", "minimum": 0}, "description": "Vertex indices."},
+                    "edges": {"type": "array", "items": {"type": "integer", "minimum": 0}, "description": "Edge indices."},
+                    "faces": {"type": "array", "items": {"type": "integer", "minimum": 0}, "description": "Polygon/face indices."},
+                    "indices": {"type": "array", "items": {"type": "integer", "minimum": 0}, "description": "Index list interpreted against the operation's primary element kind."}
                 },
                 "additionalProperties": false
             }
         ],
-        "description": (
-            "Elements to affect: \"all\" (default) or index lists such as {\"faces\": [0, 1]} or \
-             {\"verts\": [0, 2, 3]}, in the current bmesh order (earlier operations may change it). \
-             A list of another kind is adapted (faces -> their vertices)."
-        )
+        "default": "all",
+        "description": "Elements to affect, indexed in the bmesh order at this step; a list of another kind is adapted (faces -> their vertices)."
     })
 }
 
@@ -68,7 +79,7 @@ fn bbox_schema() -> Value {
     json!({
         "type": "object",
         "properties": {
-            "min": vec3("Minimum corner in object-local metres."),
+            "min": vec3("Minimum corner, in object-local metres."),
             "max": vec3("Maximum corner in object-local metres."),
             "center": vec3("Bounding-box centre in object-local metres."),
             "dimensions": vec3("Bounding-box size per axis in metres.")
@@ -82,21 +93,16 @@ fn ops_schema() -> Value {
         "type": "array",
         "minItems": 1,
         "maxItems": 128,
-        "description": (
-            "Ordered bmesh operations applied sequentially to the object's mesh. Each entry uses \
-             either an 'op' or 'type' discriminator naming exactly one operation, plus that \
-             operation's parameters. Later operations see the geometry produced by earlier ones. \
-             The whole pipeline is transactional: if any operation fails, the mesh is left untouched."
-        ),
+        "description": "Operations applied sequentially; each entry names one operation via 'op' or 'type' plus that operation's parameters, and sees the geometry produced by earlier entries.",
         "items": {
             "oneOf": [
                 op(
                     "subdivide",
                     "Subdivide selected edges with optional smoothing and fractal displacement. Increases edge and face counts; use before noise_displace for a denser displacement mesh.",
                     json!({
-                        "cuts": {"type": "integer", "minimum": 1, "maximum": 64, "description": "Number of cuts per selected edge (default 1)."},
-                        "smoothness": {"type": "number", "minimum": 0.0, "maximum": 1.0, "description": "Subdivision surface smoothing factor, 0 = linear and 1 = fully smoothed (default 0)."},
-                        "fractal": {"type": "number", "minimum": 0.0, "description": "Random fractal displacement amount added to new vertices (default 0)."},
+                        "cuts": {"type": "integer", "minimum": 1, "maximum": 64, "default": 1, "description": "Cuts per selected edge."},
+                        "smoothness": {"type": "number", "minimum": 0.0, "maximum": 1.0, "default": 0, "description": "Subdivision surface smoothing, linear to fully smoothed."},
+                        "fractal": {"type": "number", "minimum": 0.0, "default": 0, "description": "Random fractal displacement added to new vertices."},
                         "seed": {"type": "integer", "description": "Deterministic fractal random seed."},
                         "use_grid_fill": {"type": "boolean", "description": "Fill subdivided regions with a grid instead of fans where possible."},
                         "selection": selection()
@@ -106,8 +112,8 @@ fn ops_schema() -> Value {
                     "extrude",
                     "Extrude selected faces (or edges) and move/scale the new geometry. Adds side walls along the old boundary.",
                     json!({
-                        "offset": vec3("Translation applied to the extruded region in metres (default [0, 0, 0])."),
-                        "scale": {"type": "number", "minimum": 0.0, "description": "Scale applied to the extruded region about its centre (default 1)."},
+                        "offset": vec3_default("Translation applied to the extruded region, in metres.", json!([0, 0, 0])),
+                        "scale": {"type": "number", "minimum": 0.0, "default": 1, "description": "Scale of the extruded region about its centre."},
                         "selection": selection()
                     })
                 ),
@@ -115,11 +121,11 @@ fn ops_schema() -> Value {
                     "bevel",
                     "Bevel selected edges or vertices, replacing sharp corners with rounded strips.",
                     json!({
-                        "offset": {"type": "number", "minimum": 0.0, "description": "Bevel width in metres (default 0.05)."},
-                        "segments": {"type": "integer", "minimum": 1, "maximum": 32, "description": "Number of bevel segments; more segments give a rounder result (default 2)."},
-                        "affect": {"type": "string", "enum": ["EDGES", "VERTICES"], "description": "Whether to bevel edges or vertices (default EDGES)."},
-                        "profile": {"type": "number", "minimum": 0.0, "maximum": 1.0, "description": "Bevel profile, 0 = concave and 1 = convex (default 0.5)."},
-                        "clamp_overlap": {"type": "boolean", "description": "Clamp the offset so bevels do not overlap neighbouring geometry (default true)."},
+                        "offset": {"type": "number", "minimum": 0.0, "default": 0.05, "description": "Bevel width in metres."},
+                        "segments": {"type": "integer", "minimum": 1, "maximum": 32, "default": 2, "description": "Bevel segments; more segments give a rounder result."},
+                        "affect": {"type": "string", "enum": ["EDGES", "VERTICES"], "default": "EDGES", "description": "Bevel edges or vertices."},
+                        "profile": {"type": "number", "minimum": 0.0, "maximum": 1.0, "default": 0.5, "description": "Bevel profile, concave to convex."},
+                        "clamp_overlap": {"type": "boolean", "default": true, "description": "Clamp the offset so bevels do not overlap neighbouring geometry."},
                         "selection": selection()
                     })
                 ),
@@ -127,8 +133,8 @@ fn ops_schema() -> Value {
                     "smooth",
                     "Relax vertex positions with iterative Laplacian-style smoothing. Shrinks fine detail; use small factors to preserve shape.",
                     json!({
-                        "factor": {"type": "number", "minimum": 0.0, "maximum": 1.0, "description": "Smoothing amount per iteration, 0..1 (default 0.5)."},
-                        "iterations": {"type": "integer", "minimum": 1, "maximum": 64, "description": "Number of smoothing passes (default 1)."},
+                        "factor": {"type": "number", "minimum": 0.0, "maximum": 1.0, "default": 0.5, "description": "Smoothing amount per iteration."},
+                        "iterations": {"type": "integer", "minimum": 1, "maximum": 64, "default": 1, "description": "Smoothing passes."},
                         "selection": selection()
                     })
                 ),
@@ -136,8 +142,8 @@ fn ops_schema() -> Value {
                     "triangulate",
                     "Triangulate selected (or all) polygons, useful before export or collision work.",
                     json!({
-                        "quad_method": {"type": "string", "enum": ["BEAUTY", "FIXED", "ALTERNATE", "SHORT_EDGE", "LONG_EDGE"], "description": "Algorithm used to split quads (default BEAUTY)."},
-                        "ngon_method": {"type": "string", "enum": ["BEAUTY", "EAR_CLIP"], "description": "Algorithm used to split ngons (default BEAUTY)."},
+                        "quad_method": {"type": "string", "enum": ["BEAUTY", "FIXED", "ALTERNATE", "SHORT_EDGE", "LONG_EDGE"], "default": "BEAUTY", "description": "Algorithm used to split quads."},
+                        "ngon_method": {"type": "string", "enum": ["BEAUTY", "EAR_CLIP"], "default": "BEAUTY", "description": "Algorithm used to split ngons."},
                         "selection": selection()
                     })
                 ),
@@ -152,9 +158,9 @@ fn ops_schema() -> Value {
                     "scale_verts",
                     "Scale vertices about a centre, optionally restricted to axes. Positions, not the object transform, are changed.",
                     json!({
-                        "scale": scalar_or_vec3("Uniform scale factor, or per-axis factors [x, y, z] (default 1)."),
-                        "center": vec3("Scale centre in object-local metres (default [0, 0, 0])."),
-                        "axis_mask": {"type": "string", "enum": ["x", "y", "z", "xy", "xz", "yz", "xyz"], "description": "Axes that receive the scale; unscaled axes stay unchanged (default xyz)."},
+                        "scale": scalar_or_vec3_default("Uniform scale factor, or per-axis factors [x, y, z].", json!(1)),
+                        "center": vec3_default("Scale centre in object-local metres.", json!([0, 0, 0])),
+                        "axis_mask": {"type": "string", "enum": ["x", "y", "z", "xy", "xz", "yz", "xyz"], "default": "xyz", "description": "Axes that receive the scale; other axes stay unchanged."},
                         "selection": selection()
                     })
                 ),
@@ -162,9 +168,9 @@ fn ops_schema() -> Value {
                     "transform",
                     "Translate, rotate (XYZ Euler degrees) and uniformly scale vertices about the object origin, baking the transform into geometry.",
                     json!({
-                        "translate": vec3("Translation in metres (default [0, 0, 0])."),
-                        "rotate_degrees": vec3("XYZ Euler rotation in degrees (default [0, 0, 0])."),
-                        "scale": scalar_or_vec3("Uniform scale factor, or per-axis factors (default 1)."),
+                        "translate": vec3_default("Translation in metres.", json!([0, 0, 0])),
+                        "rotate_degrees": vec3_default("XYZ Euler rotation in degrees.", json!([0, 0, 0])),
+                        "scale": scalar_or_vec3_default("Uniform scale factor, or per-axis factors.", json!(1)),
                         "selection": selection()
                     })
                 ),
@@ -172,12 +178,12 @@ fn ops_schema() -> Value {
                     "noise_displace",
                     "Displace vertices along their normals with deterministic multi-fractal procedural noise. Useful for terrain, bark or any organic surface variation.",
                     json!({
-                        "strength": {"type": "number", "description": "Peak displacement in metres (default 0.1)."},
-                        "scale": {"type": "number", "exclusiveMinimum": 0.0, "description": "Noise frequency in cycles per metre; larger values give finer detail (default 1)."},
+                        "strength": {"type": "number", "default": 0.1, "description": "Peak displacement in metres."},
+                        "scale": {"type": "number", "exclusiveMinimum": 0.0, "default": 1, "description": "Noise frequency in cycles per metre; larger values give finer detail."},
                         "seed": {"type": "integer", "description": "Deterministic noise seed."},
-                        "octaves": {"type": "integer", "minimum": 1, "maximum": 12, "description": "Number of fractal octaves; cost grows linearly with octaves (default 4)."},
-                        "along_normal": {"type": "boolean", "description": "Displace along vertex normals when true; otherwise along 'direction' (default true)."},
-                        "direction": vec3("Fixed displacement direction when along_normal=false (default [0, 0, 1])."),
+                        "octaves": {"type": "integer", "minimum": 1, "maximum": 12, "default": 4, "description": "Fractal octaves."},
+                        "along_normal": {"type": "boolean", "default": true, "description": "Displace along vertex normals instead of along direction."},
+                        "direction": vec3_default("Fixed displacement direction, used when along_normal is false.", json!([0, 0, 1])),
                         "selection": selection()
                     })
                 ),
@@ -186,10 +192,10 @@ fn ops_schema() -> Value {
                     "Apply a smooth Gaussian-weighted bump or dent, for cheeks, brows, jowls and other soft sculpt-like shaping.",
                     json!({
                         "center": vec3("Bump/dent centre in object-local metres."),
-                        "radius": {"type": "number", "exclusiveMinimum": 0.0, "description": "Gaussian falloff radius in metres; vertices outside roughly 3x this distance barely move."},
-                        "offset": vec3("Directional offset in metres, scaled by the Gaussian weight (default [0, 0, 0])."),
-                        "delta": {"type": "number", "description": "Scalar offset in metres applied along the normal (default 0)."},
-                        "along_normal": {"type": "boolean", "description": "Apply 'delta' along each vertex normal instead of using 'offset' (default true)."},
+                        "radius": {"type": "number", "exclusiveMinimum": 0.0, "description": "Gaussian falloff radius in metres; vertices beyond roughly 3x this distance barely move."},
+                        "offset": vec3_default("Directional offset in metres, scaled by the Gaussian weight.", json!([0, 0, 0])),
+                        "delta": {"type": "number", "default": 0, "description": "Scalar offset along the normal, in metres."},
+                        "along_normal": {"type": "boolean", "default": true, "description": "Apply delta along each vertex normal instead of using offset."},
                         "selection": selection()
                     })
                 ),
@@ -205,10 +211,10 @@ fn ops_schema() -> Value {
                     "inset",
                     "Inset selected faces (individually or as one region) with optional depth, creating a border ring.",
                     json!({
-                        "thickness": {"type": "number", "minimum": 0.0, "description": "Inset width in metres (default 0.05)."},
-                        "depth": {"type": "number", "description": "Inset depth in metres along the face normal (default 0)."},
-                        "individual": {"type": "boolean", "description": "Inset each face separately instead of the region as a whole (default false)."},
-                        "use_even_offset": {"type": "boolean", "description": "Keep the inset width even on non-flat corners (default true)."},
+                        "thickness": {"type": "number", "minimum": 0.0, "default": 0.05, "description": "Inset width in metres."},
+                        "depth": {"type": "number", "default": 0, "description": "Inset depth along the face normal, in metres."},
+                        "individual": {"type": "boolean", "default": false, "description": "Inset each face separately instead of the region as a whole."},
+                        "use_even_offset": {"type": "boolean", "default": true, "description": "Keep the inset width even on non-flat corners."},
                         "selection": selection()
                     })
                 ),
@@ -216,7 +222,7 @@ fn ops_schema() -> Value {
                     "set_smooth_shading",
                     "Toggle smooth or flat face shading for selected (or all) faces. Changes shading flags only, never geometry.",
                     json!({
-                        "smooth": {"type": "boolean", "description": "True sets smooth shading, false sets flat shading (default true)."},
+                        "smooth": {"type": "boolean", "default": true, "description": "Smooth shading when true, flat shading when false."},
                         "selection": selection()
                     })
                 )
@@ -230,28 +236,10 @@ pub fn specs() -> Vec<CommandSpec> {
         CommandSpec {
             name: "mesh.bmesh_ops".into(),
             category: "mesh".into(),
-            summary: "Run an ordered list of destructive bmesh operations (subdivide, extrude, bevel, inset, smooth, noise displace, merge by distance, ...) on an existing mesh. Use modifier.add for non-destructive edits.".into(),
-            description: (
-                "Applies a sequential list of procedural bmesh edits to an existing mesh object without any \
-                 operator calls, so it is fully headless-safe. Supported operations: subdivide, extrude, \
-                 bevel, smooth, triangulate, recalc_normals, scale_verts, transform, noise_displace \
-                 (multi-fractal noise along normals), gaussian_deform (smooth sculpt bump/dent), \
-                 merge_by_distance, inset and set_smooth_shading. Every operation takes an optional \
-                 selection of vertex/edge/face indices; the default affects all geometry. Geometry is \
-                 written back atomically, so a failing operation leaves the mesh untouched. Returns the \
-                 updated element counts and the object-local bounding box."
-            ).into(),
-            when_to_use: (
-                "Use for procedural sculpting and topology cleanup on an existing mesh. Prefer mesh.from_data \
-                 when constructing exact topology from scratch, and modifier.add (SUBSURF, DISPLACE, BEVEL, \
-                 ...) when the edit must stay non-destructive and adjustable."
-            ).into(),
-            side_effects: (
-                "Permanently rewrites the object's mesh vertices/edges/faces and shading flags. Selection \
-                 indices refer to the bmesh order at that pipeline step, so verify counts with the returned \
-                 result when chaining several operations. Does not touch modifiers, materials or the transform."
-            ).into(),
-            cost_hint: "Grows with vertices times operations.".into(),
+            summary: "Runs ordered destructive bmesh operations (subdivide, extrude, bevel, inset, smooth, noise_displace, merge_by_distance, ...) on an existing mesh. Use modifier.add for non-destructive edits.".into(),
+            description: "Transactional: if any operation fails, the mesh is left unchanged.\nUse mesh.from_data to build exact topology from scratch.".into(),
+            side_effects: "Rewrites the object's mesh vertices/edges/faces and shading flags; modifiers, materials and the object transform are untouched.".into(),
+            cost_hint: "Grows with vertex count times number of operations.".into(),
             params_schema: json!({
                 "type": "object",
                 "properties": {
@@ -267,12 +255,12 @@ pub fn specs() -> Vec<CommandSpec> {
                     "object": {"type": "string"},
                     "vertices": {"type": "integer", "minimum": 0, "description": "Vertex count after the pipeline."},
                     "edges": {"type": "integer", "minimum": 0, "description": "Edge count after the pipeline."},
-                    "polygons": {"type": "integer", "minimum": 0, "description": "Face (polygon) count after the pipeline."},
+                    "polygons": {"type": "integer", "minimum": 0, "description": "Face count after the pipeline."},
                     "bbox": bbox_schema(),
                     "ops_applied": {
                         "type": "array",
                         "items": {"type": "string"},
-                        "description": "Operation names in the order they were applied."
+                        "description": "Operation names in applied order."
                     }
                 },
                 "required": ["object", "vertices", "edges", "polygons", "bbox"]
@@ -311,25 +299,9 @@ pub fn specs() -> Vec<CommandSpec> {
         CommandSpec {
             name: "mesh.from_data".into(),
             category: "mesh".into(),
-            summary: "Create a mesh object, or replace a mesh's geometry, from explicit vertices, edges, faces and UVs. Use object.create for standard primitives.".into(),
-            description: (
-                "Builds polygon geometry directly from explicit vertex coordinates, optional edge index \
-                 pairs and face index lists. If 'object' (or 'name') matches an existing mesh object, its \
-                 geometry is replaced in place while materials, modifiers and the object transform are \
-                 preserved; otherwise a new object is linked into the scene collection. Optional UVs are \
-                 written per vertex or per mesh loop, and smooth shading can be enabled. No operators are \
-                 used, so the command is headless-safe. Returned bbox values are in object-local space."
-            ).into(),
-            when_to_use: (
-                "Use when the topology is known exactly (procedural generators, imported point clouds, simple \
-                 parametric shapes). Use object.create for standard primitives, object.join to combine \
-                 existing meshes, and mesh.bmesh_ops to edit a mesh that already exists."
-            ).into(),
-            side_effects: (
-                "Creates a new object or replaces the geometry of an existing mesh object. Replacing drops \
-                 any previous shape keys on that mesh; material slots and the transform are kept. Snapshot \
-                 first when overwriting an authored mesh."
-            ).into(),
+            summary: "Create a mesh object, or replace an existing mesh's geometry, from explicit vertices, edges, faces and UVs. Use object.create for standard primitives.".into(),
+            description: "Replacement is in place: materials, modifier stack and object transform are kept; shape keys are lost.\nNew objects are linked into the scene collection.\nUses no operators.\nUse mesh.bmesh_ops to edit existing topology, object.join to combine meshes.".into(),
+            side_effects: "Creates a new mesh object, or overwrites the geometry and drops the shape keys of an existing one.".into(),
             cost_hint: "Grows with vertices, faces and UVs.".into(),
             params_schema: json!({
                 "type": "object",
@@ -337,18 +309,18 @@ pub fn specs() -> Vec<CommandSpec> {
                     "name": {
                         "type": "string",
                         "minLength": 1,
-                        "description": "Object name for a new mesh object (default 'Mesh'); an existing mesh with this name is replaced."
+                        "default": "Mesh", "description": "Object name for a new mesh object; an existing mesh object with this name is replaced instead."
                     },
                     "object": {
                         "type": "string",
                         "minLength": 1,
-                        "description": "Existing mesh object whose geometry should be replaced. Takes precedence over 'name'."
+                        "description": "Existing mesh object whose geometry is replaced; takes precedence over 'name'."
                     },
                     "vertices": {
                         "type": "array",
                         "minItems": 1,
                         "items": vec3("Vertex position in object-local metres."),
-                        "description": "Vertex coordinates as [x, y, z] triplets."
+                        "description": "Vertex coordinates as [x, y, z] triplets in metres."
                     },
                     "edges": {
                         "type": "array",
@@ -358,7 +330,7 @@ pub fn specs() -> Vec<CommandSpec> {
                             "minItems": 2,
                             "maxItems": 2
                         },
-                        "description": "Explicit edges as [a, b] vertex-index pairs. Faces create their own edges, so this is only needed for wire edges."
+                        "description": "Wire edges as [a, b] vertex-index pairs; faces generate their own edges."
                     },
                     "faces": {
                         "type": "array",
@@ -367,7 +339,7 @@ pub fn specs() -> Vec<CommandSpec> {
                             "items": {"type": "integer", "minimum": 0},
                             "minItems": 3
                         },
-                        "description": "Faces as ordered lists of 3+ vertex indices; winding determines the normal."
+                        "description": "Faces as ordered lists of 3 or more vertex indices; winding sets the normal direction."
                     },
                     "uvs": {
                         "type": "array",
@@ -377,21 +349,18 @@ pub fn specs() -> Vec<CommandSpec> {
                             "minItems": 2,
                             "maxItems": 2
                         },
-                        "description": (
-                            "UV coordinates as [u, v] pairs: either one pair per vertex or one pair per mesh loop. \
-                             The length must match the vertex count or the total loop count exactly."
-                        )
+                        "description": "UV coordinates as [u, v] pairs, one per vertex or one per mesh loop; length must match the vertex count or the total loop count exactly."
                     },
                     "uv_name": {
                         "type": "string",
                         "minLength": 1,
-                        "description": "UV layer name (default 'UVMap')."
+                        "default": "UVMap", "description": "UV layer name."
                     },
                     "smooth": {
                         "type": "boolean",
-                        "description": "Smooth-shade every face (default false = flat)."
+                        "default": false, "description": "Smooth-shade every face instead of flat."
                     },
-                    "location": vec3("Object location in metres for a newly created object (default [0, 0, 0]). Ignored when replacing an existing mesh's geometry, which keeps the object transform.")
+                    "location": vec3_default("Object location in metres for a newly created object; ignored when replacing geometry.", json!([0, 0, 0]))
                 },
                 "required": ["vertices"],
                 "additionalProperties": false
@@ -402,9 +371,9 @@ pub fn specs() -> Vec<CommandSpec> {
                     "object": {"type": "string"},
                     "vertices": {"type": "integer", "minimum": 0},
                     "edges": {"type": "integer", "minimum": 0},
-                    "polygons": {"type": "integer", "minimum": 0, "description": "Face (polygon) count."},
-                    "uvs": {"type": "integer", "description": "Number of written UV loop pairs (0 when uvs is omitted)."},
-                    "created": {"type": "boolean", "description": "True when a new object was created, false when existing geometry was replaced."},
+                    "polygons": {"type": "integer", "minimum": 0, "description": "Face count."},
+                    "uvs": {"type": "integer", "description": "UV loop pairs written."},
+                    "created": {"type": "boolean", "description": "True for a new object, false when existing geometry was replaced."},
                     "bbox": bbox_schema()
                 },
                 "required": ["object", "vertices", "edges", "polygons", "created", "bbox"]
@@ -436,32 +405,31 @@ pub fn specs() -> Vec<CommandSpec> {
         CommandSpec {
             name: "mesh.vertex_groups".into(),
             category: "mesh".into(),
-            summary: "Create vertex groups and set their weights in bulk (sparse indices + weights, or one weight per vertex), remove or clear groups. Use with modifier.add ARMATURE to skin a mesh; in script.run, bulk.vertex_groups takes typed arrays.".into(),
-            description: "Each group entry names a vertex group, created when missing. Sparse: indices (vertex indices) with weights of the same length, or one number for all of them. Dense: weights alone, one per vertex; 0 leaves (or makes) the vertex unassigned. mode REPLACE (default) sets the weights, ADD adds to them, SUBTRACT subtracts and drops vertices that reach 0; weights are clamped to 0..1. remove deletes groups, clear deletes every group first. No operators or selection.".into(),
-            when_to_use: "Use for skin weights (an ARMATURE modifier with use_vertex_groups deforms by groups named like the bones) or any per-vertex mask (modifier and geometry-node vertex-group inputs). In script.run use bulk.vertex_groups for thousands of weights and bulk.vertex_group_weights to read them.".into(),
-            side_effects: "Changes the mesh's vertex groups and weights; the scene is marked dirty.".into(),
-            cost_hint: "Cheap; linear in the number of weights.".into(),
+            summary: "Creates vertex groups and sets their weights in bulk, and removes or clears groups on a mesh object. Pair with modifier.add ARMATURE to skin a mesh.".into(),
+            description: "Sparse: indices plus weights of equal length, or indices plus one number for all.\nDense: weights alone, one per vertex; 0 leaves the vertex unassigned and unassigns an assigned one.\nWeights are clamped to 0..1.\nIn script.run, bulk.vertex_groups writes typed arrays and bulk.vertex_group_weights reads weights.".into(),
+            side_effects: "Mesh vertex groups and their weights; marks the scene dirty.".into(),
+            cost_hint: "Cheap; grows with the number of weights.".into(),
             params_schema: json!({
                 "type": "object",
                 "properties": {
                     "object": {"type": "string", "minLength": 1, "description": "Mesh object."},
                     "groups": {
                         "type": "array",
-                        "description": "Vertex groups to create or update, each with its weights.",
+                        "description": "Vertex groups to create or update with weights; a named group is created when missing.",
                         "items": {
                             "type": "object",
                             "properties": {
-                                "name": {"type": "string", "minLength": 1, "description": "Vertex group name (an ARMATURE modifier matches it to a bone)."},
-                                "indices": {"type": "array", "items": {"type": "integer", "minimum": 0}, "description": "Vertex indices; omit for one weight per vertex."},
-                                "weights": {"type": ["array", "number"], "items": {"type": "number"}, "description": "One weight per index (or per vertex without indices), or one number for every index."},
-                                "mode": {"type": "string", "enum": ["REPLACE", "ADD", "SUBTRACT"], "default": "REPLACE"}
+                                "name": {"type": "string", "minLength": 1, "description": "Vertex group name; an ARMATURE modifier matches it to a bone name."},
+                                "indices": {"type": "array", "items": {"type": "integer", "minimum": 0}, "description": "Vertex indices to weight; omit to give one weight per vertex."},
+                                "weights": {"type": ["array", "number"], "items": {"type": "number"}, "description": "One weight per index (or per vertex when indices is omitted), or a single number applied to all."},
+                                "mode": {"type": "string", "enum": ["REPLACE", "ADD", "SUBTRACT"], "default": "REPLACE", "description": "SUBTRACT drops vertices whose weight reaches 0."}
                             },
                             "required": ["name", "weights"],
                             "additionalProperties": false
                         }
                     },
-                    "remove": {"type": "array", "items": {"type": "string"}, "description": "Vertex groups to delete."},
-                    "clear": {"type": "boolean", "description": "Delete every vertex group first."}
+                    "remove": {"type": "array", "items": {"type": "string"}, "description": "Vertex group names to delete."},
+                    "clear": {"type": "boolean", "description": "Delete every existing vertex group first."}
                 },
                 "required": ["object"],
                 "additionalProperties": false
@@ -479,7 +447,7 @@ pub fn specs() -> Vec<CommandSpec> {
                             "properties": {
                                 "name": {"type": "string"},
                                 "index": {"type": "integer", "minimum": 0},
-                                "assigned": {"type": "integer", "minimum": 0, "description": "Vertices in the group."}
+                                "assigned": {"type": "integer", "minimum": 0, "description": "Vertices holding a weight in the group."}
                             },
                             "required": ["name", "index", "assigned"],
                             "additionalProperties": false

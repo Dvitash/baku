@@ -827,7 +827,6 @@ mod tests {
             category: "demo".into(),
             summary: "Demo".into(),
             description: "Demo".into(),
-            when_to_use: "Tests".into(),
             side_effects: "None".into(),
             cost_hint: "< 1 ms".into(),
             params_schema: json!({

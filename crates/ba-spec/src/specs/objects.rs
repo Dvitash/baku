@@ -3,7 +3,7 @@ use serde_json::{Value, json};
 
 /// Object kinds accepted by object.create.
 /// What a compact object summary leaves out (object.create, object.set).
-const COMPACT_SUMMARY: &str = "the summary leaves out the requested primitive, unset fields (parent, parent bone, visibility flags, data, smooth shading, empty material and custom property lists), a zero location and rotation, unit scale, rotation mode XYZ, the Scene Collection, and collections when it only repeats collection.";
+const COMPACT_SUMMARY: &str = "the requested primitive, unset fields (parent, parent bone, visibility flags, data, smooth shading, empty material and custom property lists), a zero location and rotation, unit scale, rotation mode XYZ, the Scene Collection, and collections that repeat collection.";
 
 const OBJECT_TYPES: [&str; 16] = [
     "cube",
@@ -34,99 +34,102 @@ fn vec3(description: &str) -> Value {
     })
 }
 
+/// [`vec3`] with a static default.
+fn vec3_default(description: &str, default: Value) -> Value {
+    let mut schema = vec3(description);
+    schema["default"] = default;
+    schema
+}
+
 fn summary_props() -> Value {
     json!({
         "name": {"type": "string", "description": "Object name after Blender's automatic .001-style suffixing."},
         "type": {"type": "string", "description": "Blender object type: MESH, EMPTY, CAMERA, LIGHT, CURVE or FONT."},
-        "data": {"type": ["string", "null"], "description": "Name of the object's data-block, or null for empties."},
-        "location": vec3("Local object location in metres (Blender units)."),
-        "rotation_euler": vec3("Local Euler rotation in radians (XYZ order)."),
-        "rotation_degrees": vec3("Local Euler rotation in degrees (XYZ order)."),
-        "rotation_mode": {"type": "string", "description": "Active rotation mode, normally XYZ."},
+        "data": {"type": ["string", "null"], "description": "Object data-block name; null for empties."},
+        "location": vec3("Local location in metres."),
+        "rotation_euler": vec3("Local Euler rotation in radians, XYZ order."),
+        "rotation_degrees": vec3("Local Euler rotation in degrees, XYZ order."),
+        "rotation_mode": {"type": "string", "description": "Active rotation mode."},
         "scale": vec3("Local per-axis scale multipliers."),
-        "parent": {"type": ["string", "null"], "description": "Parent object name, or null when unparented."},
+        "parent": {"type": ["string", "null"]},
         "collections": {
             "type": "array",
             "items": {"type": "string"},
             "description": "Every collection the object is linked into."
         },
-        "collection": {"type": "string", "description": "Primary (last-linked) collection name."},
+        "collection": {"type": "string", "description": "Primary (last-linked) collection."},
         "hide_viewport": {"type": "boolean", "description": "True when the object is hidden in the viewport/depsgraph."},
         "hide_render": {"type": "boolean", "description": "True when the object is excluded from renders."},
-        "custom_props": {"type": "object", "description": "Custom properties as a plain JSON object."},
-        "vertices": {"type": "integer", "minimum": 0, "description": "Mesh vertex count (0 for non-mesh objects)."},
-        "edges": {"type": "integer", "minimum": 0, "description": "Mesh edge count (0 for non-mesh objects)."},
-        "polygons": {"type": "integer", "minimum": 0, "description": "Mesh polygon count (0 for non-mesh objects)."},
+        "custom_props": {"type": "object"},
+        "vertices": {"type": "integer", "minimum": 0, "description": "0 for non-mesh objects."},
+        "edges": {"type": "integer", "minimum": 0, "description": "0 for non-mesh objects."},
+        "polygons": {"type": "integer", "minimum": 0, "description": "0 for non-mesh objects."},
         "materials": {
             "type": "array",
             "items": {"type": "string"},
             "description": "Material names in the object's data-block slots, in slot order."
         },
-        "smooth": {"type": "boolean", "description": "True when every mesh polygon uses smooth shading."}
+        "smooth": {"type": "boolean", "description": "True when every mesh polygon is smooth-shaded."}
     })
 }
 
 fn primitive_params() -> Value {
     json!({
         "type": "object",
-        "description": (
-            "Primitive-specific parameters. Only keys relevant to the chosen 'type' are read; \
-             unrelated keys are rejected. Mesh primitives are generated with bmesh (never operators), \
-             so they work headless. All lengths are metres."
-        ),
+        "description": "Primitive-specific parameters; keys not relevant to 'type' are rejected.",
         "properties": {
             "size": {
                 "type": "number",
                 "exclusiveMinimum": 0,
-                "description": "Cube/plane edge length or grid overall width (default 2.0); monkey uniform scale (default 1.0); text font size (default 1.0)."
+                "description": "Cube/plane edge length or grid overall width in metres, monkey uniform scale, or text font size. Defaults to 2.0 for cube/plane/grid, 1.0 for monkey and text."
             },
             "radius": {
                 "type": "number",
                 "minimum": 0,
-                "description": "Sphere/cylinder/cone/curve radius in metres (default 1.0)."
+                "default": 1, "description": "Sphere/cylinder/cone/curve radius in metres."
             },
             "radius2": {
                 "type": "number",
                 "minimum": 0,
-                "description": "Cone top radius in metres; 0 produces a pointed cone (default 0)."
+                "default": 0, "description": "Cone top radius in metres; 0 produces a pointed cone."
             },
             "major_radius": {
                 "type": "number",
                 "minimum": 0,
-                "description": "Torus distance in metres from the origin to the ring centre (default 1.0)."
+                "default": 1, "description": "Torus distance in metres from the origin to the ring centre."
             },
             "minor_radius": {
                 "type": "number",
                 "minimum": 0,
-                "description": "Torus ring radius in metres (default 0.25)."
+                "default": 0.25, "description": "Torus ring radius in metres."
             },
             "subdivisions": {
                 "type": "integer",
                 "minimum": 1,
                 "maximum": 6,
-                "description": "Icosphere subdivision level (default 2); each level quadruples the triangle count."
+                "default": 2, "description": "Icosphere subdivision level."
             },
             "segments": {
                 "type": "integer",
                 "minimum": 3,
                 "maximum": 512,
-                "description": "Radial segments for spheres/cylinder/cone/torus, or grid X segments (defaults: sphere 32, cylinder/cone 32, torus 48, grid 10)."
+                "description": "Radial segments for sphere/cylinder/cone/torus, or grid X segments. Defaults to 32 for sphere/cylinder/cone, 48 for torus, 10 for grid."
             },
             "rings": {
                 "type": "integer",
                 "minimum": 3,
                 "maximum": 512,
-                "description": "UV-sphere latitude rings (default 16), torus minor segments (default 12), or grid Y segments (defaults to 'segments')."
+                "description": "UV-sphere latitude rings, torus minor segments, or grid Y segments. Defaults to 16 for uv_sphere, 12 for torus, and to 'segments' for grid."
             },
             "depth": {
                 "type": "number",
                 "exclusiveMinimum": 0,
-                "description": "Cylinder/cone height in metres (default 2.0)."
+                "default": 2, "description": "Cylinder/cone height in metres."
             },
             "vertices": {
                 "type": "array",
                 "items": vec3("Vertex position in metres."),
-                "description": "Explicit mesh vertices (type='mesh' only)."
+                "description": "Explicit mesh vertices; type='mesh' only."
             },
             "edges": {
                 "type": "array",
@@ -136,7 +139,7 @@ fn primitive_params() -> Value {
                     "minItems": 2,
                     "maxItems": 2
                 },
-                "description": "Explicit mesh edges as [a, b] vertex-index pairs (type='mesh' only, optional)."
+                "description": "Explicit mesh edges as [a, b] vertex-index pairs; type='mesh' only."
             },
             "faces": {
                 "type": "array",
@@ -145,32 +148,34 @@ fn primitive_params() -> Value {
                     "items": {"type": "integer", "minimum": 0},
                     "minItems": 3
                 },
-                "description": "Explicit mesh faces as lists of 3+ vertex indices (type='mesh' only)."
+                "description": "Explicit mesh faces as lists of 3+ vertex indices; type='mesh' only."
             },
             "lens": {
                 "type": "number",
                 "exclusiveMinimum": 0,
-                "description": "Camera focal length in millimetres (default 50)."
+                "default": 50, "description": "Camera focal length in millimetres."
             },
             "sensor_width": {
                 "type": "number",
                 "exclusiveMinimum": 0,
-                "description": "Camera sensor width in millimetres (default 36)."
+                "default": 36,
+                "description": "Camera sensor width in millimetres."
             },
             "camera_type": {
                 "type": "string",
                 "enum": ["PERSP", "ORTHO", "PANO"],
-                "description": "Camera projection type (default PERSP)."
+                "default": "PERSP",
+                "description": "Camera projection type."
             },
             "clip_start": {
                 "type": "number",
                 "exclusiveMinimum": 0,
-                "description": "Camera near clip distance in metres (default 0.1)."
+                "default": 0.1, "description": "Camera near clip distance in metres."
             },
             "clip_end": {
                 "type": "number",
                 "exclusiveMinimum": 0,
-                "description": "Camera far clip distance in metres (default 1000)."
+                "default": 1000, "description": "Camera far clip distance in metres."
             },
             "ortho_scale": {
                 "type": "number",
@@ -180,45 +185,45 @@ fn primitive_params() -> Value {
             "light_type": {
                 "type": "string",
                 "enum": ["POINT", "SUN", "SPOT", "AREA"],
-                "description": "Light kind (default POINT)."
+                "default": "POINT", "description": "Light kind."
             },
             "energy": {
                 "type": "number",
                 "minimum": 0,
-                "description": "Light power in watts (SUN uses irradiance W/m^2; defaults 1000, SUN 3)."
+                "description": "Light power in watts, or irradiance in W/m^2 for SUN. Defaults to 1000, or 3 for SUN."
             },
             "color": {
                 "type": "array",
                 "items": {"type": "number", "minimum": 0, "maximum": 1},
                 "minItems": 3,
                 "maxItems": 4,
-                "description": "Linear RGB (or RGBA) light colour, each channel 0..1 (default white)."
+                "description": "Linear RGB (or RGBA) light colour, per channel 0..1. Defaults to white."
             },
             "shadow_soft_size": {
                 "type": "number",
                 "minimum": 0,
-                "description": "Point/spot shadow softness radius in metres (default 0.25)."
+                "default": 0.25, "description": "Point/spot shadow softness radius in metres."
             },
             "size_y": {
                 "type": "number",
                 "exclusiveMinimum": 0,
-                "description": "Area-light Y size in metres when the shape is rectangular."
+                "description": "Area-light Y size in metres for rectangular shapes."
             },
             "spot_size_degrees": {
                 "type": "number",
                 "minimum": 1,
                 "maximum": 180,
-                "description": "Spot cone angle in degrees (default 45)."
+                "default": 45, "description": "Spot cone angle in degrees."
             },
             "spot_blend": {
                 "type": "number",
                 "minimum": 0,
                 "maximum": 1,
-                "description": "Spot cone edge softness, 0 = hard edge and 1 = fully blended (default 0.15)."
+                "default": 0.15, "description": "Spot cone edge softness; 0 is a hard edge, 1 fully blended."
             },
             "text": {
                 "type": "string",
-                "description": "Text body for type='text' (default 'Text')."
+                "default": "Text", "description": "Text body for type='text'."
             },
             "points": {
                 "type": "array",
@@ -228,27 +233,27 @@ fn primitive_params() -> Value {
             },
             "cyclic": {
                 "type": "boolean",
-                "description": "Close the curve spline (default false)."
+                "default": false, "description": "Close the curve spline."
             },
             "extrude": {
                 "type": "number",
                 "minimum": 0,
-                "description": "Text extrude depth or curve bevel depth in metres (default 0)."
+                "default": 0, "description": "Text extrude depth or curve bevel depth in metres."
             },
             "align_x": {
                 "type": "string",
                 "enum": ["LEFT", "CENTER", "RIGHT"],
-                "description": "Text horizontal alignment (default LEFT)."
+                "default": "LEFT", "description": "Text horizontal alignment."
             },
             "empty_display_type": {
                 "type": "string",
                 "enum": ["PLAIN_AXES", "ARROWS", "SINGLE_ARROW", "CIRCLE", "CUBE", "SPHERE", "CONE", "IMAGE"],
-                "description": "Empty viewport display shape (default PLAIN_AXES)."
+                "default": "PLAIN_AXES", "description": "Empty viewport display shape."
             },
             "empty_display_size": {
                 "type": "number",
                 "exclusiveMinimum": 0,
-                "description": "Empty viewport display size in metres (default 1.0)."
+                "default": 1, "description": "Empty viewport display size in metres."
             }
         },
         "additionalProperties": false
@@ -274,16 +279,7 @@ fn summary_result(extra: Value, required: &[&str]) -> Value {
 fn custom_props_schema() -> Value {
     json!({
         "type": "object",
-        "description": (
-            "Custom properties to create or update. A plain JSON value sets the property directly. \
-             To also publish UI metadata, supply an object {default|value, min?, max?, soft_min?, \
-             soft_max?, description?, subtype?, step?, precision?, type?}; it is stored on an IDProperty \
-             group so rig controls and drivers can read it. A new property takes its type from the \
-             value, so a whole number such as 2 makes an INT unless a bound is fractional; type \
-             \"FLOAT\" (or \"INT\") sets it explicitly, e.g. {\"lift\": {\"value\": 2, \"type\": \
-             \"FLOAT\"}}; INT bounds must be whole. An existing FLOAT property stays FLOAT. A null \
-             value deletes the property."
-        ),
+        "description": "Properties to create or update: a plain JSON value sets the property directly, or {default|value, min?, max?, soft_min?, soft_max?, description?, subtype?, step?, precision?, type?} also publishes UI metadata on the IDProperty group that rig controls and drivers read; a new property takes its type from the value, so a whole number makes an INT unless a bound is fractional or type is \"FLOAT\", INT bounds must be whole, an array becomes a vector property, an existing FLOAT stays FLOAT, and a null value deletes the property.",
         "additionalProperties": {
             "type": ["number", "boolean", "string", "array", "object", "null"]
         }
@@ -295,63 +291,45 @@ pub fn specs() -> Vec<CommandSpec> {
         CommandSpec {
             name: "object.create".into(),
             category: "object".into(),
-            summary: "Create a primitive mesh, empty, camera, light, curve, text or explicit-mesh object. Use object.duplicate to copy an existing object and mesh.from_data for custom topology.".into(),
-            description: (
-                "Creates one new object and links it into the scene (or the named collection). Mesh \
-                 primitives (cube, ico_sphere, uv_sphere, cylinder, cone, torus, plane, grid, monkey) \
-                 and explicit 'mesh' geometry are generated with bmesh, never operators, so the command \
-                 is fully headless-safe. Camera, light, empty, curve and text datablocks are created \
-                 directly. location/rotation/scale become the object's local transform; when 'parent' \
-                 is given the parent-inverse is compensated so 'location' stays the object's world \
-                 location. An explicit 'name' that already exists raises INVALID_STATE; omit it to let \
-                 Blender auto-suffix. Use object.transform afterwards for precise aiming or baking."
-            ).into(),
-            when_to_use: (
-                "Use as the first step when authoring geometry, lights, cameras or rigs. Prefer it over \
-                 mesh.from_data when a standard primitive or non-mesh object is enough; use mesh.from_data \
-                 for explicit vertex/face topology and object.duplicate to copy existing objects."
-            ).into(),
-            side_effects: (
-                "Adds an object (and for cameras/lights a camera/light datablock) to the current file. \
-                 With 'collection', creates that collection under the scene collection when missing. \
-                 Does not select, activate or frame the new object. Snapshot first if you may need to roll back."
-            ).into(),
-            cost_hint: "Cheap; mesh primitives grow with their resolution.".into(),
+            summary: "Create a primitive mesh, empty, camera, light, curve, text, armature or explicit-mesh object. Use object.duplicate to copy an existing object, mesh.from_data for custom topology.".into(),
+            description: "Mesh primitives and type='mesh' are built with bmesh, not operators.\nlocation/rotation/scale set the local transform; with 'parent' the parent-inverse is compensated so 'location' stays the world location.\nDoes not select, activate or frame the new object.\nUse object.transform afterwards for precise aiming or baking transforms.".into(),
+            side_effects: "Adds an object (plus its camera/light/curve/text/armature datablock) to the file and creates the target collection when missing.".into(),
+            cost_hint: "Cheap; grows with primitive resolution.".into(),
             params_schema: json!({
                 "type": "object",
                 "properties": {
                     "type": {
                         "type": "string",
                         "enum": OBJECT_TYPES,
-                        "description": "Primitive/object kind to create. 'mesh' reads explicit geometry from params.vertices/edges/faces."
+                        "description": "Object kind to create. 'mesh' reads explicit geometry from params.vertices/edges/faces; 'armature' is created empty — add bones with armature.bones."
                     },
                     "name": {
                         "type": "string",
                         "minLength": 1,
-                        "description": "Explicit unique object name. Omit to let Blender auto-suffix (Cube, Cube.001, ...)."
+                        "description": "Explicit object name; a name already in use raises INVALID_STATE. Omitted names are auto-suffixed (Cube, Cube.001)."
                     },
-                    "location": vec3("World-space location in metres (default [0, 0, 0])."),
+                    "location": vec3_default("World-space location in metres.", json!([0, 0, 0])),
                     "rotation_euler": vec3("Local Euler rotation in radians. Mutually exclusive with rotation_degrees."),
-                    "rotation_degrees": vec3("Local Euler rotation in degrees (converted to radians). Mutually exclusive with rotation_euler."),
-                    "scale": vec3("Local per-axis scale multipliers (default [1, 1, 1])."),
+                    "rotation_degrees": vec3("Local Euler rotation in degrees. Mutually exclusive with rotation_euler."),
+                    "scale": vec3_default("Local per-axis scale multipliers.", json!([1, 1, 1])),
                     "smooth": {
                         "type": "boolean",
-                        "description": "Apply smooth shading to every mesh polygon (default false = flat)."
+                        "default": false, "description": "Smooth-shade every mesh polygon instead of flat."
                     },
                     "parent": {
                         "type": "string",
                         "minLength": 1,
-                        "description": "Existing object to parent to while keeping the requested world location."
+                        "description": "Existing object to parent the new object to."
                     },
                     "collection": {
                         "type": "string",
                         "minLength": 1,
-                        "description": "Target collection name; created under the scene collection if missing. Defaults to the view layer's active collection, which is the scene collection after session.reset (Blender's factory startup scene makes 'Collection' active)."
+                        "description": "Collection to link the object into; created under the scene collection when missing. Defaults to the view layer's active collection."
                     },
                     "params": primitive_params(),
                     "props": {
                         "type": "object",
-                        "description": "RNA properties of the new object's data (mesh, camera, light, curve, text, armature) by name, e.g. {display_type: 'BBONE'} on an armature; datablock pointers take a name. 'armature' creates an empty armature: add bones with armature.bones."
+                        "description": "RNA properties of the new object's data-block by name, e.g. {display_type: 'BBONE'}; datablock pointers take a name."
                     },
                     "detail": crate::detail_param(COMPACT_SUMMARY)
                 },
@@ -360,7 +338,7 @@ pub fn specs() -> Vec<CommandSpec> {
             }),
             result_schema: summary_result(
                 json!({
-                    "primitive": {"type": "string", "description": "The requested primitive kind from params.type."}
+                    "primitive": {"type": "string", "description": "Requested primitive kind."}
                 }),
                 &["name", "type"]
             ),
@@ -411,31 +389,10 @@ pub fn specs() -> Vec<CommandSpec> {
         CommandSpec {
             name: "object.transform".into(),
             category: "object".into(),
-            summary: "Set or offset an object's location, rotation and scale, aim it with look_at, or apply its transform to the mesh. Use object.set for other object properties.".into(),
-            description: (
-                "Updates an object's local transform in place. Values are absolute by default; with \
-                 delta=true location and rotation are added and scale is multiplied. rotation_degrees is \
-                 a degrees convenience for rotation_euler (pass only one). look_at rotates the object's \
-                 track_axis (default '-Z') towards a world-space point using up_axis (default 'Y'), the \
-                 same convention cameras use; it overwrites rotation_euler/rotation_degrees. \
-                 apply_transform=true bakes the full local matrix into mesh vertices and resets the \
-                 object transform to identity, first un-sharing the mesh data when another object \
-                 links it. Only MESH objects can be baked. Returns the final local transform and \
-                 4x4 row-major world matrix."
-            ).into(),
-            when_to_use: (
-                "Use for position/rotation/scale edits on an existing object. To rest an object on the \
-                 surface below use object.drop, and to frame objects with a camera use camera.fit, \
-                 instead of computing the values by hand. Use object.set for rename, \
-                 parenting, collections, visibility, shading or custom properties; use camera.configure \
-                 or light.configure when the object also needs lens/light settings."
-            ).into(),
-            side_effects: (
-                "Mutates the object's local transform and therefore its world matrix, children and any \
-                 drivers that read it. apply_transform rewrites mesh vertex positions, can unshare mesh \
-                 data, and permanently removes the transform from the object."
-            ).into(),
-            cost_hint: "Cheap; apply_transform grows with vertices.".into(),
+            summary: "Set or offset an object's location, rotation and scale, aim it with look_at, or bake its transform into the mesh. Use object.set for other object properties.".into(),
+            description: "Pass only one of rotation_euler, rotation_degrees.\nUse object.drop to rest an object on the surface below, camera.fit to frame objects with a camera.\nUse camera.configure or light.configure for lens/light settings.".into(),
+            side_effects: "Rewrites the object's local transform and world matrix, and therefore its children and any drivers that read it; apply_transform also rewrites mesh vertex positions and may unshare mesh data.".into(),
+            cost_hint: "Cheap; grows with vertex count when apply_transform is set.".into(),
             params_schema: json!({
                 "type": "object",
                 "properties": {
@@ -444,28 +401,28 @@ pub fn specs() -> Vec<CommandSpec> {
                         "minLength": 1,
                         "description": "Object to transform."
                     },
-                    "location": vec3("Absolute location in metres, or an offset when delta=true."),
-                    "rotation_euler": vec3("Absolute Euler rotation in radians, or a delta when delta=true."),
-                    "rotation_degrees": vec3("Absolute Euler rotation in degrees, or a delta when delta=true."),
-                    "scale": vec3("Absolute per-axis scale, or a multiplier when delta=true."),
+                    "location": vec3("Location in metres, or an offset when delta=true."),
+                    "rotation_euler": vec3("Euler rotation in radians, or a delta when delta=true."),
+                    "rotation_degrees": vec3("Euler rotation in degrees, or a delta when delta=true."),
+                    "scale": vec3("Per-axis scale, or a multiplier when delta=true."),
                     "delta": {
                         "type": "boolean",
-                        "description": "Add location/rotation and multiply scale instead of replacing them (default false)."
+                        "default": false, "description": "Add location and rotation and multiply scale instead of replacing them."
                     },
-                    "look_at": vec3("World-space point in metres to aim the object's track axis at."),
+                    "look_at": vec3("World-space point in metres to aim track_axis at; overwrites rotation_euler and rotation_degrees."),
                     "track_axis": {
                         "type": "string",
                         "enum": ["-Z", "Z", "-Y", "Y", "-X", "X"],
-                        "description": "Local axis pointed at look_at (default '-Z', the camera forward axis)."
+                        "default": "-Z", "description": "Local axis pointed at look_at; -Z is the camera forward axis."
                     },
                     "up_axis": {
                         "type": "string",
                         "enum": ["Y", "Z", "X"],
-                        "description": "Up-axis constraint for look_at (default 'Y')."
+                        "default": "Y", "description": "Up-axis constraint for look_at."
                     },
                     "apply_transform": {
                         "type": "boolean",
-                        "description": "Bake the local transform into mesh vertices and reset the object transform to identity (default false)."
+                        "default": false, "description": "Bake the full local matrix into mesh vertices and reset the local transform to identity, unsharing the mesh data first when another object links it; errors on non-MESH objects."
                     }
                 },
                 "required": ["name"],
@@ -478,9 +435,9 @@ pub fn specs() -> Vec<CommandSpec> {
                     "type": {"type": "string"},
                     "location": vec3("Final local location in metres."),
                     "rotation_euler": vec3("Final local Euler rotation in radians."),
-                    "rotation_degrees": vec3("Final local Euler rotation in degrees."),
-                    "rotation_mode": {"type": "string", "description": "Active rotation mode, normally XYZ."},
-                    "scale": vec3("Final local scale."),
+                    "rotation_degrees": vec3(""),
+                    "rotation_mode": {"type": "string", "description": "Active rotation mode."},
+                    "scale": vec3(""),
                     "matrix_world": {
                         "type": "array",
                         "items": {"type": "array", "items": {"type": "number"}},
@@ -516,43 +473,25 @@ pub fn specs() -> Vec<CommandSpec> {
             name: "object.set".into(),
             category: "object".into(),
             summary: "Rename, reparent, move between collections, hide, smooth-shade or set custom properties on an object. Use object.transform for location, rotation and scale.".into(),
-            description: (
-                "Non-transform object edits applied in one atomic call: rename to a unique new_name, \
-                 parent/unparent (preserving the world transform by default via the parent-inverse), move \
-                 the object into one collection, toggle viewport/render visibility, toggle smooth/flat \
-                 shading on meshes, and create/update/delete custom properties with optional UI metadata. \
-                 Custom properties are the mechanism for rig controls and drivers, so their types matter: \
-                 numbers become floats/ints, arrays become vectors, and metadata objects define min/max. \
-                 Parent cycles are rejected. A missing object or parent raises NOT_FOUND; a duplicate \
-                 new_name raises INVALID_STATE."
-            ).into(),
-            when_to_use: (
-                "Use for metadata and scene-organisation edits. Use object.transform for location/rotation/\
-                 scale, rig.drive to bind a custom property to a target, and material.assign for shading."
-            ).into(),
-            side_effects: (
-                "Renaming changes the name other commands must use. Reparenting changes the world transform \
-                 of children unless keep_transform=true. Moving collections can change collection visibility \
-                 and render inclusion. Setting custom properties can alter driver-driven animation and thus \
-                 evaluated geometry on the next depsgraph update."
-            ).into(),
+            description: "All requested edits apply in one atomic call.\nParent cycles are rejected.\nA missing object or parent raises NOT_FOUND; a duplicate new_name raises INVALID_STATE.\nUse rig.drive to bind a custom property to a target, material.assign for materials.".into(),
+            side_effects: "Changes the object's name, parent (and children's world transforms), collection linkage (which can change collection visibility and render inclusion), visibility, shading and custom properties; custom property changes can alter driver-driven animation on the next depsgraph update.".into(),
             cost_hint: "Cheap.".into(),
             params_schema: json!({
                 "type": "object",
                 "properties": {
                     "name": {"type": "string", "minLength": 1, "description": "Object to edit."},
-                    "new_name": {"type": "string", "minLength": 1, "description": "New unique object name (Blender updates references)."},
+                    "new_name": {"type": "string", "minLength": 1, "description": "New object name; Blender updates references to it."},
                     "parent": {
                         "type": ["string", "null"],
                         "description": "Parent object name, or null to unparent."
                     },
                     "parent_bone": {
                         "type": ["string", "null"],
-                        "description": "With parent (an armature): parent to this bone instead of the object (parent_type BONE); null parents to the object. With keep_transform the world transform is kept against the rest pose, so the object follows the bone from where it stands."
+                        "description": "With an armature parent, parents to this bone (parent_type BONE) instead of the object, or null to parent to the object; keep_transform preserves the world transform against the rest pose."
                     },
                     "keep_transform": {
                         "type": "boolean",
-                        "description": "Preserve the object's world transform when reparenting (default true): the parent inverse becomes the inverted parent world matrix, as bpy's keep-transform parenting."
+                        "default": true, "description": "Preserve the object's world transform when reparenting by setting the parent inverse to the inverted parent world matrix."
                     },
                     "collection": {
                         "type": "string",
@@ -563,7 +502,7 @@ pub fn specs() -> Vec<CommandSpec> {
                     "hide_render": {"type": "boolean", "description": "Exclude the object from renders."},
                     "smooth": {
                         "type": "boolean",
-                        "description": "Smooth (true) or flat (false) shade every polygon; mesh objects only."
+                        "description": "Smooth- or flat-shade every polygon; mesh objects only."
                     },
                     "custom_props": custom_props_schema(),
                     "detail": crate::detail_param(COMPACT_SUMMARY)
@@ -571,7 +510,7 @@ pub fn specs() -> Vec<CommandSpec> {
                 "required": ["name"],
                 "additionalProperties": false
             }),
-            result_schema: summary_result(json!({"parent_bone": {"type": ["string", "null"], "description": "Bone the object is parented to (parent_type BONE), else null."}}), &["name", "type"]),
+            result_schema: summary_result(json!({"parent_bone": {"type": ["string", "null"], "description": "Bone the object is parented to (parent_type BONE)."}}), &["name", "type"]),
             examples: vec![
                 CommandExample {
                     params: json!({"name": "Cube", "parent": "Empty"}),
@@ -600,37 +539,23 @@ pub fn specs() -> Vec<CommandSpec> {
         CommandSpec {
             name: "object.delete".into(),
             category: "object".into(),
-            summary: "Delete objects by name, optionally purging orphaned data. Run snapshot.save first if you may want them back.".into(),
-            description: (
-                "Removes objects by name, via a single 'name' or an 'objects' list. Every name is validated \
-                 before anything is deleted: one missing name raises NOT_FOUND and leaves the scene \
-                 untouched. With purge_orphans=true, datablocks left with zero users (meshes, materials, \
-                 textures, images, node groups, ...) are purged afterwards and the purged count is \
-                 returned. Deleting an object with children leaves them unparented but in place."
-            ).into(),
-            when_to_use: (
-                "Use to remove objects you created or no longer need. Use modifier.remove / constraint.remove \
-                 to remove just part of an object; use session.reset to clear the whole scene; snapshot \
-                 first because deletion cannot be undone."
-            ).into(),
-            side_effects: (
-                "Unlinks and frees the objects. purge_orphans is file-wide: it can also free orphans created \
-                 by earlier commands, not only by this deletion, so use it deliberately."
-            ).into(),
+            summary: "Delete objects by name, optionally purging orphaned datablocks. Use modifier.remove or constraint.remove to strip part of an object; session.reset to clear the whole scene.".into(),
+            description: "Pass either `name` or `objects`.\nAll names are validated first: one missing name raises NOT_FOUND and deletes nothing.\nChildren of a deleted object are left unparented and in place.\nNot undoable; call snapshot.save beforehand to keep a way back.".into(),
+            side_effects: "Unlinks and frees the named objects, and with purge_orphans any zero-user datablock in the file.".into(),
             cost_hint: "Cheap; purge_orphans sweeps all datablocks.".into(),
             params_schema: json!({
                 "type": "object",
                 "properties": {
-                    "name": {"type": "string", "minLength": 1, "description": "Single object name to delete."},
+                    "name": {"type": "string", "minLength": 1, "description": "Single object name to delete; mutually exclusive with objects."},
                     "objects": {
                         "type": "array",
                         "items": {"type": "string", "minLength": 1},
                         "minItems": 1,
-                        "description": "List of object names to delete (alternative to 'name')."
+                        "description": "Object names to delete; mutually exclusive with name."
                     },
                     "purge_orphans": {
                         "type": "boolean",
-                        "description": "After deletion, purge every datablock with zero users (default false)."
+                        "default": false, "description": "Purge every zero-user datablock (meshes, materials, textures, images, node groups, ...) after deletion, file-wide, including orphans left by earlier commands."
                     }
                 },
                 "additionalProperties": false
@@ -640,7 +565,7 @@ pub fn specs() -> Vec<CommandSpec> {
                 "properties": {
                     "deleted": {"type": "array", "items": {"type": "string"}, "description": "Names actually removed, in request order."},
                     "count": {"type": "integer", "minimum": 0, "description": "Number of objects removed."},
-                    "purged": {"type": "integer", "minimum": 0, "description": "Number of orphan datablocks purged."}
+                    "purged": {"type": "integer", "minimum": 0, "description": "Orphan datablocks purged."}
                 },
                 "required": ["deleted", "count", "purged"]
             }),
@@ -661,23 +586,9 @@ pub fn specs() -> Vec<CommandSpec> {
         CommandSpec {
             name: "object.duplicate".into(),
             category: "object".into(),
-            summary: "Duplicate an object as a deep copy or as a linked duplicate that shares its data. Use object.create for a fresh object.".into(),
-            description: (
-                "Copies an object together with its modifiers, constraints, custom properties and animation \
-                 data into the same collection(s). linked=false (default) deep-copies the object data-block \
-                 (mesh, curve, light, camera, ...); linked=true shares it, matching Blender's Alt+D so edits \
-                 to data affect both. Optionally give the copy a new_name, an absolute 'location', and/or an \
-                 'offset' added to the source location. Explicit names that already exist raise \
-                 INVALID_STATE. The copy is not selected or made active."
-            ).into(),
-            when_to_use: (
-                "Use for repeated props or instancing. Use object.create for a fresh primitive, object.join \
-                 to merge geometry, or object.transform to move the copy afterwards."
-            ).into(),
-            side_effects: (
-                "Adds a new object. Deep copies duplicate mesh data on the next evaluation (memory grows with \
-                 geometry); linked copies share data, so later mesh edits affect every linked object."
-            ).into(),
+            summary: "Duplicate an object as a deep copy or as a linked duplicate sharing its data. Use object.create for a fresh object.".into(),
+            description: "Copies modifiers, constraints, custom properties and animation data into the source's collection(s).\nlinked=false deep-copies the object data-block (mesh, curve, light, camera, ...); linked=true shares it (Alt+D).\nThe copy is not selected or made active.\nUse object.join to merge geometry, object.transform to move the copy afterwards.".into(),
+            side_effects: "Adds a new object, plus a copied data-block when linked is false.".into(),
             cost_hint: "Cheap; deep copies grow with mesh size.".into(),
             params_schema: json!({
                 "type": "object",
@@ -686,15 +597,15 @@ pub fn specs() -> Vec<CommandSpec> {
                     "new_name": {
                         "type": "string",
                         "minLength": 1,
-                        "description": "Name for the copy; must not exist. Omit for Blender's auto-suffix."
+                        "description": "Name for the copy; raises INVALID_STATE if it already exists. Omit for Blender's auto-suffix."
                     },
                     "linked": {
                         "type": "boolean",
-                        "description": "Share the source data-block instead of copying it (default false)."
+                        "default": false, "description": "Share the source data-block instead of copying it."
                     },
-                    "location": vec3("Absolute location in metres for the copy (defaults to the source location)."),
+                    "location": vec3("Absolute location in metres for the copy. Defaults to the source location."),
                     "offset": vec3("Offset in metres added to the copy's location after 'location'."),
-                    "detail": crate::detail_param("the result leaves out what repeats the request (source, linked: false), unset data and mesh counts, and a zero location.")
+                    "detail": crate::detail_param("what repeats the request (source, linked: false), unset data and mesh counts, and a zero location.")
                 },
                 "required": ["name"],
                 "additionalProperties": false
@@ -730,27 +641,9 @@ pub fn specs() -> Vec<CommandSpec> {
         CommandSpec {
             name: "object.join".into(),
             category: "object".into(),
-            summary: "Merge mesh objects into a target mesh, remapping materials and UVs. Use object.duplicate to copy instead.".into(),
-            description: (
-                "Merges one or more mesh objects ('objects') into the target 'name' in the target's local space, implemented \
-                 with bmesh rather than operators so it is headless-safe. Each source's geometry is \
-                 transformed by its world matrix relative to the target. UV layers are preserved, source \
-                 materials are appended to the target's slots and face material indices are remapped. \
-                 Sources are deleted afterwards unless remove_sources=false; like object.delete, their \
-                 children are left unparented but in place. Modifiers are NOT applied: \
-                 base mesh data is merged. Non-mesh targets/sources, joining an object into itself, and \
-                 meshes with shape keys raise INVALID_STATE. Returns the merged counts and material slots."
-            ).into(),
-            when_to_use: (
-                "Use to consolidate several mesh parts into one object before export or modifier work. Use \
-                 object.duplicate for copies, or modifier.add with a BOOLEAN/join-style workflow when the \
-                 parts must stay editable."
-            ).into(),
-            side_effects: (
-                "Rewrites the target mesh and, by default, deletes the source objects. The target's active \
-                 object data is replaced in place, so existing references to the target remain valid while \
-                 source objects disappear."
-            ).into(),
+            summary: "Merges mesh objects into a target mesh with bmesh, remapping materials and UVs. Use object.duplicate to copy instead.".into(),
+            description: "Each source's geometry is transformed by its world matrix into the target's local space; UV layers are preserved, source materials are appended to the target's slots and face material indices are remapped.\nModifiers are not applied, base mesh data is merged; use modifier.add with a BOOLEAN workflow to keep parts editable.\nThe target's mesh data is replaced in place, so existing references to the target stay valid.\nINVALID_STATE: non-mesh target or source, joining an object into itself, meshes with shape keys.".into(),
+            side_effects: "Rewrites the target mesh and deletes the source objects.".into(),
             cost_hint: "Grows with total vertices and faces.".into(),
             params_schema: json!({
                 "type": "object",
@@ -764,7 +657,7 @@ pub fn specs() -> Vec<CommandSpec> {
                     },
                     "remove_sources": {
                         "type": "boolean",
-                        "description": "Delete source objects after joining (default true)."
+                        "default": true, "description": "Delete source objects after joining; their children are left unparented but in place."
                     }
                 },
                 "required": ["name", "objects"],
@@ -773,9 +666,9 @@ pub fn specs() -> Vec<CommandSpec> {
             result_schema: json!({
                 "type": "object",
                 "properties": {
-                    "name": {"type": "string", "description": "The target object that now holds the merged mesh."},
+                    "name": {"type": "string"},
                     "objects": {"type": "array", "items": {"type": "string"}, "description": "Source names merged into the target."},
-                    "removed_sources": {"type": "boolean", "description": "True when the sources were deleted."},
+                    "removed_sources": {"type": "boolean"},
                     "vertices": {"type": "integer", "minimum": 0},
                     "edges": {"type": "integer", "minimum": 0},
                     "polygons": {"type": "integer", "minimum": 0},

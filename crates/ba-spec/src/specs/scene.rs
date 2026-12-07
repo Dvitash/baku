@@ -8,7 +8,7 @@ fn vec3() -> Value {
 fn material_slots() -> Value {
     json!({
         "type": "array",
-        "description": "Material name per slot (null for an empty slot), in slot order.",
+        "description": "Material name per slot in slot order; null for an empty slot.",
         "items": {"type": ["string", "null"]}
     })
 }
@@ -171,7 +171,7 @@ fn driver_summary() -> Value {
             "source": {"type": "string", "description": "object, data or shape_keys."},
             "data_path": {"type": "string"},
             "index": {"type": "integer"},
-            "rna_path": {"type": "string", "description": "rna.get / rna.set path of the driver, e.g. objects[\"Crate\"].animation_data.drivers[0]; append .driver.expression or .driver.variables[0].targets[0].data_path to read or repair one setting."},
+            "rna_path": {"type": "string", "description": "rna.get / rna.set path, e.g. objects[\"Crate\"].animation_data.drivers[0]; append .driver.expression or .driver.variables[0].targets[0].data_path to read or repair one setting."},
             "expression": {"type": "string", "description": "Simple expression or Python expression source."},
             "is_simple_expression": {"type": "boolean", "description": "True when the expression is evaluated natively without Python."},
             "is_valid": {"type": "boolean"},
@@ -214,21 +214,21 @@ fn issue() -> Value {
     json!({
         "type": "object",
         "properties": {
-            "severity": {"type": "string", "enum": ["error", "warning", "info"], "description": "error makes ok false; warning and info never do. info is a plain fact about the scene (zero_scale, no_material) that is often intentional."},
+            "severity": {"type": "string", "enum": ["error", "warning", "info"], "description": "error makes ok false; warning and info never do. info is a plain fact about the scene that is often intentional."},
             "code": {
                 "type": "string",
                 "description": "Machine-readable check code: missing_camera, non_simple_driver, invalid_driver, dependency_cycle, zero_energy_light, empty_mesh, missing_image, no_material, invalid_resolution, invalid_samples, zero_scale, compositor_unbound, compositor_disabled."
             },
             "object": {"type": ["string", "null"], "description": "Offending object or datablock name; null for scene-level issues."},
             "message": {"type": "string"},
-            "fix_hint": {"type": "string", "description": "The command that repairs the issue in place, when there is one (invalid_driver: rna.set on the exact driver/variable/target path)."},
+            "fix_hint": {"type": "string", "description": "Command that repairs the issue in place when one exists; invalid_driver gives the rna.set on the exact driver/variable/target path."},
             "fix": {
                 "type": "object",
-                "description": "fix_hint as a ready-to-send command and params object (send params as-is with --json or as the MCP tool's arguments). A value in <angle brackets> is a placeholder to replace; otherwise it is derived (e.g. the nearest property name on the driver target that resolves).",
+                "description": "fix_hint as a ready-to-send command plus params object; send params as-is with --json or as the MCP tool's arguments. A value in <angle brackets> is a placeholder to replace, otherwise it is derived (e.g. the nearest property name on the driver target that resolves).",
                 "properties": {
                     "command": {"type": "string"},
                     "params": {"type": "object"},
-                    "cli": {"type": "string", "description": "The same call as one shell-quoted ba CLI line. CLI only: MCP results leave it out."}
+                    "cli": {"type": "string", "description": "The same call as one shell-quoted ba CLI line; present in CLI results only, omitted from MCP results."}
                 },
                 "required": ["command", "params"],
                 "additionalProperties": false
@@ -245,7 +245,7 @@ fn evaluated_row() -> Value {
         "properties": {
             "name": {"type": "string"},
             "type": {"type": "string"},
-            "location": {"type": "array", "items": {"type": "number"}, "description": "World-space translation in meters."},
+            "location": {"type": "array", "items": {"type": "number"}, "description": "World-space translation in metres."},
             "rotation_euler": {"type": "array", "items": {"type": "number"}, "description": "World-space rotation as Euler XYZ in radians."},
             "scale": {"type": "array", "items": {"type": "number"}, "description": "World-space scale."},
             "local_location": {"type": "array", "items": {"type": "number"}},
@@ -292,19 +292,19 @@ pub fn specs() -> Vec<CommandSpec> {
             "compact": {
                 "type": "boolean",
                 "default": false,
-                "description": "Return a lightweight summary (counts instead of full modifier/constraint arrays)."
+                "description": "Return counts in place of full modifier and constraint arrays."
             },
             "type_filter": {
                 "anyOf": [
                     {"type": "string"},
                     {"type": "array", "items": {"type": "string"}, "minItems": 1}
                 ],
-                "description": "Only include objects of these Blender types (MESH, LIGHT, CAMERA, EMPTY, CURVE, ...). Case-insensitive; accepts one type or a list."
+                "description": "Blender object types to include (MESH, LIGHT, CAMERA, EMPTY, CURVE, ...); case-insensitive, accepts a single type or a list."
             },
             "name_prefix": {"type": "string", "description": "Only include objects whose name starts with this prefix."},
-            "limit": {"type": "integer", "minimum": 0, "description": "Maximum number of objects to return after filtering (0 returns none)."},
-            "include_bounds": {"type": "boolean", "default": false, "description": "Evaluate the depsgraph and include each object's world_bbox (min/max/center/dimensions and eight corners)."},
-            "detail": crate::detail_param("the result has no collections and materials lists and no unset camera or world, rows leave out unset and default fields (parent, render and viewport visibility, empty modifier, constraint, material and custom property lists, zero location and rotation, unit scale), and without a limit at most 100 rows are listed (objects_omitted counts the rest).")
+            "limit": {"type": "integer", "minimum": 0, "description": "Maximum objects returned after type_filter and name_prefix; 0 returns none."},
+            "include_bounds": {"type": "boolean", "default": false, "description": "Evaluate the depsgraph and include each object's world_bbox."},
+            "detail": crate::detail_param("the collections and materials lists, an unset camera or world, unset and default row fields (parent, visibility, empty modifier, constraint, material and custom property lists, a zero location and rotation, unit scale), and rows past 100 without a limit (objects_omitted counts them).")
         },
         "additionalProperties": false
     });
@@ -313,11 +313,10 @@ pub fn specs() -> Vec<CommandSpec> {
         CommandSpec {
             name: "scene.inspect".into(),
             category: "scene".into(),
-            summary: "Return an overview of the scene and every object (type, transform, parent, modifiers, materials; bounds optional). Use it first to find names; scene.object_inspect for one object in depth.".into(),
-            description: "Reads bpy.data without changing it. Returns render settings (engine, resolution, samples, frames, FPS), active camera and world, collections, material names, and one summary row per object: type, local transform, parent, render visibility, modifiers, constraints, material slots and custom properties. By default the result is compact (see detail); detail: true gives every field of every row. Optional filters narrow the object list by type, name prefix and count. include_bounds=true adds depsgraph-evaluated world-space bounding boxes for the returned objects.".into(),
-            when_to_use: "Use first when you need a map of the scene or to find object names before editing. Use scene.object_inspect for one object's deep detail (drivers, fcurves, mesh stats, exact bounds); use scene.validate to find health problems rather than to describe content; use snapshot.diff to see changes against a baseline.".into(),
-            side_effects: "None. include_bounds=true forces a depsgraph evaluation but does not persist anything.".into(),
-            cost_hint: "Cheap; include_bounds:true adds an evaluation.".into(),
+            summary: "Return scene render settings plus one summary row per object (type, local transform, parent, modifiers, materials). Use scene.object_inspect for one object in depth.".into(),
+            description: "Rows cover render visibility, constraints, material slots and custom properties.\nscene.validate for health problems; snapshot.diff for changes against a baseline.".into(),
+            side_effects: "".into(),
+            cost_hint: "Cheap; include_bounds adds a depsgraph evaluation.".into(),
             params_schema: inspect_schema,
             result_schema: json!({
                 "type": "object",
@@ -329,7 +328,7 @@ pub fn specs() -> Vec<CommandSpec> {
                     "fps": {"type": "integer"},
                     "engine": {"type": "string"},
                     "resolution": {"type": "array", "description": "[width, height, percentage].", "items": {"type": "integer"}, "minItems": 3, "maxItems": 3},
-                    "samples": {"type": "integer", "description": "Render samples of the engine in 'engine' (Cycles samples for CYCLES, EEVEE taa_render_samples otherwise), as render.configure reports them."},
+                    "samples": {"type": "integer", "description": "Render samples for the reported engine: Cycles samples for CYCLES, EEVEE taa_render_samples otherwise, matching render.configure."},
                     "camera": {"type": ["string", "null"], "description": "Active camera object name."},
                     "world": {"type": ["string", "null"], "description": "Active world datablock name."},
                     "collections": {
@@ -347,11 +346,11 @@ pub fn specs() -> Vec<CommandSpec> {
                     "materials": {"type": "array", "items": {"type": "string"}},
                     "objects": {
                         "type": "array",
-                        "description": "Full rows, or with compact=true compact rows (modifiers_count and drivers_count instead of hide_render, modifiers, constraints and materials).",
+                        "description": "Compact rows carry modifiers_count and drivers_count in place of hide_render, modifiers, constraints and materials.",
                         "items": {"anyOf": [object_summary(), compact_object_summary(), compact_row()]}
                     },
                     "objects_total": {"type": "integer", "description": "Object count in the scene before filters."},
-                    "objects_omitted": {"type": "integer", "description": "Compact results without a limit: rows past the first 100 that were left out."},
+                    "objects_omitted": {"type": "integer", "description": "Rows past the first 100 left out of a compact result with no limit."},
                     "more": crate::more_schema(),
                     "compact": {"type": "boolean", "const": true, "description": "Present on compact results; collections is then empty."}
                 },
@@ -369,18 +368,17 @@ pub fn specs() -> Vec<CommandSpec> {
         CommandSpec {
             name: "scene.object_inspect".into(),
             category: "scene".into(),
-            summary: "Return one object's full detail at a frame (world matrix, evaluated bounds, mesh stats, custom properties, drivers, F-curves), or evaluated transforms of many objects at many frames (objects/frames, pose bones with bones:true). Use it instead of Python probe scripts.".into(),
-            description: "Returns one object's raw local transform (radians and degrees), evaluated 4x4 world matrix, depsgraph world-space bounding box, mesh statistics, custom properties with their UI metadata (min/max/default/description), modifiers, constraints, material slots, drivers and fcurves. frame=N evaluates the object at that frame and restores the scene's current frame before returning. With objects, frames or bones (or without name) it returns evaluated rows instead: for each frame in frames (subframes allowed; default the current frame) and each object in objects (or name; default every object), the evaluated world location, rotation (Euler XYZ radians) and scale, local transform, world matrix, world bounding box and custom properties; bones=true adds every pose bone of an armature in world space (head, tail, matrix_world). The frame is restored afterwards. Use it to verify timing, driver, constraint or physics results, or read a rig's pose over a shot in one call.".into(),
-            when_to_use: "Use when you need exact geometry, evaluated bounds, driver expressions or keyframe data for a single object, for example to debug a driver or verify a placement. Use scene.inspect for a whole-scene overview; use rna.get for arbitrary RNA properties not covered here; use objects/frames for many objects or frames at once.".into(),
-            side_effects: "With frame or frames the scene frame is temporarily changed and restored; no persistent scene change. Evaluates the depsgraph to obtain world matrix and bounds.".into(),
+            summary: "Returns one object's full detail at a frame (world matrix, evaluated bounds, mesh stats, custom properties, drivers, F-curves), or evaluated transforms of many objects at many frames.".into(),
+            description: "Modes: name alone (optionally with frame) -> full detail; objects, frames or bones, or no name -> evaluated rows.\nFull detail reports the raw local transform in radians and degrees; world matrix and bounds come from the depsgraph.\nUse scene.inspect for a whole-scene overview, rna.get for RNA properties not covered here.".into(),
+            side_effects: "Temporarily sets the scene frame and restores it; evaluates the depsgraph.".into(),
             cost_hint: "Cheap.".into(),
             params_schema: json!({
                 "type": "object",
                 "properties": {
-                    "name": {"type": "string", "minLength": 1, "description": "Object name (exact, case-sensitive). Alone (with frame): its full detail."},
-                    "frame": {"type": "integer", "description": "Evaluate at this frame, then restore the scene frame."},
-                    "objects": {"type": "array", "items": {"type": "string", "minLength": 1}, "description": "Evaluated rows of these objects (empty or omitted, without name: every object)."},
-                    "frames": {"type": "array", "items": {"type": "number"}, "minItems": 1, "description": "Evaluated rows at each of these frames (subframes allowed)."},
+                    "name": {"type": "string", "minLength": 1, "description": "Exact, case-sensitive object name; in evaluated-rows mode it selects that single object."},
+                    "frame": {"type": "integer", "description": "Evaluate at this frame. Defaults to scene.frame_current."},
+                    "objects": {"type": "array", "items": {"type": "string", "minLength": 1}, "description": "Objects of the evaluated rows; empty or omitted without name means every object."},
+                    "frames": {"type": "array", "items": {"type": "number"}, "minItems": 1, "description": "Frames of the evaluated rows; subframes allowed. Defaults to the current frame."},
                     "bones": {"type": "boolean", "default": false, "description": "Evaluated rows: add every pose bone of an armature in world space (head, tail, matrix_world)."}
                 },
                 "additionalProperties": false
@@ -427,11 +425,11 @@ pub fn specs() -> Vec<CommandSpec> {
                             },
                             {"type": "null"}
                         ],
-                        "description": "Mesh statistics, or null for non-mesh objects."
+                        "description": "Mesh statistics; null for non-mesh objects."
                     },
                     "custom_props": {
                         "type": "object",
-                        "description": "Custom properties with UI metadata, keyed by property name.",
+                        "description": "Custom properties with UI metadata (min, max, default, description), keyed by property name.",
                         "additionalProperties": custom_prop_detail()
                     },
                     "modifiers": {
@@ -499,10 +497,9 @@ pub fn specs() -> Vec<CommandSpec> {
         CommandSpec {
             name: "scene.validate".into(),
             category: "scene".into(),
-            summary: "Run read-only scene health checks (drivers, dependency cycles, missing images, missing materials, zero scale, ...) and return errors and warnings. Use it before long renders or hand-off.".into(),
-            description: "Checks for a missing active camera, non-simple object drivers, invalid drivers on any datablock (with the reason), dependency cycles (warning), zero-energy lights, empty meshes, missing image files, invalid render resolution/samples, render-visible geometry without a material (info) and zero-scale objects. Drivers, cycles, images, missing materials and zero scale are the same facts python.exec / python.run_file report in their health block. ok is true when there are no errors; warnings and info notes do not make ok false. Zero scale is reported as severity info (it is a common way to hide an object; hide_render / hide_viewport are the alternative that keeps the transform) and counts only in info_count. Every issue carries severity, a machine-readable code, the offending object/datablock (or null), and a human-readable message; invalid_driver issues also carry a fix_hint with the exact rna.set path that repairs the driver in place.".into(),
-            when_to_use: "Use before rendering or handing off a scene, and after batch edits, to catch problems that would waste a render. Use scene.inspect to read settings/objects, and scene.object_inspect to investigate one reported object. Validation is read-only, so it is safe to run repeatedly.".into(),
-            side_effects: "None; read-only checks. Consulted image paths and driver validity are not modified.".into(),
+            summary: "Run read-only scene health checks (drivers, dependency cycles, missing images, missing materials, zero scale, render settings) and return errors, warnings and info notes.".into(),
+            description: "Every issue carries severity, code, the offending object/datablock and a message.\nDependency cycles are severity warning.\nDrivers, cycles, missing images, missing materials and zero scale are the same facts python.exec / python.run_file report in their health block.\nUse scene.inspect for settings and objects, scene.object_inspect for one reported object.".into(),
+            side_effects: "".into(),
             cost_hint: "Cheap; grows with drivers, F-curves and objects.".into(),
             params_schema: json!({"type": "object", "properties": {}, "additionalProperties": false}),
             result_schema: json!({
@@ -511,7 +508,7 @@ pub fn specs() -> Vec<CommandSpec> {
                     "ok": {"type": "boolean", "description": "True when error_count is 0."},
                     "error_count": {"type": "integer", "minimum": 0},
                     "warning_count": {"type": "integer", "minimum": 0},
-                    "info_count": {"type": "integer", "minimum": 0, "description": "Issues with severity info."},
+                    "info_count": {"type": "integer", "minimum": 0, "description": "Issues with severity info; zero_scale and no_material count only here."},
                     "issues": {"type": "array", "items": issue()}
                 },
                 "required": ["ok", "error_count", "warning_count", "info_count", "issues"]

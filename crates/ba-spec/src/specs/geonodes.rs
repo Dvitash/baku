@@ -9,12 +9,12 @@ fn interface_input_schema() -> Value {
             "identifier": {"type": "string", "description": "Blender's stable identifier, normally Socket_N."},
             "socket_type": {"type": "string", "description": "NodeSocket type, e.g. NodeSocketGeometry or NodeSocketFloat."},
             "description": {"type": "string"},
-            "default": {"description": "Default value declared on the interface socket."},
+            "default": {"description": "Default declared on the interface socket."},
             "value": {"description": "Current value on the modifier instance."},
             "min": {"type": ["number", "null"]},
             "max": {"type": ["number", "null"]},
-            "subtype": {"type": "string", "description": "Optional subtype such as DISTANCE, ANGLE or FACTOR."},
-            "hide_in_modifier": {"type": "boolean", "description": "True when the socket is hidden in the modifier UI."}
+            "subtype": {"type": "string", "description": "Subtype such as DISTANCE, ANGLE or FACTOR."},
+            "hide_in_modifier": {"type": "boolean", "description": "Socket is hidden in the modifier UI."}
         }
     })
 }
@@ -94,7 +94,7 @@ fn link_info_schema() -> Value {
 fn evaluated_schema() -> Value {
     json!({
         "type": ["object", "null"],
-        "description": "Evaluated geometry statistics, or null when evaluate=false.",
+        "description": "Null when evaluate=false.",
         "properties": {
             "vertices": {"type": "integer", "minimum": 0},
             "polygons": {"type": "integer", "minimum": 0},
@@ -119,13 +119,13 @@ fn apply_interface_socket_schema() -> Value {
             "name": {"type": "string", "minLength": 1, "description": "Display name; also the key accepted by input_values."},
             "socket_type": {
                 "type": "string",
-                "description": "Blender interface socket type, e.g. NodeSocketGeometry, NodeSocketFloat, NodeSocketInt, NodeSocketVector, NodeSocketColor or NodeSocketBool. Defaults to NodeSocketFloat for inputs and NodeSocketGeometry for outputs."
+                "description": "Blender interface socket type, e.g. NodeSocketGeometry, NodeSocketFloat, NodeSocketInt, NodeSocketVector, NodeSocketColor, NodeSocketBool. Defaults to NodeSocketFloat for an input and NodeSocketGeometry for an output."
             },
             "description": {"type": "string"},
-            "default": {"description": "Default value for this group socket."},
+            "default": {"description": "Default value carried by the group socket."},
             "min": {"type": "number"},
             "max": {"type": "number"},
-            "subtype": {"type": "string", "description": "Optional socket subtype such as DISTANCE, ANGLE, FACTOR or TRANSLATION."}
+            "subtype": {"type": "string", "description": "Socket subtype such as DISTANCE, ANGLE, FACTOR or TRANSLATION."}
         },
         "required": ["name"],
         "additionalProperties": false
@@ -136,7 +136,7 @@ fn apply_node_schema() -> Value {
     json!({
         "type": "object",
         "properties": {
-            "id": {"type": "string", "minLength": 1, "description": "Optional stable id for later references."},
+            "id": {"type": "string", "minLength": 1, "description": "Stable id for references from later calls."},
             "name": {"type": "string", "minLength": 1, "description": "Node name used by links and patch updates."},
             "type": {
                 "type": "string",
@@ -184,8 +184,8 @@ fn apply_link_schema() -> Value {
     json!({
         "type": "object",
         "properties": {
-            "from": endpoint_schema("Source endpoint: 'NodeName.SocketName' string form or [node, socket]."),
-            "to": endpoint_schema("Destination endpoint: 'NodeName.SocketName' string form or [node, socket]."),
+            "from": endpoint_schema("Source endpoint as 'NodeName.SocketName' or [node, socket]; alternative to from_node plus from_socket."),
+            "to": endpoint_schema("Destination endpoint as 'NodeName.SocketName' or [node, socket]; alternative to to_node plus to_socket."),
             "from_node": {"type": "string", "description": "Source node name or id."},
             "from_socket": {"anyOf": [{"type": "string"}, {"type": "integer"}], "description": "Source socket name, identifier or index."},
             "to_node": {"type": "string", "description": "Destination node name or id."},
@@ -201,27 +201,9 @@ pub fn specs() -> Vec<CommandSpec> {
             name: "geonodes.apply".into(),
             category: "geonodes".into(),
             summary: "Create or update a Geometry Nodes modifier, its node tree and its exposed input values. Use nodegraph.apply for raw node-tree edits and modifier.add for built-in modifiers.".into(),
-            description: (
-                "Builds a GeometryNodeTree declaratively and attaches it to an object through a NODES \
-                 modifier. Interface sockets are created with the group interface API; nodes and links use \
-                 the same compact format as nodegraph.apply. NodeGroupInput and NodeGroupOutput are created \
-                 automatically, and a single unlinked geometry node is auto-wired when links are omitted. \
-                 Modifier input values are addressed by human-readable interface socket name and resolved to \
-                 the Blender identifier (Socket_N) automatically. In 'replace' mode a supplied nodes list \
-                 rebuilds the graph; omitted sections are left untouched, so a follow-up apply can change \
-                 only input_values without rebuilding nodes."
-            ).into(),
-            when_to_use: (
-                "Use for procedural, modifier-driven geometry with exposed inputs (scatter, displacement, \
-                 parametric shapes). Use nodegraph.apply for geometry-nodes graphs addressed as raw node \
-                 trees, and modifier.add when a built-in modifier is enough."
-            ).into(),
-            side_effects: (
-                "Creates or mutates the NODES modifier, its node group and the object's evaluated geometry. \
-                 replace mode discards the supplied tree's existing nodes and links. Changing interface \
-                 sockets invalidates modifier inputs that referenced removed sockets."
-            ).into(),
-            cost_hint: "Cheap to build; the next evaluation can be heavy for scatter or simulation graphs.".into(),
+            description: "Group Input and Group Output nodes are created automatically; links address them by those names.\nA single unlinked geometry node is auto-wired when links are omitted.\nOmitted sections are left untouched; a follow-up call can change only input_values.\nNode and link format matches nodegraph.apply; interface socket names resolve to Blender identifiers (Socket_N).".into(),
+            side_effects: "Creates or mutates the NODES modifier, its node group and the object's evaluated geometry; removed interface sockets invalidate modifier inputs that referenced them.".into(),
+            cost_hint: "Cheap to build; the next geometry evaluation can be heavy for scatter or simulation graphs.".into(),
             params_schema: json!({
                 "type": "object",
                 "properties": {
@@ -229,27 +211,27 @@ pub fn specs() -> Vec<CommandSpec> {
                     "node_group": {
                         "type": "string",
                         "minLength": 1,
-                        "description": "GeometryNodeTree name. Reuses an existing group with that name."
+                        "description": "GeometryNodeTree name; an existing group of that name is reused."
                     },
                     "modifier": {
                         "type": "string",
                         "minLength": 1,
-                        "description": "NODES modifier name. Defaults to the existing NODES modifier or 'GeometryNodes'."
+                        "description": "NODES modifier name. Defaults to the object's existing NODES modifier, else 'GeometryNodes'."
                     },
                     "mode": {
                         "type": "string",
                         "enum": ["replace", "patch"],
-                        "description": "replace (default) rebuilds supplied nodes/links; patch creates or updates them and keeps the rest."
+                        "default": "replace", "description": "replace rebuilds the supplied nodes and links, discarding the group's existing nodes and links; patch creates or updates them and keeps the rest."
                     },
                     "interface_inputs": {
                         "type": "array",
                         "items": apply_interface_socket_schema(),
-                        "description": "Declarative group input sockets, including defaults, min and max."
+                        "description": "Group input sockets to declare on the node group."
                     },
                     "interface_outputs": {
                         "type": "array",
                         "items": apply_interface_socket_schema(),
-                        "description": "Declarative group output sockets."
+                        "description": "Group output sockets to declare on the node group."
                     },
                     "nodes": {
                         "type": "array",
@@ -259,15 +241,15 @@ pub fn specs() -> Vec<CommandSpec> {
                     "links": {
                         "type": "array",
                         "items": apply_link_schema(),
-                        "description": "Links to create after the nodes exist."
+                        "description": "Links created after all nodes exist."
                     },
                     "input_values": {
                         "type": "object",
-                        "description": "Modifier input values keyed by interface socket name or identifier; applied to the live modifier instance.",
+                        "description": "Values applied to the live modifier instance, keyed by interface socket name or identifier.",
                         "additionalProperties": true
                     },
-                    "show_viewport": {"type": "boolean", "default": true, "description": "Evaluate the modifier in the viewport/depsgraph (default true)."},
-                    "show_render": {"type": "boolean", "default": true, "description": "Evaluate the modifier when rendering (default true)."}
+                    "show_viewport": {"type": "boolean", "default": true, "description": "Evaluate the modifier in the viewport/depsgraph."},
+                    "show_render": {"type": "boolean", "default": true, "description": "Evaluate the modifier when rendering."}
                 },
                 "required": ["object"],
                 "additionalProperties": false
@@ -324,25 +306,14 @@ pub fn specs() -> Vec<CommandSpec> {
         CommandSpec {
             name: "geonodes.inspect".into(),
             category: "geonodes".into(),
-            summary: "Read a Geometry Nodes modifier: interface inputs with current values, nodes, links and optionally evaluated geometry stats. Use nodegraph.inspect for the raw tree.".into(),
-            description: (
-                "Returns the NODES modifier name and node group, every group interface socket with its Blender \
-                 identifier plus the current modifier value, the full node list (type, props, socket defaults \
-                 and links), all graph links, and optionally the evaluated vertex/face counts and world \
-                 bounding box so geometry-node effects can be verified directly. evaluate=false skips the \
-                 depsgraph evaluation for a cheaper structural dump."
-            ).into(),
-            when_to_use: (
-                "Use to inspect a geometry-nodes setup from the modifier's point of view (interface names and \
-                 current values) before changing input_values. Use nodegraph.inspect for the raw tree and \
-                 scene.object_inspect for the object's transform and data."
-            ).into(),
-            side_effects: "None; read-only (evaluate=true triggers a depsgraph evaluation but no mutation).".into(),
-            cost_hint: "Cheap; evaluate:true adds one evaluation of the graph.".into(),
+            summary: "Reads a Geometry Nodes modifier: interface sockets with current modifier values, nodes, links, and optionally evaluated geometry stats. Use nodegraph.inspect for the raw tree.".into(),
+            description: "Interface sockets report both the declared default and the current modifier value. Use scene.object_inspect for the object's transform and data.".into(),
+            side_effects: "".into(),
+            cost_hint: "Cheap; evaluate:true adds one graph evaluation.".into(),
             params_schema: json!({
                 "type": "object",
                 "properties": {
-                    "object": {"type": "string", "minLength": 1, "description": "Object whose geometry-nodes modifier should be inspected."},
+                    "object": {"type": "string", "minLength": 1, "description": "Object whose geometry-nodes modifier is inspected."},
                     "modifier": {
                         "type": "string",
                         "minLength": 1,
@@ -350,7 +321,8 @@ pub fn specs() -> Vec<CommandSpec> {
                     },
                     "evaluate": {
                         "type": "boolean",
-                        "description": "Evaluate the depsgraph and include evaluated geometry stats (default true)."
+                        "default": true,
+                        "description": "Evaluate the depsgraph and include evaluated geometry stats; false gives a structural dump only."
                     }
                 },
                 "required": ["object"],
@@ -362,7 +334,7 @@ pub fn specs() -> Vec<CommandSpec> {
                     "object": {"type": "string"},
                     "object_type": {"type": "string"},
                     "modifier": {"type": "string"},
-                    "modifier_type": {"type": "string", "description": "Modifier type identifier, normally NODES."},
+                    "modifier_type": {"type": "string", "description": "Normally NODES."},
                     "node_group": {"type": "string"},
                     "show_viewport": {"type": "boolean"},
                     "show_render": {"type": "boolean"},

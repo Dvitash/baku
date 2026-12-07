@@ -53,11 +53,11 @@ fn edges(description: &str) -> Value {
 }
 
 fn camera_param() -> Value {
-    json!({"type": "string", "minLength": 1, "description": "Camera object name. Defaults to the camera Blender renders each frame with: the timeline marker's bound camera (as marker.shots resolves it), else the scene's active camera."})
+    json!({"type": "string", "minLength": 1, "description": "Camera object name. Defaults to the camera Blender renders the frame with: the timeline marker's bound camera (as marker.shots resolves it), else the scene's active camera."})
 }
 
 fn exact_param() -> Value {
-    json!({"type": "boolean", "default": false, "description": "Project every evaluated mesh vertex instead of the eight world bounding-box corners. Tighter for rotated or irregular meshes; costs a pass over the vertices. Objects without a mesh fall back to their bounds."})
+    json!({"type": "boolean", "default": false, "description": "Project every evaluated mesh vertex, plus where mesh edges cross the near plane, instead of the eight world bounding-box corners; objects without a mesh fall back to their bounds."})
 }
 
 fn include_children_param(what: &str) -> Value {
@@ -65,26 +65,26 @@ fn include_children_param(what: &str) -> Value {
 }
 
 fn occlusion_param() -> Value {
-    json!({"type": "boolean", "default": false, "description": "Also report what hides each object (row field occlusion): the scene's renderable geometry goes into a small CPU depth buffer (no GPU), giving the share of the object's in-frame pixels not hidden by other objects and the objects hiding it. Geometric occlusion: transparency is ignored (glass occludes), but faces whose material is volume-only (Volume linked, Surface not, e.g. haze) do not occlude; hide_render and camera-invisible objects do not occlude; instances occlude under their instancer's name."})
+    json!({"type": "boolean", "default": false, "description": "Also fill the occlusion row field from a CPU depth buffer of the scene's renderable geometry: transparency ignored (glass occludes), volume-only materials do not occlude, hide_render and camera-invisible objects do not occlude, instances occlude under their instancer's name."})
 }
 
 fn occlusion_resolution_param() -> Value {
-    json!({"type": "integer", "minimum": 16, "maximum": 4096, "default": 512, "description": "Long side of the occlusion buffer in pixels (the frame's aspect is kept). Raise it for subjects only a few pixels across (occlusion.pixels)."})
+    json!({"type": "integer", "minimum": 16, "maximum": 4096, "default": 512, "description": "Long side of the occlusion buffer in pixels, frame aspect kept; raise it for subjects only a few pixels across."})
 }
 
 fn occluded(parts: bool) -> Value {
     let mut props = json!({
-        "unoccluded_fraction": number_or_range("Share of the object's in-frame pixels not hidden by other objects (1 = nothing in front); null when no pixel is in frame. Over a range {min, max} of the frames it is in frame."),
-        "pixels": number_or_range("Pixels the object covers in the occlusion buffer (occlusion_buffer); few pixels mean a coarse fraction."),
+        "unoccluded_fraction": number_or_range("Share of the object's in-frame pixels not hidden by other objects; 1 = nothing in front, null when no pixel is in frame. Over a range, {min, max} across the frames it is in frame."),
+        "pixels": number_or_range("Pixels covered in the occlusion buffer (occlusion_buffer); few pixels mean a coarse fraction."),
         "min_frame": {"type": ["integer", "null"], "description": "Range rows: the frame with the smallest unoccluded_fraction."},
         "occluders": {
             "type": "array",
-            "description": "Objects in front of it, most hiding first (at most five).",
+            "description": "Objects in front of it, most hiding first, at most five.",
             "items": {
                 "type": "object",
                 "properties": {
                     "name": {"type": "string"},
-                    "fraction": {"type": "number", "description": "Share of the object's in-frame pixels this one hides (range rows: its largest share)."},
+                    "fraction": {"type": "number", "description": "Share of the enclosing object's or part's in-frame pixels this occluder hides; range rows give its largest share."},
                     "peak_frame": {"type": "integer", "description": "Range rows: frame of that largest share."},
                     "frames": {"type": "integer", "description": "Range rows: frames in which it hides any pixel."},
                     "frame_start": {"type": "integer", "description": "Range rows: first frame it hides any pixel."},
@@ -97,7 +97,7 @@ fn occluded(parts: bool) -> Value {
     if parts {
         props["parts"] = json!({
             "type": "array",
-            "description": "include_children: members partly hidden by anything, own group included (a lens over an eye), least visible first.",
+            "description": "include_children: members partly hidden by anything, their own group included, least visible first.",
             "items": occluded(false)
         });
     } else {
@@ -113,22 +113,22 @@ fn projection_row() -> Value {
         "properties": {
             "name": {"type": "string"},
             "type": {"type": "string"},
-            "in_frame": {"type": "boolean", "description": "Some of the object is inside the frame (in any frame of a range)."},
-            "visible_fraction": number_or_range("Share of the object's projected extent that lies inside the frame (1 = fully in frame, 0 = out or behind). For an object crossing a perspective camera's near plane (clipped has near) the share is taken over view angles, since its projected extent grows without bound near the camera."),
-            "frame_coverage": number_or_range("Share of the frame area covered by the object's projected extent (clipped to the frame)."),
-            "bounds": rect("Projected extent [u_min, v_min, u_max, v_max] in frame coordinates; null when the object is entirely behind the camera."),
-            "pixels": rect("The same extent in render pixels [x_min, y_min, x_max, y_max] with the image's top-left origin (resolution times percentage)."),
-            "cropped": edges("Frame edges that cut the object (only when it is partly in frame)."),
+            "in_frame": {"type": "boolean", "description": "Some of the object is inside the frame (in any frame, for a range)."},
+            "visible_fraction": number_or_range("Share of the projected extent inside the frame. When clipped contains near, the share is taken over view angles."),
+            "frame_coverage": number_or_range("Share of the frame area covered by the projected extent, clipped to the frame."),
+            "bounds": rect("Projected extent [u_min, v_min, u_max, v_max] in frame coordinates; null when entirely behind the camera."),
+            "pixels": rect("The same extent in render pixels [x_min, y_min, x_max, y_max], top-left origin."),
+            "cropped": edges("Frame edges that cut the object; filled only when it is partly in frame."),
             "distance": number_or_range("Distance from the camera to the centre of the object's world bounding box."),
             "depth": depth_pair("[nearest, farthest] depth along the camera's view axis of the projected points; null when behind."),
             "behind_camera": {"type": "boolean", "description": "Every point is behind the camera's near clip plane. Single-frame rows only."},
             "frames_in_frame": {"type": "integer", "description": "Frames in which the object is in frame. Range rows only."},
             "frames_behind": {"type": "integer", "description": "Frames in which the object is entirely behind the camera. Range rows only."},
-            "clipped": {"type": "array", "items": {"type": "string", "enum": ["near", "far"]}, "description": "The object crosses the near clip plane (part is behind the camera) or extends past clip_end."},
-            "source": {"type": "string", "enum": ["bounds", "mesh", "origin", "hierarchy_bounds", "hierarchy_exact"], "description": "What was projected: bounding-box corners, evaluated mesh vertices (exact), the origin of an object without bounds, or (include_children) the union of the members' bounds or exact extents."},
+            "clipped": {"type": "array", "items": {"type": "string", "enum": ["near", "far"]}, "description": "Clip planes crossed: near (part behind the camera) or beyond clip_end."},
+            "source": {"type": "string", "enum": ["bounds", "mesh", "origin", "hierarchy_bounds", "hierarchy_exact"], "description": "What was projected: bounding-box corners, evaluated mesh vertices, the origin of an object without bounds, or the union of the members' bounds or exact extents."},
             "included_count": {"type": "integer", "description": "include_children: objects projected as this one unit."},
-            "note": {"type": "string", "description": "Present when the object crosses a perspective camera's near plane (in any frame of a range): its bounds and pixels extend past the frame, so read visible_fraction and frame_coverage."},
-            "occlusion": {"anyOf": [occluded(true), {"type": "null"}], "description": "occlusion=true: how much of the object other objects hide, and which."}
+            "note": {"type": "string", "description": "Present when the object crosses a perspective camera's near plane: bounds and pixels extend past the frame, so read visible_fraction and frame_coverage."},
+            "occlusion": {"anyOf": [occluded(true), {"type": "null"}], "description": "occlusion: how much of the object other objects hide, and which."}
         },
         "required": ["name", "type", "in_frame", "visible_fraction", "frame_coverage", "bounds", "pixels", "cropped", "distance", "depth", "clipped", "source"]
     })
@@ -141,7 +141,7 @@ fn hit_result() -> Value {
             "hit": {"type": "boolean"},
             "object": {"type": ["string", "null"], "description": "Object whose surface was hit."},
             "location": nullable_vec3("World-space hit point."),
-            "normal": nullable_vec3("World-space unit face normal at the hit (geometric, not smoothed)."),
+            "normal": nullable_vec3("World-space unit face normal at the hit; geometric, not smoothed."),
             "face_index": {"type": ["integer", "null"], "description": "Polygon index in the evaluated mesh."},
             "distance": {"type": ["number", "null"], "description": "Distance from the ray origin to the hit."}
         },
@@ -156,7 +156,7 @@ fn fit_state() -> Value {
             "location": vec3("Camera world location."),
             "lens": {"type": "number"},
             "ortho_scale": {"type": "number"},
-            "fill": {"type": ["number", "null"], "description": "The group's share of the frame along fill_axis (max: the larger of its width share and height share)."},
+            "fill": {"type": ["number", "null"], "description": "Group share of the frame along fill_axis."},
             "bounds": rect("Group extent [u_min, v_min, u_max, v_max] in frame coordinates."),
             "cropped": edges("Frame edges cutting the group."),
             "near_clipped": {"type": "boolean", "description": "Part of the group is behind the camera."}
@@ -181,9 +181,9 @@ pub fn specs() -> Vec<CommandSpec> {
     raycast_props.insert("origin".into(), vec3("World-space ray origin."));
     raycast_props.insert(
         "direction".into(),
-        vec3("World-space ray direction (any non-zero length)."),
+        vec3("World-space ray direction; any non-zero length."),
     );
-    raycast_props.insert("max_distance".into(), json!({"type": "number", "exclusiveMinimum": 0.0, "description": "Ignore hits farther than this (default unlimited)."}));
+    raycast_props.insert("max_distance".into(), json!({"type": "number", "exclusiveMinimum": 0.0, "description": "Ignore hits farther than this; unlimited when omitted."}));
 
     let mut drop_props = surface_filter_props();
     drop_props.insert(
@@ -191,44 +191,43 @@ pub fn specs() -> Vec<CommandSpec> {
         json!({"type": "string", "minLength": 1, "description": "Object to drop."}),
     );
     drop_props.insert("align_to_normal".into(), json!({"type": "boolean", "default": false, "description": "Also rotate the object so its local +Z follows the surface normal at the nearest hit, pivoting on the contact point."}));
-    drop_props.insert("offset".into(), json!({"type": "number", "default": 0.0, "description": "Gap to leave above the surface (negative sinks the object in)."}));
+    drop_props.insert("offset".into(), json!({"type": "number", "default": 0.0, "description": "Gap to leave above the surface; negative sinks the object in."}));
     drop_props.insert("max_distance".into(), json!({"type": "number", "exclusiveMinimum": 0.0, "description": "Only land on surfaces at most this far below the object's lowest point."}));
 
     vec![
         CommandSpec {
             name: "camera.project".into(),
             category: "camera".into(),
-            summary: "Report where objects land in a camera's frame (screen bounds, coverage, cropping, behind the camera; with occlusion:true what hides them) at one frame or across a range, without rendering. Without objects it lists everything renderable in shot, largest first.".into(),
-            description: "Projects objects through a camera using Blender's view plane (resolution and pixel aspect, sensor fit, lens shift, perspective or orthographic) and reports per object the frame-space and pixel bounds, the share of its projected extent inside the frame, the share of the frame it covers, which frame edges crop it, its distance and depth, and whether it is behind the camera or crosses the clip range. Frame coordinates follow bpy_extras.object_utils.world_to_camera_view (0..1, bottom-left origin); pixels use the image's top-left origin. By default the eight world bounding-box corners are projected (parts behind the camera are clipped at the near plane); exact=true projects every evaluated mesh vertex, plus where mesh edges cross the near plane. frame evaluates one frame; include_children=true projects each listed object together with its descendants as one unit (the evaluated geometry of the object and every descendant with geometry, so an armature reads as the meshes it deforms rather than its bones), reported under the listed name with source hierarchy_bounds or hierarchy_exact and included_count. frame_start/frame_end/frame_step evaluate a range and return one min/max summary row per object, plus per-frame rows with per_frame=true. Without camera, each frame goes through the camera Blender renders it with, so ranges follow marker camera switches (cameras lists them). Geometry is evaluated with viewport settings. occlusion=true adds per row how much of the object other objects hide and which (faces behind props, one figure in front of another); with include_children, parts lists members hidden by anything, their own group included; over a range the fractions become {min, max} with min_frame, and each occluder says when it is in front. Without objects, every renderable geometry object of the view layer (render-enabled collection and object; an armature or empty is not renderable, its meshes are) is tested and only those in frame and in front of the camera (at any evaluated frame) are returned, largest frame coverage first (ties: nearest), filtered by min_coverage and capped by limit; candidates and visible_count count them. In frame ignores occlusion (an object behind a wall still counts).".into(),
-            when_to_use: "Use to check framing without rendering: is the subject in shot, cropped, too small, or behind the camera across a shot; omit objects to learn what a shot contains or find stray objects in frame. Use camera.fit to compute a framing and scene.object_inspect for raw world bounds.".into(),
-            side_effects: "None. A frame or range temporarily changes the scene frame for evaluation and restores it.".into(),
-            cost_hint: "Cheap per frame; each extra frame is one scene evaluation; exact:true walks mesh vertices; occlusion:true rasterizes the scene's triangles per frame.".into(),
+            summary: "Reports where objects land in a camera's frame without rendering: frame and pixel bounds, coverage, cropping, behind-camera, and with occlusion what hides them. Use camera.fit to compute a framing.".into(),
+            description: "View plane used: resolution, pixel aspect, sensor fit, lens shift, perspective or orthographic; geometry evaluated with viewport settings.\nFrame coordinates follow bpy_extras.object_utils.world_to_camera_view, bottom-left origin; pixels use top-left origin.\nParts behind the camera are clipped at the near plane.\nA range returns one min/max summary row per object; without 'camera' the camera is resolved per frame, so ranges follow marker camera switches.".into(),
+            side_effects: "Temporarily sets the scene frame while evaluating, then restores it.".into(),
+            cost_hint: "Cheap per frame; grows with frames, with vertex count under exact, and with scene triangles under occlusion.".into(),
             params_schema: json!({
                 "type": "object",
                 "properties": {
                     "camera": camera_param(),
-                    "objects": names("Objects to project. Omit to list every renderable geometry object in frame, largest coverage first."),
-                    "frame": {"type": "integer", "description": "Evaluate at this frame (default: the current frame)."},
-                    "frame_start": {"type": "integer", "description": "First frame of a range (defaults to the scene start when only frame_end is given)."},
-                    "frame_end": {"type": "integer", "description": "Last frame of a range (defaults to the scene end when only frame_start is given)."},
-                    "frame_step": {"type": "integer", "minimum": 1, "default": 1, "description": "Step through the range."},
+                    "objects": names("Objects to project. Omit to list every renderable geometry object of the view layer in frame (render-enabled collection and object; an armature or empty is not renderable, its meshes are), largest coverage first."),
+                    "frame": {"type": "integer", "description": "Frame to evaluate at. Defaults to the current frame."},
+                    "frame_start": {"type": "integer", "description": "First frame of a range. Defaults to the scene start when only frame_end is given."},
+                    "frame_end": {"type": "integer", "description": "Last frame of a range. Defaults to the scene end when only frame_start is given."},
+                    "frame_step": {"type": "integer", "minimum": 1, "default": 1, "description": "Stride in frames through the range."},
                     "per_frame": {"type": "boolean", "default": false, "description": "With a range, also return one row per object per frame."},
                     "exact": exact_param(),
                     "include_children": include_children_param("one row per listed object for the union of its members (needs objects)"),
                     "occlusion": occlusion_param(),
                     "occlusion_resolution": occlusion_resolution_param(),
-                    "min_coverage": {"type": "number", "minimum": 0.0, "maximum": 1.0, "default": 0.0, "description": "Without objects: only list objects covering at least this share of the frame."},
-                    "limit": {"type": "integer", "minimum": 0, "description": "Without objects: return at most this many rows (visible_count still counts all)."}
+                    "min_coverage": {"type": "number", "minimum": 0.0, "maximum": 1.0, "default": 0.0, "description": "Without objects: list only objects covering at least this share of the frame."},
+                    "limit": {"type": "integer", "minimum": 0, "description": "Without objects: maximum rows returned; visible_count still counts all."}
                 },
                 "additionalProperties": false
             }),
             result_schema: json!({
                 "type": "object",
                 "properties": {
-                    "camera": {"type": "string", "description": "Camera projected through (the first frame's when markers switch cameras)."},
+                    "camera": {"type": "string", "description": "The first frame's camera when markers switch cameras inside the range."},
                     "candidates": {"type": "integer", "description": "Without objects: renderable geometry objects tested."},
-                    "visible_count": {"type": "integer", "description": "Without objects: objects in frame (before limit)."},
-                    "resolution": {"type": "array", "items": {"type": "integer"}, "minItems": 2, "maxItems": 2, "description": "Render size in pixels [width, height] (resolution times percentage)."},
+                    "visible_count": {"type": "integer", "description": "Without objects: objects in frame, before limit."},
+                    "resolution": {"type": "array", "items": {"type": "integer"}, "minItems": 2, "maxItems": 2, "description": "Render size [width, height] in pixels, resolution times percentage."},
                     "frame_start": {"type": "integer"},
                     "frame_end": {"type": "integer"},
                     "frame_count": {"type": "integer"},
@@ -251,8 +250,8 @@ pub fn specs() -> Vec<CommandSpec> {
                             "required": ["frame", "camera", "objects"]
                         }
                     },
-                    "occlusion_buffer": {"type": "array", "items": {"type": "integer"}, "minItems": 2, "maxItems": 2, "description": "occlusion=true: size of the occlusion buffer [width, height]."},
-                    "hint": {"type": "string", "description": "Present without exact=true: bounding-box corners were projected."}
+                    "occlusion_buffer": {"type": "array", "items": {"type": "integer"}, "minItems": 2, "maxItems": 2, "description": "occlusion: occlusion buffer size [width, height] in pixels."},
+                    "hint": {"type": "string", "description": "Present without exact: bounding-box corners were projected."}
                 },
                 "required": ["camera", "resolution", "frame_start", "frame_end", "frame_count", "objects"]
             }),
@@ -270,28 +269,27 @@ pub fn specs() -> Vec<CommandSpec> {
         CommandSpec {
             name: "camera.fit".into(),
             category: "camera".into(),
-            summary: "Compute the camera distance or focal length that frames given objects at a target fill, at one frame or across a frame range; writes it only with apply:true. Use camera.project to check a framing without changing anything.".into(),
-            description: "Frames the objects' combined bounding boxes (exact=true: evaluated mesh vertices, as camera.project measures them) so they span fill of the frame along fill_axis: max (default) = whichever of the width share (group width / frame width) and height share binds, width or height = that share only (fill 0.6 with fill_axis width = 60% of the frame width). Keeps the camera's direction. mode distance (default, perspective only) moves the camera along its own axes: sideways to centre the group in the frame (center=true, default) and along the view axis to reach the fill; center=false only dollies along the current view axis. mode lens keeps the camera where it is and scales the focal length (or ortho_scale for orthographic cameras), which zooms around the principal point and needs the group entirely in front of the camera. frame_start/frame_end/frame_step fit one camera to the union of the objects over those frames (each frame through that frame's camera), so the fill applies to the union and every frame lies inside it (fill_mode min_frame instead makes every frame reach at least fill, keeping the union in frame); per_frame reports each frame's fill, visible share and cropped edges. Without camera the frames' marker camera is used, and a range spanning several marker cameras is refused. Dry run by default: the result reports the framing before and after; apply=true writes the new camera world matrix (distance) or lens/ortho_scale (lens). Animated camera properties are overwritten by their F-curves on the next frame change: when an F-curve or driver sets a fitted channel (location for distance, lens or ortho_scale for lens), warnings names it, on a dry run too.".into(),
-            when_to_use: "Use to set up or correct a shot around a subject instead of guessing camera values and re-rendering. Use camera.project to check an existing framing, camera.configure to set explicit camera values or aim with look_at, and object.transform to move the camera freely.".into(),
-            side_effects: "None unless apply=true; then the camera object's world transform (distance) or its camera data's lens/ortho_scale (lens) changes.".into(),
-            cost_hint: "Cheap; one scene evaluation per frame; exact:true in distance mode re-evaluates a few times.".into(),
+            summary: "Computes the camera distance or focal length that frames objects at a target fill, at one frame or over a frame range. Use camera.project to check a framing without changing it.".into(),
+            description: "Keeps the camera's direction.\nWidth share = group width / frame width; height share = group height / frame height.\nlens mode zooms around the principal point; requires the whole group in front of the camera.\nOver a range each frame is measured through that frame's camera; a range spanning several marker cameras is refused.".into(),
+            side_effects: "With apply=true, the camera object's world transform (distance) or its camera data lens/ortho_scale (lens).".into(),
+            cost_hint: "Cheap; grows with the number of frames, and with exact in distance mode.".into(),
             params_schema: json!({
                 "type": "object",
                 "properties": {
                     "camera": camera_param(),
-                    "objects": names("Objects to frame (their world bounding boxes together)."),
+                    "objects": names("Objects framed together by their combined world bounds."),
                     "include_children": include_children_param("the group is every member's bounds"),
                     "fill": {"type": "number", "exclusiveMinimum": 0.0, "maximum": 10.0, "default": 0.8, "description": "Target share of the frame along fill_axis."},
-                    "fill_axis": {"type": "string", "enum": ["max", "width", "height"], "default": "max", "description": "What fill measures: width share, height share, or the larger of the two."},
-                    "fill_mode": {"type": "string", "enum": ["union", "min_frame"], "default": "union", "description": "Over a frame range: union fits the union of all frames to fill; min_frame makes every frame reach at least fill while the union stays in frame (binding_frame names the smallest)."},
-                    "mode": {"type": "string", "enum": ["distance", "lens"], "default": "distance", "description": "distance moves the camera (perspective only); lens changes the focal length, or ortho_scale for orthographic cameras."},
-                    "center": {"type": "boolean", "default": true, "description": "distance mode: also move sideways so the group is centred in the frame. false dollies along the current view axis only."},
-                    "frame": {"type": "integer", "description": "Evaluate objects and camera at this frame (default: the current frame)."},
-                    "frame_start": {"type": "integer", "description": "First frame of a range to fit across (defaults to the scene start when only frame_end is given)."},
-                    "frame_end": {"type": "integer", "description": "Last frame of the range (defaults to the scene end when only frame_start is given)."},
-                    "frame_step": {"type": "integer", "minimum": 1, "default": 1, "description": "Step through the range."},
-                    "exact": {"type": "boolean", "default": false, "description": "Measure evaluated mesh vertices instead of bounding boxes (objects without a mesh use their bounds). distance mode re-measures from each candidate position."},
-                    "apply": {"type": "boolean", "default": false, "description": "Write the result to the camera. Default false: report only."}
+                    "fill_axis": {"type": "string", "enum": ["max", "width", "height"], "default": "max", "description": "Whether fill measures the width share, the height share, or the larger of the two."},
+                    "fill_mode": {"type": "string", "enum": ["union", "min_frame"], "default": "union", "description": "Over a frame range: union fits the union of all frames to fill; min_frame makes every frame reach at least fill while the union stays in frame."},
+                    "mode": {"type": "string", "enum": ["distance", "lens"], "default": "distance", "description": "distance moves the camera, perspective cameras only; lens changes the focal length, or ortho_scale for orthographic cameras."},
+                    "center": {"type": "boolean", "default": true, "description": "distance mode: also move sideways to centre the group in the frame; false dollies along the current view axis only."},
+                    "frame": {"type": "integer", "description": "Frame at which objects and camera are evaluated. Defaults to the current frame."},
+                    "frame_start": {"type": "integer", "description": "First frame of a range to fit one camera across. Defaults to the scene start when only frame_end is given."},
+                    "frame_end": {"type": "integer", "description": "Last frame of the range. Defaults to the scene end when only frame_start is given."},
+                    "frame_step": {"type": "integer", "minimum": 1, "default": 1, "description": "Stride in frames through the range."},
+                    "exact": {"type": "boolean", "default": false, "description": "Measure evaluated mesh vertices instead of bounding boxes; objects without a mesh use their bounds, and distance mode re-measures from each candidate position."},
+                    "apply": {"type": "boolean", "default": false, "description": "Write the fitted value to the camera instead of reporting only."}
                 },
                 "required": ["objects"],
                 "additionalProperties": false
@@ -303,16 +301,16 @@ pub fn specs() -> Vec<CommandSpec> {
                     "mode": {"type": "string", "enum": ["distance", "lens"]},
                     "frame": {"type": "integer", "description": "First evaluated frame."},
                     "frame_count": {"type": "integer"},
-                    "source": {"type": "string", "enum": ["bounds", "mesh"], "description": "What was measured: bounding-box corners, or evaluated mesh vertices (exact)."},
+                    "source": {"type": "string", "enum": ["bounds", "mesh"], "description": "Bounding-box corners, or evaluated mesh vertices with exact."},
                     "fill_target": {"type": "number"},
                     "fill_axis": {"type": "string", "enum": ["max", "width", "height"]},
                     "fill_mode": {"type": "string", "enum": ["union", "min_frame"]},
                     "binding_frame": {"type": "integer", "description": "min_frame over several frames: the frame with the smallest fill after the fit."},
                     "applied": {"type": "boolean"},
-                    "converged": {"type": "boolean", "description": "The fit reached the target fill (and centring): false when the distance solve did not converge or, for min_frame, when reaching fill would push the group out of the frame (warnings says so)."},
+                    "converged": {"type": "boolean", "description": "Target fill and centring reached; false when the distance solve did not converge, or when min_frame could not reach fill without pushing the group out of frame."},
                     "before": fit_state(),
                     "after": fit_state(),
-                    "warnings": {"type": "array", "items": {"type": "string"}, "description": "Present when F-curves or drivers set a fitted channel, naming them (the next frame change replaces the fit with the animated value), or when min_frame falls short of fill."},
+                    "warnings": {"type": "array", "items": {"type": "string"}, "description": "Names the F-curves or drivers setting a fitted channel (location for distance, lens or ortho_scale for lens), whose animated value replaces the fit at the next frame change, and reports min_frame falling short of fill; emitted on a dry run too."},
                     "per_frame": {
                         "type": "array",
                         "description": "Present for several frames: the framing after the fit at each frame.",
@@ -321,7 +319,7 @@ pub fn specs() -> Vec<CommandSpec> {
                             "properties": {
                                 "frame": {"type": "integer"},
                                 "fill": {"type": ["number", "null"], "description": "Share of the frame along fill_axis."},
-                                "visible_fraction": {"type": "number", "description": "Share of the group inside the frame (1 = fully in frame)."},
+                                "visible_fraction": {"type": "number", "description": "Share of the group inside the frame; 1 = fully in frame."},
                                 "cropped": edges("Frame edges cutting the group.")
                             },
                             "required": ["frame", "fill", "visible_fraction", "cropped"]
@@ -342,10 +340,9 @@ pub fn specs() -> Vec<CommandSpec> {
         CommandSpec {
             name: "scene.raycast".into(),
             category: "scene".into(),
-            summary: "Cast a ray against evaluated mesh surfaces and return the first hit (object, point, normal, face, distance). Use object.drop to rest an object on the surface below it.".into(),
-            description: "Casts one world-space ray against the evaluated (modifiers applied, viewport settings) meshes of the renderable objects of the view layer, or of the objects listed in objects, skipping those in exclude, and returns the nearest hit: object name, world location, world face normal, polygon index and distance. hit=false with null fields when nothing is hit within max_distance. Curves, text and other objects that evaluate to a mesh are included; instances (collection instances, geometry-node instances) are not.".into(),
-            when_to_use: "Use for placement and line-of-sight checks: find the floor under a point, the surface in front of a camera, or whether something blocks a view. Use object.drop to move an object down onto a surface, and scene.overlaps for intersections between objects.".into(),
-            side_effects: "None; read-only.".into(),
+            summary: "Casts a world-space ray against evaluated mesh surfaces and returns the nearest hit. Use object.drop to rest an object on the surface below it.".into(),
+            description: "Hit-tests evaluated meshes (modifiers and viewport settings applied).\nCurves, text and other objects that evaluate to a mesh are included; instances (collection, geometry-node) are never hit.\nhit=false with null fields when nothing is hit.\nUse scene.overlaps for intersections between objects.".into(),
+            side_effects: "".into(),
             cost_hint: "Cheap; the first query on a changed mesh builds its BVH.".into(),
             params_schema: json!({
                 "type": "object",
@@ -365,10 +362,9 @@ pub fn specs() -> Vec<CommandSpec> {
         CommandSpec {
             name: "object.drop".into(),
             category: "object".into(),
-            summary: "Move an object straight down until it rests on the surface below (optionally only the given surface objects). Use scene.raycast to only query a surface and object.transform for explicit moves.".into(),
-            description: "Casts five rays straight down (world -Z) from just above the object's lowest world bounding-box point (bottom-face centre and corners) against evaluated meshes, excluding the object and its children, and moves the object down (or up, with a negative distance from offset) by the nearest hit distance so its bounding box touches the highest surface under its footprint. offset leaves a gap. align_to_normal=true additionally rotates the object so its local +Z follows the hit surface normal, pivoting on the contact point (off by default). objects/exclude restrict which surfaces count. When nothing is below, or the object already rests there, it is not moved and moved=false is returned with the reason. The move is written as a world matrix, so parented objects keep their parent.".into(),
-            when_to_use: "Use to place props on floors, tables or terrain without computing heights. Use scene.raycast to only query a surface, and object.transform for explicit moves.".into(),
-            side_effects: "Changes the object's transform (location; rotation too with align_to_normal) when a surface is found. Children move with it.".into(),
+            summary: "Moves an object straight down until its bounding box rests on the surface below. Use scene.raycast to only query a surface, object.transform for explicit moves.".into(),
+            description: "Casts five rays down (world -Z) from above the object's lowest world bounding-box point: bottom-face centre and corners.\nHit-tests evaluated meshes; the object and its children are never hit. Lands on the highest surface under the footprint.\nApplied as a world matrix, so parented objects keep their parent.\nNot moved when nothing is below or it already rests there: moved=false with reason.".into(),
+            side_effects: "The object's transform (location, plus rotation with align_to_normal); children move with it.".into(),
             cost_hint: "Cheap.".into(),
             params_schema: json!({
                 "type": "object",
@@ -401,22 +397,21 @@ pub fn specs() -> Vec<CommandSpec> {
         CommandSpec {
             name: "scene.overlaps".into(),
             category: "scene".into(),
-            summary: "Find pairs of objects that overlap, by world bounding boxes or, with exact:true, by mesh intersection. Use scene.raycast for point and line-of-sight queries.".into(),
-            description: "Tests pairs of objects for overlap. Without against, every pair within objects (default: every renderable geometry object of the view layer) is tested; with against, only pairs between objects and against. The default mode compares world axis-aligned bounding boxes and reports the overlap box, its volume and its share of the smaller box. exact=true then tests the evaluated mesh triangles of each box-overlapping pair (BVH overlap plus triangle-triangle intersection) and keeps only pairs whose surfaces intersect or where one mesh lies entirely inside the other (contained, by ray parity; meshes should be closed), reporting the intersecting triangle count and the bounds of the intersection. Surfaces that only touch (an object resting on a floor, faces meeting along an edge) are not counted, and neither are overlaps confined to coplanar faces. include_children=true replaces each name in objects and against by its members (itself when it has geometry plus every descendant with geometry, render-hidden descendants skipped), so objects [figure rig] against [desk] tests the figure's meshes against the desk. ignore_same_hierarchy=true skips pairs from one hierarchy: with include_children, objects that came from the same listed object (the nearest listed ancestor-or-self); otherwise objects with the same top-level ancestor (one is the other's ancestor, or they share one), so a scene parented under one set empty counts as a single hierarchy unless include_children lists its parts. gap=true also lists the checked pairs that do not overlap with the distance between their bounding boxes (not the nearest-surface distance, which can be larger). frame evaluates another frame.".into(),
-            when_to_use: "Use to find interpenetrating props, characters clipping through sets, or objects stacked by mistake. Use scene.raycast for placement queries and object.drop to rest an object on a surface.".into(),
-            side_effects: "None. frame temporarily changes the scene frame and restores it.".into(),
-            cost_hint: "Cheap with bounding boxes; exact:true grows with triangle counts.".into(),
+            summary: "Find pairs of objects that overlap, by world bounding boxes or, with exact, by mesh intersection. Use scene.raycast for point and line-of-sight queries.".into(),
+            description: "exact only tests pairs whose bounding boxes already overlap (BVH overlap plus triangle-triangle).\nSurfaces that only touch, and overlaps confined to coplanar faces, are not counted.\nContainment is decided by ray parity; meshes should be closed.\nobject.drop rests an object on a surface.".into(),
+            side_effects: "".into(),
+            cost_hint: "Cheap with bounding boxes; grows with triangle counts when exact.".into(),
             params_schema: json!({
                 "type": "object",
                 "properties": {
                     "objects": names("Objects to test. Defaults to every renderable geometry object of the view layer."),
-                    "against": names("Test objects only against these (pairs between the two sets)."),
-                    "exact": {"type": "boolean", "default": false, "description": "Confirm bounding-box overlaps with evaluated mesh triangle intersection and containment."},
+                    "against": names("Restrict testing to pairs between objects and these; omit to test every pair within objects."),
+                    "exact": {"type": "boolean", "default": false, "description": "Confirm box overlaps by intersecting evaluated mesh triangles, keeping surface intersections and full containment."},
                     "include_children": include_children_param("objects and against expand to their members"),
-                    "ignore_same_hierarchy": {"type": "boolean", "default": false, "description": "Skip pairs within one hierarchy. With include_children: from the same listed object; otherwise: the same top-level ancestor."},
-                    "frame": {"type": "integer", "description": "Evaluate at this frame (default: the current frame)."},
-                    "limit": {"type": "integer", "minimum": 0, "description": "Return at most this many pairs (overlap_count still counts all), and gaps."},
-                    "gap": {"type": "boolean", "default": false, "description": "Also list each checked pair that does not overlap, with the distance between their bounding boxes (gaps)."}
+                    "ignore_same_hierarchy": {"type": "boolean", "default": false, "description": "Skip pairs within one hierarchy: with include_children, from the same listed object (nearest listed ancestor-or-self); otherwise the same top-level ancestor."},
+                    "frame": {"type": "integer", "description": "Frame to evaluate at. Defaults to the current frame."},
+                    "limit": {"type": "integer", "minimum": 0, "description": "Cap on pairs and gaps returned; overlap_count still counts all."},
+                    "gap": {"type": "boolean", "default": false, "description": "Also report each checked pair that does not overlap, with its bounding-box distance."}
                 },
                 "additionalProperties": false
             }),
@@ -427,8 +422,8 @@ pub fn specs() -> Vec<CommandSpec> {
                     "frame": {"type": "integer"},
                     "objects_checked": {"type": "integer"},
                     "aabb_candidates": {"type": "integer", "description": "Pairs whose world bounding boxes overlap."},
-                    "overlap_count": {"type": "integer", "description": "Pairs reported (before limit)."},
-                    "skipped_same_hierarchy": {"type": "integer", "description": "ignore_same_hierarchy: bounding-box-overlapping pairs skipped."},
+                    "overlap_count": {"type": "integer", "description": "Pairs reported, before limit."},
+                    "skipped_same_hierarchy": {"type": "integer", "description": "ignore_same_hierarchy: box-overlapping pairs skipped."},
                     "gaps": {
                         "type": "array",
                         "description": "gap: checked pairs that do not overlap, nearest first.",
@@ -437,7 +432,7 @@ pub fn specs() -> Vec<CommandSpec> {
                             "properties": {
                                 "a": {"type": "string"},
                                 "b": {"type": "string"},
-                                "distance": {"type": "number", "description": "Distance between the world bounding boxes: a lower bound on the surface clearance, 0 when the boxes overlap but the meshes do not (exact)."}
+                                "distance": {"type": "number", "description": "Distance between the world bounding boxes; a lower bound on surface clearance, 0 when the boxes overlap but the meshes do not under exact."}
                             },
                             "required": ["a", "b", "distance"]
                         }
@@ -451,24 +446,24 @@ pub fn specs() -> Vec<CommandSpec> {
                                 "b": {"type": "string"},
                                 "aabb_overlap": {
                                     "type": "object",
-                                    "properties": {"min": vec3("Overlap box minimum."), "max": vec3("Overlap box maximum.")},
+                                    "properties": {"min": vec3(""), "max": vec3("")},
                                     "required": ["min", "max"]
                                 },
                                 "aabb_overlap_volume": {"type": "number"},
                                 "aabb_overlap_fraction": {"type": "number", "description": "Overlap box volume over the smaller bounding-box volume."},
-                                "intersecting_tris": {"type": "integer", "description": "exact: triangle pairs whose surfaces cross (touching pairs are not counted)."},
+                                "intersecting_tris": {"type": "integer", "description": "exact: triangle pairs whose surfaces cross."},
                                 "intersection": {
                                     "anyOf": [
                                         {
                                             "type": "object",
-                                            "properties": {"min": vec3("Minimum of the intersection segments."), "max": vec3("Maximum of the intersection segments.")},
+                                            "properties": {"min": vec3(""), "max": vec3("")},
                                             "required": ["min", "max"]
                                         },
                                         {"type": "null"}
                                     ],
                                     "description": "exact: bounds of where the surfaces intersect; null when only contained."
                                 },
-                                "contained": {"type": ["string", "null"], "enum": ["a_in_b", "b_in_a", null], "description": "exact: one mesh lies entirely inside the other without surface intersection."}
+                                "contained": {"type": ["string", "null"], "enum": ["a_in_b", "b_in_a", null], "description": "exact: one mesh lies entirely inside the other with no surface intersection."}
                             },
                             "required": ["a", "b", "aabb_overlap", "aabb_overlap_volume", "aabb_overlap_fraction"]
                         }

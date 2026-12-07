@@ -41,7 +41,7 @@ pub fn properties() -> Map<String, Value> {
     let mut props = Map::new();
     props.insert(
         "background".into(),
-        json!({"type": "boolean", "default": false, "description": "Run as a background job: returns {job_id} at once; then job.wait."}),
+        json!({"type": "boolean", "default": false, "description": "Return {job_id} at once and run the command as a background job; job.wait blocks for it."}),
     );
     props.insert(
         "job_name".into(),

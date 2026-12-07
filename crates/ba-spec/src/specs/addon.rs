@@ -12,7 +12,7 @@ fn warnings_schema() -> Value {
     json!({
         "type": "array",
         "items": {"type": "string"},
-        "description": "Human-readable warnings (missing dependencies, version incompatibility)."
+        "description": "Human-readable warnings: missing dependencies, version incompatibility."
     })
 }
 
@@ -21,18 +21,17 @@ pub fn specs() -> Vec<CommandSpec> {
         CommandSpec {
             name: "addon.list".into(),
             category: "addon".into(),
-            summary: "List installed add-ons and extensions with module id, enabled state and source. Use it to find exact ids for addon.enable and addon.disable.".into(),
-            description: "Enumerates the add-ons and Blender 5.x extensions known to the running Blender build: module id (the identifier accepted by addon.enable/disable), human name, version, enabled state, source (BUILTIN, USER, EXTENSION or SYSTEM) and a short description. enabled_only=true restricts the list to active modules. Use it to discover the exact module id before enabling or disabling, or to verify that an add-on install took effect.".into(),
-            when_to_use: "Use before addon.enable/disable/install to find exact module ids, and after install to confirm registration. Use schema.search for operators and node types that add-ons provide; addon.list itself does not load anything.".into(),
-            side_effects: "None; reads Blender's add-on/extension registry.".into(),
-            cost_hint: "Cheap; loads nothing.".into(),
+            summary: "Lists installed add-ons and Blender 5.x extensions with module id, enabled state and source. Use addon.enable/addon.disable to change state.".into(),
+            description: "Loads and registers nothing.\nSource for exact module ids before addon.enable/addon.disable/addon.install, and for confirming registration after install.\nUse schema.search for the operators and node types an add-on provides.".into(),
+            side_effects: "".into(),
+            cost_hint: "Cheap.".into(),
             params_schema: json!({
                 "type": "object",
                 "properties": {
                     "enabled_only": {
                         "type": "boolean",
                         "default": false,
-                        "description": "Return only add-ons that are currently enabled."
+                        "description": "Restrict rows to currently enabled modules."
                     }
                 },
                 "additionalProperties": false
@@ -40,7 +39,7 @@ pub fn specs() -> Vec<CommandSpec> {
             result_schema: json!({
                 "type": "object",
                 "properties": {
-                    "count": {"type": "integer", "minimum": 0, "description": "Rows in addons (after enabled_only)."},
+                    "count": {"type": "integer", "minimum": 0, "description": "Rows in addons after enabled_only."},
                     "enabled_count": {"type": "integer", "minimum": 0},
                     "disabled_count": {"type": "integer", "minimum": 0},
                     "addons": {
@@ -49,8 +48,8 @@ pub fn specs() -> Vec<CommandSpec> {
                         "items": {
                             "type": "object",
                             "properties": {
-                                "module": {"type": "string", "description": "Add-on module or extension package id: pass it as module to addon.enable/disable."},
-                                "name": {"type": "string", "description": "Human name from bl_info/manifest (the module id when it has none)."},
+                                "module": {"type": "string", "description": "Module or extension package id; pass as module to addon.enable/addon.disable."},
+                                "name": {"type": "string", "description": "Human name from bl_info/manifest, falling back to the module id."},
                                 "version": {"type": ["string", "null"]},
                                 "enabled": {"type": "boolean"},
                                 "loaded": {"type": "boolean", "description": "True when the module is imported in this session."},
@@ -89,11 +88,10 @@ pub fn specs() -> Vec<CommandSpec> {
         CommandSpec {
             name: "addon.enable".into(),
             category: "addon".into(),
-            summary: "Enable an installed add-on or extension by module id so its operators and importers become available. Use addon.install first when it is not installed.".into(),
-            description: "Enables a legacy add-on module (for example 'io_scene_gltf2') or a Blender 5.x extension package id. Enabling registers the add-on's operators, panels, node types and importers/exporters in-process, so subsequent schema.search, ops.call, asset.import and asset.export calls can use them. The call is idempotent: enabling an already-enabled module succeeds and reports enabled=true. Missing modules return NOT_FOUND with close matches; dependency or version failures return BLENDER_ERROR plus warnings. It changes the running session only: the user preferences file (shared with the user's Blender and other daemons) is written only when save_userpref=true, and result.userpref_saved says whether it was. Use addon.disable for the reverse and addon.install to add a new module.".into(),
-            when_to_use: "Use to activate a bundled or previously installed add-on/extension needed by later commands (for example a glTF or FBX importer or a Python-implemented operator). Use ops.call for add-on operators once enabled, and addon.install when the module is not installed yet.".into(),
-            side_effects: "Imports and executes the add-on's Python registration code, adds operators/panels/node types to the running session, and may run its handlers. With save_userpref=true it writes the user preferences file. Marks the scene dirty only because add-on handlers may touch scene data.".into(),
-            cost_hint: "Cheap; depends on the add-on's registration work.".into(),
+            summary: "Enables an installed legacy add-on module or extension package, registering its operators, panels, node types and importers/exporters. Use addon.install to add one first.".into(),
+            description: "Idempotent: enabling an already-enabled module succeeds.\nUnknown module returns NOT_FOUND with close matches; dependency or version failure returns BLENDER_ERROR with warnings.\nAffects the running session only unless save_userpref=true.\nUse addon.disable for the reverse, ops.call, schema.search, asset.import and asset.export for the add-on's operators and importers/exporters once enabled.".into(),
+            side_effects: "Imports and runs the add-on's Python registration code, adding operators/panels/node types and handlers to the session; writes the user preferences file when save_userpref=true; marks the scene dirty.".into(),
+            cost_hint: "Cheap; grows with the add-on's registration work.".into(),
             params_schema: json!({
                 "type": "object",
                 "properties": {
@@ -105,7 +103,7 @@ pub fn specs() -> Vec<CommandSpec> {
                     "save_userpref": {
                         "type": "boolean",
                         "default": false,
-                        "description": "Persist the enabled state to the user preferences file."
+                        "description": "Persist the enabled state to the user preferences file, which is shared with the user's Blender and other daemons."
                     }
                 },
                 "required": ["module"],
@@ -114,7 +112,7 @@ pub fn specs() -> Vec<CommandSpec> {
             result_schema: json!({
                 "type": "object",
                 "properties": {
-                    "module": {"type": "string", "description": "Module id that was enabled."},
+                    "module": {"type": "string"},
                     "name": {"type": ["string", "null"], "description": "Human name from bl_info/manifest, null when it has none."},
                     "version": {"type": ["string", "null"]},
                     "enabled": {"type": "boolean", "description": "Always true on success."},
@@ -142,11 +140,10 @@ pub fn specs() -> Vec<CommandSpec> {
         CommandSpec {
             name: "addon.disable".into(),
             category: "addon".into(),
-            summary: "Disable an enabled add-on or extension by module id. Use addon.list to find ids and confirm the result.".into(),
-            description: "Unregisters a legacy add-on module or Blender 5.x extension package id from the running session: its operators, panels, node types and importers/exporters stop being available. The call is idempotent: disabling an already-disabled module succeeds and reports enabled=false. It never uninstalls files; use addon.install to reinstall or update. It changes the running session only: the user preferences file is written only when save_userpref=true, and result.userpref_saved says whether it was.".into(),
-            when_to_use: "Use to free memory, avoid operator name collisions, or reproduce a clean factory state before testing. Use addon.list to confirm the resulting state; addon.enable to re-enable.".into(),
-            side_effects: "Runs the add-on's unregister code, removing its UI, operators and node types from the session. With save_userpref=true it writes the user preferences file. Data created by the add-on remains in the scene.".into(),
-            cost_hint: "Cheap; depends on the add-on's unregister work.".into(),
+            summary: "Disable an enabled add-on or extension by module id. Use addon.enable to re-enable, addon.install to install or update files.".into(),
+            description: "Unregisters the module: its operators, panels, node types and importers/exporters leave the session. Idempotent; disabling an already-disabled module succeeds. Never uninstalls files. Data the add-on created stays in the scene. Use addon.list for ids.".into(),
+            side_effects: "Runs the add-on's unregister code, removing its UI, operators and node types from the session; writes the user preferences file when save_userpref=true.".into(),
+            cost_hint: "Cheap; grows with the add-on's unregister work.".into(),
             params_schema: json!({
                 "type": "object",
                 "properties": {
@@ -167,7 +164,7 @@ pub fn specs() -> Vec<CommandSpec> {
             result_schema: json!({
                 "type": "object",
                 "properties": {
-                    "module": {"type": "string", "description": "Module id that was disabled."},
+                    "module": {"type": "string"},
                     "name": {"type": ["string", "null"], "description": "Human name from bl_info/manifest, null when it has none."},
                     "enabled": {"type": "boolean", "description": "Always false on success."},
                     "changed": {"type": "boolean", "description": "False when the module was already disabled."},
@@ -190,11 +187,10 @@ pub fn specs() -> Vec<CommandSpec> {
         CommandSpec {
             name: "addon.install".into(),
             category: "addon".into(),
-            summary: "Install an add-on or extension from a local .py or .zip file, optionally enabling it. Use addon.enable for modules that are already installed.".into(),
-            description: "Installs a Blender add-on or extension into the running build from 'path': a legacy .py add-on or a .zip extension bundle on disk (download a repository package first). With enable=true (the default) the module is also enabled immediately, so its operators and importers become usable in this session. overwrite=true replaces an existing installation of the same module. Returns the module id, name, version and installation path; dependency warnings are surfaced. Use addon.list afterwards to confirm and addon.enable if you installed with enable=false.".into(),
-            when_to_use: "Use when a needed importer, exporter or Python-implemented operator is not installed yet. Use addon.enable for modules that are already installed, and asset.import for plain asset files that should not be installed as code.".into(),
-            side_effects: "Writes new files into Blender's add-on/extension directories, and with enable=true imports/executes the module's registration code. Persists across sessions once installed.".into(),
-            cost_hint: "Fast; depends on the archive size and the module's registration work.".into(),
+            summary: "Installs an add-on or extension from a local .py file or .zip bundle, optionally enabling it. Use addon.enable for modules that are already installed.".into(),
+            description: "Download repository packages to disk first; no URLs.\nUse addon.list to confirm, asset.import for plain asset files.".into(),
+            side_effects: "Writes files into Blender's add-on/extension directories, persisting across sessions; with enable=true runs the module's registration code.".into(),
+            cost_hint: "Cheap; grows with archive size and the module's registration work.".into(),
             params_schema: json!({
                 "type": "object",
                 "properties": {
@@ -206,7 +202,7 @@ pub fn specs() -> Vec<CommandSpec> {
                     "enable": {
                         "type": "boolean",
                         "default": true,
-                        "description": "Enable the module immediately after installation."
+                        "description": "Enable the module immediately after installation, making its operators and importers usable in this session."
                     },
                     "overwrite": {
                         "type": "boolean",

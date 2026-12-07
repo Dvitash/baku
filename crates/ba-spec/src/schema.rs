@@ -34,7 +34,6 @@ pub struct CommandSpec {
     pub category: String,
     pub summary: String,
     pub description: String,
-    pub when_to_use: String,
     pub side_effects: String,
     pub cost_hint: String,
     pub params_schema: Value,

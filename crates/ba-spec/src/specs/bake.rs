@@ -23,7 +23,7 @@ fn kind_schema() -> Value {
         "type": "string",
         "enum": BAKE_KINDS,
         "default": "AUTO",
-        "description": "Simulation family. AUTO: every simulation the objects own. POINT_CACHE: any bakeable point cache. RIGIDBODY: the scene rigid-body world. CLOTH, PARTICLE: per-object simulations. FLUID: fluid domains (flow and effector objects bake through their domain; INVALID_STATE without one). GEONODES: geometry-nodes simulation zones."
+        "description": "Simulation family. AUTO: every simulation the objects own. POINT_CACHE: any bakeable point cache. RIGIDBODY: the scene rigid-body world. CLOTH, PARTICLE: per-object simulations. FLUID: fluid domains; flow and effector objects resolve through their domain, INVALID_STATE without one. GEONODES: geometry-nodes simulation zones."
     })
 }
 
@@ -36,8 +36,8 @@ fn baked_item_schema() -> Value {
             "kind": {"type": "string", "enum": BAKE_KINDS},
             "frame_start": {"type": "integer"},
             "frame_end": {"type": "integer"},
-            "frame_count": {"type": "integer", "description": "Cached frames: (frame_end - frame_start) / frame_step + 1 for point caches; FLUID and GEONODES simulations cache every frame of the range (frame_step does not apply)."},
-            "elapsed_ms": {"type": "number", "description": "Bake wall time for this object/cache in milliseconds."}
+            "frame_count": {"type": "integer", "description": "Cached frames: (frame_end - frame_start) / frame_step + 1 for point caches; FLUID and GEONODES cache every frame of the range."},
+            "elapsed_ms": {"type": "number"}
         },
         "required": ["object", "objects", "kind", "frame_start", "frame_end", "frame_count", "elapsed_ms"],
         "additionalProperties": false
@@ -49,32 +49,31 @@ pub fn specs() -> Vec<CommandSpec> {
         CommandSpec {
             name: "bake.physics".into(),
             category: "bake".into(),
-            summary: "Bake rigid-body, cloth, fluid, particle and geometry-nodes simulations over a frame range so playback and renders are deterministic. Use bake.clear to free the caches.".into(),
-            description: "Runs Blender's simulation bake for the requested objects and frame range: rigid-body world, cloth, fluid, particle systems, generic point caches and geometry-nodes simulation zones. The baked state is stored in Blender's point cache so playback, evaluation and rendering are deterministic and fast afterwards. With kind=AUTO each selected object is baked through every simulation it actually owns; specify a kind to bake only that family. Frame start/end default to the scene frame range, and frame_step controls cache sampling (1 = every frame). Existing caches for the same object and kind are cleared first when overwrite=true, which is the safe default because stale caches otherwise shadow the new bake. The rigid-body world is one scene-level cache shared by every body in it: it is baked once and the baked row lists its owners in objects. to_keyframes additionally turns the baked rigid-body motion into location/rotation keys and removes those bodies. Baking can take seconds to minutes; it is the expensive precursor to stable physics renders.".into(),
-            when_to_use: "Use before rendering any scene that depends on simulation (rigid bodies, cloth, fluid, particles, geonodes sim zones) so every frame is deterministic. Use bake.clear to free caches, and scene.object_inspect with objects/frames to inspect results without rendering.".into(),
-            side_effects: "Runs the simulation and writes point-cache files (usually next to the .blend or under the Blender cache directory), may clear prior caches, evaluates the dependency graph, and marks the scene dirty. The session blocks for the duration of the bake.".into(),
-            cost_hint: "Expensive: grows with frame count, substeps and simulation complexity; consider background:true.".into(),
+            summary: "Bakes rigid-body, cloth, fluid, particle, point-cache and geometry-nodes simulations over a frame range into Blender's point cache. Use bake.clear to free the caches.".into(),
+            description: "The rigid-body world is one scene-level cache shared by every body in it: baked once, with its owners listed in the row's objects.\nInspect baked results with scene.object_inspect (objects/frames).".into(),
+            side_effects: "Writes point-cache files next to the .blend or under the Blender cache directory, may clear prior caches, evaluates the dependency graph and marks the scene dirty.".into(),
+            cost_hint: "Expensive; grows with frame count, substeps and simulation complexity, and blocks the session until the bake finishes.".into(),
             params_schema: json!({
                 "type": "object",
                 "properties": {
                     "objects": {
                         "type": "array",
                         "items": {"type": "string", "minLength": 1},
-                        "description": "Object names to bake. Omit or pass an empty array to bake every simulation-bearing object in the scene."
+                        "description": "Object names to bake; omit or pass an empty array to bake every simulation-bearing object in the scene."
                     },
                     "kind": kind_schema(),
-                    "frame_start": {"type": "integer", "description": "First baked frame (defaults to scene.frame_start)."},
-                    "frame_end": {"type": "integer", "description": "Last baked frame (defaults to scene.frame_end)."},
-                    "frame_step": {"type": "integer", "minimum": 1, "maximum": 1000, "default": 1, "description": "Cache sampling step in frames."},
+                    "frame_start": {"type": "integer", "description": "First baked frame. Defaults to scene.frame_start."},
+                    "frame_end": {"type": "integer", "description": "Last baked frame. Defaults to scene.frame_end."},
+                    "frame_step": {"type": "integer", "minimum": 1, "maximum": 1000, "default": 1, "description": "Cache sampling step in frames; ignored by FLUID and GEONODES."},
                     "overwrite": {
                         "type": "boolean",
                         "default": true,
-                        "description": "Clear an existing cache for the same object/kind before baking."
+                        "description": "Clear an existing cache for the same object and kind before baking."
                     },
                     "to_keyframes": {
                         "type": "boolean",
                         "default": false,
-                        "description": "kind=RIGIDBODY only: after baking, write the motion of the ACTIVE bodies as LINEAR location/rotation keys (one key per sampled frame, in each object's rotation mode and parent space) and remove those rigid bodies, so the keys drive the objects. PASSIVE bodies keep their own animation. VALIDATION_ERROR with another kind, INVALID_STATE without an ACTIVE body."
+                        "description": "kind=RIGIDBODY only: after baking, write the ACTIVE bodies' motion as LINEAR location/rotation keys, one per sampled frame in each object's rotation mode and parent space, and remove those rigid bodies. PASSIVE bodies keep their own animation. VALIDATION_ERROR with another kind, INVALID_STATE without an ACTIVE body."
                     }
                 },
                 "additionalProperties": false
@@ -82,11 +81,11 @@ pub fn specs() -> Vec<CommandSpec> {
             result_schema: json!({
                 "type": "object",
                 "properties": {
-                    "count": {"type": "integer", "minimum": 0, "description": "Caches baked by this call (rows in baked)."},
-                    "baked": {"type": "array", "items": baked_item_schema(), "description": "One row per baked point cache, fluid domain or geometry-nodes simulation, each over the requested frame range."},
+                    "count": {"type": "integer", "minimum": 0},
+                    "baked": {"type": "array", "items": baked_item_schema(), "description": "One row per baked point cache, fluid domain or geometry-nodes simulation."},
                     "skipped": {
                         "type": "array",
-                        "description": "Caches left as they were: already baked and overwrite=false.",
+                        "description": "Matched caches left as they were.",
                         "items": {
                             "type": "object",
                             "properties": {
@@ -98,13 +97,13 @@ pub fn specs() -> Vec<CommandSpec> {
                             "additionalProperties": false
                         }
                     },
-                    "errors": {"type": "array", "items": {"type": "string"}, "description": "Caches that matched but did not bake. When nothing baked or was skipped and this is non-empty, the call fails with BLENDER_ERROR instead."},
-                    "frame_start": {"type": "integer", "description": "First frame of the requested range."},
-                    "frame_end": {"type": "integer", "description": "Last frame of the requested range (inclusive)."},
-                    "frame_step": {"type": "integer", "minimum": 1, "description": "Cache sampling step that was used."},
+                    "errors": {"type": "array", "items": {"type": "string"}, "description": "Caches that matched but did not bake; when nothing baked or was skipped and this is non-empty the call fails with BLENDER_ERROR instead."},
+                    "frame_start": {"type": "integer"},
+                    "frame_end": {"type": "integer", "description": "Last frame of the requested range, inclusive."},
+                    "frame_step": {"type": "integer", "minimum": 1},
                     "total_frames": {"type": "integer", "minimum": 0, "description": "Sum of frame_count over baked rows."},
                     "elapsed_ms": {"type": "number", "minimum": 0},
-                    "types": {"type": "array", "items": {"type": "string"}, "description": "Simulation families the kind selected (lowercase internal names)."},
+                    "types": {"type": "array", "items": {"type": "string"}, "description": "Simulation families kind selected, as lowercase internal names."},
                     "requested_objects": {"type": "array", "items": {"type": "string"}, "description": "Object filter from the request; empty means every object."},
                     "keys_inserted": {"type": "integer", "minimum": 0, "description": "Keys written by to_keyframes."},
                     "keyed_frames": {"type": "integer", "minimum": 0, "description": "Frames sampled by to_keyframes."},
@@ -152,10 +151,9 @@ pub fn specs() -> Vec<CommandSpec> {
         CommandSpec {
             name: "bake.clear".into(),
             category: "bake".into(),
-            summary: "Free baked simulation caches for given objects or the whole scene. Use it before re-baking with bake.physics after changing simulation settings.".into(),
-            description: "Frees Blender point caches previously written by bake.physics: rigid-body world, cloth, fluid, particle systems, generic point caches and geometry-nodes simulation zones. Filter by object names and/or simulation kind, or pass all=true to free every bakeable cache in the scene. Clearing is idempotent: objects without a cache are reported as skipped and do not fail the call. Use this to reclaim disk space, force a clean rebake, or avoid a stale simulation after editing physics settings.".into(),
-            when_to_use: "Use to discard baked simulation data after changing physics parameters or before a fresh bake.physics, and to reclaim disk space in a long session. Use snapshot.save if you may need the baked state again.".into(),
-            side_effects: "Deletes point-cache files/state and sets the affected simulations to unbaked; they will re-evaluate live (slow) until baked again. Marks the scene dirty.".into(),
+            summary: "Frees baked simulation point caches (rigid-body world, cloth, fluid, particle, generic point cache, geometry-nodes simulation zones) for given objects or the whole scene. Use bake.physics to bake.".into(),
+            description: "Idempotent: objects without a cache are reported as skipped, not an error.\nAffected simulations re-evaluate live until baked again.\nsnapshot.save preserves the baked state before clearing.".into(),
+            side_effects: "Deletes point-cache files/state, sets affected simulations to unbaked, marks the scene dirty.".into(),
             cost_hint: "Cheap, plus deleting cache files.".into(),
             params_schema: json!({
                 "type": "object",
@@ -179,7 +177,7 @@ pub fn specs() -> Vec<CommandSpec> {
                 "properties": {
                     "caches": {
                         "type": "array",
-                        "description": "One row per point cache that was cleared.",
+                        "description": "One row per cleared point cache.",
                         "items": {
                             "type": "object",
                             "properties": {
@@ -192,8 +190,8 @@ pub fn specs() -> Vec<CommandSpec> {
                             "additionalProperties": false
                         }
                     },
-                    "cleared_count": {"type": "integer", "minimum": 0, "description": "Point caches cleared, including fluid domain and geometry-nodes simulation caches."},
-                    "remaining_baked_point_caches": {"type": "integer", "minimum": 0, "description": "Baked point caches left after the call (0 for a complete clear)."},
+                    "cleared_count": {"type": "integer", "minimum": 0, "description": "Includes fluid domain and geometry-nodes simulation caches."},
+                    "remaining_baked_point_caches": {"type": "integer", "minimum": 0, "description": "Baked point caches left after the call."},
                     "error_count": {"type": "integer", "minimum": 0},
                     "errors": {"type": "array", "items": {"type": "string"}},
                     "types": {"type": "array", "items": {"type": "string"}, "description": "Simulation families that were cleared."},

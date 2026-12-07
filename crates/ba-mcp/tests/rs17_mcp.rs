@@ -55,7 +55,6 @@ fn test_spec(name: &str, returns_image: bool, mutating: bool) -> CommandSpec {
         category: "test".to_string(),
         summary: format!("Summary for {name}."),
         description: format!("Long description for {name}."),
-        when_to_use: format!("Use {name} in tests."),
         side_effects: "None in tests.".to_string(),
         cost_hint: "< 1 ms".to_string(),
         params_schema: json!({
