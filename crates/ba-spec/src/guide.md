@@ -121,7 +121,11 @@ Long work, sessions, GPU
   gpu: a session uses the GPU when the machine has one (config gpu auto;
     BLENDER_AGENT_GPU=1/0 forces it). A GPU-free session renders Cycles on the CPU and
     refuses EEVEE and Workbench; session.info says why.
-  slots: renders wait for a GPU slot themselves.
+  device: Cycles runs where the scene's cycles.device says (CPU or GPU, set with rna.set);
+    GPU means gpu.cycles_device, the compute device the session resolved. render.frame
+    device CPU|GPU overrides it for one render.
+  slots: renders that use the card wait for a GPU slot themselves; a Cycles render on the
+    CPU takes none.
   stop: ba daemon stop --session NAME, for the sessions you started. An unused session
     shuts itself down (config idle_shutdown_secs); ba daemon status and ba daemon list
     report idle_seconds and gpu per session.

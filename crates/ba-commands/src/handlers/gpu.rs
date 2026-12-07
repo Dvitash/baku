@@ -81,24 +81,40 @@ pub fn remember_init_error(message: impl Into<String>) {
     let _ = INIT_ERROR.set(message.into());
 }
 
-/// The session's GPU state: enabled (the daemon initialised the GPU, --gpu / config.gpu) and
-/// backend: NONE when GPU-free, "lazy" until session.ping init_gpu, "failed" when that failed,
-/// then as Blender reports it with vendor and renderer. reason says why (always when there is
-/// no usable GPU). `compact` keeps only enabled, backend, renderer and a GPU-free reason.
+/// The session's GPU state: enabled (the daemon initialised the GPU, --gpu / config.gpu),
+/// backend (NONE when GPU-free, "lazy" only while Blender's GPU module has not been read yet,
+/// "failed" when init_gpu could not initialise it, then as Blender reports it with vendor and
+/// renderer) and cycles_device, the Cycles compute device type this session renders with (CPU
+/// when it has none, which costs only CPU time and takes no GPU slot). reason says why (always
+/// when there is no usable GPU or no compute device). `compact` keeps enabled, backend,
+/// renderer, cycles_device and a GPU-free reason.
 pub fn state(enabled: bool, compact: bool) -> Value {
-    let reason = REASON.get().cloned();
+    let cycles_device = super::render::last_cycles_device().unwrap_or_else(|| "CPU".into());
+    let mut reason = REASON.get().cloned();
+    if enabled && let Some(why) = super::render::cycles_device_reason() {
+        reason = Some(match reason {
+            Some(before) => format!("{before}; {why}"),
+            None => why,
+        });
+    }
     if !enabled {
-        let mut out = json!({"enabled": false, "backend": "NONE"});
+        let mut out = json!({"enabled": false, "backend": "NONE", "cycles_device": "CPU"});
         if let Some(reason) = reason {
             out["reason"] = json!(reason);
         }
         return out;
     }
     if let Some(error) = INIT_ERROR.get() {
-        return json!({"enabled": true, "backend": "failed", "reason": format!("init failed: {error}")});
+        return json!({
+            "enabled": true,
+            "backend": "failed",
+            "cycles_device": cycles_device,
+            "reason": format!("init failed: {error}"),
+        });
     }
     let mut out = Map::new();
     out.insert("enabled".into(), json!(true));
+    out.insert("cycles_device".into(), json!(cycles_device));
     if !compact && let Some(reason) = reason {
         out.insert("reason".into(), json!(reason));
     }
@@ -126,6 +142,8 @@ pub struct Settings {
     job_timeout: Option<(Duration, &'static str)>,
     /// An external scheduler admitted this call: take no slot.
     external: bool,
+    /// config.gpu_slots_for_cpu_renders: renders that stay on the CPU queue like GPU ones.
+    cpu_renders: bool,
     /// Free VRAM probe (MiB).
     probe: fn() -> Option<u64>,
 }
@@ -178,6 +196,7 @@ pub fn settings_for(config: &BaConfig, gpu_engine: bool, pool_worker: bool) -> O
         timeout: sync_wait_bound(config),
         job_timeout: job_wait_bound(config),
         external: false,
+        cpu_renders: config.gpu_slots_for_cpu_renders,
         probe: gpu_slot::system_free_mib,
     })
 }
@@ -277,14 +296,27 @@ pub fn run_command(
 /// This command's renders do not use the GPU, so they take no slot and never queue for
 /// admission, and the result carries no gpu_slot. The one place for that rule: call it from
 /// wherever it is decided that the rendering runs on the CPU (render.* `device`: CPU, a Cycles
-/// render with no usable compute device). A slot already in hand is kept until the command
-/// ends.
+/// render whose compute device is the CPU, in a GPU session or because there is none). A slot
+/// already in hand is kept until the command ends.
 pub fn skip_slot() {
     SCOPE.with(|s| {
         if let Some(scope) = s.borrow_mut().as_mut() {
             scope.settings = None;
         }
     });
+}
+
+/// Whether this machine asks renders that stay on the CPU to queue for a GPU slot like the
+/// GPU ones (config.gpu_slots_for_cpu_renders). A caller that decided to render on the CPU
+/// asks this before [`skip_slot`], so the setting keeps its meaning; a per-call `device`: CPU
+/// overrides it, because that parameter promises not to wait.
+pub fn cpu_renders_queue() -> bool {
+    SCOPE.with(|s| {
+        s.borrow()
+            .as_ref()
+            .and_then(|scope| scope.settings.as_ref())
+            .is_some_and(|settings| settings.cpu_renders)
+    })
 }
 
 /// Give the command's GPU slot back now: its rendering is done, so the result's encode, stats
@@ -619,28 +651,88 @@ mod tests {
 
     #[test]
     fn gpu_state_says_whether_the_session_has_the_gpu() {
+        // Nothing resolved in this unit test process: a session without a compute device
+        // renders Cycles on the CPU, and that is what is reported.
         assert_eq!(
             state(false, true),
-            json!({"enabled": false, "backend": "NONE"})
+            json!({"enabled": false, "backend": "NONE", "cycles_device": "CPU"})
         );
         assert_eq!(
             state(true, false),
-            json!({"enabled": true, "backend": "lazy"})
+            json!({"enabled": true, "backend": "lazy", "cycles_device": "CPU"})
         );
         set_reason("config gpu=false");
         assert_eq!(
             state(false, true),
-            json!({"enabled": false, "backend": "NONE", "reason": "config gpu=false"})
+            json!({"enabled": false, "backend": "NONE", "cycles_device": "CPU", "reason": "config gpu=false"})
         );
         remember_info(
             &json!({"backend": "VULKAN", "vendor": "V", "renderer": "R", "version": "1"}),
         );
         assert_eq!(
             state(true, true),
-            json!({"enabled": true, "backend": "VULKAN", "renderer": "R"})
+            json!({"enabled": true, "backend": "VULKAN", "renderer": "R", "cycles_device": "CPU"})
         );
         assert_eq!(state(true, false)["vendor"], "V");
         assert_eq!(state(false, false)["backend"], "NONE");
+        // Once the GPU module has been read, backend names it instead of "lazy".
+        assert!(info_known());
+    }
+
+    #[test]
+    fn skipping_admission_takes_no_slot_and_the_cpu_setting_decides_who_asks() {
+        // skip_slot states that this command's rendering takes no GPU slot and waits for none.
+        let (settings, _tmp) = test_settings("skip-default", 1, 1000);
+        let prefix = settings.prefix.clone();
+        let result = run_command(Some(settings), || {
+            skip_slot();
+            acquire()?;
+            assert!(
+                gpu_slot::try_acquire(&prefix, 1).unwrap().is_some(),
+                "no slot was taken"
+            );
+            Ok(json!({"path": "/x.png"}))
+        })
+        .unwrap();
+        assert_eq!(result, json!({"path": "/x.png"}), "{result}");
+
+        // A slot already in hand is kept until the command ends.
+        let (settings, _tmp2) = test_settings("skip-after-hold", 1, 1000);
+        let prefix = settings.prefix.clone();
+        run_command(Some(settings), || {
+            acquire()?;
+            skip_slot();
+            assert!(
+                gpu_slot::try_acquire(&prefix, 1).unwrap().is_none(),
+                "the slot it took is held to the end of the command"
+            );
+            Ok(json!({}))
+        })
+        .unwrap();
+
+        // config.gpu_slots_for_cpu_renders asks CPU renders to queue like GPU ones, so a
+        // caller that only noticed the rendering is on the CPU asks first and leaves it alone.
+        let (settings, _tmp3) = test_settings("skip-cpu-queue", 1, 1000);
+        let queued = run_command(
+            Some(Settings {
+                cpu_renders: true,
+                ..settings
+            }),
+            || {
+                assert!(cpu_renders_queue(), "the setting is visible to the caller");
+                acquire()?;
+                Ok(json!({}))
+            },
+        )
+        .unwrap();
+        assert_eq!(queued["gpu_slot"]["mode"], "slot", "{queued}");
+        // Without it, nobody is asked to queue.
+        let (settings, _tmp4) = test_settings("skip-cpu-noqueue", 1, 1000);
+        run_command(Some(settings), || {
+            assert!(!cpu_renders_queue());
+            Ok(json!({}))
+        })
+        .unwrap();
     }
 
     /// The test's slot directory, removed when the test ends (also on panic), so the suite
@@ -666,6 +758,7 @@ mod tests {
             timeout: Some((Duration::from_millis(timeout_ms), "gpu_wait_timeout_ms")),
             job_timeout: Some((Duration::from_millis(timeout_ms), "gpu_wait_timeout_ms")),
             external: false,
+            cpu_renders: false,
             probe: || None,
         };
         (settings, Tmp(dir))

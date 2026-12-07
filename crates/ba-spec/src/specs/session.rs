@@ -7,11 +7,12 @@ const GPU_INFO: &str = r#"{
     "properties": {
         "enabled": {"type": "boolean", "description": "Daemon uses the GPU (--gpu, BLENDER_AGENT_GPU or config.gpu, auto by default). false: GPU-free, so EEVEE/Workbench renders and GPU Cycles are refused."},
         "backend": {"type": "string", "description": "NONE when GPU-free; 'lazy' until the GPU module initialises (init_gpu or the first GPU render); 'failed' when init_gpu could not initialise it; then VULKAN, OPENGL or METAL."},
+        "cycles_device": {"type": "string", "description": "Cycles compute device type: OPTIX, CUDA, HIP, ONEAPI, METAL or CPU. Resolved at session start from config.cycles_device (AUTO takes the first usable of OPTIX, CUDA, HIP, ONEAPI, METAL). Which device a render uses is scene.cycles.device: GPU means this one, CPU means the CPU and takes no GPU slot. A .blend carries its own scene.cycles.device, so a file saved with CPU renders on the CPU even in a GPU session; set the property (rna.set) or pass render.frame's device. Which devices of the type are used is Blender's own list, preferences.addons[\"cycles\"].preferences.devices, filled at session start with use set: switch one off there to leave that device out, and Cycles renders on the CPU when none is left on. CPU in a GPU-free session, and when the machine has no usable compute device, which reason then says."},
         "reason": {"type": "string", "description": "Why the session has the GPU or not, e.g. 'config gpu=false', 'env BLENDER_AGENT_GPU=0', 'config gpu=auto: no usable GPU device', 'init failed: ...'. Present whenever the daemon recorded it (always for ba-daemon)."},
         "vendor": {"type": "string", "description": "Present once the GPU module is initialised."},
         "renderer": {"type": "string", "description": "Present once the GPU module is initialised."}
     },
-    "required": ["enabled", "backend"]
+    "required": ["enabled", "backend", "cycles_device"]
 }"#;
 
 pub fn specs() -> Vec<CommandSpec> {

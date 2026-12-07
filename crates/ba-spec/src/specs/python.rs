@@ -72,11 +72,12 @@ pub(crate) fn health_schema() -> Value {
                 "description": "GPU availability for this session, as reported by session.ping. When enabled is false, EEVEE/Workbench renders are refused.",
                 "properties": {
                     "enabled": {"type": "boolean"},
-                    "backend": {"type": "string", "description": "NONE, 'lazy' (not initialised yet), 'failed', VULKAN, OPENGL or METAL."},
+                    "backend": {"type": "string", "description": "NONE, 'lazy' (not read yet), 'failed', VULKAN, OPENGL or METAL."},
                     "renderer": {"type": "string"},
+                    "cycles_device": {"type": "string", "description": "Cycles compute device type, as session.info gpu.cycles_device."},
                     "reason": {"type": "string", "description": "Why the session has no usable GPU, as session.info gpu.reason."}
                 },
-                "required": ["enabled", "backend"],
+                "required": ["enabled", "backend", "cycles_device"],
                 "additionalProperties": false
             },
             "counts": {

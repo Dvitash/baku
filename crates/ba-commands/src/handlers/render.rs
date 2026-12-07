@@ -150,14 +150,24 @@ fn with_gpu_free_retry(err: CommandError, cmd: &str) -> CommandError {
 /// never opens a GPU device.
 ///
 /// EEVEE and Workbench need Vulkan, which the shim would otherwise bring up lazily (and keep
-/// for the daemon's lifetime), so they fail fast with `INVALID_STATE`. Cycles renders are
-/// pinned to the CPU through the process-wide device override; `scene.cycles.device` itself
-/// is left as the scene has it.
+/// for the daemon's lifetime), so they fail fast with `INVALID_STATE`. Cycles renders run on
+/// the CPU because the process has no compute device type, whatever `scene.cycles.device`
+/// says; the scene's own value is left as it is.
 ///
-/// It is also where a render takes its GPU slot (see `super::gpu`), held until the command
-/// ends.
+/// It is also where a render takes its GPU slot (see `super::gpu`), held while it renders.
+/// A render that does not use the card takes none and waits for none: that is decided here,
+/// from [`cycles_uses_gpu`], and said once through `gpu::skip_slot`.
 fn ensure_render_device(eng: &BlenderEngine, engine: Option<&str>) -> Result<(), CommandError> {
     if eng.gpu_enabled() {
+        let effective = engine
+            .map(str::to_string)
+            .or_else(|| rna_str(eng, "scene.render.engine"));
+        if effective.as_deref() == Some("CYCLES")
+            && !cycles_uses_gpu(eng)
+            && !super::gpu::cpu_renders_queue()
+        {
+            super::gpu::skip_slot();
+        }
         return super::gpu::acquire();
     }
     let effective = engine
@@ -302,10 +312,54 @@ thread_local! {
 
 /// Cycles device last activated by render.configure (a preference, not saved in the .blend;
 /// pool workers get it after they open the session's state).
-static LAST_CYCLES_DEVICE: Mutex<Option<String>> = Mutex::new(None);
+static LAST_CYCLES_DEVICE: Mutex<Option<(String, Option<String>)>> = Mutex::new(None);
 
 pub(crate) fn last_cycles_device() -> Option<String> {
-    LAST_CYCLES_DEVICE.lock().ok()?.clone()
+    Some(LAST_CYCLES_DEVICE.lock().ok()?.as_ref()?.0.clone())
+}
+
+/// Why this session's Cycles compute device is the CPU, when it is.
+pub(crate) fn cycles_device_reason() -> Option<String> {
+    LAST_CYCLES_DEVICE.lock().ok()?.as_ref()?.1.clone()
+}
+
+fn record_cycles_device(device: &str, why_cpu: Option<String>) {
+    if let Ok(mut last) = LAST_CYCLES_DEVICE.lock() {
+        *last = Some((device.to_string(), why_cpu));
+    }
+}
+
+/// The devices a request tries, in order: `AUTO` walks [`ba_protocol::CYCLES_AUTO_ORDER`] in a
+/// GPU session and resolves to CPU without probing in a GPU-free one; any other name is the
+/// only candidate.
+fn device_candidates(device: &str, gpu: bool) -> Vec<String> {
+    match (device, gpu) {
+        ("AUTO", true) => ba_protocol::CYCLES_AUTO_ORDER
+            .iter()
+            .map(|d| d.to_string())
+            .collect(),
+        ("AUTO", false) => vec!["CPU".to_string()],
+        (other, _) => vec![other.to_string()],
+    }
+}
+
+/// First candidate `set` accepts, with the shim's device report and the refusals before it.
+fn first_usable_device(
+    candidates: &[String],
+    set: &mut dyn FnMut(&str) -> Result<String, ShimError>,
+) -> Result<(String, String, Vec<String>), ShimError> {
+    let mut refused = Vec::new();
+    let mut last_err = None;
+    for candidate in candidates {
+        match set(candidate) {
+            Ok(raw) => return Ok((candidate.clone(), raw, refused)),
+            Err(e) => {
+                refused.push(format!("{candidate}: {}", e.message));
+                last_err = Some(e);
+            }
+        }
+    }
+    Err(last_err.expect("at least one Cycles device candidate"))
 }
 
 /// Activate a Cycles device and return the backend that was activated with the shim's device
@@ -316,24 +370,75 @@ pub(crate) fn activate_cycles_device(
     device: &str,
 ) -> Result<(String, String), ShimError> {
     let upper = device.to_uppercase();
-    let candidates: Vec<&str> = match upper.as_str() {
-        "AUTO" if eng.gpu_enabled() => ba_protocol::CYCLES_AUTO_ORDER.to_vec(),
-        "AUTO" => vec!["CPU"],
-        other => vec![other],
-    };
-    let mut last_err = None;
-    for candidate in candidates {
-        match eng.cycles_set_device(candidate) {
-            Ok(raw) => {
-                if let Ok(mut last) = LAST_CYCLES_DEVICE.lock() {
-                    *last = Some(candidate.to_string());
-                }
-                return Ok((candidate.to_string(), raw));
-            }
-            Err(e) => last_err = Some(e),
-        }
+    let candidates = device_candidates(&upper, eng.gpu_enabled());
+    let (chosen, raw, refused) =
+        first_usable_device(&candidates, &mut |d| eng.cycles_set_device(d))?;
+    let why_cpu = (chosen == "CPU" && !refused.is_empty())
+        .then(|| format!("no usable Cycles compute device ({})", refused.join("; ")));
+    record_cycles_device(&chosen, why_cpu);
+    Ok((chosen, raw))
+}
+
+/// Resolve this session's Cycles compute device, at session start in a GPU session: the type
+/// from config.cycles_device (AUTO walks [`ba_protocol::CYCLES_AUTO_ORDER`]), so Blender's own
+/// `scene.cycles.device` decides every Cycles render from the first call, ba's own and any
+/// driven from a script or an operator. Without it the compute device type stays NONE, which
+/// only Blender's UI ever fills in, and a headless process renders on the CPU however
+/// `scene.cycles.device` is set.
+///
+/// The type is a preference, not scene data, so it is resolved once and left in place; setting
+/// it also sets `scene.cycles.device` to match, which is this session's default. A .blend
+/// opened later brings its own value, and that value then decides, as it does in Blender.
+pub fn init_cycles_device(eng: &BlenderEngine, config: &ba_protocol::BaConfig) {
+    if !eng.gpu_enabled() {
+        return;
     }
-    Err(last_err.expect("at least one Cycles device candidate"))
+    if let Err(e) = activate_cycles_device(eng, &config.cycles_device) {
+        record_cycles_device(
+            "CPU",
+            Some(format!(
+                "Cycles device '{}' (config.cycles_device) is not usable here: {}",
+                config.cycles_device, e.message
+            )),
+        );
+    }
+}
+
+/// What decides where a Cycles render runs in this process, as the shim reports it: the
+/// add-on's compute device type ("NONE" = none resolved), `scene.cycles.device`, and how many
+/// devices of that type are switched on in the add-on's preferences.
+struct CyclesDeviceState {
+    compute_type: String,
+    scene_device: String,
+    devices_enabled: i64,
+}
+
+fn cycles_device_state(eng: &BlenderEngine) -> CyclesDeviceState {
+    let chosen: Value = eng
+        .cycles_get_device()
+        .ok()
+        .and_then(|raw| serde_json::from_str(&raw).ok())
+        .unwrap_or(Value::Null);
+    CyclesDeviceState {
+        compute_type: chosen["compute_device_type"]
+            .as_str()
+            .unwrap_or("NONE")
+            .to_string(),
+        scene_device: chosen["scene_device"].as_str().unwrap_or("CPU").to_string(),
+        devices_enabled: chosen["gpu_devices_enabled"].as_i64().unwrap_or(0),
+    }
+}
+
+/// Whether a Cycles render in this process uses the card: a compute device type is resolved,
+/// the scene asks for the GPU, and at least one device of that type is switched on (unchecking
+/// them all in `preferences.addons["cycles"].preferences.devices` renders on the CPU, as it
+/// does in Blender). The one place that decides it, for admission and for reports.
+pub(crate) fn cycles_uses_gpu(eng: &BlenderEngine) -> bool {
+    if !eng.gpu_enabled() {
+        return false;
+    }
+    let state = cycles_device_state(eng);
+    state.compute_type != "NONE" && state.scene_device == "GPU" && state.devices_enabled > 0
 }
 
 /// Before a Cycles render in a GPU process: when no compute device has been chosen yet (no
@@ -347,7 +452,7 @@ fn ensure_cycles_default_device(
     engine: Option<&str>,
 ) -> Result<(), CommandError> {
     let eng = ctx.engine;
-    if !eng.gpu_enabled() {
+    if !eng.gpu_enabled() || last_cycles_device().is_some() {
         return Ok(());
     }
     let effective = engine
@@ -356,12 +461,7 @@ fn ensure_cycles_default_device(
     if effective.as_deref() != Some("CYCLES") {
         return Ok(());
     }
-    let chosen: Value = eng
-        .cycles_get_device()
-        .ok()
-        .and_then(|raw| serde_json::from_str(&raw).ok())
-        .unwrap_or(Value::Null);
-    if chosen["override"].as_str() != Some("") || chosen["compute_device_type"] != "NONE" {
+    if cycles_device_state(eng).compute_type != "NONE" {
         return Ok(());
     }
     let device = ctx.config.cycles_device.to_uppercase();
@@ -372,7 +472,7 @@ fn ensure_cycles_default_device(
                 e,
                 format!(
                     "The configured Cycles device {device} (config cycles_device) is not usable \
-                 here. Pick one with render.configure {{\"cycles_device\": \"AUTO\"}} (or CPU)."
+                 here. Set config.cycles_device to AUTO or CPU."
                 ),
             )
         })
@@ -766,7 +866,9 @@ impl<'a> DeviceOverride<'a> {
         if requested == "CPU" {
             activate_cycles_device(eng, "CPU")
                 .map_err(|e| err_hint(e, "Could not pin Cycles to the CPU for this render."))?;
-            // A CPU render uses no GPU, so it neither takes a slot nor waits for one.
+            // A CPU render uses no GPU, so it neither takes a slot nor waits for one. Said
+            // here because this call decided it, through the one function for that rule;
+            // ensure_render_device says the same for a scene that asks for the CPU.
             super::gpu::skip_slot();
         } else {
             if !eng.gpu_enabled() {
@@ -787,14 +889,8 @@ impl<'a> DeviceOverride<'a> {
         if let Some(device) = last_cycles_device() {
             return device;
         }
-        let chosen: Value = ctx
-            .engine
-            .cycles_get_device()
-            .ok()
-            .and_then(|raw| serde_json::from_str(&raw).ok())
-            .unwrap_or(Value::Null);
-        match chosen["compute_device_type"].as_str() {
-            Some(device) if device != "NONE" => device.to_string(),
+        match cycles_device_state(ctx.engine).compute_type {
+            compute_type if compute_type != "NONE" => compute_type,
             _ => ctx.config.cycles_device.to_uppercase(),
         }
     }
@@ -4205,18 +4301,10 @@ fn render_device(eng: &BlenderEngine, engine: &str) -> String {
     if engine != "CYCLES" {
         return "GPU".into();
     }
-    if !eng.gpu_enabled() || rna_str(eng, "scene.cycles.device").as_deref() == Some("CPU") {
+    if !cycles_uses_gpu(eng) {
         return "CPU".into();
     }
-    let chosen: Value = eng
-        .cycles_get_device()
-        .ok()
-        .and_then(|raw| serde_json::from_str(&raw).ok())
-        .unwrap_or(Value::Null);
-    match chosen["compute_device_type"].as_str() {
-        Some(device) if device != "NONE" => device.to_string(),
-        _ => "CPU".into(),
-    }
+    cycles_device_state(eng).compute_type
 }
 
 /// Render a frame range to `frame_####.png`, chunked through `ba_render_anim`, optional MP4.
@@ -4875,6 +4963,57 @@ mod tests {
             ("BLENDER_EEVEE".into(), SIMPLIFY_OFF)
         );
         assert!(mode_engine("beauty", None).is_err());
+    }
+
+    #[test]
+    fn auto_walks_the_documented_device_preference_order() {
+        assert_eq!(
+            device_candidates("AUTO", true),
+            ["OPTIX", "CUDA", "HIP", "ONEAPI", "METAL", "CPU"]
+        );
+        // A GPU-free session never probes GPU backends, and a named device is the only try.
+        assert_eq!(device_candidates("AUTO", false), ["CPU"]);
+        assert_eq!(device_candidates("CUDA", true), ["CUDA"]);
+        assert_eq!(device_candidates("CPU", true), ["CPU"]);
+    }
+
+    #[test]
+    fn the_first_usable_device_of_the_order_wins_and_refusals_are_kept() {
+        let candidates = device_candidates("AUTO", true);
+        let accept = |names: &'static [&'static str]| {
+            move |device: &str| -> Result<String, ShimError> {
+                if names.contains(&device) {
+                    Ok(format!("{{\"compute_device_type\":\"{device}\"}}"))
+                } else {
+                    Err(ShimError {
+                        code: 4,
+                        message: format!("No Cycles {device} GPU devices available"),
+                    })
+                }
+            }
+        };
+        // Only CUDA present: OPTIX is tried first and skipped.
+        let (chosen, raw, refused) =
+            first_usable_device(&candidates, &mut accept(&["CUDA", "CPU"])).unwrap();
+        assert_eq!(chosen, "CUDA");
+        assert!(raw.contains("CUDA"), "{raw}");
+        assert_eq!(refused.len(), 1, "{refused:?}");
+        assert!(refused[0].starts_with("OPTIX: "), "{refused:?}");
+
+        // Both NVIDIA backends present: OPTIX, the first of the order.
+        let (chosen, _, refused) =
+            first_usable_device(&candidates, &mut accept(&["OPTIX", "CUDA", "CPU"])).unwrap();
+        assert_eq!(chosen, "OPTIX");
+        assert!(refused.is_empty());
+
+        // No GPU backend at all: the CPU, with every refusal to report as the reason.
+        let (chosen, _, refused) = first_usable_device(&candidates, &mut accept(&["CPU"])).unwrap();
+        assert_eq!(chosen, "CPU");
+        assert_eq!(refused.len(), candidates.len() - 1, "{refused:?}");
+
+        // Nothing usable at all: the last error, not a silent CPU fallback.
+        let error = first_usable_device(&candidates, &mut accept(&[])).unwrap_err();
+        assert!(error.message.contains("CPU"), "{}", error.message);
     }
 
     #[test]
