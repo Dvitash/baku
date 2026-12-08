@@ -43,7 +43,7 @@ pub fn specs() -> Vec<CommandSpec> {
                     "session_id": {"type": "string"},
                     "blender_version": {"type": "string", "description": "For example '5.3.0'."},
                     "uptime_s": {"type": "number", "description": "Since daemon start."},
-                    "idle_seconds": {"type": "number", "minimum": 0, "description": "Since this session last ran a command or finished a job. Liveness and monitoring calls (session.ping, config.get, job.*) do not count, so polling does not reset it; the idle shutdown measures the same clock."},
+                    "idle_seconds": {"type": "number", "minimum": 0, "description": "Since this session last finished a command or job; 0 while one is running, so a session in the middle of a long render is never reported as idle. Liveness and monitoring calls (session.ping, config.get, job.*) do not count, so polling does not reset it; the idle shutdown measures the same clock."},
                     "gpu": gpu_info
                 },
                 "required": ["pong", "session_id", "blender_version", "uptime_s", "idle_seconds", "gpu"]
@@ -237,7 +237,18 @@ pub fn specs() -> Vec<CommandSpec> {
                 "type": "object",
                 "properties": {
                     "path": {"type": "string"},
-                    "bytes": {"type": "integer", "description": "Size of the written file."}
+                    "bytes": {"type": "integer", "description": "Size of the written file."},
+                    "problems": {
+                        "type": "object",
+                        "description": "Present only when the saved file holds data a reopen loses, as script.run's problems: one warning per kind with its count, a few names and \"N more\" (override_copy_dropped, override_property_dropped, override_stale_rule, missing_library).",
+                        "properties": {
+                            "errors": {"type": "integer", "minimum": 0},
+                            "warnings": {"type": "integer", "minimum": 0},
+                            "info": {"type": "integer", "minimum": 0},
+                            "top": {"type": "array", "items": {"type": "object"}}
+                        },
+                        "required": ["errors", "warnings", "info", "top"]
+                    }
                 },
                 "required": ["path", "bytes"]
             }),

@@ -131,8 +131,8 @@ pub struct SessionStatus {
     pub objects_count: Option<i64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub idle_timeout_secs: Option<u64>,
-    /// Seconds since the session last ran a command or job, from its `session.ping`
-    /// (the probe itself does not reset it): a long uptime with a small
+    /// Seconds since the session last finished a command or job (0 while one runs), from
+    /// its `session.ping` (the probe itself does not reset it): a long uptime with a small
     /// `idle_seconds` is in use, with a large one it is only waiting to time out.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub idle_seconds: Option<f64>,
@@ -620,22 +620,24 @@ impl SessionManager {
     }
 
     /// Before a crashed daemon's files are cleaned up, track the newest snapshot it
-    /// saved in its /dev/shm dir (unless the tracked one is newer), so recovery
-    /// restores it whichever front door (socket, ba, MCP) saved it.
-    fn adopt_crash_snapshot(&self, record: &SessionRecord) {
-        let Some((newest, saved_at)) =
-            newest_blend(&session_shm_dir(&record.session_id, record.pid))
-        else {
-            return;
+    /// saved in /dev/shm (unless the tracked one is newer), so recovery restores it
+    /// whichever front door (socket, ba, MCP) saved it. The dirs are found by session
+    /// prefix, because a listing may already have pruned the record naming that daemon's
+    /// pid. Returns whether a snapshot was adopted.
+    fn adopt_crash_snapshot(&self, session_id: &str, pid: Option<u32>) -> bool {
+        let Some((newest, saved_at)) = newest_crash_snapshot(session_id, pid) else {
+            return false;
         };
         let tracked_at = self
-            .last_snapshot_path(&record.session_id)
+            .last_snapshot_path(session_id)
             .and_then(|path| std::fs::metadata(path).ok()?.modified().ok());
         if tracked_at.is_none_or(|tracked| saved_at > tracked)
             && let Ok(mut snapshots) = self.snapshots.lock()
         {
-            snapshots.insert(record.session_id.clone(), newest);
+            snapshots.insert(session_id.to_string(), newest);
+            return true;
         }
+        false
     }
 
     /// Remove the snapshot dirs of every dead daemon of this session (the one just
@@ -947,7 +949,7 @@ impl SessionManager {
                 self.cleanup_files(&record, false);
                 self.remove_dead_shm_dirs(session_id);
             } else {
-                self.adopt_crash_snapshot(&record);
+                self.adopt_crash_snapshot(session_id, Some(record.pid));
                 self.cleanup_files(&record, true);
             }
             replaced = true;
@@ -955,6 +957,15 @@ impl SessionManager {
             let socket_path = self.socket_path(session_id)?;
             if socket_path.exists() && !socket_has_listener(&socket_path) {
                 let _ = std::fs::remove_file(&socket_path);
+            }
+            // A listing prunes a crashed daemon's record; its snapshots are still in
+            // /dev/shm under <session>-<pid>, so adopt them and recover as if the record
+            // were still there.
+            if self.adopt_crash_snapshot(session_id, None) {
+                replaced = true;
+                original_error = Some(
+                    "previous daemon's record was pruned; its snapshot was adopted".to_string(),
+                );
             }
         }
 
@@ -1288,11 +1299,40 @@ impl SessionManager {
                 continue;
             }
             if let Ok(status) = self.status_with_timeout(stem, Duration::from_millis(500)) {
+                if status.stale {
+                    // A dead daemon's record is reported once and then pruned, so a
+                    // machine that crashed sessions does not hand them to every later
+                    // listing. Its /dev/shm snapshots stay for the next start to adopt.
+                    self.prune_stale_record(stem, status.pid);
+                }
                 sessions.push(status);
             }
         }
         sessions.sort_by(|a, b| a.session_id.cmp(&b.session_id));
         sessions
+    }
+
+    /// Remove a dead session's record and socket, unless a daemon was started for the same
+    /// session meanwhile: the lock makes a concurrent start wait, and the pid check catches
+    /// a record rewritten between the listing's read and the lock. A live daemon's record is
+    /// never touched.
+    fn prune_stale_record(&self, session_id: &str, pid: Option<u32>) {
+        let Ok(_lock) = self.lock(session_id) else {
+            return;
+        };
+        let Some(record) = self.read_record(session_id) else {
+            return;
+        };
+        if Some(record.pid) != pid || pid_alive(record.pid) {
+            return;
+        }
+        if record.socket_path.exists()
+            && self.socket_dir_allowed(&record.socket_path)
+            && !socket_has_listener(&record.socket_path)
+        {
+            let _ = std::fs::remove_file(&record.socket_path);
+        }
+        self.remove_record(session_id);
     }
 
     // -- calls / recovery -------------------------------------------------
@@ -1364,7 +1404,7 @@ impl SessionManager {
             if alive && process_is_our_daemon(record.pid, &record.socket_path) {
                 terminate_pid(record.pid, Duration::from_secs(3));
             }
-            self.adopt_crash_snapshot(&record);
+            self.adopt_crash_snapshot(session_id, Some(record.pid));
             self.cleanup_files(&record, true);
         }
 
@@ -1513,6 +1553,22 @@ fn dead_shm_dirs(session_id: &str) -> Vec<PathBuf> {
             (path.is_dir() && !pid_alive(pid)).then_some(path)
         })
         .collect()
+}
+
+/// The newest snapshot a crashed daemon of this session left in /dev/shm, with its mtime:
+/// in the dir of `pid` when that is known, and in every dead daemon dir of the session
+/// (the dir of a pruned record included).
+fn newest_crash_snapshot(session_id: &str, pid: Option<u32>) -> Option<(PathBuf, SystemTime)> {
+    let mut dirs = dead_shm_dirs(session_id);
+    if let Some(pid) = pid {
+        let dir = session_shm_dir(session_id, pid);
+        if !dirs.contains(&dir) {
+            dirs.push(dir);
+        }
+    }
+    dirs.into_iter()
+        .filter_map(|dir| newest_blend(&dir))
+        .max_by_key(|(_, modified)| *modified)
 }
 
 /// The most recently written .blend in dir and its mtime.

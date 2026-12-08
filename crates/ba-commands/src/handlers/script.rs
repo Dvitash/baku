@@ -155,6 +155,8 @@ const __SB = {
   keyframe_delete(data_path, opts, frame) { let index = -1; if (opts !== undefined && opts !== null && typeof opts === "object") { index = opts.index === undefined ? -1 : opts.index; frame = opts.frame; } else if (typeof opts === "number") { index = opts; } return __rna.kfd(this.__h, data_path, index, frame === undefined ? null : frame); },
   id_properties_ui(key) { const h = this.__h; return { update(spec) { __rna.uiu(h, key, JSON.stringify(spec || {})); }, as_dict() { return JSON.parse(__rna.uig(h, key)); }, clear() { __rna.uic(h, key); } }; },
   is_property_set(prop_name) { return __rna.ipset(this.__h, prop_name); },
+  is_property_overridable_library(property) { return __rna.ipovr(this.__h, property); },
+  property_overridable_library_set(property, overridable) { return __rna.povrset(this.__h, property, !!overridable); },
   path_resolve(path, coerce) { const c = coerce === undefined ? true : !!coerce; const r = __rna.pr(this.__h, path, c); return r[0] ? __wrap(r[1]) : r[1]; },
   toString() { return "<" + this.__type + ">"; },
 };
@@ -501,7 +503,96 @@ function __libcatalog(datablock, catalog_path) {
 const __LIBP = Object.getPrototypeOf(__D.libraries);
 __libmember(__LIBP, "load", __libload);
 __libmember(__LIBP, "catalog", __libcatalog);
-__rna.global("bpy", Object.freeze({ data: __D, context: __C, ops: __rna.hi(Object.prototype, __opmod, undefined) }));
+/* bpy.path (scripts/modules/bpy/path.py): "//" against the open file, and bpy's path helpers,
+   with POSIX os.path rules (ba runs on POSIX). module_names lists Python modules, and ba has
+   no Python. */
+function __path_error(message) { const e = new TypeError(message); e.code = "RNA_TYPE"; return e; }
+function __path_kw(fn, opts, names) { const o = opts === undefined || opts === null ? {} : opts; for (const k of Object.keys(o)) { if (!names.includes(k)) { throw __path_error("bpy.path." + fn + "(): unexpected argument '" + k + "'; parameters: " + names.join(", ")); } } return o; }
+function __path_str(fn, name, value) { if (typeof value !== "string") { throw __path_error("bpy.path." + fn + "(): " + name + " must be a string"); } return value; }
+/* os.path.split: (head, tail) at the last separator; a head of slashes alone stays as it is. */
+function __path_split(p) { const i = p.lastIndexOf("/") + 1; const head = p.slice(0, i); return [head !== "" && !/^\/+$/.test(head) ? head.replace(/\/+$/, "") : head, p.slice(i)]; }
+function __path_dirname(p) { return __path_split(p)[0]; }
+function __path_basename(p) { return p.slice(p.lastIndexOf("/") + 1); }
+/* os.path.join: b absolute replaces a; otherwise one separator between them. */
+function __path_join(a, b) { if (b.startsWith("/")) { return b; } return a === "" || a.endsWith("/") ? a + b : a + "/" + b; }
+/* os.path.normpath: one or two leading slashes stand (POSIX), ".." pops a component. */
+function __path_norm(p) { if (p === "") { return "."; } const root = p.startsWith("///") ? "/" : p.startsWith("//") ? "//" : p.startsWith("/") ? "/" : ""; const comps = []; for (const comp of p.slice(root.length).split("/")) { if (comp === "" || comp === ".") { continue; } if (comp !== ".." || (root === "" && comps.length === 0) || (comps.length > 0 && comps[comps.length - 1] === "..")) { comps.push(comp); } else if (comps.length > 0) { comps.pop(); } } return root + comps.join("/") || "."; }
+/* os.path.splitext: the last dot after the last separator, not a leading dot of the name. */
+function __path_splitext(p) { const sep = p.lastIndexOf("/"); const dot = p.lastIndexOf("."); if (dot > sep) { for (let i = sep + 1; i < dot; i++) { if (p.charAt(i) !== ".") { return [p.slice(0, dot), p.slice(dot)]; } } } return [p, ""]; }
+let __PATH_CWD = null;
+/* os.getcwd, read once a run needs it: a relative path resolves against it. */
+function __path_cwd() { if (__PATH_CWD === null) { __PATH_CWD = __rna.cwd(); } return __PATH_CWD; }
+/* os.path.abspath: a relative path joined onto the working directory, then normalized. */
+function __path_abs(p) { return __path_norm(p.startsWith("/") ? p : __path_join(__path_cwd(), p)); }
+/* os.path.relpath: both absolute, then the components they share are dropped. */
+function __path_relative(path, start) { if (path === "") { throw __path_error("bpy.path.relpath(): no path specified"); } const from = __path_abs(start).replace(/^\/+/, "").split("/").filter((c) => c !== ""); const to = __path_abs(path).replace(/^\/+/, "").split("/").filter((c) => c !== ""); let i = 0; while (i < from.length && i < to.length && from[i] === to[i]) { i++; } const parts = []; for (let n = i; n < from.length; n++) { parts.push(".."); } for (let n = i; n < to.length; n++) { parts.push(to[n]); } return parts.length === 0 ? "." : parts.join("/"); }
+/* str.islower / str.title, on cased characters. */
+function __path_islower(s) { let cased = false; for (let i = 0; i < s.length; i++) { const ch = s.charAt(i); if (ch.toLowerCase() !== ch.toUpperCase()) { if (ch !== ch.toLowerCase()) { return false; } cased = true; } } return cased; }
+function __path_title(s) { let out = ""; let before = false; for (let i = 0; i < s.length; i++) { const ch = s.charAt(i); const cased = ch.toLowerCase() !== ch.toUpperCase(); out += cased ? (before ? ch.toLowerCase() : ch.toUpperCase()) : ch; before = cased; } return out; }
+/* path.py's utf8 round trip for a str: a lone surrogate becomes "?", as "replace" gives. */
+function __path_utf8(name) { let out = ""; for (let i = 0; i < name.length; i++) { const c = name.charCodeAt(i); if (c >= 0xd800 && c <= 0xdfff) { const next = name.charCodeAt(i + 1); if (c <= 0xdbff && next >= 0xdc00 && next <= 0xdfff) { out += name.charAt(i) + name.charAt(i + 1); i++; continue; } out += "?"; } else { out += name.charAt(i); } } return out; }
+const __PATH_LITERALS = [[":", "_colon_"], ["+", "_plus_"], ["/", "_slash_"]];
+const __PATH_DIRTY = /[\u0000-\u002c\u002e\u002f\u003a-\u0040\u005b-\u005e\u0060\u007b-\u00fe]/g;
+const __path = {
+  abspath(path, opts) {
+    const o = __path_kw("abspath", opts, ["start", "library"]);
+    path = __path_str("abspath", "path", path);
+    if (path.slice(0, 2) !== "//") { return path; }
+    let start = o.start === undefined || o.start === null ? __path_dirname(__D.filepath) : __path_str("abspath", "start", o.start);
+    if (o.library !== undefined && o.library !== null) { start = __path_dirname(__path.abspath(__path_str("abspath", "library.filepath", o.library.filepath))); }
+    return __path_join(start, path.slice(2).replace(/^\/+/, ""));
+  },
+  relpath(path, opts) {
+    const o = __path_kw("relpath", opts, ["start"]);
+    path = __path_str("relpath", "path", path);
+    if (path.slice(0, 2) === "//") { return path; }
+    const start = o.start === undefined || o.start === null ? __path_dirname(__D.filepath) : __path_str("relpath", "start", o.start);
+    return "//" + __path_relative(path, start);
+  },
+  basename(path) { path = __path_str("basename", "path", path); return __path_basename(path.slice(0, 2) === "//" ? path.slice(2) : path); },
+  clean_name(name, opts) {
+    const o = __path_kw("clean_name", opts, ["replace"]);
+    name = __path_str("clean_name", "name", name);
+    const replace = o.replace === undefined ? "_" : o.replace;
+    if (replace !== "_" && (typeof replace !== "string" || replace.length !== 1 || replace.charCodeAt(0) > 255)) { throw __path_error("bpy.path.clean_name(): replace must be a single ascii character"); }
+    return name.replace(__PATH_DIRTY, () => replace);
+  },
+  display_name(name, opts) {
+    const o = __path_kw("display_name", opts, ["has_ext", "title_case"]);
+    name = __path_str("display_name", "name", name);
+    if (o.has_ext === undefined || o.has_ext) { name = __path_splitext(__path_basename(name))[0]; }
+    for (const [shown, stored] of __PATH_LITERALS) { name = name.split(stored).join(shown); }
+    name = name.replace(/_/g, " ").replace(/^ +/, "");
+    if ((o.title_case === undefined || o.title_case) && __path_islower(name)) { name = __path_title(name.toLowerCase()); }
+    return __path_utf8(name);
+  },
+  display_name_to_filepath(name) { name = __path_str("display_name_to_filepath", "name", name); for (const [shown, stored] of __PATH_LITERALS) { name = name.split(shown).join(stored); } return name; },
+  display_name_from_filepath(name) { name = __path_str("display_name_from_filepath", "name", name); return __path_utf8(__path_splitext(__path_basename(name))[0]); },
+  ensure_ext(filepath, ext, opts) {
+    const o = __path_kw("ensure_ext", opts, ["case_sensitive"]);
+    filepath = __path_str("ensure_ext", "filepath", filepath);
+    ext = __path_str("ensure_ext", "ext", ext);
+    const tail = filepath.slice(-ext.length);
+    return (o.case_sensitive ? tail.endsWith(ext) : tail.toLowerCase().endsWith(ext.toLowerCase())) ? filepath : filepath + ext;
+  },
+  is_subdir(path, directory) { path = __path_norm(__path_str("is_subdir", "path", path)); directory = __path_norm(__path_str("is_subdir", "directory", directory)); return path.length > directory.length && path.startsWith(directory.replace(/\/+$/, "") + "/"); },
+  native_pathsep(path) { return __path_str("native_pathsep", "path", path).replace(/\\/g, "/"); },
+  reduce_dirs(dirs) {
+    if (dirs === null || dirs === undefined || typeof dirs.length !== "number") { throw __path_error("bpy.path.reduce_dirs(): dirs is a sequence of directory paths"); }
+    const list = [];
+    for (let i = 0; i < dirs.length; i++) { const dir = __path_norm(__path_abs(__path_str("reduce_dirs", "dirs[" + i + "]", dirs[i]))); if (!list.includes(dir)) { list.push(dir); } }
+    list.sort((a, b) => a.length - b.length);
+    for (let i = list.length - 1; i >= 0; i--) { for (let j = 0; j < i; j++) { if (list[i].length === list[j].length) { break; } if (__path.is_subdir(list[i], list[j])) { list.splice(i, 1); break; } } }
+    return list;
+  },
+  resolve_ncase(path) { return __rna.ncase(__path_str("resolve_ncase", "path", path)); },
+  /* imbuf's imb_ext_image, imb_ext_movie and imb_ext_audio (util.cc), format options on as
+     the release build has them. */
+  extensions_image: new Set([".avif", ".bmp", ".cin", ".dds", ".dpx", ".exr", ".hdr", ".j2c", ".jp2", ".jpeg", ".jpg", ".pdd", ".png", ".psb", ".psd", ".rgb", ".rgba", ".sgi", ".tga", ".tif", ".tiff", ".tx", ".webp"]),
+  extensions_movie: new Set([".avi", ".avs", ".divx", ".dv", ".flc", ".flv", ".gif", ".m2t", ".m2ts", ".m2v", ".m4v", ".mkv", ".mov", ".movie", ".mp4", ".mpeg", ".mpg", ".mpg2", ".mts", ".mv", ".mxf", ".ogg", ".ogv", ".r3d", ".ts", ".vob", ".webm", ".wmv", ".xvid"]),
+  extensions_audio: new Set([".aac", ".ac3", ".aif", ".aiff", ".eac3", ".flac", ".m4a", ".mka", ".mp2", ".mp3", ".oga", ".ogg", ".opus", ".wav", ".wma"]),
+};
+__rna.global("bpy", Object.freeze({ data: __D, context: __C, ops: __rna.hi(Object.prototype, __opmod, undefined), path: __path }));
 "#;
 
     /// Pure-JS `mathutils` (Vector, Matrix, Euler, Quaternion, Color), appended to the
@@ -597,6 +688,8 @@ __rna.global("bpy", Object.freeze({ data: __D, context: __C, ops: __rna.hi(Objec
         ids_unverified: bool,
         warnings: Vec<String>,
         files: Vec<String>,
+        /// The last session.save's problems (what the saved file loses on reopen).
+        save_issues: Vec<Value>,
     }
 
     thread_local! {
@@ -766,7 +859,18 @@ __rna.global("bpy", Object.freeze({ data: __D, context: __C, ops: __rna.hi(Objec
                     let details = error.details.get_or_insert_with(|| json!({}));
                     details["rolled_back"] = json!(rolled);
                     if rolled {
+                        let first = &details["first_error"];
+                        let gpu_busy = first["details"]["reason"] == "GPU_BUSY"
+                            && first["code"] == error.code.as_str();
                         error.fix_hint = Some(match error.fix_hint.take() {
+                            // background: true is refused inside a run, so the busy GPU's own
+                            // hint does not apply here.
+                            _ if gpu_busy => "The scene was rolled back to before the run, so \
+                                the run's edits before the render were discarded with it. Save \
+                                edits in one run, then render in the next: render.* at the \
+                                top level (CLI/MCP) with background: true and job.wait queues \
+                                for the GPU (config.gpu_wait_timeout_ms, 0 = until job.cancel)."
+                                .into(),
                             Some(hint) => {
                                 format!("{hint} The scene was rolled back to before the run.")
                             }
@@ -1042,36 +1146,17 @@ __rna.global("bpy", Object.freeze({ data: __D, context: __C, ops: __rna.hi(Objec
     fn digest_into(ctx: &mut CommandContext<'_>, run: &RunState, value: &mut Value) {
         use crate::handlers::health;
         digest_changed(ctx, run, value);
-        let Ok(facts) = health::health_facts(ctx.engine, health::HEALTH_LIST_CAP) else {
-            return;
-        };
-        let mut issues = Vec::new();
-        let engine = ctx.engine;
-        crate::handlers::scene::push_health_issues(engine, &mut issues, &facts);
-        if issues.is_empty() {
-            return;
+        // What the run's last session.save warned the file loses on reopen, with the scene's
+        // own problems.
+        let mut issues = run.save_issues.clone();
+        if let Ok(facts) = health::health_facts(ctx.engine, health::HEALTH_LIST_CAP) {
+            crate::handlers::scene::push_health_issues(ctx.engine, &mut issues, &facts);
         }
-        let rank = |issue: &Value| match issue["severity"].as_str() {
-            Some("error") => 0,
-            Some("warning") => 1,
-            _ => 2,
-        };
-        issues.sort_by_key(|issue| (rank(issue), issue.get("fix_hint").is_none()));
-        let count = |r: u8| issues.iter().filter(|i| rank(i) == r).count();
-        let (errors, warnings, info) = (count(0), count(1), count(2));
-        // Notes (info) only lead when there is nothing worse.
-        let shown = if errors + warnings > 0 {
-            errors + warnings
-        } else {
-            info
-        };
-        value["problems"] = json!({
-            "errors": errors,
-            "warnings": warnings,
-            "info": info,
-            "top": issues.iter().take(shown.min(3)).collect::<Vec<_>>(),
-            "more": "scene.validate lists all of them",
-        });
+        if let Some(problems) =
+            crate::handlers::scene::problems(issues, Some("scene.validate lists all of them"))
+        {
+            value["problems"] = problems;
+        }
     }
 
     fn digest_changed(ctx: &mut CommandContext<'_>, run: &RunState, value: &mut Value) {
@@ -1178,6 +1263,12 @@ __rna.global("bpy", Object.freeze({ data: __D, context: __C, ops: __rna.hi(Objec
 
     /// Warnings and written files of a call's result, for the run's compact summary.
     fn collect(run: &mut RunState, cmd: &str, value: &Value) {
+        if cmd == "session.save" {
+            run.save_issues = value["problems"]["top"]
+                .as_array()
+                .cloned()
+                .unwrap_or_default();
+        }
         if let Some(warnings) = value.get("warnings").and_then(Value::as_array) {
             for w in warnings.iter().filter_map(Value::as_str) {
                 let line = format!("{cmd}: {w}");
@@ -1320,6 +1411,9 @@ __rna.global("bpy", Object.freeze({ data: __D, context: __C, ops: __rna.hi(Objec
                     json!({"command": cmd, "code": error.code.as_str(), "message": error.message});
                 if let Some(hint) = &error.fix_hint {
                     first["fix_hint"] = json!(hint);
+                }
+                if let Some(details) = &error.details {
+                    first["details"] = details.clone();
                 }
                 if let Some((line, column)) = location {
                     first["line"] = json!(line);
@@ -2178,7 +2272,7 @@ __rna.global("bpy", Object.freeze({ data: __D, context: __C, ops: __rna.hi(Objec
     type Direct = for<'a> fn(&mut HostCtx<'a>, Args<'a>) -> Result<Val<'a>, Val<'a>>;
 
     fn rna_functions() -> HostValue {
-        let functions: [(&str, Direct); 36] = [
+        let functions: [(&str, Direct); 40] = [
             ("pg", rna_idprop_get),
             ("ps", rna_idprop_set),
             ("pk", rna_idprop_keys),
@@ -2214,7 +2308,11 @@ __rna.global("bpy", Object.freeze({ data: __D, context: __C, ops: __rna.hi(Objec
             ("uig", rna_idprop_ui_get),
             ("uic", rna_idprop_ui_clear),
             ("ipset", rna_is_property_set),
+            ("ipovr", rna_is_property_overridable_library),
+            ("povrset", rna_property_overridable_library_set),
             ("pr", rna_path_resolve),
+            ("cwd", rna_cwd),
+            ("ncase", rna_ncase),
         ];
         HostValue::Object(
             functions
@@ -2230,7 +2328,7 @@ __rna.global("bpy", Object.freeze({ data: __D, context: __C, ops: __rna.hi(Objec
                             let write = match name {
                                 "global" | "type" => None,
                                 "set" | "seti" | "cset" | "call" | "kf" | "ps" | "drvadd"
-                                | "drvrem" | "kfd" | "uiu" | "uic" => Some(true),
+                                | "drvrem" | "kfd" | "uiu" | "uic" | "povrset" => Some(true),
                                 "op" => Some(!args.get(1).is_null()),
                                 "lib" => {
                                     Some(cx.text(args.get(0)).as_deref() == Some("asset.load"))
@@ -2971,6 +3069,108 @@ __rna.global("bpy", Object.freeze({ data: __D, context: __C, ops: __rna.hi(Objec
         let h = number(cx, &args, 0)?;
         let name = text_arg(cx, &args, 1)?;
         Ok(Val::bool(shim(cx, rna::is_property_set(h, &name))?))
+    }
+
+    /// bpy.path's working directory (os.getcwd), which a relative path resolves against.
+    fn rna_cwd<'a>(cx: &mut HostCtx<'a>, _: Args<'a>) -> Result<Val<'a>, Val<'a>> {
+        let cwd = std::env::current_dir()
+            .map_err(|_| rna_error(cx, "bpy.path: the working directory is not readable"))?;
+        Ok(cx.string(&cwd.to_string_lossy()))
+    }
+
+    /// bpy.path.resolve_ncase: the path with each component's case matched to the directory
+    /// entry that exists, or the path as given when one is not found.
+    fn rna_ncase<'a>(cx: &mut HostCtx<'a>, args: Args<'a>) -> Result<Val<'a>, Val<'a>> {
+        let path = text_arg(cx, &args, 0)?;
+        let resolved = ncase_path(&path).unwrap_or(path);
+        Ok(cx.string(&resolved))
+    }
+
+    /// os.path.split (POSIX): (head, tail) at the last separator; a head of slashes alone
+    /// stands, otherwise its trailing slashes go.
+    fn posix_split(path: &str) -> (&str, &str) {
+        let i = path.rfind('/').map_or(0, |i| i + 1);
+        let head = &path[..i];
+        let head = if head.is_empty() || head.bytes().all(|b| b == b'/') {
+            head
+        } else {
+            head.trim_end_matches('/')
+        };
+        (head, &path[i..])
+    }
+
+    /// os.path.join (POSIX): b replaces a when it is absolute.
+    fn posix_join(a: &str, b: &str) -> String {
+        if b.starts_with('/') {
+            b.to_string()
+        } else if a.is_empty() || a.ends_with('/') {
+            format!("{a}{b}")
+        } else {
+            format!("{a}/{b}")
+        }
+    }
+
+    /// bpy.path.resolve_ncase's search (path.py): the directory entry whose name matches each
+    /// component's case, joined back with the trailing slashes the path came with; None when a
+    /// component has no match.
+    fn ncase_path(path: &str) -> Option<String> {
+        if path.is_empty() || std::path::Path::new(path).exists() {
+            return Some(path.to_string());
+        }
+        let (head, tail) = posix_split(path);
+        let (mut dirpath, mut filename, mut suffix) =
+            (head.to_string(), tail.to_string(), String::new());
+        if filename.is_empty() {
+            // The path ends in a slash: the suffix is what split gave back to the head.
+            if dirpath.len() < path.len() {
+                suffix = path[dirpath.len()..].to_string();
+            }
+            let (directory, name) = posix_split(&dirpath);
+            filename = name.to_string();
+            dirpath = directory.to_string();
+        }
+        if !std::path::Path::new(&dirpath).exists() {
+            if dirpath == path {
+                return None;
+            }
+            dirpath = ncase_path(&dirpath)?;
+        }
+        if !std::path::Path::new(&dirpath).is_dir() {
+            return None;
+        }
+        let wanted = filename.to_lowercase();
+        for entry in std::fs::read_dir(&dirpath).ok()?.flatten() {
+            let name = entry.file_name().to_string_lossy().into_owned();
+            if name.to_lowercase() == wanted {
+                return Some(posix_join(&dirpath, &name) + &suffix);
+            }
+        }
+        None
+    }
+
+    fn rna_is_property_overridable_library<'a>(
+        cx: &mut HostCtx<'a>,
+        args: Args<'a>,
+    ) -> Result<Val<'a>, Val<'a>> {
+        let h = number(cx, &args, 0)?;
+        let name = text_arg(cx, &args, 1)?;
+        Ok(Val::bool(shim(
+            cx,
+            rna::is_property_overridable_library(h, &name),
+        )?))
+    }
+
+    fn rna_property_overridable_library_set<'a>(
+        cx: &mut HostCtx<'a>,
+        args: Args<'a>,
+    ) -> Result<Val<'a>, Val<'a>> {
+        let h = number(cx, &args, 0)?;
+        let name = text_arg(cx, &args, 1)?;
+        let overridable = args.get(2).as_bool().unwrap_or(false);
+        Ok(Val::bool(shim(
+            cx,
+            rna::property_overridable_library_set(h, &name, overridable),
+        )?))
     }
 
     /// struct.path_resolve(path, coerce): [is a handle, the value], so the prelude can wrap a

@@ -381,6 +381,129 @@ fn dotted_module_names_symlink_retargeting_shadowing_and_spaced_paths() {
     });
 }
 #[test]
+fn a_relative_program_import_searches_every_module_path() {
+    shared_engine(false, |eng| {
+        let mut s = Session::new(eng);
+        let first = temp_dir("search-first");
+        let second = temp_dir("search-second");
+        fs::write(
+            second.join("blendmix.js"),
+            "export const f = (x) => 'second' + x;\n",
+        )
+        .unwrap();
+        // The program has no file of its own, so './blendmix.js' resolves against each
+        // module path in order: one that exists only in the second is still found.
+        let out = s
+            .call(
+                "script.run",
+                json!({
+                    "code": "import { f } from './blendmix.js';\nreturn f(1);",
+                    "module_paths": [&first, &second],
+                }),
+            )
+            .unwrap();
+        assert_eq!(out["result"], json!("second1"), "{out}");
+        let out = s
+            .call(
+                "script.run",
+                json!({
+                    "code": "const m = await import('./blendmix.js');\nreturn m.f(2);",
+                    "module_paths": [&first, &second],
+                }),
+            )
+            .unwrap();
+        assert_eq!(out["result"], json!("second2"), "{out}");
+
+        // The first file found wins.
+        fs::write(
+            first.join("blendmix.js"),
+            "export const f = (x) => 'first' + x;\n",
+        )
+        .unwrap();
+        let out = s
+            .call(
+                "script.run",
+                json!({
+                    "code": "import { f } from './blendmix.js';\nreturn f(3);",
+                    "module_paths": [&first, &second],
+                }),
+            )
+            .unwrap();
+        assert_eq!(out["result"], json!("first3"), "{out}");
+
+        // A module's own relative import still resolves next to that module.
+        fs::write(
+            second.join("user.js"),
+            "import { f } from './blendmix.js';\nexport const g = () => f('m');\n",
+        )
+        .unwrap();
+        let out = s
+            .call(
+                "script.run",
+                json!({
+                    "code": "import { g } from 'user.js';\nreturn g();",
+                    "module_paths": [&first, &second],
+                }),
+            )
+            .unwrap();
+        assert_eq!(out["result"], json!("secondm"), "{out}");
+
+        let _ = fs::remove_dir_all(&first);
+        let _ = fs::remove_dir_all(&second);
+    });
+}
+
+#[test]
+fn a_program_import_leaving_one_root_still_tries_the_others() {
+    shared_engine(false, |eng| {
+        let mut s = Session::new(eng);
+        let outer = temp_dir("escape-outer");
+        let inner = outer.join("inner");
+        fs::create_dir_all(&inner).unwrap();
+        fs::write(inner.join("y.js"), "export const y = 'inner';\n").unwrap();
+
+        // '../inner/y.js' leaves the first module path but names a file in the second,
+        // nested one: only when no base resolves is the escape the reason for the refusal.
+        let out = s
+            .call(
+                "script.run",
+                json!({
+                    "code": "import { y } from '../inner/y.js';\nreturn y;",
+                    "module_paths": [&outer, &inner],
+                }),
+            )
+            .unwrap();
+        assert_eq!(out["result"], json!("inner"), "{out}");
+
+        let err = s
+            .call(
+                "script.run",
+                json!({
+                    "code": "import { z } from '../inner/missing.js';\nreturn z;",
+                    "module_paths": [&outer, &inner],
+                }),
+            )
+            .unwrap_err();
+        assert_eq!(err.code.as_str(), "VALIDATION_ERROR", "{err:?}");
+        assert!(err.message.contains("outside the module paths"), "{err:?}");
+
+        // Nothing resolves and no base left the roots: the file is simply not there.
+        let err = s
+            .call(
+                "script.run",
+                json!({
+                    "code": "import { z } from './missing.js';\nreturn z;",
+                    "module_paths": [&outer, &inner],
+                }),
+            )
+            .unwrap_err();
+        assert!(err.message.contains("module not found"), "{err:?}");
+
+        let _ = fs::remove_dir_all(&outer);
+    });
+}
+
+#[test]
 fn dynamic_import_uses_module_paths_like_a_static_one() {
     shared_engine(false, |eng| {
         let mut s = Session::new(eng);

@@ -3,33 +3,75 @@ use ba_protocol::{CommandError, ErrorCode};
 use blender_sys::{BA_ERR_NOT_FOUND, ShimError};
 use serde_json::{Value, json};
 use std::path::Path;
-use std::sync::OnceLock;
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Mutex, OnceLock};
+use std::thread::ThreadId;
 use std::time::{Duration, Instant};
 
-/// Milliseconds on [`clock`] when this session last did work for a client.
+/// Milliseconds on [`clock`] when this session last finished work for a client.
 static LAST_WORK_MS: AtomicU64 = AtomicU64::new(0);
+
+/// Threads running work for a client right now (the actor's command or job). A
+/// client asking meanwhile is told the session is not idle: a render that has been
+/// running for minutes is not an idle session holding the GPU.
+static WORKING: Mutex<Vec<ThreadId>> = Mutex::new(Vec::new());
 
 fn clock() -> &'static Instant {
     static CLOCK: OnceLock<Instant> = OnceLock::new();
     CLOCK.get_or_init(Instant::now)
 }
 
-/// Note that the session did work for a client: a command ran on the actor or a job
-/// finished. The daemon's idle shutdown and `idle_seconds` measure from here.
+fn now_ms() -> u64 {
+    clock().elapsed().as_millis() as u64
+}
+
+/// Note that the session last finished work for a client: a command ran on the actor
+/// or a job finished. The daemon's idle shutdown and `idle_seconds` measure from here.
 ///
 /// Liveness and monitoring calls are deliberately not work: `session.ping`,
 /// `config.get` and `job.*` are answered on the control plane and
 /// never reach this, so polling `ba daemon status` / `ba daemon list` neither keeps
 /// an unused session (and its VRAM) alive nor reports it as freshly used.
 pub fn mark_work() {
-    LAST_WORK_MS.store(clock().elapsed().as_millis() as u64, Ordering::SeqCst);
+    LAST_WORK_MS.store(now_ms(), Ordering::SeqCst);
 }
 
-/// How long this session has been idle: no command and no job since then.
+/// Work started on this thread: a command or a job. `idle_seconds` reads 0 for as
+/// long as it runs, and after it finishes the idle window starts at that moment.
+pub fn work_started() {
+    WORKING
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .push(std::thread::current().id());
+}
+
+/// The work `work_started` announced on this thread finished.
+pub fn work_finished() {
+    mark_work();
+    let me = std::thread::current().id();
+    let mut working = WORKING.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(index) = working.iter().position(|id| *id == me) {
+        working.remove(index);
+    }
+}
+
+fn busy_elsewhere() -> bool {
+    let me = std::thread::current().id();
+    WORKING
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .iter()
+        .any(|id| *id != me)
+}
+
+/// How long this session has been idle: no command and no job since then, and 0 while
+/// one is running (the thread running it reports the gap before it, so `session.info`
+/// still answers how long it had been unused).
 pub fn idle_for() -> Duration {
-    let now = clock().elapsed().as_millis() as u64;
-    Duration::from_millis(now.saturating_sub(LAST_WORK_MS.load(Ordering::SeqCst)))
+    if busy_elsewhere() {
+        return Duration::ZERO;
+    }
+    Duration::from_millis(now_ms().saturating_sub(LAST_WORK_MS.load(Ordering::SeqCst)))
 }
 
 /// [`idle_for`] in seconds, rounded like `uptime_s`.
@@ -231,9 +273,125 @@ fn handle_save(ctx: &mut CommandContext<'_>, params: &Value) -> Result<Value, Co
     if !copy {
         ctx.state.dirty = false;
     }
-    Ok(json!({"path": path, "bytes": bytes}))
+    let mut result = json!({"path": path, "bytes": bytes});
+    if let Some(problems) = crate::handlers::scene::problems(reopen_loss_issues(ctx), None) {
+        result["problems"] = problems;
+    }
+    Ok(result)
 }
 
+/// One kind of reopen loss the shim's "reopen_losses" reports, as its save warning.
+struct LossKind {
+    key: &'static str,
+    code: &'static str,
+    what: &'static str,
+    /// The fix hint, given the first item listed.
+    fix: fn(&Value) -> String,
+    describe: fn(&Value) -> String,
+}
+
+/// An item as `Type 'name'`, plus its `field` when given.
+fn loss_named(item: &Value, field: &str) -> String {
+    let named = format!(
+        "{} '{}'",
+        item["type"].as_str().unwrap_or(""),
+        item["name"].as_str().unwrap_or("")
+    );
+    match item.get(field).and_then(Value::as_str) {
+        Some(value) if field == "copy_of" => format!("{named} (copy of '{value}')"),
+        Some(value) => format!("{named} {value}"),
+        None => named,
+    }
+}
+
+const LOSS_KINDS: [LossKind; 4] = [
+    LossKind {
+        key: "override_copies",
+        code: "override_copy_dropped",
+        what: "copies of library-override data are dropped on reopen and their users get the \
+               original override back",
+        fix: |_| "make_local() the copy right after copy(), before assigning it".into(),
+        describe: |item| loss_named(item, "copy_of"),
+    },
+    LossKind {
+        key: "override_properties",
+        code: "override_property_dropped",
+        what: "custom properties of library overrides revert on reopen (not overridable, or not \
+               in the library)",
+        fix: |_| {
+            "mark an existing one overridable before saving: \
+             id.property_overridable_library_set('[\"name\"]', true); a new one is kept only on \
+             local data (make_local()) or in the library"
+                .into()
+        },
+        describe: |item| loss_named(item, "property"),
+    },
+    LossKind {
+        key: "override_stale_operations",
+        code: "override_stale_rule",
+        what: "edits of library overrides revert on reopen, overruled by the override rule the \
+               override was created with",
+        fix: |item| {
+            let quoted = |key: &str| Value::from(item[key].as_str().unwrap_or("")).to_string();
+            format!(
+                "Before saving, remove each rule listed, as for the first: const props = \
+                 D.{}.get({}).override_library.properties; props.remove([...props].find((p) => \
+                 p.rna_path === {})); the save then records the edit afresh.",
+                item["collection"].as_str().unwrap_or(""),
+                quoted("name"),
+                quoted("property")
+            )
+        },
+        describe: |item| loss_named(item, "property"),
+    },
+    LossKind {
+        key: "missing_libraries",
+        code: "missing_library",
+        what: "linked libraries point to missing files, so their data is missing on reopen",
+        fix: |_| "set Library.filepath to the file's location".into(),
+        describe: |item| {
+            format!(
+                "'{}' ({})",
+                item["name"].as_str().unwrap_or(""),
+                item["filepath"].as_str().unwrap_or("")
+            )
+        },
+    },
+];
+
+/// What reopening the file just written will not bring back (the shim's "reopen_losses"): one
+/// warning per kind with its count and a few names, none when nothing is lost.
+fn reopen_loss_issues(ctx: &CommandContext<'_>) -> Vec<Value> {
+    let Some(losses) = ctx
+        .engine
+        .library_json("reopen_losses", &json!({"limit": 3}).to_string())
+        .ok()
+        .and_then(|raw| serde_json::from_str::<Value>(&raw).ok())
+    else {
+        return Vec::new();
+    };
+    let mut issues = Vec::new();
+    for kind in &LOSS_KINDS {
+        let Some(loss) = losses.get(kind.key) else {
+            continue;
+        };
+        let total = loss["total"].as_u64().unwrap_or(0);
+        let items = loss["items"].as_array().cloned().unwrap_or_default();
+        let mut listed: Vec<String> = items.iter().map(kind.describe).collect();
+        if total > items.len() as u64 {
+            listed.push(format!("{} more", total - items.len() as u64));
+        }
+        issues.push(json!({
+            "severity": "warning",
+            "code": kind.code,
+            "object": items.first().and_then(|item| item["name"].as_str()),
+            "count": total,
+            "message": format!("{total} {}: {}", kind.what, listed.join(", ")),
+            "fix_hint": items.first().map(kind.fix),
+        }));
+    }
+    issues
+}
 fn handle_shutdown(ctx: &mut CommandContext<'_>, _params: &Value) -> Result<Value, CommandError> {
     ctx.state.shutdown_requested = true;
     Ok(json!({"bye": true, "session_id": ctx.state.session_id, "pid": std::process::id()}))

@@ -6,8 +6,8 @@
 //! spec: job control, `session.ping`, `session.shutdown`, `config.get`,
 //! `config.get`) are answered here from shared state, so they stay responsive
 //! while a long render occupies the actor or jobs are queued. They are liveness and
-//! monitoring calls, not work: they leave the idle clock alone (`Shared::touch` runs
-//! when a command or job has finished), so polling them cannot keep an unused
+//! monitoring calls, not work: they leave the idle clock alone (`session::work_finished`
+//! runs when a command or job has finished), so polling them cannot keep an unused
 //! session alive (see `actor`'s idle shutdown).
 
 use crate::ServerOptions;
@@ -94,12 +94,6 @@ impl Shared {
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .clone()
-    }
-
-    /// The session did work for a client: restart the idle window (see
-    /// [`handlers::session::mark_work`]; monitoring calls are not work).
-    pub fn touch(&self) {
-        handlers::session::mark_work();
     }
 
     pub fn idle_for(&self) -> Duration {
@@ -327,8 +321,6 @@ fn connection_loop(
         }
         match reply_rx.recv() {
             Ok(resp) => {
-                // The command ran: the idle window starts when the work finished.
-                shared.touch();
                 let resp = with_deprecations(resp, &deprecations).with_build(build());
                 if write_frame(&mut writer, &resp).is_err() {
                     break;
@@ -502,7 +494,6 @@ fn submit_job(
         total_frames,
         gpu_admitted: req.gpu_admitted,
     });
-    shared.touch();
     let wake_failed = tx.send(ActorMsg::Wake).is_err();
     if wake_failed {
         return Response::err(

@@ -10,10 +10,13 @@ No builder scripts that build or replay a scene from scratch; put reusable helpe
 ```
 helpers/spin.js: export function spin(ob, deg) { ob.rotation_euler.z = deg * Math.PI / 180; }
 ba --session s1 script - --module_paths ./helpers <<'EOF'
-import { spin } from './helpers.js'; spin(D.objects.get('Hero'), 90);
+import { spin } from './spin.js'; spin(D.objects.get('Hero'), 90);
+EOF
 ```
 
-Both `import { spin } from './helpers.js'` and `const { spin } = await import('./helpers.js')` resolve through `module_paths`.
+The heredoc's `EOF` must be alone on its own line, with no `; cmd` or `&& cmd` after it.
+
+Both `import { spin } from './spin.js'` and `const { spin } = await import('./spin.js')` resolve through `module_paths`.
 
 Never reopen a source `.blend` twice: pipe inline via `ba --session <name> script - <<'EOF'` and edit the live session or saved `.blend`.
 
@@ -49,8 +52,8 @@ return out;
 ```
 
 `script -` reads the run from stdin; `out.files` holds the images — read them and judge the
-picture, never to confirm an edit landed. The heredoc's `EOF` must be alone on its own line,
-with no `; cmd` or `&& cmd` after it.
+picture, never to confirm an edit landed. Trim a result to `{result, problems}`, never
+`result` alone: `problems` carries what the run or save put at risk.
 MCP: `tools.ba.script_run({code: inputs.js})` — inline code is the one taught way; `path` only
 for an existing file or ESM module.
 
@@ -97,6 +100,10 @@ const over = D.libraries.load(LIB, {collections: ['Hero'], link: true, override:
 // linked plus an editable override already in the scene: the rig poses, the library stays
 // the reference; not_in_scene names what stayed in the file only
 ```
+
+Edits to override data that Blender keeps no override for are dropped on reopen (a `copy()` of
+it, a custom property not marked `property_overridable_library_set('["k"]', true)`): make such
+data local, or mark the property overridable; `session.save` warns.
 
 Always name what to load (`collections`, `objects`, `materials`, ...). To list, lead with
 `D.libraries.load(LIB, {assets_only: true})` (assets, .catalogs); with NO second arg it dumps
@@ -151,6 +158,8 @@ Hide over time with hide_render (what renders obey) or hide_viewport, never scal
                            Quaternion([1,0,0,0]), Color([1,0,0]), mathutils.Vector:
                            call them without new (a wrapper is a plain function, and the VM
                            rejects new on those)
+  bpy.path                 abspath("//tex.png") (the open file's directory), relpath(p),
+                           basename, ensure_ext, clean_name, display_name, is_subdir
   coll.get(name)           collection methods win (keys, get, find, new, length)
   identity                 same handle, same JS object (ob === C.active_object); compare
                            .name across reloads

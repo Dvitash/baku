@@ -485,6 +485,100 @@ fn stale_state_is_cleaned_and_reused_pid_is_never_killed() {
 }
 
 #[test]
+fn listing_reports_a_dead_session_once_and_prunes_its_record() {
+    let tmp = TempDir::new("listprune");
+    let manager = test_manager(tmp.path());
+    let _guard = SessionCleanup {
+        manager: manager.clone(),
+    };
+    manager.start("live").expect("start live");
+    let live_record = manager.read_record("live").expect("live record");
+    manager.ensure_dirs().unwrap();
+
+    // A crashed daemon: a dead pid, its record, and the socket it left behind.
+    let dead_socket = manager.socket_path("dead").unwrap();
+    fs::write(&dead_socket, b"crashed socket placeholder").unwrap();
+    write_stale_record(
+        &manager,
+        &SessionRecord {
+            session_id: "dead".to_string(),
+            pid: 999_999_999,
+            socket_path: dead_socket.clone(),
+            token: "dead-token".to_string(),
+            started_at: 1.0,
+            log_file: manager.log_path("dead").unwrap(),
+            last_snapshot_path: None,
+            owner: None,
+        },
+    );
+
+    // The listing that finds it reports it once, then removes the record and socket.
+    let first = manager.list_sessions();
+    let dead = first
+        .iter()
+        .find(|status| status.session_id == "dead")
+        .expect("the dead session is reported by the listing that prunes it");
+    assert!(dead.stale);
+    assert!(!manager.record_path("dead").unwrap().exists());
+    assert!(!dead_socket.exists());
+    // Never a live session's record or socket.
+    assert!(manager.record_path("live").unwrap().is_file());
+    assert!(live_record.socket_path.exists());
+    assert!(
+        first
+            .iter()
+            .any(|status| status.session_id == "live" && status.running)
+    );
+
+    let second = manager.list_sessions();
+    assert!(
+        second.iter().all(|status| status.session_id != "dead"),
+        "a pruned dead session is not listed again: {second:?}"
+    );
+
+    assert!(manager.stop("live").unwrap());
+}
+
+#[test]
+fn a_pruned_record_keeps_crash_recovery_working() {
+    let tmp = TempDir::new("prunedrecovery");
+    let manager = test_manager(tmp.path());
+    let _guard = SessionCleanup {
+        manager: manager.clone(),
+    };
+    let session_id = format!("teartest-pruned-recovery{}", std::process::id());
+    manager.start(&session_id).expect("start");
+    let old_pid = manager.status(&session_id).unwrap().pid.unwrap();
+    let snapshot = plant_shm_snapshot(&session_id, old_pid);
+    sigkill(old_pid);
+
+    // A listing prunes the crashed daemon's record and socket, and keeps its snapshots.
+    let listed = manager.list_sessions();
+    assert!(
+        listed
+            .iter()
+            .any(|status| status.session_id == session_id && status.stale)
+    );
+    assert!(manager.read_record(&session_id).is_none());
+    assert!(!manager.socket_path(&session_id).unwrap().exists());
+    assert!(snapshot.is_file(), "a listing must keep the snapshots");
+
+    // The next start still adopts the snapshot the pruned record used to point at.
+    let (client, recovery) = manager
+        .ensure_running_ex(&session_id)
+        .expect("recover from the pruned record");
+    let recovery = recovery.expect("recovery reported");
+    assert_eq!(
+        recovery["restored_snapshot"].as_str(),
+        Some(snapshot.to_string_lossy().as_ref())
+    );
+    assert!(recovery["restore_error"].is_null(), "{recovery}");
+    let info = client.call("session.info", json!({})).expect("info");
+    assert_eq!(info["objects_count"], 1, "{info}");
+    assert!(manager.stop(&session_id).unwrap());
+}
+
+#[test]
 fn orphan_socket_without_registry_is_replaced() {
     let tmp = TempDir::new("orphan");
     let manager = test_manager(tmp.path());

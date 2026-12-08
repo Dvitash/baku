@@ -184,6 +184,7 @@ impl Actor {
         );
         log(&format!("job {} started: {}", job_id, job.cmd));
         let started = Instant::now();
+        handlers::session::work_started();
         let outcome = cmd_jobs::with_job_scope(Arc::clone(&scope), || {
             handlers::gpu::with_admitted(job.gpu_admitted, || self.execute_kind(&job))
         });
@@ -208,6 +209,9 @@ impl Actor {
             JobOutcome::Cancelled(_) => "cancelled",
         };
         self.queue.finish(&job_id, outcome);
+        // The job is work until here: a client asking meanwhile saw 0, and the idle
+        // window restarts when it finished (see `handlers::session::work_started`).
+        handlers::session::work_finished();
         log(&format!("job {} {} in {:.1} ms", job_id, label, elapsed));
     }
 }
@@ -225,8 +229,6 @@ fn drain_jobs(actor: &mut Actor, shared: &Shared) {
             break;
         };
         actor.run_job(job);
-        // The idle window starts when the job finished, not when it was queued.
-        shared.touch();
         shared.publish_config(&actor.config);
     }
 }
@@ -237,7 +239,11 @@ fn handle_msg(actor: &mut Actor, shared: &Shared, msg: ActorMsg) {
             // Jobs queued before this request was accepted run first (documented order),
             // even when their Wake is still behind other messages in the channel.
             drain_jobs(actor, shared);
+            // A command is work from here to its answer: `idle_seconds` reads 0 meanwhile
+            // and the idle window starts when it ends.
+            handlers::session::work_started();
             let resp = actor.dispatch(&req);
+            handlers::session::work_finished();
             shared.publish_config(&actor.config);
             let _ = reply.send(resp);
         }

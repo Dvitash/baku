@@ -6,8 +6,9 @@
 //! covered (animation, drivers, node values, materials, world, render and colour settings,
 //! modifiers, packed files) without listing properties. Pointer members (found through the
 //! file's SDNA) are hashed as what they point at, not as saved addresses: a block of the same
-//! datablock by its position, another datablock by its name, anything unsaved as null (which
-//! is what reading the file gives). IDProperty groups are hashed with their members in any
+//! datablock by its position, another datablock by its name (a linked one with its library's,
+//! as it shares its name with its override), anything unsaved as null (which is what reading
+//! the file gives). IDProperty groups are hashed with their members in any
 //! order (renders re-register add-on properties and reorder them).
 //! Fields that only cache evaluation results (Object.base_flag/base_local_view_bits, driver
 //! curval, the texture-space "evaluated" bit and auto texture-space bounds) are masked, so an unchanged scene hashes the same
@@ -279,6 +280,9 @@ struct Group {
     code: [u8; 2],
     name: String,
     embedded: bool,
+    /// The Library datablock of a linked ID (its placeholder shares the name of a local or
+    /// override ID).
+    library: Option<usize>,
     blocks: std::ops::Range<usize>,
 }
 
@@ -370,9 +374,14 @@ const EVALUATION_FIELDS: [(&str, &str, u8); 11] = [
 /// Structs whose texture space bounds are computed when texflag has the "auto" bit (1).
 const AUTO_TEXSPACE: [&str; 3] = ["Mesh", "Curve", "MetaBall"];
 
-fn name_hash(name: &str) -> u64 {
+/// A datablock as a stable value: its name, and for a linked ID its library's name.
+fn id_hash(groups: &[Group], gi: usize) -> u64 {
     let mut h = DefaultHasher::new();
-    h.write(name.as_bytes());
+    h.write(groups[gi].name.as_bytes());
+    if let Some(lib) = groups[gi].library {
+        h.write_u8(0);
+        h.write(groups[lib].name.as_bytes());
+    }
     h.finish() | (1 << 62)
 }
 
@@ -452,7 +461,7 @@ impl Canon<'_> {
                 if record {
                     self.referrers[target].insert(gi);
                 }
-                name_hash(&self.groups[target].name)
+                id_hash(self.groups, target)
             }
             // Points at nothing saved (runtime data): reads back as null.
             None => 0,
@@ -664,6 +673,7 @@ fn parse_scene(bytes: &[u8]) -> Result<Parsed<'_>, String> {
         .ok_or("the .blend has no readable SDNA")?;
     let (name_off, name_len) = dna.member("ID", &["name"]).ok_or("SDNA lacks ID.name")?;
     let (flag_off, _) = dna.member("ID", &["flag"]).ok_or("SDNA lacks ID.flag")?;
+    let (lib_off, _) = dna.member("ID", &["lib"]).ok_or("SDNA lacks ID.lib")?;
 
     // Group blocks per datablock.
     let mut groups: Vec<Group> = Vec::new();
@@ -678,6 +688,7 @@ fn parse_scene(bytes: &[u8]) -> Result<Parsed<'_>, String> {
                 ],
                 name: String::from_utf8_lossy(name).into_owned(),
                 embedded: read_u16(b.data, flag_off).unwrap_or(0) & ID_FLAG_EMBEDDED_DATA != 0,
+                library: None,
                 blocks: i..i + 1,
             });
         } else if &b.code == b"DATA"
@@ -703,6 +714,11 @@ fn parse_scene(bytes: &[u8]) -> Result<Parsed<'_>, String> {
             ordinal += 1;
         }
         local_by_old.push(local);
+    }
+    for gi in 0..groups.len() {
+        groups[gi].library = read_u64(blocks[groups[gi].blocks.start].data, lib_off)
+            .filter(|p| *p != 0)
+            .and_then(|p| id_by_old.get(&p).copied());
     }
     Ok(Parsed {
         blocks,

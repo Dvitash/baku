@@ -113,7 +113,7 @@ pub fn specs() -> Vec<CommandSpec> {
                 },
                 "problems": {
                     "type": "object",
-                    "description": "Present when a run that changed the scene left problems: counts by severity and up to 3 of the most severe (severity, code, object, message, fix_hint, fix {command, params, cli} when known).",
+                    "description": "Present when a run that changed the scene left problems, or its last session.save warned what the file loses on reopen: counts by severity and up to 3 of the most severe (severity, code, object, message, fix_hint, fix {command, params, cli} when known).",
                     "properties": {
                         "errors": {"type": "integer", "minimum": 0},
                         "warnings": {"type": "integer", "minimum": 0},

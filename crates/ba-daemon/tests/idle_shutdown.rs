@@ -281,6 +281,130 @@ fn status_reports_idle_seconds_and_the_gpu_state() {
     assert!(after < 2.0, "idle_seconds right after a command: {after}");
 }
 
+/// A session busy with a long command or job is not idle while the work runs: the audit
+/// read "slot held 291 s, idle 311 s" as idle sessions holding the GPU, when those sessions
+/// were rendering. `idle_seconds` is 0 until the work ends, and only then grows.
+#[test]
+fn idle_seconds_is_zero_while_a_command_or_job_runs() {
+    let tmp = Tmp::new("running");
+    let manager = manager(&tmp.0, 600, false);
+    let _cleanup = Cleanup(manager.clone());
+    let session = format!("{PREFIX}-running");
+    let client = manager.ensure_running(&session).expect("session daemon");
+    call(&client, "session.info", json!({}));
+
+    // A command that keeps the actor busy for seconds, as render.sequence does for minutes:
+    // the program reports it started, then spins in its VM. Probed meanwhile, the session
+    // is not idle.
+    let marker = tmp.0.join("command-started");
+    let root = tmp.0.clone();
+    let busy = client.clone();
+    let command = std::thread::spawn(move || {
+        busy.call(
+            "script.run",
+            json!({
+                "code": "fs.write('command-started', 'x'); const end = Date.now() + 2500; while (Date.now() < end) {}",
+                "root": root,
+            }),
+        )
+    });
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while !marker.exists() {
+        assert!(Instant::now() < deadline, "the long command never started");
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    probe_idle_zero_while(&manager, &session, || command.is_finished(), "command");
+    command
+        .join()
+        .expect("long command thread")
+        .expect("long command");
+    std::thread::sleep(Duration::from_millis(1200));
+    let grown = status(&manager, &session)["idle_seconds"]
+        .as_f64()
+        .expect("idle_seconds");
+    assert!(
+        grown >= 1.0,
+        "idle_seconds must grow once the command finished: {grown}"
+    );
+
+    // A background job is work too, until it finishes.
+    let job = call(
+        &client,
+        "daemon.selftest",
+        json!({"steps": 20, "step_ms": 100, "background": true}),
+    );
+    let job_id = job["job_id"].as_str().expect("job_id").to_string();
+    wait_until_running(&client, &job_id);
+    probe_idle_zero_while(
+        &manager,
+        &session,
+        || {
+            let state = call(&client, "job.status", json!({"job_id": job_id}))["state"]
+                .as_str()
+                .unwrap_or_default()
+                .to_string();
+            matches!(state.as_str(), "succeeded" | "failed" | "cancelled")
+        },
+        "job",
+    );
+    std::thread::sleep(Duration::from_millis(1200));
+    let grown = status(&manager, &session)["idle_seconds"]
+        .as_f64()
+        .expect("idle_seconds");
+    assert!(
+        grown >= 1.0,
+        "idle_seconds must grow once the job finished: {grown}"
+    );
+}
+
+/// Waits until the queued job is running: only then is the session busy with it.
+fn wait_until_running(client: &SessionClient, job_id: &str) {
+    let deadline = Instant::now() + Duration::from_secs(10);
+    loop {
+        let view = call(client, "job.status", json!({ "job_id": job_id }));
+        match view["state"].as_str() {
+            // A step done: the job is executing, not merely marked running.
+            Some("running") if view["frames_done"].as_u64().unwrap_or(0) > 0 => return,
+            Some("succeeded") | Some("failed") | Some("cancelled") => {
+                panic!("job {job_id} finished before it could be seen running: {view}")
+            }
+            _ => {}
+        }
+        assert!(Instant::now() < deadline, "job {job_id} never started");
+        std::thread::sleep(Duration::from_millis(10));
+    }
+}
+
+/// Polls `ba daemon status` while `finished` is false and asserts the session reports idle 0
+/// throughout, as a client asking during a long render sees it.
+fn probe_idle_zero_while(
+    manager: &SessionManager,
+    session: &str,
+    mut finished: impl FnMut() -> bool,
+    what: &str,
+) {
+    let mut probes = 0;
+    while !finished() {
+        let st = status(manager, session);
+        let idle = st["idle_seconds"]
+            .as_f64()
+            .unwrap_or_else(|| panic!("{what}: no idle_seconds in {st}"));
+        if idle > 0.0 {
+            // A probe can be answered in the moment the work ends; that is not a lie.
+            if finished() {
+                break;
+            }
+            panic!("a session running a {what} reported idle {idle}s: {st}");
+        }
+        probes += 1;
+        std::thread::sleep(Duration::from_millis(150));
+    }
+    assert!(
+        probes >= 2,
+        "the {what} finished before it could be seen running ({probes} probes)"
+    );
+}
+
 /// A long-lived client that keeps its connection open between calls (the MCP server)
 /// must survive the idle shutdown of the daemon it was talking to: its next call goes
 /// to a fresh one instead of failing.

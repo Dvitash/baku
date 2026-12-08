@@ -1150,6 +1150,10 @@ pub mod rna {
         idprop_ui_get: unsafe extern "C" fn(u64, *const c_char, *mut *mut c_char) -> c_int,
         idprop_ui_clear: unsafe extern "C" fn(u64, *const c_char) -> c_int,
         is_property_set: unsafe extern "C" fn(u64, *const c_char, *mut i32) -> c_int,
+        is_property_overridable_library:
+            unsafe extern "C" fn(u64, *const c_char, *mut i32) -> c_int,
+        property_overridable_library_set:
+            unsafe extern "C" fn(u64, *const c_char, i32, *mut i32) -> c_int,
         path_resolve: unsafe extern "C" fn(u64, *const c_char, i32, *mut Value) -> c_int,
         check_animated_writes: unsafe extern "C" fn(*mut *mut c_char) -> c_int,
     }
@@ -1195,6 +1199,8 @@ pub mod rna {
                 idprop_ui_get: sym(c"ba_rna_idprop_ui_get")?,
                 idprop_ui_clear: sym(c"ba_rna_idprop_ui_clear")?,
                 is_property_set: sym(c"ba_rna_is_property_set")?,
+                is_property_overridable_library: sym(c"ba_rna_is_property_overridable_library")?,
+                property_overridable_library_set: sym(c"ba_rna_property_overridable_library_set")?,
                 path_resolve: sym(c"ba_rna_path_resolve")?,
                 check_animated_writes: sym(c"ba_rna_check_animated_writes")?,
             })
@@ -1599,6 +1605,36 @@ pub mod rna {
         let mut is_set = 0;
         check(unsafe { (lib()?.is_property_set)(handle(h), name.as_ptr(), &mut is_set) })?;
         Ok(is_set != 0)
+    }
+
+    /// bpy_struct.is_property_overridable_library: whether the property is overridable.
+    pub fn is_property_overridable_library(h: f64, prop_name: &str) -> Result<bool> {
+        let name = cstring(prop_name)?;
+        let mut overridable = 0;
+        check(unsafe {
+            (lib()?.is_property_overridable_library)(handle(h), name.as_ptr(), &mut overridable)
+        })?;
+        Ok(overridable != 0)
+    }
+
+    /// bpy_struct.property_overridable_library_set: whether the flag was set (custom
+    /// properties only).
+    pub fn property_overridable_library_set(
+        h: f64,
+        prop_name: &str,
+        overridable: bool,
+    ) -> Result<bool> {
+        let name = cstring(prop_name)?;
+        let mut set = 0;
+        check(unsafe {
+            (lib()?.property_overridable_library_set)(
+                handle(h),
+                name.as_ptr(),
+                i32::from(overridable),
+                &mut set,
+            )
+        })?;
+        Ok(set != 0)
     }
 
     /// struct.path_resolve(path): the value when coerce, else a handle to the struct it ends

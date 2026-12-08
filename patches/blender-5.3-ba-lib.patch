@@ -709,10 +709,10 @@ index 75b66379..ed21b2d2 100644
          TARGETS blender_cpu_check
 diff --git a/source/creator/ba_shim.cc b/source/creator/ba_shim.cc
 new file mode 100644
-index 00000000..fb920f87
+index 00000000..6d5397da
 --- /dev/null
 +++ b/source/creator/ba_shim.cc
-@@ -0,0 +1,2738 @@
+@@ -0,0 +1,2778 @@
 +/* SPDX-FileCopyrightText: 2026 blender-agent contributors
 + * SPDX-License-Identifier: GPL-3.0-or-later
 + */
@@ -736,6 +736,7 @@ index 00000000..fb920f87
 +#include "BLI_listbase.hh"
 +#include "BLI_path_utils.hh"
 +#include "BLI_serialize.hh"
++#include "BLI_set.hh"
 +#include "BLI_string.hh"
 +
 +#include "DNA_action_types.h"
@@ -763,6 +764,7 @@ index 00000000..fb920f87
 +#include "BKE_attribute.hh"
 +#include "BKE_constraint.h"
 +#include "BKE_blender_version.h"
++#include "BKE_bpath.hh"
 +#include "BKE_blendfile.hh"
 +#include "BKE_callbacks.hh"
 +#include "BKE_context.hh"
@@ -2315,11 +2317,28 @@ index 00000000..fb920f87
 +  int write_flags = compress != 0 ? G_FILE_COMPRESS : 0;
 +  /* Blender skips zero-user IDs on write, but snapshots and session saves must restore exactly the
 +   * live scene (the digest lists them). Count them as used while writing; user counts are
-+   * recomputed on read, so they come back with zero users instead of a fake user. */
-+  Vector<ID *> unused_ids;
++   * recomputed on read, so they come back with zero users instead of a fake user.
++   * Except an unused library override with a used one of the same reference in its hierarchy
++   * (ID.copy() of an override is an override, and the copy took its place): reading resolves
++   * pointers to an override through its reference, so the unused one would displace the copy. */
++  Set<std::pair<const ID *, const ID *>> used_overrides;
 +  ID *id_iter;
 +  FOREACH_MAIN_ID_BEGIN (bmain, id_iter) {
-+    if (id_iter->us == 0 && !ID_IS_LINKED(id_iter) && GS(id_iter->name) != ID_LI &&
++    if (id_iter->us > 0 && !ID_IS_LINKED(id_iter) && ID_IS_OVERRIDE_LIBRARY_REAL(id_iter)) {
++      used_overrides.add(
++          {id_iter->override_library->hierarchy_root, id_iter->override_library->reference});
++    }
++  }
++  FOREACH_MAIN_ID_END;
++  const auto displaced_override = [&](const ID *id) {
++    return ID_IS_OVERRIDE_LIBRARY_REAL(id) &&
++           used_overrides.contains(
++               {id->override_library->hierarchy_root, id->override_library->reference});
++  };
++  Vector<ID *> unused_ids;
++  FOREACH_MAIN_ID_BEGIN (bmain, id_iter) {
++    if (id_iter->us == 0 && !ID_IS_LINKED(id_iter) && !displaced_override(id_iter) &&
++        GS(id_iter->name) != ID_LI &&
 +        (id_iter->tag & ID_TAG_RUNTIME) == 0 &&
 +        (BKE_idtype_get_info_from_id(id_iter)->flags & IDTYPE_FLAGS_NEVER_UNUSED) == 0)
 +    {
@@ -2350,14 +2369,35 @@ index 00000000..fb920f87
 +}
 +
 +/* Opening a copy (a snapshot, the pre-run rollback file) makes Blender report that copy's path.
-+ * A caller that opened one to restore the scene in place puts back the session's own path. */
++ * A caller that opened one to restore the scene in place puts back the session's own path.
++ * The copy was written with its relative paths (libraries, images, ...) rebased onto the copy's
++ * folder, so they are rebased back onto the session's file, as saving there would have left them;
++ * a session file that was never saved had only absolute paths, which the copy made relative. */
 +BA_API int32_t ba_file_set_filepath(const char *path)
 +{
 +  bContext *C = require_ctx();
 +  if (!C) return BA_ERR_NOT_INIT;
 +  Main *bmain = CTX_data_main(C);
 +  if (!bmain) return BA_ERR_NOT_INIT;
++  char dir_src[FILE_MAX] = "";
++  if (bmain->filepath[0]) {
++    BLI_path_split_dir_part(bmain->filepath, dir_src, sizeof(dir_src));
++    BLI_path_normalize(dir_src);
++  }
 +  STRNCPY(bmain->filepath, path ? path : "");
++  if (dir_src[0]) {
++    if (bmain->filepath[0]) {
++      char dir_dst[FILE_MAX];
++      BLI_path_split_dir_part(bmain->filepath, dir_dst, sizeof(dir_dst));
++      BLI_path_normalize(dir_dst);
++      if (BLI_path_cmp(dir_src, dir_dst) != 0) {
++        BKE_bpath_relative_rebase(bmain, dir_src, dir_dst, nullptr);
++      }
++    }
++    else {
++      BKE_bpath_absolute_convert(bmain, dir_src, nullptr);
++    }
++  }
 +  return BA_OK;
 +}
 +
@@ -3453,10 +3493,10 @@ index 00000000..fb920f87
 +}  // extern "C"
 diff --git a/source/creator/ba_shim.h b/source/creator/ba_shim.h
 new file mode 100644
-index 00000000..d0344d13
+index 00000000..07aba989
 --- /dev/null
 +++ b/source/creator/ba_shim.h
-@@ -0,0 +1,306 @@
+@@ -0,0 +1,313 @@
 +/* SPDX-FileCopyrightText: 2026 blender-agent contributors
 + * SPDX-License-Identifier: GPL-3.0-or-later
 + *
@@ -3643,7 +3683,8 @@ index 00000000..d0344d13
 +BA_API int32_t ba_bake_op_json(const char *op, const char *payload_json, char **out_json);
 +BA_API int32_t ba_asset_io_json(const char *op, const char *payload_json, char **out_json);
 +/* Library .blend access (ba_shim_library.cc): op "list" reports what a .blend offers without
-+ * opening it as a scene, op "load" appends or links named data-blocks from it. */
++ * opening it as a scene, op "load" appends or links named data-blocks from it, op
++ * "reopen_losses" what reopening the file just saved will not bring back. */
 +BA_API int32_t ba_library_json(const char *op, const char *payload_json, char **out_json);
 +
 +/* --- Handle-based RNA access for scripts (ba_shim_rna.cc) ---
@@ -3751,6 +3792,12 @@ index 00000000..d0344d13
 +/* bpy_struct.is_property_set: an RNA property set explicitly, or a custom property present. */
 +BA_API int32_t ba_rna_is_property_set(
 +    uint64_t handle, const char *prop_name, int32_t *out_is_set);
++/* bpy_struct.is_property_overridable_library: 1 when the property is overridable. */
++BA_API int32_t ba_rna_is_property_overridable_library(
++    uint64_t handle, const char *prop_name, int32_t *out_overridable);
++/* bpy_struct.property_overridable_library_set: 1 when the flag was set (custom properties only). */
++BA_API int32_t ba_rna_property_overridable_library_set(
++    uint64_t handle, const char *prop_name, int32_t overridable, int32_t *out_set);
 +/* struct.path_resolve(path): the value when coerce, else a handle to the struct it ends at. */
 +BA_API int32_t ba_rna_path_resolve(
 +    uint64_t handle, const char *path, int32_t coerce, BaRnaValue *out);
@@ -6620,10 +6667,10 @@ index 00000000..b1f71293
 +}  // namespace blender::ba_internal
 diff --git a/source/creator/ba_shim_library.cc b/source/creator/ba_shim_library.cc
 new file mode 100644
-index 00000000..d1caa309
+index 00000000..4f94262d
 --- /dev/null
 +++ b/source/creator/ba_shim_library.cc
-@@ -0,0 +1,474 @@
+@@ -0,0 +1,751 @@
 +/* SPDX-FileCopyrightText: 2026 blender-agent contributors
 + * SPDX-License-Identifier: GPL-3.0-or-later */
 +
@@ -6633,12 +6680,18 @@ index 00000000..d1caa309
 + * - "load": append or link named data-blocks from it, the C side of bpy.data.libraries.load,
 + *   optionally creating a fully editable library override of each linked one.
 + * Like bpy's loader, "load" does not instantiate anything: the caller links what it got into a
-+ * collection. Validation and shaping happen in Rust. */
++ * collection. Validation and shaping happen in Rust.
++ * - "reopen_losses": after a save, what reopening that file will not bring back. */
 +
 +#include "ba_shim_internal.hh"
 +
++#include <algorithm>
++#include <sys/stat.h>
++
 +#include "MEM_guardedalloc.h"
 +
++#include "BLI_fileops.hh"
++#include "BLI_function_ref.hh"
 +#include "BLI_linklist.hh"
 +#include "BLI_map.hh"
 +#include "BLI_set.hh"
@@ -6647,11 +6700,13 @@ index 00000000..d1caa309
 +#include "BLI_path_utils.hh"
 +#include "BLI_uuid.hh"
 +
++#include "DNA_action_types.h"
 +#include "DNA_asset_types.h"
 +#include "DNA_layer_types.h"
 +#include "DNA_space_types.h" /* FILE_LINK, FILE_RELPATH, FILE_ASSETS_ONLY */
 +#include "DNA_uuid_types.h"
 +
++#include "BKE_action.hh"
 +#include "BKE_blendfile_link_append.hh"
 +#include "BKE_collection.hh"
 +#include "BKE_idtype.hh"
@@ -6661,6 +6716,8 @@ index 00000000..d1caa309
 +#include "BKE_report.hh"
 +
 +#include "BLO_readfile.hh"
++
++#include "RNA_prototypes.hh"
 +
 +#include "DEG_depsgraph.hh"
 +#include "DEG_depsgraph_build.hh"
@@ -6918,6 +6975,17 @@ index 00000000..d1caa309
 +    set_error("No data-block names to load");
 +    return BA_ERR_INVALID_ARG;
 +  }
++  /* As the link/append operators refuse it: the open file's own data-blocks are already here. */
++  const char *blendfile_path = BKE_main_blendfile_path(bmain);
++  struct stat st_open, st_lib;
++  if (blendfile_path[0] &&
++      (BLI_path_cmp_normalized(blendfile_path, path.c_str()) == 0 ||
++       (stat(blendfile_path, &st_open) == 0 && stat(path.c_str(), &st_lib) == 0 &&
++        st_open.st_dev == st_lib.st_dev && st_open.st_ino == st_lib.st_ino)))
++  {
++    set_error("'" + path + "': cannot use current file as library");
++    return BA_ERR_INVALID_ARG;
++  }
 +
 +  /* FILE_ACTIVE_COLLECTION: instantiated data goes into the view layer's active collection
 +   * (the scene collection here) instead of a new "Linked Data" collection. */
@@ -7072,8 +7140,261 @@ index 00000000..d1caa309
 +  return BA_OK;
 +}
 +
-+}  // namespace
++/** One reopen-loss kind: its total and the first `limit` items. */
++struct LossList {
++  int64_t total = 0;
++  std::shared_ptr<ArrayValue> items = std::make_shared<ArrayValue>();
++};
 +
++void loss_append(LossList &list,
++                 const int64_t limit,
++                 const ID *id,
++                 const char *key = nullptr,
++                 const std::string &value = "")
++{
++  if (list.total++ >= limit) {
++    return;
++  }
++  auto item = list.items->append_dict();
++  item->append_str("type", BKE_idtype_idcode_to_name(GS(id->name)));
++  item->append_str("collection", BKE_idtype_idcode_to_name_plural(GS(id->name)));
++  item->append_str("name", id->name + 2);
++  if (key) {
++    item->append_str(key, value);
++  }
++}
++
++/** `["name"]`, the RNA path of a custom property. */
++std::string idprop_path(const char *name)
++{
++  char name_esc[MAX_IDPROP_NAME * 2];
++  BLI_str_escape(name_esc, name, sizeof(name_esc));
++  return std::string("[\"") + name_esc + "\"]";
++}
++
++/**
++ * The custom properties of `owner` (an override's ID or pose bone) a reopen resets: one the
++ * reference does not have (no override operation is ever made for it, RNA_struct_override_matches
++ * skips it), or one that differs from the reference's without being overridable
++ * (IDP_FLAG_OVERRIDABLE_LIBRARY, see RNA_property_overridable_get), so no operation stores it,
++ * unless an F-curve or driver sets it again (RNA_property_animated).
++ */
++void custom_properties_reset(PointerRNA owner,
++                             const IDProperty *reference,
++                             const std::string &prefix,
++                             const FunctionRef<void(const std::string &)> fn)
++{
++  const IDProperty *local = RNA_struct_idprops(&owner, false);
++  if (!local) {
++    return;
++  }
++  for (const IDProperty &prop : local->data.group) {
++    const IDProperty *prop_reference = reference ? IDP_GetPropertyFromGroup(reference, prop.name) :
++                                                   nullptr;
++    const std::string path = idprop_path(prop.name);
++    if (prop_reference && ((prop.flag & IDP_FLAG_OVERRIDABLE_LIBRARY) != 0 ||
++                           IDP_EqualsProperties(&prop, prop_reference) ||
++                           RNA_property_animated(&owner,
++                                                 RNA_struct_find_property(&owner, path.c_str()))))
++    {
++      continue;
++    }
++    fn(prefix + path);
++  }
++}
++
++/**
++ * The override's stored ID pointer operations a reopen applies to the wrong value. Both come
++ * from the operation the override was created with (matching the reference), which a later
++ * edit of the same property does not replace:
++ * - an object-linked material slot whose material operation precedes its link operation:
++ *   RNA_struct_override_apply sets the material while the slot still links to the data, then
++ *   the link to the object takes an empty slot ('link' must come before the material pointer,
++ *   see rna_def_material_slot);
++ * - an ID collection item (Mesh.materials) whose operation still names the item it was created
++ *   with (subitem_local_id) rather than the one now there, which it restores.
++ */
++void stale_operations(ID *id, const FunctionRef<void(const std::string &)> fn)
++{
++  PointerRNA id_ptr = RNA_id_pointer_create(id);
++  Map<int, int> material_op, link_op;
++  int order = 0;
++  for (IDOverrideLibraryProperty &op : id->override_library->properties) {
++    int slot = -1;
++    char field[16] = "";
++    if (GS(id->name) == ID_OB &&
++        std::sscanf(op.rna_path, "material_slots[%d].%15s", &slot, field) == 2)
++    {
++      if (STREQ(field, "material")) {
++        material_op.add(slot, order);
++      }
++      else if (STREQ(field, "link")) {
++        link_op.add(slot, order);
++      }
++    }
++    order++;
++    if (op.rna_prop_type != PROP_COLLECTION) {
++      continue;
++    }
++    PointerRNA ptr;
++    PropertyRNA *prop;
++    if (!RNA_path_resolve_property(&id_ptr, op.rna_path, &ptr, &prop) ||
++        RNA_property_type(prop) != PROP_COLLECTION)
++    {
++      continue;
++    }
++    for (const IDOverrideLibraryPropertyOperation &opop : op.operations) {
++      if ((opop.flag & LIBOVERRIDE_OP_FLAG_IDPOINTER_ITEM_USE_ID) == 0 ||
++          (opop.flag & LIBOVERRIDE_OP_FLAG_IDPOINTER_MATCH_REFERENCE) != 0 ||
++          opop.subitem_local_id == nullptr)
++      {
++        continue;
++      }
++      PointerRNA item;
++      const bool found =
++          opop.subitem_local_index >= 0 ?
++              RNA_property_collection_lookup_int(&ptr, prop, opop.subitem_local_index, &item) :
++              (opop.subitem_local_name &&
++               RNA_property_collection_lookup_string(&ptr, prop, opop.subitem_local_name, &item));
++      if (found && item.owner_id != opop.subitem_local_id) {
++        fn(op.rna_path);
++        break;
++      }
++    }
++  }
++  if (GS(id->name) != ID_OB) {
++    return;
++  }
++  const Object &ob = *reinterpret_cast<const Object *>(id);
++  Vector<int> slots;
++  for (const auto &[slot, link_order] : link_op.items()) {
++    const int *material_order = material_op.lookup_ptr(slot);
++    if (material_order && *material_order < link_order && slot >= 0 && slot < ob.totcol &&
++        ob.matbits && ob.matbits[slot])
++    {
++      slots.append(slot);
++    }
++  }
++  std::sort(slots.begin(), slots.end());
++  for (const int slot : slots) {
++    fn("material_slots[" + std::to_string(slot) + "].material");
++  }
++}
++
++/**
++ * What a reopen of the file just written will not bring back. Reading a .blend rebuilds every
++ * library override from its reference plus the override operations writing stored
++ * (BKE_lib_override_library_main_resync, then RNA_struct_override_apply), so:
++ * - "override_copies": a second override of a reference within one override hierarchy (what
++ *   ID.copy() of an override makes, as BKE_id_copy_ex copies the override). Its users' pointers
++ *   are stored as matching the reference (LIBOVERRIDE_OP_FLAG_IDPOINTER_MATCH_REFERENCE) and
++ *   resolve to the hierarchy's own override on read; the copy is left unused and dropped. The
++ *   first created override of a reference (lowest session_uid) is the one kept.
++ * - "override_properties": custom properties no operation stores (#custom_properties_reset),
++ *   on the ID and on an armature override's pose bones.
++ * - "override_stale_operations": edits a stored operation overrules (#stale_operations).
++ * - "missing_libraries": libraries with used data whose file does not exist; the write stores
++ *   their paths relative to the new location, so they resolve there iff they resolve now.
++ */
++int32_t reopen_losses(Main *bmain, const DictionaryValue *d, char **out_json)
++{
++  const int64_t limit = d->lookup_int("limit").value_or(3);
++  LossList copies, properties, stale, libraries;
++  Map<std::pair<const ID *, const ID *>, ID *> first_override;
++  Vector<std::pair<ID *, ID *>> duplicates;
++  Set<const Library *> used_libraries;
++  Set<std::pair<const ID *, const ID *>> used_overrides;
++  ID *id;
++  FOREACH_MAIN_ID_BEGIN (bmain, id) {
++    if (id->us > 0 && !ID_IS_LINKED(id) && ID_IS_OVERRIDE_LIBRARY_REAL(id)) {
++      used_overrides.add({id->override_library->hierarchy_root, id->override_library->reference});
++    }
++  }
++  FOREACH_MAIN_ID_END;
++  FOREACH_MAIN_ID_BEGIN (bmain, id) {
++    if (ID_IS_LINKED(id) && id->us > 0) {
++      used_libraries.add(id->lib);
++    }
++    /* An unused override beside a used one of its reference is not written (ba_file_save); one
++     * that is written holds whatever the checks below find. */
++    if (ID_IS_LINKED(id) || !ID_IS_OVERRIDE_LIBRARY_REAL(id) ||
++        ID_IS_OVERRIDE_LIBRARY_VIRTUAL(id))
++    {
++      continue;
++    }
++    ID *reference = id->override_library->reference;
++    if (ID_MISSING(reference)) {
++      continue;
++    }
++    if (id->us == 0 && used_overrides.contains({id->override_library->hierarchy_root, reference}))
++    {
++      continue;
++    }
++    ID *&kept = first_override.lookup_or_add({id->override_library->hierarchy_root, reference},
++                                             id);
++    if (kept != id) {
++      ID *copy = id;
++      if (copy->session_uid < kept->session_uid) {
++        std::swap(kept, copy);
++      }
++      duplicates.append({copy, kept});
++      continue;
++    }
++    const auto add_property = [&](const std::string &path) {
++      loss_append(properties, limit, id, "property", path);
++    };
++    custom_properties_reset(
++        RNA_id_pointer_create(id), IDP_GetProperties(reference), "", add_property);
++    if (GS(id->name) == ID_OB) {
++      Object *ob = reinterpret_cast<Object *>(id);
++      const Object *ob_reference = reinterpret_cast<const Object *>(reference);
++      if (ob->pose && ob_reference->pose) {
++        for (bPoseChannel &pchan : ob->pose->chanbase) {
++          const bPoseChannel *pchan_reference = BKE_pose_channel_find_name(ob_reference->pose,
++                                                                           pchan.name);
++          char name_esc[sizeof(pchan.name) * 2];
++          BLI_str_escape(name_esc, pchan.name, sizeof(name_esc));
++          custom_properties_reset(RNA_pointer_create_discrete(id, RNA_PoseBone, &pchan),
++                                  pchan_reference ? pchan_reference->prop : nullptr,
++                                  std::string("pose.bones[\"") + name_esc + "\"]",
++                                  add_property);
++        }
++      }
++    }
++    stale_operations(id, [&](const std::string &path) {
++      loss_append(stale, limit, id, "property", path);
++    });
++  }
++  FOREACH_MAIN_ID_END;
++  for (const auto &[copy, kept] : duplicates) {
++    loss_append(copies, limit, copy, "copy_of", kept->name + 2);
++  }
++  for (Library &lib : bmain->libraries) {
++    if (used_libraries.contains(&lib) && !BLI_exists(lib.runtime->filepath_abs)) {
++      if (libraries.total++ < limit) {
++        auto item = libraries.items->append_dict();
++        item->append_str("name", lib.id.name + 2);
++        item->append_str("filepath", lib.runtime->filepath_abs);
++      }
++    }
++  }
++  auto out = std::make_shared<DictionaryValue>();
++  for (auto &[key, list] : {std::pair<const char *, LossList *>{"override_copies", &copies},
++                            {"override_properties", &properties},
++                            {"override_stale_operations", &stale},
++                            {"missing_libraries", &libraries}})
++  {
++    if (list->total > 0) {
++      auto entry = out->append_dict(key);
++      entry->append_int("total", list->total);
++      entry->append("items", list->items);
++    }
++  }
++  *out_json = dup_cstr(serialize_json_val(*out));
++  return BA_OK;
++}
++
++}  // namespace
 +extern "C" {
 +
 +BA_API int32_t ba_library_json(const char *op, const char *payload_json, char **out_json)
@@ -7092,6 +7413,9 @@ index 00000000..d1caa309
 +  }
 +  if (std::strcmp(op, "load") == 0) {
 +    return library_load(C, d, out_json);
++  }
++  if (std::strcmp(op, "reopen_losses") == 0) {
++    return reopen_losses(CTX_data_main(C), d, out_json);
 +  }
 +  set_error(std::string("Unknown library op: ") + op);
 +  return BA_ERR_INVALID_ARG;
@@ -7847,10 +8171,10 @@ index 00000000..46cc2adf
 +}  // extern "C"
 diff --git a/source/creator/ba_shim_rna.cc b/source/creator/ba_shim_rna.cc
 new file mode 100644
-index 00000000..417d1031
+index 00000000..8c9c59c1
 --- /dev/null
 +++ b/source/creator/ba_shim_rna.cc
-@@ -0,0 +1,4361 @@
+@@ -0,0 +1,4424 @@
 +/* SPDX-FileCopyrightText: 2026 blender-agent contributors
 + * SPDX-License-Identifier: GPL-3.0-or-later
 + *
@@ -12040,6 +12364,69 @@ index 00000000..417d1031
 +    if (out_is_set) {
 +      *out_is_set = (group && IDP_GetPropertyFromGroup(group, prop_name)) ? 1 : 0;
 +    }
++  }
++  return BA_OK;
++}
++
++/* As bpy's pyrna_struct_is_property_overridable_library: the property is found as
++ * RNA_struct_find_property finds it (a custom property by its '["name"]' path). */
++BA_API int32_t ba_rna_is_property_overridable_library(uint64_t handle,
++                                                      const char *prop_name,
++                                                      int32_t *out_overridable)
++{
++  if (out_overridable) {
++    *out_overridable = 0;
++  }
++  Handle *h = resolve(handle);
++  if (!h) {
++    return BA_ERR_INVALID_STATE;
++  }
++  PointerRNA ptr = target_ptr(*h);
++  PropertyRNA *prop = ptr.type ? RNA_struct_find_property(&ptr, prop_name) : nullptr;
++  if (!prop) {
++    fail_code("RNA_TYPE",
++              type_name(*h) + ".is_property_overridable_library(\"" + prop_name + "\") not found");
++    return BA_ERR_INVALID_ARG;
++  }
++  if (out_overridable) {
++    *out_overridable = RNA_property_overridable_get(&ptr, prop) ? 1 : 0;
++  }
++  return BA_OK;
++}
++
++/* As bpy's pyrna_struct_property_overridable_library_set: only a custom property's flag can be
++ * set (true), an RNA property reports false. */
++BA_API int32_t ba_rna_property_overridable_library_set(uint64_t handle,
++                                                       const char *prop_name,
++                                                       int32_t overridable,
++                                                       int32_t *out_set)
++{
++  if (out_set) {
++    *out_set = 0;
++  }
++  Handle *h = resolve(handle);
++  if (!h) {
++    return BA_ERR_INVALID_STATE;
++  }
++  PointerRNA ptr = target_ptr(*h);
++  PropertyRNA *prop = ptr.type ? RNA_struct_find_property(&ptr, prop_name) : nullptr;
++  if (!prop) {
++    fail_code("RNA_TYPE",
++              type_name(*h) + ".property_overridable_library_set(\"" + prop_name + "\") not found");
++    return BA_ERR_INVALID_ARG;
++  }
++  if (h->readonly || denied_write(ptr.type)) {
++    fail_code("RNA_READ_ONLY",
++              type_name(*h) + ".property_overridable_library_set(\"" + prop_name +
++                  "\"): read-only");
++    return BA_ERR_INVALID_STATE;
++  }
++  const bool set = RNA_property_overridable_library_set(&ptr, prop, overridable != 0);
++  if (set) {
++    g_mutated = true;
++  }
++  if (out_set) {
++    *out_set = set ? 1 : 0;
 +  }
 +  return BA_OK;
 +}

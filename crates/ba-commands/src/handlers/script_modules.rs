@@ -109,25 +109,27 @@ fn resolve(spec: &str, from: Option<&Path>, roots: &Roots) -> Result<Option<Path
     }
     let relative = spec.starts_with("./") || spec.starts_with("../");
     let bases: Vec<PathBuf> = if relative {
-        match (from, roots.0.first()) {
-            (Some(file), _) => vec![file.parent().unwrap_or(Path::new("")).to_path_buf()],
-            (None, Some(root)) => vec![root.clone()],
-            (None, None) => {
+        match from {
+            Some(file) => vec![file.parent().unwrap_or(Path::new("")).to_path_buf()],
+            // The program has no file of its own: a relative import from it resolves
+            // against each module path in order, as a bare specifier does.
+            None if roots.0.is_empty() => {
                 return Err(format!(
                     "import '{spec}': no module paths are configured (script.run module_paths or config.script_module_paths)"
                 ));
             }
+            None => roots.0.clone(),
         }
     } else {
         roots.0.clone()
     };
+    let mut escaped = false;
     for base in bases {
         let path = base.join(spec);
         let lex = lexical_normalize(&path);
         if !roots.0.iter().any(|root| lex.starts_with(root)) {
-            return Err(format!(
-                "import '{spec}' resolves outside the module paths and is refused"
-            ));
+            escaped = true;
+            continue;
         }
         let candidates = [
             path.clone(),
@@ -141,11 +143,15 @@ fn resolve(spec: &str, from: Option<&Path>, roots: &Roots) -> Result<Option<Path
         let canonical =
             std::fs::canonicalize(found).map_err(|e| format!("import '{spec}': {e}"))?;
         if !roots.0.iter().any(|root| canonical.starts_with(root)) {
-            return Err(format!(
-                "import '{spec}' resolves outside the module paths and is refused"
-            ));
+            escaped = true;
+            continue;
         }
         return Ok(Some(canonical));
+    }
+    if escaped {
+        return Err(format!(
+            "import '{spec}' resolves outside the module paths and is refused"
+        ));
     }
     if relative {
         Err(format!("import '{spec}': module not found"))

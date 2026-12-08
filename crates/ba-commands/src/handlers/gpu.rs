@@ -612,9 +612,13 @@ fn acquire_error(
                 ""
             };
             let retry = if in_job {
-                "Other processes hold the GPU. Resubmit the job later, or raise                  config.gpu_wait_timeout_ms (0 = queue until job.cancel) if it may wait longer."
+                "Other processes hold the GPU. Resubmit the job later, or raise \
+                 config.gpu_wait_timeout_ms (0 = queue until job.cancel) if it may wait longer."
             } else {
-                "Other processes hold the GPU. Retry later, or resend with background: true and                  job.wait (a job queues in stage gpu_wait up to the same                  config.gpu_wait_timeout_ms, 0 = until job.cancel) and keep working in another                  session."
+                "Other processes hold the GPU. Retry later, or resend with background: true and \
+                 job.wait (a job queues in stage gpu_wait up to the same \
+                 config.gpu_wait_timeout_ms, 0 = until job.cancel) and keep working in another \
+                 session."
             };
             CommandError::new(
                 ErrorCode::Timeout,
