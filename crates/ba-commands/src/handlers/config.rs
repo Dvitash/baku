@@ -155,6 +155,7 @@ pub fn load_config_from(path: PathBuf) -> (BaConfig, ConfigStatus) {
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
         Err(e) => parse_error = Some(e.to_string()),
     }
+    expand_config_paths(&mut cfg);
     let file_config = exists.then(|| cfg.clone());
     let env_overrides = apply_env_overrides(&mut cfg, |key| std::env::var(key).ok());
     (
@@ -190,7 +191,23 @@ pub fn apply_env_overrides(
             applied.insert((*env_name).to_string(), raw);
         }
     }
+    // Environment paths (~/cache, ~/gpu-slot, ~/modules) expand like command params.
+    expand_config_paths(cfg);
     applied
+}
+
+/// Home-expand the path-valued keys of a config loaded from a file or the environment, the
+/// way [`crate::expand_path_params`] does for command parameters.
+fn expand_config_paths(cfg: &mut BaConfig) {
+    if let Some(dir) = &mut cfg.cache_dir {
+        *dir = ba_protocol::platform::expand_home(&dir.to_string_lossy());
+    }
+    if let Some(prefix) = &mut cfg.gpu_slot_prefix {
+        *prefix = ba_protocol::platform::expand_home(&prefix.to_string_lossy());
+    }
+    for dir in &mut cfg.script_module_paths {
+        *dir = ba_protocol::platform::expand_home(&dir.to_string_lossy());
+    }
 }
 
 fn parse_env_value(key: &str, raw: &str) -> Option<Value> {
@@ -289,9 +306,11 @@ pub fn apply_update(cfg: &mut BaConfig, key: &str, value: &Value) -> Result<(), 
             let list = value
                 .as_array()
                 .ok_or_else(|| invalid(key, "expected an array of directory paths"))?;
+            // Paths arrive home-expanded (dispatch for config.set, expand_config_paths
+            // for the file and environment).
             cfg.script_module_paths = list
                 .iter()
-                .map(|p| as_string(key, p).map(|p| ba_protocol::platform::expand_home(&p)))
+                .map(|p| as_string(key, p).map(PathBuf::from))
                 .collect::<Result<_, _>>()?;
         }
         "cache_dir" => {
@@ -665,9 +684,13 @@ pub fn control(
     if let Some(err) = crate::handlers::jobs::validate_control(ctx, cmd, params) {
         return Some(Err(err));
     }
+    // The actor runs config commands without HandlerRegistry::dispatch, so a path value
+    // (~/cache, ~/gpu-slot, ~/modules) expands here exactly as it does there.
+    let mut params = params.clone();
+    crate::expand_path_params(cmd, &mut params);
     Some(match cmd {
-        "config.get" => handle_get(ctx, params),
-        "config.set" => handle_set(ctx, params),
+        "config.get" => handle_get(ctx, &params),
+        "config.set" => handle_set(ctx, &params),
         _ => unreachable!(),
     })
 }
@@ -846,6 +869,48 @@ mod tests {
         assert_eq!(cfg.gpu_slots, BaConfig::default().gpu_slots);
         assert!(status.exists);
         assert!(status.parse_error.is_some());
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// A config file or environment value may write a path as ~/..., like a command parameter
+    /// (the command's own expansion happens once, in HandlerRegistry::dispatch).
+    #[test]
+    fn config_file_and_environment_paths_expand_home() {
+        let Some(home) = ba_protocol::platform::home_dir() else {
+            return;
+        };
+        let dir = temp_dir("expand-home");
+        let path = dir.join("config.json");
+        fs::write(
+            &path,
+            r#"{"cache_dir": "~/ba-cache", "gpu_slot_prefix": "~/ba-slot", "script_module_paths": ["~/ba-mods", "/tmp"]}"#,
+        )
+        .unwrap();
+        let (cfg, _) = load_config_from(path.clone());
+        assert_eq!(cfg.cache_dir, Some(home.join("ba-cache")));
+        assert_eq!(cfg.gpu_slot_prefix, Some(home.join("ba-slot")));
+        assert_eq!(
+            cfg.script_module_paths,
+            vec![home.join("ba-mods"), PathBuf::from("/tmp")]
+        );
+        // ~user/... and a ~ inside a path stay as written.
+        fs::write(
+            &path,
+            r#"{"cache_dir": "~other/cache", "gpu_slot_prefix": "/tmp/~/slot"}"#,
+        )
+        .unwrap();
+        let (cfg, _) = load_config_from(path.clone());
+        assert_eq!(cfg.cache_dir, Some(PathBuf::from("~other/cache")));
+        assert_eq!(cfg.gpu_slot_prefix, Some(PathBuf::from("/tmp/~/slot")));
+
+        let mut cfg = BaConfig::default();
+        apply_env_overrides(&mut cfg, |key| match key {
+            "BLENDER_AGENT_CACHE_DIR" => Some("~/ba-env-cache".to_string()),
+            "BLENDER_AGENT_SCRIPT_MODULE_PATHS" => Some("~/ba-env-mods".to_string()),
+            _ => None,
+        });
+        assert_eq!(cfg.cache_dir, Some(home.join("ba-env-cache")));
+        assert_eq!(cfg.script_module_paths, vec![home.join("ba-env-mods")]);
         let _ = fs::remove_dir_all(&dir);
     }
 

@@ -245,8 +245,8 @@ fn required_path(params: &Value) -> Result<(String, PathBuf), CommandError> {
             "Pass the absolute file path, e.g. {\"path\": \"/tmp/hero.glb\"}.",
         ));
     }
-    let path = crate::expand_tilde(trimmed);
-    Ok((path.clone(), PathBuf::from(path)))
+    // Already home-expanded by HandlerRegistry::dispatch.
+    Ok((trimmed.to_string(), PathBuf::from(trimmed)))
 }
 
 fn bool_param(params: &Value, key: &str, default: bool) -> Result<bool, CommandError> {

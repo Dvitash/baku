@@ -196,8 +196,8 @@ fn handle_reset(ctx: &mut CommandContext<'_>, params: &Value) -> Result<Value, C
 }
 
 fn handle_open(ctx: &mut CommandContext<'_>, params: &Value) -> Result<Value, CommandError> {
-    let path = crate::expand_tilde(params.get("path").and_then(|v| v.as_str()).unwrap_or(""));
-    let path = path.as_str();
+    // Already home-expanded by HandlerRegistry::dispatch.
+    let path = params.get("path").and_then(|v| v.as_str()).unwrap_or("");
     let allow_scripts = params
         .get("allow_scripts")
         .and_then(|v| v.as_bool())
@@ -211,8 +211,8 @@ fn handle_open(ctx: &mut CommandContext<'_>, params: &Value) -> Result<Value, Co
 }
 
 fn handle_save(ctx: &mut CommandContext<'_>, params: &Value) -> Result<Value, CommandError> {
-    let path = crate::expand_tilde(params.get("path").and_then(|v| v.as_str()).unwrap_or(""));
-    let path = path.as_str();
+    // Already home-expanded by HandlerRegistry::dispatch.
+    let path = params.get("path").and_then(|v| v.as_str()).unwrap_or("");
     let copy = params
         .get("copy")
         .and_then(|v| v.as_bool())

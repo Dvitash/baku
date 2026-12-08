@@ -1150,12 +1150,9 @@ fn render_frames_raw(
 // Paths & temp files
 // --------------------------------------------------------------------------- //
 
-fn expand_tilde(raw: &str) -> PathBuf {
-    PathBuf::from(crate::expand_tilde(raw))
-}
-
 fn abs_path(raw: &str) -> PathBuf {
-    let p = expand_tilde(raw);
+    // Already home-expanded by HandlerRegistry::dispatch.
+    let p = PathBuf::from(raw);
     if p.is_absolute() {
         p
     } else {
@@ -4118,7 +4115,7 @@ pub fn handle_sequence(
             if raw.is_empty() {
                 Value::Null
             } else {
-                let requested = expand_tilde(raw);
+                let requested = PathBuf::from(raw);
                 let video = if requested.is_absolute() {
                     requested
                 } else {

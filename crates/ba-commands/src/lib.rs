@@ -91,7 +91,9 @@ impl HandlerRegistry {
             );
         }
         // Job-submission keys are the daemon's; the handler sees only its own params.
-        let (_, clean_params) = handlers::jobs::extract_job_options(&clean_params);
+        let (_, mut clean_params) = handlers::jobs::extract_job_options(&clean_params);
+        // A leading `~` is resolved here, once, for every command that takes a path.
+        expand_path_params(cmd, &mut clean_params);
 
         if !eval::passes(cmd) {
             eval::flush(engine, state)?;
@@ -138,32 +140,117 @@ fn is_dry_run(cmd: &str, params: &Value) -> bool {
     }
 }
 
-/// A path with a leading `~` or `~/` expanded against the home directory ("~" alone is the
-/// home directory). `~user/...` and a `~` anywhere else are left as written, and confined
-/// script file paths (script_fs) never go through this.
-pub fn expand_tilde(path: &str) -> String {
-    ba_protocol::platform::expand_home(path)
-        .to_string_lossy()
-        .into_owned()
+/// Every command parameter that names a filesystem path: the one list `~` expansion walks,
+/// so no handler expands a path of its own.
+///
+/// `config.set` entries use a dot for its `values` map (its flat form uses the bare name).
+/// `render.contact_sheet`'s `images` is a string, an array of strings or an array of
+/// `{path, frame}` rows; `script.run`'s `module_paths` and `config.set`'s
+/// `script_module_paths` are arrays of directories. All are expanded item by item.
+///
+/// Script `fs` paths are deliberately absent: `script_fs` keeps them confined to the run's
+/// root and module paths, where `~` is just a file name.
+pub const PATH_PARAMS: &[(&str, &str)] = &[
+    ("asset.catalog", "path"),
+    ("asset.export", "path"),
+    ("asset.library", "path"),
+    ("asset.load", "path"),
+    ("config.set", "cache_dir"),
+    ("config.set", "gpu_slot_prefix"),
+    ("config.set", "script_module_paths"),
+    ("config.set", "values.cache_dir"),
+    ("config.set", "values.gpu_slot_prefix"),
+    ("config.set", "values.script_module_paths"),
+    ("render.contact_sheet", "images"),
+    ("render.contact_sheet", "path"),
+    ("render.frame", "path"),
+    ("render.sequence", "audio"),
+    ("render.sequence", "encode_mp4"),
+    ("render.sequence", "out_dir"),
+    ("script.run", "module_paths"),
+    ("script.run", "path"),
+    ("script.run", "root"),
+    ("session.open", "path"),
+    ("session.save", "path"),
+];
+
+/// `config.set` keys whose value is a filesystem path (its `key`/`value` form).
+const CONFIG_PATH_KEYS: &[&str] = &["cache_dir", "gpu_slot_prefix", "script_module_paths"];
+
+/// Expand a leading `~` or `~/` in a string value against the home directory. `~user/...`, a
+/// `~` anywhere else and non-string values are left as written.
+fn expand_string_in_place(value: &mut Value) {
+    let Some(raw) = value.as_str() else {
+        return;
+    };
+    let expands = raw == "~" || raw.starts_with("~/") || (cfg!(windows) && raw.starts_with("~\\"));
+    if !expands {
+        return;
+    }
+    let expanded = ba_protocol::platform::expand_home(raw);
+    if expanded != std::path::Path::new(raw)
+        && let Some(text) = expanded.to_str()
+    {
+        *value = Value::String(text.to_string());
+    }
 }
 
-#[cfg(test)]
-mod tests {
-    use super::expand_tilde;
+/// Expand a path parameter: a string, an array of strings and (for images) an array of
+/// `{path, frame}` rows, each item on its own.
+fn expand_value_in_place(value: &mut Value) {
+    match value {
+        Value::String(_) => expand_string_in_place(value),
+        Value::Array(items) => {
+            for item in items.iter_mut() {
+                match item {
+                    Value::String(_) => expand_string_in_place(item),
+                    Value::Object(_) => {
+                        if let Some(path) = item.get_mut("path") {
+                            expand_string_in_place(path);
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
+        _ => {}
+    }
+}
 
-    #[test]
-    fn expand_tilde_expands_home_only_at_the_front() {
-        let Ok(home) = std::env::var("HOME") else {
-            return;
-        };
-        assert_eq!(expand_tilde("~"), home);
-        assert_eq!(
-            expand_tilde("~/renders/shot.png"),
-            format!("{home}/renders/shot.png")
-        );
-        assert_eq!(expand_tilde("/tmp/~/x.png"), "/tmp/~/x.png");
-        assert_eq!(expand_tilde("~other/x.png"), "~other/x.png");
-        assert_eq!(expand_tilde("relative/x.png"), "relative/x.png");
-        assert_eq!(expand_tilde(""), "");
+/// Expand the `~` of every path parameter of `cmd` (see [`PATH_PARAMS`]). Called by
+/// [`HandlerRegistry::dispatch`] before the handler, and by the daemon's control-plane
+/// `config.set`, which the actor runs without going through dispatch.
+pub fn expand_path_params(cmd: &str, params: &mut Value) {
+    let Some(map) = params.as_object_mut() else {
+        return;
+    };
+    for (name, key) in PATH_PARAMS {
+        if *name != cmd {
+            continue;
+        }
+        match key.split_once('.') {
+            Some(("values", key)) => {
+                if let Some(Value::Object(values)) = map.get_mut("values")
+                    && let Some(value) = values.get_mut(key)
+                {
+                    expand_value_in_place(value);
+                }
+            }
+            _ => {
+                if let Some(value) = map.get_mut(*key) {
+                    expand_value_in_place(value);
+                }
+            }
+        }
+    }
+    // config.set's key/value form names its key in a parameter of its own.
+    if cmd == "config.set"
+        && map
+            .get("key")
+            .and_then(Value::as_str)
+            .is_some_and(|key| CONFIG_PATH_KEYS.contains(&key))
+        && let Some(value) = map.get_mut("value")
+    {
+        expand_value_in_place(value);
     }
 }

@@ -7,7 +7,6 @@
 use base64::Engine;
 use base64::engine::general_purpose::STANDARD;
 use serde_json::{Value, json};
-use std::path::{Path, PathBuf};
 
 /// Raw image bytes above this size are skipped rather than blowing up the
 /// stdio frame. Full-resolution renders still live on disk; previews and
@@ -71,7 +70,7 @@ pub fn from_base64(data: &str) -> Option<Value> {
 
 pub fn from_path(path: &str) -> Option<Value> {
     let path = path.strip_prefix("file://").unwrap_or(path);
-    let path = expand_home(path);
+    let path = ba_protocol::platform::expand_home(path);
     let metadata = std::fs::metadata(&path).ok()?;
     if !metadata.is_file() || metadata.len() as usize > MAX_IMAGE_BYTES {
         return None;
@@ -106,13 +105,4 @@ pub fn sniff_mime(bytes: &[u8]) -> Option<&'static str> {
         return Some("image/webp");
     }
     None
-}
-
-fn expand_home(path: &str) -> PathBuf {
-    if let Some(rest) = path.strip_prefix("~/")
-        && let Some(home) = std::env::var_os("HOME")
-    {
-        return Path::new(&home).join(rest);
-    }
-    PathBuf::from(path)
 }

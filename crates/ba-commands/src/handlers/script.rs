@@ -749,16 +749,18 @@ __rna.global("bpy", Object.freeze({ data: __D, context: __C, ops: __rna.hi(Objec
             }
             return Ok(std::fs::canonicalize(&resolved).unwrap_or(resolved));
         }
-        let expanded = ba_protocol::platform::expand_home(path);
-        expanded
+        // Already home-expanded by HandlerRegistry::dispatch (never under root, which is
+        // confined: a ~ there is a file name like any other).
+        let given = std::path::PathBuf::from(path);
+        given
             .is_absolute()
-            .then(|| std::fs::canonicalize(&expanded).ok())
+            .then(|| std::fs::canonicalize(&given).ok())
             .flatten()
             .filter(|p| p.is_file())
             .ok_or_else(|| {
                 refused(format!(
                     "path {} is not an absolute path to a readable file",
-                    expanded.display()
+                    given.display()
                 ))
             })
     }
@@ -767,10 +769,8 @@ __rna.global("bpy", Object.freeze({ data: __D, context: __C, ops: __rna.hi(Objec
         let max_source = ctx.config.script_max_source_bytes as usize;
         let root = match params.get("root").and_then(Value::as_str) {
             Some(path) => Some(
-                crate::handlers::script_fs::Roots::root_param(
-                    &ba_protocol::platform::expand_home(path).to_string_lossy(),
-                )
-                .map_err(|message| {
+                // Already home-expanded by HandlerRegistry::dispatch.
+                crate::handlers::script_fs::Roots::root_param(path).map_err(|message| {
                     CommandError::new(ErrorCode::ValidationError, format!("script.run: {message}"))
                         .with_hint("root is the existing directory fs reads and writes under.")
                 })?,
@@ -1439,10 +1439,11 @@ __rna.global("bpy", Object.freeze({ data: __D, context: __C, ops: __rna.hi(Objec
     ) -> Result<crate::handlers::script_modules::Roots, CommandError> {
         let paths: Vec<std::path::PathBuf> =
             match params.get("module_paths").and_then(Value::as_array) {
+                // Already home-expanded by HandlerRegistry::dispatch.
                 Some(list) => list
                     .iter()
                     .filter_map(Value::as_str)
-                    .map(ba_protocol::platform::expand_home)
+                    .map(std::path::PathBuf::from)
                     .collect(),
                 None => config.script_module_paths.clone(),
             };
