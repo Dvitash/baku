@@ -1151,17 +1151,7 @@ fn render_frames_raw(
 // --------------------------------------------------------------------------- //
 
 fn expand_tilde(raw: &str) -> PathBuf {
-    if let Some(rest) = raw.strip_prefix("~/")
-        && let Ok(home) = std::env::var("HOME")
-    {
-        return PathBuf::from(home).join(rest);
-    }
-    if raw == "~"
-        && let Ok(home) = std::env::var("HOME")
-    {
-        return PathBuf::from(home);
-    }
-    PathBuf::from(raw)
+    PathBuf::from(crate::expand_tilde(raw))
 }
 
 fn abs_path(raw: &str) -> PathBuf {

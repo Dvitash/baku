@@ -1063,6 +1063,119 @@ fn runtime_registered_structs_resolve_like_any_other() {
     });
 }
 
+/// Mesh.shade_smooth and Mesh.shade_flat write the same use_smooth flag every polygon has,
+/// as _bpy_types.py does, so a converted glTF mesh is smooth in one call.
+#[test]
+fn mesh_shade_smooth_and_flat_set_every_polygon() {
+    shared_engine(false, |eng| {
+        if !rna_available() {
+            return;
+        }
+        let mut s = Session::new(eng);
+        let out = s.run(
+            r#"
+            const me = D.meshes.new("smooth_me");
+            me.from_pydata([[0, 0, 0], [1, 0, 0], [0, 1, 0], [1, 1, 0]], [], [[0, 1, 2], [1, 3, 2]]);
+            const ob = D.objects.new("smooth_ob", me);
+            C.scene.collection.objects.link(ob);
+            me.shade_smooth();
+            const smooth = me.polygons.map((p) => p.use_smooth);
+            me.shade_flat();
+            const flat = me.polygons.map((p) => p.use_smooth);
+            return {count: me.polygons.length, smooth, flat,
+                    smoothAll: smooth.every((v) => v === true), flatAll: flat.every((v) => v === false)};
+            "#,
+        );
+        assert_eq!(out["count"], json!(2), "{out}");
+        assert_eq!(out["smooth"], json!([true, true]), "{out}");
+        assert_eq!(out["flat"], json!([false, false]), "{out}");
+        assert_eq!(out["smoothAll"], json!(true), "{out}");
+        assert_eq!(out["flatAll"], json!(true), "{out}");
+    });
+}
+
+/// Object.users_collection lists the collections holding the object (bpy.data.collections
+/// first, then each scene's master collection) as a plain array, so it spreads and iterates;
+/// unlinking through it moves an object between collections without a stale handle.
+#[test]
+fn object_users_collection_spreads_and_moves_between_collections() {
+    shared_engine(false, |eng| {
+        if !rna_available() {
+            return;
+        }
+        let mut s = Session::new(eng);
+        let out = s.run(
+            r#"
+            const ob = D.objects.new("uc_ob", null);
+            C.scene.collection.objects.link(ob);
+            const from = [ob.users_collection.map((c) => c.name)];
+            const a = D.collections.new("UCA");
+            const b = D.collections.new("UCB");
+            C.scene.collection.children.link(a);
+            C.scene.collection.children.link(b);
+            a.objects.link(ob);
+            C.scene.collection.objects.unlink(ob);
+            const inA = [...ob.users_collection].map((c) => c.name).sort();
+            const array = Array.isArray(ob.users_collection);
+            for (const c of ob.users_collection) { c.objects.unlink(ob); }
+            const emptied = ob.users_collection.length;
+            b.objects.link(ob);
+            const inB = ob.users_collection.map((c) => c.name);
+            return {from, inA, array, emptied, inB, linkedInB: b.objects.get("uc_ob") !== null};
+            "#,
+        );
+        assert_eq!(out["array"], json!(true), "{out}");
+        assert_eq!(out["from"], json!([["Scene Collection"]]), "{out}");
+        assert_eq!(out["inA"], json!(["UCA"]), "{out}");
+        assert_eq!(out["emptied"], json!(0), "{out}");
+        assert_eq!(out["inB"], json!(["UCB"]), "{out}");
+        assert_eq!(out["linkedInB"], json!(true), "{out}");
+    });
+}
+
+/// Every bpy collection this binding builds (objects, drivers, F-curves, modifiers, layers,
+/// slots, node sockets) iterates with Symbol.iterator, so [coll] spreads into a plain array.
+#[test]
+fn bpy_collections_spread_into_arrays() {
+    shared_engine(false, |eng| {
+        if !rna_available() {
+            return;
+        }
+        let mut s = Session::new(eng);
+        let out = s.run(
+            r#"
+            const ob = D.objects.new("spread_ob", null);
+            C.scene.collection.objects.link(ob);
+            ob.keyframe_insert("location", 0, 1);
+            const act = ob.animation_data.action;
+            const cb = act.layers.get(0).strips.get(0).channelbags.get(0);
+            const fcu = cb.fcurves.get(0);
+            fcu.modifiers.new("NOISE");
+            const tree = D.node_groups.new("spread_nodes", "ShaderNodeTree");
+            const node = tree.nodes.new("ShaderNodeMath");
+            return {
+              drivers: [...ob.animation_data.drivers].length,
+              fcurves: [...cb.fcurves].length,
+              modifiers: [...fcu.modifiers].length,
+              layers: [...act.layers].length,
+              slots: [...act.slots].length,
+              inputsMatch: [...node.inputs].length === node.inputs.length && node.inputs.length > 0,
+              outputsMatch: [...node.outputs].length === node.outputs.length && node.outputs.length > 0,
+              each: [...cb.fcurves].every((c) => c.data_path !== ""),
+            };
+            "#,
+        );
+        assert_eq!(out["drivers"], json!(0), "{out}");
+        assert_eq!(out["fcurves"], json!(1), "{out}");
+        assert_eq!(out["modifiers"], json!(1), "{out}");
+        assert_eq!(out["layers"], json!(1), "{out}");
+        assert!(out["slots"].as_i64().unwrap_or(0) >= 1, "{out}");
+        assert_eq!(out["inputsMatch"], json!(true), "{out}");
+        assert_eq!(out["outputsMatch"], json!(true), "{out}");
+        assert_eq!(out["each"], json!(true), "{out}");
+    });
+}
+
 /// An RNA collection's own find(data_path) keeps winning; a function there is a clear
 /// TypeError that names the array form, and collections without an RNA find keep JS find.
 #[test]

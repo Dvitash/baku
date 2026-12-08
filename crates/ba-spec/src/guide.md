@@ -23,6 +23,7 @@ const run = await tools.shell({
   workdir: "linux:/path/to",
   command: "ba --session s1 script - <<'EOF'\n" + inputs.js + "\nEOF",
 });
+if (run.exitCode !== 0) throw new Error(run.output);
 const out = JSON.parse(run.output);
 if (!out.files?.length) return out;
 for (const p of out.files.filter(f => /\.(png|jpe?g)$/i.test(f))) {
@@ -37,9 +38,12 @@ return out;
 The loop
   open   session.open {path} | session.reset {width, height, fps}
   read   scene.inspect (counts, collections, cameras, lights, markers/shots, actions and ranges,
-         armatures and controls, anchors, libraries; filters or detail: true for rows);
+         armatures and controls, anchors, libraries; type_filter, name_prefix, limit or
+         include_bounds: true narrow to rows without detail: true);
          scene.object_inspect for one object (matrix, bounds, properties, drivers, F-curves; no
-         detail param)
+         detail param);
+         camera.project {objects, occlusion: true}: CPU depth buffer — frame/pixel bounds,
+         coverage, behind-camera and what occludes, no render
   append D.libraries.load | edit script.run (one per turn) | save session.save {path}
   look   render.contact_sheet {path}: labelled grid (default: the scene's shots, cameras or
          sampled frames; cells.json says which; tile_width / tile_height, not width / height;
@@ -70,14 +74,15 @@ Actions, slots, keys
   fcurve_ensure_for_datablock makes the action's slot and binds it (animation_data.action_slot).
   An action that already has slots binds none: set animation_data.action_slot = act.slots[0];
   action_suitable_slots lists candidates. A slot's name is the object it was made on — history,
-  not a binding.
+  not a binding. Blender 5.x layered actions removed act.fcurves: read curves at
+  act.layers.get(0).strips.get(0).channelbag(act.slots.get(0)).fcurves.
   New keys are BEZIER, CONSTANT on booleans; set keyframe_points[i].interpolation for anything
   else. Written handle_left/handle_right survive update only as FREE handles.
   Hiding over time: key hide_render (what renders obey) or hide_viewport, not scale.
 
 Append from a library .blend
-  D.libraries.load(LIB)                      // names per collection, .catalogs, .assets; no 2nd
-                                             // arg to list, never {}
+  D.libraries.load(LIB, {assets_only: true}) // lists assets, .catalogs; no 2nd arg dumps every
+                                             // data-block; never {} (nothing to load)
   const got = D.libraries.load(LIB, {collections: ['Hero']});
   C.scene.collection.children.link(got.collections[0]);   // nothing is instantiated for you
   {link: true, override: true} links and returns an editable override already in the scene: the
@@ -138,8 +143,9 @@ Errors and jobs
   call {cmd, params} or the accepted values {param, accepted}: apply it. Retry only if
   retryable. Scripts: three lines max — file:line:col, message, hint.
   exit statuses: {exit_codes}
-  Every command but job.* takes background: true, returns a job_id; job.wait blocks — never
-  sleep or poll. A job holds its session; use another named one. A session uses the GPU when
+  Every command but job.* takes background: true at the top level (CLI/MCP) and returns a
+  job_id; inside script.run it is refused (VALIDATION_ERROR). job.wait blocks — never sleep or
+  poll. A job holds its session; use another named one. A session uses the GPU when
   there is one; without it Cycles runs on the CPU and EEVEE/Workbench are refused (session.info
   says why). Renders wait for a slot. Stop what you started: session.shutdown {} (no name
   param).

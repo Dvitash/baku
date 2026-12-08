@@ -450,6 +450,7 @@ fn inspect_result_schema() -> Value {
             },
             "objects_total": {"type": "integer", "description": "Object count in the scene before filters."},
             "objects_omitted": {"type": "integer", "description": "Row results without a limit: rows past the first 100 that were left out."},
+            "materials_omitted": {"type": "integer", "description": "Overview only: materials past the first 48; detail: true lists them all."},
             "more": crate::more_schema()
         },
         "required": ["scene_name", "frame_current", "frame_start", "frame_end", "fps", "engine", "resolution", "samples"]
@@ -486,6 +487,7 @@ fn overview_structure() -> Value {
         },
         "objects_unlinked": {"type": "array", "description": "Objects in the file that no collection of this scene links.", "items": {"type": "string"}},
         "names_omitted": {"type": "integer", "description": "Object names left out of the collection tree because one type group in a collection was larger than the listing cap; scene.inspect with type_filter lists them."},
+        "parents_omitted": {"type": "integer", "description": "Overview only: parent entries past the first 48; detail: true lists them all."},
         "libraries": {"type": "array", "description": "The .blend files this file links datablocks from.", "items": {"type": "string"}}
     })
 }
@@ -501,16 +503,18 @@ fn overview_contents() -> Value {
         },
         "actions": {
             "type": "array",
-            "description": "Every action in the file with the frame range it covers and what it is assigned to (an object, its data, or the scene). An action with no users is still listed.",
+            "description": "Every action in the file with the frame range it covers and what it is assigned to (an object, its data, or the scene). An action with no users is still listed; the overview keeps the first 48 (actions_omitted counts the rest).",
             "items": action_summary()
         },
+        "actions_omitted": {"type": "integer", "description": "Overview only: actions past the first 48; detail: true lists them all."},
         "cameras": {"type": "array", "items": camera_summary()},
         "lights": {"type": "array", "items": light_summary()},
         "custom_props": {
             "type": "array",
-            "description": "The scene's control surface: every object carrying custom properties, with each property's value and UI range (what a script writes on D and C). An empty whose only property is its anchor is listed under anchors only.",
+            "description": "The scene's control surface: every object carrying custom properties, with each property's value and UI range (what a script writes on D and C). An empty whose only property is its anchor is listed under anchors only. The overview keeps the first 48 (custom_props_omitted counts the rest).",
             "items": control_object()
         },
+        "custom_props_omitted": {"type": "integer", "description": "Overview only: control objects past the first 48; detail: true lists them all."},
         "anchors": {
             "type": "array",
             "description": "The empties carrying an \"anchor\" custom property: the rig's named points, each with the property's value and its type.",
@@ -526,9 +530,10 @@ fn overview_contents() -> Value {
         },
         "markers": {
             "type": "array",
-            "description": "Timeline markers with their frames and bound cameras.",
+            "description": "Timeline markers with their frames and bound cameras; the overview keeps the first 48 (markers_omitted counts the rest).",
             "items": marker_row()
         },
+        "markers_omitted": {"type": "integer", "description": "Overview only: markers past the first 48; detail: true lists them all."},
         "shots": {
             "type": "array",
             "description": "The shots the camera-bound markers define over the scene frame range.",

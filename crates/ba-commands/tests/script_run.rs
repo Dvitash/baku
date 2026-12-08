@@ -287,6 +287,35 @@ fn calls_commands_reports_calls_and_errors(eng: &BlenderEngine) {
 /// Scripts started together from several threads all run on the one engine, one at a time,
 /// each with its own result.
 #[test]
+fn background_true_is_refused_inside_script_run() {
+    shared_engine(false, |eng| {
+        let mut s = Session::new(eng);
+        // The daemon submits a job for a top-level call; a program cannot wait on one, so the
+        // call would silently run in line and block the run for its whole duration.
+        let err = s
+            .script("await ba.scene.inspect({background: true});")
+            .unwrap_err();
+        assert_eq!(err.code.as_str(), "VALIDATION_ERROR", "{err:?}");
+        assert!(
+            err.message.contains(
+                "background: true is only supported on top-level CLI/MCP calls, not inside script.run"
+            ),
+            "{err:?}"
+        );
+        let hint = err.fix_hint.as_deref().unwrap_or("");
+        assert!(hint.contains("--background true"), "{hint}");
+        assert!(hint.contains("job.wait"), "{hint}");
+        assert!(hint.contains("synchronously"), "{hint}");
+
+        // background: false is just the synchronous call, and a job_name alone is not a job.
+        let out = s
+            .script("return (await ba.scene.inspect({background: false})).engine;")
+            .unwrap();
+        assert!(out["result"].as_str().is_some(), "{out}");
+    });
+}
+
+#[test]
 fn concurrent_scripts_share_one_engine() {
     let workers: Vec<_> = (0..8)
         .map(|i| {

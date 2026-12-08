@@ -449,6 +449,16 @@ impl BlenderEngine {
         Ok(bytes)
     }
 
+    /// The .blend path the file reports: bpy.data.filepath itself, the only place it lives
+    /// ("" when the scene was never opened from or saved to a file).
+    pub fn file_path(&self) -> String {
+        self.rna_get_json("data.filepath")
+            .ok()
+            .and_then(|raw| serde_json::from_str::<serde_json::Value>(&raw).ok())
+            .and_then(|value| value.as_str().map(str::to_string))
+            .unwrap_or_default()
+    }
+
     /// The .blend path the file reports (bpy.data.filepath). Opening a copy (a snapshot, the
     /// pre-run rollback file) makes Blender report that copy's path; put the session's own back.
     /// None clears it (a scene that was never opened from or saved to a file).

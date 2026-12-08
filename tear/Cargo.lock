@@ -154,6 +154,7 @@ name = "blender-sys"
 version = "0.2.0"
 dependencies = [
  "libc",
+ "serde_json",
 ]
 
 [[package]]

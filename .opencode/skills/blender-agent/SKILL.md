@@ -26,6 +26,7 @@ const run = await tools.shell({
   workdir: "linux:/path/to",
   command: "ba --session s1 script - <<'EOF'\n" + inputs.js + "\nEOF",
 });
+if (run.exitCode !== 0) throw new Error(run.output);
 const out = JSON.parse(run.output);
 if (!out.files?.length) return out;
 for (const p of out.files.filter(f => /\.(png|jpe?g)$/i.test(f))) {
@@ -43,9 +44,12 @@ for an existing file or ESM module.
 
   1 open    session.open {path}; session.reset {width, height, fps} for an empty scene
   2 read    scene.inspect (counts, collections, cameras, lights, markers/shots, actions and
-            ranges, armatures and controls, anchors, libraries; filters or detail: true for rows);
+            ranges, armatures and controls, anchors, libraries; type_filter, name_prefix, limit
+            or include_bounds: true narrow to rows without detail: true);
             scene.object_inspect for one object (matrix, bounds, properties, drivers, F-curves;
-            no detail param)
+            no detail param);
+            camera.project {objects, occlusion: true}: CPU depth buffer — frame/pixel bounds,
+            coverage, behind-camera and what occludes, no render
   3 append  D.libraries.load (below) — never bpy.ops.wm.append
   4 edit    one script.run per turn, D and C for bpy.data and bpy.context
   5 save    session.save {path}
@@ -57,8 +61,9 @@ for an existing file or ESM module.
             encode_mp4 is a string path, not a bool
 
 Read on open, or when session.info's file: {size, mtime} changed. After a successful edit do
-not re-read. Every command but job.* takes background: true and returns a job_id; job.wait
-blocks — never sleep or poll. Stop what you started: session.shutdown {} (no name param).
+not re-read. Every command but job.* takes background: true at the top level (CLI/MCP) and
+returns a job_id; inside script.run it is refused (VALIDATION_ERROR). job.wait blocks — never
+sleep or poll. Stop what you started: session.shutdown {} (no name param).
 
 An error carries {code, message, fix_hint, retryable, details?}; details.fix is the corrected
 call {cmd, params} or the accepted values {param, accepted}: apply it. A silent no-op fails at
@@ -75,10 +80,10 @@ const over = D.libraries.load(LIB, {collections: ['Hero'], link: true, override:
 // the reference; not_in_scene names what stayed in the file only
 ```
 
-Always name what to load (`collections`, `objects`, `materials`, ...); `D.libraries.load(path)`
-with NO second arg lists, never `{}`. Options alone list the file and load nothing, and an
-empty or flag-only selector throws. `{assets_only: true}` lists
-filtered assets. `D.libraries.catalog(asset, 'cast/ada')` sets a catalog and returns
+Always name what to load (`collections`, `objects`, `materials`, ...). To list, lead with
+`D.libraries.load(LIB, {assets_only: true})` (assets, .catalogs); with NO second arg it dumps
+every data-block, never `{}`. Options alone list the file and load nothing, and an empty or
+flag-only selector throws. `D.libraries.catalog(asset, 'cast/ada')` sets a catalog and returns
 `{id, path, simple_name, created}`; `D.libraries.catalog(asset)` reads it back, null when
 unmarked. Catalogs live in a file beside the .blend: save first, mark, save again.
 
@@ -96,8 +101,10 @@ fc.update();                                // handles recalculated once, at the
 `fcurve_ensure_for_datablock` makes the action's slot and binds it (animation_data.action_slot).
 An action that already has slots binds none: set animation_data.action_slot = act.slots[0];
 action_suitable_slots lists candidates. A slot's name is the object it was made on — history,
-not a binding. New keys are BEZIER, CONSTANT on booleans; set keyframe_points[i].interpolation
-for anything else. Written handle_left/handle_right survive update only as FREE handles.
+not a binding. Blender 5.x layered actions removed act.fcurves: read curves at
+act.layers.get(0).strips.get(0).channelbag(act.slots.get(0)).fcurves. New keys are BEZIER,
+CONSTANT on booleans; set keyframe_points[i].interpolation for anything else. Written
+handle_left/handle_right survive update only as FREE handles.
 Hide over time with hide_render (what renders obey) or hide_viewport, never scale.
 
 ## Blender 5.3
@@ -130,6 +137,7 @@ Hide over time with hide_render (what renders obey) or hide_viewport, never scal
   foreach_get/_set         typed arrays (fast path) or plain JS arrays, on vertices, UVs, shape
                            keys, Image.pixels, fcurve.keyframe_points
   bulk.*                   bulk.mesh_upload, bulk.vertex_groups
+  ob['k'] = 2.0            new property INT; an existing FLOAT stays FLOAT
   ctrl['k'] = v            auto-tags the owner for drivers
   CLI flags                snake_case as in the schema (--module_paths, --tile_width)
 

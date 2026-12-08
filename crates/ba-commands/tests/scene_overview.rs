@@ -316,6 +316,65 @@ fn overview_reports_every_class_the_scene_has() {
 }
 
 #[test]
+fn long_overview_sections_are_capped_and_counted() {
+    shared_engine(false, |eng| {
+        let handlers = HandlerRegistry::new();
+        let specs = SpecRegistry::load_all();
+        let mut state = SessionState::new("teartest-scene-overview-caps");
+        let mut cfg = BaConfig::default();
+        let mut ok = |cmd: &str, params: Value| -> Value {
+            handlers
+                .dispatch(cmd, &params, eng, &mut state, &mut cfg, &specs)
+                .unwrap_or_else(|e| panic!("{cmd} {params} failed: {e:?}"))
+        };
+        ok("session.reset", json!({}));
+        ok(
+            "script.run",
+            json!({"code": "for (let i = 0; i < 50; i++) {
+                 D.actions.new('Take' + i);
+                 D.materials.new('Mat' + i);
+                 C.scene.timeline_markers.new('m' + i, {frame: 1 + i});
+               }
+               return [D.actions.length, D.materials.length];"}),
+        );
+
+        let overview = ok("scene.inspect", json!({}));
+        for (section, omitted_key) in [
+            ("actions", "actions_omitted"),
+            ("materials", "materials_omitted"),
+            ("markers", "markers_omitted"),
+        ] {
+            let rows = overview[section]
+                .as_array()
+                .unwrap_or_else(|| panic!("{section} missing: {overview}"));
+            assert_eq!(rows.len(), 48, "{section}: {overview}");
+            assert_eq!(overview[omitted_key], 2, "{omitted_key}: {overview}");
+            let more = overview["more"]["omitted"].as_str().expect("more");
+            assert!(
+                more.contains(&format!("2 {section} past the first 48")),
+                "{omitted_key} must reach the more hint: {more}"
+            );
+        }
+        assert_eq!(overview["more"]["params"], json!({"detail": true}));
+
+        // detail: true is the whole file: every entry, no omission counts.
+        let full = ok("scene.inspect", json!({"detail": true}));
+        for (section, omitted_key) in [
+            ("actions", "actions_omitted"),
+            ("materials", "materials_omitted"),
+            ("markers", "markers_omitted"),
+        ] {
+            assert_eq!(
+                full[section].as_array().map(Vec::len),
+                Some(50),
+                "{section}: {full}"
+            );
+            assert!(full.get(omitted_key).is_none(), "{omitted_key}: {full}");
+        }
+    });
+}
+
+#[test]
 fn a_thousand_objects_stay_grouped() {
     shared_engine(false, |eng| {
         let handlers = HandlerRegistry::new();

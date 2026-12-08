@@ -137,3 +137,33 @@ fn is_dry_run(cmd: &str, params: &Value) -> bool {
         _ => false,
     }
 }
+
+/// A path with a leading `~` or `~/` expanded against the home directory ("~" alone is the
+/// home directory). `~user/...` and a `~` anywhere else are left as written, and confined
+/// script file paths (script_fs) never go through this.
+pub fn expand_tilde(path: &str) -> String {
+    ba_protocol::platform::expand_home(path)
+        .to_string_lossy()
+        .into_owned()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::expand_tilde;
+
+    #[test]
+    fn expand_tilde_expands_home_only_at_the_front() {
+        let Ok(home) = std::env::var("HOME") else {
+            return;
+        };
+        assert_eq!(expand_tilde("~"), home);
+        assert_eq!(
+            expand_tilde("~/renders/shot.png"),
+            format!("{home}/renders/shot.png")
+        );
+        assert_eq!(expand_tilde("/tmp/~/x.png"), "/tmp/~/x.png");
+        assert_eq!(expand_tilde("~other/x.png"), "~other/x.png");
+        assert_eq!(expand_tilde("relative/x.png"), "relative/x.png");
+        assert_eq!(expand_tilde(""), "");
+    }
+}

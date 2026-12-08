@@ -662,6 +662,11 @@ fn attach_bounds(engine: &BlenderEngine, rows: &mut [Value]) -> Result<(), Comma
 /// names_omitted and `more` points at the filtered scene.inspect that lists them all.
 const OVERVIEW_NAMES: usize = 24;
 
+/// Longest a grouped array of the default overview reports: an action per take, a material per
+/// wardrobe or a marker per shot would otherwise be the whole result. The section reports
+/// `<section>_omitted` with the count, and detail: true (or the filtered command) lists them all.
+const OVERVIEW_SECTION_CAP: usize = 48;
+
 /// The shim's one-pass structural walk of the file (counts, collections, parents, armatures,
 /// actions, cameras, lights, materials, custom properties, anchors, libraries).
 fn gather_scene_overview(engine: &BlenderEngine) -> Result<Value, CommandError> {
@@ -773,6 +778,7 @@ fn overview_sections(
     engine: &BlenderEngine,
     frame_start: i64,
     frame_end: i64,
+    cap_sections: bool,
 ) -> Result<(Map<String, Value>, usize), CommandError> {
     let mut raw = gather_scene_overview(engine)?;
     let mut out = Map::new();
@@ -877,6 +883,18 @@ fn overview_sections(
     {
         if let Some(props) = control.get_mut("props") {
             shape_control_props(props);
+        }
+    }
+    if cap_sections {
+        for section in ["actions", "materials", "parents", "custom_props", "markers"] {
+            let Some(items) = out.get_mut(section).and_then(Value::as_array_mut) else {
+                continue;
+            };
+            if items.len() > OVERVIEW_SECTION_CAP {
+                let omitted = items.len() - OVERVIEW_SECTION_CAP;
+                items.truncate(OVERVIEW_SECTION_CAP);
+                out.insert(format!("{section}_omitted"), json!(omitted));
+            }
         }
     }
     let mut sections = Value::Object(out);
@@ -985,7 +1003,8 @@ pub fn handle_inspect(ctx: &mut CommandContext<'_>, params: &Value) -> Result<Va
         }
         let frame_start = base.get("frame_start").and_then(Value::as_i64).unwrap_or(1);
         let frame_end = base.get("frame_end").and_then(Value::as_i64).unwrap_or(250);
-        let (sections, omitted_names) = overview_sections(ctx.engine, frame_start, frame_end)?;
+        let (sections, omitted_names) =
+            overview_sections(ctx.engine, frame_start, frame_end, true)?;
         out.extend(sections);
         let engine_id = out.get("engine").and_then(Value::as_str).unwrap_or("");
         out.insert(
@@ -1036,7 +1055,8 @@ pub fn handle_inspect(ctx: &mut CommandContext<'_>, params: &Value) -> Result<Va
         if !include_bounds && !ROW_PARAMS.iter().any(|key| params.get(*key).is_some()) {
             let frame_start = obj.get("frame_start").and_then(Value::as_i64).unwrap_or(1);
             let frame_end = obj.get("frame_end").and_then(Value::as_i64).unwrap_or(250);
-            let (sections, omitted_names) = overview_sections(ctx.engine, frame_start, frame_end)?;
+            let (sections, omitted_names) =
+                overview_sections(ctx.engine, frame_start, frame_end, false)?;
             obj.extend(sections);
             if omitted_names > 0 {
                 obj.insert("names_omitted".into(), json!(omitted_names));

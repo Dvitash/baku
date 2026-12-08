@@ -304,7 +304,7 @@ function __proto(t) {
     Object.defineProperty(p, name, { configurable: true, get() { return fn; }, set() { throw new TypeError("cannot overwrite member '" + name + "'"); } });
   });
   if (!info.coll && info.name === "Mesh") { __mesh_members(p); }
-  if (!info.coll && info.name === "Object") { const bbi = info.props.findIndex((d) => d[0] === "bound_box"); if (bbi >= 0) { const bbs = Object.getOwnPropertyDescriptor(p, "bound_box").set; Object.defineProperty(p, "bound_box", { configurable: true, get() { const b = __rna.get(this.__h, bbi); const c = []; for (let i = 0; i < 8; i++) { c.push([b[i * 3], b[i * 3 + 1], b[i * 3 + 2]]); } return c; }, set: bbs }); } Object.defineProperty(p, "children", { configurable: true, get() { return __D.objects.filter((o) => { const par = o.parent; return par !== null && par.name === this.name; }); }, set() { throw new TypeError("cannot overwrite member 'children'"); } }); }
+  if (!info.coll && info.name === "Object") { const bbi = info.props.findIndex((d) => d[0] === "bound_box"); if (bbi >= 0) { const bbs = Object.getOwnPropertyDescriptor(p, "bound_box").set; Object.defineProperty(p, "bound_box", { configurable: true, get() { const b = __rna.get(this.__h, bbi); const c = []; for (let i = 0; i < 8; i++) { c.push([b[i * 3], b[i * 3 + 1], b[i * 3 + 2]]); } return c; }, set: bbs }); } Object.defineProperty(p, "children", { configurable: true, get() { return __D.objects.filter((o) => { const par = o.parent; return par !== null && par.name === this.name; }); }, set() { throw new TypeError("cannot overwrite member 'children'"); } }); Object.defineProperty(p, "users_collection", { configurable: true, get() { const out = []; for (const c of __D.collections) { if (c.objects.get(this.name) !== null) { out.push(c); } } for (const s of __D.scenes) { const c = s.collection; if (c.objects.get(this.name) !== null) { out.push(c); } } return out; }, set() { throw new TypeError("cannot overwrite member 'users_collection'"); } }); }
   if (!info.coll && typeof info.name === "string" && info.name.startsWith("NodeSocket") && !Object.prototype.hasOwnProperty.call(p, "links")) { Object.defineProperty(p, "links", { configurable: true, get() { return __rna.links(this.__h).map(__wrap); }, set() { throw new TypeError("cannot overwrite member 'links'"); } }); }
   if (!info.coll && info.name === "Context") {
     const ctx_ro = (name, fn) => { if (!Object.prototype.hasOwnProperty.call(p, name)) { Object.defineProperty(p, name, { configurable: true, get: fn, set() { throw new TypeError("cannot overwrite member '" + name + "'"); } }); } };
@@ -317,6 +317,7 @@ function __proto(t) {
 function __mesh_members(p) {
   const add = (name, fn) => { if (Object.prototype.hasOwnProperty.call(p, name)) { return; } Object.defineProperty(p, name, { configurable: true, get() { return fn; }, set() { throw new TypeError("cannot overwrite member '" + name + "'"); } }); };
   add("shade_flat", function () { const n = this.polygons.length; if (n > 0) { this.polygons.foreach_set("use_smooth", new Uint8Array(n)); } });
+  add("shade_smooth", function () { const n = this.polygons.length; if (n > 0) { this.polygons.foreach_set("use_smooth", new Uint8Array(n).fill(1)); } });
   add("from_pydata", function (vertices, edges, faces, shade_flat) {
     const verts = vertices === undefined || vertices === null ? [] : vertices;
     const edge_list = edges === undefined || edges === null ? [] : edges;
@@ -571,7 +572,7 @@ __rna.global("bpy", Object.freeze({ data: __D, context: __C, ops: __rna.hi(Objec
             let path = ctx.state.shm_dir.join("script-prerun.blend");
             save_scene(ctx, &path)?;
             run.prerun = Some(path);
-            run.prerun_filepath = Some(ctx.state.filepath.clone());
+            run.prerun_filepath = Some(ctx.engine.file_path());
             run.prerun_dirty = Some(ctx.state.dirty);
         }
         // Every datablock's hash before the first change: the run must not claim "unchanged"
@@ -673,7 +674,6 @@ __rna.global("bpy", Object.freeze({ data: __D, context: __C, ops: __rna.hi(Objec
                             let _ = ctx
                                 .engine
                                 .file_set_filepath((!fp.is_empty()).then_some(fp.as_str()));
-                            ctx.state.filepath = fp;
                         }
                         if let Some(dirty) = run.prerun_dirty.take() {
                             ctx.state.dirty = dirty;
@@ -1078,11 +1078,13 @@ __rna.global("bpy", Object.freeze({ data: __D, context: __C, ops: __rna.hi(Objec
         ctx: &mut CommandContext<'_>,
         path: &std::path::Path,
     ) -> Result<(), CommandError> {
-        let keep = ctx.state.filepath.clone();
+        let keep = ctx.engine.file_path();
         ctx.engine
             .file_open(path, false)
             .map_err(crate::handlers::scene::shim_err)?;
-        ctx.state.filepath = keep;
+        let _ = ctx
+            .engine
+            .file_set_filepath((!keep.is_empty()).then_some(keep.as_str()));
         ctx.state.dirty = true;
         ctx.state.eval_pending = None;
         // Every RNA handle the program holds is checked again before its next use.
@@ -1136,6 +1138,19 @@ __rna.global("bpy", Object.freeze({ data: __D, context: __C, ops: __rna.hi(Objec
         stats: &mut Stats,
     ) -> Result<Value, CommandError> {
         let started = Instant::now();
+        // A background job is a client's handle on a call, not something a program can wait on:
+        // the daemon would run it in line with this script and block the run for its duration.
+        if params.get("background") == Some(&Value::Bool(true)) {
+            let error = background_refused(cmd);
+            record(
+                stats,
+                cmd,
+                &Err::<Value, CommandError>(error.clone()),
+                location,
+                started,
+            );
+            return Err(error);
+        }
         let result = ba_spec::deprecated::canonicalize(cmd, &mut params)
             .map_err(|message| {
                 CommandError::new(
@@ -1187,6 +1202,18 @@ __rna.global("bpy", Object.freeze({ data: __D, context: __C, ops: __rna.hi(Objec
 
     fn cancelled() -> CommandError {
         CommandError::new(ErrorCode::JobCancelled, "script.run cancelled")
+    }
+
+    /// A background job is the client's handle on a top-level call; inside a program the call
+    /// would only block the run for its whole duration, so naming one is a parameter mistake.
+    fn background_refused(cmd: &str) -> CommandError {
+        CommandError::new(
+            ErrorCode::ValidationError,
+            "background: true is only supported on top-level CLI/MCP calls, not inside script.run",
+        )
+        .with_hint(format!(
+            "Run 'ba {cmd} --background true' at the top level (or the MCP tool with background: true), then job.wait for the result; a call inside script.run always runs synchronously, so drop background here."
+        ))
     }
 
     fn record<T>(

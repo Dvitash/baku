@@ -278,7 +278,7 @@ fn atomic_rollback_covers_idprops_bpy_ops_and_filepath() {
         let file_b = dir.join("b.blend");
         s.ok("session.save", json!({"path": file_b}));
         s.ok("session.reset", json!({}));
-        assert_eq!(s.state.filepath, "");
+        assert_eq!(s.ok("session.info", json!({}))["filepath"], json!(""));
         assert!(!s.state.dirty);
         let err = s
             .call(
@@ -296,7 +296,11 @@ fn atomic_rollback_covers_idprops_bpy_ops_and_filepath() {
             json!(true),
             "{err:?}"
         );
-        assert_eq!(s.state.filepath, "", "filepath leaked past rollback");
+        assert_eq!(
+            s.ok("session.info", json!({}))["filepath"],
+            json!(""),
+            "filepath leaked past rollback"
+        );
         assert!(!s.state.dirty, "dirty flag leaked past rollback");
         let _ = std::fs::remove_dir_all(&dir);
     });
@@ -319,10 +323,26 @@ fn rollback_and_restore_keep_bpy_data_filepath() {
             json!({"code": "const ob = D.objects.new('Box', null); C.scene.collection.objects.link(ob); ob.location = [1, 0, 0]; ob.keyframe_insert('location', 0, 1);"}),
         );
         s.ok("session.save", json!({"path": file}));
-        assert_eq!(s.state.filepath, path);
+        assert_eq!(s.ok("session.info", json!({}))["filepath"], json!(path));
         assert_eq!(
             s.ok("script.run", json!({"code": "return D.filepath;"}))["result"],
             json!(path)
+        );
+
+        // A copy save writes elsewhere and leaves the session's file alone (bmain->filepath is
+        // only updated by copy=false).
+        let copy_path = dir.join("copy.blend");
+        s.ok("session.save", json!({"path": copy_path, "copy": true}));
+        assert!(copy_path.is_file());
+        assert_eq!(
+            s.ok("session.info", json!({}))["filepath"],
+            json!(path),
+            "session.save copy=true moved the session's file"
+        );
+        assert_eq!(
+            s.ok("script.run", json!({"code": "return D.filepath;"}))["result"],
+            json!(path),
+            "session.save copy=true moved D.filepath"
         );
 
         // A thrown error rolls back to the pre-run copy.
@@ -342,6 +362,11 @@ fn rollback_and_restore_keep_bpy_data_filepath() {
             json!(path),
             "a throw rollback left D.filepath on the rollback copy"
         );
+        assert_eq!(
+            s.ok("session.info", json!({}))["filepath"],
+            json!(path),
+            "a throw rollback left session.info on the rollback copy"
+        );
 
         // A property an F-curve animates, left overwritten, rolls back the same way.
         let err = s
@@ -357,6 +382,11 @@ fn rollback_and_restore_keep_bpy_data_filepath() {
             s.ok("script.run", json!({"code": "return D.filepath;"}))["result"],
             json!(path),
             "an animated-write rollback left D.filepath on the rollback copy"
+        );
+        assert_eq!(
+            s.ok("session.info", json!({}))["filepath"],
+            json!(path),
+            "an animated-write rollback left session.info on the rollback copy"
         );
 
         // snapshot.restore opens the snapshot's .blend but keeps the session's file.
@@ -378,6 +408,17 @@ fn rollback_and_restore_keep_bpy_data_filepath() {
             json!([path, 0]),
             "snapshot.restore left D.filepath on the snapshot file"
         );
+        let info = s.ok("session.info", json!({}));
+        assert_eq!(
+            info["filepath"],
+            json!(path),
+            "snapshot.restore left session.info on the snapshot file"
+        );
+        let snap_file = s.state.snapshots["base"].path.to_string_lossy().to_string();
+        assert!(
+            info["filepath"].as_str() != Some(snap_file.as_str()),
+            "snapshot.restore reported the RAM copy: {info}"
+        );
 
         // With no file open, both keep an empty path.
         s.ok("session.reset", json!({}));
@@ -385,6 +426,11 @@ fn rollback_and_restore_keep_bpy_data_filepath() {
             s.ok("script.run", json!({"code": "return D.filepath;"}))["result"],
             json!(""),
             "session.reset left D.filepath"
+        );
+        assert_eq!(
+            s.ok("session.info", json!({}))["filepath"],
+            json!(""),
+            "session.reset left session.info filepath"
         );
         s.ok(
             "script.run",
@@ -396,6 +442,11 @@ fn rollback_and_restore_keep_bpy_data_filepath() {
             s.ok("script.run", json!({"code": "return D.filepath;"}))["result"],
             json!(""),
             "snapshot.restore set D.filepath with no file open"
+        );
+        assert_eq!(
+            s.ok("session.info", json!({}))["filepath"],
+            json!(""),
+            "snapshot.restore set session.info filepath with no file open"
         );
         let _ = std::fs::remove_dir_all(&dir);
     });

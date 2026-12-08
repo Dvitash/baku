@@ -79,6 +79,9 @@ fn handle_ping(ctx: &mut CommandContext<'_>, params: &Value) -> Result<Value, Co
 }
 
 fn handle_info(ctx: &mut CommandContext<'_>, params: &Value) -> Result<Value, CommandError> {
+    // bpy.data.filepath is the only place the session's file lives: nothing caches a copy that
+    // could drift from it (a snapshot or rollback opens a copy and puts the session's back).
+    let filepath = ctx.engine.file_path();
     let mut info = json!({
         "session_id": ctx.state.session_id,
         "pid": std::process::id(),
@@ -90,13 +93,13 @@ fn handle_info(ctx: &mut CommandContext<'_>, params: &Value) -> Result<Value, Co
         "registered_commands": ctx.registered_commands.len(),
         "commands": ctx.registered_commands,
         "dirty": ctx.state.dirty,
-        "filepath": ctx.state.filepath,
+        "filepath": filepath,
         "current_snapshot": ctx.state.current_snapshot,
         "snapshots_count": ctx.state.snapshots.len(),
         "snapshots": crate::handlers::snapshot::snapshot_rows(ctx.state),
         "build": build_info(),
     });
-    if let Some(file) = saved_file_state(&ctx.state.filepath) {
+    if let Some(file) = saved_file_state(&filepath) {
         info["file"] = file;
     }
     if params.get("digest").and_then(Value::as_bool) == Some(true) {
@@ -183,7 +186,6 @@ fn handle_reset(ctx: &mut CommandContext<'_>, params: &Value) -> Result<Value, C
     {
         ctx.state.clear_snapshots();
     }
-    ctx.state.filepath.clear();
     ctx.state.dirty = false;
     Ok(json!({
         "object_count": 0,
@@ -194,7 +196,8 @@ fn handle_reset(ctx: &mut CommandContext<'_>, params: &Value) -> Result<Value, C
 }
 
 fn handle_open(ctx: &mut CommandContext<'_>, params: &Value) -> Result<Value, CommandError> {
-    let path = params.get("path").and_then(|v| v.as_str()).unwrap_or("");
+    let path = crate::expand_tilde(params.get("path").and_then(|v| v.as_str()).unwrap_or(""));
+    let path = path.as_str();
     let allow_scripts = params
         .get("allow_scripts")
         .and_then(|v| v.as_bool())
@@ -203,13 +206,13 @@ fn handle_open(ctx: &mut CommandContext<'_>, params: &Value) -> Result<Value, Co
         .engine
         .file_open(Path::new(path), allow_scripts)
         .map_err(map_shim_err)?;
-    ctx.state.filepath = path.to_string();
     ctx.state.dirty = false;
     Ok(json!({"path": path, "object_count": objects}))
 }
 
 fn handle_save(ctx: &mut CommandContext<'_>, params: &Value) -> Result<Value, CommandError> {
-    let path = params.get("path").and_then(|v| v.as_str()).unwrap_or("");
+    let path = crate::expand_tilde(params.get("path").and_then(|v| v.as_str()).unwrap_or(""));
+    let path = path.as_str();
     let copy = params
         .get("copy")
         .and_then(|v| v.as_bool())
@@ -226,7 +229,6 @@ fn handle_save(ctx: &mut CommandContext<'_>, params: &Value) -> Result<Value, Co
         .file_save(Path::new(path), copy, compress)
         .map_err(map_shim_err)?;
     if !copy {
-        ctx.state.filepath = path.to_string();
         ctx.state.dirty = false;
     }
     Ok(json!({"path": path, "bytes": bytes}))

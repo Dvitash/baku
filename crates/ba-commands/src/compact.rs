@@ -29,11 +29,27 @@ pub fn compact(cmd: &str, params: &Value, out: &mut Value) {
 /// (objects_omitted counts the rest).
 fn scene_inspect(obj: &mut Map<String, Value>, params: &Value) {
     if !obj.contains_key("objects") {
-        // The overview is already grouped and empty-class free; only the rows are left out.
+        // The overview is already grouped and empty-class free; only the rows are left out,
+        // plus any grouped list past its cap (detail: true lists every entry).
+        let mut omitted = vec![
+            "each object's own row (transform, parent, modifiers, constraints, material slots \
+             and custom properties); scene.object_inspect reads one object in depth"
+                .to_string(),
+        ];
+        for (key, what) in [
+            ("actions_omitted", "actions"),
+            ("materials_omitted", "materials"),
+            ("parents_omitted", "parent entries"),
+            ("custom_props_omitted", "control objects"),
+            ("markers_omitted", "markers"),
+        ] {
+            if let Some(count) = obj.get(key).and_then(Value::as_i64) {
+                omitted.push(format!("{count} {what} past the first 48"));
+            }
+        }
         more(
             obj,
-            "each object's own row (transform, parent, modifiers, constraints, material slots \
-             and custom properties); scene.object_inspect reads one object in depth",
+            &omitted.join("; "),
             "scene.inspect",
             with_detail(params),
         );
