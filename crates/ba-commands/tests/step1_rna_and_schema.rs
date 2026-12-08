@@ -296,7 +296,7 @@ fn multi_output_functions_return_a_tuple() {
             return {
               hit: [hit.length, hit[0], round(hit[1]), round(hit[2]), hit[3] >= 0],
               near: [near.length, near[0], round(near[1]), round(near[2]), near[3] >= 0],
-              scene: [scene.length, scene[0], scene[4] === null ? null : scene[4].name, scene[5].length],
+              scene: [scene.length, scene[0], scene[4] === null ? null : scene[4].name, scene[5].length, scene[5].toArray()[3].length],
             };
             "#,
         );
@@ -312,7 +312,7 @@ fn multi_output_functions_return_a_tuple() {
         );
         assert_eq!(
             out["scene"],
-            json!([6, true, "Cube", 16]),
+            json!([6, true, "Cube", 4, 4]),
             "scene.ray_cast: {out}"
         );
     });

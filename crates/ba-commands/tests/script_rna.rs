@@ -1062,3 +1062,48 @@ fn runtime_registered_structs_resolve_like_any_other() {
         assert_eq!(out["device_names_are_strings"], json!(true), "{out}");
     });
 }
+
+/// An RNA collection's own find(data_path) keeps winning; a function there is a clear
+/// TypeError that names the array form, and collections without an RNA find keep JS find.
+#[test]
+fn collection_find_with_a_function_names_the_array_form() {
+    shared_engine(false, |eng| {
+        if !rna_available() {
+            return;
+        }
+        let mut s = Session::new(eng);
+        let out = s.run(
+            r#"
+            const me = D.meshes.new("find_me");
+            const ob = D.objects.new("find_ob", me);
+            C.scene.collection.objects.link(ob);
+            ob.location = [0, 0, 0];
+            ob.keyframe_insert("location", 0, 1);
+            const fcs = ob.animation_data.action.layers.get(0).strips.get(0).channelbags.get(0).fcurves;
+            let message = null;
+            let code = null;
+            try { fcs.find((c) => c.data_path === "location"); } catch (e) { message = e.message; code = e.code; }
+            const byPath = fcs.find("location", {index: 0});
+            const byArray = [...fcs].find((c) => c.data_path === "location");
+            const tree = D.node_groups.new("find_nodes", "ShaderNodeTree");
+            const node = tree.nodes.new("ShaderNodeMath");
+            return {
+              message, code,
+              hit: byPath === null ? null : [byPath.data_path, byPath.array_index],
+              array: byArray === null ? null : byArray.data_path,
+              nodes: (tree.nodes.find((n) => n.name === node.name) || {}).name || null,
+            };
+            "#,
+        );
+        let message = out["message"].as_str().unwrap_or_else(|| panic!("{out}"));
+        assert!(
+            message.contains(".find() takes a name or data_path")
+                && message.contains("[...coll].find(fn)"),
+            "message: {out}"
+        );
+        assert_eq!(out["code"], json!("RNA_TYPE"), "{out}");
+        assert_eq!(out["hit"], json!(["location", 0]), "{out}");
+        assert_eq!(out["array"], json!("location"), "{out}");
+        assert_eq!(out["nodes"], json!("Math"), "{out}");
+    });
+}

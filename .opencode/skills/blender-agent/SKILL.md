@@ -123,7 +123,8 @@ Hide over time with hide_render (what renders obey) or hide_viewport, never scal
                            rejects new on those)
   coll.get(name)           collection methods win (keys, get, find, new, length)
   temp_override(...)       2nd arg {active_object | object, selected_objects}; mode rejected
-  ob.matrix_world          flat 16 floats, column-major; Matrix(...) for m[r][c]
+  ob.matrix_world          Matrix, as pbone.matrix and bone.matrix_local: m[r][c],
+                           .translation, .to_euler(), .decompose(), .inverted()
   f(k=v)                   f({k: v}): {index: 0, frame: 10}
   no overloading           v.add(u), v.sub(u), v.mul(s), v.dot(u), v.cross(u), m.matmul(n)
   foreach_get/_set         typed arrays (fast path) or plain JS arrays, on vertices, UVs, shape

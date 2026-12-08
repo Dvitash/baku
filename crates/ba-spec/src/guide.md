@@ -112,8 +112,9 @@ bpy to JS (same spelling otherwise: coll['name'], coll[0], ob['prop'], bpy.ops.x
                            Quaternion([1,0,0,0]), Color([1,0,0]), and mathutils.Vector:
                            call them without new (a wrapper is a plain function, and the VM
                            rejects new on those)
-  ob.matrix_world          flat 16 floats, column-major; Matrix(...) gives m[r][c],
-                           .translation, .to_euler(), .decompose(), .inverted()
+  ob.matrix_world          Matrix, as pbone.matrix and bone.matrix_local: m[r][c],
+                           .translation, .to_euler(), .decompose(), .inverted(); write a
+                           Matrix or flat 16 back, no Matrix(...) needed
   f(k=v)                   f({k: v}): {index: 0, frame: 10}
   multiple outputs         JS array: const [hit, loc, norm, idx, ob, mat] = C.scene.ray_cast()
   ob.typo = v              an ID property, refused near a property name

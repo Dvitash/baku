@@ -336,11 +336,17 @@ fn restore_to(
         .with_details(json!({"name": name, "path": path.to_string_lossy()})));
     }
 
+    // The .blend the session has open, not the snapshot copy it opens to restore the scene.
+    let filepath = state.filepath.clone();
+
     let t0 = Instant::now();
     let objects = engine.file_open(&path, false).map_err(|e| {
         map_shim_err(e).with_hint("The snapshot .blend may be corrupt; save a fresh checkpoint.")
     })?;
     let restore_ms = t0.elapsed().as_secs_f64() * 1000.0;
+    // Opening the snapshot made Blender report the snapshot's path; bpy.data.filepath stays the
+    // session's own file (empty when it has none).
+    let _ = engine.file_set_filepath((!filepath.is_empty()).then_some(filepath.as_str()));
 
     state.current_snapshot = Some(name.to_string());
     state.filepath = path.to_string_lossy().to_string();

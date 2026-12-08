@@ -119,6 +119,7 @@ unsafe extern "C" {
         compress: i32,
         out_bytes: *mut u64,
     ) -> c_int;
+    pub fn ba_file_set_filepath(path: *const c_char) -> c_int;
 
     pub fn ba_mesh_upload(
         obj_name: *const c_char,
@@ -446,6 +447,20 @@ impl BlenderEngine {
             )
         })?;
         Ok(bytes)
+    }
+
+    /// The .blend path the file reports (bpy.data.filepath). Opening a copy (a snapshot, the
+    /// pre-run rollback file) makes Blender report that copy's path; put the session's own back.
+    /// None clears it (a scene that was never opened from or saved to a file).
+    pub fn file_set_filepath(&self, path: Option<&str>) -> Result<()> {
+        let c_path = match path {
+            Some(path) => Some(cstr(path)?),
+            None => None,
+        };
+        check(unsafe {
+            ba_file_set_filepath(c_path.as_ref().map_or(std::ptr::null(), |p| p.as_ptr()))
+        })?;
+        Ok(())
     }
 
     pub fn mesh_upload(

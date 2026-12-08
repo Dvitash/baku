@@ -391,3 +391,231 @@ return {
         );
     });
 }
+
+fn rna_available() -> bool {
+    let available = blender_sys::rna::available();
+    if !available {
+        eprintln!("skipped: {}", blender_sys::rna::UNAVAILABLE);
+    }
+    available
+}
+
+/// bpy's shapes on the RNA side: a Matrix property is a Matrix (m[r][c], .translation, rows),
+/// a fixed-length float property is a live Vector/Euler/Quaternion/Color whose writes go
+/// straight back, its methods are mathutils', and returning one serializes as plain numbers.
+#[test]
+fn rna_properties_are_mathutils_types() {
+    shared_engine(false, |eng| {
+        if !rna_available() {
+            return;
+        }
+        let mut s = Session::new(eng, "teartest-script-math-rna");
+        let out = s.script(
+            r#"const ob = D.objects.new('probe', null);
+C.scene.collection.objects.link(ob);
+ob.location = [1, 2, 3];
+ob.scale = [1, 1, 1];
+ob.rotation_euler = [0, 0, 0];
+ob.rotation_mode = 'XYZ';
+C.view_layer.update();
+const m = ob.matrix_world;
+const rows = [...m].map((r) => r.toArray());
+const rowEnds = [];
+for (const row of m) rowEnds.push(row[3]);
+const matrix = {
+  len: m.length,
+  flatLen: m.toFlat().length,
+  rows,
+  rowEnds,
+  translation: m.translation.toArray(),
+  toTranslation: m.to_translation().toArray(),
+  euler: m.to_euler().toArray(),
+  same: JSON.stringify(m.toFlat()) === JSON.stringify(Matrix(ob.matrix_world).toFlat()),
+  detector: Math.abs(m.determinant() - 1) < 1e-5,
+  inverted: m.inverted().matmul(m).toFlat(),
+};
+ob.location.x = 5;
+ob.location[1] = 6;
+const liveVector = {
+  after: ob.location.toArray(),
+  count: ob.location.length,
+  magnitude: ob.location.magnitude,
+  squared: ob.location.length_squared,
+  copy: ob.location.copy().toArray(),
+  added: ob.location.add([1, 1, 1]).toArray(),
+  crossed: ob.location.cross([0, 0, 1]).toArray(),
+  iterated: [...ob.location],
+};
+ob.location.normalize();
+const normalized = ob.location.toArray();
+ob.location = [1, 2, 3];
+ob.rotation_euler = [0, 0, 0];
+const eulerProxy = ob.rotation_euler;
+ob.rotation_euler.z = 1;
+const eulerAfter = ob.rotation_euler.toArray();
+ob.rotation_euler = [0, 0, 0];
+ob.rotation_euler.rotate_axis('Z', Math.PI / 2);
+const eulerRotated = ob.rotation_euler.toArray();
+const euler = {
+  order: eulerProxy.order,
+  after: eulerAfter,
+  rotated: eulerRotated,
+  quaternion: Euler([0, 0, Math.PI / 2]).to_quaternion().toArray(),
+  liveQuaternion: ob.rotation_euler.to_quaternion().toArray(),
+  mapped: ob.rotation_euler.map((n) => Math.round(n * 1000) / 1000),
+};
+ob.rotation_mode = 'ZYX';
+euler.zyx = ob.rotation_euler.order;
+ob.rotation_mode = 'XYZ';
+ob.rotation_mode = 'QUATERNION';
+ob.rotation_quaternion = [1, 0, 0, 0];
+const quaternionW = ob.rotation_quaternion.w;
+ob.rotation_quaternion.w = 0.5;
+ob.rotation_quaternion.x = 0.5;
+ob.rotation_quaternion.y = 0.5;
+ob.rotation_quaternion.z = 0.5;
+const quat = {
+  w: quaternionW,
+  array: ob.rotation_quaternion.toArray(),
+  indexed: [ob.rotation_quaternion[0], ob.rotation_quaternion[1], ob.rotation_quaternion[2], ob.rotation_quaternion[3]],
+  magnitude: ob.rotation_quaternion.magnitude,
+  conjugated: ob.rotation_quaternion.conjugated().toArray(),
+  matrix: ob.rotation_quaternion.to_matrix().toArray(),
+  axisAngle: ob.rotation_quaternion.to_axis_angle()[1],
+};
+const light = D.lights.new('color_probe', 'POINT');
+light.color = [1, 0, 0];
+const colorProxy = light.color;
+light.color.r = 0.25;
+const color = {
+  after: light.color.toArray(),
+  count: light.color.length,
+  hsv: [colorProxy.h, colorProxy.s, colorProxy.v],
+  copy: light.color.copy().toArray(),
+  mapped: light.color.map((n) => n),
+};
+ob.matrix_world = Matrix.Translation([7, 8, 9]);
+C.view_layer.update();
+const byMatrix = ob.location.toArray();
+ob.matrix_world = Matrix.Translation([2, 3, 4]).toFlat();
+C.view_layer.update();
+const byFlat = ob.location.toArray();
+const boundBox = [ob.bound_box.length, ob.bound_box[0].length];
+return { matrix, liveVector, normalized, euler, quat, color, byMatrix, byFlat, boundBox };"#,
+        );
+        assert_eq!(out["matrix"]["len"], json!(4), "{out}");
+        assert_eq!(out["matrix"]["flatLen"], json!(16), "{out}");
+        assert_eq!(
+            out["matrix"]["rows"][3].as_array().map(Vec::len),
+            Some(4),
+            "{out}"
+        );
+        assert_floats(&out["matrix"], "translation", &[1.0, 2.0, 3.0], 1e-5);
+        assert_floats(&out["matrix"], "toTranslation", &[1.0, 2.0, 3.0], 1e-5);
+        assert_eq!(out["matrix"]["same"], json!(true), "{out}");
+        assert_eq!(out["matrix"]["detector"], json!(true), "{out}");
+        for (i, value) in floats(&out["matrix"]["inverted"]).iter().enumerate() {
+            let want = if i % 5 == 0 { 1.0 } else { 0.0 };
+            assert!((value - want).abs() < 1e-4, "inverted[{i}]: {out}");
+        }
+        // Row 0 ends with the translation's x; row 1 with y; row 2 with z.
+        assert_floats(&out["matrix"], "rowEnds", &[1.0, 2.0, 3.0, 1.0], 1e-5);
+        assert_floats(&out["liveVector"], "after", &[5.0, 6.0, 3.0], 0.0);
+        assert_eq!(out["liveVector"]["count"], json!(3), "{out}");
+        assert!(
+            (out["liveVector"]["magnitude"].as_f64().unwrap() - 70.0f64.sqrt()).abs() < 1e-5,
+            "magnitude: {out}"
+        );
+        assert_eq!(out["liveVector"]["squared"], json!(70), "{out}");
+        assert_floats(&out["liveVector"], "copy", &[5.0, 6.0, 3.0], 0.0);
+        assert_floats(&out["liveVector"], "added", &[6.0, 7.0, 4.0], 0.0);
+        assert_floats(&out["liveVector"], "crossed", &[6.0, -5.0, 0.0], 0.0);
+        assert_floats(&out["liveVector"], "iterated", &[5.0, 6.0, 3.0], 0.0);
+        let length = 70.0f64.sqrt();
+        assert_floats(
+            &out,
+            "normalized",
+            &[5.0 / length, 6.0 / length, 3.0 / length],
+            1e-5,
+        );
+        assert_eq!(out["euler"]["order"], json!("XYZ"), "{out}");
+        assert_eq!(out["euler"]["zyx"], json!("ZYX"), "{out}");
+        assert_floats(&out["euler"], "after", &[0.0, 0.0, 1.0], 1e-6);
+        assert_floats(
+            &out["euler"],
+            "rotated",
+            &[0.0, 0.0, std::f64::consts::FRAC_PI_2],
+            1e-5,
+        );
+        assert_floats(
+            &out["euler"],
+            "liveQuaternion",
+            &[
+                std::f64::consts::FRAC_1_SQRT_2,
+                0.0,
+                0.0,
+                std::f64::consts::FRAC_1_SQRT_2,
+            ],
+            1e-5,
+        );
+        assert_floats(&out["euler"], "mapped", &[0.0, 0.0, 1.571], 0.0);
+        assert_eq!(out["quat"]["w"], json!(1), "{out}");
+        assert_floats(&out["quat"], "array", &[0.5, 0.5, 0.5, 0.5], 0.0);
+        assert_floats(&out["quat"], "indexed", &[0.5, 0.5, 0.5, 0.5], 0.0);
+        assert_eq!(out["quat"]["magnitude"], json!(1), "{out}");
+        assert_floats(&out["quat"], "conjugated", &[0.5, -0.5, -0.5, -0.5], 0.0);
+        assert!(
+            (out["quat"]["axisAngle"].as_f64().unwrap() - 2.0 * std::f64::consts::PI / 3.0).abs()
+                < 1e-5,
+            "axisAngle: {out}"
+        );
+        assert_floats(&out["color"], "after", &[0.25, 0.0, 0.0], 0.0);
+        assert_eq!(out["color"]["count"], json!(3), "{out}");
+        assert_floats(&out["color"], "hsv", &[0.0, 1.0, 0.25], 1e-6);
+        assert_floats(&out["color"], "copy", &[0.25, 0.0, 0.0], 0.0);
+        assert_floats(&out, "byMatrix", &[7.0, 8.0, 9.0], 1e-5);
+        assert_floats(&out, "byFlat", &[2.0, 3.0, 4.0], 1e-5);
+        assert_eq!(out["boundBox"], json!([8, 3]), "{out}");
+    });
+}
+
+/// A returned Matrix, live Vector or detached Euler serializes as numbers: rows for a matrix,
+/// components for a vector, never the internal {m: [...], n} or live proxy object.
+#[test]
+fn returning_mathutils_values_serializes_numbers() {
+    shared_engine(false, |eng| {
+        if !rna_available() {
+            return;
+        }
+        let mut s = Session::new(eng, "teartest-script-math-return");
+        s.script(
+            r#"const ob = D.objects.new('return_probe', null);
+C.scene.collection.objects.link(ob);
+ob.location = [1, 2, 3];
+C.view_layer.update();
+return 1;"#,
+        );
+        let vector = s.script("const ob = D.objects.get('return_probe'); ob.location = [1, 2, 3]; return ob.location;");
+        assert_eq!(vector, json!([1, 2, 3]), "{vector}");
+        let euler = s.script("return D.objects.get('return_probe').matrix_world.to_euler();");
+        assert_eq!(euler.as_array().map(Vec::len), Some(3), "{euler}");
+        let matrix = s.script("return D.objects.get('return_probe').matrix_world;");
+        let rows = matrix.as_array().expect("matrix rows");
+        assert_eq!(rows.len(), 4, "{matrix}");
+        for row in rows {
+            assert_eq!(row.as_array().map(Vec::len), Some(4), "{matrix}");
+        }
+        assert!(
+            (rows[0][3].as_f64().unwrap() - 1.0).abs() < 1e-6
+                && (rows[1][3].as_f64().unwrap() - 2.0).abs() < 1e-6
+                && (rows[2][3].as_f64().unwrap() - 3.0).abs() < 1e-6,
+            "translation: {matrix}"
+        );
+        let json_matrix = s.script("const ob = D.objects.get('return_probe'); ob.location = [4, 5, 6]; C.view_layer.update(); return JSON.parse(JSON.stringify(ob.matrix_world));");
+        assert_eq!(
+            json_matrix[0][3].as_f64().map(|v| v.round()),
+            Some(4.0),
+            "{json_matrix}"
+        );
+    });
+}

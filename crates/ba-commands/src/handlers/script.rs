@@ -163,7 +163,70 @@ const __VB = {
   toString() { return "[" + this.toArray().join(", ") + "]"; },
 };
 [["x", 0], ["y", 1], ["z", 2], ["w", 3], ["r", 0], ["g", 1], ["b", 2], ["a", 3]].forEach(([k, n]) => { Object.defineProperty(__VB, k, { get() { return __rna.geti(this.__o, this.__i, n); }, set(v) { __rna.seti(this.__o, this.__i, n, v); } }); });
-function __vec(o, i, len, key) { let p = __VP.get(key); if (p === undefined) { p = Object.create(__VB); for (let n = 0; n < len; n++) { Object.defineProperty(p, n, { get() { return __rna.geti(this.__o, this.__i, n); }, set(v) { __rna.seti(this.__o, this.__i, n, v); } }); } Object.defineProperty(p, "length", { value: len }); __VP.set(key, p); } const v = Object.create(p); v.__o = o; v.__i = i; return Object.preventExtensions(v); }
+const __EORDERS = ["XYZ", "XZY", "YXZ", "YZX", "ZXY", "ZYX"];
+function __vmath(p, len, sub, rmode) {
+  const def = (name, fn) => Object.defineProperty(p, name, { configurable: true, value: fn });
+  const write = function (self, v, count) { for (let i = 0; i < count; i++) { __rna.seti(self.__o, self.__i, i, v[i]); } };
+  def("slice", function (a, b) { return this.toArray().slice(a, b); });
+  def("map", function (f) { return this.toArray().map(f); });
+  def("forEach", function (f) { this.toArray().forEach(f); });
+  def("join", function (s) { return this.toArray().join(s); });
+  def("indexOf", function (v) { return this.toArray().indexOf(v); });
+  if (sub === "v") {
+    const V = function (self) { return new __Vector(self.toArray()); };
+    def("copy", function () { return V(this); });
+    def("add", function (o) { return V(this).add(o); });
+    def("sub", function (o) { return V(this).sub(o); });
+    def("mul", function (o) { return V(this).mul(o); });
+    def("div", function (o) { return V(this).div(o); });
+    def("neg", function () { return V(this).neg(); });
+    def("dot", function (o) { return V(this).dot(o); });
+    def("cross", function (o) { return V(this).cross(o); });
+    def("normalized", function () { return V(this).normalized(); });
+    def("normalize", function () { write(this, V(this).normalized(), len); return this; });
+    def("lerp", function (o, t) { return V(this).lerp(o, t); });
+    def("slerp", function (o, t) { return V(this).slerp(o, t); });
+    def("angle", function (o, fallback) { return V(this).angle(o, fallback); });
+    def("project", function (o) { return V(this).project(o); });
+    def("reflect", function (o) { return V(this).reflect(o); });
+    def("rotation_difference", function (o) { return V(this).rotation_difference(o); });
+    def("to_track_quat", function (t, u) { return V(this).to_track_quat(t, u); });
+    Object.defineProperty(p, "magnitude", { configurable: true, get() { const a = this.toArray(); let s = 0; for (let i = 0; i < a.length; i++) { s += a[i] * a[i]; } return Math.fround(Math.sqrt(s)); } });
+    Object.defineProperty(p, "length_squared", { configurable: true, get() { const a = this.toArray(); let s = 0; for (let i = 0; i < a.length; i++) { s += a[i] * a[i]; } return Math.fround(s); } });
+  }
+  if (sub === "u") {
+    def("copy", function () { return new __Euler(this.toArray(), this.order); });
+    Object.defineProperty(p, "order", { configurable: true, get() { const m = rmode < 0 ? undefined : __rna.get(this.__o, rmode); return __EORDERS.indexOf(m) >= 0 ? m : "XYZ"; } });
+    def("to_matrix", function () { return new __Euler(this.toArray(), this.order).to_matrix(); });
+    def("to_quaternion", function () { return new __Euler(this.toArray(), this.order).to_quaternion(); });
+    def("rotate", function (o) { const e = new __Euler(this.toArray(), this.order); e.rotate(o); write(this, e, 3); return this; });
+    def("rotate_axis", function (a, g) { const e = new __Euler(this.toArray(), this.order); e.rotate_axis(a, g); write(this, e, 3); return this; });
+  }
+  if (sub === "q") {
+    const Q = function (self) { return new __Quaternion(self.toArray()); };
+    [["w", 0], ["x", 1], ["y", 2], ["z", 3]].forEach(([k, n]) => Object.defineProperty(p, k, { configurable: true, get() { return __rna.geti(this.__o, this.__i, n); }, set(v) { __rna.seti(this.__o, this.__i, n, v); } }));
+    def("copy", function () { return Q(this); });
+    def("normalized", function () { return Q(this).normalized(); });
+    def("normalize", function () { write(this, Q(this).normalized(), 4); return this; });
+    def("conjugated", function () { return Q(this).conjugated(); });
+    def("inverted", function () { return Q(this).inverted(); });
+    def("mul", function (o) { return Q(this).mul(o); });
+    def("mulv", function (o) { return Q(this).mulv(o); });
+    def("slerp", function (o, t) { return Q(this).slerp(o, t); });
+    def("dot", function (o) { return Q(this).dot(o); });
+    def("to_matrix", function () { return Q(this).to_matrix(); });
+    def("to_euler", function (o) { return Q(this).to_euler(o); });
+    def("to_axis_angle", function () { return Q(this).to_axis_angle(); });
+    Object.defineProperty(p, "magnitude", { configurable: true, get() { const a = this.toArray(); return Math.fround(Math.sqrt(a[0] * a[0] + a[1] * a[1] + a[2] * a[2] + a[3] * a[3])); } });
+  }
+  if (sub === "k") {
+    def("copy", function () { return new __Color(this.toArray()); });
+    Object.defineProperty(p, "h", { configurable: true, get() { return new __Color(this.toArray()).h; }, set(x) { const c = new __Color(this.toArray()); c.h = x; write(this, c, 3); } });
+    Object.defineProperty(p, "s", { configurable: true, get() { return new __Color(this.toArray()).s; }, set(x) { const c = new __Color(this.toArray()); c.s = x; write(this, c, 3); } });
+    Object.defineProperty(p, "v", { configurable: true, get() { return new __Color(this.toArray()).v; }, set(x) { const c = new __Color(this.toArray()); c.v = x; write(this, c, 3); } });
+  }
+}
+function __vec(o, i, len, key, sub, rmode) { let p = __VP.get(key); if (p === undefined) { p = Object.create(__VB); for (let n = 0; n < len; n++) { Object.defineProperty(p, n, { get() { return __rna.geti(this.__o, this.__i, n); }, set(v) { __rna.seti(this.__o, this.__i, n, v); } }); } Object.defineProperty(p, "length", { value: len }); if (sub !== undefined) { __vmath(p, len, sub, rmode); } __VP.set(key, p); } const v = Object.create(p); v.__o = o; v.__i = i; return Object.preventExtensions(v); }
 const __DB = {
   toArray() { return __rna.get(this.__o, this.__i); },
   [Symbol.iterator]() { return this.toArray()[Symbol.iterator](); },
@@ -224,17 +287,20 @@ function __proto(t) {
   __CK[t] = info.coll;
   p.__names = info.props.map((d) => d[0]);
   p.__type = info.coll ? (info.name || info.item + " collection") : info.name;
+  const rmode = info.props.findIndex((d) => d[0] === "rotation_mode");
   info.props.forEach((d, i) => {
-    const kind = d[1]; const len = d[2]; let get;
+    const kind = d[1]; const len = d[2]; const sub = d[4]; let get;
     if (kind === "p" || kind === "c") { get = function () { return __wrap(__rna.get(this.__h, i)); }; }
-    else if (len > 0) { const key = t * 65536 + i; get = function () { return __vec(this.__h, i, len, key); }; }
+    else if (sub === "m") { get = function () { return new __Matrix(__rna.get(this.__h, i)); }; }
+    else if (len > 0) { const key = t * 65536 + i; get = function () { return __vec(this.__h, i, len, key, sub, rmode); }; }
     else if (len < 0) { get = function () { return __dvec(this.__h, i); }; }
     else { get = function () { return __rna.get(this.__h, i); }; }
     Object.defineProperty(p, d[0], { configurable: true, get, set(v) { __rna.set(this.__h, i, __unwrap(v)); } });
   });
   info.funcs.forEach((d, fi) => {
     const name = d[0]; const names = d[1].map((x) => x[0]); const ret = d[2];
-    const fn = function (...args) { const r = __rna.call(this.__h, fi, __args(name, names, args)); if (typeof ret === "string" && ret.length > 1) { return r.map((x, i) => ret[i] === "p" ? __wrap(x) : x); } return ret === "p" ? __wrap(r) : r; };
+    const call = function (...args) { const r = __rna.call(this.__h, fi, __args(name, names, args)); if (typeof ret === "string" && ret.length > 1) { return r.map((x, i) => ret[i] === "p" ? __wrap(x) : ret[i] === "m" ? new __Matrix(x) : x); } return ret === "p" ? __wrap(r) : ret === "m" ? new __Matrix(r) : r; };
+    const fn = info.coll && name === "find" ? function (f) { if (typeof f === "function") { const e = new TypeError(p.__type + ".find() takes a name or data_path (Blender RNA), not a function; use [...coll].find(fn)"); e.code = "RNA_TYPE"; throw e; } return call.apply(this, arguments); } : call;
     Object.defineProperty(p, name, { configurable: true, get() { return fn; }, set() { throw new TypeError("cannot overwrite member '" + name + "'"); } });
   });
   if (!info.coll && info.name === "Mesh") { __mesh_members(p); }
@@ -602,6 +668,11 @@ __rna.global("bpy", Object.freeze({ data: __D, context: __C, ops: __rna.hi(Objec
                     rolled = open_scene(ctx, &path).is_ok();
                     if rolled {
                         if let Some(fp) = run.prerun_filepath.take() {
+                            // Opening the pre-run copy made Blender report that copy's path: the
+                            // file bpy.data.filepath names is the session's own again.
+                            let _ = ctx
+                                .engine
+                                .file_set_filepath((!fp.is_empty()).then_some(fp.as_str()));
                             ctx.state.filepath = fp;
                         }
                         if let Some(dirty) = run.prerun_dirty.take() {

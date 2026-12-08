@@ -7,7 +7,7 @@ const __f32 = Math.fround;
 const __ORDERS = { XYZ: [0, 1, 2, 0], XZY: [0, 2, 1, 1], YXZ: [1, 0, 2, 1], YZX: [1, 2, 0, 0], ZXY: [2, 0, 1, 0], ZYX: [2, 1, 0, 1] };
 const __AXES = { X: 0, Y: 1, Z: 2 };
 function __ord(o) { if (o === undefined || o === null) return __ORDERS.XYZ; const r = __ORDERS[String(o).toUpperCase()]; if (r === undefined) throw new TypeError("mathutils: unknown euler order '" + o + "'"); return r; }
-function __seq(v) { if (v === null || v === undefined) return null; if (v.c !== undefined) return v.c; if (v.q !== undefined) return v.q; if (v.v !== undefined) return v.v; if (typeof v.toArray === "function" && !ArrayBuffer.isView(v)) return v.toArray(); return v; }
+function __seq(v) { if (v === null || v === undefined) return null; if (v.c !== undefined) return v.c; if (v.q !== undefined) return v.q; if (v.v !== undefined && typeof v.v !== "number") return v.v; if (typeof v.toArray === "function" && !ArrayBuffer.isView(v)) return v.toArray(); return v; }
 function __arr(n) { return new Float32Array(n); }
 function __copyOf(f) { const c = __arr(f.length); c.set(f); return c; }
 function __toArray(f) { const a = []; for (let i = 0; i < f.length; i++) a.push(f[i]); return a; }
@@ -33,7 +33,7 @@ class __Vector {
   get magnitude() { return this.length; } get dim() { return this.v.length; } get size() { return this.v.length; }
   get x() { return this.v[0]; } set x(n) { this.v[0] = n; } get y() { return this.v[1]; } set y(n) { this.v[1] = n; }
   get z() { return this.v[2]; } set z(n) { this.v[2] = n; } get w() { return this.v[3]; } set w(n) { this.v[3] = n; }
-  toArray() { return __toArray(this.v); } to_tuple() { return this.toArray(); } toJSON() { return this.toArray(); }
+  toArray() { return __toArray(this.v); } to_tuple() { return this.toArray(); } toJSON() { return this.toArray(); } slice(a, b) { return this.toArray().slice(a, b); } map(f) { return this.toArray().map(f); } forEach(f) { this.toArray().forEach(f); }
   toString() { return "Vector((" + this.toArray().join(", ") + "))"; } copy() { return new __Vector(this.v); }
   add(o) { const a = this.v, b = __seq(o), r = __arr(a.length); for (let i = 0; i < a.length; i++) r[i] = a[i] + b[i]; return new __Vector(r); }
   sub(o) { const a = this.v, b = __seq(o), r = __arr(a.length); for (let i = 0; i < a.length; i++) r[i] = a[i] - b[i]; return new __Vector(r); }
@@ -102,6 +102,7 @@ class __Matrix {
   static identity(n) { n = n === undefined ? 4 : n | 0; const m = __arr(n * n); for (let i = 0; i < n; i++) m[n * i + i] = 1; return __Matrix.of(m, n); }
   static Identity(n) { return __Matrix.identity(n); }
   get length() { return this.n; }
+  [Symbol.iterator]() { const rows = []; for (let r = 0; r < this.n; r++) rows.push(this.row(r)); return rows[Symbol.iterator](); }
   row(r) { const n = this.n, out = __arr(n); for (let c = 0; c < n; c++) out[c] = this.m[n * c + r]; return new __Vector(out); }
   col(c) { const n = this.n, out = __arr(n); for (let r = 0; r < n; r++) out[r] = this.m[n * c + r]; return new __Vector(out); }
   toArray() { const rows = []; for (let r = 0; r < this.n; r++) rows.push(this.row(r).toArray()); return rows; }
@@ -219,7 +220,7 @@ class __Quaternion {
   get length() { return 4; } get magnitude() { const q = this.q; return __f32(Math.sqrt(q[0] * q[0] + q[1] * q[1] + q[2] * q[2] + q[3] * q[3])); }
   get w() { return this.q[0]; } set w(n) { this.q[0] = n; } get x() { return this.q[1]; } set x(n) { this.q[1] = n; }
   get y() { return this.q[2]; } set y(n) { this.q[2] = n; } get z() { return this.q[3]; } set z(n) { this.q[3] = n; }
-  toArray() { return [this.q[0], this.q[1], this.q[2], this.q[3]]; } to_tuple() { return this.toArray(); }
+  toArray() { return [this.q[0], this.q[1], this.q[2], this.q[3]]; } to_tuple() { return this.toArray(); } slice(a, b) { return this.toArray().slice(a, b); } map(f) { return this.toArray().map(f); } forEach(f) { this.toArray().forEach(f); } [Symbol.iterator]() { return this.toArray()[Symbol.iterator](); }
   toJSON() { return this.toArray(); } toString() { return "Quaternion((" + this.toArray().join(", ") + "))"; } copy() { return new __Quaternion(this.q); }
   dot(o) { const a = this.q, b = __seq(o); return __f32(a[0] * b[0] + a[1] * b[1] + a[2] * b[2] + a[3] * b[3]); }
   normalized() { const q = this.q, l = Math.sqrt(q[0] * q[0] + q[1] * q[1] + q[2] * q[2] + q[3] * q[3]), r = __arr(4); for (let i = 0; i < 4; i++) r[i] = l === 0 ? q[i] : q[i] / l; return new __Quaternion(r); }
@@ -250,7 +251,7 @@ class __Euler {
     this.v = __arr(3); if (s !== undefined && s !== null) for (let i = 0; i < 3; i++) this.v[i] = s[i]; this.order = order || "XYZ";
   }
   get length() { return 3; } get x() { return this.v[0]; } set x(n) { this.v[0] = n; } get y() { return this.v[1]; } set y(n) { this.v[1] = n; } get z() { return this.v[2]; } set z(n) { this.v[2] = n; }
-  toArray() { return [this.v[0], this.v[1], this.v[2]]; } to_tuple() { return this.toArray(); }
+  toArray() { return [this.v[0], this.v[1], this.v[2]]; } to_tuple() { return this.toArray(); } slice(a, b) { return this.toArray().slice(a, b); } map(f) { return this.toArray().map(f); } forEach(f) { this.toArray().forEach(f); } [Symbol.iterator]() { return this.toArray()[Symbol.iterator](); }
   toJSON() { return this.toArray(); } toString() { return "Euler((" + this.toArray().join(", ") + "), '" + this.order + "')"; } copy() { return new __Euler(this.v, this.order); }
   to_matrix() { return __Matrix.of(__eul_to_m3(this.v, __ord(this.order)), 3); } to_quaternion() { return new __Quaternion(__eul_to_quat(this.v, __ord(this.order))); }
   rotate(other) { const q = other && other.to_quaternion ? other.to_quaternion() : new __Quaternion(__seq(other)), e = this.to_quaternion().mul(q).to_euler(this.order); this.v.set(e.v); return this; }
@@ -264,7 +265,7 @@ class __Color {
   set h(x) { const q = __rgb_to_hsv(this.c[0], this.c[1], this.c[2]); this.c.set(__hsv_to_rgb(x, q[1], q[2])); }
   set s(x) { const q = __rgb_to_hsv(this.c[0], this.c[1], this.c[2]); this.c.set(__hsv_to_rgb(q[0], x, q[2])); }
   set v(x) { const q = __rgb_to_hsv(this.c[0], this.c[1], this.c[2]); this.c.set(__hsv_to_rgb(q[0], q[1], x)); }
-  toArray() { return [this.c[0], this.c[1], this.c[2]]; } to_tuple() { return this.toArray(); } toJSON() { return this.toArray(); }
+  toArray() { return [this.c[0], this.c[1], this.c[2]]; } to_tuple() { return this.toArray(); } toJSON() { return this.toArray(); } slice(a, b) { return this.toArray().slice(a, b); } map(f) { return this.toArray().map(f); } forEach(f) { this.toArray().forEach(f); } [Symbol.iterator]() { return this.toArray()[Symbol.iterator](); }
   toString() { return "Color((" + this.toArray().join(", ") + "))"; } copy() { return new __Color(this.c); }
   from_srgb_to_scene_linear() { const f = (c) => __f32(c < 0.04045 ? c * (1 / 12.92) : Math.pow((c + 0.055) / 1.055, 2.4)); return new __Color([f(this.c[0]), f(this.c[1]), f(this.c[2])]); }
 }

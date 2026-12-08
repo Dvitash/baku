@@ -301,3 +301,102 @@ fn atomic_rollback_covers_idprops_bpy_ops_and_filepath() {
         let _ = std::fs::remove_dir_all(&dir);
     });
 }
+
+/// A rollback reopens a copy in the RAM directory; bpy.data.filepath must name the session's
+/// own file again (empty when it never opened one), the same after snapshot.restore.
+#[test]
+fn rollback_and_restore_keep_bpy_data_filepath() {
+    shared_engine(false, |eng| {
+        let mut s = Session::new(eng);
+        let dir = std::env::temp_dir().join(format!("ba-data-fp-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let file = dir.join("office.blend");
+        let path = file.to_string_lossy().to_string();
+
+        s.ok(
+            "script.run",
+            json!({"code": "const ob = D.objects.new('Box', null); C.scene.collection.objects.link(ob); ob.location = [1, 0, 0]; ob.keyframe_insert('location', 0, 1);"}),
+        );
+        s.ok("session.save", json!({"path": file}));
+        assert_eq!(s.state.filepath, path);
+        assert_eq!(
+            s.ok("script.run", json!({"code": "return D.filepath;"}))["result"],
+            json!(path)
+        );
+
+        // A thrown error rolls back to the pre-run copy.
+        let err = s
+            .call(
+                "script.run",
+                json!({"code": "D.objects['Box'].scale = [2, 2, 2]; throw new Error('boom');"}),
+            )
+            .unwrap_err();
+        assert_eq!(
+            err.details.as_ref().unwrap()["rolled_back"],
+            json!(true),
+            "{err:?}"
+        );
+        assert_eq!(
+            s.ok("script.run", json!({"code": "return D.filepath;"}))["result"],
+            json!(path),
+            "a throw rollback left D.filepath on the rollback copy"
+        );
+
+        // A property an F-curve animates, left overwritten, rolls back the same way.
+        let err = s
+            .call(
+                "script.run",
+                json!({"code": "D.objects['Box'].location.x = 9; return 'done';"}),
+            )
+            .unwrap_err();
+        let details = err.details.as_ref().expect("details");
+        assert_eq!(details["code"], json!("RNA_ANIMATED"), "{err:?}");
+        assert_eq!(details["rolled_back"], json!(true), "{err:?}");
+        assert_eq!(
+            s.ok("script.run", json!({"code": "return D.filepath;"}))["result"],
+            json!(path),
+            "an animated-write rollback left D.filepath on the rollback copy"
+        );
+
+        // snapshot.restore opens the snapshot's .blend but keeps the session's file.
+        s.ok(
+            "script.run",
+            json!({"code": "C.scene.collection.objects.link(D.objects.new('SnapBox', null));"}),
+        );
+        s.ok("snapshot.save", json!({"name": "base"}));
+        s.ok(
+            "script.run",
+            json!({"code": "D.objects['SnapBox'].location = [5, 5, 5];"}),
+        );
+        s.ok("snapshot.restore", json!({"name": "base"}));
+        assert_eq!(
+            s.ok(
+                "script.run",
+                json!({"code": "return [D.filepath, D.objects.get('SnapBox').location[0]];"})
+            )["result"],
+            json!([path, 0]),
+            "snapshot.restore left D.filepath on the snapshot file"
+        );
+
+        // With no file open, both keep an empty path.
+        s.ok("session.reset", json!({}));
+        assert_eq!(
+            s.ok("script.run", json!({"code": "return D.filepath;"}))["result"],
+            json!(""),
+            "session.reset left D.filepath"
+        );
+        s.ok(
+            "script.run",
+            json!({"code": "C.scene.collection.objects.link(D.objects.new('NoFile', null));"}),
+        );
+        s.ok("snapshot.save", json!({"name": "nofile"}));
+        s.ok("snapshot.restore", json!({"name": "nofile"}));
+        assert_eq!(
+            s.ok("script.run", json!({"code": "return D.filepath;"}))["result"],
+            json!(""),
+            "snapshot.restore set D.filepath with no file open"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    });
+}

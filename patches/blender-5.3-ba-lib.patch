@@ -709,10 +709,10 @@ index 75b66379..ed21b2d2 100644
          TARGETS blender_cpu_check
 diff --git a/source/creator/ba_shim.cc b/source/creator/ba_shim.cc
 new file mode 100644
-index 00000000..1e2dfbbf
+index 00000000..fb920f87
 --- /dev/null
 +++ b/source/creator/ba_shim.cc
-@@ -0,0 +1,2726 @@
+@@ -0,0 +1,2738 @@
 +/* SPDX-FileCopyrightText: 2026 blender-agent contributors
 + * SPDX-License-Identifier: GPL-3.0-or-later
 + */
@@ -2349,6 +2349,18 @@ index 00000000..1e2dfbbf
 +  return BA_OK;
 +}
 +
++/* Opening a copy (a snapshot, the pre-run rollback file) makes Blender report that copy's path.
++ * A caller that opened one to restore the scene in place puts back the session's own path. */
++BA_API int32_t ba_file_set_filepath(const char *path)
++{
++  bContext *C = require_ctx();
++  if (!C) return BA_ERR_NOT_INIT;
++  Main *bmain = CTX_data_main(C);
++  if (!bmain) return BA_ERR_NOT_INIT;
++  STRNCPY(bmain->filepath, path ? path : "");
++  return BA_OK;
++}
++
 +BA_API int32_t ba_custom_props_op_json(const char *op,
 +                                       const char *obj_name,
 +                                       const char *payload_json,
@@ -3441,10 +3453,10 @@ index 00000000..1e2dfbbf
 +}  // extern "C"
 diff --git a/source/creator/ba_shim.h b/source/creator/ba_shim.h
 new file mode 100644
-index 00000000..ff0d5170
+index 00000000..b667097e
 --- /dev/null
 +++ b/source/creator/ba_shim.h
-@@ -0,0 +1,299 @@
+@@ -0,0 +1,301 @@
 +/* SPDX-FileCopyrightText: 2026 blender-agent contributors
 + * SPDX-License-Identifier: GPL-3.0-or-later
 + *
@@ -3538,6 +3550,8 @@ index 00000000..ff0d5170
 +BA_API int32_t ba_file_reset(int32_t width, int32_t height, int32_t samples, int32_t fps);
 +BA_API int32_t ba_file_open(const char *filepath, int32_t allow_scripts, int32_t *out_object_count);
 +BA_API int32_t ba_file_save(const char *filepath, int32_t copy, int32_t compress, uint64_t *out_bytes);
++/* The .blend path the file reports (bpy.data.filepath), for reopening a copy in place. */
++BA_API int32_t ba_file_set_filepath(const char *path);
 +
 +/* --- Direct custom properties & UI metadata --- */
 +BA_API int32_t ba_custom_props_op_json(const char *op, const char *obj_name, const char *payload_json, char **out_json);
@@ -7748,10 +7762,10 @@ index 00000000..46cc2adf
 +}  // extern "C"
 diff --git a/source/creator/ba_shim_rna.cc b/source/creator/ba_shim_rna.cc
 new file mode 100644
-index 00000000..54a7f45e
+index 00000000..7a8f83e3
 --- /dev/null
 +++ b/source/creator/ba_shim_rna.cc
-@@ -0,0 +1,4135 @@
+@@ -0,0 +1,4174 @@
 +/* SPDX-FileCopyrightText: 2026 blender-agent contributors
 + * SPDX-License-Identifier: GPL-3.0-or-later
 + *
@@ -8049,13 +8063,44 @@ index 00000000..54a7f45e
 +    if (ELEM(t, PROP_BOOLEAN, PROP_INT, PROP_FLOAT) && RNA_property_array_check(prop)) {
 +      len = (flag & PROP_DYNAMIC) ? -1 : int(RNA_property_array_length(nullptr, prop));
 +    }
++    /* A fixed-length float array's math type, so the script side builds a Matrix, Euler,
++     * Quaternion, Color or Vector instead of a plain float list. Units live in the high bits of
++     * the subtype; masking them off makes the comparisons read as bpy's. */
++    int sub = 0;
++    if (t == PROP_FLOAT && len > 0) {
++      const int subtype = int(RNA_property_subtype(prop)) & 0xFFFF;
++      const auto is = [subtype](PropertySubType s) { return subtype == (int(s) & 0xFFFF); };
++      if (is(PROP_MATRIX) && (len == 9 || len == 16)) {
++        sub = 'm';
++      }
++      else if (is(PROP_EULER) && len == 3) {
++        sub = 'u';
++      }
++      else if (is(PROP_QUATERNION) && len == 4) {
++        sub = 'q';
++      }
++      else if ((is(PROP_COLOR) || is(PROP_COLOR_GAMMA)) && (len == 3 || len == 4)) {
++        sub = 'k';
++      }
++      else if ((is(PROP_TRANSLATION) || is(PROP_DIRECTION) || is(PROP_VELOCITY) ||
++                is(PROP_ACCELERATION) || is(PROP_XYZ) || is(PROP_XYZ_LENGTH) ||
++                is(PROP_COORDS)) &&
++               len >= 2 && len <= 4)
++      {
++        sub = 'v';
++      }
++    }
 +    ss << (first ? "" : ",") << "[" << json_escape(RNA_property_identifier(prop)) << ",\"" << kind
-+       << "\"," << len << "," << ((flag & PROP_EDITABLE) ? 0 : 1) << "]";
++       << "\"," << len << "," << ((flag & PROP_EDITABLE) ? 0 : 1);
++    if (sub != 0) {
++      ss << ",\"" << char(sub) << "\"";
++    }
++    ss << "]";
 +    first = false;
 +  }
 +  /* Functions: [name, [[parameter, required]...] (inputs), return kinds: one char per output in
-+   * declaration order (p pointer, a array, v value), "-" when there is no output, and several
-+   * chars for a multi-output function ("vaav": the call's result is a BA_RNA_TUPLE). */
++   * declaration order (p pointer, a array, m matrix, v value), "-" when there is no output, and
++   * several chars for a multi-output function ("vmmv": the call's result is a BA_RNA_TUPLE). */
 +  ss << "],\"funcs\":[";
 +  first = true;
 +  if (srna) {
@@ -8069,7 +8114,15 @@ index 00000000..54a7f45e
 +          const int pflag = RNA_parameter_flag(&parm);
 +          if (pflag & PARM_OUTPUT) {
 +            const PropertyType pt = RNA_property_type(&parm);
-+            ret += pt == PROP_POINTER ? 'p' : RNA_property_array_check(&parm) ? 'a' : 'v';
++            char out = pt == PROP_POINTER ? 'p' : RNA_property_array_check(&parm) ? 'a' : 'v';
++            /* A float array that is a matrix (ray_cast's hit matrix, convert_space) comes back as
++             * a Matrix, the shape its property has. */
++            if (out == 'a' &&
++                (int(RNA_property_subtype(&parm)) & 0xFFFF) == (int(PROP_MATRIX) & 0xFFFF))
++            {
++              out = 'm';
++            }
++            ret += out;
 +            continue;
 +          }
 +          ss << (pf ? "" : ",") << "[" << json_escape(RNA_property_identifier(&parm)) << ","
