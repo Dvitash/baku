@@ -517,3 +517,121 @@ fn dispatch_expands_home_for_every_path_parameter() {
         assert!(text.contains("~another-user/prog.js"), "{text}");
     });
 }
+
+/// A leading `//` is the open .blend's directory, as Blender reads it: the same one
+/// expansion point as `~`, so render.frame, asset.library and D.libraries.load all agree.
+/// With no .blend open or saved there is nothing to resolve against, and the error says so.
+#[test]
+fn dispatch_resolves_blender_relative_paths_against_the_saved_file() {
+    let probe = Probe::new();
+    let specs = SpecRegistry::load_all();
+    let handlers = HandlerRegistry::new();
+    shared_engine(false, move |engine| {
+        engine.file_reset(8, 8, 1, 24).expect("file_reset");
+        let mut state = SessionState::new("ba-tilde-relative");
+        let mut cfg = BaConfig::default();
+
+        macro_rules! ok {
+            ($cmd:expr, $params:expr) => {{
+                let params = $params;
+                handlers
+                    .dispatch($cmd, &params, engine, &mut state, &mut cfg, &specs)
+                    .unwrap_or_else(|error| panic!("{}", shown($cmd, &params, &error)))
+            }};
+        }
+        macro_rules! failed {
+            ($cmd:expr, $params:expr) => {{
+                let params = $params;
+                match handlers.dispatch($cmd, &params, engine, &mut state, &mut cfg, &specs) {
+                    Ok(value) => panic!("{} {params} unexpectedly succeeded: {value}", $cmd),
+                    Err(error) => shown($cmd, &params, &error),
+                }
+            }};
+        }
+
+        // An unsaved scene has no directory for //.
+        let frame = json!({
+            "engine": "CYCLES", "width": 8, "height": 8, "samples": 1, "frame": 1,
+            "path": "//frames/frame.png"
+        });
+        let text = failed!("render.frame", frame.clone());
+        assert!(
+            text.contains("Cannot resolve Blender-relative path '//frames/frame.png'"),
+            "{text}"
+        );
+        assert!(
+            text.contains("no .blend file is open or saved yet"),
+            "{text}"
+        );
+
+        // Save a scene, then // is beside it.
+        ok!(
+            "script.run",
+            json!({"code": "const me = D.meshes.new('RelMe'); me.from_pydata([[-1,-1,0],[1,-1,0],[1,1,0],[-1,1,0]], [], [[0,1,2,3]]); const ob = D.objects.new('RelOb', me); C.scene.collection.objects.link(ob); const cam = D.objects.new('RelCam', D.cameras.new('RelCam')); C.scene.collection.objects.link(cam); cam.location = [0,0,4]; C.scene.camera = cam; return 1;"})
+        );
+        fs::create_dir_all(probe.abs("scene")).unwrap();
+        let saved = ok!(
+            "session.save",
+            json!({"path": probe.tilde("scene/main.blend")})
+        );
+        assert_eq!(saved["path"], json!(probe.home("scene/main.blend")));
+
+        let rendered = ok!("render.frame", frame);
+        assert_eq!(
+            rendered["path"],
+            json!(probe.home("scene/frames/frame.png")),
+            "// is the saved .blend's directory"
+        );
+        assert!(probe.abs("scene/frames/frame.png").is_file());
+
+        // asset.library resolves // before the handler checks the file.
+        let text = failed!("asset.library", json!({"path": "//lib/missing.blend"}));
+        assert!(
+            text.contains(&probe.home("scene/lib/missing.blend")),
+            "the error names the resolved path: {text}"
+        );
+        assert!(!text.contains("//lib"), "no raw // is left: {text}");
+
+        // A library beside the scene lists through //.
+        let saved = ok!(
+            "session.save",
+            json!({"path": probe.tilde("scene/lib.blend")})
+        );
+        assert_eq!(saved["path"], json!(probe.home("scene/lib.blend")));
+        ok!(
+            "session.save",
+            json!({"path": probe.tilde("scene/main.blend")})
+        );
+        let listed = ok!("asset.library", json!({"path": "//lib.blend"}));
+        assert_eq!(
+            listed["path"],
+            json!(probe.home("scene/lib.blend")),
+            "{listed}"
+        );
+
+        // D.libraries.load('//../...') walks up from the scene's directory, as Blender does.
+        ok!(
+            "script.run",
+            json!({"code": "const me = D.meshes.new('PropMe'); me.from_pydata([[0,0,0],[1,0,0],[0,1,0]], [], [[0,1,2]]); const c = D.collections.new('Wardrobe'); C.scene.collection.children.link(c); c.objects.link(D.objects.new('Prop', me)); return 1;"})
+        );
+        ok!(
+            "session.save",
+            json!({"path": probe.tilde("wardrobe.blend")})
+        );
+        ok!(
+            "session.save",
+            json!({"path": probe.tilde("scene/main.blend")})
+        );
+        let loaded = ok!(
+            "script.run",
+            json!({"code": "const got = D.libraries.load('//../wardrobe.blend', {collections: ['Wardrobe'], link: true}); return [got.path, got.link, got.collections.map((c) => c.name)];"})
+        );
+        assert_eq!(
+            loaded["result"][0],
+            json!(probe.home("wardrobe.blend")),
+            "the library path is resolved: {loaded}"
+        );
+        assert_eq!(loaded["result"][1], json!(true), "{loaded}");
+        assert_eq!(loaded["result"][2], json!(["Wardrobe"]), "{loaded}");
+    });
+}

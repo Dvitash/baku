@@ -1,6 +1,10 @@
 blender-agent (ba): reference
 
-Never write a .js file (not even in /tmp or a scratchpad) or reopen a source .blend twice: pipe inline via ba --session <name> script - <<'EOF' and edit the live session or saved .blend.
+No builder scripts that build or replay a scene from scratch; put reusable helper functions in an ESM .js module loaded through module_paths (--module_paths DIR; import { spin } from './helpers.js' and const { spin } = await import('./helpers.js') both resolve through it) and apply them to the open saved scene.
+  helpers/spin.js: export function spin(ob, deg) { ob.rotation_euler.z = deg * Math.PI / 180; }
+  ba --session s1 script - --module_paths ./helpers <<'EOF'
+  import { spin } from './helpers.js'; spin(D.objects.get('Hero'), 90);
+Never reopen a source .blend twice: pipe inline and edit the live session or saved .blend.
 
 Model
   One warm Blender 5.3 per named session, started by the first call. Same names, params,
@@ -9,6 +13,8 @@ Model
   The saved .blend is the source of truth: open a look once, append and pose, save, render,
   inspect the images; every later turn edits the live session (or opens the saved .blend),
   saves, renders. Build and edit with bpy-identical JavaScript in script.run; no Python.
+  After a ba update: session.save, then ba daemon restart --session <name> (or session.shutdown);
+  a stale daemon reports daemon_stale in every result.
 
 Code Mode route (CLI, first-class)
 ```js
@@ -31,12 +37,14 @@ for (const p of out.files.filter(f => /\.(png|jpe?g)$/i.test(f))) {
 }
 return out;
 ```
-  `script -` reads the run from stdin; out.files holds the images.
+  `script -` reads the run from stdin; out.files holds the images. The heredoc's EOF must be
+  alone on its own line, with no `; cmd` or `&& cmd` after it.
   MCP: `tools.ba.script_run({code: inputs.js})` — inline code is the one taught way; `path`
   only for an existing file or ESM module.
 
 The loop
   open   session.open {path} | session.reset {width, height, fps}
+         read C.scene and D.* after session.open: references from before it are stale (RNA_REMOVED)
   read   scene.inspect (counts, collections, cameras, lights, markers/shots, actions and ranges,
          armatures and controls, anchors, libraries; type_filter, name_prefix, limit or
          include_bounds: true narrow to rows without detail: true);
@@ -63,6 +71,8 @@ Trusting edits
   override or param key).
   Read on open, or when session.info's file: {size, mtime} changed. After a successful edit do
   not re-read: inspect images.
+  A read-only run leaves the scene and the saved .blend untouched: return the data directly,
+  never throw to probe (snapshot.save/snapshot.restore when a probe makes temporary objects).
 
 Actions, slots, keys
   ob.animation_data_create();
@@ -97,18 +107,25 @@ Blender 5.3 itself
   Color, Emission Strength (default 0). A polymorphic node repeats a name: set
   mix.data_type = 'RGBA', then mix.inputs.get('A') / .get('B') / outputs.get('Result') give the
   enabled socket (A_Color, B_Color, Result_Color); .get('A_Color') is null.
-  matrix_world: stale after location, rotation or scale writes until C.view_layer.update().
+  matrix_world: stale after location, rotation or scale writes until C.view_layer.update();
+  re-call C.evaluated_depsgraph_get() after it (or use C.view_layer.depsgraph).
   EEVEE refraction (glass, water): material.use_raytrace_refraction and
   C.scene.eevee.use_raytracing both on; either off renders the surface black.
   drivers: expression ≤ 255 bytes, simple only (Python auto-exec off); drivers.new makes an
   AVERAGE driver that ignores it until driver.type = 'SCRIPTED'.
   whole-number ID props: JS 0.0 === 0 creates an IDP_INT; initialize a float rig control
   non-integer, or check id_properties_ui.
+  Geometry Nodes modifier inputs: mod.properties.inputs[sock.identifier].value (and .type /
+  .attribute_name); the 4.x alias mod['Socket_2'] is gone in 5.3.
+  compositor Image Coordinates and Image Info return constant defaults unless linked into their
+  Image input (also flagged in problems).
 
 bpy to JS (same spelling otherwise: coll['name'], coll[0], ob['prop'], bpy.ops.x.y(...))
   bpy.data / bpy.context   D / C
   coll.get(name)           for keys that may clash with collection methods (keys, get, find,
                            new, length), which win; a missing key is undefined
+  identity                 same handle, same JS object: ob === D.objects.get(ob.name);
+                           compare .name across reloads
   temp_override(...)       2nd arg {active_object | object, selected_objects}; mode rejected,
                            use bpy.ops.object.mode_set
   no overloading           v.add(u), v.sub(u), v.mul(s), v.dot(u), v.cross(u), m.matmul(n),
@@ -123,6 +140,7 @@ bpy to JS (same spelling otherwise: coll['name'], coll[0], ob['prop'], bpy.ops.x
   f(k=v)                   f({k: v}): {index: 0, frame: 10}
   multiple outputs         JS array: const [hit, loc, norm, idx, ob, mat] = C.scene.ray_cast()
   ob.typo = v              an ID property, refused near a property name
+  ob.keys()                custom-property names (Object.keys(ob) is empty)
   del ob['k']              ob['k'] = null
   ob['k'] = 2.0            new property INT; an existing FLOAT stays FLOAT
   ctrl['k'] = v            auto-tags the owner for drivers

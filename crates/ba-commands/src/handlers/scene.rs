@@ -1379,7 +1379,7 @@ pub(crate) fn push_health_issues(_engine: &BlenderEngine, issues: &mut Vec<Value
             (
                 "compositor_unbound",
                 format!(
-                    "Compositor node tree '{name}' has nodes but no scene effect uses it, so                      renders skip it"
+                    "Compositor node tree '{name}' has nodes but no scene effect uses it, so renders skip it"
                 ),
                 json!({"node_group": name}),
             )
@@ -1397,6 +1397,23 @@ pub(crate) fn push_health_issues(_engine: &BlenderEngine, issues: &mut Vec<Value
             issue["fix_hint"] = json!(format!(
                 "Set {params} on the scene from script.run (the D/C binding), then run scene.validate."
             ));
+        }
+    }
+    for item in health_items(health, "compositor_unlinked_image") {
+        let (tree, node, idname) = (s(item, "tree"), s(item, "node"), s(item, "idname"));
+        push_issue(
+            issues,
+            "warning",
+            "compositor_unlinked_image_input",
+            Some(&node),
+            format!(
+                "Compositor node '{node}' ({idname}) in tree '{tree}' has no Image input linked; outputs are flat constants"
+            ),
+        );
+        if let Some(issue) = issues.last_mut() {
+            issue["fix_hint"] = json!(
+                "Link Render Layers (or an Image) into the node's Image input in script.run, then run scene.validate."
+            );
         }
     }
     for item in health_items(health, "zero_scale") {

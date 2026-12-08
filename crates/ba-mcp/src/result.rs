@@ -5,7 +5,8 @@
 //! and the same JSON as text, plus an image block for commands that render. A
 //! failed call returns `isError: true` with the error as `structuredContent`
 //! ([`error_value`]) and as text: a line that leads with the stable code, then the
-//! error JSON on a second line.
+//! error JSON on a second line. A daemon built from another commit adds one
+//! `daemon_stale:` line after the text, never to `structuredContent`.
 //!
 //! The text stays complete because clients differ in what they pass on: OpenCode's
 //! direct MCP tools show the model only the text blocks, and its code mode hands a
@@ -44,6 +45,66 @@ pub fn tool_result(spec: &CommandSpec, result: &Value) -> Value {
         content.push(image);
     }
     json!({"content": content, "structuredContent": structured, "isError": false})
+}
+
+/// The `daemon_stale` object when the daemon that answered is not this CLI's build.
+///
+/// `None` for a daemon that predates the protocol's `build` field counts as stale, as does any
+/// other commit; a matching build returns `None` so normal output is unchanged.
+pub fn daemon_stale(daemon: Option<&str>, cli: &str, session: &str) -> Option<Value> {
+    if daemon == Some(cli) {
+        return None;
+    }
+    Some(json!({
+        "daemon": daemon.unwrap_or("unknown"),
+        "cli": cli,
+        "hint": format!(
+            "Session '{session}' is running an older daemon build; save and run: ba daemon restart --session {session}"
+        ),
+    }))
+}
+
+/// [`daemon_stale`] as a one-line notice for text output.
+pub fn daemon_stale_line(daemon: Option<&str>, cli: &str, session: &str) -> Option<String> {
+    daemon_stale(daemon, cli, session).map(|notice| {
+        format!(
+            "daemon_stale: {}",
+            notice["hint"].as_str().unwrap_or_default()
+        )
+    })
+}
+
+/// Inserts `daemon_stale` into a JSON object result; a scalar result is left alone. The exit
+/// status is never changed: a stale daemon is reported, not treated as a failure.
+pub fn attach_daemon_stale(value: &mut Value, daemon: Option<&str>, cli: &str, session: &str) {
+    let Some(notice) = daemon_stale(daemon, cli, session) else {
+        return;
+    };
+    if let Some(object) = value.as_object_mut() {
+        object.insert("daemon_stale".to_string(), notice);
+    }
+}
+
+/// Appends the non-blocking daemon build notice to a tool result's text block; the
+/// `structuredContent` is untouched, so strict output schemas still validate.
+pub fn attach_daemon_stale_notice(
+    tool: &mut Value,
+    daemon: Option<&str>,
+    cli: &str,
+    session: &str,
+) {
+    let Some(line) = daemon_stale_line(daemon, cli, session) else {
+        return;
+    };
+    if let Some(Value::String(text)) = tool
+        .get_mut("content")
+        .and_then(Value::as_array_mut)
+        .and_then(|content| content.first_mut())
+        .and_then(|block| block.get_mut("text"))
+    {
+        text.push('\n');
+        text.push_str(&line);
+    }
 }
 
 /// Removes the CLI-only `cli` line of every ready-to-send `{command, params, cli}` object (a

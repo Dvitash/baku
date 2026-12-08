@@ -251,9 +251,9 @@ pub fn specs() -> Vec<CommandSpec> {
             name: "camera.fit".into(),
             category: "camera".into(),
             summary: "Computes the camera distance or focal length that frames objects at a target fill, at one frame or over a frame range. Use camera.project to check a framing without changing it.".into(),
-            description: "Keeps the camera's direction.\nWidth share = group width / frame width; height share = group height / frame height.\nlens mode zooms around the principal point; requires the whole group in front of the camera.\nOver a range each frame is measured through that frame's camera; a range spanning several marker cameras is refused.".into(),
-            side_effects: "With apply=true, the camera object's world transform (distance) or its camera data lens/ortho_scale (lens).".into(),
-            cost_hint: "Cheap; grows with the number of frames, and with exact in distance mode.".into(),
+            description: "Keeps the camera's direction.\nWidth share = group width / frame width; height share = group height / frame height.\nlens mode zooms around the principal point and requires the whole group in front of the camera; on an orthographic camera with center it also shifts the camera sideways to centre the group, keeping its angle.\nAn omitted mode is distance, or lens for an orthographic camera.\nOver a range each frame is measured through that frame's camera; a range spanning several marker cameras is refused.".into(),
+            side_effects: "With apply=true, the camera object's world transform (distance, and an orthographic lens fit that centres) or its camera data lens/ortho_scale (lens).".into(),
+            cost_hint: "Cheap; grows with the number of frames, and with exact (re-measured per candidate position).".into(),
             params_schema: json!({
                 "type": "object",
                 "properties": {
@@ -263,8 +263,8 @@ pub fn specs() -> Vec<CommandSpec> {
                     "fill": {"type": "number", "exclusiveMinimum": 0.0, "maximum": 10.0, "default": 0.8, "description": "Target share of the frame along fill_axis."},
                     "fill_axis": {"type": "string", "enum": ["max", "width", "height"], "default": "max", "description": "Whether fill measures the width share, the height share, or the larger of the two."},
                     "fill_mode": {"type": "string", "enum": ["union", "min_frame"], "default": "union", "description": "Over a frame range: union fits the union of all frames to fill; min_frame makes every frame reach at least fill while the union stays in frame."},
-                    "mode": {"type": "string", "enum": ["distance", "lens"], "default": "distance", "description": "distance moves the camera, perspective cameras only; lens changes the focal length, or ortho_scale for orthographic cameras."},
-                    "center": {"type": "boolean", "default": true, "description": "distance mode: also move sideways to centre the group in the frame; false dollies along the current view axis only."},
+                    "mode": {"type": "string", "enum": ["distance", "lens"], "description": "distance moves the camera, perspective cameras only; lens changes the focal length, or ortho_scale for orthographic cameras. Omitted: distance, or lens for an orthographic camera."},
+                    "center": {"type": "boolean", "default": true, "description": "Also move sideways to centre the group in the frame (distance mode, and lens mode on an orthographic camera); false keeps the camera stationary and only changes the fitted value."},
                     "frame": {"type": "integer", "description": "Frame at which objects and camera are evaluated. Defaults to the current frame."},
                     "frame_start": {"type": "integer", "description": "First frame of a range to fit one camera across. Defaults to the scene start when only frame_end is given."},
                     "frame_end": {"type": "integer", "description": "Last frame of the range. Defaults to the scene end when only frame_start is given."},
@@ -291,7 +291,7 @@ pub fn specs() -> Vec<CommandSpec> {
                     "converged": {"type": "boolean", "description": "Target fill and centring reached; false when the distance solve did not converge, or when min_frame could not reach fill without pushing the group out of frame."},
                     "before": fit_state(),
                     "after": fit_state(),
-                    "warnings": {"type": "array", "items": {"type": "string"}, "description": "Names the F-curves or drivers setting a fitted channel (location for distance, lens or ortho_scale for lens), whose animated value replaces the fit at the next frame change, and reports min_frame falling short of fill; emitted on a dry run too."},
+                    "warnings": {"type": "array", "items": {"type": "string"}, "description": "Names the F-curves or drivers setting a fitted channel (location for distance, lens or ortho_scale for lens, and location too when an orthographic lens fit centres), whose animated value replaces the fit at the next frame change, and reports min_frame falling short of fill; emitted on a dry run too."},
                     "per_frame": {
                         "type": "array",
                         "description": "Present for several frames: the framing after the fit at each frame.",

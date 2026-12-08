@@ -137,10 +137,15 @@ fn with_deprecations(mut resp: Response, warnings: &[String]) -> Response {
     resp
 }
 
+/// The build id stamped on every outgoing response (clients report a mismatch, never block).
+fn build() -> &'static str {
+    env!("BA_BUILD_COMMIT")
+}
+
 fn respond(id: Option<String>, result: Result<Value, CommandError>, started: Instant) -> Response {
     match result {
-        Ok(value) => Response::ok(id, value, ms(started)),
-        Err(error) => Response::err(id, error.to_body(), ms(started)),
+        Ok(value) => Response::ok(id, value, ms(started)).with_build(build()),
+        Err(error) => Response::err(id, error.to_body(), ms(started)).with_build(build()),
     }
 }
 
@@ -224,7 +229,7 @@ fn connection_loop(
             {
                 let error =
                     CommandError::new(ErrorCode::ParseError, format!("Invalid request: {error}"));
-                let resp = Response::err(None, error.to_body(), 0.0);
+                let resp = Response::err(None, error.to_body(), 0.0).with_build(build());
                 let _ = write_frame(&mut writer, &resp);
                 break;
             }
@@ -243,7 +248,8 @@ fn connection_loop(
                 .with_hint(
                     "Pass the token the daemon was started with (--token or BLENDER_AGENT_TOKEN).",
                 );
-            let resp = Response::err(request_id.clone(), error.to_body(), ms(started));
+            let resp =
+                Response::err(request_id.clone(), error.to_body(), ms(started)).with_build(build());
             if write_frame(&mut writer, &resp).is_err() {
                 break;
             }
@@ -263,7 +269,8 @@ fn connection_loop(
                     "Run `ba describe {}` to see the parameter names.",
                     req.cmd
                 ));
-                let resp = Response::err(request_id.clone(), error.to_body(), ms(started));
+                let resp = Response::err(request_id.clone(), error.to_body(), ms(started))
+                    .with_build(build());
                 if write_frame(&mut writer, &resp).is_err() {
                     break;
                 }
@@ -314,7 +321,7 @@ fn connection_loop(
             .is_err()
         {
             let error = CommandError::new(ErrorCode::InternalError, "daemon actor is not running");
-            let resp = Response::err(request_id, error.to_body(), ms(started));
+            let resp = Response::err(request_id, error.to_body(), ms(started)).with_build(build());
             let _ = write_frame(&mut writer, &resp);
             break;
         }
@@ -322,7 +329,7 @@ fn connection_loop(
             Ok(resp) => {
                 // The command ran: the idle window starts when the work finished.
                 shared.touch();
-                let resp = with_deprecations(resp, &deprecations);
+                let resp = with_deprecations(resp, &deprecations).with_build(build());
                 if write_frame(&mut writer, &resp).is_err() {
                     break;
                 }
@@ -335,7 +342,8 @@ fn connection_loop(
                 .with_hint(
                     "The session may have shut down; start it again with 'ba daemon start'.",
                 );
-                let resp = Response::err(request_id, error.to_body(), ms(started));
+                let resp =
+                    Response::err(request_id, error.to_body(), ms(started)).with_build(build());
                 let _ = write_frame(&mut writer, &resp);
                 break;
             }
@@ -387,7 +395,7 @@ fn validate_job_params(cmd: &str, params: &Value) -> Result<(), CommandError> {
 fn job_control(req: &Request, started: Instant) -> Response {
     let params = request_params(req);
     if let Err(error) = validate_job_params(&req.cmd, &params) {
-        return Response::err(req.id.clone(), error.to_body(), ms(started));
+        return Response::err(req.id.clone(), error.to_body(), ms(started)).with_build(build());
     }
     let result = match req.cmd.as_str() {
         "job.list" => cmd_jobs::list_jobs(&params),
@@ -424,7 +432,9 @@ fn control_plane(
         _ => None,
     };
     if let Err(error) = validate_job_params(&req.cmd, &params) {
-        return Some(Response::err(req.id.clone(), error.to_body(), ms(started)));
+        return Some(
+            Response::err(req.id.clone(), error.to_body(), ms(started)).with_build(build()),
+        );
     }
     let result = match (req.cmd.as_str(), config) {
         ("session.ping", _) => Ok(json!({
@@ -460,7 +470,7 @@ fn submit_job(
     started: Instant,
 ) -> Response {
     if let Err(error) = validate_job_params(&req.cmd, &request_params(req)) {
-        return Response::err(req.id.clone(), error.to_body(), ms(started));
+        return Response::err(req.id.clone(), error.to_body(), ms(started)).with_build(build());
     }
     let cmd = req.cmd.clone();
     let kind = match cmd.as_str() {
@@ -504,7 +514,8 @@ fn submit_job(
             .with_details(json!({"job_id": record.id}))
             .to_body(),
             ms(started),
-        );
+        )
+        .with_build(build());
     }
     Response::ok(
         req.id.clone(),
@@ -521,6 +532,7 @@ fn submit_job(
         }),
         ms(started),
     )
+    .with_build(build())
 }
 
 /// `job.wait`: optionally stream ProgressEvent frames, then the final response.
@@ -534,7 +546,7 @@ fn handle_job_wait(
     if let Err(error) = validate_job_params(&req.cmd, &params) {
         return write_frame(
             stream,
-            &Response::err(req.id.clone(), error.to_body(), ms(started)),
+            &Response::err(req.id.clone(), error.to_body(), ms(started)).with_build(build()),
         );
     }
     let job_id = match cmd_jobs::job_id_param(&params) {
@@ -542,7 +554,7 @@ fn handle_job_wait(
         Err(error) => {
             return write_frame(
                 stream,
-                &Response::err(req.id.clone(), error.to_body(), ms(started)),
+                &Response::err(req.id.clone(), error.to_body(), ms(started)).with_build(build()),
             );
         }
     };
@@ -556,13 +568,13 @@ fn handle_job_wait(
             .with_hint("Jobs only exist inside ba-daemon.");
         return write_frame(
             stream,
-            &Response::err(req.id.clone(), error.to_body(), ms(started)),
+            &Response::err(req.id.clone(), error.to_body(), ms(started)).with_build(build()),
         );
     };
     if let Err(error) = backend.status(&job_id) {
         return write_frame(
             stream,
-            &Response::err(req.id.clone(), error.to_body(), ms(started)),
+            &Response::err(req.id.clone(), error.to_body(), ms(started)).with_build(build()),
         );
     }
     if !stream_progress {
@@ -630,7 +642,7 @@ fn handle_job_wait(
             );
         }
     }
-    let resp = Response::ok(req.id.clone(), view, ms(started));
+    let resp = Response::ok(req.id.clone(), view, ms(started)).with_build(build());
     write_frame(stream, &with_deprecations(resp, deprecations))
 }
 

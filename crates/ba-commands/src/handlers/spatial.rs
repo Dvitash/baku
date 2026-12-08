@@ -1834,7 +1834,17 @@ pub fn handle_fit(ctx: &mut CommandContext<'_>, params: &Value) -> Result<Value,
     let fill = params.get("fill").and_then(Value::as_f64).unwrap_or(0.8);
     let axis = FillAxis::parse(params)?;
     let fill_mode = FillMode::parse(params)?;
-    let lens_mode = params.get("mode").and_then(Value::as_str) == Some("lens");
+    // None: distance for a perspective camera, lens for an orthographic one (decided below).
+    let mode = match params.get("mode").and_then(Value::as_str) {
+        None => None,
+        Some("distance") => Some(false),
+        Some("lens") => Some(true),
+        Some(other) => {
+            return Err(validation(format!(
+                "mode must be distance or lens (got '{other}')"
+            )));
+        }
+    };
     let center = params
         .get("center")
         .and_then(Value::as_bool)
@@ -1870,23 +1880,67 @@ pub fn handle_fit(ctx: &mut CommandContext<'_>, params: &Value) -> Result<Value,
         cam.get_or_insert_with(|| c.clone());
     }
     let cam = cam.ok_or_else(|| validation("no frames to evaluate"))?;
+    // An orthographic camera cannot frame by distance, so an omitted mode means lens there.
+    let lens_mode = mode.unwrap_or(!cam.perspective());
     let exact = bool_param(params, "exact")
         && g.frames
             .iter()
             .any(|f| f.objects.iter().any(|o| o.exact.is_some()));
-    let (before, before_frames) = fit_measure(&g.frames, [0.0; 3], 1.0, exact);
+    let (before, _before_frames) = fit_measure(&g.frames, [0.0; 3], 1.0, exact);
 
     let (fitted, converged, after, per_frame) = if lens_mode {
         // A zoom scales every frame's extent about the principal point, so one factor fits
         // the union exactly (exact silhouettes too: they are measured as view ratios); min_frame
         // zooms until the smallest frame reaches fill, at most until the union meets an edge.
+        // An orthographic zoom keeps the camera where it is, so centring shifts it sideways
+        // first (direction unchanged: an isometric/diorama angle stays), in scene units equal
+        // to the union's frame midpoint distance from the axes.
+        let centre_ortho = center && !cam.perspective();
+        let shift = if centre_ortho {
+            let Some(bounds) = before
+                .bounds
+                .filter(|_| !before.near_clipped && !before.behind)
+            else {
+                return Err(CommandError::new(
+                    ErrorCode::InvalidState,
+                    "The objects are not entirely in front of the camera, so a lens change cannot frame them",
+                )
+                .with_hint("Aim the camera at the objects first, or use mode \"distance\" on a perspective camera."));
+            };
+            let [x0, x1, y0, y1] = cam.plane;
+            let (cu, cv) = cam.to_frame(0.0, 0.0);
+            let dx = ((bounds[0] + bounds[2]) * 0.5 - cu) * (x1 - x0);
+            let dy = ((bounds[1] + bounds[3]) * 0.5 - cv) * (y1 - y0);
+            let right = normalize(column(&cam.matrix, 0));
+            let up = normalize(column(&cam.matrix, 1));
+            add(scale(right, dx), scale(up, dy))
+        } else {
+            [0.0; 3]
+        };
+        // Exact extents come from the shim in camera space, so they are re-measured from the
+        // shifted camera rather than translated after the fact.
+        let remeasure = |offset: V3| -> Result<Vec<Frame>, CommandError> {
+            if !exact {
+                return Ok(Vec::new());
+            }
+            let mut p = payload.clone();
+            p.insert("camera".into(), json!(camera));
+            p.insert("camera_offset".into(), json!(offset));
+            Ok(gather(ctx.engine, Value::Object(p))?.frames)
+        };
+        let shifted_cam = cam.moved_to(add(cam.location(), shift));
+        let (aligned, aligned_frames) = if exact {
+            fit_measure(&remeasure(shift)?, [0.0; 3], 1.0, true)
+        } else {
+            fit_measure(&g.frames, shift, 1.0, false)
+        };
         let current = match fill_mode {
-            FillMode::Union => before.bounds.map(|b| axis.extent(b)),
-            FillMode::MinFrame => least_extent(axis, &before_frames)
-                .zip(before.bounds)
-                .map(|(least, b)| least.max(fill / in_frame_zoom(&cam, b))),
+            FillMode::Union => aligned.bounds.map(|b| axis.extent(b)),
+            FillMode::MinFrame => least_extent(axis, &aligned_frames)
+                .zip(aligned.bounds)
+                .map(|(least, b)| least.max(fill / in_frame_zoom(&shifted_cam, b))),
         }
-        .filter(|e| *e > EPS && !before.near_clipped && !before.behind);
+        .filter(|e| *e > EPS && !aligned.near_clipped && !aligned.behind);
         let Some(current) = current else {
             return Err(CommandError::new(
                 ErrorCode::InvalidState,
@@ -1895,8 +1949,12 @@ pub fn handle_fit(ctx: &mut CommandContext<'_>, params: &Value) -> Result<Value,
             .with_hint("Use mode \"distance\" (moves the camera along its view axis) or aim the camera at the objects first."));
         };
         let k = fill / current;
-        let (after, per_frame) = fit_measure(&g.frames, [0.0; 3], k, exact);
-        (cam.zoomed(k), true, after, per_frame)
+        let (after, per_frame) = if exact {
+            fit_measure(&remeasure(shift)?, [0.0; 3], k, true)
+        } else {
+            fit_measure(&g.frames, shift, k, false)
+        };
+        (shifted_cam.zoomed(k), true, after, per_frame)
     } else {
         if !cam.perspective() {
             return Err(CommandError::new(
@@ -1959,25 +2017,34 @@ pub fn handle_fit(ctx: &mut CommandContext<'_>, params: &Value) -> Result<Value,
 
     // Animation re-evaluates fitted channels on the next frame change, replacing the fit.
     let key = rna_key(&camera);
-    let fitted_prop = match (lens_mode, cam.perspective()) {
-        (false, _) => "location",
-        (true, true) => "lens",
-        (true, false) => "ortho_scale",
+    let fitted_props: Vec<&str> = match (lens_mode, cam.perspective()) {
+        (false, _) => vec!["location"],
+        (true, true) => vec!["lens"],
+        // An orthographic lens fit that centres writes the location too.
+        (true, false) if center => vec!["ortho_scale", "location"],
+        (true, false) => vec!["ortho_scale"],
     };
-    let mut animated = animated_channels(
-        ctx.engine,
-        &key,
-        &[fitted_prop, &format!("data.{fitted_prop}")],
-    );
+    let data_props: Vec<String> = fitted_props.iter().map(|p| format!("data.{p}")).collect();
+    let mut paths: Vec<&str> = fitted_props.clone();
+    paths.extend(data_props.iter().map(String::as_str));
+    let mut animated = animated_channels(ctx.engine, &key, &paths);
     if lens_mode {
         animated.extend(animated_channels(
             ctx.engine,
             &format!("{key}.data"),
-            &[fitted_prop],
+            &fitted_props,
         ));
     }
     if apply {
         if lens_mode {
+            if !cam.perspective() && center {
+                ctx.engine
+                    .rna_set_f32_array(
+                        &format!("{key}.matrix_world"),
+                        &matrix_to_rna(fitted.matrix),
+                    )
+                    .map_err(shim_err)?;
+            }
             let (prop, value) = if cam.perspective() {
                 ("lens", fitted.lens)
             } else {
@@ -2012,8 +2079,10 @@ pub fn handle_fit(ctx: &mut CommandContext<'_>, params: &Value) -> Result<Value,
     });
     let mut warnings = Vec::new();
     if !animated.is_empty() {
+        let names = fitted_props.join(" and ");
+        let verb = if fitted_props.len() > 1 { "are" } else { "is" };
         warnings.push(format!(
-            "Camera '{camera}' {fitted_prop} is animated ({}): the next frame change re-evaluates it and loses the fit. Key the fitted value at the frames you need, or remove the animation.",
+            "Camera '{camera}' {names} {verb} animated ({}): the next frame change re-evaluates it and loses the fit. Key the fitted value at the frames you need, or remove the animation.",
             animated.join(", ")
         ));
     }

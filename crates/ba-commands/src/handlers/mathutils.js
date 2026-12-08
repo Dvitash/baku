@@ -110,6 +110,7 @@ class __Matrix {
   toString() { return "Matrix(" + JSON.stringify(this.toArray()) + ")"; } copy() { return __Matrix.of(__copyOf(this.m), this.n); }
   get translation() { const n = this.n, m = this.m; return n < 4 ? new __Vector([0, 0, 0]) : new __Vector([m[12], m[13], m[14]]); }
   to_translation() { return this.translation; }
+  get median_scale() { return Math.pow(Math.abs((this.n === 4 ? this.to_3x3() : this).determinant()), 1 / 3); }
   to_scale() { return this.decompose()[2]; }
   set translation(v) { if (this.n < 4) throw new Error("mathutils: Matrix.translation needs a 4x4 matrix"); const t = __seq(v), m = this.m; m[12] = t[0]; m[13] = t[1]; m[14] = t[2]; }
   transposed() { const n = this.n, a = this.m, r = __arr(n * n); for (let c = 0; c < n; c++) for (let row = 0; row < n; row++) r[n * row + c] = a[n * c + row]; return __Matrix.of(r, n); }
@@ -327,7 +328,18 @@ for (let i = 0; i < 4; i++) {
   Object.defineProperty(__Euler.prototype, i, { configurable: true, get() { return this.v[i]; }, set(n) { this.v[i] = n; } });
   Object.defineProperty(__Color.prototype, i, { configurable: true, get() { return this.c[i]; }, set(n) { this.c[i] = n; } });
 }
-for (let i = 0; i < 4; i++) Object.defineProperty(__Matrix.prototype, i, { configurable: true, get() { return i < this.n ? this.row(i) : undefined; }, set(v) { const n = this.n; for (let c = 0; c < n; c++) this.m[n * c + i] = v[c]; } });
+class __MatrixRow {
+  constructor(m, r) { this.m = m; this.r = r; }
+  get length() { return this.m.n; }
+  toArray() { const n = this.m.n, out = []; for (let c = 0; c < n; c++) out.push(this.m.m[n * c + this.r]); return out; }
+  to_tuple() { return this.toArray(); } toJSON() { return this.toArray(); } slice(a, b) { return this.toArray().slice(a, b); } map(f) { return this.toArray().map(f); } forEach(f) { this.toArray().forEach(f); } join(s) { return this.toArray().join(s); }
+  toString() { return "Vector((" + this.toArray().join(", ") + "))"; }
+  [Symbol.iterator]() { return this.toArray()[Symbol.iterator](); }
+  copy() { return new __Vector(this); } add(o) { return new __Vector(this).add(o); } sub(o) { return new __Vector(this).sub(o); } mul(s) { return new __Vector(this).mul(s); } dot(o) { return new __Vector(this).dot(o); } cross(o) { return new __Vector(this).cross(o); } normalized() { return new __Vector(this).normalized(); }
+}
+for (let c = 0; c < 4; c++) Object.defineProperty(__MatrixRow.prototype, c, { configurable: true, get() { return this.m.m[this.m.n * c + this.r]; }, set(v) { this.m.m[this.m.n * c + this.r] = v; } });
+[["x", 0], ["y", 1], ["z", 2], ["w", 3]].forEach(([k, c]) => Object.defineProperty(__MatrixRow.prototype, k, { configurable: true, get() { return this.m.m[this.m.n * c + this.r]; }, set(v) { this.m.m[this.m.n * c + this.r] = v; } }));
+for (let i = 0; i < 4; i++) Object.defineProperty(__Matrix.prototype, i, { configurable: true, get() { return i < this.n ? new __MatrixRow(this, i) : undefined; }, set(v) { const n = this.n; for (let c = 0; c < n; c++) this.m[n * c + i] = v[c]; } });
 /* Inside script.run the VM's globals are host globals: program identifiers resolve through
  * them, not through the JavaScript global object. Standalone (node) keeps globalThis. */
 if (typeof __rna === "object" && __rna !== null && typeof __rna.global === "function") {

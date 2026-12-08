@@ -687,7 +687,8 @@ pub fn control(
     // The actor runs config commands without HandlerRegistry::dispatch, so a path value
     // (~/cache, ~/gpu-slot, ~/modules) expands here exactly as it does there.
     let mut params = params.clone();
-    crate::expand_path_params(cmd, &mut params);
+    crate::expand_path_params(cmd, &mut params, "")
+        .expect("config paths never resolve against a .blend");
     Some(match cmd {
         "config.get" => handle_get(ctx, &params),
         "config.set" => handle_set(ctx, &params),

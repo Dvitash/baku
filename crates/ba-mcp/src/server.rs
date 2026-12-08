@@ -6,7 +6,8 @@ use crate::jsonrpc::{
     result_response, valid_request_id,
 };
 use crate::result::{
-    error_catalog, error_value, tool_error_result, tool_result, tool_text, validation_error,
+    attach_daemon_stale_notice, error_catalog, error_value, tool_error_result, tool_result,
+    tool_text, validation_error,
 };
 use crate::tools::{
     DESCRIBE_TOOL, MAX_TOOL_NAME_LEN, SESSION_TOOL, ToolIndex, check_session_name, describe_value,
@@ -382,6 +383,13 @@ impl McpServer {
         Ok(json!({"tools": tools}))
     }
 
+    /// The session this server drives, for build-mismatch notices.
+    fn current_session(&self) -> &str {
+        self.sessions
+            .as_ref()
+            .map_or("<unknown>", |sessions| sessions.current.as_str())
+    }
+
     fn call_tool(&mut self, params: Value) -> Result<Value, ProtocolError> {
         let object = match params {
             Value::Object(object) => object,
@@ -454,7 +462,17 @@ impl McpServer {
             _ => self.client.call(&command, arguments),
         };
         match outcome {
-            Ok(result) => Ok(tool_result(&spec, &result)),
+            Ok(result) => {
+                let build = self.client.daemon_build();
+                let mut tool = tool_result(&spec, &result);
+                attach_daemon_stale_notice(
+                    &mut tool,
+                    build.as_deref(),
+                    env!("BA_BUILD_COMMIT"),
+                    self.current_session(),
+                );
+                Ok(tool)
+            }
             Err(error) => {
                 let error = self.job_elsewhere(&spec.name, job_id, error);
                 Ok(tool_error_result(&error, Some(&spec.name)))

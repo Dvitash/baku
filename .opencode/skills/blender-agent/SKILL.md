@@ -5,12 +5,25 @@ description: Drive Blender 5.3 through blender-agent (ba) — open a .blend once
 
 # blender-agent
 
-Never write a `.js` file (not even in `/tmp` or a scratchpad) or reopen a source `.blend` twice: pipe inline via `ba --session <name> script - <<'EOF'` and edit the live session or saved `.blend`.
+No builder scripts that build or replay a scene from scratch; put reusable helper functions in an ESM `.js` module loaded through `module_paths` (`--module_paths DIR`) and apply them to the open saved scene.
+
+```
+helpers/spin.js: export function spin(ob, deg) { ob.rotation_euler.z = deg * Math.PI / 180; }
+ba --session s1 script - --module_paths ./helpers <<'EOF'
+import { spin } from './helpers.js'; spin(D.objects.get('Hero'), 90);
+```
+
+Both `import { spin } from './helpers.js'` and `const { spin } = await import('./helpers.js')` resolve through `module_paths`.
+
+Never reopen a source `.blend` twice: pipe inline via `ba --session <name> script - <<'EOF'` and edit the live session or saved `.blend`.
 
 `ba guide` is the reference; `ba describe <command>` and `ba search <words>` look commands up.
 The saved .blend is the source of truth: open a look once, append and pose, `session.save`,
 render, inspect the images; every later turn edits the live session (or reopens the saved
 .blend), saves, renders again.
+
+After a `ba` update: `session.save`, then `ba daemon restart --session <name>` (or
+`session.shutdown`); a stale daemon reports `daemon_stale` in every result.
 
 ## Every turn: Code Mode, CLI route
 
@@ -36,13 +49,16 @@ return out;
 ```
 
 `script -` reads the run from stdin; `out.files` holds the images — read them and judge the
-picture, never to confirm an edit landed.
+picture, never to confirm an edit landed. The heredoc's `EOF` must be alone on its own line,
+with no `; cmd` or `&& cmd` after it.
 MCP: `tools.ba.script_run({code: inputs.js})` — inline code is the one taught way; `path` only
 for an existing file or ESM module.
 
 ## Order of work
 
-  1 open    session.open {path}; session.reset {width, height, fps} for an empty scene
+  1 open    session.open {path}; session.reset {width, height, fps} for an empty scene —
+            read C.scene and D.* after session.open: references from before it are stale
+            (RNA_REMOVED)
   2 read    scene.inspect (counts, collections, cameras, lights, markers/shots, actions and
             ranges, armatures and controls, anchors, libraries; type_filter, name_prefix, limit
             or include_bounds: true narrow to rows without detail: true);
@@ -61,7 +77,9 @@ for an existing file or ESM module.
             encode_mp4 is a string path, not a bool
 
 Read on open, or when session.info's file: {size, mtime} changed. After a successful edit do
-not re-read. Every command but job.* takes background: true at the top level (CLI/MCP) and
+not re-read. A read-only run leaves the scene and the saved .blend untouched: return the data
+directly, never throw to probe (`snapshot.save`/`snapshot.restore` when a probe makes
+temporary objects). Every command but job.* takes background: true at the top level (CLI/MCP) and
 returns a job_id; inside script.run it is refused (VALIDATION_ERROR). job.wait blocks — never
 sleep or poll. Stop what you started: session.shutdown {} (no name param).
 
@@ -113,13 +131,18 @@ Hide over time with hide_render (what renders obey) or hide_viewport, never scal
   Color, Emission Strength (default 0). A polymorphic node repeats a name: set
   mix.data_type = 'RGBA', then mix.inputs.get('A') / .get('B') / outputs.get('Result') give the
   enabled socket (A_Color, B_Color, Result_Color); .get('A_Color') is null.
-  matrix_world: stale after location, rotation or scale writes until C.view_layer.update().
+  matrix_world: stale after location, rotation or scale writes until C.view_layer.update();
+  re-call C.evaluated_depsgraph_get() after it (or use C.view_layer.depsgraph).
   EEVEE refraction (glass, water): material.use_raytrace_refraction and
   C.scene.eevee.use_raytracing both on; either off renders the surface black.
   drivers: expression ≤ 255 bytes, simple only (Python auto-exec off); drivers.new makes an
   AVERAGE driver that ignores it until driver.type = 'SCRIPTED'.
   whole-number ID props: JS 0.0 === 0 creates an IDP_INT; initialize a float rig control
   non-integer, or check id_properties_ui.
+  Geometry Nodes modifier inputs: mod.properties.inputs[sock.identifier].value (and .type /
+  .attribute_name); the 4.x alias mod['Socket_2'] is gone in 5.3.
+  compositor Image Coordinates and Image Info return constant defaults unless linked into their
+  Image input (also flagged in `problems`).
 
 ## bpy to JS essentials
 
@@ -129,6 +152,8 @@ Hide over time with hide_render (what renders obey) or hide_viewport, never scal
                            call them without new (a wrapper is a plain function, and the VM
                            rejects new on those)
   coll.get(name)           collection methods win (keys, get, find, new, length)
+  identity                 same handle, same JS object (ob === C.active_object); compare
+                           .name across reloads
   temp_override(...)       2nd arg {active_object | object, selected_objects}; mode rejected
   ob.matrix_world          Matrix, as pbone.matrix and bone.matrix_local: m[r][c],
                            .translation, .to_euler(), .decompose(), .inverted()
@@ -137,6 +162,7 @@ Hide over time with hide_render (what renders obey) or hide_viewport, never scal
   foreach_get/_set         typed arrays (fast path) or plain JS arrays, on vertices, UVs, shape
                            keys, Image.pixels, fcurve.keyframe_points
   bulk.*                   bulk.mesh_upload, bulk.vertex_groups
+  ob.keys()                custom-property names (`Object.keys(ob)` is empty)
   ob['k'] = 2.0            new property INT; an existing FLOAT stays FLOAT
   ctrl['k'] = v            auto-tags the owner for drivers
   CLI flags                snake_case as in the schema (--module_paths, --tile_width)

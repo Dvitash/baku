@@ -3453,10 +3453,10 @@ index 00000000..fb920f87
 +}  // extern "C"
 diff --git a/source/creator/ba_shim.h b/source/creator/ba_shim.h
 new file mode 100644
-index 00000000..b667097e
+index 00000000..d0344d13
 --- /dev/null
 +++ b/source/creator/ba_shim.h
-@@ -0,0 +1,301 @@
+@@ -0,0 +1,306 @@
 +/* SPDX-FileCopyrightText: 2026 blender-agent contributors
 + * SPDX-License-Identifier: GPL-3.0-or-later
 + *
@@ -3674,15 +3674,16 @@ index 00000000..b667097e
 +BA_API int32_t ba_rna_begin(void);
 +BA_API int32_t ba_rna_end(int32_t *out_mutated);
 +/* Returns 1 when RNA writes happened since the last call (the scene is then marked changed).
-+ * scene_changed: something outside the binding changed the scene, so every handle is checked
-+ * again before its next use. */
++ * scene_changed: 0 nothing, 1 something outside the binding changed the scene (every handle is
++ * checked again before its next use), 2 the file's Main was replaced (session.open, session.reset
++ * or snapshot.restore), so handles into the old file report RNA_REMOVED as stale. */
 +BA_API int32_t ba_rna_invalidate(int32_t scene_changed);
 +/* root 0 = BlendData (bpy.data), 1 = Context (bpy.context). */
 +BA_API int32_t ba_rna_root(int32_t root, double *out_handle);
 +/* The kind of the last ba_rna_* failure: RNA_REMOVED, RNA_READ_ONLY, RNA_TYPE, RNA_CALL,
 + * RNA_DENIED, RNA_THREAD, RNA_INVALID, RNA_VALUE (NaN/Infinity), RNA_RANGE (outside the hard
-+ * range), RNA_LINKED (a linked node socket), RNA_DRIVEN (a property a driver owns), RNA_ANIMATED
-+ * (a property an F-curve still animates). */
++ * range), RNA_INDEX (outside a collection's items), RNA_LINKED (a linked node socket), RNA_DRIVEN
++ * (a property a driver owns), RNA_ANIMATED (a property an F-curve still animates). */
 +BA_API const char *ba_rna_error_code(void);
 +BA_API int32_t ba_rna_type_json(uint32_t type, const char **out_json);
 +BA_API int32_t ba_rna_get(uint64_t handle, uint32_t prop, BaRnaValue *out);
@@ -3693,6 +3694,10 @@ index 00000000..b667097e
 +/* By name when name is non-null, else by index (negative from the end); -1 when missing. */
 +BA_API int32_t ba_rna_coll_get(uint64_t handle, int32_t index, const char *name, double *out_handle);
 +BA_API int32_t ba_rna_coll_items(uint64_t handle, const double **out_items, int32_t *out_len);
++/* bpy's coll[index] = value: a data-block (or null) into an item, through the collection's assign
++ * callback (mesh.materials[0] = mat); negative index counts from the end. Collections without one
++ * (mesh.vertices, ...) are changed through their functions instead. */
++BA_API int32_t ba_rna_coll_set_item(uint64_t handle, int32_t index, const BaRnaValue *value);
 +/* Positional arguments in parameter order (BA_RNA_UNSET = not given); the first output in out. */
 +BA_API int32_t ba_rna_call(
 +    uint64_t handle, uint32_t func, const BaRnaValue *args, uint32_t num_args, BaRnaValue *out);
@@ -5881,10 +5886,10 @@ index 00000000..1330dc5e
 +}  // extern "C"
 diff --git a/source/creator/ba_shim_health.cc b/source/creator/ba_shim_health.cc
 new file mode 100644
-index 00000000..5c040e03
+index 00000000..04079b86
 --- /dev/null
 +++ b/source/creator/ba_shim_health.cc
-@@ -0,0 +1,532 @@
+@@ -0,0 +1,612 @@
 +/* SPDX-FileCopyrightText: 2026 blender-agent contributors
 + * SPDX-License-Identifier: GPL-3.0-or-later */
 +
@@ -5898,6 +5903,7 @@ index 00000000..5c040e03
 +#include "ba_shim_internal.hh"
 +
 +#include <algorithm>
++#include <set>
 +#include <sys/stat.h>
 +
 +#include "MEM_guardedalloc.h"
@@ -5923,6 +5929,7 @@ index 00000000..5c040e03
 +#include "BKE_layer.hh"
 +#include "BKE_lib_id.hh"
 +#include "BKE_material.hh"
++#include "BKE_node_runtime.hh"
 +#include "BKE_object.hh"
 +
 +#include "DEG_depsgraph.hh"
@@ -6284,6 +6291,84 @@ index 00000000..5c040e03
 +    }
 +  }
 +  out.append_int("compositor_total", total);
++
++  /* CompositorNodeImageCoordinates and CompositorNodeImageInfo have a value-less Image input
++   * (hide_value): when unlinked while an output is used, Blender outputs flat constant defaults
++   * (0, 0), silently flattening grain/vignette effects. */
++  auto unlinked = out.append_array("compositor_unlinked_image");
++  int64_t unlinked_total = 0;
++  std::set<const bNodeTree *> visited;
++  auto socket_linked = [](const bNodeTree &nt, const bNodeSocket *sock) {
++    bool has_used = false;
++    for (const bNodeLink &link : nt.links) {
++      if (link.is_used() && (link.fromsock == sock || link.tosock == sock)) {
++        has_used = true;
++        break;
++      }
++    }
++    return has_used && sock->is_logically_linked();
++  };
++  auto scan_tree = [&](auto &self, const bNodeTree &nt) -> void {
++    if (!visited.insert(&nt).second) {
++      return;
++    }
++    nt.ensure_topology_cache();
++    for (const bNode &node : nt.nodes) {
++      if (node.is_muted()) {
++        continue;
++      }
++      if (node.id && GS(node.id->name) == ID_NT) {
++        self(self, *reinterpret_cast<const bNodeTree *>(node.id));
++      }
++      if (std::strcmp(node.idname, "CompositorNodeImageCoordinates") != 0 &&
++          std::strcmp(node.idname, "CompositorNodeImageInfo") != 0)
++      {
++        continue;
++      }
++      const bNodeSocket *image = nullptr;
++      for (const bNodeSocket &sock : node.inputs) {
++        if (std::strcmp(sock.name, "Image") == 0) {
++          image = &sock;
++          break;
++        }
++      }
++      if (!image || socket_linked(nt, image)) {
++        continue;
++      }
++      bool output_linked = false;
++      for (const bNodeSocket &sock : node.outputs) {
++        if (socket_linked(nt, &sock)) {
++          output_linked = true;
++          break;
++        }
++      }
++      if (!output_linked) {
++        continue;
++      }
++      if (limit == 0 || unlinked_total < limit) {
++        auto d = unlinked->append_dict();
++        d->append_str("tree", nt.id.name + 2);
++        d->append_str("node", node.name);
++        d->append_str("idname", node.idname);
++      }
++      unlinked_total++;
++    }
++  };
++  if (scene->r.scemode & R_DOCOMP) {
++    for (const SceneCompositorEffect &effect : scene->compositor_effects) {
++      if (effect.node_group &&
++          bke::compositor::is_effect_enabled(effect, bke::compositor::ExecutionMode::Render))
++      {
++        scan_tree(scan_tree, *effect.node_group);
++      }
++    }
++    /* 5.3's deprecated field: loading a file moves it onto compositor_effects, but a scene built
++     * in memory (an old script) can still use it. */
++    DNA_DEPRECATED_IGNORE(if (scene->compositing_node_group) {
++      scan_tree(scan_tree, *scene->compositing_node_group);
++    })
++  }
++  out.append_int("compositor_unlinked_image_total", unlinked_total);
 +}
 +
 +/* Datablock count per bpy.data collection name (non-empty ones only; UI datablocks skipped). */
@@ -7762,10 +7847,10 @@ index 00000000..46cc2adf
 +}  // extern "C"
 diff --git a/source/creator/ba_shim_rna.cc b/source/creator/ba_shim_rna.cc
 new file mode 100644
-index 00000000..7a8f83e3
+index 00000000..417d1031
 --- /dev/null
 +++ b/source/creator/ba_shim_rna.cc
-@@ -0,0 +1,4174 @@
+@@ -0,0 +1,4361 @@
 +/* SPDX-FileCopyrightText: 2026 blender-agent contributors
 + * SPDX-License-Identifier: GPL-3.0-or-later
 + *
@@ -7814,6 +7899,7 @@ index 00000000..7a8f83e3
 +#include "BKE_idtype.hh"
 +#include "BKE_lib_id.hh"
 +#include "BKE_lib_query.hh"
++#include "BKE_library.hh"
 +#include "BKE_nla.hh"
 +#include "BKE_object_types.hh"
 +#include "BKE_report.hh"
@@ -7824,6 +7910,7 @@ index 00000000..7a8f83e3
 +#include "RNA_enum_types.hh"
 +#include "RNA_path.hh"
 +#include "RNA_prototypes.hh"
++#include "intern/rna_internal_types.hh"
 +
 +namespace blender {
 +bContext *ba_creator_context();
@@ -7844,6 +7931,8 @@ index 00000000..7a8f83e3
 +  ID *owner = nullptr;
 +  uint32_t owner_uid = 0;
 +  uint32_t epoch = 0;
++  /** g_file_epoch when made: a handle from a replaced file (session.open and friends) is stale. */
++  uint32_t file_epoch = 0;
 +  /** How to derive it again: root kind (parent < 0), or parent + property / collection key. */
 +  int64_t parent = -1;
 +  PropertyRNA *via = nullptr;
@@ -7876,6 +7965,9 @@ index 00000000..7a8f83e3
 +std::unordered_map<StructRNA *, uint32_t> g_coll_types;
 +uint32_t g_epoch = 1;
 +uint32_t g_id_epoch = 1;
++/** Bumped when the file's Main is replaced (session.open, session.reset, snapshot.restore): handles
++ * into the old file then say so instead of "has been removed". */
++uint32_t g_file_epoch = 1;
 +uint32_t g_live_epoch = 0;
 +/** g_epoch when the live set was last rebuilt: an ID missing from it is looked for once per epoch. */
 +uint32_t g_live_seen = 0;
@@ -7977,6 +8069,44 @@ index 00000000..7a8f83e3
 +    chain.insert(chain.begin(), s);
 +  }
 +  return chain;
++}
++
++/** A function output parameter's kind char: p pointer, v scalar value, a other array, m matrix,
++ * V vector, u Euler, q Quaternion, k Color. The script side wraps V/u/q/k/m in their mathutils
++ * type, so closest_point_on_mesh's location is a Vector as in bpy. */
++char output_kind(PropertyRNA *parm)
++{
++  if (RNA_property_type(parm) == PROP_POINTER) {
++    return 'p';
++  }
++  if (!RNA_property_array_check(parm)) {
++    return 'v';
++  }
++  /* The units live in the subtype's high bits; masking them off makes the comparisons read as
++   * bpy's. A dynamic array has no fixed length to tell a Vector from an arbitrary array. */
++  const int subtype = int(RNA_property_subtype(parm)) & 0xFFFF;
++  const auto is = [subtype](PropertySubType s) { return subtype == (int(s) & 0xFFFF); };
++  const int len = (RNA_property_flag(parm) & PROP_DYNAMIC) ? 0 :
++                                                             RNA_property_array_length(nullptr, parm);
++  if (is(PROP_MATRIX)) {
++    return 'm';
++  }
++  if (is(PROP_EULER) && len == 3) {
++    return 'u';
++  }
++  if (is(PROP_QUATERNION) && len == 4) {
++    return 'q';
++  }
++  if ((is(PROP_COLOR) || is(PROP_COLOR_GAMMA)) && (len == 3 || len == 4)) {
++    return 'k';
++  }
++  if ((is(PROP_TRANSLATION) || is(PROP_DIRECTION) || is(PROP_VELOCITY) || is(PROP_ACCELERATION) ||
++       is(PROP_XYZ) || is(PROP_XYZ_LENGTH) || is(PROP_COORDS)) &&
++      len >= 2 && len <= 4)
++  {
++    return 'V';
++  }
++  return 'a';
 +}
 +
 +uint32_t type_id(StructRNA *srna, bool coll, PointerRNA *owner, PropertyRNA *coll_prop)
@@ -8099,8 +8229,9 @@ index 00000000..7a8f83e3
 +    first = false;
 +  }
 +  /* Functions: [name, [[parameter, required]...] (inputs), return kinds: one char per output in
-+   * declaration order (p pointer, a array, m matrix, v value), "-" when there is no output, and
-+   * several chars for a multi-output function ("vmmv": the call's result is a BA_RNA_TUPLE). */
++   * declaration order (p pointer, v value, a array, m matrix, V vector, u Euler, q Quaternion,
++   * k Color), "-" when there is no output, and several chars for a multi-output function
++   * ("bVVivp": the call's result is a BA_RNA_TUPLE). */
 +  ss << "],\"funcs\":[";
 +  first = true;
 +  if (srna) {
@@ -8113,16 +8244,7 @@ index 00000000..7a8f83e3
 +        for (PropertyRNA &parm : *RNA_function_defined_parameters(func.get())) {
 +          const int pflag = RNA_parameter_flag(&parm);
 +          if (pflag & PARM_OUTPUT) {
-+            const PropertyType pt = RNA_property_type(&parm);
-+            char out = pt == PROP_POINTER ? 'p' : RNA_property_array_check(&parm) ? 'a' : 'v';
-+            /* A float array that is a matrix (ray_cast's hit matrix, convert_space) comes back as
-+             * a Matrix, the shape its property has. */
-+            if (out == 'a' &&
-+                (int(RNA_property_subtype(&parm)) & 0xFFFF) == (int(PROP_MATRIX) & 0xFFFF))
-+            {
-+              out = 'm';
-+            }
-+            ret += out;
++            ret += output_kind(&parm);
 +            continue;
 +          }
 +          ss << (pf ? "" : ",") << "[" << json_escape(RNA_property_identifier(&parm)) << ","
@@ -8256,6 +8378,7 @@ index 00000000..7a8f83e3
 +    }
 +  }
 +  h.epoch = g_epoch;
++  h.file_epoch = g_file_epoch;
 +  h.type = h.ptr.type;
 +  g_handles.push_back(std::move(h));
 +  g_reuse[key] = g_handles.size() - 1;
@@ -8315,7 +8438,10 @@ index 00000000..7a8f83e3
 +/** A collection item with a name keeps it, to be found again when its collection is reallocated. */
 +void name_item(Handle &item)
 +{
-+  if (!item.name.empty() || is_main_id(item.ptr) || !RNA_struct_name_property(item.ptr.type)) {
++  /* An empty slot (a null material in mesh.materials) has no type. */
++  if (!item.name.empty() || !item.ptr.type || is_main_id(item.ptr) ||
++      !RNA_struct_name_property(item.ptr.type))
++  {
 +    return;
 +  }
 +  if (char *name = RNA_struct_name_get_alloc(&item.ptr, nullptr, 0, nullptr)) {
@@ -8350,7 +8476,15 @@ index 00000000..7a8f83e3
 +  auto removed = [&]() -> Handle * {
 +    h = &g_handles[hi];
 +    h->dead = true;
-+    fail_code("RNA_REMOVED", "StructRNA of type " + type_name(*h) + " has been removed");
++    if (h->file_epoch != g_file_epoch) {
++      fail_code("RNA_REMOVED",
++                "StructRNA of type " + type_name(*h) +
++                    " is stale: session.open or session.reset replaced the file; re-read C.scene "
++                    "/ D.* after opening");
++    }
++    else {
++      fail_code("RNA_REMOVED", "StructRNA of type " + type_name(*h) + " has been removed");
++    }
 +    return nullptr;
 +  };
 +  if (h->dead) {
@@ -8465,9 +8599,17 @@ index 00000000..7a8f83e3
 +      }
 +    }
 +    else {
-+      fail_code("RNA_REMOVED",
-+                "StructRNA of type " + type_name(*h) +
-+                " may have moved since the last RNA function call; get it again from its owner");
++      if (h->file_epoch != g_file_epoch) {
++        fail_code("RNA_REMOVED",
++                  "StructRNA of type " + type_name(*h) +
++                      " is stale: session.open or session.reset replaced the file; re-read "
++                      "C.scene / D.* after opening");
++      }
++      else {
++        fail_code("RNA_REMOVED",
++                  "StructRNA of type " + type_name(*h) +
++                  " may have moved since the last RNA function call; get it again from its owner");
++      }
 +      return nullptr;
 +    }
 +    h->ptr = np;
@@ -9778,6 +9920,7 @@ index 00000000..7a8f83e3
 +  g_live_epoch = 0;
 +  g_epoch++;
 +  g_id_epoch++;
++  g_file_epoch++;
 +  g_mutated = false;
 +  g_tuple_vals.clear();
 +  g_tuple_strs.clear();
@@ -9811,6 +9954,11 @@ index 00000000..7a8f83e3
 +  if (scene_changed) {
 +    g_epoch++;
 +    g_id_epoch++;
++    if (scene_changed >= 2) {
++      /* session.open / session.reset / snapshot.restore replaced Main: handles into the old file
++       * cannot be derived again and must say so. */
++      g_file_epoch++;
++    }
 +  }
 +  const bool mutated = g_mutated;
 +  if (mutated) {
@@ -9958,7 +10106,9 @@ index 00000000..7a8f83e3
 +    }
 +    found = RNA_property_collection_lookup_int(&h->ptr, h->coll, index, &np);
 +  }
-+  if (!found || !np.data) {
++  /* An empty collision slot (a null material in mesh.materials) has data but no type; bpy
++   * reads it as None, not a struct. */
++  if (!found || !np.data || !np.type) {
 +    *out_handle = -1;
 +    return BA_OK;
 +  }
@@ -9986,6 +10136,11 @@ index 00000000..7a8f83e3
 +  RNA_PROP_END;
 +  g_arr.clear();
 +  for (size_t i = 0; i < items.size(); i++) {
++    /* An empty slot (a null material) keeps its index and reads as None. */
++    if (!items[i].data || !items[i].type) {
++      g_arr.push_back(-1.0);
++      continue;
++    }
 +    Handle item = make_handle(items[i], int64_t(handle));
 +    item.index = int32_t(i);
 +    name_item(item);
@@ -9993,6 +10148,101 @@ index 00000000..7a8f83e3
 +  }
 +  *out_items = g_arr.data();
 +  *out_len = int32_t(g_arr.size());
++  return BA_OK;
++}
++
++/** bpy's bpy_prop_collection[key] = value (pyrna_prop_collection_ass_subscript_int): the value's
++ * type is checked, then the collection's assign callback places it at the index. A collection
++ * without one (mesh.vertices, ...) is changed through its functions instead. */
++BA_API int32_t ba_rna_coll_set_item(uint64_t handle, int32_t index, const BaRnaValue *value)
++{
++  bContext *C = require_ctx();
++  if (!C) {
++    return BA_ERR_NOT_INIT;
++  }
++  Handle *h = coll_handle(handle);
++  if (!h) {
++    return BA_ERR_INVALID_STATE;
++  }
++  const std::string label = type_name(*h) + "." + RNA_property_identifier(h->coll);
++  /* Collection properties never carry PROP_EDITABLE: rna_define.cc sets it only on scalar and
++   * pointer properties, so RNA_property_editable is false for every collection and bpy's
++   * pyrna_prop_collection_ass_subscript_int never consults it (bpy_rna.cc). A linked data-block
++   * is still read-only, as for any other write. */
++  if (h->readonly || denied_write(h->ptr.type) ||
++      (h->ptr.owner_id && !ID_IS_EDITABLE(h->ptr.owner_id)))
++  {
++    fail_code("RNA_READ_ONLY", label + " is read-only");
++    return BA_ERR_INVALID_STATE;
++  }
++  /* CollectionPropertyRNA holds the assignint callback RNA_property_collection_assign_int uses;
++   * the property is a collection property, so it is a real property (never a raw id-property). */
++  CollectionPropertyRNA *cprop = reinterpret_cast<CollectionPropertyRNA *>(h->coll);
++  if (cprop->assignint == nullptr) {
++    fail_code("RNA_TYPE",
++              label +
++                  ": does not support index assignment; collections are changed through their "
++                  "functions");
++    return BA_ERR_INVALID_ARG;
++  }
++  const int len = RNA_property_collection_length(&h->ptr, h->coll);
++  const int orig_index = index;
++  if (index < 0) {
++    /* As Python: a negative index counts from the end (bpy_rna.cc's ABS_INDEX macro). */
++    index += len;
++  }
++  if (index < 0 || index >= len) {
++    fail_code("RNA_INDEX",
++              label + ": index " + std::to_string(orig_index) + " out of range (length " +
++                  std::to_string(len) + ")");
++    return BA_ERR_INVALID_ARG;
++  }
++  StructRNA *item_type = RNA_property_pointer_type(&h->ptr, h->coll);
++  PointerRNA assign_ptr{};
++  if (value->tag == BA_RNA_NONE) {
++    if (RNA_property_flag(h->coll) & PROP_NEVER_NULL) {
++      fail_code("RNA_TYPE", label + ": does not accept null");
++      return BA_ERR_INVALID_ARG;
++    }
++  }
++  else if (value->tag == BA_RNA_HANDLE) {
++    Handle *src = handle_arg(*value, item_type, label);
++    if (!src) {
++      return BA_ERR_INVALID_ARG;
++    }
++    const std::string src_type = type_name(*src);
++    assign_ptr = src->ptr;
++    /* handle_arg resolved a handle, so the vector may have grown: re-fetch ours. */
++    h = &g_handles[handle];
++    if (assign_ptr.data && assign_ptr.type && RNA_struct_is_ID(assign_ptr.type)) {
++      const ID *id = static_cast<const ID *>(assign_ptr.data);
++      if (outside_main(id)) {
++        fail_code("RNA_TYPE",
++                  label + ": " + src_type +
++                      " is evaluated, temporary or embedded data, not a data-block of this file; "
++                      "assign the original instead");
++        return BA_ERR_INVALID_ARG;
++      }
++    }
++  }
++  else {
++    fail_code("RNA_TYPE",
++              label + ": expected a " +
++                  std::string(item_type ? RNA_struct_identifier(item_type) : "struct") +
++                  " or null");
++    return BA_ERR_INVALID_ARG;
++  }
++  if (!RNA_property_collection_assign_int(&h->ptr, h->coll, index, &assign_ptr)) {
++    fail_code("RNA_CALL", label + ": assignment at index " + std::to_string(index) + " failed");
++    return BA_ERR_INVALID_ARG;
++  }
++  RNA_property_update(C, &h->ptr, h->coll);
++  if (h->ptr.owner_id) {
++    DEG_id_tag_update(h->ptr.owner_id,
++                      ID_RECALC_PARAMETERS | ID_RECALC_GEOMETRY | ID_RECALC_SYNC_TO_EVAL);
++  }
++  g_mutated = true;
++  g_epoch++;
 +  return BA_OK;
 +}
 +
@@ -10532,6 +10782,22 @@ index 00000000..7a8f83e3
 +  return BA_OK;
 +}
 +
++/** Blender 5.3 removed NodesModifier's 4.x ID-property alias for Geometry Nodes inputs
++ * (mod["Socket_2"]); point at the real, per-identifier inputs instead. */
++static bool nodes_modifier_idprop(const Handle &h,
++                                 const PointerRNA &ptr,
++                                 const char *key,
++                                 const char *op)
++{
++  if (!ptr.type || !RNA_struct_is_a(ptr.type, RNA_NodesModifier)) {
++    return false;
++  }
++  fail(type_name(h) + "['" + key + "']" + op +
++       ": NodesModifier does not support ID properties in Blender 5.3; use "
++       "mod.properties.inputs.<identifier>.value (and .type / .attribute_name)");
++  return true;
++}
++
 +/** bpy's struct[key]: the ID property named key, as a value; NONE when there is none. */
 +BA_API int32_t ba_rna_idprop_get(uint64_t handle, const char *key, BaRnaValue *out)
 +{
@@ -10541,6 +10807,9 @@ index 00000000..7a8f83e3
 +    return BA_ERR_INVALID_STATE;
 +  }
 +  PointerRNA ptr = target_ptr(*h);
++  if (nodes_modifier_idprop(*h, ptr, key, "")) {
++    return BA_ERR_INVALID_ARG;
++  }
 +  if (!ptr.type || !RNA_struct_idprops_check(ptr.type)) {
 +    return BA_OK;
 +  }
@@ -10585,6 +10854,9 @@ index 00000000..7a8f83e3
 +    return BA_ERR_INVALID_STATE;
 +  }
 +  PointerRNA ptr = target_ptr(*h);
++  if (nodes_modifier_idprop(*h, ptr, key, " = ...")) {
++    return BA_ERR_INVALID_ARG;
++  }
 +  if (!ptr.type || !RNA_struct_idprops_check(ptr.type)) {
 +    fail(type_name(*h) + "['" + key + "'] = ...: '" + type_name(*h) +
 +         "' has no attribute '" + key + "' and does not support ID properties");

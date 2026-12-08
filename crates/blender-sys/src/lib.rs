@@ -1130,6 +1130,9 @@ pub mod rna {
         set: unsafe extern "C" fn(u64, u32, i32, *const Value) -> c_int,
         coll_len: unsafe extern "C" fn(u64, *mut i32) -> c_int,
         coll_get: unsafe extern "C" fn(u64, i32, *const c_char, *mut f64) -> c_int,
+        /// Optional: a library older than this binding has no index assignment for collections,
+        /// and says so on use instead of losing every other RNA call with the binding.
+        coll_set_item: Option<unsafe extern "C" fn(u64, i32, *const Value) -> c_int>,
         coll_items: unsafe extern "C" fn(u64, *mut *const f64, *mut i32) -> c_int,
         call: unsafe extern "C" fn(u64, u32, *const Value, u32, *mut Value) -> c_int,
         foreach: unsafe extern "C" fn(u64, *const c_char, i32, *mut c_void, i32, u32) -> c_int,
@@ -1174,6 +1177,7 @@ pub mod rna {
                 set: sym(c"ba_rna_set")?,
                 coll_len: sym(c"ba_rna_coll_len")?,
                 coll_get: sym(c"ba_rna_coll_get")?,
+                coll_set_item: sym(c"ba_rna_coll_set_item"),
                 coll_items: sym(c"ba_rna_coll_items")?,
                 call: sym(c"ba_rna_call")?,
                 foreach: sym(c"ba_rna_foreach")?,
@@ -1314,6 +1318,16 @@ pub mod rna {
         fns().is_some_and(|f| unsafe { (f.invalidate)(i32::from(scene_changed)) != 0 })
     }
 
+    /// The file was replaced (opened, reset or restored): like [`sync`], and a handle made in
+    /// the old file is stale even when the data it names lives at the same address, so every use
+    /// says so rather than reading the new file's data through it.
+    pub fn file_replaced() -> bool {
+        fns().is_some_and(|f| unsafe { (f.invalidate)(FILE_REPLACED) != 0 })
+    }
+
+    /// The shim's mode for [`file_replaced`]: 1 is a changed scene, 2 a replaced file.
+    const FILE_REPLACED: i32 = 2;
+
     /// An encoded handle to 0 = BlendData (bpy.data) or 1 = Context.
     pub fn root(root: i32) -> Result<f64> {
         let mut out = 0.0;
@@ -1366,6 +1380,17 @@ pub mod rna {
             )
         })?;
         Ok((out >= 0.0).then_some(out))
+    }
+
+    /// collection[index] = value, as bpy's: an assignable collection's slot takes the item, an
+    /// index of -1 its last, NONE a null clears it. A collection that is not assignable (bpy.data
+    /// .objects and the like) is refused by the shim.
+    pub fn coll_set_item(h: f64, index: i32, value: &Value) -> Result<()> {
+        let set = (lib()?.coll_set_item).ok_or_else(|| ShimError {
+            code: BA_ERR_INVALID_STATE,
+            message: "this libblender_agent cannot assign a collection item by index: restart the daemon once a newer library is installed".into(),
+        })?;
+        check(unsafe { set(handle(h), index, value) })
     }
 
     /// Every item's encoded handle.

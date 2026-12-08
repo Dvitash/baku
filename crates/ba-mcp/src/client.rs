@@ -90,6 +90,14 @@ pub trait RpcClient {
     fn is_open(&self) -> bool {
         true
     }
+
+    /// The build the daemon that answered reported; `None` from a daemon older than the
+    /// protocol's `build` field. Clients treat `None` and any other build as stale.
+    fn daemon_build(&mut self) -> Option<String> {
+        // A client that does not speak to a real daemon (tests, in-process fakes) is the
+        // current build, so no notice is invented.
+        Some(env!("BA_BUILD_COMMIT").to_string())
+    }
 }
 
 /// A connection to one daemon socket using the ba-protocol framing.
@@ -99,6 +107,8 @@ pub struct BlenderClient {
     token: Option<String>,
     timeout: Duration,
     next_id: u64,
+    /// Build of the daemon that answered the last call (`None` when it predates the field).
+    build: Option<String>,
 }
 
 impl BlenderClient {
@@ -141,11 +151,17 @@ impl BlenderClient {
             token,
             timeout,
             next_id: 0,
+            build: None,
         })
     }
 
     pub fn socket_path(&self) -> &Path {
         &self.socket
+    }
+
+    /// Build of the daemon that answered the last call.
+    pub fn daemon_build(&self) -> Option<String> {
+        self.build.clone()
     }
 
     pub fn call(&mut self, cmd: &str, params: Value) -> Result<Value, ClientError> {
@@ -187,6 +203,7 @@ impl BlenderClient {
             })?;
         };
 
+        self.build = response.build.clone();
         if response.ok {
             Ok(response.result.unwrap_or(Value::Null))
         } else if let Some(error) = response.error {
@@ -291,6 +308,8 @@ pub struct SessionClient {
     conn: Option<BlenderClient>,
     spawned: Option<Child>,
     started_by_us: bool,
+    /// Build the daemon reported last (`None` before the first answer or from an old daemon).
+    build: Option<String>,
 }
 
 impl SessionClient {
@@ -302,6 +321,7 @@ impl SessionClient {
             conn: None,
             spawned: None,
             started_by_us: false,
+            build: None,
         }
     }
 
@@ -542,6 +562,10 @@ impl RpcClient for SessionClient {
         self.is_connected()
     }
 
+    fn daemon_build(&mut self) -> Option<String> {
+        self.build.clone()
+    }
+
     fn call_streaming(
         &mut self,
         cmd: &str,
@@ -566,6 +590,9 @@ impl RpcClient for SessionClient {
             Some(conn) => conn.call_streaming(cmd, params, progress),
             None => Err(ClientError::connection("daemon connection is not open")),
         };
+        if let Some(build) = self.conn.as_ref().and_then(BlenderClient::daemon_build) {
+            self.build = Some(build);
+        }
         if let Err(error) = &result
             && (error.code == CODE_CONNECTION_ERROR || error.code == CODE_TIMEOUT)
         {

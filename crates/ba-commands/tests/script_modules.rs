@@ -380,3 +380,173 @@ fn dotted_module_names_symlink_retargeting_shadowing_and_spaced_paths() {
         let _ = fs::remove_dir_all(&root);
     });
 }
+#[test]
+fn dynamic_import_uses_module_paths_like_a_static_one() {
+    shared_engine(false, |eng| {
+        let mut s = Session::new(eng);
+        let root = temp_dir("dynamic");
+        fs::create_dir_all(root.join("lib")).unwrap();
+        fs::write(
+            root.join("mod.js"),
+            "export const f = (x) => 'f' + x;\nexport default 'D';\n",
+        )
+        .unwrap();
+        fs::write(root.join("lib/rel.js"), "export const here = 'lib';\n").unwrap();
+        fs::write(
+            root.join("lib/pick.js"),
+            "export const path = './mod.js';\n",
+        )
+        .unwrap();
+        // A module whose async function imports relative to its own directory.
+        fs::write(
+            root.join("lib/nested.js"),
+            "export async function load() { return (await import('./rel.js')).here; }\n",
+        )
+        .unwrap();
+
+        // await import('./mod.js'): a relative specifier from the program.
+        let out = s
+            .run(&root, "const m = await import('./mod.js');\nreturn m.f(2);")
+            .unwrap();
+        assert_eq!(out["result"], json!("f2"), "{out}");
+        // Destructuring a bare name, and a specifier held in a variable.
+        let out = s
+            .run(&root, "const { f } = await import('mod');\nreturn f(3);")
+            .unwrap();
+        assert_eq!(out["result"], json!("f3"), "{out}");
+        let out = s
+            .run(
+                &root,
+                "const p = './mod.js';\nconst m = await import(p);\nreturn m.default;",
+            )
+            .unwrap();
+        assert_eq!(out["result"], json!("D"), "{out}");
+        // A nested import(): the outer specifier comes from the inner module.
+        let out = s
+            .run(
+                &root,
+                "const m = await import((await import('./lib/pick.js')).path);\nreturn m.f(4);",
+            )
+            .unwrap();
+        assert_eq!(out["result"], json!("f4"), "{out}");
+        // Inside a module, a dynamic import resolves next to that module.
+        let out = s
+            .run(
+                &root,
+                "const { load } = await import('./lib/nested.js');\nreturn await load();",
+            )
+            .unwrap();
+        assert_eq!(out["result"], json!("lib"), "{out}");
+        // Dynamic imports share the module cache and cycle guard with static ones.
+        let out = s
+            .run(
+                &root,
+                "import { f } from 'mod';\nconst again = await import('./mod.js');\nreturn [f(5), again.f(5)];",
+            )
+            .unwrap();
+        assert_eq!(out["result"], json!(["f5", "f5"]), "{out}");
+        assert_eq!(out["detail"]["modules"]["loaded"], json!(1), "{out}");
+
+        // A missing file rejects, so try/catch sees it.
+        let out = s
+            .run(
+                &root,
+                "let caught = '';\ntry { await import('./nope.js'); } catch (e) { caught = String(e); }\nreturn caught;",
+            )
+            .unwrap();
+        assert!(
+            out["result"].as_str().unwrap_or("").contains("nope.js"),
+            "{out}"
+        );
+        // An unknown bare name rejects too, naming module_paths.
+        let out = s
+            .run(
+                &root,
+                "const p = 'not_a_module_anywhere';\ntry { await import(p); } catch (e) { return String(e); }",
+            )
+            .unwrap();
+        assert!(
+            out["result"]
+                .as_str()
+                .unwrap_or("")
+                .contains("not found under module_paths"),
+            "{out}"
+        );
+
+        // A path that leaves the roots is refused, as for a static import.
+        let outside = temp_dir("dynamic-outside");
+        fs::write(outside.join("secret.js"), "export const s = 'secret';\n").unwrap();
+        let escape = format!(
+            "try {{ await import('../{}/secret.js'); }} catch (e) {{ return String(e); }}",
+            outside.file_name().unwrap().to_string_lossy()
+        );
+        let out = s.run(&root, &escape).unwrap();
+        assert!(
+            out["result"]
+                .as_str()
+                .unwrap_or("")
+                .contains("outside the module paths"),
+            "{out}"
+        );
+
+        // Line numbers survive the rewrite, a multi-line specifier included.
+        fs::write(
+            root.join("lines.js"),
+            "export async function boom() {\n  const m = await import(\n    './mod.js'\n  );\n  throw new Error('after_import');\n}\n",
+        )
+        .unwrap();
+        let err = s
+            .run(
+                &root,
+                "const { boom } = await import('lines.js');\nreturn await boom();",
+            )
+            .unwrap_err();
+        let details = err.details.clone().unwrap();
+        assert_eq!(details["file"], json!("lines.js"), "{err:?}");
+        assert_eq!(details["line"], json!(5), "{err:?}");
+
+        // A dynamically imported file is a dependency: a same-size edit invalidates the cache.
+        fs::write(root.join("dyn.js"), "export const v = 1;\n").unwrap();
+        fs::write(
+            root.join("dyn_entry.js"),
+            "export async function out() { return (await import('./dyn.js')).v; }\n",
+        )
+        .unwrap();
+        let first = s
+            .run(
+                &root,
+                "const { out } = await import('dyn_entry.js');\nreturn await out();",
+            )
+            .unwrap();
+        assert_eq!(first["result"], json!(1), "{first}");
+        std::thread::sleep(std::time::Duration::from_millis(20));
+        fs::write(root.join("dyn.js"), "export const v = 2;\n").unwrap();
+        let second = s
+            .run(
+                &root,
+                "const { out } = await import('dyn_entry.js');\nreturn await out();",
+            )
+            .unwrap();
+        assert_eq!(second["result"], json!(2), "{second}");
+
+        // Without module paths the error names the setting, not "local files".
+        let err = s
+            .call("script.run", json!({"code": "await import('./mod.js');"}))
+            .unwrap_err();
+        assert!(err.message.contains("no module paths"), "{err:?}");
+        assert!(!err.message.contains("local files"), "{err:?}");
+
+        // import(x, options) is refused with a clear message.
+        s.cfg.script_module_paths = vec![root.clone()];
+        let err = s
+            .call(
+                "script.run",
+                json!({"code": "await import('./mod.js', {with: {type: 'json'}});"}),
+            )
+            .unwrap_err();
+        assert!(err.message.contains("import attributes"), "{err:?}");
+
+        let _ = fs::remove_dir_all(&root);
+        let _ = fs::remove_dir_all(&outside);
+    });
+}

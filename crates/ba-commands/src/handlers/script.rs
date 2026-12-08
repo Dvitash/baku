@@ -119,14 +119,18 @@ const __T = [];
 const __VP = new Map();
 const __CK = [];
 const __CG = function (k) { const n = +k; const e = Number.isInteger(n) && n >= -2147483648 && n <= 2147483647 && String(n) === k ? __rna.at(this.__h, n) : __rna.key(this.__h, k); return e < 0 ? undefined : __wrap(e); };
-const __CS = function (k) { throw new TypeError(this.__type + "['" + k + "'] = ...: collections are changed through their functions (new, link, remove, ...)"); };
+const __CS = function (k, v) { if (/^[-]?\d+$/.test(String(k))) { __rna.cset(this.__h, Number(k), __unwrap(v)); return; } const e = new TypeError(this.__type + "['" + k + "'] = ...: collections are changed through their functions (new, link, remove, ...)"); e.code = "RNA_TYPE"; throw e; };
 const __SG = function (k) { return __rna.pg(this.__h, k); };
 function __near(a, b) { if (Math.abs(a.length - b.length) > 2) return false; let p = Array.from({ length: b.length + 1 }, (_, j) => j); for (let i = 1; i <= a.length; i++) { const q = [i]; for (let j = 1; j <= b.length; j++) q[j] = Math.min(p[j] + 1, q[j - 1] + 1, p[j - 1] + (a[i - 1] === b[j - 1] ? 0 : 1)); p = q; } return p[b.length] <= 2; }
 const __SS = function (k, v) {
   if (v !== null && k.length > 3 && __rna.pg(this.__h, k) === undefined) { const m = this.__names.find((n) => __near(k, n)); if (m !== undefined) { const e = new TypeError("'" + this.__type + "' object has no attribute '" + k + "' (did you mean '" + m + "'? A new name this close to a property name is refused: it would silently become an ID property)"); e.code = "RNA_TYPE"; throw e; } }
   __rna.ps(this.__h, k, __unwrap(v));
 };
-function __wrap(e) { if (e === null || e === undefined || e < 0) return null; const t = e % 65536; const p = __proto(t); const c = __CK[t]; const o = __rna.hi(p, c ? __CG : __SG, c ? __CS : __SS); Object.defineProperty(o, "__h", { value: e }); return o; }
+const __WC = new Map();
+function __wrap(e) { if (e === null || e === undefined || e < 0) return null; const w = __WC.get(e); if (w !== undefined) return w; const t = e % 65536; const p = __proto(t); const c = __CK[t]; const o = __rna.hi(p, c ? __CG : __SG, c ? __CS : __SS); Object.defineProperty(o, "__h", { value: e }); __WC.set(e, o); return o; }
+/* One encoded handle is one JS object for the run: ob === D.objects.get(ob.name). A stale handle is a
+   new epoch's new handle, so the cache never resurrects one. */
+function __out(k, x) { return k === "p" ? __wrap(x) : k === "m" ? new __Matrix(x) : k === "V" ? new __Vector(x) : k === "u" ? new __Euler(x) : k === "q" ? new __Quaternion(x) : k === "k" ? new __Color(x) : x; }
 function __unwrap(v) { if (v !== null && typeof v === "object") { if (v.__h !== undefined && v.__o === undefined) return v; if (typeof v.toFlat === "function") return v.toFlat(); if (typeof v.toArray === "function") return v.toArray(); } return v; }
 const __RAW = { Int32Array: 0, Int16Array: 1, Float64Array: 4, Float32Array: 5, Uint8Array: 6, Uint16Array: 7, BigInt64Array: 8, BigUint64Array: 9, Int8Array: 10 };
 const __CTOR = { 0: Int32Array, 1: Int16Array, 4: Float64Array, 5: Float32Array, 6: Uint8Array, 7: Uint16Array, 8: BigInt64Array, 9: BigUint64Array, 10: Int8Array };
@@ -299,11 +303,12 @@ function __proto(t) {
   });
   info.funcs.forEach((d, fi) => {
     const name = d[0]; const names = d[1].map((x) => x[0]); const ret = d[2];
-    const call = function (...args) { const r = __rna.call(this.__h, fi, __args(name, names, args)); if (typeof ret === "string" && ret.length > 1) { return r.map((x, i) => ret[i] === "p" ? __wrap(x) : ret[i] === "m" ? new __Matrix(x) : x); } return ret === "p" ? __wrap(r) : ret === "m" ? new __Matrix(r) : r; };
+    const call = function (...args) { const r = __rna.call(this.__h, fi, __args(name, names, args)); if (typeof ret === "string" && ret.length > 1) { return r.map((x, i) => __out(ret[i], x)); } return __out(ret, r); };
     const fn = info.coll && name === "find" ? function (f) { if (typeof f === "function") { const e = new TypeError(p.__type + ".find() takes a name or data_path (Blender RNA), not a function; use [...coll].find(fn)"); e.code = "RNA_TYPE"; throw e; } return call.apply(this, arguments); } : call;
     Object.defineProperty(p, name, { configurable: true, get() { return fn; }, set() { throw new TypeError("cannot overwrite member '" + name + "'"); } });
   });
   if (!info.coll && info.name === "Mesh") { __mesh_members(p); }
+  if (!info.coll) { __extra_members(p, info.name); }
   if (!info.coll && info.name === "Object") { const bbi = info.props.findIndex((d) => d[0] === "bound_box"); if (bbi >= 0) { const bbs = Object.getOwnPropertyDescriptor(p, "bound_box").set; Object.defineProperty(p, "bound_box", { configurable: true, get() { const b = __rna.get(this.__h, bbi); const c = []; for (let i = 0; i < 8; i++) { c.push([b[i * 3], b[i * 3 + 1], b[i * 3 + 2]]); } return c; }, set: bbs }); } Object.defineProperty(p, "children", { configurable: true, get() { return __D.objects.filter((o) => { const par = o.parent; return par !== null && par.name === this.name; }); }, set() { throw new TypeError("cannot overwrite member 'children'"); } }); Object.defineProperty(p, "users_collection", { configurable: true, get() { const out = []; for (const c of __D.collections) { if (c.objects.get(this.name) !== null) { out.push(c); } } for (const s of __D.scenes) { const c = s.collection; if (c.objects.get(this.name) !== null) { out.push(c); } } return out; }, set() { throw new TypeError("cannot overwrite member 'users_collection'"); } }); }
   if (!info.coll && typeof info.name === "string" && info.name.startsWith("NodeSocket") && !Object.prototype.hasOwnProperty.call(p, "links")) { Object.defineProperty(p, "links", { configurable: true, get() { return __rna.links(this.__h).map(__wrap); }, set() { throw new TypeError("cannot overwrite member 'links'"); } }); }
   if (!info.coll && info.name === "Context") {
@@ -351,6 +356,85 @@ function __mesh_members(p) {
   });
 }
 function __pydata_error(message) { const e = new TypeError("from_pydata(): " + message); e.code = "RNA_VALUE"; return e; }
+/* The members _bpy_types.py adds over RNA: same names, same results, read in JavaScript. */
+function __member(p, name, get) { if (Object.prototype.hasOwnProperty.call(p, name)) { return; } Object.defineProperty(p, name, { configurable: true, get, set() { throw new TypeError("cannot overwrite member '" + name + "'"); } }); }
+function __method(p, name, fn) { if (Object.prototype.hasOwnProperty.call(p, name)) { return; } Object.defineProperty(p, name, { configurable: true, get() { return fn; }, set() { throw new TypeError("cannot overwrite member '" + name + "'"); } }); }
+/* bpy compares data-blocks by identity; two wraps of one data-block share name and library. */
+const __same = function (a, b) { if (a === null || a === undefined || b === null || b === undefined || a.__h === undefined || b.__h === undefined) { return false; } if (a.name !== b.name) { return false; } const la = a.library; const lb = b.library; return la === null || la === undefined ? lb === null || lb === undefined : (lb !== null && lb !== undefined && la.name === lb.name); };
+function __children_map() { const map = new Map(); for (const ob of __D.objects.values()) { const parent = ob.parent; if (parent === null) { continue; } let list = map.get(parent.name); if (list === undefined) { list = []; map.set(parent.name, list); } list.push(ob); } return map; }
+function __object_members(p) {
+  __member(p, "children_recursive", function () { const map = __children_map(); const out = []; const walk = (parent) => { const kids = map.get(parent.name); if (kids === undefined) { return; } for (const child of kids) { out.push(child); walk(child); } }; walk(this); return out; });
+  __member(p, "users_scene", function () { const self = this; return __D.scenes.values().filter((scene) => scene.objects.values().some((ob) => __same(ob, self))); });
+}
+function __collection_members(p) {
+  __member(p, "children_recursive", function () { const out = []; const walk = (parent) => { for (const child of parent.children.values()) { out.push(child); walk(child); } }; walk(this); return out; });
+  __member(p, "users_dupli_group", function () { const self = this; return __D.objects.values().filter((ob) => ob.instance_type === "COLLECTION" && __same(ob.instance_collection, self)); });
+}
+function __bone_list(b) { const owner = b.id_data; if (owner === null) { return []; } if (b.__type === "PoseBone") { return owner.pose.bones.values(); } return b.__type === "EditBone" ? owner.edit_bones.values() : owner.bones.values(); }
+function __bone_parent_index(b, test) { const name = test.name; let parent = b.parent; let i = 1; while (parent !== null && parent !== undefined) { if (parent.name === name) { return i; } parent = parent.parent; i += 1; } return 0; }
+function __bone_children(b) { const self = b; return __bone_list(b).filter((bone) => { const parent = bone.parent; return parent !== null && parent !== undefined && parent.name === self.name; }); }
+function __bone_children_recursive(b) { const rows = []; for (const bone of __bone_list(b)) { const depth = __bone_parent_index(bone, b); if (depth > 0) { rows.push([depth, bone]); } } rows.sort((x, y) => x[0] - y[0]); return rows.map((row) => row[1]); }
+function __bone_center(b) { const h = b.head; const t = b.tail; return new __Vector([(h[0] + t[0]) * 0.5, (h[1] + t[1]) * 0.5, (h[2] + t[2]) * 0.5]); }
+function __bone_vector(b) { const h = b.head; const t = b.tail; return new __Vector([t[0] - h[0], t[1] - h[1], t[2] - h[2]]); }
+function __bone_members(p, name) {
+  __member(p, "parent_recursive", function () { const out = []; let parent = this.parent; while (parent !== null && parent !== undefined) { out.push(parent); parent = parent.parent; } return out; });
+  __member(p, "children_recursive", function () { return __bone_children_recursive(this); });
+  __member(p, "basename", function () { return this.name.split(".")[0]; });
+  __member(p, "center", function () { return __bone_center(this); });
+  __member(p, "vector", function () { return __bone_vector(this); });
+  __member(p, "x_axis", function () { return this.matrix.to_3x3().col(0); });
+  __member(p, "y_axis", function () { return this.matrix.to_3x3().col(1); });
+  __member(p, "z_axis", function () { return this.matrix.to_3x3().col(2); });
+  __method(p, "parent_index", function (test) { return __bone_parent_index(this, test); });
+  __method(p, "translate", function (vec) { const d = new __Vector(vec); this.head = new __Vector(this.head).add(d).toArray(); this.tail = new __Vector(this.tail).add(d).toArray(); });
+  if (name === "PoseBone" || name === "EditBone") { __member(p, "children", function () { return __bone_children(this); }); }
+  if (name === "EditBone") {
+    __method(p, "align_orientation", function (other) { const d = new __Vector(other.vector).normalized().mul(this.length); this.tail = new __Vector(this.head).add(d).toArray(); this.roll = other.roll; });
+    __method(p, "transform", function (matrix, opts) { const o = opts === undefined || opts === null ? {} : opts; const m = matrix instanceof __Matrix ? matrix : new __Matrix(matrix); const z = this.matrix.to_3x3().col(2); const head = m.mulv(new __Vector(this.head)); const tail = m.mulv(new __Vector(this.tail)); this.tail = tail.toArray(); this.head = head.toArray(); if (o.scale !== false) { const scale = m.median_scale; this.head_radius *= scale; this.tail_radius *= scale; } if (o.roll !== false) { this.align_roll(m.mulv(z)); } });
+  }
+}
+function __bonecollection_members(p) {
+  __member(p, "bones_recursive", function () { const out = []; const seen = new Set(); const stack = [this]; while (stack.length > 0) { const coll = stack.pop(); for (const bone of coll.bones.values()) { if (!seen.has(bone.name)) { seen.add(bone.name); out.push(bone); } } for (const child of coll.children.values()) { stack.push(child); } } return out; });
+}
+function __attr_get(attrs, name, domain, type) { const attr = attrs.get(name); if (attr === null) { return null; } return attr.domain === domain && attr.data_type === type ? attr : null; }
+function __attr_ensure(attrs, name, domain, type) { const attr = attrs.get(name); if (attr === null) { return attrs.new(name, type, domain); } if (attr.domain === domain && attr.data_type === type) { return attr; } attrs.remove(attr); return attrs.new(name, type, domain); }
+function __attr_remove(attrs, name) { const attr = attrs.get(name); if (attr !== null) { attrs.remove(attr); } }
+function __mesh_members_extra(p) {
+  __member(p, "edge_keys", function () { return this.edges.values().map((edge) => edge.key); });
+  __member(p, "vertex_creases", function () { return __attr_get(this.attributes, "crease_vert", "POINT", "FLOAT"); });
+  __method(p, "vertex_creases_ensure", function () { return __attr_ensure(this.attributes, "crease_vert", "POINT", "FLOAT"); });
+  __method(p, "vertex_creases_remove", function () { __attr_remove(this.attributes, "crease_vert"); });
+  __member(p, "edge_creases", function () { return __attr_get(this.attributes, "crease_edge", "EDGE", "FLOAT"); });
+  __method(p, "edge_creases_ensure", function () { return __attr_ensure(this.attributes, "crease_edge", "EDGE", "FLOAT"); });
+  __method(p, "edge_creases_remove", function () { __attr_remove(this.attributes, "crease_edge"); });
+  __member(p, "vertex_paint_mask", function () { return __attr_get(this.attributes, ".sculpt_mask", "POINT", "FLOAT"); });
+  __method(p, "vertex_paint_mask_ensure", function () { return __attr_ensure(this.attributes, ".sculpt_mask", "POINT", "FLOAT"); });
+  __method(p, "vertex_paint_mask_remove", function () { __attr_remove(this.attributes, ".sculpt_mask"); });
+}
+function __ord_pair(a, b) { return a <= b ? [a, b] : [b, a]; }
+function __extra_members(p, name) {
+  if (name === "Object") { __object_members(p); }
+  else if (name === "Collection") { __collection_members(p); }
+  else if (name === "Bone" || name === "PoseBone" || name === "EditBone") { __bone_members(p, name); }
+  else if (name === "BoneCollection") { __bonecollection_members(p); }
+  else if (name === "Mesh") { __mesh_members_extra(p); }
+  else if (name === "MeshEdge") { __member(p, "key", function () { const v = this.vertices.toArray(); return __ord_pair(v[0], v[1]); }); }
+  else if (name === "MeshPolygon") {
+    __member(p, "edge_keys", function () { const v = this.vertices.toArray(); const n = v.length; const out = []; for (let i = 0; i < n; i++) { out.push(__ord_pair(v[i], v[(i + 1) % n])); } return out; });
+    __member(p, "loop_indices", function () { const start = this.loop_start; const out = []; for (let i = 0; i < this.loop_total; i++) { out.push(start + i); } return out; });
+  }
+  else if (name === "MeshLoopTriangle") {
+    __member(p, "center", function () { const corners = this.vertices.toArray(); const verts = this.id_data.vertices; const a = verts.get(corners[0]).co; const b = verts.get(corners[1]).co; const c = verts.get(corners[2]).co; return new __Vector([(a[0] + b[0] + c[0]) / 3, (a[1] + b[1] + c[1]) / 3, (a[2] + b[2] + c[2]) / 3]); });
+    __member(p, "edge_keys", function () { const v = this.vertices.toArray(); return [__ord_pair(v[0], v[1]), __ord_pair(v[1], v[2]), __ord_pair(v[2], v[0])]; });
+  }
+  else if (name === "Library") {
+    __member(p, "users_id", function () { const self = this; const out = []; const kinds = ["actions", "armatures", "brushes", "cameras", "curves", "grease_pencils", "collections", "images", "lights", "lattices", "materials", "metaballs", "meshes", "node_groups", "objects", "scenes", "sounds", "speakers", "textures", "texts", "fonts", "worlds"]; for (const kind of kinds) { const list = __D[kind]; if (list === null || list === undefined) { continue; } for (const id of list.values()) { const library = id.library; if (library !== null && library !== undefined && library.name === self.name) { out.push(id); } } } return out; });
+  }
+  else if (typeof name === "string" && name.endsWith("Texture")) {
+    __member(p, "users_material", function () { const self = this; const out = []; for (const mat of __D.materials.values()) { const slots = mat.texture_slots; if (slots === null || slots === undefined) { continue; } for (const slot of slots.values()) { if (__same(slot.texture, self)) { out.push(mat); break; } } } return out; });
+    __member(p, "users_object_modifier", function () { const self = this; const out = []; for (const ob of __D.objects.values()) { for (const mod of ob.modifiers.values()) { if (mod.type === "DISPLACE" && __same(mod.texture, self)) { out.push(ob); break; } } } return out; });
+  }
+}
 __rna.global("__wrap", __wrap);
 const __D = __wrap(__rna.root(0));
 const __C = __wrap(__rna.root(1));
@@ -972,7 +1056,7 @@ __rna.global("bpy", Object.freeze({ data: __D, context: __C, ops: __rna.hi(Objec
             Some("warning") => 1,
             _ => 2,
         };
-        issues.sort_by_key(|issue| (rank(issue), issue.get("fix").is_none()));
+        issues.sort_by_key(|issue| (rank(issue), issue.get("fix_hint").is_none()));
         let count = |r: u8| issues.iter().filter(|i| rank(i) == r).count();
         let (errors, warnings, info) = (count(0), count(1), count(2));
         // Notes (info) only lead when there is nothing worse.
@@ -1455,15 +1539,25 @@ __rna.global("bpy", Object.freeze({ data: __D, context: __C, ops: __rna.hi(Objec
         })
     }
 
-    /// `__ba_import`: run a module file once per run and give its exports.
+    /// `__ba_import`: run a module file once per run and give its exports. One argument is a
+    /// module path already resolved by a static import; `(spec, from)` is a dynamic
+    /// `import(spec)`, `from` being the module file it runs in (`null`: the program).
     fn import_fn(loader: Arc<crate::handlers::script_modules::Loader>) -> HostFunction {
-        use crate::handlers::script_modules::{MODULES_GLOBAL, load};
+        use crate::handlers::script_modules::{MODULES_GLOBAL, load, resolve_dynamic};
         HostFunction::direct(move |ctx, args| {
             let raw = ctx
                 .text(args.get(0))
                 .map(|t| t.into_owned())
                 .unwrap_or_default();
-            let canonical = match loader.roots.confine(std::path::Path::new(&raw)) {
+            let resolved = if args.len() > 1 {
+                let from = ctx
+                    .text(args.get(1))
+                    .map(|t| std::path::PathBuf::from(t.into_owned()));
+                resolve_dynamic(&raw, from.as_deref(), &loader.roots)
+            } else {
+                loader.roots.confine(std::path::Path::new(&raw))
+            };
+            let canonical = match resolved {
                 Ok(path) => path,
                 Err(message) => return Err(ctx.error(&format!("import failed: {message}"))),
             };
@@ -1608,7 +1702,16 @@ __rna.global("bpy", Object.freeze({ data: __D, context: __C, ops: __rna.hi(Objec
                     note_rna_writes(ctx);
                     let result = self::call(ctx, &cmd, params, location, stats);
                     if ctx.registry.get(&cmd).is_none_or(|spec| spec.mutating) {
-                        rna::sync(true);
+                        // These replace the file: a handle the program holds into the old one is
+                        // stale, so every later use says so instead of reading the new file.
+                        if matches!(
+                            cmd.as_str(),
+                            "session.open" | "session.reset" | "snapshot.restore"
+                        ) {
+                            rna::file_replaced();
+                        } else {
+                            rna::sync(true);
+                        }
                     }
                     result
                 })
@@ -1635,27 +1738,34 @@ __rna.global("bpy", Object.freeze({ data: __D, context: __C, ops: __rna.hi(Objec
     }
 
     /// Run a bulk.* call's work with the session and turn its reply into the program's value.
+    /// A read-only one (bulk.vertex_group_weights) keeps the pre-run state unsaved and the
+    /// scene clean: it reads the mesh and changes nothing.
     fn host_call(
         name: &'static str,
         location: Option<(u32, u32)>,
+        write: bool,
         work: HostWork,
     ) -> Result<HostValue, HostValue> {
         let location = program_location(location);
         // Not inside with_session: prepare reaches the run the same way.
         let ready = if crate::handlers::jobs::is_cancelled() {
             Err(cancelled())
-        } else {
+        } else if write {
             prepare(true)
+        } else {
+            Ok(())
         };
         let result = with_session(|ctx, stats| {
             let started = Instant::now();
             let result = if let Err(error) = ready {
                 Err(error)
             } else {
-                note_rna_writes(ctx);
-                ctx.state.dirty = true;
+                if write {
+                    note_rna_writes(ctx);
+                    ctx.state.dirty = true;
+                }
                 let result = work(ctx);
-                rna::sync(true);
+                rna::sync(write);
                 result
             };
             record(stats, name, &result, location, started);
@@ -1696,6 +1806,7 @@ __rna.global("bpy", Object.freeze({ data: __D, context: __C, ops: __rna.hi(Objec
             host_call(
                 "bulk.mesh_upload",
                 call.location(),
+                true,
                 Box::new(move |ctx| {
                     mesh.and_then(|mesh| mesh_upload(ctx, &mesh))
                         .map(Reply::Json)
@@ -1707,6 +1818,7 @@ __rna.global("bpy", Object.freeze({ data: __D, context: __C, ops: __rna.hi(Objec
             host_call(
                 "bulk.vertex_groups",
                 call.location(),
+                true,
                 Box::new(move |ctx| {
                     let (object, groups, remove, clear) = parsed?;
                     crate::handlers::mesh::apply_vertex_groups(
@@ -1735,6 +1847,7 @@ __rna.global("bpy", Object.freeze({ data: __D, context: __C, ops: __rna.hi(Objec
             host_call(
                 "bulk.vertex_group_weights",
                 call.location(),
+                false,
                 Box::new(move |ctx| {
                     let object = object.ok_or_else(|| {
                         bulk_invalid(
@@ -2065,7 +2178,7 @@ __rna.global("bpy", Object.freeze({ data: __D, context: __C, ops: __rna.hi(Objec
     type Direct = for<'a> fn(&mut HostCtx<'a>, Args<'a>) -> Result<Val<'a>, Val<'a>>;
 
     fn rna_functions() -> HostValue {
-        let functions: [(&str, Direct); 35] = [
+        let functions: [(&str, Direct); 36] = [
             ("pg", rna_idprop_get),
             ("ps", rna_idprop_set),
             ("pk", rna_idprop_keys),
@@ -2081,6 +2194,7 @@ __rna.global("bpy", Object.freeze({ data: __D, context: __C, ops: __rna.hi(Objec
             ("geti", rna_get_index),
             ("set", rna_set),
             ("seti", rna_set_index),
+            ("cset", rna_coll_set_item),
             ("len", rna_len),
             ("at", rna_at),
             ("key", rna_key),
@@ -2115,8 +2229,8 @@ __rna.global("bpy", Object.freeze({ data: __D, context: __C, ops: __rna.hi(Objec
                             // The pre-run state is kept before a write, for rollback and the changed block.
                             let write = match name {
                                 "global" | "type" => None,
-                                "set" | "seti" | "call" | "kf" | "ps" | "drvadd" | "drvrem"
-                                | "kfd" | "uiu" | "uic" => Some(true),
+                                "set" | "seti" | "cset" | "call" | "kf" | "ps" | "drvadd"
+                                | "drvrem" | "kfd" | "uiu" | "uic" => Some(true),
                                 "op" => Some(!args.get(1).is_null()),
                                 "lib" => {
                                     Some(cx.text(args.get(0)).as_deref() == Some("asset.load"))
@@ -2635,6 +2749,25 @@ __rna.global("bpy", Object.freeze({ data: __D, context: __C, ops: __rna.hi(Objec
     fn rna_set_index<'a>(cx: &mut HostCtx<'a>, args: Args<'a>) -> Result<Val<'a>, Val<'a>> {
         let index = number(cx, &args, 2)? as i32;
         set_value(cx, &args, index, args.get(3))
+    }
+
+    /// collection[index] = value: an assignable collection's slot takes the item, or null clears
+    /// it; a collection that is not assignable is refused by the shim.
+    fn rna_coll_set_item<'a>(cx: &mut HostCtx<'a>, args: Args<'a>) -> Result<Val<'a>, Val<'a>> {
+        let (h, index) = (number(cx, &args, 0)?, number(cx, &args, 1)? as i32);
+        let mut owned = Owned::default();
+        let value = match in_value(cx, args.get(2), &mut owned) {
+            Ok(value) if value.tag != rna::UNSET => value,
+            Ok(_) => {
+                return Err(rna_error(
+                    cx,
+                    "cannot assign undefined to a collection item; null clears the slot",
+                ));
+            }
+            Err(want) => return Err(rna_error(cx, &format!("expected {want}"))),
+        };
+        shim(cx, rna::coll_set_item(h, index, &value))?;
+        Ok(Val::undefined())
     }
 
     fn rna_len<'a>(cx: &mut HostCtx<'a>, args: Args<'a>) -> Result<Val<'a>, Val<'a>> {

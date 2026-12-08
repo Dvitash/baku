@@ -153,11 +153,13 @@ fn run_command(globals: &Globals, command: &str, tokens: &[String]) -> i32 {
     }
     match result {
         Ok(response) if response.ok => {
+            let build = response.build.clone();
             let mut value = response.result.unwrap_or(Value::Null);
             if command == "session.shutdown" {
                 ba_supervisor::await_shutdown_exit(&mut value);
             }
-            let value = attach_recovery(value, resolved.recovery.take());
+            let mut value = attach_recovery(value, resolved.recovery.take());
+            out::attach_daemon_stale(&mut value, build.as_deref(), &resolved.session_id);
             out::print_json(&value, globals.pretty);
             // A check that ran and failed (scene.validate with errors).
             if value.get("ok") == Some(&Value::Bool(false)) {
@@ -167,7 +169,7 @@ fn run_command(globals: &Globals, command: &str, tokens: &[String]) -> i32 {
             }
         }
         Ok(response) => {
-            out::print_response_error(&response, globals.pretty);
+            out::print_response_error(&response, &resolved.session_id, globals.pretty);
             response
                 .error
                 .as_ref()

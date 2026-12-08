@@ -92,15 +92,19 @@ impl HandlerRegistry {
         }
         // Job-submission keys are the daemon's; the handler sees only its own params.
         let (_, mut clean_params) = handlers::jobs::extract_job_options(&clean_params);
-        // A leading `~` is resolved here, once, for every command that takes a path.
-        expand_path_params(cmd, &mut clean_params);
+        // A leading `~` or `//` is resolved here, once, for every command that takes a path.
+        expand_path_params(cmd, &mut clean_params, &engine.file_path())?;
 
         if !eval::passes(cmd) {
             eval::flush(engine, state)?;
         }
         let gpu = handlers::gpu::settings(config, engine.gpu_enabled());
         let prev_dirty = state.dirty;
-        if spec.mutating && !is_dry_run(cmd, &clean_params) {
+        // script.run marks the session dirty itself when the program writes (prepare before the
+        // first change, rna::end for the binding's writes, bulk.mesh_upload and bulk.vertex_groups):
+        // a program that only reads leaves the flag as it found it.
+        let manages_dirty = cmd == "script.run";
+        if spec.mutating && !manages_dirty && !is_dry_run(cmd, &clean_params) {
             state.dirty = true;
         }
         let mut ctx = CommandContext {
@@ -177,53 +181,111 @@ pub const PATH_PARAMS: &[(&str, &str)] = &[
 /// `config.set` keys whose value is a filesystem path (its `key`/`value` form).
 const CONFIG_PATH_KEYS: &[&str] = &["cache_dir", "gpu_slot_prefix", "script_module_paths"];
 
-/// Expand a leading `~` or `~/` in a string value against the home directory. `~user/...`, a
-/// `~` anywhere else and non-string values are left as written.
-fn expand_string_in_place(value: &mut Value) {
-    let Some(raw) = value.as_str() else {
-        return;
-    };
-    let expands = raw == "~" || raw.starts_with("~/") || (cfg!(windows) && raw.starts_with("~\\"));
-    if !expands {
-        return;
-    }
-    let expanded = ba_protocol::platform::expand_home(raw);
-    if expanded != std::path::Path::new(raw)
-        && let Some(text) = expanded.to_str()
+/// Expand one path the way Blender reads it: a leading `~` or `~/` against the home directory,
+/// then a leading `//` against the open (or saved) .blend file's directory, lexically normalized.
+/// `~user/...` and a `~` anywhere else are left as written.
+pub fn expand_path(raw: &str, blend_file: &str) -> Result<String, CommandError> {
+    let mut path = raw.to_string();
+    if (path == "~" || path.starts_with("~/") || (cfg!(windows) && path.starts_with("~\\")))
+        && let Some(text) = ba_protocol::platform::expand_home(&path).to_str()
     {
-        *value = Value::String(text.to_string());
+        path = text.to_string();
     }
+    if let Some(rest) = path.strip_prefix("//") {
+        if blend_file.is_empty() {
+            return Err(CommandError::new(
+                ErrorCode::InvalidState,
+                format!(
+                    "Cannot resolve Blender-relative path '{raw}': no .blend file is open or saved yet"
+                ),
+            ));
+        }
+        // Blender's "//" is the .blend's directory; BLI_path_abs normalizes it the same way.
+        let parent = std::path::Path::new(blend_file)
+            .parent()
+            .unwrap_or_else(|| std::path::Path::new(""));
+        let joined = normalize_path(&parent.join(rest));
+        path = joined.to_string_lossy().into_owned();
+    }
+    Ok(path)
+}
+
+/// Resolve `.` and `..` lexically, as Blender does for a `//` path: no filesystem access, so a
+/// symlink is never followed. `..` at a root (or after another `..`) stays put.
+fn normalize_path(path: &std::path::Path) -> std::path::PathBuf {
+    use std::path::Component;
+    let mut out = std::path::PathBuf::new();
+    for part in path.components() {
+        match part {
+            Component::CurDir => {}
+            Component::ParentDir => {
+                let last = out.components().next_back();
+                match last {
+                    Some(Component::Normal(_)) => {
+                        out.pop();
+                    }
+                    Some(Component::RootDir) | Some(Component::Prefix(_)) => {}
+                    _ => out.push(".."),
+                }
+            }
+            other => out.push(other.as_os_str()),
+        }
+    }
+    out
+}
+
+/// Expand a leading `~` (and, when `blend_file` is given, `//`) in a string value.
+fn expand_string_in_place(value: &mut Value, blend_file: Option<&str>) -> Result<(), CommandError> {
+    let Some(raw) = value.as_str() else {
+        return Ok(());
+    };
+    let home = raw == "~" || raw.starts_with("~/") || (cfg!(windows) && raw.starts_with("~\\"));
+    let relative = raw.starts_with("//") && blend_file.is_some();
+    if !home && !relative {
+        return Ok(());
+    }
+    let expanded = expand_path(raw, blend_file.unwrap_or_default())?;
+    *value = Value::String(expanded);
+    Ok(())
 }
 
 /// Expand a path parameter: a string, an array of strings and (for images) an array of
 /// `{path, frame}` rows, each item on its own.
-fn expand_value_in_place(value: &mut Value) {
+fn expand_value_in_place(value: &mut Value, blend_file: Option<&str>) -> Result<(), CommandError> {
     match value {
-        Value::String(_) => expand_string_in_place(value),
+        Value::String(_) => expand_string_in_place(value, blend_file),
         Value::Array(items) => {
             for item in items.iter_mut() {
                 match item {
-                    Value::String(_) => expand_string_in_place(item),
+                    Value::String(_) => expand_string_in_place(item, blend_file)?,
                     Value::Object(_) => {
                         if let Some(path) = item.get_mut("path") {
-                            expand_string_in_place(path);
+                            expand_string_in_place(path, blend_file)?;
                         }
                     }
                     _ => {}
                 }
             }
+            Ok(())
         }
-        _ => {}
+        _ => Ok(()),
     }
 }
 
-/// Expand the `~` of every path parameter of `cmd` (see [`PATH_PARAMS`]). Called by
-/// [`HandlerRegistry::dispatch`] before the handler, and by the daemon's control-plane
-/// `config.set`, which the actor runs without going through dispatch.
-pub fn expand_path_params(cmd: &str, params: &mut Value) {
+/// Expand the `~` (and `//`, except for `config.set`'s machine-global paths) of every path
+/// parameter of `cmd` (see [`PATH_PARAMS`]). Called by [`HandlerRegistry::dispatch`] before the
+/// handler, and by the daemon's control-plane `config.set`, which the actor runs without going
+/// through dispatch.
+pub fn expand_path_params(
+    cmd: &str,
+    params: &mut Value,
+    blend_file: &str,
+) -> Result<(), CommandError> {
     let Some(map) = params.as_object_mut() else {
-        return;
+        return Ok(());
     };
+    // config holds machine-wide paths, not paths inside the open .blend: "//" stays as written.
+    let blend = (cmd != "config.set").then_some(blend_file);
     for (name, key) in PATH_PARAMS {
         if *name != cmd {
             continue;
@@ -233,12 +295,12 @@ pub fn expand_path_params(cmd: &str, params: &mut Value) {
                 if let Some(Value::Object(values)) = map.get_mut("values")
                     && let Some(value) = values.get_mut(key)
                 {
-                    expand_value_in_place(value);
+                    expand_value_in_place(value, blend)?;
                 }
             }
             _ => {
                 if let Some(value) = map.get_mut(*key) {
-                    expand_value_in_place(value);
+                    expand_value_in_place(value, blend)?;
                 }
             }
         }
@@ -251,6 +313,7 @@ pub fn expand_path_params(cmd: &str, params: &mut Value) {
             .is_some_and(|key| CONFIG_PATH_KEYS.contains(&key))
         && let Some(value) = map.get_mut("value")
     {
-        expand_value_in_place(value);
+        expand_value_in_place(value, blend)?;
     }
+    Ok(())
 }

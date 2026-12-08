@@ -105,6 +105,10 @@ pub struct Response {
     pub result: Option<Value>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub error: Option<ErrorBody>,
+    /// Commit of the daemon build that answered; absent from daemons older than the field,
+    /// which clients report as a stale daemon instead of blocking.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub build: Option<String>,
 }
 
 /// Mirror of `Response` for field parsing; see `RequestRepr`.
@@ -118,6 +122,8 @@ struct ResponseRepr {
     result: Option<Value>,
     #[serde(default)]
     error: Option<ErrorBody>,
+    #[serde(default)]
+    build: Option<String>,
 }
 
 impl From<ResponseRepr> for Response {
@@ -128,6 +134,7 @@ impl From<ResponseRepr> for Response {
             ms: repr.ms,
             result: repr.result,
             error: repr.error,
+            build: repr.build,
         }
     }
 }
@@ -146,6 +153,7 @@ impl Response {
             ms: round_ms(ms),
             result: Some(result),
             error: None,
+            build: None,
         }
     }
 
@@ -156,7 +164,14 @@ impl Response {
             ms: round_ms(ms),
             result: None,
             error: Some(error),
+            build: None,
         }
+    }
+
+    /// The same response carrying the build of the daemon that produced it.
+    pub fn with_build(mut self, build: impl Into<String>) -> Self {
+        self.build = Some(build.into());
+        self
     }
 
     /// True for a successful response.

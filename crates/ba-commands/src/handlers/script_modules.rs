@@ -3,13 +3,17 @@
 //! host globals and has no `export`, so the source is rewritten first (oxc), keeping every line
 //! where it was: imports become calls of the `__ba_import` host function, exports a returned
 //! object, and each file compiles once into a named [`CompiledModule`] (its errors and stack
-//! frames name the file), cached by path, size and modification time. Files are only read, and
-//! only inside the roots: absolute specifiers, `..` and symlinks that leave them are refused.
+//! frames name the file), cached by path, size and modification time. A dynamic `import(x)`
+//! becomes a promise of the same host call, its `from` naming the file it runs in. Files are only
+//! read, and only inside the roots: absolute specifiers, `..` and symlinks that leave them are
+//! refused.
 
 use oxc_allocator::Allocator;
 use oxc_ast::ast::{
-    Declaration, ExportDefaultDeclarationKind, ImportDeclarationSpecifier, Statement,
+    Declaration, ExportDefaultDeclarationKind, Expression, ImportDeclarationSpecifier,
+    ImportExpression, Statement,
 };
+use oxc_ast_visit::{Visit, walk::walk_import_expression};
 use oxc_parser::{ParseOptions, Parser};
 use oxc_span::{GetSpan, SourceType};
 use psychoscript::{CompiledModule, Limits, Runtime};
@@ -147,6 +151,48 @@ fn resolve(spec: &str, from: Option<&Path>, roots: &Roots) -> Result<Option<Path
         Err(format!("import '{spec}': module not found"))
     } else {
         Ok(None)
+    }
+}
+
+/// Resolve a dynamic `import(spec)` made from `from` (None: the program) to the module file it
+/// loads. Unlike [`resolve`], a specifier that names no module file is an error here: a dynamic
+/// import reaches module paths only.
+pub fn resolve_dynamic(spec: &str, from: Option<&Path>, roots: &Roots) -> Result<PathBuf, String> {
+    if roots.0.is_empty() {
+        return Err(format!(
+            "cannot import '{spec}': no module paths are configured (module_paths or config.script_module_paths)"
+        ));
+    }
+    resolve(spec, from, roots)?
+        .ok_or_else(|| format!("cannot import '{spec}': not found under module_paths"))
+}
+
+/// Every `import()` in a program: its span, its specifier's span, whether it carries options
+/// (the second argument), and the specifier when it is a string literal.
+#[derive(Default)]
+struct ImportCalls(Vec<ImportCall>);
+
+struct ImportCall {
+    span: (u32, u32),
+    source: (u32, u32),
+    spec: Option<String>,
+    options: bool,
+}
+
+impl<'a> Visit<'a> for ImportCalls {
+    fn visit_import_expression(&mut self, it: &ImportExpression<'a>) {
+        let source = it.source.span();
+        self.0.push(ImportCall {
+            span: (it.span.start, it.span.end),
+            source: (source.start, source.end),
+            spec: match &it.source {
+                Expression::StringLiteral(s) => Some(s.value.as_str().unwrap_or("").to_string()),
+                _ => None,
+            },
+            options: it.options.is_some(),
+        });
+        // Nested calls, inside the specifier or the options.
+        walk_import_expression(self, it);
     }
 }
 
@@ -319,6 +365,40 @@ fn rewrite_with_deps(
             }
             _ => {}
         }
+    }
+    // Dynamic import(): wrap the specifier in place, so nesting and line numbers stay as they
+    // were: import(x) -> (Promise.resolve().then(() => __ba_import(x, from))). The caller path
+    // is what the specifier resolves against; null is the program.
+    let from_lit = match from {
+        Some(path) => serde_json::to_string(&path.to_string_lossy().into_owned())
+            .unwrap_or_else(|_| "null".to_string()),
+        None => "null".to_string(),
+    };
+    let mut calls = ImportCalls::default();
+    calls.visit_program(&parsed.program);
+    for call in calls.0 {
+        if call.options {
+            return Err(
+                "import(): the second argument (import attributes) is not supported".to_string(),
+            );
+        }
+        if let Some(spec) = &call.spec {
+            match resolve(spec, from, roots) {
+                // A dependency too: changing that module invalidates this file's cache.
+                Ok(Some(path)) => deps.push((spec.clone(), path)),
+                // A bare name that is no module file stays with psychoscript, which provides
+                // globals such as 'url' and refuses packages, as for a static import of one.
+                Ok(None) => continue,
+                // Missing or refused: reported when it runs, so try/catch sees it.
+                Err(_) => {}
+            }
+        }
+        edits.push((
+            call.span.0,
+            call.source.0,
+            format!("(Promise.resolve().then(async () => {IMPORT_FN}("),
+        ));
+        edits.push((call.source.1, call.span.1, format!(", {from_lit})))")));
     }
     let mut out = String::with_capacity(source.len() + 64);
     let mut at = 0usize;
