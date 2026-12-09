@@ -23,6 +23,20 @@ function __own(o, k, read, write) { Object.defineProperty(o, k, { get: read }); 
 function __set(o, k, i, n) { const a = o[k]; a[i] = n; if (o.__wb !== undefined) o.__wb(a); }
 /* A Vector operand's components (a live RNA vector is one), else null; the type name bpy's errors give. */
 function __vecv(o) { return o instanceof __Vector ? o.v : o !== null && typeof o === "object" && o.__mu === "Vector" ? o.toArray() : null; }
+/* m @ v (column_vector_multiplication) for v's components d: the column count, or a 3D point for a 4x4. */
+function __mulv(m, d) {
+  const n = m.n, a = m.m, k = d.length;
+  if (n === 4 && k === 3) { const x = d[0], y = d[1], z = d[2]; return new __Vector([a[0] * x + a[4] * y + a[8] * z + a[12], a[1] * x + a[5] * y + a[9] * z + a[13], a[2] * x + a[6] * y + a[10] * z + a[14]]); }
+  if (k !== n) throw new Error("matrix * vector: len(matrix.col) and len(vector) must be the same, except for 4x4 matrix * 3D vector.");
+  const out = __arr(n); for (let row = 0; row < n; row++) { let s = 0; for (let c = 0; c < n; c++) s += a[n * c + row] * d[c]; out[row] = s; }
+  return new __Vector(out);
+}
+function __quatv(o) { return o instanceof __Quaternion ? o.q : o !== null && typeof o === "object" && o.__mu === "Quaternion" ? o.toArray() : null; }
+function __vecop(a, o, op, sign) {
+  const b = __vecv(o); if (b === null) throw new TypeError("Vector " + op + ": (Vector " + sign + " " + __tname(o) + ") invalid type for this operation");
+  if (b.length !== a.length) throw new TypeError("Vector " + op + ": vectors must have the same dimensions for this operation");
+  return b;
+}
 function __tname(o) { return o === null ? "null" : Array.isArray(o) ? "Array" : typeof o === "object" ? o.__mu || "Object" : typeof o; }
 /* No operator overloading: a mathutils value is its repr as a string ("pos " + v) and never a number. */
 function __prim(hint) { if (hint === "number") throw new TypeError(this.__mu + " is not a number: use .add(), .sub(), .mul() or .matmul()"); return this.toString(); }
@@ -44,8 +58,9 @@ class __Vector {
   get z() { return this.v[2]; } set z(n) { __set(this, "v", 2, n); } get w() { return this.v[3]; } set w(n) { __set(this, "v", 3, n); }
   toArray() { return __toArray(this.v); } to_tuple() { return this.toArray(); } toJSON() { return this.toArray(); } slice(a, b) { return this.toArray().slice(a, b); } map(f) { return this.toArray().map(f); } forEach(f) { this.toArray().forEach(f); }
   toString() { return "Vector((" + this.toArray().join(", ") + "))"; } copy() { return new __Vector(this.v); }
-  add(o) { const a = this.v, b = __seq(o), r = __arr(a.length); for (let i = 0; i < a.length; i++) r[i] = a[i] + b[i]; return new __Vector(r); }
-  sub(o) { const a = this.v, b = __seq(o), r = __arr(a.length); for (let i = 0; i < a.length; i++) r[i] = a[i] - b[i]; return new __Vector(r); }
+  /* bpy's Vector + and - (Vector_add, Vector_sub): Vectors of one size only; bpy's AttributeError is a TypeError here. */
+  add(o) { const a = this.v, b = __vecop(a, o, "addition", "+"), r = __arr(a.length); for (let i = 0; i < a.length; i++) r[i] = a[i] + b[i]; return new __Vector(r); }
+  sub(o) { const a = this.v, b = __vecop(a, o, "subtraction", "-"), r = __arr(a.length); for (let i = 0; i < a.length; i++) r[i] = a[i] - b[i]; return new __Vector(r); }
   /* bpy's Vector * (mathutils_Vector.cc Vector_mul): a number scales, a Vector multiplies component-wise. */
   mul(s) {
     const a = this.v, r = __arr(a.length);
@@ -150,23 +165,15 @@ class __Matrix {
     }
     return det;
   }
+  /* bpy's m @ (Matrix_matmul): a Matrix, or a Vector of the column count (a 3D one for a 4x4, as a point). */
   matmul(o) {
     if (!(o instanceof __Matrix)) {
-      if (o !== null && o !== undefined && typeof o === "object" && (o instanceof __Vector || typeof o.length === "number" || o.v !== undefined)) return this.mulv(o);
-      throw new TypeError("mathutils: Matrix.matmul(): expected a Matrix or a vector, got " + (o === null ? "null" : typeof o));
+      const d = __vecv(o); if (d === null) throw new TypeError("Matrix multiplication: not supported between 'Matrix' and '" + __tname(o) + "' types");
+      return __mulv(this, d);
     }
     const n = this.n, a = this.m, b = o.m, r = __arr(n * n);
     for (let c = 0; c < n; c++) for (let row = 0; row < n; row++) { let s = 0; for (let k = 0; k < n; k++) s += a[n * k + row] * b[n * c + k]; r[n * c + row] = s; }
     return __Matrix.of(r, n);
-  }
-  mulv(v) {
-    const n = this.n, d = __seq(v), a = this.m, k = d.length;
-    if (n === 4 && k === 3) { const x = d[0], y = d[1], z = d[2]; return new __Vector([a[0] * x + a[4] * y + a[8] * z + a[12], a[1] * x + a[5] * y + a[9] * z + a[13], a[2] * x + a[6] * y + a[10] * z + a[14]]); }
-    if (n === 4 && k === 4) { const x = d[0], y = d[1], z = d[2], w = d[3]; return new __Vector([a[0] * x + a[4] * y + a[8] * z + a[12] * w, a[1] * x + a[5] * y + a[9] * z + a[13] * w, a[2] * x + a[6] * y + a[10] * z + a[14] * w, a[3] * x + a[7] * y + a[11] * z + a[15] * w]); }
-    if (n === 3 && k === 3) { const x = d[0], y = d[1], z = d[2]; return new __Vector([a[0] * x + a[3] * y + a[6] * z, a[1] * x + a[4] * y + a[7] * z, a[2] * x + a[5] * y + a[8] * z]); }
-    const vec = [0, 0, 0, 0], out = __arr(k); for (let i = 0; i < k; i++) vec[i] = d[i]; for (let i = k; i < n; i++) vec[i] = 1;
-    for (let row = 0; row < k; row++) { let s = 0; for (let c = 0; c < n; c++) s += a[n * c + row] * vec[c]; out[row] = s; }
-    return new __Vector(out);
   }
   inverted() {
     const n = this.n, a = this.m, w = 2 * n, d = new Float64Array(n * n * 2);
@@ -251,9 +258,20 @@ class __Quaternion {
   normalize() { const n = this.normalized(); this.q.set(n.q); return this; }
   conjugated() { const q = this.q; return new __Quaternion([q[0], -q[1], -q[2], -q[3]]); }
   inverted() { const q = this.q, l = q[0] * q[0] + q[1] * q[1] + q[2] * q[2] + q[3] * q[3]; return new __Quaternion([q[0] / l, -q[1] / l, -q[2] / l, -q[3] / l]); }
-  mul(o) { const a = this.q, b = __seq(o); return new __Quaternion([a[0] * b[0] - a[1] * b[1] - a[2] * b[2] - a[3] * b[3], a[0] * b[1] + a[1] * b[0] + a[2] * b[3] - a[3] * b[2], a[0] * b[2] - a[1] * b[3] + a[2] * b[0] + a[3] * b[1], a[0] * b[3] + a[1] * b[2] - a[2] * b[1] + a[3] * b[0]]); }
-  mulv(v) {
-    const q = this.q, d = __seq(v), x = d[0], y = d[1], z = d[2];
+  /* bpy's q * (Quaternion_mul): a number scales, a Quaternion multiplies component-wise. */
+  mul(o) {
+    const a = this.q, r = __arr(4);
+    if (typeof o === "number") { for (let i = 0; i < 4; i++) r[i] = a[i] * o; return new __Quaternion(r); }
+    const b = __quatv(o); if (b === null) throw new TypeError("Element-wise multiplication: not supported between 'Quaternion' and '" + __tname(o) + "' types");
+    for (let i = 0; i < 4; i++) r[i] = a[i] * b[i]; return new __Quaternion(r);
+  }
+  /* bpy's q @ (Quaternion_matmul): the quaternion product, or a 3D Vector rotated. */
+  matmul(o) {
+    const a = this.q, b = __quatv(o);
+    if (b !== null) return new __Quaternion([a[0] * b[0] - a[1] * b[1] - a[2] * b[2] - a[3] * b[3], a[0] * b[1] + a[1] * b[0] + a[2] * b[3] - a[3] * b[2], a[0] * b[2] - a[1] * b[3] + a[2] * b[0] + a[3] * b[1], a[0] * b[3] + a[1] * b[2] - a[2] * b[1] + a[3] * b[0]]);
+    const d = __vecv(o); if (d === null) throw new TypeError("Quaternion multiplication: not supported between 'Quaternion' and '" + __tname(o) + "' types");
+    if (d.length !== 3) throw new Error("Vector multiplication: only 3D vector rotations (with quats) currently supported");
+    const q = a, x = d[0], y = d[1], z = d[2];
     const tx = 2 * (q[2] * z - q[3] * y), ty = 2 * (q[3] * x - q[1] * z), tz = 2 * (q[1] * y - q[2] * x);
     return new __Vector([x + q[0] * tx + q[2] * tz - q[3] * ty, y + q[0] * ty + q[3] * tx - q[1] * tz, z + q[0] * tz + q[1] * ty - q[2] * tx]);
   }
@@ -278,8 +296,9 @@ class __Euler {
   toArray() { return [this.v[0], this.v[1], this.v[2]]; } to_tuple() { return this.toArray(); } slice(a, b) { return this.toArray().slice(a, b); } map(f) { return this.toArray().map(f); } forEach(f) { this.toArray().forEach(f); } [Symbol.iterator]() { return this.toArray()[Symbol.iterator](); }
   toJSON() { return this.toArray(); } toString() { return "Euler((" + this.toArray().join(", ") + "), '" + this.order + "')"; } copy() { return new __Euler(this.v, this.order); }
   to_matrix() { return __Matrix.of(__eul_to_m3(this.v, __ord(this.order)), 3); } to_quaternion() { return new __Quaternion(__eul_to_quat(this.v, __ord(this.order))); }
-  rotate(other) { const q = other && other.to_quaternion ? other.to_quaternion() : new __Quaternion(__seq(other)), e = this.to_quaternion().mul(q).to_euler(this.order); this.v.set(e.v); return this; }
-  rotate_axis(axis, angle) { let a = axis; if (typeof a === "string") { const i = __AXES[a.toUpperCase()]; if (i === undefined) throw new TypeError("mathutils: Euler.rotate_axis(): bad axis '" + a + "'"); a = [0, 0, 0]; a[i] = 1; } const e = new __Quaternion(a, angle).mul(this.to_quaternion()).to_euler(this.order); this.v.set(e.v); return this; }
+  /* bpy's Euler.rotate: other @ self; rotate_axis: self @ the axis rotation (local), as rotate_eulO. */
+  rotate(other) { const q = other && other.to_quaternion ? other.to_quaternion() : new __Quaternion(__seq(other)), e = q.matmul(this.to_quaternion()).to_euler(this.order); this.v.set(e.v); return this; }
+  rotate_axis(axis, angle) { let a = axis; if (typeof a === "string") { const i = __AXES[a.toUpperCase()]; if (i === undefined) throw new TypeError("mathutils: Euler.rotate_axis(): bad axis '" + a + "'"); a = [0, 0, 0]; a[i] = 1; } const e = this.to_quaternion().matmul(new __Quaternion(a, angle)).to_euler(this.order); this.v.set(e.v); return this; }
 }
 
 class __Color {

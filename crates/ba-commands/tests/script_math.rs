@@ -138,8 +138,8 @@ C.view_layer.update();
 const m = Matrix(ob.matrix_world);
 const e = m.to_euler();
 const [loc, rot, size] = m.decompose();
-const back = m.to_3x3().mulv([1, 0, 0]);
-const placed = m.mulv([1, 0, 0]);
+const back = m.to_3x3().matmul(Vector([1, 0, 0]));
+const placed = m.matmul(Vector([1, 0, 0]));
 const identity = m.inverted().matmul(m);
 return {
   flat: m.toFlat(),
@@ -191,7 +191,7 @@ return {
         assert_floats(&out, "decomposed_loc", &[1.0, 2.0, 3.0], 1e-5);
         assert_floats(&out, "decomposed_size", &[2.0, 2.0, 2.0], 1e-5);
         assert_floats(&out, "x_axis_world", &[0.0, 2.0, 0.0], 1e-5);
-        // A 4x4 mulv of a 3-vector is an affine transform: the translation comes along.
+        // A 4x4 matmul of a 3-vector is an affine transform: the translation comes along.
         assert_floats(&out, "x_axis_placed", &[1.0, 4.0, 3.0], 1e-5);
         assert!(
             (out["determinant"].as_f64().expect("number") - 8.0).abs() < 1e-4,
@@ -244,7 +244,7 @@ return {
   lrs_scale: [lrs.col(0).length, lrs.col(1).length, lrs.col(2).length],
   lrs_q_flat: lrs_q.toFlat(),
   lrs_flat: lrs.toFlat(),
-  basis: basis.mulv([0, 0, 0]).toArray(),
+  basis: basis.matmul(Vector([0, 0, 0])).toArray(),
   euler: e.toArray(),
   euler_turned: turned.toArray(),
   quat_of_euler: Euler([0, 0, Math.PI / 2]).to_quaternion().toArray(),
@@ -342,9 +342,10 @@ fn a_program_failure_keeps_the_programs_own_line() {
     });
 }
 
-/// bpy's `Matrix.to_translation()` and `.to_scale()`, `m.matmul(v)` with a Vector, an array
-/// or a live location proxy (all mulv), and `Vector(number)`: refused with a clear message
-/// rather than a one-element vector that only fails later.
+/// bpy's `Matrix.to_translation()` and `.to_scale()`, `m.matmul(v)` as bpy's `@` (a Vector,
+/// a live location, a matrix row or translation; a plain array or a number is a TypeError, a
+/// Vector of another size an Error), no `mulv`, and `Vector(number)`: refused with a clear
+/// message rather than a one-element vector that only fails later.
 #[test]
 fn matrix_translation_scale_and_vector_products() {
     shared_engine(false, |eng| {
@@ -355,39 +356,42 @@ const ob = D.objects.new('affine_probe', null);
 C.scene.collection.objects.link(ob);
 ob.location = [1, 0, 0];
 const by_vector = m.matmul(Vector([1, 0, 0]));
-const by_array = m.matmul([1, 0, 0]);
 const by_proxy = m.matmul(ob.location);
+const by_translation = m.matmul(Matrix.Translation([1, 0, 0]).translation);
+const by_row = m.to_3x3().matmul(Matrix([[1, 0, 0], [0, 1, 0], [0, 0, 1]])[0]);
+const thrown = (f) => { try { f(); return 'none'; } catch (e) { return e instanceof TypeError ? 'TypeError' : 'Error'; } };
 let scalar = null;
 try { Vector(3); } catch (e) { scalar = e.message; }
-let bad = null;
-try { m.matmul(2); } catch (e) { bad = e.message; }
+const refused = [thrown(() => m.matmul([1, 0, 0])), thrown(() => m.matmul(2)), thrown(() => m.matmul(Vector([1, 0]))), typeof m.mulv];
 return {
   translation: m.to_translation().toArray(),
   scale: m.to_scale().toArray(),
   by_vector: by_vector.toArray(),
-  by_array: by_array.toArray(),
   by_proxy: by_proxy.toArray(),
+  by_translation: by_translation.toArray(),
+  by_row: by_row.toArray(),
   numbers: Vector(1, 2, 3).toArray(),
   scalar,
-  bad,
+  refused,
 };"#,
         );
         assert_floats(&out, "translation", &[1.0, 2.0, 3.0], 1e-6);
         assert_floats(&out, "scale", &[2.0, 3.0, 4.0], 1e-6);
         // 2 * X plus the translation.
         assert_floats(&out, "by_vector", &[3.0, 2.0, 3.0], 1e-6);
-        assert_floats(&out, "by_array", &[3.0, 2.0, 3.0], 1e-6);
         assert_floats(&out, "by_proxy", &[3.0, 2.0, 3.0], 1e-6);
+        assert_floats(&out, "by_translation", &[3.0, 2.0, 3.0], 1e-6);
+        assert_floats(&out, "by_row", &[2.0, 0.0, 0.0], 1e-6);
         assert_floats(&out, "numbers", &[1.0, 2.0, 3.0], 0.0);
         let scalar = out["scalar"].as_str().unwrap_or_else(|| panic!("{out}"));
         assert!(
             scalar.contains("Vector expects an array or numbers") && scalar.contains("got 3"),
             "Vector(3): {out}"
         );
-        let bad = out["bad"].as_str().unwrap_or_else(|| panic!("{out}"));
-        assert!(
-            bad.contains("expected a Matrix or a vector"),
-            "matmul(2): {out}"
+        assert_eq!(
+            out["refused"],
+            json!(["TypeError", "TypeError", "Error", "undefined"]),
+            "{out}"
         );
     });
 }
@@ -442,7 +446,7 @@ const liveVector = {
   magnitude: ob.location.magnitude,
   squared: ob.location.length_squared,
   copy: ob.location.copy().toArray(),
-  added: ob.location.add([1, 1, 1]).toArray(),
+  added: ob.location.add(Vector([1, 1, 1])).toArray(),
   crossed: ob.location.cross([0, 0, 1]).toArray(),
   iterated: [...ob.location],
 };
@@ -729,5 +733,90 @@ return { length, mul, primitive, byTranslation, byTranslationX, byElement, rerea
         assert_eq!(out["items"], json!([["traps", true]]), "{out}");
         assert_eq!(out["entries"], json!("undefined"), "{out}");
         assert_eq!(out["missing"], Value::Null, "{out}");
+    });
+}
+
+/// The rest of bpy's operand rules: Quaternion.mul is component-wise (or by a number) and
+/// matmul the product (or a 3D Vector rotated), Vector.add/sub take Vectors only (a live
+/// vector or a matrix row is one), Euler.rotate and rotate_axis compose in bpy's order,
+/// collection keys() skips unnamed items, and a dynamic RNA array is a sequence without the
+/// JS iterators keys/values/entries.
+#[test]
+fn quaternions_vectors_and_sequences_follow_bpy() {
+    shared_engine(false, |eng| {
+        if !rna_available() {
+            return;
+        }
+        let mut s = Session::new(eng, "teartest-script-math-bpy-traps-2");
+        let out = s.script(
+            r#"const ob = D.objects.new('traps2', null);
+C.scene.collection.objects.link(ob);
+ob.location = [1, 2, 3];
+ob.rotation_mode = 'QUATERNION';
+ob.rotation_quaternion = Quaternion([0, 0, 1], Math.PI / 2);
+C.view_layer.update();
+const thrown = (f) => { try { f(); return 'none'; } catch (e) { return e instanceof TypeError ? 'TypeError' : 'Error'; } };
+const q = Quaternion([1, 2, 3, 4]);
+const quarter = Quaternion([0, 0, 1], Math.PI / 2);
+const quat = {
+  mul: q.mul(Quaternion([2, 2, 2, 2])).toArray(), scalar: q.mul(2).toArray(), mulArray: thrown(() => q.mul([1, 1, 1, 1])),
+  half: quarter.matmul(quarter).to_axis_angle()[1], rotated: quarter.matmul(Vector([1, 0, 0])).toArray(),
+  live: ob.rotation_quaternion.matmul(Vector([1, 0, 0])).toArray(), liveMul: ob.rotation_quaternion.mul(Quaternion([2, 2, 2, 2])).toArray(),
+  flat: thrown(() => q.matmul(Vector([1, 0]))), matmulArray: thrown(() => q.matmul([1, 0, 0])), mulv: typeof q.mulv,
+};
+const e = Euler([Math.PI / 2, 0, 0]);
+e.rotate(Euler([0, 0, Math.PI / 2]));
+const f = Euler([Math.PI / 2, 0, 0]);
+f.rotate_axis('Z', Math.PI / 2);
+const X = Euler([Math.PI / 2, 0, 0]).to_matrix(), Z = Euler([0, 0, Math.PI / 2]).to_matrix();
+const euler = { rotate: e.to_matrix().toFlat(), rotateWant: Z.matmul(X).toFlat(), axis: f.to_matrix().toFlat(), axisWant: X.matmul(Z).toFlat() };
+const v = Vector([1, 1, 1]);
+const vec = {
+  array: thrown(() => v.add([1, 1, 1])), subArray: thrown(() => v.sub([1, 1, 1])), live: thrown(() => ob.location.add([1, 1, 1])),
+  size: thrown(() => v.add(Vector([1, 2]))), euler: thrown(() => v.add(Euler([0, 0, 0]))),
+  byLive: v.add(ob.location).toArray(), byRow: v.add(Matrix([[1, 0, 0], [0, 1, 0], [0, 0, 1]])[0]).toArray(),
+  byTranslation: Vector([1, 2, 3]).sub(ob.matrix_world.translation).toArray(),
+};
+const me = D.meshes.new('traps2_me');
+me.vertices.add(3);
+const keys = { unnamed: me.vertices.keys(), indexed: me.vertices.items().map(([k]) => k), named: D.objects.keys().includes('traps2') };
+const px = D.images.new('traps2_px', 2, 2).pixels;
+let n = 0;
+for (const _ of px) n++;
+const seq = { iterators: [typeof px.keys, typeof px.values, typeof px.entries], spread: [...px].length, from: Array.from(px).length, length: px.length, forOf: n, first: typeof px[0] };
+return { quat, euler, vec, keys, seq };"#,
+        );
+        assert_floats(&out["quat"], "mul", &[2.0, 4.0, 6.0, 8.0], 0.0);
+        assert_floats(&out["quat"], "scalar", &[2.0, 4.0, 6.0, 8.0], 0.0);
+        assert_eq!(out["quat"]["mulArray"], json!("TypeError"), "{out}");
+        assert!(
+            (out["quat"]["half"].as_f64().unwrap() - std::f64::consts::PI).abs() < 1e-5,
+            "{out}"
+        );
+        assert_floats(&out["quat"], "rotated", &[0.0, 1.0, 0.0], 1e-6);
+        assert_floats(&out["quat"], "live", &[0.0, 1.0, 0.0], 1e-6);
+        let half = std::f64::consts::FRAC_1_SQRT_2 * 2.0;
+        assert_floats(&out["quat"], "liveMul", &[half, 0.0, 0.0, half], 1e-6);
+        assert_eq!(out["quat"]["flat"], json!("Error"), "{out}");
+        assert_eq!(out["quat"]["matmulArray"], json!("TypeError"), "{out}");
+        assert_eq!(out["quat"]["mulv"], json!("undefined"), "{out}");
+        let want = floats(&out["euler"]["rotateWant"]);
+        assert_floats(&out["euler"], "rotate", &want, 1e-5);
+        let want = floats(&out["euler"]["axisWant"]);
+        assert_floats(&out["euler"], "axis", &want, 1e-5);
+        for key in ["array", "subArray", "live", "size", "euler"] {
+            assert_eq!(out["vec"][key], json!("TypeError"), "{key}: {out}");
+        }
+        assert_floats(&out["vec"], "byLive", &[2.0, 3.0, 4.0], 0.0);
+        assert_floats(&out["vec"], "byRow", &[2.0, 1.0, 1.0], 0.0);
+        assert_floats(&out["vec"], "byTranslation", &[0.0, 0.0, 0.0], 1e-5);
+        assert_eq!(out["keys"]["unnamed"], json!([]), "{out}");
+        assert_eq!(out["keys"]["indexed"], json!([0, 1, 2]), "{out}");
+        assert_eq!(out["keys"]["named"], json!(true), "{out}");
+        assert_eq!(
+            out["seq"],
+            json!({"iterators": ["undefined", "undefined", "undefined"], "spread": 16, "from": 16, "length": 16, "forOf": 16, "first": "number"}),
+            "{out}"
+        );
     });
 }
