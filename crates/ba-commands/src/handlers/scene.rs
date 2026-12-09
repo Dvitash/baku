@@ -496,44 +496,6 @@ pub(crate) fn shape_object_summary(mut row: Value, primitive: Option<&str>) -> V
     row
 }
 
-/// Bounding box payload (min/max/center/dimensions/corners) from eight world corners.
-pub(crate) fn bbox_payload(corners: &[[f64; 3]]) -> Value {
-    let mut mins = [f64::INFINITY; 3];
-    let mut maxs = [f64::NEG_INFINITY; 3];
-    for c in corners {
-        for i in 0..3 {
-            mins[i] = mins[i].min(c[i]);
-            maxs[i] = maxs[i].max(c[i]);
-        }
-    }
-    if corners.is_empty() {
-        mins = [0.0; 3];
-        maxs = [0.0; 3];
-    }
-    let center = [
-        (mins[0] + maxs[0]) / 2.0,
-        (mins[1] + maxs[1]) / 2.0,
-        (mins[2] + maxs[2]) / 2.0,
-    ];
-    let dims = [maxs[0] - mins[0], maxs[1] - mins[1], maxs[2] - mins[2]];
-    json!({
-        "min": round_vec3(mins),
-        "max": round_vec3(maxs),
-        "center": round_vec3(center),
-        "dimensions": round_vec3(dims),
-        "corners": corners.iter().map(|c| round_vec3(*c)).collect::<Vec<_>>(),
-    })
-}
-
-fn corners_from_json(value: &Value) -> Option<Vec<[f64; 3]>> {
-    let rows = value.as_array()?;
-    let mut out = Vec::with_capacity(rows.len());
-    for row in rows {
-        out.push(as_vec3(row)?);
-    }
-    if out.is_empty() { None } else { Some(out) }
-}
-
 /// Shared Python prelude: imports and data-extraction helpers (no command logic).
 fn scene_samples(engine: &BlenderEngine, engine_id: &str) -> Option<i64> {
     let path = if engine_id == "CYCLES" {
@@ -542,10 +504,6 @@ fn scene_samples(engine: &BlenderEngine, engine_id: &str) -> Option<i64> {
         "scene.eevee.taa_render_samples"
     };
     rna_opt(engine, path).and_then(|v| v.as_i64())
-}
-
-fn scene_world(engine: &BlenderEngine) -> Value {
-    rna_opt(engine, "scene.world").unwrap_or(Value::Null)
 }
 
 fn filter_object_rows(rows: &mut Vec<Value>, params: &Value) {
@@ -644,11 +602,9 @@ fn attach_bounds(engine: &BlenderEngine, rows: &mut [Value]) -> Result<(), Comma
             .unwrap_or("")
             .to_string();
         if let Some(b) = bounds.get(&name) {
-            if b.is_object() {
-                obj.insert("world_bbox".into(), b.clone());
-            } else if let Some(corners) = corners_from_json(b) {
-                obj.insert("world_bbox".into(), bbox_payload(&corners));
-            }
+            let mut b = b.clone();
+            round_json_value(&mut b);
+            obj.insert("world_bbox".into(), b);
         }
     }
     Ok(())
@@ -997,10 +953,6 @@ pub fn handle_inspect(ctx: &mut CommandContext<'_>, params: &Value) -> Result<Va
         if let Some(camera) = base.get("camera").filter(|v| !v.is_null()) {
             out.insert("camera".into(), camera.clone());
         }
-        let world = scene_world(ctx.engine);
-        if !world.is_null() {
-            out.insert("world".into(), world);
-        }
         let frame_start = base.get("frame_start").and_then(Value::as_i64).unwrap_or(1);
         let frame_end = base.get("frame_end").and_then(Value::as_i64).unwrap_or(250);
         let (sections, omitted_names) =
@@ -1023,23 +975,15 @@ pub fn handle_inspect(ctx: &mut CommandContext<'_>, params: &Value) -> Result<Va
         .and_then(Value::as_array)
         .cloned()
         .unwrap_or_default();
-    for row in rows.iter_mut() {
-        if let Some(obj) = row.as_object_mut() {
-            for key in ["location", "rotation_euler", "scale"] {
-                if let Some(v) = obj.get(key).and_then(as_vec3) {
-                    obj.insert(key.to_string(), round_vec3(v));
-                }
-            }
-            if let Some(props) = obj.get_mut("custom_props") {
-                round_json_value(props);
-            }
-        }
-    }
+    rows.iter_mut().for_each(round_json_value);
     filter_object_rows(&mut rows, params);
     if include_bounds {
         attach_bounds(ctx.engine, &mut rows)?;
     }
     let mut out = raw;
+    if let Some(world) = out.get_mut("world") {
+        round_json_value(world);
+    }
     if let Some(obj) = out.as_object_mut() {
         obj.insert("objects".into(), Value::Array(rows));
         // The scene's collections are reported as the overview's tree, which a whole-scene
@@ -1192,9 +1136,6 @@ pub fn handle_object_inspect(
         );
         for key in ["location", "rotation_euler", "scale", "rotation_mode"] {
             obj.remove(key);
-        }
-        if let Some(corners) = obj.get("world_bbox").and_then(corners_from_json) {
-            obj.insert("world_bbox".into(), bbox_payload(&corners));
         }
         if let Some(rows) = obj.get("world_matrix").and_then(Value::as_array).cloned() {
             let rounded: Vec<Value> = rows
