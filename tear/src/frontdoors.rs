@@ -16,12 +16,16 @@
 //! - **M-FD-3** after a mutating command through the CLI or MCP, the scene (a bpy probe through
 //!   script.run) equals what the socket path would have produced: the reference model's view.
 //!
-//! The model is crate::model::Scene; mutations cover session.reset, object.create (cube,
-//! plane, empty), object.transform, object.delete, material.create/assign and modifier.add.
-//! Each mutation carries the documented outcome in the current state, including the error code:
-//! a missing name is NOT_FOUND, a duplicate object/modifier name or an object type that can't
-//! take the modifier or material slot is INVALID_STATE (modifier.add: 223b8c5). Modifier names
-//! are explicit and drawn from a tiny set, so duplicates are generated on purpose.
+//! The model is crate::model::Scene; mutations are session.reset and script.run programs that
+//! edit through the bpy binding (fixed code, the values in `params`): create a cube, plane or
+//! empty (D.meshes.new + from_pydata, D.objects.new, link), set its transform, D.objects.remove,
+//! get-or-create a material, put it in material slot 0, and add a named SUBSURF modifier. Each
+//! mutation carries its outcome in the current state: a program that reaches a missing name
+//! (D.objects.get gives null), an object type without material slots or modifiers (data is null,
+//! modifiers.new gives null), or a name Blender made unique (an existing object or modifier name
+//! comes back with a .001 suffix, which the program refuses after creating it) fails with
+//! SCRIPT_ERROR, and the atomic run must leave the scene exactly as before (M-FD-3's probe).
+//! Modifier names are explicit and drawn from a tiny set, so duplicates are generated on purpose.
 //!
 //! Also spot-checks **P-CLI-2** for read-only commands: the typed-flag form (--flag value) and
 //! --json produce the same result and exit status.
@@ -75,7 +79,9 @@ enum Op {
 enum Read {
     Ping,
     Info,
+    /// A read-only script.run listing the materials and their users.
     Materials,
+    /// snapshot.diff of the live scene against the baseline saved at open.
     Snapshots,
     Validate,
     Inspect {
@@ -86,12 +92,12 @@ enum Read {
         #[serde(default)]
         types: Option<Vec<String>>,
         #[serde(default)]
-        compact: bool,
+        detail: bool,
     },
     /// limit has the wrong JSON type.
     InspectBadLimit,
-    /// compact has the wrong JSON type.
-    InspectBadCompact,
+    /// detail has the wrong JSON type.
+    InspectBadDetail,
     /// An unknown parameter.
     InspectExtra,
     ObjectInspect {
@@ -107,14 +113,14 @@ impl Read {
         match self {
             Read::Ping => ("session.ping".into(), json!({})),
             Read::Info => ("session.info".into(), json!({})),
-            Read::Materials => ("material.list".into(), json!({})),
-            Read::Snapshots => ("snapshot.list".into(), json!({})),
+            Read::Materials => ("script.run".into(), json!({"code": MATERIALS_JS})),
+            Read::Snapshots => ("snapshot.diff".into(), json!({})),
             Read::Validate => ("scene.validate".into(), json!({})),
             Read::Inspect {
                 limit,
                 prefix,
                 types,
-                compact,
+                detail,
             } => {
                 let mut p = serde_json::Map::new();
                 if let Some(limit) = limit {
@@ -126,13 +132,13 @@ impl Read {
                 if let Some(types) = types {
                     p.insert("type_filter".into(), json!(types));
                 }
-                if *compact {
-                    p.insert("compact".into(), json!(true));
+                if *detail {
+                    p.insert("detail".into(), json!(true));
                 }
                 ("scene.inspect".into(), Value::Object(p))
             }
             Read::InspectBadLimit => ("scene.inspect".into(), json!({"limit": "many"})),
-            Read::InspectBadCompact => ("scene.inspect".into(), json!({"compact": 3})),
+            Read::InspectBadDetail => ("scene.inspect".into(), json!({"detail": 3})),
             Read::InspectExtra => ("scene.inspect".into(), json!({"bogus": 1})),
             Read::ObjectInspect { slot } => (
                 "scene.object_inspect".into(),
@@ -200,8 +206,78 @@ enum Expect {
     Ok,
     /// Must fail with exactly this documented error code.
     Err(&'static str),
-    /// Must fail, but which code is the daemon's business (validation order is not documented).
-    ErrAny,
+}
+
+/// The Materials read: names and user counts, read-only.
+const MATERIALS_JS: &str = "return D.materials.keys().map((n) => [n, D.materials.get(n).users]);";
+
+/// Creates `params.name` as a cube, plane (unit-size meshes from from_pydata) or empty in the
+/// scene collection, with the given transform (rotation in degrees). Blender gives a taken name
+/// a .001 suffix; the program refuses that after creating it, so the run rolls back.
+const CREATE_JS: &str = r#"
+const {name, primitive, location, rotation_degrees, scale} = params;
+const shapes = {
+  cube: [[[-1, -1, -1], [1, -1, -1], [1, 1, -1], [-1, 1, -1], [-1, -1, 1], [1, -1, 1], [1, 1, 1], [-1, 1, 1]],
+         [[0, 3, 2, 1], [4, 5, 6, 7], [0, 1, 5, 4], [1, 2, 6, 5], [2, 3, 7, 6], [3, 0, 4, 7]]],
+  plane: [[[-1, -1, 0], [1, -1, 0], [1, 1, 0], [-1, 1, 0]], [[0, 1, 2, 3]]],
+};
+let me = null;
+if (shapes[primitive]) {
+  me = D.meshes.new(name);
+  me.from_pydata(shapes[primitive][0], [], shapes[primitive][1]);
+  me.update();
+}
+const ob = D.objects.new(name, me);
+C.scene.collection.objects.link(ob);
+if (ob.name !== name) throw new Error(`an object named ${name} already exists`);
+ob.location = location;
+ob.rotation_euler = rotation_degrees.map((d) => d * Math.PI / 180);
+ob.scale = scale;
+return ob.name;
+"#;
+
+/// Sets an object's transform (rotation in degrees).
+const TRANSFORM_JS: &str = r#"
+const ob = D.objects.get(params.name);
+ob.location = params.location;
+ob.rotation_euler = params.rotation_degrees.map((d) => d * Math.PI / 180);
+ob.scale = params.scale;
+return ob.name;
+"#;
+
+const DELETE_JS: &str = "D.objects.remove(D.objects.get(params.name));";
+
+/// Get-or-create: an existing material is kept as it is.
+const MATERIAL_JS: &str =
+    "return (D.materials.get(params.name) || D.materials.new(params.name)).name;";
+
+/// Puts the material in the object's first material slot (appending one when there is none).
+const ASSIGN_JS: &str = r#"
+const ob = D.objects.get(params.object);
+const mat = D.materials.get(params.material);
+if (!mat) throw new Error(`no material ${params.material}`);
+const slots = ob.data.materials;
+if (slots.length) slots[0] = mat;
+else slots.append(mat);
+return ob.material_slots.length;
+"#;
+
+/// Adds a named SUBSURF modifier; Blender gives a taken name a .001 suffix, which the program
+/// refuses after adding it, so the run rolls back.
+const MODIFIER_JS: &str = r#"
+const ob = D.objects.get(params.object);
+const m = ob.modifiers.new(params.name, 'SUBSURF');
+m.levels = params.levels;
+m.render_levels = params.levels;
+if (m.name !== params.name) throw new Error(`a modifier named ${params.name} already exists`);
+return m.name;
+"#;
+
+fn script(code: &str, params: Value) -> (String, Value) {
+    (
+        "script.run".into(),
+        json!({"code": code.trim(), "params": params}),
+    )
 }
 
 fn object_name(slot: u32) -> String {
@@ -230,10 +306,10 @@ impl Mut {
                 loc,
                 rot,
                 scale,
-            } => (
-                "object.create".into(),
+            } => script(
+                CREATE_JS,
                 json!({
-                    "type": primitive.kind(),
+                    "primitive": primitive.kind(),
                     "name": object_name(*slot),
                     "location": quarters(*loc),
                     "rotation_degrees": ints(*rot),
@@ -245,8 +321,8 @@ impl Mut {
                 loc,
                 rot,
                 scale,
-            } => (
-                "object.transform".into(),
+            } => script(
+                TRANSFORM_JS,
                 json!({
                     "name": object_name(*slot),
                     "location": quarters(*loc),
@@ -254,42 +330,31 @@ impl Mut {
                     "scale": ints(*scale),
                 }),
             ),
-            Mut::Delete { slot } => (
-                "object.delete".into(),
-                json!({"objects": [object_name(*slot)]}),
-            ),
-            Mut::Material { mi } => (
-                "material.create".into(),
-                json!({"name": material_name(*mi)}),
-            ),
-            Mut::Assign { slot, mi } => (
-                "material.assign".into(),
+            Mut::Delete { slot } => script(DELETE_JS, json!({"name": object_name(*slot)})),
+            Mut::Material { mi } => script(MATERIAL_JS, json!({"name": material_name(*mi)})),
+            Mut::Assign { slot, mi } => script(
+                ASSIGN_JS,
                 json!({"object": object_name(*slot), "material": material_name(*mi)}),
             ),
-            Mut::Modifier { slot, name } => {
-                // Names come from a tiny generated set, so a repeat on the same object is an
-                // explicit duplicate: modifier.add rejects it with INVALID_STATE (223b8c5).
-                (
-                    "modifier.add".into(),
-                    json!({
-                        "object": object_name(*slot),
-                        "type": "SUBSURF",
-                        "name": format!("Sub{name}"),
-                        "props": {"levels": 2},
-                    }),
-                )
-            }
+            // Names come from a tiny generated set, so a repeat on the same object is an
+            // explicit duplicate the program refuses.
+            Mut::Modifier { slot, name } => script(
+                MODIFIER_JS,
+                json!({"object": object_name(*slot), "name": format!("Sub{name}"), "levels": 2}),
+            ),
         }
     }
 
-    /// What the documented behaviour of the command does with these params in this state: it
-    /// must succeed, or fail with the documented code, and a failure must leave the scene alone.
+    /// What the program does with these params in this state: it must succeed, or fail with
+    /// SCRIPT_ERROR, and a failure must leave the scene alone (the run is atomic).
     fn expect(&self, scene: &Scene) -> Expect {
+        let fail = Expect::Err("SCRIPT_ERROR");
         match self {
             Mut::Reset | Mut::Material { .. } => Expect::Ok,
+            // The name is taken: Blender suffixes it and the program refuses that.
             Mut::Create { slot, .. } => {
                 if scene.objects.contains_key(&object_name(*slot)) {
-                    Expect::Err("INVALID_STATE")
+                    fail
                 } else {
                     Expect::Ok
                 }
@@ -298,34 +363,27 @@ impl Mut {
                 if scene.objects.contains_key(&object_name(*slot)) {
                     Expect::Ok
                 } else {
-                    Expect::Err("NOT_FOUND")
+                    fail
                 }
             }
-            Mut::Assign { slot, mi } => {
-                let obj = scene.objects.get(&object_name(*slot));
-                let material = scene.materials.contains(&material_name(*mi));
-                match obj {
-                    None => Expect::Err("NOT_FOUND"),
-                    // Only geometry objects carry material slots (an EMPTY is INVALID_STATE),
-                    // but the handler may look the material up first, so don't pin the code
-                    // when both names are bad.
-                    Some(o) if o.kind != "MESH" && !material => Expect::ErrAny,
-                    Some(o) if o.kind != "MESH" => Expect::Err("INVALID_STATE"),
-                    Some(_) if !material => Expect::Err("NOT_FOUND"),
-                    Some(_) => Expect::Ok,
+            // A missing object or material, or an object without data (an EMPTY has no
+            // material slots).
+            Mut::Assign { slot, mi } => match scene.objects.get(&object_name(*slot)) {
+                Some(o) if o.kind == "MESH" && scene.materials.contains(&material_name(*mi)) => {
+                    Expect::Ok
                 }
-            }
+                _ => fail,
+            },
+            // A missing object, a type that takes no modifier (modifiers.new gives null) or a
+            // taken modifier name.
             Mut::Modifier { slot, name } => match scene.objects.get(&object_name(*slot)) {
-                None => Expect::Err("NOT_FOUND"),
-                // An object type that can't take the modifier and an explicit duplicate name
-                // are both scene-state errors (INVALID_STATE) since 223b8c5.
                 Some(o)
-                    if o.kind != "MESH"
-                        || o.modifiers.iter().any(|m| m.name == format!("Sub{name}")) =>
+                    if o.kind == "MESH"
+                        && !o.modifiers.iter().any(|m| m.name == format!("Sub{name}")) =>
                 {
-                    Expect::Err("INVALID_STATE")
+                    Expect::Ok
                 }
-                Some(_) => Expect::Ok,
+                _ => fail,
             },
         }
     }
@@ -473,7 +531,7 @@ fn valid_read_gen() -> GenDesc {
                         g::constant(json!(["EMPTY"])),
                     ]),
                 ),
-                ("compact", g::boolean()),
+                ("detail", g::boolean()),
             ]),
         ),
         (
@@ -494,7 +552,7 @@ fn read_gen() -> GenDesc {
             g::frequency([
                 (10, valid_read_gen()),
                 (1, g::constant(json!({"read": "InspectBadLimit"}))),
-                (1, g::constant(json!({"read": "InspectBadCompact"}))),
+                (1, g::constant(json!({"read": "InspectBadDetail"}))),
                 (1, g::constant(json!({"read": "InspectExtra"}))),
                 (1, g::constant(json!({"read": "ObjectInspectNoName"}))),
             ]),
@@ -938,6 +996,9 @@ impl AppTest for Frontdoors {
         let mut c = d.client()?;
         // A deterministic empty scene, so the model starts at Scene::default().
         c.call("session.reset", json!({}))?
+            .expect_ok("frontdoors-open")?;
+        // The baseline the Snapshots read diffs against (session.reset keeps snapshots).
+        c.call("snapshot.save", json!({}))?
             .expect_ok("frontdoors-open")?;
         let observed = probe(&mut c)?;
         let expected = Scene::default().view(Source::Probe);
@@ -1565,8 +1626,8 @@ impl App {
 
 /// Fields a door legitimately reports differently on two calls of the same read-only command:
 /// uptime and idle_seconds count wall time and command_count counts the calls themselves; pid is
-/// the process (documented in "ba describe session.ping" / "session.info"). Everything else must
-/// match.
+/// the process (documented in "ba describe session.ping" / "session.info"); a script run's
+/// summary.elapsed_ms is its wall time. Everything else must match.
 fn normalize(cmd: &str, mut value: Value) -> Value {
     if let Some(obj) = value.as_object_mut() {
         match cmd {
@@ -1578,6 +1639,11 @@ fn normalize(cmd: &str, mut value: Value) -> Value {
             "session.info" => {
                 for key in ["pid", "uptime_s", "command_count", "idle_seconds"] {
                     obj.remove(key);
+                }
+            }
+            "script.run" => {
+                if let Some(summary) = obj.get_mut("summary").and_then(Value::as_object_mut) {
+                    summary.remove("elapsed_ms");
                 }
             }
             _ => {}

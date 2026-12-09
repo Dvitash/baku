@@ -22,7 +22,8 @@
 //!   empty, **M-SNAP-1**);
 //! - the session's shm dir holds exactly one .blend per snapshot the model has;
 //! - undo by alias or steps lands where the model's history says, or fails NOT_FOUND at the root
-//!   (**M-SNAP-3**).
+//!   (**M-SNAP-3**);
+//! - an edit of a missing object fails with SCRIPT_ERROR and changes nothing.
 //!
 //! `snapshot.branch` and `snapshot.list` were removed with the command cut, so the old
 //! M-SNAP-4 does not apply to the 34-command surface.
@@ -77,6 +78,8 @@ pub enum PropVal {
     Str(String),
     /// Tenths.
     Vec([i64; 3]),
+    /// `null`: bpy's None, a property whose value is None.
+    Null,
 }
 
 impl PropVal {
@@ -86,6 +89,7 @@ impl PropVal {
             PropVal::Float(n) => json!((2 * n + 1) as f64 / 20.0),
             PropVal::Str(s) => json!(s),
             PropVal::Vec(v) => json!(v.map(|x| x as f64 / 10.0)),
+            PropVal::Null => Value::Null,
         }
     }
 }
@@ -114,8 +118,9 @@ pub enum Op {
         rot: [i64; 3],
         scale: [i64; 3],
     },
-    /// `ob[key] = val`; None sends null, which deletes the property. Keys are shared across
-    /// value types: the JSON type decides the property's type.
+    /// `ob[key] = val`, or with None `ob.pop(key)` (bpy: KeyError on a missing key, so the
+    /// atomic script fails and changes nothing). Keys are shared across value types: the JSON
+    /// type decides the property's type.
     Prop {
         name: String,
         key: String,
@@ -158,7 +163,8 @@ pub enum Op {
         index: i64,
         expr: String,
     },
-    /// Replaces a mesh's geometry: a triangle or a square pyramid.
+    /// Replaces a mesh's geometry (`clear_geometry` then `from_pydata`): a triangle or a square
+    /// pyramid.
     Remesh {
         name: String,
         tri: bool,
@@ -260,7 +266,7 @@ pub struct Snap {
 }
 
 /// The snapshot history and the live scene.
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, Default)]
 pub struct Model {
     pub live: Live,
     pub snaps: BTreeMap<String, Snap>,
@@ -271,20 +277,6 @@ pub struct Model {
     /// session.save slots.
     pub files: BTreeMap<u32, Live>,
     pub bug: Option<String>,
-}
-
-impl Default for Model {
-    fn default() -> Self {
-        Self {
-            live: Live::default(),
-            snaps: BTreeMap::new(),
-            order: Vec::new(),
-            current: None,
-            seq: 0,
-            files: BTreeMap::new(),
-            bug: None,
-        }
-    }
 }
 
 /// The trial's state as tear shows it with each step.
@@ -806,6 +798,14 @@ fn key_rotation(name: &str, index: i64, keys: &[(i64, f64)]) -> Value {
     )})
 }
 
+/// Runs one scene edit; the reply when the model expects it to apply, None when it must fail
+/// with `found`'s code.
+fn run_edit(app: &mut App, code: &str, found: &Expect) -> Result<Option<Value>, Failure> {
+    let r = app.c.call("script.run", json!({ "code": code }))?;
+    let v = expect("model", r, found)?;
+    Ok(found.is_ok().then_some(v))
+}
+
 fn mesh_arrays(tri: bool) -> (String, String) {
     if tri {
         (
@@ -830,24 +830,33 @@ impl SnapshotsTest {
     /// Applies a scene edit to the daemon and the model. Returns the reply.
     fn scene_op(&self, app: &mut App, m: &mut Model, op: &Op) -> Result<Value, Failure> {
         let live = &mut m.live;
-        let exists = live.scene.objects.contains_key(match op {
-            Op::Create { name, .. }
-            | Op::Transform { name, .. }
+        // An edit of a missing object reads `D.objects.get(name)`, which is null: the script
+        // throws (SCRIPT_ERROR) and its atomic run leaves the scene as it was; so does popping a
+        // missing property (KeyError). Creates only take free names and material edits only
+        // existing materials.
+        let exists = match op {
+            Op::Transform { name, .. }
             | Op::Prop { name, .. }
             | Op::Hide { name, .. }
             | Op::Vis { name, .. }
             | Op::Delete { name }
             | Op::Keyframe { name, .. }
             | Op::Drive { name, .. }
-            | Op::Remesh { name, .. } => name.as_str(),
-            // A material, not an object.
-            Op::MatRough { .. } | Op::MatCreate { .. } => "",
+            | Op::Remesh { name, .. } => live.scene.objects.contains_key(name),
+            Op::Create { .. } | Op::MatRough { .. } | Op::MatCreate { .. } => true,
             _ => unreachable!("not a scene edit"),
-        });
-        let found: Expect = if exists || matches!(op, Op::MatCreate { .. }) {
+        } && match op {
+            Op::Prop {
+                name,
+                key,
+                val: None,
+            } => live.scene.objects[name].custom_props.contains_key(key),
+            _ => true,
+        };
+        let found: Expect = if exists {
             Ok(())
         } else {
-            Err(vec![ErrorCode::NotFound])
+            Err(vec![ErrorCode::ScriptError])
         };
         match op {
             Op::Create { name, kind, loc } => {
@@ -904,10 +913,9 @@ impl SnapshotsTest {
                         tenths(*loc)[2]
                     ),
                 };
-                let v = app
-                    .c
-                    .call("script.run", json!({"code": code}))?
-                    .expect_ok("model")?;
+                let Some(v) = run_edit(app, &code, &found)? else {
+                    return Ok(Value::Null);
+                };
                 let data_name = data.map(|id| {
                     let n = free_data_name(&live.data_names, name);
                     live.data_names.insert(id, n.clone());
@@ -948,10 +956,9 @@ impl SnapshotsTest {
                     tenths(*scale)[1],
                     tenths(*scale)[2],
                 );
-                let v = app
-                    .c
-                    .call("script.run", json!({"code": code}))?
-                    .expect_ok("model")?;
+                let Some(v) = run_edit(app, &code, &found)? else {
+                    return Ok(Value::Null);
+                };
                 let o = live.scene.objects.get_mut(name).unwrap();
                 o.location = tenths(*loc);
                 o.scale = tenths(*scale);
@@ -962,14 +969,16 @@ impl SnapshotsTest {
             }
             Op::Prop { name, key, val } => {
                 let value = val.as_ref().map(PropVal::json).unwrap_or(Value::Null);
-                let code = format!(
-                    "D.objects.get('{name}')['{key}'] = {}",
-                    serde_json::to_string(&value).unwrap()
-                );
-                let v = app
-                    .c
-                    .call("script.run", json!({"code": code}))?
-                    .expect_ok("model")?;
+                let code = match val {
+                    Some(_) => format!(
+                        "D.objects.get('{name}')['{key}'] = {}",
+                        serde_json::to_string(&value).unwrap()
+                    ),
+                    None => format!("D.objects.get('{name}').pop('{key}')"),
+                };
+                let Some(v) = run_edit(app, &code, &found)? else {
+                    return Ok(Value::Null);
+                };
                 let o = live.scene.objects.get_mut(name).unwrap();
                 match val {
                     Some(_) => o.custom_props.insert(key.clone(), value),
@@ -984,10 +993,9 @@ impl SnapshotsTest {
                     "hide_render"
                 };
                 let code = format!("D.objects.get('{name}').{field} = {on}");
-                let v = app
-                    .c
-                    .call("script.run", json!({"code": code}))?
-                    .expect_ok("model")?;
+                let Some(v) = run_edit(app, &code, &found)? else {
+                    return Ok(Value::Null);
+                };
                 let o = live.scene.objects.get_mut(name).unwrap();
                 if *viewport {
                     o.hide_viewport = *on;
@@ -1001,10 +1009,9 @@ impl SnapshotsTest {
                 // Away from the default means writing default_away; back means its opposite.
                 let value = if *away { default_away } else { !default_away };
                 let code = format!("D.objects.get('{name}').{field} = {value}");
-                let v = app
-                    .c
-                    .call("script.run", json!({"code": code}))?
-                    .expect_ok("model")?;
+                let Some(v) = run_edit(app, &code, &found)? else {
+                    return Ok(Value::Null);
+                };
                 let props = live.vis.entry(name.clone()).or_default();
                 if *away {
                     props.insert(field.to_string(), default_away);
@@ -1018,10 +1025,9 @@ impl SnapshotsTest {
             }
             Op::MatCreate { mat } => {
                 let code = format!("const m = D.materials.new('{mat}')\nm.use_nodes = true");
-                let v = app
-                    .c
-                    .call("script.run", json!({"code": code}))?
-                    .expect_ok("model")?;
+                let Some(v) = run_edit(app, &code, &found)? else {
+                    return Ok(Value::Null);
+                };
                 live.scene.materials.insert(mat.clone());
                 Ok(v)
             }
@@ -1032,19 +1038,17 @@ impl SnapshotsTest {
                     "D.materials.get('{mat}').{path} = {}",
                     (*value as f64) / 10.0
                 );
-                let v = app
-                    .c
-                    .call("script.run", json!({"code": code}))?
-                    .expect_ok("model")?;
+                let Some(v) = run_edit(app, &code, &found)? else {
+                    return Ok(Value::Null);
+                };
                 live.rough.insert(mat.clone(), *value);
                 Ok(v)
             }
             Op::Delete { name } => {
                 let code = format!("D.objects.remove(D.objects.get('{name}'))");
-                let v = app
-                    .c
-                    .call("script.run", json!({"code": code}))?
-                    .expect_ok("model")?;
+                let Some(v) = run_edit(app, &code, &found)? else {
+                    return Ok(Value::Null);
+                };
                 live.delete_obj(name);
                 Ok(v)
             }
@@ -1061,6 +1065,9 @@ impl SnapshotsTest {
                     .c
                     .call("script.run", key_rotation(name, *index, &keys))?;
                 let v = expect("model", r, &found)?;
+                if !exists {
+                    return Ok(v);
+                }
                 let action = live.new_action();
                 let per_object = live.keys.entry(name.clone()).or_default();
                 per_object.clear();
@@ -1087,10 +1094,9 @@ impl SnapshotsTest {
                      d.driver.type = 'SCRIPTED'\n\
                      d.driver.expression = '{expr}'"
                 );
-                let v = app
-                    .c
-                    .call("script.run", json!({"code": code}))?
-                    .expect_ok("model")?;
+                let Some(v) = run_edit(app, &code, &found)? else {
+                    return Ok(Value::Null);
+                };
                 live.scene
                     .objects
                     .get_mut(name)
@@ -1100,12 +1106,14 @@ impl SnapshotsTest {
             }
             Op::Remesh { name, tri } => {
                 let (verts, faces) = mesh_arrays(*tri);
-                let code =
-                    format!("D.objects.get('{name}').data.from_pydata({verts}, [], {faces})");
-                let v = app
-                    .c
-                    .call("script.run", json!({"code": code}))?
-                    .expect_ok("model")?;
+                // from_pydata appends (vertices.add, then foreach_set over every vertex), so the
+                // old geometry goes first.
+                let code = format!(
+                    "const me = D.objects.get('{name}').data\nme.clear_geometry()\nme.from_pydata({verts}, [], {faces})"
+                );
+                let Some(v) = run_edit(app, &code, &found)? else {
+                    return Ok(Value::Null);
+                };
                 let d = live.scene.objects[name].data.unwrap();
                 live.scene.datas.get_mut(&d).unwrap().mesh = Some(if *tri {
                     MeshCounts {
@@ -1490,6 +1498,7 @@ impl AppTest for SnapshotsTest {
                                     (3, g::object([("Float", g::int(-20, 20))])),
                                     (2, g::object([("Str", g::element(["x", "y"]))])),
                                     (2, g::object([("Vec", vec3(-10, 10))])),
+                                    (1, g::constant("Null")),
                                     (2, none()),
                                 ]),
                             ),

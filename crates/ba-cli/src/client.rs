@@ -2,7 +2,7 @@
 
 use crate::error::CliError;
 use ba_protocol::transport::{self, Stream};
-use ba_protocol::{Request, Response, read_frame, write_frame};
+use ba_protocol::{Request, Response, write_frame};
 use serde_json::Value;
 use std::io;
 use std::path::Path;
@@ -51,7 +51,7 @@ impl Client {
                 _ => CallError::Unsent(io_error(error)),
             });
         }
-        match read_frame::<_, Response>(&mut self.stream) {
+        match Response::read(&mut self.stream, &mut |_| {}) {
             Ok(Some(response)) => Ok(response),
             Ok(None) => Err(CallError::NoReply(
                 CliError::connection("daemon closed the socket before responding")

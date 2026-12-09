@@ -2,23 +2,25 @@
 //! single-frame renders and stock Blender (M-REN-1..5, tear/PROPERTIES.md).
 //!
 //! Each trial runs a warm daemon A, where a random sequence of scene / material / modifier /
-//! light / camera / world / render.configure edits (and direct binding writes, `nodegraph.apply`
-//! and keyframe edits, the paths the stale-render fix eafe375 covered) is interleaved with
-//! renders, and a cold daemon B that only ever opens what A saved.
+//! light / camera / world / render-settings edits (all through script.run and the bpy binding:
+//! `bpy.ops.mesh.primitive_*_add`, `D.objects`, `D.materials` and their node trees,
+//! `ob.modifiers`, `C.scene.render` / `C.scene.cycles`, and keyframe edits, the paths the
+//! stale-render fix eafe375 covered) is interleaved with renders, and a cold daemon B that only
+//! ever opens what A saved.
 //!
 //! - **M-REN-1** `Cold`: A renders (warm), saves a copy of the .blend, B `session.open`s it and
 //!   renders with the identical call; the PNGs must agree within the engine's tolerance.
 //! - **M-REN-2** `Override` (render.frame with per-call overrides) and, on the GPU,
 //!   `Preview` / `Sheet`: the scene's render settings read through bpy before and after are equal.
-//! - **M-REN-3** `Sheet` (GPU): the contact sheet's size is `cols·tw + (cols+1)·border` by
-//!   `rows·th + (rows+1)·border`, gutters and empty cells are the plate colour, and each tile
+//! - **M-REN-3** `Sheet` (GPU): the contact sheet's size is `cols·tw + (cols+1)·gutter` by
+//!   `rows·th + (rows+1)·gutter`, gutters and empty cells are the plate colour, and each tile
 //!   equals `render.frame` of that frame with the same preset, size and samples
 //!   (`label_position: "none"`, so no label covers pixels).
 //! - **M-REN-4** every render's `stats` agree with the PNG on disk (recomputed here from the
-//!   documented definition: Rec.709 luma of 8-bit sRGB values in 0..1, `clipped_pct` = share of
-//!   pixels with luma >= 0.995) and are in range, and `is_blank` is true on every uniform frame
-//!   (`HideAll` makes those: only the world shows) and false on every frame with real content
-//!   (luma std >= 0.01). Frames in between (near-black, a few LSB of variance) aren't judged: the
+//!   documented definition: Rec.709 luma of 8-bit sRGB values in 0..1, premultiplied by alpha
+//!   (measured over black), `clipped_pct` = share of pixels with luma >= 0.995) and are in range,
+//!   and `is_blank` is true on every uniform frame, alpha included (`HideAll` makes those: only
+//!   the world shows) and false on every frame with real content (luma std >= 0.01). Frames in between (near-black, a few LSB of variance) aren't judged: the
 //!   docs only say "essentially uniform black or no variance".
 //! - **M-REN-5** `Stock`: A sets the scene's engine, renders it with the scene's settings and
 //!   saves a copy; stock Blender 5.3.0 (`$BA_TEAR_STOCK_BLENDER`, default ~/opt/blender/blender)
@@ -46,16 +48,13 @@
 //!   (`ba guide`'s recipe) and checks the scene evaluates to the keyed values, so the renders
 //!   above are of animated scenes rather than static ones.
 //! - **M-REN-1** `Sequence` too: A sets the scene's engine and renders a short range with
-//!   `render.sequence` (random start, length, step, chunk size, and 1 or 2 workers: with 2 the
-//!   frames are split across A's pool workers, which open A's saved state); B opens a saved
-//!   copy and renders each frame alone with `render.frame`. Every frame file must equal its cold
-//!   single render, the full report's `frames` (paths and stats) and `frames_rendered` must
-//!   list exactly the requested frames, and `workers` must report the daemons that rendered
-//!   (2 when two or more frames were asked of 2 workers, unless `pool_warnings` says why
-//!   fewer ran).
+//!   `render.sequence` (random start, length, step and chunk size); B opens a saved copy and
+//!   renders each frame alone with `render.frame`. Every frame file must equal its cold single
+//!   render, and the full report's `frames` (paths and stats) and `frames_rendered` must list
+//!   exactly the requested frames.
 //!
 //! - **M-REN-6** (`render` only) `GpuFree`: a GPU-only request (Workbench/EEVEE preview, frame or
-//!   contact sheet, `session.ping init_gpu`, a CUDA/OPTIX Cycles device) fails with INVALID_STATE
+//!   contact sheet, `session.ping init_gpu`, render.frame's `device: "GPU"`) fails with INVALID_STATE
 //!   and the opt-in hint naming BLENDER_AGENT_GPU=1, the scene (bpy probe) and render settings are
 //!   unchanged, and neither daemon has a /dev/nvidia* or /dev/dri device open.
 //!
@@ -143,8 +142,8 @@ const GPU_ONLY: [(&str, &str); 8] = [
     ),
     ("session.ping", r#"{"init_gpu": true}"#),
     (
-        "rna.set",
-        r#"{"path": "scene.cycles.device", "value": "GPU"}"#,
+        "render.frame",
+        r#"{"engine": "CYCLES", "device": "GPU", "width": 32, "height": 18}"#,
     ),
 ];
 
@@ -207,10 +206,6 @@ impl Engine {
 
 /// How far two renders of the same state may differ (defined once, in ba-imaging).
 type Tol = ba_imaging::PixelTolerance;
-
-fn one_worker() -> i64 {
-    1
-}
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub enum Op {
@@ -338,9 +333,6 @@ pub enum Op {
         len: i64,
         step: i64,
         chunk: i64,
-        /// render.sequence workers: 2 splits the frames across the session's pool.
-        #[serde(default = "one_worker")]
-        workers: i64,
     },
     Preview {
         mode: usize,
@@ -352,7 +344,7 @@ pub enum Op {
         mode: usize,
         frames: Vec<i64>,
         size: usize,
-        border: i64,
+        gutter: i64,
         cols: Option<i64>,
         samples: i64,
     },
@@ -363,6 +355,8 @@ pub struct Obj {
     name: String,
     /// "TYPE:name" per modifier.
     mods: Vec<String>,
+    /// The location index an F-curve animates (`Key`; a copy shares its source's action).
+    keyed: Option<usize>,
 }
 
 /// What the test tracks of the scene: names only. The pixel oracle is the cold daemon or stock
@@ -494,7 +488,9 @@ fn stats_of(img: &Img) -> Stats {
     let n = (img.w * img.h) as f64;
     let (mut sum, mut sq, mut mn, mut mx, mut clipped) = (0.0, 0.0, 1.0f64, 0.0f64, 0usize);
     for p in img.px.chunks(4) {
-        let l = (0.2126 * p[0] as f64 + 0.7152 * p[1] as f64 + 0.0722 * p[2] as f64) / 255.0;
+        // Measured over black: the luma is premultiplied by alpha (opaque images: alpha 1).
+        let l = (0.2126 * p[0] as f64 + 0.7152 * p[1] as f64 + 0.0722 * p[2] as f64) / 255.0
+            * (p[3] as f64 / 255.0);
         sum += l;
         sq += l * l;
         mn = mn.min(l);
@@ -513,8 +509,9 @@ fn stats_of(img: &Img) -> Stats {
     }
 }
 
+/// Every pixel the same, alpha included (a silhouette on transparent film is content).
 fn uniform(img: &Img) -> bool {
-    img.px.chunks(4).all(|p| p[..3] == img.px[..3])
+    img.px.chunks(4).all(|p| p == &img.px[..4])
 }
 
 /// M-REN-4 on one render reply and its PNG.
@@ -587,27 +584,154 @@ fn check_stats(reply: &Value, img: &Img, plant: bool) -> Result<(), Failure> {
 
 const SETTINGS: &str = r#"
 const s = C.scene, r = s.render, im = r.image_settings, v = s.view_settings;
-const cycles = async (p) => (await ba.rna.get({path: 'scene.cycles.' + p})).value;
 return {engine: r.engine, res: [r.resolution_x, r.resolution_y, r.resolution_percentage],
-  eevee_samples: s.eevee.taa_render_samples, cycles_samples: await cycles('samples'),
+  eevee_samples: s.eevee.taa_render_samples, cycles_samples: s.cycles.samples,
   use_simplify: r.use_simplify, simplify_subdivision: r.simplify_subdivision,
   simplify_subdivision_render: r.simplify_subdivision_render,
   film_transparent: r.film_transparent, format: [im.file_format, im.color_mode, im.color_depth],
   use_file_extension: r.use_file_extension, filepath: r.filepath, frame_current: s.frame_current,
-  view: [v.view_transform, v.look, v.exposure, v.gamma], cycles_device: await cycles('device'),
-  denoise: await cycles('use_denoising'), dither: r.dither_intensity,
+  view: [v.view_transform, v.look, v.exposure, v.gamma], cycles_device: s.cycles.device,
+  denoise: s.cycles.use_denoising, dither: r.dither_intensity,
   camera: s.camera ? s.camera.name : null};
 "#;
 
 /// Runs a program through script.run and returns its result.
 fn js(c: &mut Client, code: &str) -> Result<Value, Failure> {
+    js_with(c, code, json!({}))
+}
+
+/// Runs a program with `params` (the program's global) through script.run and returns its result.
+fn js_with(c: &mut Client, code: &str, params: Value) -> Result<Value, Failure> {
     let r = c
         .call(
             "script.run",
-            json!({ "code": code, "full_result": true, "timeout_ms": 120_000 }),
+            json!({ "code": code, "params": params, "full_result": true, "timeout_ms": 120_000 }),
         )?
         .ok()?;
     Ok(r.get("result").cloned().unwrap_or(Value::Null))
+}
+
+/// Writes one property through the binding: `target` is its JS path (`C.scene.cycles.device`).
+fn set(c: &mut Client, target: &str, value: Value) -> Result<Value, Failure> {
+    js(c, &format!("{target} = {value};"))
+}
+
+/// Adds `params.primitive` (a bpy.ops.mesh.primitive_<name>_add) at `params.location`, names the
+/// new object, sets its object scale and optionally shades it smooth.
+const CREATE_JS: &str = r#"
+const {primitive, name, location, scale, smooth} = params;
+bpy.ops.mesh['primitive_' + primitive + '_add']({location});
+const ob = C.active_object;
+ob.name = name;
+ob.scale = scale;
+if (smooth) ob.data.shade_smooth();
+return ob.name;
+"#;
+
+/// Creates or updates the camera "Cam" aimed at `params.look_at` (-Z towards it, Y up) and
+/// makes it the scene camera.
+const CAMERA_JS: &str = r#"
+const {location, look_at, lens, ortho} = params;
+let ob = D.objects.get('Cam');
+if (!ob) {
+  ob = D.objects.new('Cam', D.cameras.new('Cam'));
+  C.scene.collection.objects.link(ob);
+}
+ob.location = location;
+ob.rotation_euler = Vector(look_at).sub(ob.location).to_track_quat('-Z', 'Y').to_euler();
+if (lens !== undefined) ob.data.lens = lens;
+if (ortho !== undefined) {
+  ob.data.type = ortho ? 'ORTHO' : 'PERSP';
+  ob.data.ortho_scale = 8;
+}
+C.scene.camera = ob;
+return ob.name;
+"#;
+
+/// Creates or updates light `params.name` (type, energy, colour, location, aimed at look_at).
+const LIGHT_JS: &str = r#"
+const {name, type, energy, color, location, look_at} = params;
+let ob = D.objects.get(name);
+if (!ob) {
+  ob = D.objects.new(name, D.lights.new(name, type));
+  C.scene.collection.objects.link(ob);
+}
+ob.data.type = type;
+ob.data.energy = energy;
+if (color) ob.data.color = color;
+ob.location = location;
+if (look_at) ob.rotation_euler = Vector(look_at).sub(ob.location).to_track_quat('-Z', 'Y').to_euler();
+return ob.name;
+"#;
+
+/// Sets the scene world's colour and its Background node (creating the world when missing).
+const WORLD_JS: &str = r#"
+const {color, strength} = params;
+let w = C.scene.world;
+if (!w) {
+  w = D.worlds.new('World');
+  C.scene.world = w;
+}
+w.color = color;
+const bg = w.node_tree.nodes.get('Background');
+bg.inputs.get('Color').default_value = [...color, 1];
+if (strength !== undefined) bg.inputs.get('Strength').default_value = strength;
+return w.name;
+"#;
+
+/// Gets or creates material `params.name` and sets inputs of its Principled BSDF by socket name.
+const MATERIAL_JS: &str = r#"
+const m = D.materials.get(params.name) || D.materials.new(params.name);
+const p = m.node_tree.nodes.get('Principled BSDF');
+for (const [k, v] of Object.entries(params.inputs)) p.inputs.get(k).default_value = v;
+return m.name;
+"#;
+
+/// Puts material `params.material` in the first material slot of `params.object`.
+const ASSIGN_JS: &str = r#"
+const me = D.objects.get(params.object).data;
+const mat = D.materials.get(params.material);
+if (me.materials.length) me.materials[0] = mat;
+else me.materials.append(mat);
+return me.materials.length;
+"#;
+
+/// Edits material `params.mat`'s node tree: with `replace` the tree is cleared and the nodes
+/// are created (`type`, `name`), otherwise the named nodes are looked up; then their inputs are
+/// set by socket name and the links made. A link end is "Node.socket": a socket name, or an index
+/// where a node repeats a name (the Mix Shader's two "Shader" inputs are 1 and 2).
+const GRAPH_JS: &str = r#"
+const nt = D.materials.get(params.mat).node_tree;
+if (params.replace) nt.nodes.clear();
+for (const n of params.nodes) {
+  let node = nt.nodes.get(n.name);
+  if (params.replace) {
+    node = nt.nodes.new(n.type);
+    node.name = n.name;
+  }
+  for (const [k, v] of Object.entries(n.inputs || {})) node.inputs.get(k).default_value = v;
+}
+const socket = (list, s) => (/^[0-9]+$/.test(s) ? list[Number(s)] : list.get(s));
+for (const l of params.links) {
+  const [fn, fs] = l.from.split('.');
+  const [tn, ts] = l.to.split('.');
+  nt.links.new(socket(nt.nodes.get(fn).outputs, fs), socket(nt.nodes.get(tn).inputs, ts));
+}
+return nt.nodes.length;
+"#;
+
+fn material(c: &mut Client, name: &str, inputs: Value) -> Result<(), Failure> {
+    js_with(c, MATERIAL_JS, json!({ "name": name, "inputs": inputs }))?;
+    Ok(())
+}
+
+fn assign(c: &mut Client, obj: &str, mat: &str) -> Result<(), Failure> {
+    js_with(c, ASSIGN_JS, json!({ "object": obj, "material": mat }))?;
+    Ok(())
+}
+
+fn rgba(c: [f64; 3]) -> Value {
+    json!([c[0], c[1], c[2], 1.0])
 }
 
 fn settings(c: &mut Client) -> Result<Value, Failure> {
@@ -634,11 +758,6 @@ fn key_location(
          fc.update()"
     );
     c.call("script.run", json!({ "code": code }))?.ok()
-}
-
-fn rna(c: &mut Client, path: &str, value: Value) -> Result<Value, Failure> {
-    c.call("rna.set", json!({ "path": path, "value": value }))?
-        .ok()
 }
 
 /// The stock script: only the output (path, 8-bit PNG, RGBA when the film is transparent) and,
@@ -710,20 +829,20 @@ fn stock_render(blend: &Path, out: &Path, extra_samples: i64) -> Result<bool, Fa
 }
 
 fn nodes(c: &mut Client, mat: &str, nodes: Value, links: Value) -> Result<(), Failure> {
-    c.call(
-        "nodegraph.apply",
-        json!({ "target_type": "material", "target": mat, "mode": "replace", "nodes": nodes, "links": links }),
-    )?
-    .ok()?;
+    js_with(
+        c,
+        GRAPH_JS,
+        json!({ "mat": mat, "replace": true, "nodes": nodes, "links": links }),
+    )?;
     Ok(())
 }
 
 fn nodes_patch(c: &mut Client, mat: &str, nodes: Value) -> Result<(), Failure> {
-    c.call(
-        "nodegraph.apply",
-        json!({ "target_type": "material", "target": mat, "mode": "patch", "nodes": nodes }),
-    )?
-    .ok()?;
+    js_with(
+        c,
+        GRAPH_JS,
+        json!({ "mat": mat, "replace": false, "nodes": nodes, "links": [] }),
+    )?;
     Ok(())
 }
 
@@ -743,69 +862,63 @@ fn feature(
     let kind = FEATURES[feature % FEATURES.len()];
     match kind {
         "hull" => {
-            // Inverted hull: a scaled-up duplicate with flipped normals, backface culling and
+            // Inverted hull: a scaled-up copy with its own flipped mesh, backface culling and
             // black emission, so only its back faces show, as an outline around the object.
             let hull = format!("{obj}_hull{}", m.next);
-            c.call("object.duplicate", json!({ "name": obj, "new_name": hull }))?
-                .ok()?;
             let s = 1.03 + fa * 0.1;
-            c.call(
-                "object.transform",
-                json!({ "name": hull, "scale": [s, s, s], "delta": true }),
-            )?
-            .ok()?;
             js(
                 c,
                 &format!(
-                    "const o = D.objects.get({hull:?});\no.data = o.data.copy();\no.data.flip_normals();\no.data.update();\nreturn true;"
+                    "const src = D.objects.get({obj:?});\nconst o = src.copy();\no.name = {hull:?};\nC.scene.collection.objects.link(o);\no.scale = src.scale.toArray().map((v) => v * {s});\no.data = o.data.copy();\no.data.flip_normals();\no.data.update();\nreturn o.name;"
                 ),
             )?;
-            c.call(
-                "material.create",
-                json!({ "name": mat, "base_color": [0.0, 0.0, 0.0], "emission_color": [0.0, 0.0, 0.0],
-                        "emission_strength": 1.0, "roughness": 1.0 }),
-            )?
-            .ok()?;
-            rna(
+            material(
                 c,
-                &format!("materials[{mat:?}].use_backface_culling"),
+                &mat,
+                json!({ "Base Color": rgba([0.0, 0.0, 0.0]), "Emission Color": rgba([0.0, 0.0, 0.0]),
+                        "Emission Strength": 1.0, "Roughness": 1.0 }),
+            )?;
+            set(
+                c,
+                &format!("D.materials.get({mat:?}).use_backface_culling"),
                 json!(true),
             )?;
-            c.call(
-                "material.assign",
-                json!({ "object": hull, "material": mat, "slot_index": 0 }),
-            )?
-            .ok()?;
+            assign(c, &hull, &mat)?;
             m.objects.push(Obj {
                 name: hull,
                 mods: Vec::new(),
+                keyed: m
+                    .objects
+                    .iter()
+                    .find(|o| o.name == obj)
+                    .and_then(|o| o.keyed),
             });
             m.materials.push(mat);
             return Ok(());
         }
         "alpha_blended" | "alpha_dithered" => {
-            c.call(
-                "material.create",
-                json!({ "name": mat, "base_color": [fa, 0.4, 1.0 - fa], "alpha": 0.2 + fb * 0.6 }),
-            )?
-            .ok()?;
-            rna(
+            material(
                 c,
-                &format!("materials[{mat:?}].surface_render_method"),
+                &mat,
+                json!({ "Base Color": rgba([fa, 0.4, 1.0 - fa]), "Alpha": 0.2 + fb * 0.6 }),
+            )?;
+            set(
+                c,
+                &format!("D.materials.get({mat:?}).surface_render_method"),
                 json!(if kind == "alpha_blended" {
                     "BLENDED"
                 } else {
                     "DITHERED"
                 }),
             )?;
-            rna(
+            set(
                 c,
-                &format!("materials[{mat:?}].use_backface_culling"),
+                &format!("D.materials.get({mat:?}).use_backface_culling"),
                 json!(b % 2 == 0),
             )?;
         }
         "transparent" => {
-            c.call("material.create", json!({ "name": mat }))?.ok()?;
+            material(c, &mat, json!({}))?;
             nodes(
                 c,
                 &mat,
@@ -823,11 +936,7 @@ fn feature(
             )?;
         }
         "transmission" => {
-            c.call(
-                "material.create",
-                json!({ "name": mat, "roughness": fa * 0.5, "ior": 1.1 + fb }),
-            )?
-            .ok()?;
+            material(c, &mat, json!({ "Roughness": fa * 0.5, "IOR": 1.1 + fb }))?;
             nodes_patch(
                 c,
                 &mat,
@@ -835,11 +944,7 @@ fn feature(
             )?;
         }
         "displacement" => {
-            c.call(
-                "material.create",
-                json!({ "name": mat, "base_color": [0.6, 0.5, 0.3] }),
-            )?
-            .ok()?;
+            material(c, &mat, json!({ "Base Color": rgba([0.6, 0.5, 0.3]) }))?;
             nodes(
                 c,
                 &mat,
@@ -857,23 +962,23 @@ fn feature(
                     {"from": "P.BSDF", "to": "Out.Surface"}
                 ]),
             )?;
-            rna(
+            set(
                 c,
-                &format!("materials[{mat:?}].displacement_method"),
+                &format!("D.materials.get({mat:?}).displacement_method"),
                 json!(if b % 2 == 0 { "BOTH" } else { "BUMP" }),
             )?;
         }
         "sss_emission" => {
-            c.call(
-                "material.create",
-                json!({ "name": mat, "base_color": [0.9, 0.6, 0.5], "subsurface_weight": 0.2 + fa * 0.8,
-                        "subsurface_scale": 0.05 + fb * 0.3, "emission_color": [fb, 0.2, fa],
-                        "emission_strength": b.rem_euclid(4) as f64 }),
-            )?
-            .ok()?;
+            material(
+                c,
+                &mat,
+                json!({ "Base Color": rgba([0.9, 0.6, 0.5]), "Subsurface Weight": 0.2 + fa * 0.8,
+                        "Subsurface Scale": 0.05 + fb * 0.3, "Emission Color": rgba([fb, 0.2, fa]),
+                        "Emission Strength": b.rem_euclid(4) as f64 }),
+            )?;
         }
         _ => {
-            c.call("material.create", json!({ "name": mat }))?.ok()?;
+            material(c, &mat, json!({}))?;
             nodes(
                 c,
                 &mat,
@@ -899,23 +1004,54 @@ fn feature(
             )?;
         }
     }
-    c.call(
-        "material.assign",
-        json!({ "object": obj, "material": mat, "slot_index": 0 }),
-    )?
-    .ok()?;
+    assign(c, obj, &mat)?;
     m.materials.push(mat);
     Ok(())
 }
 
-fn mod_props(ty: &str, v: i64) -> Value {
-    match ty {
+/// The modifier's settings as binding writes on `m`.
+fn mod_props(ty: &str, v: i64) -> String {
+    let props = match ty {
         "SUBSURF" => json!({ "levels": v.clamp(0, 2), "render_levels": v.clamp(0, 2) }),
         "BEVEL" => json!({ "width": 0.02 + v as f64 * 0.03, "segments": 1 + v.clamp(0, 3) }),
         "ARRAY" => json!({ "count": 1 + v.clamp(0, 3) }),
         "SOLIDIFY" => json!({ "thickness": 0.05 + v as f64 * 0.05 }),
         _ => json!({ "deform_method": "TWIST", "angle": 0.3 * v as f64 }),
+    };
+    props
+        .as_object()
+        .into_iter()
+        .flatten()
+        .map(|(k, v)| format!("m.{k} = {v};\n"))
+        .collect()
+}
+
+/// A script write of `name`'s location: it lands, or, when an F-curve animates location[keyed],
+/// fails with the RNA_ANIMATED write guard naming exactly that channel and rolls back
+/// (`ba guide`: an unkeyed write to an animated property fails at write time).
+fn animated_write(
+    r: crate::harness::Reply,
+    name: &str,
+    keyed: Option<usize>,
+) -> Result<(), Failure> {
+    let Some(k) = keyed else {
+        r.ok()?;
+        return Ok(());
+    };
+    let e = r.expect_err(
+        "render-model@animated-write",
+        ba_protocol::ErrorCode::ScriptError,
+    )?;
+    let d = e.details.unwrap_or_default();
+    let want = json!({ "code": "RNA_ANIMATED", "rolled_back": true,
+                       "properties": [[format!("Object '{name}'"), "location", k]] });
+    let got = json!({ "code": d["code"], "rolled_back": d["rolled_back"],
+                      "properties": d["properties"].as_array().into_iter().flatten()
+                          .map(|p| json!([p["id"], p["data_path"], p["index"]])).collect::<Vec<_>>() });
+    if want != got {
+        return Err(mismatch("render-model@animated-write", want, got));
     }
+    Ok(())
 }
 
 /// True for the documented answer to a render that ran out of GPU memory on the shared card:
@@ -956,7 +1092,7 @@ fn device(c: &mut Client, m: &mut M, e: Engine) -> Result<(), Failure> {
     if let Some(dev) = e.device()
         && m.device.as_deref() != Some(dev)
     {
-        rna(c, "scene.cycles.device", json!(dev))?;
+        set(c, "C.scene.cycles.device", json!(dev))?;
         m.device = Some(dev.to_string());
     }
     Ok(())
@@ -1027,7 +1163,7 @@ impl Render {
             .call("session.open", json!({ "path": blend }))?
             .ok()?;
         if let Some(dev) = m.device.clone() {
-            rna(&mut app.cb, "scene.cycles.device", json!(dev))?;
+            set(&mut app.cb, "C.scene.cycles.device", json!(dev))?;
         }
         m.renders += 1;
         let cold_path = app.a.dir().join(format!("cold-{}.png", m.renders));
@@ -1060,20 +1196,19 @@ impl Render {
         let extra = if ctx.bug(BUG_STOCK) { 1 } else { 0 };
         let m = &mut ctx.state;
         // The engine is the scene's; which processor Cycles uses is scene.cycles.device.
-        let p = json!({ "engine": e.id() });
-        app.ca.call("render.configure", p)?.ok()?;
+        set(&mut app.ca, "C.scene.render.engine", json!(e.id()))?;
         if let Some(dev) = e.device() {
             m.device = Some(dev.to_string());
-            rna(&mut app.ca, "scene.cycles.device", json!(dev))?;
+            set(&mut app.ca, "C.scene.cycles.device", json!(dev))?;
         }
         if dither {
-            rna(&mut app.ca, "scene.render.dither_intensity", json!(1.0))?;
+            set(&mut app.ca, "C.scene.render.dither_intensity", json!(1.0))?;
         }
         m.renders += 1;
         let ours_path = app.a.dir().join(format!("ours-{}.png", m.renders));
         let Some((_, ours)) = frame(&mut app.ca, json!({}), &ours_path, plant_blank)? else {
             if dither {
-                rna(&mut app.ca, "scene.render.dither_intensity", json!(0.0))?;
+                set(&mut app.ca, "C.scene.render.dither_intensity", json!(0.0))?;
             }
             return Ok(json!(NO_VERDICT));
         };
@@ -1083,7 +1218,7 @@ impl Render {
             .call("session.save", json!({ "path": blend, "copy": true }))?
             .ok()?;
         if dither {
-            rna(&mut app.ca, "scene.render.dither_intensity", json!(0.0))?;
+            set(&mut app.ca, "C.scene.render.dither_intensity", json!(0.0))?;
         }
         let stock_path = app.a.dir().join(format!("stock-{}.png", m.stocks));
         if !stock_render(&blend, &stock_path, extra)? {
@@ -1108,17 +1243,15 @@ impl Render {
         len: i64,
         step: i64,
         chunk: i64,
-        workers: i64,
     ) -> Result<Value, Failure> {
         let e = self.engine(engine);
         let plant_seq = ctx.bug(BUG_SEQ);
         let m = &mut ctx.state;
         // render.sequence has no engine override: the scene's engine is set like Stock does.
-        let p = json!({ "engine": e.id() });
-        app.ca.call("render.configure", p)?.ok()?;
+        set(&mut app.ca, "C.scene.render.engine", json!(e.id()))?;
         if let Some(dev) = e.device() {
             m.device = Some(dev.to_string());
-            rna(&mut app.ca, "scene.cycles.device", json!(dev))?;
+            set(&mut app.ca, "C.scene.cycles.device", json!(dev))?;
         }
         let end = start + (len - 1) * step;
         let frames: Vec<i64> = (0..len).map(|i| start + i * step).collect();
@@ -1130,7 +1263,7 @@ impl Render {
         let r = app.ca.call(
             "render.sequence",
             json!({ "frame_start": start, "frame_end": end, "frame_step": step, "chunk_size": chunk,
-                    "workers": workers, "out_dir": dir, "detail": true }),
+                    "out_dir": dir, "detail": true }),
         )?;
         if gpu_oom_error(&r) {
             return Ok(json!(NO_VERDICT));
@@ -1156,15 +1289,6 @@ impl Render {
                         "frame_stats": stats.len() }),
             ));
         }
-        let expect_workers = if workers > 1 && len > 1 { 2 } else { 1 };
-        let limited = r["pool_warnings"].as_array().is_some_and(|w| !w.is_empty());
-        if r["workers"] != json!(expect_workers) && !limited {
-            return Err(mismatch(
-                "M-REN-1@sequence-workers",
-                json!({ "workers": expect_workers }),
-                json!({ "workers": r["workers"], "pool_warnings": r["pool_warnings"] }),
-            ));
-        }
         m.colds += 1;
         let blend = app.a.dir().join(format!("seq-{n}.blend"));
         app.ca
@@ -1174,7 +1298,7 @@ impl Render {
             .call("session.open", json!({ "path": blend }))?
             .ok()?;
         if let Some(dev) = m.device.clone() {
-            rna(&mut app.cb, "scene.cycles.device", json!(dev))?;
+            set(&mut app.cb, "C.scene.cycles.device", json!(dev))?;
         }
         let extra = if plant_seq {
             let s = settings(&mut app.cb)?;
@@ -1254,7 +1378,7 @@ impl Render {
             ));
         }
         if ctx.bug(BUG_LEAK) {
-            rna(c, "scene.render.resolution_percentage", json!(99))?;
+            set(c, "C.scene.render.resolution_percentage", json!(99))?;
         }
         let after = settings(c)?;
         if before != after {
@@ -1270,7 +1394,7 @@ impl Render {
         let (cmd, params) = GPU_ONLY[req % GPU_ONLY.len()];
         let mut params: Value = serde_json::from_str(params).unwrap_or_default();
         ctx.state.renders += 1;
-        if cmd.starts_with("render.") && cmd != "render.configure" {
+        if cmd.starts_with("render.") {
             params["path"] = json!(
                 app.a
                     .dir()
@@ -1291,7 +1415,7 @@ impl Render {
             ));
         }
         if ctx.bug(BUG_LEAK) {
-            rna(c, "scene.render.resolution_percentage", json!(99))?;
+            set(c, "C.scene.render.resolution_percentage", json!(99))?;
         }
         let after = (settings(c)?, crate::harness::probe::probe(c)?);
         if before != after {
@@ -1320,7 +1444,7 @@ impl Render {
         mode: usize,
         frames: Vec<i64>,
         size: usize,
-        border: i64,
+        gutter: i64,
         cols: Option<i64>,
         samples: i64,
     ) -> Result<Value, Failure> {
@@ -1332,13 +1456,14 @@ impl Render {
         let n = ctx.state.renders;
         let out = app.a.dir().join(format!("sheet-{n}.png"));
         let mut p = json!({ "preset": mode, "frames": frames, "tile_width": tw, "tile_height": th,
-                            "gutter": border, "samples": samples, "label_position": "none", "path": out });
+                            "gutter": gutter, "samples": samples, "label_position": "none", "path": out,
+                            "detail": true });
         if let Some(k) = cols {
             p["cols"] = json!(k);
         }
         let r = c.call("render.contact_sheet", p)?.ok()?;
         if ctx.bug(BUG_LEAK) {
-            rna(c, "scene.render.resolution_percentage", json!(99))?;
+            set(c, "C.scene.render.resolution_percentage", json!(99))?;
         }
         let after = settings(c)?;
         if before != after {
@@ -1353,8 +1478,8 @@ impl Render {
         }
         let k = cols.unwrap_or(auto).min(nf).max(1);
         let rows = (nf + k - 1) / k;
-        let ew = k * tw + (k + 1) * border;
-        let eh = rows * th + (rows + 1) * border;
+        let ew = k * tw + (k + 1) * gutter;
+        let eh = rows * th + (rows + 1) * gutter;
         let layout = json!({"width": ew, "height": eh, "cols": k, "rows": rows, "frames": frames, "label_position": "none"});
         let got = json!({"width": sheet.w, "height": sheet.h, "cols": r["cols"], "rows": r["rows"],
                          "frames": r["frames"], "label_position": r["label_position"]});
@@ -1363,8 +1488,8 @@ impl Render {
         }
         let cell = |i: i64| {
             (
-                border + (i % k) * (tw + border),
-                border + (i / k) * (th + border),
+                gutter + (i % k) * (tw + gutter),
+                gutter + (i / k) * (th + gutter),
             )
         };
         // Gutters and empty cells are the plate colour.
@@ -1455,34 +1580,37 @@ impl AppTest for Render {
         let (w, h) = SIZES[0];
         ca.call("session.reset", json!({ "width": w, "height": h }))?
             .ok()?;
-        ca.call(
-            "render.configure",
-            json!({ "engine": "CYCLES", "samples": 4, "view_transform": "Standard" }),
-        )?
-        .ok()?;
+        js(
+            &mut ca,
+            "const s = C.scene;\ns.render.engine = 'CYCLES';\ns.cycles.samples = 4;\ns.eevee.taa_render_samples = 4;\ns.view_settings.view_transform = 'Standard';",
+        )?;
         // A fixed, never animated seed, no denoiser and no dithering: see the module docs.
-        rna(&mut ca, "scene.cycles.use_denoising", json!(false))?;
-        rna(&mut ca, "scene.cycles.seed", json!(0))?;
-        rna(&mut ca, "scene.cycles.use_animated_seed", json!(false))?;
-        rna(&mut ca, "scene.render.dither_intensity", json!(0.0))?;
-        ca.call(
-            "camera.configure",
-            json!({ "name": "Cam", "location": [5.0, -5.0, 3.5], "look_at": [0.0, 0.0, 0.0], "set_active": true }),
-        )?
-        .ok()?;
-        ca.call("object.create", json!({ "type": "monkey", "name": "Base" }))?
-            .ok()?;
-        ca.call(
-            "light.configure",
-            json!({ "name": "Key", "light_type": "POINT", "energy": 800.0, "location": [3.0, -2.0, 4.0] }),
-        )?
-        .ok()?;
-        ca.call("world.configure", json!({ "color": [0.05, 0.06, 0.08] }))?
-            .ok()?;
+        set(&mut ca, "C.scene.cycles.use_denoising", json!(false))?;
+        set(&mut ca, "C.scene.cycles.seed", json!(0))?;
+        set(&mut ca, "C.scene.cycles.use_animated_seed", json!(false))?;
+        set(&mut ca, "C.scene.render.dither_intensity", json!(0.0))?;
+        js_with(
+            &mut ca,
+            CAMERA_JS,
+            json!({ "location": [5.0, -5.0, 3.5], "look_at": [0.0, 0.0, 0.0] }),
+        )?;
+        js_with(
+            &mut ca,
+            CREATE_JS,
+            json!({ "primitive": "monkey", "name": "Base", "location": [0.0, 0.0, 0.0],
+                    "scale": [1.0, 1.0, 1.0], "smooth": false }),
+        )?;
+        js_with(
+            &mut ca,
+            LIGHT_JS,
+            json!({ "name": "Key", "type": "POINT", "energy": 800.0, "location": [3.0, -2.0, 4.0] }),
+        )?;
+        js_with(&mut ca, WORLD_JS, json!({ "color": [0.05, 0.06, 0.08] }))?;
         ctx.state = M {
             objects: vec![Obj {
                 name: "Base".into(),
                 mods: Vec::new(),
+                keyed: None,
             }],
             lights: vec!["Key".into()],
             device: Some("CPU".into()),
@@ -1697,7 +1825,6 @@ impl AppTest for Render {
                         ("len", g::int(1, 3)),
                         ("step", g::int(1, 2)),
                         ("chunk", g::int(1, 3)),
-                        ("workers", g::int(1, 2)),
                     ],
                 ),
             )
@@ -1772,8 +1899,7 @@ impl AppTest for Render {
                 len,
                 step,
                 chunk,
-                workers,
-            } => return self.sequence(app, ctx, engine, start, len, step, chunk, workers),
+            } => return self.sequence(app, ctx, engine, start, len, step, chunk),
             Op::Preview {
                 mode,
                 size,
@@ -1784,10 +1910,10 @@ impl AppTest for Render {
                 mode,
                 frames,
                 size,
-                border,
+                gutter,
                 cols,
                 samples,
-            } => return self.sheet(app, ctx, mode, frames, size, border, cols, samples),
+            } => return self.sheet(app, ctx, mode, frames, size, gutter, cols, samples),
             _ => {}
         }
         let m = &mut ctx.state;
@@ -1803,39 +1929,46 @@ impl AppTest for Render {
                 m.next += 1;
                 let name = format!("O{}", m.next);
                 let s = f(scale, 10.0);
-                c.call(
-                    "object.create",
-                    json!({ "type": PRIMS[kind % PRIMS.len()], "name": name, "location": v3(loc, 10.0),
+                js_with(
+                    c,
+                    CREATE_JS,
+                    json!({ "primitive": PRIMS[kind % PRIMS.len()], "name": name, "location": v3(loc, 10.0),
                             "scale": [s, s, s], "smooth": smooth }),
-                )?
-                .ok()?;
+                )?;
                 m.objects.push(Obj {
                     name,
                     mods: Vec::new(),
+                    keyed: None,
                 });
             }
             Op::Move { obj: i, loc, rot } => {
-                let Some(name) = obj(i, m) else {
+                let Some(o) = pick(&m.objects, i) else {
                     return skip();
                 };
-                c.call(
-                    "object.transform",
-                    json!({ "name": name, "location": v3(loc, 10.0), "rotation_degrees": v3(rot, 0.1) }),
-                )?
-                .ok()?;
+                let r = c.call(
+                    "script.run",
+                    json!({ "code": "const ob = D.objects.get(params.name);\nob.location = params.location;\nob.rotation_euler = params.rotation_degrees.map((d) => d * Math.PI / 180);",
+                            "params": { "name": o.name, "location": v3(loc, 10.0), "rotation_degrees": v3(rot, 0.1) } }),
+                )?;
+                animated_write(r, &o.name, o.keyed)?;
             }
             Op::Hide { obj: i, hide } => {
                 let Some(name) = obj(i, m) else {
                     return skip();
                 };
-                c.call("object.set", json!({ "name": name, "hide_render": hide }))?
-                    .ok()?;
+                set(
+                    c,
+                    &format!("D.objects.get({name:?}).hide_render"),
+                    json!(hide),
+                )?;
             }
             Op::HideAll { hide } => {
-                for o in m.objects.clone() {
-                    c.call("object.set", json!({ "name": o.name, "hide_render": hide }))?
-                        .ok()?;
-                }
+                let names: Vec<&str> = m.objects.iter().map(|o| o.name.as_str()).collect();
+                js_with(
+                    c,
+                    "for (const n of params.names) D.objects.get(n).hide_render = params.hide;",
+                    json!({ "names": names, "hide": hide }),
+                )?;
             }
             Op::Delete { obj: i } => {
                 if m.objects.is_empty() {
@@ -1843,7 +1976,7 @@ impl AppTest for Render {
                 }
                 let k = i % m.objects.len();
                 let name = m.objects[k].name.clone();
-                c.call("object.delete", json!({ "name": name }))?.ok()?;
+                js(c, &format!("D.objects.remove(D.objects.get({name:?}));"))?;
                 m.objects.remove(k);
             }
             Op::Material {
@@ -1855,13 +1988,14 @@ impl AppTest for Render {
                 alpha,
             } => {
                 let name = format!("Mat{mat}");
-                c.call(
-                    "material.create",
-                    json!({ "name": name, "base_color": v3(color, 10.0), "roughness": f(rough, 10.0),
-                            "metallic": f(metal, 10.0), "emission_color": v3(color, 10.0),
-                            "emission_strength": emit as f64, "alpha": f(alpha.max(2), 10.0) }),
-                )?
-                .ok()?;
+                let col = [f(color[0], 10.0), f(color[1], 10.0), f(color[2], 10.0)];
+                material(
+                    c,
+                    &name,
+                    json!({ "Base Color": rgba(col), "Roughness": f(rough, 10.0),
+                            "Metallic": f(metal, 10.0), "Emission Color": rgba(col),
+                            "Emission Strength": emit as f64, "Alpha": f(alpha.max(2), 10.0) }),
+                )?;
                 if !m.materials.contains(&name) {
                     m.materials.push(name);
                 }
@@ -1870,11 +2004,7 @@ impl AppTest for Render {
                 let (Some(name), Some(mat)) = (obj(i, m), pick(&m.materials, mat).cloned()) else {
                     return skip();
                 };
-                c.call(
-                    "material.assign",
-                    json!({ "object": name, "material": mat, "slot_index": 0 }),
-                )?
-                .ok()?;
+                assign(c, &name, &mat)?;
             }
             Op::Feature {
                 obj: i,
@@ -1895,11 +2025,14 @@ impl AppTest for Render {
                 let ty = MODS[kind % MODS.len()];
                 m.next += 1;
                 let mname = format!("Mod{}", m.next);
-                c.call(
-                    "modifier.add",
-                    json!({ "object": m.objects[k].name, "type": ty, "name": mname, "props": mod_props(ty, v) }),
-                )?
-                .ok()?;
+                js(
+                    c,
+                    &format!(
+                        "const m = D.objects.get({:?}).modifiers.new({mname:?}, {ty:?});\n{}",
+                        m.objects[k].name,
+                        mod_props(ty, v)
+                    ),
+                )?;
                 m.objects[k].mods.push(format!("{ty}:{mname}"));
             }
             Op::ModSet {
@@ -1914,11 +2047,14 @@ impl AppTest for Render {
                 let Some((ty, mname)) = pick(&o.mods, mi).and_then(|s| s.split_once(':')) else {
                     return skip();
                 };
-                c.call(
-                    "modifier.set",
-                    json!({ "object": o.name, "name": mname, "props": mod_props(ty, v), "show_render": show }),
-                )?
-                .ok()?;
+                js(
+                    c,
+                    &format!(
+                        "const m = D.objects.get({:?}).modifiers.get({mname:?});\n{}m.show_render = {show};",
+                        o.name,
+                        mod_props(ty, v)
+                    ),
+                )?;
             }
             Op::ModRemove { obj: i, m: mi } => {
                 if m.objects.is_empty() {
@@ -1931,11 +2067,13 @@ impl AppTest for Render {
                 let j = mi % m.objects[k].mods.len();
                 let md = m.objects[k].mods.remove(j);
                 let (_, mname) = md.split_once(':').unwrap_or_default();
-                c.call(
-                    "modifier.remove",
-                    json!({ "object": m.objects[k].name, "name": mname }),
-                )?
-                .ok()?;
+                js(
+                    c,
+                    &format!(
+                        "const ob = D.objects.get({:?});\nob.modifiers.remove(ob.modifiers.get({mname:?}));",
+                        m.objects[k].name
+                    ),
+                )?;
             }
             Op::Light {
                 idx,
@@ -1955,12 +2093,12 @@ impl AppTest for Render {
                 if loc.iter().all(|v| v.abs() < 5) {
                     l = json!([0.0, -3.0, 3.0]);
                 }
-                c.call(
-                    "light.configure",
-                    json!({ "name": name, "light_type": ty, "energy": energy, "color": v3(color, 10.0),
+                js_with(
+                    c,
+                    LIGHT_JS,
+                    json!({ "name": name, "type": ty, "energy": energy, "color": v3(color, 10.0),
                             "location": l, "look_at": [0.0, 0.0, 0.0] }),
-                )?
-                .ok()?;
+                )?;
                 if !m.lights.contains(&name) {
                     m.lights.push(name);
                 }
@@ -1970,19 +2108,18 @@ impl AppTest for Render {
                 if loc.iter().all(|v| v.abs() < 2) {
                     l = json!([4.0, -4.0, 3.0]);
                 }
-                c.call(
-                    "camera.configure",
-                    json!({ "name": "Cam", "location": l, "look_at": [0.0, 0.0, 0.0], "lens": lens as f64,
-                            "type": if ortho { "ORTHO" } else { "PERSP" }, "ortho_scale": 8.0 }),
-                )?
-                .ok()?;
+                js_with(
+                    c,
+                    CAMERA_JS,
+                    json!({ "location": l, "look_at": [0.0, 0.0, 0.0], "lens": lens as f64, "ortho": ortho }),
+                )?;
             }
             Op::World { color, strength } => {
-                c.call(
-                    "world.configure",
+                js_with(
+                    c,
+                    WORLD_JS,
                     json!({ "color": v3(color, 10.0), "strength": f(strength, 10.0) }),
-                )?
-                .ok()?;
+                )?;
             }
             Op::Configure {
                 samples,
@@ -1991,43 +2128,52 @@ impl AppTest for Render {
                 transparent,
                 size,
             } => {
-                let mut p = json!({});
-                if let Some(s) = samples {
-                    p["samples"] = json!(s);
+                let mut code = String::from("const s = C.scene, r = s.render;\n");
+                if let Some(n) = samples {
+                    code +=
+                        &format!("s.cycles.samples = {n};\ns.eevee.taa_render_samples = {n};\n");
                 }
                 if let Some(e) = exposure {
-                    p["exposure"] = json!(e as f64 * 0.5);
+                    code += &format!("s.view_settings.exposure = {};\n", e as f64 * 0.5);
                 }
                 if let Some(v) = view {
-                    p["view_transform"] = json!(VIEWS[v % VIEWS.len()]);
+                    code += &format!(
+                        "s.view_settings.view_transform = {:?};\n",
+                        VIEWS[v % VIEWS.len()]
+                    );
                 }
                 if let Some(t) = transparent {
-                    p["film_transparent"] = json!(t);
+                    code += &format!("r.film_transparent = {t};\n");
                 }
                 if let Some(s) = size {
                     let (w, h) = SIZES[s % SIZES.len()];
-                    p["width"] = json!(w);
-                    p["height"] = json!(h);
+                    code += &format!("r.resolution_x = {w};\nr.resolution_y = {h};\n");
                 }
-                c.call("render.configure", p)?.ok()?;
-                // Only supplied parameters change: the scene's device stays (mbt-render.md #2).
+                code += "return s.cycles.device;";
+                // Only the written settings change: the scene's device stays (mbt-render.md #2).
                 let want = match m.device.as_deref() {
                     Some("CPU") | None => "CPU",
                     _ => "GPU",
                 };
-                let dev = c
-                    .call("rna.get", json!({ "path": "scene.cycles.device" }))?
-                    .ok()?;
-                if dev["value"] != json!(want) {
-                    return Err(mismatch(
-                        "render.configure@scene_device",
-                        json!(want),
-                        dev["value"].clone(),
-                    ));
+                let dev = js(c, &code)?;
+                if dev != json!(want) {
+                    return Err(mismatch("render.configure@scene_device", json!(want), dev));
                 }
             }
             Op::RnaEdit { obj: i, what, v } => {
                 // Direct writes through the binding, the way a script edits the scene.
+                if what % 4 == 0
+                    && let Some(o) = pick(&m.objects, i)
+                {
+                    let code = format!(
+                        "D.objects.get({:?}).location[2] = {};\nreturn true;",
+                        o.name,
+                        f(v, 10.0)
+                    );
+                    let r = c.call("script.run", json!({ "code": code }))?;
+                    animated_write(r, &o.name, o.keyed.filter(|&k| k == 2))?;
+                    return Ok(json!("ok"));
+                }
                 let code = match (what % 4, obj(i, m), pick(&m.materials, i)) {
                     (0, Some(o), _) => format!(
                         "D.objects.get({o:?}).location[2] = {};\nreturn true;",
@@ -2079,6 +2225,9 @@ impl AppTest for Render {
                 let (a, b) = (f(v1, 10.0), f(v2, 10.0));
                 let late = if plant_key { 1 } else { 0 };
                 key_location(c, &name, idx, [(f1, a), (f2 + late, b)])?;
+                if let Some(o) = m.objects.iter_mut().find(|o| o.name == name) {
+                    o.keyed = Some(idx);
+                }
                 // M-REN-1@keys: the scene evaluates to the values the keys were written with, so
                 // the renders below are of the animation the trial asked for.
                 let rows = c
@@ -2151,7 +2300,7 @@ impl AppTest for Render {
                     ));
                 }
                 if plant_leak {
-                    rna(c, "scene.render.resolution_percentage", json!(99))?;
+                    set(c, "C.scene.render.resolution_percentage", json!(99))?;
                 }
                 let after = settings(c)?;
                 if before != after {

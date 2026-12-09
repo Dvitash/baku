@@ -709,10 +709,10 @@ index 75b66379..ed21b2d2 100644
          TARGETS blender_cpu_check
 diff --git a/source/creator/ba_shim.cc b/source/creator/ba_shim.cc
 new file mode 100644
-index 00000000..6d5397da
+index 00000000..0eb6842f
 --- /dev/null
 +++ b/source/creator/ba_shim.cc
-@@ -0,0 +1,2778 @@
+@@ -0,0 +1,2801 @@
 +/* SPDX-FileCopyrightText: 2026 blender-agent contributors
 + * SPDX-License-Identifier: GPL-3.0-or-later
 + */
@@ -1469,6 +1469,13 @@ index 00000000..6d5397da
 +    case IDP_STRING:
 +      ss << json_escape(IDP_string_get(prop));
 +      break;
++    case IDP_ID: {
++      /* A data-block pointer: its name, null for an empty one (bpy's None). */
++      const ID *id = IDP_ID_get(prop);
++      if (id) ss << json_escape(id->name + 2);
++      else ss << "null";
++      break;
++    }
 +    case IDP_ARRAY: {
 +      if (!idprop_is_json_value(prop)) {
 +        ss << "null";
@@ -1510,6 +1517,7 @@ index 00000000..6d5397da
 +    case IDP_DOUBLE:
 +    case IDP_BOOLEAN:
 +    case IDP_STRING:
++    case IDP_ID:
 +      return true;
 +    case IDP_ARRAY:
 +      return ELEM(prop->subtype, IDP_INT, IDP_FLOAT, IDP_DOUBLE, IDP_BOOLEAN);
@@ -1531,6 +1539,11 @@ index 00000000..6d5397da
 +      return std::make_shared<io::serialize::BooleanValue>(IDP_bool_get(prop));
 +    case IDP_STRING:
 +      return std::make_shared<io::serialize::StringValue>(IDP_string_get(prop));
++    case IDP_ID:
++      if (const ID *id = IDP_ID_get(prop)) {
++        return std::make_shared<io::serialize::StringValue>(id->name + 2);
++      }
++      return std::make_shared<io::serialize::NullValue>();
 +    case IDP_ARRAY: {
 +      if (!idprop_is_json_value(prop)) {
 +        return nullptr;
@@ -1585,6 +1598,16 @@ index 00000000..6d5397da
 +  else if (p->type == IDP_STRING) {
 +    entry->append_str("value", IDP_string_get(p));
 +    entry->append_str("type", "STRING");
++  }
++  else if (p->type == IDP_ID) {
++    /* A data-block pointer: its name, null for an empty one (bpy's None). */
++    if (const ID *id = IDP_ID_get(p)) {
++      entry->append_str("value", id->name + 2);
++    }
++    else {
++      entry->append("value", std::make_shared<io::serialize::NullValue>());
++    }
++    entry->append_str("type", "ID");
 +  }
 +  else if (p->type == IDP_ARRAY) {
 +    auto arr = entry->append_array("value");
@@ -3493,10 +3516,10 @@ index 00000000..6d5397da
 +}  // extern "C"
 diff --git a/source/creator/ba_shim.h b/source/creator/ba_shim.h
 new file mode 100644
-index 00000000..07aba989
+index 00000000..1efb8612
 --- /dev/null
 +++ b/source/creator/ba_shim.h
-@@ -0,0 +1,313 @@
+@@ -0,0 +1,316 @@
 +/* SPDX-FileCopyrightText: 2026 blender-agent contributors
 + * SPDX-License-Identifier: GPL-3.0-or-later
 + *
@@ -3753,11 +3776,14 @@ index 00000000..07aba989
 +/* bpy.data.orphans_purge(...): unused data-blocks removed, as BKE_id_multi_tagged_delete counts. */
 +BA_API int32_t ba_rna_orphans_purge(
 +    int32_t do_local_ids, int32_t do_linked_ids, int32_t do_recursive, uint32_t *out_removed);
-+/* bpy's struct[key]: an ID property by name. get gives NONE when there is none (groups and lists are
-+ * refused); set with NONE removes it; keys gives the names as a JSON array (valid until the next call). */
++/* bpy's struct[key]: an ID property by name. get gives UNSET when there is none (groups and lists are
++ * refused); NONE, as set stores it, is None (an empty data-block pointer); keys gives the names as a
++ * JSON array (valid until the next call). */
 +BA_API int32_t ba_rna_idprop_get(uint64_t handle, const char *key, BaRnaValue *out);
 +BA_API int32_t ba_rna_idprop_set(uint64_t handle, const char *key, const BaRnaValue *value);
 +BA_API int32_t ba_rna_idprop_keys(uint64_t handle, const char **out_json);
++/* bpy_struct.pop(key): remove an ID property; BA_ERR_NOT_FOUND (nothing changed) when missing. */
++BA_API int32_t ba_rna_idprop_remove(uint64_t handle, const char *key);
 +BA_API int32_t ba_rna_keyframe_insert(
 +    uint64_t handle, const char *data_path, int32_t index, double frame, int32_t use_frame);
 +/* The values of a BA_RNA_TUPLE result, valid until the next ba_rna_* call. */
@@ -3812,10 +3838,10 @@ index 00000000..07aba989
 +#endif /* BA_SHIM_H */
 diff --git a/source/creator/ba_shim_anim.cc b/source/creator/ba_shim_anim.cc
 new file mode 100644
-index 00000000..9253dc10
+index 00000000..c5600886
 --- /dev/null
 +++ b/source/creator/ba_shim_anim.cc
-@@ -0,0 +1,548 @@
+@@ -0,0 +1,544 @@
 +/* SPDX-FileCopyrightText: 2026 blender-agent contributors
 + * SPDX-License-Identifier: GPL-3.0-or-later
 + *
@@ -4331,11 +4357,7 @@ index 00000000..9253dc10
 +        if (const IDProperty *grp = IDP_GetProperties(const_cast<ID *>(&ev->id))) {
 +          for (const IDProperty &p : grp->data.group) {
 +            if (std::strcmp(p.name, "_RNA_UI") == 0) continue;
-+            if (p.type == IDP_DOUBLE) cp_d->append_double(p.name, IDP_double_get(&p));
-+            else if (p.type == IDP_FLOAT) cp_d->append_double(p.name, IDP_float_get(&p));
-+            else if (p.type == IDP_INT) cp_d->append_int(p.name, IDP_int_get(&p));
-+            else if (p.type == IDP_BOOLEAN) cp_d->append_bool(p.name, IDP_bool_get(&p));
-+            else if (p.type == IDP_STRING) cp_d->append_str(p.name, IDP_string_get(&p));
++            if (auto value = idprop_to_value(&p)) cp_d->append(p.name, value);
 +          }
 +        }
 +        /* Pose bones in world space: head, tail and the bone's world matrix. */
@@ -4366,10 +4388,10 @@ index 00000000..9253dc10
 +}  // extern "C"
 diff --git a/source/creator/ba_shim_extra.cc b/source/creator/ba_shim_extra.cc
 new file mode 100644
-index 00000000..1330dc5e
+index 00000000..25439b8f
 --- /dev/null
 +++ b/source/creator/ba_shim_extra.cc
-@@ -0,0 +1,1561 @@
+@@ -0,0 +1,1579 @@
 +/* SPDX-FileCopyrightText: 2026 blender-agent contributors
 + * SPDX-License-Identifier: GPL-3.0-or-later
 + *
@@ -5685,9 +5707,27 @@ index 00000000..1330dc5e
 +    }
 +  }
 +
-+  wmOperatorStatus st = WM_operator_name_call_ptr(C, ot, wm::OpCallContext::ExecDefault, &props, nullptr);
++  /* As bpy calls an operator (pyop_call): its reports are kept, and an error among them fails the
++   * call whatever status it returned (bpy raises RuntimeError with them). */
++  ReportList reports;
++  BKE_reports_init(&reports, RPT_STORE | RPT_OP_HOLD | RPT_PRINT_HANDLED_BY_OWNER);
++  wmOperatorStatus st = WM_operator_call_py(
++      C, ot, wm::OpCallContext::ExecDefault, &props, &reports, false);
 +  WM_operator_properties_free(&props);
 +  ba_mark_scene_mutated(true);
++  char *error_reports = BKE_reports_string(&reports, RPT_ERROR);
++  BKE_reports_free(&reports);
++  if (error_reports) {
++    std::string message(error_reports);
++    MEM_delete(error_reports);
++    while (!message.empty() && message.back() == '\n') message.pop_back();
++    auto failed = std::make_shared<DictionaryValue>();
++    failed->append_bool("ok", false);
++    failed->append_str("error", "operator_failed");
++    failed->append_str("message", message);
++    *out_json = dup_cstr(serialize_json_val(*failed));
++    return BA_OK;
++  }
 +
 +  auto st_arr = out->append_array("status");
 +  if (st & OPERATOR_FINISHED) st_arr->append_str("FINISHED");
@@ -8171,10 +8211,10 @@ index 00000000..46cc2adf
 +}  // extern "C"
 diff --git a/source/creator/ba_shim_rna.cc b/source/creator/ba_shim_rna.cc
 new file mode 100644
-index 00000000..8c9c59c1
+index 00000000..ff46dc87
 --- /dev/null
 +++ b/source/creator/ba_shim_rna.cc
-@@ -0,0 +1,4424 @@
+@@ -0,0 +1,4466 @@
 +/* SPDX-FileCopyrightText: 2026 blender-agent contributors
 + * SPDX-License-Identifier: GPL-3.0-or-later
 + *
@@ -11122,10 +11162,12 @@ index 00000000..8c9c59c1
 +  return true;
 +}
 +
-+/** bpy's struct[key]: the ID property named key, as a value; NONE when there is none. */
++/** bpy's struct[key]: the ID property named key, as a value; UNSET when there is none (NONE is a
++ * stored None: an empty data-block pointer). */
 +BA_API int32_t ba_rna_idprop_get(uint64_t handle, const char *key, BaRnaValue *out)
 +{
 +  *out = {};
++  out->tag = BA_RNA_UNSET;
 +  Handle *h = resolve(handle);
 +  if (!h) {
 +    return BA_ERR_INVALID_STATE;
@@ -11161,6 +11203,9 @@ index 00000000..8c9c59c1
 +        out->tag = BA_RNA_HANDLE;
 +        out->num = encode(add_handle(make_handle(RNA_id_pointer_create(id), -1)));
 +      }
++      else {
++        out->tag = BA_RNA_NONE;
++      }
 +      return BA_OK;
 +    default:
 +      break;
@@ -11169,7 +11214,8 @@ index 00000000..8c9c59c1
 +  return BA_ERR_INVALID_ARG;
 +}
 +
-+/** bpy's struct[key] = value: sets, or with NONE removes, the ID property named key. An existing property
++/** bpy's struct[key] = value: sets the ID property named key (NONE stores an empty data-block pointer, as
++ * bpy stores None). An existing property
 + * keeps its type where the value fits it (a FLOAT stays FLOAT for whole numbers); otherwise it is replaced. */
 +BA_API int32_t ba_rna_idprop_set(uint64_t handle, const char *key, const BaRnaValue *value)
 +{
@@ -11214,7 +11260,7 @@ index 00000000..8c9c59c1
 +    }
 +  }
 +  const std::string idprop_path = idprop_data_path(ptr, key);
-+  if ((existing || v.tag != BA_RNA_NONE) && ptr.owner_id && !idprop_path.empty() &&
++  if (ptr.owner_id && !idprop_path.empty() &&
 +      !check_driven_with_embedded(ptr.owner_id, idprop_path, -1, label))
 +  {
 +    return BA_ERR_INVALID_ARG;
@@ -11223,9 +11269,9 @@ index 00000000..8c9c59c1
 +  IDPropertyTemplate t = {0};
 +  switch (v.tag) {
 +    case BA_RNA_NONE:
-+      if (existing) {
-+        IDP_FreeFromGroup(group, existing);
-+      }
++      /* As bpy stores None: an empty data-block pointer property. */
++      t.id = nullptr;
++      made = IDP_New(IDP_ID, &t, key);
 +      break;
 +    case BA_RNA_BOOL:
 +      if (existing && existing->type == IDP_BOOLEAN) {
@@ -11318,10 +11364,8 @@ index 00000000..8c9c59c1
 +      return BA_ERR_INVALID_ARG;
 +  }
 +  if (made) {
-+    if (existing) {
-+      IDP_FreeFromGroup(group, existing);
-+    }
-+    IDP_AddToGroup(group, made);
++    /* In the existing property's place, as bpy replaces it (keys() keeps its order). */
++    IDP_ReplaceInGroup_ex(group, made, existing, 0);
 +  }
 +  if (ptr.owner_id) {
 +    if (v.tag != BA_RNA_NONE && !idprop_path.empty()) {
@@ -11335,6 +11379,44 @@ index 00000000..8c9c59c1
 +        track_anim_write_with_embedded(ptr.owner_id, idprop_path, -1);
 +      }
 +    }
++    DEG_id_tag_update(ptr.owner_id, ID_RECALC_PARAMETERS | ID_RECALC_SYNC_TO_EVAL);
++  }
++  g_mutated = true;
++  return BA_OK;
++}
++
++/** bpy_struct.pop(key) / del struct[key]: remove an ID property; a missing key is an error that
++ * changes nothing (no ID property group is created for it). */
++BA_API int32_t ba_rna_idprop_remove(uint64_t handle, const char *key)
++{
++  Handle *h = resolve(handle);
++  if (!h) {
++    return BA_ERR_INVALID_STATE;
++  }
++  PointerRNA ptr = target_ptr(*h);
++  const std::string label = type_name(*h) + "['" + key + "']";
++  if (!ptr.type || !RNA_struct_idprops_check(ptr.type)) {
++    fail("del " + label + ": '" + type_name(*h) + "' does not support ID properties");
++    return BA_ERR_INVALID_ARG;
++  }
++  if (h->readonly || denied_write(ptr.type)) {
++    fail_code("RNA_READ_ONLY", "del " + label + ": read-only");
++    return BA_ERR_INVALID_STATE;
++  }
++  IDProperty *group = RNA_struct_idprops(&ptr, false);
++  IDProperty *existing = group ? IDP_GetPropertyFromGroup(group, key) : nullptr;
++  if (!existing) {
++    fail("KeyError: '" + std::string(key) + "' not found in " + type_name(*h));
++    return BA_ERR_NOT_FOUND;
++  }
++  const std::string idprop_path = idprop_data_path(ptr, key);
++  if (ptr.owner_id && !idprop_path.empty() &&
++      !check_driven_with_embedded(ptr.owner_id, idprop_path, -1, "del " + label))
++  {
++    return BA_ERR_INVALID_ARG;
++  }
++  IDP_FreeFromGroup(group, existing);
++  if (ptr.owner_id) {
 +    DEG_id_tag_update(ptr.owner_id, ID_RECALC_PARAMETERS | ID_RECALC_SYNC_TO_EVAL);
 +  }
 +  g_mutated = true;

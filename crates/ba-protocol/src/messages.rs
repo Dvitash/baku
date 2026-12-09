@@ -146,6 +146,27 @@ impl<'de> Deserialize<'de> for Response {
 }
 
 impl Response {
+    /// Read the response to a request just written: frames without `ok` before it are
+    /// ProgressEvents (job.wait stream_progress) and go to `progress`. `Ok(None)` when the
+    /// peer closed the stream cleanly before responding.
+    pub fn read<R: std::io::Read>(
+        r: &mut R,
+        progress: &mut dyn FnMut(Value),
+    ) -> std::io::Result<Option<Self>> {
+        loop {
+            let Some(frame) = crate::framing::read_frame::<_, Value>(r)? else {
+                return Ok(None);
+            };
+            if frame.get("ok").is_none() {
+                progress(frame);
+                continue;
+            }
+            return serde_json::from_value(frame)
+                .map(Some)
+                .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e));
+        }
+    }
+
     pub fn ok(id: Option<String>, result: Value, ms: f64) -> Self {
         Self {
             id,

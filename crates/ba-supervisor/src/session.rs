@@ -25,8 +25,7 @@ use crate::process::{
 use ba_protocol::shm::shm_base_dir;
 use ba_protocol::transport::{self, Stream};
 use ba_protocol::{
-    BaConfig, CommandError, ErrorCode, GpuDecision, GpuMode, Request, Response, read_frame,
-    write_frame,
+    BaConfig, CommandError, ErrorCode, GpuDecision, GpuMode, Request, Response, write_frame,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
@@ -1489,7 +1488,7 @@ fn exchange(socket_path: &Path, req: &Request, timeout: Duration) -> std::io::Re
     stream.set_read_timeout(Some(timeout))?;
     stream.set_write_timeout(Some(timeout))?;
     write_frame(&mut stream, req)?;
-    match read_frame::<_, Response>(&mut stream)? {
+    match Response::read(&mut stream, &mut |_| {})? {
         Some(response) => Ok(response),
         None => Err(std::io::Error::new(
             std::io::ErrorKind::UnexpectedEof,

@@ -54,8 +54,7 @@ use tear_host::{ErasedTest, Failure, TestInfo, g};
 
 /// Names the trial gives its objects (never the factory scene's).
 const NAMES: [&str; 3] = ["LcA", "LcB", "LcC"];
-/// The factory scene's collection; objects go there explicitly (what object.create does without
-/// `collection` is the authoring test's business).
+/// The factory scene's collection; the trial's objects are linked there.
 const COLLECTION: &str = "Collection";
 /// `--idle-shutdown` for the idle daemons, in seconds.
 const IDLE_SECS: u64 = 3;
@@ -131,8 +130,8 @@ pub enum Op {
         cli: bool,
         hurry: bool,
     },
-    /// SIGKILL the daemon and, without waiting, `ba object.create` (a mutating command the dying
-    /// daemon may accept and drop). busy: first park the actor in a 5 s script.run, start `ba`,
+    /// SIGKILL the daemon and, without waiting, `ba script.run` creating an empty (a mutating
+    /// command the dying daemon may accept and drop). busy: first park the actor in a 5 s script.run, start `ba`,
     /// and kill about a second later, so the daemon has most likely read the request but not run
     /// it (the documented CONNECTION_ERROR, details.retried=false path).
     CrashMutate {
@@ -403,7 +402,28 @@ fn wait_gone_while(
     Ok(None)
 }
 
-/// Adds what object.create made to the model.
+/// `script.run` params creating `name` (an empty, or a cube mesh of its own) at `l` in
+/// [`COLLECTION`].
+fn create_params(name: &str, cube: bool, l: [i64; 3]) -> Value {
+    let data = if cube {
+        format!(
+            "const me = D.meshes.new({name:?})\n\
+             me.from_pydata([[-1,-1,-1],[1,-1,-1],[1,1,-1],[-1,1,-1],[-1,-1,1],[1,-1,1],[1,1,1],[-1,1,1]], [], \
+             [[0,1,2,3],[4,7,6,5],[0,4,5,1],[1,5,6,2],[2,6,7,3],[3,7,4,0]])\n"
+        )
+    } else {
+        "const me = null\n".to_string()
+    };
+    let [x, y, z] = loc(l);
+    json!({"code": format!(
+        "{data}const ob = D.objects.new({name:?}, me)\n\
+         D.collections.get({COLLECTION:?}).objects.link(ob)\n\
+         ob.location = [{x}, {y}, {z}]\n\
+         return ob.name"
+    )})
+}
+
+/// Adds what [`create_params`]'s script made to the model.
 fn model_create(s: &mut Scene, name: &str, cube: bool, l: [i64; 3]) {
     let mut o = if cube {
         let data = s.new_data(Some(MeshCounts {
@@ -572,7 +592,7 @@ impl App {
         let mut c = self.client()?;
         if ctx.bug("life4-leak-state") {
             // Planted: the "new" session still carries an object (state leaking across a stop).
-            c.ok("object.create", json!({"type": "empty", "name": "LcLeak"}))?;
+            c.ok("script.run", create_params("LcLeak", false, [0; 3]))?;
         }
         let info = c.ok("session.info", json!({}))?;
         for k in FRESH_INFO {
@@ -599,20 +619,15 @@ impl Lifecycle {
         cli: bool,
         ctx: &mut Ctx<Model>,
     ) -> Result<Value, Failure> {
-        let params = json!({
-            "type": if cube { "cube" } else { "empty" },
-            "name": name,
-            "location": loc(l),
-            "collection": COLLECTION,
-        });
+        let params = create_params(name, cube, l);
         let r = if cli {
             ba_ok(
                 &app.d,
                 "unexpected-error",
-                &["object.create", "--json", &params.to_string()],
+                &["script.run", "--json", &params.to_string()],
             )?
         } else {
-            app.client()?.ok("object.create", params)?
+            app.client()?.ok("script.run", params)?
         };
         model_create(&mut ctx.state.scene, name, cube, l);
         Ok(r)
@@ -664,14 +679,8 @@ impl Lifecycle {
         busy: bool,
         ctx: &mut Ctx<Model>,
     ) -> Result<Value, Failure> {
-        let params = json!({
-            "type": "empty",
-            "name": name,
-            "location": loc(l),
-            "collection": COLLECTION,
-        })
-        .to_string();
-        let args = ["object.create", "--json", params.as_str()];
+        let params = create_params(name, false, l).to_string();
+        let args = ["script.run", "--json", params.as_str()];
         let (old, (code, v)) = if busy {
             let mut c = app.client()?;
             let sleeper = std::thread::spawn(move || {
@@ -709,7 +718,7 @@ impl Lifecycle {
                 return Err(Failure::assert(
                     "M-LIFE-1@retry",
                     format!(
-                        "ba object.create right after the SIGKILL exited {code}: {v} (documented: \
+                        "ba script.run right after the SIGKILL exited {code}: {v} (documented: \
                          a result on the recovered session, or CONNECTION_ERROR with \
                          details.retried=false)"
                     ),
@@ -1176,17 +1185,17 @@ impl AppTest for Lifecycle {
                 cli,
             } => self.create(app, &name, cube, l, cli, ctx),
             Op::Move { name, loc: l } => {
-                let r = app.client()?.ok(
-                    "object.transform",
-                    json!({"name": name, "location": loc(l)}),
-                )?;
+                let [x, y, z] = loc(l);
+                let code = format!("D.objects.get({name:?}).location = [{x}, {y}, {z}]");
+                let r = app.client()?.ok("script.run", json!({ "code": code }))?;
                 if let Some(o) = ctx.state.scene.objects.get_mut(&name) {
                     o.location = loc(l);
                 }
                 Ok(r)
             }
             Op::Delete { name } => {
-                let r = app.client()?.ok("object.delete", json!({ "name": name }))?;
+                let code = format!("D.objects.remove(D.objects.get({name:?}))");
+                let r = app.client()?.ok("script.run", json!({ "code": code }))?;
                 ctx.state.scene.delete(std::slice::from_ref(&name));
                 ctx.state.scene.gc_datas();
                 Ok(r)

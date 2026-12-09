@@ -1222,6 +1222,7 @@ pub mod rna {
         get: unsafe extern "C" fn(u64, *const c_char, *mut Value) -> c_int,
         set: unsafe extern "C" fn(u64, *const c_char, *const Value) -> c_int,
         keys: unsafe extern "C" fn(u64, *mut *const c_char) -> c_int,
+        remove: unsafe extern "C" fn(u64, *const c_char) -> c_int,
     }
 
     fn idprops() -> Result<&'static IdProps> {
@@ -1232,6 +1233,7 @@ pub mod rna {
                 get: sym(c"ba_rna_idprop_get")?,
                 set: sym(c"ba_rna_idprop_set")?,
                 keys: sym(c"ba_rna_idprop_keys")?,
+                remove: sym(c"ba_rna_idprop_remove")?,
             })
         });
         fns.as_ref().ok_or_else(|| ShimError {
@@ -1252,6 +1254,12 @@ pub mod rna {
     pub fn idprop_set(h: f64, key: &str, value: &Value) -> Result<()> {
         let key = cstring(key)?;
         check(unsafe { (idprops()?.set)(handle(h), key.as_ptr(), value) })
+    }
+
+    /// Remove a struct's ID property (bpy_struct.pop); NOT_FOUND, changing nothing, when missing.
+    pub fn idprop_remove(h: f64, key: &str) -> Result<()> {
+        let key = cstring(key)?;
+        check(unsafe { (idprops()?.remove)(handle(h), key.as_ptr()) })
     }
 
     /// The names of a struct's ID properties, as a JSON array.

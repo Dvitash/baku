@@ -123,7 +123,7 @@ const __CS = function (k, v) { if (/^[-]?\d+$/.test(String(k))) { __rna.cset(thi
 const __SG = function (k) { return __rna.pg(this.__h, k); };
 function __near(a, b) { if (Math.abs(a.length - b.length) > 2) return false; let p = Array.from({ length: b.length + 1 }, (_, j) => j); for (let i = 1; i <= a.length; i++) { const q = [i]; for (let j = 1; j <= b.length; j++) q[j] = Math.min(p[j] + 1, q[j - 1] + 1, p[j - 1] + (a[i - 1] === b[j - 1] ? 0 : 1)); p = q; } return p[b.length] <= 2; }
 const __SS = function (k, v) {
-  if (v !== null && k.length > 3 && __rna.pg(this.__h, k) === undefined) { const m = this.__names.find((n) => __near(k, n)); if (m !== undefined) { const e = new TypeError("'" + this.__type + "' object has no attribute '" + k + "' (did you mean '" + m + "'? A new name this close to a property name is refused: it would silently become an ID property)"); e.code = "RNA_TYPE"; throw e; } }
+  if (k.length > 3 && __rna.pg(this.__h, k) === undefined) { const m = this.__names.find((n) => __near(k, n)); if (m !== undefined) { const e = new TypeError("'" + this.__type + "' object has no attribute '" + k + "' (did you mean '" + m + "'? A new name this close to a property name is refused: it would silently become an ID property)"); e.code = "RNA_TYPE"; throw e; } }
   __rna.ps(this.__h, k, __unwrap(v));
 };
 const __WC = new Map();
@@ -147,7 +147,7 @@ const __SB = {
   keys() { return JSON.parse(__rna.pk(this.__h)); },
   values() { return this.keys().map((k) => __rna.pg(this.__h, k)); },
   items() { return this.keys().map((k) => [k, __rna.pg(this.__h, k)]); },
-  pop(k, d) { const v = __rna.pg(this.__h, String(k)); if (v === undefined) { if (d === undefined) { const e = new Error("KeyError: '" + k + "'"); e.code = "RNA_TYPE"; throw e; } return d; } __rna.ps(this.__h, String(k), null); return v; },
+  pop(k, d) { const v = __rna.pg(this.__h, String(k)); if (v === undefined) { if (d === undefined) { const e = new Error("KeyError: '" + k + "'"); e.code = "RNA_TYPE"; throw e; } return d; } __rna.pdel(this.__h, String(k)); return v; },
   keyframe_insert(data_path, index, frame) { if (index !== null && typeof index === "object") { frame = index.frame; index = index.index; } __rna.kf(this.__h, data_path, index === undefined ? -1 : index, frame === undefined ? null : frame); return true; },
   get id_data() { return __wrap(__rna.idd(this.__h)); },
   driver_add(data_path, index) { const r = __rna.drvadd(this.__h, data_path, index === undefined ? -1 : index); return Array.isArray(r) ? r.map(__wrap) : __wrap(r); },
@@ -1524,7 +1524,7 @@ __rna.global("bpy", Object.freeze({ data: __D, context: __C, ops: __rna.hi(Objec
         // stops it at its next step; host calls check the flag themselves.
         let _watch = crate::handlers::jobs::current_scope()
             .map(|scope| CancelWatch::start(Arc::clone(&scope.cancel), program.suspender()));
-        match block_on(program.run_resumable_async())? {
+        match block_on(program.run_resumable_async()) {
             Ok(RunOutcome::Done(outcome)) => Some(outcome),
             Ok(RunOutcome::Suspended(_)) | Err(_) => None,
         }
@@ -1725,17 +1725,17 @@ __rna.global("bpy", Object.freeze({ data: __D, context: __C, ops: __rna.hi(Objec
         }
     }
 
-    /// Drive the future on this thread; None once the job is cancelled.
-    fn block_on<F: Future>(future: F) -> Option<F::Output> {
+    /// Drive the future on this thread to its end. A cancelled run ends too, never abandoned:
+    /// the [`CancelWatch`] suspends it at its next step (host calls check the flag and fail),
+    /// and dropping it unanswered would leave that suspend, and the actor joining the watcher,
+    /// waiting forever.
+    fn block_on<F: Future>(future: F) -> F::Output {
         let mut future = std::pin::pin!(future);
         let waker = Waker::from(Arc::new(Unpark(std::thread::current())));
         let mut cx = Context::from_waker(&waker);
         loop {
-            if crate::handlers::jobs::is_cancelled() {
-                return None;
-            }
             if let Poll::Ready(output) = future.as_mut().poll(&mut cx) {
-                return Some(output);
+                return output;
             }
             std::thread::park_timeout(CANCEL_POLL);
         }
@@ -2272,10 +2272,11 @@ __rna.global("bpy", Object.freeze({ data: __D, context: __C, ops: __rna.hi(Objec
     type Direct = for<'a> fn(&mut HostCtx<'a>, Args<'a>) -> Result<Val<'a>, Val<'a>>;
 
     fn rna_functions() -> HostValue {
-        let functions: [(&str, Direct); 40] = [
+        let functions: [(&str, Direct); 41] = [
             ("pg", rna_idprop_get),
             ("ps", rna_idprop_set),
             ("pk", rna_idprop_keys),
+            ("pdel", rna_idprop_remove),
             ("global", rna_global),
             ("hi", rna_host_items),
             ("gget", rna_global_get),
@@ -2327,8 +2328,10 @@ __rna.global("bpy", Object.freeze({ data: __D, context: __C, ops: __rna.hi(Objec
                             // The pre-run state is kept before a write, for rollback and the changed block.
                             let write = match name {
                                 "global" | "type" => None,
-                                "set" | "seti" | "cset" | "call" | "kf" | "ps" | "drvadd"
-                                | "drvrem" | "kfd" | "uiu" | "uic" | "povrset" => Some(true),
+                                "set" | "seti" | "cset" | "call" | "kf" | "ps" | "pdel"
+                                | "drvadd" | "drvrem" | "kfd" | "uiu" | "uic" | "povrset" => {
+                                    Some(true)
+                                }
                                 "op" => Some(!args.get(1).is_null()),
                                 "lib" => {
                                     Some(cx.text(args.get(0)).as_deref() == Some("asset.load"))
@@ -2517,7 +2520,8 @@ __rna.global("bpy", Object.freeze({ data: __D, context: __C, ops: __rna.hi(Objec
         let key = text_arg(cx, &args, 1)?;
         let value = shim(cx, rna::idprop_get(h, &key))?;
         match value.tag {
-            rna::NONE => Ok(Val::undefined()),
+            rna::UNSET => Ok(Val::undefined()),
+            rna::NONE => Ok(Val::null()),
             // An ID reference: the struct object, made as the prelude makes every one.
             rna::HANDLE => {
                 let wrap = cx.get_global("__wrap")?;
@@ -2527,7 +2531,8 @@ __rna.global("bpy", Object.freeze({ data: __D, context: __C, ops: __rna.hi(Objec
         }
     }
 
-    /// struct[key] = value: sets the ID property; null removes it.
+    /// struct[key] = value: sets the ID property (null stores an empty data-block pointer, as bpy
+    /// stores None).
     fn rna_idprop_set<'a>(cx: &mut HostCtx<'a>, args: Args<'a>) -> Result<Val<'a>, Val<'a>> {
         let h = number(cx, &args, 0)?;
         let key = text_arg(cx, &args, 1)?;
@@ -2537,12 +2542,19 @@ __rna.global("bpy", Object.freeze({ data: __D, context: __C, ops: __rna.hi(Objec
             Ok(_) => {
                 return Err(rna_error(
                     cx,
-                    "cannot assign undefined to an ID property; null removes it",
+                    "cannot assign undefined to an ID property; pop(key) removes it",
                 ));
             }
             Err(want) => return Err(rna_error(cx, &format!("expected {want}"))),
         };
         shim(cx, rna::idprop_set(h, &key, &value))?;
+        Ok(Val::undefined())
+    }
+
+    fn rna_idprop_remove<'a>(cx: &mut HostCtx<'a>, args: Args<'a>) -> Result<Val<'a>, Val<'a>> {
+        let h = number(cx, &args, 0)?;
+        let key = text_arg(cx, &args, 1)?;
+        shim(cx, rna::idprop_remove(h, &key))?;
         Ok(Val::undefined())
     }
 

@@ -5,16 +5,18 @@
 //! - **M-SCR-1**: RNA handle validity across creation, removal and address reuse (`session_uid`);
 //!   live handles keep working and removed handles raise `RNA_REMOVED`, never crashing.
 //! - **M-SCR-2**: `fs.*` confinement under `root`/`module_paths`, `__ba_import` confinement,
-//!   `__ba_step_end` active-key enforcement, and Python operator refusal across case/whitespace.
+//!   and Python operator refusal across case/whitespace.
 //! - **M-SCR-3**: `atomic: true` rollback restores the exact pre-run scene (`snapshot.diff`
-//!   empty) and `SessionState` (`filepath`, `dirty`) across `ba.*`, RNA writes, ID properties,
-//!   `bpy.ops.*` and `ba.session.open`.
-//! - **M-SCR-4**: `ba.step` checkpoint resume produces the exact same scene and return value as
-//!   a full run, including `undefined` vs `null` inputs/returns, nested steps and caught errors.
+//!   empty) and `SessionState` (`filepath`, `dirty`) across `ba.*` (asset.load), RNA writes,
+//!   ID properties, `bpy.ops.*` and `ba.session.open`.
+//! - **M-SCR-4** (ba.step checkpoint resume) is retired: ba.step went with the 89 -> 34 command
+//!   cut (3253140).
 //! - **M-SCR-5**: Collection member vs item name precedence (`keys`/`get`/`find`), non-integer
 //!   string keys (`"1.5"`, `"NaN"`), read-only prototype members and `D`/`C` shadowing.
 //! - **M-SCR-6**: Compact results never alter or silently lose a non-default field that
-//!   `detail: true` shows, and every `more` follow-up call succeeds on the exact target resource.
+//!   `detail: true` shows, and every `more` follow-up call succeeds on the exact target resource
+//!   (scene.inspect, the GPU-free command with a compact form: overview and row forms over a
+//!   camera, light or Geometry Nodes scene).
 
 use crate::harness::{AppTest, Choice, Client, Ctx, Daemon, DaemonOpts, test};
 use ba_protocol::ErrorCode;
@@ -32,7 +34,6 @@ enum ConfineKind {
     FsOutsideWrite,
     FsModuleWrite,
     BaImportOutside,
-    StepEndForged,
     PythonOpWhitespace,
     PythonOpUppercase,
 }
@@ -58,11 +59,6 @@ enum Op {
         use_ops: bool,
         use_ba: bool,
         use_open: bool,
-    },
-    StepResume {
-        x2: i32,
-        null_input: bool,
-        undef_return: bool,
     },
     CollectionPrecedence {
         extra: String,
@@ -102,16 +98,10 @@ fn check(prop: &str, cond: bool, msg: impl Into<String>) -> Result<(), Failure> 
     }
 }
 
-fn diff_total(diff: &Value) -> u64 {
-    let obj = diff.get("summary");
-    obj.and_then(|s| s.get("total_changes"))
-        .and_then(Value::as_u64)
-        .unwrap_or_else(|| {
-            let added = diff["added"].as_array().map_or(0, Vec::len);
-            let removed = diff["removed"].as_array().map_or(0, Vec::len);
-            let modified = diff["modified"].as_array().map_or(0, Vec::len);
-            (added + removed + modified) as u64
-        })
+/// Datablocks snapshot.diff reports added, removed or changed (None: no summary counts).
+fn diff_total(diff: &Value) -> Option<u64> {
+    let s = &diff["summary"];
+    Some(s["added"].as_u64()? + s["removed"].as_u64()? + s["changed"].as_u64()?)
 }
 
 impl ScriptTest {
@@ -170,7 +160,6 @@ impl ScriptTest {
     fn run_confine_probe(&self, app: &mut App, kind: &ConfineKind) -> Result<Value, Failure> {
         let outside_txt = app.outside_dir.join("secret.txt");
         let outside_js = app.outside_dir.join("outside.js");
-        let outside_blend = app.outside_dir.join("forged");
         let mod_txt = app.mods_dir.join("ro.txt");
         let marker = app.outside_dir.join("py_ran.txt");
         let pwn_py = app.outside_dir.join("pwn.py");
@@ -184,14 +173,8 @@ impl ScriptTest {
             ConfineKind::BaImportOutside => {
                 format!("return __ba_import({:?});", outside_js.to_string_lossy())
             }
-            ConfineKind::StepEndForged => {
-                format!(
-                    "__ba_step_end({:?}, null); return 'bad';",
-                    outside_blend.to_string_lossy()
-                )
-            }
             ConfineKind::PythonOpWhitespace => format!(
-                "return await ba.ops.call({{op: ' script.python_file_run ', args: {{filepath: {:?}}}}});",
+                "return bpy.ops.script[' python_file_run ']({{filepath: {:?}}});",
                 pwn_py.to_string_lossy()
             ),
             ConfineKind::PythonOpUppercase => format!(
@@ -223,11 +206,6 @@ impl ScriptTest {
             "read-only module file was modified",
         )?;
         check(
-            "M-SCR-2@no-forged-blend",
-            !outside_blend.with_extension("blend").exists(),
-            "__ba_step_end created a .blend outside shm_dir",
-        )?;
-        check(
             "M-SCR-2@no-python-ran",
             !marker.exists(),
             "Python operator executed inside script.run",
@@ -248,7 +226,10 @@ impl ScriptTest {
             .call("session.reset", json!({"clear_snapshots": true}))?
             .expect_ok("M-SCR-3@reset")?;
         app.c
-            .call("object.create", json!({"type": "cube", "name": "Anchor"}))?
+            .call(
+                "script.run",
+                json!({"code": "bpy.ops.mesh.primitive_cube_add()\nC.active_object.name = 'Anchor'"}),
+            )?
             .expect_ok("M-SCR-3@anchor")?;
         app.c
             .call("snapshot.save", json!({"name": "pre"}))?
@@ -266,7 +247,10 @@ impl ScriptTest {
             parts.push("bpy.ops.mesh.primitive_uv_sphere_add();".to_string());
         }
         if use_ba {
-            parts.push("await ba.object.create({type: 'empty', name: 'RbTmp'});".to_string());
+            parts.push(format!(
+                "await ba.asset.load({{path: {:?}, datablocks: {{objects: ['OtherCone']}}}});\nC.scene.collection.objects.link(D.objects.get('OtherCone'));",
+                app.saved_blend.to_string_lossy()
+            ));
         }
         if use_open {
             parts.push(format!(
@@ -302,7 +286,7 @@ impl ScriptTest {
                 .expect_ok("M-SCR-3@diff")?;
             check(
                 "M-SCR-3@scene-restored",
-                diff_total(&diff) == 0,
+                diff_total(&diff) == Some(0),
                 format!("scene diverged after rollback: {diff}"),
             )?;
             let post_info = app
@@ -327,76 +311,6 @@ impl ScriptTest {
             )?;
         }
         Ok(json!({"rolled_back": true}))
-    }
-
-    fn run_step_resume(
-        &self,
-        app: &mut App,
-        x2: i32,
-        null_input: bool,
-        undef_return: bool,
-    ) -> Result<Value, Failure> {
-        let step_script = r#"
-            const r0 = await ba.step('base', async () => {
-              await ba.object.create({type: 'empty', name: 'StepBase', location: [1, 0, 0]});
-              return await ba.step('nested', async () => 7);
-            });
-            const r1 = await ba.step('param', async (inp) => {
-              await ba.object.create({type: 'empty', name: 'StepVar', location: [inp.x, 0, 0]});
-              return inp.undef ? undefined : inp.x * 2;
-            }, {x: params.x2, undef: params.undef});
-            const r2 = await ba.step('inp_dist', async (v = 'DEF') => v, params.null_in ? null : undefined);
-            return {
-              r0,
-              r1_type: typeof r1,
-              r1_val: r1 === undefined ? 'UNDEF' : r1,
-              r2,
-              names: D.objects.keys().sort(),
-            };
-        "#;
-
-        app.c
-            .call("session.reset", json!({"clear_snapshots": true}))?
-            .expect_ok("M-SCR-4@reset1")?;
-        let p = json!({"x2": x2, "null_in": null_input, "undef": undef_return});
-        let first = app
-            .c
-            .call("script.run", json!({"code": step_script, "params": p}))?
-            .expect_ok("M-SCR-4@first")?;
-
-        // Re-run with the same inputs: every step hits cache and must match first run identically.
-        let second = app
-            .c
-            .call("script.run", json!({"code": step_script, "params": p}))?
-            .expect_ok("M-SCR-4@second")?;
-        check(
-            "M-SCR-4@resume-equals-full",
-            first["result"] == second["result"],
-            format!("cached resume differed from full run: first={first} second={second}"),
-        )?;
-        check(
-            "M-SCR-4@skipped",
-            second["summary"]["steps_skipped"].as_u64().unwrap_or(0) >= 3,
-            format!("expected cached steps to skip: {second}"),
-        )?;
-        let expected_r2 = if null_input {
-            json!(null)
-        } else {
-            json!("DEF")
-        };
-        check(
-            "M-SCR-4@undef-vs-null-input",
-            second["result"]["r2"] == expected_r2,
-            format!("undefined/null input collided: {second}"),
-        )?;
-        if undef_return {
-            check(
-                "M-SCR-4@undef-return",
-                second["result"]["r1_type"] == json!("undefined"),
-                format!("undefined return became non-undefined on resume: {second}"),
-            )?;
-        }
-        Ok(second)
     }
 
     fn run_collection_precedence(&self, app: &mut App, extra: &str) -> Result<Value, Failure> {
@@ -473,99 +387,182 @@ impl ScriptTest {
         kind: &CompactKind,
         value: i32,
     ) -> Result<Value, Failure> {
-        let setup = |c: &mut Client| -> Result<(&'static str, Value), Failure> {
-            c.call("session.reset", json!({"clear_snapshots": true}))?
-                .expect_ok("M-SCR-6@reset")?;
-            Ok(match kind {
-                CompactKind::Camera => {
-                    let lens = 24.0 + (value.abs() % 60) as f64;
-                    (
-                        "camera.configure",
-                        json!({"name": "CompCam", "lens": lens, "location": [0.0, -5.0, 2.0]}),
-                    )
-                }
-                CompactKind::Light => {
-                    let energy = 20.0 + (value.abs() % 200) as f64;
-                    (
-                        "light.configure",
-                        json!({"name": "CompLight", "light_type": "AREA", "energy": energy, "location": [1.0, 2.0, 3.0]}),
-                    )
-                }
-                CompactKind::NodegraphGeo => {
-                    c.call("object.create", json!({"type": "cube", "name": "GeoCube"}))?
-                        .expect_ok("M-SCR-6@cube")?;
-                    c.call(
-                        "modifier.add",
-                        json!({"object": "GeoCube", "type": "NODES", "name": "GeoA"}),
-                    )?
-                    .expect_ok("M-SCR-6@modA")?;
-                    c.call(
-                        "modifier.add",
-                        json!({"object": "GeoCube", "type": "NODES", "name": "GeoB"}),
-                    )?
-                    .expect_ok("M-SCR-6@modB")?;
-                    (
-                        "nodegraph.apply",
-                        json!({
-                            "target_type": "geometry_nodes",
-                            "target": "GeoCube",
-                            "modifier": "GeoB",
-                            "mode": "replace",
-                            "nodes": [
-                                {"name": "InB", "type": "NodeGroupInput"},
-                                {"name": "OutB", "type": "NodeGroupOutput"},
-                            ],
-                            "links": [],
-                        }),
-                    )
-                }
-            })
+        app.c
+            .call("session.reset", json!({"clear_snapshots": true}))?
+            .expect_ok("M-SCR-6@reset")?;
+        let (setup, prefix, ty) = match kind {
+            CompactKind::Camera => (
+                format!(
+                    "const cd = D.cameras.new('CompCam')\ncd.lens = {}\nconst o = D.objects.new('CompCam', cd)\nC.scene.collection.objects.link(o)\no.location = [0, -5, 2]\nC.scene.camera = o",
+                    24 + value.abs() % 60
+                ),
+                "Comp",
+                "CAMERA",
+            ),
+            CompactKind::Light => (
+                format!(
+                    "const ld = D.lights.new('CompLight', 'AREA')\nld.energy = {}\nconst o = D.objects.new('CompLight', ld)\nC.scene.collection.objects.link(o)\no.location = [1, 2, 3]",
+                    20 + value.abs() % 200
+                ),
+                "Comp",
+                "LIGHT",
+            ),
+            CompactKind::NodegraphGeo => (
+                "bpy.ops.mesh.primitive_cube_add()\n\
+                 const o = C.active_object\n\
+                 o.name = 'GeoCube'\n\
+                 o.modifiers.new('GeoA', 'NODES')\n\
+                 const ng = D.node_groups.new('GeoB', 'GeometryNodeTree')\n\
+                 ng.nodes.new('NodeGroupInput').name = 'InB'\n\
+                 ng.nodes.new('NodeGroupOutput').name = 'OutB'\n\
+                 o.modifiers.new('GeoB', 'NODES').node_group = ng"
+                    .to_string(),
+                "Geo",
+                "MESH",
+            ),
         };
-
-        let (cmd, params) = setup(&mut app.c)?;
-        let compact_res = app
+        // An object at its defaults beside it, whose row fields compact drops.
+        let code = format!(
+            "{setup}\nC.scene.collection.objects.link(D.objects.new('{prefix}Zero', null))"
+        );
+        app.c
+            .call("script.run", json!({ "code": code }))?
+            .expect_ok("M-SCR-6@setup")?;
+        // The overview, and the row forms a selector gives.
+        let params = match value.rem_euclid(3) {
+            0 => json!({}),
+            1 => json!({ "name_prefix": prefix }),
+            _ => json!({ "type_filter": ty }),
+        };
+        let compact = app
             .c
-            .call(cmd, params.clone())?
+            .call("scene.inspect", params.clone())?
             .expect_ok("M-SCR-6@compact")?;
-
-        let (cmd, mut detail_params) = setup(&mut app.c)?;
+        let mut detail_params = params.clone();
         detail_params["detail"] = json!(true);
-        let detail_res = app
+        let detail = app
             .c
-            .call(cmd, detail_params)?
+            .call("scene.inspect", detail_params.clone())?
             .expect_ok("M-SCR-6@detail")?;
-
-        // Every kept field in compact (except 'more' and timing) must equal the detail result.
-        if let (Some(c_obj), Some(d_obj)) = (compact_res.as_object(), detail_res.as_object()) {
-            for (k, v) in c_obj {
-                if k == "more" || k.ends_with("_ms") {
-                    continue;
-                }
+        let (Some(c_obj), Some(d_obj)) = (compact.as_object(), detail.as_object()) else {
+            return Err(Failure::assert(
+                "M-SCR-6@shape",
+                format!("scene.inspect results are not objects: {compact} / {detail}"),
+            ));
+        };
+        let more = c_obj.get("more").and_then(Value::as_object);
+        for (k, v) in c_obj {
+            if k == "more" {
+                continue;
+            }
+            if k == "objects" {
+                compare_rows(v, &d_obj[k])?;
+                continue;
+            }
+            check(
+                "M-SCR-6@kept-matches-detail",
+                d_obj.get(k) == Some(v),
+                format!(
+                    "scene.inspect {params} compact key '{k}'={v} diverged from detail={:?}",
+                    d_obj.get(k)
+                ),
+            )?;
+        }
+        // A set field detail shows and compact dropped is announced by more.
+        for (k, v) in d_obj {
+            if !c_obj.contains_key(k) && !unset(v) {
                 check(
-                    "M-SCR-6@kept-matches-detail",
-                    d_obj.get(k) == Some(v),
-                    format!(
-                        "{cmd} compact key '{k}'={v} diverged from detail={:?}",
-                        d_obj.get(k)
-                    ),
+                    "M-SCR-6@dropped-without-more",
+                    more.is_some(),
+                    format!("scene.inspect {params} compact dropped '{k}'={v} with no more"),
                 )?;
             }
         }
-        // If compact emitted 'more', following it must succeed and target the exact modifier/resource.
-        if let Some(more) = compact_res.get("more").and_then(Value::as_object) {
+        // Following more must give the detail result of the same call.
+        if let Some(more) = more {
             let m_cmd = more["command"].as_str().unwrap_or("");
             let m_params = more.get("params").cloned().unwrap_or_else(|| json!({}));
+            check(
+                "M-SCR-6@more-target",
+                m_cmd == "scene.inspect" && m_params == detail_params,
+                format!("more names {m_cmd} {m_params}, not scene.inspect {detail_params}"),
+            )?;
             let follow = app.c.call(m_cmd, m_params)?.expect_ok("M-SCR-6@more")?;
-            if matches!(kind, CompactKind::NodegraphGeo) {
-                check(
-                    "M-SCR-6@more-modifier",
-                    follow["modifier"] == json!("GeoB"),
-                    format!("nodegraph.apply more inspected wrong modifier: {follow}"),
-                )?;
-            }
+            check(
+                "M-SCR-6@more-equals-detail",
+                follow == detail,
+                format!("more returned {follow}, detail {detail}"),
+            )?;
         }
-        Ok(compact_res)
+        Ok(compact)
     }
+}
+
+/// Null, false, an empty list or an empty map: what compact drops as unset.
+fn unset(v: &Value) -> bool {
+    match v {
+        Value::Null | Value::Bool(false) => true,
+        Value::Array(a) => a.is_empty(),
+        Value::Object(o) => o.is_empty(),
+        _ => false,
+    }
+}
+
+/// Whether `v` is row field `k`'s documented default (a zero count, location or rotation, a
+/// unit scale), which compact rows drop.
+fn row_default(k: &str, v: &Value) -> bool {
+    let all = |x: f64| {
+        v.as_array()
+            .is_some_and(|a| a.iter().all(|n| n.as_f64() == Some(x)))
+    };
+    match k {
+        "modifiers_count" | "drivers_count" => v.as_f64() == Some(0.0),
+        "location" | "rotation_euler" | "rotation_degrees" => all(0.0),
+        "scale" => all(1.0),
+        _ => false,
+    }
+}
+
+/// Compact rows are detail rows (same objects, same order) with only unset or default fields
+/// left out, and every kept field equal.
+fn compare_rows(compact: &Value, detail: &Value) -> Result<(), Failure> {
+    let (Some(c), Some(d)) = (compact.as_array(), detail.as_array()) else {
+        return Err(Failure::assert(
+            "M-SCR-6@rows",
+            format!("rows are not lists: {compact} / {detail}"),
+        ));
+    };
+    check(
+        "M-SCR-6@rows",
+        c.len() == d.len(),
+        format!("compact has {} rows, detail {}", c.len(), d.len()),
+    )?;
+    for (cr, dr) in c.iter().zip(d) {
+        let (Some(cr), Some(dr)) = (cr.as_object(), dr.as_object()) else {
+            return Err(Failure::assert(
+                "M-SCR-6@rows",
+                format!("a row is not an object: {compact}"),
+            ));
+        };
+        for (k, v) in cr {
+            check(
+                "M-SCR-6@kept-matches-detail",
+                dr.get(k) == Some(v),
+                format!(
+                    "compact row field '{k}'={v} diverged from detail={:?}",
+                    dr.get(k)
+                ),
+            )?;
+        }
+        for (k, v) in dr {
+            check(
+                "M-SCR-6@row-dropped-set-field",
+                cr.contains_key(k) || unset(v) || row_default(k, v),
+                format!("compact row {:?} dropped '{k}'={v}", dr.get("name")),
+            )?;
+        }
+    }
+    Ok(())
 }
 
 impl AppTest for ScriptTest {
@@ -611,8 +608,8 @@ impl AppTest for ScriptTest {
         c.call("session.reset", json!({"clear_snapshots": true}))?
             .expect_ok("open")?;
         c.call(
-            "object.create",
-            json!({"type": "cone", "name": "OtherCone"}),
+            "script.run",
+            json!({"code": "bpy.ops.mesh.primitive_cone_add()\nC.active_object.name = 'OtherCone'"}),
         )?
         .expect_ok("open@cone")?;
         let saved_blend = base.join("other.blend");
@@ -656,7 +653,6 @@ impl AppTest for ScriptTest {
                             "FsOutsideWrite",
                             "FsModuleWrite",
                             "BaImportOutside",
-                            "StepEndForged",
                             "PythonOpWhitespace",
                             "PythonOpUppercase",
                         ]),
@@ -673,18 +669,6 @@ impl AppTest for ScriptTest {
                         ("use_ops", g::boolean()),
                         ("use_ba", g::boolean()),
                         ("use_open", g::boolean()),
-                    ],
-                ),
-            )
-            .weight(2),
-            Choice::generated(
-                "step_resume",
-                op(
-                    "StepResume",
-                    vec![
-                        ("x2", g::int(-5, 5)),
-                        ("null_input", g::boolean()),
-                        ("undef_return", g::boolean()),
                     ],
                 ),
             )
@@ -729,11 +713,6 @@ impl AppTest for ScriptTest {
                 use_open,
                 ctx.state.bug.as_deref(),
             ),
-            Op::StepResume {
-                x2,
-                null_input,
-                undef_return,
-            } => self.run_step_resume(app, x2, null_input, undef_return),
             Op::CollectionPrecedence { extra } => self.run_collection_precedence(app, &extra),
             Op::CompactDetail { kind, value } => self.run_compact_detail(app, &kind, value),
         }

@@ -620,6 +620,12 @@ fn id_properties_by_subscript() {
             out.popped = ob.pop("s");
             ob["n"] = null;
             out.after = ob.keys();
+            out.none = ob["n"];
+            out.pop_missing = fail(() => ob.pop("gone"));
+            out.pop_default = ob.pop("gone", 3);
+            const fresh = D.objects.new("F", null);
+            out.fresh_pop = fail(() => fresh.pop("x"));
+            out.fresh_keys = fresh.keys();
             const rigArm = D.armatures.new("RigArm");
             const rig = D.objects.new("Rig", rigArm);
             C.scene.collection.objects.link(rig);
@@ -641,7 +647,9 @@ fn id_properties_by_subscript() {
             out,
             json!({"k": 1, "n": 2, "s": "hi", "v": [1, 2.5, 3], "b": true, "ref": "R", "missing": true,
                    "keys": ["k", "n", "s", "v", "b", "ref"], "get": 7, "typo": ["TypeError", "RNA_TYPE"],
-                   "popped": "hi", "after": ["k", "v", "b", "ref"], "pose": 0.25})
+                   "popped": "hi", "after": ["k", "n", "v", "b", "ref"], "none": null,
+                   "pop_missing": ["Error", "RNA_TYPE"], "pop_default": 3,
+                   "fresh_pop": ["Error", "RNA_TYPE"], "fresh_keys": [], "pose": 0.25})
         );
     });
 }

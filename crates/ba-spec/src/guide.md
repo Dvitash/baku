@@ -141,7 +141,7 @@ bpy to JS (same spelling otherwise: coll['name'], coll[0], ob['prop'], bpy.ops.x
   multiple outputs         JS array: const [hit, loc, norm, idx, ob, mat] = C.scene.ray_cast()
   ob.typo = v              an ID property, refused near a property name
   ob.keys()                custom-property names (Object.keys(ob) is empty)
-  del ob['k']              ob['k'] = null
+  del ob['k']              ob.pop('k'); ob['k'] = null stores None (an empty ID pointer), as bpy
   ob['k'] = 2.0            new property INT; an existing FLOAT stays FLOAT
   ctrl['k'] = v            auto-tags the owner for drivers
   foreach_get/_set         typed arrays (fast path) or plain JS arrays, on vertices, UVs, shape

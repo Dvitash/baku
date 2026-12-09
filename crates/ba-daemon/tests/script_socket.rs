@@ -103,17 +103,24 @@ fn client_scenario(socket: &Path) {
     );
     assert_eq!(done["state"], json!("succeeded"), "{done}");
     assert_eq!(done["result"]["result"], json!("E3"), "{done}");
-    // job.cancel stops a background script promptly, computing or between calls.
-    for code in [
-        "while (true) {}",
-        "while (true) await ba.scene.object_inspect({name: 'E1'});",
+    // job.cancel stops a background script promptly, computing or between calls, also when
+    // it lands before the program's first step.
+    for (code, after) in [
+        ("while (true) {}", Duration::from_millis(100)),
+        (
+            "while (true) await ba.scene.object_inspect({name: 'E1'});",
+            Duration::from_millis(100),
+        ),
+        ("while (true) {}", Duration::ZERO),
+        ("while (true) {}", Duration::ZERO),
+        ("while (true) {}", Duration::ZERO),
     ] {
         let job = ok(
             &mut stream,
             "script.run",
             json!({"code": code, "background": true}),
         );
-        thread::sleep(Duration::from_millis(100));
+        thread::sleep(after);
         ok(&mut stream, "job.cancel", json!({"job_id": job["job_id"]}));
         let done = ok(
             &mut stream,

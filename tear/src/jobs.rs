@@ -4,12 +4,14 @@
 //! Jobs are submitted the documented way (`{"background": true, "job_name": …}`,
 //! crates/ba-daemon/src/lib.rs) on GPU-free commands: `daemon.selftest` (steps × step_ms,
 //! a progress event per step, honours cancel between steps), `script.run` busy for a few ms,
-//! `object.set` adding the job's own custom property to the holder empty `J0` (a scene edit
-//! whose effect commutes with every other job's), and `object.set` on a missing object (a job
-//! that fails with NOT_FOUND). Steps also poll `job.status` / `job.list` (with the documented
-//! `state` filter), `job.wait` (with and without `stream_progress`), `job.cancel`
-//! queued and running jobs, make synchronous scene edits on the empties `A`, `B`, `C`, and send
-//! invalid requests.
+//! `script.run` adding the job's own custom property to the holder empty `J0` (a scene edit
+//! whose effect commutes with every other job's), and `script.run` that writes its own property
+//! to `J0` and then edits a missing object (a job that fails with SCRIPT_ERROR, its atomic run
+//! rolled back). Steps also poll `job.status` / `job.list` (with the documented `state`
+//! filter), `job.wait` (with and without `stream_progress`), `job.cancel` queued and running
+//! jobs, make synchronous scene edits on the empties `A`, `B`, `C` through `script.run`
+//! (bpy-identical: a create of a taken name gets Blender's `.001` suffix, an edit of a missing
+//! object throws SCRIPT_ERROR and rolls back), and send invalid requests.
 //!
 //! - **M-JOB-1** every observed state of a job (submit reply, job.status, job.list, job.cancel,
 //!   job.wait, the post-step job.list) moves along `queued → running → {succeeded, failed,
@@ -26,7 +28,8 @@
 //!   running with a cancellation point left ends it `cancelled`; every detailed view of a
 //!   cancelled job carries JOB_CANCELLED; jobs nobody cancelled still end with their natural
 //!   outcome (selftest, sleep and property jobs succeed, the missing-object job fails with
-//!   NOT_FOUND), and `J0`'s properties are exactly those of the property jobs that succeeded.
+//!   SCRIPT_ERROR), and `J0`'s properties are exactly those of the property jobs that succeeded
+//!   (a failed job's own property was rolled back).
 //! - **M-JOB-3** progress and frames_done never go down, across polls and across a job's events;
 //!   a succeeded job reports progress 1; a succeeded selftest of N steps published one `step`
 //!   event per step (frames_done 1..=N, progress k/N to JobScope's 1e-4 resolution, total N).
@@ -97,9 +100,10 @@ pub enum Spec {
     SelfTest { steps: i64, step_ms: i64 },
     /// script.run busy for `ms`.
     Sleep { ms: i64 },
-    /// object.set adding the job's own custom property to J0.
+    /// script.run adding the job's own custom property to J0.
     Prop { value: i64 },
-    /// object.set on a missing object: fails with NOT_FOUND.
+    /// script.run writing the job's own property to J0, then editing a missing object: fails
+    /// with SCRIPT_ERROR and rolls the write back.
     Fail,
 }
 
@@ -391,9 +395,13 @@ impl SubmitPlan {
                 json!({"code": format!("const t0 = Date.now();\nwhile (Date.now() - t0 < {ms}) {{}}\nreturn true;"), "timeout_ms": 120_000})
             }
             Spec::Prop { value } => {
-                json!({"name": HOLDER, "custom_props": {self.key.clone().unwrap_or_default(): value}})
+                let key = self.key.clone().unwrap_or_default();
+                json!({"code": format!("D.objects.get({HOLDER:?})[{key:?}] = {value}")})
             }
-            Spec::Fail => json!({"name": "Missing", "custom_props": {"x": 1}}),
+            Spec::Fail => {
+                let key = self.key.clone().unwrap_or_default();
+                json!({"code": format!("D.objects.get({HOLDER:?})[{key:?}] = 1\nD.objects.get('Missing')['x'] = 1")})
+            }
         };
         params["background"] = json!(true);
         if self.named {
@@ -405,28 +413,44 @@ impl SubmitPlan {
     fn cmd(&self) -> &'static str {
         match self.spec {
             Spec::SelfTest { .. } => "daemon.selftest",
-            Spec::Sleep { .. } => "script.run",
-            Spec::Prop { .. } | Spec::Fail => "object.set",
+            Spec::Sleep { .. } | Spec::Prop { .. } | Spec::Fail => "script.run",
         }
     }
 }
 
+/// The edit as a `script.run` program returning the name of the object it touched.
 fn edit_request(e: &Edit) -> (String, Value) {
-    match e {
-        Edit::Create { obj } => (
-            "object.create".into(),
-            json!({"type": "empty", "name": obj}),
+    let code = match e {
+        Edit::Create { obj } => format!(
+            "const ob = D.objects.new({obj:?}, null)\nC.scene.collection.objects.link(ob)\nreturn ob.name"
         ),
-        Edit::Move { obj, loc } => (
-            "object.transform".into(),
-            json!({"name": obj, "location": loc.map(|v| v as f64 / 2.0)}),
+        Edit::Move { obj, loc } => {
+            let l = loc.map(|v| v as f64 / 2.0);
+            format!(
+                "const ob = D.objects.get({obj:?})\nob.location = [{}, {}, {}]\nreturn ob.name",
+                l[0], l[1], l[2]
+            )
+        }
+        Edit::SetProp { obj, key, value } => {
+            format!("const ob = D.objects.get({obj:?})\nob[{key:?}] = {value}\nreturn ob.name")
+        }
+        Edit::Delete { obj } => format!(
+            "const ob = D.objects.get({obj:?})\nconst name = ob.name\nD.objects.remove(ob)\nreturn name"
         ),
-        Edit::SetProp { obj, key, value } => (
-            "object.set".into(),
-            json!({"name": obj, "custom_props": {key.clone(): value}}),
-        ),
-        Edit::Delete { obj } => ("object.delete".into(), json!({"name": obj})),
+    };
+    ("script.run".into(), json!({ "code": code }))
+}
+
+/// The name Blender gives a new object asking for `name`: `name` when free, else the first
+/// free `name.001`, `name.002`, ...
+fn free_name(sc: &Scene, name: &str) -> String {
+    let mut candidate = name.to_string();
+    let mut n = 1;
+    while sc.objects.contains_key(&candidate) {
+        candidate = format!("{name}.{n:03}");
+        n += 1;
     }
+    candidate
 }
 
 fn edit_obj(e: &Edit) -> &str {
@@ -438,19 +462,19 @@ fn edit_obj(e: &Edit) -> &str {
     }
 }
 
-/// The documented outcome of an edit on `sc`: the new scene, or the error code.
-fn predict(sc: &Scene, e: &Edit) -> Result<Scene, ErrorCode> {
+/// The documented outcome of an edit on `sc`: the new scene and the name the reply returns, or
+/// the error code.
+fn predict(sc: &Scene, e: &Edit) -> Result<(Scene, String), ErrorCode> {
     let mut sc = sc.clone();
     let obj = edit_obj(e).to_string();
     let exists = sc.objects.contains_key(&obj);
     match e {
         Edit::Create { .. } => {
-            if exists {
-                return Err(ErrorCode::InvalidState);
-            }
-            sc.objects.insert(obj, Obj::new("EMPTY", None));
+            let name = free_name(&sc, &obj);
+            sc.objects.insert(name.clone(), Obj::new("EMPTY", None));
+            return Ok((sc, name));
         }
-        _ if !exists => return Err(ErrorCode::NotFound),
+        _ if !exists => return Err(ErrorCode::ScriptError),
         Edit::Move { loc, .. } => {
             sc.objects.get_mut(&obj).expect("exists").location = loc.map(|v| v as f64 / 2.0);
         }
@@ -465,19 +489,13 @@ fn predict(sc: &Scene, e: &Edit) -> Result<Scene, ErrorCode> {
             sc.objects.remove(&obj);
         }
     }
-    Ok(sc)
+    Ok((sc, obj))
 }
 
 /// Whether `r` is the reply `pred` says the edit gets (and names the edit's object).
-fn edit_reply_ok(e: &Edit, pred: &Result<Scene, ErrorCode>, r: &Reply) -> bool {
+fn edit_reply_ok(pred: &Result<(Scene, String), ErrorCode>, r: &Reply) -> bool {
     match pred {
-        Ok(_) => {
-            r.is_ok()
-                && match e {
-                    Edit::Delete { obj } => r.result["deleted"] == json!([obj]),
-                    _ => r.result["name"] == json!(edit_obj(e)),
-                }
-        }
+        Ok((_, name)) => r.is_ok() && r.result["result"] == json!(name),
         Err(code) => r.code() == Some(*code),
     }
 }
@@ -486,8 +504,8 @@ fn edit_reply_ok(e: &Edit, pred: &Result<Scene, ErrorCode>, r: &Reply) -> bool {
 fn invalid_request(kind: usize) -> (String, Value, ErrorCode) {
     match kind % 5 {
         0 => (
-            "object.transform".into(),
-            json!({"name": 5}),
+            "script.run".into(),
+            json!({"code": 5}),
             ErrorCode::ValidationError,
         ),
         1 => (
@@ -502,8 +520,8 @@ fn invalid_request(kind: usize) -> (String, Value, ErrorCode) {
         ),
         3 => ("job.cancel".into(), json!({}), ErrorCode::ValidationError),
         _ => (
-            "object.create".into(),
-            json!({"type": "nope", "name": "X"}),
+            "job.list".into(),
+            json!({"state": "nope"}),
             ErrorCode::ValidationError,
         ),
     }
@@ -1152,7 +1170,7 @@ impl Jobs {
                 },
                 name: format!("tear-{n}"),
                 named,
-                key: matches!(spec, Spec::Prop { .. }).then(|| format!("p{n}")),
+                key: matches!(spec, Spec::Prop { .. } | Spec::Fail).then(|| format!("p{n}")),
             };
             if !named {
                 s.name = s.cmd().to_string();
@@ -1451,11 +1469,11 @@ impl Jobs {
             for &i in &perm {
                 let (e, r) = &edits[i];
                 let pred = predict(&sc, e);
-                if !edit_reply_ok(e, &pred, r) {
+                if !edit_reply_ok(&pred, r) {
                     ok = false;
                     break;
                 }
-                if let Ok(next) = pred {
+                if let Ok((next, _)) = pred {
                     sc = next;
                 }
             }
@@ -1642,11 +1660,11 @@ impl Jobs {
                     ),
                 ));
             }
-            if j.last() == "failed" && j.error_code.as_deref() != Some("NOT_FOUND") {
+            if j.last() == "failed" && j.error_code.as_deref() != Some("SCRIPT_ERROR") {
                 return Err(fail(
                     "M-JOB-2@outcome",
                     format!(
-                        "{} failed with {:?}, expected NOT_FOUND",
+                        "{} failed with {:?}, expected SCRIPT_ERROR",
                         j.id, j.error_code
                     ),
                 ));
@@ -1742,7 +1760,10 @@ impl AppTest for Jobs {
             .map(|_| d.client())
             .collect::<Result<Vec<_>, _>>()?;
         obs.ok("session.reset", json!({}))?;
-        obs.ok("object.create", json!({"type": "empty", "name": HOLDER}))?;
+        obs.ok(
+            "script.run",
+            json!({"code": format!("C.scene.collection.objects.link(D.objects.new({HOLDER:?}, null))")}),
+        )?;
         let inspect = obs.ok("scene.inspect", json!({"detail": true}))?;
         let m = &mut ctx.state;
         m.scene

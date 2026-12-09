@@ -12,9 +12,9 @@
 # without it the host serves only GPU-free tests and every daemon it starts holds no VRAM.
 # The GPU is shared: with --gpu the whole tear run (its GPU daemons and the stock-Blender renders
 # of M-REN-5) holds a slot of the machine's GPU gate for its duration. BA_TEAR_GPU_WRAP names the
-# gate (default ~/work/gpu-slot.sh when it exists; BA_TEAR_GPU_WRAP= runs without one), and its
-# defaults GPU_SLOT_PREFIX=/tmp/tear-gpu-slot CSK_GPU_SLOTS=2 CSK_MIN_FREE_MIB=4000 can be
-# overridden from the environment.
+# gate (default ~/work/gpu-slot.sh when it exists; BA_TEAR_GPU_WRAP= runs without one). The slot is
+# one of ba's own (the wrapper's default prefix), so the run queues behind other sessions' renders;
+# GPU_SLOT_PREFIX, CSK_GPU_SLOTS=2 and CSK_MIN_FREE_MIB=4000 can be overridden from the environment.
 # --progress (always on here) prints "tear: <test>: N/total runs, F failures, Ts" to stderr once a
 # second. --time stops starting trials once the budget is spent, so a run ends inside a tool
 # timeout; one it cut short says "(time budget reached)" and hasn't run the full count.
@@ -46,7 +46,8 @@ fi
 if [ "$gpu" = 1 ]; then
   wrap=${BA_TEAR_GPU_WRAP-$HOME/work/gpu-slot.sh}
   if [ -n "$wrap" ] && [ -x "$wrap" ]; then
-    export GPU_SLOT_PREFIX=${GPU_SLOT_PREFIX:-/tmp/tear-gpu-slot}
+    # No GPU_SLOT_PREFIX default: the wrapper then locks the slot files ba's own daemons use, so the run
+    # queues behind other sessions' renders instead of sharing the card with them.
     export CSK_GPU_SLOTS=${CSK_GPU_SLOTS:-2}
     export CSK_MIN_FREE_MIB=${CSK_MIN_FREE_MIB:-4000}
     exec "$wrap" "$tear" test --host "$CARGO_TARGET_DIR/release/ba-tear" --progress ${args[@]+"${args[@]}"}

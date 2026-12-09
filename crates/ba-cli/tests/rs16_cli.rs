@@ -228,6 +228,13 @@ fn handle_connection(
 }
 
 fn reply(stream: &mut std::os::unix::net::UnixStream, request: &Request) -> bool {
+    if request.cmd == "job.wait" && request.params["stream_progress"] == json!(true) {
+        let event = json!({"job_id": request.params["job_id"], "frame": 1, "frames_done": 1,
+                           "total_frames": 2, "progress": 0.5, "stage": "render"});
+        if write_frame(stream, &event).is_err() {
+            return false;
+        }
+    }
     let response = match request.cmd.as_str() {
         "session.open" => Response::err(
             request.id.clone(),
@@ -525,6 +532,27 @@ fn typed_flags_json_stdin_and_rpc_errors() {
         stderr_text(&ping)
     );
     assert_eq!(stdout_json(&ping)["pong"], true);
+
+    // job.wait stream_progress: the progress frames before the response are skipped.
+    let wait = ba(
+        runtime.path(),
+        &[
+            "--socket",
+            &socket,
+            "job.wait",
+            "--job_id",
+            "job-000001",
+            "--stream_progress",
+            "true",
+        ],
+    );
+    assert_eq!(
+        wait.status.code(),
+        Some(0),
+        "stderr: {}",
+        stderr_text(&wait)
+    );
+    assert_eq!(stdout_json(&wait)["cmd"], "job.wait");
 
     let reset = ba(
         runtime.path(),

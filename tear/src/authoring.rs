@@ -1,31 +1,40 @@
-//! authoring: scene authoring through the socket against the scene model (tear/PROPERTIES.md).
+//! authoring: scene authoring through script.run (bpy-identical JavaScript) against the scene
+//! model (tear/PROPERTIES.md).
 //!
-//! **M-AUTH-1** after every op, scene.inspect + scene.object_inspect (and nodegraph.inspect for
-//! node trees) agree with the model (objects, types, local transforms, parents, collections,
-//! visibility, material slots, modifiers, constraints, custom props incl. arrays, drivers,
-//! keyframes, mesh counts, material node graphs). **M-AUTH-2** the independent bpy.data probe
-//! (script.run) agrees with the model. **M-AUTH-3** an op the model knows is invalid fails with
-//! the documented code and leaves the scene unchanged (both oracles). M-ALL-1/2/3 come from the
-//! harness. Every check is enforced: there are no known-bug masks.
+//! **M-AUTH-1** after every op, scene.inspect + scene.object_inspect agree with the model
+//! (objects, types, local transforms, parents, collections, visibility, material slots,
+//! modifiers, constraints, custom props incl. arrays, drivers, keyframes, mesh counts).
+//! **M-AUTH-2** the independent bpy.data probe (script.run) agrees with the model, material node
+//! graphs included. **M-AUTH-3** a program that makes a valid edit and then one Blender refuses
+//! fails with the documented code and rolls the scene back (both oracles). M-ALL-1/2/3 come from
+//! the harness. Every check is enforced: there are no known-bug masks.
 //!
-//! The model follows the commands' documentation (ba describe). Values are generated on tear's
-//! tape (names, indices, tenths) so they shrink; an index picks the object at that position
-//! modulo the object count.
+//! Each op is the program an agent would write with bpy (ba guide): primitives through
+//! bpy.ops.mesh, other objects through D.objects.new, Object.parent and matrix_parent_inverse,
+//! ob.copy(), bpy.ops.object.join and modifier_apply with a context override, D.materials,
+//! node_tree, modifiers/constraints.new, ID properties with id_properties_ui, driver_add, and
+//! session.reset/save/open. The model follows Blender's semantics for them, checked against
+//! stock Blender 5.3: a taken name gets the lowest free numbered variant (objects, materials,
+//! modifiers, constraints); assigning a parent resets the parent inverse and a parent that would
+//! make a loop is ignored; D.objects.remove and join leave children unparented at their local
+//! transform; join merges material slots as mesh_join.cc does and ignores non-mesh selections;
+//! modifiers.new returns null for a type the object can't take; applying one modifier evaluates
+//! it alone (shown or not), and a subdivision with no levels can't be applied. Values are
+//! generated on tear's tape (names, indices, tenths) so they shrink; an index picks the object
+//! at that position modulo the object count.
 //!
-//! World matrices: commands that read an object's world matrix (keep_transform reparenting,
-//! parenting on create, deleting a parent, look_at) read Blender's *evaluated* matrix_world,
-//! which includes constraint effects. The model doesn't evaluate constraints, so such an op is
-//! skipped when an active constraint (unmuted, influence > 0, with a target) sits on an object
-//! whose world matrix it reads.
+//! World matrices: programs that read an object's world matrix (keep-transform reparenting,
+//! parenting on create, look_at, joining a parent into its child) read Blender's *evaluated*
+//! matrix_world, which includes constraint effects. The model doesn't evaluate constraints, so
+//! such an op is skipped when an active constraint (unmuted, influence > 0, with a target) sits
+//! on an object whose world matrix it reads.
 //!
-//! Not modelled (undocumented): apply_transform on an object with children, delta rotation on an
-//! object whose Euler triple came from a matrix decomposition (several triples are equal; which
-//! one Blender holds isn't documented), mesh.from_data on a name that belongs to a non-mesh
-//! object, applying a disabled modifier by name, which modifier types curve/text objects accept
-//! (the reply decides; a refusal must leave the scene unchanged), look_at straight up/down (the
-//! up-axis fallback) or at the object's own origin, the node tree of a material made by
-//! material.create or a nodegraph patch on a new material (Blender's default nodes),
-//! material.create's shader values.
+//! Not modelled: delta rotation on an object whose Euler triple came from a matrix decomposition
+//! (several triples are equal; which one Blender holds isn't defined), which modifier types
+//! curve/text objects accept (the return value decides; a refusal must leave the scene
+//! unchanged), applying a curve or text object's modifiers, joining curves, look_at straight
+//! up/down (the up-axis fallback) or at the object's own origin, the default node tree of a new
+//! material.
 
 use crate::harness::client::check_error;
 use crate::harness::{self, AppTest, Choice, Client, Ctx, Daemon, DaemonOpts};
@@ -84,7 +93,7 @@ const GLINKS: [(&str, &str, &str, &str); 2] = [
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct PropVal {
-    /// 0 float, 1 float array, 2 {default,min,max} metadata, 3 delete (null).
+    /// 0 float, 1 float array, 2 {default,min,max} metadata, 3 delete (pop), 4 None (null).
     pub kind: i64,
     pub v: i64,
 }
@@ -280,11 +289,11 @@ fn op(tag: &str, fields: Vec<(&str, GenDesc)>) -> GenDesc {
     g::object([(tag, g::object(fields))])
 }
 
-/// `script.run` params that key `name`'s color[index] the bulk way `ba guide` shows. The
+/// A program that keys `name`'s color[index] the bulk way `ba guide` shows. The
 /// object's action is kept (a linked copy shares it), so the channel's existing points are read
 /// back with `foreach_get` and written again together with `add` in one `foreach_set`, then the
 /// curve is updated once. `stepped` adds the channel's STEPPED modifier.
-fn key_color(name: &str, index: i64, add: &[i64], stepped: bool) -> Value {
+fn key_color(name: &str, index: i64, add: &[i64], stepped: bool) -> String {
     let mut code = format!(
         "const ob = D.objects.get('{name}')\n\
          ob.animation_data_create()\n\
@@ -311,19 +320,151 @@ fn key_color(name: &str, index: i64, add: &[i64], stepped: bool) -> Value {
     if stepped {
         code.push_str("\nfc.modifiers.new('STEPPED')");
     }
-    json!({ "code": code })
+    code
 }
 
-/// `script.run` params that add `times` F-modifiers of `kind` to every F-curve of `name`'s action.
-fn fmod_all(name: &str, kind: &str, times: usize) -> Value {
-    json!({"code": format!(
+/// A program that adds `times` F-modifiers of `kind` to every F-curve of `name`'s action.
+fn fmod_all(name: &str, kind: &str, times: usize) -> String {
+    format!(
         "const ob = D.objects.get('{name}')\n\
          const ad = ob.animation_data\n\
          const act = ad ? ad.action : null\n\
-         if (act) {{\n\
-         for (const fc of act.fcurves) for (let i = 0; i < {times}; i++) fc.modifiers.new('{kind}')\n\
+         if (act) for (const layer of act.layers) for (const strip of layer.strips) {{\n\
+         const bag = strip.channelbag(ad.action_slot)\n\
+         if (bag) for (const fc of bag.fcurves) for (let i = 0; i < {times}; i++) fc.modifiers.new('{kind}')\n\
          }}"
-    )})
+    )
+}
+
+/// Whether a modifiers.new call must add the modifier, must return null (the object type takes
+/// no modifiers), or either (Blender decides per type).
+#[derive(Clone, Copy)]
+enum Added {
+    Always,
+    Never,
+    Either,
+}
+
+/// A JavaScript string literal.
+fn q(s: &str) -> String {
+    json!(s).to_string()
+}
+
+fn js_v3(v: V3) -> String {
+    json!(v).to_string()
+}
+
+/// Script helpers: `coll(name)` gets or makes a collection linked under the scene's, and
+/// `relink(ob, to)` makes `to` the object's only collection.
+const COLL_JS: &str = "function collections() { const out = [C.scene.collection]; for (const c of D.collections) out.push(c); return out }\n\
+function coll(n) { let c = D.collections.get(n); if (!c) { c = D.collections.new(n); C.scene.collection.children.link(c) } return c }\n\
+function relink(ob, to) { for (const c of collections()) if (c.objects.get(ob.name)) c.objects.unlink(ob); to.objects.link(ob) }\n";
+
+/// The bpy.ops.mesh call that adds a mesh primitive (None: not a mesh kind).
+fn primitive_op(kind: &str) -> Option<&'static str> {
+    Some(match kind {
+        "cube" => "primitive_cube_add()",
+        "plane" => "primitive_plane_add()",
+        "ico_sphere" => "primitive_ico_sphere_add({subdivisions: 1})",
+        "monkey" => "primitive_monkey_add()",
+        _ => return None,
+    })
+}
+
+/// The data-block expression D.objects.new takes for a non-mesh kind.
+fn object_data_js(kind: &str, name: &str) -> String {
+    let n = q(name);
+    match kind {
+        "camera" => format!("D.cameras.new({n})"),
+        "light" => format!("D.lights.new({n}, 'POINT')"),
+        "curve" => format!("D.curves.new({n}, 'CURVE')"),
+        "text" => format!("D.curves.new({n}, 'FONT')"),
+        _ => "null".into(),
+    }
+}
+
+/// Removes objects the way D.objects.remove does: children lose the parent but keep their local
+/// transform and parent inverse (so they move to it), and constraint targets on them clear.
+fn remove(s: &mut Scene, names: &[String]) {
+    for o in s.objects.values_mut() {
+        if o.parent.as_ref().is_some_and(|p| names.contains(p)) {
+            o.parent = None;
+        }
+        for c in &mut o.constraints {
+            if c.target.as_ref().is_some_and(|t| names.contains(t)) {
+                c.target = None;
+            }
+        }
+    }
+    for n in names {
+        s.objects.remove(n);
+    }
+    s.gc_datas();
+}
+
+/// Object.parent assignment (object_relations.cc parent_set): the object itself is refused
+/// (PROP_ID_SELF_CHECK, nothing changes); otherwise the parent inverse resets and a parent that
+/// would make a loop clears the parent. With `keep` the program then sets the parent inverse to
+/// the requested parent's inverted world (identity for none) and matrix_world back to the old
+/// world matrix.
+fn reparent(s: &mut Scene, name: &str, parent: Option<&str>, keep: bool) {
+    let w = s.world(name);
+    let pinv = parent
+        .map(|p| model::inv(&s.world(p)).unwrap_or_else(model::ident))
+        .unwrap_or_else(model::ident);
+    if parent != Some(name) {
+        let looped = parent.is_some_and(|p| s.is_ancestor(name, p));
+        let o = s.objects.get_mut(name).unwrap();
+        o.parent = parent.filter(|_| !looped).map(str::to_string);
+        o.parent_inverse = model::ident();
+    }
+    if !keep {
+        return;
+    }
+    let o = s.objects.get_mut(name).unwrap();
+    o.parent_inverse = pinv;
+    let pw = match o.parent.clone().filter(|p| s.objects.contains_key(p)) {
+        Some(p) => model::mul(&s.world(&p), &pinv),
+        None => model::ident(),
+    };
+    let local = model::mul(&model::inv(&pw).unwrap_or_else(model::ident), &w);
+    s.objects.get_mut(name).unwrap().set_local_matrix(&local);
+}
+
+/// bpy.ops.object.join of mesh `source` into mesh `target` (mesh_join.cc): the counts add up,
+/// the material slots become the distinct slots of target then source (an object with none
+/// counts as one empty slot, and slots that are all empty disappear when the target had none),
+/// a joined parent of the target leaves it at its world matrix, and the source is removed
+/// (`keep`: a full copy of it was joined instead).
+fn join(s: &mut Scene, target: &str, source: &str, keep: bool) {
+    let mut slots: Vec<Option<String>> = Vec::new();
+    for x in [target, source] {
+        let own = s.slots(x);
+        let own = if own.is_empty() { vec![None] } else { own };
+        for m in own {
+            if !slots.contains(&m) {
+                slots.push(m);
+            }
+        }
+    }
+    if s.slots(target).is_empty() && slots == [None] {
+        slots.clear();
+    }
+    let counts = s.mesh(target).unwrap().add(s.mesh(source).unwrap());
+    let d = s.objects[target].data.unwrap();
+    let data = s.datas.get_mut(&d).unwrap();
+    data.mesh = Some(counts);
+    data.materials = slots;
+    if keep {
+        return;
+    }
+    if s.objects[target].parent.as_deref() == Some(source) {
+        let w = s.world(target);
+        let o = s.objects.get_mut(target).unwrap();
+        o.parent = None;
+        o.set_local_matrix(&w);
+    }
+    remove(s, &[source.to_string()]);
 }
 
 fn strs(v: &[&str]) -> GenDesc {
@@ -462,7 +603,7 @@ fn shape(i: i64) -> Shape {
 }
 
 fn prop_json(p: &PropVal) -> Value {
-    match p.kind.rem_euclid(4) {
+    match p.kind.rem_euclid(5) {
         0 => json!(tenth(p.v)),
         1 => json!([tenth(p.v), tenth(p.v + 1), tenth(p.v + 2)]),
         2 => json!({"default": tenth(p.v), "min": -100.0, "max": 100.0}),
@@ -470,9 +611,10 @@ fn prop_json(p: &PropVal) -> Value {
     }
 }
 
-/// What a custom prop holds after object.set with p (None: deleted).
+/// What a custom prop holds after the Prop action (None: deleted). Assigning null stores a None
+/// property (an empty data-block pointer), as bpy does; pop removes.
 fn prop_value(p: &PropVal) -> Option<Value> {
-    match p.kind.rem_euclid(4) {
+    match p.kind.rem_euclid(5) {
         2 => Some(json!(tenth(p.v))),
         3 => None,
         _ => Some(prop_json(p)),
@@ -682,7 +824,8 @@ for (const name of params.materials) {
 return out;
 "#;
 
-/// Compares the known node graphs: nodegraph.inspect (M-AUTH-1) and a bpy probe (M-AUTH-2).
+/// Compares the known node graphs with a bpy probe (M-AUTH-2; scene.inspect doesn't report node
+/// trees).
 fn verify_graphs(app: &mut App, s: &Scene, prop: Option<&str>) -> Result<(), Failure> {
     if s.graphs.is_empty() {
         return Ok(());
@@ -696,41 +839,7 @@ fn verify_graphs(app: &mut App, s: &Scene, prop: Option<&str>) -> Result<(), Fai
         )?
         .expect_ok("probe")?;
     for (name, g) in &s.graphs {
-        let ins = app.c.ok(
-            "nodegraph.inspect",
-            json!({"target_type": "material", "target": name}),
-        )?;
-        let mut nodes: Vec<&str> = ins["nodes"]
-            .as_array()
-            .into_iter()
-            .flatten()
-            .filter_map(|n| n["name"].as_str())
-            .collect();
-        nodes.sort();
-        let mut links: Vec<String> = ins["links"]
-            .as_array()
-            .into_iter()
-            .flatten()
-            .map(|l| {
-                format!(
-                    "{}.{}->{}.{}",
-                    l["from_node"].as_str().unwrap_or(""),
-                    l["from_identifier"].as_str().unwrap_or(""),
-                    l["to_node"].as_str().unwrap_or(""),
-                    l["to_identifier"].as_str().unwrap_or("")
-                )
-            })
-            .collect();
-        links.sort();
         let exp = g.view();
-        let obs = json!({"nodes": nodes, "links": links});
-        if exp != obs {
-            return Err(Failure::mismatch(
-                format!("{}@graphs", prop.unwrap_or("M-AUTH-1")),
-                json!({name: exp}),
-                json!({name: obs}),
-            ));
-        }
         let pv = &probe["result"][name];
         if *pv != exp {
             return Err(Failure::mismatch(
@@ -746,7 +855,15 @@ fn verify_graphs(app: &mut App, s: &Scene, prop: Option<&str>) -> Result<(), Fai
 /// Compares the model with both oracles; prop names the failure for each (M-AUTH-1 for inspect
 /// and M-AUTH-2 for the probe, or M-AUTH-3 for both after an invalid op).
 fn verify(app: &mut App, s: &Scene, prop: Option<&str>) -> Result<(), Failure> {
-    let ins = app.c.ok("scene.inspect", json!({"detail": true}))?;
+    let mut ins = app.c.ok("scene.inspect", json!({"detail": true}))?;
+    // A whole-scene inspect lists materials as {name, slots}; the model's view holds names.
+    if let Some(ms) = ins.get_mut("materials").and_then(Value::as_array_mut) {
+        for m in ms.iter_mut() {
+            if let Some(n) = m.get("name").cloned() {
+                *m = n;
+            }
+        }
+    }
     let mut details = BTreeMap::new();
     for row in ins["objects"].as_array().into_iter().flatten() {
         let n = row["name"].as_str().unwrap_or_default().to_string();
@@ -811,6 +928,8 @@ fn expect_failure(
 pub struct AuthoringTest;
 
 impl AuthoringTest {
+    /// An op Blender refuses, after a valid edit in the same program: the run must fail and the
+    /// scene roll back to before it (both oracles, M-AUTH-3).
     fn invalid(&self, app: &mut App, b: &Bad, ctx: &mut Ctx<Scene>) -> Result<Value, Failure> {
         let s = ctx.state.clone();
         let names = names_of(&s);
@@ -823,7 +942,8 @@ impl AuthoringTest {
                 .collect()
         };
         let meshes = filt(&|o| o.kind == "MESH");
-        let nonmesh = filt(&|o| o.kind != "MESH");
+        // object.join's poll refuses these as the active object.
+        let unjoinable = filt(&|o| !matches!(o.kind.as_str(), "MESH" | "CURVE"));
         let with_con = filt(&|o| !o.constraints.is_empty());
         let with_mod = filt(&|o| !o.modifiers.is_empty());
         let no_slots = filt(&|o| !supports_materials(&o.kind));
@@ -832,118 +952,155 @@ impl AuthoringTest {
         let missing_code = if ctx.bug(BUG_CODE) {
             ErrorCode::InvalidState
         } else {
-            ErrorCode::NotFound
+            ErrorCode::ScriptError
         };
-        // (cmd, params, expected code; None = some structured error, the code isn't documented)
-        let (cmd, params, code): (&str, Value, Option<ErrorCode>) = match (
-            b.kind.rem_euclid(18),
-            &a,
-            &bb,
-        ) {
+        let ob = |n: &str| format!("D.objects.get({})", q(n));
+        // (the refused statements, expected code; None = some structured error)
+        let (bad, expected): (String, Option<ErrorCode>) = match (b.kind.rem_euclid(18), &a, &bb) {
             (0, _, _) => (
-                "object.set",
-                json!({"name": gone, "hide_render": true}),
+                format!("{}.hide_render = true", ob(&gone)),
                 Some(missing_code),
             ),
             (1, Some(a), _) => (
-                "object.delete",
-                json!({"objects": [a, gone]}),
-                Some(ErrorCode::NotFound),
+                format!(
+                    "D.objects.remove({})\nD.objects.remove({})",
+                    ob(a),
+                    ob(&gone)
+                ),
+                Some(ErrorCode::ScriptError),
             ),
             (2, Some(a), _) => (
-                "object.create",
-                json!({"type": "empty", "name": a}),
-                Some(ErrorCode::InvalidState),
+                format!(
+                    "const o = D.objects.new({}, null)\nC.scene.collection.objects.link(o)\nC.scene.collection.objects.link(o)",
+                    q(a)
+                ),
+                Some(ErrorCode::ScriptError),
             ),
             (3, Some(a), Some(b2)) if a != b2 => (
-                "object.set",
-                json!({"name": a, "new_name": b2}),
-                Some(ErrorCode::InvalidState),
+                format!("const o = {}\no.name = {}\no.type = 'EMPTY'", ob(a), q(b2)),
+                Some(ErrorCode::ScriptError),
             ),
             (4, Some(a), _) => {
-                let child = s.children(a).into_iter().next();
+                let child = s.children(a).into_iter().next().unwrap_or(a.clone());
                 (
-                    "object.set",
-                    json!({"name": a, "parent": child.unwrap_or(a.clone())}),
+                    format!(
+                        "const o = {}\no.parent = {}\no.parent_type = 'NOT_A_TYPE'",
+                        ob(a),
+                        ob(&child)
+                    ),
+                    Some(ErrorCode::ScriptError),
+                )
+            }
+            (5, _, _) if !unjoinable.is_empty() && !meshes.is_empty() => {
+                let t = at(&unjoinable, b.a);
+                (
+                    format!(
+                        "bpy.ops.object.join({{}}, {{active_object: {}, selected_objects: [{}, {}]}})",
+                        ob(&t),
+                        ob(&t),
+                        ob(&at(&meshes, b.b))
+                    ),
                     Some(ErrorCode::InvalidState),
                 )
             }
-            (5, _, _) if !nonmesh.is_empty() && !meshes.is_empty() => (
-                "object.join",
-                json!({"name": at(&nonmesh, b.a), "objects": [at(&meshes, b.b)]}),
-                Some(ErrorCode::InvalidState),
-            ),
             (6, _, _) if !meshes.is_empty() => {
-                let t = at(&meshes, b.a);
+                let t = ob(&at(&meshes, b.a));
                 (
-                    "object.join",
-                    json!({"name": t, "objects": [t]}),
-                    Some(ErrorCode::InvalidState),
+                    format!(
+                        "bpy.ops.object.join({{}}, {{active_object: {t}, selected_objects: [{t}], mode: 'EDIT'}})"
+                    ),
+                    Some(ErrorCode::ValidationError),
                 )
             }
             (7, _, _) if !with_con.is_empty() => {
                 let o = at(&with_con, b.a);
-                let c = s.objects[&o].constraints[0].name.clone();
+                let c = &s.objects[&o].constraints[0].name;
                 (
-                    "constraint.add",
-                    json!({"object": o, "type": "COPY_LOCATION", "name": c}),
-                    Some(ErrorCode::InvalidState),
+                    format!(
+                        "const c = {}.constraints.new('COPY_LOCATION')\nc.name = {}\nc.owner_space = 'NOPE'",
+                        ob(&o),
+                        q(c)
+                    ),
+                    Some(ErrorCode::ScriptError),
                 )
             }
             (8, Some(a), _) => (
-                "constraint.add",
-                json!({"object": a, "type": "NOT_A_CONSTRAINT"}),
-                Some(ErrorCode::ValidationError),
+                format!("{}.constraints.new('NOT_A_CONSTRAINT')", ob(a)),
+                Some(ErrorCode::ScriptError),
             ),
             (9, Some(a), Some(b2)) => (
-                "object.duplicate",
-                json!({"name": a, "new_name": b2}),
-                Some(ErrorCode::InvalidState),
-            ),
-            (10, Some(a), _) => (
-                "rig.drive",
-                json!({"object": a, "data_path": "color", "index": 0, "expression": "__import__('os').getcwd()"}),
-                Some(ErrorCode::DriverUnsafe),
+                format!(
+                    "const c = {}.copy()\nC.scene.collection.objects.link(c)\nc.name = {}\nc.data = D.materials.new({})",
+                    ob(a),
+                    q(b2),
+                    q(&gone)
+                ),
+                Some(ErrorCode::ScriptError),
             ),
             (13, _, _) => (
-                "object.transform",
-                json!({"name": a.clone().unwrap_or(gone.clone()), "location": "x"}),
-                Some(ErrorCode::ValidationError),
+                format!("{}.location = 'x'", ob(a.as_deref().unwrap_or(&gone))),
+                Some(ErrorCode::ScriptError),
             ),
             (14, Some(a), _) => (
-                "modifier.remove",
-                json!({"object": a, "name": gone}),
-                Some(ErrorCode::NotFound),
+                format!(
+                    "const o = {}\no.modifiers.remove(o.modifiers.get({}))",
+                    ob(a),
+                    q(&gone)
+                ),
+                Some(ErrorCode::ScriptError),
             ),
             (15, _, _) if !no_slots.is_empty() && !s.materials.is_empty() => {
-                let m = s.materials.iter().next().unwrap().clone();
+                let m = s.materials.iter().next().unwrap();
                 (
-                    "material.assign",
-                    json!({"object": at(&no_slots, b.a), "material": m}),
-                    Some(ErrorCode::InvalidState),
+                    format!(
+                        "{}.data.materials.append(D.materials.get({}))",
+                        ob(&at(&no_slots, b.a)),
+                        q(m)
+                    ),
+                    Some(ErrorCode::ScriptError),
                 )
             }
             (16, _, _) if !with_mod.is_empty() => {
                 let o = at(&with_mod, b.a);
-                let m = s.objects[&o].modifiers[0].name.clone();
+                let m = &s.objects[&o].modifiers[0].name;
                 (
-                    "modifier.add",
-                    json!({"object": o, "type": "SMOOTH", "name": m}),
-                    Some(ErrorCode::InvalidState),
+                    format!("{}.modifiers.new({}, 'NOT_A_MODIFIER')", ob(&o), q(m)),
+                    Some(ErrorCode::ScriptError),
                 )
             }
             (17, Some(a), _) => (
-                "constraint.remove",
-                json!({"object": a, "name": gone}),
-                Some(ErrorCode::NotFound),
+                format!(
+                    "const o = {}\no.constraints.remove(o.constraints.get({}))",
+                    ob(a),
+                    q(&gone)
+                ),
+                Some(ErrorCode::ScriptError),
             ),
             _ => (
-                "object.create",
-                json!({"type": "empty", "bogus": b.name}),
-                Some(ErrorCode::ValidationError),
+                format!(
+                    "D.objects.new({{name: {}, object_data: null, bogus: 1}})",
+                    q(&gone)
+                ),
+                Some(ErrorCode::ScriptError),
             ),
         };
-        expect_failure(app, &s, cmd, &params, code, ctx.bug(BUG_HINT))
+        // The valid edit first: a new object, and a moved one when there is one.
+        let mut code = format!(
+            "C.scene.collection.objects.link(D.objects.new({}, null))\n",
+            q(&format!("{gone}_tmp"))
+        );
+        if let Some(a) = &a {
+            code.push_str(&format!("{}.location[0] += 1\n", ob(a)));
+        }
+        code.push_str(&bad);
+        expect_failure(
+            app,
+            &s,
+            "script.run",
+            &json!({ "code": code }),
+            expected,
+            ctx.bug(BUG_HINT),
+        )
     }
 }
 
@@ -1109,7 +1266,7 @@ impl AppTest for AuthoringTest {
                         ("key", strs(&PROP_KEYS)),
                         (
                             "val",
-                            g::object([("kind", g::int(0, 3)), ("v", g::int(-50, 50))]),
+                            g::object([("kind", g::int(0, 4)), ("v", g::int(-50, 50))]),
                         ),
                     ],
                 ),
@@ -1301,14 +1458,14 @@ impl AppTest for AuthoringTest {
         let names = names_of(s);
         let get = |i: i64| at(&names, i);
         // The model expects the request to fail (Some(code), None = any code), or skips it
-        // (undocumented behaviour), or lets the reply decide (`either`: a refusal must leave
-        // the scene unchanged).
+        // (behaviour it doesn't model), or lets the program's return value decide whether a
+        // modifier was added (`added`).
         let mut expect: Option<Option<ErrorCode>> = None;
         let mut skip: Option<&str> = None;
-        let mut either = false;
+        let mut added: Option<Added> = None;
         const WORLD: &str =
             "the op reads an evaluated world matrix that an active constraint changes";
-        let (cmd, params): (&str, Value) = match &action {
+        let code: String = match &action {
             Op::Create {
                 kind,
                 name,
@@ -1316,26 +1473,37 @@ impl AppTest for AuthoringTest {
                 parent,
                 collection,
             } => {
-                let mut p = json!({"type": kind, "location": v3(*loc)});
-                if kind == "ico_sphere" {
-                    p["params"] = json!({"subdivisions": 1});
-                }
-                if let Some(nm) = name {
-                    p["name"] = json!(nm);
-                    if s.objects.contains_key(nm) {
-                        expect = Some(Some(ErrorCode::InvalidState));
-                    }
-                }
+                let base = name.clone().unwrap_or_else(|| default_name(kind).into());
+                let mut c = String::from(COLL_JS);
+                c.push_str(&match primitive_op(kind) {
+                    Some(add) => format!(
+                        "bpy.ops.mesh.{add}\nconst ob = C.active_object\nob.name = {}\n",
+                        q(&base)
+                    ),
+                    None => format!(
+                        "const ob = D.objects.new({}, {})\n",
+                        q(&base),
+                        object_data_js(kind, &base)
+                    ),
+                });
+                let to = match collection {
+                    Some(cn) => format!("coll({})", q(cn)),
+                    None => "C.scene.collection".into(),
+                };
+                c.push_str(&format!(
+                    "relink(ob, {to})\nob.location = {}\n",
+                    js_v3(v3(*loc))
+                ));
                 if let Some(i) = parent.filter(|_| !names.is_empty()) {
                     if constrained(s, &get(i)) {
                         skip = Some(WORLD);
                     }
-                    p["parent"] = json!(get(i));
+                    c.push_str(&format!(
+                        "const p = D.objects.get({})\nC.view_layer.update()\nob.parent = p\nob.matrix_parent_inverse = p.matrix_world.inverted()\n",
+                        q(&get(i))
+                    ));
                 }
-                if let Some(cn) = collection {
-                    p["collection"] = json!(cn);
-                }
-                ("object.create", p)
+                c + "return ob.name"
             }
             Op::FromData {
                 name,
@@ -1344,34 +1512,32 @@ impl AppTest for AuthoringTest {
                 loc,
             } => {
                 let (v, f, e) = shape(*sh);
-                let mut p = json!({"vertices": v, "faces": f, "location": v3(*loc)});
-                if !e.is_empty() {
-                    p["edges"] = json!(e);
-                }
+                let geo = format!(
+                    "me.from_pydata({}, {}, {})\nme.update()\n",
+                    json!(v),
+                    json!(e),
+                    json!(f)
+                );
                 let target = replace
                     .filter(|_| !names.is_empty())
                     .map(get)
                     .filter(|t| s.objects[t].kind == "MESH");
-                if let Some(t) = &target {
-                    p["object"] = json!(t);
-                } else {
-                    let nm = name.clone().unwrap_or("Mesh".into());
-                    if s.objects.get(&nm).is_some_and(|o| o.kind != "MESH") {
-                        skip = Some("mesh.from_data on a non-mesh object's name is undocumented");
-                    }
-                    if name.is_some() {
-                        p["name"] = json!(nm);
+                match &target {
+                    Some(t) => format!(
+                        "const ob = D.objects.get({})\nconst me = ob.data\nme.clear_geometry()\n{geo}return ob.name",
+                        q(t)
+                    ),
+                    None => {
+                        let nm = q(name.as_deref().unwrap_or("Mesh"));
+                        format!(
+                            "const me = D.meshes.new({nm})\n{geo}const ob = D.objects.new({nm}, me)\nC.scene.collection.objects.link(ob)\nob.location = {}\nreturn ob.name",
+                            js_v3(v3(*loc))
+                        )
                     }
                 }
-                ("mesh.from_data", p)
             }
-            Op::MatCreate { name } => ("material.create", json!({"name": name})),
-            Op::Reset => ("session.reset", json!({})),
-            Op::SaveOpen => {
-                let path = app.d.dir().join("scene.blend");
-                app.c.ok("session.save", json!({"path": path}))?;
-                ("session.open", json!({"path": path}))
-            }
+            Op::MatCreate { name } => format!("return D.materials.new({}).name", q(name)),
+            Op::Reset | Op::SaveOpen => String::new(),
             Op::Invalid(_) => unreachable!(),
             Op::Transform {
                 obj,
@@ -1381,16 +1547,35 @@ impl AppTest for AuthoringTest {
                 delta,
             } => {
                 let n = get(*obj);
-                let mut p = json!({"name": n, "location": v3(*loc), "delta": delta});
-                if let Some(r) = rot
-                    && !(*delta && !s.objects[&n].rot_exact)
-                {
-                    p["rotation_euler"] = json!(v3(*r));
+                let rot = rot.filter(|_| !(*delta && !s.objects[&n].rot_exact));
+                let mut c = format!("const ob = D.objects.get({})\n", q(&n));
+                if *delta {
+                    c.push_str(&format!(
+                        "const d = {}\nfor (let i = 0; i < 3; i++) ob.location[i] += d[i]\n",
+                        js_v3(v3(*loc))
+                    ));
+                    if let Some(r) = rot {
+                        c.push_str(&format!(
+                            "const r = {}\nfor (let i = 0; i < 3; i++) ob.rotation_euler[i] += r[i]\n",
+                            js_v3(v3(r))
+                        ));
+                    }
+                    if let Some(k) = scale {
+                        c.push_str(&format!(
+                            "for (let i = 0; i < 3; i++) ob.scale[i] *= {}\n",
+                            json!(tenth(*k))
+                        ));
+                    }
+                } else {
+                    c.push_str(&format!("ob.location = {}\n", js_v3(v3(*loc))));
+                    if let Some(r) = rot {
+                        c.push_str(&format!("ob.rotation_euler = {}\n", js_v3(v3(r))));
+                    }
+                    if let Some(k) = scale {
+                        c.push_str(&format!("ob.scale = {}\n", js_v3([tenth(*k); 3])));
+                    }
                 }
-                if let Some(k) = scale {
-                    p["scale"] = json!(vec![tenth(*k); 3]);
-                }
-                ("object.transform", p)
+                c
             }
             Op::LookAt { obj, target, axes } => {
                 let n = get(*obj);
@@ -1400,80 +1585,110 @@ impl AppTest for AuthoringTest {
                 } else if look_rotation(s, &n, v3(*target), t, u).is_none() {
                     skip = Some("look_at at the origin or straight up/down isn't modelled");
                 }
-                (
-                    "object.transform",
-                    json!({"name": n, "look_at": v3(*target), "track_axis": t, "up_axis": u}),
+                // The parent's rotation is taken out so the world rotation is the aim.
+                format!(
+                    "const ob = D.objects.get({})\n\
+                     C.view_layer.update()\n\
+                     const aim = Vector({}).sub(ob.matrix_world.translation).to_track_quat({}, {})\n\
+                     const r = ob.parent ? ob.parent.matrix_world.matmul(ob.matrix_parent_inverse).to_quaternion().inverted().mul(aim) : aim\n\
+                     ob.rotation_euler = r.to_euler()",
+                    q(&n),
+                    js_v3(v3(*target)),
+                    q(t),
+                    q(u)
                 )
             }
             Op::Bake { obj } => {
                 let n = get(*obj);
-                if s.objects[&n].kind != "MESH" {
-                    expect = Some(None);
-                } else if !s.children(&n).is_empty() {
-                    skip = Some("apply_transform on an object with children is undocumented");
+                // Only geometry data has a transform to bake into: an empty has no data, a
+                // camera or light data no transform().
+                if !matches!(s.objects[&n].kind.as_str(), "MESH" | "CURVE" | "FONT") {
+                    expect = Some(Some(ErrorCode::ScriptError));
                 }
-                (
-                    "object.transform",
-                    json!({"name": n, "apply_transform": true}),
+                format!(
+                    "const ob = D.objects.get({})\n\
+                     if (ob.data.users > 1) ob.data = ob.data.copy()\n\
+                     ob.data.transform(ob.matrix_basis)\n\
+                     ob.matrix_basis = Matrix.Identity(4)",
+                    q(&n)
                 )
             }
-            Op::Rename { obj, new_name } => {
-                let n = get(*obj);
-                if s.objects.contains_key(new_name) && *new_name != n {
-                    expect = Some(Some(ErrorCode::InvalidState));
-                }
-                ("object.set", json!({"name": n, "new_name": new_name}))
-            }
+            Op::Rename { obj, new_name } => format!(
+                "const ob = D.objects.get({})\nob.name = {}\nreturn ob.name",
+                q(&get(*obj)),
+                q(new_name)
+            ),
             Op::Reparent { obj, parent, keep } => {
                 let n = get(*obj);
                 let p = parent.map(get);
-                if let Some(p) = &p
-                    && s.is_ancestor(&n, p)
-                {
-                    expect = Some(Some(ErrorCode::InvalidState));
-                } else if *keep
-                    && (constrained(s, &n) || p.as_deref().is_some_and(|p| constrained(s, p)))
+                if *keep && (constrained(s, &n) || p.as_deref().is_some_and(|p| constrained(s, p)))
                 {
                     skip = Some(WORLD);
                 }
-                (
-                    "object.set",
-                    json!({"name": n, "parent": p, "keep_transform": keep}),
-                )
+                let pj = match &p {
+                    Some(p) => format!("D.objects.get({})", q(p)),
+                    None => "null".into(),
+                };
+                if *keep {
+                    format!(
+                        "const ob = D.objects.get({})\n\
+                         C.view_layer.update()\n\
+                         const mw = Matrix(ob.matrix_world)\n\
+                         const p = {pj}\n\
+                         ob.parent = p\n\
+                         ob.matrix_parent_inverse = p ? p.matrix_world.inverted() : Matrix.Identity(4)\n\
+                         ob.matrix_world = mw",
+                        q(&n)
+                    )
+                } else {
+                    format!("D.objects.get({}).parent = {pj}", q(&n))
+                }
             }
             Op::Hide {
                 obj,
                 viewport,
                 render,
             } => {
-                let mut p = json!({"name": get(*obj)});
+                let mut c = format!("const ob = D.objects.get({})\n", q(&get(*obj)));
                 if let Some(v) = viewport {
-                    p["hide_viewport"] = json!(v);
+                    c.push_str(&format!("ob.hide_viewport = {v}\n"));
                 }
                 if let Some(r) = render {
-                    p["hide_render"] = json!(r);
+                    c.push_str(&format!("ob.hide_render = {r}\n"));
                 }
-                ("object.set", p)
+                c
             }
-            Op::Prop { obj, key, val } => (
-                "object.set",
-                json!({"name": get(*obj), "custom_props": {key.as_str(): prop_json(val)}}),
-            ),
-            Op::MoveCollection { obj, collection } => (
-                "object.set",
-                json!({"name": get(*obj), "collection": collection}),
-            ),
-            Op::Delete { objs } => {
-                let v = dedup(&names, objs);
-                if v.iter().any(|n| {
-                    s.children(n)
-                        .iter()
-                        .any(|c| !v.contains(c) && constrained(s, c))
-                }) {
-                    skip = Some(WORLD);
-                }
-                ("object.delete", json!({"objects": v}))
+            Op::Prop { obj, key, val } => {
+                let k = q(key);
+                let set = match prop_value(val) {
+                    Some(v) => format!("ob[{k}] = {v}"),
+                    None => {
+                        // pop of a missing key raises KeyError and changes nothing.
+                        if !s.objects[&get(*obj)].custom_props.contains_key(key) {
+                            expect = Some(Some(ErrorCode::ScriptError));
+                        }
+                        format!("ob.pop({k})")
+                    }
+                };
+                let ui = if val.kind.rem_euclid(5) == 2 {
+                    format!(
+                        "\nob.id_properties_ui({k}).update({{default: {}, min: -100, max: 100}})",
+                        json!(tenth(val.v))
+                    )
+                } else {
+                    String::new()
+                };
+                format!("const ob = D.objects.get({})\n{set}{ui}", q(&get(*obj)))
             }
+            Op::MoveCollection { obj, collection } => format!(
+                "{COLL_JS}relink(D.objects.get({}), coll({}))",
+                q(&get(*obj)),
+                q(collection)
+            ),
+            Op::Delete { objs } => format!(
+                "for (const n of {}) D.objects.remove(D.objects.get(n))",
+                json!(dedup(&names, objs))
+            ),
             Op::Duplicate {
                 obj,
                 new_name,
@@ -1481,14 +1696,24 @@ impl AppTest for AuthoringTest {
                 offset,
             } => {
                 let n = get(*obj);
-                let mut p = json!({"name": n, "linked": linked, "offset": v3(*offset)});
+                // ob.copy() shares the data and the action (Alt+D); a full copy copies both.
+                let mut c = format!(
+                    "{COLL_JS}const ob = D.objects.get({})\n\
+                     const c = ob.copy()\n\
+                     if (!{linked}) {{\n\
+                     if (c.data) c.data = c.data.copy()\n\
+                     if (c.animation_data && c.animation_data.action) c.animation_data.action = c.animation_data.action.copy()\n\
+                     }}\n\
+                     for (const col of collections()) if (col.objects.get(ob.name)) col.objects.link(c)\n\
+                     const d = {}\n\
+                     for (let i = 0; i < 3; i++) c.location[i] += d[i]\n",
+                    q(&n),
+                    js_v3(v3(*offset))
+                );
                 if let Some(nn) = new_name {
-                    p["new_name"] = json!(nn);
-                    if s.objects.contains_key(nn) {
-                        expect = Some(Some(ErrorCode::InvalidState));
-                    }
+                    c.push_str(&format!("c.name = {}\n", q(nn)));
                 }
-                ("object.duplicate", p)
+                c + "return c.name"
             }
             Op::Join {
                 target,
@@ -1496,24 +1721,55 @@ impl AppTest for AuthoringTest {
                 keep,
             } => {
                 let t = get(*target);
-                let src = dedup(&names, sources);
-                if s.objects[&t].kind != "MESH"
-                    || src.contains(&t)
-                    || src.iter().any(|x| s.objects[x].kind != "MESH")
-                {
-                    expect = Some(Some(ErrorCode::InvalidState));
-                } else if !keep
-                    && src.iter().any(|x| {
-                        s.children(x)
+                let src: Vec<String> = dedup(&names, sources)
+                    .into_iter()
+                    .filter(|x| *x != t)
+                    .collect();
+                match s.objects[&t].kind.as_str() {
+                    "MESH" => {
+                        let joined: Vec<&String> = src
                             .iter()
-                            .any(|c| !src.contains(c) && constrained(s, c))
-                    })
-                {
-                    skip = Some(WORLD);
+                            .filter(|x| s.objects[*x].kind == "MESH")
+                            .collect();
+                        // Joining a parent into its child applies the evaluated world matrix.
+                        if !keep
+                            && s.objects[&t]
+                                .parent
+                                .as_ref()
+                                .is_some_and(|p| joined.contains(&p))
+                            && constrained(s, &t)
+                        {
+                            skip = Some(WORLD);
+                        }
+                    }
+                    // No other object: the program makes no join call.
+                    _ if src.is_empty() => {}
+                    _ if *keep && s.objects[&t].hide_viewport => {
+                        skip = Some(
+                            "keeping sources while joining into a hidden object (the copies stay) isn't modelled",
+                        );
+                    }
+                    "CURVE" if src.iter().any(|x| s.objects[x].kind == "CURVE") => {
+                        skip = Some("joining curves isn't modelled");
+                    }
+                    // A curve joins only curves: with none selected nothing happens.
+                    "CURVE" => {}
+                    // object.join's poll refuses any other active type.
+                    _ => expect = Some(Some(ErrorCode::InvalidState)),
                 }
-                (
-                    "object.join",
-                    json!({"name": t, "objects": src, "remove_sources": !keep}),
+                // One source at a time, so the slot order follows the given order (one join
+                // walks the view layer's order). Keeping the sources joins visible full copies.
+                format!(
+                    "const t = D.objects.get({})\n\
+                     const out = []\n\
+                     for (const n of {}) {{\n\
+                     let o = D.objects.get(n)\n\
+                     if ({keep} && t.type === 'MESH' && o.type === 'MESH') {{ const c = o.copy(); c.data = o.data.copy(); c.hide_viewport = false; C.scene.collection.objects.link(c); o = c }}\n\
+                     out.push(bpy.ops.object.join({{}}, {{active_object: t, selected_objects: [t, o]}}))\n\
+                     }}\n\
+                     return out",
+                    q(&t),
+                    json!(src)
                 )
             }
             Op::MatAssign { obj, mat, slot } => {
@@ -1521,14 +1777,18 @@ impl AppTest for AuthoringTest {
                 let mats: Vec<&String> = s.materials.iter().collect();
                 if mats.is_empty() {
                     skip = Some("no material yet");
-                    ("material.list", json!({}))
+                    String::new()
                 } else {
+                    // An empty has no data; camera and light data have no materials.
                     if !supports_materials(&s.objects[&n].kind) {
-                        expect = Some(Some(ErrorCode::InvalidState));
+                        expect = Some(Some(ErrorCode::ScriptError));
                     }
-                    (
-                        "material.assign",
-                        json!({"object": n, "material": mats[mat.rem_euclid(mats.len() as i64) as usize], "slot_index": slot}),
+                    format!(
+                        "const me = D.objects.get({}).data\n\
+                         while (me.materials.length <= {slot}) me.materials.append(null)\n\
+                         me.materials[{slot}] = D.materials.get({})",
+                        q(&n),
+                        q(mats[mat.rem_euclid(mats.len() as i64) as usize])
                     )
                 }
             }
@@ -1539,9 +1799,17 @@ impl AppTest for AuthoringTest {
                 patch,
             } => {
                 let (specs, lj, _) = graph_request(s.graphs.get(mat), *nodes, *links, *patch);
-                (
-                    "nodegraph.apply",
-                    json!({"target_type": "material", "target": mat, "mode": if *patch { "patch" } else { "replace" }, "nodes": specs, "links": lj}),
+                format!(
+                    "let m = D.materials.get({0})\n\
+                     if (!m) m = D.materials.new({0})\n\
+                     const t = m.node_tree\n\
+                     if (!{patch}) t.nodes.clear()\n\
+                     for (const s of {specs}) if (!t.nodes.get(s.name)) t.nodes.new(s.type).name = s.name\n\
+                     for (const l of {lj}) {{\n\
+                     const [fn, fs] = l.from.split('.'), [tn, ts] = l.to.split('.')\n\
+                     t.links.new(t.nodes.get(fn).outputs[fs], t.nodes.get(tn).inputs[ts])\n\
+                     }}",
+                    q(mat)
                 )
             }
             Op::ModAdd {
@@ -1551,25 +1819,25 @@ impl AppTest for AuthoringTest {
                 levels,
             } => {
                 let n = get(*obj);
-                let mut p = json!({"object": n, "type": kind});
-                if kind == "SUBSURF" {
-                    p["props"] = json!({"levels": levels, "render_levels": levels});
-                }
-                match s.objects[&n].kind.as_str() {
-                    "MESH" => {}
+                added = Some(match s.objects[&n].kind.as_str() {
+                    "MESH" => Added::Always,
                     // Which modifier types a curve or text object takes is Blender's call.
-                    "CURVE" | "FONT" => either = true,
-                    _ => expect = Some(None),
+                    "CURVE" | "FONT" => Added::Either,
+                    _ => Added::Never,
+                });
+                let nm = name.clone().unwrap_or_else(|| mod_default(kind).into());
+                let mut c = format!(
+                    "const m = D.objects.get({}).modifiers.new({}, {})\n",
+                    q(&n),
+                    q(&nm),
+                    q(kind)
+                );
+                if kind == "SUBSURF" {
+                    c.push_str(&format!(
+                        "if (m) {{ m.levels = {levels}; m.render_levels = {levels} }}\n"
+                    ));
                 }
-                if let Some(nm) = name {
-                    p["name"] = json!(nm);
-                    if s.objects[&n].modifiers.iter().any(|m| &m.name == nm) {
-                        // "Must be unique on the object."
-                        expect = Some(Some(ErrorCode::InvalidState));
-                        either = false;
-                    }
-                }
-                ("modifier.add", p)
+                c + "return m ? m.name : null"
             }
             Op::ModSet { obj, .. }
             | Op::ModRemove { obj, .. }
@@ -1577,7 +1845,7 @@ impl AppTest for AuthoringTest {
                 if s.objects[&get(*obj)].modifiers.is_empty() =>
             {
                 skip = Some("no modifier");
-                ("scene.inspect", json!({}))
+                String::new()
             }
             Op::ModSet {
                 obj,
@@ -1588,44 +1856,70 @@ impl AppTest for AuthoringTest {
             } => {
                 let n = get(*obj);
                 let mods = &s.objects[&n].modifiers;
-                let md = &mods[m.rem_euclid(mods.len() as i64) as usize];
-                let mut p = json!({"object": n, "name": md.name});
+                let i = m.rem_euclid(mods.len() as i64);
+                let md = &mods[i as usize];
+                let mut c = format!(
+                    "const ob = D.objects.get({})\nconst m = ob.modifiers.get({})\n",
+                    q(&n),
+                    q(&md.name)
+                );
                 if let Some(v) = show {
-                    p["show_viewport"] = json!(v);
+                    c.push_str(&format!("m.show_viewport = {v}\n"));
                 }
                 if let Some(l) = levels.filter(|_| md.kind == "SUBSURF") {
-                    p["props"] = json!({"levels": l, "render_levels": l});
+                    c.push_str(&format!("m.levels = {l}\nm.render_levels = {l}\n"));
                 }
-                if let Some(i) = index {
-                    p["index"] = json!(i.rem_euclid(mods.len() as i64));
+                if let Some(to) = index {
+                    c.push_str(&format!(
+                        "ob.modifiers.move({i}, {})\n",
+                        to.rem_euclid(mods.len() as i64)
+                    ));
                 }
-                ("modifier.set", p)
+                c
             }
             Op::ModRemove { obj, m } => {
                 let n = get(*obj);
                 let mods = &s.objects[&n].modifiers;
-                (
-                    "modifier.remove",
-                    json!({"object": n, "name": mods[m.rem_euclid(mods.len() as i64) as usize].name}),
+                format!(
+                    "const ob = D.objects.get({})\nob.modifiers.remove(ob.modifiers.get({}))",
+                    q(&n),
+                    q(&mods[m.rem_euclid(mods.len() as i64) as usize].name)
                 )
             }
             Op::ModApply { obj, m } => {
                 let n = get(*obj);
                 let o = &s.objects[&n];
-                // Applying with nothing enabled has nothing to bake; the docs don't say whether
-                // that's an error (it is: INVALID_STATE "has no modifiers to apply").
-                if o.kind != "MESH" || !o.modifiers.iter().any(|m| m.show_viewport) {
-                    expect = Some(None);
+                // A subdivision with no levels is disabled: its apply reports an error ("Modifier
+                // is disabled, skipping apply"), whatever show_viewport says, so the call fails.
+                let dead = |md: &Modifier| md.kind == "SUBSURF" && md.levels == 0;
+                if o.kind != "MESH" {
+                    skip = Some("applying a curve or text object's modifiers isn't modelled");
                 }
+                let apply = "bpy.ops.object.modifier_apply({modifier: n, single_user: true}, {object: ob, active_object: ob})";
                 match m {
                     Some(i) => {
                         let md = &o.modifiers[i.rem_euclid(o.modifiers.len() as i64) as usize];
-                        if !md.show_viewport {
-                            skip = Some("applying a disabled modifier by name is undocumented");
+                        if dead(md) {
+                            expect = Some(Some(ErrorCode::BlenderError));
                         }
-                        ("modifier.apply", json!({"object": n, "name": md.name}))
+                        format!(
+                            "const ob = D.objects.get({})\nconst n = {}\n{apply}",
+                            q(&n),
+                            q(&md.name)
+                        )
                     }
-                    None => ("modifier.apply", json!({"object": n, "all": true})),
+                    None => {
+                        if o.modifiers.iter().any(|md| md.show_viewport && dead(md)) {
+                            expect = Some(Some(ErrorCode::BlenderError));
+                        }
+                        format!(
+                            "const ob = D.objects.get({})\n\
+                             const names = []\n\
+                             for (const m of ob.modifiers) if (m.show_viewport) names.push(m.name)\n\
+                             for (const n of names) {apply}",
+                            q(&n)
+                        )
+                    }
                 }
             }
             Op::ConAdd {
@@ -1636,25 +1930,27 @@ impl AppTest for AuthoringTest {
                 influence,
             } => {
                 let n = get(*obj);
-                let mut p = json!({"object": n, "type": kind, "influence": tenth(*influence)});
+                let mut c = format!(
+                    "const c = D.objects.get({}).constraints.new({})\nc.influence = {}\n",
+                    q(&n),
+                    q(kind),
+                    json!(tenth(*influence))
+                );
                 if let Some(nm) = name {
-                    p["name"] = json!(nm);
-                    if s.objects[&n].constraints.iter().any(|c| &c.name == nm) {
-                        expect = Some(Some(ErrorCode::InvalidState));
-                    }
+                    c.push_str(&format!("c.name = {}\n", q(nm)));
                 }
                 if con_has_target(kind)
                     && let Some(t) = target.map(get).filter(|t| *t != n)
                 {
-                    p["target"] = json!(t);
+                    c.push_str(&format!("c.target = D.objects.get({})\n", q(&t)));
                 }
-                ("constraint.add", p)
+                c + "return c.name"
             }
             Op::ConSet { obj, .. } | Op::ConRemove { obj, .. }
                 if s.objects[&get(*obj)].constraints.is_empty() =>
             {
                 skip = Some("no constraint");
-                ("scene.inspect", json!({}))
+                String::new()
             }
             Op::ConSet {
                 obj,
@@ -1666,12 +1962,16 @@ impl AppTest for AuthoringTest {
                 let n = get(*obj);
                 let cs = &s.objects[&n].constraints;
                 let con = &cs[c.rem_euclid(cs.len() as i64) as usize];
-                let mut p = json!({"object": n, "name": con.name});
+                let mut code = format!(
+                    "const c = D.objects.get({}).constraints.get({})\n",
+                    q(&n),
+                    q(&con.name)
+                );
                 if let Some(i) = influence {
-                    p["influence"] = json!(tenth(*i));
+                    code.push_str(&format!("c.influence = {}\n", json!(tenth(*i))));
                 }
                 if let Some(m) = mute {
-                    p["mute"] = json!(m);
+                    code.push_str(&format!("c.mute = {m}\n"));
                 }
                 if con_has_target(&con.kind)
                     && let Some(t) = target
@@ -1681,37 +1981,53 @@ impl AppTest for AuthoringTest {
                     } else {
                         Some(get(*t)).filter(|t| *t != n)
                     };
-                    p["target"] = json!(tn);
+                    code.push_str(&match tn {
+                        Some(t) => format!("c.target = D.objects.get({})\n", q(&t)),
+                        None => "c.target = null\n".into(),
+                    });
                 }
-                ("constraint.set", p)
+                code
             }
             Op::ConRemove { obj, c } => {
                 let n = get(*obj);
                 let cs = &s.objects[&n].constraints;
-                (
-                    "constraint.remove",
-                    json!({"object": n, "name": cs[c.rem_euclid(cs.len() as i64) as usize].name}),
+                format!(
+                    "const ob = D.objects.get({})\nob.constraints.remove(ob.constraints.get({}))",
+                    q(&n),
+                    q(&cs[c.rem_euclid(cs.len() as i64) as usize].name)
                 )
             }
-            Op::Controls { obj, name, default } => (
-                "rig.define_controls",
-                json!({"object": get(*obj), "controls": [{"name": name, "default": tenth(*default), "min": -10.0, "max": 10.0}]}),
-            ),
+            Op::Controls { obj, name, default } => {
+                let (k, v) = (q(name), json!(tenth(*default)));
+                format!(
+                    "const ob = D.objects.get({})\nob[{k}] = {v}\nob.id_properties_ui({k}).update({{default: {v}, min: -10, max: 10}})",
+                    q(&get(*obj))
+                )
+            }
             Op::Drive {
                 obj,
                 index,
                 target,
                 k,
-            } => (
-                "rig.drive",
-                json!({"object": get(*obj), "data_path": "color", "index": index, "expression": format!("var * {k}"), "variables": [{"name": "var", "type": "TRANSFORMS", "target": get(*target), "transform_type": "LOC_X"}]}),
+            } => format!(
+                "const d = D.objects.get({}).driver_add('color', {index}).driver\n\
+                 d.type = 'SCRIPTED'\n\
+                 while (d.variables.length) d.variables.remove(d.variables[0])\n\
+                 const v = d.variables.new()\n\
+                 v.name = 'var'\n\
+                 v.type = 'TRANSFORMS'\n\
+                 v.targets[0].id = D.objects.get({})\n\
+                 v.targets[0].transform_type = 'LOC_X'\n\
+                 d.expression = 'var * {k}'",
+                q(&get(*obj)),
+                q(&get(*target))
             ),
             Op::Undrive { obj, index } => match index {
-                Some(i) => (
-                    "rig.undrive",
-                    json!({"object": get(*obj), "data_path": "color", "index": i}),
+                Some(i) => format!(
+                    "D.objects.get({}).driver_remove('color', {i})",
+                    q(&get(*obj))
                 ),
-                None => ("rig.undrive", json!({"object": get(*obj), "all": true})),
+                None => format!("D.objects.get({}).driver_remove('color')", q(&get(*obj))),
             },
             Op::Key {
                 obj,
@@ -1738,29 +2054,50 @@ impl AppTest for AuthoringTest {
                 }
                 let want_stepped = *stepped
                     && !channel.is_some_and(|f| f.modifiers.iter().any(|m| m == "STEPPED"));
-                ("script.run", key_color(&n, *index, &add, want_stepped))
+                key_color(&n, *index, &add, want_stepped)
             }
-            Op::FMod { obj, kind } => (
-                "script.run",
-                // Planted: the same modifier is added twice, which Blender allows and the model
-                // does not expect.
-                fmod_all(&get(*obj), kind, if plant_fmod { 2 } else { 1 }),
-            ),
+            // Planted: the same modifier is added twice, which Blender allows and the model
+            // does not expect.
+            Op::FMod { obj, kind } => fmod_all(&get(*obj), kind, if plant_fmod { 2 } else { 1 }),
         };
         if let Some(why) = skip
             && expect.is_none()
         {
             return Ok(json!({"skipped": why}));
         }
+        let (cmd, params): (&str, Value) = match &action {
+            Op::Reset => ("session.reset", json!({})),
+            Op::SaveOpen => {
+                let path = app.d.dir().join("scene.blend");
+                app.c.ok("session.save", json!({"path": path}))?;
+                ("session.open", json!({"path": path}))
+            }
+            _ => ("script.run", json!({ "code": code })),
+        };
         if let Some(code) = expect {
             return expect_failure(app, &before, cmd, &params, code, false);
         }
-        let r = app.c.call(cmd, params.clone())?;
-        if either && !r.is_ok() {
-            verify(app, &before, Some("M-AUTH-3"))?;
-            return Ok(json!({"refused": cmd, "code": r.code().map(|c| c.as_str())}));
+        let res = app.c.call(cmd, params.clone())?.expect_ok("M-AUTH-1")?;
+        if let (Some(rule), Op::ModAdd { obj, .. }) = (added, &action) {
+            let got = &res["result"];
+            match (rule, got.is_null()) {
+                (Added::Always, true) | (Added::Never, false) => {
+                    return Err(Failure::assert(
+                        "M-AUTH-1@modifiers.new",
+                        format!(
+                            "modifiers.new on a {} object returned {got}",
+                            s.objects[&get(*obj)].kind
+                        ),
+                    ));
+                }
+                // Refused (null): nothing may have changed.
+                (_, true) => {
+                    verify(app, &before, None)?;
+                    return Ok(json!({"refused": params, "result": res}));
+                }
+                _ => {}
+            }
         }
-        let res = r.expect_ok("M-AUTH-1")?;
         let s = &mut ctx.state;
         match action {
             Op::Create {
@@ -1770,8 +2107,8 @@ impl AppTest for AuthoringTest {
                 parent,
                 collection,
             } => {
-                let nm = name
-                    .unwrap_or_else(|| unique(default_name(&kind), &|x| s.objects.contains_key(x)));
+                let base = name.unwrap_or_else(|| default_name(&kind).into());
+                let nm = unique(&base, &|x| s.objects.contains_key(x));
                 let ty = object_type(&kind);
                 let data = if ty == "EMPTY" {
                     None
@@ -1802,22 +2139,28 @@ impl AppTest for AuthoringTest {
                     .filter(|_| !names.is_empty())
                     .map(get)
                     .filter(|t| s.objects[t].kind == "MESH");
-                let nm = target.unwrap_or(name.unwrap_or("Mesh".into()));
-                // Replacing keeps the object's transform; location only places a new object.
-                if let Some(d) = s.objects.get(&nm).and_then(|o| o.data) {
-                    s.datas.get_mut(&d).unwrap().mesh = Some(counts);
-                } else {
-                    let d = s.new_data(Some(counts));
-                    let mut o = Obj::new("MESH", Some(d));
-                    o.location = v3(loc);
-                    s.objects.insert(nm, o);
+                match target {
+                    // Replacing keeps the object's transform and material slots (and every
+                    // object sharing the mesh sees the new geometry).
+                    Some(t) => {
+                        let d = s.objects[&t].data.unwrap();
+                        s.datas.get_mut(&d).unwrap().mesh = Some(counts);
+                    }
+                    None => {
+                        let nm = unique(name.as_deref().unwrap_or("Mesh"), &|x| {
+                            s.objects.contains_key(x)
+                        });
+                        let d = s.new_data(Some(counts));
+                        let mut o = Obj::new("MESH", Some(d));
+                        o.location = v3(loc);
+                        s.objects.insert(nm, o);
+                    }
                 }
             }
             Op::MatCreate { name } => {
-                // material.create drives a Principled BSDF in the tree; what that does to a custom
-                // graph isn't documented, so the model stops tracking it.
-                s.graphs.remove(&name);
-                s.materials.insert(name);
+                // A new material's default node tree isn't modelled.
+                let nm = unique(&name, &|x| s.materials.contains(x));
+                s.materials.insert(nm);
             }
             Op::Reset => *s = Scene::default(),
             Op::SaveOpen | Op::Invalid(_) => {}
@@ -1864,6 +2207,8 @@ impl AppTest for AuthoringTest {
                 o.rot_exact = false;
             }
             Op::Bake { obj } => {
+                // Children keep their local transform and parent inverse, so they move with
+                // the parent's matrix becoming the identity.
                 let n = get(obj);
                 unshare(s, &n);
                 let o = s.objects.get_mut(&n).unwrap();
@@ -1874,16 +2219,18 @@ impl AppTest for AuthoringTest {
             }
             Op::Rename { obj, new_name } => {
                 let n = get(obj);
-                if !bug_rename && new_name != n {
+                // A taken name gets Blender's numbered variant (the object's own name is free).
+                let nm = unique(&new_name, &|x| x != n && s.objects.contains_key(x));
+                if !bug_rename && nm != n {
                     let o = s.objects.remove(&n).unwrap();
-                    s.objects.insert(new_name.clone(), o);
+                    s.objects.insert(nm.clone(), o);
                     for o in s.objects.values_mut() {
                         if o.parent.as_deref() == Some(n.as_str()) {
-                            o.parent = Some(new_name.clone());
+                            o.parent = Some(nm.clone());
                         }
                         for c in &mut o.constraints {
                             if c.target.as_deref() == Some(n.as_str()) {
-                                c.target = Some(new_name.clone());
+                                c.target = Some(nm.clone());
                             }
                         }
                     }
@@ -1891,14 +2238,7 @@ impl AppTest for AuthoringTest {
             }
             Op::Reparent { obj, parent, keep } => {
                 let n = get(obj);
-                let p = parent.map(get);
-                if keep {
-                    s.reparent_keep(&n, p.as_deref());
-                } else {
-                    let o = s.objects.get_mut(&n).unwrap();
-                    o.parent = p;
-                    o.parent_inverse = model::ident();
-                }
+                reparent(s, &n, parent.map(get).as_deref(), keep);
             }
             Op::Hide {
                 obj,
@@ -1923,17 +2263,7 @@ impl AppTest for AuthoringTest {
             Op::MoveCollection { obj, collection } => {
                 s.objects.get_mut(&get(obj)).unwrap().collections = [collection].into();
             }
-            Op::Delete { objs } => {
-                let v = dedup(&names, &objs);
-                s.delete(&v);
-                for o in s.objects.values_mut() {
-                    for c in &mut o.constraints {
-                        if c.target.as_ref().is_some_and(|t| v.contains(t)) {
-                            c.target = None;
-                        }
-                    }
-                }
-            }
+            Op::Delete { objs } => remove(s, &dedup(&names, &objs)),
             Op::Duplicate {
                 obj,
                 new_name,
@@ -1941,10 +2271,11 @@ impl AppTest for AuthoringTest {
                 offset,
             } => {
                 let n = get(obj);
-                let nm = new_name.unwrap_or_else(|| unique(&n, &|x| s.objects.contains_key(x)));
-                // A deep copy copies the data-block of every type and the animation (its own
-                // F-curves); a linked copy shares the data-block.
-                // A linked copy shares the data-block and, like Blender's Alt+D, the action.
+                let nm = unique(new_name.as_deref().unwrap_or(&n), &|x| {
+                    s.objects.contains_key(x)
+                });
+                // A linked copy shares the data-block and, like Blender's Alt+D, the action; a
+                // full copy copies both.
                 let mut o = s.objects[&n].clone();
                 if !linked || bug_linked {
                     if let Some(d) = o.data {
@@ -1969,29 +2300,19 @@ impl AppTest for AuthoringTest {
                 keep,
             } => {
                 let t = get(target);
-                let src = dedup(&names, &sources);
-                let mut counts = s.mesh(&t).unwrap();
-                let mut slots = s.slots(&t);
-                for x in &src {
-                    counts = counts.add(s.mesh(x).unwrap());
-                    for m in s.slots(x).into_iter().flatten() {
-                        if !slots.contains(&Some(m.clone())) {
-                            slots.push(Some(m));
-                        }
-                    }
-                }
-                let d = s.objects[&t].data.unwrap();
-                let data = s.datas.get_mut(&d).unwrap();
-                data.mesh = Some(counts);
-                data.materials = slots;
-                if !keep {
-                    s.delete(&src);
-                    for o in s.objects.values_mut() {
-                        for c in &mut o.constraints {
-                            if c.target.as_ref().is_some_and(|x| src.contains(x)) {
-                                c.target = None;
-                            }
-                        }
+                // object.join takes the selected *editable* objects: a hidden one is left out
+                // (a kept source's copy is visible), and so is a hidden target.
+                let src: Vec<String> = dedup(&names, &sources)
+                    .into_iter()
+                    .filter(|x| {
+                        *x != t
+                            && s.objects[x].kind == "MESH"
+                            && (keep || !s.objects[x].hide_viewport)
+                    })
+                    .collect();
+                if s.objects[&t].kind == "MESH" && !s.objects[&t].hide_viewport {
+                    for x in &src {
+                        join(s, &t, x, keep);
                     }
                 }
             }
@@ -2027,11 +2348,8 @@ impl AppTest for AuthoringTest {
                 levels,
             } => {
                 let o = s.objects.get_mut(&get(obj)).unwrap();
-                let nm = name.unwrap_or_else(|| {
-                    unique(mod_default(&kind), &|x| {
-                        o.modifiers.iter().any(|m| m.name == x)
-                    })
-                });
+                let base = name.unwrap_or_else(|| mod_default(&kind).into());
+                let nm = unique(&base, &|x| o.modifiers.iter().any(|m| m.name == x));
                 let levels = if kind == "SUBSURF" { levels as u32 } else { 0 };
                 o.modifiers.push(Modifier {
                     name: nm,
@@ -2068,27 +2386,32 @@ impl AppTest for AuthoringTest {
                 o.modifiers.remove(i);
             }
             Op::ModApply { obj, m } => {
+                // Applying one modifier evaluates it alone on the base mesh (shown or not) and
+                // removes it; applying all applies the shown ones in stack order. Shared data
+                // gets its own copy first (single_user).
                 let n = get(obj);
                 let mods = s.objects[&n].modifiers.clone();
-                let upto = match m {
-                    Some(i) => i.rem_euclid(mods.len() as i64) as usize,
-                    None => mods.len().saturating_sub(1),
+                let applied: Vec<usize> = match m {
+                    Some(i) => vec![i.rem_euclid(mods.len() as i64) as usize],
+                    None => (0..mods.len()).filter(|&i| mods[i].show_viewport).collect(),
                 };
-                let mut counts = s.mesh(&n).unwrap();
-                let mut keep = Vec::new();
-                for (i, md) in mods.into_iter().enumerate() {
-                    if i <= upto && md.show_viewport {
-                        for _ in 0..md.levels {
+                if !applied.is_empty() {
+                    let mut counts = s.mesh(&n).unwrap();
+                    for &i in &applied {
+                        for _ in 0..mods[i].levels {
                             counts = counts.subdivided();
                         }
-                    } else {
-                        keep.push(md);
                     }
+                    unshare(s, &n);
+                    let d = s.objects[&n].data.unwrap();
+                    s.datas.get_mut(&d).unwrap().mesh = Some(counts);
+                    s.objects.get_mut(&n).unwrap().modifiers = mods
+                        .into_iter()
+                        .enumerate()
+                        .filter(|(i, _)| !applied.contains(i))
+                        .map(|(_, md)| md)
+                        .collect();
                 }
-                unshare(s, &n);
-                let d = s.objects[&n].data.unwrap();
-                s.datas.get_mut(&d).unwrap().mesh = Some(counts);
-                s.objects.get_mut(&n).unwrap().modifiers = keep;
             }
             Op::ConAdd {
                 obj,
@@ -2104,11 +2427,8 @@ impl AppTest for AuthoringTest {
                     None
                 };
                 let o = s.objects.get_mut(&n).unwrap();
-                let nm = name.unwrap_or_else(|| {
-                    unique(con_default(&kind), &|x| {
-                        o.constraints.iter().any(|c| c.name == x)
-                    })
-                });
+                let base = name.unwrap_or_else(|| con_default(&kind).into());
+                let nm = unique(&base, &|x| o.constraints.iter().any(|c| c.name == x));
                 o.constraints.push(Constraint {
                     name: nm,
                     kind,

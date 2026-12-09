@@ -7,7 +7,7 @@
 
 use ba_protocol::error::ErrorBody;
 use ba_protocol::transport::{self, Stream};
-use ba_protocol::{BaConfig, ErrorCode, Request, Response, read_frame, write_frame};
+use ba_protocol::{BaConfig, ErrorCode, Request, Response, write_frame};
 use ba_supervisor::SessionManager;
 use serde::Deserialize;
 use serde_json::{Value, json};
@@ -188,20 +188,14 @@ impl BlenderClient {
         write_frame(&mut self.stream, &request)
             .map_err(|e| ClientError::connection(format!("cannot write request to daemon: {e}")))?;
 
-        let response: Response = loop {
-            let frame: Option<Value> =
-                read_frame(&mut self.stream).map_err(|e| io_error_to_client(e, self.timeout))?;
-            let frame = frame.ok_or_else(|| {
-                ClientError::connection("daemon closed the socket before responding")
-            })?;
-            if frame.get("ok").is_none() {
-                progress(frame);
-                continue;
-            }
-            break serde_json::from_value(frame).map_err(|e| {
-                ClientError::new(CODE_PROTOCOL_ERROR, format!("invalid daemon response: {e}"))
-            })?;
-        };
+        let response = Response::read(&mut self.stream, progress)
+            .map_err(|e| match e.kind() {
+                io::ErrorKind::InvalidData => {
+                    ClientError::new(CODE_PROTOCOL_ERROR, format!("invalid daemon response: {e}"))
+                }
+                _ => io_error_to_client(e, self.timeout),
+            })?
+            .ok_or_else(|| ClientError::connection("daemon closed the socket before responding"))?;
 
         self.build = response.build.clone();
         if response.ok {
