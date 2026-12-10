@@ -20,7 +20,8 @@ fn temp_root() -> PathBuf {
         .duration_since(std::time::UNIX_EPOCH)
         .map(|d| d.as_nanos())
         .unwrap_or(0);
-    let dir = std::env::temp_dir().join(format!(
+    // /tmp: socket paths must fit in 100 bytes (macOS's $TMPDIR alone is 53).
+    let dir = std::path::Path::new("/tmp").join(format!(
         "ba-config-persist-{}-{}",
         std::process::id(),
         nanos
@@ -156,6 +157,8 @@ fn config_writes_touch_only_the_named_keys() {
     let clients = thread::spawn(move || scenario(&client_socket, &client_config));
     let served = ba_daemon::serve_session_with(ServerOptions {
         socket_path: socket.clone(),
+
+        runtime_root: socket.parent().unwrap().to_path_buf(),
         session_id: "config-persist-test".to_string(),
         token: Some(TOKEN.to_string()),
         gpu: false,

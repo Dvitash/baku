@@ -21,7 +21,8 @@ fn temp_root() -> PathBuf {
         .duration_since(std::time::UNIX_EPOCH)
         .map(|d| d.as_nanos())
         .unwrap_or(0);
-    let dir = std::env::temp_dir().join(format!(
+    // /tmp: socket paths must fit in 100 bytes (macOS's $TMPDIR alone is 53).
+    let dir = std::path::Path::new("/tmp").join(format!(
         "teartest-fix-request-not-array-{}-{}",
         std::process::id(),
         nanos
@@ -118,6 +119,8 @@ fn daemon_answers_parse_error_for_non_object_body() {
     // Blender init (init_gpu = false) happens on this thread, exactly once.
     let served = ba_daemon::serve_session_with(ServerOptions {
         socket_path: socket.clone(),
+
+        runtime_root: socket.parent().unwrap().to_path_buf(),
         session_id: "teartest-fix-request-not-array".to_string(),
         token: None,
         gpu: false,

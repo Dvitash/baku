@@ -23,7 +23,8 @@ fn temp_root() -> PathBuf {
         .duration_since(std::time::UNIX_EPOCH)
         .map(|d| d.as_nanos())
         .unwrap_or(0);
-    let dir = std::env::temp_dir().join(format!(
+    // /tmp: socket paths must fit in 100 bytes (macOS's $TMPDIR alone is 53).
+    let dir = std::path::Path::new("/tmp").join(format!(
         "ba-gpu-cycles-device-{}-{}",
         std::process::id(),
         nanos
@@ -249,6 +250,8 @@ fn a_gpu_session_resolves_reports_and_admits_its_cycles_device() {
 
     let served = ba_daemon::serve_session_with(ServerOptions {
         socket_path: socket.clone(),
+
+        runtime_root: socket.parent().unwrap().to_path_buf(),
         session_id: "teartest-fix-cycles-gpu-device".to_string(),
         token: None,
         gpu: true,

@@ -8,7 +8,7 @@
 
 use ba_spec::SpecRegistry;
 use ba_supervisor::gpu_slot;
-use ba_supervisor::{SessionClient, SessionManager, SupervisorError, pid_alive};
+use ba_supervisor::{SessionClient, SessionManager, SupervisorError};
 use serde_json::{Value, json};
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
@@ -23,15 +23,40 @@ impl Drop for Tmp {
     }
 }
 
+/// The pid holding the session's life lock: its running daemon.
+fn daemon_pid(manager: &SessionManager, session: &str) -> u32 {
+    manager
+        .liveness(session)
+        .unwrap()
+        .pid()
+        .expect("a running daemon")
+}
+
+/// True while `pid` holds the session's life lock.
+#[allow(dead_code)]
+fn runs(manager: &SessionManager, session: &str, pid: u32) -> bool {
+    manager.liveness(session).unwrap().pid() == Some(pid)
+}
+
+/// Waits up to `timeout` until `pid` no longer holds the session's life lock.
+#[allow(dead_code)]
+fn wait_exit(manager: &SessionManager, session: &str, pid: u32, timeout: Duration) -> bool {
+    let deadline = Instant::now() + timeout;
+    while runs(manager, session, pid) {
+        if Instant::now() >= deadline {
+            return false;
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    true
+}
+
 struct Cleanup(SessionManager);
 
 impl Drop for Cleanup {
     fn drop(&mut self) {
         for record in self.0.list_records() {
             let _ = self.0.stop(&record.session_id);
-            if pid_alive(record.pid) {
-                ba_supervisor::terminate_pid(record.pid, Duration::from_secs(2));
-            }
         }
     }
 }
@@ -133,7 +158,9 @@ fn scene(samples: u32) -> String {
 
 #[test]
 fn two_daemons_share_one_gpu_slot() {
-    let root = std::env::temp_dir().join(format!("ba-gpu-admission-{}", std::process::id()));
+    // /tmp: socket paths must fit in 100 bytes (macOS's $TMPDIR alone is 53).
+    let root =
+        std::path::Path::new("/tmp").join(format!("ba-gpu-admission-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&root);
     std::fs::create_dir_all(&root).unwrap();
     let tmp = Tmp(root);
@@ -317,7 +344,9 @@ fn two_daemons_share_one_gpu_slot() {
 #[test]
 #[ignore = "needs the GPU"]
 fn gpu_daemons_queue_for_one_slot() {
-    let root = std::env::temp_dir().join(format!("ba-gpu-admission-gpu-{}", std::process::id()));
+    // /tmp: socket paths must fit in 100 bytes (macOS's $TMPDIR alone is 53).
+    let root =
+        std::path::Path::new("/tmp").join(format!("ba-gpu-admission-gpu-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&root);
     std::fs::create_dir_all(&root).unwrap();
     let tmp = Tmp(root);
@@ -433,7 +462,9 @@ fn call_admitted(client: &SessionClient, cmd: &str, params: Value) -> Value {
 /// queue. A daemon the CLI auto-starts with the variable set does not inherit it.
 #[test]
 fn external_admission_is_per_call() {
-    let root = std::env::temp_dir().join(format!("ba-gpu-admission-ext-{}", std::process::id()));
+    // /tmp: socket paths must fit in 100 bytes (macOS's $TMPDIR alone is 53).
+    let root =
+        std::path::Path::new("/tmp").join(format!("ba-gpu-admission-ext-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&root);
     std::fs::create_dir_all(&root).unwrap();
     let tmp = Tmp(root);
@@ -590,7 +621,9 @@ fn external_admission_is_per_call() {
 /// without gpu_slots_for_cpu_renders) renders with no admission at all.
 #[test]
 fn a_cancelled_render_frees_its_slot_and_gpu_free_takes_none() {
-    let root = std::env::temp_dir().join(format!("ba-gpu-admission-free-{}", std::process::id()));
+    // /tmp: socket paths must fit in 100 bytes (macOS's $TMPDIR alone is 53).
+    let root =
+        std::path::Path::new("/tmp").join(format!("ba-gpu-admission-free-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&root);
     std::fs::create_dir_all(&root).unwrap();
     let tmp = Tmp(root);
@@ -677,7 +710,9 @@ fn a_cancelled_render_frees_its_slot_and_gpu_free_takes_none() {
 /// for the sessions' lifetime, and all three finish. The waits are printed, not asserted.
 #[test]
 fn renders_queue_one_render_deep_not_one_session_deep() {
-    let root = std::env::temp_dir().join(format!("ba-gpu-admission-three-{}", std::process::id()));
+    // /tmp: socket paths must fit in 100 bytes (macOS's $TMPDIR alone is 53).
+    let root =
+        std::path::Path::new("/tmp").join(format!("ba-gpu-admission-three-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&root);
     std::fs::create_dir_all(&root).unwrap();
     let tmp = Tmp(root);
@@ -752,7 +787,9 @@ fn renders_queue_one_render_deep_not_one_session_deep() {
 /// the override gives up with GPU_BUSY.
 #[test]
 fn a_cpu_render_needs_no_admission() {
-    let root = std::env::temp_dir().join(format!("ba-gpu-admission-cpu-{}", std::process::id()));
+    // /tmp: socket paths must fit in 100 bytes (macOS's $TMPDIR alone is 53).
+    let root =
+        std::path::Path::new("/tmp").join(format!("ba-gpu-admission-cpu-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&root);
     std::fs::create_dir_all(&root).unwrap();
     let tmp = Tmp(root);
@@ -824,7 +861,9 @@ fn a_cpu_render_needs_no_admission() {
 /// `ba daemon list` does, so nobody needs to look for lock files to find out who to ask.
 #[test]
 fn gpu_busy_error_names_the_holding_session() {
-    let root = std::env::temp_dir().join(format!("ba-gpu-admission-who-{}", std::process::id()));
+    // /tmp: socket paths must fit in 100 bytes (macOS's $TMPDIR alone is 53).
+    let root =
+        std::path::Path::new("/tmp").join(format!("ba-gpu-admission-who-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&root);
     std::fs::create_dir_all(&root).unwrap();
     let tmp = Tmp(root);
@@ -883,7 +922,7 @@ fn gpu_busy_error_names_the_holding_session() {
     assert_eq!(holder["session_id"], holder_session.as_str(), "{details}");
     assert_eq!(
         holder["pid"],
-        manager.read_record(&holder_session).unwrap().pid,
+        daemon_pid(&manager, &holder_session),
         "{details}"
     );
     assert!(holder["held_s"].is_number(), "{details}");
@@ -914,7 +953,9 @@ const IDLE_SECS: u64 = 3;
 /// left idle afterwards, so its idle shutdown fires instead of the job pinning it.
 #[test]
 fn queued_background_render_gives_up_and_leaves_the_daemon_idle() {
-    let root = std::env::temp_dir().join(format!("ba-gpu-admission-bg-{}", std::process::id()));
+    // /tmp: socket paths must fit in 100 bytes (macOS's $TMPDIR alone is 53).
+    let root =
+        std::path::Path::new("/tmp").join(format!("ba-gpu-admission-bg-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&root);
     std::fs::create_dir_all(&root).unwrap();
     let tmp = Tmp(root);
@@ -933,7 +974,7 @@ fn queued_background_render_gives_up_and_leaves_the_daemon_idle() {
     let _cleanup = Cleanup(manager.clone());
     let session = format!("{PREFIX}-bg");
     let a = manager.ensure_running(&session).expect("daemon");
-    let pid = manager.read_record(&session).expect("record").pid;
+    let pid = daemon_pid(&manager, &session);
     call(
         &a,
         "script.run",
@@ -1006,7 +1047,7 @@ fn queued_background_render_gives_up_and_leaves_the_daemon_idle() {
     // The failed job left the session idle: its idle shutdown fires.
     let bound = Duration::from_secs(10 * IDLE_SECS);
     let gone = Instant::now() + bound;
-    while pid_alive(pid) {
+    while runs(&manager, &session, pid) {
         assert!(
             Instant::now() < gone,
             "daemon {pid} still runs {bound:?} after the failed job, with a {IDLE_SECS}s idle limit"

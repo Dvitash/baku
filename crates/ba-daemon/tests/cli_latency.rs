@@ -39,8 +39,9 @@ struct DaemonGuard {
 impl DaemonGuard {
     fn start(tag: &str) -> Self {
         let daemon_bin = PathBuf::from(env!("CARGO_BIN_EXE_ba-daemon"));
-        let root =
-            std::env::temp_dir().join(format!("ba-cli-latency-{tag}-{}", std::process::id()));
+        // /tmp: socket paths must fit in 100 bytes (macOS's $TMPDIR alone is 53).
+        let root = std::path::Path::new("/tmp")
+            .join(format!("ba-cli-latency-{tag}-{}", std::process::id()));
         let rt_dir = root.join("blender-agent");
         let _ = std::fs::remove_dir_all(&root);
         std::fs::create_dir_all(&rt_dir).expect("mkdir runtime dir");
@@ -58,6 +59,7 @@ impl DaemonGuard {
             ])
             .env("BLENDER_AGENT_TOKEN", &token)
             .env("BLENDER_AGENT_GPU", "0")
+            .env("BLENDER_AGENT_RUNTIME_DIR", &rt_dir)
             .stdin(Stdio::null())
             .stdout(Stdio::piped())
             .stderr(Stdio::null())
@@ -112,7 +114,6 @@ impl DaemonGuard {
         std::fs::create_dir_all(&sessions_dir).expect("mkdir sessions");
         let rec = json!({
             "session_id": "lat-test",
-            "pid": self.pid(),
             "socket_path": self.socket.to_string_lossy(),
             "token": self.token,
             "started_at": 0.0,
@@ -146,7 +147,8 @@ impl Drop for DaemonGuard {
                 }
             }
             let _ = std::fs::remove_dir_all(
-                ba_protocol::shm_base_dir().join(format!("lat-test-{pid}")),
+                ba_protocol::platform::scratch_dir_in(&self.root.join("blender-agent"))
+                    .join(format!("lat-test-{pid}")),
             );
         }
         let _ = std::fs::remove_dir_all(&self.root);
@@ -266,13 +268,14 @@ fn a_panicking_test_stops_its_daemon() {
 
     let pid = observed.load(Ordering::SeqCst);
     assert!(pid > 0, "the daemon pid was never recorded");
-    let proc_dir = PathBuf::from(format!("/proc/{pid}"));
-    let deadline = Instant::now() + Duration::from_secs(5);
-    while Instant::now() < deadline && proc_dir.exists() {
-        std::thread::sleep(Duration::from_millis(20));
-    }
+    let lock = ba_supervisor::life_lock_path(
+        &std::path::Path::new("/tmp")
+            .join(format!("ba-cli-latency-panic-{}", std::process::id()))
+            .join("blender-agent"),
+        "lat-test",
+    );
     assert!(
-        !proc_dir.exists(),
+        ba_supervisor::wait_gone(&lock, Instant::now() + Duration::from_secs(5)),
         "ba-daemon {pid} survived a panicking test"
     );
 }
@@ -569,14 +572,13 @@ fn invalid_driver_repair_runs_from_cli_and_mcp() {
     );
 }
 
-/// A process that exited is gone or a zombie waiting for this test to reap it.
-fn exited(pid: u32) -> bool {
-    std::fs::read_to_string(format!("/proc/{pid}/stat"))
-        .map(|stat| {
-            stat.rsplit_once(')')
-                .is_some_and(|(_, rest)| rest.trim_start().starts_with('Z'))
-        })
-        .unwrap_or(true)
+/// The daemon has exited: it no longer holds its session's life lock.
+fn exited(daemon: &DaemonGuard) -> bool {
+    !ba_supervisor::probe(&ba_supervisor::life_lock_path(
+        &daemon.runtime_dir(),
+        "lat-test",
+    ))
+    .is_alive()
 }
 
 #[test]
@@ -595,16 +597,20 @@ fn session_shutdown_returns_after_the_daemon_exited() {
     assert_eq!(bye["pid"], daemon.pid(), "{bye}");
     assert_eq!(bye["exited"], true, "{bye}");
     assert!(
-        exited(daemon.pid()),
+        exited(&daemon),
         "daemon still running after session.shutdown returned"
     );
+    // The exiting daemon removed its own record: the session is not listed as running.
     let (code, list) = ba_json(&ba_bin, &daemon, &["daemon", "list"]);
     assert_eq!(code, 0, "{list}");
-    let row = list["sessions"]
-        .as_array()
-        .and_then(|rows| rows.iter().find(|row| row["session_id"] == "lat-test"))
-        .unwrap_or_else(|| panic!("lat-test not listed: {list}"));
-    assert_eq!(row["running"], false, "{list}");
+    assert!(
+        list["sessions"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|row| row["session_id"] != "lat-test" || row["running"] == false),
+        "{list}"
+    );
 
     // MCP: the session_shutdown tool waits the same way.
     let daemon = DaemonGuard::start("shutmcp");
@@ -613,7 +619,7 @@ fn session_shutdown_returns_after_the_daemon_exited() {
     assert_eq!(bye["pid"], daemon.pid(), "{bye}");
     assert_eq!(bye["exited"], true, "{bye}");
     assert!(
-        exited(daemon.pid()),
+        exited(&daemon),
         "daemon still running after the MCP call returned"
     );
 }

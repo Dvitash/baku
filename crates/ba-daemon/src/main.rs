@@ -23,7 +23,7 @@ fn usage() {
          Usage: ba-daemon [OPTIONS]\n\
          \n\
          Options:\n\
-           --socket PATH            Unix socket to listen on (default /tmp/ba-default.sock)\n\
+           --socket PATH            Unix socket to listen on (default: <runtime folder>/sockets/<session>.sock)\n\
            --session NAME           Session id reported by session.info (default 'default')\n\
            --token TOKEN            Required request token (or BLENDER_AGENT_TOKEN)\n\
            --gpu | --init-gpu       Use Blender's GPU backend (Vulkan, Metal or OpenGL) and Cycles GPU devices.\n\
@@ -67,11 +67,12 @@ fn main() {
         opts.config_path = Some(PathBuf::from(raw));
     }
 
+    let mut socket = None;
     let mut index = 0;
     while index < args.len() {
         match args[index].as_str() {
             "--socket" if index + 1 < args.len() => {
-                opts.socket_path = PathBuf::from(&args[index + 1]);
+                socket = Some(PathBuf::from(&args[index + 1]));
                 index += 2;
             }
             "--session" if index + 1 < args.len() => {
@@ -139,6 +140,10 @@ fn main() {
         }
     }
 
+    // Without --socket, the session's socket is where a supervisor would put it.
+    opts.socket_path = socket
+        .unwrap_or_else(|| ba_supervisor::socket_path_for(&opts.runtime_root, &opts.session_id));
+
     // Still single-threaded: set the NVIDIA shader cache budget before Blender loads the GPU
     // driver (only when an NVIDIA driver is installed).
     if let Some(path) = &opts.config_path {
@@ -167,7 +172,10 @@ fn main() {
     opts.gpu = gpu.enabled;
     ba_commands::handlers::gpu::set_reason(gpu.reason);
     // Slots this daemon holds name it, so a waiting process can say who to ask.
-    ba_commands::handlers::gpu::remember_session(&opts.session_id);
+    ba_commands::handlers::gpu::remember_session(
+        &opts.session_id,
+        ba_supervisor::life_lock_path(&opts.runtime_root, &opts.session_id),
+    );
     let current = std::env::var_os(ba_daemon::GL_SHADER_CACHE_SIZE_ENV);
     if let Some(size) = ba_daemon::gl_shader_cache_size_default(
         current.as_deref(),
