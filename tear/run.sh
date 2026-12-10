@@ -12,9 +12,15 @@
 # without it the host serves only GPU-free tests and every daemon it starts holds no VRAM.
 # The GPU is shared: with --gpu the whole tear run (its GPU daemons and the stock-Blender renders
 # of M-REN-5) holds a slot of the machine's GPU gate for its duration. BA_TEAR_GPU_WRAP names the
-# gate (default ~/work/gpu-slot.sh when it exists; BA_TEAR_GPU_WRAP= runs without one). The slot is
-# one of ba's own (the wrapper's default prefix), so the run queues behind other sessions' renders;
-# GPU_SLOT_PREFIX, CSK_GPU_SLOTS=2 and CSK_MIN_FREE_MIB=4000 can be overridden from the environment.
+# gate (default ~/work/gpu-slot.sh; it is used only where that file exists, and BA_TEAR_GPU_WRAP=
+# runs without one). The slot is one of ba's own (the wrapper's default prefix), so the run queues
+# behind other sessions' renders; GPU_SLOT_PREFIX, CSK_GPU_SLOTS=2 and CSK_MIN_FREE_MIB=4000 can be
+# overridden from the environment. Without a wrapper the run is gated only by ba's own GPU slots,
+# which serialise its renders one at a time but know nothing of the stock-Blender renders of
+# M-REN-5 (a bare Blender process) or of the run's idle time; set BA_TEAR_GPU_WRAP to gate those.
+# Stock Blender (M-REN-5) comes from BA_TEAR_STOCK_BLENDER. The host drops every BLENDER_AGENT_*
+# and BA_* variable except the suite's own BA_TEAR_*, so a machine's BA_STOCK_BLENDER only reaches
+# stock Blender through this handover.
 # --progress (always on here) prints "tear: <test>: N/total runs, F failures, Ts" to stderr once a
 # second. --time stops starting trials once the budget is spent, so a run ends inside a tool
 # timeout; one it cut short says "(time budget reached)" and hasn't run the full count.
@@ -39,11 +45,25 @@ cargo build --release -q -p ba-cli -p ba-daemon
 cargo build --release -q --manifest-path tear/Cargo.toml --bin ba-tear
 export BA_TEAR_BIN_DIR=$CARGO_TARGET_DIR/release
 export BA_TEAR_GPU=$gpu
+if [ -z "${BA_TEAR_STOCK_BLENDER:-}" ] && [ -n "${BA_STOCK_BLENDER:-}" ]; then
+  export BA_TEAR_STOCK_BLENDER=$BA_STOCK_BLENDER
+fi
+# tear's per-act budget (TEAR_CALL_TIMEOUT_MS, tear's default 10 s) bounds one host request and
+# catches a hung daemon. It is twice the slowest legitimate step on the slower OS (timed per
+# request, 50 runs per model): a valid jobs request queued behind the round's generated jobs,
+# 9.6 s on an M4 Max (4.3 s on Linux); lifecycle's Finish is next, 7.6 s (5.1 s). A value the
+# caller sets wins.
+export TEAR_CALL_TIMEOUT_MS=${TEAR_CALL_TIMEOUT_MS:-20000}
 if [ "$("$CARGO_TARGET_DIR/release/ba-tear" --count)" = 0 ]; then
   echo "tear/run.sh: the host serves no model-based tests (BA_TEAR_GPU=$gpu); nothing to run" >&2
   exit 0
 fi
 if [ "$gpu" = 1 ]; then
+  # A GPU session compiles Cycles' kernels in the background from its start (minutes on a cold
+  # Metal cache, nothing to compile on other devices). Wait for that once, outside the per-act
+  # budget, in a GPU daemon the harness starts as it starts the trials' (see ba-tear's
+  # wait_for_cycles_kernels); a long compile is bounded only by the caller's own timeout.
+  "$CARGO_TARGET_DIR/release/ba-tear" --wait-cycles-kernels
   wrap=${BA_TEAR_GPU_WRAP-$HOME/work/gpu-slot.sh}
   if [ -n "$wrap" ] && [ -x "$wrap" ]; then
     # No GPU_SLOT_PREFIX default: the wrapper then locks the slot files ba's own daemons use, so the run
@@ -51,6 +71,11 @@ if [ "$gpu" = 1 ]; then
     export CSK_GPU_SLOTS=${CSK_GPU_SLOTS:-2}
     export CSK_MIN_FREE_MIB=${CSK_MIN_FREE_MIB:-4000}
     exec "$wrap" "$tear" test --host "$CARGO_TARGET_DIR/release/ba-tear" --progress ${args[@]+"${args[@]}"}
+  elif [ -n "${BA_TEAR_GPU_WRAP:-}" ]; then
+    echo "tear/run.sh: BA_TEAR_GPU_WRAP=$BA_TEAR_GPU_WRAP is not executable" >&2
+    exit 2
+  else
+    echo "tear/run.sh: no GPU wrapper at $wrap; this run is gated only by ba's own GPU slots" >&2
   fi
 fi
 exec "$tear" test --host "$CARGO_TARGET_DIR/release/ba-tear" --progress ${args[@]+"${args[@]}"}
