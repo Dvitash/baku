@@ -225,14 +225,25 @@ impl<T: AppTest> Host for SingleHost<T> {
         _ctx: &HostCtx,
     ) -> Result<Value, Failure> {
         t.ctx.step += 1;
-        match action {
+        let t0 = std::time::Instant::now();
+        let label = match &action {
+            Step::Finish(_) => "Finish".to_string(),
+            Step::Act(a) => serde_json::to_string(a)
+                .unwrap_or_default()
+                .chars()
+                .take(60)
+                .collect(),
+        };
+        let out = match action {
             Step::Finish(_) => finish(&*self.0, t),
             Step::Act(a) => {
                 let r = self.0.act(&mut t.app, a, &mut t.ctx)?;
                 ping_all(&*self.0, &mut t.app)?;
                 to_value(r)
             }
-        }
+        };
+        eprintln!("BA_ACT_MS {} {}", t0.elapsed().as_millis(), label);
+        out
     }
 
     fn round(
@@ -242,6 +253,22 @@ impl<T: AppTest> Host for SingleHost<T> {
         _ctx: &HostCtx,
     ) -> Result<Vec<Value>, Failure> {
         t.ctx.step += 1;
+        let t0 = std::time::Instant::now();
+        let _timer = RoundTimer(
+            t0,
+            actions
+                .iter()
+                .map(|a| match a {
+                    Step::Finish(_) => "Finish".to_string(),
+                    Step::Act(a) => serde_json::to_string(a)
+                        .unwrap_or_default()
+                        .chars()
+                        .take(70)
+                        .collect(),
+                })
+                .collect::<Vec<_>>()
+                .join(" | "),
+        );
         let mut acts = Vec::new();
         let mut fin = false;
         for a in actions {
@@ -331,5 +358,12 @@ impl<T: AppTest> Test for Single<T> {
             return Ok(());
         }
         self.0.check(&t.app, &t.ctx)
+    }
+}
+
+struct RoundTimer(std::time::Instant, String);
+impl Drop for RoundTimer {
+    fn drop(&mut self) {
+        eprintln!("BA_ACT_MS {} Round {}", self.0.elapsed().as_millis(), self.1);
     }
 }

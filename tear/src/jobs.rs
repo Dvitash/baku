@@ -536,7 +536,13 @@ struct Out {
 }
 
 fn call(c: &mut Client, cmd: &str, params: Value) -> Result<Reply, Failure> {
-    c.call(cmd, params).map_err(|e| {
+    let t0 = std::time::Instant::now();
+    let shown = params.to_string().chars().take(80).collect::<String>();
+    let r = c.call(cmd, params);
+    if t0.elapsed().as_millis() > 1000 {
+        eprintln!("BA_CALL_MS {} {cmd} {shown}", t0.elapsed().as_millis());
+    }
+    r.map_err(|e| {
         if e.name.as_deref() == Some("reply-shape@id") {
             fail("M-JOB-4@id", e.message.clone())
         } else {
