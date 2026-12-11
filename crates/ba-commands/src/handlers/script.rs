@@ -12,11 +12,19 @@ use serde_json::Value;
 
 /// The program's wall-clock budget: timeout_ms, else config.default_timeout_ms.
 pub fn timeout_ms(params: &Value, config: &BaConfig) -> u64 {
-    params
-        .get("timeout_ms")
-        .and_then(Value::as_u64)
-        .unwrap_or(config.default_timeout_ms)
-        .max(1)
+    budget(params, config).0
+}
+
+/// The program's budget in ms and the setting it comes from (`timeout_ms` or
+/// `config.default_timeout_ms`). Nothing else bounds a run: clients wait as long as it works.
+pub fn budget(params: &Value, config: &BaConfig) -> (u64, &'static str) {
+    match params.get("timeout_ms").and_then(Value::as_u64) {
+        Some(ms) => (ms.max(1), "timeout_ms"),
+        None => (
+            config.default_timeout_ms.max(1),
+            "config.default_timeout_ms",
+        ),
+    }
 }
 
 /// The cap on the program's reachable memory in MiB.
@@ -1109,6 +1117,7 @@ export default Object.freeze({ data, context });
                 .unwrap_or_else(|| "<program>".into()),
             program_line: 1,
             roots: roots.clone(),
+            budget: super::budget(params, ctx.config),
         };
         loader.begin();
         // The program's imports are found and compiled before it runs; their errors are the
@@ -1301,6 +1310,8 @@ export default Object.freeze({ data, context });
         program_line: u32,
         /// The module paths, which module names in errors are relative to.
         roots: Roots,
+        /// [`super::budget`]: what a TimeoutExceeded names.
+        budget: (u64, &'static str),
     }
 
     fn save_scene(
@@ -3342,7 +3353,19 @@ export default Object.freeze({ data, context });
                     .filter(|(exact, _)| raw_err == exact.as_str())
                     .map(|(_, error)| error);
                 let (code, hint) = match (&diagnostic.kind, from_command) {
-                    (DiagnosticKind::TimeoutExceeded, _) => (ErrorCode::Timeout, None),
+                    (DiagnosticKind::TimeoutExceeded, _) => {
+                        let (ms, from) = shape.budget;
+                        let raise = match from {
+                            "timeout_ms" => "pass a larger timeout_ms",
+                            _ => "pass timeout_ms, or raise config.default_timeout_ms (config.set)",
+                        };
+                        (
+                            ErrorCode::Timeout,
+                            Some(format!(
+                                "The run's budget is {from} = {ms} ms; {raise}. Only this budget stops a run: the client waits as long as it works."
+                            )),
+                        )
+                    }
                     (_, Some(error)) => (error.code, error.fix_hint.clone()),
                     (DiagnosticKind::ParseError | DiagnosticKind::UnsupportedSyntax, _) => (
                         ErrorCode::ValidationError,
@@ -3357,8 +3380,16 @@ export default Object.freeze({ data, context });
                     None => shape.program.clone(),
                 };
                 // One line: the message without its stack (the stack goes in details).
-                let first_line = message.lines().next().unwrap_or("").trim().to_string();
+                let mut first_line = message.lines().next().unwrap_or("").trim().to_string();
+                if matches!(diagnostic.kind, DiagnosticKind::TimeoutExceeded) {
+                    first_line =
+                        format!("{first_line} ({} = {} ms)", shape.budget.1, shape.budget.0);
+                }
                 let mut details = json!({"kind": diagnostic.kind.name(), "summary": summary});
+                if matches!(diagnostic.kind, DiagnosticKind::TimeoutExceeded) {
+                    details["timeout_ms"] = json!(shape.budget.0);
+                    details["timeout_from"] = json!(shape.budget.1);
+                }
                 if let Some((file, line, column)) = &site {
                     details["file"] = json!(file);
                     details["line"] = json!(line);

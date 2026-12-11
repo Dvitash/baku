@@ -111,9 +111,10 @@ fn daemon_build_mismatch_is_reported_not_blocking() {
         );
         assert_eq!(value["daemon_stale"]["cli"], cli);
         let hint = value["daemon_stale"]["hint"].as_str().unwrap();
+        // Commits do not say which build is older: both remedies are named.
         assert!(
-            hint.contains("older daemon build")
-                && hint.contains("ba daemon restart --session hero"),
+            hint.contains("ba daemon restart --session hero")
+                && hint.contains("ba CLI / MCP server"),
             "{hint}"
         );
         assert_eq!(value["ok"], true, "the result is unchanged otherwise");

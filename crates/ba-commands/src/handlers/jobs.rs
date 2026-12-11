@@ -210,9 +210,9 @@ pub fn status_job(params: &Value) -> Result<Value, CommandError> {
 }
 
 /// `job.wait` implementation (blocking poll; the daemon streams progress instead).
-pub fn wait_job(params: &Value, default_timeout_ms: u64) -> Result<Value, CommandError> {
+pub fn wait_job(params: &Value, default_wait_ms: u64) -> Result<Value, CommandError> {
     let id = job_id_param(params)?;
-    let timeout = wait_timeout_from_params(params, default_timeout_ms);
+    let timeout = wait_timeout_from_params(params, default_wait_ms);
     match backend() {
         Some(b) => b.wait(&id, timeout),
         None => Err(no_backend_error(&id)),

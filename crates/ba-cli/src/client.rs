@@ -46,12 +46,18 @@ impl Client {
         if let Err(error) = write_frame(&mut self.stream, request) {
             return Err(match error.kind() {
                 io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut => {
-                    CallError::Failed(io_error(error, timeout))
+                    CallError::Failed(io_error(error, timeout, false))
                 }
-                _ => CallError::Unsent(io_error(error, timeout)),
+                _ => CallError::Unsent(io_error(error, timeout, false)),
             });
         }
-        match Response::read(&mut self.stream, &mut |_| {}) {
+        let mut reader = Heard {
+            stream: &mut self.stream,
+            any: false,
+        };
+        let read = Response::read(&mut reader, &mut |_| {});
+        let heard = reader.any;
+        match read {
             Ok(Some(response)) => Ok(response),
             Ok(None) => Err(CallError::NoReply(
                 CliError::connection("daemon closed the socket before responding")
@@ -66,10 +72,24 @@ impl Client {
                         | io::ErrorKind::UnexpectedEof
                 ) =>
             {
-                Err(CallError::NoReply(io_error(error, timeout)))
+                Err(CallError::NoReply(io_error(error, timeout, heard)))
             }
-            Err(error) => Err(CallError::Failed(io_error(error, timeout))),
+            Err(error) => Err(CallError::Failed(io_error(error, timeout, heard))),
         }
+    }
+}
+
+/// The reply stream, noting whether the daemon sent anything (a keepalive counts).
+struct Heard<'a> {
+    stream: &'a mut Stream,
+    any: bool,
+}
+
+impl io::Read for Heard<'_> {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        let n = self.stream.read(buf)?;
+        self.any |= n > 0;
+        Ok(n)
     }
 }
 
@@ -93,18 +113,26 @@ impl CallError {
     }
 }
 
-/// A read or write that hit `timeout`: the daemon said nothing for that long, not even a
-/// keepalive, so it is hung or gone (a long command alone never gets here).
-fn io_error(error: io::Error, timeout: Duration) -> CliError {
+/// A read or write that hit `timeout`: the daemon said nothing for that long. `heard`: it had
+/// sent something (keepalives) on this request before going silent.
+fn io_error(error: io::Error, timeout: Duration, heard: bool) -> CliError {
     match error.kind() {
-        io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut => CliError::timeout(format!(
-            "the daemon sent nothing for {} ms",
-            timeout.as_millis()
-        ))
-        .with_hint(
-            "A daemon working on a request sends keepalives, so this one is hung or gone; the command may or may not have run. Check it with \"ba daemon status\".",
-        )
-        .with_details(serde_json::json!({ "timeout_ms": timeout.as_millis() as u64 })),
+        io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut => {
+            let hint = if heard {
+                "The daemon sent keepalives and then stopped: it is hung or gone. The command may or may not have run; check with \"ba daemon status\"."
+            } else {
+                "The daemon sent no keepalive: it is hung or gone, or an older build that sends none, where --timeout bounds the whole command (pass a larger one; ba daemon status shows the build). The command may or may not have run."
+            };
+            CliError::timeout(format!(
+                "the daemon sent nothing for {} ms",
+                timeout.as_millis()
+            ))
+            .with_hint(hint)
+            .with_details(serde_json::json!({
+                "timeout_ms": timeout.as_millis() as u64,
+                "keepalives_seen": heard,
+            }))
+        }
         _ => CliError::connection(format!("socket I/O error: {error}")),
     }
 }

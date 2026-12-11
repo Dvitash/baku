@@ -222,7 +222,7 @@ fn io_error_to_client(error: io::Error, timeout: Duration) -> ClientError {
                 timeout.as_millis()
             ),
         )
-        .with_hint("A daemon working on a request sends keepalives, so this one is hung or gone; the command may or may not have run. Check the daemon log.")
+        .with_hint("A current daemon sends keepalives while it works, so it is hung or gone, or an older build that sends none, where this timeout bounds the whole command. The command may or may not have run; check the daemon log.")
         .with_details(json!({"timeout_ms": timeout.as_millis() as u64}))
     } else {
         ClientError::connection(format!("lost connection to daemon: {error}"))

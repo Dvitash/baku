@@ -198,3 +198,131 @@ fn shutting_down_a_busy_daemon_never_drops_the_next_command() {
     assert_eq!(old["code"], "JOB_CANCELLED", "{old}");
     ok(&runtime.run(session, &["session.shutdown"], ""));
 }
+
+/// One raw request to the session's daemon, `protocol` as given (None: left out, as ba 0.4.0
+/// sent it), and its reply.
+fn raw(runtime: &Runtime, session: &str, cmd: &str, params: Value, protocol: Option<u32>) -> Value {
+    use std::io::Read;
+    let record: Value = serde_json::from_slice(
+        &std::fs::read(runtime.0.join("sessions").join(format!("{session}.json"))).unwrap(),
+    )
+    .unwrap();
+    let mut request = json!({"id": "raw", "cmd": cmd, "params": params, "token": record["token"]});
+    if let Some(protocol) = protocol {
+        request["protocol"] = json!(protocol);
+    }
+    let body = request.to_string();
+    let mut stream =
+        std::os::unix::net::UnixStream::connect(record["socket_path"].as_str().unwrap()).unwrap();
+    stream
+        .set_read_timeout(Some(Duration::from_secs(60)))
+        .unwrap();
+    stream
+        .write_all(&(body.len() as u32).to_be_bytes())
+        .unwrap();
+    stream.write_all(body.as_bytes()).unwrap();
+    let mut len = [0u8; 4];
+    stream.read_exact(&mut len).unwrap();
+    let mut reply = vec![0u8; u32::from_be_bytes(len) as usize];
+    stream.read_exact(&mut reply).unwrap();
+    serde_json::from_slice(&reply).unwrap()
+}
+
+#[test]
+fn a_request_on_another_protocol_is_refused_unrun() {
+    let runtime = Runtime::new("protocol");
+    let session = "deadline-protocol";
+    ok(&runtime.run(session, &["session.ping"], ""));
+    let write = json!({"code": "C.scene['marked'] = 1; 'ran'"});
+    let current = ba_protocol::PROTOCOL_VERSION;
+    for protocol in [None, Some(current - 1), Some(current + 1)] {
+        let reply = raw(&runtime, session, "script.run", write.clone(), protocol);
+        assert_eq!(reply["ok"], false, "{reply}");
+        assert_eq!(reply["error"]["code"], "INVALID_STATE", "{reply}");
+        let details = &reply["error"]["details"];
+        assert_eq!(
+            details["client_protocol"],
+            json!(protocol.unwrap_or(0)),
+            "{reply}"
+        );
+        assert_eq!(details["daemon_protocol"], current, "{reply}");
+    }
+    // Liveness answers every version, so an older supervisor never takes the daemon for hung.
+    let ping = raw(&runtime, session, "session.ping", json!({}), None);
+    assert_eq!(ping["result"]["pong"], true, "{ping}");
+    // None of the refused writes ran; the current version runs.
+    let out = ok(&runtime.run(session, &["script", "-"], "C.scene.get('marked') ?? 'none'"));
+    assert_eq!(out["result"], "none", "{out}");
+    let reply = raw(&runtime, session, "script.run", write, Some(current));
+    assert_eq!(reply["result"]["result"], "ran", "{reply}");
+    ok(&runtime.run(session, &["session.shutdown"], ""));
+}
+
+#[test]
+fn a_session_set_default_timeout_is_the_script_budget() {
+    let runtime = Runtime::new("budget");
+    let session = "deadline-budget";
+    ok(&runtime.run(session, &["config.set", "--default_timeout_ms", "1000"], ""));
+    let stopped = error(&runtime.run(session, &["script", "-"], FOREVER));
+    assert_eq!(stopped["code"], "TIMEOUT", "{stopped}");
+    assert_eq!(
+        stopped["details"]["timeout_from"], "config.default_timeout_ms",
+        "{stopped}"
+    );
+    assert_eq!(stopped["details"]["timeout_ms"], 1000, "{stopped}");
+    // A run's own timeout_ms wins over the session's setting, and is named instead.
+    let stopped = error(&runtime.run(session, &["script", "--timeout_ms", "1500", "-"], FOREVER));
+    assert_eq!(
+        stopped["details"]["timeout_from"], "timeout_ms",
+        "{stopped}"
+    );
+    assert_eq!(stopped["details"]["timeout_ms"], 1500, "{stopped}");
+    ok(&runtime.run(session, &["session.shutdown"], ""));
+}
+
+#[test]
+fn mcp_waits_for_a_script_longer_than_its_timeout() {
+    use std::io::{BufRead, BufReader};
+    let runtime = Runtime::new("mcp");
+    let session = "deadline-mcp";
+    let mut command = runtime.command(session, &["mcp"]);
+    command
+        .env("BLENDER_AGENT_SESSION", session)
+        .env("BLENDER_AGENT_MCP_TIMEOUT_MS", "1000")
+        .stderr(Stdio::null());
+    let mut mcp = command.spawn().expect("spawn ba mcp");
+    let mut input = mcp.stdin.take().unwrap();
+    let mut output = BufReader::new(mcp.stdout.take().unwrap());
+    let mut call = |id: u64, method: &str, params: Value| -> Value {
+        let message = json!({"jsonrpc": "2.0", "id": id, "method": method, "params": params});
+        writeln!(input, "{message}").unwrap();
+        loop {
+            let mut line = String::new();
+            assert!(output.read_line(&mut line).unwrap() > 0, "ba mcp ended");
+            let reply: Value = serde_json::from_str(&line).unwrap();
+            if reply["id"] == id {
+                return reply;
+            }
+        }
+    };
+    call(
+        1,
+        "initialize",
+        json!({"protocolVersion": "2025-06-18", "capabilities": {}, "clientInfo": {"name": "test", "version": "0"}}),
+    );
+    // The program runs four times the client's timeout.
+    let busy = "const t = Date.now() + 4000;\nwhile (Date.now() < t) {}\nreturn 'done';\n";
+    let reply = call(
+        2,
+        "tools/call",
+        json!({"name": "script_run", "arguments": {"code": busy}}),
+    );
+    assert_eq!(reply["result"]["isError"], false, "{reply}");
+    assert_eq!(
+        reply["result"]["structuredContent"]["result"], "done",
+        "{reply}"
+    );
+    drop(input);
+    finish(mcp);
+    ok(&runtime.run(session, &["session.shutdown"], ""));
+}

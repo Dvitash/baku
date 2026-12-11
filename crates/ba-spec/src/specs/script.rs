@@ -37,7 +37,7 @@ pub fn specs() -> Vec<CommandSpec> {
                     "type": "integer",
                     "minimum": 1,
                     "maximum": MAX_TIMEOUT_MS,
-                    "description": "Wall-clock budget including the commands' time. Defaults to config.default_timeout_ms."
+                    "description": "Wall-clock budget including the commands' time; a run past it stops with TIMEOUT and is rolled back. Defaults to config.default_timeout_ms. The only limit on a run's length: the client waits as long as it works."
                 },
                 "max_heap_mb": {
                     "type": "integer",
