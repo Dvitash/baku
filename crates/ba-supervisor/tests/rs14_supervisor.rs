@@ -1314,9 +1314,7 @@ fn stop_with_kill_never_signals_a_process_that_holds_no_lock() {
     )
     .unwrap();
 
-    let out = manager
-        .stop_with("reused", Duration::from_millis(200), true)
-        .unwrap();
+    let out = manager.stop_with("reused", true).unwrap();
     assert!(
         !out.was_running,
         "a record whose lock nobody holds is gone: {out:?}"
@@ -1348,9 +1346,7 @@ fn stop_waits_out_a_busy_daemon_and_signals_only_its_lock_holder() {
     manager.start("busy").expect("start");
     let pid = holder(&manager, "busy").expect("running");
 
-    let waited = manager
-        .stop_with("busy", Duration::from_millis(300), false)
-        .unwrap();
+    let waited = manager.stop_with("busy", false).unwrap();
     assert!(waited.was_running && !waited.stopped, "{waited:?}");
     assert_eq!(waited.pid, Some(pid));
     assert_eq!(
@@ -1363,9 +1359,7 @@ fn stop_waits_out_a_busy_daemon_and_signals_only_its_lock_holder() {
         "a stopping daemon keeps its record"
     );
 
-    let killed = manager
-        .stop_with("busy", Duration::from_millis(300), true)
-        .unwrap();
+    let killed = manager.stop_with("busy", true).unwrap();
     assert!(killed.stopped, "{killed:?}");
     assert_eq!(manager.liveness("busy").unwrap(), Liveness::Gone);
     assert!(manager.read_record("busy").is_none());

@@ -24,7 +24,8 @@ use crate::process::FileLock;
 use ba_protocol::platform::scratch_dir_in;
 use ba_protocol::transport::{self, Stream};
 use ba_protocol::{
-    BaConfig, CommandError, ErrorCode, GpuDecision, GpuMode, Request, Response, write_frame,
+    BaConfig, CommandError, ErrorCode, GpuDecision, GpuMode, Request, Response, SILENCE_LIMIT,
+    write_frame,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
@@ -47,6 +48,9 @@ const DEFAULT_CALL_TIMEOUT: Duration = Duration::from_secs(120);
 const LOG_TAIL_BYTES: usize = 4000;
 /// How long stop() waits for a session to exit before it terminates what is left.
 const STOP_GRACE: Duration = Duration::from_secs(5);
+/// How often [`SessionManager::await_exit`] checks the lock, and pings the daemon.
+const EXIT_POLL: Duration = Duration::from_millis(50);
+const EXIT_PING_INTERVAL: Duration = Duration::from_millis(500);
 
 static UNIQUE: AtomicU64 = AtomicU64::new(1);
 
@@ -69,8 +73,30 @@ pub struct SessionRecord {
     pub protocol: u32,
 }
 
+/// How [`SessionManager::await_exit`] waits for a daemon's exit.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum ExitRule {
+    /// For as long as the daemon answers session.ping and says it is stopping (it winds down what
+    /// it ran, however long that takes); given up once it answers without stopping, or has said
+    /// nothing for [`SILENCE_LIMIT`].
+    WhileStopping,
+    /// Up to this long, whatever the daemon says.
+    Within(Duration),
+}
+
+/// How waiting for a daemon's exit ended.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct ExitWait {
+    /// Its lock is released: the process is gone.
+    pub exited: bool,
+    /// Why the wait ended without the exit.
+    pub reason: Option<String>,
+    /// What it last said it was working on (session.ping's `running`).
+    pub running: Option<Value>,
+}
+
 /// What SessionManager::stop_with did.
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
+#[derive(Debug, Clone, Default, PartialEq)]
 pub struct StopOutcome {
     /// A daemon for the session held its lock (running or still exiting) when the stop began.
     pub was_running: bool,
@@ -79,6 +105,9 @@ pub struct StopOutcome {
     /// The daemon's pid, when one was running.
     pub pid: Option<u32>,
     pub elapsed: Duration,
+    /// Why a daemon still running when the stop returned has not exited, and what it was doing.
+    pub reason: Option<String>,
+    pub running: Option<Value>,
 }
 
 /// Lifecycle state reported by SessionManager::status.
@@ -921,7 +950,7 @@ impl SessionManager {
             .probe(&record, Duration::from_secs(2), Some(session_id))
             .map_or(0, |pong| pong_protocol(&pong));
         if let Err(e) = self.write_record(&record) {
-            self.end_daemon(session_id, None, Duration::ZERO, true)?;
+            self.end_daemon(session_id, None, ExitRule::Within(Duration::ZERO), true)?;
             self.cleanup_files(&record, false);
             return Err(e);
         }
@@ -997,7 +1026,16 @@ impl SessionManager {
                     ));
                 }
                 // It holds the session but is stopping or does not answer (hung, or still exiting).
-                if !self.end_daemon(session_id, Some(&record), STOP_GRACE, true)? {
+                // A stopping daemon is waited for while it winds down; a hung one briefly.
+                let rule = if stopping {
+                    ExitRule::WhileStopping
+                } else {
+                    ExitRule::Within(STOP_GRACE)
+                };
+                if !self
+                    .end_daemon(session_id, Some(&record), rule, true)?
+                    .exited
+                {
                     return Err(self.unreachable(
                         session_id,
                         liveness,
@@ -1191,38 +1229,35 @@ impl SessionManager {
     }
 
     pub fn stop(&self, session_id: &str) -> Result<bool> {
-        self.stop_with(session_id, STOP_GRACE, true)
+        self.stop_with(session_id, true)
             .map(|outcome| outcome.was_running)
     }
 
-    /// Stop a session and wait up to `wait` until its daemon has exited (its lock is released).
-    /// The daemon is asked to shut down (it cancels its running job); with `kill`, a daemon that
-    /// still holds the lock when `wait` expires gets SIGTERM, then SIGKILL. A daemon that is still
-    /// exiting keeps its record, so the next stop finds and waits for it again.
-    pub fn stop_with(&self, session_id: &str, wait: Duration, kill: bool) -> Result<StopOutcome> {
+    /// Stop a session and wait until its daemon has exited (its lock is released), by
+    /// [`ExitRule::WhileStopping`]: the daemon cancels what it runs and is waited for while it
+    /// winds that down. With `kill`, a daemon that still holds the lock when the wait gives up gets
+    /// SIGTERM, then SIGKILL. A daemon that is still exiting keeps its record, so the next stop
+    /// finds and waits for it again.
+    pub fn stop_with(&self, session_id: &str, kill: bool) -> Result<StopOutcome> {
         validate_session_id(session_id)?;
         let _lock = self.lock(session_id)?;
-        self.stop_unlocked_with(session_id, wait, kill)
+        self.stop_unlocked_with(session_id, kill)
     }
 
     fn stop_unlocked(&self, session_id: &str) -> Result<bool> {
-        self.stop_unlocked_with(session_id, STOP_GRACE, true)
+        self.stop_unlocked_with(session_id, true)
             .map(|outcome| outcome.was_running)
     }
 
-    fn stop_unlocked_with(
-        &self,
-        session_id: &str,
-        wait: Duration,
-        kill: bool,
-    ) -> Result<StopOutcome> {
+    fn stop_unlocked_with(&self, session_id: &str, kill: bool) -> Result<StopOutcome> {
         let started = Instant::now();
         if let Ok(mut snapshots) = self.snapshots.lock() {
             snapshots.remove(session_id);
         }
         let liveness = self.liveness(session_id)?;
         let record = self.read_record(session_id);
-        let exited = self.end_daemon(session_id, record.as_ref(), wait, kill)?;
+        let wait = self.end_daemon(session_id, record.as_ref(), ExitRule::WhileStopping, kill)?;
+        let exited = wait.exited;
         if exited {
             match &record {
                 Some(record) => self.cleanup_files(record, false),
@@ -1234,22 +1269,27 @@ impl SessionManager {
             stopped: liveness.is_alive() && exited,
             pid: liveness.pid(),
             elapsed: started.elapsed(),
+            reason: wait.reason,
+            running: wait.running,
         })
     }
 
-    /// Ask the session's daemon to exit and wait until its lock is released, up to `wait`; with
+    /// Ask the session's daemon to exit and wait until its lock is released, by `rule`; with
     /// `kill`, signal the lock holder (SIGTERM, then SIGKILL) if it still holds it. Never signals
-    /// anything but the process holding the lock. True once the lock is released.
+    /// anything but the process holding the lock.
     fn end_daemon(
         &self,
         session_id: &str,
         record: Option<&SessionRecord>,
-        wait: Duration,
+        rule: ExitRule,
         kill: bool,
-    ) -> Result<bool> {
+    ) -> Result<ExitWait> {
         let lock = self.life_lock_path(session_id)?;
         if !liveness::probe(&lock).is_alive() {
-            return Ok(true);
+            return Ok(ExitWait {
+                exited: true,
+                ..ExitWait::default()
+            });
         }
         let asked = record.is_some_and(|record| {
             self.probe(record, Duration::from_secs(1), Some(session_id))
@@ -1265,24 +1305,112 @@ impl SessionManager {
         });
         // A daemon that could not be asked (hung, or already exiting) is waited for only when
         // the caller will not signal it.
-        if (asked || !kill) && liveness::wait_gone(&lock, Instant::now() + wait) {
-            return Ok(true);
-        }
-        if !kill {
-            return Ok(false);
+        let mut wait = ExitWait::default();
+        if asked || !kill {
+            wait = self.await_exit(session_id, rule)?;
+            if wait.exited || !kill {
+                return Ok(wait);
+            }
         }
         for (sig, grace) in [
             (libc::SIGTERM, Duration::from_secs(3)),
             (libc::SIGKILL, Duration::from_secs(2)),
         ] {
             if let Ok(Signalled::Gone) = liveness::signal(&lock, sig) {
-                return Ok(true);
+                wait.exited = true;
+                return Ok(wait);
             }
             if liveness::wait_gone(&lock, Instant::now() + grace) {
-                return Ok(true);
+                wait.exited = true;
+                return Ok(wait);
             }
         }
-        Ok(false)
+        Ok(wait)
+    }
+
+    /// Wait for the session's daemon to exit (its lock to be released), by `rule`.
+    pub fn await_exit(&self, session_id: &str, rule: ExitRule) -> Result<ExitWait> {
+        let lock = self.life_lock_path(session_id)?;
+        let started = Instant::now();
+        let mut answered = Instant::now();
+        let mut pinged: Option<Instant> = None;
+        let mut wait = ExitWait::default();
+        loop {
+            if !liveness::probe(&lock).is_alive() {
+                wait.exited = true;
+                return Ok(wait);
+            }
+            match rule {
+                ExitRule::Within(limit) => {
+                    if started.elapsed() >= limit {
+                        wait.reason = Some(format!(
+                            "it was still running {} ms after it was asked to stop",
+                            limit.as_millis()
+                        ));
+                        return Ok(wait);
+                    }
+                }
+                ExitRule::WhileStopping => {
+                    if pinged.is_none_or(|at| at.elapsed() >= EXIT_PING_INTERVAL) {
+                        pinged = Some(Instant::now());
+                        let pong = self.read_record(session_id).and_then(|record| {
+                            self.probe(&record, Duration::from_secs(2), Some(session_id))
+                        });
+                        if let Some(pong) = pong {
+                            answered = Instant::now();
+                            wait.running = pong.get("running").filter(|r| !r.is_null()).cloned();
+                            if pong.get("stopping").and_then(Value::as_bool) != Some(true) {
+                                wait.reason = Some(
+                                    "it answers but is not shutting down (it did not take session.shutdown)"
+                                        .to_string(),
+                                );
+                                return Ok(wait);
+                            }
+                        }
+                    }
+                    if answered.elapsed() >= SILENCE_LIMIT {
+                        let what = wait
+                            .running
+                            .as_ref()
+                            .and_then(|r| r.get("command"))
+                            .and_then(Value::as_str)
+                            .map_or(String::new(), |command| format!(" while ending {command}"));
+                        wait.reason = Some(format!(
+                            "it stopped answering for {} s{what}",
+                            SILENCE_LIMIT.as_secs()
+                        ));
+                        return Ok(wait);
+                    }
+                }
+            }
+            std::thread::sleep(EXIT_POLL);
+        }
+    }
+
+    /// After a session.shutdown reply: wait for the daemon's exit by [`ExitRule::WhileStopping`]
+    /// and record `exited`; when it has not exited, `not_exited` says why, with its pid, what it
+    /// was running and what to do. A lock this process holds itself (an in-process daemon) is not
+    /// waited for.
+    pub fn await_shutdown_exit(&self, result: &mut Value, session_id: &str) {
+        let Ok(lock) = self.life_lock_path(session_id) else {
+            return;
+        };
+        if liveness::probe(&lock).pid() == Some(std::process::id()) {
+            return;
+        }
+        let Ok(wait) = self.await_exit(session_id, ExitRule::WhileStopping) else {
+            return;
+        };
+        let Some(map) = result.as_object_mut() else {
+            return;
+        };
+        map.insert("exited".into(), wait.exited.into());
+        if !wait.exited {
+            map.insert(
+                "not_exited".into(),
+                not_exited(session_id, liveness::probe(&lock).pid(), &wait),
+            );
+        }
     }
 
     pub fn restart(&self, session_id: &str) -> Result<SessionStatus> {
@@ -1437,7 +1565,15 @@ impl SessionManager {
         let original = original_error.to_string();
         if let Some(record) = self.read_record(session_id) {
             let _lock = self.lock(session_id)?;
-            if !self.end_daemon(session_id, Some(&record), Duration::ZERO, true)? {
+            if !self
+                .end_daemon(
+                    session_id,
+                    Some(&record),
+                    ExitRule::Within(Duration::ZERO),
+                    true,
+                )?
+                .exited
+            {
                 return Err(self.unreachable(
                     session_id,
                     self.liveness(session_id)?,
@@ -1505,6 +1641,20 @@ fn pong_protocol(pong: &Value) -> u32 {
     pong.get("protocol")
         .and_then(Value::as_u64)
         .map_or(0, |protocol| protocol as u32)
+}
+
+/// The report of a daemon that has not exited: why, its pid, what it was running, and the one
+/// thing that ends it now (nothing else will: the supervisor does not signal on its own).
+pub fn not_exited(session_id: &str, pid: Option<u32>, wait: &ExitWait) -> Value {
+    json!({
+        "pid": pid,
+        "alive": pid.is_some(),
+        "reason": wait.reason,
+        "running": wait.running,
+        "action": format!(
+            "ba daemon stop --session {session_id} --kill (SIGTERM, then SIGKILL; ends what it runs)"
+        ),
+    })
 }
 
 fn attach_recovery(result: Value, recovery: Option<Value>) -> Value {

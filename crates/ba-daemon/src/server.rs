@@ -58,8 +58,8 @@ pub(crate) struct Shared {
     /// The daemon is stopping (session.shutdown was answered on the control plane, or the
     /// actor left its loop): new work is refused with SESSION_STOPPING and never run.
     pub stop_requested: AtomicBool,
-    /// The `gone` flag of the synchronous request the actor is running, if any.
-    pub running: Mutex<Option<Arc<AtomicBool>>>,
+    /// The synchronous request the actor is running, if any.
+    pub running: Mutex<Option<Running>>,
     pub started: Instant,
     pub blender_version: String,
     /// Whether this daemon was started with the GPU backend.
@@ -114,12 +114,29 @@ impl Shared {
         self.stop_requested.load(Ordering::SeqCst)
     }
 
+    /// What the daemon is working on, for session.ping: {command, ms} for a request, plus job_id
+    /// and stage for a job; null when idle.
+    fn running_view(&self) -> Value {
+        if let Some(job) = self.queue.running_job() {
+            return job;
+        }
+        let running = self.running.lock().unwrap_or_else(|e| e.into_inner());
+        running.as_ref().map_or(Value::Null, |running| {
+            json!({
+                "command": running.command,
+                "ms": running.since.elapsed().as_millis() as u64,
+            })
+        })
+    }
+
     /// Mark the request whose client is gone: a render it is in stops at once, as job.cancel
     /// stops a job's (its later steps see the flag themselves).
     fn client_gone(&self, gone: &Arc<AtomicBool>) {
         gone.store(true, Ordering::SeqCst);
         let running = self.running.lock().unwrap_or_else(|e| e.into_inner());
-        let rendering = running.as_ref().is_some_and(|flag| Arc::ptr_eq(flag, gone));
+        let rendering = running
+            .as_ref()
+            .is_some_and(|running| Arc::ptr_eq(&running.gone, gone));
         crate::actor::log(&format!(
             "a client disconnected before its reply; its command is cancelled (running: {rendering})"
         ));
@@ -153,6 +170,14 @@ fn protocol_error(client: u32) -> CommandError {
         "daemon_protocol": PROTOCOL_VERSION,
         "client_protocol": client,
     }))
+}
+
+/// A synchronous request the actor is running.
+pub(crate) struct Running {
+    /// Set when its client disconnected.
+    pub gone: Arc<AtomicBool>,
+    pub command: String,
+    pub since: Instant,
 }
 
 /// The answer to a request a stopping daemon will not run.
@@ -591,6 +616,7 @@ fn control_plane(
             "gpu": handlers::gpu::state(shared.gpu, false),
             "gpu_queue": handlers::gpu::waiting(),
             "stopping": shared.stopping(),
+            "running": shared.running_view(),
             "protocol": PROTOCOL_VERSION,
         })),
         ("session.shutdown", _) => {

@@ -47,6 +47,7 @@ pub fn specs() -> Vec<CommandSpec> {
                     "idle_seconds": {"type": "number", "minimum": 0, "description": "Since this session last finished a command or job; 0 while one is running, so a session in the middle of a long render is never reported as idle. Liveness and monitoring calls (session.ping, config.get, job.*) do not count, so polling does not reset it; the idle shutdown measures the same clock."},
                     "gpu": gpu_info,
                     "stopping": {"type": "boolean", "description": "True once session.shutdown was answered: the daemon refuses new work with SESSION_STOPPING until it has exited."},
+                    "running": {"type": ["object", "null"], "description": "What the daemon works on: {command, ms} for a request, {command, job_id, stage} for a job; null when idle. Shutdown and daemon stop wait while it winds this down."},
                     "protocol": {"type": "integer", "minimum": 1, "description": "The daemon's wire protocol version; ba and MCP refuse other commands to a daemon on another one."}
                 },
                 "required": ["pong", "session_id", "blender_version", "uptime_s", "idle_seconds", "gpu", "stopping", "protocol"]

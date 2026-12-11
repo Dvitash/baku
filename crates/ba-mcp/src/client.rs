@@ -483,9 +483,9 @@ impl RpcClient for SessionClient {
         }
         if cmd == "session.shutdown" {
             self.conn = None;
-            let lock = ba_supervisor::life_lock_path(&self.runtime_root, &self.options.session_id);
+            let manager = SessionManager::new(Some(self.runtime_root.clone()), BaConfig::default());
             return result.map(|mut value| {
-                ba_supervisor::await_shutdown_exit(&mut value, &lock);
+                manager.await_shutdown_exit(&mut value, &self.options.session_id);
                 value
             });
         }

@@ -287,7 +287,12 @@ fn handle_msg(actor: &mut Actor, shared: &Shared, msg: ActorMsg) {
                 let _ = reply.send(refused(&req));
                 return;
             }
-            *shared.running.lock().unwrap_or_else(|e| e.into_inner()) = Some(Arc::clone(&gone));
+            *shared.running.lock().unwrap_or_else(|e| e.into_inner()) =
+                Some(crate::server::Running {
+                    gone: Arc::clone(&gone),
+                    command: req.cmd.clone(),
+                    since: Instant::now(),
+                });
             // A command is work from here to its answer: `idle_seconds` reads 0 meanwhile
             // and the idle window starts when it ends.
             handlers::session::work_started();

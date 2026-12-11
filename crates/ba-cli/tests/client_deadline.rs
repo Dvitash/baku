@@ -335,3 +335,93 @@ fn mcp_waits_for_a_script_longer_than_the_silence_limit() {
     finish(mcp);
     ok(&runtime.run(session, &["session.shutdown"], ""));
 }
+
+/// A GPU-free scene whose Cycles CPU render runs until it is cancelled: a million samples a
+/// frame, no adaptive sampling.
+fn endless_render_scene(runtime: &Runtime, session: &str) {
+    let setup = "const cam = D.cameras.new('c'); const ob = D.objects.new('c', cam);\n\
+        C.scene.collection.objects.link(ob); C.scene.camera = ob;\n\
+        ob.location = [0, -6, 1]; ob.rotation_euler = [1.4, 0, 0];\n\
+        const s = C.scene; s.render.engine = 'CYCLES'; s.cycles.samples = 1000000;\n\
+        s.cycles.use_adaptive_sampling = false; s.render.resolution_x = 64; s.render.resolution_y = 36;\n\
+        'ok'";
+    ok(&runtime.run(session, &["script", "-"], setup));
+}
+
+/// Kill a client mid-render, then shut the session down: the render is cancelled and the daemon
+/// exits, which session.shutdown or daemon stop reports as such.
+fn kill_mid_render_then_stop(tag: &str, args: &[&str], input: &str, stop: &[&str]) {
+    let runtime = Runtime::new(tag);
+    let session = &format!("deadline-{tag}");
+    endless_render_scene(&runtime, session);
+    let out = runtime.0.join("frames");
+    let out = out.to_str().unwrap();
+    let args: Vec<String> = args.iter().map(|arg| arg.replace("OUT", out)).collect();
+    let args: Vec<&str> = args.iter().map(String::as_str).collect();
+    let mut client = runtime.spawn(session, &args, &input.replace("OUT", out));
+    wait_busy(&runtime, session);
+    client.kill().unwrap();
+    client.wait().unwrap();
+    let stopped = ok(&runtime.run(session, stop, ""));
+    let exited = stopped.get("exited").or(stopped.get("stopped"));
+    assert_eq!(exited, Some(&json!(true)), "{stopped}");
+}
+
+#[test]
+fn a_script_render_whose_client_left_is_cancelled_and_shutdown_exits() {
+    kill_mid_render_then_stop(
+        "kill-script",
+        &["script", "--timeout_ms", "3600000", "-"],
+        "for (let f = 1; f <= 50; f++) { await ba.render.frame({path: 'OUT/' + f + '.png'}); }",
+        &["session.shutdown"],
+    );
+}
+
+#[test]
+fn a_render_frame_whose_client_left_is_cancelled_and_shutdown_exits() {
+    kill_mid_render_then_stop(
+        "kill-frame",
+        &["render.frame", "--path", "OUT/f.png"],
+        "",
+        &["session.shutdown"],
+    );
+}
+
+#[test]
+fn a_render_sequence_whose_client_left_is_cancelled_and_daemon_stop_exits() {
+    kill_mid_render_then_stop(
+        "kill-seq",
+        &["render.sequence", "--out_dir", "OUT"],
+        "",
+        &["daemon", "stop"],
+    );
+}
+
+#[test]
+fn job_cancel_ends_a_cpu_cycles_render() {
+    let runtime = Runtime::new("job-cancel");
+    let session = "deadline-job-cancel";
+    endless_render_scene(&runtime, session);
+    let path = runtime.0.join("f.png");
+    let job = ok(&runtime.run(
+        session,
+        &[
+            "render.frame",
+            "--path",
+            path.to_str().unwrap(),
+            "--background",
+        ],
+        "",
+    ));
+    let job_id = job["job_id"].as_str().unwrap();
+    wait_busy(&runtime, session);
+    ok(&runtime.run(session, &["job.cancel", "--job_id", job_id], ""));
+    let done = ok(&runtime.run(
+        session,
+        &["job.wait", "--job_id", job_id, "--timeout_ms", "60000"],
+        "",
+    ));
+    assert_eq!(done["state"], "cancelled", "{done}");
+    assert!(!path.exists(), "a cancelled render writes no frame");
+    ok(&runtime.run(session, &["session.shutdown"], ""));
+}

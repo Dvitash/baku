@@ -1449,6 +1449,35 @@ fn a_silent_daemon_is_reported_and_a_mutating_command_not_retried() {
 }
 
 #[test]
+fn a_shutdown_that_did_not_exit_says_why_and_what_ends_it() {
+    let runtime = TempDir::new("notexited");
+    let run = stub_runner(runtime.path());
+    let session = format!("teartest-notexited{}", std::process::id());
+    let _daemons = StubDaemons::new(runtime.path()).session(&session);
+    ok_json(&run(&["--session", &session, "daemon", "start"]));
+    let stuck = record_pid(runtime.path(), &session);
+    // It says bye to session.shutdown and keeps running, not stopping.
+    raw_call(runtime.path(), &session, "test.ignore_shutdown");
+    let bye = ok_json(&run(&["--session", &session, "session.shutdown"]));
+    assert_eq!(bye["exited"], false, "{bye}");
+    let report = &bye["not_exited"];
+    assert_eq!(report["pid"], stuck, "{bye}");
+    assert_eq!(report["alive"], true, "{bye}");
+    assert!(
+        report["reason"].as_str().is_some_and(|r| !r.is_empty()),
+        "{bye}"
+    );
+    assert!(
+        report["action"]
+            .as_str()
+            .is_some_and(|a| a.contains("--kill") && a.contains(&session)),
+        "{bye}"
+    );
+    let killed = ok_json(&run(&["daemon", "stop", "--session", &session, "--kill"]));
+    assert_eq!(killed["stopped"], true, "{killed}");
+}
+
+#[test]
 fn daemon_stop_reports_stopped_only_once_the_process_is_gone() {
     let runtime = TempDir::new("stopwait");
     let run = stub_runner(runtime.path());

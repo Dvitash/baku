@@ -600,6 +600,15 @@ impl JobQueue {
             .count()
     }
 
+    /// The running job as session.ping reports it: {command, job_id, stage}.
+    pub fn running_job(&self) -> Option<Value> {
+        self.lock()
+            .jobs
+            .values()
+            .find(|job| job.state == JobState::Running)
+            .map(|job| json!({"command": job.cmd, "job_id": job.id, "stage": job.stage}))
+    }
+
     pub fn running(&self) -> usize {
         self.lock()
             .jobs

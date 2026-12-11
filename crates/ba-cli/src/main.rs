@@ -168,11 +168,10 @@ fn run_command(globals: &Globals, command: &str, tokens: &[String]) -> i32 {
         Ok(response) if response.ok => {
             let build = response.build.clone();
             let mut value = response.result.unwrap_or(Value::Null);
-            if command == "session.shutdown"
-                && let Some(lock) = session::Paths::resolve(globals.runtime_dir.as_deref())
-                    .life_lock_path(&resolved.session_id)
-            {
-                ba_supervisor::await_shutdown_exit(&mut value, &lock);
+            if command == "session.shutdown" && globals.socket.is_none() {
+                session::Paths::resolve(globals.runtime_dir.as_deref())
+                    .manager()
+                    .await_shutdown_exit(&mut value, &resolved.session_id);
             }
             let mut value = attach_recovery(value, resolved.recovery.take());
             out::attach_daemon_stale(&mut value, build.as_deref(), &resolved.session_id);
@@ -346,10 +345,7 @@ fn run_daemon(globals: &Globals, args: &[String]) -> i32 {
 
     let explicit_session = name.is_some() || globals.has_explicit_session();
     let name = name.unwrap_or_else(|| globals.session_name());
-    let how = session::StopWait {
-        wait: session::STOP_WAIT,
-        kill,
-    };
+    let how = session::StopWait { kill };
 
     let result: Result<Value, CliError> = match operation.as_str() {
         "list" => Ok(session::list_sessions(&paths)),
@@ -359,7 +355,7 @@ fn run_daemon(globals: &Globals, args: &[String]) -> i32 {
         "stop" if all => session::stop_all_sessions(&paths, how),
         "stop" if !explicit_session => session::stop_default_or_hint(&paths, how),
         "stop" => session::stop_session(&paths, &name, how),
-        "restart" => session::stop_session(&paths, &name, session::StopWait { kill: true, ..how })
+        "restart" => session::stop_session(&paths, &name, session::StopWait { kill: true })
             .and_then(|_| {
                 session::ensure_session(&paths, &name, true)
                     .and_then(|_| session::session_status(&paths, &name))
