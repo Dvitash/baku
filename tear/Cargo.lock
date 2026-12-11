@@ -1115,7 +1115,7 @@ dependencies = [
 [[package]]
 name = "tear-host"
 version = "0.1.0"
-source = "git+ssh://git@github.com/anomalyco/tear.git?rev=3b20f144e30b6e1313cbc2bce7d91d046167411c#3b20f144e30b6e1313cbc2bce7d91d046167411c"
+source = "git+https://github.com/anomalyco/tear.git?rev=3b20f144e30b6e1313cbc2bce7d91d046167411c#3b20f144e30b6e1313cbc2bce7d91d046167411c"
 dependencies = [
  "libc",
  "serde",
@@ -1126,7 +1126,7 @@ dependencies = [
 [[package]]
 name = "tear-pbt"
 version = "0.1.0"
-source = "git+ssh://git@github.com/anomalyco/tear.git?rev=3b20f144e30b6e1313cbc2bce7d91d046167411c#3b20f144e30b6e1313cbc2bce7d91d046167411c"
+source = "git+https://github.com/anomalyco/tear.git?rev=3b20f144e30b6e1313cbc2bce7d91d046167411c#3b20f144e30b6e1313cbc2bce7d91d046167411c"
 dependencies = [
  "serde_json",
  "tear-pbt-core",
@@ -1136,7 +1136,7 @@ dependencies = [
 [[package]]
 name = "tear-pbt-core"
 version = "0.1.0"
-source = "git+ssh://git@github.com/anomalyco/tear.git?rev=3b20f144e30b6e1313cbc2bce7d91d046167411c#3b20f144e30b6e1313cbc2bce7d91d046167411c"
+source = "git+https://github.com/anomalyco/tear.git?rev=3b20f144e30b6e1313cbc2bce7d91d046167411c#3b20f144e30b6e1313cbc2bce7d91d046167411c"
 dependencies = [
  "serde",
  "serde_json",
@@ -1145,7 +1145,7 @@ dependencies = [
 [[package]]
 name = "tear-pbt-macros"
 version = "0.1.0"
-source = "git+ssh://git@github.com/anomalyco/tear.git?rev=3b20f144e30b6e1313cbc2bce7d91d046167411c#3b20f144e30b6e1313cbc2bce7d91d046167411c"
+source = "git+https://github.com/anomalyco/tear.git?rev=3b20f144e30b6e1313cbc2bce7d91d046167411c#3b20f144e30b6e1313cbc2bce7d91d046167411c"
 dependencies = [
  "proc-macro2",
  "quote",
@@ -1155,7 +1155,7 @@ dependencies = [
 [[package]]
 name = "tear-protocol"
 version = "0.1.0"
-source = "git+ssh://git@github.com/anomalyco/tear.git?rev=3b20f144e30b6e1313cbc2bce7d91d046167411c#3b20f144e30b6e1313cbc2bce7d91d046167411c"
+source = "git+https://github.com/anomalyco/tear.git?rev=3b20f144e30b6e1313cbc2bce7d91d046167411c#3b20f144e30b6e1313cbc2bce7d91d046167411c"
 dependencies = [
  "serde",
  "serde_json",
