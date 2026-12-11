@@ -49,7 +49,7 @@ struct Actor {
 
 static LOG_QUIET: AtomicBool = AtomicBool::new(false);
 
-fn log(label: &str) {
+pub(crate) fn log(label: &str) {
     if !LOG_QUIET.load(Ordering::Relaxed) {
         eprintln!("[ba-daemon] {}", label);
     }

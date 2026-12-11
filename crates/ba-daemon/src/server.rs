@@ -119,7 +119,11 @@ impl Shared {
     fn client_gone(&self, gone: &Arc<AtomicBool>) {
         gone.store(true, Ordering::SeqCst);
         let running = self.running.lock().unwrap_or_else(|e| e.into_inner());
-        if running.as_ref().is_some_and(|flag| Arc::ptr_eq(flag, gone)) {
+        let rendering = running.as_ref().is_some_and(|flag| Arc::ptr_eq(flag, gone));
+        crate::actor::log(&format!(
+            "a client disconnected before its reply; its command is cancelled (running: {rendering})"
+        ));
+        if rendering {
             cmd_jobs::render_cancel_if_ready();
         }
     }
