@@ -45,6 +45,11 @@ struct Actor {
     config_generation: u64,
     queue: Arc<JobQueue>,
     opts: ServerOptions,
+    /// Registered while this daemon keeps GPU render data from an earlier render, so that under
+    /// VRAM pressure the daemon idle longest gives its data back first.
+    render_data: Option<ba_supervisor::gpu_slot::IdleHolder>,
+    /// When VRAM pressure was last read (at most once per `gpu_slot::VRAM_POLL`).
+    pressure_read: Instant,
 }
 
 static LOG_QUIET: AtomicBool = AtomicBool::new(false);
@@ -96,18 +101,84 @@ impl Actor {
         }
     }
 
+    /// Idle: no request in flight on any connection (a `script.run` counts from its arrival to
+    /// its reply, every render and wait inside it included), no job queued or running, and no
+    /// thread at work.
+    fn is_idle(&self, shared: &Shared) -> bool {
+        shared.in_flight.load(Ordering::SeqCst) == 0
+            && self.queue.pending() == 0
+            && self.queue.running() == 0
+            && !handlers::session::working()
+    }
+
     fn should_idle_shutdown(&self, shared: &Shared) -> bool {
         let limit = self.idle_limit();
-        if limit.is_zero() {
-            return false;
+        !limit.is_zero() && self.is_idle(shared) && shared.idle_for() >= limit
+    }
+
+    /// Give back the GPU render data earlier renders left (the next render here rebuilds it) when
+    /// a render elsewhere waits for VRAM it would free: only while idle ([`Self::is_idle`], so
+    /// never inside a command, between the renders of one script), only by the daemon idle longest,
+    /// and with no time limit of its own. Without pressure nothing is given back, so renders that
+    /// come back to back keep their data.
+    fn release_under_pressure(&mut self, shared: &Shared) {
+        if !handlers::gpu::holds_render_data() {
+            self.render_data = None;
+            return;
         }
-        if shared.in_flight.load(Ordering::SeqCst) > 0 {
-            return false;
+        if !self.is_idle(shared) {
+            return;
         }
-        if self.queue.pending() > 0 || self.queue.running() > 0 {
-            return false;
+        let now_ms = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0, |d| d.as_millis() as u64);
+        let last_work_ms = now_ms.saturating_sub(shared.idle_for().as_millis() as u64);
+        match &self.render_data {
+            Some(holder) => holder.set_last_work(last_work_ms),
+            None => {
+                let prefix = ba_supervisor::gpu_slot_prefix(&self.config);
+                match ba_supervisor::gpu_slot::IdleHolder::register(&prefix, last_work_ms) {
+                    Ok(holder) => self.render_data = Some(holder),
+                    Err(error) => {
+                        log(&format!(
+                            "cannot register as keeping GPU render data: {error}"
+                        ));
+                        return;
+                    }
+                }
+            }
         }
-        shared.idle_for() >= limit
+        if self.pressure_read.elapsed() < ba_supervisor::gpu_slot::VRAM_POLL {
+            return;
+        }
+        self.pressure_read = Instant::now();
+        let Some(missing) = handlers::gpu::vram_pressure(&self.config) else {
+            return;
+        };
+        let longest = self
+            .render_data
+            .as_ref()
+            .is_some_and(|holder| holder.longest_idle().unwrap_or(false));
+        if !longest {
+            return;
+        }
+        let before = handlers::gpu::process_vram_mib();
+        let started = Instant::now();
+        match self.engine.gpu_release() {
+            Ok(()) => {
+                let ms = started.elapsed().as_secs_f64() * 1000.0;
+                let freed = before
+                    .zip(handlers::gpu::process_vram_mib())
+                    .map(|(before, after)| before.saturating_sub(after));
+                handlers::gpu::note_release(freed, ms, missing);
+                self.render_data = None;
+                log(&format!(
+                    "released GPU render data: a render elsewhere waits for {missing} MiB of VRAM; freed {} MiB in {ms:.0} ms (the next render here rebuilds it)",
+                    freed.map_or_else(|| "unmeasured".to_string(), |mib| mib.to_string()),
+                ));
+            }
+            Err(error) => log(&format!("could not release GPU render data: {error}")),
+        }
     }
 
     /// `admitted` was validated as the request arrived (`server::admit`); nothing here checks it
@@ -352,6 +423,8 @@ pub(crate) fn run(
         config_generation: 0,
         queue: Arc::clone(&shared.queue),
         opts: opts.clone(),
+        render_data: None,
+        pressure_read: Instant::now(),
     };
     log(&format!(
         "session '{}' ready (gpu={}, idle_shutdown={:?}, config={})",
@@ -382,6 +455,7 @@ pub(crate) fn run(
         if actor.state.shutdown_requested || shared.stop_requested.load(Ordering::SeqCst) {
             break "session.shutdown";
         }
+        actor.release_under_pressure(&shared);
         if actor.should_idle_shutdown(&shared) {
             break "idle timeout";
         }

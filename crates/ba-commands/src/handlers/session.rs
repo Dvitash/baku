@@ -64,6 +64,11 @@ fn busy_elsewhere() -> bool {
         .any(|id| *id != me)
 }
 
+/// Whether a command or job is running on a thread other than the caller's.
+pub fn working() -> bool {
+    busy_elsewhere()
+}
+
 /// How long this session has been idle: no command and no job since then, and 0 while
 /// one is running (the thread running it reports the gap before it, so `session.info`
 /// still answers how long it had been unused).
