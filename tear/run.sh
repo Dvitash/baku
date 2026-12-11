@@ -11,7 +11,8 @@
 # --gpu serves the GPU group (render_gpu) and lets its daemons start with BLENDER_AGENT_GPU=1;
 # without it the host serves only GPU-free tests and every daemon it starts holds no VRAM.
 # The GPU is shared: with --gpu the run's renders queue for ba's own GPU slots like every other
-# session's. The stock-Blender renders of M-REN-5 (a bare Blender process) take no slot.
+# session's (so each call may take up to 15 minutes, TEAR_CALL_TIMEOUT_MS). The stock-Blender
+# renders of M-REN-5 (a bare Blender process) take no slot.
 # Stock Blender (M-REN-5) comes from BA_TEAR_STOCK_BLENDER. The host drops every BLENDER_AGENT_*
 # and BA_* variable except the suite's own BA_TEAR_*, so a machine's BA_STOCK_BLENDER only reaches
 # stock Blender through this handover.
@@ -58,5 +59,8 @@ if [ "$gpu" = 1 ]; then
   # budget, in a GPU daemon the harness starts as it starts the trials' (see ba-tear's
   # wait_for_cycles_kernels); a long compile is bounded only by the caller's own timeout.
   "$CARGO_TARGET_DIR/release/ba-tear" --wait-cycles-kernels
+  # A GPU act queues for a slot behind other sessions' renders, with no deadline: tear's 20 s
+  # per-call default would fail a render for waiting its turn. A hang still ends at 15 minutes.
+  export TEAR_CALL_TIMEOUT_MS=${TEAR_CALL_TIMEOUT_MS:-900000}
 fi
 exec "$tear" test --host "$CARGO_TARGET_DIR/release/ba-tear" --progress ${args[@]+"${args[@]}"}
