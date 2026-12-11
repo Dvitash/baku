@@ -58,6 +58,7 @@ fn ok(stream: &mut UnixStream, cmd: &str, params: Value) -> Value {
         params: params.clone(),
         token: None,
         gpu_admitted: false,
+        protocol: ba_protocol::PROTOCOL_VERSION,
     };
     write_frame(stream, &request).expect("write request");
     let response = Response::read(stream, &mut |_| {})

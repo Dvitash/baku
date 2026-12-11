@@ -1524,6 +1524,7 @@ fn exchange_value(
         params,
         token: Some(token.to_string()),
         gpu_admitted: ba_protocol::env_gpu_admitted(),
+        protocol: ba_protocol::PROTOCOL_VERSION,
     };
     let response = exchange(socket_path, &request, timeout)
         .map_err(|e| SupervisorError::io(format!("call {cmd} on {}", socket_path.display()), e))?;

@@ -16,8 +16,8 @@ use ba_commands::handlers::{self, jobs as cmd_jobs};
 use ba_commands::{Admitted, HandlerRegistry};
 use ba_protocol::transport::{Listener, Stream};
 use ba_protocol::{
-    BaConfig, CommandError, ErrorCode, KEEPALIVE_INTERVAL, Request, Response, keepalive,
-    read_frame, write_frame,
+    BaConfig, CommandError, ErrorCode, KEEPALIVE_INTERVAL, PROTOCOL_VERSION, Request, Response,
+    keepalive, read_frame, write_frame,
 };
 use ba_spec::{CommandPlane, SpecRegistry};
 use serde_json::{Value, json};
@@ -123,6 +123,32 @@ impl Shared {
             cmd_jobs::render_cancel_if_ready();
         }
     }
+}
+
+/// The answer to a request on another wire version than this daemon's.
+fn protocol_error(client: u32) -> CommandError {
+    let theirs = match client {
+        0 => "none (a client from before protocol versions, ba 0.4.0 or older)".to_string(),
+        version => version.to_string(),
+    };
+    let restart = if client > PROTOCOL_VERSION {
+        "The daemon is the older one: restart the session (ba daemon restart --session NAME)."
+    } else {
+        "Restart your ba CLI / MCP server so it runs the same ba as this daemon."
+    };
+    CommandError::new(
+        ErrorCode::InvalidState,
+        format!(
+            "ba protocol mismatch: this daemon (build {}) speaks protocol {PROTOCOL_VERSION}, the request carried protocol {theirs}; the command did not run. {restart}",
+            build()
+        ),
+    )
+    .with_hint(restart)
+    .with_details(json!({
+        "daemon_build": build(),
+        "daemon_protocol": PROTOCOL_VERSION,
+        "client_protocol": client,
+    }))
 }
 
 /// The answer to a request a stopping daemon will not run.
@@ -293,6 +319,21 @@ fn connection_loop(
         let _in_flight = InFlight::new(&shared);
         let started = Instant::now();
         let request_id = req.id.clone();
+
+        // A client on another wire version may misread what this daemon sends: refused unrun.
+        // session.ping and session.shutdown answer any client in shapes every version reads, so
+        // an older supervisor neither takes this daemon for hung (and signals it) nor kills it to
+        // stop it.
+        if req.protocol != PROTOCOL_VERSION
+            && !matches!(req.cmd.as_str(), "session.ping" | "session.shutdown")
+        {
+            let resp = Response::err(request_id, protocol_error(req.protocol).to_body(), 0.0)
+                .with_build(build());
+            if write_frame(&mut writer, &resp).is_err() {
+                break;
+            }
+            continue;
+        }
 
         if let Some(expected) = opts.token.as_deref()
             && req.token.as_deref() != Some(expected)

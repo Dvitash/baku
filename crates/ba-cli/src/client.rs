@@ -130,6 +130,7 @@ pub fn ping_once(socket: &Path, token: Option<&str>, timeout: Duration) -> bool 
         params: Value::Object(serde_json::Map::new()),
         token: token.map(|value| value.to_string()),
         gpu_admitted: false,
+        protocol: ba_protocol::PROTOCOL_VERSION,
     };
     matches!(client.call(&request, timeout), Ok(response) if response.ok)
 }
@@ -150,6 +151,7 @@ pub fn call_once(
         params,
         token: token.map(|value| value.to_string()),
         gpu_admitted: ba_protocol::env_gpu_admitted(),
+        protocol: ba_protocol::PROTOCOL_VERSION,
     };
     client.call(&request, timeout)
 }

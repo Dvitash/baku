@@ -5,7 +5,11 @@ use crate::wire::deserialize_object;
 use serde::{Deserialize, Deserializer, Serialize};
 use serde_json::Value;
 
-pub const PROTOCOL_VERSION: &str = "2.0";
+/// The wire format's version, sent in every request as `protocol`. Bumped when the wire
+/// changes (a new frame kind, error code or envelope shape), never for a release that leaves it
+/// alone; a daemon refuses a request with another (or no) version, before running it
+/// (`tests/wire_version.rs` fails until a wire change bumps it).
+pub const PROTOCOL_VERSION: u32 = 3;
 
 /// How often a daemon writes [`keepalive`] on a connection whose request it is still working on.
 /// A client's read timeout therefore only fires when the daemon goes silent (hung or gone), never
@@ -43,6 +47,8 @@ pub struct Request {
     /// take no blender-agent GPU slot. Omitted from the wire when false.
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     pub gpu_admitted: bool,
+    /// The sender's [`PROTOCOL_VERSION`]; 0 when the request carried none.
+    pub protocol: u32,
 }
 
 /// Mirror of `Request` used to derive field parsing; `Deserialize` below only
@@ -58,6 +64,8 @@ struct RequestRepr {
     token: Option<String>,
     #[serde(default)]
     gpu_admitted: bool,
+    #[serde(default)]
+    protocol: u32,
 }
 
 impl From<RequestRepr> for Request {
@@ -68,6 +76,7 @@ impl From<RequestRepr> for Request {
             params: repr.params,
             token: repr.token,
             gpu_admitted: repr.gpu_admitted,
+            protocol: repr.protocol,
         }
     }
 }
@@ -86,6 +95,7 @@ impl Request {
             params,
             token: None,
             gpu_admitted: false,
+            protocol: PROTOCOL_VERSION,
         }
     }
 

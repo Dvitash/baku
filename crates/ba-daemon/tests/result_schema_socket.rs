@@ -77,6 +77,7 @@ impl Client {
             params,
             token: Some(TOKEN.to_string()),
             gpu_admitted: false,
+            protocol: ba_protocol::PROTOCOL_VERSION,
         };
         write_frame(&mut self.stream, &request)?;
         Response::read(&mut self.stream, &mut |_| {})?

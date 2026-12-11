@@ -125,6 +125,7 @@ fn run_command(globals: &Globals, command: &str, tokens: &[String]) -> i32 {
         params: params.clone(),
         token: session.token.clone(),
         gpu_admitted: ba_protocol::env_gpu_admitted(),
+        protocol: ba_protocol::PROTOCOL_VERSION,
     };
     let timeout = globals.timeout();
     let mut result = connection.exchange(&request(&resolved), timeout);

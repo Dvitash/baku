@@ -51,6 +51,7 @@ fn call(stream: &mut UnixStream, cmd: &str, params: Value) -> Response {
         params,
         token: None,
         gpu_admitted: false,
+        protocol: ba_protocol::PROTOCOL_VERSION,
     };
     write_frame(stream, &request).expect("write request");
     Response::read(stream, &mut |_| {})
