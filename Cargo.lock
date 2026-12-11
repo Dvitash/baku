@@ -869,10 +869,10 @@ dependencies = [
 
 [[package]]
 name = "psychoscript"
-version = "0.5.1"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "322d36ce6ed5a03f47a79031d919f9851f933830d0b3ed855f8aebf0fd230d61"
+version = "0.7.0"
+source = "git+ssh://git@github.com/anomalyco/psychoscript.git?branch=limits-engine-caps#4f8c26abfa7b150895b776f73916830ef2d54240"
 dependencies = [
+ "hashbrown",
  "icu_locale_core",
  "idna_adapter",
  "libc",
@@ -899,9 +899,8 @@ dependencies = [
 
 [[package]]
 name = "psychoscript-std"
-version = "0.3.2"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "f4169058db8bfc2e8ba34c7dd399ac159f0abff976fc50b5165c92f37ee3a3a6"
+version = "0.5.0"
+source = "git+ssh://git@github.com/anomalyco/psychoscript.git?branch=limits-engine-caps#4f8c26abfa7b150895b776f73916830ef2d54240"
 dependencies = [
  "oxc_allocator",
  "oxc_ast",

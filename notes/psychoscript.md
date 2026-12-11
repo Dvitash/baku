@@ -7,7 +7,7 @@ the VM out, and script.run then returns INVALID_STATE.
 
 ## What it is
 
-`script.run {code, params?, timeout_ms?, max_heap_mb?, max_output_bytes?}` runs a
+`script.run {code, params?, timeout_ms?, max_heap_mb?, max_objects?, max_strings?, max_array_length?, max_output_bytes?}` runs a
 JavaScript program in [psychoscript](https://github.com/anomalyco/psychoscript) (MIT, a
 confined, resumable bytecode VM in pure Rust) inside the daemon, next to the session. The
 program sees:
@@ -146,8 +146,9 @@ libc + libgcc_s; size and `--version` below.
 
 - The VM is the boundary for the program itself: no ambient authority (fs, net,
   process, timers, `eval`), only the globals above. Limits: `timeout_ms` (wall clock,
-  default `config.default_timeout_ms`), `max_heap_mb` (default 1024), `max_output_bytes`
-  (default 4 MiB), value depth 128, source 256 KiB. Verified by tests: `while(true){}`
+  default `config.default_timeout_ms`), `max_heap_mb` (default 1024), `max_objects`,
+  `max_strings` and `max_array_length` (live counts and array length; the engine's defaults
+  2M, 4M and 10M), `max_output_bytes` (default 4 MiB), value depth 128, source 256 KiB. Verified by tests: `while(true){}`
   ends with `TIMEOUT`, an unbounded array with `MemoryLimitExceeded`, `require('fs')` is
   ba's fs (`readFileSync` throws), `fetch`/`setTimeout`/`process` are undefined.
 - It is not a boundary for what commands can do: the program has every command's
