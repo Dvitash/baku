@@ -32,11 +32,11 @@ for a in "$@"; do
 done
 # tear/ is its own workspace: without one target folder its host would build into tear/target.
 export CARGO_TARGET_DIR=${CARGO_TARGET_DIR:-$PWD/target}
-# tear is private: fetch it with git, which has the machine's GitHub access.
+# Fetch tear with git, so the machine's git settings (a proxy, a URL rewrite) apply.
 export CARGO_NET_GIT_FETCH_WITH_CLI=true
 rev=$(sed -n 's/^tear-host = .*rev = "\([0-9a-f]*\)".*/\1/p' tear/Cargo.toml)
 tear=$HOME/.cache/tear-cli-${rev:0:7}/bin/tear
-[ -x "$tear" ] || cargo install --locked --git ssh://git@github.com/anomalyco/tear --rev "$rev" --root "$HOME/.cache/tear-cli-${rev:0:7}" tear-cli
+[ -x "$tear" ] || cargo install --locked --git https://github.com/anomalyco/tear --rev "$rev" --root "$HOME/.cache/tear-cli-${rev:0:7}" tear-cli
 cargo build --release -q -p ba-cli -p ba-daemon
 cargo build --release -q --manifest-path tear/Cargo.toml --bin ba-tear
 export BA_TEAR_BIN_DIR=$CARGO_TARGET_DIR/release
