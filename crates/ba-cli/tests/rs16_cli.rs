@@ -1278,7 +1278,6 @@ fn raw_call(runtime: &Path, session: &str, cmd: &str) {
         cmd: cmd.to_string(),
         params: json!({}),
         token: record["token"].as_str().map(str::to_string),
-        gpu_admitted: false,
     };
     write_frame(&mut stream, &request).expect("write");
     let response: Option<Response> = read_frame(&mut stream).expect("read");

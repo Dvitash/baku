@@ -57,7 +57,6 @@ fn ok(stream: &mut UnixStream, cmd: &str, params: Value) -> Value {
         cmd: cmd.to_string(),
         params: params.clone(),
         token: None,
-        gpu_admitted: false,
     };
     write_frame(stream, &request).expect("write request");
     let value: Value = read_frame(stream)
@@ -103,7 +102,7 @@ fn took_a_slot(result: &Value) -> bool {
             false
         }
         Some(slot) => {
-            assert_eq!(slot["mode"], "slot", "{result}");
+            assert!(slot["slot"].is_u64(), "{result}");
             assert!(result["gpu_wait_ms"].is_number(), "{result}");
             true
         }

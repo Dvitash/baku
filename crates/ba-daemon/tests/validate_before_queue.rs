@@ -71,7 +71,6 @@ impl Client {
             cmd: cmd.to_string(),
             params,
             token: Some(TOKEN.to_string()),
-            gpu_admitted: false,
         };
         write_frame(&mut self.stream, &request).expect("write request");
         let value: Value = read_frame(&mut self.stream)
