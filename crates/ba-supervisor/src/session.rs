@@ -1357,14 +1357,19 @@ impl SessionManager {
                             self.probe(&record, Duration::from_secs(2), Some(session_id))
                         });
                         if let Some(pong) = pong {
-                            answered = Instant::now();
                             wait.running = pong.get("running").filter(|r| !r.is_null()).cloned();
-                            if pong.get("stopping").and_then(Value::as_bool) != Some(true) {
-                                wait.reason = Some(
-                                    "it answers but is not shutting down (it did not take session.shutdown)"
-                                        .to_string(),
-                                );
-                                return Ok(wait);
+                            match pong.get("stopping").and_then(Value::as_bool) {
+                                Some(true) => answered = Instant::now(),
+                                Some(false) => {
+                                    wait.reason = Some(
+                                        "it answers but is not shutting down (it did not take session.shutdown)"
+                                            .to_string(),
+                                    );
+                                    return Ok(wait);
+                                }
+                                // A daemon from before protocol 3 does not say: its answers are
+                                // no sign of winding down, so it gets the silence limit only.
+                                None => {}
                             }
                         }
                     }

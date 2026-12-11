@@ -150,9 +150,10 @@ fn run_command(globals: &Globals, command: &str, tokens: &[String]) -> i32 {
         Ok(response) => response.error_code() == Some(ba_protocol::ErrorCode::SessionStopping),
         Err(client::CallError::Failed(_)) => false,
     };
+    // Done with this connection: recovery, or the wait for a shut-down daemon's exit, may need
+    // the daemon to answer on a connection of its own.
+    drop(connection);
     if retry && can_start && !recovered {
-        // Done with the old daemon: recovery may need it to answer on a connection of its own.
-        drop(connection);
         match recover_session(globals) {
             Ok((fresh, mut connection)) => {
                 resolved = fresh;

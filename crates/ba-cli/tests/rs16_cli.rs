@@ -1074,6 +1074,7 @@ fn main() {
     let mut opened = String::from("null");
     let mut ignore_shutdown = false;
     let mut stopping = false;
+    let mut old_protocol = false;
     let mut last_activity = Instant::now();
     loop {
         let mut stream = match listener.accept() {
@@ -1091,8 +1092,24 @@ fn main() {
         while let Some(frame) = read_frame(&mut stream) {
             let id = field(&frame, "id");
             match field(&frame, "cmd").unwrap_or_default().as_str() {
+                // ba 0.4.0's ping: neither stopping nor protocol.
+                "session.ping" if old_protocol => respond(&mut stream, &id, &format!(
+                    "{{\"pong\":true,\"session_id\":\"{}\"}}", session)),
                 "session.ping" => respond(&mut stream, &id, &format!(
                     "{{\"pong\":true,\"session_id\":\"{}\",\"stopping\":{},\"protocol\":PROTOCOL}}", session, stopping)),
+                "test.old_protocol" => {
+                    old_protocol = true;
+                    respond(&mut stream, &id, "{}");
+                }
+                // An older daemon finishing what it ran: it exits a second after the bye.
+                "session.shutdown" if old_protocol => {
+                    respond(&mut stream, &id, "{\"bye\":true}");
+                    let (socket, sessions, session) = (socket.clone(), sessions.clone(), session.clone());
+                    std::thread::spawn(move || {
+                        std::thread::sleep(Duration::from_secs(1));
+                        clean_exit(&socket, &sessions, &session, pid);
+                    });
+                }
                 // A daemon shutting down with a command still running: it refuses new work
                 // unrun and exits a second later, once the command has stopped.
                 "test.stopping" => {
@@ -1446,6 +1463,18 @@ fn a_silent_daemon_is_reported_and_a_mutating_command_not_retried() {
     );
     assert_eq!(error["details"]["command"], "snapshot.save", "{error}");
     drop(silent.join());
+}
+
+#[test]
+fn a_shutdown_waits_for_an_older_daemon_that_does_not_say_it_is_stopping() {
+    let runtime = TempDir::new("oldexit");
+    let run = stub_runner(runtime.path());
+    let session = format!("teartest-oldexit{}", std::process::id());
+    let _daemons = StubDaemons::new(runtime.path()).session(&session);
+    ok_json(&run(&["--session", &session, "daemon", "start"]));
+    raw_call(runtime.path(), &session, "test.old_protocol");
+    let bye = ok_json(&run(&["--session", &session, "session.shutdown"]));
+    assert_eq!(bye["exited"], true, "{bye}");
 }
 
 #[test]

@@ -190,6 +190,9 @@ fn fake_handle(
                     "blender_version": "5.3.0-test",
                     "uptime_s": 0.012,
                     "pid": std::process::id(),
+                    // A current daemon; a stubborn one never takes session.shutdown.
+                    "stopping": false,
+                    "protocol": ba_supervisor::ba_protocol::PROTOCOL_VERSION,
                 }),
                 0.0,
             ),
