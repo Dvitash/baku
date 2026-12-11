@@ -127,6 +127,96 @@ pub fn gpu_allowed() -> bool {
     std::env::var("BA_TEAR_GPU").as_deref() == Ok("1")
 }
 
+/// How many slots the run's own GPU slot prefix has: the run holds one of the machine's.
+pub const RUN_GPU_SLOTS: usize = 1;
+
+/// The run's own GPU slot prefix (BA_TEAR_GPU_SLOT_PREFIX, set by [`hold_gpu_slot`]): the trials'
+/// GPU daemons and stock Blender take their slots there, through ba's admission, so they queue
+/// only behind each other.
+pub fn run_gpu_slot_prefix() -> Result<PathBuf, Failure> {
+    std::env::var_os("BA_TEAR_GPU_SLOT_PREFIX")
+        .filter(|v| !v.is_empty())
+        .map(PathBuf::from)
+        .ok_or_else(|| {
+            fail("BA_TEAR_GPU_SLOT_PREFIX is unset: GPU trials run through tear/run.sh --gpu, which holds the run's GPU slot")
+        })
+}
+
+/// `ba-tear --hold-gpu-slot <command> [args...]`, how tear/run.sh --gpu runs tear: the GPU run is
+/// one GPU job on the machine. It queues for one of ba's GPU slots (the user's config: cap,
+/// prefix, VRAM headroom) with every session's renders, with no deadline, before any step's
+/// clock starts: tear times every host call, so a step must never wait for renders outside the
+/// run. Then it runs the command holding that slot, with BA_TEAR_GPU_SLOT_PREFIX naming the
+/// run's own prefix ([`run_gpu_slot_prefix`]). Returns the command's exit code.
+pub fn hold_gpu_slot(command: &[String]) -> i32 {
+    use ba_supervisor::gpu_slot::{self, SlotRequest};
+    let Some((program, args)) = command.split_first() else {
+        eprintln!("usage: ba-tear --hold-gpu-slot <command> [args...]");
+        return 2;
+    };
+    let config = match BaConfig::load() {
+        Ok(config) => config,
+        Err(e) => {
+            eprintln!("ba-tear: {e}");
+            return 2;
+        }
+    };
+    let run_dir = std::env::temp_dir().join(format!("ba-tear-gpu-{}", std::process::id()));
+    if let Err(e) = std::fs::create_dir_all(&run_dir) {
+        eprintln!("ba-tear: {}: {e}", run_dir.display());
+        return 1;
+    }
+    let prefix = ba_supervisor::gpu_slot_prefix(&config);
+    let started = Instant::now();
+    let admission = if config.gpu_slots == 0 {
+        None
+    } else {
+        let request = SlotRequest {
+            holder: Some("tear-gpu-run".into()),
+            ..SlotRequest::new(config.gpu_slots, config.gpu_min_free_mib, &prefix)
+        };
+        let queued = |w: gpu_slot::Waiting| {
+            eprintln!(
+                "ba-tear: queued for a GPU {} at {} of {} ({}-<n>.lock)",
+                w.reason.as_str(),
+                w.position,
+                w.queued,
+                prefix.display()
+            )
+        };
+        match gpu_slot::acquire(&request, &mut gpu_slot::system_free_mib, || false, queued) {
+            Ok(admission) => Some(admission),
+            Err(e) => {
+                eprintln!("ba-tear: {e}");
+                let _ = std::fs::remove_dir_all(&run_dir);
+                return 1;
+            }
+        }
+    };
+    eprintln!(
+        "ba-tear: the run holds GPU slot {} after {:.1} s",
+        admission.as_ref().map_or("none (gpu_slots 0)".into(), |a| a
+            .slot
+            .path
+            .display()
+            .to_string()),
+        started.elapsed().as_secs_f64()
+    );
+    let status = Command::new(program)
+        .args(args)
+        .env("BA_TEAR_GPU_SLOT_PREFIX", run_dir.join("gpu-slot"))
+        .status();
+    drop(admission);
+    let _ = std::fs::remove_dir_all(&run_dir);
+    match status {
+        Ok(status) => status.code().unwrap_or(1),
+        Err(e) => {
+            eprintln!("ba-tear: {program}: {e}");
+            127
+        }
+    }
+}
+
 /// `ba-tear --wait-cycles-kernels`, tear/run.sh's step before GPU trials. A GPU session compiles
 /// Cycles' kernels in the background from its start (`gpu.cycles_kernels`: minutes on a cold
 /// Metal cache, nothing to compile on other devices). One GPU daemon, started as the trials start
@@ -405,6 +495,35 @@ impl Drop for TrialDir {
 /// then waits for the kernel to release the lock), and only then removes the folder, so no daemon
 /// outlives its trial or runs on without its runtime folder. Leaves a folder whose lock is still
 /// held in place and returns false. Only the holder of the folder's trial lock calls it.
+/// SIGKILLs the holder of life lock `lock` and waits until it has exited or let the lock go,
+/// however long its exit takes (a loaded machine can take seconds to tear a Blender process
+/// down; SIGKILL can't be refused, so the wait ends). Returns the pid it killed.
+fn kill_and_wait(lock: &Path) -> Option<u32> {
+    let Ok(Signalled::Sent(holder)) = signal(lock, libc::SIGKILL) else {
+        return None;
+    };
+    // SAFETY: pidfd_open on an integer; the fd is closed below.
+    let pidfd = unsafe { libc::syscall(libc::SYS_pidfd_open, holder.pid as libc::pid_t, 0) };
+    // Already gone (ESRCH): nothing to wait for. A lock still held then belongs to another
+    // process, which the caller reports.
+    while pidfd >= 0 && probe(lock).is_alive() {
+        let mut poll = libc::pollfd {
+            fd: pidfd as i32,
+            events: libc::POLLIN,
+            revents: 0,
+        };
+        // SAFETY: one pollfd we own. Readable once the process has exited.
+        if unsafe { libc::poll(&mut poll, 1, 100) } > 0 {
+            break;
+        }
+    }
+    if pidfd >= 0 {
+        // SAFETY: ours, closed once.
+        unsafe { libc::close(pidfd as i32) };
+    }
+    Some(holder.pid)
+}
+
 fn stop_then_remove(dir: &Path, stop_first: bool) -> bool {
     if !stop_first {
         let _ = std::fs::remove_dir_all(dir);
@@ -415,9 +534,7 @@ fn stop_then_remove(dir: &Path, stop_first: bool) -> bool {
         if lock.extension().and_then(|e| e.to_str()) != Some("lock") {
             continue;
         }
-        if let Ok(Signalled::Sent(_)) = signal(&lock, libc::SIGKILL) {
-            wait_gone(&lock, Instant::now() + Duration::from_secs(5));
-        }
+        kill_and_wait(&lock);
         if probe(&lock).is_alive() {
             eprintln!(
                 "ba-tear: {} is still held; leaving {}",
@@ -492,13 +609,18 @@ impl Daemon {
         } else {
             xdg.join("cache")
         };
-        let env: Vec<(&str, PathBuf)> = vec![
+        let mut env: Vec<(&str, PathBuf)> = vec![
             ("BLENDER_AGENT_CONFIG", config.clone()),
             ("XDG_CONFIG_HOME", xdg.join("config")),
             ("XDG_DATA_HOME", xdg.join("data")),
             ("XDG_STATE_HOME", xdg.join("state")),
             ("XDG_RUNTIME_DIR", xdg.join("run")),
         ];
+        if opts.gpu {
+            // The run's own slots: a render queues only behind the run's other renders.
+            env.push(("BLENDER_AGENT_GPU_SLOT_PREFIX", run_gpu_slot_prefix()?));
+            env.push(("BLENDER_AGENT_GPU_SLOTS", RUN_GPU_SLOTS.to_string().into()));
+        }
         let mut d = Daemon {
             session: session.clone(),
             launch: opts.launch,
@@ -728,20 +850,41 @@ impl Daemon {
     pub fn finish(&mut self) -> Result<(), Failure> {
         self.finished = true;
         self.refresh();
-        if let Some(m) = &self.manager {
-            m.stop(&self.session).map_err(|e| {
-                Failure::assert("M-ALL-3@stop", format!("SessionManager::stop: {e}"))
-            })?;
+        let stopped = if let Some(m) = &self.manager {
+            m.stop(&self.session)
+                .map(|_| ())
+                .map_err(|e| Failure::assert("M-ALL-3@stop", format!("SessionManager::stop: {e}")))
         } else if self.alive() {
-            let mut c = self.client()?;
-            c.call("session.shutdown", json!({}))?
-                .expect_ok("M-ALL-3@stop")?;
-        }
+            self.client().and_then(|mut c| {
+                c.call("session.shutdown", json!({}))?
+                    .expect_ok("M-ALL-3@stop")
+                    .map(|_| ())
+            })
+        } else {
+            Ok(())
+        };
+        // Reaped whether or not the stop went through (a daemon dying as it is asked to stop).
         wait_gone(&self.lock, Instant::now() + Duration::from_secs(20));
-        if let Some(c) = self.child.as_mut() {
-            let _ = c.try_wait();
-        }
+        self.reap(Duration::from_secs(10));
+        stopped?;
         self.check_leaks()
+    }
+
+    /// Waits for a direct daemon (this process's child) to exit, up to `grace`, then SIGKILLs and
+    /// waits: a child nobody waits for stays a zombie until tear exits. Its life lock is released
+    /// a moment before the process ends, so a lock that is free says nothing about the reaping.
+    fn reap(&mut self, grace: Duration) {
+        let Some(mut child) = self.child.take() else {
+            return;
+        };
+        let deadline = Instant::now() + grace;
+        while matches!(child.try_wait(), Ok(None)) && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        if matches!(child.try_wait(), Ok(None)) {
+            let _ = child.kill();
+        }
+        let _ = child.wait();
     }
 
     /// M-ALL-3 now: what of this daemon survives (empty when nothing).
@@ -828,13 +971,10 @@ impl Drop for Daemon {
     fn drop(&mut self) {
         self.refresh();
         let mut cleaned = Vec::new();
-        if let Ok(Signalled::Sent(holder)) = signal(&self.lock, libc::SIGKILL) {
-            wait_gone(&self.lock, Instant::now() + Duration::from_secs(5));
-            cleaned.push(format!("killed pid {}", holder.pid));
+        if let Some(pid) = kill_and_wait(&self.lock) {
+            cleaned.push(format!("killed pid {pid}"));
         }
-        if let Some(c) = self.child.as_mut() {
-            let _ = c.try_wait();
-        }
+        self.reap(Duration::ZERO);
         if self.socket.exists() {
             let _ = std::fs::remove_file(&self.socket);
             cleaned.push("socket".into());
@@ -982,6 +1122,52 @@ mod tests {
             .err()
             .unwrap();
         assert_eq!(c.name.as_deref(), Some("M-ALL-1@connect"));
+    }
+
+    /// Whether `pid` is a zombie child of this process: exited and never waited for.
+    fn zombie_child(pid: u32) -> bool {
+        let Ok(stat) = std::fs::read_to_string(format!("/proc/{pid}/stat")) else {
+            return false;
+        };
+        // pid (comm) state ppid ...: comm may hold spaces, so read after its closing paren.
+        let rest = &stat[stat.rfind(')').map_or(0, |i| i + 2)..];
+        let mut fields = rest.split_whitespace();
+        let state = fields.next();
+        let ppid = fields.next().and_then(|p| p.parse::<u32>().ok());
+        state == Some("Z") && ppid == Some(std::process::id())
+    }
+
+    /// Every way a trial's direct daemon ends (finished cleanly, SIGKILLed then finished, dropped
+    /// without finishing, as a failing trial does) leaves no zombie: tear reaps each child as it
+    /// is done with it, not when it exits.
+    #[test]
+    fn ended_daemons_leave_no_zombie_children() {
+        if !have_bins() {
+            return;
+        }
+        let mut pids = Vec::new();
+        for trial in 0..3 {
+            let name = format!("harness-reap-{trial}");
+            let mut clean = Daemon::start(&ctx_in("reap", 8), DaemonOpts::direct(&name)).unwrap();
+            pids.push(clean.pid());
+            clean.finish().unwrap();
+            let mut killed =
+                Daemon::start(&ctx_in("reap", 8), DaemonOpts::direct(&format!("{name}-k")))
+                    .unwrap();
+            pids.push(killed.pid());
+            assert!(killed.signal(libc::SIGKILL));
+            let _ = killed.finish();
+            let dropped =
+                Daemon::start(&ctx_in("reap", 8), DaemonOpts::direct(&format!("{name}-d")))
+                    .unwrap();
+            pids.push(dropped.pid());
+            drop(dropped);
+            let zombies: Vec<u32> = pids.iter().copied().filter(|&p| zombie_child(p)).collect();
+            assert!(
+                zombies.is_empty(),
+                "trial {trial}: zombie daemons {zombies:?} of {pids:?}"
+            );
+        }
     }
 
     /// A daemon is stopped before its trial folder goes: SIGKILLed while its runtime folder is
