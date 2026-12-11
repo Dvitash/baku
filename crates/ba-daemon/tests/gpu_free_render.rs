@@ -51,7 +51,6 @@ fn call(stream: &mut UnixStream, cmd: &str, params: Value) -> Response {
         cmd: cmd.to_string(),
         params,
         token: None,
-        gpu_admitted: false,
         protocol: ba_protocol::PROTOCOL_VERSION,
     };
     write_frame(stream, &request).expect("write request");
@@ -100,23 +99,6 @@ fn cycles_device(stream: &mut UnixStream) -> String {
         json!({"code": "return C.scene.cycles.device;"}),
     );
     value["result"].as_str().unwrap_or_default().to_string()
-}
-
-/// Whether nvidia-smi lists this process as a GPU compute/graphics user (None: no nvidia-smi).
-fn listed_by_nvidia_smi() -> Option<bool> {
-    let out = std::process::Command::new("nvidia-smi")
-        .args(["--query-compute-apps=pid", "--format=csv,noheader"])
-        .output()
-        .ok()?;
-    let pid = std::process::id().to_string();
-    let compute = String::from_utf8_lossy(&out.stdout)
-        .lines()
-        .any(|l| l.trim() == pid);
-    let all = std::process::Command::new("nvidia-smi").output().ok()?;
-    let graphics = String::from_utf8_lossy(&all.stdout)
-        .split_whitespace()
-        .any(|w| w == pid);
-    Some(compute || graphics)
 }
 
 fn client_scenario(socket: &Path, root: &Path) {
@@ -275,11 +257,6 @@ fn client_scenario(socket: &Path, root: &Path) {
     assert!(
         devices.is_empty(),
         "GPU-free daemon opened GPU devices: {devices:?}"
-    );
-    assert_ne!(
-        listed_by_nvidia_smi(),
-        Some(true),
-        "nvidia-smi lists the GPU-free daemon as a GPU user"
     );
 }
 

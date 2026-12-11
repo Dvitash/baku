@@ -16,12 +16,6 @@
 //! render, and a script's bpy.ops render takes one too.
 //! no slot of their own. How many workers start is limited by the pool's VRAM guard.
 //!
-//! External schedulers: a call made while an outside scheduler already holds GPU admission for
-//! it (`Request::gpu_admitted`, which clients copy from BLENDER_AGENT_GPU_ADMITTED, or that
-//! variable in the daemon's own environment) takes no slot; its result reports
-//! `gpu_slot.mode = "external"`. Admission is per call: a daemon auto-started by such a client
-//! does not inherit the variable, so its later unwrapped calls queue for slots as usual.
-//!
 //! Waiting is a machine-wide fair queue (`gpu_slot::acquire`): first come first served within a
 //! priority (config.gpu_priority by session), with no deadline. A wait ends when the render is
 //! admitted or its command is cancelled ([`cmd_jobs::is_cancelled`]: job.cancel for a background
@@ -30,6 +24,15 @@
 //! queue and the slots' holders are logged on each change, shown as the job's stage gpu_wait
 //! and, for any request, as `gpu_queue` in session.ping ([`waiting`]). The cap
 //! (config.gpu_slots) and VRAM headroom (config.gpu_min_free_mib) are read again while waiting.
+//!
+//! VRAM headroom holds after admission: each render reserves what it may still allocate, the
+//! daemon's expected peak ([`expected_peak_mib`]: the highest process VRAM a render here
+//! reached, else [`DEFAULT_PEAK_MIB`]) minus what the process already holds, and a render is
+//! admitted only while free VRAM minus every reservation minus its own stays at or above
+//! config.gpu_min_free_mib (`gpu_slot::acquire`). While it renders, a sampler lowers the
+//! reservation as the process allocates and raises the stored peak. Idle daemons reserve
+//! nothing; what they hold is already missing from the card's free VRAM. A session's pool
+//! workers are separate processes and are not sampled.
 //! A synchronous request that waits holds the session's actor meanwhile (config.set and scene
 //! commands queue behind it; session.ping and config.get still answer). Results of commands that
 //! took a slot get `gpu_wait_ms` and a `gpu_slot` object.
@@ -41,7 +44,7 @@ use serde_json::{Map, Value, json};
 use std::cell::RefCell;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Mutex, OnceLock};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Duration;
 
 /// GPU module info (backend, vendor, renderer) once session.ping init_gpu has read it.
@@ -149,43 +152,17 @@ pub struct Settings {
     prefix: PathBuf,
     /// This session's admission priority (config.gpu_priority).
     priority: i32,
-    /// An external scheduler admitted this call: take no slot.
-    external: bool,
     /// config.gpu_slots_for_cpu_renders: renders that stay on the CPU queue like GPU ones.
     cpu_renders: bool,
     /// Free VRAM probe (MiB).
     probe: fn() -> Option<u64>,
+    /// This process's VRAM (MiB), for its reservation and stored peak.
+    used: fn() -> Option<u64>,
 }
 
 /// Admission settings for a command in this daemon, or None when its renders take no slot.
 pub fn settings(config: &BaConfig, gpu_engine: bool) -> Option<Settings> {
-    settings_for(config, gpu_engine, false).map(|mut s| {
-        s.external = externally_admitted();
-        s
-    })
-}
-
-thread_local! {
-    static CALL_ADMITTED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
-}
-
-/// Whether the current call was admitted by an external scheduler: the request said so
-/// ([`with_admitted`]) or this daemon's own environment sets BLENDER_AGENT_GPU_ADMITTED.
-fn externally_admitted() -> bool {
-    static DAEMON_ENV: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    CALL_ADMITTED.with(|c| c.get()) || *DAEMON_ENV.get_or_init(ba_protocol::env_gpu_admitted)
-}
-
-/// Run `f` (one request or job) with its `Request::gpu_admitted` flag.
-pub fn with_admitted<T>(admitted: bool, f: impl FnOnce() -> T) -> T {
-    struct Restore(bool);
-    impl Drop for Restore {
-        fn drop(&mut self) {
-            CALL_ADMITTED.with(|c| c.set(self.0));
-        }
-    }
-    let _restore = Restore(CALL_ADMITTED.with(|c| c.replace(admitted)));
-    f()
+    settings_for(config, gpu_engine, false)
 }
 
 /// [`settings`] for a daemon that is (`pool_worker`) or is not a pool worker: workers render
@@ -201,29 +178,110 @@ pub fn settings_for(config: &BaConfig, gpu_engine: bool, pool_worker: bool) -> O
         priority: SESSION
             .get()
             .map_or(0, |session| config.gpu_priority_of(session)),
-        external: false,
         cpu_renders: config.gpu_slots_for_cpu_renders,
         probe: gpu_slot::system_free_mib,
+        used: own_vram_mib,
     })
 }
 
-/// The waits in progress in this process, by the thread waiting: {position, queued,
-/// waiting_for, waited_ms, holders}, for session.ping and job views while the actor waits (a
-/// daemon has one actor thread, so one at most).
-static WAITING: Mutex<Vec<(std::thread::ThreadId, Value)>> = Mutex::new(Vec::new());
+/// The process VRAM (MiB) a render in this daemon is expected to reach before any render here
+/// was measured. Measured on the linux machine's NVIDIA card (driver 620): scene C (1080p
+/// Eevee) peaked at 1549 MiB and O5 at 2615 MiB in one daemon, and the psychoscript video's
+/// daemons held 2-3 GB after rendering; 3000 covers them.
+pub const DEFAULT_PEAK_MIB: u64 = 3000;
 
-/// The GPU wait this daemon is in right now ([`WAITING`]).
-pub fn waiting() -> Option<Value> {
-    let waits = WAITING.lock().unwrap_or_else(|e| e.into_inner());
-    waits.first().map(|(_, row)| row.clone())
+/// How often a holder reads its own VRAM while it renders (one NVML process-list call).
+const SAMPLE_EVERY: Duration = Duration::from_millis(250);
+
+/// The highest process VRAM (MiB) this daemon reached while holding a slot; 0 = none measured.
+/// The highest rather than the latest: Blender keeps a daemon's textures, shaders and batch
+/// caches between renders, and a lighter render after a heavy one would make the latest
+/// undersize the next heavy one; a daemon whose GPU caches were freed allocates up to its old
+/// peak again.
+static PEAK_MIB: AtomicU64 = AtomicU64::new(0);
+
+/// The process VRAM the next render here is expected to reach (MiB).
+pub fn expected_peak_mib() -> u64 {
+    match PEAK_MIB.load(Ordering::SeqCst) {
+        0 => DEFAULT_PEAK_MIB,
+        peak => peak,
+    }
 }
 
-fn set_waiting(value: Option<Value>) {
-    let me = std::thread::current().id();
+/// This process's VRAM on every GPU (MiB): 0 when NVML lists it nowhere, None without NVML.
+fn own_vram_mib() -> Option<u64> {
+    ba_supervisor::vram::process_vram_mib()
+        .map(|by_pid| by_pid.get(&std::process::id()).copied().unwrap_or(0))
+}
+
+/// While the slot is held, read this process's VRAM every [`SAMPLE_EVERY`]: raise the stored
+/// peak and lower the reservation to what the render may still allocate. One last reading after
+/// release catches a render shorter than a sample. Ends when the reservation is dropped.
+fn sample_while_held(
+    reservation: std::sync::Weak<gpu_slot::Reservation>,
+    peak: u64,
+    used: fn() -> Option<u64>,
+) {
+    let spawned = std::thread::Builder::new()
+        .name("gpu-vram-sampler".into())
+        .spawn(move || {
+            loop {
+                std::thread::sleep(SAMPLE_EVERY);
+                let held = reservation.upgrade();
+                if let Some(mib) = used() {
+                    PEAK_MIB.fetch_max(mib, Ordering::SeqCst);
+                    if let Some(held) = &held {
+                        held.update(peak.saturating_sub(mib));
+                    }
+                }
+                if held.is_none() {
+                    return;
+                }
+            }
+        });
+    if let Err(error) = spawned {
+        eprintln!("[blender-agent] warning: no VRAM sampler for this render: {error}");
+    }
+}
+
+/// One wait in progress: the thread waiting, when it started, and its last place in the queue
+/// ({position, queued, waiting_for, priority, holders}).
+struct Wait {
+    thread: std::thread::ThreadId,
+    started: std::time::Instant,
+    row: Value,
+}
+
+impl Wait {
+    /// The row with `waited_ms` as of now: the place changes only now and then, the time always.
+    fn now(&self) -> Value {
+        let mut row = self.row.clone();
+        row["waited_ms"] = json!(self.started.elapsed().as_millis() as u64);
+        row
+    }
+}
+
+/// The waits in progress in this process, for session.ping and job views while the actor waits
+/// (a daemon has one actor thread, so one at most).
+static WAITING: Mutex<Vec<Wait>> = Mutex::new(Vec::new());
+
+/// The GPU wait this daemon is in right now ([`WAITING`]), with `waited_ms` up to date.
+pub fn waiting() -> Option<Value> {
+    let waits = WAITING.lock().unwrap_or_else(|e| e.into_inner());
+    waits.first().map(Wait::now)
+}
+
+/// Publish (or with None, end) the current thread's wait, which began at `started`.
+fn set_waiting(started: std::time::Instant, row: Option<Value>) {
+    let thread = std::thread::current().id();
     let mut waits = WAITING.lock().unwrap_or_else(|e| e.into_inner());
-    waits.retain(|(thread, _)| *thread != me);
-    if let Some(row) = value {
-        waits.push((me, row));
+    waits.retain(|wait| wait.thread != thread);
+    if let Some(row) = row {
+        waits.push(Wait {
+            thread,
+            started,
+            row,
+        });
     }
 }
 
@@ -238,8 +296,6 @@ struct Scope {
     held: Option<Admission>,
     waited: Duration,
     report: Option<Map<String, Value>>,
-    /// An external scheduler admitted this call: it needs no slot at all.
-    external_admitted: bool,
 }
 
 thread_local! {
@@ -321,7 +377,6 @@ pub fn run_command(
             held: None,
             waited: Duration::ZERO,
             report: None,
-            external_admitted: false,
         })
     });
     let guard = ScopeGuard;
@@ -384,40 +439,22 @@ pub fn release_slot() {
 /// Take a GPU slot for the rest of the current command, queueing until one is free.
 pub fn acquire() -> Result<(), CommandError> {
     let pending = SCOPE.with(|s| match s.borrow().as_ref() {
-        // A slot in hand covers the command's renders until [`release_slot`]; an external
-        // admission covers the whole call. A render after a release queues again rather than
-        // rendering unadmitted.
-        Some(scope) if scope.held.is_none() && !scope.external_admitted => scope.settings.clone(),
+        // A slot in hand covers the command's renders until [`release_slot`]. A render after a
+        // release queues again rather than rendering unadmitted.
+        Some(scope) if scope.held.is_none() => scope.settings.clone(),
         _ => None,
     });
     let Some(settings) = pending else {
         return Ok(());
     };
-    if settings.external {
-        let report = json!({
-            "mode": "external",
-            "slot": null,
-            "slots": settings.slots,
-            "lock": null,
-            "waited_for": null,
-            "min_free_mib": settings.min_free_mib,
-            "free_vram_mib": null,
-            "vram_check": "off",
-            "warnings": [],
-        });
-        SCOPE.with(|s| {
-            if let (Some(scope), Value::Object(report)) = (s.borrow_mut().as_mut(), report) {
-                scope.report = Some(report);
-                scope.external_admitted = true;
-            }
-        });
-        return Ok(());
-    }
     let mut request = SlotRequest::new(settings.slots, settings.min_free_mib, &settings.prefix);
     request.holder = SESSION.get().cloned();
     request.holder_lock = LIFE_LOCK.get().cloned();
     request.priority = settings.priority;
     request.refresh = Some(live_admission);
+    // What this render may still allocate: the expected peak minus what this process holds.
+    let peak = expected_peak_mib();
+    request.expected_mib = peak.saturating_sub((settings.used)().unwrap_or(0));
     let mut probe = settings.probe;
     let started = std::time::Instant::now();
     let meter = METER.with(|m| m.borrow().clone());
@@ -426,15 +463,14 @@ pub fn acquire() -> Result<(), CommandError> {
     }
     let mut waited = false;
     let result = gpu_slot::acquire(&request, &mut probe, cmd_jobs::is_cancelled, |waiting| {
-        let row = note_wait(waiting, &settings, started.elapsed());
-        set_waiting(Some(row));
+        set_waiting(started, Some(note_wait(waiting, &settings)));
         cmd_jobs::stage("gpu_wait");
         waited = true;
     });
     if let Some(meter) = &meter {
         meter.end();
     }
-    set_waiting(None);
+    set_waiting(started, None);
     let admission = match result {
         // Admitted after a wait: the job runs again, and says so.
         Ok(admission) => {
@@ -458,16 +494,20 @@ pub fn acquire() -> Result<(), CommandError> {
         warnings.push(json!({"code": "VRAM_UNKNOWN", "message": message}));
     }
     let report = json!({
-        "mode": "slot",
         "slot": admission.slot.index,
         "slots": admission.slots,
         "lock": admission.slot.path,
         "waited_for": admission.waited_for.map(|r| r.as_str()),
         "min_free_mib": settings.min_free_mib,
         "free_vram_mib": admission.free_mib,
+        "reserved_mib": admission.reservation.as_ref().map(|_| request.expected_mib),
+        "others_reserved_mib": admission.others_reserved_mib,
         "vram_check": admission.vram_check.as_str(),
         "warnings": warnings,
     });
+    if let Some(reservation) = &admission.reservation {
+        sample_while_held(Arc::downgrade(reservation), peak, settings.used);
+    }
     SCOPE.with(|s| {
         if let Some(scope) = s.borrow_mut().as_mut() {
             scope.waited += admission.waited;
@@ -591,7 +631,7 @@ fn holders_text(rows: &[Value]) -> String {
 
 /// Log where a waiting render stands (its place in the queue, or the VRAM it waits for) and who
 /// holds the slots, and return that as the `gpu_queue` row session.ping and job views show.
-fn note_wait(waiting: gpu_slot::Waiting, settings: &Settings, waited: Duration) -> Value {
+fn note_wait(waiting: gpu_slot::Waiting, settings: &Settings) -> Value {
     let held = holders(settings, false);
     let who = if held.is_empty() {
         "no holder recorded".to_string()
@@ -604,8 +644,8 @@ fn note_wait(waiting: gpu_slot::Waiting, settings: &Settings, waited: Duration) 
             waiting.position, waiting.queued, settings.priority, settings.slots
         ),
         gpu_slot::WaitReason::Vram => format!(
-            "holding a slot, waiting for {} MiB free VRAM (config.gpu_min_free_mib)",
-            settings.min_free_mib
+            "first in the queue at {} of {}, waiting until {} MiB of VRAM stay free beyond the running renders' reservations (config.gpu_min_free_mib)",
+            waiting.position, waiting.queued, settings.min_free_mib
         ),
     };
     eprintln!(
@@ -617,7 +657,6 @@ fn note_wait(waiting: gpu_slot::Waiting, settings: &Settings, waited: Duration) 
         "position": waiting.position,
         "queued": waiting.queued,
         "priority": settings.priority,
-        "waited_ms": waited.as_millis() as u64,
         "holders": held,
     })
 }
@@ -739,7 +778,7 @@ mod tests {
             },
         )
         .unwrap();
-        assert_eq!(queued["gpu_slot"]["mode"], "slot", "{queued}");
+        assert_eq!(queued["gpu_slot"]["slot"], 1, "{queued}");
         // Without it, nobody is asked to queue.
         let (settings, _tmp4) = test_settings("skip-cpu-noqueue", 1);
         run_command(Some(settings), || {
@@ -770,42 +809,73 @@ mod tests {
             min_free_mib: 0,
             prefix: dir.join("slot"),
             priority: 0,
-            external: false,
             cpu_renders: false,
             probe: || None,
+            used: || None,
         };
         (settings, Tmp(dir))
     }
 
+    /// The reservations in a slot prefix's queue directory, as other processes read them (MiB).
+    fn reserved_in(prefix: &std::path::Path) -> Vec<u64> {
+        std::fs::read_dir(gpu_slot::queue_dir(prefix))
+            .unwrap()
+            .filter_map(Result::ok)
+            .filter(|e| e.file_name().to_string_lossy().ends_with(".reserve"))
+            .map(|e| {
+                std::fs::read_to_string(e.path())
+                    .unwrap()
+                    .trim()
+                    .parse()
+                    .unwrap()
+            })
+            .collect()
+    }
+
+    static USED: AtomicU64 = AtomicU64::new(0);
+
+    /// A first render reserves the default peak minus what the process holds; growing past it
+    /// raises the stored peak (its reservation falls to nothing), and the next render here
+    /// expects the new peak.
     #[test]
-    fn externally_admitted_calls_take_no_slot() {
-        let (base, _dir) = test_settings("external", 1);
+    fn a_render_past_its_reservation_raises_the_stored_peak() {
+        let (base, _dir) = test_settings("peak", 2);
         let s = Settings {
-            external: true,
+            min_free_mib: 4000,
+            probe: || Some(10_000),
+            used: || Some(USED.load(Ordering::SeqCst)),
             ..base
         };
         let prefix = s.prefix.clone();
-        let _other = gpu_slot::try_acquire(&prefix, 1).unwrap().unwrap();
+        assert_eq!(
+            expected_peak_mib(),
+            DEFAULT_PEAK_MIB,
+            "nothing measured yet"
+        );
+        USED.store(500, Ordering::SeqCst);
+        let grown = DEFAULT_PEAK_MIB + 2000;
         let result = run_command(Some(s), || {
             acquire()?;
-            acquire()?;
+            assert_eq!(reserved_in(&prefix), [DEFAULT_PEAK_MIB - 500]);
+            USED.store(grown, Ordering::SeqCst);
+            let deadline = std::time::Instant::now() + Duration::from_secs(5);
+            while expected_peak_mib() != grown || reserved_in(&prefix) != [0] {
+                assert!(
+                    std::time::Instant::now() < deadline,
+                    "the peak was not raised"
+                );
+                std::thread::sleep(Duration::from_millis(20));
+            }
             Ok(json!({}))
         })
         .unwrap();
-        assert_eq!(result["gpu_slot"]["mode"], "external", "{result}");
-        assert_eq!(result["gpu_slot"]["slot"], Value::Null);
-        assert_eq!(result["gpu_wait_ms"], 0.0);
-    }
-
-    #[test]
-    fn with_admitted_scopes_the_request_flag() {
-        assert!(!CALL_ADMITTED.with(|c| c.get()));
-        with_admitted(true, || {
-            assert!(externally_admitted());
-            with_admitted(false, || assert!(!CALL_ADMITTED.with(|c| c.get())));
-            assert!(CALL_ADMITTED.with(|c| c.get()));
-        });
-        assert!(!CALL_ADMITTED.with(|c| c.get()));
+        assert_eq!(result["gpu_slot"]["reserved_mib"], DEFAULT_PEAK_MIB - 500);
+        assert_eq!(result["gpu_slot"]["vram_check"], "ok");
+        assert!(reserved_in(&prefix).is_empty(), "released with the slot");
+        // A lighter reading afterwards keeps the highest peak.
+        USED.store(1000, Ordering::SeqCst);
+        PEAK_MIB.fetch_max(1000, Ordering::SeqCst);
+        assert_eq!(expected_peak_mib(), grown);
     }
 
     #[test]
@@ -859,7 +929,7 @@ mod tests {
         })
         .unwrap();
         assert_eq!(result["path"], "/x.png");
-        assert_eq!(result["gpu_slot"]["mode"], "slot");
+        assert!(result["gpu_slot"]["slot"].is_u64(), "{result}");
         assert_eq!(result["gpu_slot"]["slot"], 1);
         assert_eq!(result["gpu_slot"]["slots"], 1);
         assert_eq!(result["gpu_slot"]["vram_check"], "off");
@@ -963,11 +1033,8 @@ mod tests {
             let deadline = std::time::Instant::now() + Duration::from_secs(5);
             // Other tests in this process wait too: look for this one's holder.
             let seen = loop {
-                let found = WAITING
-                    .lock()
-                    .unwrap()
-                    .iter()
-                    .map(|(_, row)| row.clone())
+                let found = waits()
+                    .into_iter()
                     .find(|row| row["holders"][0]["session_id"] == "shots-a");
                 if let Some(row) = found {
                     break row;
@@ -991,6 +1058,55 @@ mod tests {
             "{row}"
         );
         assert_eq!(row["holders"][0]["session_id"], "shots-a", "{row}");
+    }
+
+    /// Every wait in this process as session.ping would show it (tests run several at once).
+    fn waits() -> Vec<Value> {
+        WAITING.lock().unwrap().iter().map(Wait::now).collect()
+    }
+
+    /// waited_ms counts the whole wait as it goes, also while the place in the queue stays the
+    /// same (it was the time of the last change of place, so 0 for a request first in line).
+    #[test]
+    fn waited_ms_grows_while_the_place_in_the_queue_stays() {
+        let (s, _dir) = test_settings("waited", 1);
+        let other = gpu_slot::try_acquire_as(&s.prefix, 1, Some("shots-w"), None)
+            .unwrap()
+            .unwrap();
+        let watcher = std::thread::spawn(move || {
+            let mine = || {
+                waits()
+                    .into_iter()
+                    .find(|row| row["holders"][0]["session_id"] == "shots-w")
+            };
+            let deadline = std::time::Instant::now() + Duration::from_secs(5);
+            let first = loop {
+                if let Some(row) = mine() {
+                    break row;
+                }
+                assert!(std::time::Instant::now() < deadline, "no wait published");
+                std::thread::sleep(Duration::from_millis(5));
+            };
+            std::thread::sleep(Duration::from_millis(300));
+            let later = mine().expect("still waiting");
+            drop(other);
+            (first, later)
+        });
+        run_command(Some(s), || {
+            acquire()?;
+            Ok(json!({}))
+        })
+        .unwrap();
+        let (first, later) = watcher.join().unwrap();
+        assert_eq!(first["position"], later["position"], "{first} {later}");
+        let (a, b) = (
+            first["waited_ms"].as_u64().unwrap(),
+            later["waited_ms"].as_u64().unwrap(),
+        );
+        assert!(
+            b >= a + 300,
+            "waited_ms {a} then {b} after 300 ms in the same place"
+        );
     }
 
     /// A synchronous request whose client disconnects stops waiting and takes no slot.
