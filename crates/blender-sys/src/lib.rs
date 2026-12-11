@@ -124,6 +124,7 @@ unsafe extern "C" {
     pub fn ba_free_string(s: *mut c_char);
     pub fn ba_free_bytes(buf: *mut u8);
     pub fn ba_gpu_info_json(out_json: *mut *mut c_char) -> c_int;
+    pub fn ba_gpu_release() -> c_int;
     pub fn ba_tempdir_session(out_path: *mut *mut c_char) -> c_int;
     pub fn ba_app_json(out_json: *mut *mut c_char) -> c_int;
     pub fn ba_app_set(name: *const c_char, value_json: *const c_char) -> c_int;
@@ -463,6 +464,13 @@ impl BlenderEngine {
         let mut out: *mut c_char = std::ptr::null_mut();
         check(unsafe { ba_gpu_info_json(&mut out) })?;
         Ok(unsafe { take_owned_string(out) })
+    }
+
+    /// Give back the GPU memory kept for the next render (the persistent render engine with its
+    /// render depsgraph, image GPU textures) and wait until Vulkan has returned it; the scene,
+    /// the GPU context and compiled shaders stay. The next render rebuilds what it needs.
+    pub fn gpu_release(&self) -> Result<()> {
+        check(unsafe { ba_gpu_release() })
     }
 
     /// Blender's session temp directory (bpy.app.tempdir), which dropping the engine removes.

@@ -11,7 +11,9 @@ const GPU_INFO: &str = r#"{
         "reason": {"type": "string", "description": "Why the session has the GPU or not, e.g. 'config gpu=false', 'env BAKU_GPU=0', 'config gpu=auto: no usable GPU device', 'init failed: ...'. Present whenever the daemon recorded it (always for ba-daemon)."},
         "cycles_kernels": {"type": "string", "enum": ["compiling", "ready", "failed"], "description": "Metal only: the Cycles kernels GPU renders load, compiled in the background from session start into Cycles' own cache. A cold cache (a new machine, macOS update or Blender version) takes minutes, once; a GPU render started while compiling waits for the same compile. Absent when there is nothing to compile."},
         "vendor": {"type": "string", "description": "Present once the GPU module is initialised."},
-        "renderer": {"type": "string", "description": "Present once the GPU module is initialised."}
+        "renderer": {"type": "string", "description": "Present once the GPU module is initialised."},
+        "vram_mib": {"type": "integer", "description": "VRAM this daemon's process holds now, read from the NVIDIA driver (NVML). Absent where it cannot be read (no NVIDIA driver)."},
+        "released": {"type": "object", "description": "The last time this daemon gave back the GPU render data its renders keep (render engine, its scene data on the GPU, image textures; the scene stays): only while idle, never inside a command, and only when a render elsewhere waited for VRAM it would free, the longest-idle daemon first. The next render here rebuilds it. Absent until it happens.", "properties": {"at_ms": {"type": "integer", "description": "When, in ms since the Unix epoch."}, "freed_mib": {"type": ["integer", "null"], "description": "VRAM given back; null where it cannot be measured."}, "ms": {"type": "number", "description": "How long the release took."}, "missing_mib": {"type": "integer", "description": "The VRAM the waiting render still missed (by the admission test)."}}}
     },
     "required": ["enabled", "backend", "cycles_device"]
 }"#;

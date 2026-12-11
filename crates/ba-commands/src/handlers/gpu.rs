@@ -33,6 +33,10 @@
 //! reservation as the process allocates and raises the stored peak. Idle daemons reserve
 //! nothing; what they hold is already missing from the card's free VRAM. A session's pool
 //! workers are separate processes and are not sampled.
+//! After a GPU render the daemon keeps its render data for the next one ([`holds_render_data`]).
+//! It gives it back only when idle and a request elsewhere waits for VRAM that this would free
+//! ([`vram_pressure`], the admission test itself); ba-daemon decides when, this module reports
+//! it ([`note_release`]: `released` in [`state`]).
 //! A synchronous request that waits holds the session's actor meanwhile (config.set and scene
 //! commands queue behind it; session.ping and config.get still answer). Results of commands that
 //! took a slot get `gpu_wait_ms` and a `gpu_slot` object.
@@ -97,7 +101,9 @@ pub fn remember_init_error(message: impl Into<String>) {
 /// "failed" when init_gpu could not initialise it, then as Blender reports it with vendor and
 /// renderer) and cycles_device, the Cycles compute device type this session renders with (CPU
 /// when it has none, which costs only CPU time and takes no GPU slot). reason says why (always
-/// when there is no usable GPU or no compute device). `compact` keeps enabled, backend,
+/// when there is no usable GPU or no compute device), vram_mib the VRAM this process holds (NVML),
+/// released the last time it gave its render data back under VRAM pressure (at_ms, freed_mib,
+/// ms, missing_mib). `compact` keeps enabled, backend,
 /// renderer, cycles_device and a GPU-free reason.
 pub fn state(enabled: bool, compact: bool) -> Value {
     let cycles_device = super::render::last_cycles_device().unwrap_or_else(|| "CPU".into());
@@ -138,6 +144,14 @@ pub fn state(enabled: bool, compact: bool) -> Value {
     }
     if !compact && let Some(reason) = reason {
         out.insert("reason".into(), json!(reason));
+    }
+    if !compact {
+        if let Some(mib) = own_vram_mib() {
+            out.insert("vram_mib".into(), json!(mib));
+        }
+        if let Some(released) = RELEASED.lock().unwrap_or_else(|e| e.into_inner()).clone() {
+            out.insert("released".into(), released);
+        }
     }
     let Some(Value::Object(info)) = GPU_INFO.get() else {
         out.insert("backend".into(), json!("lazy"));
@@ -310,6 +324,48 @@ thread_local! {
 }
 
 static VRAM_UNKNOWN_WARNED: AtomicBool = AtomicBool::new(false);
+
+/// A GPU render was admitted here since the daemon last gave its render data back.
+static HOLDS_RENDER_DATA: AtomicBool = AtomicBool::new(false);
+
+/// The last time this daemon gave its GPU render data back, for [`state`].
+static RELEASED: Mutex<Option<Value>> = Mutex::new(None);
+
+/// Whether this daemon keeps GPU render data from an earlier render (until it gives it back).
+pub fn holds_render_data() -> bool {
+    HOLDS_RENDER_DATA.load(Ordering::SeqCst)
+}
+
+/// The most VRAM (MiB) a request waiting for VRAM in this daemon's GPU queue still misses, by
+/// the admission test itself (`gpu_slot::vram_pressure`); None when nobody waits for VRAM, the
+/// daemon takes no GPU slots, or the card cannot be read.
+pub fn vram_pressure(config: &BaConfig) -> Option<u64> {
+    let settings = settings(config, true)?;
+    let mut probe = settings.probe;
+    gpu_slot::vram_pressure(&settings.prefix, &mut probe)
+        .ok()
+        .flatten()
+}
+
+/// Record that this daemon gave its render data back: `freed_mib` of VRAM (None when it
+/// cannot be measured) in `ms`, while a request waited for `missing_mib`.
+pub fn note_release(freed_mib: Option<u64>, ms: f64, missing_mib: u64) {
+    HOLDS_RENDER_DATA.store(false, Ordering::SeqCst);
+    let at_ms = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| d.as_millis() as u64);
+    *RELEASED.lock().unwrap_or_else(|e| e.into_inner()) = Some(json!({
+        "at_ms": at_ms,
+        "freed_mib": freed_mib,
+        "ms": (ms * 100.0).round() / 100.0,
+        "missing_mib": missing_mib,
+    }));
+}
+
+/// This process's VRAM (MiB): 0 when NVML lists it nowhere, None without NVML.
+pub fn process_vram_mib() -> Option<u64> {
+    own_vram_mib()
+}
 
 /// How long the commands of one run (a script) waited for GPU admission, slot and VRAM, a wait in
 /// progress included: what a run's budget leaves out. Readable from any thread.
@@ -515,6 +571,7 @@ pub fn acquire() -> Result<(), CommandError> {
     if let Some(reservation) = &admission.reservation {
         sample_while_held(Arc::downgrade(reservation), peak, settings.used);
     }
+    HOLDS_RENDER_DATA.store(true, Ordering::SeqCst);
     SCOPE.with(|s| {
         if let Some(scope) = s.borrow_mut().as_mut() {
             scope.waited += admission.waited;
