@@ -23,8 +23,8 @@ pub use framing::{
     write_frame, write_frame_with_limit,
 };
 pub use messages::{
-    ENV_GPU_ADMITTED, JobStatus, PROTOCOL_VERSION, ProgressEvent, Request, Response,
-    env_gpu_admitted,
+    ENV_GPU_ADMITTED, JobStatus, KEEPALIVE_INTERVAL, PROTOCOL_VERSION, ProgressEvent, Request,
+    Response, SILENCE_LIMIT, env_gpu_admitted, keepalive,
 };
 pub use shm::{
     MeshBuffers, ShmError, mesh_shm_path, read_mesh_shm, remove_mesh_shm, scratch_dir,

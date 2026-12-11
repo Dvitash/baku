@@ -2,7 +2,7 @@
 
 use crate::error::CliError;
 use ba_protocol::transport::{self, Stream};
-use ba_protocol::{Request, Response, write_frame};
+use ba_protocol::{Request, Response, SILENCE_LIMIT, write_frame};
 use serde_json::Value;
 use std::io;
 use std::path::Path;
@@ -13,7 +13,7 @@ pub struct Client {
 }
 
 impl Client {
-    pub fn connect(path: &Path, timeout: Duration) -> Result<Self, CliError> {
+    pub fn connect(path: &Path) -> Result<Self, CliError> {
         let stream = transport::connect(path).map_err(|error| {
             CliError::connection(format!(
                 "cannot connect to daemon socket {}: {error}",
@@ -24,34 +24,42 @@ impl Client {
             )
             .with_details(serde_json::json!({ "socket": path.display().to_string() }))
         })?;
-        let _ = stream.set_read_timeout(Some(timeout));
-        let _ = stream.set_write_timeout(Some(timeout));
         Ok(Self { stream })
     }
 
-    pub fn call(&mut self, request: &Request, timeout: Duration) -> Result<Response, CliError> {
-        self.exchange(request, timeout)
-            .map_err(CallError::into_error)
+    pub fn call(&mut self, request: &Request) -> Result<Response, CliError> {
+        self.exchange(request).map_err(CallError::into_error)
     }
 
-    /// Like call, but tells apart a request that never reached the daemon from
-    /// one whose connection dropped before any reply.
-    pub fn exchange(
+    /// Like call, but tells apart a request that never reached the daemon from one whose
+    /// connection dropped, or whose daemon went silent, before any reply.
+    pub fn exchange(&mut self, request: &Request) -> Result<Response, CallError> {
+        self.exchange_within(request, SILENCE_LIMIT)
+    }
+
+    /// [`Self::exchange`], taking the daemon for stopped after `silence` without a frame.
+    fn exchange_within(
         &mut self,
         request: &Request,
-        timeout: Duration,
+        silence: Duration,
     ) -> Result<Response, CallError> {
-        let _ = self.stream.set_read_timeout(Some(timeout));
-        let _ = self.stream.set_write_timeout(Some(timeout));
+        let _ = self.stream.set_read_timeout(Some(silence));
+        let _ = self.stream.set_write_timeout(Some(silence));
         if let Err(error) = write_frame(&mut self.stream, request) {
             return Err(match error.kind() {
                 io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut => {
-                    CallError::Failed(io_error(error))
+                    CallError::Silent(silent(silence, false))
                 }
                 _ => CallError::Unsent(io_error(error)),
             });
         }
-        match Response::read(&mut self.stream, &mut |_| {}) {
+        let mut reader = Heard {
+            stream: &mut self.stream,
+            any: false,
+        };
+        let read = Response::read(&mut reader, &mut |_| {});
+        let heard = reader.any;
+        match read {
             Ok(Some(response)) => Ok(response),
             Ok(None) => Err(CallError::NoReply(
                 CliError::connection("daemon closed the socket before responding")
@@ -68,8 +76,30 @@ impl Client {
             {
                 Err(CallError::NoReply(io_error(error)))
             }
+            Err(error)
+                if matches!(
+                    error.kind(),
+                    io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut
+                ) =>
+            {
+                Err(CallError::Silent(silent(silence, heard)))
+            }
             Err(error) => Err(CallError::Failed(io_error(error))),
         }
+    }
+}
+
+/// The reply stream, noting whether the daemon sent anything (a keepalive counts).
+struct Heard<'a> {
+    stream: &'a mut Stream,
+    any: bool,
+}
+
+impl io::Read for Heard<'_> {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        let n = self.stream.read(buf)?;
+        self.any |= n > 0;
+        Ok(n)
     }
 }
 
@@ -81,26 +111,40 @@ pub enum CallError {
     /// The request was written but the connection was reset or closed before any
     /// reply: the daemon may or may not have run it.
     NoReply(CliError),
-    /// Anything else (timeouts, malformed replies).
+    /// The daemon sent nothing for [`SILENCE_LIMIT`], not even a keepalive: it stopped (hung,
+    /// killed, or the socket is half-dead). The command may or may not have run.
+    Silent(CliError),
+    /// Anything else (malformed replies).
     Failed(CliError),
 }
 
 impl CallError {
     pub fn into_error(self) -> CliError {
         match self {
-            Self::Unsent(error) | Self::NoReply(error) | Self::Failed(error) => error,
+            Self::Unsent(error)
+            | Self::NoReply(error)
+            | Self::Silent(error)
+            | Self::Failed(error) => error,
         }
     }
 }
 
+/// The daemon sent no frame for `silence`; `heard`: it had sent keepalives on this request.
+fn silent(silence: Duration, heard: bool) -> CliError {
+    let when = if heard {
+        "after sending keepalives"
+    } else {
+        "without a keepalive"
+    };
+    CliError::connection(format!(
+        "the daemon stopped responding: nothing for {} s {when}",
+        silence.as_secs()
+    ))
+    .with_details(serde_json::json!({ "silent_ms": silence.as_millis() as u64 }))
+}
+
 fn io_error(error: io::Error) -> CliError {
-    match error.kind() {
-        io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut => CliError::timeout(format!(
-            "timed out waiting for the daemon: {error}"
-        ))
-        .with_hint("Raise --timeout (ms) or check whether a long render is blocking the session."),
-        _ => CliError::connection(format!("socket I/O error: {error}")),
-    }
+    CliError::connection(format!("socket I/O error: {error}"))
 }
 
 /// True when something is listening on the socket right now.
@@ -115,8 +159,6 @@ pub fn ping_once(socket: &Path, token: Option<&str>, timeout: Duration) -> bool 
     let Ok(stream) = transport::connect(socket) else {
         return false;
     };
-    let _ = stream.set_read_timeout(Some(timeout));
-    let _ = stream.set_write_timeout(Some(timeout));
     let mut client = Client { stream };
     let request = Request {
         id: Some("probe".to_string()),
@@ -124,8 +166,9 @@ pub fn ping_once(socket: &Path, token: Option<&str>, timeout: Duration) -> bool 
         params: Value::Object(serde_json::Map::new()),
         token: token.map(|value| value.to_string()),
         gpu_admitted: false,
+        protocol: ba_protocol::PROTOCOL_VERSION,
     };
-    matches!(client.call(&request, timeout), Ok(response) if response.ok)
+    matches!(client.exchange_within(&request, timeout), Ok(response) if response.ok)
 }
 
 /// Connect, send one request, read one response, disconnect.
@@ -135,15 +178,15 @@ pub fn call_once(
     token: Option<&str>,
     cmd: &str,
     params: Value,
-    timeout: Duration,
 ) -> Result<Response, CliError> {
-    let mut client = Client::connect(socket, timeout)?;
+    let mut client = Client::connect(socket)?;
     let request = Request {
         id: Some("cli".to_string()),
         cmd: cmd.to_string(),
         params,
         token: token.map(|value| value.to_string()),
         gpu_admitted: ba_protocol::env_gpu_admitted(),
+        protocol: ba_protocol::PROTOCOL_VERSION,
     };
-    client.call(&request, timeout)
+    client.call(&request)
 }

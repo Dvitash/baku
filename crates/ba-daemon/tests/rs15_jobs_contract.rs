@@ -12,7 +12,7 @@
 //! test's main thread and the scenario drives it from one helper thread.
 
 use ba_daemon::ServerOptions;
-use ba_protocol::{ErrorCode, Request, Response, read_frame, write_frame};
+use ba_protocol::{ErrorCode, Request, Response, write_frame};
 use ba_spec::SpecRegistry;
 use serde_json::{Value, json};
 use std::fs;
@@ -79,12 +79,12 @@ impl Client {
             params,
             token: Some(TOKEN.to_string()),
             gpu_admitted: false,
+            protocol: ba_protocol::PROTOCOL_VERSION,
         };
         write_frame(&mut self.stream, &request).expect("write request");
-        let value: Value = read_frame(&mut self.stream)
+        Response::read(&mut self.stream, &mut |_| {})
             .expect("read response frame")
-            .expect("daemon closed the connection");
-        serde_json::from_value(value).expect("response decodes")
+            .expect("daemon closed the connection")
     }
 }
 

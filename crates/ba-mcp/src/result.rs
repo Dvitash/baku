@@ -79,7 +79,8 @@ pub fn daemon_stale(daemon: Option<&str>, cli: &str, session: &str) -> Option<Va
         "daemon": daemon.unwrap_or("unknown"),
         "cli": cli,
         "hint": format!(
-            "Session '{session}' is running an older daemon build; save and run: ba daemon restart --session {session}"
+            "Session '{session}' runs daemon build {}, this client is build {cli}; restart the older one: the daemon (save, then ba daemon restart --session {session}) or this ba CLI / MCP server.",
+            daemon.unwrap_or("unknown")
         ),
     }))
 }

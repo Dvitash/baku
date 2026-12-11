@@ -1037,8 +1037,6 @@ struct RefGlobals {
     runtime_dir: Option<String>,
     pretty: bool,
     no_start: bool,
-    /// None: not given, so the environment's default.
-    timeout_ms: Option<u64>,
 }
 
 fn globals_of(parsed: &Parsed) -> RefGlobals {
@@ -1051,7 +1049,6 @@ fn globals_of(parsed: &Parsed) -> RefGlobals {
         runtime_dir: path(&g.runtime_dir),
         pretty: g.pretty,
         no_start: g.no_start,
-        timeout_ms: Some(g.timeout_ms),
     }
 }
 
@@ -1106,21 +1103,6 @@ fn value_unit(src: &mut ChoiceSource, name: &str, value: &str) -> Draw<Vec<Strin
     }
 }
 
-fn timeout_text(src: &mut ChoiceSource, ms: u64) -> Draw<String> {
-    let text = match below(src, 3)? {
-        0 => ms.to_string(),
-        1 => format!("{ms}ms"),
-        _ if ms.is_multiple_of(1000) => format!("{}s", ms / 1000),
-        _ if ms % 1000 == 500 => format!("{}.5s", ms / 1000),
-        _ => ms.to_string(),
-    };
-    Ok(if one_in(src, 6)? {
-        format!(" {text} ")
-    } else {
-        text
-    })
-}
-
 fn gen_globals(src: &mut ChoiceSource) -> Draw<(Vec<Vec<String>>, RefGlobals)> {
     let mut units = Vec::new();
     let mut g = RefGlobals::default();
@@ -1143,22 +1125,6 @@ fn gen_globals(src: &mut ChoiceSource) -> Draw<(Vec<Vec<String>>, RefGlobals)> {
             _ => &mut g.runtime_dir,
         };
         *slot = Some(value);
-    }
-    if one_in(src, 2)? {
-        let mut ms = int_in(src, 1, 10_000_000)? as u64;
-        if one_in(src, 2)? {
-            ms = (ms / 500).max(1) * 500;
-        }
-        let first = timeout_text(src, ms)?;
-        units.push(if one_in(src, 2)? {
-            vec!["--timeout".into(), first]
-        } else {
-            vec![format!("--timeout={first}")]
-        });
-        if one_in(src, 4)? {
-            units.push(vec![format!("--timeout={}", timeout_text(src, ms)?)]);
-        }
-        g.timeout_ms = Some(ms);
     }
     for (name, short) in [("pretty", Some("-p")), ("no-start", None)] {
         if !one_in(src, 2)? {
@@ -1204,7 +1170,7 @@ const PAYLOADS: &[&str] = &[
     "-p",
     "--pretty",
     "--",
-    "--timeout=5",
+    "--k=5",
     "@x.json",
     "-",
     "--no-start",
@@ -1216,7 +1182,7 @@ const TAIL: &[&str] = &[
     "--pretty",
     "--no-start",
     "--",
-    "--timeout=1",
+    "--k=1",
     "--json",
 ];
 
@@ -1350,17 +1316,13 @@ fn p_cli_1_global_flags_at_any_position() {
         let bare = case.argv(&[]);
         let parsed = args::parse(&argv);
         let parsed_front = args::parse(&front);
-        let default_timeout = args::parse(&bare).map(|p| p.globals.timeout_ms);
-        let (Ok(parsed), Ok(parsed_front), Ok(default_timeout)) =
-            (parsed, parsed_front, default_timeout)
+        let (Ok(parsed), Ok(parsed_front), Ok(_)) = (parsed, parsed_front, args::parse(&bare))
         else {
             prop_assert!(false, "{argv:?} or {front:?} or {bare:?} failed to parse");
             return;
         };
         prop_assert_eq!(inv_of(&parsed.invocation), case.invocation.clone());
-        let mut expected = case.expected.clone();
-        expected.timeout_ms = Some(expected.timeout_ms.unwrap_or(default_timeout));
-        prop_assert_eq!(globals_of(&parsed), expected);
+        prop_assert_eq!(globals_of(&parsed), case.expected.clone());
         prop_assert_eq!(format!("{parsed:?}"), format!("{parsed_front:?}"));
     })
     .check();
@@ -1985,14 +1947,10 @@ const ATOMS: &[&str] = &[
     "--socket",
     "--token",
     "--runtime-dir",
-    "--timeout",
     "--pretty",
     "-p",
     "--no-start",
     "--session=",
-    "--timeout=0",
-    "--timeout=-1",
-    "--timeout=abc",
     "--timeout=5s",
     "--pretty=maybe",
     "--no-start=1",
@@ -2219,19 +2177,17 @@ fn bad_case() -> Gen<BadCase> {
                 parse_error("conflicting global values", argv)
             }
             1 => {
-                let a = int_in(src, 1, 1_000_000)?;
-                let b = a + int_in(src, 1, 1000)?;
-                let mut argv = global_unit(src, "timeout", &format!("{a}ms"))?;
-                argv.extend(core);
-                argv.extend(global_unit(src, "timeout", &b.to_string())?);
-                parse_error("conflicting --timeout", argv)
+                // The client wait is no flag: --timeout before a command is an unknown flag.
+                let unit = if one_in(src, 2)? {
+                    vec!["--timeout".to_string(), "5s".to_string()]
+                } else {
+                    vec!["--timeout=5s".to_string()]
+                };
+                parse_error("unknown global flag --timeout", [unit, core].concat())
             }
             2 => {
                 let mut argv = core;
-                let name = pick(
-                    src,
-                    &["session", "socket", "token", "runtime-dir", "timeout"],
-                )?;
+                let name = pick(src, &["session", "socket", "token", "runtime-dir"])?;
                 argv.push(format!("--{name}"));
                 at(name, parse_error("global flag without a value", argv))
             }
@@ -2254,17 +2210,12 @@ fn bad_case() -> Gen<BadCase> {
                 )
             }
             5 => {
-                let bad = pick(
-                    src,
-                    &[
-                        "abc", "0", "-5", "1x", "", "inf", "NaN", "0ms", "-0.5s", "s",
-                    ],
-                )?;
+                let name = pick(src, &["session", "socket", "runtime-dir"])?;
                 at(
-                    "timeout",
+                    name,
                     parse_error(
-                        "bad --timeout",
-                        [global_unit(src, "timeout", bad)?, core].concat(),
+                        "empty global value",
+                        [global_unit(src, name, "")?, core].concat(),
                     ),
                 )
             }

@@ -726,7 +726,6 @@ impl Mcp {
             // An explicit socket never autostarts; be explicit so a vanished daemon can never
             // make the child spawn a second one.
             .env("BLENDER_AGENT_MCP_AUTOSTART", "0")
-            .env("BLENDER_AGENT_MCP_TIMEOUT_MS", "60000")
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::null());
@@ -1143,11 +1142,7 @@ impl App {
     ) -> Result<CliCall, Failure> {
         let socket = self.d.socket();
         let mut command = Command::new(&self.cli);
-        command
-            .arg("--socket")
-            .arg(socket)
-            .arg("--timeout")
-            .arg("60s");
+        command.arg("--socket").arg(socket);
         if let Some(token) = &self.token {
             command.arg("--token").arg(token);
         }

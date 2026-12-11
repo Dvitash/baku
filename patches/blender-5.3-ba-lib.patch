@@ -23,7 +23,7 @@ index 99491051..bc329bd7 100644
  if(WITH_ASSERT_RELEASE)
    # CMake seemingly be setting the NDEBUG flag on its own already on some configurations
 diff --git a/intern/cycles/blender/CCL_api.h b/intern/cycles/blender/CCL_api.h
-index 8f7b3c44..2a57a6b4 100644
+index 8f7b3c44..7d6022c3 100644
 --- a/intern/cycles/blender/CCL_api.h
 +++ b/intern/cycles/blender/CCL_api.h
 @@ -5,6 +5,7 @@
@@ -34,7 +34,7 @@ index 8f7b3c44..2a57a6b4 100644
  
  namespace blender {
  
-@@ -16,6 +17,25 @@ void *CCL_python_module_init();
+@@ -16,6 +17,30 @@ void *CCL_python_module_init();
  void CCL_log_init();
  void CCL_implicit_sharing_init();
  
@@ -56,6 +56,11 @@ index 8f7b3c44..2a57a6b4 100644
 +const char *CCL_warm_kernels_state();
 +/* Stop waiting for the warm-up and join its thread (before Blender's teardown). */
 +void CCL_warm_kernels_stop();
++
++/* Interrupt the path tracing of every offline render in flight at its next sample (a headless
++ * render otherwise only sees G.is_break between batches, which can last most of a frame); the
++ * renders then end through G.is_break as stock. Safe from any thread. */
++void CCL_cancel_renders();
 +
  /* Texture cache generation. */
  
@@ -184,6 +189,129 @@ index 5f9f3a04..fa53592a 100644
 +    g_warm_thread->join();
 +  }
 +}
+diff --git a/intern/cycles/blender/session.cpp b/intern/cycles/blender/session.cpp
+index 902263fa..c2d41e29 100644
+--- a/intern/cycles/blender/session.cpp
++++ b/intern/cycles/blender/session.cpp
+@@ -2,6 +2,7 @@
+  *
+  * SPDX-License-Identifier: Apache-2.0 */
+ 
++#include <algorithm>
+ #include <cstdlib>
+ 
+ #include "DEG_depsgraph_query.hh"
+@@ -33,6 +34,7 @@
+ #include "util/progress.h"
+ #include "util/time.h"
+ 
++#include "blender/CCL_api.h"
+ #include "blender/display_driver.h"
+ #include "blender/output_driver.h"
+ #include "blender/session.h"
+@@ -70,6 +72,10 @@ BlenderSession::BlenderSession(blender::RenderEngine &b_engine,
+ {
+   /* offline render */
+   background = true;
++  {
++    const thread_scoped_lock lock(offline_sessions_mutex());
++    offline_sessions().push_back(this);
++  }
+   last_redraw_time = 0.0;
+   start_resize_time = 0.0;
+   last_status_time = 0.0;
+@@ -112,6 +118,31 @@ BlenderSession::BlenderSession(blender::RenderEngine &b_engine,
+ BlenderSession::~BlenderSession()
+ {
+   free_session();
++  const thread_scoped_lock lock(offline_sessions_mutex());
++  vector<BlenderSession *> &sessions = offline_sessions();
++  sessions.erase(std::remove(sessions.begin(), sessions.end(), this), sessions.end());
++}
++
++thread_mutex &BlenderSession::offline_sessions_mutex()
++{
++  static thread_mutex mutex;
++  return mutex;
++}
++
++vector<BlenderSession *> &BlenderSession::offline_sessions()
++{
++  static vector<BlenderSession *> sessions;
++  return sessions;
++}
++
++void BlenderSession::cancel_offline_renders()
++{
++  const thread_scoped_lock lock(offline_sessions_mutex());
++  for (BlenderSession *b_session : offline_sessions()) {
++    if (b_session->session) {
++      b_session->session->cancel_path_trace_work();
++    }
++  }
+ }
+ 
+ void BlenderSession::create_session()
+@@ -128,7 +159,11 @@ void BlenderSession::create_session()
+   start_resize_time = 0.0;
+ 
+   /* create session */
+-  session = make_unique<Session>(session_params, scene_params);
++  {
++    /* Under the lock CCL_cancel_renders reads it with. */
++    const thread_scoped_lock lock(offline_sessions_mutex());
++    session = make_unique<Session>(session_params, scene_params);
++  }
+   session->progress.set_update_callback([this] { tag_redraw(); });
+   session->progress.set_cancel_callback([this] { test_cancel(); });
+   session->set_pause(view_paused);
+@@ -259,7 +294,10 @@ void BlenderSession::free_session()
+   }
+ 
+   sync.reset();
+-  session.reset();
++  {
++    const thread_scoped_lock lock(offline_sessions_mutex());
++    session.reset();
++  }
+ 
+   display_driver_ = nullptr;
+ }
+@@ -1138,3 +1176,8 @@ void BlenderSession::ensure_display_driver_if_needed()
+ }
+ 
+ CCL_NAMESPACE_END
++
++void blender::CCL_cancel_renders()
++{
++  ccl::BlenderSession::cancel_offline_renders();
++}
+diff --git a/intern/cycles/blender/session.h b/intern/cycles/blender/session.h
+index 26c52a70..edc2e5e7 100644
+--- a/intern/cycles/blender/session.h
++++ b/intern/cycles/blender/session.h
+@@ -89,6 +89,9 @@ class BlenderSession {
+   bool background;
+   bool view_paused = false;
+   unique_ptr<Session> session;
++
++  /* CCL_cancel_renders: the path tracing of every offline session, at its next sample. */
++  static void cancel_offline_renders();
+   Scene *scene;
+   unique_ptr<BlenderSync> sync;
+   double last_redraw_time;
+@@ -133,6 +136,11 @@ class BlenderSession {
+   static bool print_render_stats;
+ 
+  protected:
++  /* The offline sessions alive in this process, for cancel_offline_renders; the lock also guards
++   * each one's `session` pointer while it is replaced. */
++  static thread_mutex &offline_sessions_mutex();
++  static vector<BlenderSession *> &offline_sessions();
++
+   void stamp_view_layer_metadata(Scene *scene, const string &view_layer_name);
+ 
+   /* Check whether session error happened.
 diff --git a/intern/cycles/device/metal/bvh.mm b/intern/cycles/device/metal/bvh.mm
 index 262e84dc..46b1d202 100644
 --- a/intern/cycles/device/metal/bvh.mm
@@ -239,6 +367,39 @@ index 5f5a06ad..9fe067bb 100644
 +    geom->has_surface_bssrdf = false;
  
      update_attribute_realloc_flags(device_update_flags, geom->attributes);
+ 
+diff --git a/intern/cycles/session/session.cpp b/intern/cycles/session/session.cpp
+index 26b4501d..d73b3d80 100644
+--- a/intern/cycles/session/session.cpp
++++ b/intern/cycles/session/session.cpp
+@@ -126,6 +126,13 @@ void Session::start()
+   session_thread_cond_.notify_all();
+ }
+ 
++void Session::cancel_path_trace_work()
++{
++  if (path_trace_) {
++    path_trace_->cancel();
++  }
++}
++
+ void Session::cancel(bool quick)
+ {
+   /* Cancel any long running device operations (e.g. shader compilations). */
+diff --git a/intern/cycles/session/session.h b/intern/cycles/session/session.h
+index f86f1264..5e0ea75e 100644
+--- a/intern/cycles/session/session.h
++++ b/intern/cycles/session/session.h
+@@ -134,6 +134,10 @@ class Session {
+    * for the buffer to be uniformly sampled. */
+   void cancel(bool quick = false);
+ 
++  /* Stop the path tracing work in flight at its next sample and nothing else; the caller's own
++   * cancel (through progress) then ends the render. Safe from another thread. */
++  void cancel_path_trace_work();
++
+   void draw();
+   void wait();
  
 diff --git a/intern/ghost/intern/GHOST_ContextMTL.mm b/intern/ghost/intern/GHOST_ContextMTL.mm
 index 3a30c90a..9de5e8af 100644
@@ -1997,10 +2158,10 @@ index 75b66379..a12a2ef0 100644
        ${CMAKE_SOURCE_DIR}/release/darwin/scripts/blender-system-info.sh.in
 diff --git a/source/creator/ba_shim.cc b/source/creator/ba_shim.cc
 new file mode 100644
-index 00000000..72522664
+index 00000000..0e28dc94
 --- /dev/null
 +++ b/source/creator/ba_shim.cc
-@@ -0,0 +1,2951 @@
+@@ -0,0 +1,2955 @@
 +/* SPDX-FileCopyrightText: 2026 blender-agent contributors
 + * SPDX-License-Identifier: GPL-3.0-or-later
 + */
@@ -4697,6 +4858,10 @@ index 00000000..72522664
 +BA_API void ba_render_cancel(void)
 +{
 +  G.is_break = true;
++#ifdef WITH_CYCLES
++  /* A headless Cycles render sees G.is_break only between path-trace batches. */
++  CCL_cancel_renders();
++#endif
 +}
 +
 +BA_API int32_t ba_cycles_warm_kernels(void)

@@ -97,8 +97,17 @@ fn io_err(message: impl Into<String>, hint: impl Into<String>) -> CommandError {
     CommandError::new(ErrorCode::InternalError, message).with_hint(hint)
 }
 
+/// A render that ended because its command was cancelled (job.cancel, its client gone, session
+/// shutdown): never retried another way.
+fn cancelled_render() -> CommandError {
+    CommandError::new(ErrorCode::JobCancelled, "The render was cancelled")
+}
+
 /// Map a render failure, adding an actionable hint for the common "no camera" case.
 fn render_err(e: ShimError) -> CommandError {
+    if super::jobs::is_cancelled() {
+        return cancelled_render();
+    }
     let no_camera = e.message.to_lowercase().contains("no active camera");
     let mut err = map_err(e);
     if no_camera {
@@ -1713,9 +1722,15 @@ fn render_frame_rgba(
     // RNA. Only the TARGA fallback that actually writes a file sets the output format.
 
     let temp = TempFile(unique_path(temp_dir, "ba-render"));
-    if percentage == 100
-        && let Ok((rgba, res)) =
-            eng.render_result_pixels(engine, Some(frame), width, height, samples, simplify_subdiv)
+    let pixels = (percentage == 100).then(|| {
+        eng.render_result_pixels(engine, Some(frame), width, height, samples, simplify_subdiv)
+    });
+    // The pixel path's failure falls back to a file render, unless the command was cancelled:
+    // that would render the frame again.
+    if pixels.as_ref().is_some_and(Result::is_err) && super::jobs::is_cancelled() {
+        return Err(cancelled_render());
+    }
+    if let Some(Ok((rgba, res))) = pixels
         && res.width > 0
         && res.height > 0
         && rgba.len() == (res.width as usize) * (res.height as usize) * 4

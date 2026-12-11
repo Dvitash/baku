@@ -168,22 +168,6 @@ pub fn wait_gone(path: &Path, deadline: Instant) -> bool {
     }
 }
 
-/// How long a client waits after a session.shutdown reply for the daemon to exit.
-pub const SHUTDOWN_EXIT_WAIT: Duration = Duration::from_secs(10);
-
-/// After a session.shutdown reply: wait (bounded) until the session's lock at `path` is released,
-/// so a status or list right afterwards no longer shows it running, and record the outcome as
-/// `exited`. A lock this process holds itself (an in-process daemon) is not waited for.
-pub fn await_shutdown_exit(result: &mut serde_json::Value, path: &Path) {
-    if probe(path).pid() == Some(std::process::id()) {
-        return;
-    }
-    let exited = wait_gone(path, Instant::now() + SHUTDOWN_EXIT_WAIT);
-    if let Some(map) = result.as_object_mut() {
-        map.insert("exited".into(), exited.into());
-    }
-}
-
 /// What [`signal`] did.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub enum Signalled {

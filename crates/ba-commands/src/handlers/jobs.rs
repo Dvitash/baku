@@ -10,7 +10,10 @@
 //!   that backend, so they stay responsive while a render is in flight;
 //! * async jobs get live per-frame `ProgressEvent`s and cooperative cancellation
 //!   through a thread-local [`JobScope`] that the daemon installs around the job's
-//!   command execution.
+//!   command execution;
+//! * a synchronous request is cancelled the same way when its client disconnects
+//!   ([`with_request_cancel`]), and everything running when the daemon shuts down
+//!   ([`stop_all`]).
 //!
 //! Command handlers that do long work should call [`render_progress_cb`] (pass it
 //! straight to `BlenderEngine::render_anim`) and poll [`is_cancelled`] at natural
@@ -207,9 +210,9 @@ pub fn status_job(params: &Value) -> Result<Value, CommandError> {
 }
 
 /// `job.wait` implementation (blocking poll; the daemon streams progress instead).
-pub fn wait_job(params: &Value, default_timeout_ms: u64) -> Result<Value, CommandError> {
+pub fn wait_job(params: &Value, default_wait_ms: u64) -> Result<Value, CommandError> {
     let id = job_id_param(params)?;
-    let timeout = wait_timeout_from_params(params, default_timeout_ms);
+    let timeout = wait_timeout_from_params(params, default_wait_ms);
     match backend() {
         Some(b) => b.wait(&id, timeout),
         None => Err(no_backend_error(&id)),
@@ -390,9 +393,67 @@ pub fn current_job_id() -> Option<String> {
     current_scope().map(|s| s.job_id.clone())
 }
 
-/// True once the client asked to cancel the currently running job.
+thread_local! {
+    /// Set while a synchronous request runs: true once its client disconnected.
+    static REQUEST_GONE: RefCell<Option<Arc<AtomicBool>>> = const { RefCell::new(None) };
+}
+
+/// Set when the daemon shuts down: whatever runs from then on is cancelled.
+static STOPPING: AtomicBool = AtomicBool::new(false);
+
+/// Run `f` (one synchronous request) with `gone`, which the daemon sets when the request's
+/// client disconnects: the request is then cancelled as job.cancel cancels a job.
+pub fn with_request_cancel<T>(gone: Arc<AtomicBool>, f: impl FnOnce() -> T) -> T {
+    struct Restore(Option<Arc<AtomicBool>>);
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            REQUEST_GONE.with(|g| *g.borrow_mut() = self.0.take());
+        }
+    }
+    let _restore = Restore(REQUEST_GONE.with(|g| g.borrow_mut().replace(gone)));
+    f()
+}
+
+/// True once the client of the synchronous request running on this thread disconnected.
+pub fn request_gone() -> bool {
+    REQUEST_GONE.with(|g| {
+        g.borrow()
+            .as_ref()
+            .is_some_and(|f| f.load(Ordering::SeqCst))
+    })
+}
+
+/// Cancel whatever runs in this process, now and from now on (session.shutdown).
+pub fn stop_all() {
+    STOPPING.store(true, Ordering::SeqCst);
+    render_cancel_if_ready();
+}
+
+/// True once [`stop_all`] was called.
+pub fn stopping() -> bool {
+    STOPPING.load(Ordering::SeqCst)
+}
+
+/// True once the command running on this thread is to stop: job.cancel of its job, its
+/// client disconnecting, or the daemon shutting down.
 pub fn is_cancelled() -> bool {
-    current_scope().map(|s| s.cancel_flag()).unwrap_or(false)
+    stopping() || current_scope().is_some_and(|s| s.cancel_flag()) || request_gone()
+}
+
+/// True when the command running on this thread can be cancelled: a job, or a daemon request.
+pub fn cancellable() -> bool {
+    current_scope().is_some() || REQUEST_GONE.with(|g| g.borrow().is_some())
+}
+
+/// [`is_cancelled`] of the command running on this thread, for a thread watching it.
+pub fn cancel_check() -> impl Fn() -> bool + Send + 'static {
+    let job = current_scope().map(|s| Arc::clone(&s.cancel));
+    let gone = REQUEST_GONE.with(|g| g.borrow().clone());
+    move || {
+        stopping()
+            || job.as_ref().is_some_and(|f| f.load(Ordering::Relaxed))
+            || gone.as_ref().is_some_and(|f| f.load(Ordering::SeqCst))
+    }
 }
 
 /// Publish an extra lifecycle stage for the current job (no-op outside a job).
@@ -425,9 +486,10 @@ pub fn render_cancel_if_ready() {
 /// Progress callback for `BlenderEngine::render_anim`: forwards each written frame
 /// to the active job, and re-arms cancellation from the render thread.
 ///
-/// Returns `None` outside a background job so Blender installs no callback at all.
+/// Returns `None` outside a background job or a daemon request, so Blender installs no
+/// callback at all.
 pub fn render_progress_cb() -> BaProgressCb {
-    if current_scope().is_some() {
+    if cancellable() {
         Some(on_render_frame)
     } else {
         None
@@ -441,10 +503,13 @@ unsafe extern "C" fn on_render_frame(
     progress: f32,
     _user_data: *mut c_void,
 ) {
-    if let Some(scope) = current_scope() {
+    let scope = current_scope();
+    if let Some(scope) = &scope {
         scope.record_frame(frame, frames_done, total_frames, progress);
-        if scope.cancel_flag() {
-            render_cancel_if_ready();
+    }
+    if is_cancelled() {
+        render_cancel_if_ready();
+        if let Some(scope) = &scope {
             scope.emit_stage("cancelling");
         }
     }

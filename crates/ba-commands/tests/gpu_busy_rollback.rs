@@ -54,7 +54,7 @@ fn main_test(eng: &BlenderEngine) {
         flag.store(true, Ordering::SeqCst);
     });
     let started = std::time::Instant::now();
-    let error = ba_commands::handlers::gpu::with_request_cancel(gone, || {
+    let error = ba_commands::handlers::jobs::with_request_cancel(gone, || {
         call(
             "script.run",
             json!({"code": format!(

@@ -63,7 +63,6 @@ fn manager(root: &Path) -> SessionManager {
     );
     manager.set_init_gpu(false);
     manager.set_boot_timeout(Duration::from_secs(60));
-    manager.set_call_timeout(Duration::from_secs(300));
     manager
 }
 
@@ -188,9 +187,7 @@ fn stop_waits_for_a_busy_daemon_without_signalling_it() {
     });
     std::thread::sleep(Duration::from_millis(500));
 
-    let outcome = manager
-        .stop_with(&session, Duration::from_secs(60), false)
-        .expect("stop");
+    let outcome = manager.stop_with(&session, false).expect("stop");
     assert!(outcome.was_running && outcome.stopped, "{outcome:?}");
     assert_eq!(outcome.pid, Some(pid));
     assert_eq!(manager.liveness(&session).unwrap(), Liveness::Gone);

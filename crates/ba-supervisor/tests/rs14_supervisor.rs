@@ -190,6 +190,9 @@ fn fake_handle(
                     "blender_version": "5.3.0-test",
                     "uptime_s": 0.012,
                     "pid": std::process::id(),
+                    // A current daemon; a stubborn one never takes session.shutdown.
+                    "stopping": false,
+                    "protocol": ba_supervisor::ba_protocol::PROTOCOL_VERSION,
                 }),
                 0.0,
             ),
@@ -560,6 +563,7 @@ fn stale_record(manager: &SessionManager, session_id: &str) -> SessionRecord {
         started_at: 1.0,
         log_file: manager.log_path(session_id).unwrap(),
         last_snapshot_path: None,
+        protocol: ba_supervisor::ba_protocol::PROTOCOL_VERSION,
     }
 }
 
@@ -1313,9 +1317,7 @@ fn stop_with_kill_never_signals_a_process_that_holds_no_lock() {
     )
     .unwrap();
 
-    let out = manager
-        .stop_with("reused", Duration::from_millis(200), true)
-        .unwrap();
+    let out = manager.stop_with("reused", true).unwrap();
     assert!(
         !out.was_running,
         "a record whose lock nobody holds is gone: {out:?}"
@@ -1347,9 +1349,7 @@ fn stop_waits_out_a_busy_daemon_and_signals_only_its_lock_holder() {
     manager.start("busy").expect("start");
     let pid = holder(&manager, "busy").expect("running");
 
-    let waited = manager
-        .stop_with("busy", Duration::from_millis(300), false)
-        .unwrap();
+    let waited = manager.stop_with("busy", false).unwrap();
     assert!(waited.was_running && !waited.stopped, "{waited:?}");
     assert_eq!(waited.pid, Some(pid));
     assert_eq!(
@@ -1362,9 +1362,7 @@ fn stop_waits_out_a_busy_daemon_and_signals_only_its_lock_holder() {
         "a stopping daemon keeps its record"
     );
 
-    let killed = manager
-        .stop_with("busy", Duration::from_millis(300), true)
-        .unwrap();
+    let killed = manager.stop_with("busy", true).unwrap();
     assert!(killed.stopped, "{killed:?}");
     assert_eq!(manager.liveness("busy").unwrap(), Liveness::Gone);
     assert!(manager.read_record("busy").is_none());

@@ -9,15 +9,11 @@ use ba_protocol::{BaConfig, ErrorCode};
 use ba_supervisor::{SessionManager, SessionStatus, StopOutcome, SupervisorError};
 use serde_json::{Value, json};
 use std::path::{Path, PathBuf};
-use std::time::Duration;
 
-/// How long `ba daemon stop` waits for a session's processes to exit (`--timeout` overrides).
-pub const STOP_WAIT: Duration = Duration::from_secs(15);
-
-/// How `ba daemon stop` waits: up to `wait`, then SIGTERM/SIGKILL with `kill`.
+/// How `ba daemon stop` ends a daemon: it waits while the daemon winds down (as after
+/// session.shutdown), then with `kill` SIGTERM/SIGKILL.
 #[derive(Debug, Clone, Copy)]
 pub struct StopWait {
-    pub wait: Duration,
     pub kill: bool,
 }
 
@@ -32,12 +28,7 @@ impl Paths {
         }
     }
 
-    /// The session's life lock (held by its daemon while it runs).
-    pub fn life_lock_path(&self, name: &str) -> Option<PathBuf> {
-        self.manager().life_lock_path(name).ok()
-    }
-
-    fn manager(&self) -> SessionManager {
+    pub fn manager(&self) -> SessionManager {
         let mut cfg = BaConfig::load_file(BaConfig::config_path()).unwrap_or_default();
         let _ = cfg.apply_env_overrides();
         SessionManager::new(self.root.clone(), cfg)
@@ -51,6 +42,46 @@ pub struct Session {
     pub pid: Option<u32>,
     /// Set when the slow path replaced a crashed/stale daemon (`_recovery` in output).
     pub recovery: Option<Value>,
+}
+
+/// Refuse a session whose daemon speaks another wire protocol (one from before keepalives would
+/// look hung during any long command), before anything is sent. A daemon that does not answer
+/// is left to the call's own recovery.
+pub fn check_protocol(globals: &Globals, session: &Session) -> Result<(), CliError> {
+    let paths = Paths::resolve(globals.runtime_dir.as_deref());
+    let ours = ba_protocol::PROTOCOL_VERSION;
+    let Some(theirs) = paths.manager().protocol_of(&session.session_id) else {
+        return Ok(());
+    };
+    if theirs == ours {
+        return Ok(());
+    }
+    let name = &session.session_id;
+    let restart = if theirs < ours {
+        format!(
+            "Restart the session's daemon: save, then ba daemon restart --session {name} (that ends what it runs)."
+        )
+    } else {
+        "Restart this ba CLI / MCP server so it runs the same ba as the daemon.".to_string()
+    };
+    let described = match theirs {
+        0 => "none (ba 0.4.0 or older)".to_string(),
+        version => version.to_string(),
+    };
+    Err(CliError::new(
+        "INVALID_STATE",
+        format!(
+            "ba protocol mismatch: session '{name}' runs a daemon (pid {}) on protocol {described}, this ba speaks protocol {ours}; nothing was sent. {restart}",
+            session.pid.map_or("unknown".to_string(), |pid| pid.to_string())
+        ),
+    )
+    .with_hint(restart)
+    .with_details(serde_json::json!({
+        "session": name,
+        "pid": session.pid,
+        "daemon_protocol": theirs,
+        "client_protocol": ours,
+    })))
 }
 
 fn map_sup_err(err: SupervisorError) -> CliError {
@@ -154,8 +185,8 @@ pub fn ensure_session(paths: &Paths, name: &str, allow_start: bool) -> Result<Se
     })
 }
 
-/// `stopped: true` only once the daemon has exited; a daemon still
-/// exiting when the wait ends is reported as `state: "stopping"` with its pid.
+/// `stopped: true` only once the daemon has exited; a daemon still running when the wait ends
+/// is reported as `state: "stopping"` with why, its pid and what ends it.
 fn stop_json(name: &str, outcome: &StopOutcome, how: StopWait) -> Value {
     let mut out = json!({
         "session_id": name,
@@ -167,15 +198,20 @@ fn stop_json(name: &str, outcome: &StopOutcome, how: StopWait) -> Value {
     if outcome.was_running && !outcome.stopped {
         out["state"] = "stopping".into();
         out["pid"] = outcome.pid.into();
-        let kill = if how.kill {
-            String::new()
+        out["not_exited"] = ba_supervisor::not_exited(
+            name,
+            outcome.pid,
+            &ba_supervisor::ExitWait {
+                exited: false,
+                reason: outcome.reason.clone(),
+                running: outcome.running.clone(),
+            },
+        );
+        out["hint"] = if how.kill {
+            format!("Session '{name}' did not exit even when signalled; check its pid.")
         } else {
-            " or add --kill to SIGTERM, then SIGKILL its processes".to_string()
-        };
-        out["hint"] = format!(
-            "Session '{name}' is still exiting after {:.0} s. Run 'ba daemon stop --session {name}' again to keep waiting{kill}.",
-            how.wait.as_secs_f64()
-        )
+            format!("Session '{name}' has not exited: run 'ba daemon stop --session {name} --kill' to SIGTERM, then SIGKILL its processes.")
+        }
         .into();
     }
     out
@@ -183,17 +219,13 @@ fn stop_json(name: &str, outcome: &StopOutcome, how: StopWait) -> Value {
 
 pub fn stop_session(paths: &Paths, name: &str, how: StopWait) -> Result<Value, CliError> {
     let mgr = paths.manager();
-    let outcome = mgr
-        .stop_with(name, how.wait, how.kill)
-        .map_err(map_sup_err)?;
+    let outcome = mgr.stop_with(name, how.kill).map_err(map_sup_err)?;
     Ok(stop_json(name, &outcome, how))
 }
 
 pub fn stop_default_or_hint(paths: &Paths, how: StopWait) -> Result<Value, CliError> {
     let mgr = paths.manager();
-    let outcome = mgr
-        .stop_with("default", how.wait, how.kill)
-        .map_err(map_sup_err)?;
+    let outcome = mgr.stop_with("default", how.kill).map_err(map_sup_err)?;
     if outcome.was_running {
         return Ok(stop_json("default", &outcome, how));
     }
@@ -227,7 +259,7 @@ pub fn stop_all_sessions(paths: &Paths, how: StopWait) -> Result<Value, CliError
     let mut stopped_count = 0usize;
     for rec in mgr.list_records() {
         let outcome = mgr
-            .stop_with(&rec.session_id, how.wait, how.kill)
+            .stop_with(&rec.session_id, how.kill)
             .map_err(map_sup_err)?;
         if outcome.stopped {
             stopped_count += 1;

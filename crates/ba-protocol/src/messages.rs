@@ -5,7 +5,29 @@ use crate::wire::deserialize_object;
 use serde::{Deserialize, Deserializer, Serialize};
 use serde_json::Value;
 
-pub const PROTOCOL_VERSION: &str = "2.0";
+/// The wire format's version, sent in every request as `protocol`. Bumped when the wire
+/// changes (a new frame kind, error code or envelope shape), never for a release that leaves it
+/// alone; a daemon refuses a request with another (or no) version, before running it
+/// (`tests/wire_version.rs` fails until a wire change bumps it).
+pub const PROTOCOL_VERSION: u32 = 3;
+
+/// How often a daemon writes [`keepalive`] on a connection whose request it is still working on.
+/// Clients therefore never bound how long a command runs (commands bound themselves: script.run's
+/// timeout_ms, job.wait's); they only notice a daemon that went silent ([`SILENCE_LIMIT`]).
+pub const KEEPALIVE_INTERVAL: std::time::Duration = std::time::Duration::from_millis(200);
+
+/// How long a client waits for any frame before it takes the daemon for stopped (hung, killed,
+/// or the socket half-dead). Keepalives come from the connection's own thread, which runs
+/// whatever the daemon's Blender thread does, so 150 missed in a row (30 s) means the process is
+/// not running; the margin covers a heavily loaded, niced machine stalling a thread for seconds.
+/// Internal: no setting changes it.
+pub const SILENCE_LIMIT: std::time::Duration =
+    std::time::Duration::from_millis(KEEPALIVE_INTERVAL.as_millis() as u64 * 150);
+
+/// The keepalive frame: `{"keepalive": true}`. [`Response::read`] skips it.
+pub fn keepalive() -> Value {
+    serde_json::json!({"keepalive": true})
+}
 
 /// Environment variable an external scheduler sets while it holds GPU admission for the
 /// command it runs (for example a flock-based GPU slot wrapper). Clients copy it into each
@@ -33,6 +55,8 @@ pub struct Request {
     /// take no blender-agent GPU slot. Omitted from the wire when false.
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     pub gpu_admitted: bool,
+    /// The sender's [`PROTOCOL_VERSION`]; 0 when the request carried none.
+    pub protocol: u32,
 }
 
 /// Mirror of `Request` used to derive field parsing; `Deserialize` below only
@@ -48,6 +72,8 @@ struct RequestRepr {
     token: Option<String>,
     #[serde(default)]
     gpu_admitted: bool,
+    #[serde(default)]
+    protocol: u32,
 }
 
 impl From<RequestRepr> for Request {
@@ -58,6 +84,7 @@ impl From<RequestRepr> for Request {
             params: repr.params,
             token: repr.token,
             gpu_admitted: repr.gpu_admitted,
+            protocol: repr.protocol,
         }
     }
 }
@@ -76,6 +103,7 @@ impl Request {
             params,
             token: None,
             gpu_admitted: false,
+            protocol: PROTOCOL_VERSION,
         }
     }
 
@@ -146,9 +174,9 @@ impl<'de> Deserialize<'de> for Response {
 }
 
 impl Response {
-    /// Read the response to a request just written: frames without `ok` before it are
-    /// ProgressEvents (job.wait stream_progress) and go to `progress`. `Ok(None)` when the
-    /// peer closed the stream cleanly before responding.
+    /// Read the response to a request just written: keepalive frames before it are skipped,
+    /// other frames without `ok` are ProgressEvents (job.wait stream_progress) and go to
+    /// `progress`. `Ok(None)` when the peer closed the stream cleanly before responding.
     pub fn read<R: std::io::Read>(
         r: &mut R,
         progress: &mut dyn FnMut(Value),
@@ -158,7 +186,9 @@ impl Response {
                 return Ok(None);
             };
             if frame.get("ok").is_none() {
-                progress(frame);
+                if frame.get("keepalive").is_none() {
+                    progress(frame);
+                }
                 continue;
             }
             return serde_json::from_value(frame)

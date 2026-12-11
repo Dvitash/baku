@@ -10,7 +10,7 @@
 //! Run with: cargo test -p ba-daemon --test gpu_cycles_device -- --ignored
 
 use ba_daemon::ServerOptions;
-use ba_protocol::{Request, Response, read_frame, write_frame};
+use ba_protocol::{Request, Response, write_frame};
 use serde_json::{Value, json};
 use std::fs;
 use std::os::unix::net::UnixStream;
@@ -58,12 +58,12 @@ fn ok(stream: &mut UnixStream, cmd: &str, params: Value) -> Value {
         params: params.clone(),
         token: None,
         gpu_admitted: false,
+        protocol: ba_protocol::PROTOCOL_VERSION,
     };
     write_frame(stream, &request).expect("write request");
-    let value: Value = read_frame(stream)
+    let response = Response::read(stream, &mut |_| {})
         .expect("read response")
         .expect("daemon closed the connection");
-    let response: Response = serde_json::from_value(value).expect("response decodes");
     assert!(response.ok, "{cmd} {params}: {:?}", response.error);
     response.result.unwrap_or(Value::Null)
 }

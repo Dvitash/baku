@@ -33,8 +33,8 @@ pub use serde_json;
 pub use cache::{CacheBucket, CacheStats, ShaderCache};
 pub use error::{Result, SupervisorError};
 pub use liveness::{
-    Holder, LifeLock, Liveness, OwnedDir, Signalled, await_shutdown_exit, dir_owned,
-    life_lock_path, probe, remove_unowned_dir, signal, wait_gone,
+    Holder, LifeLock, Liveness, OwnedDir, Signalled, dir_owned, life_lock_path, probe,
+    remove_unowned_dir, signal, wait_gone,
 };
 pub use paths::{
     MAX_SOCKET_PATH_BYTES, SESSION_ID_MAX_LEN, default_gpu_slot_prefix, gpu_slot_prefix,
@@ -42,7 +42,7 @@ pub use paths::{
 };
 pub use process::FileLock;
 pub use session::{
-    DEFAULT_SESSION, DaemonLauncher, SessionClient, SessionManager, SessionRecord, SessionState,
-    SessionStatus, StopOutcome,
+    DEFAULT_SESSION, DaemonLauncher, ExitRule, ExitWait, SessionClient, SessionManager,
+    SessionRecord, SessionState, SessionStatus, StopOutcome, not_exited,
 };
 pub use vram::{GpuMemory, GpuMemoryBackend, MIN_WORKER_VRAM_MIB, VRAM_HEADROOM_MIB};

@@ -85,18 +85,14 @@ impl Client {
             params,
             token,
             gpu_admitted: false,
+            protocol: ba_protocol::PROTOCOL_VERSION,
         };
         write_frame(&mut self.stream, &request).expect("write request");
-        let value: Value = read_frame(&mut self.stream)
-            .expect("read response frame")
-            .expect("daemon closed the connection");
-        assert!(
-            value.get("ok").is_some(),
-            "{}: expected a Response frame, got {}",
-            cmd,
-            value
-        );
-        serde_json::from_value(value).expect("response decodes")
+        Response::read(&mut self.stream, &mut |frame| {
+            panic!("{cmd}: expected a Response frame, got {frame}")
+        })
+        .expect("read response frame")
+        .expect("daemon closed the connection")
     }
 
     /// job.wait with stream_progress: ProgressEvent frames, then the Response.
@@ -108,6 +104,7 @@ impl Client {
             params,
             token: self.token.clone(),
             gpu_admitted: false,
+            protocol: ba_protocol::PROTOCOL_VERSION,
         };
         write_frame(&mut self.stream, &request).expect("write stream request");
         let mut events = Vec::new();
@@ -115,6 +112,9 @@ impl Client {
             let value: Value = read_frame(&mut self.stream)
                 .expect("read stream frame")
                 .expect("daemon closed the stream");
+            if value.get("keepalive").is_some() {
+                continue;
+            }
             if value.get("ok").is_some() {
                 let response: Response = serde_json::from_value(value).expect("response decodes");
                 return (events, response);

@@ -9,7 +9,7 @@
 //! outputSchema (ba_mcp::tools::output_schema), which code mode types its returns from.
 
 use ba_daemon::ServerOptions;
-use ba_protocol::{Request, Response, read_frame, write_frame};
+use ba_protocol::{Request, Response, write_frame};
 use ba_spec::SpecRegistry;
 use serde_json::{Value, json};
 use std::fs;
@@ -77,11 +77,11 @@ impl Client {
             params,
             token: Some(TOKEN.to_string()),
             gpu_admitted: false,
+            protocol: ba_protocol::PROTOCOL_VERSION,
         };
         write_frame(&mut self.stream, &request)?;
-        let value: Value = read_frame(&mut self.stream)?
-            .ok_or_else(|| io::Error::new(io::ErrorKind::UnexpectedEof, "daemon closed"))?;
-        Ok(serde_json::from_value(value).expect("response decodes"))
+        Response::read(&mut self.stream, &mut |_| {})?
+            .ok_or_else(|| io::Error::new(io::ErrorKind::UnexpectedEof, "daemon closed"))
     }
 
     fn ok(&mut self, cmd: &str, params: Value) -> Value {

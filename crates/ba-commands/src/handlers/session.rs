@@ -125,6 +125,8 @@ fn handle_ping(ctx: &mut CommandContext<'_>, params: &Value) -> Result<Value, Co
         "uptime_s": (ctx.state.started_at.elapsed().as_secs_f64() * 1000.0).round() / 1000.0,
         "idle_seconds": idle_seconds(),
         "gpu": gpu,
+        "stopping": crate::handlers::jobs::stopping(),
+        "protocol": ba_protocol::PROTOCOL_VERSION,
     }))
 }
 

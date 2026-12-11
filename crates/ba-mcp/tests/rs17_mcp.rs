@@ -29,7 +29,6 @@ use std::os::unix::net::UnixStream;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
 
 const PNG_B64: &str =
     "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII=";
@@ -1410,7 +1409,6 @@ fn blender_client_frames_requests_and_maps_errors() {
         "/tmp/fake-daemon.sock",
         client_stream,
         Some("tok".to_string()),
-        Duration::from_secs(5),
     )
     .unwrap();
     assert_eq!(

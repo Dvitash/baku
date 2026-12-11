@@ -20,6 +20,7 @@ pub enum ErrorCode {
     DriverUnsafe,
     BlenderError,
     JobCancelled,
+    SessionStopping,
     Timeout,
     ScriptError,
     InternalError,
@@ -48,7 +49,7 @@ pub const EXIT_CODES: [(i32, &str); 6] = [
 
 impl ErrorCode {
     /// Every code, in declaration order (`ba describe --errors` lists each).
-    pub const ALL: [ErrorCode; 12] = [
+    pub const ALL: [ErrorCode; 13] = [
         Self::AuthError,
         Self::ParseError,
         Self::UnknownCommand,
@@ -58,6 +59,7 @@ impl ErrorCode {
         Self::DriverUnsafe,
         Self::BlenderError,
         Self::JobCancelled,
+        Self::SessionStopping,
         Self::Timeout,
         Self::ScriptError,
         Self::InternalError,
@@ -75,6 +77,7 @@ impl ErrorCode {
             Self::DriverUnsafe => "DRIVER_UNSAFE",
             Self::BlenderError => "BLENDER_ERROR",
             Self::JobCancelled => "JOB_CANCELLED",
+            Self::SessionStopping => "SESSION_STOPPING",
             Self::Timeout => "TIMEOUT",
             Self::ScriptError => "SCRIPT_ERROR",
             Self::InternalError => "INTERNAL_ERROR",
@@ -105,6 +108,9 @@ impl ErrorCode {
                 "Blender failed while running the command (Python exception, GPU out of memory)."
             }
             Self::JobCancelled => "The job was cancelled.",
+            Self::SessionStopping => {
+                "The session's daemon is shutting down (session.shutdown); the command did not run."
+            }
             Self::Timeout => "The command or job wait passed its deadline.",
             Self::ScriptError => {
                 "A script.run program threw an error no ba command raised (a TypeError, its own throw, a limit other than time)."
@@ -141,6 +147,9 @@ impl ErrorCode {
                 "Inspect the daemon log and retry; simplify the scene if Blender reports a crash or OOM."
             }
             Self::JobCancelled => "Start a new job; a cancelled job cannot be resumed.",
+            Self::SessionStopping => {
+                "Send it again: ba and MCP do so themselves on a fresh daemon once the old one has exited."
+            }
             Self::Timeout => {
                 "Increase timeout_ms, or split the work into smaller frame ranges or batches."
             }
@@ -163,7 +172,10 @@ impl ErrorCode {
                 EXIT_USAGE
             }
             Self::NotFound => EXIT_NOT_FOUND,
-            Self::InvalidState | Self::DriverUnsafe | Self::JobCancelled => EXIT_STATE,
+            Self::InvalidState
+            | Self::DriverUnsafe
+            | Self::JobCancelled
+            | Self::SessionStopping => EXIT_STATE,
             Self::BlenderError | Self::Timeout | Self::ScriptError | Self::InternalError => {
                 EXIT_FAILURE
             }
@@ -174,7 +186,7 @@ impl ErrorCode {
     pub fn is_retryable(self) -> bool {
         matches!(
             self,
-            Self::Timeout | Self::InternalError | Self::BlenderError
+            Self::Timeout | Self::InternalError | Self::BlenderError | Self::SessionStopping
         )
     }
 }

@@ -1030,6 +1030,16 @@ fn respond(stream: &mut UnixStream, id: &Option<String>, result: &str) {
     let _ = stream.write_all(body.as_bytes());
 }
 
+fn refuse(stream: &mut UnixStream, id: &Option<String>, code: &str) {
+    let id = id.as_deref().unwrap_or("");
+    let body = format!(
+        "{{\"id\":\"{}\",\"ok\":false,\"ms\":0.1,\"error\":{{\"code\":\"{}\",\"message\":\"stub\"}}}}",
+        id, code
+    );
+    let _ = stream.write_all(&(body.len() as u32).to_be_bytes());
+    let _ = stream.write_all(body.as_bytes());
+}
+
 /// Accept connections, read one request each and close without replying.
 fn drop_requests(listener: &UnixListener) {
     loop {
@@ -1063,6 +1073,8 @@ fn main() {
     let pid = std::process::id();
     let mut opened = String::from("null");
     let mut ignore_shutdown = false;
+    let mut stopping = false;
+    let mut old_protocol = false;
     let mut last_activity = Instant::now();
     loop {
         let mut stream = match listener.accept() {
@@ -1080,8 +1092,37 @@ fn main() {
         while let Some(frame) = read_frame(&mut stream) {
             let id = field(&frame, "id");
             match field(&frame, "cmd").unwrap_or_default().as_str() {
-                "session.ping" => respond(&mut stream, &id, &format!(
+                // ba 0.4.0's ping: neither stopping nor protocol.
+                "session.ping" if old_protocol => respond(&mut stream, &id, &format!(
                     "{{\"pong\":true,\"session_id\":\"{}\"}}", session)),
+                "session.ping" => respond(&mut stream, &id, &format!(
+                    "{{\"pong\":true,\"session_id\":\"{}\",\"stopping\":{},\"protocol\":PROTOCOL}}", session, stopping)),
+                "test.old_protocol" => {
+                    old_protocol = true;
+                    respond(&mut stream, &id, "{}");
+                }
+                // An older daemon finishing what it ran: it exits a second after the bye.
+                "session.shutdown" if old_protocol => {
+                    respond(&mut stream, &id, "{\"bye\":true}");
+                    let (socket, sessions, session) = (socket.clone(), sessions.clone(), session.clone());
+                    std::thread::spawn(move || {
+                        std::thread::sleep(Duration::from_secs(1));
+                        clean_exit(&socket, &sessions, &session, pid);
+                    });
+                }
+                // A daemon shutting down with a command still running: it refuses new work
+                // unrun and exits a second later, once the command has stopped.
+                "test.stopping" => {
+                    stopping = true;
+                    respond(&mut stream, &id, "{}");
+                    let (socket, sessions, session) = (socket.clone(), sessions.clone(), session.clone());
+                    std::thread::spawn(move || {
+                        std::thread::sleep(Duration::from_secs(1));
+                        clean_exit(&socket, &sessions, &session, pid);
+                    });
+                }
+                "session.shutdown" if stopping => respond(&mut stream, &id, "{\"bye\":true}"),
+                _ if stopping => refuse(&mut stream, &id, "SESSION_STOPPING"),
                 "session.info" => respond(&mut stream, &id, &format!(
                     "{{\"session_id\":\"{}\",\"pid\":{},\"opened\":{}}}", session, pid, opened)),
                 "session.open" => {
@@ -1132,7 +1173,10 @@ fn main() {
 
 fn compile_recovery_stub(dir: &Path) -> PathBuf {
     let source = dir.join("recovery_stub.rs");
-    std::fs::write(&source, RECOVERY_STUB_SOURCE).expect("write stub source");
+    // The stub speaks this build's protocol, as a daemon of this build does.
+    let protocol = ba_protocol::PROTOCOL_VERSION.to_string();
+    std::fs::write(&source, RECOVERY_STUB_SOURCE.replace("PROTOCOL", &protocol))
+        .expect("write stub source");
     let output = dir.join("ba-daemon");
     let rustc = PathBuf::from(env!("CARGO")).with_file_name("rustc");
     let rustc = if rustc.is_file() {
@@ -1279,6 +1323,7 @@ fn raw_call(runtime: &Path, session: &str, cmd: &str) {
         params: json!({}),
         token: record["token"].as_str().map(str::to_string),
         gpu_admitted: false,
+        protocol: ba_protocol::PROTOCOL_VERSION,
     };
     write_frame(&mut stream, &request).expect("write");
     let response: Option<Response> = read_frame(&mut stream).expect("read");
@@ -1372,6 +1417,96 @@ fn cli_recovers_when_the_dying_daemon_drops_the_first_request() {
 }
 
 #[test]
+fn a_command_refused_by_a_stopping_daemon_runs_on_a_fresh_one() {
+    let runtime = TempDir::new("stopping");
+    let run = stub_runner(runtime.path());
+    let session = format!("teartest-stopping{}", std::process::id());
+    let _daemons = StubDaemons::new(runtime.path()).session(&session);
+    ok_json(&run(&["--session", &session, "daemon", "start"]));
+    let stopping = record_pid(runtime.path(), &session);
+    raw_call(runtime.path(), &session, "test.stopping");
+
+    // snapshot.save mutates: it is sent again only because the refusal says it never ran.
+    let saved = ok_json(&run(&["--session", &session, "snapshot.save"]));
+    assert!(saved["path"].is_string(), "{saved}");
+    let info = ok_json(&run(&["--session", &session, "session.info"]));
+    assert_ne!(info["pid"], json!(stopping), "{info}");
+    // A daemon that stopped as asked is not a crash: nothing was recovered.
+    assert_eq!(info.get("_recovered"), None, "{info}");
+    assert_eq!(saved.get("_recovered"), None, "{saved}");
+
+    let stop = ok_json(&run(&["--session", &session, "daemon", "stop"]));
+    assert_eq!(stop["stopped"], true);
+}
+
+#[test]
+fn a_silent_daemon_is_reported_and_a_mutating_command_not_retried() {
+    let runtime = TempDir::new("silent");
+    let socket = runtime.path().join("silent.sock");
+    let listener = UnixListener::bind(&socket).expect("bind");
+    // A daemon that takes a request and then says nothing, not even a keepalive.
+    let silent = std::thread::spawn(move || listener.incoming().take(1).collect::<Vec<_>>());
+    let save = Command::new(env!("CARGO_BIN_EXE_ba"))
+        .args(["--socket", socket.to_str().unwrap(), "snapshot.save"])
+        .env_clear()
+        .env("PATH", "/usr/bin:/bin")
+        .env("BLENDER_AGENT_RUNTIME_DIR", runtime.path())
+        .output()
+        .expect("run ba");
+    assert_eq!(error_code(&save), "CONNECTION_ERROR");
+    let error = &stderr_json(&save)["error"];
+    assert_eq!(error["retryable"], false, "{error}");
+    assert_eq!(
+        error["details"]["silent_ms"],
+        ba_protocol::SILENCE_LIMIT.as_millis() as u64,
+        "{error}"
+    );
+    assert_eq!(error["details"]["command"], "snapshot.save", "{error}");
+    drop(silent.join());
+}
+
+#[test]
+fn a_shutdown_waits_for_an_older_daemon_that_does_not_say_it_is_stopping() {
+    let runtime = TempDir::new("oldexit");
+    let run = stub_runner(runtime.path());
+    let session = format!("teartest-oldexit{}", std::process::id());
+    let _daemons = StubDaemons::new(runtime.path()).session(&session);
+    ok_json(&run(&["--session", &session, "daemon", "start"]));
+    raw_call(runtime.path(), &session, "test.old_protocol");
+    let bye = ok_json(&run(&["--session", &session, "session.shutdown"]));
+    assert_eq!(bye["exited"], true, "{bye}");
+}
+
+#[test]
+fn a_shutdown_that_did_not_exit_says_why_and_what_ends_it() {
+    let runtime = TempDir::new("notexited");
+    let run = stub_runner(runtime.path());
+    let session = format!("teartest-notexited{}", std::process::id());
+    let _daemons = StubDaemons::new(runtime.path()).session(&session);
+    ok_json(&run(&["--session", &session, "daemon", "start"]));
+    let stuck = record_pid(runtime.path(), &session);
+    // It says bye to session.shutdown and keeps running, not stopping.
+    raw_call(runtime.path(), &session, "test.ignore_shutdown");
+    let bye = ok_json(&run(&["--session", &session, "session.shutdown"]));
+    assert_eq!(bye["exited"], false, "{bye}");
+    let report = &bye["not_exited"];
+    assert_eq!(report["pid"], stuck, "{bye}");
+    assert_eq!(report["alive"], true, "{bye}");
+    assert!(
+        report["reason"].as_str().is_some_and(|r| !r.is_empty()),
+        "{bye}"
+    );
+    assert!(
+        report["action"]
+            .as_str()
+            .is_some_and(|a| a.contains("--kill") && a.contains(&session)),
+        "{bye}"
+    );
+    let killed = ok_json(&run(&["daemon", "stop", "--session", &session, "--kill"]));
+    assert_eq!(killed["stopped"], true, "{killed}");
+}
+
+#[test]
 fn daemon_stop_reports_stopped_only_once_the_process_is_gone() {
     let runtime = TempDir::new("stopwait");
     let run = stub_runner(runtime.path());
@@ -1398,16 +1533,10 @@ fn daemon_stop_reports_stopped_only_once_the_process_is_gone() {
     let stuck = record_pid(runtime.path(), &session);
     raw_call(runtime.path(), &session, "test.ignore_shutdown");
     let started = Instant::now();
-    let stop = ok_json(&run(&[
-        "daemon",
-        "stop",
-        "--session",
-        &session,
-        "--timeout",
-        "1s",
-    ]));
+    let stop = ok_json(&run(&["daemon", "stop", "--session", &session]));
+    // daemon stop waits up to 15 s for the exit.
     assert!(
-        started.elapsed() < Duration::from_secs(8),
+        started.elapsed() < Duration::from_secs(30),
         "the wait is bounded"
     );
     assert_eq!(stop["stopped"], false, "{stop}");
@@ -1416,15 +1545,7 @@ fn daemon_stop_reports_stopped_only_once_the_process_is_gone() {
     assert!(stop["hint"].as_str().unwrap().contains("--kill"), "{stop}");
     assert_eq!(holder(runtime.path(), &session), Some(stuck));
     assert_eq!(record_pid(runtime.path(), &session), stuck);
-    let killed = ok_json(&run(&[
-        "daemon",
-        "stop",
-        "--session",
-        &session,
-        "--timeout",
-        "1s",
-        "--kill",
-    ]));
+    let killed = ok_json(&run(&["daemon", "stop", "--session", &session, "--kill"]));
     assert_eq!(killed["stopped"], true, "{killed}");
     assert_eq!(holder(runtime.path(), &session), None);
 
@@ -1435,14 +1556,7 @@ fn daemon_stop_reports_stopped_only_once_the_process_is_gone() {
     let exiting = record_pid(runtime.path(), &session);
     raw_call(runtime.path(), &session, "test.zombie");
     assert_eq!(holder(runtime.path(), &session), Some(exiting));
-    let stop = ok_json(&run(&[
-        "daemon",
-        "stop",
-        "--session",
-        &session,
-        "--timeout",
-        "500ms",
-    ]));
+    let stop = ok_json(&run(&["daemon", "stop", "--session", &session]));
     assert_eq!(stop["state"], "stopping", "{stop}");
     assert_eq!(stop["pid"], exiting, "{stop}");
     let killed = ok_json(&run(&["daemon", "stop", "--session", &session, "--kill"]));

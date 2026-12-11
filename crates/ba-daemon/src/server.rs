@@ -15,7 +15,10 @@ use crate::jobs::{JobKind, NewJob};
 use ba_commands::handlers::{self, jobs as cmd_jobs};
 use ba_commands::{Admitted, HandlerRegistry};
 use ba_protocol::transport::{Listener, Stream};
-use ba_protocol::{BaConfig, CommandError, ErrorCode, Request, Response, read_frame, write_frame};
+use ba_protocol::{
+    BaConfig, CommandError, ErrorCode, KEEPALIVE_INTERVAL, PROTOCOL_VERSION, Request, Response,
+    keepalive, read_frame, write_frame,
+};
 use ba_spec::{CommandPlane, SpecRegistry};
 use serde_json::{Value, json};
 use std::collections::BTreeMap;
@@ -52,9 +55,11 @@ pub(crate) struct Shared {
     pub streams: Mutex<BTreeMap<u64, Stream>>,
     pub next_conn: AtomicU64,
     pub session_id: String,
-    /// session.shutdown was answered on the control plane; the actor stops at its
-    /// next check.
+    /// The daemon is stopping (session.shutdown was answered on the control plane, or the
+    /// actor left its loop): new work is refused with SESSION_STOPPING and never run.
     pub stop_requested: AtomicBool,
+    /// The synchronous request the actor is running, if any.
+    pub running: Mutex<Option<Running>>,
     pub started: Instant,
     pub blender_version: String,
     /// Whether this daemon was started with the GPU backend.
@@ -82,6 +87,7 @@ impl Shared {
             next_conn: AtomicU64::new(0),
             session_id,
             stop_requested: AtomicBool::new(false),
+            running: Mutex::new(None),
             started: Instant::now(),
             blender_version,
             gpu,
@@ -103,6 +109,83 @@ impl Shared {
     pub fn idle_for(&self) -> Duration {
         handlers::session::idle_for()
     }
+
+    pub fn stopping(&self) -> bool {
+        self.stop_requested.load(Ordering::SeqCst)
+    }
+
+    /// What the daemon is working on, for session.ping: {command, ms} for a request, plus job_id
+    /// and stage for a job; null when idle.
+    fn running_view(&self) -> Value {
+        if let Some(job) = self.queue.running_job() {
+            return job;
+        }
+        let running = self.running.lock().unwrap_or_else(|e| e.into_inner());
+        running.as_ref().map_or(Value::Null, |running| {
+            json!({
+                "command": running.command,
+                "ms": running.since.elapsed().as_millis() as u64,
+            })
+        })
+    }
+
+    /// Mark the request whose client is gone: a render it is in stops at once, as job.cancel
+    /// stops a job's (its later steps see the flag themselves).
+    fn client_gone(&self, gone: &Arc<AtomicBool>) {
+        gone.store(true, Ordering::SeqCst);
+        let running = self.running.lock().unwrap_or_else(|e| e.into_inner());
+        let rendering = running
+            .as_ref()
+            .is_some_and(|running| Arc::ptr_eq(&running.gone, gone));
+        crate::actor::log(&format!(
+            "a client disconnected before its reply; its command is cancelled (running: {rendering})"
+        ));
+        if rendering {
+            cmd_jobs::render_cancel_if_ready();
+        }
+    }
+}
+
+/// The answer to a request on another wire version than this daemon's.
+fn protocol_error(client: u32) -> CommandError {
+    let theirs = match client {
+        0 => "none (a client from before protocol versions, ba 0.4.0 or older)".to_string(),
+        version => version.to_string(),
+    };
+    let restart = if client > PROTOCOL_VERSION {
+        "The daemon is the older one: restart the session (ba daemon restart --session NAME)."
+    } else {
+        "Restart your ba CLI / MCP server so it runs the same ba as this daemon."
+    };
+    CommandError::new(
+        ErrorCode::InvalidState,
+        format!(
+            "ba protocol mismatch: this daemon (build {}) speaks protocol {PROTOCOL_VERSION}, the request carried protocol {theirs}; the command did not run. {restart}",
+            build()
+        ),
+    )
+    .with_hint(restart)
+    .with_details(json!({
+        "daemon_build": build(),
+        "daemon_protocol": PROTOCOL_VERSION,
+        "client_protocol": client,
+    }))
+}
+
+/// A synchronous request the actor is running.
+pub(crate) struct Running {
+    /// Set when its client disconnected.
+    pub gone: Arc<AtomicBool>,
+    pub command: String,
+    pub since: Instant,
+}
+
+/// The answer to a request a stopping daemon will not run.
+pub(crate) fn stopping_error() -> CommandError {
+    CommandError::new(
+        ErrorCode::SessionStopping,
+        "the session's daemon is shutting down; the command did not run",
+    )
 }
 
 fn ms(started: Instant) -> f64 {
@@ -136,7 +219,7 @@ fn with_deprecations(mut resp: Response, warnings: &[String]) -> Response {
 }
 
 /// The build id stamped on every outgoing response (clients report a mismatch, never block).
-fn build() -> &'static str {
+pub(crate) fn build() -> &'static str {
     env!("BA_BUILD_COMMIT")
 }
 
@@ -266,6 +349,21 @@ fn connection_loop(
         let started = Instant::now();
         let request_id = req.id.clone();
 
+        // A client on another wire version may misread what this daemon sends: refused unrun.
+        // session.ping and session.shutdown answer any client in shapes every version reads, so
+        // an older supervisor neither takes this daemon for hung (and signals it) nor kills it to
+        // stop it.
+        if req.protocol != PROTOCOL_VERSION
+            && !matches!(req.cmd.as_str(), "session.ping" | "session.shutdown")
+        {
+            let resp = Response::err(request_id, protocol_error(req.protocol).to_body(), 0.0)
+                .with_build(build());
+            if write_frame(&mut writer, &resp).is_err() {
+                break;
+            }
+            continue;
+        }
+
         if let Some(expected) = opts.token.as_deref()
             && req.token.as_deref() != Some(expected)
         {
@@ -328,6 +426,15 @@ fn connection_loop(
             }
             continue;
         }
+        // Work for a stopping daemon is refused unrun, so a client can start a fresh one for it.
+        if shared.stopping() {
+            let resp = Response::err(request_id, stopping_error().to_body(), ms(started))
+                .with_build(build());
+            if write_frame(&mut writer, &resp).is_err() {
+                break;
+            }
+            continue;
+        }
         if job_options.background {
             let resp = submit_job(&shared, &tx, &req, &job_options, cleaned_params, started);
             let resp = with_deprecations(resp, &deprecations);
@@ -359,17 +466,27 @@ fn connection_loop(
             })
             .is_err()
         {
-            let error = CommandError::new(ErrorCode::InternalError, "daemon actor is not running");
-            let resp = Response::err(request_id, error.to_body(), ms(started)).with_build(build());
+            let resp = Response::err(request_id, stopping_error().to_body(), ms(started))
+                .with_build(build());
             let _ = write_frame(&mut writer, &resp);
             break;
         }
-        // Watch the socket while the actor works: a client that hangs up cancels a GPU wait.
+        // Watch the socket while the actor works: a client that hangs up cancels the request.
+        // Keepalives tell the client the daemon is working on it, however long that takes.
+        let mut spoke = Instant::now();
         let reply = loop {
             match reply_rx.recv_timeout(Duration::from_millis(100)) {
                 Err(RecvTimeoutError::Timeout) => {
-                    if !gone.load(Ordering::SeqCst) && peer_closed(&reader) {
-                        gone.store(true, Ordering::SeqCst);
+                    if gone.load(Ordering::SeqCst) {
+                        continue;
+                    }
+                    if peer_closed(&reader) {
+                        shared.client_gone(&gone);
+                    } else if spoke.elapsed() >= KEEPALIVE_INTERVAL {
+                        if write_frame(&mut writer, &keepalive()).is_err() {
+                            shared.client_gone(&gone);
+                        }
+                        spoke = Instant::now();
                     }
                 }
                 other => break other.map_err(|_| ()),
@@ -383,13 +500,9 @@ fn connection_loop(
                 }
             }
             Err(_) => {
-                let error = CommandError::new(
-                    ErrorCode::InternalError,
-                    "daemon actor stopped before replying",
-                )
-                .with_hint(
-                    "The session may have shut down; start it again with 'ba daemon start'.",
-                );
+                // The actor answers every request it takes, refusing them once it is stopping:
+                // one it never answered was still queued when the actor ended.
+                let error = stopping_error();
                 let resp =
                     Response::err(request_id, error.to_body(), ms(started)).with_build(build());
                 let _ = write_frame(&mut writer, &resp);
@@ -502,13 +615,16 @@ fn control_plane(
             "idle_seconds": handlers::session::idle_seconds(),
             "gpu": handlers::gpu::state(shared.gpu, false),
             "gpu_queue": handlers::gpu::waiting(),
+            "stopping": shared.stopping(),
+            "running": shared.running_view(),
+            "protocol": PROTOCOL_VERSION,
         })),
         ("session.shutdown", _) => {
             // Queued jobs are cancelled when the actor exits; the running one is
             // asked to stop so the daemon does not wait for a long render.
             shared.stop_requested.store(true, Ordering::SeqCst);
             shared.queue.cancel_running();
-            handlers::gpu::interrupt_waits();
+            cmd_jobs::stop_all();
             let _ = tx.send(ActorMsg::Wake);
             Ok(json!({"bye": true, "session_id": shared.session_id, "pid": std::process::id()}))
         }
@@ -642,14 +758,25 @@ fn handle_job_wait(
             &Response::err(req.id.clone(), error.to_body(), ms(started)).with_build(build()),
         );
     }
-    if !stream_progress {
-        let result = backend.wait(&job_id, timeout);
-        let resp = with_deprecations(respond(req.id.clone(), result, started), deprecations);
-        return write_frame(stream, &resp);
-    }
-
-    let Some((backlog, rx)) = backend.subscribe(&job_id) else {
-        let result = backend.wait(&job_id, timeout);
+    let subscribed = if stream_progress {
+        backend.subscribe(&job_id)
+    } else {
+        None
+    };
+    let Some((backlog, rx)) = subscribed else {
+        // Waited in keepalive-sized slices, so the client hears from the daemon meanwhile.
+        let deadline = Instant::now().checked_add(timeout);
+        let result = loop {
+            let left = deadline.map_or(KEEPALIVE_INTERVAL, |d| {
+                d.saturating_duration_since(Instant::now())
+            });
+            let result = backend.wait(&job_id, left.min(KEEPALIVE_INTERVAL));
+            let waiting = deadline.is_none_or(|d| Instant::now() < d);
+            if !(waiting && matches!(&result, Ok(view) if view["timed_out"] == true)) {
+                break result;
+            }
+            write_frame(stream, &keepalive())?;
+        };
         let resp = with_deprecations(respond(req.id.clone(), result, started), deprecations);
         return write_frame(stream, &resp);
     };
@@ -660,6 +787,7 @@ fn handle_job_wait(
         .checked_add(timeout)
         .unwrap_or_else(|| Instant::now() + Duration::from_secs(3600));
     let mut timed_out = false;
+    let mut spoke = Instant::now();
     loop {
         let state = backend.status(&job_id).ok().and_then(|view| {
             view.get("state")
@@ -685,8 +813,14 @@ fn handle_job_wait(
         ) {
             Ok(event) => {
                 write_frame(stream, &event)?;
+                spoke = Instant::now();
             }
-            Err(RecvTimeoutError::Timeout) => {}
+            Err(RecvTimeoutError::Timeout) => {
+                if spoke.elapsed() >= KEEPALIVE_INTERVAL {
+                    write_frame(stream, &keepalive())?;
+                    spoke = Instant::now();
+                }
+            }
             Err(RecvTimeoutError::Disconnected) => break,
         }
     }
@@ -711,10 +845,11 @@ fn handle_job_wait(
     write_frame(stream, &with_deprecations(resp, deprecations))
 }
 
-/// Force every client stream closed so reader threads unblock during shutdown.
+/// Shut every client stream for reading so reader threads unblock during shutdown.
 pub(crate) fn shutdown_streams(shared: &Shared) {
     let streams = shared.streams.lock().unwrap_or_else(|e| e.into_inner());
     for stream in streams.values() {
-        let _ = stream.shutdown(Shutdown::Both);
+        // Reads only: a reply being written still reaches its client.
+        let _ = stream.shutdown(Shutdown::Read);
     }
 }

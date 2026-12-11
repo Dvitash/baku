@@ -4,7 +4,6 @@ use crate::client::{SessionClient, SessionClientOptions};
 use crate::server::McpServer;
 use std::io;
 use std::path::PathBuf;
-use std::time::Duration;
 
 /// Run the MCP server on stdin/stdout until EOF and return a process exit code.
 ///
@@ -78,18 +77,12 @@ pub(crate) fn session_client_options(session: &str) -> SessionClientOptions {
     let token =
         std::env::var_os("BLENDER_AGENT_TOKEN").map(|value| value.to_string_lossy().into_owned());
     let autostart = env_flag("BLENDER_AGENT_MCP_AUTOSTART").unwrap_or(socket_path.is_none());
-    let timeout_ms = std::env::var("BLENDER_AGENT_MCP_TIMEOUT_MS")
-        .ok()
-        .and_then(|value| value.parse::<u64>().ok())
-        .filter(|value| *value > 0)
-        .unwrap_or(600_000);
 
     SessionClientOptions {
         session_id: session.to_string(),
         runtime_dir,
         socket_path,
         token,
-        timeout: Duration::from_millis(timeout_ms),
         autostart,
         ..SessionClientOptions::default()
     }

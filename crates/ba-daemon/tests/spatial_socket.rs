@@ -3,7 +3,7 @@
 //! runs on this test's main thread with init_gpu = false.
 
 use ba_daemon::ServerOptions;
-use ba_protocol::{ErrorCode, Request, Response, read_frame, write_frame};
+use ba_protocol::{ErrorCode, Request, Response, write_frame};
 use serde_json::{Value, json};
 use std::fs;
 use std::os::unix::net::UnixStream;
@@ -51,12 +51,12 @@ fn call(stream: &mut UnixStream, cmd: &str, params: Value) -> Response {
         params,
         token: None,
         gpu_admitted: false,
+        protocol: ba_protocol::PROTOCOL_VERSION,
     };
     write_frame(stream, &request).expect("write request");
-    let value: Value = read_frame(stream)
+    Response::read(stream, &mut |_| {})
         .expect("read response")
-        .expect("daemon closed the connection");
-    serde_json::from_value(value).expect("response decodes")
+        .expect("daemon closed the connection")
 }
 
 fn ok(stream: &mut UnixStream, cmd: &str, params: Value) -> Value {

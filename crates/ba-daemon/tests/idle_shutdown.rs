@@ -96,7 +96,6 @@ fn manager(root: &Path, idle_shutdown_secs: u64, gpu: bool) -> SessionManager {
     );
     manager.set_init_gpu(gpu);
     manager.set_boot_timeout(Duration::from_secs(60));
-    manager.set_call_timeout(Duration::from_secs(300));
     manager
 }
 
