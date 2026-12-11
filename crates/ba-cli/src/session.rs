@@ -11,7 +11,7 @@ use serde_json::{Value, json};
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
-/// How long `ba daemon stop` waits for a session's processes to exit (`--timeout` overrides).
+/// How long `ba daemon stop` waits for a session's processes to exit before reporting `stopping`.
 pub const STOP_WAIT: Duration = Duration::from_secs(15);
 
 /// How `ba daemon stop` waits: up to `wait`, then SIGTERM/SIGKILL with `kill`.
@@ -51,6 +51,46 @@ pub struct Session {
     pub pid: Option<u32>,
     /// Set when the slow path replaced a crashed/stale daemon (`_recovery` in output).
     pub recovery: Option<Value>,
+}
+
+/// Refuse a session whose daemon speaks another wire protocol (one from before keepalives would
+/// look hung during any long command), before anything is sent. A daemon that does not answer
+/// is left to the call's own recovery.
+pub fn check_protocol(globals: &Globals, session: &Session) -> Result<(), CliError> {
+    let paths = Paths::resolve(globals.runtime_dir.as_deref());
+    let ours = ba_protocol::PROTOCOL_VERSION;
+    let Some(theirs) = paths.manager().protocol_of(&session.session_id) else {
+        return Ok(());
+    };
+    if theirs == ours {
+        return Ok(());
+    }
+    let name = &session.session_id;
+    let restart = if theirs < ours {
+        format!(
+            "Restart the session's daemon: save, then ba daemon restart --session {name} (that ends what it runs)."
+        )
+    } else {
+        "Restart this ba CLI / MCP server so it runs the same ba as the daemon.".to_string()
+    };
+    let described = match theirs {
+        0 => "none (ba 0.4.0 or older)".to_string(),
+        version => version.to_string(),
+    };
+    Err(CliError::new(
+        "INVALID_STATE",
+        format!(
+            "ba protocol mismatch: session '{name}' runs a daemon (pid {}) on protocol {described}, this ba speaks protocol {ours}; nothing was sent. {restart}",
+            session.pid.map_or("unknown".to_string(), |pid| pid.to_string())
+        ),
+    )
+    .with_hint(restart)
+    .with_details(serde_json::json!({
+        "session": name,
+        "pid": session.pid,
+        "daemon_protocol": theirs,
+        "client_protocol": ours,
+    })))
 }
 
 fn map_sup_err(err: SupervisorError) -> CliError {

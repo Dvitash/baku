@@ -12,9 +12,17 @@ use serde_json::Value;
 pub const PROTOCOL_VERSION: u32 = 3;
 
 /// How often a daemon writes [`keepalive`] on a connection whose request it is still working on.
-/// A client's read timeout therefore only fires when the daemon goes silent (hung or gone), never
-/// because a command runs long: commands bound themselves (script.run's timeout_ms, job.wait's).
+/// Clients therefore never bound how long a command runs (commands bound themselves: script.run's
+/// timeout_ms, job.wait's); they only notice a daemon that went silent ([`SILENCE_LIMIT`]).
 pub const KEEPALIVE_INTERVAL: std::time::Duration = std::time::Duration::from_millis(200);
+
+/// How long a client waits for any frame before it takes the daemon for stopped (hung, killed,
+/// or the socket half-dead). Keepalives come from the connection's own thread, which runs
+/// whatever the daemon's Blender thread does, so 150 missed in a row (30 s) means the process is
+/// not running; the margin covers a heavily loaded, niced machine stalling a thread for seconds.
+/// Internal: no setting changes it.
+pub const SILENCE_LIMIT: std::time::Duration =
+    std::time::Duration::from_millis(KEEPALIVE_INTERVAL.as_millis() as u64 * 150);
 
 /// The keepalive frame: `{"keepalive": true}`. [`Response::read`] skips it.
 pub fn keepalive() -> Value {

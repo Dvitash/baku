@@ -125,9 +125,9 @@ Errors, jobs, config
   renders queue for a GPU slot, first come first served, with no deadline (session.ping and
   job.status show gpu_queue). Only cancelling ends a wait or a command: job.cancel, the client
   disconnecting, or session.shutdown; a script.run cancelled that way is rolled back, and
-  details.saved lists the files it saved, which keep its edits. A working daemon sends
-  keepalives, so the client's --timeout only fires on a silent (hung) daemon; bound a long
-  script with its own timeout_ms.
+  details.saved lists the files it saved, which keep its edits. ba and MCP wait as long as
+  the daemon works on a command; a script's one limit is timeout_ms, default
+  config.default_timeout_ms (config.set it for the session).
   config.set takes each key as a param ({log_level: 'debug'}): this session only; persist: true
   writes the config file, which every running daemon reads.
   Stop what you started: session.shutdown {}.

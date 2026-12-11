@@ -18,7 +18,9 @@ pub fn help(globals: &Globals) -> i32 {
     text.push_str("  ba [GLOBAL FLAGS] script <FILE | -> [--params OBJ] [--module_paths A:B]\n");
     text.push_str("  ba guide | commands | search <words> | describe <cmd> [--full] [--json] | describe --errors\n");
     text.push_str("  ba daemon <start|stop|status|restart|list> [NAME | --all]   stop waits until the processes\n");
-    text.push_str("    exited (--timeout, default 15 s; --kill then SIGTERMs/SIGKILLs the session's own processes)\n");
+    text.push_str(
+        "    exited (up to 15 s; --kill then SIGTERMs/SIGKILLs the session's own processes)\n",
+    );
     text.push_str("  ba mcp [--no-output-schema]\n\n");
     text.push_str("Parameters:\n");
     text.push_str("  --NAME VALUE, --NAME=VALUE  one typed flag per parameter, read as its schema type: a bare\n");
@@ -40,9 +42,6 @@ pub fn help(globals: &Globals) -> i32 {
         "  --token TOKEN       auth token (default: $BLENDER_AGENT_TOKEN or the session record)\n",
     );
     text.push_str("  --runtime-dir PATH  runtime folder (default: $BLENDER_AGENT_RUNTIME_DIR or ~/.blender-agent)\n");
-    text.push_str(
-        "  --timeout MS        longest silence from the daemon in ms, or with an s/ms suffix (default\n                      600000); a working daemon sends keepalives, so a long command never times out\n",
-    );
     text.push_str("  --pretty            pretty-print JSON output\n");
     text.push_str("  --no-start          never auto-start a daemon\n");
     text.push_str("  -h, --help          show this help; --version prints the version\n\n");
@@ -54,7 +53,6 @@ pub fn help(globals: &Globals) -> i32 {
     text.push_str(
         "  BLENDER_AGENT_BOOT_TIMEOUT_MS    daemon readiness budget in ms (default: 60000)\n",
     );
-    text.push_str("  BLENDER_AGENT_TIMEOUT_MS         default --timeout in ms (default: 600000)\n");
     text.push_str("  BLENDER_AGENT_CONFIG             config file path override\n\n");
     output::print_text(&text);
     let _ = globals;

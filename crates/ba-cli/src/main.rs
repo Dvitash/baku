@@ -91,10 +91,19 @@ fn run_command(globals: &Globals, command: &str, tokens: &[String]) -> i32 {
         }
     };
 
+    // A daemon on another wire version (one too old to send keepalives, say) is not used.
+    if globals.socket.is_none()
+        && !matches!(command, "session.ping" | "session.shutdown")
+        && let Err(error) = session::check_protocol(globals, &resolved)
+    {
+        out::print_error(&error, globals.pretty);
+        return error.exit;
+    }
+
     // Named sessions the CLI may start get one recovery through the supervisor.
     let can_start = globals.socket.is_none() && !globals.no_start;
     let mut recovered = false;
-    let mut connection = match client::Client::connect(&resolved.socket_path, globals.timeout()) {
+    let mut connection = match client::Client::connect(&resolved.socket_path) {
         Ok(connection) => connection,
         Err(_first_err) if can_start => {
             recovered = true;
@@ -127,18 +136,17 @@ fn run_command(globals: &Globals, command: &str, tokens: &[String]) -> i32 {
         gpu_admitted: ba_protocol::env_gpu_admitted(),
         protocol: ba_protocol::PROTOCOL_VERSION,
     };
-    let timeout = globals.timeout();
-    let mut result = connection.exchange(&request(&resolved), timeout);
+    let mut result = connection.exchange(&request(&resolved));
     // A connection that drops before the first reply means the daemon died (e.g. it was
     // just killed and its exiting threads still held the listener). A request that was
     // never fully written can't have run, so it is retried on the recovered session; one
     // the daemon may have read is retried only for non-mutating commands, so a mutation
-    // never runs twice.
+    // never runs twice. A daemon gone silent is treated the same: recovery replaces it.
     // A daemon shutting down refuses it unrun (SESSION_STOPPING): the recovered session is a
     // fresh daemon, started once the old one has exited.
     let retry = match &result {
         Err(client::CallError::Unsent(_)) => true,
-        Err(client::CallError::NoReply(_)) => !spec.mutating,
+        Err(client::CallError::NoReply(_) | client::CallError::Silent(_)) => !spec.mutating,
         Ok(response) => response.error_code() == Some(ba_protocol::ErrorCode::SessionStopping),
         Err(client::CallError::Failed(_)) => false,
     };
@@ -148,7 +156,7 @@ fn run_command(globals: &Globals, command: &str, tokens: &[String]) -> i32 {
         match recover_session(globals) {
             Ok((fresh, mut connection)) => {
                 resolved = fresh;
-                result = connection.exchange(&request(&resolved), timeout);
+                result = connection.exchange(&request(&resolved));
             }
             Err(error) => {
                 out::print_error(&error, globals.pretty);
@@ -198,28 +206,29 @@ fn run_command(globals: &Globals, command: &str, tokens: &[String]) -> i32 {
             out::print_error(&error, globals.pretty);
             error.exit
         }
+        Err(client::CallError::Silent(error)) => {
+            let error = error
+                .with_hint(if spec.mutating {
+                    "It may or may not have run this mutating command, so it was not retried. The next ba command replaces the daemon and restores the last snapshot: check the scene (scene.inspect, session.info) before repeating it."
+                } else {
+                    "Its replacement did not answer either; check \"ba daemon status\" and the daemon log."
+                })
+                .with_details(serde_json::json!({
+                    "session": resolved.session_id,
+                    "pid": resolved.pid,
+                    "command": command,
+                    "silent_ms": ba_protocol::SILENCE_LIMIT.as_millis() as u64,
+                }))
+                .with_retryable(false);
+            out::print_error(&error, globals.pretty);
+            error.exit
+        }
         Err(error) => {
-            let error = name_timeout(error.into_error(), globals);
+            let error = error.into_error();
             out::print_error(&error, globals.pretty);
             error.exit
         }
     }
-}
-
-/// A TIMEOUT names where its value came from: --timeout, BLENDER_AGENT_TIMEOUT_MS or the default.
-fn name_timeout(mut error: CliError, globals: &Globals) -> CliError {
-    if error.code != "TIMEOUT" {
-        return error;
-    }
-    let from = match globals.timeout_from {
-        "default" => "the default --timeout",
-        from => from,
-    };
-    error.message = format!("{} ({from})", error.message);
-    if let Some(Value::Object(details)) = &mut error.details {
-        details.insert("timeout_from".into(), globals.timeout_from.into());
-    }
-    error
 }
 
 /// Start or recover the named session through the supervisor (restoring the last
@@ -230,7 +239,7 @@ fn recover_session(globals: &Globals) -> Result<(session::Session, client::Clien
     if let Some(tok) = &globals.token {
         fresh.token = Some(tok.clone());
     }
-    match client::Client::connect(&fresh.socket_path, globals.timeout()) {
+    match client::Client::connect(&fresh.socket_path) {
         Ok(conn) => Ok((fresh, conn)),
         Err(error) => Err(error.with_details(serde_json::json!({
             "session": fresh.session_id,
@@ -338,7 +347,7 @@ fn run_daemon(globals: &Globals, args: &[String]) -> i32 {
     let explicit_session = name.is_some() || globals.has_explicit_session();
     let name = name.unwrap_or_else(|| globals.session_name());
     let how = session::StopWait {
-        wait: globals.explicit_timeout().unwrap_or(session::STOP_WAIT),
+        wait: session::STOP_WAIT,
         kill,
     };
 

@@ -126,6 +126,7 @@ fn handle_ping(ctx: &mut CommandContext<'_>, params: &Value) -> Result<Value, Co
         "idle_seconds": idle_seconds(),
         "gpu": gpu,
         "stopping": crate::handlers::jobs::stopping(),
+        "protocol": ba_protocol::PROTOCOL_VERSION,
     }))
 }
 

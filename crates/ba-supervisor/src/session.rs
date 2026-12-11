@@ -63,6 +63,10 @@ pub struct SessionRecord {
     pub log_file: PathBuf,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub last_snapshot_path: Option<PathBuf>,
+    /// The daemon's wire protocol (`ba_protocol::PROTOCOL_VERSION`) as its session.ping
+    /// reported it at start; 0 when unknown (a record written by an older supervisor).
+    #[serde(default)]
+    pub protocol: u32,
 }
 
 /// What SessionManager::stop_with did.
@@ -900,7 +904,7 @@ impl SessionManager {
         let socket_path = self.socket_path(session_id)?;
         let log_file = self.log_path(session_id)?;
         self.spawn_daemon(session_id, &token, &socket_path, &log_file)?;
-        let record = SessionRecord {
+        let mut record = SessionRecord {
             session_id: session_id.to_string(),
             socket_path,
             token,
@@ -911,13 +915,29 @@ impl SessionManager {
                 .lock()
                 .ok()
                 .and_then(|map| map.get(session_id).cloned()),
+            protocol: 0,
         };
+        record.protocol = self
+            .probe(&record, Duration::from_secs(2), Some(session_id))
+            .map_or(0, |pong| pong_protocol(&pong));
         if let Err(e) = self.write_record(&record) {
             self.end_daemon(session_id, None, Duration::ZERO, true)?;
             self.cleanup_files(&record, false);
             return Err(e);
         }
         self.status_with_timeout(session_id, Duration::from_secs(2))
+    }
+
+    /// The wire protocol of the session's running daemon: its record's, else what its
+    /// session.ping says (0 for a daemon from before protocol versions). None when nothing
+    /// answers.
+    pub fn protocol_of(&self, session_id: &str) -> Option<u32> {
+        let record = self.read_record(session_id)?;
+        if record.protocol != 0 {
+            return Some(record.protocol);
+        }
+        self.probe(&record, Duration::from_secs(2), Some(session_id))
+            .map(|pong| pong_protocol(&pong))
     }
 
     pub fn ensure_running(&self, session_id: &str) -> Result<SessionClient> {
@@ -1478,6 +1498,13 @@ pub fn remove_own_record(runtime_root: &Path, session_id: &str) {
             .join("sessions")
             .join(format!("{session_id}.json")),
     );
+}
+
+/// The protocol a session.ping answer reports; 0 for a daemon from before protocol versions.
+fn pong_protocol(pong: &Value) -> u32 {
+    pong.get("protocol")
+        .and_then(Value::as_u64)
+        .map_or(0, |protocol| protocol as u32)
 }
 
 fn attach_recovery(result: Value, recovery: Option<Value>) -> Value {

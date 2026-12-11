@@ -1,7 +1,7 @@
 //! Global flag parsing and command dispatch table.
 //!
 //! Global flags (`--session`, `--socket`, `--token`, `--runtime-dir`,
-//! `--timeout`, `--pretty`/`-p`, `--no-start`) may appear **anywhere** on the
+//! `--pretty`/`-p`, `--no-start`) may appear **anywhere** on the
 //! command line before `--`, for example:
 //!   * `ba --session hero session.ping`
 //!   * `ba session.ping --session hero`
@@ -24,11 +24,10 @@
 
 use crate::error::CliError;
 use std::path::PathBuf;
-use std::time::Duration;
 
 pub const DEFAULT_TIMEOUT_MS: u64 = 600_000;
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Default)]
 pub struct Globals {
     pub session: Option<String>,
     pub socket: Option<PathBuf>,
@@ -36,28 +35,6 @@ pub struct Globals {
     pub runtime_dir: Option<PathBuf>,
     pub pretty: bool,
     pub no_start: bool,
-    pub timeout_ms: u64,
-    /// Where timeout_ms came from: "--timeout", "BLENDER_AGENT_TIMEOUT_MS" or "default".
-    pub timeout_from: &'static str,
-}
-
-impl Default for Globals {
-    fn default() -> Self {
-        let (timeout_ms, timeout_from) = match env_timeout_ms() {
-            Some(ms) => (ms, "BLENDER_AGENT_TIMEOUT_MS"),
-            None => (DEFAULT_TIMEOUT_MS, "default"),
-        };
-        Self {
-            session: None,
-            socket: None,
-            token: None,
-            runtime_dir: None,
-            pretty: false,
-            no_start: false,
-            timeout_ms,
-            timeout_from,
-        }
-    }
 }
 
 impl Globals {
@@ -87,18 +64,6 @@ impl Globals {
         std::env::var("BLENDER_AGENT_TOKEN")
             .ok()
             .filter(|s| !s.is_empty())
-    }
-
-    /// How long the client waits for the daemon to say anything. A daemon working on a request
-    /// sends keepalives (ba_protocol::KEEPALIVE_INTERVAL), so this never cuts a long command
-    /// short: commands bound themselves (script.run's and job.wait's timeout_ms).
-    pub fn timeout(&self) -> Duration {
-        Duration::from_millis(self.timeout_ms.max(1))
-    }
-
-    /// The timeout when `--timeout` was passed on this command line.
-    pub fn explicit_timeout(&self) -> Option<Duration> {
-        (self.timeout_from == "--timeout").then(|| self.timeout())
     }
 }
 
@@ -152,7 +117,7 @@ pub struct Parsed {
     pub invocation: Invocation,
 }
 
-const VALUE_GLOBALS: &[&str] = &["session", "socket", "token", "runtime-dir", "timeout"];
+const VALUE_GLOBALS: &[&str] = &["session", "socket", "token", "runtime-dir"];
 const BOOL_GLOBALS: &[&str] = &["pretty", "no-start"];
 
 fn is_global_name(name: &str) -> bool {
@@ -222,7 +187,7 @@ pub fn parse(argv: &[String]) -> Result<Parsed, CliError> {
                 i += 1;
                 continue;
             }
-            "--session" | "--socket" | "--token" | "--runtime-dir" | "--timeout" => {
+            "--session" | "--socket" | "--token" | "--runtime-dir" => {
                 let value = argv.get(i + 1).ok_or_else(|| {
                     CliError::parse(format!("{arg} expects a value"))
                         .with_hint("Example: ba --session hero session.ping")
@@ -516,18 +481,6 @@ fn apply_global(globals: &mut Globals, name: &str, value: Option<String>) -> Res
             check_conflict("runtime-dir", existing.as_deref(), &clean)?;
             globals.runtime_dir = Some(PathBuf::from(clean));
         }
-        "timeout" => {
-            let parsed = parse_timeout(&value)?;
-            if globals.timeout_from == "--timeout" && globals.timeout_ms != parsed {
-                return Err(CliError::parse(format!(
-                    "conflicting --timeout values: {}ms vs {}ms",
-                    globals.timeout_ms, parsed
-                ))
-                .with_hint("Pass --timeout only once."));
-            }
-            globals.timeout_ms = parsed;
-            globals.timeout_from = "--timeout";
-        }
         "pretty" => {
             globals.pretty = parse_bool(&value).ok_or_else(|| {
                 CliError::parse(format!("--pretty expects true/false, got '{value}'")).with_hint(
@@ -575,38 +528,6 @@ fn parse_bool(raw: &str) -> Option<bool> {
     }
 }
 
-fn parse_timeout(raw: &str) -> Result<u64, CliError> {
-    let text = raw.trim();
-    let (number, multiplier) = if let Some(rest) = text.strip_suffix("ms") {
-        (rest, 1.0_f64)
-    } else if let Some(rest) = text.strip_suffix('s') {
-        (rest, 1000.0_f64)
-    } else {
-        (text, 1.0_f64)
-    };
-    let value: f64 = number.parse().map_err(|_| {
-        CliError::parse(format!("invalid --timeout '{raw}'"))
-            .with_hint("Use milliseconds (600000) or a suffix (600s, 50ms).")
-    })?;
-    if !value.is_finite() || value <= 0.0 {
-        return Err(
-            CliError::parse(format!("--timeout must be positive, got '{raw}'")).with_hint(
-                "Use a positive duration in milliseconds (600000) or with a suffix (600s, 50ms).",
-            ),
-        );
-    }
-    Ok((value * multiplier).round() as u64)
-}
-
-fn env_timeout_ms() -> Option<u64> {
-    std::env::var("BLENDER_AGENT_TIMEOUT_MS")
-        .ok()?
-        .trim()
-        .parse::<u64>()
-        .ok()
-        .filter(|v| *v > 0)
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -629,8 +550,6 @@ mod tests {
             "--socket",
             "/tmp/x.sock",
             "--pretty",
-            "--timeout",
-            "2s",
             "session.ping",
         ]);
         assert_eq!(parsed.globals.session.as_deref(), Some("hero"));
@@ -639,7 +558,6 @@ mod tests {
             Some(std::path::Path::new("/tmp/x.sock"))
         );
         assert!(parsed.globals.pretty);
-        assert_eq!(parsed.globals.timeout_ms, 2000);
         match parsed.invocation {
             Invocation::Run { cmd, args } => {
                 assert_eq!(cmd, "session.ping");
@@ -676,11 +594,9 @@ mod tests {
             "--session",
             "demo",
             "--no-start",
-            "--timeout=5s",
         ]);
         assert_eq!(p3.globals.session.as_deref(), Some("demo"));
         assert!(p3.globals.no_start);
-        assert_eq!(p3.globals.timeout_ms, 5000);
         match p3.invocation {
             Invocation::Run { cmd, args } => {
                 assert_eq!(cmd, "object.create");

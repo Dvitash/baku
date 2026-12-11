@@ -1,7 +1,9 @@
-//! How long the ba CLI waits, against a live GPU-free daemon: a daemon working on a request
-//! sends keepalives, so --timeout only fires on a silent daemon and never cuts a long command
-//! short; a client that disconnects cancels its command; and session.shutdown of a busy daemon
-//! cancels what it runs, so the next command on the session name runs on a fresh daemon.
+//! How long ba and MCP wait, against a live GPU-free daemon: a daemon working on a request sends
+//! keepalives, so a command longer than the client's silence limit still returns; a script's one
+//! limit is its timeout_ms (default the session's default_timeout_ms); a client that disconnects
+//! cancels its command; session.shutdown of a busy daemon cancels what it runs, so the next
+//! command on the session name runs on a fresh daemon; and a request on another wire protocol
+//! is refused unrun.
 
 use serde_json::{Value, json};
 use std::io::Write;
@@ -28,7 +30,7 @@ impl Runtime {
             .args(args)
             .env("BLENDER_AGENT_RUNTIME_DIR", &self.0)
             .env("BLENDER_AGENT_GPU", "0")
-            .env_remove("BLENDER_AGENT_TIMEOUT_MS")
+            .env("BLENDER_AGENT_CONFIG", self.0.join("config.json"))
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped());
@@ -62,16 +64,17 @@ impl Drop for Runtime {
     }
 }
 
-/// The output of `child`, which must end within a minute: none of these commands takes more
-/// than seconds unless the behaviour under test is broken (a busy loop that is never cancelled).
+/// The output of `child`, which must end within two minutes: none of these commands takes longer
+/// than the silence limit and seconds unless the behaviour under test is broken (a busy loop that
+/// is never cancelled).
 fn finish(mut child: Child) -> Output {
-    let deadline = Instant::now() + Duration::from_secs(60);
+    let deadline = Instant::now() + Duration::from_secs(120);
     while child.try_wait().unwrap().is_none() {
         if Instant::now() > deadline {
             let _ = child.kill();
             let output = child.wait_with_output().unwrap();
             panic!(
-                "ba still waiting after a minute: {}",
+                "ba still waiting after two minutes: {}",
                 String::from_utf8_lossy(&output.stderr)
             );
         }
@@ -123,30 +126,34 @@ fn wait_busy(runtime: &Runtime, session: &str) {
 /// A program that runs until it is cancelled (its own budget is far beyond the test's).
 const FOREVER: &str = "while (true) {}\n";
 
+/// A program that runs two seconds past the client's silence limit, then returns 'done'.
+fn past_the_silence_limit() -> String {
+    let ms = ba_protocol::SILENCE_LIMIT.as_millis() + 2000;
+    format!("const t = Date.now() + {ms};\nwhile (Date.now() < t) {{}}\nreturn 'done';\n")
+}
+
 #[test]
-fn a_command_longer_than_the_client_timeout_completes() {
+fn a_script_longer_than_the_silence_limit_completes() {
     let runtime = Runtime::new("long");
     let session = "deadline-long";
-    ok(&runtime.run(session, &["session.ping"], ""));
-    // The program runs four times the client's --timeout; the daemon's keepalives keep it waiting.
-    let busy = "const t = Date.now() + 4000;\nwhile (Date.now() < t) {}\nreturn 'done';\n";
-    let out = ok(&runtime.run(session, &["--timeout", "1s", "script", "-"], busy));
+    let out = ok(&runtime.run(session, &["script", "-"], &past_the_silence_limit()));
     assert_eq!(out["result"], "done", "{out}");
+    ok(&runtime.run(session, &["session.shutdown"], ""));
+}
 
-    // A job.wait longer than the client's --timeout returns the job's end the same way.
-    let job = ok(&runtime.run(session, &["script", "--background", "-"], busy));
+#[test]
+fn a_job_wait_longer_than_the_silence_limit_returns_the_job() {
+    let runtime = Runtime::new("wait");
+    let session = "deadline-wait";
+    let job = ok(&runtime.run(
+        session,
+        &["script", "--background", "-"],
+        &past_the_silence_limit(),
+    ));
     let job_id = job["job_id"].as_str().unwrap();
     let done = ok(&runtime.run(
         session,
-        &[
-            "--timeout",
-            "1s",
-            "job.wait",
-            "--job_id",
-            job_id,
-            "--timeout_ms",
-            "60000",
-        ],
+        &["job.wait", "--job_id", job_id, "--timeout_ms", "120000"],
         "",
     ));
     assert_eq!(done["state"], "succeeded", "{done}");
@@ -221,11 +228,16 @@ fn raw(runtime: &Runtime, session: &str, cmd: &str, params: Value, protocol: Opt
         .write_all(&(body.len() as u32).to_be_bytes())
         .unwrap();
     stream.write_all(body.as_bytes()).unwrap();
-    let mut len = [0u8; 4];
-    stream.read_exact(&mut len).unwrap();
-    let mut reply = vec![0u8; u32::from_be_bytes(len) as usize];
-    stream.read_exact(&mut reply).unwrap();
-    serde_json::from_slice(&reply).unwrap()
+    loop {
+        let mut len = [0u8; 4];
+        stream.read_exact(&mut len).unwrap();
+        let mut frame = vec![0u8; u32::from_be_bytes(len) as usize];
+        stream.read_exact(&mut frame).unwrap();
+        let frame: Value = serde_json::from_slice(&frame).unwrap();
+        if frame.get("keepalive").is_none() {
+            return frame;
+        }
+    }
 }
 
 #[test]
@@ -281,14 +293,13 @@ fn a_session_set_default_timeout_is_the_script_budget() {
 }
 
 #[test]
-fn mcp_waits_for_a_script_longer_than_its_timeout() {
+fn mcp_waits_for_a_script_longer_than_the_silence_limit() {
     use std::io::{BufRead, BufReader};
     let runtime = Runtime::new("mcp");
     let session = "deadline-mcp";
     let mut command = runtime.command(session, &["mcp"]);
     command
         .env("BLENDER_AGENT_SESSION", session)
-        .env("BLENDER_AGENT_MCP_TIMEOUT_MS", "1000")
         .stderr(Stdio::null());
     let mut mcp = command.spawn().expect("spawn ba mcp");
     let mut input = mcp.stdin.take().unwrap();
@@ -310,12 +321,10 @@ fn mcp_waits_for_a_script_longer_than_its_timeout() {
         "initialize",
         json!({"protocolVersion": "2025-06-18", "capabilities": {}, "clientInfo": {"name": "test", "version": "0"}}),
     );
-    // The program runs four times the client's timeout.
-    let busy = "const t = Date.now() + 4000;\nwhile (Date.now() < t) {}\nreturn 'done';\n";
     let reply = call(
         2,
         "tools/call",
-        json!({"name": "script_run", "arguments": {"code": busy}}),
+        json!({"name": "script_run", "arguments": {"code": past_the_silence_limit()}}),
     );
     assert_eq!(reply["result"]["isError"], false, "{reply}");
     assert_eq!(

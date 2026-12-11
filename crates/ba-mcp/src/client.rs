@@ -7,14 +7,13 @@
 
 use ba_protocol::error::ErrorBody;
 use ba_protocol::transport::{self, Stream};
-use ba_protocol::{BaConfig, ErrorCode, Request, Response, write_frame};
+use ba_protocol::{BaConfig, ErrorCode, Request, Response, SILENCE_LIMIT, write_frame};
 use ba_supervisor::SessionManager;
 use serde_json::{Value, json};
 use std::fmt;
 use std::io;
 use std::os::unix::ffi::OsStrExt;
 use std::path::{Path, PathBuf};
-use std::time::Duration;
 
 pub const CODE_CONNECTION_ERROR: &str = "CONNECTION_ERROR";
 pub const CODE_TIMEOUT: &str = "TIMEOUT";
@@ -103,18 +102,13 @@ pub struct BlenderClient {
     socket: PathBuf,
     stream: Stream,
     token: Option<String>,
-    timeout: Duration,
     next_id: u64,
     /// Build of the daemon that answered the last call (`None` when it predates the field).
     build: Option<String>,
 }
 
 impl BlenderClient {
-    pub fn connect(
-        socket: impl Into<PathBuf>,
-        token: Option<String>,
-        timeout: Duration,
-    ) -> Result<Self, ClientError> {
+    pub fn connect(socket: impl Into<PathBuf>, token: Option<String>) -> Result<Self, ClientError> {
         let socket = socket.into();
         let stream = transport::connect(&socket).map_err(|e| {
             ClientError::connection(format!(
@@ -122,22 +116,22 @@ impl BlenderClient {
                 socket.display()
             ))
         })?;
-        Self::from_stream(socket, stream, token, timeout)
+        Self::from_stream(socket, stream, token)
     }
 
     pub fn from_stream(
         socket: impl Into<PathBuf>,
         stream: Stream,
         token: Option<String>,
-        timeout: Duration,
     ) -> Result<Self, ClientError> {
-        stream.set_read_timeout(Some(timeout)).map_err(|e| {
+        // A working daemon sends keepalives: only silence this long means it stopped.
+        stream.set_read_timeout(Some(SILENCE_LIMIT)).map_err(|e| {
             ClientError::new(
                 CODE_CONNECTION_ERROR,
                 format!("cannot set read timeout: {e}"),
             )
         })?;
-        stream.set_write_timeout(Some(timeout)).map_err(|e| {
+        stream.set_write_timeout(Some(SILENCE_LIMIT)).map_err(|e| {
             ClientError::new(
                 CODE_CONNECTION_ERROR,
                 format!("cannot set write timeout: {e}"),
@@ -147,7 +141,6 @@ impl BlenderClient {
             socket: socket.into(),
             stream,
             token,
-            timeout,
             next_id: 0,
             build: None,
         })
@@ -192,7 +185,7 @@ impl BlenderClient {
                 io::ErrorKind::InvalidData => {
                     ClientError::new(CODE_PROTOCOL_ERROR, format!("invalid daemon response: {e}"))
                 }
-                _ => io_error_to_client(e, self.timeout),
+                _ => io_error_to_client(e),
             })?
             .ok_or_else(|| ClientError::connection("daemon closed the socket before responding"))?;
 
@@ -210,20 +203,17 @@ impl BlenderClient {
     }
 }
 
-fn io_error_to_client(error: io::Error, timeout: Duration) -> ClientError {
+fn io_error_to_client(error: io::Error) -> ClientError {
     if matches!(
         error.kind(),
         io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut
     ) {
-        ClientError::new(
-            CODE_TIMEOUT,
-            format!(
-                "the daemon sent nothing for {} ms (BLENDER_AGENT_MCP_TIMEOUT_MS)",
-                timeout.as_millis()
-            ),
-        )
-        .with_hint("A current daemon sends keepalives while it works, so it is hung or gone, or an older build that sends none, where this timeout bounds the whole command. The command may or may not have run; check the daemon log.")
-        .with_details(json!({"timeout_ms": timeout.as_millis() as u64}))
+        ClientError::connection(format!(
+            "the daemon stopped responding: nothing for {} s, not even a keepalive",
+            SILENCE_LIMIT.as_secs()
+        ))
+        .with_hint("It is hung or gone; the command may or may not have run. The next call replaces the daemon; check the scene before repeating a change.")
+        .with_details(json!({"silent_ms": SILENCE_LIMIT.as_millis() as u64}))
     } else {
         ClientError::connection(format!("lost connection to daemon: {error}"))
     }
@@ -269,7 +259,6 @@ pub struct SessionClientOptions {
     pub runtime_dir: Option<PathBuf>,
     pub socket_path: Option<PathBuf>,
     pub token: Option<String>,
-    pub timeout: Duration,
     /// Start (or recover) the session through the supervisor when no live socket is found;
     /// never with an explicit socket.
     pub autostart: bool,
@@ -288,7 +277,6 @@ impl Default for SessionClientOptions {
             runtime_dir: None,
             socket_path: None,
             token: None,
-            timeout: Duration::from_secs(600),
             autostart: true,
             respect_env: true,
             daemon_bin: None,
@@ -333,17 +321,47 @@ impl SessionClient {
         self.started_by_us
     }
 
+    /// Refuse a session whose daemon speaks another wire protocol (one from before keepalives
+    /// would look hung during any long command), before anything is sent. An explicit socket
+    /// names no session record to read it from.
+    fn check_protocol(&self) -> Result<(), ClientError> {
+        if self.explicit_socket() {
+            return Ok(());
+        }
+        let manager = SessionManager::new(Some(self.runtime_root.clone()), BaConfig::default());
+        let ours = ba_protocol::PROTOCOL_VERSION;
+        let session = &self.options.session_id;
+        match manager.protocol_of(session) {
+            Some(theirs) if theirs != ours => {
+                let restart = if theirs < ours {
+                    format!(
+                        "Restart the session's daemon: save, then ba daemon restart --session {session} (that ends what it runs)."
+                    )
+                } else {
+                    "Restart this MCP server so it runs the same ba as the daemon.".to_string()
+                };
+                let described = match theirs {
+                    0 => "none (ba 0.4.0 or older)".to_string(),
+                    version => version.to_string(),
+                };
+                Err(ClientError::new(
+                    ErrorCode::InvalidState.as_str(),
+                    format!("ba protocol mismatch: session '{session}' runs a daemon on protocol {described}, this ba speaks protocol {ours}; nothing was sent. {restart}"),
+                )
+                .with_hint(restart)
+                .with_details(json!({"session": session, "daemon_protocol": theirs, "client_protocol": ours})))
+            }
+            _ => Ok(()),
+        }
+    }
+
     fn connect(&mut self) -> Result<(), ClientError> {
         let target = resolve_session_target(&self.options, &self.runtime_root)?;
         check_socket_path(&target.socket_path)?;
         let autostart = self.options.autostart && !self.explicit_socket();
 
         if target.socket_path.exists() {
-            match BlenderClient::connect(
-                target.socket_path.clone(),
-                target.token.clone(),
-                self.options.timeout,
-            ) {
+            match BlenderClient::connect(target.socket_path.clone(), target.token.clone()) {
                 Ok(conn) => {
                     self.conn = Some(conn);
                     return Ok(());
@@ -395,7 +413,6 @@ impl SessionClient {
         let conn = BlenderClient::connect(
             client.socket_path().to_path_buf(),
             Some(client.token().to_string()),
-            self.options.timeout,
         )?;
         self.conn = Some(conn);
         self.started_by_us = true;
@@ -435,6 +452,9 @@ impl RpcClient for SessionClient {
         }
         if self.conn.is_none() {
             self.connect()?;
+        }
+        if !matches!(cmd, "session.ping" | "session.shutdown") {
+            self.check_protocol()?;
         }
         let mut result = match self.conn.as_mut() {
             Some(conn) => conn.call_streaming(cmd, params.clone(), progress),

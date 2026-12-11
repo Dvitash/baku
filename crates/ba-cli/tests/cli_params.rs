@@ -365,8 +365,6 @@ fn usage_errors_carry_a_hint_naming_the_flag() {
         (&["--session=", "session.ping"][..], "--session"),
         (&["--socket=", "session.ping"][..], "--socket"),
         (&["--runtime-dir=", "session.ping"][..], "--runtime-dir"),
-        (&["--timeout", "0", "session.ping"][..], "--timeout"),
-        (&["--timeout=0ms", "session.ping"][..], "--timeout"),
         (&["--pretty=maybe", "session.ping"][..], "--pretty"),
         (&["--no-start=2", "session.ping"][..], "--no-start"),
     ] {

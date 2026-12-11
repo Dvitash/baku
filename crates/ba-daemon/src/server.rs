@@ -587,6 +587,7 @@ fn control_plane(
             "gpu": handlers::gpu::state(shared.gpu, false),
             "gpu_queue": handlers::gpu::waiting(),
             "stopping": shared.stopping(),
+            "protocol": PROTOCOL_VERSION,
         })),
         ("session.shutdown", _) => {
             // Queued jobs are cancelled when the actor exits; the running one is
