@@ -432,10 +432,9 @@ fn call_admitted(client: &SessionClient, cmd: &str, params: Value) -> Value {
         .with_token(client.token())
         .with_gpu_admitted(true);
     ba_supervisor::ba_protocol::write_frame(&mut stream, &request).unwrap();
-    let response: ba_supervisor::ba_protocol::Response =
-        ba_supervisor::ba_protocol::read_frame(&mut stream)
-            .unwrap()
-            .expect("response");
+    let response = ba_supervisor::ba_protocol::Response::read(&mut stream, &mut |_| {})
+        .unwrap()
+        .expect("response");
     assert!(response.ok, "{cmd}: {:?}", response.error);
     response.result.unwrap()
 }
