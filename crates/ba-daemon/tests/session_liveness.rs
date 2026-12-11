@@ -63,7 +63,6 @@ fn manager(root: &Path) -> SessionManager {
     );
     manager.set_init_gpu(false);
     manager.set_boot_timeout(Duration::from_secs(60));
-    manager.set_call_timeout(Duration::from_secs(300));
     manager
 }
 

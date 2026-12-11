@@ -44,7 +44,6 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 /// Session used by the CLI when no --session flag is given.
 pub const DEFAULT_SESSION: &str = "default";
 const DEFAULT_BOOT_TIMEOUT: Duration = Duration::from_secs(20);
-const DEFAULT_CALL_TIMEOUT: Duration = Duration::from_secs(120);
 const LOG_TAIL_BYTES: usize = 4000;
 /// How long stop() waits for a session to exit before it terminates what is left.
 const STOP_GRACE: Duration = Duration::from_secs(5);
@@ -220,22 +219,18 @@ impl DaemonLauncher {
 /// A thin client for one warm session. Each call opens a fresh socket
 /// connection (the daemon listener is cheap; the CLI round-trip is ~0.3 ms).
 #[derive(Debug, Clone)]
+/// A client of one session's daemon. A daemon working on a request sends keepalives, so a call
+/// waits as long as the command runs and fails only after [`SILENCE_LIMIT`] without a frame.
 pub struct SessionClient {
     socket_path: PathBuf,
     token: String,
-    timeout: Duration,
 }
 
 impl SessionClient {
-    pub fn new(
-        socket_path: impl Into<PathBuf>,
-        token: impl Into<String>,
-        timeout: Duration,
-    ) -> Self {
+    pub fn new(socket_path: impl Into<PathBuf>, token: impl Into<String>) -> Self {
         Self {
             socket_path: socket_path.into(),
             token: token.into(),
-            timeout,
         }
     }
 
@@ -247,13 +242,9 @@ impl SessionClient {
         &self.token
     }
 
-    pub fn timeout(&self) -> Duration {
-        self.timeout
-    }
-
     /// Run one command and return its result object.
     pub fn call(&self, cmd: &str, params: Value) -> Result<Value> {
-        exchange_value(&self.socket_path, &self.token, cmd, params, self.timeout)
+        exchange_value(&self.socket_path, &self.token, cmd, params, SILENCE_LIMIT)
     }
 
     pub fn call_simple(&self, cmd: &str) -> Result<Value> {
@@ -272,8 +263,8 @@ impl SessionClient {
             SupervisorError::io(format!("connect {}", self.socket_path.display()), e)
         })?;
         stream
-            .set_read_timeout(Some(self.timeout))
-            .and_then(|()| stream.set_write_timeout(Some(self.timeout)))
+            .set_read_timeout(Some(SILENCE_LIMIT))
+            .and_then(|()| stream.set_write_timeout(Some(SILENCE_LIMIT)))
             .map_err(|e| SupervisorError::io("configure session socket timeouts", e))?;
         Ok(stream)
     }
@@ -297,7 +288,6 @@ pub struct SessionManager {
     pub logs_dir: PathBuf,
     pub locks_dir: PathBuf,
     pub boot_timeout: Duration,
-    pub call_timeout: Duration,
     pub daemon: DaemonLauncher,
     /// Some: the caller chose GPU or GPU-free ([`Self::set_init_gpu`]); None: decided when a
     /// daemon starts ([`Self::gpu_decision`]).
@@ -342,7 +332,6 @@ impl SessionManager {
             runtime_root,
             config,
             boot_timeout,
-            call_timeout: DEFAULT_CALL_TIMEOUT,
             daemon: DaemonLauncher::default(),
             init_gpu: None,
             init_error: None,
@@ -378,10 +367,6 @@ impl SessionManager {
 
     pub fn set_boot_timeout(&mut self, timeout: Duration) {
         self.boot_timeout = timeout;
-    }
-
-    pub fn set_call_timeout(&mut self, timeout: Duration) {
-        self.call_timeout = timeout;
     }
 
     pub fn set_init_gpu(&mut self, init_gpu: bool) {
@@ -1008,8 +993,7 @@ impl SessionManager {
                 // A daemon shutting down refuses new work: wait for it to exit and start afresh.
                 let stopping = pong.as_ref().is_some_and(|pong| pong["stopping"] == true);
                 if pong.is_some() && !stopping {
-                    let client =
-                        SessionClient::new(record.socket_path, record.token, self.call_timeout);
+                    let client = SessionClient::new(record.socket_path, record.token);
                     return Ok(EnsureOutcome {
                         client,
                         recovery: None,
@@ -1098,11 +1082,7 @@ impl SessionManager {
                 .ok_or_else(|| SupervisorError::NotRegistered {
                     session_id: session_id.to_string(),
                 })?;
-        let client = SessionClient::new(
-            record.socket_path.clone(),
-            record.token.clone(),
-            self.call_timeout,
-        );
+        let client = SessionClient::new(record.socket_path.clone(), record.token.clone());
         let recovery = if replaced {
             let (restored, restore_error) = self.restore_snapshot(&client, session_id);
             Some(json!({

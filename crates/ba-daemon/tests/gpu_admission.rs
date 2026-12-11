@@ -6,6 +6,7 @@
 //! client disconnects, and the slot is free again as soon as a render returns.
 
 use ba_spec::SpecRegistry;
+use ba_supervisor::ba_protocol::{Request, write_frame};
 use ba_supervisor::gpu_slot;
 use ba_supervisor::{SessionClient, SessionManager};
 use serde_json::{Value, json};
@@ -101,7 +102,6 @@ fn manager_full(root: &Path, config: Value, gpu: bool, idle_shutdown_secs: u64) 
     });
     manager.set_init_gpu(gpu);
     manager.set_boot_timeout(Duration::from_secs(60));
-    manager.set_call_timeout(Duration::from_secs(300));
     manager
 }
 
@@ -266,20 +266,23 @@ fn two_daemons_share_one_gpu_slot() {
         "no wait once admitted"
     );
 
-    // A client that gives up (its own timeout here) disconnects, and the daemon stops waiting:
-    // nothing renders for it once the slot frees, and the next request is served at once.
+    // A client that gives up disconnects (no client waits on a deadline: a working daemon sends
+    // keepalives), and the daemon stops waiting: nothing renders for it once the slot frees, and
+    // the next request is served at once.
     let held = gpu_slot::try_acquire(&prefix, 1)
         .unwrap()
         .expect("slot free");
-    let mut impatient = manager.clone();
-    impatient.set_call_timeout(Duration::from_millis(700));
-    let gone = impatient
-        .ensure_running(&format!("{PREFIX}-b"))
-        .expect("daemon b again");
-    assert!(
-        gone.call("render.frame", json!({"path": out("gone.png")}))
-            .is_err()
-    );
+    let mut stream = b.open_stream().expect("connect to b");
+    let request = Request::new("render.frame", json!({"path": out("gone.png")}))
+        .with_id("gone")
+        .with_token(b.token());
+    write_frame(&mut stream, &request).expect("send render.frame");
+    let deadline = Instant::now() + Duration::from_secs(30);
+    while b.call("session.ping", json!({})).unwrap()["gpu_queue"] == Value::Null {
+        assert!(Instant::now() < deadline, "the render never queued");
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    drop(stream);
     let deadline = Instant::now() + Duration::from_secs(10);
     while b.call("session.ping", json!({})).unwrap()["gpu_queue"] != Value::Null {
         assert!(Instant::now() < deadline, "the abandoned wait never ended");
