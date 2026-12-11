@@ -1868,8 +1868,50 @@ fn preview_object(path: &Path, mime: &str, width: u32, height: u32, bytes: u64) 
     })
 }
 
-/// Writes the model image of the image written at `out` into the session's RAM directory as
-/// the result's `preview`, named after `out`: rendering to the same path again replaces it.
+/// The result's `preview` for the image written at `out`: `bytes`, a `mime` image of `width` x
+/// `height`, in the session's RAM directory, named after its content, so a new render has a new
+/// path and the same pixels the same one. Each output path keeps only its latest preview (the
+/// older ones are removed), so a session holds at most one per path it writes, and they go with
+/// the directory when the session ends.
+fn preview_file(
+    ctx: &CommandContext<'_>,
+    out: &Path,
+    mime: &str,
+    (width, height): (u32, u32),
+    bytes: &[u8],
+) -> Result<Value, CommandError> {
+    let hash = |value: &dyn Fn(&mut std::collections::hash_map::DefaultHasher)| {
+        let mut hasher = std::collections::hash_map::DefaultHasher::new();
+        value(&mut hasher);
+        std::hash::Hasher::finish(&hasher)
+    };
+    let slot = format!("preview-{:016x}-", hash(&|h| std::hash::Hash::hash(out, h)));
+    let name = format!(
+        "{slot}{:016x}.{}",
+        hash(&|h| std::hash::Hasher::write(h, bytes)),
+        ba_imaging::model_image_extension(mime)
+    );
+    let path = ctx.state.shm_dir.join(&name);
+    if let Ok(entries) = std::fs::read_dir(&ctx.state.shm_dir) {
+        for entry in entries.flatten() {
+            let file = entry.file_name();
+            let file = file.to_string_lossy();
+            if file.starts_with(&slot) && file != name {
+                let _ = std::fs::remove_file(entry.path());
+            }
+        }
+    }
+    write_bytes(&path, bytes)?;
+    Ok(preview_object(
+        &path,
+        mime,
+        width,
+        height,
+        bytes.len() as u64,
+    ))
+}
+
+/// The `preview` of the image written at `out`, made into a model image.
 fn write_preview(
     ctx: &CommandContext<'_>,
     out: &Path,
@@ -1881,25 +1923,17 @@ fn write_preview(
             format!("Could not make the preview: {e}"),
         )
     })?;
-    let mut hasher = std::collections::hash_map::DefaultHasher::new();
-    std::hash::Hash::hash(out, &mut hasher);
-    let path = ctx.state.shm_dir.join(format!(
-        "preview-{:016x}.{}",
-        std::hash::Hasher::finish(&hasher),
-        ba_imaging::model_image_extension(image.mime)
-    ));
-    write_bytes(&path, &image.bytes)?;
-    Ok(preview_object(
-        &path,
+    preview_file(
+        ctx,
+        out,
         image.mime,
-        image.width,
-        image.height,
-        image.bytes.len() as u64,
-    ))
+        (image.width, image.height),
+        &image.bytes,
+    )
 }
 
-/// The `preview` of a written JPEG or RGB PNG (`mime`) of `bytes` bytes: the file itself when it
-/// reaches a model as it is, else a model image of it.
+/// The `preview` of a written JPEG or RGB PNG (`mime`) of `bytes` bytes: its bytes when they reach
+/// a model as they are, else a model image of it.
 fn preview_of_file(
     ctx: &CommandContext<'_>,
     path: &Path,
@@ -1913,7 +1947,13 @@ fn preview_of_file(
         )
     })?;
     if ba_imaging::reaches_model_unchanged(mime, width, height, bytes, false) {
-        return Ok(preview_object(path, mime, width, height, bytes));
+        let written = std::fs::read(path).map_err(|e| {
+            io_err(
+                format!("Could not read the written image {}: {e}", path.display()),
+                "",
+            )
+        })?;
+        return preview_file(ctx, path, mime, (width, height), &written);
     }
     write_preview(ctx, path, ba_imaging::model_image_file(path))
 }
@@ -2070,13 +2110,7 @@ pub fn handle_frame(ctx: &mut CommandContext<'_>, params: &Value) -> Result<Valu
             png.len() as u64,
             transparent,
         ) {
-            preview_object(
-                &out,
-                "image/png",
-                image.width,
-                image.height,
-                png.len() as u64,
-            )
+            preview_file(ctx, &out, "image/png", (image.width, image.height), &png)?
         } else {
             write_preview(
                 ctx,

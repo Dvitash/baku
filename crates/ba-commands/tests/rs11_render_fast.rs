@@ -59,7 +59,10 @@ fn rs11_gpu_render_suite() {
         workbench["stats"]["is_blank"], false,
         "workbench preview is blank"
     );
-    assert_eq!(workbench["preview"]["path"], workbench["path"]);
+    assert_eq!(
+        std::fs::read(workbench["preview"]["path"].as_str().unwrap()).unwrap(),
+        std::fs::read(workbench["path"].as_str().unwrap()).unwrap()
+    );
 
     let eevee_fast = ok(
         "render.frame",
