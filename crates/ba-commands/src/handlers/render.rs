@@ -1197,9 +1197,12 @@ impl Drop for TempDir {
     }
 }
 
+/// Writes `data` to `path`; a write the OS refuses (a full disk, a file size limit) leaves no
+/// empty or truncated file behind, as Blender's image writer does.
 fn write_bytes(path: &Path, data: &[u8]) -> Result<(), CommandError> {
     ensure_parent(path)?;
     std::fs::write(path, data).map_err(|e| {
+        let _ = std::fs::remove_file(path);
         io_err(
             format!("Could not write {}: {}", path.display(), e),
             "Check that the output directory is writable and has free space.",
