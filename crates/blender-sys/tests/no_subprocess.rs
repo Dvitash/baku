@@ -14,7 +14,7 @@ fn contains(haystack: &[u8], needle: &[u8]) -> bool {
 
 #[test]
 fn library_links_no_subprocess_spawning() {
-    let path = blender_sys::default_lib_path();
+    let path = blender_sys::loaded_lib_path();
     let bytes = std::fs::read(&path).unwrap_or_else(|e| panic!("{}: {e}", path.display()));
     // The check reads symbol names: the library must carry them, or absence would prove nothing.
     assert!(

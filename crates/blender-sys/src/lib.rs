@@ -310,17 +310,9 @@ pub fn lib_file_name() -> String {
     )
 }
 
-/// Where the library is looked for: `$BAKU_LIB_DIR`, then the directory the build
-/// linked against (also from `BAKU_LIB_DIR` or `~/opt/baku-lib` at build time).
-pub fn default_lib_path() -> PathBuf {
-    if let Ok(dir) = std::env::var("BAKU_LIB_DIR") {
-        return PathBuf::from(dir).join(lib_file_name());
-    }
-    PathBuf::from(env!("BA_LINKED_LIB_DIR")).join(lib_file_name())
-}
-
-/// Path of the library this process actually loaded (the dynamic loader resolves it through the
-/// rpath, which may differ from `default_lib_path`); `default_lib_path` where that is unknown.
+/// Path of the library this process loaded, as the dynamic loader found it (the executable's
+/// ../lib, or LD_LIBRARY_PATH / DYLD_LIBRARY_PATH): Blender's data dir is beside it. Windows: the
+/// executable's directory, where the loader looks first.
 pub fn loaded_lib_path() -> PathBuf {
     #[cfg(unix)]
     {
@@ -331,7 +323,10 @@ pub fn loaded_lib_path() -> PathBuf {
             return std::fs::canonicalize(&*name).unwrap_or_else(|_| PathBuf::from(&*name));
         }
     }
-    default_lib_path()
+    std::env::current_exe()
+        .ok()
+        .and_then(|exe| exe.parent().map(|dir| dir.join(lib_file_name())))
+        .unwrap_or_else(|| PathBuf::from(lib_file_name()))
 }
 
 fn cstr(s: &str) -> Result<CString> {
@@ -439,7 +434,7 @@ impl BlenderEngine {
     }
 
     pub fn init_default(init_gpu: bool) -> Result<Self> {
-        Self::init(default_lib_path(), init_gpu)
+        Self::init(loaded_lib_path(), init_gpu)
     }
 
     pub fn version(&self) -> String {

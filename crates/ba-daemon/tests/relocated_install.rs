@@ -1,0 +1,125 @@
+//! An install is relocatable: a prefix laid out as <prefix>/bin/ba-daemon and <prefix>/lib (the
+//! library tree: libbaku with Blender's lib/ and its data dir), copied anywhere, runs with
+//! no environment pointing at it. The daemon loads the prefix's library (found through its RUNPATH
+//! $ORIGIN/../lib), takes Blender's data from beside it (AgX needs the data dir's colour
+//! management config) and renders a frame. GPU-free.
+//!
+//! The tree is built from the library this test loaded, with symlinks dereferenced (a lane's lib
+//! dir links into the installed one) and files hard-linked, in the target dir's temp folder.
+
+use ba_supervisor::SessionClient;
+use serde_json::json;
+use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
+use std::time::{Duration, Instant};
+
+/// Copy `from` to `to` as plain directories and hard-linked files, following symlinks. A link
+/// back to a directory it is in (a loop, not part of the tree) is left out.
+fn link_tree(from: &Path, to: &Path) {
+    std::fs::create_dir_all(to).unwrap();
+    let here = std::fs::canonicalize(from).unwrap();
+    for entry in std::fs::read_dir(from).unwrap() {
+        let entry = entry.unwrap();
+        let src = entry.path();
+        let dst = to.join(entry.file_name());
+        let Ok(real) = std::fs::canonicalize(&src) else {
+            continue;
+        };
+        if here.starts_with(&real) {
+            continue;
+        }
+        if real.is_dir() {
+            link_tree(&src, &dst);
+        } else {
+            std::fs::hard_link(&real, &dst)
+                .or_else(|_| std::fs::copy(&real, &dst).map(|_| ()))
+                .unwrap_or_else(|e| panic!("{} -> {}: {e}", real.display(), dst.display()));
+        }
+    }
+}
+
+#[test]
+fn a_prefix_copied_anywhere_runs_without_environment() {
+    let root =
+        PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join(format!("reloc-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&root);
+    let prefix = root.join("prefix");
+    std::fs::create_dir_all(prefix.join("bin")).unwrap();
+    std::fs::copy(
+        env!("CARGO_BIN_EXE_ba-daemon"),
+        prefix.join("bin/ba-daemon"),
+    )
+    .unwrap();
+    let lib = blender_sys::loaded_lib_path();
+    link_tree(lib.parent().unwrap(), &prefix.join("lib"));
+    let prefix = std::fs::canonicalize(&prefix).unwrap();
+
+    let home = root.join("home");
+    let runtime = root.join("rt");
+    std::fs::create_dir_all(&home).unwrap();
+    // Short: socket paths must fit in 100 bytes.
+    let socket = std::env::temp_dir().join(format!("ba-reloc-{}.sock", std::process::id()));
+    let log = std::fs::File::create(root.join("daemon.log")).unwrap();
+    let mut daemon = Command::new(prefix.join("bin/ba-daemon"))
+        .env_clear()
+        .env("HOME", &home)
+        .env("PATH", "/usr/bin:/bin")
+        .env("BAKU_RUNTIME_DIR", &runtime)
+        .env("BAKU_TOKEN", "t")
+        .args([
+            "--session",
+            "reloc",
+            "--no-gpu",
+            "--idle-shutdown",
+            "0",
+            "--socket",
+        ])
+        .arg(&socket)
+        .stdin(Stdio::null())
+        .stdout(log.try_clone().unwrap())
+        .stderr(log)
+        .spawn()
+        .expect("start the relocated ba-daemon");
+    let client = SessionClient::new(socket.clone(), "t");
+    let started = Instant::now();
+    while client.ping().is_err() {
+        if let Ok(Some(status)) = daemon.try_wait() {
+            panic!(
+                "the relocated ba-daemon exited ({status}): {}",
+                std::fs::read_to_string(root.join("daemon.log")).unwrap_or_default()
+            );
+        }
+        assert!(
+            started.elapsed() < Duration::from_secs(120),
+            "the relocated ba-daemon never answered"
+        );
+        std::thread::sleep(Duration::from_millis(50));
+    }
+
+    let info = client.call("session.info", json!({})).unwrap();
+    let loaded = PathBuf::from(info["build"]["lib"].as_str().unwrap_or_default());
+    assert_eq!(
+        loaded,
+        prefix.join("lib").join(blender_sys::lib_file_name()),
+        "{info}"
+    );
+    client
+        .call(
+            "script.run",
+            json!({"code": "const sc = C.scene;
+sc.render.engine = 'CYCLES';
+sc.cycles.device = 'CPU';
+sc.cycles.samples = 1;
+sc.render.resolution_x = 32;
+sc.render.resolution_y = 18;
+sc.view_settings.view_transform = 'AgX';
+return sc.view_settings.view_transform;"}),
+        )
+        .unwrap();
+    let png = root.join("frame.png");
+    let frame = client.call("render.frame", json!({"path": png})).unwrap();
+    assert!(png.is_file(), "{frame}");
+    client.call("session.shutdown", json!({})).unwrap();
+    assert!(daemon.wait().unwrap().success());
+    let _ = std::fs::remove_dir_all(&root);
+}
