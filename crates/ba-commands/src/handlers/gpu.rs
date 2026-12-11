@@ -102,8 +102,8 @@ pub fn remember_init_error(message: impl Into<String>) {
 /// renderer) and cycles_device, the Cycles compute device type this session renders with (CPU
 /// when it has none, which costs only CPU time and takes no GPU slot). reason says why (always
 /// when there is no usable GPU or no compute device), vram_mib the VRAM this process holds (NVML),
-/// released the last time it gave its render data back under VRAM pressure (at_ms, freed_mib,
-/// ms, missing_mib). `compact` keeps enabled, backend,
+/// once the GPU module has been read, released the last time it gave its render data back under
+/// VRAM pressure (at_ms, freed_mib, elapsed_ms, missing_mib). `compact` keeps enabled, backend,
 /// renderer, cycles_device and a GPU-free reason.
 pub fn state(enabled: bool, compact: bool) -> Value {
     let cycles_device = super::render::last_cycles_device().unwrap_or_else(|| "CPU".into());
@@ -145,13 +145,8 @@ pub fn state(enabled: bool, compact: bool) -> Value {
     if !compact && let Some(reason) = reason {
         out.insert("reason".into(), json!(reason));
     }
-    if !compact {
-        if let Some(mib) = own_vram_mib() {
-            out.insert("vram_mib".into(), json!(mib));
-        }
-        if let Some(released) = RELEASED.lock().unwrap_or_else(|e| e.into_inner()).clone() {
-            out.insert("released".into(), released);
-        }
+    if !compact && let Some(released) = RELEASED.lock().unwrap_or_else(|e| e.into_inner()).clone() {
+        out.insert("released".into(), released);
     }
     let Some(Value::Object(info)) = GPU_INFO.get() else {
         out.insert("backend".into(), json!("lazy"));
@@ -161,6 +156,9 @@ pub fn state(enabled: bool, compact: bool) -> Value {
         if !compact || key == "backend" || key == "renderer" {
             out.insert(key.clone(), value.clone());
         }
+    }
+    if !compact && let Some(mib) = own_vram_mib() {
+        out.insert("vram_mib".into(), json!(mib));
     }
     Value::Object(out)
 }
@@ -348,8 +346,8 @@ pub fn vram_pressure(config: &BaConfig) -> Option<u64> {
 }
 
 /// Record that this daemon gave its render data back: `freed_mib` of VRAM (None when it
-/// cannot be measured) in `ms`, while a request waited for `missing_mib`.
-pub fn note_release(freed_mib: Option<u64>, ms: f64, missing_mib: u64) {
+/// cannot be measured) in `elapsed_ms`, while a request waited for `missing_mib`.
+pub fn note_release(freed_mib: Option<u64>, elapsed_ms: f64, missing_mib: u64) {
     HOLDS_RENDER_DATA.store(false, Ordering::SeqCst);
     let at_ms = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
@@ -357,7 +355,7 @@ pub fn note_release(freed_mib: Option<u64>, ms: f64, missing_mib: u64) {
     *RELEASED.lock().unwrap_or_else(|e| e.into_inner()) = Some(json!({
         "at_ms": at_ms,
         "freed_mib": freed_mib,
-        "ms": (ms * 100.0).round() / 100.0,
+        "elapsed_ms": (elapsed_ms * 100.0).round() / 100.0,
         "missing_mib": missing_mib,
     }));
 }
